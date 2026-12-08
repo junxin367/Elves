@@ -97,6 +97,22 @@ impl Default for Projection {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IngestFlow {
+    /// 继续后续流程并在末尾剥离内部键后 `self.push(frame)`。
+    Continue,
+    /// 已拦截或已自行处理推流，直接从 `ingest_at` 返回，不执行末尾 `self.push(frame)`。
+    Stop,
+}
+
+struct IngestMeta<'a> {
+    method: &'a str,
+    thread_id: &'a str,
+    generation: &'a str,
+    observed_at: u64,
+    is_side: bool,
+}
+
 impl Projection {
     pub fn with_recent_priority(recent_priority: Arc<RecentPriority>) -> Self {
         Self {
@@ -776,35 +792,7 @@ impl Projection {
     fn ingest_at(&mut self, mut frame: Value, observed_at: u64) {
         let generation = frame["_generation"].as_str().unwrap_or("").to_owned();
         if frame["method"] == "harness/connected" {
-            let index = frame["_generationIndex"].as_u64().unwrap_or(0);
-            if index <= self.generation_index {
-                return;
-            }
-            self.generation_index = index;
-            self.priority_runtime_changed();
-            self.generation = generation.clone();
-            self.epoch = format!("harness-{}", uuid::Uuid::new_v4());
-            self.events.clear();
-            self.sequence = 0;
-            self.requests.clear();
-            self.pending_notifications.clear();
-            self.notifications.clear();
-            self.notification_sequence = 0;
-            self.active.clear();
-            for timing in self.generation_timings.values_mut() { timing.disconnect(); }
-            self.queue_turn_outcomes.clear();
-            self.compactions.clear();
-            self.activity_revisions.clear();
-            self.compaction_records.clear();
-            self.pending_compaction_models.clear();
-            // 新引擎没有旧计划的恢复证据；旧代次缓存不能冒充当前原生状态。
-            self.plans.clear();
-            self.retired_plan_turns.clear();
-            self.completed.clear();
-            self.hidden_threads.clear();
-            self.subagents = super::subagents::SubagentState::default();
-            self.sides.expire();
-            self.push(json!({"method":"remote/resync"}));
+            self.ingest_connected(&frame, &generation);
             return;
         }
         // 进程代次只由连接建立事件更新；旧连接迟到的通知和断线不能覆盖新状态。
@@ -813,7 +801,9 @@ impl Projection {
         }
         let method = frame["method"].as_str().unwrap_or("").to_owned();
         if method == "harness/disconnected" {
-            for timing in self.generation_timings.values_mut() { timing.disconnect(); }
+            for timing in self.generation_timings.values_mut() {
+                timing.disconnect();
+            }
         }
         let id = frame["params"]["threadId"]
             .as_str()
@@ -823,9 +813,10 @@ impl Projection {
         if self.is_deleted(&id) && method != "thread/deleted" {
             return;
         }
-        if matches!(method.as_str(), "thread/started" | "thread/status/changed"
-            | "turn/started" | "turn/completed")
-            || method.starts_with("item/") && frame["params"]["item"]["type"] == "contextCompaction"
+        if matches!(
+            method.as_str(),
+            "thread/started" | "thread/status/changed" | "turn/started" | "turn/completed"
+        ) || method.starts_with("item/") && frame["params"]["item"]["type"] == "contextCompaction"
         {
             self.activity_changed(&id);
         }
@@ -839,8 +830,162 @@ impl Projection {
         {
             return;
         }
+        Self::stamp_item_hover_times(&method, &mut frame);
+        if method == "turn/plan/updated"
+            && self.ingest_plan_update(&id, &mut frame) == IngestFlow::Stop
+        {
+            return;
+        }
+        let is_side = self.sides.threads.contains_key(&id);
+        let meta = IngestMeta {
+            method: &method,
+            thread_id: &id,
+            generation: &generation,
+            observed_at,
+            is_side,
+        };
+        if self.observe_related_and_requests(&mut frame, &meta) == IngestFlow::Stop {
+            return;
+        }
+        self.observe_generation_timing(&frame, &meta);
+        match method.as_str() {
+            "thread/started" => {
+                if is_side {
+                    self.push(frame);
+                    return;
+                }
+                if self.ingest_thread_started(&frame, &id) == IngestFlow::Stop {
+                    return;
+                }
+            }
+            "thread/status/changed" => {
+                if frame["params"]["status"]["type"] == "idle" {
+                    self.active.remove(&id);
+                }
+                if self
+                    .threads
+                    .get(&id)
+                    .is_none_or(|thread| thread["status"] != frame["params"]["status"])
+                {
+                    self.priority_runtime_changed();
+                }
+                self.threads.entry(id.clone()).or_insert_with(|| json!({}))["status"] =
+                    frame["params"]["status"].clone();
+            }
+            "thread/settings/updated" => {
+                let thread = self.threads.entry(id.clone()).or_insert_with(|| json!({}));
+                let settings = frame["params"]
+                    .get("threadSettings")
+                    .unwrap_or(&frame["params"]);
+                for (source, target) in [
+                    ("model", "model"),
+                    ("reasoningEffort", "reasoningEffort"),
+                    ("effort", "reasoningEffort"),
+                    ("fastMode", "fastMode"),
+                ] {
+                    if let Some(value) = settings.get(source) {
+                        thread[target] = value.clone();
+                    }
+                }
+            }
+            "thread/readState/updated" | "thread/readState/changed" => {
+                if self
+                    .threads
+                    .get(&id)
+                    .is_none_or(|thread| thread["readState"] != frame["params"]["readState"])
+                {
+                    self.priority_runtime_changed();
+                }
+                let thread = self.threads.entry(id.clone()).or_insert_with(|| json!({}));
+                thread["readState"] = frame["params"]["readState"].clone();
+                thread["hasUnreadTurn"] =
+                    json!(!frame["params"]["readState"]["firstUnread"].is_null());
+            }
+            "error" => self.ingest_terminal_error(&frame, &id),
+            "turn/started" => self.ingest_turn_started(&frame, &id),
+            "turn/completed" => {
+                if self.ingest_turn_completed(&frame, &id) == IngestFlow::Stop {
+                    return;
+                }
+            }
+            "item/started" if frame["params"]["item"]["type"] == "contextCompaction" => {
+                if self.ingest_compaction_item(&mut frame, &id, false) == IngestFlow::Stop {
+                    return;
+                }
+            }
+            "item/completed" if frame["params"]["item"]["type"] == "contextCompaction" => {
+                self.ingest_compaction_item(&mut frame, &id, true);
+            }
+            "item/completed" if frame["params"]["item"]["type"] == "agentMessage" => {
+                if let Some(mut request) =
+                    async_question(&id, &frame["params"]["turnId"], &frame["params"]["item"])
+                {
+                    request["_generation"] = json!(&generation);
+                    self.ingest(request);
+                }
+            }
+            "thread/goal/updated" | "thread/goal/cleared" => {
+                self.threads.entry(id.clone()).or_insert_with(|| json!({}))["goal"] =
+                    frame["params"]["goal"].clone();
+            }
+            "thread/tokenUsage/updated" => {
+                self.threads.entry(id.clone()).or_insert_with(|| json!({}))["tokenUsage"] =
+                    frame["params"]["tokenUsage"].clone();
+            }
+            "serverRequest/resolved" => {
+                let key = request_key(&generation, &frame["params"]["requestId"]);
+                self.resolve(&key);
+            }
+            "harness/disconnected" => {
+                self.ingest_disconnected();
+                return;
+            }
+            _ => {}
+        }
+        frame.as_object_mut().unwrap().remove("_generation");
+        frame.as_object_mut().unwrap().remove("_generationIndex");
+        frame.as_object_mut().unwrap().remove("_generationObservedAtMs");
+        frame.as_object_mut().unwrap().remove("_queueRecoveryCheck");
+        self.push(frame);
+    }
+
+    fn ingest_connected(&mut self, frame: &Value, generation: &str) {
+        let index = frame["_generationIndex"].as_u64().unwrap_or(0);
+        if index <= self.generation_index {
+            return;
+        }
+        self.generation_index = index;
+        self.priority_runtime_changed();
+        self.generation = generation.to_owned();
+        self.epoch = format!("harness-{}", uuid::Uuid::new_v4());
+        self.events.clear();
+        self.sequence = 0;
+        self.requests.clear();
+        self.pending_notifications.clear();
+        self.notifications.clear();
+        self.notification_sequence = 0;
+        self.active.clear();
+        for timing in self.generation_timings.values_mut() {
+            timing.disconnect();
+        }
+        self.queue_turn_outcomes.clear();
+        self.compactions.clear();
+        self.activity_revisions.clear();
+        self.compaction_records.clear();
+        self.pending_compaction_models.clear();
+        // 新引擎没有旧计划的恢复证据；旧代次缓存不能冒充当前原生状态。
+        self.plans.clear();
+        self.retired_plan_turns.clear();
+        self.completed.clear();
+        self.hidden_threads.clear();
+        self.subagents = super::subagents::SubagentState::default();
+        self.sides.expire();
+        self.push(json!({"method":"remote/resync"}));
+    }
+
+    fn stamp_item_hover_times(method: &str, frame: &mut Value) {
         if frame.get("id").is_none()
-            && matches!(method.as_str(), "item/started" | "item/completed")
+            && matches!(method, "item/started" | "item/completed")
             && matches!(
                 frame["params"]["item"]["type"].as_str(),
                 Some(
@@ -872,51 +1017,63 @@ impl Projection {
             }
             frame["params"]["item"][observed] = json!(now_ms());
         }
-        if method == "turn/plan/updated" {
-            let Some(turn_id) = frame["params"]["turnId"]
-                .as_str()
-                .filter(|turn| !turn.is_empty())
-            else {
-                return;
-            };
-            let key = (id.clone(), turn_id.to_owned());
-            if id.is_empty()
-                || !frame["params"]["plan"].is_array()
-                || self.retired_plan_turns.contains(&key)
-            {
-                return;
-            }
-            let revision = self.sequence + 1;
-            self.plans.insert(
-                key,
-                PlanSnapshot {
-                    plan: frame["params"]["plan"].clone(),
-                    revision,
-                },
-            );
-            frame["params"]["remotePlanEpoch"] = json!(self.epoch);
-            frame["params"]["remotePlanRevision"] = json!(revision);
+    }
+
+    fn ingest_plan_update(&mut self, id: &str, frame: &mut Value) -> IngestFlow {
+        let Some(turn_id) = frame["params"]["turnId"]
+            .as_str()
+            .filter(|turn| !turn.is_empty())
+        else {
+            return IngestFlow::Stop;
+        };
+        let key = (id.to_owned(), turn_id.to_owned());
+        if id.is_empty()
+            || !frame["params"]["plan"].is_array()
+            || self.retired_plan_turns.contains(&key)
+        {
+            return IngestFlow::Stop;
         }
-        let side = self.sides.threads.contains_key(&id);
+        let revision = self.sequence + 1;
+        self.plans.insert(
+            key,
+            PlanSnapshot {
+                plan: frame["params"]["plan"].clone(),
+                revision,
+            },
+        );
+        frame["params"]["remotePlanEpoch"] = json!(self.epoch);
+        frame["params"]["remotePlanRevision"] = json!(revision);
+        IngestFlow::Continue
+    }
+
+    fn observe_related_and_requests(
+        &mut self,
+        frame: &mut Value,
+        meta: &IngestMeta<'_>,
+    ) -> IngestFlow {
+        let id = meta.thread_id;
         if let Some(parent) = crate::codex_service::attached_parent_id(&frame["params"]["thread"]) {
-            self.persistent_sides.insert(id.clone(), parent.to_owned());
+            self.persistent_sides
+                .insert(id.to_owned(), parent.to_owned());
         }
-        if let Some(parent) = self.persistent_sides.get(&id).cloned() {
-            self.push(json!({"method":"remote/relatedThreadsChanged","params":{"threadId":parent}}));
+        if let Some(parent) = self.persistent_sides.get(id).cloned() {
+            self.push(
+                json!({"method":"remote/relatedThreadsChanged","params":{"threadId":parent}}),
+            );
         }
-        if let Some((_, closed)) = self.sides.observe(&frame) {
+        if let Some((_, closed)) = self.sides.observe(frame) {
             if closed {
-                self.close_side(&id);
-            } else if self.sides.threads[&id].expired {
-                self.expire_side(&id);
+                self.close_side(id);
+            } else if self.sides.threads[id].expired {
+                self.expire_side(id);
             } else {
-                self.side_changed(&id);
+                self.side_changed(id);
             }
         }
-        if side && (self.sides.threads[&id].closed || self.sides.threads[&id].expired) {
-            return;
+        if meta.is_side && (self.sides.threads[id].closed || self.sides.threads[id].expired) {
+            return IngestFlow::Stop;
         }
-        let (subagent, parents) = self.subagents.observe(&frame);
+        let (subagent, parents) = self.subagents.observe(frame);
         for parent in parents {
             self.push(
                 json!({"method":"remote/relatedThreadsChanged","params":{"threadId":parent}}),
@@ -925,31 +1082,31 @@ impl Projection {
         if subagent {
             // 子智能体事件只用于只读展示，不加入主会话队列、审批或通知集合。
             if frame.get("id").is_none() {
-                self.push(frame);
+                self.push(std::mem::take(frame));
             }
-            return;
+            return IngestFlow::Stop;
         }
-        if self.hidden_threads.contains(&id) {
-            return;
+        if self.hidden_threads.contains(id) {
+            return IngestFlow::Stop;
         }
-        if method == "thread/section/changed" {
+        if meta.method == "thread/section/changed" {
             // 原生置顶或取消置顶后沿用网页现有侧栏刷新事件，不要求客户端借用桌面注入同步。
             self.push(json!({"method":"remote/sidebarChanged","params":{"reason":"section"}}));
-            return;
+            return IngestFlow::Stop;
         }
         if frame.get("id").is_some() {
-            if let Some(timing) = self.generation_timings.get_mut(&id) {
-                timing.end_at_tool_dispatch(observed_at);
+            if let Some(timing) = self.generation_timings.get_mut(id) {
+                timing.end_at_tool_dispatch(meta.observed_at);
             }
             // 请求与普通通知分开保存；审批必须回复原连接和原请求 ID。
-            let key = request_key(&generation, &frame["id"]);
+            let key = request_key(meta.generation, &frame["id"]);
             if !self.requests.contains_key(&key) {
-                self.promote_priority(&id);
+                self.promote_priority(id);
             }
             self.requests.insert(key.clone(), frame.clone());
             self.notify(
-                &id,
-                if method.contains("Approval") {
+                id,
+                if meta.method.contains("Approval") {
                     "approval"
                 } else {
                     "question"
@@ -958,14 +1115,19 @@ impl Projection {
             );
             self.push(
                 json!({"method":"remote/requestsChanged","params":{"threadId":id,
-                "requests":self.requests_for(&id),"requestsEpoch":self.epoch,
+                "requests":self.requests_for(id),"requestsEpoch":self.epoch,
                 "requestsRevision":self.sequence+1}}),
             );
-            return;
+            return IngestFlow::Stop;
         }
+        IngestFlow::Continue
+    }
+
+    fn observe_generation_timing(&mut self, frame: &Value, meta: &IngestMeta<'_>) {
+        let id = meta.thread_id;
         // 用户要求首 Token 只统计真实模型输出；工具输出不计入，同一轮次仅记录第一次非空文本/思考/计划片段。
         if matches!(
-            method.as_str(),
+            meta.method,
             "item/agentMessage/delta"
                 | "item/plan/delta"
                 | "item/reasoning/summaryTextDelta"
@@ -975,24 +1137,30 @@ impl Projection {
             .is_some_and(|delta| !delta.is_empty())
             && let Some(turn_id) = frame["params"]["turnId"].as_str()
         {
-            if let Some(timing) = self.generation_timings.get_mut(&id).filter(|timing| timing.turn_id == turn_id) {
-                timing.token(observed_at);
+            if let Some(timing) = self
+                .generation_timings
+                .get_mut(id)
+                .filter(|timing| timing.turn_id == turn_id)
+            {
+                timing.token(meta.observed_at);
             }
             let observation = self
                 .first_token_observations
-                .entry(id.clone())
+                .entry(id.to_owned())
                 .or_insert_with(|| (turn_id.to_owned(), None));
             if observation.0 == turn_id && observation.1.is_none() {
-                observation.1 = Some(observed_at);
+                observation.1 = Some(meta.observed_at);
             }
         }
         // 模型发起新工具调用（item/started）标志着本次模型吐完工具参数、工具尚未执行：
         // 若本步已有首个流式分片则推进尾边界并封口；上下文压缩等非模型工具项只封口不延长。
         // 收到 thread/tokenUsage/updated 时，将本步真实 last.outputTokens 与本步已封口耗时一对一配对入账，
         // 静默无流式分片的纯工具步同步跳过分子分母。
-        if method == "thread/tokenUsage/updated" {
+        if meta.method == "thread/tokenUsage/updated" {
             let turn = frame["params"]["turnId"].as_str();
-            if let Some(timing) = self.generation_timings.get_mut(&id)
+            if let Some(timing) = self
+                .generation_timings
+                .get_mut(id)
                 .filter(|timing| turn == Some(timing.turn_id.as_str()))
             {
                 let usage = &frame["params"]["tokenUsage"];
@@ -1004,11 +1172,13 @@ impl Projection {
                     .or_else(|| usage["last"]["output_tokens"].as_u64());
                 timing.settle_codex_step(total_tokens, step_output);
             }
-        } else if method == "item/started" {
+        } else if meta.method == "item/started" {
             let item_type = frame["params"]["item"]["type"].as_str();
             if !matches!(item_type, Some("agentMessage" | "reasoning" | "plan")) {
                 let turn = frame["params"]["turnId"].as_str();
-                if let Some(timing) = self.generation_timings.get_mut(&id)
+                if let Some(timing) = self
+                    .generation_timings
+                    .get_mut(id)
                     .filter(|timing| turn == Some(timing.turn_id.as_str()))
                 {
                     if matches!(
@@ -1026,356 +1196,313 @@ impl Projection {
                                 | "sleep"
                         )
                     ) {
-                        timing.end_at_tool_dispatch(observed_at);
+                        timing.end_at_tool_dispatch(meta.observed_at);
                     } else {
                         timing.boundary();
                     }
                 }
             }
         }
-        match method.as_str() {
-            "thread/started" => {
-                if side {
-                    self.push(frame);
-                    return;
-                }
-                if let Ok(mut thread) =
-                    crate::codex_service::normalize_session_response(&json!({"thread":frame["params"]["thread"]}))
-                {
-                    if let Some(previous) = self.threads.get(&id) {
-                        for key in ["model", "reasoningEffort", "serviceTier"] {
-                            if thread[key].is_null() {
-                                thread[key] = previous[key].clone();
-                            }
-                        }
-                    }
-                    self.threads.insert(id.clone(), thread);
-                } else {
-                    self.hidden_threads.insert(id.clone());
-                    return;
-                }
-            }
-            "thread/status/changed" => {
-                if frame["params"]["status"]["type"] == "idle" {
-                    self.active.remove(&id);
-                }
-                if self.threads.get(&id)
-                    .is_none_or(|thread| thread["status"] != frame["params"]["status"])
-                {
-                    self.priority_runtime_changed();
-                }
-                self.threads.entry(id.clone()).or_insert_with(|| json!({}))["status"] =
-                    frame["params"]["status"].clone();
-            }
-            "thread/settings/updated" => {
-                let thread = self.threads.entry(id.clone()).or_insert_with(|| json!({}));
-                let settings = frame["params"]
-                    .get("threadSettings")
-                    .unwrap_or(&frame["params"]);
-                for (source, target) in [
-                    ("model", "model"),
-                    ("reasoningEffort", "reasoningEffort"),
-                    ("effort", "reasoningEffort"),
-                    ("fastMode", "fastMode"),
-                ] {
-                    if let Some(value) = settings.get(source) {
-                        thread[target] = value.clone();
+    }
+
+    fn ingest_thread_started(&mut self, frame: &Value, id: &str) -> IngestFlow {
+        if let Ok(mut thread) = crate::codex_service::normalize_session_response(
+            &json!({"thread":frame["params"]["thread"]}),
+        ) {
+            if let Some(previous) = self.threads.get(id) {
+                for key in ["model", "reasoningEffort", "serviceTier"] {
+                    if thread[key].is_null() {
+                        thread[key] = previous[key].clone();
                     }
                 }
             }
-            "thread/readState/updated" | "thread/readState/changed" => {
-                if self.threads.get(&id)
-                    .is_none_or(|thread| thread["readState"] != frame["params"]["readState"])
-                {
-                    self.priority_runtime_changed();
-                }
-                let thread = self.threads.entry(id.clone()).or_insert_with(|| json!({}));
-                thread["readState"] = frame["params"]["readState"].clone();
-                thread["hasUnreadTurn"] =
-                    json!(!frame["params"]["readState"]["firstUnread"].is_null());
-            }
-            "error" => {
-                let error_payload = if frame["params"]["error"].is_object() {
-                    &frame["params"]["error"]
-                } else {
-                    &frame["params"]
-                };
-                let will_retry = frame["params"]["willRetry"] == true
-                    || frame["params"]["will_retry"] == true
-                    || error_payload["willRetry"] == true
-                    || error_payload["will_retry"] == true;
-                if !will_retry && super::queue_gate::native_terminal_error(error_payload) {
-                    let turn_id = frame["params"]["turnId"]
-                        .as_str()
-                        .or_else(|| frame["params"]["turn"]["id"].as_str())
-                        .or_else(|| error_payload["turnId"].as_str())
-                        .unwrap_or("");
-                    let matches_active = self
-                        .active
-                        .get(&id)
-                        .is_some_and(|active| turn_id.is_empty() || active == turn_id);
-                    if matches_active {
-                        // 终态错误可能独立于 turn/completed 到达；释放当前活跃轮次，避免重试被永久 409 锁死。
-                        self.active.remove(&id);
-                        self.threads.entry(id.clone()).or_insert_with(|| json!({}))["status"] =
-                            json!({"type":"idle"});
-                        self.priority_runtime_changed();
-                    }
-                    if !turn_id.is_empty() {
-                        // 终态错误通知到达时立即锚定队列结果为失败，防止后续迟到或缺失完成事件把错误当正常回复续发。
-                        self.queue_turn_outcomes.insert(
-                            id.clone(),
-                            json!({
-                                "turnId": turn_id,
-                                "status": "failed",
-                                "recoveryCheck": frame["_queueRecoveryCheck"] == true
-                            }),
-                        );
-                        if matches_active || !self.active.contains_key(&id) {
-                            let synthetic_turn = json!({
-                                "id": turn_id,
-                                "status": "failed",
-                                "error": error_payload,
-                            });
-                            let thread = self.threads.entry(id.clone()).or_insert_with(|| json!({}));
-                            thread["lastTurnOutcome"] = json!({
-                                "turnId": turn_id,
-                                "status": "failed",
-                                "kind": turn_outcome_kind(&synthetic_turn),
-                                "error": error_payload,
-                                "completedAtMs": frame["params"]["completedAtMs"].as_u64()
-                            });
-                            thread["hasUnreadTurn"] = json!(true);
-                        }
-                    }
-                }
-            }
-            "turn/started" => {
-                if let Some(turn_id) = frame["params"]["turn"]["id"].as_str() {
-                    if self.generation_timings.get(&id).is_none_or(|timing| timing.turn_id != turn_id)
-                        && !self.completed.contains(&format!("{id}:{turn_id}"))
-                    {
-                        self.generation_timings.insert(id.clone(), crate::generation_metrics::GenerationTiming::new(turn_id));
-                    }
-                    let observation = self
-                        .first_token_observations
-                        .entry(id.clone())
-                        .or_insert_with(|| (turn_id.to_owned(), None));
-                    if observation.0 != turn_id {
-                        *observation = (turn_id.to_owned(), None);
-                    }
-                    let already_completed =
-                        self.completed.contains(&format!("{id}:{turn_id}"));
-                    self.started(&id, turn_id);
-                    if !already_completed {
-                        let thread = self.threads.entry(id.clone()).or_insert_with(|| json!({}));
-                        thread["lastTurnOutcome"] = Value::Null;
-                        // 报错/失败/中断（如 systemError）后重试或续发时同样切回活跃态，
-                        // 与 session_live_turn 共用 is_live_status 口径且不覆盖带 activeFlags 的 active/waiting。
-                        if !Self::is_live_status(&thread["status"]) {
-                            thread["status"] = json!({"type": "active"});
-                        }
-                    }
-                }
-            }
-            "turn/completed" => {
-                let turn = &frame["params"]["turn"];
-                if frame["_queueRecoveryCheck"] != true
-                    && let Some(timing) = self.generation_timings.get_mut(&id).filter(|timing| turn["id"] == timing.turn_id)
-                {
-                    timing.finish();
-                }
-                if self.active.get(&id).is_none_or(|active| turn["id"] == *active)
-                    && self.compactions.get(&id).is_none_or(|compact| compact["turnId"] == turn["id"])
-                {
-                    // 同一轮次已经结束时立即退出执行态；缺失 thread/status/changed 不能让重连快照一直显示 active。
-                    // 较旧轮次的迟到完成事件不得清除另一条已经开始的轮次或压缩。
-                    self.threads.entry(id.clone()).or_insert_with(|| json!({}))["status"] =
-                        json!({"type":"idle"});
-                }
-                let prior_failed_error = turn["error"].is_null().then(|| {
-                    let prior_outcome = self
-                        .threads
-                        .get(&id)
-                        .and_then(|t| t.get("lastTurnOutcome"))
-                        .filter(|o| o["turnId"] == turn["id"] && o["status"] == "failed");
-                    let prior_queue_failed = self.queue_turn_outcomes.get(&id).is_some_and(|o| {
-                        o["turnId"] == turn["id"] && o["status"] == "failed"
-                    });
-                    if prior_outcome.is_some() || prior_queue_failed {
-                        Some(
-                            prior_outcome
-                                .map(|o| o["error"].clone())
-                                .unwrap_or(Value::Null),
-                        )
-                    } else {
-                        None
-                    }
-                }).flatten();
-                let effective_error = if !turn["error"].is_null() {
-                    turn["error"].clone()
-                } else {
-                    prior_failed_error.clone().unwrap_or(Value::Null)
-                };
-                let turn_status = if !effective_error.is_null() || prior_failed_error.is_some() {
-                    "failed"
-                } else {
-                    turn["status"].as_str().unwrap_or("completed")
-                };
-                let mut turn_for_kind = turn.clone();
-                if !effective_error.is_null() {
-                    turn_for_kind["error"] = effective_error.clone();
-                    turn_for_kind["status"] = json!("failed");
-                }
-                let outcome = json!({
-                    "turnId": turn["id"],
-                    "status": turn_status,
-                    "kind": turn_outcome_kind(&turn_for_kind),
-                    "error": effective_error,
-                    "completedAtMs": frame["params"]["completedAtMs"]
-                        .as_u64()
-                        .or_else(|| turn["completedAtMs"].as_u64())
-                });
-                self.threads.entry(id.clone()).or_insert_with(|| json!({}))
-                    ["lastTurnOutcome"] = outcome;
-                // 完成事件本身就是新内容的权威边界；当前打开端随后会发 readState changed
-                // 清除它，其他端则直接从同一投影得到未读，避免等到点击会话才补出蓝点。
-                self.threads.entry(id.clone()).or_insert_with(|| json!({}))
-                    ["hasUnreadTurn"] = json!(true);
-                if self
-                    .active
-                    .get(&id)
-                    .is_some_and(|turn| frame["params"]["turn"]["id"] == *turn)
-                {
-                    // 用户要求完成事件的服务端投影原子地结束运行态，再通知优先事项刷新；
-                    // 这样同一份侧栏快照不会在 active 和 unread 之间产生短暂叠加。
-                    self.active.remove(&id);
-                }
-                if let Some(turn_id) = frame["params"]["turn"]["id"].as_str() {
-                    let key = format!("{id}:{turn_id}");
-                    if self.completed.contains(&key) {
-                        return;
-                    }
-                    self.completed.push_back(key);
-                    while self.completed.len() > 2048 {
-                        self.completed.pop_front();
-                    }
-                }
+            self.threads.insert(id.to_owned(), thread);
+            IngestFlow::Continue
+        } else {
+            self.hidden_threads.insert(id.to_owned());
+            IngestFlow::Stop
+        }
+    }
+
+    fn ingest_terminal_error(&mut self, frame: &Value, id: &str) {
+        let error_payload = if frame["params"]["error"].is_object() {
+            &frame["params"]["error"]
+        } else {
+            &frame["params"]
+        };
+        let will_retry = frame["params"]["willRetry"] == true
+            || frame["params"]["will_retry"] == true
+            || error_payload["willRetry"] == true
+            || error_payload["will_retry"] == true;
+        if !will_retry && super::queue_gate::native_terminal_error(error_payload) {
+            let turn_id = frame["params"]["turnId"]
+                .as_str()
+                .or_else(|| frame["params"]["turn"]["id"].as_str())
+                .or_else(|| error_payload["turnId"].as_str())
+                .unwrap_or("");
+            let matches_active = self
+                .active
+                .get(id)
+                .is_some_and(|active| turn_id.is_empty() || active == turn_id);
+            if matches_active {
+                // 终态错误可能独立于 turn/completed 到达；释放当前活跃轮次，避免重试被永久 409 锁死。
+                self.active.remove(id);
+                self.threads.entry(id.to_owned()).or_insert_with(|| json!({}))["status"] =
+                    json!({"type":"idle"});
                 self.priority_runtime_changed();
+            }
+            if !turn_id.is_empty() {
+                // 终态错误通知到达时立即锚定队列结果为失败，防止后续迟到或缺失完成事件把错误当正常回复续发。
                 self.queue_turn_outcomes.insert(
-                    id.clone(),
+                    id.to_owned(),
                     json!({
-                        "turnId":frame["params"]["turn"]["id"],
-                        "status":if turn_status == "failed" {
-                            json!("failed")
-                        } else {
-                            frame["params"]["turn"]["status"].clone()
-                        },
-                        "recoveryCheck":frame["_queueRecoveryCheck"] == true
+                        "turnId": turn_id,
+                        "status": "failed",
+                        "recoveryCheck": frame["_queueRecoveryCheck"] == true
                     }),
                 );
-                if self
-                    .compactions
-                    .get(&id)
-                    .is_some_and(|state| state["turnId"] == frame["params"]["turn"]["id"])
-                {
-                    self.compactions.remove(&id);
-                }
-                let turn_id = frame["params"]["turn"]["id"].as_str().unwrap_or("");
-                for record in self.compaction_records.iter_mut().filter(|record| {
-                    record.thread_id == id
-                        && record.turn_id == turn_id
-                        && record.item["completed"] != true
-                }) {
-                    record.item["completed"] = json!(true);
-                    record.item["status"] = frame["params"]["turn"]["status"].clone();
-                    record.sequence = self.sequence + 1;
-                }
-                self.notify(
-                    &id,
-                    if frame["params"]["turn"]["status"] == "failed" {
-                        "failed"
-                    } else {
-                        "completed"
-                    },
-                    None,
-                );
-            }
-            "item/started" if frame["params"]["item"]["type"] == "contextCompaction" => {
-                let turn_id = frame["params"]["turnId"].as_str().unwrap_or("");
-                if self.compaction_records.iter().any(|record| {
-                    record.thread_id == id
-                        && record.turn_id == turn_id
-                        && record.item["id"] == frame["params"]["item"]["id"]
-                        && record.item["completed"] == true
-                }) {
-                    return;
-                }
-                self.remember_compaction(&id, turn_id, frame["params"]["item"].clone(), false, true);
-                if let Some(enriched) = self.compaction_event(&id, turn_id, frame["params"]["item"]["id"].as_str().unwrap_or("")) {
-                    frame["params"]["item"] = enriched.clone();
-                }
-                self.compactions.insert(
-                    id.clone(),
-                    json!({"state":"running",
-                    "turnId":frame["params"]["turnId"],"itemId":frame["params"]["item"]["id"]}),
-                );
-            }
-            "item/completed" if frame["params"]["item"]["type"] == "contextCompaction" => {
-                let turn_id = frame["params"]["turnId"].as_str().unwrap_or("");
-                self.remember_compaction(&id, turn_id, frame["params"]["item"].clone(), true, true);
-                if let Some(enriched) = self.compaction_event(&id, turn_id, frame["params"]["item"]["id"].as_str().unwrap_or("")) {
-                    frame["params"]["item"] = enriched.clone();
-                }
-                if self.compactions.get(&id).is_some_and(|state| {
-                    state["turnId"].is_null() || state["turnId"] == frame["params"]["turnId"]
-                }) {
-                    self.compactions.remove(&id);
+                if matches_active || !self.active.contains_key(id) {
+                    let synthetic_turn = json!({
+                        "id": turn_id,
+                        "status": "failed",
+                        "error": error_payload,
+                    });
+                    let thread = self.threads.entry(id.to_owned()).or_insert_with(|| json!({}));
+                    thread["lastTurnOutcome"] = json!({
+                        "turnId": turn_id,
+                        "status": "failed",
+                        "kind": turn_outcome_kind(&synthetic_turn),
+                        "error": error_payload,
+                        "completedAtMs": frame["params"]["completedAtMs"].as_u64()
+                    });
+                    thread["hasUnreadTurn"] = json!(true);
                 }
             }
-            "item/completed" if frame["params"]["item"]["type"] == "agentMessage" => {
-                if let Some(mut request) =
-                    async_question(&id, &frame["params"]["turnId"], &frame["params"]["item"])
-                {
-                    request["_generation"] = json!(&generation);
-                    self.ingest(request);
-                }
-            }
-            "thread/goal/updated" | "thread/goal/cleared" => {
-                self.threads.entry(id.clone()).or_insert_with(|| json!({}))["goal"] =
-                    frame["params"]["goal"].clone();
-            }
-            "thread/tokenUsage/updated" => {
-                self.threads.entry(id.clone()).or_insert_with(|| json!({}))["tokenUsage"] =
-                    frame["params"]["tokenUsage"].clone();
-            }
-            "serverRequest/resolved" => {
-                let key = request_key(&generation, &frame["params"]["requestId"]);
-                self.resolve(&key);
-            }
-            "harness/disconnected" => {
-                self.pending_compaction_models.clear();
-                self.active.clear();
-                self.priority_runtime_changed();
-                let sides: Vec<_> = self.sides.threads.keys().cloned().collect();
-                for id in sides {
-                    self.expire_side(&id);
-                }
-                self.requests.clear();
-                self.pending_notifications.clear();
-                for thread in self.threads.values_mut() {
-                    thread["status"] = json!({"type":"notLoaded"});
-                }
-                self.push(json!({"method":"remote/resync"}));
-                return;
-            }
-            _ => {}
         }
-        frame.as_object_mut().unwrap().remove("_generation");
-        frame.as_object_mut().unwrap().remove("_generationIndex");
-        frame.as_object_mut().unwrap().remove("_generationObservedAtMs");
-        frame.as_object_mut().unwrap().remove("_queueRecoveryCheck");
-        self.push(frame);
+    }
+
+    fn ingest_turn_started(&mut self, frame: &Value, id: &str) {
+        if let Some(turn_id) = frame["params"]["turn"]["id"].as_str() {
+            if self
+                .generation_timings
+                .get(id)
+                .is_none_or(|timing| timing.turn_id != turn_id)
+                && !self.completed.contains(&format!("{id}:{turn_id}"))
+            {
+                self.generation_timings.insert(
+                    id.to_owned(),
+                    crate::generation_metrics::GenerationTiming::new(turn_id),
+                );
+            }
+            let observation = self
+                .first_token_observations
+                .entry(id.to_owned())
+                .or_insert_with(|| (turn_id.to_owned(), None));
+            if observation.0 != turn_id {
+                *observation = (turn_id.to_owned(), None);
+            }
+            let already_completed = self.completed.contains(&format!("{id}:{turn_id}"));
+            self.started(id, turn_id);
+            if !already_completed {
+                let thread = self.threads.entry(id.to_owned()).or_insert_with(|| json!({}));
+                thread["lastTurnOutcome"] = Value::Null;
+                // 报错/失败/中断（如 systemError）后重试或续发时同样切回活跃态，
+                // 与 session_live_turn 共用 is_live_status 口径且不覆盖带 activeFlags 的 active/waiting。
+                if !Self::is_live_status(&thread["status"]) {
+                    thread["status"] = json!({"type": "active"});
+                }
+            }
+        }
+    }
+
+    fn ingest_turn_completed(&mut self, frame: &Value, id: &str) -> IngestFlow {
+        let turn = &frame["params"]["turn"];
+        if frame["_queueRecoveryCheck"] != true
+            && let Some(timing) = self
+                .generation_timings
+                .get_mut(id)
+                .filter(|timing| turn["id"] == timing.turn_id)
+        {
+            timing.finish();
+        }
+        if self
+            .active
+            .get(id)
+            .is_none_or(|active| turn["id"] == *active)
+            && self
+                .compactions
+                .get(id)
+                .is_none_or(|compact| compact["turnId"] == turn["id"])
+        {
+            // 同一轮次已经结束时立即退出执行态；缺失 thread/status/changed 不能让重连快照一直显示 active。
+            // 较旧轮次的迟到完成事件不得清除另一条已经开始的轮次或压缩。
+            self.threads.entry(id.to_owned()).or_insert_with(|| json!({}))["status"] =
+                json!({"type":"idle"});
+        }
+        let prior_failed_error = turn["error"]
+            .is_null()
+            .then(|| {
+                let prior_outcome = self
+                    .threads
+                    .get(id)
+                    .and_then(|t| t.get("lastTurnOutcome"))
+                    .filter(|o| o["turnId"] == turn["id"] && o["status"] == "failed");
+                let prior_queue_failed = self
+                    .queue_turn_outcomes
+                    .get(id)
+                    .is_some_and(|o| o["turnId"] == turn["id"] && o["status"] == "failed");
+                if prior_outcome.is_some() || prior_queue_failed {
+                    Some(
+                        prior_outcome
+                            .map(|o| o["error"].clone())
+                            .unwrap_or(Value::Null),
+                    )
+                } else {
+                    None
+                }
+            })
+            .flatten();
+        let effective_error = if !turn["error"].is_null() {
+            turn["error"].clone()
+        } else {
+            prior_failed_error.clone().unwrap_or(Value::Null)
+        };
+        let turn_status = if !effective_error.is_null() || prior_failed_error.is_some() {
+            "failed"
+        } else {
+            turn["status"].as_str().unwrap_or("completed")
+        };
+        let mut turn_for_kind = turn.clone();
+        if !effective_error.is_null() {
+            turn_for_kind["error"] = effective_error.clone();
+            turn_for_kind["status"] = json!("failed");
+        }
+        let outcome = json!({
+            "turnId": turn["id"],
+            "status": turn_status,
+            "kind": turn_outcome_kind(&turn_for_kind),
+            "error": effective_error,
+            "completedAtMs": frame["params"]["completedAtMs"]
+                .as_u64()
+                .or_else(|| turn["completedAtMs"].as_u64())
+        });
+        self.threads.entry(id.to_owned()).or_insert_with(|| json!({}))["lastTurnOutcome"] = outcome;
+        // 完成事件本身就是新内容的权威边界；当前打开端随后会发 readState changed
+        // 清除它，其他端则直接从同一投影得到未读，避免等到点击会话才补出蓝点。
+        self.threads.entry(id.to_owned()).or_insert_with(|| json!({}))["hasUnreadTurn"] =
+            json!(true);
+        if self
+            .active
+            .get(id)
+            .is_some_and(|turn| frame["params"]["turn"]["id"] == *turn)
+        {
+            // 用户要求完成事件的服务端投影原子地结束运行态，再通知优先事项刷新；
+            // 这样同一份侧栏快照不会在 active 和 unread 之间产生短暂叠加。
+            self.active.remove(id);
+        }
+        if let Some(turn_id) = frame["params"]["turn"]["id"].as_str() {
+            let key = format!("{id}:{turn_id}");
+            if self.completed.contains(&key) {
+                return IngestFlow::Stop;
+            }
+            self.completed.push_back(key);
+            while self.completed.len() > 2048 {
+                self.completed.pop_front();
+            }
+        }
+        self.priority_runtime_changed();
+        self.queue_turn_outcomes.insert(
+            id.to_owned(),
+            json!({
+                "turnId":frame["params"]["turn"]["id"],
+                "status":if turn_status == "failed" {
+                    json!("failed")
+                } else {
+                    frame["params"]["turn"]["status"].clone()
+                },
+                "recoveryCheck":frame["_queueRecoveryCheck"] == true
+            }),
+        );
+        if self
+            .compactions
+            .get(id)
+            .is_some_and(|state| state["turnId"] == frame["params"]["turn"]["id"])
+        {
+            self.compactions.remove(id);
+        }
+        let turn_id = frame["params"]["turn"]["id"].as_str().unwrap_or("");
+        for record in self.compaction_records.iter_mut().filter(|record| {
+            record.thread_id == id && record.turn_id == turn_id && record.item["completed"] != true
+        }) {
+            record.item["completed"] = json!(true);
+            record.item["status"] = frame["params"]["turn"]["status"].clone();
+            record.sequence = self.sequence + 1;
+        }
+        self.notify(
+            id,
+            if frame["params"]["turn"]["status"] == "failed" {
+                "failed"
+            } else {
+                "completed"
+            },
+            None,
+        );
+        IngestFlow::Continue
+    }
+
+    fn ingest_compaction_item(
+        &mut self,
+        frame: &mut Value,
+        id: &str,
+        completed: bool,
+    ) -> IngestFlow {
+        let turn_id = frame["params"]["turnId"].as_str().unwrap_or("");
+        if !completed
+            && self.compaction_records.iter().any(|record| {
+                record.thread_id == id
+                    && record.turn_id == turn_id
+                    && record.item["id"] == frame["params"]["item"]["id"]
+                    && record.item["completed"] == true
+            })
+        {
+            return IngestFlow::Stop;
+        }
+        self.remember_compaction(id, turn_id, frame["params"]["item"].clone(), completed, true);
+        if let Some(enriched) = self.compaction_event(
+            id,
+            turn_id,
+            frame["params"]["item"]["id"].as_str().unwrap_or(""),
+        ) {
+            frame["params"]["item"] = enriched.clone();
+        }
+        if !completed {
+            self.compactions.insert(
+                id.to_owned(),
+                json!({"state":"running",
+                "turnId":frame["params"]["turnId"],"itemId":frame["params"]["item"]["id"]}),
+            );
+        } else if self.compactions.get(id).is_some_and(|state| {
+            state["turnId"].is_null() || state["turnId"] == frame["params"]["turnId"]
+        }) {
+            self.compactions.remove(id);
+        }
+        IngestFlow::Continue
+    }
+
+    fn ingest_disconnected(&mut self) {
+        self.pending_compaction_models.clear();
+        self.active.clear();
+        self.priority_runtime_changed();
+        let sides: Vec<_> = self.sides.threads.keys().cloned().collect();
+        for id in sides {
+            self.expire_side(&id);
+        }
+        self.requests.clear();
+        self.pending_notifications.clear();
+        for thread in self.threads.values_mut() {
+            thread["status"] = json!({"type":"notLoaded"});
+        }
+        self.push(json!({"method":"remote/resync"}));
     }
 
     pub fn started(&mut self, thread_id: &str, turn_id: &str) {
@@ -2535,5 +2662,129 @@ mod tests {
             json!({"id":"t-4","status":{"type":"active","activeFlags":[]}}),
         );
         assert!(!projection.is_waiting_interaction("t-4"));
+    }
+
+    #[test]
+    fn ingest_characterization_thread_settings_goal_usage_section_hover_and_resolve() {
+        let mut projection = Projection::default();
+        projection.ingest(json!({
+            "method": "harness/connected",
+            "_generation": "g1",
+            "_generationIndex": 1
+        }));
+
+        // 1) thread/started 继承既有 model/reasoningEffort/serviceTier；非法线程写入 hidden_threads 拦截后续事件。
+        projection.threads.insert(
+            "t-1".into(),
+            json!({"id":"t-1","model":"gpt-6","reasoningEffort":"high","serviceTier":"pro"}),
+        );
+        projection.ingest(json!({
+            "method": "thread/started",
+            "_generation": "g1",
+            "params": {"thread": {"id": "t-1", "cwd": "E:/work"}}
+        }));
+        assert_eq!(projection.threads["t-1"]["model"], "gpt-6");
+        assert_eq!(projection.threads["t-1"]["reasoningEffort"], "high");
+        assert_eq!(projection.threads["t-1"]["serviceTier"], "pro");
+
+        projection.ingest(json!({
+            "method": "thread/started",
+            "_generation": "g1",
+            "params": {"thread": {"id": "t-hidden", "ephemeral": true}}
+        }));
+        assert!(projection.hidden_threads.contains("t-hidden"));
+        let seq_before_hidden = projection.sequence;
+        projection.ingest(json!({
+            "method": "thread/goal/updated",
+            "_generation": "g1",
+            "params": {"threadId": "t-hidden", "goal": {"text": "ignored"}}
+        }));
+        assert_eq!(projection.sequence, seq_before_hidden);
+
+        // 2) thread/settings/updated 支持 threadSettings 嵌套与顶层回退（含 effort -> reasoningEffort 与 fastMode）。
+        projection.ingest(json!({
+            "method": "thread/settings/updated",
+            "_generation": "g1",
+            "params": {
+                "threadId": "t-1",
+                "threadSettings": {"model": "gpt-6.1", "effort": "xhigh", "fastMode": true}
+            }
+        }));
+        assert_eq!(projection.threads["t-1"]["model"], "gpt-6.1");
+        assert_eq!(projection.threads["t-1"]["reasoningEffort"], "xhigh");
+        assert_eq!(projection.threads["t-1"]["fastMode"], true);
+        projection.ingest(json!({
+            "method": "thread/settings/updated",
+            "_generation": "g1",
+            "params": {"threadId": "t-1", "reasoningEffort": "medium", "fastMode": false}
+        }));
+        assert_eq!(projection.threads["t-1"]["reasoningEffort"], "medium");
+        assert_eq!(projection.threads["t-1"]["fastMode"], false);
+
+        // 3) thread/goal/updated 与 thread/goal/cleared 读写 threads[id]["goal"]。
+        projection.ingest(json!({
+            "method": "thread/goal/updated",
+            "_generation": "g1",
+            "params": {"threadId": "t-1", "goal": {"title": "重构"}}
+        }));
+        assert_eq!(projection.threads["t-1"]["goal"]["title"], "重构");
+        projection.ingest(json!({
+            "method": "thread/goal/cleared",
+            "_generation": "g1",
+            "params": {"threadId": "t-1", "goal": null}
+        }));
+        assert!(projection.threads["t-1"]["goal"].is_null());
+
+        // 4) thread/tokenUsage/updated 写入 threads[id]["tokenUsage"]。
+        projection.ingest(json!({
+            "method": "thread/tokenUsage/updated",
+            "_generation": "g1",
+            "params": {"threadId": "t-1", "turnId": "turn-1", "tokenUsage": {"total": {"totalTokens": 123}}}
+        }));
+        assert_eq!(projection.threads["t-1"]["tokenUsage"]["total"]["totalTokens"], 123);
+
+        // 5) serverRequest/resolved 经 ingest 路径移除挂起请求。
+        projection.ingest(json!({
+            "id": "req-1",
+            "method": "item/commandExecution/requestApproval",
+            "_generation": "g1",
+            "params": {"threadId": "t-1"}
+        }));
+        assert_eq!(projection.requests_for("t-1").len(), 1);
+        projection.ingest(json!({
+            "method": "serverRequest/resolved",
+            "_generation": "g1",
+            "params": {"threadId": "t-1", "requestId": "req-1"}
+        }));
+        assert!(projection.requests_for("t-1").is_empty());
+
+        // 6) thread/section/changed 推送 sidebarChanged(section) 且工具项补齐 hoverObservedStartedAtMs。
+        projection.ingest(json!({
+            "method": "thread/section/changed",
+            "_generation": "g1",
+            "params": {"threadId": "t-1"}
+        }));
+        assert!(
+            projection.events.iter().any(|(_, ev)| ev["method"] == "remote/sidebarChanged"
+                && ev["params"]["reason"] == "section")
+        );
+        projection.ingest(json!({
+            "method": "item/started",
+            "_generation": "g1",
+            "params": {
+                "threadId": "t-1",
+                "turnId": "turn-1",
+                "startedAtMs": 4200,
+                "item": {"id": "cmd-1", "type": "commandExecution"}
+            }
+        }));
+        let (_, tool_ev) = projection
+            .events
+            .iter()
+            .rev()
+            .find(|(_, ev)| ev["method"] == "item/started")
+            .unwrap();
+        assert_eq!(tool_ev["params"]["item"]["startedAtMs"], 4200);
+        assert!(tool_ev["params"]["item"]["hoverObservedStartedAtMs"].as_u64().is_some());
     }
 }

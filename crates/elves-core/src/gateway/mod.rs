@@ -771,33 +771,25 @@ impl Gateway {
                                 true,
                                 started_at,
                             );
-                            let log_ctx = StreamLogContext {
-                                enabled: should_log,
-                                record_id: req_id,
+                            let log_ctx = StreamLogContext::from_dispatch(
+                                should_log,
+                                req_id,
                                 timestamp_ms,
                                 started_at,
-                                method: req.method,
-                                path: req.path,
-                                remote_addr: req.remote_addr,
-                                transport: req.transport,
+                                &req,
+                                metadata,
                                 model,
-                                reasoning_effort: metadata.reasoning_effort,
-                                reasoning_source: metadata.reasoning_source,
-                                compaction_requested: metadata.compaction_requested,
-                                service_tier: metadata.service_tier,
-                                relay_id: upstream.id.clone(),
-                                relay_name: upstream.name.clone(),
-                                endpoint: endpoint.clone(),
-                                inbound_protocol: req.inbound_protocol,
-                                outbound_protocol: outbound_proto,
-                                passthrough: is_passthrough,
-                                upstream_transport: transport,
+                                upstream,
+                                &endpoint,
+                                outbound_proto,
+                                is_passthrough,
+                                transport,
                                 fallback_count,
-                                request_bytes: request_bytes_len,
-                                request_body: request_body_text,
+                                request_bytes_len,
+                                request_body_text,
                                 audit,
                                 cache_observer,
-                            };
+                            );
                             fill_dispatch_track(
                                 dispatch_track.as_deref_mut(),
                                 upstream,
@@ -1568,46 +1560,29 @@ impl Gateway {
                                 obs.finish();
                             }
                         }
-                        if is_aggregate {
-                            record_relay_request_event(settings, RotationEvent::Success);
-                        }
-                        audit.record_attempt(&model, Some(status), None);
-                        if should_log {
-                            self.log_buffered_outcome(
-                                &req_id,
-                                timestamp_ms,
-                                started_at,
-                                &req,
-                                &metadata,
-                                upstream,
-                                &endpoint,
-                                outbound_proto,
-                                is_passthrough,
-                                UpstreamTransportKind::Http,
-                                fallback_count,
-                                status,
-                                &final_bytes,
-                                None,
-                                audit,
-                                request_body_text,
-                            );
-                        }
-                        fill_dispatch_track(
-                            dispatch_track.as_deref_mut(),
+                        return self.finish_buffered_success(
+                            settings,
+                            is_aggregate,
+                            should_log,
+                            &req_id,
+                            timestamp_ms,
+                            started_at,
+                            &req,
+                            &metadata,
+                            &model,
                             upstream,
                             &endpoint,
                             outbound_proto,
                             is_passthrough,
-                            UpstreamTransportKind::Http,
                             fallback_count,
-                            Some((&full, outbound_proto)),
-                        );
-                        return GatewayResponse::Buffered {
                             status,
-                            content_type: "application/json; charset=utf-8".to_string(),
-                            headers: resp_headers,
-                            body: Bytes::from(final_bytes),
-                        };
+                            resp_headers,
+                            final_bytes,
+                            &full,
+                            audit,
+                            request_body_text,
+                            dispatch_track,
+                        );
                     }
 
                     if is_aggregate {
@@ -1632,33 +1607,25 @@ impl Gateway {
                             )
                         })
                         .flatten();
-                    let log_ctx = StreamLogContext {
-                        enabled: should_log,
-                        record_id: req_id,
+                    let log_ctx = StreamLogContext::from_dispatch(
+                        should_log,
+                        req_id,
                         timestamp_ms,
                         started_at,
-                        method: req.method,
-                        path: req.path,
-                        remote_addr: req.remote_addr,
-                        transport: req.transport,
+                        &req,
+                        metadata,
                         model,
-                        reasoning_effort: metadata.reasoning_effort,
-                        reasoning_source: metadata.reasoning_source,
-                        compaction_requested: metadata.compaction_requested,
-                        service_tier: metadata.service_tier,
-                        relay_id: upstream.id.clone(),
-                        relay_name: upstream.name.clone(),
-                        endpoint: endpoint.clone(),
-                        inbound_protocol: req.inbound_protocol,
-                        outbound_protocol: outbound_proto,
-                        passthrough: is_passthrough,
-                        upstream_transport: UpstreamTransportKind::Http,
+                        upstream,
+                        &endpoint,
+                        outbound_proto,
+                        is_passthrough,
+                        UpstreamTransportKind::Http,
                         fallback_count,
-                        request_bytes: request_bytes_len,
-                        request_body: request_body_text,
+                        request_bytes_len,
+                        request_body_text,
                         audit,
                         cache_observer,
-                    };
+                    );
                     fill_dispatch_track(
                         dispatch_track.as_deref_mut(),
                         upstream,
@@ -1787,47 +1754,29 @@ impl Gateway {
                     }
                 };
 
-                if is_aggregate {
-                    record_relay_request_event(settings, RotationEvent::Success);
-                }
-                audit.record_attempt(&model, Some(status), None);
-                if should_log {
-                    self.log_buffered_outcome(
-                        &req_id,
-                        timestamp_ms,
-                        started_at,
-                        &req,
-                        &metadata,
-                        upstream,
-                        &endpoint,
-                        outbound_proto,
-                        is_passthrough,
-                        UpstreamTransportKind::Http,
-                        fallback_count,
-                        status,
-                        &final_bytes,
-                        None,
-                        audit,
-                        request_body_text,
-                    );
-                }
-
-                fill_dispatch_track(
-                    dispatch_track.as_deref_mut(),
+                return self.finish_buffered_success(
+                    settings,
+                    is_aggregate,
+                    should_log,
+                    &req_id,
+                    timestamp_ms,
+                    started_at,
+                    &req,
+                    &metadata,
+                    &model,
                     upstream,
                     &endpoint,
                     outbound_proto,
                     is_passthrough,
-                    UpstreamTransportKind::Http,
                     fallback_count,
-                    Some((&raw_bytes, outbound_proto)),
-                );
-                return GatewayResponse::Buffered {
                     status,
-                    content_type: "application/json; charset=utf-8".to_string(),
-                    headers: resp_headers,
-                    body: Bytes::from(final_bytes),
-                };
+                    resp_headers,
+                    final_bytes,
+                    &raw_bytes,
+                    audit,
+                    request_body_text,
+                    dispatch_track,
+                );
             }
 
             if !try_next_member && !is_aggregate {
@@ -2234,6 +2183,73 @@ impl Gateway {
             out.push(inbound);
         }
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_buffered_success(
+        &self,
+        settings: &BackendSettings,
+        is_aggregate: bool,
+        should_log: bool,
+        req_id: &str,
+        timestamp_ms: u64,
+        started_at: Instant,
+        req: &InboundGatewayRequest,
+        metadata: &crate::proxy_log::RequestMetadata,
+        model: &str,
+        upstream: &RelayProfile,
+        endpoint: &str,
+        outbound_proto: RelayProtocol,
+        is_passthrough: bool,
+        fallback_count: u32,
+        status: u16,
+        resp_headers: Vec<(String, String)>,
+        final_bytes: Vec<u8>,
+        track_raw_bytes: &[u8],
+        mut audit: ProxyRequestAudit,
+        request_body_text: String,
+        mut dispatch_track: Option<&mut DispatchTrack>,
+    ) -> GatewayResponse {
+        if is_aggregate {
+            record_relay_request_event(settings, RotationEvent::Success);
+        }
+        audit.record_attempt(model, Some(status), None);
+        if should_log {
+            self.log_buffered_outcome(
+                req_id,
+                timestamp_ms,
+                started_at,
+                req,
+                metadata,
+                upstream,
+                endpoint,
+                outbound_proto,
+                is_passthrough,
+                UpstreamTransportKind::Http,
+                fallback_count,
+                status,
+                &final_bytes,
+                None,
+                audit,
+                request_body_text,
+            );
+        }
+        fill_dispatch_track(
+            dispatch_track.as_deref_mut(),
+            upstream,
+            endpoint,
+            outbound_proto,
+            is_passthrough,
+            UpstreamTransportKind::Http,
+            fallback_count,
+            Some((track_raw_bytes, outbound_proto)),
+        );
+        GatewayResponse::Buffered {
+            status,
+            content_type: "application/json; charset=utf-8".to_string(),
+            headers: resp_headers,
+            body: Bytes::from(final_bytes),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3296,6 +3312,57 @@ struct StreamLogContext {
     request_body: String,
     audit: ProxyRequestAudit,
     cache_observer: Option<CacheResponseObserver>,
+}
+
+impl StreamLogContext {
+    #[allow(clippy::too_many_arguments)]
+    fn from_dispatch(
+        enabled: bool,
+        record_id: String,
+        timestamp_ms: u64,
+        started_at: Instant,
+        req: &InboundGatewayRequest,
+        metadata: crate::proxy_log::RequestMetadata,
+        model: String,
+        upstream: &RelayProfile,
+        endpoint: &str,
+        outbound_protocol: RelayProtocol,
+        passthrough: bool,
+        upstream_transport: UpstreamTransportKind,
+        fallback_count: u32,
+        request_bytes: usize,
+        request_body: String,
+        audit: ProxyRequestAudit,
+        cache_observer: Option<CacheResponseObserver>,
+    ) -> Self {
+        Self {
+            enabled,
+            record_id,
+            timestamp_ms,
+            started_at,
+            method: req.method.clone(),
+            path: req.path.clone(),
+            remote_addr: req.remote_addr.clone(),
+            transport: req.transport,
+            model,
+            reasoning_effort: metadata.reasoning_effort,
+            reasoning_source: metadata.reasoning_source,
+            compaction_requested: metadata.compaction_requested,
+            service_tier: metadata.service_tier,
+            relay_id: upstream.id.clone(),
+            relay_name: upstream.name.clone(),
+            endpoint: endpoint.to_owned(),
+            inbound_protocol: req.inbound_protocol,
+            outbound_protocol,
+            passthrough,
+            upstream_transport,
+            fallback_count,
+            request_bytes,
+            request_body,
+            audit,
+            cache_observer,
+        }
+    }
 }
 
 fn build_streaming_gateway_response(

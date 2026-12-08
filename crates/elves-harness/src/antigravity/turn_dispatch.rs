@@ -1,0 +1,2379 @@
+//! Antigravity 会话创建、轮次派发/完成、队列投递/后台排空与分叉/元数据变更。
+
+use super::*;
+
+impl Antigravity {
+    /// 创建新 Antigravity 会话并发送首条消息（或首条目标）。
+    pub(crate) async fn create_in(
+        self: &Arc<Self>,
+        config: EnvConfig,
+        payload: &Value,
+        cwd: &str,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let lifecycle = self.lifecycle_gate.read().await;
+        anyhow::ensure!(self.is_accepting(), "远程服务正在关闭，Antigravity 操作尚未派发");
+        config.validate()?;
+        // 新建会话可复用同项目共享 ACP 宿主，不能在此硬编码 set_cold_start(true)（会被 send_timing 粘性锁定），
+        // 统一由后续 start_runtime / spawn_ready_host_bundle 按实际是否冷启动宿主写入。
+        crate::send_timing::set_instance_id(&config.instance_id());
+        authorization.check().await?;
+
+        let goal_mode = payload["goalMode"] == true;
+        let resolved_cwd = if cwd.is_empty() {
+            if config.is_local() {
+                let dir = self.directory.join("antigravity-workspaces");
+                std::fs::create_dir_all(&dir)?;
+                dir.to_string_lossy().into_owned()
+            } else {
+                String::new()
+            }
+        } else {
+            cwd.to_owned()
+        };
+        let typed_goal_input = if goal_mode {
+            Some(extract_antigravity_goal_input(payload)?)
+        } else {
+            match parse_antigravity_goal_prompt(payload) {
+                Some(AgyGoalCommand::UnsupportedControl) => {
+                    return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+                }
+                Some(AgyGoalCommand::Set(objective)) => Some((objective, String::new())),
+                None => None,
+            }
+        };
+        let mut confirmed_goal_support = self.cached_goal_support(&config, &resolved_cwd).await;
+        if goal_mode {
+            let supported = self
+                .native_goal_supported(&config, &resolved_cwd, confirmed_goal_support)
+                .await;
+            confirmed_goal_support = Some(supported);
+            if !supported {
+                return Err(error(409, AGY_GOAL_UNAVAILABLE_MSG));
+            }
+        }
+        let linux_cwd = {
+            let _stage = crate::send_timing::stage("agyLinuxCwdMs");
+            Self::linux_cwd(&config, &resolved_cwd).await?
+        };
+        let now = now_ms();
+        // 用户要求附件路径与引用前缀不进入会话标题；默认标题取纯提问（空正文回退首条引用摘要）。
+        let prompt_preview = crate::queue_input::title_prompt(payload)
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(36)
+            .collect::<String>();
+        let inst_id = config.instance_id();
+        let mut effective_payload = payload.clone();
+        if effective_payload["permissionMode"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Ok(default_mode) =
+                crate::instance_settings::antigravity_default_permission_mode(&self.directory, &inst_id)
+            && !default_mode.is_empty()
+            && default_mode != "default"
+        {
+            effective_payload["permissionMode"] = json!(default_mode);
+        }
+        let temp_conv = Conversation {
+            backend: antigravity_backend(),
+            id: format!("antigravity-pending-{}", uuid::Uuid::new_v4()),
+            native_id: String::new(),
+            project_id: payload["projectId"].clone(),
+            cwd: resolved_cwd.clone(),
+            linux_cwd: linux_cwd.clone(),
+            config: config.clone(),
+            title: if prompt_preview.is_empty() {
+                "Antigravity 会话".into()
+            } else {
+                prompt_preview
+            },
+            model: String::new(),
+            effort: String::new(),
+            permission_mode: effective_payload["permissionMode"].as_str().map(str::to_owned),
+            permission_revision: u64::from(effective_payload["permissionMode"].is_string()),
+            available_modes: vec![
+                "default".into(),
+                "accept-edits".into(),
+                "auto".into(),
+                "plan".into(),
+            ],
+            created_at: now,
+            updated_at: now,
+            pinned: false,
+            unread: false,
+            deleted: false,
+            discovered: false,
+            history_loaded: true,
+            local_transcript_mtime_ms: 0,
+            local_transcript_len: 0,
+            local_projection_version: 0,
+            observed_checkpoint_step: None,
+            observed_usage_step: None,
+            edit_history_head: "agy-head-0".into(),
+            token_usage: Value::Null,
+            goal: Value::Null,
+            supports_native_goal: None,
+            supports_native_fork: None,
+            supports_native_side: None,
+            forked_from: None,
+            side: None,
+            remote_queue: AntigravityQueue::default(),
+            active_turn_id: None,
+            passive_wakeup: PassiveWakeupState::new_without_transcript(),
+            compaction: json!({ "state": "idle" }),
+            compaction_model_restore: None,
+            superseded_native_ids: Vec::new(),
+            rewound_transcript_len: None,
+            turns: SharedTurns::default(),
+        };
+
+        let mut mount = {
+            let _stage = crate::send_timing::stage("agyEnsureRuntimeMs");
+            self.start_runtime(&temp_conv, true).await?
+        };
+        // 冷启动直接手打 `/goal <objective>` 创建新会话时，若握手期尚未收到 available_commands_update，
+        // 在挂载泵前短暂等待该帧（最多 500ms），避免漏挂首轮只读目标条或额外再起一个探测进程；
+        // 期间收到的其他 session/update 帧完整暂存并在挂载泵时按序重放，绝不丢帧。
+        let mut buffered_updates: Vec<Value> = Vec::new();
+        if mount.initial_commands.is_none()
+            && !goal_mode
+            && typed_goal_input.is_some()
+            && confirmed_goal_support.is_none()
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            while let Ok(Some(frame)) =
+                tokio::time::timeout_at(deadline, mount.channels.updates.recv()).await
+            {
+                if frame["method"] == "session/update" {
+                    let update = &frame["params"]["update"];
+                    if update["sessionUpdate"] == "available_commands_update"
+                        && let Some(list) = update["availableCommands"].as_array()
+                    {
+                        mount.initial_commands = Some((
+                            projection::normalize_available_commands(list),
+                            projection::has_native_goal_command(list),
+                        ));
+                        break;
+                    }
+                }
+                buffered_updates.push(frame);
+            }
+        }
+        if let Some((commands, supports_goal)) = mount.initial_commands.take() {
+            let cache_key = (
+                inst_id.clone(),
+                Self::command_catalog_cwd_key(&config, &resolved_cwd),
+            );
+            self.command_catalogs.lock().await.insert(
+                cache_key,
+                CachedCommands {
+                    at: Instant::now(),
+                    commands,
+                    supports_native_goal: Some(supports_goal),
+                },
+            );
+            confirmed_goal_support = Some(supports_goal);
+        }
+        let native_id = mount.runtime.native_session_id.clone();
+        let id = format!("antigravity-{native_id}");
+        crate::send_timing::set_thread_id(&id);
+
+        let models_view = projection::normalize_models_from_setup(&mount.setup);
+        let mut c = temp_conv;
+        c.id = id.clone();
+        c.native_id = native_id;
+        c.model = models_view["defaultModel"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        c.effort = models_view["defaultReasoningEffort"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        if let Some(modes) = models_view["permissionModes"].as_array() {
+            c.available_modes = modes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Err(err) = Self::apply_acp_options(&mount.runtime, &mut c, &effective_payload).await
+        {
+            mount
+                .abort_and_close(
+                    self.acp_pool.clone(),
+                    CloseRuntimeMode::SessionCloseThenClose,
+                )
+                .await;
+            return Err(err);
+        }
+        crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
+
+        let mut dispatch_payload = payload.clone();
+        let active_goal = if let Some((objective, goal_prompt)) = typed_goal_input {
+            let use_native_goal = if goal_mode {
+                true
+            } else {
+                confirmed_goal_support.unwrap_or(false)
+            };
+            if goal_mode {
+                // 用户确认方案 A（2026-12-01）：原生透传 `/goal <objective>` 给 agy acp，不改写提示词或注入完成标记。
+                dispatch_payload["prompt"] = json!(goal_prompt);
+            } else if use_native_goal {
+                // 手打前导空白的 `  /goal <目标>` 同步去除前导空白，确保发往 agy acp 的文本严格以 `/goal` 开头。
+                dispatch_payload = normalize_leading_goal_prompt_payload(&dispatch_payload);
+            }
+            if use_native_goal {
+                Some(build_antigravity_turn_goal(&objective, now))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if confirmed_goal_support.is_some() {
+            c.supports_native_goal = confirmed_goal_support;
+        }
+            let confirmed_fork_support =
+                projection::supports_session_fork(&mount.runtime.initialize_result);
+            let confirmed_side_support =
+                projection::supports_side_threads(&mount.runtime.initialize_result);
+            c.supports_native_fork = Some(confirmed_fork_support);
+            c.supports_native_side = Some(confirmed_side_support);
+
+        {
+            let _stage = crate::send_timing::stage("agyPersistCreateMs");
+            let mut saved = self.saved.lock().await;
+            saved.conversations.insert(id.clone(), c.clone());
+            if let Err(err) = self.persist_locked(&mut saved, Some(&id)).await {
+                saved.conversations.remove(&id);
+                drop(saved);
+                mount
+                    .abort_and_close(
+                        self.acp_pool.clone(),
+                        CloseRuntimeMode::SessionCloseThenClose,
+                    )
+                    .await;
+                return Err(err);
+            }
+        }
+        // 必须在正式会话写入 saved 后，再以正式会话 ID 注册 runtime 并启动监听泵，
+        // 避免 session/update（思考、工具、回复）与 session/request_permission 误投到临时占位 ID 而丢失。
+        let runtime = mount
+            .install(self, id.clone(), &inst_id, buffered_updates, false)
+            .await;
+
+        let thread_view = c.view_with_capabilities(
+            false,
+            &self.epoch,
+            self.configured_context_window(&c.config.instance_id()),
+            confirmed_goal_support,
+            Some(confirmed_fork_support),
+            Some(confirmed_side_support),
+        );
+        self.publish(json!({
+            "method": "thread/started",
+            "params": { "threadId": id, "thread": thread_view },
+        }));
+
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            controller.conversation_naming.remember_owner(&id, &authorization.device.id);
+        }
+        let mut no_guard = None;
+        let mut lifecycle_slot = Some(lifecycle);
+        let mut started = self
+            .dispatch_turn_releasing(
+                &id,
+                &runtime,
+                &dispatch_payload,
+                active_goal.clone(),
+                &mut no_guard,
+                &mut lifecycle_slot,
+            )
+            .await?;
+        started["conversationId"] = json!(id);
+        started["threadId"] = json!(id);
+        if goal_mode {
+            // 返回前复核实时轮次状态：若首轮极快完成并已被 finish_turn 清空，不得把已结束的旧目标回填给前端复活目标条。
+            let live_goal = {
+                let saved = self.saved.lock().await;
+                saved
+                    .conversations
+                    .get(&id)
+                    .filter(|conv| {
+                        conv.active()
+                            && conv.active_turn_id.as_deref() == started["turnId"].as_str()
+                            && !conv.goal.is_null()
+                    })
+                    .map(|conv| conv.goal.clone())
+            };
+            started["goal"] = live_goal.unwrap_or(Value::Null);
+            started["goalSubmission"] = json!({
+                "action": "create",
+                "threadId": id,
+                "phase": "complete",
+                "firstTurnAccepted": true,
+                "goalSet": "succeeded",
+            });
+        }
+        Ok(started)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn dispatch_turn(
+        self: &Arc<Self>,
+        thread_id: &str,
+        runtime: &Arc<ActiveRuntime>,
+        payload: &Value,
+    ) -> anyhow::Result<Value> {
+        let mut no_guard = None;
+        let mut no_lifecycle = None;
+        self.dispatch_turn_releasing(
+            thread_id,
+            runtime,
+            payload,
+            None,
+            &mut no_guard,
+            &mut no_lifecycle,
+        )
+        .await
+    }
+
+    pub(super) async fn dispatch_turn_releasing(
+        self: &Arc<Self>,
+        thread_id: &str,
+        runtime: &Arc<ActiveRuntime>,
+        payload: &Value,
+        turn_goal: Option<Value>,
+        guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+        lifecycle: &mut Option<tokio::sync::RwLockReadGuard<'_, ()>>,
+    ) -> anyhow::Result<Value> {
+        if self.has_pending_form(thread_id).await {
+            return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+        }
+        let blocks = {
+            let _stage = crate::send_timing::stage("agyBuildBlocksMs");
+            projection::build_prompt_blocks_async(payload, runtime.supports_image).await?
+        };
+        let now = now_ms();
+        let client_msg_id = payload["clientUserMessageId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let turn_id = format!("agy-turn-{}", uuid::Uuid::new_v4());
+        crate::send_timing::set_turn_id(&turn_id);
+
+        let mut user_content = Vec::new();
+        if let Some(text) = payload["prompt"].as_str().filter(|s| !s.trim().is_empty()) {
+            user_content.push(json!({ "type": "text", "text": text }));
+        }
+        for image in payload["images"].as_array().into_iter().flatten() {
+            if let Some(path) = image["localPath"].as_str() {
+                // 统一暂存原图直接记为 localImage 路径引用，既避免 SQLite 存档存入巨型 Base64，也由历史投影统一注册缩略图。
+                user_content.push(json!({ "type": "localImage", "path": path }));
+            } else if let Some(url) = image["dataUrl"].as_str() {
+                user_content.push(json!({ "type": "image", "url": url }));
+            }
+        }
+        let mut user_item = json!({
+            "id": format!("{turn_id}-user"),
+            "clientId": client_msg_id,
+            "type": "userMessage",
+            "content": user_content,
+            "sentAtMs": now,
+            "messageMetadata": {
+                "turnId": turn_id,
+                "messageId": format!("{turn_id}-user"),
+                // 执行中的轮次不可编辑；仅在轮次完成且空闲时由 displayed_turn_with_edit 对末条原始用户消息开放 `/rewind` 编辑。
+                "editable": false,
+            }
+        });
+        if payload["_namingInput"] == true {
+            // 取回编辑后按本次真正派发的原文统计，不能沿用入队时的旧文字。
+            user_item["_namingPrompt"] = crate::queue_input::naming_prompt(payload).clone();
+        }
+        if let Some(title_src) = payload.get("_quoteTitleSource") {
+            user_item["_quoteTitleSource"] = title_src.clone();
+        }
+        let turn = json!({
+            "id": turn_id,
+            "status": "inProgress",
+            "turnStartedAtMs": now,
+            "startedAt": now,
+            "items": [],
+            "_pendingUserItem": user_item,
+            "_pendingPrompts": 1,
+            "_generationTiming": crate::generation_metrics::GenerationTiming::new(&turn_id),
+        });
+
+        let (transcript_origin, expected_input, native_at_start) = {
+            let saved = self.saved.lock().await;
+            let c = saved.conversations.get(thread_id)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            if c.active() {
+                return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束或使用队列引导"));
+            }
+            let transcript_origin = c.transcript_origin_for_dispatch();
+            let expected = runtime.receipt_source.as_ref().filter(|_| c.native_id == runtime.native_session_id)
+                .and_then(|_| input_receipt::matchable_input(&blocks, &c.turns))
+                // 另一条在途或结果未知的队列消息也可能迟到落盘；同文时仍由原 ACP 请求确认（同时兼容原串与 `/goal` 规范化后双口径）。
+                .filter(|expected| !c.remote_queue.messages.iter().any(|m| m.id != client_msg_id
+                    && matches!(m.state.as_str(), "unknown" | "sending")
+                    && queue_payload_matches_expected_prompt(&m.payload, &expected.text)));
+            (transcript_origin, expected, c.native_id.clone())
+        };
+        let proof = {
+            let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
+            match (runtime.receipt_source.clone(), expected_input) {
+                (Some(source), Some(expected)) => source
+                    .baseline(transcript_origin)
+                    .await
+                    .map(|cursor| (cursor, expected)),
+                _ => None,
+            }
+        };
+        crate::send_timing::checkpoint("agy_receipt_probe_ready", json!({"ready":proof.is_some()}));
+        let (confirmation, received) = oneshot::channel();
+        {
+            let _stage = crate::send_timing::stage("agyPersistTurnMs");
+            let mut saved = self.saved.lock().await;
+            let c = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            if !c.can_accept_runtime_write() {
+                return Err(error(409, "临时侧边会话已关闭，无法继续发送"));
+            }
+            if c.active() || c.native_id != native_at_start {
+                return Err(error(409, "Antigravity 会话状态已改变，本条消息未派发"));
+            }
+            c.turns.push(turn.clone());
+            c.active_turn_id = Some(turn_id.clone());
+            let prev_mtime = c.local_transcript_mtime_ms;
+            let prev_len = c.local_transcript_len;
+            c.passive_wakeup
+                .mark_dirty_for_new_work(prev_mtime, prev_len);
+            // 失效持久化到 DB 的旧轮水位（运行期同源水位已保留在 passive_wakeup 中），
+            // 避免服务重启且冷启动预读返回 Unknown 时误将更早轮次的水位当作最新基线造成 Fail-Open。
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            let _ = self.bump_passive_settle_gen(thread_id);
+            if let Some(goal) = turn_goal.as_ref() {
+                c.goal = goal.clone();
+            }
+            c.updated_at = now;
+            c.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
+            self.persist_locked(&mut saved, Some(thread_id)).await?;
+            self.prompt_confirmations.lock().await.insert(
+                turn_id.clone(), (confirmation, crate::send_timing::current()));
+            let mut emitted_turn = turn.clone();
+            emitted_turn.as_object_mut().unwrap().remove("_pendingUserItem");
+            emitted_turn.as_object_mut().unwrap().remove("_pendingPrompts");
+            emitted_turn.as_object_mut().unwrap().remove("_generationTiming");
+            // 在释放 saved 写锁前同步发布快照与 turn/started，杜绝与前序 settle_passive_active 或后续通知乱序。
+            saved.publish_now();
+            self.publish(json!({
+                "method": "turn/started",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "turn": emitted_turn,
+                    "startedAtMs": now,
+                }
+            }));
+            if let Some(goal) = turn_goal {
+                // 严格在 spawn session/prompt 之前广播 thread/goal/updated，
+                // 确保绝对早于 finish_turn 的 thread/goal/cleared，避免极快结束的轮次复活残留目标条。
+                self.publish(json!({
+                    "method": "thread/goal/updated",
+                    "params": {
+                        "threadId": thread_id,
+                        "goal": goal,
+                    }
+                }));
+            }
+        }
+
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            controller
+                .send_timing_tracker
+                .register_current(thread_id, Some(&turn_id));
+        }
+
+        // 异步执行 ACP `session/prompt`，流式更新由 pump 实时投影并推送 SSE；完成后更新终态。
+        let service = self.clone();
+        let tid = thread_id.to_owned();
+        let active_turn_id = turn_id.clone();
+        let rt = runtime.clone();
+        let prompt_timing = crate::send_timing::current();
+        let (written, write_observed) = oneshot::channel();
+        let dispatched_at = now_ms();
+        // 独立原生任务继承本次计时；收到送达回执后仍保留 RPC 结束事件，不与后续请求串线。
+        tokio::spawn(crate::send_timing::optional_scope(prompt_timing, async move {
+            let prompt_res = rt.client.session_prompt_observing_write(&rt.native_session_id, blocks, Some(written)).await;
+            let session_missing = prompt_res
+                .as_ref()
+                .err()
+                .is_some_and(acp::is_session_not_found);
+            if prompt_res.is_ok() {
+                service.confirm_turn_message(&tid, &active_turn_id, "prompt_complete").await;
+            }
+            // 无论成功路径因会话变化提前返回还是 RPC 失败，都须结清确认通道，防止等待方挂死；
+            // 明确原生拒绝保留 outcome_unknown=false，连接中断等未知终态保持 outcome_unknown=true。
+            if let Some((sender, _)) = service.prompt_confirmations.lock().await.remove(&active_turn_id) {
+                let api = match &prompt_res {
+                    Err(failure) => failure.downcast_ref::<ApiError>().cloned()
+                        .unwrap_or_else(|| ApiError::new(503, failure.to_string())),
+                    Ok(_) => {
+                        let mut err = ApiError::new(503, "Antigravity 消息送达结果待核对，未自动重发");
+                        err.outcome_unknown = true;
+                        err
+                    }
+                };
+                let _ = sender.send(Err(api));
+            }
+            let should_evict = service
+                .finish_turn_checking_missing_session(&tid, &active_turn_id, prompt_res, session_missing)
+                .await;
+            if should_evict {
+                service
+                    .evict_stale_runtime_on_missing_session(&tid, &rt)
+                    .await;
+            }
+        }));
+
+        // 轮次已持久化并交给原生 ACP：此时才释放会话锁与生命周期锁（pre-commit 失败路径保持持锁供调用方原子回滚）。
+        guard.take();
+        lifecycle.take();
+
+        // 遵循产品规范“等待时长本身不触发回执提示”：15 秒仅限制本地转录快速核对预算，
+        // 超预算后继续等待原 ACP 首段输出、审批/问答、完成或真正断线（由外层回执 40 秒窗口返回 pending），
+        // 不再把存活连接上的慢首包提前转为 outcome_unknown。
+        let mut received = received;
+        let verify = async {
+            let matched = input_receipt::verify(proof, write_observed, dispatched_at, false).await;
+            matched
+                && runtime.client.is_live()
+                && self.runtimes.lock().await.get(thread_id)
+                    .is_some_and(|rt| Arc::ptr_eq(rt, runtime))
+        };
+        let outcome = {
+            let _stage = crate::send_timing::stage("agyWaitConfirmationMs");
+            tokio::select! {
+                biased;
+                result = &mut received => result,
+                matched = verify => {
+                    if matched {
+                        self.confirm_matching_turn_message(thread_id, &turn_id, Some(&runtime.native_session_id), "transcript_receipt").await;
+                    }
+                    received.await
+                },
+            }
+        };
+        match outcome {
+            Ok(Ok(confirm_by)) => {
+                crate::send_timing::set_confirm_by(confirm_by);
+                crate::send_timing::checkpoint("agy_delivery_confirmed", json!({"confirmBy":confirm_by}));
+            }
+            Ok(Err(err)) => {
+                crate::send_timing::set_confirm_by("error");
+                return Err(err.into());
+            }
+            Err(_) => {
+                crate::send_timing::set_confirm_by("channel_closed");
+                let mut failure = ApiError::new(503, "Antigravity 消息送达结果待核对，未自动重发");
+                failure.outcome_unknown = true;
+                return Err(failure.into());
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "clientUserMessageId": client_msg_id,
+            "confirmed": true,
+            "deliveryState": "accepted",
+            "item": user_item,
+            "backend": "antigravity",
+        }))
+    }
+
+    pub(super) async fn confirm_active_turn_message(&self, thread_id: &str, confirm_by: &'static str) {
+        // 流式通知只读取当前轮次标识，走只读快照避免与写锁竞争或复制整段会话历史。
+        let turn_id = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(thread_id)
+            .and_then(|c| c.active_turn_id.clone());
+        if let Some(turn_id) = turn_id {
+            self.confirm_turn_message(thread_id, &turn_id, confirm_by).await;
+        }
+    }
+
+    pub(super) async fn confirm_turn_message(&self, thread_id: &str, turn_id: &str, confirm_by: &'static str) {
+        self.confirm_matching_turn_message(thread_id, turn_id, None, confirm_by).await;
+    }
+
+    pub(super) async fn confirm_matching_turn_message(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        native: Option<&str>,
+        confirm_by: &'static str,
+    ) {
+        let timing = self.prompt_confirmations.lock().await.get(turn_id).and_then(|(_, timing)| timing.clone());
+        let item = {
+            let lock_started = Instant::now();
+            let mut saved = self.saved.lock().await;
+            if let Some(timing) = &timing {
+                timing.add_stage_duration("agyConfirmationLockWaitMs", lock_started.elapsed());
+            }
+            let Some(c) = saved
+                .conversations
+                .get_mut(thread_id)
+                .filter(|c| c.can_accept_runtime_write())
+            else {
+                return;
+            };
+            if native.is_some_and(|id| c.native_id != id || c.active_turn_id.as_deref() != Some(turn_id)) { return; }
+            let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) else { return };
+            if native.is_some() && (turn["_pendingPrompts"] != 1 || turn["_promptError"].is_object()) { return; }
+            let Some(item) = turn.as_object_mut().and_then(|t| t.remove("_pendingUserItem")) else { return };
+            if let Some(timing) = &timing {
+                timing.checkpoint("agy_confirmation_evidence", json!({"confirmBy":confirm_by}));
+            }
+            turn["items"].as_array_mut().unwrap().insert(0, item.clone());
+            if let Some(client_id) = item["clientId"].as_str() {
+                c.remote_queue.confirm_sent(client_id);
+            }
+            // 侧边会话首条有效文字消息确认后，先按前 15 个 Unicode 码点生成默认名（对齐 Codex 侧边规范），
+            // 已有自定义名或图片/空文字不覆盖。
+            let mut side_auto_title: Option<String> = None;
+            if let Some(side) = c.side.as_mut()
+                && !side.initial_title_applied
+                && c.title == sides::SIDE_DEFAULT_TITLE
+                && let Some(text) = item["_quoteTitleSource"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| sides::extract_user_item_text(&item))
+            {
+                let fallback = crate::conversation_naming::side_title_from_message(&text);
+                if !fallback.is_empty() {
+                    c.title = fallback.clone();
+                    side.initial_title_applied = true;
+                    side.default_title_fallback = Some(fallback.clone());
+                    side_auto_title = Some(fallback);
+                }
+            }
+            let persist_started = Instant::now();
+            let persisted = self.persist_locked(&mut saved, Some(thread_id)).await.is_ok();
+            if let Some(timing) = &timing {
+                timing.add_stage_duration("agyConfirmationPersistMs", persist_started.elapsed());
+                timing.checkpoint("agy_confirmation_saved", json!({"ok":persisted}));
+            }
+            (item, side_auto_title)
+        };
+        let (item, side_auto_title) = item;
+        if let Some(title) = side_auto_title {
+            self.publish(json!({
+                "method": "thread/name/updated",
+                "params": { "threadId": thread_id, "name": title, "title": title }
+            }));
+        }
+        self.publish(json!({"method":"item/updated",
+            "params":{"threadId":thread_id,"turnId":turn_id,"item":item}}));
+        if let Some(prompt) = item["_namingPrompt"].as_str()
+            && let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            controller.conversation_naming.accepted_existing(thread_id,
+                &json!({"threadId":thread_id,"clientUserMessageId":item["clientId"],"prompt":prompt}),
+                &json!({"ok":true,"threadId":thread_id,"clientUserMessageId":item["clientId"],
+                    "confirmed":true,"deliveryState":"accepted"}));
+        }
+        if let Some((sender, _)) = self.prompt_confirmations.lock().await.remove(turn_id) {
+            let _ = sender.send(Ok(confirm_by));
+        }
+        self.queue_changed(thread_id).await;
+    }
+
+    pub(super) async fn finish_turn(&self, thread_id: &str, turn_id: &str, result: anyhow::Result<Value>) {
+        let _ = self
+            .finish_turn_checking_missing_session(thread_id, turn_id, result, false)
+            .await;
+    }
+
+    /// 结束一笔在途 prompt 并在最后一个 `_pendingPrompts` 归零时收尾轮次；
+    /// 返回本次收尾后是否曾命中 ACP `-32002`（会话不存在），供调用方在轮次完全空闲后摘除失效运行时。
+    pub(super) async fn finish_turn_checking_missing_session(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        result: anyhow::Result<Value>,
+        session_missing_hint: bool,
+    ) -> bool {
+        if self.deletions.confirmed_thread(thread_id) {
+            self.clear_turn_steering_signals(turn_id);
+            return false;
+        }
+        // 引导复用原轮次；前一个 prompt 提前返回时仍等待所有在途 prompt，避免把继续执行显示为空闲。
+        let clean_end_turn = matches!(
+            &result,
+            Ok(value) if value["stopReason"].as_str().unwrap_or("end_turn") == "end_turn"
+        );
+        let mut notify_superseded = false;
+        let (result, turn_missing_session) = {
+            let mut saved = self.saved.lock().await;
+            let Some(turn) = saved
+                .conversations
+                .get_mut(thread_id)
+                .filter(|c| c.can_accept_runtime_write())
+                .and_then(|c| c.turns.iter_mut().find(|t| t["id"] == turn_id))
+            else {
+                drop(saved);
+                self.clear_turn_steering_signals(turn_id);
+                return false;
+            };
+            if session_missing_hint {
+                turn["_sessionMissing"] = json!(true);
+            }
+            match result {
+                Ok(value) => {
+                    if value["usage"].is_object() {
+                        turn["_promptUsage"] = value["usage"].clone();
+                        turn["_agyPromptUsageResponses"] = json!(
+                            turn["_agyPromptUsageResponses"].as_u64().unwrap_or(0).saturating_add(1));
+                    }
+                    if matches!(value["stopReason"].as_str(), Some("cancelled" | "canceled")) {
+                        turn["_promptStop"] = value["stopReason"].clone();
+                    }
+                }
+                // 原生最终错误连同来源一起保存，重进会话仍显示原文；不把 CLI 内部重试日志投影为失败。
+                Err(err) => {
+                    if acp::is_session_not_found(&err) {
+                        turn["_sessionMissing"] = json!(true);
+                    }
+                    turn["_promptError"] = acp::turn_error(&err);
+                }
+            }
+            let remaining = turn["_pendingPrompts"].as_u64().unwrap_or(1).saturating_sub(1);
+            turn["_pendingPrompts"] = json!(remaining);
+            if remaining > 0 {
+                // 官方 `agy acp` 受理运行中引导后（FinishSteer），会立即让前序在途 session/prompt 以 end_turn 返回；
+                // 仅当本次是干净 end_turn、本轮未请求手动停止且无报错时，才向在途引导发出让位信号。
+                notify_superseded = clean_end_turn
+                    && turn["_stopRequested"] != true
+                    && !turn["_promptError"].is_object();
+                let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+                drop(saved);
+                if notify_superseded {
+                    self.notify_turn_prompt_superseded(turn_id);
+                }
+                return false;
+            }
+            let turn_missing_session = turn
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_sessionMissing"))
+                .is_some_and(|v| v == true);
+            // 回执观察期结束后才返回原生拒绝，也要让同一条消息的只读查询结案。已经有接受证据或仅断线均不能据此判拒绝。
+            if let Some(pending) = turn.as_object_mut().unwrap().remove("_pendingUserItem")
+                && turn["_promptError"]["source"] == "antigravity" && pending["clientId"].is_string() {
+                turn["_rejectedInputId"] = pending["clientId"].clone();
+            }
+            let outcome = if turn["_promptError"].is_object() {
+                Err(turn["_promptError"].clone())
+            } else {
+                Ok(json!({"stopReason":turn["_promptStop"].as_str().unwrap_or("end_turn"),"usage":turn["_promptUsage"]}))
+            };
+            (outcome, turn_missing_session)
+        };
+        let _ = notify_superseded;
+        self.clear_turn_steering_signals(turn_id);
+        let now = now_ms();
+        let ended = result.is_err() || result.as_ref().is_ok_and(|value|
+            matches!(value["stopReason"].as_str(), Some("cancelled" | "canceled")));
+        if ended {
+            let pending = self.requests.lock().await.get(thread_id).cloned().unwrap_or_default();
+            for (id, request) in pending.into_iter().filter(|(_, request)|
+                request.is_form() && request.turn_id.as_deref() == Some(turn_id)) {
+                let _ = self.cancel_pending_request(thread_id, &id, &request).await;
+            }
+        }
+        // 用户要求问答不会随轮次结束消失：表单仅在原生答复写入、明确取消或所属连接失效后移除。
+        let removed_requests = {
+            let mut all = self.requests.lock().await;
+            if let Some(requests) = all.get_mut(thread_id) {
+                let before = requests.len();
+                // 旧轮次迟到的结束结果不能清除下一轮的审批或问答。
+                requests.retain(|_, request| request.is_form() || request.turn_id.as_deref() != Some(turn_id));
+                let removed = before != requests.len();
+                if requests.is_empty() { all.remove(thread_id); }
+                removed
+            } else { false }
+        };
+        if removed_requests {
+            self.requests_changed(thread_id).await;
+        }
+        let (final_turn, token_usage_event, goal_event) = {
+            let mut saved = self.saved.lock().await;
+            let Some(c) = saved
+                .conversations
+                .get_mut(thread_id)
+                .filter(|c| c.can_accept_runtime_write())
+            else {
+                return false;
+            };
+            let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) else {
+                if c.active_turn_id.as_deref() == Some(turn_id) {
+                    c.active_turn_id = None;
+                }
+                return turn_missing_session;
+            };
+            let (status, error_obj, interrupted, failed, prompt_usage) = match result {
+                Ok(value) => {
+                    let stop = value["stopReason"].as_str().unwrap_or("end_turn");
+                    // 停止通知写入成功也不等于轮次已取消；与停止同时自然结束时保留原生完成结果。
+                    let was_cancelled = matches!(stop, "cancelled" | "canceled");
+                    let usage = value.get("usage").filter(|u| u.is_object()).cloned();
+                    if was_cancelled {
+                        ("interrupted", Value::Null, true, false, usage)
+                    } else {
+                        ("completed", Value::Null, false, false, usage)
+                    }
+                }
+                Err(error_obj) => (
+                    "failed",
+                    error_obj,
+                    false,
+                    true,
+                    None,
+                ),
+            };
+            turn["status"] = json!(status);
+            turn["turnCompletedAtMs"] = json!(now);
+            turn["completedAt"] = json!(now);
+            if !error_obj.is_null() {
+                turn["error"] = error_obj;
+            }
+            projection::finalize_turn_items(turn, failed, interrupted, now);
+
+            let mut usage_ev = None;
+            if let Some(mut u) = prompt_usage
+                && projection::normalize_usage_update(&u).is_some()
+            {
+                u["lastObservedAtMs"] = json!(now);
+                u["source"] = json!("prompt");
+                u["turnId"] = turn["id"].clone();
+                // UI-002：只给已确认单次 prompt 的最终回执授予本轮覆盖，旧存量数字和
+                // 多 prompt 共用轮次均不能靠取最大值冒充全轮；后者等待原生逐调用账本。
+                let single = turn["_agyPromptUsageResponses"].as_u64() == Some(1)
+                    && turn["items"].as_array().into_iter().flatten()
+                        .filter(|i| i["type"] == "userMessage").count() == 1;
+                u["promptScope"] = json!(if single { "single" } else { "unknown" });
+                if !c.model.is_empty() {
+                    u["model"] = json!(c.model);
+                }
+                turn["_acpUsage"] = u.clone();
+                // PromptResponse.usage 是整轮所有模型调用的累计总和，不能覆盖单次请求上下文占用 c.token_usage.last；
+                // 仅当原生明确提供上下文占用（used）或窗口容量（size）时才更新上下文视图并广播。
+                if let Some(normalized) = projection::normalize_context_usage_from_prompt(&u) {
+                    let merged = projection::merge_token_usage(&c.token_usage, &normalized, &c.model);
+                    c.token_usage = merged.clone();
+                    usage_ev = Some((merged, c.model.clone(), c.config.instance_id()));
+                }
+            }
+
+            if c.active_turn_id.as_deref() == Some(turn_id) {
+                c.active_turn_id = None;
+            }
+            // 受管轮次由用户手动停止结束时同步写入停止冷却时间戳，阻止紧随其后的迟到审批被误放行。
+            if interrupted || turn["_stopRequested"] == true {
+                c.passive_wakeup.recent_stopped_at_ms = Some(now);
+            }
+            // 不在 finish_turn 提前清零 rewound_transcript_len：ACP PromptResponse 可能先于 JSONL 落盘，
+            // 仅在 sync_local_transcript_from_root 确认文件长度严格增长超过回退水位后才解除保护。
+            c.updated_at = now;
+            c.unread = true;
+            // 官方 `agy acp` 经 agent_message_chunk 下发错误后常以 end_turn 收尾；若本轮末项本身即为实时错误，
+            // 同样视为执行出错并按错误项专属键暂停队列，绝不把报错当正常回复继续派发后续排队消息。
+            let acp_error_key = turn_ended_with_acp_error_key(turn, 0);
+            if failed || interrupted || !turn["error"].is_null() {
+                c.remote_queue.pause_for_error(
+                    turn_id,
+                    "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
+                );
+            } else if let Some(error_key) = acp_error_key {
+                c.remote_queue.pause_for_error(
+                    &error_key,
+                    "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
+                );
+            }
+            // 用户确认方案 A（2026-12-01）：Antigravity ACP 不上报目标状态，原生 `/goal` 仅覆盖当前这一轮；
+            // 本轮无论完成、失败还是中断，结束时立即清除单轮运行态目标并通知前端移除只读目标条。
+            let goal_cleared = !c.goal.is_null();
+            if goal_cleared {
+                c.goal = Value::Null;
+            }
+            let turn_snapshot = turn.clone();
+            let has_waiting = self
+                .requests
+                .lock()
+                .await
+                .get(thread_id)
+                .is_some_and(|m| !m.is_empty());
+            let displayed = c.displayed_turn_with_edit(&turn_snapshot, !has_waiting && !c.is_side());
+            let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+            // 在释放 saved 写锁前同步发布快照与 turn/completed，确保紧随其后的被动唤醒 thread/status/changed(active) 绝不抢先到达。
+            saved.publish_now();
+            if goal_cleared {
+                self.publish(json!({
+                    "method": "thread/goal/cleared",
+                    "params": { "threadId": thread_id }
+                }));
+            }
+            self.publish(json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "turn": displayed,
+                    "completedAtMs": now,
+                }
+            }));
+            (displayed, usage_ev, goal_cleared)
+        };
+        let _ = goal_event;
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            controller.conversation_naming.on_turn_settled(
+                thread_id,
+                crate::conversation_naming::SettledTurn::from_turn(&final_turn, Some(turn_id)),
+            );
+        }
+
+        if let Some((usage, model, inst_id)) = token_usage_event {
+            let effective = projection::apply_configured_context_window(
+                &usage,
+                &model,
+                self.configured_context_window(&inst_id),
+            );
+            self.publish(json!({
+                "method": "thread/tokenUsage/updated",
+                "params": { "threadId": thread_id, "tokenUsage": effective }
+            }));
+        }
+        let needs_post_turn_subagent_bind =
+            subagents::turns_have_unbound_subagent_cards(std::slice::from_ref(&final_turn));
+        if needs_post_turn_subagent_bind {
+            self.spawn_live_subagent_bind(thread_id);
+        }
+        self.spawn_capture_idle_transcript_tail(thread_id);
+        self.queue_changed(thread_id).await;
+        turn_missing_session
+    }
+
+    pub(super) async fn deliver_queued(
+        self: &Arc<Self>,
+        id: &str,
+        msg: queue::QueuedMessage,
+        allow_steering: bool,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        lifecycle: tokio::sync::RwLockReadGuard<'_, ()>,
+    ) -> anyhow::Result<Value> {
+        let mut steering_dispatched = false;
+        let mut waiting_for_form = false;
+        let mut deferred_for_active = false;
+        // 仅在 msg.direct 命中明确的活跃受限态（压缩/审批表单/被动唤醒/低版本不支持/运行中抢占）时置 true，
+        // 绝不对已关闭侧边或空闲态 409 误晋升为可见排队项。
+        let mut direct_restricted_fallback = false;
+        // 严格遵守全局锁序 `lifecycle_gate -> thread_lock`：调用方已先取 lifecycle 再取 guard，
+        // 在真正提交轮次或移交 steering 前始终保持两者持锁，确保 pre-commit 409 回滚原子且与关停/并发命令互斥。
+        let mut guard_slot = Some(guard);
+        let mut lifecycle_slot = Some(lifecycle);
+        let result = async {
+            anyhow::ensure!(self.is_accepting(), "远程服务正在关闭，Antigravity 操作尚未派发");
+            let mut c = self.conversation(id).await?;
+            // 入口表单守卫置于 async 块内，确保 msg.direct 在活跃态命中表单时走原子晋升入队、空闲态走未送达清理，绝不遗留僵尸 direct 项。
+            if self.has_pending_form(id).await {
+                waiting_for_form = true;
+                direct_restricted_fallback = msg.direct && c.active();
+                return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+            }
+            if let Some(reason) = c.side.as_ref().and_then(|s| s.readonly_reason()) {
+                return Err(error(409, reason));
+            }
+            if msg.compact {
+                if c.active() || c.compacting() {
+                    deferred_for_active = true;
+                    return Err(error(409, "手动压缩需等待当前任务结束，不能引导执行"));
+                }
+                {
+                    let mut saved = self.saved.lock().await;
+                    let conv = saved
+                        .conversations
+                        .get_mut(id)
+                        .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                    if conv.active() || conv.compacting() {
+                        deferred_for_active = true;
+                        return Err(error(409, "手动压缩需等待当前任务结束，不能引导执行"));
+                    }
+                    conv.remote_queue.mark_sending(&msg.id)?;
+                    self.persist_locked(&mut saved, None).await?;
+                }
+                self.queue_changed(id).await;
+                let mut response = match self.start_compaction(id, &msg.payload).await {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        if err
+                            .downcast_ref::<ApiError>()
+                            .is_some_and(|e| e.code == 409 && !e.outcome_unknown)
+                        {
+                            let mut saved = self.saved.lock().await;
+                            if let Some(conv) = saved.conversations.get_mut(id) {
+                                conv.remote_queue.requeue_sending(&msg.id);
+                                let _ = self.persist_locked(&mut saved, None).await;
+                            }
+                            deferred_for_active = true;
+                        }
+                        return Err(err);
+                    }
+                };
+                {
+                    let mut saved = self.saved.lock().await;
+                    if let Some(conv) = saved.conversations.get_mut(id) {
+                        conv.remote_queue.confirm_sent(&msg.id);
+                        self.persist_locked(&mut saved, None).await?;
+                    }
+                }
+                response["messageId"] = json!(msg.id);
+                response["confirmed"] = json!(true);
+                response["deliveryState"] = json!("accepted");
+                return Ok(response);
+            }
+            // 无论空闲派发还是运行中 steerQueued 引导，均在派发前拦截非法 /goal 控制子命令，
+            // 并禁止临时侧边借 editQueued / 队列绕过目标模式禁用边界；同时对合法 `/goal <目标>` 提前去除前导空白。
+            let effective_queued_payload = match parse_antigravity_goal_prompt(&msg.payload) {
+                Some(AgyGoalCommand::UnsupportedControl) => {
+                    return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+                }
+                Some(AgyGoalCommand::Set(_)) if c.side_ephemeral() == Some(true) => {
+                    return Err(error(409, "临时侧边会话不支持目标模式"));
+                }
+                Some(AgyGoalCommand::Set(_)) => normalize_leading_goal_prompt_payload(&msg.payload),
+                None => msg.payload.clone(),
+            };
+            if !c.is_side()
+                && !c.active()
+                && let Some(mode) = effective_queued_payload["permissionMode"].as_str()
+            {
+                c.permission_mode = Some(mode.to_owned());
+            }
+            // 被动唤醒态下并无受管 session/prompt 在途，提前拒绝立即引导并保留队列为 queued，不得误触发 delivery_failed 暂停整条队列。
+            if allow_steering && c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
+                deferred_for_active = true;
+                direct_restricted_fallback = msg.direct;
+                return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
+            }
+            let (runtime, _) = self.ensure_runtime(&c, false).await?;
+            crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
+            if let Some(timing) = crate::send_timing::current() {
+                timing.set_input(&effective_queued_payload, &msg.id);
+            }
+            let blocks = {
+                let _stage = crate::send_timing::stage("agyBuildBlocksMs");
+                projection::build_prompt_blocks_async(&effective_queued_payload, runtime.supports_image).await?
+            };
+            // 异步准备后重读当前轮次，不能按点击时的旧状态取消任务或错误引导。
+            c = self.conversation(id).await?;
+            if c.compacting() {
+                deferred_for_active = true;
+                direct_restricted_fallback = msg.direct;
+                return Err(error(
+                    409,
+                    if msg.direct {
+                        "压缩期间暂不支持引导，消息已加入排队"
+                    } else {
+                        "压缩期间不能引导消息"
+                    },
+                ));
+            }
+            if self.has_pending_form(id).await {
+                waiting_for_form = true;
+                direct_restricted_fallback = msg.direct && c.active();
+                return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+            }
+            // 用户拍板（OPT-003，2026-12-08）：执行中直发引导（msg.direct）遇普通工具审批或问答等待时统一静默降级入队。
+            if msg.direct
+                && self
+                    .requests
+                    .lock()
+                    .await
+                    .get(id)
+                    .is_some_and(|map| !map.is_empty())
+            {
+                waiting_for_form = true;
+                direct_restricted_fallback = c.active();
+                return Err(error(409, "当前有待处理审批或问答，消息已加入排队"));
+            }
+            if allow_steering && c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
+                deferred_for_active = true;
+                direct_restricted_fallback = msg.direct;
+                return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
+            }
+            let receipt_prep = if c.active_turn_id.is_some() && allow_steering && runtime.supports_steering {
+                let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
+                Some(self.steering_receipt(&c, &runtime, &blocks, &msg.id).await)
+            } else { None };
+            crate::send_timing::checkpoint(
+                "agy_receipt_probe_ready",
+                json!({"ready":receipt_prep.as_ref().is_some_and(|p| p.verify_proof.is_some())}),
+            );
+            let active = {
+                let _stage = crate::send_timing::stage("agyPersistTurnMs");
+                let mut saved = self.saved.lock().await;
+                let c = saved.conversations.get_mut(id).ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                if let Some(reason) = c.side.as_ref().and_then(|s| s.readonly_reason()) {
+                    return Err(error(409, reason));
+                }
+                // OPT-003 消除 steering_receipt 异步探测窗口（最长 350ms）内的 TOCTOU：
+                // 严格按全局锁序 `saved -> requests` 在 mark_sending 之前二次复核实时表单与审批状态。
+                let (has_live_form, has_any_request) = {
+                    let requests = self.requests.lock().await;
+                    let has_form_req = requests
+                        .get(id)
+                        .is_some_and(|map| map.values().any(PendingRequest::is_form));
+                    let has_any = requests.get(id).is_some_and(|map| !map.is_empty());
+                    (
+                        has_form_req || (runtime.client.is_live() && runtime.has_pending_elicitation()),
+                        has_any,
+                    )
+                };
+                if has_live_form {
+                    waiting_for_form = true;
+                    direct_restricted_fallback = msg.direct && c.active();
+                    return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+                }
+                if msg.direct && c.active() && has_any_request {
+                    waiting_for_form = true;
+                    direct_restricted_fallback = true;
+                    return Err(error(409, "当前有待处理审批或问答，消息已加入排队"));
+                }
+                let active_turn_idx = if c.active() {
+                    if c.compacting() {
+                        deferred_for_active = true;
+                        direct_restricted_fallback = msg.direct;
+                        return Err(error(
+                            409,
+                            if msg.direct {
+                                "压缩期间暂不支持引导，消息已加入排队"
+                            } else {
+                                "压缩期间不能引导消息"
+                            },
+                        ));
+                    }
+                    if !allow_steering || !runtime.supports_steering {
+                        deferred_for_active = true;
+                        direct_restricted_fallback = msg.direct;
+                        return Err(error(409, "当前 Antigravity 不支持运行中引导，消息已保留，请等待本轮结束"));
+                    }
+                    // 被动唤醒态下并无受管 session/prompt 在途，不能递增 _pendingPrompts 走常规引导，避免计数永不归零。
+                    if c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
+                        deferred_for_active = true;
+                        direct_restricted_fallback = msg.direct;
+                        return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
+                    }
+                    let Some(idx) = c.turns.iter().position(|t| Some(t["id"].as_str().unwrap_or("")) == c.active_turn_id.as_deref()) else {
+                        deferred_for_active = true;
+                        direct_restricted_fallback = msg.direct;
+                        return Err(error(409, "当前轮次状态待核对，消息已保留"));
+                    };
+                    Some(idx)
+                } else { None };
+                // 先通过 mark_sending 校验后再修改 turn 字段，避免 mark_sending 失败留下半成品内存态。
+                c.remote_queue.mark_sending(&msg.id)?;
+                let mut prev_pending_prompts = None;
+                let active_meta = active_turn_idx.map(|idx| {
+                    let turn = &mut c.turns[idx];
+                    let prev = turn["_pendingPrompts"].as_u64().unwrap_or(1);
+                    prev_pending_prompts = Some((idx, prev));
+                    turn["_pendingPrompts"] = json!(prev + 1);
+                    // ACP 引导与原请求共用输出通道且缺少逐请求身份；不能把交错输出合成可靠生成时长。
+                    crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
+                    turn["id"].as_str().unwrap().to_owned()
+                });
+                if let Err(err) = self.persist_locked(&mut saved, Some(id)).await {
+                    // persist_locked 失败时会保留内存 turns；此处必须回滚未实际派发的 _pendingPrompts 增量，
+                    // 防止原在途 prompt 结束后 remaining 永不归零而卡死在 inProgress。
+                    if let Some((idx, prev)) = prev_pending_prompts
+                        && let Some(conv) = saved.conversations.get_mut(id)
+                        && let Some(turn) = conv.turns.get_mut(idx)
+                    {
+                        turn["_pendingPrompts"] = json!(prev);
+                        saved.publish_now();
+                    }
+                    return Err(err);
+                }
+                // 落盘成功后仍在 saved 写锁内拍下前序 prompt 让位基准，避免失败泄漏孤儿信号条目且不漏收通知。
+                active_meta.map(|tid| {
+                    let superseded = self.subscribe_turn_superseded(&tid);
+                    (tid, superseded)
+                })
+            };
+            if !msg.direct {
+                self.queue_changed(id).await;
+            }
+            let mut response = if let Some((turn_id, (superseded_rx, superseded_before))) = active {
+                crate::send_timing::set_turn_id(&turn_id);
+                // 用户要求（2026-12-07）ACP 内采用双层状态模型 + 秒级接单（不强杀慢步骤）：
+                // 收到本条原生转录落盘证据或前序 prompt 正常让位信号即返回送达，原 RPC 继续处理执行终态。
+                // 释放会话锁与生命周期锁，等待接收或最终回执期间审批、停止及服务退出仍可使用。
+                guard_slot.take();
+                lifecycle_slot.take();
+                steering_dispatched = true;
+                let prep = receipt_prep.unwrap_or_else(|| steering::SteeringReceiptPrep {
+                    verify_proof: None,
+                    promotion_cursor: None,
+                    promotion_matcher: input_receipt::promotion_matcher_for_blocks(&blocks, None),
+                });
+                let mut steering_msg = msg.clone();
+                steering_msg.payload = effective_queued_payload.clone();
+                let mut steered_resp = self
+                    .deliver_steering(
+                        id.to_owned(),
+                        runtime,
+                        steering_msg,
+                        turn_id,
+                        blocks,
+                        prep,
+                        superseded_rx,
+                        superseded_before,
+                    )
+                    .await?;
+                steered_resp["steered"] = json!(true);
+                return Ok(steered_resp);
+            } else {
+                // 转录基线准备期间原任务可能刚结束；派发前同步可能存在的外部 CLI 新增轮次，
+                // 再按最新空闲状态重新应用这条消息的模型和权限，避免中间轮次被后续托管轮次越过。
+                self.sync_local_transcript_before_write(id).await;
+                let mut current = self.conversation(id).await?;
+                if let Some(reason) = current.side.as_ref().and_then(|s| s.readonly_reason()) {
+                    return Err(error(409, reason));
+                }
+                if current.active() {
+                    let mut saved = self.saved.lock().await;
+                    if let Some(conv) = saved.conversations.get_mut(id) {
+                        conv.remote_queue.requeue_sending(&msg.id);
+                        let _ = self.persist_locked(&mut saved, None).await;
+                    }
+                    deferred_for_active = true;
+                    direct_restricted_fallback = msg.direct;
+                    return Err(error(409, "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束"));
+                }
+                let queued_goal = match parse_antigravity_goal_prompt(&msg.payload) {
+                    Some(AgyGoalCommand::UnsupportedControl) => {
+                        return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+                    }
+                    Some(AgyGoalCommand::Set(_)) if current.side_ephemeral() == Some(true) => {
+                        return Err(error(409, "临时侧边会话不支持目标模式"));
+                    }
+                    Some(AgyGoalCommand::Set(objective))
+                        if self
+                            .native_goal_supported(&current.config, &current.cwd, current.supports_native_goal)
+                            .await =>
+                    {
+                        Some(build_antigravity_turn_goal(&objective, now_ms()))
+                    }
+                    _ => None,
+                };
+                let (prev_model, prev_effort, prev_mode, prev_perm_rev, prev_compaction_restore) = (
+                    current.model.clone(),
+                    current.effort.clone(),
+                    current.permission_mode.clone(),
+                    current.permission_revision,
+                    current.compaction_model_restore.clone(),
+                );
+                if !current.is_side()
+                    && let Some(mode) = msg.payload["permissionMode"].as_str()
+                {
+                    current.permission_mode = Some(mode.to_owned());
+                }
+                let (runtime, _) = self.ensure_runtime(&current, false).await?;
+                if self.conversation(id).await?.active() {
+                    let mut saved = self.saved.lock().await;
+                    if let Some(conv) = saved.conversations.get_mut(id) {
+                        conv.remote_queue.requeue_sending(&msg.id);
+                        let _ = self.persist_locked(&mut saved, None).await;
+                    }
+                    deferred_for_active = true;
+                    direct_restricted_fallback = msg.direct;
+                    return Err(error(409, "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束"));
+                }
+                if let Err(err) = Self::apply_acp_options(&runtime, &mut current, &msg.payload).await {
+                    if acp::is_session_not_found(&err) {
+                        self.evict_stale_runtime_on_missing_session(id, &runtime)
+                            .await;
+                    }
+                    if err
+                        .downcast_ref::<ApiError>()
+                        .is_some_and(|e| e.code == 409 && !e.outcome_unknown)
+                    {
+                        Self::restore_acp_options(
+                            &runtime,
+                            &prev_model,
+                            &prev_effort,
+                            prev_mode.as_deref(),
+                            &current,
+                        )
+                        .await;
+                        let mut saved = self.saved.lock().await;
+                        if let Some(conv) = saved.conversations.get_mut(id) {
+                            conv.remote_queue.requeue_sending(&msg.id);
+                            if msg.direct && conv.can_accept_runtime_write() && conv.active() {
+                                direct_restricted_fallback = true;
+                            }
+                            let _ = self.persist_locked(&mut saved, None).await;
+                        }
+                        deferred_for_active = !msg.direct || direct_restricted_fallback;
+                    }
+                    return Err(err);
+                }
+                let became_active_before_dispatch = {
+                    let mut saved = self.saved.lock().await;
+                    let conv = saved
+                        .conversations
+                        .get_mut(id)
+                        .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                    if let Some(reason) = conv.side.as_ref().and_then(|s| s.readonly_reason()) {
+                        return Err(error(409, reason));
+                    }
+                    if conv.active() {
+                        conv.remote_queue.requeue_sending(&msg.id);
+                        let _ = self.persist_locked(&mut saved, None).await;
+                        true
+                    } else {
+                        conv.model = current.model.clone();
+                        conv.effort = current.effort.clone();
+                        conv.permission_mode = current.permission_mode.clone();
+                        conv.permission_revision = current.permission_revision;
+                        conv.compaction_model_restore = current.compaction_model_restore.clone();
+                        self.persist_locked(&mut saved, None).await?;
+                        false
+                    }
+                };
+                if became_active_before_dispatch {
+                    Self::restore_acp_options(
+                        &runtime,
+                        &prev_model,
+                        &prev_effort,
+                        prev_mode.as_deref(),
+                        &current,
+                    )
+                    .await;
+                    deferred_for_active = true;
+                    direct_restricted_fallback = msg.direct;
+                    return Err(error(409, "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束"));
+                }
+                let dispatch_payload = if queued_goal.is_some() {
+                    normalize_leading_goal_prompt_payload(&msg.payload)
+                } else {
+                    msg.payload.clone()
+                };
+                match self
+                    .dispatch_turn_releasing(
+                        id,
+                        &runtime,
+                        &dispatch_payload,
+                        queued_goal,
+                        &mut guard_slot,
+                        &mut lifecycle_slot,
+                    )
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        // guard_slot 仍为 Some 即精确证明尚未提交轮次且全程持有 thread_lock 与 lifecycle_gate：
+                        // 在持锁状态下原子恢复 ACP 选项、会话配置与队列状态，绝不误暂停整条队列或与并发命令竞态。
+                        let pre_commit_409 = guard_slot.is_some()
+                            && err
+                                .downcast_ref::<ApiError>()
+                                .is_some_and(|e| e.code == 409 && !e.outcome_unknown);
+                        if pre_commit_409 {
+                            Self::restore_acp_options(
+                                &runtime,
+                                &prev_model,
+                                &prev_effort,
+                                prev_mode.as_deref(),
+                                &current,
+                            )
+                            .await;
+                            let mut saved = self.saved.lock().await;
+                            if let Some(conv) = saved.conversations.get_mut(id) {
+                                conv.model = prev_model;
+                                conv.effort = prev_effort;
+                                conv.permission_mode = prev_mode;
+                                conv.permission_revision = prev_perm_rev;
+                                conv.compaction_model_restore = prev_compaction_restore;
+                                conv.remote_queue.requeue_sending(&msg.id);
+                                // 仅当会话实际处于活跃状态时才允许将 msg.direct 降级晋升为可见排队项；
+                                // 已关闭侧边或空闲态 409 不误晋升，后续走未送达清理并原样报错。
+                                if msg.direct && conv.can_accept_runtime_write() && conv.active() {
+                                    direct_restricted_fallback = true;
+                                }
+                                let _ = self.persist_locked(&mut saved, None).await;
+                            }
+                            deferred_for_active = !msg.direct || direct_restricted_fallback;
+                        }
+                        return Err(err);
+                    }
+                }
+            };
+            {
+                let mut saved = self.saved.lock().await;
+                if let Some(c) = saved
+                    .conversations
+                    .get_mut(id)
+                    .filter(|c| c.can_accept_runtime_write())
+                {
+                    c.remote_queue.confirm_sent(&msg.id);
+                    if let Err(err) = self.persist_locked(&mut saved, None).await {
+                        let mut failure = ApiError::new(503, format!("消息已投递，但回执保存失败：{err}"));
+                        failure.outcome_unknown = true;
+                        return Err(failure.into());
+                    }
+                }
+            }
+            response["messageId"] = json!(msg.id);
+            response["clientUserMessageId"] = json!(msg.id);
+            response["confirmed"] = json!(true);
+            response["deliveryState"] = json!("accepted");
+            if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+                controller.conversation_naming.accepted_existing(id, &msg.payload, &response);
+            }
+            Ok(response)
+        }.await;
+        // OPT-003：若 msg.direct 命中明确的活跃受限态，必须在释放 guard_slot / lifecycle_slot 之前
+        // 原子校验会话可写且仍活跃，将隐藏保护项晋升为可见排队项并落盘，彻底杜绝无锁竞态与误晋升已关闭侧边。
+        let mut direct_promoted: Option<(queue::QueuedMessage, String)> = None;
+        let mut direct_visible_unknown = false;
+        if let Err(failure) = &result {
+            if msg.direct && direct_restricted_fallback {
+                let reason = failure.to_string();
+                let mut saved = self.saved.lock().await;
+                let promoted_opt = saved
+                    .conversations
+                    .get_mut(id)
+                    .filter(|c| c.can_accept_runtime_write() && c.active())
+                    .and_then(|c| c.remote_queue.promote_direct_to_queued(&msg.id));
+                if let Some(promoted) = promoted_opt {
+                    if self.persist_locked(&mut saved, None).await.is_ok() {
+                        direct_promoted = Some((promoted, reason));
+                    } else if let Some(c) = saved.conversations.get_mut(id) {
+                        c.remote_queue.delivery_failed(&msg.id, false, &reason);
+                    }
+                } else if let Some(c) = saved
+                    .conversations
+                    .get_mut(id)
+                    .filter(|c| c.can_accept_runtime_write())
+                {
+                    c.remote_queue.delivery_failed(&msg.id, false, &reason);
+                    let _ = self.persist_locked(&mut saved, None).await;
+                }
+            } else if !steering_dispatched && !waiting_for_form && !deferred_for_active {
+                let unknown = failure.downcast_ref::<ApiError>().is_some_and(|e| e.outcome_unknown);
+                let mut saved = self.saved.lock().await;
+                if let Some(c) = saved
+                    .conversations
+                    .get_mut(id)
+                    .filter(|c| c.can_accept_runtime_write())
+                {
+                    c.remote_queue.delivery_failed(&msg.id, unknown, &failure.to_string());
+                    if msg.direct && unknown {
+                        direct_visible_unknown = true;
+                    }
+                    let _ = self.persist_locked(&mut saved, None).await;
+                }
+            } else if msg.direct && !steering_dispatched {
+                // 未命中允许降级晋升的受限态（如空闲态表单/已关闭侧边 409）：清理隐藏直发保护项，保留前端草稿并原样报错。
+                let mut saved = self.saved.lock().await;
+                if let Some(c) = saved
+                    .conversations
+                    .get_mut(id)
+                    .filter(|c| c.can_accept_runtime_write())
+                {
+                    c.remote_queue.delivery_failed(&msg.id, false, &failure.to_string());
+                    let _ = self.persist_locked(&mut saved, None).await;
+                }
+            }
+        }
+        guard_slot.take();
+        lifecycle_slot.take();
+        if let Some((promoted_msg, reason)) = direct_promoted {
+            crate::send_timing::set_delivery_state("queued");
+            self.queue_changed(id).await;
+            let mut snap = self.queue(id).await?;
+            snap["queued"] = json!(true);
+            snap["queuedMessage"] = promoted_msg.view(false);
+            snap["steeringFallback"] = json!(true);
+            snap["steeringFallbackReason"] = json!(reason);
+            return Ok(snap);
+        }
+        if (!msg.direct || direct_visible_unknown)
+            && self
+                .saved
+                .read_snapshot()
+                .conversations
+                .get(id)
+                .is_some_and(|c| c.can_accept_runtime_write())
+        {
+            self.queue_changed(id).await;
+        }
+        result
+    }
+
+    /// 定期检查空闲 Antigravity 会话的待发送队列并顺序派发。
+    /// 用户确认方案 A（2026-12-01）：目标改走原生 `/goal`，不再由宿主定时器循环续跑。
+    pub(super) async fn drain_queues(self: &Arc<Self>) {
+        if self.storage_failed.load(Ordering::Acquire) { return; }
+        let candidates: Vec<String> = {
+            let saved = self.saved.read_snapshot();
+            saved
+                .conversations
+                .values()
+                .filter(|c| {
+                    !c.deleted
+                        && !c.active()
+                        && !c.compacting()
+                        && !c.side.as_ref().is_some_and(|s| s.is_readonly())
+                        && !c.remote_queue.paused
+                        && c.remote_queue.next_ready().is_some()
+                })
+                .map(|c| c.id.clone())
+                .collect()
+        };
+        for id in candidates {
+            // 严格遵守全局锁序 `lifecycle_gate -> thread_lock`，杜绝与关停/并发命令形成 AB-BA 死锁。
+            let lifecycle = self.lifecycle_gate.read().await;
+            if !self.is_accepting() || self.storage_failed.load(Ordering::Acquire) {
+                return;
+            }
+            let lock = self.lock(&id).await;
+            let Ok(guard) = lock.try_lock_owned() else {
+                continue;
+            };
+            let has_reqs = self
+                .requests
+                .lock()
+                .await
+                .get(&id)
+                .is_some_and(|m| !m.is_empty());
+            if has_reqs {
+                continue;
+            }
+            if let Ok(candidate_conv) = self.conversation(&id).await
+                && self
+                    .is_externally_occupied_with_source(&candidate_conv, "queue_drain")
+                    .await
+            {
+                let paused = {
+                    let mut saved = self.saved.lock().await;
+                    if let Some(c) = saved.conversations.get_mut(&id) {
+                        let mut changed = false;
+                        if !c.remote_queue.paused && !c.remote_queue.messages.is_empty() {
+                            c.remote_queue.pause("会话已在另一个应用中打开，队列已暂停");
+                            changed = true;
+                        }
+                        if changed {
+                            let _ = self.persist_locked(&mut saved, None).await;
+                        }
+                        changed
+                    } else {
+                        false
+                    }
+                };
+                if paused {
+                    self.queue_changed(&id).await;
+                }
+                continue;
+            }
+            let (next, paused_for_error) = {
+                let mut saved = self.saved.lock().await;
+                let Some(c) = saved
+                    .conversations
+                    .get_mut(&id)
+                    .filter(|c| {
+                        !c.deleted
+                            && !c.active()
+                            && !c.compacting()
+                            && !c.side.as_ref().is_some_and(|s| s.is_readonly())
+                    })
+                else {
+                    continue;
+                };
+                // 队列自动续发前再次核对末轮结果：若最新轮次失败或带有错误且尚未触发暂停，
+                // 必须立即暂停队列并落盘，绝不把报错轮次当正常回复继续续发后续消息。
+                let last_idx = c.turns.len().saturating_sub(1);
+                let last_failed_id = c.turns.last().and_then(|turn| {
+                    let failed = matches!(turn["status"].as_str(), Some("failed" | "interrupted"))
+                        || !turn["error"].is_null();
+                    if failed {
+                        Some(
+                            turn["id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("turn-index-{last_idx}")),
+                        )
+                    } else {
+                        turn_ended_with_acp_error_key(turn, last_idx)
+                    }
+                });
+                if let Some(failed_id) = last_failed_id
+                    && c.remote_queue.pause_for_error(
+                        &failed_id,
+                        "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
+                    )
+                {
+                    let _ = self.persist_locked(&mut saved, None).await;
+                    (None, true)
+                } else {
+                    (c.remote_queue.next_ready(), false)
+                }
+            };
+            if paused_for_error {
+                self.queue_changed(&id).await;
+                continue;
+            }
+            if let Some(msg) = next {
+                let _ = self.deliver_queued(&id, msg, false, guard, lifecycle).await;
+            }
+        }
+    }
+
+    /// 在持有 `saved` 写锁时二次核对真实执行状态：仅当会话确处于执行中（受管或被动唤醒）才入队并返回 `Some(snap)`，
+    /// 若异步准备期间已转为空闲则返回 `None` 交由调用方继续直接发送，严格遵守禁止空闲误入队约束。
+    pub(super) async fn enqueue_send_if_active(&self, id: &str, payload: &Value) -> anyhow::Result<Option<Value>> {
+        self.enqueue_send_if_active_with_fallback(id, payload, None).await
+    }
+
+    pub(super) async fn enqueue_send_if_active_with_fallback(
+        &self,
+        id: &str,
+        payload: &Value,
+        steering_fallback_reason: Option<&str>,
+    ) -> anyhow::Result<Option<Value>> {
+        let msg = {
+            let _stage = crate::send_timing::stage("agyPersistQueueMs");
+            let mut saved = self.saved.lock().await;
+            let conv = saved
+                .conversations
+                .get_mut(id)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            if !conv.active() {
+                return Ok(None);
+            }
+            let mut queued_payload = payload.clone();
+            if conv.is_side()
+                && let Some(obj) = queued_payload.as_object_mut()
+            {
+                obj.remove("permissionMode");
+            }
+            let msg = conv.remote_queue.enqueue_checked_unpausing(queued_payload, now_ms())?;
+            self.persist_locked(&mut saved, None).await?;
+            msg
+        };
+        crate::send_timing::set_delivery_state("queued");
+        self.queue_changed(id).await;
+        let mut snap = self.queue(id).await?;
+        snap["queued"] = json!(true);
+        snap["queuedMessage"] = msg.view(false);
+        if let Some(reason) = steering_fallback_reason {
+            snap["steeringFallback"] = json!(true);
+            snap["steeringFallbackReason"] = json!(reason);
+        }
+        Ok(Some(snap))
+    }
+
+    /// 用户拍板（OPT-003，2026-12-08）：Antigravity 执行中根据 `sendMode` 决定走排队还是直接引导：
+    /// - `want_steer == false`：沿用原入队路径；
+    /// - `want_steer == true`：若处于压缩、待处理审批/问答、被动唤醒异步续跑或已知 agy < 1.5.0，静默自动降级为入队（前端不弹顶部提示）；
+    ///   否则以隐藏 `direct = true` 保护项直发 `deliver_queued(..., allow_steering = true)`，异步准备期若撞上受限态则原地翻转为可见排队项。
+    pub(super) async fn handle_active_send_if_needed<'a>(
+        self: &Arc<Self>,
+        id: &str,
+        payload: &Value,
+        want_steer: bool,
+        guard_slot: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+        lifecycle_slot: &mut Option<tokio::sync::RwLockReadGuard<'a, ()>>,
+    ) -> anyhow::Result<Option<Value>> {
+        if !want_steer {
+            return self.enqueue_send_if_active(id, payload).await;
+        }
+        let has_pending_requests = self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|map| !map.is_empty());
+        let known_runtime_steering = self
+            .runtimes
+            .lock()
+            .await
+            .get(id)
+            .filter(|rt| rt.client.is_live())
+            .map(|rt| rt.supports_steering);
+        let outcome = {
+            let _stage = crate::send_timing::stage("agyPersistQueueMs");
+            let mut saved = self.saved.lock().await;
+            let conv = saved
+                .conversations
+                .get_mut(id)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            if !conv.active() {
+                return Ok(None);
+            }
+            let fallback_reason = if conv.compacting() {
+                Some("压缩期间暂不支持引导，消息已加入排队")
+            } else if has_pending_requests {
+                Some("当前有待处理审批或问答，消息已加入排队")
+            } else if conv.active_turn_id.is_none() && conv.passive_wakeup.is_active() {
+                Some("当前处于原生异步续跑中，消息已加入排队")
+            } else if known_runtime_steering == Some(false) {
+                Some("当前 Antigravity 版本暂不支持运行中引导，消息已加入排队")
+            } else {
+                None
+            };
+            let mut queued_payload = payload.clone();
+            if conv.is_side()
+                && let Some(obj) = queued_payload.as_object_mut()
+            {
+                obj.remove("permissionMode");
+            }
+            if let Some(reason) = fallback_reason {
+                let msg = conv.remote_queue.enqueue_checked_unpausing(queued_payload, now_ms())?;
+                self.persist_locked(&mut saved, None).await?;
+                Err((msg, reason))
+            } else {
+                let direct_msg = conv.remote_queue.enqueue_direct(queued_payload, now_ms())?;
+                self.persist_locked(&mut saved, None).await?;
+                Ok(direct_msg)
+            }
+        };
+        let direct_msg = match outcome {
+            Ok(msg) => msg,
+            Err((msg, reason)) => {
+                crate::send_timing::set_delivery_state("queued");
+                self.queue_changed(id).await;
+                let mut snap = self.queue(id).await?;
+                snap["queued"] = json!(true);
+                snap["queuedMessage"] = msg.view(false);
+                snap["steeringFallback"] = json!(true);
+                snap["steeringFallbackReason"] = json!(reason);
+                return Ok(Some(snap));
+            }
+        };
+        if !direct_msg.direct {
+            // 幂等重发命中了已存在的可见排队项，直接返回排队快照。
+            let mut snap = self.queue(id).await?;
+            snap["queued"] = json!(true);
+            snap["queuedMessage"] = direct_msg.view(false);
+            return Ok(Some(snap));
+        }
+        let guard = guard_slot
+            .take()
+            .ok_or_else(|| error(500, "Antigravity 发送锁状态异常"))?;
+        let lifecycle = lifecycle_slot
+            .take()
+            .ok_or_else(|| error(500, "Antigravity 生命周期锁状态异常"))?;
+        let resp = self
+            .deliver_queued(id, direct_msg, true, guard, lifecycle)
+            .await?;
+        Ok(Some(resp))
+    }
+
+    pub(super) async fn enqueue_compact_if_active(&self, id: &str, payload: &Value) -> anyhow::Result<Option<Value>> {
+        let msg = {
+            let mut saved = self.saved.lock().await;
+            let conv = saved
+                .conversations
+                .get_mut(id)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            if conv.compacting() {
+                return Err(error(409, "已有压缩正在执行，请等待完成后重试"));
+            }
+            if !conv.active() {
+                return Ok(None);
+            }
+            conv.remote_queue.freeze_pending_if_paused();
+            conv.remote_queue.paused = false;
+            let mut queued_payload = payload.clone();
+            if conv.is_side()
+                && let Some(obj) = queued_payload.as_object_mut()
+            {
+                obj.remove("permissionMode");
+            }
+            let msg = conv.remote_queue.enqueue_compact(queued_payload, now_ms());
+            self.persist_locked(&mut saved, None).await?;
+            msg
+        };
+        self.queue_changed(id).await;
+        let mut snap = self.queue(id).await?;
+        snap["messageId"] = json!(msg.id);
+        snap["confirmed"] = json!(true);
+        snap["deliveryState"] = json!("queued");
+        Ok(Some(snap))
+    }
+
+    /// 用户要求（2026-12-07）：通过官方 `agy acp` 标准 `session/fork` 在当前工作区从最新进度分支出新会话。
+    /// - 只允许源会话当前工作区，拒绝客户端指定 cwd/worktree/destination/beforeTurnId 等字段；
+    /// - 官方 `agy acp` 仅支持从最新进度分支（不支持从较早历史回复截断），因此传入 `turnId` 时必须核对为当前最后一轮且已结束，
+    ///   较早历史轮次或运行中轮次明确返回 409；
+    /// - 创建成功后的模型/权限同步失败仅记为 warning，绝不把已创建的分支报失败诱发重复创建。
+    pub(super) async fn fork_thread(
+        self: &Arc<Self>,
+        id: &str,
+        payload: &Value,
+        _authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        if [
+            "cwd",
+            "workspaceRoots",
+            "worktree",
+            "destination",
+            "ephemeral",
+            "beforeTurnId",
+        ]
+        .iter()
+        .any(|key| payload.get(key).is_some())
+        {
+            return Err(error(400, "分支只支持源会话的当前工作区"));
+        }
+        let turn_id = match payload.get("turnId") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|value| !value.is_empty() && value.len() <= 120)
+                    .ok_or_else(|| error(400, "分支轮次无效"))?
+                    .to_owned(),
+            ),
+        };
+        let initial = self.conversation(id).await?;
+        if initial.is_side() {
+            return Err(error(409, "侧边会话不支持分支到新聊天"));
+        }
+        self.deletions
+            .barrier(&initial.config.instance_id(), &initial.native_id)?;
+        if initial.native_id.is_empty() {
+            return Err(error(409, "当前 Antigravity 会话尚未建立原生会话，暂不能分支"));
+        }
+        if initial.active() {
+            return Err(error(409, "当前 Antigravity 会话正在执行中，请等待本轮结束或停止后再分支"));
+        }
+        if initial.compacting() {
+            return Err(error(409, "当前 Antigravity 会话正在压缩上下文，请在压缩完成后再分支"));
+        }
+        if self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|map| !map.is_empty())
+        {
+            return Err(error(409, "当前 Antigravity 会话存在待处理审批或问答，请先处理后再分支"));
+        }
+
+        // 先同步源会话最新本地转录，保证分支继承的历史与末轮核对基于磁盘最新状态。
+        self.sync_local_transcript_before_write(id).await;
+        let c = self.conversation(id).await?;
+        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+        if c.native_id.is_empty() {
+            return Err(error(409, "当前 Antigravity 会话尚未建立原生会话，暂不能分支"));
+        }
+        if c.active() {
+            return Err(error(409, "当前 Antigravity 会话正在执行中，请等待本轮结束或停止后再分支"));
+        }
+        if c.compacting() {
+            return Err(error(409, "当前 Antigravity 会话正在压缩上下文，请在压缩完成后再分支"));
+        }
+        if self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|map| !map.is_empty())
+        {
+            return Err(error(409, "当前 Antigravity 会话存在待处理审批或问答，请先处理后再分支"));
+        }
+        if let Some(target) = turn_id.as_deref() {
+            let Some(idx) = c.turns.iter().position(|turn| turn["id"] == target) else {
+                return Err(error(409, "分支回复已不在源会话中，请重新读取后操作"));
+            };
+            if !matches!(
+                c.turns[idx]["status"].as_str(),
+                Some("completed" | "failed" | "interrupted")
+            ) {
+                return Err(error(409, "该回复所属轮次尚未结束，暂不能从此处分支"));
+            }
+            if idx + 1 != c.turns.len() {
+                return Err(error(
+                    409,
+                    "当前 Antigravity ACP 仅支持从最新进度分支，暂不支持从较早历史回复分支",
+                ));
+            }
+        }
+
+        // 复用同上下文共享 `agy acp` 宿主执行 `session/fork`，避免为新分支重复拉起整套 MCP 进程树（约 3.3s / 1.3 GB）；
+        // `HostAcquireIntent::ForkFromSession` 类型层保证不避开父会话所在 `Active` 宿主。
+        let (reservation, effective_cwd, _) = self
+            .acquire_shared_host(&c, HostAcquireIntent::ForkFromSession, None)
+            .await?;
+        let host = reservation.host().clone();
+        if !projection::supports_session_fork(&host.init) {
+            // 若该宿主目前无任何活跃挂载会话（例如仅因本次 fork 尝试刚冷启动的空壳宿主），
+            // 标为 Draining 以便随 reservation drop 立即退出，避免用户升级 agy CLI 后仍复用旧能力空宿主。
+            if host.active_session_count() == 0 {
+                self.acp_pool.drain_host(&host, "unsupported_session_fork");
+            }
+            return Err(error(
+                409,
+                "当前 Antigravity CLI 版本不支持 ACP session/fork，请先升级 agy CLI 后再试",
+            ));
+        }
+        let client = host.client.clone();
+        let account = host.account.clone();
+        // 与本实例后台发现互斥（沿用 deletion.rs 的 conv_lock -> discover:<inst_id> -> saved 锁序），
+        // 防止 `session/fork` 在磁盘落盘新会话后、`saved.conversations.insert` 完成前被 `discover_in_core`
+        // 并发抢注为空壳会话并导致此处误报身份冲突。
+        let discovery_gate = self
+            .lock(&format!("discover:{}", c.config.instance_id()))
+            .await;
+        let _discovery_guard = discovery_gate.lock().await;
+        // `session/fork` 读取源会话 `.db` 复制轨迹，若源会话当前处于空闲态，短暂持源会话过渡租约避免并发探测把 Elves 自身分支读盘误判为外部占用。
+        let source_fork_lease = self.acquire_owned_session_lease(
+            &c.config.instance_id(),
+            &c.native_id,
+            Some(id),
+            "fork_source",
+        );
+        host.record_loaded_native(&c.native_id);
+        let setup = match client.session_fork(&c.native_id, &effective_cwd, None).await {
+            Ok(setup) => {
+                drop(source_fork_lease);
+                setup
+            }
+            Err(err) => {
+                if let Some(account) = &account
+                    && acp::needs_login(&err)
+                {
+                    self.update_quota_identity(&c.config, Some((&account.scope, None, None, true)))
+                        .await;
+                    self.acp_pool.drain_host(&host, "auth_required");
+                } else if host.client.is_writer_broken() {
+                    self.acp_pool.drain_host(&host, "writer_broken");
+                }
+                drop(source_fork_lease);
+                return Err(err);
+            }
+        };
+        let Some(new_native_id) = setup["sessionId"]
+            .as_str()
+            .filter(|s| local_store::valid_native_id(s))
+            .map(str::to_owned)
+        else {
+            return Ok(json!({
+                "ok": false,
+                "outcomeUnknown": true,
+                "message": "原生分支未返回新会话身份，请核对会话列表；不要重复创建",
+            }));
+        };
+        let new_id = format!("antigravity-{new_native_id}");
+        // 拿到新原生身份后第一时间登记过渡租约（早于 remember_quota_login 与冲突关闭分支），覆盖入表或关闭全过程。
+        let fork_lease = self.acquire_owned_session_lease(
+            &c.config.instance_id(),
+            &new_native_id,
+            Some(&new_id),
+            "forking",
+        );
+        if new_native_id == c.native_id {
+            // 绝不可在共享连接上对源会话 `c.native_id` 发送 `session/close`，防止异常 CLI 返回同 ID 时误杀源会话。
+            drop(fork_lease);
+            return Ok(json!({
+                "ok": false,
+                "outcomeUnknown": true,
+                "message": "原生分支返回身份无效，请核对会话列表；不要重复创建",
+            }));
+        }
+        if new_id == id || self.saved.read_snapshot().conversations.contains_key(&new_id) {
+            if !host.has_any_attached(&new_native_id) {
+                let _ = client.session_close(&new_native_id).await;
+            }
+            drop(fork_lease);
+            return Ok(json!({
+                "ok": false,
+                "outcomeUnknown": true,
+                "message": "原生分支返回身份与已有会话冲突，请核对会话列表；不要重复创建",
+            }));
+        }
+        let mut mount = self
+            .commit_forked_session_mount(
+                reservation,
+                &c.config,
+                new_native_id.clone(),
+                &new_id,
+                setup,
+                fork_lease,
+            )
+            .await;
+
+        let source_title = {
+            let trimmed = c.title.trim();
+            if trimmed.is_empty() {
+                "Antigravity 会话".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let base_title = c
+            .forked_from
+            .as_ref()
+            .and_then(|origin| origin["baseTitle"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&source_title)
+            .to_owned();
+        let existing_titles: Vec<String> = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .values()
+            .filter(|conv| !conv.deleted)
+            .map(|conv| conv.title.clone())
+            .collect();
+        let title = antigravity_fork_title(&base_title, &existing_titles);
+        let origin = json!({
+            "threadId": id,
+            "title": source_title,
+            "baseTitle": base_title,
+            "turnId": turn_id,
+        });
+
+        let models_view = projection::normalize_models_from_setup(&mount.setup);
+        let setup_model = models_view["defaultModel"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let setup_effort = models_view["defaultReasoningEffort"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let available_modes = models_view["permissionModes"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| c.available_modes.clone());
+        let inherited_turns = prepare_inherited_turns(&c.turns);
+        let needs_replay_sync = c.discovered && !c.history_loaded && inherited_turns.is_empty();
+        let now = now_ms();
+        let confirmed_goal_support = mount
+            .initial_commands
+            .as_ref()
+            .map(|(_, supports_goal)| *supports_goal)
+            .or(c.supports_native_goal);
+        let confirmed_side_support =
+            projection::supports_side_threads(&mount.runtime.initialize_result);
+        let mut new_conv = Conversation {
+            backend: antigravity_backend(),
+            id: new_id.clone(),
+            native_id: new_native_id.clone(),
+            project_id: c.project_id.clone(),
+            cwd: c.cwd.clone(),
+            linux_cwd: c.linux_cwd.clone(),
+            config: c.config.clone(),
+            title,
+            // 调用 `apply_acp_options` 前暂不把 `setup` 默认模型/思考深度填入 `new_conv`，
+            // 防止源会话未显式配置模型（`c.model == ""`）时对默认模型发出多余 `set_config_option` RPC。
+            model: String::new(),
+            effort: String::new(),
+            permission_mode: c.permission_mode.clone(),
+            permission_revision: 0,
+            available_modes,
+            created_at: now,
+            updated_at: now,
+            pinned: false,
+            unread: false,
+            deleted: false,
+            discovered: needs_replay_sync,
+            history_loaded: !needs_replay_sync,
+            local_transcript_mtime_ms: 0,
+            local_transcript_len: 0,
+            local_projection_version: c.local_projection_version,
+            observed_checkpoint_step: None,
+            observed_usage_step: None,
+            edit_history_head: format!("agy-head-{}", inherited_turns.len()),
+            token_usage: c.token_usage.clone(),
+            goal: Value::Null,
+            supports_native_goal: confirmed_goal_support,
+            supports_native_fork: Some(true),
+            supports_native_side: Some(confirmed_side_support),
+            forked_from: Some(origin.clone()),
+            side: None,
+            remote_queue: AntigravityQueue::default(),
+            active_turn_id: None,
+            passive_wakeup: PassiveWakeupState::new_without_transcript(),
+            compaction: json!({ "state": "idle" }),
+            compaction_model_restore: None,
+            superseded_native_ids: Vec::new(),
+            rewound_transcript_len: None,
+            turns: inherited_turns.into(),
+        };
+
+        // 独立进程 `session/fork` 返回的新会话使用默认模型和默认模式；尝试立即同步继承源会话的模型、思考深度与权限模式。
+        // 创建成功之后的选项同步失败仅作附加 warning 并关闭热连接（待下次发送再重连应用），绝不报失败诱发重复创建。
+        let mut warnings = Vec::new();
+        let mut inherit_payload = serde_json::Map::new();
+        if !c.model.is_empty() {
+            inherit_payload.insert("model".into(), json!(c.model));
+        }
+        if !c.effort.is_empty() {
+            inherit_payload.insert("reasoningEffort".into(), json!(c.effort));
+        }
+        let setup_mode = mount.setup["modes"]["currentModeId"].as_str().unwrap_or("");
+        if let Some(mode) = c.permission_mode.as_deref()
+            && (mode == "bypassPermissions" || mode != setup_mode)
+        {
+            inherit_payload.insert("permissionMode".into(), json!(mode));
+        }
+        let mut keep_runtime = true;
+        if !inherit_payload.is_empty()
+            && let Err(err) = Self::apply_acp_options(
+                &mount.runtime,
+                &mut new_conv,
+                &Value::Object(inherit_payload),
+            )
+            .await
+        {
+            warnings.push(format!("分支已创建，模型或权限同步未确认：{err}"));
+            if !c.model.is_empty() {
+                new_conv.model = c.model.clone();
+            }
+            if !c.effort.is_empty() {
+                new_conv.effort = c.effort.clone();
+            }
+            new_conv.permission_mode = c.permission_mode.clone();
+            new_conv.permission_revision = u64::from(c.permission_mode.is_some());
+            keep_runtime = false;
+        }
+        if new_conv.model.is_empty() {
+            new_conv.model = setup_model;
+            if new_conv.effort.is_empty() {
+                new_conv.effort = setup_effort;
+            }
+        }
+        if new_conv.permission_revision == 0 && new_conv.permission_mode.is_some() {
+            new_conv.permission_revision = 1;
+        }
+
+        if let Some((commands, supports_goal)) = mount.initial_commands.take() {
+            let cache_key = (
+                c.config.instance_id(),
+                Self::command_catalog_cwd_key(&c.config, &c.cwd),
+            );
+            self.command_catalogs.lock().await.insert(
+                cache_key,
+                CachedCommands {
+                    at: Instant::now(),
+                    commands,
+                    supports_native_goal: Some(supports_goal),
+                },
+            );
+        }
+
+        {
+            let mut saved = self.saved.lock().await;
+            if saved.conversations.contains_key(&new_id) {
+                drop(saved);
+                mount
+                    .abort_and_close(
+                        self.acp_pool.clone(),
+                        CloseRuntimeMode::SessionCloseThenClose,
+                    )
+                    .await;
+                return Ok(json!({
+                    "ok": false,
+                    "outcomeUnknown": true,
+                    "message": "原生分支返回身份与已有会话冲突，请核对会话列表；不要重复创建",
+                }));
+            }
+            // 在写锁内用最新会话列表再核一次标题去重，防止并发分支产生同名标题。
+            let live_titles: Vec<String> = saved
+                .conversations
+                .values()
+                .filter(|conv| !conv.deleted)
+                .map(|conv| conv.title.clone())
+                .collect();
+            new_conv.title = antigravity_fork_title(&base_title, &live_titles);
+            saved.conversations.insert(new_id.clone(), new_conv.clone());
+            if let Err(err) = self.persist_locked(&mut saved, Some(&new_id)).await {
+                saved.conversations.remove(&new_id);
+                drop(saved);
+                mount
+                    .abort_and_close(
+                        self.acp_pool.clone(),
+                        CloseRuntimeMode::SessionCloseThenClose,
+                    )
+                    .await;
+                return Ok(json!({
+                    "ok": false,
+                    "outcomeUnknown": true,
+                    "message": format!("分支已由原生创建，但本地会话保存失败：{err}；请核对会话列表，不要重复创建"),
+                }));
+            }
+        }
+        drop(_discovery_guard);
+        if keep_runtime {
+            let _ = mount
+                .install(self, new_id.clone(), &c.config.instance_id(), Vec::new(), false)
+                .await;
+        } else {
+            mount
+                .abort_and_close(
+                    self.acp_pool.clone(),
+                    CloseRuntimeMode::SessionCloseThenClose,
+                )
+                .await;
+        }
+
+        let catalog_goal_support = self.cached_goal_support(&new_conv.config, &new_conv.cwd).await;
+        let thread_view = new_conv.view_with_capabilities(
+            false,
+            &self.epoch,
+            self.configured_context_window(&new_conv.config.instance_id()),
+            catalog_goal_support,
+            Some(true),
+            Some(confirmed_side_support),
+        );
+        self.publish(json!({
+            "method": "thread/started",
+            "params": { "threadId": new_id, "thread": thread_view },
+        }));
+        self.publish(json!({
+            "method": "remote/sidebarChanged",
+            "params": { "threadId": new_id, "reason": "fork" },
+        }));
+
+        Ok(json!({
+            "ok": true,
+            "status": "created",
+            "threadId": new_id,
+            "conversationId": new_id,
+            "sourceThreadId": id,
+            "forkedFrom": origin,
+            "warning": warnings.join("；"),
+        }))
+    }
+
+    pub(super) async fn change_metadata(
+        &self,
+        action: &str,
+        id: &str,
+        payload: &Value,
+    ) -> anyhow::Result<Value> {
+        if action == "markRead" {
+            // 切会话高频 markRead 幂等快速路径：走无锁快照，已读时免抢 write 锁、免落盘、免广播。
+            let snap = self.saved.read_snapshot();
+            let c = snap
+                .conversations
+                .get(id)
+                .filter(|c| !c.deleted)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
+            self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+            if !c.unread {
+                return Ok(json!({
+                    "ok": true,
+                    "threadId": id,
+                    "status": "ok",
+                }));
+            }
+        }
+        let mut renamed_title: Option<String> = None;
+        {
+            let mut saved = self.saved.lock().await;
+            let c = saved
+                .conversations
+                .get_mut(id)
+                .filter(|c| !c.deleted)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
+            self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+            match action {
+                "markRead" => {
+                    // 已读会话切入也会上报 markRead：权威状态本就是已读时幂等短路，
+                    // 跳过 persist_locked 全量落盘与 remote/sidebarChanged 全员侧栏刷新广播。
+                    if !c.unread {
+                        return Ok(json!({
+                            "ok": true,
+                            "threadId": id,
+                            "status": "ok",
+                        }));
+                    }
+                    c.unread = false;
+                }
+                "pinThread" => {
+                    if c.is_side() {
+                        return Err(error(409, "侧边会话不支持置顶"));
+                    }
+                    c.pinned = payload["pinned"] == true;
+                }
+                "rename" => {
+                    if let Some(reason) = c.side.as_ref().and_then(|s| s.readonly_reason()) {
+                        return Err(error(409, reason));
+                    }
+                    if let Some(expected) = payload["expectedName"].as_str()
+                        && c.title != expected
+                    {
+                        return Err(error(409, "会话名称已变化，已丢弃自动命名结果"));
+                    }
+                    let title = payload["title"].as_str().unwrap_or("").trim();
+                    if title.is_empty() || title.chars().count() > 200 {
+                        return Err(error(400, "标题需为 1–200 个字符"));
+                    }
+                    c.title = title.to_owned();
+                    if let Some(side) = c.side.as_mut() {
+                        // 手动改名或自动命名落定后不再被首条 15 字回退名覆盖。
+                        side.initial_title_applied = true;
+                        if payload["expectedName"].is_null() {
+                            side.default_title_fallback = None;
+                        }
+                    }
+                    renamed_title = Some(c.title.clone());
+                }
+                _ => unreachable!(),
+            }
+            self.persist_locked(&mut saved, None).await?;
+        }
+        {
+            if let Some(title) = renamed_title {
+                self.publish(json!({
+                    "method": "thread/name/updated",
+                    "params": { "threadId": id, "name": title, "title": title }
+                }));
+            }
+            self.publish(json!({
+                "method": "remote/sidebarChanged",
+                "params": { "threadId": id, "reason": if action == "markRead" { "read" } else { "metadata" } }
+            }));
+        }
+        Ok(json!({
+            "ok": true,
+            "threadId": id,
+            "status": "ok",
+        }))
+    }
+}

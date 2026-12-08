@@ -228,37 +228,61 @@ impl CodexHarness {
         payload: Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        if action == "deleteThread" {
+        self.command_inner(
+            crate::action::HarnessAction::parse(action).as_command(),
+            action,
+            payload,
+            authorization,
+        )
+        .await
+    }
+
+    async fn command_inner(
+        &self,
+        action_kind: Option<crate::action::CommandAction>,
+        raw_action: &str,
+        payload: Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        use crate::action::CommandAction;
+
+        if action_kind == Some(CommandAction::DeleteThread) {
             return self
                 .delete_thread(required(&payload, "threadId")?, authorization)
                 .await;
         }
         if let Some(id) = payload["threadId"].as_str() {
             self.check_deletion_barrier(id).await?;
-            if action != "markRead" && action != "closeSideThread" {
+            if !matches!(
+                action_kind,
+                Some(CommandAction::MarkRead | CommandAction::CloseSideThread)
+            ) {
                 self.check_side_idle_barrier(id).await?;
             }
         }
-        if action=="stopBackgroundTask" {
-            let id=required(&payload,"threadId")?;
-            return self.stop_background_task(id,&payload,authorization).await;
+        if action_kind == Some(CommandAction::StopBackgroundTask) {
+            let id = required(&payload, "threadId")?;
+            return self.stop_background_task(id, &payload, authorization).await;
         }
-        if action == "setFast" {
+        if action_kind == Some(CommandAction::SetFast) {
             return self.set_fast(&payload, authorization).await;
         }
-        if action == "createSideThread" {
+        if action_kind == Some(CommandAction::CreateSideThread) {
             return self.create_side(&payload, authorization).await;
         }
         if self.known_side(payload["threadId"].as_str().unwrap_or("")).await {
-            return self.side_command(action, &payload, authorization).await;
+            return self.side_command(raw_action, &payload, authorization).await;
         }
-        if action == "pinThread"
+        if action_kind == Some(CommandAction::PinThread)
             && let Some(result) = self.pin_native_thread(&payload, authorization).await?
         {
             return Ok(result);
         }
-        if matches!(action, "pinProject" | "pinThread" | "sort") {
-            if action == "pinThread" {
+        if matches!(
+            action_kind,
+            Some(CommandAction::PinProject | CommandAction::PinThread | CommandAction::Sort)
+        ) {
+            if action_kind == Some(CommandAction::PinThread) {
                 // 子智能体只读约束也覆盖旧引擎的本地置顶回退，不能绕过主会话身份校验。
                 let id = required(&payload, "threadId")?;
                 let identity = self
@@ -271,9 +295,9 @@ impl CodexHarness {
                     .await?;
                 normalize_thread_response(&identity)?;
             }
-            return self.preference(action, &payload, authorization).await;
+            return self.preference(raw_action, &payload, authorization).await;
         }
-        if action == "create" {
+        if action_kind == Some(CommandAction::Create) {
             return self.create(&payload, authorization).await;
         }
         let id = required(&payload, "threadId")?.to_owned();
@@ -290,7 +314,7 @@ impl CodexHarness {
         };
         normalize_session_response(&identity)?;
         if let Some(parent) = attached_parent_id(&identity["thread"]) {
-            if action == "closeSideThread" {
+            if action_kind == Some(CommandAction::CloseSideThread) {
                 if payload["parentThreadId"] != parent {
                     return Err(error(409, "持久侧边的父会话关系已变化"));
                 }
@@ -298,35 +322,54 @@ impl CodexHarness {
                 return Ok(json!({"ok":true,"threadId":id,"parentThreadId":parent,
                     "closed":true,"ephemeral":false,"historyRetained":true}));
             }
-            if !matches!(action, "send" | "retryTurn" | "stop" | "compact" | "rename" | "markRead" | "setGoal"
-                | "updateGoal" | "approve" | "answer" | "removeQueued" | "pauseQueued" | "resumeQueued" | "reorderQueued"
-                | "beginQueuedEdit" | "editQueued" | "cancelQueuedEdit" | "dismissQueuedEdit" | "steerQueued")
-            {
+            if !matches!(
+                action_kind,
+                Some(
+                    CommandAction::Send
+                        | CommandAction::RetryTurn
+                        | CommandAction::Stop
+                        | CommandAction::Compact
+                        | CommandAction::Rename
+                        | CommandAction::MarkRead
+                        | CommandAction::SetGoal
+                        | CommandAction::UpdateGoal
+                        | CommandAction::Approve
+                        | CommandAction::Answer
+                        | CommandAction::Queue(_)
+                        | CommandAction::SteerQueued
+                )
+            ) {
                 return Err(error(409, "持久侧边不支持此操作，请返回主会话"));
             }
-            if action != "markRead" {
+            if action_kind != Some(CommandAction::MarkRead) {
                 self.persistent_snapshot(&identity["thread"]).await?;
             }
-        } else if action == "closeSideThread" {
+        } else if action_kind == Some(CommandAction::CloseSideThread) {
             return Err(error(409, "此会话不是侧边会话"));
         }
-        if action == "answer" && payload["method"] == "remote/requestUserInputAsync" {
+        if action_kind == Some(CommandAction::Answer)
+            && payload["method"] == "remote/requestUserInputAsync"
+        {
             return self.answer_async(&id, &payload, authorization).await;
         }
-        match action {
-            "forkThread" => {
+        let Some(cmd) = action_kind else {
+            return Err(error(404, "不支持的远程会话操作"));
+        };
+        // 穷尽匹配全部 CommandAction（禁止 `_ =>` 通配臂），确保新增写动作时三后端同步受编译器检查。
+        match cmd {
+            CommandAction::ForkThread => {
                 self.fork_thread(&id, &identity["thread"], &payload, authorization)
                     .await
             }
-            "send" => {
+            CommandAction::Send => {
                 self.enqueue(&id, payload, &identity["thread"], authorization)
                     .await
             }
-            "retryTurn" => {
+            CommandAction::RetryTurn => {
                 self.retry_turn(&id, &payload, &identity["thread"], authorization)
                     .await
             }
-            "stop" => {
+            CommandAction::Stop => {
                 // 用户禁止桌面桥接：只停止本服务实际加载的会话，不把未知外部任务报告为已停止。
                 if !self.engine_loaded(&id).await? {
                     return Err(error(
@@ -351,8 +394,8 @@ impl CodexHarness {
                 self.queue_changed(&id).await;
                 Ok(json!({"ok":true,"threadId":id}))
             }
-            "compact" => self.compact(&id, authorization).await,
-            "rename" => {
+            CommandAction::Compact => self.compact(&id, authorization).await,
+            CommandAction::Rename => {
                 // 自动命名仅在原生名称仍与生成前一致时写回；该比较位于会话写锁内，防止覆盖另一端的手动改名。
                 if let Some(expected) = payload["expectedName"].as_str()
                     && identity["thread"]["name"].as_str().unwrap_or("") != expected
@@ -382,7 +425,7 @@ impl CodexHarness {
                 }
                 Ok(json!({"ok":true,"threadId":id}))
             }
-            "markRead" => {
+            CommandAction::MarkRead => {
                 // 最新原生快照已明确无未读（firstUnread: null）时跳过多余 thread/readState/update 写 RPC，
                 // 但仍须以该原生快照同步 catalog 与 projection，防止外部已读或 turn/completed 残留的 hasUnreadTurn 蓝点卡死。
                 if identity["readState"]
@@ -441,15 +484,17 @@ impl CodexHarness {
                 }
                 Ok(json!({"ok":true,"threadId":id}))
             }
-            "setGoal" => self.set_goal(&id, &payload, authorization).await,
-            "updateGoal" => self.update_goal(&id, &payload, authorization).await,
-            "editMessage" => self.edit_message(&id, &payload, authorization).await,
-            "approve" | "answer" => self.respond(&id, action, &payload, authorization).await,
-            "removeQueued" | "pauseQueued" | "resumeQueued" | "reorderQueued" | "beginQueuedEdit" | "editQueued"
-            | "cancelQueuedEdit" | "dismissQueuedEdit" => {
-                self.edit_queue(&id, action, &payload, authorization).await
+            CommandAction::SetGoal => self.set_goal(&id, &payload, authorization).await,
+            CommandAction::UpdateGoal => self.update_goal(&id, &payload, authorization).await,
+            CommandAction::EditMessage => self.edit_message(&id, &payload, authorization).await,
+            CommandAction::Approve | CommandAction::Answer => {
+                self.respond(&id, cmd.as_str(), &payload, authorization).await
             }
-            "steerQueued" => {
+            CommandAction::Queue(q) => {
+                self.edit_queue(&id, q.as_str(), &payload, authorization)
+                    .await
+            }
+            CommandAction::SteerQueued => {
                 let message_id = required(&payload, "messageId")?;
                 let message = self
                     .store
@@ -559,7 +604,19 @@ impl CodexHarness {
                 }
                 Ok(result)
             }
-            _ => Err(error(404, "不支持的远程会话操作")),
+            // 前置已短路或 Codex 主会话不支持的动作显式列明。
+            CommandAction::Create
+            | CommandAction::DeleteThread
+            | CommandAction::WarmSession
+            | CommandAction::CreateSideThread
+            | CommandAction::CloseSideThread
+            | CommandAction::PinThread
+            | CommandAction::PinProject
+            | CommandAction::Sort
+            | CommandAction::SetPermissions
+            | CommandAction::SetFast
+            | CommandAction::StopBackgroundTask
+            | CommandAction::ReleaseExternalHolders => Err(error(404, "不支持的远程会话操作")),
         }
     }
 

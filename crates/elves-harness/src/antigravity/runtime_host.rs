@@ -1,0 +1,909 @@
+//! Antigravity ACP 宿主进程启动、预热、共享宿主复用与会话挂载。
+
+use super::*;
+
+impl Antigravity {
+    /// 解析共享宿主分组键及附带运行环境物料（`HostKey`、本地 `.gemini` 根与额度账号身份）。
+    pub(super) async fn resolve_host_launch_spec(
+        &self,
+        c: &Conversation,
+        create_new: bool,
+    ) -> anyhow::Result<(
+        acp_pool::HostKey,
+        Option<PathBuf>,
+        Option<&'static str>,
+        Option<quota_identity::Identity>,
+        bool,
+        Option<String>,
+        String,
+    )> {
+        let effective_cwd = c.effective_cwd().to_owned();
+        let _stage = crate::send_timing::stage("agyResolveEnvMs");
+        let gemini_root = self.resolve_gemini_root(&c.config).await;
+        let app_data_dir = if create_new || c.native_id.is_empty() {
+            None
+        } else {
+            Self::resolve_session_app_data_dir(gemini_root.clone(), &c.native_id).await
+        };
+        // /usage 使用默认 CLI 数据目录；桌面或 IDE 专用目录的登录结果不能给 CLI 额度标注账号或等级。
+        let account = if matches!(app_data_dir, None | Some("antigravity-cli")) {
+            Some(self.quota_identity(&c.config).await)
+        } else {
+            None
+        };
+        let dangerously_skip_permissions =
+            c.permission_mode.as_deref() == Some("bypassPermissions");
+        let auto_compact_override = crate::instance_settings::antigravity_auto_compact_override(
+            &self.directory,
+            &c.config.instance_id(),
+        )?;
+        let key = acp_pool::HostKey::new(
+            &c.config,
+            &effective_cwd,
+            dangerously_skip_permissions,
+            app_data_dir,
+            auto_compact_override.clone(),
+        );
+        Ok((
+            key,
+            gemini_root,
+            app_data_dir,
+            account,
+            dangerously_skip_permissions,
+            auto_compact_override,
+            effective_cwd,
+        ))
+    }
+
+    /// 启动并完成 `initialize + authenticate` 的多路复用共享 `agy acp` 宿主物料（未绑定具体会话、未触碰 `.db` 锁）。
+    /// 供进程池按需冷启动及 `/rewind` 期间并行预热共用。
+    pub(super) async fn spawn_ready_host_bundle(
+        self: &Arc<Self>,
+        c: &Conversation,
+        key: acp_pool::HostKey,
+        gemini_root: Option<PathBuf>,
+        app_data_dir: Option<&'static str>,
+        account: Option<quota_identity::Identity>,
+        dangerously_skip_permissions: bool,
+        auto_compact_override: Option<String>,
+    ) -> anyhow::Result<acp_pool::ReadyHostBundle> {
+        // 真正触发冷启动拉起新 `agy acp` 进程时即刻标记 coldStart=true，
+        // 确保即使 spawn / initialize / authenticate 中途失败，诊断日志仍能准确区分冷启动与复用宿主。
+        crate::send_timing::set_cold_start(true);
+        let client = {
+            let _stage = crate::send_timing::stage("agyAcpSpawnMs");
+            AcpClient::spawn_multiplexed(
+                &c.config,
+                &c.cwd,
+                &c.linux_cwd,
+                app_data_dir,
+                dangerously_skip_permissions,
+                auto_compact_override.as_deref(),
+            )
+            .await?
+        };
+        let handshake = async {
+            let init = {
+                let _stage = crate::send_timing::stage("agyAcpInitializeMs");
+                client.initialize().await?
+            };
+            let auth = {
+                let _stage = crate::send_timing::stage("agyAcpAuthenticateMs");
+                client.authenticate("oauth-personal").await?
+            };
+            Ok::<_, anyhow::Error>((init, auth))
+        }
+        .await;
+        match handshake {
+            Ok((init, auth)) => {
+                let supports_fork = projection::supports_session_fork(&init);
+                let supports_side = projection::supports_side_threads(&init);
+                let target_tid =
+                    (!c.id.starts_with("antigravity-pending-")).then_some(c.id.as_str());
+                self.record_fork_support(&c.config.instance_id(), target_tid, supports_fork)
+                    .await;
+                self.record_side_support(&c.config.instance_id(), target_tid, supports_side)
+                    .await;
+                Ok(acp_pool::ReadyHostBundle {
+                    key,
+                    client,
+                    init,
+                    auth,
+                    gemini_root,
+                    account,
+                })
+            }
+            Err(err) => {
+                if let Some(account) = &account
+                    && acp::needs_login(&err)
+                {
+                    self.update_quota_identity(&c.config, Some((&account.scope, None, None, true)))
+                        .await;
+                }
+                client.close().await;
+                Err(err)
+            }
+        }
+    }
+
+    /// 已完成进程启动、`initialize` 与 `authenticate` 握手但尚未绑定具体会话（未触碰任何 `.db` 或 `presence/*.lock`）
+    /// 的预热多路复用 ACP 宿主，供 `/rewind` 期间并行预热并在回退完成后直接接棒入池执行 `session/resume` 或 `session/new`。
+    pub(super) async fn prewarm_acp_client(
+        self: &Arc<Self>,
+        c: &Conversation,
+        create_new: bool,
+    ) -> anyhow::Result<PrewarmedAcpClient> {
+        let (
+            key,
+            gemini_root,
+            app_data_dir,
+            account,
+            dangerously_skip_permissions,
+            auto_compact_override,
+            effective_cwd,
+        ) = self.resolve_host_launch_spec(c, create_new).await?;
+        let bundle = self
+            .spawn_ready_host_bundle(
+                c,
+                key,
+                gemini_root,
+                app_data_dir,
+                account,
+                dangerously_skip_permissions,
+                auto_compact_override,
+            )
+            .await?;
+        Ok(PrewarmedAcpClient {
+            bundle,
+            effective_cwd,
+        })
+    }
+
+    /// 从共享 `AcpPool` 获取或冷启动匹配的宿主并预占槽位，返回 `(reservation, effective_cwd, cold_start)`。
+    /// 通过强类型 `HostAcquireIntent` 在编译期约束 `create_new`、`exclude_native_dirty` 与 `avoid_attached_native` 的唯一合法组合。
+    pub(super) async fn acquire_shared_host(
+        self: &Arc<Self>,
+        c: &Conversation,
+        intent: HostAcquireIntent<'_>,
+        prewarmed: Option<PrewarmedAcpClient>,
+    ) -> anyhow::Result<(acp_pool::HostSlotReservation, String, bool)> {
+        let (
+            key,
+            gemini_root,
+            app_data_dir,
+            account,
+            dangerously_skip_permissions,
+            auto_compact_override,
+            effective_cwd,
+        ) = self.resolve_host_launch_spec(c, intent.create_new()).await?;
+        // 用户要求（2026-12-08，方案 A）：每次获取宿主前做毫秒级只读元数据指纹比对，
+        // 若磁盘上 Skills 或 MCP 配置已变动，先温和 Draining 旧宿主（不打断运行中父会话）再按需拉起最新宿主。
+        let skills_mcp_fingerprint = if let Some(root) = gemini_root.clone() {
+            let trimmed_cwd = c.cwd.trim();
+            let ws = (!trimmed_cwd.is_empty()).then(|| PathBuf::from(trimmed_cwd));
+            tokio::task::spawn_blocking(move || {
+                local_store::compute_skills_mcp_fingerprint(Some(&root), ws.as_deref())
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if !skills_mcp_fingerprint.is_empty() {
+            self.acp_pool.drain_stale_fingerprint_hosts(
+                &key,
+                &skills_mcp_fingerprint,
+                "skills_or_mcp_changed",
+            );
+        }
+        let prewarmed_bundle = prewarmed.map(|p| p.bundle);
+        let (reservation, cold_start) = self
+            .acp_pool
+            .acquire_or_spawn_for_session(
+                key.clone(),
+                intent.exclude_native_dirty(),
+                intent.avoid_attached_native(),
+                prewarmed_bundle,
+                || {
+                let service = self.clone();
+                let conv = c.clone();
+                let k = key.clone();
+                let gr = gemini_root.clone();
+                let acc = account.clone();
+                let ov = auto_compact_override.clone();
+                async move {
+                    service
+                        .spawn_ready_host_bundle(
+                            &conv,
+                            k,
+                            gr,
+                            app_data_dir,
+                            acc,
+                            dangerously_skip_permissions,
+                            ov,
+                        )
+                        .await
+                }
+            })
+            .await?;
+        if !skills_mcp_fingerprint.is_empty() {
+            reservation
+                .host()
+                .init_skills_mcp_fingerprint_if_unset(skills_mcp_fingerprint);
+        }
+        Ok((reservation, effective_cwd, cold_start))
+    }
+
+    /// 在已预占槽位的共享 `AcpHost` 上绑定会话（`session/new` / `session/resume` / `session/load`），
+    /// 并返回统一挂载事务 `PendingRuntimeMount`：调用方须经 `install()` 完成入表起泵或经 `abort_and_close()` 显式关闭；
+    /// 任意 `.await` 提前返回或任务取消时，由内部 `CommittedSessionGuard::drop` 自动发 `session/close` + 按令牌 `detach`。
+    pub(super) async fn bind_session_on_host(
+        self: &Arc<Self>,
+        reservation: acp_pool::HostSlotReservation,
+        effective_cwd: &str,
+        c: &Conversation,
+        create_new: bool,
+    ) -> anyhow::Result<PendingRuntimeMount> {
+        let host = reservation.host().clone();
+        let client = host.client.clone();
+        let init = host.init.clone();
+        let auth = host.auth.clone();
+        let gemini_root = host.gemini_root.clone();
+        let app_data_dir = host.key.app_data_dir;
+        let account = host.account.clone();
+        let dangerously_skip_permissions = host.key.dangerously_skip_permissions;
+
+        // 侧边会话恢复必须走 session/resume 或 session/load 并强制重注入 _meta.antigravity.systemPrompt.append；
+        // 严禁侧边退化为 session/new 或在不支持 systemPrompt.append 的旧 CLI 上无边界恢复。
+        let side_system_prompt = if let Some(side) = &c.side {
+            if create_new || c.native_id.is_empty() {
+                return Err(error(409, "侧边会话缺少有效原生身份，无法恢复上下文"));
+            }
+            if !projection::supports_system_prompt_append(&init) {
+                return Err(error(
+                    409,
+                    "当前 Antigravity CLI 版本不支持侧边会话所需的 ACP systemPrompt.append 能力，无法安全恢复侧边会话",
+                ));
+            }
+            Some(
+                self.resolve_side_system_prompt(
+                    &c.config,
+                    &c.cwd,
+                    gemini_root.clone(),
+                    side.anchor_user_turns,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let inst_id = c.config.instance_id();
+        let is_new_session = create_new || c.native_id.is_empty();
+        // 恢复已有原生会话前先登记启动过渡租约并预先挂载路由通道（避免 session/load 大量历史回放撑爆早到帧缓冲）。
+        // `PreAttachGuard` 声明于参数 `reservation` 之后，按 Rust 逆序 Drop 必先于 `HostSlotReservation::drop` 执行：
+        // 若 `session/resume` / `session/load` 期间遭取消或 504 超时（服务端可能已打开并握住 `presence/<nid>.lock`），
+        // 守卫先在 `pending_slots >= 1` 窗口内登记临时附着槽位，再于不可取消后台任务中持租约发 `session/close` + 按令牌解绑。
+        struct PreAttachGuard {
+            pool: Arc<acp_pool::AcpPool>,
+            host: Arc<acp_pool::AcpHost>,
+            thread_id: String,
+            native_id: String,
+            attach_token: u64,
+            lease: Option<OwnedSessionLease>,
+            may_have_opened: bool,
+            disarmed: bool,
+        }
+        impl PreAttachGuard {
+            fn disarm(&mut self) -> Option<OwnedSessionLease> {
+                self.disarmed = true;
+                self.lease.take()
+            }
+        }
+        impl Drop for PreAttachGuard {
+            fn drop(&mut self) {
+                if self.disarmed || self.native_id.is_empty() {
+                    return;
+                }
+                if !self.may_have_opened || !self.host.client.is_live() {
+                    self.host
+                        .client
+                        .detach_session_if_token(&self.native_id, Some(self.attach_token));
+                    return;
+                }
+                let inserted = self.host.register_closing_attach(
+                    &self.native_id,
+                    &self.thread_id,
+                    self.attach_token,
+                );
+                if !inserted {
+                    self.host
+                        .client
+                        .detach_session_if_token(&self.native_id, Some(self.attach_token));
+                    return;
+                }
+                let pool = self.pool.clone();
+                let host = self.host.clone();
+                let sid = self.native_id.clone();
+                let token = self.attach_token;
+                let lease = self.lease.take();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _lease = lease;
+                        if host.client.is_live() && host.has_attached_token(&sid, token) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                host.client.session_close(&sid),
+                            )
+                            .await;
+                        }
+                        pool.detach_session_with_token(&host, &sid, Some(token), true);
+                    });
+                } else {
+                    pool.detach_session_with_token(&host, &sid, Some(token), true);
+                }
+            }
+        }
+        let mut startup_lease: Option<OwnedSessionLease> = None;
+        let mut pre_attached = if !is_new_session {
+            let lease =
+                self.acquire_owned_session_lease(&inst_id, &c.native_id, Some(&c.id), "starting");
+            host.record_loaded_native(&c.native_id);
+            let attached = client.attach_session(&c.native_id);
+            let token = attached.attach_token;
+            Some((
+                attached,
+                PreAttachGuard {
+                    pool: self.acp_pool.clone(),
+                    host: host.clone(),
+                    thread_id: c.id.clone(),
+                    native_id: c.native_id.clone(),
+                    attach_token: token,
+                    lease,
+                    may_have_opened: true,
+                    disarmed: false,
+                },
+            ))
+        } else {
+            None
+        };
+
+        let setup_res = async {
+            let setup = if is_new_session {
+                let _stage = crate::send_timing::stage("agyAcpSessionNewMs");
+                client.session_new(effective_cwd).await?
+            } else {
+                let resume_res = {
+                    let _stage = crate::send_timing::stage("agyAcpSessionResumeMs");
+                    client
+                        .session_resume(
+                            &c.native_id,
+                            effective_cwd,
+                            side_system_prompt.as_deref(),
+                        )
+                        .await
+                };
+                match resume_res {
+                    Ok(res) => res,
+                    // agy 1.5.20/1.5.23 对未知 sessionId 及跨应用会话统一返回标准 -32002（404），
+                    // 登录态失效返回 -32000（401），传输写入失败（DispatchFailure）或超时/断管（503/504）说明管道不可用或服务端可能已打开会话：
+                    // 均不得再回退发一次 `session/load`（避免二次等待、二次误派发或覆盖 `may_have_opened` 清理判定）。
+                    Err(err)
+                        if acp::is_session_not_found(&err)
+                            || acp::needs_login(&err)
+                            || err
+                                .downcast_ref::<crate::service_transport::DispatchFailure>()
+                                .is_some()
+                            || err
+                                .downcast_ref::<ApiError>()
+                                .is_some_and(|e| matches!(e.code, 503 | 504)) =>
+                    {
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        let _stage = crate::send_timing::stage("agyAcpSessionLoadMs");
+                        client
+                            .session_load(
+                                &c.native_id,
+                                effective_cwd,
+                                side_system_prompt.as_deref(),
+                            )
+                            .await?
+                    }
+                }
+            };
+            let tier =
+                projection::extract_tier(&auth).or_else(|| projection::extract_tier(&setup));
+            Ok::<_, anyhow::Error>((setup, tier))
+        }
+        .await;
+        let (setup, tier) = match setup_res {
+            Ok((setup, tier)) => {
+                if pre_attached.is_none()
+                    && let Some(new_nid) = setup["sessionId"].as_str().filter(|s| !s.is_empty())
+                {
+                    let owner_tid = if c.id.starts_with("antigravity-pending-") {
+                        format!("antigravity-{new_nid}")
+                    } else {
+                        c.id.clone()
+                    };
+                    startup_lease = self.acquire_owned_session_lease(
+                        &inst_id,
+                        new_nid,
+                        Some(&owner_tid),
+                        "starting",
+                    );
+                }
+                (setup, tier)
+            }
+            Err(err) => {
+                // 若收到明确的服务端拒绝（非 503/504 超时或断管）或根本未写出管道，则确认未打开会话，无需多发 `session/close`；
+                // 504/503 或不确定状态保留 `may_have_opened = true`，由 `PreAttachGuard::drop` 自动补发 `session/close`。
+                let definitely_not_opened = acp::is_session_not_found(&err)
+                    || acp::needs_login(&err)
+                    || err
+                        .downcast_ref::<crate::service_transport::DispatchFailure>()
+                        .is_some_and(|d| !d.dispatched)
+                    || err
+                        .downcast_ref::<ApiError>()
+                        .is_some_and(|e| e.code != 503 && e.code != 504);
+                if definitely_not_opened
+                    && let Some((_, guard)) = pre_attached.as_mut()
+                {
+                    guard.may_have_opened = false;
+                }
+                drop(pre_attached);
+                if let Some(account) = &account
+                    && acp::needs_login(&err)
+                {
+                    self.update_quota_identity(&c.config, Some((&account.scope, None, None, true)))
+                        .await;
+                }
+                // 共享宿主模式下绝不因单会话 resume/new 失败杀掉整棵共享进程树（Drop reservation 自动释放预占位）；
+                // 若遇到未登录 401 或写入任务已断链（writer_broken），立即将宿主标为 Draining 促使换代退出。
+                if acp::needs_login(&err) {
+                    self.acp_pool.drain_host(&host, "auth_required");
+                } else if host.client.is_writer_broken() {
+                    self.acp_pool.drain_host(&host, "writer_broken");
+                }
+                return Err(err);
+            }
+        };
+
+        // `session/new` / `session/resume` / `session/load` 已在共享宿主上打开会话并持有 `presence/<nid>.lock`：
+        // 必须早于 `remember_quota_login().await` 立即完成 `attach_session + commit_guarded` 登记，
+        // 确保后续任何 `.await` 遭遇请求取消时由 `CommittedSessionGuard::drop` 自动发 `session/close` 释放锁。
+        let native_session_id = setup["sessionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| c.native_id.clone());
+        let owner_tid = if c.id.starts_with("antigravity-pending-") && !native_session_id.is_empty()
+        {
+            format!("antigravity-{native_session_id}")
+        } else {
+            c.id.clone()
+        };
+        let attached = match pre_attached {
+            Some((attached, mut guard)) if native_session_id == c.native_id => {
+                startup_lease = guard.disarm();
+                attached
+            }
+            Some((_, mut guard)) => {
+                guard.may_have_opened = false;
+                drop(guard);
+                if startup_lease.is_none() && !native_session_id.is_empty() {
+                    startup_lease = self.acquire_owned_session_lease(
+                        &inst_id,
+                        &native_session_id,
+                        Some(&owner_tid),
+                        "starting",
+                    );
+                }
+                client.attach_session(&native_session_id)
+            }
+            None => client.attach_session(&native_session_id),
+        };
+        let acp::AttachedSession {
+            attach_token,
+            mut channels,
+            order,
+            last_activity_ms,
+        } = attached;
+        let (committed_host, commit_guard) = reservation.commit_guarded(
+            &self.acp_pool,
+            &native_session_id,
+            &owner_tid,
+            attach_token,
+            startup_lease,
+        );
+        if let Some(account) = &account {
+            let _stage = crate::send_timing::stage("agyQuotaRememberMs");
+            self.remember_quota_login(&c.config, &account.scope, &client, tier.as_ref())
+                .await;
+        }
+
+        // load/resume 返回前的历史回放属于恢复过程，不能被下一次发送误认成接收证据；
+        // 但握手期随 session/new/load/resume 到达的 available_commands_update 属于最新能力宣告，必须截留保存。
+        let mut initial_commands: Option<(Vec<Value>, bool)> = None;
+        while let Ok(frame) = channels.updates.try_recv() {
+            if frame["method"] == "session/update" {
+                let update = &frame["params"]["update"];
+                if update["sessionUpdate"] == "available_commands_update"
+                    && let Some(list) = update["availableCommands"].as_array()
+                {
+                    initial_commands = Some((
+                        projection::normalize_available_commands(list),
+                        projection::has_native_goal_command(list),
+                    ));
+                }
+            }
+        }
+
+        let supports_image = init["agentCapabilities"]["promptCapabilities"]["image"] == true;
+        let supports_steering = projection::supports_prompt_steering(&init);
+        let has_own_turns = c.turns.iter().any(|t| !is_inherited_turn(t));
+        let receipt_source = gemini_root.and_then(|root| {
+            input_receipt::Source::new(
+                root,
+                app_data_dir.unwrap_or("antigravity-cli"),
+                &native_session_id,
+                create_new || c.native_id.is_empty() || (!has_own_turns && c.local_transcript_len == 0),
+            )
+        });
+        let runtime = Arc::new(ActiveRuntime {
+            client: client.clone(),
+            host: Some(committed_host),
+            attach_token,
+            order,
+            last_activity_ms,
+            native_session_id,
+            receipt_source,
+            initialize_result: init,
+            supports_image,
+            supports_steering,
+            dangerously_skip_permissions,
+        });
+        Ok(PendingRuntimeMount {
+            runtime,
+            setup,
+            channels,
+            initial_commands,
+            commit_guard,
+        })
+    }
+
+    /// 供 `fork_thread` 与 `sides::create_side_thread` 共用：将 `session/fork` 返回的新原生会话
+    /// 统一登记到共享宿主并封装为 `PendingRuntimeMount` 事务，避免在多处手写 `attach + commit_guarded + ActiveRuntime`。
+    pub(super) async fn commit_forked_session_mount(
+        self: &Arc<Self>,
+        reservation: acp_pool::HostSlotReservation,
+        config: &EnvConfig,
+        new_native_id: String,
+        new_id: &str,
+        setup: Value,
+        startup_lease: Option<OwnedSessionLease>,
+    ) -> PendingRuntimeMount {
+        let host = reservation.host().clone();
+        let client = host.client.clone();
+        let init = host.init.clone();
+        let auth = host.auth.clone();
+        let gemini_root = host.gemini_root.clone();
+        let app_data_dir = host.key.app_data_dir;
+        let account = host.account.clone();
+        let dangerously_skip_permissions = host.key.dangerously_skip_permissions;
+
+        let attached = client.attach_session(&new_native_id);
+        let acp::AttachedSession {
+            attach_token,
+            mut channels,
+            order,
+            last_activity_ms,
+        } = attached;
+        let (committed_host, commit_guard) = reservation.commit_guarded(
+            &self.acp_pool,
+            &new_native_id,
+            new_id,
+            attach_token,
+            startup_lease,
+        );
+        let tier = projection::extract_tier(&auth).or_else(|| projection::extract_tier(&setup));
+        if let Some(account) = &account {
+            self.remember_quota_login(config, &account.scope, &client, tier.as_ref())
+                .await;
+        }
+        let mut initial_commands: Option<(Vec<Value>, bool)> = None;
+        while let Ok(frame) = channels.updates.try_recv() {
+            if frame["method"] == "session/update" {
+                let update = &frame["params"]["update"];
+                if update["sessionUpdate"] == "available_commands_update"
+                    && let Some(list) = update["availableCommands"].as_array()
+                {
+                    initial_commands = Some((
+                        projection::normalize_available_commands(list),
+                        projection::has_native_goal_command(list),
+                    ));
+                }
+            }
+        }
+        let supports_image = init["agentCapabilities"]["promptCapabilities"]["image"] == true;
+        let supports_steering = projection::supports_prompt_steering(&init);
+        let receipt_source = gemini_root.and_then(|root| {
+            input_receipt::Source::new(
+                root,
+                app_data_dir.unwrap_or("antigravity-cli"),
+                &new_native_id,
+                // 实测 `agy acp` `session/fork` 创建的新会话在发出首条新消息前尚未生成 `transcript_full.jsonl`。
+                true,
+            )
+        });
+        let runtime = Arc::new(ActiveRuntime {
+            client,
+            host: Some(committed_host),
+            attach_token,
+            order,
+            last_activity_ms,
+            native_session_id: new_native_id,
+            receipt_source,
+            initialize_result: init,
+            supports_image,
+            supports_steering,
+            dangerously_skip_permissions,
+        });
+        PendingRuntimeMount {
+            runtime,
+            setup,
+            channels,
+            initial_commands,
+            commit_guard,
+        }
+    }
+
+    pub(super) async fn finish_start_runtime(
+        self: &Arc<Self>,
+        prewarmed: PrewarmedAcpClient,
+        c: &Conversation,
+        create_new: bool,
+    ) -> anyhow::Result<PendingRuntimeMount> {
+        let intent = HostAcquireIntent::from_bind(c, create_new, true);
+        let (reservation, effective_cwd, cold_start) = self
+            .acquire_shared_host(c, intent, Some(prewarmed))
+            .await?;
+        crate::send_timing::set_cold_start(cold_start);
+        self.bind_session_on_host(reservation, &effective_cwd, c, create_new)
+            .await
+    }
+
+    /// 从共享进程池复用或启动匹配的 `agy acp` 宿主并建/恢会话，返回尚未挂载监听泵的挂载事务，
+    /// 供新建会话在写入正式会话 ID 后再经 `install()` 绑定 `spawn_runtime_pumps`，避免事件误投到临时 ID。
+    pub(super) async fn start_runtime(
+        self: &Arc<Self>,
+        c: &Conversation,
+        create_new: bool,
+    ) -> anyhow::Result<PendingRuntimeMount> {
+        let intent = HostAcquireIntent::from_bind(c, create_new, false);
+        let (reservation, effective_cwd, cold_start) = self
+            .acquire_shared_host(c, intent, None)
+            .await?;
+        crate::send_timing::set_cold_start(cold_start);
+        self.bind_session_on_host(reservation, &effective_cwd, c, create_new)
+            .await
+    }
+
+    /// 确保目标会话已有活跃的 `agy acp` 会话绑定（优先复用同组共享宿主），并绑定更新和审批监听任务。
+    pub(super) async fn ensure_runtime(
+        self: &Arc<Self>,
+        c: &Conversation,
+        create_new: bool,
+    ) -> anyhow::Result<(Arc<ActiveRuntime>, Value)> {
+        self.ensure_runtime_with_prewarm(c, create_new, None).await
+    }
+
+    pub(super) async fn ensure_runtime_with_prewarm(
+        self: &Arc<Self>,
+        c: &Conversation,
+        create_new: bool,
+        prewarmed: Option<PrewarmedAcpClient>,
+    ) -> anyhow::Result<(Arc<ActiveRuntime>, Value)> {
+        self.ensure_runtime_inner(c, create_new, prewarmed, false)
+            .await
+    }
+
+    pub(super) async fn ensure_runtime_inner(
+        self: &Arc<Self>,
+        c: &Conversation,
+        create_new: bool,
+        mut prewarmed: Option<PrewarmedAcpClient>,
+        force_fresh_host: bool,
+    ) -> anyhow::Result<(Arc<ActiveRuntime>, Value)> {
+        let _ensure_stage = crate::send_timing::stage("agyEnsureRuntimeMs");
+        if let Err(err) = self.deletions.barrier(&c.config.instance_id(), &c.native_id) {
+            if let Some(p) = prewarmed.take() {
+                p.bundle.client.close().await;
+            }
+            return Err(err);
+        }
+        let want_skip = c.permission_mode.as_deref() == Some("bypassPermissions");
+        // 克隆后立即释放表锁；后续切换启动参数会移除旧连接，不能在同一分支重复持锁。
+        let existing = self.runtimes.lock().await.get(&c.id).cloned();
+        if !create_new
+            && !force_fresh_host
+            && let Some(existing) = existing
+            && existing.client.is_live()
+        {
+            let client_unhealthy = !existing.client.is_healthy_for_pool();
+            if client_unhealthy
+                && let Some(host) = &existing.host
+            {
+                self.acp_pool.drain_host(host, "writer_broken");
+            }
+            let host_draining = client_unhealthy
+                || existing
+                    .host
+                    .as_ref()
+                    .is_some_and(|h| h.state() == acp_pool::HostState::Draining);
+            let need_switch_permissions = existing.dangerously_skip_permissions != want_skip;
+            if (!need_switch_permissions && !host_draining) || c.active() {
+                if let Some(p) = prewarmed.take() {
+                    p.bundle.client.close().await;
+                }
+                crate::send_timing::set_cold_start(false);
+                return Ok((existing, Value::Null));
+            }
+            // 切入或切出“无限制模式”（需调整 `--dangerously-skip-permissions`）、当前宿主写入器已断链，
+            // 或当前共享宿主已进入 `Draining`（如实例压缩阈值变更、重新登录换代、延迟删除排空）：
+            // 通过单一门禁 `try_detach_idle_runtime` 原子核对空闲不变量后摘除旧绑定并迁移至新一代 `Active` 宿主。
+            let detach_reason = if need_switch_permissions {
+                "permission_mode_restart"
+            } else if client_unhealthy {
+                "writer_broken_migrate"
+            } else {
+                "draining_host_migrate"
+            };
+            match self
+                .try_detach_idle_runtime(
+                    &c.id,
+                    IdleDetachSpec {
+                        expected_runtime: Some(&existing),
+                        protect_unsettled_command: host_draining
+                            && !need_switch_permissions
+                            && !client_unhealthy,
+                        lease_reason: detach_reason,
+                    },
+                    |_| true,
+                    |_| true,
+                )
+                .await
+            {
+                IdleDetachOutcome::Busy => {
+                    if let Some(p) = prewarmed.take() {
+                        p.bundle.client.close().await;
+                    }
+                    crate::send_timing::set_cold_start(false);
+                    return Ok((existing, Value::Null));
+                }
+                IdleDetachOutcome::NotMatched => {}
+                IdleDetachOutcome::Detached {
+                    runtime: old_rt,
+                    closing_lease,
+                    ..
+                } => {
+                    let _close_stage = crate::send_timing::stage("agyRuntimeReuseCloseMs");
+                    let old_nid = old_rt.native_session_id.clone();
+                    let inst_id = c.config.instance_id();
+                    let _ = spawn_close_runtime_with_lease(
+                        self.acp_pool.clone(),
+                        old_rt,
+                        closing_lease,
+                        CloseRuntimeMode::SessionCloseThenClose,
+                    )
+                    .await;
+                    if need_switch_permissions && !old_nid.is_empty() {
+                        // 切入/切出无限制模式会在新权限组宿主上续聊；将曾加载过该会话的旧宿主标为 Draining，
+                        // 避免用户随后再切回原权限模式时命中内存脏缓存。
+                        self.acp_pool.drain_hosts_holding_native(
+                            &inst_id,
+                            &old_nid,
+                            "permission_mode_switched",
+                        );
+                    }
+                }
+            }
+        }
+        if !create_new && !c.native_id.is_empty() {
+            let _stage = crate::send_timing::stage("agyExternalOccupiedCheckMs");
+            if let Err(err) = self.ensure_not_externally_occupied(c).await {
+                if let Some(p) = prewarmed.take() {
+                    p.bundle.client.close().await;
+                }
+                return Err(err);
+            }
+            // 冷启动恢复 ACP 连接前，若内存尚未缓存 `last_known_tail` 且非脏，先以 O(1) 有界尾读捕获精确 `step_index` 基线，
+            // 防止 `deliver_queued` 等路径在 `sync_local_transcript_before_write` 前建连触发即时被动唤醒时回退到单水位比较。
+            if !c.active()
+                && !c.compacting()
+                && !c.passive_wakeup.dirty_since_sync
+                && c.passive_wakeup.last_known_tail.is_none()
+            {
+                let start_settle_gen = self.current_passive_settle_gen(&c.id);
+                let snap = self.probe_passive_transcript_tail(&c.id).await;
+                let mut saved = self.saved.lock().await;
+                if let Some(conv) = saved.conversations.get_mut(&c.id).filter(|conv| {
+                    !conv.deleted
+                        && !conv.active()
+                        && !conv.compacting()
+                        && !conv.passive_wakeup.dirty_since_sync
+                        && conv.passive_wakeup.last_known_tail.is_none()
+                        && conv.native_id == c.native_id
+                        && conv.edit_history_head == c.edit_history_head
+                        && conv.rewound_transcript_len == c.rewound_transcript_len
+                        && self.current_passive_settle_gen(&c.id) == start_settle_gen
+                }) {
+                    let prev_canonical = conv.passive_wakeup.effective_canonical_watermark(
+                        conv.local_transcript_mtime_ms,
+                        conv.local_transcript_len,
+                    );
+                    if matches!(
+                        snap.state,
+                        local_store::TranscriptTailState::IdleYielded
+                            | local_store::TranscriptTailState::ActiveOrPending
+                    ) {
+                        conv.passive_wakeup
+                            .record_observed_tail(&snap, prev_canonical, None);
+                    } else if prev_canonical.is_some() {
+                        // 冷启动预读返回 Unknown（如 WSL 停机 / 瞬时 9P 错误 / 超 1 MiB 尾行）时，
+                        // 不得继续沿用 DB 遗留的旧轮水位当权威基线，立即失效旧水位并置脏维持 Fail-Closed。
+                        conv.local_transcript_mtime_ms = 0;
+                        conv.local_transcript_len = 0;
+                        conv.passive_wakeup.dirty_since_sync = true;
+                        conv.passive_wakeup.pre_dirty_baseline = None;
+                        conv.passive_wakeup.allow_unbaselined_idle_capture = false;
+                        conv.passive_wakeup.dirty_authorization_consumed = false;
+                        conv.passive_wakeup.last_canonical_watermark = None;
+                    }
+                }
+            }
+        }
+        let compatible_prewarm = match prewarmed.take() {
+            Some(p) if p.is_compatible(c, create_new) => Some(p),
+            Some(p) => {
+                p.bundle.client.close().await;
+                None
+            }
+            None => None,
+        };
+        let intent = HostAcquireIntent::from_bind(c, create_new, force_fresh_host);
+        let (reservation, effective_cwd, cold_start) = self
+            .acquire_shared_host(c, intent, compatible_prewarm)
+            .await?;
+        crate::send_timing::set_cold_start(cold_start);
+        let mount = self
+            .bind_session_on_host(reservation, &effective_cwd, c, create_new)
+            .await?;
+        if c.native_id.is_empty() && !mount.runtime.native_session_id.is_empty() {
+            // 单轮 `/rewind` 清空后若首次拉起新会话失败导致 native_id 为空，后续正常发送成功建连后即刻落盘新 native_id。
+            let mut saved = self.saved.lock().await;
+            if let Some(conv) = saved
+                .conversations
+                .get_mut(&c.id)
+                .filter(|conv| !conv.deleted && conv.native_id.is_empty())
+            {
+                conv.native_id = mount.runtime.native_session_id.clone();
+                if let Err(err) = self.persist_locked(&mut saved, None).await {
+                    drop(saved);
+                    mount
+                        .abort_and_close(
+                            self.acp_pool.clone(),
+                            CloseRuntimeMode::SessionCloseThenClose,
+                        )
+                        .await;
+                    return Err(err);
+                }
+            }
+        }
+        let setup = mount.setup.clone();
+        let runtime = mount
+            .install(self, c.id.clone(), &c.config.instance_id(), Vec::new(), true)
+            .await;
+        Ok((runtime, setup))
+    }
+}

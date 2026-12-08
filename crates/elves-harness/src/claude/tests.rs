@@ -1,0 +1,4843 @@
+use super::*;
+
+#[test]
+fn background_task_view_uses_server_time_and_keeps_missing_time_unknown() {
+    let status = json!({"sessionAlive":true,"backgroundTaskItems":[
+        {"id":"start","startedAtMs":1000},
+        {"id":"progress","elapsedMs":2500,"sampledAtMs":4000},
+        {"id":"unknown"},
+        {"id":"future","startedAtMs":9000}
+    ]});
+    let items = background_task_items(&status, 5000);
+    assert_eq!(items[0]["elapsedMs"], 4000);
+    assert_eq!(items[1]["elapsedMs"], 3500);
+    assert!(items[2]["elapsedMs"].is_null());
+    assert!(items[3]["elapsedMs"].is_null());
+    assert!(background_task_items(&json!({"sessionAlive":false}), 5000)
+        .as_array().unwrap().is_empty());
+    assert!(background_task_items(&json!({"sessionAlive":true}), 5000).is_null());
+}
+
+#[test]
+fn configured_and_saved_wsl_environments_share_the_same_validation_rules() {
+    assert!(WslConfig::default().validate().is_ok());
+    // 只验证内存配置；不启动任何真实发行版或程序。
+    for distribution in ["Ubuntu", "claude-us", "CLAUDE-US", "work.profile_2"] {
+        let config = WslConfig {
+            distribution: distribution.into(),
+            user: "fixture-user".into(),
+            executable: "/fixture/bin/claude".into(),
+        };
+        assert!(config.validate().is_ok());
+    }
+    for distribution in ["", ".", "..", "../Ubuntu", "Ubuntu/other"] {
+        let config = WslConfig {
+            distribution: distribution.into(),
+            ..WslConfig::default()
+        };
+        assert!(config.validate().is_err());
+        assert!(Claude::wsl(&config).is_err());
+    }
+}
+
+#[test]
+fn wsl_claude_commands_load_login_environment_before_exec() {
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
+    Claude::wsl_login_exec(&mut command, "/fixture/bin/claude");
+    let args: Vec<_> = command
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            "--exec",
+            "/bin/bash",
+            "-lc",
+            "exec \"$@\"",
+            "--",
+            "/fixture/bin/claude"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn image_payload_at_http_limit_keeps_room_for_the_internal_json_envelope() {
+    let content = json!([{"type":"image","source":{"type":"base64","media_type":"image/png",
+        "data":"A".repeat(16 * 1024 * 1024)}}]);
+    let frame = json!({"type":"control_request","request_id":"limit","request":{
+        "subtype":"shared_send","client_id":"images","content":content}});
+    let expected = serde_json::to_vec(&frame).unwrap().len() + 1;
+    assert!(expected > MAX_FRAME_BYTES && expected < super::super::MAX_ACTION_BODY_BYTES);
+    for shared in [false, true] {
+        let (input, output) = tokio::io::duplex(64 * 1024);
+        let (writer, _) = spawn_writer(input, WRITE_TIMEOUT);
+        let process = Process {
+            _child: Mutex::new(None),
+            writer,
+            shared,
+            stateless_reader: false,
+            catalog_epoch: 0,
+            initialization: Value::Null,
+            channel: Arc::new(Channel {
+                live: AtomicBool::new(true),
+                generation: "frame-limit".into(),
+                pending: Mutex::new(HashMap::new()),
+            }),
+        };
+        let reader = tokio::spawn(async move {
+            let mut line = Vec::new();
+            BufReader::new(output)
+                .read_until(b'\n', &mut line)
+                .await
+                .unwrap();
+            line.len()
+        });
+        process.write(frame.clone(), None).await.unwrap();
+        assert_eq!(reader.await.unwrap(), expected);
+        process.channel.live.store(false, Ordering::Release);
+        let failure = process.write(json!({}), None).await.unwrap_err();
+        assert!(!failure.downcast_ref::<ApiError>().unwrap().outcome_unknown);
+    }
+}
+
+pub(super) fn fixture() -> (tempfile::TempDir, Arc<Claude>, Conversation) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
+    std::fs::create_dir_all(&root).unwrap();
+    let directory = tempfile::tempdir_in(root).unwrap();
+    let service = Claude::new(directory.path()).unwrap();
+    let c = Conversation {
+        backend: claude_backend(),
+        id: format!("claude-{}", uuid::Uuid::new_v4()),
+        native_id: uuid::Uuid::new_v4().to_string(),
+        project_id: json!("shared-project"),
+        cwd: "E:\\fixture".into(),
+        linux_cwd: "/mnt/e/fixture".into(),
+        config: WslConfig::default(),
+        title: "测试会话".into(),
+        model: "test-model".into(),
+        effort: "low".into(),
+        permission_mode: None,
+        permission_revision: 0,
+        created_at: now_ms(),
+        updated_at: now_ms(),
+        pinned: false,
+        unread: false,
+        deleted: false,
+        resumed: true,
+        shared: false,
+        native_status: Value::Null,
+        token_usage: Value::Null,
+        native_control: Value::Null,
+        native_clients: BTreeMap::new(),
+        queued_messages: vec![],
+        remote_queue: RemoteQueue::default(),
+        live_preview: None,
+        compaction_anchor: None,
+        discovered: false,
+        native_title: String::new(),
+        native_history_head: String::new(),
+        spent_requests: BTreeMap::new(),
+        compaction_model_restore: None,
+        turns: vec![
+            json!({"id":"turn-1","_process":"new-process","status":"inProgress","items":[]}),
+        ]
+        .into(),
+        last_turn_status: String::new(),
+    };
+    (directory, service, c)
+}
+
+#[tokio::test]
+async fn claude_history_returns_session_plan_outside_page_and_after_revert() {
+    let (_directory, service, mut c) = fixture();
+    c.turns = (0..25)
+        .map(|index| {
+            json!({"id":format!("turn-{index}"),
+        "_nativeUserId":format!("native-{index}"),"status":"completed","items":[]})
+        })
+        .collect::<Vec<_>>()
+        .into();
+    c.turns[0]["plan"] = json!([{"step":"跨页任务","status":"pending"}]);
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+    for cursor in [Value::Null, json!("10")] {
+        let history = service
+            .history(&json!({"threadId":c.id,"cursor":cursor}))
+            .await
+            .unwrap();
+        assert_eq!(history["sessionPlan"], c.turns[0]["plan"]);
+        assert!(history["data"].as_array().unwrap().len() <= 10);
+    }
+    c.turns[24]["plan"] = json!([]);
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+    assert_eq!(
+        service.history(&json!({"threadId":c.id})).await.unwrap()["sessionPlan"],
+        json!([])
+    );
+    c.turns.truncate(1);
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+    assert_eq!(
+        service.history(&json!({"threadId":c.id})).await.unwrap()["sessionPlan"],
+        c.turns[0]["plan"]
+    );
+}
+
+/// 假的在线进程：记录收到的控制请求，按子类型返回预设答复；用来验证“只读描述”不会停止任何进程。
+async fn scripted_process(
+    service: &Arc<Claude>,
+    id: &str,
+    answers: Value,
+) -> Arc<Mutex<Vec<Value>>> {
+    let channel = Arc::new(Channel {
+        live: AtomicBool::new(true),
+        generation: "scripted-process".into(),
+        pending: Mutex::new(HashMap::new()),
+    });
+    let (input, output) = tokio::io::duplex(64 * 1024);
+    let (writer, _) = spawn_writer(input, WRITE_TIMEOUT);
+    let process = Arc::new(Process {
+        _child: Mutex::new(None),
+        writer,
+        channel: channel.clone(),
+        shared: true,
+        initialization: json!({}),
+        stateless_reader: false,
+        catalog_epoch: 0,
+    });
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let record = calls.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let request = frame["request"].clone();
+            record.lock().await.push(request.clone());
+            let answer = request["subtype"]
+                .as_str()
+                .and_then(|subtype| answers.get(subtype))
+                .cloned()
+                .unwrap_or_else(|| panic!("测试进程收到未预期的请求：{request}"));
+            if let Some(sender) = channel
+                .pending
+                .lock()
+                .await
+                .remove(frame["request_id"].as_str().unwrap())
+            {
+                let _ = sender.send(Ok(answer));
+            }
+        }
+    });
+    service.processes.lock().await.insert(id.into(), process);
+    calls
+}
+
+#[tokio::test]
+async fn open_in_wsl_session_resumes_exact_history_and_reports_who_holds_it() {
+    use super::super::open_in::Occupancy;
+    let (_directory, service, mut c) = fixture();
+    c.shared = true;
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+    let _calls = discovery_fixture(&service, json!([]), json!({})).await;
+
+    // 没有任何进程持有：直接可打开；Claude 会话不再有可 attach 的后台任务，一律按原生会话 ID resume。
+    let (session, occupancy) = service.open_in_session(&c.id).await.unwrap().unwrap();
+    assert_eq!(session.backend, "claude");
+    assert_eq!(session.instance_id, c.config.instance_id());
+    match &session.launch {
+        super::super::open_in::CliSessionLaunch::Wsl {
+            distribution,
+            user,
+            linux_cwd,
+            executable,
+        } => {
+            assert_eq!(distribution, &c.config.distribution);
+            assert_eq!(user, &c.config.user);
+            assert_eq!(executable, &c.config.executable);
+            assert_eq!(linux_cwd, &c.linux_cwd);
+        }
+        other => panic!("期望 Wsl 启动上下文，实际为 {other:?}"),
+    }
+    assert_eq!(session.arguments, ["--resume", c.native_id.as_str()]);
+    assert!(session.window_title.contains(&c.native_id[..8]));
+    assert_eq!(occupancy, Occupancy::Free);
+
+    // Elves 自己的 CLI 持有（原生登记里有 Elves 自己的进程）：空闲可经确认后关闭，
+    // 执行中、等待审批问答和有后台任务都不能关闭；以登记为准，不只看内存里的连接。
+    let process_calls = scripted_process(&service, &c.id, json!({})).await;
+    let mine = vec![json!({"pid":7,"mine":true})];
+    let states = [
+        (
+            json!({"tempo":"idle","sessionAlive":true,"sessionStatus":"idle"}),
+            &mine,
+            Occupancy::HarnessIdle,
+        ),
+        (
+            json!({"tempo":"active","sessionAlive":true,"sessionStatus":"busy"}),
+            &mine,
+            Occupancy::HarnessBusy,
+        ),
+        (
+            json!({"tempo":"blocked","sessionAlive":true,"sessionStatus":"waiting","needs":"permission prompt"}),
+            &mine,
+            Occupancy::HarnessBusy,
+        ),
+        (
+            json!({"tempo":"idle","sessionAlive":true,"sessionStatus":"idle","background":"1 shell"}),
+            &mine,
+            Occupancy::HarnessBusy,
+        ),
+        // CLI 刚退出、原生登记还没清除：不能当作无人持有，也不能让用户确认关闭一个不存在的占用。
+        (
+            json!({"tempo":"idle","sessionAlive":false}),
+            &mine,
+            Occupancy::HarnessBusy,
+        ),
+        // CLI 已因空闲回收退出且登记已清除：没有可关闭的占用。
+        (
+            json!({"tempo":"idle","sessionAlive":false}),
+            &vec![],
+            Occupancy::Free,
+        ),
+    ];
+    for (status, holders, expected) in states {
+        c.native_status = status.clone();
+        service
+            .saved
+            .lock()
+            .await
+            .conversations
+            .insert(c.id.clone(), c.clone());
+        *service.test_holders.lock().unwrap() = holders.clone();
+        let (_, occupancy) = service.open_in_session(&c.id).await.unwrap().unwrap();
+        assert_eq!(occupancy, expected, "{status}");
+    }
+    assert!(
+        process_calls.lock().await.is_empty(),
+        "准备打开入口只读核对，不能停止或控制 Elves 自己的进程"
+    );
+
+    // Harness 刚重启、还没接回宿主：宿主里的 CLI 仍在执行（原生登记里还有 Elves 自己的进程），
+    // 不能当作无人持有，也不能由这里关闭。
+    service.processes.lock().await.remove(&c.id);
+    *service.test_holders.lock().unwrap() = mine.clone();
+    c.native_status = json!({"tempo":"idle"});
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+    let (_, occupancy) = service.open_in_session(&c.id).await.unwrap().unwrap();
+    assert_eq!(occupancy, Occupancy::HarnessBusy);
+    let process_calls = scripted_process(&service, &c.id, json!({})).await;
+
+    // 别的应用持有时优先报告，即使 Elves 的 CLI 也在。
+    c.native_status = json!({"tempo":"idle","sessionAlive":true,"sessionStatus":"idle"});
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+    *service.test_holders.lock().unwrap() = vec![json!({"pid":4242,"mine":false})];
+    let (_, occupancy) = service.open_in_session(&c.id).await.unwrap().unwrap();
+    assert_eq!(occupancy, Occupancy::External);
+    assert!(process_calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn thread_read_marks_a_session_held_by_another_app_read_only_and_send_is_refused() {
+    let (_directory, service, mut c) = fixture();
+    c.shared = true;
+    c.native_status = json!({"tempo":"idle"});
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+    let _calls = discovery_fixture(&service, json!([]), json!({})).await;
+
+    let free = service.detail(&c.id).await.unwrap();
+    assert_eq!(free["thread"]["externalWriter"], false);
+    assert_ne!(free["thread"]["readOnly"], true);
+
+    // 本程序自己的宿主/CLI（mine）不算外部持有；终端里的 claude 才算。
+    *service.test_holders.lock().unwrap() = vec![json!({"pid":7,"mine":true})];
+    assert_eq!(
+        service.detail(&c.id).await.unwrap()["thread"]["externalWriter"],
+        false
+    );
+    *service.test_holders.lock().unwrap() = vec![json!({"pid":4242,"mine":false})];
+    let held = service.detail(&c.id).await.unwrap();
+    assert_eq!(held["thread"]["externalWriter"], true);
+    assert_eq!(held["thread"]["readOnly"], true);
+    assert_eq!(
+        held["thread"]["readOnlyReason"],
+        "请先在那边关闭会话，才能在这里继续。"
+    );
+
+    // 服务端同样拒绝写入：不能只靠网页隐藏输入框。发送、编辑、压缩和目标动作派发前都走这一道核对，
+    // 实际派发路径在真实 WSL 联调中验证。
+    let failure = service
+        .ensure_not_held_elsewhere(&service.conversation(&c.id).await.unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<ApiError>().unwrap().message,
+        "已在另一个应用中打开"
+    );
+
+    // 终端关闭后，重新读取即恢复可写，草稿和队列没有被清理。
+    service.test_holders.lock().unwrap().clear();
+    let released = service.detail(&c.id).await.unwrap();
+    assert_eq!(released["thread"]["externalWriter"], false);
+    assert_ne!(released["thread"]["readOnly"], true);
+}
+
+#[tokio::test]
+async fn thread_read_lists_who_holds_the_session_without_leaking_process_details() {
+    let (_directory, service, mut c) = fixture();
+    c.shared = true;
+    c.native_status = json!({"tempo":"idle"});
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+    let _calls = discovery_fixture(&service, json!([]), json!({})).await;
+
+    assert!(
+        service.detail(&c.id).await.unwrap()["thread"]
+            .get("externalHolders")
+            .is_none(),
+        "没有外部持有者时不带该字段，网页据此不显示“关闭其他占用”"
+    );
+    // 用户要求让人知道是什么在占用：只给进程类型和 PID，命令行、目录、环境等不外传；最多列八项。
+    *service.test_holders.lock().unwrap() = (0..10)
+        .map(|index| {
+            json!({"pid":4000 + index,"mine":false,"kind":"bg","entrypoint":"cli",
+            "started":"123","job":"c729d632","cwd":"/secret/project"})
+        })
+        .collect();
+    let held = service.detail(&c.id).await.unwrap();
+    let listed = held["thread"]["externalHolders"].as_array().unwrap();
+    assert_eq!(listed.len(), 8);
+    assert_eq!(
+        listed[0],
+        json!({"pid":4000,"kind":"bg","entrypoint":"cli"}),
+        "只暴露 pid、kind、entrypoint"
+    );
+}
+
+#[tokio::test]
+async fn release_external_holders_stops_only_foreign_processes_for_every_device_kind() {
+    let (_directory, service, mut c) = fixture();
+    c.shared = true;
+    c.native_status = json!({"tempo":"idle"});
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+    let calls = discovery_fixture(&service, json!([]), json!({})).await;
+    let (_authorization_directory, remote) = crate::tests::service_dispatch_fixture().await;
+
+    // 本程序自己的宿主/CLI（mine）不受影响，终端里的 claude 被结束。
+    // 用户要求网页、手机和 Android 与本机客户端一样可用：先用远程设备授权执行，不能被设备类型拒绝。
+    *service.test_holders.lock().unwrap() = vec![
+        json!({"pid":7,"mine":true}),
+        json!({"pid":4242,"mine":false,"kind":"interactive","entrypoint":"cli"}),
+    ];
+    let released = service
+        .command("releaseExternalHolders", &json!({"threadId":c.id}), &remote)
+        .await
+        .unwrap();
+    assert_eq!(released["ok"], true);
+    assert_eq!(released["released"], 1);
+    {
+        let calls = calls.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["subtype"], "release_holders");
+        assert_eq!(calls[0]["native_id"], c.native_id);
+        // 读取器用这两个脚本路径识别并跳过 Elves 自己的进程。
+        assert_eq!(
+            calls[0]["own"],
+            json!(["/fixture/claude-sdk-host.py", "/fixture/claude-shared.py"])
+        );
+    }
+    assert_eq!(
+        *service.test_holders.lock().unwrap(),
+        vec![json!({"pid":7,"mine":true})]
+    );
+    assert_eq!(
+        service.detail(&c.id).await.unwrap()["thread"]["externalWriter"],
+        false,
+        "关闭后重新读取即恢复可写"
+    );
+
+    // 没有外部持有者时重复点击也没有副作用；本机客户端同样可以执行。
+    // desktop_authorization 会清空设备表，所以必须在远程授权用完之后再创建。
+    let desktop = crate::tests::desktop_authorization(remote.clone()).await;
+    let again = service
+        .command(
+            "releaseExternalHolders",
+            &json!({"threadId":c.id}),
+            &desktop,
+        )
+        .await
+        .unwrap();
+    assert_eq!(again["released"], 0);
+    assert_eq!(service.test_holders.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn release_external_holders_reports_stubborn_processes_to_remote_and_local_devices() {
+    let (_directory, service, mut c) = fixture();
+    c.shared = true;
+    c.native_status = json!({"tempo":"idle"});
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+    let calls = discovery_fixture(&service, json!([]), json!({})).await;
+    let (_authorization_directory, remote) = crate::tests::service_dispatch_fixture().await;
+
+    // 进程不肯退出：不报告成功，说明还剩几个，网页保留占用提示；远程设备和本机客户端得到同样的结果，
+    // 读取器都收到了请求（不再按设备类型拒绝）。desktop_authorization 会清空设备表使远程授权失效，
+    // 所以先用远程授权，再创建本机授权。
+    *service.test_holders.lock().unwrap() =
+        vec![json!({"pid":4242,"mine":false,"stubborn":true})];
+    let failure = service
+        .command("releaseExternalHolders", &json!({"threadId":c.id}), &remote)
+        .await
+        .unwrap_err();
+    let failure = failure.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(failure.code, 409);
+    assert_eq!(failure.message, "仍有 1 个进程没有退出，未能关闭其他占用");
+    assert_eq!(
+        service.detail(&c.id).await.unwrap()["thread"]["externalWriter"],
+        true
+    );
+    let desktop = crate::tests::desktop_authorization(remote.clone()).await;
+    let failure = service
+        .command(
+            "releaseExternalHolders",
+            &json!({"threadId":c.id}),
+            &desktop,
+        )
+        .await
+        .unwrap_err();
+    let failure = failure.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(failure.code, 409);
+    assert_eq!(failure.message, "仍有 1 个进程没有退出，未能关闭其他占用");
+    assert_eq!(calls.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn release_for_terminal_stops_only_an_idle_cli_and_waits_for_the_registration_to_clear() {
+    let (_directory, service, mut c) = fixture();
+    c.shared = true;
+    c.native_status = json!({"tempo":"idle","sessionAlive":true,"sessionStatus":"idle"});
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+    let _calls = discovery_fixture(&service, json!([]), json!({})).await;
+
+    // 执行中：拒绝关闭，不中断任务，也不等待登记。
+    let busy = scripted_process(
+        &service,
+        &c.id,
+        json!({"shared_shutdown":{"stopped":false,"reason":"active"}}),
+    )
+    .await;
+    let failure = service.release_for_terminal(&c.id).await.unwrap_err();
+    assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 409);
+    assert!(failure.to_string().contains("无法关闭占用"));
+    assert_eq!(busy.lock().await.len(), 1);
+
+    // 别的应用持有：不抢占，也不停止 Elves 自己的进程。
+    let idle =
+        scripted_process(&service, &c.id, json!({"shared_shutdown":{"stopped":true}})).await;
+    *service.test_holders.lock().unwrap() = vec![json!({"pid":4242,"mine":false})];
+    let failure = service.release_for_terminal(&c.id).await.unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<ApiError>().unwrap().message,
+        "已在另一个应用中打开"
+    );
+    assert!(idle.lock().await.is_empty());
+
+    // 空闲：停止自己的 CLI；原生登记在进程退出后才清除，必须等它清除才算关闭完成。
+    *service.test_holders.lock().unwrap() = vec![json!({"pid":7,"mine":true})];
+    let clear = service.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        clear.test_holders.lock().unwrap().clear();
+    });
+    let started = Instant::now();
+    service.release_for_terminal(&c.id).await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "登记仍在时不能提前返回，否则终端会和即将退出的 CLI 同时持有会话"
+    );
+    assert_eq!(idle.lock().await.len(), 1);
+    assert_eq!(idle.lock().await[0]["subtype"], "shared_shutdown");
+}
+
+async fn discovery_fixture(
+    service: &Arc<Claude>,
+    rows: Value,
+    snapshot: Value,
+) -> Arc<Mutex<Vec<Value>>> {
+    discovery_fixture_response(service, rows, Ok(snapshot)).await
+}
+
+async fn discovery_fixture_response(
+    service: &Arc<Claude>,
+    rows: Value,
+    snapshot: Result<Value, (u16, String)>,
+) -> Arc<Mutex<Vec<Value>>> {
+    let channel = Arc::new(Channel {
+        live: AtomicBool::new(true),
+        generation: "discovery-fixture".into(),
+        pending: Mutex::new(HashMap::new()),
+    });
+    let (input, output) = tokio::io::duplex(64 * 1024);
+    let (writer, _) = spawn_writer(input, WRITE_TIMEOUT);
+    let process = Arc::new(Process {
+        _child: Mutex::new(None),
+        writer,
+        channel: channel.clone(),
+        shared: true,
+        initialization: json!({}),
+        stateless_reader: false,
+        catalog_epoch: 0,
+    });
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let record = calls.clone();
+    let weak = Arc::downgrade(service);
+    service.test_skip_holders.store(false, Ordering::Relaxed);
+    service.sdk_scripts.lock().await.insert(
+        WslConfig::default().instance_id(),
+        sdk::Scripts {
+            host: "/fixture/claude-sdk-host.py".into(),
+            reader: "/fixture/claude-shared.py".into(),
+        },
+    );
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let request = &frame["request"];
+            if request["subtype"] != "holders" {
+                record.lock().await.push(request.clone());
+            }
+            let response = match request["subtype"].as_str() {
+                Some("holders") => {
+                    let own = request["own"].as_array().is_some_and(|own| !own.is_empty());
+                    let holders: Vec<Value> = weak
+                        .upgrade()
+                        .map(|service| service.test_holders.lock().unwrap().clone())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|holder| !(own && holder["mine"] == true))
+                        .collect();
+                    if let Some(ids) = request["native_ids"].as_array() {
+                        Ok(json!({"externalWriters":ids.iter().filter_map(Value::as_str)
+                            .map(|id| (id.to_owned(), json!(!holders.is_empty()))).collect::<serde_json::Map<_, _>>()}))
+                    } else {
+                        Ok(json!({"holders":holders}))
+                    }
+                }
+                Some("release_holders") => {
+                    // 假读取器的“关闭其他占用”：结束所有不属于本程序的持有者；标记 stubborn 的不肯退出，留在 remaining 里。
+                    let service = weak.upgrade().unwrap();
+                    let mut holders = service.test_holders.lock().unwrap();
+                    let (kept, released): (Vec<Value>, Vec<Value>) =
+                        holders.drain(..).partition(|holder| {
+                            holder["mine"] == true || holder["stubborn"] == true
+                        });
+                    let remaining: Vec<Value> = kept
+                        .iter()
+                        .filter(|holder| holder["mine"] != true)
+                        .cloned()
+                        .collect();
+                    *holders = kept;
+                    Ok(json!({
+                        "released": released.iter().map(|holder| holder["pid"].clone()).collect::<Vec<_>>(),
+                        "remaining": remaining,
+                        "stopFailed": []
+                    }))
+                }
+                Some("discover") => Ok(json!({"sessions":rows})),
+                Some("read_history") => snapshot
+                    .clone()
+                    .map_err(|(code, message)| error(code, message)),
+                _ => panic!("只读测试不能启动模型、恢复任务或发送消息"),
+            };
+            if let Some(sender) = channel
+                .pending
+                .lock()
+                .await
+                .remove(frame["request_id"].as_str().unwrap())
+            {
+                let _ = sender.send(response);
+            }
+        }
+    });
+    *service
+        .discovery_state(&WslConfig::default())
+        .await
+        .unwrap()
+        .lock()
+        .await = DiscoveryState {
+        config: Some(WslConfig::default()),
+        process: Some(process),
+        checked: None,
+    };
+    calls
+}
+
+#[tokio::test]
+async fn missing_native_history_clears_only_its_unread_and_preserves_the_read_failure() {
+    const MISSING: &str = "Claude 控制请求失败：指定 WSL 内没有该原生会话的有效历史";
+    for action in ["thread", "history"] {
+        for (code, message, clears) in [
+            (503, MISSING, true),
+            (503, "Claude 控制请求已派发，回执等待超时", false),
+            (503, "Claude 控制请求已派发，连接已关闭", false),
+            (403, MISSING, false),
+            (503, "其他历史读取错误", false),
+        ] {
+            let (directory, service, mut c) = fixture();
+            c.shared = true;
+            c.discovered = true;
+            c.unread = true;
+            c.pinned = true;
+            let mut other = c.clone();
+            other.id = format!("claude-{}", uuid::Uuid::new_v4());
+            other.native_id = uuid::Uuid::new_v4().to_string();
+            service
+                .change(|saved| {
+                    saved.conversations.insert(c.id.clone(), c.clone());
+                    saved.conversations.insert(other.id.clone(), other.clone());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let calls =
+                discovery_fixture_response(&service, json!([]), Err((code, message.into())))
+                    .await;
+            let failure = match action {
+                "thread" => service.detail(&c.id).await.unwrap_err(),
+                _ => service
+                    .history(&json!({"threadId":c.id,"cursor":null}))
+                    .await
+                    .unwrap_err(),
+            };
+            assert_eq!(failure.downcast_ref::<ApiError>().unwrap().message, message);
+            assert_eq!(calls.lock().await.len(), 1, "失败不重读或重发任务");
+            let restored = Claude::new(directory.path()).unwrap();
+            let current = restored.conversation(&c.id).await.unwrap();
+            assert_eq!(current.unread, !clears, "{action}: {code} {message}");
+            assert_eq!(current.turns, c.turns, "清除未读不能删除保留历史");
+            assert!(restored.conversation(&other.id).await.unwrap().unread);
+            let mut sidebar = json!({"recent":[],"pinnedThreads":[],
+                "projects":[{"id":c.project_id,"threads":[]}]});
+            restored.merge_sidebar(&mut sidebar).await;
+            for row in sidebar["recent"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(sidebar["pinnedThreads"].as_array().unwrap())
+                .chain(sidebar["projects"][0]["threads"].as_array().unwrap())
+                .filter(|row| row["id"] == c.id)
+            {
+                assert_eq!(row["hasUnreadTurn"], !clears);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_native_history_uses_desktop_permission_and_keeps_remote_read_only() {
+    const MISSING: &str = "Claude 控制请求失败：指定 WSL 内没有该原生会话的有效历史";
+    for desktop in [false, true] {
+        for action in ["thread", "history"] {
+            let (_directory, service, mut c) = fixture();
+            let (_auth_directory, mut authorization) =
+                crate::tests::service_dispatch_fixture().await;
+            if desktop {
+                authorization = crate::tests::desktop_authorization(authorization).await;
+            } else {
+                authorization
+                    .controller
+                    .publish_access_policy(&crate::RemoteAccessSettings {
+                        enabled: true,
+                        read_only: true,
+                        ..Default::default()
+                    });
+            }
+            c.shared = true;
+            c.discovered = true;
+            c.unread = true;
+            service
+                .change(|saved| {
+                    saved.conversations.insert(c.id.clone(), c.clone());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            discovery_fixture_response(&service, json!([]), Err((503, MISSING.into()))).await;
+            let failure = if action == "thread" {
+                service.detail_authorized(&c.id, Some(&authorization)).await
+            } else {
+                service
+                    .history_authorized(&json!({"threadId":c.id}), Some(&authorization))
+                    .await
+            }
+            .unwrap_err();
+            assert_eq!(failure.downcast_ref::<ApiError>().unwrap().message, MISSING);
+            assert_eq!(
+                service.conversation(&c.id).await.unwrap().unread,
+                !desktop,
+                "{action}: 远程只读不能阻止本机清理未读，也不能被远程读取绕过"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_native_history_does_not_acknowledge_newer_replies_or_other_instances() {
+    let (_directory, service, mut observed) = fixture();
+    observed.unread = true;
+    for change in ["reply", "instance", "native-id", "deleted"] {
+        let mut current = observed.clone();
+        match change {
+            "reply" => {
+                current.turns[0]["items"] = json!([
+                    {"id":"new-reply","type":"agentMessage","text":"读取期间新增回复"}
+                ])
+            }
+            "instance" => current.config.distribution = "other-instance".into(),
+            "native-id" => current.native_id = uuid::Uuid::new_v4().to_string(),
+            _ => current.deleted = true,
+        }
+        service
+            .change(|saved| {
+                saved.conversations.insert(current.id.clone(), current);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service
+            .clear_missing_history_unread(
+                &observed,
+                &error(
+                    503,
+                    "Claude 控制请求失败：指定 WSL 内没有该原生会话的有效历史",
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            service.saved.lock().await.conversations[&observed.id].unread,
+            "{change}: 旧读取失败不能清除变化后的未读"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_discovery_from_empty_saved_state_reuses_projects_ids_and_deleted_tombstones() {
+    let (directory, service, _) = fixture();
+    assert!(crate::storage::read_only(directory.path(), crate::storage::Domain::Claude)
+        .unwrap().is_none());
+    let config = WslConfig::default();
+    let native = "38515c78-cbe6-4961-b5b0-6ee76e81876c";
+    let cli = "00000000-0000-4000-8000-000000000001";
+    // 跨 WSL/Windows 的项目归属夹具沿用 Elves 命名，根目录与子目录保持一致。
+    let rows = vec![
+        json!({"nativeId":native,"cwd":"/mnt/e/workspace/Elves","title":"原生标题",
+        "createdAt":1000,"updatedAt":2000,"model":"gpt-6.1-sol","effort":"max","jobId":"38515c78","nativeStatus":{"tempo":"idle"}}),
+        json!({"nativeId":cli,"cwd":"/home/cli-only","title":"CLI历史","createdAt":1000,"updatedAt":1500,"jobId":""}),
+    ];
+    let mut sidebar = json!({"recent":[],"pinnedThreads":[],"projects":[{"id":"registered-codex-project","roots":["E:\\workspace\\Elves"],"threads":[]}]});
+    service
+        .register_native_sessions(&config, &rows, &sidebar)
+        .await
+        .unwrap();
+    service
+        .register_native_sessions(&config, &rows, &sidebar)
+        .await
+        .unwrap();
+    assert_eq!(service.saved.lock().await.conversations.len(), 2);
+    service.merge_sidebar(&mut sidebar).await;
+    assert_eq!(sidebar["recent"].as_array().unwrap().len(), 2);
+    assert_eq!(sidebar["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(sidebar["projects"][0]["threads"][0]["nativeId"], native);
+    let id = sidebar["projects"][0]["threads"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!service.conversation(&id).await.unwrap().unread);
+    service
+        .change(|saved| {
+            for c in saved.conversations.values_mut() {
+                if c.native_id == native {
+                    c.title = "网页自定义标题".into();
+                    c.pinned = true;
+                    c.unread = true;
+                } else {
+                    c.deleted = true;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let restored = Claude::new(directory.path()).unwrap();
+    restored
+        .register_native_sessions(&config, &rows, &sidebar)
+        .await
+        .unwrap();
+    let c = restored.conversation(&id).await.unwrap();
+    assert_eq!(c.id, id);
+    assert_eq!(c.title, "网页自定义标题");
+    assert!(c.pinned && c.unread);
+    assert_eq!(c.project_id, "registered-codex-project");
+    assert!(
+        restored
+            .saved
+            .lock()
+            .await
+            .conversations
+            .values()
+            .any(|c| c.native_id == cli && c.deleted)
+    );
+    assert_eq!(restored.saved.lock().await.conversations.len(), 2);
+    assert!(
+        restored.processes.lock().await.is_empty(),
+        "重启及注册不能启动原生任务"
+    );
+    let unknown = native_project(&sidebar, &config, "/home/no-project");
+    assert!(unknown.0.is_null());
+    let nested = native_project(&sidebar, &config, "/mnt/e/workspace/Elves/crates");
+    assert_eq!(nested.0, "registered-codex-project");
+    let (_legacy_directory, legacy_service, mut legacy) = fixture();
+    legacy.native_id = native.into();
+    legacy.title = "旧网页自定义标题".into();
+    legacy.project_id = Value::Null;
+    legacy.turns[0]["status"] = json!("completed");
+    let legacy_id = legacy.id.clone();
+    legacy_service
+        .change(|saved| {
+            saved.conversations.insert(legacy.id.clone(), legacy);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        legacy_service
+            .register_native_sessions(&config, &rows, &sidebar)
+            .await
+            .unwrap();
+        let migrated = legacy_service.conversation(&legacy_id).await.unwrap();
+        assert!(migrated.shared && migrated.discovered);
+        assert_eq!(migrated.title, "旧网页自定义标题");
+        assert!(
+            migrated.project_id.is_null(),
+            "旧网页选择无项目不能被扫描改写"
+        );
+        assert!(!migrated.unread);
+    }
+}
+
+#[tokio::test]
+async fn session_instances_keep_native_ids_readers_models_and_sidebar_independent() {
+    let (_directory, service, _) = fixture();
+    let a = WslConfig::default();
+    let b = WslConfig {
+        distribution: "fixture-second-wsl".into(),
+        ..a.clone()
+    };
+    let rows = vec![json!({"nativeId":"38515c78-cbe6-4961-b5b0-6ee76e81876c",
+        "cwd":"/home/user/project","title":"same native UUID","createdAt":1000,"updatedAt":2000})];
+    let empty = json!({"recent":[],"pinnedThreads":[],"projects":[]});
+    for config in [&a, &b] {
+        service
+            .register_native_sessions(config, &rows, &empty)
+            .await
+            .unwrap();
+    }
+    assert_eq!(service.saved.lock().await.conversations.len(), 2);
+    let reader_a = service.discovery_state(&a).await.unwrap();
+    let reader_b = service.discovery_state(&b).await.unwrap();
+    assert!(!Arc::ptr_eq(&reader_a, &reader_b));
+    assert!(Arc::ptr_eq(
+        &reader_a,
+        &service.discovery_state(&a).await.unwrap()
+    ));
+    for (config, model) in [(&a, "model-a"), (&b, "model-b")] {
+        let key = config.instance_id();
+        service
+            .metadata
+            .lock()
+            .await
+            .insert(key, (Instant::now(), json!({"data":[{"model":model}]})));
+        let catalog = service
+            .models_in(config.clone(), "/same/project", false)
+            .await
+            .unwrap();
+        assert_eq!(catalog["data"][0]["model"], model);
+        let mut sidebar = empty.clone();
+        service
+            .merge_sidebar_instances(&mut sidebar, Some(&[config.instance_id()]))
+            .await;
+        assert_eq!(sidebar["recent"].as_array().unwrap().len(), 1);
+        assert_eq!(sidebar["recent"][0]["instanceId"], config.instance_id());
+        let id = sidebar["recent"][0]["id"].as_str().unwrap();
+        assert_eq!(service.instance_id(id).await.unwrap(), config.instance_id());
+    }
+    let mut old_client = empty;
+    service.merge_sidebar(&mut old_client).await;
+    assert_eq!(
+        old_client["recent"].as_array().unwrap().len(),
+        1,
+        "旧类型开关只包括原默认实例"
+    );
+}
+
+#[tokio::test]
+async fn discovered_model_choices_use_the_bound_instance_catalog_without_resuming() {
+    let (_directory, service, mut c) = fixture();
+    c.discovered = true;
+    c.shared = true;
+    c.config = WslConfig {
+        distribution: "fixture-history-wsl".into(),
+        user: "fixture-history-user".into(),
+        executable: "/fixture/bin/claude".into(),
+    };
+    c.model = "history-haiku".into();
+    c.effort = "high".into();
+    c.turns[0]["status"] = json!("completed");
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let unrelated = json!({"data":[{"model":"another-instance-model"}]});
+    service.metadata.lock().await.insert(
+        WslConfig::default().instance_id(),
+        (Instant::now(), unrelated),
+    );
+    let history = service.session_models(&c.id, false, true).await.unwrap();
+    assert_eq!(history["catalogComplete"], false);
+    assert_eq!(history["data"].as_array().unwrap().len(), 1);
+    assert_eq!(history["data"][0]["model"], "history-haiku");
+    let catalog = normalize_models(&json!({"models":[
+        {"value":"fixture-opus","supportedEffortLevels":["high","max"]},
+        {"value":"history-haiku","supportedEffortLevels":["low","high"]},
+        {"value":"fixture-sonnet","supportedEffortLevels":["medium","high"]}
+    ]}));
+    let key = c.config.instance_id();
+    service
+        .metadata
+        .lock()
+        .await
+        .insert(key.clone(), (Instant::now(), catalog.clone()));
+    let available = service.session_models(&c.id, true, false).await.unwrap();
+    // 返回视图按实例偏好叠加 hiddenByInstance（50af590d），原始目录缓存不带该字段；未隐藏的模型为 false。
+    let mut shown = catalog["data"].clone();
+    for row in shown.as_array_mut().unwrap() {
+        row["hiddenByInstance"] = json!(false);
+    }
+    assert_eq!(available["data"], shown);
+    assert_eq!(available["defaultModel"], "fixture-opus");
+    assert_eq!(available["defaultReasoningEffort"], "");
+    let another_project = service
+        .models_in(c.config.clone(), "/another/project", false)
+        .await
+        .unwrap();
+    assert_eq!(another_project, available, "新建与历史会话必须共用实例目录");
+    service.metadata.lock().await.insert(
+        key,
+        (Instant::now() - Duration::from_secs(301), catalog.clone()),
+    );
+    let refreshed_history = service.session_models(&c.id, false, true).await.unwrap();
+    assert_eq!(refreshed_history["data"], shown);
+    let saved = service.conversation(&c.id).await.unwrap();
+    assert_eq!(saved.native_id, c.native_id);
+    assert!(saved.config == c.config);
+    assert_eq!(saved.model, c.model);
+    assert_eq!(saved.effort, c.effort);
+    assert_eq!(saved.turns, c.turns);
+    assert!(service.processes.lock().await.is_empty());
+    assert!(service.discovery.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn native_discovered_history_without_job_is_read_only_paginated_and_keeps_uuid_usage() {
+    let (directory, service, _) = fixture();
+    let native = "38515c78-cbe6-4961-b5b0-6ee76e81876c";
+    let rows = json!([{"nativeId":native,"cwd":"/mnt/e/shared","title":"原生历史","createdAt":1000,"updatedAt":2000,
+        "model":"gpt-6.1-sol","effort":"max","jobId":"","nativeStatus":{"tempo":"idle"}}]);
+    let mut messages = Vec::new();
+    for i in 0..29 {
+        messages.push(json!({"type":"user","uuid":format!("user-{i}"),"message":{"content":format!("问题-{i}")}}));
+        if i == 10 {
+            messages.push(json!({"type":"user","uuid":"compact","isCompactSummary":true,"message":{"content":"内部摘要"}}));
+        }
+        messages.push(json!({"type":"assistant","message":{"id":format!("reply-{i}"),"model":"gpt-6.1-sol",
+            "content":[{"type":"text","text":"原生回复"}],"usage":{"input_tokens":181,"cache_read_input_tokens":108032,"cache_creation_input_tokens":0,"output_tokens":545}}}));
+        messages.push(json!({"type":"system","subtype":"turn_duration"}));
+    }
+    let frame = json!({"type":"shared_snapshot","native_id":native,"job_id":"","native_status":{"tempo":"idle"},
+        "messages":messages,"clients":{},"pending":[],"requests":{},"updated_at":2000,
+        "context_configuration":{"maxContextTokens":600000,"model":"gpt-6.1-sol","source":{
+            "kind":"configuration","key":"CLAUDE_CODE_MAX_CONTEXT_TOKENS","scope":"user-settings.env","model":"gpt-6.1-sol"},
+            "native":{"model":"gpt-6.1-sol","context_window_size":1000000}}});
+    let calls = discovery_fixture(&service, rows.clone(), frame.clone()).await;
+    let mut sidebar = json!({"recent":[],"pinnedThreads":[],"projects":[{"id":"same-project","roots":["E:\\shared"],"threads":[]}]});
+    service.discover(&sidebar).await.unwrap();
+    service.discover(&sidebar).await.unwrap();
+    service.merge_sidebar(&mut sidebar).await;
+    let id = sidebar["recent"][0]["id"].as_str().unwrap();
+    let detail = service.detail(id).await.unwrap();
+    assert_eq!(detail["thread"]["nativeId"], native);
+    assert_eq!(detail["thread"]["historyFingerprint"]["turnCount"], 29);
+    assert_eq!(
+        detail["thread"]["historyFingerprint"]["latestTurnStatus"],
+        "completed"
+    );
+    assert!(
+        detail["thread"]["historyFingerprint"]["latestTurnId"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "detail 应返回最新轮次 ID 指纹供前端静默校验"
+    );
+    assert!(
+        detail["thread"]["historyFingerprint"]["latestItemCount"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2
+    );
+    // 支持前端首屏按 limit=4 轻量分页且游标准确衔接，非法 limit=0 返回 400
+    let light_page = service
+        .history(&json!({"threadId":id,"cursor":Value::Null,"limit":4}))
+        .await
+        .unwrap();
+    assert_eq!(light_page["data"].as_array().unwrap().len(), 4);
+    assert_eq!(light_page["nextCursor"], "25");
+    assert!(
+        service
+            .history(&json!({"threadId":id,"cursor":Value::Null,"limit":0}))
+            .await
+            .is_err(),
+        "Claude 历史分页 limit=0 应返回 400"
+    );
+    assert_eq!(
+        detail["thread"]["historyFingerprint"]["latestItemCount"],
+        light_page["data"][0]["items"].as_array().unwrap().len(),
+        "detail 指纹可见条目数须与 history_authorized displayed_turn 完全一致"
+    );
+    assert!(
+        detail["thread"].get("nativeJobId").is_none(),
+        "没有可 attach 的后台任务，不再向网页提供后台任务 ID"
+    );
+    assert_eq!(
+        detail["thread"]["tokenUsage"]["modelContextWindow"],
+        1000000
+    );
+    assert_eq!(
+        detail["thread"]["tokenUsage"]["last"]["totalTokens"],
+        108213
+    );
+    let mut cursor = Value::Null;
+    let mut ids = std::collections::HashSet::new();
+    for count in [10, 10, 9] {
+        let page = service
+            .history(&json!({"threadId":id,"cursor":cursor}))
+            .await
+            .unwrap();
+        assert_eq!(page["data"].as_array().unwrap().len(), count);
+        for turn in page["data"].as_array().unwrap() {
+            assert!(ids.insert(turn["id"].as_str().unwrap().to_owned()));
+        }
+        cursor = page["nextCursor"].clone();
+    }
+    assert!(cursor.is_null());
+    assert_eq!(ids.len(), 29);
+    assert!(!service.conversation(id).await.unwrap().unread);
+    assert!(service.processes.lock().await.is_empty());
+    assert_eq!(
+        service.session_models(id, false, false).await.unwrap()["defaultModel"],
+        "gpt-6.1-sol"
+    );
+    assert_eq!(
+        calls
+            .lock()
+            .await
+            .iter()
+            .filter(|call| call["subtype"] == "discover")
+            .count(),
+        1,
+        "高频列表刷新复用发现缓存"
+    );
+    let restored = Claude::new(directory.path()).unwrap();
+    discovery_fixture(&restored, rows, frame.clone()).await;
+    assert_eq!(
+        restored.detail(id).await.unwrap()["thread"]["nativeId"],
+        native
+    );
+    assert!(!restored.conversation(id).await.unwrap().unread);
+    let mut wrong = frame.clone();
+    wrong["native_id"] = json!(uuid::Uuid::new_v4().to_string());
+    assert!(
+        restored
+            .apply_shared_snapshot(id, "native-history-check", &wrong, json!({}), false)
+            .await
+            .is_err()
+    );
+    assert_eq!(restored.conversation(id).await.unwrap().native_id, native);
+    assert_eq!(restored.conversation(id).await.unwrap().turns.len(), 29);
+}
+
+#[tokio::test]
+async fn claude_restart_preserves_native_identity_project_and_wsl_without_replaying() {
+    let (directory, service, c) = fixture();
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let restored = Claude::new(directory.path()).unwrap();
+    let identity = restored.conversation(&c.id).await.unwrap();
+    assert_eq!(identity.native_id, c.native_id);
+    assert_eq!(identity.project_id, "shared-project");
+    assert_eq!(identity.config.distribution, "wsl-elves-us");
+    assert_eq!(identity.turns[0]["status"], "interrupted");
+    assert!(restored.processes.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn claude_old_process_result_cannot_complete_the_current_turn() {
+    let (_directory, service, c) = fixture();
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+        .ingest(
+            &c.id,
+            "old-process",
+            json!({"type":"result","is_error":false}),
+        )
+        .await
+        .unwrap();
+    assert!(service.conversation(&c.id).await.unwrap().active());
+    service
+        .ingest(
+            &c.id,
+            "new-process",
+            json!({"type":"result","is_error":false}),
+        )
+        .await
+        .unwrap();
+    assert!(!service.conversation(&c.id).await.unwrap().active());
+}
+
+#[tokio::test]
+async fn claude_sidebar_uses_the_existing_project_in_recent_and_project_views() {
+    let (_directory, service, mut c) = fixture();
+    c.pinned = true;
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut sidebar = json!({"recent":[{"id":"codex-existing"}],"pinnedThreads":[],
+        "projects":[{"id":"shared-project","name":"原项目","threads":[{"id":"codex-existing"}]}]});
+    service.merge_sidebar(&mut sidebar).await;
+    assert_eq!(sidebar["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(sidebar["recent"][1]["id"], c.id);
+    assert_eq!(sidebar["projects"][0]["threads"][1]["id"], c.id);
+    assert_eq!(sidebar["pinnedThreads"][0]["id"], c.id);
+    assert_eq!(sidebar["projects"][0]["name"], "原项目");
+}
+
+#[tokio::test]
+async fn claude_sidebar_projects_external_ownership_and_release_without_opening_history() {
+    let (_directory, service, mut c) = fixture();
+    c.resumed = true;
+    c.pinned = true;
+    service.saved.lock().await.conversations.insert(c.id.clone(), c.clone());
+    let calls = discovery_fixture(&service, json!([]), json!({})).await;
+    for (holders, expected) in [
+        (vec![json!({"pid":7,"mine":true})], false),
+        (vec![json!({"pid":7,"mine":true}), json!({"pid":4242,"mine":false})], true),
+        (vec![], false),
+    ] {
+        *service.test_holders.lock().unwrap() = holders;
+        let mut sidebar = json!({"recent":[],"pinnedThreads":[],
+            "projects":[{"id":c.project_id,"threads":[]}]});
+        service.merge_sidebar(&mut sidebar).await;
+        for row in [&sidebar["recent"][0], &sidebar["pinnedThreads"][0], &sidebar["projects"][0]["threads"][0]] {
+            assert_eq!(row["externalWriter"], expected);
+            assert_eq!(row["id"], c.id);
+        }
+    }
+    assert!(calls.lock().await.is_empty(), "列表占用检查不读历史、不启动或控制 CLI");
+}
+
+#[test]
+fn claude_frames_merge_stream_and_complete_message_without_duplicates() {
+    let mut turn = json!({"items":[]});
+    project_frame(
+        &mut turn,
+        &json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-1"}}}),
+    );
+    project_frame(
+        &mut turn,
+        &json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"你好"}}}),
+    );
+    project_frame(
+        &mut turn,
+        &json!({"type":"assistant","message":{"id":"msg-1","content":[{"type":"text","text":"你好 Claude"}]}}),
+    );
+    assert_eq!(turn["items"].as_array().unwrap().len(), 1);
+    assert_eq!(turn["items"][0]["text"], "你好 Claude");
+    project_frame(
+        &mut turn,
+        &json!({"type":"assistant","message":{"id":"msg-1",
+        "content":[{"type":"text","text":"你好 Claude"},{"type":"text","text":"第二个独立正文块"}]}}),
+    );
+    assert_eq!(turn["items"].as_array().unwrap().len(), 2);
+    assert_eq!(turn["items"][0]["text"], "你好 Claude");
+    assert_eq!(turn["items"][1]["text"], "第二个独立正文块");
+}
+
+#[test]
+fn claude_frames_measure_tool_call_and_first_native_result_by_id() {
+    let mut turn = json!({"items":[]});
+    project_frame(
+        &mut turn,
+        &json!({"type":"assistant","timestampMs":1000,"message":{"id":"msg-1","content":[
+            {"id":"tool-a","type":"tool_use","name":"Bash","input":{"command":"echo ok"}},
+            {"id":"tool-b","type":"tool_use","name":"Bash","input":{"command":"echo later"}}
+        ]}}),
+    );
+    for time in [1500, 4000] {
+        project_frame(
+            &mut turn,
+            &json!({"type":"user","timestampMs":time,"message":{"content":[
+                {"type":"tool_result","tool_use_id":"tool-a","content":"ok"}
+            ]}}),
+        );
+    }
+    assert_eq!(turn["items"][0]["toolCallAtMs"], 1000);
+    assert_eq!(turn["items"][0]["toolResultAtMs"], 1500);
+    assert_eq!(turn["items"][1]["toolCallAtMs"], 1000);
+    assert!(turn["items"][1]["toolResultAtMs"].is_null());
+}
+
+#[test]
+fn claude_message_timestamps_project_for_user_and_assistant() {
+    let turns = project_shared_history(
+        &json!({"native_status":{"tempo":"idle"},"messages":[
+            {"type":"user","uuid":"user-1","timestampMs":1000,
+                "message":{"content":"问题"}},
+            {"type":"assistant","uuid":"assistant-1","timestampMs":2000,
+                "message":{"id":"reply-1","content":[{"type":"text","text":"回复"}]}},
+            {"type":"system","subtype":"turn_duration","timestampMs":3000}
+        ]}),
+        "timestamps",
+    );
+    assert_eq!(turns[0]["items"][0]["sentAtMs"], 1000);
+    assert_eq!(turns[0]["items"][1]["sentAtMs"], 2000);
+
+    let mut legacy = json!({
+        "id":"legacy","turnStartedAtMs":1000,"turnCompletedAtMs":3000,
+        "items":[
+            {"id":"user","type":"userMessage","content":[]},
+            {"id":"reply","type":"agentMessage","text":"回复"}
+        ]
+    });
+    project_claude_message_timestamps(&mut legacy);
+    assert_eq!(legacy["items"][0]["sentAtMs"], 1000);
+    assert_eq!(legacy["items"][1]["sentAtMs"], 3000);
+}
+
+#[test]
+fn absorbed_guidance_keeps_the_native_position_and_its_web_identity() {
+    // 用户要求引导消息停在发送时执行到的位置，不能在整轮结束后落到末尾（claude_shared.py queued_human_prompt）：
+    // 读取器把执行中被吸收的引导附件转成用户行，位置在工具结果之后、下一段回复之前，并经 source_uuid 关联网页消息 ID。
+    // 行时间是发送时间（早于它前面那条工具结果），投影按文件顺序而不是时间排序。
+    let turns = project_shared_history(
+        &json!({"native_status":{"tempo":"idle"},
+            "clients":{"first":"web-first","absorbed":"web-guide"},
+            "messages":[
+            {"type":"user","uuid":"first","timestampMs":1000,"nativeEditable":true,
+                "message":{"content":"开始"}},
+            {"type":"assistant","uuid":"call","timestampMs":2000,"message":{"id":"call-1",
+                "content":[{"type":"tool_use","id":"tool-1","name":"Bash",
+                    "input":{"command":"sleep 300"}}]}},
+            {"type":"user","uuid":"result","timestampMs":3000,"message":{"content":[
+                {"type":"tool_result","tool_use_id":"tool-1","content":"done"}]}},
+            {"type":"user","uuid":"absorbed","timestampMs":2500,"nativeEditable":false,
+                "attachment":{"type":"queued_command","source_uuid":"sent"},
+                "message":{"role":"user","content":[{"type":"text","text":"后台任务进展如何"}]}},
+            {"type":"assistant","uuid":"reply","timestampMs":3100,"message":{"id":"reply-1",
+                "content":[{"type":"text","text":"收到"}]}},
+            {"type":"system","subtype":"turn_duration","timestampMs":4000}
+        ]}),
+        "guidance",
+    );
+    assert_eq!(
+        turns.len(),
+        2,
+        "吸收点之前的执行留在原轮次，引导消息开启之后的显示轮次"
+    );
+    assert_eq!(turns[0]["id"], "web-first");
+    assert_eq!(turns[0]["items"].as_array().unwrap().len(), 2);
+    assert!(
+        turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["type"] != "agentMessage"),
+        "引导之后的回复不能回到引导之前的轮次"
+    );
+    let guided = &turns[1];
+    assert_eq!(
+        guided["id"], "web-guide",
+        "沿用网页发送时的消息 ID，客户端按它接替本地回执"
+    );
+    assert_eq!(guided["_nativeUserId"], "absorbed");
+    assert_eq!(
+        guided["_nativeEditable"], false,
+        "吸收在工具轮次中的引导不是原生回退点"
+    );
+    assert_eq!(guided["items"][0]["type"], "userMessage");
+    assert_eq!(guided["items"][0]["clientId"], "web-guide");
+    assert_eq!(guided["items"][0]["content"][0]["text"], "后台任务进展如何");
+    assert_eq!(guided["items"][1]["type"], "agentMessage");
+    assert_eq!(guided["items"][1]["text"], "收到");
+}
+
+#[test]
+fn native_block_identity_keeps_distinct_text_and_reasoning_with_equal_prefixes() {
+    for (kind, field) in [("text", "text"), ("thinking", "thinking")] {
+        let mut turn = json!({"items":[]});
+        for (index, text) in [(0, "已完成"), (1, "已完成更多内容"), (2, "已完成")]
+        {
+            project_frame(
+                &mut turn,
+                &json!({"type":"assistant","apiBlockIndex":index,
+                "message":{"id":"same-response","content":[{"type":kind,field:text}]}}),
+            );
+        }
+        assert_eq!(
+            turn["items"].as_array().unwrap().len(),
+            3,
+            "相同前缀不代表同一原生块"
+        );
+        assert_eq!(turn["items"][0]["id"], "same-response-0");
+        assert_eq!(turn["items"][1]["id"], "same-response-1");
+        assert_eq!(turn["items"][2]["id"], "same-response-2");
+        let before = turn.clone();
+        project_frame(
+            &mut turn,
+            &json!({"type":"assistant","apiBlockIndex":1,
+            "message":{"id":"same-response","content":[{"type":kind,field:"已完成更多内容"}]}}),
+        );
+        assert_eq!(turn, before, "同块重读仍幂等");
+    }
+}
+
+#[test]
+fn claude_models_use_reported_capabilities_and_do_not_invent_effort() {
+    let catalog = normalize_models(&json!({"models":[
+        {"value":"opus","displayName":"Opus","supportedEffortLevels":["low","high","max"]},
+        {"value":"haiku","displayName":"Haiku"}]}));
+    assert_eq!(
+        catalog["data"][0]["supportedReasoningEfforts"][2]["reasoningEffort"],
+        "max"
+    );
+    assert_eq!(catalog["data"][1]["supportedReasoningEfforts"], json!([]));
+    let single = normalize_models(&json!({"models":[
+        {"value":"default","resolvedModel":"model-a"},
+        {"value":"model-a","resolvedModel":"model-a","supportedEffortLevels":["low"]}]}));
+    assert_eq!(single["data"].as_array().unwrap().len(), 1);
+    assert_eq!(single["defaultModel"], "model-a");
+}
+
+#[test]
+fn claude_new_session_defaults_respect_explicit_effort_model_and_capabilities() {
+    let catalog = json!({"defaultModel":"sol","defaultReasoningEffort":"max","data":[
+        {"model":"sol","resolvedModel":"gpt-6.1-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"max"}]},
+        {"model":"other","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]});
+    assert_eq!(new_session_model_defaults(&json!({"prompt":"test"}), &catalog)["reasoningEffort"], "max");
+    assert_eq!(new_session_model_defaults(&json!({"model":"gpt-6.1-sol"}), &catalog)["reasoningEffort"], "max");
+    assert_eq!(new_session_model_defaults(&json!({"reasoningEffort":"high"}), &catalog)["reasoningEffort"], "high");
+    assert_eq!(new_session_model_defaults(&json!({"reasoningEffort":""}), &catalog)["reasoningEffort"], "");
+    assert!(new_session_model_defaults(&json!({"model":"other"}), &catalog)["reasoningEffort"].is_null());
+    let mut unsupported = catalog.clone();
+    unsupported["defaultReasoningEffort"] = json!("ultra");
+    assert!(new_session_model_defaults(&json!({}), &unsupported)["reasoningEffort"].is_null());
+    let (_directory, _service, mut c) = fixture();
+    c.model.clear();
+    c.effort.clear();
+    let initial = new_session_model_defaults(&json!({}), &catalog);
+    assert_eq!(model_selection(&c, &initial, &catalog).unwrap(), ("sol", "max"));
+}
+
+#[test]
+fn claude_followup_preserves_effort_but_explicit_reset_and_model_switch_do_not_inherit_it() {
+    let (_directory, _service, mut c) = fixture();
+    c.model = "gpt-6.1-sol".into();
+    c.effort = "max".into();
+    let catalog = normalize_models(&json!({"models":[
+        {"value":"gpt-6.1-sol","supportedEffortLevels":["medium","high","max"]},
+        {"value":"haiku","supportedEffortLevels":["low","high"]}]}));
+    for payload in [json!({"prompt":"排队补充"}), json!({"model":"gpt-6.1-sol"})] {
+        assert_eq!(
+            model_selection(&c, &payload, &catalog).unwrap(),
+            ("gpt-6.1-sol", "max")
+        );
+    }
+    assert_eq!(
+        model_selection(&c, &json!({"reasoningEffort":""}), &catalog).unwrap(),
+        ("gpt-6.1-sol", "")
+    );
+    assert_eq!(
+        model_selection(&c, &json!({"model":"haiku"}), &catalog).unwrap(),
+        ("haiku", "")
+    );
+    assert!(
+        model_selection(
+            &c,
+            &json!({"model":"haiku","reasoningEffort":"max"}),
+            &catalog
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn claude_model_aliases_accept_reported_effort_and_preserve_same_model_selection() {
+    let (_directory, _service, mut c) = fixture();
+    c.model = "claude-opus-5-5".into();
+    c.effort = "max".into();
+    let catalog = normalize_models(&json!({"models":[
+        {"value":"opus","resolvedModel":"claude-opus-5-5","supportedEffortLevels":["low","medium","high","xhigh","max"]},
+        {"value":"sonnet","resolvedModel":"claude-sonnet-5-5","supportedEffortLevels":["medium","high"]},
+        {"value":"haiku","resolvedModel":"claude-haiku-4-5","supportedEffortLevels":[]}
+    ]}));
+    assert_eq!(
+        model_selection(&c, &json!({}), &catalog).unwrap(),
+        ("claude-opus-5-5", "max")
+    );
+    assert_eq!(
+        model_selection(&c, &json!({"model":"opus"}), &catalog).unwrap(),
+        ("opus", "max")
+    );
+    assert_eq!(
+        model_selection(&c, &json!({"reasoningEffort":"high"}), &catalog).unwrap(),
+        ("claude-opus-5-5", "high")
+    );
+    assert_eq!(
+        model_selection(&c, &json!({"reasoningEffort":""}), &catalog).unwrap(),
+        ("claude-opus-5-5", "")
+    );
+    assert_eq!(
+        model_selection(&c, &json!({"model":"sonnet"}), &catalog).unwrap(),
+        ("sonnet", "")
+    );
+    for payload in [
+        json!({"model":"claude-sonnet-5-5","reasoningEffort":"max"}),
+        json!({"model":"haiku","reasoningEffort":"high"}),
+        json!({"model":"claude-opus-unreported","reasoningEffort":"max"}),
+    ] {
+        assert!(model_selection(&c, &payload, &catalog).is_err());
+    }
+    c.model = "opus".into();
+    assert_eq!(
+        model_selection(&c, &json!({"model":"claude-opus-5-5"}), &catalog).unwrap(),
+        ("claude-opus-5-5", "max")
+    );
+}
+
+#[test]
+fn claude_model_exact_identity_precedes_an_alias_with_different_capabilities() {
+    let (_directory, _service, mut c) = fixture();
+    c.model = "claude-opus-5-5".into();
+    c.effort = "low".into();
+    let catalog = normalize_models(&json!({"models":[
+        {"value":"opus","resolvedModel":"claude-opus-5-5","supportedEffortLevels":["high","max"]},
+        {"value":"claude-opus-5-5","supportedEffortLevels":["low"]}
+    ]}));
+    assert_eq!(
+        model_selection(&c, &json!({}), &catalog).unwrap(),
+        ("claude-opus-5-5", "low")
+    );
+    assert!(model_selection(&c, &json!({"reasoningEffort":"max"}), &catalog).is_err());
+}
+
+#[test]
+fn claude_native_dialogs_preserve_waiting_and_require_explicit_decisions() {
+    let (_, _, mut c) = fixture();
+    c.shared = true;
+    c.model = "sonnet".into();
+    c.native_status =
+        json!({"tempo":"blocked","sessionStatus":"waiting","needs":"dialog open"});
+    c.apply_native_settings(&json!({"model":"sonnet","changes":{"model":{
+        "id":"change","requested":"opus","previous":"sonnet","state":"confirmation"
+    }}}));
+    assert_eq!(c.view()["status"]["type"], "waiting");
+    assert!(!c.running_for_send(), "等待确认不能触发普通消息入网页队列");
+    assert_eq!(c.view()["model"], "sonnet");
+    assert_eq!(
+        c.view()["nativeSettings"]["changes"]["model"]["requested"],
+        "opus"
+    );
+    c.apply_native_settings(&json!({"model":"sonnet","changes":{"model":{
+        "id":"change","requested":"opus","state":"rejected"
+    }}}));
+    assert_eq!(c.model, "sonnet");
+    c.apply_native_settings(&json!({"model":"opus","changes":{"model":{"state":"applied"}}}));
+    assert_eq!(c.model, "opus");
+
+    for (kind, state, supported, decisions) in [
+        ("model", "waiting", true, json!(["accept", "decline"])),
+        ("effort", "waiting", true, json!(["accept", "decline"])),
+        ("model", "submitted", true, json!([])),
+        ("unknown", "waiting", false, json!([])),
+        // 终端回退菜单只允许网页关闭（取消），不提供确认回退。
+        ("rewind", "waiting", true, json!(["decline"])),
+    ] {
+        let request = permission_request(
+            "thread",
+            "dialog",
+            &json!({
+                "subtype":"native_dialog", "dialog":{"kind":kind,"state":state,
+                    "remoteSupported":supported,"target":"Opus 5.5","description":"原生提示"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(request["method"], "item/commandExecution/requestApproval");
+        assert_eq!(request["params"]["nativeDialog"]["description"], "原生提示");
+        assert_eq!(request["params"]["availableDecisions"], decisions);
+    }
+}
+
+#[test]
+fn claude_live_questions_share_question_cards_and_keep_all_questions() {
+    let (_directory, _service, mut c) = fixture();
+    c.shared = true;
+    c.native_status =
+        json!({"tempo":"blocked","sessionStatus":"waiting","needs":"input needed"});
+    assert_eq!(
+        c.view()["status"],
+        json!({"type":"waiting","activeFlags":["waitingOnUserInput"]})
+    );
+    assert!(!c.running_for_send());
+    let raw = json!({"subtype":"can_use_tool","tool_name":"AskUserQuestion",
+    "nativeQuestion":{"id":"live-question","state":"waiting"},
+    "input":{"questions":[
+        {"question":"选择分支？","options":[{"label":"test"},{"label":"pre-production"}]},
+        {"question":"只有主分支怎么办？","options":[{"label":"master"},{"label":"跳过"}]}
+    ]}});
+    let request = permission_request("thread", "live-question", &raw).unwrap();
+    assert_eq!(request["method"], "item/tool/requestUserInput");
+    assert_eq!(request["params"]["questions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        request["params"]["questions"][1]["id"],
+        "只有主分支怎么办？"
+    );
+    assert_eq!(request["params"]["nativeQuestion"]["state"], "waiting");
+    assert_eq!(request["_claude"], raw);
+}
+
+#[test]
+fn claude_permission_requests_preserve_native_questions_and_only_offer_once() {
+    let q = permission_request(
+        "thread",
+        "req",
+        &json!({"subtype":"can_use_tool","tool_name":"AskUserQuestion",
+        "input":{"questions":[{"question":"选择目录","options":[{"label":"项目"}]}]}}),
+    )
+    .unwrap();
+    assert_eq!(q["params"]["questions"][0]["id"], "选择目录");
+    let p = permission_request(
+        "thread",
+        "req",
+        &json!({"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"pwd"}}),
+    )
+    .unwrap();
+    assert!(
+        !p["params"]["availableDecisions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("acceptForSession"))
+    );
+    assert!(input_content(&json!({"prompt":"test","goalMode":true})).is_err());
+}
+
+#[tokio::test]
+async fn shared_unread_tracks_new_content_not_previews_status_or_reconnections() {
+    let (directory, service, mut c) = fixture();
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    c.shared = true;
+    c.turns.clear();
+    let process = |generation: &str| {
+        let (writer, _) = mpsc::channel(1);
+        Arc::new(Process {
+            _child: Mutex::new(None),
+            writer,
+            channel: Arc::new(Channel {
+                live: AtomicBool::new(true),
+                generation: generation.into(),
+                pending: Mutex::new(HashMap::new()),
+            }),
+            shared: true,
+            initialization: json!({}),
+            stateless_reader: false,
+            catalog_epoch: 0,
+        })
+    };
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), process("first"));
+    let mut frame = json!({"type":"shared_snapshot","native_id":c.native_id,
+    "job_id":&c.native_id[..8],"native_status":{"tempo":"active"},
+    "clients":{"native-user":"web-client"},"pending":[],"requests":{},
+    "messages":[
+        {"type":"user","uuid":"native-user","message":{"content":"问题"}},
+        {"type":"assistant","message":{"id":"reply","content":[{"type":"text","text":"回复"}]}}
+    ]});
+    service.ingest_shared(&c.id, "first", &frame).await.unwrap();
+    assert_eq!(
+        service.conversation(&c.id).await.unwrap().updated_at,
+        c.updated_at,
+        "重启恢复快照缺少原生时间戳时不能把会话更新时间改成当前时间"
+    );
+    assert!(service.conversation(&c.id).await.unwrap().unread);
+    service
+        .command("markRead", &json!({"threadId":c.id}), &auth)
+        .await
+        .unwrap();
+    service.ingest_shared(&c.id, "first", &frame).await.unwrap();
+    assert!(!service.conversation(&c.id).await.unwrap().unread);
+    service
+        .ingest_shared_preview(
+            &c.id,
+            "first",
+            &json!({
+        "native_user_id":"native-user","text":"临时预览"}),
+        )
+        .await
+        .unwrap();
+    service.ingest_shared(&c.id, "first", &frame).await.unwrap();
+    assert!(
+        !service.conversation(&c.id).await.unwrap().unread,
+        "移除临时预览不是新消息"
+    );
+    frame["native_status"]["tempo"] = json!("idle");
+    service.ingest_shared(&c.id, "first", &frame).await.unwrap();
+    assert!(
+        !service.conversation(&c.id).await.unwrap().unread,
+        "仅执行状态变化不能恢复蓝点"
+    );
+    service
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), process("reconnected"));
+    service
+        .ingest_shared(&c.id, "reconnected", &frame)
+        .await
+        .unwrap();
+    assert!(
+        !service.conversation(&c.id).await.unwrap().unread,
+        "连接代次变化不是新消息"
+    );
+    let restored = Claude::new(directory.path()).unwrap();
+    restored
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), process("restored"));
+    frame["clients"]["native-user"] = json!("reconciled-client");
+    restored
+        .ingest_shared(&c.id, "restored", &frame)
+        .await
+        .unwrap();
+    let read = restored.conversation(&c.id).await.unwrap();
+    assert!(!read.unread, "重启及客户端身份补齐后仍保持已读");
+    let mut sidebar = json!({"recent":[],"pinnedThreads":[],"projects":[]});
+    restored.merge_sidebar(&mut sidebar).await;
+    assert_eq!(sidebar["recent"][0]["hasUnreadTurn"], false);
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type":"assistant","message":{"id":"new-reply","content":[{"type":"text","text":"新增回复"}]}}));
+    restored
+        .ingest_shared(&c.id, "restored", &frame)
+        .await
+        .unwrap();
+    assert!(
+        restored.conversation(&c.id).await.unwrap().unread,
+        "真正新增回复仍提示未读"
+    );
+    restored
+        .command("markRead", &json!({"threadId":c.id}), &auth)
+        .await
+        .unwrap();
+    frame["messages"][2]["message"]["content"][0]["text"] = json!("新增回复的后续正文");
+    restored
+        .ingest_shared(&c.id, "restored", &frame)
+        .await
+        .unwrap();
+    assert!(
+        restored.conversation(&c.id).await.unwrap().unread,
+        "同一消息新增正文也不能漏报"
+    );
+}
+
+#[tokio::test]
+async fn shared_unread_background_state_changes_remain_read_after_restart() {
+    let (directory, service, mut c) = fixture();
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    c.shared = true;
+    c.turns.clear();
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut frame = json!({"native_id":c.native_id,"job_id":&c.native_id[..8],
+    "native_status":{"tempo":"idle","sessionAlive":true},
+    "clients":{"native-user":"web-client"},"pending":[],"requests":{},
+    "messages":[
+        {"type":"user","uuid":"native-user","timestampMs":1,
+            "message":{"content":"执行后台构建"}},
+        {"type":"assistant","message":{"id":"reply","content":[
+            {"type":"tool_use","id":"background-command","name":"Bash",
+                "input":{"command":"make","run_in_background":true}}]}},
+        {"type":"user","uuid":"tool-result",
+            "nativeToolResult":{"toolUseId":"background-command","backgroundTaskId":"bg1"},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"background-command",
+                "content":"后台构建已启动"}]}},
+        {"type":"system","uuid":"turn-done","subtype":"turn_duration","timestampMs":10}
+    ]});
+    service
+        .apply_shared_snapshot(&c.id, "connected", &frame, json!({}), true)
+        .await
+        .unwrap();
+    service
+        .command("markRead", &json!({"threadId":c.id}), &auth)
+        .await
+        .unwrap();
+
+    frame["native_status"]["sessionAlive"] = json!(false);
+    service
+        .apply_shared_snapshot(&c.id, "disconnected", &frame, json!({}), true)
+        .await
+        .unwrap();
+    let offline = service.conversation(&c.id).await.unwrap();
+    assert_eq!(offline.turns[0]["items"][1]["backgroundStatus"], "unknown");
+    assert!(
+        !offline.unread,
+        "离线补齐后台状态不能将已读历史重新标成未读"
+    );
+
+    let restored = Claude::new(directory.path()).unwrap();
+    assert!(!restored.conversation(&c.id).await.unwrap().unread);
+    frame["native_status"]["sessionAlive"] = json!(true);
+    restored
+        .apply_shared_snapshot(&c.id, "reconnected", &frame, json!({}), true)
+        .await
+        .unwrap();
+    let online = restored.conversation(&c.id).await.unwrap();
+    assert_eq!(online.turns[0]["items"][1]["backgroundStatus"], "running");
+    assert!(!online.unread, "重启后恢复后台运行状态仍须保持已读");
+
+    frame["messages"][2]["message"]["content"][0]["content"] = json!("后台构建新增输出");
+    restored
+        .apply_shared_snapshot(&c.id, "reconnected", &frame, json!({}), true)
+        .await
+        .unwrap();
+    assert!(
+        restored.conversation(&c.id).await.unwrap().unread,
+        "真正新增工具输出仍须提示未读"
+    );
+    restored
+        .command("markRead", &json!({"threadId":c.id}), &auth)
+        .await
+        .unwrap();
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type":"user","uuid":"task-notification","timestampMs":20,
+        "nativeTaskNotification":{"taskId":"bg1","toolUseId":"background-command",
+            "status":"completed","summary":"后台构建完成"}
+    }));
+    restored
+        .apply_shared_snapshot(&c.id, "reconnected", &frame, json!({}), true)
+        .await
+        .unwrap();
+    assert!(
+        restored.conversation(&c.id).await.unwrap().unread,
+        "新的后台任务完成通知仍须提示未读"
+    );
+    restored.command("markRead", &json!({"threadId":c.id}), &auth).await.unwrap();
+    restored.change(|saved| {
+        let c = saved.conversations.get_mut(&c.id).unwrap();
+        for item in c.turns.iter_mut().flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten()) {
+            for field in ["statusOnly", "ambient", "backgroundSummary"] {
+                item.as_object_mut().unwrap().remove(field);
+            }
+        }
+        Ok(())
+    }).await.unwrap();
+    let upgraded = Claude::new(directory.path()).unwrap();
+    upgraded.apply_shared_snapshot(&c.id, "upgraded", &frame, json!({}), true).await.unwrap();
+    let read = upgraded.conversation(&c.id).await.unwrap();
+    assert!(!read.unread, "升级补齐已读任务通知的展示字段与原命令摘要不能回弹未读");
+    let mut continuation = read.turns.to_vec();
+    for item in continuation.iter_mut().flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten())
+        .filter(|item| item["type"] == "claudeTaskNotification") {
+        item["type"] = json!("backgroundTaskContinuation");
+    }
+    assert!(!shared_history_has_new_content(&read.turns, &continuation),
+        "同一已读通知改为续跑行不能变成新消息");
+    continuation.iter_mut().flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten())
+        .find(|item| item["type"] == "backgroundTaskContinuation").unwrap()["summary"] = json!("新的后台结果");
+    assert!(shared_history_has_new_content(&read.turns, &continuation),
+        "真实新增摘要仍须提示未读");
+}
+
+#[tokio::test]
+async fn shared_preview_survives_metadata_snapshots_without_persisting_or_reviving_after_canonical_text()
+ {
+    let (directory, service, mut c) = fixture();
+    c.shared = true;
+    c.turns.clear();
+    let (writer, _) = mpsc::channel(1);
+    service.processes.lock().await.insert(
+        c.id.clone(),
+        Arc::new(Process {
+            _child: Mutex::new(None),
+            writer,
+            shared: true,
+            initialization: json!({}),
+            stateless_reader: false,
+            catalog_epoch: 0,
+            channel: Arc::new(Channel {
+                live: AtomicBool::new(true),
+                generation: "preview-fixture".into(),
+                pending: Mutex::new(HashMap::new()),
+            }),
+        }),
+    );
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut frame = json!({"type":"shared_snapshot","native_id":c.native_id,
+        "job_id":&c.native_id[..8],"native_status":{"tempo":"active"},
+        "clients":{"native-user":"client"},"pending":[],"requests":{},
+        "preview_basis":"a".repeat(64),
+        "messages":[{"type":"user","uuid":"native-user","message":{"content":"question"}}]});
+    service
+        .ingest_shared(&c.id, "preview-fixture", &frame)
+        .await
+        .unwrap();
+    let preview = json!({"native_user_id":"native-user","text":"partial response","preview_basis":"a".repeat(64)});
+    service
+        .ingest_shared_preview(&c.id, "preview-fixture", &preview)
+        .await
+        .unwrap();
+    let history = service.history(&json!({"threadId":c.id})).await.unwrap();
+    assert_eq!(history["data"][0]["items"].as_array().unwrap().len(), 2);
+    frame["native_status"]["detail"] = json!("metadata changed");
+    service
+        .ingest_shared(&c.id, "preview-fixture", &frame)
+        .await
+        .unwrap();
+    let history = service.history(&json!({"threadId":c.id})).await.unwrap();
+    assert_eq!(
+        history["data"][0]["items"].as_array().unwrap().len(),
+        2,
+        "正式正文尚未变化时，状态快照不能反复删除预览"
+    );
+    frame["native_status"]["tempo"] = json!("idle");
+    service
+        .ingest_shared(&c.id, "preview-fixture", &frame)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.history(&json!({"threadId":c.id})).await.unwrap()["data"][0]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "短暂空闲且没有结束证据时，已经展示的预览也不能消失"
+    );
+    frame["native_status"]["tempo"] = json!("active");
+    service
+        .change(|saved| {
+            saved.conversations.get_mut(&c.id).unwrap().pinned = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let stored: Value = serde_json::from_slice(
+        &crate::storage::test_read(directory.path(), crate::storage::Domain::Claude).unwrap(),
+    )
+    .unwrap();
+    // 共享会话的正文在侧文件里，主存档只留空数组。
+    assert_eq!(stored["conversations"][&c.id]["turns"], json!([]));
+    let turns: Value = serde_json::from_slice(
+        &std::fs::read(
+            directory
+                .path()
+                .join("claude-session-turns")
+                .join(format!("{}.json", c.id)),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        turns[0]["items"].as_array().unwrap().len(),
+        1,
+        "其他设置落盘也不能把终端预览保存为正式历史"
+    );
+    // 旧版的主存档把正文内联；同时覆盖旧布局读取与迁移。
+    let mut legacy = stored;
+    legacy["conversations"][&c.id]["turns"] = turns;
+    legacy["conversations"][&c.id]["turns"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"native-live-native-user",
+            "type":"agentMessage","text":"legacy terminal fragment"}));
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("remote-claude-sessions.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
+    let reopened = Claude::new(directory.path())
+        .unwrap()
+        .conversation(&c.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.turns[0]["items"].as_array().unwrap().len(),
+        1,
+        "升级重开时清理旧版曾持久化的终端气泡"
+    );
+    assert!(reopened.live_preview.is_none());
+    frame["preview_basis"] = json!("b".repeat(64));
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type":"assistant","uuid":"reply-row","message":{
+            "id":"reply","content":[{"type":"text","text":"partial **response** complete"}]}}));
+    service
+        .ingest_shared(&c.id, "preview-fixture", &frame)
+        .await
+        .unwrap();
+    service
+        .ingest_shared_preview(&c.id, "preview-fixture", &preview)
+        .await
+        .unwrap();
+    let history = service.history(&json!({"threadId":c.id})).await.unwrap();
+    assert_eq!(history["data"][0]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        history["data"][0]["items"][1]["text"], "partial **response** complete",
+        "正式 Markdown 接替后，迟到终端预览不能复活"
+    );
+    let next_preview = json!({"native_user_id":"native-user",
+        "text":"next response fragment","preview_basis":"b".repeat(64)});
+    service
+        .ingest_shared_preview(&c.id, "retired-generation", &next_preview)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .conversation(&c.id)
+            .await
+            .unwrap()
+            .live_preview
+            .is_none()
+    );
+    service
+        .ingest_shared_preview(&c.id, "preview-fixture", &next_preview)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.history(&json!({"threadId":c.id})).await.unwrap()["data"][0]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    frame["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"system","subtype":"turn_duration"}));
+    service
+        .ingest_shared(&c.id, "preview-fixture", &frame)
+        .await
+        .unwrap();
+    service
+        .ingest_shared_preview(&c.id, "preview-fixture", &next_preview)
+        .await
+        .unwrap();
+    let ended = service.history(&json!({"threadId":c.id})).await.unwrap();
+    assert_eq!(ended["data"][0]["status"], "completed");
+    assert_eq!(
+        ended["data"][0]["items"].as_array().unwrap().len(),
+        2,
+        "已结束轮次只保留正式正文，不恢复残留或迟到预览"
+    );
+}
+
+#[tokio::test]
+async fn compaction_start_reaches_the_client_without_the_large_history_or_a_pending_replay() {
+    let (_dir, service, mut c) = fixture();
+    let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
+    let _ = service.controller.set(Arc::downgrade(&auth.controller));
+    let mut rx = auth.controller.events.subscribe();
+    c.shared = true;
+    c.turns.clear();
+    service.saved.lock().await.conversations.insert(c.id.clone(), c.clone());
+    scripted_process(&service, &c.id, json!({})).await;
+    let generation = "scripted-process";
+    let mut rows = vec![];
+    for i in 0..20 {
+        rows.push(json!({"type":"user","uuid":format!("u{i}"),"message":{"content":"问"}}));
+        rows.push(json!({"type":"assistant","uuid":format!("a{i}"),"message":{"id":format!("m{i}"),
+            "content":[{"type":"text","text":"x".repeat(84_000)}]}}));
+        rows.push(json!({"type":"system","subtype":"turn_duration","uuid":format!("done{i}")}));
+    }
+    let mut frame = json!({"type":"shared_snapshot","native_id":c.native_id,"native_status":{"tempo":"idle"},
+        "messages":rows,"compaction_anchor":"done19","clients":{},"pending":[],"requests":{},
+        "native_control":{"compaction":{"state":"idle"},"commands":[],"compactionEvents":[]}});
+    let drain = |receiver: &mut tokio::sync::broadcast::Receiver<Value>|
+        std::iter::from_fn(|| receiver.try_recv().ok()).collect::<Vec<_>>();
+    service.ingest_shared(&c.id, generation, &frame).await.unwrap();
+    let initial = drain(&mut rx).into_iter().find(|f| f["method"] == "claude/history/updated").unwrap();
+    let history_bytes = serde_json::to_vec(&initial).unwrap().len();
+    assert!(history_bytes > 1_600_000);
+    frame["native_control"] = json!({"compaction":{"state":"pending","itemId":"cmd"},"commands":[
+        {"id":"cmd","name":"compact","state":"pending"}],"compactionEvents":[]});
+    service.ingest_shared(&c.id, generation, &frame).await.unwrap();
+    let pending = drain(&mut rx).into_iter().find(|f| f["method"] == "claude/history/updated").unwrap();
+    assert_eq!(pending["params"]["metadataOnly"], true);
+    assert_eq!(pending["params"]["turns"], json!([]));
+    assert!(pending["params"]["turnIds"].is_null());
+    let start = json!({"type":"shared_compaction_started","native_id":c.native_id,"event":{
+        "id":"cmd","source":"manual","afterUuid":"done19","status":"inProgress","startedAtMs":123456}});
+    service.ingest(&c.id, "obsolete", start.clone()).await.unwrap();
+    let mut other = start.clone();
+    other["event"]["id"] = json!("other-command");
+    service.ingest(&c.id, generation, other).await.unwrap();
+    let mut missing = start.clone();
+    missing["event"]["afterUuid"] = json!("not-in-projection");
+    service.ingest(&c.id, generation, missing).await.unwrap();
+    assert!(drain(&mut rx).is_empty());
+    service.ingest(&c.id, generation, start.clone()).await.unwrap();
+    service.ingest(&c.id, generation, start.clone()).await.unwrap();
+    let frames = drain(&mut rx);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["method"], "item/started");
+    assert_eq!(frames[0]["params"]["turnId"], "u19");
+    let start_anchor = frames[0]["params"]["item"]["compactionAnchor"].clone();
+    assert_eq!(start_anchor["afterTurn"], true);
+    assert_eq!(start_anchor["afterItemId"], frames[0]["params"]["afterItemId"]);
+    let start_bytes = serde_json::to_vec(&frames[0]).unwrap().len();
+    assert!(start_bytes < 1024);
+    eprintln!("compaction frame bytes: history={history_bytes}, start={start_bytes}");
+    assert!(native_controls::accept_live_start(&mut frame["native_control"], &start["event"]));
+    service.ingest_shared(&c.id, generation, &frame).await.unwrap();
+    assert!(drain(&mut rx).iter().all(|f| f["params"]["turns"].as_array().is_none_or(Vec::is_empty)));
+    let history = service.history(&json!({"threadId":c.id})).await.unwrap();
+    assert_eq!(history["data"][0]["items"].as_array().unwrap().last().unwrap()["id"],"cmd");
+    frame["native_control"]["commands"][0]["state"] = json!("completed");
+    frame["native_control"]["compactionEvents"][0]["status"] = json!("completed");
+    frame["native_control"]["compaction"]["state"] = json!("idle");
+    service.ingest_shared(&c.id, generation, &frame).await.unwrap();
+    let end = drain(&mut rx).into_iter().find(|f| f["method"] == "claude/history/updated").unwrap();
+    assert_eq!(end["params"]["turns"].as_array().unwrap().len(),1);
+    assert_eq!(end["params"]["turns"][0]["items"].as_array().unwrap().last().unwrap()["compactionAnchor"], start_anchor);
+    service.ingest(&c.id, generation, start).await.unwrap();
+    assert!(drain(&mut rx).is_empty());
+}
+
+#[tokio::test]
+async fn shared_usage_persists_notifies_and_updates_after_compaction_without_native_commands() {
+    let (directory, service, mut c) = fixture();
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    let _ = service.controller.set(Arc::downgrade(&auth.controller));
+    let mut events = auth.controller.events.subscribe();
+    c.shared = true;
+    c.turns.clear();
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let process = |generation: &str| {
+        let (writer, _) = mpsc::channel(1);
+        Arc::new(Process {
+            _child: Mutex::new(None),
+            writer,
+            shared: true,
+            stateless_reader: false,
+            catalog_epoch: 0,
+            initialization: json!({}),
+            channel: Arc::new(Channel {
+                live: AtomicBool::new(true),
+                generation: generation.into(),
+                pending: Mutex::new(HashMap::new()),
+            }),
+        })
+    };
+    service
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), process("first"));
+    let mut frame = json!({"type":"shared_snapshot","native_id":c.native_id,"job_id":&c.native_id[..8],
+    "native_status":{"tempo":"active"},"clients":{},"pending":[],"requests":{},"messages":[
+        {"type":"user","uuid":"user","message":{"content":"问题"}},
+        {"type":"assistant","message":{"id":"reply","model":"native-model","content":[{"type":"text","text":"回复"}],
+            "usage":{"input_tokens":100,"cache_read_input_tokens":1000,"cache_creation_input_tokens":200,"output_tokens":50}}}
+    ]});
+    service.ingest_shared(&c.id, "first", &frame).await.unwrap();
+    let mut usage = service.conversation(&c.id).await.unwrap().view()["tokenUsage"].clone();
+    assert_eq!(usage["last"]["totalTokens"], 1300);
+    assert!(usage["modelContextWindow"].is_null());
+    let notifications: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| event["method"] == "thread/tokenUsage/updated")
+        .collect();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["params"]["tokenUsage"], usage);
+    frame["context_configuration"] = json!({"maxContextTokens":600000,"model":"native-model",
+        "source":{"kind":"configuration","key":"CLAUDE_CODE_MAX_CONTEXT_TOKENS","scope":"user-settings.env","model":"native-model"},
+        "compaction":{"windowTokens":600000,"triggerPercent":90},
+        "native":{"model":"native-model","context_window_size":1000000,"used_percentage":0.13,
+            "current_usage":{"input_tokens":100,"cache_read_input_tokens":1000,"cache_creation_input_tokens":200}}});
+    service.ingest_shared(&c.id, "first", &frame).await.unwrap();
+    usage = service.conversation(&c.id).await.unwrap().view()["tokenUsage"].clone();
+    assert_eq!(usage["modelContextWindow"], 1000000);
+    assert_eq!(usage["usedPercentage"], 0.13);
+    assert_eq!(usage["compaction"]["windowTokens"], 600000);
+    assert_eq!(usage["last"]["totalTokens"], 1300);
+    let notifications: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| event["method"] == "thread/tokenUsage/updated")
+        .collect();
+    assert_eq!(notifications.len(), 1, "仅容量补齐也通过原有用量通知更新");
+    assert_eq!(notifications[0]["params"]["tokenUsage"], usage);
+    service.ingest_shared(&c.id, "first", &frame).await.unwrap();
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| event["method"] == "thread/tokenUsage/updated")
+    );
+    // 快照内容合并落盘；服务正常退出时 `release` 会先写完，这里用 flush 代表同一步。
+    service.flush().await.unwrap();
+    let restored = Claude::new(directory.path()).unwrap();
+    assert_eq!(
+        restored.conversation(&c.id).await.unwrap().view()["tokenUsage"],
+        usage
+    );
+    restored
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), process("reconnected"));
+    frame["messages"].as_array_mut().unwrap().extend([
+        json!({"type":"user","uuid":"summary","isCompactSummary":true,"message":{"content":"内部摘要"}}),
+        json!({"type":"assistant","message":{"id":"after","model":"native-model","content":[],
+            "usage":{"input_tokens":11,"cache_read_input_tokens":22,"cache_creation_input_tokens":3,"output_tokens":4}}})]);
+    restored
+        .ingest_shared(&c.id, "reconnected", &frame)
+        .await
+        .unwrap();
+    let reconnected = restored.conversation(&c.id).await.unwrap().token_usage;
+    assert_eq!(reconnected["modelContextWindow"], 1000000);
+    assert!(
+        reconnected["usedPercentage"].is_null(),
+        "旧请求的原生百分比不能覆盖新请求"
+    );
+    assert_eq!(
+        reconnected["modelContextWindowSource"],
+        usage["modelContextWindowSource"]
+    );
+    assert_eq!(reconnected["last"]["totalTokens"], 36);
+    frame["context_configuration"] = json!({});
+    restored
+        .ingest_shared(&c.id, "reconnected", &frame)
+        .await
+        .unwrap();
+    assert!(
+        restored.conversation(&c.id).await.unwrap().token_usage["modelContextWindow"].is_null(),
+        "明确清除配置后不能继续复用旧容量"
+    );
+    frame["native_status"]["tempo"] = json!("idle");
+    frame["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"system","subtype":"turn_duration"}));
+    restored
+        .ingest_shared(&c.id, "reconnected", &frame)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.conversation(&c.id).await.unwrap().token_usage["last"]["totalTokens"],
+        36
+    );
+}
+
+#[tokio::test]
+async fn sdk_result_reports_only_the_last_models_capacity_without_replacing_request_usage() {
+    for matching in [true, false] {
+        let (_directory, service, mut c) = fixture();
+        c.token_usage = json!({"model":"native-model","modelContextWindow":null,
+            "last":{"totalTokens":1300}});
+        let id = c.id.clone();
+        service
+            .change(|saved| {
+                saved.conversations.insert(id.clone(), c);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let model = if matching {
+            "native-model"
+        } else {
+            "other-model"
+        };
+        let mut frame = json!({"type":"result","is_error":false,"modelUsage":{}});
+        frame["modelUsage"][model] = json!({"contextWindow":1000000,"inputTokens":999999});
+        service.ingest(&id, "new-process", frame).await.unwrap();
+        let usage = service.conversation(&id).await.unwrap().token_usage;
+        assert_eq!(
+            usage["last"]["totalTokens"], 1300,
+            "SDK 累计量不能覆盖最后请求"
+        );
+        assert_eq!(
+            usage["modelContextWindow"],
+            if matching {
+                json!(1000000)
+            } else {
+                Value::Null
+            }
+        );
+    }
+}
+
+#[test]
+fn context_capacity_prefers_model_reports_then_the_configured_compaction_window() {
+    let mut messages = vec![
+        json!({"type":"assistant","message":{"id":"request","model":"gpt-6.1-sol",
+        "usage":{"input_tokens":181,"cache_read_input_tokens":108032,"cache_creation_input_tokens":0,"output_tokens":545}}}),
+    ];
+    let mut initialization = json!({"models":[{"value":"gpt-6.1-sol"}],"contextConfiguration":{
+        "maxContextTokens":600000,"model":"gpt-6.1-sol",
+        "compaction":{"windowTokens":600000,"triggerPercent":90},
+        "source":{"kind":"configuration","key":"CLAUDE_CODE_MAX_CONTEXT_TOKENS","scope":"user-settings.env","model":"gpt-6.1-sol"}}});
+    let usage = native_token_usage(&messages, &initialization);
+    assert_eq!(usage["modelContextWindow"], 600000);
+    assert_eq!(usage["modelContextWindowSource"]["kind"], "configuration");
+    assert_eq!(
+        usage["modelContextWindowSource"]["key"],
+        "compaction.windowTokens"
+    );
+    assert!(usage["usedPercentage"].is_null());
+    assert_eq!(usage["compaction"]["windowTokens"], 600000);
+    assert_eq!(usage["compaction"]["triggerPercent"], 90);
+    assert_eq!(
+        usage["last"]["totalTokens"], 108213,
+        "真实原生输入与缓存口径保持不变"
+    );
+    initialization["models"][0]["contextWindow"] = json!(700000);
+    let reported = native_token_usage(&messages, &initialization);
+    assert_eq!(
+        reported["modelContextWindow"], 700000,
+        "模型目录报告优先于配置压缩窗口"
+    );
+    assert_eq!(reported["modelContextWindowSource"]["kind"], "native");
+    initialization["modelUsage"] = json!({"gpt-6.1-sol":{"contextWindow":800000}});
+    assert_eq!(
+        native_token_usage(&messages, &initialization)["modelContextWindow"],
+        800000
+    );
+    initialization["contextConfiguration"]["native"] = json!({"model":"gpt-6.1-sol","context_window_size":1000000,"used_percentage":10.8,
+            "current_usage":{"input_tokens":181,"cache_read_input_tokens":108032,"cache_creation_input_tokens":0}});
+    let statusline = native_token_usage(&messages, &initialization);
+    assert_eq!(statusline["modelContextWindow"], 1000000);
+    assert_eq!(statusline["usedPercentage"], 10.8);
+    initialization["contextConfiguration"]["native"]["context_window_size"] = json!(0);
+    let fallback = native_token_usage(&messages, &initialization);
+    assert_eq!(fallback["modelContextWindow"], 800000);
+    assert!(
+        fallback["usedPercentage"].is_null(),
+        "无效原生窗口的百分比不能配到其他容量来源"
+    );
+    messages[0]["message"]["model"] = json!("other-model");
+    assert!(
+        native_token_usage(&messages, &initialization)["modelContextWindow"].is_null(),
+        "模型切换不得套旧模型的原生能力或配置缓存"
+    );
+    initialization["contextConfiguration"]["model"] = json!("other-model");
+    initialization["contextConfiguration"]["source"]["model"] = json!("other-model");
+    initialization["contextConfiguration"]["maxContextTokens"] = json!(400000);
+    assert_eq!(
+        native_token_usage(&messages, &initialization)["modelContextWindow"],
+        600000,
+        "模型绑定更新后使用该模型的配置窗口，不改用其他配置字段"
+    );
+    for invalid in [
+        json!(0),
+        json!(-1),
+        json!(false),
+        json!("600000"),
+        json!(9007199254740992_u64),
+    ] {
+        initialization["contextConfiguration"]["compaction"]["windowTokens"] = invalid;
+        assert!(native_token_usage(&messages, &initialization)["modelContextWindow"].is_null());
+    }
+    initialization["contextConfiguration"] =
+        json!({"autoCompactWindow":600000,"percentage":95});
+    assert!(native_token_usage(&messages, &initialization)["modelContextWindow"].is_null());
+}
+
+#[test]
+fn native_usage_uses_the_last_request_cache_and_iteration_without_inventing_capacity() {
+    let mut messages = vec![
+        json!({"type":"assistant","message":{"id":"same-request","model":"native-model",
+        "usage":{"input_tokens":100,"cache_read_input_tokens":1000,"cache_creation_input_tokens":200,"output_tokens":50}}}),
+    ];
+    messages.push(messages[0].clone());
+    let usage = native_token_usage(&messages, &json!({}));
+    assert_eq!(
+        usage["last"]["totalTokens"], 1300,
+        "缓存计入，输出及重复分块不相加"
+    );
+    assert!(usage["modelContextWindow"].is_null());
+    let capacity = native_token_usage(
+        &messages,
+        &json!({"models":[{"value":"alias","resolvedModel":"native-model","contextWindow":4096}]}),
+    );
+    assert_eq!(capacity["modelContextWindow"], 4096);
+    assert!(
+        native_token_usage(
+            &messages,
+            &json!({"models":[{"value":"other","contextWindow":8192}]})
+        )["modelContextWindow"]
+            .is_null()
+    );
+    messages[1]["message"]["usage"]["iterations"] = json!([
+        {"type":"message","input_tokens":25,"cache_read_input_tokens":300,"cache_creation_input_tokens":5,"output_tokens":10},
+        {"type":"compaction","input_tokens":99999}]);
+    assert_eq!(
+        native_token_usage(&messages, &json!({}))["last"]["totalTokens"],
+        330
+    );
+    messages
+        .push(json!({"type":"user","isCompactSummary":true,"message":{"content":"内部摘要"}}));
+    assert_eq!(
+        native_token_usage(&messages, &json!({}))["last"]["totalTokens"],
+        330
+    );
+    messages.push(json!({"type":"assistant","message":{"id":"after-compact","model":"native-model",
+        "usage":{"input_tokens":11,"cache_read_input_tokens":22,"cache_creation_input_tokens":3,"output_tokens":4}}}));
+    assert_eq!(
+        native_token_usage(&messages, &json!({}))["last"]["totalTokens"],
+        36
+    );
+}
+
+#[test]
+fn shared_web_images_remain_complete_deduplicated_and_hidden_paths_survive_reconnect() {
+    let paths: Vec<_> = (0..8)
+        .map(|i| format!("/native/remote-attachments/client/{i}.png"))
+        .collect();
+    let urls: Vec<_> = (0..8)
+        .map(|i| format!("data:image/png;base64,{i}AAA"))
+        .collect();
+    let prompt = format!("八张图片\n@{}", paths.join("\n@"));
+    let images: Vec<_> = paths
+        .iter()
+        .zip(&urls)
+        .map(|(path, url)| json!({"filename":path,"url":url}))
+        .collect();
+    let frame = json!({"clients":{"native-user":"client"},"native_status":{"tempo":"idle"},"messages":[
+        {"type":"user","uuid":"native-user","message":{"content":prompt},"web_images":images,"remote_upload_paths":paths},
+        {"type":"attachment","filename":paths[7],"remote_upload":true,"message":{"content":[{"type":"image","url":urls[7]}]}}
+    ]});
+    let turns = project_shared_history(&frame, "first");
+    let parts = turns[0]["items"][0]["content"].as_array().unwrap();
+    assert_eq!(
+        parts.iter().filter(|part| part["type"] == "image").count(),
+        8
+    );
+    assert_eq!(parts[0]["text"], "八张图片");
+    let mut missing = frame.clone();
+    missing["messages"][0]["web_images"] = json!([]);
+    let mut restored = project_shared_history(&missing, "reconnected");
+    restore_shared_images(&turns, &mut restored);
+    assert_eq!(
+        restored[0]["items"][0]["content"],
+        turns[0]["items"][0]["content"]
+    );
+    assert!(!shared_history_has_new_content(&turns, &restored));
+    let mut legacy = frame.clone();
+    legacy["messages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("web_images");
+    legacy["messages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("remote_upload_paths");
+    let previous = project_shared_history(&legacy, "old");
+    assert!(
+        !shared_history_has_new_content(&previous, &turns),
+        "补回已受理原图及隐藏路径不是新消息"
+    );
+    let mut extended = turns.clone();
+    extended[0]["items"][0]["content"][0]["text"] = json!("八张图片，新增正文");
+    assert!(shared_history_has_new_content(&turns, &extended));
+}
+
+#[test]
+fn shared_settings_history_anchors_effective_change_and_hides_only_native_controls() {
+    let response = |id: &str, effort: &str| {
+        json!({"type":"assistant","uuid":id,"requestedModel":"claude-opus-5-5","effort":effort,
+            "message":{"id":id,"model":"claude-opus-5-5","content":[{"type":"text","text":"回复"}]}})
+    };
+    let literal = "<command-name>/effort</command-name>\n<command-message>effort</command-message>\n<command-args>xhigh</command-args>";
+    let frame = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"old-user","message":{"content":"之前的问题"}},
+        response("old-response", "max"),
+        {"type":"user","uuid":"changed-user","timestampMs":100,"message":{"content":"这条消息开始使用新等级"}},
+        response("changed-response", "xhigh"), response("same-turn-response", "xhigh"),
+        {"type":"user","uuid":"model-command","nativeSettingCommand":{"name":"model","value":"claude-opus-5-5"},
+            "message":{"content":"<command-name>/model</command-name>"}},
+        {"type":"user","uuid":"model-output","nativeSettingOutput":{"name":"model","value":"claude-opus-5-5","commandId":"model-command"},
+            "message":{"content":"<local-command-stdout>Set model</local-command-stdout>"}},
+        {"type":"user","uuid":"effort-command","nativeSettingCommand":{"name":"effort","value":"xhigh"},
+            "message":{"content":literal}},
+        {"type":"user","uuid":"effort-output","nativeSettingOutput":{"name":"effort","value":"xhigh","commandId":"effort-command"},
+            "message":{"content":"<local-command-stdout>Set effort level</local-command-stdout>"}},
+        {"type":"user","uuid":"next-user","message":{"content":"恢复后继续"}},
+        response("next-response", "xhigh"),
+        {"type":"user","uuid":"literal-user","message":{"content":literal}}
+    ]});
+    let turns = project_shared_history(&frame, "first");
+    assert_eq!(turns.len(), 4, "命令与成对回显不能形成聊天轮次");
+    let event = &turns[1]["items"][0];
+    assert_eq!(event["type"], "modelChanged");
+    assert_eq!(event["fromEffort"], "max");
+    assert_eq!(event["toEffort"], "xhigh");
+    assert_eq!(event["beforeItemId"], "changed-user");
+    assert_eq!(event["remoteInlineEvent"], false);
+    assert_eq!(turns[1]["items"][1]["type"], "userMessage");
+    assert_eq!(turns[3]["items"][0]["content"][0]["text"], literal);
+    assert_eq!(
+        turns
+            .iter()
+            .flat_map(|turn| turn["items"].as_array().unwrap())
+            .filter(|item| item["type"] == "modelChanged")
+            .count(),
+        1,
+        "同一轮多次请求及恢复时同配置重设只保留首次实际变更"
+    );
+    let restored = project_shared_history(&frame, "reconnected");
+    assert_eq!(
+        restored[1]["items"][0], *event,
+        "重连保留事件身份与原生位置"
+    );
+    let mut old_frame = frame.clone();
+    for row in old_frame["messages"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("nativeSettingCommand");
+        row.as_object_mut().unwrap().remove("nativeSettingOutput");
+    }
+    let mut legacy = project_shared_history(&old_frame, "old");
+    for turn in &mut legacy {
+        turn["items"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|item| item["type"] != "modelChanged");
+    }
+    assert!(
+        !shared_history_has_new_content(&legacy, &turns),
+        "清理旧命令和补回变更提示不重置未读"
+    );
+}
+
+#[tokio::test]
+async fn project_trust_confirmation_requires_authorization_before_any_side_effects() {
+    let directory = tempfile::tempdir().unwrap();
+    let service = Claude::new(directory.path()).unwrap();
+    let failure = service
+        .project_trust(
+            WslConfig::default(),
+            "unused",
+            Some("/confirmed-project"),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 403);
+    assert!(!directory.path().join("claude-project-trust.py").exists());
+    assert!(service.saved.lock().await.conversations.is_empty());
+}
+
+#[tokio::test]
+async fn project_trust_invalid_create_confirmation_does_not_spawn_or_register_a_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let service = Claude::new(directory.path()).unwrap();
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    for trust in [
+        json!({"trustProject":"yes"}),
+        json!({"trustProject":true}),
+        json!({"trustProject":true,"expectedProjectPath":""}),
+        json!({"trustProject":true,"expectedProjectPath":"x".repeat(4097)}),
+    ] {
+        let mut payload = trust;
+        payload["prompt"] = json!("不应派发的首条消息");
+        let failure = service
+            .create_in(WslConfig::default(), &payload, "unused", &auth)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 400);
+    }
+    assert!(!directory.path().join("claude-project-trust.py").exists());
+    assert!(service.processes.lock().await.is_empty());
+    assert!(service.saved.lock().await.conversations.is_empty());
+}
+
+#[test]
+fn shared_settings_history_keeps_mid_turn_model_change_at_the_effective_request() {
+    let frame = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"first-user","message":{"content":"初始问题"}},
+        {"type":"assistant","uuid":"first-response","requestedModel":"model-a","effort":"high",
+            "message":{"id":"first-response","model":"proxy-alias","content":[{"type":"text","text":"首轮"}]}},
+        {"type":"user","uuid":"next-user","message":{"content":"下一轮"}},
+        {"type":"assistant","uuid":"second-response","requestedModel":"model-b","effort":"high",
+            "message":{"id":"second-response","model":"proxy-alias","content":[{"type":"text","text":"前半轮"}]}},
+        {"type":"assistant","uuid":"synthetic","requestedModel":"wrong-model","effort":"low",
+            "isApiErrorMessage":true,"message":{"id":"error","model":"<synthetic>","content":[{"type":"text","text":"错误"}]}},
+        {"type":"assistant","uuid":"third-response","requestedModel":"model-b","effort":"max",
+            "message":{"id":"third-response","model":"proxy-alias","content":[{"type":"text","text":"后半轮"}]}}
+    ]});
+    let turns = project_shared_history(&frame, "first");
+    let items = turns[1]["items"].as_array().unwrap();
+    assert_eq!(items[0]["type"], "modelChanged");
+    assert_eq!(items[0]["fromModel"], "model-a");
+    assert_eq!(
+        items[0]["toModel"], "model-b",
+        "以实际请求型号为准，不能用代理回复别名"
+    );
+    let inline = items
+        .iter()
+        .position(|item| item["type"] == "modelChanged" && item["remoteInlineEvent"] == true)
+        .unwrap();
+    let before = items
+        .iter()
+        .position(|item| item["id"] == "second-response-0")
+        .unwrap();
+    let after = items
+        .iter()
+        .position(|item| item["id"] == "third-response-0")
+        .unwrap();
+    assert!(
+        before < inline && inline < after,
+        "本轮中途生效的等级变化不能提前到问题之前"
+    );
+    assert_eq!(items[inline]["fromEffort"], "high");
+    assert_eq!(
+        items[inline]["toEffort"], "max",
+        "错误合成回复不能覆盖已确认配置"
+    );
+}
+
+#[test]
+fn shared_settings_history_does_not_invent_a_change_from_missing_request_metadata() {
+    let frame = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"first-user","message":{"content":"旧历史"}},
+        {"type":"assistant","message":{"id":"old","content":[{"type":"text","text":"旧回复"}]}},
+        {"type":"user","uuid":"next-user","message":{"content":"新请求"}},
+        {"type":"assistant","requestedModel":"model-a","effort":"max",
+            "message":{"id":"new","content":[{"type":"text","text":"新回复"}]}}
+    ]});
+    let turns = project_shared_history(&frame, "first");
+    assert!(
+        turns
+            .iter()
+            .flat_map(|turn| turn["items"].as_array().unwrap())
+            .all(|item| item["type"] != "modelChanged"),
+        "缺失旧配置时只建立基线，不猜造切换"
+    );
+}
+
+#[test]
+fn native_controls_preserve_goal_text_and_compaction_without_command_echo_duplicates() {
+    let frame = json!({"native_status":{"tempo":"idle"},"messages":[
+        {"type":"attachment","uuid":"goal-state","attachment":{"type":"goal_status","condition":"完成验收","met":false,"sentinel":true}},
+        {"type":"user","uuid":"goal-input","timestampMs":1000,
+            "nativeControlCommand":{"name":"goal","value":"完成验收"},"message":{"content":"原生控制 XML"}},
+        {"type":"user","uuid":"goal-output","nativeControlOutput":{"name":"goal","value":"完成验收"},"message":{"content":"Goal set"}},
+        {"type":"assistant","uuid":"reply","message":{"id":"reply","content":[{"type":"text","text":"开始执行"}]}},
+        {"type":"system","uuid":"compact-done","subtype":"compact_boundary","timestampMs":2000,
+            "compactMetadata":{"trigger":"manual","preTokens":10000,"postTokens":2000,"model":"actual-compression-model"}},
+        {"type":"user","uuid":"next","message":{"content":"下一条"}}
+    ]});
+    let turns = project_shared_history(&frame, "generation");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["items"][0]["content"][0]["text"], "完成验收");
+    let events: Vec<_> = turns[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "contextCompaction")
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["postTokens"], 2000);
+    assert_eq!(events[0]["compactionModel"], "actual-compression-model");
+    assert_eq!(turns[1]["items"][0]["content"][0]["text"], "下一条");
+}
+
+#[test]
+fn native_controls_validate_goal_limits_and_preserve_native_state_across_serialization() {
+    for prompt in ["", "CLEAR", "stop"] {
+        assert!(native_controls::goal_argument(&json!({"prompt":prompt})).is_err());
+    }
+    assert!(native_controls::goal_argument(&json!({"prompt":"😀".repeat(2000)})).is_ok());
+    assert!(native_controls::goal_argument(&json!({"prompt":"😀".repeat(2001)})).is_err());
+    assert!(native_controls::goal_argument(&json!({"prompt":"目标","images":[{}]})).is_err());
+    let (_directory, _service, mut c) = fixture();
+    c.shared = true;
+    c.native_control = json!({"goal":{"objective":"目标","status":"active","createdAt":100},
+        "capabilities":{"goal":true,"compact":true},"compaction":{"state":"unknown","itemId":"operation"},
+        "commands":[{"id":"operation","name":"compact","state":"unknown"}]});
+    let reopened: Conversation =
+        serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+    assert_eq!(reopened.view()["goal"], c.view()["goal"]);
+    assert_eq!(reopened.view()["compaction"]["state"], "unknown");
+    assert_eq!(reopened.view()["capabilities"]["goalComposer"], true);
+    assert_eq!(reopened.view()["capabilities"]["goalPause"], false);
+}
+
+#[test]
+fn native_controls_compaction_lifecycle_reuses_one_row_at_the_original_position() {
+    let mut frame = json!({"messages":[
+        {"type":"user","uuid":"question","message":{"content":"问题"}},
+        {"type":"assistant","uuid":"before-row","message":{"id":"before","content":[{"type":"text","text":"先前回复"}]}},
+        {"type":"system","uuid":"turn-end","subtype":"turn_duration"},
+        {"type":"assistant","uuid":"after-row","message":{"id":"after","content":[{"type":"text","text":"继续回复"}]}}
+    ],"native_control":{"compactionEvents":[
+        {"id":"operation","status":"inProgress","afterUuid":"turn-end","startedAtMs":1000}
+    ]}});
+    let running = project_shared_history(&frame, "generation");
+    let items = running[0]["items"].as_array().unwrap();
+    assert_eq!(items[2]["id"], "operation");
+    assert_eq!(items[2]["status"], "inProgress");
+    assert_eq!(items[2]["remoteCompactionLifecycle"], true);
+    let anchor = items[2]["compactionAnchor"].clone();
+    assert_eq!(anchor["afterItemId"], items[1]["id"]);
+    assert_eq!(anchor["afterTurn"], true);
+    assert_eq!(items[3]["text"], "继续回复");
+    frame["native_control"]["compactionEvents"][0]["status"] = json!("interrupted");
+    let stopped = project_shared_history(&frame, "reconnect");
+    assert_eq!(stopped[0]["items"][2]["status"], "interrupted");
+    assert!(!shared_history_has_new_content(&running, &stopped));
+    frame["native_control"]["compactionEvents"][0] = json!({
+        "id":"operation","status":"completed","nativeId":"boundary","afterUuid":"turn-end","startedAtMs":1000});
+    frame["messages"].as_array_mut().unwrap().insert(3, json!({
+        "type":"system","uuid":"boundary","subtype":"compact_boundary","timestampMs":2000,
+        "compactMetadata":{"trigger":"auto","preTokens":2000,"postTokens":500,"durationMs":1000}}));
+    let completed = project_shared_history(&frame, "completed");
+    let items = completed[0]["items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item["type"] == "contextCompaction")
+            .count(),
+        1
+    );
+    assert_eq!(items[2]["id"], "operation");
+    assert_eq!(items[2]["source"], "automatic");
+    assert_eq!(items[2]["durationMs"], 1000);
+    assert_eq!(items[2]["compactionAnchor"], anchor);
+    assert_eq!(items[3]["text"], "继续回复");
+}
+
+#[test]
+fn manual_compaction_boundary_before_summary_stays_after_the_completed_reply() {
+    // Claude 2.1.325 实际日志把 compact_boundary 写在 compact summary 前；
+    // 压缩是在上一轮已返回后手动触发时，状态行必须仍落在该回复之后。
+    let frame = json!({"messages":[
+        {"type":"user","uuid":"question","timestamp":"2026-11-14T05:40:00Z",
+            "message":{"content":"问题"}},
+        {"type":"assistant","uuid":"reply","timestamp":"2026-11-14T05:40:10Z",
+            "message":{"id":"reply","content":[{"type":"text","text":"已完成回复"}]}},
+        {"type":"system","uuid":"turn-end","subtype":"turn_duration",
+            "timestamp":"2026-11-14T05:40:11Z"},
+        {"type":"system","uuid":"boundary","subtype":"compact_boundary",
+            "timestamp":"2026-11-14T05:46:27Z",
+            "compactMetadata":{"trigger":"manual","preTokens":1000,"postTokens":100}},
+        {"type":"user","uuid":"summary","parentUuid":"boundary","isCompactSummary":true,
+            "isVisibleInTranscriptOnly":true,
+            "message":{"content":"This session is being continued from a previous conversation."}},
+        {"type":"user","uuid":"compact-command","parentUuid":"summary","nativeControlCommand":{"name":"compact","value":""},
+            "message":{"content":"<command-name>/compact</command-name><command-message>compact</command-message><command-args></command-args>"}},
+        {"type":"user","uuid":"compact-output","parentUuid":"compact-command",
+            "nativeControlOutput":{"name":"compact","value":""},
+            "message":{"content":"<local-command-stdout>Compacted</local-command-stdout>"}}
+    ],"native_control":{"compactionEvents":[
+        {"id":"operation","status":"completed","nativeId":"boundary","source":"manual",
+            "afterUuid":"turn-end","completedAtMs":2000}
+    ]}});
+    let turns = project_shared_history(&frame, "manual-after-reply");
+    assert_eq!(turns.len(), 1);
+    let items = turns[0]["items"].as_array().unwrap();
+    let reply = items
+        .iter()
+        .position(|item| item["type"] == "agentMessage" && item["text"] == "已完成回复")
+        .unwrap_or_else(|| panic!("reply missing: {items:?}"));
+    let compact = items
+        .iter()
+        .position(|item| item["type"] == "contextCompaction")
+        .unwrap();
+    assert!(
+        reply < compact,
+        "手动压缩状态行必须在已完成回复之后：{items:?}"
+    );
+    assert_eq!(items[compact]["compactionAnchor"], json!({"afterItemId":items[reply]["id"],"afterTurn":true}));
+    let mut historical = frame.clone();
+    historical["native_control"] = json!({});
+    let restored = project_shared_history(&historical, "history-without-start");
+    let restored = restored[0]["items"].as_array().unwrap();
+    assert_eq!(restored.iter().find(|item| item["type"] == "contextCompaction").unwrap()["compactionAnchor"],
+        items[compact]["compactionAnchor"], "没有开始记录仍按边界前的原生结束标记定位");
+}
+
+#[test]
+fn compaction_completed_boundary_keeps_the_start_anchor_across_later_messages_and_turns() {
+    let mut frame = json!({"messages":[
+        {"type":"user","uuid":"question","message":{"content":"问题"}},
+        {"type":"assistant","uuid":"before-row","message":{"id":"before","content":[{"type":"text","text":"前半段"}]}},
+        {"type":"assistant","uuid":"after-row","message":{"id":"after","content":[{"type":"text","text":"后半段"}]}}
+    ],"native_control":{"compactionEvents":[
+        {"id":"operation","source":"manual","status":"inProgress","afterUuid":"before-row","startedAtMs":1000}
+    ]}});
+    let started = project_shared_history(&frame, "started");
+    let anchor = started[0]["items"][2]["compactionAnchor"].clone();
+    assert_eq!(anchor["afterTurn"], false);
+    frame["native_control"]["compactionEvents"][0]["status"] = json!("completed");
+    frame["native_control"]["compactionEvents"][0]["nativeId"] = json!("boundary");
+    frame["messages"].as_array_mut().unwrap().extend([
+        json!({"type":"user","uuid":"next","message":{"content":"下一轮"}}),
+        json!({"type":"system","uuid":"boundary","subtype":"compact_boundary","timestampMs":2000,
+            "compactMetadata":{"trigger":"manual","preTokens":1000,"postTokens":100}})
+    ]);
+    let finished = project_shared_history(&frame, "reconnected");
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[0]["items"][2]["id"], "operation");
+    assert_eq!(finished[0]["items"][2]["status"], "completed");
+    assert_eq!(finished[0]["items"][2]["compactionAnchor"], anchor);
+    assert_eq!(finished[0]["items"][3]["text"], "后半段");
+    assert_eq!(finished[1]["items"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn compaction_history_without_a_start_keeps_manual_and_automatic_boundaries_before_the_reply() {
+    for source in ["manual", "auto"] {
+        let frame = json!({"messages":[
+            {"type":"user","uuid":"question","message":{"content":"问题"}},
+            {"type":"system","uuid":"boundary","subtype":"compact_boundary","timestampMs":2000,
+                "compactMetadata":{"trigger":source}},
+            {"type":"assistant","uuid":"reply","message":{"id":"reply","content":[{"type":"text","text":"压缩后回复"}]}},
+            {"type":"system","uuid":"end","subtype":"turn_duration"}
+        ]});
+        let restored = project_shared_history(&frame, "history-only");
+        assert_eq!(restored[0]["items"][1]["type"], "contextCompaction");
+        assert_eq!(restored[0]["items"][1]["compactionAnchor"], json!({"afterItemId":"question","afterTurn":false}));
+        assert_eq!(restored[0]["items"][2]["text"], "压缩后回复");
+    }
+}
+
+#[test]
+fn native_controls_compaction_usage_is_replaced_only_by_a_later_real_request() {
+    let request = json!({"type":"assistant","message":{"id":"before","model":"fixture",
+        "usage":{"input_tokens":10000,"output_tokens":12}}});
+    let boundary = json!({"type":"system","subtype":"compact_boundary","uuid":"boundary",
+        "compactMetadata":{"postTokens":2200}});
+    let mut rows = vec![request.clone(), boundary];
+    let compacted = native_token_usage(&rows, &json!({}));
+    assert_eq!(compacted["last"]["totalTokens"], 2200);
+    assert!(compacted["last"]["inputTokens"].is_null());
+    rows.push(
+        json!({"type":"assistant","message":{"id":"after","model":"fixture",
+        "usage":{"input_tokens":2300,"output_tokens":10}}}),
+    );
+    assert_eq!(
+        native_token_usage(&rows, &json!({}))["last"]["totalTokens"],
+        2300
+    );
+}
+
+#[test]
+fn shared_compact_summary_is_not_a_user_but_literal_quotes_and_restored_items_survive() {
+    let text = "This session is being continued from a previous conversation.";
+    let mut frame = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"real-user","message":{"content":"真实问题"}},
+        {"type":"user","uuid":"compact","isCompactSummary":true,
+            "isVisibleInTranscriptOnly":true,"message":{"content":text}},
+        {"type":"assistant","message":{"id":"reply","content":[
+            {"type":"text","text":"压缩后回复"},
+            {"type":"tool_use","id":"tool-after","name":"Read","input":{}}]}},
+        {"type":"user","uuid":"tool-result","message":{"content":[
+            {"type":"tool_result","tool_use_id":"tool-after","content":"工具结果"}]}},
+        {"type":"system","subtype":"turn_duration","timestampMs":42},
+        {"type":"user","uuid":"quoted-user","message":{"content":text}}
+    ]});
+    let mut legacy = frame.clone();
+    legacy["messages"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("isCompactSummary");
+    legacy["messages"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("isVisibleInTranscriptOnly");
+    let previous = project_shared_history(&legacy, "old");
+    let current = project_shared_history(&frame, "reconnected");
+    assert_eq!(previous.len(), 3);
+    assert_eq!(current.len(), 2, "仅原生内部摘要被过滤");
+    assert_eq!(current[0]["_nativeUserId"], "real-user");
+    assert_eq!(
+        current[0]["_nativeDone"], true,
+        "完成标记归真实用户，不再挂在内部摘要轮次"
+    );
+    assert_eq!(current[0]["items"][1]["text"], "压缩后回复");
+    assert_eq!(
+        current[0]["items"][2]["contentItems"][0]["text"],
+        "工具结果"
+    );
+    assert_eq!(current[1]["items"][0]["content"][0]["text"], text);
+    assert!(
+        !shared_history_has_new_content(&previous, &current),
+        "摘要移除及同一回复、工具恢复归属不能重新置未读"
+    );
+    frame["messages"][2]["message"]["content"][0]["text"] = json!("压缩后回复新增正文");
+    assert!(shared_history_has_new_content(
+        &current,
+        &project_shared_history(&frame, "next")
+    ));
+    let cross = json!({"clients":{},"native_status":{"tempo":"idle"},"messages":[
+        {"type":"user","uuid":"real","message":{"content":"真实问题"}},
+        {"type":"assistant","message":{"id":"tool-call","content":[{"type":"tool_use","id":"cross-tool","name":"Read","input":{}}]}},
+        {"type":"user","uuid":"compact","isCompactSummary":true,"message":{"content":text}},
+        {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"cross-tool","content":"原有结果"}]}},
+        {"type":"assistant","message":{"id":"after-tool","content":[{"type":"text","text":"已有回复"}]}}
+    ]});
+    let mut legacy = cross.clone();
+    legacy["messages"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("isCompactSummary");
+    let previous = project_shared_history(&legacy, "old");
+    let repaired = repaired_history_baseline(&previous, &cross).unwrap();
+    let current = project_shared_history(&cross, "new");
+    assert_eq!(
+        current[0]["items"][1]["contentItems"][0]["text"],
+        "原有结果"
+    );
+    assert!(
+        !shared_history_has_new_content(&repaired, &current),
+        "工具调用在摘要前、结果在摘要后时也保持已读"
+    );
+    let mut updated = cross.clone();
+    updated["messages"][4]["message"]["content"][0]["text"] = json!("已有回复新增正文");
+    assert!(shared_history_has_new_content(
+        &repaired,
+        &project_shared_history(&updated, "new")
+    ));
+}
+
+#[test]
+fn shared_native_interruption_keeps_original_question_tools_and_real_quotes() {
+    let frame = interruption_fixture();
+    let turns = project_shared_history(&frame, "connection");
+    assert_eq!(turns.len(), 2, "中断不能制造第三条用户消息");
+    assert_eq!(turns[0]["id"], "real-user");
+    assert_eq!(turns[0]["status"], "interrupted");
+    assert_eq!(turns[0]["nativeInterruption"]["id"], "control");
+    assert_eq!(turns[0]["nativeInterruption"]["responseId"], "response-one");
+    let items = turns[0]["items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item["type"] == "userMessage")
+            .count(),
+        1
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item["type"] == "reasoning" && item["summary"][0] == "保留思考")
+    );
+    let tool = items.iter().find(|item| item["id"] == "tool-one").unwrap();
+    assert_eq!(tool["status"], "completed");
+    assert_eq!(tool["contentItems"][0]["text"], "原生工具记录");
+    assert_eq!(
+        turns[1]["items"][0]["content"][0]["text"],
+        "请解释 [Request interrupted by user]"
+    );
+    assert_eq!(
+        turns[1]["items"][1]["text"], "No response requested.",
+        "真实模型正文保留"
+    );
+    assert!(!items.iter().any(|item| item["id"] == "synthetic-0"));
+    assert_eq!(turns, project_shared_history(&frame, "connection"));
+}
+
+#[test]
+fn shared_starting_turn_never_invents_a_stop_from_idle_metadata() {
+    let mut frame = json!({"clients":{"native-new":"web-new"},
+    "native_status":{"tempo":"idle"},"messages":[
+        {"type":"user","uuid":"native-new","message":{"content":"new input"}}
+    ]});
+    let pending = project_shared_history(&frame, "connection");
+    assert_eq!(pending[0]["status"], "pending");
+    assert_ne!(pending[0]["_nativeDone"], true);
+    frame["native_status"]["tempo"] = json!("active");
+    assert_eq!(
+        project_shared_history(&frame, "connection")[0]["status"],
+        "inProgress"
+    );
+    frame["native_status"]["tempo"] = json!("idle");
+    assert_eq!(
+        project_shared_history(&frame, "connection")[0]["status"],
+        "pending"
+    );
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type":"system","subtype":"turn_duration","timestampMs":123}));
+    let completed = project_shared_history(&frame, "connection");
+    assert_eq!(completed[0]["status"], "completed");
+    assert_eq!(completed[0]["_nativeDone"], true);
+}
+
+#[test]
+fn shared_terminal_evidence_ends_only_the_matching_accepted_input_without_reply() {
+    let mut frame = json!({"clients":{"native-new":"web-new"},
+    "native_status":{"tempo":"idle","state":"done","endedAtMs":900},"messages":[
+        {"type":"user","uuid":"native-new","timestampMs":1000,"message":{"content":"new input"}}
+    ]});
+    assert_eq!(
+        project_shared_history(&frame, "connection")[0]["status"],
+        "pending"
+    );
+    frame["native_status"]["endedAtMs"] = json!(1100);
+    let turns = project_shared_history(&frame, "connection");
+    assert_eq!(turns[0]["status"], "completed");
+    assert_eq!(turns[0]["_nativeDone"], true);
+    assert_eq!(turns[0]["_nativeEndedWithoutReply"], true);
+    assert_eq!(turns[0]["turnCompletedAtMs"], 1100);
+    assert_eq!(turns[0]["items"][0]["content"][0]["text"], "new input");
+    frame["native_status"]["tempo"] = json!("active");
+    let running = project_shared_history(&frame, "connection");
+    assert_eq!(running[0]["status"], "inProgress");
+    assert!(running[0]["_nativeEndedWithoutReply"].is_null());
+}
+
+#[tokio::test]
+async fn shared_snapshot_repairs_false_stop_and_preserves_confirmed_empty_end() {
+    let (_directory, service, mut c) = fixture();
+    c.shared = true;
+    let mut frame = json!({"native_id":c.native_id,"job_id":&c.native_id[..8],
+    "native_status":{"tempo":"idle"},"clients":{"native-old":"web-old"},
+    "pending":[],"requests":{},"messages":[
+        {"type":"user","uuid":"native-old","timestampMs":1000,"message":{"content":"first"}},
+        {"type":"assistant","message":{"id":"reply","content":[{"type":"text","text":"done"}]}},
+        {"type":"system","subtype":"turn_duration","timestampMs":2000}
+    ]});
+    c.turns = project_shared_history(&frame, "connection").into();
+    c.turns[0]["_stopRequested"] = json!(true);
+    c.turns[0]["status"] = json!("interrupted");
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+        .apply_shared_snapshot(&c.id, "connection", &frame, json!({}), false)
+        .await
+        .unwrap();
+    let repaired = service.conversation(&c.id).await.unwrap();
+    assert_eq!(repaired.turns[0]["status"], "completed");
+    assert_ne!(repaired.turns[0]["_stopRequested"], true);
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type":"user","uuid":"native-next","timestampMs":3000,"message":{"content":"second"}}));
+    frame["clients"]["native-next"] = json!("web-next");
+    frame["native_status"] = json!({"tempo":"idle","state":"done","endedAtMs":3100});
+    service
+        .apply_shared_snapshot(&c.id, "connection", &frame, json!({}), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.conversation(&c.id).await.unwrap().turns[1]["_nativeEndedWithoutReply"],
+        true
+    );
+    frame["messages"].as_array_mut().unwrap().push(json!({
+        "type":"user","uuid":"native-latest","timestampMs":4000,"message":{"content":"third"}}));
+    frame["native_status"] = json!({"tempo":"active"});
+    service
+        .apply_shared_snapshot(&c.id, "connection", &frame, json!({}), false)
+        .await
+        .unwrap();
+    let current = service.conversation(&c.id).await.unwrap();
+    assert_eq!(current.turns[1]["_nativeEndedWithoutReply"], true);
+    assert_eq!(current.turns[1]["turnCompletedAtMs"], 3100);
+    assert_eq!(current.turns[2]["status"], "inProgress");
+}
+
+#[test]
+fn shared_idle_state_does_not_reuse_old_running_history() {
+    let (_directory, _service, mut c) = fixture();
+    c.shared = true;
+    for tempo in ["idle", "unknown"] {
+        c.native_status = json!({"tempo":tempo});
+        assert!(!c.running_for_send());
+        assert!(!c.active());
+    }
+    c.native_status = json!({"tempo":"blocked","needs":"permission"});
+    assert!(c.active(), "真实审批等待仍保留执行展示");
+}
+
+#[test]
+fn shared_error_is_not_overwritten_by_stale_activity_metadata() {
+    for tempo in ["active", "idle", "blocked"] {
+        let frame = json!({"clients":{},"native_status":{"tempo":tempo},"messages":[
+            {"type":"user","uuid":"native-error","message":{"content":"input"}},
+            {"type":"assistant","isApiErrorMessage":true,"message":{
+                "id":"failure","content":[{"type":"text","text":"request failed"}]}}
+        ]});
+        assert_eq!(
+            project_shared_history(&frame, "connection")[0]["status"],
+            "failed",
+            "{tempo}"
+        );
+    }
+}
+
+fn interruption_fixture() -> Value {
+    json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"real-user","timestampMs":10,"message":{"content":"原来的问题"}},
+        {"type":"assistant","uuid":"assistant-one","message":{"id":"response-one","model":"real-model",
+            "content":[{"type":"thinking","thinking":"保留思考"},
+                {"type":"tool_use","id":"tool-one","name":"Read","input":{"file_path":"README.md"}},
+                {"type":"text","text":"尚未完成的正文"}]}},
+        {"type":"user","uuid":"control","parentUuid":"assistant-one","interruptedMessageId":"response-one",
+            "timestampMs":20,"message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}},
+        {"type":"user","uuid":"result","message":{"content":[
+            {"type":"tool_result","tool_use_id":"tool-one","content":"原生工具记录"}]}},
+        {"type":"assistant","uuid":"placeholder","isApiErrorMessage":false,
+            "message":{"id":"synthetic","model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]}},
+        {"type":"user","uuid":"quoted-user","timestampMs":30,"message":{"content":"请解释 [Request interrupted by user]"}},
+        {"type":"assistant","message":{"id":"real-response","model":"real-model",
+            "content":[{"type":"text","text":"No response requested."}]}},
+        {"type":"system","subtype":"turn_duration","timestampMs":40}
+    ]})
+}
+
+#[test]
+fn shared_native_interruption_preserves_unmarked_literal_and_synthetic_errors() {
+    let frame = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"literal","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}},
+        {"type":"assistant","isApiErrorMessage":true,"message":{"id":"error","model":"<synthetic>",
+            "content":[{"type":"text","text":"No response requested."}]}},
+        {"type":"system","subtype":"turn_duration"}
+    ]});
+    let turns = project_shared_history(&frame, "connection");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(
+        turns[0]["items"][0]["content"][0]["text"],
+        "[Request interrupted by user]"
+    );
+    assert_eq!(turns[0]["status"], "failed");
+    assert_eq!(turns[0]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(turns[0]["error"]["source"], "claude");
+    assert_eq!(turns[0]["error"]["message"], "No response requested.");
+    assert!(turns[0]["nativeInterruption"].is_null());
+}
+
+#[test]
+fn sdk_interrupt_marker_ends_the_turn_instead_of_starting_a_new_one() {
+    // SDK 传输用 interrupt 中止回复后，CLI 写入的标记行经读取器核对原生元数据后带 nativeSdkInterruption。
+    let frame = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"prompt","timestampMs":10,"message":{"content":"SLOW"}},
+        {"type":"assistant","uuid":"partial","message":{"id":"response-one","model":"real-model",
+            "content":[{"type":"text","text":"slow-0"}]}},
+        {"type":"user","uuid":"marker","parentUuid":"partial","timestampMs":20,
+            "nativeSdkInterruption":{"responseId":"response-one","source":"sdk-interrupt"},
+            "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}},
+        {"type":"system","subtype":"turn_duration","timestampMs":30}
+    ]});
+    let turns = project_shared_history(&frame, "connection");
+    assert_eq!(turns.len(), 1, "中断标记不能变成新的一轮");
+    assert_eq!(turns[0]["status"], "interrupted");
+    assert_eq!(turns[0]["nativeInterruption"]["source"], "claude");
+    // 没有读取器证据的同样文字仍是普通用户消息。
+    let literal = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"prompt","message":{"content":"SLOW"}},
+        {"type":"user","uuid":"typed","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+    ]});
+    assert_eq!(project_shared_history(&literal, "connection").len(), 2);
+}
+
+#[test]
+fn shared_native_interruption_targets_response_without_stopping_a_new_question() {
+    let frame = json!({"native_status":{"tempo":"active"},"clients":{},"messages":[
+        {"type":"user","uuid":"first","message":{"content":"旧问题"}},
+        {"type":"assistant","message":{"id":"response-one","content":[{"type":"text","text":"旧回复"}]}},
+        {"type":"system","subtype":"turn_duration"},
+        {"type":"user","uuid":"current","message":{"content":"新问题"}},
+        {"type":"user","uuid":"late-control","interruptedMessageId":"response-one",
+            "message":{"content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}
+    ]});
+    let turns = project_shared_history(&frame, "connection");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["status"], "interrupted");
+    assert_eq!(turns[1]["status"], "inProgress");
+    assert!(turns[1]["nativeInterruption"].is_null());
+}
+
+#[test]
+fn shared_native_interruption_uses_verified_tool_ancestry_and_retires_the_old_bubble() {
+    let frame = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"question","message":{"content":"原问题"}},
+        {"type":"assistant","uuid":"tool-call","message":{"id":"tool-response","content":[
+            {"type":"tool_use","id":"denied-tool","name":"Bash","input":{}}]}},
+        {"type":"user","uuid":"denial","parentUuid":"tool-call","message":{"content":[
+            {"type":"tool_result","tool_use_id":"denied-tool","is_error":true,"content":"原生拒绝结果"}]}},
+        {"type":"user","uuid":"tool-control","parentUuid":"denial","timestampMs":20,
+            "nativeToolInterruption":{"responseId":"tool-response","toolUseId":"denied-tool","toolResultId":"denial"},
+            "message":{"content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}},
+        {"type":"system","subtype":"turn_duration","timestampMs":30}
+    ]});
+    let mut legacy = frame.clone();
+    legacy["messages"][3]
+        .as_object_mut()
+        .unwrap()
+        .remove("nativeToolInterruption");
+    let previous = project_shared_history(&legacy, "old");
+    assert_eq!(previous.len(), 2);
+    let current = project_shared_history(&frame, "new");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["status"], "interrupted");
+    assert_eq!(current[0]["nativeInterruption"]["id"], "tool-control");
+    assert_eq!(
+        current[0]["nativeInterruption"]["responseId"],
+        "tool-response"
+    );
+    assert_eq!(
+        current[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "userMessage")
+            .count(),
+        1
+    );
+    let baseline = repaired_history_baseline(&previous, &frame).unwrap();
+    assert!(!shared_history_has_new_content(&baseline, &current));
+}
+
+#[test]
+fn shared_native_interruption_repair_keeps_read_state_but_real_new_content_is_unread() {
+    let frame = interruption_fixture();
+    let mut legacy = frame.clone();
+    legacy["messages"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("interruptedMessageId");
+    legacy["messages"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("parentUuid");
+    let previous = project_shared_history(&legacy, "old");
+    assert_eq!(previous.len(), 3);
+    let current = project_shared_history(&frame, "new");
+    let baseline = repaired_history_baseline(&previous, &frame).unwrap();
+    assert!(!shared_history_has_new_content(&baseline, &current));
+    let mut updated = frame.clone();
+    updated["messages"].as_array_mut().unwrap().extend([
+        json!({"type":"user","uuid":"new-user","message":{"content":"真正新问题"}}),
+        json!({"type":"assistant","message":{"id":"new-response","content":[{"type":"text","text":"真正新回复"}]}}),
+    ]);
+    let baseline = repaired_history_baseline(&previous, &updated).unwrap();
+    assert!(shared_history_has_new_content(
+        &baseline,
+        &project_shared_history(&updated, "new")
+    ));
+}
+
+#[test]
+fn shared_native_history_keeps_cli_messages_and_separate_blocks_without_duplicates() {
+    let frame = json!({"native_status":{"tempo":"idle"},"clients":{"user-web":"web-client"},
+    "messages":[
+        {"type":"user","uuid":"user-web","message":{"content":"网页消息"}},
+        {"type":"assistant","apiBlockIndex":0,"message":{"id":"msg-web",
+            "content":[{"type":"thinking","thinking":"思考"}]}},
+        {"type":"assistant","apiBlockIndex":1,"message":{"id":"msg-web",
+            "content":[{"type":"text","text":"网页回复"}]}},
+        {"type":"system","subtype":"turn_duration","timestampMs":20},
+        {"type":"user","uuid":"user-cli","message":{"content":"CLI 消息"}},
+        {"type":"assistant","message":{"id":"msg-cli",
+            "content":[{"type":"tool_use","id":"tool-one","name":"Write","input":{"file_path":"a.txt"}}]}},
+        {"type":"user","uuid":"result","message":{"content":[
+            {"type":"tool_result","tool_use_id":"tool-one","content":"完成"}]}},
+        {"type":"assistant","message":{"id":"msg-cli-reply",
+            "content":[{"type":"text","text":"CLI 回复"}]}},
+        {"type":"system","subtype":"turn_duration","timestampMs":40}
+    ]});
+    let turns = project_shared_history(&frame, "connection");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["id"], "web-client");
+    assert_eq!(turns[0]["items"].as_array().unwrap().len(), 3);
+    assert_eq!(turns[0]["items"][1]["type"], "reasoning");
+    assert_eq!(turns[0]["items"][2]["text"], "网页回复");
+    assert_eq!(turns[1]["id"], "user-cli");
+    assert_eq!(turns[1]["items"][1]["status"], "completed");
+    assert_eq!(turns, project_shared_history(&frame, "connection"));
+}
+
+#[test]
+fn shared_task_notification_opens_an_auto_turn_instead_of_a_user_message() {
+    let frame = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"u1","nativeEditable":true,"timestampMs":10,"message":{"content":"跑测试"}},
+        {"type":"assistant","uuid":"a1","message":{"id":"m1","content":[
+            {"type":"tool_use","id":"b1","name":"Bash","input":{"command":"cargo test","run_in_background":true}},
+            {"type":"tool_use","id":"t1","name":"TaskCreate","input":{"subject":"等待测试"}}]}},
+        {"type":"user","uuid":"r1","nativeToolResult":{"toolUseId":"b1","backgroundTaskId":"bg1"},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"b1","content":"Command running in background with ID: bg1."}]}},
+        {"type":"user","uuid":"r2","nativeToolResult":{"toolUseId":"t1","createdTaskId":"1"},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Task #1 created"}]}},
+        {"type":"assistant","uuid":"a2","message":{"id":"m2","content":[{"type":"text","text":"已在后台运行"}]}},
+        {"type":"system","subtype":"turn_duration","timestampMs":20,"durationMs":10},
+        {"type":"user","uuid":"n1","timestampMs":30,"nativeTaskNotification":{"taskId":"bg1","toolUseId":"b1",
+            "status":"completed","summary":"Background command \"cargo test\" completed (exit code 0)"},
+            "message":{"content":"<task-notification><task-id>bg1</task-id></task-notification>"}},
+        {"type":"assistant","uuid":"a3","parentUuid":"n1","message":{"id":"m3","model":"fixture-model","content":[
+            {"type":"tool_use","id":"t2","name":"TaskUpdate","input":{"taskId":"1","status":"completed"}},
+            {"type":"text","text":"测试全部通过"}]}},
+        {"type":"system","subtype":"turn_duration","timestampMs":40,"durationMs":7}
+    ]});
+    let turns = project_shared_history(&frame, "connection");
+    assert_eq!(turns.len(), 2);
+    let first: Vec<_> = turns[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["type"].clone())
+        .collect();
+    assert_eq!(
+        first,
+        [
+            json!("userMessage"),
+            json!("commandExecution"),
+            json!("agentMessage")
+        ]
+    );
+    assert_eq!(turns[0]["items"][1]["backgroundStatus"], "completed");
+    assert_eq!(turns[0]["items"][1]["exitCode"], 0);
+    assert_eq!(
+        turns[0]["plan"],
+        json!([{"step":"等待测试","status":"pending"}])
+    );
+    // 自动续跑轮次：不是用户气泡、不可编辑，随后的回复与耗时归入新轮次，任务清单从上一轮延续。
+    assert_eq!(turns[1]["id"], "n1");
+    assert_eq!(turns[1]["_nativeEditable"], false);
+    assert_eq!(turns[1]["items"][0]["type"], "backgroundTaskContinuation");
+    assert_eq!(turns[1]["items"][1]["text"], "测试全部通过");
+    assert_eq!(turns[1]["durationMs"], 7);
+    assert_eq!(
+        turns[1]["plan"],
+        json!([{"step":"等待测试","status":"completed"}])
+    );
+    assert!(
+        !turns
+            .iter()
+            .flat_map(|turn| turn["items"].as_array().unwrap())
+            .any(|item| item["type"] == "userMessage"
+                && item["content"].to_string().contains("task-notification"))
+    );
+    assert_eq!(turns, project_shared_history(&frame, "connection"));
+}
+
+#[tokio::test]
+async fn background_task_notice_requires_success_and_related_native_output() {
+    let (_dir, _service, c) = fixture();
+    let receipt = json!({"uuid":"n","type":"user","nativeTaskNotification":{
+        "taskId":"bg","toolUseId":"tool","status":"completed","summary":"原生结果"}});
+    let reply = json!({"uuid":"answer","parentUuid":"n","type":"assistant","message":{
+        "id":"msg","model":"fixture-model","content":[{"type":"text","text":"原生回复"}]}});
+    let project = |notice: Value, after: Vec<Value>| {
+        let mut rows = vec![
+            json!({"uuid":"u","type":"user","message":{"content":"test"}}),
+            json!({"uuid":"a","type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"tool","name":"Bash","input":{"command":"test"}}]}}),
+            notice
+        ];
+        rows.extend(after);
+        project_shared_history(&json!({"messages":rows}), "test").iter()
+            .map(|t| c.displayed_turn(t)).collect::<Vec<_>>()
+    };
+    assert_eq!(project(receipt.clone(), vec![])[1]["items"], json!([]));
+    for status in ["completed","failed","stopped","killed","cancelled"] {
+        let mut notice = receipt.clone();
+        notice["nativeTaskNotification"]["status"] = json!(status);
+        let result = project(notice, vec![reply.clone()]);
+        let items = result[1]["items"].as_array().unwrap();
+        assert_eq!(items.last().unwrap()["text"], "原生回复");
+        assert_eq!(items.iter().filter(|i| i["type"] == "backgroundTaskContinuation").count(),
+                   usize::from(status == "completed"));
+        assert_eq!(result[0]["items"][1]["backgroundStatus"], status);
+        assert_eq!(result[0]["items"][1]["backgroundSummary"], "原生结果");
+    }
+    let mut unrelated = reply.clone();
+    unrelated["parentUuid"] = json!("u");
+    assert_eq!(project(receipt.clone(), vec![unrelated])[1]["items"].as_array().unwrap().len(), 1);
+    let mut synthetic = reply.clone();
+    synthetic["isApiErrorMessage"] = json!(true);
+    synthetic["message"]["model"] = json!("<synthetic>");
+    synthetic["message"]["content"][0]["text"] = json!("  API Error\r\n原因  ");
+    let error_turn = &project(receipt.clone(), vec![synthetic])[1];
+    assert_eq!(error_turn["status"], "failed");
+    assert!(error_turn["items"].as_array().unwrap().is_empty(), "API 错误行不再投影为普通 agentMessage");
+    assert_eq!(error_turn["error"]["source"], "claude");
+    assert_eq!(error_turn["error"]["message"], "  API Error\r\n原因  ");
+    let mut silent = receipt;
+    silent["nativeTaskNotification"]["statusOnly"] = json!(true);
+    assert_eq!(project(silent, vec![reply])[1]["items"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn api_error_projects_to_turn_error_and_api_retry_updates_in_place() {
+    // 1) 运行中的轮次收到 system/api_retry 应投影为原位 native-retry-{turnId} 重连条
+    let retrying_frame = json!({
+        "clients": {"u1": "c1"},
+        "native_status": {"tempo": "active"},
+        "messages": [
+            {"type": "user", "uuid": "u1", "message": {"content": "hello"}},
+            {"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 5, "error_status": 529, "error": "overloaded_error", "retry_delay_ms": 2000}
+        ]
+    });
+    let turns = project_shared_history(&retrying_frame, "conn");
+    assert_eq!(turns[0]["status"], "inProgress");
+    let retry_item = turns[0]["items"].as_array().unwrap().iter().find(|i| i["id"] == "native-retry-c1").unwrap();
+    assert_eq!(retry_item["type"], "error");
+    assert_eq!(retry_item["message"], "Reconnecting 2/5");
+    assert_eq!(retry_item["statusCode"], 529);
+
+    // 2) 收到 isApiErrorMessage 后写入 turn.error、置 failed，不投影为正常 agentMessage 且清除重连条
+    let failed_frame = json!({
+        "clients": {"u1": "c1"},
+        "native_status": {"tempo": "idle"},
+        "messages": [
+            {"type": "user", "uuid": "u1", "message": {"content": "hello"}},
+            {"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 5, "error_status": 529},
+            {"type": "assistant", "isApiErrorMessage": true, "error": "overloaded_error", "timestampMs": 999,
+             "message": {"id": "err1", "model": "<synthetic>", "content": [{"type": "text", "text": "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"}]}}
+        ]
+    });
+    let failed_turns = project_shared_history(&failed_frame, "conn");
+    assert_eq!(failed_turns[0]["status"], "failed");
+    assert_eq!(failed_turns[0]["_nativeDone"], true);
+    assert_eq!(failed_turns[0]["error"]["source"], "claude");
+    assert_eq!(failed_turns[0]["error"]["statusCode"], 529);
+    assert_eq!(failed_turns[0]["error"]["errorCode"], "overloaded_error");
+    assert!(
+        failed_turns[0]["items"].as_array().unwrap().iter().all(|i| i["type"] == "userMessage"),
+        "错误行不得冒充正常 agentMessage 或残留重连条"
+    );
+
+    // 3) sdk_turn_error 缺少 userUuids 时，绝不能把已正常完成的旧轮次误写成 failed
+    let completed_with_orphan_err = json!({
+        "clients": {"u1": "c1"},
+        "native_status": {"tempo": "idle"},
+        "sdk_turn_error": {"message": "API Error: 500 boom", "userUuids": [], "atMs": 2000},
+        "messages": [
+            {"type": "user", "uuid": "u1", "timestampMs": 1000, "message": {"content": "hello"}},
+            {"type": "assistant", "timestampMs": 1200, "message": {"id": "a1", "content": [{"type": "text", "text": "正常回答"}]}},
+            {"type": "system", "subtype": "turn_duration", "timestampMs": 1300, "durationMs": 300}
+        ]
+    });
+    let safe_turns = project_shared_history(&completed_with_orphan_err, "conn");
+    assert_eq!(safe_turns[0]["status"], "completed");
+    assert!(safe_turns[0]["error"].is_null(), "缺少归属的 sdk_turn_error 不得污染已完成旧轮次");
+
+    // 4) 流式已恢复（sdk_api_retry_cleared）时，不得把 JSONL 里的旧 api_retry 重新投影回前台
+    let recovered_frame = json!({
+        "clients": {"u1": "c1"},
+        "native_status": {"tempo": "active"},
+        "sdk_api_retry_cleared": true,
+        "messages": [
+            {"type": "user", "uuid": "u1", "message": {"content": "hello"}},
+            {"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 5, "error_status": 529}
+        ]
+    });
+    let recovered_turns = project_shared_history(&recovered_frame, "conn");
+    assert!(
+        recovered_turns[0]["items"].as_array().unwrap().iter().all(|i| i["id"] != "native-retry-c1"),
+        "流式恢复后不应再闪现旧重连条"
+    );
+
+    // 5) 升级后旧版 agentMessage 错误重投影为 turn.error 不应触发未读复活
+    let legacy_turns = vec![json!({
+        "id": "c1",
+        "_nativeUserId": "u1",
+        "status": "completed",
+        "items": [
+            {"id": "u1", "type": "userMessage", "content": [{"type": "text", "text": "hello"}]},
+            {"id": "err1", "type": "agentMessage", "text": "API Error: 529 Overloaded"}
+        ]
+    })];
+    let upgraded_turns = vec![json!({
+        "id": "c1",
+        "_nativeUserId": "u1",
+        "status": "failed",
+        "error": {"source": "claude", "message": "API Error: 529 Overloaded", "statusCode": 529},
+        "items": [
+            {"id": "u1", "type": "userMessage", "content": [{"type": "text", "text": "hello"}]}
+        ]
+    })];
+    assert!(
+        !shared_history_has_new_content(&legacy_turns, &upgraded_turns),
+        "旧版 API 错误历史升级重投影为 turn.error 不应复活未读蓝点"
+    );
+}
+
+#[test]
+fn shared_withdrawn_prompt_is_closed_instead_of_waiting_to_start() {
+    // 2.1.323 实测：出字前停止后原生状态为 idle（不是 done/ended），未确认撤回时网页会一直等待开始。
+    let frame = json!({"native_status":{"tempo":"idle","state":"idle","withdrawnPrompt":"u1"},
+        "clients":{"u1":"web-1"},"messages":[{"type":"user","uuid":"u1","timestampMs":10,
+            "nativeEditable":true,"message":{"content":"用三句话介绍一下杭州西湖。"}}]});
+    let turns = project_shared_history(&frame, "connection");
+    assert_eq!(
+        (
+            turns[0]["status"].clone(),
+            turns[0]["_nativeWithdrawn"].clone(),
+            turns[0]["_nativeEndedWithoutReply"].clone()
+        ),
+        (json!("completed"), json!(true), json!(true))
+    );
+    let mut waiting = frame.clone();
+    waiting["native_status"]["withdrawnPrompt"] = Value::Null;
+    let turns = project_shared_history(&waiting, "connection");
+    assert_eq!(turns[0]["status"], "pending");
+    assert!(turns[0]["_nativeWithdrawn"].is_null());
+}
+
+#[test]
+fn shared_local_commands_and_notices_render_as_events_in_the_current_turn() {
+    let frame = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"c1","nativeLocalCommand":{"name":"/resume","args":""},
+            "message":{"content":"<command-name>/resume</command-name>"}},
+        {"type":"user","uuid":"c2","nativeLocalOutput":{"commandId":"c1","stream":"stdout","text":"已在后台运行"},
+            "message":{"content":"<local-command-stdout>已在后台运行</local-command-stdout>"}},
+        {"type":"user","uuid":"u1","nativeEditable":true,"message":{"content":"你好"}},
+        {"type":"assistant","uuid":"a1","message":{"id":"m1","content":[{"type":"text","text":"你好！"}]}},
+        {"type":"system","subtype":"turn_duration","uuid":"d1","durationMs":5},
+        {"type":"system","subtype":"away_summary","uuid":"s1",
+            "nativeSystemNotice":{"kind":"awaySummary","text":"已问候"}}
+    ]});
+    let turns = project_shared_history(&frame, "connection");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(
+        turns[0]["items"],
+        json!([{"id":"c1","type":"claudeLocalCommand","source":"claude","name":"/resume","args":"",
+            "output":"已在后台运行","outputStream":"stdout","completedAtMs":null}])
+    );
+    let types: Vec<_> = turns[1]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["type"].clone())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            json!("userMessage"),
+            json!("agentMessage"),
+            json!("claudeNotice")
+        ]
+    );
+    assert_eq!(turns[1]["items"][2]["text"], "已问候");
+    assert_eq!(
+        (turns[1]["status"].clone(), turns[1]["durationMs"].clone()),
+        (json!("completed"), json!(5))
+    );
+}
+
+#[test]
+fn shared_sdk_local_commands_are_events_and_setting_records_stay_hidden() {
+    // 用户反馈：SDK 写入的 /model、/compact 记录直接显示成带标签的用户气泡。读取器按 SDK 来源标注后，
+    // 投影里只剩 /context 这类有输出的命令事件行（via=sdk），/model、/compact 及其输出不制造任何条目。
+    let frame = json!({"native_status":{"tempo":"idle"},"clients":{},"messages":[
+        {"type":"user","uuid":"u1","nativeEditable":true,"message":{"content":"你好"}},
+        {"type":"assistant","uuid":"a1","message":{"id":"m1","content":[{"type":"text","text":"你好！"}]}},
+        {"type":"system","subtype":"turn_duration","uuid":"d1","durationMs":5},
+        {"type":"user","uuid":"model","nativeSettingCommand":{"name":"model","value":"haiku"},
+            "message":{"content":"<command-name>/model</command-name>"}},
+        {"type":"user","uuid":"model-out","nativeSettingOutput":{"name":"model","value":"haiku","commandId":"model"},
+            "message":{"content":"<local-command-stdout>Set model to `haiku (claude-haiku-5-5)`</local-command-stdout>"}},
+        {"type":"user","uuid":"compact","nativeControlCommand":{"name":"compact","value":""},
+            "message":{"content":"<command-name>/compact</command-name>"}},
+        {"type":"user","uuid":"compact-out","nativeControlOutput":{"name":"compact","value":""},
+            "message":{"content":"<local-command-stdout>Compacted </local-command-stdout>"}},
+        {"type":"user","uuid":"ctx","nativeLocalCommand":{"name":"/context","args":"","via":"sdk"},
+            "message":{"content":"<command-name>/context</command-name>"}},
+        {"type":"system","subtype":"local_command","uuid":"ctx-out",
+            "nativeLocalOutput":{"commandId":"ctx","stream":"stdout","text":"## Context Usage"}}
+    ]});
+    let turns = project_shared_history(&frame, "connection");
+    let items: Vec<&Value> = turns
+        .iter()
+        .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
+        .collect();
+    let text = serde_json::to_string(&items).unwrap();
+    assert!(
+        !text.contains("command-name") && !text.contains("local-command-stdout"),
+        "命令标签不能出现在任何条目里：{text}"
+    );
+    let commands: Vec<_> = items
+        .iter()
+        .filter(|item| item["type"] == "claudeLocalCommand")
+        .collect();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["name"], "/context");
+    assert_eq!(commands[0]["via"], "sdk");
+    assert_eq!(commands[0]["output"], "## Context Usage");
+}
+
+#[test]
+fn shared_native_image_attachment_stays_in_its_user_message_on_reconnect() {
+    let filename = "/config/remote-attachments/web-client/0.png";
+    let frame = json!({"native_status":{"tempo":"idle"},"clients":{"native-user":"web-client"},
+    "messages":[
+        {"type":"user","uuid":"native-user","message":{"content":format!("图片问题\n@{filename}")}},
+        {"type":"attachment","uuid":"image","filename":filename,"remote_upload":true,
+            "message":{"content":[{"type":"image","url":"data:image/png;base64,AQID"}]}},
+        {"type":"assistant","message":{"id":"reply","content":[{"type":"text","text":"蓝色"}]}},
+        {"type":"system","subtype":"turn_duration"}
+    ]});
+    let turns = project_shared_history(&frame, "connection");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["id"], "web-client");
+    assert_eq!(
+        turns[0]["items"][0]["content"],
+        json!([
+            {"type":"text","text":"图片问题"},
+            {"type":"image","url":"data:image/png;base64,AQID"}
+        ])
+    );
+    assert_eq!(turns[0]["items"][1]["text"], "蓝色");
+    assert_eq!(turns, project_shared_history(&frame, "connection"));
+}
+
+#[test]
+fn history_edit_dispatch_unknown_keeps_native_failure_reason() {
+    let failure = dispatched_unknown(ApiError::new(503, "原生回退界面未能确认"));
+    assert!(failure.outcome_unknown);
+    assert_eq!(failure.code, 503);
+    assert_eq!(failure.message, "原生回退界面未能确认");
+}
+
+#[test]
+fn history_edit_metadata_supports_earlier_messages_and_requires_native_idle() {
+    let (_directory, _service, mut c) = fixture();
+    c.shared = true;
+    c.native_history_head = "done".into();
+    c.native_status = json!({"tempo":"idle","sessionStatus":"idle"});
+    c.turns = project_shared_history(
+        &json!({"clients":{},"native_status":{"tempo":"idle"},"messages":[
+            {"type":"user","uuid":"first","nativeEditable":true,"message":{"content":"第一条"}},
+            {"type":"assistant","message":{"content":[{"type":"text","text":"回复"}]}},
+            {"type":"user","uuid":"second","nativeEditable":true,"message":{"content":"第二条"}},
+            {"type":"system","subtype":"turn_duration"}
+        ]}),
+        "generation",
+    )
+    .into();
+    assert_eq!(c.view()["capabilities"]["messageEdit"], true);
+    assert_eq!(c.view()["messageEditReady"], true);
+    for turn in &c.turns {
+        let item = &c.displayed_turn(turn)["items"][0];
+        assert_eq!(item["messageMetadata"]["editable"], true);
+        assert_eq!(item["messageMetadata"]["turnId"], turn["id"]);
+    }
+    c.native_status = json!({"tempo":"active","sessionStatus":"busy"});
+    assert_eq!(c.view()["messageEditReady"], false);
+    c.native_status = json!({"tempo":"unknown"});
+    assert_eq!(c.view()["messageEditReady"], false);
+}
+
+#[tokio::test]
+async fn history_edit_retires_old_turns_and_preserves_consumed_metrics_after_restart() {
+    let (directory, service, mut c) = fixture();
+    c.shared = true;
+    c.turns.clear();
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let frame = |messages: Value, head: &str| {
+        json!({
+            "native_id":c.native_id,"job_id":"","history_head":head,
+            "native_status":{"tempo":"idle","sessionStatus":"idle"},"clients":{},"pending":[],
+            "requests":{},"messages":messages
+        })
+    };
+    let rows = json!([
+        {"type":"user","uuid":"first","nativeEditable":true,"message":{"content":"原问题"}},
+        {"type":"assistant","uuid":"old-answer","message":{"id":"old-request","model":"test-model",
+            "content":[{"type":"text","text":"原回复"}],"usage":{"input_tokens":100,"output_tokens":10}}},
+        {"type":"system","subtype":"turn_duration"}
+    ]);
+    service
+        .apply_shared_snapshot(
+            &c.id,
+            "generation",
+            &frame(rows, "old-head"),
+            json!({}),
+            true,
+        )
+        .await
+        .unwrap();
+    let mut replacement = frame(
+        json!([
+            {"type":"user","uuid":"replacement","nativeEditable":true,"message":{"content":"修改后的问题"}},
+            {"type":"assistant","uuid":"new-answer","message":{"id":"new-request","model":"test-model",
+                "content":[{"type":"text","text":"新回复"}],"usage":{"input_tokens":200,"output_tokens":20}}},
+            {"type":"system","subtype":"turn_duration"}
+        ]),
+        "new-head",
+    );
+    replacement["retired_usage"] = json!([
+        {"type":"assistant","uuid":"older-answer","message":{"id":"older-request","model":"test-model",
+            "usage":{"input_tokens":30,"output_tokens":3}}}
+    ]);
+    for _ in 0..2 {
+        service
+            .apply_shared_snapshot(&c.id, "generation", &replacement, json!({}), true)
+            .await
+            .unwrap();
+    }
+    let current = service.conversation(&c.id).await.unwrap();
+    assert_eq!(current.turns.len(), 1);
+    assert_eq!(current.turns[0]["id"], "replacement");
+    assert_eq!(current.metrics()["totalTokens"], 363);
+    assert_eq!(current.metrics()["turnTokens"], 220);
+    assert_eq!(current.metrics()["steps"], 1);
+    let restored = Claude::new(directory.path()).unwrap();
+    let restored = restored.conversation(&c.id).await.unwrap();
+    assert_eq!(restored.native_id, c.native_id);
+    assert_eq!(restored.metrics()["totalTokens"], 363);
+    assert_eq!(restored.native_history_head, "new-head");
+}
+
+#[tokio::test]
+async fn shared_queue_is_sendable_while_running_and_preserves_native_identity_on_restart() {
+    let (directory, service, mut c) = fixture();
+    c.shared = true;
+    c.native_status = json!({"tempo":"active"});
+    c.queued_messages = vec![json!({"id":"next","text":"继续工作"})];
+    let view = c.view();
+    assert_eq!(view["capabilities"]["queue"], true);
+    assert_eq!(view["capabilities"]["queueSendNow"], false);
+    assert_eq!(view["capabilities"]["remoteQueue"], true);
+    assert_eq!(view["queuedMessages"][0]["id"], "next");
+    assert!(
+        view.get("cliCommand").is_none() && view.get("nativeJobId").is_none(),
+        "没有可 attach 的后台任务，网页不再收到终端连接命令"
+    );
+    assert_eq!(view["nativeId"], c.native_id);
+    c.native_status = json!({"tempo":"blocked"});
+    c.turns[0]["status"] = json!("completed");
+    assert!(!c.active());
+    c.turns[0]["status"] = json!("inProgress");
+    assert!(c.active());
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let restored = Claude::new(directory.path()).unwrap();
+    let restored = restored.conversation(&c.id).await.unwrap();
+    assert_eq!(restored.native_id, c.native_id);
+    assert_eq!(restored.queued_messages, c.queued_messages);
+    assert_eq!(restored.turns[0]["status"], "inProgress");
+}
+
+// ---- 会话存档分文件持久化（见 claude_store.rs） ----
+
+fn turns_file(directory: &Path, c: &Conversation) -> PathBuf {
+    directory
+        .join("claude-session-turns")
+        .join(format!("{}.json", c.id))
+}
+
+fn shared_pair(c: &Conversation) -> (Conversation, Conversation) {
+    let mut a = c.clone();
+    a.shared = true;
+    a.turns = vec![json!({"id":"turn-a","status":"completed","items":[]})].into();
+    let mut b = a.clone();
+    b.id = format!("claude-{}", uuid::Uuid::new_v4());
+    b.native_id = uuid::Uuid::new_v4().to_string();
+    (a, b)
+}
+
+#[tokio::test]
+async fn durable_change_does_not_rewrite_other_conversations_turns() {
+    let (directory, service, c) = fixture();
+    let (a, b) = shared_pair(&c);
+    service
+        .change(|saved| {
+            saved.conversations.insert(a.id.clone(), a.clone());
+            saved.conversations.insert(b.id.clone(), b.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(turns_file(directory.path(), &a).exists());
+    assert!(turns_file(directory.path(), &b).exists());
+
+    // 删掉 B 的侧文件：之后若被重写就会重新出现，借此确认没有整份重写。
+    std::fs::remove_file(turns_file(directory.path(), &b)).unwrap();
+    service
+        .change(|saved| {
+            saved.conversations.get_mut(&a.id).unwrap().pinned = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        !turns_file(directory.path(), &b).exists(),
+        "只改 A 的元数据，不能重写 B 的正文"
+    );
+
+    service
+        .change(|saved| {
+            saved.conversations.get_mut(&a.id).unwrap().turns[0]["status"] = json!("failed");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let stored: Vec<Value> =
+        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap())
+            .unwrap();
+    assert_eq!(stored[0]["status"], "failed", "正文有变才重写该会话的正文");
+    assert!(!turns_file(directory.path(), &b).exists());
+}
+
+#[tokio::test]
+async fn failed_durable_write_rolls_back_memory_and_reports_the_error() {
+    let (directory, service, c) = fixture();
+    let (a, _) = shared_pair(&c);
+    service
+        .change(|saved| {
+            saved.conversations.insert(a.id.clone(), a.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // 让主存档写入必然失败（临时文件名每次唯一，不能再靠占住固定临时路径）。
+    let blocker = crate::storage::block_writes_for_tests(directory.path());
+    let failure = service
+        .change(|saved| {
+            let c = saved.conversations.get_mut(&a.id).unwrap();
+            c.pinned = true;
+            c.turns[0]["status"] = json!("failed");
+            saved
+                .conversations
+                .insert(format!("claude-{}", uuid::Uuid::new_v4()), a.clone());
+            Ok(())
+        })
+        .await;
+    assert!(failure.is_err(), "写盘失败必须让调用方看到错误");
+    let current = service.conversation(&a.id).await.unwrap();
+    assert!(!current.pinned, "写盘失败后内存回到修改前");
+    assert_eq!(current.turns[0]["status"], "completed");
+    assert_eq!(service.saved.lock().await.conversations.len(), 1);
+
+    drop(blocker);
+    service
+        .change(|saved| {
+            saved.conversations.get_mut(&a.id).unwrap().pinned = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.flush().await.unwrap();
+    let restored = Claude::new(directory.path()).unwrap();
+    let restored = restored.conversation(&a.id).await.unwrap();
+    assert!(restored.pinned);
+    assert_eq!(
+        restored.turns[0]["status"], "completed",
+        "失败的那次修改没有留在磁盘上"
+    );
+}
+
+#[tokio::test]
+async fn failed_change_closure_leaves_state_untouched() {
+    let (_directory, service, c) = fixture();
+    let (a, _) = shared_pair(&c);
+    service
+        .change(|saved| {
+            saved.conversations.insert(a.id.clone(), a.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let failure = service
+        .change(|saved| -> anyhow::Result<()> {
+            saved.conversations.get_mut(&a.id).unwrap().title = "半途修改".into();
+            anyhow::bail!("闭包失败")
+        })
+        .await;
+    assert!(failure.is_err());
+    assert_eq!(service.conversation(&a.id).await.unwrap().title, a.title);
+}
+
+#[tokio::test]
+async fn lazy_changes_wait_for_flush_and_flush_is_idempotent() {
+    let (directory, service, c) = fixture();
+    let (a, _) = shared_pair(&c);
+    service
+        .change(|saved| {
+            saved.conversations.insert(a.id.clone(), a.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+        .change_lazy(|saved| {
+            saved
+                .conversations
+                .get_mut(&a.id)
+                .unwrap()
+                .turns
+                .set(vec![json!({"id":"turn-a","status":"failed","items":[]})]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let on_disk = || -> Vec<Value> {
+        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        on_disk()[0]["status"],
+        "completed",
+        "延后落盘在合并间隔内不写盘"
+    );
+    service.flush().await.unwrap();
+    assert_eq!(on_disk()[0]["status"], "failed");
+    std::fs::remove_file(turns_file(directory.path(), &a)).unwrap();
+    service.flush().await.unwrap();
+    assert!(
+        !turns_file(directory.path(), &a).exists(),
+        "已经落盘的内容不能再重复写"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lazy_changes_are_written_by_the_background_flush() {
+    let (directory, service, c) = fixture();
+    let (a, _) = shared_pair(&c);
+    service
+        .change(|saved| {
+            saved.conversations.insert(a.id.clone(), a.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        service
+            .change_lazy(|saved| {
+                saved
+                    .conversations
+                    .get_mut(&a.id)
+                    .unwrap()
+                    .turns
+                    .set(vec![json!({"id":"turn-a","status":"failed","items":[]})]);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(LAZY_FLUSH_MIN + Duration::from_millis(100)).await;
+    let read = || -> Vec<Value> {
+        serde_json::from_slice(&std::fs::read(turns_file(directory.path(), &a)).unwrap())
+            .unwrap()
+    };
+    // 写入在阻塞线程里完成：让出调度直到后台落盘任务写出文件。
+    for _ in 0..500 {
+        if read()[0]["status"] == "failed" {
+            break;
+        }
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        read()[0]["status"],
+        "failed",
+        "合并落盘任务应在间隔后写出快照内容"
+    );
+}
+
+#[test]
+fn lazy_flush_interval_grows_with_the_cost_of_the_last_flush() {
+    assert_eq!(lazy_flush_delay(0), Duration::from_secs(2));
+    assert_eq!(lazy_flush_delay(100), Duration::from_secs(2));
+    assert_eq!(lazy_flush_delay(1_000), Duration::from_secs(8));
+    assert_eq!(
+        lazy_flush_delay(10_000),
+        Duration::from_secs(30),
+        "上限 30 秒"
+    );
+    assert_eq!(lazy_flush_delay(u64::MAX), Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn release_writes_pending_lazy_changes() {
+    let (directory, service, c) = fixture();
+    let (a, _) = shared_pair(&c);
+    service
+        .change(|saved| {
+            saved.conversations.insert(a.id.clone(), a.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+        .change_lazy(|saved| {
+            saved.conversations.get_mut(&a.id).unwrap().unread = true;
+            saved
+                .conversations
+                .get_mut(&a.id)
+                .unwrap()
+                .turns
+                .set(vec![json!({"id":"turn-a","status":"failed","items":[]})]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.release().await;
+    let restored = Claude::new(directory.path()).unwrap();
+    let restored = restored.conversation(&a.id).await.unwrap();
+    assert!(restored.unread);
+    assert_eq!(restored.turns[0]["status"], "failed");
+}
+
+#[tokio::test]
+async fn unchanged_discovery_does_not_rewrite_the_archive_but_new_sessions_persist_at_once() {
+    let (directory, service, _) = fixture();
+    let config = WslConfig::default();
+    let sidebar = json!({"recent":[],"pinnedThreads":[],"projects":[]});
+    let native = uuid::Uuid::new_v4().to_string();
+    let rows = vec![
+        json!({"nativeId":native,"cwd":"/mnt/e/shared","title":"原生历史",
+        "createdAt":1000,"updatedAt":2000,"model":"test-model","effort":"low",
+        "nativeStatus":{"tempo":"idle"}}),
+    ];
+    let before = crate::storage::test_changes(directory.path());
+
+    service
+        .register_native_sessions(&config, &rows, &sidebar)
+        .await
+        .unwrap();
+    let initial = crate::storage::test_changes(directory.path());
+    assert!(initial > before, "新会话立即持久保存");
+    service
+        .register_native_sessions(&config, &rows, &sidebar)
+        .await
+        .unwrap();
+    service.flush().await.unwrap();
+    assert_eq!(crate::storage::test_changes(directory.path()), initial, "没有变化不更新数据库记录");
+
+    let mut changed = rows.clone();
+    changed[0]["nativeStatus"] = json!({"tempo":"active"});
+    service
+        .register_native_sessions(&config, &changed, &sidebar)
+        .await
+        .unwrap();
+    assert_eq!(crate::storage::test_changes(directory.path()), initial, "状态更新先合并，不立即写");
+    service.flush().await.unwrap();
+    assert!(crate::storage::test_changes(directory.path()) > initial);
+}
+
+#[tokio::test]
+async fn mark_read_writes_the_archive_without_rewriting_unrelated_turns() {
+    let (directory, service, c) = fixture();
+    let (mut a, b) = shared_pair(&c);
+    a.unread = true;
+    service
+        .change(|saved| {
+            saved.conversations.insert(a.id.clone(), a.clone());
+            saved.conversations.insert(b.id.clone(), b.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    std::fs::remove_file(turns_file(directory.path(), &b)).unwrap();
+    let observed = service.conversation(&a.id).await.unwrap();
+    service
+        .clear_missing_history_unread(
+            &observed,
+            &error(
+                503,
+                "Claude 控制请求失败：指定 WSL 内没有该原生会话的有效历史",
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!service.conversation(&a.id).await.unwrap().unread);
+    assert!(
+        !turns_file(directory.path(), &b).exists(),
+        "已读确认只写主存档，不重写其他会话的正文"
+    );
+    let restored = Claude::new(directory.path()).unwrap();
+    assert!(
+        !restored.conversation(&a.id).await.unwrap().unread,
+        "已读确认写盘后重启仍保持已读"
+    );
+}
+
+/// 模拟长操作持有会话锁时，被测调用必须在期限内完成，不能排在它之后。
+async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("不能排在持有会话锁的长操作之后")
+}
+
+#[tokio::test]
+async fn metadata_actions_and_reads_do_not_wait_for_a_long_session_operation() {
+    let (_directory, service, c) = fixture();
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    let (mut a, _) = shared_pair(&c);
+    a.unread = true;
+    service
+        .change(|saved| {
+            saved.conversations.insert(a.id.clone(), a.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // 模拟一次持续数十秒的发送冷启动：会话锁一直被占着。
+    let lock = service.lock(&a.id).await;
+    let _long_running = lock.lock().await;
+    within(service.command("markRead", &json!({"threadId":a.id}), &auth))
+        .await
+        .unwrap();
+    within(service.command("pinThread", &json!({"threadId":a.id,"pinned":true}), &auth))
+        .await
+        .unwrap();
+    within(service.command("rename", &json!({"threadId":a.id,"title":"新标题"}), &auth))
+        .await
+        .unwrap();
+    // 已由本程序接入、不需要补读原生历史的会话，读取同样不取会话锁。
+    within(service.detail(&a.id)).await.unwrap();
+    within(service.history(&json!({"threadId":a.id})))
+        .await
+        .unwrap();
+    let current = service.conversation(&a.id).await.unwrap();
+    assert!(!current.unread && current.pinned);
+    assert_eq!(current.title, "新标题");
+    // 删除仍与其他会话操作串行：会话锁被占用时必须等待。
+    // 永久删除须带 `permanent: true`（97a61d02 起缺少时取锁前直接 409），否则测不到等锁。
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            service.command(
+                "deleteThread",
+                &json!({"threadId":a.id,"permanent":true}),
+                &auth
+            ),
+        )
+        .await
+        .is_err(),
+        "删除要等会话锁，避免与进行中的发送或停止交错"
+    );
+}
+
+#[tokio::test]
+async fn metadata_actions_keep_their_error_semantics_without_the_session_lock() {
+    let (_directory, service, c) = fixture();
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    let (a, _) = shared_pair(&c);
+    service
+        .change(|saved| {
+            saved.conversations.insert(a.id.clone(), a.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let missing = service
+        .command(
+            "pinThread",
+            &json!({"threadId":format!("claude-{}",uuid::Uuid::new_v4()),"pinned":true}),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing.downcast_ref::<ApiError>().unwrap().code, 404);
+    let wrong_backend = service
+        .command(
+            "markRead",
+            &json!({"threadId":a.id,"backend":"codex"}),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_backend.downcast_ref::<ApiError>().unwrap().code, 409);
+    let stale_name = service
+        .command(
+            "rename",
+            &json!({"threadId":a.id,"title":"自动命名","expectedName":"不是当前名称"}),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_name.downcast_ref::<ApiError>().unwrap().code, 409);
+    assert_eq!(service.conversation(&a.id).await.unwrap().title, a.title);
+    let empty = service
+        .command("rename", &json!({"threadId":a.id,"title":"  "}), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(empty.downcast_ref::<ApiError>().unwrap().code, 400);
+}
+
+#[test]
+fn stale_model_catalogs_are_served_while_refreshing_in_the_background() {
+    assert_eq!(
+        catalog_plan(None),
+        CatalogPlan::Probe,
+        "从未探测过才同步等待"
+    );
+    assert_eq!(
+        catalog_plan(Some(Duration::from_secs(1))),
+        CatalogPlan::Serve
+    );
+    assert_eq!(
+        catalog_plan(Some(MODEL_CATALOG_TTL - Duration::from_millis(1))),
+        CatalogPlan::Serve
+    );
+    assert_eq!(
+        catalog_plan(Some(MODEL_CATALOG_TTL)),
+        CatalogPlan::ServeAndRefresh,
+        "过期后继续使用旧目录，发送不为更新目录多等一次 CLI 启动"
+    );
+    assert_eq!(
+        catalog_plan(Some(Duration::from_secs(24 * 3600))),
+        CatalogPlan::ServeAndRefresh
+    );
+}
+
+#[tokio::test]
+async fn api_settings_save_invalidates_sdk_catalogs_and_stale_process_catalogs() {
+    // 用户要求保存 API 设置后模型列表及时更新：除实例目录缓存外，启动会话用的 SDK 目录缓存也必须一并失效，
+    // 保存前启动的 CLI 进程目录是旧的，不能再把它写成实例共享目录。
+    let (_directory, service, mut c) = fixture();
+    c.turns[0]["status"] = json!("completed");
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let key = c.config.instance_id();
+    let old = json!({"models":[{"value":"old-model","supportedEffortLevels":["high"]}]});
+    let new = json!({"models":[{"value":"new-model","supportedEffortLevels":["high"]}]});
+    let other = "claude:wsl:another-instance\n/mnt/e/a";
+    {
+        let mut sdk = service.sdk_catalogs.lock().await;
+        sdk.insert(format!("{key}\n/mnt/e/a"), (Instant::now(), old.clone()));
+        sdk.insert(format!("{key}\n/mnt/e/b"), (Instant::now(), old.clone()));
+        sdk.insert(other.into(), (Instant::now(), old.clone()));
+    }
+    service
+        .metadata
+        .lock()
+        .await
+        .insert(key.clone(), (Instant::now(), normalize_models(&old)));
+    let process_with = |service: &Arc<Claude>, initialization: Value, epoch: u64| {
+        let (writer_end, _host_end) = tokio::io::duplex(1 << 16);
+        let (writer, _) = spawn_writer(writer_end, WRITE_TIMEOUT);
+        let _ = service;
+        Arc::new(Process {
+            _child: Mutex::new(None),
+            writer,
+            channel: Arc::new(Channel {
+                live: AtomicBool::new(true),
+                generation: "fake".into(),
+                pending: Mutex::new(HashMap::new()),
+            }),
+            shared: true,
+            initialization,
+            stateless_reader: false,
+            catalog_epoch: epoch,
+        })
+    };
+    service
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), process_with(&service, old.clone(), 0));
+
+    service.invalidate_models_cache(&key).await;
+    assert!(!service.metadata.lock().await.contains_key(&key));
+    {
+        let sdk = service.sdk_catalogs.lock().await;
+        assert_eq!(sdk.len(), 1, "该实例所有项目目录的 SDK 目录都要丢弃");
+        assert!(sdk.contains_key(other), "其他实例的目录缓存不受影响");
+    }
+    // 保存之前启动的进程：本会话仍按它启动时的目录展示，但不写入实例共享目录。
+    let stale = service.session_models(&c.id, true, false).await.unwrap();
+    assert_eq!(stale["data"][0]["model"], "old-model");
+    assert!(
+        !service.metadata.lock().await.contains_key(&key),
+        "旧进程的目录不能重新写成实例共享目录"
+    );
+    // 保存之后启动的进程才代表新配置，可以写入共享目录供新建会话和设置页复用。
+    let epoch = service.catalog_epoch.load(Ordering::Acquire);
+    service
+        .processes
+        .lock()
+        .await
+        .insert(c.id.clone(), process_with(&service, new.clone(), epoch));
+    let fresh = service.session_models(&c.id, true, false).await.unwrap();
+    assert_eq!(fresh["data"][0]["model"], "new-model");
+    assert_eq!(
+        service.metadata.lock().await.get(&key).unwrap().1["data"][0]["model"],
+        "new-model"
+    );
+}
+
+/// 一个假的已连接进程：收到控制请求就按 `reply` 应答，并记下收到的请求。
+async fn fake_process(
+    service: &Arc<Claude>,
+    id: &str,
+    reply: Value,
+) -> Arc<std::sync::Mutex<Vec<Value>>> {
+    let (writer_end, host_end) = tokio::io::duplex(1 << 16);
+    let (writer, _) = spawn_writer(writer_end, WRITE_TIMEOUT);
+    let channel = Arc::new(Channel {
+        live: AtomicBool::new(true),
+        generation: "fake".into(),
+        pending: Mutex::new(HashMap::new()),
+    });
+    let process = Arc::new(Process {
+        _child: Mutex::new(None),
+        writer,
+        channel: channel.clone(),
+        shared: true,
+        initialization: json!({}),
+        stateless_reader: false,
+        catalog_epoch: 0,
+    });
+    service.processes.lock().await.insert(id.into(), process);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(host_end).lines();
+        while let Ok(Some(text)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            log.lock().unwrap().push(frame["request"].clone());
+            if let Some(sender) = channel
+                .pending
+                .lock()
+                .await
+                .remove(frame["request_id"].as_str().unwrap())
+            {
+                let _ = sender.send(Ok(reply.clone()));
+            }
+        }
+    });
+    seen
+}
+
+#[tokio::test]
+async fn warming_asks_the_connected_process_to_start_its_cli_only_for_idle_resumed_sessions() {
+    let (_directory, service, c) = fixture();
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    let (mut idle, _) = shared_pair(&c);
+    idle.native_status = json!({"tempo":"idle"});
+    let mut busy = idle.clone();
+    busy.id = format!("claude-{}", uuid::Uuid::new_v4());
+    busy.native_id = uuid::Uuid::new_v4().to_string();
+    busy.native_status = json!({"tempo":"active"});
+    let mut unresumed = idle.clone();
+    unresumed.id = format!("claude-{}", uuid::Uuid::new_v4());
+    unresumed.native_id = uuid::Uuid::new_v4().to_string();
+    unresumed.resumed = false;
+    let mut legacy = idle.clone();
+    legacy.id = format!("claude-{}", uuid::Uuid::new_v4());
+    legacy.native_id = uuid::Uuid::new_v4().to_string();
+    legacy.shared = false;
+    service
+        .change(|saved| {
+            for conversation in [&idle, &busy, &unresumed, &legacy] {
+                saved
+                    .conversations
+                    .insert(conversation.id.clone(), conversation.clone());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let seen = fake_process(&service, &idle.id, json!({"warm":true})).await;
+    let reply = service
+        .command("warmSession", &json!({"threadId":idle.id}), &auth)
+        .await
+        .unwrap();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["warm"], true);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![json!({"subtype":"shared_warm"})]
+    );
+
+    // 执行中、没有原生会话、旧版非共享会话：静默跳过，不向任何进程发请求，也不尝试启动。
+    for skipped in [&busy, &unresumed, &legacy] {
+        let others = fake_process(&service, &skipped.id, json!({"warm":true})).await;
+        let reply = service
+            .command("warmSession", &json!({"threadId":skipped.id}), &auth)
+            .await
+            .unwrap();
+        assert_eq!(reply["warm"], false);
+        assert_eq!(reply["reason"], "not-idle");
+        assert!(others.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn warming_does_not_take_over_a_session_held_by_another_application() {
+    let (_directory, service, c) = fixture();
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    let (mut idle, _) = shared_pair(&c);
+    idle.native_status = json!({"tempo":"idle"});
+    service
+        .change(|saved| {
+            saved.conversations.insert(idle.id.clone(), idle.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // 假读取器报告别的应用持有这个原生会话：预热静默跳过，也不向本程序的进程发请求。
+    let _reader = discovery_fixture(&service, json!([]), json!({})).await;
+    *service.test_holders.lock().unwrap() = vec![json!({"pid":4242,"mine":false})];
+    let seen = fake_process(&service, &idle.id, json!({"warm":true})).await;
+    let reply = service
+        .command("warmSession", &json!({"threadId":idle.id}), &auth)
+        .await
+        .unwrap();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["warm"], false);
+    assert_eq!(reply["reason"], "held-elsewhere");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn history_turn_items_scope_returns_single_turn_and_validates_cursor() {
+    let (_directory, service, mut c) = fixture();
+    c.discovered = false;
+    c.turns = vec![
+        json!({
+            "id": "claude-turn-1",
+            "status": "completed",
+            "items": [{
+                "id": "u1",
+                "type": "userMessage",
+                "content": [
+                    {"type": "text", "text": "截图问题"},
+                    {"type": "image", "url": "data:image/png;base64,iVBORw0KGgo="}
+                ]
+            }]
+        }),
+    ]
+    .into();
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let res = service
+        .history(&json!({"threadId": c.id, "turnId": "claude-turn-1", "itemCursor": null}))
+        .await
+        .unwrap();
+    assert_eq!(res["scope"], "items");
+    assert_eq!(res["threadId"], c.id);
+    assert_eq!(res["turnId"], "claude-turn-1");
+    assert_eq!(res["itemsComplete"], true);
+    assert!(res["itemsNextCursor"].is_null());
+    assert_eq!(res["data"].as_array().unwrap().len(), 1);
+    assert_eq!(res["data"][0]["id"], "u1");
+    assert!(
+        service
+            .history(&json!({"threadId": c.id, "turnId": "missing"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .history(&json!({"threadId": c.id, "turnId": "claude-turn-1", "itemCursor": "bad"}))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn claude_sidebar_projects_persistent_error_rate_limit_and_waiting_flags() {
+    let (_directory, service, mut c) = fixture();
+    c.unread = false;
+    c.turns = vec![json!({
+        "id": "claude-turn-err",
+        "status": "failed",
+        "turnCompletedAtMs": 1_700_000_005_000u64,
+        "error": { "source": "claude", "statusCode": 429, "message": "rate_limit_error" }
+    })]
+    .into();
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let mut sidebar = json!({"recent": [], "pinnedThreads": [], "projects": []});
+    service.merge_sidebar(&mut sidebar).await;
+    let row = &sidebar["recent"][0];
+    assert_eq!(row["lastTurnOutcome"]["status"], "failed");
+    assert_eq!(row["lastTurnOutcome"]["kind"], "rateLimit");
+    assert_eq!(row["priority"]["attentionState"], "error");
+    assert_eq!(row["priority"]["error"], true);
+
+    // 挂起问答请求时，侧栏优先级切换为 waiting 且 activeFlags 精确为 waitingOnUserInput。
+    service.requests.lock().await.insert(
+        c.id.clone(),
+        BTreeMap::from([(
+            "req-1".into(),
+            json!({ "id": "req-1", "method": "item/tool/requestUserInput" }),
+        )]),
+    );
+    let mut waiting_sidebar = json!({"recent": [], "pinnedThreads": [], "projects": []});
+    service.merge_sidebar(&mut waiting_sidebar).await;
+    let waiting_row = &waiting_sidebar["recent"][0];
+    assert_eq!(waiting_row["status"]["type"], "waiting");
+    assert_eq!(waiting_row["status"]["activeFlags"], json!(["waitingOnUserInput"]));
+    assert_eq!(waiting_row["priority"]["attentionState"], "waiting");
+    service.requests.lock().await.remove(&c.id);
+
+    // 新一轮运行中时立即清除旧异常标志。
+    service
+        .change(|saved| {
+            let conv = saved.conversations.get_mut(&c.id).unwrap();
+            conv.turns.push(json!({ "id": "claude-turn-live", "status": "inProgress" }));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut live_sidebar = json!({"recent": [], "pinnedThreads": [], "projects": []});
+    service.merge_sidebar(&mut live_sidebar).await;
+    let live_row = &live_sidebar["recent"][0];
+    assert!(live_row["lastTurnOutcome"].is_null());
+    assert_eq!(live_row["priority"]["attentionState"], "active");
+    assert_eq!(live_row["priority"]["error"], false);
+
+    // 未知 native_status.needs 保留空 activeFlags，不猜成审批；明确 permission prompt 才标 waitingOnApproval。
+    let mut unknown_waiting = c.clone();
+    unknown_waiting.shared = true;
+    unknown_waiting.native_status = json!({ "sessionStatus": "waiting", "needs": "mystery" });
+    assert_eq!(unknown_waiting.view()["status"]["activeFlags"], json!([]));
+    unknown_waiting.native_status = json!({ "sessionStatus": "waiting", "needs": "permission prompt" });
+    assert_eq!(
+        unknown_waiting.view()["status"]["activeFlags"],
+        json!(["waitingOnApproval"])
+    );
+}
+
+#[tokio::test]
+async fn mark_read_short_circuits_when_already_read_without_disk_write() {
+    let (directory, service, mut c) = fixture();
+    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    c.unread = false;
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let before_changes = crate::storage::test_changes(directory.path());
+    let mut events = auth.controller.events.subscribe();
+
+    let resp = service
+        .command("markRead", &json!({ "threadId": c.id }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(resp["ok"], true);
+    assert_eq!(
+        crate::storage::test_changes(directory.path()),
+        before_changes,
+        "已读会话重复 markRead 不得触发 SQLite 写盘"
+    );
+    assert!(
+        matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)),
+        "已读会话重复 markRead 不得广播 remote/sidebarChanged"
+    );
+
+    // 未读会话仍须正常清除未读并持久化。
+    service
+        .change(|saved| {
+            saved.conversations.get_mut(&c.id).unwrap().unread = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let after_unread = crate::storage::test_changes(directory.path());
+    let resp_unread = service
+        .command("markRead", &json!({ "threadId": c.id }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(resp_unread["ok"], true);
+    assert!(!service.conversation(&c.id).await.unwrap().unread);
+    assert!(
+        crate::storage::test_changes(directory.path()) > after_unread,
+        "未读会话 markRead 必须落盘清除未读"
+    );
+}
+
+#[test]
+fn merge_spent_request_merges_billing_parts_and_clears_mismatched_snapshots() {
+    let prices = json!({
+        "claude-sonnet-5-5": {
+            "input_cost_per_token": 3e-6,
+            "output_cost_per_token": 1.5e-5,
+            "cache_read_input_token_cost": 3e-7,
+            "cache_creation_input_token_cost": 3.75e-6
+        }
+    });
+    let early_parts = crate::session_metrics_cost::claude_parts(&json!({
+        "model": "claude-sonnet-5-5",
+        "usage": {"input_tokens": 100, "output_tokens": 0, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 0}
+    }));
+    let final_parts = crate::session_metrics_cost::claude_parts(&json!({
+        "model": "claude-sonnet-5-5",
+        "usage": {"input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 0}
+    }));
+    let mut spent = BTreeMap::new();
+    merge_spent_request(
+        &mut spent,
+        "req-1",
+        &json!({"inputTokens": 150, "outputTokens": 0, "steps": 1, "cachedInputTokens": 50, "billingParts": early_parts}),
+    );
+    merge_spent_request(
+        &mut spent,
+        "req-1",
+        &json!({"inputTokens": 150, "outputTokens": 40, "steps": 1, "cachedInputTokens": 50, "billingParts": final_parts}),
+    );
+    assert_eq!(spent["req-1"]["outputTokens"], 40);
+    assert_eq!(
+        crate::session_metrics_cost::parts_total(&spent["req-1"]["billingParts"]),
+        Some(190),
+        "合并退役请求时必须同步合并 billingParts 并匹配最新总 Token"
+    );
+
+    // 与后续活跃轮次合算整会话累计费用时，退役请求须完整计入不退化为 null。
+    let retired_turn = json!({
+        "id": "retired",
+        "_metricsRetired": true,
+        "_metricsRequests": { "req-1": spent["req-1"].clone() }
+    });
+    let mut live_turn = json!({"id": "live", "items": [{"type": "userMessage", "content": [{"type": "text", "text": "next"}]}]});
+    crate::session_metrics::observe_claude(
+        &mut live_turn,
+        &json!({
+            "type": "assistant", "uuid": "u-live", "timestampMs": 2000,
+            "message": {
+                "id": "req-2", "model": "claude-sonnet-5-5",
+                "usage": {"input_tokens": 200, "output_tokens": 20, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+            }
+        }),
+    );
+    let billed = crate::session_metrics_cost::with_prices(
+        crate::session_metrics::claude(&[retired_turn, live_turn]),
+        &prices,
+    );
+    let c1 = 100.0 * 3e-6 + 40.0 * 1.5e-5 + 50.0 * 3e-7;
+    let c2 = 200.0 * 3e-6 + 20.0 * 1.5e-5;
+    assert!((billed["billing"]["totalCostUsd"].as_f64().unwrap() - c2).abs() < 1e-10);
+    assert!((billed["billing"]["sessionTotalCostUsd"].as_f64().unwrap() - (c1 + c2)).abs() < 1e-10);
+
+    // 传入更高 outputTokens 却无匹配 billingParts 时，不得保留过期旧数组。
+    merge_spent_request(
+        &mut spent,
+        "req-1",
+        &json!({"inputTokens": 150, "outputTokens": 99, "steps": 1}),
+    );
+    assert_eq!(spent["req-1"]["outputTokens"], 99);
+    assert!(spent["req-1"]["billingParts"].is_null());
+}
+
+#[tokio::test]
+async fn add_known_instances_hides_renamed_or_removed_wsl_distributions() {
+    let (_directory, service, _) = fixture();
+    let old_wsl = WslConfig {
+        distribution: "claude-us".into(),
+        user: "junes".into(),
+        executable: "/home/junes/.local/bin/claude".into(),
+    };
+    let active_wsl = WslConfig {
+        distribution: "wsl-cc-us".into(),
+        user: "junes".into(),
+        executable: "/home/junes/.local/bin/claude".into(),
+    };
+    let local_cfg = WslConfig {
+        distribution: String::new(),
+        user: String::new(),
+        executable: "C:\\Users\\junes\\.local\\bin\\claude.exe".into(),
+    };
+    let empty = json!({"recent":[],"pinnedThreads":[],"projects":[]});
+    for (idx, cfg) in [&old_wsl, &active_wsl, &local_cfg].into_iter().enumerate() {
+        let rows = vec![json!({
+            "nativeId": format!("00000000-0000-4000-8000-00000000000{idx}"),
+            "cwd": if cfg.is_local() { "C:\\work" } else { "/home/junes/work" },
+            "title": format!("hist-{idx}"),
+            "createdAt": 1000,
+            "updatedAt": 2000
+        })];
+        service
+            .register_native_sessions(cfg, &rows, &empty)
+            .await
+            .unwrap();
+    }
+    let environments = vec![
+        crate::preferences::Environment {
+            id: "local".into(),
+            label: "本机".into(),
+            distribution: String::new(),
+            user: String::new(),
+            home: "C:\\Users\\junes".into(),
+            claude_executable: String::new(),
+            executables: BTreeMap::new(),
+            configured: false,
+            error: None,
+            codex_home: String::new(),
+            claude_home: String::new(),
+        },
+        crate::preferences::Environment {
+            id: "wsl:wsl-cc-us".into(),
+            label: "WSL · wsl-cc-us".into(),
+            distribution: "wsl-cc-us".into(),
+            user: "junes".into(),
+            home: "/home/junes".into(),
+            claude_executable: String::new(),
+            executables: BTreeMap::new(),
+            configured: false,
+            error: None,
+            codex_home: String::new(),
+            claude_home: String::new(),
+        },
+    ];
+    let mut instances = crate::instances::catalog(&environments);
+    service
+        .add_known_instances(&environments, &mut instances)
+        .await;
+
+    assert!(
+        !instances
+            .iter()
+            .any(|item| item.distribution.eq_ignore_ascii_case("claude-us")),
+        "已改名或移除的旧 WSL 发行版不得再出现在会话实例列表中"
+    );
+    assert!(
+        instances
+            .iter()
+            .any(|item| item.distribution.eq_ignore_ascii_case("wsl-cc-us")),
+        "当前仍存在于系统中的 WSL 发行版可保留历史回填"
+    );
+    let local_claude = instances
+        .iter()
+        .find(|item| item.id == "claude:local")
+        .expect("本机默认 Claude 槽位应保留");
+    assert_eq!(local_claude.status, "已有会话，环境暂未检测到");
+}

@@ -133,6 +133,7 @@ pub(super) async fn connect(state: WebState) -> Result<Response, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_api::{action, receipt};
 
     #[derive(Default)]
     struct DesktopActionsBackend {
