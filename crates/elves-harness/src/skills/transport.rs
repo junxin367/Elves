@@ -12,23 +12,57 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 
-use super::frontmatter::parse_skill_frontmatter;
 use super::link::{
     ensure_instance_link, is_link_or_reparse, link_points_to, normalized_path_key,
     read_link_target, remove_instance_entry, windows_path_to_wsl,
 };
 use super::model::{
-    NativeSkillEntry, NativeSkillsSnapshot, SkillBundle, SkillError, SkillTarget,
-    compute_bundle_hash, compute_dir_revision, sha256_hex, validate_bundle, validate_skill_id,
+    NativeSkillEntry, NativeSkillsSnapshot, SkillBundle, SkillError, SkillRegistryDocument,
+    SkillTarget, compute_dir_revision, sha256_hex, validate_bundle, validate_skill_id,
 };
-use super::registry::read_dir_bundle_allow_root_link;
+use super::registry::{read_dir_bundle_allow_root_link, summarize_dir_allow_root_link};
 use crate::{HarnessAuthorization, permissions, preferences};
+
+/// 本次读取已扫出的宿主机 `~/.agents/skills` 权威目录摘要，供本机与 WSL 实例扫描直接复用，
+/// 消除对同一份源目录的重复读盘、重复 SHA-256 及跨 WSL2 9P (`/mnt/c`) 递归扫描。
+#[derive(Debug, Clone)]
+pub(crate) struct CanonicalScanHint {
+    pub canonical_root: PathBuf,
+    pub doc: SkillRegistryDocument,
+    pub resolved_paths: BTreeMap<String, PathBuf>,
+}
+
+impl CanonicalScanHint {
+    pub(crate) fn build_wsl_meta_by_path(&self) -> serde_json::Map<String, Value> {
+        let mut out = serde_json::Map::new();
+        for (id, entry) in &self.doc.skills {
+            let meta = json!({
+                "contentHash": entry.content_hash,
+                "name": entry.name,
+                "description": entry.description,
+                "fileCount": entry.file_count,
+                "totalBytes": entry.total_bytes,
+            });
+            let canonical_path = self.canonical_root.join(id);
+            if let Some(wsl_path) = windows_path_to_wsl(&canonical_path) {
+                out.insert(wsl_path, meta.clone());
+            }
+            if let Some(resolved) = self.resolved_paths.get(id)
+                && let Some(wsl_resolved) = windows_path_to_wsl(resolved)
+            {
+                out.entry(wsl_resolved).or_insert(meta);
+            }
+        }
+        out
+    }
+}
 
 const WSL_READ_TIMEOUT: Duration = Duration::from_secs(12);
 const WSL_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -232,30 +266,115 @@ fn use_wsl_subprocess(target: &SkillTarget) -> bool {
     target.is_wsl && cfg!(windows)
 }
 
-/// 并发扫描全部已接入实例的用户级 Skills 目录快照；单个实例离线或异常不阻断其余列。
-pub(crate) async fn read_all_snapshots(targets: &[SkillTarget]) -> Vec<NativeSkillsSnapshot> {
-    join_all(targets.iter().map(read_instance_snapshot)).await
+/// 并发扫描全部已接入实例的用户级 Skills 目录快照；同一 WSL `(distribution, user)` 合并为单次进程批量扫描，
+/// 单个实例离线或异常不阻断其余列。
+pub(crate) async fn read_all_snapshots_with_hint(
+    targets: &[SkillTarget],
+    hint: Option<Arc<CanonicalScanHint>>,
+) -> Vec<NativeSkillsSnapshot> {
+    let mut local_jobs: Vec<(usize, SkillTarget)> = Vec::new();
+    let mut wsl_groups: BTreeMap<(String, String), Vec<(usize, SkillTarget)>> = BTreeMap::new();
+
+    for (idx, target) in targets.iter().enumerate() {
+        if use_wsl_subprocess(target) {
+            wsl_groups
+                .entry((target.distribution.clone(), target.user.clone()))
+                .or_default()
+                .push((idx, target.clone()));
+        } else {
+            local_jobs.push((idx, target.clone()));
+        }
+    }
+
+    let mut wsl_meta = hint
+        .as_ref()
+        .map(|h| h.build_wsl_meta_by_path())
+        .unwrap_or_default();
+
+    // 先并发扫完极快的本机实例（通常 <10ms），将其目录路径（如 ~/.codex/skills/<id>）的摘要一并写入
+    // WSL 规范路径映射表：WSL2 9P 会把 Windows NTFS Junction 视为普通目录导致 realpath 无法穿透到 ~/.agents/skills，
+    // 补充本机路径映射后可彻底消除此类跨盘符 9P 递归读盘。
+    let local_results = join_all(local_jobs.into_iter().map(|(idx, target)| {
+        let hint_clone = hint.clone();
+        async move {
+            let target_for_scan = target.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                scan_local_instance_with_hint(&target_for_scan, hint_clone.as_deref())
+            })
+            .await
+            .unwrap_or_else(|_| Err(SkillError::new(503, "读取本机 Skills 目录失败")));
+            (idx, snapshot_from_result(target, result))
+        }
+    }))
+    .await;
+
+    if !wsl_groups.is_empty() {
+        for (_, snap) in &local_results {
+            if !snap.available {
+                continue;
+            }
+            for (sid, entry) in &snap.entries {
+                let local_dir = snap.target.local_skills_dir.join(sid);
+                if let Some(wsl_path) = windows_path_to_wsl(&local_dir) {
+                    wsl_meta.entry(wsl_path).or_insert_with(|| {
+                        json!({
+                            "contentHash": entry.content_hash,
+                            "name": entry.name,
+                            "description": entry.description,
+                            "fileCount": entry.file_count,
+                            "totalBytes": entry.total_bytes,
+                        })
+                    });
+                }
+            }
+        }
+    }
+
+    let wsl_meta_shared = (!wsl_meta.is_empty()).then(|| Arc::new(wsl_meta));
+    let wsl_batch_results = join_all(wsl_groups.into_values().map(|group| {
+        let meta_clone = wsl_meta_shared.clone();
+        async move { read_wsl_batch(group, meta_clone.as_deref()).await }
+    }))
+    .await;
+
+    let mut ordered: Vec<Option<NativeSkillsSnapshot>> = vec![None; targets.len()];
+    for (idx, snap) in local_results {
+        ordered[idx] = Some(snap);
+    }
+    for batch in wsl_batch_results {
+        for (idx, snap) in batch {
+            ordered[idx] = Some(snap);
+        }
+    }
+    ordered
+        .into_iter()
+        .enumerate()
+        .map(|(idx, opt)| {
+            opt.unwrap_or_else(|| NativeSkillsSnapshot {
+                target: targets[idx].clone(),
+                available: false,
+                error: Some("无法读取实例 Skills 目录".into()),
+                revision: String::new(),
+                entries: BTreeMap::new(),
+            })
+        })
+        .collect()
 }
 
-pub(crate) async fn read_instance_snapshot(target: &SkillTarget) -> NativeSkillsSnapshot {
-    let result = if use_wsl_subprocess(target) {
-        read_wsl_instance(target).await
-    } else {
-        let target_clone = target.clone();
-        tokio::task::spawn_blocking(move || scan_local_instance(&target_clone))
-            .await
-            .unwrap_or_else(|_| Err(SkillError::new(503, "读取本机 Skills 目录失败")))
-    };
+fn snapshot_from_result(
+    target: SkillTarget,
+    result: Result<(String, BTreeMap<String, NativeSkillEntry>), SkillError>,
+) -> NativeSkillsSnapshot {
     match result {
         Ok((revision, entries)) => NativeSkillsSnapshot {
-            target: target.clone(),
+            target,
             available: true,
             error: None,
             revision,
             entries,
         },
         Err(error) => NativeSkillsSnapshot {
-            target: target.clone(),
+            target,
             available: false,
             error: Some(error.message),
             revision: String::new(),
@@ -533,6 +652,13 @@ pub(crate) fn clear_claude_disabled_override_json(
 pub(crate) fn scan_local_instance(
     target: &SkillTarget,
 ) -> Result<(String, BTreeMap<String, NativeSkillEntry>), SkillError> {
+    scan_local_instance_with_hint(target, None)
+}
+
+pub(crate) fn scan_local_instance_with_hint(
+    target: &SkillTarget,
+    hint: Option<&CanonicalScanHint>,
+) -> Result<(String, BTreeMap<String, NativeSkillEntry>), SkillError> {
     let (codex_disabled, claude_overrides, cfg_tag) =
         match (target.backend.as_str(), &target.config_file_path) {
             ("codex", Some(cfg)) => {
@@ -593,19 +719,34 @@ pub(crate) fn scan_local_instance(
                 .as_ref()
                 .is_some_and(|root| link_points_to(&dir_path, &root.join(&sid)));
 
-        let Ok(bundle) = read_dir_bundle_allow_root_link(&dir_path) else {
-            continue;
-        };
-        let Ok(md_text) = bundle.skill_md_text() else {
-            continue;
-        };
-        let (parsed_name, desc) = parse_skill_frontmatter(&md_text);
-        let display_name = if parsed_name.is_empty() {
-            sid.clone()
+        let (display_name, desc, content_hash, file_count, total_bytes) = if points_to_canonical
+            && let Some(entry) = hint.and_then(|h| h.doc.skills.get(&sid))
+        {
+            // 本机实例已通过 Junction/软链直接指向权威源目录，直接复用刚算好的摘要与内容哈希，零重复读盘。
+            (
+                entry.name.clone(),
+                entry.description.clone(),
+                entry.content_hash.clone(),
+                entry.file_count,
+                entry.total_bytes,
+            )
         } else {
-            parsed_name
+            let Ok((_, summary)) = summarize_dir_allow_root_link(&dir_path) else {
+                continue;
+            };
+            let display_name = if summary.parsed_name.is_empty() {
+                sid.clone()
+            } else {
+                summary.parsed_name
+            };
+            (
+                display_name,
+                summary.parsed_description,
+                summary.content_hash,
+                summary.file_count,
+                summary.total_bytes,
+            )
         };
-        let content_hash = compute_bundle_hash(&bundle.files);
         let override_disabled = match target.backend.as_str() {
             "codex" => {
                 let mut check_paths = vec![
@@ -632,8 +773,8 @@ pub(crate) fn scan_local_instance(
                 name: display_name,
                 description: desc,
                 content_hash,
-                file_count: bundle.files.len(),
-                total_bytes: bundle.total_bytes(),
+                file_count,
+                total_bytes,
                 override_disabled,
                 is_link,
                 link_target,
@@ -668,6 +809,7 @@ pub(crate) async fn write_instance_skill(
     action: SkillSyncAction<'_>,
     expected_revision: &str,
     authorization: &HarnessAuthorization,
+    canonical_hint: Option<&CanonicalScanHint>,
 ) -> Result<String, SkillError> {
     validate_skill_id(id)?;
     if target.auto_loads_agents_skills {
@@ -677,7 +819,15 @@ pub(crate) async fn write_instance_skill(
         ));
     }
     if use_wsl_subprocess(target) {
-        return write_wsl_skill(target, id, action, expected_revision, authorization).await;
+        return write_wsl_skill(
+            target,
+            id,
+            action,
+            expected_revision,
+            authorization,
+            canonical_hint,
+        )
+        .await;
     }
 
     // 与 permissions / instance_settings 共用 CONFIG_WRITE 锁，串行化本机配置与目录写入。
@@ -917,59 +1067,7 @@ fn target_canonical_wsl_root(target: &SkillTarget) -> Option<String> {
         .and_then(windows_path_to_wsl)
 }
 
-async fn read_wsl_instance(
-    target: &SkillTarget,
-) -> Result<(String, BTreeMap<String, NativeSkillEntry>), SkillError> {
-    let mut child = spawn_wsl_skill_helper(target)?;
-    let mut req = json!({
-        "op": "scan",
-        "target": target.backend,
-        "canonicalWslRoot": target_canonical_wsl_root(target).unwrap_or_default(),
-    });
-    if target.backend == "claude" {
-        req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
-    }
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let payload = serde_json::to_vec(&req).unwrap_or_default();
-        let _ = stdin.write_all(&payload).await;
-        drop(stdin);
-    }
-    let output = tokio::time::timeout(WSL_READ_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            SkillError::new(
-                504,
-                format!("读取 WSL 发行版 {} Skills 目录超时", target.distribution),
-            )
-        })?
-        .map_err(|_| {
-            SkillError::new(
-                503,
-                format!("无法读取 WSL 发行版 {} Skills 目录", target.distribution),
-            )
-        })?;
-    if !output.status.success() || output.stdout.len() > WSL_MAX_SCAN_STDOUT_BYTES {
-        return Err(SkillError::new(
-            503,
-            format!("WSL 发行版 {} 未运行或无法访问 Skills 目录", target.distribution),
-        ));
-    }
-    let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
-        SkillError::new(
-            503,
-            format!("WSL 发行版 {} 返回的 Skills 扫描响应无效", target.distribution),
-        )
-    })?;
-    if response["ok"] != true {
-        let code = response["code"].as_u64().unwrap_or(503) as u16;
-        return Err(SkillError::new(
-            code,
-            response["message"]
-                .as_str()
-                .unwrap_or("无法读取 WSL Skills 目录"),
-        ));
-    }
+fn parse_wsl_scan_entries(response: &Value) -> (String, BTreeMap<String, NativeSkillEntry>) {
     let revision = response["revision"]
         .as_str()
         .unwrap_or_default()
@@ -1026,7 +1124,130 @@ async fn read_wsl_instance(
             );
         }
     }
-    Ok((revision, entries))
+    (revision, entries)
+}
+
+async fn read_wsl_batch(
+    group: Vec<(usize, SkillTarget)>,
+    canonical_meta_by_path: Option<&serde_json::Map<String, Value>>,
+) -> Vec<(usize, NativeSkillsSnapshot)> {
+    let Some((_, first)) = group.first() else {
+        return Vec::new();
+    };
+    let distribution = first.distribution.clone();
+    let fail_all = |err: SkillError| -> Vec<(usize, NativeSkillsSnapshot)> {
+        group
+            .iter()
+            .map(|(idx, target)| {
+                (
+                    *idx,
+                    NativeSkillsSnapshot {
+                        target: target.clone(),
+                        available: false,
+                        error: Some(err.message.clone()),
+                        revision: String::new(),
+                        entries: BTreeMap::new(),
+                    },
+                )
+            })
+            .collect()
+    };
+
+    let mut child = match spawn_wsl_skill_helper(first) {
+        Ok(c) => c,
+        Err(err) => return fail_all(err),
+    };
+    let batch_targets: Vec<Value> = group
+        .iter()
+        .map(|(_, target)| {
+            let mut item = json!({
+                "key": target.id,
+                "target": target.backend,
+            });
+            if target.backend == "claude" {
+                item["claudeConfigDir"] =
+                    json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
+            }
+            item
+        })
+        .collect();
+    let mut req = json!({
+        "op": "scanBatch",
+        "targets": batch_targets,
+        "canonicalWslRoot": target_canonical_wsl_root(first).unwrap_or_default(),
+    });
+    if let Some(meta) = canonical_meta_by_path
+        && !meta.is_empty()
+    {
+        req["canonicalMetaByPath"] = Value::Object(meta.clone());
+    }
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let payload = serde_json::to_vec(&req).unwrap_or_default();
+        let _ = stdin.write_all(&payload).await;
+        drop(stdin);
+    }
+    let output = match tokio::time::timeout(WSL_READ_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(_)) => {
+            return fail_all(SkillError::new(
+                503,
+                format!("无法读取 WSL 发行版 {distribution} Skills 目录"),
+            ));
+        }
+        Err(_) => {
+            return fail_all(SkillError::new(
+                504,
+                format!("读取 WSL 发行版 {distribution} Skills 目录超时"),
+            ));
+        }
+    };
+    if !output.status.success() || output.stdout.len() > WSL_MAX_SCAN_STDOUT_BYTES {
+        return fail_all(SkillError::new(
+            503,
+            format!("WSL 发行版 {distribution} 未运行或无法访问 Skills 目录"),
+        ));
+    }
+    let response: Value = match serde_json::from_slice(&output.stdout) {
+        Ok(val) => val,
+        Err(_) => {
+            return fail_all(SkillError::new(
+                503,
+                format!("WSL 发行版 {distribution} 返回的 Skills 扫描响应无效"),
+            ));
+        }
+    };
+    if response["ok"] != true {
+        let code = response["code"].as_u64().unwrap_or(503) as u16;
+        return fail_all(SkillError::new(
+            code,
+            response["message"]
+                .as_str()
+                .unwrap_or("无法读取 WSL Skills 目录"),
+        ));
+    }
+    let results_map = response["results"].as_object();
+    group
+        .into_iter()
+        .map(|(idx, target)| {
+            let entry_result = results_map
+                .and_then(|m| m.get(&target.id))
+                .ok_or_else(|| SkillError::new(503, "WSL Skills 批量扫描缺少该实例结果"))
+                .and_then(|item| {
+                    if item["ok"] != true {
+                        let code = item["code"].as_u64().unwrap_or(503) as u16;
+                        return Err(SkillError::new(
+                            code,
+                            item["message"]
+                                .as_str()
+                                .unwrap_or("无法读取 WSL Skills 目录"),
+                        ));
+                    }
+                    Ok(parse_wsl_scan_entries(item))
+                });
+            (idx, snapshot_from_result(target, entry_result))
+        })
+        .collect()
 }
 
 async fn export_wsl_skill(target: &SkillTarget, id: &str) -> Result<SkillBundle, SkillError> {
@@ -1088,6 +1309,7 @@ async fn write_wsl_skill(
     action: SkillSyncAction<'_>,
     expected_revision: &str,
     authorization: &HarnessAuthorization,
+    canonical_hint: Option<&CanonicalScanHint>,
 ) -> Result<String, SkillError> {
     let canonical_wsl_root = target_canonical_wsl_root(target)
         .ok_or_else(|| SkillError::new(500, "无法将宿主机 ~/.agents/skills 转换为 WSL 挂载路径"))?;
@@ -1120,6 +1342,12 @@ async fn write_wsl_skill(
     };
     if target.backend == "claude" {
         req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
+    }
+    if let Some(hint) = canonical_hint {
+        let meta = hint.build_wsl_meta_by_path();
+        if !meta.is_empty() {
+            req["canonicalMetaByPath"] = Value::Object(meta);
+        }
     }
 
     let mut child = spawn_wsl_skill_helper(target)?;

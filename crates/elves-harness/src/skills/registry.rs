@@ -5,10 +5,12 @@
 //! - 若历史版本在 `<state_dir>/skills/` 遗留过旧副本，首次读取时自动将 `~/.agents/skills/` 尚不存在的目录无损迁入；
 //! - 支持识别 `~/.agents/skills/` 下的普通目录与用户已有外部链接（如外部工具创建的 Junction），删除外部链接时只移除链接本身；
 //! - 写操作前持有跨进程 `fs2` 独占锁、校验 `expectedRevision` CAS，写盘采用同级临时目录原子替换。
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::UNIX_EPOCH;
 
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
@@ -16,11 +18,267 @@ use sha2::{Digest, Sha256};
 use super::frontmatter::parse_skill_frontmatter;
 use super::link::{is_link_or_reparse, read_link_target, remove_link_only};
 use super::model::{
-    MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, MAX_DESC_CHARS, MAX_NAME_CHARS, SkillBundle, SkillEntry,
-    SkillError, SkillRegistryDocument, compute_bundle_hash, is_ignored_os_file, now_ms,
+    MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, MAX_DESC_CHARS, MAX_NAME_CHARS, MAX_SKILL_MD_BYTES,
+    SkillBundle, SkillEntry, SkillError, SkillRegistryDocument, is_ignored_os_file, now_ms,
     validate_bundle, validate_relative_file_path, validate_skill_id,
 };
 use crate::{HarnessAuthorization, preferences};
+
+const MAX_SKILL_DIR_CACHE_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    rel: String,
+    size: u64,
+    mtime_ns: u128,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SkillDirSummary {
+    pub parsed_name: String,
+    pub parsed_description: String,
+    pub content_hash: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSkillDirSummary {
+    fingerprint: Vec<FileFingerprint>,
+    summary: SkillDirSummary,
+}
+
+static SKILL_DIR_CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedSkillDirSummary>>> = OnceLock::new();
+
+fn skill_dir_cache() -> &'static RwLock<HashMap<PathBuf, CachedSkillDirSummary>> {
+    SKILL_DIR_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub(crate) fn invalidate_skill_dir_cache(dir: &Path) {
+    if let Ok(mut guard) = skill_dir_cache().write() {
+        guard.remove(dir);
+        if let Ok(canonical) = fs::canonicalize(dir) {
+            guard.remove(&canonical);
+        }
+    }
+}
+
+fn modified_ns(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn resolve_skill_dir_allow_root_link(dir: &Path) -> Result<PathBuf, SkillError> {
+    if is_link_or_reparse(dir) {
+        let target = read_link_target(dir)
+            .ok_or_else(|| SkillError::new(404, "Skill 链接目标无效或已失效"))?;
+        let canonical = fs::canonicalize(&target)
+            .map_err(|_| SkillError::new(404, "Skill 链接目标目录不存在（断链）"))?;
+        let target_meta = fs::metadata(&canonical)
+            .map_err(|_| SkillError::new(404, "Skill 链接目标不可访问"))?;
+        if !target_meta.is_dir() {
+            return Err(SkillError::new(403, "Skill 链接目标不是目录"));
+        }
+        Ok(canonical)
+    } else {
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|_| SkillError::new(404, "未找到指定的 Skill 目录"))?;
+        if !meta.is_dir() {
+            return Err(SkillError::new(403, "Skill 路径不是目录"));
+        }
+        Ok(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+    }
+}
+
+fn walk_fingerprint_dir(
+    current: &Path,
+    prefix: &str,
+    files: &mut BTreeMap<String, (PathBuf, u64, u128)>,
+    total_bytes: &mut u64,
+) -> Result<(), SkillError> {
+    let entries = fs::read_dir(current)
+        .map_err(|_| SkillError::new(503, "无法枚举 Skill 目录内容"))?;
+    let mut children: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_ignored_os_file(&name) || name == ".git" {
+            continue;
+        }
+        children.push((name, entry.path()));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in children {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| SkillError::new(503, "无法读取 Skill 内部文件属性"))?;
+        if is_link_or_reparse(&path) {
+            return Err(SkillError::new(
+                403,
+                format!("Skill 内包含符号链接或重解析点（{name}），已拒绝读取"),
+            ));
+        }
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if meta.is_dir() {
+            walk_fingerprint_dir(&path, &rel, files, total_bytes)?;
+        } else if meta.is_file() {
+            validate_relative_file_path(&rel)?;
+            if files.len() >= MAX_BUNDLE_FILES {
+                return Err(SkillError::new(
+                    413,
+                    format!("单个 Skill 文件数超过 {MAX_BUNDLE_FILES} 个上限"),
+                ));
+            }
+            let size = meta.len();
+            if size as usize > MAX_BUNDLE_BYTES {
+                return Err(SkillError::new(413, "单个 Skill 文件超出 10 MiB 大小上限"));
+            }
+            *total_bytes = total_bytes.saturating_add(size);
+            if *total_bytes as usize > MAX_BUNDLE_BYTES {
+                return Err(SkillError::new(413, "单个 Skill 总大小超过 10 MiB 上限"));
+            }
+            files.insert(rel, (path, size, modified_ns(&meta)));
+        }
+    }
+    Ok(())
+}
+
+/// 基于文件树元数据指纹（路径/大小/修改时间）增量摘要单个 Skill 目录：
+/// 未变动时仅 stat 不读文件内容、不重算 SHA-256；变动时流式计算与 `compute_bundle_hash` 逐字节一致的哈希。
+pub(crate) fn summarize_dir_allow_root_link(
+    dir: &Path,
+) -> Result<(PathBuf, SkillDirSummary), SkillError> {
+    let resolved = resolve_skill_dir_allow_root_link(dir)?;
+    let mut files = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
+    walk_fingerprint_dir(&resolved, "", &mut files, &mut total_bytes)?;
+
+    let Some((skill_md_size, skill_md_mtime_ns)) =
+        files.get("SKILL.md").map(|(_, size, mtime)| (*size, *mtime))
+    else {
+        return Err(SkillError::new(422, "Skill 目录缺少必需的 SKILL.md 文件"));
+    };
+    if skill_md_size as usize > MAX_SKILL_MD_BYTES {
+        return Err(SkillError::new(413, "SKILL.md 超过 64 KiB 上限"));
+    }
+
+    let fingerprint: Vec<FileFingerprint> = files
+        .iter()
+        .map(|(rel, (_, size, mtime_ns))| FileFingerprint {
+            rel: rel.clone(),
+            size: *size,
+            mtime_ns: *mtime_ns,
+        })
+        .collect();
+
+    if let Ok(guard) = skill_dir_cache().read()
+        && let Some(cached) = guard.get(&resolved)
+        && cached.fingerprint == fingerprint
+    {
+        return Ok((resolved, cached.summary.clone()));
+    }
+
+    let mut bundle_hasher = Sha256::new();
+    let mut parsed_name = String::new();
+    let mut parsed_description = String::new();
+    let mut actual_total_bytes: u64 = 0;
+    let mut chunk_buf = [0u8; 32 * 1024];
+
+    for (rel, (path, _, _)) in &files {
+        let base = rel.rsplit('/').next().unwrap_or(rel);
+        if rel == "SKILL.md" {
+            let bytes = fs::read(path)
+                .map_err(|_| SkillError::new(503, "无法读取 Skill 文件 SKILL.md"))?;
+            if bytes.len() > MAX_SKILL_MD_BYTES {
+                return Err(SkillError::new(413, "SKILL.md 超过 64 KiB 上限"));
+            }
+            actual_total_bytes = actual_total_bytes.saturating_add(bytes.len() as u64);
+            if actual_total_bytes as usize > MAX_BUNDLE_BYTES {
+                return Err(SkillError::new(413, "单个 Skill 总大小超过 10 MiB 上限"));
+            }
+            let md_text = String::from_utf8(bytes.clone())
+                .map_err(|_| SkillError::new(422, "SKILL.md 需要使用 UTF-8 编码"))?;
+            let (name, desc) = parse_skill_frontmatter(&md_text);
+            parsed_name = name;
+            parsed_description = desc;
+            if !is_ignored_os_file(base) {
+                let mut fh = Sha256::new();
+                fh.update(&bytes);
+                let file_hex = format!("{:x}", fh.finalize());
+                bundle_hasher.update(rel.as_bytes());
+                bundle_hasher.update(b"\0");
+                bundle_hasher.update(bytes.len().to_string().as_bytes());
+                bundle_hasher.update(b"\0");
+                bundle_hasher.update(file_hex.as_bytes());
+                bundle_hasher.update(b"\n");
+            }
+        } else {
+            let mut file = File::open(path)
+                .map_err(|_| SkillError::new(503, format!("无法读取 Skill 文件 {rel}")))?;
+            let mut fh = Sha256::new();
+            let mut file_len: usize = 0;
+            loop {
+                let n = file
+                    .read(&mut chunk_buf)
+                    .map_err(|_| SkillError::new(503, format!("无法读取 Skill 文件 {rel}")))?;
+                if n == 0 {
+                    break;
+                }
+                file_len = file_len.saturating_add(n);
+                actual_total_bytes = actual_total_bytes.saturating_add(n as u64);
+                if file_len > MAX_BUNDLE_BYTES || actual_total_bytes as usize > MAX_BUNDLE_BYTES {
+                    return Err(SkillError::new(413, "单个 Skill 总大小超过 10 MiB 上限"));
+                }
+                fh.update(&chunk_buf[..n]);
+            }
+            if !is_ignored_os_file(base) {
+                let file_hex = format!("{:x}", fh.finalize());
+                bundle_hasher.update(rel.as_bytes());
+                bundle_hasher.update(b"\0");
+                bundle_hasher.update(file_len.to_string().as_bytes());
+                bundle_hasher.update(b"\0");
+                bundle_hasher.update(file_hex.as_bytes());
+                bundle_hasher.update(b"\n");
+            }
+        }
+    }
+
+    let updated_at = if skill_md_mtime_ns > 0 {
+        (skill_md_mtime_ns / 1_000_000) as i64
+    } else {
+        now_ms()
+    };
+    let summary = SkillDirSummary {
+        parsed_name,
+        parsed_description,
+        content_hash: format!("{:x}", bundle_hasher.finalize()),
+        file_count: files.len(),
+        total_bytes: actual_total_bytes,
+        updated_at,
+    };
+
+    if let Ok(mut guard) = skill_dir_cache().write() {
+        if guard.len() >= MAX_SKILL_DIR_CACHE_ENTRIES && !guard.contains_key(&resolved) {
+            guard.clear();
+        }
+        guard.insert(
+            resolved.clone(),
+            CachedSkillDirSummary {
+                fingerprint,
+                summary: summary.clone(),
+            },
+        );
+    }
+
+    Ok((resolved, summary))
+}
 
 pub(crate) fn legacy_registry_path(state_dir: &Path) -> PathBuf {
     state_dir.join("skills-registry.json")
@@ -128,15 +386,16 @@ pub(crate) fn compute_canonical_revision(doc: &SkillRegistryDocument) -> String 
     format!("{:x}", hasher.finalize())
 }
 
-/// 直接扫描 `~/.agents/skills/` 唯一源目录，构建规范文档与确定性 CAS 版本号。
-pub(crate) fn scan_canonical_store(
+/// 直接扫描 `~/.agents/skills/` 唯一源目录，构建规范文档、确定性 CAS 版本号及各 Skill 的真实规范路径映射。
+pub(crate) fn scan_canonical_store_with_paths(
     canonical_root: &Path,
-) -> Result<(SkillRegistryDocument, String), SkillError> {
+) -> Result<(SkillRegistryDocument, String, BTreeMap<String, PathBuf>), SkillError> {
     let mut doc = SkillRegistryDocument::default();
+    let mut resolved_paths = BTreeMap::new();
     match fs::symlink_metadata(canonical_root) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let rev = compute_canonical_revision(&doc);
-            return Ok((doc, rev));
+            return Ok((doc, rev, resolved_paths));
         }
         Err(_) => {
             return Err(SkillError::new(
@@ -177,41 +436,44 @@ pub(crate) fn scan_canonical_store(
             continue;
         }
         let is_external_link = is_link_or_reparse(&path);
-        let Ok(bundle) = read_dir_bundle_allow_root_link(&path) else {
+        let Ok((resolved, summary)) = summarize_dir_allow_root_link(&path) else {
             continue;
         };
-        let Ok(md_text) = bundle.skill_md_text() else {
-            continue;
-        };
-        let (parsed_name, parsed_desc) = parse_skill_frontmatter(&md_text);
-        let name = if parsed_name.is_empty() {
+        let name = if summary.parsed_name.is_empty() {
             id.clone()
         } else {
-            parsed_name.chars().take(MAX_NAME_CHARS).collect()
+            summary.parsed_name.chars().take(MAX_NAME_CHARS).collect()
         };
-        let description: String = parsed_desc.chars().take(MAX_DESC_CHARS).collect();
-        let updated_at = fs::metadata(path.join("SKILL.md"))
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or_else(now_ms);
+        let description: String = summary
+            .parsed_description
+            .chars()
+            .take(MAX_DESC_CHARS)
+            .collect();
+        resolved_paths.insert(id.clone(), resolved);
         doc.skills.insert(
             id.clone(),
             SkillEntry {
                 id,
                 name,
                 description,
-                content_hash: compute_bundle_hash(&bundle.files),
-                file_count: bundle.files.len(),
-                total_bytes: bundle.total_bytes(),
-                updated_at,
+                content_hash: summary.content_hash,
+                file_count: summary.file_count,
+                total_bytes: summary.total_bytes,
+                updated_at: summary.updated_at,
                 is_external_link,
             },
         );
     }
 
     let rev = compute_canonical_revision(&doc);
+    Ok((doc, rev, resolved_paths))
+}
+
+/// 直接扫描 `~/.agents/skills/` 唯一源目录，构建规范文档与确定性 CAS 版本号。
+pub(crate) fn scan_canonical_store(
+    canonical_root: &Path,
+) -> Result<(SkillRegistryDocument, String), SkillError> {
+    let (doc, rev, _) = scan_canonical_store_with_paths(canonical_root)?;
     Ok((doc, rev))
 }
 
@@ -455,6 +717,7 @@ pub(crate) fn write_dir_bundle_atomic(
     if had_target {
         let _ = fs::remove_dir_all(&backup);
     }
+    invalidate_skill_dir_cache(&target);
     Ok(())
 }
 
@@ -467,7 +730,9 @@ fn write_skill_md_in_place(dir: &Path, bytes: &[u8]) -> Result<(), SkillError> {
         return Err(SkillError::new(403, "SKILL.md 为符号链接或非普通文件，已拒绝覆写"));
     }
     crate::settings::atomic_write(&target, bytes)
-        .map_err(|_| SkillError::new(503, "保存 SKILL.md 失败"))
+        .map_err(|_| SkillError::new(503, "保存 SKILL.md 失败"))?;
+    invalidate_skill_dir_cache(dir);
+    Ok(())
 }
 
 /// 安全移除目标父目录下的 `<id>` 普通实体目录。
@@ -485,7 +750,9 @@ pub(crate) fn remove_dir_safe(parent_dir: &Path, id: &str) -> Result<(), SkillEr
                 ));
             }
             fs::remove_dir_all(&target)
-                .map_err(|_| SkillError::new(503, format!("移除 Skill 目录 {id} 失败")))
+                .map_err(|_| SkillError::new(503, format!("移除 Skill 目录 {id} 失败")))?;
+            invalidate_skill_dir_cache(&target);
+            Ok(())
         }
     }
 }

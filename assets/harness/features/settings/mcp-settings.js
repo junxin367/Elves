@@ -37,9 +37,12 @@ let hotCache = { scopeKey: "", loadedAt: 0, snapshot: null };
 let hotCacheEpoch = 0;
 let activePendingMutations = 0;
 let moduleCacheSubscribed = false;
+// 悬停预读（preload）与点击进入（show）共享同一在途读取 Promise，避免短时间内双发同一请求。
+let inflightRead = null;
 
 function bumpHotCacheEpoch() {
   hotCacheEpoch += 1;
+  inflightRead = null;
   return hotCacheEpoch;
 }
 
@@ -82,7 +85,40 @@ function writeHotCache(snapshot) {
 
 function clearHotCache() {
   hotCacheEpoch += 1;
+  inflightRead = null;
   hotCache = { scopeKey: "", loadedAt: 0, snapshot: null };
+}
+
+function awaitWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      val => { signal.removeEventListener("abort", onAbort); resolve(val); },
+      err => { signal.removeEventListener("abort", onAbort); reject(err); },
+    );
+  });
+}
+
+function startOrJoinSharedRead(scopeKey, startEpoch, resourcePriority) {
+  if (inflightRead && inflightRead.scopeKey === scopeKey && inflightRead.epoch === startEpoch) {
+    return inflightRead.promise;
+  }
+  const entry = { scopeKey, epoch: startEpoch, promise: null };
+  const promise = api(
+    "/api/settings/mcp",
+    { action: "read", force: false },
+    undefined,
+    undefined,
+    { resourcePriority },
+  ).finally(() => {
+    if (inflightRead === entry) inflightRead = null;
+  });
+  entry.promise = promise;
+  inflightRead = entry;
+  return promise;
 }
 
 function formatSyncReportSuffix(report) {
@@ -1413,13 +1449,17 @@ export function mountMcpSettings(host) {
     renderBody();
 
     try {
-      const res = await api(
-        "/api/settings/mcp",
-        { action: "read", force: Boolean(force) },
-        undefined,
-        controller.signal,
-        { resourcePriority: silent ? "background" : "foreground" },
-      );
+      const res = !force && inflightRead && inflightRead.scopeKey === scopeKey && inflightRead.epoch === startEpoch
+        ? await awaitWithAbort(inflightRead.promise, controller.signal)
+        : !force
+          ? await awaitWithAbort(startOrJoinSharedRead(scopeKey, startEpoch, silent ? "background" : "foreground"), controller.signal)
+          : await api(
+            "/api/settings/mcp",
+            { action: "read", force: true },
+            undefined,
+            controller.signal,
+            { resourcePriority: silent ? "background" : "foreground" },
+          );
       if (localState.disposed || token !== localState.requestToken || startEpoch !== hotCacheEpoch || currentScopeKey() !== scopeKey) return;
       if (res?.ok !== true) throw new Error(res?.message || "读取统一 MCP 配置失败");
       applyServerSnapshot(res);
@@ -1480,7 +1520,8 @@ export function mountMcpSettings(host) {
       if (!connected || session?.capabilities?.unifiedMcp !== true) return;
       const scopeKey = currentScopeKey();
       const startEpoch = hotCacheEpoch;
-      void api("/api/settings/mcp", { action: "read", force: false }, undefined, undefined, { resourcePriority: "background" })
+      if (inflightRead && inflightRead.scopeKey === scopeKey && inflightRead.epoch === startEpoch) return;
+      void startOrJoinSharedRead(scopeKey, startEpoch, "background")
         .then(res => {
           if (!localState.disposed && startEpoch === hotCacheEpoch && res?.ok === true && currentScopeKey() === scopeKey) {
             writeHotCache(res);

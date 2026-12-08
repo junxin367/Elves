@@ -51,6 +51,14 @@ def normalize_posix_path(raw: str) -> str:
     return text
 
 
+def canonical_lookup_key(raw: str) -> str:
+    norm = normalize_posix_path(raw)
+    # WSL 挂载的 Windows 盘符路径（/mnt/<drive>/...）大小写不敏感，统一小写便于 O(1) 命中宿主机权威缓存。
+    if norm.lower().startswith("/mnt/"):
+        return norm.lower()
+    return norm
+
+
 def validate_skill_id(skill_id):
     if not isinstance(skill_id, str) or not (1 <= len(skill_id) <= 128):
         raise SkillFileError(400, "Skill 目录标识无效")
@@ -333,9 +341,53 @@ def read_skill_dir_files(skill_path: Path, allow_root_symlink: bool = True):
     return files, skill_md_text, total
 
 
-def scan_dir(skills_dir: Path, settings_path, label: str, canonical_wsl_root: str = ""):
+def build_canonical_meta_index(raw_map):
+    if not isinstance(raw_map, dict):
+        return {}
+    indexed = {}
+    for raw_path, meta in raw_map.items():
+        if not isinstance(raw_path, str) or not isinstance(meta, dict):
+            continue
+        content_hash = meta.get("contentHash")
+        if not isinstance(content_hash, str) or len(content_hash) != 64:
+            continue
+        key = canonical_lookup_key(raw_path)
+        if key:
+            indexed[key] = {
+                "contentHash": content_hash,
+                "name": str(meta.get("name") or ""),
+                "description": str(meta.get("description") or ""),
+                "fileCount": int(meta.get("fileCount") or 1),
+                "totalBytes": int(meta.get("totalBytes") or 0),
+            }
+    return indexed
+
+
+def resolve_parent_cached(parent_str: str, cache: dict) -> str:
+    cached = cache.get(parent_str)
+    if cached is not None:
+        return cached
+    try:
+        resolved = normalize_posix_path(os.path.realpath(parent_str))
+    except OSError:
+        resolved = normalize_posix_path(parent_str)
+    cache[parent_str] = resolved
+    return resolved
+
+
+def scan_dir(
+    skills_dir: Path,
+    settings_path,
+    label: str,
+    canonical_wsl_root: str = "",
+    canonical_meta_index=None,
+    parent_realpath_cache=None,
+):
     overrides, cfg_tag = read_claude_skill_overrides(settings_path)
     norm_canonical_root = normalize_posix_path(canonical_wsl_root)
+    norm_canonical_root_key = canonical_lookup_key(norm_canonical_root) if norm_canonical_root else ""
+    meta_index = canonical_meta_index or {}
+    parent_cache = parent_realpath_cache if parent_realpath_cache is not None else {}
     entries = {}
     try:
         root_st = skills_dir.lstat()
@@ -353,35 +405,81 @@ def scan_dir(skills_dir: Path, settings_path, label: str, canonical_wsl_root: st
             child_st = child.lstat()
             is_link = stat.S_ISLNK(child_st.st_mode)
             link_target = os.readlink(child) if is_link else None
-            files, md_text, total = read_skill_dir_files(child, allow_root_symlink=True)
         except (SkillFileError, UnicodeError, OSError):
             continue
-        parsed_name, desc = parse_frontmatter(md_text)
-        display_name = parsed_name or sid
+
+        expected_target = f"{norm_canonical_root}/{sid}" if norm_canonical_root else ""
+        expected_target_key = f"{norm_canonical_root_key}/{sid.lower()}" if norm_canonical_root_key else ""
+        points_to_canonical = False
+        reused_meta = None
+
+        if is_link and link_target:
+            abs_target = (
+                normalize_posix_path(link_target)
+                if link_target.startswith("/")
+                else normalize_posix_path(os.path.normpath(os.path.join(str(skills_dir), link_target)))
+            )
+            abs_target_key = canonical_lookup_key(abs_target)
+            if expected_target and (abs_target == expected_target or abs_target_key == expected_target_key):
+                points_to_canonical = True
+
+            # 快速路径：直接匹配宿主机已扫描并算好哈希的 ~/.agents/skills/<id>（或同父目录软链），
+            # 彻底跳过经 WSL2 9P (/mnt/c) 递归读盘与重算 SHA-256 的 5 秒级瓶颈。
+            if meta_index:
+                reused_meta = meta_index.get(abs_target_key)
+                if reused_meta is None:
+                    parent_str, base_name = os.path.split(abs_target)
+                    if parent_str and base_name:
+                        parent_real = resolve_parent_cached(parent_str, parent_cache)
+                        candidate = f"{parent_real}/{base_name}"
+                        candidate_key = canonical_lookup_key(candidate)
+                        if expected_target_key and candidate_key == expected_target_key:
+                            points_to_canonical = True
+                        reused_meta = meta_index.get(candidate_key)
+                if reused_meta is None:
+                    try:
+                        real_child = normalize_posix_path(os.path.realpath(str(child)))
+                        real_child_key = canonical_lookup_key(real_child)
+                        if expected_target_key and real_child_key == expected_target_key:
+                            points_to_canonical = True
+                        reused_meta = meta_index.get(real_child_key)
+                    except OSError:
+                        reused_meta = None
+
+        if reused_meta is not None:
+            display_name = reused_meta["name"] or sid
+            desc = reused_meta["description"]
+            content_hash = reused_meta["contentHash"]
+            file_count = reused_meta["fileCount"]
+            total = reused_meta["totalBytes"]
+        else:
+            try:
+                files, md_text, total = read_skill_dir_files(child, allow_root_symlink=True)
+            except (SkillFileError, UnicodeError, OSError):
+                continue
+            parsed_name, desc = parse_frontmatter(md_text)
+            display_name = parsed_name or sid
+            content_hash = compute_bundle_hash(files)
+            file_count = len(files)
+            if is_link and link_target and expected_target and not points_to_canonical:
+                try:
+                    points_to_canonical = (
+                        canonical_lookup_key(os.path.realpath(str(child)))
+                        == canonical_lookup_key(os.path.realpath(expected_target))
+                    )
+                except OSError:
+                    points_to_canonical = False
+
         override_disabled = (
             overrides.get(display_name) == "off"
             or overrides.get(sid) == "off"
         )
-        points_to_canonical = False
-        if is_link and link_target and norm_canonical_root:
-            expected_target = f"{norm_canonical_root}/{sid}"
-            norm_actual = normalize_posix_path(link_target)
-            if norm_actual == expected_target:
-                points_to_canonical = True
-            else:
-                try:
-                    points_to_canonical = (
-                        normalize_posix_path(os.path.realpath(str(child)))
-                        == normalize_posix_path(os.path.realpath(expected_target))
-                    )
-                except OSError:
-                    points_to_canonical = False
         entries[sid] = {
             "enabled": not override_disabled,
             "name": display_name,
             "description": desc,
-            "contentHash": compute_bundle_hash(files),
-            "fileCount": len(files),
+            "contentHash": content_hash,
+            "fileCount": file_count,
             "totalBytes": total,
             "overrideDisabled": override_disabled,
             "isLink": is_link,
@@ -391,10 +489,48 @@ def scan_dir(skills_dir: Path, settings_path, label: str, canonical_wsl_root: st
     return entries, compute_dir_revision(entries, cfg_tag)
 
 
-def handle_scan(target, claude_dir, canonical_wsl_root):
+def handle_scan(target, claude_dir, canonical_wsl_root, canonical_meta_index=None):
     skills_dir, settings_path, label = resolve_target(target, claude_dir)
-    entries, rev = scan_dir(skills_dir, settings_path, label, canonical_wsl_root)
+    entries, rev = scan_dir(
+        skills_dir,
+        settings_path,
+        label,
+        canonical_wsl_root,
+        canonical_meta_index=canonical_meta_index,
+    )
     return {"ok": True, "revision": rev, "skills": entries}
+
+
+def handle_scan_batch(targets, canonical_wsl_root, canonical_meta_index=None):
+    if not isinstance(targets, list):
+        raise SkillFileError(400, "批量扫描目标列表无效")
+    parent_cache = {}
+    results = {}
+    for item in targets:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        if not key:
+            continue
+        try:
+            skills_dir, settings_path, label = resolve_target(
+                item.get("target"),
+                item.get("claudeConfigDir"),
+            )
+            entries, rev = scan_dir(
+                skills_dir,
+                settings_path,
+                label,
+                canonical_wsl_root,
+                canonical_meta_index=canonical_meta_index,
+                parent_realpath_cache=parent_cache,
+            )
+            results[key] = {"ok": True, "revision": rev, "skills": entries}
+        except SkillFileError as err:
+            results[key] = {"ok": False, "code": err.code, "message": err.message}
+        except (OSError, ValueError):
+            results[key] = {"ok": False, "code": 503, "message": "无法安全读取 WSL Skills 目录"}
+    return {"ok": True, "results": results}
 
 
 def handle_export(target, claude_dir, skill_id):
@@ -418,7 +554,16 @@ def handle_export(target, claude_dir, skill_id):
     return {"ok": True, "id": skill_id, "files": encoded}
 
 
-def handle_link(target, claude_dir, expected_rev, skill_id, target_path, canonical_wsl_root, skill_name):
+def handle_link(
+    target,
+    claude_dir,
+    expected_rev,
+    skill_id,
+    target_path,
+    canonical_wsl_root,
+    skill_name,
+    canonical_meta_index=None,
+):
     validate_skill_id(skill_id)
     norm_root = normalize_posix_path(canonical_wsl_root)
     norm_target = normalize_posix_path(target_path)
@@ -433,7 +578,15 @@ def handle_link(target, claude_dir, expected_rev, skill_id, target_path, canonic
         raise SkillFileError(404, f"WSL 中无法访问宿主机源目录 {norm_target} 或缺少 SKILL.md")
 
     skills_dir, settings_path, label = resolve_target(target, claude_dir)
-    _, current_rev = scan_dir(skills_dir, settings_path, label, canonical_wsl_root)
+    parent_cache = {}
+    _, current_rev = scan_dir(
+        skills_dir,
+        settings_path,
+        label,
+        canonical_wsl_root,
+        canonical_meta_index=canonical_meta_index,
+        parent_realpath_cache=parent_cache,
+    )
     if current_rev != expected_rev:
         raise SkillFileError(409, f"{label} 目录已在外部变化，请重新读取核对后再修改", "revisionConflict")
 
@@ -487,14 +640,36 @@ def handle_link(target, claude_dir, expected_rev, skill_id, target_path, canonic
 
     parsed_name = str(skill_name or "").strip()
     clear_claude_skill_override(settings_path, {skill_id, parsed_name} - {""})
-    _, new_rev = scan_dir(skills_dir, settings_path, label, canonical_wsl_root)
+    _, new_rev = scan_dir(
+        skills_dir,
+        settings_path,
+        label,
+        canonical_wsl_root,
+        canonical_meta_index=canonical_meta_index,
+        parent_realpath_cache=parent_cache,
+    )
     return {"ok": True, "revision": new_rev}
 
 
-def handle_remove(target, claude_dir, expected_rev, skill_id, canonical_wsl_root):
+def handle_remove(
+    target,
+    claude_dir,
+    expected_rev,
+    skill_id,
+    canonical_wsl_root,
+    canonical_meta_index=None,
+):
     validate_skill_id(skill_id)
     skills_dir, settings_path, label = resolve_target(target, claude_dir)
-    _, current_rev = scan_dir(skills_dir, settings_path, label, canonical_wsl_root)
+    parent_cache = {}
+    _, current_rev = scan_dir(
+        skills_dir,
+        settings_path,
+        label,
+        canonical_wsl_root,
+        canonical_meta_index=canonical_meta_index,
+        parent_realpath_cache=parent_cache,
+    )
     if current_rev != expected_rev:
         raise SkillFileError(409, f"{label} 目录已在外部变化，请重新读取核对后再修改", "revisionConflict")
     target_dir = skills_dir / skill_id
@@ -511,7 +686,14 @@ def handle_remove(target, claude_dir, expected_rev, skill_id, canonical_wsl_root
         shutil.rmtree(target_dir)
     else:
         raise SkillFileError(403, f"目标 Skill 路径 {skill_id} 不是目录或软链接，已拒绝删除")
-    _, new_rev = scan_dir(skills_dir, settings_path, label, canonical_wsl_root)
+    _, new_rev = scan_dir(
+        skills_dir,
+        settings_path,
+        label,
+        canonical_wsl_root,
+        canonical_meta_index=canonical_meta_index,
+        parent_realpath_cache=parent_cache,
+    )
     return {"ok": True, "revision": new_rev}
 
 
@@ -527,8 +709,20 @@ def main():
         target = req.get("target")
         claude_dir = req.get("claudeConfigDir")
         canonical_wsl_root = req.get("canonicalWslRoot") or ""
+        canonical_meta_index = build_canonical_meta_index(req.get("canonicalMetaByPath"))
         if op == "scan":
-            result = handle_scan(target, claude_dir, canonical_wsl_root)
+            result = handle_scan(
+                target,
+                claude_dir,
+                canonical_wsl_root,
+                canonical_meta_index=canonical_meta_index,
+            )
+        elif op == "scanBatch":
+            result = handle_scan_batch(
+                req.get("targets"),
+                canonical_wsl_root,
+                canonical_meta_index=canonical_meta_index,
+            )
         elif op == "export":
             result = handle_export(target, claude_dir, req.get("skillId"))
         elif op == "link":
@@ -540,6 +734,7 @@ def main():
                 req.get("targetPath", ""),
                 canonical_wsl_root,
                 req.get("skillName", ""),
+                canonical_meta_index=canonical_meta_index,
             )
         elif op == "remove":
             result = handle_remove(
@@ -548,6 +743,7 @@ def main():
                 req.get("expectedRevision", ""),
                 req.get("skillId"),
                 canonical_wsl_root,
+                canonical_meta_index=canonical_meta_index,
             )
         else:
             raise SkillFileError(400, "不支持的操作类型")

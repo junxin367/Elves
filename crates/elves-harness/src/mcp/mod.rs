@@ -4,15 +4,17 @@
 //! - 统一仓库（`<state_dir>/mcp-registry.json`）仅存规范服务定义，与 `harness.db` 隔离；
 //! - 各已安装且 `ready` 实例的原生配置文件作为启停状态、修订号与未纳管发现的活态真源；
 //! - 严格区分本机可写管理、远程脱敏切换与只读访问，写操作完成后广播 `remote/settingsChanged(kind:"mcp")`。
-use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use super::{RejectReason, WebState, authorized, preferences};
 
@@ -30,6 +32,75 @@ use reconcile::build_matrix_response;
 use transport::{read_all_snapshots, resolve_targets, write_instance_entry};
 
 static MCP_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(not(test))]
+const MCP_SNAPSHOT_FRESH_TTL: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const MCP_SNAPSHOT_FRESH_TTL: Duration = Duration::ZERO;
+
+struct LiveMcpState {
+    doc: model::RegistryDocument,
+    rev: String,
+    snapshots: Vec<model::NativeInstanceSnapshot>,
+}
+
+struct CachedMcpSnapshot {
+    loaded_at: Instant,
+    sidebar_key: Option<Vec<String>>,
+    live: Arc<LiveMcpState>,
+}
+
+struct InflightMcpRead {
+    started_at: Instant,
+    rx: watch::Receiver<Option<Result<Arc<LiveMcpState>, McpError>>>,
+}
+
+static MCP_READ_CACHE: OnceLock<std::sync::RwLock<HashMap<PathBuf, CachedMcpSnapshot>>> =
+    OnceLock::new();
+static MCP_READ_INFLIGHT: OnceLock<std::sync::Mutex<HashMap<PathBuf, InflightMcpRead>>> =
+    OnceLock::new();
+
+fn mcp_read_cache() -> &'static std::sync::RwLock<HashMap<PathBuf, CachedMcpSnapshot>> {
+    MCP_READ_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+fn mcp_read_inflight() -> &'static std::sync::Mutex<HashMap<PathBuf, InflightMcpRead>> {
+    MCP_READ_INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn invalidate_read_cache(state_dir: &Path) {
+    if let Ok(mut guard) = mcp_read_cache().write() {
+        guard.remove(state_dir);
+    }
+}
+
+fn store_read_cache(
+    state_dir: &Path,
+    sidebar_key: Option<Vec<String>>,
+    live: &Arc<LiveMcpState>,
+) {
+    if MCP_SNAPSHOT_FRESH_TTL.is_zero() {
+        return;
+    }
+    if let Ok(mut guard) = mcp_read_cache().write() {
+        guard.insert(
+            state_dir.to_path_buf(),
+            CachedMcpSnapshot {
+                loaded_at: Instant::now(),
+                sidebar_key,
+                live: live.clone(),
+            },
+        );
+    }
+}
+
+fn sorted_sidebar_key(ids: Option<&HashSet<String>>) -> Option<Vec<String>> {
+    ids.map(|set| {
+        let mut v: Vec<String> = set.iter().cloned().collect();
+        v.sort();
+        v
+    })
+}
 
 impl IntoResponse for McpError {
     fn into_response(self) -> Response {
@@ -82,16 +153,104 @@ async fn enabled_sidebar_ids(state: &WebState) -> Option<HashSet<String>> {
     )
 }
 
+async fn load_live_state_uncached(
+    state: &WebState,
+    force_env: bool,
+) -> Result<(Arc<LiveMcpState>, Option<Vec<String>>), McpError> {
+    let state_dir = state.controller.state_dir.clone();
+    let (reg_res, environments, sidebar_ids) = tokio::join!(
+        tokio::task::spawn_blocking(move || registry::read(&state_dir)),
+        preferences::detect(&state.controller.state_dir, force_env),
+        enabled_sidebar_ids(state),
+    );
+    let (doc, rev) = reg_res
+        .unwrap_or_else(|_| Err(McpError::new(503, "读取统一 MCP 仓库失败")))?;
+    let targets = resolve_targets(&environments, sidebar_ids.as_ref());
+    let snapshots = read_all_snapshots(&targets).await;
+    let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
+    let live = Arc::new(LiveMcpState {
+        doc,
+        rev,
+        snapshots,
+    });
+    store_read_cache(&state.controller.state_dir, sidebar_key.clone(), &live);
+    Ok((live, sidebar_key))
+}
+
 async fn load_live_state(
     state: &WebState,
     force_env: bool,
 ) -> Result<(model::RegistryDocument, String, Vec<model::NativeInstanceSnapshot>), McpError> {
-    let (doc, rev) = registry::read(&state.controller.state_dir)?;
-    let environments = preferences::detect(&state.controller.state_dir, force_env).await;
-    let sidebar_ids = enabled_sidebar_ids(state).await;
-    let targets = resolve_targets(&environments, sidebar_ids.as_ref());
-    let snapshots = read_all_snapshots(&targets).await;
-    Ok((doc, rev, snapshots))
+    let (live, _) = load_live_state_uncached(state, force_env).await?;
+    Ok((live.doc.clone(), live.rev.clone(), live.snapshots.clone()))
+}
+
+/// 面向只读查询的短期热缓存 + 单飞合并：
+/// 避免导航悬停预读与点击进入双发请求重复拉起 WSL，`force=true` 始终绕过缓存实时重读。
+async fn load_live_state_cached(
+    state: &WebState,
+    force: bool,
+) -> Result<Arc<LiveMcpState>, McpError> {
+    let state_dir = state.controller.state_dir.clone();
+    if !force && !MCP_SNAPSHOT_FRESH_TTL.is_zero() {
+        let sidebar_ids = enabled_sidebar_ids(state).await;
+        let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
+        if let Ok(guard) = mcp_read_cache().read()
+            && let Some(cached) = guard.get(&state_dir)
+            && cached.loaded_at.elapsed() < MCP_SNAPSHOT_FRESH_TTL
+            && cached.sidebar_key == sidebar_key
+        {
+            return Ok(cached.live.clone());
+        }
+    }
+
+    let min_started_at = force.then(Instant::now);
+    let rx = {
+        let mut inflight = mcp_read_inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = inflight.get(&state_dir)
+            && min_started_at.is_none_or(|min_at| existing.started_at >= min_at)
+        {
+            existing.rx.clone()
+        } else {
+            let (tx, rx) = watch::channel(None);
+            let started_at = Instant::now();
+            inflight.insert(
+                state_dir.clone(),
+                InflightMcpRead {
+                    started_at,
+                    rx: rx.clone(),
+                },
+            );
+            let state_owned = state.clone();
+            let dir_owned = state_dir.clone();
+            tokio::spawn(async move {
+                let res = load_live_state_uncached(&state_owned, force)
+                    .await
+                    .map(|(live, _)| live);
+                let _ = tx.send(Some(res));
+                if let Ok(mut guard) = mcp_read_inflight().lock()
+                    && guard
+                        .get(&dir_owned)
+                        .is_some_and(|entry| entry.started_at == started_at)
+                {
+                    guard.remove(&dir_owned);
+                }
+            });
+            rx
+        }
+    };
+    let mut rx = rx;
+    loop {
+        if let Some(res) = rx.borrow().clone() {
+            return res;
+        }
+        if rx.changed().await.is_err() {
+            let (live, _) = load_live_state_uncached(state, force).await?;
+            return Ok(live);
+        }
+    }
 }
 
 fn post_commit_read_error(_: McpError) -> McpError {
@@ -125,7 +284,7 @@ pub(super) async fn endpoint(
     match action {
         "read" => {
             let force = payload["force"].as_bool().unwrap_or(false);
-            let (doc, rev, snapshots) = load_live_state(&state, force).await?;
+            let live = load_live_state_cached(&state, force).await?;
             // 慢速环境探测完成后返回前再次校验设备授权，防止已吊销设备拿到活态快照。
             state
                 .controller
@@ -134,9 +293,9 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
             Ok(no_store(build_matrix_response(
-                &doc,
-                &rev,
-                &snapshots,
+                &live.doc,
+                &live.rev,
+                &live.snapshots,
                 is_desktop,
                 read_only,
             )))
@@ -232,6 +391,7 @@ pub(super) async fn endpoint(
             )
             .await?;
 
+            invalidate_read_cache(&state.controller.state_dir);
             state
                 .controller
                 .shared_settings
@@ -432,6 +592,7 @@ pub(super) async fn endpoint(
                 }
             }
 
+            invalidate_read_cache(&state.controller.state_dir);
             state
                 .controller
                 .shared_settings
@@ -549,6 +710,7 @@ pub(super) async fn endpoint(
                 }
             }
 
+            invalidate_read_cache(&state.controller.state_dir);
             state
                 .controller
                 .shared_settings
@@ -680,6 +842,7 @@ pub(super) async fn endpoint(
             )
             .await?;
 
+            invalidate_read_cache(&state.controller.state_dir);
             state
                 .controller
                 .shared_settings

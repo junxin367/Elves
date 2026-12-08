@@ -118,6 +118,25 @@ def handle_read(target, claude_config_dir):
     }
 
 
+def handle_read_batch(targets):
+    if not isinstance(targets, list):
+        raise McpFileError(400, "批量读取目标列表无效")
+    results = {}
+    for item in targets:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        if not key:
+            continue
+        try:
+            results[key] = handle_read(item.get("target"), item.get("claudeConfigDir"))
+        except McpFileError as err:
+            results[key] = {"ok": False, "code": err.code, "message": err.message}
+        except (OSError, ValueError):
+            results[key] = {"ok": False, "code": 503, "message": "无法安全读取 WSL MCP 配置文件"}
+    return {"ok": True, "results": results}
+
+
 def acquire_lock_dir(path, label):
     lock_dir = Path(f"{path}.lock")
     deadline = time.monotonic() + LOCK_WAIT_SECONDS
@@ -227,6 +246,8 @@ def main():
         claude_dir = req.get("claudeConfigDir")
         if op == "read":
             result = handle_read(target, claude_dir)
+        elif op == "readBatch":
+            result = handle_read_batch(req.get("targets"))
         elif op == "write":
             result = handle_write(
                 target,

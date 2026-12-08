@@ -174,27 +174,72 @@ fn use_wsl_subprocess(target: &InstanceTarget) -> bool {
     target.is_wsl && cfg!(windows)
 }
 
-/// 并发读取全部已接入目标实例的活态原生 MCP 配置快照；单个实例离线或损坏不会阻断其余列。
+/// 并发读取全部已接入目标实例的活态原生 MCP 配置快照；同一 WSL `(distribution, user)` 合并为单次进程批量读取，
+/// 单个实例离线或损坏不会阻断其余列。
 pub(crate) async fn read_all_snapshots(targets: &[InstanceTarget]) -> Vec<NativeInstanceSnapshot> {
-    join_all(targets.iter().map(read_instance_snapshot)).await
+    let mut local_jobs: Vec<(usize, InstanceTarget)> = Vec::new();
+    let mut wsl_groups: BTreeMap<(String, String), Vec<(usize, InstanceTarget)>> = BTreeMap::new();
+
+    for (idx, target) in targets.iter().enumerate() {
+        if use_wsl_subprocess(target) {
+            wsl_groups
+                .entry((target.distribution.clone(), target.user.clone()))
+                .or_default()
+                .push((idx, target.clone()));
+        } else {
+            local_jobs.push((idx, target.clone()));
+        }
+    }
+
+    let local_fut = join_all(local_jobs.into_iter().map(|(idx, target)| async move {
+        let target_for_read = target.clone();
+        let result = tokio::task::spawn_blocking(move || read_local_instance(&target_for_read))
+            .await
+            .unwrap_or_else(|_| Err(McpError::new(503, "读取本机 MCP 配置失败")));
+        (idx, snapshot_from_result(target, result))
+    }));
+
+    let wsl_fut = join_all(wsl_groups.into_values().map(read_wsl_batch));
+    let (local_results, wsl_batch_results) = tokio::join!(local_fut, wsl_fut);
+
+    let mut ordered: Vec<Option<NativeInstanceSnapshot>> = vec![None; targets.len()];
+    for (idx, snap) in local_results {
+        ordered[idx] = Some(snap);
+    }
+    for batch in wsl_batch_results {
+        for (idx, snap) in batch {
+            ordered[idx] = Some(snap);
+        }
+    }
+    ordered
+        .into_iter()
+        .enumerate()
+        .map(|(idx, opt)| {
+            opt.unwrap_or_else(|| NativeInstanceSnapshot {
+                target: targets[idx].clone(),
+                available: false,
+                error: Some("无法读取实例 MCP 配置".into()),
+                revision: String::new(),
+                entries: BTreeMap::new(),
+            })
+        })
+        .collect()
 }
 
-pub(crate) async fn read_instance_snapshot(target: &InstanceTarget) -> NativeInstanceSnapshot {
-    let result = if use_wsl_subprocess(target) {
-        read_wsl_instance(target).await
-    } else {
-        read_local_instance(target)
-    };
+fn snapshot_from_result(
+    target: InstanceTarget,
+    result: Result<(String, BTreeMap<String, NativeServerEntry>), McpError>,
+) -> NativeInstanceSnapshot {
     match result {
         Ok((revision, entries)) => NativeInstanceSnapshot {
-            target: target.clone(),
+            target,
             available: true,
             error: None,
             revision,
             entries,
         },
         Err(error) => NativeInstanceSnapshot {
-            target: target.clone(),
+            target,
             available: false,
             error: Some(error.message),
             revision: String::new(),
@@ -546,22 +591,46 @@ async fn save_local_claude_json_async(
    WSL 单一 Python 传输层（覆盖 WSL Claude 与 WSL Antigravity）
    ============================================================================ */
 
-async fn read_wsl_instance(
-    target: &InstanceTarget,
-) -> Result<(String, BTreeMap<String, NativeServerEntry>), McpError> {
-    if !preferences::valid_distribution_name(&target.distribution)
-        || target.user.is_empty()
-        || target.user.contains('\0')
+async fn read_wsl_batch(
+    group: Vec<(usize, InstanceTarget)>,
+) -> Vec<(usize, NativeInstanceSnapshot)> {
+    let Some((_, first)) = group.first() else {
+        return Vec::new();
+    };
+    let distribution = first.distribution.clone();
+    let user = first.user.clone();
+    let fail_all = |err: McpError| -> Vec<(usize, NativeInstanceSnapshot)> {
+        group
+            .iter()
+            .map(|(idx, target)| {
+                (
+                    *idx,
+                    NativeInstanceSnapshot {
+                        target: target.clone(),
+                        available: false,
+                        error: Some(err.message.clone()),
+                        revision: String::new(),
+                        entries: BTreeMap::new(),
+                    },
+                )
+            })
+            .collect()
+    };
+
+    if !preferences::valid_distribution_name(&distribution)
+        || user.is_empty()
+        || user.contains('\0')
     {
-        return Err(McpError::new(400, "WSL 实例环境信息无效"));
+        return fail_all(McpError::new(400, "WSL 实例环境信息无效"));
     }
+
     let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command
         .args([
             "--distribution",
-            &target.distribution,
+            &distribution,
             "--user",
-            &target.user,
+            &user,
             "--exec",
             "python3",
             "-u",
@@ -572,73 +641,108 @@ async fn read_wsl_instance(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|_| {
-        McpError::new(
-            503,
-            format!("WSL 发行版 {} 不可访问或未安装 python3", target.distribution),
-        )
-    })?;
-    let mut req = json!({
-        "op": "read",
-        "target": target.backend,
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            return fail_all(McpError::new(
+                503,
+                format!("WSL 发行版 {distribution} 不可访问或未安装 python3"),
+            ));
+        }
+    };
+    let batch_targets: Vec<Value> = group
+        .iter()
+        .map(|(_, target)| {
+            let mut item = json!({
+                "key": target.id,
+                "target": target.backend,
+            });
+            if target.backend == "claude" {
+                item["claudeConfigDir"] =
+                    json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
+            }
+            item
+        })
+        .collect();
+    let req = json!({
+        "op": "readBatch",
+        "targets": batch_targets,
     });
-    if target.backend == "claude" {
-        // 显式传递 claudeConfigDir（空串代表默认 $HOME/.claude.json），确保与 Rust 展示路径严格一致。
-        req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
-    }
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         let payload = serde_json::to_vec(&req).unwrap_or_default();
         let _ = stdin.write_all(&payload).await;
         drop(stdin);
     }
-    let output = tokio::time::timeout(WSL_READ_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            McpError::new(
-                504,
-                format!("读取 WSL 发行版 {} 配置超时", target.distribution),
-            )
-        })?
-        .map_err(|_| {
-            McpError::new(
+    let output = match tokio::time::timeout(WSL_READ_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(_)) => {
+            return fail_all(McpError::new(
                 503,
-                format!("无法读取 WSL 发行版 {} 配置", target.distribution),
-            )
-        })?;
+                format!("无法读取 WSL 发行版 {distribution} 配置"),
+            ));
+        }
+        Err(_) => {
+            return fail_all(McpError::new(
+                504,
+                format!("读取 WSL 发行版 {distribution} 配置超时"),
+            ));
+        }
+    };
     if !output.status.success() || output.stdout.len() > WSL_MAX_STDOUT_BYTES {
-        return Err(McpError::new(
+        return fail_all(McpError::new(
             503,
-            format!("WSL 发行版 {} 未运行或无法访问配置目录", target.distribution),
+            format!("WSL 发行版 {distribution} 未运行或无法访问配置目录"),
         ));
     }
-    let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
-        McpError::new(
-            503,
-            format!("WSL 发行版 {} 返回的 MCP 配置响应无效", target.distribution),
-        )
-    })?;
+    let response: Value = match serde_json::from_slice(&output.stdout) {
+        Ok(val) => val,
+        Err(_) => {
+            return fail_all(McpError::new(
+                503,
+                format!("WSL 发行版 {distribution} 返回的 MCP 配置响应无效"),
+            ));
+        }
+    };
     if response["ok"] != true {
         let code = response["code"].as_u64().unwrap_or(503) as u16;
-        return Err(McpError::new(
+        return fail_all(McpError::new(
             code,
             response["message"]
                 .as_str()
                 .unwrap_or("无法读取 WSL MCP 配置"),
         ));
     }
-    let revision = response["revision"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    let results_map = response["results"].as_object();
     let empty = serde_json::Map::new();
-    let map = response["mcpServers"].as_object().unwrap_or(&empty);
-    let entries = match target.backend.as_str() {
-        "claude" => parse_claude_servers_map(map),
-        "antigravity" => parse_antigravity_servers_map(map),
-        _ => BTreeMap::new(),
-    };
-    Ok((revision, entries))
+    group
+        .into_iter()
+        .map(|(idx, target)| {
+            let entry_result = results_map
+                .and_then(|m| m.get(&target.id))
+                .ok_or_else(|| McpError::new(503, "WSL MCP 批量读取缺少该实例结果"))
+                .and_then(|item| {
+                    if item["ok"] != true {
+                        let code = item["code"].as_u64().unwrap_or(503) as u16;
+                        return Err(McpError::new(
+                            code,
+                            item["message"]
+                                .as_str()
+                                .unwrap_or("无法读取 WSL MCP 配置"),
+                        ));
+                    }
+                    let revision = item["revision"].as_str().unwrap_or_default().to_owned();
+                    let map = item["mcpServers"].as_object().unwrap_or(&empty);
+                    let entries = match target.backend.as_str() {
+                        "claude" => parse_claude_servers_map(map),
+                        "antigravity" => parse_antigravity_servers_map(map),
+                        _ => BTreeMap::new(),
+                    };
+                    Ok((revision, entries))
+                });
+            (idx, snapshot_from_result(target, entry_result))
+        })
+        .collect()
 }
 
 async fn write_wsl_instance(

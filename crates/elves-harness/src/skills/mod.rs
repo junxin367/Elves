@@ -8,16 +8,17 @@
 //! - WSL 实例（WSL Claude / WSL Antigravity）在目标 WSL 内通过 Linux 软链接指向宿主机 `/mnt/<drive>/.../.agents/skills/<id>`；
 //! - 严格区分本机可写管理、远程脱敏切换与只读访问，写操作完成后失效 Codex/Claude 技能缓存并广播
 //!   `remote/settingsChanged(kind:"skills")` 刷新输入区 `/` Skill 目录，绝不触发无关模型重探。
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use super::{RejectReason, WebState, authorized, preferences};
 
@@ -39,11 +40,74 @@ use model::{
 };
 use reconcile::build_matrix_response;
 use transport::{
-    SkillSyncAction, export_instance_skill, read_all_snapshots, resolve_targets,
-    write_instance_skill,
+    CanonicalScanHint, SkillSyncAction, export_instance_skill, read_all_snapshots_with_hint,
+    resolve_targets, write_instance_skill,
 };
 
 static SKILLS_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(not(test))]
+const SKILLS_SNAPSHOT_FRESH_TTL: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const SKILLS_SNAPSHOT_FRESH_TTL: Duration = Duration::ZERO;
+
+struct CachedSkillsSnapshot {
+    loaded_at: Instant,
+    sidebar_key: Option<Vec<String>>,
+    live: Arc<LiveSkillsState>,
+}
+
+struct InflightSkillsRead {
+    started_at: Instant,
+    rx: watch::Receiver<Option<Result<Arc<LiveSkillsState>, SkillError>>>,
+}
+
+static SKILLS_READ_CACHE: OnceLock<std::sync::RwLock<HashMap<PathBuf, CachedSkillsSnapshot>>> =
+    OnceLock::new();
+static SKILLS_READ_INFLIGHT: OnceLock<std::sync::Mutex<HashMap<PathBuf, InflightSkillsRead>>> =
+    OnceLock::new();
+
+fn skills_read_cache() -> &'static std::sync::RwLock<HashMap<PathBuf, CachedSkillsSnapshot>> {
+    SKILLS_READ_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+fn skills_read_inflight() -> &'static std::sync::Mutex<HashMap<PathBuf, InflightSkillsRead>> {
+    SKILLS_READ_INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn invalidate_read_cache(state_dir: &Path) {
+    if let Ok(mut guard) = skills_read_cache().write() {
+        guard.remove(state_dir);
+    }
+}
+
+fn store_read_cache(
+    state_dir: &Path,
+    sidebar_key: Option<Vec<String>>,
+    live: &Arc<LiveSkillsState>,
+) {
+    if SKILLS_SNAPSHOT_FRESH_TTL.is_zero() {
+        return;
+    }
+    if let Ok(mut guard) = skills_read_cache().write() {
+        guard.insert(
+            state_dir.to_path_buf(),
+            CachedSkillsSnapshot {
+                loaded_at: Instant::now(),
+                sidebar_key,
+                live: live.clone(),
+            },
+        );
+    }
+}
+
+fn sorted_sidebar_key(ids: Option<&HashSet<String>>) -> Option<Vec<String>> {
+    ids.map(|set| {
+        let mut v: Vec<String> = set.iter().cloned().collect();
+        v.sort();
+        v
+    })
+}
 
 impl IntoResponse for SkillError {
     fn into_response(self) -> Response {
@@ -105,31 +169,129 @@ struct LiveSkillsState {
     canonical_display: String,
     doc: model::SkillRegistryDocument,
     rev: String,
+    resolved_paths: BTreeMap<String, PathBuf>,
     snapshots: Vec<model::NativeSkillsSnapshot>,
 }
 
-async fn load_live_state(state: &WebState, force_env: bool) -> Result<LiveSkillsState, SkillError> {
+impl LiveSkillsState {
+    fn canonical_hint(&self) -> CanonicalScanHint {
+        CanonicalScanHint {
+            canonical_root: self.canonical_root.clone(),
+            doc: self.doc.clone(),
+            resolved_paths: self.resolved_paths.clone(),
+        }
+    }
+}
+
+async fn load_live_state_uncached(
+    state: &WebState,
+    force_env: bool,
+) -> Result<(Arc<LiveSkillsState>, Option<Vec<String>>), SkillError> {
     let environments = preferences::detect(&state.controller.state_dir, force_env).await;
     let canonical_root = registry::canonical_skills_root(&environments)?;
     let state_dir = state.controller.state_dir.clone();
     let canonical_for_scan = canonical_root.clone();
-    let (doc, rev) = tokio::task::spawn_blocking(move || {
-        registry::migrate_legacy_store_if_needed(&state_dir, &canonical_for_scan);
-        registry::scan_canonical_store(&canonical_for_scan)
-    })
-    .await
-    .unwrap_or_else(|_| Err(SkillError::new(503, "读取 ~/.agents/skills 源目录失败")))?;
-    let sidebar_ids = enabled_sidebar_ids(state).await;
+    let (scan_res, sidebar_ids) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            registry::migrate_legacy_store_if_needed(&state_dir, &canonical_for_scan);
+            registry::scan_canonical_store_with_paths(&canonical_for_scan)
+        }),
+        enabled_sidebar_ids(state),
+    );
+    let (doc, rev, resolved_paths) = scan_res
+        .unwrap_or_else(|_| Err(SkillError::new(503, "读取 ~/.agents/skills 源目录失败")))?;
     let targets = resolve_targets(&environments, sidebar_ids.as_ref(), Some(&canonical_root));
-    let snapshots = read_all_snapshots(&targets).await;
+    let hint = Arc::new(CanonicalScanHint {
+        canonical_root: canonical_root.clone(),
+        doc: doc.clone(),
+        resolved_paths: resolved_paths.clone(),
+    });
+    let snapshots = read_all_snapshots_with_hint(&targets, Some(hint)).await;
     let canonical_display = format_display_path(&canonical_root);
-    Ok(LiveSkillsState {
+    let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
+    let live = Arc::new(LiveSkillsState {
         canonical_root,
         canonical_display,
         doc,
         rev,
+        resolved_paths,
         snapshots,
-    })
+    });
+    store_read_cache(&state.controller.state_dir, sidebar_key.clone(), &live);
+    Ok((live, sidebar_key))
+}
+
+async fn load_live_state(state: &WebState, force_env: bool) -> Result<Arc<LiveSkillsState>, SkillError> {
+    let (live, _) = load_live_state_uncached(state, force_env).await?;
+    Ok(live)
+}
+
+/// 面向只读查询（`read` / `detail`）的短期热缓存 + 单飞合并：
+/// 避免导航悬停预读与点击进入双发请求重复拉起 WSL，同时 `force=true` 始终绕过缓存实时重读。
+async fn load_live_state_cached(
+    state: &WebState,
+    force: bool,
+) -> Result<Arc<LiveSkillsState>, SkillError> {
+    let state_dir = state.controller.state_dir.clone();
+    if !force && !SKILLS_SNAPSHOT_FRESH_TTL.is_zero() {
+        let sidebar_ids = enabled_sidebar_ids(state).await;
+        let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
+        if let Ok(guard) = skills_read_cache().read()
+            && let Some(cached) = guard.get(&state_dir)
+            && cached.loaded_at.elapsed() < SKILLS_SNAPSHOT_FRESH_TTL
+            && cached.sidebar_key == sidebar_key
+        {
+            return Ok(cached.live.clone());
+        }
+    }
+
+    let min_started_at = force.then(Instant::now);
+    let (rx, is_owner) = {
+        let mut inflight = skills_read_inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = inflight.get(&state_dir)
+            && min_started_at.is_none_or(|min_at| existing.started_at >= min_at)
+        {
+            (existing.rx.clone(), false)
+        } else {
+            let (tx, rx) = watch::channel(None);
+            let started_at = Instant::now();
+            inflight.insert(
+                state_dir.clone(),
+                InflightSkillsRead {
+                    started_at,
+                    rx: rx.clone(),
+                },
+            );
+            let state_owned = state.clone();
+            let dir_owned = state_dir.clone();
+            tokio::spawn(async move {
+                let res = load_live_state_uncached(&state_owned, force)
+                    .await
+                    .map(|(live, _)| live);
+                let _ = tx.send(Some(res));
+                if let Ok(mut guard) = skills_read_inflight().lock()
+                    && guard
+                        .get(&dir_owned)
+                        .is_some_and(|entry| entry.started_at == started_at)
+                {
+                    guard.remove(&dir_owned);
+                }
+            });
+            (rx, true)
+        }
+    };
+    let _ = is_owner;
+    let mut rx = rx;
+    loop {
+        if let Some(res) = rx.borrow().clone() {
+            return res;
+        }
+        if rx.changed().await.is_err() {
+            return load_live_state(state, force).await;
+        }
+    }
 }
 
 fn post_commit_read_error(_: SkillError) -> SkillError {
@@ -145,6 +307,7 @@ fn require_registry_revision(payload: &Value) -> Result<&str, SkillError> {
 }
 
 async fn notify_skills_mutated(state: &WebState) {
+    invalidate_read_cache(&state.controller.state_dir);
     // 失效 Codex 与 Claude 服务端技能目录缓存，再广播独立 skillsRevision 触发输入区 `/` 目录刷新。
     state.controller.harness.invalidate_skills_cache().await;
     state.controller.claude.invalidate_skills_cache().await;
@@ -173,7 +336,7 @@ pub(super) async fn endpoint(
     match action {
         "read" => {
             let force = payload["force"].as_bool().unwrap_or(false);
-            let live = load_live_state(&state, force).await?;
+            let live = load_live_state_cached(&state, force).await?;
             state
                 .controller
                 .authorization(device, None)
@@ -198,7 +361,7 @@ pub(super) async fn endpoint(
             }
             let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
             validate_skill_id(id)?;
-            let live = load_live_state(&state, false).await?;
+            let live = load_live_state_cached(&state, false).await?;
             let entry = live
                 .doc
                 .skills
@@ -311,8 +474,8 @@ pub(super) async fn endpoint(
             let environments = preferences::detect(&state.controller.state_dir, false).await;
             let canonical_root = registry::canonical_skills_root(&environments)?;
             let canonical_for_scan = canonical_root.clone();
-            let (doc, current_registry_rev) = tokio::task::spawn_blocking(move || {
-                registry::scan_canonical_store(&canonical_for_scan)
+            let (doc, current_registry_rev, resolved_paths) = tokio::task::spawn_blocking(move || {
+                registry::scan_canonical_store_with_paths(&canonical_for_scan)
             })
             .await
             .unwrap_or_else(|_| Err(SkillError::new(503, "无法读取 ~/.agents/skills 源目录")))?;
@@ -345,9 +508,21 @@ pub(super) async fn endpoint(
                     write_codex_disable_override: true,
                 }
             };
+            let canonical_hint = CanonicalScanHint {
+                canonical_root: canonical_root.clone(),
+                doc: doc.clone(),
+                resolved_paths,
+            };
 
-            write_instance_skill(target, id, sync_action, expected_instance_rev, &authorization)
-                .await?;
+            write_instance_skill(
+                target,
+                id,
+                sync_action,
+                expected_instance_rev,
+                &authorization,
+                Some(&canonical_hint),
+            )
+            .await?;
 
             notify_skills_mutated(&state).await;
 
@@ -595,7 +770,7 @@ pub(super) async fn endpoint(
             // 原子写入唯一源目录 ~/.agents/skills/<id>
             let id_for_write = id.to_owned();
             let bundle_for_write = next_bundle.clone();
-            registry::mutate_canonical_checked(
+            let (_, doc_written, _) = registry::mutate_canonical_checked(
                 &state.controller.state_dir,
                 &live.canonical_root,
                 &live.rev,
@@ -605,8 +780,18 @@ pub(super) async fn endpoint(
                 },
             )
             .await?;
-
+            let mut updated_resolved = live.resolved_paths.clone();
             let canonical_skill_dir = registry::skill_dir(&live.canonical_root, id);
+            updated_resolved.insert(
+                id.to_owned(),
+                std::fs::canonicalize(&canonical_skill_dir).unwrap_or_else(|_| canonical_skill_dir.clone()),
+            );
+            let post_write_hint = CanonicalScanHint {
+                canonical_root: live.canonical_root.clone(),
+                doc: doc_written,
+                resolved_paths: updated_resolved,
+            };
+
             let mut synced_instances = already_linked_instances;
             let mut failed_instances = Vec::new();
             for snap in &link_targets {
@@ -619,6 +804,7 @@ pub(super) async fn endpoint(
                     },
                     &snap.revision,
                     &authorization,
+                    Some(&post_write_hint),
                 )
                 .await
                 {
@@ -640,6 +826,7 @@ pub(super) async fn endpoint(
                     },
                     &snap.revision,
                     &authorization,
+                    Some(&post_write_hint),
                 )
                 .await;
             }
@@ -740,6 +927,7 @@ pub(super) async fn endpoint(
 
             // 先清理各在线实例中的软链/Junction 与 Codex 残留禁用项，避免留下悬空断链。
             let canonical_skill_dir = registry::skill_dir(&live.canonical_root, id);
+            let delete_hint = live.canonical_hint();
             let mut cleaned = Vec::new();
             let mut failed = Vec::new();
             for snap in to_clean {
@@ -752,6 +940,7 @@ pub(super) async fn endpoint(
                     },
                     &snap.revision,
                     &authorization,
+                    Some(&delete_hint),
                 )
                 .await
                 {
@@ -894,7 +1083,7 @@ pub(super) async fn endpoint(
                 .collect();
 
             // 批量原子写入 ~/.agents/skills/<id>（中途失败自动回滚此前条目）
-            registry::mutate_canonical_checked(
+            let (_, doc_imported, _) = registry::mutate_canonical_checked(
                 &state.controller.state_dir,
                 &live.canonical_root,
                 &live.rev,
@@ -932,6 +1121,19 @@ pub(super) async fn endpoint(
 
             // 导入到 ~/.agents/skills 后，自动将原实例中的独立副本收敛替换为软链/Junction，
             // 确保磁盘上只有 ~/.agents/skills 这一份实体数据。
+            let mut imported_resolved = live.resolved_paths.clone();
+            for (id, _, _) in &prepared {
+                let dir = registry::skill_dir(&live.canonical_root, id);
+                imported_resolved.insert(
+                    id.clone(),
+                    std::fs::canonicalize(&dir).unwrap_or(dir),
+                );
+            }
+            let import_hint = CanonicalScanHint {
+                canonical_root: live.canonical_root.clone(),
+                doc: doc_imported,
+                resolved_paths: imported_resolved,
+            };
             let mut latest_revs: BTreeMap<String, String> = live
                 .snapshots
                 .iter()
@@ -962,6 +1164,7 @@ pub(super) async fn endpoint(
                         },
                         &rev,
                         &authorization,
+                        Some(&import_hint),
                     )
                     .await
                     {

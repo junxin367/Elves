@@ -338,3 +338,14 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
   assert.doesNotMatch(skillsSource, /iconName:\s*"puzzle"/, "Skills 空态图标应统一为 skillCard");
   assert.equal((skillsSource.match(/iconName:\s*"skillCard"/g) || []).length, 2);
 });
+
+test("MCP 与 Skills 设置页的悬停预读与打开读取共享在途 Promise，避免双发重复请求", () => {
+  const mcpSource = fs.readFileSync(new URL("../assets/harness/features/settings/mcp-settings.js", import.meta.url), "utf8");
+  const skillsSource = fs.readFileSync(new URL("../assets/harness/features/settings/skills-settings.js", import.meta.url), "utf8");
+  for (const [label, src] of [["mcp-settings.js", mcpSource], ["skills-settings.js", skillsSource]]) {
+    assert.match(src, /let inflightRead = null;/, `${label} 须维护共享在途读取状态`);
+    assert.match(src, /function startOrJoinSharedRead\(/, `${label} 须封装单飞共享读取`);
+    assert.match(src, /function awaitWithAbort\(/, `${label} 复用在途 Promise 时须响应独立中止信号`);
+    assert.match(src, /preload\(\)\s*\{[\s\S]*startOrJoinSharedRead\(/, `${label} preload 须写入共享在途请求`);
+  }
+});
