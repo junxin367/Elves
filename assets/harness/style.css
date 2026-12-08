@@ -2395,11 +2395,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .subagent-item.failed{color:var(--danger)}
 .subagent-icon{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;align-self:center;width:1.14286rem;height:1.14286rem;line-height:1}
 .subagent-icon>svg{display:block;width:100%;height:100%;overflow:visible}
-/* 用户确认子智能体卡片运行态保留 12 套彩色图形并增加轻缓自旋与极淡波纹环，完成态立即定格。 */
-.subagent-item.running>.subagent-icon{position:relative}
+/* 用户要求子智能体卡片运行态保留 12 套彩色图形与轻缓自旋，去除外扩波纹环（不得给 .subagent-icon 添加 ::after 等外扩圆圈动效），完成态立即定格。 */
 .subagent-item.running>.subagent-icon>svg{animation:thread-spin 6s linear infinite}
-.subagent-item.running>.subagent-icon::after{content:"";position:absolute;inset:-3px;border-radius:50%;border:1.3px solid currentColor;opacity:0;pointer-events:none;animation:subagent-live-ping 1.8s ease-out infinite}
-@keyframes subagent-live-ping{0%{transform:scale(.78);opacity:.48}100%{transform:scale(1.26);opacity:0}}
 /* 用户要求子智能体内置图标扩展为 12 套几何图形与 12 色（0～5 保留原色，6～11 新增且浅深背景均满足非文本 ≥ 3:1）。 */
 .subagent-icon[data-variant="0"]{color:#35aa87}
 .subagent-icon[data-variant="1"]{color:#df8c4f}
