@@ -7,6 +7,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[cfg(windows)]
 mod assoc;
@@ -98,6 +99,11 @@ impl PendingForeground {
         self.wait_foreground_while(|| true)
     }
 
+    /// 以自定义超时同步等待并将已启动的目标程序窗口激活到前台（如 NSIS 安装包冷启动自解压需略长于默认 3 秒）。
+    pub fn wait_foreground_with_timeout(self, timeout: Duration) -> LaunchOutcome {
+        self.wait_foreground_while_timeout(timeout, || true)
+    }
+
     /// 在 `keep_waiting()` 返回 `true` 期间等待并将目标窗口激活到前台；
     /// 提前返回 `false` 时立即中止等待且不触发任务栏闪烁（适用于连点外链时只激活最新目标）。
     #[cfg(windows)]
@@ -116,8 +122,38 @@ impl PendingForeground {
         }
     }
 
+    #[cfg(windows)]
+    pub fn wait_foreground_while_timeout(
+        self,
+        timeout: Duration,
+        keep_waiting: impl Fn() -> bool,
+    ) -> LaunchOutcome {
+        let activated = foreground::activate_while_timeout(
+            &self.snapshot,
+            self.expected_executable.as_deref(),
+            &self.additional_owner_exe_names,
+            self.child,
+            &self.title_hint,
+            self.policy,
+            timeout,
+            keep_waiting,
+        );
+        LaunchOutcome {
+            foreground: activated,
+        }
+    }
+
     #[cfg(not(windows))]
     pub fn wait_foreground_while(self, _keep_waiting: impl Fn() -> bool) -> LaunchOutcome {
+        LaunchOutcome { foreground: false }
+    }
+
+    #[cfg(not(windows))]
+    pub fn wait_foreground_while_timeout(
+        self,
+        _timeout: Duration,
+        _keep_waiting: impl Fn() -> bool,
+    ) -> LaunchOutcome {
         LaunchOutcome { foreground: false }
     }
 }

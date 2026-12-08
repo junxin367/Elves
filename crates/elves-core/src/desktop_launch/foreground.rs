@@ -400,6 +400,29 @@ pub(super) fn activate_while(
     policy: ForegroundPolicy,
     keep_waiting: impl Fn() -> bool,
 ) -> bool {
+    activate_while_timeout(
+        before,
+        expected_executable,
+        additional_owner_exe_names,
+        child,
+        title_hint,
+        policy,
+        ACTIVATE_TIMEOUT,
+        keep_waiting,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn activate_while_timeout(
+    before: &Snapshot,
+    expected_executable: Option<&Path>,
+    additional_owner_exe_names: &[String],
+    child: Option<u32>,
+    title_hint: &str,
+    policy: ForegroundPolicy,
+    timeout: Duration,
+    keep_waiting: impl Fn() -> bool,
+) -> bool {
     let expected = expected_executable.map(|path| path.to_string_lossy().to_lowercase());
     if expected.is_none() && additional_owner_exe_names.is_empty() && child.is_none() {
         return false;
@@ -410,7 +433,7 @@ pub(super) fn activate_while(
         tracked_descendants.insert(pid);
     }
     let started = Instant::now();
-    let deadline = started + ACTIVATE_TIMEOUT;
+    let deadline = started + timeout;
     let mut last = None;
     loop {
         if !keep_waiting() {

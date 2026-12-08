@@ -461,11 +461,14 @@ pub fn compute_progress_percent(downloaded: u64, total: u64) -> u8 {
     ((downloaded.saturating_mul(100)) / total).min(100) as u8
 }
 
-/// 启动本地已校验的 Windows NSIS 图形安装程序，并转交前台权限使安装向导弹至最前。
-/// NSIS 安装程序为 GUI subsystem（非控制台程序），经统一 `hidden_command` 启动不会弹出终端窗口。
-pub fn launch_installer(path: &Path) -> anyhow::Result<()> {
-    use std::process::Stdio;
+#[cfg(windows)]
+const INSTALLER_FOREGROUND_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// 启动本地已校验的 Windows NSIS 图形安装程序，并经统一桌面唤醒引擎将安装向导置前显示。
+/// 用户要求（2026-12-08）：下载完成后自动打开的安装包必须显示在电脑前台（即使用户下载期间已切往其他窗口）；
+/// 改用 `elves_core::desktop_launch::start_visible_app`（`ShellExecuteExW SW_SHOWNORMAL` + 启动前窗口快照与前台激活），
+/// 并在独立线程等待最长 8 秒以覆盖 Windows Defender 冷扫与 NSIS 固实 LZMA 自解压延迟，窗口一出现立即置前返回。
+pub fn launch_installer(path: &Path) -> anyhow::Result<()> {
     let meta = std::fs::symlink_metadata(path)
         .with_context(|| format!("找不到安装包：{}", path.display()))?;
     ensure!(meta.file_type().is_file(), "安装包路径无效");
@@ -475,19 +478,44 @@ pub fn launch_installer(path: &Path) -> anyhow::Result<()> {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
     ensure!(is_exe, "安装包必须是 Windows 可执行程序");
 
-    let child = elves_core::process::hidden_command(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("无法启动安装程序：{}", path.display()))?;
     #[cfg(windows)]
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
+    {
+        use elves_core::desktop_launch::{
+            ForegroundPolicy, LaunchAction, LaunchRequest, start_visible_app,
+        };
+        let request = LaunchRequest {
+            action: LaunchAction::Executable {
+                program: path.to_path_buf(),
+                args: Vec::new(),
+                current_dir: path.parent().map(Path::to_path_buf),
+                target_executable: Some(path.to_path_buf()),
+                additional_owner_exe_names: Vec::new(),
+                escape_wt_semicolon: false,
+                preserve_electron_isolation: false,
+            },
+            foreground_policy: ForegroundPolicy::FreshOnly,
+            title_hint: Some("Elves".into()),
+        };
+        let pending = start_visible_app(&request)
+            .with_context(|| format!("无法启动安装程序：{}", path.display()))?;
+        let _ = std::thread::Builder::new()
+            .name("elves-installer-foreground".into())
+            .spawn(move || {
+                let _ = pending.wait_foreground_with_timeout(INSTALLER_FOREGROUND_TIMEOUT);
+            });
+        Ok(())
     }
     #[cfg(not(windows))]
-    let _ = child;
-    Ok(())
+    {
+        use std::process::Stdio;
+        let _child = elves_core::process::hidden_command(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("无法启动安装程序：{}", path.display()))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
