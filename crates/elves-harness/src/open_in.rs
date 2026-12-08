@@ -387,7 +387,13 @@ fn application_icon(application: &Application) -> Option<String> {
         Some(CliSessionLaunch::Local { executable }) => executable,
         None => &application.executable,
     };
-    windows::icon_data(program)
+    windows::icon_data(program).or_else(|| {
+        if application.target == "wsl" {
+            windows::wsl_fallback_icon()
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(not(windows))]
@@ -398,6 +404,15 @@ fn application_icon(_: &Application) -> Option<String> {
 #[cfg(windows)]
 pub(super) fn explorer_icon() -> Option<String> {
     windows::file_manager_executable().and_then(|path| windows::icon_data(&path))
+}
+
+#[cfg(windows)]
+pub(super) fn wsl_icon() -> Option<String> {
+    // 用户要求 MCP 与 Skills 环境分组中的 WSL 企鹅图标与 Open in 的原生 WSL 图标统一，
+    // 优先复用 Open in 同一 wsl.exe 解析与缓存路径；若 PATH 命中无内嵌图标的 WindowsApps 桩文件，则回退到系统/安装目录 wsl.exe。
+    windows::find_application("wsl", Path::new(""))
+        .and_then(|path| windows::icon_data(&path))
+        .or_else(windows::wsl_fallback_icon)
 }
 
 fn target_entry(id: &str, label: &str, icon: Option<String>) -> Value {
@@ -1022,5 +1037,26 @@ mod tests {
             .map(|item| item["target"].as_str().unwrap())
             .collect();
         assert_eq!(non_text_ids, vec![DEFAULT_FILE_APP]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_icon_matches_open_in_wsl_target_when_available() {
+        let icon = wsl_icon();
+        if let Some(exe) = windows::find_application("wsl", Path::new("")) {
+            let app = Application {
+                target: "wsl",
+                label: "WSL",
+                executable: exe,
+                wsl_shell: None,
+                cli_session: None,
+                file: None,
+            };
+            let target_icon = application_icon(&app);
+            assert_eq!(icon, target_icon);
+            if let Some(data_url) = icon {
+                assert!(data_url.starts_with("data:image/png;base64,"));
+            }
+        }
     }
 }

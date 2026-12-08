@@ -5816,6 +5816,12 @@ async fn session(
     {
         response["openInExplorerIcon"] = json!(icon);
     }
+    // 用户要求 MCP 与 Skills 环境分组中的 WSL 企鹅图标统一为与 Open in 一致的原生 WSL 图标（不染成蓝色）；
+    // 仅返回已缓存的 PNG 数据，不含安装路径或本机信息，供本机桌面端与远程/Android 设置矩阵一致展示。
+    #[cfg(windows)]
+    if let Ok(Some(icon)) = tokio::task::spawn_blocking(open_in::wsl_icon).await {
+        response["wslIcon"] = json!(icon);
+    }
     // 代理设置和会话管理已迁移到独立管理器；Harness 不再声明管理页面或管理 API 能力。
     response["capabilities"]["management"] = json!(false);
     // 用户要求远程会话配置保留在 Elves 本机 Harness 中；仅本机桌面入口声明此能力，远程网页与 Android 始终为 false。

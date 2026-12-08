@@ -11,6 +11,7 @@ import {
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
+  nativePngIconData,
 } from "./extension-matrix-model.js";
 
 export {
@@ -24,6 +25,7 @@ export {
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
+  nativePngIconData,
 };
 
 export const SKILL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;

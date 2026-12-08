@@ -34,6 +34,13 @@ export function distroIconName(distribution = "") {
   return "wsl";
 }
 
+// 用户要求 MCP 与 Skills 分组里的 WSL 企鹅图标与 Open in 的原生 WSL 图标统一；
+// 仅接受后端返回的安全 PNG data URL（与 open-in.js 口径一致），缺失或非法时回退内置矢量图标。
+export function nativePngIconData(value) {
+  return typeof value === "string" && value.length <= 200000
+    && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(value) ? value : null;
+}
+
 export function groupInstancesByEnv(instances = []) {
   const groups = [];
   for (const inst of instances) {

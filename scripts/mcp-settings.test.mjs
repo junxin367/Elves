@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 
 import {
@@ -14,6 +15,7 @@ import {
   instanceColumnWidth,
   isIconOnlyHeader,
   maskUrlQuery,
+  nativePngIconData,
   parseArgsText,
   validateMcpDraft,
 } from "../assets/harness/features/settings/mcp-header-model.js";
@@ -338,4 +340,24 @@ test("MCP 编辑与导入弹窗默认不渲染底部 2 个空错误占位元素�
   } finally {
     restore();
   }
+});
+
+test("MCP 环境分组 WSL 企鹅图标统一复用原生 wslIcon 且不染成蓝色", () => {
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  assert.equal(nativePngIconData(validPng), validPng);
+  assert.equal(nativePngIconData("data:image/svg+xml;base64,PHN2Zz4="), null);
+  assert.equal(nativePngIconData("javascript:alert(1)"), null);
+  assert.equal(nativePngIconData(""), null);
+
+  const mcpSource = fs.readFileSync(new URL("../assets/harness/features/settings/mcp-settings.js", import.meta.url), "utf8");
+  assert.match(mcpSource, /nativePngIconData\(session\?\.wslIcon\)/);
+  assert.equal((mcpSource.match(/\.append\(renderEnvGroupIcon\(group\)\)/g) || []).length, 2, "桌面表头与移动端分组应同时复用原生 WSL 图标渲染");
+
+  const css = fs.readFileSync(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  const desktopWslRule = css.match(/\.mcp-group-pill\[data-env=wsl\]\{[^}]*\}/)?.[0] || "";
+  const mobileWslRule = css.match(/\.mcp-mobile-env-glyph\[data-env=wsl\]\{[^}]*\}/)?.[0] || "";
+  assert.ok(desktopWslRule && !desktopWslRule.includes("--info"), "桌面 WSL 分组条不得使用蓝色 var(--info)");
+  assert.ok(mobileWslRule && !mobileWslRule.includes("--info"), "移动端 WSL 分组图标不得使用蓝色 var(--info)");
+  assert.match(css, /\.mcp-group-pill>\.ui-icon,\.mcp-group-pill>\.mcp-env-native-icon\{width:12px;height:12px/);
+  assert.match(css, /\.mcp-mobile-env-glyph>\.ui-icon,\.mcp-mobile-env-glyph>\.mcp-env-native-icon\{width:12px;height:12px/);
 });

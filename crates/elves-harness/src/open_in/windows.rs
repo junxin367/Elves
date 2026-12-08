@@ -464,6 +464,17 @@ pub(super) fn icon_data(path: &Path) -> Option<String> {
     encoded
 }
 
+pub(super) fn wsl_fallback_icon() -> Option<String> {
+    let candidates = [
+        std::env::var_os("WINDIR").map(|base| PathBuf::from(base).join(r"System32\wsl.exe")),
+        std::env::var_os("ProgramFiles").map(|base| PathBuf::from(base).join(r"WSL\wsl.exe")),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find_map(|path| executable(path).and_then(|exe| icon_data(&exe)))
+}
+
 pub(super) fn default_app_icon(path: &Path) -> Option<String> {
     use crate::desktop_launch::{resolve_file_association_app_id, resolve_file_association_executable};
     // 必须展示默认应用而非文档类型图标或文件缩略图；部分商店应用只返回应用 ID，没有关联 EXE。

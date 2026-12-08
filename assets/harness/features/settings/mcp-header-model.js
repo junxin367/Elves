@@ -11,6 +11,7 @@ import {
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
+  nativePngIconData,
 } from "./extension-matrix-model.js";
 
 export {
@@ -24,6 +25,7 @@ export {
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
+  nativePngIconData,
 };
 
 export const MCP_ID_PATTERN = /^[a-zA-Z0-9._@-]{1,128}$/;

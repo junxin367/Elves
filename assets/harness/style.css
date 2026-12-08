@@ -4250,13 +4250,16 @@ body{font-weight:var(--ui-font-weight,400)}
 /* 方案 B+ 恒定 48px 表头（Row 1 21px 环境图标分组条默认常驻 + Row 2 27px 实例列头） */
 .mcp-table thead th.mcp-group-start,.mcp-table tbody td.mcp-group-start{border-left:1px solid var(--line)}
 .mcp-table thead th.mcp-col-group{height:21px;padding:4px 5px 1px;border-bottom:0;text-align:center;line-height:1}
+/* 用户要求 WSL 企鹅图标统一使用原色原生 WSL 图标且不得染成蓝色（之前 var(--info) 蓝色严重影响效果），
+ * 回退矢量企鹅亦保持中性色，仅 Ubuntu / Debian 保留各自发行版配色；原生 PNG 与 .ui-icon 同保持 12px 整数对齐以维持 48px 表头恒高。 */
 .mcp-group-pill{display:flex;align-items:center;justify-content:center;width:100%;height:16px;border-radius:4px;background:color-mix(in srgb,var(--text) 4.5%,transparent);color:var(--muted);cursor:default}
-.mcp-group-pill[data-env=wsl]{background:color-mix(in srgb,var(--info) 11%,transparent);color:var(--info)}
+.mcp-group-pill[data-env=wsl]{background:color-mix(in srgb,var(--text) 4.5%,transparent);color:var(--text-secondary)}
 .mcp-group-pill[data-distro=ubuntu]{background:color-mix(in srgb,#e95420 14%,transparent);color:#e95420}
 .mcp-group-pill[data-distro=debian]{background:color-mix(in srgb,#d70a53 14%,transparent);color:#d70a53}
 :root[data-theme=light] .mcp-group-pill[data-distro=ubuntu]{color:#c84416}
 :root[data-theme=light] .mcp-group-pill[data-distro=debian]{color:#b80d48}
-.mcp-group-pill>.ui-icon{width:12px;height:12px}
+.mcp-group-pill>.ui-icon,.mcp-group-pill>.mcp-env-native-icon{width:12px;height:12px;flex-shrink:0}
+.mcp-group-pill>.mcp-env-native-icon{display:block;object-fit:contain}
 
 .mcp-table thead th.mcp-col-inst{height:27px;text-align:center;padding:1px 4px 5px;border-bottom:1px solid var(--line);line-height:1}
 .mcp-inst-head{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:20px;max-width:100%;padding:0 5px;border-radius:6px;cursor:default;line-height:1;transition:background-color var(--duration-control,150ms)}
@@ -4334,12 +4337,14 @@ body{font-weight:var(--ui-font-weight,400)}
 /* 手机端按环境图标轻分组，每个实例胶囊仅保留勾选框与品牌图标（不显示实例名称与环境文字）。 */
 .mcp-mobile-env-group{display:inline-flex;align-items:center;gap:6px;padding:3px 6px 3px 5px;border:1px solid color-mix(in srgb,var(--line) 75%,transparent);border-radius:10px;background:color-mix(in srgb,var(--side) 55%,var(--bg))}
 .mcp-mobile-env-glyph{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:4px;color:var(--muted);flex-shrink:0}
-.mcp-mobile-env-glyph[data-env=wsl]{color:var(--info)}
+/* 与桌面表头保持一致：WSL 企鹅图标不染成蓝色，回退矢量保持中性色。 */
+.mcp-mobile-env-glyph[data-env=wsl]{color:var(--text-secondary)}
 .mcp-mobile-env-glyph[data-distro=ubuntu]{color:#e95420}
 .mcp-mobile-env-glyph[data-distro=debian]{color:#d70a53}
 :root[data-theme=light] .mcp-mobile-env-glyph[data-distro=ubuntu]{color:#c84416}
 :root[data-theme=light] .mcp-mobile-env-glyph[data-distro=debian]{color:#b80d48}
-.mcp-mobile-env-glyph>.ui-icon{width:12px;height:12px}
+.mcp-mobile-env-glyph>.ui-icon,.mcp-mobile-env-glyph>.mcp-env-native-icon{width:12px;height:12px;flex-shrink:0}
+.mcp-mobile-env-glyph>.mcp-env-native-icon{display:block;object-fit:contain}
 .mcp-inst-pill{position:relative;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 9px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:var(--composer-bg,var(--bg));color:var(--text-secondary);font-size:var(--control-font-size-sm,12px);cursor:pointer;transition:background-color var(--duration-control,150ms),border-color var(--duration-control,150ms),color var(--duration-control,150ms)}
 .mcp-inst-pill.is-icon-only{gap:5px;padding:0 8px}
 .mcp-inst-pill>.ui-icon{width:15px;height:15px}

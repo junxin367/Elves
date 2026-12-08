@@ -27,7 +27,7 @@ import { privateInputScope } from "../session/capabilities.js";
 import {
   MCP_NARROW_CONTAINER_PX, distroIconName, distroKey, enabledCountForInstance, enabledCountForServer,
   filterMcpServers, formatServerTargetPreview, groupInstancesByEnv, instanceColumnWidth,
-  instanceDisplayLabel, isIconOnlyHeader,
+  instanceDisplayLabel, isIconOnlyHeader, nativePngIconData,
 } from "./mcp-header-model.js";
 import { openMcpEditModal, openMcpImportModal, openMcpPreviewModal } from "./mcp-modals.js";
 import { subscribeSharedSettings } from "./shared-state.js";
@@ -95,6 +95,27 @@ function formatSyncReportSuffix(report) {
     parts.push(`${report.failed.length} 个实例同步失败`);
   }
   return parts.length ? `（${parts.join("，")}）` : "";
+}
+
+function renderEnvGroupIcon(group) {
+  const iconName = group.isWsl ? distroIconName(group.distro) : "win";
+  // 用户要求 MCP 与 Skills 分组里的 WSL 企鹅图标统一使用与 Open in 一致的原生 WSL 图标，且不染成蓝色；
+  // Ubuntu/Debian 保留各自发行版图标，原生 PNG 缺失或加载失败时回退中性色内置企鹅矢量图标。
+  if (iconName === "wsl") {
+    const nativeSrc = nativePngIconData(session?.wslIcon);
+    if (nativeSrc) {
+      const image = element("img", "mcp-env-native-icon");
+      image.alt = "";
+      image.setAttribute("aria-hidden", "true");
+      image.addEventListener("error", () => {
+        if (typeof image.replaceWith === "function") image.replaceWith(icon("wsl"));
+        else image.parentElement?.replaceChildren(icon("wsl"));
+      }, { once: true });
+      image.src = nativeSrc;
+      return image;
+    }
+  }
+  return icon(iconName);
 }
 
 export function mountMcpSettings(host) {
@@ -656,7 +677,7 @@ export function mountMcpSettings(host) {
       if (group.isWsl) pill.dataset.distro = distroKey(group.distro);
       pill.setAttribute("data-tip-title", group.isWsl ? `WSL · ${group.distro}` : "Windows");
       pill.setAttribute("data-tip-text", `该环境下共 ${group.items.length} 个已接入实例`);
-      pill.append(icon(group.isWsl ? distroIconName(group.distro) : "win"));
+      pill.append(renderEnvGroupIcon(group));
       th.append(pill);
       groupRow.append(th);
     });
@@ -867,7 +888,7 @@ export function mountMcpSettings(host) {
         if (group.isWsl) envGlyph.dataset.distro = distroKey(group.distro);
         envGlyph.setAttribute("aria-hidden", "true");
         envGlyph.setAttribute("data-tip-title", group.isWsl ? `WSL · ${group.distro}` : "Windows");
-        envGlyph.append(icon(group.isWsl ? distroIconName(group.distro) : "win"));
+        envGlyph.append(renderEnvGroupIcon(group));
         envGroup.append(envGlyph);
 
         for (const inst of group.items) {

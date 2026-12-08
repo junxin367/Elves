@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 
 import {
@@ -12,6 +13,7 @@ import {
   groupInstancesByEnv,
   instanceColumnWidth,
   isIconOnlyHeader,
+  nativePngIconData,
   validateSkillDraft,
 } from "../assets/harness/features/settings/skills-header-model.js";
 import { openSkillEditModal, openSkillImportModal } from "../assets/harness/features/settings/skills-modals.js";
@@ -321,4 +323,18 @@ test("Skill 编辑与导入弹窗默认不渲染底部 2 个空错误占位元�
   } finally {
     restore();
   }
+});
+
+test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL 图标复用原生 wslIcon", () => {
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  assert.equal(nativePngIconData(validPng), validPng);
+
+  const instanceSettings = fs.readFileSync(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8");
+  assert.match(instanceSettings, /\{\s*id:\s*"skills",\s*label:\s*"Skills",\s*icon:\s*"skillCard"\s*\}/);
+
+  const skillsSource = fs.readFileSync(new URL("../assets/harness/features/settings/skills-settings.js", import.meta.url), "utf8");
+  assert.match(skillsSource, /nativePngIconData\(session\?\.wslIcon\)/);
+  assert.equal((skillsSource.match(/\.append\(renderEnvGroupIcon\(group\)\)/g) || []).length, 2, "桌面表头与移动端分组应同时复用原生 WSL 图标渲染");
+  assert.doesNotMatch(skillsSource, /iconName:\s*"puzzle"/, "Skills 空态图标应统一为 skillCard");
+  assert.equal((skillsSource.match(/iconName:\s*"skillCard"/g) || []).length, 2);
 });

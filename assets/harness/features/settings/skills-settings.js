@@ -38,6 +38,7 @@ import {
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
+  nativePngIconData,
 } from "./skills-header-model.js";
 import { openSkillDetailModal, openSkillEditModal, openSkillImportModal } from "./skills-modals.js";
 import { subscribeSharedSettings } from "./shared-state.js";
@@ -104,6 +105,27 @@ function formatSyncReportSuffix(report) {
     parts.push(`${report.failed.length} 个实例同步失败`);
   }
   return parts.length ? `（${parts.join("，")}）` : "";
+}
+
+function renderEnvGroupIcon(group) {
+  const iconName = group.isWsl ? distroIconName(group.distro) : "win";
+  // 用户要求 MCP 与 Skills 分组里的 WSL 企鹅图标统一使用与 Open in 一致的原生 WSL 图标，且不染成蓝色；
+  // Ubuntu/Debian 保留各自发行版图标，原生 PNG 缺失或加载失败时回退中性色内置企鹅矢量图标。
+  if (iconName === "wsl") {
+    const nativeSrc = nativePngIconData(session?.wslIcon);
+    if (nativeSrc) {
+      const image = element("img", "mcp-env-native-icon");
+      image.alt = "";
+      image.setAttribute("aria-hidden", "true");
+      image.addEventListener("error", () => {
+        if (typeof image.replaceWith === "function") image.replaceWith(icon("wsl"));
+        else image.parentElement?.replaceChildren(icon("wsl"));
+      }, { once: true });
+      image.src = nativeSrc;
+      return image;
+    }
+  }
+  return icon(iconName);
 }
 
 export function mountSkillsSettings(host) {
@@ -672,7 +694,7 @@ export function mountSkillsSettings(host) {
       if (group.isWsl) pill.dataset.distro = distroKey(group.distro);
       pill.setAttribute("data-tip-title", group.isWsl ? `WSL · ${group.distro}` : "Windows");
       pill.setAttribute("data-tip-text", group.items.map(i => i.name).join(" / "));
-      pill.append(icon(group.isWsl ? distroIconName(group.distro) : "win"));
+      pill.append(renderEnvGroupIcon(group));
       th.append(pill);
       groupRow.append(th);
     });
@@ -905,7 +927,7 @@ export function mountSkillsSettings(host) {
         if (group.isWsl) envGlyph.dataset.distro = distroKey(group.distro);
         envGlyph.setAttribute("aria-hidden", "true");
         envGlyph.setAttribute("data-tip-title", group.isWsl ? `WSL · ${group.distro}` : "Windows");
-        envGlyph.append(icon(group.isWsl ? distroIconName(group.distro) : "win"));
+        envGlyph.append(renderEnvGroupIcon(group));
         envGroup.append(envGlyph);
 
         for (const inst of group.items) {
@@ -991,7 +1013,8 @@ export function mountSkillsSettings(host) {
       countLabel.textContent = "0 个 Skill";
       const block = createStateBlock({
         kind: "empty",
-        iconName: "puzzle",
+        // 用户要求设置里 Skills 图标统一为双层技能卡 skillCard（与左侧设置菜单及会话技能行保持一致）。
+        iconName: "skillCard",
         title: "暂无可同步的会话实例",
         description: "请先在「设置 → 会话实例」确认至少已安装并就绪 Codex、Claude 或 Antigravity 实例。",
       });
@@ -1022,7 +1045,7 @@ export function mountSkillsSettings(host) {
       }
       const block = createStateBlock({
         kind: "empty",
-        iconName: "puzzle",
+        iconName: "skillCard",
         title: "还没有统一纳管的 Skill",
         description: isRemoteMasked()
           ? "请在 Elves 本机端导入或添加 Skill 到 ~/.agents/skills/，之后即可在远程端快速切换实例软链接。"
