@@ -179,8 +179,8 @@ export function icon(name) {
     ubuntu: '<circle cx="12" cy="12" r="6" stroke-width="2"/><circle cx="12" cy="4.5" r="2" fill="currentColor" stroke="none"/><circle cx="5.5" cy="16" r="2" fill="currentColor" stroke="none"/><circle cx="18.5" cy="16" r="2" fill="currentColor" stroke="none"/>',
     debian: '<path d="M12 4a8 8 0 1 1-6.5 12.6A5.2 5.2 0 1 1 15 11.2a2.6 2.6 0 1 1-4.5 1.8" stroke-width="2.1"/>',
     code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14"/>',
-    // OPT-011：多源内容引用图标与原文定位跳转图标。
-    quote: '<path d="M10 11H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v6c0 2.8-1.6 4.8-4.5 5.5"/><path d="M20 11h-4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v6c0 2.8-1.6 4.8-4.5 5.5"/>',
+    // OPT-011：多源内容引用图标与原文定位跳转图标；用户选定方案 F（对话气泡引号），与复制图标视觉重量对齐。
+    quote: '<path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M10.2 9.2 8.8 13M15.2 9.2 13.8 13"/>',
     locate: '<path d="M7 17 17 7M9 7h8v8"/>'
   };
   const node = element("span", "ui-icon");
