@@ -15,7 +15,7 @@ import {
   replaceAsyncQuestions, replaceBlockingRequests, requestsSnapshotIsVersioned, setApprovalSignature,
   setQuestionReceipt
 } from "./approval-state.js";
-import { approvalsAllowed, privateInputScope, threadReadOnly } from "./session/capabilities.js";
+import { approvalsAllowed, backendConnected, privateInputScope, threadReadOnly } from "./session/capabilities.js";
 
 function replaceRequestSnapshot(target, state) {
   replaceBlockingRequests(target, state.requests);
@@ -137,7 +137,8 @@ export function invalidateBlockingRequests(id, requestId, resolved = false, pane
 export async function submitBlockingRequest(requestThreadId, request, action, value,
   identity = blockingApprovalIdentity(requestThreadId, request), options = null) {
   const activeThread = options?.thread || readMainSessionState().thread;
-  if (!connected || threadReadOnly(requestThreadId) || !approvalsAllowed() || activeThread?.id !== requestThreadId) return;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : connected;
+  if (!targetOnline || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId) || activeThread?.id !== requestThreadId) return;
   const current = (activeThread.requests || []).find(value => value.id === request.id && value.method === request.method);
   if (!current || blockingApprovalIdentity(requestThreadId, current) !== identity) return;
   const deviceId = session.device.id, key = approvalReplyKey(requestThreadId, request, deviceId);
@@ -262,7 +263,8 @@ export async function recoverQuestionReceipts() {
 export async function submitAsyncQuestion(requestThreadId, request, answers,
   { skip = false, thread: targetThread = null, onRefresh = null, onReload = null } = {}) {
   const activeThread = targetThread || readMainSessionState().thread;
-  if (!connected || threadReadOnly(requestThreadId) || !approvalsAllowed() || activeThread?.id !== requestThreadId) return;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : connected;
+  if (!targetOnline || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId) || activeThread?.id !== requestThreadId) return;
   const key = JSON.stringify([session.device.id, requestThreadId, request.id]);
   if (questionReplyReceipts.has(key) || request.params?.submissionState) return;
   const record = { id: randomId(), deviceId: session.device.id, threadId: requestThreadId,

@@ -514,12 +514,12 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
 test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发送并提示明确原因", () => {
   // 直接核对 session-composer.js 源码中的业务只读与离线分离约束，确保未将 !connected 混入编辑框 disabled / 只读文案
   assert.match(sessionComposerSource, /const isPromptReadOnly = \(\) => \{/);
-  assert.match(sessionComposerSource, /const isReadOnly = \(\) => !connected \|\| isPromptReadOnly\(\);/);
+  assert.match(sessionComposerSource, /const isReadOnly = \(\) => !isPaneConnected\(\) \|\| isPromptReadOnly\(\);/);
   assert.match(sessionComposerSource, /isReadOnly: \(\) => isPromptReadOnly\(\),/);
   assert.match(sessionComposerSource, /if \(blockedBy === "offline"\) sendBtn\.title = "连接中断，恢复连接后可发送";/);
-  assert.match(sessionComposerSource, /: !connected \? "连接已中断，可继续编辑草稿，恢复连接后发送…"/);
+  assert.match(sessionComposerSource, /: !\(typeof paneOnline === "boolean" \? paneOnline : connected\) \? "连接已中断，可继续编辑草稿，恢复连接后发送…"/);
   assert.match(sessionComposerSource, /if \(readOnly\) \{\s*const keepReadOnlyTips =/);
-  assert.match(sessionComposerSource, /if \(!connected\) return \{ handled: false \};/);
+  assert.match(sessionComposerSource, /if \(!isPaneConnected\(\)\) return \{ handled: false \};/);
   assert.match(sessionComposerSource, /连接已中断，恢复连接后可修改定时发送/);
 });
 

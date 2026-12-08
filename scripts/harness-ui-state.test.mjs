@@ -14427,7 +14427,8 @@ test("会话内容过程图标升级（星轨进行中、方案 A 无框终态�
   assert.match(styleCss, /@media\(prefers-reduced-motion:reduce\)\{:is\(\.command-group\.running,\.tool-item\.running,\.skill-read-item\.running\) \.skill-card-glow\{animation:none;opacity:\.28\}/);
   assert.match(styleCss, /\.context-compaction\[role=status\] \.compaction-arrow-top\{animation:compaction-converge-top/);
   assert.match(styleCss, /\.subagent-item\.running>\.subagent-icon>svg\{animation:thread-spin 6s linear infinite\}/);
-  assert.match(styleCss, /\.subagent-item\.running>\.subagent-icon::after\{[^}]*animation:subagent-live-ping/);
+  assert.doesNotMatch(styleCss, /\.subagent-item\.running>\.subagent-icon::after/);
+  assert.doesNotMatch(styleCss, /subagent-live-ping/);
 });
 
 test("技能读取行（renderSkillReadItem）读取中与终态共用 skillCard 且流式刷新复用图标节点", async () => {
@@ -17304,7 +17305,7 @@ test("其他 Codex 持有时原编辑器隐藏，提示仅提供重试且保留�
   assert.equal(h.context.threadOwnedElsewhere(), false, "服务端未报告占用时不显示提示");
 });
 
-test("外部占用仅限制当前会话，新建及侧栏菜单仍遵守设备只读和离线限制", () => {
+test("外部占用与单会话局部只读均仅限制当前会话，新建及侧栏菜单仅遵守设备只读和离线限制", () => {
   const h = threadOwnershipHarness(), newChat = { disabled: true }, rowMenu = { disabled: true };
   h.nodes.set("#new-chat", newChat); h.context.sidebarBusy = false;
   h.context.document.querySelectorAll = () => [rowMenu];
@@ -17315,8 +17316,9 @@ test("外部占用仅限制当前会话，新建及侧栏菜单仍遵守设备�
   assert.equal(newChat.disabled, true); assert.equal(rowMenu.disabled, true);
   h.context.session.readOnly = false; h.context.connected = false; apply();
   assert.equal(newChat.disabled, true); assert.equal(rowMenu.disabled, true);
+  // 非外部占用的单会话局部只读（如子智能体、缺失会话、已过期临时侧边）也不得连坐禁用全局新建和侧栏行菜单。
   h.context.connected = true; h.context.thread.externalWriter = false; apply();
-  assert.equal(newChat.disabled, true); assert.equal(rowMenu.disabled, true);
+  assert.equal(newChat.disabled, false); assert.equal(rowMenu.disabled, false);
 });
 
 test("占用重试只核对一次，仍被持有时保留提示和原输入", async () => {
@@ -33831,21 +33833,24 @@ test("文件树、变更列表与远程设备列表原位复用防闪烁：目�
   assert.equal(revoked[0].lastSeenAtMs, 999);
 });
 
-test("只读会话侧栏“…”禁用态对齐与二级子菜单原位同步：renderSidebar 不翻转 disabled，skipUnchanged 同步已展开二级子菜单", () => {
-  // 1) 侧栏 .row-menu-button 的禁用态须与 composer.js 一致：只读非占用会话直接为 disabled=true，占用态保持可用。
+test("只读会话侧栏“…”禁用态对齐与二级子菜单原位同步：仅设备只读或离线禁用，单会话局部只读不连坐全侧栏", () => {
+  // 1) 侧栏 .row-menu-button 的禁用态须与 shell.js 一致：单会话局部只读（如子智能体/缺失/外部占用）保留侧栏行菜单可用，
+  // 仅设备级 session.readOnly === true 或离线时禁用，避免与 updateComposer 交替翻转闪烁。
   const h = recentSidebarHarness();
-  let ownedElsewhere = false;
-  h.context.threadOwnedElsewhere = () => ownedElsewhere;
-  h.context.threadReadOnly = () => true;
   h.context.connected = true;
   h.context.sidebarBusy = false;
+  h.context.session.readOnly = false;
   h.context.renderSidebar();
   const rowMenuBtn = h.root.querySelector(".row-menu-button");
   assert.ok(rowMenuBtn, "存在侧栏行菜单按钮");
-  assert.equal(rowMenuBtn.disabled, true, "只读且非外部占用会话下，侧栏渲染直接禁用行菜单，避免与 updateComposer 交替翻转闪烁");
-  ownedElsewhere = true;
+  assert.equal(rowMenuBtn.disabled, false, "设备可写且在线时，即便主面板处于局部只读会话也不应连坐禁用全侧栏行菜单");
+  h.context.session.readOnly = true;
   h.context.renderSidebar();
-  assert.equal(rowMenuBtn.disabled, false, "仅因外部占用只读时保留侧栏行菜单可用");
+  assert.equal(h.root.querySelector(".row-menu-button"), null, "设备级只读时隐藏侧栏行菜单");
+  h.context.session.readOnly = false;
+  h.context.connected = false;
+  h.context.renderSidebar();
+  assert.equal(h.root.querySelector(".row-menu-button")?.disabled, true, "全局离线时直接禁用侧栏行菜单");
 
   // 2) 通用弹层 skipUnchanged：父项未变时保持父按钮与子按钮原位并更新子按钮回调；静态子菜单内容变化时自动刷新子菜单。
   const ph = sessionFilterPopupHarness();
@@ -56582,4 +56587,795 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
   });
   await Promise.all([oldPollPromise, newPollPromise]);
   assert.equal(goalCtx.goalEditPendingFor("thread-a"), null);
+});
+
+test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面板隔离与压缩失败提示归属隔离", async () => {
+  const source = await loadHarnessAppSource();
+  const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const sessionObj = { device: { id: "dev-r1" }, capabilities: {} };
+
+  // 1) 新建会话慢回执查回执期间切走再切回原新建页（selectionVersion 自增）仍自动切入新会话
+  const selectedCreated = [];
+  const pendingApiCalls = [];
+  let mainState = {
+    selectedId: null,
+    creating: true,
+    selectionToken: "tok-1",
+    selectionVersion: 1,
+    goalVersion: 1,
+  };
+  let curProject = "proj-1";
+  let curBackend = "codex";
+  let curInstanceId = "codex:local";
+  const pendingCtx = rawVm.createContext({
+    Map, Set, WeakMap, WeakSet, Array, Object, JSON, Promise, Error, Date, Number, RegExp, Math,
+    console, setTimeout, clearTimeout, queueMicrotask,
+    session: sessionObj,
+    connected: true,
+    recoveryGeneration: 1,
+    get creationProject() { return curProject; },
+    get creationBackend() { return curBackend; },
+    get creationInstanceId() { return curInstanceId; },
+    readMainSessionState: () => mainState,
+    privateInputScope: () => "scope-r1",
+    receiptSurface: "main",
+    receiptSurfaceForLocation: () => "main",
+    receiptBelongsHere: () => true,
+    receiptOwnerKey: payload => {
+      if (payload?.threadId) return JSON.stringify(["thread", payload.threadId]);
+      if (!payload || !("projectId" in payload || "backend" in payload)) return null;
+      return JSON.stringify(["new", payload.backend || "codex", payload.instanceId || "codex:local", payload.projectId || ""]);
+    },
+    receiptInView: rec => {
+      const target = mainState.selectedId
+        ? { threadId: mainState.selectedId }
+        : (mainState.creating ? { backend: curBackend, instanceId: curInstanceId, projectId: curProject } : null);
+      return pendingCtx.receiptOwnerKey(rec?.payload) === pendingCtx.receiptOwnerKey(target);
+    },
+    captureReceiptOwner: payload => ({ payload, deviceId: sessionObj.device.id, operationScope: "scope-r1", receiptSurface: "main" }),
+    receiptNotice: () => {},
+    beginReceiptActivity: () => { const f = () => {}; f.rebind = () => {}; return f; },
+    threadActionReadOnly: () => false,
+    goalComposerAction: () => false,
+    queuedEditActions: new Set(),
+    antigravityThreadId: () => false,
+    claudeThreadId: () => false,
+    randomId: () => "req-create-1",
+    receiptResultState: r => r?.state || "unknown",
+    operationErrorState: () => "failed",
+    reserveReceipt: () => () => {},
+    receiptById: id => (activePendingRec?.id === id ? activePendingRec : null),
+    savePending: (rec) => { activePendingRec = rec || null; },
+    retryReceipt: () => {},
+    submittedDrafts: new WeakMap(),
+    snapshotDraft: () => ({ text: "hello", skills: [], attachments: [], quotes: [], goalMode: null }),
+    clearSubmittedDraft: () => {},
+    recoverFailedInput: async () => {},
+    restorePrivateInputs: async () => {},
+    recoveryStorageMessage: e => e?.message || "err",
+    smallInputStorageRecord: () => true,
+    recoveryStore: { activate: async () => {}, put: async () => {} },
+    setRecoveryScope: () => {},
+    confirmPendingSend: async () => null,
+    selectCreatedThread: async id => { selectedCreated.push(id); },
+    updateComposer: () => {},
+    scheduleMessages: () => {},
+    reloadThread: async () => {},
+    applyQueuedSendResult: () => {},
+    selectThread: async () => {},
+    getSubscribedConversationPanes: () => [],
+    dispatchToSubscribedPanes: () => {},
+    api: (path, payload, id) => {
+      const d = deferred();
+      pendingApiCalls.push({ path, payload, id, deferred: d });
+      return d.promise;
+    },
+  });
+  let activePendingRec = null;
+  rawVm.runInContext(source.moduleText("features/conversation/pending.js"), pendingCtx);
+
+  const createRec = {
+    id: "slow-create-1",
+    action: "create",
+    deviceId: sessionObj.device.id,
+    operationScope: "scope-r1",
+    receiptSurface: "main",
+    selectionToken: "tok-1",
+    payload: { projectId: "proj-1", backend: "codex", instanceId: "codex:local", prompt: "hi" },
+  };
+  activePendingRec = createRec;
+  const pollPromise = pendingCtx.resolvePending(createRec);
+  assert.equal(pendingApiCalls.length, 1);
+  // 查回执在途时切到会话 B 再切回原新建页：selectionToken 与 selectionVersion 均改变
+  mainState = { ...mainState, selectedId: "thread-b", creating: false, selectionToken: "tok-2", selectionVersion: 2 };
+  mainState = { ...mainState, selectedId: null, creating: true, selectionToken: "tok-3", selectionVersion: 3 };
+  pendingApiCalls[0].deferred.resolve({
+    requestId: "slow-create-1",
+    state: "completed",
+    result: { threadId: "created-thread-1", turnId: "turn-1" },
+  });
+  await pollPromise;
+  assert.deepEqual(selectedCreated, ["created-thread-1"],
+    "慢回执查回执在途期间切走再切回原新建页时，仍应自动切入新建会话而非滞留空白新建页");
+
+  // 兄弟路径：mutate("create") 失败但已建出 threadId，在途切走再切回原新建页仍切入；停留在其他项目则不误切
+  const mutatePromise1 = pendingCtx.mutate("create", { projectId: "proj-1", backend: "codex", instanceId: "codex:local", prompt: "hi" });
+  mainState = { ...mainState, selectedId: "thread-b", creating: false, selectionToken: "tok-4", selectionVersion: 4 };
+  mainState = { ...mainState, selectedId: null, creating: true, selectionToken: "tok-5", selectionVersion: 5 };
+  pendingApiCalls[1].deferred.resolve({
+    requestId: pendingApiCalls[1].id,
+    state: "failed",
+    result: { threadId: "created-on-fail-1", message: "首轮失败" },
+  });
+  await assert.rejects(mutatePromise1, /首轮失败/);
+  assert.deepEqual(selectedCreated, ["created-thread-1", "created-on-fail-1"],
+    "mutate(create) 在途切走再切回原新建页时，失败但已建出 threadId 仍应切入");
+
+  const mutatePromise2 = pendingCtx.mutate("create", { projectId: "proj-1", backend: "codex", instanceId: "codex:local", prompt: "hi" });
+  curProject = "proj-2";
+  mainState = { ...mainState, selectedId: null, creating: true, selectionToken: "tok-6", selectionVersion: 6 };
+  pendingApiCalls[2].deferred.resolve({
+    requestId: pendingApiCalls[2].id,
+    state: "failed",
+    result: { threadId: "created-on-fail-2", message: "首轮失败2" },
+  });
+  await assert.rejects(mutatePromise2, /首轮失败2/);
+  assert.deepEqual(selectedCreated, ["created-thread-1", "created-on-fail-1"],
+    "切去其他项目的新建页时不得误强切入原项目新建的会话");
+
+  // 2) 队列重排预览按 threadId 隔离 + 3) 主面板重绘不打断侧边面板队列拖拽
+  const makeEl = (tag = "div") => ({
+    tagName: tag.toUpperCase(),
+    dataset: {},
+    style: {},
+    children: [],
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {},
+    removeAttribute() {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+    hasPointerCapture: () => false,
+    releasePointerCapture() {},
+  });
+  const mainQueuedArea = makeEl("div");
+  const sideQueuedArea = makeEl("div");
+  const mainPaneObj = { id: "main", primaryMain: true, threadId: "thread-a", state: { thread: { id: "thread-a", queuedMessages: [{ id: "a1" }, { id: "a2" }] } } };
+  const sidePaneObj = {
+    id: "side-b",
+    primaryMain: false,
+    threadId: "thread-b",
+    disposed: false,
+    state: { thread: { id: "thread-b", queuedMessages: [{ id: "b1" }, { id: "b2" }] } },
+    composer: { refs: { queuedArea: sideQueuedArea }, state: {}, updateComposer() {} },
+    isActiveThread: () => true,
+  };
+  let dragFinishedCount = 0;
+  const queueCtx = rawVm.createContext({
+    Map, Set, Array, Object, JSON, Promise, Date, Number, Math,
+    document: { removeEventListener() {} },
+    clearTimeout, cancelAnimationFrame: () => {},
+    session: sessionObj,
+    connected: true,
+    busy: false,
+    stopping: false,
+    pending: null,
+    editingMessage: null,
+    readMainSessionState: () => ({ selectedId: "thread-a", thread: mainPaneObj.state.thread, queueVersion: 1 }),
+    getMainPaneRef: name => (name === "queuedArea" ? mainQueuedArea : null),
+    currentThreadDisplay: () => mainPaneObj.state.thread,
+    isActiveThread: () => true,
+    threadReadOnly: () => false,
+    compactionLocked: () => false,
+    receiptForPayload: () => null,
+    receiptActivityForThread: () => ({ busy: false, stopping: false, sending: null }),
+    confirmedSendDisplayFor: () => false,
+    hiddenQueuedEditingIds: () => null,
+    element: (tag) => makeEl(tag),
+    button: () => makeEl("button"),
+    icon: () => makeEl("svg"),
+    notice: () => {},
+    renderQueuedMessageAttachments: () => null,
+    renderQueuedEditRecoveryControls: () => {},
+    observeSendTimingQueue: () => {},
+  });
+  rawVm.runInContext(source.moduleText("features/queue/state.js"), queueCtx);
+  rawVm.runInContext(source.moduleText("features/queue/queue.js"), queueCtx);
+
+  // 并发设置会话 A 与会话 B 的重排预览：互不覆盖
+  queueCtx.setQueueReorderFor("thread-a", {
+    threadId: "thread-a",
+    deviceId: sessionObj.device.id,
+    expectedMessageIds: ["a1", "a2"],
+    messageIds: ["a2", "a1"],
+  });
+  queueCtx.setQueueReorderFor("thread-b", {
+    threadId: "thread-b",
+    deviceId: sessionObj.device.id,
+    expectedMessageIds: ["b1", "b2"],
+    messageIds: ["b2", "b1"],
+  });
+  assert.deepEqual(
+    queueCtx.queueDisplayMessages([{ id: "a1" }, { id: "a2" }], mainPaneObj).map(m => m.id),
+    ["a2", "a1"],
+    "侧边会话 B 写入重排预览后，主面板会话 A 的重排预览顺序不得回弹"
+  );
+  assert.deepEqual(
+    queueCtx.queueDisplayMessages([{ id: "b1" }, { id: "b2" }], sidePaneObj).map(m => m.id),
+    ["b2", "b1"],
+    "侧边会话 B 的重排预览顺序应独立生效"
+  );
+
+  // 侧边面板会话 B 正在拖拽队列，主面板会话 A 重绘队列区不得中断 B 的拖拽
+  const sideDrag = {
+    pane: sidePaneObj,
+    threadId: "thread-b",
+    ids: ["b1", "b2"],
+    order: ["b2", "b1"],
+    active: true,
+    row: makeEl("div"),
+    queue: makeEl("div"),
+    pointerId: 1,
+    timer: null,
+    frame: null,
+    move() {},
+    up() {},
+    cancel() {},
+  };
+  queueCtx.setQueueDrag(sideDrag);
+  queueCtx.renderQueueArea(mainQueuedArea, mainPaneObj);
+  assert.equal(rawVm.runInContext("queueDrag", queueCtx), sideDrag, "主面板重绘会话 A 队列区不得强行中断侧边面板会话 B 的队列拖拽");
+  // 侧边面板 B 自身重绘才会正常终止拖拽
+  queueCtx.renderQueueArea(sideQueuedArea, sidePaneObj);
+  assert.equal(rawVm.runInContext("queueDrag", queueCtx), null, "拖拽所属侧边面板 B 自身队列重绘时应正常取消拖拽");
+  assert.equal(dragFinishedCount, 0);
+
+  // 4) 会话 A 压缩失败期间切到会话 B：错误提示不串显到 B，切回 A 后由 receiptNotice 补显
+  const shownNotices = [];
+  let activeCompactionThread = "thread-a";
+  const compStorage = new Map();
+  let compBusy = false, compStopping = false, compSending = null;
+  const compApiCalls = [];
+  const compCtx = rawVm.createContext({
+    Map, Set, Array, Object, JSON, Promise, Error, Date, Number, RegExp, Math,
+    setTimeout, clearTimeout,
+    document: { hidden: false, querySelector: () => ({ hidden: false }) },
+    sessionStorage: {
+      getItem: k => (compStorage.has(k) ? compStorage.get(k) : null),
+      setItem: (k, v) => compStorage.set(k, String(v)),
+      removeItem: k => compStorage.delete(k),
+      get length() { return compStorage.size; },
+      key: i => [...compStorage.keys()][i] ?? null,
+    },
+    session: sessionObj,
+    connected: true,
+    get busy() { return compBusy; },
+    setBusy: v => { compBusy = v; },
+    get stopping() { return compStopping; },
+    setStopping: v => { compStopping = v; },
+    get sending() { return compSending; },
+    setSending: v => { compSending = v; },
+    creationBackend: "codex",
+    creationInstanceId: "codex:local",
+    creationProject: "",
+    readMainSessionState: () => ({ selectedId: activeCompactionThread, creating: false, selectionVersion: 1 }),
+    readMainComposerState: () => ({}),
+    getMainConversationPane: () => null,
+    getConversationPanesForThread: () => [],
+    notifySidePanesReceiptChanged: () => {},
+    notifySidePanesCompactionChanged: () => {},
+    privateInputScope: () => "scope-r1",
+    threadReadOnly: () => false,
+    isClaude: () => false,
+    isAntigravity: () => false,
+    claudeNativeQueue: () => false,
+    claudeThreadId: () => false,
+    currentThreadDisplay: () => null,
+    modelIdentityMatches: () => true,
+    pendingFeedbackReady: () => false,
+    randomId: () => "compact-r1",
+    receiptResultState: r => r?.state || "unknown",
+    operationErrorState: () => "failed",
+    updateComposer: () => {},
+    reloadThread: async () => {},
+    scheduleMessages: () => {},
+    applyQueuedSendResult: () => {},
+    syncNoticeOwner: () => {},
+    notice: (msg, err, ownerFn) => { shownNotices.push({ msg, err, ownerFn, atThread: activeCompactionThread }); },
+    api: (path, payload, id) => {
+      const d = deferred();
+      compApiCalls.push({ path, payload, id, deferred: d });
+      return d.promise;
+    },
+  });
+  rawVm.runInContext(source.moduleText("features/conversation/receipt-context.js"), compCtx);
+  rawVm.runInContext(source.moduleText("features/conversation/compaction.js"), compCtx);
+
+  const compPromise = compCtx.compactContextForThread("thread-a", { id: "thread-a", compaction: null });
+  // 压缩请求在途时切到会话 B
+  activeCompactionThread = "thread-b";
+  compApiCalls[0].deferred.reject(new Error("会话 A 压缩超时失败"));
+  await compPromise;
+  assert.equal(shownNotices.length, 0, "切到会话 B 后不得弹出原会话 A 的压缩失败提示");
+  // 切回会话 A 后由 syncReceiptNotices 补显
+  activeCompactionThread = "thread-a";
+  compCtx.syncReceiptNotices();
+  assert.equal(shownNotices.length, 1, "切回会话 A 后应补显延迟的压缩失败提示");
+  assert.equal(shownNotices[0].msg, "会话 A 压缩超时失败");
+  assert.equal(shownNotices[0].atThread, "thread-a");
+});
+
+test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverCompaction/reloadQueue 防串显与 approvalsAllowed 跨后端隔离", async () => {
+  const source = await loadHarnessAppSource();
+  const sessionObj = {
+    device: { id: "dev-r2" },
+    allowApprovals: false,
+    claudeAllowApprovals: true,
+    antigravityAllowApprovals: true,
+    capabilities: { claudeSessions: true, antigravitySessions: true },
+  };
+
+  // 1) approvalsAllowed(target) 按目标会话后端独立判定，不随主面板 Codex 状态误禁侧边 AGY/Claude 审批
+  const capCtx = rawVm.createContext({
+    Map, Set, Array, Object, JSON, RegExp,
+    session: sessionObj,
+    creationBackend: "codex",
+    readMainSessionState: () => ({ creating: false, selectedId: "codex-main", thread: { id: "codex-main", backend: "codex" } }),
+    getConversationPanesForThread: () => [],
+    getSubscribedConversationPanes: () => [],
+    relatedNavigationOwner: null,
+    relatedSessionView: null,
+    relatedThreadViews: new Map(),
+    syncRelatedMenuCapabilities: () => {},
+    threadSideCapabilities: new Map(),
+    threadSubagentCapabilities: new Map(),
+  });
+  rawVm.runInContext(source.moduleText("features/session/capabilities.js"), capCtx);
+  assert.equal(capCtx.approvalsAllowed(), false, "无参调用保持主面板 Codex 判定结果");
+  assert.equal(capCtx.approvalsAllowed({ id: "antigravity-side-1", backend: "antigravity" }), true,
+    "主面板在 Codex 时，侧边 Antigravity 会话仍应独立读取 antigravityAllowApprovals");
+  assert.equal(capCtx.approvalsAllowed("antigravity-side-1"), true, "仅传 threadId 时也能识别 Antigravity 审批权限");
+  assert.equal(capCtx.approvalsAllowed({ id: "claude-00000000-0000-0000-0000-000000000001", backend: "claude" }), true,
+    "主面板在 Codex 时，侧边 Claude 会话应独立读取 claudeAllowApprovals");
+
+  // 2) queueReorderAvailable 与 finishQueueDrag 拒绝已销毁/隐藏面板，且 reloadQueue 失败按归属隔离并忽略 AbortError
+  const makeEl = (tag = "div") => ({
+    tagName: tag.toUpperCase(),
+    dataset: {},
+    style: {},
+    children: [],
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {},
+    removeAttribute() {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+    hasPointerCapture: () => false,
+    releasePointerCapture() {},
+  });
+  const queueNotices = [];
+  const queueMutates = [];
+  let mainThreadSelected = "thread-b";
+  let qBusy = false, qStopping = false, qSending = null;
+  const disposedSidePane = {
+    id: "side-a",
+    primaryMain: false,
+    threadId: "thread-a",
+    disposed: true,
+    visible: false,
+    state: { thread: { id: "thread-a", queuedMessages: [{ id: "m1" }, { id: "m2" }] }, queueVersion: 1 },
+    reloadQueue: () => Promise.reject(Object.assign(new Error("切换会话"), { name: "AbortError" })),
+  };
+  const liveHiddenSidePane = {
+    id: "side-hidden-a",
+    primaryMain: false,
+    threadId: "thread-a",
+    disposed: false,
+    visible: false,
+    state: { threadId: "thread-a", thread: { id: "thread-a", queuedMessages: [{ id: "m1" }, { id: "m2" }] }, queueVersion: 2 },
+    isVisible: () => false,
+    reloadQueue: () => Promise.reject(new Error("网络抖动")),
+    applyQueueSnapshot: () => ({ needsReload: true }),
+  };
+  const qCtx = rawVm.createContext({
+    Map, Set, Array, Object, JSON, Promise, Error, Date, Number, Math,
+    document: { hidden: false, querySelector: () => ({ hidden: false }), removeEventListener() {} },
+    clearTimeout, cancelAnimationFrame: () => {},
+    session: sessionObj,
+    connected: true,
+    get busy() { return qBusy; },
+    setBusy: v => { qBusy = v; },
+    get stopping() { return qStopping; },
+    setStopping: v => { qStopping = v; },
+    get sending() { return qSending; },
+    setSending: v => { qSending = v; },
+    creationBackend: "codex",
+    creationInstanceId: "codex:local",
+    creationProject: "",
+    pending: null,
+    editingMessage: null,
+    readMainSessionState: () => ({ selectedId: mainThreadSelected, creating: false, thread: { id: mainThreadSelected, queuedMessages: [] }, queueVersion: 1 }),
+    getMainConversationPane: () => null,
+    getMainPaneRef: () => null,
+    getConversationPanesForThread: id => (id === "thread-a" ? [liveHiddenSidePane] : []),
+    notifySidePanesReceiptChanged: () => {},
+    privateInputScope: () => "scope-r2",
+    threadReadOnly: () => false,
+    compactionLocked: () => false,
+    receiptForPayload: () => null,
+    confirmedSendDisplayFor: () => false,
+    hiddenQueuedEditingIds: () => null,
+    applySidebarThreadQueue: () => false,
+    syncNoticeOwner: () => {},
+    notice: (msg, err) => { queueNotices.push({ msg, err, at: mainThreadSelected }); },
+    mutate: (...args) => { queueMutates.push(args); return Promise.resolve({}); },
+  });
+  rawVm.runInContext(source.moduleText("features/conversation/receipt-context.js"), qCtx);
+  rawVm.runInContext(source.moduleText("features/queue/state.js"), qCtx);
+  rawVm.runInContext(source.moduleText("features/queue/queue.js"), qCtx);
+
+  assert.equal(qCtx.queueReorderAvailable(disposedSidePane), false, "已销毁侧边面板必须禁用队列排序");
+  assert.equal(qCtx.queueReorderAvailable(liveHiddenSidePane), false, "隐藏态侧边面板必须禁用队列排序");
+  qCtx.setQueueDrag({
+    pane: disposedSidePane,
+    threadId: "thread-a",
+    ids: ["m1", "m2"],
+    order: ["m2", "m1"],
+    active: true,
+    row: makeEl("div"),
+    queue: makeEl("div"),
+    pointerId: 1,
+    timer: null,
+    frame: null,
+    move() {},
+    up() {},
+    cancel() {},
+  });
+  qCtx.finishQueueDrag({ commit: true, render: true });
+  assert.equal(queueMutates.length, 0, "已销毁面板结束拖拽时不得提交 reorderQueued 写请求");
+  assert.equal(rawVm.runInContext("queueDrag", qCtx), null, "finishQueueDrag 应清理全局 queueDrag");
+
+  // 隐藏侧边面板 A 回退 reloadQueue 失败时不得在主面板 B 弹出红字，切回 A 后补显
+  qCtx.applyQueueReorderResult("thread-a", { queuedMessages: [{ id: "m1" }, { id: "m2" }] }, -1, liveHiddenSidePane);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(queueNotices.length, 0, "隐藏侧边面板 A 的 reloadQueue 失败不得串显到当前会话 B");
+  mainThreadSelected = "thread-a";
+  qCtx.syncReceiptNotices();
+  assert.equal(queueNotices.length, 1, "切回会话 A 后应补显延迟的队列同步失败提示");
+  assert.match(queueNotices[0].msg, /队列顺序同步失败：网络抖动/);
+
+  // AbortError 中止错误静默忽略不弹提示
+  queueNotices.length = 0;
+  const abortPane = { ...liveHiddenSidePane, reloadQueue: () => Promise.reject(Object.assign(new Error("切换会话"), { name: "AbortError" })) };
+  qCtx.applyQueueRead("thread-a", { queuedMessages: [{ id: "m1" }] }, 999, abortPane);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(queueNotices.length, 0, "切会话中止 reloadQueue 产生的 AbortError 不得弹出错误提示");
+
+  // 3) recoverCompaction 在 reloadThread 期间切会话后不得把原会话状态提示串显到新会话
+  const compNotices = [];
+  let compSelected = "thread-a";
+  let resolveReload;
+  const compCtx = rawVm.createContext({
+    Map, Set, Array, Object, JSON, Promise, Error, Date, Number, Math,
+    document: { hidden: false, querySelector: () => ({ hidden: false }) },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {}, length: 0, key: () => null },
+    session: sessionObj,
+    connected: true,
+    busy: false, stopping: false, sending: null,
+    setBusy() {}, setStopping() {}, setSending() {},
+    creationBackend: "codex", creationInstanceId: "codex:local", creationProject: "",
+    readMainSessionState: () => ({ selectedId: compSelected, creating: false, selectionVersion: 1 }),
+    readMainComposerState: () => ({}),
+    getMainConversationPane: () => null,
+    getConversationPanesForThread: () => [],
+    notifySidePanesReceiptChanged: () => {},
+    notifySidePanesCompactionChanged: () => {},
+    privateInputScope: () => "scope-r2",
+    threadReadOnly: () => false,
+    isClaude: () => false, isAntigravity: () => false, claudeNativeQueue: () => false, claudeThreadId: () => false,
+    currentThreadDisplay: () => null, modelIdentityMatches: () => true, pendingFeedbackReady: () => false,
+    randomId: () => "c-r2", receiptResultState: r => r?.state || "unknown", operationErrorState: () => "failed",
+    updateComposer: () => {}, scheduleMessages: () => {}, applyQueuedSendResult: () => {}, syncNoticeOwner: () => {},
+    reloadThread: () => new Promise(res => { resolveReload = res; }),
+    notice: (msg, err) => { compNotices.push({ msg, err, at: compSelected }); },
+    api: async () => ({}),
+  });
+  rawVm.runInContext(source.moduleText("features/conversation/receipt-context.js"), compCtx);
+  rawVm.runInContext(source.moduleText("features/conversation/compaction.js"), compCtx);
+  const recoverPromise = compCtx.recoverCompaction("thread-a");
+  compSelected = "thread-b";
+  resolveReload();
+  await recoverPromise;
+  assert.equal(compNotices.length, 0, "recoverCompaction 等待 reloadThread 期间切去会话 B，不得在 B 弹出 A 的压缩状态提示");
+});
+
+test("架构清零回归：transportConnected 按后端解耦在线态、按实例隔离模型目录注册表与 Fast 归属", async () => {
+  const source = await loadHarnessAppSource();
+
+  // 1) 传输在线但 Codex 离线、AGY/Claude 在线：主面板切去 Codex 时 connected=false，但 AGY/Claude 侧边面板与全局新建保持在线；反向亦然
+  const sess = {
+    device: { id: "dev-arch" },
+    serviceConnected: false,
+    capabilities: { claudeSessions: true, antigravitySessions: true },
+  };
+  let mainBackend = "codex";
+  let curConnected = false;
+  let curTransport = true;
+  const capCtx = rawVm.createContext({
+    Map, Set, Array, Object, JSON, RegExp,
+    get session() { return sess; },
+    get connected() { return curConnected; },
+    get transportConnected() { return curTransport; },
+    get creationBackend() { return mainBackend; },
+    readMainSessionState: () => ({ creating: true, selectedId: null, thread: null }),
+    getConversationPanesForThread: () => [],
+    getSubscribedConversationPanes: () => [],
+    relatedNavigationOwner: null,
+    relatedSessionView: null,
+    relatedThreadViews: new Map(),
+    syncRelatedMenuCapabilities: () => {},
+    threadSideCapabilities: new Map(),
+    threadSubagentCapabilities: new Map(),
+  });
+  rawVm.runInContext(source.moduleText("features/session/capabilities.js"), capCtx);
+  assert.equal(capCtx.backendConnected("codex"), false, "Codex 离线时 codex 面板应为离线");
+  assert.equal(capCtx.backendConnected({ id: "antigravity-side-1", backend: "antigravity" }), true,
+    "主面板切去离线 Codex 时，在线 Antigravity 侧边面板不得被全局 connected=false 锁死");
+  assert.equal(capCtx.backendConnected("claude-00000000-0000-0000-0000-000000000001"), true,
+    "主面板切去离线 Codex 时，在线 Claude 侧边面板不得被锁死");
+  assert.equal(capCtx.anyBackendConnected(), true, "任一后端在线时全局新建与侧栏仍保持可用");
+
+  // 反向：主面板切到在线 Antigravity（connected=true），离线 Codex 侧边面板仍严格保持离线
+  mainBackend = "antigravity";
+  curConnected = true;
+  assert.equal(capCtx.backendConnected({ id: "codex-side-1", backend: "codex" }), false,
+    "主面板切回在线 Antigravity 时，离线 Codex 侧边面板不得错误解锁");
+
+  // 传输层断开时全部后端一律离线
+  curTransport = false;
+  assert.equal(capCtx.backendConnected("antigravity"), false, "传输层断线时所有后端必须离线");
+  assert.equal(capCtx.anyBackendConnected(), false, "传输层断线时全局在线态必须为 false");
+
+  // 2) 按实例隔离模型目录：主面板切到 Claude 加载 Claude 模型，侧边 Codex 面板独立加载 Codex 模型互不覆写，且 modelForId 按列表精准匹配
+  const apiModelCalls = [];
+  let mainInst = "claude:wsl-us";
+  let mainBack = "claude";
+  const modelCtx = rawVm.createContext({
+    Map, Set, Array, Object, JSON, Promise, Date, Number, RegExp, Error,
+    session: { device: { id: "dev-arch", createdAtMs: 1 }, capabilities: { fastMode: true, serviceFastMode: true } },
+    nativeConnectionVersion: 7,
+    creationProject: "",
+    readMainSessionState: () => ({ selectedId: "claude-main", creating: false }),
+    readMainComposerState: () => ({ selectedEffort: "" }),
+    getMainPaneComposer: () => null,
+    getConversationPanesForThread: () => [],
+    getAllRegisteredConversationPanes: () => [],
+    notifyAllPanesModelsUpdated: () => {},
+    notifySidePanesModelsUpdated: () => {},
+    updateComposer: () => {},
+    scheduleMessages: () => {},
+    scheduleCatalogRefresh: () => {},
+    privateInputScope: () => "scope-arch",
+    activeBackend: () => mainBack,
+    activeInstanceId: () => mainInst,
+    isClaude: () => mainBack === "claude",
+    sessionInstanceEnabled: () => true,
+    validRelatedThreadId: () => true,
+    claudeThreadId: id => String(id || "").startsWith("claude-"),
+    antigravityThreadId: id => String(id || "").startsWith("antigravity-"),
+    permissionModeKnown: () => true,
+    catalogFallbackMs: 600_000,
+    catalogRetryMs: 10_000,
+    catalogUsable: v => Boolean(v?.loadedAt > 0),
+    catalogNeedsRefresh: () => false,
+    cacheDisplayData: () => {},
+    threadDisplayKey: id => id,
+    threadDisplays: new Map(),
+    rememberThreadDisplay: () => {},
+    currentThreadDisplay: () => null,
+    threadDeleted: () => false,
+    awaitCatalogReplacement: async p => p,
+    api: async (path, payload) => {
+      apiModelCalls.push({ path, payload });
+      if (payload.backend === "codex") {
+        return {
+          data: [{ model: "gpt-5.4", displayName: "GPT 5.4", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+          defaultModel: "gpt-5.4",
+          defaultReasoningEffort: "high",
+          fastModeAvailability: { available: true },
+          fastModelAliases: ["gpt-5.4"],
+        };
+      }
+      return {
+        data: [{ model: "claude-sonnet-4-6", resolvedModel: "claude-sonnet-4-6-2026", displayName: "Sonnet 4.6", supportedReasoningEfforts: [{ reasoningEffort: "max" }] }],
+        defaultModel: "claude-sonnet-4-6",
+        defaultReasoningEffort: "max",
+      };
+    },
+  });
+  rawVm.runInContext(source.moduleText("features/composer/options-state.js"), modelCtx);
+  rawVm.runInContext(source.moduleText("features/composer/model-identity.js"), modelCtx);
+  rawVm.runInContext(source.moduleText("features/composer/model-catalog.js"), modelCtx);
+  rawVm.runInContext(source.moduleText("features/composer/models.js"), modelCtx);
+
+  modelCtx.setModelsScope("claude:wsl-us");
+  await modelCtx.loadModels(true);
+  // 主面板在 Claude，侧边 Codex 面板独立加载 codex:local
+  await modelCtx.loadModels(true, { context: { backend: "codex", instanceId: "codex:local", threadId: "codex-side-1" } });
+
+  const mainCatalog = modelCtx.readModelCatalogForInstance("claude:wsl-us");
+  const sideCodexCatalog = modelCtx.readModelCatalogForInstance("codex:local");
+  assert.equal(mainCatalog.models[0]?.model, "claude-sonnet-4-6", "侧边 Codex 加载不得覆写主面板 Claude 模型目录");
+  assert.equal(sideCodexCatalog.models[0]?.model, "gpt-5.4", "侧边 Codex 面板应拥有独立的 Codex 模型目录");
+  assert.equal(sideCodexCatalog.defaults.fastModeOwner, JSON.stringify(["scope-arch", "codex:local", 7]),
+    "侧边 Codex 面板应写入归属自身实例的 fastModeOwner，不再被主面板 Claude 实例导致 Fast 永久 loading");
+  assert.equal(
+    modelCtx.modelForId("gpt-5.4", { backend: "codex", modelsList: sideCodexCatalog.models })?.displayName,
+    "GPT 5.4",
+    "modelForId 显式传入 backend 与 modelsList 后不串用主面板全局 models"
+  );
+  assert.equal(
+    modelCtx.modelForId("claude-sonnet-4-6-2026", { backend: "claude", modelsList: mainCatalog.models })?.model,
+    "claude-sonnet-4-6",
+    "Claude 别名解析在显式传入 backend='claude' 与 modelsList 时正常工作"
+  );
+
+  // 3) 回归 P0 #1 与 P1 #8：主面板加载 Claude 后切去 Codex，再由侧边面板对 Claude 发起 includeAvailable:true（即使目录需要刷新），
+  //    syncMainModelCatalogMirror 不得把旧 modelsPromise 写入 entry.promise 引发死循环；切回 Claude 时 syncBackendModels 从注册表即时恢复不清空。
+  let needsRefresh = true;
+  modelCtx.catalogNeedsRefresh = () => needsRefresh;
+  const claudeEntryBefore = rawVm.runInContext('modelCatalogByKey.get("claude:wsl-us")', modelCtx);
+  assert.equal(claudeEntryBefore.promise, null, "syncMainModelCatalogMirror 绝不能把主面板 modelsPromise 写入 entry.promise");
+  mainBack = "codex";
+  mainInst = "codex:local";
+  modelCtx.syncBackendModels();
+  assert.equal(modelCtx.readModelCatalogForInstance("codex:local").models[0]?.model, "gpt-5.4",
+    "主面板切入 codex:local 时应直接从 modelCatalogByKey 恢复已有目录而非清空");
+  const callsBeforeSideInclude = apiModelCalls.length;
+  const sideClaudeRefresh = await modelCtx.loadModels(false, {
+    includeAvailable: true,
+    context: { backend: "claude", instanceId: "claude:wsl-us", threadId: "claude-side-2" }
+  });
+  assert.equal(sideClaudeRefresh[0]?.model, "claude-sonnet-4-6",
+    "主面板切走后，侧边面板带 includeAvailable:true 刷新原主面板实例必须正常返回而非死循环");
+  assert.equal(apiModelCalls.length, callsBeforeSideInclude + 1, "应只发出一次 /api/read/models 请求");
+  assert.equal(rawVm.runInContext('modelCatalogByKey.get("claude:wsl-us").promise', modelCtx), null, "侧边请求结束后 entry.promise 必须清零");
+  needsRefresh = false;
+
+  // 4) 回归 P0 #3：主面板 Codex 离线（connected=false, transportConnected=true）时，在线 AGY 侧边面板租约不得被提前释放
+  const presenceCalls = [];
+  let presenceConnected = false;
+  let presenceTransport = true;
+  const presenceSession = {
+    device: { id: "dev-presence" },
+    serviceConnected: false,
+    capabilities: { sideIdleRelease: true, antigravitySessions: true, claudeSessions: false }
+  };
+  const spCtx = rawVm.createContext({
+    Map, Set, Array, Object, JSON, Date, Math, setTimeout, clearTimeout,
+    document: { hidden: false },
+    get connected() { return presenceConnected; },
+    get transportConnected() { return presenceTransport; },
+    pageLeaving: false,
+    get session() { return presenceSession; },
+    creationBackend: "codex",
+    readMainSessionState: () => ({ selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } }),
+    getConversationPanesForThread: () => [],
+    getSubscribedConversationPanes: () => [],
+    relatedNavigationOwner: null, relatedSessionView: null, relatedThreadViews: new Map(),
+    syncRelatedMenuCapabilities: () => {}, threadSideCapabilities: new Map(), threadSubagentCapabilities: new Map(),
+    canMainPaneTakeFocus: () => false, getMainPaneRef: () => null, syncAllSidePanePresences: () => {},
+    randomId: () => "view-1", desktopWindowBridge: () => null,
+    focusPromptEditor: () => {}, focusPromptEnd: () => false,
+    api: async (path, body) => { presenceCalls.push({ path, body }); return {}; },
+  });
+  rawVm.runInContext(source.moduleText("features/session/capabilities.js"), spCtx);
+  rawVm.runInContext(source.moduleText("features/session/side-panel.js"), spCtx);
+  const agySideThread = { id: "antigravity-side-9", backend: "antigravity", serviceSide: true };
+  spCtx.syncPaneSidePresence("pane-agy-1", { threadId: "antigravity-side-9", thread: agySideThread, visible: true });
+  assert.equal(presenceCalls.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，AGY 侧边面板必须正常续租");
+  assert.equal(presenceCalls[0].body.visible, true);
+  presenceTransport = false;
+  spCtx.syncPaneSidePresence("pane-agy-1", { threadId: "antigravity-side-9", thread: agySideThread, visible: true });
+  assert.equal(presenceCalls.length, 2, "传输层真正断线时，AGY 侧边面板应立即释放租约");
+  assert.equal(presenceCalls[1].body.visible, false);
+
+  // 5) 回归 P1 #9 & #10：transportConnected=false 时即使 stream.readyState===OPEN，#new-chat 也保持禁用；
+  //    主面板 Codex 离线但 AGY 在线时，侧栏 pin/rename/delete/receipt 核对仍正常放行。
+  const sideActionMutates = [];
+  let actConnected = false;
+  let actTransport = true;
+  const actSession = {
+    device: { id: "dev-act" },
+    readOnly: false,
+    serviceConnected: false,
+    capabilities: { antigravitySessions: true, nativePermanentDeletion: true }
+  };
+  const actCtx = rawVm.createContext({
+    Map, Set, Array, Object, JSON, Promise, RegExp, Date, Error,
+    document: { activeElement: null, body: {}, getElementById: () => null },
+    $: () => ({ contains: () => false, querySelectorAll: () => [] }),
+    button: () => ({}), element: () => ({}), icon: () => ({}),
+    createButton: () => ({}), createModalDialog: () => ({}), createTextInput: () => ({}),
+    copyText: () => {}, notice: () => {}, closePopup: () => {}, openPopup: () => {}, togglePopup: () => {},
+    desktopWindowBridge: () => null, isAndroidContainer: () => false,
+    normalizeWorkspacePreview: () => null, openWorkspacePreviewWindow: () => {},
+    closeComposerMenus: () => {}, loadSidebar: async () => {}, reloadThread: async () => {},
+    renderSidebar: () => {}, saveSharedSettings: async () => {},
+    mutate: async (action, payload) => { sideActionMutates.push({ action, payload }); return { ok: true }; },
+    readMainSessionState: () => ({ selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } }),
+    getConversationPanesForThread: () => [], getSubscribedConversationPanes: () => [],
+    relatedNavigationOwner: null, relatedSessionView: null, relatedThreadViews: new Map(),
+    syncRelatedMenuCapabilities: () => {}, threadSideCapabilities: new Map(), threadSubagentCapabilities: new Map(),
+    buildFileContextMenuOptions: () => [], openLocalFileInBrowser: () => {}, openPopupWithFileCapabilities: () => {},
+    resolveFileCopyPaths: () => [], recoveryGeneration: 1, fileOpenInMenu: () => [],
+    resolveTargetWritablePane: () => null, threadDeleted: () => false, threadDeletionLocked: () => false,
+    sharedSettingsState: { settings: {} }, subscribeSharedSettings: () => {},
+    creationBackend: "codex",
+    get connected() { return actConnected; },
+    get transportConnected() { return actTransport; },
+    get session() { return actSession; },
+    sidebar: {},
+  });
+  rawVm.runInContext(source.moduleText("features/session/capabilities.js"), actCtx);
+  rawVm.runInContext(source.moduleText("features/sidebar/actions.js"), actCtx);
+  await actCtx.changeSidebar({ threadId: "antigravity-side-9", pinned: true });
+  assert.equal(sideActionMutates.length, 1, "主面板 Codex 离线但 AGY 在线时，侧栏置顶操作必须正常执行");
+  assert.equal(sideActionMutates[0].action, "pinThread");
+  actTransport = false;
+  await actCtx.changeSidebar({ threadId: "antigravity-side-9", pinned: false });
+  assert.equal(sideActionMutates.length, 1, "传输层离线时侧栏置顶操作必须被拦截");
+
+  // 契约核对：shell.js 不得绕过 anyBackendConnected()/isTransportConnected() 用裸 stream.readyState===OPEN 放行 #new-chat
+  const shellSrc = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
+  assert.match(shellSrc, /const newChatOnline = typeof anyBackendConnected === "function"\s*\?\s*globalOnline/);
+
+  // 6) 回归新增 P1/P2：主面板 Codex 离线但传输与 AGY 在线时，侧边 AGY 面板已读上报与 Skill 预热不被主面板 connected=false 拦截
+  const readMutates = [];
+  const ucCtx = rawVm.createContext({
+    Map, Set, Array, Object, JSON, Promise, RegExp, Date, Error, setTimeout,
+    document: { hidden: false },
+    session: actSession,
+    connected: false,
+    transportConnected: true,
+    creationBackend: "codex",
+    readMainSessionState: () => ({ selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } }),
+    getMainConversationPane: () => null,
+    getConversationPanesForThread: () => [],
+    getSubscribedConversationPanes: () => [],
+    relatedNavigationOwner: null, relatedSessionView: null, relatedThreadViews: new Map(),
+    syncRelatedMenuCapabilities: () => {}, threadSideCapabilities: new Map(), threadSubagentCapabilities: new Map(),
+    COMMAND_SKILL_NAME_RE: /[a-z]/, canonicalSkillPathKey: s => s, resolveMessageSkillPath: () => null,
+    loadPaneSkillChoices: async () => {}, loadSkillChoices: async () => {},
+    renderSidebar: () => {}, resolveSessionSkillList: () => [], skillVisibleName: s => s,
+    globalSkillChoices: [], messageSkillLoadScope: "", setMessageSkillLoadScope: () => {},
+    skillCatalogUsable: () => false, skillCatalogs: new Map(), skillChoices: [], skillScope: "", skillScopeKey: s => s,
+    resolveSkillTargetContext: () => null, extractEditableQuotesFromItem: () => [], formatQuotesForCopy: () => "",
+    syncSideThreadUnread: () => {}, sessionMenu: { markSideThreadRead() {} },
+    threadDeleted: () => false, threadDeletionLocked: () => false,
+    markSidebarThreadReadLocally: () => true, sidebarReadRefreshSuppressions: new Set(),
+    mutate: async (action, payload) => { readMutates.push({ action, payload }); return { ok: true }; },
+  });
+  rawVm.runInContext(source.moduleText("features/session/capabilities.js"), ucCtx);
+  rawVm.runInContext(source.moduleText("features/messages/user-content.js"), ucCtx);
+  const agyPane = {
+    primaryMain: false, disposed: false, visible: true, threadId: "antigravity-side-9",
+    state: { thread: { id: "antigravity-side-9", backend: "antigravity" }, historyInitialized: true, historyError: false, transcriptChecking: false, followMessages: true, messageVersion: 1 },
+    markThreadReadLocally: () => true,
+    callbacks: {},
+  };
+  await ucCtx.markVisibleThreadRead("antigravity-side-9", { opened: true, pane: agyPane });
+  assert.equal(readMutates.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，侧边 AGY 面板应正常上报 markRead 消除未读蓝点");
+  assert.equal(readMutates[0].action, "markRead");
+  assert.equal(readMutates[0].payload.threadId, "antigravity-side-9");
 });

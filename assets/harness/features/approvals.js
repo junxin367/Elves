@@ -36,7 +36,7 @@ import { claudePlanOptionLabel, claudeRewindDialogText } from "./claude-notices.
 import { fitApprovalArea } from "./composer/composer-menus.js";
 import { pendingFeedbackReady } from "./composer/send-state.js";
 import { resolvePendingFileReferencesInRoot, setMarkdown } from "./messages/media.js";
-import { approvalsAllowed, isAntigravity, isClaude, threadReadOnly } from "./session/capabilities.js";
+import { approvalsAllowed, backendConnected, isAntigravity, isClaude, threadReadOnly } from "./session/capabilities.js";
 
 function createSecretQuestionControl({ ariaLabel, value, placeholder, onInput }) {
   if (typeof createActionInput === "function" && typeof icon === "function") {
@@ -88,7 +88,8 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
   const key = JSON.stringify([session.device.id, requestThreadId, request.id]);
   const receipt = questionReplyReceipts.get(key);
   const submissionState = receipt?.state || request.params?.submissionState;
-  const allowed = !threadReadOnly(requestThreadId) && approvalsAllowed() && connected;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(target?.thread || requestThreadId) : connected;
+  const allowed = !threadReadOnly(requestThreadId) && approvalsAllowed(target?.thread || requestThreadId) && targetOnline;
   const draft = questionDrafts.get(key) || new Map();
   questionDrafts.set(key, draft);
   const questions = request.params?.questions || [];
@@ -175,7 +176,7 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
     else submit.textContent = "提交中…";
   } else if (!allowed) {
     // 用户禁止以 Codex App 桥接处理远程请求；缺少权限时只引导到有授权的远程设备。
-    status.textContent = threadReadOnly(requestThreadId) || !approvalsAllowed()
+    status.textContent = threadReadOnly(requestThreadId) || !approvalsAllowed(target?.thread || requestThreadId)
       ? "此设备没有问答回复权限，请使用有权限的远程设备处理。" : "连接恢复后可以提交回答。";
   }
   form.onsubmit = event => {
@@ -199,7 +200,8 @@ export function renderApprovals() {
   const activeThreadId = activeThread?.id || null;
   const readOnly = activeThreadId ? threadReadOnly(activeThreadId) : threadReadOnly();
   const requests = activeThread?.requests || [];
-  const signature = JSON.stringify([session?.device.id, activeThreadId, requests, readOnly, approvalsAllowed(), connected,
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || activeThreadId) : connected;
+  const signature = JSON.stringify([session?.device.id, activeThreadId, requests, readOnly, approvalsAllowed(activeThread || activeThreadId), targetOnline,
     activeThreadId ? [blockingRequestState(activeThreadId).epoch, blockingRequestState(activeThreadId).sourceVersion] : null,
     [...approvalReplies].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === activeThreadId)
       .map(([key, reply]) => [key, reply.state, pendingFeedbackReady(reply)]),
@@ -252,9 +254,10 @@ function renderApprovalCards(root, activeThread, target = null) {
     const requestThreadId = activeThread.id;
     const asyncQuestion = request.method === "remote/requestUserInputAsync";
     const questionKey = asyncQuestion ? JSON.stringify([session.device.id, requestThreadId, request.id]) : null;
+    const targetOnline = typeof backendConnected === "function" ? backendConnected(activeThread || requestThreadId) : connected;
     const requestSignature = JSON.stringify([blockingApprovalIdentity(requestThreadId, request),
       request.params?.nativeQuestion ? request.params.questions?.map(question => question.multiSelect === true) : null,
-      readOnly, approvalsAllowed(), connected,
+      readOnly, approvalsAllowed(activeThread || requestThreadId), targetOnline,
       asyncQuestion ? [questionReplyReceipts.get(questionKey)?.state,
         pendingFeedbackReady(questionReplyReceipts.get(questionKey))] : null]);
     const stableRequestKey = JSON.stringify([requestThreadId, request.method, request.id]);
@@ -262,7 +265,7 @@ function renderApprovalCards(root, activeThread, target = null) {
     if (previous) {
       previous.remoteRequestKey = stableRequestKey;
       if (!asyncQuestion) updateBlockingApprovalControls(previous, approvalReplyKey(requestThreadId, request),
-        custom ? { onReload: target.onReload } : undefined);
+        custom ? { onReload: target.onReload, threadId: requestThreadId, thread: activeThread } : { threadId: requestThreadId, thread: activeThread });
       previous.setAttribute("aria-label", `第 ${index + 1} 项待处理请求，共 ${requests.length} 项`);
       cards.push(previous); continue;
     }
@@ -317,7 +320,7 @@ function renderApprovalCards(root, activeThread, target = null) {
       const description = request.params?.command || request.params?.reason || request.params?.message || request.method;
       card.append(element("pre", "approval-description", typeof description === "string" ? description : JSON.stringify(description, null, 2)));
     }
-    if (readOnly || !approvalsAllowed()) {
+    if (readOnly || !approvalsAllowed(activeThread || requestThreadId)) {
       card.append(element("small", "muted", questionCard ? "此设备没有问答回复权限，请使用有权限的远程设备处理。" : "此设备没有远程审批权限。"));
       cards.push(card); continue;
     }
@@ -375,7 +378,7 @@ function renderApprovalCards(root, activeThread, target = null) {
             const deviceId = session?.device.id;
             if (!await confirmAction("关闭终端回退菜单",
               "将取消原版终端里打开的回退菜单，不会回退任何内容。如果终端那边有人正在操作，会被打断。", "关闭菜单")) return;
-            if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly(requestThreadId) || !approvalsAllowed()) return;
+            if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId)) return;
             void reply("approve", { decision: "decline" });
           },
         }));
@@ -429,7 +432,7 @@ function renderApprovalCards(root, activeThread, target = null) {
                 : "允许此会话后续同类操作，不再逐次询问。请确认已了解该操作范围。";
               if (!await confirmAction("本会话允许", promptText, "允许本会话")) return;
             }
-            if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly(requestThreadId) || !approvalsAllowed()) return;
+            if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly(requestThreadId) || !approvalsAllowed(activeThread || requestThreadId)) return;
             void reply("approve", optionId ? { decision, optionId } : { decision });
           },
         });
@@ -679,7 +682,7 @@ function renderApprovalCards(root, activeThread, target = null) {
         status.textContent = "回答已提交，等待 Claude 确认结果。";
         const submitButton = [...actions.children].find(node => node.className?.includes("primary"));
         if (submitButton) submitButton.textContent = "提交中…";
-      } else if (!connected) {
+      } else if (!targetOnline) {
         status.textContent = "连接恢复后可以提交回答。";
       }
       footer.append(status, actions);
@@ -687,15 +690,15 @@ function renderApprovalCards(root, activeThread, target = null) {
     } else {
       card.append(actions);
     }
-    if (!connected || nativeQuestionSubmitted) {
+    if (!targetOnline || nativeQuestionSubmitted) {
       for (const control of card.querySelectorAll("button,input,select,textarea")) {
         control.disabled = true;
         if (control.className?.includes("question-option")) toggleQuestionClass(control, "is-disabled", true);
       }
-      if (!questionCard && !connected) card.append(element("small", "muted", "连接恢复后可以处理此请求。"));
+      if (!questionCard && !targetOnline) card.append(element("small", "muted", "连接恢复后可以处理此请求。"));
     }
     updateBlockingApprovalControls(card, approvalReplyKey(requestThreadId, request),
-      custom ? { onReload: target.onReload } : undefined);
+      custom ? { onReload: target.onReload, threadId: requestThreadId, thread: activeThread } : { threadId: requestThreadId, thread: activeThread });
     cards.push(card);
   }
   const scrollTop = root.scrollTop;

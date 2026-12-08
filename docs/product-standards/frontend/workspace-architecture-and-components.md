@@ -80,7 +80,8 @@ flowchart TB
 
 - 每个可变状态只属于一个模块。其他模块通过 `import` 读取（ES module 实时绑定，始终是最新值），写入必须调用归属模块导出的 setter：`setXxx(value)`，返回写入的值。个别 setter 为避免与既有函数重名改为 `assignCreationBackend`、`assignGoalEditPending`。
 - 不能对导入的绑定直接赋值（ES module 导入为只读，运行时抛 `TypeError`）。
-- 多个功能共用的连接与全局会话环境状态放在 `core/state.js`：`session`、`sidebar`、`connected`、`busy`、`stopping`、`pageLeaving`、`nativeConnectionVersion`。
+- 多个功能共用的连接与全局会话环境状态放在 `core/state.js`：`session`、`sidebar`、`connected`（主面板当前后端连接态投影）、`transportConnected`（浏览器 ↔ Harness 传输层在线态，与单个后端服务可用性解耦）、`busy`、`stopping`、`pageLeaving`、`nativeConnectionVersion`。多面板跨后端双开时，侧边面板、审批/问答、队列与压缩入口统一经 `features/session/capabilities.js` 的 `backendConnected(target)` / `approvalsAllowed(target)` 按目标会话后端独立判定在线与权限；全局壳层操作（`#new-chat` 与侧栏行菜单）仅受设备级只读 `session.readOnly`、`sidebarBusy` 与 `anyBackendConnected()` 约束，不因当前主会话局部只读（子智能体、缺失会话、外部占用或已过期临时侧边）连坐禁用。
+- 模型目录在 `features/composer/options-state.js` 通过 `modelCatalogByKey` 按实例 `contextKey` 隔离维护，由 `features/composer/model-catalog.js` 的 `readModelCatalogForInstance(instanceId)` 与 `features/composer/models.js` 的 `loadModels(..., { context })` 供跨后端/跨实例侧边面板独立读取与加载，避免主侧双开时模型下拉与 Codex Fast 按钮串用主面板单槽状态；原有全局 `models`/`modelDefaults`/`modelsLoadedAt` 保留为主面板当前实例的实时镜像。
 - 主会话、侧边会话与只读子智能体全部统一由 `createSessionPanel`（`features/conversation/conversation-pane.js`）+ `createSessionComposer`（`features/composer/session-composer.js`）单一内核实例化；每个面板独立持有自身线程状态（`threadId`、`bindingEpoch`、`bindingToken`、`creating`、`thread`、`turns`、`lifecycle` 等）、输入区状态及实例级附件控制器（`attachments.js` 的 `createComposerAttachmentsController`），差别仅在绑定方式（主面板可动态重绑，侧边/子智能体固定线程）与 `capabilities`。`core/state.js` 不再保存主会话镜像全局变量；外部模块只读访问主会话线程或输入区状态时，统一通过 `core/pane-registry.js` 的 `readMainSessionState()` / `readMainComposerState()`，主面板绑定变更直接调用 `getMainConversationPane()` 的实例方法（`rebind` / `bumpBinding` / `setThread` / `setTurns` / `clearBinding`）。
 - 只在一个领域内共享的状态放在该领域的状态模块（见上一节），由视图与流程模块导入；页面骨架创建的会话菜单、会话工具等共享引用由 `shell()` 写入 `features/shell-state.js`，其他模块只读取。
 

@@ -10,7 +10,7 @@ import { blockingRequestState, replaceAsyncQuestions, replaceBlockingRequests } 
 import { messageImageReadSequence, setMessageImageReadSequence } from "../messages/media-state.js";
 import { confirmedSendDisplayFor, reconcileSentMessageDisplays } from "../queue/sent-display.js";
 import { queueSnapshotRemovedMessage } from "../queue/state.js";
-import { antigravityThreadId, claudeThreadId, panePollingEnabled, privateInputScope } from "../session/capabilities.js";
+import { antigravityThreadId, backendConnected, claudeThreadId, panePollingEnabled, privateInputScope } from "../session/capabilities.js";
 import { foregroundReadGeneration } from "../session/connection-state.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
@@ -194,7 +194,7 @@ export function createSessionDataController({
           scheduleSessionPoll();
           break;
         case "scheduleReloadIfVisible":
-          if (isVisible() && connected && !document.hidden) scheduleSessionReload(180);
+          if (isVisible() && isPaneOnline() && !document.hidden) scheduleSessionReload(180);
           break;
         case "fetchHistory":
           historyPromise = fetchSessionHistory(false, null, { expectedEpoch: context.epoch ?? activeBindingEpoch() });
@@ -216,6 +216,13 @@ export function createSessionDataController({
     return executeLifecycleEffects(result.effects, context);
   }
 
+  function isPaneOnline() {
+    if (paneMode === "main") return connected;
+    if (typeof backendConnected !== "function") return connected;
+    const threadId = activeThreadId();
+    return backendConnected(state.thread || (threadId ? { id: threadId } : null));
+  }
+
   function isEnded() {
     if (isSessionEnded(state.lifecycle)) return true;
     return state.thread?.sideThreadClosed === true
@@ -231,7 +238,7 @@ export function createSessionDataController({
 
   function maybeCheckPendingCompaction() {
     const threadId = activeThreadId();
-    if (!threadId || !writableMode || isDisposed() || !isVisible() || !connected || document.hidden || pageLeaving || isEnded()) return;
+    if (!threadId || !writableMode || isDisposed() || !isVisible() || !isPaneOnline() || document.hidden || pageLeaving || isEnded()) return;
     void checkPendingCompactionReceipt(threadId)?.catch?.(() => {});
   }
 
@@ -294,7 +301,7 @@ export function createSessionDataController({
     if (!state.historyInitialized && !state.turns.size) return;
     const messagesEl = getMessagesEl?.();
     const anchor = !state.followMessages && isVisible() && messagesEl?.isConnected ? visibleMessageAnchor(messagesEl) : null;
-    const canMarkFresh = markFresh && connected && !state.transcriptChecking && !state.latestHistoryReadFailed
+    const canMarkFresh = markFresh && isPaneOnline() && !state.transcriptChecking && !state.latestHistoryReadFailed
       && !(state.partialItems?.size > 0) && historyRequest?.latestPending !== true && reloadTimer == null;
     const saved = putLiveThreadStore(scope, threadId, {
       thread: state.thread?.id === threadId ? state.thread : null,
@@ -582,13 +589,13 @@ export function createSessionDataController({
   function scheduleSessionPoll() {
     clearTimeout(pollTimer);
     pollTimer = null;
-    if (!allowPoll || !activeThreadId() || isDisposed() || !isVisible() || !connected || document.hidden || pageLeaving || isEnded()) return;
+    if (!allowPoll || !activeThreadId() || isDisposed() || !isVisible() || !isPaneOnline() || document.hidden || pageLeaving || isEnded()) return;
     const allowed = panePollingEnabled(paneMode, activeThreadId(), state.thread);
     if (!allowed) return;
     // 与原关联会话保持一致：仅在当前面板可见且在线时每 2 秒只读补齐，隐藏/后台/关闭标签立即停止。
     pollTimer = setTimeout(async () => {
       pollTimer = null;
-      if (!allowPoll || !activeThreadId() || isDisposed() || !isVisible() || !connected || document.hidden || pageLeaving || !isScopeValid()) return;
+      if (!allowPoll || !activeThreadId() || isDisposed() || !isVisible() || !isPaneOnline() || document.hidden || pageLeaving || !isScopeValid()) return;
       try { await reloadSessionThread(); } catch {}
       scheduleSessionPoll();
     }, 2000);

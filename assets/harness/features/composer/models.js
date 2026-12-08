@@ -10,9 +10,9 @@ import { api } from "../api.js";
 import { awaitCatalogReplacement } from "./catalog-resource.js";
 import { modelContext, modelContextKey } from "./model-catalog.js";
 import {
-  modelCatalogCacheVersion, modelDefaults, modelSettingsVersion, models, modelsLoadedAt, modelsPromise, modelsRetryAt,
-  setModelDefaults, setModelLoadError, setModels, setModelsLoadedAt, setModelsPromise,
-  setModelsRetryAt, setSelectedEffort
+  ensureModelCatalogEntry, modelCatalogCacheVersion, modelDefaults, modelSettingsVersion, models, modelsLoadedAt,
+  modelsPromise, modelsRetryAt, setModelDefaults, setModelLoadError, setModels, setModelsLoadedAt, setModelsPromise,
+  setModelsRetryAt, setSelectedEffort, syncMainModelCatalogMirror
 } from "./options-state.js";
 import { catalogFallbackMs, catalogNeedsRefresh, catalogRetryMs, catalogUsable } from "./skill-catalog.js";
 import { scheduleCatalogRefresh } from "./skills.js";
@@ -25,7 +25,189 @@ import {
   peekCachedModelCatalog, readCachedModelCatalog, rememberCachedModelCatalog
 } from "../session/thread-cache.js";
 
-export async function loadModels(force = false, { includeAvailable = false, syncFromComposer = false, background = false, allowStaleCache = false } = {}) {
+export async function loadModels(force = false, { includeAvailable = false, syncFromComposer = false, background = false, allowStaleCache = false, context: overrideContext = null } = {}) {
+  // 跨实例侧边面板独立加载模型目录：当显式传入 overrideContext 且目标实例与主面板当前实例不同时，
+  // 写入按 contextKey 隔离的注册表条目而不覆写主面板全局 models/modelDefaults，消除主侧双开模型与 Fast 状态串用。
+  if (overrideContext && typeof overrideContext === "object" && typeof ensureModelCatalogEntry === "function") {
+    const targetInstanceId = overrideContext.instanceId || activeInstanceId();
+    const targetKey = modelContextKey(targetInstanceId);
+    if (targetKey !== modelContextKey()) {
+      if (!sessionInstanceEnabled(targetInstanceId)) return [];
+      const scope = privateInputScope(session);
+      const ctx = modelContext({ ...overrideContext, instanceId: targetInstanceId });
+      const connectionGeneration = nativeConnectionVersion;
+      const settingsVersion = modelSettingsVersion;
+      const entry = ensureModelCatalogEntry(targetKey);
+      const entryStillValid = () => !!scope && privateInputScope(session) === scope
+        && nativeConnectionVersion === connectionGeneration && modelSettingsVersion === settingsVersion;
+      const syncEntryForkCap = nativeCaps => {
+        if (ctx.backend !== "antigravity" || !nativeCaps) return false;
+        const forkSynced = typeof syncAntigravityForkCapability === "function"
+          && syncAntigravityForkCapability(ctx.instanceId, nativeCaps.fork) === true;
+        const sideSynced = typeof syncAntigravitySideCapability === "function"
+          && syncAntigravitySideCapability(ctx.instanceId, nativeCaps.side) === true;
+        return forkSynced || sideSynced;
+      };
+      const entryCanReuse = () => !force && catalogUsable({ loadedAt: entry.loadedAt })
+        && (!includeAvailable || allowStaleCache || !catalogNeedsRefresh({ loadedAt: entry.loadedAt }))
+        && !(entry.defaults?.fastModeAvailability?.available === null && Date.now() >= entry.retryAt);
+      if (!force && !entry.loadedAt && !entry.promise && typeof peekCachedModelCatalog === "function") {
+        const memoryCached = peekCachedModelCatalog(targetKey);
+        if (memoryCached && entryStillValid()) {
+          entry.models = Array.isArray(memoryCached.models) ? memoryCached.models : [];
+          entry.defaults = memoryCached.defaults || { model: "", reasoningEffort: "" };
+          entry.loadedAt = Number(memoryCached.loadedAt) || 0;
+          entry.error = "";
+          syncEntryForkCap(entry.defaults?.nativeCapabilities);
+          if (typeof notifySidePanesModelsUpdated === "function") notifySidePanesModelsUpdated();
+        }
+      }
+      if (entryCanReuse()) {
+        if (catalogNeedsRefresh({ loadedAt: entry.loadedAt }) && Date.now() >= entry.retryAt) {
+          void loadModels(true, { background: true, context: overrideContext }).catch(() => {});
+        }
+        return entry.models;
+      }
+      const followSideReplacement = prev => {
+        const next = prev?.replacedBy || (entry.promise && entry.promise !== prev ? entry.promise : null);
+        return next && next.scope === scope && entryStillValid() ? next : null;
+      };
+      let sideReplacedRequest = null;
+      if (entry.promise) {
+        if (entry.promise.scope === scope) {
+          if (!force || entry.promise.force) {
+            if (!includeAvailable || entry.promise.includeAvailable) {
+              return awaitCatalogReplacement(entry.promise, {
+                isCurrent: entryStillValid,
+                getLatest: followSideReplacement,
+                fallbackValue: []
+              });
+            }
+            await entry.promise.catch(() => {});
+            return entryStillValid() ? loadModels(force, { includeAvailable: true, allowStaleCache, context: overrideContext }) : [];
+          }
+          sideReplacedRequest = entry.promise;
+          includeAvailable = includeAvailable || entry.promise.includeAvailable === true;
+          entry.promise.controller?.abort?.();
+          entry.promise = null;
+        } else {
+          entry.promise.controller?.abort?.();
+          entry.promise = null;
+        }
+      }
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      let triggerBg = false;
+      const sideRequest = (async () => {
+        if (!force && !entry.loadedAt && typeof readCachedModelCatalog === "function"
+            && (typeof hasPersistentModelCatalogReader !== "function" || hasPersistentModelCatalogReader(scope))) {
+          const cached = await readCachedModelCatalog(targetKey);
+          if (controller?.signal?.aborted || !entryStillValid() || entry.promise !== sideRequest) return [];
+          if (cached && !entry.loadedAt) {
+            entry.models = Array.isArray(cached.models) ? cached.models : [];
+            entry.defaults = cached.defaults || { model: "", reasoningEffort: "" };
+            entry.loadedAt = Number(cached.loadedAt) || 0;
+            entry.error = "";
+            syncEntryForkCap(entry.defaults?.nativeCapabilities);
+            if (entryCanReuse()) {
+              triggerBg = catalogNeedsRefresh({ loadedAt: entry.loadedAt }) && Date.now() >= entry.retryAt;
+              return entry.models;
+            }
+            if (typeof notifySidePanesModelsUpdated === "function") notifySidePanesModelsUpdated();
+          }
+        }
+        const result = await api("/api/read/models", { ...ctx, forceReload: force, includeAvailable }, undefined, controller?.signal);
+        if (controller?.signal?.aborted || !entryStillValid() || entry.promise !== sideRequest) return [];
+        if (!Array.isArray(result.data) || !result.data.every(model => model && typeof model.model === "string"
+            && (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean")
+            && (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)))) {
+          throw new Error("模型列表返回格式无效");
+        }
+        if (result.catalogComplete === false) {
+          entry.retryAt = Date.now() + catalogRetryMs;
+          return entry.models;
+        }
+        const nextModels = result.data.map(model => ({
+          ...model,
+          supportedReasoningEfforts: (model.supportedReasoningEfforts || [])
+            .filter(effort => result.ultraReasoningEnabled !== false || effort.reasoningEffort !== "ultra")
+        }));
+        if (ctx.backend !== "claude" && result.ultraReasoningEnabled === false && typeof getAllRegisteredConversationPanes === "function") {
+          for (const pane of getAllRegisteredConversationPanes()) {
+            if (pane?.composer?.state?.selectedEffort === "ultra" && pane.backend !== "claude") {
+              pane.composer.state.selectedEffort = "";
+            }
+          }
+        }
+        const nextDefaults = {
+          model: result.defaultModel || "",
+          reasoningEffort: result.defaultReasoningEffort || "",
+          nativeCapabilities: result.nativeCapabilities,
+          fastModeAvailability: result.fastModeAvailability,
+          fastModelAliases: result.fastModelAliases,
+          fastModeOwner: JSON.stringify([scope, ctx.instanceId, connectionGeneration])
+        };
+        const loadedAt = Date.now();
+        entry.models = nextModels;
+        entry.defaults = nextDefaults;
+        entry.loadedAt = loadedAt;
+        entry.retryAt = result.fastModeAvailability?.available === null ? loadedAt + catalogRetryMs : 0;
+        entry.error = "";
+        syncEntryForkCap(result.nativeCapabilities);
+        // 若加载期间主面板已切至同一实例且没有更晚的在途强刷/更新结果，顺带同步主面板镜像以保持一致。
+        if (modelContextKey() === targetKey && !modelsPromise && loadedAt >= modelsLoadedAt) {
+          setModels(nextModels);
+          setModelDefaults(nextDefaults);
+          setModelsLoadedAt(loadedAt);
+          setModelsRetryAt(entry.retryAt);
+          setModelLoadError("");
+        }
+        const snapshot = { version: modelCatalogCacheVersion, models: nextModels, defaults: nextDefaults, loadedAt };
+        if (typeof rememberCachedModelCatalog === "function") {
+          rememberCachedModelCatalog(targetKey, snapshot, { maxAge: catalogFallbackMs });
+        } else {
+          cacheDisplayData("models", targetKey === "codex" ? "global" : targetKey, snapshot, { maxAge: catalogFallbackMs });
+        }
+        return entry.models;
+      })();
+      sideRequest.force = force;
+      sideRequest.includeAvailable = includeAvailable;
+      sideRequest.scope = scope;
+      sideRequest.controller = controller;
+      if (sideReplacedRequest) sideReplacedRequest.replacedBy = sideRequest;
+      entry.promise = sideRequest;
+      let sideLoaded = [], sideReplacement = null;
+      try {
+        sideLoaded = await sideRequest;
+        if (controller?.signal?.aborted) sideReplacement = followSideReplacement(sideRequest);
+      } catch (error) {
+        if (controller?.signal?.aborted || error?.name === "AbortError") {
+          sideReplacement = followSideReplacement(sideRequest);
+          if (!sideReplacement) return [];
+        } else {
+          if (entryStillValid() && entry.promise === sideRequest) {
+            entry.retryAt = Date.now() + catalogRetryMs;
+            if (!(background && entry.loadedAt > 0)) entry.error = error.message;
+          }
+          throw error;
+        }
+      } finally {
+        if (entry.promise === sideRequest) {
+          entry.promise = null;
+          if (typeof notifySidePanesModelsUpdated === "function") notifySidePanesModelsUpdated();
+          if (modelContextKey() === targetKey) updateComposer();
+          if (triggerBg && entryStillValid()) void loadModels(true, { background: true, context: overrideContext }).catch(() => {});
+        }
+      }
+      if (sideReplacement) {
+        return awaitCatalogReplacement(sideReplacement, {
+          isCurrent: entryStillValid,
+          getLatest: followSideReplacement,
+          fallbackValue: []
+        });
+      }
+      return sideLoaded;
+    }
+  }
   if (!sessionInstanceEnabled(activeInstanceId())) return [];
   const scope = privateInputScope(session);
   const context = modelContext(), contextKey = modelContextKey();
@@ -175,6 +357,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
     setModelsLoadedAt(Date.now());
     setModelsRetryAt(result.fastModeAvailability?.available === null ? modelsLoadedAt + catalogRetryMs : 0);
     setModelLoadError("");
+    if (typeof syncMainModelCatalogMirror === "function") syncMainModelCatalogMirror(contextKey);
     const snapshot = { version: modelCatalogCacheVersion, models, defaults: modelDefaults, loadedAt: modelsLoadedAt };
     if (typeof rememberCachedModelCatalog === "function") {
       rememberCachedModelCatalog(contextKey, snapshot, { maxAge: catalogFallbackMs });

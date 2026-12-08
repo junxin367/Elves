@@ -31,8 +31,8 @@ import {
 } from "./skill-catalog.js";
 import { isSkillTargetWritable, resolveSkillTargetContext } from "./skill-context.js";
 import {
-  isAntigravity, isClaude, privateInputScope, syncAntigravityForkCapability, syncAntigravityGoalCapability,
-  syncAntigravitySideCapability, threadReadOnly
+  backendConnected, isAntigravity, isClaude, privateInputScope, syncAntigravityForkCapability,
+  syncAntigravityGoalCapability, syncAntigravitySideCapability, threadReadOnly
 } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { cacheDisplayData, optionalCachedRead, readScope } from "../session/thread-cache.js";
@@ -283,7 +283,10 @@ async function hydrateSkillCatalogOnly(scope, payload, { paneScope = false } = {
   if (privateInputScope(session) !== owner || revision !== skillCatalogRevision) return null;
   if (!cached) {
     // 若读取磁盘期间连接刚恢复在线，自动续热一次后台加载，避免在线态被 hydrating 窗口吞掉。
-    const online = (typeof connected === "undefined" || connected) && navigator.onLine !== false;
+    const targetOnline = paneScope && typeof backendConnected === "function"
+      ? backendConnected(payload?.backend || payload?.threadId || null)
+      : (typeof connected === "undefined" || connected);
+    const online = targetOnline && navigator.onLine !== false;
     if (online) {
       if (paneScope) syncPaneSkills(scope, payload);
       else if (activeSkillCatalogContext()?.scope === scope) syncBackendSkills();
@@ -334,7 +337,10 @@ async function readSkillCatalog(scope, payload, force, {
     const cached = skillCatalogs.get(key);
     const effectiveForceRefreshIf = mergeForceRefreshIf(forceRefreshIf, loadingRef?.forceRefreshIf);
     const extraRefreshNeeded = typeof effectiveForceRefreshIf === "function" && effectiveForceRefreshIf(cached) === true;
-    const online = (typeof connected === "undefined" || connected) && navigator.onLine !== false;
+    const targetOnline = paneScope && typeof backendConnected === "function"
+      ? backendConnected(payload?.backend || payload?.threadId || null)
+      : (typeof connected === "undefined" || connected);
+    const online = targetOnline && navigator.onLine !== false;
     const refreshBackground = extraRefreshNeeded ? effectiveBackground : true;
     const allowRefresh = extraRefreshNeeded
       ? (!effectiveBackground || skillBackoff.canAutoRetry(key))
@@ -583,7 +589,10 @@ function syncSkillCatalogTarget(scope, payload, {
   if (!scope || !payload || !session || pageLeaving || document.hidden) return;
   if (payload.instanceId && typeof sessionInstanceEnabled === "function" && !sessionInstanceEnabled(payload.instanceId)) return;
   const key = skillScopeKey(scope);
-  const online = (typeof connected === "undefined" || connected) && navigator.onLine !== false;
+  const targetOnline = paneScope && typeof backendConnected === "function"
+    ? backendConnected(payload?.backend || payload?.threadId || null)
+    : (typeof connected === "undefined" || connected);
+  const online = targetOnline && navigator.onLine !== false;
   if (skillCatalogUsable(scope)) {
     const cached = skillCatalogs.get(key);
     if (!paneScope) applySkillCatalog(cached, scope, { syncFromComposer });

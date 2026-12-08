@@ -8,6 +8,7 @@ import { reloadThread } from "../core/actions.js";
 import { getMainPaneRef } from "../core/pane-registry.js";
 import { connected, session } from "../core/state.js";
 import { pendingFeedbackReady } from "./composer/send-state.js";
+import { backendConnected } from "./session/capabilities.js";
 
 export function setApprovalSignature(value, root = null) {
   const target = root || (typeof getMainPaneRef === "function" ? getMainPaneRef("approvalArea") : null);
@@ -231,7 +232,7 @@ export function renderMcpToolApproval(card, view) {
     card.append(details);
   }
 }
-export function updateBlockingApprovalControls(card, key, { onReload } = {}) {
+export function updateBlockingApprovalControls(card, key, { onReload, threadId, thread } = {}) {
   card.remoteReplyStatus?.remove(); card.remoteReplyStatus = null;
   const footerStatus = typeof card.querySelector === "function" ? card.querySelector(".question-footer > .question-status") : null;
   if (footerStatus) footerStatus.hidden = false;
@@ -258,9 +259,12 @@ export function updateBlockingApprovalControls(card, key, { onReload } = {}) {
   const status = element("div", "remote-approval-reply-status");
   status.append(element("small", "muted", "正在确认操作结果。"));
   if (replyState !== "submitting") {
+    const targetOnline = typeof backendConnected === "function"
+      ? backendConnected(thread || threadId || reply?.threadId || null)
+      : connected;
     const check = createButton({
       label: "核对状态", accessibleLabel: "重新读取原生待处理状态", variant: "text", size: "sm",
-      disabled: !connected,
+      disabled: !targetOnline,
       onClick: () => void (typeof onReload === "function" ? onReload() : reloadThread()).catch(error => notice(error.message, true)),
     });
     status.append(check);

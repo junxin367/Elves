@@ -19,7 +19,7 @@ import { stopGoalLiveTimer, syncGoalLiveTimer } from "../goal/state.js";
 import { stopActivityTimer, syncActivityTimer } from "../messages/activity-state.js";
 import { drainPendingNotificationOpen } from "../notifications.js";
 import { finishQueueDrag } from "../queue/queue.js";
-import { normalizeRelatedView, privateInputScope } from "./capabilities.js";
+import { isTransportConnected, normalizeRelatedView, privateInputScope } from "./capabilities.js";
 import {
   cancelConnectionProbe, cancelPendingNetworkProbeTimer, connecting, connectionOfflinePending,
   connectionReconnecting, connectionWasReconnectingBeforeHide, initialAuthenticationRequired,
@@ -190,6 +190,14 @@ function installNetworkEnvironmentListeners() {
             setConnection(false);
           }
         });
+      } else if (typeof isTransportConnected === "function" && isTransportConnected()) {
+        // 主面板已因单后端不可用处于 connected=false，但底层传输仍为在线（例如侧边 AGY/Claude 面板在线）：
+        // 确认网络离线时与 window.offline 保持对称，立即退役读取并同步关闭 transportConnected，通知侧边面板。
+        stopCatalogRefresh();
+        retireForegroundReads("网络已离线");
+        stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: authoritative, immediate: true });
+        setConnection(false);
+        return;
       }
       // 仅原生权威离线才标记 explicit:true 压制滞后的 WebView navigator.onLine=true；
       // 浏览器弱信号只做防抖降级，绝不把底层锁死在 explicitOffline。

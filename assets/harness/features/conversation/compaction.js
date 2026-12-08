@@ -13,7 +13,8 @@ import { randomId } from "../../core/util.js";
 import { api, operationErrorState, receiptResultState } from "../api.js";
 import { modelIdentityMatches } from "../composer/model-identity.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
-import { claudeNativeQueue, claudeThreadId, isAntigravity, isClaude, privateInputScope, threadReadOnly } from "../session/capabilities.js";
+import { captureReceiptOwner, receiptNotice } from "./receipt-context.js";
+import { backendConnected, claudeNativeQueue, claudeThreadId, isAntigravity, isClaude, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 
 export let compactionVersion = 0;
@@ -185,12 +186,13 @@ export function renderCompactionBanner(root, id, compaction, options = null) {
       : "";
   if (!message) return;
   const compactButtons = options?.compactButtons === true;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(id) : connected;
   const box = element("div", "pending-banner", message);
   if (!unavailable && compaction.receiptId && ["pending", "unknown"].includes(compaction.state)) {
     const check = createButton({
       label: "查回执", accessibleLabel: "只查询压缩请求回执，不会重新提交", variant: "text", size: "sm",
       ...(compactButtons ? { compact: true } : {}),
-      disabled: !connected, onClick: () => void resolveCompactionReceipt(id),
+      disabled: !targetOnline, onClick: () => void resolveCompactionReceipt(id),
     });
     box.append(check);
   }
@@ -199,7 +201,7 @@ export function renderCompactionBanner(root, id, compaction, options = null) {
   const reload = createButton({
     label: "重新读取", accessibleLabel: "从原生会话重新读取压缩状态", variant: "text", size: "sm",
     ...(compactButtons ? { compact: true } : {}),
-    disabled: !connected || !canReload, onClick: () => void reloadHandler(),
+    disabled: !targetOnline || !canReload, onClick: () => void reloadHandler(),
   });
   box.append(reload);
   if (unavailable || compaction.state === "unknown") {
@@ -259,16 +261,23 @@ async function applyCompactionReceipt(id, receiptId, receipt) {
     syncUi();
     return;
   }
+  const notifyCompactionError = message => {
+    if (typeof receiptNotice === "function" && typeof captureReceiptOwner === "function") {
+      receiptNotice(captureReceiptOwner({ threadId: id }), message, true);
+    } else {
+      notice(message, true);
+    }
+  };
   if (receipt.state === "failed") {
     setCompactionState(id, { state: "idle", turnId: current.turnId, itemId: current.itemId });
-    notice(receipt.result?.message || "原生压缩请求未完成", true);
+    notifyCompactionError(receipt.result?.message || "原生压缩请求未完成");
     syncUi();
     await refresh();
     return;
   }
   if (receipt.state !== "completed") {
     setCompactionState(id, { ...current, state: "unknown" });
-    notice("压缩回执状态无法识别。不会自动重发，请在本机核对。", true);
+    notifyCompactionError("压缩回执状态无法识别。不会自动重发，请在本机核对。");
     syncUi();
     return;
   }
@@ -320,7 +329,8 @@ export function checkPendingCompactionReceipt(id) {
 }
 export async function resolveCompactionReceipt(id, { background = false } = {}) {
   const current = compactions.get(id);
-  if (!current?.receiptId || !session || !connected) return;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(id) : connected;
+  if (!current?.receiptId || !session || !targetOnline) return;
   if (current.deviceId && current.deviceId !== session.device.id) {
     notice("压缩回执属于旧设备授权。请在本机核对后人工解除锁定。", true);
     return;
@@ -350,14 +360,25 @@ export async function resolveCompactionReceipt(id, { background = false } = {}) 
 }
 async function recoverCompaction(id) {
   if (!connected || readMainSessionState().selectedId !== id) return;
+  const scope = privateInputScope(session);
+  const owner = typeof captureReceiptOwner === "function" ? captureReceiptOwner({ threadId: id }) : null;
   try {
     await reloadThread();
+    // 切换会话或更换授权后不再弹出原会话的压缩状态提示，防止跨会话串显。
+    if (privateInputScope(session) !== scope || readMainSessionState().selectedId !== id) return;
     const reason = compactionQueueSendReason(id);
-    notice(compactionLocked(id)
+    const message = compactionLocked(id)
       ? reason || "压缩尚未结束，可继续编辑并发送普通消息到原生队列，压缩完成后执行。"
-      : "已确认压缩结束，可以继续发送消息。", !!reason);
-  } catch (error) { notice(`重新读取压缩状态失败：${error.message}`, true); }
-  updateComposer();
+      : "已确认压缩结束，可以继续发送消息。";
+    if (owner && typeof receiptNotice === "function") receiptNotice(owner, message, !!reason);
+    else notice(message, !!reason);
+  } catch (error) {
+    if (error?.name === "AbortError" || privateInputScope(session) !== scope) return;
+    const message = `重新读取压缩状态失败：${error.message}`;
+    if (owner && typeof receiptNotice === "function") receiptNotice(owner, message, true);
+    else if (readMainSessionState().selectedId === id) notice(message, true);
+  }
+  if (readMainSessionState().selectedId === id) updateComposer();
 }
 // 用户要求压缩与发送消息、/goal 一样触发所选模型切换：菜单里选的模型和思考深度只是本地选择，
 // 不随压缩请求带上就不会切到 CLI，压缩会沿用旧模型而界面仍显示新选择。
@@ -384,7 +405,8 @@ export function compactionModelChoice({
 // 统一会话面板压缩入口：完全接入 compaction.js 独立压缩状态机与 elves-compact-pending 持久化，
 // 支持主会话与侧边会话共用，回传 onAccepted 供面板按模型选择版本清理本地覆盖并同步 AGY 原生模型/深度。
 export async function compactContextForThread(id, targetThread, { choice = null, onAccepted = null } = {}) {
-  if (!id || !targetThread || targetThread.id !== id || threadReadOnly(id) || !connected || compactionLocked(id)) return;
+  const targetOnline = typeof backendConnected === "function" ? backendConnected(targetThread || id) : connected;
+  if (!id || !targetThread || targetThread.id !== id || threadReadOnly(id) || !targetOnline || compactionLocked(id)) return;
   const scope = privateInputScope(session);
   if (!scope) return;
   const baseline = normalizeCompaction(targetThread.compaction), receiptId = randomId();
@@ -416,7 +438,12 @@ export async function compactContextForThread(id, targetThread, { choice = null,
     if (current?.receiptId !== receiptId) return;
     if (operationErrorState(error) === "failed") {
       setCompactionState(id, { state: "idle", turnId: current.turnId, itemId: current.itemId });
-      notice(error.message, true);
+      // 绑定会话归属再提示，避免切去其他会话后弹出原会话的压缩失败提示；切回原会话时由 receiptNotice 补显。
+      if (typeof receiptNotice === "function" && typeof captureReceiptOwner === "function") {
+        receiptNotice(captureReceiptOwner({ threadId: id }), error.message, true);
+      } else {
+        notice(error.message, true);
+      }
     } else {
       if (current.state === "running" && current.liveItemId && current.liveItemId === current.itemId) return;
       setCompactionState(id, { ...current, state: "unknown" });
@@ -480,8 +507,12 @@ export function receiveCompactionLifecycle(event, params) {
   if (changed && typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
   if (changed && readMainSessionState().selectedId === id) {
     updateComposer();
-    if (completed && failed) {
-      // 实时事件与回执保持一致：成功结束静默更新，失败仍显示错误，不能因去掉完成提示而隐藏异常。
+  }
+  if (changed && completed && failed) {
+    // 实时事件与回执保持一致：成功结束静默更新，失败按线程归属提示，不串显到其他会话。
+    if (typeof receiptNotice === "function" && typeof captureReceiptOwner === "function") {
+      receiptNotice(captureReceiptOwner({ threadId: id }), "上下文压缩失败，请查看原生会话。", true);
+    } else if (readMainSessionState().selectedId === id) {
       notice("上下文压缩失败，请查看原生会话。", true);
     }
   }

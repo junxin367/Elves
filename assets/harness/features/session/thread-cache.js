@@ -7,7 +7,7 @@ import { readCache } from "../../core/stores.js";
 import { createTimestampedMemoryCache } from "../composer/catalog-resource.js";
 import {
   modelCatalogCacheVersion, modelsPromise, setModelDefaults, setModelLoadError, setModels,
-  setModelsLoadedAt, setModelsPromise, setModelsRetryAt, setModelsScope
+  setModelsLoadedAt, setModelsPromise, setModelsRetryAt, setModelsScope, syncMainModelCatalogMirror
 } from "../composer/options-state.js";
 import {
   catalogFallbackMs, catalogUsable, setAppliedGlobalSkills, setAppliedSkillCatalog, setGlobalSkillChoices, setGlobalSkillEpoch,
@@ -143,6 +143,8 @@ export function applyCachedModelCatalog(saved) {
     fastModeOwner: saved.defaults?.fastModeOwner,
     fastModelAliases: saved.defaults?.fastModelAliases });
   setModelsLoadedAt(saved.loadedAt);
+  if (typeof setModelLoadError === "function") setModelLoadError("");
+  if (typeof syncMainModelCatalogMirror === "function") syncMainModelCatalogMirror();
 }
 // 用户要求（OPT-001）：新建会话与切换实例优先同步命中已恢复的实例模型目录，避免同步渲染首帧闪出“模型信息暂不可用”或“正在读取模型…”。
 // 内存热缓存严格按授权 scope 隔离并在每次读取时复核 validModelCatalogSnapshot；设置保存/失效统一经 removeCachedModelCatalog 同步驱逐。

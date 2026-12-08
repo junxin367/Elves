@@ -7,7 +7,7 @@ import {
 import { randomId } from "../../core/util.js";
 import { desktopWindowBridge } from "../../platform.js";
 import { api } from "../api.js";
-import { privateInputScope, threadReadOnly } from "./capabilities.js";
+import { backendConnected, privateInputScope, threadReadOnly } from "./capabilities.js";
 import { focusPromptEditor, focusPromptEnd } from "../composer/prompt-editor.js";
 
 // 按页面地址标记独立会话窗口模式，样式据此隐藏侧栏等区域。
@@ -165,7 +165,10 @@ export function syncPaneSidePresence(ownerId, {
     && !!threadId && currentThread?.id === threadId
     && currentThread.serviceSide === true && !currentThread.sideThreadClosed && !currentThread.sideThreadExpired
     && !(currentThread.ephemeral !== false && currentThread.sideIdleReleased === true);
-  const visible = eligible && connected && !leaving && !pageLeaving && !document.hidden && currentVisible;
+  const paneOnline = typeof backendConnected === "function"
+    ? backendConnected(currentThread || threadId)
+    : connected;
+  const visible = eligible && paneOnline && !leaving && !pageLeaving && !document.hidden && currentVisible;
   const id = eligible ? threadId : null;
   const previous = lease.record, now = Date.now();
   const send = (targetId, isVisibleNow) => {

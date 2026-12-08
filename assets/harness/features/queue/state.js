@@ -132,8 +132,36 @@ export function syncEditableMessageMetadata(pane = null) {
 }
 
 export let queueDrag = null, queueReorder = null;
+// 重排预览按 threadId 独立 Map 隔离，避免主/侧双开并发重排不同会话队列时互相覆盖导致顺序闪烁回弹；
+// 保留 queueReorder 兼容镜像供既有切片测试读取。
+export const queueReorders = new Map();
 export function setQueueDrag(value) { return queueDrag = value; }
-export function setQueueReorder(value) { return queueReorder = value; }
+export function getQueueReorderFor(threadId) {
+  if (!threadId) return null;
+  return queueReorders.get(threadId)
+    || (queueReorder?.threadId === threadId ? queueReorder : null);
+}
+export function setQueueReorderFor(threadId, value) {
+  const targetId = threadId || value?.threadId || null;
+  if (targetId) {
+    if (value) queueReorders.set(targetId, value);
+    else queueReorders.delete(targetId);
+  }
+  queueReorder = queueReorders.values().next().value || null;
+  return value || null;
+}
+export function clearQueueReorders() {
+  queueReorders.clear();
+  queueReorder = null;
+}
+export function setQueueReorder(value) {
+  if (!value) {
+    clearQueueReorders();
+    return null;
+  }
+  if (value?.threadId) return setQueueReorderFor(value.threadId, value);
+  return queueReorder = value;
+}
 export let pendingSteer = null;
 export function setPendingSteer(value) { return pendingSteer = value; }
 export const queuedActionBusy = new Set();

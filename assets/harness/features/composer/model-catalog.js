@@ -7,8 +7,9 @@ import {
 import { session } from "../../core/state.js";
 import { creationProject } from "./creation-state.js";
 import {
-  modelLoadError, models, modelsLoadedAt, modelsPromise, modelsRetryAt, modelsScope, setModelDefaults, setModelLoadError,
-  setModels, setModelsLoadedAt, setModelsPromise, setModelsRetryAt, setModelsScope
+  ensureModelCatalogEntry, modelCatalogByKey, modelDefaults, modelLoadError, models, modelsLoadedAt, modelsPromise,
+  modelsRetryAt, modelsScope, setModelDefaults, setModelLoadError, setModels, setModelsLoadedAt, setModelsPromise,
+  setModelsRetryAt, setModelsScope, syncMainModelCatalogMirror
 } from "./options-state.js";
 import { activeBackend, isClaude, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
@@ -19,14 +20,22 @@ import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 export { modelForId, modelIdentityMatches } from "./model-identity.js";
 
-export function modelContext() {
+export function modelContext(override = null) {
+  if (override && typeof override === "object") {
+    return {
+      backend: override.backend || activeBackend(),
+      instanceId: override.instanceId || activeInstanceId(),
+      ...(override.threadId ? { threadId: override.threadId } : { projectId: override.projectId ?? creationProject })
+    };
+  }
   const { selectedId } = readMainSessionState();
   return { backend: activeBackend(), instanceId: activeInstanceId(),
     ...(selectedId ? { threadId: selectedId } : { projectId: creationProject }) };
 }
-export function modelContextKey() {
+export function modelContextKey(instanceId = null) {
   // 用户要求同一会话实例共用模型目录；项目、历史会话和新建入口不能各建一份模型缓存。
-  return activeInstanceId() === "codex:local" ? "codex" : activeInstanceId();
+  const target = typeof instanceId === "string" && instanceId ? instanceId : activeInstanceId();
+  return target === "codex:local" ? "codex" : target;
 }
 export function syncBackendModels() {
   if (!sessionInstanceEnabled(activeInstanceId())) return;
@@ -39,9 +48,23 @@ export function syncBackendModels() {
     && Date.now() >= modelsRetryAt && !!privateInputScope(session);
   if (!scopeChanged && !needsNewChatCatalog) return;
   if (scopeChanged) {
+    if (modelsLoadedAt > 0 && typeof syncMainModelCatalogMirror === "function") {
+      syncMainModelCatalogMirror(modelsScope);
+    }
     modelsPromise?.controller?.abort();
-    setModelsScope(key); setModels([]); setModelsLoadedAt(0); setModelsPromise(null); setModelsRetryAt(0);
-    setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
+    setModelsScope(key);
+    setModelsPromise(null);
+    const savedEntry = typeof modelCatalogByKey !== "undefined" ? modelCatalogByKey.get(key) : null;
+    if (savedEntry && savedEntry.loadedAt > 0) {
+      setModels(savedEntry.models);
+      setModelDefaults(savedEntry.defaults);
+      setModelsLoadedAt(savedEntry.loadedAt);
+      setModelsRetryAt(savedEntry.retryAt || 0);
+      setModelLoadError(savedEntry.error || "");
+    } else {
+      setModels([]); setModelsLoadedAt(0); setModelsRetryAt(0);
+      setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
+    }
   }
   // 用户要求（OPT-001）：切换实例或进入新建会话时先同步命中内存热缓存，避免首帧闪现“模型信息暂不可用”或“正在读取模型…”。
   if (!modelsLoadedAt && typeof peekCachedModelCatalog === "function") {
@@ -52,6 +75,40 @@ export function syncBackendModels() {
     }
   }
   void loadModels(false, { syncFromComposer: true }).catch(() => {});
+}
+// 按目标实例独立读取模型目录状态：主面板实例直读全局镜像，跨实例侧边面板读按 contextKey 隔离的注册表并优先命中内存热缓存。
+export function readModelCatalogForInstance(instanceId = null) {
+  const key = modelContextKey(instanceId);
+  if (key === modelsScope) {
+    return {
+      key,
+      models,
+      defaults: modelDefaults,
+      loadedAt: modelsLoadedAt,
+      retryAt: modelsRetryAt,
+      error: modelLoadError,
+      promise: modelsPromise
+    };
+  }
+  const entry = ensureModelCatalogEntry(key);
+  if (!entry.loadedAt && typeof peekCachedModelCatalog === "function") {
+    const memoryCached = peekCachedModelCatalog(key);
+    if (memoryCached) {
+      entry.models = Array.isArray(memoryCached.models) ? memoryCached.models : [];
+      entry.defaults = memoryCached.defaults || { model: "", reasoningEffort: "" };
+      entry.loadedAt = Number(memoryCached.loadedAt) || 0;
+      entry.error = "";
+    }
+  }
+  return {
+    key,
+    models: entry.models,
+    defaults: entry.defaults,
+    loadedAt: entry.loadedAt,
+    retryAt: entry.retryAt,
+    error: entry.error,
+    promise: entry.promise
+  };
 }
 export function claudePendingSetting(name) {
   if (!readMainSessionState().selectedId || !isClaude()) return null;

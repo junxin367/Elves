@@ -12,7 +12,7 @@ import {
 } from "../composer/skill-catalog.js";
 import { resolveSkillTargetContext } from "../composer/skill-context.js";
 import { extractEditableQuotesFromItem, formatQuotesForCopy } from "../quotes/model.js";
-import { antigravityThreadId, claudeThreadId, isAntigravity, isClaude, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
+import { antigravityThreadId, backendConnected, claudeThreadId, isAntigravity, isClaude, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
 import { syncSideThreadUnread } from "../session/related-state.js";
 import { sessionMenu } from "../shell-state.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
@@ -299,7 +299,11 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
   const activeThreadId = targetPane ? targetPane.threadId : st.selectedId;
   const activeThread = st.thread;
   if (pane && (pane.disposed || !pane.visible)) return;
-  if (!id || id !== activeThreadId || activeThread?.id !== id || threadActionReadOnly("markRead", id) || !connected
+  const isSidePane = Boolean(targetPane && !targetPane.primaryMain);
+  const paneOnline = isSidePane && typeof backendConnected === "function"
+    ? backendConnected(activeThread || id)
+    : connected;
+  if (!id || id !== activeThreadId || activeThread?.id !== id || threadActionReadOnly("markRead", id) || !paneOnline
       || !explicitOpen && (!st.historyInitialized || st.historyError || st.transcriptChecking)
       || threadDeletionLocked(id) || threadDeleted(id) || document.hidden
       || !explicitOpen && !st.followMessages) return;

@@ -28,7 +28,7 @@ import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { resetComposerMetrics } from "./metrics.js";
 import {
-  draftPermissionChoices, instancePermissionCatalogs, instancePermissionReads,
+  clearModelCatalogEntries, draftPermissionChoices, instancePermissionCatalogs, instancePermissionReads,
   permissionSelections, permissionWrites, remoteFastWrites,
   setRemoteFastState, setRemoteFastWriting, setSelectedDraftFast,
   setSelectedEffort, setSelectedModel
@@ -82,6 +82,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
     }
   }
   draftPermissionChoices.clear(); permissionSelections.clear(); permissionWrites.clear();
+  if (typeof clearModelCatalogEntries === "function") clearModelCatalogEntries();
   for (const operation of instancePermissionReads.values()) operation?.controller?.abort();
   instancePermissionCatalogs.clear(); instancePermissionReads.clear();
   setSessionInstances([]); setSessionInstanceRequest(null);

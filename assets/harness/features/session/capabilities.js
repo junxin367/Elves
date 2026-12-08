@@ -3,7 +3,7 @@
 import {
   getConversationPanesForThread, getSubscribedConversationPanes, readMainSessionState
 } from "../../core/pane-registry.js";
-import { session } from "../../core/state.js";
+import { connected, session, transportConnected } from "../../core/state.js";
 import { creationBackend } from "../composer/creation-state.js";
 import {
   relatedNavigationOwner, relatedSessionView, relatedThreadViews, syncRelatedMenuCapabilities,
@@ -33,15 +33,51 @@ export function queueCapability(name, id = readMainSessionState().selectedId, ta
       || matchedThread?.id === id && ["claude", "antigravity"].includes(matchedThread?.backend)
     ? matchedThread?.id === id && matchedThread.capabilities?.[name] === true : session?.capabilities?.[name] === true;
 }
-export function backendAvailable(value = session) {
+export function backendAvailableFor(backend, value = session) {
   // 用户要求 Codex 仅使用服务模式；旧桌面连接标记不能让服务离线的实例显示为可发送。
-  if (isClaude()) return value?.capabilities?.claudeSessions === true;
-  if (isAntigravity()) return value?.capabilities?.antigravitySessions === true;
+  if (backend === "claude") return value?.capabilities?.claudeSessions === true;
+  if (backend === "antigravity") return value?.capabilities?.antigravitySessions === true;
   return value?.serviceConnected === true;
 }
-export function approvalsAllowed() {
-  if (isClaude()) return session?.claudeAllowApprovals === true;
-  if (isAntigravity()) return session?.antigravityAllowApprovals === true;
+export function backendAvailable(value = session) {
+  return backendAvailableFor(activeBackend(), value);
+}
+// 传输层是否在线（与主面板当前选中后端的服务可用性解耦）；
+// 独立单测未驱动 transportConnected（仍为 null）时平滑回退全局 connected。
+export function isTransportConnected() {
+  return typeof transportConnected === "boolean" ? transportConnected : connected === true;
+}
+// 按目标会话/后端独立判定连接可用性，防止主面板切去离线后端时锁死或误解锁跨后端侧边面板。
+export function backendConnected(target = null, value = session) {
+  if (!isTransportConnected()) return false;
+  const backend = typeof target === "string" && ["codex", "claude", "antigravity"].includes(target)
+    ? target
+    : target ? conversationBackend(target, typeof target === "string" ? target : "") : activeBackend();
+  if (typeof transportConnected !== "boolean") {
+    if (!target || backend === activeBackend()) return connected === true;
+    const hasExplicitFlag = backend === "claude"
+      ? typeof value?.capabilities?.claudeSessions === "boolean"
+      : backend === "antigravity"
+        ? typeof value?.capabilities?.antigravitySessions === "boolean"
+        : typeof value?.serviceConnected === "boolean";
+    return hasExplicitFlag ? backendAvailableFor(backend, value) : connected === true;
+  }
+  return backendAvailableFor(backend, value);
+}
+export function anyBackendConnected(value = session) {
+  if (!isTransportConnected()) return false;
+  if (typeof transportConnected !== "boolean") return connected === true;
+  return backendAvailableFor("codex", value)
+    || backendAvailableFor("claude", value)
+    || backendAvailableFor("antigravity", value);
+}
+export function approvalsAllowed(target = null) {
+  // 支持按目标线程或后端独立判定审批/问答权限，避免主面板与侧边面板跨后端双开时互相串用主面板权限标记。
+  const backend = typeof target === "string" && ["codex", "claude", "antigravity"].includes(target)
+    ? target
+    : target ? conversationBackend(target, typeof target === "string" ? target : "") : activeBackend();
+  if (backend === "claude") return session?.claudeAllowApprovals === true;
+  if (backend === "antigravity") return session?.antigravityAllowApprovals === true;
   return session?.allowApprovals === true;
 }
 export function backendCapability(name, backend = activeBackend()) {

@@ -53,7 +53,7 @@ import { applyQueueRead } from "../queue/queue.js";
 import { settleSentMessageDisplays } from "../queue/sent-display.js";
 import { setEditingQueuedMessage, setPendingSteer } from "../queue/state.js";
 import {
-  antigravityThreadId, backendAvailable, claudeThreadId, isActiveThread, normalizeRelatedView,
+  antigravityThreadId, anyBackendConnected, backendAvailable, claudeThreadId, isActiveThread, normalizeRelatedView,
   privateInputScope, validRelatedThreadId
 } from "../session/capabilities.js";
 import { stream, streamBackoff, streamRetry } from "../session/connection-state.js";
@@ -88,8 +88,9 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   if (projectId === undefined && readMainSessionState().selectedId && !sidebar) {
     const version = readMainSessionState().selectionVersion, id = readMainSessionState().selectedId, deviceId = session.device.id;
     try { await loadSidebar(); } catch {}
+    const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
     if (version !== readMainSessionState().selectionVersion || readMainSessionState().selectedId !== id || session?.device.id !== deviceId
-        || session.readOnly || !connected) return;
+        || session.readOnly || !globalOnline) return;
   }
   const project = projectId === undefined ? selectedThreadProjectId() : projectId;
   closePopup();

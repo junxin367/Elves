@@ -13,11 +13,11 @@ import {
 } from "../../core/actions.js";
 import {
   abortAllPaneReads, disposeAllConversationPanes, getMainConversationPane, getMainPaneRef,
-  notifySidePanesVisibilityChanged, readMainSessionState
+  notifySidePanesConnectionChanged, notifySidePanesVisibilityChanged, readMainSessionState
 } from "../../core/pane-registry.js";
 import {
   connected, nativeConnectionVersion, pageLeaving, session,
-  setConnected, setPageLeaving, setSession, setSidebar, sidebar
+  setConnected, setPageLeaving, setSession, setSidebar, setTransportConnected, sidebar
 } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { cancelAllQuestionAutoAdvance } from "../approval-deck.js";
@@ -113,7 +113,7 @@ export function disconnect() {
   clearTimeout(refreshTimer); clearTimeout(sidebarTimer); stopReceiptChecks();
   setRefreshTimer(null);
   clearTimeout(streamRetry); setStreamRetry(null);
-  getMainConversationPane()?.bumpBinding?.({ resetToken: false }); setSidebarVersion(sidebarVersion + 1); setConnected(false);
+  getMainConversationPane()?.bumpBinding?.({ resetToken: false }); setSidebarVersion(sidebarVersion + 1); setConnected(false); if (typeof setTransportConnected === "function") setTransportConnected(false);
   sidebarReadRefreshSuppressions.clear();
   if (typeof clearAllThreadInlineErrors === "function") clearAllThreadInlineErrors();
   resetMessages();
@@ -328,8 +328,10 @@ export function startConnectionPoll(deviceId) {
       if (serviceOk && !streamOpen && connected && typeof connectionReconnecting === "boolean" && connectionReconnecting) {
         renderConnectionIndicator();
       } else {
-        setConnection(serviceOk && streamOpen);
+        setConnection(serviceOk && streamOpen, { transport: streamOpen });
       }
+      // 轮询回写新 session 后非主面板后端的可用态可能变化，需与 syncConnectionState 对称通知侧边面板刷新连接态。
+      if (typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(streamOpen);
       // 连接在线不等于当前会话已读完；只补失败或未完成的读取，成功后停止补读。
       if (connected && (!wasConnected || selectedThreadReadIncomplete()
           && !selectionController
@@ -452,7 +454,7 @@ async function connectPage(signal) {
   setPageLeaving(false);
   applyWorkspaceWindowMode();
   installSessionWindowTitleSync();
-  setConnected(false); shell(); restoreGoalComposerDrafts();
+  setConnected(false); if (typeof setTransportConnected === "function") setTransportConnected(false); shell(); restoreGoalComposerDrafts();
   void loadSessionInstances().then(() => loadSidebar(null, { fresh: true })).catch(() => {});
   if (sidebar) renderSidebar();
   if (storageError) notice(recoveryStorageMessage(storageError), true);

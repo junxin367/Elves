@@ -37,10 +37,10 @@ import {
   goalRecordThreadId, goalStatusView, validGoalEditPayload
 } from "../goal/state.js";
 import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
-import { reconcileQueuedEditRecovery } from "../queue/queue.js";
+import { finishQueueDrag, reconcileQueuedEditRecovery } from "../queue/queue.js";
 import { restoreUnfinishedQueuedMessageEdit } from "../queue/queued-edit.js";
-import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedEditActions } from "../queue/state.js";
-import { antigravityThreadId, claudeThreadId, conversationBackend, privateInputScope } from "../session/capabilities.js";
+import { editingQueuedMessage, getPaneEditingQueuedMessage, queueDrag, queuedEditActions } from "../queue/state.js";
+import { antigravityThreadId, backendConnected, claudeThreadId, conversationBackend, privateInputScope } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { renderRelatedOperationStatus } from "../session/related.js";
 import {
@@ -382,7 +382,8 @@ export function createSessionAuxController({
   // ---- 目标状态区 ----
   async function deleteSessionGoal(goal) {
     const id = currentThreadId();
-    if (!id || goalActionBusy || isReadOnly() || !connected || goal?.source === "antigravity") return;
+    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
+    if (!id || goalActionBusy || isReadOnly() || !paneOnline || goal?.source === "antigravity") return;
     const baseline = goalEditBaseline(goal);
     if (!baseline) { notice("当前目标状态不可更新，请重新读取会话", true); return; }
     const payload = {
@@ -395,7 +396,8 @@ export function createSessionAuxController({
     };
     if (!validGoalEditPayload(payload)) return;
     if (!await confirmAction("删除目标", "删除当前目标？会话消息会保留。", "删除目标", true)) return;
-    if (!isScopeValid() || isReadOnly() || !connected) return;
+    const paneOnlineAfter = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
+    if (!isScopeValid() || isReadOnly() || !paneOnlineAfter) return;
     goalActionBusy = true;
     renderSessionGoalStatus();
     try {
@@ -553,7 +555,9 @@ export function createSessionAuxController({
           variant: "text",
           size: "sm",
           compact: true,
-          disabled: !connected,
+          disabled: !((typeof pane !== "undefined" && pane?.primaryMain === false && typeof backendConnected === "function")
+            ? backendConnected(typeof activePaneBackend === "function" ? activePaneBackend() : backend)
+            : connected),
           onClick: () => void resolvePending(receipt)
         }));
       }
@@ -596,9 +600,10 @@ export function createSessionAuxController({
                 || privateInputScope(session) !== scope || generation !== recoveryGeneration) return;
             savePending(null, receipt);
             updateComposer();
-            if (pendingQueueItem && connected && currentThreadId() === receipt.payload?.threadId) {
+            const paneOnlineNow = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
+            if (pendingQueueItem && paneOnlineNow && currentThreadId() === receipt.payload?.threadId) {
               void pane.reloadQueue?.().catch(() => {});
-            } else if (connected && id) {
+            } else if (paneOnlineNow && id) {
               void pane.reloadThread().catch(() => {});
             }
           }
@@ -756,7 +761,7 @@ export function createSessionAuxController({
     const children = [...(stage.children || [])];
     const sig = children.length
       ? JSON.stringify([
-          id || "", creating, connected,
+          id || "", creating, (pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected)),
           receipt?.id || "", receipt?.receiptState || "", receipt?.action || "",
           compaction?.id || "", compaction?.state || "",
           children.map(summarizePendingNode)
@@ -951,20 +956,21 @@ export function createSessionAuxController({
       }
     });
     composerTooltips?.update?.(metricsNode, description, content);
-    if (!isDisposed() && connected && pane.visible && !document.hidden && metricsNode.isConnected
+    const paneOnline = () => (pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected));
+    if (!isDisposed() && paneOnline() && pane.visible && !document.hidden && metricsNode.isConnected
         && turnDuration?.live && composerTooltips?.isOpen?.(metricsNode)) {
       const nextTickMs = Math.max(50, 1000 - (turnDuration.durationMs % 1000) + 1);
       metricsState.durationTimer = setTimeout(() => {
-        if (!isDisposed() && connected && metricsState === stateRef
+        if (!isDisposed() && paneOnline() && metricsState === stateRef
             && resolveMetricsContext()?.key === stateRef.key
             && metricsNode.isConnected && composerTooltips?.isOpen?.(metricsNode)) {
           renderMetrics();
         }
       }, nextTickMs);
     }
-    if (connected && cache?.nextUpdateMs) {
+    if (paneOnline() && cache?.nextUpdateMs) {
       metricsState.cacheTimer = setTimeout(() => {
-        if (!isDisposed() && connected && metricsState && resolveMetricsContext()?.key === metricsState.key && metricsNode.isConnected) {
+        if (!isDisposed() && paneOnline() && metricsState && resolveMetricsContext()?.key === metricsState.key && metricsNode.isConnected) {
           renderMetrics();
         }
       }, cache.nextUpdateMs);
@@ -995,8 +1001,9 @@ export function createSessionAuxController({
     }
     // 与主面板 composer.js 对齐：每次同步都无条件刷新视图，确保轮次切换关闭旧弹窗、
     // 被动唤醒/转活跃立即启表、轮次结束立即冻结以及离线立即停表。
+    const paneOnline = () => (pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected));
     renderMetrics();
-    if (!connected) {
+    if (!paneOnline()) {
       clearTimeout(metricsState.timer); metricsState.timer = null;
       clearTimeout(metricsState.cacheTimer); metricsState.cacheTimer = null;
       clearTimeout(metricsState.durationTimer); metricsState.durationTimer = null;
@@ -1014,7 +1021,7 @@ export function createSessionAuxController({
     if (metricsState.inFlight || metricsState.timer != null) return;
     const stateRef = metricsState;
     const run = async () => {
-      if (isDisposed() || metricsState !== stateRef || !connected || !pane.visible || document.hidden) return;
+      if (isDisposed() || metricsState !== stateRef || !paneOnline() || !pane.visible || document.hidden) return;
       stateRef.inFlight = true;
       const controller = new AbortController();
       stateRef.controller = controller;
@@ -1033,7 +1040,7 @@ export function createSessionAuxController({
       finally {
         stateRef.inFlight = false;
         if (stateRef.controller === controller) stateRef.controller = null;
-        if (!isDisposed() && metricsState === stateRef && pane.visible && connected && !document.hidden) {
+        if (!isDisposed() && metricsState === stateRef && pane.visible && paneOnline() && !document.hidden) {
           stateRef.timer = setTimeout(() => {
             if (metricsState === stateRef) { stateRef.timer = null; void run(); }
           }, pane.isActiveThread() ? 2000 : 10000);
@@ -1045,7 +1052,16 @@ export function createSessionAuxController({
     }, 300);
   }
 
+  function cancelOwnedQueueDrag() {
+    if (!queueDrag) return;
+    const owned = pane?.primaryMain
+      ? (!queueDrag.pane || queueDrag.pane === pane || queueDrag.pane.primaryMain)
+      : queueDrag.pane === pane;
+    if (owned) finishQueueDrag({ commit: false, render: false });
+  }
+
   function onRebind() {
+    cancelOwnedQueueDrag();
     scheduledMessages = [];
     scheduledLoaded = false;
     scheduledReloadPending = false;
@@ -1056,6 +1072,7 @@ export function createSessionAuxController({
   }
 
   function dispose() {
+    cancelOwnedQueueDrag();
     if (scheduleDialog) {
       closeSessionScheduleDialog();
       scheduleDialog.remove();
@@ -1085,6 +1102,7 @@ export function createSessionAuxController({
     fitApprovalArea: fitSessionApprovalArea,
     syncMetricsPolling,
     resetMetrics,
+    cancelOwnedQueueDrag,
     invalidateApprovalSignature: () => { approvalArea._paneApprovalSignature = null; },
     onRebind,
     dispose

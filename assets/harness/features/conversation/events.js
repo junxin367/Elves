@@ -337,8 +337,10 @@ export function receive(event) {
     if (session) {
       session.serviceConnected = serviceAvailable;
     }
-    const effectiveConnected = backendAvailable() && stream?.readyState === EventSource.OPEN;
-    setConnection(effectiveConnected);
+    const streamOpen = stream?.readyState === EventSource.OPEN;
+    const effectiveConnected = backendAvailable() && streamOpen;
+    // remote/disconnected 仅反映 Codex 服务连接变化，WS 传输在线时不得误把侧边 AGY/Claude 面板打成离线。
+    setConnection(effectiveConnected, { transport: streamOpen });
     if (available) {
       if (typeof clearCompletedLocalEditReverts === "function") clearCompletedLocalEditReverts();
       if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session));

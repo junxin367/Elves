@@ -12,6 +12,7 @@ import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { permissionOptions } from "../../permissions.js";
 import { isAndroidContainer } from "../../platform.js";
 import { createWorkspaceBranch } from "../../session-files.js";
+import { loadModels } from "../../core/actions.js";
 import { registerOverlay } from "../../core/overlay-coordinator.js";
 import { canPaneTakeFocus, setFocusedConversationPane } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session } from "../../core/state.js";
@@ -41,7 +42,7 @@ import {
 import { editingQueuedMessage, getPaneEditingQueuedMessage, setPaneEditingQueuedMessage } from "../queue/state.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import {
-  activeBackend, backendCapability, claudeNativeQueue, conversationBackend, privateInputScope,
+  activeBackend, backendCapability, backendConnected, claudeNativeQueue, conversationBackend, privateInputScope,
   queueCapability, threadReadOnly, threadReadOnlyMessage
 } from "../session/capabilities.js";
 import { recordRuntimeDiagnostic, stream } from "../session/connection-state.js";
@@ -66,7 +67,7 @@ import {
   MAX_FILE_MENTIONS, normalizeFileMentionPath, parseFileMentionPath
 } from "./file-mentions.js";
 import { mountContextUsageFor, resetComposerMetrics, updateContextUsageFor } from "./metrics.js";
-import { claudePendingSetting, modelForId } from "./model-catalog.js";
+import { claudePendingSetting, modelForId, readModelCatalogForInstance } from "./model-catalog.js";
 import { currentEffort, currentModelId } from "./model-choice.js";
 import { changeCreationBackend, changeCreationProject } from "./new-chat.js";
 import {
@@ -200,7 +201,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       || (t?.ephemeral !== false && isSideThreadExpired(t))
       || isThreadOwnedElsewhere(t) || threadReadOnly(id);
   };
-  const isReadOnly = () => !connected || isPromptReadOnly();
+  const isPaneConnected = () => (pane.primaryMain
+    ? connected
+    : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected));
+  const isReadOnly = () => !isPaneConnected() || isPromptReadOnly();
   const isComposerReady = () => {
     if (disposed || !pane.visible || document.hidden || pageLeaving || isMissing() || isPromptReadOnly()) return false;
     if (!isCreating() && !getThreadId()) return false;
@@ -590,7 +594,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const t = activeThread();
     if (state.selectedModel) return state.selectedModel;
     if (id && !t) return "";
-    return t?.model || modelDefaults.model || models[0]?.model || "";
+    const catalog = typeof readModelCatalogForInstance === "function"
+      ? readModelCatalogForInstance(activePaneInstanceId())
+      : { models, defaults: modelDefaults };
+    return t?.model || catalog.defaults?.model || catalog.models?.[0]?.model || "";
   }
 
   function effectiveEffort() {
@@ -599,8 +606,11 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const t = activeThread();
     if (state.selectedEffort) return state.selectedEffort;
     if (id && !t) return "";
-    const model = modelForId(effectiveModelId());
-    return t?.reasoningEffort || defaultModelEffort(model, modelDefaults.reasoningEffort) || "";
+    const catalog = typeof readModelCatalogForInstance === "function"
+      ? readModelCatalogForInstance(activePaneInstanceId())
+      : { models, defaults: modelDefaults };
+    const model = modelForId(effectiveModelId(), { backend: activePaneBackend(), modelsList: catalog.models });
+    return t?.reasoningEffort || defaultModelEffort(model, catalog.defaults?.reasoningEffort) || "";
   }
 
   const PENDING_FOCUS_DOC_EVENTS = ["pointerdown", "keydown", "beforeinput", "compositionstart", "visibilitychange"];
@@ -1138,7 +1148,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (capabilities?.backgroundTasksIndicator !== true) return false;
     const id = getThreadId();
     const t = activeThread();
-    if (isCreating() || !connected || !id || t?.id !== id) return false;
+    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function"
+      ? backendConnected(activePaneBackend()) : connected;
+    if (isCreating() || !paneOnline || !id || t?.id !== id) return false;
     if (typeof sessionMenu !== "undefined" && typeof sessionMenu?.hasBackgroundTasks === "function") {
       return sessionMenu.hasBackgroundTasks() === true;
     }
@@ -1647,6 +1659,17 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (unsupportedProjectless) sendBtn.title = "当前服务版本尚不支持无项目会话，请先更新程序或选择已有项目";
     sendBtn.setAttribute("aria-busy", String(busySending || busyStopping || receiptSending));
 
+    const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function"
+      ? backendConnected(backend) : connected;
+    const paneCatalog = fixedThread && typeof readModelCatalogForInstance === "function"
+      ? readModelCatalogForInstance(instanceId)
+      : { models, defaults: modelDefaults, loadedAt: modelsLoadedAt, retryAt: 0, error: modelLoadError, promise: modelsPromise };
+    // 跨后端/跨实例侧边面板打开且本地尚无本实例目录时，静默按本实例上下文拉取模型目录（不覆盖主面板目录），
+    // 确保 Codex 侧边面板 Fast 按钮与模型名称及时就绪。
+    if (fixedThread && paneOnline && sessionTypeEnabled && !paneCatalog.loadedAt && !paneCatalog.promise
+        && Date.now() >= (paneCatalog.retryAt || 0) && typeof loadModels === "function" && instanceId) {
+      void loadModels(false, { syncFromComposer: true, context: { backend, instanceId, threadId: id || undefined } }).catch(() => {});
+    }
     const blockedBy = !sessionTypeEnabled && action !== "stop" ? "backend-disabled"
       : editingMsg ? "message-edit"
       : editingQueued?.state === "starting" || editingQueued?.hydrating ? "queue-edit-loading"
@@ -1661,10 +1684,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
           : compaction?.state === "unknown" ? "compaction-unknown"
           : compaction?.state === "pending" && !compaction.acknowledged && !compaction.nativeConfirmed
             ? "compaction-pending" : "compaction-unsupported")
-      : !connected ? "offline"
+      : !(typeof paneOnline === "boolean" ? paneOnline : connected) ? "offline"
       : !scheduling && backend === "claude" && !claudeNativeQ && active && action !== "stop" ? "claude-running"
       // 历史会话已保存当前模型时可直接续发；没有完整目录也不能强制用户先打开模型选择器。
-      : backend === "claude" && !modelsLoadedAt && !(t?.model || (!fixedThread && currentThreadDisplay()?.model)) && action !== "stop" ? "claude-models"
+      : backend === "claude" && !(typeof paneCatalog === "object" && paneCatalog ? paneCatalog.loadedAt : modelsLoadedAt) && !(t?.model || (!fixedThread && currentThreadDisplay()?.model)) && action !== "stop" ? "claude-models"
       : readOnly || closed ? "read-only"
       : unsupportedImages ? "images-unsupported"
       : unsupportedFiles ? "files-unsupported"
@@ -1690,7 +1713,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (typeof composerTooltips !== "undefined") composerTooltips?.update?.(sendBtn, sendBtn.title);
 
     if (capabilities?.recordDiagnostics === true) {
-      const diagnosticState = JSON.stringify([getOwnerScope(), id || null, blockedBy, pageLeaving, connected, stream?.readyState]);
+      const diagnosticState = JSON.stringify([getOwnerScope(), id || null, blockedBy, pageLeaving, typeof paneOnline === "boolean" ? paneOnline : connected, stream?.readyState]);
       if (diagnosticState !== composerDiagnosticState) {
         setComposerDiagnosticState(diagnosticState);
         recordRuntimeDiagnostic("composer.state", {
@@ -1708,7 +1731,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
     // 用户要求主会话和侧边队列编辑时仍可选择后续模型；执行中选择不写进排队消息，后续新发送才应用。
     modelBtn.disabled = !sessionTypeEnabled || readOnly || closed || deleting
-      || (editing && (busySending || busyStopping || hasPendingReceipt || !connected));
+      || (editing && (busySending || busyStopping || hasPendingReceipt || !(typeof paneOnline === "boolean" ? paneOnline : connected)));
     if (backendSelect) {
       backendSelect.disabled = !creating || readOnly || busySending || busyStopping || hasPendingReceipt;
     }
@@ -1731,7 +1754,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
           : "";
       return typeof deleting === "boolean" && deleting ? "此会话正在删除或待核对删除结果，可在侧栏菜单核对…"
         : (typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly) ? threadReadOnlyMessage(t)
-        : !connected ? "连接已中断，可继续编辑草稿，恢复连接后发送…"
+        : !(typeof paneOnline === "boolean" ? paneOnline : connected) ? "连接已中断，可继续编辑草稿，恢复连接后发送…"
         : compacting && !editing && !goalMode
           ? (queueOnly ? "继续输入，发送后会排队等待压缩完成…" : "可继续编辑草稿，压缩期间暂不能发送…")
         : goalMode && goalAllowed ? goalComposerPlaceholder
@@ -1746,10 +1769,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     })(), bgTasks);
 
     const modelId = effectiveModelId();
-    const matchedModel = modelForId(modelId);
+    const matchedModel = modelForId(modelId, { backend, modelsList: paneCatalog.models });
     const effort = effectiveEffort();
     const modelName = matchedModel?.displayName || modelId
-      || (modelsPromise || (id && !t) ? "正在读取模型…" : "模型信息暂不可用");
+      || (paneCatalog.promise || (id && !t) ? "正在读取模型…" : "模型信息暂不可用");
     const modelChange = !fixedThread ? claudePendingSetting("model") : null;
     const effortChange = !fixedThread ? claudePendingSetting("effort") : null;
     const nativeChange = (!state.selectedModel && modelChange) || (!state.selectedEffort && effortChange);
@@ -1766,7 +1789,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       if (effortText) modelBtn.append(document.createTextNode(" "), element("span", "model-effort", effortText));
       if (nativeChangeState) modelBtn.append(document.createTextNode(" "), element("span", "model-effort muted", nativeChangeState));
     }
-    const modelTitle = (modelLoadError || `模型：${modelName}${effortText ? ` · 思考深度：${effortText}` : ""}`)
+    const modelTitle = (paneCatalog.error || `模型：${modelName}${effortText ? ` · 思考深度：${effortText}` : ""}`)
       + (nativeChangeState ? ` · ${nativeChangeState}，原生确认后生效` : "");
     if (modelBtn.dataset?.modelTitle !== modelTitle) {
       if (modelBtn.dataset) modelBtn.dataset.modelTitle = modelTitle;
@@ -1850,7 +1873,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     chipClickDown = null;
     // 禁用态编辑框不响应点击修改定时时间、打开 Skill 或打开工作区文件，与 style.css 的 not-allowed 光标及 DESIGN.md 第 46 条一致。
     if (event.target?.closest?.(".inline-scheduled") && prompt.getAttribute("aria-disabled") !== "true") {
-      if (!connected) {
+      if (!isPaneConnected()) {
         notice("连接已中断，恢复连接后可修改定时发送", true);
         return;
       }
@@ -2042,7 +2065,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   prompt.handleContextMenuPaste = async ({ snapshot } = {}) => {
     if (disposed || !prompt.isConnected || isPromptReadOnly() || prompt.disabled) return { handled: true };
     // 硬离线时附件上传已禁用，右键粘贴直接交由 text-context-menu.js 原生纯文本剪贴板路径完成本地草稿粘贴，避免被 attachments.pasteFromContextMenu() 静默吞掉。
-    if (!connected) return { handled: false };
+    if (!isPaneConnected()) return { handled: false };
     const pasteEpoch = pane.bindingEpoch;
     const pasteOwner = getOwnerScope();
     const pasteBackend = activePaneBackend();

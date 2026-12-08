@@ -39,7 +39,7 @@ import {
   queuedEditContainsMessage, queuedEdits, setEditingQueuedMessage, setPaneEditingQueuedMessage,
   validQueuedMessageEdit
 } from "./state.js";
-import { isAntigravity, isClaude, privateInputScope, queueCapability, threadReadOnly } from "../session/capabilities.js";
+import { backendConnected, isAntigravity, isClaude, privateInputScope, queueCapability, threadReadOnly } from "../session/capabilities.js";
 import { activeInstanceId, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { threadDeletionLocked } from "../sidebar/deletion-state.js";
 
@@ -57,8 +57,9 @@ export function restoreUnfinishedQueuedMessageEdit(pane = null) {
   const activeEditingMsg = isSide ? null : editingMessage;
   const currentEdit = isSide && typeof getPaneEditingQueuedMessage === "function"
     ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
+  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(thread || threadId) : connected;
   // 用户要求压缩不锁定排队编辑：取回、草稿恢复与再次提交均保持可用，仍保留未知回执及授权保护。
-  if (isBusy || activeReceipt || activeEditingMsg || !connected || threadReadOnly(threadId)
+  if (isBusy || activeReceipt || activeEditingMsg || !paneOnline || threadReadOnly(threadId)
       || isStopping || !threadId || thread?.id !== threadId) return false;
   const local = queuedEdits.get(threadId);
   const summary = thread.queuedEdits?.find(edit => edit.state === "editing" && (!local || edit.editId === local.editId)
@@ -313,9 +314,10 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   const threadQueuedBusy = () => (typeof hasQueuedActionBusyForThread === "function"
     ? hasQueuedActionBusyForThread(threadId)
     : queuedActionBusy.size > 0);
+  const paneOnline = () => (isSide && typeof backendConnected === "function" ? backendConnected(activeThread() || threadId) : connected);
   if (!threadId || !messageId || activeThreadId() !== threadId || activeThread()?.id !== threadId
       || typeof message.clientUserMessageId !== "string" || !Number.isFinite(message.createdAt)
-      || threadReadOnly(threadId) || !connected || isPaneBusy() || isPaneStopping() || activeReceipt()
+      || threadReadOnly(threadId) || !paneOnline() || isPaneBusy() || isPaneStopping() || activeReceipt()
       || threadQueuedBusy()) return;
   // 用户要求参考 Codex App：编辑某条排队消息时仍允许直接编辑其他排队消息，
   // 仅在历史消息编辑中、取回进行中、附件补全中或目标消息已在编辑栈中时拦截。
@@ -346,7 +348,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
       || session?.device?.id !== deviceId
       || (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation)
       || activeEditingMsg() || activeEdit() !== priorEdit || isPaneBusy() || isPaneStopping() || activeReceipt() || threadQueuedBusy()
-      || !connected || threadReadOnly(threadId)) return;
+      || !paneOnline() || threadReadOnly(threadId)) return;
   if (priorEdit) rememberQueuedMessageEdit(false, pane);
   else if (isSide) pane.composer?.rememberDraft?.();
   else rememberDraft();
@@ -429,7 +431,8 @@ async function requestQueuedMessageEdit(edit, pane = null) {
     if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
     else updateComposer();
   };
-  if (isBusy || isStopping || activeReceipt || !connected || threadReadOnly(edit.threadId)) {
+  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(edit.threadId) : connected;
+  if (isBusy || isStopping || activeReceipt || !paneOnline || threadReadOnly(edit.threadId)) {
     if (!receiptForPayload(payload)) finishQueuedMessageEdit(edit);
     refreshPane();
     return;
@@ -690,7 +693,8 @@ export async function submitQueuedMessageEdit(pane = null) {
   const activity = isSide && edit?.threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(edit.threadId) : null;
   const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
   const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
-  if (!edit || edit.state !== "editing" || isBusy || isStopping || activeReceipt || threadReadOnly(edit.threadId) || !connected
+  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(activeThread() || edit?.threadId) : connected;
+  if (!edit || edit.state !== "editing" || isBusy || isStopping || activeReceipt || threadReadOnly(edit.threadId) || !paneOnline
       || edit.hydrating || edit.threadId !== activeThreadId() || activeThread()?.id !== activeThreadId()) return;
   const att = isSide ? pane.composer?.attachments : getMainPaneAttachments();
   const draft = isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft();
@@ -850,8 +854,9 @@ export async function undoQueuedMessageEdit(pane = null) {
   const instanceId = isSide
     ? (conversationInstanceId(activeThread()) || activeInstanceId())
     : (typeof activeInstanceId === "function" ? activeInstanceId() : "");
+  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(activeThread() || edit?.threadId) : connected;
   if (!edit || edit.state !== "editing" || edit.hydrating || isBusy || isStopping || activeReceipt
-      || !connected || threadReadOnly(edit.threadId) || edit.threadId !== activeThreadId()
+      || !paneOnline || threadReadOnly(edit.threadId) || edit.threadId !== activeThreadId()
       || activeThread()?.id !== activeThreadId()
       || (typeof hasQueuedActionBusyForThread === "function" ? hasQueuedActionBusyForThread(edit.threadId) : queuedActionBusy.size > 0)
       || promptNode?.disabled
@@ -910,7 +915,8 @@ export function maybeEditLastQueuedMessageFromKeydown(pane = null) {
   const instanceId = isSide
     ? (conversationInstanceId(thread) || activeInstanceId())
     : (typeof activeInstanceId === "function" ? activeInstanceId() : "");
-  if (creating || !threadId || thread?.id !== threadId || !connected || threadReadOnly(threadId)
+  const paneOnline = isSide && typeof backendConnected === "function" ? backendConnected(thread || threadId) : connected;
+  if (creating || !threadId || thread?.id !== threadId || !paneOnline || threadReadOnly(threadId)
       || isBusy || isStopping || activeReceipt || activeEditingMsg || activeEdit
       || (typeof hasQueuedActionBusyForThread === "function" ? hasQueuedActionBusyForThread(threadId) : queuedActionBusy.size > 0)
       || promptNode?.disabled

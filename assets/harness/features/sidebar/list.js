@@ -18,7 +18,7 @@ import { changeCreationProject } from "../composer/new-chat.js";
 import { selectionController } from "../conversation/selection-state.js";
 import { startNewChat } from "../conversation/selection.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
-import { antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadOwnedElsewhere, threadReadOnly } from "../session/capabilities.js";
+import { antigravityThreadId, anyBackendConnected, claudeThreadId, isActiveThread, privateInputScope } from "../session/capabilities.js";
 import { foregroundReadGeneration, initialAuthenticationRequired, recordRuntimeDiagnostic } from "../session/connection-state.js";
 import { enabledInstanceIds } from "../session/instances.js";
 import { applicationIcon, projectOpenInExplorer, threadOpenInMenu } from "../session/open-in.js";
@@ -317,7 +317,8 @@ function restoreSidebarPopup(state) {
 }
 
 async function clearRecentPriority(ids, scope, { single = false } = {}) {
-  if (!scope || scope !== privateInputScope(session) || session.readOnly || !connected
+  const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
+  if (!scope || scope !== privateInputScope(session) || session.readOnly || !globalOnline
       || priorityClearRequest?.scope === scope || !ids.length) return;
   const request = { scope };
   const current = () => scope === privateInputScope(session);
@@ -1123,11 +1124,11 @@ export function renderSidebar() {
   const usedSections = new Set(), usedProjects = new Set(), usedRows = new Set();
   const usedLoadMores = new Set(), usedEmpties = new Set();
   const rootChildren = [];
-  // 与 composer.js 中 .row-menu-button 的禁用条件保持完全一致，防止只读会话下侧栏刷新与 updateComposer 交替翻转 disabled 触发 150ms 闪烁。
+  // 与 shell.js 中 .row-menu-button 的禁用条件保持完全一致：仅受设备级只读、侧栏忙态及全局连接态控制，
+  // 绝不因主面板停留在只读子智能体、缺失会话、外部占用或已过期临时侧边而连坐禁用侧栏所有健康会话的行菜单。
+  const globalOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
   const menuDisabled = !!session?.readOnly
-    || (typeof threadReadOnly === "function" && threadReadOnly()
-      && !(typeof threadOwnedElsewhere === "function" && threadOwnedElsewhere()))
-    || (typeof sidebarBusy === "boolean" && sidebarBusy) || !connected;
+    || (typeof sidebarBusy === "boolean" && sidebarBusy) || !globalOnline;
   const reuseLoadMore = (key, label, className, action) => {
     usedLoadMores.add(key);
     let node = domCache.loadMores.get(key);
@@ -1548,18 +1549,19 @@ export function renderSidebar() {
       domCache.priorityControls = { actions, clear, options };
     }
     const { actions, clear, options } = domCache.priorityControls;
+    const priorityOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
     const showClear = priority.some(item => clearIds.has(item.id));
     if (showClear) {
       const clearLabel = clearing ? "正在清除已读会话" : "清除已读会话";
       if (clear.title !== clearLabel) clear.title = clearLabel;
       if (clear.getAttribute("aria-label") !== clearLabel) clear.setAttribute("aria-label", clearLabel);
       clear.onclick = () => clearRecentPriority([...clearIds], scope);
-      clear.disabled = clearing || !scope || !connected || session.readOnly;
+      clear.disabled = clearing || !scope || !priorityOnline || session.readOnly;
     }
-    const priorityMenuDisabled = !scope || !connected || !!session.readOnly
+    const priorityMenuDisabled = !scope || !priorityOnline || !!session.readOnly
       || (sharedSettingsKnown && !sharedPreferencesReady);
     const priorityMenuDisabledReason = session.readOnly ? "只读模式下不可修改"
-      : !scope || !connected ? "当前离线，暂不可修改"
+      : !scope || !priorityOnline ? "当前离线，暂不可修改"
       : (sharedSettingsKnown && !sharedPreferencesReady)
         ? (sharedSettingsState.error || "共享设置尚未就绪，暂不可修改")
       : "";
@@ -1568,13 +1570,15 @@ export function renderSidebar() {
     options.menuOptions = recentPriorityMenuOptions(
       preferences.showPinned,
       () => {
-        if (!scope || scope !== privateInputScope(session) || !connected || session.readOnly
+        const liveOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
+        if (!scope || scope !== privateInputScope(session) || !liveOnline || session.readOnly
             || (sharedSettingsKnown && !sharedPreferencesReady)) return;
         toggleRecentPinnedVisible();
       },
       preferences.prioritySort,
       nextSort => {
-        if (!scope || scope !== privateInputScope(session) || !connected || session.readOnly
+        const liveOnline = typeof anyBackendConnected === "function" ? anyBackendConnected() : connected;
+        if (!scope || scope !== privateInputScope(session) || !liveOnline || session.readOnly
             || (sharedSettingsKnown && !sharedPreferencesReady)) return;
         setRecentPrioritySort(nextSort);
       },
@@ -1587,9 +1591,9 @@ export function renderSidebar() {
     // 口径与顶部“清除已读会话”一致：仅空闲且已读时允许移出，否则置灰禁用。
     const priorityRemoveFor = item => {
       const clearable = clearIds.has(item.id);
-      const disabled = clearing || !scope || !connected || session.readOnly || !clearable;
+      const disabled = clearing || !scope || !priorityOnline || session.readOnly || !clearable;
       const disabledReason = clearing ? "正在移出优先事项"
-        : !scope || !connected ? "当前离线，暂不可移出分组"
+        : !scope || !priorityOnline ? "当前离线，暂不可移出分组"
         : !clearable ? "仅空闲且已读的会话可移出分组" : "";
       return {
         disabled,

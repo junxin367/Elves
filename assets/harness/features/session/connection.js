@@ -6,7 +6,8 @@ import {
 } from "../../core/actions.js";
 import { notifySidePanesConnectionChanged, readMainSessionState } from "../../core/pane-registry.js";
 import {
-  connected, nativeConnectionVersion, pageLeaving, session, setConnected, setSession
+  connected, nativeConnectionVersion, pageLeaving, session, setConnected, setSession,
+  setTransportConnected, transportConnected
 } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { api, promoteReadPriority } from "../api.js";
@@ -176,8 +177,10 @@ export async function syncConnectionState(source = stream, { recoveryProbe = fal
   if (keepSoftGrace) {
     renderConnectionIndicator();
   } else {
-    setConnection(serviceOk && streamOpen);
+    setConnection(serviceOk && streamOpen, { transport: streamOpen });
   }
+  // 会话能力快照可能更新了非主面板后端的服务可用状态，须通知侧边面板按各自后端刷新连接态。
+  if (typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(streamOpen);
   renderApprovals();
   return true;
 }
@@ -188,10 +191,14 @@ export async function refreshConnectedSession(source = stream) {
   await refreshAll({ fresh: true });
   return true;
 }
-export function setConnection(value) {
+export function setConnection(value, { transport = undefined } = {}) {
   if (typeof clearConnectionGrace === "function") {
     clearConnectionGrace({ keepOfflinePending: !value && connectionOfflinePending, render: false });
   }
+  const prevTransport = typeof transportConnected === "boolean" ? transportConnected : null;
+  const nextTransport = typeof transport === "boolean" ? transport : !!value;
+  if (typeof setTransportConnected === "function") setTransportConnected(nextTransport);
+  const transportChanged = prevTransport !== nextTransport;
   const changed = connected !== value;
   const restored = !connected && value;
   if (connected && !value) {
@@ -205,7 +212,7 @@ export function setConnection(value) {
     // 用户要求普通等待不弹回执：服务已返回“处理中”的删除和压缩由现有探测核对，不依赖用户点击横幅。
     checkPendingCompactionReceipt(readMainSessionState().selectedId);
   }
-  if (value && !document.hidden && session?.device?.id && !session.readOnly) {
+  if ((value || nextTransport) && !document.hidden && session?.device?.id && !session.readOnly) {
     for (const record of threadDeletions.values()) {
       if (record?.state === "pending" && record.deviceId === session.device.id) {
         void checkThreadDeletion(record, { background: true, followPending: true, fromConnection: !restored });
@@ -226,7 +233,7 @@ export function setConnection(value) {
   renderConnectionIndicator();
   updateComposer();
   if (changed) syncAppearanceThemeControls?.();
-  if (changed && typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(value);
+  if ((changed || transportChanged) && typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(nextTransport);
   if (changed && readMainSessionState().selectedId && typeof scheduleMessages === "function") scheduleMessages();
   if (readMainSessionState().thread?.requests?.some(request => request.method === "remote/requestUserInputAsync")) renderApprovals();
 }
@@ -261,10 +268,14 @@ export function syncConnectionForActiveBackend(latest = session) {
   const networkOk = (typeof isNetworkOnline === "function" ? isNetworkOnline() : globalThis.navigator?.onLine !== false)
     && !(typeof connectionOfflinePending === "boolean" && connectionOfflinePending);
   if (!connected && !networkOk) {
+    const wasTransport = transportConnected === true;
+    if (typeof setTransportConnected === "function") setTransportConnected(false);
     renderConnectionIndicator();
+    if (wasTransport && typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(false);
     return;
   }
-  setConnection(serviceOk && streamOpen && networkOk);
+  const transportOk = streamOpen && networkOk;
+  setConnection(serviceOk && transportOk, { transport: transportOk });
 }
 export function beginConnectionGrace({
   reason = "network-error",

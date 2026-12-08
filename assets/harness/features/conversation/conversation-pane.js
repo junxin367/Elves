@@ -22,7 +22,7 @@ import {
   getPaneDispatchErrors, isWorkspaceVisible, registerConversationPane, registerMainConversationPane,
   setFocusedConversationPane, unregisterConversationPane, unregisterMainConversationPane
 } from "../../core/pane-registry.js";
-import { connected, pageLeaving, session } from "../../core/state.js";
+import { connected, pageLeaving, session, transportConnected } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { sendSyncSatisfied } from "../composer/send-state.js";
 import { skillScopeKey } from "../composer/skill-catalog.js";
@@ -38,7 +38,7 @@ import {
   reconcileSentMessageDisplays, sentMessageDisplayFor, withSentMessageDisplays
 } from "../queue/sent-display.js";
 import {
-  antigravityThreadId, claudeThreadId, conversationBackend, privateInputScope, threadReadOnly
+  antigravityThreadId, backendConnected, claudeThreadId, conversationBackend, privateInputScope, threadReadOnly
 } from "../session/capabilities.js";
 import { releasePaneSidePresence, syncPaneSidePresence } from "../session/side-panel.js";
 import { sidebarAttentionState } from "../sidebar/list-state.js";
@@ -349,7 +349,12 @@ export function createSessionPanel({
   let constructed = false;
   const lifecycleAbort = new AbortController();
   let opened = false;
-  let lastConnectionAvailable = connected === true;
+  const isPaneConnectionAvailable = () => (registerMain
+    ? connected === true
+    : (typeof backendConnected === "function"
+      ? backendConnected(state.thread || (state.threadId ? { id: state.threadId } : null))
+      : connected === true));
+  let lastConnectionAvailable = isPaneConnectionAvailable();
   let messageFrame = null;
   let pendingStreamFrame = null;
   const pendingStreamItems = new Map();
@@ -577,7 +582,10 @@ export function createSessionPanel({
     const title = typeof state.thread.title === "string" ? state.thread.title : undefined;
     const closed = state.thread.sideThreadClosed === true;
     // 用户要求侧边标签显示真实执行状态：沿用原生状态及等待判断，不把发送中、排队或待确认占位当成执行中。
-    const running = connected && !pageLeaving && !closed && !missing
+    const paneOnline = registerMain
+      ? connected
+      : (typeof backendConnected === "function" ? backendConnected(state.thread || { id }) : connected);
+    const running = paneOnline && !pageLeaving && !closed && !missing
       && ["active", "inProgress", "running"].includes(type)
       && attention !== "waiting";
     const composerReady = capabilities.writable && composerController?.isComposerReady?.() === true;
@@ -760,7 +768,7 @@ export function createSessionPanel({
             variant: "secondary",
             onClick: () => {
               if (state.threadMissingChecking) return;
-              if (!connected) {
+              if (!isPaneConnectionAvailable()) {
                 dataController.dispatchLifecycle({ type: "THREAD_FETCH_FAILED", message: "当前已离线，请待连接恢复后再重新检查。" });
                 return;
               }
@@ -898,7 +906,12 @@ export function createSessionPanel({
   }
 
   function handleConnectionChange(available) {
-    const next = available === true;
+    // 侧边面板按自身线程所属后端与传输在线态独立判定可用性，避免主面板切去离线后端时锁死或误解锁跨后端侧边面板；
+    // 未驱动 transportConnected 的独立测试直接传 available 布尔值时仍沿用入参。
+    const id = currentThreadId();
+    const next = !registerMain && typeof transportConnected === "boolean" && typeof backendConnected === "function"
+      ? backendConnected(state.thread || (id ? { id } : null))
+      : available === true;
     // sessionTools.updateContext() 会在主会话每次按键/updateComposer 时透传 setConnection；
     // 必须按连接态变更去重，避免主输入区打字反复触发右侧面板重读、重置轮询和全量输入区重算。
     if (disposed || next === lastConnectionAvailable) return;
@@ -2179,7 +2192,11 @@ export function createSessionPanel({
       if (!visible) return;
       composerController?.onPageVisible?.();
       syncPresence();
-      if (opened && connected && !dataController.isEnded() && capabilities.poll) {
+      const id = currentThreadId();
+      const paneOnline = registerMain
+        ? connected
+        : (typeof backendConnected === "function" ? backendConnected(state.thread || (id ? { id } : null)) : connected);
+      if (opened && paneOnline && !dataController.isEnded() && capabilities.poll) {
         dataController.scheduleReload(120);
         dataController.schedulePoll();
         dataController.maybeCheckPendingCompaction();

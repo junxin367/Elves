@@ -51,6 +51,43 @@ export function setRemoteFastState(value) { return remoteFastState = value; }
 export function setRemoteFastWriting(value) { return remoteFastWriting = value; }
 // 用户要求 Fast 复用模型目录和会话详情；这里只协调尚未完成的保存，不另建模型能力或会话开关缓存。
 export const remoteFastWrites = new Map();
+// 按实例 contextKey 隔离的模型目录运行态注册表，消除主/侧跨后端或跨实例双开时全局单槽 models/modelDefaults 串用；
+// 原有全局 models/modelDefaults/modelsLoadedAt/modelsPromise/modelLoadError 保留为主面板当前实例的实时镜像，
+// 并保持 setter 单行声明以兼容 scripts/harness-source.mjs 自动装配扫描。
+export const modelCatalogByKey = new Map();
+export function ensureModelCatalogEntry(key) {
+  const targetKey = key || "codex";
+  let entry = modelCatalogByKey.get(targetKey);
+  if (!entry) {
+    entry = {
+      models: [],
+      defaults: { model: "", reasoningEffort: "" },
+      loadedAt: 0,
+      retryAt: 0,
+      error: "",
+      promise: null
+    };
+    modelCatalogByKey.set(targetKey, entry);
+  }
+  return entry;
+}
+export function syncMainModelCatalogMirror(key = modelsScope) {
+  if (!key) return;
+  const entry = ensureModelCatalogEntry(key);
+  // 仅同步模型目录数据镜像，不把主面板 modelsPromise 写入 entry.promise；
+  // entry.promise 专由跨实例 sideRequest 独占管理，避免主面板已完成的旧 Promise 驻留导致侧边面板无限递归等待。
+  entry.models = models;
+  entry.defaults = modelDefaults;
+  entry.loadedAt = modelsLoadedAt;
+  entry.retryAt = modelsRetryAt;
+  entry.error = modelLoadError;
+}
+export function clearModelCatalogEntries() {
+  for (const entry of modelCatalogByKey.values()) {
+    entry.promise?.controller?.abort?.();
+  }
+  modelCatalogByKey.clear();
+}
 export let models = [], modelsPromise = null, modelsLoadedAt = 0;
 export function setModels(value) { return models = value; }
 export function setModelsPromise(value) { return modelsPromise = value; }
@@ -64,6 +101,7 @@ export const modelCatalogCacheVersion = 8;
 export let modelSettingsVersion = 0;
 export function invalidateModelSettings() {
   modelSettingsVersion++;
+  clearModelCatalogEntries();
   setModels([]); setModelsLoadedAt(0); setModelsPromise(null); setModelsRetryAt(0);
   setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
 }

@@ -17,7 +17,7 @@ import {
   buildFileContextMenuOptions, openLocalFileInBrowser, openPopupWithFileCapabilities, resolveFileCopyPaths
 } from "../local-files.js";
 import { recoveryGeneration } from "../composer/drafts.js";
-import { normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
+import { anyBackendConnected, normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
 import { fileOpenInMenu } from "../session/open-in.js";
 import { resolveTargetWritablePane } from "../quotes/selection.js";
 import { relatedThreadViews } from "../session/related-state.js";
@@ -249,7 +249,7 @@ export async function changeSidebar(payload) {
   const deviceId = session.device.id;
   const focus = $("#sidebar-content").contains(document.activeElement) ? document.activeElement : null;
   const focusedThread = focus?.closest(".thread-row")?.dataset.threadId;
-  if (session.readOnly || !connected) return;
+  if (session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : connected)) return;
   sidebarBusy = true; renderSidebar();
   try { await mutate(payload.threadId ? "pinThread" : "pinProject", payload); await loadSidebar(null, { fresh: true }); }
   catch (error) {
@@ -465,7 +465,7 @@ export function openIndependentThreadWindow(item) {
   }
 }
 export function renameSidebarThread(item) {
-  if (!session || session.readOnly || !connected || sidebarBusy || !item?.id
+  if (!session || session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : connected) || sidebarBusy || !item?.id
       || threadDeletionLocked(item.id) || threadDeleted(item.id) || $("#rename-thread-dialog")) return;
   closePopup(); closeComposerMenus();
   const scope = privateInputScope(session), generation = recoveryGeneration;
@@ -516,7 +516,7 @@ export function renameSidebarThread(item) {
     // 用户确认可主动跳过累计门槛，并可显式解除手动保护；普通“重新生成”不自动解除手动保护。
     const automatic = element("div", "thread-rename-automatic");
     const runNaming = async mode => {
-      if (saving || !currentAuthorization() || !connected || session.readOnly
+      if (saving || !currentAuthorization() || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : connected) || session.readOnly
           || threadDeletionLocked(item.id) || threadDeleted(item.id)) return;
       saving = true; error.hidden = true; form.setAttribute("aria-busy", "true");
       for (const control of [input, save, cancel, closeButton, ...automaticButtons]) control.disabled = true;
@@ -549,7 +549,7 @@ export function renameSidebarThread(item) {
     if (!title || title.length > 200) {
       input.setAttribute("aria-invalid", "true"); showError("会话名称需为 1–200 个字符。"); input.focus(); return;
     }
-    if (!currentAuthorization() || session.readOnly || !connected || threadDeletionLocked(item.id) || threadDeleted(item.id)) {
+    if (!currentAuthorization() || session.readOnly || !(typeof anyBackendConnected === "function" ? anyBackendConnected() : connected) || threadDeletionLocked(item.id) || threadDeleted(item.id)) {
       showError("当前无法修改此会话名称，请检查连接和授权后重试。"); return;
     }
     if (title === item.title) { modal.close("unchanged"); return; }

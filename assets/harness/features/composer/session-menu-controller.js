@@ -25,7 +25,7 @@ import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage, getPaneEditingQueuedMessage } from "../queue/state.js";
 import { antigravityCommandSupported, claudeCommandSupported, claudeCompactMenuVisible } from "../session/action-capabilities.js";
 import {
-  claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread
+  backendConnected, claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread
 } from "../session/capabilities.js";
 import { sessionInstanceEnabled } from "../session/instances.js";
 import { sessionTools } from "../shell-state.js";
@@ -42,10 +42,10 @@ import {
   MAX_FILE_MENTIONS, normalizeFileMentionPath, parseFileMentionPath
 } from "./file-mentions.js";
 import { closeContextUsageTip, compactUsageDescription, contextUsage, contextUsageTip } from "./metrics.js";
-import { modelContextKey, modelForId } from "./model-catalog.js";
+import { modelContextKey, modelForId, readModelCatalogForInstance } from "./model-catalog.js";
 import { rememberNewChatSettings } from "./new-chat-settings.js";
 import {
-  defaultModelEffort, modelLoadError, models, modelsLoadedAt, modelsPromise
+  defaultModelEffort, modelLoadError, models as mainModels, modelsLoadedAt, modelsPromise
 } from "./options-state.js";
 import {
   focusPromptEditor, insertPmFileMentionAtRange, insertPmGoalAtSlash, insertPmSkillAtSlash,
@@ -374,9 +374,10 @@ export function createSessionMenuController({
     }
     closeSessionModelMenu();
     closeSessionSkillMenu();
+    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
     if (!keepFileMention) {
       closeSessionFileMentionMenu();
-    } else if (fileMentionMenu && !fileMentionMenu.hidden && !connected && fileMentionPhase === "loading") {
+    } else if (fileMentionMenu && !fileMentionMenu.hidden && !paneOnline && fileMentionPhase === "loading") {
       updateSessionFileMentionMenu();
     }
     if (!keepContextUsage && contextUsageTip?.trigger === contextInfoBtn) {
@@ -532,8 +533,14 @@ export function createSessionMenuController({
     const focusKey = modelMenu.contains(document.activeElement) ? document.activeElement?.dataset?.choiceKey : null;
     const modelScroll = modelMenu.querySelector(".model-options")?.scrollTop || 0;
     const effortScroll = modelMenu.querySelector(".effort-options")?.scrollTop || 0;
+    const paneBackend = activePaneBackend();
+    const paneInstanceId = activePaneInstanceId();
+    const paneCatalog = typeof readModelCatalogForInstance === "function"
+      ? readModelCatalogForInstance(paneInstanceId)
+      : { models: mainModels, promise: modelsPromise, error: modelLoadError, loadedAt: modelsLoadedAt };
+    const models = Array.isArray(paneCatalog.models) ? paneCatalog.models : mainModels;
     const currentId = effectiveModelId();
-    const currentModel = modelForId(currentId);
+    const currentModel = modelForId(currentId, { backend: paneBackend, modelsList: models });
     const currentEff = effectiveEffort();
     // 用户要求所有会话实例统一支持按实例隐藏模型；完整目录保留用于当前模型和能力判断，仅过滤可重新选择的条目。
     const visibleModels = models.filter(item => item && item.hiddenByInstance !== true && typeof item.model === "string");
@@ -611,10 +618,10 @@ export function createSessionMenuController({
     }
     if (!group.children.length) {
       group.append(createMenuEmpty(
-        modelsPromise ? "正在读取模型…"
+        paneCatalog.promise ? "正在读取模型…"
           : models.length && models.every(m => m.hiddenByInstance === true)
             ? "当前实例的模型均已隐藏，可在会话实例设置中恢复显示"
-            : models.length ? "没有匹配的模型，请修改搜索条件" : modelLoadError || "暂无可选模型，请稍后重试",
+            : models.length ? "没有匹配的模型，请修改搜索条件" : paneCatalog.error || "暂无可选模型，请稍后重试",
         "popover-empty"
       ));
     }
@@ -682,14 +689,18 @@ export function createSessionMenuController({
     closeSessionFileMentionMenu();
     if (!opening) { closeSessionModelMenu(); return; }
     modelQuery = "";
-    const cached = !!modelsLoadedAt;
-    const owner = privateInputScope(session);
-    const contextKey = modelContextKey();
-    const connectionGeneration = nativeConnectionVersion;
     const backend = activePaneBackend();
+    const instanceId = activePaneInstanceId();
+    const paneCatalog = typeof readModelCatalogForInstance === "function"
+      ? readModelCatalogForInstance(instanceId)
+      : { loadedAt: modelsLoadedAt };
+    const cached = !!paneCatalog.loadedAt;
+    const owner = privateInputScope(session);
+    const contextKey = modelContextKey(instanceId);
+    const connectionGeneration = nativeConnectionVersion;
     const isIsolated = backend === "claude" || backend === "antigravity";
     const current = () => !isDisposed() && modelMenu.isConnected && !modelMenu.hidden
-      && privateInputScope(session) === owner && modelContextKey() === contextKey
+      && privateInputScope(session) === owner && modelContextKey(activePaneInstanceId()) === contextKey
       && nativeConnectionVersion === connectionGeneration;
     modelMenu.inert = false;
     modelMenu.hidden = false;
@@ -706,9 +717,12 @@ export function createSessionMenuController({
       modelMenu.append(element("p", "popover-empty muted", "正在读取可用模型…"));
       fitSessionModelMenu();
     }
-    if (!cached || isIsolated || Date.now() - modelsLoadedAt > 60_000) {
+    if (!cached || isIsolated || Date.now() - paneCatalog.loadedAt > 60_000) {
       try {
-        await loadModels(false, { includeAvailable: isIsolated });
+        const loadOpts = capabilities.fixedThread
+          ? { includeAvailable: isIsolated, context: { backend, instanceId, threadId: currentThreadId() || undefined } }
+          : { includeAvailable: isIsolated };
+        await loadModels(false, loadOpts);
         if (!current()) return;
         renderSessionModelMenu();
         if (!cached) focusSessionModelMenuOption();
@@ -767,7 +781,8 @@ export function createSessionMenuController({
     const runningCompactAllowed = backend === "claude" ? claudeNativeQueue(t, backend)
       : backend === "antigravity" ? t?.capabilities?.compact !== false
       : false;
-    return !!session && !creatingNow() && !!id && t?.id === id && !isReadOnly() && connected
+    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(backend) : connected);
+    return !!session && !creatingNow() && !!id && t?.id === id && !isReadOnly() && paneOnline
       && !state.sending && !state.stopping && !state.compactingSubmit
       && !activity?.busy && !activity?.stopping && !hasPendingReceipt()
       && (!pane.isActiveThread() || runningCompactAllowed)
@@ -1570,8 +1585,9 @@ export function createSessionMenuController({
       return;
     }
 
+    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
     const localItems = qStr ? [] : buildLocalEmptyQueryItems(target);
-    if (!connected) {
+    if (!paneOnline) {
       cancelPendingFileMentionRequest();
       if (localItems.length) {
         renderSessionFileMentionMenu({
@@ -1805,7 +1821,8 @@ export function createSessionMenuController({
     const usage = contextUsage(t?.tokenUsage);
     const goalReason = state.selectedGoal ? "" : goalComposerReason();
     const scheduledSupported = session?.capabilities?.scheduledMessages === true;
-    const scheduledDisabled = creating || !!state.selectedGoal || editing || readOnly || !id || !connected || !enabled;
+    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
+    const scheduledDisabled = creating || !!state.selectedGoal || editing || readOnly || !id || !paneOnline || !enabled;
     addBtn.menuOptions = buildComposerAddMenuOptions({
       readOnly: readOnly || !enabled,
       inlineDescriptions: capabilities.allowCreating === true,
@@ -1849,7 +1866,8 @@ export function createSessionMenuController({
   }
 
   function refreshAntigravityCatalogForMenu() {
-    if (activePaneBackend() !== "antigravity" || !session || !connected || isReadOnly()) return;
+    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
+    if (activePaneBackend() !== "antigravity" || !session || !paneOnline || isReadOnly()) return;
     if (!capabilities.fixedThread) {
       ensureAntigravityCommandCatalog({ interactive: true });
       return;

@@ -21,7 +21,7 @@ import { selectCreatedThread } from "../composer/new-chat-settings.js";
 import { applyScheduledMessageWithdrawal, reloadScheduledMessages } from "../composer/scheduled-message.js";
 import { confirmPendingSend, pending, sendNotDelivered } from "./pending-state.js";
 import { receiptById, reserveReceipt, retryReceipt } from "./receipt-registry.js";
-import { beginReceiptActivity, receiptInView, receiptNotice, receiptSurface } from "./receipt-context.js";
+import { beginReceiptActivity, captureReceiptOwner, receiptInView, receiptNotice, receiptSurface } from "./receipt-context.js";
 import { savePending } from "./pending-store.js";
 import { applyGoalComposerReceipt, updateGoalComposerPending } from "../goal/composer-submission.js";
 import { goalComposerAction, goalReceiptOutcome, goalSubmissionState } from "../goal/state.js";
@@ -67,6 +67,8 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
   const queueAction = ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"].includes(action);
   const trackedOperation = queueAction || ["deleteThread", "createSideThread", "closeSideThread", "forkThread","stopBackgroundTask", "withdrawScheduledMessage"].includes(action);
   const version = readMainSessionState().selectionVersion;
+  const createOriginOwner = action === "create" && typeof captureReceiptOwner === "function"
+    ? captureReceiptOwner(payload) : null;
   const deviceId = session?.device.id, generation = recoveryGeneration;
   const operationScope = privateInputScope(session);
   const currentAuthorization = () => generation === recoveryGeneration && deviceId === session?.device.id
@@ -291,7 +293,12 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
   }
   if (ownsPending() && recovered) savePending(null, own());
   if (result.state === "failed") {
-    if (action === "create" && result.result?.threadId && readMainSessionState().creating && readMainSessionState().selectionVersion === version) {
+    // 切走再切回原新建页时 selectionVersion 会递增；改为按归属键 receiptInView 判定是否仍在原新建页，
+    // 避免已建出 threadId 时因旧版本号跳过切入而滞留空白新建页。
+    const stillOnCreateOrigin = createOriginOwner && typeof receiptInView === "function"
+      ? receiptInView(createOriginOwner)
+      : readMainSessionState().selectionVersion === version;
+    if (action === "create" && result.result?.threadId && readMainSessionState().creating && stillOnCreateOrigin) {
       await selectCreatedThread(result.result.threadId);
     }
     throw Object.assign(new Error(result.result?.message || "原生操作未完成"), {
@@ -562,11 +569,13 @@ async function checkOriginalReceipt(current) {
       }
     } else notice(receipt.result?.message || "上一条消息未发送", true);
     const createdThreadId = receipt.result?.threadId || receipt.result?.conversationId || null;
+    // 在途查询回执期间若用户切走又切回原新建页，bindingEpoch/selectionVersion 已自增；
+    // 只要 receiptInView(current) 确认当前仍处于原新建目标，即应照常自动切入已创建会话，避免清完草稿后滞留空白新建页。
     const stillOnCreatedOrigin = typeof receiptInView === "function"
       ? receiptInView(current)
-      : current.selectionToken === readMainSessionState().selectionToken;
+      : (current.selectionToken === readMainSessionState().selectionToken && version === readMainSessionState().selectionVersion);
     if (current.action === "create" && createdThreadId && readMainSessionState().creating
-        && stillOnCreatedOrigin && version === readMainSessionState().selectionVersion) {
+        && stillOnCreatedOrigin) {
       // 慢回执新建完成切入会话时同样衔接“同步中…”，并支持实时回复/执行到达后提前释放。
       const finishSync = typeof beginReceiptActivity === "function" ? (() => {
         const syncSubmission = {

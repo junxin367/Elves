@@ -60,8 +60,8 @@ import { markVisibleThreadRead } from "./messages/user-content.js";
 import { setPendingNotificationOpen } from "./notifications.js";
 import { restoreUnfinishedQueuedMessageEdit } from "./queue/queued-edit.js";
 import {
-  activeBackend, isAntigravity, isClaude, privateInputScope, sideThreadsEnabled, subagentsEnabled,
-  threadOwnedElsewhere, threadReadOnly
+  activeBackend, anyBackendConnected, isAntigravity, isClaude, isTransportConnected, privateInputScope,
+  sideThreadsEnabled, subagentsEnabled, threadReadOnly
 } from "./session/capabilities.js";
 import {
   connectionRttDescription, currentChannelMeasurements, loginPageCleanup,
@@ -206,16 +206,26 @@ export function shell() {
       onAfterComposerUpdate: () => {
         syncRequestedSideInput();
         syncRequestedPromptEndFocus();
-        // 外部占用只限制当前会话，仍允许新建其他聊天及使用侧栏菜单。
+        // 用户拍板（方案 B 架构清零，2026-12-08）：明确区分设备级只读（session.readOnly）与当前单会话局部只读（threadReadOnly），
+        // 全局“＋ 新建会话”与全侧栏行菜单仅受设备级只读、侧栏忙态及全局在线态控制，
+        // 绝不因主面板停留在只读子智能体、缺失会话、外部占用或已过期临时侧边而连坐禁用新建与其他正常会话菜单。
+        // 同步核对：sidebar/list.js（menuDisabled）、harness-ui-state.test.mjs。
         const newChatBtn = $("#new-chat");
+        const globalOnline = typeof anyBackendConnected === "function"
+          ? anyBackendConnected()
+          : connected;
+        // 统一以 anyBackendConnected() 为新建会话在线事实源（内部已受 isTransportConnected() 约束），
+        // 避免 transportConnected=false（硬离线/宽限待确认）期间仍被残留 stream.readyState===OPEN 绕过放行。
+        const newChatOnline = typeof anyBackendConnected === "function"
+          ? globalOnline
+          : (connected || Boolean((session?.capabilities?.claudeSessions || session?.capabilities?.antigravitySessions) && stream?.readyState === EventSource.OPEN));
         if (newChatBtn) {
-          newChatBtn.disabled = session?.readOnly || threadReadOnly() && !threadOwnedElsewhere()
-            || !connected && !((session?.capabilities?.claudeSessions || session?.capabilities?.antigravitySessions) && stream?.readyState === EventSource.OPEN);
+          newChatBtn.disabled = !!session?.readOnly || !newChatOnline;
         }
         const viewToggle = $("#sidebar-view-toggle");
         if (viewToggle) viewToggle.disabled = !sidebar;
         for (const control of document.querySelectorAll(".row-menu-button")) {
-          control.disabled = session?.readOnly || threadReadOnly() && !threadOwnedElsewhere() || sidebarBusy || !connected;
+          control.disabled = !!session?.readOnly || sidebarBusy || !globalOnline;
         }
         fitPopup();
         syncRelatedModelDisplay();
@@ -479,7 +489,8 @@ export function shell() {
       return { deviceId: session?.device.id, threadId: id, creating: isCreating,
         workspaceFilePreview: session?.capabilities?.workspaceFilePreview === true,
         workspaceChangesLive: session?.capabilities?.workspaceChangesLive === true,
-        connected,connectionVersion:nativeConnectionVersion,taskScopeSupported:cur?.viewKind!=="subagent" && cur?.ephemeral!==true,
+        connected: typeof isTransportConnected === "function" ? isTransportConnected() : connected,
+        connectionVersion:nativeConnectionVersion,taskScopeSupported:cur?.viewKind!=="subagent" && cur?.ephemeral!==true,
         subagentsEnabled: subagentsEnabled(),
         // Claude/Antigravity 切会话或从子智能体返回主会话瞬间 thread 暂为 null：
         // 在线且未读取失败时标为 pending 等待读回；离线或读取失败时标为 capabilityUnknown，防止永久卡死或误清旧列表。
