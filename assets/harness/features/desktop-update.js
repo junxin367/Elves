@@ -1,11 +1,12 @@
 // PC 独立客户端主导航自动更新入口（紧位于左侧 52px 主导航「设置」按钮上方）：
-// 用户要求（2026-12-07）：
-// - 全程无页面内更新弹窗，仅通过 36×36 按钮外观、300ms 悬停 Tooltip 与顶部轻提示交互；
+// 用户要求（2026-12-07 / 2026-12-08）：
+// - 全程无页面内更新弹窗，正常状态仅通过 36×36 按钮外观与 300ms 悬停 Tooltip 反馈，去除全部正常弹窗轻提示；
+// - 顶部轻提示仅保留异常报错（noticeIsError=true 或触发动作抛错），不弹出“开始下载/校验/正在打开/已是最新”等正常信息；
 // - 平时无更新隐藏，仅在发现新版本、下载中、校验中、已下载待安装、拉起安装或下载失败时显示；
 // - 发现新版本 / 已下载就绪态以顶部居中紧凑版本号微胶囊角标呈现；
 // - 下载进行中显示同半径圆环 + 中心 0~99 两位百分比数字，满 100% 校验态平滑切换为绿色满环轻脉冲与勾选；
 // - 单一持久 20×20px SVG（外圆半径 r=10.2，视觉体量与下方设置齿轮齐平），所有状态切换 0px 尺寸变化、不重建 DOM；
-// - 下载中左键点击不取消（防误触），仅顶部轻提示当前进度与速率；已下载待安装再次点击直接打开本地安装包。
+// - 下载中左键点击不取消（防误触），且不弹出正常进度轻提示（悬停 Tooltip 与圆环实时展示进度）；已下载待安装再次点击直接打开本地安装包。
 
 import { element } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
@@ -272,18 +273,20 @@ export function mountDesktopUpdateControl({
     }
 
     const seq = Number(snapshot.noticeSeq) || 0;
+    // 用户要求更新逻辑去除正常弹窗信息，仅保留异常弹窗：非错误 notice 一律静默忽略（兼顾旧桌面端兼容）。
+    const shouldEmitErrorNotice = emitNotice && Boolean(snapshot.noticeMessage) && Boolean(snapshot.noticeIsError);
     if (!initializedSeq) {
       initializedSeq = true;
       lastNoticeSeq = seq;
-      if (emitNotice && seq > 0 && snapshot.noticeMessage) {
-        onNotice?.(snapshot.noticeMessage, Boolean(snapshot.noticeIsError));
+      if (shouldEmitErrorNotice && seq > 0) {
+        onNotice?.(snapshot.noticeMessage, true);
       }
       return;
     }
     if (seq > lastNoticeSeq) {
       lastNoticeSeq = seq;
-      if (emitNotice && snapshot.noticeMessage) {
-        onNotice?.(snapshot.noticeMessage, Boolean(snapshot.noticeIsError));
+      if (shouldEmitErrorNotice) {
+        onNotice?.(snapshot.noticeMessage, true);
       }
     }
   }
@@ -331,8 +334,7 @@ export function mountDesktopUpdateControl({
     hideTooltip();
     const status = String(current.status || "idle");
     if (status === "downloading") {
-      // 用户确认（2026-12-07）：下载中左键点击不取消（防误触），仅顶部轻提示当前进度与速率。
-      onNotice?.(formatDownloadProgressDetail(current), false);
+      // 用户要求更新逻辑去除正常弹窗信息：下载中左键点击仍不取消（防误触），不再弹顶部正常进度轻提示。
       return;
     }
     if (status === "verifying" || status === "launching" || status === "checking") {

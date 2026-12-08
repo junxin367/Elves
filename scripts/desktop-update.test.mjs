@@ -267,14 +267,14 @@ test("主导航更新按钮插入设置上方、持久 SVG 零重建、按状态
     assert.strictEqual(updateBtn.querySelector(".upd-icon-svg"), initialSvg);
     assert.strictEqual(updateBtn.querySelector(".upd-ring-arc"), initialArc);
     assert.equal(pct.textContent, "64");
-    assert.equal(notices.length, 1);
+    // 正常态更新提示（noticeIsError=false）不弹出顶部轻提示
+    assert.equal(notices.length, 0);
 
-    // 下载中再次单击不触发 bridge.triggerUpdateAction（防误取消），仅顶部轻提示当前进度
+    // 下载中再次单击不触发 bridge.triggerUpdateAction（防误取消），也不弹正常态进度轻提示
     updateBtn.dispatch("click");
     await Promise.resolve();
     assert.equal(actionCalls, 1);
-    assert.equal(notices.length, 2);
-    assert.match(notices[1].msg, /64%/);
+    assert.equal(notices.length, 0);
 
     // 3. 100% 校验态 -> 两位数字上限钳制 99，随后进入 ready 态再次点击直接触发打开安装包
     env.win.dispatchEvent({
@@ -303,6 +303,37 @@ test("主导航更新按钮插入设置上方、持久 SVG 零重建、按状态
     });
     assert.equal(updateBtn.dataset.state, "ready");
     assert.equal(badge.textContent, "0.2.0");
+    assert.equal(notices.length, 0);
+
+    // 异常态更新提示（noticeIsError=true）必须保留弹出
+    env.win.dispatchEvent({
+      type: "elves:desktop-update",
+      detail: {
+        status: "error",
+        currentVersion: "0.1.0",
+        latestVersion: "0.2.0",
+        visibleOnError: true,
+        error: "下载连接超时",
+        noticeSeq: 4,
+        noticeMessage: "更新下载失败：下载连接超时",
+        noticeIsError: true,
+      },
+    });
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].isErr, true);
+    assert.match(notices[0].msg, /下载连接超时/);
+
+    // 恢复 ready 后再次点击直接触发打开安装包
+    env.win.dispatchEvent({
+      type: "elves:desktop-update",
+      detail: {
+        status: "ready",
+        currentVersion: "0.1.0",
+        latestVersion: "0.2.0",
+        progressPercent: 100,
+        noticeSeq: 4,
+      },
+    });
     updateBtn.dispatch("click");
     await Promise.resolve();
     assert.equal(actionCalls, 2);

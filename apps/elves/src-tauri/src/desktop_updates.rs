@@ -1,7 +1,8 @@
 //! PC 独立客户端自动更新状态机、定时静默检查、启动清理、流式下载广播与本地安装包复用拉起。
 //!
-//! 用户要求（2026-12-07）：
-//! - 全程无页面内更新弹窗，仅通过主导航「设置」上方按钮（含版本号角标与圆形进度环）及顶部轻提示交互；
+//! 用户要求（2026-12-07 / 2026-12-08）：
+//! - 全程无页面内更新弹窗，仅通过主导航「设置」上方按钮（含版本号角标与圆形进度环）与悬停 Tooltip 反馈正常状态；
+//! - 顶部轻提示仅保留异常报错（检查失败、缺包/缺校验摘要、下载失败、打开安装包失败），去除全部正常过程弹窗信息；
 //! - 平时无更新隐藏，仅发现新版本 / 下载中 / 校验中 / 已下载待安装 / 下载失败时显示；
 //! - 顶栏「帮助」菜单与系统托盘均提供手动「检查更新」入口，启动 3s 清理 <= 当前版本旧包，5s 首次静默检查，之后每 6h 检查一次；
 //! - 下载校验通过后自动弹出安装程序；若未安装或重启后再次点击更新，复验通过直接打开本地已下载安装包。
@@ -67,10 +68,11 @@ impl DesktopUpdateSnapshot {
         self.state_seq = self.state_seq.saturating_add(1);
     }
 
-    fn set_notice(&mut self, message: impl Into<String>, is_error: bool) {
+    // 用户要求更新逻辑去除正常弹窗信息，仅保留异常弹窗：统一通过此方法写入错误提示。
+    fn set_error_notice(&mut self, message: impl Into<String>) {
         self.notice_seq = self.notice_seq.saturating_add(1);
         self.notice_message = Some(message.into());
-        self.notice_is_error = is_error;
+        self.notice_is_error = true;
     }
 }
 
@@ -158,31 +160,12 @@ impl DesktopUpdateCoordinator {
     fn try_begin_check(&self, manual: bool) -> Result<DesktopUpdateSnapshot, DesktopUpdateSnapshot> {
         let mut inner = self.inner.lock().unwrap();
         if inner.busy {
-            if manual {
-                if inner.checking_in_flight {
-                    // 在途静默检查期间收到手动检查请求：将其升级为需要手动结果反馈，避免吞掉提示。
-                    inner.pending_manual_feedback = true;
-                    if inner.snapshot.status == "idle" {
-                        inner.snapshot.status = "checking".into();
-                        inner.snapshot.error = None;
-                        inner.snapshot.bump_seq();
-                    }
-                } else if inner.snapshot.status == "downloading" {
-                    let pct = inner.snapshot.progress_percent.min(99);
-                    let ver = inner
-                        .snapshot
-                        .latest_version
-                        .clone()
-                        .unwrap_or_default();
-                    inner.snapshot.set_notice(
-                        format!("正在下载 v{ver}：{pct}%，下载完成后将自动打开安装程序"),
-                        false,
-                    );
-                    inner.snapshot.bump_seq();
-                } else if inner.snapshot.status == "verifying" {
-                    inner
-                        .snapshot
-                        .set_notice("安装包下载完成，正在校验完整性…", false);
+            if manual && inner.checking_in_flight {
+                // 在途静默检查期间收到手动检查请求：将其升级为需要手动异常反馈，避免吞掉报错。
+                inner.pending_manual_feedback = true;
+                if inner.snapshot.status == "idle" {
+                    inner.snapshot.status = "checking".into();
+                    inner.snapshot.error = None;
                     inner.snapshot.bump_seq();
                 }
             }
@@ -209,7 +192,6 @@ impl DesktopUpdateCoordinator {
         inner.busy = false;
         inner.checking_in_flight = false;
         inner.pending_manual_feedback = false;
-        let current = inner.current_version.clone();
         match outcome {
             Ok(Some((release, has_valid_cache))) => {
                 let version_str = release.version.to_string();
@@ -218,10 +200,9 @@ impl DesktopUpdateCoordinator {
                         if inner.snapshot.status == "checking" {
                             inner.snapshot.status = "idle".into();
                         }
-                        inner.snapshot.set_notice(
-                            format!("发现新版本 v{version_str}，但该发行版暂未提供 Windows 安装包"),
-                            true,
-                        );
+                        inner.snapshot.set_error_notice(format!(
+                            "发现新版本 v{version_str}，但该发行版暂未提供 Windows 安装包"
+                        ));
                     } else if inner.snapshot.status == "checking" {
                         inner.snapshot.status = "idle".into();
                     }
@@ -233,10 +214,9 @@ impl DesktopUpdateCoordinator {
                         if inner.snapshot.status == "checking" {
                             inner.snapshot.status = "idle".into();
                         }
-                        inner.snapshot.set_notice(
-                            format!("发现新版本 v{version_str}，但缺少可校验的 SHA-256 摘要，请前往 GitHub 手动下载"),
-                            true,
-                        );
+                        inner.snapshot.set_error_notice(format!(
+                            "发现新版本 v{version_str}，但缺少可校验的 SHA-256 摘要，请前往 GitHub 手动下载"
+                        ));
                     } else if inner.snapshot.status == "checking" {
                         inner.snapshot.status = "idle".into();
                     }
@@ -245,7 +225,7 @@ impl DesktopUpdateCoordinator {
                 }
 
                 inner.release = Some(release);
-                inner.snapshot.latest_version = Some(version_str.clone());
+                inner.snapshot.latest_version = Some(version_str);
                 inner.snapshot.installer_name = Some(installer.name.clone());
                 inner.snapshot.total_bytes = installer.size;
                 inner.snapshot.bytes_per_second = 0;
@@ -255,22 +235,10 @@ impl DesktopUpdateCoordinator {
                     inner.snapshot.status = "ready".into();
                     inner.snapshot.downloaded_bytes = installer.size;
                     inner.snapshot.progress_percent = 100;
-                    if effective_manual {
-                        inner.snapshot.set_notice(
-                            format!("v{version_str} 安装包已就绪，点击左侧更新图标即可直接安装"),
-                            false,
-                        );
-                    }
                 } else {
                     inner.snapshot.status = "available".into();
                     inner.snapshot.downloaded_bytes = 0;
                     inner.snapshot.progress_percent = 0;
-                    if effective_manual {
-                        inner.snapshot.set_notice(
-                            format!("发现新版本 v{version_str}，点击左侧更新图标即可下载"),
-                            false,
-                        );
-                    }
                 }
                 inner.snapshot.bump_seq();
             }
@@ -285,11 +253,6 @@ impl DesktopUpdateCoordinator {
                 inner.snapshot.progress_percent = 0;
                 inner.snapshot.error = None;
                 inner.snapshot.visible_on_error = false;
-                if effective_manual {
-                    inner
-                        .snapshot
-                        .set_notice(format!("当前已是最新版本 v{current}"), false);
-                }
                 inner.snapshot.bump_seq();
             }
             Err(error) => {
@@ -299,7 +262,7 @@ impl DesktopUpdateCoordinator {
                 if effective_manual {
                     inner
                         .snapshot
-                        .set_notice(format!("检查更新失败：{error:#}"), true);
+                        .set_error_notice(format!("检查更新失败：{error:#}"));
                 }
                 inner.snapshot.bump_seq();
             }
@@ -346,7 +309,9 @@ impl DesktopUpdateCoordinator {
                     return ActionPlan::CheckManual;
                 };
                 let Some(installer) = release.installer.clone() else {
-                    inner.snapshot.set_notice("当前发行版缺少可下载的 Windows 安装包", true);
+                    inner
+                        .snapshot
+                        .set_error_notice("当前发行版缺少可下载的 Windows 安装包");
                     inner.snapshot.bump_seq();
                     return ActionPlan::Noop(inner.snapshot.clone());
                 };
@@ -358,10 +323,6 @@ impl DesktopUpdateCoordinator {
                 inner.snapshot.progress_percent = 0;
                 inner.snapshot.error = None;
                 inner.snapshot.visible_on_error = false;
-                let version = release.version.to_string();
-                inner
-                    .snapshot
-                    .set_notice(format!("开始下载 Elves v{version}…"), false);
                 inner.snapshot.bump_seq();
                 let updates_dir = inner.updates_dir.clone();
                 let snapshot = inner.snapshot.clone();
@@ -401,12 +362,12 @@ impl DesktopUpdateCoordinator {
         inner.snapshot.visible_on_error = true;
         inner
             .snapshot
-            .set_notice(format!("更新下载失败：{message}"), true);
+            .set_error_notice(format!("更新下载失败：{message}"));
         inner.snapshot.bump_seq();
         inner.snapshot.clone()
     }
 
-    fn mark_cached_invalid_and_redownload(&self, version: &str) -> DesktopUpdateSnapshot {
+    fn mark_cached_invalid_and_redownload(&self) -> DesktopUpdateSnapshot {
         let mut inner = self.inner.lock().unwrap();
         inner.snapshot.status = "downloading".into();
         inner.snapshot.downloaded_bytes = 0;
@@ -414,15 +375,11 @@ impl DesktopUpdateCoordinator {
         inner.snapshot.progress_percent = 0;
         inner.snapshot.error = None;
         inner.snapshot.visible_on_error = false;
-        inner.snapshot.set_notice(
-            format!("本地安装包已失效，正在重新下载 v{version}…"),
-            false,
-        );
         inner.snapshot.bump_seq();
         inner.snapshot.clone()
     }
 
-    fn mark_launching(&self, notice_text: String) -> DesktopUpdateSnapshot {
+    fn mark_launching(&self) -> DesktopUpdateSnapshot {
         let mut inner = self.inner.lock().unwrap();
         inner.last_launch_at = Some(Instant::now());
         inner.snapshot.status = "launching".into();
@@ -431,7 +388,6 @@ impl DesktopUpdateCoordinator {
         inner.snapshot.progress_percent = 100;
         inner.snapshot.error = None;
         inner.snapshot.visible_on_error = false;
-        inner.snapshot.set_notice(notice_text, false);
         inner.snapshot.bump_seq();
         inner.snapshot.clone()
     }
@@ -447,7 +403,7 @@ impl DesktopUpdateCoordinator {
             inner.snapshot.error = Some(error.clone());
             inner
                 .snapshot
-                .set_notice(format!("安装包已就绪，但打开失败：{error}"), true);
+                .set_error_notice(format!("安装包已就绪，但打开失败：{error}"));
         } else {
             inner.snapshot.error = None;
         }
@@ -602,7 +558,6 @@ pub fn trigger_user_action(
         } => {
             publish_snapshot(&app, content_label, &snapshot);
             tauri::async_runtime::spawn(async move {
-                let version = release.version.to_string();
                 let check_installer = installer.clone();
                 let check_dir = updates_dir.clone();
                 let verified = tokio::task::spawn_blocking(move || {
@@ -613,8 +568,8 @@ pub fn trigger_user_action(
                 .flatten();
 
                 let Some(cached_path) = verified else {
-                    // 本地缓存包已被外部清理或损坏：自动提示并无缝重新下载。
-                    let redownload_snap = coordinator.mark_cached_invalid_and_redownload(&version);
+                    // 本地缓存包已被外部清理或损坏：静默切回下载进度环重新下载（不弹正常态轻提示）。
+                    let redownload_snap = coordinator.mark_cached_invalid_and_redownload();
                     publish_snapshot(&app, content_label, &redownload_snap);
                     execute_download_and_launch(
                         app,
@@ -628,9 +583,7 @@ pub fn trigger_user_action(
                     return;
                 };
 
-                let launching_snap = coordinator.mark_launching(format!(
-                    "正在打开已下载的 v{version} 安装包…"
-                ));
+                let launching_snap = coordinator.mark_launching();
                 publish_snapshot(&app, content_label, &launching_snap);
                 let launch_result = tokio::task::spawn_blocking(move || {
                     updates::launch_installer(&cached_path)
@@ -687,10 +640,7 @@ async fn execute_download_and_launch(
         .await;
     }
 
-    let version = release.version.to_string();
-    let launching_snap = coordinator.mark_launching(format!(
-        "v{version} 下载完成，正在打开安装程序…"
-    ));
+    let launching_snap = coordinator.mark_launching();
     publish_snapshot(&app, content_label, &launching_snap);
 
     let launch_result = tokio::task::spawn_blocking(move || {
@@ -765,16 +715,17 @@ mod tests {
         let recovered = coord.mark_ready_after_launch(None);
         assert_eq!(recovered.status, "ready");
 
-        // 4. 发现未缓存新版本 -> available -> 下载 -> 失败后保留 visible_on_error 供一键重试
+        // 4. 发现未缓存新版本 -> available -> 下载（均不弹正常态提示）-> 失败后保留 visible_on_error 并弹出错误提示
         assert!(coord.try_begin_check(true).is_ok());
         let avail =
             coord.finish_check_result(true, Ok(Some((sample_release("0.3.0", true), false))));
         assert_eq!(avail.status, "available");
-        assert!(avail.notice_message.as_deref().unwrap().contains("0.3.0"));
+        assert!(avail.notice_message.is_none());
 
         match coord.plan_user_action() {
             ActionPlan::StartDownload { snapshot, .. } => {
                 assert_eq!(snapshot.status, "downloading");
+                assert!(snapshot.notice_message.is_none());
             }
             _ => panic!("expected StartDownload"),
         }
@@ -782,11 +733,14 @@ mod tests {
         assert_eq!(failed.status, "error");
         assert!(failed.visible_on_error);
         assert!(failed.notice_is_error);
+        assert!(failed.notice_message.as_deref().unwrap().contains("更新下载失败"));
 
-        // 失败后再次点击应直接重试下载
+        // 失败后再次点击应直接重试下载（不新增正常态提示）
+        let failed_notice_seq = failed.notice_seq;
         match coord.plan_user_action() {
             ActionPlan::StartDownload { snapshot, .. } => {
                 assert_eq!(snapshot.status, "downloading");
+                assert_eq!(snapshot.notice_seq, failed_notice_seq);
             }
             _ => panic!("expected retry StartDownload"),
         }
@@ -798,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_check_during_inflight_silent_check_upgrades_feedback() {
+    fn manual_check_during_inflight_silent_check_upgrades_error_feedback_only() {
         let temp = tempfile::tempdir().unwrap();
         let coord = DesktopUpdateCoordinator::with_version(temp.path().to_path_buf(), "0.1.0");
         assert!(coord.try_begin_check(false).is_ok());
@@ -807,10 +761,18 @@ mod tests {
         let mid = coord.try_begin_check(true).unwrap_err();
         assert_eq!(mid.status, "checking");
 
-        // 后台检查完成后（即使原参数 manual=false）也必须补发手动检查结果提示
+        // 后台检查正常结束（已是最新）不弹正常态提示
         let done = coord.finish_check_result(false, Ok(None));
         assert_eq!(done.status, "idle");
-        assert!(done.notice_message.as_deref().unwrap().contains("已是最新版本"));
+        assert!(done.notice_message.is_none());
         assert!(done.state_seq > mid.state_seq);
+
+        // 静默检查途中升级为手动检查且发生异常时，必须补发错误弹窗提示
+        assert!(coord.try_begin_check(false).is_ok());
+        let _ = coord.try_begin_check(true).unwrap_err();
+        let failed = coord.finish_check_result(false, Err(anyhow::anyhow!("tls handshake failed")));
+        assert_eq!(failed.status, "idle");
+        assert!(failed.notice_is_error);
+        assert!(failed.notice_message.as_deref().unwrap().contains("检查更新失败"));
     }
 }
