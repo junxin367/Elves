@@ -136,6 +136,9 @@ export function icon(name) {
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18" opacity=".68"/><path class="globe-meridian" d="M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/>',
     // 用户确认正文通用工具与右上角四格工具栏区隔：采用三层叠放模块图标，运行态上下错峰轻呼吸。
     toolModules: '<path class="tool-mod-a" d="M12 3 4.5 7.2 12 11.4l7.5-4.2Z"/><path class="tool-mod-b" d="M4.5 12 12 16.2l7.5-4.2"/><path class="tool-mod-a" d="M4.5 16.8 12 21l7.5-4.2"/>',
+    // 用户确认方案 J（双层技能卡）+ 动效 J1（星辉柔呼吸）：会话过程行“使用技能”与独立行“正在读取/已读取技能”统一采用双层错位技能卡；
+    // 静态与终态自动隐藏中央柔光晕（.skill-card-glow），仅在运行态由中央四芒星及其柔光晕以 --session-status-active 做克制柔呼吸。
+    skillCard: '<path d="M8.5 6V5a2 2 0 0 1 2-2h7.5a2 2 0 0 1 2 2v10.5a2 2 0 0 1-2 2h-1"/><rect x="4.5" y="6.5" width="12" height="14.5" rx="2.2"/><path class="skill-card-glow" d="M10.5 10.6c.25 1.85 1 2.6 2.85 2.85-1.85.25-2.6 1-2.85 2.85-.25-1.85-1-2.6-2.85-2.85 1.85-.25 2.6-1 2.85-2.85Z" fill="currentColor" stroke="none"/><path class="skill-card-star" d="M10.5 10.6c.25 1.85 1 2.6 2.85 2.85-1.85.25-2.6 1-2.85 2.85-.25-1.85-1-2.6-2.85-2.85 1.85-.25 2.6-1 2.85-2.85Z"/>',
     // 用户确认过程明细终态符采用方案 A（无框精绘线性微符），以统一 24px 矢量替代系统 Unicode 字符，避免跨平台字重与基线漂移。
     toolDone: '<path d="m6 12.5 4 4 8-8.5" stroke-width="2"/>',
     toolFailed: '<path d="M12 5.5v8.2" stroke-width="2.2"/><circle cx="12" cy="17.8" r="1.35" fill="currentColor" stroke="none"/>',

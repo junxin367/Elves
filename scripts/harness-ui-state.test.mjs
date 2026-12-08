@@ -14278,32 +14278,113 @@ test("会话内容过程图标升级（星轨进行中、方案 A 无框终态�
   ]);
 
   // 1. icons.js 注册全部新增与升级 SVG 图标
-  for (const name of ["toolModules", "toolDone", "toolFailed", "toolInterrupted", "toolUnknown"]) {
+  for (const name of ["toolModules", "skillCard", "toolDone", "toolFailed", "toolInterrupted", "toolUnknown"]) {
     assert.match(iconsJs, new RegExp(`\\b${name}:\\s*'`), `ui/icons.js 必须注册 ${name}`);
   }
   assert.match(iconsJs, /thinking-bulb-core[\s\S]*thinking-bulb-spark/);
+  assert.match(iconsJs, /skill-card-glow[\s\S]*skill-card-star/);
   assert.match(iconsJs, /compaction-arrow-top[\s\S]*compaction-mid-bar[\s\S]*compaction-arrow-bottom/);
   assert.match(iconsJs, /terminal-cursor/);
   assert.match(iconsJs, /globe-meridian/);
   assert.match(iconsJs, /search-lens-glint/);
 
-  // 2. 正文渲染模块接入新图标（进行中统一 sessionActive，终态方案 A 无框矢量，通用工具 toolModules）
+  // 2. 正文渲染模块接入新图标（展开明细与看图进行中用 sessionActive，终态方案 A 无框矢量，通用工具 toolModules，技能使用与读取统一 skillCard）
   assert.match(itemsJs, /const stateIcon = active \? "sessionActive" : failed \? "toolFailed" : interrupted \? "toolInterrupted" : unknown \? "toolUnknown" : "toolDone";/);
-  assert.match(toolInfoJs, /const visual = icon\(running \? "sessionActive" : "wrench"\);/);
+  assert.match(toolInfoJs, /visual = icon\("skillCard"\);/);
+  assert.match(itemPresJs, /case "Skill": return \{ icon: "skillCard"/);
   assert.match(mediaJs, /state\.visual\.className = running \? "image-view-icon is-active" : "image-view-icon";/);
   assert.match(mediaJs, /running \? icon\("sessionActive"\)\.innerHTML/);
   assert.match(activityStateJs, /tools\.length \? "toolModules"/);
   assert.match(itemPresJs, /icon:\s*"toolModules"/);
 
-  // 3. style.css 动效与静态收敛契约（含回底优化 A 流体弹性波浪三点）
+  // 3. style.css 动效与静态收敛契约（含回底优化 A 流体弹性波浪三点与方案 J 双层技能卡 J1 星辉柔呼吸）
   assert.match(styleCss, /\.scroll-working-dots\{display:flex;align-items:center;gap:3\.5px;color:var\(--text-secondary,var\(--muted\)\)\}/);
   assert.match(styleCss, /\.scroll-working-dots>span\{width:3\.5px;height:3\.5px;border-radius:50%;background:currentColor;animation:scroll-working-dot 1\.32s cubic-bezier\(\.36,\.07,\.19,\.97\) infinite\}/);
   assert.match(styleCss, /\.tool-state\.is-active\{color:var\(--session-status-active\)\}/);
   assert.match(styleCss, /\.tool-state\.is-failed\{color:var\(--danger-text,var\(--danger\)\)\}/);
-  assert.match(styleCss, /\.thinking-bulb-core,\.thinking-bulb-spark,\.search-lens-glint\{opacity:0\}/);
+  assert.match(styleCss, /\.thinking-bulb-core,\.thinking-bulb-spark,\.search-lens-glint,\.skill-card-glow\{opacity:0\}/);
+  assert.match(styleCss, /:is\(\.command-group\.running,\.tool-item\.running,\.skill-read-item\.running\) \.skill-card-glow\{[^}]*animation:skill-card-glow 1\.75s ease-in-out infinite\}/);
+  assert.match(styleCss, /:is\(\.command-group\.running,\.tool-item\.running,\.skill-read-item\.running\) \.skill-card-star\{[^}]*animation:skill-card-star 1\.75s ease-in-out infinite\}/);
+  assert.match(styleCss, /@media\(prefers-reduced-motion:reduce\)\{:is\(\.command-group\.running,\.tool-item\.running,\.skill-read-item\.running\) \.skill-card-glow\{animation:none;opacity:\.28\}/);
   assert.match(styleCss, /\.context-compaction\[role=status\] \.compaction-arrow-top\{animation:compaction-converge-top/);
   assert.match(styleCss, /\.subagent-item\.running>\.subagent-icon>svg\{animation:thread-spin 6s linear infinite\}/);
   assert.match(styleCss, /\.subagent-item\.running>\.subagent-icon::after\{[^}]*animation:subagent-live-ping/);
+});
+
+test("技能读取行（renderSkillReadItem）读取中与终态共用 skillCard 且流式刷新复用图标节点", async () => {
+  const [iconsSrc, toolInfoSrc, itemPresSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/tool-info.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/item-presentation.js", import.meta.url), "utf8"),
+  ]);
+  const stripEsm = src => src.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, "");
+  const makeEl = tag => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      dataset: {},
+      attrs: new Map(),
+      childNodes: [],
+      textContent: "",
+      innerHTML: "",
+      classList: {
+        add(...names) {
+          const set = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+          for (const n of names) set.add(n);
+          el.className = [...set].join(" ");
+        },
+        contains(name) {
+          return String(el.className || "").split(/\s+/).includes(name);
+        }
+      },
+      setAttribute(k, v) { el.attrs.set(k, String(v)); },
+      getAttribute(k) { return el.attrs.get(k) ?? null; },
+      replaceChildren(...nodes) {
+        el.childNodes = nodes;
+        el.firstChild = nodes[0] ?? null;
+        el.lastChild = nodes.at(-1) ?? null;
+      },
+      querySelector(sel) {
+        const cls = sel.startsWith(".") ? sel.slice(1) : "";
+        return el.childNodes.find(child => cls && child.classList?.contains(cls)) || null;
+      }
+    };
+    return el;
+  };
+  const element = (tag, className = "", text = "") => {
+    const node = makeEl(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  };
+  const ctx = vm.createContext({ element, URL, document: { createElement: makeEl } });
+  vm.runInContext([
+    stripEsm(iconsSrc),
+    stripEsm(toolInfoSrc),
+    stripEsm(itemPresSrc),
+  ].join("\n"), ctx);
+
+  assert.deepEqual(
+    { ...ctx.claudeToolPresentation({ tool: "Skill", arguments: { skill: "fai-ops" } }) },
+    { icon: "skillCard", description: "使用技能 · fai-ops" }
+  );
+
+  const runningNode = ctx.renderSkillReadItem({ status: "inProgress" }, null, { name: "fai-ops" });
+  assert.equal(runningNode.classList.contains("running"), true);
+  const iconEl = runningNode.firstChild;
+  assert.equal(iconEl.dataset.icon, "skillCard");
+  assert.match(iconEl.innerHTML, /skill-card-glow/);
+  assert.match(iconEl.innerHTML, /skill-card-star/);
+  assert.equal(runningNode.lastChild.textContent, "正在读取 fai-ops 技能");
+
+  const stillRunningNode = ctx.renderSkillReadItem({ status: "running" }, runningNode, { name: "fai-ops" });
+  assert.equal(stillRunningNode, runningNode);
+  assert.equal(stillRunningNode.firstChild, iconEl, "流式刷新须复用同一图标节点以防重置 J1 呼吸动画");
+
+  const doneNode = ctx.renderSkillReadItem({ status: "completed", exitCode: 0 }, runningNode, { name: "fai-ops" });
+  assert.equal(doneNode.classList.contains("running"), false);
+  assert.equal(doneNode.firstChild, iconEl, "读取完成后继续沿用同一 skillCard 节点自然回归静态");
+  assert.equal(doneNode.lastChild.textContent, "已读取 fai-ops 技能");
 });
 
 test("会话列表定时时钟位于未读之后，保留更高状态并随摘要清除", () => {

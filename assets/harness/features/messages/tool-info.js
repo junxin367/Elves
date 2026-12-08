@@ -161,11 +161,21 @@ export function renderSkillReadItem(item, previous, info) {
   node.className = `skill-read-item${running ? " running" : ""}${interrupted ? " interrupted" : ""}${failed ? " failed" : ""}`;
   const label = running ? `正在读取 ${info.name} 技能` : interrupted ? `已中断读取 ${info.name} 技能`
     : failed ? `读取 ${info.name} 技能失败` : `已读取 ${info.name} 技能`;
-  // 用户确认技能读取进行中同步采用微缩星轨彗星（sessionActive）。
-  const visual = icon(running ? "sessionActive" : "wrench");
-  visual.classList.add("skill-read-icon");
-  if (running) visual.classList.add("is-active");
-  node.replaceChildren(visual, element("span", "skill-read-label", label));
+  // 用户确认方案 J（双层技能卡）+ 动效 J1（星辉柔呼吸）+ 选项 1（语义统一）：
+  // 技能读取中与已完成均使用同一枚 skillCard（不再切换为星轨彗星 sessionActive），运行态由 .skill-read-item.running 驱动星辉柔呼吸，
+  // 完成后自然静默；复用已有图标与文本节点，避免流式状态刷新打断呼吸动画。
+  let visual = node.querySelector?.(".skill-read-icon") || null;
+  if (!visual || visual.dataset?.icon !== "skillCard") {
+    visual = icon("skillCard");
+    visual.classList.add("skill-read-icon");
+    if (visual.dataset) visual.dataset.icon = "skillCard";
+  }
+  let labelNode = node.querySelector?.(".skill-read-label") || null;
+  if (!labelNode) labelNode = element("span", "skill-read-label", label);
+  else if (labelNode.textContent !== label) labelNode.textContent = label;
+  if (node.firstChild !== visual || node.lastChild !== labelNode || node.childNodes?.length !== 2) {
+    node.replaceChildren(visual, labelNode);
+  }
   node.setAttribute("role", "status");
   node.setAttribute("aria-label", label);
   return node;

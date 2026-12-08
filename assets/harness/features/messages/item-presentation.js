@@ -178,7 +178,8 @@ export function claudeToolPresentation(item) {
     case "Edit": case "MultiEdit": return { icon: "edit", description: join("修改文件", file(input.file_path)) };
     case "Write": return { icon: "edit", description: join("写入文件", file(input.file_path)) };
     case "NotebookEdit": return { icon: "edit", description: join("修改笔记本", file(input.notebook_path)) };
-    case "Skill": return { icon: "wrench", description: join("使用技能", clip(input.skill)) };
+    // 用户确认方案 J（双层技能卡）+ 动效 J1（星辉柔呼吸）：会话内“使用技能”替换旧扳手 wrench，运行态与终态共用 skillCard。
+    case "Skill": return { icon: "skillCard", description: join("使用技能", clip(input.skill)) };
     case "ToolSearch": return { icon: "search", description: join("加载工具", clip(input.query).replace(/^select:/, "")) };
     case "TaskCreate": return { icon: "queue", description: join("创建任务", clip(input.subject)) };
     case "TaskUpdate": return { icon: "queue", description: join("更新任务", task(input.taskId)) };

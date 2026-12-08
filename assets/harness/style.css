@@ -1937,9 +1937,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .command-group.running.thinking-group>.command-group-summary>.command-group-state{display:grid;color:var(--text-secondary,var(--text));opacity:1}
 .command-group.running.thinking-group>.command-group-summary>.command-group-chevron{display:inline-grid;opacity:.35}
 .command-group.running.thinking-group>.command-group-summary:hover>.command-group-chevron{opacity:.85}
-/* 用户确认正文过程图标运行态微动效（#3 柔光思考灯泡 / #5 呼吸终端光标 / #6 扫光地球与柔焦放大镜 / #7 工具模块呼吸）：
-   静态与完成态自动隐藏内部运行态高光，仅在 .command-group.running 或 .tool-item.running 期间呈现克制微呼吸。 */
-.thinking-bulb-core,.thinking-bulb-spark,.search-lens-glint{opacity:0}
+/* 用户确认正文过程图标运行态微动效（#3 柔光思考灯泡 / #5 呼吸终端光标 / #6 扫光地球与柔焦放大镜 / #7 工具模块呼吸 / 方案 J 双层技能卡 J1 星辉柔呼吸）：
+   静态与完成态自动隐藏内部运行态高光，仅在 .command-group.running、.tool-item.running 或 .skill-read-item.running 期间呈现克制微呼吸。 */
+.thinking-bulb-core,.thinking-bulb-spark,.search-lens-glint,.skill-card-glow{opacity:0}
 .command-group.running .thinking-bulb-core{fill:var(--session-status-active);transform-box:fill-box;transform-origin:center;animation:thinking-bulb-core 1.85s ease-in-out infinite}
 .command-group.running .thinking-bulb-spark{stroke:var(--session-status-active);animation:thinking-bulb-spark 1.85s ease-in-out infinite}
 :is(.command-group.running,.tool-item.running) .terminal-cursor{stroke:var(--session-status-active);stroke-width:1.85;animation:terminal-cursor-pulse 1.05s ease-in-out infinite}
@@ -1947,6 +1947,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 :is(.command-group.running,.tool-item.running) .search-lens-glint{fill:var(--session-status-active);transform-box:fill-box;transform-origin:center;animation:search-lens-glint 1.4s ease-in-out infinite}
 :is(.command-group.running,.tool-item.running) .tool-mod-a{stroke:var(--session-status-active);animation:tool-mod-pulse-a 1.25s ease-in-out infinite}
 :is(.command-group.running,.tool-item.running) .tool-mod-b{animation:tool-mod-pulse-b 1.25s ease-in-out infinite}
+:is(.command-group.running,.tool-item.running,.skill-read-item.running) .skill-card-glow{fill:var(--session-status-active);transform-box:fill-box;transform-origin:center;animation:skill-card-glow 1.75s ease-in-out infinite}
+:is(.command-group.running,.tool-item.running,.skill-read-item.running) .skill-card-star{stroke:var(--session-status-active);transform-box:fill-box;transform-origin:center;animation:skill-card-star 1.75s ease-in-out infinite}
 @keyframes thinking-bulb-core{0%,100%{opacity:.16;transform:scale(.86)}50%{opacity:.56;transform:scale(1.06)}}
 @keyframes thinking-bulb-spark{0%,100%{opacity:.24}50%{opacity:.95}}
 @keyframes terminal-cursor-pulse{0%,100%{opacity:.16}45%,65%{opacity:1}}
@@ -1954,6 +1956,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 @keyframes search-lens-glint{0%,100%{opacity:.24;transform:scale(.82)}50%{opacity:.96;transform:scale(1.08)}}
 @keyframes tool-mod-pulse-a{0%,100%{opacity:.4}50%{opacity:1}}
 @keyframes tool-mod-pulse-b{0%,100%{opacity:1}50%{opacity:.4}}
+@keyframes skill-card-glow{0%,100%{opacity:.14;transform:scale(.82)}50%{opacity:.55;transform:scale(1.16)}}
+@keyframes skill-card-star{0%,100%{opacity:.42;transform:scale(.92)}50%{opacity:1;transform:scale(1.06)}}
+@media(prefers-reduced-motion:reduce){:is(.command-group.running,.tool-item.running,.skill-read-item.running) .skill-card-glow{animation:none;opacity:.28}:is(.command-group.running,.tool-item.running,.skill-read-item.running) .skill-card-star{animation:none;opacity:1}}
 .command-group.failed>.command-group-summary .command-group-title{color:var(--danger)}
 .command-group-chevron{width:12px;height:12px;opacity:.7;transform:rotate(-90deg);transition:transform var(--duration-control),opacity var(--duration-control)}
 .command-group[open]>.command-group-summary .command-group-chevron{transform:rotate(0deg)}
@@ -1979,9 +1984,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .skill-read-item.failed{color:var(--danger)}
 .skill-read-item.interrupted{opacity:.72}
 .skill-read-icon{display:grid;width:16px;height:16px;flex:0 0 16px;place-items:center}
-.skill-read-icon.ui-icon>svg{width:16px;height:16px}
-.skill-read-icon.is-active{color:var(--session-status-active)}
-.skill-read-icon.is-active.ui-icon>svg{width:12px;height:12px;overflow:visible}
+.skill-read-icon.ui-icon>svg{width:16px;height:16px;overflow:visible}
+/* 技能读取行运行态与终态保持 16px 双层技能卡，运行中卡片本体提亮至次主色并由中央四芒星触发 J1 星辉柔呼吸。 */
+.skill-read-item.running>.skill-read-icon{color:var(--text-secondary,var(--text))}
 .skill-read-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .activity-group{margin:8px 0 16px;color:var(--muted);font-size:1rem;min-width:0}
 .activity-group.collapsible>.activity-summary{width:100%;padding-bottom:8px;border-bottom:1px solid var(--line)}
