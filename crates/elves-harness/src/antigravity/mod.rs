@@ -830,6 +830,43 @@ impl Conversation {
         )
     }
 
+    /// 单一真源判定本会话原生转录是否仍处于 `session/fork` 派生来源（未经历单轮 `/rewind` 清空重建）。
+    pub(super) fn is_forked_native_session(&self) -> bool {
+        self.superseded_native_ids.is_empty()
+            && (self.side.is_some()
+                || self.forked_from.is_some()
+                || self.turns.iter().any(is_inherited_turn))
+    }
+
+    /// 单一真源计算普通派发时的原生转录基线来源（替代分散布尔组合）。
+    pub(super) fn transcript_origin_for_dispatch(&self) -> input_receipt::TranscriptOrigin {
+        if self.rewound_transcript_len.is_some() {
+            return input_receipt::TranscriptOrigin::RewoundInPlace;
+        }
+        let first = !self.turns.iter().any(|t| !is_inherited_turn(t));
+        if !first {
+            return input_receipt::TranscriptOrigin::Existing;
+        }
+        if self.is_forked_native_session() {
+            input_receipt::TranscriptOrigin::ForkedFromParent
+        } else {
+            input_receipt::TranscriptOrigin::FreshNew
+        }
+    }
+
+    /// 单一真源计算运行中引导时的原生转录基线来源（首轮尚未建盘时同样允许 `offset=0` 启动后台晋升）。
+    pub(super) fn transcript_origin_for_steering(&self) -> input_receipt::TranscriptOrigin {
+        let is_first_own_turn = self.turns.iter().filter(|t| !is_inherited_turn(t)).count() <= 1;
+        if !is_first_own_turn {
+            return input_receipt::TranscriptOrigin::Existing;
+        }
+        if self.is_forked_native_session() {
+            input_receipt::TranscriptOrigin::ForkedFromParent
+        } else {
+            input_receipt::TranscriptOrigin::FreshNew
+        }
+    }
+
     /// None 表示无变化，空列表表示只读外部会话尚无可定位的轮次，必须补读。
     fn observe_checkpoints(&mut self, events: &[checkpoints::Checkpoint]) -> Option<Vec<Value>> {
         let latest = events.last()?;
@@ -10716,28 +10753,27 @@ impl Antigravity {
             "_generationTiming": crate::generation_metrics::GenerationTiming::new(&turn_id),
         });
 
-        let (first, allow_rewind_step_reset, expected_input, native_at_start) = {
+        let (transcript_origin, expected_input, native_at_start) = {
             let saved = self.saved.lock().await;
             let c = saved.conversations.get(thread_id)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
             if c.active() {
                 return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束或使用队列引导"));
             }
-            let first = !c.turns.iter().any(|t| !is_inherited_turn(t));
-            let allow_rewind_step_reset = c.rewound_transcript_len.is_some();
+            let transcript_origin = c.transcript_origin_for_dispatch();
             let expected = runtime.receipt_source.as_ref().filter(|_| c.native_id == runtime.native_session_id)
                 .and_then(|_| input_receipt::matchable_input(&blocks, &c.turns))
-                // 另一条在途或结果未知的队列消息也可能迟到落盘；同文时仍由原 ACP 请求确认。
+                // 另一条在途或结果未知的队列消息也可能迟到落盘；同文时仍由原 ACP 请求确认（同时兼容原串与 `/goal` 规范化后双口径）。
                 .filter(|expected| !c.remote_queue.messages.iter().any(|m| m.id != client_msg_id
                     && matches!(m.state.as_str(), "unknown" | "sending")
-                    && m.payload["prompt"].as_str() == Some(expected.text.as_str())));
-            (first, allow_rewind_step_reset, expected, c.native_id.clone())
+                    && queue_payload_matches_expected_prompt(&m.payload, &expected.text)));
+            (transcript_origin, expected, c.native_id.clone())
         };
         let proof = {
             let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
             match (runtime.receipt_source.clone(), expected_input) {
                 (Some(source), Some(expected)) => source
-                    .baseline(first, allow_rewind_step_reset)
+                    .baseline(transcript_origin)
                     .await
                     .map(|cursor| (cursor, expected)),
                 _ => None,
@@ -11443,7 +11479,7 @@ impl Antigravity {
                 if let Some(reason) = c.side.as_ref().and_then(|s| s.readonly_reason()) {
                     return Err(error(409, reason));
                 }
-                // OPT-003 消除 steering_receipt 异步探测窗口（最长 100ms）内的 TOCTOU：
+                // OPT-003 消除 steering_receipt 异步探测窗口（最长 350ms）内的 TOCTOU：
                 // 严格按全局锁序 `saved -> requests` 在 mark_sending 之前二次复核实时表单与审批状态。
                 let (has_live_form, has_any_request) = {
                     let requests = self.requests.lock().await;
@@ -11502,15 +11538,12 @@ impl Antigravity {
                 let mut prev_pending_prompts = None;
                 let active_meta = active_turn_idx.map(|idx| {
                     let turn = &mut c.turns[idx];
-                    let index = turn["items"]
-                        .as_array()
-                        .map_or(0, |items| projection::timeline_end(items));
                     let prev = turn["_pendingPrompts"].as_u64().unwrap_or(1);
                     prev_pending_prompts = Some((idx, prev));
                     turn["_pendingPrompts"] = json!(prev + 1);
                     // ACP 引导与原请求共用输出通道且缺少逐请求身份；不能把交错输出合成可靠生成时长。
                     crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
-                    (turn["id"].as_str().unwrap().to_owned(), index)
+                    turn["id"].as_str().unwrap().to_owned()
                 });
                 if let Err(err) = self.persist_locked(&mut saved, Some(id)).await {
                     // persist_locked 失败时会保留内存 turns；此处必须回滚未实际派发的 _pendingPrompts 增量，
@@ -11525,15 +11558,15 @@ impl Antigravity {
                     return Err(err);
                 }
                 // 落盘成功后仍在 saved 写锁内拍下前序 prompt 让位基准，避免失败泄漏孤儿信号条目且不漏收通知。
-                active_meta.map(|(tid, index)| {
+                active_meta.map(|tid| {
                     let superseded = self.subscribe_turn_superseded(&tid);
-                    (tid, index, superseded)
+                    (tid, superseded)
                 })
             };
             if !msg.direct {
                 self.queue_changed(id).await;
             }
-            let mut response = if let Some((turn_id, position, (superseded_rx, superseded_before))) = active {
+            let mut response = if let Some((turn_id, (superseded_rx, superseded_before))) = active {
                 crate::send_timing::set_turn_id(&turn_id);
                 // 用户要求（2026-12-07）ACP 内采用双层状态模型 + 秒级接单（不强杀慢步骤）：
                 // 收到本条原生转录落盘证据或前序 prompt 正常让位信号即返回送达，原 RPC 继续处理执行终态。
@@ -11546,13 +11579,14 @@ impl Antigravity {
                     promotion_cursor: None,
                     promotion_matcher: input_receipt::promotion_matcher_for_blocks(&blocks, None),
                 });
+                let mut steering_msg = msg.clone();
+                steering_msg.payload = effective_queued_payload.clone();
                 let mut steered_resp = self
                     .deliver_steering(
                         id.to_owned(),
                         runtime,
-                        msg.clone(),
+                        steering_msg,
                         turn_id,
-                        position,
                         blocks,
                         prep,
                         superseded_rx,
@@ -14993,6 +15027,20 @@ pub(crate) fn validate_ephemeral_side_goal_payload(payload: &Value) -> Result<()
         return Err(ApiError::new(409, "临时侧边会话不支持目标模式"));
     }
     Ok(())
+}
+
+/// 判断排队载荷的实际投递文本是否与待核对正文 `expected` 同文（用于避免与在途/未知队列项串认）：
+/// 无论实例是否支持原生 `/goal`，原串相等直接命中；若队列项为带前导空白的 `/goal <目标>`，
+/// 同时比对去除前导空白后的规范化串，彻底消除 `native_goal_supported` 开关两侧的口径漂移。
+pub(super) fn queue_payload_matches_expected_prompt(payload: &Value, expected: &str) -> bool {
+    let Some(raw) = payload["prompt"].as_str() else {
+        return false;
+    };
+    if raw == expected {
+        return true;
+    }
+    matches!(parse_antigravity_goal_prompt(payload), Some(AgyGoalCommand::Set(_)))
+        && raw.trim_start() == expected
 }
 
 /// 手打带前导空白的 `  /goal <目标>` 在确认按原生目标派发时，仅剥离 prompt 前导空白（保留正文及后续附件路径），
@@ -26059,7 +26107,6 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
                 side_id,
                 side_native,
                 "side-turn-running",
-                0,
                 &queued_msg,
                 steering::SteeringConfirmMode::Direct {
                     require_active: false,

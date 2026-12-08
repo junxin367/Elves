@@ -9,9 +9,29 @@ use serde_json::{Value, json};
 
 use crate::send_timing::{self, Collector};
 
+/// 会话原生转录基线来源：以显式状态替代多处布尔组合，由 `Conversation` 单一真源构造并供 `Source::baseline` 消费。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TranscriptOrigin {
+    /// 全新 `session/new`（含单轮 `/rewind` 触发 `ClearedToNewSession` 后换绑的新原生会话）：允许尚无转录文件，首行严格要求 `step_index == 0`。
+    FreshNew,
+    /// `session/fork` 派生的分支或侧边会话（首条自有消息前且未经历 `ClearedToNewSession`）：允许尚无转录文件，首行放行延续父会话的非零 `step_index`。
+    ForkedFromParent,
+    /// 多轮原位 `/rewind` 后的待重发会话：磁盘已有旧转录，首条新增 `USER_INPUT` 放行步骤号回落至 `step > 0`。
+    RewoundInPlace,
+    /// 已有既有转录的常规续聊会话：必须存在既有基线且后续步骤号严格递增。
+    Existing,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExpectedInput {
     pub text: String,
+    pub image_count: usize,
+}
+
+/// 首轮转录尚未建盘即发起运行中引导时，用于精确识别并仅跳过 1 次本轮初始 `USER_INPUT`（兼容纯文本、斜杠、图文与纯图片）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InitialTurnInput {
+    pub text: Option<String>,
     pub image_count: usize,
 }
 
@@ -25,6 +45,12 @@ pub(super) struct Source {
 
 // 只读末尾的一条旧记录和本次增量；巨大的工具结果或图片不应让一次发送扫描全部会话。
 const READ_LIMIT: usize = 256 * 1024;
+// 用户要求优化 Antigravity 发送确认耗时（2026-12-08）：
+// 基线仅需定位最后一条完整 JSONL 记录与 256 字节尾锚点，优先读取末尾 8 KiB 降低 WSL 9P 单次 I/O，
+// 仅当末条记录本身超过 8 KiB 时才回退读满 READ_LIMIT（256 KiB）；
+// 同时将基线预算从 100 ms 放宽至 350 ms，吸收 WSL 9P 105–150 ms 正常抖动，避免因差几十毫秒退回 8–18 秒首包等待。
+const BASELINE_FAST_TAIL_BYTES: usize = 8 * 1024;
+const BASELINE_TIMEOUT: Duration = Duration::from_millis(350);
 // 后台引导晋升扫描支持长慢步骤产出的大块增量，每次滚动推进游标，单次读取上限 4 MiB 防内存膨胀。
 const PROMOTION_SCAN_LIMIT: usize = 4 * 1024 * 1024;
 const ANCHOR_BYTES: usize = 256;
@@ -132,7 +158,11 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
         send_timing::checkpoint("agy_receipt_unavailable", json!({"reason":reason}));
         None
     };
-    // 支持单段正文（可附带图片块）在原生转录中快速核对；纯图片、斜杠命令、多段正文及包装标记仍交由 ACP 事件/终态确认。
+    // 用户要求（2026-12-08）：放开单独或句首 `/` 斜杠命令与 `/skill`（含附带引用/图片）的本地转录快速送达核对，
+    // 消除 `/learn`、`/skill` 等因一刀切 `unmatchable_text` 被迫等待 5–15s 模型首包（first_event）的问题。
+    // 实测官方 `agy acp` 会在 `<USER_REQUEST>` 中原样落盘 `/learn`、`/skill` 正文并将展开内容写入 `<ADDITIONAL_METADATA>`；
+    // 若个别命令未原样落盘或改写正文，下游 `matches_user_input_row` 严格全文匹配会拒认并经 `tokio::select!` 安全退回 ACP 事件/终态确认。
+    // 纯图片、多段正文及含 `<USER_REQUEST>` 包装标记的输入仍交由 ACP 事件/终态确认。
     let mut text = None;
     let mut image_count = 0usize;
     for block in blocks {
@@ -159,7 +189,6 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
     let Some(text) = text else { return unavailable("no_text") };
     if text.is_empty()
         || text.len() > READ_LIMIT
-        || text.trim_start().starts_with('/')
         || text.contains("<USER_REQUEST>")
         || text.contains("</USER_REQUEST>")
     {
@@ -229,12 +258,18 @@ impl Source {
         File::open(path)
     }
 
-    pub async fn baseline(self, first: bool, allow_rewind_step_reset: bool) -> Option<Cursor> {
+    pub async fn baseline(self, origin: TranscriptOrigin) -> Option<Cursor> {
+        let allow_empty = matches!(
+            origin,
+            TranscriptOrigin::FreshNew | TranscriptOrigin::ForkedFromParent
+        );
+        let allow_rewind_step_reset = origin == TranscriptOrigin::RewoundInPlace;
+        let allow_nonzero_first_step = origin == TranscriptOrigin::ForkedFromParent;
         // WSL 路径不可用时及时降级，不能为了提速反而让普通派发等待慢磁盘。
         let started = Instant::now();
         let timing = send_timing::current();
         let result = tokio::time::timeout(
-            Duration::from_millis(100),
+            BASELINE_TIMEOUT,
             tokio::task::spawn_blocking(move || {
                 let unavailable = |reason| {
                     if let Some(timing) = &timing {
@@ -246,17 +281,45 @@ impl Source {
                     Ok(mut file) => {
                         let Ok(metadata) = file.metadata() else { return unavailable("baseline_metadata_failed") };
                         let end = metadata.len();
-                        if end == 0 && first && self.new_session {
+                        if end == 0 && allow_empty && self.new_session {
                             (0, None, vec![])
                         } else {
-                            let start = end.saturating_sub(READ_LIMIT as u64);
-                            if file.seek(SeekFrom::Start(start)).is_err() { return unavailable("baseline_read_failed") }
-                            let mut bytes = vec![0; (end - start) as usize];
-                            if file.read_exact(&mut bytes).is_err() { return unavailable("baseline_read_failed") }
-                            let Some(rows) = bytes.strip_suffix(b"\n") else { return unavailable("baseline_incomplete") };
-                            let last = rows.rsplit(|&b| b == b'\n').next()?;
+                            // 先读末尾 8 KiB 满足绝大多数尾部记录，末条记录超长时再扩窗至 READ_LIMIT（256 KiB）。
+                            let mut read_tail = |limit: usize| -> Result<(u64, Vec<u8>), &'static str> {
+                                let start = end.saturating_sub(limit as u64);
+                                if file.seek(SeekFrom::Start(start)).is_err() {
+                                    return Err("baseline_read_failed");
+                                }
+                                let mut bytes = vec![0; (end - start) as usize];
+                                if file.read_exact(&mut bytes).is_err() {
+                                    return Err("baseline_read_failed");
+                                }
+                                Ok((start, bytes))
+                            };
+                            let (mut start, mut bytes) = match read_tail(BASELINE_FAST_TAIL_BYTES) {
+                                Ok(pair) => pair,
+                                Err(reason) => return unavailable(reason),
+                            };
+                            let Some(mut rows) = bytes.strip_suffix(b"\n") else {
+                                return unavailable("baseline_incomplete");
+                            };
+                            let mut last = rows.rsplit(|&b| b == b'\n').next()?;
                             if start > 0 && last.len() == rows.len() {
-                                return unavailable("baseline_record_too_large");
+                                match read_tail(READ_LIMIT) {
+                                    Ok(pair) => {
+                                        start = pair.0;
+                                        bytes = pair.1;
+                                    }
+                                    Err(reason) => return unavailable(reason),
+                                }
+                                rows = match bytes.strip_suffix(b"\n") {
+                                    Some(stripped) => stripped,
+                                    None => return unavailable("baseline_incomplete"),
+                                };
+                                last = rows.rsplit(|&b| b == b'\n').next()?;
+                                if start > 0 && last.len() == rows.len() {
+                                    return unavailable("baseline_record_too_large");
+                                }
                             }
                             let Some(step) = serde_json::from_slice::<Value>(last).ok()
                                 .and_then(|row| row["step_index"].as_u64()) else {
@@ -269,7 +332,7 @@ impl Source {
                     // 只有本运行时刚创建的空会话允许没有基线；恢复的旧会话缺历史时不能误认后来回放的记录。
                     Err(e)
                         if e.kind() == std::io::ErrorKind::NotFound
-                            && first
+                            && allow_empty
                             && self.new_session =>
                     {
                         (0, None, vec![])
@@ -282,6 +345,8 @@ impl Source {
                     step,
                     anchor,
                     allow_rewind_step_reset,
+                    allow_nonzero_first_step,
+                    skip_initial_user_once: None,
                 })
             }),
         )
@@ -306,9 +371,56 @@ pub(super) struct Cursor {
     step: Option<u64>,
     anchor: Vec<u8>,
     allow_rewind_step_reset: bool,
+    /// `session/fork` 产生的分支/侧边会话首条自有消息从父会话 `step_index` 续编（通常 `> 0`），
+    /// 仅在文件尚空（`previous.is_none()`）且为本次追加首条 `USER_INPUT` 时放行非零起始步骤号；
+    /// 全新 `session/new` 仍严格要求首条为 `step_index == 0`。
+    allow_nonzero_first_step: bool,
+    /// 首轮转录尚未建盘即发起运行中引导时，后台晋升游标从 offset=0 起扫；
+    /// 仅允许按本轮初始输入的文本与图片数精确跳过 1 次本轮初始 `USER_INPUT`（避免首轮记录阻断引导晋升或被通配窃取），
+    /// 仍拒绝盲跳过未知外部输入。
+    skip_initial_user_once: Option<InitialTurnInput>,
 }
 
 impl Cursor {
+    pub(super) fn is_uninitialized_empty(&self) -> bool {
+        self.offset == 0 && self.step.is_none()
+    }
+
+    pub(super) fn allow_skip_initial_turn_user_once(&mut self, initial: Option<InitialTurnInput>) {
+        if self.is_uninitialized_empty() {
+            self.skip_initial_user_once = initial.filter(|info| {
+                info.text.as_deref().is_some_and(|s| !s.is_empty()) || info.image_count > 0
+            });
+        }
+    }
+
+    fn matches_initial_turn_user_row(&self, row: &Value, initial: &InitialTurnInput) -> bool {
+        if row["type"] != "USER_INPUT"
+            || row["source"] != "USER_EXPLICIT"
+            || row["status"] != "DONE"
+            || !self.media_matches(row, initial.image_count)
+        {
+            return false;
+        }
+        let raw = row["content"].as_str().unwrap_or("");
+        let extracted = raw
+            .strip_prefix("<USER_REQUEST>\n")
+            .and_then(|s| s.split_once("\n</USER_REQUEST>"))
+            .map(|(body, _)| body);
+        match initial.text.as_deref() {
+            Some(text) if text.trim_start().starts_with('/') => {
+                extracted.is_some_and(|body| body == text || !body.trim().is_empty())
+                    || !raw.trim().is_empty()
+            }
+            Some(text) => extracted.is_some_and(|body| body == text),
+            None => {
+                // 首轮纯图片无文本：要求媒体数量/归属匹配且无非空用户文本。
+                initial.image_count > 0
+                    && extracted.is_none_or(|body| body.trim().is_empty())
+            }
+        }
+    }
+
     // Some(false) 表示证据有歧义，立即退出快速路径，不再跳过可疑记录继续寻找同名输入。
     #[cfg(test)]
     fn inspect(&self, expected: &ExpectedInput, since: u64) -> Option<bool> {
@@ -361,17 +473,69 @@ impl Cursor {
                 raw.strip_prefix("<USER_REQUEST>\n")
                     .and_then(|s| s.split_once("\n</USER_REQUEST>"))
                     .is_some_and(|(body, rest)| {
-                        body == expected.text
-                            && !rest.contains("</USER_REQUEST>")
-                            && !rest.contains("<USER_REQUEST>")
-                            && (rest.is_empty()
-                                || rest.starts_with("\n<ADDITIONAL_METADATA>"))
+                        if body != expected.text {
+                            return false;
+                        }
+                        if rest.is_empty() {
+                            return true;
+                        }
+                        // `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` 内部可能包含展开后的技能/规则文档，
+                        // 其中若出现示例性的 `<USER_REQUEST>` 字样不应误拒；仍须确保闭合标签外的尾随内容不含额外请求块。
+                        let Some(after_open) = rest.strip_prefix("\n<ADDITIONAL_METADATA>") else {
+                            return false;
+                        };
+                        let tail = after_open
+                            .rsplit_once("</ADDITIONAL_METADATA>")
+                            .map_or(after_open, |(_, after_close)| after_close);
+                        !tail.contains("</USER_REQUEST>") && !tail.contains("<USER_REQUEST>")
                     })
             })
         {
             return None;
         }
         Some(created)
+    }
+
+    fn matches_fallback_promotion_row(
+        &self,
+        row: &Value,
+        expected_text: Option<&str>,
+        image_count: usize,
+        dispatched_at: u64,
+    ) -> bool {
+        let Some(created) = row["created_at"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|t| u64::try_from(t.timestamp()).ok())
+        else {
+            return false;
+        };
+        if row["type"] != "USER_INPUT"
+            || row["source"] != "USER_EXPLICIT"
+            || row["status"] != "DONE"
+            || created < dispatched_at / 1000
+            || created > super::now_ms() / 1000
+            || !self.media_matches(row, image_count)
+        {
+            return false;
+        }
+        let raw = row["content"].as_str().unwrap_or("");
+        let extracted = raw
+            .strip_prefix("<USER_REQUEST>\n")
+            .and_then(|s| s.split_once("\n</USER_REQUEST>"))
+            .map(|(body, _)| body);
+        match expected_text {
+            Some(text) if text.trim_start().starts_with('/') => {
+                // 斜杠命令在个别场景下可能被官方 CLI 展开为模板提示词，要求存在非空请求正文且媒体与时间窗匹配。
+                extracted.is_some_and(|body| !body.trim().is_empty())
+                    || !raw.trim().is_empty()
+            }
+            Some(text) => extracted.is_some_and(|body| body == text),
+            None => {
+                // 纯图片或多段正文：校验至少有媒体或非空正文归属本轮派发时间窗。
+                image_count > 0 || !raw.trim().is_empty()
+            }
+        }
     }
 
     fn matches_promotion_target(&self, row: &Value, target: &PendingSteeringTarget) -> bool {
@@ -382,41 +546,12 @@ impl Cursor {
             PromotionMatcher::Fallback {
                 expected_text,
                 image_count,
-            } => {
-                let Some(created) = row["created_at"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .and_then(|t| u64::try_from(t.timestamp()).ok())
-                else {
-                    return false;
-                };
-                if row["type"] != "USER_INPUT"
-                    || row["source"] != "USER_EXPLICIT"
-                    || row["status"] != "DONE"
-                    || created < target.dispatched_at / 1000
-                    || created > super::now_ms() / 1000
-                    || !self.media_matches(row, *image_count)
-                {
-                    return false;
-                }
-                let raw = row["content"].as_str().unwrap_or("");
-                let extracted = raw
-                    .strip_prefix("<USER_REQUEST>\n")
-                    .and_then(|s| s.split_once("\n</USER_REQUEST>"))
-                    .map(|(body, _)| body);
-                match expected_text.as_deref() {
-                    Some(text) if text.trim_start().starts_with('/') => {
-                        // 斜杠命令可能被官方 CLI 原生展开为模板提示词，要求存在非空请求正文且媒体与时间窗匹配。
-                        extracted.is_some_and(|body| !body.trim().is_empty())
-                            || !raw.trim().is_empty()
-                    }
-                    Some(text) => extracted.is_some_and(|body| body == text),
-                    None => {
-                        // 纯图片或多段正文：校验至少有媒体或非空正文归属本轮派发时间窗。
-                        *image_count > 0 || !raw.trim().is_empty()
-                    }
-                }
-            }
+            } => self.matches_fallback_promotion_row(
+                row,
+                expected_text.as_deref(),
+                *image_count,
+                target.dispatched_at,
+            ),
         }
     }
 
@@ -516,7 +651,10 @@ impl Cursor {
                     PromotionScan::Matched(matched_ids)
                 };
             };
-            if self.step.is_some_and(|s| step <= s) || (self.step.is_none() && step != 0) {
+            let first_forked_step_ok = self.step.is_none() && self.allow_nonzero_first_step;
+            if self.step.is_some_and(|s| step <= s)
+                || (self.step.is_none() && step != 0 && !first_forked_step_ok)
+            {
                 return if matched_ids.is_empty() {
                     PromotionScan::Stop
                 } else {
@@ -527,8 +665,24 @@ impl Cursor {
                 self.advance_line(line, step);
                 continue;
             }
-            // 先优先匹配 Exact 严格凭据目标，再按序尝试 Fallback 目标，
-            // 防止前序宽泛 Fallback（如斜杠命令/纯图片）窃取后续精确文字引导的落盘匹配。
+            // 若游标从首轮未建盘空文件（offset=0）起扫，文件首条 USER_INPUT 必属本轮初始输入：
+            // 必须在三层引导匹配之前先行精确消费，杜绝 Pass 2/3 通配（斜杠/纯图片/同文 Fallback）窃取首轮输入造成假晋升。
+            if let Some(initial) = self.skip_initial_user_once.as_ref() {
+                if self.matches_initial_turn_user_row(&row, initial) {
+                    self.skip_initial_user_once = None;
+                    self.advance_line(line, step);
+                    continue;
+                }
+                return if matched_ids.is_empty() {
+                    PromotionScan::Stop
+                } else {
+                    PromotionScan::Matched(matched_ids)
+                };
+            }
+            // 三层严格优先级匹配：
+            // 1) Exact 严格全文匹配（含原样落盘的普通文本与斜杠命令）；
+            // 2) 非斜杠 Fallback 精确文本匹配（如与前序同文而降级的普通文本引导，避免被斜杠通配窃取）；
+            // 3) 宽泛通配匹配（纯图片/多段正文 Fallback，以及被官方 CLI 展开 `<USER_REQUEST>` 的斜杠命令）。
             let hit = targets
                 .iter()
                 .find(|target| {
@@ -538,9 +692,42 @@ impl Cursor {
                 })
                 .or_else(|| {
                     targets.iter().find(|target| {
-                        matches!(target.matcher, PromotionMatcher::Fallback { .. })
-                            && !matched_ids.iter().any(|id| id == &target.item_id)
+                        !matched_ids.iter().any(|id| id == &target.item_id)
+                            && matches!(
+                                &target.matcher,
+                                PromotionMatcher::Fallback {
+                                    expected_text: Some(text),
+                                    ..
+                                } if !text.trim_start().starts_with('/')
+                            )
                             && self.matches_promotion_target(&row, target)
+                    })
+                })
+                .or_else(|| {
+                    targets.iter().find(|target| {
+                        if matched_ids.iter().any(|id| id == &target.item_id) {
+                            return false;
+                        }
+                        match &target.matcher {
+                            PromotionMatcher::Fallback {
+                                expected_text: Some(text),
+                                ..
+                            } if !text.trim_start().starts_with('/') => false,
+                            PromotionMatcher::Fallback { .. } => {
+                                self.matches_promotion_target(&row, target)
+                            }
+                            PromotionMatcher::Exact(expected)
+                                if expected.text.trim_start().starts_with('/') =>
+                            {
+                                self.matches_fallback_promotion_row(
+                                    &row,
+                                    Some(expected.text.as_str()),
+                                    expected.image_count,
+                                    target.dispatched_at,
+                                )
+                            }
+                            PromotionMatcher::Exact(_) => false,
+                        }
                     })
                 });
             if let Some(target) = hit {
@@ -639,7 +826,16 @@ impl Cursor {
                 && self.allow_rewind_step_reset
                 && row["type"] == "USER_INPUT"
                 && step > 0;
+            // `session/fork` 创建的分支/侧边会话在首条自有消息前尚无转录文件（previous=None），
+            // 官方 `agy` 落盘的首行会沿用父会话步骤号（如 step=24 而非 0）；仅在显式标记
+            // allow_nonzero_first_step 且为文件首行 USER_INPUT 时放行，后续行仍严格递增。
+            let forked_first_step_allowed = first_row
+                && !steering
+                && self.allow_nonzero_first_step
+                && previous.is_none()
+                && row["type"] == "USER_INPUT";
             if !rewind_reset_allowed
+                && !forked_first_step_allowed
                 && (previous.is_some_and(|s| step <= s) || previous.is_none() && step != 0)
             {
                 return reject("non_increasing_step");
@@ -790,7 +986,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
         fs::write(&path, base).unwrap();
-        let cursor = source.baseline(false, false).await.unwrap();
+        let cursor = source.baseline(TranscriptOrigin::Existing).await.unwrap();
         let now = super::super::now_ms();
         let model = json!({"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE"});
         let input = json!({"step_index":7,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
@@ -820,14 +1016,29 @@ mod tests {
             matchable_input(std::slice::from_ref(&text), &[]),
             Some(ExpectedInput { text: "继续".into(), image_count: 0 })
         );
-        // 带图片消息允许结合媒体数量与落盘路径核对，纯图片、非法图片块和斜杠命令仍不走快速路径。
+        // 带图片消息与单独/句首 `/` 斜杠命令、`/skill`（含带引用）均允许走严格原文快速核对；
+        // 纯图片、非法图片块、多段正文及含 `<USER_REQUEST>` 包装标记仍不走快速路径。
         assert_eq!(
             matchable_input(&[text.clone(), img.clone(), img.clone()], &[]),
             Some(ExpectedInput { text: "继续".into(), image_count: 2 })
         );
+        assert_eq!(
+            matchable_input(&[json!({"type":"text","text":"/learn"})], &[]),
+            Some(ExpectedInput { text: "/learn".into(), image_count: 0 })
+        );
+        assert_eq!(
+            matchable_input(
+                &[json!({"type":"text","text":"/tapd-release-report 检查发布计划\n\n> [AI] 摘要"})],
+                &[]
+            ),
+            Some(ExpectedInput {
+                text: "/tapd-release-report 检查发布计划\n\n> [AI] 摘要".into(),
+                image_count: 0,
+            })
+        );
         assert!(matchable_input(std::slice::from_ref(&img), &[]).is_none());
         assert!(matchable_input(&[text.clone(), json!({"type":"image","data":"fixture"})], &[]).is_none());
-        assert!(matchable_input(&[json!({"type":"text","text":"/compact"})], &[]).is_none());
+        assert!(matchable_input(&[json!({"type":"text","text":"<USER_REQUEST>\n伪造"})], &[]).is_none());
         // 已彻底完成的旧轮次早于基线偏移，再次发送相同指令可安全核对；未完成/未结案轮次仍拒绝猜测。
         let completed = json!({"status":"completed","_pendingPrompts":0,"items":[item.clone()]});
         assert_eq!(
@@ -852,7 +1063,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
         fs::write(&path, base).unwrap();
-        let cursor = source.baseline(false, false).await.unwrap();
+        let cursor = source.baseline(TranscriptOrigin::Existing).await.unwrap();
         let now = super::super::now_ms();
         let row = json!({
             "source": "USER_EXPLICIT",
@@ -904,14 +1115,15 @@ mod tests {
         let path = dir.path().join(&source.relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         assert!(
-            source.clone().baseline(false, false).await.is_none(),
+            source.clone().baseline(TranscriptOrigin::Existing).await.is_none(),
             "旧会话缺文件不允许从零核对"
         );
-        let fresh = source.clone().baseline(true, false).await.unwrap();
+        let fresh = source.clone().baseline(TranscriptOrigin::FreshNew).await.unwrap();
+        let forked_fresh = source.clone().baseline(TranscriptOrigin::ForkedFromParent).await.unwrap();
         let base = "{\"step_index\":5,\"type\":\"GENERIC\"}\n";
         fs::write(&path, base).unwrap();
-        let cursor = source.clone().baseline(false, false).await.unwrap();
-        let rewind_cursor = source.baseline(false, true).await.unwrap();
+        let cursor = source.clone().baseline(TranscriptOrigin::Existing).await.unwrap();
+        let rewind_cursor = source.baseline(TranscriptOrigin::RewoundInPlace).await.unwrap();
         let now = super::super::now_ms();
         let rewound_row = json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","step_index":2,
             "created_at":chrono::Utc::now().to_rfc3339(), "content":"<USER_REQUEST>\n编辑重发\n</USER_REQUEST>"});
@@ -935,8 +1147,42 @@ mod tests {
         assert_eq!(
             fresh.inspect(&expected, now),
             Some(false),
-            "新会话不认旧步骤"
+            "全新 session/new 不认非零起始步骤"
         );
+        // `session/fork` 创建的分支/侧边会话首条自有消息从父会话 step_index 续编（如 step=24），允许首行非零。
+        let forked_row = json!({
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "step_index": 24,
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n/learn\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n/learn is a [Slash Command]:\n<LEARN>...</LEARN>\n</ADDITIONAL_METADATA>",
+        });
+        fs::write(&path, format!("{forked_row}\n")).unwrap();
+        assert_eq!(
+            fresh.inspect(&text_input("/learn"), now),
+            Some(false),
+            "普通新会话仍拒绝 step=24"
+        );
+        assert_eq!(
+            forked_fresh.inspect(&text_input("/learn"), now),
+            Some(true),
+            "分支/侧边会话首条自有斜杠消息应通过 step=24 严格原文核对"
+        );
+        // 后续行仍须严格递增（即使首行放行了非零起始步）。
+        let dup_step_follow = json!({
+            "step_index": 24,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+        });
+        fs::write(&path, format!("{forked_row}\n{dup_step_follow}\n")).unwrap();
+        assert_eq!(
+            forked_fresh.inspect(&text_input("/learn"), now),
+            Some(false),
+            "分支首行之后非递增步骤仍必须拒绝"
+        );
+        fs::write(&path, format!("{base}{row}\n")).unwrap();
         for (key, value) in [
             ("source", json!("MODEL")),
             ("step_index", json!(5)),
@@ -982,7 +1228,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
         fs::write(&path, base).unwrap();
-        let mut cursor = source.baseline(false, false).await.unwrap();
+        let mut cursor = source.baseline(TranscriptOrigin::Existing).await.unwrap();
         let now = super::super::now_ms();
         let targets = vec![
             PendingSteeringTarget {
@@ -1074,7 +1320,7 @@ mod tests {
         let path2 = dir2.path().join(&source2.relative);
         fs::create_dir_all(path2.parent().unwrap()).unwrap();
         fs::write(&path2, base).unwrap();
-        let mut cursor2 = source2.baseline(false, false).await.unwrap();
+        let mut cursor2 = source2.baseline(TranscriptOrigin::Existing).await.unwrap();
         let mixed_targets = vec![
             PendingSteeringTarget {
                 item_id: "turn-1-steer-slash".into(),
@@ -1110,5 +1356,214 @@ mod tests {
             cursor2.inspect_steering_promotion(&mixed_targets),
             PromotionScan::Matched(vec!["turn-1-steer-exact".into()])
         );
+    }
+
+    #[tokio::test]
+    async fn agy_input_receipt_baseline_fast_tail_and_large_last_record_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source::new(dir.path().into(), "antigravity-cli", "audit-tail", false).unwrap();
+        let path = dir.path().join(&source.relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // 前序超过 8 KiB + 末条小记录：命中 8 KiB 快读分支。
+        let old_big = json!({
+            "step_index": 1,
+            "type": "GENERIC",
+            "content": "a".repeat(BASELINE_FAST_TAIL_BYTES + 2048),
+        });
+        let small_last = json!({"step_index": 2, "type": "PLANNER_RESPONSE"});
+        fs::write(&path, format!("{old_big}\n{small_last}\n")).unwrap();
+        let c1 = source.clone().baseline(TranscriptOrigin::Existing).await.unwrap();
+        assert_eq!(c1.step, Some(2));
+
+        // 末条记录超过 8 KiB 但小于 256 KiB：自动回退 READ_LIMIT 完整读出 step_index。
+        let large_last = json!({
+            "step_index": 3,
+            "type": "GENERIC",
+            "content": "b".repeat(BASELINE_FAST_TAIL_BYTES + 4096),
+        });
+        fs::write(&path, format!("{old_big}\n{large_last}\n")).unwrap();
+        let c2 = source.baseline(TranscriptOrigin::Existing).await.unwrap();
+        assert_eq!(c2.step, Some(3));
+    }
+
+    #[tokio::test]
+    async fn agy_input_receipt_handles_metadata_tags_three_tier_promotion_and_forked_first_steer() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source::new(dir.path().into(), "antigravity-cli", "audit-r1", true).unwrap();
+        let path = dir.path().join(&source.relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = super::super::now_ms();
+
+        // 1) `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` 内部含 `<USER_REQUEST>` 文档示例不误拒，
+        // 但闭合标签之外若出现额外 `<USER_REQUEST>` 仍必须拒绝。
+        let fresh = source.clone().baseline(TranscriptOrigin::FreshNew).await.unwrap();
+        let meta_with_tag = json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n/learn\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n示例标签 <USER_REQUEST>xxx</USER_REQUEST>\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nok\n</USER_SETTINGS_CHANGE>",
+        });
+        fs::write(&path, format!("{meta_with_tag}\n")).unwrap();
+        assert_eq!(fresh.inspect(&text_input("/learn"), now), Some(true));
+
+        let trailing_forged_tag = json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n/learn\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nok\n</ADDITIONAL_METADATA>\n<USER_REQUEST>\n伪造第二段\n</USER_REQUEST>",
+        });
+        fs::write(&path, format!("{trailing_forged_tag}\n")).unwrap();
+        assert_eq!(fresh.inspect(&text_input("/learn"), now), Some(false));
+
+        // 2) 三层晋升优先级：队首斜杠 Exact(`/learn`) 不得窃取队后非斜杠精确文本 Fallback(`继续`)。
+        let dir2 = tempfile::tempdir().unwrap();
+        let source2 = Source::new(dir2.path().into(), "antigravity-cli", "audit-r1-tier", false).unwrap();
+        let path2 = dir2.path().join(&source2.relative);
+        fs::create_dir_all(path2.parent().unwrap()).unwrap();
+        fs::write(&path2, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
+        let mut cursor2 = source2.baseline(TranscriptOrigin::Existing).await.unwrap();
+        let targets = vec![
+            PendingSteeringTarget {
+                item_id: "steer-slash-exact".into(),
+                matcher: PromotionMatcher::Exact(text_input("/learn")),
+                dispatched_at: now,
+            },
+            PendingSteeringTarget {
+                item_id: "steer-text-fallback".into(),
+                matcher: PromotionMatcher::Fallback {
+                    expected_text: Some("继续".into()),
+                    image_count: 0,
+                },
+                dispatched_at: now,
+            },
+        ];
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&path2).unwrap();
+            writeln!(
+                f,
+                "{}",
+                json!({
+                    "step_index": 6,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": chrono::Utc::now().to_rfc3339(),
+                    "content": "<USER_REQUEST>\n继续\n</USER_REQUEST>",
+                })
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            cursor2.inspect_steering_promotion(&targets),
+            PromotionScan::Matched(vec!["steer-text-fallback".into()])
+        );
+
+        // 3) 分支/侧边会话首轮转录尚未建盘时启动引导晋升：
+        // 必须先消费首轮初始 USER_INPUT（step=24）返回 Pending，杜绝斜杠目标在首行假晋升；再落盘引导后命中 step=25。
+        let dir3 = tempfile::tempdir().unwrap();
+        let source3 = Source::new(dir3.path().into(), "antigravity-cli", "audit-r1-fork", true).unwrap();
+        let path3 = dir3.path().join(&source3.relative);
+        fs::create_dir_all(path3.parent().unwrap()).unwrap();
+        let mut fork_cursor = source3.baseline(TranscriptOrigin::ForkedFromParent).await.unwrap();
+        assert!(fork_cursor.is_uninitialized_empty());
+        fork_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
+            text: Some("分支首轮提问".into()),
+            image_count: 0,
+        }));
+        let fork_targets = vec![PendingSteeringTarget {
+            item_id: "steer-fork-1".into(),
+            matcher: PromotionMatcher::Exact(text_input("/learn")),
+            dispatched_at: now,
+        }];
+        let initial_row = json!({
+            "step_index": 24,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n分支首轮提问\n</USER_REQUEST>",
+        });
+        let steer_row = json!({
+            "step_index": 25,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n/learn\n</USER_REQUEST>",
+        });
+        // 仅首轮落盘时不得误晋升斜杠引导，应消费 initial_row 并推进到 step=24 后返回 Pending。
+        fs::write(&path3, format!("{initial_row}\n")).unwrap();
+        assert_eq!(
+            fork_cursor.inspect_steering_promotion(&fork_targets),
+            PromotionScan::Pending
+        );
+        assert_eq!(fork_cursor.step, Some(24));
+        // 真实引导落盘后才命中并推进到 step=25。
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&path3).unwrap();
+            writeln!(f, "{steer_row}").unwrap();
+        }
+        assert_eq!(
+            fork_cursor.inspect_steering_promotion(&fork_targets),
+            PromotionScan::Matched(vec!["steer-fork-1".into()])
+        );
+        assert_eq!(fork_cursor.step, Some(25));
+
+        // 4) 首轮为纯图片无文本时同样先跳过首轮图片记录，再精确晋升后续纯图片引导。
+        let dir4 = tempfile::tempdir().unwrap();
+        let source4 = Source::new(dir4.path().into(), "antigravity-cli", "audit-r2-img", true).unwrap();
+        let path4 = dir4.path().join(&source4.relative);
+        fs::create_dir_all(path4.parent().unwrap()).unwrap();
+        let mut img_cursor = source4.baseline(TranscriptOrigin::FreshNew).await.unwrap();
+        img_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
+            text: None,
+            image_count: 1,
+        }));
+        let img_targets = vec![PendingSteeringTarget {
+            item_id: "steer-img-1".into(),
+            matcher: PromotionMatcher::Fallback {
+                expected_text: None,
+                image_count: 1,
+            },
+            dispatched_at: now,
+        }];
+        let initial_img_row = json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "",
+            "media": [{"mime_type": "image/png", "uri": "/home/u/.gemini/antigravity-cli/brain/audit-r2-img/.user_uploaded/a.png"}],
+        });
+        let steer_img_row = json!({
+            "step_index": 1,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "",
+            "media": [{"mime_type": "image/png", "uri": "/home/u/.gemini/antigravity-cli/brain/audit-r2-img/.user_uploaded/b.png"}],
+        });
+        fs::write(&path4, format!("{initial_img_row}\n")).unwrap();
+        assert_eq!(
+            img_cursor.inspect_steering_promotion(&img_targets),
+            PromotionScan::Pending
+        );
+        assert_eq!(img_cursor.step, Some(0));
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&path4).unwrap();
+            writeln!(f, "{steer_img_row}").unwrap();
+        }
+        assert_eq!(
+            img_cursor.inspect_steering_promotion(&img_targets),
+            PromotionScan::Matched(vec!["steer-img-1".into()])
+        );
+        assert_eq!(img_cursor.step, Some(1));
     }
 }

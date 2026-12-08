@@ -55,6 +55,12 @@ pub(super) enum SteeringConfirmMode {
     /// 前序 `session/prompt` 已因 `FinishSteer` 正常让位返回：进入底部待生效引导层（`pendingSteering: true`），
     /// 立即移除队列并在正文底部承接，后台持续观察转录并在慢步骤落盘后原地晋升。
     PendingSuperseded,
+    /// 本条引导自身的 `session/prompt` 在早期确认前即返回 `Ok(value)`：
+    /// 持 `saved` 写锁原子核对本轮是否仍有其他在途 prompt（`_pendingPrompts > 1`，说明本条被紧随引导 `FinishSteer` 顶替返回而非轮次完结）；
+    /// 若仍活跃且未被取消/报错，原子落为 `pendingSteering: true` 并交由后台晋升器继续跟踪，避免插错位置或阻断后续引导晋升。
+    PromptComplete {
+        allow_pending_if_superseded: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,21 +225,57 @@ impl Antigravity {
                 !c.remote_queue.messages.iter().any(|m| {
                     m.id != message_id
                         && matches!(m.state.as_str(), "sending" | "unknown")
-                        && m.payload["prompt"].as_str() == Some(expected.text.as_str())
+                        && super::queue_payload_matches_expected_prompt(&m.payload, &expected.text)
                 })
             });
         let promotion_matcher =
             input_receipt::promotion_matcher_for_blocks(blocks, exact_expected.as_ref());
-        let cursor = match runtime
+        // 由 Conversation::transcript_origin_for_steering 单一真源决定转录基线来源：
+        // 首轮尚未建盘时允许拿 offset=0 游标供后台晋升，但空游标绝不参与直认 `verify_proof`。
+        let origin = c.transcript_origin_for_steering();
+        let mut cursor = match runtime
             .receipt_source
             .clone()
             .filter(|_| c.native_id == runtime.native_session_id)
         {
-            Some(source) => source.baseline(false, false).await,
+            Some(source) => source.baseline(origin).await,
             None => None,
         };
+        if let Some(cur) = cursor.as_mut()
+            && cur.is_uninitialized_empty()
+        {
+            let initial_input = c
+                .active_turn_id
+                .as_deref()
+                .and_then(|tid| c.turns.iter().find(|t| t["id"].as_str() == Some(tid)))
+                .and_then(|turn| {
+                    turn["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .chain(turn.get("_pendingUserItem"))
+                        .find(|item| item["type"] == "userMessage")
+                })
+                .and_then(|item| item["content"].as_array())
+                .map(|parts| {
+                    let text = parts
+                        .iter()
+                        .find(|p| p["type"] == "text")
+                        .and_then(|p| p["text"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let image_count = parts
+                        .iter()
+                        .filter(|p| matches!(p["type"].as_str(), Some("image" | "localImage")))
+                        .count();
+                    input_receipt::InitialTurnInput { text, image_count }
+                });
+            cur.allow_skip_initial_turn_user_once(initial_input);
+        }
         let verify_proof = match (&cursor, exact_expected) {
-            (Some(c), Some(expected)) => Some((c.clone(), expected)),
+            (Some(c), Some(expected)) if !c.is_uninitialized_empty() => {
+                Some((c.clone(), expected))
+            }
             _ => None,
         };
         SteeringReceiptPrep {
@@ -654,13 +696,36 @@ impl Antigravity {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn remove_promoted_targets_from_promoter(&self, turn_id: &str, promoted_ids: &[String]) {
+        if promoted_ids.is_empty() {
+            return;
+        }
+        let mut map = self
+            .turn_steering_promoters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let should_remove = if let Some(promoter) = map.get(turn_id) {
+            let mut targets = promoter.targets.lock().unwrap_or_else(|e| e.into_inner());
+            targets.retain(|t| !promoted_ids.iter().any(|id| id == &t.item_id));
+            let empty = targets.is_empty();
+            if empty {
+                promoter.wake.notify_waiters();
+            }
+            empty
+        } else {
+            false
+        };
+        if should_remove {
+            map.remove(turn_id);
+        }
+    }
+
     pub(super) async fn deliver_steering(
         self: &Arc<Self>,
         id: String,
         runtime: Arc<ActiveRuntime>,
         message: queue::QueuedMessage,
         turn_id: String,
-        position: usize,
         blocks: Vec<Value>,
         receipt_prep: SteeringReceiptPrep,
         mut superseded_rx: tokio::sync::watch::Receiver<u64>,
@@ -690,6 +755,8 @@ impl Antigravity {
                 promotion_cursor,
                 promotion_matcher,
             } = receipt_prep;
+            let mut promotion_cursor = promotion_cursor;
+            let mut promotion_matcher = Some(promotion_matcher);
             let early_ack = async {
                 if write_observed.await.is_err() {
                     crate::send_timing::checkpoint(
@@ -759,7 +826,6 @@ impl Antigravity {
                                     &id,
                                     &runtime.native_session_id,
                                     &turn_id,
-                                    position,
                                     &message,
                                     SteeringConfirmMode::Direct {
                                         require_active: true,
@@ -779,7 +845,6 @@ impl Antigravity {
                                     &id,
                                     &runtime.native_session_id,
                                     &turn_id,
-                                    position,
                                     &message,
                                     SteeringConfirmMode::PendingSuperseded,
                                 )
@@ -787,17 +852,19 @@ impl Antigravity {
                             match &result {
                                 Ok(_) => {
                                     let item_id = format!("{turn_id}-steer-{}", message.id);
-                                    service.register_steering_promotion(
-                                        &id,
-                                        &turn_id,
-                                        &runtime,
-                                        promotion_cursor,
-                                        input_receipt::PendingSteeringTarget {
-                                            item_id,
-                                            matcher: promotion_matcher,
-                                            dispatched_at,
-                                        },
-                                    );
+                                    if let Some(matcher) = promotion_matcher.take() {
+                                        service.register_steering_promotion(
+                                            &id,
+                                            &turn_id,
+                                            &runtime,
+                                            promotion_cursor.take(),
+                                            input_receipt::PendingSteeringTarget {
+                                                item_id,
+                                                matcher,
+                                                dispatched_at,
+                                            },
+                                        );
+                                    }
                                 }
                                 Err(failure) => {
                                     service.steering_delivery_failed(&id, &message.id, failure).await;
@@ -816,22 +883,39 @@ impl Antigravity {
                 .is_some_and(super::acp::is_session_not_found);
             let finish = if !accepted {
                 let (result, finish) = match reply {
-                    Ok(value) => (
-                        service
+                    Ok(value) => {
+                        let allow_pending_if_superseded = !value["stopReason"]
+                            .as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("cancelled"));
+                        let res = service
                             .confirm_steering_message(
                                 &id,
                                 &runtime.native_session_id,
                                 &turn_id,
-                                position,
                                 &message,
-                                SteeringConfirmMode::Direct {
-                                    require_active: false,
-                                    confirm_by: "prompt_complete",
+                                SteeringConfirmMode::PromptComplete {
+                                    allow_pending_if_superseded,
                                 },
                             )
-                            .await,
-                        Ok(value),
-                    ),
+                            .await;
+                        if res.as_ref().is_ok_and(|body| body["pendingSteering"] == true)
+                            && let Some(matcher) = promotion_matcher.take()
+                        {
+                            let item_id = format!("{turn_id}-steer-{}", message.id);
+                            service.register_steering_promotion(
+                                &id,
+                                &turn_id,
+                                &runtime,
+                                promotion_cursor.take(),
+                                input_receipt::PendingSteeringTarget {
+                                    item_id,
+                                    matcher,
+                                    dispatched_at,
+                                },
+                            );
+                        }
+                        (res, Ok(value))
+                    }
                     Err(failure) => (Err(failure), Ok(json!({}))),
                 };
                 if let Err(failure) = &result {
@@ -879,22 +963,14 @@ impl Antigravity {
         id: &str,
         native_id: &str,
         turn_id: &str,
-        position: usize,
         message: &queue::QueuedMessage,
         mode: SteeringConfirmMode,
     ) -> anyhow::Result<Value> {
-        let (require_active, pending_steering, confirm_by) = match mode {
-            SteeringConfirmMode::Direct {
-                require_active,
-                confirm_by,
-            } => (require_active, false, confirm_by),
-            SteeringConfirmMode::PendingSuperseded => (true, true, "prompt_superseded"),
+        let require_active = match mode {
+            SteeringConfirmMode::Direct { require_active, .. } => require_active,
+            SteeringConfirmMode::PendingSuperseded => true,
+            SteeringConfirmMode::PromptComplete { .. } => false,
         };
-        crate::send_timing::set_confirm_by(confirm_by);
-        crate::send_timing::checkpoint(
-            "agy_confirmation_evidence",
-            json!({"confirmBy":confirm_by,"pendingSteering":pending_steering}),
-        );
         let failure = |text: &str| {
             let mut error = ApiError::new(503, text);
             error.outcome_unknown = true;
@@ -916,12 +992,7 @@ impl Antigravity {
             "content":content,"sentAtMs":message.created_at,
             // 引导消息不属于单条原始用户末轮，保持不可编辑（仅空闲末轮原始用户消息允许经 `/rewind` 编辑）。
             "messageMetadata":{"turnId":turn_id,"messageId":item_id,"editable":false}});
-        if pending_steering {
-            // 用户要求（2026-12-07）：双层状态模型下，已由 agy 接单但当前慢步骤尚未结束的引导消息
-            // 以 pendingSteering: true 置于正文底部待生效层，不打断慢步骤，待原生转录落盘后原地晋升。
-            item["pendingSteering"] = json!(true);
-        }
-        let inserted = {
+        let (inserted, pending_steering, confirm_by, extra_emitted, promoted_ids, native_snapshot) = {
             let mut saved = {
                 let _stage = crate::send_timing::stage("agyConfirmationLockWaitMs");
                 self.saved.lock().await
@@ -934,26 +1005,81 @@ impl Antigravity {
             if require_active && c.active_turn_id.as_deref() != Some(turn_id) {
                 return Err(failure("引导所属轮次已变化，送达结果待核对"));
             }
+            let turn_is_active = c.active_turn_id.as_deref() == Some(turn_id);
             let turn = c
                 .turns
                 .iter_mut()
                 .find(|turn| turn["id"] == turn_id)
                 .ok_or_else(|| failure("引导所属轮次已不存在，送达结果待核对"))?;
+            let pending_steering = match mode {
+                SteeringConfirmMode::Direct { .. } => false,
+                SteeringConfirmMode::PendingSuperseded => true,
+                SteeringConfirmMode::PromptComplete {
+                    allow_pending_if_superseded,
+                } => {
+                    allow_pending_if_superseded
+                        && turn_is_active
+                        && turn["_stopRequested"] != true
+                        && !turn["_promptError"].is_object()
+                        && turn["_pendingPrompts"].as_u64().unwrap_or(0) > 1
+                }
+            };
+            let confirm_by = match mode {
+                SteeringConfirmMode::Direct { confirm_by, .. } => confirm_by,
+                SteeringConfirmMode::PendingSuperseded => "prompt_superseded",
+                SteeringConfirmMode::PromptComplete { .. } => {
+                    if pending_steering {
+                        "prompt_superseded"
+                    } else {
+                        "prompt_complete"
+                    }
+                }
+            };
+            crate::send_timing::set_confirm_by(confirm_by);
+            crate::send_timing::checkpoint(
+                "agy_confirmation_evidence",
+                json!({"confirmBy":confirm_by,"pendingSteering":pending_steering}),
+            );
+            if pending_steering {
+                // 用户要求（2026-12-07）：双层状态模型下，已由 agy 接单但当前慢步骤尚未结束的引导消息
+                // 以 pendingSteering: true 置于正文底部待生效层，不打断慢步骤，待原生转录落盘后原地晋升。
+                item["pendingSteering"] = json!(true);
+            }
             let items = turn["items"]
                 .as_array_mut()
                 .ok_or_else(|| failure("引导正文状态无效，送达结果待核对"))?;
             let inserted = !items
                 .iter()
                 .any(|item| item["id"] == item_id && item["clientId"] == message.id);
+            let mut extra_emitted: Vec<Value> = Vec::new();
+            let mut promoted_ids: Vec<String> = Vec::new();
             if inserted {
                 if pending_steering {
                     items.push(item.clone());
                 } else {
-                    let insert_at = position.min(projection::timeline_end(items));
-                    items.insert(insert_at, item.clone());
+                    // 彻底废除派发时刻静态 `position` 下标：统一在确认时刻按实时时间线尾部落位。
+                    // 先收尾前序进行中正文/思考项，并按 FIFO 顺序将更早尚未晋升的 `pendingSteering` 条目一并转正，
+                    // 既保住 `pendingSteering` 仅存于尾部的双层时间线不变量，也杜绝后续引导倒序插在前序引导之前。
+                    let timeline_end = projection::timeline_end(items);
+                    extra_emitted.extend(projection::close_in_progress_text_items(
+                        &mut items[..timeline_end],
+                    ));
+                    for existing in &mut items[timeline_end..] {
+                        if existing["pendingSteering"] == true {
+                            if let Some(obj) = existing.as_object_mut() {
+                                obj.remove("pendingSteering");
+                            }
+                            if let Some(eid) = existing["id"].as_str() {
+                                promoted_ids.push(eid.to_owned());
+                            }
+                            extra_emitted.push(existing.clone());
+                        }
+                    }
+                    items.push(item.clone());
                 }
             }
             c.remote_queue.confirm_sent(&message.id);
+            let native_snapshot = c.native_id.clone();
             {
                 let _stage = crate::send_timing::stage("agyConfirmationPersistMs");
                 let persisted = self.persist_locked(&mut saved, Some(id)).await;
@@ -961,8 +1087,22 @@ impl Antigravity {
                 persisted.map_err(|err| failure(&format!("引导已接收，但回执保存失败：{err}")))?;
             }
             saved.publish_now();
-            inserted
+            (
+                inserted,
+                pending_steering,
+                confirm_by,
+                extra_emitted,
+                promoted_ids,
+                native_snapshot,
+            )
         };
+        if !promoted_ids.is_empty() {
+            self.remove_promoted_targets_from_promoter(turn_id, &promoted_ids);
+        }
+        for updated_item in extra_emitted {
+            let clean = decorate_emitted_item(id, &native_snapshot, updated_item);
+            self.publish(json!({"method":"item/updated","params":{"threadId":id,"turnId":turn_id,"item":clean}}));
+        }
         if inserted {
             self.publish(json!({"method":"item/updated","params":{"threadId":id,"turnId":turn_id,"item":item}}));
             if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
@@ -2093,6 +2233,118 @@ mod tests {
             "落盘失败不得向 turn_superseded_prompts 泄漏孤儿条目"
         );
         drop(blocked);
+        runtime.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn steering_confirm_preserves_fifo_order_over_earlier_pending_and_dedup_dual_goal_forms() {
+        let (_logs, _log_guard) = diagnostic_scope();
+        let (_dir, service, _auth, runtime, _) = fixture(false).await;
+        // 1) 队列同文去重兼容原串与去除前导空格的 `/goal` 双口径。
+        let spaced_goal = json!({ "prompt": "  /goal 修复构建" });
+        assert!(super::queue_payload_matches_expected_prompt(
+            &spaced_goal,
+            "  /goal 修复构建"
+        ));
+        assert!(super::queue_payload_matches_expected_prompt(
+            &spaced_goal,
+            "/goal 修复构建"
+        ));
+        assert!(!super::queue_payload_matches_expected_prompt(
+            &json!({ "prompt": "  普通文本" }),
+            "普通文本"
+        ));
+
+        // 2) `TranscriptOrigin` 单一真源校验：fork 会话在 `ClearedToNewSession`（superseded 非空）后回到 FreshNew。
+        {
+            let mut conv = service.conversation("antigravity-audit").await.unwrap();
+            conv.turns.clear();
+            conv.rewound_transcript_len = None;
+            conv.forked_from = Some(json!({ "threadId": "parent-1" }));
+            conv.superseded_native_ids.clear();
+            assert_eq!(
+                conv.transcript_origin_for_dispatch(),
+                input_receipt::TranscriptOrigin::ForkedFromParent
+            );
+            assert_eq!(
+                conv.transcript_origin_for_steering(),
+                input_receipt::TranscriptOrigin::ForkedFromParent
+            );
+            conv.superseded_native_ids.push("old-native".into());
+            assert_eq!(
+                conv.transcript_origin_for_dispatch(),
+                input_receipt::TranscriptOrigin::FreshNew
+            );
+            assert_eq!(
+                conv.transcript_origin_for_steering(),
+                input_receipt::TranscriptOrigin::FreshNew
+            );
+            conv.rewound_transcript_len = Some(128);
+            assert_eq!(
+                conv.transcript_origin_for_dispatch(),
+                input_receipt::TranscriptOrigin::RewoundInPlace
+            );
+        }
+
+        // 3) 前序引导处于 `pendingSteering: true` 时，后续引导走 Direct / 终态 PromptComplete 不得倒序插到前序之前，
+        // 应先收尾前序进行中文本并按 FIFO 转正前序 pendingSteering，再把本条追加到末尾。
+        {
+            let mut saved = service.saved.lock().await;
+            let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
+            conv.turns[0]["items"] = json!([
+                { "id": "msg-1", "type": "agentMessage", "status": "inProgress", "text": "旧步骤输出" },
+                {
+                    "id": "turn-1-steer-q1",
+                    "clientId": "q1",
+                    "type": "userMessage",
+                    "pendingSteering": true,
+                    "content": [{ "type": "text", "text": "引导 1" }]
+                }
+            ]);
+            conv.turns[0]["_pendingPrompts"] = json!(1);
+            conv.remote_queue.enqueue(
+                json!({ "clientUserMessageId": "q2", "prompt": "引导 2" }),
+                now_ms(),
+            );
+        }
+        let q2_msg = service
+            .conversation("antigravity-audit")
+            .await
+            .unwrap()
+            .remote_queue
+            .messages
+            .iter()
+            .find(|m| m.id == "q2")
+            .unwrap()
+            .clone();
+        let res = service
+            .confirm_steering_message(
+                "antigravity-audit",
+                "audit",
+                "turn-1",
+                &q2_msg,
+                SteeringConfirmMode::Direct {
+                    require_active: true,
+                    confirm_by: "transcript_receipt",
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["deliveryState"], "accepted");
+        assert!(res.get("pendingSteering").is_none());
+        let after = service.conversation("antigravity-audit").await.unwrap();
+        let items = after.turns[0]["items"].as_array().unwrap();
+        let ids: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["msg-1", "turn-1-steer-q1", "turn-1-steer-q2"],
+            "后续引导确认绝不能倒插在前序 pendingSteering 之前"
+        );
+        assert_eq!(items[0]["status"], "completed", "前序进行中正文应先收尾");
+        assert!(
+            items[1].get("pendingSteering").is_none(),
+            "前序 pendingSteering 应一并转正以守住尾部不变量"
+        );
         runtime.client.close().await;
     }
 }
