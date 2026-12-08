@@ -9,14 +9,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-/** 当前授权、会话与 HTML 所在目录专属的虚拟 HTTPS 来源。 */
+/** 当前授权、服务与会话工作区范围专属的虚拟 HTTPS 来源。 */
 final class WorkspacePreview {
     private static final Set<String> ASSETS = Set.of(
         "html", "htm", "xhtml", "css", "js", "mjs", "cjs", "json", "jsonl", "map",
         "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "bmp",
         "woff", "woff2", "ttf", "otf", "eot", "wasm");
-    // 用户要求同目录资源、HTTPS 外链及页面存储可用。allow-same-origin 只用于这个
-    // 独立预览来源，绝不追加到 Harness 服务来源；动态读取仅限当前预览目录。
+    // 用户要求工作区内同目录及跨目录相对资源（如 temp/*.html 引用 ../assets/...）、HTTPS 外链及页面存储可用。
+    // allow-same-origin 只用于这个独立预览来源，绝不追加到 Harness 服务来源；所有静态资源读取仍由服务端核对当前会话工作区边界。
     static final String CONTENT_POLICY = "sandbox allow-scripts allow-same-origin; "
         + "default-src 'self' data: blob:; "
         + "style-src 'self' 'unsafe-inline' https: data:; "
@@ -31,21 +31,21 @@ final class WorkspacePreview {
     private final String host;
     private final String threadId;
     private final String leading;
-    private final List<String> directorySegments;
+    private final List<String> rootSegments;
     private final String sourceRoot;
 
     private WorkspacePreview(String serviceOrigin, String owner, String threadId, String leading,
-        List<String> directorySegments, String sourceRoot) throws Exception {
+        List<String> rootSegments, String sourceRoot) throws Exception {
         this.serviceOrigin = serviceOrigin;
         this.owner = owner;
         this.threadId = threadId;
         this.leading = leading;
-        this.directorySegments = directorySegments;
+        this.rootSegments = rootSegments;
         this.sourceRoot = sourceRoot;
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(
             (owner + "\n" + serviceOrigin + "\n" + sourceRoot).getBytes(StandardCharsets.UTF_8));
         StringBuilder name = new StringBuilder();
-        // 取 160 位摘要，标签长度小于 DNS 的 63 字符限制；每个目录独立注册域，避免共享父域 Cookie。
+        // 取 160 位摘要，标签长度小于 DNS 的 63 字符限制；每个会话工作区根独立注册域，避免共享父域 Cookie。
         for (int index = 0; index < 20; index++) name.append(String.format(Locale.ROOT, "%02x", digest[index] & 255));
         host = "elves-" + name + ".invalid";
         origin = "https://" + host;
@@ -60,21 +60,39 @@ final class WorkspacePreview {
             List<String> segments = parsed.segments();
             String fileName = segments.get(segments.size() - 1);
             if (!Set.of("html", "htm", "xhtml").contains(extension(fileName))) return null;
-            List<String> dirSegments = segments.subList(0, segments.size() - 1);
-            // 统一将目录段规范编码后再与规范化前导（"" / "%2F" / "%2F%2F"）拼接，确保等价编码路径与根路径 /index.html 产出稳定虚拟来源。
+            List<String> rootSegments = resolveRootSegments(parsed);
+            if (rootSegments == null) return null;
+            // 用户要求支持 temp/permission-menu-preview.html 引用 ../assets/... 等工作区内跨目录资源：
+            // 不再将虚拟根截断在 HTML 所在叶子目录，而是保留工作区/盘符/根下的真实目录层级，
+            // 让浏览器按 RFC 3986 自然归约 ../ 并由服务端 /api/workspace/view 严格校验工作区项目边界。
             return new WorkspacePreview(serviceOrigin, owner, parsed.threadId(), parsed.leading(),
-                dirSegments, canonicalDirectoryRoot(parsed));
+                rootSegments, canonicalSourceRoot(parsed, rootSegments));
         } catch (Exception invalid) { return null; }
     }
 
-    private static String canonicalDirectoryRoot(WorkspaceDocumentClient.ParsedWorkspacePath parsed) {
+    private static List<String> resolveRootSegments(WorkspaceDocumentClient.ParsedWorkspacePath parsed) {
+        List<String> segments = parsed.segments();
+        String leading = parsed.leading();
+        if ("%2F%2F".equals(leading)) {
+            // WSL / UNC 路径（//server/share/...）：固化前两段 server/share，禁止跨发行版或共享访问。
+            if (segments.size() < 3) return null;
+            return List.of(segments.get(0), segments.get(1));
+        }
+        if (leading.isEmpty() && !segments.isEmpty() && segments.get(0).matches("^[A-Za-z]:$")) {
+            // Windows 绝对路径（E:/...）：盘符固化在 sourceRoot 中，不进入虚拟路径，继续维持 allowedPath 禁冒号约束。
+            if (segments.size() < 2) return null;
+            return List.of(segments.get(0));
+        }
+        return List.of();
+    }
+
+    private static String canonicalSourceRoot(WorkspaceDocumentClient.ParsedWorkspacePath parsed, List<String> rootSegments) {
         StringBuilder root = new StringBuilder("/api/workspace/view/")
             .append(parsed.threadId()).append('/').append(parsed.leading());
-        List<String> segments = parsed.segments();
-        if (segments.size() > 1) {
-            for (int index = 0; index < segments.size() - 1; index++) {
+        if (!rootSegments.isEmpty()) {
+            for (int index = 0; index < rootSegments.size(); index++) {
                 if (index > 0) root.append('/');
-                root.append(encodeSegment(segments.get(index)));
+                root.append(encodeSegment(rootSegments.get(index)));
             }
             root.append('/');
         }
@@ -94,11 +112,11 @@ final class WorkspacePreview {
             WorkspaceDocumentClient.parseWorkspaceUrl(serviceOrigin, sourceUrl);
         if (parsed == null || !threadId.equals(parsed.threadId()) || !leading.equals(parsed.leading())) return null;
         List<String> segments = parsed.segments();
-        if (segments.size() <= directorySegments.size()) return null;
-        for (int index = 0; index < directorySegments.size(); index++) {
-            if (!directorySegments.get(index).equals(segments.get(index))) return null;
+        if (segments.size() <= rootSegments.size()) return null;
+        for (int index = 0; index < rootSegments.size(); index++) {
+            if (!rootSegments.get(index).equals(segments.get(index))) return null;
         }
-        String relative = String.join("/", segments.subList(directorySegments.size(), segments.size()));
+        String relative = String.join("/", segments.subList(rootSegments.size(), segments.size()));
         if (!allowedPath(relative)) return null;
         try {
             URI source = new URI(sourceUrl);

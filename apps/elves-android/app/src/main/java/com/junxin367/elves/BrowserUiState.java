@@ -5,7 +5,7 @@ package com.junxin367.elves;
  *
  * 将原先分散在 BrowserActivity 的 settings / internalPage / sheetOpen / addressOverlay 等状态
  * 统一收敛为互斥的 Page 与 Overlay 枚举，并由 project(...) 产出全量双向布尔投影，
- * 避免“改了状态位却漏藏 View”或“某个切页入口漏收软键盘”的结构性失步。
+ * 同时统一管理全场景系统返回键的分层回退决策，避免页面/浮层/返回逻辑失步。
  */
 final class BrowserUiState {
     enum Page {
@@ -22,7 +22,18 @@ final class BrowserUiState {
         SHEET
     }
 
+    enum BackAction {
+        CLOSE_ADDRESS_OVERLAY,
+        CLOSE_BOTTOM_SHEET,
+        CLOSE_SUB_PAGE,
+        WEB_BACK,
+        RETURN_HOME,
+        EXIT_SESSION
+    }
+
     record Transition(boolean shouldHideKeyboard, boolean shouldFinishActivity) { }
+
+    record BackDecision(BackAction action, boolean shouldHideKeyboard) { }
 
     record Projection(
         boolean showHome,
@@ -47,16 +58,30 @@ final class BrowserUiState {
     private Overlay overlay = Overlay.NONE;
     private boolean libraryShowingHistory;
     private boolean returnToSettingsFromCredentials;
+    // 标记当前网页浏览链路是否由首页进入：网页退无可退时优先回到首页，从会话直达链接进入时直接退回会话。
+    private boolean webEnteredFromHome;
 
     Page page() { return page; }
     Overlay overlay() { return overlay; }
     boolean isLibraryShowingHistory() { return libraryShowingHistory; }
     void setLibraryShowingHistory(boolean showHistory) { libraryShowingHistory = showHistory; }
     boolean isReturnToSettingsFromCredentials() { return returnToSettingsFromCredentials; }
+    boolean isWebEnteredFromHome() { return webEnteredFromHome; }
+
+    void markWebEnteredFromHome(boolean fromHome) {
+        webEnteredFromHome = fromHome;
+    }
+
+    boolean consumeWebEnteredFromHome() {
+        boolean prev = webEnteredFromHome;
+        webEnteredFromHome = false;
+        return prev;
+    }
 
     Transition openHome() {
         page = Page.HOME_OR_WEB;
         overlay = Overlay.NONE;
+        webEnteredFromHome = false;
         return new Transition(true, false);
     }
 
@@ -131,15 +156,59 @@ final class BrowserUiState {
         return new Transition(true, true);
     }
 
+    /**
+     * 全场景系统返回键分层决策（用户确认方案）：
+     * 浮层（搜索/更多抽屉）→ 二级内页（凭据→设置→宿主页）→ 网页优先回退上一地址（退无可退时若由首页进入则回首页，否则退回会话）→ 首页退回会话。
+     * 模态确认/认证弹窗由 Dialog 层禁用系统返回，不进入此方法。
+     */
+    BackDecision handleSystemBack(boolean sessionReady, boolean sessionHome, boolean canGoBack) {
+        if (!sessionReady) {
+            page = Page.HOME_OR_WEB;
+            overlay = Overlay.NONE;
+            webEnteredFromHome = false;
+            return new BackDecision(BackAction.EXIT_SESSION, true);
+        }
+        if (overlay == Overlay.ADDRESS) {
+            overlay = Overlay.NONE;
+            return new BackDecision(BackAction.CLOSE_ADDRESS_OVERLAY, true);
+        }
+        if (overlay == Overlay.SHEET) {
+            overlay = Overlay.NONE;
+            return new BackDecision(BackAction.CLOSE_BOTTOM_SHEET, false);
+        }
+        if (page == Page.CREDENTIALS && returnToSettingsFromCredentials) {
+            page = Page.SETTINGS;
+            overlay = Overlay.NONE;
+            return new BackDecision(BackAction.CLOSE_SUB_PAGE, true);
+        }
+        if (page != Page.HOME_OR_WEB) {
+            page = Page.HOME_OR_WEB;
+            overlay = Overlay.NONE;
+            return new BackDecision(BackAction.CLOSE_SUB_PAGE, true);
+        }
+        if (sessionHome) {
+            return new BackDecision(BackAction.EXIT_SESSION, true);
+        }
+        if (canGoBack) {
+            return new BackDecision(BackAction.WEB_BACK, true);
+        }
+        if (webEnteredFromHome) {
+            webEnteredFromHome = false;
+            return new BackDecision(BackAction.RETURN_HOME, true);
+        }
+        return new BackDecision(BackAction.EXIT_SESSION, true);
+    }
+
     Transition onSessionInvalidated() {
         page = Page.HOME_OR_WEB;
         overlay = Overlay.NONE;
+        webEnteredFromHome = false;
         return new Transition(true, false);
     }
 
     /**
      * 基于当前 UI 状态与会话状态计算所有页面/顶栏/底栏/浮层的双向投影；
-     * 若网页态退出（如切页或回到首页），自动收敛已打开的 SHEET 浮层，避免视图与状态脱节。
+     * 首页与网页态均支持底部「更多」抽屉，进入二级内页时自动收起抽屉与底栏。
      */
     Projection project(boolean sessionHome) {
         boolean isMain = page == Page.HOME_OR_WEB;
@@ -156,12 +225,13 @@ final class BrowserUiState {
             : showDiagnostics ? "网络诊断"
             : showCredentials ? "账号密码" : "";
 
-        if (overlay == Overlay.SHEET && !showWeb) {
+        if (overlay == Overlay.SHEET && !isMain) {
             overlay = Overlay.NONE;
         }
         boolean showAddressOverlay = overlay == Overlay.ADDRESS;
-        boolean showSheetOverlay = overlay == Overlay.SHEET && showWeb;
-        boolean showBottomChrome = !showSettings;
+        boolean showSheetOverlay = overlay == Overlay.SHEET && isMain;
+        // 仅首页（3 项底栏）与网页态（单行底栏）展示底栏；二级内页统一通过顶栏返回按钮与系统返回键返回。
+        boolean showBottomChrome = isMain;
 
         return new Projection(
             showHome,
@@ -176,7 +246,7 @@ final class BrowserUiState {
             showCredentials,
             showBottomChrome,
             showWeb,
-            showBottomChrome && !showWeb,
+            showHome,
             showBottomChrome,
             showAddressOverlay,
             showSheetOverlay

@@ -126,7 +126,7 @@ Debug APK 仅用于本地验收和 PR 检查，不更新正式成功基线。应
 - 原生登录只向当前 Origin 的 `/api/connect` 提交访问密钥；成功后立即清空输入，密钥输入框禁用 View 状态保存，不随 Activity 状态持久化明文密钥。
 - 设备会话使用服务返回的 `elves_device` HttpOnly Cookie；原生会话状态保存当前 Origin 和 Cookie，并将 Cookie 写入主 WebView。
 - 内置浏览器运行在独立的 `:browser` Android 进程，WebView 数据目录后缀为 `elves-browser`；它与主会话 WebView 不共享完整 Cookie、网页存储或缓存。打开浏览器时，主进程通过仅限同 UID 的 Binder 交付当前 Origin 和设备 Cookie；浏览器 CookieManager 将该 Cookie 写入对应 Origin，设置为 HttpOnly、`SameSite=Strict`，HTTPS 下附加 `Secure`，随后 flush 并回读确认。第三方 Cookie 保持关闭；授权身份变化会使旧浏览器授权失效。
-- 浏览器中已批准的工作区 HTML 及其目录资源按[文件浏览约定](product-standards/core/product-behavior.md#正文文件引用右键菜单)由原生直接读取当前 Harness API，在独立虚拟 HTTPS 来源中渲染并使用独立存储。该来源不接收设备 Cookie，不能读取其他目录或调用会话/管理 API；真实 Harness 来源的 CSP 保持原有隔离，普通网页继续沿用既有网络路径。
+- 浏览器中已批准的工作区 HTML 及其工作区跨目录静态资源（如 `temp/*.html` 引用 `../assets/...`）按[文件浏览约定](product-standards/core/product-behavior.md#正文文件引用右键菜单)由原生直接读取当前 Harness API，在按会话工作区范围隔离的独立虚拟 HTTPS 来源中渲染并使用独立存储；从已有会话打开内置浏览器时同步携带当前会话 ID，地址栏支持直接输入工作区相对路径。该来源不接收设备 Cookie，不能读取隐藏项、项目外目录或调用会话/管理 API；真实 Harness 来源的 CSP 保持原有隔离，普通网页继续沿用既有网络路径。
 - 对严格匹配 `*.shares.zrok.io` 的 HTTPS Origin，原生层会在首次加载页面前写入仅限当前主机、有效期 7 天的 `zrok_interstitial=1` Cookie，并在应用回到前台时刷新；其他域名不会写入该 Cookie。
 - WebView 地址保持用户填写的 HTTP/HTTPS 服务 Origin。只有同源 GET 请求中、已校验清单列出的静态路径从本地资源返回；`/api/` 和 WebSocket 不从 APK 静态资源响应，继续走远程服务和已授权的通道规则。所选通道为 HTTP 时使用 `ws://`，为 HTTPS 时使用 `wss://`。
 - `ElvesAndroid` 消息桥只允许当前 Origin 的主 frame 发送受支持的消息；应用版本及更新消息为 `app-info`、`check-app-update`，网页不能指定 APK 下载地址或签名。

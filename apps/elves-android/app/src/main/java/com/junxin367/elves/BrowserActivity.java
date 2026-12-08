@@ -66,20 +66,9 @@ import java.util.Set;
 /** Browser chrome is native; pages receive no native bridge unless recording is explicitly enabled. */
 public final class BrowserActivity extends Activity implements BrowserSession.Listener {
     private static final int MAX_CLIPBOARD_CHARS = 131_072;
-    private static final String[] QUICK_PREFIXES = {
-        "http://localhost:", "http://127.0.0.1:", "http://192.168.1.", "https://"
-    };
-    private static final String[] OVERLAY_PREFIXES = {
-        "http://localhost:", "http://127.0.0.1:", "http://192.168.1.", "https://", ":5173", ":8080"
-    };
-    private static final int[] TILE_ACCENTS = {
-        Color.rgb(59, 130, 246), Color.rgb(16, 185, 129),
-        Color.rgb(245, 158, 11), Color.rgb(139, 92, 246),
-        Color.rgb(236, 72, 153), Color.rgb(14, 165, 233)
-    };
 
     private int background, foreground, muted, line, surface, accent;
-    private int cardColor, accentTextColor, accentSoftColor, okFg, okBg, errFg, errBg, errSolid, errBoxBg, errBoxLine, neutralBg;
+    private int cardColor, softFillColor, accentTextColor, accentSoftColor, okFg, okBg, errFg, errBg, errSolid, errBoxBg, errBoxLine, neutralBg;
     private float fontSize;
 
     private FrameLayout rootHost;
@@ -95,9 +84,9 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private TextView errorTitleView, errorDetailView;
     private Button errorDiagButton, errorRetryButton;
 
-    // 起始页动态容器
-    private LinearLayout homeBookmarksSection, homeBookmarksGrid, homeRecentSection, homeRecentCard;
-    private TextView homeBookmarksMore;
+    // 起始页动态容器（仅保留 4/6 顶部占位与最近访问，首页已移除快捷前缀条与页面书签宫格）
+    private View homeTopSpacer;
+    private LinearLayout homeRecentSection, homeRecentCard;
 
     // 书签与历史聚合页
     private Button libraryBookmarksTab, libraryHistoryTab;
@@ -123,33 +112,37 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private String credentialsQuery = "";
     private final Set<String> revealedCredentialIds = new HashSet<>();
 
-    // 底部导航壳层（网页双层单手栏 / 首页与子页 4 等分栏）
+    // 底部导航壳层（网页单行方案 A / 首页 3 等分栏）
     private LinearLayout bottomChrome, webBottomBar, appNavBar;
     private ImageView pillLeadIcon;
     private TextView pillAddressText;
-    private ImageButton pillBookmarkButton, pillReloadButton;
-    private LinearLayout webBackBtn, webForwardBtn, webHomeBtn, webNetworkBtn, webMoreBtn;
-    private TextView webNetworkBadge;
-    private LinearLayout appHomeTab, appLibraryTab, appNetworkTab, appSettingsTab;
-    private TextView appNetworkBadge;
+    private ImageButton pillReloadButton;
+    private FrameLayout webMoreBtn;
+    private TextView webMoreBadge;
+    private LinearLayout appHomeTab, appLibraryTab, appMoreTab;
+    private TextView appMoreBadge;
 
-    // 沉浸式地址编辑层
+    // 沉浸式搜索 / 地址编辑层（参考底部多行悬浮输入卡 + 底部对齐候选列表）
     private LinearLayout addressOverlay, addressSuggestionsBody;
+    private ScrollView addressSuggestionsScroll;
     private EditText addressOverlayInput;
     private ImageButton addressClearBtn;
 
-    // 网页态底部工具抽屉 (Bottom Sheet)
+    // 底部工具抽屉 (Bottom Sheet，首页与网页态共用，原 4 宫格扩展为一行 5 个加入网络)
     private FrameLayout sheetOverlay, sheetFrame;
     private ScrollView sheetScroll;
+    private LinearLayout sheetUrlCard, sheetTilesGrid;
     private TextView sheetTitleView, sheetUrlView, sheetUaCurrentView;
     private ImageView sheetBookmarkIcon;
     private TextView sheetBookmarkLabel;
-    private LinearLayout sheetBookmarkTile;
+    private LinearLayout sheetBookmarkTile, sheetReloadTile, sheetNetworkTile;
+    private TextView sheetNetworkBadge;
     private final Button[] sheetUaButtons = new Button[3];
     private int insetLeft, insetTop, insetRight, insetBottomSys, insetBottomIme;
 
     // 单一 UI 状态机与列表脏版本号跟踪（避免进度回调高频重建或状态/浮层可见性脱节）
     private final BrowserUiState uiState = new BrowserUiState();
+    private boolean launchIntentApplied;
     private long lastHomeLibraryVersion = -1L;
     private long lastLibraryVersion = -1L;
     private boolean lastLibraryShowingHistory;
@@ -163,6 +156,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private BrowserSession session, attachedSession;
     private IBinder authority;
     private String initialUrl = "";
+    private String initialThreadId = "";
     private boolean resumed, ready, acquiring;
     private final HapticFeedbackController haptics = new HapticFeedbackController();
     private android.window.OnBackInvokedCallback backCallback;
@@ -188,14 +182,17 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             : getIntent().getExtras().getBinder(BrowserAuthority.EXTRA);
         initialUrl = getIntent().getStringExtra("initialUrl");
         if (initialUrl == null) initialUrl = "";
+        initialThreadId = getIntent().getStringExtra("threadId");
+        if (initialThreadId == null) initialThreadId = "";
         diagnostic("native.browser.lifecycle", DiagnosticsPolicy.fields(
             "phase", "create", "sdk", Build.VERSION.SDK_INT));
         buildLayout();
         applySystemBars(surface);
-        // 用户明确要求：手机侧滑返回手势或系统返回键不触发浏览器网页后退，而是直接退出内置浏览器返回主会话；
-        // 网页后退/前进仍由底部界面按钮触发。API 33+ 经 OnBackInvokedCallback、API < 33 经 onBackPressed() 统一执行退出。
+        // 用户确认的全场景分层系统返回策略：
+        // 模态弹窗禁用返回 → 搜索/更多浮层关闭 → 二级内页回宿主页 → 网页优先回退上一地址（退无可退时由首页进入回首页，否则退回会话）→ 首页退回会话。
+        // API 33+ 经 OnBackInvokedCallback、API < 33 经 onBackPressed() 统一执行 handleSystemBack()。
         if (Build.VERSION.SDK_INT >= 33) {
-            backCallback = this::exitToMainSession;
+            backCallback = this::handleSystemBack;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
         }
@@ -211,6 +208,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         if (dark && colorDistance(cardColor, surface) < 8) {
             cardColor = mixRgb(surface, Color.WHITE, 0.07f);
         }
+        softFillColor = dark ? mixRgb(cardColor, Color.WHITE, 0.06f) : mixRgb(cardColor, Color.BLACK, 0.045f);
         accentTextColor = readableAccentText(accent, background, dark);
         accentSoftColor = accentWithAlpha(dark ? 48 : 26);
         okFg = dark ? Color.rgb(80, 210, 140) : Color.rgb(21, 128, 61);
@@ -431,16 +429,16 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         backSessionBtn.setPadding(dp(8), dp(6), dp(12), dp(6));
         backSessionBtn.setBackground(rippleRounded(cardColor, line, 18));
         backSessionBtn.setContentDescription("返回 Elves 会话");
-        ImageView backIcon = tintedIcon(R.drawable.browser_back, foreground);
-        backSessionBtn.addView(backIcon, new LinearLayout.LayoutParams(dp(16), dp(16)));
+        ImageView backIcon = tintedIcon(R.drawable.browser_chevron_left, foreground);
+        backSessionBtn.addView(backIcon, new LinearLayout.LayoutParams(dp(15), dp(15)));
         TextView backText = text("返回会话", fontSize * 0.86f, foreground);
         backText.setTypeface(null, Typeface.BOLD);
         LinearLayout.LayoutParams backTextLp = new LinearLayout.LayoutParams(-2, -2);
-        backTextLp.leftMargin = dp(5);
+        backTextLp.leftMargin = dp(4);
         backSessionBtn.addView(backText, backTextLp);
         backSessionBtn.setOnClickListener(v -> {
             haptics.perform(v, "haptic-click");
-            finish();
+            exitToMainSession();
         });
         bar.addView(backSessionBtn, new LinearLayout.LayoutParams(-2, dp(34)));
 
@@ -495,27 +493,41 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         scroll.setBackgroundColor(background);
 
         LinearLayout body = column();
-        body.setPadding(dp(18), dp(18), dp(18), dp(24));
+        body.setPadding(dp(18), dp(0), dp(18), dp(24));
         scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+
+        // 用户要求：首页输入框位于 4/6（上 4 下 6）位置，去除快捷输入条与页面书签宫格，正文仅保留品牌、搜索框与最近访问。
+        // 顶部占位高度随视口高度动态计算（目标使搜索框中心落在视口约 40% 处），横屏/分屏时自动收敛下限 16dp。
+        homeTopSpacer = new View(this);
+        body.addView(homeTopSpacer, new LinearLayout.LayoutParams(-1, dp(116)));
+        scroll.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            int viewportH = bottom - top;
+            if (viewportH <= 0 || homeTopSpacer == null) return;
+            // Elves 标题(约 40dp) + 间距(16dp) + 搜索框半高(24dp) = 80dp；使搜索框中心对齐视口 40% 处（上 4 下 6）。
+            int targetSpacer = Math.max(dp(16), Math.min(dp(190), Math.round(viewportH * 0.40f) - dp(80)));
+            ViewGroup.LayoutParams lp = homeTopSpacer.getLayoutParams();
+            if (lp != null && lp.height != targetSpacer) {
+                lp.height = targetSpacer;
+                homeTopSpacer.setLayoutParams(lp);
+            }
+        });
 
         TextView brand = text("Elves", Math.min(fontSize * 2.2f, 34), foreground);
         brand.setTypeface(null, Typeface.BOLD);
         brand.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(-1, -2);
-        brandLp.topMargin = dp(12);
-        body.addView(brand, brandLp);
+        body.addView(brand, new LinearLayout.LayoutParams(-1, -2));
 
-        // 搜索触发胶囊（点击进入沉浸式地址编辑层）
+        // 搜索触发胶囊（点击进入沉浸式搜索/地址编辑层）
         LinearLayout searchTrigger = row();
-        searchTrigger.setPadding(dp(14), 0, dp(14), 0);
+        searchTrigger.setPadding(dp(15), 0, dp(15), 0);
         searchTrigger.setBackground(rippleRounded(cardColor, line, 24));
-        searchTrigger.setContentDescription("输入网址、本地端口或百度搜索");
+        searchTrigger.setContentDescription("输入网址、端口或项目相对路径");
         searchTrigger.addView(tintedIcon(R.drawable.browser_search, muted), new LinearLayout.LayoutParams(dp(18), dp(18)));
-        TextView placeholder = text("输入网址、本地端口或百度搜索", fontSize, muted);
+        TextView placeholder = text("输入网址、端口或项目相对路径", fontSize, muted);
         placeholder.setSingleLine(true);
         placeholder.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams phLp = new LinearLayout.LayoutParams(0, -2, 1);
-        phLp.leftMargin = dp(8);
+        phLp.leftMargin = dp(9);
         searchTrigger.addView(placeholder, phLp);
         searchTrigger.setOnClickListener(v -> {
             if (!ready) return;
@@ -523,56 +535,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             openAddressOverlay("");
         });
         LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(-1, dp(48));
-        searchLp.topMargin = dp(14);
+        searchLp.topMargin = dp(16);
         body.addView(searchTrigger, searchLp);
-
-        // 开发者快捷前缀芯片条
-        HorizontalScrollView prefixScroll = new HorizontalScrollView(this);
-        prefixScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout prefixRow = row();
-        for (String prefix : QUICK_PREFIXES) {
-            TextView chip = text(prefix.replaceFirst("^https?://", ""), fontSize * 0.80f, muted);
-            chip.setTypeface(Typeface.MONOSPACE);
-            chip.setGravity(Gravity.CENTER);
-            chip.setPadding(dp(10), 0, dp(10), 0);
-            chip.setBackground(rippleRounded(surface, line, 14));
-            chip.setOnClickListener(v -> {
-                if (!ready) return;
-                haptics.perform(v, "haptic-click");
-                openAddressOverlay(prefix);
-            });
-            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-2, dp(28));
-            cp.rightMargin = dp(6);
-            prefixRow.addView(chip, cp);
-        }
-        prefixScroll.addView(prefixRow, new HorizontalScrollView.LayoutParams(-2, -2));
-        LinearLayout.LayoutParams pScrollLp = new LinearLayout.LayoutParams(-1, -2);
-        pScrollLp.topMargin = dp(12);
-        body.addView(prefixScroll, pScrollLp);
-
-        // 常用书签 4 列快捷宫格
-        homeBookmarksSection = column();
-        LinearLayout bmHead = row();
-        TextView bmTitle = text("常用书签", fontSize * 0.88f, muted);
-        bmTitle.setTypeface(null, Typeface.BOLD);
-        bmHead.addView(bmTitle, new LinearLayout.LayoutParams(0, -2, 1));
-        homeBookmarksMore = text("全部 ›", fontSize * 0.84f, accentTextColor);
-        homeBookmarksMore.setPadding(dp(6), dp(4), dp(2), dp(4));
-        homeBookmarksMore.setOnClickListener(v -> {
-            if (!ready) return;
-            haptics.perform(v, "haptic-click");
-            openLibraryPage(false);
-        });
-        bmHead.addView(homeBookmarksMore, new LinearLayout.LayoutParams(-2, -2));
-        homeBookmarksSection.addView(bmHead, new LinearLayout.LayoutParams(-1, -2));
-
-        homeBookmarksGrid = column();
-        LinearLayout.LayoutParams gridLp = new LinearLayout.LayoutParams(-1, -2);
-        gridLp.topMargin = dp(8);
-        homeBookmarksSection.addView(homeBookmarksGrid, gridLp);
-        LinearLayout.LayoutParams bmSecLp = new LinearLayout.LayoutParams(-1, -2);
-        bmSecLp.topMargin = dp(20);
-        body.addView(homeBookmarksSection, bmSecLp);
 
         // 最近访问精简卡片
         homeRecentSection = column();
@@ -591,12 +555,12 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         homeRecentSection.addView(recHead, new LinearLayout.LayoutParams(-1, -2));
 
         homeRecentCard = column();
-        homeRecentCard.setBackground(rounded(cardColor, line, 12));
+        homeRecentCard.setBackground(rounded(cardColor, line, 14));
         LinearLayout.LayoutParams recCardLp = new LinearLayout.LayoutParams(-1, -2);
         recCardLp.topMargin = dp(8);
         homeRecentSection.addView(homeRecentCard, recCardLp);
         LinearLayout.LayoutParams recSecLp = new LinearLayout.LayoutParams(-1, -2);
-        recSecLp.topMargin = dp(20);
+        recSecLp.topMargin = dp(26);
         body.addView(homeRecentSection, recSecLp);
 
         return scroll;
@@ -604,39 +568,9 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
 
     private void renderHomeDynamicSections() {
         if (session == null || !ready) {
-            homeBookmarksSection.setVisibility(View.GONE);
             homeRecentSection.setVisibility(View.GONE);
             return;
         }
-        List<BrowserPreferences.BookmarkEntry> bookmarks = session.bookmarks();
-        homeBookmarksGrid.removeAllViews();
-        homeBookmarksSection.setVisibility(View.VISIBLE);
-        homeBookmarksMore.setText("全部 " + bookmarks.size() + " ›");
-        if (bookmarks.isEmpty()) {
-            TextView empty = text("浏览网页时点击星标可加入常用书签", fontSize * 0.84f, muted);
-            empty.setPadding(dp(4), dp(8), dp(4), dp(8));
-            homeBookmarksGrid.addView(empty);
-        } else {
-            int maxShow = Math.min(8, bookmarks.size());
-            LinearLayout currentRow = null;
-            for (int i = 0; i < maxShow; i++) {
-                if (i % 4 == 0) {
-                    currentRow = row();
-                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(-1, -2);
-                    if (i > 0) rLp.topMargin = dp(8);
-                    homeBookmarksGrid.addView(currentRow, rLp);
-                }
-                BrowserPreferences.BookmarkEntry entry = bookmarks.get(i);
-                currentRow.addView(buildBookmarkTile(entry, i), new LinearLayout.LayoutParams(0, -2, 1));
-            }
-            int remainder = maxShow % 4;
-            if (remainder != 0 && currentRow != null) {
-                for (int pad = remainder; pad < 4; pad++) {
-                    currentRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
-                }
-            }
-        }
-
         List<BrowserPreferences.HistoryEntry> recent = session.recentHistory(4);
         homeRecentCard.removeAllViews();
         if (recent.isEmpty()) {
@@ -650,34 +584,6 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
                     () -> navigateSaved(entry.url), () -> session.removeHistory(entry.url), false));
             }
         }
-    }
-
-    private LinearLayout buildBookmarkTile(BrowserPreferences.BookmarkEntry entry, int index) {
-        LinearLayout tile = column();
-        tile.setGravity(Gravity.CENTER_HORIZONTAL);
-        tile.setPadding(dp(4), dp(8), dp(4), dp(8));
-        tile.setBackground(ripple());
-        tile.setOnClickListener(v -> {
-            haptics.perform(v, "haptic-click");
-            navigateSaved(entry.url);
-        });
-
-        String label = recordLabel(entry.title, entry.url);
-        String initial = BrowserAddressHelper.firstGlyph(label);
-        TextView avatar = text(initial, fontSize * 1.07f, TILE_ACCENTS[index % TILE_ACCENTS.length]);
-        avatar.setTypeface(null, Typeface.BOLD);
-        avatar.setGravity(Gravity.CENTER);
-        avatar.setBackground(rounded(cardColor, line, 13));
-        tile.addView(avatar, new LinearLayout.LayoutParams(dp(44), dp(44)));
-
-        TextView caption = text(label, fontSize * 0.80f, foreground);
-        caption.setSingleLine(true);
-        caption.setEllipsize(TextUtils.TruncateAt.END);
-        caption.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(-1, -2);
-        capLp.topMargin = dp(6);
-        tile.addView(caption, capLp);
-        return tile;
     }
 
     // ================= 2. 书签与历史双标签聚合页 =================
@@ -1655,117 +1561,113 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         errorOverlay.setVisibility(View.VISIBLE);
     }
 
-    // ================= 7. 底部导航壳层（网页态双层单手栏 / 首页与子页 4 等分栏） =================
+    // ================= 7. 底部导航壳层（网页单行方案 A / 首页 3 等分栏） =================
     private LinearLayout buildBottomChrome() {
         LinearLayout chrome = column();
         chrome.setBackgroundColor(surface);
         chrome.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
 
-        // 网页态双层底栏
-        webBottomBar = column();
-        LinearLayout urlRow = row();
-        urlRow.setPadding(dp(10), dp(8), dp(10), dp(4));
+        // 用户确认的网页态单行底栏（方案 A，约 54dp 高）：
+        // 左侧 40dp 胶囊内分段「返回会话」与右侧 38dp「更多」宽度近似对称，中间地址胶囊含刷新/停止，网络诊断收进更多抽屉并聚合报错角标。
+        webBottomBar = row();
+        webBottomBar.setPadding(dp(8), dp(8), dp(8), dp(6));
 
-        // 左侧独立「回会话」按钮（与网页后退彻底区分，单手 1 步返回 Elves）
-        ImageButton exitSessionBtn = new ImageButton(this);
-        exitSessionBtn.setImageResource(R.drawable.browser_chat_back);
-        exitSessionBtn.setImageTintList(ColorStateList.valueOf(foreground));
+        LinearLayout splitCapsule = row();
+        splitCapsule.setBackground(rounded(cardColor, Color.TRANSPARENT, 20));
+        // 在子 View 之上绘制 1dp 描边，避免左侧不透明分段背景盖住外层圆角左/上/下边框。
+        splitCapsule.setForeground(roundedStroke(Color.TRANSPARENT, line, 20, 1f));
+        splitCapsule.setClipToOutline(true);
+
+        // 胶囊左侧 40dp 分段「返回会话」按钮（固定一键退出回 Elves 会话，系统返回键负责网页后退）
+        LinearLayout exitSessionBtn = column();
+        exitSessionBtn.setGravity(Gravity.CENTER);
+        exitSessionBtn.setBackground(rippleRounded(softFillColor, Color.TRANSPARENT, 0));
         exitSessionBtn.setContentDescription("返回 Elves 会话");
-        exitSessionBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        exitSessionBtn.setPadding(dp(9), dp(9), dp(9), dp(9));
-        exitSessionBtn.setBackground(rippleRounded(cardColor, line, 12));
+        exitSessionBtn.addView(tintedIcon(R.drawable.browser_chat_back, foreground), new LinearLayout.LayoutParams(dp(16), dp(16)));
+        TextView exitLabel = text("会话", 9f, muted);
+        exitLabel.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f);
+        exitLabel.setIncludeFontPadding(false);
+        exitLabel.setSingleLine(true);
+        LinearLayout.LayoutParams exitLblLp = new LinearLayout.LayoutParams(-2, -2);
+        exitLblLp.topMargin = dp(1);
+        exitSessionBtn.addView(exitLabel, exitLblLp);
         exitSessionBtn.setOnClickListener(v -> {
             haptics.perform(v, "haptic-click");
-            finish();
+            exitToMainSession();
         });
-        urlRow.addView(exitSessionBtn, new LinearLayout.LayoutParams(dp(38), dp(40)));
+        splitCapsule.addView(exitSessionBtn, new LinearLayout.LayoutParams(dp(40), -1));
+        splitCapsule.addView(divider(), new LinearLayout.LayoutParams(dp(1), -1));
 
-        // 超宽地址胶囊（内置通道/隔离图标 + 域名/相对路径 + 收藏星标 + 刷新/停止）
-        LinearLayout pill = row();
-        pill.setPadding(dp(11), 0, dp(4), 0);
-        pill.setBackground(rounded(cardColor, line, 20));
-        pill.setOnClickListener(v -> {
+        // 胶囊右侧地址区（通道/本地预览图标 + 地址文本 + 刷新/停止）
+        LinearLayout urlInner = row();
+        urlInner.setPadding(dp(10), 0, dp(4), 0);
+        urlInner.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 0));
+        urlInner.setOnClickListener(v -> {
             if (!ready || session == null) return;
             haptics.perform(v, "haptic-click");
-            String localFile = BrowserRoutePolicy.workspaceViewDisplay(session.url);
+            String localFile = workspaceDisplay(session.url);
             openAddressOverlay(localFile.isEmpty() ? session.url : localFile);
         });
 
         pillLeadIcon = tintedIcon(R.drawable.browser_network, okFg);
-        pill.addView(pillLeadIcon, new LinearLayout.LayoutParams(dp(15), dp(15)));
+        urlInner.addView(pillLeadIcon, new LinearLayout.LayoutParams(dp(15), dp(15)));
 
-        pillAddressText = text("", fontSize * 0.92f, foreground);
+        pillAddressText = text("", fontSize * 0.90f, foreground);
         pillAddressText.setSingleLine(true);
         pillAddressText.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams ptLp = new LinearLayout.LayoutParams(0, -2, 1);
         ptLp.leftMargin = dp(7);
         ptLp.rightMargin = dp(4);
-        pill.addView(pillAddressText, ptLp);
-
-        pillBookmarkButton = pillSmallIconButton(R.drawable.browser_bookmark, "收藏当前页", () -> {
-            if (!ready || session == null) return;
-            boolean before = session.bookmarked();
-            session.toggleBookmark();
-            Toast.makeText(this, before ? "已取消书签" : "已加入常用书签", Toast.LENGTH_SHORT).show();
-        });
-        pill.addView(pillBookmarkButton, new LinearLayout.LayoutParams(dp(32), dp(32)));
+        urlInner.addView(pillAddressText, ptLp);
 
         pillReloadButton = pillSmallIconButton(R.drawable.browser_reload, "刷新网页", () -> {
             if (!ready || session == null) return;
             if (session.progress < 100) session.stopLoading();
             else session.reload();
         });
-        pill.addView(pillReloadButton, new LinearLayout.LayoutParams(dp(32), dp(32)));
+        urlInner.addView(pillReloadButton, new LinearLayout.LayoutParams(dp(32), dp(32)));
 
-        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(0, dp(40), 1);
-        pillLp.leftMargin = dp(8);
-        urlRow.addView(pill, pillLp);
-        webBottomBar.addView(urlRow, new LinearLayout.LayoutParams(-1, -2));
+        splitCapsule.addView(urlInner, new LinearLayout.LayoutParams(0, -1, 1));
+        webBottomBar.addView(splitCapsule, new LinearLayout.LayoutParams(0, dp(40), 1));
 
-        // 下行 5 等分导航（后退 / 前进 / 首页 / 网络[红点错误角标] / 更多）
-        LinearLayout webNavRow = row();
-        webNavRow.setPadding(dp(6), dp(2), dp(6), dp(4));
-        webBackBtn = navItem(R.drawable.browser_chevron_left, "后退", "网页后退", false, () -> {
-            if (ready && session != null && session.canGoBack()) session.back();
-        });
-        webForwardBtn = navItem(R.drawable.browser_forward, "前进", "网页前进", false, () -> {
-            if (ready && session != null && session.canGoForward()) session.forward();
-        });
-        webHomeBtn = navItem(R.drawable.browser_home, "首页", "浏览器首页", false, () -> {
+        // 右侧 38dp「更多」按钮（含网络诊断聚合报错红点角标）
+        webMoreBtn = new FrameLayout(this);
+        webMoreBtn.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 19));
+        webMoreBtn.setContentDescription("打开浏览器工具菜单");
+        webMoreBtn.addView(tintedIcon(R.drawable.browser_more, foreground),
+            new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+        webMoreBadge = createErrorBadgeView();
+        FrameLayout.LayoutParams moreBadgeLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+        moreBadgeLp.topMargin = dp(3);
+        moreBadgeLp.rightMargin = dp(2);
+        webMoreBtn.addView(webMoreBadge, moreBadgeLp);
+        webMoreBtn.setOnClickListener(v -> {
             if (!ready || session == null) return;
-            BrowserUiState.Transition transition = uiState.openHome();
-            if (transition.shouldHideKeyboard()) hideKeyboard();
-            session.showHome();
-        });
-        webNetworkBtn = navItem(R.drawable.browser_network, "网络", "打开网络诊断", true, this::openDiagnosticsPage);
-        webNetworkBadge = navBadge(webNetworkBtn);
-        webMoreBtn = navItem(R.drawable.browser_more, "更多", "打开浏览器工具菜单", false, () -> {
-            if (!ready || session == null) return;
+            haptics.perform(v, "haptic-click");
             applyUiTransition(uiState.openBottomSheet());
         });
-        for (LinearLayout item : new LinearLayout[]{webBackBtn, webForwardBtn, webHomeBtn, webNetworkBtn, webMoreBtn}) {
-            item.setMinimumHeight(dp(46));
-            item.setPadding(dp(2), dp(3), dp(2), dp(3));
-            webNavRow.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
-        }
-        webBottomBar.addView(webNavRow, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams moreBtnLp = new LinearLayout.LayoutParams(dp(38), dp(40));
+        moreBtnLp.leftMargin = dp(6);
+        webBottomBar.addView(webMoreBtn, moreBtnLp);
         chrome.addView(webBottomBar, new LinearLayout.LayoutParams(-1, -2));
 
-        // 首页与二级页统一 4 等分底栏（首页 / 书签历史 / 网络 / 设置）
+        // 用户要求：首页底部改为 3 等分（首页 / 书签 / 更多），书签留在底部，网络诊断与设置收进「更多」抽屉并保留红点角标。
         appNavBar = row();
-        appNavBar.setPadding(dp(6), dp(4), dp(6), dp(4));
+        appNavBar.setPadding(dp(10), dp(4), dp(10), dp(4));
         appHomeTab = navItem(R.drawable.browser_home, "首页", "浏览器首页", false, () -> {
             if (!ready || session == null) return;
             BrowserUiState.Transition transition = uiState.openHome();
             if (transition.shouldHideKeyboard()) hideKeyboard();
             session.showHome();
         });
-        appLibraryTab = navItem(R.drawable.browser_bookmark, "书签历史", "打开书签与访问历史", false,
-            () -> openLibraryPage(uiState.isLibraryShowingHistory()));
-        appNetworkTab = navItem(R.drawable.browser_network, "网络", "打开网络诊断", true, this::openDiagnosticsPage);
-        appNetworkBadge = navBadge(appNetworkTab);
-        appSettingsTab = navItem(R.drawable.browser_settings, "设置", "浏览器设置", false, this::openSettingsPage);
-        for (LinearLayout item : new LinearLayout[]{appHomeTab, appLibraryTab, appNetworkTab, appSettingsTab}) {
+        appLibraryTab = navItem(R.drawable.browser_bookmark, "书签", "打开书签与访问历史", false,
+            () -> openLibraryPage(false));
+        appMoreTab = navItem(R.drawable.browser_more, "更多", "打开浏览器工具菜单", true, () -> {
+            if (!ready || session == null) return;
+            applyUiTransition(uiState.openBottomSheet());
+        });
+        appMoreBadge = navBadge(appMoreTab);
+        for (LinearLayout item : new LinearLayout[]{appHomeTab, appLibraryTab, appMoreTab}) {
             item.setMinimumHeight(dp(48));
             item.setPadding(dp(2), dp(4), dp(2), dp(4));
             appNavBar.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
@@ -1773,6 +1675,20 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         chrome.addView(appNavBar, new LinearLayout.LayoutParams(-1, -2));
 
         return chrome;
+    }
+
+    private TextView createErrorBadgeView() {
+        TextView badge = text("", 9.5f, Color.WHITE);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f);
+        badge.setTypeface(null, Typeface.BOLD);
+        badge.setIncludeFontPadding(false);
+        badge.setGravity(Gravity.CENTER);
+        badge.setMinimumWidth(dp(15));
+        badge.setMinimumHeight(dp(15));
+        badge.setPadding(dp(4), dp(1), dp(4), dp(1));
+        badge.setBackground(rounded(errSolid, Color.TRANSPARENT, 8));
+        badge.setVisibility(View.GONE);
+        return badge;
     }
 
     private LinearLayout navItem(int iconRes, String label, String desc, boolean withBadge, Runnable action) {
@@ -1841,7 +1757,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         }
     }
 
-    // ================= 8. 沉浸式地址编辑层 =================
+    // ================= 8. 沉浸式搜索 / 地址编辑层 =================
     private LinearLayout buildAddressOverlay() {
         LinearLayout overlay = column();
         overlay.setBackgroundColor(background);
@@ -1849,74 +1765,94 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         overlay.setFocusable(true);
         overlay.setVisibility(View.GONE);
 
-        LinearLayout top = row();
-        top.setPadding(dp(12), dp(10), dp(8), dp(10));
+        // 用户确认的参考图布局：顶部极简 `<` 返回 + 居中「搜索」标题；中间底部对齐候选列表（右侧 `↙` 填入）；
+        // 底部大圆角多行悬浮输入卡（不含快捷输入条），右上 `⊗` 清空、右下蓝色圆形 `→` 提交。
+        FrameLayout header = new FrameLayout(this);
+        ImageButton backBtn = iconButton(R.drawable.browser_chevron_left, "关闭搜索", this::closeAddressOverlay);
+        FrameLayout.LayoutParams backLp = new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.START | Gravity.CENTER_VERTICAL);
+        backLp.leftMargin = dp(8);
+        header.addView(backBtn, backLp);
+        TextView titleView = text("搜索", fontSize * 1.14f, foreground);
+        titleView.setTypeface(null, Typeface.BOLD);
+        header.addView(titleView, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        overlay.addView(header, new LinearLayout.LayoutParams(-1, dp(48)));
 
-        LinearLayout inputBox = row();
-        inputBox.setMinimumHeight(dp(42));
-        inputBox.setPadding(dp(12), 0, dp(4), 0);
-        inputBox.setBackground(roundedStroke(cardColor, accent, 21, 1.5f));
+        // 中间区域：底部对齐候选列表，方便单手拇指就近点选
+        addressSuggestionsScroll = new ScrollView(this);
+        addressSuggestionsScroll.setFillViewport(true);
+        addressSuggestionsScroll.setVerticalScrollBarEnabled(false);
+        addressSuggestionsBody = column();
+        addressSuggestionsBody.setGravity(Gravity.BOTTOM);
+        addressSuggestionsBody.setPadding(0, dp(8), 0, dp(8));
+        addressSuggestionsScroll.addView(addressSuggestionsBody, new ScrollView.LayoutParams(-1, -2));
+        overlay.addView(addressSuggestionsScroll, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        addressOverlayInput = input("输入网址、端口或百度搜索", fontSize);
+        // 底部悬浮多行输入卡片（不放快捷输入芯片条）
+        LinearLayout composerWrap = column();
+        composerWrap.setPadding(dp(12), dp(4), dp(12), dp(10));
+
+        LinearLayout composer = column();
+        composer.setPadding(dp(15), dp(12), dp(12), dp(10));
+        composer.setBackground(rounded(cardColor, line, 22));
+        composer.setElevation(dp(4));
+
+        LinearLayout topRow = row();
+        topRow.setGravity(Gravity.TOP);
+
+        addressOverlayInput = new EditText(this);
+        addressOverlayInput.setHint("输入网址、端口、项目路径或搜索内容");
+        addressOverlayInput.setTextSize(fontSize * 1.03f);
+        addressOverlayInput.setTextColor(foreground);
+        addressOverlayInput.setHintTextColor(muted);
         addressOverlayInput.setBackgroundColor(Color.TRANSPARENT);
-        addressOverlayInput.setPadding(0, dp(4), 0, dp(4));
-        addressOverlayInput.setGravity(Gravity.CENTER_VERTICAL);
-        addressOverlayInput.setMinHeight(dp(42));
+        addressOverlayInput.setPadding(0, dp(2), dp(6), dp(2));
+        addressOverlayInput.setGravity(Gravity.TOP | Gravity.START);
+        // 必须先设 InputType 再关闭单行模式，避免 AOSP TextView.setInputType(无 MULTI_LINE) 强制 applySingleLine(true) 覆盖多行折行。
+        addressOverlayInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        addressOverlayInput.setSingleLine(false);
+        addressOverlayInput.setHorizontallyScrolling(false);
+        addressOverlayInput.setMinLines(2);
+        addressOverlayInput.setMaxLines(4);
+        addressOverlayInput.setImeOptions(EditorInfo.IME_ACTION_GO);
+        addressOverlayInput.setSaveEnabled(false);
         addressOverlayInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
             @Override public void afterTextChanged(Editable s) {
-                addressClearBtn.setVisibility(s.length() > 0 ? View.VISIBLE : View.GONE);
+                addressClearBtn.setVisibility(s.length() > 0 ? View.VISIBLE : View.INVISIBLE);
                 renderAddressSuggestions(s.toString());
             }
         });
         submitOnEnter(addressOverlayInput);
-        inputBox.addView(addressOverlayInput, new LinearLayout.LayoutParams(0, -2, 1));
+        topRow.addView(addressOverlayInput, new LinearLayout.LayoutParams(0, -2, 1));
 
-        addressClearBtn = pillSmallIconButton(R.drawable.browser_delete, "清空输入", () -> {
+        addressClearBtn = pillSmallIconButton(R.drawable.browser_clear_circle, "清空输入", () -> {
             addressOverlayInput.setText("");
             addressOverlayInput.requestFocus();
         });
-        addressClearBtn.setVisibility(View.GONE);
-        inputBox.addView(addressClearBtn, new LinearLayout.LayoutParams(dp(32), dp(32)));
-        top.addView(inputBox, new LinearLayout.LayoutParams(0, -2, 1));
+        addressClearBtn.setPadding(dp(4), dp(4), dp(4), dp(4));
+        addressClearBtn.setVisibility(View.INVISIBLE);
+        topRow.addView(addressClearBtn, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        composer.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
 
-        Button cancelBtn = textButton("取消", this::closeAddressOverlay);
-        top.addView(cancelBtn, new LinearLayout.LayoutParams(-2, dp(40)));
-        overlay.addView(top, new LinearLayout.LayoutParams(-1, -2));
-        overlay.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
+        LinearLayout bottomRow = row();
+        bottomRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        ImageButton goBtn = new ImageButton(this);
+        goBtn.setImageResource(R.drawable.browser_arrow_right);
+        goBtn.setImageTintList(ColorStateList.valueOf(onAccent()));
+        goBtn.setContentDescription("前往或搜索");
+        goBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        goBtn.setPadding(dp(7), dp(7), dp(7), dp(7));
+        goBtn.setBackground(rippleRounded(accent, accent, 16));
+        goBtn.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            navigate(addressOverlayInput);
+        });
+        bottomRow.addView(goBtn, new LinearLayout.LayoutParams(dp(32), dp(32)));
+        composer.addView(bottomRow, marginTop(8));
 
-        HorizontalScrollView prefixScroll = new HorizontalScrollView(this);
-        prefixScroll.setHorizontalScrollBarEnabled(false);
-        prefixScroll.setPadding(dp(12), dp(10), dp(12), dp(6));
-        prefixScroll.setClipToPadding(false);
-        LinearLayout prefixRow = row();
-        for (String token : OVERLAY_PREFIXES) {
-            TextView chip = text(token.replaceFirst("^https?://", ""), fontSize * 0.80f, muted);
-            chip.setTypeface(Typeface.MONOSPACE);
-            chip.setGravity(Gravity.CENTER);
-            chip.setPadding(dp(10), 0, dp(10), 0);
-            chip.setBackground(rippleRounded(surface, line, 14));
-            chip.setOnClickListener(v -> {
-                haptics.perform(v, "haptic-click");
-                String current = addressOverlayInput.getText().toString();
-                String next = token.startsWith(":") ? BrowserAddressHelper.applyPortSuffix(current, token) : token;
-                addressOverlayInput.setText(next);
-                addressOverlayInput.setSelection(next.length());
-            });
-            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-2, dp(28));
-            cp.rightMargin = dp(6);
-            prefixRow.addView(chip, cp);
-        }
-        prefixScroll.addView(prefixRow, new HorizontalScrollView.LayoutParams(-2, -2));
-        overlay.addView(prefixScroll, new LinearLayout.LayoutParams(-1, -2));
-
-        ScrollView sugScroll = new ScrollView(this);
-        sugScroll.setFillViewport(true);
-        addressSuggestionsBody = column();
-        addressSuggestionsBody.setPadding(dp(12), dp(4), dp(12), dp(20));
-        sugScroll.addView(addressSuggestionsBody, new ScrollView.LayoutParams(-1, -2));
-        overlay.addView(sugScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        composerWrap.addView(composer, new LinearLayout.LayoutParams(-1, -2));
+        overlay.addView(composerWrap, new LinearLayout.LayoutParams(-1, -2));
         return overlay;
     }
 
@@ -1944,7 +1880,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private void renderAddressSuggestions(String rawQuery) {
         if (addressSuggestionsBody == null || session == null) return;
         addressSuggestionsBody.removeAllViews();
-        String q = rawQuery == null ? "" : rawQuery.trim().toLowerCase(Locale.ROOT);
+        String trimmed = rawQuery == null ? "" : rawQuery.replace("\r", "").replace("\n", "").trim();
+        String q = trimmed.toLowerCase(Locale.ROOT);
         List<BrowserPreferences.HistoryEntry> history = session.recentHistory(24);
         List<BrowserPreferences.HistoryEntry> matched = new ArrayList<>();
         for (BrowserPreferences.HistoryEntry e : history) {
@@ -1955,32 +1892,80 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         }
         if (matched.isEmpty()) {
             if (!q.isEmpty()) {
-                LinearLayout goRow = row();
-                goRow.setPadding(dp(12), dp(12), dp(12), dp(12));
-                goRow.setBackground(rippleRounded(cardColor, line, 12));
-                goRow.addView(tintedIcon(R.drawable.browser_search, accentTextColor), new LinearLayout.LayoutParams(dp(18), dp(18)));
-                TextView goText = text("访问或搜索：" + rawQuery.trim(), fontSize * 0.90f, foreground);
-                goText.setSingleLine(true);
-                goText.setEllipsize(TextUtils.TruncateAt.END);
-                LinearLayout.LayoutParams gtLp = new LinearLayout.LayoutParams(0, -2, 1);
-                gtLp.leftMargin = dp(10);
-                goRow.addView(goText, gtLp);
-                goRow.setOnClickListener(v -> navigate(addressOverlayInput));
-                addressSuggestionsBody.addView(goRow, new LinearLayout.LayoutParams(-1, -2));
+                addressSuggestionsBody.addView(buildSearchSuggestionRow(
+                    false, "访问或搜索：" + trimmed, "", trimmed, () -> navigate(addressOverlayInput)));
             }
             return;
         }
-        LinearLayout card = column();
-        card.setBackground(rounded(cardColor, line, 12));
-        for (int i = 0; i < matched.size(); i++) {
+        // 底部对齐排列：最近访问 / 最相关条目放最底部紧贴输入框上方，方便单手拇指触达。
+        for (int i = matched.size() - 1; i >= 0; i--) {
             BrowserPreferences.HistoryEntry entry = matched.get(i);
-            if (i > 0) card.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
-            card.addView(buildRecordItemView(entry.title, entry.url, () -> {
+            String localDisplay = workspaceDisplay(entry.url);
+            boolean isFile = !localDisplay.isEmpty();
+            String primary = recordLabel(entry.title, entry.url);
+            String secondary = isFile ? localDisplay : recordSubtitle(entry.url);
+            if (secondary.equals(primary)) secondary = "";
+            String fillValue = isFile ? localDisplay : entry.url;
+            addressSuggestionsBody.addView(buildSearchSuggestionRow(isFile, primary, secondary, fillValue, () -> {
                 closeAddressOverlay();
                 navigateSaved(entry.url);
-            }, null, true));
+            }));
         }
-        addressSuggestionsBody.addView(card, new LinearLayout.LayoutParams(-1, -2));
+        if (addressSuggestionsScroll != null && addressSuggestionsBody != null) {
+            // 使用 scrollTo 而非 fullScroll(FOCUS_DOWN)，防止 ScrollView 抢走输入框焦点打断连续输入。
+            addressSuggestionsScroll.post(() -> addressSuggestionsScroll.scrollTo(
+                0, Math.max(0, addressSuggestionsBody.getHeight() - addressSuggestionsScroll.getHeight())));
+        }
+    }
+
+    private LinearLayout buildSearchSuggestionRow(
+        boolean isFile,
+        String primary,
+        String secondary,
+        String fillValue,
+        Runnable onOpen
+    ) {
+        LinearLayout item = row();
+        item.setMinimumHeight(dp(46));
+        item.setPadding(dp(20), dp(9), dp(12), dp(9));
+        item.setBackground(ripple());
+        item.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            onOpen.run();
+        });
+
+        ImageView lead = tintedIcon(isFile ? R.drawable.browser_file : R.drawable.browser_search,
+            isFile ? accentTextColor : muted);
+        item.addView(lead, new LinearLayout.LayoutParams(dp(16), dp(16)));
+
+        LinearLayout meta = column();
+        TextView titleView = text(primary, fontSize * 0.98f, foreground);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        meta.addView(titleView);
+        if (secondary != null && !secondary.isEmpty()) {
+            TextView subView = text(secondary, fontSize * 0.78f, muted);
+            subView.setSingleLine(true);
+            subView.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-1, -2);
+            subLp.topMargin = dp(1);
+            meta.addView(subView, subLp);
+        }
+        LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(0, -2, 1);
+        metaLp.leftMargin = dp(12);
+        metaLp.rightMargin = dp(6);
+        item.addView(meta, metaLp);
+
+        ImageButton fillBtn = pillSmallIconButton(R.drawable.browser_fill_arrow, "填入输入框", () -> {
+            if (addressOverlayInput == null) return;
+            addressOverlayInput.setText(fillValue);
+            addressOverlayInput.setSelection(fillValue.length());
+            addressOverlayInput.requestFocus();
+        });
+        fillBtn.setImageTintList(ColorStateList.valueOf(foreground));
+        fillBtn.setAlpha(0.75f);
+        item.addView(fillBtn, new LinearLayout.LayoutParams(dp(32), dp(32)));
+        return item;
     }
 
     // ================= 9. 底部工具抽屉 (Bottom Sheet) =================
@@ -2017,10 +2002,10 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         sheetScroll.setClipToPadding(false);
         LinearLayout sheet = column();
 
-        // 当前页摘要与复制链接
-        LinearLayout urlCard = row();
-        urlCard.setPadding(dp(12), dp(10), dp(10), dp(10));
-        urlCard.setBackground(rounded(cardColor, line, 11));
+        // 当前页摘要与复制链接（仅网页态展示，首页打开更多抽屉时自动隐藏）
+        sheetUrlCard = row();
+        sheetUrlCard.setPadding(dp(12), dp(10), dp(10), dp(10));
+        sheetUrlCard.setBackground(rounded(cardColor, line, 11));
         LinearLayout urlMeta = column();
         sheetTitleView = text("", fontSize * 0.94f, foreground);
         sheetTitleView.setTypeface(null, Typeface.BOLD);
@@ -2031,21 +2016,21 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         sheetUrlView.setEllipsize(TextUtils.TruncateAt.END);
         urlMeta.addView(sheetTitleView);
         urlMeta.addView(sheetUrlView);
-        urlCard.addView(urlMeta, new LinearLayout.LayoutParams(0, -2, 1));
+        sheetUrlCard.addView(urlMeta, new LinearLayout.LayoutParams(0, -2, 1));
         LinearLayout.LayoutParams copyUrlLp = new LinearLayout.LayoutParams(-2, -2);
         copyUrlLp.leftMargin = dp(8);
-        urlCard.addView(miniActionButton(R.drawable.browser_copy, "复制", () -> {
+        sheetUrlCard.addView(miniActionButton(R.drawable.browser_copy, "复制", () -> {
             if (session != null && !session.url.isEmpty()) {
                 copyToClipboard("网页链接", session.url, false, "已复制当前链接");
                 closeBottomSheet();
             }
         }), copyUrlLp);
-        sheet.addView(urlCard, new LinearLayout.LayoutParams(-1, -2));
+        sheet.addView(sheetUrlCard, new LinearLayout.LayoutParams(-1, -2));
 
-        // 4 宫格高频操作
-        LinearLayout grid = row();
-        sheetBookmarkTile = sheetTile(R.drawable.browser_bookmark, "收藏", () -> {
-            if (session == null) return;
+        // 用户要求：更多菜单沿用现有结构，仅在上方 4 个高频入口中加入「网络」改为一行 5 个。
+        sheetTilesGrid = row();
+        sheetBookmarkTile = sheetTile(R.drawable.browser_bookmark, "收藏", false, () -> {
+            if (session == null || session.home) return;
             boolean before = session.bookmarked();
             session.toggleBookmark();
             Toast.makeText(this, before ? "已取消书签" : "已加入常用书签", Toast.LENGTH_SHORT).show();
@@ -2053,25 +2038,32 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         Object[] bmRefs = (Object[]) sheetBookmarkTile.getTag();
         sheetBookmarkIcon = (ImageView) bmRefs[0];
         sheetBookmarkLabel = (TextView) bmRefs[1];
-        LinearLayout reloadTile = sheetTile(R.drawable.browser_reload, "刷新", () -> {
+        sheetReloadTile = sheetTile(R.drawable.browser_reload, "刷新", false, () -> {
+            if (session == null || session.home) return;
             closeBottomSheet();
-            if (session != null) session.reload();
+            session.reload();
         });
-        LinearLayout libTile = sheetTile(R.drawable.browser_history, "书签历史", () -> {
+        LinearLayout libTile = sheetTile(R.drawable.browser_history, "书签历史", false, () -> {
             closeBottomSheet();
             openLibraryPage(false);
         });
-        LinearLayout credTile = sheetTile(R.drawable.browser_key, "账号密码", () -> {
+        sheetNetworkTile = sheetTile(R.drawable.browser_network, "网络", true, () -> {
+            closeBottomSheet();
+            openDiagnosticsPage();
+        });
+        Object[] netRefs = (Object[]) sheetNetworkTile.getTag();
+        sheetNetworkBadge = (TextView) netRefs[2];
+        LinearLayout credTile = sheetTile(R.drawable.browser_key, "账号密码", false, () -> {
             closeBottomSheet();
             openCredentialsPage(false);
         });
-        LinearLayout[] tiles = {sheetBookmarkTile, reloadTile, libTile, credTile};
+        LinearLayout[] tiles = {sheetBookmarkTile, sheetReloadTile, libTile, sheetNetworkTile, credTile};
         for (int i = 0; i < tiles.length; i++) {
             LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, -2, 1);
-            if (i > 0) tLp.leftMargin = dp(8);
-            grid.addView(tiles[i], tLp);
+            if (i > 0) tLp.leftMargin = dp(6);
+            sheetTilesGrid.addView(tiles[i], tLp);
         }
-        sheet.addView(grid, marginTop(12));
+        sheet.addView(sheetTilesGrid, marginTop(12));
 
         // UA 三段直切卡片（1 步切换，无需进设置页）
         LinearLayout uaBox = column();
@@ -2093,7 +2085,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         }), new LinearLayout.LayoutParams(0, -2, 1));
         LinearLayout.LayoutParams exitLp = new LinearLayout.LayoutParams(0, -2, 1);
         exitLp.leftMargin = dp(8);
-        footRow.addView(sheetFootButton(R.drawable.browser_chat_back, "返回 Elves 会话", this::finish), exitLp);
+        footRow.addView(sheetFootButton(R.drawable.browser_chat_back, "返回 Elves 会话", this::exitToMainSession), exitLp);
         sheet.addView(footRow, marginTop(12));
 
         sheetScroll.addView(sheet, new ScrollView.LayoutParams(-1, -2));
@@ -2111,23 +2103,33 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         applyUiTransition(uiState.closeBottomSheet());
     }
 
-    private LinearLayout sheetTile(int iconRes, String label, Runnable action) {
+    private LinearLayout sheetTile(int iconRes, String label, boolean withBadge, Runnable action) {
         LinearLayout tile = column();
         tile.setGravity(Gravity.CENTER);
-        tile.setPadding(dp(4), dp(12), dp(4), dp(12));
+        tile.setPadding(dp(2), dp(11), dp(2), dp(11));
         tile.setBackground(rippleRounded(cardColor, line, 12));
         tile.setOnClickListener(v -> {
+            if (!v.isEnabled()) return;
             haptics.perform(v, "haptic-click");
             action.run();
         });
+        FrameLayout iconHost = new FrameLayout(this);
         ImageView iv = tintedIcon(iconRes, foreground);
-        tile.addView(iv, new LinearLayout.LayoutParams(dp(20), dp(20)));
-        TextView tv = text(label, fontSize * 0.80f, foreground);
+        iconHost.addView(iv, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+        TextView badge = null;
+        if (withBadge) {
+            badge = createErrorBadgeView();
+            FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+            iconHost.addView(badge, bLp);
+        }
+        tile.addView(iconHost, new LinearLayout.LayoutParams(dp(40), dp(22)));
+        TextView tv = text(label, Math.min(fontSize * 0.74f, 11f), foreground);
         tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        lp.topMargin = dp(6);
+        lp.topMargin = dp(5);
         tile.addView(tv, lp);
-        tile.setTag(new Object[]{iv, tv});
+        tile.setTag(new Object[]{iv, tv, badge});
         return tile;
     }
 
@@ -2154,15 +2156,38 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
 
     private void renderBottomSheetContent() {
         if (session == null) return;
-        String title = session.pageTitle();
-        sheetTitleView.setText(title.isEmpty() ? displayAddress(session.url) : title);
-        sheetUrlView.setText(session.url);
-        boolean bm = session.bookmarked();
+        boolean onWeb = !session.home;
+        sheetUrlCard.setVisibility(onWeb ? View.VISIBLE : View.GONE);
+        if (sheetTilesGrid != null && sheetTilesGrid.getLayoutParams() instanceof LinearLayout.LayoutParams gLp) {
+            int desiredTop = onWeb ? dp(12) : 0;
+            if (gLp.topMargin != desiredTop) {
+                gLp.topMargin = desiredTop;
+                sheetTilesGrid.setLayoutParams(gLp);
+            }
+        }
+        if (onWeb) {
+            String title = session.pageTitle();
+            sheetTitleView.setText(title.isEmpty() ? displayAddress(session.url) : title);
+            String localDisplay = workspaceDisplay(session.url);
+            sheetUrlView.setText(localDisplay.isEmpty() ? session.url : localDisplay);
+        }
+
+        boolean bm = onWeb && session.bookmarked();
+        sheetBookmarkTile.setEnabled(onWeb);
+        sheetBookmarkTile.setAlpha(onWeb ? 1f : 0.36f);
         sheetBookmarkIcon.setImageResource(bm ? R.drawable.browser_bookmark_filled : R.drawable.browser_bookmark);
         sheetBookmarkIcon.setImageTintList(ColorStateList.valueOf(bm ? accentTextColor : foreground));
         sheetBookmarkLabel.setText(bm ? "已收藏" : "收藏");
         sheetBookmarkLabel.setTextColor(bm ? accentTextColor : foreground);
         sheetBookmarkTile.setBackground(rippleRounded(bm ? accentSoftColor : cardColor, bm ? accent : line, 12));
+
+        sheetReloadTile.setEnabled(onWeb);
+        sheetReloadTile.setAlpha(onWeb ? 1f : 0.36f);
+
+        int errCount = session.diagnosticErrorCount();
+        updateErrorBadge(sheetNetworkBadge, errCount);
+        sheetNetworkTile.setBackground(rippleRounded(errCount > 0 ? errBoxBg : cardColor,
+            errCount > 0 ? errBoxLine : line, 12));
         renderSettings();
     }
 
@@ -2288,8 +2313,13 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private void navigate(EditText input) {
         if (!ready || session == null) return;
         try {
-            String value = input.getText().toString();
+            String value = input.getText().toString().replace("\r", "").replace("\n", "");
+            boolean wasHome = session.home;
             session.navigate(value);
+            if (wasHome) {
+                session.setWebEnteredFromHome(true);
+                uiState.markWebEnteredFromHome(true);
+            }
             applyUiTransition(uiState.closeAddressOverlay());
         } catch (IllegalArgumentException invalid) {
             input.setError(invalid.getMessage());
@@ -2299,7 +2329,12 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private void navigateSaved(String target) {
         if (!ready || session == null || target == null || target.isEmpty()) return;
         try {
+            boolean wasHome = session.home;
             session.navigate(target);
+            if (wasHome) {
+                session.setWebEnteredFromHome(true);
+                uiState.markWebEnteredFromHome(true);
+            }
             applyUiTransition(uiState.navigateSavedTarget());
         } catch (IllegalArgumentException invalid) {
             Toast.makeText(this, invalid.getMessage(), Toast.LENGTH_SHORT).show();
@@ -2353,31 +2388,23 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         applyWindowInsets();
 
         int errCount = session == null ? 0 : session.diagnosticErrorCount();
-        updateErrorBadge(webNetworkBadge, errCount);
-        updateErrorBadge(appNetworkBadge, errCount);
+        updateErrorBadge(webMoreBadge, errCount);
+        updateErrorBadge(appMoreBadge, errCount);
 
         styleNavItem(appHomeTab, viewState.showHome(), ready, true);
         styleNavItem(appLibraryTab, viewState.showLibraryPage(), ready, true);
-        styleNavItem(appNetworkTab, viewState.showDiagnosticsPage(), ready, true);
-        styleNavItem(appSettingsTab, viewState.showSettingsPage(), ready, true);
+        styleNavItem(appMoreTab, viewState.showSheetOverlay(), ready, true);
 
         if (session != null) {
             if (viewState.showWeb()) {
-                boolean localFile = !BrowserRoutePolicy.workspaceViewDisplay(session.url).isEmpty();
-                pillLeadIcon.setImageResource(localFile ? R.drawable.browser_shield : R.drawable.browser_network);
+                boolean localFile = !workspaceDisplay(session.url).isEmpty();
+                pillLeadIcon.setImageResource(localFile ? R.drawable.browser_file : R.drawable.browser_network);
                 pillLeadIcon.setImageTintList(ColorStateList.valueOf(localFile ? accentTextColor : okFg));
                 pillAddressText.setText(displayAddress(session.url));
-                boolean bm = session.bookmarked();
-                pillBookmarkButton.setImageResource(bm ? R.drawable.browser_bookmark_filled : R.drawable.browser_bookmark);
-                pillBookmarkButton.setImageTintList(ColorStateList.valueOf(bm ? accentTextColor : muted));
-                pillBookmarkButton.setContentDescription(bm ? "取消当前页书签" : "收藏当前页");
                 pillReloadButton.setImageResource(session.progress < 100 ? R.drawable.browser_delete : R.drawable.browser_reload);
                 pillReloadButton.setContentDescription(session.progress < 100 ? "停止加载" : "刷新网页");
-                styleNavItem(webBackBtn, false, ready && session.canGoBack(), false);
-                styleNavItem(webForwardBtn, false, ready && session.canGoForward(), false);
-                styleNavItem(webHomeBtn, false, ready, false);
-                styleNavItem(webNetworkBtn, false, ready, false);
-                styleNavItem(webMoreBtn, false, ready, false);
+                webMoreBtn.setEnabled(ready);
+                webMoreBtn.setAlpha(ready ? 1f : 0.36f);
             }
             if (!session.error.isEmpty() && viewState.showWeb()) {
                 showErrorState("无法连接到该页面",
@@ -2425,8 +2452,10 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         }
         if (sheetOverlay != null) {
             if (viewState.showSheetOverlay() && session != null) {
+                boolean opening = sheetOverlay.getVisibility() != View.VISIBLE;
                 renderBottomSheetContent();
                 sheetOverlay.setVisibility(View.VISIBLE);
+                if (opening && sheetScroll != null) sheetScroll.scrollTo(0, 0);
             } else {
                 sheetOverlay.setVisibility(View.GONE);
             }
@@ -2464,13 +2493,31 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             if (session.view.getParent() instanceof ViewGroup parent) parent.removeView(session.view);
             webContainer.addView(session.view, new FrameLayout.LayoutParams(-1, -1));
             ready = true;
-            String pendingUrl = initialUrl;
-            initialUrl = "";
-            if (!pendingUrl.isEmpty()) {
-                try { session.navigate(pendingUrl); }
-                catch (IllegalArgumentException invalid) {
-                    Toast.makeText(this, invalid.getMessage(), Toast.LENGTH_SHORT).show();
+            if (!launchIntentApplied) {
+                launchIntentApplied = true;
+                String pendingThreadId = initialThreadId;
+                initialThreadId = "";
+                String pendingUrl = initialUrl;
+                initialUrl = "";
+                if (!pendingUrl.isEmpty()) {
+                    if (!pendingThreadId.isEmpty()) session.setWorkspaceThreadId(pendingThreadId);
+                    session.setWebEnteredFromHome(false);
+                    uiState.markWebEnteredFromHome(false);
+                    try { session.navigate(pendingUrl); }
+                    catch (IllegalArgumentException invalid) {
+                        Toast.makeText(this, invalid.getMessage(), Toast.LENGTH_SHORT).show();
+                    }
+                } else {
+                    if (!pendingThreadId.isEmpty()) {
+                        session.setWorkspaceThreadId(pendingThreadId);
+                    } else {
+                        // 从新建会话等无工作区入口打开浏览器时清空旧会话绑定，防止串读上一会话工作区。
+                        session.clearWorkspaceThreadId();
+                    }
+                    uiState.markWebEnteredFromHome(session.isWebEnteredFromHome());
                 }
+            } else {
+                uiState.markWebEnteredFromHome(session.isWebEnteredFromHome());
             }
             deliverFileResult();
             render();
@@ -2641,15 +2688,48 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         super.onDestroy();
     }
 
-    // 用户明确要求：系统返回手势与返回键不回退浏览器上一页，而是直接退出内置浏览器返回主会话。
+    // 一键退出内置浏览器返回 Elves 主会话（由首页顶栏与网页单行底栏左侧「会话」按钮直接触发）。
     private void exitToMainSession() {
         hideKeyboard();
         finish();
     }
 
+    // 用户确认的全场景系统返回键分层策略：
+    // 1. 模态认证/确认弹窗禁用返回；2. 搜索/更多浮层关闭；3. 二级内页回宿主页（凭据页由设置进入则先回设置）；
+    // 4. 网页态优先回退上一网页地址，退无可退时若由首页进入则回首页，否则直接回 Elves 会话；5. 首页直接回 Elves 会话。
+    private void handleSystemBack() {
+        if ((authDialog != null && authDialog.isShowing())
+            || (activeDialog != null && activeDialog.isShowing())) {
+            return;
+        }
+        boolean sessionReady = ready && session != null;
+        boolean sessionHome = !sessionReady || session.home;
+        boolean canGoBack = sessionReady && !sessionHome && session.canGoBack();
+        BrowserUiState.BackDecision decision = uiState.handleSystemBack(sessionReady, sessionHome, canGoBack);
+        if (decision.shouldHideKeyboard()) hideKeyboard();
+        switch (decision.action()) {
+            case CLOSE_ADDRESS_OVERLAY, CLOSE_BOTTOM_SHEET, CLOSE_SUB_PAGE -> render();
+            case WEB_BACK -> {
+                if (session == null || !session.back()) {
+                    if (session != null && uiState.consumeWebEnteredFromHome()) {
+                        session.showHome();
+                        render();
+                    } else {
+                        finish();
+                    }
+                }
+            }
+            case RETURN_HOME -> {
+                if (session != null) session.showHome();
+                render();
+            }
+            case EXIT_SESSION -> finish();
+        }
+    }
+
     @SuppressWarnings("deprecation")
     @Override public void onBackPressed() {
-        exitToMainSession();
+        handleSystemBack();
     }
 
     @SuppressWarnings("deprecation")
@@ -2669,7 +2749,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             open.run();
         });
 
-        boolean isFile = !BrowserRoutePolicy.workspaceViewDisplay(target).isEmpty();
+        boolean isFile = !workspaceDisplay(target).isEmpty();
         boolean isLocal = !isFile && (target.contains("localhost") || target.contains("127.0.0.1") || target.contains("192.168."));
         FrameLayout badge = new FrameLayout(this);
         badge.setBackground(rounded(isFile ? okBg : isLocal ? accentSoftColor : surface,
@@ -2922,9 +3002,14 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         return target;
     }
 
+    private String workspaceDisplay(String address) {
+        if (session == null || address == null || address.isEmpty()) return "";
+        return BrowserRoutePolicy.workspaceViewDisplay(session.serviceOrigin(), address);
+    }
+
     private String displayAddress(String address) {
         if (address == null || address.isEmpty()) return "";
-        String localFile = BrowserRoutePolicy.workspaceViewDisplay(address);
+        String localFile = workspaceDisplay(address);
         if (!localFile.isEmpty()) return localFile;
         Uri uri = Uri.parse(address);
         if ("www.baidu.com".equals(uri.getHost()) && "/s".equals(uri.getPath())

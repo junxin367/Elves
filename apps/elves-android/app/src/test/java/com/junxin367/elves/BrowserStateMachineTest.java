@@ -30,8 +30,11 @@ public final class BrowserStateMachineTest {
         testUiStateSheetCloseOnUaSwitch();
         testUiStateOverlayMutualExclusionAndAutoClose();
         testUiStateKeyboardHideAndSubPageBack();
+        testUiStateLayeredSystemBackMatrix();
         testUiStateInvalidatedResetsEverything();
         testAddressHelperPortSuffixCurlAndFirstGlyph();
+        testWorkspacePreviewCrossDirectoryAssetsAndIsolation();
+        testRoutePolicyRelativeLocalFileDetection();
         System.out.println("BrowserStateMachineTest: ALL " + passed + " tests passed.");
     }
 
@@ -476,18 +479,90 @@ public final class BrowserStateMachineTest {
     private static void testUiStateOverlayMutualExclusionAndAutoClose() {
         BrowserUiState ui = new BrowserUiState();
         ui.openBottomSheet();
-        check(ui.project(false).showSheetOverlay(), "抽屉已打开");
+        check(ui.project(false).showSheetOverlay(), "网页态抽屉已打开");
 
         // 打开地址层自动关闭抽屉
         ui.openAddressOverlay();
         BrowserUiState.Projection addr = ui.project(false);
         check(addr.showAddressOverlay() && !addr.showSheetOverlay(), "地址层与抽屉必须互斥");
 
-        // 网页退回首页时若抽屉处于打开态，投影自动关闭抽屉
+        // 首页同样支持底部「更多」抽屉（首页底部 3 项：首页 / 书签 / 更多）
         ui.openBottomSheet();
         BrowserUiState.Projection onHome = ui.project(true);
-        check(!onHome.showSheetOverlay() && onHome.showHome(), "回到首页后投影必须自动收起抽屉");
-        checkEquals(BrowserUiState.Overlay.NONE, ui.overlay(), "自动收起后状态同步回 NONE");
+        check(onHome.showSheetOverlay() && onHome.showHome() && onHome.showAppNavBar() && !onHome.showWebBottomBar(),
+            "首页打开更多抽屉时必须保留首页 3 项底栏并展示抽屉");
+
+        // 切入二级内页时自动收起抽屉与底栏
+        ui.openSettings();
+        BrowserUiState.Projection onSettings = ui.project(true);
+        check(!onSettings.showSheetOverlay() && !onSettings.showBottomChrome() && onSettings.showSettingsPage(),
+            "进入二级内页时必须收起抽屉与底栏");
+        checkEquals(BrowserUiState.Overlay.NONE, ui.overlay(), "切入二级页后浮层状态回到 NONE");
+        passed++;
+    }
+
+    private static void testUiStateLayeredSystemBackMatrix() {
+        BrowserUiState ui = new BrowserUiState();
+
+        // 1. 会话未就绪/失效态按系统返回键直接退出回会话
+        BrowserUiState.BackDecision notReady = ui.handleSystemBack(false, true, false);
+        checkEquals(BrowserUiState.BackAction.EXIT_SESSION, notReady.action(), "未就绪态按返回键应直接退回会话");
+
+        // 2. 首页浮层（搜索层 / 更多抽屉）优先关闭浮层，不直接退出
+        ui.openAddressOverlay();
+        BrowserUiState.BackDecision closeAddr = ui.handleSystemBack(true, true, false);
+        checkEquals(BrowserUiState.BackAction.CLOSE_ADDRESS_OVERLAY, closeAddr.action(), "搜索层按返回键应关闭搜索层");
+        check(closeAddr.shouldHideKeyboard(), "关闭搜索层应收起软键盘");
+        checkEquals(BrowserUiState.Overlay.NONE, ui.overlay(), "搜索层关闭后状态为 NONE");
+
+        ui.openBottomSheet();
+        BrowserUiState.BackDecision closeSheet = ui.handleSystemBack(true, true, false);
+        checkEquals(BrowserUiState.BackAction.CLOSE_BOTTOM_SHEET, closeSheet.action(), "更多抽屉按返回键应关闭抽屉");
+        checkEquals(BrowserUiState.Overlay.NONE, ui.overlay(), "抽屉关闭后状态为 NONE");
+
+        // 3. 二级内页按系统返回键逐级回退（凭据页由设置进入 → 设置 → 首页/网页）
+        ui.openCredentials(true);
+        checkEquals(BrowserUiState.BackAction.CLOSE_SUB_PAGE,
+            ui.handleSystemBack(true, true, false).action(), "设置进入的凭据页返回应回设置页");
+        checkEquals(BrowserUiState.Page.SETTINGS, ui.page(), "应回到设置页");
+        checkEquals(BrowserUiState.BackAction.CLOSE_SUB_PAGE,
+            ui.handleSystemBack(true, true, false).action(), "设置页返回应回宿主首页");
+        checkEquals(BrowserUiState.Page.HOME_OR_WEB, ui.page(), "应回到主视图");
+
+        // 4. 首页按系统返回键直接退回 Elves 会话
+        checkEquals(BrowserUiState.BackAction.EXIT_SESSION,
+            ui.handleSystemBack(true, true, false).action(), "首页按返回键应退回 Elves 会话");
+
+        // 5. 由首页进入网页：优先回退上一网页地址 → 退无可退时回到首页 → 首页再按退回会话
+        ui.markWebEnteredFromHome(true);
+        checkEquals(BrowserUiState.BackAction.WEB_BACK,
+            ui.handleSystemBack(true, false, true).action(), "网页可后退时应优先回退上一网页地址");
+        check(ui.isWebEnteredFromHome(), "网页内后退不得过早清除首页来源标记");
+        checkEquals(BrowserUiState.BackAction.RETURN_HOME,
+            ui.handleSystemBack(true, false, false).action(), "由首页进入且退无可退时应返回浏览器首页");
+        check(!ui.isWebEnteredFromHome(), "退回首页后应消费首页来源标记");
+        checkEquals(BrowserUiState.BackAction.EXIT_SESSION,
+            ui.handleSystemBack(true, true, false).action(), "退回首页后再按返回键应退回会话");
+
+        // 6. 从 Elves 会话直达链接进入网页：优先回退上一网页地址 → 退无可退时直接退回会话（不绕道首页）
+        ui.markWebEnteredFromHome(false);
+        checkEquals(BrowserUiState.BackAction.WEB_BACK,
+            ui.handleSystemBack(true, false, true).action(), "直达链接子页仍优先网页后退");
+        checkEquals(BrowserUiState.BackAction.EXIT_SESSION,
+            ui.handleSystemBack(true, false, false).action(), "直达链接退无可退时应直接退回 Elves 会话");
+
+        // 7. 网页态打开二级内页（如书签/网络）再按返回键应回到当前网页而非退出
+        ui.openDiagnostics();
+        checkEquals(BrowserUiState.BackAction.CLOSE_SUB_PAGE,
+            ui.handleSystemBack(true, false, true).action(), "网页打开的网络诊断页按返回键应回网页");
+        checkEquals(BrowserUiState.Page.HOME_OR_WEB, ui.page(), "应回到网页宿主态");
+
+        // 8. 模拟 Activity 重建：按共享 BrowserSession 保留的 webEnteredFromHome 重新同步后，按返回键仍退回首页
+        BrowserUiState recreated = new BrowserUiState();
+        recreated.markWebEnteredFromHome(true);
+        checkEquals(BrowserUiState.BackAction.RETURN_HOME,
+            recreated.handleSystemBack(true, false, false).action(),
+            "Activity 重建同步共享会话来源标记后，网页退无可退仍应回首页");
         passed++;
     }
 
@@ -553,6 +628,113 @@ public final class BrowserStateMachineTest {
         checkEquals("\uD83D\uDE80", BrowserAddressHelper.firstGlyph("\uD83D\uDE80Elves"),
             "Emoji 代理对首字不得截断为半个 char");
         checkEquals("W", BrowserAddressHelper.firstGlyph(""), "空标题回退 W");
+        passed++;
+    }
+
+    private static void testWorkspacePreviewCrossDirectoryAssetsAndIsolation() {
+        String serviceOrigin = "https://harness.example";
+        String owner = "device-owner-1";
+
+        // 1. 工作区相对路径：temp/permission-menu-preview.html 引用 ../assets/harness/style.css
+        String relHtml = serviceOrigin + "/api/workspace/view/t1/temp/permission-menu-preview.html";
+        WorkspacePreview relPreview = WorkspacePreview.create(serviceOrigin, owner, relHtml);
+        check(relPreview != null, "工作区相对路径 HTML 应创建隔离预览");
+        String relBrowserUrl = relPreview.browserUrl(relHtml);
+        checkEquals(relPreview.origin + "/temp/permission-menu-preview.html", relBrowserUrl,
+            "相对路径 HTML 应保留工作区目录层级");
+        String relCssBrowser = relPreview.origin + "/assets/harness/style.css";
+        check(relPreview.accepts(relCssBrowser, "GET"), "应允许同会话工作区跨目录 CSS 静态资源");
+        checkEquals(serviceOrigin + "/api/workspace/view/t1/assets/harness/style.css",
+            relPreview.sourceUrl(relCssBrowser), "应正确还原 ../ 归约后的工作区样式路径");
+
+        // 2. Windows 绝对路径：盘符固化在 sourceRoot，虚拟路径保留目录层级且不含冒号
+        String winHtml = serviceOrigin + "/api/workspace/view/t1/E%3A/code/repo/temp/permission-menu-preview.html";
+        WorkspacePreview winPreview = WorkspacePreview.create(serviceOrigin, owner, winHtml);
+        check(winPreview != null, "Windows 绝对路径 HTML 应创建隔离预览");
+        checkEquals(winPreview.origin + "/code/repo/temp/permission-menu-preview.html",
+            winPreview.browserUrl(winHtml), "Windows 绝对路径应剥离盘符并保留目录层级");
+        String winCssBrowser = winPreview.origin + "/code/repo/assets/harness/style.css";
+        check(winPreview.accepts(winCssBrowser, "GET"), "Windows 绝对路径应允许跨目录 CSS 资源");
+        checkEquals(serviceOrigin + "/api/workspace/view/t1/E%3A/code/repo/assets/harness/style.css",
+            winPreview.sourceUrl(winCssBrowser), "Windows 绝对路径应正确还原盘符与目标路径");
+
+        // 3. Linux 绝对路径与 WSL UNC 路径
+        String linuxHtml = serviceOrigin + "/api/workspace/view/t1/%2Fmnt/e/repo/temp/preview.html";
+        WorkspacePreview linuxPreview = WorkspacePreview.create(serviceOrigin, owner, linuxHtml);
+        check(linuxPreview != null, "Linux 绝对路径应创建隔离预览");
+        checkEquals(linuxPreview.origin + "/mnt/e/repo/temp/preview.html", linuxPreview.browserUrl(linuxHtml),
+            "Linux 绝对路径应保留完整层级");
+        checkEquals(serviceOrigin + "/api/workspace/view/t1/%2Fmnt/e/repo/assets/style.css",
+            linuxPreview.sourceUrl(linuxPreview.origin + "/mnt/e/repo/assets/style.css"),
+            "Linux 绝对路径应还原跨目录静态资源");
+
+        String uncHtml = serviceOrigin + "/api/workspace/view/t1/%2F%2Fwsl.localhost/Ubuntu/home/u/repo/temp/a.html";
+        WorkspacePreview uncPreview = WorkspacePreview.create(serviceOrigin, owner, uncHtml);
+        check(uncPreview != null, "WSL UNC 路径应创建隔离预览");
+        checkEquals(uncPreview.origin + "/home/u/repo/temp/a.html", uncPreview.browserUrl(uncHtml),
+            "WSL UNC 应固化 server/share 仅暴露内部目录");
+        checkEquals(serviceOrigin + "/api/workspace/view/t1/%2F%2Fwsl.localhost/Ubuntu/home/u/repo/assets/a.css",
+            uncPreview.sourceUrl(uncPreview.origin + "/home/u/repo/assets/a.css"),
+            "WSL UNC 应还原跨目录静态资源");
+
+        // 4. 安全防线：隐藏目录、非网页后缀、ADS、非 GET 与嵌套编码仍严格拒绝
+        check(!relPreview.accepts(relPreview.origin + "/.git/config", "GET"), "必须拒绝隐藏目录");
+        check(!relPreview.accepts(relPreview.origin + "/.env.json", "GET"), "必须拒绝隐藏文件");
+        check(!relPreview.accepts(relPreview.origin + "/Cargo.toml", "GET"), "必须拒绝非网页资源扩展名");
+        check(!relPreview.accepts(relPreview.origin + "/assets/style.css:ads", "GET"), "必须拒绝 Windows ADS");
+        check(!relPreview.accepts(relCssBrowser, "POST"), "必须拒绝非 GET 请求");
+        check(!relPreview.accepts(relPreview.origin + "/%2e%2e/assets/style.css", "GET"), "必须拒绝嵌套目录穿越");
+        passed++;
+    }
+
+    private static void testRoutePolicyRelativeLocalFileDetection() {
+        check(BrowserRoutePolicy.isLocalFileInput("temp/permission-menu-preview.html"),
+            "应识别 temp/permission-menu-preview.html 为本地相对路径");
+        check(BrowserRoutePolicy.isLocalFileInput("./temp/permission-menu-preview.html"),
+            "应识别 ./ 前缀本地相对路径");
+        check(BrowserRoutePolicy.isLocalFileInput("temp\\permission-menu-preview.html"),
+            "应识别 Windows 反斜杠相对路径");
+        check(BrowserRoutePolicy.isLocalFileInput("preview.html"),
+            "应识别根目录单段 HTML 文件名");
+        check(!BrowserRoutePolicy.isLocalFileInput("example.com/index.html"),
+            "带点域名不得误判为本地相对路径");
+        check(!BrowserRoutePolicy.isLocalFileInput("localhost/index.html"),
+            "localhost 不得误判为本地相对路径");
+        check(!BrowserRoutePolicy.isLocalFileInput("localhost:5173/temp/preview.html"),
+            "带端口主机不得误判为本地相对路径");
+        check(!BrowserRoutePolicy.isLocalFileInput("192.168.1.1/index.html"),
+            "IPv4 地址不得误判为本地相对路径");
+        check(!BrowserRoutePolicy.isLocalFileInput("myserver/dashboard"),
+            "无后缀内网主机路径不得误判为本地相对路径");
+        check(!BrowserRoutePolicy.isLocalFileInput("../secret.html"),
+            "目录穿越路径不得被识别为合法本地相对路径");
+        check(!BrowserRoutePolicy.isLocalFileInput("./temp/preview.html#top"),
+            "./ 前缀带 #fragment 不得被误判为本地相对路径");
+        check(!BrowserRoutePolicy.isLocalFileInput("./temp/preview.html?v=1"),
+            "./ 前缀带 ?query 不得被误判为本地相对路径");
+        checkEquals("https://harness.example/api/workspace/view/t1/temp/permission-menu-preview.html",
+            BrowserRoutePolicy.workspaceViewUrl("https://harness.example", "t1", "temp/permission-menu-preview.html"),
+            "相对路径应正确编码为工作区预览接口 URL");
+        checkEquals("https://harness.example/api/workspace/view/t1/temp/permission-menu-preview.html",
+            BrowserRoutePolicy.workspaceViewUrl("https://harness.example", "t1", "./temp/permission-menu-preview.html"),
+            "./ 前缀相对路径应归一化为干净的工作区预览接口 URL");
+
+        // 同源工作区 URL 校验：拒绝外部站点伪造 /api/workspace/view/... 欺骗本地文件展示或劫持 threadId
+        String validWorkspaceUrl = "https://harness.example/api/workspace/view/t1/temp/permission-menu-preview.html";
+        String spoofWorkspaceUrl = "https://evil.example/api/workspace/view/hijack_id/login.html";
+        check(BrowserRoutePolicy.isWorkspaceViewUrl("https://harness.example", validWorkspaceUrl),
+            "同源工作区预览 URL 应通过校验");
+        checkEquals("t1", BrowserRoutePolicy.workspaceViewThread("https://harness.example", validWorkspaceUrl),
+            "同源工作区预览 URL 应提取正确 threadId");
+        checkEquals("temp/permission-menu-preview.html",
+            BrowserRoutePolicy.workspaceViewDisplay("https://harness.example", validWorkspaceUrl),
+            "同源工作区预览 URL 应还原相对显示路径");
+        check(!BrowserRoutePolicy.isWorkspaceViewUrl("https://harness.example", spoofWorkspaceUrl),
+            "外部域名伪造 /api/workspace/view/ 必须被拒绝");
+        checkEquals("", BrowserRoutePolicy.workspaceViewThread("https://harness.example", spoofWorkspaceUrl),
+            "外部域名伪造路径不得提取 threadId");
+        checkEquals("", BrowserRoutePolicy.workspaceViewDisplay("https://harness.example", spoofWorkspaceUrl),
+            "外部域名伪造路径不得显示为本地文件");
         passed++;
     }
 

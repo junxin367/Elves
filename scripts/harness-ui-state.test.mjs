@@ -9282,6 +9282,81 @@ test("设置页默认权限模式菜单复用会话区权限菜单配置，公�
   assert.doesNotMatch(css, /\.composer-permissions-popup \.popup-option-label small\{text-wrap:pretty\}/);
 });
 
+test("Android 内置浏览器打开入口支持传递当前会话 threadId 并优先传工作区相对路径", async () => {
+  const [platformSrc, shellSrc, localFilesSrc, previewJava, routeJava, sessionJava, activityJava, mainJava] = await Promise.all([
+    readFile(new URL("../assets/harness/platform.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/local-files.js", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/WorkspacePreview.java", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserRoutePolicy.java", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserSession.java", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserActivity.java", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url), "utf8")
+  ]);
+  assert.match(shellSrc, /return openAndroidBrowser\("", \{ threadId \}\);/);
+  assert.match(localFilesSrc, /typeof isAndroidContainer === "function" && isAndroidContainer\(\)\s+&& capabilities\?\.outsideWorkspace !== true && capabilities\?\.workspaceRelativePath/);
+  assert.match(previewJava, /resolveRootSegments\(WorkspaceDocumentClient\.ParsedWorkspacePath parsed\)/);
+  assert.match(routeJava, /static boolean isRelativeLocalFileInput\(String input\)/);
+  assert.match(sessionJava, /void setWorkspaceThreadId\(String threadId\)/);
+  assert.match(sessionJava, /void clearWorkspaceThreadId\(\)/);
+  assert.match(activityJava, /session\.setWorkspaceThreadId\(pendingThreadId\)/);
+  assert.match(mainJava, /parameters\.putString\("threadId", threadId\)/);
+
+  // 实际运行 openAndroidBrowser 验证桥接载荷结构（无 initialUrl 时带 threadId，有 initialUrl 时不重复带 threadId）
+  const sent = [];
+  const listeners = new Set();
+  const prevElvesAndroid = globalThis.ElvesAndroid;
+  const prevLocation = globalThis.location;
+  const prevNavigator = globalThis.navigator;
+  const prevWindow = globalThis.window;
+  try {
+    globalThis.ElvesAndroid = {
+      addEventListener(type, fn) { if (type === "message") listeners.add(fn); },
+      removeEventListener(type, fn) { if (type === "message") listeners.delete(fn); },
+      postMessage(raw) {
+        const msg = JSON.parse(raw);
+        sent.push(msg);
+        if (msg.type === "app-info") {
+          for (const fn of [...listeners]) {
+            fn({ data: JSON.stringify({ type: "app-info", versionName: "1.0.0", versionCode: 1, updateSupported: true, browserVersion: 1 }) });
+          }
+        } else if (msg.type === "browser-open") {
+          for (const fn of [...listeners]) {
+            fn({ data: JSON.stringify({ type: "browser-open-result", requestId: msg.requestId, ok: true }) });
+          }
+        }
+        return true;
+      }
+    };
+    Object.defineProperty(globalThis, "location", { value: new URL("https://harness.example/"), configurable: true });
+    Object.defineProperty(globalThis, "navigator", { value: { userAgent: "ElvesAndroid/1.0" }, configurable: true });
+    globalThis.window = globalThis;
+
+    const platform = await import(new URL(`../assets/harness/platform.js?t=${Date.now()}`, import.meta.url));
+    await platform.openAndroidBrowser("", { threadId: "thread_42" });
+    await platform.openAndroidBrowser("/api/workspace/view/thread_42/temp/preview.html", { threadId: "thread_42" });
+    await platform.openAndroidBrowser("", { threadId: "" });
+
+    const opens = sent.filter(m => m.type === "browser-open");
+    assert.equal(opens.length, 3);
+    assert.equal(opens[0].threadId, "thread_42");
+    assert.equal("initialUrl" in opens[0], false);
+    assert.equal(opens[1].initialUrl, "https://harness.example/api/workspace/view/thread_42/temp/preview.html");
+    assert.equal("threadId" in opens[1], false);
+    assert.equal("threadId" in opens[2], false);
+    assert.equal("initialUrl" in opens[2], false);
+  } finally {
+    if (prevElvesAndroid === undefined) delete globalThis.ElvesAndroid;
+    else globalThis.ElvesAndroid = prevElvesAndroid;
+    if (prevLocation === undefined) delete globalThis.location;
+    else Object.defineProperty(globalThis, "location", { value: prevLocation, configurable: true });
+    if (prevNavigator === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true });
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
 function composerPermissionHarness({ creating = false, backend = "codex" } = {}) {
   const attributes = new Map(), requests = [], notices = [];
   const button = { dataset: {}, value: "", disabled: false,

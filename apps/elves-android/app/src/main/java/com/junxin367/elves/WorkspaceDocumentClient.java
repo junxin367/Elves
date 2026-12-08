@@ -190,7 +190,7 @@ final class WorkspaceDocumentClient implements AutoCloseable {
 
     Document loadPreview(WorkspacePreview preview, String browserUrl, String cookie,
         String userAgent, BooleanSupplier stillAuthorized) throws IOException {
-        if (!preview.accepts(browserUrl, "GET")) throw new IOException("文件资源不属于当前预览目录");
+        if (!preview.accepts(browserUrl, "GET")) throw new IOException("文件资源不属于当前预览范围");
         return read(preview.serviceOrigin, preview.sourceUrl(browserUrl), cookie, userAgent, stillAuthorized);
     }
 

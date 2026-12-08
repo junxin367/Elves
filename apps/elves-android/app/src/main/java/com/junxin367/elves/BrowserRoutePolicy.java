@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /** Local-address helpers used for URL normalization and external-link routing. */
 final class BrowserRoutePolicy {
@@ -16,6 +17,11 @@ final class BrowserRoutePolicy {
     static final String PROXY_FALLBACK_HOST = "127.0.0.1";
     private static final List<String> LOCAL_SUFFIXES =
         List.of("localhost", "local", "lan", "home.arpa");
+    // 用户要求内置浏览器支持直接输入工作区相对路径（如 temp/permission-menu-preview.html、./docs/index.html）；
+    // 带多段路径时首段须非域名/IP/端口/localhost 且末尾为可浏览网页/图片扩展名，避免误拦截普通网站与内网主机。
+    private static final Set<String> RELATIVE_FILE_EXTENSIONS = Set.of(
+        "html", "htm", "xhtml", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "bmp");
+    private static final Set<String> SINGLE_SEGMENT_HTML_EXTENSIONS = Set.of("html", "htm", "xhtml");
 
     private BrowserRoutePolicy() { }
 
@@ -163,26 +169,70 @@ final class BrowserRoutePolicy {
             || text.startsWith("\\\\")
             || text.startsWith("//")
             || (text.startsWith("/") && text.length() > 1)
-            || text.matches("(?i)^file:(//)?[^\\s].*");
+            || text.matches("(?i)^file:(//)?[^\\s].*")
+            || isRelativeLocalFileInput(text);
     }
 
-    static String workspaceViewThread(String rawUrl) {
-        String[] parts = workspaceViewParts(rawUrl);
-        return parts == null ? "" : parts[0];
+    static boolean isRelativeLocalFileInput(String input) {
+        if (input == null) return false;
+        String text = input.trim();
+        if (text.isEmpty() || text.length() > 8192 || text.contains("://")
+            || text.indexOf('?') >= 0 || text.indexOf('#') >= 0
+            || text.matches("(?s).*[\\s\\x00-\\x1f\\x7f].*")) return false;
+        if ((text.startsWith("./") || text.startsWith(".\\")) && text.length() > 2) {
+            return hasSafeRelativeSegments(text.substring(2));
+        }
+        boolean hasBackslash = text.indexOf('\\') >= 0;
+        String normalized = text.replace('\\', '/');
+        int slash = normalized.indexOf('/');
+        if (slash > 0) {
+            String first = normalized.substring(0, slash);
+            // 首段含点（example.com / 192.168.1.1）、冒号（localhost:5173）或为 localhost 时一律视为网址主机，不误判为相对文件。
+            if (first.contains(".") || first.contains(":") || "localhost".equalsIgnoreCase(first)) return false;
+            if (!hasSafeRelativeSegments(normalized)) return false;
+            return hasBackslash || RELATIVE_FILE_EXTENSIONS.contains(fileExtension(normalized));
+        }
+        if (normalized.contains(":")) return false;
+        return hasSafeRelativeSegments(normalized) && SINGLE_SEGMENT_HTML_EXTENSIONS.contains(fileExtension(normalized));
     }
 
-    static String workspaceViewFile(String rawUrl) {
-        String[] parts = workspaceViewParts(rawUrl);
-        return parts == null ? "" : parts[1];
+    private static boolean hasSafeRelativeSegments(String rawPath) {
+        String normalized = rawPath.replace('\\', '/');
+        String[] segments = normalized.split("/", -1);
+        boolean hasReal = false;
+        for (String segment : segments) {
+            if (segment.isEmpty() || "..".equals(segment) || segment.contains(":")) return false;
+            if (".".equals(segment)) continue;
+            hasReal = true;
+        }
+        return hasReal;
     }
 
-    static boolean isWorkspaceViewUrl(String rawUrl) {
-        return workspaceViewParts(rawUrl) != null;
+    private static String fileExtension(String normalizedPath) {
+        int slash = normalizedPath.lastIndexOf('/');
+        int dot = normalizedPath.lastIndexOf('.');
+        if (dot <= slash + 1 || dot == normalizedPath.length() - 1) return "";
+        return normalizedPath.substring(dot + 1).toLowerCase(Locale.ROOT);
     }
 
-    static String workspaceViewDisplay(String rawUrl) {
-        String file = workspaceViewFile(rawUrl);
-        return file.isEmpty() ? "" : file;
+    static String workspaceViewThread(String serviceOrigin, String rawUrl) {
+        WorkspaceDocumentClient.ParsedWorkspacePath parsed =
+            WorkspaceDocumentClient.parseWorkspaceUrl(serviceOrigin, rawUrl);
+        return parsed == null ? "" : parsed.threadId();
+    }
+
+    static String workspaceViewFile(String serviceOrigin, String rawUrl) {
+        WorkspaceDocumentClient.ParsedWorkspacePath parsed =
+            WorkspaceDocumentClient.parseWorkspaceUrl(serviceOrigin, rawUrl);
+        return parsed == null ? "" : parsed.displayFilePath();
+    }
+
+    static boolean isWorkspaceViewUrl(String serviceOrigin, String rawUrl) {
+        return WorkspaceDocumentClient.parseWorkspaceUrl(serviceOrigin, rawUrl) != null;
+    }
+
+    static String workspaceViewDisplay(String serviceOrigin, String rawUrl) {
+        return workspaceViewFile(serviceOrigin, rawUrl);
     }
 
     static String workspaceViewUrl(String origin, String threadId, String input) {
@@ -216,6 +266,7 @@ final class BrowserRoutePolicy {
             .append("/api/workspace/view/").append(encodeSegment(threadId)).append('/').append(leading);
         boolean hasSegment = false;
         for (String segment : segments) {
+            if (".".equals(segment) && leading.isEmpty()) continue;
             if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment))
                 throw new IllegalArgumentException("本地文件地址无效");
             if (hasSegment) encoded.append('/');
@@ -224,19 +275,6 @@ final class BrowserRoutePolicy {
         }
         if (!hasSegment) throw new IllegalArgumentException("本地文件地址无效");
         return encoded.toString();
-    }
-
-    private static String[] workspaceViewParts(String rawUrl) {
-        if (rawUrl == null) return null;
-        Uri uri = Uri.parse(rawUrl);
-        if (!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme()))
-            return null;
-        if (uri.getQuery() != null || uri.getFragment() != null) return null;
-        // 与 WorkspaceDocumentClient 共用原始编码路径解析，支持前导 %2F / %2F%2F（WSL/Linux 绝对路径）。
-        WorkspaceDocumentClient.ParsedWorkspacePath parsed =
-            WorkspaceDocumentClient.parseWorkspaceRawPath(uri.getEncodedPath());
-        if (parsed == null) return null;
-        return new String[]{parsed.threadId(), parsed.displayFilePath()};
     }
 
     private static String encodeSegment(String value) {

@@ -512,13 +512,15 @@ function browserAppearance() {
   return { colors, fontSize: Math.max(12, Math.min(24, parseFloat(style?.fontSize) || 14)) };
 }
 
-export function openAndroidBrowser(initialUrl = "") {
+export function openAndroidBrowser(initialUrl = "", { threadId = "" } = {}) {
   if (!isAndroidContainer()) return Promise.reject(new Error("请在 Android App 中使用浏览器。"));
   if (browserOpenPending) return browserOpenPending;
   const pending = (async () => {
     const info = await getAndroidAppInfo();
     if (info?.browserVersion !== 1) throw new Error("当前 App 不支持浏览器，请更新 Android App 后重试。");
     let targetUrl = "";
+    const normalizedThreadId = typeof threadId === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(threadId.trim())
+      ? threadId.trim() : "";
     if (initialUrl) {
       try {
         const parsed = new URL(initialUrl, location.href);
@@ -557,8 +559,9 @@ export function openAndroidBrowser(initialUrl = "") {
       const timer = setTimeout(() => finish(new Error("Android 浏览器未响应，请更新 App 后重试。")), 10000);
       try {
         bridge.addEventListener("message", receive);
+        // 仅在无 initialUrl 时附带当前会话 threadId（有 initialUrl 时路由本身已含 threadId，且保持总键数 <= 5 以兼容旧版 Android App）。
         const message = { type: "browser-open", requestId, ...browserAppearance(),
-          ...(targetUrl ? { initialUrl: targetUrl } : {}) };
+          ...(targetUrl ? { initialUrl: targetUrl } : normalizedThreadId ? { threadId: normalizedThreadId } : {}) };
         if (bridge.postMessage(JSON.stringify(message)) === false)
           finish(new Error("当前 Android App 无法打开浏览器，请更新后重试。"));
       } catch { finish(new Error("无法打开 Android 浏览器，请重试。")); }

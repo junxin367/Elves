@@ -556,6 +556,8 @@ final class BrowserSession {
     private boolean networkDocumentStartAvailable, networkFallbackReloaded;
     private String localFileThreadId = "";
     private String localFileOrigin = "";
+    // 跨 Activity 重建保留“当前网页链路是否从首页进入”，避免从会话重进已打开网页后退回首页状态丢失。
+    private boolean webEnteredFromHome;
     private String mobileUserAgent = "";
     private String androidUserAgent = "";
     private String desktopUserAgent = "";
@@ -1194,7 +1196,7 @@ final class BrowserSession {
     }
 
     private WebResourceResponse rejectedPreviewResource(DiagnosticEvent event) {
-        finishWorkspaceDocumentRequest(event, 403, 0L, "资源不在当前 HTML 预览目录内");
+        finishWorkspaceDocumentRequest(event, 403, 0L, "资源不在当前 HTML 预览范围内");
         return new WebResourceResponse("text/plain", "UTF-8", 403, "Preview resource denied",
             Map.of("Cache-Control", "no-store", "X-Content-Type-Options", "nosniff"),
             new java.io.ByteArrayInputStream(new byte[0]));
@@ -1606,14 +1608,33 @@ final class BrowserSession {
     boolean canDeliverFiles(long generation) {
         return !closed && attached && !home && generation == pageGeneration;
     }
+    String serviceOrigin() {
+        return identity.origin();
+    }
+    boolean isWebEnteredFromHome() {
+        return webEnteredFromHome;
+    }
+    void setWebEnteredFromHome(boolean fromHome) {
+        webEnteredFromHome = fromHome;
+    }
+    void setWorkspaceThreadId(String threadId) {
+        if (closed || threadId == null || !threadId.matches("[A-Za-z0-9_-]{1,120}")) return;
+        localFileThreadId = threadId;
+        localFileOrigin = identity.origin();
+    }
+    void clearWorkspaceThreadId() {
+        localFileThreadId = "";
+        localFileOrigin = "";
+    }
     void navigate(String input) {
         if (closed || !attached) return;
         if (!routeReady) throw new IllegalArgumentException("网络通道正在更新，请稍后再试");
         String target;
-        if (BrowserRoutePolicy.isWorkspaceViewUrl(input)) {
-            localFileThreadId = BrowserRoutePolicy.workspaceViewThread(input);
+        String trimmed = input == null ? "" : input.trim();
+        if (BrowserRoutePolicy.isWorkspaceViewUrl(identity.origin(), trimmed)) {
+            localFileThreadId = BrowserRoutePolicy.workspaceViewThread(identity.origin(), trimmed);
             localFileOrigin = identity.origin();
-            target = input.trim();
+            target = trimmed;
         } else if (BrowserRoutePolicy.isLocalFileInput(input)) {
             if (localFileThreadId.isEmpty() || localFileOrigin.isEmpty())
                 throw new IllegalArgumentException("本地文件请从远程会话的文件链接打开");
@@ -1644,6 +1665,7 @@ final class BrowserSession {
         view.onResume(); view.resumeTimers(); view.loadUrl(target); changed();
     }
     void showHome() {
+        webEnteredFromHome = false;
         approveWorkspaceDocument("");
         nav.enterHome();
         syncNavMirror();

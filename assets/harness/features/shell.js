@@ -595,7 +595,11 @@ export function shell() {
         notice("浏览器网络要求较高，需要在管理端开启FRP", true);
         return Promise.resolve();
       }
-      return openAndroidBrowser();
+      // 传入当前主/父会话 ID，使 Android 内置浏览器地址栏可直接打开 temp/permission-menu-preview.html 等工作区相对路径。
+      const parentThreadId = relatedSessionView
+        ? relatedSessionView.openedFromThreadId || relatedSessionView.parentThreadId : null;
+      const threadId = !mainCreating() ? parentThreadId || mainThreadId() || "" : "";
+      return openAndroidBrowser("", { threadId });
     },
     openFiles: () => sessionTools?.open("files"),
     openSubagent: item => openRelatedThread(item, "subagent"),

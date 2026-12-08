@@ -1911,9 +1911,17 @@ public final class MainActivity extends Activity {
     }
 
     private static boolean validBrowserOpen(JSONObject payload) {
-        if ((payload.length() != 4 && payload.length() != 5)
+        if (payload.length() < 4 || payload.length() > 6
             || !payload.optString("requestId").matches("[A-Za-z0-9_-]{1,80}")
             || !(payload.opt("fontSize") instanceof Number)) return false;
+        java.util.Iterator<String> keys = payload.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (!"type".equals(key) && !"requestId".equals(key) && !"fontSize".equals(key)
+                && !"colors".equals(key) && !"initialUrl".equals(key) && !"threadId".equals(key)) {
+                return false;
+            }
+        }
         double size = payload.optDouble("fontSize", 0);
         if (!Double.isFinite(size) || size < 12 || size > 24) return false;
         JSONObject colors = payload.optJSONObject("colors");
@@ -1927,6 +1935,10 @@ public final class MainActivity extends Activity {
                 || !(initialUrl.startsWith("http://") || initialUrl.startsWith("https://"))) {
                 return false;
             }
+        }
+        if (payload.has("threadId")) {
+            String threadId = payload.optString("threadId", "");
+            if (!threadId.matches("[A-Za-z0-9_-]{1,120}")) return false;
         }
         return true;
     }
@@ -1978,6 +1990,12 @@ public final class MainActivity extends Activity {
                     throw new IllegalStateException("本地文件地址无效");
                 }
                 parameters.putString("initialUrl", target.toString());
+            }
+            String threadId = payload.optString("threadId", "");
+            if (!threadId.isEmpty()) {
+                if (!threadId.matches("[A-Za-z0-9_-]{1,120}"))
+                    throw new IllegalStateException("会话标识无效");
+                parameters.putString("threadId", threadId);
             }
             Intent browser = new Intent(this, BrowserActivity.class).putExtras(parameters);
             startActivity(browser);
