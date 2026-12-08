@@ -2130,6 +2130,7 @@ async fn settings_capabilities(
     (capabilities, native_features, capability_error)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn antigravity_settings(
     state: &WebState,
     target: &ConfigFile,
@@ -2137,6 +2138,7 @@ async fn antigravity_settings(
     instance: &str,
     section: &str,
     write: bool,
+    can_configure_desktop_api: bool,
     allow_account_probe: bool,
     payload: &Value,
     authorization: &HarnessAuthorization,
@@ -2589,9 +2591,10 @@ async fn antigravity_settings(
                 target,
                 &json!({}),
                 &preference["instances"][instance],
-                false,
+                can_configure_desktop_api,
                 false,
                 allow_account_probe,
+                force_reload,
             )
             .await;
         }
@@ -2658,7 +2661,7 @@ async fn settings_inner(
     let operation = payload["operation"].as_str().unwrap_or("read");
     let write = match operation {
         "read" => false,
-        "save" | "resetMemories" | "checkUpdate" | "upgrade" | "install" => true,
+        "save" | "resetMemories" | "checkUpdate" | "upgrade" | "install" | "login" => true,
         _ => return Err(ApiError::new(400, "实例设置操作无效")),
     };
     if write && read_only_channel {
@@ -2734,7 +2737,7 @@ async fn settings_inner(
                 "该实例尚未安装，请先在「会话实例」页完成安装",
             ));
         }
-        if matches!(operation, "save" | "resetMemories" | "checkUpdate" | "upgrade") {
+        if matches!(operation, "save" | "resetMemories" | "checkUpdate" | "upgrade" | "login") {
             return Err(ApiError::new(409, "该实例尚未安装，请先安装后再进行此操作"));
         }
         // 未安装实例仅返回运行时与安装视图，跳过读取/解析可能损坏或残留的原生配置文件，避免阻断一键安装。
@@ -2793,6 +2796,22 @@ async fn settings_inner(
         }
         return Ok(response);
     }
+    if operation == "login" {
+        if section != "general" {
+            return Err(ApiError::new(400, "账号登录仅在会话实例常规页支持"));
+        }
+        if !can_configure_desktop_api {
+            return Err(ApiError::new(403, "账号登录仅限 Elves 本机客户端使用"));
+        }
+        return api_config::launch_instance_login(
+            state,
+            &target,
+            &environment,
+            instance,
+            &authorization,
+        )
+        .await;
+    }
     if target.backend == "antigravity" {
         let upgrade_result = match operation {
             "read" | "save" | "install" => None,
@@ -2840,6 +2859,7 @@ async fn settings_inner(
             instance,
             section,
             operation == "save",
+            can_configure_desktop_api,
             allow_account_probe,
             &payload,
             &authorization,
@@ -3420,6 +3440,7 @@ async fn settings_inner(
                 can_configure_desktop_api,
                 adapter_read_only,
                 allow_account_probe,
+                force_reload,
             )
             .await,
         )

@@ -3550,10 +3550,13 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-settings-inventory-list{min-width:0}
 .ui-state-block.instance-settings-inventory-empty{margin:12px}
 /* 用户要求在「显示此实例」下方增加「接入方式」行：账号模式显示脱敏邮箱+显隐眼睛+20px紫色计划标签；
- * API 模式优先显示设置的名称，留空回退等宽 URL，且仅本机桌面端右侧显示「设置」按钮。 */
+ * API 模式优先显示设置的名称，留空回退等宽 URL，且仅本机桌面端右侧显示「设置」按钮；
+ * 未登录且未接入 API 时采用方案 B（左侧状态说明 + 右侧 28px 纯操作按钮组，与下方「当前版本」28px 按钮齐平，Antigravity 仅显示「登录」）。 */
 .instance-identity-row{gap:16px}
+.instance-identity-copy{gap:3px}
 .instance-identity-label{flex:0 0 auto;white-space:nowrap}
-.instance-identity-value{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0;flex:1 1 auto}
+.instance-identity-hint[hidden]{display:none}
+.instance-identity-value{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0;flex:0 1 auto}
 .instance-identity-email,.instance-identity-api-name,.instance-identity-url{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;user-select:text}
 .instance-identity-email,.instance-identity-api-name{flex:0 1 auto;color:var(--text)}
 .instance-identity-url{flex:0 1 auto;font-family:var(--code-font-family,"Cascadia Code",Consolas,monospace);font-size:.85714rem;color:var(--muted)}
@@ -3564,6 +3567,22 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-entry-btn{height:28px;flex:0 0 auto;padding:0 10px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg);color:var(--text);font:inherit;font-size:.85714rem;white-space:nowrap;cursor:pointer}
 .instance-api-entry-btn:hover:not(:disabled){background:var(--composer-hover)}
 .instance-api-entry-btn:disabled{opacity:.45;cursor:not-allowed}
+.instance-conn-actions{display:inline-flex;align-items:center;justify-content:flex-end;gap:8px;flex-shrink:0}
+.instance-conn-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;min-height:28px;min-width:48px;padding:0 10px;border:1px solid var(--line);border-radius:6px;background:var(--composer-bg);color:var(--text);font:inherit;font-size:var(--control-font-size-sm);font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;user-select:none;flex-shrink:0;transition:background-color var(--duration-control),border-color var(--duration-control),color var(--duration-control),opacity var(--duration-control)}
+.instance-conn-btn>.ui-icon{width:1em;height:1em;flex:0 0 1em}
+.instance-conn-btn>.ui-icon>svg{stroke-width:1.9}
+@media(hover:hover) and (pointer:fine){.instance-conn-btn:hover:not(:disabled){background:var(--composer-hover);border-color:color-mix(in srgb,var(--line) 60%,var(--muted))}}
+.instance-conn-btn:active:not(:disabled){background:var(--hover)}
+.instance-conn-btn--primary{background:color-mix(in srgb,var(--accent-solid) 16%,transparent);border-color:color-mix(in srgb,var(--accent-solid) 44%,transparent);color:var(--accent-text)}
+:root[data-theme=light] .instance-conn-btn--primary{background:color-mix(in srgb,var(--accent-solid) 10%,transparent);border-color:color-mix(in srgb,var(--accent-solid) 38%,transparent)}
+@media(hover:hover) and (pointer:fine){
+  .instance-conn-btn--primary:hover:not(:disabled){background:color-mix(in srgb,var(--accent-solid) 24%,transparent);border-color:color-mix(in srgb,var(--accent-solid) 62%,transparent)}
+  :root[data-theme=light] .instance-conn-btn--primary:hover:not(:disabled){background:color-mix(in srgb,var(--accent-solid) 16%,transparent);border-color:color-mix(in srgb,var(--accent-solid) 54%,transparent)}
+}
+.instance-conn-btn--primary:active:not(:disabled){background:color-mix(in srgb,var(--accent-solid) 30%,transparent)}
+:root[data-theme=light] .instance-conn-btn--primary:active:not(:disabled){background:color-mix(in srgb,var(--accent-solid) 22%,transparent)}
+.instance-conn-btn.is-busy,.instance-conn-btn.is-busy:disabled{background:color-mix(in srgb,var(--info) 12%,transparent);border-color:color-mix(in srgb,var(--info) 36%,transparent);color:var(--info);opacity:1;cursor:default}
+.instance-conn-btn:disabled:not(.is-busy){opacity:.45;cursor:not-allowed}
 /* 用户要求（2026-12-06）：「会话实例 → 版本与升级」卡片展示当前版本、保尾截断程序路径与禁用自动升级开关；
  * 「当前版本」行右侧严格保留双元素（版本号 + 单个合并后的 28px 行内紧凑操作标签，或 20px 静态只读状态徽章）；
  * 28px 高度与上方「接入方式 → 设置」（.instance-api-entry-btn）齐平，手机端通过透明 ::before 外扩至 >=32px 触控热区，
@@ -3716,6 +3735,10 @@ body{font-weight:var(--ui-font-weight,400)}
 @media(max-width:760px){
  /* 手机沿用 104px 导航，说明文字收缩换行，保留 32px 开关和选择器；不能被后面的通用卡片换行规则覆盖。 */
  .instance-settings-target.appearance-card .appearance-field,.instance-settings-content .appearance-card .appearance-field{flex-wrap:nowrap}
+ .instance-settings-target.appearance-card .appearance-field.instance-identity-row.is-unconfigured{flex-wrap:wrap;row-gap:10px}
+ .instance-settings-target.appearance-card .instance-identity-row.is-unconfigured>.instance-identity-copy{flex:1 0 100%;max-width:100%}
+ .instance-settings-target.appearance-card .instance-identity-row.is-unconfigured>.instance-identity-value{flex:1 0 100%;max-width:100%;justify-content:flex-end}
+ .instance-conn-btn::before{content:"";position:absolute;inset:-4px -2px}
  .instance-settings-target .select-trigger,.instance-settings-content .select-trigger{max-width:58%;flex-shrink:0}
  .instance-settings-target .appearance-field>.appearance-field-copy,.instance-settings-content .appearance-field>.appearance-field-copy{flex:1 1 0;overflow-wrap:anywhere}
  .instance-settings-target .ui-switch,.instance-settings-content .ui-switch{flex-shrink:0}
@@ -3849,8 +3872,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .prompt-optimization-settings .prompt-optimization-settings-skeleton .ui-skel--ctrl{
   width:var(--settings-model-width);max-width:100%
 }
-/* 专用尺寸按钮（鉴权紧凑切换、面包屑返回、拖拽把手、接入行设置、版本紧凑操作标签、行内详情链接、危险红按钮）及显式小/大/紧凑公共按钮豁免设置页 36px 通用按钮覆写。 */
-:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.ui-datetime-trigger,.ui-datetime-icon-btn,.ui-datetime-preset,.ui-datetime-nav-btn,.ui-datetime-day,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-version-tag,.instance-version-inline-link,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact,.ui-segmented-item,.mcp-inst-pill){
+/* 专用尺寸按钮（鉴权紧凑切换、面包屑返回、拖拽把手、接入行设置与接入操作钮、版本紧凑操作标签、行内详情链接、危险红按钮）及显式小/大/紧凑公共按钮豁免设置页 36px 通用按钮覆写。 */
+:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.ui-datetime-trigger,.ui-datetime-icon-btn,.ui-datetime-preset,.ui-datetime-nav-btn,.ui-datetime-day,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-conn-btn,.instance-version-tag,.instance-version-inline-link,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact,.ui-segmented-item,.mcp-inst-pill){
   display:inline-flex;align-items:center;justify-content:center;gap:5px;
   width:max-content;max-width:100%;height:var(--settings-control-height);min-height:var(--settings-control-height);
   padding:0 var(--settings-control-padding);border-radius:var(--settings-control-radius);font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap

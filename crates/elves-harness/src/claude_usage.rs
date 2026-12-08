@@ -566,6 +566,14 @@ impl Claude {
         (email, plan)
     }
 
+    /// 清除该实例的订阅/账号探测冷却记录，用于终端登录触发或手动强刷后立即复核登录态。
+    pub async fn clear_account_profile_probe_cooldown(&self, instance_id: &str) {
+        self.subscription_usage_cache
+            .lock()
+            .await
+            .remove(instance_id);
+    }
+
     /// 会话实例设置页入口（仅在确认当前非 API 模式时调用）：
     /// 立即返回跨重启持久化的账号与版本标签；若此前刚从 API 模式切回账号模式，自动重新激活上次留存的账号档案，
     /// 当允许探测且数据为空或距上次核对超过 24 小时时，后台触发所属 WSL 原生 Claude CLI 补齐并自动刷新多端设置页。
@@ -573,6 +581,17 @@ impl Claude {
         self: &Arc<Self>,
         config: &WslConfig,
         allow_probe: bool,
+    ) -> (Option<String>, Option<String>) {
+        self.account_profile_for_settings_with_options(config, allow_probe, false)
+            .await
+    }
+
+    /// 支持在用户手动强刷或终端登录后跳过登出冷却期立即触发一次原生 CLI 账号复核。
+    pub async fn account_profile_for_settings_with_options(
+        self: &Arc<Self>,
+        config: &WslConfig,
+        allow_probe: bool,
+        force_reprobe: bool,
     ) -> (Option<String>, Option<String>) {
         let mut profile = self.load_account_profile(config).await;
         if profile.is_none() {
@@ -617,7 +636,11 @@ impl Claude {
         let overdue = profile
             .as_ref()
             .is_some_and(AccountProfile::needs_revalidate);
-        if signed_out {
+        if force_reprobe && (signed_out || missing) {
+            self.clear_account_profile_probe_cooldown(&config.instance_id())
+                .await;
+            self.spawn_account_profile_refresh(config, false).await;
+        } else if signed_out {
             // 已标记退出时按 10 分钟退避复核，支持用户在终端重登录后直接打开设置页自愈。
             self.spawn_account_profile_refresh(config, true).await;
         } else if missing || overdue {

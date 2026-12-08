@@ -30169,6 +30169,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       models: [{ model: "gpt-5.4", displayName: "GPT-5.4", supportedReasoningEfforts: [], hiddenByInstance: false }],
       settings: {
         todo: true, memories, memoriesAllowTools: true, multiAgent: true, goals: false,
+        awaySummaryEnabled: false, promptSuggestionEnabled: null,
         persistentSideThreads: false, remoteCompactionV2: true, threadStoreCompression: false,
         responsesWebsocketEnabled: currentWs.enabled, ultraReasoningEnabled: false, hiddenModelIds: [],
       },
@@ -30316,6 +30317,50 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(agyDesktop.page.querySelector(".instance-api-entry-btn"), null, "Antigravity 不得展示 API 设置入口按钮");
   assert.equal(agyDesktop.page.querySelector(".instance-identity-email")?.textContent, "use***@example.com");
   agyDesktop.mounted.dispose();
+
+  // 4. 方案 B：未登录、未接入 API 时，本机桌面端 Codex 提供「API 接入」+「账号登录」，Antigravity 仅提供「登录」，远程端只读无按钮。
+  const codexUnconfigured = await mountScenario({
+    desktopCapability: true,
+    backend: "codex",
+    instanceId: "codex:local",
+    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: true, canLogin: true },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  });
+  assert.equal(codexUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号或配置 API，任选一种方式接入。");
+  assert.ok(codexUnconfigured.findById("settings-general-api-entry"), "未接入 Codex 应显示 API 接入按钮");
+  assert.ok(codexUnconfigured.findById("settings-general-login-entry"), "未接入 Codex 应显示账号登录按钮");
+  codexUnconfigured.findById("settings-general-api-entry").click();
+  assert.equal(codexUnconfigured.mountedApiViews.length, 1, "未接入 Codex 点击 API 接入应进入独立 API 设置页");
+  codexUnconfigured.mountedApiViews[0].onBack();
+  codexUnconfigured.findById("settings-general-login-entry").click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(codexUnconfigured.apiCalls.some(call => call.payload.operation === "login" && call.payload.instanceId === "codex:local"));
+  codexUnconfigured.mounted.dispose();
+
+  const agyUnconfigured = await mountScenario({
+    desktopCapability: true,
+    backend: "antigravity",
+    instanceId: "antigravity:wsl:wsl-elves-us",
+    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: true },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  });
+  assert.equal(agyUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "尚未登录账号，登录后即可使用此实例。");
+  assert.equal(agyUnconfigured.findById("settings-general-api-entry"), null, "未登录 Antigravity 不得显示 API 接入按钮");
+  assert.ok(agyUnconfigured.findById("settings-general-login-entry"), "未登录 Antigravity 应显示登录按钮");
+  agyUnconfigured.mounted.dispose();
+
+  const remoteUnconfigured = await mountScenario({
+    desktopCapability: false,
+    backend: "claude",
+    instanceId: "claude:wsl:wsl-elves-us",
+    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: false },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  });
+  assert.equal(remoteUnconfigured.findById("settings-general-api-entry"), null, "远程端不得显示 API 接入按钮");
+  assert.equal(remoteUnconfigured.findById("settings-general-login-entry"), null, "远程端不得显示登录按钮");
+  assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-value")?.children?.[0]?.textContent, "未接入");
+  assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "请在本机桌面端完成账号登录或 API 接入。");
+  remoteUnconfigured.mounted.dispose();
 });
 
 test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固定角色 + 自定义追加行 + 鉴权切换）", async () => {

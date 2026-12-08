@@ -282,6 +282,11 @@ impl Antigravity {
         )
     }
 
+    /// 清除该实例的额度/登录探测冷却缓存，用于终端登录触发或用户手动强刷后立即复核登录态。
+    pub async fn clear_login_probe_cooldown(&self, instance_id: &str) {
+        self.quota_usage_cache.lock().await.remove(instance_id);
+    }
+
     /// 会话实例设置页入口：立即返回多端统一的持久化账号邮箱与订阅等级；
     /// 当允许探测且数据为空（缺邮箱或版本）或距上次核对已超 24 小时定期复核周期时，
     /// 后台触发所属实例的官方通道补齐/复核（缺邮箱或邮箱超期走 TUI+ACP，仅缺版本或版本超期走轻量 ACP），
@@ -291,35 +296,54 @@ impl Antigravity {
         config: &EnvConfig,
         allow_probe: bool,
     ) -> (Option<String>, Option<String>) {
+        self.account_profile_for_settings_with_options(config, allow_probe, false)
+            .await
+    }
+
+    /// 支持在用户手动强刷或终端登录后跳过登出退避期，立即触发一次所属实例官方通道登录复核。
+    pub async fn account_profile_for_settings_with_options(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        allow_probe: bool,
+        force_reprobe: bool,
+    ) -> (Option<String>, Option<String>) {
         let identity = self.quota_identity(config).await;
         let profile = super::quota_identity::format_account_profile(&identity);
         if !allow_probe || !self.is_accepting() || config.validate().is_err() {
             return profile;
         }
         let instance = config.instance_id();
+        if force_reprobe && (identity.signed_out || profile.0.is_none() || profile.1.is_none()) {
+            self.clear_login_probe_cooldown(&instance).await;
+        }
         let should_probe_full = if identity.signed_out {
-            // 桌面端显示存在登录账号且不在 10 分钟退避期时，打开设置页触发一次复核以支持终端重登后自愈。
-            identity.has_desktop_login()
-                && !self
-                    .quota_usage_cache
-                    .lock()
-                    .await
-                    .get(&instance)
-                    .is_some_and(|c| c.config == *config && c.checked.elapsed() < TIER_PROBE_RETRY)
+            // 桌面端显示存在登录账号且不在 10 分钟退避期时，打开设置页触发一次复核以支持终端重登后自愈；
+            // 用户手动强刷或刚发起终端登录时（force_reprobe），WSL 等无桌面状态文件的实例也允许立即复核一次。
+            force_reprobe
+                || (identity.has_desktop_login()
+                    && !self
+                        .quota_usage_cache
+                        .lock()
+                        .await
+                        .get(&instance)
+                        .is_some_and(|c| {
+                            c.config == *config && c.checked.elapsed() < TIER_PROBE_RETRY
+                        }))
         } else {
             identity.needs_email_revalidate()
         };
         if should_probe_full {
-            let recent = self
-                .quota_usage_cache
-                .lock()
-                .await
-                .get(&instance)
-                .is_some_and(|c| {
-                    c.config == *config
-                        && c.scope == identity.scope
-                        && c.checked.elapsed() < USAGE_REFRESH
-                });
+            let recent = !force_reprobe
+                && self
+                    .quota_usage_cache
+                    .lock()
+                    .await
+                    .get(&instance)
+                    .is_some_and(|c| {
+                        c.config == *config
+                            && c.scope == identity.scope
+                            && c.checked.elapsed() < USAGE_REFRESH
+                    });
             if !recent {
                 let lock = self.lock(&format!("quota-usage:{instance}")).await;
                 if lock.try_lock().is_ok() {
@@ -330,7 +354,7 @@ impl Antigravity {
                 }
             }
         } else if identity.needs_tier_revalidate() {
-            self.spawn_tier_revalidate(config, &identity.scope, identity.email.clone(), true)
+            self.spawn_tier_revalidate(config, &identity.scope, identity.email.clone(), !force_reprobe)
                 .await;
         }
         profile

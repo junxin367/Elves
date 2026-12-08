@@ -142,7 +142,11 @@ fn pref_api_display_name(pref_entry: &Value) -> String {
 /// 三端（Codex、Claude、Antigravity）统一使用 `harness.db`（`Domain::AccountProfiles`）持久化账号与版本标签：
 /// - 切 API 模式时清除对应实例的账号档案；
 /// - 账号模式下立即返回已持久化/已识别的数据；当 `allow_probe` 为真且数据缺失或超过 24 小时定期复核间隔时，
-///   在后台异步触发对应实例的官方读取补齐（不阻塞当前设置页响应，完成后经共享设置事件原地刷新）。
+///   在后台异步触发对应实例的官方读取补齐（不阻塞当前设置页响应，完成后经共享设置事件原地刷新）；
+/// - 用户要求（2026-12-08）：对于未登录且未接入 API 的本机已安装实例，返回 `authenticated: false` 与
+///   `canLogin: true`（仅本机桌面可写），Codex（非只读适配器）与 Claude 同时返回 `canConfigureApi: true`
+///   以便直接进入 API 接入页；Antigravity 严格保持 `canConfigureApi: false`。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn connection_view(
     state: &WebState,
     instance: &str,
@@ -152,6 +156,7 @@ pub(super) async fn connection_view(
     can_configure_desktop_api: bool,
     adapter_read_only: bool,
     allow_probe: bool,
+    force_reprobe: bool,
 ) -> Value {
     match target.backend.as_str() {
         "codex" => {
@@ -179,20 +184,24 @@ pub(super) async fn connection_view(
                     .await;
                     return json!({
                         "mode": "api",
+                        "authenticated": true,
                         "apiName": api_name,
                         "apiUrl": url,
                         "email": Value::Null,
                         "plan": Value::Null,
-                        "canConfigureApi": can_configure_desktop_api && !adapter_read_only
+                        "canConfigureApi": can_configure_desktop_api && !adapter_read_only,
+                        "canLogin": false
                     });
                 }
                 return json!({
                     "mode": "api",
+                    "authenticated": true,
                     "apiName": pref_api_display_name(pref_entry),
                     "apiUrl": url,
                     "email": Value::Null,
                     "plan": Value::Null,
-                    "canConfigureApi": can_configure_desktop_api && !adapter_read_only
+                    "canConfigureApi": can_configure_desktop_api && !adapter_read_only,
+                    "canLogin": false
                 });
             }
             if let Some((email, plan)) = crate::account_profile::codex_profile_for_settings(
@@ -206,11 +215,13 @@ pub(super) async fn connection_view(
             {
                 return json!({
                     "mode": "account",
+                    "authenticated": true,
                     "apiName": "",
                     "apiUrl": "",
                     "email": email,
                     "plan": plan,
-                    "canConfigureApi": false
+                    "canConfigureApi": false,
+                    "canLogin": false
                 });
             }
             if codex_active_api_key(codex_home, document).is_some() {
@@ -231,20 +242,24 @@ pub(super) async fn connection_view(
                 }
                 return json!({
                     "mode": "api",
+                    "authenticated": true,
                     "apiName": api_name,
                     "apiUrl": DEFAULT_OPENAI_API_URL,
                     "email": Value::Null,
                     "plan": Value::Null,
-                    "canConfigureApi": can_configure_desktop_api && !adapter_read_only
+                    "canConfigureApi": can_configure_desktop_api && !adapter_read_only,
+                    "canLogin": false
                 });
             }
             json!({
                 "mode": "account",
+                "authenticated": false,
                 "apiName": "",
                 "apiUrl": "",
                 "email": Value::Null,
                 "plan": Value::Null,
-                "canConfigureApi": false
+                "canConfigureApi": can_configure_desktop_api && !adapter_read_only,
+                "canLogin": can_configure_desktop_api
             })
         }
         "claude" => {
@@ -279,11 +294,13 @@ pub(super) async fn connection_view(
                 }
                 return json!({
                     "mode": "api",
+                    "authenticated": true,
                     "apiName": api_name,
                     "apiUrl": url,
                     "email": Value::Null,
                     "plan": Value::Null,
-                    "canConfigureApi": can_configure_desktop_api
+                    "canConfigureApi": can_configure_desktop_api,
+                    "canLogin": false
                 });
             }
             if has_key {
@@ -312,11 +329,13 @@ pub(super) async fn connection_view(
                 }
                 return json!({
                     "mode": "api",
+                    "authenticated": true,
                     "apiName": api_name,
                     "apiUrl": DEFAULT_ANTHROPIC_API_URL,
                     "email": Value::Null,
                     "plan": Value::Null,
-                    "canConfigureApi": can_configure_desktop_api
+                    "canConfigureApi": can_configure_desktop_api,
+                    "canLogin": false
                 });
             }
             let (email, plan) = match target.claude_config.as_ref() {
@@ -324,49 +343,65 @@ pub(super) async fn connection_view(
                     state
                         .controller
                         .claude
-                        .account_profile_for_settings(config, allow_probe)
+                        .account_profile_for_settings_with_options(
+                            config,
+                            allow_probe,
+                            force_reprobe,
+                        )
                         .await
                 }
                 None => (None, None),
             };
+            let authenticated = email.is_some() || plan.is_some();
             json!({
                 "mode": "account",
+                "authenticated": authenticated,
                 "apiName": "",
                 "apiUrl": "",
                 "email": email,
                 "plan": plan,
-                "canConfigureApi": false
+                "canConfigureApi": !authenticated && can_configure_desktop_api,
+                "canLogin": !authenticated && can_configure_desktop_api
             })
         }
         "antigravity" => {
             // 用户明确要求：Antigravity 不支持 API 模式接入与设置，仅 Codex 与 Claude 支持 API 模式；
-            // 此处固定按账号模式返回且禁用 API 配置入口，不得探测或开放自定义 API。
+            // 此处固定按账号模式返回且禁用 API 配置入口，未登录时仅开放本机桌面终端登录入口。
             let (email, plan) = match target.antigravity_config.as_ref() {
                 Some(config) => {
                     state
                         .controller
                         .antigravity
-                        .account_profile_for_settings(config, allow_probe)
+                        .account_profile_for_settings_with_options(
+                            config,
+                            allow_probe,
+                            force_reprobe,
+                        )
                         .await
                 }
                 None => (None, None),
             };
+            let authenticated = email.is_some() || plan.is_some();
             json!({
                 "mode": "account",
+                "authenticated": authenticated,
                 "apiName": "",
                 "apiUrl": "",
                 "email": email,
                 "plan": plan,
-                "canConfigureApi": false
+                "canConfigureApi": false,
+                "canLogin": !authenticated && can_configure_desktop_api
             })
         }
         _ => json!({
             "mode": "account",
+            "authenticated": false,
             "apiName": "",
             "apiUrl": "",
             "email": Value::Null,
             "plan": Value::Null,
-            "canConfigureApi": false
+            "canConfigureApi": false,
+            "canLogin": false
         }),
     }
 }
@@ -1579,6 +1614,7 @@ async fn api_settings_inner(
         desktop_api_writable(state, &device),
         false,
         false,
+        false,
     )
     .await;
     authorization
@@ -1624,4 +1660,376 @@ pub(crate) async fn api_settings(
     let device = crate::authorized(&state, &headers).await?;
     let response = api_settings_inner(&state, device, payload, false).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoginCliSpec {
+    executable: String,
+    args: Vec<&'static str>,
+    display_command: String,
+    window_title: String,
+    disable_agy_auto_update: bool,
+}
+
+fn login_cli_spec(
+    backend: &str,
+    executable: &str,
+    distribution: &str,
+) -> Result<LoginCliSpec, ApiError> {
+    let exe = executable.trim();
+    if exe.is_empty() || exe.chars().any(char::is_control) {
+        return Err(ApiError::new(
+            409,
+            "未检测到当前实例的可执行文件，请先确认安装状态",
+        ));
+    }
+    let env_label = if distribution.trim().is_empty() {
+        "本机".to_owned()
+    } else {
+        format!("WSL {}", distribution.trim())
+    };
+    let (args, display_command, brand_label, disable_agy_auto_update) = match backend {
+        "codex" => (vec!["login"], "codex login", "Codex", false),
+        "claude" => (vec!["auth", "login"], "claude auth login", "Claude", false),
+        "antigravity" => (vec!["acp", "--login"], "agy acp --login", "Antigravity", true),
+        _ => return Err(ApiError::new(400, "当前实例不支持终端账号登录")),
+    };
+    Ok(LoginCliSpec {
+        executable: exe.to_owned(),
+        args,
+        display_command: display_command.to_owned(),
+        window_title: format!("{brand_label} 登录 · {env_label}"),
+        disable_agy_auto_update,
+    })
+}
+
+#[cfg(windows)]
+fn find_windows_terminal() -> Option<std::path::PathBuf> {
+    let check = |path: std::path::PathBuf| {
+        (path.is_absolute()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            && path.is_file())
+        .then_some(path)
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if let Some(found) = check(dir.join("wt.exe")) {
+                return Some(found);
+            }
+        }
+    }
+    let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    check(base.join(r"Microsoft\WindowsApps\wt.exe"))
+}
+
+#[cfg(windows)]
+fn windows_cmd_exe() -> std::path::PathBuf {
+    std::env::var_os("ComSpec")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+        .or_else(|| {
+            std::env::var_os("WINDIR")
+                .map(|base| std::path::PathBuf::from(base).join(r"System32\cmd.exe"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"))
+}
+
+#[cfg(windows)]
+fn windows_wsl_exe() -> std::path::PathBuf {
+    std::env::var_os("WINDIR")
+        .map(|base| std::path::PathBuf::from(base).join(r"System32\wsl.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\wsl.exe"))
+}
+
+#[cfg(windows)]
+fn build_windows_login_launch_request(
+    spec: &LoginCliSpec,
+    distribution: &str,
+    user: &str,
+    local_home: &Path,
+    terminal: Option<&Path>,
+) -> Result<crate::desktop_launch::LaunchRequest, ApiError> {
+    use std::ffi::OsString;
+    use crate::desktop_launch::{ForegroundPolicy, LaunchAction, LaunchRequest};
+
+    let mut args: Vec<OsString> = Vec::new();
+    let (direct_program, current_dir) = if !distribution.trim().is_empty() {
+        let wsl_exe = windows_wsl_exe();
+        let mut wsl_args: Vec<OsString> = vec![
+            OsString::from("--distribution"),
+            OsString::from(distribution.trim()),
+        ];
+        if !user.trim().is_empty() {
+            wsl_args.push(OsString::from("--user"));
+            wsl_args.push(OsString::from(user.trim()));
+        }
+        // WSL 启动严格经 /bin/bash -lc 继承目标发行版登录环境与有效时区，固定在 ~ 目录；
+        // Antigravity 同步注入 AGY_CLI_DISABLE_AUTO_UPDATE=true 防止登录子进程触发自带弹窗自更新；
+        // 登录命令结束后等待按回车再关闭，避免异常退出时用户来不及查看错误输出。
+        let script = if spec.disable_agy_auto_update {
+            r#"export AGY_CLI_DISABLE_AUTO_UPDATE=true; "$@"; code=$?; echo ""; if [ "$code" -eq 0 ]; then echo "登录流程已结束，可按回车键关闭窗口。"; else echo "登录未完成（退出码 $code），请查看上方输出后按回车键关闭窗口。"; fi; read -r _"#
+        } else {
+            r#""$@"; code=$?; echo ""; if [ "$code" -eq 0 ]; then echo "登录流程已结束，可按回车键关闭窗口。"; else echo "登录未完成（退出码 $code），请查看上方输出后按回车键关闭窗口。"; fi; read -r _"#
+        };
+        wsl_args.extend(
+            [
+                "--cd",
+                "~",
+                "--exec",
+                "/bin/bash",
+                "-lc",
+                script,
+                "--",
+                spec.executable.as_str(),
+            ]
+            .into_iter()
+            .map(OsString::from),
+        );
+        wsl_args.extend(spec.args.iter().map(OsString::from));
+        args = wsl_args;
+        (wsl_exe, local_home.to_path_buf())
+    } else {
+        // 本机 Windows 路径拒绝可能导致 cmd 元字符注入的字符，防止异常可执行路径被解释为多条命令。
+        if spec
+            .executable
+            .chars()
+            .any(|ch| matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\r' | '\n'))
+        {
+            return Err(ApiError::new(400, "实例可执行文件路径包含不支持的字符"));
+        }
+        let cmd_exe = windows_cmd_exe();
+        let mut inner = String::new();
+        if spec.disable_agy_auto_update {
+            inner.push_str("set \"AGY_CLI_DISABLE_AUTO_UPDATE=true\" && ");
+        }
+        inner.push_str("call \"");
+        inner.push_str(&spec.executable);
+        inner.push('"');
+        for arg in &spec.args {
+            inner.push(' ');
+            inner.push_str(arg);
+        }
+        inner.push_str(" & echo. & pause");
+        args.push(OsString::from("/c"));
+        args.push(OsString::from(inner));
+        (cmd_exe, local_home.to_path_buf())
+    };
+
+    let (program, final_args, owner_names, policy) = if let Some(wt) = terminal {
+        let mut wt_args: Vec<OsString> = vec![
+            OsString::from("-w"),
+            OsString::from("new"),
+            OsString::from("new-tab"),
+            OsString::from("-d"),
+            OsString::from(crate::desktop_launch::display_path(&current_dir)),
+            OsString::from("--title"),
+            OsString::from(&spec.window_title),
+            OsString::from("--suppressApplicationTitle"),
+            direct_program.as_os_str().to_os_string(),
+        ];
+        wt_args.extend(args);
+        (
+            wt.to_path_buf(),
+            wt_args,
+            vec!["WindowsTerminal.exe".into()],
+            ForegroundPolicy::StrictNewTitled,
+        )
+    } else {
+        (
+            direct_program.clone(),
+            args,
+            vec![
+                "WindowsTerminal.exe".into(),
+                "OpenConsole.exe".into(),
+                "conhost.exe".into(),
+            ],
+            ForegroundPolicy::FreshOnly,
+        )
+    };
+
+    Ok(LaunchRequest {
+        action: LaunchAction::Executable {
+            program,
+            args: final_args,
+            current_dir: Some(current_dir),
+            target_executable: Some(direct_program),
+            additional_owner_exe_names: owner_names,
+            escape_wt_semicolon: terminal.is_some(),
+            preserve_electron_isolation: true,
+        },
+        foreground_policy: policy,
+        title_hint: Some(spec.window_title.clone()),
+    })
+}
+
+/// 用户主动在「设置 → 会话实例 → 接入方式」点击登录按钮时，在本机打开可见终端执行对应实例原生 CLI 登录命令。
+/// 安全边界：仅允许本机桌面客户端且非只读会话调用，远程网页、PWA 与 Android 返回 403。
+pub(super) async fn launch_instance_login(
+    state: &WebState,
+    target: &ConfigFile,
+    environment: &crate::preferences::Environment,
+    instance: &str,
+    authorization: &HarnessAuthorization,
+) -> Result<Value, ApiError> {
+    authorization
+        .check()
+        .await
+        .map_err(crate::authorization_error)?;
+    let executable = match target.backend.as_str() {
+        "codex" => {
+            let fallback_exec = environment
+                .executables
+                .get("codex")
+                .map(String::as_str)
+                .unwrap_or("");
+            if environment.distribution.is_empty() {
+                let probed = super::runtime::probe_local_codex_runtime(fallback_exec, false).await;
+                if !probed.path.trim().is_empty() {
+                    probed.path
+                } else {
+                    fallback_exec.to_owned()
+                }
+            } else {
+                fallback_exec.to_owned()
+            }
+        }
+        "claude" => target
+            .claude_config
+            .as_ref()
+            .map(|c| c.executable.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| environment.claude_executable.clone()),
+        "antigravity" => target
+            .antigravity_config
+            .as_ref()
+            .map(|c| c.executable.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| environment.executables.get("antigravity").cloned())
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    let spec = login_cli_spec(&target.backend, &executable, &environment.distribution)?;
+
+    // 清理该实例的登出探测冷却缓存，确保用户在终端完成登录后立即能被设置页复核识别。
+    match target.backend.as_str() {
+        "claude" => {
+            state
+                .controller
+                .claude
+                .clear_account_profile_probe_cooldown(instance)
+                .await;
+        }
+        "antigravity" => {
+            state
+                .controller
+                .antigravity
+                .clear_login_probe_cooldown(instance)
+                .await;
+        }
+        _ => {}
+    }
+
+    #[cfg(windows)]
+    {
+        let local_home = directories::BaseDirs::new()
+            .map(|dirs| dirs.home_dir().to_path_buf())
+            .filter(|path| path.is_dir())
+            .or_else(|| {
+                (!target.home.trim().is_empty())
+                    .then(|| std::path::PathBuf::from(target.home.trim()))
+                    .filter(|path| path.is_dir())
+            })
+            .unwrap_or_else(|| std::env::temp_dir());
+        let terminal = find_windows_terminal();
+        let request = build_windows_login_launch_request(
+            &spec,
+            &environment.distribution,
+            &environment.user,
+            &local_home,
+            terminal.as_deref(),
+        )?;
+        let pending = crate::desktop_launch::start_visible_app(&request)
+            .map_err(|error| ApiError::new(422, format!("无法打开登录终端：{error}")))?;
+        let outcome = tokio::task::spawn_blocking(move || pending.wait_foreground())
+            .await
+            .unwrap_or(crate::desktop_launch::LaunchOutcome { foreground: false });
+        Ok(json!({
+            "ok": true,
+            "launched": true,
+            "foreground": outcome.foreground,
+            "command": spec.display_command,
+            "message": format!("已在终端启动 {}，完成登录后页面将自动刷新。", spec.display_command)
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        Err(ApiError::new(
+            422,
+            format!("当前平台暂不支持自动打开终端，请手动执行 {}", spec.display_command),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod login_launch_tests {
+    use super::*;
+
+    #[test]
+    fn login_cli_spec_maps_each_backend_to_official_command() {
+        let codex = login_cli_spec("codex", r"C:\npm\codex.cmd", "").unwrap();
+        assert_eq!(codex.args, vec!["login"]);
+        assert_eq!(codex.display_command, "codex login");
+        assert!(!codex.disable_agy_auto_update);
+
+        let claude = login_cli_spec("claude", "/home/u/.local/bin/claude", "wsl-elves-us").unwrap();
+        assert_eq!(claude.args, vec!["auth", "login"]);
+        assert_eq!(claude.display_command, "claude auth login");
+        assert!(!claude.disable_agy_auto_update);
+
+        let agy = login_cli_spec("antigravity", "/home/u/.local/bin/agy", "wsl-elves-us").unwrap();
+        assert_eq!(agy.args, vec!["acp", "--login"]);
+        assert_eq!(agy.display_command, "agy acp --login");
+        assert!(agy.disable_agy_auto_update);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_login_launch_injects_agy_disable_auto_update_and_wsl_login_shell() {
+        let agy_wsl = login_cli_spec("antigravity", "/home/elves-test/.local/bin/agy", "wsl-elves-us").unwrap();
+        let req = build_windows_login_launch_request(
+            &agy_wsl,
+            "wsl-elves-us",
+            "elves-test",
+            Path::new(r"C:\Users\dev"),
+            Some(Path::new(r"C:\Apps\wt.exe")),
+        )
+        .unwrap();
+        let crate::desktop_launch::LaunchAction::Executable { args, escape_wt_semicolon, .. } = req.action else {
+            panic!("expected Executable action");
+        };
+        assert!(escape_wt_semicolon);
+        let joined = args.iter().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("--distribution wsl-elves-us --user elves-test --cd ~ --exec /bin/bash -lc"));
+        assert!(joined.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"));
+        assert!(joined.contains("/home/elves-test/.local/bin/agy acp --login"));
+
+        let codex_local = login_cli_spec("codex", r"C:\Users\dev\codex.cmd", "").unwrap();
+        let req_local = build_windows_login_launch_request(
+            &codex_local,
+            "",
+            "",
+            Path::new(r"C:\Users\dev"),
+            None,
+        )
+        .unwrap();
+        let crate::desktop_launch::LaunchAction::Executable { args: local_args, .. } = req_local.action else {
+            panic!("expected Executable action");
+        };
+        let local_joined = local_args.iter().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        assert!(local_joined.contains(r#"call "C:\Users\dev\codex.cmd" login"#));
+        assert!(!local_joined.contains("AGY_CLI_DISABLE_AUTO_UPDATE"));
+    }
 }

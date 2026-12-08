@@ -179,10 +179,56 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   let resettingMemories = false, emailRevealed = false;
   let savingHidden = false, pendingHidden = null, queuedHidden = null, recordIdentity = "", promptEditor = null;
   let generation = 0, catalogSyncSeq = 0, userSelectedInstance = false, message = "", externalRefresh = false, inventoryQuery = "";
-  let apiSettingsView = null, apiReturnFocus = null, upgradeLogDialog = null, remoteUpdatingTimer = null;
+  let apiSettingsView = null, apiReturnFocus = null, upgradeLogDialog = null, remoteUpdatingTimer = null, loginWatchTimer = null;
   const runtimeOpByInstance = new Map();
+  const loginOpByInstance = new Map();
   const clearRemoteUpdatingTimer = () => {
     if (remoteUpdatingTimer != null) { clearTimeout(remoteUpdatingTimer); remoteUpdatingTimer = null; }
+  };
+  const clearLoginWatchTimer = () => {
+    if (loginWatchTimer != null) { clearTimeout(loginWatchTimer); loginWatchTimer = null; }
+  };
+  const getLoginOp = (id = selected) => loginOpByInstance.get(id)
+    || { phase: "idle", command: "", attempts: 0 };
+  const setLoginOp = (id, next) => {
+    if (!id) return;
+    if (!next || next.phase === "idle") loginOpByInstance.delete(id);
+    else loginOpByInstance.set(id, next);
+  };
+  const isConnectionConfigured = conn => Boolean(
+    conn && (
+      conn.mode === "api"
+      || conn.authenticated === true
+      || (typeof conn.email === "string" && conn.email.trim())
+      || (typeof conn.plan === "string" && conn.plan.trim())
+    )
+  );
+  const scheduleLoginWatch = () => {
+    if (loginWatchTimer != null || !alive() || name !== "general") return;
+    const id = selected;
+    const op = getLoginOp(id);
+    if (op.phase !== "waiting" || op.attempts >= 30) return;
+    loginWatchTimer = setTimeout(() => {
+      loginWatchTimer = null;
+      if (!alive() || name !== "general" || selected !== id || page.closest?.(".appearance-settings-page")?.hidden) return;
+      const currentOp = getLoginOp(id);
+      if (currentOp.phase !== "waiting" || isConnectionConfigured(record?.connection)) {
+        setLoginOp(id, { phase: "idle" });
+        renderIdentity();
+        return;
+      }
+      if (currentOp.attempts >= 30) {
+        setLoginOp(id, { phase: "idle" });
+        renderIdentity();
+        return;
+      }
+      setLoginOp(id, { ...currentOp, attempts: currentOp.attempts + 1 });
+      if (!loading && !detecting && !saving && !resettingMemories) {
+        void refresh(false, { bypassFresh: true });
+      } else {
+        scheduleLoginWatch();
+      }
+    }, 4000);
   };
   const scheduleRemoteUpdatingCheck = () => {
     if (remoteUpdatingTimer != null || !alive() || name !== "general") return;
@@ -254,15 +300,20 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   const displayCopy = fieldCopy("显示此实例", "所有客户端共用，不影响运行中的任务。");
   const displayCopyHint = displayCopy.children?.[1] || null;
   const identityRow = element("div", "appearance-field instance-identity-row");
-  const identityLabel = element("span", "instance-identity-label", "接入方式");
+  const identityCopy = element("div", "appearance-field-copy instance-identity-copy");
+  const identityLabel = element("span", "appearance-field-title instance-identity-label", "接入方式");
+  const identityHint = element("small", "instance-identity-hint");
+  identityHint.hidden = true;
+  identityCopy.append(identityLabel, identityHint);
   const identityValue = element("div", "instance-identity-value");
   if (name === "general") {
     // 用户要求设置行标题与说明不通过 <label> 转发点击触发右侧开关或控件；控件本体已具备完整 aria-label。
     const row = element("div", "appearance-field");
     row.append(displayCopy, display);
     head.append(row);
-    // 用户要求在「显示此实例」下方新增「接入方式」行，统一展示当前实例账号/订阅或 API 名称/地址。
-    identityRow.append(identityLabel, identityValue);
+    // 用户要求在「显示此实例」下方新增「接入方式」行，统一展示当前实例账号/订阅或 API 名称/地址；
+    // 未登录、未接入 API 时采用方案 B（左侧状态说明 + 右侧 28px 纯操作按钮组）。
+    identityRow.append(identityCopy, identityValue);
     identityRow.hidden = true;
     head.append(identityRow);
   }
@@ -382,11 +433,58 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     });
   }
 
+  async function startInstanceLogin() {
+    if (name !== "general" || !alive() || !record || !selected) return;
+    const id = selected;
+    const currentLogin = getLoginOp(id);
+    if (currentLogin.phase === "launching" || saving || resettingMemories || detecting) return;
+    if (record.connection?.canLogin !== true || session?.capabilities?.desktopInstanceApiSettings !== true) return;
+    const runtimeOp = getRuntimeOp(id);
+    if (runtimeOp.phase === "checking" || runtimeOp.phase === "upgrading" || runtimeOp.phase === "installing") return;
+    closePopup();
+    clearLoginWatchTimer();
+    setLoginOp(id, { phase: "launching", command: "", attempts: 0 });
+    message = "";
+    renderIdentity();
+    sync();
+    try {
+      const result = await api("/api/settings/instance", {
+        instanceId: id,
+        section: "general",
+        operation: "login",
+      });
+      if (!alive() || selected !== id) return;
+      if (!result || result.ok === false) {
+        throw new Error(result?.message || "无法打开终端登录窗口");
+      }
+      const command = typeof result.command === "string" ? result.command.trim() : "";
+      setLoginOp(id, { phase: "waiting", command, attempts: 0 });
+      notice(result.message || (command ? `已在终端启动 ${command}` : "已在终端打开登录流程"));
+      renderIdentity();
+      sync();
+    } catch (error) {
+      setLoginOp(id, { phase: "idle" });
+      if (alive() && selected === id) {
+        message = error.message || "打开终端登录失败。";
+        notice(message, true);
+        renderIdentity();
+        sync();
+      }
+    }
+  }
+
   function renderIdentity() {
     if (name !== "general") return;
     const connection = record?.connection;
+    const setIdentityHint = (text = "", tone = "") => {
+      identityHint.textContent = text;
+      identityHint.hidden = !text;
+      identityHint.className = tone ? `instance-identity-hint ${tone}` : "instance-identity-hint";
+    };
     if (!connection) {
       // 无缓存首次加载时保留 3 行顶部卡片高度，整行纯骨架占位（绝不在同一行混搭实字“接入方式”与骨架条）。
+      setIdentityHint("");
+      identityRow.classList?.remove?.("is-unconfigured");
       if (!record && (loading || detecting) && !message) {
         identityRow.hidden = false;
         identityLabel.replaceChildren(skelLine("title", "60px"));
@@ -401,8 +499,15 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     identityRow.hidden = false;
     identityLabel.textContent = "接入方式";
     identityValue.replaceChildren();
+    // 已确认登录或接入 API 后，立即清除该实例的等待登录状态与轮询。
+    if (isConnectionConfigured(connection) && getLoginOp(selected).phase !== "idle") {
+      setLoginOp(selected, { phase: "idle" });
+      clearLoginWatchTimer();
+    }
     // 用户明确要求：Antigravity 不支持 API 模式接入与设置，固定按账号模式展示，仅 Codex 与 Claude 支持 API 模式。
     if (record.backend !== "antigravity" && connection.mode === "api") {
+      setIdentityHint("");
+      identityRow.classList?.remove?.("is-unconfigured");
       // 用户要求：API 接入行优先显示用户设置的名称，留空时回退显示等宽 API 地址；设置入口仅本机端显示。
       const apiName = typeof connection.apiName === "string" ? connection.apiName.trim() : "";
       const apiUrl = typeof connection.apiUrl === "string" ? connection.apiUrl.trim() : "";
@@ -426,22 +531,103 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     }
     const email = typeof connection.email === "string" ? connection.email.trim() : "";
     const plan = typeof connection.plan === "string" ? connection.plan.trim() : "";
-    if (email) {
-      const emailNode = element("span", "instance-identity-email", emailRevealed ? email : maskAccountEmail(email));
-      emailNode.title = emailRevealed ? email : "点击右侧按钮显示完整邮箱";
-      const eyeButton = button("", emailRevealed ? "隐藏邮箱" : "显示完整邮箱", () => {
-        emailRevealed = !emailRevealed;
-        renderIdentity();
-      }, "icon-button instance-identity-eye");
-      eyeButton.setAttribute("aria-pressed", String(emailRevealed));
-      eyeButton.append(icon(emailRevealed ? "eyeOff" : "eye"));
-      identityValue.append(emailNode, eyeButton);
-    } else if (!plan) {
+    if (email || plan) {
+      setIdentityHint("");
+      identityRow.classList?.remove?.("is-unconfigured");
+      if (email) {
+        const emailNode = element("span", "instance-identity-email", emailRevealed ? email : maskAccountEmail(email));
+        emailNode.title = emailRevealed ? email : "点击右侧按钮显示完整邮箱";
+        const eyeButton = button("", emailRevealed ? "隐藏邮箱" : "显示完整邮箱", () => {
+          emailRevealed = !emailRevealed;
+          renderIdentity();
+        }, "icon-button instance-identity-eye");
+        eyeButton.setAttribute("aria-pressed", String(emailRevealed));
+        eyeButton.append(icon(emailRevealed ? "eyeOff" : "eye"));
+        identityValue.append(emailNode, eyeButton);
+      }
+      if (plan) {
+        identityValue.append(createBadge({ label: plan, size: "sm", variant: "neutral", className: "instance-identity-plan" }));
+      }
+      return;
+    }
+    if (connection.authenticated === true) {
+      setIdentityHint("");
+      identityRow.classList?.remove?.("is-unconfigured");
       identityValue.append(element("span", "muted", "账号登录"));
+      return;
     }
-    if (plan) {
-      identityValue.append(createBadge({ label: plan, size: "sm", variant: "neutral", className: "instance-identity-plan" }));
+    // 用户确认方案 B（2026-12-08）：未登录、未接入 API 时采用“左侧状态说明 + 右侧 28px 纯操作按钮组”，
+    // 与上方「显示此实例」左文结构及下方「当前版本」28px 按钮基线对齐；Antigravity 严禁展示 API 接入按钮，远程端仅显示只读状态。
+    const isDesktop = session?.capabilities?.desktopInstanceApiSettings === true;
+    const supportsApi = record.backend !== "antigravity" && connection.canConfigureApi === true && isDesktop;
+    const supportsLogin = connection.canLogin === true && isDesktop;
+    if (supportsApi || supportsLogin) {
+      identityRow.classList?.add?.("is-unconfigured");
+      const loginOp = getLoginOp(selected);
+      const isLaunching = loginOp.phase === "launching";
+      const isWaiting = loginOp.phase === "waiting";
+      if (isLaunching) {
+        setIdentityHint("正在打开终端登录窗口…", "is-info");
+      } else if (isWaiting) {
+        const cmdText = loginOp.command ? ` ${loginOp.command}` : "";
+        setIdentityHint(`已在终端启动${cmdText}，完成登录后将自动刷新，也可点击重新读取。`, "is-info");
+      } else {
+        setIdentityHint(
+          supportsApi
+            ? "尚未登录账号或配置 API，任选一种方式接入。"
+            : "尚未登录账号，登录后即可使用此实例。",
+          "is-warning"
+        );
+      }
+      const actionsWrap = element("div", "instance-conn-actions");
+      if (supportsApi) {
+        const apiButton = button("", "配置 API 接入", null, "instance-conn-btn instance-api-entry-btn");
+        apiButton.id = `settings-${name}-api-entry`;
+        apiButton.append(icon("key"), element("span", "", "API 接入"));
+        apiButton.onclick = () => openApiSettings(apiButton);
+        apiButton.settingsUnsupported = isLaunching;
+        controls.add(apiButton);
+        actionsWrap.append(apiButton);
+      }
+      if (supportsLogin) {
+        const loginLabel = supportsApi ? "账号登录" : "登录";
+        const loginButton = button(
+          "",
+          isLaunching ? "正在打开终端登录" : `${loginLabel}（在终端打开）`,
+          null,
+          isLaunching
+            ? "instance-conn-btn instance-login-entry-btn is-busy"
+            : "instance-conn-btn instance-conn-btn--primary instance-login-entry-btn"
+        );
+        loginButton.id = `settings-${name}-login-entry`;
+        if (isLaunching) {
+          loginButton.setAttribute("aria-busy", "true");
+          loginButton.append(element("span", "instance-version-tag-spinner"), element("span", "", "正在打开…"));
+          loginButton.settingsUnsupported = true;
+        } else {
+          loginButton.append(icon("login"), element("span", "", loginLabel));
+          loginButton.onclick = () => void startInstanceLogin();
+        }
+        controls.add(loginButton);
+        actionsWrap.append(loginButton);
+      }
+      identityValue.append(actionsWrap);
+      return;
     }
+    if (connection.authenticated === false) {
+      identityRow.classList?.remove?.("is-unconfigured");
+      const supportsApiText = record.backend !== "antigravity";
+      setIdentityHint(
+        supportsApiText
+          ? "请在本机桌面端完成账号登录或 API 接入。"
+          : "请在本机桌面端完成账号登录。"
+      );
+      identityValue.append(element("span", "muted", supportsApiText ? "未接入" : "未登录"));
+      return;
+    }
+    setIdentityHint("");
+    identityRow.classList?.remove?.("is-unconfigured");
+    identityValue.append(element("span", "muted", "账号登录"));
   }
 
   function sync() {
@@ -454,6 +640,12 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       scheduleRemoteUpdatingCheck();
     } else {
       clearRemoteUpdatingTimer();
+    }
+    if (getLoginOp(selected).phase === "waiting" && !isConnectionConfigured(record?.connection)
+        && alive() && name === "general" && !page.closest?.(".appearance-settings-page")?.hidden) {
+      scheduleLoginWatch();
+    } else {
+      clearLoginWatchTimer();
     }
     const isUninstalled = currentInstance()?.installed === false || record?.runtime?.installed === false;
     instances.disabled = !alive() || detecting || saving || resettingMemories
@@ -1723,7 +1915,9 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (result.connection != null) {
       const conn = result.connection;
       if (typeof conn !== "object" || !["account", "api"].includes(conn.mode)
-          || typeof conn.canConfigureApi !== "boolean")
+          || typeof conn.canConfigureApi !== "boolean"
+          || (conn.authenticated != null && typeof conn.authenticated !== "boolean")
+          || (conn.canLogin != null && typeof conn.canLogin !== "boolean"))
         throw new Error("实例接入方式返回格式无效，请重新读取。");
     }
     if (result.websocket != null) {
@@ -2290,6 +2484,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       disposed = true;
       catalogSyncSeq++;
       clearRemoteUpdatingTimer();
+      clearLoginWatchTimer();
       closeApiSettings({ restoreFocus: false });
       pendingHidden = null; queuedHidden = null;
       upgradeLogDialog?.close?.(); upgradeLogDialog = null;
