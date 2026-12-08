@@ -509,6 +509,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     load.dataset.historyPage = "older";
     children.push(load);
   }
+  let hasRunningTurn = false;
   for (const turn of sorted) {
     if (hiddenTurnIds.has(turn.id)) continue;
     const group = activeRenderedTurns.get(turn.id) || element("section", "turn"), items = [];
@@ -542,6 +543,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     const turnRunning = turn === lastRealTurn
       && (turn.status === "inProgress" || passiveAgyRunning)
       && (activeThread == null || isThreadRunning());
+    if (turnRunning) hasRunningTurn = true;
     // 用户要求（2026-12-07）：Antigravity 运行中引导采用双层状态模型、1:1 对齐 Antigravity App 外发版视觉：
     // 当前慢步骤未结束前，已接单的引导消息（pendingSteering: true）固定渲染在正文最底部，
     // 复用标准用户消息气泡（无文字徽章、无呼吸动画），并把进行中的“正在思考”指示器移至新气泡下方承接；
@@ -869,9 +871,11 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     let scrollMutated = false;
     if (keepScroll && bottom) {
       if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
+        // 底部收缩缓冲仅用于吸收运行中/流式输出阶段的瞬时高度抖动；空闲或轮次结束后不再吸收并立即清零旧缓冲，
+        // 避免无后续内容增长时在会话底部长期残留空白垫片。
         scrollMutated = settleScrollAfterContentChange(root, shrinkBaseline, {
           follow: true,
-          allowAbsorb: sorted.length > 0 && !activityAutoCollapsed
+          allowAbsorb: sorted.length > 0 && !activityAutoCollapsed && (hasRunningTurn || isThreadRunning())
         });
       } else root.scrollTop = root.scrollHeight;
     }

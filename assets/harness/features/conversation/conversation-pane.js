@@ -994,8 +994,11 @@ export function createSessionPanel({
       }
     };
     if (visible && messagesEl?.isConnected && messagesEl.clientHeight > 0) {
+      // 与主面板 refreshMarkdown 保持一致：冷启动纯文本占位升级正式 Markdown 属于一次性初始化切换，
+      // 禁用底部收缩缓冲吸收（allowShrinkAbsorb: false），防止侧边/子代理面板底部残留空白。
       withStableMessageLayout(messagesEl, runRefresh, {
         follow: state.followMessages && !(callbacks.isComposerCollapsed?.() === true),
+        allowShrinkAbsorb: false,
         onScrollChange: (node, beforeTop, meta) => widthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta)
       });
       state.historyScrollTop = messagesEl.scrollTop;
