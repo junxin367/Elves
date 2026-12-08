@@ -4,6 +4,7 @@
 
 import { configureAndroidDiagnostics } from "./diagnostics.js";
 import { installAndroidClickHapticFeedback, postPlatformMessage } from "./platform.js";
+import { installSessionActiveAnimationSync } from "./ui/icons.js";
 import { registerAppMenuCloser } from "./ui/popup.js";
 import { installTextContextMenu } from "./ui/text-context-menu.js";
 import { registerActions } from "./core/actions.js";
@@ -65,6 +66,7 @@ registerActions({
 });
 
 installAndroidClickHapticFeedback();
+installSessionActiveAnimationSync();
 document.documentElement.dataset.inputModality = "pointer";
 restoreAuthenticationRequirement();
 installPwaCacheStateListener();

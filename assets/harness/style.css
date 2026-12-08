@@ -1453,8 +1453,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .thread-row>.thread-state.active{color:var(--session-status-active)}
 .thread-row>.thread-state.scheduled{color:var(--session-status-scheduled)}
 .thread-row>.thread-state.background{color:var(--session-status-background)}
-/* 用户确认方案 B（星轨彗星）：统一侧栏列表、右侧侧边标签与相关会话菜单执行中动效；
-   overflow:visible 保护 16px 画布边缘的领航柔光晕，仅驱动 transform/opacity 避免布局重排。 */
+/* 用户确认方案 B（星轨彗星）：统一侧栏列表、右侧侧边标签、相关会话菜单、发送中与正文进行中动效；
+   overflow:visible 保护 16px 画布边缘的领航柔光晕，仅驱动 transform/opacity 避免布局重排。
+   用户要求全站彗星保持一致相位：session-active-orbit / session-active-halo 关键帧名与 ui/icons.js 的 installSessionActiveAnimationSync 联动，改名须同步核对。 */
 .thread-state.active>svg,.workspace-reader-tab-icon.active>svg,.session-related-menu-state.active>svg{overflow:visible}
 .session-active-track{stroke:var(--line);stroke:color-mix(in srgb,var(--text) 16%,transparent)}
 .session-active-rotor{transform-origin:8px 8px;animation:session-active-orbit 1.15s cubic-bezier(.42,.08,.58,.92) infinite}

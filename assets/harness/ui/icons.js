@@ -193,3 +193,43 @@ export function icon(name) {
   node.innerHTML = `<svg viewBox="${viewBox}" fill="none" stroke="currentColor" stroke-width="${recent ? "1.3" : sessionActive ? "1.2" : "1.6"}" stroke-linecap="round" stroke-linejoin="round">${paths[name] || ""}</svg>`;
   return node;
 }
+
+const SESSION_ACTIVE_ANIMATION_NAMES = new Set(["session-active-orbit", "session-active-halo"]);
+let sessionActiveAnimationSyncInstalled = false;
+
+function alignSessionActiveAnimations(animations, targetName = "") {
+  if (!Array.isArray(animations)) return;
+  for (const animation of animations) {
+    if (!animation || !SESSION_ACTIVE_ANIMATION_NAMES.has(animation.animationName)) continue;
+    if (targetName && animation.animationName !== targetName) continue;
+    if (animation.playState === "paused" || animation.playState === "finished" || animation.playState === "idle") continue;
+    if (animation.timeline && animation.timeline.currentTime == null) continue;
+    if (animation.startTime === 0) continue;
+    try { animation.startTime = 0; } catch {}
+  }
+}
+
+// 用户要求全站会话执行中的星轨彗星动效（session-active-orbit / session-active-halo）保持一致步调：
+// 在文档级捕获 animationstart，通过 Web Animations API 将运行中的彗星 CSS 动画 startTime 统一对齐到 document.timeline 起点 0；
+// 须与 style.css 中 session-active-orbit / session-active-halo 关键帧名称保持同步，零定时器/rAF 开销，旧环境无 getAnimations 时静默回退。
+export function installSessionActiveAnimationSync(doc = typeof document === "undefined" ? null : document) {
+  if (!doc || typeof doc.addEventListener !== "function") return () => {};
+  const isDefaultDocument = typeof document !== "undefined" && doc === document;
+  if (isDefaultDocument && sessionActiveAnimationSyncInstalled) return () => {};
+  if (isDefaultDocument) sessionActiveAnimationSyncInstalled = true;
+  const onAnimationStart = event => {
+    const name = event?.animationName;
+    if (!SESSION_ACTIVE_ANIMATION_NAMES.has(name)) return;
+    const target = event?.target;
+    if (typeof target?.getAnimations !== "function") return;
+    alignSessionActiveAnimations(target.getAnimations(), name);
+  };
+  doc.addEventListener("animationstart", onAnimationStart, true);
+  if (typeof doc.getAnimations === "function") {
+    alignSessionActiveAnimations(doc.getAnimations());
+  }
+  return () => {
+    doc.removeEventListener?.("animationstart", onAnimationStart, true);
+    if (isDefaultDocument) sessionActiveAnimationSyncInstalled = false;
+  };
+}

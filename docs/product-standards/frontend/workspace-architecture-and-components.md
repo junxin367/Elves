@@ -108,7 +108,7 @@ flowchart TB
 | `ui/badge.js` | `BADGE_VARIANTS`、`BADGE_SIZES`、`createBadge`、`applyBadge`、`setBadgeVariant` | 统一状态徽章（`.ui-badge`）：6 种语义变体、`md`（22px）/`sm`（20px）两档高度与可选 6px 状态圆点 |
 | `ui/segmented.js` | `SEGMENTED_SIZES`、`createSegmented`、`applySegmented`、`setSegmentedValue` | 统一分段切换器（`.ui-segmented`）：`md`（28px）/`sm`（22px）两档、`tablist`/`tab` 语义、漫游 `tabIndex` 与左右/Home/End 键盘切换 |
 | `ui/state-block.js` | `STATE_BLOCK_KINDS`、`STATE_BLOCK_DENSITIES`、`createStateBlock`、`updateStateBlock` | 统一双密度状态缺省块（`.ui-state-block`，D+E 融合定稿）：支持 `empty`/`no-results`/`error`/`permission`/`loading` 五类与 `default`/`compact` 双密度、径向点阵与局部光晕 |
-| `ui/icons.js` | `icon` | 内置图标 |
+| `ui/icons.js` | `icon`、`installSessionActiveAnimationSync` | 内置图标与全站星轨彗星相位同步 |
 | `ui/file-icons.js` | `workspaceFileIconKind`、`applyWorkspaceFileIcon` | 文件列表与普通文件标签共用的类型图形、浅深配色及文件夹状态；不参与语法高亮或预览能力判断 |
 | `ui/menu-parts.js` | `MODEL_MENU_MIN_WIDTH`、`MODEL_MENU_MAX_WIDTH`、`COMPACT_CONTEXT_MENU_MIN_WIDTH`、`configureModelMenuWidth`、`createMenuSurface`、`createMenuItem`、`createMenuSearch`、`createMenuGroup`、`createMenuDescription`、`createMenuTitle`、`createMenuGroupLabel`、`createMenuEmpty`、`createMenuSeparator`、`createMenuButton`、`createMenuHelp`、`shouldShowMenuSearch` | 公共菜单内容、统一模型与紧凑右键菜单宽度配置及搜索显示判断，不持有业务状态 |
 | `ui/popup.js` | `openPopup`、`togglePopup`、`closePopup`、`renderPopup`、`fitPopup`、`activePopup`、`registerAppMenuCloser`、`registerSelectCommitter` | Select 与按钮菜单共用的弹层宿主：定位、搜索、键盘导航、选区保护、自适应子菜单、焦点恢复与 dialog 顶层规则 |
