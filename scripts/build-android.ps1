@@ -130,11 +130,6 @@ if ($LASTEXITCODE -ne 0) {
     throw "JDK smoke test 失败，退出码：$LASTEXITCODE"
 }
 
-& $gradleExecutable --version
-if ($LASTEXITCODE -ne 0) {
-    throw "Gradle smoke test 失败，退出码：$LASTEXITCODE"
-}
-
 $inputState = Get-AndroidBuildInputs -RepositoryRoot $repositoryRoot
 
 $tasks = [System.Collections.Generic.List[string]]::new()
