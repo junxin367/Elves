@@ -27,6 +27,87 @@ import { notifySidePanesThemeOrLayoutChanged } from "../../core/pane-registry.js
 
 let appearanceTransition = null;
 
+function isLightHexColor(hex) {
+  if (typeof hex !== "string" || !/^#[0-9a-f]{6}$/i.test(hex.trim())) return true;
+  const value = hex.trim();
+  const r = parseInt(value.slice(1, 3), 16);
+  const g = parseInt(value.slice(3, 5), 16);
+  const b = parseInt(value.slice(5, 7), 16);
+  return r * 299 + g * 587 + b * 114 > 128000;
+}
+
+function sampleRegionIsLight(ctx, width, startY, rowCount) {
+  const safeRows = Math.max(1, rowCount);
+  const data = ctx.getImageData(0, startY, width, safeRows).data;
+  let total = 0;
+  let pixels = 0;
+  for (let index = 0; index < data.length; index += 4) {
+    total += data[index] * 299 + data[index + 1] * 587 + data[index + 2] * 114;
+    pixels += 1;
+  }
+  return pixels > 0 ? total / pixels > 128000 : true;
+}
+
+function readSafeAreaPx(name, fallback) {
+  const raw = typeof document !== "undefined" ? document.documentElement?.style?.getPropertyValue?.(name) : "";
+  const parsed = parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+// 按当前主题底色、背景图片、铺法（cover/contain）与透明度在离屏小画布合成顶部状态栏与底部导航栏采样带，
+// 分别计算真实可见亮度以决定 Android 系统栏图标明暗；无图片或图片未就绪时回退纯底色亮度。
+export function computeAndroidSystemBarLights(background, image = $("#remote-background")) {
+  const baseLight = isLightHexColor(background);
+  if (!remoteBackground.dataUrl || !image || !image.complete
+      || !(image.naturalWidth > 0) || !(image.naturalHeight > 0)) {
+    return { statusBarLight: baseLight, navigationBarLight: baseLight };
+  }
+  const alpha = Math.min(1, Math.max(0, Number(appearance.backgroundOpacity || 0) / 100));
+  if (alpha <= 0 || typeof document === "undefined" || typeof document.createElement !== "function") {
+    return { statusBarLight: baseLight, navigationBarLight: baseLight };
+  }
+  try {
+    const vw = Math.max(1, Number(globalThis.innerWidth) || 390);
+    const vh = Math.max(1, Number(globalThis.innerHeight) || 844);
+    const cw = 48;
+    const ch = Math.min(96, Math.max(48, Math.round(cw * vh / vw)));
+    const canvas = document.createElement("canvas");
+    canvas.width = cw;
+    canvas.height = ch;
+    const ctx = canvas.getContext?.("2d", { willReadFrequently: true }) || canvas.getContext?.("2d");
+    if (!ctx) return { statusBarLight: baseLight, navigationBarLight: baseLight };
+    ctx.fillStyle = background;
+    ctx.fillRect(0, 0, cw, ch);
+    const iw = image.naturalWidth;
+    const ih = image.naturalHeight;
+    const fit = appearance.backgroundFit === "contain" ? "contain" : "cover";
+    const scale = fit === "contain" ? Math.min(vw / iw, vh / ih) : Math.max(vw / iw, vh / ih);
+    const dw = iw * scale;
+    const dh = ih * scale;
+    const dx = (vw - dw) / 2;
+    const dy = (vh - dh) / 2;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.drawImage(image, dx * cw / vw, dy * ch / vh, dw * cw / vw, dh * ch / vh);
+    ctx.restore();
+    const topRatio = Math.min(0.14, Math.max(0.04, readSafeAreaPx("--android-safe-top", 32) / vh));
+    const bottomRatio = Math.min(0.12, Math.max(0.03, readSafeAreaPx("--android-safe-bottom", 24) / vh));
+    const topRows = Math.max(2, Math.round(ch * topRatio));
+    const bottomRows = Math.max(2, Math.round(ch * bottomRatio));
+    return {
+      statusBarLight: sampleRegionIsLight(ctx, cw, 0, topRows),
+      navigationBarLight: sampleRegionIsLight(ctx, cw, Math.max(0, ch - bottomRows), bottomRows)
+    };
+  } catch {
+    return { statusBarLight: baseLight, navigationBarLight: baseLight };
+  }
+}
+
+function syncCurrentAndroidSystemBars(background = appearance.colors[appearance.theme]?.background) {
+  if (typeof syncAndroidSystemBars !== "function" || typeof background !== "string") return false;
+  return syncAndroidSystemBars(background, computeAndroidSystemBarLights(background));
+}
+
 // 用户要求背景图片覆盖整个工作区（含设置页、定时任务/远程会话等功能页及会话栏）：
 // 桌面端全部非叠层容器透过透明底或 --side-tint 共用顶层 #remote-background（仅绘制一次）；
 // 移动端固定抽屉（#session-sidebar）、关联会话整页（.workspace.related-session-view>.conversation）及独立工具整页（.session-tools-screen）
@@ -44,10 +125,15 @@ export function syncRemoteBackground() {
   image.style.opacity = opacity;
   image.style.objectFit = fit;
   if (hasBackground) {
+    if (!image._elvesSystemBarsLoadBound && typeof image.addEventListener === "function") {
+      image._elvesSystemBarsLoadBound = true;
+      image.addEventListener("load", () => syncCurrentAndroidSystemBars());
+    }
     if (image.getAttribute("src") !== remoteBackground.dataUrl) image.src = remoteBackground.dataUrl;
   } else image.removeAttribute("src");
   syncOverlayBackgroundLayers(hasBackground, remoteBackground.dataUrl, opacity, fit);
   syncOverlayBackgroundObserver(hasBackground);
+  if (typeof syncCurrentAndroidSystemBars === "function") syncCurrentAndroidSystemBars();
 }
 function overlayBackgroundHosts() {
   if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return [];
@@ -274,8 +360,8 @@ export function applyAppearance(save = false) {
   if (themeChanged || appearanceTransition) settleAppearanceTransition(root);
   $('meta[name="theme-color"]')?.setAttribute("content", background);
   syncProductLogos(appearance.theme);
-  if (typeof syncAndroidSystemBars === "function") syncAndroidSystemBars(background);
   syncRemoteBackground();
+  syncCurrentAndroidSystemBars(background);
   if (save) {
     try { localStorage.setItem("elves-web-appearance", JSON.stringify(localAppearance())); }
     catch { notice("外观已应用，但浏览器不允许保存；重新打开页面后将恢复默认。", true); }
@@ -311,7 +397,7 @@ export function startAppearance() {
     root.dataset.theme = appearance.theme;
     root.style.colorScheme = appearance.theme;
     syncProductLogos(appearance.theme);
-    if (typeof syncAndroidSystemBars === "function") syncAndroidSystemBars(appearance.colors[appearance.theme]?.background);
+    syncCurrentAndroidSystemBars(appearance.colors[appearance.theme]?.background);
   } else {
     applyAppearance(consumeRepairedThemeFallback());
   }
@@ -364,6 +450,11 @@ export function startAppearance() {
     if (typeof globalThis.addEventListener === "function") {
       globalThis.addEventListener("elves-system-theme-change", onSystemThemeChange);
     }
+  }
+  if (isAndroidContainer() && typeof globalThis.addEventListener === "function") {
+    const resyncSystemBars = () => { syncCurrentAndroidSystemBars(); };
+    globalThis.addEventListener("elves-android-insets-change", resyncSystemBars);
+    globalThis.addEventListener("resize", resyncSystemBars);
   }
   subscribeAndroidAmbientLight(status => {
     if (!isAndroidContainer()) return;

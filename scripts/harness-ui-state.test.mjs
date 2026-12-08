@@ -55256,6 +55256,149 @@ test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题�
   assert.match(applyJs, /addEventListener\("elves-system-theme-change"/);
 });
 
+test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮度采样、旧 APK 降级及安全区 CSS 契约", async () => {
+  // 1. platform.js：旧版 APK（无 __ELVES_ANDROID_SYSTEM_BARS_V2__）仍仅发送 2 字段，确保旧版 validSystemBars 不拒收
+  const legacyPosted = [];
+  const legacyCtx = vm.createContext({
+    ElvesAndroid: { postMessage: message => { legacyPosted.push(JSON.parse(message)); } }
+  });
+  legacyCtx.globalThis = legacyCtx;
+  vm.runInContext(platform.replace(/^export /gm, ""), legacyCtx);
+  assert.equal(legacyCtx.syncAndroidSystemBars("#171717", { statusBarLight: true, navigationBarLight: false }), true);
+  assert.deepEqual(legacyPosted, [{ type: "system-bars", background: "#171717" }],
+    "旧版 APK 不应附带 statusBarLight/navigationBarLight 避免被旧版长度校验拦截");
+
+  // 2. platform.js：新版 APK（__ELVES_ANDROID_SYSTEM_BARS_V2__ = true）发送顶/底独立明暗并按完整签名去重
+  const v2Posted = [];
+  const v2Ctx = vm.createContext({
+    __ELVES_ANDROID_SYSTEM_BARS_V2__: true,
+    ElvesAndroid: { postMessage: message => { v2Posted.push(JSON.parse(message)); } }
+  });
+  v2Ctx.globalThis = v2Ctx;
+  vm.runInContext(platform.replace(/^export /gm, ""), v2Ctx);
+  assert.equal(v2Ctx.syncAndroidSystemBars("#171717", { statusBarLight: false, navigationBarLight: false }), true);
+  assert.equal(v2Ctx.syncAndroidSystemBars("#171717", { statusBarLight: false, navigationBarLight: false }), true);
+  assert.equal(v2Ctx.syncAndroidSystemBars("#171717", { statusBarLight: true, navigationBarLight: false }), true,
+    "底色不变但背景图/透明度使顶部变亮时必须重新发送 system-bars");
+  assert.deepEqual(v2Posted, [
+    { type: "system-bars", background: "#171717", statusBarLight: false, navigationBarLight: false },
+    { type: "system-bars", background: "#171717", statusBarLight: true, navigationBarLight: false },
+  ]);
+
+  // 3. apply.js：computeAndroidSystemBarLights 按底色、背景图、铺法与透明度计算顶/底明暗
+  const applyJs = await readFile(new URL("../assets/harness/features/appearance/apply.js", import.meta.url), "utf8");
+  const start = applyJs.indexOf("function isLightHexColor(");
+  const end = applyJs.indexOf("function syncCurrentAndroidSystemBars(");
+  const sampleCode = applyJs.slice(start, end).replace(/^export /gm, "");
+
+  // 构造最小离屏画布模拟：支持 fillRect + alpha 混合 drawImage + getImageData
+  const makeMockCanvasDoc = pixelAt => ({
+    documentElement: { style: { getPropertyValue: () => "" } },
+    createElement(tag) {
+      assert.equal(tag, "canvas");
+      const canvas = { width: 0, height: 0 };
+      let buf = null;
+      let fillRgb = [0, 0, 0];
+      let alpha = 1;
+      const parseHex = hex => [
+        parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)
+      ];
+      canvas.getContext = () => ({
+        set fillStyle(v) { fillRgb = parseHex(v); },
+        set globalAlpha(v) { alpha = v; },
+        save() {},
+        restore() { alpha = 1; },
+        fillRect(x, y, w, h) {
+          buf = new Uint8ClampedArray(canvas.width * canvas.height * 4);
+          for (let i = 0; i < canvas.width * canvas.height; i++) {
+            buf[i * 4] = fillRgb[0]; buf[i * 4 + 1] = fillRgb[1]; buf[i * 4 + 2] = fillRgb[2]; buf[i * 4 + 3] = 255;
+          }
+        },
+        drawImage(img, dx, dy, dw, dh) {
+          for (let py = 0; py < canvas.height; py++) {
+            for (let px = 0; px < canvas.width; px++) {
+              if (px < dx || px >= dx + dw || py < dy || py >= dy + dh) continue;
+              const u = (px - dx) / dw;
+              const v = (py - dy) / dh;
+              const [sr, sg, sb] = pixelAt(u, v);
+              const off = (py * canvas.width + px) * 4;
+              buf[off] = Math.round(sr * alpha + buf[off] * (1 - alpha));
+              buf[off + 1] = Math.round(sg * alpha + buf[off + 1] * (1 - alpha));
+              buf[off + 2] = Math.round(sb * alpha + buf[off + 2] * (1 - alpha));
+            }
+          }
+        },
+        getImageData(sx, sy, sw, sh) {
+          const out = new Uint8ClampedArray(sw * sh * 4);
+          for (let row = 0; row < sh; row++) {
+            for (let col = 0; col < sw; col++) {
+              const srcOff = ((sy + row) * canvas.width + (sx + col)) * 4;
+              const dstOff = (row * sw + col) * 4;
+              out[dstOff] = buf[srcOff];
+              out[dstOff + 1] = buf[srcOff + 1];
+              out[dstOff + 2] = buf[srcOff + 2];
+              out[dstOff + 3] = buf[srcOff + 3];
+            }
+          }
+          return { data: out };
+        }
+      });
+      return canvas;
+    }
+  });
+
+  // 上半纯白、下半纯黑的背景图
+  const splitImage = { complete: true, naturalWidth: 400, naturalHeight: 800 };
+  const sampleCtx = vm.createContext({
+    document: makeMockCanvasDoc((_u, v) => (v < 0.5 ? [255, 255, 255] : [0, 0, 0])),
+    remoteBackground: { dataUrl: "data:image/png;base64,AA==" },
+    appearance: { backgroundOpacity: 5, backgroundFit: "cover" },
+    $: () => splitImage,
+    innerWidth: 400,
+    innerHeight: 800,
+  });
+  sampleCtx.globalThis = sampleCtx;
+  vm.runInContext(sampleCode, sampleCtx);
+
+  assert.deepEqual({ ...sampleCtx.computeAndroidSystemBarLights("#171717", splitImage) },
+    { statusBarLight: false, navigationBarLight: false },
+    "深色主题叠加 5% 透明度白顶图时仍偏暗，顶/底均保持浅色系统图标");
+
+  sampleCtx.appearance.backgroundOpacity = 80;
+  assert.deepEqual({ ...sampleCtx.computeAndroidSystemBarLights("#171717", splitImage) },
+    { statusBarLight: true, navigationBarLight: false },
+    "深色主题叠加 80% 透明度上白下黑图时，顶部切深色图标、底部保持浅色图标");
+
+  // 横图在 contain 模式下上下留黑边（纯主题底色），即使 100% 透明度也不应误判上下为白
+  const wideImage = { complete: true, naturalWidth: 1600, naturalHeight: 400 };
+  sampleCtx.appearance.backgroundOpacity = 100;
+  sampleCtx.appearance.backgroundFit = "contain";
+  assert.deepEqual({ ...sampleCtx.computeAndroidSystemBarLights("#171717", wideImage) },
+    { statusBarLight: false, navigationBarLight: false },
+    "contain 模式上下留边区显示深色底色时，顶/底必须按真实底色保持浅色图标");
+
+  // 4. CSS 与 MainActivity 原生静态契约：主程序全屏透明沉浸，内置浏览器保持原有实色
+  const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  const mainActivity = await readFile(
+    new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url),
+    "utf8"
+  );
+  const browserActivity = await readFile(
+    new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserActivity.java", import.meta.url),
+    "utf8"
+  );
+  assert.match(styleCss, /--safe-area-top:var\(--android-safe-top,env\(safe-area-inset-top,0px\)\)/);
+  assert.match(styleCss, /\.conversation-header\{[^}]*var\(--safe-area-top\)/);
+  assert.match(styleCss, /\.sidebar\{[^}]*var\(--safe-area-top\)/);
+  assert.match(styleCss, /\.composer-area\{padding-top:4px;padding-bottom:calc\(20px \+ var\(--safe-area-bottom\)\)\}/);
+  assert.match(mainActivity, /setDecorFitsSystemWindows\(false\)/);
+  assert.match(mainActivity, /edgeToEdge \? Color\.TRANSPARENT : background/);
+  assert.match(mainActivity, /"systemBarsVersion", 2/);
+  assert.match(mainActivity, /__ELVES_ANDROID_SYSTEM_BARS_V2__/);
+  assert.match(browserActivity, /getWindow\(\)\.setStatusBarColor\(background\)/,
+    "内置浏览器须保持原有实色状态栏，不接入全屏透明背景图");
+});
+
 test("Harness 品牌 Logo 固定使用深色主版 elves-logo.svg，不随主题切换", async () => {
   const { productLogoSrc } = await import("../assets/harness/ui/icons.js");
   assert.equal(productLogoSrc("light"), "/icons/elves-logo.svg");

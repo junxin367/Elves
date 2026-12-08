@@ -7,6 +7,7 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
@@ -21,7 +22,9 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.ConsoleMessage;
 import android.webkit.RenderProcessGoneDetail;
@@ -127,6 +130,16 @@ public final class MainActivity extends Activity {
     private volatile String lastObservedNetworkTransport = "unknown";
     private volatile boolean lastObservedNetworkConnected = true;
     private long ambientLightGeneration;
+    private int safeInsetLeftPx;
+    private int safeInsetTopPx;
+    private int safeInsetRightPx;
+    private int safeInsetBottomPx;
+    private int imeInsetBottomPx;
+    private int lastSystemBarsBackground;
+    private boolean lastStatusBarLight = true;
+    private boolean lastNavigationBarLight = true;
+    private boolean edgeToEdgeActive;
+    private String lastDispatchedSafeAreaKey = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -143,8 +156,9 @@ public final class MainActivity extends Activity {
         ));
         root = new FrameLayout(this);
         root.setBackgroundColor(getColor(R.color.login_background));
-        root.setFitsSystemWindows(true);
+        installWindowInsetsListener(root);
         setContentView(root);
+        root.requestApplyInsets();
         appUpdates = new AppUpdateController(this);
         notifications = new NotificationController(this, this::handleNotificationAuthorizationLost);
         ambientLight = new AmbientLightController(this, this::publishAmbientLight);
@@ -169,49 +183,201 @@ public final class MainActivity extends Activity {
     }
 
     private void configureWindow() {
-        applySystemBars(getColor(R.color.login_background));
+        Window window = getWindow();
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams params = window.getAttributes();
+            params.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30
+                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(params);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.setNavigationBarContrastEnforced(false);
+            window.setStatusBarContrastEnforced(false);
+        }
+        resetSystemBars();
     }
 
     private void resetSystemBars() {
-        applySystemBars(getColor(R.color.login_background));
+        int bg = getColor(R.color.login_background);
+        boolean light = isLightColor(bg);
+        applySystemBars(bg, light, light, false);
     }
 
-    // 用户要求 Android 顶部状态栏与底部导航栏跟随当前主题底色，避免深色主题顶部残留纯白条影响视觉与屏下光线传感器读数。
+    private static boolean isLightColor(int color) {
+        return Color.red(color) * 299 + Color.green(color) * 587
+            + Color.blue(color) * 114 > 128000;
+    }
+
+    // 用户要求 Android 主程序顶部状态栏与底部导航栏全屏透明沉浸，使背景图片与透明度自然延伸到系统栏下方，
+    // 并按顶/底混合后实际亮度分别切换深浅色系统图标；登录页等原生页保留实色底与安全区内边距（内置浏览器不受影响）。
     @SuppressWarnings("deprecation")
-    private void applySystemBars(int background) {
+    private void applySystemBars(
+        int background,
+        boolean statusBarLight,
+        boolean navigationBarLight,
+        boolean edgeToEdge
+    ) {
+        lastSystemBarsBackground = background;
+        lastStatusBarLight = statusBarLight;
+        lastNavigationBarLight = navigationBarLight;
+        edgeToEdgeActive = edgeToEdge;
         Window window = getWindow();
-        window.setStatusBarColor(background);
-        window.setNavigationBarColor(background);
+        int barColor = edgeToEdge ? Color.TRANSPARENT : background;
+        window.setStatusBarColor(barColor);
+        window.setNavigationBarColor(barColor);
         View decor = window.getDecorView();
         decor.setBackgroundColor(background);
         if (root != null) {
             root.setBackgroundColor(background);
         }
-        boolean light = Color.red(background) * 299 + Color.green(background) * 587
-            + Color.blue(background) * 114 > 128000;
         boolean appliedByInsetsController = false;
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController controller = window.getInsetsController();
             if (controller != null) {
                 int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                     | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                controller.setSystemBarsAppearance(light ? mask : 0, mask);
+                int value = (statusBarLight ? WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS : 0)
+                    | (navigationBarLight ? WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS : 0);
+                controller.setSystemBarsAppearance(value, mask);
                 appliedByInsetsController = true;
             }
         }
         if (!appliedByInsetsController) {
-            decor.setSystemUiVisibility(light
-                ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-                : 0);
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+            if (statusBarLight) flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (navigationBarLight) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            decor.setSystemUiVisibility(flags);
         }
         if (Build.VERSION.SDK_INT >= 29) {
             window.setNavigationBarContrastEnforced(false);
+            window.setStatusBarContrastEnforced(false);
+        }
+        applyRootInsets();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void installWindowInsetsListener(View target) {
+        target.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets sys = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                );
+                Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                boolean imeVisible = insets.isVisible(WindowInsets.Type.ime()) && ime.bottom > 0;
+                safeInsetLeftPx = sys.left;
+                safeInsetTopPx = sys.top;
+                safeInsetRightPx = sys.right;
+                safeInsetBottomPx = sys.bottom;
+                imeInsetBottomPx = imeVisible ? ime.bottom : 0;
+                applyRootInsets();
+                return WindowInsets.CONSUMED;
+            }
+            int left = insets.getSystemWindowInsetLeft();
+            int top = insets.getSystemWindowInsetTop();
+            int right = insets.getSystemWindowInsetRight();
+            int bottom = insets.getSystemWindowInsetBottom();
+            int stableBottom = insets.getStableInsetBottom();
+            boolean imeVisible = bottom > stableBottom + dp(40);
+            safeInsetLeftPx = left;
+            safeInsetTopPx = top;
+            safeInsetRightPx = right;
+            safeInsetBottomPx = imeVisible ? stableBottom : bottom;
+            imeInsetBottomPx = imeVisible ? bottom : 0;
+            applyRootInsets();
+            return insets.consumeSystemWindowInsets();
+        });
+    }
+
+    private void applyRootInsets() {
+        if (root == null) return;
+        WebView activeWebView = webView;
+        if (edgeToEdgeActive && activeWebView != null) {
+            // 网页全屏铺满至状态栏与导航栏后方；仅在软键盘弹出时为根容器增加底部内边距，确保输入框贴紧键盘且不叠加导航栏空隙。
+            if (root.getPaddingLeft() != 0 || root.getPaddingTop() != 0
+                || root.getPaddingRight() != 0 || root.getPaddingBottom() != imeInsetBottomPx) {
+                root.setPadding(0, 0, 0, imeInsetBottomPx);
+            }
+            dispatchSafeAreaInsetsToWebView(activeWebView, false);
+        } else {
+            int bottom = Math.max(safeInsetBottomPx, imeInsetBottomPx);
+            if (root.getPaddingLeft() != safeInsetLeftPx || root.getPaddingTop() != safeInsetTopPx
+                || root.getPaddingRight() != safeInsetRightPx || root.getPaddingBottom() != bottom) {
+                root.setPadding(safeInsetLeftPx, safeInsetTopPx, safeInsetRightPx, bottom);
+            }
+        }
+        updateResourceStatusMargins();
+    }
+
+    private void updateResourceStatusMargins() {
+        if (resourceStatus == null) return;
+        ViewGroup.LayoutParams raw = resourceStatus.getLayoutParams();
+        if (!(raw instanceof FrameLayout.LayoutParams params)) return;
+        int topMargin = (edgeToEdgeActive ? safeInsetTopPx : 0) + dp(12);
+        int rightMargin = (edgeToEdgeActive ? safeInsetRightPx : 0) + dp(12);
+        if (params.topMargin != topMargin || params.rightMargin != rightMargin) {
+            params.setMargins(dp(12), topMargin, rightMargin, 0);
+            resourceStatus.setLayoutParams(params);
         }
     }
 
-    private static boolean validSystemBars(JSONObject payload) {
-        return payload.length() == 2
-            && payload.optString("background").matches("#[0-9a-fA-F]{6}");
+    private String buildSafeAreaInsetScript() {
+        float density = Math.max(0.5f, getResources().getDisplayMetrics().density);
+        String top = formatCssPx(safeInsetTopPx / density);
+        String bottom = formatCssPx((imeInsetBottomPx > 0 ? 0 : safeInsetBottomPx) / density);
+        String left = formatCssPx(safeInsetLeftPx / density);
+        String right = formatCssPx(safeInsetRightPx / density);
+        return "(function(t,b,l,r){"
+            + "window.__ELVES_ANDROID_SYSTEM_BARS_V2__=true;"
+            + "var apply=function(){"
+            + "var root=document.documentElement;if(!root)return;"
+            + "root.dataset.androidEdgeToEdge='true';"
+            + "root.style.setProperty('--android-safe-top',t+'px');"
+            + "root.style.setProperty('--android-safe-bottom',b+'px');"
+            + "root.style.setProperty('--android-safe-left',l+'px');"
+            + "root.style.setProperty('--android-safe-right',r+'px');"
+            + "window.dispatchEvent(new CustomEvent('elves-android-insets-change',{detail:{top:t,bottom:b,left:l,right:r}}));"
+            + "};"
+            + "if(document.documentElement){apply();}else{document.addEventListener('DOMContentLoaded',apply,{once:true});}"
+            + "})(" + top + "," + bottom + "," + left + "," + right + ");";
+    }
+
+    private static String formatCssPx(float value) {
+        if (!Float.isFinite(value) || value <= 0f) return "0";
+        return String.format(Locale.US, "%.2f", value).replaceAll("\\.?0+$", "");
+    }
+
+    private void dispatchSafeAreaInsetsToWebView(WebView view, boolean force) {
+        if (view == null || view != webView) return;
+        int webBottomPx = imeInsetBottomPx > 0 ? 0 : safeInsetBottomPx;
+        String key = safeInsetTopPx + "," + webBottomPx + "," + safeInsetLeftPx + "," + safeInsetRightPx;
+        if (!force && key.equals(lastDispatchedSafeAreaKey)) return;
+        lastDispatchedSafeAreaKey = key;
+        try {
+            view.evaluateJavascript(buildSafeAreaInsetScript(), null);
+        } catch (RuntimeException ignored) { }
+    }
+
+    static boolean validSystemBars(JSONObject payload) {
+        if (payload == null) return false;
+        String background = payload.optString("background", "");
+        if (!background.matches("#[0-9a-fA-F]{6}")) return false;
+        java.util.Iterator<String> keys = payload.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if ("type".equals(key) || "background".equals(key)) continue;
+            if ("statusBarLight".equals(key) || "navigationBarLight".equals(key)) {
+                if (!(payload.opt(key) instanceof Boolean)) return false;
+                continue;
+            }
+            return false;
+        }
+        return true;
     }
 
     private void showLogin(String message) {
@@ -509,13 +675,24 @@ public final class MainActivity extends Activity {
         ResourceStore.Snapshot pageSnapshot
     ) {
         WebView view = new WebView(this);
+        view.setBackgroundColor(Color.TRANSPARENT);
         webView = view;
+        lastDispatchedSafeAreaKey = "";
         configureWebView(view, origin, generation, pageSnapshot);
         root.addView(view, matchParent());
         if (!registerBridge(view, origin, generation, pageSnapshot)) {
             showLogin("系统 WebView 版本过低，请先更新 Android System WebView");
             return;
         }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(
+                view,
+                buildSafeAreaInsetScript(),
+                Collections.singleton(origin)
+            );
+        }
+        applySystemBars(lastSystemBarsBackground, lastStatusBarLight, lastNavigationBarLight, true);
+        root.requestApplyInsets();
         readyTimeout = () -> {
             if (generation == connectionGeneration.get() && !pageReady) {
                 handlePageStartupFailure(
@@ -638,6 +815,7 @@ public final class MainActivity extends Activity {
         view.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView requestView, String url, android.graphics.Bitmap icon) {
+                dispatchSafeAreaInsetsToWebView(requestView, true);
                 if (isCurrentDiagnosticsPage(requestView, origin, generation)) {
                     diagnostic("native.page", DiagnosticsPolicy.urlFields(url,
                         "phase", "start", "resourceVersion", pageSnapshot.manifest.version,
@@ -647,6 +825,7 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView requestView, String url) {
+                dispatchSafeAreaInsetsToWebView(requestView, true);
                 if (isCurrentDiagnosticsPage(requestView, origin, generation)) {
                     diagnostic("native.page", DiagnosticsPolicy.urlFields(url,
                         "phase", "complete", "resourceVersion", pageSnapshot.manifest.version,
@@ -865,9 +1044,15 @@ public final class MainActivity extends Activity {
                         openBrowser(payload, replyProxy);
                     } else if ("system-bars".equals(type)) {
                         try {
-                            applySystemBars(Color.parseColor(payload.getString("background")));
+                            int bg = Color.parseColor(payload.getString("background"));
+                            boolean defaultLight = isLightColor(bg);
+                            boolean statusLight = payload.has("statusBarLight")
+                                ? payload.getBoolean("statusBarLight") : defaultLight;
+                            boolean navLight = payload.has("navigationBarLight")
+                                ? payload.getBoolean("navigationBarLight") : defaultLight;
+                            applySystemBars(bg, statusLight, navLight, true);
                         } catch (JSONException | IllegalArgumentException ignored) {
-                            // Background hex is already validated by validSystemBars.
+                            // Background hex and optional booleans are already validated by validSystemBars.
                         }
                     } else if ("app-info".equals(type)) {
                         try {
@@ -879,6 +1064,7 @@ public final class MainActivity extends Activity {
                                 .put("requestRoutingVersion", 2)
                                 .put("diagnosticsVersion", 1)
                                 .put("browserVersion", 1)
+                                .put("systemBarsVersion", 2)
                                 .toString());
                         } catch (JSONException ignored) {
                             // These BuildConfig values are always valid JSON primitives.
@@ -906,6 +1092,7 @@ public final class MainActivity extends Activity {
         switch (type) {
             case "ready":
                 pageReady = true;
+                dispatchSafeAreaInsetsToWebView(webView, true);
                 diagnostic("native.page", DiagnosticsPolicy.fields(
                     "phase", "ready", "generation", generation,
                     "resourceVersion", pageSnapshot.manifest.version));
@@ -1172,7 +1359,12 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END
             );
-            params.setMargins(dp(12), dp(12), dp(12), 0);
+            params.setMargins(
+                dp(12),
+                (edgeToEdgeActive ? safeInsetTopPx : 0) + dp(12),
+                (edgeToEdgeActive ? safeInsetRightPx : 0) + dp(12),
+                0
+            );
             root.addView(resourceStatus, params);
         }
         resourceStatus.setText(message);
@@ -1557,7 +1749,9 @@ public final class MainActivity extends Activity {
         cancelFileChooser();
         WebView previous = webView;
         webView = null;
+        lastDispatchedSafeAreaKey = "";
         tunnelMedia.cancelAll();
+        applyRootInsets();
         if (previous == null) {
             return;
         }

@@ -285,15 +285,24 @@ export function postPlatformMessage(type) {
   }
 }
 
-export function syncAndroidSystemBars(background) {
-  // 用户要求 Android 顶部状态栏与底部导航栏跟随当前主题背景色，避免深色主题顶部留白条干扰视觉与屏下光感器。
+export function syncAndroidSystemBars(background, options = null) {
+  // 用户要求 Android 主程序顶部状态栏与底部导航栏全屏透明沉浸，使背景图片与透明度延伸至系统栏后方，
+  // 并在原生支持 v2 协议时按顶/底混合后实际亮度分别同步深浅色图标（旧版 APK 仍兼容仅发 background 字段；内置浏览器保持实色）。
   if (!isAndroidContainer() || typeof background !== "string") return false;
   const color = background.trim().toLowerCase();
   if (!/^#[0-9a-f]{6}$/.test(color)) return false;
-  if (lastAndroidSystemBarsColor === color) return true;
+  const supportsV2 = globalThis.__ELVES_ANDROID_SYSTEM_BARS_V2__ === true
+    || (androidAppInfo?.systemBarsVersion ?? 0) >= 2;
+  const payload = { type: "system-bars", background: color };
+  if (supportsV2 && options && typeof options === "object") {
+    if (typeof options.statusBarLight === "boolean") payload.statusBarLight = options.statusBarLight;
+    if (typeof options.navigationBarLight === "boolean") payload.navigationBarLight = options.navigationBarLight;
+  }
+  const signature = JSON.stringify(payload);
+  if (lastAndroidSystemBarsColor === signature) return true;
   try {
-    globalThis.ElvesAndroid.postMessage(JSON.stringify({ type: "system-bars", background: color }));
-    lastAndroidSystemBarsColor = color;
+    globalThis.ElvesAndroid.postMessage(signature);
+    lastAndroidSystemBarsColor = signature;
     return true;
   } catch {
     return false;
@@ -379,7 +388,9 @@ export function getAndroidAppInfo() {
     finish({ versionName, versionCode: data.versionCode, updateSupported: data.updateSupported,
       requestRoutingVersion: data.requestRoutingVersion === 2 ? 2 : 1,
       diagnosticsVersion: data.diagnosticsVersion === 1 ? 1 : 0,
-      browserVersion: data.browserVersion === 1 ? 1 : 0 });
+      browserVersion: data.browserVersion === 1 ? 1 : 0,
+      systemBarsVersion: Number.isSafeInteger(data.systemBarsVersion) && data.systemBarsVersion >= 2
+        ? data.systemBarsVersion : 1 });
   };
 
   try {
