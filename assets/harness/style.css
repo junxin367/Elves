@@ -4594,7 +4594,6 @@ body{font-weight:var(--ui-font-weight,400)}
 .quote-pill[data-role="error"] .quote-pill-icon{color:var(--danger-text)}
 .quote-pill-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 .quote-pill-label.is-mono{font-family:Consolas,"SFMono-Regular",ui-monospace,monospace}
-.quote-pill-sub{flex:1 1 60px;min-width:0;max-width:128px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 .quote-pill-rm{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:24px;min-height:26px;padding:0;border:0;border-left:1px solid color-mix(in srgb,var(--line) 65%,transparent);border-radius:0 7px 7px 0;background:transparent;color:var(--muted);cursor:pointer}
 .quote-pill-rm:hover:not(:disabled){background:var(--hover);color:var(--text)}
 .quote-pill-rm>.ui-icon{width:12px;height:12px}
@@ -4607,8 +4606,7 @@ body{font-weight:var(--ui-font-weight,400)}
  * 用户要求 2026-12-08：
  * 1) 视觉与结构与编辑区 .quote-pill 保持一致：8px 圆角卡、28px 高度、4px 8px 内边距、同色边框/底色/悬停态、
  *    14px 语义色图标（file/workspaceFile/code 着强调色 --accent-text，diff 着 --warning-text，error 着 --danger-text）；
- * 2) 会话中单条及多条引用最大宽度均限制为 240px（同步核对下方 @media 触屏断点），
- *    带副预览时来源标签固定不压缩（flex:0 0 auto;max-width:110px），无预览的文件/代码/Diff 引用标签占满胶囊可用宽度。 */
+ * 2) 去除所有引用内容中的来源/角色信息描述（如“AI 回复”等），单条与多条引用均仅保留「语义色图标 + 单段省略内容」且最大宽度限制为 240px（同步核对下方 @media 触屏断点）。 */
 .message-quotes-bar{display:flex;align-items:center;justify-content:flex-end;gap:6px;max-width:min(100%,520px);min-width:0}
 .message-quotes-bar.is-single{max-width:min(100%,240px)}
 .message-quotes-bar.is-multi{flex-wrap:wrap}
@@ -4626,10 +4624,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .message-quote-line[data-kind="diff"] .message-quote-icon,.message-quote-chip[data-kind="diff"] .message-quote-icon{color:var(--warning-text)}
 .message-quote-line[data-role="error"] .message-quote-icon,.message-quote-chip[data-role="error"] .message-quote-icon{color:var(--danger-text)}
 .message-quote-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--text)}
-.message-quote-line .message-quote-label:not(:last-child),
-.message-quote-chip .message-quote-label:not(:last-child){flex:0 0 auto;max-width:110px}
 .message-quote-label.is-mono{font-family:Consolas,"SFMono-Regular",ui-monospace,monospace}
-.message-quote-preview{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 
 /* PC 划词浮动工具条（z-index: 345 覆盖窄屏全屏工具层，120ms 淡出） */
 .quote-selection-toolbar{position:fixed;z-index:345;display:inline-flex;align-items:center;gap:2px;padding:3px;border:1px solid var(--line);border-radius:10px;background:var(--control-bg);box-shadow:0 8px 24px rgba(0,0,0,.14);opacity:1;transform:translateY(0);transition:opacity 120ms ease,transform 120ms ease}

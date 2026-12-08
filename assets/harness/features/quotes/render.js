@@ -21,6 +21,17 @@ const MENU_EXIT_MS = 120;
 let activePreview = null; // { node, trigger, container, quoteId, timer, ownerPaneId, onRemove }
 let overlayRegistered = false;
 
+// 用户要求（2026-12-08）去除所有引用展示中的来源/角色信息描述（如“AI 回复”“我的消息”“思考过程”“命令输出”“错误详情”“AI 代码”“代码片段”）：
+// - 带 path 的文件/Diff/文档/工作区整文件引用保持展示等宽文件名/行号/位置；
+// - 无 path 的消息/代码引用直接展示单行摘录文本，不前置来源信息描述（同时覆盖历史旁路已存储的 label 字段），仅当摘录为空时兜底回退。
+function quoteDisplayLabel(quote) {
+  if (!quote || typeof quote !== "object") return "引用内容";
+  if (quote.path) return quoteShortLabel(quote);
+  const preview = quotePreviewText(quote);
+  if (preview) return preview;
+  return quoteShortLabel(quote);
+}
+
 function ensurePreviewOverlayRegistered() {
   if (overlayRegistered) return;
   overlayRegistered = true;
@@ -299,9 +310,10 @@ export function openQuotePreviewPopover(quote, trigger, {
   const titleWrap = element("div", "quote-preview-title-wrap");
   const typeIcon = icon(quoteIconName(quote));
   typeIcon.classList.add("quote-preview-icon");
-  const title = element("span", "quote-preview-title", quoteShortLabel(quote));
+  const titleText = quoteDisplayLabel(quote);
+  const title = element("span", "quote-preview-title", titleText);
   titleWrap.append(typeIcon, title);
-  if (quote.path && quote.path !== quoteShortLabel(quote)) {
+  if (quote.path && quote.path !== titleText) {
     const subPath = element("span", "quote-preview-path", quote.path);
     titleWrap.append(subPath);
   }
@@ -514,7 +526,7 @@ export function renderComposerQuotesBar(container, quotes, {
     const ico = icon("quote");
     ico.classList.add("quote-pill-icon");
     const label = element("span", "quote-pill-label",
-      list.length === 1 ? `已引用：${quoteShortLabel(list[0])}` : `已引用 ${list.length} 处内容`);
+      list.length === 1 ? `已引用：${quoteDisplayLabel(list[0])}` : `已引用 ${list.length} 处内容`);
     summaryBtn.append(ico, label);
     summaryBtn.onclick = () => onExpandFromCompact?.();
     container.replaceChildren(summaryBtn);
@@ -537,19 +549,14 @@ export function renderComposerQuotesBar(container, quotes, {
       mainBtn.classList.add("is-previewing");
       reboundPreviewBtn = mainBtn;
     }
+    const displayText = quoteDisplayLabel(quote);
     mainBtn.setAttribute("aria-expanded", String(isPreviewing));
-    mainBtn.setAttribute("aria-label", `预览引用：${quoteShortLabel(quote)}`);
+    mainBtn.setAttribute("aria-label", `预览引用：${displayText}`);
     const ico = icon(quoteIconName(quote));
     ico.classList.add("quote-pill-icon");
-    const labelEl = element("span", "quote-pill-label", quoteShortLabel(quote));
-    if (quote.path) labelEl.classList.add("is-mono");
+    const labelEl = element("span", "quote-pill-label", displayText);
+    if (quote.path || quote.kind === "code") labelEl.classList.add("is-mono");
     mainBtn.append(ico, labelEl);
-    if (!quote.path) {
-      const preview = quotePreviewText(quote);
-      if (preview) {
-        mainBtn.append(element("span", "quote-pill-sub", preview));
-      }
-    }
     mainBtn.onclick = event => {
       event.stopPropagation();
       openQuotePreviewPopover(quote, mainBtn, {
@@ -565,7 +572,7 @@ export function renderComposerQuotesBar(container, quotes, {
       const rmBtn = element("button", "quote-pill-rm");
       rmBtn.type = "button";
       rmBtn.disabled = disabled;
-      rmBtn.setAttribute("aria-label", `移除引用：${quoteShortLabel(quote)}`);
+      rmBtn.setAttribute("aria-label", `移除引用：${displayText}`);
       rmBtn.append(icon("close"));
       // 防止 Enter 聚焦移除按钮时意外冒泡提交外层表单（OPT-010 联动约束），并同步关闭对应预览浮层。
       rmBtn.onkeydown = event => {
@@ -619,10 +626,11 @@ export function renderComposerQuotesBar(container, quotes, {
 
 /**
  * 渲染已发送消息气泡内的静态紧凑引用胶囊（用户第 3 项拍板：彻底去除展开效果，不允许展开；
- * 用户要求 2026-12-08：会话中的引用呈现与编辑区 `.quote-pill` 保持视觉与结构一致，单条/多条上限 240px）：
- * - 与编辑区一致：带 `quote.path` 的文件/目录/代码片段/Diff 引用仅展示 `[语义色图标] + [等宽文件名/行号]`
- *   （不在胶囊内重复拼接整条长路径或代码摘录，完整路径放在 `title` 与 `aria-label` 供悬浮查看）；
- * - 无路径消息引用（`!quote.path`）统一展示 `[图标] + [短来源] + [单行省略预览]`；
+ * 用户要求 2026-12-08：会话中的引用呈现与编辑区 `.quote-pill` 保持视觉与结构一致，单条/多条上限 240px，
+ * 并去除所有引用内容里的来源/角色信息描述，如“AI 回复”）：
+ * - 带 `quote.path` 的文件/目录/代码片段/Diff 引用展示 `[语义色图标] + [等宽文件名/行号/位置]`
+ *   （完整路径放在 `title` 与 `aria-label` 供悬浮查看）；
+ * - 无路径消息/代码引用（`!quote.path`）直接展示 `[语义色图标] + [单行省略摘录]`，不显示“AI 回复”等来源描述；
  * - 整块带 data-no-quote="true" 禁止递归划词套娃，点击直接跳转定位原内容（无移除按钮、无展开态）。
  */
 export const renderMessageQuotesBar = (item, { pane = null } = {}) => {
@@ -638,26 +646,20 @@ export const renderMessageQuotesBar = (item, { pane = null } = {}) => {
     btn.type = "button";
     btn.dataset.kind = quote.kind || "message";
     if (quote.role) btn.dataset.role = quote.role;
-    const labelText = quoteShortLabel(quote);
+    const displayText = quoteDisplayLabel(quote);
     const hasPath = Boolean(quote.path);
-    const preview = hasPath ? "" : quotePreviewText(quote);
-    const ariaSuffix = hasPath
-      ? (quote.path !== labelText ? `：${quote.path}` : "")
-      : (preview ? `：${preview}` : "");
-    btn.setAttribute("aria-label", `定位引用 ${labelText}${ariaSuffix}`);
+    const ariaSuffix = hasPath && quote.path !== displayText ? `：${quote.path}` : "";
+    btn.setAttribute("aria-label", `定位引用 ${displayText}${ariaSuffix}`);
     if (hasPath && quote.path) {
       btn.title = quote.path;
-    } else if (preview) {
-      btn.title = `${labelText}：${preview}`;
+    } else if (displayText) {
+      btn.title = displayText;
     }
     const ico = icon(quoteIconName(quote));
     ico.classList.add("message-quote-icon");
-    const labelEl = element("span", "message-quote-label", labelText);
-    if (hasPath) labelEl.classList.add("is-mono");
+    const labelEl = element("span", "message-quote-label", displayText);
+    if (hasPath || quote.kind === "code") labelEl.classList.add("is-mono");
     btn.append(ico, labelEl);
-    if (!hasPath && preview && preview !== labelText) {
-      btn.append(element("span", "message-quote-preview", preview));
-    }
     btn.onclick = event => {
       event.stopPropagation();
       void locateQuoteTarget(quote, { pane });

@@ -1372,6 +1372,7 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
       mainPane.composer.addQuote({ kind: "message", role: "assistant", sourceMessageId: "ai-msg-1", sourceThreadId: "t-main", text: "主会话 AI 原文内容" });
 
       const pillCountAfterAdd = quotesBar.querySelectorAll(".quote-pill").length;
+      const composerPillTexts = [...quotesBar.querySelectorAll(".quote-pill-main")].map(el => el.textContent.trim());
       const hasClearAll = Boolean(quotesBar.querySelector(".quote-clear-all"));
 
       // 点击第一条胶囊打开预览 Popover，并验证：
@@ -1388,6 +1389,7 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
       const popoverOpen = Boolean(popoverNode);
       const popoverHeaderNode = popoverNode?.querySelector(".quote-preview-header");
       const popoverHeaderDisplay = popoverHeaderNode ? getComputedStyle(popoverHeaderNode).display : "";
+      const popoverTitleText = popoverNode?.querySelector(".quote-preview-title")?.textContent?.trim() || "";
       // 再次点击同一胶囊切换关闭
       firstPillBtn?.click();
       await new Promise(r => setTimeout(r, 150));
@@ -1416,10 +1418,12 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
       const attachmentsIntact = attachmentsEl.querySelectorAll(".composer-attachment-card").length === 1;
       const quotesCleared = quotesBar.hidden && state.quotedReferences.length === 0;
 
-      // 场景 B：已发送气泡单条与多条引用条——严格静态无展开效果、点击直接定位并触发脉冲高亮
+      // 场景 B：已发送气泡单条与多条引用条——严格静态无展开效果、点击直接定位并触发脉冲高亮（且即使旁路带 label:"AI 回复" 也不展示来源描述）
       const singleBar = render.renderMessageQuotesBar({
-        quotedReferences: [{ id: "m1", kind: "message", role: "assistant", sourceMessageId: "ai-msg-1", sourceThreadId: "t-main", preview: "主会话 AI 原文内容" }]
+        quotedReferences: [{ id: "m1", kind: "message", role: "assistant", label: "AI 回复", sourceMessageId: "ai-msg-1", sourceThreadId: "t-main", preview: "主会话 AI 原文内容" }]
       }, { pane: mainPane });
+      const singleLineText = singleBar.querySelector(".message-quote-line")?.textContent?.trim() || "";
+      const singleLineTitle = singleBar.querySelector(".message-quote-line")?.title || "";
       const multiBar = render.renderMessageQuotesBar({
         quotedReferences: [
           { id: "m2", kind: "file", path: "src/server.rs", lineStart: 41, lineEnd: 42, preview: "pub fn handle_quote()" },
@@ -1824,12 +1828,16 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
         pillReusedOnSync,
         popoverOpen,
         popoverHeaderDisplay,
+        popoverTitleText,
+        composerPillTexts,
         popoverToggledClosed,
         popoverClosedOnCompact,
         popoverClosedOutside,
         attachmentsIntact,
         quotesCleared,
         singleLineCount: singleBar.querySelectorAll(".message-quote-line").length,
+        singleLineText,
+        singleLineTitle,
         multiChipCount: multiBar.querySelectorAll(".message-quote-chip").length,
         hasAnyExpandControl,
         locatedPulsed
@@ -1867,6 +1875,10 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
     assert.equal(pcResult.pillReusedOnSync, true, "引用内容未变时重复渲染必须原位复用胶囊节点保护焦点与 Popover trigger");
     assert.equal(pcResult.popoverOpen, true, "点击编辑框胶囊应弹出预览 Popover");
     assert.equal(pcResult.popoverHeaderDisplay, "flex", "Popover 头部 .quote-preview-header 必须命中样式表 flex 布局");
+    assert.equal(pcResult.composerPillTexts.some(t => /AI 回复|我的消息|思考过程|命令输出|错误详情|AI 代码|代码片段/.test(t)), false, `编辑区引用胶囊不得包含来源信息描述: ${JSON.stringify(pcResult.composerPillTexts)}`);
+    assert.equal(/AI 回复|我的消息|思考过程|命令输出|错误详情|AI 代码|代码片段/.test(pcResult.popoverTitleText), false, `预览 Popover 标题不得包含来源信息描述: ${pcResult.popoverTitleText}`);
+    assert.equal(pcResult.singleLineText, "主会话 AI 原文内容", "已发送气泡引用条应直接显示摘录文本而不前置「AI 回复」");
+    assert.equal(pcResult.singleLineTitle, "主会话 AI 原文内容", "已发送气泡引用条 title 应直接显示摘录文本而不前置「AI 回复：」");
     assert.equal(pcResult.popoverToggledClosed, true, "再次点击同一胶囊必须能正常切换关闭预览 Popover");
     assert.equal(pcResult.popoverClosedOnCompact, true, "切入审批紧凑态时必须自动关闭预览 Popover 不悬空");
     assert.equal(pcResult.popoverClosedOutside, true, "点击外部区域必须关闭引用预览 Popover");
@@ -1965,16 +1977,20 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
   }
 });
 
-test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致且最大宽度为 240px", async () => {
+test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致、最大宽度 240px 且不展示来源角色描述", async () => {
   const css = await readFile(path.join(repoRoot, "assets/harness/style.css"), "utf8");
   const renderSrc = await readFile(path.join(repoRoot, "assets/harness/features/quotes/render.js"), "utf8");
   assert.match(css, /\.message-quotes-bar\.is-single\{max-width:min\(100%,240px\)\}/);
   assert.match(css, /\.message-quote-line,\.message-quote-chip\{[^}]*max-width:min\(100%,240px\)[^}]*min-height:28px;padding:4px 8px;border:1px solid var\(--line\);border-radius:8px;background:color-mix\(in srgb,var\(--text\) 4%,var\(--composer-bg\)\)/);
   assert.match(css, /\.message-quote-icon\{width:14px;height:14px;flex:0 0 14px;color:var\(--muted\)\}/);
   assert.match(css, /\.message-quote-line\[data-kind="workspaceFile"\] \.message-quote-icon/);
-  assert.match(css, /\.message-quote-line \.message-quote-label:not\(:last-child\),\s*\.message-quote-chip \.message-quote-label:not\(:last-child\)\{flex:0 0 auto;max-width:110px\}/);
+  assert.doesNotMatch(css, /\.quote-pill-sub\{/);
+  assert.doesNotMatch(css, /\.message-quote-preview\{/);
   assert.doesNotMatch(css, /@media\(pointer:coarse\),\(max-width:760px\)\{[\s\S]*?\.message-quotes-bar\{max-width:100%\}/);
-  assert.match(renderSrc, /const hasPath = Boolean\(quote\.path\);\s*const preview = hasPath \? "" : quotePreviewText\(quote\);/);
+  assert.match(renderSrc, /function quoteDisplayLabel\(quote\)/);
+  assert.doesNotMatch(renderSrc, /quote-pill-sub/);
+  assert.doesNotMatch(renderSrc, /message-quote-preview/);
+  assert.doesNotMatch(renderSrc, /btn\.title = `\$\{labelText\}：\$\{preview\}`/);
 });
 
 test("[OPT-011 真实无头 Chromium 焦点回归] 划词引用后先清旧选区再聚焦 ProseMirror，焦点与可见光标同步返回编辑区且立即可输入", async t => {
