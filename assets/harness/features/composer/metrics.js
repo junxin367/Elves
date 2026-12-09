@@ -90,7 +90,7 @@ export function normalizeComposerMetrics(value, previous = null) {
   if (result.billing && (result.totalIncomplete === true || !Number.isSafeInteger(result.totalTokens))) {
     result.billing.sessionTotalCostUsd = null;
   }
-  // 用户要求（2026-12-09）：累计金额不因当前数据暂未落地而置空。后端暂时算不出整会话金额（如阶梯价型号缺单次上下文）时，
+  // 用户要求（2026-12-09）：累计金额不因当前数据暂未落地而置空。后端暂时算不出整会话金额（如价格表尚未就绪或短暂缺项）时，
   // 沿用同一会话上一次已算出的累计金额，等后端重新算出后再更新；仅同来源、累计 Token 未下降（未发生回退）且总量完整时沿用。
   // 本次后端已返回金额则始终以新值为准。调用点传入的 previous 均为同一会话同一来源的当前快照，换会话时已被重置。
   if (result.billing && result.billing.sessionTotalCostUsd == null && result.totalIncomplete !== true

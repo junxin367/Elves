@@ -3523,10 +3523,23 @@ pub(crate) fn compute_session_metrics_with_passive(
         metrics["modelContextWindow"] = json!(window);
     }
     if let Some(usage) = last_usage {
-        // ACP 汇总不能代替逐次调用的模型和上下文；无转录明细时仅展示 Token，不猜测费用。
-        crate::session_metrics_cost::attach(
-            &mut metrics, usage["billingParts"].clone(), usage["billingComplete"] != false,
-        );
+        // 用户要求（2026-12-09）：本轮金额与整会话累计金额统一口径。已完成轮次保留单次 ACP prompt 汇总
+        // （无转录逐调用 billingParts）时，复用 prompt_billing_part 按汇总自带型号和分项数量计价
+        // （缺单次上下文由 session_metrics_cost::part_rate 统一按基础档估算），不再让本轮金额和模型标题置空为“—”；
+        // 原生转录覆盖为逐调用 billingParts 后自动切回逐调用精确分档计价。
+        if usage["billingComplete"] != false
+            && usage["billingParts"].as_array().is_some_and(|parts| !parts.is_empty())
+        {
+            crate::session_metrics_cost::attach(&mut metrics, usage["billingParts"].clone(), true);
+        } else if let Some(part) = super::transcript_metrics::prompt_billing_part(usage) {
+            crate::session_metrics_cost::attach(&mut metrics, json!([part]), true);
+        } else {
+            crate::session_metrics_cost::attach(
+                &mut metrics,
+                usage["billingParts"].clone(),
+                usage["billingComplete"] != false,
+            );
+        }
     }
     crate::session_metrics_cost::attach_session(
         &mut metrics,

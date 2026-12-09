@@ -738,3 +738,51 @@ fn normalize_available_commands_filters_goal_compact_and_fork() {
     assert_eq!(out[0]["name"], "review");
     assert_eq!(out[0]["argumentHint"], "[path]");
 }
+
+#[test]
+fn agy_prompt_summary_bills_current_turn_and_session_uniformly() {
+    // 用户要求（2026-12-09）：已完成轮次保留单轮 ACP prompt 汇总时，本轮分项/本轮合计与整会话累计统一计价，
+    // 阶梯价型号缺单次上下文时回退按基础档估算，不再让弹窗标题退化或金额显示为 —。
+    let turns = vec![json!({
+        "id": "t-prompt",
+        "status": "completed",
+        "_acpUsage": {
+            "inputTokens": 10,
+            "cachedReadTokens": 30,
+            "outputTokens": 2,
+            "thoughtTokens": 1,
+            "totalTokens": 42,
+            "source": "prompt",
+            "promptScope": "single",
+            "model": "gemini-4-neon-high"
+        }
+    })];
+    let raw = compute_session_metrics(&turns, &Value::Null, "gemini-4-neon-high", 10_000);
+    let tiered_prices = json!({
+        "gemini-4-neon": {
+            "input_cost_per_token": 1.0,
+            "input_cost_per_token_above_200k_tokens": 2.0,
+            "output_cost_per_token": 2.0,
+            "cache_read_input_token_cost": 0.5
+        }
+    });
+    let billed = crate::session_metrics_cost::with_prices(raw, &tiered_prices);
+    assert_eq!(billed["billing"]["models"], json!(["gemini-4-neon"]));
+    assert_eq!(billed["billing"]["totalTokens"], 42);
+    assert_eq!(billed["billing"]["totalCostUsd"].as_f64(), Some(29.0));
+    assert_eq!(billed["billing"]["sessionTotalCostUsd"].as_f64(), Some(29.0));
+    let rows = billed["billing"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], json!({"kind": "input", "tokens": 10, "costUsd": 10.0}));
+    assert_eq!(rows[1], json!({"kind": "output", "tokens": 2, "costUsd": 4.0}));
+    assert_eq!(rows[2], json!({"kind": "cacheRead", "tokens": 30, "costUsd": 15.0}));
+
+    // 未确认单轮范围（promptScope != "single"）时仍不猜测本轮与整会话费用。
+    let mut unknown_scope = turns;
+    unknown_scope[0]["_acpUsage"]["promptScope"] = json!("unknown");
+    let unknown_raw = compute_session_metrics(&unknown_scope, &Value::Null, "gemini-4-neon-high", 10_000);
+    let unknown_billed = crate::session_metrics_cost::with_prices(unknown_raw, &tiered_prices);
+    assert!(unknown_billed["billing"]["models"].as_array().unwrap().is_empty());
+    assert!(unknown_billed["billing"]["totalCostUsd"].is_null());
+    assert!(unknown_billed["billing"]["sessionTotalCostUsd"].is_null());
+}

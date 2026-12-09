@@ -220,35 +220,39 @@ fn part_rate(row: &Value, part: &Value, key: &str) -> Option<f64> {
         Some("ultrafast") => "_ultrafast",
         _ => return None,
     };
+    let object = row.as_object()?;
     let mut threshold = (0_f64, String::new());
-    for field in row.as_object()?.keys() {
-        let Some(suffix) = field.strip_prefix("input_cost_per_token_above_") else {
-            continue;
-        };
-        let Some((size, rest)) = suffix.split_once("_tokens") else {
-            continue;
-        };
-        if !rest.is_empty() && rest != tier {
-            continue;
-        }
-        let (size, multiplier) = if let Some(n) = size.strip_suffix('k') {
-            (n, 1000.0)
-        } else if let Some(n) = size.strip_suffix('m') {
-            (n, 1_000_000.0)
-        } else {
-            (size, 1.0)
-        };
-        let Ok(limit) = size.parse::<f64>() else {
-            continue;
-        };
-        let limit = limit * multiplier;
-        // 已声明长上下文档位但请求上下文未知时，不假定走普通价。
-        let context = count(&part["contextTokens"])?;
-        if limit.is_finite() && limit > threshold.0 && context as f64 > limit {
-            threshold = (
-                limit,
-                format!("_above_{}_tokens", suffix.split("_tokens").next()?),
-            );
+    // 用户要求（2026-12-09）：阶梯价模型在缺少单次上下文长度（如跨多步的 ACP prompt 汇总）时，
+    // 不因无法精确判定长上下文阶梯就把本轮或累计金额置空为“—”，统一回退按基础档（未超阈值普通价）估算；
+    // 已有真实单次 contextTokens 时仍按对应阶梯阈值精确计价（与 antigravity/transcript_metrics.rs、projection.rs 联动）。
+    if let Some(context) = count(&part["contextTokens"]) {
+        for field in object.keys() {
+            let Some(suffix) = field.strip_prefix("input_cost_per_token_above_") else {
+                continue;
+            };
+            let Some((size, rest)) = suffix.split_once("_tokens") else {
+                continue;
+            };
+            if !rest.is_empty() && rest != tier {
+                continue;
+            }
+            let (size, multiplier) = if let Some(n) = size.strip_suffix('k') {
+                (n, 1000.0)
+            } else if let Some(n) = size.strip_suffix('m') {
+                (n, 1_000_000.0)
+            } else {
+                (size, 1.0)
+            };
+            let Ok(limit) = size.parse::<f64>() else {
+                continue;
+            };
+            let limit = limit * multiplier;
+            if limit.is_finite() && limit > threshold.0 && context as f64 > limit {
+                threshold = (
+                    limit,
+                    format!("_above_{}_tokens", suffix.split("_tokens").next()?),
+                );
+            }
         }
     }
     let mut price = finite(&row[format!("{key}{}{tier}", threshold.1)])
@@ -619,6 +623,19 @@ mod tests {
         let mut value = json!({"turnTokens":220100});
         attach(&mut value, json!([part]), true);
         assert!(with_prices(value, &prices_without_priority)["billing"]["totalCostUsd"].is_null());
+
+        // 用户要求（2026-12-09）：阶梯价型号缺少单次 contextTokens 时统一回退按基础档（未超阈值普通价）估算，不显示为 —。
+        let mut no_context = responses_part(
+            "model-a",
+            &json!({"input_tokens":220000,"output_tokens":100,"cached_input_tokens":200000}),
+            false,
+            &json!("priority"),
+        );
+        no_context["contextTokens"] = Value::Null;
+        let mut fallback_value = json!({"turnTokens":220100});
+        attach(&mut fallback_value, json!([no_context]), true);
+        // priority 基础档：20_000 * 4e-6 + 100 * 2e-5 + 200_000 * 4e-7 = 0.08 + 0.002 + 0.08 = 0.162
+        close(&with_prices(fallback_value, &prices)["billing"]["totalCostUsd"], 0.162);
     }
 
     #[test]

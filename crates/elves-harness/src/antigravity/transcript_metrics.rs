@@ -111,7 +111,45 @@ pub(super) fn planner_usage(entry: &Value) -> Value {
     })
 }
 
-/// 明细窗口之外仍保有原生 step 的互斥用量；只从同一步恢复，不能给 prompt 汇总猜一个型号或上下文。
+/// 将已确认单轮范围的 ACP `prompt` 汇总（`source == "prompt" && promptScope == "single"`）转为单条计费项，
+/// 供整会话累计（`add_session_bill`）与本轮计费（`projection.rs`）统一复用：
+/// - 要求模型非空、缓存读不超过总输入且分项之和严格等于合计，否则不参与计价；
+/// - 汇总跨多次调用，单次 `contextTokens` 显式置 `Null`；按用户要求（2026-12-09），阶梯价型号在
+///   `session_metrics_cost::part_rate` 中统一按基础档（未超阈值普通价）估算，不再将本轮或累计金额置空为 `—`。
+pub(super) fn prompt_billing_part(usage: &Value) -> Option<Value> {
+    if usage["source"] != "prompt" || usage["promptScope"] != "single" {
+        return None;
+    }
+    let tokens = total(usage)?;
+    let input_total = input(usage)?;
+    let cached = usage["cachedReadTokens"]
+        .as_u64()
+        .or_else(|| usage["cachedInputTokens"].as_u64())?;
+    let output = usage["outputTokens"].as_u64()?;
+    if cached > input_total || input_total.checked_add(output) != Some(tokens) {
+        return None;
+    }
+    let raw_model = usage["model"].as_str().filter(|m| !m.is_empty())?;
+    let (model, _) = local_store::split_model_effort(raw_model);
+    if model.is_empty() {
+        return None;
+    }
+    let mut part = billing::responses_part(
+        &model,
+        &json!({
+            "inputTokens": input_total,
+            "cachedInputTokens": cached,
+            "outputTokens": output,
+            "reasoningOutputTokens": usage["thoughtTokens"],
+        }),
+        true,
+        &Value::Null,
+    );
+    part["contextTokens"] = Value::Null;
+    Some(part)
+}
+
+/// 明细窗口之外仍保有原生 step 的互斥用量；只从同一步恢复，不能给多轮未确认范围的 prompt 汇总猜价。
 pub(super) fn add_session_bill(book: &mut billing::SessionBill, usage: &Value) -> Option<()> {
     let tokens = total(usage)?;
     if let Some(raw) = usage.get("billingBook") {
@@ -120,20 +158,9 @@ pub(super) fn add_session_bill(book: &mut billing::SessionBill, usage: &Value) -
         book.merge(&nested);
     } else if usage["billingComplete"] != false && billing::parts_total(&usage["billingParts"]) == Some(tokens) {
         book.add_parts(&usage["billingParts"]);
-    } else if usage["source"] == "prompt" && usage["promptScope"] == "single" {
-        // 用户要求（2026-12-09）：累计金额不能因某一轮的用量尚未从转录落地就置空。
-        // 已完成轮次保留 ACP prompt 汇总（转录合计更小或迟迟未落地）时，没有逐次调用明细，
-        // 改用该汇总自带的型号和分项数量计价；分项之和必须严格等于合计，否则仍视为不可核对。
-        // 汇总跨多次调用，没有单次上下文长度，必须置空：遇到阶梯价型号时无法套价而不是按累加值误套长上下文价，
-        // 这类情况由前端保留上一次已算出的累计金额，不显示为空。
-        let input_total = input(usage)?;
-        let cached = usage["cachedReadTokens"].as_u64().or_else(|| usage["cachedInputTokens"].as_u64())?;
-        let output = usage["outputTokens"].as_u64()?;
-        if cached > input_total || input_total.checked_add(output) != Some(tokens) { return None; }
-        let model = usage["model"].as_str().filter(|m| !m.is_empty())?;
-        let mut part = billing::responses_part(model, &json!({"inputTokens":input_total,
-            "cachedInputTokens":cached,"outputTokens":output,"reasoningOutputTokens":usage["thoughtTokens"]}), true, &Value::Null);
-        part["contextTokens"] = Value::Null;
+    } else if let Some(part) = prompt_billing_part(usage) {
+        // 用户要求（2026-12-09）：累计金额与本轮金额统一口径，已完成轮次保留单次 ACP prompt 汇总时，
+        // 使用汇总自带型号与分项数量参与计价；缺单次上下文由 part_rate 按基础档估算。
         book.add(&part);
     } else {
         if usage["source"] != "transcript" || usage["steps"] != 1 || !usage["lastStepIndex"].is_u64()
@@ -673,19 +700,19 @@ mod tests {
 
     #[test]
     fn prompt_usage_without_transcript_detail_still_bills_session() {
-        // 用户要求（2026-12-09）：ACP prompt 汇总领先于转录时，累计金额照常计算而不是置空。
+        // 用户要求（2026-12-09）：ACP prompt 汇总领先于转录时，普通型号与阶梯价型号统一按基础档照常计价而不是置空。
         let prompt = json!({"inputTokens":10,"outputTokens":2,"cachedReadTokens":30,"thoughtTokens":1,
-            "totalTokens":42,"source":"prompt","promptScope":"single","model":"gemini-4-neon"});
+            "totalTokens":42,"source":"prompt","promptScope":"single","model":"gemini-4-neon-high"});
         let usage = combine(&[prompt.clone()]);
         let mut metrics = json!({"source":"antigravity-acp","totalTokens":42});
         attach_usage_bill(&mut metrics,&usage);
         let flat = json!({"gemini-4-neon":{"input_cost_per_token":1.0,"output_cost_per_token":2.0,"cache_read_input_token_cost":0.5}});
         let billed = billing::with_prices(metrics.clone(),&flat);
         assert_eq!(billed["billing"]["sessionTotalCostUsd"].as_f64(), Some(29.0));
-        // 阶梯价型号缺单次上下文时不猜价；分项与合计不一致的汇总不能计价。
+        // 阶梯价型号缺单次上下文时回退按基础档估算（10*1.0 + 2*2.0 + 30*0.5 = 29.0）；分项与合计不一致的汇总仍不计价。
         let tiered = json!({"gemini-4-neon":{"input_cost_per_token":1.0,"input_cost_per_token_above_200k_tokens":2.0,
             "output_cost_per_token":2.0,"cache_read_input_token_cost":0.5}});
-        assert!(billing::with_prices(metrics,&tiered)["billing"]["sessionTotalCostUsd"].is_null());
+        assert_eq!(billing::with_prices(metrics,&tiered)["billing"]["sessionTotalCostUsd"].as_f64(), Some(29.0));
         let mut mismatch = prompt;
         mismatch["totalTokens"] = json!(43);
         assert!(add_session_bill(&mut billing::SessionBill::default(),&mismatch).is_none());
