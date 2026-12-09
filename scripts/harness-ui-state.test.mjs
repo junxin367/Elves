@@ -1,5 +1,6 @@
-// Harness UI 状态与回归测试总入口（兼容既有 `node --test scripts/harness-ui-state.test.mjs` 与 CI 命令）。
-// 全部测试已按功能域拆分至 `scripts/harness-ui-state/*.test.mjs`，可按需单文件独立运行。
+// Harness UI 状态与回归测试兼容总入口（兼容既有 `node --test scripts/harness-ui-state.test.mjs` 串行命令）。
+// 全部测试已按功能域拆分至 `scripts/harness-ui-state/*.test.mjs`：
+// 推荐并行全量运行：`node --test "scripts/harness-ui-state/*.test.mjs"`（CI 已切换至此模式，避免与本总入口同传导致双跑）。
 import "./harness-ui-state/01-navigation-settings.test.mjs";
 import "./harness-ui-state/02-attachments-fast-usage.test.mjs";
 import "./harness-ui-state/03-files-subagents-filters.test.mjs";
