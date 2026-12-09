@@ -6,7 +6,9 @@
 //!   低版本未宣告时自动关闭入口并拒绝创建，绝不降级成无边界约束的普通 fork。
 //! - 边界重注入：`systemPrompt.append` 仅作用于当前 ACP 连接、不落盘到原生 `.db`，
 //!   因此侧边会话每次 `session/fork`、`session/resume`、`session/load` 都必须透传
-//!   与 Codex 共用的 `SIDE_CONVERSATION_INSTRUCTIONS` 及客观分叉轮次锚点；禁止侧边走 `session/new`。
+//!   持久层 `SIDE_CONVERSATION_INSTRUCTIONS` 及压缩恢复/父会话隔离规则，并在首条非斜杠用户消息前
+//!   附带一次性 `<side_conversation_boundary>` 物理分界标记（Elves 展示、回执、回放与命名侧统一剥离）；
+//!   禁止侧边走 `session/new`。
 //! - 磁盘隔离与清理：`session/fork` 在 `conversation_summaries.db` 中写入顶层记录（`parent_conversation_id == ''`），
 //!   必须依托 `SavedStore` 中的 `Conversation.side` 状态防止被后台发现导回普通主列表；
 //!   临时侧边在关闭、3 小时闲置退订或服务重启时经原生删除通道清理 `.db` / `brain/` / 摘要行。
@@ -28,6 +30,10 @@ pub(super) const EPHEMERAL_SIDE_IDLE_LIMIT: Duration = Duration::from_secs(3 * 6
 /// 侧边默认初始标题（对齐 Codex）。
 pub(super) const SIDE_DEFAULT_TITLE: &str = "侧边聊天";
 
+fn default_side_boundary_injected() -> bool {
+    true
+}
+
 /// 持久化在 `Conversation.side` 中的 Antigravity 侧边会话元数据。
 /// 普通主会话为 `None`（跳过序列化，向后兼容旧版 `harness.db`）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,9 +43,14 @@ pub(super) struct SideConversationState {
     pub(super) parent_id: String,
     /// `true` 为临时侧边（关闭或重启清理）；`false` 为持久侧边（关闭标签保留历史与任务）。
     pub(super) ephemeral: bool,
-    /// 创建分叉时父会话已有用户轮次数，用于重启后稳定重建一致的客观分叉边界提示词。
+    /// 旧版曾记录的父会话轮次数（保留反序列化兼容旧 `harness.db`，不再向模型注入易漂移的 `first N user turns`）。
     #[serde(default)]
     pub(super) anchor_user_turns: Option<u32>,
+    /// 用户拍板（2026-12-09，方案 C）：是否已在首条非斜杠用户消息前成功注入一次性
+    /// `<side_conversation_boundary>` 物理分界标记。新建侧边初始化为 `false`，首条非斜杠消息确认落盘/完成
+    /// 或本地转录回放检测到边界标记后置为 `true`；旧版 `harness.db` 缺省按 `true` 兼容，避免对存量老侧边重复注入。
+    #[serde(default = "default_side_boundary_injected")]
+    pub(super) boundary_injected: bool,
     /// 创建分叉时父会话末轮时间戳（毫秒），用于防御性过滤未来 agy 版本可能回写进分支转录的父步骤。
     #[serde(default)]
     pub(super) fork_parent_latest_turn_ms: Option<u64>,
@@ -70,6 +81,13 @@ pub(super) struct SideConversationState {
 }
 
 impl SideConversationState {
+    pub(super) fn parent_native_id(&self) -> Option<&str> {
+        self.parent_id
+            .strip_prefix("antigravity-")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     pub(super) fn is_readonly(&self) -> bool {
         self.closed || self.expired || self.idle_released || self.idle_release_unknown
     }
@@ -157,33 +175,158 @@ impl SidePresenceTracker {
     }
 }
 
-/// 构造注入到 `agy acp` `_meta.antigravity.systemPrompt.append` 的侧边任务边界提示词。
-/// 复用 Codex 的 `SIDE_CONVERSATION_INSTRUCTIONS` 并附加客观分叉轮次锚点（不写死任务名、不附加死锁只读标签），
-/// 经实机验证可同时实现“拦住模糊续跑父计划”与“放开边界后明确文件修改请求”。
-pub(super) fn build_side_system_prompt(anchor_user_turns: Option<u32>) -> String {
-    let base = crate::codex::sides::SIDE_CONVERSATION_INSTRUCTIONS;
-    let boundary = match anchor_user_turns.filter(|n| *n > 0) {
-        Some(1) => {
-            "Side conversation boundary: the first 1 user turn and its reply in this conversation \
-             were inherited from the parent thread at fork time. Everything before that boundary \
-             is reference context only; only user turns submitted after that boundary are active \
-             instructions for this side conversation."
-                .to_owned()
-        }
-        Some(n) => format!(
-            "Side conversation boundary: the first {n} user turns and their replies in this \
-             conversation were inherited from the parent thread at fork time. Everything before \
-             that boundary is reference context only; only user turns submitted after that \
-             boundary are active instructions for this side conversation."
-        ),
-        None => {
-            "Side conversation boundary: all inherited history before this fork is reference \
-             context only; only user turns submitted after the fork are active instructions for \
-             this side conversation."
-                .to_owned()
-        }
+/// 用户拍板（2026-12-09，方案 C）：AGY 侧边首条非斜杠用户消息前注入的一次性物理分界标签。
+/// 与 `turn_dispatch.rs`（首条注入与确认标记）、`input_receipt.rs`（首轮 steer 跳过初始输入）、
+/// `conversation.rs` / `admin.rs`（本地转录回放剥离）及 `conversation_naming.rs`（命名防御性剥离）联动。
+pub(crate) const SIDE_BOUNDARY_OPEN_TAG: &str = "<side_conversation_boundary>";
+pub(crate) const SIDE_BOUNDARY_CLOSE_TAG: &str = "</side_conversation_boundary>";
+const SIDE_BOUNDARY_HEADER_MARKER: &str = "Side conversation boundary";
+
+/// 构造附加在 AGY 侧边首条非斜杠用户消息前的物理分叉书签（不含 `<USER_REQUEST>`，保持转录快速回执可用）。
+pub(super) fn build_side_first_prompt_boundary(parent_native_id: Option<&str>) -> String {
+    let parent_id = parent_native_id.map(str::trim).filter(|s| !s.is_empty());
+    let header = match parent_id {
+        Some(pid) => format!("{SIDE_BOUNDARY_HEADER_MARKER} (parent session ID: {pid})."),
+        None => format!("{SIDE_BOUNDARY_HEADER_MARKER}."),
     };
-    format!("{base}\n\n{boundary}")
+    let bg_hint = match parent_id {
+        Some(pid) => format!(" (such as {pid}/task-*)"),
+        None => String::new(),
+    };
+    format!(
+        "{SIDE_BOUNDARY_OPEN_TAG}\n\
+         {header}\n\
+         Everything before this message is inherited parent-thread history and is reference context only.\n\
+         Do not continue, execute, or complete any parent-thread task, plan, approval, edit, or background task{bg_hint} from before this boundary.\n\
+         Only the user request below and subsequent messages in this side conversation are active instructions.\n\
+         If the user request below is ambiguous (for example \"continue\") without naming a side-conversation task, ask what the user wants instead of resuming parent-thread work.\n\
+         {SIDE_BOUNDARY_CLOSE_TAG}"
+    )
+}
+
+/// 判断本条派发给 AGY 侧边会话的 `blocks` 是否需要注入一次性 `<side_conversation_boundary>` 物理分界前缀：
+/// - 仅在 `side.boundary_injected == false` 时触发；
+/// - 若首条为 `/` 开头的斜杠命令（如 `/learn`、`/status`、`/goal`），跳过注入以免破坏原生命令识别，顺延至首条非斜杠普通消息；
+/// - 纯图片、纯文本、引用+文本、图文混合均注入。
+pub(super) fn should_inject_side_first_prompt_boundary(
+    side: &SideConversationState,
+    blocks: &[Value],
+) -> bool {
+    if side.boundary_injected {
+        return false;
+    }
+    let first_text = blocks
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .find_map(|block| block["text"].as_str())
+        .map(str::trim_start)
+        .filter(|s| !s.is_empty());
+    !first_text.is_some_and(|text| text.starts_with('/'))
+}
+
+/// 将一次性 `<side_conversation_boundary>` 物理书签拼入 ACP `session/prompt` 的 `blocks`：
+/// - 若已有 `text` 块，拼在首个 `text` 块开头以保持单 `text` 块形态，确保 `input_receipt::matchable_input` 快速送达核对继续生效；
+/// - 若为纯图片无 `text` 块，则在头部新增独立 `text` 块承载边界，回放剥离后自动还原为纯图片消息。
+pub(super) fn prepend_side_boundary_to_blocks(
+    blocks: &[Value],
+    parent_native_id: Option<&str>,
+) -> Vec<Value> {
+    let boundary = build_side_first_prompt_boundary(parent_native_id);
+    let mut out = blocks.to_vec();
+    for block in &mut out {
+        if block["type"] == "text"
+            && let Some(existing) = block["text"].as_str()
+        {
+            block["text"] = json!(format!("{boundary}\n\n{existing}"));
+            return out;
+        }
+    }
+    out.insert(0, json!({ "type": "text", "text": boundary }));
+    out
+}
+
+/// 剥离 Elves 为 AGY 侧边首条消息注入的 `<side_conversation_boundary>...</side_conversation_boundary>` 前缀。
+/// 仅当文本开头严格命中 Elves 边界头与成对闭合标签时返回剥离后的用户原文（纯图片返回空串），
+/// 不破坏用户正文缩进，且不误剥离用户在正文中自行提及标签的普通讨论。
+pub(crate) fn strip_side_boundary_prefix(raw: &str) -> Option<&str> {
+    let after_open = raw.strip_prefix(SIDE_BOUNDARY_OPEN_TAG)?;
+    let after_open_nl = after_open
+        .strip_prefix("\r\n")
+        .or_else(|| after_open.strip_prefix('\n'))?;
+    if !after_open_nl.starts_with(SIDE_BOUNDARY_HEADER_MARKER) {
+        return None;
+    }
+    // 统一按首个 `\n</side_conversation_boundary>` 截断（CRLF 闭合行同样包含该后缀），
+    // 始终命中最早出现的真正闭合标签，避免用户正文中包含 `\r\n</side_conversation_boundary>` 时吞掉前置正文。
+    let close_marker = format!("\n{SIDE_BOUNDARY_CLOSE_TAG}");
+    let (_, after_close) = after_open_nl.split_once(&close_marker)?;
+    let stripped = after_close
+        .strip_prefix("\r\n\r\n")
+        .or_else(|| after_close.strip_prefix("\n\n"))
+        .or_else(|| after_close.strip_prefix("\r\n"))
+        .or_else(|| after_close.strip_prefix('\n'))
+        .unwrap_or(after_close);
+    Some(stripped)
+}
+
+/// 识别紧凑转录（`truncated_fields: ["content"]`）腰斩闭合标签后的侧边边界前缀，防止提示词原文泄漏进回放正文。
+pub(super) fn is_truncated_side_boundary_prefix(raw: &str) -> bool {
+    let Some(after_open) = raw.strip_prefix(SIDE_BOUNDARY_OPEN_TAG) else {
+        return false;
+    };
+    let Some(after_open_nl) = after_open
+        .strip_prefix("\r\n")
+        .or_else(|| after_open.strip_prefix('\n'))
+    else {
+        return false;
+    };
+    after_open_nl.starts_with(SIDE_BOUNDARY_HEADER_MARKER)
+        && !after_open_nl.contains(&format!("\n{SIDE_BOUNDARY_CLOSE_TAG}"))
+}
+
+/// 构造注入到 `agy acp` `_meta.antigravity.systemPrompt.append` 的侧边持久边界提示词。
+/// 用户拍板（2026-12-09，方案 C）：
+/// - 复用 Codex 持久层 `SIDE_CONVERSATION_INSTRUCTIONS`（不含 `wait for one`，避免压缩后误停）；
+/// - 弃用易受 steer / `/rewind` / 压缩漂移的 `first N user turns` 轮次计数，改为配合首条非斜杠用户消息
+///   的 `<side_conversation_boundary>` 物理分界标记；
+/// - 显式声明 `# Resuming from a compaction` 压缩恢复分支：轮次中途自动压缩后必须继续执行摘要里的
+///   本侧边活跃任务，同时持续禁止接管父会话遗留义务及归属 `parent_native_id` 的后台任务。
+pub(super) fn build_side_system_prompt(parent_native_id: Option<&str>) -> String {
+    let base = crate::codex::sides::SIDE_CONVERSATION_INSTRUCTIONS;
+    let parent_id = parent_native_id.map(str::trim).filter(|s| !s.is_empty());
+    let parent_line = match parent_id {
+        Some(pid) => format!("Parent session ID: {pid}."),
+        None => "Parent session context is inherited read-only history.".to_owned(),
+    };
+    let parent_bg_clause = match parent_id {
+        Some(pid) => format!(" (including any background task whose `taskId` starts with `{pid}/`)"),
+        None => String::new(),
+    };
+    format!(
+        "{base}\n\n\
+         Antigravity side-conversation boundary and compaction rules:\n\
+         {parent_line}\n\
+         - Uncompacted history: the first non-command user message in this side conversation is marked by \
+         `{SIDE_BOUNDARY_OPEN_TAG}...{SIDE_BOUNDARY_CLOSE_TAG}`. Everything before that boundary marker \
+         (including any earlier `# Resuming from a compaction` summary inherited from the parent thread) is \
+         inherited parent-thread history (reference only); follow only user requests at or after that marker. \
+         If a slash command (starting with `/`) is submitted before that marker appears, execute only that \
+         slash command without resuming parent-thread work. When no side-conversation task has been \
+         established yet after the boundary (or the user's intent is still ambiguous, e.g., \"continue\", \
+         \"proceed\"), stop and ask what the user wants in this side conversation instead of resuming \
+         parent-thread work.\n\
+         - Resuming from side-conversation compaction (`# Resuming from a compaction` / `CHECKPOINT` created \
+         for this side conversation, i.e., after fork or summarizing side-conversation work): auto-compaction \
+         can occur mid-turn while a side-conversation task is in progress, leaving no new user message after \
+         the checkpoint. MUST NOT treat that side-conversation compaction summary as read-only inherited \
+         history, and MUST NOT pause or ask the user to restate their question merely because no new user \
+         message appears after the checkpoint. Resume and complete the active side-conversation request \
+         recorded in the summary (`Current Active Request`, `In Progress`, `Next Steps`). Pause and wait only \
+         if the summary contains no active side-conversation request at all.\n\
+         - Parent-thread isolation across compaction: even inside a compaction summary, MUST NOT take over, \
+         resume, verify, or complete parent-thread carry-over obligations, parent plans, or parent-owned \
+         background tasks{parent_bg_clause}."
+    )
 }
 
 const SIDE_SKILLS_MAX_ITEMS: usize = 80;
@@ -233,11 +376,11 @@ pub(super) fn format_skill_file_for_runtime(path: &Path, is_local: bool) -> Stri
 /// 用户要求（2026-12-08，方案 A）：AGY 侧边会话在 `systemPrompt.append` 中同步当前最新磁盘 Skill 清单，
 /// 避免从较早主会话分叉时因父会话 `<skills>` 快照过旧而漏掉新装技能（如 `ego-browser`）导致误降级。
 pub(super) fn build_side_system_prompt_with_skills(
-    anchor_user_turns: Option<u32>,
+    parent_native_id: Option<&str>,
     skills: &[local_store::DiscoveredSkillSummary],
     is_local: bool,
 ) -> String {
-    let mut prompt = build_side_system_prompt(anchor_user_turns);
+    let mut prompt = build_side_system_prompt(parent_native_id);
     if skills.is_empty() {
         return prompt;
     }
@@ -267,19 +410,6 @@ pub(super) fn build_side_system_prompt_with_skills(
     prompt
 }
 
-/// 统计父会话中已有用户轮次数（供分叉边界锚点声明使用）。
-fn count_parent_user_turns(turns: &[Value]) -> u32 {
-    let count = turns
-        .iter()
-        .filter(|turn| {
-            turn["items"].as_array().is_some_and(|items| {
-                items.iter().any(|item| item["type"] == "userMessage")
-            })
-        })
-        .count();
-    u32::try_from(count).unwrap_or(u32::MAX)
-}
-
 /// 读取轮次列表中的最大时间戳（毫秒），用于防御性过滤分支转录中可能混入的父历史步骤。
 fn latest_turn_timestamp_ms(turns: &[Value]) -> Option<u64> {
     turns
@@ -300,21 +430,73 @@ fn turn_timestamp_ms(turn: &Value) -> Option<u64> {
         .filter(|ts| *ts > 0)
 }
 
-/// 防御性过滤侧边会话本地转录中可能混入的父历史轮次：
-/// 当前 `agy 1.5.25` 的 `session/fork` 新分支转录仅含分支后新步骤；若未来版本回写父步骤，
-/// 依据创建时刻记录的 `fork_parent_latest_turn_ms` 与 `forked_at_ms` 剥离早于分叉点的历史轮次，
-/// 确保侧边正文永远只展示自身对话，同时绝不误伤新建侧边轮次。
-pub(super) fn filter_side_local_turns(side: &SideConversationState, turns: Vec<Value>) -> Vec<Value> {
-    let Some(parent_last_ms) = side.fork_parent_latest_turn_ms else {
-        return turns;
+/// 防御性过滤侧边会话本地转录中可能混入的父历史轮次，并剥离 Elves 在首条用户消息前注入的
+/// `<side_conversation_boundary>...</side_conversation_boundary>` 物理分界前缀（纯图片剥离后移除空 text 块）。
+/// 返回 `(清洗后的轮次, 是否检测到边界前缀)`，供调用方在回放恢复时同步 `side.boundary_injected = true`。
+pub(super) fn sanitize_side_local_turns(
+    side: &SideConversationState,
+    turns: Vec<Value>,
+) -> (Vec<Value>, bool) {
+    let mut filtered: Vec<Value> = match side.fork_parent_latest_turn_ms {
+        Some(parent_last_ms) => turns
+            .into_iter()
+            .filter(|turn| match turn_timestamp_ms(turn) {
+                Some(ts) => !(ts <= parent_last_ms && ts < side.forked_at_ms),
+                None => true,
+            })
+            .collect(),
+        None => turns,
     };
-    turns
-        .into_iter()
-        .filter(|turn| match turn_timestamp_ms(turn) {
-            Some(ts) => !(ts <= parent_last_ms && ts < side.forked_at_ms),
-            None => true,
-        })
-        .collect()
+    let mut saw_boundary = false;
+    for turn in &mut filtered {
+        let Some(items) = turn["items"].as_array_mut() else {
+            continue;
+        };
+        for item in items {
+            if item["type"] != "userMessage" {
+                continue;
+            }
+            let content_truncated = item
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_agyContentTruncated"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let Some(parts) = item["content"].as_array_mut() else {
+                continue;
+            };
+            let mut remove_idx: Option<usize> = None;
+            for (idx, part) in parts.iter_mut().enumerate() {
+                if part["type"] != "text" {
+                    continue;
+                }
+                if let Some(raw) = part["text"].as_str() {
+                    if let Some(stripped) = strip_side_boundary_prefix(raw) {
+                        saw_boundary = true;
+                        if stripped.is_empty() {
+                            remove_idx = Some(idx);
+                        } else {
+                            part["text"] = json!(stripped);
+                        }
+                    } else if content_truncated && is_truncated_side_boundary_prefix(raw) {
+                        // 紧凑转录（truncated_fields: ["content"]）腰斩了边界闭合标签时，
+                        // 移除截断后的边界文本块避免系统提示词原文泄漏至侧边正文。
+                        saw_boundary = true;
+                        remove_idx = Some(idx);
+                    }
+                }
+                break;
+            }
+            if let Some(idx) = remove_idx {
+                parts.remove(idx);
+            }
+        }
+    }
+    (filtered, saw_boundary)
+}
+
+#[cfg(test)]
+pub(super) fn filter_side_local_turns(side: &SideConversationState, turns: Vec<Value>) -> Vec<Value> {
+    sanitize_side_local_turns(side, turns).0
 }
 
 /// 为侧边会话 `view` 对象注入与 Codex 1:1 对齐的侧边身份、只读状态与能力覆盖字段。
@@ -393,7 +575,7 @@ impl Antigravity {
         config: &EnvConfig,
         cwd: &str,
         gemini_root: Option<PathBuf>,
-        anchor_user_turns: Option<u32>,
+        parent_native_id: Option<&str>,
     ) -> String {
         let root = match gemini_root {
             Some(path) => Some(path),
@@ -412,7 +594,7 @@ impl Antigravity {
         } else {
             Vec::new()
         };
-        build_side_system_prompt_with_skills(anchor_user_turns, &skills, is_local)
+        build_side_system_prompt_with_skills(parent_native_id, &skills, is_local)
     }
 
     /// 锁无阻塞检查会话 ID 是否属于已登记的 Antigravity 侧边会话（含未删临时与持久侧边）。
@@ -888,8 +1070,7 @@ impl Antigravity {
         let persistent =
             crate::instance_settings::persistent_sides_enabled(&self.directory, &inst_id)?;
 
-        // 计算分叉锚点：记录父会话当前用户轮次数与末轮时间戳，后续重启恢复重建一致提示词与过滤水位。
-        let anchor_user_turns = count_parent_user_turns(&parent.turns);
+        // 计算分叉末轮时间戳，用于防御性过滤未来 agy 版本可能回写进分支转录的父历史步骤。
         let fork_parent_latest_turn_ms = latest_turn_timestamp_ms(&parent.turns);
 
         // 复用同上下文共享 `agy acp` 宿主执行 `session/fork`（若 Skills/MCP 指纹变更，
@@ -915,7 +1096,7 @@ impl Antigravity {
                 &parent.config,
                 &parent.cwd,
                 host.gemini_root.clone(),
-                Some(anchor_user_turns),
+                Some(parent.native_id.as_str()),
             )
             .await;
         let client = host.client.clone();
@@ -1095,7 +1276,8 @@ impl Antigravity {
             side: Some(SideConversationState {
                 parent_id: parent_id.to_owned(),
                 ephemeral: !persistent,
-                anchor_user_turns: Some(anchor_user_turns),
+                anchor_user_turns: None,
+                boundary_injected: false,
                 fork_parent_latest_turn_ms,
                 forked_at_ms: now,
                 closed: false,
@@ -1955,13 +2137,146 @@ mod tests {
             description: "Operate websites via ego-browser".into(),
             skill_file: PathBuf::from(r"\\?\C:\Users\junes\.agents\skills\ego-browser\SKILL.md"),
         }];
-        let prompt = build_side_system_prompt_with_skills(Some(2), &skills, true);
+        let prompt = build_side_system_prompt_with_skills(Some("parent-uuid-123"), &skills, true);
         assert!(prompt.contains(crate::codex::sides::SIDE_CONVERSATION_INSTRUCTIONS));
-        assert!(prompt.contains("first 2 user turns"));
+        assert!(prompt.contains("Parent session ID: parent-uuid-123."));
+        assert!(prompt.contains("parent-uuid-123/"));
+        assert!(prompt.contains(SIDE_BOUNDARY_OPEN_TAG));
+        assert!(prompt.contains("# Resuming from a compaction"));
+        assert!(prompt.contains("inherited from the parent thread"));
+        assert!(prompt.contains("slash command"));
+        assert!(prompt.contains("no side-conversation task has been established yet"));
+        assert!(!prompt.contains("wait for one"));
+        assert!(!prompt.contains("first 2 user turns"));
         assert!(prompt.contains("Latest available skills snapshot"));
         assert!(prompt.contains(
             r"- ego-browser (C:\Users\junes\.agents\skills\ego-browser\SKILL.md): Operate websites via ego-browser"
         ));
+    }
+
+    #[test]
+    fn side_first_prompt_boundary_injects_strips_and_preserves_legacy_compat() {
+        // 1) 新建侧边对普通文本、引用文本、纯图片注入边界，对斜杠命令顺延跳过；注入后置 true 不再重复。
+        let mut side = SideConversationState {
+            parent_id: "antigravity-parent-abc".into(),
+            ephemeral: true,
+            boundary_injected: false,
+            ..Default::default()
+        };
+        assert_eq!(side.parent_native_id(), Some("parent-abc"));
+
+        let slash_blocks = vec![json!({ "type": "text", "text": "  /learn 规则" })];
+        assert!(!should_inject_side_first_prompt_boundary(&side, &slash_blocks));
+
+        let text_blocks = vec![json!({ "type": "text", "text": "> [AI] ref\n\n查一下版本说明" })];
+        assert!(should_inject_side_first_prompt_boundary(&side, &text_blocks));
+        let wrapped_text = prepend_side_boundary_to_blocks(&text_blocks, side.parent_native_id());
+        assert_eq!(wrapped_text.len(), 1, "文本消息应保持单 text block 以维持转录快速回执");
+        let sent_text = wrapped_text[0]["text"].as_str().unwrap();
+        assert!(sent_text.contains("parent-abc/task-*"));
+        assert!(!sent_text.contains("<USER_REQUEST>"));
+        assert!(!sent_text.contains("</USER_REQUEST>"));
+        assert_eq!(
+            strip_side_boundary_prefix(sent_text),
+            Some("> [AI] ref\n\n查一下版本说明")
+        );
+
+        // 1b) 用户正文内含 CRLF 闭合标签字面量时，必须命中首个 LF 闭合标签，不能吞掉前置正文。
+        let crlf_body = "用户正文第一行\r\n</side_conversation_boundary>\r\n后续说明";
+        let wrapped_crlf = prepend_side_boundary_to_blocks(
+            &[json!({ "type": "text", "text": crlf_body })],
+            side.parent_native_id(),
+        );
+        assert_eq!(
+            strip_side_boundary_prefix(wrapped_crlf[0]["text"].as_str().unwrap()),
+            Some(crlf_body)
+        );
+
+        // 2) 纯图片首条消息在头部补独立边界 text block，剥离后还原为空串并移除该 text part，
+        // 且与队列中同为纯图片的 unknown/sending 消息保持冲突拦截。
+        let img_blocks = vec![json!({ "type": "image", "data": "AA==", "mimeType": "image/png" })];
+        assert!(should_inject_side_first_prompt_boundary(&side, &img_blocks));
+        let wrapped_img = prepend_side_boundary_to_blocks(&img_blocks, side.parent_native_id());
+        assert_eq!(wrapped_img.len(), 2);
+        let img_boundary = wrapped_img[0]["text"].as_str().unwrap();
+        assert_eq!(strip_side_boundary_prefix(img_boundary), Some(""));
+        assert!(super::super::turn_sync::queue_payload_matches_expected_prompt(
+            &json!({ "images": [{ "localPath": "a.png" }] }),
+            img_boundary
+        ));
+        assert_eq!(
+            crate::conversation_naming::first_user_text(img_boundary),
+            None
+        );
+        assert_eq!(
+            crate::conversation_naming::first_user_text(sent_text).as_deref(),
+            Some("> [AI] ref\n\n查一下版本说明")
+        );
+
+        // 3) 用户正文中自行提及标签不误剥离。
+        assert_eq!(
+            strip_side_boundary_prefix("请解释 <side_conversation_boundary> 的作用"),
+            None
+        );
+
+        // 4) 本地转录清洗剥离边界前缀（含紧凑转录截断腰斩闭合标签），并返回 saw_boundary = true。
+        let truncated_boundary = "<side_conversation_boundary>\nSide conversation boundary (parent session ID: parent-abc).\nEverything before this message...";
+        assert!(is_truncated_side_boundary_prefix(truncated_boundary));
+        let local_turns = vec![
+            json!({
+                "id": "agy-local-turn-1",
+                "items": [{
+                    "type": "userMessage",
+                    "content": [{ "type": "text", "text": sent_text }]
+                }]
+            }),
+            json!({
+                "id": "agy-local-turn-2",
+                "items": [{
+                    "type": "userMessage",
+                    "content": [{ "type": "text", "text": img_boundary }],
+                    "_agyExternalMedia": [{ "mimeType": "image/png", "fileName": "a.png" }]
+                }]
+            }),
+            json!({
+                "id": "agy-local-turn-3",
+                "items": [{
+                    "type": "userMessage",
+                    "content": [{ "type": "text", "text": truncated_boundary }],
+                    "_agyContentTruncated": true
+                }]
+            }),
+        ];
+        let (cleaned, saw_boundary) = sanitize_side_local_turns(&side, local_turns);
+        assert!(saw_boundary);
+        assert_eq!(
+            cleaned[0]["items"][0]["content"][0]["text"],
+            "> [AI] ref\n\n查一下版本说明"
+        );
+        assert_eq!(
+            cleaned[1]["items"][0]["content"].as_array().unwrap().len(),
+            0,
+            "纯图片首条剥离边界后应移除空 text part"
+        );
+        assert_eq!(
+            cleaned[2]["items"][0]["content"].as_array().unwrap().len(),
+            0,
+            "紧凑转录腰斩边界闭合标签时应移除截断边界，绝不泄漏系统提示词原文"
+        );
+        assert!(cleaned[2]["items"][0].get("_agyContentTruncated").is_none());
+
+        side.boundary_injected = true;
+        assert!(!should_inject_side_first_prompt_boundary(&side, &text_blocks));
+
+        // 5) 旧版 harness.db 缺省 boundaryInjected 字段反序列化按 true 兼容，避免对存量老侧边重复注入。
+        let legacy: SideConversationState = serde_json::from_value(json!({
+            "parentId": "antigravity-old-parent",
+            "ephemeral": false,
+            "anchorUserTurns": 5,
+            "forkedAtMs": 12345
+        }))
+        .unwrap();
+        assert!(legacy.boundary_injected);
     }
 
     #[test]

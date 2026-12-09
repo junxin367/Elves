@@ -654,6 +654,7 @@ impl Conversation {
                 if let Some(obj) = turn.as_object_mut() {
                     obj.remove("_pendingUserItem");
                     obj.remove("_pendingPrompts");
+                    obj.remove("_sideBoundaryInjected");
                 }
                 projection::finalize_turn_items(turn, false, true, now);
             }
@@ -869,6 +870,7 @@ impl Conversation {
                     obj.remove("_acpRawOutput");
                     obj.remove("_acpDiffFromContent");
                     obj.remove("_agyExternalMedia");
+                    obj.remove("_agyContentTruncated");
                     obj.remove("_agySpawnAccepted");
                     obj.remove("_agySpawnCompletedAtMs");
                     // 非活跃历史轮次防御性剥离待生效引导标记，确保仅运行中轮次的待生效引导固定在底部承接区。
@@ -982,8 +984,12 @@ impl Conversation {
         checkpoints: &[checkpoints::Checkpoint],
         subagent_spawns: &[subagents::SubagentSpawnCandidate],
     ) -> SyncLocalTurnsOutcome {
-        let turns = if let Some(side) = &self.side {
-            sides::filter_side_local_turns(side, turns)
+        let turns = if let Some(side) = self.side.as_mut() {
+            let (cleaned, saw_boundary) = sides::sanitize_side_local_turns(side, turns);
+            if saw_boundary {
+                side.boundary_injected = true;
+            }
+            cleaned
         } else {
             turns
         };

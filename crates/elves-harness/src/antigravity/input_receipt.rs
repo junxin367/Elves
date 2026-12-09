@@ -28,11 +28,14 @@ pub(super) struct ExpectedInput {
     pub image_count: usize,
 }
 
-/// 首轮转录尚未建盘即发起运行中引导时，用于精确识别并仅跳过 1 次本轮初始 `USER_INPUT`（兼容纯文本、斜杠、图文与纯图片）。
+/// 首轮转录尚未建盘即发起运行中引导时，用于精确识别并仅跳过 1 次本轮初始 `USER_INPUT`（兼容纯文本、斜杠、图文、纯图片及 AGY 侧边首条物理边界前缀）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct InitialTurnInput {
     pub text: Option<String>,
     pub image_count: usize,
+    /// 仅对 AGY 侧边会话置 `true`：原生首条 `USER_INPUT` 可能带有 Elves 注入的
+    /// `<side_conversation_boundary>` 前缀，跳过首轮记录前先剥离前缀再严格比对用户原文。
+    pub strip_side_boundary: bool,
 }
 
 #[derive(Clone)]
@@ -194,6 +197,7 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
     {
         return unavailable("unmatchable_text");
     }
+    let comparable_text = super::sides::strip_side_boundary_prefix(text).unwrap_or(text);
     // 已完成轮次的旧输入早于基线偏移与 step_index 落盘，可安全复用快速核对；
     // 仍在执行、结果未结案或缺少终态的轮次若存在同文输入，仍由原 ACP 请求确认，不按文字猜归属。
     let ambiguous = turns.iter().any(|turn| {
@@ -210,9 +214,12 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
             .chain(turn.get("_pendingUserItem"))
             .any(|item| {
                 item["type"] == "userMessage"
-                    && item["content"]
-                        .as_array()
-                        .is_some_and(|parts| parts.iter().any(|p| p["text"].as_str() == Some(text)))
+                    && item["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|p| {
+                            let part_text = p["text"].as_str();
+                            part_text == Some(text) || part_text == Some(comparable_text)
+                        })
+                    })
             })
     });
     if ambiguous {
@@ -406,7 +413,13 @@ impl Cursor {
         let extracted = raw
             .strip_prefix("<USER_REQUEST>\n")
             .and_then(|s| s.split_once("\n</USER_REQUEST>"))
-            .map(|(body, _)| body);
+            .map(|(body, _)| {
+                if initial.strip_side_boundary {
+                    super::sides::strip_side_boundary_prefix(body).unwrap_or(body)
+                } else {
+                    body
+                }
+            });
         match initial.text.as_deref() {
             Some(text) if text.trim_start().starts_with('/') => {
                 extracted.is_some_and(|body| body == text || !body.trim().is_empty())
@@ -530,7 +543,9 @@ impl Cursor {
                 extracted.is_some_and(|body| !body.trim().is_empty())
                     || !raw.trim().is_empty()
             }
-            Some(text) => extracted.is_some_and(|body| body == text),
+            Some(text) => extracted.is_some_and(|body| {
+                body == text || super::sides::strip_side_boundary_prefix(body) == Some(text)
+            }),
             None => {
                 // 纯图片或多段正文：校验至少有媒体或非空正文归属本轮派发时间窗。
                 image_count > 0 || !raw.trim().is_empty()
@@ -1474,6 +1489,7 @@ mod tests {
         fork_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
             text: Some("分支首轮提问".into()),
             image_count: 0,
+            strip_side_boundary: false,
         }));
         let fork_targets = vec![PendingSteeringTarget {
             item_id: "steer-fork-1".into(),
@@ -1523,6 +1539,7 @@ mod tests {
         img_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
             text: None,
             image_count: 1,
+            strip_side_boundary: false,
         }));
         let img_targets = vec![PendingSteeringTarget {
             item_id: "steer-img-1".into(),
@@ -1565,5 +1582,104 @@ mod tests {
             PromotionScan::Matched(vec!["steer-img-1".into()])
         );
         assert_eq!(img_cursor.step, Some(1));
+
+        // 5) AGY 侧边首轮附带 <side_conversation_boundary> 物理分界前缀时，未建盘即发起引导同样精准跳过首轮初始行。
+        let dir5 = tempfile::tempdir().unwrap();
+        let source5 = Source::new(dir5.path().into(), "antigravity-cli", "audit-r3-side", true).unwrap();
+        let path5 = dir5.path().join(&source5.relative);
+        fs::create_dir_all(path5.parent().unwrap()).unwrap();
+        let mut side_cursor = source5.baseline(TranscriptOrigin::ForkedFromParent).await.unwrap();
+        side_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
+            text: Some("侧边首轮提问".into()),
+            image_count: 0,
+            strip_side_boundary: true,
+        }));
+        let boundary = crate::antigravity::sides::build_side_first_prompt_boundary(Some("parent-id"));
+        let side_initial_row = json!({
+            "step_index": 30,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": format!("<USER_REQUEST>\n{boundary}\n\n侧边首轮提问\n</USER_REQUEST>"),
+        });
+        let side_steer_row = json!({
+            "step_index": 31,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n追加引导\n</USER_REQUEST>",
+        });
+        let side_targets = vec![PendingSteeringTarget {
+            item_id: "steer-side-1".into(),
+            matcher: PromotionMatcher::Exact(text_input("追加引导")),
+            dispatched_at: now,
+        }];
+        fs::write(&path5, format!("{side_initial_row}\n")).unwrap();
+        assert_eq!(
+            side_cursor.inspect_steering_promotion(&side_targets),
+            PromotionScan::Pending
+        );
+        assert_eq!(side_cursor.step, Some(30));
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&path5).unwrap();
+            writeln!(f, "{side_steer_row}").unwrap();
+        }
+        assert_eq!(
+            side_cursor.inspect_steering_promotion(&side_targets),
+            PromotionScan::Matched(vec!["steer-side-1".into()])
+        );
+        assert_eq!(side_cursor.step, Some(31));
+
+        // 6) AGY 侧边首轮为纯图片（仅附带 <side_conversation_boundary> 文本块）时，
+        // 未建盘即发起引导同样精准跳过首轮带边界图片行并晋升后续引导。
+        let dir6 = tempfile::tempdir().unwrap();
+        let source6 = Source::new(dir6.path().into(), "antigravity-cli", "audit-r4-side-img", true).unwrap();
+        let path6 = dir6.path().join(&source6.relative);
+        fs::create_dir_all(path6.parent().unwrap()).unwrap();
+        let mut side_img_cursor = source6.baseline(TranscriptOrigin::ForkedFromParent).await.unwrap();
+        side_img_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
+            text: None,
+            image_count: 1,
+            strip_side_boundary: true,
+        }));
+        let side_img_initial = json!({
+            "step_index": 40,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": format!("<USER_REQUEST>\n{boundary}\n</USER_REQUEST>"),
+            "media": [{"mime_type": "image/png", "uri": "/home/u/.gemini/antigravity-cli/brain/audit-r4-side-img/.user_uploaded/p.png"}],
+        });
+        let side_img_steer = json!({
+            "step_index": 41,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n看下这张图\n</USER_REQUEST>",
+        });
+        let side_img_targets = vec![PendingSteeringTarget {
+            item_id: "steer-side-img-1".into(),
+            matcher: PromotionMatcher::Exact(text_input("看下这张图")),
+            dispatched_at: now,
+        }];
+        fs::write(&path6, format!("{side_img_initial}\n")).unwrap();
+        assert_eq!(
+            side_img_cursor.inspect_steering_promotion(&side_img_targets),
+            PromotionScan::Pending
+        );
+        assert_eq!(side_img_cursor.step, Some(40));
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&path6).unwrap();
+            writeln!(f, "{side_img_steer}").unwrap();
+        }
+        assert_eq!(
+            side_img_cursor.inspect_steering_promotion(&side_img_targets),
+            PromotionScan::Matched(vec!["steer-side-img-1".into()])
+        );
+        assert_eq!(side_img_cursor.step, Some(41));
     }
 }

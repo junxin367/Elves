@@ -412,22 +412,46 @@ impl Antigravity {
             "_generationTiming": crate::generation_metrics::GenerationTiming::new(&turn_id),
         });
 
-        let (transcript_origin, expected_input, native_at_start) = {
+        let (transcript_origin, expected_input, native_at_start, dispatched_blocks, injected_side_boundary) = {
             let saved = self.saved.lock().await;
             let c = saved.conversations.get(thread_id)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
             if c.active() {
                 return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束或使用队列引导"));
             }
+            // 用户拍板（2026-12-09，方案 C）：AGY 侧边会话首条非斜杠用户消息前注入一次性
+            // `<side_conversation_boundary>` 物理分界标记，仅修改派发给原生 `agy acp` 的 blocks，
+            // 前端展示的 `user_item` 与标题保持干净原文；同时用实际派发的 `dispatched_blocks` 核对转录送达回执。
+            let inject_side_boundary = c
+                .side
+                .as_ref()
+                .is_some_and(|side| sides::should_inject_side_first_prompt_boundary(side, &blocks))
+                && !c.turns.iter().any(|t| t["_sideBoundaryInjected"] == true);
+            let dispatched_blocks = if inject_side_boundary {
+                let parent_native_id = c.side.as_ref().and_then(|side| side.parent_native_id());
+                sides::prepend_side_boundary_to_blocks(&blocks, parent_native_id)
+            } else {
+                blocks
+            };
             let transcript_origin = c.transcript_origin_for_dispatch();
             let expected = runtime.receipt_source.as_ref().filter(|_| c.native_id == runtime.native_session_id)
-                .and_then(|_| input_receipt::matchable_input(&blocks, &c.turns))
+                .and_then(|_| input_receipt::matchable_input(&dispatched_blocks, &c.turns))
                 // 另一条在途或结果未知的队列消息也可能迟到落盘；同文时仍由原 ACP 请求确认（同时兼容原串与 `/goal` 规范化后双口径）。
                 .filter(|expected| !c.remote_queue.messages.iter().any(|m| m.id != client_msg_id
                     && matches!(m.state.as_str(), "unknown" | "sending")
                     && queue_payload_matches_expected_prompt(&m.payload, &expected.text)));
-            (transcript_origin, expected, c.native_id.clone())
+            (
+                transcript_origin,
+                expected,
+                c.native_id.clone(),
+                dispatched_blocks,
+                inject_side_boundary,
+            )
         };
+        let mut turn = turn;
+        if injected_side_boundary {
+            turn["_sideBoundaryInjected"] = json!(true);
+        }
         let proof = {
             let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
             match (runtime.receipt_source.clone(), expected_input) {
@@ -448,7 +472,10 @@ impl Antigravity {
             if !c.can_accept_runtime_write() {
                 return Err(error(409, "临时侧边会话已关闭，无法继续发送"));
             }
-            if c.active() || c.native_id != native_at_start {
+            if c.active()
+                || c.native_id != native_at_start
+                || (injected_side_boundary && c.side.as_ref().is_some_and(|s| s.boundary_injected))
+            {
                 return Err(error(409, "Antigravity 会话状态已改变，本条消息未派发"));
             }
             c.turns.push(turn.clone());
@@ -474,6 +501,7 @@ impl Antigravity {
             emitted_turn.as_object_mut().unwrap().remove("_pendingUserItem");
             emitted_turn.as_object_mut().unwrap().remove("_pendingPrompts");
             emitted_turn.as_object_mut().unwrap().remove("_generationTiming");
+            emitted_turn.as_object_mut().unwrap().remove("_sideBoundaryInjected");
             // 在释放 saved 写锁前同步发布快照与 turn/started，杜绝与前序 settle_passive_active 或后续通知乱序。
             saved.publish_now();
             self.publish(json!({
@@ -514,7 +542,10 @@ impl Antigravity {
         let dispatched_at = now_ms();
         // 独立原生任务继承本次计时；收到送达回执后仍保留 RPC 结束事件，不与后续请求串线。
         tokio::spawn(crate::send_timing::optional_scope(prompt_timing, async move {
-            let prompt_res = rt.client.session_prompt_observing_write(&rt.native_session_id, blocks, Some(written)).await;
+            let prompt_res = rt
+                .client
+                .session_prompt_observing_write(&rt.native_session_id, dispatched_blocks, Some(written))
+                .await;
             let session_missing = prompt_res
                 .as_ref()
                 .err()
@@ -644,10 +675,20 @@ impl Antigravity {
             let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) else { return };
             if native.is_some() && (turn["_pendingPrompts"] != 1 || turn["_promptError"].is_object()) { return; }
             let Some(item) = turn.as_object_mut().and_then(|t| t.remove("_pendingUserItem")) else { return };
+            let injected_side_boundary = turn
+                .as_object_mut()
+                .and_then(|t| t.remove("_sideBoundaryInjected"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if let Some(timing) = &timing {
                 timing.checkpoint("agy_confirmation_evidence", json!({"confirmBy":confirm_by}));
             }
             turn["items"].as_array_mut().unwrap().insert(0, item.clone());
+            if injected_side_boundary
+                && let Some(side) = c.side.as_mut()
+            {
+                side.boundary_injected = true;
+            }
             if let Some(client_id) = item["clientId"].as_str() {
                 c.remote_queue.confirm_sent(client_id);
             }
@@ -726,7 +767,7 @@ impl Antigravity {
             Ok(value) if value["stopReason"].as_str().unwrap_or("end_turn") == "end_turn"
         );
         let mut notify_superseded = false;
-        let (result, turn_missing_session) = {
+        let (result, turn_missing_session, injected_side_boundary) = {
             let mut saved = self.saved.lock().await;
             let Some(turn) = saved
                 .conversations
@@ -779,6 +820,11 @@ impl Antigravity {
                 .as_object_mut()
                 .and_then(|obj| obj.remove("_sessionMissing"))
                 .is_some_and(|v| v == true);
+            let injected_side_boundary = turn
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_sideBoundaryInjected"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             // 回执观察期结束后才返回原生拒绝，也要让同一条消息的只读查询结案。已经有接受证据或仅断线均不能据此判拒绝。
             if let Some(pending) = turn.as_object_mut().unwrap().remove("_pendingUserItem")
                 && turn["_promptError"]["source"] == "antigravity" && pending["clientId"].is_string() {
@@ -789,7 +835,7 @@ impl Antigravity {
             } else {
                 Ok(json!({"stopReason":turn["_promptStop"].as_str().unwrap_or("end_turn"),"usage":turn["_promptUsage"]}))
             };
-            (outcome, turn_missing_session)
+            (outcome, turn_missing_session, injected_side_boundary)
         };
         let _ = notify_superseded;
         self.clear_turn_steering_signals(turn_id);
@@ -889,6 +935,12 @@ impl Antigravity {
 
             if c.active_turn_id.as_deref() == Some(turn_id) {
                 c.active_turn_id = None;
+            }
+            if injected_side_boundary
+                && !failed
+                && let Some(side) = c.side.as_mut()
+            {
+                side.boundary_injected = true;
             }
             // 受管轮次由用户手动停止结束时同步写入停止冷却时间戳，阻止紧随其后的迟到审批被误放行。
             if interrupted || turn["_stopRequested"] == true {
@@ -1123,9 +1175,24 @@ impl Antigravity {
                 direct_restricted_fallback = msg.direct;
                 return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
             }
+            // 若首轮为斜杠命令（未注入物理边界）且运行中发起非斜杠引导，同步在首条非斜杠引导前注入
+            // `<side_conversation_boundary>`，同时排除已有在途 `_sideBoundaryInjected` 轮次防重复注入。
+            let steering_inject_side_boundary = c.active_turn_id.is_some()
+                && allow_steering
+                && runtime.supports_steering
+                && c.side
+                    .as_ref()
+                    .is_some_and(|side| sides::should_inject_side_first_prompt_boundary(side, &blocks))
+                && !c.turns.iter().any(|t| t["_sideBoundaryInjected"] == true);
+            let steering_blocks = if steering_inject_side_boundary {
+                let parent_native_id = c.side.as_ref().and_then(|side| side.parent_native_id());
+                sides::prepend_side_boundary_to_blocks(&blocks, parent_native_id)
+            } else {
+                blocks.clone()
+            };
             let receipt_prep = if c.active_turn_id.is_some() && allow_steering && runtime.supports_steering {
                 let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
-                Some(self.steering_receipt(&c, &runtime, &blocks, &msg.id).await)
+                Some(self.steering_receipt(&c, &runtime, &steering_blocks, &msg.id).await)
             } else { None };
             crate::send_timing::checkpoint(
                 "agy_receipt_probe_ready",
@@ -1216,16 +1283,20 @@ impl Antigravity {
                     }
                     return Err(err);
                 }
+                let steering_boundary_valid = steering_inject_side_boundary
+                    && saved.conversations.get(id).is_some_and(|c|
+                        c.side.as_ref().is_some_and(|s| !s.boundary_injected)
+                            && !c.turns.iter().any(|t| t["_sideBoundaryInjected"] == true));
                 // 落盘成功后仍在 saved 写锁内拍下前序 prompt 让位基准，避免失败泄漏孤儿信号条目且不漏收通知。
                 active_meta.map(|tid| {
                     let superseded = self.subscribe_turn_superseded(&tid);
-                    (tid, superseded)
+                    (tid, superseded, steering_boundary_valid)
                 })
             };
             if !msg.direct {
                 self.queue_changed(id).await;
             }
-            let mut response = if let Some((turn_id, (superseded_rx, superseded_before))) = active {
+            let mut response = if let Some((turn_id, (superseded_rx, superseded_before), steering_boundary_valid)) = active {
                 crate::send_timing::set_turn_id(&turn_id);
                 // 用户要求（2026-12-07）ACP 内采用双层状态模型 + 秒级接单（不强杀慢步骤）：
                 // 收到本条原生转录落盘证据或前序 prompt 正常让位信号即返回送达，原 RPC 继续处理执行终态。
@@ -1233,11 +1304,24 @@ impl Antigravity {
                 guard_slot.take();
                 lifecycle_slot.take();
                 steering_dispatched = true;
-                let prep = receipt_prep.unwrap_or_else(|| steering::SteeringReceiptPrep {
-                    verify_proof: None,
-                    promotion_cursor: None,
-                    promotion_matcher: input_receipt::promotion_matcher_for_blocks(&blocks, None),
-                });
+                let (dispatched_steering_blocks, prep) = if steering_inject_side_boundary && !steering_boundary_valid {
+                    // 350ms 基线探测窗口内若已有其他轮次先一步完成边界注入，则退回不带前缀的普通引导并清除过期凭据。
+                    (
+                        blocks.clone(),
+                        steering::SteeringReceiptPrep {
+                            verify_proof: None,
+                            promotion_cursor: None,
+                            promotion_matcher: input_receipt::promotion_matcher_for_blocks(&blocks, None),
+                        },
+                    )
+                } else {
+                    let prep = receipt_prep.unwrap_or_else(|| steering::SteeringReceiptPrep {
+                        verify_proof: None,
+                        promotion_cursor: None,
+                        promotion_matcher: input_receipt::promotion_matcher_for_blocks(&steering_blocks, None),
+                    });
+                    (steering_blocks, prep)
+                };
                 let mut steering_msg = msg.clone();
                 steering_msg.payload = effective_queued_payload.clone();
                 let mut steered_resp = self
@@ -1246,10 +1330,11 @@ impl Antigravity {
                         runtime,
                         steering_msg,
                         turn_id,
-                        blocks,
+                        dispatched_steering_blocks,
                         prep,
                         superseded_rx,
                         superseded_before,
+                        steering_boundary_valid,
                     )
                     .await?;
                 steered_resp["steered"] = json!(true);

@@ -72,14 +72,29 @@ pub(crate) fn validate_ephemeral_side_goal_payload(payload: &Value) -> Result<()
 /// 无论实例是否支持原生 `/goal`，原串相等直接命中；若队列项为带前导空白的 `/goal <目标>`，
 /// 同时比对去除前导空白后的规范化串，彻底消除 `native_goal_supported` 开关两侧的口径漂移。
 pub(super) fn queue_payload_matches_expected_prompt(payload: &Value, expected: &str) -> bool {
+    let stripped_boundary = sides::strip_side_boundary_prefix(expected);
+    let normalized_expected = stripped_boundary.unwrap_or(expected);
+    // AGY 侧边首条纯图片仅携带边界文本块（剥离后为空串）：若队中已有同为纯图片的 unknown/sending 消息，
+    // 同样视为同态冲突，禁用快速转录核对并退回原 ACP 确认。
+    if stripped_boundary == Some("") {
+        let prompt_empty = payload["prompt"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty());
+        let has_images = payload["images"]
+            .as_array()
+            .is_some_and(|images| !images.is_empty());
+        if prompt_empty && has_images {
+            return true;
+        }
+    }
     let Some(raw) = payload["prompt"].as_str() else {
         return false;
     };
-    if raw == expected {
+    if raw == expected || raw == normalized_expected {
         return true;
     }
     matches!(parse_antigravity_goal_prompt(payload), Some(AgyGoalCommand::Set(_)))
-        && raw.trim_start() == expected
+        && (raw.trim_start() == expected || raw.trim_start() == normalized_expected)
 }
 
 /// 手打带前导空白的 `  /goal <目标>` 在确认按原生目标派发时，仅剥离 prompt 前导空白（保留正文及后续附件路径），

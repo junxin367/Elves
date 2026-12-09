@@ -259,15 +259,13 @@ impl Ledger {
         };
         let at = timestamp(&entry["created_at"]);
         if kind == "USER_INPUT" || entry["source"] == "USER" {
-            self.users.insert(
-                step,
-                (
-                    at,
-                    crate::hash(&local_store::extract_user_request_text(
-                        entry["content"].as_str().unwrap_or(""),
-                    )),
-                ),
-            );
+            let raw_text =
+                local_store::extract_user_request_text(entry["content"].as_str().unwrap_or(""));
+            // 剥离 AGY 侧边首条物理分界前缀再算轮次指纹，保证首条托管轮次（干净原文）的用量、计费与耗时回填命中。
+            let text = super::sides::strip_side_boundary_prefix(&raw_text)
+                .map(str::trim)
+                .unwrap_or(raw_text.as_str());
+            self.users.insert(step, (at, crate::hash(text)));
             // UI-002：只保存时间与正文指纹，但不能淘汰旧输入身份；回退和迟到补正仍需要它。
             return;
         }
@@ -796,5 +794,78 @@ mod tests {
         assert_eq!(after.checkpoints.len(), 1, "回退后复用较小 step_index 的新自动检查点不得被旧高水位吞掉");
         assert_eq!(after.checkpoints[0].step, 6);
         assert_eq!(after.usage["outputTokens"], 35, "仅统计 step 1 (20) + 新 step 5 (15)");
+    }
+
+    #[test]
+    fn side_first_turn_boundary_prefix_strips_before_metrics_and_checkpoint_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript_full.jsonl");
+        let boundary = super::super::sides::build_side_first_prompt_boundary(Some("parent-99"));
+        let rows = [
+            json!({
+                "step_index": 20,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-09T02:18:23Z",
+                "content": format!("<USER_REQUEST>\n{boundary}\n\n帮我分析代码\n</USER_REQUEST>")
+            }),
+            json!({
+                "step_index": 21,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-09T02:18:25Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 200,
+                "cache_read_tokens": 1000,
+                "output_tokens": 50
+            }),
+            json!({
+                "step_index": 22,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-12-09T02:18:46Z",
+                "input_tokens": 1200,
+                "cache_read_tokens": 0,
+                "output_tokens": 300
+            }),
+        ];
+        let mut content = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        content.push('\n');
+        std::fs::write(&path, &content).unwrap();
+
+        let snap = read_file(&path).unwrap();
+        assert_eq!(snap.turns.len(), 1);
+        assert_eq!(
+            snap.turns[0]["_metricsUserHash"],
+            crate::hash("帮我分析代码"),
+            "用量账本必须对剥离边界后的干净用户原文计算指纹"
+        );
+        assert_eq!(snap.checkpoints.len(), 1);
+
+        let sent_ms = chrono::DateTime::parse_from_rfc3339("2026-12-09T02:18:23Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        let mut managed_turns = vec![json!({
+            "id": "agy-turn-side-1",
+            "status": "inProgress",
+            "turnStartedAtMs": sent_ms,
+            "items": [{
+                "id": "agy-turn-side-1-user",
+                "type": "userMessage",
+                "sentAtMs": sent_ms,
+                "content": [{ "type": "text", "text": "帮我分析代码" }]
+            }]
+        })];
+        assert!(
+            super::super::checkpoints::merge(&mut managed_turns, &snap.checkpoints),
+            "托管首轮（干净原文）必须命中带边界前缀原生转录中的自动压缩检查点"
+        );
+        assert_eq!(
+            managed_turns[0]["_agyCheckpoints"].as_array().map(Vec::len),
+            Some(1)
+        );
     }
 }

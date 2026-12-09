@@ -270,7 +270,7 @@ impl Antigravity {
                     &c.config,
                     &c.cwd,
                     gemini_root.clone(),
-                    side.anchor_user_turns,
+                    side.parent_native_id(),
                 )
                 .await,
             )

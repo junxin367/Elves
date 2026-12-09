@@ -1071,6 +1071,9 @@ pub(super) fn first_user_text(text: &str) -> Option<String> {
 
 fn ordinary_text(text: &str) -> Option<&str> {
     let text = text.trim();
+    let text = crate::antigravity::strip_side_boundary_prefix(text)
+        .unwrap_or(text)
+        .trim();
     if text.is_empty()
         || text.starts_with("Side conversation boundary.")
         || matches!(

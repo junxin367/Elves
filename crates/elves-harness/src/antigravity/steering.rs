@@ -268,7 +268,11 @@ impl Antigravity {
                         .iter()
                         .filter(|p| matches!(p["type"].as_str(), Some("image" | "localImage")))
                         .count();
-                    input_receipt::InitialTurnInput { text, image_count }
+                    input_receipt::InitialTurnInput {
+                        text,
+                        image_count,
+                        strip_side_boundary: c.is_side(),
+                    }
                 });
             cur.allow_skip_initial_turn_user_once(initial_input);
         }
@@ -730,6 +734,7 @@ impl Antigravity {
         receipt_prep: SteeringReceiptPrep,
         mut superseded_rx: tokio::sync::watch::Receiver<u64>,
         superseded_before: u64,
+        injected_side_boundary: bool,
     ) -> anyhow::Result<Value> {
         let (sender, received) = oneshot::channel();
         let service = self.clone();
@@ -822,7 +827,7 @@ impl Antigravity {
                         EarlySteeringAck::Transcript => {
                             accepted = true;
                             let result = service
-                                .confirm_steering_message(
+                                .confirm_steering_message_with_boundary(
                                     &id,
                                     &runtime.native_session_id,
                                     &turn_id,
@@ -831,6 +836,7 @@ impl Antigravity {
                                         require_active: true,
                                         confirm_by: "transcript_receipt",
                                     },
+                                    injected_side_boundary,
                                 )
                                 .await;
                             if let Err(failure) = &result {
@@ -841,12 +847,13 @@ impl Antigravity {
                         EarlySteeringAck::Superseded => {
                             accepted = true;
                             let result = service
-                                .confirm_steering_message(
+                                .confirm_steering_message_with_boundary(
                                     &id,
                                     &runtime.native_session_id,
                                     &turn_id,
                                     &message,
                                     SteeringConfirmMode::PendingSuperseded,
+                                    injected_side_boundary,
                                 )
                                 .await;
                             match &result {
@@ -888,7 +895,7 @@ impl Antigravity {
                             .as_str()
                             .is_some_and(|s| s.eq_ignore_ascii_case("cancelled"));
                         let res = service
-                            .confirm_steering_message(
+                            .confirm_steering_message_with_boundary(
                                 &id,
                                 &runtime.native_session_id,
                                 &turn_id,
@@ -896,6 +903,7 @@ impl Antigravity {
                                 SteeringConfirmMode::PromptComplete {
                                     allow_pending_if_superseded,
                                 },
+                                injected_side_boundary,
                             )
                             .await;
                         if res.as_ref().is_ok_and(|body| body["pendingSteering"] == true)
@@ -958,6 +966,7 @@ impl Antigravity {
         result
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn confirm_steering_message(
         &self,
         id: &str,
@@ -965,6 +974,19 @@ impl Antigravity {
         turn_id: &str,
         message: &queue::QueuedMessage,
         mode: SteeringConfirmMode,
+    ) -> anyhow::Result<Value> {
+        self.confirm_steering_message_with_boundary(id, native_id, turn_id, message, mode, false)
+            .await
+    }
+
+    pub(super) async fn confirm_steering_message_with_boundary(
+        &self,
+        id: &str,
+        native_id: &str,
+        turn_id: &str,
+        message: &queue::QueuedMessage,
+        mode: SteeringConfirmMode,
+        injected_side_boundary: bool,
     ) -> anyhow::Result<Value> {
         let require_active = match mode {
             SteeringConfirmMode::Direct { require_active, .. } => require_active,
@@ -1079,6 +1101,11 @@ impl Antigravity {
                 }
             }
             c.remote_queue.confirm_sent(&message.id);
+            if injected_side_boundary
+                && let Some(side) = c.side.as_mut()
+            {
+                side.boundary_injected = true;
+            }
             let native_snapshot = c.native_id.clone();
             {
                 let _stage = crate::send_timing::stage("agyConfirmationPersistMs");

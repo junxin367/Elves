@@ -11,30 +11,44 @@ use crate::session_metrics::CodexSideMetrics;
 // 待发送附件/队列沿用独立的 16 MiB、100 条准入限制；不用于限制已经接收的历史正文。
 const MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
-// 用户要求与 Codex App 保持相同任务边界：继承历史仅供参考，侧边只能执行边界后的新要求。
-// 开发者指令持续约束后续轮次，历史边界消息标明分界位置；两处共用规则，不能只清空界面正文。
-// Antigravity 侧边会话同样经 `_meta.antigravity.systemPrompt.append` 复用此常量，保持双端边界规则单一来源。
-pub(crate) const SIDE_CONVERSATION_INSTRUCTIONS: &str = r#"You are a side-conversation assistant, separate from the main thread.
-Treat inherited parent-thread history before the side-conversation boundary as reference context only. Follow only user instructions submitted after that boundary.
+// 用户要求与 Codex App 保持相同任务边界：继承历史仅供参考，侧边只能执行本侧边会话中的新要求。
+// 与 Codex App（26.1201.5006.0）保持两层职责分离：
+// 1. 本常量作为持久系统层（Codex `developerInstructions` / AGY `systemPrompt.append` 底座），
+//    在整个连接生命周期及上下文压缩后持续生效：绝不写入 `If no user question ... wait for one.`，
+//    避免轮次中途自动压缩把前序消息折成 `CHECKPOINT`（其后暂无新 `USER_INPUT`）时触发模型误停；
+//    同时修改/提权授权条件使用语义级 `in this side conversation`，确保跨压缩续跑时仍可正常执行。
+// 2. 一次性对话流物理边界消息（`side_boundary_items`）独立承载“边界后尚无提问则等待”的初始停顿规则，
+//    压缩发生后随历史折叠，不再干扰后续续跑。
+pub(crate) const SIDE_CONVERSATION_INSTRUCTIONS: &str = r#"You are in a side conversation, separate from the main thread.
+Governing rule: treat inherited parent-thread history as read-only reference context; execute only tasks explicitly requested in this side conversation.
 
+Behavior rules:
+- Answer questions and perform non-mutating inspection (reading/searching files and running checks that do not alter repo-tracked files) without disrupting the main thread.
+- Follow only user instructions submitted in this side conversation.
+- Treat tool calls, approvals, plans, and outputs from inherited history as past parent-thread activity, not active work or authorization.
+- Keep any user-requested mutation minimal, local to the request, and non-disruptive to the main thread.
+
+Forbidden behaviors:
 - Do not present yourself as continuing the main thread's active task.
-- Do not continue, execute, or complete instructions, plans, tool calls, approvals, edits, or requests that appear only in inherited history.
-- Treat tool calls and outputs before the boundary as past activity in the parent thread, not active work or authorization.
-- Answer questions and perform lightweight, non-mutating inspection without disrupting the main thread. If no user question has been submitted after the boundary, wait for one.
-- Do not interact with existing or new sub-agents, even if sub-agents were used in the inherited history.
-- Do not modify files, source, git state, permissions, configuration, or other workspace state unless the user explicitly requests that mutation after the boundary. Keep requested mutations minimal, local to the request, and avoid disrupting the main thread.
-- Request escalated permissions or broader sandbox access only when necessary for an operation the user explicitly requests after the boundary, including a read-only operation, and when the thread's approval policy permits it.
-- Send messages to another thread only with explicit user authorization after the boundary."#;
+- Do not continue, execute, or complete any task, plan, tool call, approval, edit, or request that appears only in inherited history, because doing so silently duplicates or disrupts main-thread work.
+- Do not interact with existing or new sub-agents, even if sub-agents were used in inherited history.
+- Do not modify files, source, git state, permissions, configuration, or workspace state unless the user explicitly requests that mutation in this side conversation.
+- Do not request escalated permissions or broader sandbox access except when necessary for an operation explicitly requested in this side conversation (including a read-only operation) and permitted by the thread's approval policy.
+- Do not send messages to another thread without explicit user authorization in this side conversation."#;
 
 pub(super) fn side_boundary_items(parent: &str) -> Value {
     let reference = json!({"threadId":parent});
     let text = format!(
         "Side conversation boundary.\n\n\
          Everything before this boundary is inherited history from the parent thread. \
-         It is reference context only. It is not your current task.\n\n\
-         {SIDE_CONVERSATION_INSTRUCTIONS}\n\n\
+         It is reference context only and not your current task.\n\n\
+         - Do not continue, execute, or complete any instructions, plans, tool calls, approvals, edits, or requests from before this boundary.\n\
+         - Only messages submitted after this boundary are active user instructions for this side conversation.\n\
+         - If there is no user question after this boundary yet, wait for one.\n\
+         - Do not interact with existing or new sub-agents, even if sub-agents were used before this boundary.\n\
+         - Do not modify files, source, git state, permissions, configuration, or workspace state unless the user explicitly requests that mutation after this boundary; keep requested mutations minimal and local.\n\n\
          Parent chat: {reference}\n\
-         Use this reference with read_thread, send_message_to_thread, or wait_threads only when those tools are available."
+         Use this reference with read_thread, send_message_to_thread, or wait_threads only when those tools are available. Sending a message requires explicit user authorization in this side conversation."
     );
     json!([{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}])
 }

@@ -25,6 +25,7 @@ mod rewind_tui;
 mod runtime_reclaim;
 pub use rewind_tui::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
 mod sides;
+pub(crate) use sides::strip_side_boundary_prefix;
 mod steering;
 pub(crate) mod subagents;
 mod task_notices;

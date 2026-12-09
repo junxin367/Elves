@@ -360,6 +360,9 @@ pub(super) fn parse_transcript_rows(
                     "id": format!("agy-local-user-{step_index}"),
                     "content": content,
                 });
+                if crate::antigravity::subagents::entry_content_truncated(&entry) {
+                    user_item["_agyContentTruncated"] = json!(true);
+                }
                 if !external_media.is_empty() {
                     user_item["_agyExternalMedia"] = json!(external_media);
                 }

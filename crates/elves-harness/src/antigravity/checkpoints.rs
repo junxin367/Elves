@@ -71,9 +71,14 @@ impl Origin {
             self.last_model = None;
             self.pending_model = None;
             self.pending_duration = None;
-            let text = super::local_store::extract_user_request_text(
+            let raw_text = super::local_store::extract_user_request_text(
                 row["content"].as_str().unwrap_or(""),
             );
+            // AGY 侧边首条非斜杠消息落盘时带有 `<side_conversation_boundary>` 物理分界前缀，
+            // 须先剥离再算 `user_hash`，避免托管轮次（存干净原文）与检查点归属哈希失配。
+            let text = super::sides::strip_side_boundary_prefix(&raw_text)
+                .map(str::trim)
+                .unwrap_or(raw_text.as_str());
             self.manual = text == "/compact";
             if !self.manual {
                 self.owner = row["step_index"]
@@ -82,7 +87,7 @@ impl Origin {
                     .map(|step| NativeAnchor {
                         step,
                         at: time(row),
-                        user_hash: Some(crate::hash(&text)),
+                        user_hash: Some(crate::hash(text)),
                     });
             }
             return None;

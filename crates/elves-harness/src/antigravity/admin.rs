@@ -331,8 +331,12 @@ impl Antigravity {
         parsed: local_store::LocalTranscript,
         preserve_existing_model_if_set: bool,
     ) {
-        let filtered_turns = if let Some(side) = conv.side.as_ref() {
-            sides::filter_side_local_turns(side, parsed.turns)
+        let filtered_turns = if let Some(side) = conv.side.as_mut() {
+            let (cleaned, saw_boundary) = sides::sanitize_side_local_turns(side, parsed.turns);
+            if saw_boundary {
+                side.boundary_injected = true;
+            }
+            cleaned
         } else {
             parsed.turns
         };
