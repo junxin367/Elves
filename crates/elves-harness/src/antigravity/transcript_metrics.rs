@@ -120,6 +120,21 @@ pub(super) fn add_session_bill(book: &mut billing::SessionBill, usage: &Value) -
         book.merge(&nested);
     } else if usage["billingComplete"] != false && billing::parts_total(&usage["billingParts"]) == Some(tokens) {
         book.add_parts(&usage["billingParts"]);
+    } else if usage["source"] == "prompt" && usage["promptScope"] == "single" {
+        // 用户要求（2026-12-09）：累计金额不能因某一轮的用量尚未从转录落地就置空。
+        // 已完成轮次保留 ACP prompt 汇总（转录合计更小或迟迟未落地）时，没有逐次调用明细，
+        // 改用该汇总自带的型号和分项数量计价；分项之和必须严格等于合计，否则仍视为不可核对。
+        // 汇总跨多次调用，没有单次上下文长度，必须置空：遇到阶梯价型号时无法套价而不是按累加值误套长上下文价，
+        // 这类情况由前端保留上一次已算出的累计金额，不显示为空。
+        let input_total = input(usage)?;
+        let cached = usage["cachedReadTokens"].as_u64().or_else(|| usage["cachedInputTokens"].as_u64())?;
+        let output = usage["outputTokens"].as_u64()?;
+        if cached > input_total || input_total.checked_add(output) != Some(tokens) { return None; }
+        let model = usage["model"].as_str().filter(|m| !m.is_empty())?;
+        let mut part = billing::responses_part(model, &json!({"inputTokens":input_total,
+            "cachedInputTokens":cached,"outputTokens":output,"reasoningOutputTokens":usage["thoughtTokens"]}), true, &Value::Null);
+        part["contextTokens"] = Value::Null;
+        book.add(&part);
     } else {
         if usage["source"] != "transcript" || usage["steps"] != 1 || !usage["lastStepIndex"].is_u64()
             || !usage["visibleStream"].is_boolean() || usage.get("billingParts").is_some() { return None; }
@@ -654,6 +669,26 @@ mod tests {
         consume(&mut ledger, user(0, "重新开始", "2026-12-06T00:02:00Z"));
         consume(&mut ledger, call(1, 10, 1));
         assert_eq!(total(&ledger.snapshot().usage), Some(11), "超过 128 个输入仍可撤销旧分支");
+    }
+
+    #[test]
+    fn prompt_usage_without_transcript_detail_still_bills_session() {
+        // 用户要求（2026-12-09）：ACP prompt 汇总领先于转录时，累计金额照常计算而不是置空。
+        let prompt = json!({"inputTokens":10,"outputTokens":2,"cachedReadTokens":30,"thoughtTokens":1,
+            "totalTokens":42,"source":"prompt","promptScope":"single","model":"gemini-4-neon"});
+        let usage = combine(&[prompt.clone()]);
+        let mut metrics = json!({"source":"antigravity-acp","totalTokens":42});
+        attach_usage_bill(&mut metrics,&usage);
+        let flat = json!({"gemini-4-neon":{"input_cost_per_token":1.0,"output_cost_per_token":2.0,"cache_read_input_token_cost":0.5}});
+        let billed = billing::with_prices(metrics.clone(),&flat);
+        assert_eq!(billed["billing"]["sessionTotalCostUsd"].as_f64(), Some(29.0));
+        // 阶梯价型号缺单次上下文时不猜价；分项与合计不一致的汇总不能计价。
+        let tiered = json!({"gemini-4-neon":{"input_cost_per_token":1.0,"input_cost_per_token_above_200k_tokens":2.0,
+            "output_cost_per_token":2.0,"cache_read_input_token_cost":0.5}});
+        assert!(billing::with_prices(metrics,&tiered)["billing"]["sessionTotalCostUsd"].is_null());
+        let mut mismatch = prompt;
+        mismatch["totalTokens"] = json!(43);
+        assert!(add_session_bill(&mut billing::SessionBill::default(),&mismatch).is_none());
     }
 
     #[test]

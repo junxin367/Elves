@@ -642,6 +642,22 @@ test("会话底栏统计按步数在前展示，百万与千单位一致，未�
   assert.equal(c.normalizeComposerMetrics(h.value({ source: "estimated" })), null);
 });
 
+test("累计金额暂时算不出时沿用上次金额，回退或本次已有金额时不沿用", async () => {
+  // 用户要求（2026-12-09）：累计金额不因当前数据暂未落地而置空，沿用同会话上一次已算出的金额直到后端重新算出。
+  const h = composerMetricsHarness(), c = h.context;
+  const fee = (sessionTotalCostUsd, totalTokens = 5_000_000) => h.value({ totalTokens,
+    billing: { models: [], rows: [], totalTokens: null, totalCostUsd: null, sessionTotalCostUsd } });
+  const previous = c.normalizeComposerMetrics(fee(9.89));
+  assert.equal(previous.billing.sessionTotalCostUsd, 9.89);
+  assert.equal(c.normalizeComposerMetrics(fee(null, 5_500_000), previous).billing.sessionTotalCostUsd, 9.89, "后端暂时算不出时沿用上次金额");
+  assert.equal(c.normalizeComposerMetrics(fee(12.5, 5_500_000), previous).billing.sessionTotalCostUsd, 12.5, "后端重新算出后以新值为准");
+  assert.equal(c.normalizeComposerMetrics(fee(null, 4_000_000), previous).billing.sessionTotalCostUsd, null, "累计 Token 下降说明发生回退，不沿用旧金额");
+  assert.equal(c.normalizeComposerMetrics(fee(null)).billing.sessionTotalCostUsd, null, "没有上一次金额时仍显示 —");
+  assert.equal(c.normalizeComposerMetrics(h.value({ totalTokens: 5_500_000, totalIncomplete: true,
+    billing: { models: [], rows: [], totalTokens: null, totalCostUsd: null, sessionTotalCostUsd: null } }), previous)
+    .billing.sessionTotalCostUsd, null, "整会话总量不完整时不沿用");
+});
+
 
 test("Token hover 按当前轮次单行展示实测字段，未返回字段整项隐藏", async () => {
   const h = composerMetricsHarness(), c = h.context;
