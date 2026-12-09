@@ -1739,12 +1739,17 @@ impl Antigravity {
         );
         if metrics.is_object() {
             // 本轮第一个已完成请求即可结算，不等待 ACP prompt 结束；只复用已有轮次归属，不扫描其他实例。
+            // Windows 下对 WSL 活跃 WAL 会话库经目标 WSL 内无窗口 python3 只读查询，避免跨 9P 无法取 SQLite 锁。
             if let (Some(root), Some(s)) = (root, snapshot.as_ref()) {
                 let witnesses = super::request_timing::witnesses(&c.turns, s);
-                let native = c.native_id.clone();
                 if !witnesses.is_empty()
-                    && let Ok(Some(totals)) = tokio::task::spawn_blocking(move ||
-                        super::request_timing::read(&root, &native, &witnesses)).await
+                    && let Some(totals) = super::request_timing::read_for_config(
+                        &c.config,
+                        &root,
+                        &c.native_id,
+                        &witnesses,
+                    )
+                    .await
                 {
                     totals.apply(&mut metrics);
                 }

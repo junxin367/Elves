@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::{local_store, transcript_metrics::Snapshot, turn_sync};
 use crate::request_metrics::RequestTotals;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Witness {
     pub step: u64,
     pub output: u64,
@@ -135,10 +135,51 @@ fn paired_generation<'a>(data: &[u8], keys: &'a BTreeMap<u64, Key>) -> Option<(&
 
 #[derive(Debug, PartialEq)]
 struct DbState {
+    dir: String,
     path: PathBuf,
     wal: bool,
     immutable: bool,
     stamp: Option<(u64, SystemTime)>,
+    db_stamp: Option<(u64, SystemTime)>,
+    wal_stamp: Option<(u64, SystemTime)>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct WslCacheKey {
+    distribution: String,
+    user: String,
+    dir: String,
+    id: String,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct WslCacheEntry {
+    db_stamp: (u64, SystemTime),
+    wal_stamp: Option<(u64, SystemTime)>,
+    witnesses: Vec<Witness>,
+    totals: RequestTotals,
+    hints: Vec<i64>,
+}
+
+#[cfg(windows)]
+static WSL_CACHE: OnceLock<Mutex<HashMap<WslCacheKey, WslCacheEntry>>> = OnceLock::new();
+#[cfg(windows)]
+const WSL_REQUEST_TIMING_SCRIPT: &str = include_str!("wsl_request_timing.py");
+
+#[cfg(windows)]
+fn is_unc_path(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(p)
+                if matches!(
+                    p.kind(),
+                    std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..)
+                )
+        )
+    })
 }
 
 fn db_path(root: &Path, id: &str) -> Option<DbState> {
@@ -160,20 +201,29 @@ fn db_path(root: &Path, id: &str) -> Option<DbState> {
         return None;
     }
     let mut sidecars = [false; 3];
-    for (present, suffix) in sidecars.iter_mut().zip(["-wal", "-shm", "-journal"]) {
+    let mut wal_stamp = None;
+    for (idx, (present, suffix)) in sidecars
+        .iter_mut()
+        .zip(["-wal", "-shm", "-journal"])
+        .enumerate()
+    {
         let side = format!("{name}{suffix}");
         match std::fs::symlink_metadata(path.with_file_name(&side)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Ok(_)
-                if local_store::safe_descendant_path_checked(
+            Ok(_) => {
+                let Some((_, m)) = local_store::safe_descendant_path_checked(
                     root,
                     &[dir, "conversations", &side],
                 )
                 .ok()
                 .flatten()
-                .is_some_and(|(_, m)| m.is_file()) =>
-            {
+                .filter(|(_, m)| m.is_file()) else {
+                    return None;
+                };
                 *present = true;
+                if idx == 0 {
+                    wal_stamp = m.modified().ok().map(|t| (m.len(), t));
+                }
             }
             _ => return None,
         }
@@ -197,16 +247,16 @@ fn db_path(root: &Path, id: &str) -> Option<DbState> {
         [2, 2] if !wal && !journal => true,
         _ => return None,
     };
-    let stamp = if wal {
-        None
-    } else {
-        Some((meta.len(), meta.modified().ok()?))
-    };
+    let db_stamp = meta.modified().ok().map(|t| (meta.len(), t));
+    let stamp = if wal { None } else { Some(db_stamp?) };
     Some(DbState {
+        dir: dir.to_owned(),
         path,
         wal,
         immutable,
         stamp,
+        db_stamp,
+        wal_stamp,
     })
 }
 
@@ -242,10 +292,228 @@ pub(super) fn witnesses(turns: &[Value], snapshot: &Snapshot) -> Vec<Witness> {
         .collect()
 }
 
+#[cfg(test)]
 pub(super) fn read(root: &Path, id: &str, witnesses: &[Witness]) -> Option<RequestTotals> {
     read_snapshot(root, id, witnesses, || {})
 }
 
+/// 读取指定实例与会话的模型请求计时：
+/// - 本机或静止 `immutable=1` 库直接用 `rusqlite` 只读打开；
+/// - 用户要求（2026-12-09）：Windows 下 WSL 活跃会话库（带 `-wal`/`-shm` 等非 `immutable` UNC 路径）
+///   不能经 9P 持有 SQLite 锁，改为在目标 WSL 发行版与用户内经无窗口 `python3` 只读查询，
+///   并以 Windows 侧 `.db` / `-wal` 文件水位与 `witnesses` 做内存缓存，空闲轮询零子进程开销。
+pub(super) async fn read_for_config(
+    config: &super::EnvConfig,
+    root: &Path,
+    id: &str,
+    witnesses: &[Witness],
+) -> Option<RequestTotals> {
+    #[cfg(not(windows))]
+    let _ = config;
+    if witnesses.is_empty() {
+        return None;
+    }
+    let root_owned = root.to_path_buf();
+    let id_owned = id.to_owned();
+    let witnesses_owned = witnesses.to_vec();
+    enum Dispatch {
+        Done(Option<RequestTotals>),
+        #[cfg(windows)]
+        WslActive(DbState),
+    }
+    let dispatch = tokio::task::spawn_blocking(move || {
+        let Some(state) = db_path(&root_owned, &id_owned) else {
+            return Dispatch::Done(None);
+        };
+        #[cfg(windows)]
+        if !state.immutable && is_unc_path(&state.path) {
+            return Dispatch::WslActive(state);
+        }
+        Dispatch::Done(read_snapshot_with_state(
+            &root_owned,
+            state,
+            &id_owned,
+            &witnesses_owned,
+            || {},
+        ))
+    })
+    .await
+    .ok()?;
+    match dispatch {
+        Dispatch::Done(totals) => totals,
+        #[cfg(windows)]
+        Dispatch::WslActive(state) => {
+            if config.is_local() {
+                return None;
+            }
+            read_wsl(config, state, id, witnesses).await
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn parse_wsl_timing_output(bytes: &[u8], witnesses: &[Witness]) -> Option<(RequestTotals, Vec<i64>)> {
+    let parsed: Value = serde_json::from_slice(bytes).ok()?;
+    let rows = parsed.get("paired")?.as_array()?;
+    let wanted: BTreeMap<u64, u64> = witnesses.iter().map(|w| (w.step, w.output)).collect();
+    let mut totals = RequestTotals::default();
+    let mut seen_steps = HashSet::new();
+    let mut hints = Vec::with_capacity(rows.len());
+    for row in rows {
+        let arr = row.as_array()?;
+        if arr.len() != 5 {
+            return None;
+        }
+        let step = arr[0].as_u64()?;
+        let output = arr[1].as_u64()?;
+        let micros = arr[2].as_u64()?;
+        let first_us = arr[3].as_u64()?;
+        let gen_idx = arr[4].as_i64()?;
+        if wanted.get(&step) != Some(&output) || !seen_steps.insert(step) {
+            return None;
+        }
+        totals.add_with_first_token(output, micros, Some(first_us), 1)?;
+        hints.push(gen_idx);
+    }
+    Some((totals, hints))
+}
+
+#[cfg(windows)]
+async fn read_wsl(
+    config: &super::EnvConfig,
+    state: DbState,
+    id: &str,
+    witnesses: &[Witness],
+) -> Option<RequestTotals> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    if !local_store::valid_native_id(id)
+        || !local_store::valid_app_data_dir(&state.dir)
+        || !crate::preferences::valid_distribution_name(&config.distribution)
+        || !local_store::valid_wsl_username(&config.user)
+    {
+        return None;
+    }
+    let key = WslCacheKey {
+        distribution: config.distribution.clone(),
+        user: config.user.clone(),
+        dir: state.dir.clone(),
+        id: id.to_owned(),
+    };
+    let cache = WSL_CACHE.get_or_init(Default::default);
+    let hints = {
+        let guard = cache.lock().ok()?;
+        if let Some(entry) = guard.get(&key) {
+            if let Some(db_stamp) = state.db_stamp
+                && (!state.wal || state.wal_stamp.is_some())
+                && entry.db_stamp == db_stamp
+                && entry.wal_stamp == state.wal_stamp
+                && entry.witnesses == witnesses
+            {
+                return Some(entry.totals);
+            }
+            entry.hints.clone()
+        } else {
+            Vec::new()
+        }
+    };
+
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "dir": state.dir,
+        "id": id,
+        "witnesses": witnesses
+            .iter()
+            .map(|w| [w.step, w.output, w.at])
+            .collect::<Vec<_>>(),
+        "hints": hints,
+    }))
+    .ok()?;
+
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
+    command
+        .args([
+            "--distribution",
+            &config.distribution,
+            "--user",
+            &config.user,
+            "--cd",
+            "~",
+            "--exec",
+            "python3",
+            "-c",
+            WSL_REQUEST_TIMING_SCRIPT,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+
+    let io_task = async move {
+        let write_fut = async {
+            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+        };
+        let read_fut = async {
+            let mut out = Vec::new();
+            let mut overflow = false;
+            let mut chunk = [0u8; 4096];
+            const MAX_BYTES: usize = 64 * 1024;
+            loop {
+                let n = stdout.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                let room = MAX_BYTES.saturating_sub(out.len());
+                if room > 0 {
+                    out.extend_from_slice(&chunk[..n.min(room)]);
+                }
+                if n > room {
+                    overflow = true;
+                }
+            }
+            Ok::<_, std::io::Error>((out, overflow))
+        };
+        let (_, read_res) = tokio::join!(write_fut, read_fut);
+        let (out, overflow) = read_res?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, out, overflow))
+    };
+
+    let (status, out_buf, overflow) =
+        match tokio::time::timeout(Duration::from_secs(4), io_task).await {
+            Ok(Ok(res)) => res,
+            _ => return None,
+        };
+    if overflow || !status.success() {
+        return None;
+    }
+    let (totals, next_hints) = parse_wsl_timing_output(&out_buf, witnesses)?;
+    if let Some(db_stamp) = state.db_stamp
+        && (!state.wal || state.wal_stamp.is_some())
+        && let Ok(mut guard) = cache.lock()
+    {
+        if guard.len() >= 64 && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(
+            key,
+            WslCacheEntry {
+                db_stamp,
+                wal_stamp: state.wal_stamp,
+                witnesses: witnesses.to_vec(),
+                totals,
+                hints: next_hints,
+            },
+        );
+    }
+    Some(totals)
+}
+
+#[cfg(test)]
 fn read_snapshot(
     root: &Path,
     id: &str,
@@ -256,16 +524,20 @@ fn read_snapshot(
         return None;
     }
     let state = db_path(root, id)?;
+    read_snapshot_with_state(root, state, id, witnesses, after_steps)
+}
+
+fn read_snapshot_with_state(
+    root: &Path,
+    state: DbState,
+    id: &str,
+    witnesses: &[Witness],
+    after_steps: impl FnOnce(),
+) -> Option<RequestTotals> {
     let path = &state.path;
     #[cfg(windows)]
-    if !state.immutable
-        && path.components().any(|c| {
-            matches!(c,
-        std::path::Component::Prefix(p) if matches!(p.kind(),
-        std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..)))
-        })
-    {
-        // 活跃 WSL 库不能从 Windows 经 9P 取 SQLite 锁；没有可安全读取的本地快照时不报速度。
+    if !state.immutable && is_unc_path(path) {
+        // 活跃 WSL 库不能从 Windows 经 9P 取 SQLite 锁；同步入口仅用于本机/测试，WSL 活跃库须走 read_for_config。
         return None;
     }
     let uri = local_store::sqlite_discovery_uri(path, state.immutable).ok()?;
@@ -589,6 +861,38 @@ mod tests {
         std::fs::write(wal, []).unwrap();
         assert!(read(dir.path(), "test", &w).is_none());
         assert!(!shm.exists(), "配套文件不全时不打开原生库");
+    }
+
+    #[test]
+    fn parse_wsl_timing_output_validates_witnesses_and_computes_speed() {
+        let w = [
+            Witness { step: 10, output: 70, at: 100_000 },
+            Witness { step: 20, output: 130, at: 200_000 },
+        ];
+        let payload = br#"{"paired":[[10,70,1750000,750000,1],[20,130,1250000,250000,2]]}"#;
+        let (totals, hints) = parse_wsl_timing_output(payload, &w).unwrap();
+        assert_eq!(hints, vec![1, 2]);
+        let mut metrics = json!({});
+        totals.apply(&mut metrics);
+        // (70 + 130) / (1.75 + 1.25) = 200 / 3 = 66.6667 tk/s，平均首字 = (750 + 250) / 2 = 500ms
+        assert_eq!(metrics["timedRequests"], 2);
+        assert_eq!(metrics["timedOutputTokens"], 200);
+        assert_eq!(metrics["requestDurationMs"], 3000.0);
+        assert_eq!(metrics["avgFirstTokenMs"], 500);
+        assert!((metrics["tokensPerSecond"].as_f64().unwrap() - 200.0 / 3.0).abs() < 1e-6);
+
+        // 拒绝 null、未请求的 step、篡改的 output、重复 step、零耗时或非法格式。
+        assert!(parse_wsl_timing_output(b"null", &w).is_none());
+        assert!(parse_wsl_timing_output(br#"{"paired":[[99,70,1000000,100000,1]]}"#, &w).is_none());
+        assert!(parse_wsl_timing_output(br#"{"paired":[[10,71,1000000,100000,1]]}"#, &w).is_none());
+        assert!(parse_wsl_timing_output(br#"{"paired":[[10,70,1000000,100000,1],[10,70,1000000,100000,2]]}"#, &w).is_none());
+        assert!(parse_wsl_timing_output(br#"{"paired":[[10,70,0,0,1]]}"#, &w).is_none());
+        // 首字耗时大于总耗时时不计入 avgFirstTokenMs，但保留速度。
+        let (bad_ft, _) = parse_wsl_timing_output(br#"{"paired":[[10,70,1000000,2000000,1]]}"#, &w).unwrap();
+        let mut m2 = json!({});
+        bad_ft.apply(&mut m2);
+        assert_eq!(m2["tokensPerSecond"], 70.0);
+        assert!(m2.get("avgFirstTokenMs").is_none());
     }
 
     #[test]

@@ -1060,7 +1060,7 @@ finally:
     Some((result, incomplete))
 }
 
-fn valid_wsl_username(user: &str) -> bool {
+pub(super) fn valid_wsl_username(user: &str) -> bool {
     !user.is_empty()
         && user.len() <= 64
         && !user.starts_with('-')
