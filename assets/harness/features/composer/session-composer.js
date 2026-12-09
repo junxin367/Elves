@@ -77,17 +77,20 @@ import { changeComposerPermissions, loadInstancePermissionCatalog } from "./perm
 import { configurePromptEditor } from "./prompt-edit-history.js";
 import {
   blurPromptForApproval, composerPrompt, focusPromptEditor, focusPromptEnd,
-  getPromptPmView, insertPmFileMentionAtCaret,
-  pastePmCodexSkills, pastePmInlineMentions, promptPlainText, promptSelection, resizeEditorInput,
-  resolvePromptSelectionRange, serializePromptSelectionForClipboard,
+  getPromptPmView, insertPmFileMentionAtCaret, insertPmInlineQuoteAtCaret,
+  pastePmCodexSkills, pastePmInlineMentions, promptPlainText, promptSelection, removePmInlineQuoteById,
+  resizeEditorInput, resolvePromptSelectionRange, serializePromptSelectionForClipboard,
   skillIdentity, syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import { composerDiagnosticState, queuedEditHasOriginalImages, sendSyncSatisfied, setComposerDiagnosticState } from "./send-state.js";
 import { globalSkillChoices, skillCatalogs, skillChoices } from "./skill-catalog.js";
 import { warmSessionOnInput } from "./warm.js";
-import { addQuoteToList, isGoalSlashPrompt, normalizeQuoteInput } from "../quotes/model.js";
-import { renderComposerQuotesBar } from "../quotes/render.js";
+import {
+  MAX_INLINE_QUOTES, MAX_TOTAL_QUOTE_CHARS, addQuoteToList, isGoalSlashPrompt,
+  isInlineQuoteCandidate, normalizeQuoteInput, totalQuoteChars
+} from "../quotes/model.js";
+import { openQuotePreviewPopover, renderComposerQuotesBar } from "../quotes/render.js";
 import { syncMobileQuoteDock } from "../quotes/toolbar.js";
 import { createSessionAuxController } from "./session-aux-controller.js";
 import { createSessionMenuController } from "./session-menu-controller.js";
@@ -118,6 +121,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   const state = {
     selectedSkills: [],
     selectedFileMentions: [],
+    selectedInlineQuotes: [],
     quotedReferences: [],
     selectedGoal: null,
     selectedScheduledAt: null,
@@ -763,6 +767,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     setSelectedSkills: value => { state.selectedSkills = Array.isArray(value) ? value : []; },
     getSelectedFileMentions: () => state.selectedFileMentions,
     setSelectedFileMentions: value => { state.selectedFileMentions = Array.isArray(value) ? value : []; },
+    getSelectedInlineQuotes: () => state.selectedInlineQuotes,
+    setSelectedInlineQuotes: value => { state.selectedInlineQuotes = Array.isArray(value) ? value : []; },
     getSelectedGoal: () => state.selectedGoal,
     setSelectedGoal: value => { state.selectedGoal = value || null; },
     getSelectedScheduledAt: () => state.selectedScheduledAt,
@@ -785,6 +791,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       onDocChanged: ({ extracted, isHistoryStep, inputType, composing, syncSource }) => {
         state.selectedSkills = extracted.skills;
         state.selectedFileMentions = Array.isArray(extracted.fileMentions) ? extracted.fileMentions : [];
+        state.selectedInlineQuotes = Array.isArray(extracted.inlineQuotes) ? extracted.inlineQuotes : [];
         if (!extracted.hasGoal && state.selectedGoal) state.selectedGoal = null;
         // 撤销恢复目标标签时分配新草稿标识，不复活旧请求标识而让迟到回执清空新输入。
         else if (extracted.hasGoal && !state.selectedGoal) state.selectedGoal = randomId();
@@ -1189,7 +1196,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       expandComposerForApprovalEditing(approvalArea);
     }
     if (prompt.disabled) return false;
-    const ok = focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
+    const ok = focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false, syncPmSelection: true });
     if (ok && typeof setFocusedConversationPane === "function") setFocusedConversationPane(pane);
     return ok;
   }
@@ -1202,8 +1209,59 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (!canAddQuote()) {
       return { ok: false, quotes: state.quotedReferences, duplicate: false, error: "当前会话暂不可添加引用" };
     }
+    const normalized = typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(raw) : null;
+    if (!normalized) {
+      return { ok: false, quotes: state.quotedReferences, duplicate: false, error: "所选内容为空或不支持引用" };
+    }
+    const usedTopChars = totalQuoteChars(state.quotedReferences || []);
+    const usedInlineChars = totalQuoteChars(state.selectedInlineQuotes || []);
+    const incomingChars = [...String(normalized.text || "")].length;
+    // 用户要求（2026-12-09）：短内容引用（无路径、单行、<=60 字符）直接内联到编辑信息正文中，
+    // 长内容、多行及带工作区路径的文件/Diff/文档引用保留在顶部 .composer-context-bar。
+    if (isInlineQuoteCandidate(normalized)) {
+      if (usedTopChars + usedInlineChars + incomingChars > MAX_TOTAL_QUOTE_CHARS) {
+        return { ok: false, quotes: state.quotedReferences, duplicate: false, error: `引用内容总长度不能超过 ${MAX_TOTAL_QUOTE_CHARS} 字符` };
+      }
+      if (expandApproval && hasActiveApprovalRequests(approvalArea)) {
+        expandComposerForApprovalEditing(approvalArea);
+      }
+      composerScroll?.expand?.();
+      const inserted = typeof insertPmInlineQuoteAtCaret === "function"
+        ? insertPmInlineQuoteAtCaret(prompt, normalized)
+        : null;
+      if (inserted?.limitReached) {
+        return { ok: false, quotes: state.quotedReferences, duplicate: false, error: `单条消息最多插入 ${MAX_INLINE_QUOTES} 处行内短引用` };
+      }
+      if (!inserted) {
+        if ((state.selectedInlineQuotes || []).length >= MAX_INLINE_QUOTES) {
+          return { ok: false, quotes: state.quotedReferences, duplicate: false, error: `单条消息最多插入 ${MAX_INLINE_QUOTES} 处行内短引用` };
+        }
+        const sel = promptSelection(prompt);
+        const nextInline = [
+          ...(state.selectedInlineQuotes || []),
+          { ...normalized, placement: "inline", _offset: sel.start }
+        ];
+        state.selectedInlineQuotes = nextInline;
+        writePromptContent(prompt, promptPlainText(prompt), state.selectedSkills, !!state.selectedGoal, state.selectedScheduledAt, {
+          fileMentions: state.selectedFileMentions,
+          inlineQuotes: nextInline
+        });
+      }
+      if (remember) sendController.rememberDraft();
+      updateSessionComposer({ followEnd: true });
+      if (focus) focusAfterQuote({ expandApproval });
+      return {
+        ok: true,
+        placement: "inline",
+        quote: inserted?.quote || { ...normalized, placement: "inline" },
+        quotes: state.quotedReferences,
+        duplicate: false,
+        error: ""
+      };
+    }
+
     const result = typeof addQuoteToList === "function"
-      ? addQuoteToList(state.quotedReferences, raw)
+      ? addQuoteToList(state.quotedReferences, normalized, { extraUsedChars: usedInlineChars })
       : { ok: false, quotes: state.quotedReferences, duplicate: false, error: "引用模块未就绪" };
     if (!result.ok) return result;
     state.quotedReferences = result.quotes;
@@ -1211,7 +1269,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     updateSessionComposer();
     if (focus) focusAfterQuote({ expandApproval });
     else if (expandApproval && hasActiveApprovalRequests(approvalArea)) expandComposerForApprovalEditing(approvalArea);
-    return result;
+    return { ...result, placement: "top" };
   }
 
   function removeQuote(quoteOrId, { remember = true, force = false } = {}) {
@@ -1250,6 +1308,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
   function setSelectedFileMentions(value) {
     state.selectedFileMentions = Array.isArray(value) ? value.map(item => ({ ...item })) : [];
+  }
+
+  function setSelectedInlineQuotes(value) {
+    state.selectedInlineQuotes = Array.isArray(value) ? value.map(item => ({ ...item })) : [];
   }
 
   function canInsertFileMention() {
@@ -1450,7 +1512,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const typedGoal = resolveTypedGoalPrefix(text, {
       backend,
       backendGoalReady: goalAllowed,
-      selectedSkills: [...state.selectedSkills, ...(state.selectedFileMentions || [])],
+      selectedSkills: [...state.selectedSkills, ...(state.selectedFileMentions || []), ...(state.selectedInlineQuotes || [])],
       unsupportedGoalControl: value => antigravityUnsupportedGoalControl(value, { backend })
     });
     // 队列编辑态下不得进入 goalMode；typedGoal 已以 backendGoalReady: goalAllowed 守卫，
@@ -1463,6 +1525,12 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
           _offset: Math.max(0, (item._offset ?? 0) - typedGoal.end)
         }))
       : state.selectedFileMentions;
+    const effectiveInlineQuotes = sliceTypedGoal
+      ? (state.selectedInlineQuotes || []).map(item => ({
+          ...item,
+          _offset: Math.max(0, (item._offset ?? 0) - typedGoal.end)
+        }))
+      : state.selectedInlineQuotes;
     const effectiveSkillsForPrompt = sliceTypedGoal
       ? state.selectedSkills.map(skill => ({
           ...skill,
@@ -1473,10 +1541,12 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       sliceTypedGoal ? text.slice(typedGoal.end) : text,
       effectiveSkillsForPrompt,
       goalMode,
-      effectiveFileMentions
+      effectiveFileMentions,
+      effectiveInlineQuotes
     );
     const hasAttachments = attachments.hasAttachments();
-    const hasQuotes = Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0;
+    const hasQuotes = (Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0)
+      || (Array.isArray(state.selectedInlineQuotes) && state.selectedInlineQuotes.length > 0);
     // 用户要求（2026-12-08）：去除“斜杠命令暂不支持附带引用”提示与拦截，统一目标模式与引用互斥单源口径：
     // 仅真实 goalMode（含选中目标按钮与允许目标模式下手打 `/goal` / Codex·Claude `/gooal` 前缀）或非 goalMode 下最终序列化文本
     // effectivePrompt 精确命中 `/goal`（isGoalSlashPrompt）时拦截，与后端 quote_refs::is_goal_slash_prompt 及队列/消息编辑 100% 一致。
@@ -1582,7 +1652,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     // 主按钮切换为「发送/排队」，清空引用与正文/附件后恢复「停止」。
     const quotesPresent = typeof hasQuotes === "boolean"
       ? hasQuotes
-      : Boolean(Array.isArray(state?.quotedReferences) && state.quotedReferences.length);
+      : Boolean((Array.isArray(state?.quotedReferences) && state.quotedReferences.length)
+        || (Array.isArray(state?.selectedInlineQuotes) && state.selectedInlineQuotes.length));
     const activeQuoteConflict = typeof quoteConflictReason === "string" ? quoteConflictReason : "";
     const hasSendableInput = Boolean(effectivePrompt || hasAttachments || quotesPresent);
     const action = (sendingActiveNow || receiptSending) ? "sending"
@@ -1863,7 +1934,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       chipClickDown = null;
       return;
     }
-    const chip = event.target?.closest?.(".inline-skill[data-skill-openable=true], .inline-file:not([data-file-mention-unresolved=true])");
+    const chip = event.target?.closest?.(".inline-skill[data-skill-openable=true], .inline-file:not([data-file-mention-unresolved=true]), .inline-quote");
     chipClickDown = chip ? { chip, x: event.clientX, y: event.clientY } : null;
   }, { signal: lifecycleAbort.signal });
 
@@ -1929,6 +2000,43 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         }
       }
     }
+    const quoteChip = event.target?.closest?.(".inline-quote");
+    if (quoteChip && prompt.getAttribute("aria-disabled") !== "true") {
+      const moved = down && down.chip === quoteChip
+        && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6;
+      const sel = window.getSelection?.();
+      if (!moved && (!sel || sel.isCollapsed)) {
+        const quoteId = quoteChip.dataset?.quoteId || "";
+        const matched = (state.selectedInlineQuotes || []).find(item => item.id === quoteId) || normalizeQuoteInput({
+          id: quoteId || undefined,
+          kind: quoteChip.dataset?.kind === "code" ? "code" : "message",
+          role: quoteChip.dataset?.role || undefined,
+          sourceMessageId: quoteChip.dataset?.inlineQuoteSourceMessageId || undefined,
+          sourceThreadId: quoteChip.dataset?.inlineQuoteSourceThreadId || undefined,
+          language: quoteChip.dataset?.inlineQuoteLanguage || undefined,
+          placement: "inline",
+          text: quoteChip.dataset?.inlineQuoteText || ""
+        });
+        if (matched && typeof openQuotePreviewPopover === "function") {
+          event.stopPropagation();
+          menuController.closeSkillMenu();
+          menuController.closeFileMentionMenu();
+          openQuotePreviewPopover(matched, quoteChip, {
+            ownerPaneId: pane?.id || "main",
+            container: prompt,
+            pane,
+            onRemove: lastQuotesDisabled ? null : target => {
+              if (removePmInlineQuoteById(prompt, target?.id || quoteId)) {
+                sendController.rememberDraft();
+                updateSessionComposer();
+                if (typeof syncMobileQuoteDock === "function") syncMobileQuoteDock(pane);
+              }
+            }
+          });
+          return;
+        }
+      }
+    }
     menuController.updateSkillMenu();
     menuController.updateFileMentionMenu();
   }, { signal: lifecycleAbort.signal });
@@ -1970,7 +2078,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   }
 
   function applyPastedInlineMentions(parsedInline, rangeOverride = null) {
-    if (!parsedInline?.skills?.length && !parsedInline?.fileMentions?.length) return false;
+    if (!parsedInline?.skills?.length && !parsedInline?.fileMentions?.length && !parsedInline?.inlineQuotes?.length) return false;
     const backend = activePaneBackend();
     const res = pastePmInlineMentions(prompt, parsedInline, knownSkillsByIdentity(backend), {
       rangeOverride,
@@ -1984,6 +2092,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     }
     if (res.skillOverflowed) notice("最多选择 16 项 Skill", true);
     if (res.fileOverflowed) notice(`单条消息最多提及 ${MAX_FILE_MENTIONS} 个工作区文件或目录`, true);
+    if (res.quoteOverflowed) notice(`单条消息最多插入 ${MAX_INLINE_QUOTES} 处行内短引用`, true);
     return true;
   }
 
@@ -2028,6 +2137,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const beforeValue = promptPlainText(prompt);
     const beforeSkillSig = JSON.stringify(state.selectedSkills.map(s => [skillIdentity(s), s._offset ?? 0]));
     const beforeFileSig = JSON.stringify((state.selectedFileMentions || []).map(m => [m.path, m.isDir === true, m._offset ?? 0]));
+    const beforeQuoteSig = JSON.stringify((state.selectedInlineQuotes || []).map(q => [q.id || "", q.text || "", q._offset ?? 0]));
     const cutEpoch = pane.bindingEpoch;
     const cutOwner = getOwnerScope();
     const cutQueued = activeEditingQueued();
@@ -2045,7 +2155,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     syncSelectedSkillsFromPrompt(prompt);
     const afterSkillSig = JSON.stringify(state.selectedSkills.map(s => [skillIdentity(s), s._offset ?? 0]));
     const afterFileSig = JSON.stringify((state.selectedFileMentions || []).map(m => [m.path, m.isDir === true, m._offset ?? 0]));
-    if (promptPlainText(prompt) !== beforeValue || afterSkillSig !== beforeSkillSig || afterFileSig !== beforeFileSig) {
+    const afterQuoteSig = JSON.stringify((state.selectedInlineQuotes || []).map(q => [q.id || "", q.text || "", q._offset ?? 0]));
+    if (promptPlainText(prompt) !== beforeValue || afterSkillSig !== beforeSkillSig || afterFileSig !== beforeFileSig || afterQuoteSig !== beforeQuoteSig) {
       return { handled: true };
     }
     focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
@@ -2152,13 +2263,15 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         promptPlainText(prompt),
         state.selectedSkills,
         Boolean(state.selectedGoal),
-        state.selectedFileMentions || []
+        state.selectedFileMentions || [],
+        state.selectedInlineQuotes || []
       );
       const editingQueuedNow = Boolean(activeEditingQueued());
       const hasInput = Boolean(
         effectivePromptText
         || attachments.hasAttachments()
         || (Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0)
+        || (Array.isArray(state.selectedInlineQuotes) && state.selectedInlineQuotes.length > 0)
         || editingQueuedNow
       );
       if (hasInput && sendBtn.dataset.action !== "stop") {
@@ -2310,6 +2423,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     canInsertFileMention,
     insertFileMention,
     setSelectedFileMentions,
+    setSelectedInlineQuotes,
     focusAfterQuote,
     renderQueueArea: () => auxController.renderQueueArea(),
     renderGoalStatus: () => auxController.renderGoalStatus(),

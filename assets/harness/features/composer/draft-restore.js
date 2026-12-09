@@ -15,15 +15,15 @@ import {
 } from "../approval-state.js";
 import {
   attachmentDrafts, deleteDraft, draftKey, draftKeyBackend, draftWrites, drafts, failedInputRecoveries,
-  fileMentionDrafts, goalDrafts,
+  fileMentionDrafts, goalDrafts, inlineQuoteDrafts,
   inputDraftEmpty, matchingDraft, newDraftKey, ordinaryInputRecord, persistInputDraft,
   persistSmallInputRecoveries, quoteDrafts, recoveryGeneration, recoveryScope, scheduledAtDrafts, scheduledMessageDrafts, setRecoveryGeneration,
   setRecoveryScope, skillDrafts, smallInputStorageRecord, snapshotDraft, storeDraft, storedDraft,
-  submittedDrafts, validFileMentionSelection
+  submittedDrafts, validFileMentionSelection, validInlineQuoteSelection
 } from "./drafts.js";
 import { MAX_FILE_MENTIONS, normalizeFileMentionEntry } from "./file-mentions.js";
 import { shouldResetComposerModelChoice } from "./composer-rules.js";
-import { normalizeQuoteInput } from "../quotes/model.js";
+import { MAX_INLINE_QUOTES, normalizeInlineQuoteEntry, normalizeQuoteInput, splitQuotesByPlacement } from "../quotes/model.js";
 import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { resetComposerMetrics } from "./metrics.js";
@@ -87,7 +87,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   instancePermissionCatalogs.clear(); instancePermissionReads.clear();
   setSessionInstances([]); setSessionInstanceRequest(null);
   resetRelatedSessions({ persisted: true });
-  drafts.clear(); skillDrafts.clear(); fileMentionDrafts.clear(); attachmentDrafts.clear();
+  drafts.clear(); skillDrafts.clear(); fileMentionDrafts.clear(); inlineQuoteDrafts.clear(); attachmentDrafts.clear();
   if (typeof quoteDrafts !== "undefined") quoteDrafts.clear();
   goalDrafts.clear(); scheduledAtDrafts.clear();
   scheduledMessageDrafts.clear();
@@ -104,6 +104,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   if (typeof getSubscribedConversationPanes === "function") {
     for (const pane of getSubscribedConversationPanes(null, { includeMain: true })) {
       pane.composer?.setSelectedFileMentions?.([]);
+      pane.composer?.setSelectedInlineQuotes?.([]);
       pane.composer?.clearQuotes?.({ remember: false });
     }
   }
@@ -186,7 +187,8 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
     const id = savedId.startsWith("$new:claude:") && value.claudeInstanceId
       ? newDraftKey(savedId.slice("$new:claude:".length), "claude", value.claudeInstanceId) : savedId;
     if (typeof draft?.text !== "string" || !validSkillSelection(draft.skills)
-        || !validFileMentionSelection(draft.fileMentions) || !Array.isArray(draft.attachments)
+        || !validFileMentionSelection(draft.fileMentions) || !validInlineQuoteSelection(draft.inlineQuotes)
+        || !Array.isArray(draft.attachments)
         || id !== savedId && savedDrafts.some(entry => entry.id === id)) continue;
     if (drafts.has(id)) continue;
     if (id !== savedId) {
@@ -207,6 +209,17 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
         .filter(Boolean)
         .slice(0, MAX_FILE_MENTIONS);
       if (validFiles.length) fileMentionDrafts.set(id, validFiles);
+    }
+    if (Array.isArray(draft.inlineQuotes) && draft.inlineQuotes.length) {
+      const validInlineQuotes = draft.inlineQuotes
+        .map(entry => {
+          const normalized = normalizeInlineQuoteEntry(entry, draft.text.length);
+          if (normalized && Number.isFinite(entry?._order)) normalized._order = entry._order;
+          return normalized;
+        })
+        .filter(Boolean)
+        .slice(0, MAX_INLINE_QUOTES);
+      if (validInlineQuotes.length) inlineQuoteDrafts.set(id, validInlineQuotes);
     }
     attachmentDrafts.set(id, draft.attachments);
     if (typeof quoteDrafts !== "undefined" && Array.isArray(draft.quotes) && draft.quotes.length) {
@@ -252,13 +265,27 @@ export async function recoverFailedInput(record) {
       .filter(Boolean)
       .slice(0, MAX_FILE_MENTIONS)
     : [];
+  const fallbackInlineQuotes = Array.isArray(record.payload?.composerDraft?.inlineQuotes)
+    ? record.payload.composerDraft.inlineQuotes
+      .map(entry => {
+        const normalized = normalizeInlineQuoteEntry(entry, fallbackText.length);
+        if (normalized && Number.isFinite(entry?._order)) normalized._order = entry._order;
+        return normalized;
+      })
+      .filter(Boolean)
+      .slice(0, MAX_INLINE_QUOTES)
+    : [];
+  const fallbackTopQuotes = Array.isArray(record.payload?.composerDraft?.quotes)
+    ? record.payload.composerDraft.quotes.map(entry => ({ ...entry }))
+    : splitQuotesByPlacement(Array.isArray(record.payload?.quotes) ? record.payload.quotes : []).topQuotes.map(entry => ({ ...entry }));
   const draft = record.draft || {
     text: fallbackText,
     skills: (record.payload.skills || []).map(skill => ({ ...skill })),
     fileMentions: fallbackFileMentions,
+    inlineQuotes: fallbackInlineQuotes,
     attachments: [...(record.payload.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
       ...(record.payload.files || [])],
-    quotes: Array.isArray(record.payload.quotes) ? record.payload.quotes.map(entry => ({ ...entry })) : [],
+    quotes: fallbackTopQuotes,
     goalMode: null };
   const recovery = { ...record, draft, recoveryScope: scope };
   try { await recoveryStore.put(scope, [{ kind: "failed", id: record.id, value: recovery }]); }
@@ -325,6 +352,7 @@ export function restoreDraft(key) {
   setSelectedSkills((skillDrafts.get(key) || []).map(skill => ({ ...skill })));
   if (typeof getMainPaneComposer === "function") {
     getMainPaneComposer()?.setSelectedFileMentions?.((fileMentionDrafts.get(key) || []).map(item => ({ ...item })));
+    getMainPaneComposer()?.setSelectedInlineQuotes?.((inlineQuoteDrafts.get(key) || []).map(item => ({ ...item })));
   }
   setSelectedGoal(goalDrafts.get(key) || null);
   setSelectedScheduledAt(scheduledAtDrafts.get(key) || null);
@@ -357,10 +385,12 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false, pane = 
     if (!composer || !promptEl) return;
     const nextSkills = (display?.skills || []).map(skill => ({ ...skill }));
     const nextFileMentions = (display?.fileMentions || []).map(item => ({ ...item }));
+    const nextInlineQuotes = (display?.inlineQuotes || []).map(item => ({ ...item }));
     const nextGoal = active.state === "editing" || active.previousEdit ? null : active.backup.goalMode || null;
     const nextScheduledAt = active.state === "editing" || active.previousEdit ? null : active.backup.scheduledAtMs || null;
     composer.state.selectedSkills = nextSkills;
     composer.state.selectedFileMentions = nextFileMentions;
+    composer.state.selectedInlineQuotes = nextInlineQuotes;
     composer.state.selectedGoal = nextGoal;
     composer.state.selectedScheduledAt = nextScheduledAt;
     if (!preserveModelVersion || active.modelChoiceVersion == null) {
@@ -368,6 +398,7 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false, pane = 
     }
     writePromptContent(promptEl, display?.text || "", nextSkills, !!nextGoal, nextScheduledAt, {
       fileMentions: nextFileMentions,
+      inlineQuotes: nextInlineQuotes,
       resetHistory: true
     });
     composer.attachments?.setAttachments?.(display?.attachments || [], {
@@ -384,6 +415,7 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false, pane = 
   setSelectedSkills((display?.skills || []).map(skill => ({ ...skill })));
   if (typeof getMainPaneComposer === "function") {
     getMainPaneComposer()?.setSelectedFileMentions?.((display?.fileMentions || []).map(item => ({ ...item })));
+    getMainPaneComposer()?.setSelectedInlineQuotes?.((display?.inlineQuotes || []).map(item => ({ ...item })));
   }
   setSelectedGoal(active.state === "editing" || active.previousEdit ? null : active.backup.goalMode || null);
   setSelectedScheduledAt(active.state === "editing" || active.previousEdit ? null : active.backup.scheduledAtMs || null);
@@ -448,6 +480,7 @@ export function clearSubmittedDraft(payload, current = true) {
       getMainPaneAttachments()?.clear?.();
       if (typeof getMainPaneComposer === "function") {
         getMainPaneComposer()?.setSelectedFileMentions?.([]);
+        getMainPaneComposer()?.setSelectedInlineQuotes?.([]);
         getMainPaneComposer()?.clearQuotes?.({ remember: false });
       }
       renderSelectedSkills();

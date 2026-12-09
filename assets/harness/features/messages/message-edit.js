@@ -34,7 +34,8 @@ import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread } f
 import { receiptForPayload } from "../conversation/receipt-registry.js";
 import { enrichTurnTranscriptEvents } from "../conversation/transcript-events.js";
 import {
-  extractEditableQuotesFromItem, isGoalSlashPrompt, isMentionOwnedByWorkspaceQuotes, serializeQuotesPayload
+  extractEditableQuotesFromItem, isGoalSlashPrompt, isMentionOwnedByWorkspaceQuotes,
+  reconcileInlineQuotesForPlainEdit, serializeQuotesPayload, splitQuotesByPlacement
 } from "../quotes/model.js";
 import { closeQuotePreviewPopover, renderComposerQuotesBar } from "../quotes/render.js";
 import { messageCopyText, messageEditText, textContent } from "./user-content.js";
@@ -574,10 +575,14 @@ export function beginMessageEdit(threadId, item) {
   // 用户拍板 OPT-011（第 3 项）：行内编辑仅取纯提问文本，既有引用由编辑器顶部精简胶囊条承载，
   // 支持查看与点 × 移除，不支持编辑态新划词。
   const text = typeof messageEditText === "function" ? messageEditText(item) : messageCopyText(item);
-  const quotes = Array.isArray(item.quotedReferences) && item.quotedReferences.length
+  const allQuotes = Array.isArray(item.quotedReferences) && item.quotedReferences.length
       && typeof extractEditableQuotesFromItem === "function" && typeof textContent === "function"
     ? extractEditableQuotesFromItem(item, textContent(item))
     : [];
+  // 历史行内编辑器顶部胶囊栏仅承载顶部块级引用；行内短引用已内联在正文中自由可编，提交时按无歧义对齐保留。
+  const { topQuotes: quotes, inlineQuotes } = typeof splitQuotesByPlacement === "function"
+    ? splitQuotesByPlacement(allQuotes)
+    : { topQuotes: allQuotes, inlineQuotes: [] };
   const needsClientId = thread.capabilities?.messageEditHistory === true
     || session?.capabilities?.queueSendRecovery === true
     || antigravityThreadId(threadId) || claudeThreadId(threadId);
@@ -605,6 +610,7 @@ export function beginMessageEdit(threadId, item) {
   editingMessage = {
     threadId, turnId: metadata.turnId, messageId: metadata.messageId,
     text, originalText: text, quotes, originalQuotes: quotes.map(entry => ({ ...entry })),
+    inlineQuotes,
     error: "", submitting: false, progressStage: "", reverted: false,
     ...(Object.keys(preservedAttachments).length ? { preservedAttachments } : {}),
     ...(thread.editHistoryHead ? { historyHead: thread.editHistoryHead } : {}),
@@ -664,8 +670,12 @@ export function updateMessageEditor({ followEnd = false } = {}) {
   const unsupportedModelSettings = !!(chosenModel && chosenModel !== thread?.model
     || chosenEffort && chosenEffort !== thread?.reasoningEffort)
     && thread?.capabilities?.messageEditModelSettings !== true && session?.capabilities?.messageEditModelSettings !== true;
-  const hasQuotes = Array.isArray(edit.quotes) && edit.quotes.length > 0;
-  if (hasQuotes && typeof renderComposerQuotesBar === "function") {
+  const hasTopQuotes = Array.isArray(edit.quotes) && edit.quotes.length > 0;
+  const activeInlineQuotes = typeof reconcileInlineQuotesForPlainEdit === "function"
+    ? reconcileInlineQuotesForPlainEdit(edit.text, edit.originalText || "", edit.inlineQuotes || [])
+    : [];
+  const hasQuotes = hasTopQuotes || activeInlineQuotes.length > 0;
+  if (hasTopQuotes && typeof renderComposerQuotesBar === "function") {
     // 仅当存在引用时才在 <form class="message-editor"> 顶部挂载胶囊条，无引用时保持原有 DOM 结构 [input, actions]。
     if (!edit.quotesBar) edit.quotesBar = element("div", "composer-context-bar message-editor-quotes");
     if (edit.quotesBar.parentNode !== edit.form && typeof edit.form.insertBefore === "function") {
@@ -852,7 +862,11 @@ async function submitMessageEdit() {
     updateMessageEditor(); return;
   }
   const prompt = edit.text.trim(), version = mainState.selectionVersion;
-  const quotesPayload = typeof serializeQuotesPayload === "function" ? serializeQuotesPayload(edit.quotes || []) : [];
+  const reconciledInlineQuotes = typeof reconcileInlineQuotesForPlainEdit === "function"
+    ? reconcileInlineQuotesForPlainEdit(edit.text, edit.originalText || "", edit.inlineQuotes || [])
+    : [];
+  const combinedQuotes = [...(edit.quotes || []), ...reconciledInlineQuotes];
+  const quotesPayload = typeof serializeQuotesPayload === "function" ? serializeQuotesPayload(combinedQuotes) : [];
   if (!prompt && !quotesPayload.length) { notice("请输入修改后的消息"); return; }
   const isGoalPrompt = value => (typeof isGoalSlashPrompt === "function"
     ? isGoalSlashPrompt(value)
@@ -914,7 +928,7 @@ async function submitMessageEdit() {
     const handoff = typeof applyAcceptedMessageEdit === "function"
       ? applyAcceptedMessageEdit({
           threadId: edit.threadId, turnId: edit.turnId, messageId: edit.messageId,
-          prompt, quotes: edit.quotes, clientUserMessageId: edit.clientUserMessageId,
+          prompt, quotes: combinedQuotes, clientUserMessageId: edit.clientUserMessageId,
           originalAttachments: edit.preservedAttachments, result: editResult
         })
       : null;
@@ -948,19 +962,45 @@ async function submitMessageEdit() {
     if (revertedOutOfView) {
       const preserved = edit.text;
       const preservedQuotes = Array.isArray(edit.quotes) ? edit.quotes.map(entry => ({ ...entry })) : [];
+      const preservedInline = typeof reconcileInlineQuotesForPlainEdit === "function"
+        ? reconcileInlineQuotesForPlainEdit(preserved, edit.originalText || "", edit.inlineQuotes || [])
+        : [];
       cancelMessageEdit({ focus: false });
       const promptEl = getMainPaneRef("prompt");
       const mainComposer = typeof getMainPaneComposer === "function" ? getMainPaneComposer() : null;
       const currentPromptText = promptEl
         ? (typeof promptPlainText === "function" ? promptPlainText(promptEl) : String(promptEl.value ?? promptEl.textContent ?? ""))
         : "";
-      const hasInlineToken = Boolean(promptEl?.querySelector?.(".inline-skill, .inline-file, .inline-goal, .inline-scheduled"));
-      const hasMainQuotes = Array.isArray(mainComposer?.state?.quotedReferences) && mainComposer.state.quotedReferences.length > 0;
+      const hasInlineToken = Boolean(promptEl?.querySelector?.(".inline-skill, .inline-file, .inline-quote, .inline-goal, .inline-scheduled"));
+      const hasMainQuotes = (Array.isArray(mainComposer?.state?.quotedReferences) && mainComposer.state.quotedReferences.length > 0)
+        || (Array.isArray(mainComposer?.state?.selectedInlineQuotes) && mainComposer.state.selectedInlineQuotes.length > 0);
       if (version === mainState.selectionVersion && mainState.selectedId === edit.threadId
-          && (preserved.trim() || preservedQuotes.length) && promptEl && !currentPromptText.trim() && !hasInlineToken && !hasMainQuotes
+          && (preserved.trim() || preservedQuotes.length || preservedInline.length)
+          && promptEl && !currentPromptText.trim() && !hasInlineToken && !hasMainQuotes
           && typeof writePromptContent === "function") {
         try {
-          if (preserved.trim()) writePromptContent(promptEl, preserved, [], false, null);
+          if (preservedInline.length) {
+            // 将历史编辑中仍保留的行内短引用按精确 Unicode 码点 promptRange 剥离还原为主输入框原子芯片与 _offset。
+            const trimmed = String(preserved || "").replaceAll("\r\n", "\n").replaceAll("\r", "\n").trim();
+            const chars = [...trimmed];
+            const sortedInline = [...preservedInline].sort((a, b) => (a.promptRange?.[0] ?? 0) - (b.promptRange?.[0] ?? 0));
+            let plainBuf = "";
+            let cursor = 0;
+            const restoredInline = [];
+            for (const q of sortedInline) {
+              const [start, end] = Array.isArray(q.promptRange) ? q.promptRange : [-1, -1];
+              if (!Number.isInteger(start) || !Number.isInteger(end) || start < cursor || end <= start || end > chars.length) continue;
+              if (start > cursor) plainBuf += chars.slice(cursor, start).join("");
+              const { promptRange: _dropRange, ...rest } = q;
+              restoredInline.push({ ...rest, placement: "inline", _offset: plainBuf.length, _order: restoredInline.length });
+              cursor = end;
+            }
+            if (cursor < chars.length) plainBuf += chars.slice(cursor).join("");
+            writePromptContent(promptEl, plainBuf, [], false, null, { inlineQuotes: restoredInline });
+            mainComposer?.setSelectedInlineQuotes?.(restoredInline);
+          } else if (preserved.trim()) {
+            writePromptContent(promptEl, preserved, [], false, null);
+          }
           if (preservedQuotes.length) mainComposer?.setQuotes?.(preservedQuotes, { remember: false });
           rememberDraft();
         } catch {}

@@ -6,6 +6,10 @@
 // 4. 仅工作区内相对路径允许带路径引用与原位整文件引用；项目外路径一概拒绝或降级纯文本。
 
 export const MAX_QUOTES = 5;
+// 用户要求（2026-12-09）：短内容引用直接内联在编辑信息中，长内容放顶部；单条消息最多 10 处行内短引用，单条上限 60 字符。
+// 同步核对：crates/elves-harness/src/quote_refs.rs（MAX_INLINE_QUOTES / MAX_INLINE_QUOTE_CHARS）。
+export const MAX_INLINE_QUOTES = 10;
+export const MAX_INLINE_QUOTE_CHARS = 60;
 export const MAX_SINGLE_QUOTE_CHARS = 4000;
 export const MAX_TOTAL_QUOTE_CHARS = 12000;
 export const MAX_QUOTE_PREVIEW_CHARS = 120;
@@ -206,6 +210,16 @@ export function normalizeQuoteInput(raw, { generateId = () => `q-${Date.now().to
     ? raw.sourceMessageId.trim() : undefined;
   const sourceThreadId = typeof raw.sourceThreadId === "string" && raw.sourceThreadId.trim() && raw.sourceThreadId.length <= 160
     ? raw.sourceThreadId.trim() : undefined;
+  const placement = raw.placement === "inline" ? "inline" : undefined;
+  const promptRange = placement === "inline"
+    && Array.isArray(raw.promptRange)
+    && raw.promptRange.length === 2
+    && Number.isInteger(raw.promptRange[0])
+    && Number.isInteger(raw.promptRange[1])
+    && raw.promptRange[0] >= 0
+    && raw.promptRange[1] > raw.promptRange[0]
+    ? [raw.promptRange[0], raw.promptRange[1]]
+    : undefined;
 
   const normalized = {
     id,
@@ -221,6 +235,8 @@ export function normalizeQuoteInput(raw, { generateId = () => `q-${Date.now().to
     ...(repository ? { repository } : {}),
     ...(location ? { location } : {}),
     ...(fileKind ? { fileKind } : {}),
+    ...(placement ? { placement } : {}),
+    ...(promptRange ? { promptRange } : {}),
     text
   };
   const label = typeof raw.label === "string" && raw.label.trim()
@@ -229,6 +245,201 @@ export function normalizeQuoteInput(raw, { generateId = () => `q-${Date.now().to
   if (label) normalized.label = label;
   normalized.preview = quotePreviewText({ ...normalized, preview: raw.preview });
   return normalized;
+}
+
+/**
+ * 判断单条引用是否归入编辑信息行内（单一真源，与 Rust `quote_refs::is_inline_quote_candidate` 保持 100% 同构）：
+ * 仅无工作区路径的会话正文/消息代码块单行短摘录（1..=60 Unicode 字符，无换行）进编辑框正文行内；
+ * 多行、超长、或带工作区路径的源码/Diff/文档/整文件固定走顶部引用栏，确保 AI 上下文结构与定位精度最优。
+ */
+export function isInlineQuoteCandidate(raw) {
+  if (!raw || typeof raw !== "object") return false;
+  let kind = VALID_KINDS.has(raw.kind) ? raw.kind : "message";
+  const path = raw.path ? normalizeWorkspaceRelativePath(raw.path) : "";
+  if (["file", "diff", "doc"].includes(kind) && !path) {
+    kind = kind === "doc" ? "message" : "code";
+  }
+  if (kind !== "message" && kind !== "code") return false;
+  if (path) return false;
+  const text = cleanQuoteBody(raw.text || "");
+  if (!text || text.includes("\n") || text.includes("\r")) return false;
+  const chars = [...text].length;
+  return chars >= 1 && chars <= MAX_INLINE_QUOTE_CHARS;
+}
+
+function formatInlineCodeSpan(text) {
+  let longest = 0;
+  let current = 0;
+  for (const ch of String(text || "")) {
+    if (ch === "`") {
+      current += 1;
+      if (current > longest) longest = current;
+    } else {
+      current = 0;
+    }
+  }
+  const ticks = "`".repeat(longest + 1);
+  if (text.startsWith("`") || text.endsWith("`") || text.startsWith(" ") || text.endsWith(" ")) {
+    return `${ticks} ${text} ${ticks}`;
+  }
+  return `${ticks}${text}${ticks}`;
+}
+
+/**
+ * 生成行内短引用发给 AI 的零私有标签纯净 Markdown 边界串（与 Rust `quote_refs::format_inline_quote_token` 保持 100% 同构）：
+ * - 代码短引用统一用自适应行内反引号包裹（如 `` `handleSubmit` ``）；
+ * - 普通文本短引用优先用全角直角引号 `「...」`，文本含直角引号时依次退避双引号 `"..."` 与自适应反引号。
+ */
+export function formatInlineQuoteToken(quote) {
+  if (!quote || typeof quote !== "object") return "";
+  const text = cleanQuoteBody(quote.text || "");
+  if (!text) return "";
+  if (quote.kind === "code") return formatInlineCodeSpan(text);
+  if (!text.includes("「") && !text.includes("」")) return `「${text}」`;
+  if (!text.includes('"')) return `"${text}"`;
+  return formatInlineCodeSpan(text);
+}
+
+export function normalizeInlineQuoteEntry(raw, maxOffset = null, options = {}) {
+  const normalized = normalizeQuoteInput(raw, options);
+  if (!normalized || !isInlineQuoteCandidate(normalized)) return null;
+  const rawOffset = Number.isFinite(raw?._offset) ? Math.max(0, Math.floor(raw._offset)) : 0;
+  const offset = Number.isFinite(maxOffset) ? Math.min(Math.max(0, maxOffset), rawOffset) : rawOffset;
+  const entry = {
+    id: normalized.id,
+    kind: normalized.kind,
+    ...(normalized.role ? { role: normalized.role } : {}),
+    ...(normalized.label ? { label: normalized.label } : {}),
+    ...(normalized.sourceMessageId ? { sourceMessageId: normalized.sourceMessageId } : {}),
+    ...(normalized.sourceThreadId ? { sourceThreadId: normalized.sourceThreadId } : {}),
+    ...(normalized.language ? { language: normalized.language } : {}),
+    placement: "inline",
+    text: normalized.text,
+    preview: normalized.preview,
+    _offset: offset
+  };
+  if (Number.isSafeInteger(raw?._order) && raw._order >= 0 && raw._order <= 100_000) {
+    entry._order = raw._order;
+  }
+  return entry;
+}
+
+export function serializeInlineQuoteDraftEntry(entry, maxOffset = null) {
+  const normalized = normalizeInlineQuoteEntry(entry, maxOffset);
+  if (!normalized) return null;
+  const out = {
+    id: normalized.id,
+    kind: normalized.kind,
+    ...(normalized.role ? { role: normalized.role } : {}),
+    ...(normalized.label ? { label: normalized.label } : {}),
+    ...(normalized.sourceMessageId ? { sourceMessageId: normalized.sourceMessageId } : {}),
+    ...(normalized.sourceThreadId ? { sourceThreadId: normalized.sourceThreadId } : {}),
+    ...(normalized.language ? { language: normalized.language } : {}),
+    placement: "inline",
+    text: normalized.text,
+    _offset: normalized._offset
+  };
+  if (Number.isSafeInteger(normalized._order)) out._order = normalized._order;
+  return out;
+}
+
+export function sameInlineQuotesList(a, b) {
+  const left = Array.isArray(a) ? a : [];
+  const right = Array.isArray(b) ? b : [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    const l = left[i], r = right[i];
+    if (!l || !r) return false;
+    if ((l.kind || "message") !== (r.kind || "message")) return false;
+    if ((l.role || "") !== (r.role || "")) return false;
+    if ((l.sourceMessageId || "") !== (r.sourceMessageId || "")) return false;
+    if ((l.sourceThreadId || "") !== (r.sourceThreadId || "")) return false;
+    if ((l.language || "") !== (r.language || "")) return false;
+    if (cleanQuoteBody(l.text || "") !== cleanQuoteBody(r.text || "")) return false;
+    if ((l._offset ?? 0) !== (r._offset ?? 0)) return false;
+    const lo = Number.isSafeInteger(l._order) ? l._order : null;
+    const ro = Number.isSafeInteger(r._order) ? r._order : null;
+    if (lo !== null && ro !== null && lo !== ro) return false;
+  }
+  return true;
+}
+
+export function splitQuotesByPlacement(list) {
+  const topQuotes = [];
+  const inlineQuotes = [];
+  for (const item of Array.isArray(list) ? list : []) {
+    if (!item || typeof item !== "object") continue;
+    if (item.placement === "inline") inlineQuotes.push(item);
+    else topQuotes.push(item);
+  }
+  return { topQuotes, inlineQuotes };
+}
+
+/**
+ * 历史消息纯文本 `<textarea>` 编辑对齐：
+ * 在不破坏用户自由编辑的前提下，若某条原行内短引用的 token 仍在编辑后文本中且能无歧义对齐其新 Unicode 码点区间，
+ * 自动保留该行内引用元数据与新 `promptRange`；若用户修改或删除了引用词本身，则平滑降级为普通正文文字不报错。
+ */
+export function reconcileInlineQuotesForPlainEdit(newText, origText, origInlineQuotes) {
+  const list = Array.isArray(origInlineQuotes) ? origInlineQuotes : [];
+  if (!list.length) return [];
+  const nextTrimmed = normalizeQuoteNewlines(newText).trim();
+  if (!nextTrimmed) return [];
+  const nextChars = [...nextTrimmed];
+  const origTrimmed = normalizeQuoteNewlines(origText).trim();
+  const origChars = [...origTrimmed];
+  const sorted = [...list]
+    .filter(q => q?.placement === "inline" && isInlineQuoteCandidate(q))
+    .sort((a, b) => (a.promptRange?.[0] ?? 0) - (b.promptRange?.[0] ?? 0));
+  const result = [];
+  let cursor = 0;
+  for (const quote of sorted) {
+    const token = formatInlineQuoteToken(quote);
+    const tokenChars = [...token];
+    if (!tokenChars.length) continue;
+    // 先尝试直接按原区间命中（未改前文时 O(1) 精准命中）
+    let matchedStart = -1;
+    const origStart = Array.isArray(quote.promptRange) ? quote.promptRange[0] : -1;
+    const origEnd = Array.isArray(quote.promptRange) ? quote.promptRange[1] : -1;
+    const matchesAt = (arr, pos) => {
+      if (pos < cursor || pos + tokenChars.length > arr.length) return false;
+      for (let i = 0; i < tokenChars.length; i++) {
+        if (arr[pos + i] !== tokenChars[i]) return false;
+      }
+      return true;
+    };
+    if (origStart >= cursor && matchesAt(nextChars, origStart)) {
+      matchedStart = origStart;
+    } else {
+      // 查找 cursor 之后全部候选命中；仅当唯一命中或与原前后 4 字上下文唯一匹配时保留，防止多处同名词错绑。
+      const hits = [];
+      for (let pos = cursor; pos + tokenChars.length <= nextChars.length; pos++) {
+        if (matchesAt(nextChars, pos)) hits.push(pos);
+      }
+      if (hits.length === 1) {
+        matchedStart = hits[0];
+      } else if (hits.length > 1 && origStart >= 0 && origEnd > origStart && origEnd <= origChars.length) {
+        const prevCtx = origChars.slice(Math.max(0, origStart - 4), origStart).join("");
+        const nextCtx = origChars.slice(origEnd, Math.min(origChars.length, origEnd + 4)).join("");
+        const ctxHits = hits.filter(pos => {
+          const leftOk = !prevCtx || nextChars.slice(Math.max(0, pos - prevCtx.length), pos).join("") === prevCtx;
+          const rightOk = !nextCtx || nextChars.slice(pos + tokenChars.length, pos + tokenChars.length + nextCtx.length).join("") === nextCtx;
+          return leftOk && rightOk;
+        });
+        if (ctxHits.length === 1) matchedStart = ctxHits[0];
+      }
+    }
+    if (matchedStart >= 0) {
+      const matchedEnd = matchedStart + tokenChars.length;
+      result.push({
+        ...quote,
+        placement: "inline",
+        promptRange: [matchedStart, matchedEnd]
+      });
+      cursor = matchedEnd;
+    }
+  }
+  return result;
 }
 
 export function sameQuoteSignature(a, b) {
@@ -263,7 +474,8 @@ export function addQuoteToList(existing, raw, options = {}) {
   if (charCount > MAX_SINGLE_QUOTE_CHARS) {
     return { ok: false, quotes: list, duplicate: false, error: `单条引用不能超过 ${MAX_SINGLE_QUOTE_CHARS} 字符` };
   }
-  if (totalQuoteChars(list) + charCount > MAX_TOTAL_QUOTE_CHARS) {
+  const extraUsedChars = Number.isFinite(options?.extraUsedChars) ? Math.max(0, options.extraUsedChars) : 0;
+  if (totalQuoteChars(list) + extraUsedChars + charCount > MAX_TOTAL_QUOTE_CHARS) {
     return { ok: false, quotes: list, duplicate: false, error: `引用内容总长度不能超过 ${MAX_TOTAL_QUOTE_CHARS} 字符` };
   }
   return { ok: true, quotes: [...list, next], quote: next, duplicate: false, error: "" };
@@ -362,7 +574,9 @@ export function formatQuoteBlockMarkdown(quote) {
 }
 
 export function formatQuotesForCopy(quotes, promptText = "") {
+  // 行内短引用（placement === "inline"）已原位内联于 promptText 中，此处仅拼装顶部块级引用避免重复。
   const blocks = (Array.isArray(quotes) ? quotes : [])
+    .filter(q => q?.placement !== "inline")
     .map(formatQuoteBlockMarkdown)
     .filter(Boolean);
   const cleanPrompt = normalizeQuoteNewlines(promptText).trim();
@@ -414,18 +628,58 @@ function unwrapFencedLines(lines) {
   return lines.slice(1, endIndex).join("\n");
 }
 
+function unwrapInlineQuoteToken(rawToken, ref) {
+  if (typeof rawToken !== "string" || !rawToken) return "";
+  const kind = ref?.kind === "code" ? "code" : "message";
+  const verify = candidate => {
+    if (typeof candidate !== "string") return "";
+    const cleaned = cleanQuoteBody(candidate);
+    if (!cleaned) return "";
+    return formatInlineQuoteToken({ ...ref, kind, text: cleaned }) === rawToken ? cleaned : "";
+  };
+  if (kind !== "code" && rawToken.startsWith("「") && rawToken.endsWith("」") && rawToken.length >= 2) {
+    const ok = verify(rawToken.slice(1, -1));
+    if (ok) return ok;
+  }
+  if (kind !== "code" && rawToken.startsWith('"') && rawToken.endsWith('"') && rawToken.length >= 2) {
+    const ok = verify(rawToken.slice(1, -1));
+    if (ok) return ok;
+  }
+  const tickMatch = rawToken.match(/^(`+)/);
+  if (tickMatch) {
+    const tickLen = tickMatch[1].length;
+    const ticks = tickMatch[1];
+    if (rawToken.length > tickLen * 2 && rawToken.endsWith(ticks)) {
+      const inner = rawToken.slice(tickLen, rawToken.length - tickLen);
+      if (inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ")) {
+        const unpadded = verify(inner.slice(1, -1));
+        if (unpadded) return unpadded;
+      }
+      const direct = verify(inner);
+      if (direct) return direct;
+    }
+  }
+  return "";
+}
+
 /**
- * 零冗余还原：利用服务端旁路下发的 `quotedReferences[*].lineRange` 从原消息文本中无损切片并脱壳还原完整摘录，
- * 供历史消息原地行内编辑（移除单条后重发）使用，避免旁路与内存缓存重复存储 12,000 字全文。
+ * 零冗余还原：利用服务端旁路下发的 `quotedReferences[*].lineRange` / `promptRange` 从原消息文本中无损切片并脱壳还原完整摘录，
+ * 供历史消息原地行内编辑（移除单条后重发）使用，避免旁路与内存缓存重复存储 12,000 字全文，也避免行内引用退化为空白折叠后的 `preview`。
  */
 export function extractEditableQuotesFromItem(item, rawItemText = "") {
   const refs = Array.isArray(item?.quotedReferences) ? item.quotedReferences : [];
   if (!refs.length) return [];
   const body = normalizeQuoteNewlines(stripTrailingInputFiles(rawItemText)).trim();
+  const hasTopRefs = refs.some(ref => ref && typeof ref === "object" && ref.placement !== "inline");
+  const promptSource = typeof item?.quotePromptText === "string"
+    ? normalizeQuoteNewlines(item.quotePromptText).trim()
+    : (!hasTopRefs ? body : "");
+  const promptChars = promptSource ? [...promptSource] : [];
   let lines = body ? body.split("\n") : [];
   // 兼容 Claude 裸技能落盘重读时的单空格规整（`/fai-ops\n\n> [AI] ...` -> `/fai-ops > [AI] ...`），
   // 当 lineRange 超出当前行数且正文以 `/<skill> ` 开头时还原双换行再按行号无损切片。
-  const maxEnd = refs.reduce((max, ref) => (Array.isArray(ref?.lineRange) && Number.isInteger(ref.lineRange[1])
+  const maxEnd = refs.reduce((max, ref) => (ref?.placement !== "inline"
+    && Array.isArray(ref?.lineRange) && Number.isInteger(ref.lineRange[1])
     ? Math.max(max, ref.lineRange[1]) : max), 0);
   if (maxEnd > lines.length && body.startsWith("/")) {
     const spaceIdx = body.indexOf(" ");
@@ -442,6 +696,19 @@ export function extractEditableQuotesFromItem(item, rawItemText = "") {
   for (const ref of refs) {
     if (!ref || typeof ref !== "object") continue;
     let text = typeof ref.text === "string" && ref.text ? ref.text : "";
+    if (ref.placement === "inline") {
+      if (!text && Array.isArray(ref.promptRange) && ref.promptRange.length === 2) {
+        const [start, end] = ref.promptRange;
+        if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end > start && end <= promptChars.length) {
+          const rawToken = promptChars.slice(start, end).join("");
+          text = unwrapInlineQuoteToken(rawToken, ref);
+        }
+      }
+      if (!text) text = ref.preview || "";
+      const normalized = normalizeQuoteInput({ ...ref, text, placement: "inline" });
+      if (normalized) restored.push(normalized);
+      continue;
+    }
     if (!text && ref.kind !== "workspaceFile" && Array.isArray(ref.lineRange) && ref.lineRange.length === 2) {
       const [start, end] = ref.lineRange;
       if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end > start && end <= lines.length) {

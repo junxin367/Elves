@@ -39,7 +39,10 @@ import { isQueuedSendResult } from "../queue/queue.js";
 import { submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { confirmSendDisplay, finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
 import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedEdits } from "../queue/state.js";
-import { isGoalSlashPrompt, normalizeQuoteInput, sameQuotesList } from "../quotes/model.js";
+import {
+  MAX_INLINE_QUOTES, isGoalSlashPrompt, normalizeInlineQuoteEntry,
+  normalizeQuoteInput, sameInlineQuotesList, sameQuotesList
+} from "../quotes/model.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import { backendCapability, backendConnected, claudeNativeQueue, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
@@ -85,7 +88,7 @@ import {
 import { openPromptOptimizationSettings } from "./prompt-optimization.js";
 import {
   cancelPromptOptimizationForScope, clampPromptOptimizationFileMentions,
-  clampPromptOptimizationSkills,
+  clampPromptOptimizationInlineQuotes, clampPromptOptimizationSkills,
   normalizePromptOptimizationText, promptOptimizationHosts,
   promptOptimizationScopeKey, promptOptimizationSignature,
   promptOptimizations, prunePromptOptimizations, registerPromptOptimizationHost
@@ -167,6 +170,7 @@ export function createSessionSendController({
       text: promptPlainText(prompt),
       skills: state.selectedSkills.map(skill => ({ ...skill })),
       fileMentions: (state.selectedFileMentions || []).map(item => ({ ...item })),
+      inlineQuotes: (state.selectedInlineQuotes || []).map(item => ({ ...item })),
       attachments: attachments.snapshot(),
       quotes: (state.quotedReferences || []).map(entry => ({ ...entry })),
       goalMode: state.selectedGoal,
@@ -208,6 +212,7 @@ export function createSessionSendController({
           || (curOrder !== null && prevOrder !== null && curOrder !== prevOrder);
       })
       || !sameFileMentionsList(draft.fileMentions, previous.fileMentions)
+      || !sameInlineQuotesList(draft.inlineQuotes, previous.inlineQuotes)
       || draft.attachments.length !== previous.attachments.length
       || draft.attachments.some((image, index) => ["kind", "name", "mime", "size", "dataUrl", "source", "url"]
         .some(name => image[name] !== previous.attachments[index]?.[name])
@@ -244,10 +249,11 @@ export function createSessionSendController({
     if (!saved) {
       state.selectedSkills = [];
       state.selectedFileMentions = [];
+      state.selectedInlineQuotes = [];
       state.quotedReferences = [];
       state.selectedGoal = null;
       state.selectedScheduledAt = null;
-      writePromptContent(prompt, "", [], false, null, { fileMentions: [], resetHistory: true });
+      writePromptContent(prompt, "", [], false, null, { fileMentions: [], inlineQuotes: [], resetHistory: true });
       attachments.clear();
       prompt.editHistory?.reset();
       onInputReset?.();
@@ -257,6 +263,9 @@ export function createSessionSendController({
     const savedTextLen = String(saved.text || "").length;
     state.selectedFileMentions = Array.isArray(saved.fileMentions)
       ? saved.fileMentions.map(item => normalizeFileMentionEntry(item, savedTextLen)).filter(Boolean).slice(0, MAX_FILE_MENTIONS)
+      : [];
+    state.selectedInlineQuotes = Array.isArray(saved.inlineQuotes)
+      ? saved.inlineQuotes.map(item => normalizeInlineQuoteEntry(item, savedTextLen)).filter(Boolean).slice(0, MAX_INLINE_QUOTES)
       : [];
     state.quotedReferences = Array.isArray(saved.quotes)
       ? saved.quotes.map(entry => (typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(entry) : entry)).filter(Boolean)
@@ -270,6 +279,7 @@ export function createSessionSendController({
     }
     writePromptContent(prompt, saved.text || "", state.selectedSkills, !!state.selectedGoal, state.selectedScheduledAt, {
       fileMentions: state.selectedFileMentions,
+      inlineQuotes: state.selectedInlineQuotes,
       resetHistory: true
     });
     attachments.setAttachments(Array.isArray(saved.attachments) ? saved.attachments : []);
@@ -349,10 +359,11 @@ export function createSessionSendController({
     });
     state.selectedSkills = [];
     state.selectedFileMentions = [];
+    state.selectedInlineQuotes = [];
     state.quotedReferences = [];
     state.selectedGoal = null;
     state.selectedScheduledAt = null;
-    writePromptContent(prompt, "", [], false, null, { fileMentions: [] });
+    writePromptContent(prompt, "", [], false, null, { fileMentions: [], inlineQuotes: [] });
     attachments.clear();
     prompt.editHistory?.reset();
     onInputReset?.();
@@ -539,7 +550,7 @@ export function createSessionSendController({
     const hiddenMatchingHosts = [];
     for (const host of allMatchingHosts) {
       const snap = host.readSnapshot();
-      const sameContent = promptOptimizationSignature(snap.text, snap.skills, snap.fileMentions) === record.signature;
+      const sameContent = promptOptimizationSignature(snap.text, snap.skills, snap.fileMentions, snap.inlineQuotes) === record.signature;
       if (host.isPaneVisible()) {
         if (sameContent) {
           record.syncedHosts?.add?.(host);
@@ -566,7 +577,7 @@ export function createSessionSendController({
       if (!edit || edit.state !== "editing" || edit.deviceId !== record.deviceId) {
         return { valid: false, notifyServer: true };
       }
-      if (promptOptimizationSignature(edit.text || "", edit.skills || [], edit.fileMentions || []) !== record.signature) {
+      if (promptOptimizationSignature(edit.text || "", edit.skills || [], edit.fileMentions || [], edit.inlineQuotes || []) !== record.signature) {
         return { valid: false, notifyServer: true };
       }
       return { valid: true, mode: "queued-background", edit };
@@ -583,7 +594,7 @@ export function createSessionSendController({
       return { valid: false, notifyServer: false };
     }
     const saved = storedDraft(record.draftKey);
-    if (promptOptimizationSignature(saved.text || "", saved.skills || [], saved.fileMentions || []) !== record.signature) {
+    if (promptOptimizationSignature(saved.text || "", saved.skills || [], saved.fileMentions || [], saved.inlineQuotes || []) !== record.signature) {
       return { valid: false, notifyServer: true };
     }
     if (hiddenMatchingHosts.length) {
@@ -607,10 +618,10 @@ export function createSessionSendController({
       const anyVisible = check.hosts.some(host => host.isVisible());
       let nextSig = "";
       for (const host of check.hosts) {
-        nextSig = host.writeOptimizationContent(nextText, null, null);
+        nextSig = host.writeOptimizationContent(nextText, null, null, null);
       }
       record.state = "optimized";
-      record.signature = nextSig || promptOptimizationSignature(nextText, record.originalSkills, record.originalFileMentions);
+      record.signature = nextSig || promptOptimizationSignature(nextText, record.originalSkills, record.originalFileMentions, record.originalInlineQuotes);
       record.syncedHosts = new WeakSet(check.hosts);
       prunePromptOptimizations();
       for (const host of check.hosts) {
@@ -624,15 +635,17 @@ export function createSessionSendController({
     if (check.mode === "queued-background") {
       const nextSkills = clampPromptOptimizationSkills(nextText, check.edit.skills || []);
       const nextFileMentions = clampPromptOptimizationFileMentions(nextText, check.edit.fileMentions || []);
+      const nextInlineQuotes = clampPromptOptimizationInlineQuotes(nextText, check.edit.inlineQuotes || []);
       check.edit.text = nextText;
       check.edit.skills = nextSkills;
       check.edit.fileMentions = nextFileMentions;
+      check.edit.inlineQuotes = nextInlineQuotes;
       if (typeof persistQueuedEdits === "function") persistQueuedEdits();
       if (typeof persistQueuedEditDraft === "function") {
         void persistQueuedEditDraft(check.edit).catch(() => {});
       }
       record.state = "optimized";
-      record.signature = promptOptimizationSignature(nextText, nextSkills, nextFileMentions);
+      record.signature = promptOptimizationSignature(nextText, nextSkills, nextFileMentions, nextInlineQuotes);
       record.syncedHosts = new WeakSet();
       prunePromptOptimizations();
       notice(`原会话排队消息提示词已优化，切回后可查看或恢复原文${tokenSuffix}`);
@@ -640,16 +653,18 @@ export function createSessionSendController({
     }
     const nextSkills = clampPromptOptimizationSkills(nextText, check.saved.skills || []);
     const nextFileMentions = clampPromptOptimizationFileMentions(nextText, check.saved.fileMentions || []);
+    const nextInlineQuotes = clampPromptOptimizationInlineQuotes(nextText, check.saved.inlineQuotes || []);
     const nextDraft = {
       ...check.saved,
       text: nextText,
       skills: nextSkills,
       fileMentions: nextFileMentions,
+      inlineQuotes: nextInlineQuotes,
       ...(check.saved.goalMode ? { goalMode: randomId() } : {})
     };
     storeDraft(record.draftKey, nextDraft);
     record.state = "optimized";
-    record.signature = promptOptimizationSignature(nextText, nextSkills, nextFileMentions);
+    record.signature = promptOptimizationSignature(nextText, nextSkills, nextFileMentions, nextInlineQuotes);
     record.syncedHosts = new WeakSet();
     prunePromptOptimizations();
     notice(`原会话提示词已优化，切回后可查看或恢复原文${tokenSuffix}`);
@@ -669,10 +684,11 @@ export function createSessionSendController({
         text: promptPlainText(prompt),
         skills: state.selectedSkills,
         fileMentions: state.selectedFileMentions || [],
+        inlineQuotes: state.selectedInlineQuotes || [],
         blocked: isOptimizationBlockedReadOnly() || state.sending || !!activity?.busy || hasPendingReceipt()
       };
     },
-    writeOptimizationContent: (nextText, nextSkills, nextFileMentions = null) => {
+    writeOptimizationContent: (nextText, nextSkills, nextFileMentions = null, nextInlineQuotes = null) => {
       awaitingDraftRestore = false;
       lastBoundDraftKey = currentKey() || "";
       if (Array.isArray(nextSkills)) {
@@ -681,10 +697,13 @@ export function createSessionSendController({
       if (Array.isArray(nextFileMentions)) {
         state.selectedFileMentions = nextFileMentions.map(item => ({ ...item }));
       }
+      if (Array.isArray(nextInlineQuotes)) {
+        state.selectedInlineQuotes = nextInlineQuotes.map(item => ({ ...item }));
+      }
       writePromptContent(prompt, nextText);
       if (typeof onInputReset === "function") onInputReset();
       rememberSessionDraft();
-      return promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills, state.selectedFileMentions);
+      return promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills, state.selectedFileMentions, state.selectedInlineQuotes);
     },
     afterOptimizationApplied: ({ focus = false } = {}) => {
       updateComposer();
@@ -721,7 +740,7 @@ export function createSessionSendController({
       // 后台隐藏的侧边标签可能保留未同步的陈旧 DOM，不得触发签名比对误取消主面板的优化任务。
       record = null;
     } else if (record && !awaitingDraftRestore) {
-      const sig = promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills, state.selectedFileMentions);
+      const sig = promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills, state.selectedFileMentions, state.selectedInlineQuotes);
       if (record.signature === sig) {
         record.syncedHosts?.add?.(optimizationHost);
         if (record.state === "pending") {
@@ -777,7 +796,7 @@ export function createSessionSendController({
     const target = optimizationTarget();
     if (!target.scopeKey) return;
     const existing = promptOptimizations.get(target.scopeKey) || null;
-    const currentSig = promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills, state.selectedFileMentions);
+    const currentSig = promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills, state.selectedFileMentions, state.selectedInlineQuotes);
     if (existing?.state === "pending") {
       const isSynced = existing.signature === currentSig || existing.syncedHosts?.has?.(optimizationHost);
       cancelOptimizationRecord(existing, { notifyServer: true });
@@ -791,11 +810,11 @@ export function createSessionSendController({
         const matchingHosts = findOptimizationHostsForScope(target.scopeKey, { requireVisible: false })
           .filter(host => {
             const snap = host.readSnapshot();
-            return promptOptimizationSignature(snap.text, snap.skills, snap.fileMentions) === prev.signature;
+            return promptOptimizationSignature(snap.text, snap.skills, snap.fileMentions, snap.inlineQuotes) === prev.signature;
           });
         if (matchingHosts.length) {
           for (const host of matchingHosts) {
-            host.writeOptimizationContent(prev.originalText, prev.originalSkills, prev.originalFileMentions || []);
+            host.writeOptimizationContent(prev.originalText, prev.originalSkills, prev.originalFileMentions || [], prev.originalInlineQuotes || []);
           }
           for (const host of matchingHosts) {
             host.afterOptimizationApplied({ focus: host === optimizationHost });
@@ -803,6 +822,7 @@ export function createSessionSendController({
         } else {
           state.selectedSkills = prev.originalSkills.map(s => ({ ...s }));
           state.selectedFileMentions = (prev.originalFileMentions || []).map(item => ({ ...item }));
+          state.selectedInlineQuotes = (prev.originalInlineQuotes || []).map(item => ({ ...item }));
           writePromptContent(prompt, prev.originalText);
           if (typeof onInputReset === "function") onInputReset();
           rememberSessionDraft();
@@ -824,6 +844,7 @@ export function createSessionSendController({
     const normalizedOriginal = normalizePromptOptimizationText(text);
     const origSkills = state.selectedSkills.map(s => ({ ...s }));
     const origFileMentions = (state.selectedFileMentions || []).map(item => ({ ...item }));
+    const origInlineQuotes = (state.selectedInlineQuotes || []).map(item => ({ ...item }));
     const record = {
       id: requestId,
       scopeKey: target.scopeKey,
@@ -834,8 +855,9 @@ export function createSessionSendController({
       originalText: normalizedOriginal,
       originalSkills: origSkills,
       originalFileMentions: origFileMentions,
+      originalInlineQuotes: origInlineQuotes,
       state: "pending",
-      signature: promptOptimizationSignature(normalizedOriginal, origSkills, origFileMentions),
+      signature: promptOptimizationSignature(normalizedOriginal, origSkills, origFileMentions, origInlineQuotes),
       syncedHosts: new WeakSet([optimizationHost]),
       cancel: options => cancelOptimizationRecord(record, options)
     };
@@ -1400,7 +1422,7 @@ export function createSessionSendController({
     syncSelectedSkillsFromPrompt(prompt);
     let draft = draftSnapshot();
     if (backend === "antigravity") {
-      const serializedForGoalCheck = composerPrompt(draft.text, draft.skills, !!draft.goalMode, draft.fileMentions);
+      const serializedForGoalCheck = composerPrompt(draft.text, draft.skills, !!draft.goalMode, draft.fileMentions, draft.inlineQuotes);
       const agyGoalErr = antigravityUnsupportedGoalControl(serializedForGoalCheck, { goalMode: !!draft.goalMode, backend });
       if (agyGoalErr) { notice(agyGoalErr, true); return; }
     }
@@ -1412,12 +1434,12 @@ export function createSessionSendController({
     const typedGoal = resolveTypedGoalPrefix(draft.text, {
       backend,
       backendGoalReady: goalAllowed,
-      selectedSkills: [...state.selectedSkills, ...(state.selectedFileMentions || [])],
+      selectedSkills: [...state.selectedSkills, ...(state.selectedFileMentions || []), ...(state.selectedInlineQuotes || [])],
       unsupportedGoalControl: value => antigravityUnsupportedGoalControl(value, { backend })
     });
     if (typedGoal && !state.selectedGoal) {
       // 在剥离 /goal 前缀或清空定时发送设置之前先行核对目标阻断条件（含 OPT-011 引用冲突），阻断时完整保留原草稿、引用与定时配置。
-      if (Array.isArray(draft.quotes) && draft.quotes.length) {
+      if ((Array.isArray(draft.quotes) && draft.quotes.length) || (Array.isArray(draft.inlineQuotes) && draft.inlineQuotes.length)) {
         notice("目标模式暂不支持附带引用，请先清空引用或取消目标模式。", true);
         return;
       }
@@ -1456,7 +1478,7 @@ export function createSessionSendController({
     const isGoalPrompt = value => (typeof isGoalSlashPrompt === "function"
       ? isGoalSlashPrompt(value)
       : /^\/goal(?=\s|$)/i.test(String(value ?? "").trimStart()));
-    if ((goalMode && Array.isArray(draft.quotes) && draft.quotes.length)
+    if ((goalMode && ((Array.isArray(draft.quotes) && draft.quotes.length) || (Array.isArray(draft.inlineQuotes) && draft.inlineQuotes.length)))
         || (quotes.length && isGoalPrompt(finalPrompt))) {
       notice("目标模式暂不支持附带引用，请先清空引用或取消目标模式。", true);
       return;

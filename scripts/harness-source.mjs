@@ -75,6 +75,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     ["setModelChoiceVersion", "modelChoiceVersion"],
     ["setSelectedSkills", "selectedSkills"],
     ["setSelectedFileMentions", "selectedFileMentions"],
+    ["setSelectedInlineQuotes", "selectedInlineQuotes"],
     ["setSelectedScheduledAt", "selectedScheduledAt"],
     ["setSelectedGoal", "selectedGoal"],
     ["setRelatedSessionView", "relatedSessionView"],
@@ -1246,6 +1247,38 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         return value.every(entry => Boolean(context.normalizeFileMentionEntry(entry)));
       };
     }
+    const quoteModelParts = [
+      "MAX_QUOTES", "MAX_INLINE_QUOTES", "MAX_INLINE_QUOTE_CHARS", "MAX_SINGLE_QUOTE_CHARS", "MAX_TOTAL_QUOTE_CHARS",
+      "isGoalSlashPrompt", "isLeadingSlashSkillPrompt", "isInlineQuoteCandidate", "formatInlineQuoteToken",
+      "normalizeWorkspaceRelativePath", "normalizeQuoteInput", "normalizeInlineQuoteEntry",
+      "serializeInlineQuoteDraftEntry", "sameInlineQuotesList", "sameQuotesList", "serializeQuotesPayload",
+      "splitQuotesByPlacement", "reconcileInlineQuotesForPlainEdit", "extractEditableQuotesFromItem"
+    ];
+    const needsQuoteModel = quoteModelParts.some(name => !Object.hasOwn(context, name) && !declaredInCode(name) && new RegExp(`\\b${name}\\b`).test(code))
+      || (!Object.hasOwn(context, "validOptionalInlineQuotes") && /\bvalidOptionalInlineQuotes\b/.test(code))
+      || missing("composerInputContent") || missing("queuedMessageInputDraft");
+    if (needsQuoteModel) {
+      const implementations = runInContext(`(() => {\n${moduleText("features/quotes/model.js")}\nreturn { ${quoteModelParts.join(", ")} };\n})()`, context);
+      for (const name of quoteModelParts) if (!Object.hasOwn(context, name) && !declaredInCode(name)) context[name] = implementations[name];
+    }
+    if (!Object.hasOwn(context, "inlineQuoteDrafts") && !declaredInCode("inlineQuoteDrafts") && /\binlineQuoteDrafts\b/.test(code)) {
+      context.inlineQuoteDrafts = new Map();
+    }
+    if (!Object.hasOwn(context, "selectedInlineQuotes") && !declaredInCode("selectedInlineQuotes") && /\bselectedInlineQuotes\b/.test(code)) {
+      context.selectedInlineQuotes = [];
+    }
+    if (!Object.hasOwn(context, "validOptionalInlineQuotes") && !declaredInCode("validOptionalInlineQuotes") && /\bvalidOptionalInlineQuotes\b/.test(code)) {
+      context.validOptionalInlineQuotes = value => {
+        if (value == null) return true;
+        if (!Array.isArray(value) || value.length > context.MAX_INLINE_QUOTES) return false;
+        return value.every(entry => Boolean(context.normalizeInlineQuoteEntry(entry)));
+      };
+    }
+    if (!Object.hasOwn(context, "validInlineQuoteSelection") && !declaredInCode("validInlineQuoteSelection") && /\bvalidInlineQuoteSelection\b/.test(code)) {
+      context.validInlineQuoteSelection = value => Array.isArray(value)
+        && value.length <= context.MAX_INLINE_QUOTES
+        && value.every(entry => Boolean(context.normalizeInlineQuoteEntry(entry)));
+    }
     if (!Object.hasOwn(context, "goalEditPendingFor") && !declaredInCode("goalEditPendingFor") && /\bgoalEditPendingFor\b/.test(code)) {
       context.goalEditPendingFor = threadId => {
         if (!threadId) return null;
@@ -1494,10 +1527,20 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       if (!Object.hasOwn(context, name)) definitions.push(section(start, end));
     };
     if (missing("composerInputContent") || missing("queuedMessageInputDraft")) {
-      define("composerPrompt", "function composerPrompt(", "function resizeEditorInput(");
+      if (!Object.hasOwn(context, "composerPrompt") && !declaredInCode("composerPrompt")) {
+        definitions.push(section("function composerPrompt(", "function resizeEditorInput("));
+      } else if (missing("serializeComposerPromptParts")) {
+        definitions.push(section("function serializeComposerPromptParts(", "function resizeEditorInput("));
+      }
       if (!Object.hasOwn(context, "composerRemoteAttachmentSources")) context.composerRemoteAttachmentSources = () => [];
       if (!Object.hasOwn(context, "composerRemoteFileSources")) context.composerRemoteFileSources = () => [];
       definitions.push(moduleText("features/composer/input-content.js"));
+    } else if (missing("serializeComposerPromptParts")) {
+      if (!Object.hasOwn(context, "composerPrompt") && !declaredInCode("composerPrompt")) {
+        definitions.push(section("function composerPrompt(", "function resizeEditorInput("));
+      } else {
+        definitions.push(section("function serializeComposerPromptParts(", "function resizeEditorInput("));
+      }
     }
     if (missing("operationErrorState")) define("operationErrorState", "function operationErrorState(", "function receiptResultState(");
     if (missing("receiptResultState")) define("receiptResultState", "function receiptResultState(", "async function api(");
@@ -1574,7 +1617,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     if (!Object.hasOwn(context, "turnPlanNodes") && /\bturnPlanNodes\b/.test(code)) context.turnPlanNodes = new Map();
     const composerSyncedSetters = new Set([
       "setSelectedModel", "setSelectedEffort", "setModelChoiceVersion",
-      "setSelectedSkills", "setSelectedFileMentions", "setSelectedScheduledAt", "setSelectedGoal"
+      "setSelectedSkills", "setSelectedFileMentions", "setSelectedInlineQuotes", "setSelectedScheduledAt", "setSelectedGoal"
     ]);
     for (const [setter, name] of setters) if (missing(setter) && !definitions.some(line => line.startsWith(`function ${setter}(`))) {
       if (composerSyncedSetters.has(setter)) {
@@ -1617,6 +1660,8 @@ function getMainPaneRef(key) {
     set selectedSkills(v) { globalThis.selectedSkills = v; },
     get selectedFileMentions() { return typeof selectedFileMentions !== "undefined" ? selectedFileMentions : []; },
     set selectedFileMentions(v) { globalThis.selectedFileMentions = v; },
+    get selectedInlineQuotes() { return typeof selectedInlineQuotes !== "undefined" ? selectedInlineQuotes : []; },
+    set selectedInlineQuotes(v) { globalThis.selectedInlineQuotes = v; },
     get selectedGoal() { return typeof selectedGoal !== "undefined" ? selectedGoal : null; },
     set selectedGoal(v) { globalThis.selectedGoal = v; },
     get selectedScheduledAt() { return typeof selectedScheduledAt !== "undefined" ? selectedScheduledAt : null; },
@@ -1665,6 +1710,7 @@ function getMainPaneComposer() {
   return {
     selectedSkills: st ? st.selectedSkills : (typeof selectedSkills !== "undefined" ? selectedSkills : []),
     selectedFileMentions: st ? (st.selectedFileMentions || []) : (typeof selectedFileMentions !== "undefined" ? selectedFileMentions : []),
+    selectedInlineQuotes: st ? (st.selectedInlineQuotes || []) : (typeof selectedInlineQuotes !== "undefined" ? selectedInlineQuotes : []),
     selectedGoal: st ? st.selectedGoal : (typeof selectedGoal !== "undefined" ? selectedGoal : null),
     selectedScheduledAt: st ? st.selectedScheduledAt : (typeof selectedScheduledAt !== "undefined" ? selectedScheduledAt : null),
     selectedModel: st ? st.selectedModel : (typeof selectedModel !== "undefined" ? selectedModel : ""),

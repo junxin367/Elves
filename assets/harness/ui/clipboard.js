@@ -90,13 +90,32 @@ function formatClipboardFileMentionToken(path, isDir = false) {
   return `@${displayPath}`;
 }
 
-// 供编辑区与历史用户气泡右键复制共用的 Skill / 工作区文件提及选区富文本序列化器：
-// 选区包含完整 .inline-skill / .message-skill 或 .inline-file / .message-file-mention 时输出可读纯文本与精简 HTML；
+function formatClipboardInlineQuoteToken(kind, rawText) {
+  const text = String(rawText ?? "").replace(/\u200b/g, "").replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "").trimEnd();
+  if (!text) return "";
+  const formatCodeSpan = value => {
+    let longest = 0, current = 0;
+    for (const ch of value) {
+      if (ch === "`") { current += 1; if (current > longest) longest = current; }
+      else current = 0;
+    }
+    const ticks = "`".repeat(longest + 1);
+    return (value.startsWith("`") || value.endsWith("`") || value.startsWith(" ") || value.endsWith(" "))
+      ? `${ticks} ${value} ${ticks}` : `${ticks}${value}${ticks}`;
+  };
+  if (kind === "code") return formatCodeSpan(text);
+  if (!text.includes("「") && !text.includes("」")) return `「${text}」`;
+  if (!text.includes('"')) return `"${text}"`;
+  return formatCodeSpan(text);
+}
+
+// 供编辑区与历史用户气泡右键复制共用的 Skill / 工作区文件提及 / 行内短引用选区富文本序列化器：
+// 选区包含完整 .inline-skill / .message-skill、.inline-file / .message-file-mention 或 .inline-quote / .message-inline-quote 时输出可读纯文本与精简 HTML；
 // 不含完整芯片（含气泡内仅半选部分名称文字或仅擦到图标 0 字符边界）时返回 null，回退普通纯文本复制。
 export function serializeRichSkillSelection(range) {
   if (!range || range.collapsed || typeof range.cloneContents !== "function") return null;
   const fragment = range.cloneContents();
-  const RICH_CHIP_SELECTOR = ".inline-skill[data-skill-path], .message-skill[data-skill-path], .inline-file[data-file-mention-path], .message-file-mention[data-file-mention-path]";
+  const RICH_CHIP_SELECTOR = ".inline-skill[data-skill-path], .message-skill[data-skill-path], .inline-file[data-file-mention-path], .message-file-mention[data-file-mention-path], .inline-quote[data-inline-quote-text], .message-inline-quote[data-inline-quote-text]";
   const buildSkillHtml = (rawName, rawPath, label) =>
     `<span class="inline-skill" data-elves-skill="1" data-skill-name="${escapeRichClipboardHtml(rawName)}" data-skill-path="${escapeRichClipboardHtml(rawPath)}" data-skill-display-name="${escapeRichClipboardHtml(label)}">${escapeRichClipboardHtml(label)}</span>`;
   const buildFileMentionHtml = (path, isDir, displayText) => {
@@ -104,12 +123,40 @@ export function serializeRichSkillSelection(range) {
     const label = displayText || `${path.split("/").at(-1) || path}${isDir ? "/" : ""}`;
     return `<span class="inline-file" data-elves-file-mention="1" data-file-mention-path="${escapeRichClipboardHtml(path)}" data-file-mention-dir="${isDir ? "true" : "false"}" data-file-mention-token="${escapeRichClipboardHtml(token)}">${escapeRichClipboardHtml(label)}</span>`;
   };
+  const readInlineQuoteAttrs = el => {
+    const text = String(el?.dataset?.inlineQuoteText || el?.getAttribute?.("data-inline-quote-text") || "").trim();
+    const kind = (el?.dataset?.kind || el?.getAttribute?.("data-kind") || "message") === "code" ? "code" : "message";
+    const role = String(el?.dataset?.role || el?.getAttribute?.("data-role") || "").trim();
+    const sourceMessageId = String(el?.dataset?.inlineQuoteSourceMessageId || el?.getAttribute?.("data-inline-quote-source-message-id") || "").trim();
+    const sourceThreadId = String(el?.dataset?.inlineQuoteSourceThreadId || el?.getAttribute?.("data-inline-quote-source-thread-id") || "").trim();
+    const language = String(el?.dataset?.inlineQuoteLanguage || el?.getAttribute?.("data-inline-quote-language") || "").trim();
+    return { text, kind, role, sourceMessageId, sourceThreadId, language };
+  };
+  const buildInlineQuoteHtml = attrs => {
+    const extra = [
+      `data-kind="${escapeRichClipboardHtml(attrs.kind)}"`,
+      attrs.role ? `data-role="${escapeRichClipboardHtml(attrs.role)}"` : "",
+      attrs.sourceMessageId ? `data-inline-quote-source-message-id="${escapeRichClipboardHtml(attrs.sourceMessageId)}"` : "",
+      attrs.sourceThreadId ? `data-inline-quote-source-thread-id="${escapeRichClipboardHtml(attrs.sourceThreadId)}"` : "",
+      attrs.language ? `data-inline-quote-language="${escapeRichClipboardHtml(attrs.language)}"` : ""
+    ].filter(Boolean).join(" ");
+    return `<span class="inline-quote" data-elves-inline-quote="1" ${extra} data-inline-quote-text="${escapeRichClipboardHtml(attrs.text)}">${escapeRichClipboardHtml(attrs.text)}</span>`;
+  };
   if (!fragment?.querySelector?.(RICH_CHIP_SELECTOR)) {
     // 单气泡/单标签内部双击或纯文字拖选时，cloneContents() 仅含内层文本而无外层节点，需回查 commonAncestorContainer。
     const ancestor = range.commonAncestorContainer;
     const ancestorEl = ancestor?.nodeType === 1 ? ancestor : ancestor?.parentElement;
     const host = ancestorEl?.closest?.(RICH_CHIP_SELECTOR);
     if (!host) return null;
+    if (host.classList?.contains?.("inline-quote") || host.classList?.contains?.("message-inline-quote")) {
+      const attrs = readInlineQuoteAttrs(host);
+      const fullText = String(host.querySelector?.(".inline-quote-label")?.textContent || host.textContent || "").trim();
+      const selectedText = String(fragment?.textContent || range.toString?.() || "").trim();
+      if (!attrs.text || !selectedText) return null;
+      const token = formatClipboardInlineQuoteToken(attrs.kind, attrs.text);
+      if (fullText && selectedText !== fullText && selectedText !== attrs.text && selectedText !== token) return null;
+      return { plain: token, html: buildInlineQuoteHtml(attrs) };
+    }
     if (host.classList?.contains?.("inline-file") || host.classList?.contains?.("message-file-mention")) {
       const parsed = parseClipboardFileMentionPath(host.dataset?.fileMentionPath || host.getAttribute?.("data-file-mention-path") || "");
       const isDir = host.dataset?.fileMentionDir === "true"
@@ -167,6 +214,23 @@ export function serializeRichSkillSelection(range) {
     if (node.nodeType !== 1 || node.hasAttribute?.("data-prompt-tail")) return;
     const cls = node.classList;
     if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) return;
+    if (cls?.contains?.("inline-quote") || cls?.contains?.("message-inline-quote")) {
+      const attrs = readInlineQuoteAttrs(node);
+      const visibleText = String(node.querySelector?.(".inline-quote-label")?.textContent || node.textContent || "").trim();
+      if (!visibleText) return;
+      const isPartial = Boolean(attrs.text && visibleText !== attrs.text);
+      if (pendingBlockBreak) flushBlockBreak();
+      if (!isPartial && attrs.text) {
+        hasCompleteRichChip = true;
+        plain += formatClipboardInlineQuoteToken(attrs.kind, attrs.text);
+        html += buildInlineQuoteHtml(attrs);
+      } else {
+        plain += visibleText;
+        html += escapeRichClipboardHtml(visibleText);
+      }
+      hasContent = true;
+      return;
+    }
     if (cls?.contains?.("inline-file") || cls?.contains?.("message-file-mention")) {
       const parsed = parseClipboardFileMentionPath(node.dataset?.fileMentionPath || node.getAttribute?.("data-file-mention-path") || "");
       const isDir = node.dataset?.fileMentionDir === "true"

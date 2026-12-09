@@ -930,6 +930,8 @@ mod tests {
             repository: None,
             location: None,
             file_kind: None,
+            placement: None,
+            prompt_range: None,
             text: "线上告警详情 alpha".into(),
         };
         let assembled = crate::quote_refs::assemble_message(

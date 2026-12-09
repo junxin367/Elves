@@ -42,8 +42,23 @@ export function clampPromptOptimizationFileMentions(text, fileMentions) {
   });
 }
 
-// 统一正文换行、Skill 与工作区文件提及偏移（及存在时的内联顺序 _order）签名，确保前景 ProseMirror 文档与后台 storedDraft / queuedEdit 之间比对完全一致。
-export function promptOptimizationSignature(text, skills, fileMentions = []) {
+export function clampPromptOptimizationInlineQuotes(text, inlineQuotes) {
+  const maxOffset = normalizePromptOptimizationText(text).length;
+  return (Array.isArray(inlineQuotes) ? inlineQuotes : []).map(item => {
+    if (!item || typeof item !== "object") return item;
+    const next = { ...item };
+    if (Number.isFinite(item._offset)) {
+      next._offset = Math.min(maxOffset, Math.max(0, item._offset));
+    }
+    if (Number.isFinite(item._order)) {
+      next._order = item._order;
+    }
+    return next;
+  });
+}
+
+// 统一正文换行、Skill、工作区文件提及与行内短引用偏移（及存在时的内联顺序 _order）签名，确保前景 ProseMirror 文档与后台 storedDraft / queuedEdit 之间比对完全一致。
+export function promptOptimizationSignature(text, skills, fileMentions = [], inlineQuotes = []) {
   const normalized = normalizePromptOptimizationText(text);
   const maxOffset = normalized.length;
   const normalizedSkills = (Array.isArray(skills) ? skills : []).map(skill => {
@@ -67,6 +82,19 @@ export function promptOptimizationSignature(text, skills, fileMentions = []) {
         ? [path, isDir, offset, item._order]
         : [path, isDir, offset];
     });
+  const normalizedInlineQuotes = (Array.isArray(inlineQuotes) ? inlineQuotes : [])
+    .filter(item => item && typeof item === "object" && typeof item.text === "string" && item.text.trim())
+    .map(item => {
+      const kind = item.kind === "code" ? "code" : "message";
+      const quoteText = item.text.trim();
+      const offset = Number.isFinite(item._offset) ? Math.min(maxOffset, Math.max(0, item._offset)) : 0;
+      return Number.isFinite(item._order)
+        ? [kind, quoteText, offset, item._order]
+        : [kind, quoteText, offset];
+    });
+  if (normalizedInlineQuotes.length) {
+    return JSON.stringify([normalized, normalizedSkills, normalizedFileMentions, normalizedInlineQuotes]);
+  }
   return normalizedFileMentions.length
     ? JSON.stringify([normalized, normalizedSkills, normalizedFileMentions])
     : JSON.stringify([normalized, normalizedSkills]);

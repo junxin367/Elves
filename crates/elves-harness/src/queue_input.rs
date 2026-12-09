@@ -140,8 +140,10 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
         if draft
             .as_object()
             .is_none_or(|o| {
-                o.keys()
-                    .any(|k| !["text", "skills", "quotes", "fileMentions"].contains(&k.as_str()))
+                o.keys().any(|k| {
+                    !["text", "skills", "quotes", "fileMentions", "inlineQuotes"]
+                        .contains(&k.as_str())
+                })
             })
             || draft["text"].as_str().is_none_or(|s| s.len() > 128 * 1024)
             || draft["skills"].as_array().is_none_or(|skills| {
@@ -206,6 +208,18 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
         if let Some(quotes) = draft.get("quotes") {
             crate::quote_refs::validate_draft_quotes(quotes)?;
             if quotes.as_array().is_some_and(|l| !l.is_empty())
+                && !crate::quote_refs::has_quotes(payload)
+            {
+                return Err(ApiError::new(
+                    400,
+                    "携带引用的请求必须同时提供顶层 quotes 字段",
+                ));
+            }
+        }
+        // 用户要求（2026-12-09）：短内容引用可内联在编辑信息中，草稿同步保存带偏移与顺序的 inlineQuotes 供排队/定时无损恢复。
+        if let Some(inline_quotes) = draft.get("inlineQuotes") {
+            crate::quote_refs::validate_draft_inline_quotes(inline_quotes)?;
+            if inline_quotes.as_array().is_some_and(|l| !l.is_empty())
                 && !crate::quote_refs::has_quotes(payload)
             {
                 return Err(ApiError::new(

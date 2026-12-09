@@ -976,10 +976,16 @@ impl HarnessController {
             .await;
         }
         payload["prompt"] = json!(assembled.assembled_prompt);
-        payload["quotes"] = sanitized_quotes.clone();
-        // 保留前端 composerDraft.text 原文不覆写，防止破坏带偏移量的 Skill token `_offset` 还原。
+        payload["quotes"] = sanitized_quotes;
+        // 保留前端 composerDraft.text 与 inlineQuotes（含 `_offset`/`_order`）原文不覆写，
+        // 仅将顶部块级引用写回 composerDraft.quotes，避免行内短引用误入顶部引用栏或破坏偏移还原。
         if let Some(draft) = payload.get_mut("composerDraft").and_then(Value::as_object_mut) {
-            draft.insert("quotes".into(), sanitized_quotes);
+            let top_quotes = quote_refs::sanitize_top_quotes_for_draft(&assembled.quotes);
+            if top_quotes.as_array().is_some_and(|list| !list.is_empty()) {
+                draft.insert("quotes".into(), top_quotes);
+            } else {
+                draft.remove("quotes");
+            }
         }
         payload["_quoteTitleSource"] = json!(title_source);
         payload["_quoteNamingSource"] = json!(naming_source);

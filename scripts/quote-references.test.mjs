@@ -20,10 +20,11 @@ import { spawnHidden } from "./hidden-process.mjs";
 import { marked, Marked, Renderer } from "../assets/harness/vendor/marked.esm.js";
 import { createMarkdownRenderer } from "../assets/harness/markdown-renderer.js";
 import {
-  MAX_QUOTES, MAX_SINGLE_QUOTE_CHARS, MAX_TOTAL_QUOTE_CHARS,
-  addQuoteToList, extractEditableQuotesFromItem, formatQuotesForCopy,
-  isGoalSlashPrompt, isLeadingSlashSkillPrompt, normalizeQuoteInput, normalizeWorkspaceRelativePath,
-  sameQuotesList, serializeQuotesPayload
+  MAX_INLINE_QUOTES, MAX_INLINE_QUOTE_CHARS, MAX_QUOTES, MAX_SINGLE_QUOTE_CHARS, MAX_TOTAL_QUOTE_CHARS,
+  addQuoteToList, extractEditableQuotesFromItem, formatInlineQuoteToken, formatQuotesForCopy,
+  isGoalSlashPrompt, isInlineQuoteCandidate, isLeadingSlashSkillPrompt, normalizeQuoteInput,
+  normalizeWorkspaceRelativePath, reconcileInlineQuotesForPlainEdit, sameQuotesList,
+  serializeQuotesPayload, splitQuotesByPlacement
 } from "../assets/harness/features/quotes/model.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -554,7 +555,7 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
 
   // 校验 session-send-controller.js 单源口径源码契约
   assert.match(sendCtrlSrc, /resolveTypedGoalPrefix\(draft\.text,\s*\{\s*backend,\s*backendGoalReady:\s*goalAllowed,/);
-  assert.match(sendCtrlSrc, /if\s*\(\(goalMode && Array\.isArray\(draft\.quotes\) && draft\.quotes\.length\)\s*\|\|\s*\(quotes\.length && isGoalPrompt\(finalPrompt\)\)\)/);
+  assert.match(sendCtrlSrc, /if\s*\(\(goalMode && \(\(Array\.isArray\(draft\.quotes\) && draft\.quotes\.length\) \|\| \(Array\.isArray\(draft\.inlineQuotes\) && draft\.inlineQuotes\.length\)\)\)\s*\|\|\s*\(quotes\.length && isGoalPrompt\(finalPrompt\)\)\)/);
   assert.doesNotMatch(sendCtrlSrc, /parseGoalPrefix/, "session-send-controller.js 不再保留与后端分裂的二次 parseGoalPrefix 校验");
   assert.doesNotMatch(queuedEditSrc, /hasLeadingSkillBeforeGoal/, "queued-edit.js 不再保留脆弱的 _offset === 0 判定");
 
@@ -2196,6 +2197,506 @@ test("[OPT-011 真实无头 Chromium 焦点回归] 划词引用后先清旧选�
     assert.equal(flashResult.reopenCount, 0, "点击已选中文本内部时浮动工具条不得在隐藏后再次闪现");
     assert.equal(flashResult.hidden, true, "点击已选中文本内部后浮动工具条应平稳隐藏");
 
+    assert.deepEqual(cdp.exceptions, [], `执行期间不应出现未捕获 JS 异常: ${cdp.exceptions.join("; ")}`);
+  } finally {
+    await cdp.close();
+    try { chrome.kill(); } catch {}
+    server.close();
+    await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("[OPT-011 行内短引用单元测试] 单源路由阈值、纯 Markdown 序列化、精确 promptRange、普通编辑对账与气泡安全渲染", async () => {
+  // 1) 单源分流口径：无路径且单行 <= 60 Unicode 码点入行内，超长/多行/带路径全部入顶部
+  assert.equal(MAX_INLINE_QUOTES, 10);
+  assert.equal(MAX_INLINE_QUOTE_CHARS, 60);
+  assert.equal(isInlineQuoteCandidate({ kind: "message", text: "暗色 2" }), true);
+  assert.equal(isInlineQuoteCandidate({ kind: "code", text: "handleSubmit(event)" }), true);
+  assert.equal(isInlineQuoteCandidate({ kind: "message", text: "😀".repeat(60) }), true, "60 个含代理对的 Unicode 码点仍允许行内");
+  assert.equal(isInlineQuoteCandidate({ kind: "message", text: "a".repeat(61) }), false, "超过 60 字符必须路由到顶部");
+  assert.equal(isInlineQuoteCandidate({ kind: "message", text: "第一行\n第二行" }), false, "多行内容必须路由到顶部");
+  assert.equal(isInlineQuoteCandidate({ kind: "file", path: "src/app.rs", text: "fn main() {}" }), false, "带路径 file 必须路由到顶部");
+  assert.equal(isInlineQuoteCandidate({ kind: "diff", path: "src/app.rs", text: "+let x = 1;" }), false, "带路径 diff 必须路由到顶部");
+  assert.equal(isInlineQuoteCandidate({ kind: "doc", path: "docs/a.md", text: "标题" }), false, "带路径 doc 必须路由到顶部");
+  assert.equal(isInlineQuoteCandidate({ kind: "workspaceFile", path: "README.md", text: "" }), false, "整文件引用必须路由到顶部");
+  assert.equal(isInlineQuoteCandidate({ kind: "message", path: "src/app.rs", text: "暗色 2" }), false, "含路径的引用不得入行内");
+
+  // 2) AI 最优纯 Markdown 文本序列化（零 XML 标签、自适应反引号与中文引号回退）
+  assert.equal(formatInlineQuoteToken({ kind: "message", text: "暗色 2" }), "「暗色 2」");
+  assert.equal(formatInlineQuoteToken({ kind: "message", text: "使用「暗色」" }), "\"使用「暗色」\"");
+  assert.equal(formatInlineQuoteToken({ kind: "message", text: "使用「\"暗色\"」" }), "`使用「\"暗色\"」`");
+  assert.equal(formatInlineQuoteToken({ kind: "code", text: "handleSubmit" }), "`handleSubmit`");
+  assert.equal(formatInlineQuoteToken({ kind: "code", text: "a`b" }), "``a`b``");
+  assert.equal(formatInlineQuoteToken({ kind: "code", text: "`foo`" }), "`` `foo` ``");
+
+  // 3) serializeComposerPromptParts：混合文本 + @file + $skill + 多个行内短引用 + Emoji 的精确 Unicode 码点 promptRange
+  const [promptEditorSrc, fileMentionsSrc] = await Promise.all([
+    readFile(path.join(assetRoot, "features/composer/prompt-editor.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/composer/file-mentions.js"), "utf8")
+  ]);
+  const extractRange = (src, startMarker, endMarker) => {
+    const start = src.indexOf(startMarker);
+    assert.ok(start >= 0, `未找到源码起点: ${startMarker}`);
+    const end = src.indexOf(endMarker, start);
+    assert.ok(end > start, `未找到源码终点: ${endMarker}`);
+    return src.slice(start, end);
+  };
+  const serializerSnippet = extractRange(
+    promptEditorSrc,
+    "export function composerPrompt(",
+    "\nexport function resizeEditorInput("
+  ).replace(/\bexport\s+/g, "");
+  const fileMentionSnippet = extractRange(
+    fileMentionsSrc,
+    "export function normalizeFileMentionPath(",
+    "\nexport function serializeFileMentionDraftEntry("
+  ).replace(/\bexport\s+/g, "");
+  const ctx = vm.createContext({
+    isInlineQuoteCandidate,
+    formatInlineQuoteToken,
+    normalizeWorkspaceRelativePath,
+    skillToken: skill => (skill?.name ? `$${skill.name}` : "")
+  });
+  vm.runInContext(`${fileMentionSnippet}\n${serializerSnippet}`, ctx);
+
+  // 中文紧贴「暗色 2」，英文代码 token 自动补齐空格避免粘连，且紧跟 @file 时强制补空格防路径吞入
+  // 注：UTF-16 索引中 "  "(0..2) + "🚀"(2..4) + "请把"(4..6) + "改为"(6..8) + "然后检查"(8..12)
+  const mixed = ctx.serializeComposerPromptParts(
+    "  🚀请把改为然后检查",
+    [],
+    false,
+    [{ path: "src/app.js", _offset: 6, _order: 0 }],
+    [
+      { id: "iq-1", kind: "message", role: "assistant", text: "暗色 2", placement: "inline", _offset: 6, _order: 1 },
+      { id: "iq-2", kind: "code", text: "darkThemeV2", placement: "inline", _offset: 8, _order: 2 }
+    ]
+  );
+  assert.equal(mixed.prompt, "🚀请把 @src/app.js 「暗色 2」改为 `darkThemeV2` 然后检查");
+  assert.equal(mixed.inlineQuotesWithRanges.length, 2);
+  const chars = Array.from(mixed.prompt);
+  const sliceRange = r => chars.slice(r[0], r[1]).join("");
+  assert.equal(sliceRange(mixed.inlineQuotesWithRanges[0].promptRange), "「暗色 2」", "含 Emoji 前缀与前导空白 trim 后 Unicode 码点区间必须精确命中");
+  assert.equal(sliceRange(mixed.inlineQuotesWithRanges[1].promptRange), "`darkThemeV2`", "代码类行内引用 Unicode 码点区间必须精确命中");
+
+  // 4) splitQuotesByPlacement、formatQuotesForCopy 与历史纯文本编辑对账
+  const split = splitQuotesByPlacement([
+    { id: "t-1", kind: "file", path: "src/a.rs", lineStart: 1, lineEnd: 3, text: "fn a() {}" },
+    { id: "i-1", kind: "message", role: "assistant", text: "暗色 2", placement: "inline", promptRange: [2, 8] }
+  ]);
+  assert.equal(split.topQuotes.length, 1);
+  assert.equal(split.inlineQuotes.length, 1);
+  assert.equal(formatQuotesForCopy(split.inlineQuotes), "", "整条消息复制不得重复拼出行内引用（正文已自然包含）");
+
+  const kept = reconcileInlineQuotesForPlainEdit("请使用「暗色 2」作为默认", "使用「暗色 2」作为默认", split.inlineQuotes);
+  assert.equal(kept.length, 1);
+  assert.deepEqual(kept[0].promptRange, [3, 9], "普通文本编辑修改前后文字但未破坏引用 token 时应无损重算 promptRange");
+  const degraded = reconcileInlineQuotesForPlainEdit("请使用「亮色 1」作为默认", "使用「暗色 2」作为默认", split.inlineQuotes);
+  assert.equal(degraded.length, 0, "用户手改破坏原行内引用文本时平滑退化为普通文字，不抛错");
+
+  // 5) markdown-renderer.js 精确 promptRange 替换：仅命中真实区间，绝不误伤手打同名文字或代码块
+  const noopPurify = () => ({
+    addHook() {},
+    sanitize: html => html
+  });
+  const renderer = createMarkdownRenderer({ marked, Marked, Renderer, createDOMPurify: noopPurify });
+  const rawMsg = "使用「暗色 2」对比手打「暗色 2」与代码 `「暗色 2」`";
+  const html = renderer.markdown(rawMsg, [], {
+    userMessage: true,
+    inlineQuotes: [{
+      id: "iq-render-1",
+      kind: "message",
+      role: "assistant",
+      text: "暗色 2",
+      preview: "暗色 2",
+      placement: "inline",
+      promptRange: [2, 8]
+    }]
+  });
+  const matches = html.match(/class="inline-quote message-inline-quote"/g) || [];
+  assert.equal(matches.length, 1, "仅 promptRange=[2,8] 对应的一处应渲染为 .message-inline-quote，手打同名文字与行内代码绝不误替换");
+  assert.ok(html.includes("对比手打「暗色 2」"), "手打相同字面量必须保持纯文本");
+  assert.ok(html.includes("<code>「暗色 2」</code>"), "行内代码中的相同字面量必须原样保留");
+
+  // 6) 第 1 轮 Flash 审查回归：
+  //    a) extractEditableQuotesFromItem 从 quotePromptText 按 promptRange 无损反解含前导/连续空格/制表符与代码反引号的行内短引用，
+  //       确保纯文本历史编辑重提对账不丢失元数据；
+  const spacedPrompt = "修改「  foo  bar」和 `   x\ty ` 完成";
+  const spacedExtracted = extractEditableQuotesFromItem({
+    quotePromptText: spacedPrompt,
+    quotedReferences: [
+      { id: "sp-1", kind: "message", role: "assistant", placement: "inline", preview: "foo bar", promptRange: [2, 14] },
+      { id: "sp-2", kind: "code", role: "assistant", placement: "inline", preview: "x y", promptRange: [16, 25] }
+    ]
+  }, spacedPrompt);
+  assert.equal(spacedExtracted.length, 2);
+  assert.equal(spacedExtracted[0].text, "  foo  bar", "应从 quotePromptText 按 promptRange 无损还原前导与连续空格，不退化为折叠 preview");
+  assert.equal(spacedExtracted[1].text, "  x\ty", "应无损剥离代码反引号与首尾填充空格还原原始缩进与制表符");
+  const spacedReconciled = reconcileInlineQuotesForPlainEdit(`请${spacedPrompt}！`, spacedPrompt, spacedExtracted);
+  assert.equal(spacedReconciled.length, 2, "含特殊空白的行内引用在历史编辑修改前后文字后必须完整对账保留");
+
+  //    b) markdown-renderer.js 行内短引用占位符与 @path 紧邻互不破坏（前/后紧邻文本引用均正常渲染，代码引用后紧邻 @path 维持隔离）
+  const adjAfterFile = "@src/app.js「暗色 2」";
+  const adjAfterFileHtml = renderer.markdown(adjAfterFile, [], {
+    userMessage: true,
+    inlineQuotes: [{ id: "adj-1", kind: "message", role: "assistant", preview: "暗色 2", placement: "inline", promptRange: [11, 17] }]
+  });
+  assert.match(adjAfterFileHtml, /data-file-mention-path="src\/app\.js"/, "@path 紧跟行内短引用时不得吞并占位符破坏路径");
+  assert.match(adjAfterFileHtml, /class="inline-quote message-inline-quote"/, "@path 后紧跟的行内短引用必须正常渲染为微标");
+
+  const adjBeforeFile = "「暗色 2」 @src/app.js";
+  const adjBeforeFileHtml = renderer.markdown(adjBeforeFile, [], {
+    userMessage: true,
+    inlineQuotes: [{ id: "adj-2", kind: "message", role: "assistant", preview: "暗色 2", placement: "inline", promptRange: [0, 6] }]
+  });
+  assert.match(adjBeforeFileHtml, /class="inline-quote message-inline-quote"/, "前置行内短引用必须正常渲染");
+  assert.match(adjBeforeFileHtml, /class="inline-file message-file-mention"[^>]*data-file-mention-path="src\/app\.js"/, "空格分隔后的 @path 应正常识别文件芯片");
+
+  const adjTightBeforeFile = "「暗色 2」@src/app.js";
+  const adjTightBeforeFileHtml = renderer.markdown(adjTightBeforeFile, [], {
+    userMessage: true,
+    inlineQuotes: [{ id: "adj-2b", kind: "message", role: "assistant", preview: "暗色 2", placement: "inline", promptRange: [0, 6] }]
+  });
+  assert.match(adjTightBeforeFileHtml, /class="inline-quote message-inline-quote"/);
+  assert.doesNotMatch(adjTightBeforeFileHtml, /message-file-mention/, "无空格紧接 `」` 的 @path 不得渲染为文件芯片，与 file-mentions.js 及后端 quote_refs.rs 左边界严格三端同构");
+
+  const adjCodeBeforeFile = "`foo`@src/app.js";
+  const adjCodeBeforeFileHtml = renderer.markdown(adjCodeBeforeFile, [], {
+    userMessage: true,
+    inlineQuotes: [{ id: "adj-3", kind: "code", role: "assistant", preview: "foo", placement: "inline", promptRange: [0, 5] }]
+  });
+  assert.match(adjCodeBeforeFileHtml, /class="inline-quote message-inline-quote"/);
+  assert.doesNotMatch(adjCodeBeforeFileHtml, /message-file-mention/, "反引号代码类行内引用紧接 @path 应维持与行内代码一致的隔离规则");
+});
+
+test("[OPT-011 真实无头 Chromium 行内短引用 E2E 回归] 短引用插光标处、长/路径引用入顶部、序列化与已发送气泡行内渲染定位", async t => {
+  const chromeExe = await findChromiumExecutable();
+  if (!chromeExe) {
+    t.skip("本机未检测到 Chrome/Edge/Playwright Chromium，跳过无头浏览器行内引用回归");
+    return;
+  }
+  const { server, baseUrl } = await startHarnessStaticServer();
+  const userDataDir = await mkdtemp(path.join(os.tmpdir(), "elves-inline-quote-e2e-"));
+  const chrome = spawnHidden(chromeExe, [
+    "--headless=new",
+    "--disable-gpu",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${userDataDir}`,
+    "--window-size=1280,900",
+    "about:blank"
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+
+  const wsUrl = await new Promise((resolve, reject) => {
+    let stderr = "";
+    const timer = setTimeout(() => reject(new Error(`等待 Chrome DevTools 超时: ${stderr}`)), 12000);
+    chrome.stderr.on("data", chunk => {
+      stderr += String(chunk);
+      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[1]);
+      }
+    });
+    chrome.once("exit", code => {
+      clearTimeout(timer);
+      reject(new Error(`Chrome 提前退出 code=${code}: ${stderr}`));
+    });
+  });
+
+  const listRes = await fetch(wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/list"));
+  const targets = await listRes.json();
+  const page = targets.find(entry => entry.type === "page");
+  const cdp = new CdpClient(page.webSocketDebuggerUrl);
+
+  try {
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.navigate", { url: `${baseUrl}/__quote-fixture.html` });
+    await new Promise(r => setTimeout(r, 200));
+
+    const result = await cdp.eval(`(async () => {
+      const registry = await import("/core/pane-registry.js");
+      const pmPrompt = await import("/features/composer/prosemirror-prompt.js");
+      const promptEditor = await import("/features/composer/prompt-editor.js");
+      const inputContent = await import("/features/composer/input-content.js");
+      const model = await import("/features/quotes/model.js");
+      const render = await import("/features/quotes/render.js");
+      const mdMod = await import("/markdown.js");
+      const mediaMod = await import("/features/messages/media.js");
+
+      await mdMod.warmMarkdownRenderer();
+
+      const promptEl = document.getElementById("main-prompt");
+      const quotesBar = document.getElementById("main-quotes");
+      const messagesEl = document.getElementById("main-messages");
+
+      // 准备一条历史 AI 消息供短引用点击定位验证
+      const aiArticle = document.createElement("article");
+      aiArticle.className = "message agent-message";
+      aiArticle.dataset.itemId = "ai-inline-src-1";
+      aiArticle.innerHTML = '<div class="markdown"><p>推荐主题选项：暗色 2 与极简浅色。</p></div>';
+      messagesEl.append(aiArticle);
+
+      const state = { quotedReferences: [], selectedInlineQuotes: [] };
+      const ctrl = pmPrompt.mountProseMirrorPrompt(promptEl, {
+        isReadOnly: () => false,
+        allowSkills: () => true,
+        allowedSkillBackend: () => "codex",
+        onDocChange: docState => {
+          state.selectedInlineQuotes = docState.inlineQuotes || [];
+        }
+      });
+
+      const mainPane = {
+        id: "main-pane",
+        mode: "main",
+        visible: true,
+        disposed: false,
+        threadId: "t-main",
+        capabilities: { writable: true },
+        root: document.querySelector('[data-pane-id="main-pane"]'),
+        refs: { prompt: promptEl, quotesBar, messages: messagesEl },
+        composer: {
+          state,
+          canAddQuote: () => true,
+          addQuote(raw) {
+            const normalized = model.normalizeQuoteInput(raw);
+            if (!normalized) return { ok: false };
+            if (model.isInlineQuoteCandidate(normalized)) {
+              const entry = { ...normalized, placement: "inline" };
+              const inserted = pmPrompt.insertPmInlineQuoteAtCaret(promptEl, entry);
+              if (!inserted) return { ok: false };
+              state.selectedInlineQuotes = pmPrompt.extractStateFromDoc(ctrl.view.state.doc).inlineQuotes;
+              return { ok: true, placement: "inline", quote: entry };
+            }
+            const res = model.addQuoteToList(state.quotedReferences, normalized);
+            if (!res.ok) return res;
+            state.quotedReferences = res.quotes;
+            render.renderComposerQuotesBar(quotesBar, state.quotedReferences, { ownerPaneId: mainPane.id, pane: mainPane });
+            return { ...res, placement: "top" };
+          }
+        }
+      };
+      registry.registerMainConversationPane(mainPane);
+
+      // 1) 在编辑器写入「使用作为默认」，并将光标精确定位在「使用」之后（offset=2）
+      promptEditor.writePromptContent(promptEl, "使用作为默认", [], false, [], []);
+      promptEditor.focusPromptEditor(promptEl, { intent: "user-edit", requireFocusGuard: false });
+      const posBetween = pmPrompt.plainOffsetToPmPos(ctrl.view.state.doc, 2);
+      const { TextSelection } = await import("/vendor/prosemirror.esm.js");
+      ctrl.view.dispatch(ctrl.view.state.tr.setSelection(TextSelection.create(ctrl.view.state.doc, posBetween)));
+
+      // 2) 引用短内容「暗色 2」：应就地插入行内 chip，顶部栏保持隐藏
+      const shortRes = mainPane.composer.addQuote({
+        kind: "message",
+        role: "assistant",
+        sourceMessageId: "ai-inline-src-1",
+        sourceThreadId: "t-main",
+        text: "暗色 2"
+      });
+      const inlineChipAfterInsert = promptEl.querySelector(".inline-quote");
+      const topBarHiddenAfterShort = quotesBar.hidden && state.quotedReferences.length === 0;
+      const docAfterShort = pmPrompt.extractStateFromDoc(ctrl.view.state.doc);
+
+      // 3) 再引用一条超过 60 字的长文本与一条带路径文件引用：应全部路由到顶部，不影响行内 chip
+      const longRes = mainPane.composer.addQuote({
+        kind: "message",
+        role: "assistant",
+        sourceMessageId: "ai-inline-src-1",
+        text: "这是一段明显超过六十个字符的长引用内容，用于确认系统会自动将其路由到输入框顶部引用胶囊栏而不会塞入正文编辑行内干扰自然输入体验。"
+      });
+      const fileRes = mainPane.composer.addQuote({
+        kind: "file",
+        path: "src/theme.css",
+        lineStart: 12,
+        lineEnd: 15,
+        text: ":root { --bg: #111; }"
+      });
+
+      // 4) 组装发送载荷，验证 prompt、quotes 与 composerDraft 完整精确
+      const payload = inputContent.composerInputContent({
+        text: docAfterShort.text,
+        skills: [],
+        fileMentions: [],
+        inlineQuotes: docAfterShort.inlineQuotes,
+        quotes: state.quotedReferences
+      }, { goalMode: false });
+
+      // 5) 点击行内 chip 打开预览浮层，点击移除按钮删除行内 chip
+      const inlineQuoteObj = state.selectedInlineQuotes[0];
+      render.openQuotePreviewPopover(inlineQuoteObj, inlineChipAfterInsert, {
+        pane: mainPane,
+        onRemove: () => {
+          pmPrompt.removePmInlineQuoteById(promptEl, inlineQuoteObj.id);
+          state.selectedInlineQuotes = pmPrompt.extractStateFromDoc(ctrl.view.state.doc).inlineQuotes;
+        }
+      });
+      await new Promise(r => setTimeout(r, 30));
+      const popoverOpened = Boolean(document.querySelector(".quote-preview-popover"));
+      document.querySelector('.quote-preview-popover [aria-label="移除此引用"]')?.click();
+      await new Promise(r => setTimeout(r, 30));
+      const inlineCountAfterRemove = promptEl.querySelectorAll(".inline-quote").length;
+
+      // 6) 已发送用户气泡渲染：纯行内短引用场景顶部不显示 .message-quotes-bar，正文行内渲染 .message-inline-quote，点击定位高亮源消息
+      const inlinePayloadOnly = payload.quotes.filter(q => q.placement === "inline");
+      const userArticle = document.createElement("article");
+      userArticle.className = "message user-message";
+      const bubble = document.createElement("div");
+      bubble.className = "user-bubble";
+      const mdEl = document.createElement("div");
+      mdEl.className = "markdown";
+      bubble.append(mdEl);
+      userArticle.append(bubble);
+      messagesEl.append(userArticle);
+      const topBarForInlineOnly = render.renderMessageQuotesBar({ quotedReferences: [] }, { pane: mainPane });
+      mediaMod.setMarkdown(mdEl, payload.prompt, [], {
+        userMessage: true,
+        inlineQuotes: inlinePayloadOnly,
+        quotePane: mainPane
+      });
+      const sentInlineChip = mdEl.querySelector(".message-inline-quote");
+      const sentChipText = sentInlineChip?.textContent?.trim() || "";
+      const sentChipHasIcon = Boolean(sentInlineChip?.querySelector("svg"));
+      // 点击已发送气泡内的行内短引用，验证定位并给源 AI 消息加脉冲高亮类（匹配点击坐标以通过 6px 拖拽防误触守卫）
+      sentInlineChip?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: 10, clientY: 10 }));
+      sentInlineChip?.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0, clientX: 10, clientY: 10 }));
+      await new Promise(r => setTimeout(r, 40));
+      const sourceHighlighted = aiArticle.classList.contains("quote-locate-pulse");
+
+      return {
+        shortPlacement: shortRes.placement,
+        longPlacement: longRes.placement,
+        filePlacement: fileRes.placement,
+        topBarHiddenAfterShort,
+        inlineChipText: inlineChipAfterInsert?.textContent?.trim() || "",
+        docText: docAfterShort.text,
+        docInlineOffset: docAfterShort.inlineQuotes?.[0]?._offset ?? -1,
+        topQuoteCount: state.quotedReferences.length,
+        topBarVisibleAfterLong: !quotesBar.hidden && quotesBar.querySelectorAll(".quote-pill").length === 2,
+        serializedPrompt: payload.prompt,
+        serializedQuotesCount: payload.quotes.length,
+        serializedInlineRange: inlinePayloadOnly[0]?.promptRange || null,
+        draftTopQuotesCount: payload.composerDraft.quotes?.length || 0,
+        draftInlineQuotesCount: payload.composerDraft.inlineQuotes?.length || 0,
+        popoverOpened,
+        inlineCountAfterRemove,
+        topBarForInlineOnlyIsNull: topBarForInlineOnly === null,
+        sentChipText,
+        sentChipHasIcon,
+        sourceHighlighted
+      };
+    })()`);
+
+    assert.equal(result.shortPlacement, "inline", "单行短引用必须路由到行内");
+    assert.equal(result.topBarHiddenAfterShort, true, "仅有行内短引用时顶部引用栏必须保持隐藏");
+    assert.equal(result.inlineChipText, "暗色 2", "行内 chip 应直接展示极简引用文本");
+    assert.equal(result.docText, "使用作为默认", "插入行内原子节点不得破坏前后纯文本");
+    assert.equal(result.docInlineOffset, 2, "行内节点必须精确落在光标位置 offset=2 处");
+    assert.equal(result.longPlacement, "top", "超过 60 字的长引用必须路由到顶部");
+    assert.equal(result.filePlacement, "top", "带路径的文件引用必须路由到顶部");
+    assert.equal(result.topQuoteCount, 2);
+    assert.equal(result.topBarVisibleAfterLong, true, "顶部胶囊栏应展示 2 条块级引用");
+    assert.equal(result.serializedPrompt, "使用「暗色 2」作为默认", "发送文本应自然形成「文字+引用+文字」零 XML 句式");
+    assert.equal(result.serializedQuotesCount, 3, "顶层 quotes 应合并 2 条顶部引用 + 1 条行内引用");
+    assert.deepEqual(result.serializedInlineRange, [2, 8], "行内引用 promptRange 必须精确指向「暗色 2」");
+    assert.equal(result.draftTopQuotesCount, 2, "composerDraft.quotes 仅保存顶部引用");
+    assert.equal(result.draftInlineQuotesCount, 1, "composerDraft.inlineQuotes 保存带 _offset 的行内引用");
+    assert.equal(result.popoverOpened, true, "点击编辑区行内 chip 应打开预览浮层");
+    assert.equal(result.inlineCountAfterRemove, 0, "点击预览浮层移除按钮应从编辑器删除对应行内 chip");
+    assert.equal(result.topBarForInlineOnlyIsNull, true, "仅含行内引用的已发送气泡不得展示顶部引用栏");
+    assert.equal(result.sentChipText, "暗色 2", "已发送气泡行内短引用应渲染紧凑微标");
+    assert.equal(result.sentChipHasIcon, true, "已发送气泡行内短引用应带语义图标");
+    assert.equal(result.sourceHighlighted, true, "点击已发送气泡内行内短引用必须定位并脉冲高亮源消息");
+
+    // 7) 回归验证（2026-12-09 用户反馈 2 项）：
+    //    a) 失焦后通过右键引用文件/短文本插入芯片，焦点与可见 DOM 光标必须准确落在芯片之后（末尾），真实键入文字紧跟芯片右侧；
+    //    b) 行内短引用与行内 @文件气泡桌面端统一收紧为 <=200px，且采用确定宽度防止撑大 .user-bubble。
+    await cdp.eval(`(async () => {
+      const pmPrompt = await import("/features/composer/prosemirror-prompt.js");
+      const promptEditor = await import("/features/composer/prompt-editor.js");
+      const promptEl = document.getElementById("main-prompt");
+      const ctrl = pmPrompt.getPromptPmView(promptEl);
+      promptEditor.writePromptContent(promptEl, "测试引用后的焦点", [], false, null, {
+        fileMentions: [],
+        inlineQuotes: [],
+        resetHistory: true
+      });
+      // 先聚焦到末尾形成真实的 DOM Selection，再模拟点击右键菜单导致编辑框失焦但浏览器 DOM Selection 仍留在「焦点」右侧
+      promptEditor.focusPromptEditor(promptEl, { intent: "user-edit", requireFocusGuard: false, selectEnd: true });
+      promptEl.blur();
+      // 失焦态插入工作区文件提及芯片并同步回焦
+      pmPrompt.insertPmFileMentionAtCaret(promptEl, { path: "docs/ui-components/conversation-and-composer-preview.html", isDir: false });
+      promptEditor.focusPromptEditor(promptEl, { intent: "user-edit", requireFocusGuard: false, syncPmSelection: true });
+      window.__caretCheckView = ctrl.view;
+      window.__caretCheckPm = pmPrompt;
+      window.__caretCheckEditor = promptEditor;
+      window.__caretCheckPrompt = promptEl;
+    })()`);
+    await new Promise(r => setTimeout(r, 40));
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", text: "Z", key: "Z", unmodifiedText: "Z" });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Z" });
+    await new Promise(r => setTimeout(r, 40));
+
+    const fileCaretResult = await cdp.eval(`(() => {
+      const doc = window.__caretCheckView.state.doc;
+      const extracted = window.__caretCheckPm.extractStateFromDoc(doc);
+      // 接着再模拟失焦插入行内短引用芯片并回焦
+      window.__caretCheckPrompt.blur();
+      window.__caretCheckPm.insertPmInlineQuoteAtCaret(window.__caretCheckPrompt, {
+        kind: "message",
+        role: "assistant",
+        text: "暗色 2"
+      });
+      window.__caretCheckEditor.focusPromptEditor(window.__caretCheckPrompt, {
+        intent: "user-edit",
+        requireFocusGuard: false,
+        syncPmSelection: true
+      });
+      return {
+        textAfterFileType: extracted.text,
+        fileOffset: extracted.fileMentions?.[0]?._offset ?? -1,
+        pmSelAfterInlineQuote: window.__caretCheckView.state.selection.from,
+        pmDocEndAfterInlineQuote: window.__caretCheckView.state.doc.content.size - 1
+      };
+    })()`);
+    await new Promise(r => setTimeout(r, 40));
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", text: "Y", key: "Y", unmodifiedText: "Y" });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Y" });
+    await new Promise(r => setTimeout(r, 40));
+
+    const inlineAndWidthResult = await cdp.eval(`(async () => {
+      const doc = window.__caretCheckView.state.doc;
+      const extracted = window.__caretCheckPm.extractStateFromDoc(doc);
+      const messagesEl = document.getElementById("main-messages");
+      // 构造带 55 字行内短引用与长文件名 @提及 的已发送用户气泡，验证芯片 <=200px 且气泡不被未截断文本撑宽
+      const longQuoteMsg = document.createElement("article");
+      longQuoteMsg.className = "message user-message";
+      longQuoteMsg.innerHTML = '<div class="user-bubble markdown"><p>请看<span class="inline-quote message-inline-quote"><span class="inline-quote-icon"></span><span class="inline-quote-label">这是一段接近六十个字符的短内容引用测试用来检测气泡宽度有没有被未截断宽度撑大</span></span>这里</p></div>';
+      const longFileMsg = document.createElement("article");
+      longFileMsg.className = "message user-message";
+      longFileMsg.innerHTML = '<div class="user-bubble markdown"><p>请看<span class="inline-file message-file-mention"><span class="inline-file-icon"></span><span class="inline-file-name">conversation-and-composer-preview-very-long-filename.html</span></span>这里</p></div>';
+      messagesEl.append(longQuoteMsg, longFileMsg);
+      const qBubbleW = Math.round(longQuoteMsg.querySelector(".user-bubble").getBoundingClientRect().width);
+      const qChipW = Math.round(longQuoteMsg.querySelector(".message-inline-quote").getBoundingClientRect().width);
+      const fBubbleW = Math.round(longFileMsg.querySelector(".user-bubble").getBoundingClientRect().width);
+      const fChipW = Math.round(longFileMsg.querySelector(".message-file-mention").getBoundingClientRect().width);
+      return {
+        textAfterInlineType: extracted.text,
+        inlineOffset: extracted.inlineQuotes?.[0]?._offset ?? -1,
+        qBubbleW, qChipW, fBubbleW, fChipW
+      };
+    })()`);
+
+    assert.equal(fileCaretResult.textAfterFileType, "测试引用后的焦点 Z", "失焦插入文件芯片并回焦后，直接键入文字必须落在芯片右侧末尾而非芯片之前");
+    assert.equal(fileCaretResult.fileOffset, 8, "文件芯片必须保持在「测试引用后的焦点」之后、新键入文字「Z」之前");
+    assert.equal(fileCaretResult.pmSelAfterInlineQuote, fileCaretResult.pmDocEndAfterInlineQuote, "失焦插入行内短引用芯片后 ProseMirror 选区必须落在文档末尾");
+    assert.equal(inlineAndWidthResult.textAfterInlineType, "测试引用后的焦点 ZY", "失焦插入行内短引用并回焦后，直接键入文字必须落在行内短引用芯片右侧末尾");
+    assert.equal(inlineAndWidthResult.inlineOffset, 10, "行内短引用芯片必须保持在「Z」之后、新键入文字「Y」之前");
+    assert.ok(inlineAndWidthResult.qChipW <= 200, `已发送行内短引用芯片宽度应 <= 200px，实际=${inlineAndWidthResult.qChipW}`);
+    assert.ok(inlineAndWidthResult.fChipW <= 200, `已发送行内 @文件芯片宽度应 <= 200px，实际=${inlineAndWidthResult.fChipW}`);
+    assert.ok(inlineAndWidthResult.qBubbleW <= 340, `含长行内短引用的 .user-bubble 不得被未截断文本撑大（旧 bug 为 ~593px），实际=${inlineAndWidthResult.qBubbleW}`);
+    assert.ok(inlineAndWidthResult.fBubbleW <= 340, `含长 @文件提及的 .user-bubble 不得被未截断文本撑大（旧 bug 为 ~578px），实际=${inlineAndWidthResult.fBubbleW}`);
     assert.deepEqual(cdp.exceptions, [], `执行期间不应出现未捕获 JS 异常: ${cdp.exceptions.join("; ")}`);
   } finally {
     await cdp.close();

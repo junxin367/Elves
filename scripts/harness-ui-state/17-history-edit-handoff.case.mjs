@@ -2182,7 +2182,7 @@ test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令�
   const sendSrc = await readFile(new URL("../../assets/harness/features/composer/session-send-controller.js", import.meta.url), "utf8");
   assert.match(sendSrc, /writePromptContent\(prompt,\s*prev\.originalText\);\s*if\s*\(typeof onInputReset === "function"\)\s*onInputReset\(\);/, "提示词优化恢复原文时必须重置 Slash 抑制");
   assert.match(sendSrc, /writePromptContent\(prompt,\s*nextText\);\s*if\s*\(typeof onInputReset === "function"\)\s*onInputReset\(\);/, "提示词优化写入新文本时必须重置 Slash 抑制");
-  assert.match(sendSrc, /host\.writeOptimizationContent\(nextText,\s*null,\s*null\);/, "提示词优化结果应用必须经 writeOptimizationContent 写回各宿主输入区");
+  assert.match(sendSrc, /host\.writeOptimizationContent\(nextText,\s*null,\s*null,\s*null\);/, "提示词优化结果应用必须经 writeOptimizationContent 写回各宿主输入区");
   const editorSrc = await readFile(new URL("../../assets/harness/features/composer/prompt-editor.js", import.meta.url), "utf8");
   assert.doesNotMatch(editorSrc, /afterSkills instanceof Set/, "promptPoint 必须使用 duck-typing 替代 instanceof Set 以兼容跨 realm");
   const menuSrc = await readFile(new URL("../../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8");

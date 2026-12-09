@@ -1117,8 +1117,8 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
   assert.equal(plainClip?.plain, "line1\nline2", "多行纯文本右键复制须输出单换行而非双换行");
 
   // P1-6 & 新 P1-1 回归：发送序列化自动剥离 path === "" 的失效 Skill 节点，且 matchingDraft 同步过滤失效 Skill 保证发送后正常清框并保护发后修改
-  const composerPromptFn = rawVm.runInContext(
-    `(() => {\n${sourceSection("function composerPrompt(", "function resizeEditorInput(")}\nreturn composerPrompt;\n})()`,
+  const { composerPrompt: composerPromptFn, serializeComposerPromptParts: serializeComposerPromptPartsFn } = rawVm.runInContext(
+    `(() => {\n${sourceSection("function composerPrompt(", "function resizeEditorInput(")}\nreturn { composerPrompt, serializeComposerPromptParts };\n})()`,
     rawVm.createContext({ getMainPaneRef: () => null, readMainComposerState: () => ({ selectedSkills: [] }), Math, Number, String })
   );
   assert.equal(
@@ -1133,8 +1133,10 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
     WeakMap, Map, Set, Array, String, Number, Math, Object, JSON, Boolean,
     submittedDrafts: new WeakMap(),
     composerPrompt: composerPromptFn,
+    serializeComposerPromptParts: serializeComposerPromptPartsFn,
     sameSkills: (l, r) => JSON.stringify(l.map(s => `${s.name}\0${s.path || ""}`)) === JSON.stringify(r.map(s => `${s.name}\0${s.path || ""}`)),
-    sameFileMentionsList: (l, r) => JSON.stringify(l || []) === JSON.stringify(r || [])
+    sameFileMentionsList: (l, r) => JSON.stringify(l || []) === JSON.stringify(r || []),
+    sameInlineQuotesList: (l, r) => JSON.stringify(l || []) === JSON.stringify(r || [])
   });
   rawVm.runInContext(sourceSection("function matchingDraft("), matchingDraftCtx);
   const sentPayload = { prompt: "hello", skills: undefined, goalMode: false, scheduledAtMs: null, permissionMode: "configured", images: [], files: [] };

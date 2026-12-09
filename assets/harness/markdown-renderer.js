@@ -224,8 +224,27 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   // 规范化与边界口径与 features/composer/file-mentions.js、quotes/model.js 及后端 quote_refs.rs 保持 100% 同构。
   const ALLOWED_FILE_MENTION_AT_DELIMITERS = new Set([..."([{\uFF08\u3010，。、；：！？“‘「『《,;:!?"]);
   const DISALLOWED_FILE_MENTION_AT_PREV_RE = /[\p{L}\p{N}._%+-]/u;
-  const FILE_MENTION_UNQUOTED_STOP_RE = /[\s`<>'",;!?\uFF08\uFF09\u3010\u3011，。、；：！？《》「」『』“”‘’]/;
+  // 必须包含行内短引用私用区占位符 \uE210 / \uE211，防止 `@src/app.js「short」` 紧邻时 `@path` 吞并短引用占位符。
+  const FILE_MENTION_UNQUOTED_STOP_RE = /[\s`<>'",;!?\uFF08\uFF09\u3010\u3011，。、；：！？《》「」『』“”‘’\uE210\uE211]/;
   const FILE_MENTION_TRAILING_PUNCT_RE = /[.,;:!?]$/;
+  let activeInlineQuoteSlots = null;
+
+  const isAllowedFileMentionPrevText = (prevText, slots = activeInlineQuoteSlots) => {
+    if (!prevText) return true;
+    let prevChar = lastCodePoint(prevText);
+    if (!prevChar) return true;
+    // 前方紧邻行内短引用占位符 `\uE210<idx>\uE211` 时，按原始包裹串尾字符参与左边界判定，
+    // 确保渲染层与 file-mentions.js 及后端 quote_refs.rs::is_inline_mention_left_boundary 保持 100% 三端同构。
+    if (prevChar === "\uE211" && slots?.slots?.length) {
+      const m = prevText.match(/\uE210(\d+)\uE211$/);
+      const slot = m ? slots.slots[Number(m[1])] : null;
+      if (slot?.rawToken) {
+        prevChar = lastCodePoint(slot.rawToken);
+      }
+    }
+    return !DISALLOWED_FILE_MENTION_AT_PREV_RE.test(prevChar)
+      && (/\s/u.test(prevChar) || ALLOWED_FILE_MENTION_AT_DELIMITERS.has(prevChar));
+  };
 
   const normalizeWorkspaceRelativePathForMention = raw => {
     const value = String(raw ?? "");
@@ -309,10 +328,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     },
     tokenizer(src, tokens) {
       if (!src || src[0] !== "@") return;
-      const prevChar = lastCodePoint(tokens?.at?.(-1)?.raw || "");
-      const prevOk = !prevChar
-        || (!DISALLOWED_FILE_MENTION_AT_PREV_RE.test(prevChar)
-          && (/\s/u.test(prevChar) || ALLOWED_FILE_MENTION_AT_DELIMITERS.has(prevChar)));
+      const prevRaw = tokens?.at?.(-1)?.raw || "";
+      const prevOk = isAllowedFileMentionPrevText(prevRaw);
       if (!prevOk || src.length < 2) return;
       if (src[1] === '"') {
         let j = 2;
@@ -416,7 +433,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
 
   const createRenderer = (remoteImages, {
     userMessage = false, skills = [], slashSkills = [], skillLink, remoteVideos = [], fileDocument = false,
-    verifyImplicitFileRefs = false, resolveImplicitFileRef = null
+    verifyImplicitFileRefs = false, resolveImplicitFileRef = null, inlineQuoteSlots = null
   } = {}) => {
     const registeredVideos = new Map((Array.isArray(remoteVideos) ? remoteVideos : [])
       .filter(video => typeof video?.source === "string").map(video => [video.source, video]));
@@ -556,17 +573,54 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       }
       return result + renderPlainTextWithSkills(text.slice(start), start > 0 ? text[start - 1] : precedingChar);
     };
+    const inlineQuoteSlotHtml = slot => {
+      if (!slot) return "";
+      const kind = slot.kind === "code" ? "code" : "message";
+      const roleAttr = slot.role && /^(?:assistant|user|tool|thinking|error)$/u.test(slot.role)
+        ? ` data-role="${slot.role}"` : "";
+      const label = escapeHtml(slot.displayText || "");
+      return `<span class="inline-quote message-inline-quote" data-elves-inline-quote="1" data-inline-quote-index="${slot.index}" data-kind="${kind}"${roleAttr} data-no-quote="true" title="${label}"><span class="inline-quote-label${kind === "code" ? " is-mono" : ""}">${label}</span></span>`;
+    };
+    const renderPathsWithInlineQuotes = (text, precedingChar = "") => {
+      if (!text) return "";
+      if (!inlineQuoteSlots?.slots?.length || !text.includes(inlineQuoteSlots.open)) {
+        return renderPaths(text, precedingChar);
+      }
+      const { open, close, slots } = inlineQuoteSlots;
+      let out = "";
+      let cursor = 0;
+      while (cursor < text.length) {
+        const start = text.indexOf(open, cursor);
+        if (start < 0) break;
+        const end = text.indexOf(close, start + open.length);
+        if (end < 0) break;
+        const idxStr = text.slice(start + open.length, end);
+        const slotIndex = /^\d+$/u.test(idxStr) ? Number(idxStr) : -1;
+        const slot = slotIndex >= 0 && slotIndex < slots.length ? slots[slotIndex] : null;
+        if (!slot) {
+          out += renderPaths(text.slice(cursor, end + close.length), cursor > 0 ? text[cursor - 1] : precedingChar);
+          cursor = end + close.length;
+          continue;
+        }
+        if (start > cursor) {
+          out += renderPaths(text.slice(cursor, start), cursor > 0 ? text[cursor - 1] : precedingChar);
+        }
+        out += inlineQuoteSlotHtml(slot);
+        cursor = end + close.length;
+      }
+      if (cursor < text.length) {
+        out += renderPaths(text.slice(cursor), cursor > 0 ? text[cursor - 1] : precedingChar);
+      }
+      return out;
+    };
     // 行内 `@path` 必须在 renderPaths 之前识别，防止 `@crates/elves-harness/src/quote_refs.rs` 的路径段被隐式路径扫描提前吞并。
     // 仅在 userMessage === true 且非 fileDocument 的纯文本 token 内运行，天然免疫行内反引号、围栏代码块、链接与 HTML。
     const renderInlineFileMentionsAndPaths = text => {
-      if (!userMessage || fileDocument || !text || !text.includes("@")) return renderPaths(text);
+      if (!userMessage || fileDocument || !text || !text.includes("@")) return renderPathsWithInlineQuotes(text);
       let result = "", start = 0, i = 0;
       while (i < text.length) {
         if (text[i] !== "@") { i++; continue; }
-        const prevChar = i > 0 ? text[i - 1] : "";
-        const prevOk = i === 0
-          || (!DISALLOWED_FILE_MENTION_AT_PREV_RE.test(prevChar)
-            && (/\s/u.test(prevChar) || ALLOWED_FILE_MENTION_AT_DELIMITERS.has(prevChar)));
+        const prevOk = i === 0 || isAllowedFileMentionPrevText(text.slice(0, i), inlineQuoteSlots);
         if (!prevOk) { i++; continue; }
 
         if (i + 1 < text.length && text[i + 1] === '"') {
@@ -590,7 +644,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
           if (closed) {
             const parsed = parseFileMentionCandidate(buf);
             if (parsed.path) {
-              result += renderPaths(text.slice(start, i), start > 0 ? text[start - 1] : "")
+              result += renderPathsWithInlineQuotes(text.slice(start, i), start > 0 ? text[start - 1] : "")
                 + inlineFileMentionHtml(parsed.path, parsed.isDirHint);
               start = j;
             }
@@ -610,7 +664,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
           const parsed = parseFileMentionCandidate(cleaned);
           if (parsed.path) {
             const tokenEnd = i + 1 + consumedLen;
-            result += renderPaths(text.slice(start, i), start > 0 ? text[start - 1] : "")
+            result += renderPathsWithInlineQuotes(text.slice(start, i), start > 0 ? text[start - 1] : "")
               + inlineFileMentionHtml(parsed.path, Boolean(isDirHint || parsed.isDirHint));
             start = tokenEnd;
             i = tokenEnd;
@@ -619,7 +673,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         }
         i = j;
       }
-      return result + renderPaths(text.slice(start), start > 0 ? text[start - 1] : "");
+      return result + renderPathsWithInlineQuotes(text.slice(start), start > 0 ? text[start - 1] : "");
     };
     renderer.inlineFileMention = token => {
       if (linkDepth > 0 || !userMessage || fileDocument) return escapeHtml(token.raw);
@@ -630,10 +684,9 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       const html = renderText.call(this, token);
       if (linkDepth || token.type !== "text" || token.tokens) return html;
       // 当 MarkedCtor 可用时，userChatMarkedEngine 已挂载 inlineFileMentionExtension 在词法阶段统一处理 @path 边界；
-      // 此处仅保留普通隐式路径扫描，避免 `` `code`@src/a.rs ``、`**bold**@src/a.rs`、`[link](url)@src/a.rs`、`foo\\@src/a.rs`
-      // 因前序 token 拆段后在 text token 开头（i === 0）绕过词法边界检查被误渲染成芯片。
+      // 此处仅保留普通隐式路径与行内短引用占位替换，避免 `` `code`@src/a.rs `` 等绕过词法边界检查。
       // 仅在 MarkedCtor 不可用的降级路径下保留 renderInlineFileMentionsAndPaths(token.text)。
-      return typeof MarkedCtor === "function" ? renderPaths(token.text) : renderInlineFileMentionsAndPaths(token.text);
+      return typeof MarkedCtor === "function" ? renderPathsWithInlineQuotes(token.text) : renderInlineFileMentionsAndPaths(token.text);
     };
     const renderCodespan = renderer.codespan;
     renderer.codespan = function (token) {
@@ -728,7 +781,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       "start", "target", "title", "type", "data-remote-media", "data-local-file-path", "data-local-file-line",
       "data-pending-file-path", "data-pending-file-line", "data-skill-name", "data-code-lang",
       "data-elves-file-mention", "data-file-mention-path", "data-file-mention-dir",
-      "data-file-mention-unresolved", "data-pending-file-mention"
+      "data-file-mention-unresolved", "data-pending-file-mention",
+      "data-elves-inline-quote", "data-inline-quote-index", "data-kind", "data-role", "data-no-quote"
     ],
     ALLOW_ARIA_ATTR: false,
     ALLOW_DATA_ATTR: false,
@@ -749,6 +803,27 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
 
   purifier.addHook("uponSanitizeAttribute", (node, data) => {
     const isFileMentionNode = Boolean(node?.classList?.contains?.("message-file-mention"));
+    const isInlineQuoteNode = Boolean(node?.classList?.contains?.("message-inline-quote"));
+    if (data.attrName === "data-elves-inline-quote"
+        && (!isInlineQuoteNode || data.attrValue !== "1")) {
+      data.keepAttr = false;
+    }
+    if (data.attrName === "data-inline-quote-index"
+        && (!isInlineQuoteNode || !/^\d{1,3}$/u.test(data.attrValue))) {
+      data.keepAttr = false;
+    }
+    if (data.attrName === "data-kind"
+        && (!isInlineQuoteNode || (data.attrValue !== "message" && data.attrValue !== "code"))) {
+      data.keepAttr = false;
+    }
+    if (data.attrName === "data-role"
+        && (!isInlineQuoteNode || !/^(?:assistant|user|tool|thinking|error)$/u.test(data.attrValue))) {
+      data.keepAttr = false;
+    }
+    if (data.attrName === "data-no-quote"
+        && (!isInlineQuoteNode || data.attrValue !== "true")) {
+      data.keepAttr = false;
+    }
     if (data.attrName === "data-local-file-path" || data.attrName === "data-pending-file-path") {
       const validMentionPath = isFileMentionNode && Boolean(normalizeWorkspaceRelativePathForMention(data.attrValue));
       if (!validMentionPath && !localFileReference(data.attrValue, true, true, { decode: false })) {
@@ -793,9 +868,70 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     }
   });
 
+  // 将用户消息中经后端旁路索引核验的行内短引用按精确 Unicode 码点 promptRange 替换为私用区占位符，
+  // 防止被 Markdown 语法、隐式路径或 Skill 正则误拆，并在最终输出阶段将遗留于代码块等位置的占位符无损还原为原始文本。
+  const prepareInlineQuoteSlots = (source, inlineQuotes) => {
+    if (!source || !Array.isArray(inlineQuotes) || !inlineQuotes.length) {
+      return { text: source, inlineQuoteSlots: null };
+    }
+    const open = "\uE210";
+    const close = "\uE211";
+    if (source.includes(open) || source.includes(close)) {
+      return { text: source, inlineQuoteSlots: null };
+    }
+    const chars = [...source];
+    const ordered = inlineQuotes
+      .map((quote, index) => ({ quote, index }))
+      .filter(({ quote }) => quote?.placement === "inline"
+        && Array.isArray(quote.promptRange)
+        && quote.promptRange.length === 2
+        && Number.isInteger(quote.promptRange[0])
+        && Number.isInteger(quote.promptRange[1])
+        && quote.promptRange[0] >= 0
+        && quote.promptRange[1] > quote.promptRange[0]
+        && quote.promptRange[1] <= chars.length)
+      .sort((left, right) => left.quote.promptRange[0] - right.quote.promptRange[0]);
+    if (!ordered.length) return { text: source, inlineQuoteSlots: null };
+    const slots = [];
+    let prevEnd = 0;
+    let out = "";
+    for (const { quote, index } of ordered) {
+      const [start, end] = quote.promptRange;
+      if (start < prevEnd) continue;
+      if (start > prevEnd) out += chars.slice(prevEnd, start).join("");
+      const rawToken = chars.slice(start, end).join("");
+      const displayText = typeof quote.preview === "string" && quote.preview.trim()
+        ? quote.preview.trim()
+        : (typeof quote.text === "string" && quote.text.trim() ? quote.text.trim() : rawToken);
+      const slotIndex = slots.length;
+      slots.push({
+        index,
+        kind: quote.kind === "code" ? "code" : "message",
+        role: typeof quote.role === "string" ? quote.role : "",
+        displayText,
+        rawToken
+      });
+      out += `${open}${slotIndex}${close}`;
+      prevEnd = end;
+    }
+    if (!slots.length) return { text: source, inlineQuoteSlots: null };
+    if (prevEnd < chars.length) out += chars.slice(prevEnd).join("");
+    return { text: out, inlineQuoteSlots: { open, close, slots } };
+  };
+
+  const restoreUnconsumedInlineQuoteSlots = (html, inlineQuoteSlots) => {
+    if (!inlineQuoteSlots?.slots?.length || !html || !html.includes(inlineQuoteSlots.open)) return html;
+    const { open, close, slots } = inlineQuoteSlots;
+    const pattern = new RegExp(`${open}(\\d+)${close}`, "g");
+    return html.replace(pattern, (match, idxStr) => {
+      const slot = slots[Number(idxStr)];
+      return slot ? escapeHtml(slot.rawToken) : match;
+    });
+  };
+
   function markdown(text, remoteImages = [], {
     userMessage = false, skills = [], slashSkills = [], skillLink, remoteVideos = [], inline = false, fileDocument = false,
-    verifyImplicitFileRefs = false, resolveImplicitFileRef = null
+    verifyImplicitFileRefs = false, resolveImplicitFileRef = null, inlineQuotes = []
   } = {}) {
     const source = String(text ?? "");
     const engine = fileDocument ? fileMarkedEngine : (userMessage ? userChatMarkedEngine : chatMarkedEngine);
@@ -809,34 +945,58 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         async: false, gfm: true, renderer
       }), { ...sanitizeOptions, ALLOWED_TAGS: ["code", "del", "em", "strong"], ALLOWED_ATTR: [] });
     }
-    const html = engine.parse(userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
-      async: false,
-      breaks: userMessage,
-      gfm: true,
-      pedantic: false,
-      renderer: createRenderer(remoteImages, {
-        userMessage, skills, slashSkills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs, resolveImplicitFileRef
-      })
-    });
-    return purifier.sanitize(html, sanitizeOptions);
+    const baseInput = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
+    const prepared = userMessage && !fileDocument
+      ? prepareInlineQuoteSlots(baseInput, inlineQuotes)
+      : { text: baseInput, inlineQuoteSlots: null };
+    const prevSlots = activeInlineQuoteSlots;
+    activeInlineQuoteSlots = prepared.inlineQuoteSlots;
+    let html;
+    try {
+      html = engine.parse(prepared.text, {
+        async: false,
+        breaks: userMessage,
+        gfm: true,
+        pedantic: false,
+        renderer: createRenderer(remoteImages, {
+          userMessage, skills, slashSkills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs,
+          resolveImplicitFileRef, inlineQuoteSlots: prepared.inlineQuoteSlots
+        })
+      });
+    } finally {
+      activeInlineQuoteSlots = prevSlots;
+    }
+    return purifier.sanitize(restoreUnconsumedInlineQuoteSlots(html, prepared.inlineQuoteSlots), sanitizeOptions);
   }
 
   // 顶层分块延迟渲染：仅对未命中前缀缓存的活动块调用 renderHtml() 与 DOMPurify，
   // 将长回复流式期的单帧 Markdown 复杂度从 O(N) 降至 O(1)，同时保留引用式链接 tokens.links 一致性。
   function markdownBlocks(text, remoteImages = [], {
     userMessage = false, skills = [], slashSkills = [], skillLink, remoteVideos = [], fileDocument = false,
-    verifyImplicitFileRefs = false, resolveImplicitFileRef = null
+    verifyImplicitFileRefs = false, resolveImplicitFileRef = null, inlineQuotes = []
   } = {}) {
     const source = String(text ?? "");
-    const cleaned = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
+    const baseInput = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
+    const prepared = userMessage && !fileDocument
+      ? prepareInlineQuoteSlots(baseInput, inlineQuotes)
+      : { text: baseInput, inlineQuoteSlots: null };
+    const cleaned = prepared.text;
     const engine = fileDocument ? fileMarkedEngine : (userMessage ? userChatMarkedEngine : chatMarkedEngine);
     const options = { ...(engine.defaults || {}), async: false, breaks: userMessage, gfm: true, pedantic: false };
-    const tokens = engine.lexer(cleaned, options);
+    const prevSlots = activeInlineQuoteSlots;
+    activeInlineQuoteSlots = prepared.inlineQuoteSlots;
+    let tokens;
+    try {
+      tokens = engine.lexer(cleaned, options);
+    } finally {
+      activeInlineQuoteSlots = prevSlots;
+    }
     const links = tokens.links || {};
     const linksKey = Object.keys(links).length ? JSON.stringify(links) : "";
     let renderer = null;
     const ensureRenderer = () => (renderer ||= createRenderer(remoteImages, {
-      userMessage, skills, slashSkills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs, resolveImplicitFileRef
+      userMessage, skills, slashSkills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs,
+      resolveImplicitFileRef, inlineQuoteSlots: prepared.inlineQuoteSlots
     }));
     const blocks = [];
     for (const token of tokens) {
@@ -848,7 +1008,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
           const slice = [token];
           slice.links = links;
           const html = engine.parser(slice, { ...options, renderer: ensureRenderer() });
-          return purifier.sanitize(html, sanitizeOptions).trim();
+          return purifier.sanitize(restoreUnconsumedInlineQuoteSlots(html, prepared.inlineQuoteSlots), sanitizeOptions).trim();
         }
       });
     }

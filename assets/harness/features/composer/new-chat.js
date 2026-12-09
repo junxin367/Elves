@@ -10,7 +10,10 @@ import {
   setCreationInstanceId, setCreationProject, syncNewChatProjectPicker
 } from "./creation-state.js";
 import { restoreDraft } from "./draft-restore.js";
-import { attachmentDrafts, draftKey, drafts, fileMentionDrafts, goalDrafts, quoteDrafts, rememberDraft, skillDrafts, snapshotDraft, storeDraft } from "./drafts.js";
+import {
+  attachmentDrafts, draftKey, drafts, fileMentionDrafts, goalDrafts, inlineQuoteDrafts,
+  quoteDrafts, rememberDraft, skillDrafts, snapshotDraft, storeDraft
+} from "./drafts.js";
 import { refreshNewChatBranch } from "./new-chat-settings.js";
 import {
   setModelChoiceVersion, setRemoteFastState,
@@ -70,13 +73,14 @@ export function setCreationBackend(instanceId) {
   const targetHasContent = !!(drafts.get(targetKey) || (attachmentDrafts.get(targetKey) || []).length
     || (typeof quoteDrafts !== "undefined" && (quoteDrafts.get(targetKey) || []).length)
     || (typeof fileMentionDrafts !== "undefined" && (fileMentionDrafts.get(targetKey) || []).length)
+    || (typeof inlineQuoteDrafts !== "undefined" && (inlineQuoteDrafts.get(targetKey) || []).length)
     || (typeof skillDrafts !== "undefined" && (skillDrafts.get(targetKey) || []).length)
     || (typeof goalDrafts !== "undefined" && goalDrafts.get(targetKey)));
   const { permissionMode: _sourcePermission, scheduledAtMs: _sourceScheduledAt,
     scheduledMessage: _sourceScheduledMessage, ...carried } = draft;
-  // 同项目内切换实例时保留工作区行内文件提及（物理项目根未变），仅清理原实例专属的 Skill 与目标模式。
+  // 同项目内切换实例时保留工作区行内文件提及与行内短引用（物理项目根未变），仅清理原实例专属的 Skill 与目标模式。
   if (!targetHasContent && (carried.text || (carried.attachments || []).length
-      || (carried.quotes || []).length || (carried.fileMentions || []).length))
+      || (carried.quotes || []).length || (carried.fileMentions || []).length || (carried.inlineQuotes || []).length))
     storeDraft(targetKey, { ...carried, skills: [], goalMode: null });
   restoreDraft(targetKey); resetComposerOptions();
   const select = getMainPaneRef("backendSelect");

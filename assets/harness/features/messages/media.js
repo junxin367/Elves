@@ -29,6 +29,8 @@ import { prefersReducedMotion } from "../conversation/stream-pacer.js";
 import { mergeRemoteImageProjection } from "../conversation/transcript-events.js";
 import { rememberTranscript } from "../conversation/transcript.js";
 import { localFileReferenceActions } from "../local-files.js";
+import { quoteIconName, quotePreviewText } from "../quotes/model.js";
+import { locateQuoteTarget } from "../quotes/render.js";
 import { reconcileChildren } from "./item-presentation.js";
 import {
   assetMediaReadVersion, currentMessageImageOwner, itemMediaReadVersion, markdownRenderVersion,
@@ -638,6 +640,77 @@ function enhanceMessageFileMentions(container) {
   }
 }
 
+// 用户要求（2026-12-09）：已发送用户消息中的行内短引用芯片与编辑区保持同款视觉，
+// 前置 14×14px 语义图标并支持点击或键盘 Enter/Space 跳转定位原消息（含 6px 位移与划词选区防误触守卫）。
+function enhanceMessageInlineQuotes(container, options = null) {
+  if (!container?.querySelectorAll) return;
+  const quoteNodes = [...container.querySelectorAll(".message-inline-quote[data-inline-quote-index]")];
+  if (!quoteNodes.length) return;
+  const quotes = Array.isArray(options?.inlineQuotes) ? options.inlineQuotes : [];
+  const pane = options?.quotePane || null;
+  for (const node of quoteNodes) {
+    const idx = Number(node.dataset?.inlineQuoteIndex);
+    const quote = Number.isInteger(idx) && idx >= 0 ? quotes[idx] : null;
+    if (!quote) continue;
+    const kind = quote.kind === "code" ? "code" : "message";
+    const role = typeof quote.role === "string" ? quote.role : "";
+    const text = (typeof quote.text === "string" && quote.text.trim()) || quotePreviewText(quote);
+    node.dataset.kind = kind;
+    if (role) node.dataset.role = role;
+    if (text) node.dataset.inlineQuoteText = text;
+    if (quote.sourceMessageId) node.dataset.inlineQuoteSourceMessageId = String(quote.sourceMessageId);
+    if (quote.sourceThreadId) node.dataset.inlineQuoteSourceThreadId = String(quote.sourceThreadId);
+    if (quote.language) node.dataset.inlineQuoteLanguage = String(quote.language);
+    node.setAttribute("role", "button");
+    node.tabIndex = 0;
+    node.setAttribute("aria-label", `定位引用 ${text || "内容"}`);
+    if (text) node.title = text;
+
+    const desiredIcon = quoteIconName({ kind, role });
+    const existingIcons = [...(node.querySelectorAll?.(".inline-quote-icon") || [])];
+    const primaryIcon = existingIcons[0] || null;
+    for (let i = 1; i < existingIcons.length; i++) existingIcons[i].remove?.();
+    if (!primaryIcon) {
+      const iconEl = icon(desiredIcon);
+      iconEl.className = "inline-quote-icon";
+      if (iconEl.dataset) iconEl.dataset.quoteIcon = desiredIcon;
+      node.prepend(iconEl);
+    } else if (primaryIcon.dataset?.quoteIcon !== desiredIcon) {
+      const nextIcon = icon(desiredIcon);
+      nextIcon.className = "inline-quote-icon";
+      if (nextIcon.dataset) nextIcon.dataset.quoteIcon = desiredIcon;
+      primaryIcon.replaceWith(nextIcon);
+    }
+
+    if (node.dataset.inlineQuoteBound !== "true" && typeof node.addEventListener === "function") {
+      node.dataset.inlineQuoteBound = "true";
+      let pointerDown = null;
+      node.addEventListener("pointerdown", event => {
+        if (event.isPrimary === false || event.button !== 0) return;
+        pointerDown = { x: event.clientX, y: event.clientY };
+      });
+      node.addEventListener("click", event => {
+        if (event.button > 0) return;
+        const down = pointerDown;
+        pointerDown = null;
+        if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) return;
+        const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+        if (sel && !sel.isCollapsed) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void locateQuoteTarget(quote, { pane });
+      });
+      node.addEventListener("keydown", event => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          event.stopPropagation();
+          void locateQuoteTarget(quote, { pane });
+        }
+      });
+    }
+  }
+}
+
 function bindMarkdownSubtree(container, mediaVersion, options = null, { fileActions = null, streaming = false } = {}) {
   const actions = fileActions || resolveFileActions(options);
   for (const reference of container.querySelectorAll(".message-skill-reference")) {
@@ -680,6 +753,7 @@ function bindMarkdownSubtree(container, mediaVersion, options = null, { fileActi
     copy.onclick = () => copyText(copy.closest(".code-block").querySelector("code").textContent);
   }
   enhanceMessageFileMentions(container);
+  enhanceMessageInlineQuotes(container, options);
   bindLocalFileReferences(container, actions);
   bindMessageImages(container, mediaVersion);
   bindMessageVideos(container, prepareRemoteTunnelAccess);
@@ -850,7 +924,8 @@ export function setMarkdown(node, text, remoteImages = [], options = {}) {
       String(text ?? ""), mediaVersion, markdownRenderVersion, finalizedOptionsKey,
       options?.userMessage ? [skillRenderVersion, Boolean(options?.skillLink)] : null,
       Array.isArray(options?.skills) ? options.skills.map(skill => [skill?.name || "", skill?.path || "", skill?.displayName || ""]) : null,
-      Array.isArray(options?.slashSkills) ? options.slashSkills.map(skill => [skill?.command || skill?.name || "", skill?.path || "", skill?.displayName || ""]) : null
+      Array.isArray(options?.slashSkills) ? options.slashSkills.map(skill => [skill?.command || skill?.name || "", skill?.path || "", skill?.displayName || ""]) : null,
+      Array.isArray(options?.inlineQuotes) ? options.inlineQuotes.map(q => [q?.id || "", q?.kind || "", q?.role || "", q?.preview || q?.text || "", q?.promptRange || null]) : null
     ])
     : null;
   const hasStaleRetryPlaceholder = nodeHasStaleRetryPlaceholder(node, mediaVersion);

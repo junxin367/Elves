@@ -14,7 +14,7 @@ import { messageImage, renderImageViewItem, setMarkdown } from "./media.js";
 import { editingMessage } from "./message-edit.js";
 import { claudeQuestionReplies, renderClaudeQuestionReply, renderQuestionReplyPairs } from "./question-reply.js";
 import { isMentionOwnedByInlineFileMentions } from "../composer/file-mentions.js";
-import { isMentionOwnedByWorkspaceQuotes } from "../quotes/model.js";
+import { isMentionOwnedByWorkspaceQuotes, splitQuotesByPlacement } from "../quotes/model.js";
 import { renderMessageQuotesBar } from "../quotes/render.js";
 import { isSubagentItem, renderSubagentItem } from "./subagents.js";
 import { commandText, renderSkillReadItem, skillReadInfo } from "./tool-info.js";
@@ -32,6 +32,10 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     node.className = `message user-message${editing ? " editing-message" : ""}`;
     if (editing && editingMessage.form && node.contains(editingMessage.form)) return node;
     const display = userDisplayContent(item);
+    const quotedRefs = Array.isArray(item.quotedReferences) ? item.quotedReferences : [];
+    const { topQuotes: topQuotedRefs, inlineQuotes: inlineQuotedRefs } = typeof splitQuotesByPlacement === "function"
+      ? splitQuotesByPlacement(quotedRefs)
+      : { topQuotes: quotedRefs, inlineQuotes: [] };
     const bubble = $(".user-bubble", node) || element("div", "user-bubble");
     if (display.questionReplies) {
       bubble.classList.remove("markdown");
@@ -40,9 +44,14 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       renderQuestionReplyPairs(bubble, display.questionReplies);
     } else {
       bubble.classList.add("markdown");
-      setMarkdown(bubble, display.text, item.remoteImages, { ...(mdBase || {}), userMessage: true, ...userMessageSkillOptions(item, currentThreadId, ctx), remoteVideos: item.remoteVideos });
+      setMarkdown(bubble, display.text, item.remoteImages, {
+        ...(mdBase || {}),
+        userMessage: true,
+        ...userMessageSkillOptions(item, currentThreadId, ctx),
+        remoteVideos: item.remoteVideos,
+        ...(inlineQuotedRefs.length ? { inlineQuotes: inlineQuotedRefs, quotePane: ctx?.pane || null } : {})
+      });
     }
-    const quotedRefs = Array.isArray(item.quotedReferences) ? item.quotedReferences : [];
     // 用户拍板 OPT-011（第 2 项）：工作区原位整文件/目录引用归入紧凑静态引用条展示，
     // 复用 quotes/model.js 单一去重真源（优先命中后端 resolvedPath，兼容 Git 子目录、软链接与 WSL UNC，绝不误删上传附件）。
     const activeThreadCwd = String(
@@ -107,16 +116,16 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     // 兼顾空正文仅引用（方案 B）不产生空气泡，且编辑态由行内编辑器顶部胶囊接管不重复展示；
     // 按内容签名原位复用节点，避免流式/刷新期反复重建打断按钮焦点。
     let quotesBar = null;
-    if (!editing && quotedRefs.length && typeof renderMessageQuotesBar === "function") {
+    if (!editing && topQuotedRefs.length && typeof renderMessageQuotesBar === "function") {
       const prevQuotesBar = $(".message-quotes-bar", node);
-      const quoteSig = JSON.stringify(quotedRefs.map(q => [
+      const quoteSig = JSON.stringify(topQuotedRefs.map(q => [
         q?.id || "", q?.kind || "", q?.role || "", q?.label || "", q?.path || "",
         q?.lineStart || 0, q?.lineEnd || 0, q?.section || "", q?.location || "", q?.fileKind || "", q?.preview || ""
       ]));
       if (prevQuotesBar && prevQuotesBar.dataset?.quoteSignature === quoteSig) {
         quotesBar = prevQuotesBar;
       } else {
-        quotesBar = renderMessageQuotesBar(item, { pane: ctx?.pane || null });
+        quotesBar = renderMessageQuotesBar({ ...item, quotedReferences: topQuotedRefs }, { pane: ctx?.pane || null });
         if (quotesBar?.dataset) quotesBar.dataset.quoteSignature = quoteSig;
       }
     }

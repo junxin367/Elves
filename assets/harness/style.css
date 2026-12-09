@@ -989,17 +989,21 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .prompt-editor.ProseMirror.goal-only::after{content:none}
 .prompt-editor.ProseMirror .prompt-inline-placeholder{color:var(--muted);pointer-events:none;user-select:none;-webkit-user-select:none}
 .prompt-editor.ProseMirror .ProseMirror-selectednode{outline:none}
-.prompt-editor.ProseMirror .inline-skill,.prompt-editor.ProseMirror .inline-file,.prompt-editor.ProseMirror .inline-goal,.prompt-editor.ProseMirror .inline-scheduled{user-select:none;-webkit-user-select:none}
+.prompt-editor.ProseMirror .inline-skill,.prompt-editor.ProseMirror .inline-file,.prompt-editor.ProseMirror .inline-quote,.prompt-editor.ProseMirror .inline-goal,.prompt-editor.ProseMirror .inline-scheduled{user-select:none;-webkit-user-select:none}
 .prompt-editor.ProseMirror [data-composer-inline-atom-selected]{color:var(--text);background:color-mix(in srgb,var(--text) 12%,transparent);border-radius:3px}
 .prompt-editor.ProseMirror.ProseMirror-focused [data-composer-inline-atom-selected]{color:var(--text);background:color-mix(in srgb,var(--skill-mention-text,var(--accent-indicator,var(--skill-text))) 28%,transparent);border-radius:3px}
 .prompt-editor.ProseMirror.ProseMirror-focused .inline-file[data-composer-inline-atom-selected]{color:var(--text);background:color-mix(in srgb,var(--file-mention-text) 28%,transparent);border-radius:3px}
+.prompt-editor.ProseMirror.ProseMirror-focused .inline-quote[data-composer-inline-atom-selected]{color:var(--text);border-color:color-mix(in srgb,var(--accent-indicator) 62%,var(--line));background:color-mix(in srgb,var(--accent-indicator) 22%,var(--composer-bg));border-radius:6px}
 .prompt-editor.ProseMirror [data-composer-inline-atom-selected]::selection,.prompt-editor.ProseMirror [data-composer-inline-atom-selected] *::selection{background:transparent}
 .prompt-editor.ProseMirror .inline-skill[data-skill-unresolved=true]{background:color-mix(in srgb,var(--text) 6%,transparent);color:var(--muted);opacity:.72;border-radius:4px;padding:0 4px}
 .prompt-editor:not([aria-disabled=true]) .inline-skill[data-skill-openable=true],.message-skill[data-skill-interactive=true]{cursor:pointer}
 .prompt-editor[aria-disabled=true] .inline-skill[data-skill-openable=true]{cursor:not-allowed}
-/* 用户拍板方案 A（2026-12-08）：编辑区 .inline-file 与已发送气泡 .message-file-mention 采用青绿无底框同款样式（视觉 100% 一致），
- * 显式覆盖 .markdown a 默认强调色与下划线，失效/已删除路径统一灰字微底加删除线，有效芯片仅在悬停时呈虚线下划线。 */
-.inline-file,.message-file-mention,.markdown a.message-file-mention{display:inline-flex;align-items:baseline;gap:3px;max-width:min(100%,260px);margin-right:0;color:var(--file-mention-text);font-family:var(--code-font-family,Consolas,"SFMono-Regular",ui-monospace,monospace);font-size:.92em;font-weight:500;line-height:inherit;vertical-align:baseline;white-space:nowrap;text-decoration:none}
+/* 用户拍板方案 A（2026-12-08）+ 用户要求（2026-12-09 统一行内引用宽度）：
+ * 编辑区 .inline-file 与已发送气泡 .message-file-mention 采用青绿无底框同款样式（视觉 100% 一致），
+ * 桌面端最大宽度统一收紧为 200px（与已发送顶部引用胶囊、文件胶囊对齐），手机 <=760px 收紧至 140px；
+ * 气泡内必须使用不含 100% 百分比的确定长度 min(200px, calc(100vw - 84px))，避免 Chromium 在 shrink-to-fit .user-bubble
+ * 计算固有最大宽度时将 min(100%, ...) 视为 none 而把气泡宽度误撑大至未截断全文长度；编辑框内另以 min(100%, 200px) 适配窄侧栏。 */
+.inline-file,.message-file-mention,.markdown a.message-file-mention{display:inline-flex;align-items:baseline;gap:3px;max-width:min(200px,calc(100vw - 84px));margin-right:0;color:var(--file-mention-text);font-family:var(--code-font-family,Consolas,"SFMono-Regular",ui-monospace,monospace);font-size:.92em;font-weight:500;line-height:inherit;vertical-align:baseline;white-space:nowrap;text-decoration:none}
 .markdown a.message-file-mention:hover{color:var(--file-mention-text);text-decoration:none}
 .inline-file-icon{display:inline-flex;align-self:center;width:14px;height:14px;align-items:center;justify-content:center;flex-shrink:0}
 .inline-file-icon svg{width:100%;height:100%}
@@ -1009,7 +1013,26 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .inline-file[data-file-mention-unresolved=true]>.inline-file-name,.message-file-mention[data-file-mention-unresolved=true]>.inline-file-name{text-decoration:line-through}
 .prompt-editor:not([aria-disabled=true]) .inline-file:not([data-file-mention-unresolved=true]),.message-file-mention:not([data-file-mention-unresolved=true]){cursor:pointer}
 .prompt-editor[aria-disabled=true] .inline-file{cursor:not-allowed}
+/* 用户要求（2026-12-09）：短内容引用（无路径、单行、<=60 字符）直接内联在编辑信息正文与已发送气泡中，
+ * 视觉与顶部 .quote-pill 同源但按单行正文行高收紧为 22px 高度 + 6px 圆角紧凑胶囊，左右 2px 留白避免粘连文字；
+ * 因不含 × 关闭钮，桌面端最大宽度收紧至 200px 与已发送顶部引用胶囊/文件胶囊保持一致、手机 <=760px 收紧至 140px，
+ * 并用不含 100% 的确定宽度 min(200px, calc(100vw - 84px)) 防止 shrink-to-fit .user-bubble 被未截断文本撑宽（同步核对底部 @media 断点）。 */
+.inline-quote,.message-inline-quote{display:inline-flex;align-items:center;gap:4px;max-width:min(200px,calc(100vw - 84px));min-width:0;height:22px;margin:0 2px;padding:0 7px 0 6px;border:1px solid var(--line);border-radius:6px;background:color-mix(in srgb,var(--text) 5%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);font-weight:500;line-height:1;vertical-align:-0.2em;white-space:nowrap;transition:border-color 120ms ease,background-color 120ms ease}
+.prompt-editor .inline-file,.prompt-editor .inline-quote{max-width:min(100%,200px)}
+.user-bubble .message-inline-quote{background:color-mix(in srgb,var(--text) 7%,transparent);border-color:color-mix(in srgb,var(--text) 16%,transparent)}
+.inline-quote-icon{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:0 0 14px;color:var(--muted)}
+.inline-quote-icon svg{width:100%;height:100%}
+.inline-quote[data-kind="code"] .inline-quote-icon,.message-inline-quote[data-kind="code"] .inline-quote-icon{color:var(--accent-text)}
+.inline-quote[data-role="error"] .inline-quote-icon,.message-inline-quote[data-role="error"] .inline-quote-icon{color:var(--danger-text)}
+.inline-quote-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.inline-quote-label.is-mono{font-family:var(--code-font-family,Consolas,"SFMono-Regular",ui-monospace,monospace);font-size:.95em}
+.prompt-editor:not([aria-disabled=true]) .inline-quote,.message-inline-quote{cursor:pointer}
+.prompt-editor[aria-disabled=true] .inline-quote{cursor:not-allowed;opacity:.68}
+.inline-quote.is-previewing{border-color:color-mix(in srgb,var(--accent-indicator) 52%,var(--line));background:var(--hover)}
+:root:not([data-input-modality="pointer"]) .message-inline-quote:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 @media(hover:hover){
+  .prompt-editor:not([aria-disabled=true]) .inline-quote:hover,.message-inline-quote:hover{border-color:color-mix(in srgb,var(--text) 24%,var(--line));background:color-mix(in srgb,var(--text) 9%,var(--composer-bg))}
+  .user-bubble .message-inline-quote:hover{border-color:color-mix(in srgb,var(--text) 28%,transparent);background:color-mix(in srgb,var(--text) 12%,transparent)}
   .prompt-editor:not([aria-disabled=true]) .inline-skill[data-skill-openable=true]:hover>.inline-skill-name,
   .message-skill[data-skill-interactive=true]:hover>.inline-skill-name{text-decoration:underline dashed .5px currentColor;text-underline-offset:2px}
   .prompt-editor:not([aria-disabled=true]) .inline-file:not([data-file-mention-unresolved=true]):hover>.inline-file-name,
@@ -4733,9 +4756,11 @@ body{font-weight:var(--ui-font-weight,400)}
 @media(max-width:760px){
   .message-file-attachment{max-width:min(100%,168px)}
   .quote-pill,.message-quotes-bar.is-single,.message-quote-line,.message-quote-chip{max-width:min(100%,140px)}
+  .inline-file,.message-file-mention,.markdown a.message-file-mention,.inline-quote,.message-inline-quote{max-width:min(140px,calc(100vw - 84px))}
+  .prompt-editor .inline-file,.prompt-editor .inline-quote{max-width:min(100%,140px)}
 }
 @media(prefers-reduced-motion:reduce){
-  .quote-selection-toolbar,.quote-preview-popover,.quote-pill,.message-quote-line,.message-quote-chip{transition:none}
+  .quote-selection-toolbar,.quote-preview-popover,.quote-pill,.inline-quote,.message-inline-quote,.message-quote-line,.message-quote-chip{transition:none}
   .quote-locate-pulse{animation:none}
 }
 /* 渲染性能与后台休眠隔离：

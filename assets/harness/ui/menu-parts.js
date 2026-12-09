@@ -154,6 +154,7 @@ export function shouldShowMenuSearch(mode = "off", candidateCount = 0, wasVisibl
 
 export function createMenuItem({
   label, accessibleLabel = label, title = "", description, descriptionPlacement = "below",
+  suppressTooltip = false,
   icon: iconName, renderIcon, shortcut = "", ariaKeyShortcuts = "",
   role = "menuitem", selected = null, showCheck = selected !== null,
   checkmark = "✓", disabled = false, danger = false, submenu = false, action,
@@ -162,6 +163,11 @@ export function createMenuItem({
   const node = button("", accessibleLabel, event => {
     if (!node.disabled) action?.(event);
   }, `menu-item${danger ? " menu-item-danger" : ""} ${className}`.trim());
+  if (suppressTooltip) {
+    // 禁用鼠标悬停提示（含浏览器原生 title 与 tooltip.js 主题提示），同时保留 aria-label 无障碍朗读。
+    node.title = "";
+    node.removeAttribute?.("title");
+  }
   node.disabled = !!disabled;
   node.setAttribute("role", role);
   if (ariaKeyShortcuts) node.setAttribute("aria-keyshortcuts", ariaKeyShortcuts);
@@ -169,12 +175,12 @@ export function createMenuItem({
   appendMenuIcon(node, iconName, renderIcon);
   const labels = element("span", `menu-item-label${descriptionPlacement === "inline" ? " menu-item-label-inline" : ""} ${labelClassName}`.trim());
   const nameNode = element(labelTag, "menu-item-name", label);
-  if (title) nameNode.title = title;
+  if (!suppressTooltip && title) nameNode.title = title;
   labels.append(nameNode);
   // 用户要求同一菜单组内菜单项高度保持统一：无描述项不填充假文案、直接留空，由 style.css 按组内是否含下方描述统一行高基线。
   if (description) {
     const detail = createMenuDescription(description, descriptionClassName);
-    detail.title = description;
+    if (!suppressTooltip) detail.title = description;
     labels.append(detail);
   }
   node.append(labels);

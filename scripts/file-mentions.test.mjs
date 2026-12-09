@@ -520,3 +520,74 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
   assert.match(sessionFilesSrc, /addEventListener\("pointerenter"[\s\S]{0,360}prefetchFileMenu\(\)/, "文件树应支持 60ms 悬停防抖预热");
   assert.match(sessionToolsSrc, /addEventListener\("pointerenter"[\s\S]{0,360}prefetchChangeMenu\(\)/, "变更列表应支持 60ms 悬停防抖预热");
 });
+
+test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除按钮/文件名/路径全部 title，保留 aria-label）", async () => {
+  const [menuPartsSrc, menuCtrlSrc] = await Promise.all([
+    readFile(path.join(assetRoot, "ui/menu-parts.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/composer/session-menu-controller.js"), "utf8")
+  ]);
+  const stripExports = src => src
+    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b)/g, "");
+  const makeEl = (tag, className = "", text = null) => {
+    const attrs = new Map();
+    const children = [];
+    const el = {
+      tag, className, textContent: text ?? "", children,
+      set title(v) { if (v) attrs.set("title", String(v)); else attrs.delete("title"); },
+      get title() { return attrs.get("title") || ""; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      append(...nodes) { children.push(...nodes); },
+      addEventListener() {}
+    };
+    return el;
+  };
+  const ctx = vm.createContext({
+    element: makeEl,
+    button: (text, label, _action, className = "") => {
+      const node = makeEl("button", className, text);
+      node.type = "button";
+      node.title = label;
+      node.setAttribute("aria-label", label);
+      return node;
+    },
+    icon: name => makeEl("span", `icon-${name}`)
+  });
+  vm.runInContext(stripExports(menuPartsSrc), ctx);
+
+  const item = ctx.createMenuItem({
+    label: "harness-source.mjs",
+    accessibleLabel: "文件 scripts/harness-source.mjs（变更 M）",
+    title: "scripts/harness-source.mjs",
+    description: "scripts/harness-source.mjs",
+    suppressTooltip: true,
+    role: "option",
+    showCheck: false,
+    labelTag: "strong",
+    className: "file-mention-option"
+  });
+  const collectTitles = node => {
+    const list = [];
+    if (node.hasAttribute("title")) list.push(`${node.tag}.${node.className}=${node.getAttribute("title")}`);
+    for (const child of node.children || []) list.push(...collectTitles(child));
+    return list;
+  };
+  assert.deepEqual(collectTitles(item), [], "suppressTooltip=true 时按钮、文件名与路径描述均不得带 title 属性");
+  assert.equal(item.getAttribute("aria-label"), "文件 scripts/harness-source.mjs（变更 M）", "移除 hover 提示时须保留 aria-label 无障碍朗读");
+
+  const defaultItem = ctx.createMenuItem({
+    label: "demo",
+    accessibleLabel: "demo",
+    title: "demo-title",
+    description: "demo-desc"
+  });
+  assert.equal(collectTitles(defaultItem).length, 3, "未开启 suppressTooltip 时其他菜单项原有提示行为保持不变");
+
+  const blockMatch = menuCtrlSrc.match(/createMenuItem\(\{[\s\S]*?className:\s*`file-mention-option[\s\S]*?\}\);/);
+  assert.ok(blockMatch, "应能定位 session-menu-controller.js 中的 file-mention-option 构造块");
+  assert.match(blockMatch[0], /\bsuppressTooltip:\s*true\b/, "@ 弹窗菜单项必须显式传入 suppressTooltip: true");
+  assert.doesNotMatch(blockMatch[0], /\btitle:\s*relPath\b/, "@ 弹窗菜单项不应再传入 title: relPath");
+});

@@ -19,8 +19,12 @@ use std::{
 
 use crate::{ApiError, storage};
 
-/// 用户定稿上限：单条消息最多 5 条引用。
+/// 用户定稿上限：单条消息顶部块级引用最多 5 条。
 pub(crate) const MAX_QUOTES: usize = 5;
+/// 用户要求（2026-12-09）：短内容引用直接内联在编辑信息正文中，长内容放顶部；单条消息行内短引用上限 10 条。
+pub(crate) const MAX_INLINE_QUOTES: usize = 10;
+/// 用户要求（2026-12-09）：单行且不超过 60 字符的无路径会话/代码短摘录归入编辑信息行内；超长、多行或带路径归入顶部。
+pub(crate) const MAX_INLINE_QUOTE_CHARS: usize = 60;
 /// 用户选择方案 A：行内 `@path` 提及单条消息提取上限（与前端 `composerDraft.fileMentions` 及 `queue_input::MAX_FILE_MENTIONS` 保持一致）。
 pub(crate) const MAX_INLINE_WORKSPACE_MENTIONS: usize = 32;
 /// 用户定稿上限：单条引用摘录最多 4,000 个 Unicode 字符。
@@ -66,6 +70,12 @@ pub(crate) struct QuotedReferenceInput {
     pub(crate) location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) file_kind: Option<String>,
+    /// 引用归属位置：`"inline"` 表示短内容内联于正文；缺省或 `"top"` 表示置顶块级引用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) placement: Option<String>,
+    /// 仅 `placement == "inline"` 时有效：对应序列化 token 在 `pure_prompt` 中的 0-based Unicode 码点 `[start, end]` 区间。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_range: Option<[usize; 2]>,
     #[serde(default)]
     pub(crate) text: String,
 }
@@ -103,7 +113,12 @@ pub(crate) struct QuoteSummary {
     /// 作为后端编辑剥离与前端去重共享的单一真源（避免 Git 子目录/软链接词法拼接失配）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) resolved_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) placement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_range: Option<[usize; 2]>,
     pub(crate) preview: String,
+    #[serde(default)]
     pub(crate) line_range: [usize; 2],
 }
 
@@ -742,26 +757,34 @@ impl QuoteStore {
         };
 
         let lines: Vec<&str> = effective_text.split('\n').collect();
-        // Fail-Safe：校验所有行号区间均未越界，防止外部篡改或异常截断导致错误切片。
-        let ranges_valid = entry
-            .quotes
-            .iter()
-            .all(|q| q.line_range[0] < q.line_range[1] && q.line_range[1] <= lines.len())
-            && entry
-                .prompt_line_range
-                .is_none_or(|r| r[0] < r[1] && r[1] <= lines.len());
-        if !ranges_valid {
+        let prompt_range_valid = entry
+            .prompt_line_range
+            .is_none_or(|r| r[0] < r[1] && r[1] <= lines.len());
+        if !prompt_range_valid {
             return;
         }
         let pure_prompt = entry
             .prompt_line_range
             .map(|r| lines[r[0]..r[1]].join("\n"))
             .unwrap_or_default();
+        let pure_prompt_chars = pure_prompt.chars().count();
+        // Fail-Safe：顶部引用校验行号区间不越界，行内短引用校验在 pure_prompt 中的 Unicode 码点区间不越界。
+        let ranges_valid = entry.quotes.iter().all(|q| {
+            if q.placement.as_deref() == Some("inline") {
+                q.prompt_range
+                    .is_some_and(|r| r[0] < r[1] && r[1] <= pure_prompt_chars)
+            } else {
+                q.line_range[0] < q.line_range[1] && q.line_range[1] <= lines.len()
+            }
+        });
+        if !ranges_valid {
+            return;
+        }
 
         let mut output_quotes = entry.quotes;
         // 命中 `collapsed_hash` 且按 `collapsed_separator` 还原原文时的前端行号精准对齐：
         // - 带参技能（如 `/fai-ops\n123\n\n> [AI] ...` 被规整为 `/fai-ops 123\n\n> [AI] ...`）：
-        //   引用块整体上移 `sep_newlines` 行，直接平移下发使前端按规整后文本无损切片；
+        //   顶部引用块整体上移 `sep_newlines` 行，直接平移下发使前端按规整后文本无损切片；行内短引用使用 `promptRange` 无需平移；
         // - 裸技能（如 `/fai-ops\n\n> [AI] ...` 被规整为 `/fai-ops > [AI] ...`）：
         //   首条引用与 `/fai-ops ` 并到第 0 行，保留原 `lineRange` 不平移，由前端 `maxEnd > lines.length` 展开还原。
         // 同步核对：assets/harness/features/quotes/model.js（extractEditableQuotesFromItem）。
@@ -772,17 +795,22 @@ impl QuoteStore {
             if has_non_empty_args {
                 let sep_newlines = sep.bytes().filter(|&b| b == b'\n').count();
                 if sep_newlines > 0 {
-                    let can_shift = output_quotes.iter().all(|q| {
-                        q.line_range[0] >= sep_newlines
-                            && q.line_range[1] >= sep_newlines
-                            && q.line_range[1] - sep_newlines <= normalized_lines_len
-                    });
+                    let can_shift = output_quotes
+                        .iter()
+                        .filter(|q| q.placement.as_deref() != Some("inline"))
+                        .all(|q| {
+                            q.line_range[0] >= sep_newlines
+                                && q.line_range[1] >= sep_newlines
+                                && q.line_range[1] - sep_newlines <= normalized_lines_len
+                        });
                     if can_shift {
                         for q in &mut output_quotes {
-                            q.line_range = [
-                                q.line_range[0] - sep_newlines,
-                                q.line_range[1] - sep_newlines,
-                            ];
+                            if q.placement.as_deref() != Some("inline") {
+                                q.line_range = [
+                                    q.line_range[0] - sep_newlines,
+                                    q.line_range[1] - sep_newlines,
+                                ];
+                            }
                         }
                     }
                 }
@@ -909,11 +937,71 @@ pub(crate) fn has_quotes(payload: &Value) -> bool {
         .is_some_and(|list| !list.is_empty())
 }
 
-/// 核查 `composerDraft.quotes` 是否为非空数组（用于拦截省略/置空顶层 `quotes` 却偷传草稿引用的协议撕裂）。
+/// 核查 `composerDraft.quotes` 或 `composerDraft.inlineQuotes` 是否为非空数组（用于拦截省略/置空顶层 `quotes` 却偷传草稿引用的协议撕裂）。
 pub(crate) fn has_composer_draft_quotes(payload: &Value) -> bool {
     payload["composerDraft"]["quotes"]
         .as_array()
         .is_some_and(|list| !list.is_empty())
+        || payload["composerDraft"]["inlineQuotes"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty())
+}
+
+/// 判断单条引用是否符合行内短引用条件（与前端 `quotes/model.js::isInlineQuoteCandidate` 单一真源对齐）：
+/// 仅无路径的会话正文/消息代码块单行短摘录（1..=60 Unicode 字符，无换行）允许内联在编辑信息正文；
+/// 多行、超长、或带工作区路径的文件/Diff/文档/整文件引用固定走顶部引用栏以保留路径与块级上下文。
+pub(crate) fn is_inline_quote_candidate(quote: &QuotedReferenceInput) -> bool {
+    if !matches!(quote.kind.as_str(), "message" | "code") {
+        return false;
+    }
+    if quote.path.as_deref().is_some_and(|p| !p.is_empty()) {
+        return false;
+    }
+    if quote.text.is_empty() || quote.text.contains('\n') || quote.text.contains('\r') {
+        return false;
+    }
+    let count = quote.text.chars().count();
+    (1..=MAX_INLINE_QUOTE_CHARS).contains(&count)
+}
+
+fn format_inline_code_span(text: &str) -> String {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    let ticks = "`".repeat(longest + 1);
+    if text.starts_with('`')
+        || text.ends_with('`')
+        || text.starts_with(' ')
+        || text.ends_with(' ')
+    {
+        format!("{ticks} {text} {ticks}")
+    } else {
+        format!("{ticks}{text}{ticks}")
+    }
+}
+
+/// 生成行内短引用发给 AI 的零私有标签纯净 Markdown 边界串（与前端 `quotes/model.js::formatInlineQuoteToken` 保持 100% 同构）：
+/// - 代码短引用统一用自适应行内反引号包裹（如 `` `handleSubmit` ``）；
+/// - 普通文本短引用优先用全角直角引号 `「...」`，文本含直角引号时依次退避双引号 `"..."` 与自适应反引号。
+pub(crate) fn format_inline_quote_token(quote: &QuotedReferenceInput) -> String {
+    let text = clean_quote_body(&quote.text);
+    if quote.kind == "code" {
+        return format_inline_code_span(&text);
+    }
+    if !text.contains('「') && !text.contains('」') {
+        return format!("「{text}」");
+    }
+    if !text.contains('"') {
+        return format!("\"{text}\"");
+    }
+    format_inline_code_span(&text)
 }
 
 /// 校验并解析入站 `quotes` 数组（用于 `send` / `create` / `editMessage` / `editQueued` / `createScheduledMessage`）。
@@ -921,13 +1009,15 @@ pub(crate) fn parse_and_validate_quotes(value: &Value) -> Result<Vec<QuotedRefer
     let Some(array) = value.as_array() else {
         return Err(ApiError::new(400, "引用内容格式无效"));
     };
-    if array.len() > MAX_QUOTES {
+    if array.len() > MAX_QUOTES + MAX_INLINE_QUOTES {
         return Err(ApiError::new(
             400,
-            format!("单条消息最多引用 {MAX_QUOTES} 处内容"),
+            format!("单条消息最多包含 {MAX_QUOTES} 处顶部引用与 {MAX_INLINE_QUOTES} 处行内短引用"),
         ));
     }
     let mut total_chars = 0usize;
+    let mut top_count = 0usize;
+    let mut inline_count = 0usize;
     let mut normalized = Vec::with_capacity(array.len());
     for (idx, item) in array.iter().enumerate() {
         let Some(obj) = item.as_object() else {
@@ -943,6 +1033,31 @@ pub(crate) fn parse_and_validate_quotes(value: &Value) -> Result<Vec<QuotedRefer
             "message" | "code" | "file" | "diff" | "doc" | "workspaceFile"
         ) {
             return Err(ApiError::new(400, "不支持的引用类型"));
+        }
+        let is_inline = match parsed.placement.as_deref() {
+            None | Some("top") => {
+                parsed.placement = None;
+                false
+            }
+            Some("inline") => true,
+            Some(_) => return Err(ApiError::new(400, "引用位置类型无效")),
+        };
+        if is_inline {
+            inline_count += 1;
+            if inline_count > MAX_INLINE_QUOTES {
+                return Err(ApiError::new(
+                    400,
+                    format!("单条消息最多插入 {MAX_INLINE_QUOTES} 处行内短引用"),
+                ));
+            }
+        } else {
+            top_count += 1;
+            if top_count > MAX_QUOTES {
+                return Err(ApiError::new(
+                    400,
+                    format!("单条消息最多引用 {MAX_QUOTES} 处内容"),
+                ));
+            }
         }
         if parsed.id.trim().is_empty() {
             parsed.id = format!("q-{}", idx + 1);
@@ -1059,9 +1174,91 @@ pub(crate) fn parse_and_validate_quotes(value: &Value) -> Result<Vec<QuotedRefer
                 format!("引用内容总长度不能超过 {MAX_TOTAL_QUOTE_CHARS} 字符"),
             ));
         }
+        if is_inline {
+            if !is_inline_quote_candidate(&parsed) {
+                return Err(ApiError::new(
+                    400,
+                    format!(
+                        "行内引用仅支持无路径、单行且不超过 {MAX_INLINE_QUOTE_CHARS} 字符的短内容"
+                    ),
+                ));
+            }
+            let Some([start, end]) = parsed.prompt_range else {
+                return Err(ApiError::new(400, "行内引用缺少正文位置范围"));
+            };
+            if end <= start || end > MAX_ASSEMBLED_PROMPT_BYTES {
+                return Err(ApiError::new(400, "行内引用位置范围无效"));
+            }
+        } else if parsed.prompt_range.is_some() {
+            return Err(ApiError::new(400, "顶部引用不应携带行内位置范围"));
+        }
         normalized.push(parsed);
     }
     Ok(normalized)
+}
+
+/// 校验队列/草稿中的 `composerDraft.inlineQuotes` 行内短引用数组（含 `_offset` 与可选 `_order` 白名单校验）。
+pub(crate) fn validate_draft_inline_quotes(value: &Value) -> Result<(), ApiError> {
+    let Some(array) = value.as_array() else {
+        return Err(ApiError::new(400, "输入草稿格式无效"));
+    };
+    if array.len() > MAX_INLINE_QUOTES {
+        return Err(ApiError::new(400, "输入草稿格式无效"));
+    }
+    for item in array {
+        let Some(obj) = item.as_object() else {
+            return Err(ApiError::new(400, "输入草稿格式无效"));
+        };
+        if obj.keys().any(|k| {
+            ![
+                "id",
+                "kind",
+                "role",
+                "label",
+                "sourceMessageId",
+                "sourceThreadId",
+                "language",
+                "text",
+                "preview",
+                "placement",
+                "_offset",
+                "_order",
+            ]
+            .contains(&k.as_str())
+        }) {
+            return Err(ApiError::new(400, "输入草稿格式无效"));
+        }
+        let offset_ok = obj
+            .get("_offset")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n <= MAX_ASSEMBLED_PROMPT_BYTES as u64);
+        let order_ok = obj
+            .get("_order")
+            .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 100_000));
+        if !(offset_ok && order_ok) {
+            return Err(ApiError::new(400, "输入草稿格式无效"));
+        }
+        let mut stripped = obj.clone();
+        stripped.remove("_offset");
+        stripped.remove("_order");
+        stripped.remove("preview");
+        stripped.insert("placement".into(), json!("inline"));
+        // 复用单条校验逻辑（用临时占位 promptRange 检查内容/类型/长度/字段合法性）。
+        let text = stripped
+            .get("text")
+            .and_then(Value::as_str)
+            .map(clean_quote_body)
+            .unwrap_or_default();
+        let token_len = if stripped.get("kind").and_then(Value::as_str) == Some("code") {
+            format_inline_code_span(&text).chars().count()
+        } else {
+            text.chars().count() + 2
+        };
+        stripped.insert("promptRange".into(), json!([0, token_len.max(1)]));
+        parse_and_validate_quotes(&Value::Array(vec![Value::Object(stripped)]))
+            .map_err(|_| ApiError::new(400, "输入草稿格式无效"))?;
+    }
+    Ok(())
 }
 
 /// 严格校验工作区相对路径：复用 `workspace::safe_relative_path` 单一安全真源，
@@ -1205,10 +1402,13 @@ fn expand_claude_collapsed_slash_skill(normalized: &str) -> Option<String> {
     Some(format!("{head}\n\n{trimmed_rest}"))
 }
 
-/// 组装零私有标签纯净自然 Markdown，并记录每段 0-based 行号区间与内容哈希：
-/// - 普通消息与 Codex `$skill`：坚持「引用在前、提问在后」；
-/// - 句首命令型 Skill（如 Claude / Antigravity 的 `/fai-ops`）：保持「技能与提问在前、引用在后」，
-///   确保原生 CLI 能在首字符识别 `/command` 触发技能，同时完整传递引用作为技能上下文。
+/// 组装零私有标签纯净自然 Markdown，并记录每段 0-based 行号区间、行内短引用码点区间与内容哈希：
+/// - 行内短引用（`placement == "inline"`）：校验其在 `pure_prompt` 中对应的 `promptRange` 切片与 `format_inline_quote_token` 严格一致，
+///   不额外生成顶部引用块；
+/// - 顶部块级引用（缺省或 `placement == "top"`）：
+///   - 普通消息与 Codex `$skill`：坚持「引用在前、提问在后」；
+///   - 句首命令型 Skill（如 Claude / Antigravity 的 `/fai-ops`）：保持「技能与提问在前、引用在后」，
+///     确保原生 CLI 能在首字符识别 `/command` 触发技能，同时完整传递引用作为技能上下文。
 pub(crate) fn assemble_message(
     raw_prompt: &str,
     quotes: Vec<QuotedReferenceInput>,
@@ -1225,12 +1425,66 @@ pub(crate) fn assemble_message(
     }
     let prompt_first = is_leading_slash_skill_prompt(&pure_prompt);
 
+    let mut top_quotes: Vec<QuotedReferenceInput> = Vec::new();
+    let mut inline_quotes: Vec<QuotedReferenceInput> = Vec::new();
+    for mut quote in quotes {
+        quote.text = clean_quote_body(&quote.text);
+        if quote.placement.as_deref() == Some("inline") {
+            if !is_inline_quote_candidate(&quote) {
+                return Err(ApiError::new(
+                    400,
+                    format!(
+                        "行内引用仅支持无路径、单行且不超过 {MAX_INLINE_QUOTE_CHARS} 字符的短内容"
+                    ),
+                ));
+            }
+            inline_quotes.push(quote);
+        } else {
+            quote.placement = None;
+            quote.prompt_range = None;
+            top_quotes.push(quote);
+        }
+    }
+    if top_quotes.len() > MAX_QUOTES {
+        return Err(ApiError::new(
+            400,
+            format!("单条消息最多引用 {MAX_QUOTES} 处内容"),
+        ));
+    }
+    if inline_quotes.len() > MAX_INLINE_QUOTES {
+        return Err(ApiError::new(
+            400,
+            format!("单条消息最多插入 {MAX_INLINE_QUOTES} 处行内短引用"),
+        ));
+    }
+
+    // 强一致性校验：每条行内短引用在 `pure_prompt` 内的 `[start, end]` Unicode 码点切片必须互不重叠且严格等于规范 token。
+    if !inline_quotes.is_empty() {
+        let prompt_chars: Vec<char> = pure_prompt.chars().collect();
+        inline_quotes.sort_by_key(|q| q.prompt_range.map_or(usize::MAX, |r| r[0]));
+        let mut prev_end = 0usize;
+        for quote in &inline_quotes {
+            let Some([start, end]) = quote.prompt_range else {
+                return Err(ApiError::new(400, "行内引用缺少正文位置范围"));
+            };
+            if start < prev_end || start >= end || end > prompt_chars.len() {
+                return Err(ApiError::new(400, "行内引用位置范围无效或存在重叠"));
+            }
+            let slice: String = prompt_chars[start..end].iter().collect();
+            let expected = format_inline_quote_token(quote);
+            if slice != expected {
+                return Err(ApiError::new(400, "行内引用与正文内容不一致"));
+            }
+            prev_end = end;
+        }
+    }
+
     let mut lines: Vec<String> = Vec::new();
-    let mut summaries: Vec<QuoteSummary> = Vec::with_capacity(quotes.len());
+    let mut summaries: Vec<QuoteSummary> = Vec::with_capacity(top_quotes.len() + inline_quotes.len());
     let mut workspace_file_paths: Vec<(String, String, bool)> = Vec::new();
     let mut seen_workspace_paths: HashSet<String> = HashSet::new();
 
-    let mut prompt_line_range = if prompt_first && !pure_prompt.is_empty() {
+    let mut prompt_line_range = if (prompt_first || top_quotes.is_empty()) && !pure_prompt.is_empty() {
         let start_line = lines.len();
         lines.extend(pure_prompt.split('\n').map(str::to_owned));
         let end_line = lines.len();
@@ -1239,14 +1493,12 @@ pub(crate) fn assemble_message(
         None
     };
 
-    for quote in &quotes {
+    for normalized_quote in &top_quotes {
         if !lines.is_empty() {
             lines.push(String::new());
         }
-        let mut normalized_quote = quote.clone();
-        normalized_quote.text = clean_quote_body(&quote.text);
         let start_line = lines.len();
-        let block_lines = format_quote_block(&normalized_quote);
+        let block_lines = format_quote_block(normalized_quote);
         lines.extend(block_lines);
         let end_line = lines.len();
 
@@ -1267,7 +1519,7 @@ pub(crate) fn assemble_message(
             id: normalized_quote.id.clone(),
             kind: normalized_quote.kind.clone(),
             role: normalized_quote.role.clone(),
-            label: Some(resolve_display_label(&normalized_quote)),
+            label: Some(resolve_display_label(normalized_quote)),
             source_message_id: normalized_quote.source_message_id.clone(),
             source_thread_id: normalized_quote.source_thread_id.clone(),
             path: normalized_quote.path.clone(),
@@ -1279,18 +1531,48 @@ pub(crate) fn assemble_message(
             location: normalized_quote.location.clone(),
             file_kind: normalized_quote.file_kind.clone(),
             resolved_path: None,
-            preview: build_preview(&normalized_quote),
+            placement: None,
+            prompt_range: None,
+            preview: build_preview(normalized_quote),
             line_range: [start_line, end_line],
         });
     }
 
-    if !prompt_first && !pure_prompt.is_empty() {
+    if !top_quotes.is_empty() && !prompt_first && !pure_prompt.is_empty() {
         lines.push(String::new());
         let start_line = lines.len();
         lines.extend(pure_prompt.split('\n').map(str::to_owned));
         let end_line = lines.len();
         prompt_line_range = Some([start_line, end_line]);
     }
+
+    for normalized_quote in &inline_quotes {
+        summaries.push(QuoteSummary {
+            id: normalized_quote.id.clone(),
+            kind: normalized_quote.kind.clone(),
+            role: normalized_quote.role.clone(),
+            label: Some(resolve_display_label(normalized_quote)),
+            source_message_id: normalized_quote.source_message_id.clone(),
+            source_thread_id: normalized_quote.source_thread_id.clone(),
+            path: None,
+            line_start: None,
+            line_end: None,
+            language: normalized_quote.language.clone(),
+            section: None,
+            repository: None,
+            location: None,
+            file_kind: None,
+            resolved_path: None,
+            placement: Some("inline".into()),
+            prompt_range: normalized_quote.prompt_range,
+            preview: build_preview(normalized_quote),
+            line_range: [0, 0],
+        });
+    }
+
+    let mut all_quotes = Vec::with_capacity(top_quotes.len() + inline_quotes.len());
+    all_quotes.extend(top_quotes);
+    all_quotes.extend(inline_quotes);
 
     let assembled = lines.join("\n");
     if assembled.len() > MAX_ASSEMBLED_PROMPT_BYTES {
@@ -1322,7 +1604,7 @@ pub(crate) fn assemble_message(
     Ok(AssembledMessage {
         assembled_prompt: assembled,
         pure_prompt,
-        quotes,
+        quotes: all_quotes,
         entry,
         workspace_file_paths,
     })
@@ -1540,20 +1822,21 @@ pub(crate) fn default_title_source(pure_prompt: &str, quotes: &[QuotedReferenceI
 }
 
 /// 生成供 AI 自动命名使用的文本：纯提问置于最前（避免被 `FIRST_INPUT_CHARS = 2000` 截断），
-/// 末尾附极简引用出处摘要；空正文仅引用时取首条引用摘要。
+/// 末尾仅对顶部块级引用附极简出处摘要（行内短引用已原位位于正文中，避免重复追加噪音）；空正文仅引用时取首条引用摘要。
 pub(crate) fn naming_prompt_source(pure_prompt: &str, quotes: &[QuotedReferenceInput]) -> String {
     let trimmed = pure_prompt.trim();
     if trimmed.is_empty() {
         return default_title_source(pure_prompt, quotes);
     }
-    if quotes.is_empty() {
-        return trimmed.to_owned();
-    }
     let labels: Vec<String> = quotes
         .iter()
+        .filter(|q| q.placement.as_deref() != Some("inline"))
         .take(3)
         .map(resolve_display_label)
         .collect();
+    if labels.is_empty() {
+        return trimmed.to_owned();
+    }
     format!("{trimmed}\n[引用：{}]", labels.join("、"))
 }
 
@@ -1584,11 +1867,9 @@ fn naming_prompt_from_summaries(pure_prompt: &str, summaries: &[QuoteSummary]) -
         }
         return label.to_owned();
     }
-    if summaries.is_empty() {
-        return trimmed.to_owned();
-    }
     let labels: Vec<String> = summaries
         .iter()
+        .filter(|s| s.placement.as_deref() != Some("inline"))
         .take(3)
         .map(|s| {
             s.label
@@ -1604,6 +1885,9 @@ fn naming_prompt_from_summaries(pure_prompt: &str, summaries: &[QuoteSummary]) -
                 })
         })
         .collect();
+    if labels.is_empty() {
+        return trimmed.to_owned();
+    }
     format!("{trimmed}\n[引用：{}]", labels.join("、"))
 }
 
@@ -2234,11 +2518,22 @@ pub(crate) fn extract_inline_workspace_mentions(text: &str) -> Vec<String> {
     results
 }
 
-/// 将 `composerDraft` 内的 `quotes` 一并保留在持久化队列项上，便于前端队列条渲染引用角标。
+/// 将顶层 `quotes`（含顶部块级引用与行内短引用）保留在持久化队列项上。
 pub(crate) fn sanitize_quotes_for_storage(quotes: &[QuotedReferenceInput]) -> Value {
     Value::Array(
         quotes
             .iter()
+            .filter_map(|q| serde_json::to_value(q).ok())
+            .collect(),
+    )
+}
+
+/// 仅提取顶部块级引用写回 `composerDraft.quotes`，避免将行内短引用误写入顶部引用栏草稿。
+pub(crate) fn sanitize_top_quotes_for_draft(quotes: &[QuotedReferenceInput]) -> Value {
+    Value::Array(
+        quotes
+            .iter()
+            .filter(|q| q.placement.as_deref() != Some("inline"))
             .filter_map(|q| serde_json::to_value(q).ok())
             .collect(),
     )
@@ -2265,6 +2560,8 @@ mod tests {
             repository: None,
             location: None,
             file_kind: None,
+            placement: None,
+            prompt_range: None,
             text: text.into(),
         }
     }
@@ -2288,6 +2585,8 @@ mod tests {
                 repository: None,
                 location: None,
                 file_kind: None,
+                placement: None,
+                prompt_range: None,
                 text: "let fence = \"```\";\nprintln!(\"{fence}\");".into(),
             },
         ];
@@ -2559,6 +2858,8 @@ mod tests {
                 repository: None,
                 location: None,
                 file_kind: Some("file".into()),
+                placement: None,
+                prompt_range: None,
                 text: String::new(),
             }],
             None,
@@ -2584,6 +2885,8 @@ mod tests {
                 repository: None,
                 location: None,
                 file_kind: None,
+                placement: None,
+                prompt_range: None,
                 text: "fn main() {\n    println!(\"ok\");\n}".into(),
             }],
             None,
@@ -2703,6 +3006,8 @@ mod tests {
                     repository: None,
                     location: None,
                     file_kind: Some("file".into()),
+                    placement: None,
+                    prompt_range: None,
                     text: String::new(),
                 },
             ],
@@ -2983,5 +3288,99 @@ mod tests {
         assert_eq!(capped.len(), MAX_INLINE_WORKSPACE_MENTIONS);
         assert_eq!(capped[0], "src/file_0.rs");
         assert_eq!(capped[31], "src/file_31.rs");
+    }
+
+    #[test]
+    fn assembles_inline_short_quotes_alone_and_mixed_with_top_quotes() {
+        let dir = tempdir().unwrap();
+        let db = storage::Database::open(dir.path()).unwrap();
+        let store = QuoteStore::new(db);
+
+        // 1) 仅行内短引用：不额外生成顶部块，直接保持自然语序，按 Unicode 码点校验 promptRange 并精确投影。
+        let inline_text_prompt = "使用「暗色 2」并调用 `handleSubmit` 处理";
+        let chars: Vec<char> = inline_text_prompt.chars().collect();
+        let find_range = |needle: &str| -> [usize; 2] {
+            let needle_chars: Vec<char> = needle.chars().collect();
+            let start = chars
+                .windows(needle_chars.len())
+                .position(|w| w == needle_chars.as_slice())
+                .unwrap();
+            [start, start + needle_chars.len()]
+        };
+        let mut q_inline_msg = sample_message_quote("暗色 2");
+        q_inline_msg.id = "iq-1".into();
+        q_inline_msg.placement = Some("inline".into());
+        q_inline_msg.prompt_range = Some(find_range("「暗色 2」"));
+
+        let mut q_inline_code = sample_message_quote("handleSubmit");
+        q_inline_code.id = "iq-2".into();
+        q_inline_code.kind = "code".into();
+        q_inline_code.placement = Some("inline".into());
+        q_inline_code.prompt_range = Some(find_range("`handleSubmit`"));
+
+        let inline_only = assemble_message(
+            inline_text_prompt,
+            vec![q_inline_code.clone(), q_inline_msg.clone()],
+            Some("cid-inline-1".into()),
+        )
+        .unwrap();
+        assert_eq!(inline_only.assembled_prompt, inline_text_prompt);
+        assert_eq!(inline_only.pure_prompt, inline_text_prompt);
+        assert_eq!(inline_only.entry.quotes.len(), 2);
+        assert_eq!(inline_only.entry.quotes[0].id, "iq-1");
+        assert_eq!(inline_only.entry.quotes[0].placement.as_deref(), Some("inline"));
+        assert_eq!(inline_only.entry.quotes[0].prompt_range, q_inline_msg.prompt_range);
+        assert_eq!(inline_only.entry.quotes[1].id, "iq-2");
+        assert_eq!(
+            naming_prompt_source(&inline_only.pure_prompt, &inline_only.quotes),
+            inline_text_prompt
+        );
+
+        store.register("thread-inline", inline_only.entry.clone());
+        let mut projected = json!({
+            "type": "userMessage",
+            "id": "u-inline-1",
+            "clientId": "cid-inline-1",
+            "content": [{"type": "text", "text": inline_only.assembled_prompt}]
+        });
+        store.attach_item(Some("thread-inline"), &mut projected);
+        assert_eq!(projected["quotePromptText"], inline_text_prompt);
+        assert_eq!(projected["quotedReferences"].as_array().unwrap().len(), 2);
+        assert_eq!(projected["quotedReferences"][0]["placement"], "inline");
+        assert_eq!(
+            projected["quotedReferences"][0]["promptRange"],
+            json!(q_inline_msg.prompt_range.unwrap())
+        );
+
+        // 2) 长引用（顶部）+ 短引用（行内）混合：顶部放长上下文块，正文末尾保持自然语句。
+        let top_long = sample_message_quote("第一行长上下文\n第二行长上下文");
+        let mixed = assemble_message(
+            inline_text_prompt,
+            vec![top_long, q_inline_msg.clone()],
+            Some("cid-mixed-1".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.assembled_prompt,
+            format!("> [AI] 第一行长上下文\n> 第二行长上下文\n\n{inline_text_prompt}")
+        );
+        assert_eq!(
+            sanitize_top_quotes_for_draft(&mixed.quotes)
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 3) 行内区间与正文不匹配时必须拒绝。
+        let mut mismatched = q_inline_msg;
+        mismatched.prompt_range = Some([0, 2]);
+        assert!(assemble_message(inline_text_prompt, vec![mismatched], None).is_err());
+
+        // 4) 超长或多行内容不允许声明为 inline。
+        let mut too_long = sample_message_quote(&"字".repeat(MAX_INLINE_QUOTE_CHARS + 1));
+        too_long.placement = Some("inline".into());
+        too_long.prompt_range = Some([0, MAX_INLINE_QUOTE_CHARS + 3]);
+        assert!(assemble_message(&format!("「{}」", too_long.text), vec![too_long], None).is_err());
     }
 }

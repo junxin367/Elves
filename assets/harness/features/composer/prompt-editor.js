@@ -17,22 +17,25 @@ import { setSelectedGoal } from "../goal/state.js";
 import { setSelectedScheduledAt } from "./scheduled-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { formatFileMentionToken, normalizeFileMentionPath } from "./file-mentions.js";
+import { formatInlineQuoteToken, isInlineQuoteCandidate } from "../quotes/model.js";
 import {
   buildDocFromParts, buildPlainTextSlice, clampInlinePos,
-  createFileMentionChipElement, createSkillChipElement, destroyProseMirrorPrompt, docToPlainText, docTokenPlacements,
+  createFileMentionChipElement, createInlineQuoteChipElement, createSkillChipElement,
+  destroyProseMirrorPrompt, docToPlainText, docTokenPlacements,
   extractStateFromDoc, getPromptPmView, insertPmFileMentionAtCaret, insertPmFileMentionAtRange,
-  insertPmGoalAtSlash, insertPmSkillAtSlash,
-  mountProseMirrorPrompt, pastePmCodexSkills, pastePmInlineMentions, plainOffsetToPmPos, pmFileMentionNodeKey, pmPosToPlainOffset,
-  pmSkillNodeKey, pmTokensBeforePos, readPmSlashSnapshot, resolvePmDocRange,
-  serializePmRangeForClipboard, syncDomSelectionToView, syncPromptEmptyClasses
+  insertPmGoalAtSlash, insertPmInlineQuoteAtCaret, insertPmInlineQuoteAtRange, insertPmSkillAtSlash,
+  mountProseMirrorPrompt, pastePmCodexSkills, pastePmInlineMentions, plainOffsetToPmPos, pmFileMentionNodeKey,
+  pmInlineQuoteNodeKey, pmPosToPlainOffset, pmSkillNodeKey, pmTokensBeforePos, readPmSlashSnapshot,
+  removePmInlineQuoteById, resolvePmDocRange, serializePmRangeForClipboard, syncDomSelectionToView, syncPromptEmptyClasses
 } from "./prosemirror-prompt.js";
 
 // 用户要求（UI-004）：统一称“思考深度”；文案真源已下沉至无 DOM 依赖的根目录模块 display-labels.js，此处保留兼容重导出。
 export { effortLabels } from "../../display-labels.js";
 export {
-  clampInlinePos, createFileMentionChipElement, destroyProseMirrorPrompt, getPromptPmView,
-  insertPmFileMentionAtCaret, insertPmFileMentionAtRange, insertPmGoalAtSlash,
-  insertPmSkillAtSlash, mountProseMirrorPrompt, pastePmCodexSkills, pastePmInlineMentions, pmFileMentionNodeKey, resolvePmDocRange
+  clampInlinePos, createFileMentionChipElement, createInlineQuoteChipElement, destroyProseMirrorPrompt, getPromptPmView,
+  insertPmFileMentionAtCaret, insertPmFileMentionAtRange, insertPmGoalAtSlash, insertPmInlineQuoteAtCaret,
+  insertPmInlineQuoteAtRange, insertPmSkillAtSlash, mountProseMirrorPrompt, pastePmCodexSkills, pastePmInlineMentions,
+  pmFileMentionNodeKey, pmInlineQuoteNodeKey, removePmInlineQuoteById, resolvePmDocRange
 };
 
 export const skillIdentity = skill => `${String(skill?.name || "").trim()}\0${canonicalSkillPathKey(String(skill?.path || ""))}`;
@@ -54,7 +57,10 @@ const scheduledPromptTokenKey = "composer-scheduled";
 function promptEditorState(prompt) {
   if (prompt?._editorState) {
     const custom = prompt._editorState;
-    if (typeof custom.getSelectedFileMentions === "function" && typeof custom.setSelectedFileMentions === "function") {
+    if (typeof custom.getSelectedFileMentions === "function"
+        && typeof custom.setSelectedFileMentions === "function"
+        && typeof custom.getSelectedInlineQuotes === "function"
+        && typeof custom.setSelectedInlineQuotes === "function") {
       return custom;
     }
     return {
@@ -62,6 +68,8 @@ function promptEditorState(prompt) {
       setSelectedSkills: value => custom.setSelectedSkills?.(value),
       getSelectedFileMentions: () => custom.getSelectedFileMentions?.() || [],
       setSelectedFileMentions: value => custom.setSelectedFileMentions?.(value),
+      getSelectedInlineQuotes: () => custom.getSelectedInlineQuotes?.() || [],
+      setSelectedInlineQuotes: value => custom.setSelectedInlineQuotes?.(value),
       getSelectedGoal: () => custom.getSelectedGoal?.() ?? null,
       setSelectedGoal: value => custom.setSelectedGoal?.(value),
       getSelectedScheduledAt: () => custom.getSelectedScheduledAt?.() ?? null,
@@ -76,6 +84,11 @@ function promptEditorState(prompt) {
       const setter = getMainPaneComposer()?.setSelectedFileMentions;
       if (typeof setter === "function") setter(value);
     },
+    getSelectedInlineQuotes: () => readMainComposerState().selectedInlineQuotes || [],
+    setSelectedInlineQuotes: value => {
+      const setter = getMainPaneComposer()?.setSelectedInlineQuotes;
+      if (typeof setter === "function") setter(value);
+    },
     getSelectedGoal: () => readMainComposerState().selectedGoal,
     setSelectedGoal: value => setSelectedGoal(value),
     getSelectedScheduledAt: () => readMainComposerState().selectedScheduledAt,
@@ -88,6 +101,7 @@ function promptTokenKey(node) {
   if (node.classList.contains("inline-goal")) return goalPromptTokenKey;
   if (node.classList.contains("inline-scheduled")) return scheduledPromptTokenKey;
   if (node.classList.contains("inline-file")) return node.dataset.fileKey || null;
+  if (node.classList.contains("inline-quote")) return node.dataset.quoteKey || null;
   return node.classList.contains("inline-skill") ? node.dataset.skillKey : null;
 }
 
@@ -290,7 +304,7 @@ export function setPromptSelection(prompt, start, end = start, afterSkills = tru
 
 function promptHasContent(prompt) {
   const plain = typeof prompt?.value === "string" ? prompt.value : promptPlainText(prompt);
-  return !!prompt && (!!plain || !!prompt.querySelector?.(".inline-skill,.inline-file,.inline-goal,.inline-scheduled"));
+  return !!prompt && (!!plain || !!prompt.querySelector?.(".inline-skill,.inline-file,.inline-quote,.inline-goal,.inline-scheduled"));
 }
 
 function shouldAutoFocusEmptyPrompt() {
@@ -426,8 +440,10 @@ export function writePromptContent(prompt, text, skills, goalMode, scheduledAt, 
   const state = promptEditorState(prompt);
   const effectiveOptions = Array.isArray(options) ? (maybeOptions || {}) : (options || {});
   const explicitFileMentions = Array.isArray(options) ? options : effectiveOptions.fileMentions;
+  const explicitInlineQuotes = effectiveOptions.inlineQuotes;
   const effectiveSkills = skills !== undefined ? skills : state.getSelectedSkills();
   const effectiveFileMentions = explicitFileMentions !== undefined ? explicitFileMentions : state.getSelectedFileMentions();
+  const effectiveInlineQuotes = explicitInlineQuotes !== undefined ? explicitInlineQuotes : state.getSelectedInlineQuotes();
   const effectiveGoalMode = goalMode !== undefined ? Boolean(goalMode) : Boolean(state.getSelectedGoal());
   const effectiveScheduledAt = scheduledAt !== undefined ? scheduledAt : state.getSelectedScheduledAt();
   const nextDoc = buildDocFromParts(
@@ -435,13 +451,15 @@ export function writePromptContent(prompt, text, skills, goalMode, scheduledAt, 
     effectiveSkills,
     effectiveGoalMode,
     effectiveScheduledAt,
-    effectiveFileMentions
+    effectiveFileMentions,
+    effectiveInlineQuotes
   );
   const extracted = extractStateFromDoc(nextDoc);
 
   // 同步外部状态投影，确保 _offset 与单一文档树一致。
   state.setSelectedSkills(extracted.skills);
   state.setSelectedFileMentions(extracted.fileMentions);
+  state.setSelectedInlineQuotes(extracted.inlineQuotes);
 
   const ctrl = getPromptPmView(prompt);
   if (ctrl && !ctrl.view.isDestroyed) {
@@ -475,17 +493,24 @@ export function ensureScheduledPromptSpacing(prompt = getMainPaneRef("prompt")) 
   const text = promptPlainText(prompt);
   const currentSkills = state.getSelectedSkills() || [];
   const currentFileMentions = state.getSelectedFileMentions() || [];
+  const currentInlineQuotes = state.getSelectedInlineQuotes() || [];
   if (text.startsWith(" ")
       && !currentSkills.some(skill => (skill._offset || 0) === 0)
-      && !currentFileMentions.some(item => (item._offset || 0) === 0)) {
+      && !currentFileMentions.some(item => (item._offset || 0) === 0)
+      && !currentInlineQuotes.some(item => (item._offset || 0) === 0)) {
     return 0;
   }
-  // 用户要求定时标签与光标间自动留一个实际空格；只补缺失的首空格，正文、Skill 与行内文件提及的原位置同步后移。
+  // 用户要求定时标签与光标间自动留一个实际空格；只补缺失的首空格，正文、Skill、行内文件提及与行内短引用的原位置同步后移。
   const shiftedSkills = currentSkills.map(skill => ({ ...skill, _offset: (skill._offset || 0) + 1 }));
   const shiftedFileMentions = currentFileMentions.map(item => ({ ...item, _offset: (item._offset || 0) + 1 }));
+  const shiftedInlineQuotes = currentInlineQuotes.map(item => ({ ...item, _offset: (item._offset || 0) + 1 }));
   state.setSelectedSkills(shiftedSkills);
   state.setSelectedFileMentions(shiftedFileMentions);
-  writePromptContent(prompt, ` ${text}`, shiftedSkills, false, scheduled, { fileMentions: shiftedFileMentions });
+  state.setSelectedInlineQuotes(shiftedInlineQuotes);
+  writePromptContent(prompt, ` ${text}`, shiftedSkills, false, scheduled, {
+    fileMentions: shiftedFileMentions,
+    inlineQuotes: shiftedInlineQuotes
+  });
   return 1;
 }
 
@@ -499,6 +524,7 @@ export function syncSelectedSkillsFromPrompt(prompt = getMainPaneRef("prompt")) 
   if (extracted.scheduledAtMs == null && state.getSelectedScheduledAt()) state.setSelectedScheduledAt(null);
   state.setSelectedSkills(extracted.skills);
   state.setSelectedFileMentions(extracted.fileMentions);
+  state.setSelectedInlineQuotes(extracted.inlineQuotes);
 }
 
 export function replacePromptRange(prompt, replacement, start, end, selectionMode = "preserve", options = {}) {
@@ -563,12 +589,14 @@ export function composerPrompt(
   text = getMainPaneRef("prompt")?.value || "",
   skills = readMainComposerState().selectedSkills,
   goalMode = false,
-  fileMentions = []
+  fileMentions = [],
+  inlineQuotes = [],
+  inlineRangeSink = null
 ) {
-  const body = String(text ?? "");
+  const body = String(text ?? "").replace(/\r\n?/g, "\n");
   // 对齐 Codex App preserveUnresolvedSkillMentions=false：发送序列化自动剥离失效/无路径 Skill（path === ""），草稿文档仍保留。
-  // 第 4 参数 fileMentions 默认 [] 以保持纯函数向后兼容，绝不隐式读取主面板全局状态污染侧边会话与单测。
-  // 每个有效内联 Skill / 文件提及按 (offset, kindOrder, order) 升序原位插入，正文中手写的同名标记仍保留原位。
+  // 第 4/5 参数 fileMentions / inlineQuotes 默认 [] 以保持纯函数向后兼容，绝不隐式读取主面板全局状态污染侧边会话与单测。
+  // 每个有效内联 Skill / 文件提及 / 行内短引用按 (offset, order, kindOrder, index) 升序原位插入，正文中手写的同名标记仍保留原位。
   const ordered = [];
   for (const [index, skill] of (skills || []).entries()) {
     if (!skill?.name || (skill.path !== undefined && !String(skill.path).trim())) continue;
@@ -593,6 +621,17 @@ export function composerPrompt(
       offset: Math.min(body.length, Math.max(0, Number.isFinite(mention?._offset) ? mention._offset : 0))
     });
   }
+  for (const [index, quote] of (inlineQuotes || []).entries()) {
+    if (!quote || typeof isInlineQuoteCandidate !== "function" || !isInlineQuoteCandidate(quote)) continue;
+    ordered.push({
+      kind: "inlineQuote",
+      kindOrder: 2,
+      item: quote,
+      index,
+      order: Number.isFinite(quote?._order) ? quote._order : null,
+      offset: Math.min(body.length, Math.max(0, Number.isFinite(quote?._offset) ? quote._offset : 0))
+    });
+  }
   ordered.sort((left, right) => {
     if (left.offset !== right.offset) return left.offset - right.offset;
     if (left.order != null && right.order != null) {
@@ -603,31 +642,98 @@ export function composerPrompt(
     if (left.kindOrder !== right.kindOrder) return left.kindOrder - right.kindOrder;
     return left.index - right.index;
   });
-  let result = "", cursor = 0;
+  const countCodePoints = value => [...String(value || "")].length;
+  let result = "", cursor = 0, resultCodePoints = 0, prevAtomEndOffset = -1, prevAtomKind = "";
+  const rawInlineRanges = [];
+  const appendSegment = segment => {
+    if (!segment) return;
+    result += segment;
+    resultCodePoints += countCodePoints(segment);
+  };
   for (const entry of ordered) {
     const { offset } = entry;
-    result += body.slice(cursor, offset);
-    if (result && !/\s$/.test(result)) result += " ";
-    if (entry.kind === "fileMention") {
-      result += formatFileMentionToken(entry.item.path, entry.item.isDir);
-    } else {
-      const skill = entry.item;
-      // 用户要求全实例统一行内 Skill 标签，同时保持后端原生协议：
-      // Claude / Antigravity 命令型 Skill 序列化为原生 `/command`，Codex 文件型 Skill 保留 `$name` / `[$name](path)`。
-      const rawPath = String(skill.path || "").trim();
-      const cmdBackend = typeof commandSkillBackendFromPath === "function"
-        ? commandSkillBackendFromPath(rawPath)
-        : (rawPath.startsWith("claude-skill:") ? "claude" : rawPath.startsWith("antigravity-skill:") ? "antigravity" : "");
-      if (cmdBackend || skill.backend === "claude" || skill.backend === "antigravity") {
-        result += `/${skill.command || skill.name}`;
-      } else {
-        result += goalMode ? `[$${skill.name}](${skill.path})` : `$${skill.name}`;
-      }
+    const between = body.slice(cursor, offset);
+    if (between) {
+      appendSegment(between);
+      prevAtomKind = "";
     }
-    if (offset < body.length && !/\s/.test(body[offset])) result += " ";
+    if (entry.kind === "inlineQuote") {
+      const token = typeof formatInlineQuoteToken === "function" ? formatInlineQuoteToken(entry.item) : "";
+      if (!token) {
+        cursor = offset;
+        continue;
+      }
+      const isCornerQuote = token.startsWith("「") && token.endsWith("」");
+      const prevChar = result ? result[result.length - 1] : "";
+      const nextChar = offset < body.length ? body[offset] : "";
+      // 若紧接在 @file / $skill 之后，必须补 1 个空格避免中文直角引号粘连进前序路径或技能词界；
+      // 代码反引号与双引号在紧邻字母/数字/汉字/反引号/双引号时补空格保持 CommonMark 清晰边界；
+      // 普通中文 `「...」` 在正文文字间保持自然紧贴不强加空格。
+      if (result && !/\s$/.test(result) && (
+        (prevAtomEndOffset === offset && (prevAtomKind === "skill" || prevAtomKind === "fileMention"))
+        || (!isCornerQuote && prevChar && /[\p{L}\p{N}_`"]/u.test(prevChar))
+      )) {
+        appendSegment(" ");
+      }
+      const startCp = resultCodePoints;
+      appendSegment(token);
+      const endCp = resultCodePoints;
+      rawInlineRanges.push({ quote: entry.item, rawStart: startCp, rawEnd: endCp });
+      if (!isCornerQuote && nextChar && /[\p{L}\p{N}_`"]/u.test(nextChar)) {
+        appendSegment(" ");
+      }
+      prevAtomEndOffset = offset;
+      prevAtomKind = "inlineQuote";
+    } else {
+      if (result && !/\s$/.test(result)) appendSegment(" ");
+      if (entry.kind === "fileMention") {
+        appendSegment(formatFileMentionToken(entry.item.path, entry.item.isDir));
+      } else {
+        const skill = entry.item;
+        // 用户要求全实例统一行内 Skill 标签，同时保持后端原生协议：
+        // Claude / Antigravity 命令型 Skill 序列化为原生 `/command`，Codex 文件型 Skill 保留 `$name` / `[$name](path)`。
+        const rawPath = String(skill.path || "").trim();
+        const cmdBackend = typeof commandSkillBackendFromPath === "function"
+          ? commandSkillBackendFromPath(rawPath)
+          : (rawPath.startsWith("claude-skill:") ? "claude" : rawPath.startsWith("antigravity-skill:") ? "antigravity" : "");
+        if (cmdBackend || skill.backend === "claude" || skill.backend === "antigravity") {
+          appendSegment(`/${skill.command || skill.name}`);
+        } else {
+          appendSegment(goalMode ? `[$${skill.name}](${skill.path})` : `$${skill.name}`);
+        }
+      }
+      if (offset < body.length && !/\s/.test(body[offset])) appendSegment(" ");
+      prevAtomEndOffset = offset;
+      prevAtomKind = entry.kind;
+    }
     cursor = offset;
   }
-  return (result + body.slice(cursor)).trim();
+  appendSegment(body.slice(cursor));
+  const trimmedStart = result.trimStart();
+  const leadingTrimmed = resultCodePoints - countCodePoints(trimmedStart);
+  const prompt = trimmedStart.trimEnd();
+  if (Array.isArray(inlineRangeSink) && rawInlineRanges.length) {
+    for (const { quote, rawStart, rawEnd } of rawInlineRanges) {
+      inlineRangeSink.push({
+        ...quote,
+        placement: "inline",
+        promptRange: [rawStart - leadingTrimmed, rawEnd - leadingTrimmed]
+      });
+    }
+  }
+  return prompt;
+}
+
+export function serializeComposerPromptParts(
+  text = getMainPaneRef("prompt")?.value || "",
+  skills = readMainComposerState().selectedSkills,
+  goalMode = false,
+  fileMentions = [],
+  inlineQuotes = []
+) {
+  const inlineQuotesWithRanges = [];
+  const prompt = composerPrompt(text, skills, goalMode, fileMentions, inlineQuotes, inlineQuotesWithRanges);
+  return { prompt, inlineQuotesWithRanges };
 }
 
 export function resizeEditorInput(input, { followEnd = false } = {}) {
@@ -692,6 +798,7 @@ export function focusPromptEditor(prompt = getMainPaneRef("prompt"), {
   preventScroll = true,
   selection = null,
   selectEnd = false,
+  syncPmSelection = false,
   resize = false,
   requireFocusGuard = true,
   requireActiveAfterFocus = false,
@@ -716,6 +823,14 @@ export function focusPromptEditor(prompt = getMainPaneRef("prompt"), {
   }
   // 二次校验：若受只读/隐藏等约束仍处于紧凑态，绝不把焦点塞入单行截断框
   if (prompt.closest?.(".composer.is-compact-for-approval")) return false;
+  const ctrl = typeof getPromptPmView === "function" ? getPromptPmView(prompt) : null;
+  const hasActivePm = Boolean(ctrl && !ctrl.view?.isDestroyed);
+  const wasFocused = typeof document !== "undefined" && document.activeElement === prompt;
+  // 用户要求（2026-12-09）：引用文件/短文本插入芯片后，焦点与可见光标必须准确落在插入芯片之后（末尾）；
+  // 失焦期间 ProseMirror.dispatch() 不会写回浏览器 DOM Selection，DOM 光标可能仍停留在编辑框内、
+  // 紧贴新芯片左侧的陈旧位置。聚焦前先快照权威 ProseMirror 选区，聚焦后再经 view.focus() 强制 domSel.sync()。
+  const expectedPmFrom = hasActivePm ? ctrl.view.state.selection.from : null;
+  const expectedPmTo = hasActivePm ? ctrl.view.state.selection.to : null;
   prompt._authorizedEditFocusAt = intent === "user-edit" ? Date.now() : 0;
   prompt.focus({ preventScroll });
   if (requireActiveAfterFocus && typeof document !== "undefined" && document.activeElement !== prompt) return false;
@@ -726,18 +841,25 @@ export function focusPromptEditor(prompt = getMainPaneRef("prompt"), {
   } else if (selectEnd) {
     const len = (typeof prompt.value === "string" ? prompt.value : promptPlainText(prompt)).length;
     setPromptSelection(prompt, len, len, true);
-  } else if (typeof getPromptPmView === "function" && typeof document !== "undefined" && document.activeElement === prompt) {
-    // 用户要求（2026-12-08）：引用或其他主动交互将焦点返回编辑区后，光标必须立即可见可用；
-    // ProseMirror 的原生 focus 监听仅在 !view.focused 时异步等待 20ms 才尝试同步 DOM 选区，
-    // 当浏览器选区被清空（rangeCount === 0）或仍停在编辑框外部（如刚划词的只读正文区）时，
-    // 裸 prompt.focus() 会造成“activeElement 停在编辑框但无闪烁光标”的僵尸焦点态。
-    // 此处检测到 DOM 光标未落入编辑框内部时，立即经 ProseMirror view.focus() 同步内部选区到 DOM。
-    const ctrl = getPromptPmView(prompt);
+  } else if (hasActivePm && typeof document !== "undefined" && document.activeElement === prompt) {
     const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
     const hasDomCaretInside = Boolean(
       sel && sel.rangeCount > 0 && sel.anchorNode && prompt.contains?.(sel.anchorNode)
     );
-    if (ctrl && !ctrl.view?.isDestroyed && !hasDomCaretInside) {
+    if (!wasFocused || !hasDomCaretInside || syncPmSelection) {
+      const curSel = ctrl.view.state.selection;
+      if (Number.isInteger(expectedPmFrom) && Number.isInteger(expectedPmTo)
+          && (curSel.from !== expectedPmFrom || curSel.to !== expectedPmTo)) {
+        const doc = ctrl.view.state.doc;
+        const safeFrom = clampInlinePos(doc, expectedPmFrom, 1);
+        const safeTo = expectedPmTo === expectedPmFrom ? safeFrom : clampInlinePos(doc, expectedPmTo, -1);
+        ctrl.view.updateState(ctrl.view.state.apply(
+          ctrl.view.state.tr
+            .setSelection(TextSelection.create(doc, safeFrom, Math.max(safeFrom, safeTo)))
+            .setMeta("addToHistory", false)
+            .setMeta("elvesSyncSource", "silent")
+        ));
+      }
       if (typeof ctrl.view.focus === "function") ctrl.view.focus();
     }
   }

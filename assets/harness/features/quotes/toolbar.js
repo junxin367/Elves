@@ -140,7 +140,9 @@ export function syncMobileQuoteDock(targetPane = lastDockTargetPane) {
   const activePane = (targetPane && !targetPane.disposed) ? targetPane : lastDockTargetPane;
   const screenVisible = hasVisibleMobileFullScreen();
   const selectionBarOpen = Boolean(mobileBarNode && !mobileBarNode.hidden);
-  const count = activePane?.composer?.state?.quotedReferences?.length || 0;
+  const topCount = activePane?.composer?.state?.quotedReferences?.length || 0;
+  const inlineCount = activePane?.composer?.state?.selectedInlineQuotes?.length || 0;
+  const count = topCount + inlineCount;
   // 划词确认条展示期间主动隐藏计数返回条，防止手机全屏第 2 次划词时按钮互相遮挡。
   if (!screenVisible || selectionBarOpen || !count || !isTouchMobileMode()) {
     hideMobileScreenDock();
@@ -179,7 +181,8 @@ export function syncMobileQuoteDock(targetPane = lastDockTargetPane) {
 export function notifyQuoteAdded(targetPane, { inMobileFullScreen = false } = {}) {
   if (inMobileFullScreen) {
     // 用户第 7 项拍板：手机全屏文件/变更页点击「引用」后留在当前页方便连续收集，提供计数与一键返回会话。
-    const total = targetPane?.composer?.state?.quotedReferences?.length || 1;
+    const total = (targetPane?.composer?.state?.quotedReferences?.length || 0)
+      + (targetPane?.composer?.state?.selectedInlineQuotes?.length || 0) || 1;
     notice(`已加入引用（共 ${total} 处）`);
     syncMobileQuoteDock(targetPane);
   } else {

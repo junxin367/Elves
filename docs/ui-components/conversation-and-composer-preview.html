@@ -322,6 +322,11 @@ body[data-viewport="mobile"] .archive-stage .quote-pill,
 body[data-viewport="mobile"] .archive-stage .message-quotes-bar.is-single,
 body[data-viewport="mobile"] .archive-stage .message-quote-line,
 body[data-viewport="mobile"] .archive-stage .message-quote-chip { max-width: min(100%, 140px); }
+body[data-viewport="mobile"] .archive-stage .inline-file,
+body[data-viewport="mobile"] .archive-stage .message-file-mention,
+body[data-viewport="mobile"] .archive-stage .markdown a.message-file-mention,
+body[data-viewport="mobile"] .archive-stage .inline-quote,
+body[data-viewport="mobile"] .archive-stage .message-inline-quote { max-width: 140px; }
 body[data-viewport="mobile"] .archive-stage .quote-pill-main { min-height: 32px; }
 body[data-viewport="mobile"] .archive-stage .quote-pill-rm { width: 32px; min-height: 32px; }
 body[data-viewport="mobile"] .archive-stage .quote-clear-all { min-height: 32px; }
@@ -733,6 +738,13 @@ function inlineSkillHtml(name, skillPath, inEditor = false) {
   return `<span class="${cls}" ${attr} data-skill-path="${skillPath}"><span class="inline-skill-icon" aria-hidden="true">${svgMarkup("skillCard")}</span><span class="inline-skill-name">${name}</span></span>`;
 }
 
+function inlineQuoteHtml({ text, kind = "message", role = "", inEditor = false }) {
+  const cls = inEditor ? "inline-quote" : "inline-quote message-inline-quote";
+  const icoName = kind === "code" ? "code" : "quote";
+  const roleAttr = role ? ` data-role="${role}"` : "";
+  return `<span class="${cls}" data-elves-inline-quote="1" data-kind="${kind}"${roleAttr} title="${text}"><span class="inline-quote-icon" aria-hidden="true">${svgMarkup(icoName)}</span><span class="inline-quote-label${kind === "code" ? " is-mono" : ""}">${text}</span></span>`;
+}
+
 /* 严格对齐 attachments.js L75-77：videoPreviewMarkup */
 function renderVideoPreviewCard(title, posterSrc) {
   const btn = el("button", "message-video-preview");
@@ -877,9 +889,17 @@ function mountConversationSection() {
   userFull.append(attBar, fileBar, quotesMulti, bubbleFull, createMessageActionSpace({ user: true, timeText: "23:14" }));
   turn2.append(userFull);
 
-  // ---- Turn 3：单条文档摘录 + 空正文仅引用（无空气泡） ----
+  // ---- Turn 3：单条文档摘录 + 短内容行内引用（文字 + 引用 + 文字） + 空正文仅引用（无空气泡） ----
   const turn3 = el("section", "turn");
-  turn3.append(el("div", "archive-divider", "单条文档摘录（.is-single PC ≤200px / 手机 ≤140px）与空正文仅引用（不生成空气泡）"));
+  turn3.append(el("div", "archive-divider", "短内容行内引用（文字 + 引用 + 文字，无顶部栏）、单条文档摘录与空正文仅引用"));
+
+  const userInlineQuote = el("article", "message user-message");
+  const inlineQuoteBubble = el("div", "user-bubble markdown");
+  inlineQuoteBubble.innerHTML = `默认启用${inlineQuoteHtml({ text: "暗色 2", kind: "message", role: "assistant" })}方案，但把边框色改为和${inlineQuoteHtml({ text: "浅色 1", kind: "message", role: "assistant" })}一致，并在${inlineQuoteHtml({ text: "quoteDisplayLabel()", kind: "code", role: "assistant" })}里保持单行省略。`;
+  userInlineQuote.append(
+    inlineQuoteBubble,
+    createMessageActionSpace({ user: true, timeText: "23:14" })
+  );
 
   const userSingleDoc = el("article", "message user-message");
   const singleBubble = el("div", "user-bubble markdown");
@@ -899,7 +919,7 @@ function mountConversationSection() {
     createMessageActionSpace({ user: true, timeText: "23:16" })
   );
 
-  turn3.append(userSingleDoc, userEmptyPrompt);
+  turn3.append(userInlineQuote, userSingleDoc, userEmptyPrompt);
   host.append(turn1, turn2, turn3);
 }
 
@@ -1208,7 +1228,7 @@ function renderComposerSection() {
   editor.contentEditable = "true";
   editor.dataset.placeholder = "给 Codex 发送消息，输入 / 选择命令或 Skill，输入 @ 引用工作区文件…";
   if (!isQuotesOnly) {
-    editor.innerHTML = `${inlineSkillHtml("Root Cause Analysis", ".gemini/config/skills/root-cause-analysis/SKILL.md", true)} <span class="inline-scheduled" title="点击修改定时发送时间"><span class="inline-skill-icon">${svgMarkup("recent")}</span><span class="inline-skill-name">今天 22:30</span></span> 结合上方附件与引用，核对 ${inlineFileHtml({ path: "assets/harness/features/quotes/render.js" })} 和 ${inlineFileHtml({ path: "assets/harness/features/quotes/", isDir: true })} 里的渲染细节。`;
+    editor.innerHTML = `${inlineSkillHtml("Root Cause Analysis", ".gemini/config/skills/root-cause-analysis/SKILL.md", true)} <span class="inline-scheduled" title="点击修改定时发送时间"><span class="inline-skill-icon">${svgMarkup("recent")}</span><span class="inline-skill-name">今天 22:30</span></span> 使用${inlineQuoteHtml({ text: "暗色 2", kind: "message", role: "assistant", inEditor: true })}作为默认配色，结合上方长引用核对 ${inlineFileHtml({ path: "assets/harness/features/quotes/render.js" })} 里的${inlineQuoteHtml({ text: "quoteDisplayLabel()", kind: "code", role: "assistant", inEditor: true })}渲染细节。`;
   }
   const draftBadge = el("span", "composer-draft-badge", isCompact ? "3 行草稿" : "");
 

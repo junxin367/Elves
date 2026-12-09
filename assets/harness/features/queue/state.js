@@ -6,6 +6,7 @@ import { getMainConversationPane, readMainSessionState } from "../../core/pane-r
 import { MAX_FILE_MENTIONS, normalizeFileMentionEntry } from "../composer/file-mentions.js";
 import { composerPrompt } from "../composer/prompt-editor.js";
 import { validQueuedImageSources, validSkillSelection } from "../conversation/pending-state.js";
+import { MAX_INLINE_QUOTES, normalizeInlineQuoteEntry } from "../quotes/model.js";
 
 export let editingQueuedMessage = null;
 const paneEditingQueuedMessages = new Map();
@@ -61,6 +62,11 @@ function validOptionalFileMentions(value) {
   if (!Array.isArray(value) || value.length > MAX_FILE_MENTIONS) return false;
   return value.every(entry => Boolean(normalizeFileMentionEntry(entry)));
 }
+function validOptionalInlineQuotes(value) {
+  if (value == null) return true;
+  if (!Array.isArray(value) || value.length > MAX_INLINE_QUOTES) return false;
+  return value.every(entry => Boolean(normalizeInlineQuoteEntry(entry)));
+}
 export function validQueuedMessageEdit(edit, depth = 0) {
   if (depth >= 32) return false;
   return !!edit && typeof edit.threadId === "string" && typeof edit.editId === "string"
@@ -68,8 +74,10 @@ export function validQueuedMessageEdit(edit, depth = 0) {
     && typeof edit.originalText === "string" && typeof edit.text === "string"
     && validSkillSelection(edit.skills)
     && validOptionalFileMentions(edit.fileMentions)
+    && validOptionalInlineQuotes(edit.inlineQuotes)
     && typeof edit.backup?.text === "string" && validSkillSelection(edit.backup.skills)
     && validOptionalFileMentions(edit.backup.fileMentions)
+    && validOptionalInlineQuotes(edit.backup.inlineQuotes)
     && (edit.backup.goalMode == null || typeof edit.backup.goalMode === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(edit.backup.goalMode))
     && (!(edit.imageRemoval === true || edit.imageEditing === true)
       || validQueuedImageSources(edit.originalImageSources) && Array.isArray(edit.attachments))
@@ -231,19 +239,22 @@ export function queueMessageText(message) {
 // 避免带引用的队列项在临时气泡中重复把整段引用 Markdown 塞进提问气泡。
 export function queueMessageQuotes(message) {
   if (Array.isArray(message?.context?.quotes) && message.context.quotes.length) return message.context.quotes;
-  if (Array.isArray(message?.context?.composerDraft?.quotes) && message.context.composerDraft.quotes.length) {
-    return message.context.composerDraft.quotes;
-  }
+  const draftQuotes = [
+    ...(Array.isArray(message?.context?.composerDraft?.quotes) ? message.context.composerDraft.quotes : []),
+    ...(Array.isArray(message?.context?.composerDraft?.inlineQuotes) ? message.context.composerDraft.inlineQuotes : [])
+  ];
+  if (draftQuotes.length) return draftQuotes;
   if (Array.isArray(message?.quotes) && message.quotes.length) return message.quotes;
   return [];
 }
 export function queueMessageDisplayPrompt(message) {
   const quotes = queueMessageQuotes(message);
   if (quotes.length && typeof message?.context?.composerDraft?.text === "string") {
-    // 带引用队列项展示及引导/送达临时投影须经 composerPrompt 还原内联 $skill / /skill 与 @file 芯片，避免技能与文件提及丢失。
+    // 带引用队列项展示及引导/送达临时投影须经 composerPrompt 还原内联 $skill / /skill、@file 与行内短引用，避免芯片丢失。
     const skills = Array.isArray(message.context.composerDraft.skills) ? message.context.composerDraft.skills : [];
     const fileMentions = Array.isArray(message.context.composerDraft.fileMentions) ? message.context.composerDraft.fileMentions : [];
-    return composerPrompt(message.context.composerDraft.text, skills, false, fileMentions).trim();
+    const inlineQuotes = Array.isArray(message.context.composerDraft.inlineQuotes) ? message.context.composerDraft.inlineQuotes : [];
+    return composerPrompt(message.context.composerDraft.text, skills, false, fileMentions, inlineQuotes).trim();
   }
   return queueMessageText(message);
 }

@@ -534,8 +534,9 @@ function renderQueuedMessages(messages, previous = null, pane = null) {
       ? previousAttachment : typeof renderQueuedMessageAttachments === "function"
         ? renderQueuedMessageAttachments(message) : null;
     if (attachments) attachments.remoteAttachmentSignature = attachmentSignature;
-    const quotedList = Array.isArray(message.context?.quotes) ? message.context.quotes
-      : (Array.isArray(message.context?.composerDraft?.quotes) ? message.context.composerDraft.quotes : []);
+    const quotedList = (Array.isArray(message.context?.quotes) ? message.context.quotes
+      : (Array.isArray(message.context?.composerDraft?.quotes) ? message.context.composerDraft.quotes : []))
+      .filter(q => q?.placement !== "inline");
     const quoteBadge = quotedList.length
       ? (() => {
           const badge = element("span", "queued-quote-badge");

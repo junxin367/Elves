@@ -1381,11 +1381,12 @@ export function createSessionMenuController({
         const item = fileMentionItems[idx];
         const shortLabel = item.isDir ? `${item.name}/` : item.name;
         const relPath = item.isDir ? `${item.path}/` : item.path;
+        // 用户要求（2026-12-09）：@ 文件候选弹窗鼠标指向文件项时不显示 hover 提示（保留 aria-label 供无障碍读屏）。
         const node = createMenuItem({
           label: shortLabel,
           accessibleLabel: `${item.isDir ? "目录" : "文件"} ${relPath}${item.changed && item.changeStatus ? `（变更 ${item.changeStatus}）` : ""}`,
-          title: relPath,
           description: relPath,
+          suppressTooltip: true,
           role: "option",
           showCheck: false,
           selected: idx === active,

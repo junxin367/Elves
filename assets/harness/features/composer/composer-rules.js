@@ -9,6 +9,7 @@ import {
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH } from "../../ui/menu-parts.js";
 import { menuHorizontalLeft } from "../../ui/position.js";
 import { parseFileMentionPath } from "./file-mentions.js";
+import { isInlineQuoteCandidate, normalizeQuoteInput } from "../quotes/model.js";
 
 export { canonicalSkillPathKey, isOpenableSkillPath, normalizeSkillFilePath };
 
@@ -906,12 +907,14 @@ function parsePastedInlineMentionsCore(html, {
   backend = "codex",
   includeSkills = true,
   includeFileMentions = true,
+  includeInlineQuotes = false,
   includeOrder = true
 } = {}) {
   if (typeof html !== "string" || typeof DOMParser !== "function") return null;
   const mayHaveSkill = includeSkills && html.includes("data-skill-path");
   const mayHaveFile = includeFileMentions && html.includes("data-file-mention-path");
-  if (!mayHaveSkill && !mayHaveFile) return null;
+  const mayHaveInlineQuote = includeInlineQuotes && html.includes("data-inline-quote-text");
+  if (!mayHaveSkill && !mayHaveFile && !mayHaveInlineQuote) return null;
   const targetBackend = backend === "claude" || backend === "antigravity" ? backend : "codex";
   let doc = null;
   try {
@@ -927,6 +930,7 @@ function parsePastedInlineMentionsCore(html, {
   let inlineOrder = 0;
   const skills = [];
   const fileMentions = [];
+  const inlineQuotes = [];
   const appendBlockBreak = () => {
     if (hasContent && !text.endsWith("\n")) text += "\n";
     pendingBlockBreak = false;
@@ -950,6 +954,43 @@ function parsePastedInlineMentionsCore(html, {
     if (node.hasAttribute?.("data-prompt-tail")) return;
     const cls = node.classList;
     if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) return;
+    if (includeInlineQuotes) {
+      const hasElvesQuoteMarker = Boolean(
+        node.getAttribute?.("data-elves-inline-quote") === "1"
+        || cls?.contains?.("inline-quote")
+        || cls?.contains?.("message-inline-quote")
+      );
+      const rawQuoteText = node.getAttribute?.("data-inline-quote-text") || "";
+      if (hasElvesQuoteMarker && rawQuoteText) {
+        const visibleText = sanitizePastedDisplayName(
+          node.querySelector?.(".inline-quote-label")?.textContent || node.textContent || ""
+        );
+        if (!visibleText) return;
+        const normalized = normalizeQuoteInput({
+          kind: node.getAttribute?.("data-kind") === "code" ? "code" : "message",
+          role: node.getAttribute?.("data-role") || undefined,
+          sourceMessageId: node.getAttribute?.("data-inline-quote-source-message-id") || undefined,
+          sourceThreadId: node.getAttribute?.("data-inline-quote-source-thread-id") || undefined,
+          language: node.getAttribute?.("data-inline-quote-language") || undefined,
+          placement: "inline",
+          text: rawQuoteText
+        });
+        if (normalized && isInlineQuoteCandidate(normalized)) {
+          const isPartial = visibleText !== sanitizePastedDisplayName(normalized.text);
+          if (!isPartial) {
+            if (pendingBlockBreak) appendBlockBreak();
+            inlineQuotes.push({
+              ...normalized,
+              placement: "inline",
+              _offset: text.length,
+              ...(includeOrder ? { _order: inlineOrder++ } : {})
+            });
+            hasContent = true;
+            return;
+          }
+        }
+      }
+    }
     if (includeFileMentions) {
       const hasElvesFileMarker = Boolean(
         node.getAttribute?.("data-elves-file-mention") === "1"
@@ -1054,7 +1095,7 @@ function parsePastedInlineMentionsCore(html, {
     if (block && hasContent) pendingBlockBreak = true;
   };
   for (const child of root.childNodes || []) visit(child, "BODY", false);
-  return { text, skills, fileMentions };
+  return { text, skills, fileMentions, inlineQuotes };
 }
 
 export function parsePastedSkillsFromHtml(html, backend = "codex") {
@@ -1129,9 +1170,10 @@ export function parsePastedInlineMentionsFromHtml(html, optionsOrBackend = "code
     backend,
     includeSkills: true,
     includeFileMentions: true,
+    includeInlineQuotes: true,
     includeOrder: true
   });
-  if (!parsed || (!parsed.skills.length && !parsed.fileMentions.length)) return null;
+  if (!parsed || (!parsed.skills.length && !parsed.fileMentions.length && !parsed.inlineQuotes.length)) return null;
   return parsed;
 }
 

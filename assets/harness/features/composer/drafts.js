@@ -16,11 +16,14 @@ import {
   MAX_FILE_MENTIONS, normalizeFileMentionEntry, sameFileMentionsList
 } from "./file-mentions.js";
 import { draftPermissionChoices } from "./options-state.js";
-import { composerPrompt, sameSkills, syncSelectedSkillsFromPrompt } from "./prompt-editor.js";
+import { sameSkills, serializeComposerPromptParts, syncSelectedSkillsFromPrompt } from "./prompt-editor.js";
 import { validSkillSelection } from "../conversation/pending-state.js";
 import { goalComposerAction, setSelectedGoal } from "../goal/state.js";
 import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedEdits, sanitizeQueuedEdit } from "../queue/state.js";
-import { sameQuotesList, serializeQuotesPayload } from "../quotes/model.js";
+import {
+  MAX_INLINE_QUOTES, normalizeInlineQuoteEntry, sameInlineQuotesList,
+  sameQuotesList, serializeQuotesPayload
+} from "../quotes/model.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { threadEphemeralState } from "../session/thread-cache.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
@@ -28,6 +31,7 @@ import { threadDeleted } from "../sidebar/deletion-state.js";
 export const drafts = new Map();
 export const skillDrafts = new Map();
 export const fileMentionDrafts = new Map();
+export const inlineQuoteDrafts = new Map();
 export const attachmentDrafts = new Map();
 export const quoteDrafts = new Map();
 export const goalDrafts = new Map();
@@ -49,6 +53,11 @@ export function validFileMentionSelection(value) {
   if (!Array.isArray(value) || value.length > MAX_FILE_MENTIONS) return false;
   return value.every(entry => Boolean(normalizeFileMentionEntry(entry)));
 }
+export function validInlineQuoteSelection(value) {
+  if (value == null) return true;
+  if (!Array.isArray(value) || value.length > MAX_INLINE_QUOTES) return false;
+  return value.every(entry => Boolean(normalizeInlineQuoteEntry(entry)));
+}
 export function snapshotDraft() {
   const composer = typeof getMainPaneComposer === "function" ? getMainPaneComposer() : null;
   if (composer && typeof composer.draftSnapshot === "function") return composer.draftSnapshot();
@@ -60,6 +69,7 @@ export function snapshotDraft() {
     text: promptEl?.value || "",
     skills: composerState.selectedSkills.map(skill => ({ ...skill })),
     fileMentions: (composerState.selectedFileMentions || []).map(item => ({ ...item })),
+    inlineQuotes: (composerState.selectedInlineQuotes || []).map(item => ({ ...item })),
     attachments: att?.snapshot?.() || [],
     quotes: (composerState.quotedReferences || []).map(entry => ({ ...entry })),
     goalMode: composerState.selectedGoal,
@@ -76,6 +86,7 @@ export function storedDraft(key) {
     text: drafts.get(key) || "",
     skills: (skillDrafts.get(key) || []).map(skill => ({ ...skill })),
     fileMentions: (fileMentionDrafts.get(key) || []).map(item => ({ ...item })),
+    inlineQuotes: (inlineQuoteDrafts.get(key) || []).map(item => ({ ...item })),
     attachments: attachmentDrafts.get(key) || [],
     quotes: typeof quoteDrafts !== "undefined" ? (quoteDrafts.get(key) || []).map(entry => ({ ...entry })) : [],
     goalMode: goalDrafts.get(key) || null,
@@ -97,6 +108,12 @@ function normalizeStoredFileMention(item, textLen) {
   if (Number.isFinite(item?._order)) normalized._order = item._order;
   return normalized;
 }
+function normalizeStoredInlineQuote(item, textLen) {
+  const normalized = normalizeInlineQuoteEntry(item, textLen);
+  if (!normalized) return null;
+  if (Number.isFinite(item?._order)) normalized._order = item._order;
+  return normalized;
+}
 export function storeDraft(key, draft) {
   drafts.set(key, draft.text);
   skillDrafts.set(key, Array.isArray(draft.skills) ? draft.skills.map(skill => ({ ...skill })) : []);
@@ -106,6 +123,11 @@ export function storeDraft(key, draft) {
     : [];
   if (nextFileMentions.length) fileMentionDrafts.set(key, nextFileMentions);
   else fileMentionDrafts.delete(key);
+  const nextInlineQuotes = Array.isArray(draft.inlineQuotes)
+    ? draft.inlineQuotes.map(item => normalizeStoredInlineQuote(item, textLen)).filter(Boolean).slice(0, MAX_INLINE_QUOTES)
+    : [];
+  if (nextInlineQuotes.length) inlineQuoteDrafts.set(key, nextInlineQuotes);
+  else inlineQuoteDrafts.delete(key);
   attachmentDrafts.set(key, draft.attachments || []);
   const nextQuotes = Array.isArray(draft.quotes) ? draft.quotes.map(entry => ({ ...entry })) : [];
   if (typeof quoteDrafts !== "undefined") {
@@ -126,7 +148,7 @@ export function storeDraft(key, draft) {
   void persistInputDraft(key).catch(() => {});
 }
 export function deleteDraft(key) {
-  drafts.delete(key); skillDrafts.delete(key); fileMentionDrafts.delete(key); attachmentDrafts.delete(key);
+  drafts.delete(key); skillDrafts.delete(key); fileMentionDrafts.delete(key); inlineQuoteDrafts.delete(key); attachmentDrafts.delete(key);
   if (typeof quoteDrafts !== "undefined") quoteDrafts.delete(key);
   goalDrafts.delete(key); scheduledAtDrafts.delete(key);
   scheduledMessageDrafts.delete(key);
@@ -134,11 +156,11 @@ export function deleteDraft(key) {
   void persistInputDraft(key, true).catch(() => {});
 }
 export function inputDraftEmpty(draft) {
-  return !draft?.text && !draft?.skills?.length && !draft?.fileMentions?.length
+  return !draft?.text && !draft?.skills?.length && !draft?.fileMentions?.length && !draft?.inlineQuotes?.length
     && !draft?.attachments?.length && !draft?.quotes?.length && !draft?.goalMode
     && !draft?.scheduledAtMs && !draft?.permissionMode;
 }
-// 供侧栏“状态优先”排序切离缓冲判断会话是否存在未发送草稿（含非空文本、Skill、工作区文件提及、附件、引用、目标、定时及排队编辑草稿）。
+// 供侧栏“状态优先”排序切离缓冲判断会话是否存在未发送草稿（含非空文本、Skill、工作区文件提及、行内短引用、附件、引用、目标、定时及排队编辑草稿）。
 export function threadHasUnsentDraft(id) {
   if (typeof id !== "string" || !id) return false;
   if (queuedEdits.has(id)) return true;
@@ -147,6 +169,7 @@ export function threadHasUnsentDraft(id) {
   return !!(String(draft?.text || "").trim()
     || draft?.skills?.length
     || draft?.fileMentions?.length
+    || draft?.inlineQuotes?.length
     || draft?.attachments?.length
     || draft?.quotes?.length
     || draft?.goalMode
@@ -190,7 +213,8 @@ export function restoreSmallInputRecoveries() {
       retained.push(record);
       if (record?.deviceId === deviceId && record.recoveryScope === scope
           && typeof record.draft?.text === "string" && validSkillSelection(record.draft.skills)
-          && validFileMentionSelection(record.draft.fileMentions))
+          && validFileMentionSelection(record.draft.fileMentions)
+          && validInlineQuoteSelection(record.draft.inlineQuotes))
         failedInputRecoveries.set(record.id, record);
     }
     if (droppedLegacy) try {
@@ -230,6 +254,7 @@ export function rememberDraft() {
         || (curOrder !== null && prevOrder !== null && curOrder !== prevOrder);
     })
     || !sameFileMentionsList(draft.fileMentions, previous.fileMentions)
+    || !sameInlineQuotesList(draft.inlineQuotes, previous.inlineQuotes)
     || draft.attachments.length !== previous.attachments.length
     || draft.attachments.some((image, index) => ["kind", "name", "mime", "size", "dataUrl", "source", "url"]
       .some(name => image[name] !== previous.attachments[index]?.[name])
@@ -309,6 +334,9 @@ export function rememberQueuedMessageEdit(required = false, pane = null) {
   const activeFileMentions = isSidePane
     ? (pane.composer?.state?.selectedFileMentions || [])
     : (readMainComposerState().selectedFileMentions || []);
+  const activeInlineQuotes = isSidePane
+    ? (pane.composer?.state?.selectedInlineQuotes || [])
+    : (readMainComposerState().selectedInlineQuotes || []);
   const att = isSidePane
     ? pane.composer?.attachments
     : (typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null);
@@ -316,9 +344,10 @@ export function rememberQueuedMessageEdit(required = false, pane = null) {
     ? (pane.composer?.state?.quotedReferences || [])
     : (readMainComposerState().quotedReferences || []);
   edit.text = prompt.value;
-  // 与普通草稿一样保存 Skill 与行内文件提及位置；不能在重开时只恢复序列化文字。
+  // 与普通草稿一样保存 Skill、行内文件提及与行内短引用位置；不能在重开时只恢复序列化文字。
   edit.skills = activeSkills.map(skill => ({ ...skill }));
   edit.fileMentions = activeFileMentions.map(item => ({ ...item }));
+  edit.inlineQuotes = activeInlineQuotes.map(item => ({ ...item }));
   edit.attachments = att?.snapshot?.() || [];
   edit.quotes = quotes.map(entry => ({ ...entry }));
   persistQueuedEdits(required, edit.threadId);
@@ -345,12 +374,23 @@ export function matchingDraft(draft, payload) {
     const { id: _ignoreId, ...rest } = entry;
     return rest;
   });
+  const serializedDraft = serializeComposerPromptParts(
+    draft.text,
+    draft.skills,
+    payload.goalMode === true,
+    draft.fileMentions || [],
+    payload.goalMode === true ? [] : (draft.inlineQuotes || [])
+  );
+  const expectedPayloadQuotes = payload.goalMode === true
+    ? []
+    : [...(draft.quotes || []).filter(q => q?.placement !== "inline"), ...serializedDraft.inlineQuotesWithRanges];
   const quotesMatch = (left, right) => JSON.stringify(serializeQuotes(left)) === JSON.stringify(serializeQuotes(right));
   return (!submitted || draft.text === submitted.text
       && sameSkills(draft.skills || [], submitted.skills || [])
       && JSON.stringify((draft.skills || []).map(skill => skill._offset ?? 0))
         === JSON.stringify((submitted.skills || []).map(skill => skill._offset ?? 0))
       && sameFileMentionsList(draft.fileMentions || [], submitted.fileMentions || [])
+      && sameInlineQuotesList(draft.inlineQuotes || [], submitted.inlineQuotes || [])
       && quotesMatch(draft.quotes, submitted.quotes)
       && (draft.goalMode || null) === (submitted.goalMode || null))
     && (!submitted || draft.scheduledMessage?.withdrawalId === submitted.scheduledMessage?.withdrawalId)
@@ -358,9 +398,9 @@ export function matchingDraft(draft, payload) {
     && (draft.scheduledAtMs || null) === (payload.scheduledAtMs || null)
     // 默认或记住的权限由发送阶段补齐；回执仍比较提交时的原草稿，避免误判未修改或清除后来显式选择。
     && (draft.permissionMode || "configured") === ((submitted || payload).permissionMode || "configured")
-    && composerPrompt(draft.text, draft.skills, payload.goalMode === true, draft.fileMentions || []) === payload.prompt
+    && serializedDraft.prompt === payload.prompt
     && sameSkills(validDraftSkills, payload.skills || [])
-    && quotesMatch(draft.quotes, payload.quotes)
+    && quotesMatch(expectedPayloadQuotes, payload.quotes)
     && JSON.stringify((draft.attachments || []).filter(entry => ["inline", "staged-image"].includes(entry.kind))
       .map(({ name, mime, dataUrl, size, staged }) => staged ? { name, mime, size, staged } : { name, mime, dataUrl, size }))
       === JSON.stringify(payload.images || [])

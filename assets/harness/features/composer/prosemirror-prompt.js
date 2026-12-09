@@ -23,12 +23,16 @@ import {
   MAX_FILE_MENTIONS, computeFileMentionDisplayMap, formatFileMentionToken,
   normalizeFileMentionPath, parseFileMentionPath
 } from "./file-mentions.js";
+import {
+  MAX_INLINE_QUOTES, formatInlineQuoteToken, isInlineQuoteCandidate,
+  normalizeInlineQuoteEntry, normalizeQuoteInput, quoteIconName
+} from "../quotes/model.js";
 
 export const GOAL_TOKEN_KEY = "composer-goal";
 export const SCHEDULED_TOKEN_KEY = "composer-scheduled";
 export const MAX_CODEX_SKILLS = 16;
 const SKILL_NAME_RE = /^[\p{L}_][\p{L}\p{N}_.:/-]*$/u;
-const ATOM_NODE_NAMES = new Set(["skillMention", "fileMention", "goalBadge", "scheduledBadge"]);
+const ATOM_NODE_NAMES = new Set(["skillMention", "fileMention", "inlineQuote", "goalBadge", "scheduledBadge"]);
 const META_SYNC_SOURCE = "elvesSyncSource";
 const META_IS_UNDO_REDO = "history$";
 
@@ -45,6 +49,17 @@ export function pmSkillNodeKey(skill) {
 export function pmFileMentionNodeKey(fileMention) {
   const path = normalizeFileMentionPath(fileMention?.path || "");
   return path ? `file:${encodeURIComponent(path)}` : "";
+}
+
+export function pmInlineQuoteNodeKey(quote) {
+  const id = String(quote?.id || "").trim();
+  if (id) return `quote:${encodeURIComponent(id)}`;
+  const text = String(quote?.text || "").trim();
+  return text ? `quote-text:${encodeURIComponent(text)}` : "";
+}
+
+function generateInlineQuoteId() {
+  return `iq-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
 export function pmSkillVisibleName(skill) {
@@ -146,6 +161,34 @@ export function createFileMentionChipElement(fileMention, displayInfo = null) {
   const nameEl = element("span", "inline-file-name");
   renderFileMentionNameElement(nameEl, display);
   node.append(createFileMentionIconElement(isDir), nameEl);
+  return node;
+}
+
+// 用户要求（2026-12-09）：短内容引用（无路径、单行、<=60 字符）直接以行内原子芯片嵌入编辑信息正文，
+// 保持与顶部引用一致的语义图标与紧凑视觉，支持光标前后穿插打字、点击预览/定位/移除与单步退格删除。
+export function createInlineQuoteChipElement(quote) {
+  const kind = quote?.kind === "code" ? "code" : "message";
+  const role = typeof quote?.role === "string" ? quote.role.trim() : "";
+  const id = String(quote?.id || "").trim() || generateInlineQuoteId();
+  const text = String(quote?.text || "").trim();
+  const node = element("span", "inline-quote");
+  node.contentEditable = "false";
+  node.dataset.elvesInlineQuote = "1";
+  node.dataset.quoteId = id;
+  node.dataset.quoteKey = pmInlineQuoteNodeKey({ id, text });
+  node.dataset.kind = kind;
+  if (role) node.dataset.role = role;
+  if (quote?.sourceMessageId) node.dataset.inlineQuoteSourceMessageId = String(quote.sourceMessageId);
+  if (quote?.sourceThreadId) node.dataset.inlineQuoteSourceThreadId = String(quote.sourceThreadId);
+  if (quote?.language) node.dataset.inlineQuoteLanguage = String(quote.language);
+  node.dataset.inlineQuoteText = text;
+  node.setAttribute("role", "button");
+  node.setAttribute("aria-label", `预览引用：${text}`);
+  node.title = text;
+  const ico = icon(quoteIconName({ kind, role }));
+  ico.className = "inline-quote-icon";
+  const labelEl = element("span", `inline-quote-label${kind === "code" ? " is-mono" : ""}`, text);
+  node.append(ico, labelEl);
   return node;
 }
 
@@ -287,6 +330,71 @@ export const promptSchema = new Schema({
         }, base || token];
       }
     },
+    inlineQuote: {
+      inline: true,
+      group: "inline",
+      atom: true,
+      selectable: false,
+      draggable: false,
+      attrs: {
+        id: { default: "" },
+        kind: { default: "message" },
+        role: { default: "" },
+        sourceMessageId: { default: "" },
+        sourceThreadId: { default: "" },
+        language: { default: "" },
+        text: { default: "" }
+      },
+      leafText(node) {
+        return formatInlineQuoteToken({
+          kind: node.attrs.kind === "code" ? "code" : "message",
+          text: node.attrs.text || ""
+        });
+      },
+      parseDOM: [{
+        tag: 'span[data-elves-inline-quote="1"][data-inline-quote-text]',
+        getAttrs(dom) {
+          const rawText = dom.getAttribute?.("data-inline-quote-text") || "";
+          const normalized = normalizeQuoteInput({
+            kind: dom.getAttribute?.("data-kind") === "code" ? "code" : "message",
+            role: dom.getAttribute?.("data-role") || undefined,
+            sourceMessageId: dom.getAttribute?.("data-inline-quote-source-message-id") || undefined,
+            sourceThreadId: dom.getAttribute?.("data-inline-quote-source-thread-id") || undefined,
+            language: dom.getAttribute?.("data-inline-quote-language") || undefined,
+            placement: "inline",
+            text: rawText
+          });
+          if (!normalized || !isInlineQuoteCandidate(normalized)) return false;
+          const visibleText = sanitizeDisplayName(
+            dom.querySelector?.(".inline-quote-label")?.textContent || dom.textContent || ""
+          );
+          if (!visibleText || visibleText !== sanitizeDisplayName(normalized.text)) return false;
+          return {
+            id: generateInlineQuoteId(),
+            kind: normalized.kind,
+            role: normalized.role || "",
+            sourceMessageId: normalized.sourceMessageId || "",
+            sourceThreadId: normalized.sourceThreadId || "",
+            language: normalized.language || "",
+            text: normalized.text
+          };
+        }
+      }],
+      toDOM(node) {
+        const kind = node.attrs.kind === "code" ? "code" : "message";
+        const text = String(node.attrs.text || "");
+        return ["span", {
+          class: "inline-quote",
+          "data-elves-inline-quote": "1",
+          "data-kind": kind,
+          ...(node.attrs.role ? { "data-role": node.attrs.role } : {}),
+          ...(node.attrs.sourceMessageId ? { "data-inline-quote-source-message-id": node.attrs.sourceMessageId } : {}),
+          ...(node.attrs.sourceThreadId ? { "data-inline-quote-source-thread-id": node.attrs.sourceThreadId } : {}),
+          ...(node.attrs.language ? { "data-inline-quote-language": node.attrs.language } : {}),
+          "data-inline-quote-text": text
+        }, text];
+      }
+    },
     goalBadge: {
       inline: true,
       group: "inline",
@@ -343,6 +451,7 @@ function atomNodeKey(node) {
   if (node.type.name === "scheduledBadge") return SCHEDULED_TOKEN_KEY;
   if (node.type.name === "skillMention") return pmSkillNodeKey(node.attrs);
   if (node.type.name === "fileMention") return pmFileMentionNodeKey(node.attrs);
+  if (node.type.name === "inlineQuote") return pmInlineQuoteNodeKey(node.attrs);
   return null;
 }
 
@@ -364,6 +473,7 @@ export function docToPlainText(doc) {
 export function extractStateFromDoc(doc) {
   const skills = [];
   const fileMentions = [];
+  const inlineQuotes = [];
   let hasGoal = false;
   let scheduledAtMs = null;
   let offset = 0;
@@ -401,6 +511,19 @@ export function extractStateFromDoc(doc) {
             _order: inlineOrder++
           });
         }
+      } else if (child.type.name === "inlineQuote") {
+        const entry = normalizeInlineQuoteEntry({
+          id: child.attrs.id || undefined,
+          kind: child.attrs.kind === "code" ? "code" : "message",
+          role: child.attrs.role || undefined,
+          sourceMessageId: child.attrs.sourceMessageId || undefined,
+          sourceThreadId: child.attrs.sourceThreadId || undefined,
+          language: child.attrs.language || undefined,
+          text: child.attrs.text || "",
+          _offset: offset,
+          _order: inlineOrder++
+        });
+        if (entry) inlineQuotes.push(entry);
       } else if (child.type.name === "goalBadge") {
         hasGoal = true;
       } else if (child.type.name === "scheduledBadge") {
@@ -409,7 +532,7 @@ export function extractStateFromDoc(doc) {
       }
     });
   }
-  return { text: docToPlainText(doc), skills, fileMentions, hasGoal, scheduledAtMs };
+  return { text: docToPlainText(doc), skills, fileMentions, inlineQuotes, hasGoal, scheduledAtMs };
 }
 
 export function docTokenPlacements(doc, view = null) {
@@ -538,7 +661,14 @@ export function plainOffsetToPmPos(doc, targetOffset, afterTokens = true) {
   return Math.max(1, doc.content.size - 1);
 }
 
-export function buildDocFromParts(text = "", skills = [], goalMode = false, scheduledAt = null, fileMentions = []) {
+export function buildDocFromParts(
+  text = "",
+  skills = [],
+  goalMode = false,
+  scheduledAt = null,
+  fileMentions = [],
+  inlineQuotes = []
+) {
   const source = String(text ?? "").replace(/\r\n?/g, "\n");
   const seenSkillIds = new Set();
   const inlineAtoms = [];
@@ -572,6 +702,31 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
         unresolved: item?.unresolved === true
       },
       index: fileCount++,
+      order: Number.isFinite(item?._order) ? item._order : null,
+      offset: Math.min(source.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0))
+    });
+  }
+  let quoteCount = 0;
+  const seenQuoteIds = new Set();
+  for (const item of Array.isArray(inlineQuotes) ? inlineQuotes : []) {
+    const normalized = normalizeInlineQuoteEntry(item, source.length);
+    if (!normalized) continue;
+    if (quoteCount >= MAX_INLINE_QUOTES) break;
+    const id = seenQuoteIds.has(normalized.id) ? generateInlineQuoteId() : normalized.id;
+    seenQuoteIds.add(id);
+    inlineAtoms.push({
+      kind: "inlineQuote",
+      kindOrder: 2,
+      item: {
+        id,
+        kind: normalized.kind,
+        role: normalized.role || "",
+        sourceMessageId: normalized.sourceMessageId || "",
+        sourceThreadId: normalized.sourceThreadId || "",
+        language: normalized.language || "",
+        text: normalized.text
+      },
+      index: quoteCount++,
       order: Number.isFinite(item?._order) ? item._order : null,
       offset: Math.min(source.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0))
     });
@@ -621,6 +776,8 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
           isDir: entry.item.isDir,
           unresolved: entry.item.unresolved
         }));
+      } else if (entry.kind === "inlineQuote") {
+        inlineNodes.push(promptSchema.nodes.inlineQuote.create(entry.item));
       } else {
         const rawName = String(entry.item.name || "").trim();
         const rawPath = typeof entry.item.path === "string" ? entry.item.path.trim() : "";
@@ -656,7 +813,7 @@ export function serializePmRangeForClipboard(doc, from, to, { includePlainOnly =
   if (!doc || !(to > from)) return null;
   let hasRichAtom = false;
   doc.nodesBetween(from, to, (node, pos) => {
-    if ((node.type.name === "skillMention" || node.type.name === "fileMention")
+    if ((node.type.name === "skillMention" || node.type.name === "fileMention" || node.type.name === "inlineQuote")
         && pos >= from && pos + node.nodeSize <= to) {
       hasRichAtom = true;
     }
@@ -682,7 +839,7 @@ export function serializePmRangeForClipboard(doc, from, to, { includePlainOnly =
 
 function resolveDomPointToPmPos(view, container, offset, side = "collapsed") {
   const atomEl = (container?.nodeType === 1 ? container : container?.parentElement)
-    ?.closest?.(".inline-skill, .inline-file, .inline-goal, .inline-scheduled");
+    ?.closest?.(".inline-skill, .inline-file, .inline-quote, .inline-goal, .inline-scheduled");
   if (atomEl && view.dom.contains(atomEl)) {
     const parent = atomEl.parentNode;
     const childIdx = parent ? Array.prototype.indexOf.call(parent.childNodes, atomEl) : -1;
@@ -823,6 +980,7 @@ function createInvariantsPlugin(options = {}) {
       const seenSkills = new Set();
       let skillCount = 0;
       let fileCount = 0;
+      let quoteCount = 0;
       let leadBadgeSeen = false;
 
       doc.descendants((node, pos) => {
@@ -845,17 +1003,24 @@ function createInvariantsPlugin(options = {}) {
             return;
           }
           fileCount++;
+        } else if (node.type.name === "inlineQuote") {
+          if (!isInlineQuoteCandidate(node.attrs) || quoteCount >= MAX_INLINE_QUOTES) {
+            needsFix = true;
+            return;
+          }
+          quoteCount++;
         }
       });
       if (!needsFix) return null;
 
       const tr = newState.tr.setMeta("addToHistory", false);
-      // 1) 从后往前处理跨后端/禁用后端降级为纯文本、重复/超限 Skill、无效/超限文件提及与错位的 Goal/Scheduled，并保留首枚有效 Goal/Scheduled 节点。
+      // 1) 从后往前处理跨后端/禁用后端降级为纯文本、重复/超限 Skill、无效/超限文件提及、超限行内短引用与错位的 Goal/Scheduled，并保留首枚有效 Goal/Scheduled 节点。
       let preservedLead = null;
       const edits = [];
       const keptSkills = new Set();
       let keptCount = 0;
       let keptFiles = 0;
+      let keptQuotes = 0;
       doc.descendants((node, pos) => {
         if (node.type.name === "goalBadge" || node.type.name === "scheduledBadge") {
           if (!preservedLead) preservedLead = node;
@@ -886,6 +1051,20 @@ function createInvariantsPlugin(options = {}) {
             });
           } else {
             keptFiles++;
+          }
+        } else if (node.type.name === "inlineQuote") {
+          if (!isInlineQuoteCandidate(node.attrs)) {
+            edits.push({ from: pos, to: pos + node.nodeSize, text: "" });
+            return;
+          }
+          if (keptQuotes >= MAX_INLINE_QUOTES) {
+            edits.push({
+              from: pos,
+              to: pos + node.nodeSize,
+              text: formatInlineQuoteToken(node.attrs)
+            });
+          } else {
+            keptQuotes++;
           }
         }
       });
@@ -940,6 +1119,24 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "") {
       }
       return;
     }
+    if (node.type.name === "inlineQuote") {
+      const normalized = normalizeQuoteInput({ ...node.attrs, placement: "inline" });
+      if (!normalized || !isInlineQuoteCandidate(normalized)) {
+        changed = true;
+        return;
+      }
+      changed = true;
+      out.push(promptSchema.nodes.inlineQuote.create({
+        id: generateInlineQuoteId(),
+        kind: normalized.kind,
+        role: normalized.role || "",
+        sourceMessageId: normalized.sourceMessageId || "",
+        sourceThreadId: normalized.sourceThreadId || "",
+        language: normalized.language || "",
+        text: normalized.text
+      }));
+      return;
+    }
     if (node.childCount > 0) {
       const childRes = sanitizePastedFragment(node.content, skillsAllowed, backend);
       if (childRes.changed) {
@@ -986,7 +1183,8 @@ function createDecorationPlugin(getPlaceholder) {
           if (doc.childCount === 1) {
             const extracted = extractStateFromDoc(doc);
             const hasLeadBadge = extracted.hasGoal || extracted.scheduledAtMs != null;
-            const onlyLeadEmpty = hasLeadBadge && extracted.skills.length === 0 && extracted.fileMentions.length === 0
+            const onlyLeadEmpty = hasLeadBadge && extracted.skills.length === 0
+              && extracted.fileMentions.length === 0 && extracted.inlineQuotes.length === 0
               && (extracted.text === "" || (extracted.scheduledAtMs != null && extracted.text === " "));
             if (onlyLeadEmpty) {
               const widgetPos = Math.min(firstPara.nodeSize - 1, 2 + (extracted.scheduledAtMs != null && extracted.text === " " ? 1 : 0));
@@ -1140,6 +1338,14 @@ function createNodeViews() {
         ignoreMutation() { return true; }
       };
     },
+    inlineQuote(node) {
+      const dom = createInlineQuoteChipElement(node.attrs);
+      return {
+        dom,
+        stopEvent() { return false; },
+        ignoreMutation() { return true; }
+      };
+    },
     goalBadge() {
       const dom = createGoalChipElement();
       return {
@@ -1171,12 +1377,13 @@ export function syncPromptEmptyClasses(prompt, doc) {
   const hasLeadBadge = extracted.hasGoal || extracted.scheduledAtMs != null;
   const hasSkills = extracted.skills.length > 0;
   const hasFiles = extracted.fileMentions.length > 0;
+  const hasInlineQuotes = extracted.inlineQuotes.length > 0;
   const hasText = extracted.text.length > 0;
-  prompt.classList.toggle("is-empty", !hasText && !hasSkills && !hasFiles && !hasLeadBadge);
+  prompt.classList.toggle("is-empty", !hasText && !hasSkills && !hasFiles && !hasInlineQuotes && !hasLeadBadge);
   // 仅单段且无正文（定时模式允许首空格）时进入 goal-only；按 Enter 产生空行后立即取消。
   prompt.classList.toggle(
     "goal-only",
-    doc.childCount === 1 && hasLeadBadge && !hasSkills && !hasFiles
+    doc.childCount === 1 && hasLeadBadge && !hasSkills && !hasFiles && !hasInlineQuotes
       && (extracted.text === "" || (extracted.scheduledAtMs != null && extracted.text === " "))
   );
 }
@@ -1659,22 +1866,115 @@ export function insertPmFileMentionAtRange(prompt, range, fileMention) {
 }
 
 // 单事务在当前光标/选区处插入工作区文件/目录原子节点（供文件树/变更页快捷插入与拖拽复用）。
+// 用户要求（2026-12-09）：仅在编辑框本身已聚焦时同步 DOM 选区，避免失焦态下浏览器残留的旧 DOM 选区
+// 将光标拉回已插入芯片之前，导致连续插入顺序反转或光标错位。
 export function insertPmFileMentionAtCaret(prompt, fileMention) {
   const ctrl = getPromptPmView(prompt);
   if (!ctrl || ctrl.view.isDestroyed) return null;
   const view = ctrl.view;
-  syncDomSelectionToView(view, prompt);
+  if (view.hasFocus()) syncDomSelectionToView(view, prompt);
   const { from, to } = view.state.selection;
   return insertPmFileMentionAtRange(prompt, { pmFrom: from, pmTo: to }, fileMention);
 }
 
-// 单事务混合插入粘贴解析出的 Skill 芯片、工作区 @文件提及芯片与多行正文：
-// 按 (_offset, _order) 精确还原相邻混排顺序，同时执行 Skill 后端校验/去重/16 项上限与文件 32 项上限降级。
+// 单事务在指定区间插入行内短引用原子节点，支持 Ctrl+Z 一步完整撤销；光标落于芯片右侧方便用户连续打字形成「文字 [引用] 文字」。
+export function insertPmInlineQuoteAtRange(prompt, range, rawQuote) {
+  const ctrl = getPromptPmView(prompt);
+  if (!ctrl || ctrl.view.isDestroyed) return null;
+  const normalized = normalizeQuoteInput({ ...rawQuote, placement: "inline" });
+  if (!normalized || !isInlineQuoteCandidate(normalized)) return null;
+  const view = ctrl.view;
+  const { doc } = view.state;
+  const from = Number.isInteger(range?.pmFrom)
+    ? clampInlinePos(doc, range.pmFrom, 1)
+    : plainOffsetToPmPos(doc, range?.queryStart ?? 0, true);
+  const to = Number.isInteger(range?.pmTo)
+    ? clampInlinePos(doc, range.pmTo, -1)
+    : plainOffsetToPmPos(doc, range?.queryEnd ?? range?.queryStart ?? 0, true);
+  if (from > to || from < 1 || to > doc.content.size) return null;
+
+  let existingCount = 0;
+  const usedIds = new Set();
+  doc.descendants((node, pos) => {
+    if (node.type.name === "inlineQuote") {
+      const insideReplaced = pos >= from && pos + node.nodeSize <= to;
+      if (!insideReplaced) {
+        existingCount++;
+        if (node.attrs?.id) usedIds.add(node.attrs.id);
+      }
+    }
+  });
+  if (existingCount >= MAX_INLINE_QUOTES) {
+    return { limitReached: true, caretPos: to };
+  }
+
+  const finalId = usedIds.has(normalized.id) ? generateInlineQuoteId() : normalized.id;
+  const quoteNode = promptSchema.nodes.inlineQuote.create({
+    id: finalId,
+    kind: normalized.kind,
+    role: normalized.role || "",
+    sourceMessageId: normalized.sourceMessageId || "",
+    sourceThreadId: normalized.sourceThreadId || "",
+    language: normalized.language || "",
+    text: normalized.text
+  });
+  const tr = closeHistory(view.state.tr)
+    .replaceWith(from, to, [quoteNode])
+    .setMeta("inputType", "insertInlineQuote")
+    .scrollIntoView();
+  const caretPos = clampInlinePos(tr.doc, from + 1, -1);
+  tr.setSelection(TextSelection.create(tr.doc, caretPos));
+  view.dispatch(tr);
+  ctrl.closeHistoryGroup();
+  return { caretPos, quote: { ...normalized, id: finalId, placement: "inline" } };
+}
+
+// 单事务在当前光标/选区处插入行内短引用原子节点（供划词浮动条、选区右键与手机划词确认条调用）。
+// 同步核对 insertPmFileMentionAtCaret：失焦态保留 ProseMirror 权威选区，不被陈旧 DOM 选区覆盖。
+export function insertPmInlineQuoteAtCaret(prompt, rawQuote) {
+  const ctrl = getPromptPmView(prompt);
+  if (!ctrl || ctrl.view.isDestroyed) return null;
+  const view = ctrl.view;
+  if (view.hasFocus()) syncDomSelectionToView(view, prompt);
+  const { from, to } = view.state.selection;
+  return insertPmInlineQuoteAtRange(prompt, { pmFrom: from, pmTo: to }, rawQuote);
+}
+
+// 单事务按 id 删除编辑框内指定的行内短引用原子节点（供预览浮层「移除此引用」调用，支持 Ctrl+Z 一步撤回）。
+export function removePmInlineQuoteById(prompt, quoteId) {
+  const ctrl = getPromptPmView(prompt);
+  if (!ctrl || ctrl.view.isDestroyed || !quoteId) return false;
+  const view = ctrl.view;
+  const { doc } = view.state;
+  let targetPos = -1;
+  let targetSize = 0;
+  doc.descendants((node, pos) => {
+    if (targetPos >= 0) return false;
+    if (node.type.name === "inlineQuote" && node.attrs?.id === quoteId) {
+      targetPos = pos;
+      targetSize = node.nodeSize;
+      return false;
+    }
+  });
+  if (targetPos < 0) return false;
+  const tr = closeHistory(view.state.tr)
+    .delete(targetPos, targetPos + targetSize)
+    .setMeta("inputType", "deleteInlineQuote");
+  const caretPos = clampInlinePos(tr.doc, targetPos, 1);
+  tr.setSelection(TextSelection.create(tr.doc, caretPos));
+  view.dispatch(tr);
+  ctrl.closeHistoryGroup();
+  return true;
+}
+
+// 单事务混合插入粘贴解析出的 Skill 芯片、工作区 @文件提及芯片、行内短引用芯片与多行正文：
+// 按 (_offset, _order) 精确还原相邻混排顺序，同时执行 Skill 后端校验/去重/16 项上限、文件 32 项上限与行内引用 10 项上限降级。
 export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOverride = null, backend = "" } = {}) {
   const ctrl = getPromptPmView(prompt);
   const hasSkills = Boolean(parsedInline?.skills?.length);
   const hasFiles = Boolean(parsedInline?.fileMentions?.length);
-  if (!ctrl || ctrl.view.isDestroyed || (!hasSkills && !hasFiles)) return { handled: false };
+  const hasInlineQuotes = Boolean(parsedInline?.inlineQuotes?.length);
+  if (!ctrl || ctrl.view.isDestroyed || (!hasSkills && !hasFiles && !hasInlineQuotes)) return { handled: false };
   const view = ctrl.view;
   const range = resolvePmDocRange(prompt, rangeOverride);
   if (!range) return { handled: false };
@@ -1682,8 +1982,10 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
   const doc = view.state.doc;
 
   const remainingSkillIds = new Set();
+  const remainingQuoteIds = new Set();
   let remainingSkillCount = 0;
   let remainingFileCount = 0;
+  let remainingQuoteCount = 0;
   doc.descendants((node, pos) => {
     const insideReplaced = pos >= from && pos + node.nodeSize <= to;
     if (insideReplaced) return;
@@ -1692,6 +1994,9 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
       remainingSkillCount++;
     } else if (node.type.name === "fileMention") {
       remainingFileCount++;
+    } else if (node.type.name === "inlineQuote") {
+      remainingQuoteCount++;
+      if (node.attrs?.id) remainingQuoteIds.add(node.attrs.id);
     }
   });
 
@@ -1721,6 +2026,16 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
       offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0))
     });
   }
+  for (const [index, item] of (Array.isArray(parsedInline.inlineQuotes) ? parsedInline.inlineQuotes : []).entries()) {
+    atoms.push({
+      kind: "inlineQuote",
+      kindOrder: 2,
+      item,
+      index,
+      order: Number.isFinite(item?._order) ? item._order : null,
+      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0))
+    });
+  }
   atoms.sort((a, b) => {
     if (a.offset !== b.offset) return a.offset - b.offset;
     if (a.order != null && b.order != null) {
@@ -1736,8 +2051,10 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
   let duplicateCount = 0;
   let skillOverflowed = false;
   let fileOverflowed = false;
+  let quoteOverflowed = false;
   let insertedSkillCount = 0;
   let insertedFileCount = 0;
+  let insertedQuoteCount = 0;
   let hasDegradedText = false;
   const parts = [];
 
@@ -1745,6 +2062,35 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
     if (entry.offset > srcCursor) {
       parts.push({ type: "text", text: sourceText.slice(srcCursor, entry.offset) });
       srcCursor = entry.offset;
+    }
+    if (entry.kind === "inlineQuote") {
+      const normalized = normalizeQuoteInput({ ...entry.item, placement: "inline" });
+      if (!normalized || !isInlineQuoteCandidate(normalized)) continue;
+      if (remainingQuoteCount + insertedQuoteCount >= MAX_INLINE_QUOTES) {
+        quoteOverflowed = true;
+        const token = formatInlineQuoteToken(normalized);
+        if (token) {
+          hasDegradedText = true;
+          parts.push({ type: "text", text: token });
+        }
+        continue;
+      }
+      const nextId = remainingQuoteIds.has(normalized.id) ? generateInlineQuoteId() : normalized.id;
+      remainingQuoteIds.add(nextId);
+      insertedQuoteCount++;
+      parts.push({
+        type: "inlineQuote",
+        inlineQuote: {
+          id: nextId,
+          kind: normalized.kind,
+          role: normalized.role || "",
+          sourceMessageId: normalized.sourceMessageId || "",
+          sourceThreadId: normalized.sourceThreadId || "",
+          language: normalized.language || "",
+          text: normalized.text
+        }
+      });
+      continue;
     }
     if (entry.kind === "fileMention") {
       const parsedPath = parseFileMentionPath(entry.item?.path || "");
@@ -1810,16 +2156,18 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
   }
   if (srcCursor < sourceText.length) parts.push({ type: "text", text: sourceText.slice(srcCursor) });
 
-  if (!insertedSkillCount && !insertedFileCount && !hasDegradedText && !sourceText) {
+  if (!insertedSkillCount && !insertedFileCount && !insertedQuoteCount && !hasDegradedText && !sourceText) {
     return {
       handled: true,
       inserted: 0,
       insertedSkills: 0,
       insertedFiles: 0,
+      insertedQuotes: 0,
       duplicateCount,
       overflowed: skillOverflowed,
       skillOverflowed,
       fileOverflowed: false,
+      quoteOverflowed: false,
       skippedOnly: true
     };
   }
@@ -1839,6 +2187,8 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
       if (part.label) pushText(part.label);
     } else if (part.type === "fileMention") {
       paraRows[paraRows.length - 1].push(promptSchema.nodes.fileMention.create(part.fileMention));
+    } else if (part.type === "inlineQuote") {
+      paraRows[paraRows.length - 1].push(promptSchema.nodes.inlineQuote.create(part.inlineQuote));
     } else if (part.type === "skill") {
       const rawName = String(part.skill.name || "").trim();
       const rawPath = String(part.skill.path || "").trim();
@@ -1862,13 +2212,15 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
   ctrl.closeHistoryGroup();
   return {
     handled: true,
-    inserted: insertedSkillCount + insertedFileCount,
+    inserted: insertedSkillCount + insertedFileCount + insertedQuoteCount,
     insertedSkills: insertedSkillCount,
     insertedFiles: insertedFileCount,
+    insertedQuotes: insertedQuoteCount,
     duplicateCount,
-    overflowed: skillOverflowed || fileOverflowed,
+    overflowed: skillOverflowed || fileOverflowed || quoteOverflowed,
     skillOverflowed,
     fileOverflowed,
+    quoteOverflowed,
     skippedOnly: false
   };
 }
