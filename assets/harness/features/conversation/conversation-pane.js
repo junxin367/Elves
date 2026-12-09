@@ -1365,13 +1365,13 @@ export function createSessionPanel({
     };
   }
 
-  function bumpBinding({ resetToken = true } = {}) {
+  function bumpBinding({ resetToken = true, expectDraftRestore = resetToken !== false } = {}) {
     if (disposed || capabilities.fixedThread) return null;
     dataController.abortReads("会话绑定代次变更");
     state.bindingEpoch += 1;
     if (resetToken) state.bindingToken = randomId();
     root.dataset.bindingEpoch = String(state.bindingEpoch);
-    composerController?.onRebind?.({ expectDraftRestore: resetToken !== false });
+    composerController?.onRebind?.({ expectDraftRestore });
     return { bindingEpoch: state.bindingEpoch, bindingToken: state.bindingToken };
   }
 
@@ -2423,7 +2423,7 @@ export function createSessionPanel({
   if (capabilities.writable && capabilities.composer && typeof mountComposer === "function") {
     composerController = mountComposer(pane, capabilities, {
       deferInitialUpdate: true,
-      onOpenFile: (path, line) => callbacks.onOpenFile?.(path, line)
+      onOpenFile: (path, line, targetOptions) => callbacks.onOpenFile?.(path, line, targetOptions)
     });
     if (composerController?.refs && typeof composerController.refs === "object") {
       Object.assign(refs, composerController.refs);

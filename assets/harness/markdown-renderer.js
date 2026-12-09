@@ -1,5 +1,9 @@
 import { videoPreviewMarkup } from "./attachments.js";
-import { localFileReference } from "./file-reference.js";
+import {
+  localFileReference,
+  normalizeAbsoluteMentionPath,
+  normalizeWorkspaceMentionRelativePath
+} from "./file-reference.js";
 import { isLocalSkillReferenceHref } from "./skill-path.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 
@@ -246,26 +250,16 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       && (/\s/u.test(prevChar) || ALLOWED_FILE_MENTION_AT_DELIMITERS.has(prevChar));
   };
 
-  const normalizeWorkspaceRelativePathForMention = raw => {
-    const value = String(raw ?? "");
-    if (!value || value.length > 1024) return "";
-    if (/[\u0000-\u001f\u007f\u200b]/u.test(value) || /^\s|\s$/u.test(value)) return "";
-    if (value.startsWith("/") || value.startsWith("\\") || value.includes(":")) return "";
-    const parts = [];
-    for (const segment of value.replaceAll("\\", "/").split("/")) {
-      if (!segment || segment === ".") continue;
-      if (segment === ".." || segment.toLowerCase() === ".git" || /[ .]$/.test(segment)) return "";
-      parts.push(segment);
-    }
-    return parts.join("/");
-  };
-
+  // 复用 file-reference.js 单源路径规范化函数，保证气泡渲染、DOMPurify 与点击/右键/去重口径 100% 一致。
   const parseFileMentionCandidate = raw => {
     const value = String(raw ?? "");
     const isDirHint = /[\\/]+$/.test(value);
     const stripped = value.replace(/[\\/]+$/, "");
-    const path = stripped ? normalizeWorkspaceRelativePathForMention(stripped) : "";
-    return { path, isDirHint: Boolean(path && isDirHint) };
+    const relPath = stripped ? normalizeWorkspaceMentionRelativePath(stripped) : "";
+    if (relPath) return { path: relPath, isDirHint: Boolean(isDirHint), isAbsolute: false };
+    const absPath = stripped ? normalizeAbsoluteMentionPath(stripped) : "";
+    if (absPath) return { path: absPath, isDirHint: Boolean(isDirHint), isAbsolute: true };
+    return { path: "", isDirHint: false, isAbsolute: false };
   };
 
   const countCharInString = (text, target) => {
@@ -289,23 +283,27 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       }
       if (FILE_MENTION_TRAILING_PUNCT_RE.test(result)) {
         result = result.slice(0, -1);
-        if (!sawTrailingSlash) consumedLen = result.length;
+        sawTrailingSlash = false;
+        consumedLen = result.length;
         continue;
       }
       const last = result[result.length - 1];
       if (last === ")" && countCharInString(result, ")") > countCharInString(result, "(")) {
         result = result.slice(0, -1);
-        if (!sawTrailingSlash) consumedLen = result.length;
+        sawTrailingSlash = false;
+        consumedLen = result.length;
         continue;
       }
       if (last === "]" && countCharInString(result, "]") > countCharInString(result, "[")) {
         result = result.slice(0, -1);
-        if (!sawTrailingSlash) consumedLen = result.length;
+        sawTrailingSlash = false;
+        consumedLen = result.length;
         continue;
       }
       if (last === "}" && countCharInString(result, "}") > countCharInString(result, "{")) {
         result = result.slice(0, -1);
-        if (!sawTrailingSlash) consumedLen = result.length;
+        sawTrailingSlash = false;
+        consumedLen = result.length;
         continue;
       }
       break;
@@ -356,7 +354,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
           type: "inlineFileMention",
           raw: src.slice(0, j),
           path: parsed.path,
-          isDirHint: parsed.isDirHint
+          isDirHint: parsed.isDirHint,
+          isAbsolute: parsed.isAbsolute
         };
       }
       let j = 1;
@@ -370,7 +369,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         type: "inlineFileMention",
         raw: src.slice(0, 1 + consumedLen),
         path: parsed.path,
-        isDirHint: Boolean(isDirHint || parsed.isDirHint)
+        isDirHint: Boolean(isDirHint || parsed.isDirHint),
+        isAbsolute: parsed.isAbsolute
       };
     },
     renderer(token) {
@@ -536,8 +536,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     // 用户拍板方案 A1（2026-12-08）：已发送用户气泡内的行内 `@path` / `@"path with spaces"`
     // 渲染为青绿无底框芯片（.inline-file.message-file-mention），与编辑区 100% 同款；
     // 确认存在输出可点击 <a>，不存在输出温和灰字删除线降级态，待探活初始即带同款青绿态避免定态布局跳动。
-    const inlineFileMentionHtml = (normPath, isDir) => {
-      const verdict = verifyImplicitFileRefs && typeof resolveImplicitFileRef === "function"
+    const inlineFileMentionHtml = (normPath, isDir, isAbsolute = false) => {
+      const verdict = !isAbsolute && verifyImplicitFileRefs && typeof resolveImplicitFileRef === "function"
         ? resolveImplicitFileRef(normPath, { includeDirectories: true })
         : null;
       const verdictObj = verdict && typeof verdict === "object" ? verdict : null;
@@ -551,7 +551,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       const escapedBaseName = escapeHtml(baseName);
       const dirAttr = effectiveIsDir ? "true" : "false";
       const makeLink = () => `<a class="inline-file message-file-mention" href="#project-file" data-elves-file-mention="1" data-file-mention-path="${escapedPath}" data-file-mention-dir="${dirAttr}" data-local-file-path="${escapedPath}" title="${escapedDisplayPath}"><span class="inline-file-name">${escapedBaseName}</span></a>`;
-      if (!verifyImplicitFileRefs) return makeLink();
+      // 跨项目绝对路径由服务端基于受信任来源项目根解析生成，直接渲染青绿文件芯片，不走当前工作区相对路径探活以免误标不存在。
+      if (isAbsolute || !verifyImplicitFileRefs) return makeLink();
       if (verdict === true || verdictObj?.exists === true) return makeLink();
       if (verdict === false || verdictObj?.exists === false) {
         return `<span class="inline-file message-file-mention" data-elves-file-mention="1" data-file-mention-path="${escapedPath}" data-file-mention-dir="${dirAttr}" data-file-mention-unresolved="true" title="文件当前不存在于工作区：${escapedDisplayPath}"><span class="inline-file-name">${escapedBaseName}</span></span>`;
@@ -645,7 +646,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
             const parsed = parseFileMentionCandidate(buf);
             if (parsed.path) {
               result += renderPathsWithInlineQuotes(text.slice(start, i), start > 0 ? text[start - 1] : "")
-                + inlineFileMentionHtml(parsed.path, parsed.isDirHint);
+                + inlineFileMentionHtml(parsed.path, parsed.isDirHint, parsed.isAbsolute);
               start = j;
             }
             i = j;
@@ -665,7 +666,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
           if (parsed.path) {
             const tokenEnd = i + 1 + consumedLen;
             result += renderPathsWithInlineQuotes(text.slice(start, i), start > 0 ? text[start - 1] : "")
-              + inlineFileMentionHtml(parsed.path, Boolean(isDirHint || parsed.isDirHint));
+              + inlineFileMentionHtml(parsed.path, Boolean(isDirHint || parsed.isDirHint), parsed.isAbsolute);
             start = tokenEnd;
             i = tokenEnd;
             continue;
@@ -677,7 +678,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     };
     renderer.inlineFileMention = token => {
       if (linkDepth > 0 || !userMessage || fileDocument) return escapeHtml(token.raw);
-      return inlineFileMentionHtml(token.path, token.isDirHint);
+      return inlineFileMentionHtml(token.path, token.isDirHint, token.isAbsolute === true);
     };
     const renderText = renderer.text;
     renderer.text = function (token) {
@@ -825,7 +826,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       data.keepAttr = false;
     }
     if (data.attrName === "data-local-file-path" || data.attrName === "data-pending-file-path") {
-      const validMentionPath = isFileMentionNode && Boolean(normalizeWorkspaceRelativePathForMention(data.attrValue));
+      const validMentionPath = isFileMentionNode
+        && Boolean(normalizeWorkspaceMentionRelativePath(data.attrValue) || normalizeAbsoluteMentionPath(data.attrValue));
       if (!validMentionPath && !localFileReference(data.attrValue, true, true, { decode: false })) {
         data.keepAttr = false;
       }
@@ -839,7 +841,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       data.keepAttr = false;
     }
     if (data.attrName === "data-file-mention-path"
-        && (!isFileMentionNode || !normalizeWorkspaceRelativePathForMention(data.attrValue))) {
+        && (!isFileMentionNode || (!normalizeWorkspaceMentionRelativePath(data.attrValue) && !normalizeAbsoluteMentionPath(data.attrValue)))) {
       data.keepAttr = false;
     }
     if ((data.attrName === "data-file-mention-dir"

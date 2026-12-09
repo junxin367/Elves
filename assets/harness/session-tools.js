@@ -196,9 +196,29 @@ export function mountSessionTools(options) {
   function authorizationIdentity(context = getContext() || {}) {
     return JSON.stringify([context.deviceId || "", context.cacheScope || ""]);
   }
+  let mobileOverride = null;
+  // 移动端在文件页与变更页之间直接切换跨项目目标时，旧页关闭会先触发一次瞬时 onOverlayChange(false)；
+  // 通过切换保护计数避免该中间态误清刚写入的 mobileOverride。
+  let mobileSwitchDepth = 0;
+  function applyMobileOverride(override) {
+    mobileOverride = override && (override.threadId || override.projectId) ? override : null;
+    mobilePages().updateContext();
+  }
   function mobilePages() {
     mobile ||= mountSessionToolPages({
       ...options,
+      // 移动端打开跨项目 @file/目录芯片或跨会话引用时临时覆写查询上下文，退出浮层后自动恢复主会话上下文。
+      getContext: () => {
+        const base = options.getContext?.() || {};
+        if (!mobileOverride) return base;
+        if (mobileOverride.threadId) {
+          return { ...base, threadId: mobileOverride.threadId, projectId: "", creating: false };
+        }
+        if (mobileOverride.projectId) {
+          return { ...base, threadId: "", projectId: mobileOverride.projectId, creating: true };
+        }
+        return base;
+      },
       isAvailable: () => !desktop(),
       beforeOverlayOpen: () => {
         disposeActiveMobileSubagents();
@@ -207,6 +227,10 @@ export function mountSessionTools(options) {
       },
       onOverlayChange: active => {
         mobileToolsOverlayActive = active === true;
+        if (!active && !mobileSwitchDepth && mobileOverride) {
+          mobileOverride = null;
+          mobile?.updateContext?.();
+        }
         options.onMobileOverlayChange?.(hasActiveMobileOverlay());
       }
     });
@@ -323,8 +347,11 @@ export function mountSessionTools(options) {
     if (item.kind === "task") return JSON.stringify(["task",item.taskId]);
     if (item.kind === "side" || item.kind === "subagent") return JSON.stringify([item.kind, item.threadId]);
     if (item.kind === "side-creation") return JSON.stringify(["side-creation", item.requestId]);
-    if (item.kind === "file") return JSON.stringify(["file", item.sourceThreadId || "", item.path.replaceAll("\\", "/")]);
-    if (item.kind === "change") return JSON.stringify(["change", detailKey(item.file)]);
+    if (item.kind === "file") return JSON.stringify(["file", item.sourceThreadId || "", item.sourceProjectId || "", item.path.replaceAll("\\", "/")]);
+    if (item.kind === "change") return JSON.stringify(["change", item.sourceProjectId || "", detailKey(item.file)]);
+    if ((item.kind === "files" || item.kind === "changes") && item.sourceProjectId) {
+      return JSON.stringify([item.kind, item.sourceProjectId]);
+    }
     return item.kind;
   }
   function selectTab(record, focus = false, context = currentContext) {
@@ -429,6 +456,11 @@ export function mountSessionTools(options) {
     if (next !== contextKey || !currentContext) {
       closePanelPopup();
       mobileTasks?.dispose();mobileTasks=null;
+      // 主会话或新建项目切换时收起移动端跨项目/跨会话覆写页并清空 mobileOverride，防止旧浮层滞留遮挡新上下文。
+      if (mobileOverride || (!desktop() && mobileToolsOverlayActive)) {
+        mobileOverride = null;
+        mobile?.hide?.();
+      }
       // 手机端保留列表整页的两种合法过渡：
       // 1) 挂起进入所属只读子智能体详情整页（H1 -> H2）；
       // 2) 非桌面端经捕获期 popstate 恢复回所属父会话列表整页（H2 -> H1，注意 Claude/AGY 切回瞬间 thread 可能暂为 null，不在此处按 subagentsEnabled 误杀）。
@@ -662,13 +694,14 @@ export function mountSessionTools(options) {
       openTabContextMenu(position);
     });
     const embedded = { id, onClose: () => { if (ownsTab()) closeTab(key); },
-      onOpenFile: (path, line) => { if (ownsTab()) openTab({ kind: "file", path, line, sourceThreadId: item.sourceThreadId }); },
-      onOpenChange: (file, list) => { if (ownsTab()) openTab({ kind: "change", file, list }); } };
+      onOpenFile: (path, line) => { if (ownsTab()) openTab({ kind: "file", path, line, sourceThreadId: item.sourceThreadId, sourceProjectId: item.sourceProjectId }); },
+      onOpenChange: (file, list) => { if (ownsTab()) openTab({ kind: "change", file, list, sourceProjectId: item.sourceProjectId }); } };
     // 后台标签的迟到读取只更新所属会话，不能从当前主会话借用 threadId/projectId；授权变化立即失效。
     const rendererOptions = { ...options, workspace: view, beforeOpen: undefined, embedded,
-      // 侧边正文文件固定使用来源侧边的读取身份；切换主会话或同名路径不能改借另一实例。
+      // 侧边正文文件与跨项目引用文件固定使用原来源身份；切换主会话、新建项目或同名路径不能改借另一实例/项目。
       getContext: () => authorizationIdentity(context.value) !== authorizationIdentity() ? {}
         : item.sourceThreadId ? { ...context.value, threadId: item.sourceThreadId, creating: false, projectId: null }
+        : item.sourceProjectId ? { ...context.value, threadId: null, creating: true, projectId: item.sourceProjectId }
         : context.value };
     // 每个标签保留自己的阅读 DOM、滚动和请求；详情不重复写变更列表的持久缓存。
     // 用户要求统一同文档多实例架构：PC 右侧子智能体与可写侧边会话统一挂载同文档 ConversationPane（零 iframe 冷启动、共享 WS 与 live-store）。
@@ -694,10 +727,16 @@ export function mountSessionTools(options) {
                 ...(scheduledRevision >= 0 ? { scheduledMessageSummary: scheduledSummary, scheduledMessageRevision: scheduledRevision } : {})
               });
             },
-            onOpenFile: (path, line) => {
-              // 用户要求侧边正文文件打开在外层同级标签，保留原侧边面板、输入草稿和阅读位置。
-              if (ownsTab() && desktop() && context.active === key)
-                openTab({ kind: "file", path, line, sourceThreadId: item.threadId });
+            onOpenFile: (path, line, targetOptions = null) => {
+              // 用户要求侧边正文文件打开在外层同级标签，保留原侧边面板、输入草稿和阅读位置；
+              // 侧边输入区点击跨项目 `@file` 芯片时优先按来源 projectId 打开，否则沿用侧边线程上下文。
+              if (ownsTab() && desktop() && context.active === key) {
+                const crossProjectId = typeof targetOptions?.projectId === "string" && targetOptions.projectId.trim()
+                  ? targetOptions.projectId.trim() : "";
+                openTab(crossProjectId
+                  ? { kind: "file", path, line, sourceProjectId: crossProjectId }
+                  : { kind: "file", path, line, sourceThreadId: item.threadId });
+              }
             },
             onThreadRead: threadId => {
               // 隐藏标签或可见侧边面板确认已读后，只要标签还保留就同步外层菜单和侧栏。
@@ -776,15 +815,25 @@ export function mountSessionTools(options) {
       mobileSubagentsOverlayActive = false;
     }
   }
-  function open(name) {
+  function open(name, { projectId = null } = {}) {
     if (!["files", "changes"].includes(name)) return;
     updateContext();
-    if (desktop()) openTab({ kind: name });
-    else {
+    const crossProjectId = typeof projectId === "string" && projectId
+      && (currentContext?.value?.threadId || projectId !== (currentContext?.value?.projectId || ""))
+      ? projectId : "";
+    if (desktop()) {
+      openTab({ kind: name, ...(crossProjectId ? { sourceProjectId: crossProjectId } : {}) });
+    } else {
       disposeActiveMobileSubagents();
       mobileTasks?.dispose();
       mobileTasks = null;
-      mobilePages().open(name);
+      mobileSwitchDepth++;
+      try {
+        applyMobileOverride(crossProjectId ? { projectId: crossProjectId } : null);
+        mobilePages().open(name);
+      } finally {
+        mobileSwitchDepth--;
+      }
     }
   }
   function taskPageFor(item){
@@ -849,29 +898,39 @@ export function mountSessionTools(options) {
       },
     });
   }
-  function openFile(path, line, { threadId = null } = {}) {
+  function openFile(path, line, { threadId = null, projectId = null } = {}) {
     if (disposed || typeof path !== "string" || !path) return;
     updateContext();
+    // 仅跨会话（侧边/子智能体）或跨项目引用定位时写入 sourceThreadId / sourceProjectId；同上下文保持原 tabKey 不重复建标签。
+    const crossThreadId = typeof threadId === "string" && threadId && threadId !== currentContext?.value?.threadId
+      ? threadId : "";
+    const crossProjectId = !crossThreadId && typeof projectId === "string" && projectId
+      && (currentContext?.value?.threadId || projectId !== (currentContext?.value?.projectId || ""))
+      ? projectId : "";
     if (desktop()) {
-      // 仅跨会话（侧边/子智能体）定位时写入 sourceThreadId；主会话自身引用与正常打开保持一致 tabKey，避免重复新建同名文件标签。
-      const crossThreadId = typeof threadId === "string" && threadId && threadId !== currentContext?.value?.threadId
-        ? threadId : "";
       openTab({
         kind: "file",
         path,
         line,
-        ...(crossThreadId ? { sourceThreadId: crossThreadId } : {})
+        ...(crossThreadId ? { sourceThreadId: crossThreadId } : {}),
+        ...(crossProjectId ? { sourceProjectId: crossProjectId } : {})
       });
     } else {
       disposeActiveMobileSubagents();
       mobileTasks?.dispose();
       mobileTasks = null;
-      mobilePages().openFile(path, line);
+      mobileSwitchDepth++;
+      try {
+        applyMobileOverride(crossThreadId ? { threadId: crossThreadId } : crossProjectId ? { projectId: crossProjectId } : null);
+        mobilePages().openFile(path, line);
+      } finally {
+        mobileSwitchDepth--;
+      }
     }
   }
   // OPT-011：供引用「定位原内容」直接打开对应变更 Diff 标签或手机详情页；
   // 多仓场景自动剥离 repository/ 前缀，并真实校验差异是否存在，不存在时自动关闭空标签并返回 false 供降级打开文件。
-  async function openChange(path, { section = "", repository = "", line = null } = {}) {
+  async function openChange(path, { section = "", repository = "", line = null, projectId = null } = {}) {
     if (disposed || typeof path !== "string" || !path) return false;
     updateContext();
     const repo = typeof repository === "string" ? repository.replace(/\/+$/u, "") : "";
@@ -885,11 +944,15 @@ export function mountSessionTools(options) {
       repository: repo,
       ...(Number.isSafeInteger(line) && line > 0 ? { line } : {})
     };
+    const crossProjectId = typeof projectId === "string" && projectId
+      && (currentContext?.value?.threadId || projectId !== (currentContext?.value?.projectId || ""))
+      ? projectId : "";
     if (desktop()) {
       const ctx = currentContext;
-      const key = tabKey({ kind: "change", file: target });
+      const itemSpec = { kind: "change", file: target, ...(crossProjectId ? { sourceProjectId: crossProjectId } : {}) };
+      const key = tabKey(itemSpec);
       const hadExisting = Boolean(ctx?.tabs?.has(key));
-      const record = openTab({ kind: "change", file: target, deferOpen: true });
+      const record = openTab({ ...itemSpec, deferOpen: true });
       if (!record?.renderer?.openChange) return false;
       const loaded = await record.renderer.openChange(target);
       if (!loaded) {
@@ -903,9 +966,20 @@ export function mountSessionTools(options) {
     disposeActiveMobileSubagents();
     mobileTasks?.dispose();
     mobileTasks = null;
-    const loaded = await mobilePages().openChange(target);
+    let loaded = false;
+    mobileSwitchDepth++;
+    try {
+      applyMobileOverride(crossProjectId ? { projectId: crossProjectId } : null);
+      loaded = await mobilePages().openChange(target);
+    } finally {
+      mobileSwitchDepth--;
+    }
     if (!loaded) {
       mobile?.hide?.();
+      if (mobileOverride) {
+        mobileOverride = null;
+        mobile?.updateContext?.();
+      }
       return false;
     }
     return true;

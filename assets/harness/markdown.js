@@ -1,4 +1,8 @@
-import { localFileReference } from "./file-reference.js";
+import {
+  localFileReference,
+  normalizeAbsoluteMentionPath,
+  normalizeWorkspaceMentionRelativePath
+} from "./file-reference.js";
 import { icon } from "./ui/icons.js";
 import { activePopup, closePopup, openPopup } from "./ui/popup.js";
 
@@ -1002,26 +1006,15 @@ export function bindLocalFileReferences(root, options = {}) {
 
 // 行内 `@path` 提及工作区相对路径校验（与 markdown-renderer.js / file-mentions.js 保持同一安全口径）：
 // 允许根目录单文件名（如 README.md、package.json）及工作区相对目录，严格拦截绝对路径、盘符、冒号、.. 与 .git。
-function normalizeFileMentionRelativePath(raw) {
-  const value = String(raw ?? "");
-  if (!value || value.length > 1024) return "";
-  if (/[\u0000-\u001f\u007f\u200b]/u.test(value) || /^\s|\s$/u.test(value)) return "";
-  if (value.startsWith("/") || value.startsWith("\\") || value.includes(":")) return "";
-  const parts = [];
-  for (const segment of value.replaceAll("\\", "/").split("/")) {
-    if (!segment || segment === ".") continue;
-    if (segment === ".." || segment.toLowerCase() === ".git" || /[ .]$/.test(segment)) return "";
-    parts.push(segment);
-  }
-  return parts.join("/");
-}
-
 function resolveLocalFileLinkReference(link, rawPath, allowFilename) {
-  // 已发送气泡行内 `@path` 芯片（.message-file-mention）支持工作区根单文件名，普通正文文件链接维持原 allowFilename 边界。
+  // 已发送气泡行内 `@path` 芯片（.message-file-mention）复用 file-reference.js 单源校验，
+  // 支持工作区根单文件名与跨项目绝对路径（含受限 WSL UNC）；普通正文文件链接维持原 allowFilename 边界。
   if (link?.classList?.contains?.("message-file-mention")) {
-    const norm = normalizeFileMentionRelativePath(rawPath);
-    if (!norm) return null;
-    return { path: norm, name: norm.split("/").at(-1) || norm, line: null };
+    const norm = normalizeWorkspaceMentionRelativePath(rawPath);
+    if (norm) return { path: norm, name: norm.split("/").at(-1) || norm, line: null };
+    const abs = normalizeAbsoluteMentionPath(rawPath);
+    if (abs) return { path: abs, name: abs.split("/").at(-1) || abs, line: null };
+    return localFileReference(rawPath, true, false, { decode: false });
   }
   return localFileReference(rawPath, true, allowFilename, { decode: false });
 }
@@ -1220,7 +1213,7 @@ export function settlePendingFileReference(element, verdictOrExists, options = {
   // 用户拍板方案 A1（2026-12-08）：已发送气泡内行内 `@path` 待定节点按存在性原位定态；
   // 存在则原位升级为可点击 <a> 并按真实 kind 校正目录/文件属性，不存在则切入温和灰字删除线降级态。
   if (element.dataset?.pendingFileMention === "true") {
-    const normPath = normalizeFileMentionRelativePath(element.dataset?.fileMentionPath || rawPath);
+    const normPath = normalizeWorkspaceMentionRelativePath(element.dataset?.fileMentionPath || rawPath);
     const isDir = resolvedKind
       ? resolvedKind === "directory"
       : element.dataset?.fileMentionDir === "true";

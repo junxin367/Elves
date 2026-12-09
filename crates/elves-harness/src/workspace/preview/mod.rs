@@ -649,7 +649,7 @@ async fn resolve_with_scope(
         obj.remove("pathBase");
     }
     let (cwd, ctx) = crate::workspace_file_context(state, &identity, auth).await?;
-    resolve_file_target_with_scope(cwd, &ctx, path, false, path_base, auth).await
+    super::resolve_file_target_with_registered_projects(state, cwd, &ctx, path, false, path_base, auth).await
 }
 
 pub(in crate::workspace) async fn resolve(

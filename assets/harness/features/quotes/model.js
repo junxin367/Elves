@@ -210,6 +210,9 @@ export function normalizeQuoteInput(raw, { generateId = () => `q-${Date.now().to
     ? raw.sourceMessageId.trim() : undefined;
   const sourceThreadId = typeof raw.sourceThreadId === "string" && raw.sourceThreadId.trim() && raw.sourceThreadId.length <= 160
     ? raw.sourceThreadId.trim() : undefined;
+  const sourceProjectId = typeof raw.sourceProjectId === "string" && raw.sourceProjectId.trim()
+    && raw.sourceProjectId.trim().length <= 160 && !/[\u0000-\u001f\u007f]/.test(raw.sourceProjectId)
+    ? raw.sourceProjectId.trim() : undefined;
   const placement = raw.placement === "inline" ? "inline" : undefined;
   const promptRange = placement === "inline"
     && Array.isArray(raw.promptRange)
@@ -227,6 +230,7 @@ export function normalizeQuoteInput(raw, { generateId = () => `q-${Date.now().to
     ...(role ? { role } : {}),
     ...(sourceMessageId ? { sourceMessageId } : {}),
     ...(sourceThreadId ? { sourceThreadId } : {}),
+    ...(sourceProjectId && ["file", "diff", "doc", "workspaceFile"].includes(kind) ? { sourceProjectId } : {}),
     ...(path ? { path } : {}),
     ...(lineStart ? { lineStart } : {}),
     ...(lineEnd && lineStart ? { lineEnd } : {}),
@@ -446,6 +450,7 @@ export function sameQuoteSignature(a, b) {
   if (!a || !b) return false;
   if (a.kind !== b.kind) return false;
   if ((a.path || "") !== (b.path || "")) return false;
+  if ((a.sourceProjectId || "") !== (b.sourceProjectId || "")) return false;
   if ((a.section || "") !== (b.section || "")) return false;
   if ((a.lineStart || 0) !== (b.lineStart || 0) || (a.lineEnd || 0) !== (b.lineEnd || 0)) return false;
   if ((a.sourceMessageId || "") !== (b.sourceMessageId || "")) return false;

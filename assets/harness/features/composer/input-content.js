@@ -40,6 +40,19 @@ export function composerInputContent(draft, { goalMode = false, queueEdit = fals
       .slice(0, MAX_INLINE_QUOTES)
     : [];
   const serializedPrompt = serializeComposerPromptParts(draft.text, draft.skills, goalMode, fileMentions, inlineQuotesDraft);
+  // 与 inlineQuotes.promptRange 并轨：为每个已序列化 fileMention 附带精确 Unicode 码点区间 promptRange，
+  // 使后端跨项目改写可直接按精确区间 O(1) 校验替换，彻底消除游标重放与字符串猜测。
+  const rangeBySourceIndex = new Map();
+  for (const entry of serializedPrompt.fileMentionsWithRanges || []) {
+    if (Number.isInteger(entry?.sourceIndex) && Array.isArray(entry?.promptRange)
+        && entry.promptRange.length === 2 && entry.promptRange[1] > entry.promptRange[0]) {
+      rangeBySourceIndex.set(entry.sourceIndex, entry.promptRange);
+    }
+  }
+  const fileMentionsForDraft = fileMentions.map((entry, idx) => {
+    const range = rangeBySourceIndex.get(idx);
+    return range ? { ...entry, promptRange: range } : entry;
+  });
   const images = controller?.imagesPayload?.() || [];
   const files = controller?.localInputsPayload?.() || [];
   // 用户拍板 OPT-011（第 8 项）+ 行内短引用（2026-12-09）：目标模式禁止带引用；
@@ -60,19 +73,67 @@ export function composerInputContent(draft, { goalMode = false, queueEdit = fals
     images, files, quotes,
     composerDraft: {
       text: draft.text,
-      // 与后端 queue_input.rs 的 MAX_DRAFT_ORDER (100_000) 校验对齐，仅透传合法非负整数 _order。
-      skills: (draft.skills || []).map(({ name, path, _offset, _order }) => ({
-        name,
-        path,
-        _offset: Number.isFinite(_offset) ? Math.max(0, Math.min(textLen, _offset)) : 0,
-        ...(Number.isSafeInteger(_order) && _order >= 0 && _order <= 100_000 ? { _order } : {})
-      })),
-      ...(fileMentions.length ? { fileMentions } : {}),
+      // 与后端 queue_input.rs 的 path 非空及 MAX_DRAFT_ORDER (100_000) 校验对齐：
+      // 仅透传含有效路径的 Skill（对齐 Codex App 提交时剥离 path === "" 的灰态失效项），并校验合法非负整数 _order。
+      skills: (draft.skills || [])
+        .filter(skill => typeof skill?.path === "string" && skill.path.trim().length > 0)
+        .map(({ name, path, _offset, _order }) => ({
+          name,
+          path,
+          _offset: Number.isFinite(_offset) ? Math.max(0, Math.min(textLen, _offset)) : 0,
+          ...(Number.isSafeInteger(_order) && _order >= 0 && _order <= 100_000 ? { _order } : {})
+        })),
+      ...(fileMentionsForDraft.length ? { fileMentions: fileMentionsForDraft } : {}),
       ...(inlineQuotesDraft.length ? { inlineQuotes: inlineQuotesDraft } : {}),
       ...(topQuotes.length ? { quotes: topQuotes } : {})
     },
     ...(queueEdit ? { retainedImageSources, retainedFileSources } : {})
   };
+}
+
+function matchesCrossProjectRewrittenPrompt(draftPrompt, serverPrompt, mentionRanges) {
+  const crossRanges = (Array.isArray(mentionRanges) ? mentionRanges : []).filter(entry => entry?.item?.projectId);
+  if (!crossRanges.length) return false;
+  if (typeof draftPrompt !== "string" || typeof serverPrompt !== "string") return false;
+  // 基于 composerPrompt 输出的精确原子位置分段比对：
+  // 固定文本段（含手打 @path 与同项目 @path）逐字一致，跨项目原子槽位允许原相对 @token 或服务端改写后的绝对路径 @token。
+  let dPos = 0;
+  let sPos = 0;
+  for (const { item, start, end } of crossRanges) {
+    if (start < dPos || end > draftPrompt.length) return false;
+    const prefix = draftPrompt.slice(dPos, start);
+    if (serverPrompt.slice(sPos, sPos + prefix.length) !== prefix) return false;
+    sPos += prefix.length;
+    if (serverPrompt[sPos] !== "@") return false;
+    let tokEnd = sPos + 1;
+    let resolvedRaw = "";
+    if (serverPrompt[tokEnd] === '"') {
+      tokEnd++;
+      let closed = false;
+      while (tokEnd < serverPrompt.length && serverPrompt[tokEnd] !== "\n" && serverPrompt[tokEnd] !== "\r") {
+        if (serverPrompt[tokEnd] === "\\" && tokEnd + 1 < serverPrompt.length
+            && (serverPrompt[tokEnd + 1] === '"' || serverPrompt[tokEnd + 1] === "\\")) {
+          resolvedRaw += serverPrompt[tokEnd + 1];
+          tokEnd += 2;
+          continue;
+        }
+        if (serverPrompt[tokEnd] === '"') { closed = true; tokEnd++; break; }
+        resolvedRaw += serverPrompt[tokEnd++];
+      }
+      if (!closed) return false;
+    } else {
+      while (tokEnd < serverPrompt.length && !/[\s`<>'",;!?\uFF08\uFF09\u3010\u3011，。、；：！？《》「」『』“”‘’]/.test(serverPrompt[tokEnd])) {
+        tokEnd++;
+      }
+      resolvedRaw = serverPrompt.slice(sPos + 1, tokEnd);
+    }
+    const cleanResolved = resolvedRaw.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+    const cleanRel = String(item.path || "").replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+    if (!cleanRel || !(cleanResolved === cleanRel || cleanResolved.endsWith(`/${cleanRel}`))) return false;
+    dPos = end;
+    sPos = tokEnd;
+  }
+  return draftPrompt.slice(dPos) === serverPrompt.slice(sPos);
 }
 
 export function queuedMessageInputDraft(message) {
@@ -94,12 +155,17 @@ export function queuedMessageInputDraft(message) {
     ? draft.inlineQuotes.map(entry => normalizeInlineQuoteEntry(entry, draftTextLen)).filter(Boolean).slice(0, MAX_INLINE_QUOTES)
     : [];
   const hasAnyQuotes = quotes.length > 0 || inlineQuotes.length > 0;
-  // 带引用的排队/定时消息在服务端保存的 prompt 可能已是组装后的 Markdown，而 composerDraft.text 保存纯提问原文；
-  // 此时只要 skills 结构一致即可直接无损恢复纯提问 + skills + fileMentions + inlineQuotes + quotes，避免把组装后的引用块重复填进编辑框正文。
+  const mentionRanges = [];
+  const draftPrompt = typeof draft?.text === "string" && Array.isArray(draft.skills)
+    ? composerPrompt(draft.text, draft.skills, false, fileMentions, inlineQuotes, null, mentionRanges)
+    : "";
+  // 带引用的排队/定时消息在服务端保存的 prompt 可能已是组装后的 Markdown，
+  // 含跨项目 @file 的消息在服务端保存的 prompt 也已将跨项目 @rel 改写为受信任绝对路径；
+  // 校验结构一致后直接无损恢复纯提问 + skills + fileMentions（含 projectId）+ inlineQuotes + quotes。
   if (typeof draft?.text === "string" && Array.isArray(draft.skills)
       && JSON.stringify(draft.skills.filter(isCodexPayloadSkill).map(({ name, path }) => ({ name, path })))
         === JSON.stringify(skills.map(({ name, path }) => ({ name, path })))
-      && (hasAnyQuotes || composerPrompt(draft.text, draft.skills, false, fileMentions, inlineQuotes) === prompt)) {
+      && (hasAnyQuotes || draftPrompt === prompt || matchesCrossProjectRewrittenPrompt(draftPrompt, prompt, mentionRanges))) {
     return {
       text: draft.text,
       skills: draft.skills.map(skill => ({ ...skill })),

@@ -458,9 +458,11 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
         // 用户选择方案 A：文件树/变更列表右键「引用此文件/目录到输入框」改为直接插入行内 `@` 工作区提及原子节点，
         // 移动端全屏文件/变更页插入后仅弹轻提示，不误记顶部引用胶囊计数。
         const isDir = info?.isDirectory === true || capabilities?.kind === "directory" || target.kind === "directory";
+        const sourceProjectId = String(target.projectId || resolveThreadItem()?.projectId || "").trim();
         const res = targetPane.composer.insertFileMention({
           path: relPath,
-          isDir
+          isDir,
+          ...(sourceProjectId ? { projectId: sourceProjectId } : {})
         }, {
           focus: !inMobileFullScreen,
           expandApproval: !inMobileFullScreen

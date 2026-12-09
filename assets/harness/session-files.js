@@ -1566,7 +1566,16 @@ export function mountSessionFiles({
         },
         openBrowser: (reference) => {
           const path = resolveDocumentReference(reference);
-          if (path) window.dispatchEvent(new CustomEvent("elves-open-local-file", { detail: { path } }));
+          if (path) {
+            const ctx = getContext() || {};
+            window.dispatchEvent(new CustomEvent("elves-open-local-file", {
+              detail: {
+                path,
+                threadId: ctx.threadId || null,
+                projectId: ctx.projectId || null
+              }
+            }));
+          }
           else message(fileStatus, "该路径超出了当前项目。", true);
         }
       });

@@ -57,7 +57,7 @@ import {
 } from "./composer-rules.js";
 import { codexCreationDefaultsState, creationProject } from "./creation-state.js";
 import {
-  deleteDraft, failedInputRecoveries, inputDraftEmpty, matchingDraft, newDraftKey,
+  deleteDraft, failedInputRecoveries, inputDraftEmpty, isNewDraftKey, matchingDraft, newDraftKey,
   persistQueuedEditDraft, persistQueuedEdits, persistSmallInputRecoveries,
   recoveryGeneration, rememberQueuedMessageEdit,
   scheduledMessageDrafts, storeDraft, storedDraft, submittedDrafts
@@ -74,8 +74,8 @@ import {
   rememberedNewChatSettings, selectCreatedThread
 } from "./new-chat-settings.js";
 import {
-  draftPermissionChoices, getModelSettingsVersion, instancePermissionCatalogs, modelDefaults, modelLoadError,
-  modelSettingsVersion, models, modelsLoadedAt,
+  draftPermissionBackends, draftPermissionChoices, getModelSettingsVersion, instancePermissionCatalogs,
+  modelDefaults, modelLoadError, modelSettingsVersion, models, modelsLoadedAt,
   remoteFastWrites, remoteFastWriting, selectedDraftFast, setRemoteFastState,
   setRemoteFastWriting, setSelectedDraftFast
 } from "./options-state.js";
@@ -195,7 +195,10 @@ export function createSessionSendController({
           reasoningEffort: state.selectedEffort
         }
       } : {}),
-      ...(key && draftPermissionChoices.has(key) ? { permissionMode: draftPermissionChoices.get(key) } : {})
+      ...(key && draftPermissionChoices.has(key) ? {
+        permissionMode: draftPermissionChoices.get(key),
+        ...(draftPermissionBackends.has(key) ? { permissionBackend: draftPermissionBackends.get(key) } : {})
+      } : {})
     };
   }
 
@@ -554,7 +557,7 @@ export function createSessionSendController({
     if (session?.capabilities?.promptOptimization !== true || session?.readOnly === true) {
       return { valid: false, notifyServer: true };
     }
-    const isNewDraft = record.draftKey.startsWith("$new:");
+    const isNewDraft = isNewDraftKey(record.draftKey);
     if (!isNewDraft && typeof threadDeleted === "function" && threadDeleted(record.draftKey)) {
       return { valid: false, notifyServer: true };
     }

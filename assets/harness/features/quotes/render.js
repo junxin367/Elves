@@ -13,6 +13,7 @@ import { pathContainsNode, registerOverlay } from "../../core/overlay-coordinato
 import {
   getConversationPanesForThread, getMainConversationPane
 } from "../../core/pane-registry.js";
+import { sidebar } from "../../core/state.js";
 import { sessionTools } from "../shell-state.js";
 import { revealActivityItem } from "../messages/activity-state.js";
 import { quoteIconName, quotePreviewText, quoteShortLabel } from "./model.js";
@@ -251,7 +252,8 @@ export async function locateQuoteTarget(quote, { pane = null } = {}) {
         const opened = await sessionTools.openChange(quote.path, {
           section: quote.section || undefined,
           repository: quote.repository || undefined,
-          line: quote.lineStart || undefined
+          line: quote.lineStart || undefined,
+          projectId: quote.sourceProjectId || null
         });
         if (opened !== false) return true;
       }
@@ -259,7 +261,8 @@ export async function locateQuoteTarget(quote, { pane = null } = {}) {
     if (typeof sessionTools.openFile === "function") {
       try {
         await sessionTools.openFile(quote.path, quote.lineStart || undefined, {
-          threadId: quote.sourceThreadId || null
+          threadId: quote.sourceThreadId || null,
+          projectId: quote.sourceProjectId || null
         });
         notice("该变更已提交或撤销，已打开当前文件");
         return true;
@@ -276,7 +279,8 @@ export async function locateQuoteTarget(quote, { pane = null } = {}) {
   if (quote.path && sessionTools && typeof sessionTools.openFile === "function") {
     try {
       await sessionTools.openFile(quote.path, quote.lineStart || undefined, {
-        threadId: quote.sourceThreadId || null
+        threadId: quote.sourceThreadId || null,
+        projectId: quote.sourceProjectId || null
       });
       return true;
     } catch (error) {
@@ -313,8 +317,12 @@ export function openQuotePreviewPopover(quote, trigger, {
   const titleText = quoteDisplayLabel(quote);
   const title = element("span", "quote-preview-title", titleText);
   titleWrap.append(typeIcon, title);
-  if (quote.path && quote.path !== titleText) {
-    const subPath = element("span", "quote-preview-path", quote.path);
+  if (quote.path && (quote.path !== titleText || quote.sourceProjectId)) {
+    const sourceProjName = quote.sourceProjectId
+      ? (sidebar?.projects || []).find(p => p?.id === quote.sourceProjectId)?.name || ""
+      : "";
+    const subPathText = sourceProjName ? `${sourceProjName} · ${quote.path}` : quote.path;
+    const subPath = element("span", "quote-preview-path", subPathText);
     titleWrap.append(subPath);
   }
   const closeBtn = element("button", "quote-preview-close");

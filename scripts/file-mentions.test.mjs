@@ -10,7 +10,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 
 import {
@@ -590,4 +590,273 @@ test("[行内 @文件提及] @ 候选弹窗菜单项禁用 hover 提示（移除
   assert.ok(blockMatch, "应能定位 session-menu-controller.js 中的 file-mention-option 构造块");
   assert.match(blockMatch[0], /\bsuppressTooltip:\s*true\b/, "@ 弹窗菜单项必须显式传入 suppressTooltip: true");
   assert.doesNotMatch(blockMatch[0], /\btitle:\s*relPath\b/, "@ 弹窗菜单项不应再传入 title: relPath");
+});
+
+test("[跨项目单草稿对齐 Codex App] fileMentions.projectId 与 quotes.sourceProjectId 透传及失效 Skill 提交剥离", async () => {
+  const { normalizeFileMentionEntry, sameFileMentionsList, serializeFileMentionDraftEntry } = await import("../assets/harness/features/composer/file-mentions.js");
+  const { normalizeQuoteInput, sameQuoteSignature, serializeQuotesPayload } = await import("../assets/harness/features/quotes/model.js");
+
+  // 1) fileMention 跨项目 projectId 规整、序列化与变更比对
+  const entryA = normalizeFileMentionEntry({ path: "src/main.rs", isDir: false, projectId: "proj-a", _offset: 3, _order: 1 }, 20);
+  const entryB = normalizeFileMentionEntry({ path: "src/main.rs", isDir: false, projectId: "proj-b", _offset: 3, _order: 1 }, 20);
+  const entryPlain = normalizeFileMentionEntry({ path: "src/main.rs", isDir: false, _offset: 3 }, 20);
+  assert.equal(entryA?.projectId, "proj-a");
+  assert.equal("projectId" in entryPlain, false, "无来源项目时不冗余输出 projectId");
+  assert.equal(sameFileMentionsList([entryA], [entryB]), false, "不同来源项目的同名相对路径应视为变更");
+  assert.deepEqual(
+    serializeFileMentionDraftEntry(entryA, 20),
+    { path: "src/main.rs", name: "main.rs", isDir: false, projectId: "proj-a", _offset: 3, _order: 1 }
+  );
+
+  // 2) 工作区引用 sourceProjectId 规整、序列化与去重签名
+  const qA = normalizeQuoteInput({ kind: "file", path: "src/app.js", sourceProjectId: "proj-a", lineStart: 1, text: "const x = 1;" });
+  const qB = normalizeQuoteInput({ kind: "file", path: "src/app.js", sourceProjectId: "proj-b", lineStart: 1, text: "const x = 1;" });
+  const qMsg = normalizeQuoteInput({ kind: "message", sourceProjectId: "proj-a", text: "普通消息引用" });
+  assert.equal(qA?.sourceProjectId, "proj-a");
+  assert.equal(qMsg?.sourceProjectId, undefined, "非工作区引用不附带 sourceProjectId");
+  assert.equal(sameQuoteSignature(qA, qB), false, "跨项目同路径引用不应被去重误合并");
+  const serializedQuotes = serializeQuotesPayload([qA]);
+  assert.equal(serializedQuotes[0]?.sourceProjectId, "proj-a");
+
+  // 3) 静态核验 input-content.js 与 prosemirror-prompt.js 对失效灰态 Skill 的处理闭环
+  const [inputContentSrc, pmSrc, menuCtrlSrc] = await Promise.all([
+    readFile(path.join(assetRoot, "features/composer/input-content.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/composer/prosemirror-prompt.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/composer/session-menu-controller.js"), "utf8")
+  ]);
+  assert.match(inputContentSrc, /\.filter\(skill => typeof skill\?\.path === "string" && skill\.path\.trim\(\)\.length > 0\)/,
+    "composerDraft.skills 必须同步过滤 path 为空的灰态失效 Skill");
+  assert.match(pmSrc, /export function syncPmSkillMentions\(/, "prosemirror-prompt.js 必须导出 syncPmSkillMentions");
+  assert.match(menuCtrlSrc, /syncSkillMentionsFromCatalog\(\);/, "目录刷新后必须自动同步 Skill 胶囊有效/灰态");
+});
+
+test("[跨项目 @file 收口] 绝对路径气泡渲染与去重、跨项目重名消歧与跨项目目录打开", async () => {
+  const {
+    computeFileMentionDisplayMap,
+    fileMentionDisplayKey,
+    isMentionOwnedByInlineFileMentions
+  } = await import("../assets/harness/features/composer/file-mentions.js");
+  const { marked, Marked, Renderer } = await import("../assets/harness/vendor/marked.esm.js");
+  const { markdown } = createMarkdownRenderer({
+    marked,
+    Marked,
+    Renderer,
+    createDOMPurify: () => ({ addHook() {}, sanitize: html => html })
+  });
+
+  // 1) 跨项目绝对路径（Windows / WSL / 含空格目录）在已发送用户气泡中直接渲染青绿文件芯片，不被当前工作区探活误标不存在
+  const absHtml = markdown(
+    '请对比 @E:/code/projA/src/main.rs、@"E:/code/my proj/docs/" 与 @/mnt/e/code/projB/README.md，忽略 @/etc/../passwd 与 @E:/repo/.git/config',
+    [],
+    {
+      userMessage: true,
+      verifyImplicitFileRefs: true,
+      resolveImplicitFileRef: () => false
+    }
+  );
+  assert.match(absHtml, /class="inline-file message-file-mention"[^>]*data-file-mention-path="E:\/code\/projA\/src\/main\.rs"/);
+  assert.match(absHtml, /data-file-mention-path="E:\/code\/my proj\/docs" data-file-mention-dir="true"/);
+  assert.match(absHtml, /data-file-mention-path="\/mnt\/e\/code\/projB\/README\.md"/);
+  assert.doesNotMatch(absHtml, /data-file-mention-unresolved="true"/, "服务端已核验的跨项目绝对路径不得被当前工作区探活标灰");
+  assert.doesNotMatch(absHtml, /data-file-mention-path="[^"]*passwd"/, "含 .. 的越界绝对路径必须拒绝渲染为芯片");
+  assert.doesNotMatch(absHtml, /data-file-mention-path="[^"]*\.git\/config"/, "含 .git 的路径必须拒绝渲染为芯片");
+
+  // 2) Codex 原生 UserInput::Mention 去重支持跨项目绝对路径及 Windows <-> WSL 互通归一化
+  assert.equal(
+    isMentionOwnedByInlineFileMentions("E:\\code\\projA\\src\\main.rs", "查看 @E:/code/projA/src/main.rs 逻辑", "E:\\code\\projB"),
+    true,
+    "Windows 绝对路径跨项目 @file 应去重对应的 Codex 原生 Mention"
+  );
+  assert.equal(
+    isMentionOwnedByInlineFileMentions("E:\\code\\projA\\src\\main.rs", "查看 @/mnt/e/code/projA/src/main.rs 逻辑", "E:\\code\\projB"),
+    true,
+    "WSL 投影路径跨项目 @file 应与宿主机 Windows 路径互通去重"
+  );
+  assert.equal(
+    isMentionOwnedByInlineFileMentions("E:\\code\\projC\\src\\main.rs", "查看 @E:/code/projA/src/main.rs 逻辑", "E:\\code\\projB"),
+    false,
+    "不同项目路径的 Mention 不得误去重"
+  );
+
+  // 3) 跨项目重名消歧：编辑区同相对路径跨项目前置项目名，已发送气泡跨项目绝对路径按差异父目录消歧
+  const editorMap = computeFileMentionDisplayMap([
+    { path: "README.md", isDir: false, projectId: "proj-a", projectName: "Alpha" },
+    { path: "README.md", isDir: false, projectId: "proj-b", projectName: "Beta" }
+  ]);
+  assert.equal(editorMap.get(fileMentionDisplayKey("README.md", "proj-a"))?.fullText, "Alpha/README.md");
+  assert.equal(editorMap.get(fileMentionDisplayKey("README.md", "proj-b"))?.fullText, "Beta/README.md");
+
+  const bubbleMap = computeFileMentionDisplayMap([
+    { path: "E:/code/projA/README.md", isDir: false },
+    { path: "E:/code/projB/README.md", isDir: false }
+  ]);
+  assert.equal(bubbleMap.get("E:/code/projA/README.md")?.fullText, "projA/README.md");
+  assert.equal(bubbleMap.get("E:/code/projB/README.md")?.fullText, "projB/README.md");
+
+  // 4) 跨项目目录芯片点击透传 projectId 给 sessionTools.open("files", { projectId })
+  const [composerSrc, toolsSrc] = await Promise.all([
+    readFile(path.join(assetRoot, "features/composer/session-composer.js"), "utf8"),
+    readFile(path.join(assetRoot, "session-tools.js"), "utf8")
+  ]);
+  assert.match(composerSrc, /sessionTools\?\.open\?\.\("files",\s*mentionProjectId \? \{ projectId: mentionProjectId \} : undefined\)/);
+  assert.match(toolsSrc, /function open\(name,\s*\{ projectId = null \} = \{\}\)/);
+});
+
+test("[第 2 轮架构收敛回归] WSL UNC 气泡属性保留与安全边界、排队取回手打同名/乱序跨项目无损恢复", async () => {
+  const { normalizeWslUncFileReference } = await import(
+    pathToFileURL(path.join(assetRoot, "file-reference.js")).href
+  );
+  // 1) normalizeWslUncFileReference 放行合法 WSL UNC，拒绝公网协议相对 URL 与越界路径
+  assert.deepEqual(normalizeWslUncFileReference("//wsl.localhost/Ubuntu/home/u/app.ts"), {
+    path: "//wsl.localhost/Ubuntu/home/u/app.ts",
+    name: "app.ts",
+    line: null
+  });
+  assert.deepEqual(normalizeWslUncFileReference("//WSL$/Ubuntu-24.04/workspace/README.md"), {
+    path: "//wsl$/Ubuntu-24.04/workspace/README.md",
+    name: "README.md",
+    line: null
+  });
+  assert.equal(normalizeWslUncFileReference("//example.com/evil.js"), null);
+  assert.equal(normalizeWslUncFileReference("//wsl.localhost/Ubuntu/../etc/passwd"), null);
+  assert.equal(normalizeWslUncFileReference("//wsl.localhost/Ubuntu/repo/.git/config"), null);
+
+  // 2) WSL UNC 芯片经 DOMPurify uponSanitizeAttribute 校验后仍保留 data-local-file-path 与 data-file-mention-path
+  const { marked, Marked, Renderer } = await import("../assets/harness/vendor/marked.esm.js");
+  const hooks = [];
+  const { markdown } = createMarkdownRenderer({
+    marked,
+    Marked,
+    Renderer,
+    createDOMPurify: () => ({
+      addHook(name, fn) { hooks.push({ name, fn }); },
+      sanitize: html => html
+    })
+  });
+  const html = markdown("对比 @//wsl.localhost/Ubuntu/home/u/projA/app.ts", [], {
+    userMessage: true,
+    verifyImplicitFileRefs: true,
+    resolveImplicitFileRef: () => false
+  });
+  assert.match(html, /data-file-mention-path="\/\/wsl\.localhost\/Ubuntu\/home\/u\/projA\/app\.ts"/);
+  assert.match(html, /data-local-file-path="\/\/wsl\.localhost\/Ubuntu\/home\/u\/projA\/app\.ts"/);
+  const attrHook = hooks.find(h => h.name === "uponSanitizeAttribute")?.fn;
+  assert.equal(typeof attrHook, "function");
+  const mentionNode = {
+    tagName: "A",
+    classList: { contains: cls => cls === "message-file-mention" }
+  };
+  const localPathData = {
+    attrName: "data-local-file-path",
+    attrValue: "//wsl.localhost/Ubuntu/home/u/projA/app.ts",
+    keepAttr: true
+  };
+  attrHook(mentionNode, localPathData);
+  assert.equal(localPathData.keepAttr, true, "DOMPurify uponSanitizeAttribute 必须保留 WSL UNC 的 data-local-file-path");
+  const evilData = {
+    attrName: "data-local-file-path",
+    attrValue: "//example.com/evil.js",
+    keepAttr: true
+  };
+  attrHook(mentionNode, evilData);
+  assert.equal(evilData.keepAttr, false, "DOMPurify 必须继续拒绝公网协议相对 URL");
+
+  // 3) WSL UNC 与 //wsl$/ 去重归一化
+  assert.equal(
+    isMentionOwnedByInlineFileMentions(
+      "\\\\wsl.localhost\\Ubuntu\\home\\u\\projA\\app.ts",
+      "看下 @//wsl$/Ubuntu/home/u/projA/app.ts",
+      "E:/code/projB"
+    ),
+    true
+  );
+
+  // 4) queuedMessageInputDraft：前文手打 @README.md + 同项目 @README.md + 乱序跨项目 fileMentions 均精确匹配恢复
+  const [promptEditorSrc, inputContentSrc] = await Promise.all([
+    readFile(path.join(assetRoot, "features/composer/prompt-editor.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/composer/input-content.js"), "utf8")
+  ]);
+  const cpStart = promptEditorSrc.indexOf("export function composerPrompt(");
+  const cpEnd = promptEditorSrc.indexOf("export function serializeComposerPromptParts(");
+  const cpCode = promptEditorSrc.slice(cpStart, cpEnd).replace(/^export\s+/gm, "");
+  const icStart = inputContentSrc.indexOf("function isCodexPayloadSkill(");
+  const icCode = inputContentSrc.slice(icStart).replace(/^export\s+/gm, "");
+  const { normalizeFileMentionEntry } = await import("../assets/harness/features/composer/file-mentions.js");
+  const { splitQuotesByPlacement, normalizeQuoteInput, normalizeInlineQuoteEntry, MAX_INLINE_QUOTES } = await import("../assets/harness/features/quotes/model.js");
+  const sandbox = {
+    MAX_FILE_MENTIONS,
+    MAX_INLINE_QUOTES,
+    formatFileMentionToken,
+    normalizeFileMentionPath,
+    normalizeFileMentionEntry,
+    splitQuotesByPlacement,
+    normalizeQuoteInput,
+    normalizeInlineQuoteEntry,
+    isCommandSkillPath: p => /^(?:claude-skill|antigravity-skill):/.test(String(p || "")),
+    getMainPaneRef: () => null,
+    readMainComposerState: () => ({ selectedSkills: [] }),
+    isInlineQuoteCandidate: () => false,
+    formatInlineQuoteToken: () => ""
+  };
+  vm.runInNewContext(`${cpCode}\n${icCode}\nthis.queuedMessageInputDraft = queuedMessageInputDraft;`, sandbox);
+  const restored = sandbox.queuedMessageInputDraft({
+    text: "手打 @README.md 和 @README.md 再看 @E:/projA/README.md 与 @E:/projA/src/b.ts",
+    context: {
+      skills: [],
+      composerDraft: {
+        text: "手打 @README.md 和  再看  与 ",
+        skills: [],
+        // 故意倒序传入，验证按 (_offset, _order) 分段对齐而非按数组顺序 indexOf
+        fileMentions: [
+          { path: "src/b.ts", projectId: "projA", _offset: 23, _order: 2 },
+          { path: "README.md", projectId: "projA", _offset: 20, _order: 1 },
+          { path: "README.md", _offset: 16, _order: 0 }
+        ]
+      }
+    }
+  });
+  assert.equal(restored.text, "手打 @README.md 和  再看  与 ");
+  assert.equal(restored.fileMentions.length, 3);
+  assert.equal(restored.fileMentions.filter(item => item.projectId === "projA").length, 2);
+
+  // 5) 方案 A 单源收敛验证：
+  //    a) normalizeAbsoluteFileMentionPath 与 file-reference.js 单源一致，同步拦截 ?/#/<>"` 防去重丢卡；
+  //    b) composerPrompt 产出的 fileMentionRangeSink 含精确 Unicode 码点 promptRange（含 emoji 代理对与直角引号后空格）。
+  const { normalizeAbsoluteFileMentionPath } = await import("../assets/harness/features/composer/file-mentions.js");
+  assert.equal(normalizeAbsoluteFileMentionPath("E:/projA/docs#1/note.md"), "");
+  assert.equal(normalizeAbsoluteFileMentionPath("/home/u/projA/what?.md"), "");
+  assert.equal(
+    isMentionOwnedByInlineFileMentions("E:\\projA\\docs#1\\note.md", '查看 @"E:/projA/docs#1/note.md"', "E:\\projB"),
+    false,
+    "含 # 的绝对路径未被渲染为芯片时不得被去重隐藏附件卡片"
+  );
+  const mentionRanges = [];
+  const rawBody = "🚀手打 @README.md ";
+  const cpPrompt = sandbox.composerPrompt(
+    rawBody,
+    [],
+    false,
+    [{ path: "README.md", projectId: "projA", _offset: rawBody.length, _order: 0 }],
+    [],
+    null,
+    mentionRanges
+  );
+  assert.equal(cpPrompt, "🚀手打 @README.md @README.md");
+  assert.equal(mentionRanges.length, 1);
+  const cps = [...cpPrompt];
+  assert.equal(cps.slice(mentionRanges[0].promptRange[0], mentionRanges[0].promptRange[1]).join(""), "@README.md");
+  assert.equal(mentionRanges[0].promptRange[0], 15, "emoji 代理对应按 Unicode 码点计数而非 UTF-16 长度");
+  //    c) 不配对闭合括号路径强制引号包裹，成对括号路径保持无引号
+  assert.equal(formatFileMentionToken("docs/item)", false), '@"docs/item)"');
+  assert.equal(formatFileMentionToken("docs/v1)", true), '@"docs/v1)/"');
+  assert.equal(formatFileMentionToken("src/pages/[id].tsx", false), "@src/pages/[id].tsx");
+  assert.equal(formatFileMentionToken("app/(auth)", true), "@app/(auth)/");
+  //    d) 手打无引号 (@src/app)/ 保留括号与尾斜杠原文，不吞并闭合括号
+  const parenHtml = markdown("看下 (@src/app)/ 吧", [], {
+    userMessage: true,
+    verifyImplicitFileRefs: true,
+    resolveImplicitFileRef: () => true
+  });
+  assert.match(parenHtml, /data-file-mention-path="src\/app" data-file-mention-dir="false"/);
+  assert.match(parenHtml, /<\/a>\)\//, "闭合括号与后续斜杠必须留在原文中不被芯片吞并");
 });

@@ -5,8 +5,8 @@ import { getConversationPanesForThread, getMainPaneComposer } from "../../core/p
 import { session } from "../../core/state.js";
 import { antigravityThreadId, claudeThreadId, privateInputScope } from "../session/capabilities.js";
 
-// 会话权限按授权及真实会话保存；新建页的选择按实例/项目草稿隔离，不写入全局设置。
-export const draftPermissionChoices = new Map(), permissionSelections = new Map(), permissionWrites = new Map();
+// 会话权限按授权及真实会话保存；新建页单一草稿的显式权限附带所属后端，切实例时自动失效，不写入全局设置。
+export const draftPermissionChoices = new Map(), draftPermissionBackends = new Map(), permissionSelections = new Map(), permissionWrites = new Map();
 export const instancePermissionCatalogs = new Map(), instancePermissionReads = new Map();
 export function rememberPermissionSelection(id, mode, revision = 0, pane = null) {
   const backend = claudeThreadId(id) ? "claude" : antigravityThreadId(id) ? "antigravity" : "codex";

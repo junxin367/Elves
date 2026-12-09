@@ -13,7 +13,7 @@ import {
   rememberNewChatSettings, syncCodexCreationDefaults
 } from "./new-chat-settings.js";
 import {
-  draftPermissionChoices, instancePermissionCatalogs, instancePermissionReads, permissionSelections,
+  draftPermissionBackends, draftPermissionChoices, instancePermissionCatalogs, instancePermissionReads, permissionSelections,
   permissionWrites, rememberInstancePermissionCatalog, rememberPermissionSelection
 } from "./options-state.js";
 import { pending } from "../conversation/pending-state.js";
@@ -84,7 +84,11 @@ export function updateComposerPermissions() {
   const nativeDefaultsEnabled = codex && readMainSessionState().creating && session?.capabilities?.codexSessionDefaults === true;
   if (nativeDefaultsEnabled) syncCodexCreationDefaults();
   const rawDraftChoice = readMainSessionState().creating ? draftPermissionChoices.get(draftKey()) : undefined;
-  const draftChoice = typeof rawDraftChoice === "string" && permissionModeKnown(activeBackend(), rawDraftChoice)
+  const rawDraftBackend = readMainSessionState().creating && typeof draftPermissionBackends !== "undefined"
+    ? draftPermissionBackends.get(draftKey()) : "";
+  const draftChoice = typeof rawDraftChoice === "string"
+    && (!rawDraftBackend || rawDraftBackend === activeBackend())
+    && permissionModeKnown(activeBackend(), rawDraftChoice)
     ? rawDraftChoice : undefined;
   const choice = readMainSessionState().creating ? draftChoice
       ?? (nativeDefaultsEnabled ? newCodexPermissionMode()
@@ -173,7 +177,7 @@ export async function changeComposerPermissions() {
   if (!control || control.hidden || control.disabled) return;
   const mode = control.value;
   if (readMainSessionState().creating) {
-    storeDraft(draftKey(), { ...snapshotDraft(), permissionMode: mode });
+    storeDraft(draftKey(), { ...snapshotDraft(), permissionMode: mode, permissionBackend: activeBackend() });
     // 用户要求两类实例都记住新建选择；按远程授权及实例保存，不修改原生全局配置。
     rememberNewChatSettings({ permissionMode: mode });
     updateComposerPermissions();

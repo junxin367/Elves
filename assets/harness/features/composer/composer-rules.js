@@ -1010,6 +1010,8 @@ function parsePastedInlineMentionsCore(html, {
           const dirAttr = node.getAttribute?.("data-file-mention-dir");
           const isDir = dirAttr === "true" || dirAttr === "1" || parsed.isDirHint;
           const unresolved = node.getAttribute?.("data-file-mention-unresolved") === "true";
+          const rawProjectId = String(node.getAttribute?.("data-file-mention-project-id") || "").trim();
+          const projectId = rawProjectId && !/[\u0000-\u001f\u007f]/u.test(rawProjectId) ? rawProjectId.slice(0, 160) : "";
           const expectedDisplay = sanitizePastedDisplayName(node.getAttribute?.("data-file-mention-display") || "");
           const base = `${parsed.path.split("/").at(-1) || parsed.path}${isDir ? "/" : ""}`;
           const isPartial = Boolean(expectedDisplay && visibleText !== expectedDisplay && visibleText !== base && visibleText !== parsed.path);
@@ -1020,6 +1022,7 @@ function parsePastedInlineMentionsCore(html, {
               name: parsed.path.split("/").at(-1) || parsed.path,
               isDir,
               unresolved,
+              ...(projectId ? { projectId } : {}),
               _offset: text.length,
               ...(includeOrder ? { _order: inlineOrder++ } : {})
             });

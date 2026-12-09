@@ -709,7 +709,8 @@ pub(super) async fn open_browser(
     }
     let (cwd, context) = super::workspace_file_context(&state, &identity, &authorization).await?;
     let target = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let (root, path) = resolve_file_target_with_base(
+        let (root, path, _) = resolve_file_target_with_registered_projects(
+            &state,
             cwd,
             &context,
             &requested,
@@ -989,7 +990,8 @@ pub(super) async fn file_capabilities_value(
         }
 
         let (cwd, context) = super::workspace_file_context(state, &identity, &authorization).await?;
-        let (root, relative, outside_workspace) = match resolve_file_target_with_scope(
+        let (root, relative, outside_workspace) = match resolve_file_target_with_registered_projects(
+            state,
             cwd,
             &context,
             &requested,
@@ -1430,8 +1432,16 @@ pub(super) async fn view(
     let payload = json!({"threadId": thread_id});
     let (cwd, context) = super::workspace_file_context(&state, &payload, &authorization).await?;
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let (root, path) =
-            resolve_file_target(cwd, &context, &requested, false, &authorization).await?;
+        let (root, path, _) = resolve_file_target_with_registered_projects(
+            &state,
+            cwd,
+            &context,
+            &requested,
+            false,
+            PathBase::WorkspaceRoot,
+            &authorization,
+        )
+        .await?;
         tokio::task::spawn_blocking(move || {
             let side = read_local(&root, &path)?;
             if !side.exists() {
@@ -1529,7 +1539,8 @@ async fn browse_workspace_value(
     }
     let (cwd, context) = super::workspace_file_context(state, &payload, &authorization).await?;
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let (root, path, outside_workspace) = resolve_file_target_with_scope(
+        let (root, path, outside_workspace) = resolve_file_target_with_registered_projects(
+            state,
             cwd,
             &context,
             requested,
@@ -1638,25 +1649,8 @@ pub(super) fn resolve_relative_against_cwd(cwd: &Path, requested: &str) -> Strin
     }
 }
 
-pub(super) async fn resolve_file_target(
-    cwd: PathBuf,
-    context: &Value,
-    requested: &str,
-    allow_root: bool,
-    authorization: &HarnessAuthorization,
-) -> Result<(PathBuf, String), ApiError> {
-    resolve_file_target_with_base(
-        cwd,
-        context,
-        requested,
-        allow_root,
-        PathBase::WorkspaceRoot,
-        authorization,
-    )
-    .await
-}
-
-pub(super) async fn resolve_file_target_with_base(
+#[cfg(test)]
+async fn resolve_file_target_with_base(
     cwd: PathBuf,
     context: &Value,
     requested: &str,
@@ -1669,10 +1663,9 @@ pub(super) async fn resolve_file_target_with_base(
         .map(|(root, path, _)| (root, path))
 }
 
-/// 解析目标文件并权威返回 `(逻辑根, 相对路径, 是否位于当前工作区外)`。
-/// 仅命中当前会话项目工作区 `project_relative_path` 时 `outside_workspace == false`；
-/// 落入所属引擎目录（`harness_file_target`）或本机无限制兜底（`local_unrestricted_target`）均为 `true`。
-pub(super) async fn resolve_file_target_with_scope(
+/// 内部底层解析：返回 `(逻辑根, 相对路径, 是否位于当前工作区外)`；
+/// 所有生产只读文件/打开入口禁止绕过此边界，统一经 `resolve_file_target_with_registered_projects` 进入。
+async fn resolve_file_target_with_scope(
     cwd: PathBuf,
     context: &Value,
     requested: &str,
@@ -1707,6 +1700,203 @@ pub(super) async fn resolve_file_target_with_scope(
     })
     .await
     .map_err(|_| ApiError::new(503, "无法确认会话引擎文件路径"))?
+}
+
+/// 跨项目只读单文件兜底校验：当当前工作区与引擎目录均返回 403 且目标为绝对路径时，
+/// 先按词法路径前缀/盘符/WSL 发行版预筛选已登记本地项目，再核验目标位于安全边界内（拒绝 `..`、`.git` 与软链接逃逸及指向 `.git` 的软链接），
+/// 使所有单文件预览、媒体流、浏览器打开与打开方式入口对跨项目 `@file` 保持同一安全口径。
+pub(super) async fn resolve_file_target_with_registered_projects(
+    state: &WebState,
+    cwd: PathBuf,
+    context: &Value,
+    requested: &str,
+    allow_root: bool,
+    base: PathBase,
+    authorization: &HarnessAuthorization,
+) -> Result<(PathBuf, String, bool), ApiError> {
+    match resolve_file_target_with_scope(cwd, context, requested, allow_root, base, authorization)
+        .await
+    {
+        Ok(found) => return Ok(found),
+        Err(error) if error.code == 403 && !allow_root => {
+            let trimmed = requested.trim();
+            let unified = trimmed.replace('\\', "/");
+            let bytes = unified.as_bytes();
+            let is_win_abs = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'/';
+            let is_posix_or_unc = unified.starts_with('/');
+            if !is_win_abs && !is_posix_or_unc {
+                return Err(error);
+            }
+            let registered_roots = state.controller.registered_local_project_roots().await;
+            let session_wsl_distro = context["wslDistribution"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some((root, rel, _)) = match_registered_project_absolute_target(
+                &registered_roots,
+                &unified,
+                session_wsl_distro.as_deref(),
+                authorization,
+            )
+            .await
+            {
+                return Ok((root, rel, true));
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// 核验绝对路径是否位于任一已登记本地受信任项目安全边界内（含词法预筛选、规范化与 `.git` 软链接防护），
+/// 返回 `(proj_root, rel, canonical_target_without_verbatim)`，供只读文件访问与 Codex `editMessage` 保留跨项目 mention 共用。
+pub(super) async fn match_registered_project_absolute_target(
+    registered_roots: &[PathBuf],
+    unified_requested: &str,
+    session_wsl_distro: Option<&str>,
+    authorization: &HarnessAuthorization,
+) -> Option<(PathBuf, String, PathBuf)> {
+    // 剥离非磁盘根/非 `/` 根的目录尾随 `/`，确保跨项目目录路径（如 `E:/projA/docs/`）经 `project_relative_path` 正常命中，
+    // 同时单独项目根 `E:/projA/` 剥尾后因 `rel.is_empty()` 仍按 `allow_root == false` 安全拒绝。
+    let trimmed_req = strip_non_root_trailing_slashes(unified_requested);
+    for candidate_cwd in registered_roots {
+        let mapped = map_cross_project_requested_for_root(
+            trimmed_req,
+            candidate_cwd,
+            session_wsl_distro,
+        )?;
+        // 词法预筛选：仅当目标路径与候选项目位于同一盘符或同一 WSL 发行版（或存在祖先/包含可能）时才触发 resolve_workspace_root。
+        if !lexically_compatible_root(candidate_cwd, &mapped) {
+            continue;
+        }
+        let Ok(proj_root) = resolve_workspace_root(candidate_cwd.clone(), authorization).await
+        else {
+            continue;
+        };
+        let mapped_for_root = match map_cross_project_requested_for_root(
+            trimmed_req,
+            &proj_root,
+            session_wsl_distro,
+        ) {
+            Some(v) => v,
+            None => continue,
+        };
+        let proj_root_clone = proj_root.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            let rel = project_relative_path(&proj_root_clone, &mapped_for_root, false)?;
+            if rel.is_empty()
+                || rel.split('/').any(|seg| seg.eq_ignore_ascii_case(".git"))
+            {
+                return Err(ApiError::new(403, "不允许访问 .git 内部路径"));
+            }
+            let canon_root = std::fs::canonicalize(&proj_root_clone)
+                .map_err(|_| ApiError::new(404, "项目工作目录不可用"))?;
+            let canon_target = std::fs::canonicalize(proj_root_clone.join(&rel))
+                .map_err(|_| ApiError::new(404, "文件不存在"))?;
+            if !canon_target.starts_with(&canon_root) {
+                return Err(ApiError::new(403, "符号链接目标超出已登记项目范围"));
+            }
+            if canon_target
+                .strip_prefix(&canon_root)
+                .ok()
+                .is_none_or(|stripped| {
+                    stripped.components().any(|comp| {
+                        matches!(comp, std::path::Component::Normal(name) if name.eq_ignore_ascii_case(".git"))
+                    })
+                })
+            {
+                return Err(ApiError::new(403, "不允许访问 .git 内部元数据路径"));
+            }
+            let clean_target = strip_windows_verbatim_prefix(canon_target);
+            Ok::<_, ApiError>((proj_root_clone, rel, clean_target))
+        })
+        .await;
+        if let Ok(Ok(found)) = check {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn strip_non_root_trailing_slashes(unified: &str) -> &str {
+    // 保留单独 `/` 及 Windows 盘符根 `E:/` 的尾随斜杠，仅剥离非根目录（如 `E:/projA/docs/`）的尾随 `/` 或 `\`。
+    let trimmed = unified.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return "/";
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        // 还原为带单斜杠的盘符根（若原串本身是 `E:/`），保持绝对盘符形态。
+        return &unified[..3.min(unified.len())];
+    }
+    trimmed
+}
+
+fn lexically_compatible_root(candidate_root: &Path, mapped_requested: &str) -> bool {
+    let root_str = candidate_root.to_string_lossy().replace('\\', "/");
+    let req_str = mapped_requested.replace('\\', "/");
+    if cfg!(windows) {
+        let root_wsl = super::preferences::wsl_distribution(candidate_root);
+        let req_lower = req_str.to_ascii_lowercase();
+        let req_wsl = if req_lower.starts_with("//wsl.localhost/") {
+            req_str["//wsl.localhost/".len()..].split('/').next().map(str::to_owned)
+        } else if req_lower.starts_with("//wsl$/") {
+            req_str["//wsl$/".len()..].split('/').next().map(str::to_owned)
+        } else {
+            None
+        };
+        if root_wsl.is_some() || req_wsl.is_some() {
+            return root_wsl
+                .as_deref()
+                .zip(req_wsl.as_deref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        }
+        let rb = root_str.as_bytes();
+        let qb = req_str.as_bytes();
+        if rb.len() >= 2 && rb[1] == b':' && qb.len() >= 2 && qb[1] == b':' {
+            return rb[0].eq_ignore_ascii_case(&qb[0]);
+        }
+        return false;
+    }
+    root_str.starts_with('/') && req_str.starts_with('/')
+}
+
+fn map_cross_project_requested_for_root(
+    unified_requested: &str,
+    proj_root: &Path,
+    session_wsl_distro: Option<&str>,
+) -> Option<String> {
+    let root_wsl_distro = if cfg!(windows) {
+        super::preferences::wsl_distribution(proj_root)
+    } else {
+        None
+    };
+    let lower = unified_requested.to_ascii_lowercase();
+    // `/mnt/<drive>/...` 映射到 Windows 盘符项目
+    if root_wsl_distro.is_none()
+        && lower.starts_with("/mnt/")
+        && unified_requested.len() > 6
+        && unified_requested.as_bytes()[5].is_ascii_alphabetic()
+        && unified_requested.as_bytes()[6] == b'/'
+    {
+        let drive = (unified_requested.as_bytes()[5] as char).to_ascii_uppercase();
+        return Some(format!("{drive}:{}", &unified_requested[6..]));
+    }
+    // Linux `/...` 路径仅当会话所属 WSL 发行版与该 WSL 项目一致时，映射为 Windows WSL UNC 路径
+    if cfg!(windows)
+        && unified_requested.starts_with('/')
+        && !unified_requested.starts_with("//")
+        && let Some(proj_distro) = root_wsl_distro.as_deref()
+        && session_wsl_distro.is_some_and(|sd| sd.eq_ignore_ascii_case(proj_distro))
+    {
+        return super::preferences::wsl_path(proj_distro, unified_requested)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+    }
+    Some(unified_requested.to_owned())
 }
 
 fn strip_windows_verbatim_prefix(canonical_target: PathBuf) -> PathBuf {

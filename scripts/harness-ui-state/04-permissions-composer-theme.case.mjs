@@ -222,7 +222,7 @@ test("三个 Claude 与两个 Codex 实例独立迁移、启用和筛选，新�
 });
 
 
-test("实例偏好重新打开后保留全部关闭，草稿及模型上下文不跨 WSL 实例", () => {
+test("实例偏好重新打开后保留全部关闭，新建草稿全局统一且模型上下文不跨 WSL 实例", () => {
   const disk = storage();
   const context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, matchMedia: () => ({ matches: false }),
     creating: true, creationBackend: "claude", creationInstanceId: "claude:wsl:1",
@@ -234,8 +234,9 @@ test("实例偏好重新打开后保留全部关闭，草稿及模型上下文�
   assert.equal(context.newChatBackendOptions().length, 0);
   const a = context.newDraftKey("project", "claude", "claude:wsl:1");
   const b = context.newDraftKey("project", "claude", "claude:wsl:2");
-  assert.notEqual(a, b);
-  assert.equal(context.newDraftKey("project", "claude"), a, "旧失败恢复只归属原默认实例");
+  assert.equal(a, "$new");
+  assert.equal(b, "$new", "对齐 Codex App：新建会话采用全局单一草稿槽位");
+  assert.equal(context.newDraftKey("other-project", "codex", "codex:local"), "$new");
   const modelsA = context.modelContextKey();
   context.creationInstanceId = "claude:wsl:2";
   assert.notEqual(context.modelContextKey(), modelsA);
@@ -243,7 +244,7 @@ test("实例偏好重新打开后保留全部关闭，草稿及模型上下文�
 });
 
 
-test("设置强制切换新建类型时保留文字图片，清理旧模型目标并隔离原草稿", () => {
+test("设置强制切换新建类型时共用单一草稿保留文字图片，并清理跨后端 Skill 与旧模型目标", () => {
   const selector = { value: "codex" }, saved = new Map();
   const initial = { text: "继续这项工作", attachments: [{ name: "proof.png" }],
     skills: [{ name: "codex-skill", path: "/skill" }], goalMode: "goal-id" };
@@ -256,7 +257,8 @@ test("设置强制切换新建类型时保留文字图片，清理旧模型目�
     snapshotDraft: () => structuredClone(current),
     rememberDraft: () => saved.set(context.draftKey(), structuredClone(current)),
     storeDraft: (key, value) => saved.set(key, structuredClone(value)),
-    restoreDraft: key => { current = structuredClone(saved.get(key)); },
+    deleteDraft: key => saved.delete(key),
+    restoreDraft: key => { current = structuredClone(saved.get(key) || { text: "", attachments: [], skills: [], goalMode: null }); },
     resetComposerOptions: () => { context.selectedModel = context.selectedEffort = ""; },
     closePopup() {}, closeComposerMenus() {}, renderMessages() {}, updateComposer() {}, renderApprovals() {},
     setSelectOptions: (node, options, value) => { node.value = value; node.selectOptions = options; },
@@ -274,17 +276,17 @@ test("设置强制切换新建类型时保留文字图片，清理旧模型目�
   assert.equal(context.selectedGoal, null);
   assert.equal(context.selectedSkills.length, 0);
   assert.deepEqual(current, { ...initial, skills: [], goalMode: null });
-  assert.deepEqual(saved.get("$new:original-project"), initial, "原 Codex 草稿仍可恢复");
+  assert.deepEqual(saved.get("$new"), { ...initial, skills: [], goalMode: null }, "跨后端切换原位更新单一 $new 草稿");
   context.creating = false;
   context.setCreationBackend("codex");
   assert.equal(context.creationBackend, "claude", "已创建会话不能通过此入口切换类型");
 });
 
 
-test("新建会话在 Codex、Claude 与 Antigravity 间双向切换保留文字图片，忽略空目标草稿且不串权限", () => {
+test("新建会话在 Codex、Claude 与 Antigravity 间双向切换共用单一草稿保留文字图片且不串权限", () => {
   const selector = { value: "codex:local" };
   const drafts = new Map(), attachmentDrafts = new Map(), skillDrafts = new Map(), goalDrafts = new Map();
-  const draftPermissionChoices = new Map();
+  const draftPermissionChoices = new Map(), draftPermissionBackends = new Map();
   let current = { text: "", attachments: [], skills: [], goalMode: null };
   const context = vm.createContext({
     nativeConnectionVersion: 1,
@@ -296,7 +298,7 @@ test("新建会话在 Codex、Claude 与 Antigravity 间双向切换保留文字
       { id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true, legacyDefault: false },
     ],
     appearance: { sessionInstances: { "codex:local": true, "claude:wsl:us": true, "antigravity:local": true } },
-    drafts, attachmentDrafts, skillDrafts, goalDrafts, draftPermissionChoices,
+    drafts, attachmentDrafts, skillDrafts, goalDrafts, draftPermissionChoices, draftPermissionBackends,
     $: id => id === "#new-chat-backend" ? selector : null,
     snapshotDraft: () => structuredClone(current),
     rememberDraft: () => {
@@ -312,9 +314,18 @@ test("新建会话在 Codex、Claude 与 Antigravity 间双向切换保留文字
       attachmentDrafts.set(key, structuredClone(value.attachments || []));
       skillDrafts.set(key, structuredClone(value.skills || []));
       if (value.goalMode) goalDrafts.set(key, value.goalMode); else goalDrafts.delete(key);
-      const backend = context.draftKeyBackend(key);
-      if (backend && typeof value.permissionMode === "string" && permissionModeKnown(backend, value.permissionMode))
+      const backend = value.permissionBackend || context.draftKeyBackend(key);
+      if (backend && typeof value.permissionMode === "string" && permissionModeKnown(backend, value.permissionMode)) {
         draftPermissionChoices.set(key, value.permissionMode);
+        draftPermissionBackends.set(key, backend);
+      } else {
+        draftPermissionChoices.delete(key);
+        draftPermissionBackends.delete(key);
+      }
+    },
+    deleteDraft: key => {
+      drafts.delete(key); attachmentDrafts.delete(key); skillDrafts.delete(key);
+      goalDrafts.delete(key); draftPermissionChoices.delete(key); draftPermissionBackends.delete(key);
     },
     restoreDraft: key => {
       current = {
@@ -334,13 +345,10 @@ test("新建会话在 Codex、Claude 与 Antigravity 间双向切换保留文字
   vm.runInContext(sourceSection("function draftKeyBackend(", "function storeDraft("), context);
   vm.runInContext(sourceSection("function changeCreationB", "function res"), context);
 
-  // 1) 空态先切到 Claude 再切回 Codex，不得留下空草稿阻断后续迁移
+  // 1) 空态切实例后不留下空草稿记录
   context.setCreationBackend("claude:wsl:us");
-  assert.equal(drafts.has("$new:instance:claude:wsl:us:proj-a"), false);
+  assert.equal(drafts.has("$new"), false);
   context.setCreationBackend("codex:local");
-  // 即使目标已有清空后的空草稿键（text="", attachments=[]），也不得阻断迁移
-  drafts.set("$new:instance:claude:wsl:us:proj-a", "");
-  attachmentDrafts.set("$new:instance:claude:wsl:us:proj-a", []);
   // 2) Codex 输入文字 + staged-image + Codex 权限 full-access -> 切到 Claude
   current = {
     text: "请分析截图",
@@ -355,11 +363,8 @@ test("新建会话在 Codex、Claude 与 Antigravity 间双向切换保留文字
   assert.equal(current.text, "请分析截图");
   assert.equal(current.attachments.length, 1);
   assert.equal(current.permissionMode, undefined, "Codex 专属权限不得带入 Claude");
-  assert.equal(draftPermissionChoices.has("$new:instance:claude:wsl:us:proj-a"), false);
-  // 3) Claude 转为 inline 图片并设置 Claude 专属 bypassPermissions，清掉 Codex 草稿后从 Claude 切回 Codex
-  drafts.set("$new:proj-a", ""); attachmentDrafts.set("$new:proj-a", []);
-  skillDrafts.set("$new:proj-a", []); goalDrafts.delete("$new:proj-a");
-  draftPermissionChoices.delete("$new:proj-a");
+  assert.equal(draftPermissionChoices.has("$new"), false);
+  // 3) Claude 转为 inline 图片并设置 Claude 专属 bypassPermissions -> 切回 Codex
   current = {
     text: "切回 Codex 发送",
     attachments: [{ kind: "inline", name: "a.png", mime: "image/png", size: 120, dataUrl: "data:image/png;base64,AAAA" }],
@@ -370,13 +375,42 @@ test("新建会话在 Codex、Claude 与 Antigravity 间双向切换保留文字
   assert.equal(current.text, "切回 Codex 发送");
   assert.equal(current.attachments[0].kind, "inline");
   assert.equal(current.permissionMode, undefined, "Claude 专属权限 bypassPermissions 不得带入 Codex");
-  assert.equal(draftPermissionChoices.has("$new:proj-a"), false);
+  assert.equal(draftPermissionChoices.has("$new"), false);
   // 4) 从 Codex 切到 Antigravity 同样保留文字和附件且隔离权限
   context.setCreationBackend("antigravity:local");
   assert.equal(context.creationBackend, "antigravity");
   assert.equal(current.text, "切回 Codex 发送");
   assert.equal(current.attachments[0].kind, "inline");
-  assert.equal(draftPermissionChoices.has("$new:instance:antigravity:local:proj-a"), false);
+  assert.equal(draftPermissionChoices.has("$new"), false);
+});
+
+test("新建会话切换项目或清空项目时保留全局单一草稿内容、附件与模型选择", () => {
+  const projectSelect = { value: "proj-b", closest: () => null };
+  let restored = 0, remembered = 0, refreshedDisplays = 0, bumpArgs = null, resetOpts = null;
+  const context = vm.createContext({
+    nativeConnectionVersion: 1,
+    creating: true, creationBackend: "codex", creationInstanceId: "codex:local",
+    creationProject: "proj-a",
+    getMainPaneRef: name => name === "projectSelect" ? projectSelect : null,
+    getMainConversationPane: () => ({ bumpBinding: args => { bumpArgs = args; } }),
+    getPromptPmView: () => ({ refreshFileMentionDisplays: () => { refreshedDisplays += 1; } }),
+    syncNewChatProjectPicker() {},
+    refreshNewChatBranch() {},
+    syncReceiptSelection() {},
+    sessionTools: { updateContext() {} },
+    rememberDraft: () => { remembered += 1; },
+    restoreDraft: () => { restored += 1; },
+    resetComposerOptions: opts => { resetOpts = opts; },
+    updateComposer() {},
+  });
+  vm.runInContext(sourceSection("function changeCreationProject()", "function changeCreationBackend()"), context);
+  context.changeCreationProject();
+  assert.equal(context.creationProject, "proj-b");
+  assert.equal(remembered, 1);
+  assert.equal(restored, 0, "切项目不得用空草稿覆盖当前编辑区");
+  assert.equal(refreshedDisplays, 1, "切项目应同步刷新编辑区跨项目文件提及芯片的项目提示");
+  assert.deepEqual({ ...bumpArgs }, { resetToken: true, expectDraftRestore: false });
+  assert.deepEqual({ ...resetOpts }, { preserveModelChoice: true });
 });
 
 

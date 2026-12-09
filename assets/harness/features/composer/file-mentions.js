@@ -4,6 +4,7 @@
 // 2. 负责工作区相对路径规范化、Token 格式化、正文行内提取（跳过围栏代码块与行内反引号）、
 //    同消息最短唯一展示名消歧、草稿条目规整（含后端严格 4 键序列化）以及 Codex 原生 Mention 去重判定。
 
+import { normalizeAbsoluteMentionPath } from "../../file-reference.js";
 import {
   normalizeMentionPathForCompare,
   normalizeWorkspaceRelativePath
@@ -41,16 +42,42 @@ export function parseFileMentionPath(raw) {
 }
 
 /**
+ * 规整跨项目已发送气泡中的绝对文件路径（仅用于气泡芯片重名消歧与 Codex 原生 Mention 去重，绝不用于编辑区提交草稿）。
+ * 直接复用 `file-reference.js::normalizeAbsoluteMentionPath` 单源校验，保证与渲染、DOMPurify 和点击绑定口径 100% 一致。
+ */
+export function normalizeAbsoluteFileMentionPath(raw) {
+  return normalizeAbsoluteMentionPath(raw);
+}
+
+export function fileMentionDisplayKey(path, projectId = "") {
+  const pid = typeof projectId === "string" ? projectId.trim() : "";
+  return pid ? `${pid}\0${path}` : path;
+}
+
+/**
  * 将规范化路径格式化为纯文本行内提及 Token：
- * 目录末尾附加 `/`，含空白或双引号时使用 `@"..."` 并转义内部双引号。
+ * 目录末尾附加 `/`，含任意无引号停止符（空白、引号、标点等）时使用 `@"..."` 并转义内部双引号，
+ * 与后端 `is_inline_mention_unquoted_stop` / `format_at_token_for_resolved_path` 保持严格同构。
  */
 export function formatFileMentionToken(path, isDir = false) {
   const parsed = parseFileMentionPath(path);
   if (!parsed.path) return "";
   const effectiveDir = Boolean(isDir || parsed.isDirHint);
   const displayPath = effectiveDir ? `${parsed.path}/` : parsed.path;
-  if (/[\s"]/.test(displayPath)) {
-    return `@"${displayPath.replaceAll('"', '\\"')}"`;
+  const stopRe = typeof UNQUOTED_TOKEN_STOP_RE !== "undefined"
+    ? UNQUOTED_TOKEN_STOP_RE
+    : /[\s`<>'",;!?\uFF08\uFF09\u3010\u3011，。、；：！？《》「」『』“”‘’]/;
+  // 若规范路径末尾会被无引号尾标点/不配对闭合括号剥离规则改写（如 `docs/item)`、`docs/v1)/`），
+  // 强制走 `@"..."` 引号输出，避免成对括号受影响的同时确保前后端扫描跨度 100% 一致。
+  const basePath = parsed.path;
+  const lastCh = basePath[basePath.length - 1];
+  const countOf = ch => basePath.split(ch).length - 1;
+  const trimmedByTailRule = /[.,;:!?]$/.test(basePath)
+    || (lastCh === ")" && countOf(")") > countOf("("))
+    || (lastCh === "]" && countOf("]") > countOf("["))
+    || (lastCh === "}" && countOf("}") > countOf("{"));
+  if (stopRe.test(displayPath) || trimmedByTailRule) {
+    return `@"${displayPath.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
   }
   return `@${displayPath}`;
 }
@@ -288,45 +315,56 @@ export function extractInlineFileMentionPaths(text) {
 
 /**
  * 对同一消息或草稿内的全部文件路径计算最短唯一展示标签（重名消歧）：
+ * - 同时支持工作区相对路径、跨项目绝对路径（已发送气泡）与带 `projectId`/`projectName` 的跨项目条目（编辑区）；
  * - 无重名时 `prefix: ""`，仅展示文件名（目录 `base` 末尾带 `/`）；
- * - 存在重名时向左逐级补齐最小差异父目录 `prefix`（如 `"claude_local/"`）。
- * 返回 `Map<path, { prefix, base, fullText }>`。
+ * - 存在重名时向左逐级补齐最小差异父目录 `prefix`（如 `"claude_local/"`），同相对路径跨不同项目碰撞时前置项目名消歧。
+ * 返回 `Map<key, { prefix, base, fullText }>`（同时兼容 `displayMap.get(path)` 与 `displayMap.get(fileMentionDisplayKey(path, projectId))`）。
  */
 export function computeFileMentionDisplayMap(paths) {
   const displayMap = new Map();
   if (!Array.isArray(paths) || !paths.length) return displayMap;
 
-  const uniqueByPath = new Map();
+  const uniqueByKey = new Map();
   for (const item of paths) {
     const rawPath = typeof item === "string" ? item : item?.path;
-    const parsed = parseFileMentionPath(rawPath);
-    if (!parsed.path) continue;
+    const isDirTail = /[\\/]+$/.test(String(rawPath ?? ""));
+    const relParsed = parseFileMentionPath(rawPath);
+    const absPath = relParsed.path ? "" : normalizeAbsoluteFileMentionPath(rawPath);
+    const normalizedPath = relParsed.path || absPath;
+    if (!normalizedPath) continue;
     const isDir = typeof item === "object" && item !== null
-      ? Boolean(item.isDir === true || item.isDirHint === true || item.kind === "dir" || item.fileKind === "folder" || parsed.isDirHint)
-      : parsed.isDirHint;
-    const existing = uniqueByPath.get(parsed.path);
+      ? Boolean(item.isDir === true || item.isDirHint === true || item.kind === "dir" || item.fileKind === "folder" || relParsed.isDirHint || isDirTail)
+      : Boolean(relParsed.isDirHint || isDirTail);
+    const projectId = typeof item === "object" && item !== null && typeof item.projectId === "string"
+      ? item.projectId.trim() : "";
+    const projectName = typeof item === "object" && item !== null && typeof item.projectName === "string"
+      ? item.projectName.trim() : "";
+    const key = fileMentionDisplayKey(normalizedPath, projectId);
+    const existing = uniqueByKey.get(key);
     if (existing) {
       existing.isDir = existing.isDir || isDir;
+      if (!existing.projectName && projectName) existing.projectName = projectName;
     } else {
-      uniqueByPath.set(parsed.path, { path: parsed.path, isDir });
+      uniqueByKey.set(key, { key, path: normalizedPath, isDir, projectId, projectName });
     }
   }
 
-  const items = [...uniqueByPath.values()].map(entry => {
-    const parts = entry.path.split("/");
+  const items = [...uniqueByKey.values()].map(entry => {
+    const parts = entry.path.split("/").filter(Boolean);
     const rawBase = parts[parts.length - 1] || entry.path;
     const base = entry.isDir ? `${rawBase}/` : rawBase;
-    return { path: entry.path, parts, base, depth: 0 };
+    return { ...entry, parts, base, depth: 0, useProjectPrefix: false };
   });
 
   const labelFor = item => {
-    if (item.depth <= 0) return item.base;
     const start = Math.max(0, item.parts.length - 1 - item.depth);
-    const parent = item.parts.slice(start, item.parts.length - 1).join("/");
-    return parent ? `${parent}/${item.base}` : item.base;
+    const parent = item.depth > 0 ? item.parts.slice(start, item.parts.length - 1).join("/") : "";
+    const projLabel = item.useProjectPrefix ? (item.projectName || item.projectId) : "";
+    const prefix = [projLabel, parent].filter(Boolean).join("/");
+    return prefix ? `${prefix}/${item.base}` : item.base;
   };
 
-  // 迭代为仍碰撞且尚有祖先目录段的条目增加 1 级父目录，保证唯一且最小。
+  // 迭代为仍碰撞的条目先补齐祖先目录段，耗尽仍碰撞（如不同项目下同名同相对路径）时启用项目名前缀消歧。
   while (true) {
     const groups = new Map();
     for (const item of items) {
@@ -341,25 +379,48 @@ export function computeFileMentionDisplayMap(paths) {
     let progressed = false;
     for (const group of groups.values()) {
       if (group.length <= 1) continue;
+      let expandedDir = false;
       for (const item of group) {
         if (item.depth < item.parts.length - 1) {
           item.depth += 1;
+          expandedDir = true;
           progressed = true;
+        }
+      }
+      if (!expandedDir) {
+        const distinctProjects = new Set(group.map(item => item.projectId || ""));
+        if (distinctProjects.size > 1) {
+          for (const item of group) {
+            if (!item.useProjectPrefix && (item.projectName || item.projectId)) {
+              item.useProjectPrefix = true;
+              progressed = true;
+            }
+          }
         }
       }
     }
     if (!progressed) break;
   }
 
+  const pathCounts = new Map();
+  for (const item of items) pathCounts.set(item.path, (pathCounts.get(item.path) || 0) + 1);
+
   for (const item of items) {
     const start = Math.max(0, item.parts.length - 1 - item.depth);
     const parent = item.depth > 0 ? item.parts.slice(start, item.parts.length - 1).join("/") : "";
-    const prefix = parent ? `${parent}/` : "";
-    displayMap.set(item.path, {
+    const projLabel = item.useProjectPrefix ? (item.projectName || item.projectId) : "";
+    const prefixCore = [projLabel, parent].filter(Boolean).join("/");
+    const prefix = prefixCore ? `${prefixCore}/` : "";
+    const value = {
       prefix,
       base: item.base,
       fullText: `${prefix}${item.base}`
-    });
+    };
+    displayMap.set(item.key, value);
+    // 兼容按纯 path 查询的既有调用：同一 path 仅出现一次时同时建立 path 索引。
+    if (item.key !== item.path && pathCounts.get(item.path) === 1 && !displayMap.has(item.path)) {
+      displayMap.set(item.path, value);
+    }
   }
   return displayMap;
 }
@@ -389,18 +450,23 @@ export function normalizeFileMentionEntry(entry, textLength = null) {
     offset = Math.min(Math.floor(textLength), offset);
   }
   const hasOrder = Number.isSafeInteger(entry._order) && entry._order >= 0;
+  const rawProjectId = typeof entry.projectId === "string"
+    ? entry.projectId.replace(/[\u0000-\u001f\u007f]+/g, "").trim()
+    : "";
+  const projectId = rawProjectId && rawProjectId.length <= 160 ? rawProjectId : "";
   return {
     path: parsed.path,
     name,
     isDir,
     unresolved: entry.unresolved === true,
+    ...(projectId ? { projectId } : {}),
     _offset: offset,
     ...(hasOrder ? { _order: entry._order } : {})
   };
 }
 
 /**
- * 输出提交给后端的严格草稿条目（默认 4 键，含有效非负整数 `_order` 时透传，不含 `unresolved`，避免触发 `queue_input.rs` 白名单校验拒绝）。
+ * 输出提交给后端的严格草稿条目（基础 4 键，含有效 `_order` / 来源 `projectId` 时透传，不含 `unresolved`，与 `queue_input.rs` 白名单严格对齐）。
  */
 export function serializeFileMentionDraftEntry(entry, textLength = null) {
   const normalized = normalizeFileMentionEntry(entry, textLength);
@@ -410,6 +476,7 @@ export function serializeFileMentionDraftEntry(entry, textLength = null) {
     path: normalized.path,
     name: normalized.name,
     isDir: normalized.isDir,
+    ...(normalized.projectId ? { projectId: normalized.projectId } : {}),
     _offset: normalized._offset,
     ...(hasOrder ? { _order: normalized._order } : {})
   };
@@ -427,7 +494,8 @@ export function sameFileMentionsList(left, right) {
     const nb = normalizeFileMentionEntry(b[i]);
     if (!na && !nb) continue;
     if (!na || !nb) return false;
-    if (na.path !== nb.path || na.name !== nb.name || na.isDir !== nb.isDir || na._offset !== nb._offset) {
+    if (na.path !== nb.path || na.name !== nb.name || na.isDir !== nb.isDir
+        || (na.projectId || "") !== (nb.projectId || "") || na._offset !== nb._offset) {
       return false;
     }
     if (Number.isSafeInteger(na._order) && Number.isSafeInteger(nb._order) && na._order !== nb._order) {
@@ -437,9 +505,100 @@ export function sameFileMentionsList(left, right) {
   return true;
 }
 
+function extractInlineAbsoluteFileMentionPaths(text) {
+  const source = String(text ?? "");
+  if (!source || !source.includes("@")) return [];
+  const results = [];
+  const seen = new Set();
+  const record = raw => {
+    const abs = normalizeAbsoluteFileMentionPath(raw);
+    if (!abs || seen.has(abs)) return;
+    seen.add(abs);
+    results.push(abs);
+  };
+  let i = 0;
+  let inFence = false;
+  let fenceLen = 0;
+  let atLineStart = true;
+  while (i < source.length) {
+    if (atLineStart) {
+      if (!inFence) {
+        const opened = parseFenceOpen(source, i);
+        if (opened >= 3) {
+          inFence = true;
+          fenceLen = opened;
+          const nl = source.indexOf("\n", i);
+          if (nl < 0) break;
+          i = nl + 1;
+          atLineStart = true;
+          continue;
+        }
+      } else if (isFenceClose(source, i, fenceLen)) {
+        inFence = false;
+        fenceLen = 0;
+        const nl = source.indexOf("\n", i);
+        if (nl < 0) break;
+        i = nl + 1;
+        atLineStart = true;
+        continue;
+      }
+      if (inFence) {
+        const nl = source.indexOf("\n", i);
+        if (nl < 0) break;
+        i = nl + 1;
+        atLineStart = true;
+        continue;
+      }
+    }
+    const ch = source[i];
+    if (ch === "\n") { atLineStart = true; i++; continue; }
+    atLineStart = false;
+    if (ch === "`") {
+      let ticks = 0;
+      while (i + ticks < source.length && source[i + ticks] === "`") ticks++;
+      const closeEnd = findInlineCodeClose(source, i + ticks, ticks);
+      if (closeEnd > 0) { i = closeEnd; continue; }
+      i += ticks;
+      continue;
+    }
+    if (ch === "@" && (i === 0 || /\s/.test(source[i - 1]) || ALLOWED_AT_DELIMITERS.has(source[i - 1]))) {
+      if (i + 1 < source.length && source[i + 1] === '"') {
+        let j = i + 2, buf = "", closed = false;
+        while (j < source.length && source[j] !== "\n" && source[j] !== "\r") {
+          if (source[j] === "\\" && j + 1 < source.length && (source[j + 1] === '"' || source[j + 1] === "\\")) {
+            buf += source[j + 1]; j += 2; continue;
+          }
+          if (source[j] === '"') { closed = true; j++; break; }
+          buf += source[j]; j++;
+        }
+        if (closed) { record(buf); i = j; } else { i += 1; }
+        continue;
+      }
+      let j = i + 1;
+      while (j < source.length && !UNQUOTED_TOKEN_STOP_RE.test(source[j])) j++;
+      const { cleaned } = stripTrailingMentionPunctuation(source.slice(i + 1, j));
+      if (cleaned) record(cleaned);
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return results;
+}
+
+function canonicalAbsoluteMentionCmpKey(path) {
+  const norm = normalizeMentionPathForCompare(path);
+  if (!norm) return "";
+  const wslMnt = /^\/mnt\/([a-z])\/(.*)$/i.exec(norm);
+  if (wslMnt) return `${wslMnt[1].toLowerCase()}:/${wslMnt[2].toLowerCase()}`;
+  const wslUnc = /^\/\/(?:wsl\.localhost|wsl\$)\/([^/]+)\/(.+)$/i.exec(norm);
+  if (wslUnc) return `//wsl/${wslUnc[1].toLowerCase()}/${wslUnc[2]}`;
+  return /^[a-z]:\//i.test(norm) || norm.startsWith("//") ? norm.toLowerCase() : norm;
+}
+
 /**
  * 判断 Codex 原生 `UserInput::Mention` 是否已由消息正文行内 `@path` 呈现（用于气泡与历史编辑去重）：
- * 复用 `normalizeMentionPathForCompare` 统一跨平台与 UNC/盘符大小写，
+ * 同时匹配当前工作区相对路径 `@rel` 与跨项目绝对路径 `@E:/...` / `@/mnt/e/...`（含 Windows 与 WSL 互通归一化），
  * 并显式排除 `desktop-input-files` 等上传暂存目录以防误吞外部上传附件。
  */
 export function isMentionOwnedByInlineFileMentions(mentionPath, text, threadCwd = "") {
@@ -448,10 +607,17 @@ export function isMentionOwnedByInlineFileMentions(mentionPath, text, threadCwd 
     : (Array.isArray(text)
       ? text.map(item => parseFileMentionPath(typeof item === "string" ? item : item?.path)).filter(item => item.path)
       : []);
-  if (!inlineMentions.length) return false;
+  const inlineAbsoluteMentions = typeof text === "string"
+    ? extractInlineAbsoluteFileMentionPaths(text)
+    : [];
+  if (!inlineMentions.length && !inlineAbsoluteMentions.length) return false;
   const normPath = normalizeMentionPathForCompare(mentionPath);
   if (!normPath) return false;
   if (STAGED_UPLOAD_PATH_RE.test(normPath)) return false;
+  const mentionAbsKey = canonicalAbsoluteMentionCmpKey(mentionPath);
+  if (mentionAbsKey && inlineAbsoluteMentions.some(abs => canonicalAbsoluteMentionCmpKey(abs) === mentionAbsKey)) {
+    return true;
+  }
   const isCaseInsensitive = /^[a-z]:(?:\/|$)/.test(normPath) || normPath.startsWith("//");
   const normCwd = normalizeMentionPathForCompare(threadCwd);
   for (const item of inlineMentions) {

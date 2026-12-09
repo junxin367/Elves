@@ -51,11 +51,12 @@ import {
   focusPromptEditor, insertPmFileMentionAtRange, insertPmGoalAtSlash, insertPmSkillAtSlash,
   promptPlainText, promptSelection,
   promptSlashSnapshot, skillIdentity, skillNodeKey, skillVisibleName,
-  syncSelectedSkillsFromPrompt, writePromptContent
+  syncPmSkillMentions, syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import {
-  compactCommandIcon, globalSkillChoices, goalComposerIcon, promptOptimizationCommandIcon,
+  catalogUsable, compactCommandIcon, globalSkillChoices, globalSkillsInvalidated, globalSkillsLoadedAt,
+  goalComposerIcon, promptOptimizationCommandIcon,
   skillCatalogPending, skillCatalogUsable, skillCatalogs, skillChoices, skillScope, skillScopeKey
 } from "./skill-catalog.js";
 import { isSkillTargetWritable, resolveSkillTargetContext } from "./skill-context.js";
@@ -1453,10 +1454,11 @@ export function createSessionMenuController({
     const live = readLiveAtContext();
     const query = live.rawQuery;
     if (!query) return;
+    const mentionProjectId = creatingNow() ? String(projectSelect?.value || "").trim().slice(0, 160) : "";
     if (isPromptComposing()) {
       // IME 组合期间点击候选，复用 pendingComposedSlash 同款延迟提交保护。
       pendingComposedAt = {
-        entry: { path: entry.path, isDir: entry.isDir === true },
+        entry: { path: entry.path, isDir: entry.isDir === true, ...(mentionProjectId ? { projectId: mentionProjectId } : {}) },
         scope: currentSlashSuppressionScope(),
         text: live.promptText,
         start: query.start,
@@ -1465,13 +1467,16 @@ export function createSessionMenuController({
       prompt.blur();
       return;
     }
+    const effectiveProjectId = typeof entry?.projectId === "string" && entry.projectId.trim()
+      ? entry.projectId.trim().slice(0, 160)
+      : mentionProjectId;
     const liveSel = live.selection || promptSelection(prompt);
     const pmTo = Number.isInteger(liveSel?.pmFrom) ? liveSel.pmFrom : null;
     const pmFrom = Number.isInteger(pmTo) ? pmTo - (query.end - query.start) : null;
     const inserted = typeof insertPmFileMentionAtRange === "function"
       ? insertPmFileMentionAtRange(prompt, {
           pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
-        }, { path: entry.path, isDir: entry.isDir === true })
+        }, { path: entry.path, isDir: entry.isDir === true, ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}) })
       : null;
     closeSessionFileMentionMenu();
     if (inserted?.limitReached) {
@@ -1495,6 +1500,7 @@ export function createSessionMenuController({
         name: entry.path.split("/").at(-1) || entry.path,
         isDir: entry.isDir === true,
         unresolved: false,
+        ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
         _offset: query.start
       }
     ];
@@ -1892,6 +1898,41 @@ export function createSessionMenuController({
     }
   };
 
+  // 对齐 Codex App `UNy4` + `syncMentionMetadata`：仅当当前项目/实例的 Skill 目录已就绪（非加载中且非失败）时，
+  // 同步编辑区已有 `skillMention` 节点（命中则更新元数据/从灰态恢复，未命中则降级为 `path: ""` 灰态胶囊），避免加载期间误降级。
+  // 当 Codex 新建会话切回“不在项目中工作”导致 skillCtx 为空且全局 Codex 目录已就绪时，仅保留全局 Codex Skill，项目级 Skill 立即灰态降级；
+  // 发送在途或只读期间禁止静默改写草稿，避免破坏发送后 matchingDraft 比对清理。
+  function syncSkillMentionsFromCatalog() {
+    if (isDisposed() || !prompt || typeof syncPmSkillMentions !== "function") return false;
+    if (state.sending || hasPendingReceipt?.() || isReadOnly()) return false;
+    if (!(state.selectedSkills || []).length) return false;
+    const backend = activePaneBackend();
+    const skillCtx = resolveSkillCatalogTarget();
+    let skills = null;
+    if (!skillCtx?.scope) {
+      const noProjectCreating = creatingNow() && !(projectSelect?.value || "");
+      // 仅 Codex 维护 globalSkillChoices；Claude/Antigravity 无独立全局目录且实例未就绪时不可误降级。
+      if (!noProjectCreating || backend !== "codex") return false;
+      if (globalSkillsInvalidated || !catalogUsable({ loadedAt: globalSkillsLoadedAt })) return false;
+      const globals = Array.isArray(globalSkillChoices) ? globalSkillChoices : [];
+      skills = globals.filter(item => !String(item?.path || "").startsWith("claude-skill:") && !String(item?.path || "").startsWith("antigravity-skill:"));
+    } else {
+      if (!skillCatalogUsable(skillCtx.scope)) return false;
+      if (typeof skillCatalogPending === "function" && skillCatalogPending(skillCtx.scope)) return false;
+      const record = skillCatalogs.get(skillScopeKey(skillCtx.scope));
+      if (!record || record.error) return false;
+      skills = resolveSessionSkillList(skillCtx.scope, {
+        skillScope, skillChoices, skillCatalogs, globalSkillChoices, skillScopeKey
+      });
+    }
+    const changed = syncPmSkillMentions(prompt, skills, { backend });
+    if (changed) {
+      syncSelectedSkillsFromPrompt(prompt);
+      rememberDraft();
+    }
+    return changed;
+  }
+
   function syncPaneSkillCatalog({ syncFromComposer = false } = {}) {
     if (!capabilities.fixedThread || !capabilities.writable || isDisposed() || !pane.visible) return;
     const id = currentThreadId();
@@ -1924,6 +1965,7 @@ export function createSessionMenuController({
     refitMenus,
     syncAddMenuOptions,
     syncPaneSkillCatalog,
+    syncSkillMentionsFromCatalog,
     renderModelMenu: renderSessionModelMenu,
     renderSkillMenu: renderSessionSkillMenu,
     updateSkillMenu: updateSessionSkillMenu,
@@ -1943,8 +1985,9 @@ export function createSessionMenuController({
       if (isDisposed() || !pane.visible) return;
       const targetScope = resolveSkillCatalogTarget()?.scope || "";
       if (scope && (!targetScope || skillScopeKey(targetScope) !== skillScopeKey(scope))) return;
-      // 侧边 Antigravity 面板点击 `+` 触发动态探测后焦点不在编辑器，须在焦点门禁前先同步 `+` 菜单能力项。
+      // 侧边 Antigravity 面板点击 `+` 触发动态探测后焦点不在编辑器，须在焦点门禁前先同步 `+` 菜单能力项与已有 Skill 胶囊有效/灰态。
       syncAddMenuOptions();
+      syncSkillMentionsFromCatalog();
       // 后台目录刷新须先校验编辑阻断与焦点归属，失焦时不得触发抑制状态机清除 suppressedSlash。
       if (isSlashContextBlocked() || document.activeElement !== prompt) {
         if (!skillMenu.hidden) closeSessionSkillMenu();

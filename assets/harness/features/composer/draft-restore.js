@@ -14,9 +14,9 @@ import {
   questionReplyReceipts
 } from "../approval-state.js";
 import {
-  attachmentDrafts, deleteDraft, draftKey, draftKeyBackend, draftWrites, drafts, failedInputRecoveries,
+  NEW_DRAFT_KEY, attachmentDrafts, deleteDraft, draftKey, draftKeyBackend, draftWrites, drafts, failedInputRecoveries,
   fileMentionDrafts, goalDrafts, inlineQuoteDrafts,
-  inputDraftEmpty, matchingDraft, newDraftKey, ordinaryInputRecord, persistInputDraft,
+  inputDraftEmpty, isNewDraftKey, matchingDraft, newDraftKey, ordinaryInputRecord, persistInputDraft,
   persistSmallInputRecoveries, quoteDrafts, recoveryGeneration, recoveryScope, scheduledAtDrafts, scheduledMessageDrafts, setRecoveryGeneration,
   setRecoveryScope, skillDrafts, smallInputStorageRecord, snapshotDraft, storeDraft, storedDraft,
   submittedDrafts, validFileMentionSelection, validInlineQuoteSelection
@@ -28,7 +28,7 @@ import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { resetComposerMetrics } from "./metrics.js";
 import {
-  clearModelCatalogEntries, draftPermissionChoices, instancePermissionCatalogs, instancePermissionReads,
+  clearModelCatalogEntries, draftPermissionBackends, draftPermissionChoices, instancePermissionCatalogs, instancePermissionReads,
   permissionSelections, permissionWrites, remoteFastWrites,
   setRemoteFastState, setRemoteFastWriting, setSelectedDraftFast,
   setSelectedEffort, setSelectedModel
@@ -81,7 +81,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
       pane.applyFastMode?.(undefined, { bumpVersion: true });
     }
   }
-  draftPermissionChoices.clear(); permissionSelections.clear(); permissionWrites.clear();
+  draftPermissionChoices.clear(); draftPermissionBackends.clear(); permissionSelections.clear(); permissionWrites.clear();
   if (typeof clearModelCatalogEntries === "function") clearModelCatalogEntries();
   for (const operation of instancePermissionReads.values()) operation?.controller?.abort();
   instancePermissionCatalogs.clear(); instancePermissionReads.clear();
@@ -164,30 +164,50 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
       installReceipt({ ...record, recoveryRef: record.id });
   }
   for (const record of allReceipts()) if (record.draft) submittedDrafts.set(record.payload, record.draft);
-  // 用户要求（2026-12-09）：排队消息取回直接作为普通草稿，不再恢复受限排队编辑态，启动恢复时顺手清理旧版 queue-edit 持久化残留。
+  // 用户要求（2026-12-09）：排队消息取回直接作为普通草稿，不再恢复受限排队编辑态；清理旧版残留 queue-edit 记录。
   for (const { id } of savedQueueEdits) {
-    void recoveryStore.remove(scope, "queue-edit", id).catch(() => {});
+    void Promise.resolve(recoveryStore?.remove?.(scope, "queue-edit", id)).catch(() => {});
   }
+  // 用户要求新建会话采用全局单一草稿 `$new`（对齐 Codex App）：
+  // 优先读取新键 `$new`；若本地尚未迁移，则将首条非空旧 `$new:*` 记录同步占位到内存 `$new`，
+  // 再异步落盘并清理全部历史旧 `$new:*` 孤儿键，避免异步 await 期间被并发恢复或用户输入竞态覆盖。
+  const hasUnifiedNewDraft = savedDrafts.some(entry => entry.id === NEW_DRAFT_KEY);
+  let migratedLegacyNewDraft = false;
+  const legacyCleanupTasks = [];
   for (const { id: savedId, value: draft } of savedDrafts) {
-    const id = savedId.startsWith("$new:claude:") && value.claudeInstanceId
-      ? newDraftKey(savedId.slice("$new:claude:".length), "claude", value.claudeInstanceId) : savedId;
+    const legacyNew = typeof savedId === "string" && savedId.startsWith("$new:");
+    const id = legacyNew ? NEW_DRAFT_KEY : savedId;
     if (typeof draft?.text !== "string" || !validSkillSelection(draft.skills)
         || !validFileMentionSelection(draft.fileMentions) || !validInlineQuoteSelection(draft.inlineQuotes)
-        || !Array.isArray(draft.attachments)
-        || id !== savedId && savedDrafts.some(entry => entry.id === id)) continue;
-    if (drafts.has(id)) continue;
-    if (id !== savedId) {
-      // 旧默认 Claude 草稿先持久化到实例键再移除旧键；迁移失败保留原数据，不影响其他环境草稿。
-      await recoveryStore.put(scope, [{ kind: "draft", id, value: draft }]);
-      if (currentGeneration !== recoveryGeneration || privateInputScope(session) !== scope) return;
-      await recoveryStore.remove(scope, "draft", savedId);
+        || !Array.isArray(draft.attachments)) {
+      if (legacyNew) legacyCleanupTasks.push(() => recoveryStore.remove(scope, "draft", savedId));
+      continue;
     }
-    drafts.set(id, draft.text);
-    skillDrafts.set(id, Array.isArray(draft.skills) ? draft.skills.map(skill => ({ ...skill })) : []);
-    if (Array.isArray(draft.fileMentions) && draft.fileMentions.length) {
-      const validFiles = draft.fileMentions
+    if (drafts.has(id)) {
+      if (legacyNew) legacyCleanupTasks.push(() => recoveryStore.remove(scope, "draft", savedId));
+      continue;
+    }
+    if (legacyNew) {
+      if (hasUnifiedNewDraft || migratedLegacyNewDraft || inputDraftEmpty(draft)) {
+        legacyCleanupTasks.push(() => recoveryStore.remove(scope, "draft", savedId));
+        continue;
+      }
+      migratedLegacyNewDraft = true;
+    }
+    const legacyPermissionBackend = legacyNew ? draftKeyBackend(savedId) : "";
+    const normalizedPermissionBackend = typeof draft.permissionBackend === "string"
+      && ["codex", "claude", "antigravity"].includes(draft.permissionBackend)
+      ? draft.permissionBackend
+      : legacyPermissionBackend || (id === NEW_DRAFT_KEY ? draftKeyBackend(id) : "");
+    const persistedDraft = legacyNew && normalizedPermissionBackend && draft.permissionMode && !draft.permissionBackend
+      ? { ...draft, permissionBackend: normalizedPermissionBackend }
+      : draft;
+    drafts.set(id, persistedDraft.text);
+    skillDrafts.set(id, Array.isArray(persistedDraft.skills) ? persistedDraft.skills.map(skill => ({ ...skill })) : []);
+    if (Array.isArray(persistedDraft.fileMentions) && persistedDraft.fileMentions.length) {
+      const validFiles = persistedDraft.fileMentions
         .map(entry => {
-          const normalized = normalizeFileMentionEntry(entry, draft.text.length);
+          const normalized = normalizeFileMentionEntry(entry, persistedDraft.text.length);
           if (normalized && Number.isFinite(entry?._order)) normalized._order = entry._order;
           return normalized;
         })
@@ -195,10 +215,10 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
         .slice(0, MAX_FILE_MENTIONS);
       if (validFiles.length) fileMentionDrafts.set(id, validFiles);
     }
-    if (Array.isArray(draft.inlineQuotes) && draft.inlineQuotes.length) {
-      const validInlineQuotes = draft.inlineQuotes
+    if (Array.isArray(persistedDraft.inlineQuotes) && persistedDraft.inlineQuotes.length) {
+      const validInlineQuotes = persistedDraft.inlineQuotes
         .map(entry => {
-          const normalized = normalizeInlineQuoteEntry(entry, draft.text.length);
+          const normalized = normalizeInlineQuoteEntry(entry, persistedDraft.text.length);
           if (normalized && Number.isFinite(entry?._order)) normalized._order = entry._order;
           return normalized;
         })
@@ -206,28 +226,47 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
         .slice(0, MAX_INLINE_QUOTES);
       if (validInlineQuotes.length) inlineQuoteDrafts.set(id, validInlineQuotes);
     }
-    attachmentDrafts.set(id, draft.attachments);
-    if (typeof quoteDrafts !== "undefined" && Array.isArray(draft.quotes) && draft.quotes.length) {
-      const validQuotes = draft.quotes
+    if (id !== savedId) {
+      legacyCleanupTasks.push(async () => {
+        if (currentGeneration !== recoveryGeneration || privateInputScope(session) !== scope) return;
+        // 仅当内存草稿尚未被用户新输入改写时写回 `$new`，避免覆盖迁移期间的新输入。
+        if (drafts.get(id) === persistedDraft.text) {
+          await recoveryStore.put(scope, [{ kind: "draft", id, value: persistedDraft }]);
+        }
+        if (currentGeneration !== recoveryGeneration || privateInputScope(session) !== scope) return;
+        await recoveryStore.remove(scope, "draft", savedId);
+      });
+    }
+    attachmentDrafts.set(id, persistedDraft.attachments);
+    if (typeof quoteDrafts !== "undefined" && Array.isArray(persistedDraft.quotes) && persistedDraft.quotes.length) {
+      const validQuotes = persistedDraft.quotes
         .map(entry => (typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(entry) : entry))
         .filter(Boolean);
       if (validQuotes.length) quoteDrafts.set(id, validQuotes);
     }
-    if (draft.goalMode) goalDrafts.set(id, draft.goalMode);
-    if (Number.isSafeInteger(draft.scheduledAtMs) && draft.scheduledAtMs > 0)
-      scheduledAtDrafts.set(id, draft.scheduledAtMs);
+    if (persistedDraft.goalMode) goalDrafts.set(id, persistedDraft.goalMode);
+    if (Number.isSafeInteger(persistedDraft.scheduledAtMs) && persistedDraft.scheduledAtMs > 0)
+      scheduledAtDrafts.set(id, persistedDraft.scheduledAtMs);
     const hasVisibleDraftContent = Boolean(
-      draft.text || draft.skills.length || fileMentionDrafts.has(id) || inlineQuoteDrafts.has(id)
-      || draft.attachments.length || (typeof quoteDrafts !== "undefined" && quoteDrafts.has(id))
-      || draft.goalMode || scheduledAtDrafts.has(id)
+      persistedDraft.text || persistedDraft.skills.length || fileMentionDrafts.has(id) || inlineQuoteDrafts.has(id)
+      || persistedDraft.attachments.length || (typeof quoteDrafts !== "undefined" && quoteDrafts.has(id))
+      || persistedDraft.goalMode || scheduledAtDrafts.has(id)
     );
-    if (hasVisibleDraftContent && typeof draft.scheduledMessage?.withdrawalId === "string") {
-      scheduledMessageDrafts.set(id, draft.scheduledMessage);
+    if (hasVisibleDraftContent && typeof persistedDraft.scheduledMessage?.withdrawalId === "string") {
+      scheduledMessageDrafts.set(id, persistedDraft.scheduledMessage);
     }
-    const permissionBackend = draftKeyBackend(id);
-    if (permissionBackend && typeof draft.permissionMode === "string"
-        && permissionModeKnown(permissionBackend, draft.permissionMode))
-      draftPermissionChoices.set(id, draft.permissionMode);
+    if (isNewDraftKey(id) && normalizedPermissionBackend && typeof persistedDraft.permissionMode === "string"
+        && permissionModeKnown(normalizedPermissionBackend, persistedDraft.permissionMode)) {
+      draftPermissionChoices.set(id, persistedDraft.permissionMode);
+      draftPermissionBackends.set(id, normalizedPermissionBackend);
+    }
+  }
+  if (legacyCleanupTasks.length) {
+    void (async () => {
+      for (const task of legacyCleanupTasks) {
+        try { await task(); } catch {}
+      }
+    })();
   }
   for (const { id, value: record } of savedFailures) {
     if (record.deviceId !== value.device.id || record.recoveryScope !== scope) continue;
@@ -313,8 +352,10 @@ export async function recoverFailedInput(record) {
     for (const pane of owningPanes) pane.handleReceiptChanged?.();
     return;
   }
-  if (record.action === "create" && !draft.permissionMode && typeof record.payload.permissionMode === "string")
+  if (record.action === "create" && !draft.permissionMode && typeof record.payload.permissionMode === "string") {
     draft.permissionMode = record.payload.permissionMode;
+    if (typeof record.payload.backend === "string") draft.permissionBackend = record.payload.backend;
+  }
   storeDraft(key, draft);
   let skippedByPane = false;
   if (owningPanes.length) {

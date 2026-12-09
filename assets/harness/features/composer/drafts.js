@@ -15,7 +15,7 @@ import { creationBackend, creationInstanceId, creationProject } from "./creation
 import {
   MAX_FILE_MENTIONS, normalizeFileMentionEntry, sameFileMentionsList
 } from "./file-mentions.js";
-import { draftPermissionChoices } from "./options-state.js";
+import { draftPermissionBackends, draftPermissionChoices } from "./options-state.js";
 import { sameSkills, serializeComposerPromptParts, syncSelectedSkillsFromPrompt } from "./prompt-editor.js";
 import { validSkillSelection } from "../conversation/pending-state.js";
 import { goalComposerAction, setSelectedGoal } from "../goal/state.js";
@@ -42,11 +42,14 @@ export let recoveryScope = null, recoveryGeneration = 0, draftStorageError = "";
 export function setRecoveryGeneration(value) { return recoveryGeneration = value; }
 export function setRecoveryScope(value) { return recoveryScope = value; }
 export const submittedDrafts = new WeakMap();
-export function newDraftKey(projectId, backend = "codex", instanceId = "") {
-  // 用户要求实例固定；草稿和失败恢复按实例隔离，旧 Claude 记录只迁移到原默认实例。
-  if (!instanceId && backend === "claude") instanceId = session?.claudeInstanceId || "";
-  if (instanceId && instanceId !== "codex:local") return `$new:instance:${instanceId}:${projectId || ""}`;
-  return backend === "claude" ? `$new:claude:${projectId || ""}` : `$new:${projectId || ""}`;
+export const NEW_DRAFT_KEY = "$new";
+export function isNewDraftKey(key) {
+  return key === NEW_DRAFT_KEY || (typeof key === "string" && key.startsWith("$new:"));
+}
+export function newDraftKey(_projectId, _backend = "codex", _instanceId = "") {
+  // 用户要求对齐 Codex App（方案 B）：新建会话使用全局单一草稿槽位 `$new`，
+  // 切换项目或切换会话实例时不再按 (实例, 项目) 拆分隔离草稿导致已填写正文与附件消失。
+  return NEW_DRAFT_KEY;
 }
 export function validFileMentionSelection(value) {
   if (value == null) return true;
@@ -90,7 +93,11 @@ export function snapshotDraft() {
     ...(hasVisibleContent && scheduledMessageDrafts.has(draftKey()) ? { scheduledMessage: {
       ...scheduledMessageDrafts.get(draftKey()), model: composerState.selectedModel, reasoningEffort: composerState.selectedEffort
     } } : {}),
-    ...(draftPermissionChoices.has(draftKey()) ? { permissionMode: draftPermissionChoices.get(draftKey()) } : {})
+    ...(draftPermissionChoices.has(draftKey()) ? {
+      permissionMode: draftPermissionChoices.get(draftKey()),
+      ...(typeof draftPermissionBackends !== "undefined" && draftPermissionBackends.has(draftKey())
+        ? { permissionBackend: draftPermissionBackends.get(draftKey()) } : {})
+    } : {})
   };
 }
 export function draftKey() { return readMainSessionState().selectedId || newDraftKey(creationProject, creationBackend, creationInstanceId); }
@@ -105,11 +112,16 @@ export function storedDraft(key) {
     goalMode: goalDrafts.get(key) || null,
     scheduledAtMs: scheduledAtDrafts.get(key) || null,
     ...(scheduledMessageDrafts.has(key) ? { scheduledMessage: scheduledMessageDrafts.get(key) } : {}),
-    ...(draftPermissionChoices.has(key) ? { permissionMode: draftPermissionChoices.get(key) } : {})
+    ...(draftPermissionChoices.has(key) ? {
+      permissionMode: draftPermissionChoices.get(key),
+      ...(typeof draftPermissionBackends !== "undefined" && draftPermissionBackends.has(key)
+        ? { permissionBackend: draftPermissionBackends.get(key) } : {})
+    } : {})
   };
 }
 export function draftKeyBackend(key) {
-  if (typeof key !== "string" || !key.startsWith("$new:")) return "";
+  if (typeof key !== "string" || !isNewDraftKey(key)) return "";
+  if (key === NEW_DRAFT_KEY) return (typeof draftPermissionBackends !== "undefined" ? draftPermissionBackends.get(key) : "") || creationBackend || "codex";
   if (key.startsWith("$new:claude:") || key.startsWith("$new:instance:claude:")) return "claude";
   if (key.startsWith("$new:instance:antigravity:")) return "antigravity";
   return "codex";
@@ -162,10 +174,19 @@ export function storeDraft(key, draft) {
   );
   if (draft.scheduledMessage && hasVisibleContent) scheduledMessageDrafts.set(key, { ...draft.scheduledMessage });
   else scheduledMessageDrafts.delete(key);
-  const permissionBackend = draftKeyBackend(key);
+  const permissionBackend = isNewDraftKey(key)
+    ? (typeof draft.permissionBackend === "string" && ["codex", "claude", "antigravity"].includes(draft.permissionBackend)
+      ? draft.permissionBackend
+      : draftKeyBackend(key))
+    : "";
   if (permissionBackend && typeof draft.permissionMode === "string"
-      && permissionModeKnown(permissionBackend, draft.permissionMode))
+      && permissionModeKnown(permissionBackend, draft.permissionMode)) {
     draftPermissionChoices.set(key, draft.permissionMode);
+    if (typeof draftPermissionBackends !== "undefined") draftPermissionBackends.set(key, permissionBackend);
+  } else if (isNewDraftKey(key) && !draft.permissionMode) {
+    draftPermissionChoices.delete(key);
+    if (typeof draftPermissionBackends !== "undefined") draftPermissionBackends.delete(key);
+  }
   void persistInputDraft(key).catch(() => {});
 }
 export function deleteDraft(key) {
@@ -174,6 +195,7 @@ export function deleteDraft(key) {
   goalDrafts.delete(key); scheduledAtDrafts.delete(key);
   scheduledMessageDrafts.delete(key);
   draftPermissionChoices.delete(key);
+  if (typeof draftPermissionBackends !== "undefined") draftPermissionBackends.delete(key);
   void persistInputDraft(key, true).catch(() => {});
 }
 export function inputDraftEmpty(draft) {

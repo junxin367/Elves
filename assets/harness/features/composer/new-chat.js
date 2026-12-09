@@ -6,17 +6,17 @@ import { setSelectOptions } from "../../ui/select.js";
 import { closeComposerMenus, renderApprovals, renderMessages, updateComposer } from "../../core/actions.js";
 import { getMainConversationPane, getMainPaneRef, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
 import {
-  assignCreationBackend, creationInstanceId, creationProject, setCodexCreationDefaultsState,
+  assignCreationBackend, creationBackend, creationInstanceId, creationProject, setCodexCreationDefaultsState,
   setCreationInstanceId, setCreationProject, syncNewChatProjectPicker
 } from "./creation-state.js";
 import { restoreDraft } from "./draft-restore.js";
 import {
-  attachmentDrafts, draftKey, drafts, fileMentionDrafts, goalDrafts, inlineQuoteDrafts,
-  quoteDrafts, rememberDraft, skillDrafts, snapshotDraft, storeDraft
+  deleteDraft, draftKey, inputDraftEmpty, rememberDraft, snapshotDraft, storeDraft
 } from "./drafts.js";
 import { refreshNewChatBranch } from "./new-chat-settings.js";
+import { getPromptPmView } from "./prompt-editor.js";
 import {
-  setModelChoiceVersion, setRemoteFastState,
+  draftPermissionBackends, draftPermissionChoices, setModelChoiceVersion, setRemoteFastState,
   setSelectedDraftFast, setSelectedEffort, setSelectedModel
 } from "./options-state.js";
 import {
@@ -42,12 +42,16 @@ export function changeCreationProject() {
   rememberDraft();
   if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
   if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
-  // 切换不同项目时按新 projectId 切换独立草稿键，原项目的 fileMentions 留在原项目草稿中，绝不跨项目带入造成路径错指。
-  setCreationProject(project); getMainConversationPane()?.bumpBinding?.();
+  // 用户要求对齐 Codex App（方案 B）：新建会话全局单一草稿 `$new`，切项目时不切草稿槽位、不清空正文、图片、附件、`@file` 与工作区引用；
+  // 同实例内保留当前模型选择，仅刷新项目分支、Codex 项目默认值与 Skill 目录（目录就绪后由 syncPmSkillMentions 原地同步有效/灰态降级）。
+  setCreationProject(project);
+  getMainConversationPane()?.bumpBinding?.({ resetToken: true, expectDraftRestore: false });
   syncReceiptSelection();
   void refreshNewChatBranch();
   sessionTools?.updateContext();
-  restoreDraft(draftKey()); resetComposerOptions(); updateComposer();
+  if (typeof getPromptPmView === "function") getPromptPmView(getMainPaneRef("prompt"))?.refreshFileMentionDisplays?.();
+  resetComposerOptions({ preserveModelChoice: true });
+  updateComposer();
 }
 export function changeCreationBackend() {
   const select = getMainPaneRef("backendSelect");
@@ -58,6 +62,8 @@ export function setCreationBackend(instanceId) {
   const instance = availableSessionInstances().find(value => value.id === instanceId
     || value.backend === instanceId && value.legacyDefault);
   if (!readMainSessionState().creating || !instance?.ready || !sessionInstanceEnabled(instance.id) || instance.id === creationInstanceId) return;
+  const previousBackend = creationBackend;
+  const backendChanged = previousBackend !== instance.backend;
   const draft = snapshotDraft();
   rememberDraft(); closePopup(); closeComposerMenus();
   if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
@@ -65,23 +71,23 @@ export function setCreationBackend(instanceId) {
   assignCreationBackend(instance.backend); setCreationInstanceId(instance.id);
   getMainConversationPane()?.bumpBinding?.();
   syncReceiptSelection();
-  // 用户要求切换实例不影响正常发送图片和内容：目标实例已有实际草稿内容时保留目标草稿；
-  // 否则只要当前输入有文字或附件，就带入文字与附件（不能把旧的空草稿键当成已有草稿），
-  // 同时清理原实例专属的 Skill、目标、权限模式与定时字段；本机 Codex 暂存原图在切到 Claude/Antigravity 后由 updateComposer 自动转为内联图。
-  setSelectedSkills([]); setSelectedGoal(null);
+  // 用户要求对齐 Codex App（方案 B）：新建会话共用单一草稿 `$new`，切换实例时保留正文、图片/外部文件附件、`@file` 文件提及与工作区引用，
+  // 清理原实例专属的权限模式、目标模式与定时字段；跨后端（Codex/Claude/Antigravity）因 Skill 体系不互通直接清理原 Skill，
+  // 同后端切换不同实例（如本机/WSL）则保留 Skill 胶囊交由新实例目录刷新后同步匹配或灰态降级；本机 Codex 暂存原图切到 Claude/Antigravity 后自动转内联图。
   const targetKey = draftKey();
-  const targetHasContent = !!(drafts.get(targetKey) || (attachmentDrafts.get(targetKey) || []).length
-    || (typeof quoteDrafts !== "undefined" && (quoteDrafts.get(targetKey) || []).length)
-    || (typeof fileMentionDrafts !== "undefined" && (fileMentionDrafts.get(targetKey) || []).length)
-    || (typeof inlineQuoteDrafts !== "undefined" && (inlineQuoteDrafts.get(targetKey) || []).length)
-    || (typeof skillDrafts !== "undefined" && (skillDrafts.get(targetKey) || []).length)
-    || (typeof goalDrafts !== "undefined" && goalDrafts.get(targetKey)));
-  const { permissionMode: _sourcePermission, scheduledAtMs: _sourceScheduledAt,
-    scheduledMessage: _sourceScheduledMessage, ...carried } = draft;
-  // 同项目内切换实例时保留工作区行内文件提及与行内短引用（物理项目根未变），仅清理原实例专属的 Skill 与目标模式。
-  if (!targetHasContent && (carried.text || (carried.attachments || []).length
-      || (carried.quotes || []).length || (carried.fileMentions || []).length || (carried.inlineQuotes || []).length))
-    storeDraft(targetKey, { ...carried, skills: [], goalMode: null });
+  draftPermissionChoices.delete(targetKey);
+  draftPermissionBackends.delete(targetKey);
+  if (backendChanged) setSelectedSkills([]);
+  setSelectedGoal(null);
+  const { permissionMode: _sourcePermission, permissionBackend: _sourcePermissionBackend,
+    scheduledAtMs: _sourceScheduledAt, scheduledMessage: _sourceScheduledMessage, ...carried } = draft;
+  const nextDraft = {
+    ...carried,
+    skills: backendChanged ? [] : (Array.isArray(carried.skills) ? carried.skills : []),
+    goalMode: null
+  };
+  if (inputDraftEmpty(nextDraft)) deleteDraft(targetKey);
+  else storeDraft(targetKey, nextDraft);
   restoreDraft(targetKey); resetComposerOptions();
   const select = getMainPaneRef("backendSelect");
   if (select) setSelectOptions(select, newChatBackendOptions(), instance.id);
@@ -95,12 +101,14 @@ export function setCreationBackend(instanceId) {
   if (typeof ensureAntigravityCommandCatalog === "function") ensureAntigravityCommandCatalog();
 }
 
-export function resetComposerOptions() {
-  setSelectedModel(setSelectedEffort(""));
+export function resetComposerOptions({ preserveModelChoice = false } = {}) {
+  if (!preserveModelChoice) {
+    setSelectedModel(setSelectedEffort(""));
+    setModelChoiceVersion((readMainComposerState().modelChoiceVersion || 0) + 1);
+    setSelectedDraftFast(false);
+    setRemoteFastState(null);
+  }
   setCodexCreationDefaultsState(null);
-  setModelChoiceVersion((readMainComposerState().modelChoiceVersion || 0) + 1);
-  setSelectedDraftFast(false);
-  setRemoteFastState(null);
   setSkillChoices(isClaude() || isAntigravity() ? [] : [...globalSkillChoices]); setSkillScope(""); setSkillLoading(null); setSkillLoadVersion(skillLoadVersion + 1);
   setMessageSkillLoadScope(""); setSkillRenderVersion(skillRenderVersion + 1);
   setAppliedSkillCatalog(setAppliedGlobalSkills(null));

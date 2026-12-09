@@ -168,7 +168,7 @@ export function shell() {
         fitClaudeUsageTip();
         fitComposerMetrics();
       },
-      onOpenFile: (path, line) => sessionTools?.openFile?.(path, line),
+      onOpenFile: (path, line, targetOptions) => sessionTools?.openFile?.(path, line, targetOptions),
       onBeforeComposerUpdate: ({ refs: composerRefs }) => {
         syncReceiptSelection();
         workspaceOpenIn?.updateContext();

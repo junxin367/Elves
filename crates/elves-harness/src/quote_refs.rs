@@ -54,6 +54,9 @@ pub(crate) struct QuotedReferenceInput {
     pub(crate) source_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source_thread_id: Option<String>,
+    /// 新建会话跨项目保留工作区引用时记录的原项目 ID（后端按受信任项目根解析物理路径，绝不接受裸绝对路径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,6 +96,8 @@ pub(crate) struct QuoteSummary {
     pub(crate) source_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,13 +162,14 @@ pub(crate) struct AssembledMessage {
     pub(crate) pure_prompt: String,
     pub(crate) quotes: Vec<QuotedReferenceInput>,
     pub(crate) entry: MessageQuoteEntry,
-    /// `(显示名, 工作区相对路径, 是否为目录)`，已按相对路径去重。
-    pub(crate) workspace_file_paths: Vec<(String, String, bool)>,
+    /// `(显示名, 工作区相对路径, 是否为目录, 来源项目 ID)`，已按 `(来源项目 ID, 相对路径)` 去重。
+    pub(crate) workspace_file_paths: Vec<(String, String, bool, Option<String>)>,
 }
 
 impl AssembledMessage {
     /// 将 Codex 实际解析并写入原生 `UserInput::Mention` 的物理路径回填至 `QuoteSummary.resolved_path`，
     /// 使编辑剥离与前端气泡去重共享同一份已核验真源。
+    #[allow(dead_code)]
     pub(crate) fn attach_resolved_workspace_paths(&mut self, resolved: &HashMap<String, String>) {
         if resolved.is_empty() {
             return;
@@ -172,6 +178,26 @@ impl AssembledMessage {
             if summary.kind == "workspaceFile"
                 && let Some(rel) = summary.path.as_deref()
                 && let Some(full) = resolved.get(rel)
+            {
+                summary.resolved_path = Some(full.clone());
+            }
+        }
+    }
+
+    /// 跨项目作用域版物理路径回填：优先按 `(source_project_id, path)` 命中，未指定来源项目时退回 `(None, path)`。
+    pub(crate) fn attach_resolved_workspace_paths_scoped(
+        &mut self,
+        resolved: &HashMap<(Option<String>, String), String>,
+    ) {
+        if resolved.is_empty() {
+            return;
+        }
+        for summary in &mut self.entry.quotes {
+            if summary.kind == "workspaceFile"
+                && let Some(rel) = summary.path.as_deref()
+                && let Some(full) = resolved
+                    .get(&(summary.source_project_id.clone(), rel.to_owned()))
+                    .or_else(|| resolved.get(&(None, rel.to_owned())))
             {
                 summary.resolved_path = Some(full.clone());
             }
@@ -1087,6 +1113,11 @@ pub(crate) fn parse_and_validate_quotes(value: &Value) -> Result<Vec<QuotedRefer
         {
             return Err(ApiError::new(400, "引用源会话 ID 无效"));
         }
+        if let Some(pid) = parsed.source_project_id.as_deref()
+            && (pid.is_empty() || pid.len() > 160 || has_forbidden_control(pid))
+        {
+            return Err(ApiError::new(400, "引用源项目 ID 无效"));
+        }
         if let Some(lang) = parsed.language.as_mut() {
             let cleaned: String = lang
                 .trim()
@@ -1410,10 +1441,22 @@ fn expand_claude_collapsed_slash_skill(normalized: &str) -> Option<String> {
 ///   - 普通消息与 Codex `$skill`：坚持「引用在前、提问在后」；
 ///   - 句首命令型 Skill（如 Claude / Antigravity 的 `/fai-ops`）：保持「技能与提问在前、引用在后」，
 ///     确保原生 CLI 能在首字符识别 `/command` 触发技能，同时完整传递引用作为技能上下文。
+#[allow(dead_code)]
 pub(crate) fn assemble_message(
     raw_prompt: &str,
     quotes: Vec<QuotedReferenceInput>,
     client_user_message_id: Option<String>,
+) -> Result<AssembledMessage, ApiError> {
+    assemble_message_with_cross_project_paths(raw_prompt, quotes, client_user_message_id, None)
+}
+
+/// 与 `assemble_message` 同源；当存在经服务端受信任项目根解析的跨项目真实路径 `cross_project_paths` 时，
+/// 在引用块标题中使用真实绝对路径（对齐 Codex App `fsPath`），同时在 `QuoteSummary` 保留相对路径与 `source_project_id`。
+pub(crate) fn assemble_message_with_cross_project_paths(
+    raw_prompt: &str,
+    quotes: Vec<QuotedReferenceInput>,
+    client_user_message_id: Option<String>,
+    cross_project_paths: Option<&HashMap<(String, String), String>>,
 ) -> Result<AssembledMessage, ApiError> {
     if quotes.is_empty() {
         return Err(ApiError::new(400, "引用列表不能为空"));
@@ -1482,8 +1525,8 @@ pub(crate) fn assemble_message(
 
     let mut lines: Vec<String> = Vec::new();
     let mut summaries: Vec<QuoteSummary> = Vec::with_capacity(top_quotes.len() + inline_quotes.len());
-    let mut workspace_file_paths: Vec<(String, String, bool)> = Vec::new();
-    let mut seen_workspace_paths: HashSet<String> = HashSet::new();
+    let mut workspace_file_paths: Vec<(String, String, bool, Option<String>)> = Vec::new();
+    let mut seen_workspace_paths: HashSet<(Option<String>, String)> = HashSet::new();
 
     let mut prompt_line_range = if (prompt_first || top_quotes.is_empty()) && !pure_prompt.is_empty() {
         let start_line = lines.len();
@@ -1498,14 +1541,19 @@ pub(crate) fn assemble_message(
         if !lines.is_empty() {
             lines.push(String::new());
         }
+        let cross_display_path = cross_project_paths.and_then(|map| {
+            let pid = normalized_quote.source_project_id.as_deref()?;
+            let rel = normalized_quote.path.as_deref()?;
+            map.get(&(pid.to_owned(), rel.to_owned())).map(String::as_str)
+        });
         let start_line = lines.len();
-        let block_lines = format_quote_block(normalized_quote);
+        let block_lines = format_quote_block(normalized_quote, cross_display_path);
         lines.extend(block_lines);
         let end_line = lines.len();
 
         if normalized_quote.kind == "workspaceFile"
             && let Some(path) = normalized_quote.path.as_deref()
-            && seen_workspace_paths.insert(path.to_owned())
+            && seen_workspace_paths.insert((normalized_quote.source_project_id.clone(), path.to_owned()))
         {
             let name = Path::new(path)
                 .file_name()
@@ -1513,7 +1561,12 @@ pub(crate) fn assemble_message(
                 .unwrap_or(path)
                 .to_owned();
             let is_dir = normalized_quote.file_kind.as_deref() == Some("folder");
-            workspace_file_paths.push((name, path.to_owned(), is_dir));
+            workspace_file_paths.push((
+                name,
+                path.to_owned(),
+                is_dir,
+                normalized_quote.source_project_id.clone(),
+            ));
         }
 
         summaries.push(QuoteSummary {
@@ -1523,6 +1576,7 @@ pub(crate) fn assemble_message(
             label: Some(resolve_display_label(normalized_quote)),
             source_message_id: normalized_quote.source_message_id.clone(),
             source_thread_id: normalized_quote.source_thread_id.clone(),
+            source_project_id: normalized_quote.source_project_id.clone(),
             path: normalized_quote.path.clone(),
             line_start: normalized_quote.line_start,
             line_end: normalized_quote.line_end,
@@ -1555,6 +1609,7 @@ pub(crate) fn assemble_message(
             label: Some(resolve_display_label(normalized_quote)),
             source_message_id: normalized_quote.source_message_id.clone(),
             source_thread_id: normalized_quote.source_thread_id.clone(),
+            source_project_id: None,
             path: None,
             line_start: None,
             line_end: None,
@@ -1611,10 +1666,10 @@ pub(crate) fn assemble_message(
     })
 }
 
-fn format_quote_block(quote: &QuotedReferenceInput) -> Vec<String> {
+fn format_quote_block(quote: &QuotedReferenceInput, path_override: Option<&str>) -> Vec<String> {
     match quote.kind.as_str() {
         "workspaceFile" => {
-            let path = quote.path.as_deref().unwrap_or("");
+            let path = path_override.or(quote.path.as_deref()).unwrap_or("");
             let prefix = if quote.file_kind.as_deref() == Some("folder") {
                 "引用目录"
             } else {
@@ -1623,7 +1678,7 @@ fn format_quote_block(quote: &QuotedReferenceInput) -> Vec<String> {
             vec![format!("{prefix}：`{path}`")]
         }
         "file" => {
-            let header = format_path_location_header(quote, false);
+            let header = format_path_location_header(quote, false, path_override);
             let mut out = vec![header];
             out.extend(format_fenced_code(
                 &quote.text,
@@ -1632,13 +1687,13 @@ fn format_quote_block(quote: &QuotedReferenceInput) -> Vec<String> {
             out
         }
         "diff" => {
-            let header = format_path_location_header(quote, true);
+            let header = format_path_location_header(quote, true, path_override);
             let mut out = vec![header];
             out.extend(format_fenced_code(&quote.text, "diff"));
             out
         }
         "doc" => {
-            let path = quote.path.as_deref().unwrap_or("");
+            let path = path_override.or(quote.path.as_deref()).unwrap_or("");
             let header = match quote.location.as_deref() {
                 Some(loc) if !loc.is_empty() => format!("`{path} · {loc}`"),
                 _ => format!("`{path}`"),
@@ -1677,8 +1732,12 @@ fn short_role_tag(role: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn format_path_location_header(quote: &QuotedReferenceInput, is_diff: bool) -> String {
-    let path = quote.path.as_deref().unwrap_or("");
+fn format_path_location_header(
+    quote: &QuotedReferenceInput,
+    is_diff: bool,
+    path_override: Option<&str>,
+) -> String {
+    let path = path_override.or(quote.path.as_deref()).unwrap_or("");
     let line_part = match (quote.line_start, quote.line_end) {
         (Some(start), Some(end)) if end > start => format!(":L{start}-L{end}"),
         (Some(start), _) => format!(":L{start}"),
@@ -2215,7 +2274,8 @@ pub(crate) fn set_codex_workspace_mentions(payload: &mut Value, mentions: Vec<Va
 }
 
 /// 统一规范化工作区物理路径用于 Codex mention 去重与历史编辑剥离比对：
-/// 先转换 Windows `\\?\UNC\` → `//` 再剥 `\\?\`，统一斜杠为 `/` 并去尾 `/`，Windows 下忽略大小写。
+/// 先转换 Windows `\\?\UNC\` → `//` 再剥 `\\?\`，统一斜杠为 `/` 并去尾 `/`；
+/// 统一忽略大小写将 `//wsl.localhost/<distro>/...` 与 `//wsl$/<distro>/...` 归一为 `//wsl/<distro_lower>/...`，Windows 下忽略大小写。
 pub(crate) fn normalize_mention_cmp_path(raw: &str) -> String {
     let trimmed = raw.trim();
     let stripped = if let Some(unc) = trimmed
@@ -2234,6 +2294,29 @@ pub(crate) fn normalize_mention_cmp_path(raw: &str) -> String {
         trimmed.to_owned()
     };
     let unified = stripped.replace('\\', "/").trim_end_matches('/').to_owned();
+    let lower = unified.to_ascii_lowercase();
+    let wsl_rest = if lower.starts_with("//wsl.localhost/") {
+        Some(&unified["//wsl.localhost/".len()..])
+    } else if lower.starts_with("//wsl$/") {
+        Some(&unified["//wsl$/".len()..])
+    } else {
+        None
+    };
+    if let Some(rest) = wsl_rest {
+        let mut iter = rest.splitn(2, '/');
+        let distro = iter.next().unwrap_or("").to_ascii_lowercase();
+        let tail = iter.next().unwrap_or("");
+        if !distro.is_empty() {
+            let norm = if tail.is_empty() {
+                format!("//wsl/{distro}")
+            } else if cfg!(windows) {
+                format!("//wsl/{distro}/{}", tail.to_ascii_lowercase())
+            } else {
+                format!("//wsl/{distro}/{tail}")
+            };
+            return norm;
+        }
+    }
     if cfg!(windows) {
         unified.to_ascii_lowercase()
     } else {
@@ -2269,7 +2352,7 @@ fn is_inline_mention_left_boundary(ch: char) -> bool {
         )
 }
 
-fn is_inline_mention_unquoted_stop(ch: char) -> bool {
+pub(crate) fn is_inline_mention_unquoted_stop(ch: char) -> bool {
     ch.is_whitespace()
         || matches!(
             ch,
@@ -2305,7 +2388,7 @@ fn is_inline_mention_unquoted_stop(ch: char) -> bool {
         )
 }
 
-fn strip_unquoted_mention_tail(raw: &str) -> &str {
+pub(crate) fn strip_unquoted_mention_tail(raw: &str) -> &str {
     let mut s = raw;
     loop {
         if let Some(stripped) = s.strip_suffix('/').or_else(|| s.strip_suffix('\\')) {
@@ -2331,13 +2414,18 @@ fn strip_unquoted_mention_tail(raw: &str) -> &str {
     s
 }
 
-/// 统一行内 `@path` 工作区文件/目录提及提取器（用户选择方案 A）：
-/// - 跳过 fenced code block（```` ``` ````）与行内反引号代码段（`` `...` ``）；
-/// - `@` 左侧必须为文本起始、空白或允许分隔符（`([{\u{FF08}\u{3010}，。、；：！？,;:!?`），排除邮箱等标识符内 `@`；
-/// - 支持带引号 `@"path with spaces"`（非跨行，支持 `\"` / `\\` 转义还原）与无引号 `@relative/path`（剥离末尾误粘连标点及目录尾 `/`）；
-/// - 全部候选经 `validate_workspace_relative_path` 严格过滤，非法路径静默跳过不报错，按出现顺序去重，上限 32 条。
-/// 同步核对：assets/harness/features/composer/file-mentions.js（保持前后端提取边界与剥离规则 1:1 同构）。
-pub(crate) fn extract_inline_workspace_mentions(text: &str) -> Vec<String> {
+/// 行内 `@path` 提及在正文中的字节级语法跨度（已跳过围栏代码块、行内代码与非词界 `@`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlineMentionSpan {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub raw_path: String,
+    pub is_quoted: bool,
+}
+
+/// 扫描正文中全部语法合法的 `@path` 跨度（带引号 `@"..."` 与无引号 `@...`），
+/// 供 `extract_inline_workspace_mentions`、`extract_inline_absolute_workspace_mentions` 与跨项目精确重写共用同一扫描器。
+pub(crate) fn scan_inline_mention_spans(text: &str) -> Vec<InlineMentionSpan> {
     if !text.contains('@') {
         return Vec::new();
     }
@@ -2345,10 +2433,9 @@ pub(crate) fn extract_inline_workspace_mentions(text: &str) -> Vec<String> {
     let len = bytes.len();
     let mut i = 0usize;
     let mut at_line_start = true;
-    let mut results = Vec::new();
-    let mut seen = HashSet::new();
+    let mut spans = Vec::new();
 
-    while i < len && results.len() < MAX_INLINE_WORKSPACE_MENTIONS {
+    while i < len {
         // 1. 行首围栏代码块（```...```）整体跳过，不提取代码块内部的 @ 注解或示例路径（对齐 CommonMark 最多 3 空格缩进）。
         if at_line_start {
             let mut probe = i;
@@ -2438,7 +2525,6 @@ pub(crate) fn extract_inline_workspace_mentions(text: &str) -> Vec<String> {
                     .is_some_and(is_inline_mention_left_boundary);
             if left_ok && i + 1 < len {
                 if bytes[i + 1] == b'"' {
-                    // 带引号形式 @"path with spaces"（不允许跨行，支持 \" / \\ 转义还原）
                     let mut cursor = i + 2;
                     let mut unescaped = String::new();
                     let mut closed = false;
@@ -2469,22 +2555,20 @@ pub(crate) fn extract_inline_workspace_mentions(text: &str) -> Vec<String> {
                         cursor += ch.len_utf8();
                     }
                     if closed {
-                        let trimmed = unescaped.trim_end_matches(['/', '\\']);
-                        if let Ok(valid) = validate_workspace_relative_path(trimmed)
-                            && seen.insert(valid.clone())
-                        {
-                            results.push(valid);
-                        }
+                        spans.push(InlineMentionSpan {
+                            start_byte: i,
+                            end_byte: cursor,
+                            raw_path: unescaped,
+                            is_quoted: true,
+                        });
                         i = cursor;
                         at_line_start = false;
                         continue;
                     }
-                    // 未闭合引号不吞掉同行或下一行合法提及，与前端一致仅跳过当前 `@` 继续扫描
                     i += 1;
                     at_line_start = false;
                     continue;
                 } else {
-                    // 无引号形式 @relative/path
                     let mut cursor = i + 1;
                     while cursor < len {
                         let ch = text[cursor..].chars().next().unwrap();
@@ -2495,11 +2579,20 @@ pub(crate) fn extract_inline_workspace_mentions(text: &str) -> Vec<String> {
                     }
                     let raw_candidate = &text[i + 1..cursor];
                     let cleaned = strip_unquoted_mention_tail(raw_candidate);
-                    if !cleaned.is_empty()
-                        && let Ok(valid) = validate_workspace_relative_path(cleaned)
-                        && seen.insert(valid.clone())
-                    {
-                        results.push(valid);
+                    if !cleaned.is_empty() {
+                        // 保留目录尾随 `/`（若紧跟在 cleaned 之后），但不把紧跟的标点纳入替换跨度。
+                        let mut token_end = i + 1 + cleaned.len();
+                        while token_end < cursor
+                            && matches!(bytes[token_end], b'/' | b'\\')
+                        {
+                            token_end += 1;
+                        }
+                        spans.push(InlineMentionSpan {
+                            start_byte: i,
+                            end_byte: token_end,
+                            raw_path: text[i + 1..token_end].to_owned(),
+                            is_quoted: false,
+                        });
                     }
                     i = cursor;
                     at_line_start = false;
@@ -2516,6 +2609,128 @@ pub(crate) fn extract_inline_workspace_mentions(text: &str) -> Vec<String> {
         i += ch.len_utf8();
     }
 
+    spans
+}
+
+/// 统一行内 `@path` 工作区文件/目录提及提取器（用户选择方案 A）：
+/// - 跳过 fenced code block（```` ``` ````）与行内反引号代码段（`` `...` ``）；
+/// - `@` 左侧必须为文本起始、空白或允许分隔符（`([{\u{FF08}\u{3010}，。、；：！？,;:!?`），排除邮箱等标识符内 `@`；
+/// - 支持带引号 `@"path with spaces"`（非跨行，支持 `\"` / `\\` 转义还原）与无引号 `@relative/path`（剥离末尾误粘连标点及目录尾 `/`）；
+/// - 全部候选经 `validate_workspace_relative_path` 严格过滤，非法路径静默跳过不报错，按出现顺序去重，上限 32 条。
+/// 同步核对：assets/harness/features/composer/file-mentions.js（保持前后端提取边界与剥离规则 1:1 同构）。
+pub(crate) fn extract_inline_workspace_mentions(text: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    for span in scan_inline_mention_spans(text) {
+        if results.len() >= MAX_INLINE_WORKSPACE_MENTIONS {
+            break;
+        }
+        let trimmed = span.raw_path.trim_end_matches(['/', '\\']);
+        if let Ok(valid) = validate_workspace_relative_path(trimmed)
+            && seen.insert(valid.clone())
+        {
+            results.push(valid);
+        }
+    }
+    results
+}
+
+fn normalize_inline_absolute_mention_path(raw: &str) -> Option<String> {
+    let value = raw.trim_end_matches(['/', '\\']);
+    if value.is_empty() || value.len() > 1024 {
+        return None;
+    }
+    if value.chars().any(|c| c.is_control() || c == '\u{200b}')
+        || value.starts_with(char::is_whitespace)
+        || value.ends_with(char::is_whitespace)
+    {
+        return None;
+    }
+    let unified = value.replace('\\', "/");
+    let lower = unified.to_ascii_lowercase();
+    // 排除应用上传暂存目录，避免历史编辑误删外部上传附件的 UserInput::Mention。
+    if ["/staged-input-files/", "/desktop-input-files/", "/remote-input-files/", "/input-files/"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return None;
+    }
+    let bytes = unified.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let rest = &unified[3..];
+        if rest.contains(':') {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for seg in rest.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." || seg.eq_ignore_ascii_case(".git") || seg.ends_with([' ', '.']) {
+                return None;
+            }
+            parts.push(seg);
+        }
+        return (!parts.is_empty())
+            .then(|| format!("{}:/{}", (bytes[0] as char).to_ascii_uppercase(), parts.join("/")));
+    }
+    let wsl_unc = if lower.starts_with("//wsl.localhost/") {
+        Some(("wsl.localhost", &unified["//wsl.localhost/".len()..]))
+    } else if lower.starts_with("//wsl$/") {
+        Some(("wsl$", &unified["//wsl$/".len()..]))
+    } else {
+        None
+    };
+    if let Some((host, rest)) = wsl_unc {
+        let mut iter = rest.splitn(2, '/');
+        let distro = iter.next().unwrap_or("");
+        let tail = iter.next().unwrap_or("");
+        if distro.is_empty() || distro == "." || distro == ".." || tail.is_empty() || tail.contains(':') {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for seg in tail.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." || seg.eq_ignore_ascii_case(".git") || seg.ends_with([' ', '.']) {
+                return None;
+            }
+            parts.push(seg);
+        }
+        return (!parts.is_empty()).then(|| format!("//{host}/{distro}/{}", parts.join("/")));
+    }
+    if unified.starts_with('/') && !unified.starts_with("//") && !unified.contains(':') {
+        let mut parts = Vec::new();
+        for seg in unified[1..].split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." || seg.eq_ignore_ascii_case(".git") || seg.ends_with([' ', '.']) {
+                return None;
+            }
+            parts.push(seg);
+        }
+        return (!parts.is_empty()).then(|| format!("/{}", parts.join("/")));
+    }
+    None
+}
+
+/// 提取正文中的合法跨项目绝对路径 `@path` 提及（Windows 盘符、WSL UNC、POSIX 绝对路径，排除上传暂存目录），
+/// 供 Codex `editMessage` 在删除旧跨项目 `@file` 时同步清除对应的旧 `UserInput::Mention`。
+pub(crate) fn extract_inline_absolute_workspace_mentions(text: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    for span in scan_inline_mention_spans(text) {
+        if results.len() >= MAX_INLINE_WORKSPACE_MENTIONS {
+            break;
+        }
+        if let Some(norm) = normalize_inline_absolute_mention_path(&span.raw_path)
+            && seen.insert(norm.clone())
+        {
+            results.push(norm);
+        }
+    }
     results
 }
 
@@ -2553,6 +2768,7 @@ mod tests {
             label: Some("AI 回复".into()),
             source_message_id: Some("msg-1".into()),
             source_thread_id: None,
+            source_project_id: None,
             path: None,
             line_start: None,
             line_end: None,
@@ -2578,6 +2794,7 @@ mod tests {
                 label: None,
                 source_message_id: None,
                 source_thread_id: None,
+                source_project_id: None,
                 path: Some("src/lib.rs".into()),
                 line_start: Some(10),
                 line_end: Some(12),
@@ -2851,6 +3068,7 @@ mod tests {
                 label: None,
                 source_message_id: None,
                 source_thread_id: None,
+                source_project_id: None,
                 path: Some("crates/elves-harness/src/lib.rs".into()),
                 line_start: None,
                 line_end: None,
@@ -2878,6 +3096,7 @@ mod tests {
                 label: None,
                 source_message_id: None,
                 source_thread_id: None,
+                source_project_id: None,
                 path: Some("src/main.rs".into()),
                 line_start: Some(1),
                 line_end: Some(2),
@@ -2999,6 +3218,7 @@ mod tests {
                     label: None,
                     source_message_id: None,
                     source_thread_id: None,
+                    source_project_id: None,
                     path: Some("src/alias.rs".into()),
                     line_start: None,
                     line_end: None,

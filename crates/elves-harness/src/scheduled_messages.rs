@@ -464,12 +464,41 @@ impl ScheduledMessages {
         if prompt.trim().is_empty() && !has_attachments || prompt.len() > MAX_PROMPT_BYTES {
             return Err(ApiError::new(400, "消息不能为空或超过 128 KiB").into());
         }
-        if let Some(quotes) = payload.get("quotes") {
-            let parsed = super::quote_refs::parse_and_validate_quotes(quotes)?;
-            if !parsed.is_empty() {
-                // 预检引用组装后不超 128 KiB 且不与 /goal 目标模式冲突，避免定时到期才失败。
-                let _ = super::quote_refs::assemble_message(prompt, parsed, None)?;
+        let mut parsed_quotes = if let Some(quotes) = payload.get("quotes") {
+            super::quote_refs::parse_and_validate_quotes(quotes)?
+        } else {
+            Vec::new()
+        };
+        // 创建定时消息时前置校验跨项目 `@file` 与工作区引用的合法性及展开后 128 KiB 上限，
+        // 避免非法跨项目路径或展开超长直到到期派发才报错；仍保存原载荷供撤回编辑与到期重解析。
+        let cross = Box::pin(controller.resolve_cross_project_paths(
+            payload,
+            &parsed_quotes,
+            authorization,
+        ))
+        .await?;
+        let effective_prompt = if cross.has_display_paths() {
+            let rewritten = super::controller_dispatch::rewrite_cross_project_mentions_in_prompt(
+                prompt,
+                payload,
+                &cross,
+                &mut parsed_quotes,
+            )?;
+            if rewritten.len() > MAX_PROMPT_BYTES {
+                return Err(ApiError::new(400, "跨项目路径展开后消息超过 128 KiB").into());
             }
+            rewritten
+        } else {
+            prompt.to_owned()
+        };
+        if !parsed_quotes.is_empty() {
+            // 预检引用组装后不超 128 KiB 且不与 /goal 目标模式冲突，避免定时到期才失败。
+            let _ = super::quote_refs::assemble_message_with_cross_project_paths(
+                &effective_prompt,
+                parsed_quotes,
+                None,
+                cross.has_display_paths().then_some(cross.display_map()),
+            )?;
         }
         // 用户确认方案 A（2026-12-01）：Antigravity 定时消息创建阶段前置拦截非法 /goal 控制子命令，避免到期派发才报错；
         // 临时侧边同时前置拦截 `/goal <目标>`，与实时发送边界一致。
@@ -601,11 +630,17 @@ impl ScheduledMessages {
         if let Some(reason) = edit_block(message) {
             return Err(ApiError::new(409, reason));
         }
-        // OPT-011：含引用内容的定时消息必须走新版完整撤回编辑（withdrawScheduledMessage），禁止旧版原位只改 prompt 造成与 quotes 撕裂。
-        if super::quote_refs::has_quotes(&message.payload) {
+        // OPT-011 + 跨项目单草稿：含引用或结构化行内提及（fileMentions / inlineQuotes / skills）的定时消息
+        // 必须走新版完整撤回编辑（withdrawScheduledMessage），禁止旧版原位只改 prompt 导致与旧 composerDraft 撕裂。
+        let has_structured_draft = ["fileMentions", "inlineQuotes", "skills"].iter().any(|key| {
+            message.payload["composerDraft"][key]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        });
+        if super::quote_refs::has_quotes(&message.payload) || has_structured_draft {
             return Err(ApiError::new(
                 409,
-                "含引用内容的定时消息请刷新页面后重新编辑",
+                "含引用、文件提及或 Skill 的定时消息请刷新页面后重新编辑",
             ));
         }
         // 保留旧版页面的原位更新接口；新版页面走完整撤回。两条路径均核对版本并与到期认领共用锁。

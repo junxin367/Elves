@@ -59,6 +59,8 @@ pub(super) struct Projection {
     related_versions: HashMap<String, u64>,
     /// 新事件入队时的实时唤醒信号，供 Harness 事件直推循环零等待转发（消除 650ms 轮询攒批）。
     event_notify: Arc<tokio::sync::Notify>,
+    /// 最近一次原生 `project/list` 返回的本地项目根目录纯内存快照（供跨项目文件边界校验零 RPC 读取）。
+    pub native_project_roots: Vec<std::path::PathBuf>,
 }
 
 impl Default for Projection {
@@ -93,6 +95,7 @@ impl Default for Projection {
             notification_sequence: 0,
             related_versions: HashMap::new(),
             event_notify: Arc::new(tokio::sync::Notify::new()),
+            native_project_roots: Vec::new(),
         }
     }
 }
@@ -163,6 +166,45 @@ impl Projection {
 
     pub fn is_deleted(&self, id: &str) -> bool {
         self.deleted_threads.contains(id)
+    }
+
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden_threads.contains(id)
+    }
+
+    /// 缓存原生 `project/list` 返回的本地项目根目录，供跨项目文件只读核验与历史编辑 mention 保留零 RPC 消费。
+    /// 原生 `project/list` 的 `roots` 数组元素为 `{ "path": "<abs_path>" }` 对象（同时兼容纯字符串格式）。
+    pub fn record_native_project_roots(&mut self, projects: &[Value]) {
+        let mut roots = Vec::new();
+        let mut seen = HashSet::new();
+        for project in projects {
+            let mut candidates: Vec<&str> = Vec::new();
+            if let Some(cwd) = project["cwd"].as_str() {
+                candidates.push(cwd);
+            }
+            if let Some(arr) = project["roots"].as_array() {
+                for entry in arr {
+                    if let Some(p) = entry["path"].as_str().or_else(|| entry.as_str()) {
+                        candidates.push(p);
+                    }
+                }
+            }
+            for raw in candidates {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.contains('\0') {
+                    continue;
+                }
+                let path = std::path::PathBuf::from(trimmed);
+                if !path.is_absolute() {
+                    continue;
+                }
+                let key = trimmed.replace('\\', "/").to_ascii_lowercase();
+                if seen.insert(key) {
+                    roots.push(path);
+                }
+            }
+        }
+        self.native_project_roots = roots;
     }
 
     /// 活跃主会话/子智能体的工作目录内存快路径：仅在未删除、未隐藏且已同步非空 cwd 时命中，

@@ -72,3 +72,78 @@ export function localFileReference(value, explicit = false, allowFilename = fals
       && !/^(?:README|LICENSE|Dockerfile|Makefile|Cargo\.lock|\.gitignore|\.env)$/u.test(name)) return null;
   return { path, name, line: Number.isSafeInteger(line) && line <= 1000000 ? line : null };
 }
+
+// 严格识别受限 WSL UNC 跨项目文件路径（仅放行 //wsl.localhost/<distro>/... 与 //wsl$/<distro>/...，
+// 保持 localFileReference 对普通协议相对 URL //example.com/... 的拦截不变）。
+export function normalizeWslUncFileReference(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw || raw.length > 1024 || /[\u0000-\u001f\u007f\u200b?#<>"`]/u.test(raw)) return null;
+  const unified = raw.replace(/[\\/]+$/, "").replaceAll("\\", "/");
+  const match = /^\/\/(wsl\.localhost|wsl\$)\/([^/]+)\/(.+)$/i.exec(unified);
+  if (!match) return null;
+  const host = match[1].toLowerCase();
+  const distro = match[2];
+  const rest = match[3];
+  if (!distro || distro === "." || distro === ".." || rest.includes(":")) return null;
+  const parts = [];
+  for (const segment of rest.split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === ".." || segment.toLowerCase() === ".git" || /[ .]$/.test(segment)) return null;
+    parts.push(segment);
+  }
+  if (!parts.length) return null;
+  const path = `//${host}/${distro}/${parts.join("/")}`;
+  return { path, name: parts.at(-1), line: null };
+}
+
+// 行内 `@path` 提及的工作区相对路径单源规范化（不含盘符/冒号/绝对前缀、`..`、`.git` 与非法控制字符），
+// 供 markdown-renderer、markdown 气泡绑定与 local-files 共用，杜绝多处平行正则漂移。
+export function normalizeWorkspaceMentionRelativePath(raw) {
+  const value = String(raw ?? "");
+  if (!value || value.length > 1024) return "";
+  if (/[\u0000-\u001f\u007f\u200b]/u.test(value) || /^\s|\s$/u.test(value)) return "";
+  if (value.startsWith("/") || value.startsWith("\\") || value.includes(":")) return "";
+  const parts = [];
+  for (const segment of value.replaceAll("\\", "/").split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === ".." || segment.toLowerCase() === ".git" || /[ .]$/.test(segment)) return "";
+    parts.push(segment);
+  }
+  return parts.join("/");
+}
+
+// 跨项目 `@path` 绝对路径单源规范化（覆盖 Windows 盘符、受限 WSL UNC 与 POSIX 绝对路径）：
+// 统一拦截 ?/#/<>"`、`..`、`.git` 与控制字符，确保气泡渲染、DOMPurify、点击/右键绑定与 Codex Mention 去重 100% 同源。
+export function normalizeAbsoluteMentionPath(raw) {
+  const value = String(raw ?? "");
+  if (!value || value.length > 1024) return "";
+  if (/[\u0000-\u001f\u007f\u200b?#<>"`]/u.test(value) || /^\s|\s$/u.test(value)) return "";
+  const stripped = value.replace(/[\\/]+$/, "");
+  if (!stripped) return "";
+  const wslUnc = normalizeWslUncFileReference(stripped);
+  if (wslUnc) return wslUnc.path;
+  const unified = stripped.replaceAll("\\", "/");
+  const winMatch = /^([a-zA-Z]):\/(.+)$/.exec(unified);
+  if (winMatch) {
+    const drive = winMatch[1].toUpperCase();
+    const rest = winMatch[2];
+    if (rest.includes(":")) return "";
+    const parts = [];
+    for (const segment of rest.split("/")) {
+      if (!segment || segment === ".") continue;
+      if (segment === ".." || segment.toLowerCase() === ".git" || /[ .]$/.test(segment)) return "";
+      parts.push(segment);
+    }
+    return parts.length ? `${drive}:/${parts.join("/")}` : "";
+  }
+  if (unified.startsWith("/") && !unified.startsWith("//") && !unified.includes(":")) {
+    const parts = [];
+    for (const segment of unified.slice(1).split("/")) {
+      if (!segment || segment === ".") continue;
+      if (segment === ".." || segment.toLowerCase() === ".git" || /[ .]$/.test(segment)) return "";
+      parts.push(segment);
+    }
+    return parts.length ? `/${parts.join("/")}` : "";
+  }
+  return "";
+}

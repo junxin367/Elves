@@ -258,6 +258,7 @@ fn file_reference_path(cwd: &Path, requested: &str) -> String {
 }
 
 async fn resolve_file(
+    state: &WebState,
     root: &Path,
     metadata: &Value,
     payload: &Value,
@@ -266,8 +267,9 @@ async fn resolve_file(
     let Some(requested) = requested_file(payload)? else {
         return Ok(None);
     };
-    // 相对路径统一经 workspace::PathBase::SessionCwd 以当前会话工作目录解析；绝对路径及 WSL 映射沿用项目/所属引擎边界。
-    let (root, relative) = super::workspace::resolve_file_target_with_base(
+    // 相对路径统一经 workspace::PathBase::SessionCwd 以当前会话工作目录解析；绝对路径及 WSL 映射沿用项目/所属引擎/已登记本地项目边界。
+    let (root, relative, _) = super::workspace::resolve_file_target_with_registered_projects(
+        state,
         root.to_owned(),
         metadata,
         requested,
@@ -540,7 +542,7 @@ pub(super) async fn targets_value(
         .map_err(super::authorization_error)?;
     let identity = identity(&payload, false)?;
     let (root, metadata) = super::workspace_file_context(state, &identity, &authorization).await?;
-    let file = resolve_file(&root, &metadata, &payload, &authorization).await?;
+    let file = resolve_file(state, &root, &metadata, &payload, &authorization).await?;
     // 文件级「打开方式」不含会话 CLI 与 WSL 系统入口，仅目录/会话级菜单才解析 WSL 身份与会话占用状态。
     let wsl_shell = if file.is_none() {
         wsl_shell_context(&identity, &metadata)
@@ -682,7 +684,7 @@ pub(super) async fn dispatch(
     };
     let target = payload["target"].as_str().expect("validated target");
     let (root, metadata) = super::workspace_file_context(&state, &identity, authorization).await?;
-    let file = resolve_file(&root, &metadata, &payload, authorization).await?;
+    let file = resolve_file(&state, &root, &metadata, &payload, authorization).await?;
     let mut result = json!({"ok": true, "root": display_path(&root), "target": target});
     if let Some(file) = &file {
         result["path"] = json!(file.requested);

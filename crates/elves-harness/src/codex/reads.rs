@@ -173,6 +173,9 @@ impl CodexHarness {
             }
             params["cursor"] = json!(cursor);
         }
+        if method == "project/list" {
+            self.projection.write().await.record_native_project_roots(&all);
+        }
         Ok(all)
     }
 

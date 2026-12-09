@@ -46,7 +46,7 @@ export function restoreStoredPending() {
           && (stored.action !== "withdrawScheduledMessage" || Number.isSafeInteger(stored.payload.expectedUpdatedAtMs))
         : stored.action === "setPermissions" ? typeof stored.payload?.threadId === "string"
         : ["send", "create", "editMessage", "setGoal"].includes(stored.action)
-          && typeof stored.payload?.prompt === "string" && validSkillSelection(stored.payload.skills)
+          && typeof stored.payload?.prompt === "string" && validSkillSelection(stored.payload.skills, { allowUnresolved: false })
           && (stored.action !== "setGoal" || stored.payload.goalMode === true && typeof stored.payload.threadId === "string")
           && (stored.payload.goalMode !== true || goalComposerAction(stored.action, stored.payload)
             && (validGoalComposerDraft(stored.draft) || typeof stored.recoveryRef === "string")))

@@ -704,7 +704,7 @@ export const markdownSource = await readFile(new URL("../../assets/harness/markd
 
 // 旧回归用例只加载待测函数；补齐来自真实页面源码的后端上下文，默认仍使用 Codex。
 export const backendHelpers = ((sourceSection("function ava", "function new") + "\n" + sourceSection("function applySessionCatalog(")) + (sourceSection("function rememberPer", "let modelsRetryAt =") + "\n" + sourceSection("async function loadI"))
-  + (sourceSection("function claudeThrea", "function pri") + "\n" + sourceSection("function claudeC", "function thr") + "\n" + sourceSection("function newChatBack")) + sourceSection("function newDraftKey(", "function snapshotDraft(")
+  + (sourceSection("function claudeThrea", "function pri") + "\n" + sourceSection("function claudeC", "function thr") + "\n" + sourceSection("function newChatBack")) + sourceSection("const NEW_DRAFT_KEY =", "function snapshotDraft(")
   + sourceSection("function modelContext(", "function syncBackendModels("))
   + (sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue("));
 
@@ -718,6 +718,11 @@ export const vm = {
       sessionInstances: [{ id: "codex:local", backend: "codex", label: "Codex · 本机", ready: true, legacyDefault: true },
         { id: "claude:wsl:test", backend: "claude", label: "Claude · WSL · test", ready: true, legacyDefault: true }],
       drafts: new Map(), attachmentDrafts: new Map(), retiredSendPayloads: new WeakSet(),
+      draftPermissionChoices: new Map(), draftPermissionBackends: new Map(),
+      deleteDraft() {},
+      inputDraftEmpty: draft => !draft?.text && !draft?.skills?.length && !draft?.fileMentions?.length
+        && !draft?.inlineQuotes?.length && !draft?.attachments?.length && !draft?.quotes?.length
+        && !draft?.goalMode && !draft?.scheduledAtMs && !draft?.permissionMode,
       session: null, stream: null, EventSource: { OPEN: 1 }, modelsScope: "codex", modelLoadError: "",
       modelDefaults: {}, modelChoiceVersion: 0, goalVersion: 0, notifiedGoal: null,
       renderClaudeControlNotices() {},

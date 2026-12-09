@@ -1,7 +1,10 @@
 // 在系统默认浏览器中打开会话工作区内的本机文件。
 
 import { desktopWindowBridge, isAndroidContainer, openAndroidBrowser } from "../platform.js";
-import { localFileReference } from "../file-reference.js";
+import {
+  localFileReference,
+  normalizeAbsoluteMentionPath
+} from "../file-reference.js";
 import { isOpenableSkillPath, normalizeSkillFilePath } from "../skill-path.js";
 import { openWorkspacePreviewWindow } from "../workspace-preview.js";
 import { notice } from "../ui/notice.js";
@@ -65,7 +68,11 @@ export async function openLocalFileInBrowser(path, threadIdOverride = null, proj
 // Markdown 中的本机文件链接通过页面事件交给系统默认浏览器打开。
 export function installLocalFileOpenListener() {
   window.addEventListener("elves-open-local-file", event => {
-    openLocalFileInBrowser(event.detail?.path);
+    openLocalFileInBrowser(
+      event.detail?.path,
+      event.detail?.threadId || null,
+      event.detail?.projectId || null
+    );
   });
 }
 
@@ -907,11 +914,13 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     return !readMainSessionState().creating && readMainSessionState().selectedId === sourceId ? localFileMenuOwner() : null;
   };
   const owns = owner => !!owner && currentOwner()?.key === owner.key;
-  // 统一解析可执行文件引用：兼容标准本地路径与行内 `@path` 提及的工作区相对路径（含根目录单文件名如 README.md / Cargo.toml），
-  // 通过 normalizeWorkspaceRelativePath 严格拦截绝对路径、盘符、冒号、..、.git 与非法控制字符。
+  // 统一解析可执行文件引用：复用 file-reference.js 单源校验（标准本地路径、跨项目绝对路径/受限 WSL UNC 与工作区相对路径），
+  // 保持普通公网协议相对 URL（//example.com/...）与非法路径的严格拦截。
   const resolveActionableFileReference = path => {
     const standard = localFileReference(path, true, false, { decode: false });
     if (standard) return standard;
+    const abs = normalizeAbsoluteMentionPath(path);
+    if (abs) return { path: abs, name: abs.split("/").at(-1) || abs, line: null };
     if (typeof normalizeWorkspaceRelativePath === "function") {
       const normalized = normalizeWorkspaceRelativePath(path);
       if (normalized) return { path: normalized, name: normalized.split("/").at(-1) || normalized, line: null };
@@ -1018,9 +1027,11 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
           triggerNode?.closest?.(".session-tools-screen") && !triggerNode?.closest?.(".workspace-reader")
         );
         const isDir = info?.isDirectory === true || capabilities?.kind === "directory";
+        const sourceProjectId = String(owner?.item?.projectId || "").trim();
         const res = targetPane.composer.insertFileMention({
           path: relPath,
-          isDir
+          isDir,
+          ...(sourceProjectId ? { projectId: sourceProjectId } : {})
         }, {
           focus: !inMobileFullScreen,
           expandApproval: !inMobileFullScreen

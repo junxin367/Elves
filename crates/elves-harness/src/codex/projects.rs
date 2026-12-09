@@ -305,6 +305,72 @@ impl CodexHarness {
         )
     }
 
+    /// 返回当前已登记的全部本地项目工作目录根路径，供跨项目文件气泡在严格边界内只读校验。
+    pub(crate) async fn registered_local_project_roots(&self) -> Vec<std::path::PathBuf> {
+        let mut roots = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push_root = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return;
+            }
+            let path = std::path::PathBuf::from(trimmed);
+            if !path.is_absolute() {
+                return;
+            }
+            let key = trimmed.replace('\\', "/").to_ascii_lowercase();
+            if seen.insert(key) {
+                roots.push(path);
+            }
+        };
+        {
+            let store = self.store_read();
+            for project in store.0.local_projects.values() {
+                if let Some(cwd) = project["cwd"].as_str() {
+                    push_root(cwd);
+                }
+                if let Some(list) = project["roots"].as_array() {
+                    for entry in list.iter().filter_map(Value::as_str) {
+                        push_root(entry);
+                    }
+                }
+            }
+        }
+        if let Ok(prefs) = self.project_preferences().await {
+            for project in prefs.saved.values() {
+                for entry in &project.roots {
+                    push_root(entry);
+                }
+            }
+        }
+        // 顺带纳入内存 projection 中已缓存的原生 project/list 根目录与未删除/未隐藏/未关闭的活跃线程目录（零 RPC、绝不触发 Codex 冷启动）。
+        {
+            let projection = self.projection.read().await;
+            for root in &projection.native_project_roots {
+                if let Some(raw) = root.to_str() {
+                    push_root(raw);
+                }
+            }
+            for (id, thread) in &projection.threads {
+                if projection.is_deleted(id) || projection.is_hidden(id) {
+                    continue;
+                }
+                if let Some(cwd) = thread["cwd"].as_str() {
+                    push_root(cwd);
+                }
+            }
+            for (id, side) in &projection.sides.threads {
+                if side.closed || side.expired || projection.is_deleted(id) {
+                    continue;
+                }
+                if let Some(cwd) = side.metadata["cwd"].as_str() {
+                    push_root(cwd);
+                }
+            }
+        }
+        roots
+    }
+
     pub(crate) async fn merge_local_projects(&self, mut projects: Vec<Value>) -> Vec<Value> {
         let store = self.store_read();
         for (id, local) in &store.0.local_projects {
@@ -385,6 +451,7 @@ impl CodexHarness {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<(String, String)> {
         self.runtime.invalidate_read("project/list").await;
+        self.projection.write().await.native_project_roots.clear();
         let context = self.workspace_context(&json!({"projectId":id})).await?;
         let cwd = required(&context, "cwd")?.to_owned();
         if let Some(server_id) = context["serverProjectId"].as_str() {
@@ -464,6 +531,7 @@ impl CodexHarness {
             ));
         }
         self.runtime.invalidate_read("project/list").await;
+        self.projection.write().await.native_project_roots.clear();
         Ok((cwd, server_id))
     }
 }

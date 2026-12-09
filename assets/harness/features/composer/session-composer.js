@@ -15,7 +15,7 @@ import { createWorkspaceBranch } from "../../session-files.js";
 import { loadModels } from "../../core/actions.js";
 import { registerOverlay } from "../../core/overlay-coordinator.js";
 import { canPaneTakeFocus, setFocusedConversationPane } from "../../core/pane-registry.js";
-import { connected, pageLeaving, session } from "../../core/state.js";
+import { connected, pageLeaving, session, sidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { createButton } from "../../ui/button.js";
 import { copyRichContent, copyText } from "../../ui/clipboard.js";
@@ -791,6 +791,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       isReadOnly: () => isPromptReadOnly(),
       allowSkills: () => true,
       allowedSkillBackend: () => activePaneBackend(),
+      resolveProjectName: pid => (pid ? ((sidebar?.projects || []).find(p => p?.id === pid)?.name || "") : ""),
+      getCurrentProjectId: () => (isCreating() ? String(projectSelect?.value || "").trim() : ""),
       onDocChanged: ({ extracted, isHistoryStep, inputType, composing, syncSource }) => {
         state.selectedSkills = extracted.skills;
         state.selectedFileMentions = Array.isArray(extracted.fileMentions) ? extracted.fileMentions : [];
@@ -1216,6 +1218,12 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (!normalized) {
       return { ok: false, quotes: state.quotedReferences, duplicate: false, error: "所选内容为空或不支持引用" };
     }
+    // 用户要求对齐 Codex App：新建会话切项目保留工作区引用且不错指，插入时记录来源项目 ID 供跨项目预览与服务端安全解析。
+    if (isCreating() && !normalized.sourceProjectId
+        && ["file", "diff", "doc", "workspaceFile"].includes(normalized.kind)) {
+      const currentProjectId = String(projectSelect?.value || "").trim().slice(0, 160);
+      if (currentProjectId) normalized.sourceProjectId = currentProjectId;
+    }
     const usedTopChars = totalQuoteChars(state.quotedReferences || []);
     const usedInlineChars = totalQuoteChars(state.selectedInlineQuotes || []);
     const incomingChars = [...String(normalized.text || "")].length;
@@ -1336,12 +1344,15 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const isDir = typeof raw === "object" && raw !== null
       ? Boolean(raw.isDir === true || raw.isDirHint === true || raw.kind === "directory" || raw.kind === "dir" || parsed.isDirHint)
       : parsed.isDirHint;
+    const explicitProjectId = typeof raw === "object" && raw !== null && typeof raw.projectId === "string"
+      ? raw.projectId.trim().slice(0, 160) : "";
+    const mentionProjectId = explicitProjectId || (isCreating() ? String(projectSelect?.value || "").trim().slice(0, 160) : "");
     if (expandApproval && hasActiveApprovalRequests(approvalArea)) {
       expandComposerForApprovalEditing(approvalArea);
     }
     composerScroll?.expand?.();
     const inserted = typeof insertPmFileMentionAtCaret === "function"
-      ? insertPmFileMentionAtCaret(prompt, { path: normalizedPath, isDir })
+      ? insertPmFileMentionAtCaret(prompt, { path: normalizedPath, isDir, ...(mentionProjectId ? { projectId: mentionProjectId } : {}) })
       : null;
     if (inserted?.limitReached) {
       return { ok: false, limitReached: true, error: `单条消息最多提及 ${MAX_FILE_MENTIONS} 个工作区文件或目录` };
@@ -1358,6 +1369,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
           name: normalizedPath.split("/").at(-1) || normalizedPath,
           isDir,
           unresolved: false,
+          ...(mentionProjectId ? { projectId: mentionProjectId } : {}),
           _offset: sel.start
         }
       ];
@@ -1520,6 +1532,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     });
     // 队列编辑态下不得进入 goalMode；typedGoal 已以 backendGoalReady: goalAllowed 守卫，
     // 当草稿恢复了 state.selectedGoal 但 !goalAllowed 时保持 goalMode === true，与提交侧同步禁用并展示 goalReason / quoteConflictReason。
+    // 在计算 effectivePrompt / hasSendableInput / sendBtn.disabled 前先同步 $skill 目录状态，
+    // 确保切项目降级为灰态（path === ""）或切回恢复后，当帧发送按钮禁用态立即准确刷新。
+    if (typeof menuController !== "undefined") menuController?.syncSkillMentionsFromCatalog?.();
     const goalMode = !editingQueued && (!!state.selectedGoal || !!typedGoal);
     const sliceTypedGoal = goalMode && typedGoal && !state.selectedGoal;
     const effectiveFileMentions = sliceTypedGoal
@@ -1998,19 +2013,23 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         const targetPath = normalizeFileMentionPath(fileChip.dataset?.fileMentionPath || "");
         if (targetPath) {
           const isDir = fileChip.dataset?.fileMentionDir === "true";
-          const hasWorkspace = Boolean(getThreadId() || (isCreating() && projectSelect?.value));
+          const mentionProjectId = String(fileChip.dataset?.fileMentionProjectId || "").trim().slice(0, 160);
+          const hasWorkspace = Boolean(getThreadId() || mentionProjectId || (isCreating() && projectSelect?.value));
           const openFile = typeof options?.onOpenFile === "function"
             ? options.onOpenFile
-            : ((path, line) => sessionTools?.openFile?.(path, line));
+            : ((path, line, openOpts) => sessionTools?.openFile?.(path, line, openOpts));
           menuController.closeSkillMenu();
           menuController.closeFileMentionMenu();
           if (!hasWorkspace) {
             notice("请先选择项目后再查看工作区文件");
           } else if (isDir) {
-            sessionTools?.open?.("files");
-            notice(`已打开工作区文件树：${targetPath}/`);
+            sessionTools?.open?.("files", mentionProjectId ? { projectId: mentionProjectId } : undefined);
+            const projName = mentionProjectId
+              ? ((sidebar?.projects || []).find(p => p?.id === mentionProjectId)?.name || "")
+              : "";
+            notice(`已打开工作区文件树：${projName ? `${projName} · ` : ""}${targetPath}/`);
           } else {
-            void openFile(targetPath);
+            void openFile(targetPath, undefined, mentionProjectId ? { projectId: mentionProjectId } : undefined);
           }
           return;
         }

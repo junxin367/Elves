@@ -8,10 +8,12 @@ import { api } from "../api.js";
 import { antigravityThreadId, claudeThreadId } from "../session/capabilities.js";
 import { receiptNotice } from "./receipt-context.js";
 
-export function validSkillSelection(value) {
+// 跨项目切换时新建草稿中的项目级 $skill 允许灰态降级为 path === "" 并在切回原项目后自动恢复；
+// 因此默认放行空串 path（仅要求合法字符串长度），在途发送回执载荷等强要求非空路径场景传 allowUnresolved: false。
+export function validSkillSelection(value, { allowUnresolved = true } = {}) {
   return value == null || (Array.isArray(value) && value.length <= 16 && value.every(skill =>
     skill && typeof skill.name === "string" && skill.name.length > 0 && skill.name.length <= 256
-      && typeof skill.path === "string" && skill.path.length > 0 && skill.path.length <= 4096));
+      && typeof skill.path === "string" && (allowUnresolved || skill.path.length > 0) && skill.path.length <= 4096));
 }
 export function validQueuedImageSources(value) {
   // 与 attachments.js 及服务端单条 8 张上限同步，不能在取回时把第 5 张起误判为不可编辑。

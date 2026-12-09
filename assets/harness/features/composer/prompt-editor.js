@@ -26,7 +26,8 @@ import {
   insertPmGoalAtSlash, insertPmInlineQuoteAtCaret, insertPmInlineQuoteAtRange, insertPmSkillAtSlash,
   mountProseMirrorPrompt, pastePmCodexSkills, pastePmInlineMentions, plainOffsetToPmPos, pmFileMentionNodeKey,
   pmInlineQuoteNodeKey, pmPosToPlainOffset, pmSkillNodeKey, pmTokensBeforePos, readPmSlashSnapshot,
-  removePmInlineQuoteById, resolvePmDocRange, serializePmRangeForClipboard, syncDomSelectionToView, syncPromptEmptyClasses
+  removePmInlineQuoteById, resolvePmDocRange, serializePmRangeForClipboard, syncDomSelectionToView,
+  syncPmSkillMentions, syncPromptEmptyClasses
 } from "./prosemirror-prompt.js";
 
 // 用户要求（UI-004）：统一称“思考深度”；文案真源已下沉至无 DOM 依赖的根目录模块 display-labels.js，此处保留兼容重导出。
@@ -35,7 +36,7 @@ export {
   clampInlinePos, createFileMentionChipElement, createInlineQuoteChipElement, destroyProseMirrorPrompt, getPromptPmView,
   insertPmFileMentionAtCaret, insertPmFileMentionAtRange, insertPmGoalAtSlash, insertPmInlineQuoteAtCaret,
   insertPmInlineQuoteAtRange, insertPmSkillAtSlash, mountProseMirrorPrompt, pastePmCodexSkills, pastePmInlineMentions,
-  pmFileMentionNodeKey, pmInlineQuoteNodeKey, removePmInlineQuoteById, resolvePmDocRange
+  pmFileMentionNodeKey, pmInlineQuoteNodeKey, removePmInlineQuoteById, resolvePmDocRange, syncPmSkillMentions
 };
 
 export const skillIdentity = skill => `${String(skill?.name || "").trim()}\0${canonicalSkillPathKey(String(skill?.path || ""))}`;
@@ -591,7 +592,8 @@ export function composerPrompt(
   goalMode = false,
   fileMentions = [],
   inlineQuotes = [],
-  inlineRangeSink = null
+  inlineRangeSink = null,
+  fileMentionRangeSink = null
 ) {
   const body = String(text ?? "").replace(/\r\n?/g, "\n");
   // 对齐 Codex App preserveUnresolvedSkillMentions=false：发送序列化自动剥离失效/无路径 Skill（path === ""），草稿文档仍保留。
@@ -645,6 +647,7 @@ export function composerPrompt(
   const countCodePoints = value => [...String(value || "")].length;
   let result = "", cursor = 0, resultCodePoints = 0, prevAtomEndOffset = -1, prevAtomKind = "";
   const rawInlineRanges = [];
+  const rawFileMentionRanges = [];
   const appendSegment = segment => {
     if (!segment) return;
     result += segment;
@@ -679,7 +682,9 @@ export function composerPrompt(
       appendSegment(token);
       const endCp = resultCodePoints;
       rawInlineRanges.push({ quote: entry.item, rawStart: startCp, rawEnd: endCp });
-      if (!isCornerQuote && nextChar && /[\p{L}\p{N}_`"]/u.test(nextChar)) {
+      // 直角引号「...」紧邻手打 `@path` 时同样补 1 个空格（`」` 不在允许左边界集合内），避免前后端失配；
+      // 代码反引号与双引号紧邻字母/数字/汉字/反引号/双引号/@ 时同样补空格保持词界清晰。
+      if (nextChar && (nextChar === "@" || (!isCornerQuote && /[\p{L}\p{N}_`"]/u.test(nextChar)))) {
         appendSegment(" ");
       }
       prevAtomEndOffset = offset;
@@ -687,7 +692,21 @@ export function composerPrompt(
     } else {
       if (result && !/\s$/.test(result)) appendSegment(" ");
       if (entry.kind === "fileMention") {
+        const mentionStart = result.length;
+        const mentionStartCp = resultCodePoints;
         appendSegment(formatFileMentionToken(entry.item.path, entry.item.isDir));
+        const mentionEnd = result.length;
+        const mentionEndCp = resultCodePoints;
+        if (Array.isArray(fileMentionRangeSink)) {
+          rawFileMentionRanges.push({
+            item: entry.item,
+            sourceIndex: entry.index,
+            rawStart: mentionStart,
+            rawEnd: mentionEnd,
+            rawStartCp: mentionStartCp,
+            rawEndCp: mentionEndCp
+          });
+        }
       } else {
         const skill = entry.item;
         // 用户要求全实例统一行内 Skill 标签，同时保持后端原生协议：
@@ -711,6 +730,7 @@ export function composerPrompt(
   appendSegment(body.slice(cursor));
   const trimmedStart = result.trimStart();
   const leadingTrimmed = resultCodePoints - countCodePoints(trimmedStart);
+  const leadingTrimmedUtf16 = result.length - trimmedStart.length;
   const prompt = trimmedStart.trimEnd();
   if (Array.isArray(inlineRangeSink) && rawInlineRanges.length) {
     for (const { quote, rawStart, rawEnd } of rawInlineRanges) {
@@ -718,6 +738,20 @@ export function composerPrompt(
         ...quote,
         placement: "inline",
         promptRange: [rawStart - leadingTrimmed, rawEnd - leadingTrimmed]
+      });
+    }
+  }
+  if (Array.isArray(fileMentionRangeSink) && rawFileMentionRanges.length) {
+    for (const { item, sourceIndex, rawStart, rawEnd, rawStartCp, rawEndCp } of rawFileMentionRanges) {
+      fileMentionRangeSink.push({
+        item,
+        sourceIndex,
+        start: Math.max(0, rawStart - leadingTrimmedUtf16),
+        end: Math.max(0, rawEnd - leadingTrimmedUtf16),
+        promptRange: [
+          Math.max(0, rawStartCp - leadingTrimmed),
+          Math.max(0, rawEndCp - leadingTrimmed)
+        ]
       });
     }
   }
@@ -732,8 +766,9 @@ export function serializeComposerPromptParts(
   inlineQuotes = []
 ) {
   const inlineQuotesWithRanges = [];
-  const prompt = composerPrompt(text, skills, goalMode, fileMentions, inlineQuotes, inlineQuotesWithRanges);
-  return { prompt, inlineQuotesWithRanges };
+  const fileMentionsWithRanges = [];
+  const prompt = composerPrompt(text, skills, goalMode, fileMentions, inlineQuotes, inlineQuotesWithRanges, fileMentionsWithRanges);
+  return { prompt, inlineQuotesWithRanges, fileMentionsWithRanges };
 }
 
 export function resizeEditorInput(input, { followEnd = false } = {}) {

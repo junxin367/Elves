@@ -20,7 +20,7 @@ import { icon } from "../../ui/icons.js";
 import { goalComposerIcon } from "./skill-catalog.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import {
-  MAX_FILE_MENTIONS, computeFileMentionDisplayMap, formatFileMentionToken,
+  MAX_FILE_MENTIONS, computeFileMentionDisplayMap, fileMentionDisplayKey, formatFileMentionToken,
   normalizeFileMentionPath, parseFileMentionPath
 } from "./file-mentions.js";
 import {
@@ -48,7 +48,9 @@ export function pmSkillNodeKey(skill) {
 
 export function pmFileMentionNodeKey(fileMention) {
   const path = normalizeFileMentionPath(fileMention?.path || "");
-  return path ? `file:${encodeURIComponent(path)}` : "";
+  if (!path) return "";
+  const projectId = typeof fileMention?.projectId === "string" ? fileMention.projectId.trim() : "";
+  return projectId ? `file:${encodeURIComponent(projectId)}:${encodeURIComponent(path)}` : `file:${encodeURIComponent(path)}`;
 }
 
 export function pmInlineQuoteNodeKey(quote) {
@@ -87,19 +89,21 @@ export function createSkillChipElement(skill) {
   const label = pmSkillVisibleName(skill);
   const rawName = String(skill?.name || "").trim();
   const rawPath = typeof skill?.path === "string" ? skill.path.trim() : "";
+  const rawBackend = commandSkillBackendFromPath(rawPath)
+    || (skill?.backend === "claude" || skill?.backend === "antigravity" ? skill.backend : "");
+  const isCommand = isCommandSkillPath(rawPath) || rawBackend === "claude" || rawBackend === "antigravity";
   node.contentEditable = "false";
   node.dataset.elvesSkill = "1";
   node.dataset.skillKey = pmSkillNodeKey({ name: rawName, path: rawPath });
   if (rawName) {
     node.dataset.skillName = rawName;
-    node.setAttribute("data-prompt-link-label", isCommandSkillPath(rawPath) ? `/${rawName}` : `$${rawName}`);
+    node.setAttribute("data-prompt-link-label", isCommand ? `/${rawName}` : `$${rawName}`);
   }
   if (rawPath) {
     node.dataset.skillPath = rawPath;
     node.setAttribute("data-prompt-link-href", rawPath);
-    const cmdBackend = commandSkillBackendFromPath(rawPath);
-    if (cmdBackend) node.dataset.skillBackend = cmdBackend;
   }
+  if (rawBackend) node.dataset.skillBackend = rawBackend;
   node.dataset.skillDisplayName = label;
   if (isOpenableSkillPath(rawPath)) {
     node.dataset.skillOpenable = "true";
@@ -143,6 +147,7 @@ export function createFileMentionChipElement(fileMention, displayInfo = null) {
   const path = parsed.path;
   const isDir = fileMention?.isDir === true || parsed.isDirHint;
   const unresolved = fileMention?.unresolved === true;
+  const projectId = typeof fileMention?.projectId === "string" ? fileMention.projectId.trim().slice(0, 160) : "";
   const displayPath = path ? (isDir ? `${path}/` : path) : "";
   const baseFallback = path ? `${path.split("/").at(-1) || path}${isDir ? "/" : ""}` : "";
   const display = displayInfo || { prefix: "", base: baseFallback, fullText: baseFallback };
@@ -152,9 +157,10 @@ export function createFileMentionChipElement(fileMention, displayInfo = null) {
   node.dataset.elvesFileMention = "1";
   if (path) {
     node.dataset.fileMentionPath = path;
-    node.dataset.fileKey = pmFileMentionNodeKey({ path });
+    node.dataset.fileKey = pmFileMentionNodeKey({ path, projectId });
   }
   node.dataset.fileMentionDir = isDir ? "true" : "false";
+  if (projectId) node.dataset.fileMentionProjectId = projectId;
   if (unresolved) node.dataset.fileMentionUnresolved = "true";
   node.setAttribute("aria-label", `${isDir ? "目录" : "文件"}：${displayPath}`);
   node.title = displayPath;
@@ -239,10 +245,13 @@ export const promptSchema = new Schema({
       attrs: {
         name: { default: "" },
         path: { default: "" },
-        displayName: { default: "" }
+        displayName: { default: "" },
+        backend: { default: "" }
       },
       leafText(node) {
-        if (isCommandSkillPath(node.attrs.path) && node.attrs.name) return `/${node.attrs.name}`;
+        if ((isCommandSkillPath(node.attrs.path) || node.attrs.backend === "claude" || node.attrs.backend === "antigravity") && node.attrs.name) {
+          return `/${node.attrs.name}`;
+        }
         return pmSkillVisibleName(node.attrs);
       },
       parseDOM: [{
@@ -265,10 +274,13 @@ export const promptSchema = new Schema({
           const isPartial = !!attrDisplay && textContent !== attrDisplay && textContent !== rawName;
           if (isPartial) return false;
           const displayName = attrDisplay || textContent;
+          const rawBackend = commandSkillBackendFromPath(rawPath)
+            || (["claude", "antigravity"].includes(dom.getAttribute?.("data-skill-backend")) ? dom.getAttribute("data-skill-backend") : "");
           return {
             name: rawName,
             path: rawPath,
-            displayName: displayName && displayName !== rawName ? displayName : ""
+            displayName: displayName && displayName !== rawName ? displayName : "",
+            backend: rawBackend
           };
         }
       }],
@@ -276,7 +288,8 @@ export const promptSchema = new Schema({
         const rawName = String(node.attrs.name || "").trim();
         const rawPath = String(node.attrs.path || "").trim();
         const label = pmSkillVisibleName(node.attrs);
-        const cmdBackend = commandSkillBackendFromPath(rawPath);
+        const cmdBackend = commandSkillBackendFromPath(rawPath)
+          || (node.attrs.backend === "claude" || node.attrs.backend === "antigravity" ? node.attrs.backend : "");
         return ["span", {
           class: "inline-skill",
           "data-elves-skill": "1",
@@ -298,7 +311,8 @@ export const promptSchema = new Schema({
       attrs: {
         path: { default: "" },
         isDir: { default: false },
-        unresolved: { default: false }
+        unresolved: { default: false },
+        projectId: { default: "" }
       },
       leafText(node) {
         return formatFileMentionToken(node.attrs.path, node.attrs.isDir === true);
@@ -311,13 +325,15 @@ export const promptSchema = new Schema({
           const dirAttr = dom.getAttribute?.("data-file-mention-dir");
           const isDir = dirAttr === "true" || dirAttr === "1" || parsed.isDirHint;
           const unresolved = dom.getAttribute?.("data-file-mention-unresolved") === "true";
-          return { path: parsed.path, isDir, unresolved };
+          const projectId = String(dom.getAttribute?.("data-file-mention-project-id") || "").trim().slice(0, 160);
+          return { path: parsed.path, isDir, unresolved, projectId };
         }
       }],
       toDOM(node) {
         const path = normalizeFileMentionPath(node.attrs.path || "");
         const isDir = node.attrs.isDir === true;
         const unresolved = node.attrs.unresolved === true;
+        const projectId = typeof node.attrs.projectId === "string" ? node.attrs.projectId.trim().slice(0, 160) : "";
         const token = formatFileMentionToken(path, isDir);
         const base = path ? `${path.split("/").at(-1) || path}${isDir ? "/" : ""}` : "";
         return ["span", {
@@ -325,6 +341,7 @@ export const promptSchema = new Schema({
           "data-elves-file-mention": "1",
           "data-file-mention-path": path,
           "data-file-mention-dir": isDir ? "true" : "false",
+          ...(projectId ? { "data-file-mention-project-id": projectId } : {}),
           ...(unresolved ? { "data-file-mention-unresolved": "true" } : {}),
           "data-file-mention-token": token
         }, base || token];
@@ -488,7 +505,8 @@ export function extractStateFromDoc(doc) {
         const name = String(child.attrs.name || "").trim();
         const path = String(child.attrs.path || "");
         const displayName = String(child.attrs.displayName || "").trim();
-        const cmdBackend = commandSkillBackendFromPath(path);
+        const cmdBackend = commandSkillBackendFromPath(path)
+          || (child.attrs.backend === "claude" || child.attrs.backend === "antigravity" ? child.attrs.backend : "");
         skills.push({
           name,
           path,
@@ -502,11 +520,13 @@ export function extractStateFromDoc(doc) {
         if (path) {
           const isDir = child.attrs.isDir === true;
           const name = path.split("/").at(-1) || path;
+          const projectId = typeof child.attrs.projectId === "string" ? child.attrs.projectId.trim().slice(0, 160) : "";
           fileMentions.push({
             path,
             name,
             isDir,
             unresolved: child.attrs.unresolved === true,
+            ...(projectId ? { projectId } : {}),
             _offset: offset,
             _order: inlineOrder++
           });
@@ -699,7 +719,8 @@ export function buildDocFromParts(
       item: {
         path: parsed.path,
         isDir: item?.isDir === true || item?.isDirHint === true || parsed.isDirHint,
-        unresolved: item?.unresolved === true
+        unresolved: item?.unresolved === true,
+        projectId: typeof item?.projectId === "string" ? item.projectId.trim().slice(0, 160) : ""
       },
       index: fileCount++,
       order: Number.isFinite(item?._order) ? item._order : null,
@@ -774,7 +795,8 @@ export function buildDocFromParts(
         inlineNodes.push(promptSchema.nodes.fileMention.create({
           path: entry.item.path,
           isDir: entry.item.isDir,
-          unresolved: entry.item.unresolved
+          unresolved: entry.item.unresolved,
+          projectId: typeof entry.item.projectId === "string" ? entry.item.projectId.trim().slice(0, 160) : ""
         }));
       } else if (entry.kind === "inlineQuote") {
         inlineNodes.push(promptSchema.nodes.inlineQuote.create(entry.item));
@@ -782,10 +804,13 @@ export function buildDocFromParts(
         const rawName = String(entry.item.name || "").trim();
         const rawPath = typeof entry.item.path === "string" ? entry.item.path.trim() : "";
         const displayName = typeof entry.item.displayName === "string" ? entry.item.displayName.trim() : "";
+        const rawBackend = commandSkillBackendFromPath(rawPath)
+          || (entry.item.backend === "claude" || entry.item.backend === "antigravity" ? entry.item.backend : "");
         inlineNodes.push(promptSchema.nodes.skillMention.create({
           name: rawName,
           path: rawPath,
-          displayName: displayName && displayName !== rawName ? displayName : ""
+          displayName: displayName && displayName !== rawName ? displayName : "",
+          backend: rawBackend
         }));
       }
     }
@@ -960,10 +985,18 @@ const invariantsPluginKey = new PluginKey("elvesPromptInvariants");
 function skillNodeAllowed(node, skillsAllowed, backend) {
   if (!skillsAllowed) return false;
   if (!backend) return true;
-  return skillPathAllowedForBackend(node?.attrs?.path, backend);
+  const rawPath = String(node?.attrs?.path || "").trim();
+  if (!rawPath) {
+    const attrBackend = String(node?.attrs?.backend || "").trim();
+    if (backend === "claude" || backend === "antigravity") return attrBackend === backend;
+    return !attrBackend || attrBackend === "codex";
+  }
+  return skillPathAllowedForBackend(rawPath, backend);
 }
 function degradedSkillText(attrs) {
-  if (isCommandSkillPath(attrs?.path) && attrs?.name) return `/${attrs.name}`;
+  if ((isCommandSkillPath(attrs?.path) || attrs?.backend === "claude" || attrs?.backend === "antigravity") && attrs?.name) {
+    return `/${attrs.name}`;
+  }
   return pmSkillVisibleName(attrs);
 }
 function createInvariantsPlugin(options = {}) {
@@ -1107,12 +1140,14 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "") {
       }
       const nextIsDir = node.attrs?.isDir === true || parsed.isDirHint;
       const nextUnresolved = node.attrs?.unresolved === true;
-      if (parsed.path !== node.attrs?.path || nextIsDir !== (node.attrs?.isDir === true) || nextUnresolved !== (node.attrs?.unresolved === true)) {
+      const nextProjectId = typeof node.attrs?.projectId === "string" ? node.attrs.projectId.trim().slice(0, 160) : "";
+      if (parsed.path !== node.attrs?.path || nextIsDir !== (node.attrs?.isDir === true) || nextUnresolved !== (node.attrs?.unresolved === true) || nextProjectId !== (node.attrs?.projectId || "")) {
         changed = true;
         out.push(promptSchema.nodes.fileMention.create({
           path: parsed.path,
           isDir: nextIsDir,
-          unresolved: nextUnresolved
+          unresolved: nextUnresolved,
+          projectId: nextProjectId
         }));
       } else {
         out.push(node);
@@ -1254,39 +1289,52 @@ function moveLineBoundary(toEnd, extend) {
   };
 }
 
-// 轻量重名消歧插件：初始化与文档变化时遍历全部 fileMention 节点，按 computeFileMentionDisplayMap
-// 原地刷新各 .inline-file-name（含弱化父目录 .inline-file-dir-prefix），零事务、不污染撤销栈。
+// 轻量重名消歧插件：初始化、文档变化及切换项目时遍历全部 fileMention 节点，按 computeFileMentionDisplayMap
+// 原地刷新各 .inline-file-name（含弱化父目录与跨项目名前缀 .inline-file-dir-prefix）及跨项目悬停提示，零事务、不污染撤销栈。
 const fileMentionDisambiguationPluginKey = new PluginKey("elvesFileMentionDisambiguation");
-function syncFileMentionDisplays(editorView) {
+function syncFileMentionDisplays(editorView, hooks = null) {
   if (!editorView || editorView.isDestroyed) return;
   const doc = editorView.state.doc;
+  const resolveProjectName = typeof hooks?.resolveProjectName === "function" ? hooks.resolveProjectName : null;
+  const currentProjectId = typeof hooks?.getCurrentProjectId === "function" ? String(hooks.getCurrentProjectId() || "").trim() : "";
   const entries = [];
   doc.descendants((node, pos) => {
     if (node.type.name === "fileMention") {
-      entries.push({ pos, path: node.attrs.path, isDir: node.attrs.isDir === true });
+      const projectId = typeof node.attrs.projectId === "string" ? node.attrs.projectId.trim() : "";
+      const projectName = projectId && resolveProjectName ? String(resolveProjectName(projectId) || "").trim() : "";
+      entries.push({ pos, path: node.attrs.path, isDir: node.attrs.isDir === true, projectId, projectName });
     }
   });
   if (!entries.length) return;
   const displayMap = computeFileMentionDisplayMap(entries);
+  const distinctProjects = new Set(entries.map(e => e.projectId).filter(Boolean));
   for (const entry of entries) {
     const dom = editorView.nodeDOM(entry.pos);
     if (!dom || dom.nodeType !== 1) continue;
     const nameEl = dom.querySelector?.(".inline-file-name");
-    if (!nameEl) continue;
-    const display = displayMap.get(entry.path);
-    if (display) renderFileMentionNameElement(nameEl, display);
+    const display = displayMap.get(fileMentionDisplayKey(entry.path, entry.projectId)) || displayMap.get(entry.path);
+    if (nameEl && display) renderFileMentionNameElement(nameEl, display);
+    const displayPath = entry.path ? (entry.isDir ? `${entry.path}/` : entry.path) : "";
+    const showProjectLabel = Boolean(
+      entry.projectName
+      && (distinctProjects.size > 1 || (entry.projectId && entry.projectId !== currentProjectId))
+    );
+    const fullTitle = showProjectLabel ? `${entry.projectName} · ${displayPath}` : displayPath;
+    if (dom.title !== fullTitle) dom.title = fullTitle;
+    const ariaLabel = `${entry.isDir ? "目录" : "文件"}：${fullTitle}`;
+    if (dom.getAttribute?.("aria-label") !== ariaLabel) dom.setAttribute?.("aria-label", ariaLabel);
   }
 }
 
-function createFileMentionDisambiguationPlugin() {
+function createFileMentionDisambiguationPlugin(hooks = null) {
   return new Plugin({
     key: fileMentionDisambiguationPluginKey,
     view(editorView) {
-      syncFileMentionDisplays(editorView);
+      syncFileMentionDisplays(editorView, hooks);
       return {
         update(view, prevState) {
           if (!prevState || !prevState.doc.eq(view.state.doc)) {
-            syncFileMentionDisplays(view);
+            syncFileMentionDisplays(view, hooks);
           }
         }
       };
@@ -1302,7 +1350,7 @@ function buildPlugins(hooks) {
       allowedSkillBackend: () => hooks.allowedSkillBackend()
     }),
     createDecorationPlugin(() => hooks.getPlaceholder()),
-    createFileMentionDisambiguationPlugin(),
+    createFileMentionDisambiguationPlugin(hooks),
     keymap({
       Backspace: chainCommands(deleteSelection, deleteAtomicBeforeCaret, joinBackward),
       Delete: chainCommands(deleteSelection, deleteAtomicAfterCaret, joinForward),
@@ -1414,6 +1462,8 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
     isReadOnly: () => Boolean(hooks.isReadOnly?.()),
     allowSkills: () => (typeof hooks.allowSkills === "function" ? hooks.allowSkills() !== false : true),
     allowedSkillBackend: () => (typeof hooks.allowedSkillBackend === "function" ? String(hooks.allowedSkillBackend() || "") : ""),
+    resolveProjectName: pid => (typeof hooks.resolveProjectName === "function" ? String(hooks.resolveProjectName(pid) || "") : ""),
+    getCurrentProjectId: () => (typeof hooks.getCurrentProjectId === "function" ? String(hooks.getCurrentProjectId() || "") : ""),
     onDocChanged: (info) => hooks.onDocChanged?.(info),
     onSelectionChanged: (info) => hooks.onSelectionChanged?.(info),
     onKeydown: (view, event) => hooks.onKeydown?.(view, event),
@@ -1662,6 +1712,10 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
       if (view.isDestroyed || view.composing || manualComposing) return;
       view.dispatch(view.state.tr.setMeta(META_SYNC_SOURCE, "silent").setMeta("addToHistory", false));
     },
+    refreshFileMentionDisplays() {
+      if (view.isDestroyed) return;
+      syncFileMentionDisplays(view, resolvedHooks);
+    },
     resetState(doc = buildDocFromParts("", [], false, null), { silent = true } = {}) {
       if (view.isDestroyed) return;
       suppressScrollOnNextUpdate = true;
@@ -1796,10 +1850,13 @@ export function insertPmSkillAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEn
   const rawName = String(skill?.name || "").trim();
   const rawPath = typeof skill?.path === "string" ? skill.path.trim() : "";
   const displayName = typeof skill?.displayName === "string" ? skill.displayName.trim() : "";
+  const rawBackend = commandSkillBackendFromPath(rawPath)
+    || (skill?.backend === "claude" || skill?.backend === "antigravity" ? skill.backend : "");
   const skillNode = promptSchema.nodes.skillMention.create({
     name: rawName,
     path: rawPath,
-    displayName: displayName && displayName !== rawName ? displayName : ""
+    displayName: displayName && displayName !== rawName ? displayName : "",
+    backend: rawBackend
   });
   const nodesToInsert = shouldAppendSpace ? [skillNode, promptSchema.text(" ")] : [skillNode];
 
@@ -1847,10 +1904,12 @@ export function insertPmFileMentionAtRange(prompt, range, fileMention) {
   const shouldAppendSpace = !hasHorizontalSpaceRight;
 
   const isDir = fileMention?.isDir === true || parsed.isDirHint;
+  const projectId = typeof fileMention?.projectId === "string" ? fileMention.projectId.trim().slice(0, 160) : "";
   const fileNode = promptSchema.nodes.fileMention.create({
     path: parsed.path,
     isDir,
-    unresolved: fileMention?.unresolved === true
+    unresolved: fileMention?.unresolved === true,
+    projectId
   });
   const nodesToInsert = shouldAppendSpace ? [fileNode, promptSchema.text(" ")] : [fileNode];
 
@@ -2107,12 +2166,14 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
         continue;
       }
       insertedFileCount++;
+      const projectId = typeof entry.item?.projectId === "string" ? entry.item.projectId.trim().slice(0, 160) : "";
       parts.push({
         type: "fileMention",
         fileMention: {
           path,
           isDir,
-          unresolved: entry.item?.unresolved === true
+          unresolved: entry.item?.unresolved === true,
+          ...(projectId ? { projectId } : {})
         }
       });
       continue;
@@ -2341,4 +2402,83 @@ export function buildPlainTextSlice(text) {
     promptSchema.nodes.paragraph.create(null, line ? [promptSchema.text(line)] : [])
   );
   return new Slice(Fragment.fromArray(paragraphs), 1, 1);
+}
+
+// 对齐 Codex App `syncMentionMetadata`：按当前项目/实例权威 Skill 目录原地同步文档中的 `skillMention` 节点。
+// 优先按规范化 path 匹配，未命中则按唯一小写 name 匹配（切回原项目时可自动从灰态恢复）；
+// 新目录中不存在的项目专属 Skill 不删除节点，而是将 `path` 置空为 `""` 呈现淡灰半透明降级态且发送时静默忽略。
+export function syncPmSkillMentions(prompt, availableSkills, { backend = "" } = {}) {
+  const ctrl = getPromptPmView(prompt);
+  if (!ctrl || ctrl.view.isDestroyed || !Array.isArray(availableSkills)) return false;
+  const view = ctrl.view;
+  const doc = view.state.doc;
+  const normBackend = backend === "claude" || backend === "antigravity" ? backend : "codex";
+
+  const byPath = new Map();
+  const byUniqueLowerName = new Map();
+  for (const item of availableSkills) {
+    const itemName = String(item?.name || "").trim();
+    const itemPath = String(item?.path || "").trim();
+    if (!itemName || !itemPath) continue;
+    const itemCmdBackend = commandSkillBackendFromPath(itemPath);
+    if (normBackend === "claude" || normBackend === "antigravity") {
+      if (itemCmdBackend !== normBackend && item?.backend !== normBackend) continue;
+    } else if (itemCmdBackend || item?.backend === "claude" || item?.backend === "antigravity") {
+      continue;
+    }
+    const pathKey = itemCmdBackend ? itemPath : canonicalSkillPathKey(itemPath);
+    if (pathKey) byPath.set(pathKey, item);
+    const lowerName = itemName.toLowerCase();
+    if (!byUniqueLowerName.has(lowerName)) byUniqueLowerName.set(lowerName, item);
+    else if (byUniqueLowerName.get(lowerName) !== item) byUniqueLowerName.set(lowerName, null);
+  }
+
+  let tr = view.state.tr;
+  let changed = false;
+  doc.descendants((node, pos) => {
+    if (node.type.name !== "skillMention") return;
+    const rawName = String(node.attrs.name || "").trim();
+    const rawPath = String(node.attrs.path || "").trim();
+    const rawDisplayName = String(node.attrs.displayName || "").trim();
+    const nodeCmdBackend = commandSkillBackendFromPath(rawPath)
+      || (node.attrs.backend === "claude" || node.attrs.backend === "antigravity" ? node.attrs.backend : "");
+    // 只同步归属于当前后端的 Skill 节点，避免在跨后端瞬间误处理。
+    if (normBackend === "claude" || normBackend === "antigravity") {
+      if (nodeCmdBackend && nodeCmdBackend !== normBackend) return;
+    } else if (nodeCmdBackend) {
+      return;
+    }
+
+    const pathKey = rawPath ? (nodeCmdBackend ? rawPath : canonicalSkillPathKey(rawPath)) : "";
+    let matched = pathKey ? byPath.get(pathKey) : undefined;
+    if (!matched && rawName) {
+      matched = byUniqueLowerName.get(rawName.toLowerCase()) || undefined;
+    }
+
+    let nextAttrs = null;
+    if (matched) {
+      const nextName = String(matched.name || rawName).trim();
+      const nextPath = String(matched.path || "").trim();
+      const matchedDisplay = typeof matched.displayName === "string" ? matched.displayName.trim() : "";
+      const nextDisplayName = matchedDisplay && matchedDisplay !== nextName ? matchedDisplay : "";
+      const nextBackend = commandSkillBackendFromPath(nextPath)
+        || (normBackend === "claude" || normBackend === "antigravity" ? normBackend : "");
+      if (rawName !== nextName || rawPath !== nextPath || rawDisplayName !== nextDisplayName || nodeCmdBackend !== nextBackend) {
+        nextAttrs = { name: nextName, path: nextPath, displayName: nextDisplayName, backend: nextBackend };
+      }
+    } else if (rawPath) {
+      // 未在新项目目录中命中：保留节点名与展示名，仅置空 path 进入灰态降级。
+      const preservedBackend = nodeCmdBackend || (normBackend === "claude" || normBackend === "antigravity" ? normBackend : "");
+      nextAttrs = { name: rawName, path: "", displayName: rawDisplayName, backend: preservedBackend };
+    }
+
+    if (nextAttrs) {
+      tr = tr.setNodeMarkup(pos, undefined, nextAttrs);
+      changed = true;
+    }
+  });
+
+  if (!changed) return false;
+  view.dispatch(tr.setMeta(META_SYNC_SOURCE, "silent").setMeta("addToHistory", false));
+  return true;
 }

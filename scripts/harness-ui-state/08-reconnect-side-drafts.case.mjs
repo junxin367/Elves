@@ -2360,7 +2360,7 @@ function initialPageHarness({ readOnly = false, suppress = false } = {}) {
 test("首次连接及恢复新建页时，慢侧栏不能阻塞标题、项目区、输入和已有草稿", async () => {
   {
     const h = initialPageHarness();
-    h.context.drafts.set("$new:", "尚未发送的新建草稿");
+    h.context.drafts.set("$new", "尚未发送的新建草稿");
     const connection = h.context.connectPage();
     await h.settle();
     assert.equal(h.context.creating, true);
@@ -2432,7 +2432,7 @@ test("Claude 会话图标使用品牌色，间距仅由列表 gap 提供", async
 });
 
 
-test("Claude 类型跟随已有会话身份，新建草稿和能力与 Codex 分开", () => {
+test("Claude 类型跟随已有会话身份，能力与 Codex 分开且新建共用单一草稿", () => {
   const context = {
     creating: true, creationBackend: "claude", creationProject: "shared-project",
     session: { capabilities: { claudeSessions: true, goalComposer: true },
@@ -2445,7 +2445,8 @@ test("Claude 类型跟随已有会话身份，新建草稿和能力与 Codex 分
   assert.equal(context.modelContext().projectId, "shared-project");
   assert.equal(context.subagentsEnabled(), false);
   assert.equal(context.sideThreadsEnabled(), false);
-  assert.notEqual(context.newDraftKey("shared-project", "claude"), context.newDraftKey("shared-project", "codex"));
+  assert.equal(context.newDraftKey("shared-project", "claude"), "$new");
+  assert.equal(context.newDraftKey("shared-project", "codex"), "$new");
   context.creating = false;
   context.creationBackend = "codex";
   context.selectedId = "claude-01234567-89ab-4cde-8fab-0123456789ab";

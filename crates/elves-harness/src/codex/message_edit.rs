@@ -324,6 +324,22 @@ impl CodexHarness {
             })
             .collect();
         let prev_inline_rels = crate::quote_refs::extract_inline_workspace_mentions(&original_text);
+        // 同步提取旧消息中的跨项目绝对路径 `@path`（如 `@E:/projA/README.md`、`@/mnt/e/...`），
+        // 确保历史编辑删除跨项目 `@file` 时从原生 `input` 彻底移除对应的旧 `UserInput::Mention`。
+        for abs_path in crate::quote_refs::extract_inline_absolute_workspace_mentions(&original_text) {
+            let norm = normalize_cmp_path(&abs_path);
+            if !norm.is_empty() {
+                prev_quote_targets.insert(norm);
+            }
+            let bytes = abs_path.as_bytes();
+            if bytes.len() > 6 && abs_path.to_ascii_lowercase().starts_with("/mnt/") && bytes[5].is_ascii_alphabetic() && bytes[6] == b'/' {
+                let win = format!("{}:{}", (bytes[5] as char).to_ascii_uppercase(), &abs_path[6..]);
+                let win_norm = normalize_cmp_path(&win);
+                if !win_norm.is_empty() {
+                    prev_quote_targets.insert(win_norm);
+                }
+            }
+        }
         if !prev_inline_rels.is_empty()
             && let Some(cwd_str) = cwd_raw
         {

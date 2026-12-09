@@ -162,8 +162,8 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
         {
             return Err(ApiError::new(400, "输入草稿格式无效"));
         }
-        // 用户选择方案 A：草稿允许携带可选的 fileMentions（行内 @ 工作区文件/目录提及元数据），
-        // 严格白名单校验 4 个必需字段及可选 `_order` 与工作区相对路径安全边界，不合法统一返回 400。
+        // 用户选择方案 A + 对齐 Codex App 跨项目单草稿：草稿允许携带可选 fileMentions（行内 @ 工作区文件/目录提及元数据），
+        // 严格白名单校验 4 个必需字段及可选 `projectId` / `_order` 与工作区相对路径安全边界，不合法统一返回 400。
         if let Some(file_mentions) = draft.get("fileMentions") {
             let Some(mentions) = file_mentions
                 .as_array()
@@ -175,10 +175,10 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
                 let Some(obj) = item.as_object() else {
                     return Err(ApiError::new(400, "输入草稿格式无效"));
                 };
-                if obj
-                    .keys()
-                    .any(|k| !["path", "name", "isDir", "_offset", "_order"].contains(&k.as_str()))
-                {
+                if obj.keys().any(|k| {
+                    !["path", "name", "isDir", "projectId", "_offset", "_order", "promptRange"]
+                        .contains(&k.as_str())
+                }) {
                     return Err(ApiError::new(400, "输入草稿格式无效"));
                 }
                 let path_ok = obj
@@ -195,12 +195,38 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
                             && !n.chars().any(|c| c.is_control() || c == '\u{7f}' || c == '\u{200b}')
                     });
                 let is_dir_ok = obj.get("isDir").is_some_and(Value::is_boolean);
+                let project_id_ok = match obj.get("projectId") {
+                    None => true,
+                    Some(v) => v.as_str().is_some_and(|pid| {
+                        !pid.is_empty()
+                            && pid.len() <= 160
+                            && !pid.chars().any(|c| c.is_control() || c == '\u{7f}')
+                    }),
+                };
                 let offset_ok = obj
                     .get("_offset")
                     .and_then(Value::as_u64)
                     .is_some_and(|n| n <= 128 * 1024);
                 let order_ok = has_valid_optional_order(obj);
-                if !(path_ok && name_ok && is_dir_ok && offset_ok && order_ok) {
+                // 携带 projectId 的跨项目提及必须附带前端序列化产出的精确 promptRange，杜绝无定位信息静默落为当前工作区相对路径。
+                let range_ok = match obj.get("promptRange") {
+                    None => obj.get("projectId").is_none(),
+                    Some(v) => v.as_array().is_some_and(|pair| {
+                        pair.len() == 2
+                            && match (pair[0].as_u64(), pair[1].as_u64()) {
+                                (Some(s), Some(e)) => s < e && e <= 128 * 1024,
+                                _ => false,
+                            }
+                    }),
+                };
+                if !(path_ok
+                    && name_ok
+                    && is_dir_ok
+                    && project_id_ok
+                    && offset_ok
+                    && order_ok
+                    && range_ok)
+                {
                     return Err(ApiError::new(400, "输入草稿格式无效"));
                 }
             }
