@@ -1,6 +1,7 @@
 // 用户指定双主题无底板品牌源：elves-logo.svg（深色主版，蝶翼折光琉璃，光学居中 X +30px）与 elves-logo-light.svg（浅色配对）。
 // Windows 桌面端（主程序与代理管理器）、网页与桌面界面直接使用无底板满幅图形；
-// PWA / Apple touch 由本脚本自动合成深色圆角/全铺底板；Android 自适应前景缩放至 54% 严格落入 66dp 安全圆，浅色登录页使用浅色无底板版。
+// Android 自适应图标与 PWA / Apple touch 采用用户选定的「暗色 2 · 炭石墨灰金属底（#32394A → #222734 → #171A24）」+ 提亮悬浮前景；
+// Android 自适应前景缩放至 54% 严格落入 66dp 安全圆，浅色登录页使用浅色无底板版。
 import { readFile, writeFile, mkdir, copyFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -68,25 +69,58 @@ function centeredScale(value, scale) {
     <g transform="translate(${offset} ${offset}) scale(${scale})">${innerSvg(value)}</g></svg>`;
 }
 
+function pathData(svgText, id) {
+  const tag = sourceTag(svgText, "path", `id="${id}"`);
+  const match = tag.match(/\bd="([^"]+)"/);
+  if (!match) throw new Error(`品牌路径缺少 d 属性：${id}`);
+  return match[1];
+}
+
+function graphiteForeground(svgText) {
+  // 用户选定「暗色 2 · 炭石墨灰金属底」前景：复用 elves-logo.svg 光学居中几何坐标，
+  // 提亮下翼暗端（#312E81 → #6366F1）并加强折光白边与微悬浮投影，确保暗色金属底上对比度清晰。
+  const lower = pathData(svgText, "mark-lower");
+  const mid = pathData(svgText, "mark-mid");
+  const core = pathData(svgText, "mark-core");
+  const upper = pathData(svgText, "mark-upper");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+    <defs>
+      <linearGradient id="gp-lower" x1="0.05" y1="0.94" x2="0.94" y2="0.12"><stop offset="0%" stop-color="#F0ABFC"/><stop offset="42%" stop-color="#A855F7"/><stop offset="100%" stop-color="#6366F1"/></linearGradient>
+      <linearGradient id="gp-mid" x1="0" y1="0.5" x2="1" y2="0.5"><stop offset="0%" stop-color="#2DD4BF"/><stop offset="55%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#93C5FD"/></linearGradient>
+      <linearGradient id="gp-core" x1="0" y1="0.5" x2="1" y2="0.5"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.38"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.55"/></linearGradient>
+      <linearGradient id="gp-upper" x1="0.04" y1="0.06" x2="0.94" y2="0.94"><stop offset="0%" stop-color="#34D399"/><stop offset="44%" stop-color="#22D3EE"/><stop offset="100%" stop-color="#3B82F6"/></linearGradient>
+    </defs>
+    <g transform="translate(0 20)" opacity="0.34">
+      <path d="${lower}" fill="#000000"/>
+      <path d="${mid}" fill="#000000"/>
+      <path d="${upper}" fill="#000000"/>
+    </g>
+    <path d="${lower}" fill="url(#gp-lower)" fill-opacity="0.95" stroke="#F5D0FE" stroke-opacity="0.45" stroke-width="9"/>
+    <path d="${mid}" fill="url(#gp-mid)" fill-opacity="0.96" stroke="#CCFBF1" stroke-opacity="0.58" stroke-width="8"/>
+    <path d="${core}" fill="url(#gp-core)"/>
+    <path d="${upper}" fill="url(#gp-upper)" fill-opacity="0.84" stroke="#E0F2FE" stroke-opacity="0.72" stroke-width="9"/>
+  </svg>`;
+}
+
 function adaptive(value) {
   // 无底板主图形占 1024 画布约 86%（最远角距中心约 552px）；缩放到 54% 后最大半径约 298px，
-  // 严格落在 Android 108dp 自适应图标 66dp 安全圆（半径 313px）内且保持光学居中，外围由 launcher_background（#0B1026）补齐。
+  // 严格落在 Android 108dp 自适应图标 66dp 安全圆（半径 313px）内且保持光学居中，外围由 elves_launcher_background 炭石墨灰底补齐。
   return centeredScale(value, 0.54);
 }
 
-function withDarkPlate(value, { rx = 224, scale = 0.72 } = {}) {
-  // PWA 与 iOS Apple Touch Icon（iOS 不透明全铺由系统裁圆角）自动合成深邃靛青底板，保持与移动端图标语言统一。
+function withGraphitePlate(value, { rx = 224, scale = 0.70 } = {}) {
+  // PWA 与 iOS Apple Touch Icon（iOS 不透明全铺由系统裁圆角）同步使用「暗色 2 · 炭石墨灰金属底」，与 Android 桌面图标视觉统一。
   const offset = +(512 * (1 - scale)).toFixed(2);
   const border = rx > 0
     ? `<rect x="14" y="14" width="996" height="996" rx="${Math.max(0, rx - 12)}" fill="none" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="4"/>`
     : "";
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
     <defs>
-      <linearGradient id="plate-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0E1738"/><stop offset="52%" stop-color="#0B1026"/><stop offset="100%" stop-color="#19133B"/></linearGradient>
-      <radialGradient id="plate-glow" cx="30%" cy="18%" r="72%"><stop offset="0%" stop-color="#38BDF8" stop-opacity="0.26"/><stop offset="55%" stop-color="#6366F1" stop-opacity="0.08"/><stop offset="100%" stop-color="#0B1026" stop-opacity="0"/></radialGradient>
+      <linearGradient id="plate-bg" x1="0.1" y1="0" x2="0.9" y2="1"><stop offset="0%" stop-color="#32394A"/><stop offset="52%" stop-color="#222734"/><stop offset="100%" stop-color="#171A24"/></linearGradient>
+      <radialGradient id="plate-sheen" cx="30%" cy="15%" r="68%"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.09"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></radialGradient>
     </defs>
     <rect x="0" y="0" width="1024" height="1024" rx="${rx}" fill="url(#plate-bg)"/>
-    <rect x="0" y="0" width="1024" height="1024" rx="${rx}" fill="url(#plate-glow)"/>
+    <rect x="0" y="0" width="1024" height="1024" rx="${rx}" fill="url(#plate-sheen)"/>
     ${border}
     <g transform="translate(${offset} ${offset}) scale(${scale})">${innerSvg(value)}</g>
   </svg>`;
@@ -114,8 +148,9 @@ function ico(svgText) {
 
 const appIconPng = png(darkSvg, 256);
 const appIconIco = ico(darkSvg);
-const pwaSvg = withDarkPlate(darkSvg, { rx: 224, scale: 0.72 });
-const appleTouchSvg = withDarkPlate(darkSvg, { rx: 0, scale: 0.72 });
+const mobileDarkFgSvg = graphiteForeground(darkSvg);
+const pwaSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 224, scale: 0.70 });
+const appleTouchSvg = withGraphitePlate(mobileDarkFgSvg, { rx: 0, scale: 0.70 });
 
 for (const [path, bytes] of [
   ["apps/elves/src-tauri/icons/elves-app-icon.png", appIconPng],
@@ -136,6 +171,6 @@ await copyFile(darkSource, resolve(root, "apps/elves/web/elves-startup-logo.svg"
 await copyFile(lightSource, resolve(root, "apps/elves/web/elves-startup-logo-light.svg"));
 await copyFile(darkSource, resolve(root, "apps/elves/web/elves-about-logo.svg"));
 await copyFile(lightSource, resolve(root, "apps/elves/web/elves-about-logo-light.svg"));
-await save("apps/elves-android/app/src/main/res/drawable-nodpi/elves_launcher_foreground.png", png(adaptive(darkSvg), 1024));
+await save("apps/elves-android/app/src/main/res/drawable-nodpi/elves_launcher_foreground.png", png(adaptive(mobileDarkFgSvg), 1024));
 await save("apps/elves-android/app/src/main/res/drawable-nodpi/elves_launcher_monochrome.png", png(adaptive(monochrome(darkSvg)), 1024));
 console.log("已从双主题无底板品牌 SVG 生成 Windows（主程序与代理管理器）、PWA、Apple touch、Android 图标及深浅启动/关于页 SVG。");
