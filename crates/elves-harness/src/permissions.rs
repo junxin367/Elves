@@ -11,12 +11,31 @@ use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::{ApiError, HarnessAuthorization, WebState};
 
 const MAX_CONFIG_BYTES: usize = 2 * 1024 * 1024;
-pub(super) static CONFIG_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
+pub(super) static CONFIG_WRITE: OnceLock<RwLock<()>> = OnceLock::new();
+
+pub(super) enum ConfigLockGuard {
+    Read(#[allow(dead_code)] RwLockReadGuard<'static, ()>),
+    Write(#[allow(dead_code)] RwLockWriteGuard<'static, ()>),
+}
+
+/// 并发只读切实例使用共享读锁（互不阻塞），写操作使用独占写锁（防止读写撕裂快照）。
+pub(super) async fn config_lock(write: bool) -> ConfigLockGuard {
+    let lock = CONFIG_WRITE.get_or_init(|| RwLock::new(()));
+    if write {
+        ConfigLockGuard::Write(lock.write().await)
+    } else {
+        ConfigLockGuard::Read(lock.read().await)
+    }
+}
+
+pub(super) async fn config_write_lock() -> RwLockWriteGuard<'static, ()> {
+    CONFIG_WRITE.get_or_init(|| RwLock::new(())).write().await
+}
 type ModeCache = BTreeMap<String, (Instant, Vec<String>)>;
 static CLAUDE_MODE_CACHE: OnceLock<Mutex<ModeCache>> = OnceLock::new();
 
@@ -675,7 +694,7 @@ async fn settings_inner(
     if target.backend == "antigravity" {
         // Antigravity 默认权限模式按实例保存在 Elves 偏好文件，新会话创建时经官方 ACP session/set_mode 应用，
         // 不向谷歌原生 settings.json 写入未定义字段。
-        let _serial = CONFIG_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+        let _serial = config_lock(write).await;
         let (_current_mode, revision) = super::instance_settings::antigravity_permission_view(
             &state.controller.state_dir,
             instance,
@@ -735,7 +754,7 @@ async fn settings_inner(
         Some(config) => Some(claude_modes(config).await),
         None => None,
     };
-    let _serial = CONFIG_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+    let _serial = config_lock(write).await;
     let (mut text, revision) = read_file(&target.path)?;
     if write {
         if payload["expectedRevision"] != revision {
@@ -854,7 +873,7 @@ pub(super) async fn initialize_claude_recaps(
     {
         let result = async {
             let target = config_target(environments, &instance.id)?;
-            let _serial = CONFIG_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let _serial = config_write_lock().await;
             let (text, revision) = read_file(&target.path)?;
             let Some(updated) = missing_claude_recap_default(&text)? else {
                 return Ok(false);
@@ -929,7 +948,7 @@ async fn claude_recap_settings_inner(
         ));
     }
     // 与权限设置共用文件锁及版本检查，防止两个设置页互相覆盖同一实例的 settings.json。
-    let _serial = CONFIG_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+    let _serial = config_lock(write).await;
     let (text, revision) = read_file(&target.path)?;
     if let Some(enabled) = enabled {
         if payload["expectedRevision"].as_str() != Some(&revision) {

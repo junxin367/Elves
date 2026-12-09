@@ -243,6 +243,8 @@ impl Antigravity {
         effective_cwd: &str,
         c: &Conversation,
         create_new: bool,
+        cold_start: bool,
+        version_epoch_before: u64,
     ) -> anyhow::Result<PendingRuntimeMount> {
         let host = reservation.host().clone();
         let client = host.client.clone();
@@ -521,6 +523,50 @@ impl Antigravity {
             self.remember_quota_login(&c.config, &account.scope, &client, tier.as_ref())
                 .await;
         }
+        // 仅当本次是默认 CLI 数据目录的全新冷启宿主（cold_start，排除 Desktop/IDE 专属 app_data_dir）
+        // 且版本代次未发生失效时，在非阻塞抢占 catalog 锁后顺手回填目录缓存，
+        // 避免 Desktop/IDE 登录态污染 CLI 账号视图或旧复用宿主覆盖强刷探测。
+        if cold_start
+            && matches!(app_data_dir, None | Some("antigravity-cli"))
+            && self
+                .quota_version_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == version_epoch_before
+        {
+            let models = projection::normalize_models_from_setup(&setup);
+            if models["data"].as_array().is_some_and(|rows| !rows.is_empty()) {
+                let inst_id = c.config.instance_id();
+                let gate = self.lock(&format!("catalog:{inst_id}")).await;
+                if let Ok(_guard) = gate.try_lock()
+                    && self
+                        .quota_version_epoch
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == version_epoch_before
+                {
+                    let supports_session_fork = projection::supports_session_fork(&init);
+                    let supports_side_threads = projection::supports_side_threads(&init);
+                    self.fork_support
+                        .lock()
+                        .await
+                        .insert(inst_id.clone(), supports_session_fork);
+                    self.side_support
+                        .lock()
+                        .await
+                        .insert(inst_id.clone(), supports_side_threads);
+                    self.catalogs.lock().await.insert(
+                        inst_id,
+                        CachedCatalog {
+                            at: Instant::now(),
+                            models,
+                            tier: tier.clone(),
+                            agent_info: init["agentInfo"].clone(),
+                            supports_session_fork,
+                            supports_side_threads,
+                        },
+                    );
+                }
+            }
+        }
 
         // load/resume 返回前的历史回放属于恢复过程，不能被下一次发送误认成接收证据；
         // 但握手期随 session/new/load/resume 到达的 available_commands_update 属于最新能力宣告，必须截留保存。
@@ -664,13 +710,23 @@ impl Antigravity {
         c: &Conversation,
         create_new: bool,
     ) -> anyhow::Result<PendingRuntimeMount> {
+        let version_epoch_before = self
+            .quota_version_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         let intent = HostAcquireIntent::from_bind(c, create_new, true);
         let (reservation, effective_cwd, cold_start) = self
             .acquire_shared_host(c, intent, Some(prewarmed))
             .await?;
         crate::send_timing::set_cold_start(cold_start);
-        self.bind_session_on_host(reservation, &effective_cwd, c, create_new)
-            .await
+        self.bind_session_on_host(
+            reservation,
+            &effective_cwd,
+            c,
+            create_new,
+            cold_start,
+            version_epoch_before,
+        )
+        .await
     }
 
     /// 从共享进程池复用或启动匹配的 `agy acp` 宿主并建/恢会话，返回尚未挂载监听泵的挂载事务，
@@ -680,13 +736,23 @@ impl Antigravity {
         c: &Conversation,
         create_new: bool,
     ) -> anyhow::Result<PendingRuntimeMount> {
+        let version_epoch_before = self
+            .quota_version_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         let intent = HostAcquireIntent::from_bind(c, create_new, false);
         let (reservation, effective_cwd, cold_start) = self
             .acquire_shared_host(c, intent, None)
             .await?;
         crate::send_timing::set_cold_start(cold_start);
-        self.bind_session_on_host(reservation, &effective_cwd, c, create_new)
-            .await
+        self.bind_session_on_host(
+            reservation,
+            &effective_cwd,
+            c,
+            create_new,
+            cold_start,
+            version_epoch_before,
+        )
+        .await
     }
 
     /// 确保目标会话已有活跃的 `agy acp` 会话绑定（优先复用同组共享宿主），并绑定更新和审批监听任务。
@@ -871,13 +937,23 @@ impl Antigravity {
             }
             None => None,
         };
+        let version_epoch_before = self
+            .quota_version_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         let intent = HostAcquireIntent::from_bind(c, create_new, force_fresh_host);
         let (reservation, effective_cwd, cold_start) = self
             .acquire_shared_host(c, intent, compatible_prewarm)
             .await?;
         crate::send_timing::set_cold_start(cold_start);
         let mount = self
-            .bind_session_on_host(reservation, &effective_cwd, c, create_new)
+            .bind_session_on_host(
+                reservation,
+                &effective_cwd,
+                c,
+                create_new,
+                cold_start,
+                version_epoch_before,
+            )
             .await?;
         if c.native_id.is_empty() && !mount.runtime.native_session_id.is_empty() {
             // 单轮 `/rewind` 清空后若首次拉起新会话失败导致 native_id 为空，后续正常发送成功建连后即刻落盘新 native_id。

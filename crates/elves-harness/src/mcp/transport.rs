@@ -363,10 +363,7 @@ pub(crate) async fn write_instance_entry(
     match target.backend.as_str() {
         "codex" => {
             // 与 permissions / instance_settings 共用 CONFIG_WRITE 互斥锁，避免并发改写 config.toml。
-            let _guard = permissions::CONFIG_WRITE
-                .get_or_init(|| tokio::sync::Mutex::new(()))
-                .lock()
-                .await;
+            let _guard = permissions::config_write_lock().await;
             let (text, current_rev) = permissions::read_file(&target.local_path)?;
             if current_rev != expected_revision {
                 return Err(McpError::revision_conflict(
@@ -399,10 +396,7 @@ pub(crate) async fn write_instance_entry(
         }
         "antigravity" => {
             // 与 instance_settings 共用 CONFIG_WRITE 互斥锁，防止并发改写 mcp_config.json。
-            let _guard = permissions::CONFIG_WRITE
-                .get_or_init(|| tokio::sync::Mutex::new(()))
-                .lock()
-                .await;
+            let _guard = permissions::config_write_lock().await;
             let (text, current_rev) = permissions::read_file(&target.local_path)?;
             if current_rev != expected_revision {
                 return Err(McpError::revision_conflict(

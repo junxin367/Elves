@@ -661,6 +661,13 @@ pub(crate) fn save_api_profile(
     );
     ensure_no_secret_keys(&encoded, "API 方案")?;
 
+    // 串行化读-改-写连接与账号状态切换，防止并发只读 settings 进入 sync_*_api_mode 时交错覆写 last_account_profile_id。
+    static API_PROFILE_WRITE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    let _write_guard = API_PROFILE_WRITE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let db = Database::open(directory)?;
     let existing_conn = read_connection(directory, &record.instance_id)?;
     let mut updates = vec![(

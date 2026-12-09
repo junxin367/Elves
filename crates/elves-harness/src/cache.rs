@@ -24,6 +24,7 @@ pub(crate) const RELATED_ENTRIES: usize = 64;
 
 pub(crate) fn native_read_ttl(method: &str) -> Duration {
     match method {
+        "experimentalFeature/list" => Duration::from_secs(60),
         "project/list"
         | "model/list"
         | "config/read"

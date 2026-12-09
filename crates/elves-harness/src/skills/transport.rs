@@ -831,10 +831,7 @@ pub(crate) async fn write_instance_skill(
     }
 
     // 与 permissions / instance_settings 共用 CONFIG_WRITE 锁，串行化本机配置与目录写入。
-    let _guard = permissions::CONFIG_WRITE
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
+    let _guard = permissions::config_write_lock().await;
 
     let target_for_scan = target.clone();
     let (current_rev, _) =

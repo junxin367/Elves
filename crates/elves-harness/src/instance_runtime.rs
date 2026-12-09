@@ -28,7 +28,9 @@ use crate::antigravity::agy_update::{
 use crate::permissions::ConfigFile;
 use crate::{ApiError, WebState};
 
-const VERSION_CACHE_TTL: Duration = Duration::from_secs(60);
+// 用户要求提升设置页切换实例速度：CLI 版本属于低频变化元数据，缓存窗口与模型目录对齐为 5 分钟；
+// 手动「重新读取」（force=true）、升级或安装成功时会显式失效并重新探测。
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
 const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const UPDATE_CHECK_HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -462,34 +464,11 @@ pub(super) async fn probe_claude_version(
     if config.executable == "/fixture/claude" || config.executable == "/fixture/bin/claude" {
         return Ok("2.1.336".to_owned());
     }
-    let command = if config.distribution.is_empty() {
-        let mut cmd = crate::process::hidden_tokio_command(&config.executable);
-        cmd.arg("--version").env("DISABLE_AUTOUPDATER", "1");
-        if let Some(base) = directories::BaseDirs::new()
-            && base.home_dir().is_dir()
-        {
-            cmd.current_dir(base.home_dir());
-        }
-        cmd
-    } else {
-        let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
-        cmd.args([
-            "--distribution",
-            &config.distribution,
-            "--user",
-            &config.user,
-            "--cd",
-            "~",
-            "--exec",
-            "/bin/bash",
-            "-lc",
-            "DISABLE_AUTOUPDATER=1 exec \"$@\"",
-            "--",
-            &config.executable,
-            "--version",
-        ]);
-        cmd
+    let mut command = match crate::claude::Claude::home_probe_command(config) {
+        Ok(cmd) => cmd,
+        Err(err) => return Err(err.to_string()),
     };
+    command.arg("--version");
     let result = match crate::preferences::output(command).await {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
@@ -511,6 +490,7 @@ pub(super) async fn invalidate_claude_version_cache(config: &crate::claude::WslC
         let key = format!("{}:{}:{}", config.distribution, config.user, config.executable);
         cache.lock().await.remove(&key);
     }
+    crate::instance_settings::invalidate_claude_capability_caches(config).await;
 }
 
 /// 探测本机 Codex 实际选中的运行时路径与版本（复用 `codex_service::selected_runtime` 排序逻辑）。
@@ -530,6 +510,7 @@ pub(super) async fn probe_local_codex_runtime(
     if !force {
         if let Some(entry) = cache.lock().await.as_ref()
             && entry.at.elapsed() < VERSION_CACHE_TTL
+            && (entry.path.is_empty() || Path::new(&entry.path).is_file())
         {
             return ProbedRuntime {
                 path: entry.path.clone(),

@@ -792,27 +792,80 @@ impl Antigravity {
         cwd: &str,
         force: bool,
     ) -> anyhow::Result<(CachedCatalog, CachedCommands)> {
+        self.probe_catalog_with_options(config, cwd, force, true)
+            .await
+    }
+
+    async fn try_cached_catalog(
+        &self,
+        inst_id: &str,
+        cmd_cache_key: &(String, String),
+        need_commands: bool,
+    ) -> Option<(CachedCatalog, CachedCommands)> {
+        let cached = self.catalogs.lock().await.get(inst_id).cloned()?;
+        if cached.at.elapsed() >= CATALOG_TTL {
+            return None;
+        }
+        if let Some(cmds) = self
+            .command_catalogs
+            .lock()
+            .await
+            .get(cmd_cache_key)
+            .filter(|c| c.is_fresh())
+            .cloned()
+        {
+            return Some((cached, cmds));
+        }
+        if !need_commands {
+            // 用户要求提升设置页切换实例读取速度：仅需模型/能力目录（如设置页或额度视图，cwd 常为空）时，
+            // 只要 `self.catalogs` 在 5 分钟有效期内就直接命中，不再因 `(inst_id, "")` 缺少斜杠命令缓存而穿透重起 ACP。
+            let fallback_goal = self
+                .command_catalogs
+                .lock()
+                .await
+                .iter()
+                .find(|((id, _), c)| {
+                    id == inst_id && c.is_fresh() && c.supports_native_goal.is_some()
+                })
+                .and_then(|(_, c)| c.supports_native_goal);
+            return Some((
+                cached,
+                CachedCommands {
+                    at: Instant::now(),
+                    commands: Vec::new(),
+                    supports_native_goal: fallback_goal,
+                },
+            ));
+        }
+        None
+    }
+
+    pub(super) async fn probe_catalog_with_options(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        cwd: &str,
+        force: bool,
+        need_commands: bool,
+    ) -> anyhow::Result<(CachedCatalog, CachedCommands)> {
         config.validate()?;
         let inst_id = config.instance_id();
         let cwd_key = Self::command_catalog_cwd_key(config, cwd);
         let cmd_cache_key = (inst_id.clone(), cwd_key.clone());
         if !force
-            && let Some(cached) = self.catalogs.lock().await.get(&inst_id).cloned()
-            && cached.at.elapsed() < CATALOG_TTL
-            && let Some(cmds) = self.command_catalogs.lock().await.get(&cmd_cache_key).cloned()
-            && cmds.is_fresh()
+            && let Some(hit) = self
+                .try_cached_catalog(&inst_id, &cmd_cache_key, need_commands)
+                .await
         {
-            return Ok((cached, cmds));
+            return Ok(hit);
         }
         let gate = self.lock(&format!("catalog:{inst_id}")).await;
         let guard = gate.lock_owned().await;
         if !force
-            && let Some(cached) = self.catalogs.lock().await.get(&inst_id).cloned()
-            && cached.at.elapsed() < CATALOG_TTL
-            && let Some(cmds) = self.command_catalogs.lock().await.get(&cmd_cache_key).cloned()
-            && cmds.is_fresh()
+            && let Some(hit) = self
+                .try_cached_catalog(&inst_id, &cmd_cache_key, need_commands)
+                .await
         {
-            return Ok((cached, cmds));
+            return Ok(hit);
         }
 
         let trimmed_cwd = cwd.trim();
@@ -836,7 +889,7 @@ impl Antigravity {
         let service = self.clone();
         let config_owned = config.clone();
         // Read-Over-WS 的 rpcCancel 可能在 session_new 创建临时磁盘会话后中止探测请求；
-        // 将 ACP 临时会话创建、1.2s 命令采集、优雅关闭、临时轨迹删除与缓存写入放入独立不可取消任务，
+        // 将 ACP 临时会话创建、命令采集、优雅关闭、临时轨迹删除与缓存写入放入独立不可取消任务，
         // 彻底避免磁盘残留空白会话并复用本次探测缓存。
         tokio::spawn(async move {
             let _guard = guard;
@@ -862,27 +915,42 @@ impl Antigravity {
                 if tier.is_none() {
                     tier = projection::extract_tier(&setup);
                 }
-                // 在关闭临时会话前等待并接收 available_commands_update（最多 1200ms，收到即提前结束）。
-                // 若 1200ms 超时未收到，supports_native_goal 保持 None（仅短退避 15s），避免冷启动假阴性固化 300s。
                 let mut commands = Vec::new();
                 let mut supports_native_goal: Option<bool> = None;
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-                while let Ok(Some(frame)) =
-                    tokio::time::timeout_at(deadline, channels.updates.recv()).await
-                {
-                    if frame["method"] == "session/update" {
-                        let update = &frame["params"]["update"];
-                        if update["sessionUpdate"] == "available_commands_update"
-                            && let Some(list) = update["availableCommands"].as_array()
-                        {
-                            supports_native_goal = Some(projection::has_native_goal_command(list));
-                            commands = projection::normalize_available_commands(list);
-                            break;
+                if need_commands {
+                    // 在关闭临时会话前等待并接收 available_commands_update（最多 1200ms，收到即提前结束）。
+                    // 若 1200ms 超时未收到，supports_native_goal 保持 None（仅短退避 15s），避免冷启动假阴性固化 300s。
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+                    while let Ok(Some(frame)) =
+                        tokio::time::timeout_at(deadline, channels.updates.recv()).await
+                    {
+                        if frame["method"] == "session/update" {
+                            let update = &frame["params"]["update"];
+                            if update["sessionUpdate"] == "available_commands_update"
+                                && let Some(list) = update["availableCommands"].as_array()
+                            {
+                                supports_native_goal =
+                                    Some(projection::has_native_goal_command(list));
+                                commands = projection::normalize_available_commands(list);
+                                break;
+                            }
                         }
                     }
-                }
-                if let Some(sid) = temp_session_id.as_deref() {
-                    let _ = client.session_close(sid).await;
+                } else {
+                    // 仅需模型/能力目录时不干等 1200ms 斜杠命令帧，仅非阻塞顺带吸收已到达的命令更新。
+                    while let Ok(frame) = channels.updates.try_recv() {
+                        if frame["method"] == "session/update" {
+                            let update = &frame["params"]["update"];
+                            if update["sessionUpdate"] == "available_commands_update"
+                                && let Some(list) = update["availableCommands"].as_array()
+                            {
+                                supports_native_goal =
+                                    Some(projection::has_native_goal_command(list));
+                                commands = projection::normalize_available_commands(list);
+                                break;
+                            }
+                        }
+                    }
                 }
                 let mut models = projection::normalize_models_from_setup(&setup);
                 if models["data"].as_array().is_none_or(Vec::is_empty)
@@ -910,36 +978,60 @@ impl Antigravity {
                 ))
             }
             .await;
-            client.close().await;
-            // 清理本次目录探测产生的空临时会话轨迹，不在用户历史中留下空白记录。
-            if let Some(sid) = temp_session_id
-                && let Some(gemini_root) = service.resolve_gemini_root(&config_owned).await
-            {
-                tokio::task::spawn_blocking(move || {
-                    let cli_root = gemini_root.join("antigravity-cli");
-                    for ext in ["db", "pb"] {
-                        let p = cli_root.join("conversations").join(format!("{sid}.{ext}"));
-                        if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
-                            let _ = std::fs::remove_file(&p);
-                        }
+
+            // 将临时会话关闭、helper 进程退出及临时轨迹目录清理放入后台任务，不阻塞目录探测返回；
+            // 先在此之前完成 remember_quota_login（依赖 client 读取邮箱），保证账号记录与磁盘清理两不误。
+            let spawn_cleanup = |client: Arc<acp::AcpClient>,
+                                 sid: Option<String>,
+                                 svc: Arc<Antigravity>,
+                                 cfg: EnvConfig| {
+                tokio::spawn(async move {
+                    if let Some(sid_ref) = sid.as_deref() {
+                        let _ = client.session_close(sid_ref).await;
                     }
-                    let brain = cli_root.join("brain").join(&sid);
-                    if std::fs::symlink_metadata(&brain).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-                        let _ = std::fs::remove_dir_all(&brain);
+                    client.close().await;
+                    if let Some(sid) = sid
+                        && let Some(gemini_root) = svc.resolve_gemini_root(&cfg).await
+                    {
+                        tokio::task::spawn_blocking(move || {
+                            let cli_root = gemini_root.join("antigravity-cli");
+                            for ext in ["db", "pb"] {
+                                let p = cli_root.join("conversations").join(format!("{sid}.{ext}"));
+                                if std::fs::symlink_metadata(&p)
+                                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                                {
+                                    let _ = std::fs::remove_file(&p);
+                                }
+                            }
+                            let brain = cli_root.join("brain").join(&sid);
+                            if std::fs::symlink_metadata(&brain)
+                                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                            {
+                                let _ = std::fs::remove_dir_all(&brain);
+                            }
+                        })
+                        .await
+                        .ok();
                     }
-                })
-                .await
-                .ok();
-            }
+                });
+            };
+
             if outcome.as_ref().is_err_and(acp::needs_login) {
                 service
                     .update_quota_identity(&config_owned, Some((&account.scope, None, None, true)))
                     .await;
             }
-            let (catalog, cmds) = outcome?;
+            let (catalog, cmds) = match outcome {
+                Ok(pair) => pair,
+                Err(err) => {
+                    spawn_cleanup(client, temp_session_id, service.clone(), config_owned);
+                    return Err(err);
+                }
+            };
             service
                 .remember_quota_login(&config_owned, &account.scope, &client, catalog.tier.as_ref())
                 .await;
+            spawn_cleanup(client, temp_session_id, service.clone(), config_owned);
             let probed_fork_support = catalog.supports_session_fork;
             let probed_side_support = catalog.supports_side_threads;
             service
@@ -957,11 +1049,13 @@ impl Antigravity {
                 .lock()
                 .await
                 .insert(inst_id.clone(), catalog.clone());
-            service
-                .command_catalogs
-                .lock()
-                .await
-                .insert(cmd_cache_key, cmds.clone());
+            if need_commands || cmds.supports_native_goal.is_some() {
+                service
+                    .command_catalogs
+                    .lock()
+                    .await
+                    .insert(cmd_cache_key, cmds.clone());
+            }
             // 同步更新同实例已加载会话的内存能力标记，避免手动升级 CLI 后旧落盘的 Some(false) 继续压制分支或侧边入口。
             {
                 let mut saved = service.saved.lock().await;
@@ -1120,7 +1214,9 @@ impl Antigravity {
         cwd: &str,
         force: bool,
     ) -> anyhow::Result<Value> {
-        let (catalog, cmds) = self.probe_catalog(&config, cwd, force).await?;
+        let (catalog, cmds) = self
+            .probe_catalog_with_options(&config, cwd, force, false)
+            .await?;
         let inst_id = config.instance_id();
         let mut decorated = crate::instance_settings::decorate_antigravity_model_visibility(
             &self.directory,
@@ -1286,7 +1382,9 @@ impl Antigravity {
             }));
         }
 
-        let probe_result = self.probe_catalog(&config, "", false).await;
+        let probe_result = self
+            .probe_catalog_with_options(&config, "", false, false)
+            .await;
         let now = now_ms();
         let response = match probe_result {
             Ok((catalog, _)) => {

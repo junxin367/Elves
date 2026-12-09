@@ -1345,6 +1345,33 @@ impl Claude {
         Ok(command)
     }
 
+    /// 构造用于只读能力/版本探测的 Claude CLI 命令：在 `home_command` 基础上禁用自动更新与非必要联网
+    /// （用户要求提升设置页切换实例速度：避免 `claude doctor` / `--help` / `--version` 发起外网连通性探测）。
+    pub(super) fn home_probe_command(config: &WslConfig) -> anyhow::Result<Command> {
+        config.validate()?;
+        if config.is_local() {
+            let mut command = crate::process::hidden_tokio_command(&config.executable);
+            command
+                .current_dir(Self::local_home_dir()?)
+                .env("DISABLE_AUTOUPDATER", "1")
+                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+                .kill_on_drop(true);
+            return Ok(command);
+        }
+        let mut command = Self::wsl(config)?;
+        command.args([
+            "--cd",
+            "~",
+            "--exec",
+            "/bin/bash",
+            "-lc",
+            "DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 exec \"$@\"",
+            "--",
+            &config.executable,
+        ]);
+        Ok(command)
+    }
+
     /// 构造工作在指定项目目录的无窗口 Claude CLI 命令（兼容本机与 WSL）。
     pub(super) fn cwd_command(config: &WslConfig, cwd: &str) -> anyhow::Result<Command> {
         config.validate()?;

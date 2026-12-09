@@ -731,9 +731,23 @@ async fn discover_candidates() -> Vec<Candidate> {
         }
     }
     add(PathBuf::from("codex"), true);
-    // 保留主线的 CLI 选择约束：按实际版本优先使用较新运行时，不能误启桌面可执行文件。
-    for candidate in &mut candidates {
-        candidate.version = crate::cli_wrapper::probe_codex_cli_version(&candidate.path);
+    // 保留主线的 CLI 选择约束：按实际版本优先使用较新运行时，不能误启桌面可执行文件；
+    // 在阻塞线程池中按并发上限 4 探测各候选版本，既避免在 Tokio worker 上串行阻塞，也防止异常超长 PATH 瞬时打满线程池。
+    use futures_util::StreamExt;
+    let candidate_paths: Vec<PathBuf> = candidates.iter().map(|c| c.path.clone()).collect();
+    let probed_versions: Vec<_> = futures_util::stream::iter(candidate_paths.into_iter().map(|path| {
+        async move {
+            tokio::task::spawn_blocking(move || {
+                crate::cli_wrapper::probe_codex_cli_version(&path)
+            })
+            .await
+        }
+    }))
+    .buffered(4)
+    .collect()
+    .await;
+    for (candidate, version) in candidates.iter_mut().zip(probed_versions) {
+        candidate.version = version.ok().flatten();
     }
     candidates.sort_by(compare_candidates);
     candidates

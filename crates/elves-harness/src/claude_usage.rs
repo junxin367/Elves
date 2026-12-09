@@ -595,36 +595,44 @@ impl Claude {
     ) -> (Option<String>, Option<String>) {
         let mut profile = self.load_account_profile(config).await;
         if profile.is_none() {
-            // 若此前处于 API 模式而现在原生配置已切回账号模式，自动从 account_profiles 恢复上一次留存的账号档案。
+            // 与 deactivate_for_api_mode / save_account_profile 共用同一实例账号锁并二次检查，
+            // 防止多只读请求并发恢复或与后台 refresh 交错覆盖新账号快照。
             let instance = config.instance_id();
-            let dir = self.directory.clone();
-            let cfg = config.clone();
-            let restored = tokio::task::spawn_blocking(move || {
-                let conn = crate::account_profile::read_connection(&dir, &instance)
-                    .ok()
-                    .flatten()?;
-                if conn.active_mode != "api" {
-                    return None;
+            let lock = self.lock(&format!("claude-account-profile:{instance}")).await;
+            let _guard = lock.lock().await;
+            profile = self.load_account_profile(config).await;
+            if profile.is_none() {
+                // 若此前处于 API 模式而现在原生配置已切回账号模式，自动从 account_profiles 恢复上一次留存的账号档案。
+                let dir = self.directory.clone();
+                let cfg = config.clone();
+                let inst_for_db = instance.clone();
+                let restored = tokio::task::spawn_blocking(move || {
+                    let conn = crate::account_profile::read_connection(&dir, &inst_for_db)
+                        .ok()
+                        .flatten()?;
+                    if conn.active_mode != "api" {
+                        return None;
+                    }
+                    let last = crate::account_profile::read_last_account(&dir, &inst_for_db)
+                        .ok()
+                        .flatten()
+                        .filter(|r| !r.is_signed_out())?;
+                    let restored_profile = claude_profile_from_record(&last, &cfg)?;
+                    let mut reactivated = last;
+                    reactivated.last_used_at = now_ms();
+                    let _ = crate::account_profile::upsert_active_account(&dir, reactivated);
+                    Some(restored_profile)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(restored_profile) = restored {
+                    self.account_profiles
+                        .lock()
+                        .await
+                        .insert(instance, restored_profile.clone());
+                    profile = Some(restored_profile);
                 }
-                let last = crate::account_profile::read_last_account(&dir, &instance)
-                    .ok()
-                    .flatten()
-                    .filter(|r| !r.is_signed_out())?;
-                let restored_profile = claude_profile_from_record(&last, &cfg)?;
-                let mut reactivated = last;
-                reactivated.last_used_at = now_ms();
-                let _ = crate::account_profile::upsert_active_account(&dir, reactivated);
-                Some(restored_profile)
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(restored_profile) = restored {
-                self.account_profiles
-                    .lock()
-                    .await
-                    .insert(config.instance_id(), restored_profile.clone());
-                profile = Some(restored_profile);
             }
         }
         let pair = self.cached_account_profile(config).await;

@@ -50,6 +50,9 @@ const ANTIGRAVITY_CONTEXT_WINDOW_MIN: u64 = 100_000;
 const CONTEXT_WINDOW_MAX: u64 = 10_000_000;
 const ANTIGRAVITY_MIN_AUTO_COMPACT_VERSION: (u64, u64, u64) = (1, 5, 15);
 const MAX_CODEX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+// 用户要求提升设置页切换实例速度：CLI `--help` 与 `doctor` 能力属于静态二进制元数据，
+// 缓存窗口与模型目录、版本缓存统一为 5 分钟；手动「重新读取」（force_reload=true）时强制刷新。
+const CLAUDE_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(300);
 type HelpCache = BTreeMap<String, (Instant, String)>;
 static CLAUDE_HELP: OnceLock<Mutex<HelpCache>> = OnceLock::new();
 type CapabilityCache = BTreeMap<String, (Instant, Value)>;
@@ -1310,11 +1313,15 @@ async fn save_preference(
     Ok(())
 }
 
-async fn claude_help(config: &super::claude::WslConfig) -> Result<String, ApiError> {
+async fn claude_help(
+    config: &super::claude::WslConfig,
+    force_reload: bool,
+) -> Result<String, ApiError> {
     let key = format!("{}:{}", config.instance_id(), config.executable);
     let cache = CLAUDE_HELP.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Some((at, text)) = cache.lock().await.get(&key)
-        && at.elapsed() < Duration::from_secs(60)
+    if !force_reload
+        && let Some((at, text)) = cache.lock().await.get(&key)
+        && at.elapsed() < CLAUDE_CAPABILITY_CACHE_TTL
     {
         return Ok(text.clone());
     }
@@ -1322,7 +1329,7 @@ async fn claude_help(config: &super::claude::WslConfig) -> Result<String, ApiErr
         .validate()
         .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
     // 用户要求能力查询只走所属实例原生 CLI（本机或 WSL），并固定在对应用户 Home 目录，不加载项目上下文。
-    let mut command = super::claude::Claude::home_command(config)
+    let mut command = super::claude::Claude::home_probe_command(config)
         .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
     command.arg("--help");
     let text = String::from_utf8(super::preferences::output(command).await?)
@@ -1334,11 +1341,15 @@ async fn claude_help(config: &super::claude::WslConfig) -> Result<String, ApiErr
     Ok(text)
 }
 
-async fn claude_option_capabilities(config: &super::claude::WslConfig) -> Result<Value, ApiError> {
+async fn claude_option_capabilities(
+    config: &super::claude::WslConfig,
+    force_reload: bool,
+) -> Result<Value, ApiError> {
     let key = format!("{}:{}", config.instance_id(), config.executable);
     let cache = CLAUDE_OPTIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Some((at, value)) = cache.lock().await.get(&key)
-        && at.elapsed() < Duration::from_secs(60)
+    if !force_reload
+        && let Some((at, value)) = cache.lock().await.get(&key)
+        && at.elapsed() < CLAUDE_CAPABILITY_CACHE_TTL
     {
         return Ok(value.clone());
     }
@@ -1349,7 +1360,9 @@ async fn claude_option_capabilities(config: &super::claude::WslConfig) -> Result
         .iter()
         .map(|key| ((*key).to_owned(), json!("__elves_type_probe__")))
         .collect::<serde_json::Map<_, _>>();
-    let mut command = super::claude::Claude::home_command(config)
+    // 使用 home_probe_command 注入 DISABLE_AUTOUPDATER=1 与 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1，
+    // 跳过 doctor 的外网连通性探测（实测 WSL 耗时可由 ~3.2s 降至 ~0.3s）并保留全部布尔配置类型校验输出。
+    let mut command = super::claude::Claude::home_probe_command(config)
         .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
     // doctor 只检查配置；临时命令行覆盖用于确认字段类型，不写用户配置、不创建模型请求或会话。
     command.args([
@@ -1372,6 +1385,16 @@ async fn claude_option_capabilities(config: &super::claude::WslConfig) -> Result
         .await
         .insert(key, (Instant::now(), value.clone()));
     Ok(value)
+}
+
+pub(super) async fn invalidate_claude_capability_caches(config: &super::claude::WslConfig) {
+    let key = format!("{}:{}", config.instance_id(), config.executable);
+    if let Some(cache) = CLAUDE_HELP.get() {
+        cache.lock().await.remove(&key);
+    }
+    if let Some(cache) = CLAUDE_OPTIONS.get() {
+        cache.lock().await.remove(&key);
+    }
 }
 
 pub(super) fn native_document(backend: &str, text: &str) -> Result<Value, ApiError> {
@@ -2088,6 +2111,7 @@ async fn settings_capabilities(
     target: &ConfigFile,
     instance: &str,
     section: &str,
+    force_reload: bool,
 ) -> (Value, Value, String) {
     let mut capabilities = json!({});
     let mut native_features = json!({});
@@ -2095,8 +2119,10 @@ async fn settings_capabilities(
     if matches!(section, "general" | "models")
         && let Some(config) = &target.claude_config
     {
-        // CLI 能力读取失败时仍保留已接入的回顾配置；未确认的新选项禁用，并把失败原因返回页面。
-        let help = match claude_help(config).await {
+        // 先确认 `--help` 包含 `--settings` 与 `doctor` 后再执行 `claude_option_capabilities`，
+        // 避免对旧版 Claude CLI 误传不支持的参数引发交互式启动或错误吞没；`doctor` 已通过
+        // `home_probe_command` 禁用联网测速，整体冷探测耗时由 ~3.7s 降至 ~0.5s。
+        let help = match claude_help(config, force_reload).await {
             Ok(help) => help,
             Err(error) => {
                 capability_error = error.message;
@@ -2107,7 +2133,7 @@ async fn settings_capabilities(
             "promptSuggestions":help.contains("--prompt-suggestions")
         });
         if section == "general" && help.contains("--settings") && help.contains("doctor") {
-            match claude_option_capabilities(config).await {
+            match claude_option_capabilities(config, force_reload).await {
                 Ok(value) => capabilities["extraSettings"] = value,
                 Err(error) => {
                     if !capability_error.is_empty() {
@@ -2122,7 +2148,7 @@ async fn settings_capabilities(
         && instance == "codex:local"
         && ["general", "models"].contains(&section)
     {
-        match state.controller.harness.settings_features().await {
+        match state.controller.harness.settings_features(force_reload).await {
             Ok(value) => native_features = value,
             Err(_) => capability_error = "所选 Codex 原生引擎未成功返回特性目录，压缩本地聊天历史暂不可修改，请重新读取。".into(),
         }
@@ -2185,10 +2211,8 @@ async fn antigravity_settings(
         None => None,
     };
 
-    let _serial = permissions::CONFIG_WRITE
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
+    // 读写锁隔离：只读切实例使用共享读锁互不阻塞，写操作使用独占写锁防止读写撕裂。
+    let _serial = permissions::config_lock(write).await;
     let mut updated = false;
 
     if write {
@@ -2833,7 +2857,7 @@ async fn settings_inner(
                     &authorization,
                 )
                 .await?;
-                if exec.upgraded {
+                if exec.upgraded || (exec.ok && !exec.up_to_date) {
                     force_reload = true;
                     state
                         .controller
@@ -2927,7 +2951,7 @@ async fn settings_inner(
             &authorization,
         )
         .await?;
-        if exec.upgraded {
+        if exec.upgraded || (exec.ok && !exec.up_to_date) {
             force_reload = true;
             state
                 .controller
@@ -2946,13 +2970,15 @@ async fn settings_inner(
     }
     // 模型默认值并入会话实例，读取和保存共用当前实例及同一原生配置版本；models 仅保留兼容入口。
     let model_settings = target.installed && matches!(section, "general" | "models") && !adapter_read_only;
+    let directory = &state.controller.state_dir;
+    let mutates_config = matches!(operation, "save" | "resetMemories");
     // 用户要求设置操作减少等待：能力、目录与版本探测独立并行准备，普通读取/非模型保存复用缓存。
     // 只有用户明确重新读取或刚升级/安装成功时强制刷新；未安装实例跳过能力与模型目录探测，避免无意义报错。
     let ((capabilities, native_features, mut capability_error), catalog_result, probed_runtime) =
         tokio::join!(
             async {
                 if target.installed {
-                    settings_capabilities(state, &target, instance, section).await
+                    settings_capabilities(state, &target, instance, section, force_reload).await
                 } else {
                     (json!({}), json!({}), String::new())
                 }
@@ -3031,13 +3057,11 @@ async fn settings_inner(
         },
         None => None,
     };
-    let _serial = permissions::CONFIG_WRITE
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
-    let (text, revision) = permissions::read_file(&target.path)?;
-    let document = native_document(&target.backend, &text)?;
-    let directory = &state.controller.state_dir;
+    // 读写锁隔离：只读切实例持有共享读锁（并发互不排队且避免与并发保存产生撕裂快照），
+    // save / resetMemories 写操作持有独占写锁。
+    let _serial = permissions::config_lock(mutates_config).await;
+    let (mut text, mut revision) = permissions::read_file(&target.path)?;
+    let mut document = native_document(&target.backend, &text)?;
     let mut updated = false;
     if operation == "resetMemories" {
         if target.backend != "codex" || section != "general" || instance != "codex:local" {
@@ -3328,8 +3352,13 @@ async fn settings_inner(
     {
         catalog = Some(model_catalog(&state, instance, &authorization, true).await?);
     }
-    let (text, revision) = permissions::read_file(&target.path)?;
-    let document = native_document(&target.backend, &text)?;
+    if updated {
+        let (t, r) = permissions::read_file(&target.path)?;
+        document = native_document(&target.backend, &t)?;
+        text = t;
+        revision = r;
+    }
+    let _ = &text;
     let (preference, preference_revision) = preferences(directory)?;
     let mut values = match section {
         "general" => general_view(&target.backend, &document)?,
@@ -3471,8 +3500,8 @@ async fn settings_inner(
         response["connection"] = conn;
     }
     if let Some(mut catalog) = catalog {
+        // 统一按同一锁视角下的当前原生配置与实例偏好叠加可见性标记，保证 settings.hiddenModelIds 与 models 一致。
         if target.backend == "claude" {
-            // 隐藏名单可能在本次保存中改变；返回前按当前原生模式与新偏好标记，完整模型与能力不变。
             let is_api_mode = api_config::is_claude_api_mode(&document);
             catalog = decorate_claude_model_visibility_for_mode(
                 directory,

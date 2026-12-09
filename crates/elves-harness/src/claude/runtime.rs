@@ -474,6 +474,17 @@ impl Claude {
         // 触发式更新：会话或模型目录启动时原生 initialize 已返回所属 WSL 账号信息，顺带更新持久化账号档案并在缺失版本标签时按需补齐。
         self.observe_native_account_init(&c.config, &process.initialization)
             .await;
+        // 仅当本次启动了非 shared 原生 CLI 进程（排除 SdkReader 回传旧 sdk_catalog 的场景）时，
+        // 在持 metadata 锁内复核 catalog_epoch 未变化后再写入，消除与 invalidate_models_cache 的 TOCTOU 窗口。
+        if !process.shared {
+            let data = normalize_models(&process.initialization);
+            if data["data"].as_array().is_some_and(|m| !m.is_empty()) {
+                let mut metadata = self.metadata.lock().await;
+                if self.catalog_epoch.load(Ordering::Acquire) == process.catalog_epoch {
+                    metadata.insert(c.config.instance_id(), (Instant::now(), data));
+                }
+            }
+        }
         Ok(Arc::new(process))
     }
 
@@ -521,11 +532,11 @@ impl Claude {
             "Claude 未返回可用模型"
         );
         // 探测期间实例配置又被改写时，这次结果只返回给本次调用，不写入缓存，下一次读取重新探测。
-        if self.catalog_epoch.load(Ordering::Acquire) == epoch {
-            self.metadata
-                .lock()
-                .await
-                .insert(key.clone(), (Instant::now(), data.clone()));
+        {
+            let mut metadata = self.metadata.lock().await;
+            if self.catalog_epoch.load(Ordering::Acquire) == epoch {
+                metadata.insert(key.clone(), (Instant::now(), data.clone()));
+            }
         }
         self.model_visibility(&key, data).await
     }

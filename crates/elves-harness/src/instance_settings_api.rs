@@ -8,7 +8,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
 use super::permissions::{self, ConfigFile};
 use super::{
@@ -1418,10 +1417,7 @@ async fn api_settings_inner(
         ));
     }
 
-    let _serial = permissions::CONFIG_WRITE
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .await;
+    let _serial = permissions::config_write_lock().await;
     let directory = &state.controller.state_dir;
     let (text, config_revision) = permissions::read_file(&target.path)?;
     let _document = native_document(&target.backend, &text)?;

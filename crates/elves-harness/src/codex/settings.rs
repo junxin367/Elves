@@ -5,19 +5,21 @@ use super::{CodexHarness, error, runtime::UnsupportedMethod};
 use crate::{HarnessAuthorization, execution};
 
 impl CodexHarness {
-    pub(crate) async fn settings_features(&self) -> anyhow::Result<Value> {
+    pub(crate) async fn settings_features(&self, force_reload: bool) -> anyhow::Result<Value> {
         execution::Scope::service(self.audit.clone(), "settings-features", &json!({}), None)
             .run(async {
+                if force_reload {
+                    self.runtime.invalidate_read("experimentalFeature/list").await;
+                }
                 let mut result = json!({});
                 let mut cursor = Value::Null;
                 let mut visited = std::collections::BTreeSet::new();
                 for _ in 0..4 {
                     let page = self
                         .runtime
-                        .request(
+                        .read(
                             "experimentalFeature/list",
                             json!({"limit":100,"cursor":cursor}),
-                            None,
                         )
                         .await?;
                     let rows = page["data"]
