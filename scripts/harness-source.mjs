@@ -55,6 +55,15 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     modules.push({ path, original, text: scriptText(original) });
   }
   const builtinThemeAssets = await readBuiltinThemeAssets(root);
+  const channelsText = scriptText(await readFile(join(root, "channels.js"), "utf8"));
+  const workspaceReadEndpointsCode = (() => {
+    const start = channelsText.indexOf("const WORKSPACE_READ_ENDPOINTS =");
+    const end = channelsText.indexOf("let fullRequestRouting =", start);
+    if (start < 0 || end <= start) {
+      throw new Error("无法从 channels.js 提取 WORKSPACE_READ_ENDPOINTS，请同步更新 scripts/harness-source.mjs 切片边界");
+    }
+    return channelsText.slice(start, end);
+  })();
   const setters = new Map();
   for (const module of modules) {
     for (const match of module.original.matchAll(/^export function (\w+)\(value\) \{\s*return (\w+) = value;\s*\}$/gm))
@@ -65,9 +74,12 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     ["setSelectedEffort", "selectedEffort"],
     ["setModelChoiceVersion", "modelChoiceVersion"],
     ["setSelectedSkills", "selectedSkills"],
+    ["setSelectedFileMentions", "selectedFileMentions"],
     ["setSelectedScheduledAt", "selectedScheduledAt"],
     ["setSelectedGoal", "selectedGoal"],
-    ["setRelatedSessionView", "relatedSessionView"]
+    ["setRelatedSessionView", "relatedSessionView"],
+    ["setEditingQueuedMessage", "editingQueuedMessage"],
+    ["setEditingMessage", "editingMessage"]
   ]) {
     if (!setters.has(setter)) setters.set(setter, name);
   }
@@ -1043,6 +1055,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       scheduledMessagesSupported: () => false, renderScheduledMessages: () => {},
       reloadScheduledMessages: async () => {}, retireScheduledMessageRead: () => {},
     })) if (!Object.hasOwn(context, name)) context[name] = value;
+    const declaredInCode = name => new RegExp(`\\b(?:function|const|let|var|class)\\s+${name}\\b`).test(code);
     const missing = name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\(`).test(code);
     // 回执测试使用真实的按请求登记、输入锁和页面归属；同一 VM 只装配一次，两个 iframe 分属两个 VM。
     const scopeNames = ["receiptSurfaceForLocation", "receiptSurface", "receiptStorageKey", "goalReceiptStorageKey", "receiptBelongsHere", "receiptOwnerKey",
@@ -1051,10 +1064,10 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     const recordNames = ["allReceipts", "receiptById", "receiptForPayload", "reserveReceipt", "syncReceiptView", "syncReceiptSelection",
       "installReceipt", "removeReceipt", "retryReceipt", "stopReceiptChecks", "clearReceiptRegistry"];
     if ([...scopeNames, ...recordNames].some(n => new RegExp(`\\b${n}\\b`).test(code))) {
-      for (const [k, v] of Object.entries({ pending: null, selectedId: null, session: null, creating: false,
+      for (const [k, v] of Object.entries({ pending: null, busy: false, sending: false, stopping: false, selectedId: null, session: null, creating: false,
         creationProject: "", creationInstanceId: "codex:local", creationBackend: "codex",
         syncNoticeOwner() {}, privateInputScope: v => v?.device?.id ? JSON.stringify([v.device.id, v.device.createdAtMs ?? null]) : null
-      })) if (!Object.hasOwn(context, k)) context[k] = v;
+      })) if (!Object.hasOwn(context, k) && !declaredInCode(k)) context[k] = v;
       for (const [name, field] of [["setPending","pending"],["setBusy","busy"],["setSending","sending"],["setStopping","stopping"]]) {
         if (!Object.hasOwn(context, name)) runInContext(`function ${name}(value) { return ${field} = value; }`, context);
       }
@@ -1144,7 +1157,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     if (overlayParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
       const defaults = {
         activeDateTimePicker: null, closeDateTimePicker: () => {}, isDateTimeOwnedPopup: () => false,
-        activePopup: null, closePopup: () => {}, conversationPaneFromNode: () => null,
+        activePopup: null, closePopup: () => {}, hasPendingPopup: () => false, conversationPaneFromNode: () => null,
         getFocusedConversationPane: () => null,
       };
       for (const [k, v] of Object.entries(defaults)) if (!Object.hasOwn(context, k)) context[k] = v;
@@ -1171,7 +1184,6 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       "normalizeReasoningEffortValue", "canonicalizeReasoningEffortValue",
       "formatReasoningEffortLabel", "buildReasoningEffortOptions"
     ];
-    const declaredInCode = name => new RegExp(`\\b(?:function|const|let|var|class)\\s+${name}\\b`).test(code);
     if (displayLabelsParts.some(name => !Object.hasOwn(context, name) && !declaredInCode(name) && new RegExp(`\\b${name}\\b`).test(code))) {
       const implementations = runInContext(`(() => {\n${moduleText("display-labels.js")}\nreturn { ${displayLabelsParts.join(", ")} };\n})()`, context);
       const resolveRuntimeLabels = () => (context.effortLabels && typeof context.effortLabels === "object"
@@ -1203,6 +1215,138 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       const implementations = runInContext(`(() => {\n${moduleText("skill-path.js")}\nreturn { ${skillPathParts.join(", ")} };\n})()`, context);
       for (const name of skillPathParts) if (!Object.hasOwn(context, name) && !declaredInCode(name)) context[name] = implementations[name];
     }
+    const fileMentionsParts = [
+      "MAX_FILE_MENTIONS", "normalizeFileMentionPath", "parseFileMentionPath", "formatFileMentionToken",
+      "extractInlineFileMentionPaths", "computeFileMentionDisplayMap", "normalizeFileMentionEntry",
+      "serializeFileMentionDraftEntry", "sameFileMentionsList", "isMentionOwnedByInlineFileMentions"
+    ];
+    const needsFileMentions = fileMentionsParts.some(name => !Object.hasOwn(context, name) && !declaredInCode(name) && new RegExp(`\\b${name}\\b`).test(code))
+      || (!Object.hasOwn(context, "validOptionalFileMentions") && /\bvalidOptionalFileMentions\b/.test(code));
+    if (needsFileMentions) {
+      const implementations = runInContext(`(() => {\n${moduleText("features/composer/file-mentions.js")}\nreturn { ${fileMentionsParts.join(", ")} };\n})()`, context);
+      for (const name of fileMentionsParts) if (!Object.hasOwn(context, name) && !declaredInCode(name)) context[name] = implementations[name];
+    }
+    if (!Object.hasOwn(context, "fileMentionDrafts") && !declaredInCode("fileMentionDrafts") && /\bfileMentionDrafts\b/.test(code)) {
+      context.fileMentionDrafts = new Map();
+    }
+    if (!Object.hasOwn(context, "selectedFileMentions") && !declaredInCode("selectedFileMentions") && /\bselectedFileMentions\b/.test(code)) {
+      context.selectedFileMentions = [];
+    }
+    if (workspaceReadEndpointsCode
+        && ["WORKSPACE_READ_ENDPOINTS", "WORKSPACE_READ_ENDPOINT_BY_PATH"].some(name => !Object.hasOwn(context, name) && !declaredInCode(name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const implementations = runInContext(`(() => {\n${workspaceReadEndpointsCode}\nreturn { WORKSPACE_READ_ENDPOINTS, WORKSPACE_READ_ENDPOINT_BY_PATH };\n})()`, context);
+      for (const name of ["WORKSPACE_READ_ENDPOINTS", "WORKSPACE_READ_ENDPOINT_BY_PATH"]) {
+        if (!Object.hasOwn(context, name) && !declaredInCode(name)) context[name] = implementations[name];
+      }
+    }
+    if (!Object.hasOwn(context, "validOptionalFileMentions") && !declaredInCode("validOptionalFileMentions") && /\bvalidOptionalFileMentions\b/.test(code)) {
+      context.validOptionalFileMentions = value => {
+        if (value == null) return true;
+        if (!Array.isArray(value) || value.length > context.MAX_FILE_MENTIONS) return false;
+        return value.every(entry => Boolean(context.normalizeFileMentionEntry(entry)));
+      };
+    }
+    if (!Object.hasOwn(context, "goalEditPendingFor") && !declaredInCode("goalEditPendingFor") && /\bgoalEditPendingFor\b/.test(code)) {
+      context.goalEditPendingFor = threadId => {
+        if (!threadId) return null;
+        if (context.goalEditPendings instanceof Map && context.goalEditPendings.has(threadId)) return context.goalEditPendings.get(threadId);
+        return context.goalEditPending?.payload?.threadId === threadId ? context.goalEditPending : null;
+      };
+    }
+    if (!Object.hasOwn(context, "goalEditDraftFor") && !declaredInCode("goalEditDraftFor") && /\bgoalEditDraftFor\b/.test(code)) {
+      context.goalEditDraftFor = threadId => {
+        if (!threadId) return null;
+        if (context.goalEditDrafts instanceof Map && context.goalEditDrafts.has(threadId)) return context.goalEditDrafts.get(threadId);
+        return context.goalEditDraft?.threadId === threadId ? context.goalEditDraft : null;
+      };
+    }
+    if (!Object.hasOwn(context, "goalEditReceiptRequestFor") && !declaredInCode("goalEditReceiptRequestFor") && /\bgoalEditReceiptRequestFor\b/.test(code)) {
+      context.goalEditReceiptRequestFor = threadId => {
+        if (!threadId) return null;
+        if (context.goalEditReceiptRequests instanceof Map && context.goalEditReceiptRequests.has(threadId)) return context.goalEditReceiptRequests.get(threadId);
+        return null;
+      };
+    }
+    if (!Object.hasOwn(context, "cancelPendingOptimization") && !declaredInCode("cancelPendingOptimization") && /\bcancelPendingOptimization\b/.test(code)) {
+      context.cancelPendingOptimization = () => {};
+    }
+    if (!Object.hasOwn(context, "currentSendShortcutMode") && !declaredInCode("currentSendShortcutMode") && /\bcurrentSendShortcutMode\b/.test(code)) {
+      context.currentSendShortcutMode = () => typeof context.normalizeSendShortcut === "function"
+        ? context.normalizeSendShortcut(context.sharedSettingsState?.settings?.sendShortcut)
+        : (context.sharedSettingsState?.settings?.sendShortcut === "enter" ? "enter" : "ctrl_enter");
+    }
+    if (!Object.hasOwn(context, "currentSessionSendMode") && !declaredInCode("currentSessionSendMode") && /\bcurrentSessionSendMode\b/.test(code)) {
+      context.currentSessionSendMode = () => context.sharedSettingsState?.settings?.sessionSendMode || "queue";
+    }
+    if (!Object.hasOwn(context, "syncProductLogos") && !declaredInCode("syncProductLogos") && /\bsyncProductLogos\b/.test(code)) {
+      context.syncProductLogos = () => {};
+    }
+    if (!Object.hasOwn(context, "syncCurrentAndroidSystemBars") && !declaredInCode("syncCurrentAndroidSystemBars") && /\bsyncCurrentAndroidSystemBars\b/.test(code)) {
+      context.syncCurrentAndroidSystemBars = () => {};
+    }
+    if (!Object.hasOwn(context, "isAndroidContainer") && !declaredInCode("isAndroidContainer") && /\bisAndroidContainer\b/.test(code)) {
+      context.isAndroidContainer = () => false;
+    }
+    if (!Object.hasOwn(context, "models") && !declaredInCode("models") && /\bmodels\b/.test(code)) {
+      context.models = [];
+    }
+    if (!Object.hasOwn(context, "modelsLoadedAt") && !declaredInCode("modelsLoadedAt") && /\bmodelsLoadedAt\b/.test(code)) {
+      context.modelsLoadedAt = 0;
+    }
+    if (!Object.hasOwn(context, "modelsPromise") && !declaredInCode("modelsPromise") && /\bmodelsPromise\b/.test(code)) {
+      context.modelsPromise = null;
+    }
+    if (!Object.hasOwn(context, "clearPaneEditingQueuedMessages") && !declaredInCode("clearPaneEditingQueuedMessages") && /\bclearPaneEditingQueuedMessages\b/.test(code)) {
+      context.clearPaneEditingQueuedMessages = () => {};
+    }
+    if (!Object.hasOwn(context, "clearQueueReorders") && !declaredInCode("clearQueueReorders") && /\bclearQueueReorders\b/.test(code)) {
+      context.clearQueueReorders = () => {};
+    }
+    if (!Object.hasOwn(context, "clearAllGoalEditState") && !declaredInCode("clearAllGoalEditState") && /\bclearAllGoalEditState\b/.test(code)) {
+      context.clearAllGoalEditState = () => {};
+    }
+    if (!Object.hasOwn(context, "activePaneBackend") && !declaredInCode("activePaneBackend") && /\bactivePaneBackend\b/.test(code)) {
+      context.activePaneBackend = () => (typeof context.activeBackend === "function" ? context.activeBackend() : "codex");
+    }
+    if (!Object.hasOwn(context, "finishSideCreationExit") && !declaredInCode("finishSideCreationExit") && /\bfinishSideCreationExit\b/.test(code)) {
+      if (!Object.hasOwn(context, "sideCreationExitHandle") && !declaredInCode("sideCreationExitHandle")) context.sideCreationExitHandle = null;
+      context.finishSideCreationExit = runInContext(
+        `(() => {\n${section("function finishSideCreationExit(", "function rememberRelatedView(")}\nreturn finishSideCreationExit;\n})()`,
+        context
+      );
+    }
+    if (!Object.hasOwn(context, "reconcileSelectedThread") && !declaredInCode("reconcileSelectedThread") && /\breconcileSelectedThread\b/.test(code)) {
+      context.reconcileSelectedThread = () => {};
+    }
+    if (!Object.hasOwn(context, "cancelPendingFileContextMenu") && !declaredInCode("cancelPendingFileContextMenu") && /\bcancelPendingFileContextMenu\b/.test(code)) {
+      context.cancelPendingFileContextMenu = () => {};
+    }
+    if (!Object.hasOwn(context, "resolveWorkspaceFileMenuMeta") && !declaredInCode("resolveWorkspaceFileMenuMeta") && /\bresolveWorkspaceFileMenuMeta\b/.test(code)) {
+      context.resolveWorkspaceFileMenuMeta = runInContext(
+        `(() => {\n${section("function resolveWorkspaceFileMenuMeta(", "function prefetchWorkspaceFileContextMenu(")}\nreturn resolveWorkspaceFileMenuMeta;\n})()`,
+        context
+      );
+    }
+    if (!Object.hasOwn(context, "prefetchWorkspaceFileContextMenu") && !declaredInCode("prefetchWorkspaceFileContextMenu") && /\bprefetchWorkspaceFileContextMenu\b/.test(code)) {
+      context.prefetchWorkspaceFileContextMenu = () => {};
+    }
+    if (!Object.hasOwn(context, "cancelPopupSubmenuPreloads") && !declaredInCode("cancelPopupSubmenuPreloads") && /\bcancelPopupSubmenuPreloads\b/.test(code)) {
+      context.cancelPopupSubmenuPreloads = popup => {
+        if (!popup?.submenuPreloads) return;
+        for (const entry of popup.submenuPreloads.values()) entry.controller?.abort?.();
+        popup.submenuPreloads.clear();
+      };
+    }
+    if (!Object.hasOwn(context, "isPointerActionClick") && !declaredInCode("isPointerActionClick") && /\bisPointerActionClick\b/.test(code)) {
+      context.isPointerActionClick = event => (typeof event?.pointerType === "string" && event.pointerType !== "") || (event?.detail || 0) > 0;
+    }
+    if (!Object.hasOwn(context, "hasPendingPopup") && !declaredInCode("hasPendingPopup") && /\bhasPendingPopup\b/.test(code)) {
+      context.hasPendingPopup = () => false;
+    }
+    if (!Object.hasOwn(context, "promptEditorState") && !declaredInCode("promptEditorState") && /\bpromptEditorState\b/.test(code)) {
+      const impl = runInContext(`(() => {\n${section("function promptEditorState(prompt) {", "function skillToken(")}\nreturn promptEditorState;\n})()`, context);
+      context.promptEditorState = impl;
+    }
     const composerRulesParts = [
       "isPersistentSideThread", "supportsSessionGoalComposer", "sessionHasUnfinishedGoal",
       "isThreadOwnedElsewhere", "isThreadReleasableElsewhere", "externalHolderLabelFor",
@@ -1217,6 +1361,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       "buildComposerAddMenuOptions",
       "SEND_SHORTCUT_MODES", "SESSION_SEND_MODES", "normalizeSendShortcut", "normalizeSessionSendMode",
       "formatSendShortcutLabels", "resolveSendShortcutAction", "resolveEffectiveSessionSendMode",
+      "isTouchOnlyShortcutEnvironment",
       "shouldResetComposerModelChoice"
     ];
     if (composerRulesParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
@@ -1429,7 +1574,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     if (!Object.hasOwn(context, "turnPlanNodes") && /\bturnPlanNodes\b/.test(code)) context.turnPlanNodes = new Map();
     const composerSyncedSetters = new Set([
       "setSelectedModel", "setSelectedEffort", "setModelChoiceVersion",
-      "setSelectedSkills", "setSelectedScheduledAt", "setSelectedGoal"
+      "setSelectedSkills", "setSelectedFileMentions", "setSelectedScheduledAt", "setSelectedGoal"
     ]);
     for (const [setter, name] of setters) if (missing(setter) && !definitions.some(line => line.startsWith(`function ${setter}(`))) {
       if (composerSyncedSetters.has(setter)) {
@@ -1470,6 +1615,8 @@ function getMainPaneRef(key) {
   state: {
     get selectedSkills() { return typeof selectedSkills !== "undefined" ? selectedSkills : []; },
     set selectedSkills(v) { globalThis.selectedSkills = v; },
+    get selectedFileMentions() { return typeof selectedFileMentions !== "undefined" ? selectedFileMentions : []; },
+    set selectedFileMentions(v) { globalThis.selectedFileMentions = v; },
     get selectedGoal() { return typeof selectedGoal !== "undefined" ? selectedGoal : null; },
     set selectedGoal(v) { globalThis.selectedGoal = v; },
     get selectedScheduledAt() { return typeof selectedScheduledAt !== "undefined" ? selectedScheduledAt : null; },
@@ -1517,6 +1664,7 @@ function getMainPaneComposer() {
   const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
   return {
     selectedSkills: st ? st.selectedSkills : (typeof selectedSkills !== "undefined" ? selectedSkills : []),
+    selectedFileMentions: st ? (st.selectedFileMentions || []) : (typeof selectedFileMentions !== "undefined" ? selectedFileMentions : []),
     selectedGoal: st ? st.selectedGoal : (typeof selectedGoal !== "undefined" ? selectedGoal : null),
     selectedScheduledAt: st ? st.selectedScheduledAt : (typeof selectedScheduledAt !== "undefined" ? selectedScheduledAt : null),
     selectedModel: st ? st.selectedModel : (typeof selectedModel !== "undefined" ? selectedModel : ""),

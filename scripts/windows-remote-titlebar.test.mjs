@@ -42,7 +42,7 @@ test("独立窗口的原生标题跟随页面标题，主窗口保持程序标�
   const build = desktop.slice(desktop.indexOf("fn create_client_window("), desktop.indexOf("let content = window.add_child("));
   // 用户要求任务栏标题与独立窗口内容对应；只监听非主窗口，且不新增任何网页可调用的窗口命令。
   assert.match(build, /if !main \{[\s\S]*?on_document_title_changed\([\s\S]*?window_title_from_document\(&title\)[\s\S]*?webview\.window\(\)\.set_title\(&title\)/);
-  assert.match(build, /\.title\(TITLE\)/);
+  assert.match(build, /let os_window_title = if main \{[\s\S]*?\} else \{\s*TITLE\.to_owned\(\)\s*\};[\s\S]*?\.title\(&os_window_title\)/);
   assert.match(build, /app_bar::install\(&window, TITLE, main\)\?/);
   assert.doesNotMatch(desktop, /fn remote_window_title|fn remote_set_title|fn remote_set_window_title/);
   const capability = await readFile(new URL("src-tauri/capabilities/content-appearance.json", base), "utf8");
@@ -300,8 +300,10 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
   ]);
   assert.match(desktop, /\.inner_size\(512\.0,\s*288\.0\)/);
   assert.match(desktop, /append_pair\("theme",\s*if dark \{ "dark" \} else \{ "light" \}\)/);
-  assert.match(desktop, /fn sync_about_theme\(/);
-  assert.match(desktop, /window\.set_theme\(Some\(if dark/);
+  assert.match(desktop, /fn sync_about_theme\([\s\S]*?apply_native_titlebar_dark_mode\(window,\s*dark\);/);
+  assert.match(desktop, /fn apply_native_titlebar_dark_mode\(/);
+  const desktopCode = desktop.replace(/\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|\/\/[^\n]*/g, match => (match.startsWith('"') ? match : ""));
+  assert.doesNotMatch(desktopCode, /\bwindow\.set_theme\(/, "禁止调用 window.set_theme 污染主窗口共享 WebView2 Profile");
   assert.match(desktop, /builder = builder\.with_environment\(environment\.0\);/, "关于窗口应复用主 WebView2 Environment 避免冷启动独立进程树");
   assert.match(desktop, /fn schedule_about_window_prewarm\(/, "主窗口就绪后应延迟静默预热隐藏的关于窗口");
   assert.match(desktop, /WindowEvent::CloseRequested \{ api, \.\. \}[\s\S]*?api\.prevent_close\(\);[\s\S]*?close_window\.hide\(\)/, "非退出期关闭关于窗口应隐藏复用");

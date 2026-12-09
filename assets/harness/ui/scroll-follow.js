@@ -185,7 +185,7 @@ export function markTrackedScrollersHiddenIn(root, selector = ".tool-output, .tu
 export function withTrackedScrollUpdate(el, update, {
   streaming = false,
   preserveWhenNotFollowing = true,
-  atBottomThresholdPx = 24,
+  atBottomThresholdPx: _atBottomThresholdPx = 24,
   reengageThresholdPx = 8
 } = {}) {
   if (!el) {

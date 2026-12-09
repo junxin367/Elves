@@ -503,7 +503,7 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
 
   // 1) OverlayCoordinator 统一浮层与 Esc/pointerdown 边界（阶段 B4 彻底收口为单一路径）
   assert.match(overlaySrc, /WORKSPACE_READER_SELECTOR = "\.workspace-reader"/);
-  assert.match(globalInputSrc, /dismissOverlaysOutside\(event,\s*\{\s*kinds:\s*\["popup",\s*"datetime",\s*"tooltip",\s*"model-menu",\s*"skill-menu"\]\s*\}\)/);
+  assert.match(globalInputSrc, /dismissOverlaysOutside\(event,\s*\{\s*kinds:\s*\["popup",\s*"datetime",\s*"tooltip",\s*"model-menu",\s*"skill-menu",\s*"file-mention-menu"\]\s*\}\)/);
   assert.match(globalInputSrc, /if \(\(focusedPane && focusedPane\.mode !== "main"\) \|\| pathMatchesSelector\(path,\s*WORKSPACE_READER_SELECTOR,\s*event\.target\)\) return;/);
 
   // 2) SessionModel + SessionReader 权威生命周期、租约、同线程广播与同步落盘顺序
@@ -534,7 +534,7 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
   assert.match(paneSrc, /releaseOwnedLease\(\{\s*prune:\s*true\s*\}\)/);
   assert.match(paneSrc, /acquireSessionLease\(scope,\s*targetId,\s*paneId\)/);
   assert.match(paneSrc, /releaseSessionLease\(lease\.scope,\s*lease\.threadId,\s*paneId\)/);
-  assert.match(paneSrc, /let lastConnectionAvailable = connected === true;[\s\S]*if \(disposed \|\| next === lastConnectionAvailable\) return;/);
+  assert.match(paneSrc, /let lastConnectionAvailable = isPaneConnectionAvailable\(\);[\s\S]*if \(disposed \|\| next === lastConnectionAvailable\) return;/);
   assert.match(paneSrc, /\bsetConnection:\s*handleConnectionChange/);
   assert.match(paneSrc, /resolveSessionBodyPlaceholder\(state\.lifecycle,\s*false\)/);
   assert.match(paneSrc, /isSessionReadOnlyByLifecycle\(state\.lifecycle,\s*paneMode\)/);
@@ -563,7 +563,7 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
   assert.match(eventsSrc, /if \(pane\?\.streamKeyPrefix\) flushStreamPacer\(pane\.streamKeyPrefix\);/);
   assert.match(paneSrc, /if \(packet\.nativeError\?\.terminal\) flushStreamPacer\(streamKeyPrefix\);/);
   assert.match(eventsSrc, /syncAsyncQuestionsInBlockingState\(params\.threadId,\s*params\.requests\)/);
-  assert.match(eventsSrc, /const effectiveConnected = backendAvailable\(\) && stream\?\.readyState === EventSource\.OPEN;[\s\S]*dispatchBusEvent\(null,\s*\{\s*kind:\s*"connection",\s*event,\s*connected:\s*effectiveConnected\s*\},\s*dispatched\)/);
+  assert.match(eventsSrc, /const streamOpen = stream\?\.readyState === EventSource\.OPEN;[\s\S]*const effectiveConnected = backendAvailable\(\) && streamOpen;[\s\S]*setConnection\(effectiveConnected,\s*\{\s*transport:\s*streamOpen\s*\}\);[\s\S]*dispatchBusEvent\(null,\s*\{\s*kind:\s*"connection",\s*event,\s*connected:\s*effectiveConnected\s*\},\s*dispatched\)/);
   assert.match(paneSrc, /case "connection":[\s\S]*handleConnectionChange\(packet\.connected\)/);
   assert.match(sendCtrlSrc, /flushStreamPacer\(pane\.streamKeyPrefix\)/);
   assert.match(historyViewSrc, /streamKeyPrefix \? new Set\(\[\.\.\.itemKeys\]\.map\(key => `\$\{streamKeyPrefix\}\$\{key\}`\)\) : itemKeys/);
@@ -574,7 +574,7 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
   assert.match(approvalReqSrc, /targetPane\.applyRequestsSnapshot\?\.\(/);
   assert.match(paneSrc, /state\.threadMissing \|\| state\.threadMissingChecking/);
   assert.match(approvalStateSrc, /root\._approvalCommandResizeObserver/);
-  assert.match(approvalsSrc, /custom \? \{ onReload: target\.onReload \} : undefined/);
+  assert.match(approvalsSrc, /custom \? \{ onReload: target\.onReload, threadId: requestThreadId, thread: activeThread \} : \{ threadId: requestThreadId, thread: activeThread \}/);
   assert.match(compactionSrc, /export async function compactContextForThread/);
   assert.match(compactionSrc, /export async function manuallyUnlockCompaction/);
   assert.match(pendingSrc, /confirmPendingSend\(current\)[\s\S]*dispatchReceiptEvent\(current\.payload\?\.threadId,\s*\{[\s\S]*kind:\s*"send_404_confirmed"/);

@@ -254,8 +254,8 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
   const cssText = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
   assert.match(cssText, /@property --skill-text\{syntax:"<color>";inherits:true;initial-value:#2563a6\}/);
   assert.match(cssText, /@property --skill-mention-text\{syntax:"<color>";inherits:true;initial-value:#2563a6\}/);
-  assert.match(cssText, /:root:not\(\[data-theme=light\]\)\{[^}]*--skill-text:#75b7ef\}/, "系统暗色静态兜底须包含 --skill-text");
-  assert.match(cssText, /:root\[data-theme=dark\]\{[^}]*--skill-text:#75b7ef\}/, "手动暗色静态兜底须包含 --skill-text");
+  assert.match(cssText, /:root:not\(\[data-theme=light\]\)\{[^}]*--skill-text:#75b7ef[;}]/, "系统暗色静态兜底须包含 --skill-text");
+  assert.match(cssText, /:root\[data-theme=dark\]\{[^}]*--skill-text:#75b7ef[;}]/, "手动暗色静态兜底须包含 --skill-text");
   assert.match(cssText, /\.inline-skill,\.inline-goal,\.inline-scheduled\{[^}]*color:var\(--skill-mention-text,var\(--skill-text,var\(--skill\)\)\)/);
   assert.match(cssText, /\.inline-skill\{margin-right:0\}/, ".inline-skill 应去掉固定 0.3em 假间距改由真实尾空格承担间距");
   assert.match(cssText, /\.prompt-editor:not\(\[aria-disabled=true\]\)\s+\.inline-skill\[data-skill-openable=true\],\.message-skill\[data-skill-interactive=true\]\{cursor:pointer\}/);
@@ -1133,7 +1133,8 @@ test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区�
     WeakMap, Map, Set, Array, String, Number, Math, Object, JSON, Boolean,
     submittedDrafts: new WeakMap(),
     composerPrompt: composerPromptFn,
-    sameSkills: (l, r) => JSON.stringify(l.map(s => `${s.name}\0${s.path || ""}`)) === JSON.stringify(r.map(s => `${s.name}\0${s.path || ""}`))
+    sameSkills: (l, r) => JSON.stringify(l.map(s => `${s.name}\0${s.path || ""}`)) === JSON.stringify(r.map(s => `${s.name}\0${s.path || ""}`)),
+    sameFileMentionsList: (l, r) => JSON.stringify(l || []) === JSON.stringify(r || [])
   });
   rawVm.runInContext(sourceSection("function matchingDraft("), matchingDraftCtx);
   const sentPayload = { prompt: "hello", skills: undefined, goalMode: false, scheduledAtMs: null, permissionMode: "configured", images: [], files: [] };

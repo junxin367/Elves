@@ -1,6 +1,6 @@
 // 模型目录查询：按 ID 查找与比对模型、模型上下文键、同步后端模型目录、Claude 待生效设置，以及 Fast 偏好的记录与核对。
 
-import { loadModels, updateComposer } from "../../core/actions.js";
+import { loadModels } from "../../core/actions.js";
 import {
   getConversationPanesForThread, notifySidePanesModelsUpdated, readMainSessionState
 } from "../../core/pane-registry.js";

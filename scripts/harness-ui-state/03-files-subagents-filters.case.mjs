@@ -796,7 +796,7 @@ test("会话菜单在 Android 横屏/平板宽屏容器下与 session-tools 保�
       ...(androidFn ? { isAndroidContainer: () => true } : {}),
       ...(androidBridge ? { ElvesAndroid: { postMessage() {} } } : {}),
     });
-    vm.runInContext(`${desktopSlice}\nglobalThis.__desktop = desktop();`, ctx);
+    rawVm.runInContext(`${desktopSlice}\nglobalThis.__desktop = desktop();`, ctx);
     return ctx.__desktop;
   };
   assert.equal(runDesktop({ narrow: false }), true, "PC 宽屏应识别为桌面模式");

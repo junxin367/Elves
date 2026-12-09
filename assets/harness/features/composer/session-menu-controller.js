@@ -171,10 +171,6 @@ export function createSessionMenuController({
     return result.blocked ? null : rawQuery;
   }
 
-  function readActiveSlashQuery() {
-    return readActiveSlashState().query;
-  }
-
   function readActiveSlashState() {
     const { rawQuery, promptText, boundaryOffsets } = readLiveSlashContext();
     return {
@@ -825,15 +821,9 @@ export function createSessionMenuController({
     return supportsSessionGoalComposer(t, { creating: creatingNow(), fixedThread: capabilities.fixedThread === true });
   }
 
-  function collectSlashEntries() {
-    const active = readActiveSlashState();
-    return collectSlashEntriesForQuery(active.query, active.promptText);
-  }
-
-  function collectSlashEntriesForQuery(query, promptText = null) {
+  function collectSlashEntriesForQuery(query, _promptText = null) {
     if (!query) return [];
     const qRaw = String(query.raw ?? query.query ?? "").trim();
-    const backend = activePaneBackend();
     const entries = [];
     const skillCtx = resolveSkillCatalogTarget();
     const skills = resolveSessionSkillList(skillCtx?.scope, {

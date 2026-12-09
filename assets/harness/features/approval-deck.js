@@ -357,7 +357,7 @@ function renderCollapsedPill(root, state, card, meta) {
   state.pillInner.replaceChildren(bar);
 }
 
-function attachDeckHeaderControls(root, state, card, {
+function attachDeckHeaderControls(root, _state, card, {
   isQuestion,
   stepIndex,
   stepTotal,

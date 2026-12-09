@@ -38,7 +38,7 @@ test("主会话宽度锚定接线契约：shell.js 与 session-tools.js 覆盖�
   assert.match(shellSource, /createSessionPanel\(\{[\s\S]*mode:\s*"main"[\s\S]*messages:\s*\$\("#messages"\)/);
   assert.match(shellSource, /const widthAnchor = mainPane\.widthAnchor;/);
   assert.match(paneSource, /createWidthScrollAnchor\(\{[\s\S]*getRoot:\s*\(\)\s*=>\s*messagesEl/);
-  assert.match(paneSource, /widthAnchor\.consumeProgrammaticScroll\(messagesEl\)/);
+  assert.match(paneSource, /consumeProgrammaticScroll:\s*node\s*=>\s*widthAnchor\.consumeProgrammaticScroll\(node\)/);
   assert.match(paneSource, /widthAnchor\.handleResize\(\)/);
   assert.match(shellSource, /preserveHostWidth:\s*change\s*=>\s*widthAnchor\.preserve\(change\)/);
   assert.match(shellSource, /beginHostWidthDrag:\s*\(\)\s*=>\s*widthAnchor\.beginDrag\(\)/);
@@ -1735,7 +1735,7 @@ test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输�
   assert.match(scheduledSrc, /value:\s*"remove",\s*icon:\s*"trash",\s*danger:\s*true/, "定时消息删除项补齐危险语义");
   assert.match(sessionMenuSrc, /ui-menu session-related-menu session-related-menu-context thread-row-popup/, "侧边会话右键并入公共 .ui-menu.thread-row-popup 视觉");
   assert.match(sessionMenuSrc, /actionMenu\.style\.width\s*=\s*"max-content"/, "侧边会话右键改为紧凑自适应宽度");
-  assert.match(appSrc, /installTextContextMenu\(\)/, "主工作区与侧边 iframe 挂载统一文本右键菜单");
+  assert.match(appSrc, /installTextContextMenu\(\{\s*getQuoteAction:\s*resolveContextMenuQuoteAction\s*\}\)/, "主工作区与侧边 iframe 挂载统一文本右键菜单并注入引用动作解析");
   assert.match(previewSrc, /installTextContextMenu\(\)/, "独立文件预览窗挂载统一文本右键菜单");
   assert.doesNotMatch(desktopRs, /retain_context_menu_copy/, "桌面端 WebView2 彻底屏蔽原生系统右键菜单，不再放行原生 copy");
   assert.match(desktopRs, /COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ[\s\S]*?allows_service_url/, "桌面端仅对受信任本机来源用户主动操作放行剪贴板读取");

@@ -209,7 +209,7 @@ function transportRecoveryHarness() {
   vm.runInContext(channels.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""), context);
   vm.runInContext([
     sourceSection("function threadActionReadOnly(", "function threadReadOnlyMessage("),
-    (sourceSection("async function api(") + (sourceSection("function readCon", "async function r") + "\n" + sourceSection("function cancelC", "function cur"))),
+    (sourceSection("async function api(") + (sourceSection("function readCon", "async function r") + "\n" + sourceSection("function cancelConnectionProbe", "function cur"))),
     sourceSection("function currentChan", "let stream ="),
   ].join("\n"), context);
   context.createRemoteEventStream = () => context.createChannelEventStream();

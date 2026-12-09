@@ -47,7 +47,7 @@ import {
   pending, setPendingSendRequest, validSkillSelection
 } from "../conversation/pending-state.js";
 import { allReceipts, clearReceiptRegistry, installReceipt, receiptById } from "../conversation/receipt-registry.js";
-import { clearReceiptActivity, clearStoredReceipts, receiptBelongsHere, receiptNotice } from "../conversation/receipt-context.js";
+import { clearReceiptActivity, clearStoredReceipts, receiptBelongsHere } from "../conversation/receipt-context.js";
 import { clearAllGoalEditState, goalComposerRecoveries, setSelectedGoal } from "../goal/state.js";
 import { setSelectedScheduledAt } from "./scheduled-state.js";
 import { editingMessage, setEditingMessage } from "../messages/message-edit.js";

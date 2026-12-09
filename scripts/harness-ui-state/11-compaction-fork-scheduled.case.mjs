@@ -2131,7 +2131,8 @@ test("Antigravity 历史会话在详情尚未加载时也能识别已启用实�
 test("所有会话实例统一使用多选菜单管理显示模型并支持连续勾选串行保存", async () => {
   const module = await readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8");
   const popupSource = await readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8");
-  assert.match(popupSource, /trigger\.popupEmptyText \|\| \(hasFooter \? "本机暂无可用项目" : "暂无可用选项"\)/);
+  assert.match(popupSource, /const hasPinned = hasHeader \|\| hasFooter;/);
+  assert.match(popupSource, /trigger\.popupEmptyText \|\| \(hasPinned \? "本机暂无可用项目" : "暂无可用选项"\)/);
 
   const start = module.indexOf("  function currentHiddenModelIds()");
   const end = module.indexOf("  function renderInventory()", start);

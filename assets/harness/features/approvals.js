@@ -3,7 +3,7 @@
 import { createButton } from "../ui/button.js";
 import { formatReasoningEffortLabel } from "../display-labels.js";
 import { confirmAction } from "../ui/dialog.js";
-import { $, element } from "../ui/dom.js";
+import { element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { createActionInput, createTextarea, createTextInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";

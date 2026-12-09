@@ -753,7 +753,7 @@ test("完整排队编辑可打开 Skill 菜单，旧服务和历史编辑仍受�
   });
   nodeVm.runInContext([
     sourceSection("  const isPromptComposing = () =>", "  function resolveUnsuppressedSlashQuery("),
-    sourceSection("  function readActiveSlashQuery() {", "  function recordCommittedSlash("),
+    sourceSection("  function readActiveSlashState() {", "  function recordCommittedSlash("),
     sourceSection("  function updateSessionSkillMenu() {", "  function handleSlashKeydown("),
     "globalThis.updateSkillMenu = updateSessionSkillMenu;"
   ].join("\n"), context);
@@ -801,7 +801,7 @@ test("队列草稿发送完成保留新模型选择，不恢复为取回前的�
   const context = nodeVm.createContext({ nativeConnectionVersion: 1, queuedEdits: new Map([["thread", edit]]), selectedId: "thread",
     thread: { id: "thread", queuedEdits: [{ editId: "edit" }] }, editingQueuedMessage: edit,
     notifiedQueueEdits: null, selectedModel: "gpt-new", selectedEffort: "high", modelChoiceVersion: 2,
-    storeDraft() {}, persistQueuedEdits() {}, persistQueuedEditDraft: async () => {}, $: () => ({}), restoreDraft() {} });
+    storeDraft() {}, persistQueuedEdits() {}, persistQueuedEditDraft: async () => {}, $: () => ({}), restoreDraft() {}, updateComposer() {} });
   nodeVm.runInContext(sourceSection("function finishQueuedMessageEdit(", "function completeQueuedEditAction("), context);
   context.finishQueuedMessageEdit(edit);
   assert.equal(context.editingQueuedMessage, null);
@@ -1061,7 +1061,9 @@ test("客户端丢失会话存储后，从持久草稿恢复最新队列修改�
   Object.assign(context, {
     pending: null, submittedDrafts: new WeakMap(), goalComposerRecoveries: new Map(), failedInputRecoveries: new Map(),
     privateInputScope: value => JSON.stringify([value.device.id, value.device.createdAtMs]),
-    validSkillSelection: Array.isArray, validQueuedImageSources: Array.isArray,
+    validSkillSelection: Array.isArray,
+    validFileMentionSelection: value => value == null || Array.isArray(value),
+    fileMentionDrafts: new Map(), validQueuedImageSources: Array.isArray,
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     renderSelectedSkills() {}, selectedModel: "", selectedEffort: "", modelChoiceVersion: 1,
     setComposerAttachments: value => { context.currentAttachments = value; },
@@ -1115,7 +1117,7 @@ test("另一窗口结束队列编辑时直接清理编辑记录且不生成冲�
     persistSmallInputRecoveries() {}, persistQueuedEdits() {}, notice: message => assert.fail(message),
     persistQueuedEditDraft: async (value, remove) => { assert.equal(remove, true); removed.push(value.editId); },
     storeDraft: () => assert.fail("不能用旧 backup 覆盖其他窗口的新草稿"),
-    restoreDraft: () => { prompt.value = "另一窗口的新普通草稿"; }, $: () => prompt,
+    restoreDraft: () => { prompt.value = "另一窗口的新普通草稿"; }, $: () => prompt, updateComposer() {},
   });
   nodeVm.runInContext([
     sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
@@ -1151,6 +1153,8 @@ test("启动恢复与输入恢复横幅自动清理并忽略历史遗留的 queu
     recoveryGeneration: 1, recoveryScope: "scope-1",
     setRecoveryScope() {},
     validSkillSelection: Array.isArray,
+    validFileMentionSelection: value => value == null || Array.isArray(value),
+    fileMentionDrafts: new Map(),
     sessionStorage: {
       getItem: key => storage.has(key) ? storage.get(key) : null,
       setItem: (key, val) => storage.set(key, val),
@@ -1267,7 +1271,7 @@ test("压缩期间的队列编辑保留发送按钮、输入框和附件操作",
     const attachments = { setDisabled: setComposerAttachmentsDisabled };
     const readOnly = threadReadOnly(), closed = false, editingMsg = editingMessage, editingQueued = editingQueuedMessage;
     const busySending = busy, busyStopping = stopping, hasPendingReceipt = Boolean(pending), id = selectedId;
-    ${sourceSection("    attachments.setDisabled(", "    menuController.syncAddMenuOptions();")}
+    ${sourceSection("    const inputAttachmentsDisabled =", "    // 引用胶囊属纯本地草稿状态")}
   })()`, h.context);
   assert.equal(h.context.attachmentsDisabled, false);
 });
@@ -1511,7 +1515,7 @@ test("取回排队消息后沿用普通输入和发送入口，修改或清空�
       assert.equal(h.send.dataset.action, "send");
       assert.equal(h.send.dataset.queuedEditState, "editing");
       assert.equal(h.send.attributes["aria-label"], "发送消息");
-      assert.equal(h.send.title, "发送消息");
+      assert.equal(h.send.title, "发送消息（Ctrl + Enter）");
       assert.ok(h.send.querySelector(".arrowUp"));
       assert.equal(h.send.disabled, !value);
       assert.equal(h.edit.state, "editing");
@@ -1525,13 +1529,14 @@ test("取回排队消息后沿用普通输入和发送入口，修改或清空�
 test("排队输入发送明确失败时保留草稿和原编辑身份，并恢复普通发送入口", async () => {
   const h = queuedEditFeedbackHarness(), operation = h.context.submitQueuedMessageEdit();
   assert.equal(h.send.attributes["aria-label"], "发送中…");
-  assert.ok(h.send.querySelector(".spinner"));
+  assert.ok(h.send.querySelector(".send-sending-icon"));
+  assert.ok(h.send.querySelector(".sessionActive"));
   assert.equal(h.send.disabled, true);
   h.response.reject(new Error("发送操作明确失败"));
   await operation;
   assert.equal(h.send.attributes["aria-label"], "发送消息");
   assert.ok(h.send.querySelector(".arrowUp"));
-  assert.equal(h.send.querySelector(".spinner"), null);
+  assert.equal(h.send.querySelector(".send-sending-icon"), null);
   assert.equal(h.send.disabled, false);
   assert.equal(h.status.textContent, "");
   assert.equal(h.context.editingQueuedMessage, h.edit);
@@ -1550,7 +1555,8 @@ test("排队输入使用原编辑身份发送，在途重复点击不重复提�
   const operation = h.context.submitQueuedMessageEdit();
   assert.equal(h.status.textContent, "发送中…");
   assert.equal(h.send.attributes["aria-label"], "发送中…");
-  assert.ok(h.send.querySelector(".spinner"));
+  assert.ok(h.send.querySelector(".send-sending-icon"));
+  assert.ok(h.send.querySelector(".sessionActive"));
   assert.equal(h.send.disabled, true);
   await h.context.submitQueuedMessageEdit();
   assert.deepEqual(h.submissions.map(({ action, payload }) => [action, payload.editId, payload.prompt]),
@@ -1559,7 +1565,7 @@ test("排队输入使用原编辑身份发送，在途重复点击不重复提�
   await operation;
   assert.equal(h.status.textContent, "");
   assert.equal(h.send.attributes["aria-label"], "发送消息");
-  assert.equal(h.send.querySelector(".spinner"), null);
+  assert.equal(h.send.querySelector(".send-sending-icon"), null);
   assert.equal(h.send.disabled, false);
 });
 
@@ -1571,7 +1577,7 @@ test("排队输入发送结果未知时保留原回执和草稿，停止spinner�
   const record = h.context.pending;
   assert.equal(h.context.busy, false);
   assert.equal(h.send.disabled, true);
-  assert.equal(h.send.querySelector(".spinner"), null);
+  assert.equal(h.send.querySelector(".send-sending-icon"), null);
   assert.equal(h.context.pendingFeedbackReady(record), true);
   assert.equal(h.context.pending, record);
   assert.equal(h.context.editingQueuedMessage, h.edit);
@@ -1590,7 +1596,7 @@ test("其他编辑身份的请求不显示当前发送进度，取回期间禁�
   h.context.updateComposer();
   assert.equal(h.status.textContent, "");
   assert.equal(h.send.dataset.action, "send");
-  assert.equal(h.send.querySelector(".spinner"), null);
+  assert.equal(h.send.querySelector(".send-sending-icon"), null);
   h.edit.state = "starting";
   h.context.pending.payload.editId = h.edit.editId;
   h.context.updateComposer();
@@ -1598,7 +1604,7 @@ test("其他编辑身份的请求不显示当前发送进度，取回期间禁�
   assert.equal(h.send.dataset.action, "send");
   assert.equal(h.send.disabled, true);
   assert.equal(h.send.dataset.queuedEditState, "starting");
-  assert.equal(h.send.querySelector(".spinner"), null);
+  assert.equal(h.send.querySelector(".send-sending-icon"), null);
 });
 
 
@@ -1737,7 +1743,7 @@ function toolRenderer() {
     return node;
   }
   const context = {
-    element, icon: () => element("svg"),
+    element, icon: name => Object.assign(element("svg"), { dataset: { icon: name } }),
     isSubagentItem: () => false, transcriptEventTypes: new Set(),
     skillReadInfo: () => null, renderToolOutput: () => {},
     claudeQuestionReplies: () => null, renderClaudeQuestionReply: () => element("article"),
@@ -2114,8 +2120,15 @@ test("工具证据未知时实际渲染状态未知，不能因父轮运行或�
     for (const parentRunning of [false, true]) {
       const node = render({ id: "unknown-tool", type, status: "unknown", remoteItemCompleted: false },
         null, false, parentRunning);
+      const stateIcon = node.children[0]?.children[0];
       assert.match(node.textContent, /状态未知/);
       assert.doesNotMatch(node.textContent, /✓|已完成思考|已运行|进行中/);
+      assert.notEqual(stateIcon?.dataset?.icon, "toolDone");
+      assert.equal(stateIcon?.className.includes("is-done"), false);
+      if (type !== "dynamicToolCall") {
+        assert.equal(stateIcon?.dataset?.icon, "toolUnknown");
+        assert.equal(stateIcon?.className.includes("is-unknown"), true);
+      }
     }
   }
 });
@@ -2125,11 +2138,16 @@ test("等待工具在真实进行中与完成两态分别渲染，不以预计�
   const render = toolRenderer();
   const active = render({ type: "sleep", id: "sleep", status: "inProgress",
     startedAtMs: 10, durationMs: 15000, remoteItemCompleted: false }, null, false, true);
+  const activeIcon = active.children[0]?.children[0];
   assert.match(active.textContent, /进行中/);
-  assert.doesNotMatch(active.textContent, /✓/);
+  assert.equal(activeIcon?.dataset?.icon, "sessionActive");
+  assert.equal(activeIcon?.className.includes("is-active"), true);
+  assert.notEqual(activeIcon?.dataset?.icon, "toolDone");
   const completed = render({ type: "sleep", id: "sleep", status: "completed",
     startedAtMs: 10, completedAtMs: 15010, remoteItemCompleted: true }, null, false, false);
-  assert.match(completed.textContent, /✓/);
+  const completedIcon = completed.children[0]?.children[0];
+  assert.equal(completedIcon?.dataset?.icon, "toolDone");
+  assert.equal(completedIcon?.className.includes("is-done"), true);
   assert.doesNotMatch(completed.textContent, /进行中|状态未知/);
 });
 
@@ -2138,7 +2156,11 @@ test("失败与中断的工具条目不能渲染成功勾号", () => {
   const render = toolRenderer();
   for (const status of ["failed", "interrupted", "cancelled", "canceled"]) {
     const node = render({ type: "sleep", id: "sleep", status }, null, false, false);
+    const stateIcon = node.children[0]?.children[0];
     assert.doesNotMatch(node.textContent, /✓/);
+    assert.notEqual(stateIcon?.dataset?.icon, "toolDone");
+    assert.equal(stateIcon?.dataset?.icon, status === "failed" ? "toolFailed" : "toolInterrupted");
+    assert.equal(stateIcon?.className.includes(status === "failed" ? "is-failed" : "is-interrupted"), true);
     assert.match(node.textContent, status === "failed" ? /失败/ : /已中断/);
   }
 });

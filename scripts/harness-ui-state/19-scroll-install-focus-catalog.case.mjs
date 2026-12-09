@@ -1908,8 +1908,8 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
   assert.match(styleCss, /\/\* @harness-shared-ui:start scrollbar \*\/[\s\S]*?:where\(\*\)\{scrollbar-color:var\(--scrollbar-thumb,var\(--line\)\) transparent\}[\s\S]*?:where\(\*:hover,\*:active\)\{scrollbar-color:var\(--scrollbar-thumb-hover,var\(--line-heavy,var\(--line\)\)\) transparent\}[\s\S]*?@media\(prefers-contrast:more\)\{[\s\S]*?scrollbar-color:CanvasText Canvas[\s\S]*?\/\* @harness-shared-ui:end scrollbar \*\//,
     "全系统滚动条配色规则须纳入 @harness-shared-ui:start scrollbar 单一真源并覆盖默认/悬停/激活/高对比度");
 
-  assert.match(styleCss, /\.sidebar\{--sidebar-padding-inline:12px;z-index:var\(--layer-sidebar\);padding:16px var\(--sidebar-padding-inline\) 12px\}/,
-    ".sidebar 应以 --sidebar-padding-inline 统一维护左右 12px 边距");
+  assert.match(styleCss, /\.sidebar\{--sidebar-padding-inline:12px;z-index:var\(--layer-sidebar\);padding:calc\(16px \+ var\(--safe-area-top\)\) var\(--sidebar-padding-inline\) 12px calc\(var\(--sidebar-padding-inline\) \+ var\(--safe-area-left\)\)\}/,
+    ".sidebar 应以 --sidebar-padding-inline 统一维护左右 12px 边距并保留安全区补偿");
   assert.match(styleCss, /\.sidebar-content\{overflow-x:hidden;overflow-y:auto;scrollbar-gutter:stable;margin-right:calc\(-1 \* var\(--sidebar-padding-inline,12px\)\);padding-right:max\(0px,calc\(var\(--sidebar-padding-inline,12px\) - var\(--sidebar-scrollbar-width,0px\)\)\)\}/,
     ".sidebar-content 应延伸至侧栏右边界并按实测滚动条宽度精确补偿右侧内边距");
   assert.match(styleCss, /@media\(prefers-color-scheme:dark\)\{[^\n]*:root:not\(\[data-theme=light\]\)\{[^}]*--line-heavy:rgba\(237,237,237,\.156\)/,
@@ -2744,7 +2744,7 @@ test("OPT-001 回归：新建会话切换实例优先同步命中内存热缓存
   // 场景 C：已预热内存热缓存，切回实例首帧 0ms 直接显示“Gemini 4 Neon”，连“正在读取模型…”都不闪，且通知侧边面板同步刷新
   let sideNotifies = 0;
   ctxDisk.notifySidePanesModelsUpdated = () => { sideNotifies += 1; };
-  rawVm.runInContext('setModelsScope("codex"); setModels([]); setModelsLoadedAt(0); setModelDefaults({ model: "", reasoningEffort: "" });', ctxDisk);
+  rawVm.runInContext('clearModelCatalogEntries(); setModelsScope("codex"); setModels([]); setModelsLoadedAt(0); setModelDefaults({ model: "", reasoningEffort: "" });', ctxDisk);
   rendered.length = 0;
   ctxDisk.updateComposer();
   assert.deepEqual(rendered, ["Gemini 4 Neon"], "命中内存热缓存时同步首帧应直接展示模型名");

@@ -79,7 +79,7 @@ import {
   blurPromptForApproval, composerPrompt, focusPromptEditor, focusPromptEnd,
   getPromptPmView, insertPmFileMentionAtCaret,
   pastePmCodexSkills, pastePmInlineMentions, promptPlainText, promptSelection, resizeEditorInput,
-  resolvePromptSelectionRange, serializePromptSelectionForClipboard, setPromptSelection,
+  resolvePromptSelectionRange, serializePromptSelectionForClipboard,
   skillIdentity, syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
@@ -1371,7 +1371,6 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const id = getThreadId();
     const creating = isCreating();
     const t = activeThread();
-    const missing = isMissing();
     const subagentView = !fixedThread
       && (pane.state.relatedView?.kind === "subagent"
         || relatedSessionView?.kind === "subagent"
@@ -1646,7 +1645,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         : active
           ? withShortcutHint("加入待发送队列，当前任务结束后自动发送")
           : withShortcutHint("发送消息");
-    sendBtn.setAttribute("aria-label", sendingLabel || (goalMode ? "创建目标"
+    sendBtn.setAttribute("aria-label", sendingLabel || (editingQueued ? "发送消息" : goalMode ? "创建目标"
       : action === "stop" ? stopLabel : scheduling ? "设置定时发送" : queueOnly ? "发送到原生消息队列" : activeSendAriaLabel));
     sendBtn.title = sendingLabel || (editingQueued ? withShortcutHint("发送消息") : editingMsg ? "请先完成消息编辑"
       : goalMode ? (goalReason || withShortcutHint("创建目标"))

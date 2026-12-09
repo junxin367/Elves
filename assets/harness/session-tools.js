@@ -1303,7 +1303,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     onOverlayChange?.(next);
   };
   let changesEpoch = 0, detailEpoch = 0, changesController = null, detailController = null;
-  let files = [], selectedFile = null, changesLoaded = false, changesBusy = false;
+  let files = [], selectedFile = null, changesLoaded = false;
   let returnView = null, wrapDiff = false, pageExitTimer = null, detailExitTimer = null, restoreFocusOnPageExit = true;
   let project = null, displayedProject = null, detailRecord = null, authorized = true, projectSequence = 0;
   let legacyChangesUntil = 0;
@@ -1430,7 +1430,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     clearTimeout(liveTimer); liveTimer = null;
     ++liveVersion; ++changesEpoch; ++detailEpoch;
     changesController?.abort(); detailController?.abort();
-    changesController = null; detailController = null; changesBusy = false;
+    changesController = null; detailController = null;
     deferredList = null; deferredDetail = null;
   }
   function scheduleLive(delay = 350, fresh = false, manual = false) {
@@ -1857,7 +1857,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     stopLive();
     closeImagePreview();
     authorized = false; ++changesEpoch; ++detailEpoch;
-    changesController?.abort(); detailController?.abort(); changesBusy = false;
+    changesController?.abort(); detailController?.abort();
     for (const finish of [...cacheReads]) finish(null);
     for (const p of projects.values()) invalidateProject(p, "登录已失效，请重新登录。");
     projects.clear(); files = []; detailRecord = null; selectedFile = null;
@@ -1884,7 +1884,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
       hideDetail({ focus: false });
     }
     ++changesEpoch; ++detailEpoch; changesController?.abort(); detailController?.abort();
-    changesController = null; detailController = null; changesBusy = false;
+    changesController = null; detailController = null;
     const oldScope = project?.scope;
     if (oldScope !== undefined && oldScope !== value.cacheScope) {
       for (const p of projects.values()) {
@@ -1993,7 +1993,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     if (disposed || !authorized || !p) { status(changesStatus, unavailableChanges()); return; }
     const epoch = ++changesEpoch, generation = p.generation;
     changesController?.abort();
-    const controller = new AbortController(); changesController = controller; changesBusy = true;
+    const controller = new AbortController(); changesController = controller;
     const current = () => ownsProject(p) && p.generation === generation
       && changesEpoch === epoch && !controller.signal.aborted;
     if (p.list) attachList(p);
@@ -2028,7 +2028,6 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
 正在显示上次缓存：${error.message}` : `读取变更失败：${error.message}`, true);
     } finally {
       if (!disposed && changesEpoch === epoch) {
-        changesBusy = false;
         if (changesController === controller) changesController = null;
       }
     }
@@ -2727,7 +2726,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     stopLive();
     clearActiveLongPresses();
     if (detailVisible) hideDetail({ focus: false });
-    ++changesEpoch; changesBusy = false;
+    ++changesEpoch;
     changesController?.abort(); detailController?.abort();
     changesController = null; detailController = null;
     panel.inert = true;

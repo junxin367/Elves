@@ -575,7 +575,7 @@ export function queuedEditPersistenceHarness({ storageFails = false } = {}) {
       const prompt = $("#prompt");
       const sendController = { rememberDraft: () => rememberDraft() };
       const updateSessionComposer = opts => updateComposer(opts);
-      const menuController = { closeSkillMenu: () => closeSkillMenu(), updateSkillMenu: () => updateSkillMenu() };
+      const menuController = { closeSkillMenu: () => closeSkillMenu(), updateSkillMenu: () => updateSkillMenu(), closeFileMentionMenu: () => {}, updateFileMentionMenu: () => {} };
       const document = typeof globalThis.document !== "undefined" ? globalThis.document : { activeElement: null };
       ${sourceSection("  function handleSessionPromptInput(", "  form.onsubmit = async event => {")}
       return handleSessionPromptInput(event, options);
@@ -622,23 +622,38 @@ export function unfinishedQueueEditHarness() {
 
 export function queuedEditFeedbackHarness() {
   const h = queuedEditPersistenceHarness(), { context } = h, response = deferred();
-  const element = (tag, className = "", text = "") => ({
-    tag, className, text, dataset: {}, attributes: {}, children: [], disabled: false,
-    get textContent() { return this.text + this.children.map(node => node.textContent).join(""); },
-    set textContent(value) { this.text = value; this.children = []; },
-    setAttribute(key, value) { this.attributes[key] = value; },
-    append(...children) { this.children.push(...children); },
-    replaceChildren(...children) { this.text = ""; this.children = children; },
-    querySelector(selector) {
-      for (const node of this.children) {
-        if (selector.startsWith(".") ? node.className.split(" ").includes(selector.slice(1)) : node.tag === selector)
-          return node;
-        const nested = node.querySelector?.(selector);
-        if (nested) return nested;
-      }
-      return null;
-    },
-  });
+  const element = (tag, className = "", text = "") => {
+    const node = {
+      tag, className, text, dataset: {}, attributes: {}, children: [], disabled: false,
+      get textContent() { return this.text + this.children.map(child => child.textContent).join(""); },
+      set textContent(value) { this.text = value; this.children = []; },
+      setAttribute(key, value) { this.attributes[key] = value; },
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.text = ""; this.children = children; },
+      querySelector(selector) {
+        for (const child of this.children) {
+          if (selector.startsWith(".") ? child.className.split(" ").includes(selector.slice(1)) : child.tag === selector)
+            return child;
+          const nested = child.querySelector?.(selector);
+          if (nested) return nested;
+        }
+        return null;
+      },
+    };
+    node.classList = {
+      add(...names) {
+        const set = new Set(node.className.split(" ").filter(Boolean));
+        for (const name of names) if (name) set.add(name);
+        node.className = [...set].join(" ");
+      },
+      remove(...names) {
+        const drop = new Set(names);
+        node.className = node.className.split(" ").filter(name => name && !drop.has(name)).join(" ");
+      },
+      contains(name) { return node.className.split(" ").includes(name); },
+    };
+    return node;
+  };
   const send = element("button"), status = element("span");
   Object.assign(context, {
     element, icon: name => element("svg", name), send,
@@ -680,7 +695,7 @@ export function queuedEditFeedbackHarness() {
     sourceSection("function reportMutationError(", "function acceptedSendItem("),
     sourceSection("function pendingFeedbackReady(", "function clearPendingFeedbackTimer("),
     `function renderSendFeedback(){
-      const sendBtn = send, sendStatus = $("#send-status"), id = selectedId, t = thread;
+      const sendBtn = send, sendStatus = $("#send-status"), approvalArea = $("#approval-area"), id = selectedId, t = thread;
       const backend = isClaude() ? "claude" : (typeof isAntigravity === "function" && isAntigravity() ? "antigravity" : "codex");
       const capabilities = { queuedEdit: true, recordDiagnostics: true };
       const state = { sending: Boolean(sending), sendingSubmission: null, selectedScheduledAt: typeof selectedScheduledAt !== "undefined" ? selectedScheduledAt : null };
@@ -1053,7 +1068,7 @@ export function independentPromptOptimizationHarness(backend = "claude") {
     ${sourceSection("function canOpenPromptOptimizationSettingsNow() {", "function createSessionSendController(")}
     ${sourceSection("  // ---- 提示词优化 ----", "  optimizeBtn.onclick =")}
     ${sourceSection("  function commandCapabilityContext() {", "  function compactEntryAvailable() {")}
-    ${sourceSection("  function compactEntryVisible() {", "  function collectSlashEntries() {")}
+    ${sourceSection("  function compactEntryVisible() {", "  function collectSlashEntriesForQuery(")}
     ${sourceSection("  function syncAddMenuOptions() {", "  addBtn.popupDirection =")}
     globalThis.promptOptimizations = promptOptimizations;
     globalThis.promptOptimizationHosts = promptOptimizationHosts;
@@ -1245,6 +1260,7 @@ export function queuedReceiptHarness({ disk = storage(), refresh = async () => {
     `function renderPending() {
       const stage = $("#pending-area");
       const id = selectedId, backend = claudeThreadId(id) ? "claude" : antigravityThreadId(id) ? "antigravity" : "codex";
+      const activePaneBackend = () => backend;
       const scope = privateInputScope(session);
       const capabilities = { allowCreating: true, queuedEdit: true, allowEdit: true, fullGoalControls: true };
       const state = { sending: Boolean(sending), sendingPayload: sending?.payload || null };
@@ -1607,11 +1623,11 @@ export function sideCreationNavigationHarness() {
     sourceSection("async function openRelatedThread(", "function updateSideCreationStatus("),
     (sourceSection("function updateSideC", "function ren") + "\n" + sourceSection("function persistRela")),
     (sourceSection("function rememberDra", "function persistQueuedEdits(") + "\n" + sourceSection("function restoreDraf", "function res")),
-    sourceSection("function filterS", "function res"),
+    sourceSection("function filterSideThreadSidebar", "function res"),
     (sourceSection("async function selec", "function sho") + "\n" + sourceSection("function syncThr", "function syn")),
     sourceSection("function syncNewChatHash()", "function welcomeNode()"),
     sourceSection("function showWel", "function sel"),
-    ((sourceSection("function selectedThreadP", "function syn") + "\n" + sourceSection("async function start", "async functi")) + (sourceSection("function mergeIn", "function set") + "\n" + sourceSection("function clientUnreadBad", "async function l") + "\n" + sourceSection("function clientUnreadThr", "function sid"))),
+    ((sourceSection("function selectedThreadP", "function syn") + "\n" + sourceSection("async function startNewChat", "async functi")) + (sourceSection("function mergeIn", "function set") + "\n" + sourceSection("function clientUnreadBad", "async function l") + "\n" + sourceSection("function clientUnreadThr", "function sid"))),
     sourceSection("function selectedThreadR"),
     sourceSection("function closeDialogsForNotification()", "function drainPendingNotificationOpen("),
     sourceSection('window.addEventListener("popstate", event => {\n    const target =', "\n}\n"),
@@ -1687,7 +1703,7 @@ export function sharedOrdinaryDraftHarness(initial = null) {
         const prompt = $("#prompt");
         const sendController = { rememberDraft: () => rememberDraft() };
         const updateSessionComposer = opts => updateComposer(opts);
-        const menuController = { closeSkillMenu: () => closeSkillMenu(), updateSkillMenu: () => updateSkillMenu() };
+        const menuController = { closeSkillMenu: () => closeSkillMenu(), updateSkillMenu: () => updateSkillMenu(), closeFileMentionMenu: () => {}, updateFileMentionMenu: () => {} };
         const document = typeof globalThis.document !== "undefined" ? globalThis.document : { activeElement: null };
         ${sourceSection("  function handleSessionPromptInput(", "  form.onsubmit = async event => {")}
         return handleSessionPromptInput(event, options);
@@ -2062,6 +2078,10 @@ export function claudeSlashMenuHarness() {
         set selectedScheduledAt(v) { globalThis.selectedScheduledAt = v; },
       };
       let suppressedSlash = null;
+      let fileMentionIndex = 0, suppressedAt = null, pendingComposedAt = null, fileMentionItems = [];
+      let fileMentionPhase = "idle", fileMentionError = "", fileMentionQueryKey = "", lastFailedFileMentionKey = "";
+      let fileMentionRequestSeq = 0, fileMentionDebounceTimer = null, fileMentionAbort = null;
+      const fileMentionMenu = null, fileMentionCache = new Map();
       const isDisposed = () => false;
       const getDraftKey = () => globalThis.draftKeyOverride ?? (creating ? "new" : (selectedId || ""));
       const currentThreadId = () => selectedId;
@@ -2099,6 +2119,10 @@ export function claudeSlashMenuHarness() {
       ${sourceSection("  function closeSessionSkillMenu() {", "  // 普通 closeMenus")}
       ${sourceSection("  function commandCapabilityContext() {", "  function compactEntryAvailable() {")}
       ${sourceSection("  function compactEntryVisible() {", "  const handleDocumentSelectionChange =")}
+      const collectSlashEntries = () => {
+        const active = readActiveSlashState();
+        return collectSlashEntriesForQuery(active.query, active.promptText);
+      };
       globalThis.pane = pane;
       globalThis.slashMenuEntries = collectSlashEntries;
       globalThis.moveSlashIndex = moveSlashIndex;
@@ -2119,7 +2143,7 @@ export function claudeSlashMenuHarness() {
           if (!skillMenu.hidden) closeSessionSkillMenu();
           return;
         }
-        const activeQuery = readActiveSlashQuery();
+        const activeQuery = readActiveSlashState().query;
         if (!skillMenu.hidden || activeQuery) {
           renderSessionSkillMenu("", { query: activeQuery });
         }

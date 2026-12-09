@@ -4,7 +4,7 @@
 //   结合所属实例的 AGY 账号和订阅等级缓存及本地转录统计展示底部 `5h xx% 7d xx%` 及 320px 弹层。
 
 import { createBadge } from "../../ui/badge.js";
-import { $, element } from "../../ui/dom.js";
+import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { closePopup } from "../../ui/popup.js";
 import { createSegmented } from "../../ui/segmented.js";

@@ -364,8 +364,11 @@ export function openSkillEditModal({
         const extraCount = Math.max(0, (Number(res?.fileCount) || 1) - 1);
         if (extraCount > 0) {
           extraFilesNotice.hidden = false;
+          // 遵循 DESIGN.md 第 12.1 / 56.1 条：由独立图标槽位承载首行垂直居中，不在 .ui-icon 上设 margin-top。
+          const hintIcon = element("span", "skill-extra-files-hint-icon");
+          hintIcon.append(icon("info"));
           extraFilesNotice.replaceChildren(
-            icon("info"),
+            hintIcon,
             element(
               "span",
               "",

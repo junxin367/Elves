@@ -1903,7 +1903,6 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .tool-state.is-unknown{color:var(--warning-text,var(--warning))}
 .tool-state:is(.is-done,.is-failed,.is-interrupted,.is-unknown)>svg{width:14px;height:14px}
 .spinner{display:inline-block;width:12px;height:12px;border:1.5px solid var(--line);border-top-color:var(--muted);border-right-color:var(--muted);border-radius:50%;animation:thread-spin 1s linear infinite;flex-shrink:0}
-.tool-state.spinner{width:12px;height:12px;flex:0 0 12px}
 /* 用户要求会话内容流光每行统一只显示单个流光，长行首尾呼应、短行避免过于频繁：
  * 1. 保留底色 var(--muted) + 经明暗可读性校正的 var(--accent-text, var(--accent)) 轻主题微光 9 色标钟形波束；
  * 2. 以 @property --working-shimmer-progress (0 -> 1, 2.5s linear) 驱动双层 no-repeat 固定宽度光束（--working-shimmer-beam: 11em），
@@ -2012,13 +2011,12 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .command-group-panel>.tool-item{min-width:0;margin:0;border-radius:4px}
 .command-group-panel>.tool-item:last-child{margin-bottom:0}
 /* 展开过程明细行：使用无单位行高 1.45 随界面字号缩放；前置图标限定排除右侧折叠箭头并锁定 14px 槽位，
- * 避免与 .generic-tool-item/.tool-chevron/.command-chevron 特指度冲突造成矩形变形，spinner 左右各留 1px 与 14px 槽位居中对齐。 */
+ * 避免与 .generic-tool-item/.tool-chevron/.command-chevron 特指度冲突造成矩形变形。 */
 .command-group-panel>.tool-item>summary{min-width:0;min-height:28px;padding:3px 0;gap:6px;font-size:1rem;line-height:1.45}
 .command-group-panel>.tool-item>summary strong{font-size:inherit;font-weight:400}
 .command-group-panel>.tool-item .tool-description{min-width:0;font-family:inherit;font-size:inherit}
 .command-group-panel>.command-item .tool-description{font-family:Consolas,monospace;font-size:.92857rem}
 .command-group-panel>.tool-item>summary>.ui-icon:not(.tool-chevron):not(.command-chevron){width:14px;height:14px;flex:0 0 14px}
-.command-group-panel>.tool-item>summary>.tool-state.spinner{margin-inline:1px}
 @media(hover:none),(max-width:760px){.command-group-summary,.thinking-status{min-height:32px}}
 @media(prefers-reduced-motion:reduce){.command-group-title.working-label{color:inherit;-webkit-text-fill-color:currentColor}.command-group-chevron{transition:none}}
 @media(prefers-reduced-motion:reduce){.command-group-title.is-entering,.command-group-title.is-exiting,.command-group-title.working-label.is-entering,.command-group-state>.ui-icon.is-entering,.command-group-state>.ui-icon.is-exiting{animation:none}.command-group-title.is-exiting,.command-group-state>.ui-icon.is-exiting{display:none}.command-group-state{transition:none}}
@@ -4480,7 +4478,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .skill-body-textarea{width:100%;min-height:220px;resize:vertical;line-height:1.55}
 .skill-extra-files-hint{display:flex;align-items:flex-start;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:color-mix(in srgb,var(--info) 8%,transparent);color:var(--text-secondary);font-size:var(--control-font-size-sm,12px);line-height:1.5}
 .skill-extra-files-hint[hidden]{display:none}
-.skill-extra-files-hint>.ui-icon{width:15px;height:15px;color:var(--info);flex-shrink:0;margin-top:2px}
+.skill-extra-files-hint-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 15px;width:15px;height:1.5em;height:1lh;color:var(--info)}
+.skill-extra-files-hint-icon>.ui-icon{width:15px;height:15px}
 .skill-detail-section{display:flex;flex-direction:column;gap:6px}
 .skill-detail-list{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:var(--composer-bg,var(--bg))}
 .skill-detail-row{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:var(--control-font-size-sm,12px)}

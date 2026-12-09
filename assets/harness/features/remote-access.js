@@ -231,7 +231,6 @@ export function mountRemoteAccessPage(root) {
   let status = null;
   let credentials = null;
   let loginLocked = false;
-  let statusMessage = "";
 
   // 初始渲染先对齐左侧首个 frp 标签；后端状态到达后由 adoptStatus 同步到当前运行主链路（旧后台缺失 primary 时回退 zrok）。
   let editingPrimary = "frp";
@@ -798,7 +797,6 @@ export function mountRemoteAccessPage(root) {
   root.append(heading, panel, messageEl);
 
   function setStatusMessage(text = "") {
-    statusMessage = text;
     messageEl.textContent = text;
     messageEl.hidden = !text;
   }

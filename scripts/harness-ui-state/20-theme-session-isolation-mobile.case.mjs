@@ -1305,24 +1305,30 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
   assert.match(mainActivity, /edgeToEdge \? Color\.TRANSPARENT : background/);
   assert.match(mainActivity, /"systemBarsVersion", 2/);
   assert.match(mainActivity, /__ELVES_ANDROID_SYSTEM_BARS_V2__/);
-  assert.match(browserActivity, /getWindow\(\)\.setStatusBarColor\(background\)/,
-    "内置浏览器须保持原有实色状态栏，不接入全屏透明背景图");
+  assert.match(browserActivity, /private void applySystemBars\(int navColor\)\s*\{\s*applySystemBars\(background,\s*navColor\);\s*\}/,
+    "内置浏览器单参 applySystemBars 默认沿用实色 background 作为状态栏底色");
+  assert.match(browserActivity, /private void applySystemBars\(int statusColor,\s*int navColor\)[\s\S]*?getWindow\(\)\.setStatusBarColor\(statusColor\);/,
+    "内置浏览器双参 applySystemBars 须按显式实色设置状态栏颜色");
+  assert.doesNotMatch(browserActivity, /setDecorFitsSystemWindows\(false\)/,
+    "内置浏览器不得接入全屏透明背景图 edge-to-edge 逻辑");
 });
 
 
-test("Android 内置浏览器手势返回与系统返回键直接退出返回主会话且不触发网页后退", async () => {
+test("Android 内置浏览器手势返回与系统返回键统一走分层策略 handleSystemBack，且提供一键退出会话入口", async () => {
   const browserActivity = await readFile(
     new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserActivity.java", import.meta.url),
     "utf8"
   );
-  assert.match(browserActivity, /backCallback = this::exitToMainSession;/,
-    "API 33+ 手势返回回调须直接调用 exitToMainSession 退出浏览器返回主会话");
+  assert.match(browserActivity, /backCallback = this::handleSystemBack;/,
+    "API 33+ 手势返回回调须统一调用 handleSystemBack 执行分层返回策略");
   assert.match(browserActivity, /private void exitToMainSession\(\)\s*\{\s*hideKeyboard\(\);\s*finish\(\);\s*\}/,
-    "exitToMainSession 须收起键盘并 finish()，不得触发网页 goBack()");
-  assert.match(browserActivity, /public void onBackPressed\(\)\s*\{\s*exitToMainSession\(\);\s*\}/,
-    "API < 33 系统返回键须调用 exitToMainSession() 退出浏览器返回主会话");
+    "exitToMainSession 须收起键盘并 finish()，直接返回主会话");
+  assert.match(browserActivity, /public void onBackPressed\(\)\s*\{\s*handleSystemBack\(\);\s*\}/,
+    "API < 33 系统返回键须调用 handleSystemBack() 与 API 33+ 保持一致");
+  assert.match(browserActivity, /BrowserUiState\.BackDecision decision = uiState\.handleSystemBack\(sessionReady,\s*sessionHome,\s*canGoBack\);[\s\S]*?case EXIT_SESSION -> finish\(\);/,
+    "handleSystemBack 须委托 uiState 分层决策并在 EXIT_SESSION 时 finish()");
   assert.doesNotMatch(browserActivity, /dispatchKeyEvent\(KeyEvent event\)/,
-    "不得在 dispatchKeyEvent 中吞掉 KEYCODE_BACK 导致旧版系统无法退出返回主会话");
+    "不得在 dispatchKeyEvent 中吞掉 KEYCODE_BACK 导致旧版系统无法执行返回策略");
 });
 
 

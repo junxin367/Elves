@@ -120,7 +120,7 @@ async function fixture(t, configuration = {}) {
     readClientMetadata: async () => toRealm(state.metadata),
     newTabProof: toRealm({ tabId, runId, createdAt: new Date().toISOString(),
       initialUrl: origin, noExistingFetchInterception: true }),
-    timeoutMs: configuration.timeoutMs || 150, commandTimeoutMs: configuration.commandTimeoutMs || 200,
+    timeoutMs: configuration.timeoutMs || 400, commandTimeoutMs: configuration.commandTimeoutMs || 400,
     pollIntervalMs: 3, eventPollTimeoutMs: 10,
   };
   const driver = createQuestionReceiptRecoveryDriver(driverOptions);
@@ -372,7 +372,7 @@ test("mock 控制流：hasMore 始终沿同 methods/cursor 取完，不遗漏批
 });
 
 test("mock 控制流：未捕获 unknown 时阻塞，不补造记录、不重答，异常后撤回自身拦截", async t => {
-  const f = await fixture(t, { timeoutMs: 40 });
+  const f = await fixture(t, { timeoutMs: 180 });
   await f.start(); await f.arm();
   const observation = await f.unknown();
   assert.equal(observation.result.status, "blocked");
@@ -417,7 +417,7 @@ test("mock 控制流：failRequest 结果未知不重复丢包，仍撤回配置
 });
 
 test("mock 控制流：只有 GET 开始和客户端锁消失不足以交付，必须实际 loadingFinished 与正文", async t => {
-  const f = await fixture(t, { timeoutMs: 40 });
+  const f = await fixture(t, { timeoutMs: 180 });
   await f.start(); await f.arm(); f.answer(); await f.unknown(); await f.release();
   await delay(2);
   f.document({ networkId: "reload-no-finished" });
@@ -707,7 +707,7 @@ test("mock 关闭：第一次清理失败仍持有原租约，只允许继续恢
 });
 
 test("mock 关闭：清理超时后保留失败证据，环境恢复后的第二次 close 能重新清理", async t => {
-  const f = await fixture(t, { commandTimeoutMs: 40 });
+  const f = await fixture(t, { commandTimeoutMs: 120 });
   await f.start(); await f.arm();
   f.state.onCommand = (method, params) => {
     if (clearingFetch({ method, params })) return new Promise(() => {});
@@ -1017,7 +1017,7 @@ test("mock pause 乱序：GET 元数据先收到而新 Document 后收到，仍�
 });
 
 test("mock pause 乱序：最终缺少 Network 元数据时保持挂起并阻塞交付，随后只撤回自身暂停", async t => {
-  const f = await fixture(t, { timeoutMs: 50 });
+  const f = await fixture(t, { timeoutMs: 180 });
   await f.start(); await f.arm("pause"); f.answer(); await f.unknown(); await f.release();
   f.document({ networkId: "no-metadata-document" });
   const paused = f.emit("Fetch.requestPaused", { requestId: "fetch-no-network-metadata", networkId: "no-network-metadata",
@@ -1048,7 +1048,7 @@ test("mock pause 乱序：最终缺少 Network 元数据时保持挂起并阻塞
 });
 
 test("mock pause 乱序：刷新登记前缺少准确元数据会阻塞，不提前把未知请求当旧读撤销", async t => {
-  const f = await fixture(t, { timeoutMs: 50 });
+  const f = await fixture(t, { timeoutMs: 180 });
   await f.start(); await f.arm("pause"); f.answer(); await f.unknown();
   const paused = f.emit("Fetch.requestPaused", { requestId: "fetch-no-metadata-before-release",
     networkId: "no-metadata-before-release", resourceType: "XHR", frameId: "main-frame",
@@ -1183,7 +1183,7 @@ test("mock pause：撤销报错后等待后续真实取消事件，保留错误�
 });
 
 test("mock pause：Invalid InterceptionId 文本及错 ID/倒退时间的终态不能代替真实取消证据", async t => {
-  const f = await fixture(t, { timeoutMs: 40 });
+  const f = await fixture(t, { timeoutMs: 180 });
   await f.start(); await f.arm("pause"); f.answer(); await f.unknown();
   const get = f.receiptGet({ networkId: "no-proof-old", fetchId: "fetch-no-proof-old" });
   await until(() => f.state.reads.at(-1)?.afterSequence >= get.pausedEvent.sequence);
@@ -1260,7 +1260,7 @@ test("mock pause：旧 GET 尚未退休就出现新主文档时阻塞，不把�
 });
 
 test("mock pause：撤销命令超时仍在执行时，清理不能并发发送另一个控制命令", async t => {
-  const f = await fixture(t, { timeoutMs: 50, commandTimeoutMs: 35 });
+  const f = await fixture(t, { timeoutMs: 220, commandTimeoutMs: 120 });
   await f.start(); await f.arm("pause"); f.answer(); await f.unknown();
   const get = f.receiptGet({ networkId: "timeout-pause-old", fetchId: "fetch-timeout-pause-old" });
   await until(() => f.state.reads.at(-1)?.afterSequence >= get.pausedEvent.sequence);

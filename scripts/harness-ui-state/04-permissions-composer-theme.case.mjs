@@ -1154,7 +1154,7 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
   // 标准控件与触发器：92.86% 取整，与下拉菜单主文字同档
   for (const pattern of [
     /\.select-trigger\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.appearance-screen :is\(input:not\(\[type=range\],\[type=checkbox\],\[type=radio\],\[type=file\],\[type=color\],\[type=hidden\],\.popup-search\),\.select-trigger\)\{[^}]*font-size:var\(--control-font-size-md\)/,
+    /\.appearance-screen :is\(input:not\(\[type=range\],\[type=checkbox\],\[type=radio\],\[type=file\],\[type=color\],\[type=hidden\],\.popup-search,\.ui-datetime-input\),\.select-trigger\)\{[^}]*font-size:var\(--control-font-size-md\)/,
     /:is\(\.appearance-screen,\.settings-prompt-dialog\) button:not\([^)]+\)\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.composer-toolbar \.model-button\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.composer-toolbar \.permission-button\{[^}]*font-size:var\(--control-font-size-md\)/,
@@ -2153,7 +2153,9 @@ test("WSL 映射文件名只在界面还原，展开目录与打开文件仍保�
   assert.equal(directoryButton.attributes.get("aria-level"), "1");
   directoryButton.click();
   assert.deepEqual(opened[0], ["directory", rawDirectory]);
-  assert.equal(directoryButton.events.has("contextmenu"), false);
+  assert.equal(directoryButton.events.has("contextmenu"), true, "目录节点应支持右键菜单");
+  directoryButton.events.get("contextmenu")({});
+  assert.deepEqual(opened[1], ["menu", rawDirectory, "original-thread"], "目录右键菜单保留原始路径和来源会话");
 
   const rawName = "报告\uf05c第一版\uf03f.md", rawPath = `${rawDirectory}/${rawName}`;
   context.renderTreeRow({ name: rawName, path: rawPath, kind: "file", size: 128 }, 1, true);
@@ -2163,9 +2165,12 @@ test("WSL 映射文件名只在界面还原，展开目录与打开文件仍保�
   assert.equal(fileButton.dataset.path, rawPath);
   assert.equal(fileButton.attributes.get("aria-level"), "2");
   fileButton.click();
-  assert.deepEqual(opened[1], ["file", rawPath]);
+  assert.deepEqual(opened[2], ["file", rawPath]);
   fileButton.events.get("contextmenu")({});
-  assert.deepEqual(opened[2], ["menu", rawPath, "original-thread"], "右键预览保留原始文件路径和来源会话");
+  assert.deepEqual(opened[3], ["menu", rawPath, "original-thread"], "右键预览保留原始文件路径和来源会话");
+
+  context.renderTreeRow({ name: "broken.lnk", path: `${rawDirectory}/broken.lnk`, kind: "unsupported" }, 1, true);
+  assert.equal(list.children[2].events.has("contextmenu"), false, "不支持条目不挂载右键菜单");
 
   const parts = context.fileParts({ path: rawPath });
   assert.equal(parts.name, String.raw`报告\第一版?.md`);

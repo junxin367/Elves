@@ -10,10 +10,6 @@ import { openRelatedThread } from "../session/related.js";
 export function isSubagentItem(item) {
   return ["sub_agent_activity", "collab_agent_tool_call", "multi_agent_action"].includes(subagentToken(item.type));
 }
-function isSubagentMessage(item) {
-  return subagentToken(item.type) === "sub_agent_activity"
-    && (item.isMessage === true || subagentToken(item.kind) === "interacted");
-}
 function subagentToken(value) {
   return String(value || "").replace(/([a-z\d])([A-Z])/g, "$1_$2").replace(/[\s-]+/g, "_").toLowerCase();
 }

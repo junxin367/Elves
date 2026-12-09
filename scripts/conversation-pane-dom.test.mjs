@@ -191,6 +191,7 @@ function buildTestHarnessHtml() {
     import { getLiveThreadStore, removeLiveThreadStore } from "/features/conversation/live-store.js";
     import { privateInputScope } from "/features/session/capabilities.js";
     import { setRelatedSessionView } from "/features/session/related-state.js";
+    import { renderQueueArea } from "/features/queue/queue.js";
 
     const counters = {
       mainStops: 0,
@@ -219,7 +220,7 @@ function buildTestHarnessHtml() {
       renderGoalStatus: () => {},
       renderItem: () => document.createElement("div"),
       renderMessages: () => {},
-      renderQueueArea: () => {},
+      renderQueueArea,
       renderQueuedEditRecoveryControls: () => {},
       renderSidebar: () => {},
       requireAuthentication: () => {},
@@ -1669,7 +1670,7 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
       await waitFor(`(document.getElementById("messages")?.textContent || "").includes("主侧共看实时新增回复")`);
 
       // 点击返回按钮切回父主会话 A：右侧原本保留的 side-shared-1 侧边标签恢复可见，并立即从同一单源 liveStore 展示实时新增回复
-      await waitFor(`document.getElementById("related-session-back")?.hidden === false`);
+      await waitFor(`document.getElementById("related-session-back")?.hidden === false && getComputedStyle(document.querySelector("main.conversation")).transform === "none"`);
       await cdp.clickSelector("#related-session-back");
       const backToParent = await waitFor(`(() => {
         const main = document.querySelector("main.conversation");
@@ -1921,7 +1922,8 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
       mock.pushEvent({ method: "turn/completed", params: { threadId: "side-shared-1", turn: { id: "side-turn-mobile", status: "completed" } } });
       await waitFor(`(document.getElementById("messages")?.textContent || "").includes("手机端实时更新")`);
 
-      // 点击返回按钮回到父主会话 A
+      // 点击返回按钮回到父主会话 A（须等 related-session-enter 170ms 入场位移动画结束，避免点在视口外偏移坐标）
+      await waitFor(`document.getElementById("related-session-back")?.hidden === false && getComputedStyle(document.querySelector("main.conversation")).transform === "none"`);
       await cdp.clickSelector("#related-session-back");
       const mobileBack = await waitFor(`(() => {
         const main = document.querySelector("main.conversation");
@@ -5304,7 +5306,7 @@ test("真实浏览器验证：主内容区独占缺省效果按 4:6 视觉重心
       width: 1200, height: 800, deviceScaleFactor: 1, mobile: false,
     });
     await cdp.send("Page.navigate", { url: `${baseUrl}/manager.html` });
-    assert.equal(await waitUntil(`Boolean(document.getElementById("manager-state"))`), true,
+    assert.equal(await waitUntil(`document.readyState === "complete" && Boolean(document.getElementById("manager-state"))`), true,
       `代理管理器缺省测试页应加载成功：${cdp.exceptions.join(" | ")}`);
     const managerMetrics = await cdp.eval(`(() => {
       const screen = document.getElementById("manager-screen");

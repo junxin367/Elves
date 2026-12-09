@@ -1378,7 +1378,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
       assert.equal(aliasing.liveText, "同屏唯一增量X");
       const mainCount = await cdp.eval(`((document.querySelector(${JSON.stringify(mainSel)})?.querySelector(".messages")?.textContent || "").match(/同屏唯一增量X/g) || []).length`);
       assert.equal(mainCount, 1, "主面板同看时增量不得翻倍");
-      await h.waitFor(`document.getElementById("related-session-back")?.hidden === false`);
+      await h.waitFor(`document.getElementById("related-session-back")?.hidden === false && getComputedStyle(document.querySelector("main.conversation")).transform === "none"`);
       await cdp.clickSelector("#related-session-back");
       await h.waitFor(`(document.querySelector(${JSON.stringify(sideSel)})?.querySelector(".messages")?.textContent || "").includes("同屏唯一增量X")`);
       const sideCount = await cdp.eval(`((document.querySelector(${JSON.stringify(sideSel)})?.querySelector(".messages")?.textContent || "").match(/同屏唯一增量X/g) || []).length`);
@@ -1589,6 +1589,11 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         await cdp.clickSelector(`${rootSel} .send-button`);
         await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .send-button`)})?.click()`);
         await h.waitFor(`(document.querySelector(${JSON.stringify(`${rootSel} .composer-send-status`)})?.textContent || "").includes("发送中")`);
+        const sendDeadline = Date.now() + 5000;
+        while (sendCalls < 1 && Date.now() < sendDeadline) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        await new Promise(resolve => setTimeout(resolve, 60));
         const whileInFlight = await cdp.eval(`document.querySelector(${JSON.stringify(`${rootSel} .messages`)})?.textContent || ""`);
         assert.ok(!whileInFlight.includes("对等直发测试消息"), `[${target.label}][AGENTS.md] 发送中未确认前不得提前插入正文`);
         assert.equal(sendCalls, 1, `[${target.label}][R3-BUG6] 在途期间连点发送按钮只能发起 1 次请求`);
@@ -1722,20 +1727,51 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         assert.equal(compactSendCount, 0, `[${target.label}][R3-BUG2] 压缩锁期间不得放行未经许可的 /api/action/send`);
         mock.state.onSendAction = null;
 
-        // 6.6 [R3-BUG7]: 不支持 goalComposer 的线程输入 "/goal 目标校验" 提交时不得静默剥离或发送
+        // 6.6 [R3-BUG7]:
+        // (1) 不支持 goalComposer 的线程按 72dc6824 语义关闭 /goal 前缀解析，输入 "/goal 目标校验" 作为普通正文完整发送、绝不静默剥离 /goal；
+        // (2) 支持 goalComposer 但存在阻断条件（已有未完成目标）的线程输入 "/goal 目标校验" 提交时必须拦截发送且完整保留输入框内 /goal 前缀。
         const ngSel = await h.openThreadInTarget(target, NOGOAL_PARITY_ID, "禁目标基底消息");
-        let noGoalSendCalls = 0;
-        mock.state.onSendAction = async (_b, reqId) => { noGoalSendCalls += 1; return { status: 200, body: { requestId: reqId, state: "completed", result: { ok: true } } }; };
+        const noGoalSentBodies = [];
+        mock.state.onSendAction = async (body, reqId) => {
+          noGoalSentBodies.push(body);
+          return { status: 200, body: { requestId: reqId, state: "completed", result: { ok: true, threadId: body.threadId, deliveryState: "accepted", queuedMessages: [] } } };
+        };
         await h.setPromptText(ngSel, "/goal 目标校验");
-        await new Promise(resolve => setTimeout(resolve, 60));
+        await h.waitFor(`document.querySelector(${JSON.stringify(`${ngSel} .send-button`)})?.disabled === false`);
         await cdp.eval(`(() => {
           const form = document.querySelector(${JSON.stringify(`${ngSel} form.composer`)});
           form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
         })()`);
+        const ngDeadline = Date.now() + 4000;
+        while (noGoalSentBodies.length < 1 && Date.now() < ngDeadline) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        assert.equal(noGoalSentBodies.length, 1, `[${target.label}][R3-BUG7] 禁目标线程应按普通消息完整发送`);
+        assert.equal(noGoalSentBodies[0]?.prompt, "/goal 目标校验", `[${target.label}][R3-BUG7] 禁目标线程不得静默剥离 /goal 前缀，实得：${noGoalSentBodies[0]?.prompt}`);
+        mock.state.onSendAction = null;
+
+        // 切到支持 goalComposer 的 CODEX_PARITY_ID 并写入进行中目标，校验 /goal 被阻断时不剥离前缀且不发请求
+        mock.state.threads.get(CODEX_PARITY_ID).status = { type: "idle" };
+        mock.state.threads.get(CODEX_PARITY_ID).goal = { objective: "进行中目标", status: "active" };
+        const goalBlockedSel = await h.openThreadInTarget(target, CODEX_PARITY_ID, "保留基底消息");
+        mock.pushEvent({ method: "thread/goal/updated", params: { threadId: CODEX_PARITY_ID, goal: { objective: "进行中目标", status: "active" } } });
+        await new Promise(resolve => setTimeout(resolve, 80));
+        let blockedGoalSendCalls = 0;
+        mock.state.onSendAction = async (_b, reqId) => { blockedGoalSendCalls += 1; return { status: 200, body: { requestId: reqId, state: "completed", result: { ok: true } } }; };
+        await h.setPromptText(goalBlockedSel, "/goal 目标校验");
+        await new Promise(resolve => setTimeout(resolve, 60));
+        await cdp.eval(`(() => {
+          const form = document.querySelector(${JSON.stringify(`${goalBlockedSel} form.composer`)});
+          form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        })()`);
         await new Promise(resolve => setTimeout(resolve, 120));
-        const ngPrompt = await cdp.eval(`document.querySelector(${JSON.stringify(`${ngSel} .prompt-editor`)})?.value || ""`);
-        assert.ok(ngPrompt.includes("/goal"), `[${target.label}][R3-BUG7] 禁止目标线程不得静默剥离 /goal 前缀，实得：${ngPrompt}`);
-        assert.equal(noGoalSendCalls, 0, `[${target.label}][R3-BUG7] /goal 被阻断时不得调用 /api/action/send`);
+        const blockedGoalPrompt = await cdp.eval(`document.querySelector(${JSON.stringify(`${goalBlockedSel} .prompt-editor`)})?.value || ""`);
+        assert.ok(blockedGoalPrompt.includes("/goal"), `[${target.label}][R3-BUG7] /goal 被阻断时不得静默剥离 /goal 前缀，实得：${blockedGoalPrompt}`);
+        assert.equal(blockedGoalSendCalls, 0, `[${target.label}][R3-BUG7] /goal 被阻断时不得调用 /api/action/send`);
+        await h.setPromptText(goalBlockedSel, "");
+        delete mock.state.threads.get(CODEX_PARITY_ID).goal;
+        mock.pushEvent({ method: "thread/goal/cleared", params: { threadId: CODEX_PARITY_ID } });
+        await new Promise(resolve => setTimeout(resolve, 60));
         mock.state.onSendAction = null;
 
         // 6.7 [R3-BUG8]: 发送在途期间切走后请求失败，不得把失败草稿污染到其他线程输入框
@@ -3677,6 +3713,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         assert.equal(mobileNestedCard?.hasOnClick, false);
 
         // 点击返回回到 AGY 主会话，确认卡片恢复后真正执行第二次点击并再次进入 AGY 子智能体整页
+        await h.waitFor(`document.getElementById('related-session-back')?.hidden === false && getComputedStyle(document.querySelector('main.conversation')).transform === 'none'`);
         await cdp.clickSelector("#related-session-back");
         await h.waitFor(`(() => {
           const main = document.querySelector('main.conversation');

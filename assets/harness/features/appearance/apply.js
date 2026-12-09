@@ -12,10 +12,10 @@ import {
   beginThemeDiagnosticTransition, builtinThemesLoaded, clearThemeDiagnosticTimers,
   consumeRepairedThemeFallback, currentAutomaticThemeLightLux, currentFileReadingFontSize, defaultCodeFont, defaultUiFont,
   finishThemeDiagnosticTransition, fontStack, hasSavedAppearancePalette, loadBuiltinThemes,
-  localAppearance, observeAutomaticThemeShift, observeThemeLight, readAppearance,
+  localAppearance, observeAutomaticThemeShift, observeThemeLight,
   readRemoteBackground, reconcileAppearanceWithThemes, recordThemeDiagnostic, remoteBackground,
   remoteBackgroundDataPattern, remoteBackgroundOperation, resetAutomaticThemeCompensation,
-  setAmbientLightStatus, setAppearance, setAutomaticThemeCandidate, setAutomaticThemeLightDrop,
+  setAmbientLightStatus, setAutomaticThemeCandidate, setAutomaticThemeLightDrop,
   setAutomaticThemeLuxShift, setAutomaticThemeShiftProbe, setRemoteBackground, setRemoteBackgroundError,
   setRemoteBackgroundOperation, syncAppearanceThemeControls
 } from "./theme.js";

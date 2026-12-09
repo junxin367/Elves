@@ -2,7 +2,7 @@
 
 import { pageLeaving, session } from "../../core/state.js";
 import { formatDurationMs } from "../../format.js";
-import { claudeToolPresentation, genericToolPresentation, reasoningPreviewText } from "./item-presentation.js";
+import { genericToolPresentation, reasoningPreviewText } from "./item-presentation.js";
 import { skillReadInfo } from "./tool-info.js";
 import { textContent } from "./user-content.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";

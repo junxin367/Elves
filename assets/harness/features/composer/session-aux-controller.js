@@ -3,7 +3,7 @@
 // 待确认回执/压缩/删除/失败恢复横幅、审批区避让挂载与 sessionMetrics 统计轮询。
 
 import {
-  closeComposerMenus, mutate, renderGoalStatus as renderFullGoalStatus,
+  closeComposerMenus, renderGoalStatus as renderFullGoalStatus,
   renderQueueArea as renderFullQueueArea, renderQueuedEditRecoveryControls,
   resolvePending, selectThread
 } from "../../core/actions.js";
@@ -87,7 +87,6 @@ export function createSessionAuxController({
   activeThread,
   activePaneBackend,
   activePaneInstanceId,
-  goalComposerReason,
   getPendingReceipt = null,
   canTakeFocus,
   draftSnapshot,
@@ -528,7 +527,6 @@ export function createSessionAuxController({
       const claudeOrAgyMessage = !unavailable && ["send", "editMessage"].includes(receipt.action)
         && (backend === "claude" || backend === "antigravity"
           || claudeThreadId(receipt.payload?.threadId) || antigravityThreadId(receipt.payload?.threadId));
-      const unknown = receipt.receiptState === "unknown" || receipt.state === "unknown";
       const box = element("div", "pending-banner", unavailable
         ? "回执损坏或属于旧授权。请检查原生会话后人工解除锁定，不会自动重发。"
         : claudeOrAgyMessage ? "正在确认消息送达，确认后会自动更新，无需操作。"

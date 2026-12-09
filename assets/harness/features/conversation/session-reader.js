@@ -1549,6 +1549,19 @@ export function createSessionDataController({
       onRenderGoalStatus?.();
       onSyncSubagentMetaBar?.();
       onScheduleMessages?.();
+      // 主面板由 history.js 的 onEventApplied 在空闲/完成事件后调度重读；
+      // 侧边与子智能体面板无 onEventApplied，须在此对齐空闲/完成/终态错误后的轻量重读，避免依赖 2s 轮询或不轮询线程永不同步。
+      if (paneMode !== "main" && isPaneOnline() && !isEnded() && !document.hidden && !pageLeaving) {
+        if (method === "turn/completed" || nativeError?.terminal) {
+          scheduleSessionReload(180);
+        } else if (method === "thread/status/changed") {
+          const raw = params?.status?.status || params?.status;
+          const statusType = typeof raw === "string" ? raw : raw?.type;
+          if (!["active", "inProgress", "running", "pending"].includes(statusType)) {
+            scheduleSessionReload(180);
+          }
+        }
+      }
       return;
     }
     if (method === "thread/tokenUsage/updated") {

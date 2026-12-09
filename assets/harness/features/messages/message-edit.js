@@ -2,7 +2,7 @@
 
 import { isAndroidContainer } from "../../platform.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
-import { $, element } from "../../ui/dom.js";
+import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import {

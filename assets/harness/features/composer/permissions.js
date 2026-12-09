@@ -1,7 +1,6 @@
 // 输入区权限选择：按实例读取可用权限模式、更新权限控件并提交修改；权限目录与每个会话、新建草稿的选择记录在 options-state.js。
 
 import { configurePermissionPopup, permissionLabel, permissionModeKnown, permissionOptions } from "../../permissions.js";
-import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { setSelectOptions } from "../../ui/select.js";
 import { mutate, updateComposer } from "../../core/actions.js";

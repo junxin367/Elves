@@ -766,7 +766,7 @@ export function appearanceThemeColors(theme, palette) {
   const sessionStatusSurfaces = [side, background, surfaces["control-bg"], mixColor(side, foreground, sidebarHighlight)];
   const buttons = {};
   // 与 style.css 的审批/设置卡片及管理页的 card/popover 表面对齐；不改变发送、危险、强调按钮和无自定义色主题。
-  for (const [prefix, surface] of Object.entries({ button: background, "button-side": side,
+  for (const [prefix, _surface] of Object.entries({ button: background, "button-side": side,
     "button-card": card, "button-composer": surfaces["composer-bg"], "button-control": surfaces["control-bg"] })) {
     const colors = customButton ? appearanceButtonColors(customButton, background)
       : { bg: foreground, text: primaryText, hover: primaryHover, active: primaryActive, outline: "transparent" };

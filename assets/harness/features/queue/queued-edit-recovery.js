@@ -4,7 +4,6 @@ import { createButton } from "../../ui/button.js";
 import { copyText } from "../../ui/clipboard.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { element } from "../../ui/dom.js";
-import { notice } from "../../ui/notice.js";
 import { mutate, updateComposer } from "../../core/actions.js";
 import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { busy, connected, session } from "../../core/state.js";

@@ -2301,10 +2301,13 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   assert.deepEqual({ ...opened[0].fileAccess.dimensions }, { width: 1080, height: 1920 });
   assert.equal(opened[0].fileAccess.autoplay, true, "页内正在播放时弹窗应自动续播");
 
-  // 弹窗播放至 21s 后关闭，进度回写页内播放器与视图状态
+  // 弹窗播放至 21s 后关闭：弹窗期间页内视频源先释放防双流 429，关闭重挂并在 loadedmetadata 后同步进度
+  assert.equal(video.getAttribute("src"), null, "打开视频弹窗期间应释放页内视频源避免双流竞争");
   opened[0].fileAccess.onStop(21);
   opened[0].fileAccess.onClose();
   assert.equal(view.mediaTime, 21);
+  assert.equal(video.src, resource, "关闭视频弹窗后应重挂页内视频源");
+  video.dispatch("loadedmetadata");
   assert.equal(video.currentTime, 21);
 
   // 页内处于暂停态（21s）再次点全屏：弹窗不应强行出声（autoplay: false）

@@ -1643,7 +1643,7 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
   ]);
 
   // 1) CSS 与图标静态门禁：方案 A 淡入淡出、运行中思考态保留柔化图标槽、减少动态效果关闭过渡、通用 tools 图标隐藏左下角未读圆点
-  assert.match(iconsJs, /\bthinking:\s*'<path /);
+  assert.match(iconsJs, /\bthinking:\s*'<circle class="thinking-bulb-core"[^>]*><path /);
   assert.match(styleCss, /\.command-group-title-stage\{position:relative;display:grid;align-items:center;min-width:0\}/);
   assert.match(styleCss, /\.command-group-title\.working-label\.is-entering\{animation:working-shimmer 2\.5s linear infinite,command-group-fade-in 180ms ease-out both\}/);
   assert.match(styleCss, /\.command-group-title\.is-exiting\{[^}]*animation:command-group-fade-out 140ms ease-out forwards\}/);

@@ -112,9 +112,6 @@ export function enabledInstanceIds() {
   // 所有环境统一按实例开关决定列表入口，不按发行版名称筛选。
   return availableSessionInstances().filter(instance => sessionInstanceEnabled(instance.id)).map(instance => instance.id);
 }
-function sessionBackendEnabled(backend) {
-  return availableSessionInstances().some(instance => instance.backend === backend && sessionInstanceEnabled(instance.id));
-}
 export function migrateSessionInstances(preferences, instances) {
   // 旧类型开关仅迁移到原默认实例；新发现的同类型实例与未安装默认槽位保持关闭，各实例允许全部关闭。
   if (preferences.sessionInstances && typeof preferences.sessionInstances === "object") return false;

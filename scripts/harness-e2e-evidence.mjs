@@ -38,7 +38,7 @@ const essentialInputs = [
   "assets/harness/app.js",
   "crates/elves-harness/src/lib.rs",
   "crates/elves-harness/src/codex_service.rs",
-  "crates/elves-core/src/prompt_optimize.rs",
+  "crates/elves-harness/src/prompt_optimization/mod.rs",
   "crates/elves-core/src/protocol_server.rs",
   "scripts/harness-e2e.mjs", "scripts/harness-e2e-evidence.mjs",
   "scripts/harness-e2e-environment.mjs",

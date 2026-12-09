@@ -2498,6 +2498,7 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
         return d;
       },
       logout() {},
+      mountDesktopUpdateControl: () => () => {},
     });
     const navSrc = await readFile(new URL("../../assets/harness/features/main-navigation.js", import.meta.url), "utf8");
     rawVm.runInContext(stripModule(navSrc) + "\nglobalThis.nav = mountMainNavigation({ workspace, openSettings, openScheduledTasks, openRemoteAccess, logout });", navCtx);

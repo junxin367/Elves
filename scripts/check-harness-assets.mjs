@@ -161,11 +161,16 @@ if (linkCheck.status !== 0) {
   else {
     const checked = new Map([...sources].filter(([file]) => !file.startsWith("vendor/"))
       .map(([file, text]) => [resolve(assetRoot, file), text]));
-    const { undeclared, duplicates } = analyzeHarnessModules(ts, checked);
+    const { undeclared, duplicates, redeclared, unused } = analyzeHarnessModules(ts, checked);
+    const fmt = finding => finding.file.includes(":") ? finding.file : relative(root, finding.file);
     for (const finding of undeclared)
-      errors.push(`${finding.file.includes(":") ? finding.file : relative(root, finding.file)}:${finding.line}: 使用了没有导入也没有声明的名字 ${finding.name}`);
+      errors.push(`${fmt(finding)}:${finding.line}: 使用了没有导入也没有声明的名字 ${finding.name}`);
     for (const finding of duplicates)
-      errors.push(`${finding.file.includes(":") ? finding.file : relative(root, finding.file)}:${finding.line}: 对象字面量存在重复属性键 ${finding.name}`);
+      errors.push(`${fmt(finding)}:${finding.line}: 对象字面量存在重复属性键 ${finding.name}`);
+    for (const finding of redeclared)
+      errors.push(`${fmt(finding)}:${finding.line}: 存在重复声明 ${finding.name}`);
+    for (const finding of unused)
+      errors.push(`${fmt(finding)}:${finding.line}: 存在未使用的声明或导入 ${finding.name}`);
   }
 }
 
@@ -311,5 +316,5 @@ if (errors.length) {
   console.error(errors.join("\n\n"));
   process.exitCode = 1;
 } else {
-  console.log(`Harness 资源检查通过：${resources.length} 个网页资源，${jsFiles.length} 个 JS 文件语法、import 与导出链接、未声明名字、分层、无循环依赖与预加载均有效。`);
+  console.log(`Harness 资源检查通过：${resources.length} 个网页资源，${jsFiles.length} 个 JS 文件语法、import 与导出链接、未声明名字、重复声明、未使用变量/导入、分层、无循环依赖与预加载均有效。`);
 }

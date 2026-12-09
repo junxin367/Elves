@@ -1829,9 +1829,10 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     assert.equal(switches[0].unsupported, expectDisabled);
   }
 
-  // 5) 删除确认弹窗：Antigravity 主会话包含“所属临时侧边会话将一并关闭。”，Claude 保持不含。
+  // 5) 删除确认弹窗：统一简化为永久删除原生会话历史与草稿提示，并保留 nativePermanent = claude || antigravity 永久删除门禁。
   const deletionSource = await readFile(new URL("../../assets/harness/features/sidebar/thread-deletion.js", import.meta.url), "utf8");
-  assert.match(deletionSource, /\$\{claude \? "" : "所属临时侧边会话将一并关闭。"\}/);
+  assert.match(deletionSource, /const nativePermanent = claude \|\| antigravity;/);
+  assert.match(deletionSource, /`将永久删除「\$\{record\.title\}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。`/);
 
   // 6) R1/方案A 回归：手机整页 AGY 侧边占位符不误显 Codex 文案且不依赖外层闭包 fixedThread；闲置退订临时侧边允许 markRead；设置页 capabilityError 不重复渲染。
   const composerSource = await readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
@@ -2280,7 +2281,7 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   const overlayCoordinatorJs = await readFile(new URL("../../assets/harness/core/overlay-coordinator.js", import.meta.url), "utf8");
   // 阶段 B4：global-input 分层关闭统一委托 overlay-coordinator；Escape 先按优先级 20 关 activePopup 子下拉，再按优先级 30 撤销关闭 activeDateTimePicker，且外部点击识别 isDateTimeOwnedPopup。
   assert.match(globalInputJs, /handleOverlayEscape\(event,\s*\{\s*preferredOwnerPaneId:/);
-  assert.match(globalInputJs, /dismissOverlaysOutside\(event,\s*\{\s*kinds:\s*\["popup",\s*"datetime",\s*"tooltip",\s*"model-menu",\s*"skill-menu"\]\s*\}\)/);
+  assert.match(globalInputJs, /dismissOverlaysOutside\(event,\s*\{\s*kinds:\s*\["popup",\s*"datetime",\s*"tooltip",\s*"model-menu",\s*"skill-menu",\s*"file-mention-menu"\]\s*\}\)/);
   assert.match(overlayCoordinatorJs, /id:\s*"global-popup"[\s\S]*?escPriority:\s*20[\s\S]*?closePopup\(true\)/);
   assert.match(overlayCoordinatorJs, /id:\s*"global-datetime"[\s\S]*?escPriority:\s*30[\s\S]*?isDateTimeOwnedPopup\(activePopup\)[\s\S]*?closeDateTimePicker\(\{\s*restoreFocus:\s*true,\s*revert:\s*true\s*\}\)/);
 

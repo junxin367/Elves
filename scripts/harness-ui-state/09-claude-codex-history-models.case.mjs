@@ -567,7 +567,7 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   assert.match(cssText, /\.tool-state\{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:0 0 14px;line-height:1;text-align:center\}/, "过程明细状态符须在 14px 槽位内水平垂直居中");
   assert.match(cssText, /\.command-group-panel>\.tool-item>summary\{[^}]*line-height:1\.45\}/, "展开过程明细行须使用无单位行高 1.45 适配全字号");
   assert.match(cssText, /\.command-group-panel>\.tool-item>summary>\.ui-icon:not\(\.tool-chevron\):not\(\.command-chevron\)\{width:14px;height:14px;flex:0 0 14px\}/, "展开过程明细前置图标须限定排除折叠箭头并固定 14px 正方形槽位");
-  assert.match(cssText, /\.command-group-panel>\.tool-item>summary>\.tool-state\.spinner\{margin-inline:1px\}/, "展开过程明细 12px 旋转环须在 14px 左槽中水平居中");
+  assert.match(cssText, /\.tool-state\.is-active>svg\{width:12px;height:12px;overflow:visible\}/, "展开过程明细进行中采用 12px 同源微缩星轨彗星并在 14px 左槽中居中");
   assert.match(cssText, /\.command-item>summary>\.command-chevron\{width:12px;height:12px;flex:0 0 12px;/, "命令折叠箭头须锁定 12px 正方形尺寸");
   assert.match(cssText, /\.fork-source\{display:flex;align-items:flex-start;gap:6px;[^}]*line-height:1\.5;text-align:left;/, "继续自聊天入口折行时须顶对齐首行");
   assert.match(cssText, /\.fork-source-icon\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 16px;width:16px;height:1\.5em;height:1lh\}/, "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中");
@@ -1831,9 +1831,12 @@ function claudeHistoryModelMenuHarness({ cached = false, stale = false } = {}) {
     cacheDisplayData(...args) { cacheWrites.push(args); }, scheduleCatalogRefresh() {}, updateComposer() {}, element,
     $: selector => selector === "#model-settings" ? menu : selector === "#model-button" ? trigger : null,
     threadReadOnly: () => false, isReadOnly: () => context.threadReadOnly(), isDisposed: () => context.disposed,
+    capabilities: { fixedThread: false },
+    currentThreadId: () => context.selectedId || "",
     activePaneBackend: () => context.activeBackend(),
+    activePaneInstanceId: () => context.activeInstanceId(),
     closePopup() {}, closeComposerMenus() { menu.hidden = true; },
-    closeSessionSkillMenu() {}, closeSessionModelMenu() { menu.hidden = true; },
+    closeSessionSkillMenu() {}, closeSessionFileMentionMenu() {}, closeSessionModelMenu() { menu.hidden = true; },
     fitComposerMenu() {}, fitSessionModelMenu() { context.fitComposerMenu(); },
     focusSessionModelMenuOption() {},
     renderModelMenu() {

@@ -21,11 +21,6 @@ import { currentThreadDisplay } from "./thread-cache.js";
 const applicationIds = new Set(["vscode", "visualStudio", "sublimeText", "githubDesktop",
   "fileManager", "gitBash", "cmder", "rider", "intellij", "powershell",
   "wsl", "codexCli", "claudeCli", "antigravityCli"]);
-const CLI_TARGET_BY_BACKEND = Object.freeze({
-  codex: "codexCli",
-  claude: "claudeCli",
-  antigravity: "antigravityCli"
-});
 const CLI_ICON_BY_TARGET = Object.freeze({
   codexCli: "codex",
   claudeCli: "claude",
