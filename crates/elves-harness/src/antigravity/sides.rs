@@ -39,8 +39,13 @@ fn default_side_boundary_injected() -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SideConversationState {
-    /// 所属主会话的 Elves ID（如 `antigravity-<parent_native_id>`）。
+    /// 所属主会话的 Elves ID（如 `antigravity-<initial_native_id>`）。
     pub(super) parent_id: String,
+    /// 创建分叉瞬间父会话的真实原生 ID。
+    /// 父会话经历单轮 `/rewind` 重建后 Elves ID（`parent_id`）不变但 `parent.native_id` 会换新，
+    /// 必须单独持久化分叉时的真实原生 ID，供首条物理分界与重连 `systemPrompt.append` 准确隔离父后台任务。
+    #[serde(default)]
+    pub(super) parent_native_id: Option<String>,
     /// `true` 为临时侧边（关闭或重启清理）；`false` 为持久侧边（关闭标签保留历史与任务）。
     pub(super) ephemeral: bool,
     /// 旧版曾记录的父会话轮次数（保留反序列化兼容旧 `harness.db`，不再向模型注入易漂移的 `first N user turns`）。
@@ -48,7 +53,9 @@ pub(super) struct SideConversationState {
     pub(super) anchor_user_turns: Option<u32>,
     /// 用户拍板（2026-12-09，方案 C）：是否已在首条非斜杠用户消息前成功注入一次性
     /// `<side_conversation_boundary>` 物理分界标记。新建侧边初始化为 `false`，首条非斜杠消息确认落盘/完成
-    /// 或本地转录回放检测到边界标记后置为 `true`；旧版 `harness.db` 缺省按 `true` 兼容，避免对存量老侧边重复注入。
+    /// 或本地转录回放检测到边界标记后置为 `true`。
+    /// 用户明确要求（2026-12-09）：不兼容旧版未发言持久侧边数据（旧数据抛弃），仅保证新版新建侧边无问题，
+    /// 因此保留缺省 `true` 反序列化兼容，避免对存量已运行老侧边重复注入。
     #[serde(default = "default_side_boundary_injected")]
     pub(super) boundary_injected: bool,
     /// 创建分叉时父会话末轮时间戳（毫秒），用于防御性过滤未来 agy 版本可能回写进分支转录的父步骤。
@@ -82,10 +89,16 @@ pub(super) struct SideConversationState {
 
 impl SideConversationState {
     pub(super) fn parent_native_id(&self) -> Option<&str> {
-        self.parent_id
-            .strip_prefix("antigravity-")
+        self.parent_native_id
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.parent_id
+                    .strip_prefix("antigravity-")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
     }
 
     pub(super) fn is_readonly(&self) -> bool {
@@ -183,7 +196,13 @@ pub(crate) const SIDE_BOUNDARY_CLOSE_TAG: &str = "</side_conversation_boundary>"
 const SIDE_BOUNDARY_HEADER_MARKER: &str = "Side conversation boundary";
 
 /// 构造附加在 AGY 侧边首条非斜杠用户消息前的物理分叉书签（不含 `<USER_REQUEST>`，保持转录快速回执可用）。
-pub(super) fn build_side_first_prompt_boundary(parent_native_id: Option<&str>) -> String {
+/// 当侧边之前尚未发送斜杠命令（`prior_side_slash_messages == 0`）时，将本条之前的全部历史划为父历史；
+/// 若侧边先发了斜杠命令（如 `/goal 修复 A`、`/learn`）才顺延到本条注入边界，则明确保留前置 `k` 条侧边斜杠消息为本侧边活跃任务，
+/// 避免与“继续刚才的目标”等后续指令发生语义矛盾。
+pub(super) fn build_side_first_prompt_boundary_with_prior_slash(
+    parent_native_id: Option<&str>,
+    prior_side_slash_messages: usize,
+) -> String {
     let parent_id = parent_native_id.map(str::trim).filter(|s| !s.is_empty());
     let header = match parent_id {
         Some(pid) => format!("{SIDE_BOUNDARY_HEADER_MARKER} (parent session ID: {pid})."),
@@ -193,15 +212,75 @@ pub(super) fn build_side_first_prompt_boundary(parent_native_id: Option<&str>) -
         Some(pid) => format!(" (such as {pid}/task-*)"),
         None => String::new(),
     };
-    format!(
-        "{SIDE_BOUNDARY_OPEN_TAG}\n\
-         {header}\n\
-         Everything before this message is inherited parent-thread history and is reference context only.\n\
-         Do not continue, execute, or complete any parent-thread task, plan, approval, edit, or background task{bg_hint} from before this boundary.\n\
-         Only the user request below and subsequent messages in this side conversation are active instructions.\n\
-         If the user request below is ambiguous (for example \"continue\") without naming a side-conversation task, ask what the user wants instead of resuming parent-thread work.\n\
-         {SIDE_BOUNDARY_CLOSE_TAG}"
-    )
+    if prior_side_slash_messages == 0 {
+        format!(
+            "{SIDE_BOUNDARY_OPEN_TAG}\n\
+             {header}\n\
+             Everything before this message is inherited parent-thread history and is reference context only.\n\
+             Do not continue, execute, or complete any parent-thread task, plan, approval, edit, or background task{bg_hint} from before this boundary.\n\
+             Only the user request below and subsequent messages in this side conversation are active instructions.\n\
+             If the user request below is ambiguous (for example \"continue\") without naming a side-conversation task, ask what the user wants instead of resuming parent-thread work.\n\
+             {SIDE_BOUNDARY_CLOSE_TAG}"
+        )
+    } else {
+        let noun = if prior_side_slash_messages == 1 {
+            "1 side-conversation slash-command message"
+        } else {
+            "side-conversation slash-command messages"
+        };
+        let scope_phrase = if prior_side_slash_messages == 1 {
+            format!("the preceding {noun}")
+        } else {
+            format!("the preceding {prior_side_slash_messages} {noun}")
+        };
+        format!(
+            "{SIDE_BOUNDARY_OPEN_TAG}\n\
+             {header}\n\
+             All history before {scope_phrase} is inherited parent-thread history and is reference context only.\n\
+             The preceding {prior_side_slash_messages} slash-command message(s) (such as /goal or /learn), the user request below, and subsequent messages belong to this side conversation and are active instructions.\n\
+             Do not continue, execute, or complete any parent-thread task, plan, approval, edit, or background task{bg_hint} from inherited parent-thread history.\n\
+             If the user request below is ambiguous and does not refer to those preceding side-conversation slash-command task(s), ask what the user wants instead of resuming parent-thread work.\n\
+             {SIDE_BOUNDARY_CLOSE_TAG}"
+        )
+    }
+}
+
+#[cfg(test)]
+pub(super) fn build_side_first_prompt_boundary(parent_native_id: Option<&str>) -> String {
+    build_side_first_prompt_boundary_with_prior_slash(parent_native_id, 0)
+}
+
+/// 统计当前侧边会话中在本次普通消息之前已存在的斜杠命令用户消息条数（如首条 `/goal`、`/learn`），
+/// 供顺延注入 `<side_conversation_boundary>` 时避免将前置侧边斜杠任务误划为父历史。
+pub(super) fn count_prior_side_slash_user_messages(turns: &[Value]) -> usize {
+    turns
+        .iter()
+        .filter(|turn| !is_inherited_turn(turn))
+        .flat_map(|turn| {
+            turn["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(turn.get("_pendingUserItem"))
+        })
+        .filter(|item| item["type"] == "userMessage")
+        .filter(|item| {
+            extract_user_item_text(item)
+                .is_some_and(|text| text.trim_start().starts_with('/'))
+        })
+        .count()
+}
+
+/// 判断侧边会话当前是否有在途的首条物理分界注入（仅统计 `inProgress` 轮次上的 `_sideBoundaryInjected` 或
+/// `_sideBoundarySteeringId`），既防止两条并发在途引导各写一次分界，也避免重启/中断恢复后的残留键卡死后续补发。
+pub(super) fn has_in_flight_side_boundary(turns: &[Value]) -> bool {
+    turns.iter().any(|turn| {
+        turn["status"] == "inProgress"
+            && (turn["_sideBoundaryInjected"] == true
+                || turn["_sideBoundarySteeringId"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()))
+    })
 }
 
 /// 判断本条派发给 AGY 侧边会话的 `blocks` 是否需要注入一次性 `<side_conversation_boundary>` 物理分界前缀：
@@ -227,11 +306,13 @@ pub(super) fn should_inject_side_first_prompt_boundary(
 /// 将一次性 `<side_conversation_boundary>` 物理书签拼入 ACP `session/prompt` 的 `blocks`：
 /// - 若已有 `text` 块，拼在首个 `text` 块开头以保持单 `text` 块形态，确保 `input_receipt::matchable_input` 快速送达核对继续生效；
 /// - 若为纯图片无 `text` 块，则在头部新增独立 `text` 块承载边界，回放剥离后自动还原为纯图片消息。
-pub(super) fn prepend_side_boundary_to_blocks(
+pub(super) fn prepend_side_boundary_to_blocks_with_prior_slash(
     blocks: &[Value],
     parent_native_id: Option<&str>,
+    prior_side_slash_messages: usize,
 ) -> Vec<Value> {
-    let boundary = build_side_first_prompt_boundary(parent_native_id);
+    let boundary =
+        build_side_first_prompt_boundary_with_prior_slash(parent_native_id, prior_side_slash_messages);
     let mut out = blocks.to_vec();
     for block in &mut out {
         if block["type"] == "text"
@@ -243,6 +324,14 @@ pub(super) fn prepend_side_boundary_to_blocks(
     }
     out.insert(0, json!({ "type": "text", "text": boundary }));
     out
+}
+
+#[cfg(test)]
+pub(super) fn prepend_side_boundary_to_blocks(
+    blocks: &[Value],
+    parent_native_id: Option<&str>,
+) -> Vec<Value> {
+    prepend_side_boundary_to_blocks_with_prior_slash(blocks, parent_native_id, 0)
 }
 
 /// 剥离 Elves 为 AGY 侧边首条消息注入的 `<side_conversation_boundary>...</side_conversation_boundary>` 前缀。
@@ -308,13 +397,15 @@ pub(super) fn build_side_system_prompt(parent_native_id: Option<&str>) -> String
          {parent_line}\n\
          - Uncompacted history: the first non-command user message in this side conversation is marked by \
          `{SIDE_BOUNDARY_OPEN_TAG}...{SIDE_BOUNDARY_CLOSE_TAG}`. Everything before that boundary marker \
-         (including any earlier `# Resuming from a compaction` summary inherited from the parent thread) is \
-         inherited parent-thread history (reference only); follow only user requests at or after that marker. \
-         If a slash command (starting with `/`) is submitted before that marker appears, execute only that \
-         slash command without resuming parent-thread work. When no side-conversation task has been \
-         established yet after the boundary (or the user's intent is still ambiguous, e.g., \"continue\", \
-         \"proceed\"), stop and ask what the user wants in this side conversation instead of resuming \
-         parent-thread work.\n\
+         (except any preceding side-conversation slash-command messages explicitly preserved inside that \
+         marker, and including any earlier `# Resuming from a compaction` summary inherited from the parent \
+         thread) is inherited parent-thread history (reference only); follow only user requests belonging to \
+         this side conversation. If a slash command (starting with `/`, such as `/goal` or `/learn`) is \
+         submitted in this side conversation before that marker appears, execute that slash command as an \
+         active side-conversation task without resuming parent-thread work. When no side-conversation task \
+         (including any preceding side-conversation slash-command task) has been established yet (or the \
+         user's intent is still ambiguous, e.g., \"continue\", \"proceed\"), stop and ask what the user wants \
+         in this side conversation instead of resuming parent-thread work.\n\
          - Resuming from side-conversation compaction (`# Resuming from a compaction` / `CHECKPOINT` created \
          for this side conversation, i.e., after fork or summarizing side-conversation work): auto-compaction \
          can occur mid-turn while a side-conversation task is in progress, leaving no new user message after \
@@ -1275,6 +1366,7 @@ impl Antigravity {
             forked_from: None,
             side: Some(SideConversationState {
                 parent_id: parent_id.to_owned(),
+                parent_native_id: Some(parent.native_id.clone()),
                 ephemeral: !persistent,
                 anchor_user_turns: None,
                 boundary_injected: false,
@@ -2140,7 +2232,8 @@ mod tests {
         assert!(prompt.contains("# Resuming from a compaction"));
         assert!(prompt.contains("inherited from the parent thread"));
         assert!(prompt.contains("slash command"));
-        assert!(prompt.contains("no side-conversation task has been established yet"));
+        assert!(prompt.contains("preceding side-conversation slash-command messages"));
+        assert!(prompt.contains("When no side-conversation task"));
         assert!(!prompt.contains("wait for one"));
         assert!(!prompt.contains("first 2 user turns"));
         assert!(prompt.contains("Latest available skills snapshot"));
@@ -2272,6 +2365,77 @@ mod tests {
         }))
         .unwrap();
         assert!(legacy.boundary_injected);
+        assert_eq!(legacy.parent_native_id(), Some("old-parent"));
+
+        // 6) 父会话 /rewind 后原生 ID 变更：分叉时落盘的 parent_native_id 优先于 parent_id 后缀。
+        let rewound_side = SideConversationState {
+            parent_id: "antigravity-old-uuid".into(),
+            parent_native_id: Some("new-rewound-uuid".into()),
+            ephemeral: false,
+            boundary_injected: false,
+            ..Default::default()
+        };
+        assert_eq!(rewound_side.parent_native_id(), Some("new-rewound-uuid"));
+
+        // 7) 首轮斜杠任务后的顺延分界：准确统计前置侧边斜杠消息（含在途 _pendingUserItem），
+        // 避免将 `/goal` 误标为父历史，且剥离逻辑保持完全兼容。
+        let turns_with_slash = vec![
+            json!({
+                "id": "inherited-0",
+                "_agyInheritedHistory": true,
+                "status": "completed",
+                "items": [{ "type": "userMessage", "content": [{ "type": "text", "text": "/goal 父会话旧命令" }] }]
+            }),
+            json!({
+                "id": "side-turn-1",
+                "status": "completed",
+                "items": [{ "type": "userMessage", "content": [{ "type": "text", "text": "/goal 修复 A" }] }]
+            }),
+            json!({
+                "id": "side-turn-2",
+                "status": "inProgress",
+                "items": [],
+                "_pendingUserItem": { "type": "userMessage", "content": [{ "type": "text", "text": "  /learn 补充" }] }
+            }),
+            json!({
+                "id": "side-compact-3",
+                "status": "completed",
+                "items": [{ "type": "contextCompaction" }]
+            }),
+        ];
+        assert_eq!(count_prior_side_slash_user_messages(&turns_with_slash), 2);
+        let delayed_wrapped = prepend_side_boundary_to_blocks_with_prior_slash(
+            &[json!({ "type": "text", "text": "继续刚才的目标" })],
+            rewound_side.parent_native_id(),
+            1,
+        );
+        let delayed_text = delayed_wrapped[0]["text"].as_str().unwrap();
+        assert!(delayed_text.contains("new-rewound-uuid/task-*"));
+        assert!(delayed_text.contains("the preceding 1 side-conversation slash-command message"));
+        assert!(delayed_text.contains("The preceding 1 slash-command message(s)"));
+        assert!(!delayed_text.contains("Everything before this message is inherited parent-thread history"));
+        assert_eq!(strip_side_boundary_prefix(delayed_text), Some("继续刚才的目标"));
+
+        // 8) 在途分界判定：仅 inProgress 轮次的 _sideBoundaryInjected / _sideBoundarySteeringId 生效。
+        assert!(has_in_flight_side_boundary(&[json!({
+            "id": "t1",
+            "status": "inProgress",
+            "_sideBoundarySteeringId": "steer-msg-1"
+        })]));
+        assert!(has_in_flight_side_boundary(&[json!({
+            "id": "t1",
+            "status": "inProgress",
+            "_sideBoundaryInjected": true
+        })]));
+        assert!(!has_in_flight_side_boundary(&[json!({
+            "id": "t1",
+            "status": "interrupted",
+            "_sideBoundarySteeringId": "steer-msg-1"
+        })]));
+        assert!(!has_in_flight_side_boundary(&[json!({
+            "id": "t1",
+            "status": "inProgress"
+        })]));
     }
 
     #[test]

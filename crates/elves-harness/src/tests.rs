@@ -6140,12 +6140,17 @@ async fn harness_service_side_boundary_separates_active_parent_history_from_new_
         .as_str()
         .unwrap();
     assert!(instructions.starts_with("Keep the configured project instruction."));
-    assert!(instructions.contains("reference context only"));
+    assert!(instructions.contains("read-only reference context"));
     assert!(instructions.contains("Do not continue, execute, or complete"));
     assert!(instructions.contains("Do not interact with existing or new sub-agents"));
     assert!(
         instructions
-            .contains("unless the user explicitly requests that mutation after the boundary")
+            .contains("unless the user explicitly requests that mutation in this side conversation"),
+        "持久侧边指令必须按侧边语义约束修改权限，而非写死容易在压缩后漂移的 after the boundary"
+    );
+    assert!(
+        !instructions.contains("wait for one"),
+        "持久侧边指令不得包含 wait for one，避免中途自动压缩后模型误停"
     );
     let inject_index = requests
         .iter()
@@ -6160,6 +6165,14 @@ async fn harness_service_side_boundary_separates_active_parent_history_from_new_
     let boundary_text = boundary["content"][0]["text"].as_str().unwrap();
     assert!(boundary_text.starts_with("Side conversation boundary."));
     assert!(boundary_text.contains(&json!({"threadId":parent}).to_string()));
+    assert!(
+        boundary_text.contains("unless the user explicitly requests that mutation after this boundary"),
+        "一次性物理分界条必须保留 after this boundary 隔离授权范围"
+    );
+    assert!(
+        boundary_text.contains("If there is no user question after this boundary yet, wait for one."),
+        "一次性物理分界条应承接无新请求时等待提问的规则"
+    );
     assert!(
         !requests.iter().any(|request| {
             request["params"]["threadId"] == id && request["method"] == "turn/start"

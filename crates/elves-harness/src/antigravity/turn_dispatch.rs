@@ -426,10 +426,15 @@ impl Antigravity {
                 .side
                 .as_ref()
                 .is_some_and(|side| sides::should_inject_side_first_prompt_boundary(side, &blocks))
-                && !c.turns.iter().any(|t| t["_sideBoundaryInjected"] == true);
+                && !sides::has_in_flight_side_boundary(&c.turns);
             let dispatched_blocks = if inject_side_boundary {
                 let parent_native_id = c.side.as_ref().and_then(|side| side.parent_native_id());
-                sides::prepend_side_boundary_to_blocks(&blocks, parent_native_id)
+                let prior_slash = sides::count_prior_side_slash_user_messages(&c.turns);
+                sides::prepend_side_boundary_to_blocks_with_prior_slash(
+                    &blocks,
+                    parent_native_id,
+                    prior_slash,
+                )
             } else {
                 blocks
             };
@@ -474,7 +479,9 @@ impl Antigravity {
             }
             if c.active()
                 || c.native_id != native_at_start
-                || (injected_side_boundary && c.side.as_ref().is_some_and(|s| s.boundary_injected))
+                || (injected_side_boundary
+                    && (c.side.as_ref().is_some_and(|s| s.boundary_injected)
+                        || sides::has_in_flight_side_boundary(&c.turns)))
             {
                 return Err(error(409, "Antigravity 会话状态已改变，本条消息未派发"));
             }
@@ -825,6 +832,9 @@ impl Antigravity {
                 .and_then(|obj| obj.remove("_sideBoundaryInjected"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if let Some(obj) = turn.as_object_mut() {
+                obj.remove("_sideBoundarySteeringId");
+            }
             // 回执观察期结束后才返回原生拒绝，也要让同一条消息的只读查询结案。已经有接受证据或仅断线均不能据此判拒绝。
             if let Some(pending) = turn.as_object_mut().unwrap().remove("_pendingUserItem")
                 && turn["_promptError"]["source"] == "antigravity" && pending["clientId"].is_string() {
@@ -1177,17 +1187,22 @@ impl Antigravity {
                 return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
             }
             // 若首轮为斜杠命令（未注入物理边界）且运行中发起非斜杠引导，同步在首条非斜杠引导前注入
-            // `<side_conversation_boundary>`，同时排除已有在途 `_sideBoundaryInjected` 轮次防重复注入。
+            // `<side_conversation_boundary>`，同时排除已有在途分界注入（首轮普通消息或在途引导占位）防重复注入。
             let steering_inject_side_boundary = c.active_turn_id.is_some()
                 && allow_steering
                 && runtime.supports_steering
                 && c.side
                     .as_ref()
                     .is_some_and(|side| sides::should_inject_side_first_prompt_boundary(side, &blocks))
-                && !c.turns.iter().any(|t| t["_sideBoundaryInjected"] == true);
+                && !sides::has_in_flight_side_boundary(&c.turns);
             let steering_blocks = if steering_inject_side_boundary {
                 let parent_native_id = c.side.as_ref().and_then(|side| side.parent_native_id());
-                sides::prepend_side_boundary_to_blocks(&blocks, parent_native_id)
+                let prior_slash = sides::count_prior_side_slash_user_messages(&c.turns);
+                sides::prepend_side_boundary_to_blocks_with_prior_slash(
+                    &blocks,
+                    parent_native_id,
+                    prior_slash,
+                )
             } else {
                 blocks.clone()
             };
@@ -1262,32 +1277,43 @@ impl Antigravity {
                 } else { None };
                 // 先通过 mark_sending 校验后再修改 turn 字段，避免 mark_sending 失败留下半成品内存态。
                 c.remote_queue.mark_sending(&msg.id)?;
+                let steering_boundary_valid = steering_inject_side_boundary
+                    && active_turn_idx.is_some()
+                    && c.side.as_ref().is_some_and(|s| !s.boundary_injected)
+                    && !sides::has_in_flight_side_boundary(&c.turns);
                 let mut prev_pending_prompts = None;
                 let active_meta = active_turn_idx.map(|idx| {
                     let turn = &mut c.turns[idx];
                     let prev = turn["_pendingPrompts"].as_u64().unwrap_or(1);
                     prev_pending_prompts = Some((idx, prev));
                     turn["_pendingPrompts"] = json!(prev + 1);
+                    if steering_boundary_valid {
+                        // 在持有 saved 写锁的临界区内原子登记在途分界引导 ID，
+                        // 防止首条引导尚未收到回执前并发进来的第二条引导重复注入 `<side_conversation_boundary>`。
+                        turn["_sideBoundarySteeringId"] = json!(msg.id);
+                    }
                     // ACP 引导与原请求共用输出通道且缺少逐请求身份；不能把交错输出合成可靠生成时长。
                     crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
                     turn["id"].as_str().unwrap().to_owned()
                 });
                 if let Err(err) = self.persist_locked(&mut saved, Some(id)).await {
-                    // persist_locked 失败时会保留内存 turns；此处必须回滚未实际派发的 _pendingPrompts 增量，
-                    // 防止原在途 prompt 结束后 remaining 永不归零而卡死在 inProgress。
+                    // persist_locked 失败时会保留内存 turns；此处必须回滚未实际派发的 _pendingPrompts 增量与在途分界占位，
+                    // 防止原在途 prompt 结束后 remaining 永不归零或卡死后续分界注入。
                     if let Some((idx, prev)) = prev_pending_prompts
                         && let Some(conv) = saved.conversations.get_mut(id)
                         && let Some(turn) = conv.turns.get_mut(idx)
                     {
                         turn["_pendingPrompts"] = json!(prev);
+                        if steering_boundary_valid
+                            && turn["_sideBoundarySteeringId"].as_str() == Some(msg.id.as_str())
+                            && let Some(obj) = turn.as_object_mut()
+                        {
+                            obj.remove("_sideBoundarySteeringId");
+                        }
                         saved.publish_now();
                     }
                     return Err(err);
                 }
-                let steering_boundary_valid = steering_inject_side_boundary
-                    && saved.conversations.get(id).is_some_and(|c|
-                        c.side.as_ref().is_some_and(|s| !s.boundary_injected)
-                            && !c.turns.iter().any(|t| t["_sideBoundaryInjected"] == true));
                 // 落盘成功后仍在 saved 写锁内拍下前序 prompt 让位基准，避免失败泄漏孤儿信号条目且不漏收通知。
                 active_meta.map(|tid| {
                     let superseded = self.subscribe_turn_superseded(&tid);

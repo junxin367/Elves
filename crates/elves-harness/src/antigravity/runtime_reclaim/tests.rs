@@ -668,6 +668,7 @@ async fn priority_clear_rows_projects_requested_threads_and_side_attention_witho
         side.unread = true;
         side.side = Some(SideConversationState {
             parent_id: main_id.clone(),
+            parent_native_id: None,
             ephemeral: false,
             anchor_user_turns: None,
             boundary_injected: true,

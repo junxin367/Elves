@@ -1100,6 +1100,11 @@ impl Antigravity {
                     items.push(item.clone());
                 }
             }
+            if turn["_sideBoundarySteeringId"].as_str() == Some(message.id.as_str())
+                && let Some(obj) = turn.as_object_mut()
+            {
+                obj.remove("_sideBoundarySteeringId");
+            }
             c.remote_queue.confirm_sent(&message.id);
             if injected_side_boundary
                 && let Some(side) = c.side.as_mut()
@@ -1168,7 +1173,22 @@ impl Antigravity {
         {
             c.remote_queue
                 .delivery_failed(message_id, unknown, &failure.to_string());
-            let _ = self.persist_locked(&mut saved, None).await;
+            let mut released_boundary = false;
+            if !unknown {
+                // 明确送达失败（原生未受理）：释放该引导持有的在途分界占位，允许重试或后续消息补发分界；
+                // outcome_unknown 时可能已被原生落盘，保留占位防止重发双分界。
+                for turn in &mut c.turns {
+                    if turn["_sideBoundarySteeringId"].as_str() == Some(message_id)
+                        && let Some(obj) = turn.as_object_mut()
+                    {
+                        obj.remove("_sideBoundarySteeringId");
+                        released_boundary = true;
+                    }
+                }
+            }
+            let _ = self
+                .persist_locked(&mut saved, released_boundary.then_some(id))
+                .await;
             true
         } else {
             false

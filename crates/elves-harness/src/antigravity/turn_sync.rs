@@ -212,6 +212,8 @@ pub(super) fn prepare_inherited_turns(source_turns: &[Value]) -> Vec<Value> {
                 obj.remove("_pendingUserItem");
                 obj.remove("_pendingPrompts");
                 obj.remove("_sessionMissing");
+                obj.remove("_sideBoundaryInjected");
+                obj.remove("_sideBoundarySteeringId");
             }
             if let Some(items) = copy["items"].as_array_mut() {
                 for item in items.iter_mut() {

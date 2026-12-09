@@ -1924,6 +1924,7 @@ mod tests {
             side_conv.turns.clear();
             side_conv.side = Some(crate::antigravity::sides::SideConversationState {
                 parent_id: format!("antigravity-{nid_busy}"),
+                parent_native_id: Some(nid_busy.clone()),
                 ephemeral: true,
                 anchor_user_turns: Some(1),
                 boundary_injected: true,
@@ -1986,6 +1987,7 @@ mod tests {
             side_conv.turns.clear();
             side_conv.side = Some(crate::antigravity::sides::SideConversationState {
                 parent_id: tid_main.clone(),
+                parent_native_id: Some(nid_main.clone()),
                 ephemeral: false,
                 anchor_user_turns: Some(1),
                 boundary_injected: true,

@@ -666,6 +666,7 @@ impl Conversation {
                     obj.remove("_pendingUserItem");
                     obj.remove("_pendingPrompts");
                     obj.remove("_sideBoundaryInjected");
+                    obj.remove("_sideBoundarySteeringId");
                 }
                 projection::finalize_turn_items(turn, false, true, now);
             }

@@ -9514,8 +9514,27 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     }
 }
 
-#[tokio::test]
-async fn side_threads_end_to_end_lifecycle_meta_reinject_reclaim_and_deletion() {
+#[test]
+fn side_threads_end_to_end_lifecycle_meta_reinject_reclaim_and_deletion() {
+    // 该端到端用例覆盖 11 段完整侧边生命周期，Windows 调试构建下未优化的单一 async 状态机帧
+    // 容易逼近默认 2 MiB 测试线程栈上限；显式分配 8 MiB 线程栈确保默认 `cargo test` 稳定执行。
+    let handle = std::thread::Builder::new()
+        .name("side-threads-e2e".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(side_threads_end_to_end_lifecycle_meta_reinject_reclaim_and_deletion_impl())
+        })
+        .unwrap();
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+async fn side_threads_end_to_end_lifecycle_meta_reinject_reclaim_and_deletion_impl() {
     // 1) 双能力门禁判定：必须同时宣告 sessionCapabilities.fork 与 _meta.antigravity.systemPrompt.append == true。
     assert!(projection::supports_side_threads(&json!({
         "agentCapabilities": {
@@ -9724,7 +9743,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     assert_eq!(created["thread"]["capabilities"]["sideThreads"], false);
     assert_eq!(created["thread"]["capabilities"]["goalComposer"], false);
 
-    // 验证 session/fork 携带了 _meta.antigravity.systemPrompt.append（含共用规则与 2 轮锚点）。
+    // 验证 session/fork 携带了 _meta.antigravity.systemPrompt.append（含持久隔离规则、真实父原生 ID 与压缩恢复分支，无旧版轮次锚点/wait for one）。
     let calls: Vec<Value> = std::fs::read_to_string(&calls_log)
         .unwrap()
         .lines()
@@ -9734,8 +9753,16 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     let append_prompt = fork_call["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
         .as_str()
         .expect("session/fork 必须携带 _meta.antigravity.systemPrompt.append");
-    assert!(append_prompt.contains("You are a side-conversation assistant"));
-    assert!(append_prompt.contains("first 2 user turns"));
+    assert!(append_prompt.contains("You are in a side conversation"));
+    assert!(append_prompt.contains("read-only reference context"));
+    assert!(append_prompt.contains("Do not continue, execute, or complete"));
+    assert!(append_prompt.contains("unless the user explicitly requests that mutation in this side conversation"));
+    assert!(append_prompt.contains("Parent session ID: 00000000-0000-4000-8000-000000000099."));
+    assert!(append_prompt.contains("00000000-0000-4000-8000-000000000099/"));
+    assert!(append_prompt.contains("<side_conversation_boundary>"));
+    assert!(append_prompt.contains("# Resuming from a compaction"));
+    assert!(!append_prompt.contains("wait for one"));
+    assert!(!append_prompt.contains("first 2 user turns"));
 
     // 4) 侧边正文隔离：创建后 history 为空；防御性过滤剥离早于分叉点的父步骤、保留侧边新步骤。
     let side_hist = ag
@@ -9786,7 +9813,9 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         );
     }
 
-    // 6) 发送首条侧边消息：忽略载荷中的 permissionMode 覆盖，并自动按前 15 个字符生成默认名。
+    // 6) 发送首条侧边消息：忽略载荷中的 permissionMode 覆盖，首条非斜杠消息前注入一次性物理分界标记，
+    //    并保持前端历史与自动生成的 15 字符默认名干净无边界标签。
+    let before_temp_send_calls = std::fs::read_to_string(&calls_log).unwrap().lines().count();
     let sent = ag
         .command(
             "send",
@@ -9803,6 +9832,15 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     let after_send = ag.conversation(&temp_side_id).await.unwrap();
     assert_eq!(after_send.permission_mode.as_deref(), Some("accept-edits"), "侧边 send 不得覆盖继承权限");
     assert_eq!(after_send.title, "帮我检查这个模块的边界逻辑是否");
+    Box::pin(assert_temp_side_first_prompt_boundary(
+        &ag,
+        &auth,
+        &temp_side_id,
+        &after_send,
+        &calls_log,
+        before_temp_send_calls,
+    ))
+    .await;
     // R2 回归：侧边 editable_last_message 恒为 None；naming_context(initial=false) 为手动重生标题提供非空消息上下文。
     assert!(
         after_send.editable_last_message().is_none(),
@@ -10176,28 +10214,16 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     assert!(side_ids_after.contains(&persistent_side_id.as_str()), "持久侧边重启后必须保留");
     assert!(!side_ids_after.contains(&leftover_temp_id.as_str()), "遗留临时侧边重启后必须隐藏失效");
 
-    // 重启后向持久侧边发消息：session/resume 必须重新注入 _meta.antigravity.systemPrompt.append！
-    let before_resume_calls = std::fs::read_to_string(&calls_log).unwrap().lines().count();
-    let resumed_send = ag_restarted
-        .command("send", &json!({ "threadId": persistent_side_id, "prompt": "重启后继续提问" }), &auth)
-        .await
-        .unwrap();
-    assert_eq!(resumed_send["ok"], true);
-    let resume_calls: Vec<Value> = std::fs::read_to_string(&calls_log)
-        .unwrap()
-        .lines()
-        .skip(before_resume_calls)
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    let resume_call = resume_calls
-        .iter()
-        .find(|c| c["method"] == "session/resume")
-        .expect("重启恢复持久侧边应调用 session/resume");
-    let resume_append = resume_call["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
-        .as_str()
-        .expect("持久侧边重启 session/resume 必须重注入 _meta.antigravity.systemPrompt.append");
-    assert!(resume_append.contains("You are a side-conversation assistant"));
-    assert!(resume_append.contains("first 2 user turns"));
+    // 重启后向持久侧边发消息：session/resume 必须重注入持久提示词（含跨重启保留的真实父原生 ID），
+    // 且首条普通消息精确注入 1 次 `<side_conversation_boundary>`，第二条追问不得重复注入。
+    // 使用 Box::pin 独立异步辅助函数避免巨型端到端测试在 Windows 调试构建下超出默认线程栈上限。
+    Box::pin(assert_resumed_persistent_side_boundary(
+        &ag_restarted,
+        &auth,
+        &persistent_side_id,
+        &calls_log,
+    ))
+    .await;
 
     // 11) 主会话删除联动：关联侧边执行中时拒绝删除（提示“侧边会话执行中，无法删除”）；全部空闲后一并删除主会话与持久侧边。
     {
@@ -11199,4 +11225,491 @@ async fn command_delete_thread_guards_and_idle_compact_characterization() {
     }
 
     rt.client.close().await;
+}
+
+async fn assert_temp_side_first_prompt_boundary(
+    ag: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+    temp_side_id: &str,
+    after_send: &Conversation,
+    calls_log: &std::path::Path,
+    before_temp_send_calls: usize,
+) {
+    let temp_side_meta = after_send.side.as_ref().expect("侧边状态必须存在");
+    assert_eq!(
+        temp_side_meta.parent_native_id.as_deref(),
+        Some("00000000-0000-4000-8000-000000000099"),
+        "创建侧边时必须持久化父会话真实 native_id"
+    );
+    assert!(
+        temp_side_meta.boundary_injected,
+        "首条普通消息确认后必须置位 boundary_injected"
+    );
+    let temp_send_prompts: Vec<Value> = std::fs::read_to_string(calls_log)
+        .unwrap()
+        .lines()
+        .skip(before_temp_send_calls)
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|c| c["method"] == "session/prompt")
+        .collect();
+    assert_eq!(temp_send_prompts.len(), 1);
+    let first_prompt_text = temp_send_prompts[0]["params"]["prompt"][0]["text"]
+        .as_str()
+        .expect("首条 session/prompt 应含文本块");
+    assert!(first_prompt_text.starts_with("<side_conversation_boundary>\n"));
+    assert!(first_prompt_text.contains("00000000-0000-4000-8000-000000000099"));
+    assert!(first_prompt_text.contains(
+        "Only the user request below and subsequent messages in this side conversation are active instructions."
+    ));
+    assert!(first_prompt_text.ends_with("帮我检查这个模块的边界逻辑是否完整无遗漏"));
+    let temp_hist_after_send = ag
+        .history_authorized(&json!({ "threadId": temp_side_id }), Some(auth))
+        .await
+        .unwrap();
+    assert!(
+        !temp_hist_after_send.to_string().contains("<side_conversation_boundary>"),
+        "前端展示的历史正文中绝不得泄漏物理分界标记"
+    );
+}
+
+async fn assert_resumed_persistent_side_boundary(
+    ag_restarted: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+    persistent_side_id: &str,
+    calls_log: &std::path::Path,
+) {
+    let before_resume_calls = std::fs::read_to_string(calls_log).unwrap().lines().count();
+    let resumed_send = ag_restarted
+        .command("send", &json!({ "threadId": persistent_side_id, "prompt": "重启后继续提问" }), auth)
+        .await
+        .unwrap();
+    assert_eq!(resumed_send["ok"], true);
+    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+        while ag_restarted
+            .conversation(persistent_side_id)
+            .await
+            .unwrap()
+            .active_turn_id
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("持久侧边首条追问应在超时内收敛为空闲");
+    let second_resumed_send = ag_restarted
+        .command("send", &json!({ "threadId": persistent_side_id, "prompt": "第二条普通追问" }), auth)
+        .await
+        .unwrap();
+    assert_eq!(second_resumed_send["ok"], true);
+    let resume_calls: Vec<Value> = std::fs::read_to_string(calls_log)
+        .unwrap()
+        .lines()
+        .skip(before_resume_calls)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let resume_call = resume_calls
+        .iter()
+        .find(|c| c["method"] == "session/resume")
+        .expect("重启恢复持久侧边应调用 session/resume");
+    let resume_append = resume_call["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+        .as_str()
+        .expect("持久侧边重启 session/resume 必须重注入 _meta.antigravity.systemPrompt.append");
+    assert!(resume_append.contains("You are in a side conversation"));
+    assert!(resume_append.contains("read-only reference context"));
+    assert!(resume_append.contains("Do not continue, execute, or complete"));
+    assert!(resume_append.contains("Parent session ID: 00000000-0000-4000-8000-000000000099."));
+    assert!(resume_append.contains("00000000-0000-4000-8000-000000000099/"));
+    assert!(resume_append.contains("<side_conversation_boundary>"));
+    assert!(resume_append.contains("# Resuming from a compaction"));
+    assert!(!resume_append.contains("wait for one"));
+    assert!(!resume_append.contains("first 2 user turns"));
+    let persistent_prompts: Vec<&str> = resume_calls
+        .iter()
+        .filter(|c| c["method"] == "session/prompt")
+        .filter_map(|c| c["params"]["prompt"][0]["text"].as_str())
+        .collect();
+    assert_eq!(persistent_prompts.len(), 2, "持久侧边两次发送应产生 2 条 session/prompt");
+    assert!(
+        persistent_prompts[0].starts_with("<side_conversation_boundary>\n")
+            && persistent_prompts[0].contains("00000000-0000-4000-8000-000000000099")
+            && persistent_prompts[0].ends_with("重启后继续提问"),
+        "持久侧边重启后首条普通消息应携带一次物理分界与真实父原生 ID"
+    );
+    assert_eq!(
+        persistent_prompts[1],
+        "第二条普通追问",
+        "持久侧边第二条消息绝不得重复注入物理分界"
+    );
+}
+
+#[tokio::test]
+async fn side_slash_first_turn_concurrent_steering_and_rewound_parent_boundary_regression() {
+    let (dir, ag, auth, old_rt) = audit_fixture(AUDIT_ACCEPT, false, false).await;
+    old_rt.client.close().await;
+    let tid = "antigravity-audit";
+    let fake_gemini = tempfile::tempdir().unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let calls_log = fake_gemini.path().join("steer-boundary-calls.jsonl");
+    std::fs::write(&calls_log, "").unwrap();
+    let state_path = fake_gemini.path().join("steer-boundary-counter.txt");
+    let fake_acp_js = fake_gemini.path().join("fake-side-steer-agy.js");
+    std::fs::write(
+        &fake_acp_js,
+        format!(
+            r#"
+const fs = require('fs');
+const readline = require('readline');
+const callsPath = {calls_path};
+const statePath = {state_path};
+const pendingBySession = new Map();
+function nextCounter() {{
+  let n = 0;
+  try {{ n = parseInt(fs.readFileSync(statePath, 'utf8'), 10) || 0; }} catch {{}}
+  n += 1;
+  fs.writeFileSync(statePath, String(n));
+  return n;
+}}
+readline.createInterface({{ input: process.stdin }}).on('line', line => {{
+  let q;
+  try {{ q = JSON.parse(line); }} catch {{ return; }}
+  if (q.id === undefined) return;
+  if (!String(q.method || '').startsWith('fixture/')) {{
+    fs.appendFileSync(callsPath, JSON.stringify({{ method: q.method, params: q.params }}) + '\n');
+  }}
+  if (q.method === 'initialize') {{
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        protocolVersion: 1,
+        agentCapabilities: {{
+          sessionCapabilities: {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}}, fork: {{}} }},
+          _meta: {{ antigravity: {{ systemPrompt: {{ append: true }} }} }}
+        }},
+        agentInfo: {{ name: 'Antigravity ACP Server', version: '1.5.25' }}
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'authenticate') {{
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+    return;
+  }}
+  if (q.method === 'session/fork') {{
+    const n = nextCounter();
+    const sid = '00000000-0000-4000-8000-00000000c00' + String(n);
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        sessionId: sid,
+        models: {{ currentModelId: 'gemini-4-neon-high', availableModels: [] }},
+        modes: {{ currentModeId: 'default', availableModes: [{{ id: 'default' }}, {{ id: 'accept-edits' }}] }}
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'session/prompt') {{
+    const sid = q.params.sessionId;
+    const list = pendingBySession.get(sid) || [];
+    list.push(q);
+    pendingBySession.set(sid, list);
+    const firstText = (q.params.prompt && q.params.prompt[0] && q.params.prompt[0].text) || '';
+    // 首条斜杠命令先发一条流式更新让首轮 send 立即确认用户气泡，但保持 session/prompt 在途等待引导。
+    if (firstText.trimStart().startsWith('/')) {{
+      console.log(JSON.stringify({{
+        jsonrpc: '2.0', method: 'session/update',
+        params: {{ sessionId: sid, update: {{ sessionUpdate: 'agent_thought_chunk', content: {{ type: 'text', text: '正在执行目标' }} }} }}
+      }}));
+    }}
+    return;
+  }}
+  if (q.method === 'fixture/status') {{
+    const list = pendingBySession.get(q.params.sessionId) || [];
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{ pending: list.length }} }}));
+    return;
+  }}
+  if (q.method === 'fixture/resolve') {{
+    const list = pendingBySession.get(q.params.sessionId) || [];
+    const idx = typeof q.params.index === 'number' ? q.params.index : 0;
+    const [target] = list.splice(idx, 1);
+    pendingBySession.set(q.params.sessionId, list);
+    if (target) {{
+      if (q.params.error) {{
+        console.log(JSON.stringify({{ jsonrpc: '2.0', id: target.id, error: {{ code: -32603, message: q.params.error }} }}));
+      }} else {{
+        console.log(JSON.stringify({{ jsonrpc: '2.0', id: target.id, result: {{ stopReason: 'end_turn' }} }}));
+      }}
+    }}
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{ ok: !!target, remaining: list.length }} }}));
+    return;
+  }}
+  console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+}});
+"#,
+            calls_path = serde_json::to_string(&calls_log.to_string_lossy().into_owned()).unwrap(),
+            state_path = serde_json::to_string(&state_path.to_string_lossy().into_owned()).unwrap(),
+        ),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    let fake_exe = {
+        let cmd = fake_gemini.path().join("fake-side-steer-agy.cmd");
+        std::fs::write(&cmd, format!("@echo off\r\nnode \"{}\"\r\n", fake_acp_js.display())).unwrap();
+        cmd
+    };
+    #[cfg(not(windows))]
+    let fake_exe = {
+        use std::os::unix::fs::PermissionsExt;
+        let sh = fake_gemini.path().join("fake-side-steer-agy.sh");
+        std::fs::write(&sh, format!("#!/bin/sh\nexec node \"{}\"\n", fake_acp_js.display())).unwrap();
+        let mut perms = std::fs::metadata(&sh).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&sh, perms).unwrap();
+        sh
+    };
+
+    // 模拟父会话经过 /rewind 重建：Elves ID 仍为 `antigravity-audit`，但真实原生 ID 已变为全新 UUID。
+    let rewound_parent_native = "00000000-0000-4000-8000-00000000beef";
+    let parent_inst_id = {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
+        c.native_id = rewound_parent_native.into();
+        c.config.executable = fake_exe.to_string_lossy().into_owned();
+        c.supports_native_fork = Some(true);
+        c.supports_native_side = Some(true);
+        c.supports_native_goal = Some(true);
+        let inst = c.config.instance_id();
+        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        inst
+    };
+    // 开启持久侧边开关，允许在侧边首轮提交 `/goal` 斜杠命令。
+    let pref_db = crate::storage::Database::open(dir.path()).unwrap();
+    pref_db
+        .write(
+            crate::storage::Domain::InstancePreferences,
+            &json!({ "instances": { &parent_inst_id: { "persistentSideThreads": true } } }),
+        )
+        .unwrap();
+
+    async fn wait_pending(rt: &ActiveRuntime, session_id: &str, expected: usize) {
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            loop {
+                let res = rt
+                    .client
+                    .request_with_timeout(
+                        "fixture/status",
+                        json!({ "sessionId": session_id }),
+                        Some(AUDIT_ACTION_TIMEOUT),
+                    )
+                    .await
+                    .unwrap();
+                if res["pending"].as_u64() == Some(expected as u64) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("应在超时内观察到目标在途 session/prompt 数");
+    }
+
+    // 场景 A：首轮为 `/goal 修复 A`，在第一条引导尚未收到回执前并发引导第二条，
+    // 验证全过程仅第一条引导携带 `<side_conversation_boundary>`，且包含真实父原生 ID 与前置斜杠保留语义。
+    let side_a = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let side_a_native = ag.conversation(&side_a).await.unwrap().native_id;
+    let side_a_rt = ag.runtimes.lock().await.get(&side_a).unwrap().clone();
+    assert!(side_a_rt.supports_steering, "模拟 1.5.25 ACP 必须开启 supports_steering");
+
+    let goal_send = ag
+        .command("send", &json!({ "threadId": side_a, "prompt": "/goal 修复 A" }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(goal_send["ok"], true);
+    wait_pending(&side_a_rt, &side_a_native, 1).await;
+    assert!(
+        !ag.conversation(&side_a).await.unwrap().side.unwrap().boundary_injected,
+        "首条斜杠命令必须跳过物理分界注入"
+    );
+
+    // 将两条引导消息放入队列并按并发在途顺序先后触发 steerQueued。
+    {
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut(&side_a).unwrap();
+        conv.remote_queue
+            .enqueue(json!({ "clientUserMessageId": "s1", "prompt": "继续刚才的目标" }), now_ms());
+        conv.remote_queue
+            .enqueue(json!({ "clientUserMessageId": "s2", "prompt": "顺便检查边界测试" }), now_ms() + 1);
+        ag.persist_locked(&mut saved, Some(&side_a)).await.unwrap();
+    }
+    let ag1 = ag.clone();
+    let auth1 = auth.clone();
+    let side_a1 = side_a.clone();
+    let steer1_task = tokio::spawn(async move {
+        ag1.command("steerQueued", &json!({ "threadId": side_a1, "messageId": "s1" }), &auth1)
+            .await
+    });
+    // 等待第一条引导进入 ACP（尚未收到回执），此时 `_sideBoundarySteeringId` 已在锁内登记。
+    wait_pending(&side_a_rt, &side_a_native, 2).await;
+    assert_eq!(
+        ag.conversation(&side_a).await.unwrap().turns[0]["_sideBoundarySteeringId"],
+        "s1",
+        "第一条在途分界引导必须在释放会话锁前登记 _sideBoundarySteeringId"
+    );
+
+    let ag2 = ag.clone();
+    let auth2 = auth.clone();
+    let side_a2 = side_a.clone();
+    let steer2_task = tokio::spawn(async move {
+        ag2.command("steerQueued", &json!({ "threadId": side_a2, "messageId": "s2" }), &auth2)
+            .await
+    });
+    // 等待第二条引导也到达 ACP，两条引导同时处于在途未回执状态。
+    wait_pending(&side_a_rt, &side_a_native, 3).await;
+
+    let side_a_prompts: Vec<String> = std::fs::read_to_string(&calls_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|c| c["method"] == "session/prompt" && c["params"]["sessionId"] == side_a_native)
+        .map(|c| c["params"]["prompt"][0]["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(side_a_prompts.len(), 3);
+    assert!(!side_a_prompts[0].contains("<side_conversation_boundary>"), "首条斜杠命令不带分界");
+    assert!(
+        side_a_prompts[1].starts_with("<side_conversation_boundary>\n")
+            && side_a_prompts[1].contains(rewound_parent_native)
+            && !side_a_prompts[1].contains("audit/task-*")
+            && side_a_prompts[1].contains("the preceding 1 side-conversation slash-command message")
+            && side_a_prompts[1].contains("The preceding 1 slash-command message(s)")
+            && !side_a_prompts[1].contains("Everything before this message is inherited parent-thread history")
+            && side_a_prompts[1].ends_with("继续刚才的目标"),
+        "首条在途引导必须写入唯一分界、保留前置斜杠任务并引用真实父原生 ID，实际: {}",
+        side_a_prompts[1]
+    );
+    assert_eq!(
+        side_a_prompts[2],
+        "顺便检查边界测试",
+        "第二条并发在途引导绝不得重复写入物理分界"
+    );
+
+    // 依次完成两条引导与首轮斜杠 prompt，验证回执确认后 boundary_injected=true 且占位已释放。
+    for idx in [1, 1, 0] {
+        side_a_rt
+            .client
+            .request_with_timeout(
+                "fixture/resolve",
+                json!({ "sessionId": side_a_native, "index": idx }),
+                Some(AUDIT_ACTION_TIMEOUT),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(steer1_task.await.unwrap().unwrap()["ok"], true);
+    assert_eq!(steer2_task.await.unwrap().unwrap()["ok"], true);
+    let side_a_after = ag.conversation(&side_a).await.unwrap();
+    assert!(side_a_after.side.as_ref().unwrap().boundary_injected);
+    assert!(side_a_after.turns[0].get("_sideBoundarySteeringId").is_none());
+
+    // 场景 B：首条在途分界引导收到明确失败（非 outcome_unknown）后必须释放占位，
+    // 使得后续重试引导能够正常且唯一补发 `<side_conversation_boundary>`。
+    let side_b = ag
+        .command("createSideThread", &json!({ "threadId": tid }), &auth)
+        .await
+        .unwrap()["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let side_b_native = ag.conversation(&side_b).await.unwrap().native_id;
+    let side_b_rt = ag.runtimes.lock().await.get(&side_b).unwrap().clone();
+    ag.command("send", &json!({ "threadId": side_b, "prompt": "/goal 修复 B" }), &auth)
+        .await
+        .unwrap();
+    wait_pending(&side_b_rt, &side_b_native, 1).await;
+    {
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut(&side_b).unwrap();
+        conv.remote_queue
+            .enqueue(json!({ "clientUserMessageId": "f1", "prompt": "会被拒绝的首引导" }), now_ms());
+        conv.remote_queue
+            .enqueue(json!({ "clientUserMessageId": "f2", "prompt": "补发分界的引导" }), now_ms() + 1);
+        ag.persist_locked(&mut saved, Some(&side_b)).await.unwrap();
+    }
+    let ag_f1 = ag.clone();
+    let auth_f1 = auth.clone();
+    let side_b1 = side_b.clone();
+    let fail_task = tokio::spawn(async move {
+        ag_f1
+            .command("steerQueued", &json!({ "threadId": side_b1, "messageId": "f1" }), &auth_f1)
+            .await
+    });
+    wait_pending(&side_b_rt, &side_b_native, 2).await;
+    side_b_rt
+        .client
+        .request_with_timeout(
+            "fixture/resolve",
+            json!({ "sessionId": side_b_native, "index": 1, "error": "explicit steer rejected" }),
+            Some(AUDIT_ACTION_TIMEOUT),
+        )
+        .await
+        .unwrap();
+    assert!(fail_task.await.unwrap().is_err(), "被拒绝的引导应返回错误");
+    let side_b_mid = ag.conversation(&side_b).await.unwrap();
+    assert!(
+        !side_b_mid.side.as_ref().unwrap().boundary_injected,
+        "明确失败后 boundary_injected 必须保持 false"
+    );
+    assert!(
+        side_b_mid.turns[0].get("_sideBoundarySteeringId").is_none(),
+        "明确失败后必须释放 _sideBoundarySteeringId 占位"
+    );
+
+    let ag_f2 = ag.clone();
+    let auth_f2 = auth.clone();
+    let side_b2 = side_b.clone();
+    let retry_task = tokio::spawn(async move {
+        ag_f2
+            .command("steerQueued", &json!({ "threadId": side_b2, "messageId": "f2" }), &auth_f2)
+            .await
+    });
+    wait_pending(&side_b_rt, &side_b_native, 2).await;
+    for idx in [1, 0] {
+        side_b_rt
+            .client
+            .request_with_timeout(
+                "fixture/resolve",
+                json!({ "sessionId": side_b_native, "index": idx }),
+                Some(AUDIT_ACTION_TIMEOUT),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(retry_task.await.unwrap().unwrap()["ok"], true);
+    let side_b_prompts: Vec<String> = std::fs::read_to_string(&calls_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|c| c["method"] == "session/prompt" && c["params"]["sessionId"] == side_b_native)
+        .map(|c| c["params"]["prompt"][0]["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(side_b_prompts.len(), 3);
+    assert!(
+        side_b_prompts[2].starts_with("<side_conversation_boundary>\n")
+            && side_b_prompts[2].contains(rewound_parent_native)
+            && side_b_prompts[2].contains("the preceding 1 side-conversation slash-command message")
+            && side_b_prompts[2].contains("The preceding 1 slash-command message(s)")
+            && side_b_prompts[2].ends_with("补发分界的引导"),
+        "首条分界引导明确失败后，后续引导必须成功补发物理分界，实际: {}",
+        side_b_prompts[2]
+    );
+    assert!(ag.conversation(&side_b).await.unwrap().side.unwrap().boundary_injected);
+
+    for rt in ag.runtimes.lock().await.drain().map(|(_, rt)| rt) {
+        rt.client.close().await;
+    }
 }
