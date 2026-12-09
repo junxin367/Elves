@@ -225,8 +225,12 @@ export const projectThreadLimits = [5, 10, 20, 50];
 export const backgroundOpacityMin = 1, backgroundOpacityMax = 100;
 // 用户要求背景图片透明度默认值为 5%（范围 1～100%），已保存的自定义值继续保留；与产品规范同步。
 export const backgroundOpacityDefault = 5;
-// 用户要求文件阅读字号统一控制变更预览和文件查看，范围 6～14px、默认 12px、步长 1px；文件列表继续使用原字号。
-export const fileReadingFontMin = 6, fileReadingFontMax = 14, fileReadingFontDefault = 12;
+// 用户要求界面、代码、文件阅读三项字号的最大值统一为 32px（最小值与默认值不变：界面 10/14、代码 8/12、阅读 6/12）；
+// 设置页输入超过 32 时按 32 填入（见 dialog.js bindAppearanceNumberValue 的 clampToMax），已保存的旧值同样以此上限读取。
+// 修改上限时需同步核对 dialog.js 的 input max 属性与 clamp 范围、产品规范及 scripts/harness-ui-state 测试。
+export const fontSizeMax = 32;
+// 用户要求文件阅读字号统一控制变更预览和文件查看，范围 6～32px、默认 12px、步长 1px；文件列表继续使用原字号。
+export const fileReadingFontMin = 6, fileReadingFontMax = fontSizeMax, fileReadingFontDefault = 12;
 // 用户要求在常规设置中提供“会话缓存数”，默认 4 个（范围 1～20 个），仅保存于当前客户端；执行中会话始终保留不淘汰。
 export const liveThreadCacheMin = 1, liveThreadCacheMax = 20, liveThreadCacheDefault = 4;
 // 用户要求光照阈值范围为 5～40 lux、默认 10 lux、步长 1 lux；存储校验和滑块共用此范围，已保存的有效选择继续保留。
@@ -276,12 +280,12 @@ export function readAppearance() {
     for (const key of ["uiFont", "codeFont"]) if (validFontFamily(saved[key])) value[key] = saved[key].trim();
     for (const key of ["uiFontWeight", "codeFontWeight"])
       if ([400, 500, 600].includes(saved[key])) value[key] = saved[key];
-    if (Number.isInteger(saved.codeFontSize)) value.codeFontSize = Math.min(24, Math.max(8, saved.codeFontSize));
+    if (Number.isInteger(saved.codeFontSize)) value.codeFontSize = Math.min(fontSizeMax, Math.max(8, saved.codeFontSize));
     value.automaticThemeLightLux = normalizeAutomaticThemeLightLux(saved.automaticThemeLightLux);
     if (Number.isInteger(saved.backgroundOpacity))
       value.backgroundOpacity = Math.min(backgroundOpacityMax, Math.max(backgroundOpacityMin, saved.backgroundOpacity));
     if (["cover", "contain"].includes(saved.backgroundFit)) value.backgroundFit = saved.backgroundFit;
-    if (Number.isInteger(saved.fontSize)) value.fontSize = Math.min(20, Math.max(10, saved.fontSize));
+    if (Number.isInteger(saved.fontSize)) value.fontSize = Math.min(fontSizeMax, Math.max(10, saved.fontSize));
     if (Number.isInteger(saved.fileReadingFontSize))
       value.fileReadingFontSize = Math.min(fileReadingFontMax, Math.max(fileReadingFontMin, saved.fileReadingFontSize));
     if (Number.isInteger(saved.liveThreadCacheLimit))

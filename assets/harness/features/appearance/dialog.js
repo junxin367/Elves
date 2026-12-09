@@ -30,7 +30,7 @@ import {
   appearance, appearanceButtonColor, appearanceContrastMax, appearanceContrastMin, appearanceThemeColors,
   backgroundOpacityMax, backgroundOpacityMin, clearPendingThemeOverrides, conversationWidthMax,
   conversationWidthMin, currentFileReadingFontSize, defaultAppearance, deleteRemoteBackground,
-  fileReadingFontDefault, fileReadingFontMax, fileReadingFontMin, listAppearanceThemes,
+  fileReadingFontDefault, fileReadingFontMax, fileReadingFontMin, fontSizeMax, listAppearanceThemes,
   liveThreadCacheDefault, liveThreadCacheMax, liveThreadCacheMin,
   projectThreadLimits, readRemoteBackgroundFile, recordAppearanceColorOverride,
   remoteBackground, remoteBackgroundBusy, remoteBackgroundError, remoteBackgroundOperation,
@@ -213,18 +213,21 @@ function bindAppearanceColorValue(input, getColor, onChange, showError = () => {
 }
 function bindAppearanceFontSize(input, min, max, getValue, onChange, showError) {
   // 用户要求所有字号统一为数字输入框；保留原滑条/输入框的范围，Enter 或失焦才应用，不能把空值或小数写入设置。
-  bindAppearanceNumberValue(input, min, max, getValue, onChange, "px", showError);
+  // 用户要求字号输入超过最大值（32px）时按最大值填入，而不是恢复旧值；低于最小值、空值、小数仍恢复当前设置。
+  bindAppearanceNumberValue(input, min, max, getValue, onChange, "px", showError, true);
 }
-function bindAppearanceNumberValue(input, min, max, getValue, onChange, unit, showError = () => {}) {
+function bindAppearanceNumberValue(input, min, max, getValue, onChange, unit, showError = () => {}, clampToMax = false) {
   // 背景透明度与字号共用数值确认交互，避免空值变成零；输入阶段只标记错误，不改已保存的外观。
   input.setAttribute("data-appearance-escape", "restore");
   input.setAttribute("aria-description", `输入 ${min}～${max}${unit}，按 Enter 或离开输入框应用`);
+  // clampToMax 开启时，大于最大值的整数视为有效输入，提交时按最大值写入。
   const valid = () => input.value.trim() !== "" && Number.isInteger(Number(input.value))
-    && Number(input.value) >= min && Number(input.value) <= max;
+    && Number(input.value) >= min && (clampToMax || Number(input.value) <= max);
   const validate = invalid => { input.setAttribute("aria-invalid", String(invalid)); showError(invalid); };
   const reset = () => { input.value = String(getValue()); validate(false); };
   const commit = () => {
-    if (!input.disabled && valid() && Number(input.value) !== getValue()) onChange(Number(input.value));
+    const next = Math.min(max, Number(input.value));
+    if (!input.disabled && valid() && next !== getValue()) onChange(next);
     reset();
   };
   input.oninput = () => validate(!valid());
@@ -469,12 +472,12 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     <section class="appearance-section"><h4>字体与排版</h4><div class="appearance-card">
     <!-- 用户要求界面字体位于界面字号上方；两者同属字体与排版分组。 -->
     <div class="appearance-field"><span>界面字体</span><div id="appearance-ui-font-slot"></div></div>
-    <!-- 用户要求字号均改为数值输入并统一使用带单位后缀数字框组件（ui/input.js）；界面 10～20、代码 8～24、阅读 6～14 的原有范围与校验同步保留，并接入 0 增高错误容器。 -->
-    <div class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">界面字号</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-font" class="ui-input-unit-field" type="number" inputmode="numeric" min="10" max="20" step="1" aria-label="界面字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></div>
+    <!-- 用户要求字号均改为数值输入并统一使用带单位后缀数字框组件（ui/input.js）；界面 10～32、代码 8～32、阅读 6～32（最大值统一 32，超出按 32 填入）的范围与校验，并接入 0 增高错误容器。 -->
+    <div class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">界面字号</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-font" class="ui-input-unit-field" type="number" inputmode="numeric" min="10" max="${fontSizeMax}" step="1" aria-label="界面字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></div>
     <div class="appearance-field"><span>界面字重</span><div id="appearance-ui-font-weight-slot"></div></div>
     <p class="appearance-font-preview">Elves · 你好，开始新的会话 Aa 012345</p>
     <div class="appearance-field"><span>代码字体</span><div id="appearance-code-font-slot"></div></div>
-    <div class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">代码字号</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-code-font-size" class="ui-input-unit-field" type="number" inputmode="numeric" min="8" max="24" step="1" aria-label="代码字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></div>
+    <div class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">代码字号</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-code-font-size" class="ui-input-unit-field" type="number" inputmode="numeric" min="8" max="${fontSizeMax}" step="1" aria-label="代码字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></div>
     <div class="appearance-field"><span>代码字重</span><div id="appearance-code-font-weight-slot"></div></div>
     <pre class="appearance-code-preview">const greeting = "Hello, 你好";\n0123456789  () [] {} =&gt;</pre>
     <!-- 文件阅读字号说明收归 .appearance-field-copy，去除原说明行上方的多余横线；右侧“恢复默认”与 36px 输入框等高同行，出错时原位替换说明文字（0 增高）。 -->
@@ -1422,7 +1425,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     appearance.backgroundFit = event.target.value;
     applyAppearance(true); sync();
   };
-  for (const [id, key, min, max] of [["font", "fontSize", 10, 20], ["code-font-size", "codeFontSize", 8, 24],
+  for (const [id, key, min, max] of [["font", "fontSize", 10, fontSizeMax], ["code-font-size", "codeFontSize", 8, fontSizeMax],
     ["file-reading-font", "fileReadingFontSize", fileReadingFontMin, fileReadingFontMax]]) {
     const input = find(`#appearance-${id}`);
     const copy = input.closest(".appearance-field").firstElementChild;

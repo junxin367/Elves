@@ -987,11 +987,11 @@ test("手机侧栏遮罩100ms后接受独立点击，早期触摸和跨区域手
 });
 
 
-test("文件阅读字号默认12，旧配置和新设置都限制在6至14且独立于全局字号", () => {
+test("文件阅读字号默认12，旧配置和新设置都限制在6至32且独立于全局字号", () => {
   const disk = storage();
   const context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, matchMedia: () => ({ matches: false }) });
   vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
-  for (const [saved, expected] of [[undefined, 12], [null, 12], [6, 6], [12, 12], [14, 14], [16, 14], [5, 6], ["8", 12]]) {
+  for (const [saved, expected] of [[undefined, 12], [null, 12], [6, 6], [12, 12], [14, 14], [16, 16], [32, 32], [40, 32], [5, 6], ["8", 12]]) {
     disk.setItem("elves-web-appearance", JSON.stringify({ fontSize: 20, fileReadingFontSize: saved }));
     context.appearance = context.readAppearance();
     assert.equal(context.currentFileReadingFontSize(), expected);
