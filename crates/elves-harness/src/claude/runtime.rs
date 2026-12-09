@@ -1,0 +1,1689 @@
+use super::*;
+
+impl Claude {
+    pub(super) async fn spawn_stdio(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Arc<Process>> {
+        // 用户要求保持原生系统提示、MCP、Skills、Hooks 和权限；不传 bare、替代提示或跳过审批参数。
+        let mut command = Self::cwd_command(&c.config, &c.linux_cwd)?;
+        command.args([
+            "--print",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--permission-prompt-tool",
+            "stdio",
+        ]);
+        if c.resumed {
+            command.args(["--resume", &c.native_id]);
+        } else {
+            command.args(["--session-id", &c.native_id]);
+        }
+        if !c.id.is_empty()
+            && let Some(mode) = c
+                .permission_mode
+                .as_deref()
+                .filter(|mode| *mode != "configured")
+        {
+            let mode = supported_permission_mode(&c.config, mode).await?;
+            command.args(["--permission-mode", &mode]);
+            if mode == "bypassPermissions" {
+                // 只有用户为此会话明确选择完全访问时，才允许原生 CLI 提供绕过审批能力。
+                command.arg("--allow-dangerously-skip-permissions");
+            }
+        }
+        self.launch(c, command, None).await
+    }
+
+    /// Claude Agent SDK 传输：由 WSL 内宿主持有的原版 CLI 经 stream-json 控制协议执行，
+    /// 上层沿用共享连接端的帧协议（见 claude_sdk 模块）。
+    ///
+    /// 用户要求改用 Claude Agent SDK 对接，新版本不再有 daemon 后台任务和终端画面识别，也不兼容旧版本遗留的后台任务：
+    /// 旧版 Elves 的后台任务仍持有会话时，按“已在另一个应用中打开”处理，既不迁移也不停止它们。
+    pub(super) async fn spawn(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Arc<Process>> {
+        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+        let catalog = {
+            let _stage = crate::send_timing::stage("claudeSpawnCatalogMs");
+            let mut catalog = self.sdk_catalog(c).await?;
+            catalog["permissionModes"] = json!(crate::permissions::claude_modes(&c.config).await);
+            catalog
+        };
+        // 用户要求别的应用持有会话时不能在这里继续：两个 CLI 写同一份记录会损坏历史。
+        // 接回自己宿主里仍在执行的 CLI 不受影响（WSL 按脚本路径识别，本机按 `--claude-host` / 当前进程识别）。
+        let backend: Arc<dyn sdk::Backend> = if c.config.is_local() {
+            {
+                let _stage = crate::send_timing::stage("claudeSpawnHolderCheckMs");
+                self.ensure_not_held_elsewhere(c).await?;
+            }
+            Arc::new(sdk::LocalBackend {
+                config: c.config.clone(),
+                cwd: c.linux_cwd.clone(),
+            })
+        } else {
+            let scripts = {
+                let _stage = crate::send_timing::stage("claudeSpawnScriptsMs");
+                self.sdk_scripts(&c.config).await?
+            };
+            {
+                let _stage = crate::send_timing::stage("claudeSpawnHolderCheckMs");
+                self.ensure_not_held_elsewhere(c).await?;
+            }
+            Arc::new(sdk::WslBackend {
+                config: c.config.clone(),
+                linux_cwd: c.linux_cwd.clone(),
+                scripts,
+            })
+        };
+        let (writer, reader) = sdk::connect(backend, &c.native_id, c.resumed);
+        // 重启前仍在执行（或有后台任务）的会话：接回 WSL 内继续运行的宿主；空闲会话不启动 CLI。
+        let attach = c.resumed
+            && (c.active()
+                || matches!(
+                    c.native_status["tempo"].as_str(),
+                    Some("active" | "blocked")
+                )
+                || c.native_status["background"].is_string());
+        let _stage = crate::send_timing::stage("claudeSpawnLaunchIoMs");
+        self.launch_io(c, writer, reader, None, None, Some(catalog), attach)
+            .await
+    }
+
+    /// 宿主和读取器脚本写入数据目录并换算成该实例里的路径（每个实例只换算一次，脚本内容随程序版本固定）。
+    pub(super) async fn sdk_scripts(&self, config: &WslConfig) -> anyhow::Result<sdk::Scripts> {
+        let key = config.instance_id();
+        if let Some(scripts) = self.sdk_scripts.lock().await.get(&key) {
+            return Ok(scripts.clone());
+        }
+        let scripts = sdk::install_scripts(&self.directory, config).await?;
+        self.sdk_scripts.lock().await.insert(key, scripts.clone());
+        Ok(scripts)
+    }
+
+    pub(super) async fn own_holder_markers(&self, config: &WslConfig) -> anyhow::Result<Vec<String>> {
+        if config.is_local() {
+            return Ok(local::local_own_markers());
+        }
+        let scripts = self.sdk_scripts(config).await?;
+        Ok(vec![scripts.host, scripts.reader])
+    }
+
+    /// 别的进程（用户终端里的 claude、旧版 Elves 的后台任务、其他应用的 SDK 宿主等）是否持有这个原生会话。
+    /// 只读核对 CLI 的进程登记，不恢复会话、不抢占、不停止对方；本程序自己的宿主和 CLI 不算在内。
+    pub(super) async fn external_holders(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Vec<Value>> {
+        self.holders(c, true).await
+    }
+
+    pub(super) async fn external_writers_for_sidebar(
+        self: &Arc<Self>, config: &WslConfig, ids: &[String],
+    ) -> anyhow::Result<HashMap<String, bool>> {
+        #[cfg(test)]
+        if self.test_skip_holders.load(Ordering::Relaxed) {
+            return Ok(ids.iter().cloned().map(|id| (id, false)).collect());
+        }
+        let own = self.own_holder_markers(config).await?;
+        let reader = self.native_fast_reader(config).await?;
+        let response = reader.control(json!({
+            "subtype":"holders", "native_ids":ids, "own":own
+        }), None).await?;
+        let states = response["externalWriters"].as_object().context("Claude 会话占用摘要格式无效")?;
+        Ok(ids.iter().filter_map(|id| states.get(id).and_then(Value::as_bool)
+            .map(|held| (id.clone(), held))).collect())
+    }
+
+    /// 登记为这个原生会话的全部 CLI 进程；`exclude_own` 为真时去掉 Elves 自己的宿主、CLI 和它们的子进程。
+    pub(super) async fn holders(
+        self: &Arc<Self>,
+        c: &Conversation,
+        exclude_own: bool,
+    ) -> anyhow::Result<Vec<Value>> {
+        if c.deleted || uuid::Uuid::parse_str(&c.native_id).is_err() || !c.resumed {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        if self.test_skip_holders.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        let own = if exclude_own {
+            self.own_holder_markers(&c.config).await?
+        } else {
+            Vec::new()
+        };
+        let reader = self.native_fast_reader(&c.config).await?;
+        let result = reader
+            .control(
+                json!({"subtype":"holders","native_id":c.native_id,"own":own}),
+                None,
+            )
+            .await?;
+        Ok(result["holders"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// 用户在会话提示“已在另一个应用中打开”旁确认“关闭其他占用”后，结束别的进程对这个会话的持有：
+    /// 用户终端里的 claude、旧版 Elves 的后台任务、其他应用的 SDK 宿主等。持有者由读取器重新枚举，
+    /// 不信任页面给出的任何进程信息；Elves 自己的宿主和 CLI 不受影响，仍在执行的任务照常继续。
+    /// 用户要求本机客户端、网页、PWA、手机和 Android 一样可用，这里不按设备区分；只读访问由 HTTP 入口统一拒绝。
+    pub(super) async fn release_external_holders(
+        self: &Arc<Self>,
+        c: &Conversation,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        if c.deleted || uuid::Uuid::parse_str(&c.native_id).is_err() || !c.resumed {
+            return Ok(json!({"ok":true,"threadId":c.id,"released":0}));
+        }
+        let own = self.own_holder_markers(&c.config).await?;
+        let reader = self.native_fast_reader(&c.config).await?;
+        let result = reader
+            .control(
+                json!({"subtype":"release_holders","native_id":c.native_id,"own":own}),
+                Some(authorization),
+            )
+            .await?;
+        let released = result["released"].as_array().map_or(0, Vec::len);
+        let remaining = result["remaining"].as_array().map_or(0, Vec::len);
+        let stop_failed = result["stopFailed"].as_array().map_or(0, Vec::len);
+        diagnose_event(
+            "claude.holders.release",
+            json!({"native_id":c.native_id.chars().take(8).collect::<String>(),
+                "released":released,"remaining":remaining,"stopFailed":stop_failed}),
+        );
+        if remaining > 0 {
+            return Err(error(
+                409,
+                format!(
+                    "仍有 {remaining} 个进程没有退出，未能关闭其他占用{}",
+                    if stop_failed > 0 {
+                        "（其中旧版后台任务未能通过 claude stop 停止）"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
+        Ok(json!({"ok":true,"threadId":c.id,"released":released}))
+    }
+
+    pub(super) async fn ensure_not_held_elsewhere(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<()> {
+        let holders = self
+            .external_holders(c)
+            .await
+            .context("无法确认会话是否已在另一个应用中打开")?;
+        if holders.is_empty() {
+            return Ok(());
+        }
+        Err(error(409, HELD_ELSEWHERE))
+    }
+
+    /// 模型目录、命令目录仍由同一 WSL 的原生 CLI 初始化响应提供（探测进程不恢复会话、不发送模型消息）。
+    /// 同一实例和项目目录五分钟内共用一次探测结果；用户要求缩短操作等待：过期的结果先继续使用并在后台重新探测，
+    /// 发送和重连不再为了更新目录多等一次完整的 CLI 启动（实测冷启动一次 6–29 秒）。只有从未探测过才同步等待。
+    pub(super) async fn sdk_catalog(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Value> {
+        let key = format!("{}\n{}", c.config.instance_id(), c.linux_cwd);
+        let cached = self.sdk_catalogs.lock().await.get(&key).cloned();
+        match catalog_plan(cached.as_ref().map(|(at, _)| at.elapsed())) {
+            CatalogPlan::Serve => return Ok(cached.unwrap().1),
+            CatalogPlan::ServeAndRefresh => {
+                self.refresh_sdk_catalog_in_background(c, key);
+                return Ok(cached.unwrap().1);
+            }
+            CatalogPlan::Probe => {}
+        }
+        let gate = self.lock(&format!("sdk-catalog:{key}")).await;
+        let _serial = gate.lock().await;
+        // 等锁期间别的调用可能已经探测完成。
+        if let Some((_, catalog)) = self.sdk_catalogs.lock().await.get(&key) {
+            return Ok(catalog.clone());
+        }
+        let epoch = self.catalog_epoch.load(Ordering::Acquire);
+        let catalog = self.probe_sdk_catalog(c).await?;
+        if self.catalog_epoch.load(Ordering::Acquire) == epoch {
+            self.sdk_catalogs
+                .lock()
+                .await
+                .insert(key, (Instant::now(), catalog.clone()));
+        }
+        Ok(catalog)
+    }
+
+    pub(super) async fn probe_sdk_catalog(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Value> {
+        let probe = Conversation {
+            id: String::new(),
+            shared: false,
+            resumed: false,
+            native_id: uuid::Uuid::new_v4().to_string(),
+            permission_mode: None,
+            ..c.clone()
+        };
+        Ok(self.spawn_stdio(&probe).await?.initialization.clone())
+    }
+
+    /// 后台重新探测过期的目录；同一目录同时只探测一次，失败保留旧结果，下次使用时再试。
+    pub(super) fn refresh_sdk_catalog_in_background(self: &Arc<Self>, c: &Conversation, key: String) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (service, conversation) = (self.clone(), c.clone());
+        runtime.spawn(async move {
+            if !service
+                .sdk_catalog_refreshing
+                .lock()
+                .await
+                .insert(key.clone())
+            {
+                return;
+            }
+            let epoch = service.catalog_epoch.load(Ordering::Acquire);
+            let probed = service.probe_sdk_catalog(&conversation).await;
+            service.sdk_catalog_refreshing.lock().await.remove(&key);
+            // 探测开始后实例配置被改写（保存 API 设置）：这份目录已过期，丢弃，下次启动会话时重新探测。
+            if let Ok(catalog) = probed
+                && service.catalog_epoch.load(Ordering::Acquire) == epoch
+            {
+                service
+                    .sdk_catalogs
+                    .lock()
+                    .await
+                    .insert(key, (Instant::now(), catalog));
+            }
+        });
+    }
+
+    pub(super) async fn launch(
+        self: &Arc<Self>,
+        c: &Conversation,
+        mut command: Command,
+        shared_catalog: Option<Value>,
+    ) -> anyhow::Result<Arc<Process>> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // 发现读取器和初始化探测进程都只属于本次 Harness 运行：继续使用 wsl() 的隐藏窗口和随 Harness 回收设置，
+        // 不再像旧版共享会话那样脱离作业对象；执行中的 Claude 任务由 WSL 内的宿主保留，与这里无关。
+        let mut child = command.spawn().with_context(|| {
+            if c.config.is_local() {
+                "无法启动本机 Claude CLI"
+            } else {
+                "无法启动指定 WSL 中的 Claude CLI"
+            }
+        })?;
+        let stdin = child.stdin.take().context("Claude stdin 不可用")?;
+        let stdout = child.stdout.take().context("Claude stdout 不可用")?;
+        let stderr: Box<dyn AsyncRead + Send + Unpin> =
+            Box::new(child.stderr.take().context("Claude stderr 不可用")?);
+        self.launch_io(
+            c,
+            stdin,
+            stdout,
+            Some(stderr),
+            Some(Box::new(child)),
+            shared_catalog,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn launch_io(
+        self: &Arc<Self>,
+        c: &Conversation,
+        stdin: impl AsyncWrite + Send + Unpin + 'static,
+        stdout: impl AsyncRead + Send + Unpin + 'static,
+        stderr: Option<Box<dyn AsyncRead + Send + Unpin>>,
+        guard: Option<Box<dyn Send>>,
+        shared_catalog: Option<Value>,
+        attach: bool,
+    ) -> anyhow::Result<Arc<Process>> {
+        let (writer, _) = spawn_writer(stdin, WRITE_TIMEOUT);
+        let channel = Arc::new(Channel {
+            live: AtomicBool::new(true),
+            generation: uuid::Uuid::new_v4().to_string(),
+            pending: Mutex::new(HashMap::new()),
+        });
+        let read_channel = channel.clone();
+        // 共享帧包含整段原生历史投影，与已有 64 MiB 会话存储上限一致；stdio 单消息仍为 16 MiB。
+        let frame_limit = if shared_catalog.is_some() {
+            MAX_SHARED_FRAME_BYTES
+        } else {
+            MAX_FRAME_BYTES
+        };
+        let weak = Arc::downgrade(self);
+        let id = c.id.clone();
+        if let Some(stderr) = stderr {
+            let errors = Arc::new(Mutex::new(String::new()));
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    // stderr 只用于本次启动失败说明，不写包含用户配置或凭据的诊断日志。
+                    let mut output = errors.lock().await;
+                    if output.len() < 8192 {
+                        output.push_str(&line);
+                        output.push('\n');
+                    }
+                }
+            });
+        }
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            let mut line = Vec::new();
+            let outcome: anyhow::Result<()> = async {
+                loop {
+                    line.clear();
+                    // 每个 JSON 帧限长；不能让异常进程在换行前无限占用内存。
+                    let size = tokio::io::AsyncReadExt::take(&mut reader, (frame_limit + 1) as u64)
+                        .read_until(b'\n', &mut line)
+                        .await?;
+                    if size == 0 {
+                        break;
+                    }
+                    anyhow::ensure!(size <= frame_limit, "Claude 输出帧超过大小限制");
+                    let frame: Value =
+                        serde_json::from_slice(&line).context("Claude 输出不是有效 JSON")?;
+                    if frame["type"] == "control_response" {
+                        let response = &frame["response"];
+                        if let Some(id) = response["request_id"].as_str()
+                            && let Some(sender) = read_channel.pending.lock().await.remove(id)
+                        {
+                            let result = if response["subtype"] == "success" {
+                                Ok(response["response"].clone())
+                            } else {
+                                let message = format!(
+                                    "Claude 控制请求失败：{}",
+                                    response["error"].as_str().unwrap_or("原生请求失败")
+                                );
+                                let failure = ApiError::new(
+                                    match response["code"].as_str() {
+                                        Some(
+                                            "EBUSY" | "EUNSUPPORTED" | "EDIALOGCHANGED" | "ESTALE"
+                                            | "ESESSION" | "EQUESTIONCHANGED",
+                                        ) => 409,
+                                        Some("EINVAL" | "EIMAGE") => 400,
+                                        Some("ENOENT") => 404,
+                                        _ => 503,
+                                    },
+                                    message,
+                                );
+                                Err(if response["not_sent"] == true {
+                                    failure.into()
+                                } else {
+                                    dispatched_unknown(failure).into()
+                                })
+                            };
+                            let _ = sender.send(result);
+                        }
+                    } else if let Some(service) = weak.upgrade() {
+                        service.ingest(&id, &read_channel.generation, frame).await?;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            read_channel.live.store(false, Ordering::Release);
+            let detail = outcome
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "Claude 进程已退出，请检查新测试环境中的安装和登录".into());
+            // CLI 的 stderr 可能包含配置内容；不把原文传到远程页面或写入通用读取失败日志。
+            for (_, sender) in read_channel.pending.lock().await.drain() {
+                let _ = sender.send(Err(
+                    dispatched_unknown(ApiError::new(503, detail.clone())).into()
+                ));
+            }
+            if let Some(service) = weak.upgrade() {
+                let mut processes = service.processes.lock().await;
+                if processes
+                    .get(&id)
+                    .is_some_and(|p| p.channel.generation == read_channel.generation)
+                {
+                    processes.remove(&id);
+                }
+                drop(processes);
+                if let Ok(conversation) = service.conversation(&id).await
+                    && !conversation.shared
+                {
+                    let _ = service
+                        .finish(&id, Some(&detail), true, Some(&read_channel.generation))
+                        .await;
+                }
+            }
+        });
+        let mut process = Process {
+            _child: Mutex::new(guard),
+            writer,
+            channel,
+            initialization: Value::Null,
+            shared: shared_catalog.is_some(),
+            stateless_reader: c.id.is_empty(),
+            catalog_epoch: self.catalog_epoch.load(Ordering::Acquire),
+        };
+        process.initialization = process
+            .control(if let Some(catalog) = shared_catalog {
+                let mut pending = c.queued_messages.clone();
+                pending.extend(c.remote_queue.native_intents());
+                json!({"subtype":"initialize","catalog":catalog,"model":c.model,"effort":c.effort,
+                    "permission_mode":c.permission_mode,"attach":attach,
+                    "clients":c.native_clients,"pending":pending,"native_control":c.native_control})
+            } else {json!({"subtype":"initialize"})}, None)
+            .await?;
+        // 触发式更新：会话或模型目录启动时原生 initialize 已返回所属 WSL 账号信息，顺带更新持久化账号档案并在缺失版本标签时按需补齐。
+        self.observe_native_account_init(&c.config, &process.initialization)
+            .await;
+        Ok(Arc::new(process))
+    }
+
+    /// 实例的 API 设置等原生配置已改写：丢弃该实例全部模型目录缓存。
+    /// 除 `metadata` 外还必须清掉 `sdk_catalogs`（会话启动时交给 CLI 宿主的目录，按“实例\n项目目录”缓存）：
+    /// 它过期后仍会先返回旧结果，不清除则保存 API 设置后新启动的会话仍用旧模型列表，新增模型发送时被判为不在可用列表。
+    /// 同时推进代数，使保存前已开始的探测与已启动的 CLI 进程不会再把旧目录写回共享缓存。
+    pub async fn invalidate_models_cache(&self, instance_id: &str) {
+        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+        self.metadata.lock().await.remove(instance_id);
+        let prefix = format!("{instance_id}\n");
+        self.sdk_catalogs
+            .lock()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
+    }
+
+    pub async fn models(self: &Arc<Self>, cwd: &str, force: bool) -> anyhow::Result<Value> {
+        let config = self.config()?;
+        self.models_in(config, cwd, force).await
+    }
+
+    pub async fn models_in(
+        self: &Arc<Self>,
+        config: WslConfig,
+        cwd: &str,
+        force: bool,
+    ) -> anyhow::Result<Value> {
+        config.validate()?;
+        // 用户要求同一类型实例共用模型目录；项目及会话不参与缓存键，刷新仍沿用五分钟有效期。
+        let key = config.instance_id();
+        let probe_lock = self.lock(&format!("models:{key}")).await;
+        let _probe_guard = probe_lock.lock().await;
+        if !force
+            && let Some((at, data)) = self.metadata.lock().await.get(&key)
+            && at.elapsed() < MODEL_CATALOG_TTL
+        {
+            return self.model_visibility(&key, data.clone()).await;
+        }
+        let epoch = self.catalog_epoch.load(Ordering::Acquire);
+        let process = self.catalog_process(config, cwd).await?;
+        let data = normalize_models(&process.initialization);
+        anyhow::ensure!(
+            data["data"].as_array().is_some_and(|m| !m.is_empty()),
+            "Claude 未返回可用模型"
+        );
+        // 探测期间实例配置又被改写时，这次结果只返回给本次调用，不写入缓存，下一次读取重新探测。
+        if self.catalog_epoch.load(Ordering::Acquire) == epoch {
+            self.metadata
+                .lock()
+                .await
+                .insert(key.clone(), (Instant::now(), data.clone()));
+        }
+        self.model_visibility(&key, data).await
+    }
+
+    pub(super) async fn model_visibility(&self, instance: &str, catalog: Value) -> anyhow::Result<Value> {
+        // 仅在目标 Claude 实例当前原生配置确为 API 模式时叠加 apiModels 显示名，
+        // 切回账号登录后即使残留旧 apiModels 偏好也不覆盖账号原生目录。
+        let environments = crate::preferences::detect(&self.directory, false).await;
+        let is_api_mode = crate::permissions::config_target(&environments, instance)
+            .ok()
+            .and_then(|target| crate::permissions::read_file(&target.path).ok())
+            .and_then(|(text, _)| crate::instance_settings::native_document("claude", &text).ok())
+            .is_some_and(|doc| crate::instance_settings::is_claude_api_mode(&doc));
+        // 模型能力仍来自同一 WSL CLI；展示偏好按请求时的实例重新叠加，不污染五分钟原生目录缓存。
+        Ok(
+            crate::instance_settings::decorate_claude_model_visibility_for_mode(
+                &self.directory,
+                instance,
+                catalog,
+                is_api_mode,
+            )?,
+        )
+    }
+
+    pub(super) async fn catalog_process(
+        self: &Arc<Self>,
+        config: WslConfig,
+        cwd: &str,
+    ) -> anyhow::Result<Arc<Process>> {
+        let c = Conversation {
+            backend: claude_backend(),
+            id: String::new(),
+            native_id: uuid::Uuid::new_v4().to_string(),
+            project_id: Value::Null,
+            cwd: cwd.into(),
+            linux_cwd: Self::linux_cwd(&config, cwd).await?,
+            config,
+            title: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            permission_mode: None,
+            permission_revision: 0,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+            pinned: false,
+            unread: false,
+            deleted: false,
+            resumed: false,
+            turns: Turns::default(),
+            last_turn_status: String::new(),
+            shared: false,
+            native_status: Value::Null,
+            token_usage: Value::Null,
+            native_control: Value::Null,
+            native_clients: BTreeMap::new(),
+            queued_messages: vec![],
+            remote_queue: RemoteQueue::default(),
+            live_preview: None,
+            compaction_anchor: None,
+            discovered: false,
+            native_title: String::new(),
+            native_history_head: String::new(),
+            spent_requests: BTreeMap::new(),
+            compaction_model_restore: None,
+        };
+        // 模型与 Skill 目录共用原生初始化方式；探测不恢复已有会话，不发送模型消息。
+        self.spawn_stdio(&c).await
+    }
+
+    pub async fn session_models(
+        self: &Arc<Self>,
+        id: &str,
+        include_available: bool,
+        force: bool,
+    ) -> anyhow::Result<Value> {
+        if Self::is_subagent_id(id) {
+            let catalog = self.subagent_models(id).await?;
+            return self.model_visibility(&self.instance_id(id).await?, catalog).await;
+        }
+        let c = self.conversation(id).await?;
+        let key = c.config.instance_id();
+        if let Some((at, data)) = self.metadata.lock().await.get(&key)
+            && (!include_available || !force && at.elapsed() < MODEL_CATALOG_TTL)
+        {
+            // 浏览历史只复用实例目录，不启动 CLI；显式打开选择器时按相同有效期核对完整选项。
+            return self.model_visibility(&key, data.clone()).await;
+        }
+        let process = self
+            .processes
+            .lock()
+            .await
+            .get(id)
+            .filter(|p| p.channel.live.load(Ordering::Acquire))
+            .cloned();
+        if let Some(process) = process {
+            let data = normalize_models(&process.initialization);
+            if data["data"].as_array().is_some_and(|rows| !rows.is_empty()) {
+                // 进程在实例配置（API 设置）改写之前启动时，它的目录仍是旧的：本会话继续按它自己的目录展示与校验，
+                // 但不能写成实例共享目录，否则新建会话和设置页会在五分钟内读到已被替换的旧模型。
+                if process.catalog_epoch == self.catalog_epoch.load(Ordering::Acquire) {
+                    self.metadata
+                        .lock()
+                        .await
+                        .insert(key.clone(), (Instant::now(), data.clone()));
+                }
+                return self.model_visibility(&key, data).await;
+            }
+        }
+        if c.discovered && !include_available {
+            // 浏览历史及自动刷新保持只读；完整选项仅在用户打开模型选择器时初始化同一实例的 CLI。
+            let efforts: Vec<_> = (!c.effort.is_empty())
+                .then(|| json!({"reasoningEffort":c.effort}))
+                .into_iter()
+                .collect();
+            let rows: Vec<_> = (!c.model.is_empty())
+                .then(|| {
+                    json!({"id":c.model,"model":c.model,
+                "displayName":c.model,"supportedReasoningEfforts":efforts})
+                })
+                .into_iter()
+                .collect();
+            return self.model_visibility(&key,
+                json!({"ok":true,"backend":"claude","data":rows,"catalogComplete":false,
+                "defaultModel":c.model,"defaultReasoningEffort":c.effort}),
+            ).await;
+        }
+        // 历史与新建共用同一实例目录及默认值，当前模型/等级仍由各会话自身保存。
+        self.models_in(c.config.clone(), &c.cwd, force).await
+    }
+
+    pub async fn project_trust(
+        &self,
+        config: WslConfig,
+        cwd: &str,
+        confirmed_path: Option<&str>,
+        authorization: Option<&HarnessAuthorization>,
+    ) -> anyhow::Result<Value> {
+        if confirmed_path.is_some() && authorization.is_none() {
+            return Err(error(403, "确认目录信任需要当前写入授权"));
+        }
+        config.validate()?;
+        let managed = cwd.is_empty();
+        let directory = if managed {
+            self.directory.join("claude-workspaces")
+        } else {
+            PathBuf::from(cwd)
+        };
+        let linux_cwd = Self::linux_cwd(
+            &config,
+            directory.to_str().context("Claude 项目目录编码无效")?,
+        )
+        .await?;
+        if config.is_local() {
+            if confirmed_path.is_some()
+                && let Some(auth) = authorization
+            {
+                auth.check().await?;
+            }
+            let cwd_owned = linux_cwd.clone();
+            let expected_owned = confirmed_path.map(str::to_owned);
+            let mut result = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio::task::spawn_blocking(move || {
+                    local::trust::inspect_or_confirm(
+                        &cwd_owned,
+                        managed,
+                        expected_owned.as_deref(),
+                    )
+                }),
+            )
+            .await
+            .map_err(|_| error(503, "目录信任检查超时，首条消息尚未发送"))?
+            .map_err(|_| error(503, "目录信任检查失败，首条消息尚未发送"))?;
+            if result["ok"] != true {
+                return Err(error(
+                    409,
+                    "无法安全确认或保存 Claude 目录信任，首条消息尚未发送，请核对后重试",
+                ));
+            }
+            result["instanceId"] = json!(config.instance_id());
+            result["instanceLabel"] = json!(crate::instances::label(
+                "claude",
+                &config.distribution,
+                &config.user
+            ));
+            return Ok(result);
+        }
+        let script = self.directory.join("claude-project-trust.py");
+        crate::settings::atomic_write(&script, include_bytes!("../claude_project_trust.py"))?;
+        let linux_script = Self::linux_cwd(
+            &config,
+            script.to_str().context("Claude 信任连接端路径编码无效")?,
+        )
+        .await?;
+        let mut command = Self::wsl(&config)?;
+        command.args(["--cd", &linux_cwd]);
+        Self::wsl_login_exec(&mut command, "python3");
+        command.args(["-u", &linux_script]);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("无法检查 Claude 项目目录信任，首条消息尚未发送")?;
+        let (writer, _) = spawn_writer(
+            child.stdin.take().context("目录信任连接不可用")?,
+            WRITE_TIMEOUT,
+        );
+        let mut bytes = serde_json::to_vec(&json!({
+            "cwd":linux_cwd,"managed":managed,
+            "confirm":confirmed_path.is_some(),"expectedPath":confirmed_path
+        }))?;
+        bytes.push(b'\n');
+        // 信任写入只由用户确认后的 create 携带；提交到所选实例前复核设备和当前策略。
+        guarded_write(
+            &writer,
+            bytes,
+            authorization.map(|value| value as &dyn crate::codex_service::ServiceDispatchGuard),
+            WRITE_TIMEOUT,
+        )
+        .await
+        .map_err(|_| error(503, "无法确认目录信任操作，首条消息尚未发送，请重试"))?;
+        drop(writer);
+        let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+            .await
+            .map_err(|_| error(503, "目录信任检查超时，首条消息尚未发送"))??;
+        if !output.status.success() || output.stdout.len() > 32 * 1024 {
+            return Err(error(503, "目录信任检查失败，首条消息尚未发送"));
+        }
+        let mut result: Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| error(503, "目录信任检查结果无效，首条消息尚未发送"))?;
+        if result["ok"] != true {
+            return Err(error(
+                409,
+                "无法安全确认或保存 Claude 目录信任，首条消息尚未发送，请核对后重试",
+            ));
+        }
+        result["instanceId"] = json!(config.instance_id());
+        result["instanceLabel"] = json!(crate::instances::label(
+            "claude",
+            &config.distribution,
+            &config.user
+        ));
+        Ok(result)
+    }
+
+    pub(super) async fn start_turn(
+        &self,
+        id: &str,
+        process: &Process,
+        content: Vec<Value>,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        self.check_permanent_deletion(id).await?;
+        if process.shared {
+            return self
+                .enqueue_shared(id, process, payload, authorization)
+                .await;
+        }
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let user_id = payload["clientUserMessageId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let view_content: Vec<_> = content
+            .iter()
+            .map(|part| {
+                if part["type"] == "image" {
+                    json!({"type":"image","url":format!("data:{};base64,{}",
+                    part["source"]["media_type"].as_str().unwrap_or(""),
+                    part["source"]["data"].as_str().unwrap_or(""))})
+                } else {
+                    part.clone()
+                }
+            })
+            .collect();
+        let started_at_ms = now_ms();
+        let turn = json!({"id":turn_id,"status":"inProgress","itemsView":"full","itemsComplete":true,
+            "_process":process.channel.generation,
+            "startedAt":started_at_ms,"turnStartedAtMs":started_at_ms,
+            "items":[{"type":"userMessage","id":user_id,"clientId":user_id,
+                "content":view_content,"sentAtMs":started_at_ms}]});
+        self.change(|saved| {
+            let c = saved
+                .conversations
+                .get_mut(id)
+                .context("Claude 会话不存在")?;
+            let mut turn = turn.clone();
+            // 原生任务清单跨轮次延续：新轮次从上一轮的最终清单开始。
+            if let Some(tasks) = c.turns.last().and_then(tools::carried_tasks) {
+                turn["_claudeTaskSeed"] = tasks;
+            }
+            c.turns.push(turn);
+            c.updated_at = now_ms();
+            // 发送前持久保存原生会话身份和派发意图；成功写入后不再因另一次落盘失败误报“未发送”。
+            c.resumed = true;
+            Ok(())
+        })
+        .await?;
+        self.publish(json!({"method":"turn/started","params":{"threadId":id,"turn":turn}}));
+        let conv = self.conversation(id).await?;
+        let native_id = conv.native_id;
+        let is_local = conv.config.is_local();
+        crate::send_timing::set_turn_id(&turn_id);
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            controller
+                .send_timing_tracker
+                .register_current(id, Some(&turn_id));
+        }
+        let write_result = {
+            let _stage = crate::send_timing::stage("claudeWriteInputMs");
+            process
+                .write(
+                    json!({"type":"user","session_id":native_id,
+                "uuid":user_id,"parent_tool_use_id":null,"message":{"role":"user","content":content}}),
+                    Some(authorization),
+                )
+                .await
+        };
+        if let Err(failure) = write_result {
+            let _ = self
+                .finish(
+                    id,
+                    Some("消息派发结果待核对，未自动重发"),
+                    true,
+                    Some(&process.channel.generation),
+                )
+                .await;
+            return Err(failure);
+        }
+        let transport = if is_local {
+            "claude-local-stdio"
+        } else {
+            "claude-wsl-stdio"
+        };
+        Ok(
+            json!({"ok":true,"threadId":id,"confirmed":true,"turnId":turn_id,
+            "clientUserMessageId":user_id,"executionTransport":transport}),
+        )
+    }
+
+    pub(super) async fn ingest(&self, id: &str, generation: &str, mut frame: Value) -> anyhow::Result<()> {
+        if self.deletions.confirmed_thread(id) { return Ok(()); }
+        if id.is_empty() {
+            return Ok(());
+        } // 模型能力探测没有用户会话，不产生列表记录。
+        if frame["type"] == "shared_snapshot" {
+            return self.ingest_shared(id, generation, &frame).await;
+        }
+        if frame["type"] == "shared_preview" {
+            return self.ingest_shared_preview(id, generation, &frame).await;
+        }
+        if frame["type"] == "shared_compaction_started" {
+            self.ingest_compaction_start(id, generation, &frame).await;
+            return Ok(());
+        }
+        if frame["type"] == "shared_edit_progress" {
+            if let Some(stage) = frame["stage"].as_str() {
+                self.publish(json!({
+                    "method": "thread/editProgress",
+                    "params": { "threadId": id, "stage": stage }
+                }));
+            }
+            return Ok(());
+        }
+        if frame["type"] == "shared_native_command_intent" {
+            if self
+                .processes
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|p| p.channel.generation == generation)
+            {
+                self.change(|saved| {
+                    saved
+                        .conversations
+                        .get_mut(id)
+                        .context("Claude 会话不存在")?
+                        .native_control = frame["native_control"].clone();
+                    Ok(())
+                })
+                .await?;
+            }
+            return Ok(());
+        }
+        if frame["type"] == "shared_delivery_intent" {
+            if self
+                .processes
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|p| p.channel.generation == generation)
+            {
+                self.change(|saved| {
+                    saved
+                        .conversations
+                        .get_mut(id)
+                        .context("Claude 会话不存在")?
+                        .remote_queue
+                        .remember_intent(&frame["intent"]);
+                    Ok(())
+                })
+                .await?;
+            }
+            return Ok(());
+        }
+        // 每轮绑定实际进程代次；退出或重连中的旧进程不能修改新轮次、审批和正文。
+        if !self
+            .saved
+            .read_snapshot()
+            .get(id)
+            .and_then(|c| c.turns.last())
+            .is_some_and(|t| t["status"] == "inProgress" && t["_process"] == generation)
+        {
+            return Ok(());
+        }
+        if frame["type"] == "control_request" {
+            let request_id = frame["request_id"].as_str().context("Claude 请求缺少 ID")?;
+            let request = permission_request(id, request_id, &frame["request"])?;
+            self.requests
+                .lock()
+                .await
+                .entry(id.into())
+                .or_default()
+                .insert(request_id.into(), request);
+            self.requests_changed(id).await;
+            return Ok(());
+        }
+        if frame["type"] == "control_cancel_request" {
+            if let Some(requests) = self.requests.lock().await.get_mut(id) {
+                requests.remove(frame["request_id"].as_str().unwrap_or(""));
+            }
+            self.requests_changed(id).await;
+            return Ok(());
+        }
+        if frame["type"] == "result" {
+            // SDK 的 modelUsage.contextWindow 是原生报告；只补最后请求所属模型的容量，不拿结果累计 tokens 替换请求用量。
+            let usage = self
+                .change(|saved| {
+                    let Some(c) = saved.conversations.get_mut(id).filter(|c| !c.deleted) else {
+                        return Ok(None);
+                    };
+                    let model = c.token_usage["model"].as_str().unwrap_or("");
+                    let (capacity, source) =
+                        model_context_capacity(model, &json!({"modelUsage":frame["modelUsage"]}));
+                    let Some(capacity) = capacity else {
+                        return Ok(None);
+                    };
+                    let previous = c.token_usage.clone();
+                    c.token_usage["modelContextWindow"] = json!(capacity);
+                    c.token_usage["modelContextWindowSource"] = source;
+                    if let Some(usage) = c.token_usage.as_object_mut() {
+                        usage.remove("usedPercentage");
+                    }
+                    Ok((previous != c.token_usage).then(|| c.token_usage.clone()))
+                })
+                .await?;
+            if let Some(usage) = usage {
+                self.publish(json!({"method":"thread/tokenUsage/updated","params":{"threadId":id,"tokenUsage":usage}}));
+            }
+            let failure = (frame["is_error"] == true).then(|| {
+                frame["result"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| frame["errors"].to_string())
+            });
+            return self
+                .finish(id, failure.as_deref(), false, Some(generation))
+                .await;
+        }
+        let usage = if frame["type"] == "assistant" {
+            let initialization = self
+                .processes
+                .lock()
+                .await
+                .get(id)
+                .map(|process| process.initialization.clone())
+                .unwrap_or(Value::Null);
+            native_token_usage(std::slice::from_ref(&frame), &initialization)
+        } else {
+            Value::Null
+        };
+        let mut saved = self.saved.lock().await;
+        let Some(c) = saved.conversations.get_mut(id).filter(|c| !c.deleted) else {
+            return Ok(());
+        };
+        if frame["type"] == "system"
+            && frame["subtype"] == "init"
+            && c.model.is_empty()
+            && let Some(model) = frame["model"].as_str()
+        {
+            c.model = model.into();
+        }
+        let Some(turn) = c.turns.last_mut().filter(|t| t["status"] == "inProgress") else {
+            return Ok(());
+        };
+        if frame["type"] == "stream_event"
+            && frame["event"]["type"] == "content_block_delta"
+            && frame["timestampMs"].is_null()
+        {
+            // 原生流式片段没有时间戳时，以独立服务实际收到片段的毫秒时间记录首 Token；不用完整回复时间替代。
+            frame["timestampMs"] = json!(now_ms());
+        }
+        let turn_id = turn["id"].clone();
+        let previous_plan = turn["plan"].clone();
+        let changed = project_frame(turn, &frame);
+        // 任务清单合成的计划沿用 Codex 计划事件推送，网页按轮次字段版本合并。
+        let plan = (turn["plan"] != previous_plan).then(|| turn["plan"].clone());
+        c.updated_at = now_ms();
+        let usage_changed = !usage.is_null() && c.token_usage != usage;
+        if usage_changed {
+            c.token_usage = usage.clone();
+        }
+        if frame["type"] != "stream_event" {
+            self.persist_locked(&mut saved).await?;
+        }
+        drop(saved);
+        for item in changed {
+            self.publish(json!({"method":"item/updated","params":{"threadId":id,"turnId":turn_id,"item":item}}));
+        }
+        if let Some(plan) = plan {
+            self.publish(json!({"method":"turn/plan/updated","params":{"threadId":id,"turnId":turn_id,"plan":plan}}));
+        }
+        if usage_changed {
+            self.publish(json!({"method":"thread/tokenUsage/updated","params":{"threadId":id,"tokenUsage":usage}}));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn ingest_shared(&self, id: &str, generation: &str, frame: &Value) -> anyhow::Result<()> {
+        if self.deletions.confirmed_thread(id) { return Ok(()); }
+        let initialization = {
+            let processes = self.processes.lock().await;
+            let Some(process) = processes
+                .get(id)
+                .filter(|p| p.channel.generation == generation)
+            else {
+                return Ok(());
+            };
+            process.initialization.clone()
+        };
+        self.apply_shared_snapshot(id, generation, frame, initialization, true)
+            .await
+    }
+
+    pub(super) async fn apply_shared_snapshot(
+        &self,
+        id: &str,
+        generation: &str,
+        frame: &Value,
+        mut initialization: Value,
+        track_unread: bool,
+    ) -> anyhow::Result<()> {
+        if self.deletions.confirmed_thread(id) { return Ok(()); }
+        // 用户要求重连及配置变化后容量同步更新；只使用本代 WSL 桥接报告，空配置也明确清除旧值，不能串到其他模型/环境。
+        if let Some(context) = frame.get("context_configuration") {
+            initialization["contextConfiguration"] = context.clone();
+        }
+        let usage = native_token_usage(
+            frame["messages"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            &initialization,
+        );
+        let native_id = frame["native_id"]
+            .as_str()
+            .context("共享会话缺少原生身份")?;
+        anyhow::ensure!(
+            uuid::Uuid::parse_str(native_id).is_ok(),
+            "Claude 原生会话身份无效"
+        );
+        // 用户要求缩短操作等待：先在持锁之外完成会话无关的解析与投影（实测 19 MB 历史约 0.3 秒），
+        // 持锁期间只做与当前会话状态相关的合并，其他请求不再排在整段投影之后。
+        let native_clients: BTreeMap<String, String> =
+            serde_json::from_value(frame["clients"].clone())?;
+        let (mut projected, anchor, completed_replies) = project_anchored_history(frame, generation);
+        subagents::decorate_turns(id, &mut projected);
+        let update = self
+            .change_lazy(|saved| {
+                let c = saved
+                    .conversations
+                    .get_mut(id)
+                    .context("Claude 会话不存在")?;
+                anyhow::ensure!(c.shared && !c.deleted, "会话不使用共享传输");
+                let spent_before = c.spent_requests.clone();
+                // 用户要求没有后台 job 也可读原生历史；UUID 必须始终是原会话，不能伪造 job 或换 UUID 掩盖恢复失败。
+                anyhow::ensure!(
+                    !c.resumed || c.native_id == native_id,
+                    "原生会话 UUID 不匹配，未替换原历史"
+                );
+                let initial_import = c.discovered && c.turns.is_empty();
+                // 仅当磁盘加载阶段标记了正文侧文件待重建（history_baseline_pending）或原生发现导入时跳过首帧全量 diff，
+                // 避免新建共享会话首帧空快照提前把 c.resumed 置 true 后误吞首轮单帧快回合。
+                let needs_baseline = self
+                    .history_baseline_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(id);
+                let baseline_rebuild = c.turns.is_empty() && (c.discovered || needs_baseline);
+                c.compaction_anchor = anchor;
+                // 同一次快照前后使用同一计时基准，不能仅因后台任务多运行了几毫秒就重发整段历史。
+                let view_time = now_ms();
+                let previous_view = c.view_at(view_time);
+                if frame["native_control"].is_object() {
+                    c.native_control = frame["native_control"].clone();
+                    c.apply_native_settings(&frame["native_control"]["settings"]);
+                    c.remote_queue.pause_for_version_recovery(
+                        c.native_control["versionRecovery"]["reason"]
+                            .as_str()
+                            .unwrap_or_default(),
+                    );
+                }
+                let previous_queue = c.queue_snapshot(&self.epoch);
+                c.native_id = native_id.into();
+                c.native_status = frame["native_status"].clone();
+                if let Some(receipts)=frame["background_task_results"].as_array()
+                    && let Some(map)=c.native_status.as_object_mut() {
+                    map.insert("taskReceipts".into(),json!(receipts));
+                }
+                let usage_changed = c.token_usage != usage;
+                c.token_usage = usage.clone();
+                c.native_clients = native_clients;
+                let pending = frame["pending"].as_array().cloned().unwrap_or_default();
+                let naming_accepted = c.remote_queue.naming_confirmations(&c.native_clients, &pending);
+                c.remote_queue.reconcile(&c.native_clients, &pending);
+                let accepted: Vec<_> = pending
+                    .into_iter()
+                    .filter(|p| p["deliveryConfirmed"] != false)
+                    .collect();
+                if c.queued_messages != accepted {
+                    c.remote_queue.changed();
+                }
+                c.queued_messages = accepted;
+                c.resumed = true;
+                restore_shared_images(&c.turns, &mut projected);
+                // 计时独立于正文：两份同源投影在比较前补同一数字，单独的耗时回执不刷新正文、侧栏和未读。
+                let receipt = &frame["api_timing"];
+                if let Some((index, ms)) = crate::session_metrics::claude_api_timing_update(&c.turns, receipt, native_id) {
+                    c.turns[index]["_metricsLlmDurationMs"] = json!(ms);
+                }
+                crate::session_metrics::retain_claude_api_timings(&mut projected, &c.turns);
+                if let Some((index, ms)) = crate::session_metrics::claude_api_timing_update(&projected, receipt, native_id) {
+                    projected[index]["_metricsLlmDurationMs"] = json!(ms);
+                }
+                let generation_receipt = &frame["generation_timings"];
+                crate::session_metrics::observe_claude_generation_timings(&mut c.turns, generation_receipt, native_id);
+                crate::session_metrics::retain_claude_generation_timings(&mut projected, &c.turns);
+                crate::session_metrics::observe_claude_generation_timings(&mut projected, generation_receipt, native_id);
+                tools::retain_command_receipts(&c.turns, &mut projected);
+                let reverted = frame.get("history_head").is_some()
+                    && c.turns.iter().any(|old| {
+                        old["items"].as_array().is_some_and(|items| {
+                            items.iter().any(|item| item["type"] == "userMessage")
+                        }) && !projected.iter().any(|turn| turn["id"] == old["id"])
+                    });
+                if reverted {
+                    for old in c
+                        .turns
+                        .iter()
+                        .filter(|old| !projected.iter().any(|turn| turn["id"] == old["id"]))
+                    {
+                        for (request, usage) in
+                            old["_metricsRequests"].as_object().into_iter().flatten()
+                        {
+                            merge_spent_request(&mut c.spent_requests, request, usage);
+                        }
+                    }
+                }
+                if let Some(retired) = frame["retired_usage"]
+                    .as_array()
+                    .filter(|rows| !rows.is_empty())
+                {
+                    let mut ledger = json!({"_metricsRequests":c.spent_requests});
+                    for usage in retired {
+                        crate::session_metrics::observe_claude(&mut ledger, usage);
+                    }
+                    c.spent_requests = serde_json::from_value(ledger["_metricsRequests"].clone())?;
+                }
+                if let Some(head) = frame.get("history_head") {
+                    c.native_history_head = head.as_str().unwrap_or("").into();
+                }
+                for turn in &mut projected {
+                    // 已确认结束且无回复的输入保留正文与终态；后续新轮次不能让它再次等待启动。
+                    if let Some(old) = c.turns.iter().find(|old| {
+                        old["id"] == turn["id"] && old["_nativeEndedWithoutReply"] == true
+                    }) && matches!(
+                        turn["status"].as_str(),
+                        Some("completed" | "pending" | "unknown")
+                    ) && turn["items"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(|item| item["type"] == "userMessage"))
+                    {
+                        turn["status"] = json!("completed");
+                        turn["_nativeDone"] = json!(true);
+                        turn["_nativeEndedWithoutReply"] = json!(true);
+                        turn["turnCompletedAtMs"] = old["turnCompletedAtMs"].clone();
+                        if old["_nativeWithdrawn"] == true {
+                            turn["_nativeWithdrawn"] = json!(true);
+                        }
+                    }
+                    if c.turns.iter().any(|old| {
+                        old["id"] == turn["id"]
+                            && old["_stopRequested"] == true
+                            && old["_nativeDone"] != true
+                    }) {
+                        turn["_stopRequested"] = json!(true);
+                        if turn["status"] != "inProgress" {
+                            turn["status"] = json!("interrupted");
+                        }
+                    }
+                }
+                let completed = projected.iter().any(|t| {
+                    matches!(
+                        t["status"].as_str(),
+                        Some("completed" | "failed" | "interrupted")
+                    ) && c
+                        .turns
+                        .iter()
+                        .any(|old| old["id"] == t["id"] && old["status"] == "inProgress")
+                });
+                let history_changed = projected != c.turns;
+                if history_changed {
+                    // 用户要求服务重启只恢复原生历史，不改变最近会话顺序；
+                    // 快照没有可信原生时间戳时保留旧值，不能用服务当前时间伪造活动。
+                    if let Some(at) = frame["updated_at"].as_u64() {
+                        c.updated_at = c.updated_at.max(at);
+                    }
+                    // 用户要求已读不因重连、状态变化或预览替换恢复蓝点；首次发现导入不置未读，后续新增正文仍沿用原判断。
+                    if track_unread && !initial_import {
+                        let repaired = repaired_history_baseline(&c.turns, frame);
+                        c.unread = c.unread
+                            || shared_history_has_new_content(
+                                repaired.as_deref().unwrap_or(&c.turns),
+                                &projected,
+                            );
+                    }
+                }
+                if !generation.starts_with("native-history-") {
+                    c.discovered = false;
+                }
+                // 冷启动时所有轮次的内部进程代次都会改变。已结束正文完全相同时，不为它重传旧消息。
+                let changed_turns: Vec<_> = if history_changed {
+                    projected.iter().rev().take(20).filter(|t| {
+                        let Some(old) = c.turns.iter().rev().take(20).find(|old| old["id"] == t["id"]) else { return true };
+                        if old == *t { return false; }
+                        !(matches!(t["status"].as_str(), Some("completed" | "interrupted" | "failed"))
+                            && old.as_object().zip(t.as_object()).is_some_and(|(a,b)| a.len() == b.len()
+                                && b.iter().all(|(k,v)| k == "_process" || a.get(k) == Some(v))))
+                    }).map(|t| t["id"].clone()).collect()
+                } else { vec![] };
+                let (naming_settled, naming_compactions) = if history_changed
+                    && !baseline_rebuild
+                    && !reverted
+                    && !Self::is_subagent_id(id)
+                {
+                    crate::conversation_naming::diff_settled_and_compactions(&c.turns, &projected)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                if history_changed {
+                    if !projected.is_empty() {
+                        self.history_baseline_pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(id);
+                    }
+                    c.turns.set(projected);
+                }
+                // 用户要求正文不反复出现/隐藏：元数据快照沿用同一预览，正式正文或轮次变化时一次性退役。
+                if c.live_preview.as_ref().is_some_and(|preview| {
+                    !c.turns.last().is_some_and(|turn| preview.matches(turn))
+                }) {
+                    c.live_preview = None;
+                }
+                c.remote_queue.observe_turns(&c.turns, &c.native_status);
+                c.remote_queue.observe_final_reply(&completed_replies);
+                c.remote_queue.observe_compaction(&c.native_control);
+                let needs_compaction_restore = c.compaction_model_restore.is_some()
+                    && !c.active()
+                    && !matches!(
+                        c.native_control["compaction"]["state"].as_str(),
+                        Some("pending" | "running")
+                    )
+                    && !c.remote_queue.is_awaiting_compaction();
+                let mut view = c.view_at(view_time);
+                let changed = history_changed
+                    || previous_view != view
+                    || previous_queue != c.queue_snapshot(&self.epoch);
+                // 没有变化时不整理发布内容：最近 20 轮的展示副本、全部轮次 ID 和计划都要遍历正文。
+                let update = changed.then(|| {
+                    for (key, value) in c.queue_snapshot(&self.epoch).as_object().unwrap() {
+                        if key != "ok" && key != "threadId" {
+                            view[key] = value.clone();
+                        }
+                    }
+                    // 状态或队列变化只带会话元数据；不让它们排在真正的压缩开始事件前占用手机带宽。
+                    let mut params = json!({"threadId":id,"thread":view,"turns":[],"metadataOnly":!history_changed});
+                    if history_changed {
+                        params["turns"] = json!(c.turns.iter().rev().take(20)
+                            .filter(|t| changed_turns.contains(&t["id"])).map(|t| c.displayed_turn(t)).collect::<Vec<_>>());
+                        params["turnIds"] = json!(c.turns.iter().map(|t| &t["id"]).collect::<Vec<_>>());
+                        params["sessionPlan"] = tools::session_plan(&c.turns);
+                        params["completed"] = json!(completed);
+                    }
+                    params
+                });
+                // 回退分支已消耗的用量只能在回退发生时由旧正文算出；写盘前崩溃可能让旧正文先于账本被替换，
+                // 所以账本变化时不等合并落盘（用户要求回退不能被当成消费撤销）。
+                let ledger_changed = c.spent_requests != spent_before;
+                Ok((
+                    update,
+                    usage_changed,
+                    reverted,
+                    naming_accepted,
+                    naming_settled,
+                    naming_compactions,
+                    ledger_changed,
+                    needs_compaction_restore,
+                ))
+            })
+            .await?;
+        let (
+            update,
+            usage_changed,
+            reverted,
+            naming_accepted,
+            naming_settled,
+            naming_compactions,
+            ledger_changed,
+            needs_compaction_restore,
+        ) = update;
+        if reverted || ledger_changed {
+            self.flush_or_retry_later().await;
+        }
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            for (payload, owner) in naming_accepted {
+                controller.conversation_naming.accepted("send", &payload, &json!({
+                    "ok":true,"threadId":id,"clientUserMessageId":payload["clientUserMessageId"],
+                    "deliveryState":"accepted","confirmed":true
+                }), &owner);
+            }
+            // 按时间正序发射权威回合终态与独立手动 `/compact` 领域事件，消除跨轮队列串消费与倒序快照猜测。
+            for settled in naming_settled {
+                controller.conversation_naming.on_turn_settled(id, settled);
+            }
+            for compaction_id in naming_compactions {
+                controller
+                    .conversation_naming
+                    .on_standalone_compaction(id, &compaction_id);
+            }
+        }
+        self.observed
+            .lock()
+            .await
+            .insert(id.into(), generation.into());
+        let mut requests = BTreeMap::new();
+        for (request_id, raw) in frame["requests"].as_object().into_iter().flatten() {
+            requests.insert(request_id.clone(), permission_request(id, request_id, raw)?);
+        }
+        let snapshot_requests: Vec<Value> = requests.values().cloned().collect();
+        let mut all_requests = self.requests.lock().await;
+        let requests_changed = all_requests.get(id) != Some(&requests);
+        all_requests.insert(id.into(), requests);
+        drop(all_requests);
+        if requests_changed {
+            self.requests_changed(id).await;
+        }
+        // 用户要求沿用网页聊天组件；共享消息按原生 UUID 投影成完整轮次，不把终端画面塞进聊天区。
+        if reverted {
+            // 显式原生回退沿用已有缓存失效事件；已确认消息的防丢逻辑不能把被回退的旧分支补回来。
+            self.publish(json!({"method":"remote/threadReverted","params":{"threadId":id}}));
+        }
+        if let Some(mut params) = update {
+            // 将本帧挂起请求同步写入 thread 视图，避免晚于 remote/requestsChanged 发送的快照覆盖精确等待状态。
+            apply_claude_waiting_requests(&mut params["thread"], snapshot_requests);
+            self.publish(json!({"method":"claude/history/updated","params":params}));
+            self.publish(json!({"method":"remote/sidebarChanged","params":{"threadId":id}}));
+        }
+        if usage_changed {
+            self.publish(json!({"method":"thread/tokenUsage/updated","params":{"threadId":id,"tokenUsage":usage}}));
+        }
+        if needs_compaction_restore && let Some(service) = self.weak.upgrade() {
+            let thread_id = id.to_owned();
+            tokio::spawn(async move {
+                service.restore_compaction_model_background(&thread_id).await;
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) async fn ingest_shared_preview(
+        &self,
+        id: &str,
+        generation: &str,
+        frame: &Value,
+    ) -> anyhow::Result<()> {
+        if self
+            .processes
+            .lock()
+            .await
+            .get(id)
+            .is_none_or(|p| p.channel.generation != generation)
+        {
+            return Ok(());
+        }
+        let mut saved = self.saved.lock().await;
+        // 终端预览只属于当前连接的内存视图（`live_preview` 不序列化），不记入改动，避免每个预览帧都触发落盘。
+        let Some(c) = saved
+            .conversations
+            .get_mut_silent(id)
+            .filter(|c| c.shared && !c.deleted)
+        else {
+            return Ok(());
+        };
+        let (Some(basis), Some(text), Some(native_user_id)) = (
+            shared_preview_basis(frame),
+            frame["text"].as_str(),
+            frame["native_user_id"].as_str(),
+        ) else {
+            return Ok(());
+        };
+        // 预览最多 64 KiB，超过时等待正式历史；不把不完整终端数据扩展成无界正文。
+        if text.trim().is_empty() || text.len() > 64 * 1024 {
+            return Ok(());
+        }
+        let preview = SharedPreview {
+            generation: generation.into(),
+            native_user_id: native_user_id.into(),
+            basis: basis.into(),
+            text: text.into(),
+        };
+        let Some(turn) = c
+            .turns
+            .last()
+            .filter(|turn| turn["status"] == "inProgress" && preview.matches(turn))
+        else {
+            return Ok(());
+        };
+        if let Some(previous) = c
+            .live_preview
+            .as_ref()
+            .filter(|previous| previous.matches(turn))
+        {
+            let compact = |text: &str| {
+                text.chars()
+                    .filter(|character| !character.is_whitespace())
+                    .collect::<String>()
+            };
+            let old = compact(&previous.text);
+            let next = compact(text);
+            if next == old || !next.starts_with(&old) {
+                return Ok(());
+            }
+        }
+        c.live_preview = Some(preview);
+        let turn = c.displayed_turn(c.turns.last().unwrap());
+        let thread = c.view();
+        drop(saved);
+        self.publish(json!({"method":"claude/history/updated","params":{
+            "threadId":id,"thread":thread,"turns":[turn],"preview":true}}));
+        Ok(())
+    }
+
+    pub(super) async fn finish(
+        &self,
+        id: &str,
+        failure: Option<&str>,
+        interrupted: bool,
+        generation: Option<&str>,
+    ) -> anyhow::Result<()> {
+        if self.deletions.confirmed_thread(id) { return Ok(()); }
+        if id.is_empty() {
+            return Ok(());
+        }
+        if !self
+            .saved
+            .read_snapshot()
+            .get(id)
+            .is_some_and(|c| {
+                c.active()
+                    && generation.is_none_or(|g| c.turns.last().is_some_and(|t| t["_process"] == g))
+            })
+        {
+            return Ok(());
+        }
+        let turn = self
+            .change(|saved| {
+                let Some(c) = saved.conversations.get_mut(id).filter(|c| !c.deleted) else {
+                    return Ok(None);
+                };
+                let Some(turn) = c.turns.last_mut().filter(|t| {
+                    t["status"] == "inProgress"
+                        && generation.is_none_or(|generation| t["_process"] == generation)
+                }) else {
+                    return Ok(None);
+                };
+                let interrupted = interrupted || turn["_stopRequested"] == true;
+                turn["status"] = json!(if interrupted {
+                    "interrupted"
+                } else if failure.is_some() {
+                    "failed"
+                } else {
+                    "completed"
+                });
+                turn["turnCompletedAtMs"] = json!(now_ms());
+                if let Some(message) = failure {
+                    turn["error"] = json!({"message":message});
+                }
+                for item in turn["items"].as_array_mut().into_iter().flatten() {
+                    if item["status"] == "inProgress" {
+                        item["status"] = json!(if interrupted {
+                            "interrupted"
+                        } else {
+                            "completed"
+                        });
+                    }
+                }
+                c.updated_at = now_ms();
+                c.unread = true;
+                Ok(Some(turn.clone()))
+            })
+            .await?;
+        self.requests.lock().await.remove(id);
+        self.requests_changed(id).await;
+        if let Some(turn) = turn {
+            if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+                controller.conversation_naming.on_turn_settled(
+                    id,
+                    crate::conversation_naming::SettledTurn::from_turn(&turn, None),
+                );
+            }
+            self.publish(json!({"method":"turn/completed","params":{"threadId":id,"turn":turn}}));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn requests_changed(&self, id: &str) {
+        let guard = self.requests.lock().await;
+        let requests: Vec<_> = guard
+            .get(id)
+            .map(|r| r.values().cloned().collect())
+            .unwrap_or_default();
+        let revision = self.request_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        drop(guard);
+        self.publish(json!({"method":"remote/requestsChanged","params":{
+            "threadId":id,"requests":requests,"requestsKnown":true,
+            "requestsEpoch":self.epoch,"requestsRevision":revision}}));
+    }
+
+    pub(super) async fn respond(
+        &self,
+        id: &str,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let request_id = payload["requestId"]
+            .as_str()
+            .context("缺少 Claude 审批 ID")?;
+        let request = self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .and_then(|r| r.get(request_id))
+            .cloned()
+            .ok_or_else(|| error(409, "Claude 请求已经结束，请刷新会话"))?;
+        let process = self
+            .processes
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .context("Claude 进程已退出")?;
+        let original = &request["_claude"];
+        if original["nativeQuestion"].is_object()
+            && original["nativeQuestion"]["state"] != "waiting"
+        {
+            return Err(error(409, "回答已经提交，正在核对原生结果，不会重复提交"));
+        }
+        if original["subtype"] == "native_dialog"
+            && (original["dialog"]["remoteSupported"] != true
+                || original["dialog"]["state"] != "waiting"
+                || !matches!(payload["decision"].as_str(), Some("accept" | "decline")))
+        {
+            return Err(error(
+                409,
+                "该原生确认已提交或需在 Claude CLI 中处理，请重新读取状态",
+            ));
+        }
+        // 用户要求网页只能关闭终端回退菜单（decline），不能从网页确认回退。
+        if original["subtype"] == "native_dialog"
+            && original["dialog"]["kind"] == "rewind"
+            && payload["decision"] != "decline"
+        {
+            return Err(error(
+                409,
+                "网页只能关闭终端回退菜单，确认回退请在原版 Claude CLI 中操作",
+            ));
+        }
+        let response = if request["method"] == "item/tool/requestUserInput" {
+            let answers = payload["response"]["answers"]
+                .as_object()
+                .context("问题回答格式无效")?;
+            let mut values = serde_json::Map::new();
+            for question in original["input"]["questions"]
+                .as_array()
+                .context("Claude 问题格式无效")?
+            {
+                let key = question["question"]
+                    .as_str()
+                    .context("Claude 问题缺少文字")?;
+                let answer = answers
+                    .get(key)
+                    .and_then(|a| a["answers"].as_array())
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .filter(|answer| !answer.trim().is_empty())
+                    .context("请回答所有问题")?;
+                values.insert(key.into(), json!(answer));
+            }
+            let mut input = original["input"].clone();
+            input["answers"] = json!(values);
+            json!({"behavior":"allow","updatedInput":input})
+        } else {
+            let mut response = match payload["decision"].as_str() {
+                Some("accept") => json!({"behavior":"allow","updatedInput":original["input"]}),
+                Some("decline" | "cancel") => {
+                    json!({"behavior":"deny","message":"用户拒绝本次操作",
+                    "interrupt":payload["decision"]=="cancel"})
+                }
+                _ => return Err(error(400, "Claude 仅支持本次允许、拒绝或取消")),
+            };
+            // 计划审批：批准时带所选原生编号，拒绝时带修改意见；只发给共享连接端，不进入 print 控制协议。
+            if original["subtype"] == "native_dialog" && original["dialog"]["kind"] == "plan" {
+                response["option"] = payload["option"].clone();
+                response["feedback"] = payload["feedback"].clone();
+            }
+            response
+        };
+        let response = json!({"subtype":"success","request_id":request_id,"response":response});
+        if process.shared {
+            process
+                .control(
+                    json!({"subtype":"shared_answer","response":response}),
+                    Some(authorization),
+                )
+                .await?;
+        } else {
+            process
+                .write(
+                    json!({"type":"control_response","response":response}),
+                    Some(authorization),
+                )
+                .await?;
+        }
+        if let Some(requests) = self.requests.lock().await.get_mut(id) {
+            requests.remove(request_id);
+        }
+        self.requests_changed(id).await;
+        Ok(json!({"ok":true,"threadId":id,"requestId":request_id,"approvalState":"submitted"}))
+    }
+}

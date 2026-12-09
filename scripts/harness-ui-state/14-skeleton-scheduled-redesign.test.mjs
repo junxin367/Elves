@@ -1,0 +1,3009 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import rawVm from "node:vm";
+import { loadHarnessAppSource } from "../harness-source.mjs";
+import {
+  deferred,
+  nodeVm,
+  remoteSource,
+  sourceSection,
+  storage,
+  wiredVm,
+} from "./shared-core.mjs";
+import {
+  instructionSettingsHarness,
+  permissionRecord,
+  permissionSettingsHarness,
+  selectComponentHarness,
+} from "./shared-harnesses.mjs";
+
+test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保留 ID 与已核对终态且允许续跑唤醒", async () => {
+  const parentId = "antigravity-027a2c7f-9939-46e3-a555-607bfd5db7c7";
+  const childId = "antigravity-agent-027a2c7f-9939-46e3-a555-607bfd5db7c7__945a55fc-4560-4180-8d04-304de672710a";
+  const opened = [];
+  function makeNode(tag = "div", className = "", text = "") {
+    const attrs = new Map();
+    const syncClasses = value => new Set(String(value || "").split(/\s+/).filter(Boolean));
+    const node = {
+      tagName: tag.toUpperCase(), className, textContent: text, children: [], dataset: {},
+      tabIndex: -1, onclick: null, onkeydown: null, title: "",
+      classList: {
+        add: (...v) => { const s = syncClasses(node.className); v.forEach(x => s.add(x)); node.className = [...s].join(" "); },
+        remove: (...v) => { const s = syncClasses(node.className); v.forEach(x => s.delete(x)); node.className = [...s].join(" "); },
+        toggle: (x, on) => {
+          const s = syncClasses(node.className);
+          if (on ?? !s.has(x)) s.add(x); else s.delete(x);
+          node.className = [...s].join(" ");
+        },
+        contains: x => syncClasses(node.className).has(x),
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) {
+        attrs.delete(k);
+        if (k === "tabindex") this.tabIndex = -1;
+        if (k === "title") this.title = "";
+      },
+      replaceChildren(...nodes) { this.children = [...nodes]; },
+      click() { this.onclick?.(); },
+    };
+    return node;
+  }
+  const [
+    historyStateSource, capabilitiesSource, subagentsSource, transcriptEventsSource, liveStoreSource, historySource
+  ] = await Promise.all([
+    readFile(new URL("../../assets/harness/features/conversation/history-state.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/session/capabilities.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/messages/subagents.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/conversation/transcript-events.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/conversation/live-store.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/conversation/history.js", import.meta.url), "utf8"),
+  ]);
+  const stripModule = source => source
+    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\r?\n/gm, "")
+    .replace(/^export\s+/gm, "");
+
+  const context = rawVm.createContext({
+    element: makeNode,
+    notice() {},
+    selectedId: parentId,
+    creating: false,
+    creationBackend: "antigravity",
+    session: { device: { id: "local-dev", createdAtMs: 1 }, capabilities: {} },
+    thread: { id: parentId, backend: "antigravity", capabilities: { subagents: true } },
+    turns: new Map(),
+    nativeConnectionVersion: 1,
+    relatedNavigationOwner: "owner-1",
+    relatedSessionView: null,
+    relatedThreadViews: new Map(),
+    appearance: { liveThreadCacheLimit: 4 },
+    liveThreadCacheDefault: 4,
+    liveThreadCacheMin: 1,
+    liveThreadCacheMax: 20,
+    reconcileConfirmedInputOrder: () => false,
+    openRelatedThread: async (item, kind, parent) => { opened.push({ item, kind, parent }); },
+    messageImageMediaReads: new WeakMap(),
+  });
+  wiredVm.runInContext(
+    [
+      stripModule(historyStateSource),
+      stripModule(capabilitiesSource),
+      stripModule(subagentsSource),
+      stripModule(transcriptEventsSource),
+      stripModule(liveStoreSource),
+      stripModule(historySource),
+      "globalThis.__itemVersions = readMainSessionState().itemVersions;",
+    ].join("\n"),
+    context,
+  );
+
+  // 1) 无 agentThreadId 时不可点击；收到回填后的 agentThreadId 时同节点立即升级为可点击按钮并支持键盘 Enter/Space 打开
+  const unbound = {
+    id: "agy-tool-call_1",
+    type: "collabAgentToolCall",
+    source: "antigravity",
+    tool: "spawn_agent",
+    displayName: "Frontend Stream Render Auditor",
+    displayStatus: "active",
+    status: "inProgress",
+  };
+  const node = context.renderSubagentItem(unbound, null, true);
+  assert.equal(node.onclick, null);
+  assert.equal(node.getAttribute("role"), "status");
+  assert.equal(context.completedItem(unbound), false);
+
+  const bound = { ...unbound, agentThreadId: childId };
+  context.renderSubagentItem(bound, node, true);
+  assert.equal(typeof node.onclick, "function");
+  assert.equal(node.tabIndex, 0);
+  assert.equal(node.getAttribute("role"), "button");
+  assert.equal(node.title || "", "", "子智能体卡片不再设置原生 title，避免悬停弹出默认提示框");
+  assert.equal(node.getAttribute("aria-label"), "Frontend Stream Render Auditor，开始工作，查看会话");
+  node.click();
+  let prevented = 0;
+  node.onkeydown({ key: "Enter", preventDefault() { prevented++; } });
+  node.onkeydown({ key: " ", preventDefault() { prevented++; } });
+  assert.equal(prevented, 2);
+  assert.equal(opened.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(opened[0])), {
+    item: { id: childId, name: "Frontend Stream Render Auditor", status: "active", running: true },
+    kind: "subagent",
+    parent: parentId,
+  });
+
+  // 禁用子代理或已处于子代理视图时，卡片必须不可点击且带 disabled 样式
+  context.thread = { id: parentId, backend: "antigravity", capabilities: { subagents: false } };
+  context.renderSubagentItem(bound, node, true);
+  assert.equal(node.onclick, null);
+  assert.equal(node.classList.contains("subagent-item-disabled"), true);
+  assert.equal(node.getAttribute("aria-disabled"), "true");
+  context.thread = { id: parentId, backend: "antigravity", capabilities: { subagents: true } };
+  context.relatedSessionView = { kind: "subagent", threadId: childId };
+  context.renderSubagentItem(bound, node, true);
+  assert.equal(node.onclick, null);
+  context.relatedSessionView = null;
+
+  // 1b) 主面板 ctx.mode="main" 必须保持可点击与键盘激活；side/subagent/未知 mode 与关联整页必须禁止嵌套打开
+  const grandchildId = "antigravity-agent-parent-1__child-2";
+  const mainCtx = { mode: "main", threadId: parentId };
+  opened.length = 0;
+  const mainNode = context.renderSubagentItem(bound, null, true, mainCtx);
+  assert.equal(typeof mainNode.onclick, "function", "主面板传入 ctx.mode=main 时正文子智能体卡片必须可点击");
+  assert.equal(typeof mainNode.onkeydown, "function");
+  assert.equal(mainNode.tabIndex, 0);
+  assert.equal(mainNode.getAttribute("role"), "button");
+  assert.equal(mainNode.getAttribute("aria-label"), "Frontend Stream Render Auditor，开始工作，查看会话");
+  mainNode.click();
+  let mainPrevented = 0;
+  mainNode.onkeydown({ key: "Enter", preventDefault() { mainPrevented++; } });
+  mainNode.onkeydown({ key: " ", preventDefault() { mainPrevented++; } });
+  assert.equal(mainPrevented, 2);
+  assert.equal(opened.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(opened[0])), {
+    item: { id: childId, name: "Frontend Stream Render Auditor", status: "active", running: true },
+    kind: "subagent",
+    parent: parentId,
+  });
+
+  // 主面板内多目标、自引用或处于手机关联整页（relatedSessionView 非空）时仍须禁止打开
+  const completedBound = { ...bound, displayStatus: "completed", status: "completed" };
+  const multiTargetNode = context.renderSubagentItem(
+    { ...completedBound, receiverThreadIds: [childId, grandchildId] },
+    null,
+    false,
+    mainCtx,
+  );
+  assert.equal(multiTargetNode.onclick, null);
+  assert.equal(multiTargetNode.getAttribute("role"), null);
+  const selfRefNode = context.renderSubagentItem({ ...unbound, agentThreadId: parentId }, null, false, mainCtx);
+  assert.equal(selfRefNode.onclick, null);
+  assert.equal(selfRefNode.getAttribute("role"), "status");
+  // ctx={ mode: "main" } 缺失 threadId 键时须回退 selectedId，仍能过滤对当前主会话的自引用
+  const missingTidSelfRef = context.renderSubagentItem({ ...unbound, agentThreadId: parentId }, null, false, { mode: "main" });
+  assert.equal(missingTidSelfRef.onclick, null);
+  context.relatedSessionView = { kind: "subagent", threadId: childId };
+  context.renderSubagentItem(bound, mainNode, true, mainCtx);
+  assert.equal(mainNode.onclick, null);
+  assert.equal(mainNode.onkeydown, null);
+  assert.equal(mainNode.getAttribute("role"), "status");
+  assert.equal(mainNode.getAttribute("tabindex"), null);
+  context.relatedSessionView = null;
+  // 退出关联整页回到主会话后，同一节点原地重绘必须完整恢复点击、键盘与无障碍属性
+  context.renderSubagentItem(bound, mainNode, true, mainCtx);
+  assert.equal(typeof mainNode.onclick, "function", "退出关联整页后同一主节点须恢复 onclick");
+  assert.equal(typeof mainNode.onkeydown, "function", "退出关联整页后同一主节点须恢复 onkeydown");
+  assert.equal(mainNode.tabIndex, 0);
+  assert.equal(mainNode.getAttribute("role"), "button");
+  assert.equal(mainNode.getAttribute("aria-label"), "Frontend Stream Render Auditor，开始工作，查看会话");
+
+  // 同文档侧边面板（side）、只读子智能体面板（subagent）及缺少 mode 的上下文必须禁止嵌套打开；
+  // 同时即使主会话切换 rebind 期间 thread 暂为 null，非主面板卡片也不得误加 subagent-item-disabled 置灰残留
+  const prevThread = context.thread;
+  context.thread = null;
+  for (const blockedCtx of [
+    { mode: "side", threadId: "side-thread-1" },
+    { mode: "subagent", threadId: childId },
+    { threadId: parentId },
+  ]) {
+    const activeNestedCard = { ...unbound, agentThreadId: grandchildId };
+    const activeBlockedNode = context.renderSubagentItem(activeNestedCard, null, true, blockedCtx);
+    assert.equal(activeBlockedNode.onclick, null, `ctx=${JSON.stringify(blockedCtx)} 不得绑定点击`);
+    assert.equal(activeBlockedNode.onkeydown, null, `ctx=${JSON.stringify(blockedCtx)} 不得绑定键盘打开`);
+    assert.equal(activeBlockedNode.getAttribute("role"), "status");
+    assert.equal(activeBlockedNode.getAttribute("tabindex"), null);
+    assert.equal(activeBlockedNode.classList.contains("subagent-item-disabled"), false, `非主面板 ctx=${JSON.stringify(blockedCtx)} 不得受主会话暂态空 thread 影响而置灰`);
+    assert.equal(activeBlockedNode.getAttribute("aria-disabled"), null);
+    assert.equal(activeBlockedNode.getAttribute("aria-label"), "Frontend Stream Render Auditor，开始工作");
+
+    const completedNestedCard = { ...completedBound, agentThreadId: grandchildId };
+    const completedBlockedNode = context.renderSubagentItem(completedNestedCard, null, false, blockedCtx);
+    assert.equal(completedBlockedNode.onclick, null, `ctx=${JSON.stringify(blockedCtx)} 已完成卡片不得绑定点击`);
+    assert.equal(completedBlockedNode.onkeydown, null);
+    assert.equal(completedBlockedNode.getAttribute("role"), null);
+    assert.equal(completedBlockedNode.getAttribute("tabindex"), null);
+    assert.equal(completedBlockedNode.classList.contains("subagent-item-disabled"), false);
+    assert.equal(completedBlockedNode.getAttribute("aria-disabled"), null);
+    assert.equal(completedBlockedNode.getAttribute("aria-label"), "Frontend Stream Render Auditor，已完成");
+  }
+  context.thread = prevThread;
+
+  // 2) completedItem 对 AGY collabAgentToolCall 严格以真实 displayStatus 为准，不受父轮 remoteItemCompleted 或旧 completedAtMs 干扰
+  assert.equal(context.completedItem({ ...bound, remoteItemCompleted: true, completedAtMs: 2000 }), false);
+  const reconciled = {
+    ...bound,
+    displayStatus: "completed",
+    status: "completed",
+    completedAtMs: 5000,
+  };
+  assert.equal(context.completedItem(reconciled), true);
+
+  // 3) mergeItemProjection 即使遇到显式 agentThreadId: null / "" 也保留已绑定 ID，并阻止无 ID 或 fromTurnCompleted 回退终态
+  for (const nullish of [undefined, null, "", "   "]) {
+    const incoming = { ...unbound, completedAtMs: 2000 };
+    if (nullish !== undefined) incoming.agentThreadId = nullish;
+    const merged = context.mergeItemProjection(reconciled, incoming);
+    assert.equal(merged.agentThreadId, childId);
+    assert.equal(merged.displayStatus, "completed");
+    assert.equal(merged.status, "completed");
+  }
+  const mergedTurnCompletedStale = context.mergeItemProjection(reconciled, {
+    ...bound,
+    displayStatus: "active",
+    status: "inProgress",
+  }, { fromTurnCompleted: true });
+  assert.equal(mergedTurnCompletedStale.agentThreadId, childId);
+  assert.equal(mergedTurnCompletedStale.displayStatus, "completed");
+  assert.equal(mergedTurnCompletedStale.status, "completed");
+
+  // 4) 真实后端 item/updated 携带同一 agentThreadId 续跑唤醒时允许从 completed 切回 active 且不继承旧 completedAtMs
+  const reactivated = context.mergeItemProjection(reconciled, {
+    ...bound,
+    displayStatus: "active",
+    status: "inProgress",
+  });
+  assert.equal(reactivated.agentThreadId, childId);
+  assert.equal(reactivated.displayStatus, "active");
+  assert.equal(reactivated.status, "inProgress");
+  assert.equal(reactivated.completedAtMs, undefined);
+  assert.equal(context.completedItem(reactivated), false);
+
+  // 5) mergeHistoryTurn 全路径校验：
+  // 5a) live 为活跃态（含旧 remoteItemCompleted）合并服务端已核对终态快照 -> 升级为 completed，绝不被活态卡死
+  context.turns.set("t1", { id: "t1", status: "completed", items: [{ ...bound, remoteItemCompleted: true }] });
+  context.__itemVersions.set("t1:agy-tool-call_1", 10);
+  const upgraded = context.mergeHistoryTurn({ id: "t1", status: "completed", items: [reconciled] }, 5);
+  assert.equal(upgraded.items[0].displayStatus, "completed");
+  assert.equal(upgraded.items[0].agentThreadId, childId);
+
+  // 5b) live 已核对终态合并迟到活跃态快照 -> 保持 completed 与 agentThreadId
+  context.turns.set("t1", { id: "t1", status: "completed", items: [reconciled] });
+  const preserved = context.mergeHistoryTurn({ id: "t1", status: "completed", items: [unbound] }, 5);
+  assert.equal(preserved.items[0].displayStatus, "completed");
+  assert.equal(preserved.items[0].agentThreadId, childId);
+
+  // 5c) active -> active 合并（非 newer 且非 streaming）也经由 mergeItemProjection 保留已绑定 agentThreadId
+  context.turns.set("t1", { id: "t1", status: "completed", items: [bound] });
+  context.__itemVersions.set("t1:agy-tool-call_1", 2);
+  const keptIdActive = context.mergeHistoryTurn({ id: "t1", status: "completed", items: [{ ...unbound, agentThreadId: null }] }, 5);
+  assert.equal(keptIdActive.items[0].agentThreadId, childId);
+  assert.equal(keptIdActive.items[0].displayStatus, "active");
+
+  // 6) liveThreadMatchesFingerprint 检测 agentThreadId 回填与 displayStatus 变化
+  const store = {
+    hydrated: true,
+    syncState: "live",
+    knownTurnCount: 1,
+    turns: new Map([["t1", { id: "t1", status: "completed", items: [unbound] }]]),
+  };
+  const fpBound = {
+    historyFingerprint: {
+      turnCount: 1,
+      latestTurnId: "t1",
+      latestTurnStatus: "completed",
+      latestItemCount: 1,
+      incompleteItemCount: 1,
+      latestItemId: "agy-tool-call_1",
+      latestItemStatus: "inProgress",
+      latestItemContentLen: 0,
+      subagentStates: [{ id: "agy-tool-call_1", status: "inProgress", displayStatus: "active", agentThreadId: childId, agents: [] }],
+    },
+  };
+  assert.equal(context.liveThreadMatchesFingerprint(store, fpBound), false, "服务端已回填 agentThreadId 时指纹必须判不匹配以触发静默校准");
+  store.turns.set("t1", { id: "t1", status: "completed", items: [bound] });
+  assert.equal(context.liveThreadMatchesFingerprint(store, fpBound), true);
+  const fpCompleted = {
+    historyFingerprint: {
+      ...fpBound.historyFingerprint,
+      incompleteItemCount: 0,
+      latestItemStatus: "completed",
+      subagentStates: [{ id: "agy-tool-call_1", status: "completed", displayStatus: "completed", agentThreadId: childId, agents: [] }],
+    },
+  };
+  assert.equal(context.liveThreadMatchesFingerprint(store, fpCompleted), false, "服务端已核对 completed 时指纹必须判不匹配");
+
+  // 7) 校验 style.css 含可点击卡片指针、hover、active 与 focus-visible 规范态
+  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\)\{cursor:pointer;/);
+  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):not\(\.failed\):hover\{color:var\(--text\)\}/);
+  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):active\{opacity:\.75\}/);
+  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/);
+});
+
+
+test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨架、持久化快照秒开锁写、无变化零重建、手动重读保留内容", async () => {
+  const stripModule = code => code
+    .replace(/^\s*import\s[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
+  const [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+    readFile(new URL("../../assets/harness/ui/badge.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/settings/instance-settings-cache.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+  ]);
+
+  const persistedStore = new Map();
+  let getDelayMs = 0;
+  const makePersistedReadCache = () => ({
+    async get(scope, kind, id) {
+      if (getDelayMs > 0) await new Promise(resolve => setTimeout(resolve, getDelayMs));
+      const raw = persistedStore.get(JSON.stringify([scope, kind, id]));
+      return raw ? JSON.parse(raw) : null;
+    },
+    async put(scope, kind, id, value) {
+      persistedStore.set(JSON.stringify([scope, kind, id]), JSON.stringify(value));
+    },
+    async remove(scope, kind, id) {
+      persistedStore.delete(JSON.stringify([scope, kind, id]));
+    },
+  });
+
+  const makeSnapshot = (todo = true, rev = "rev-1") => ({
+    ok: true,
+    instanceId: "codex:local",
+    backend: "codex",
+    settingsEpoch: "ep-1",
+    instanceRevision: 1,
+    path: "/home/codex/config.toml",
+    revision: rev,
+    preferenceRevision: "pref-1",
+    readOnly: false,
+    readOnlyReason: "",
+    updated: false,
+    capabilities: {},
+    capabilityError: "",
+    extraSettings: [],
+    models: [{ model: "m1", displayName: "Model One", supportedReasoningEfforts: [{ reasoningEffort: "high" }], hiddenByInstance: false }],
+    settings: {
+      todo, memories: false, memoriesAllowTools: true, multiAgent: true, goals: false,
+      persistentSideThreads: false, ultraReasoningEnabled: false, hiddenModelIds: [],
+    },
+    connection: { mode: "account", email: "alice@example.com", plan: "Pro", apiName: "", apiUrl: "", canConfigureApi: false },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "官方 WebSocket" },
+  });
+
+  function createSessionVm(apiHandler) {
+    let document;
+    class FakeNode {
+      constructor(tag, className = "", text = "") {
+        this.tag = tag; this.className = className; this.textContent = String(text);
+        this.children = []; this.attributes = new Map(); this.dataset = {};
+        this.style = { setProperty() {} }; this.parentElement = null;
+        this.isConnected = tag === "body"; this.disabled = false; this.hidden = false;
+        this.value = ""; this.checked = false; this.indeterminate = false; this.scrollTop = 0;
+        this.classList = {
+          add: (...names) => {
+            const set = new Set(this.className.split(" ").filter(Boolean));
+            for (const n of names) set.add(n);
+            this.className = [...set].join(" ");
+          },
+          remove: (...names) => {
+            const set = new Set(this.className.split(" ").filter(Boolean));
+            for (const n of names) set.delete(n);
+            this.className = [...set].join(" ");
+          },
+          contains: n => this.className.split(" ").filter(Boolean).includes(n),
+          toggle: (n, force) => {
+            const set = new Set(this.className.split(" ").filter(Boolean));
+            if (force ?? !set.has(n)) set.add(n); else set.delete(n);
+            this.className = [...set].join(" ");
+            return set.has(n);
+          },
+        };
+      }
+      setConnected(state) {
+        this.isConnected = state;
+        for (const child of this.children) child.setConnected?.(state);
+      }
+      append(...children) {
+        for (const child of children) {
+          if (!child) continue;
+          if (child.parentElement) child.parentElement.children = child.parentElement.children.filter(c => c !== child);
+          child.parentElement = this;
+          this.children.push(child);
+          child.setConnected?.(this.isConnected);
+        }
+      }
+      replaceChildren(...children) {
+        for (const child of this.children) { child.parentElement = null; child.setConnected?.(false); }
+        this.children = [];
+        this.append(...children);
+      }
+      contains(node) { return this === node || this.children.some(child => child.contains?.(node)); }
+      setAttribute(k, v) { this.attributes.set(k, String(v)); }
+      getAttribute(k) { return this.attributes.get(k) ?? null; }
+      removeAttribute(k) { this.attributes.delete(k); }
+      hasAttribute(k) { return this.attributes.has(k); }
+      closest() { return null; }
+      focus() { document.activeElement = this; }
+      click() { if (!this.disabled) this.onclick?.(); }
+      remove() {
+        if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+        this.parentElement = null;
+        this.setConnected(false);
+      }
+      querySelectorAll(selector) {
+        const descendants = [];
+        const visit = node => { for (const child of node.children || []) { descendants.push(child); visit(child); } };
+        visit(this);
+        return descendants.filter(node => selector.split(",").some(part => {
+          const trimmed = part.trim();
+          if (trimmed.startsWith(".")) return node.classList?.contains(trimmed.slice(1));
+          return node.tag === trimmed;
+        }));
+      }
+      querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    }
+    const element = (tag, className = "", text = "") => new FakeNode(tag, className, text);
+    const button = (text, label, action, className = "") => {
+      const node = element("button", className, text);
+      node.setAttribute("aria-label", label);
+      node.title = label;
+      node.onclick = action;
+      return node;
+    };
+    document = {
+      activeElement: null,
+      body: element("body"),
+      createElement: tag => element(tag),
+      createTextNode: text => ({ textContent: String(text), setConnected() {}, contains: () => false }),
+    };
+    const instances = [{
+      id: "codex:local", backend: "codex", label: "Codex", ready: true,
+      environmentId: "local", distribution: "", user: "", home: "/home/codex", executable: "codex.exe",
+    }];
+    const context = rawVm.createContext({
+      AbortController, DOMException, Event, Set, Map, JSON, Date, Object, Array, Number, String, Boolean, Math, Error, Promise,
+      setTimeout, clearTimeout,
+      window: { innerWidth: 1200, innerHeight: 800, visualViewport: null },
+      navigator: { platform: "Win32", userAgent: "" },
+      document, element, button,
+      icon: name => element("span", "ui-icon", name),
+      confirmAction: async () => true,
+      openSettingsPrompt: () => null,
+      mountInstanceApiSettings: () => ({ dispose() {} }),
+      connected: true, nativeConnectionVersion: 1,
+      session: { scope: "local", readOnly: false },
+      readCache: makePersistedReadCache(),
+      loadModels: async () => [],
+      refreshSkillCatalog: async () => {},
+      updateComposer: () => {},
+      privateInputScope: s => s?.scope || "",
+      activeInstanceId: () => "codex:local",
+      availableSessionInstances: () => instances,
+      sessionInstances: instances,
+      sessionInstanceEnabled: () => true,
+      loadSessionInstances: async () => instances,
+      setInstanceDisplay: async () => {},
+      invalidateModelSettings: () => {},
+      selectedEffort: "", setSelectedEffort: () => {},
+      effortLabels: { low: "低", medium: "中", high: "高", xhigh: "极高", ultra: "Ultra" },
+      sharedSettingsWritable: s => !!s && !s.readOnly,
+      sharedSettingsState: { epoch: "ep-1", instanceRevision: 1 },
+      subscribeSharedSettings: () => () => {},
+      notice: () => {},
+      api: apiHandler,
+    });
+    rawVm.runInContext(
+      [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+      context,
+    );
+    const page = element("div", "appearance-settings-page");
+    document.body.append(page);
+    const mounted = context.mountInstanceSettingsPage({ page, section: "general" });
+    return { context, page, mounted };
+  }
+
+  // 1) 冷启动无缓存：接入方式整行纯骨架（无实字“接入方式”混搭）、正文纯骨架、底栏不重复显示“正在读取实例设置…”
+  let resolveCold;
+  const vm1 = createSessionVm(() => new Promise(resolve => { resolveCold = resolve; }));
+  const coldShow = vm1.mounted.show();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const identityRow1 = vm1.page.querySelector(".instance-identity-row");
+  const identityLabel1 = vm1.page.querySelector(".instance-identity-label");
+  const status1 = vm1.page.querySelector(".instance-settings-status");
+  assert.equal(identityRow1.hidden, false, "冷启动首读时接入方式行应保留占位高度");
+  assert.ok(identityLabel1.querySelector(".ui-skel-line"), "接入方式行左侧在骨架态必须为骨架条而非实字“接入方式”");
+  assert.ok(vm1.page.querySelector(".instance-settings-content").querySelectorAll(".ui-skel").length >= 4, "正文应渲染纯骨架");
+  assert.equal(status1.textContent, "", "已有骨架屏时底栏不得重复显示“正在读取实例设置…”");
+
+  resolveCold(makeSnapshot(true, "rev-1"));
+  await coldShow;
+  assert.equal(identityLabel1.textContent, "接入方式");
+  assert.equal(persistedStore.size, 1, "真实配置核对确认后应写入 instance-settings 持久缓存");
+  vm1.mounted.dispose();
+
+  const findById = (root, id) => {
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node.id === id) return node;
+      for (const c of node.children || []) stack.push(c);
+    }
+    return null;
+  };
+
+  // 2) 重开/刷新命中持久化快照：后端未返回前立即渲染真实控件并锁定只读、不显示骨架、不显示重复“正在读取…”，
+  //    后台静默核对结果一致时零重建直接解锁同一控件节点；手动“重新读取”保留既有内容并点亮锁宽 Loading + 顶边扫描线。
+  let resolveRevalidate, resolveManual;
+  let calls = 0;
+  const vm2 = createSessionVm(() => {
+    calls += 1;
+    if (calls === 1) return new Promise(resolve => { resolveRevalidate = resolve; });
+    return new Promise(resolve => { resolveManual = resolve; });
+  });
+  const warmShow = vm2.mounted.show();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  const todoSwitchBefore = findById(vm2.page, "settings-general-todo");
+  assert.ok(todoSwitchBefore, "命中持久化快照应立即渲染真实控件而不退回骨架屏");
+  assert.equal(todoSwitchBefore.disabled, true, "后台静默核对完成前持久快照必须保持只读锁写");
+  assert.equal(vm2.page.querySelector(".instance-settings-status").textContent, "", "静默核对期底栏不重复显示“正在读取实例设置…”");
+  assert.equal(vm2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"), false, "静默核对不置灰正文");
+
+  resolveRevalidate(makeSnapshot(true, "rev-1"));
+  await warmShow;
+  const todoSwitchAfter = findById(vm2.page, "settings-general-todo");
+  assert.strictEqual(todoSwitchAfter, todoSwitchBefore, "静默核对内容无变化时应复用原控件节点不重建 DOM");
+  assert.equal(todoSwitchAfter.disabled, false, "核对确认后应立即解锁写入");
+
+  // 手动“重新读取”：保留当前内容，按钮锁宽 Loading + 顶部 2px 扫描线
+  const reloadBtn = vm2.page.querySelector(".instance-settings-actions").querySelector("button");
+  reloadBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(vm2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"), true, "手动重读时保留旧内容并展示重检态");
+  assert.equal(reloadBtn.getAttribute("aria-busy"), "true", "手动重读按钮应进入锁宽 Loading");
+  assert.strictEqual(findById(vm2.page, "settings-general-todo"), todoSwitchAfter, "手动重读不得清空既有设置卡片");
+  resolveManual(makeSnapshot(true, "rev-1"));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(vm2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"), false);
+  assert.equal(reloadBtn.getAttribute("aria-busy"), "false");
+  vm2.mounted.dispose();
+
+  // 3) 持久化读取慢于实时接口时，迟到持久快照绝不覆盖更新的实时配置
+  getDelayMs = 30;
+  const vm3 = createSessionVm(async () => makeSnapshot(false, "rev-2"));
+  await vm3.mounted.show();
+  await new Promise(resolve => setTimeout(resolve, 45));
+  const todoSwitch3 = findById(vm3.page, "settings-general-todo");
+  assert.equal(todoSwitch3.checked, false, "实时接口先返回时迟到旧持久快照绝不能倒退覆盖");
+  assert.equal(todoSwitch3.disabled, false);
+  vm3.mounted.dispose();
+});
+
+
+test("权限页、定时任务、文件/变更、指令、远程会话与提示词优化弹窗加载防挤压与纯骨架契约", async () => {
+  // 1) 权限页运行时：冷启动纯骨架且底栏不重复显示“正在读取实例权限…”；保存期按钮保持“保存”宽度 + aria-busy
+  let resolveRead, resolveSave;
+  const h = permissionSettingsHarness((path, body) => {
+    if (body?.operation === "save") return new Promise(resolve => { resolveSave = resolve; });
+    return new Promise(resolve => { resolveRead = resolve; });
+  });
+  const showPromise = h.settings.show();
+  const findAll = (root, pred) => {
+    const out = [];
+    const visit = n => { if (!n) return; if (pred(n)) out.push(n); for (const c of n.children || []) visit(c); };
+    visit(root);
+    return out;
+  };
+  assert.ok(findAll(h.page, n => (n.className || "").includes("ui-skel")).length >= 4, "权限页首读应渲染纯骨架行");
+  assert.equal(h.status().textContent, "", "权限页已有骨架时底栏不重复显示“正在读取实例权限…”");
+  resolveRead(permissionRecord("codex:local", { approvalPolicy: "on-request", sandboxMode: "workspace-write" }));
+  await showPromise;
+
+  h.edit("approvalPolicy", "never");
+  const saveBtn = h.save();
+  const savePromise = saveBtn.onclick();
+  assert.equal(saveBtn.textContent, "保存", "权限页保存按钮在加载期应保持原宽度文案“保存”而非改为“正在保存…”");
+  assert.equal(saveBtn.getAttribute("aria-busy"), "true");
+  assert.equal(saveBtn.disabled, true);
+  resolveSave(permissionRecord("codex:local", { approvalPolicy: "never", sandboxMode: "workspace-write" }, "r2"));
+  await savePromise;
+  assert.equal(saveBtn.getAttribute("aria-busy"), "false");
+
+  // 2) 全站加载防挤压源码与样式契约核对
+  const [
+    recoverySrc, styleCss, apiSettingsSrc, scheduledSrc, dialogSrc, remoteSettingsSrc,
+    namingSrc, sessionFilesSrc, sessionToolsSrc, remoteAccessSrc, promptOptSrc,
+  ] = await Promise.all([
+    readFile(new URL("../../assets/harness/recovery-store.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/settings/remote-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/composer/prompt-optimization.js", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(recoverySrc, /"instance-settings"/, "readCacheKinds 须登记 instance-settings 持久缓存类型");
+  assert.match(styleCss, /@keyframes ui-shimmer\{/);
+  assert.match(styleCss, /@keyframes ui-scanbar\{/);
+  assert.match(styleCss, /\.ui-revalidating-host\.is-revalidating>\.ui-revalidating-bar\{opacity:1\}/);
+  assert.match(styleCss, /\.session-files-meta-bar\{display:flex;align-items:center;/);
+  assert.match(styleCss, /\.instruction-skeleton-overlay\{position:absolute;/);
+  assert.match(apiSettingsSrc, /instance-api-skeleton-form/);
+  assert.doesNotMatch(apiSettingsSrc, /status\.textContent\s*=\s*"正在读取当前实例 API 设置…"/);
+  assert.match(scheduledSrc, /scheduled-row-skeleton/);
+  assert.match(scheduledSrc, /ui-icon-spinning/);
+  assert.match(scheduledSrc, /scheduled-editor-footer/);
+  assert.match(dialogSrc, /class="instruction-editor-wrap"[\s\S]*id="instruction-skeleton"[\s\S]*id="instruction-content"/);
+  assert.match(remoteSettingsSrc, /setButtonLoading\(save,\s*saving/);
+  assert.match(namingSrc, /setButtonLoading\(save,\s*saving/);
+  assert.match(sessionFilesSrc, /session-files-meta-bar/);
+  assert.match(sessionFilesSrc, /session-files-search-spinner/);
+  assert.doesNotMatch(sessionFilesSrc, /message\(listStatus,\s*"正在搜索项目文件…"\)/);
+  assert.match(sessionToolsSrc, /function showDetailSkeleton\(\)/);
+  assert.match(sessionToolsSrc, /wrapButtonSkel\.hidden\s*=\s*false/);
+  assert.doesNotMatch(sessionToolsSrc, /setDetailNotice\(project \? "正在读取文件差异…"/);
+  assert.match(remoteAccessSrc, /setButtonLoading\(primaryApplyButton/);
+  assert.match(promptOptSrc, /prompt-optimization-settings-skeleton/);
+  assert.match(promptOptSrc, /setButtonLoading\(save,\s*true/);
+});
+
+
+test("参考 Codex App：编辑排队消息 A 期间其余排队项编辑按钮保持可用，栈内已取回项从队列隐藏", () => {
+  const msgA = { id: "q-a", text: "消息 A", clientUserMessageId: "c-a", createdAt: 100 };
+  const msgB = { id: "q-b", text: "消息 B", clientUserMessageId: "c-b", createdAt: 200 };
+  const msgC = { id: "q-c", text: "消息 C", clientUserMessageId: "c-c", createdAt: 300 };
+  const editA = { threadId: "t1", editId: "edit-a", deviceId: "dev", state: "editing",
+    message: { id: "q-a", clientUserMessageId: "c-a", createdAt: 100 }, originalText: "消息 A", text: "消息 A-改",
+    backup: { text: "", skills: [], attachments: [], goalMode: null }, attachments: [], previousEdit: null };
+  const editB = { threadId: "t1", editId: "edit-b", deviceId: "dev", state: "editing",
+    message: { id: "q-b", clientUserMessageId: "c-b", createdAt: 200 }, originalText: "消息 B", text: "消息 B",
+    backup: { text: "消息 A-改", skills: [], attachments: [], goalMode: null }, attachments: [], previousEdit: editA };
+  const element = (tag, className = "", text = "") => ({
+    tag, className, textContent: text, dataset: {}, attributes: {}, children: [], disabled: false, hidden: false,
+    setAttribute(k, v) { this.attributes[k] = v; },
+    append(...kids) { this.children.push(...kids); },
+    querySelectorAll(sel) {
+      const out = [];
+      const visit = n => {
+        if (!n) return;
+        if (sel === ".queued-message" && n.className === "queued-message") out.push(n);
+        for (const c of n.children || []) visit(c);
+      };
+      visit(this);
+      return out;
+    },
+    querySelector(sel) {
+      for (const c of this.children || []) {
+        if (sel.startsWith(".") && c.className?.split(" ").includes(sel.slice(1))) return c;
+        const found = c.querySelector?.(sel);
+        if (found) return found;
+      }
+      return null;
+    }
+  });
+  const button = (label, aria, onclick, className = "") => {
+    const node = element("button", className, label);
+    node.setAttribute("aria-label", aria); node.onclick = onclick;
+    return node;
+  };
+  const began = [];
+  const context = nodeVm.createContext({
+    Set, Map, Array, Number, JSON,
+    element, button, icon: name => element("svg", name), $: (sel, root) => root?.querySelector(sel) || null,
+    selectedId: "t1", session: { device: { id: "dev" } },
+    thread: { id: "t1", backend: "codex", queuedMessages: [msgA, msgB, msgC], capabilities: {} },
+    editingQueuedMessage: editA, editingMessage: null, queueReorder: null, pending: null,
+    queuedActionBusy: new Set(), queueDrag: null, busy: false, stopping: false, connected: true,
+    isActiveThread: () => true, threadReadOnly: () => false, compactionLocked: () => false,
+    confirmedSendDisplayFor: () => false, sameQueueOrder: (a, b) => JSON.stringify(a) === JSON.stringify(b),
+    queueMessageText: msg => msg.text || "",
+    beginQueuedMessageEdit: (tid, msg) => began.push([tid, msg.id]),
+    removeQueuedMessage: () => {}, steerQueuedMessage: () => {}, togglePopup: () => {}, openPopup: () => {},
+  });
+  nodeVm.runInContext([
+    sourceSection("function queuedEditChain(", "function queuedEditById("),
+    sourceSection("function queuedEditContainsMessage(", "function sanitizeQueuedEdit("),
+    sourceSection("function queueReorderAvailable(", "function applyQueueReorderResult("),
+    sourceSection("function renderQueuedMessages(", "async function removeQueuedMessage("),
+  ].join("\n"), context);
+
+  // 编辑 A 时：A 隐藏，B 与 C 显示且「编辑消息」均可用
+  let rendered = context.renderQueuedMessages([msgA, msgB, msgC]);
+  let rows = rendered.querySelectorAll(".queued-message");
+  assert.deepEqual(rows.map(r => r.dataset.messageId), ["q-b", "q-c"]);
+  const editOptionB = rows[0].querySelector(".queued-menu-button").menuOptions[0];
+  assert.equal(editOptionB.label, "编辑消息");
+  assert.equal(editOptionB.disabled, false, "编辑 A 期间 B 的编辑消息按钮应保持可用");
+  editOptionB.action();
+  assert.deepEqual(began, [["t1", "q-b"]]);
+
+  // 连续切换编辑 B（栈中为 B -> A）：A 和 B 均隐藏，只显示 C 且 C 仍可编辑
+  context.editingQueuedMessage = editB;
+  rendered = context.renderQueuedMessages([msgA, msgB, msgC]);
+  rows = rendered.querySelectorAll(".queued-message");
+  assert.deepEqual(rows.map(r => r.dataset.messageId), ["q-c"]);
+  assert.equal(rows[0].querySelector(".queued-menu-button").menuOptions[0].disabled, false);
+
+  // starting / hydrating 期间应暂时禁用其他排队项编辑
+  editB.state = "starting";
+  rendered = context.renderQueuedMessages([msgA, msgB, msgC]);
+  const rowCStarting = rendered.querySelectorAll(".queued-message").find(r => r.dataset.messageId === "q-c");
+  assert.equal(rowCStarting.querySelector(".queued-menu-button").menuOptions[0].disabled, true);
+  editB.state = "editing"; editB.hydrating = true;
+  rendered = context.renderQueuedMessages([msgA, msgB, msgC]);
+  assert.equal(rendered.querySelectorAll(".queued-message")[0].querySelector(".queued-menu-button").menuOptions[0].disabled, true);
+});
+
+
+test("参考 Codex App：连续编辑队列 A→B 压栈保留 A 草稿，B 提交/撤销弹回 A，B 取回失败回滚至 A", async () => {
+  let seq = 0;
+  const prompt = { value: "原普通草稿", focus() {} };
+  const calls = [], notices = [], restoredDrafts = [];
+  const disk = storage(); disk.removeItem = k => disk.records.delete(k);
+  const msgA = { id: "q-a", text: "第一条原文", clientUserMessageId: "c-a", createdAt: 100 };
+  const msgB = { id: "q-b", text: "第二条原文", clientUserMessageId: "c-b", createdAt: 200 };
+  let failBeginB = false;
+  const context = nodeVm.createContext({
+    Set, Map, WeakSet, Array, Number, JSON, Promise, Object, Error,
+    $: () => prompt, sessionStorage: disk,
+    selectedId: "t1", selectionVersion: 1, creating: false, connected: true, busy: false, stopping: false,
+    pending: null, editingMessage: null, editingQueuedMessage: null, notifiedQueueEdits: [],
+    queuedEdits: new Map(), queuedActionBusy: new Set(), queueVersion: 1,
+    session: { device: { id: "dev-1" }, capabilities: { queuedDraftEditing: true, queuedImageEditing: true, queuedImageRemoval: true } },
+    thread: { id: "t1", backend: "codex", queuedMessages: [msgA, msgB], queuedEdits: [] },
+    selectedSkills: [], selectedGoal: null, selectedScheduledAt: null, currentAttachments: [],
+    selectedModel: "gpt-orig", selectedEffort: "high", modelChoiceVersion: 1,
+    randomId: () => `edit-${++seq}`,
+    threadReadOnly: () => false, queueCapability: () => true,
+    validSkillSelection: Array.isArray, validQueuedImageSources: () => true, confirmedSendDisplayFor: () => false,
+    attachmentsFromQueuedMessage: async msg => msg.id === "q-a"
+      ? [{ kind: "remote", source: "img-a", name: "a.png" }] : [],
+    queuedMessageInputDraft: msg => ({ text: msg.text, skills: [] }),
+    queueMessageText: msg => msg.text,
+    snapshotDraft: () => ({
+      text: prompt.value, skills: context.selectedSkills.map(s => ({ ...s })),
+      attachments: context.currentAttachments.map(a => ({ ...a })), goalMode: context.selectedGoal
+    }),
+    composerAttachmentSnapshot: () => context.currentAttachments.map(a => ({ ...a })),
+    setComposerAttachments: value => { context.currentAttachments = value.map(a => ({ ...a })); },
+    setSelectedSkills: value => { context.selectedSkills = value; },
+    setSelectedGoal: value => { context.selectedGoal = value; },
+    setSelectedScheduledAt: value => { context.selectedScheduledAt = value; },
+    setSelectedModel: value => { context.selectedModel = value; return value; },
+    setSelectedEffort: value => { context.selectedEffort = value; return value; },
+    setEditingQueuedMessage: value => { context.editingQueuedMessage = value; },
+    setNotifiedQueueEdits: value => { context.notifiedQueueEdits = value; },
+    setPromptSelection() {}, renderSelectedSkills() {}, closePopup() {}, closeComposerMenus() {},
+    updateComposer() {}, rememberDraft() {},
+    restoreDraft: tid => { restoredDrafts.push(tid); prompt.value = "原普通草稿"; context.currentAttachments = []; context.selectedSkills = []; },
+    captureReceiptOwner: payload => ({ payload }),
+    beginReceiptActivity: () => () => {},
+    receiptForPayload: () => null,
+    receiptNotice: (_owner, text, error) => notices.push({ text, error: !!error }),
+    reportMutationError: error => notices.push({ text: error.message, error: true }),
+    notice: (text, error) => notices.push({ text, error: !!error }),
+    applyQueuedSendResult() {},
+    persistQueuedEditDraft: async () => {},
+    mutate: async (action, payload) => {
+      calls.push({ action, payload });
+      if (action === "beginQueuedEdit" && payload.messageId === "q-b" && failBeginB)
+        throw new Error("取回 B 失败");
+      return { ok: true, editState: action === "beginQueuedEdit" ? "editing" : action === "cancelQueuedEdit" ? "canceled" : "committed" };
+    },
+  });
+  nodeVm.runInContext([
+    sourceSection("function validQueuedMessageEdit(", "function restoreQueuedEdits("),
+    sourceSection("function queuedEditChain("),
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("function persistQueuedEdits(", "function matchingDraft("),
+    sourceSection("function restoreQueuedMessageEdit(", "function clearSubmittedDraft("),
+    sourceSection("async function beginQueuedMessageEdit(", "async function submitQueuedMessageEdit("),
+    sourceSection("function sameQueuedSkills(", "function maybeEditLastQueuedMessageFromKeydown("),
+  ].join("\n"), context);
+
+  // 1) 取回 A 并修改 A 的文字
+  await context.beginQueuedMessageEdit("t1", msgA);
+  const editA = context.editingQueuedMessage;
+  assert.equal(editA.editId, "edit-1");
+  assert.equal(editA.state, "editing");
+  assert.equal(prompt.value, "第一条原文");
+  assert.equal(context.currentAttachments[0].source, "img-a");
+  prompt.value = "第一条已编辑未提交";
+
+  // 2) 取回 B 失败时安全回滚至 A，且保留 A 的编辑内容
+  failBeginB = true;
+  await context.beginQueuedMessageEdit("t1", msgB);
+  assert.equal(context.editingQueuedMessage, editA, "B 取回失败后应自动回滚到 A");
+  assert.equal(prompt.value, "第一条已编辑未提交");
+  assert.equal(context.currentAttachments[0].source, "img-a");
+
+  // 3) 再次取回 B 成功：A 压入 previousEdit，输入框切到 B
+  failBeginB = false;
+  await context.beginQueuedMessageEdit("t1", msgB);
+  const editB = context.editingQueuedMessage;
+  assert.equal(editB.editId, "edit-3");
+  assert.equal(editB.previousEdit, editA);
+  assert.equal(editA.text, "第一条已编辑未提交");
+  assert.equal(prompt.value, "第二条原文");
+  assert.equal(context.currentAttachments.length, 0);
+
+  // 4) B 未修改时按 Ctrl+Z（undoQueuedMessageEdit）放回队列并自动弹回 A
+  const undoneB = await context.undoQueuedMessageEdit();
+  assert.equal(undoneB, true);
+  assert.equal(calls.at(-1).action, "cancelQueuedEdit");
+  assert.equal(calls.at(-1).payload.editId, editB.editId);
+  assert.equal(notices.at(-1).text, "排队消息已放回队列");
+  assert.equal(context.editingQueuedMessage, editA, "撤销 B 后应自动弹出 A 继续编辑");
+  assert.equal(prompt.value, "第一条已编辑未提交");
+  assert.equal(context.currentAttachments[0].source, "img-a");
+
+  // 5) A 相对初始基线已修改：此时按 Ctrl+Z 不得误放回队列
+  const undoneModifiedA = await context.undoQueuedMessageEdit();
+  assert.equal(undoneModifiedA, false, "已改动的编辑不能被 Ctrl+Z 误放回丢字");
+  assert.equal(context.editingQueuedMessage, editA);
+
+  // 6) A 完成后弹出至普通草稿并恢复原模型/深度
+  context.completeQueuedEditAction("editQueued", { threadId: "t1", editId: editA.editId }, { ok: true, editState: "committed" }, 1);
+  assert.equal(context.editingQueuedMessage, null);
+  assert.deepEqual(restoredDrafts, ["t1"]);
+  assert.equal(prompt.value, "原普通草稿");
+  assert.equal(context.selectedModel, "gpt-orig");
+  assert.equal(context.selectedEffort, "high");
+});
+
+
+test("参考 Codex App：空输入按上键取回最后一条可编辑排队消息，跳过压缩项和已接收项，并校验 shell.js 快捷键接线", async () => {
+  const began = [];
+  const msgNormal1 = { id: "q-1", text: "第一条", clientUserMessageId: "c-1", createdAt: 100 };
+  const msgNormal2 = { id: "q-2", text: "第二条", clientUserMessageId: "c-2", createdAt: 200 };
+  const msgCompact = { id: "q-3", action: "compact", clientUserMessageId: "c-3", createdAt: 300 };
+  const msgAccepted = { id: "q-4", text: "已发送", remoteDeliveryState: "accepted", clientUserMessageId: "c-4", createdAt: 400 };
+  const draft = { text: "", skills: [], attachments: [], goalMode: null, scheduledAtMs: null };
+  const prompt = { disabled: false };
+  const context = nodeVm.createContext({
+    Set, Array, Number, $: () => prompt,
+    creating: false, selectedId: "t1", connected: true, busy: false, stopping: false,
+    pending: null, editingMessage: null, editingQueuedMessage: null, queuedActionBusy: new Set(),
+    thread: { id: "t1", backend: "codex", queuedMessages: [msgNormal1, msgNormal2, msgCompact, msgAccepted], capabilities: {} },
+    threadReadOnly: () => false,
+    confirmedSendDisplayFor: () => false,
+    snapshotDraft: () => draft,
+    beginQueuedMessageEdit: (tid, msg) => began.push([tid, msg.id]),
+  });
+  nodeVm.runInContext([
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("function maybeEditLastQueuedMessageFromKeydown("),
+  ].join("\n"), context);
+
+  // 空输入跳过末尾的 accepted 与 compact，取回 q-2
+  assert.equal(context.maybeEditLastQueuedMessageFromKeydown(), true);
+  assert.deepEqual(began, [["t1", "q-2"]]);
+
+  // 非空输入不触发
+  draft.text = "已有内容";
+  assert.equal(context.maybeEditLastQueuedMessageFromKeydown(), false);
+  draft.text = "";
+
+  // 已在编辑排队消息时不触发
+  context.editingQueuedMessage = { editId: "e-1", state: "editing" };
+  assert.equal(context.maybeEditLastQueuedMessageFromKeydown(), false);
+  context.editingQueuedMessage = null;
+
+  // Claude 无 remoteQueue 能力时不触发
+  context.thread.backend = "claude";
+  context.thread.capabilities = { remoteQueue: false };
+  assert.equal(context.maybeEditLastQueuedMessageFromKeydown(), false);
+
+  // 校验 session-composer.js 与 prosemirror-prompt.js 快捷键接线（由 shell.js 挂载）：Ctrl+Z / historyUndo 回落到 undoQueuedMessageEdit，ArrowUp 调用 maybeEditLastQueuedMessageFromKeydown
+  const [shellSrc, sessionComposerSrc, prosemirrorPromptSrc] = await Promise.all([
+    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/composer/prosemirror-prompt.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(shellSrc, /mountComposer:\s*createSessionComposer/);
+  assert.match(prosemirrorPromptSrc, /if\s*\(!isRedo\s*&&\s*!handled\s*&&\s*!event\.repeat\)\s*resolvedHooks\.onUndoAtEmptyHistory\(\)/);
+  assert.match(prosemirrorPromptSrc, /if\s*\(isUndo\s*&&\s*!handled\)\s*resolvedHooks\.onUndoAtEmptyHistory\(\)/);
+  assert.match(sessionComposerSrc, /onUndoAtEmptyHistory:\s*\(\)\s*=>\s*\{[\s\S]*?if\s*\(capabilities\?\.queuedEdit === true\)\s*void undoQueuedMessageEdit\(pane?\);/);
+  assert.match(sessionComposerSrc, /event\.key === "ArrowUp"[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(pane?\)/);
+});
+
+
+test("参考 Codex App：跨窗口结束底层排队编辑时直接剥离不打断栈顶，持久恢复优先选栈顶", async () => {
+  const editA = { threadId: "t1", editId: "edit-a", deviceId: "dev", state: "editing", recoveryScope: "scope-1",
+    message: { id: "q-a" }, originalText: "A 原文", text: "A 冲突稿", skills: [], attachments: [],
+    backup: { text: "", skills: [], attachments: [], goalMode: null }, previousEdit: null };
+  const editB = { threadId: "t1", editId: "edit-b", deviceId: "dev", state: "editing", recoveryScope: "scope-1",
+    message: { id: "q-b" }, originalText: "B 原文", text: "B 正在写", skills: [], attachments: [],
+    backup: { text: "A 冲突稿", skills: [], attachments: [], goalMode: null }, previousEdit: editA };
+
+  // 1) reconcileQueuedEditRecovery：服务端仅剩 edit-b，底层 edit-a 已被另一端结束 -> 直接剥离 edit-a 且不生成冲突恢复，edit-b 不受影响
+  const removed = [];
+  const reconcileCtx = nodeVm.createContext({
+    Set, Map, Array, Promise,
+    selectedId: "t1", session: { device: { id: "dev" } },
+    thread: { id: "t1", queuedEdits: [{ editId: "edit-b", state: "editing" }] },
+    queuedEdits: new Map([["t1", editB]]), editingQueuedMessage: editB, notifiedQueueEdits: [],
+    queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]),
+    receiptForPayload: () => null, modelChoiceVersion: 1,
+    $: () => ({ value: "B 正在写" }),
+    persistQueuedEdits() {},
+    persistQueuedEditDraft: async (e, rm) => { if (rm) removed.push(e.editId); },
+    notice: msg => assert.fail(msg),
+  });
+  nodeVm.runInContext([
+    sourceSection("function validQueuedMessageEdit(", "function restoreQueuedEdits("),
+    sourceSection("function queuedEditChain(", "function queuedEditById("),
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("function finishQueuedMessageEdit(", "function completeQueuedEditAction("),
+    sourceSection("function reconcileQueuedEditRecovery(", "function applyQueueSnapshot("),
+  ].join("\n"), reconcileCtx);
+
+  reconcileCtx.reconcileQueuedEditRecovery("t1", [{ editId: "edit-b", state: "editing" }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reconcileCtx.editingQueuedMessage, editB, "剥离底层已结束编辑不得打断当前正在编辑的栈顶 B");
+  assert.equal(editB.previousEdit, null, "已结束的底层 A 应从 B.previousEdit 链中移除");
+  assert.deepEqual(removed, ["edit-a"]);
+
+  // 2) IndexedDB 持久化恢复：同时存在 edit-a（排在前面）与 edit-b（引用 edit-a），必须恢复栈顶 edit-b
+  const persistedA = { ...editA, previousEdit: null };
+  const persistedB = { ...editB, previousEdit: persistedA };
+  const restoredEdits = new Map();
+  const restoreCtx = nodeVm.createContext({
+    Set, Map, WeakMap, Array, Promise, Object,
+    session: { device: { id: "dev", createdAtMs: 1 } },
+    privateInputScope: () => "scope-1",
+    recoveryGeneration: 1, recoveryScope: "scope-1",
+    setRecoveryScope() {},
+    recoveryStore: {
+      activate: async () => {},
+      list: async (_scope, kind) => kind === "queue-edit"
+        ? [{ id: "edit-a", value: structuredClone(persistedA) }, { id: "edit-b", value: structuredClone(persistedB) }] : []
+    },
+    allReceipts: () => [], receiptBelongsHere: () => false, receiptById: () => null, installReceipt() {},
+    goalComposerRecoveries: new Map(), submittedDrafts: new WeakMap(), failedInputRecoveries: new Map(),
+    queuedEdits: restoredEdits, drafts: new Map(), skillDrafts: new Map(), attachmentDrafts: new Map(),
+    goalDrafts: new Map(), scheduledAtDrafts: new Map(), scheduledMessageDrafts: new Map(), draftPermissionChoices: new Map(),
+    validSkillSelection: Array.isArray, validQueuedImageSources: Array.isArray,
+    draftKeyBackend: () => "", permissionModeKnown: () => false, newDraftKey: id => id,
+  });
+  nodeVm.runInContext([
+    sourceSection("function validQueuedMessageEdit(", "function restoreQueuedEdits("),
+    sourceSection("function queuedEditChain(", "function queuedEditById("),
+    sourceSection("async function restorePrivateInputs(", "async function recoverFailedInput("),
+  ].join("\n"), restoreCtx);
+
+  await restoreCtx.restorePrivateInputs(restoreCtx.session);
+  assert.equal(restoredEdits.get("t1")?.editId, "edit-b", "持久化恢复必须优先选栈顶 edit-b 而非被其引用的 edit-a");
+  assert.equal(restoredEdits.get("t1")?.previousEdit?.editId, "edit-a");
+});
+
+
+test("审查回归（运行时）：ui/button 静态图文防丢字、权限 aria-label、指令早退清 reading 与提示词优化弹窗完整生命周期", async () => {
+  const stripModule = code => code
+    .replace(/^\s*import\s[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
+
+  class TestDomNode {
+    constructor(tag, className = "", text = "") {
+      this.tagName = String(tag || "div").toUpperCase();
+      this.tag = String(tag || "div").toLowerCase();
+      this.nodeType = 1;
+      this.className = className;
+      this.children = [];
+      this.childNodes = [];
+      this.attributes = new Map();
+      this.dataset = {};
+      this.style = { setProperty() {}, removeProperty() {} };
+      this.listeners = new Map();
+      this.parentElement = null;
+      this.isConnected = this.tag === "body";
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.value = "";
+      this.checked = false;
+      this.indeterminate = false;
+      this.scrollTop = 0;
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) if (n) set.add(n);
+          this.className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          this.className = [...set].join(" ");
+        },
+        contains: n => this.className.split(/\s+/).filter(Boolean).includes(n),
+        toggle: (n, force) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          if (force ?? !set.has(n)) set.add(n); else set.delete(n);
+          this.className = [...set].join(" ");
+          return set.has(n);
+        },
+      };
+      this._text = String(text ?? "");
+      if (this._text) this.childNodes.push({ nodeType: 3, textContent: this._text, parentElement: this });
+    }
+    get textContent() {
+      if (this.childNodes.length) return this.childNodes.map(c => c.textContent ?? "").join("");
+      return this._text;
+    }
+    set textContent(v) {
+      this._text = String(v ?? "");
+      this.children = [];
+      this.childNodes = this._text ? [{ nodeType: 3, textContent: this._text, parentElement: this }] : [];
+    }
+    setConnected(state) {
+      this.isConnected = state;
+      for (const c of this.children) c.setConnected?.(state);
+    }
+    append(...items) {
+      for (const item of items) {
+        if (item == null) continue;
+        const node = typeof item === "string" ? { nodeType: 3, textContent: item, parentElement: this } : item;
+        if (node.parentElement) {
+          node.parentElement.children = node.parentElement.children.filter(c => c !== node);
+          node.parentElement.childNodes = node.parentElement.childNodes.filter(c => c !== node);
+        }
+        node.parentElement = this;
+        this.childNodes.push(node);
+        if (node.nodeType === 1) {
+          this.children.push(node);
+          node.setConnected?.(this.isConnected);
+        }
+      }
+    }
+    replaceChildren(...items) {
+      for (const c of this.children) { c.parentElement = null; c.setConnected?.(false); }
+      this.children = [];
+      this.childNodes = [];
+      this._text = "";
+      this.append(...items);
+    }
+    insertBefore(item, before) {
+      const idx = this.childNodes.indexOf(before);
+      if (idx < 0) { this.append(item); return item; }
+      if (item.parentElement) {
+        item.parentElement.children = item.parentElement.children.filter(c => c !== item);
+        item.parentElement.childNodes = item.parentElement.childNodes.filter(c => c !== item);
+      }
+      item.parentElement = this;
+      this.childNodes.splice(idx, 0, item);
+      if (item.nodeType === 1) {
+        this.children = this.childNodes.filter(c => c.nodeType === 1);
+        item.setConnected?.(this.isConnected);
+      }
+      return item;
+    }
+    before(item) { this.parentElement?.insertBefore(item, this); }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+        this.parentElement.childNodes = this.parentElement.childNodes.filter(c => c !== this);
+      }
+      this.parentElement = null;
+      this.setConnected(false);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    dispatchEvent(event) {
+      for (const fn of this.listeners.get(event.type) || []) fn(event);
+      if (event.type === "change") this.onchange?.(event);
+      if (event.type === "input") this.oninput?.(event);
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    hasAttribute(k) { return this.attributes.has(k); }
+    contains(target) { return this === target || this.children.some(c => c.contains?.(target)); }
+    closest() { return null; }
+    focus() {}
+    getBoundingClientRect() { return { left: 0, top: 0, width: 320, height: 600, right: 320, bottom: 600 }; }
+    replaceWith(node) { if (this.parentElement) { this.parentElement.insertBefore(node, this); this.remove(); } }
+    click() {
+      if (this.disabled) return;
+      this.onclick?.({ preventDefault() {} });
+      for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {} });
+    }
+    showModal() { this.open = true; }
+    close(returnValue = "") {
+      if (!this.open) return;
+      this.returnValue = returnValue;
+      this.open = false;
+      this.onclose?.();
+      for (const fn of this.listeners.get("close") || []) fn();
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const visit = n => { for (const c of n.children || []) { out.push(c); visit(c); } };
+      visit(this);
+      return out.filter(node => selector.split(",").some(part => {
+        const p = part.trim();
+        if (p.startsWith(".")) return node.classList.contains(p.slice(1));
+        if (p.startsWith("#")) return node.id === p.slice(1);
+        return node.tag === p;
+      }));
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+  const el = (tag, className = "", text = "") => new TestDomNode(tag, className, text);
+  const btn = (text, label, action, className = "") => {
+    const node = el("button", className, text);
+    node.setAttribute("aria-label", label);
+    node.title = label;
+    node.onclick = action;
+    return node;
+  };
+
+  // 1) ui/button.js：静态图文混排按钮进出 Loading 保留纯文本且不丢图标；setButtonLabel 保留 spinnerNode；常规同步不覆写 aria-label
+  const [buttonSrc, dialogSrc, switchSrc, inputSrc, stateBlockSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, promptOptSrc] = await Promise.all([
+    readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/input.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/composer/prompt-optimization.js", import.meta.url), "utf8"),
+  ]);
+  const btnDoc = { body: el("body"), createElement: tag => el(tag), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
+  const btnCtx = rawVm.createContext({
+    document: btnDoc, element: el, button: btn, icon: n => el("span", "ui-icon", n),
+    Map, WeakMap, Set, Array, Object, String, Boolean,
+  });
+  rawVm.runInContext(stripModule(buttonSrc), btnCtx);
+  const mixedBtn = el("button", "");
+  mixedBtn.append(el("svg", "ui-icon"), { nodeType: 3, textContent: "刷新列表" });
+  btnCtx.applyButton(mixedBtn, { variant: "secondary", createElement: el });
+  mixedBtn.setAttribute("aria-label", "刷新任务列表");
+  btnCtx.setButtonLoading(mixedBtn, false, { disabled: false });
+  assert.equal(mixedBtn.getAttribute("aria-label"), "刷新任务列表", "非 Loading 常规同步不得覆写后续设置的 aria-label");
+  btnCtx.setButtonLoading(mixedBtn, true, { busyLabel: "正在刷新" });
+  assert.equal(mixedBtn.getAttribute("aria-label"), "正在刷新");
+  assert.ok(mixedBtn.querySelector(".ui-button-content")?.querySelector("svg"), "包装后应保留原图标");
+  assert.equal(mixedBtn.querySelector(".ui-button-label")?.textContent, "刷新列表", "包装后应保留静态按钮纯文本不丢字");
+  assert.ok(mixedBtn.querySelector(".ui-button-spinner"));
+  btnCtx.setButtonLabel(mixedBtn, "重新刷新");
+  assert.ok(mixedBtn.querySelector(".ui-button-spinner"), "setButtonLabel 不得破坏已挂载的 spinnerNode");
+  assert.equal(mixedBtn.querySelector(".ui-button-label")?.textContent, "重新刷新");
+  btnCtx.setButtonLoading(mixedBtn, false);
+  assert.equal(mixedBtn.getAttribute("aria-label"), "刷新任务列表", "退出 Loading 后应恢复进入前快照的 aria-label");
+
+  // 2) permissions.js：aria-label="保存权限" 保持完整，无可用实例时禁用「重新读取」
+  const permH = permissionSettingsHarness(() => new Promise(() => {}));
+  assert.equal(permH.save().getAttribute("aria-label"), "保存权限", "权限页保存按钮挂载后必须保留 aria-label=保存权限");
+  permH.instances.length = 0;
+  await permH.settings.show();
+  const findInPerm = pred => {
+    const visit = n => pred(n) ? n : n.children?.map(visit).find(Boolean);
+    return visit(permH.page);
+  };
+  const permReload = findInPerm(n => n.textContent === "重新读取");
+  assert.equal(permReload.disabled, true, "无可用实例时权限页「重新读取」必须禁用");
+
+  // 3) remote-settings.js：读取冷实例 B 中途切回新鲜缓存实例 A 清空 reading 不死转圈；切至不可用实例 C 隐藏骨架
+  const pendingInstB = deferred();
+  const instCacheMap = new Map([
+    ["codex:local", { value: { content: "A指令\n", revision: "ra", exists: true, path: "/a/AGENTS.md" }, fresh: true, blocked: false }],
+  ]);
+  const instH = instructionSettingsHarness((path, body) => {
+    if (path.endsWith("environments")) return Promise.resolve({
+      environments: [
+        { id: "local", label: "本机" },
+        { id: "wsl:b", label: "WSL B", executables: { claude: "/bin/claude" } },
+        { id: "wsl:bad", label: "异常环境", error: "不可用" },
+      ],
+      instances: [
+        { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local" },
+        { id: "claude:wsl:b", backend: "claude", label: "Claude B", environmentId: "wsl:b" },
+        { id: "claude:wsl:bad", backend: "claude", label: "Claude Bad", environmentId: "wsl:bad" },
+      ],
+    });
+    if (body?.instanceId === "claude:wsl:b") return pendingInstB.promise;
+    return Promise.resolve({ content: "A指令\n", revision: "ra", exists: true, path: "/a/AGENTS.md" });
+  });
+  const instSelect = selectComponentHarness();
+  const instNodes = new Map();
+  for (const name of ["content", "status", "save", "reload", "path", "skeleton"])
+    instNodes.set("#instruction-" + name, instSelect.element(name === "skeleton" ? "div" : "input"));
+  instNodes.get("#instruction-status").textContent = "默认说明";
+  instNodes.set("#instruction-instance", instSelect.selectControl("instruction-instance", "会话实例", [], ""));
+  const instDialog = { isConnected: true, nodes: instNodes };
+  const instMounted = instH.context.mountRemoteSettings(instDialog, {
+    cache: {
+      identity: id => `id:${id}`,
+      draftIdentity: id => `draft:${id}`,
+      peek: id => instCacheMap.get(id) || null,
+      invalidate() {},
+      store() {},
+      read: id => id === "claude:wsl:b" ? pendingInstB.promise : Promise.resolve({ content: "A指令\n", revision: "ra", exists: true, path: "/a/AGENTS.md" }),
+    },
+  });
+  await instMounted.show("instructions");
+  assert.equal(instNodes.get("#instruction-skeleton").hidden, true, "命中新鲜缓存进入指令页后骨架应隐藏");
+  instSelect.commitSelectValue(instNodes.get("#instruction-instance"), "claude:wsl:b");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(instNodes.get("#instruction-skeleton").hidden, false, "切至冷实例 B 读取中应展示代码骨架");
+  // 读取 B 途中切回新鲜缓存实例 A：reading 必须被清空，重读按钮不得卡死 Loading
+  instSelect.commitSelectValue(instNodes.get("#instruction-instance"), "codex:local");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(instNodes.get("#instruction-reload").getAttribute("aria-busy"), "false", "切回新鲜缓存实例 A 时重读按钮不得卡死转圈");
+  assert.equal(instNodes.get("#instruction-reload").disabled, false);
+  assert.equal(instNodes.get("#instruction-skeleton").hidden, true);
+  // 再次进入 B 读取，中途切至不可用实例 C（模拟直接选中或环境失效后触发 onchange）：骨架必须立即隐藏而非永久遮挡
+  instSelect.commitSelectValue(instNodes.get("#instruction-instance"), "claude:wsl:b");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(instNodes.get("#instruction-skeleton").hidden, false);
+  instNodes.get("#instruction-instance").value = "claude:wsl:bad";
+  instNodes.get("#instruction-instance").onchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(instNodes.get("#instruction-skeleton").hidden, true, "切至不可用实例 C 时代码骨架覆层必须隐藏");
+  pendingInstB.resolve({ content: "B指令\n", revision: "rb", exists: true, path: "/b/CLAUDE.md" });
+  await new Promise(resolve => setImmediate(resolve));
+  instMounted.dispose();
+
+  // 4) prompt-optimization.js + ui/dialog.js 真实运行时：仅开放 Codex/Claude 实例、4 个 240px Select 骨架、实例联动模型、经 shared_settings 保存与未选模型自动弹窗
+  let optSettingsCall = 0;
+  let resolveOpt1, rejectOpt2;
+  const optModelCalls = [];
+  const optSharedSaves = [];
+  const optSharedListeners = new Set();
+  const optDefaultPrompts = { concise: "简洁模板", structured: "结构化模板", coding: "编程模板" };
+  const optSharedState = {
+    ready: true,
+    revision: 3,
+    epoch: "ep-opt-1",
+    error: "",
+    settings: {
+      promptOptimization: {
+        instanceId: "codex:local",
+        model: "",
+        reasoningEffort: "medium",
+        style: "concise",
+        includeRecentContext: false,
+        prompts: { ...optDefaultPrompts },
+      },
+    },
+  };
+  const optDoc = {
+    body: el("body"),
+    activeElement: null,
+    createElement: tag => el(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: String(t) }),
+    querySelectorAll: () => [],
+  };
+  const optPromptNode = { value: "帮我优化一下草稿", disabled: false, focus() {}, setSelectionRange() {} };
+  const optBtnNode = el("button", "prompt-optimize-button");
+  optBtnNode.dataset = {};
+  const optCtx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, JSON, Promise, Error, setTimeout, clearTimeout,
+    structuredClone,
+    document: optDoc,
+    window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+    matchMedia: () => ({ matches: false }),
+    element: el,
+    $: (selector, root = optDoc.body) => selector === "#prompt" ? optPromptNode : selector === "#prompt-optimize" ? optBtnNode : root?.querySelector?.(selector) ?? null,
+    button: btn,
+    icon: n => el("span", "ui-icon", n),
+    isAndroidContainer: () => false,
+    notice() {}, closeComposerMenus() {}, closeAppMenus() {}, updateComposer() {},
+    getAllRegisteredConversationPanes: () => [],
+    sharedSettingsState: optSharedState,
+    subscribeSharedSettings: fn => { optSharedListeners.add(fn); return () => optSharedListeners.delete(fn); },
+    refreshSharedSettings: async () => {},
+    saveSharedSettings: async (patch, options) => {
+      optSharedSaves.push({ patch, options });
+      const nextOpt = {
+        ...optSharedState.settings.promptOptimization,
+        ...(patch.promptOptimization || {}),
+        prompts: {
+          ...optSharedState.settings.promptOptimization.prompts,
+          ...(patch.promptOptimization?.prompts || {}),
+        },
+      };
+      optSharedState.settings.promptOptimization = nextOpt;
+      optSharedState.revision += 1;
+      for (const fn of optSharedListeners) fn({ preferences: true });
+      return { revision: optSharedState.revision, settings: structuredClone(optSharedState.settings) };
+    },
+    busy: false, selectionVersion: 1, stopping: false, turns: new Map(),
+    session: {
+      scope: "local", readOnly: false, device: { id: "dev-opt-1" },
+      capabilities: { promptOptimization: true, promptOptimizationSettings: true },
+    },
+    privateInputScope: s => s?.scope || "",
+    threadReadOnly: () => false,
+    availableSessionInstances: () => [],
+    randomId: () => "id-1",
+    draftKey: () => "d-1", rememberDraft() {}, tokenCount: () => 0,
+    effortLabels: { low: "低", medium: "中", high: "高", xhigh: "极高", max: "Max" },
+    setPromptSelection() {}, writePromptContent: (node, text) => { node.value = text; },
+    selectedSkills: [], setSelectedSkills() {},
+    pending: null, messageCopyText: () => "", editingQueuedMessage: null,
+    api: (path, body) => {
+      if (path === "/api/settings/prompt-optimization") {
+        assert.equal(body, undefined, "提示词优化默认模板端点必须走 GET 只读请求");
+        optSettingsCall += 1;
+        if (optSettingsCall === 1) return new Promise(resolve => { resolveOpt1 = resolve; });
+        if (optSettingsCall === 2) return new Promise((_res, reject) => { rejectOpt2 = reject; });
+        return Promise.resolve({
+          ok: true,
+          defaults: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "c", structured: "s", coding: "k" } },
+        });
+      }
+      if (path === "/api/settings/environments") {
+        return Promise.resolve({
+          instances: [
+            { id: "codex:local", backend: "codex", label: "Codex", ready: true },
+            { id: "claude:wsl:test", backend: "claude", label: "Claude · test", ready: true },
+            { id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true },
+          ],
+        });
+      }
+      if (path === "/api/read/models") {
+        optModelCalls.push(body);
+        if (body?.instanceId === "claude:wsl:test") {
+          return Promise.resolve({
+            defaultModel: "claude-sonnet-4-6",
+            data: [{ model: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6", supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "max" }] }],
+          });
+        }
+        return Promise.resolve({
+          defaultModel: "gpt-6-luna",
+          data: [{ model: "gpt-6-luna", displayName: "GPT-6 Luna", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }, { reasoningEffort: "xhigh" }] }],
+        });
+      }
+      if (path === "/api/action/optimizePrompt") {
+        return Promise.resolve({
+          state: "failed",
+          result: { ok: false, code: 400, errorCode: "model_required", message: "请先在提示词优化设置中选择会话实例和模型" },
+        });
+      }
+      throw new Error(`unexpected api path: ${path}`);
+    },
+  });
+  const promptOptStateSrc = remoteSource.moduleText("features/composer/prompt-optimization-state.js");
+  wiredVm.runInContext(
+    [buttonSrc, dialogSrc, switchSrc, inputSrc, stateBlockSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, promptOptSrc, promptOptStateSrc].map(stripModule).join("\n")
+    + `\n(() => {
+      let awaitingDraftRestore = false;
+      let lastBoundDraftKey = draftKey() || "";
+      const prompt = $("#prompt"), optimizeBtn = $("#prompt-optimize");
+      const capabilities = { queuedEdit: false };
+      const pane = { visible: true, get bindingEpoch() { return selectionVersion; }, get state() { return { turns }; } };
+      const state = { get selectedSkills() { return selectedSkills; }, set selectedSkills(v) { setSelectedSkills(v); }, sending: false, stopping: false };
+      const currentKey = () => draftKey(), isReadOnly = () => threadReadOnly(), isScopeValid = () => true, isDisposed = () => false;
+      const currentThreadId = () => null, creatingNow = () => false, receiptActivityForThread = () => null;
+      const hasPendingReceipt = () => Boolean(pending), promptPlainText = node => node?.value || "";
+      const rememberSessionDraft = () => rememberDraft(), focusPromptEndIfAllowed = () => { if (typeof testFocusHook === "function") testFocusHook(); return true; };
+      ${sourceSection("function canOpenPromptOptimizationSettingsNow() {", "function createSessionSendController(")}
+      ${sourceSection("  // ---- 提示词优化 ----", "  optimizeBtn.onclick =")}
+      globalThis.activatePromptOptimization = activateOptimization;
+    })();`,
+    optCtx,
+  );
+  const open1 = optCtx.openPromptOptimizationSettings();
+  const dialog1 = optDoc.body.querySelector("#prompt-optimization-settings");
+  assert.ok(dialog1, "弹窗应挂载到 body");
+  assert.equal(dialog1.querySelector(".prompt-optimization-settings-header")?.querySelector("small"), null, "弹窗头部不再展示旧版供应商副标题");
+  const skel1 = dialog1.querySelector(".prompt-optimization-settings-skeleton");
+  assert.ok(skel1, "首读期间应渲染完整骨架");
+  const skelCtrls = skel1.querySelectorAll(".ui-skel--ctrl");
+  assert.equal(skelCtrls.length, 4, "首读骨架应渲染 4 个 Select 控件占位（会话实例/模型/思考深度/优化风格）");
+  for (const ctrl of skelCtrls) {
+    assert.equal(ctrl.style.width || "", "", "骨架 Select 占位不写行内 100% 宽度，交由 style.css 240px 规则统一控制");
+  }
+  resolveOpt1({
+    ok: true,
+    defaults: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { ...optDefaultPrompts } },
+  });
+  await open1;
+  assert.equal(dialog1.querySelector(".prompt-optimization-settings-skeleton"), null, "数据到达后应替换为真实表单");
+  const instanceSel = dialog1.querySelector("#prompt-optimization-instance");
+  const modelSel = dialog1.querySelector("#prompt-optimization-model");
+  const effortSel = dialog1.querySelector("#prompt-optimization-effort");
+  assert.ok(instanceSel && modelSel && effortSel && dialog1.querySelector("textarea"), "真实表单 4 个 Select 与提示词输入框必须成功渲染");
+  assert.equal(instanceSel.value, "codex:local", "默认选中本机 Codex 实例");
+  assert.deepEqual(instanceSel.selectOptions.map(o => o.value), ["codex:local", "claude:wsl:test"], "实例下拉仅开放 Codex 与 Claude，彻底排除 Antigravity");
+  assert.equal(modelSel.value, "gpt-6-luna", "加载 Codex 目录后应默认预选该实例默认模型");
+  assert.ok(dialog1.querySelector(".prompt-optimization-context-row"), "最近一轮上下文应使用非交互 div 跨行容器");
+  assert.equal(dialog1.querySelector("label.prompt-optimization-context"), null, "不应再使用整行 label 包裹开关避免误触");
+  // 切换至 Claude 实例：自动联动拉取 Claude 模型目录并更新支持 Max 思考深度
+  instanceSel.value = "claude:wsl:test";
+  instanceSel.onchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(optModelCalls.at(-1)?.instanceId, "claude:wsl:test");
+  assert.equal(modelSel.value, "claude-sonnet-4-6");
+  assert.ok(effortSel.selectOptions.some(o => o.value === "max"), "切到 Claude 模型后思考深度应支持 Max");
+  // 点击保存：应经 saveSharedSettings 提交 promptOptimization 差异 patch 并携带打开时的 revision
+  const saveOptBtn = [...dialog1.querySelectorAll("button")].find(b => b.textContent?.includes("保存"));
+  assert.ok(saveOptBtn && !saveOptBtn.disabled, "选好实例与模型后保存按钮应可用");
+  saveOptBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(optSharedSaves.length, 1, "保存应经统一 saveSharedSettings 写入");
+  assert.equal(optSharedSaves[0].options.expectedRevision, 3);
+  assert.equal(optSharedSaves[0].patch.promptOptimization.instanceId, "claude:wsl:test");
+  assert.equal(optSharedSaves[0].patch.promptOptimization.model, "claude-sonnet-4-6");
+  assert.equal(optSharedListeners.size, 0, "关闭弹窗后必须取消共享设置订阅");
+
+  // 失败场景：渲染带「重试」按钮的错误块（不留空 body 塌陷），点重试可恢复表单
+  const open2 = optCtx.openPromptOptimizationSettings();
+  const dialog2 = optDoc.body.querySelector("#prompt-optimization-settings");
+  rejectOpt2(new Error("后端超时"));
+  await open2;
+  const errBlock = dialog2.querySelector(".ui-state-block");
+  assert.ok(errBlock, "首读失败时 body 不得清空塌陷，应展示紧凑错误状态块");
+  const retryOptBtn = errBlock.querySelector("button");
+  assert.ok(retryOptBtn, "错误状态块应提供重试按钮");
+  retryOptBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(dialog2.querySelector("textarea"), "点击重试成功后应恢复真实表单");
+  // 多端同步回归（第 1 轮审查修复）：本端未编辑时收到远端更新，必须真正重绘 Select 标签与提示词标题
+  optSharedState.settings.promptOptimization = {
+    ...optSharedState.settings.promptOptimization,
+    model: "custom-remote-model",
+    style: "coding",
+    prompts: { concise: "c", structured: "s", coding: "远端编程模板" },
+  };
+  optSharedState.revision += 1;
+  for (const fn of optSharedListeners) fn({ preferences: true });
+  await new Promise(resolve => setImmediate(resolve));
+  const styleBtn2 = dialog2.querySelector("#prompt-optimization-style");
+  const modelBtn2 = dialog2.querySelector("#prompt-optimization-model");
+  const heading2 = dialog2.querySelector(".prompt-optimization-prompt-heading")?.querySelector("span");
+  assert.equal(styleBtn2.querySelector(".select-label")?.textContent, "编程", "远端切风格必须重绘 Select 按钮显示文案");
+  assert.equal(heading2?.textContent, "编程系统提示词", "远端切风格必须同步更新提示词标题");
+  assert.equal(modelBtn2.querySelector(".select-label")?.textContent, "custom-remote-model", "远端自定义模型必须补入选项并重绘 Select 按钮");
+  assert.equal(dialog2.querySelector("textarea")?.value, "远端编程模板");
+
+  // 409 多端冲突与「重新读取」真流程回归（第 2 轮审查修复）：
+  // 1) 有未保存草稿时远端更新展示「重新读取」按钮且保留本地草稿；
+  // 2) 点击「重新读取」并确认后，必须重置 activeStyle、保留远端全部风格模板而不被新建空文本框清空；
+  // 3) 运行期切只读禁用「恢复默认」与「保存」，切回可写后自动清除只读报错文案。
+  const ta2 = dialog2.querySelector("textarea");
+  ta2.value = "本地未保存草稿";
+  ta2.oninput();
+  optSharedState.settings.promptOptimization = {
+    ...optSharedState.settings.promptOptimization,
+    prompts: { concise: "c", structured: "s", coding: "另一端最新模板" },
+  };
+  optSharedState.revision += 1;
+  for (const fn of optSharedListeners) fn({ preferences: true });
+  const reloadBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("重新读取"));
+  assert.ok(reloadBtn2 && reloadBtn2.hidden === false, "有未保存草稿时远端更新必须展示「重新读取」按钮");
+  assert.equal(ta2.value, "本地未保存草稿", "有未保存草稿时不得自动覆盖本地编辑内容");
+
+  // 触发真实「重新读取」：自动确认 confirmAction 对话框后，校验 coding 模板完整载入而非被置空
+  reloadBtn2.click();
+  await new Promise(resolve => setImmediate(resolve));
+  const confirmDlg = [...optDoc.body.children].find(node => node.id !== "prompt-optimization-settings");
+  const confirmOk = confirmDlg && [...confirmDlg.querySelectorAll("button")].find(b => b.textContent?.includes("重新读取"));
+  assert.ok(confirmOk, "存在未保存改动点击重新读取时必须弹出确认对话框");
+  confirmOk.click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(dialog2.querySelector("textarea")?.value, "另一端最新模板", "重新读取后不得因未重置 activeStyle 清空系统提示词");
+
+  // 运行期切换只读模式：禁用「保存」与「恢复默认」，切回可写后自动清除只读提示
+  optCtx.session.readOnly = true;
+  for (const fn of optSharedListeners) fn({ readOnlyChanged: true });
+  const saveBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("保存"));
+  const resetBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("恢复默认"));
+  assert.equal(saveBtn2.disabled, true, "运行期切为只读后保存按钮必须禁用");
+  assert.equal(resetBtn2.disabled, true, "运行期切为只读后恢复默认按钮必须禁用");
+  assert.match(dialog2.querySelector(".prompt-optimization-settings-status")?.textContent || "", /只读/);
+  optCtx.session.readOnly = false;
+  for (const fn of optSharedListeners) fn({ readOnlyChanged: true });
+  assert.equal(resetBtn2.disabled, false, "切回可写后恢复默认按钮应恢复可用");
+  assert.equal(dialog2.querySelector(".prompt-optimization-settings-status")?.textContent || "", "", "切回可写后必须清除只读错误文案");
+  dialog2.close();
+
+  // 首次未手动选模型时点击优化按钮：收到 model_required 后直接自动打开设置弹窗并展示底栏引导提示，不改动输入草稿
+  await optCtx.activatePromptOptimization();
+  await new Promise(resolve => setImmediate(resolve));
+  const autoDialog = optDoc.body.querySelector("#prompt-optimization-settings");
+  assert.ok(autoDialog, "首次未选模型点击优化时应直接自动打开提示词优化设置弹窗");
+  assert.match(autoDialog.querySelector(".prompt-optimization-settings-status")?.textContent || "", /请先选择提示词优化的会话实例和模型/);
+  assert.equal(optPromptNode.value, "帮我优化一下草稿", "自动弹出设置框期间不得修改原输入草稿");
+  autoDialog.close();
+});
+
+
+test("审查回归（运行时）：定时任务、远程会话、文件浏览与变更差异加载态防卡死与样式契约", async () => {
+  const stripModule = code => code
+    .replace(/^\s*import\s[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
+
+  class DomNode {
+    constructor(tag, className = "", text = "") {
+      this.tag = String(tag || "div").toLowerCase();
+      this.tagName = this.tag.toUpperCase();
+      this.nodeType = 1;
+      this.className = className;
+      this.children = [];
+      this.childNodes = [];
+      this.attributes = new Map();
+      this.dataset = {};
+      this.style = { setProperty() {}, removeProperty() {} };
+      this.listeners = new Map();
+      this.parentElement = null;
+      this.isConnected = this.tag === "body";
+      this.disabled = false;
+      this.hidden = false;
+      this.inert = false;
+      this.value = "";
+      this.checked = false;
+      this.indeterminate = false;
+      this.scrollTop = 0;
+      this.scrollLeft = 0;
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) if (n) set.add(n);
+          this.className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          this.className = [...set].join(" ");
+        },
+        contains: n => this.className.split(/\s+/).filter(Boolean).includes(n),
+        toggle: (n, force) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          if (force ?? !set.has(n)) set.add(n); else set.delete(n);
+          this.className = [...set].join(" ");
+          return set.has(n);
+        },
+      };
+      this._text = String(text ?? "");
+      if (this._text) this.childNodes.push({ nodeType: 3, textContent: this._text, parentElement: this });
+    }
+    get textContent() {
+      if (this.childNodes.length) return this.childNodes.map(c => c.textContent ?? "").join("");
+      return this._text;
+    }
+    set textContent(v) {
+      this._text = String(v ?? "");
+      this.children = [];
+      this.childNodes = this._text ? [{ nodeType: 3, textContent: this._text, parentElement: this }] : [];
+    }
+    setConnected(state) { this.isConnected = state; for (const c of this.children) c.setConnected?.(state); }
+    append(...items) {
+      for (const item of items) {
+        if (item == null) continue;
+        const n = typeof item === "string" ? { nodeType: 3, textContent: item, parentElement: this } : item;
+        if (n.parentElement) {
+          n.parentElement.children = n.parentElement.children.filter(c => c !== n);
+          n.parentElement.childNodes = n.parentElement.childNodes.filter(c => c !== n);
+        }
+        n.parentElement = this;
+        this.childNodes.push(n);
+        if (n.nodeType === 1) { this.children.push(n); n.setConnected?.(this.isConnected); }
+      }
+    }
+    prepend(...items) {
+      const first = this.childNodes[0] || null;
+      for (const item of items) {
+        if (item == null) continue;
+        const n = typeof item === "string" ? { nodeType: 3, textContent: item, parentElement: this } : item;
+        if (first) this.insertBefore(n, first);
+        else this.append(n);
+      }
+    }
+    replaceChildren(...items) {
+      for (const c of this.children) { c.parentElement = null; c.setConnected?.(false); }
+      this.children = []; this.childNodes = []; this._text = "";
+      this.append(...items);
+    }
+    insertBefore(item, before) {
+      const idx = this.childNodes.indexOf(before);
+      if (idx < 0) { this.append(item); return item; }
+      if (item.parentElement) {
+        item.parentElement.children = item.parentElement.children.filter(c => c !== item);
+        item.parentElement.childNodes = item.parentElement.childNodes.filter(c => c !== item);
+      }
+      item.parentElement = this;
+      this.childNodes.splice(idx, 0, item);
+      if (item.nodeType === 1) { this.children = this.childNodes.filter(c => c.nodeType === 1); item.setConnected?.(this.isConnected); }
+      return item;
+    }
+    before(item) { this.parentElement?.insertBefore(item, this); }
+    removeChild(item) {
+      this.children = this.children.filter(c => c !== item);
+      this.childNodes = this.childNodes.filter(c => c !== item);
+      if (item) { item.parentElement = null; item.setConnected?.(false); }
+    }
+    remove() { this.parentElement?.removeChild(this); }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(fn); }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    dispatchEvent(event) {
+      for (const fn of this.listeners.get(event.type) || []) fn(event);
+      if (event.type === "change") this.onchange?.(event);
+      if (event.type === "input") this.oninput?.(event);
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    hasAttribute(k) { return this.attributes.has(k); }
+    contains(target) { return this === target || this.children.some(c => c.contains?.(target)); }
+    closest() { return null; }
+    focus() {}
+    getBoundingClientRect() { return { left: 0, top: 0, width: 320, height: 600, right: 320, bottom: 600 }; }
+    replaceWith(node) { if (this.parentElement) { this.parentElement.insertBefore(node, this); this.remove(); } }
+    click() {
+      if (this.disabled) return;
+      this.onclick?.({ preventDefault() {} });
+      for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {} });
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const visit = n => { for (const c of n.children || []) { out.push(c); visit(c); } };
+      visit(this);
+      return out.filter(node => selector.split(",").some(part => {
+        const p = part.trim();
+        if (p.startsWith(".")) return node.classList.contains(p.slice(1));
+        if (p.startsWith("#")) return node.id === p.slice(1);
+        return node.tag === p;
+      }));
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+  const el = (tag, className = "", text = "") => new DomNode(tag, className, text);
+  const btn = (text, label, action, className = "") => {
+    const n = el("button", className, text);
+    n.setAttribute("aria-label", label); n.title = label; n.onclick = action;
+    return n;
+  };
+  const [displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, remoteAccessSrc, sessionFilesSrc, sessionToolsSrc, styleCss] = await Promise.all([
+    readFile(new URL("../../assets/harness/display-labels.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/input.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/badge.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/segmented.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+
+  // 1) scheduled-tasks.js 真实运行时：首读 4 按钮骨架、空列表后台刷新不闪回骨架、模型切实例忽略旧报错
+  const schWinListeners = new Map();
+  let resolveTasks1, resolveTasks2, rejectModelA, resolveModelB;
+  let taskReadCalls = 0;
+  const schDoc = { body: el("body"), createElement: tag => el(tag), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
+  const schCtx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Intl, Promise, Error, TextEncoder,
+    setTimeout, clearTimeout,
+    document: schDoc,
+    window: {
+      innerWidth: 1200, innerHeight: 800,
+      addEventListener: (k, fn) => { if (!schWinListeners.has(k)) schWinListeners.set(k, new Set()); schWinListeners.get(k).add(fn); },
+      removeEventListener: (k, fn) => schWinListeners.get(k)?.delete(fn),
+    },
+    element: el, button: btn, icon: n => el("span", "ui-icon", n),
+    confirmAction: async () => true, notice() {},
+    sidebar: { projects: [] },
+    selectThread: () => {},
+    showConversationPage: () => {},
+    createDateTimePicker: () => el("input", "ui-datetime"),
+    setDateTimeValue() {}, setDateTimeInvalid() {}, setDateTimePresets() {}, closeDateTimePicker() {},
+    formatUnifiedDateTime: () => "2026-12-02 12:00",
+    formatDateTimeLocalInput: () => "2026-12-02T12:00",
+    sessionInstanceEnabled: () => true,
+    availableSessionInstances: () => [
+      { id: "codex:local", backend: "codex", label: "Codex", ready: true },
+      { id: "claude:wsl", backend: "claude", label: "Claude", ready: true },
+    ],
+    loadSessionInstances: async () => {},
+    api: (path, payload) => {
+      if (path === "/api/read/scheduledTasks") {
+        taskReadCalls += 1;
+        if (taskReadCalls === 1) return new Promise(resolve => { resolveTasks1 = resolve; });
+        return new Promise(resolve => { resolveTasks2 = resolve; });
+      }
+      if (path === "/api/read/models") {
+        if (payload.instanceId === "codex:local") return new Promise((_ok, fail) => { rejectModelA = fail; });
+        return new Promise(resolve => { resolveModelB = resolve; });
+      }
+      return Promise.resolve({});
+    },
+  });
+  rawVm.runInContext([displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc].map(stripModule).join("\n"), schCtx);
+  const schRoot = el("div");
+  schDoc.body.append(schRoot);
+  const disposeSch = schCtx.mountScheduledTasksPage(schRoot);
+  await new Promise(resolve => setImmediate(resolve));
+  const skelRows = schRoot.querySelectorAll(".scheduled-row-skeleton");
+  assert.equal(skelRows.length, 3, "定时任务冷启动应渲染 3 张纯骨架卡");
+  assert.equal(skelRows[0].querySelector(".scheduled-row-actions").children.length, 4, "骨架操作区应与真实 4 个主操作控件对齐");
+  resolveTasks1({ tasks: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(schRoot.querySelector(".scheduled-empty"), "空列表加载完成后应渲染空状态块");
+  // 触发后台变更事件：已完成首读的空列表不得闪替成骨架
+  for (const fn of schWinListeners.get("elves-scheduled-tasks-changed") || []) fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(schRoot.querySelectorAll(".scheduled-row-skeleton").length, 0, "空列表后台静默刷新不得闪替成 3 张骨架卡");
+  assert.ok(schRoot.querySelector(".scheduled-empty"));
+  resolveTasks2({ tasks: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  // 编辑器切实例 A -> B：A 迟到报错不得清空 B 已加载的模型
+  schRoot.querySelector(".scheduled-primary-button").click();
+  await new Promise(resolve => setImmediate(resolve));
+  const schInstSelect = schRoot.querySelector("#scheduled-instance");
+  const schModelSelect = schRoot.querySelector("#scheduled-model");
+  schInstSelect.value = "codex:local";
+  schInstSelect.onchange();
+  schInstSelect.value = "claude:wsl";
+  schInstSelect.onchange();
+  resolveModelB({ data: [{ id: "claude-sonnet", displayName: "Claude Sonnet" }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(schModelSelect.value, "claude-sonnet");
+  rejectModelA(new Error("旧实例 A 超时"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(schModelSelect.value, "claude-sonnet", "旧实例 A 报错不得清空新实例 B 已加载的模型");
+  disposeSch();
+
+  // 2) remote-access.js 真实运行时：saveButton 锁宽、错误态 zrok 不死转圈、操作隔离不串台
+  let resolveSaveRemote;
+  let statusCalls = 0;
+  const raDoc = { body: el("body"), activeElement: null, createElement: tag => el(tag), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
+  const raCtx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Promise, Error, AbortController,
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
+    document: raDoc,
+    window: { innerWidth: 1200, innerHeight: 800, setInterval: () => 1, clearInterval() {}, addEventListener() {}, removeEventListener() {} },
+    element: el, button: btn, icon: n => el("span", "ui-icon", n),
+    confirmAction: async () => true, copyText: async () => {}, notice() {},
+    formatDateTime: () => "2026-12-02", formatTimeOnly: () => "12:00",
+    api: path => {
+      if (path.endsWith("/credentials")) return Promise.resolve({ status: "ok", accessKeyConfigured: true, key: "12345678" });
+      if (path.endsWith("/status")) {
+        statusCalls += 1;
+        if (statusCalls === 1) return Promise.reject(new Error("本机服务未连接"));
+        return Promise.resolve({
+          status: "ok", running: true, enabled: true, serviceConnected: true,
+          settings: { enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0, ngrokEnabled: true, zrokSetupValue: "" },
+          zrok: { installed: true, bound: true, fixedName: "demo", running: true, state: "ready", publicUrl: "https://demo.zrok.io" },
+          primary: { provider: "zrok", switching: false, frp: { state: "stopped" } },
+          devices: [],
+        });
+      }
+      if (path.endsWith("/saveSettings")) return new Promise(resolve => { resolveSaveRemote = resolve; });
+      return Promise.resolve({ status: "ok" });
+    },
+  });
+  rawVm.runInContext([buttonSrc, inputSrc, switchSrc, remoteAccessSrc].map(stripModule).join("\n"), raCtx);
+  const raRoot = el("div");
+  raDoc.body.append(raRoot);
+  const disposeRa = raCtx.mountRemoteAccessPage(raRoot);
+  await new Promise(resolve => setImmediate(resolve));
+  const findBtnByAria = (root, text) => root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === text);
+  const zrokActionBtn = findBtnByAria(raRoot, "zrok 操作");
+  assert.equal(zrokActionBtn.disabled, true, "状态读取失败后 zrok 按钮应禁用");
+  assert.equal(zrokActionBtn.getAttribute("aria-busy"), "false", "状态读取失败后 refreshing=false，zrok 按钮绝不能永久死转圈");
+  // 第二次刷新成功，再点顶部「保存并应用」：仅 saveButton 转圈且保持文案“保存并应用”，其余按钮不串台转圈
+  const refreshRaBtn = raRoot.querySelectorAll("button").find(b => (b.getAttribute("aria-label") || "").includes("刷新"));
+  refreshRaBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+  const saveServiceBtn = findBtnByAria(raRoot, "保存并应用远程会话设置");
+  const zrokTestBtn = findBtnByAria(raRoot, "测试公网访问");
+  const ngrokSaveBtn = findBtnByAria(raRoot, "保存并测试 ngrok Token");
+  saveServiceBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saveServiceBtn.getAttribute("aria-busy"), "true", "顶部「保存并应用」必须启用锁宽 Loading");
+  assert.equal(saveServiceBtn.querySelector(".ui-button-label")?.textContent, "保存并应用", "顶部保存按钮不得切换为“处理中…”改变宽度");
+  assert.equal(zrokActionBtn.getAttribute("aria-busy"), "false", "点顶部保存时 zrok 按钮不得串台转圈");
+  assert.equal(zrokTestBtn.getAttribute("aria-busy"), "false", "点顶部保存时 zrok 测试按钮不得串台转圈");
+  assert.equal(ngrokSaveBtn.getAttribute("aria-busy"), "false", "点顶部保存时 ngrok 保存按钮不得串台转圈");
+  resolveSaveRemote({ status: "ok", running: true, settings: { enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0, ngrokEnabled: true, zrokSetupValue: "" } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saveServiceBtn.getAttribute("aria-busy"), "false");
+  disposeRa();
+
+  // 3) session-files.js 真实运行时：spinner 在清除按钮前、空目录搜索清空恢复“此目录为空。”、openFile 500 清骨架与切文件先释旧预览
+  let previewReleased = 0;
+  let filesThread = "t-1";
+  let fileFail500 = false;
+  const sfDoc = {
+    body: el("body"),
+    documentElement: el("html"),
+    createElement: tag => el(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: String(t) }),
+    addEventListener() {}, removeEventListener() {},
+    querySelector: () => null,
+  };
+  const sfCtx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Promise, Error, AbortController, DOMException,
+    setTimeout, clearTimeout,
+    document: sfDoc,
+    window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {}, location: { origin: "http://127.0.0.1" } },
+    history: { state: null, pushState() {}, replaceState() {}, back() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    element: el, button: btn,
+    requestRemote: async () => ({}),
+    bindLocalFileReferences() {}, markdown: t => el("div", "", t),
+    renderMermaidBlocks() {}, releaseMermaidBlocks() {},
+    withStableMessageLayout: (_b, fn) => fn(),
+    safeInlineImageSource: s => s,
+    applyWorkspaceFileIcon() {},
+    validFileWindow: () => false, renderTextWindow() {}, virtualSource: () => () => {},
+    validResource: () => true, validFormat: () => false, formatNav: () => "",
+    mountFileMedia: () => Object.assign(() => { previewReleased += 1; }, { closePreview() {} }),
+    mountPicture: () => Object.assign(() => { previewReleased += 1; }, { closePreview() {} }),
+    renderArchive() {}, renderUnavailableFile() {},
+    icon: n => el("span", "ui-icon", n),
+  });
+  rawVm.runInContext([buttonSrc, inputSrc, stateBlockSrc, sessionFilesSrc].map(stripModule).join("\n"), sfCtx);
+  const sfHost = el("div");
+  sfDoc.body.append(sfHost);
+  const sf = sfCtx.mountSessionFiles({
+    workspace: sfHost,
+    embedded: { id: "emb", onClose() {} },
+    getContext: () => ({ threadId: filesThread, deviceId: "d1", cacheScope: "s1", workspaceFilePreview: false }),
+    request: async (path, init) => {
+      const payload = JSON.parse(init?.body || "{}");
+      if (path === "/api/workspace/files") {
+        return { ok: true, revision: "a".repeat(64), root: "/proj", path: payload.path || "", files: [], truncated: false };
+      }
+      if (path === "/api/workspace/file") {
+        if (fileFail500) { const err = new Error("服务器内部错误"); err.code = 500; throw err; }
+        return { ok: true, revision: "b".repeat(64), kind: "image", root: "/proj", path: payload.path, dataUrl: "data:image/png;base64,AA==", mime: "image/png", truncated: false, size: 10 };
+      }
+      return {};
+    },
+  });
+  const searchWrap = sfHost.querySelector(".session-files-search-host");
+  const spinnerEl = searchWrap.querySelector(".session-files-search-spinner");
+  const clearBtnEl = searchWrap.querySelector(".ui-input-search-clear");
+  assert.ok(searchWrap.children.indexOf(spinnerEl) < searchWrap.children.indexOf(clearBtnEl), "搜索微旋转环必须位于清除按钮之前以保留 :last-child 圆角");
+  await sf.open();
+  const metaText = sfHost.querySelector(".session-files-meta-text");
+  assert.equal(metaText.textContent, "此目录为空。");
+  const searchInput = searchWrap.querySelector("input");
+  searchInput.value = "abc";
+  searchInput.dispatchEvent({ type: "input" });
+  assert.equal(spinnerEl.hidden, false, "防抖期间应点亮搜索内联微旋转环");
+  searchInput.value = "";
+  searchInput.dispatchEvent({ type: "input" });
+  assert.equal(spinnerEl.hidden, true);
+  assert.equal(metaText.textContent, "此目录为空。", "空目录搜索清空后必须恢复“此目录为空。”而非空白");
+  // 打开图片文件 A 后再切至 500 报错的无缓存文件 B：须先释放 A 的预览并在 500 报错时清除骨架
+  await sf.openFile("a.png");
+  fileFail500 = true;
+  await sf.openFile("b.txt");
+  assert.equal(previewReleased, 1, "从已有文件 A 切入无缓存文件 B 时必须先释放旧预览资源");
+  assert.equal(sfHost.querySelector(".session-tools-diff-skeleton"), null, "冷启动 openFile 遇 500 报错时必须清空文件骨架");
+  // 切换会话：必须清空常驻元信息栏与搜索旋转环
+  filesThread = "t-2";
+  sf.updateContext();
+  assert.equal(metaText.textContent, "", "切换会话后常驻元信息栏必须清空旧状态");
+  assert.equal(spinnerEl.hidden, true);
+  sf.dispose();
+
+  // 4) 核对本次修复的全部关键样式与源码防回退契约
+  assert.match(styleCss, /\.appearance-background-status\.is-reserved\[hidden\]\{display:block!important;visibility:hidden\}/);
+  assert.match(styleCss, /\.instance-api-field-error\.is-reserved\[hidden\]\{display:block!important;visibility:hidden\}/);
+  assert.match(styleCss, /\.instance-api-skeleton-row\{display:grid;grid-template-columns:minmax\(0,36fr\) minmax\(0,40fr\) minmax\(0,24fr\);/);
+  assert.match(styleCss, /@keyframes ui-scanbar\{0%\{transform:translateX\(-100%\)\}100%\{transform:translateX\(300%\)\}\}/);
+  assert.match(styleCss, /\.ui-revalidating-bar::after\{width:100%!important;transform:none!important;opacity:\.45\}/);
+  assert.match(styleCss, /\.prompt-optimization-settings-footer\{display:flex;align-items:flex-start;justify-content:space-between;/);
+  assert.match(styleCss, /\.session-tools-file-skeleton::before,\.session-tools-file-skeleton::after\{display:none!important\}/);
+  assert.match(sessionToolsSrc, /function clearDetailControls\(\)/);
+  assert.match(sessionToolsSrc, /detailRecord = null; detail\.replaceChildren\(\); clearDetailControls\(\);/);
+});
+
+
+test("参考 Codex App（审查回归）：逆序多 Skill 规范化后可 Ctrl+Z 放回，切换编辑保留新选模型，删会话清整栈且隐藏 editing 不误启排序", async () => {
+  // 1) 逆序多 Skill（B@10, A@0）经 DOM 按 offset 重排后仍能 Ctrl+Z 放回；编辑 A 期间换模型切 B 不被清空
+  let seq = 0;
+  const prompt = { value: "原草稿", disabled: false, focus() {} };
+  const calls = [], deletedIdb = [], notices = [];
+  const disk = storage(); disk.removeItem = k => disk.records.delete(k);
+  const msgA = { id: "q-a", text: "第一条内容很长用来放两个技能", clientUserMessageId: "c-a", createdAt: 100 };
+  const msgB = { id: "q-b", text: "第二条消息", clientUserMessageId: "c-b", createdAt: 200 };
+  const ctx = nodeVm.createContext({
+    Set, Map, WeakSet, Array, Number, JSON, Promise, Object, Error,
+    $: () => prompt, sessionStorage: disk,
+    selectedId: "t1", selectionVersion: 1, creating: false, connected: true, busy: false, stopping: false,
+    pending: null, editingMessage: null, editingQueuedMessage: null, notifiedQueueEdits: [],
+    queuedEdits: new Map(), queuedActionBusy: new Set(), queueVersion: 1, recoveryGeneration: 1,
+    session: { device: { id: "dev-1" }, capabilities: { queuedDraftEditing: true, queuedImageEditing: true, queuedImageRemoval: true } },
+    thread: { id: "t1", backend: "codex", queuedMessages: [msgA, msgB], queuedEdits: [] },
+    selectedSkills: [], selectedGoal: null, selectedScheduledAt: null, currentAttachments: [],
+    selectedModel: "gpt-orig", selectedEffort: "low", modelChoiceVersion: 1,
+    randomId: () => `edit-${++seq}`,
+    threadReadOnly: () => false, queueCapability: () => true, composerAttachmentsLoading: () => false,
+    threadDeletionLocked: () => false, activeInstanceId: () => "codex:local", sessionInstanceEnabled: () => true,
+    validSkillSelection: Array.isArray, validQueuedImageSources: () => true, confirmedSendDisplayFor: () => false,
+    attachmentsFromQueuedMessage: async () => [],
+    // 模拟用户先在 offset 10 插 skill-b，再在 offset 0 插 skill-a（原数组逆序）
+    queuedMessageInputDraft: msg => msg.id === "q-a"
+      ? { text: msg.text, skills: [{ name: "skill-b", path: "/b", _offset: 10 }, { name: "skill-a", path: "/a", _offset: 0 }] }
+      : { text: msg.text, skills: [] },
+    queueMessageText: msg => msg.text,
+    // 模拟真实 DOM syncSelectedSkillsFromPrompt 按 offset 升序重排
+    renderSelectedSkills() {
+      ctx.selectedSkills = [...ctx.selectedSkills].sort((l, r) => (l._offset ?? 0) - (r._offset ?? 0));
+    },
+    snapshotDraft: () => ({
+      text: prompt.value, skills: ctx.selectedSkills.map(s => ({ ...s })),
+      attachments: ctx.currentAttachments.map(a => ({ ...a })), goalMode: ctx.selectedGoal
+    }),
+    composerAttachmentSnapshot: () => ctx.currentAttachments.map(a => ({ ...a })),
+    setComposerAttachments: value => { ctx.currentAttachments = value.map(a => ({ ...a })); },
+    setSelectedSkills: value => { ctx.selectedSkills = value; },
+    setSelectedGoal: value => { ctx.selectedGoal = value; },
+    setSelectedScheduledAt: value => { ctx.selectedScheduledAt = value; },
+    setSelectedModel: value => { ctx.selectedModel = value; return value; },
+    setSelectedEffort: value => { ctx.selectedEffort = value; return value; },
+    setEditingQueuedMessage: value => { ctx.editingQueuedMessage = value; },
+    setNotifiedQueueEdits: value => { ctx.notifiedQueueEdits = value; },
+    setPromptSelection() {}, resizeComposerInput() {}, closePopup() {}, closeComposerMenus() {},
+    updateComposer() {}, rememberDraft() {},
+    restoreDraft: () => { prompt.value = "原草稿"; ctx.selectedSkills = []; ctx.currentAttachments = []; },
+    captureReceiptOwner: payload => ({ payload }),
+    beginReceiptActivity: () => () => {},
+    receiptForPayload: () => null,
+    receiptNotice: (_owner, text, error) => notices.push({ text, error: !!error }),
+    reportMutationError: error => notices.push({ text: error.message, error: true }),
+    notice: (text, error) => notices.push({ text, error: !!error }),
+    applyQueuedSendResult() {},
+    persistQueuedEditDraft: async (e, rm) => { if (rm) deletedIdb.push(e.editId); },
+    mutate: async (action, payload) => {
+      calls.push({ action, payload });
+      return { ok: true, editState: action === "beginQueuedEdit" ? "editing" : action === "cancelQueuedEdit" ? "canceled" : "committed" };
+    },
+  });
+  nodeVm.runInContext([
+    sourceSection("function validQueuedMessageEdit(", "function restoreQueuedEdits("),
+    sourceSection("function queuedEditChain("),
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("function persistQueuedEdits(", "function matchingDraft("),
+    sourceSection("function restoreQueuedMessageEdit(", "function clearSubmittedDraft("),
+    sourceSection("async function beginQueuedMessageEdit(", "async function submitQueuedMessageEdit("),
+    sourceSection("function sameQueuedSkills(", "function maybeEditLastQueuedMessageFromKeydown("),
+  ].join("\n"), ctx);
+
+  // 取回带逆序双 Skill 的 A -> 在 A 编辑中切换模型为 gpt-new -> 切编辑 B（不应清空 gpt-new，且清理旧 A IDB 键）
+  await ctx.beginQueuedMessageEdit("t1", msgA);
+  const editA = ctx.editingQueuedMessage;
+  assert.equal(ctx.selectedModel, "", "首次从普通草稿进入队列编辑应清空模型覆盖");
+  ctx.selectedModel = "gpt-new"; ctx.selectedEffort = "xhigh"; ctx.modelChoiceVersion = 2;
+
+  await ctx.beginQueuedMessageEdit("t1", msgB);
+  const editB = ctx.editingQueuedMessage;
+  assert.equal(ctx.selectedModel, "gpt-new", "A→B 连续切换不得清空用户在 A 中新选的模型");
+  assert.equal(ctx.selectedEffort, "xhigh");
+  assert.equal(editB.backup.attachments.length, 0, "压栈 backup 不得重复拷贝前项附件");
+  assert.ok(deletedIdb.includes(editA.editId), "压栈新栈顶后应清理旧栈顶 IDB 冗余键");
+
+  // 撤销 B 弹回 A，再按 Ctrl+Z 撤销逆序双 Skill 的 A 应成功放回，且新选模型 gpt-new 完整保留
+  assert.equal(await ctx.undoQueuedMessageEdit(), true);
+  assert.equal(ctx.editingQueuedMessage, editA);
+  assert.equal(await ctx.undoQueuedMessageEdit(), true, "逆序双 Skill 经 DOM 规范化后未改动必须允许 Ctrl+Z 放回");
+  assert.equal(ctx.editingQueuedMessage, null);
+  assert.equal(ctx.selectedModel, "gpt-new", "全部编辑结束后新选模型不得被旧草稿模型覆写");
+  assert.equal(ctx.selectedEffort, "xhigh");
+
+  // 2) queueReorderAvailable 排除编辑栈隐藏项后仅剩 1 条时禁用拖拽排序
+  const reorderCtx = nodeVm.createContext({
+    Set, Array,
+    selectedId: "t1", connected: true, busy: false, stopping: false, pending: null,
+    queuedActionBusy: new Set(), editingQueuedMessage: { threadId: "t1", editId: "e1", state: "editing", message: { id: "q-a" } },
+    thread: { id: "t1", backend: "codex", queuedMessages: [msgA, msgB], capabilities: {} },
+    threadReadOnly: () => false, confirmedSendDisplayFor: () => false,
+  });
+  nodeVm.runInContext([
+    sourceSection("function queuedEditChain(", "function queuedEditById("),
+    sourceSection("function hiddenQueuedEditingIds(", "function applyQueueReorderResult("),
+  ].join("\n"), reorderCtx);
+  assert.equal(reorderCtx.queueReorderAvailable(), false, "过滤隐藏的 editing 项后仅剩 1 条时不能启用排序");
+
+  // 3) 校验 thread-deletion.js、pending.js、session-composer.js（shell.js 挂载）、prosemirror-prompt.js、queued-edit-recovery.js 的防回归契约
+  const [delSrc, pendingSrc, shellSrc, sessionComposerSrc, prosemirrorPromptSrc, recoverySrc] = await Promise.all([
+    readFile(new URL("../../assets/harness/features/sidebar/thread-deletion.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/conversation/pending.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/composer/prosemirror-prompt.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/queue/queued-edit-recovery.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(delSrc, /queuedEditChain\(queuedEdit\)/, "删除会话必须遍历整条 previousEdit 栈清理 IDB");
+  assert.doesNotMatch(pendingSrc, /queuedEditById\([^)]+\)\s*:\s*null\)\s*\|\|\s*queuedEdits\.get/, "beginQueuedEdit 失败不得回退误杀无关在编项");
+  assert.match(shellSrc, /mountComposer:\s*createSessionComposer/, "主会话必须挂载统一 session-composer");
+  assert.match(prosemirrorPromptSrc, /!isRedo\s*&&\s*!handled\s*&&\s*!event\.repeat/, "长按 Ctrl+Z 不得自动连环放回队列");
+  assert.match(prosemirrorPromptSrc, /suppressBeforeInputHistoryUntil/, "keydown 与 beforeinput 须具备撤销防双触发保护");
+  assert.match(sessionComposerSrc, /!activePopup[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(pane?\)/, "打开弹窗时按上键不得穿透取回队列");
+  assert.match(recoverySrc, /queueCapability\("queueEditRecovery",\s*threadId(?:,\s*threadObj)?\)/, "恢复控件须按目标会话能力判定而非绑定 Codex 全局能力");
+});
+
+
+test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引导、方案 B 二级表单页、6 模式计划与 5 次运行记录", async () => {
+  const { default: rawVm } = await import("node:vm");
+  const stripModule = text => text
+    .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^\s*export\s+(?=(?:async\s+)?function|const|let|var|class)/gm, "");
+
+  class DomNode {
+    constructor(tag, className = "", text = "") {
+      this.tag = String(tag || "div").toLowerCase();
+      this.tagName = this.tag.toUpperCase();
+      this.nodeType = 1;
+      this.id = "";
+      this.name = "";
+      this.type = "";
+      this.value = "";
+      this.checked = false;
+      this.indeterminate = false;
+      this.hidden = false;
+      this.disabled = false;
+      this.scrollTop = 0;
+      this.title = "";
+      this.dataset = {};
+      this.style = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.children = [];
+      this.childNodes = [];
+      this.parentElement = null;
+      this.isConnected = false;
+      this._className = String(className || "");
+      this._text = String(text ?? "");
+      if (this._text) this.childNodes.push({ nodeType: 3, textContent: this._text, parentElement: this });
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this._className.split(/\s+/).filter(Boolean));
+          for (const n of names) if (n) set.add(n);
+          this._className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this._className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          this._className = [...set].join(" ");
+        },
+        toggle: (n, force) => {
+          const has = this.classList.contains(n);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) this.classList.add(n); else this.classList.remove(n);
+          return next;
+        },
+        contains: n => this._className.split(/\s+/).includes(n),
+      };
+    }
+    get className() { return this._className; }
+    set className(v) { this._className = String(v || ""); }
+    get textContent() {
+      if (this.childNodes.length) return this.childNodes.map(c => c.textContent || "").join("");
+      return this._text;
+    }
+    set textContent(v) {
+      this._text = String(v ?? "");
+      this.children = [];
+      this.childNodes = this._text ? [{ nodeType: 3, textContent: this._text, parentElement: this }] : [];
+    }
+    setConnected(state) { this.isConnected = state; for (const c of this.children) c.setConnected?.(state); }
+    append(...items) {
+      for (const item of items) {
+        if (item == null) continue;
+        const n = typeof item === "string" ? { nodeType: 3, textContent: item, parentElement: this } : item;
+        if (n.parentElement) {
+          n.parentElement.children = n.parentElement.children.filter(c => c !== n);
+          n.parentElement.childNodes = n.parentElement.childNodes.filter(c => c !== n);
+        }
+        n.parentElement = this;
+        this.childNodes.push(n);
+        if (n.nodeType === 1) { this.children.push(n); n.setConnected?.(this.isConnected); }
+      }
+    }
+    replaceChildren(...items) {
+      for (const c of this.children) { c.parentElement = null; c.setConnected?.(false); }
+      this.children = []; this.childNodes = []; this._text = "";
+      this.append(...items);
+    }
+    insertBefore(item, before) {
+      const idx = this.childNodes.indexOf(before);
+      if (idx < 0) { this.append(item); return item; }
+      if (item.parentElement) {
+        item.parentElement.children = item.parentElement.children.filter(c => c !== item);
+        item.parentElement.childNodes = item.parentElement.childNodes.filter(c => c !== item);
+      }
+      item.parentElement = this;
+      this.childNodes.splice(idx, 0, item);
+      if (item.nodeType === 1) { this.children = this.childNodes.filter(c => c.nodeType === 1); item.setConnected?.(this.isConnected); }
+      return item;
+    }
+    before(item) { this.parentElement?.insertBefore(item, this); }
+    prepend(...items) {
+      const first = this.childNodes[0] || null;
+      for (const item of items) {
+        if (item == null) continue;
+        const n = typeof item === "string" ? { nodeType: 3, textContent: item, parentElement: this } : item;
+        if (first) this.insertBefore(n, first); else this.append(n);
+      }
+    }
+    removeChild(item) {
+      this.children = this.children.filter(c => c !== item);
+      this.childNodes = this.childNodes.filter(c => c !== item);
+      if (item) { item.parentElement = null; item.setConnected?.(false); }
+    }
+    remove() { this.parentElement?.removeChild(this); }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(fn); }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    dispatchEvent(event) {
+      for (const fn of this.listeners.get(event.type) || []) fn(event);
+      if (event.type === "change") this.onchange?.(event);
+      if (event.type === "input") this.oninput?.(event);
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    hasAttribute(k) { return this.attributes.has(k); }
+    contains(target) { return this === target || this.children.some(c => c.contains?.(target)); }
+    closest() { return null; }
+    focus() {}
+    getBoundingClientRect() { return { left: 0, top: 0, width: 320, height: 600, right: 320, bottom: 600 }; }
+    click() {
+      if (this.disabled) return;
+      this.onclick?.({ preventDefault() {} });
+      for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {} });
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const visit = n => { for (const c of n.children || []) { out.push(c); visit(c); } };
+      visit(this);
+      return out.filter(node => selector.split(",").some(part => {
+        const p = part.trim();
+        if (p.startsWith(".")) return node.classList.contains(p.slice(1));
+        if (p.startsWith("#")) return node.id === p.slice(1);
+        return node.tag === p;
+      }));
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+  const el = (tag, className = "", text = "") => new DomNode(tag, className, text);
+  const btn = (text, label, action, className = "") => {
+    const n = el("button", className, text);
+    n.setAttribute("aria-label", label); n.title = label; n.onclick = action;
+    return n;
+  };
+  const [displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, styleCss] = await Promise.all([
+    readFile(new URL("../../assets/harness/display-labels.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/input.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/badge.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/segmented.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+
+  const now = Date.now();
+  const initialTasks = [
+    {
+      id: "task-cron",
+      name: "工作日 CI 巡检",
+      prompt: "检查昨晚全部流水线状态\n第二行详细排查失败日志\n" + "补充说明".repeat(45),
+      backend: "codex",
+      instanceId: "codex:local",
+      model: "gpt-6.1-sol",
+      reasoningEffort: "high",
+      projectId: "proj-elves",
+      schedule: { kind: "cron", cron: "30 9 * * 1-5", timezone: "Asia/Shanghai" },
+      enabled: true,
+      status: "active",
+      nextRunAtMs: now + 3_600_000,
+      lastRunAtMs: now - 1_800_000,
+      lastRunStatus: "success",
+      lastThreadId: "thread-ci-1",
+      recentRuns: [
+        { atMs: now - 1_800_000, source: "scheduled", status: "success", threadId: "thread-ci-1", error: null },
+        { atMs: now - 86_400_000, source: "manual", status: "failed", threadId: "thread-ci-0", error: "上游超时" },
+      ],
+    },
+    {
+      id: "task-interval",
+      name: "每 2 小时错误监控",
+      prompt: "检查服务健康指标",
+      backend: "claude",
+      instanceId: "claude:wsl",
+      model: "claude-sonnet",
+      reasoningEffort: "medium",
+      projectId: "proj-elves",
+      schedule: { kind: "interval", startAtMs: now - 7_200_000, intervalMinutes: 120, timezone: "Asia/Shanghai" },
+      enabled: true,
+      status: "error",
+      nextRunAtMs: now + 1_800_000,
+      lastRunAtMs: now - 600_000,
+      lastRunStatus: "failed",
+      lastError: "接口响应 503",
+      lastThreadId: "thread-mon-2",
+      recentRuns: [],
+    },
+    {
+      id: "task-expired-once",
+      name: "昨日发布回顾",
+      prompt: "整理昨日发版报告",
+      backend: "codex",
+      instanceId: "codex:local",
+      model: "gpt-6.1-sol",
+      reasoningEffort: "",
+      projectId: null,
+      schedule: { kind: "once", startAtMs: now - 3_600_000, timezone: "Asia/Shanghai" },
+      enabled: false,
+      status: "completed",
+      nextRunAtMs: null,
+      lastRunAtMs: now - 3_500_000,
+      lastRunStatus: "success",
+      lastThreadId: "thread-rel-3",
+      recentRuns: [],
+    },
+  ];
+
+  const apiCalls = [];
+  const selectedThreads = [];
+  let showedConversation = 0;
+  let confirmResponses = [false, true];
+  const localInputFormat = ts => {
+    const d = new Date(ts);
+    const pad = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  let currentTasks = initialTasks;
+  const winListeners = new Map();
+  let confirmCalls = 0;
+
+  const doc = { body: el("body"), createElement: tag => el(tag), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
+  const ctx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Intl, Promise, Error, TextEncoder,
+    setTimeout, clearTimeout,
+    document: doc,
+    window: {
+      innerWidth: 1280, innerHeight: 800,
+      addEventListener: (k, fn) => { if (!winListeners.has(k)) winListeners.set(k, new Set()); winListeners.get(k).add(fn); },
+      removeEventListener: (k, fn) => winListeners.get(k)?.delete(fn),
+    },
+    element: el, button: btn, icon: n => el("span", "ui-icon", n),
+    confirmAction: async () => { confirmCalls += 1; return confirmResponses.shift() ?? true; },
+    notice() {},
+    sidebar: { projects: [{ id: "proj-elves", name: "Elves 仓库", roots: ["E:/code/Elves"] }] },
+    selectThread: id => selectedThreads.push(id),
+    showConversationPage: () => { showedConversation += 1; return true; },
+    createDateTimePicker: ({ id }) => {
+      const node = el("input", "ui-datetime");
+      if (id) node.id = id;
+      return node;
+    },
+    setDateTimeValue: (node, value) => { node.value = value; node.valueMs = Date.parse(value) || 0; },
+    setDateTimeInvalid: (node, invalid) => { if (invalid) node.setAttribute("aria-invalid", "true"); else node.removeAttribute("aria-invalid"); },
+    setDateTimePresets() {},
+    closeDateTimePicker() {},
+    formatUnifiedDateTime: ts => ts ? `T:${ts}` : "未安排",
+    formatDateTimeLocalInput: localInputFormat,
+    sessionInstanceEnabled: () => true,
+    availableSessionInstances: () => [
+      { id: "codex:local", backend: "codex", label: "Codex 本机", ready: true },
+      { id: "claude:wsl", backend: "claude", label: "Claude WSL", ready: true },
+    ],
+    loadSessionInstances: async () => {},
+    api: async (path, payload) => {
+      apiCalls.push({ path, payload });
+      if (path === "/api/read/scheduledTasks") return { ok: true, tasks: currentTasks };
+      if (path === "/api/read/models") {
+        return {
+          data: payload.instanceId === "claude:wsl"
+            ? [{ id: "claude-sonnet", displayName: "Claude Sonnet", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }]
+            : [{ id: "gpt-6.1-sol", displayName: "GPT 6.1 Sol", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+        };
+      }
+      if (path === "/api/read/scheduledTaskPreview") {
+        return { ok: true, valid: true, timezone: "Asia/Shanghai", nextRunsMs: [now + 600_000, now + 1_200_000, now + 1_800_000] };
+      }
+      return { ok: true };
+    },
+  });
+  rawVm.runInContext([displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc].map(stripModule).join("\n"), ctx);
+
+  const root = el("div");
+  doc.body.append(root);
+  const dispose = ctx.mountScheduledTasksPage(root);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  // 1) 列表渲染 3 张卡片 + 状态分段过滤 + 无匹配清除筛选
+  assert.equal(root.querySelectorAll(".scheduled-row").length, 3);
+  const statusTabs = root.querySelectorAll(".ui-segmented-item");
+  statusTabs.find(item => item.dataset.segmentedValue === "error").click();
+  assert.equal(root.querySelectorAll(".scheduled-row").length, 1, "异常筛选应只保留 1 条异常任务");
+  const searchEl = root.querySelector("#scheduled-search");
+  searchEl.value = "不存在关键词";
+  searchEl.dispatchEvent(new Event("input"));
+  assert.ok(root.querySelector(".scheduled-no-results"), "筛选无结果时应展示无匹配状态块而非空列表");
+  root.querySelector(".scheduled-no-results").querySelector("button").click();
+  assert.equal(root.querySelectorAll(".scheduled-row").length, 3, "点击清除筛选应恢复全部任务");
+
+  // 1.5) running -> active 状态转换时 is-pulse 必须被正确清理（不被 setBadgeVariant 永久残留）
+  currentTasks = initialTasks.map((t, idx) => idx === 0 ? { ...t, status: "running" } : t);
+  for (const fn of winListeners.get("elves-scheduled-tasks-changed") || []) fn();
+  await new Promise(resolve => setImmediate(resolve));
+  const firstBadge = root.querySelectorAll(".scheduled-row")[0].querySelector(".scheduled-status-badge");
+  assert.equal(firstBadge.classList.contains("is-pulse"), true, "执行中状态徽章应带脉动类");
+  currentTasks = initialTasks;
+  for (const fn of winListeners.get("elves-scheduled-tasks-changed") || []) fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(firstBadge.classList.contains("is-pulse"), false, "离开执行中状态后必须移除脉动类");
+
+  // 2) 长提示词展开/收起 + 上次会话直达 + 按钮均使用合规 variant=text 而非不存在的 ghost
+  const firstRow = root.querySelectorAll(".scheduled-row")[0];
+  const promptToggle = firstRow.querySelector(".scheduled-prompt-toggle");
+  assert.equal(promptToggle.hidden, false, "长多行提示词应提供展开按钮");
+  promptToggle.click();
+  assert.equal(firstRow.querySelector(".scheduled-row-prompt").classList.contains("is-expanded"), true);
+  const sessionBtn = firstRow.querySelector(".scheduled-session-btn");
+  assert.equal(sessionBtn.classList.contains("ui-button--text"), true, "上次会话按钮须使用合规 text 变体");
+  sessionBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(showedConversation, 1);
+  assert.deepEqual(selectedThreads, ["thread-ci-1"]);
+
+  // 3) 对已过期一次性任务点击 Switch 启用 -> 复位 Switch 并进入二级编辑页提示重设未来时间；
+  //    且切到 interval 模式时绝不泄露原 once 的过去时间戳，面包屑 h2 不嵌套在 button 内
+  root.scrollTop = 240;
+  const expiredRow = root.querySelectorAll(".scheduled-row")[2];
+  const expiredSwitch = expiredRow.querySelector(".scheduled-row-switch");
+  expiredSwitch.checked = true;
+  expiredSwitch.dispatchEvent(new Event("change"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(expiredSwitch.checked, false, "过期一次性任务不得直接打开开关");
+  assert.equal(root.querySelector(".scheduled-list-view").hidden, true, "方案 B 应隐藏列表页并进入二级表单页");
+  assert.equal(root.querySelector(".scheduled-editor").hidden, false);
+  assert.equal(root.scrollTop, 0, "进入二级表单页应滚回顶部");
+  assert.equal(apiCalls.some(c => c.path === "/api/action/toggleScheduledTask"), false);
+  assert.equal(
+    root.querySelector(".scheduled-breadcrumb-back").contains(root.querySelector(".scheduled-breadcrumb-current")),
+    false,
+    "面包屑当前页 h2 不得嵌套在返回 button 内部"
+  );
+  const modeTabs = root.querySelector(".scheduled-mode-segmented").querySelectorAll(".ui-segmented-item");
+  modeTabs.find(t => t.dataset.segmentedValue === "interval").click();
+  await new Promise(resolve => setImmediate(resolve));
+  const expiredToIntervalPreview = [...apiCalls].reverse().find(c => c.path === "/api/read/scheduledTaskPreview");
+  assert.ok(expiredToIntervalPreview.payload.schedule.startAtMs > now, "过期 once 切 interval 不得偷换回旧 once 的过去时间戳");
+
+  // 切回 once 保持未改动返回（先复位为 dirty=true 会消耗一次 confirm，这里先强制取消再确认或直接切回）
+  modeTabs.find(t => t.dataset.segmentedValue === "once").click();
+  await new Promise(resolve => setImmediate(resolve));
+  root.querySelector(".scheduled-breadcrumb-back").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(root.querySelector(".scheduled-list-view").hidden, false);
+  assert.equal(root.scrollTop, 240, "返回列表应恢复原滚动位置");
+
+  // 4) 编辑 Cron 任务回显工作日模式、切到 Cron 自动同步表达式 + 展示 2 条 recentRuns + 脏表单退出确认守卫
+  firstRow.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "编辑任务").click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(modeTabs.find(t => t.dataset.segmentedValue === "weekday").getAttribute("aria-selected"), "true", "30 9 * * 1-5 应回显为工作日模式");
+  assert.equal(root.querySelectorAll(".scheduled-history-row").length, 2, "编辑页左栏应展示历史运行记录");
+  assert.equal(root.querySelectorAll(".scheduled-preview-run").length, 3, "计划预览盒应展示 3 次未来触发时刻");
+  modeTabs.find(t => t.dataset.segmentedValue === "cron").click();
+  assert.equal(root.querySelector("#scheduled-cron").value, "30 9 * * 1-5", "从工作日切到自定义 Cron 应自动同步等效表达式");
+  modeTabs.find(t => t.dataset.segmentedValue === "weekday").click();
+
+  // 触发脏状态：取消确认时留在编辑页，确认后允许离开
+  const nameInput = root.querySelector("#scheduled-name");
+  nameInput.value = "修改后的任务名";
+  nameInput.dispatchEvent(new Event("input"));
+  assert.equal(await dispose.confirmLeave(), false, "用户取消放弃更改时导航守卫应阻止离开");
+  assert.equal(confirmCalls, 1);
+  assert.equal(await dispose.confirmLeave(), true, "用户确认放弃更改时导航守卫应放行");
+  root.querySelector(".scheduled-breadcrumb-back").click();
+  await new Promise(resolve => setImmediate(resolve));
+
+  // 5) 编辑自定义间隔任务不降级为 once，预览携带 taskId，保留原 startAtMs 锚点且显式清空 projectId 时传空串
+  const intervalRow = root.querySelectorAll(".scheduled-row")[1];
+  intervalRow.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "编辑任务").click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(modeTabs.find(t => t.dataset.segmentedValue === "interval").getAttribute("aria-selected"), "true", "自定义 120 分钟间隔编辑时不得降级为 once");
+  assert.equal(root.querySelector("#scheduled-interval-value").value, "2");
+  assert.equal(root.querySelector("#scheduled-interval-unit").value, "hours");
+  const intervalPreviewCall = [...apiCalls].reverse().find(c => c.path === "/api/read/scheduledTaskPreview");
+  assert.equal(intervalPreviewCall.payload.taskId, "task-interval", "编辑态计划预览须携带 taskId 以复用既有任务锚点校验");
+  root.querySelector("#scheduled-project").value = "";
+  root.querySelector(".scheduled-editor-actions").querySelector(".primary-button").click();
+  await new Promise(resolve => setImmediate(resolve));
+  const updateCall = apiCalls.find(c => c.path === "/api/action/updateScheduledTask");
+  assert.ok(updateCall, "编辑间隔任务应成功提交 updateScheduledTask");
+  assert.equal(updateCall.payload.task.projectId, "", "切换回独立工作区应显式传空串清空 projectId");
+  assert.equal(updateCall.payload.task.schedule.kind, "interval");
+  assert.equal(updateCall.payload.task.schedule.intervalMinutes, 120);
+  assert.equal(updateCall.payload.task.schedule.startAtMs, initialTasks[1].schedule.startAtMs, "未改首次执行时间时应保留原历史锚点");
+
+  // 6) CSS 契约：不再使用 order:-1 或 #scheduled-model 240px，且使用复合选择器避免被后置 .ui-* 覆盖
+  assert.doesNotMatch(styleCss, /\.scheduled-editor\{[^}]*order\s*:\s*-1/, "二级表单页不再使用 order:-1 列表上方挤压布局");
+  assert.doesNotMatch(styleCss, /#scheduled-model\{[^}]*240/, "执行目标 2×2 网格不再保留割裂的 240px 模型定宽");
+  assert.match(styleCss, /\.ui-segmented\.scheduled-mode-segmented\{[^}]*display:grid/, "6 模式分段须提升特指度覆盖后置 .ui-segmented");
+  assert.match(styleCss, /\.ui-input\.scheduled-cron-input\{[^}]*font-family:ui-monospace/, "Cron 输入框须提升特指度保留等宽字体");
+  assert.match(styleCss, /\.text-button\.scheduled-prompt-toggle\{[^}]*padding:0/, "展开提示按钮须提升特指度对齐左侧正文");
+  assert.match(styleCss, /\.ui-button\.scheduled-retry-btn\{[^}]*color:var\(--danger\)/, "错误重试按钮须保留危险语义色");
+  dispose();
+
+  // 7) main-navigation.js 确认弹窗重入：挂起确认期间再次切页仅更新目标且不破坏原弹窗确认
+  let resolveLeave;
+  let leaveCalls = 0;
+  const navWithGuard = await (async () => {
+    const media = { matches: false, addEventListener() {}, removeEventListener() {} };
+    const host = el("div");
+    const ws = el("div"); ws.id = "workspace";
+    const sidebarEl = el("aside"); sidebarEl.id = "session-sidebar"; ws.append(sidebarEl);
+    host.append(ws);
+    const navCtx = rawVm.createContext({
+      document: { activeElement: null },
+      requestAnimationFrame: cb => cb(),
+      element: el, button: btn, icon: n => el("span", "ui-icon", n),
+      closePopup() {}, openPopup() {}, togglePopup() {},
+      session: { transport: "desktop", capabilities: { desktopRemoteAccess: true } },
+      isAndroidContainer: () => false,
+      matchMedia: () => media,
+      __ELVES_CLIENT__: { open() {} },
+      workspace: ws,
+      openSettings: () => () => {},
+      openRemoteAccess: () => () => {},
+      openScheduledTasks: () => {
+        const d = () => {};
+        d.confirmLeave = () => {
+          leaveCalls += 1;
+          return new Promise(resolve => { resolveLeave = resolve; });
+        };
+        return d;
+      },
+      logout() {},
+    });
+    const navSrc = await readFile(new URL("../../assets/harness/features/main-navigation.js", import.meta.url), "utf8");
+    rawVm.runInContext(stripModule(navSrc) + "\nglobalThis.nav = mountMainNavigation({ workspace, openSettings, openScheduledTasks, openRemoteAccess, logout });", navCtx);
+    return navCtx.nav;
+  })();
+  navWithGuard.choose("scheduled");
+  const p1 = navWithGuard.choose("settings");
+  const p2 = navWithGuard.choose("remoteAccess");
+  assert.equal(leaveCalls, 1, "挂起确认框期间重入 choose 不得重复弹出第二个确认框");
+  assert.equal(p1, p2, "重入应复用同一挂起确认 Promise");
+  resolveLeave(true);
+  assert.equal(await p1, true);
+  assert.equal(navWithGuard.remoteAccessPage.hidden, false, "确认后应切换到最后点击的目标页");
+});
+
+
+test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最小间隔），且通用工具项原地复用节点不打断动画", async () => {
+  // 1) CSS 单波束流光语义契约：@property 进度驱动双层 no-repeat 固定宽度 11em 钟形波束 +
+  //    40em 最小周期（短行留白防频闪，长行按 max(100% + 11em, 40em) 首尾呼应）+ 轻主题微光 + WebKit 省略号/选区与暗色/reduced-motion 清理
+  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(styleCss, /@property --working-shimmer-progress\{syntax:"<number>";inherits:false;initial-value:0\}/,
+    "必须声明可插值的 @property --working-shimmer-progress");
+  const workingLabelRule = styleCss.match(/(?:^|\n)\.working-label\{([^}]+)\}/)?.[1] || "";
+  assert.ok(workingLabelRule, "应存在基础 .working-label 规则");
+  assert.match(workingLabelRule, /--working-shimmer-beam:11em/, "固定流光波束宽应为 11em");
+  assert.match(workingLabelRule, /--working-shimmer-min-cycle:40em/, "短行最小周期应为 40em 以保证休止间隔");
+  assert.match(workingLabelRule, /--working-shimmer-peak:[^;]*var\(--accent-text,var\(--accent\)\)/, "波峰微光必须混入经明暗校正的 --accent-text");
+  assert.match(workingLabelRule, /--working-shimmer-soft:[^;]*var\(--accent-text,var\(--accent\)\)/, "边缘柔光必须混入经明暗校正的 --accent-text 以免暗晕");
+  assert.match(workingLabelRule, /background-color:var\(--muted\)/);
+  assert.match(workingLabelRule, /--working-shimmer-wave:linear-gradient\(102deg,transparent 0%,[^;]*var\(--working-shimmer-peak\)[^;]*,transparent 100%\)/);
+  assert.match(workingLabelRule, /background-image:var\(--working-shimmer-wave\),var\(--working-shimmer-wave\)/);
+  assert.match(workingLabelRule, /background-size:var\(--working-shimmer-beam\) 100%,var\(--working-shimmer-beam\) 100%/);
+  assert.match(workingLabelRule, /background-repeat:no-repeat,no-repeat/, "禁止 repeat-x 以杜绝长行同行出现多个流光");
+  assert.match(workingLabelRule, /background-position:calc\(var\(--working-shimmer-progress\) \* max\(100% \+ var\(--working-shimmer-beam\),var\(--working-shimmer-min-cycle\)\) - var\(--working-shimmer-beam\)\) 0,calc\(\(var\(--working-shimmer-progress\) \+ 1\) \* max\(100% \+ var\(--working-shimmer-beam\),var\(--working-shimmer-min-cycle\)\) - var\(--working-shimmer-beam\)\) 0/);
+  assert.match(workingLabelRule, /background-clip:text/);
+  assert.match(workingLabelRule, /-webkit-background-clip:text/);
+  assert.match(workingLabelRule, /color:var\(--muted\)/, "保持可读 color 以防 WebKit 下 text-overflow:ellipsis 省略号隐形");
+  assert.match(workingLabelRule, /-webkit-text-fill-color:transparent/);
+  assert.match(workingLabelRule, /animation:working-shimmer 2\.5s linear infinite/);
+
+  assert.match(styleCss, /\.working-label::selection,\.working-label \*::selection\{-webkit-text-fill-color:var\(--selection-text\)\}/);
+  assert.match(styleCss, /@keyframes working-shimmer\{from\{--working-shimmer-progress:0\}to\{--working-shimmer-progress:1\}\}/);
+  const systemDarkRule = styleCss.match(/@media\(prefers-color-scheme:dark\)\{:root:not\(\[data-theme=light\]\) \.working-label\{([^}]+)\}\}/)?.[1] || "";
+  const explicitDarkRule = styleCss.match(/:root\[data-theme=dark\] \.working-label\{([^}]+)\}/)?.[1] || "";
+  for (const [label, rule] of [["系统暗色媒体查询", systemDarkRule], ["显式暗色主题", explicitDarkRule]]) {
+    assert.ok(rule, `${label} 必须定义暗色 .working-label 色标`);
+    assert.match(rule, /--working-shimmer-peak:[^;]*#fff[^;]*var\(--accent-text,var\(--accent\)\)/, `${label} 波峰须混入 #fff 与 --accent-text`);
+    assert.match(rule, /--working-shimmer-soft:[^;]*var\(--accent-text,var\(--accent\)\)/, `${label} 边缘柔光须使用 --accent-text`);
+  }
+  const reducedBaseRule = styleCss.match(/@media\(prefers-reduced-motion:reduce\)\{\.working-label\{([^}]+)\}\}/)?.[1] || "";
+  assert.match(reducedBaseRule, /background:none/);
+  assert.match(reducedBaseRule, /background-clip:border-box/);
+  assert.match(reducedBaseRule, /-webkit-background-clip:border-box/);
+  assert.match(reducedBaseRule, /color:var\(--muted\)/);
+  assert.match(reducedBaseRule, /-webkit-text-fill-color:currentColor/);
+  assert.match(reducedBaseRule, /animation:none/);
+  assert.match(styleCss, /\.command-group-title\.working-label\{color:var\(--muted\);-webkit-text-fill-color:transparent\}/);
+  const reducedTitleRule = styleCss.match(/@media\(prefers-reduced-motion:reduce\)\{\.command-group-title\.working-label\{([^}]+)\}/)?.[1] || "";
+  assert.match(reducedTitleRule, /color:inherit/, "减少动态效果下命令组标题应恢复 color:inherit 保留 hover 反馈");
+  assert.match(reducedTitleRule, /-webkit-text-fill-color:currentColor/);
+
+  // 2) 运行时验证 items.js 通用工具项原地复用、图标切换兜底、展开态 .tool-body 顺序及跨类型清理
+  const loaded = await loadHarnessAppSource();
+  function makeEl(tag, className = "", text = "") {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent: String(text),
+      children: [],
+      attributes: new Map(),
+      parentElement: null,
+      open: false,
+      isConnected: true,
+      get firstChild() { return this.children[0] || null; },
+      classList: {
+        add(...names) {
+          const set = new Set(node.className.split(" ").filter(Boolean));
+          for (const n of names) set.add(n);
+          node.className = [...set].join(" ");
+        },
+        contains(n) { return node.className.split(" ").filter(Boolean).includes(n); },
+      },
+      append(...kids) {
+        for (const k of kids) {
+          if (!k) continue;
+          k.parentElement = node;
+          node.children.push(k);
+        }
+      },
+      remove() {
+        if (!node.parentElement) return;
+        const idx = node.parentElement.children.indexOf(node);
+        if (idx >= 0) node.parentElement.children.splice(idx, 1);
+        node.parentElement = null;
+      },
+      replaceChildren(...kids) {
+        for (const c of node.children) c.parentElement = null;
+        node.children = [];
+        node.replaceChildrenCount = (node.replaceChildrenCount || 0) + 1;
+        node.append(...kids);
+      },
+      replaceWith(next) {
+        if (!node.parentElement) return;
+        const idx = node.parentElement.children.indexOf(node);
+        if (idx >= 0) {
+          node.parentElement.children[idx] = next;
+          next.parentElement = node.parentElement;
+          node.parentElement = null;
+        }
+      },
+      setAttribute(k, v) { node.attributes.set(k, String(v)); },
+      getAttribute(k) { return node.attributes.get(k) ?? null; },
+      removeAttribute(k) { node.attributes.delete(k); },
+      querySelector(selector) {
+        if (selector === ".tool-body") return node.children.find(c => c.classList.contains("tool-body")) || null;
+        return null;
+      },
+    };
+    return node;
+  }
+  const toolOutputCalls = [];
+  const itemsCtx = rawVm.createContext({
+    element: makeEl,
+    icon: name => makeEl("span", "ui-icon", name),
+    isSubagentItem: () => false,
+    renderSubagentItem() {},
+    claudeQuestionReplies: () => null,
+    renderClaudeQuestionReply() {},
+    transcriptEventTypes: new Set(),
+    renderTranscriptEvent() {},
+    renderActivityErrorItem() {},
+    renderImageViewItem() {},
+    renderSkillReadItem() {},
+    skillReadInfo: () => null,
+    commandText: item => item.command || "",
+    genericToolPresentation: item => ({
+      icon: item.tool === "search" ? "globe" : "tools",
+      description: item.desc || "正在调用工具",
+    }),
+    renderToolOutput(details, item) {
+      toolOutputCalls.push(item.desc || item.command || item.id);
+      details.querySelector(".tool-body")?.remove();
+      if (details.open) details.append(makeEl("div", "tool-body", item.output || item.desc || ""));
+    },
+  });
+  const itemsApi = wiredVm.runInContext(
+    `(() => {\n${loaded.moduleText("features/messages/items.js")}\nreturn { renderItem };\n})()`,
+    itemsCtx
+  );
+
+  // 首次渲染进行中通用工具项（参数顺序：item, previous, inActivity, running）
+  const details = itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "inProgress", desc: "正在读取文件 A", output: "out-1" }, null, true, true);
+  assert.equal(details.replaceChildrenCount, 1);
+  const firstSummary = details.children[0];
+  const firstDesc = firstSummary.children[1];
+  assert.equal(firstDesc.className, "tool-description working-label");
+  assert.equal(firstDesc.textContent, "正在读取文件 A");
+  assert.equal(firstSummary.title || "", "", "通用工具折叠行不再设置原生 title，避免悬停弹出默认提示框");
+  assert.equal(firstSummary.getAttribute("aria-label"), "正在读取文件 A，执行中");
+  assert.equal(details.getAttribute("aria-busy"), "true");
+
+  // 展开 details 后高频增量更新 + 运行中动态切换工具图标：
+  // 须原地复用 summary 与 description（不触发 details.replaceChildren），[summary, .tool-body] 顺序稳定且无旧 .tool-body 残留
+  details.open = true;
+  details.ontoggle();
+  assert.equal(details.children.length, 2);
+  assert.equal(details.children[1].textContent, "out-1");
+
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "search", status: "inProgress", desc: "正在搜索符号 B", output: "out-2" }, details, true, true);
+  assert.equal(details.replaceChildrenCount, 1, "高频更新进行中通用工具项不得重新 replaceChildren 打断流光动画");
+  assert.strictEqual(details.children[0], firstSummary);
+  assert.strictEqual(details.children[0].children[0].textContent, "globe", "运行中切换工具图标须原地替换为新图标");
+  assert.strictEqual(details.children[0].children[1], firstDesc);
+  assert.equal(firstDesc.textContent, "正在搜索符号 B");
+  assert.equal(firstDesc.className, "tool-description working-label");
+  assert.equal(details.children.length, 2, "展开态仅保留一份最新 .tool-body，无旧节点残留");
+  assert.equal(details.children[1].className, "tool-body");
+  assert.equal(details.children[1].textContent, "out-2");
+  // 验证 ontoggle 绑定到最新 item
+  details.ontoggle();
+  assert.equal(toolOutputCalls.at(-1), "正在搜索符号 B");
+
+  // 图标节点脱离父级或缺失 replaceWith 时，安全回落 summary.replaceChildren 仍不重建 details 与 description
+  details.genericToolView.visual.parentElement = null;
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "failed", desc: "读取文件失败" }, details, true, false);
+  assert.equal(details.replaceChildrenCount, 1);
+  assert.strictEqual(details.children[0].children[1], firstDesc);
+  assert.equal(firstDesc.className, "tool-description");
+  assert.equal(details.children[0].children[0].textContent, "warning");
+  assert.equal(details.children[0].children[2].textContent, "失败");
+  assert.equal(firstSummary.getAttribute("aria-label"), "读取文件失败，失败");
+  assert.equal(details.getAttribute("aria-busy"), "false");
+
+  // 覆盖 interrupted / unknown / completed（清空 state）终态
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "interrupted", desc: "读取已中断" }, details, true, false);
+  assert.equal(details.children[0].children[0].textContent, "stop");
+  assert.equal(details.children[0].children[2].textContent, "已中断");
+  assert.equal(firstSummary.getAttribute("aria-label"), "读取已中断，已中断");
+
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "unknown", desc: "状态待核对" }, details, true, true);
+  assert.equal(firstDesc.className, "tool-description", "unknown 状态不展示进行中流光");
+  assert.equal(details.children[0].children[2].textContent, "状态未知");
+  assert.equal(details.getAttribute("aria-busy"), "false");
+
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "completed", desc: "已读取文件 A" }, details, true, false);
+  assert.equal(details.children[0].children[2].textContent, "", "completed 终态须清空状态副标签");
+  assert.equal(firstSummary.getAttribute("aria-label"), "已读取文件 A");
+  assert.equal(firstSummary.title || "", "");
+
+  // 首位节点非 view.summary 时（summaryAttached === false）必须安全重建
+  details.children.unshift(makeEl("div", "stray"));
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "inProgress", desc: "恢复重建" }, details, true, true);
+  assert.equal(details.replaceChildrenCount, 2, "首位节点异常时须重建 summary 恢复正确结构");
+  assert.equal(details.children[0].tagName, "SUMMARY");
+  assert.equal(details.getAttribute("aria-busy"), "true");
+
+  // 跨类型从 genericTool 切至 commandExecution 再切回：清理 genericToolView 与 aria-busy
+  itemsApi.renderItem({ id: "tool-1", type: "commandExecution", status: "completed", command: "ls -la" }, details, true, false);
+  assert.equal(details.genericToolView, null);
+  assert.equal(details.getAttribute("aria-busy"), null, "跨类型切换为非 genericTool 时不得残留 aria-busy");
+  itemsApi.renderItem({ id: "tool-1", type: "mcpToolCall", tool: "read", status: "inProgress", desc: "切回通用工具" }, details, true, true);
+  assert.ok(details.genericToolView);
+  assert.equal(details.children[0].children[1].className, "tool-description working-label");
+});
+
+
+test("流式输出优化（阶段 2）：StreamTextPacer 自适应匀吐、代理对保护、8 帧快排、切回/切标签不重播与清理", async () => {
+  const {
+    clearStreamPacer, dropStreamPacerKey, flushStreamPacer, pruneStreamPacer,
+    seedStreamPacerFromTurns, setStreamPacerTickHandler,
+    stepStreamPacerForTest, streamPacerRenderState, syncStreamText
+  } = await import("../../assets/harness/features/conversation/stream-pacer.js");
+
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  let reduced = false;
+  let ticks = 0;
+  let lastDirtyKeys = null;
+  globalThis.matchMedia = () => ({ matches: reduced, addEventListener() {}, removeEventListener() {} });
+  globalThis.document = { hidden: false, addEventListener() {} };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  setStreamPacerTickHandler(keys => { ticks++; lastDirtyKeys = keys; });
+
+  try {
+    clearStreamPacer();
+    // 1) 大突发块分帧平滑推进，且绝不劈裂 UTF-16 Emoji 代理对
+    const burst = "你好世界🚀".repeat(25);
+    const first = syncStreamText("t1:m1", burst, { running: true });
+    assert.ok(first.text.length > 0 && first.text.length < burst.length, "大突发块首帧应只展示第一拍并排队匀吐");
+    assert.equal(first.streaming, true);
+    assert.equal(first.active, true);
+    const lastCode = first.text.charCodeAt(first.text.length - 1);
+    assert.ok(!(lastCode >= 0xd800 && lastCode <= 0xdbff), "切分游标不得停在 UTF-16 高代理项上");
+
+    // 推进若干帧后逐渐追上全文
+    let guard = 0;
+    while (stepStreamPacerForTest(16.67) && guard++ < 60) {}
+    assert.ok(ticks > 0);
+    const caughtUp = syncStreamText("t1:m1", burst, { running: true });
+    assert.equal(caughtUp.text, burst);
+
+    // 2) 收到完成态时若尚有积压，在 <= 8 帧内快排收尾，最终退出流式态
+    const more = burst + "收尾内容".repeat(40);
+    syncStreamText("t1:m1", more, { running: true });
+    const draining = syncStreamText("t1:m1", more, { running: false });
+    assert.equal(draining.streaming, true);
+    let drainFrames = 0;
+    while (stepStreamPacerForTest(16.67) && drainFrames < 20) drainFrames++;
+    assert.ok(drainFrames <= 8, `结束快排应在 <= 8 帧内完成，实际 ${drainFrames}`);
+    const settled = syncStreamText("t1:m1", more, { running: false });
+    assert.equal(settled.text, more);
+    assert.equal(settled.streaming, false);
+    assert.equal(streamPacerRenderState("t1:m1").displayedLength, -1);
+
+    // 3) 切回已在后台流式输出的会话时，seedStreamPacerFromTurns 直接从当前全文起步，绝不重播打字机
+    clearStreamPacer();
+    const existingText = "后台已经累计了很长一段正文。".repeat(20);
+    const restoredTurns = new Map([["t2", {
+      id: "t2",
+      status: "inProgress",
+      items: [
+        { id: "m2", type: "agentMessage", status: "inProgress", text: existingText },
+        { id: "r2", type: "reasoning", status: "inProgress", content: ["折叠态思考不应预种入游标"] }
+      ]
+    }]]);
+    seedStreamPacerFromTurns(restoredTurns);
+    assert.equal(streamPacerRenderState("t2:r2").displayedLength, -1,
+      "折叠态思考不得在 seedStreamPacerFromTurns 中预种入，避免后续展开 seedIfNew 失效");
+    const afterReturn = syncStreamText("t2:m2", existingText, { running: true });
+    assert.equal(afterReturn.text, existingText, "切回活跃会话不得从第 0 字重播打字机");
+    assert.equal(afterReturn.active, false);
+    // 切回后新到达的增量才做平滑推进
+    const appended = existingText + "这是切回后新到的大段补充内容。".repeat(8);
+    const afterDelta = syncStreamText("t2:m2", appended, { running: true });
+    assert.ok(afterDelta.text.length >= existingText.length && afterDelta.text.length < appended.length);
+    // 已展示前缀不变、未展示尾部发生等长修订时必须同步更新 targetText，并透传 dirtyKeys 给 onTick
+    const shownLen = afterDelta.text.length;
+    const sameLenRevised = afterDelta.text + "X".repeat(appended.length - shownLen);
+    syncStreamText("t2:m2", sameLenRevised, { running: true });
+    lastDirtyKeys = null;
+    stepStreamPacerForTest(16.67);
+    assert.deepEqual(lastDirtyKeys, ["t2:m2"], "stepFrame 应向 onTick 传递脏 key 列表以支持局部刷新快路径");
+    assert.equal(flushStreamPacer(), true);
+    assert.equal(syncStreamText("t2:m2", sameLenRevised, { running: true }).text, sameLenRevised,
+      "未展示尾部发生等长修订时必须同步吐出修订后的新文本");
+
+    // 5) 后台标签页（document.hidden = true）接收流式增量时保持游标同步，切回前台绝不从第 0 字重播
+    clearStreamPacer();
+    globalThis.document.hidden = true;
+    const bgText = "后台标签页已经累计的流式内容。".repeat(15);
+    const bgSnap = syncStreamText("t-bg:m1", bgText, { running: true });
+    assert.equal(bgSnap.text, bgText);
+    assert.equal(bgSnap.active, false);
+    globalThis.document.hidden = false;
+    const fgSame = syncStreamText("t-bg:m1", bgText, { running: true });
+    assert.equal(fgSame.text, bgText, "后台切回前台时不得把已展示正文从第 0 字重播");
+    const fgMore = bgText + "回到前台后的新一段增量内容。".repeat(8);
+    const fgDelta = syncStreamText("t-bg:m1", fgMore, { running: true });
+    assert.ok(fgDelta.text.length >= bgText.length && fgDelta.text.length < fgMore.length,
+      "切回前台后仅对新增尾段平滑推进");
+
+    // 6) dropStreamPacerKey 与 pruneStreamPacer 精准清理收起/过期的条目标记
+    syncStreamText("t-keep:m1", "保留条目", { running: true });
+    syncStreamText("t-drop:m2", "收起条目", { running: true });
+    dropStreamPacerKey("t-drop:m2");
+    assert.equal(streamPacerRenderState("t-drop:m2").displayedLength, -1);
+    assert.ok(streamPacerRenderState("t-keep:m1").displayedLength >= 0);
+    pruneStreamPacer(new Set(["t-keep:m1"]));
+    assert.equal(streamPacerRenderState("t-bg:m1").displayedLength, -1);
+    assert.ok(streamPacerRenderState("t-keep:m1").displayedLength >= 0);
+
+    // 7) 系统开启 prefers-reduced-motion: reduce 时自动旁路直出
+    clearStreamPacer();
+    reduced = true;
+    const direct = syncStreamText("t3:m3", burst, { running: true });
+    assert.equal(direct.text, burst, "减少动态效果开启时必须零延迟直出全文");
+    assert.equal(direct.active, false);
+  } finally {
+    clearStreamPacer();
+    setStreamPacerTickHandler(null);
+    globalThis.matchMedia = prevMatchMedia;
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+});
+
+
+test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 流式链接/星号稳定器与顶层分块等价性", async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = { addEventListener() {}, querySelectorAll: () => [] };
+  globalThis.window = { dispatchEvent() {}, addEventListener() {} };
+  try {
+    const { marked, Marked, Renderer } = await import("../../assets/harness/vendor/marked.esm.js");
+    const { createMarkdownRenderer } = await import("../../assets/harness/markdown-renderer.js");
+    const { stabilizeStreamingMarkdown } = await import("../../assets/harness/markdown.js");
+    const mockPurify = () => ({ addHook() {}, sanitize: s => s });
+    const { markdown, markdownBlocks } = createMarkdownRenderer({ marked, Marked, Renderer, createDOMPurify: mockPurify });
+
+    // D6：8 类高频中文标点/行内代码/链接/符号相邻 ** 与 ~~ 全部正确渲染，且同句双组不反向加粗
+    assert.equal(markdown("把**`650ms`**改为直推").trim(), "<p>把<strong><code>650ms</code></strong>改为直推</p>");
+    assert.equal(markdown("参见**[DESIGN.md](https://example.com)**文档").trim(),
+      '<p>参见<strong><a href="https://example.com/" target="_blank" rel="noopener noreferrer">DESIGN.md</a></strong>文档</p>');
+    assert.equal(markdown("出现**“卡顿 → 整块跳出”**现象").trim(), "<p>出现<strong>“卡顿 → 整块跳出”</strong>现象</p>");
+    assert.equal(markdown("包括**A（说明）**和**B：**结束").trim(), "<p>包括<strong>A（说明）</strong>和<strong>B：</strong>结束</p>");
+    assert.equal(markdown("支持**100%**兼容，延迟**< 2ms**完成").trim(), "<p>支持<strong>100%</strong>兼容，延迟<strong>&lt; 2ms</strong>完成</p>");
+    assert.equal(markdown("这是**(26.1120)**").trim(), "<p>这是<strong>(26.1120)</strong></p>");
+    assert.equal(markdown("保留~~「旧方案」~~继续").trim(), "<p>保留<del>「旧方案」</del>继续</p>");
+    assert.equal(markdown("这是***三重强调：***后续").trim(), "<p>这是<strong><em>三重强调：</em></strong>后续</p>");
+    // 负向保护：不误伤纯英文数学、中文夹杂幂运算/解包调用、空格星号、行内代码与转义
+    assert.equal(markdown("数学 x**(a+b)**y 保持原样").trim(), "<p>数学 x**(a+b)**y 保持原样</p>");
+    assert.equal(markdown("计算 2**(n) 和 2**(m)").trim(), "<p>计算 2**(n) 和 2**(m)</p>");
+    assert.equal(markdown("求x**(a+b)**的导数").trim(), "<p>求x**(a+b)**的导数</p>");
+    assert.equal(markdown("调用 fn(**a) 和 fn(**b)").trim(), "<p>调用 fn(**a) 和 fn(**b)</p>");
+    assert.equal(markdown("空格 2 ** 3 ** 4 保持原样").trim(), "<p>空格 2 ** 3 ** 4 保持原样</p>");
+    assert.equal(markdown("代码 `**原样**` 保持").trim(), "<p>代码 <code>**原样**</code> 保持</p>");
+    assert.equal(markdown("转义 \\*\\*“原样”\\*\\* 保持").trim(), "<p>转义 **“原样”** 保持</p>");
+    assert.equal(markdown("把**`` `a` ``**改掉").trim(), "<p>把<strong><code>`a`</code></strong>改掉</p>");
+    assert.equal(markdown("这是**“外层 **内层**”**结束").trim(),
+      "<p>这是<strong>“外层 <strong>内层</strong>”</strong>结束</p>");
+    // 第二轮审查静态边界：链接内星号、自动链接、标点后置嵌套强调与非 BMP 扩展 B 区汉字
+    assert.equal(markdown("中文**[a**b](https://a.com)**").trim(),
+      '<p>中文<strong><a href="https://a.com/" target="_blank" rel="noopener noreferrer">a**b</a></strong></p>');
+    assert.equal(markdown("中文**<https://a.com/**>**").trim(),
+      '<p>中文<strong><a href="https://a.com/**" target="_blank" rel="noopener noreferrer">https://a.com/**</a></strong></p>');
+    assert.equal(markdown("测试**(**a**)**").trim(), "<p>测试<strong>(<strong>a</strong>)</strong></p>");
+    assert.equal(markdown("𠀀**(a)**").trim(), "<p>𠀀<strong>(a)</strong></p>");
+
+    // D5 = L1（Codex App 原版）：未闭合网页链接、相对路径、file:/// 路径与行内/行首图片在闭合前暂隐，闭合后放行
+    assert.equal(stabilizeStreamingMarkdown("查看 [产品规范](https://github.com/junxin367/Elves/blob/main/DESIGN.md"), "查看 ");
+    assert.equal(stabilizeStreamingMarkdown("查看 [产品规范](https://github.com/junxin367/Elves/blob/main/DESIGN.md)"),
+      "查看 [产品规范](https://github.com/junxin367/Elves/blob/main/DESIGN.md)");
+    assert.equal(stabilizeStreamingMarkdown("位于 [items.js](assets/harness/features/messages/items.js#L196"), "位于 ");
+    assert.equal(stabilizeStreamingMarkdown("位于 [media.js](file:///E:/code/junes/github/CodexPlusPlus/assets/harness/features/messages/media.js#L192"), "位于 ");
+    assert.equal(stabilizeStreamingMarkdown("图片\n![alt](https://example.com/a.png"), "图片\n");
+    assert.equal(stabilizeStreamingMarkdown("图标 ![alt](https://example.com/a"), "图标 ");
+    assert.equal(stabilizeStreamingMarkdown("图标 ![alt](https://example.com/a.png)"), "图标 ![alt](https://example.com/a.png)");
+    // 行尾数组下标直放；独立 `[label]` 紧贴流式末尾时参考 Codex App vNuC 暂隐，防下一帧收到 `(` 时 2 行↔1 行回跳
+    assert.equal(stabilizeStreamingMarkdown("参见 JSON[0]"), "参见 JSON[0]");
+    assert.equal(stabilizeStreamingMarkdown("注意 [NOTE] 后续"), "注意 [NOTE] 后续");
+    assert.equal(stabilizeStreamingMarkdown("查看 [产品规范]"), "查看 ");
+    assert.equal(stabilizeStreamingMarkdown("查看 [产品规范] 继续"), "查看 [产品规范] 继续");
+    assert.equal(stabilizeStreamingMarkdown("查看 [产品规范]("), "查看 ");
+    assert.equal(stabilizeStreamingMarkdown("注意 \\` 符号，查看 [产品规范](https://example.com"), "注意 \\` 符号，查看 ",
+      "同行转义反引号不得误开启行内代码并阻断未闭合链接暂隐");
+    // 会话正文禁用 Setext 标题（lheading），避免流式段落后吐出 `-` / `---` 时被瞬间吞并成单行 <h2> 再裂开；
+    // 独立 Markdown 文件预览（fileDocument: true）继续保留标准 Setext 标题。
+    assert.doesNotMatch(markdown("说明段落\n---"), /<h2\b/, "会话正文不得把段落后紧跟的 --- 解析为 Setext h2");
+    assert.match(markdown("说明段落\n---"), /<p>说明段落<\/p>[\s\S]*<hr\s*\/?>/);
+    assert.match(markdown("文档标题\n===", [], { fileDocument: true }), /<h1\b[^>]*>文档标题<\/h1>/,
+      "文件预览文档保留标准 Setext 标题");
+    // 裸本地路径尾部不完整行号暂隐防微闪，但不误伤带协议的 HTTP URL
+    assert.equal(stabilizeStreamingMarkdown("参见 assets/harness/features/messages/media.js#L"),
+      "参见 assets/harness/features/messages/media.js");
+    assert.equal(stabilizeStreamingMarkdown("参见 assets/harness/features/messages/media.js#L192"),
+      "参见 assets/harness/features/messages/media.js#L192");
+    assert.equal(stabilizeStreamingMarkdown("参见 https://example.com/foo/bar.js:"),
+      "参见 https://example.com/foo/bar.js:");
+    assert.equal(stabilizeStreamingMarkdown("参见 https://example.com/foo/bar.js#L"),
+      "参见 https://example.com/foo/bar.js#L");
+    // 流式未闭合 ** / ~~ 自动补全，同时严格避免把纯文字 **（Glob/幂运算/解包/列举/URL/缩进代码）误判为加粗
+    assert.equal(markdown(stabilizeStreamingMarkdown("出现**“正在生成")).trim(), "<p>出现<strong>“正在生成</strong></p>");
+    assert.equal(markdown(stabilizeStreamingMarkdown("请看 **粗体 *斜体*")).trim(), "<p>请看 <strong>粗体 <em>斜体</em></strong></p>");
+    assert.equal(markdown(stabilizeStreamingMarkdown("请看 **粗体*")).trim(), "<p>请看 <strong>粗体</strong></p>");
+    assert.equal(markdown(stabilizeStreamingMarkdown("数值 5** 和 **未闭合")).trim(), "<p>数值 5** 和 <strong>未闭合</strong></p>");
+    assert.equal(stabilizeStreamingMarkdown("如 \\` 字符后 **未闭合"), "如 \\` 字符后 **未闭合**",
+      "autoCloseLineDelimiter 不得将转义反引号误判为行内代码起点");
+    assert.equal(stabilizeStreamingMarkdown("**未闭合 \\` 后半*"), "**未闭合 \\` 后半**",
+      "countStandaloneSingleStars 不得将转义反引号误判为行内代码起点");
+    assert.equal(stabilizeStreamingMarkdown("**bold \\*** and more"), "**bold \\*** and more",
+      "转义 \\* 后紧跟的 ** 是有效闭合定界符，不得重复补全");
+    assert.equal(stabilizeStreamingMarkdown("~~strike \\~~~ and more"), "~~strike \\~~~ and more",
+      "转义 \\~ 后紧跟的 ~~ 是有效闭合定界符，不得重复补全");
+    assert.equal(stabilizeStreamingMarkdown("**bold \\**more"), "**bold \\**more",
+      "转义 \\* 后紧跟的未转义单 * 须计入单星奇偶，避免拆裂外层加粗");
+    assert.equal(stabilizeStreamingMarkdown("**bold \\**"), "**bold \\***",
+      "转义 \\* 后的末尾半星 * 须合并补单 * 而非追加 **");
+    assert.equal(stabilizeStreamingMarkdown("**https://example.com/**"), "**https://example.com/**",
+      "已打开 ** 时裸 URL 末尾的闭合 ** 不得被 URL 跳扫吞掉");
+    assert.equal(stabilizeStreamingMarkdown("~~https://example.com/~~"), "~~https://example.com/~~",
+      "已打开 ~~ 时裸 URL 末尾的闭合 ~~ 不得被 URL 跳扫吞掉");
+    assert.equal(stabilizeStreamingMarkdown("**https://example.com** 说明"), "**https://example.com** 说明",
+      "裸 URL 紧跟闭合 ** 后不得在行尾重复追加 **");
+    assert.equal(stabilizeStreamingMarkdown("参考 https://example.com/foo，**未闭合"), "参考 https://example.com/foo，**未闭合**",
+      "裸 URL 跳扫必须在中文全角标点前截止，不得吞掉后续未闭合 **");
+    assert.equal(stabilizeStreamingMarkdown("注意孤立反引号 `\n\n请看 [产品规范](https://example.com"), "注意孤立反引号 `\n\n请看 ",
+      "跨空行段落分隔须重置未闭合行内反引号状态，不得阻断后续段落的流式链接暂隐");
+    assert.equal(stabilizeStreamingMarkdown("Error: unexpected ` token\n\n**正在生成"), "Error: unexpected ` token\n\n**正在生成**",
+      "跨空行段落分隔须重置未闭合行内反引号状态，不得阻断后续段落的 ** 自动补全");
+    for (const literalLine of [
+      "读取 src/**/*.ts 文件",
+      "匹配 **/*.js 目录",
+      "检查 assets/**/media.js",
+      "算力 10**6 次",
+      "公式 a**2 + b",
+      "x**(a+b)**2",
+      "(a+b)**n",
+      "调用 fn(**args)",
+      "fn(a, **k",
+      "fn(a, **kwargs)",
+      "fn(a, **b)",
+      "传入 **kwargs 参数",
+      "中文：**kwargs",
+      "中文：**kwargs_extra",
+      "传入 **args_list",
+      "int **ptr = NULL;",
+      "char **argv",
+      "void **pp = &p;",
+      "中文：int **ptr = NULL;",
+      "| 指针 | int **ptr |",
+      "- int **ptr",
+      "> int **ptr",
+      "常见指针 **p、**q",
+      "这里有 **ptr 和 *r",
+      "约 ~~100",
+      "中文~~100",
+      "说明 **、~~ 等符号",
+      "    const x = a**2",
+      "参见 [glob](https://example.com/**)"
+    ]) {
+      assert.equal(stabilizeStreamingMarkdown(literalLine), literalLine, `流式稳定器不得补全纯文本星号/波浪线: ${literalLine}`);
+      const rendered = markdown(stabilizeStreamingMarkdown(literalLine));
+      assert.ok(!rendered.includes("<strong>") && !rendered.includes("<del>"),
+        `纯文本星号/波浪线不得渲染为加粗或删除线: ${literalLine} => ${rendered}`);
+    }
+    assert.ok(!stabilizeStreamingMarkdown("中文**(a)***").includes("*****"), "末尾已有 *** 时不得拼接为 *****");
+    assert.equal(stabilizeStreamingMarkdown("```js\nconst a = [1, 2"), "```js\nconst a = [1, 2");
+    assert.equal(stabilizeStreamingMarkdown("多行 `code\narr[0"), "多行 `code\narr[0");
+    assert.equal(stabilizeStreamingMarkdown("`multi-line\ncode [unclosed` and done"),
+      "`multi-line\ncode [unclosed` and done", "跨行行内代码在末行闭合后不得误裁代码内部方括号");
+    assert.equal(stabilizeStreamingMarkdown("``multi-line\n[a](b`` ok"),
+      "``multi-line\n[a](b`` ok", "双反引号跨行代码在末行闭合后不得误裁");
+    assert.equal(stabilizeStreamingMarkdown("- [x] 已完成任务"), "- [x] 已完成任务");
+    assert.equal(stabilizeStreamingMarkdown("数组 items[0] 正常"), "数组 items[0] 正常");
+
+    // 顶层分块解析器与整文解析完全等价（含引用式链接与跳过 def 空块）
+    const doc = "第一段含 [参考][ref1]\n\n```js\nconst x = 1;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n[ref1]: https://example.com";
+    const blockPlan = markdownBlocks(doc);
+    assert.equal(blockPlan.blocks.length, 3);
+    assert.equal(blockPlan.blocks.map(b => b.renderHtml()).join("\n"), markdown(doc).trim().replace(/\n+/g, "\n"));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
