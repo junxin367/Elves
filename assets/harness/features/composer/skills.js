@@ -138,9 +138,17 @@ export function scheduleCatalogRefresh() {
   if (deadlines.length) setCatalogRefreshTimer(setTimeout(refreshCachedCatalogs, Math.max(0, Math.min(...deadlines) - time)));
 }
 
-export function refreshCachedCatalogs() {
+export function refreshCachedCatalogs({ deferMs = 0 } = {}) {
   stopCatalogRefresh();
   if (!session || pageLeaving || document.hidden || navigator.onLine === false) return;
+  if (Number.isFinite(deferMs) && deferMs > 0) {
+    // 切回前台或重连恢复瞬间错峰延后后台目录刷新，让 /api/session、sidebar、history 先完成首屏读取；
+    // 复用统一 catalogRefreshTimer，切后台或断网时由 stopCatalogRefresh 自动清理。
+    setCatalogRefreshTimer(setTimeout(() => {
+      refreshCachedCatalogs();
+    }, deferMs));
+    return;
+  }
   if (modelsLoadedAt) void loadModels().catch(() => {});
   syncBackendSkills();
   scheduleCatalogRefresh();

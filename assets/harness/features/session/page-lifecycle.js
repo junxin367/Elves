@@ -111,7 +111,8 @@ function resumePage({ fromVisibility = false } = {}) {
   if (!session) { retryConnectionRecovery(); return; }
   if (!wasLeaving) return;
   if (!fromVisibility && !document.hidden) resumedFromLeaveVisible = true;
-  refreshCachedCatalogs();
+  // 回前台瞬间错峰延后非首屏 models/skills 刷新，避免与 /api/session 及主会话补读并发抢占通道。
+  refreshCachedCatalogs({ deferMs: 1200 });
   syncClaudeUsage();
   syncComposerMetrics();
   syncActivityTimer();
@@ -148,7 +149,7 @@ export function retryConnectionRecovery({ suppressStreamErrors = false, recovery
     return;
   }
   void recoverQuestionReceipts();
-  refreshCachedCatalogs();
+  refreshCachedCatalogs({ deferMs: 1200 });
   ensureStream({ suppressErrors: suppressStreamErrors });
   void withRecoveryErrorSilence(() => refreshConnectedSession())
     .catch(() => {});

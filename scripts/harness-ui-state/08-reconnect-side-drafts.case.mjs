@@ -263,7 +263,7 @@ for (const source of ["online", "manual"])
       assert.equal(h.calls.length, before + 1);
       assert.equal(h.calls.at(-1).path, "/api/session");
       assert.equal(h.calls.at(-1).time, 17000, "不能等到47000毫秒的旧退避截止时间");
-      assert.equal(h.indicator.textContent, "正在探测…");
+      assert.equal(h.indicator.textContent, "连接中断", "静默探测期间应保持当前状态显示，不切换为正在探测…");
       assert.equal(h.indicator.disabled, true);
       assert.equal(h.indicator.attributes.get("aria-busy"), "true");
       assert.equal(h.catalogReads.length, 0);

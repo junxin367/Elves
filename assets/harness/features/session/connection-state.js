@@ -62,11 +62,12 @@ export function setConnectionLatencyRefresh(value) { return connectionLatencyRef
 export const channelRtts = new Map();
 // 用户要求简化连接状态的悬停说明，只保留延迟含义和点击操作。
 export const connectionRttDescription = "连接往返延迟，点击探测并刷新会话。";
-export function cancelConnectionProbe() {
-  connectionLatencyFloor = ++connectionLatencyVersion;
-  channelRtts.clear();
+export function cancelConnectionProbe({ preserveDisplay = false } = {}) {
   sessionRequest?.controller.abort();
   sessionRequest = null;
+  if (preserveDisplay) return;
+  connectionLatencyFloor = ++connectionLatencyVersion;
+  channelRtts.clear();
   connectionRtt = null;
 }
 export function currentChannelMeasurements() {
@@ -111,17 +112,18 @@ export function renderConnectionIndicator() {
   const reconnecting = typeof connectionReconnecting === "boolean" && connectionReconnecting;
   node.disabled = probing;
   node.setAttribute("aria-busy", String(probing));
-  renderConnectionLatency(node, { connected, measured, measurements, dual, probing, reconnecting });
+  renderConnectionLatency(node, { connected, measured, measurements, dual, reconnecting });
 }
-function renderConnectionLatency(node, { connected, measured, measurements, dual, probing = false, reconnecting = false }) {
+function renderConnectionLatency(node, { connected, measured, measurements, dual, reconnecting = false }) {
   const ready = measurement => measurement?.status === "ready"
     && Number.isFinite(measurement.milliseconds) && measurement.milliseconds >= 0;
   if (dual) {
     const rows = measurements.map(({ name, measurement }) => {
       const row = document.createElement("span");
-      // 软重连宽限期内双通道统一以中性 pending 展示“重连中…”/“正在探测…”，避免残留过期绿色延迟掩盖重连状态。
-      const status = !connected ? probing ? "正在探测…" : "连接中断"
-        : reconnecting ? (probing ? "正在探测…" : "重连中…")
+      // 用户要求探测改为静默探测（不切换“正在探测…”，保持当前延迟/重连/断连显示），后台照常探测；
+      // 软重连宽限期内双通道统一以中性 pending 展示“重连中…”，避免残留过期绿色延迟掩盖重连状态。
+      const status = !connected ? "连接中断"
+        : reconnecting ? "重连中…"
         : ready(measurement) ? formatDurationMs(measurement.milliseconds)
         : measurement?.status === "unavailable" ? "暂不可用" : "测量中…";
       const cls = !connected ? "unavailable"
@@ -133,8 +135,9 @@ function renderConnectionLatency(node, { connected, measured, measurements, dual
     });
     node.replaceChildren(...rows);
   } else {
-    node.textContent = !connected ? probing ? "正在探测…" : "连接中断 · 自动重连"
-      : reconnecting ? (probing ? "正在探测…" : "重连中…")
+    // 用户要求单通道硬断连使用短描述“连接中断”（与双通道一致），且探测全程静默不切“正在探测…”。
+    node.textContent = !connected ? "连接中断"
+      : reconnecting ? "重连中…"
       : measured ? formatDurationMs(measured.milliseconds) : "连接中…";
   }
   const online = !reconnecting && (dual ? connected && measurements.some(({ measurement }) => ready(measurement)) : !!measured);

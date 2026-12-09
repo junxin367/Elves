@@ -65,6 +65,7 @@ const TRANSCRIPT_PROJECTION_VERSION: u8 = 12;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
+const AUTH_FAILURE_COOLDOWN_TTL: Duration = Duration::from_secs(60);
 // agy 更新（用户要求 2026-12-05：启动程序时更新一次，之后空闲时更新）：服务启动后延迟 20 秒开始；
 // 之后不再固定间隔轮询，由 `agy_update` 按各实例的下次到期时间决定休眠多久（检查间隔与空闲规则见该模块文档）。
 #[cfg(not(test))]
@@ -388,6 +389,20 @@ impl CachedCommands {
         };
         self.at.elapsed() < ttl
     }
+
+    fn has_usable_snapshot(&self) -> bool {
+        self.supports_native_goal.is_some() || !self.commands.is_empty()
+    }
+}
+
+/// 记录实例最近一次 ACP 鉴权失败（如未登录 `Authentication required`）的短时冷却快照：
+/// 同一 `account_scope` 下 60s 内非强制目录探测直接短路返回原错，避免重连时反复冷启 `agy acp` 耗时 4~5s；
+/// 账号范围变化、显式 `force` 刷新、CLI 更新或探测成功时立即失效。
+#[derive(Clone)]
+struct AuthFailureCooldown {
+    at: Instant,
+    account_scope: String,
+    error: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -850,6 +865,8 @@ pub(crate) struct Antigravity {
     /// 统一实例模型目录三层 SWR 协调器（托管 L1 内存、精确 `fresh_until`、L2 持久化、`epoch` 与 RAII 单飞刷新）。
     catalog_store: crate::model_catalog_cache::InstanceCatalogStore<CachedCatalog>,
     command_catalogs: Mutex<HashMap<(String, String), CachedCommands>>,
+    auth_failure_cooldowns: Mutex<HashMap<String, AuthFailureCooldown>>,
+    skills_refresh_inflight: std::sync::Mutex<HashSet<(String, String)>>,
     /// 按实例记录 `agy acp` `initialize` 实测是否宣告 `sessionCapabilities.fork`，用于会话视图快速回填。
     fork_support: Mutex<HashMap<String, bool>>,
     /// 按实例记录 `agy acp` `initialize` 实测是否同时宣告 `sessionCapabilities.fork` 与 `_meta.antigravity.systemPrompt.append`。
@@ -1057,6 +1074,8 @@ impl Antigravity {
             requests: Mutex::new(HashMap::new()),
             catalog_store,
             command_catalogs: Mutex::new(HashMap::new()),
+            auth_failure_cooldowns: Mutex::new(HashMap::new()),
+            skills_refresh_inflight: std::sync::Mutex::new(HashSet::new()),
             fork_support: Mutex::new(HashMap::new()),
             side_support: Mutex::new(HashMap::new()),
             side_presence: std::sync::Mutex::new(sides::SidePresenceTracker::default()),
@@ -1343,6 +1362,7 @@ impl Antigravity {
             .lock()
             .await
             .retain(|(instance, _), _| instance != instance_id);
+        self.auth_failure_cooldowns.lock().await.remove(instance_id);
         self.fork_support.lock().await.remove(instance_id);
         self.side_support.lock().await.remove(instance_id);
         {

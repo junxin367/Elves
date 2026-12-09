@@ -65,7 +65,7 @@ export function readConnectionSession(signal, recoveryObservation = undefined, {
   if (signal?.aborted) abort();
   else signal?.addEventListener("abort", abort, { once: true });
   const request = { deviceId, source, nativeVersion, connectionVersion, pollVersion, networkGeneration, controller,
-    recoveryGeneration, resourcePriority, apiStarted: false, releasePriority: null, promise: null };
+    startedAt: Date.now(), recoveryGeneration, resourcePriority, apiStarted: false, releasePriority: null, promise: null };
   request.promise = (async () => {
       let expected = recoveryObservation;
       if (expected === undefined) {

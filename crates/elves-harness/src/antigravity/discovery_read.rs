@@ -877,6 +877,19 @@ impl Antigravity {
         };
 
         let account = self.quota_identity(config).await;
+        if !force {
+            let mut cooldowns = self.auth_failure_cooldowns.lock().await;
+            if let Some(entry) = cooldowns.get(&inst_id) {
+                if entry.at.elapsed() < AUTH_FAILURE_COOLDOWN_TTL
+                    && entry.account_scope == account.scope
+                {
+                    return Err(anyhow::anyhow!("{}", entry.error));
+                }
+                cooldowns.remove(&inst_id);
+            }
+        } else {
+            self.auth_failure_cooldowns.lock().await.remove(&inst_id);
+        }
         let catalog_epoch = self.catalog_store.epoch();
         let service = self.clone();
         let config_owned = config.clone();
@@ -1007,13 +1020,26 @@ impl Antigravity {
                 });
             };
 
-            if outcome.as_ref().is_err_and(acp::needs_login) {
+            if let Err(err) = &outcome
+                && acp::needs_login(err)
+            {
                 service
                     .update_quota_identity(&config_owned, Some((&account.scope, None, None, true)))
                     .await;
+                service.auth_failure_cooldowns.lock().await.insert(
+                    inst_id.clone(),
+                    AuthFailureCooldown {
+                        at: Instant::now(),
+                        account_scope: account.scope.clone(),
+                        error: err.to_string(),
+                    },
+                );
             }
             let (catalog, cmds) = match outcome {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    service.auth_failure_cooldowns.lock().await.remove(&inst_id);
+                    pair
+                }
                 Err(err) => {
                     spawn_cleanup(client, temp_session_id, service.clone(), config_owned);
                     return Err(err);
@@ -1290,14 +1316,99 @@ impl Antigravity {
         self.models_in(c.config, &c.cwd, force).await
     }
 
+    /// 后台 SWR 刷新指定 `(instance_id, cwd)` 的 Antigravity 命令/Skill 目录，
+    /// 通过 `skills_refresh_inflight` RAII 单飞去重，避免多端并发触发重复冷启 `agy acp`。
+    fn refresh_skills_in_background(self: &Arc<Self>, config: &EnvConfig, cwd: &str) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let key = (
+            config.instance_id(),
+            Self::command_catalog_cwd_key(config, cwd),
+        );
+        {
+            let mut inflight = self
+                .skills_refresh_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !inflight.insert(key.clone()) {
+                return;
+            }
+        }
+        struct InflightGuard {
+            service: Arc<Antigravity>,
+            key: (String, String),
+        }
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                self.service
+                    .skills_refresh_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.key);
+            }
+        }
+        let guard = InflightGuard {
+            service: self.clone(),
+            key,
+        };
+        let service = self.clone();
+        let cfg = config.clone();
+        let cwd_owned = cwd.to_owned();
+        runtime.spawn(async move {
+            let _guard = guard;
+            let _ = service
+                .probe_catalog_with_options(&cfg, &cwd_owned, false, true)
+                .await;
+        });
+    }
+
     pub(crate) async fn skills_in(
         self: &Arc<Self>,
         config: EnvConfig,
         cwd: &str,
         force: bool,
     ) -> anyhow::Result<Value> {
-        let (catalog, cmds) = self.probe_catalog(&config, cwd, force).await?;
         let inst_id = config.instance_id();
+        let cmd_cache_key = (inst_id.clone(), Self::command_catalog_cwd_key(&config, cwd));
+        let (catalog, cmds) = if !force {
+            if let Some(hit) = self
+                .try_cached_catalog(&inst_id, &cmd_cache_key, true)
+                .await
+            {
+                hit
+            } else {
+                // SWR 回退：命令缓存超过 5 分钟 TTL 但已有可用快照时，立即返回快照+实时本地 Skill，
+                // 并在后台单飞刷新 ACP 命令目录，避免每次手机重连都同步阻塞 4~5s 等临时 ACP 会话。
+                let stale_cmds = self
+                    .command_catalogs
+                    .lock()
+                    .await
+                    .get(&cmd_cache_key)
+                    .filter(|c| c.has_usable_snapshot())
+                    .cloned();
+                let stale_catalog = if stale_cmds.is_some() {
+                    match self.catalog_store.get_any(&inst_id).await {
+                        Some((cat, _)) => Some(cat),
+                        None => self
+                            .catalog_store
+                            .restore_from_disk(&inst_id, CachedCatalog::from_persisted)
+                            .await
+                            .map(|(cat, _)| cat),
+                    }
+                } else {
+                    None
+                };
+                if let (Some(cat), Some(cmds)) = (stale_catalog, stale_cmds) {
+                    self.refresh_skills_in_background(&config, cwd);
+                    (cat, cmds)
+                } else {
+                    self.probe_catalog(&config, cwd, false).await?
+                }
+            }
+        } else {
+            self.probe_catalog(&config, cwd, true).await?
+        };
         let gemini_root = self.resolve_gemini_root(&config).await;
         let trimmed_cwd = cwd.trim();
         let workspace_path = (!trimmed_cwd.is_empty()).then(|| PathBuf::from(trimmed_cwd));

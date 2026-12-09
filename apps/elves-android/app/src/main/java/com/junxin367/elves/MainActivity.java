@@ -132,6 +132,12 @@ public final class MainActivity extends Activity {
     private volatile long lastObservedNetworkHandle = -1L;
     private volatile String lastObservedNetworkTransport = "unknown";
     private volatile boolean lastObservedNetworkConnected = true;
+    private long lastOnlineNetworkSwitchAtMs;
+    private int recentNetworkFlapCount;
+    private static final long NETWORK_DISPATCH_BASE_DEBOUNCE_MS = 250L;
+    private static final long NETWORK_FLAP_WINDOW_MS = 5000L;
+    private static final long NETWORK_FLAP_DEBOUNCE_MS = 1200L;
+    private static final long NETWORK_HEAVY_FLAP_DEBOUNCE_MS = 2000L;
     private long ambientLightGeneration;
     private int safeInsetLeftPx;
     private int safeInsetTopPx;
@@ -2434,6 +2440,8 @@ public final class MainActivity extends Activity {
             mainHandler.removeCallbacks(pendingNetworkDispatch);
             pendingNetworkDispatch = null;
         }
+        lastOnlineNetworkSwitchAtMs = 0L;
+        recentNetworkFlapCount = 0;
         ConnectivityManager.NetworkCallback callback = networkCallback;
         networkCallback = null;
         if (callback == null) return;
@@ -2443,18 +2451,30 @@ public final class MainActivity extends Activity {
         } catch (RuntimeException ignored) { }
     }
 
+    private long networkDispatchDelayMs(long nowElapsedMs) {
+        if (lastOnlineNetworkSwitchAtMs > 0L
+            && nowElapsedMs >= lastOnlineNetworkSwitchAtMs
+            && (nowElapsedMs - lastOnlineNetworkSwitchAtMs) <= NETWORK_FLAP_WINDOW_MS) {
+            return recentNetworkFlapCount >= 2 ? NETWORK_HEAVY_FLAP_DEBOUNCE_MS : NETWORK_FLAP_DEBOUNCE_MS;
+        }
+        return NETWORK_DISPATCH_BASE_DEBOUNCE_MS;
+    }
+
     private void scheduleNetworkChangeDispatch() {
         mainHandler.post(() -> {
             if (networkCallback == null || isFinishing()) return;
-            // 固定 250ms 合并窗口：既合并 onLost+onAvailable，又不被高频 onCapabilitiesChanged 无限推迟。
+            // 常规切网使用 250ms 合并窗口（不因高频 onCapabilitiesChanged 无限推迟）；
+            // 若 5s 内刚发生过在线切网（如 Wi-Fi↔5G 2 秒往返翻滚），自适应拉长至 1200ms/2000ms，
+            // 让短时回弹直接收敛回原网络句柄，避免反复向 WebView 派发双轮 route-change 震荡连接。
             if (pendingNetworkDispatch != null) return;
+            long delayMs = networkDispatchDelayMs(android.os.SystemClock.elapsedRealtime());
             Runnable task = () -> {
                 pendingNetworkDispatch = null;
                 if (networkCallback == null || isFinishing()) return;
                 dispatchObservedNetworkChange();
             };
             pendingNetworkDispatch = task;
-            mainHandler.postDelayed(task, 250L);
+            mainHandler.postDelayed(task, delayMs);
         });
     }
 
@@ -2470,6 +2490,21 @@ public final class MainActivity extends Activity {
         lastObservedNetworkHandle = snapshot.handle;
         lastObservedNetworkConnected = snapshot.connected;
         lastObservedNetworkTransport = snapshot.transport;
+        long nowElapsed = android.os.SystemClock.elapsedRealtime();
+        if (snapshot.connected) {
+            if (lastOnlineNetworkSwitchAtMs > 0L
+                && nowElapsed >= lastOnlineNetworkSwitchAtMs
+                && (nowElapsed - lastOnlineNetworkSwitchAtMs) <= NETWORK_FLAP_WINDOW_MS) {
+                recentNetworkFlapCount = Math.min(recentNetworkFlapCount + 1, 10);
+            } else {
+                recentNetworkFlapCount = 0;
+            }
+            lastOnlineNetworkSwitchAtMs = nowElapsed;
+        } else {
+            // 真正彻底断网后重置翻滚状态，保证恢复联网时仍按 250ms 快速响应。
+            recentNetworkFlapCount = 0;
+            lastOnlineNetworkSwitchAtMs = 0L;
+        }
         String reason = snapshot.connected ? "route-change" : "offline";
         diagnostic("native.network", DiagnosticsPolicy.fields(
             "network", snapshot.transport,

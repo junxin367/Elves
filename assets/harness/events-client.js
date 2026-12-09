@@ -64,6 +64,7 @@ function sharedStream() {
   });
   let startedAt = Date.now();
   let lastActivityAt = startedAt;
+  let lastRemoteEventAt = 0;
   let lastWatchAt = startedAt;
   let lastPingAt = startedAt;
   let graceUntil = 0;
@@ -196,6 +197,9 @@ function sharedStream() {
     onerror: null,
     onfluctuation: null,
     get readyState() { return fallback ? fallback.readyState : readyState; },
+    get lastActivityAt() {
+      return fallback ? (fallback.lastActivityAt || 0) : (readyState === READY_STATE.OPEN ? lastRemoteEventAt : 0);
+    },
     get hasContinuousCursor() { return fallback ? fallback.hasContinuousCursor === true : workerContinuousCursor; },
     noteNetworkChange(options = {}) {
       if (closed) return;
@@ -414,6 +418,7 @@ function sharedStream() {
     }
     if (event.data?.type === "open") {
       if (!online) return;
+      lastRemoteEventAt = Date.now();
       workerContinuousCursor = event.data.continuous === true;
       if (readyState === READY_STATE.OPEN) return;
       readyState = READY_STATE.OPEN;
@@ -422,6 +427,7 @@ function sharedStream() {
       stream.onopen?.(event);
     } else if (event.data?.type === "event") {
       if (!online) return;
+      lastRemoteEventAt = Date.now();
       stream.onmessage?.({ data: event.data.data });
     } else if (event.data?.type === "cursor") {
       if (!online) return;

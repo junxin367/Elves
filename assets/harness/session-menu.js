@@ -947,28 +947,28 @@ export function mountSessionMenu({
       return Promise.resolve(entry.snapshot.data);
     const version = entry.revision;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
-    const job = { promise: null, controller };
+    const job = { promise: null, controller, entry, version };
     entry.dirty = false; entry.again = false;
     if (!background && message) {
       message = "";
       if (opened && !cached) render();
     }
-    job.promise = Promise.resolve().then(() => accepts(entry, version) ? load(value.threadId, controller?.signal) : null).then(result => {
-      if (controller?.signal?.aborted || !accepts(entry, version)) return null;
+    job.promise = Promise.resolve().then(() => accepts(job.entry, job.version) ? load(value.threadId, controller?.signal) : null).then(result => {
+      if (controller?.signal?.aborted || !accepts(job.entry, job.version)) return null;
       const data = menuResponse(result, value.threadId);
-      applySnapshot(entry, { data, loadedAtMs: Date.now() }, true);
+      applySnapshot(job.entry, { data, loadedAtMs: Date.now() }, true);
       return data;
     }).catch(error => {
       if (controller?.signal?.aborted || error?.name === "AbortError") {
-        if (accepts(entry, version)) entry.dirty = true;
+        if (accepts(job.entry, job.version)) job.entry.dirty = true;
         return null;
       }
-      if (accepts(entry, version)) {
-        entry.dirty = true;
-        if (owns(value.owner)) {
+      if (accepts(job.entry, job.version)) {
+        job.entry.dirty = true;
+        if (owns(job.entry.context.owner)) {
           if (cached) {
             // 子智能体查询失败时保留可查看的旧结果，但必须标明未同步，不能继续显示为完整的最新列表。
-            applySnapshot(entry, { ...cached, data: { ...cached.data,
+            applySnapshot(job.entry, { ...cached, data: { ...cached.data,
               subagentsComplete: false, subagentsLoading: false, subagentsStale: true,
               subagentsError: error?.message || "暂时无法读取，请稍后重试" } });
           } else {
@@ -980,9 +980,9 @@ export function mountSessionMenu({
       }
       return null;
     }).finally(() => {
-      if (entry.request !== job) return;
-      entry.request = null;
-      if (accepts(entry) && entry.again && owns(value.owner) && context.connected)
+      if (job.entry.request !== job) return;
+      job.entry.request = null;
+      if (accepts(job.entry) && job.entry.again && owns(job.entry.context.owner) && context.connected)
         void refresh({ background: true });
     });
     entry.request = job;
@@ -1341,15 +1341,35 @@ export function mountSessionMenu({
     updateContext() {
       const value = syncContext();
       if (covered) { syncActiveBackgroundTasks(); return; }
-      // 切换至其他主会话时立即取消旧会话挂起的 /api/read/relatedThreads，避免未取消辅助请求占满 HTTP/1.1 连接池。
+      const entry = entryFor(value);
+      // 同一主会话且同授权下仅能力位收敛（owner 变化但 threadId 相同）时，无缝过户在途 /api/read/relatedThreads 请求，
+      // 避免 5~30ms 内先 abort 再重发同一请求；切换至其他主会话时仍立即取消旧会话挂起请求，防止占满 HTTP/1.1 连接池。
       for (const candidate of entries.values()) {
-        if (candidate.owner !== value.owner && candidate.request) {
-          candidate.request.controller?.abort();
-          candidate.request = null;
-          candidate.dirty = true;
+        if (candidate.context.owner !== value.owner && candidate.request) {
+          const sameThread = Boolean(
+            entry
+            && !entry.request
+            && !candidate.request.controller?.signal?.aborted
+            && candidate.context.deviceId === value.deviceId
+            && candidate.context.cacheScope === value.cacheScope
+            && candidate.context.threadId === value.threadId
+          );
+          if (sameThread) {
+            const adopted = candidate.request;
+            candidate.request = null;
+            candidate.dirty = true;
+            adopted.entry = entry;
+            adopted.version = entry.revision;
+            entry.request = adopted;
+            entry.dirty = false;
+            entry.again = false;
+          } else {
+            candidate.request.controller?.abort();
+            candidate.request = null;
+            candidate.dirty = true;
+          }
         }
       }
-      const entry = entryFor(value);
       syncBackgroundTasks();
       syncActiveBackgroundTasks();
       restore(entry);

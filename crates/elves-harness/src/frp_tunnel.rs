@@ -305,6 +305,7 @@ pub(super) struct Running {
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
     reader: Option<tokio::task::JoinHandle<()>>,
+    stderr_reader: Option<tokio::task::JoinHandle<()>>,
     server: tokio::task::JoinHandle<()>,
     handle: axum_server::Handle<std::net::SocketAddr>,
     config_path: PathBuf,
@@ -331,6 +332,9 @@ impl Drop for Running {
             let _ = child.start_kill();
         }
         if let Some(reader) = &self.reader {
+            reader.abort();
+        }
+        if let Some(reader) = &self.stderr_reader {
             reader.abort();
         }
         self.handle.shutdown();
@@ -447,6 +451,7 @@ async fn start_once(
         #[cfg(windows)]
         job: None,
         reader: None,
+        stderr_reader: None,
         server,
         handle,
         config_path: path,
@@ -462,7 +467,7 @@ async fn start_once(
         .arg(&running.config_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     for key in [
         "HTTP_PROXY",
@@ -495,6 +500,11 @@ async fn start_once(
             .context("无法读取 FRP 启动状态")?,
     )
     .lines();
+    let stderr_lines = running
+        .child
+        .as_mut()
+        .and_then(|child| child.stderr.take())
+        .map(|stderr| BufReader::new(stderr).lines());
     tokio::time::timeout(Duration::from_secs(20), async {
         while let Some(line) = lines.next_line().await? {
             if line.contains("start proxy success") {
@@ -508,10 +518,158 @@ async fn start_once(
     })
     .await
     .context("FRP 建立映射超时")??;
+    // 运行期保留 frpc 关键断连/重连/错误日志进入诊断日志（同时做 Token 脱敏与重复行合并），
+    // 避免隧道被本机代理劫持或周期断连时 elves.log 零记录形成排查盲区。
+    let log_context = RuntimeLogContext {
+        proxy_id: running.id.clone(),
+        server_addr: running.saved.config.server_addr.clone(),
+        server_port: running.saved.config.server_port,
+        remote_port: running.saved.config.remote_port,
+        token: running.saved.token.clone(),
+    };
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "remote_access.frp.started",
+        json!({
+            "proxyId": log_context.proxy_id,
+            "serverAddr": log_context.server_addr,
+            "serverPort": log_context.server_port,
+            "remotePort": log_context.remote_port,
+            "localPort": port,
+        }),
+    );
+    let stdout_context = log_context.clone();
     running.reader = Some(tokio::spawn(async move {
-        while matches!(lines.next_line().await, Ok(Some(_))) {}
+        pump_runtime_logs(lines, "stdout", stdout_context).await;
     }));
+    if let Some(stderr_lines) = stderr_lines {
+        running.stderr_reader = Some(tokio::spawn(async move {
+            pump_runtime_logs(stderr_lines, "stderr", log_context).await;
+        }));
+    }
     Ok(running)
+}
+
+const RUNTIME_LOG_MAX_CHARS: usize = 320;
+const RUNTIME_LOG_DEDUP_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+struct RuntimeLogContext {
+    proxy_id: String,
+    server_addr: String,
+    server_port: u16,
+    remote_port: u16,
+    token: String,
+}
+
+fn classify_runtime_log(stream: &str, line: &str) -> Option<&'static str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if stream == "stderr" {
+        return Some("error");
+    }
+    if lower.contains(" [e] ")
+        || lower.contains(" error")
+        || lower.contains("error:")
+        || lower.contains("panic")
+        || lower.contains("failed")
+        || lower.contains("refused")
+        || lower.contains("unreachable")
+        || lower.contains("i/o timeout")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+    {
+        return Some("error");
+    }
+    if lower.contains(" [w] ")
+        || lower.contains(" warn")
+        || lower.contains("timeout")
+        || lower.contains("reconnect")
+        || lower.contains("closed")
+        || lower.contains("eof")
+        || lower.contains("heartbeat")
+        || lower.contains("control closing")
+    {
+        return Some("warning");
+    }
+    if lower.contains("login to server")
+        || lower.contains("start proxy")
+        || lower.contains("try to reconnect")
+    {
+        return Some("lifecycle");
+    }
+    None
+}
+
+fn sanitize_runtime_log_line(line: &str, token: &str) -> String {
+    let trimmed = line.trim();
+    let redacted = if !token.is_empty() && trimmed.contains(token) {
+        trimmed.replace(token, "<redacted>")
+    } else {
+        trimmed.to_owned()
+    };
+    let mut chars = redacted.chars();
+    let shortened: String = chars.by_ref().take(RUNTIME_LOG_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{shortened}...")
+    } else {
+        shortened
+    }
+}
+
+async fn pump_runtime_logs<R: tokio::io::AsyncBufRead + Unpin>(
+    mut lines: tokio::io::Lines<R>,
+    stream: &'static str,
+    context: RuntimeLogContext,
+) {
+    let mut last_message: Option<String> = None;
+    let mut last_logged_at: Option<tokio::time::Instant> = None;
+    let mut suppressed_count: u64 = 0;
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Some(level) = classify_runtime_log(stream, &line) else {
+            continue;
+        };
+        let sanitized = sanitize_runtime_log_line(&line, &context.token);
+        let now = tokio::time::Instant::now();
+        let is_duplicate = last_message.as_deref() == Some(sanitized.as_str())
+            && last_logged_at.is_some_and(|at| now.saturating_duration_since(at) < RUNTIME_LOG_DEDUP_WINDOW);
+        if is_duplicate {
+            suppressed_count = suppressed_count.saturating_add(1);
+            continue;
+        }
+        let repeated = std::mem::take(&mut suppressed_count);
+        last_message = Some(sanitized.clone());
+        last_logged_at = Some(now);
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "remote_access.frp.runtime",
+            json!({
+                "proxyId": context.proxy_id,
+                "stream": stream,
+                "level": level,
+                "serverAddr": context.server_addr,
+                "serverPort": context.server_port,
+                "remotePort": context.remote_port,
+                "message": sanitized,
+                "suppressedPrevious": repeated,
+            }),
+        );
+    }
+
+    if stream == "stdout" {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "remote_access.frp.stream_ended",
+            json!({
+                "proxyId": context.proxy_id,
+                "serverAddr": context.server_addr,
+                "serverPort": context.server_port,
+                "remotePort": context.remote_port,
+                "suppressedTrailing": suppressed_count,
+            }),
+        );
+    }
 }
 
 fn client_config(saved: &Saved, id: &str, port: u16) -> anyhow::Result<String> {
@@ -735,5 +893,53 @@ mod tests {
         incomplete.config.public_origin = "https://entry.example.com:39402".into();
         incomplete.config.https_mode = HttpsMode::LocalCertificate;
         assert!(!incomplete.https_configured());
+    }
+
+    #[test]
+    fn frp_runtime_log_classifier_captures_disconnects_and_sanitizes_tokens() {
+        assert_eq!(
+            classify_runtime_log(
+                "stdout",
+                "2026-12-09 22:33:57.562 [W] [service.go:123] try to reconnect to server..."
+            ),
+            Some("warning")
+        );
+        assert_eq!(
+            classify_runtime_log(
+                "stdout",
+                "2026-12-09 22:33:57.562 [E] [control.go:199] control closing: i/o timeout"
+            ),
+            Some("error")
+        );
+        assert_eq!(
+            classify_runtime_log(
+                "stdout",
+                "2026-12-09 22:33:58.100 [I] [service.go:290] login to server success"
+            ),
+            Some("lifecycle")
+        );
+        assert_eq!(
+            classify_runtime_log(
+                "stdout",
+                "2026-12-09 22:33:59.000 [I] [proxy.go:100] incoming tcp connection accepted"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_runtime_log("stderr", "fatal error: runtime panic"),
+            Some("error")
+        );
+
+        let sanitized = sanitize_runtime_log_line(
+            "login failed with token=secret-741169 and extra detail",
+            "secret-741169",
+        );
+        assert!(!sanitized.contains("secret-741169"));
+        assert!(sanitized.contains("<redacted>"));
+
+        let long_line = "x".repeat(RUNTIME_LOG_MAX_CHARS + 50);
+        let truncated = sanitize_runtime_log_line(&long_line, "");
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().count(), RUNTIME_LOG_MAX_CHARS + 3);
     }
 }

@@ -6,6 +6,9 @@ let generation = 0;
 let discoveryTimer = null;
 let discoveryPending = null;
 let discoveryAgain = false;
+let lastDiscoveryAt = 0;
+const SINGLE_CHANNEL_DISCOVERY_INTERVAL_MS = 300000;
+const CHANNEL_EXPIRY_REFRESH_MARGIN_MS = 180000;
 let configuration = null;
 let latestConfigurationVersion = null;
 let channelMeasurements = [];
@@ -75,6 +78,7 @@ export function clearRemoteChannels() {
   measurementSignature = "";
   discoveryPending = null;
   discoveryAgain = false;
+  lastDiscoveryAt = 0;
   clearInterval(discoveryTimer);
   discoveryTimer = null;
   routeHealth.clear();
@@ -559,6 +563,7 @@ async function discover() {
     });
     if (generation !== observed || deviceId !== expectedDevice || staleConfiguration(value)) return;
     configuration = value;
+    lastDiscoveryAt = Date.now();
     rememberConfigurationVersion(value);
     changed();
   })().catch(() => { /* The primary connection remains usable while discovery retries. */ })
@@ -583,7 +588,20 @@ export function activateRemoteChannels(id) {
     deviceId = id;
   }
   if (!discoveryTimer) {
-    discoveryTimer = setInterval(() => void discover(), 60000);
+    discoveryTimer = setInterval(() => {
+      if (globalThis.document?.hidden || globalThis.navigator?.onLine === false) return;
+      const now = Date.now();
+      // 未启用次通道且凭证未临期时，将后台 /api/channels 探测从 60s 放宽至 5 分钟，减少单通道公网冗余请求。
+      const singleChannelStable = configuration
+        && configuration.secondaryEnabled === false
+        && (!Array.isArray(configuration.origins) || configuration.origins.length <= 1)
+        && Number.isFinite(configuration.expiresAtMs)
+        && (configuration.expiresAtMs - now) > CHANNEL_EXPIRY_REFRESH_MARGIN_MS
+        && lastDiscoveryAt > 0
+        && (now - lastDiscoveryAt) < SINGLE_CHANNEL_DISCOVERY_INTERVAL_MS;
+      if (singleChannelStable) return;
+      void discover();
+    }, 60000);
     void discover();
   }
 }
@@ -842,6 +860,7 @@ const WS_PING_IDLE_TRIGGER_MS = 20000;
 const WS_PING_TIMEOUT_MS = 3000;
 const WS_PING_MIN_INTERVAL_MS = 1000;
 const WS_NETWORK_CHANGE_PING_TIMEOUT_MS = 2500;
+const WS_PING_MAX_TIMEOUT_MS = 12000;
 const WS_OPEN_TIMEOUT_MS = 15000;
 const WS_IDLE_FALLBACK_TIMEOUT_MS = 45000;
 const WS_OFFLINE_DEBOUNCE_MS = 1200;
@@ -1064,7 +1083,7 @@ export function createChannelEventStream() {
     requestId: entry.requestId, readyState, online: globalThis.navigator?.onLine !== false,
     visible: !globalThis.document?.hidden, ...fields
   });
-  const clearPingTimer = entry => {
+  const clearPingTimer = (entry, { resetPendingSent = false } = {}) => {
     if (entry?.pingTimer != null) {
       clearTimeout(entry.pingTimer);
       entry.pingTimer = null;
@@ -1073,6 +1092,23 @@ export function createChannelEventStream() {
       clearTimeout(entry.pingDeferTimer);
       entry.pingDeferTimer = null;
     }
+    if (resetPendingSent && entry) {
+      entry.pendingPingSentAt = 0;
+    }
+  };
+  // 按线路实测延迟自适应放宽 ping 探活超时：
+  // 正常低延迟网络（<=750ms）保持原有 2.5s/3s 快速切半开死链；
+  // 高延迟但仍连通的线路（如跨代理或弱网 3~6s RTT）按 2×RTT+1s 弹性放宽并封顶 12s，避免主动误杀存活 WS 引发重连雪崩。
+  const adaptivePingTimeoutMs = (entry, baseTimeoutMs) => {
+    const measurement = channelMeasurements.find(item => item.origin === entry?.origin && item.status === "ready");
+    const measurementMs = Number.isFinite(measurement?.milliseconds) && measurement.milliseconds > 0
+      ? measurement.milliseconds : 0;
+    const pongMs = Number.isFinite(entry?.lastPongRttMs) && entry.lastPongRttMs > 0 ? entry.lastPongRttMs : 0;
+    const openMs = pongMs > 0 ? 0
+      : (Number.isFinite(entry?.lastOpenDurationMs) && entry.lastOpenDurationMs > 0 ? entry.lastOpenDurationMs : 0);
+    const observedRttMs = Math.max(0, measurementMs, pongMs || openMs);
+    if (observedRttMs <= 0) return baseTimeoutMs;
+    return Math.min(WS_PING_MAX_TIMEOUT_MS, Math.max(baseTimeoutMs, Math.ceil(observedRttMs * 2 + 1000)));
   };
   const clearOfflineDebounce = () => {
     if (offlineTimer != null) {
@@ -1099,15 +1135,19 @@ export function createChannelEventStream() {
       return true;
     }
     entry.lastPingAt = now;
+    entry.pendingPingSentAt = now;
     const id = `p${++pingSequence}`;
     try {
       socket.send(JSON.stringify({ type: "ping", id }));
     } catch {
+      entry.pendingPingSentAt = 0;
       fail(entry, "network-error");
       return false;
     }
+    const effectiveTimeoutMs = adaptivePingTimeoutMs(entry, timeoutMs);
     entry.pingTimer = setTimeout(() => {
       entry.pingTimer = null;
+      entry.pendingPingSentAt = 0;
       if (closed || entry.socket !== socket || globalThis.document?.hidden) return;
       diagnostic("socket.timeout", entry, {
         reason: "socket-idle-timeout",
@@ -1115,7 +1155,7 @@ export function createChannelEventStream() {
         durationMs: Math.max(0, Date.now() - (entry.activity || Date.now()))
       });
       fail(entry, "socket-idle-timeout");
-    }, timeoutMs);
+    }, effectiveTimeoutMs);
     return true;
   };
   const merger = new ChannelEventMerger(
@@ -1128,6 +1168,14 @@ export function createChannelEventStream() {
   const stream = {
     transport: "fallback", onopen: null, onmessage: null, onerror: null, onfluctuation: null, oncursor: null,
     get readyState() { return readyState; },
+    // 返回当前活跃 WS 最近一次收到服务端下行帧/打开的时间戳，供上层会话轮询在 WS 活跃期降频。
+    get lastActivityAt() {
+      let latest = 0;
+      for (const entry of sockets.values()) {
+        if (entry.active && entry.activity > latest) latest = entry.activity;
+      }
+      return latest;
+    },
     // 仅当本次活跃连接已收到同 epoch 且无 reset/gap 的 remote/streamReady，才认定增量游标连续可免全量重刷。
     get hasContinuousCursor() { return Boolean(lastOpenStreamReady && merger.continuous && merger.pending.size === 0); },
     noteResume() {
@@ -1259,7 +1307,7 @@ export function createChannelEventStream() {
     }
   }
   function dispose(entry, reason = "cancelled", { markChannelFault = false } = {}) {
-    clearTimeout(entry.retry); clearInterval(entry.watch); clearPingTimer(entry);
+    clearTimeout(entry.retry); clearInterval(entry.watch); clearPingTimer(entry, { resetPendingSent: true });
     entry.active = false;
     entry.supportsPing = false;
     if (activeRpcChannel && entry.socket && activeRpcChannel.socket === entry.socket) {
@@ -1384,6 +1432,9 @@ export function createChannelEventStream() {
     socket.addEventListener?.("close", closedSocket, { once: true });
     entry.socket = socket; entry.active = false; entry.verified = !route.token; entry.supportsPing = false;
     entry.openedAt = null;
+    entry.lastOpenDurationMs = 0;
+    entry.lastPongRttMs = 0;
+    entry.pendingPingSentAt = 0;
     entry.activity = entry.lastWatch = Date.now(); entry.graceUntil = 0;
     entry.watch = setInterval(() => {
       if (closed || entry.socket !== socket || globalThis.document?.hidden) return;
@@ -1404,8 +1455,10 @@ export function createChannelEventStream() {
     }, 5000);
     socket.onopen = () => {
       if (closed || entry.socket !== socket) return;
-      entry.openedAt = entry.activity = Date.now();
-      diagnostic("socket.open", entry, { phase: "open", durationMs: Math.max(0, Date.now() - entry.startedAt) });
+      const now = Date.now();
+      entry.openedAt = entry.activity = now;
+      entry.lastOpenDurationMs = Math.max(0, now - entry.startedAt);
+      diagnostic("socket.open", entry, { phase: "open", durationMs: entry.lastOpenDurationMs });
       if (entry.verified) connected(entry, route);
     };
     // 按连接串行化二进制 gzip 帧的异步解压队列：纯文本且无在途解压时走同步快路径，
@@ -1442,6 +1495,10 @@ export function createChannelEventStream() {
       }
       if (event?.method === "remote/pong") {
         entry.supportsPing = true;
+        if (entry.pendingPingSentAt > 0) {
+          entry.lastPongRttMs = Math.max(0, Date.now() - entry.pendingPingSentAt);
+          entry.pendingPingSentAt = 0;
+        }
         return;
       }
       if (event?.method === "remote/rpcResult" && typeof event.id === "string") {

@@ -56,7 +56,7 @@ import {
   connectionRecoveryRequest, foregroundReadGeneration, foregroundReadsRetired,
   initialAuthenticationRequired, isNetworkOnline, networkAuthority, noteHttpNetworkReachable,
   recordRuntimeDiagnostic, refreshAll, refreshTimer, renderConnectionIndicator,
-  sessionRecoveryReads, setAuthenticationRequired, setConnecting, setConnectionFastProbeStep,
+  sessionRecoveryReads, sessionRequest, setAuthenticationRequired, setConnecting, setConnectionFastProbeStep,
   setConnectionFastProbeTimer, setConnectionPollPending, setConnectionPollVersion,
   setConnectionRecoveryRequest, setConnectionWasReconnectingBeforeHide, setForegroundReadGeneration,
   setForegroundReadsRetired, setRefreshRequest, setRefreshTimer, setSidebarTimer, setStream,
@@ -264,13 +264,32 @@ export function stopConnectionPoll() {
   connect.poll = null;
   setConnectionPollPending(null);
 }
+const ACTIVE_WS_SESSION_POLL_INTERVAL_MS = 45000;
+const ACTIVE_WS_ACTIVITY_FRESH_MS = 30000;
+
 export function startConnectionPoll(deviceId) {
   stopConnectionPoll();
   if (pageLeaving) return;
   const version = connectionPollVersion;
+  let lastHealthyPollAt = Date.now();
   connect.poll = setInterval(async () => {
     if (pageLeaving || document.hidden
         || session?.device.id !== deviceId || connectionPollPending) return;
+    const now = Date.now();
+    // WS 处于 OPEN 且 30s 内刚收到服务端真实下行帧/心跳、且无重连宽限或未完成补读时，
+    // 将背景 /api/session 轮询从 15s 降频至 45s，显著减少移动公网后台请求与弱网抖动。
+    const wsActivityAt = typeof stream?.lastActivityAt === "number" ? stream.lastActivityAt : 0;
+    const wsRecentlyActive = stream?.readyState === EventSource.OPEN
+      && wsActivityAt > 0
+      && now >= wsActivityAt
+      && (now - wsActivityAt) < ACTIVE_WS_ACTIVITY_FRESH_MS;
+    if (connected
+        && !(typeof connectionReconnecting === "boolean" && connectionReconnecting)
+        && wsRecentlyActive
+        && !(typeof selectedThreadReadIncomplete === "function" && selectedThreadReadIncomplete())
+        && (now - lastHealthyPollAt) < ACTIVE_WS_SESSION_POLL_INTERVAL_MS) {
+      return;
+    }
     const source = stream, nativeVersion = nativeConnectionVersion, connectionVersion = connectionCycleVersion;
     const isCurrent = () => !pageLeaving && version === connectionPollVersion && stream === source
       && session?.device.id === deviceId && nativeVersion === nativeConnectionVersion
@@ -323,6 +342,7 @@ export function startConnectionPoll(deviceId) {
       const serviceOk = backendAvailable(current);
       if (serviceOk && typeof noteHttpNetworkReachable === "function") noteHttpNetworkReachable(effectiveNetworkGen);
       const streamOpen = stream?.readyState === EventSource.OPEN;
+      if (serviceOk && streamOpen) lastHealthyPollAt = Date.now();
       if (serviceOk && !streamOpen) {
         stream?.noteNetworkChange?.({ reason: "resume-open", online: true });
       }
@@ -549,8 +569,31 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
   request.promise = withRecoveryErrorSilence(async () => {
     if (pageLeaving || document.hidden || scope !== privateInputScope(session)) return false;
     const wasHardDisconnected = !connected;
+    const currentNetworkGen = typeof networkAuthority === "object" && networkAuthority
+      ? networkAuthority.generation : 0;
+    // 同网络代次下刚发出（<1000ms）的新鲜在途 /api/session 直接复用，避免 page.visible / ws.onopen / 手点重连
+    // 短窗口重叠时反复 abort 健康的在途探测并重发，同时确保跨网络代次或已滞留 >=1000ms 的旧探测仍立即替换。
+    const reusableSessionRequest = typeof sessionRequest !== "undefined"
+      && sessionRequest
+      && sessionRequest.deviceId === session.device.id
+      && sessionRequest.nativeVersion === nativeConnectionVersion
+      && sessionRequest.connectionVersion === connectionCycleVersion
+      && sessionRequest.source === stream
+      && sessionRequest.networkGeneration === currentNetworkGen
+      && !sessionRequest.controller?.signal?.aborted
+      && Number.isFinite(sessionRequest.startedAt)
+      && (Date.now() - sessionRequest.startedAt) < 1000
+      ? sessionRequest
+      : null;
     startConnectionPoll(session.device.id);
-    cancelConnectionProbe();
+    if (reusableSessionRequest && sessionRequest === reusableSessionRequest) {
+      reusableSessionRequest.pollVersion = connectionPollVersion;
+    } else {
+      // 用户要求静默探测不切换当前状态展示：已在线且非宽限态时保留现有延迟显示（如 11ms），仅取消旧在途探测。
+      cancelConnectionProbe({
+        preserveDisplay: Boolean(connected && !(typeof connectionReconnecting === "boolean" && connectionReconnecting))
+      });
+    }
     ensureStream({ suppressErrors: true });
     // 对真实网络恢复/切网，通知内层流清旧离线态并验活；
     // 对手动点击（reason==="manual"）：仅当当前权威在线、无待处理离线（不在 1.2s 离线防抖期内）且流已 OPEN 时才触发探测前 ping 验活；
@@ -587,7 +630,8 @@ export function probeConnectionRecovery({ quiet = false, preserveGrace = false, 
         // 防止防抖到期反杀已变绿连接或遗漏半开死链验活。
         stream?.noteNetworkChange?.({ reason: "route-change", online: true, deferOpen: true });
       }
-      refreshCachedCatalogs();
+      // 恢复连接后延后 1200ms 再刷新非首屏 models/skills 目录，避免与紧随其后的 sidebar/history 抢占连接槽与带宽。
+      refreshCachedCatalogs({ deferMs: 1200 });
       void recoverQuestionReceipts();
       // 若并发探测退役了 current.onopen 的读取，接管后仍须核对挂起写回执并按游标/退役态补读全量与侧边面板。
       if (typeof allReceipts === "function" && typeof resolvePending === "function") {

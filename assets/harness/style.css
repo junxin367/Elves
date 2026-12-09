@@ -2619,6 +2619,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .queued-steer-button:hover{color:var(--text)}
 .connection-state.pending{color:var(--muted)}
 .conversation-header .connection-state{display:flex;align-items:center;justify-content:flex-end;min-height:32px;padding:0;border:0;background:transparent;line-height:1.2;flex-shrink:0}
+/* 用户要求右上角连接指示器静默探测期间不切换视觉状态（避免如 11ms 点击时被全局 button:disabled 闪灰） */
+.conversation-header .connection-state:disabled{opacity:1;cursor:pointer}
 .conversation-header .connection-state.online{white-space:nowrap}
 .conversation-header .icon-button>.ui-icon{width:18px;height:18px}
 @media(max-width:760px){.conversation-header .connection-state{min-height:40px}}

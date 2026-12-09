@@ -2043,7 +2043,7 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
       assert.match(hardOffline.placeholder, /连接已中断，可继续编辑草稿/);
       assert.equal(hardOffline.sendDisabled, true, "硬离线时必须禁用联机发送按钮");
       assert.equal(hardOffline.sendTitle, "连接中断，恢复连接后可发送");
-      assert.equal(hardOffline.indicatorText, "连接中断 · 自动重连");
+      assert.equal(hardOffline.indicatorText, "连接中断");
       assert.equal(hardOffline.modelMenuHidden, true, "进入硬离线后应干净收起联机浮层，避免残留僵尸菜单");
       assert.equal(hardOffline.offlinePasteDelegatedToTextMenu, true, "硬离线右键粘贴应放行给原生纯文本剪贴板路径");
 

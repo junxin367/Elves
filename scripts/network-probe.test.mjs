@@ -367,6 +367,7 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
     notifySidePanesConnectionChanged() {},
     notifySidePanesVisibilityChanged() {},
     syncSharedSettings() {},
+    syncAppearanceThemeControls() {},
     renderApprovals() {},
     updateComposer() {},
     scheduleMessages() {},
@@ -506,7 +507,7 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
   await clock.advance(1);
   assert.equal(retiredCount, 1);
   assert.equal(context.connected, false, "持续断网超过宽限期必须正式降级为硬离线");
-  assert.equal(indicator.textContent, "连接中断 · 自动重连");
+  assert.equal(indicator.textContent, "连接中断");
   assert.equal(refreshAllCalls, 0);
   assert.ok(sessionProbeCalls >= 2);
 });
@@ -739,6 +740,8 @@ test("第 1 轮回归：在线直接切网首探失败自动入宽限态、宽�
     $: sel => (sel === "#connection-state" ? indicator : null),
     connected: true,
     setConnected(v) { ctx.connected = v; return v; },
+    transportConnected: true,
+    setTransportConnected(v) { ctx.transportConnected = v; return v; },
     nativeConnectionVersion: 1,
     pageLeaving: false,
     session: { device: { id: "dev-2", createdAtMs: 1 }, serviceConnected: true },
@@ -756,6 +759,7 @@ test("第 1 轮回归：在线直接切网首探失败自动入宽限态、宽�
     readMainSessionState: () => ({ selectedId: "t1", thread: { id: "t1", requests: [] }, creating: false }),
     notifySidePanesConnectionChanged() {},
     syncSharedSettings() {},
+    syncAppearanceThemeControls() {},
     renderApprovals() {},
     updateComposer() {},
     scheduleMessages() {},
@@ -933,6 +937,8 @@ test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 o
     $: sel => (sel === "#connection-state" ? indicator : null),
     connected: true,
     setConnected(v) { ctx.connected = v; return v; },
+    transportConnected: true,
+    setTransportConnected(v) { ctx.transportConnected = v; return v; },
     nativeConnectionVersion: 1,
     pageLeaving: false,
     session: { device: { id: "dev-r2", createdAtMs: 1 }, serviceConnected: true },
@@ -950,6 +956,7 @@ test("第 2 轮回归：半开 OPEN 宽限期切会话不误清宽限、重复 o
     readMainSessionState: () => ({ selectedId: "t1", thread: { id: "t1", requests: [] }, creating: false }),
     notifySidePanesConnectionChanged() {},
     syncSharedSettings() {},
+    syncAppearanceThemeControls() {},
     renderApprovals() {},
     updateComposer() {},
     scheduleMessages() {},
@@ -1102,6 +1109,8 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
     $: sel => (sel === "#connection-state" ? indicator : null),
     connected: true,
     setConnected(v) { ctx.connected = v; return v; },
+    transportConnected: true,
+    setTransportConnected(v) { ctx.transportConnected = v; return v; },
     nativeConnectionVersion: 1,
     pageLeaving: false,
     setPageLeaving(v) { ctx.pageLeaving = v; return v; },
@@ -1123,6 +1132,7 @@ test("方案 A / 第 3 轮回归：单一网络事实源消除 300ms 延迟快�
     notifySidePanesConnectionChanged() {},
     notifySidePanesVisibilityChanged() {},
     syncSharedSettings() {},
+    syncAppearanceThemeControls() {},
     renderApprovals() {},
     updateComposer() {},
     scheduleMessages() {},
@@ -1407,6 +1417,8 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
     $: sel => (sel === "#connection-state" ? indicator : null),
     connected: true,
     setConnected(v) { ctx.connected = v; return v; },
+    transportConnected: true,
+    setTransportConnected(v) { ctx.transportConnected = v; return v; },
     nativeConnectionVersion: 1,
     pageLeaving: false,
     setPageLeaving(v) { ctx.pageLeaving = v; return v; },
@@ -1428,6 +1440,7 @@ test("终审 7 项回归：宽限尾段恢复不反杀、硬离线首探失败�
     notifySidePanesConnectionChanged() {},
     notifySidePanesVisibilityChanged() {},
     syncSharedSettings() {},
+    syncAppearanceThemeControls() {},
     renderApprovals() {},
     updateComposer() {},
     scheduleMessages() {},
@@ -2125,4 +2138,505 @@ test("SharedWorker 僵死时不被周期性 noteNetworkChange(resume-open) 饿�
   assert.equal(h3.fallbacks, 1, "切回前台后应保留隐藏前已等待的 5s，再等 5s 满 10s 必须降级");
   assert.equal(s3.transport, "fallback");
   s3.close();
+});
+
+test("高延迟可达线路：ping 探活按实测 RTT 自适应放宽（封顶 12s）避免 2.5s 误杀，恢复低延迟后自动回落", async () => {
+  const h = createChannelsHarness();
+  const stream = h.context.createChannelEventStream();
+  let errors = 0;
+  stream.onerror = () => { errors++; };
+
+  await h.clock.flushMicrotasks();
+  const ws1 = h.sockets[0];
+  // 模拟建连耗时 3400ms 的高延迟线路
+  await h.clock.advance(3400);
+  ws1.open();
+  ws1.emitJson({ method: "remote/streamReady", channelEpoch: "epoch-high-rtt", cursor: 5, reset: false, events: [], pingSupported: true });
+  h.context.setRemoteChannelMeasurements([{ origin: "https://mobile.shares.zrok.io", status: "ready", milliseconds: 3400 }]);
+
+  // 触发手动/切网探活：按 2*3400+1000 = 7800ms 放宽超时，3.5s 收到 pong 绝不误杀
+  stream.noteNetworkChange({ reason: "manual", online: true, deferOpen: true });
+  const ping1 = ws1.sent.find(frame => frame.type === "ping");
+  assert.ok(ping1, "高延迟线路仍应正常发送主动 ping");
+  await h.clock.advance(3500);
+  assert.equal(ws1.closed, false, "3.5s 内仍在自适应窗口（7.8s）内，不得按 2.5s 误杀存活 WS");
+  ws1.emitJson({ method: "remote/pong", id: ping1.id });
+  await h.clock.advance(5000);
+  assert.equal(ws1.closed, false, "收到 pong 后连接必须继续保持健康");
+  assert.equal(errors, 0);
+
+  // 若极端高延迟（8000ms）下真正断死不回 pong，必须受 12s 上限约束及时切链
+  h.context.setRemoteChannelMeasurements([{ origin: "https://mobile.shares.zrok.io", status: "ready", milliseconds: 8000 }]);
+  stream.noteNetworkChange({ reason: "route-change", online: true });
+  await h.clock.advance(11999);
+  assert.equal(ws1.closed, false, "未达 12s 封顶前继续等待");
+  await h.clock.advance(1);
+  assert.equal(ws1.closed, true, "超过 12s 自适应封顶仍无 pong 必须切断死链");
+  assert.equal(errors, 1);
+
+  // 重连后线路恢复低延迟（120ms），探活超时必须立即回落到 2.5s
+  await h.clock.advance(500);
+  const ws2 = h.sockets[1];
+  await h.clock.advance(120);
+  ws2.open();
+  ws2.emitJson({ method: "remote/streamReady", channelEpoch: "epoch-high-rtt", cursor: 5, reset: false, events: [], pingSupported: true });
+  h.context.setRemoteChannelMeasurements([{ origin: "https://mobile.shares.zrok.io", status: "ready", milliseconds: 120 }]);
+  stream.noteNetworkChange({ reason: "route-change", online: true });
+  await h.clock.advance(2500);
+  assert.equal(ws2.closed, true, "线路恢复低延迟后必须立刻回落到 2.5s 快速切死链");
+  stream.close();
+});
+
+test("probeConnectionRecovery 复用同网新鲜在途 /api/session 不重复取消，跨代次/滞留仍替换并错峰刷新目录", async () => {
+  const clock = createFakeClock();
+  const stateSource = connectionStateSource;
+  const strip = src => src
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
+  const pollStart = lifecycleSource.indexOf("export function stopConnectionPoll");
+  const pollEnd = lifecycleSource.indexOf("export function retireForegroundReads");
+  const probeStart = lifecycleSource.indexOf("export function probeConnectionRecovery");
+  const probeEnd = lifecycleSource.indexOf("export async function refreshConnectionFromIndicator");
+  assert.ok(pollStart >= 0 && pollEnd > pollStart && probeStart >= 0 && probeEnd > probeStart);
+
+  const pendingApiCalls = [];
+  const catalogRefreshCalls = [];
+  const ctx = {
+    console, Math, Date: clock.Date, performance: { now: () => clock.now },
+    setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+    setInterval: clock.setInterval, clearInterval: clock.clearInterval,
+    AbortController, EventSource: { OPEN: 1 }, Promise, WeakMap, Map, Set, Number, Boolean, String, Object, Array,
+    navigator: { onLine: true },
+    document: { hidden: false, visibilityState: "visible" },
+    $: () => null,
+    connected: true,
+    setConnected(v) { ctx.connected = v; return v; },
+    transportConnected: true,
+    setTransportConnected(v) { ctx.transportConnected = v; return v; },
+    nativeConnectionVersion: 1,
+    pageLeaving: false,
+    session: { device: { id: "dev-reuse", createdAtMs: 1 }, serviceConnected: true },
+    setSession(v) { ctx.session = v; return v; },
+    recoveryStore: { observe: async () => null },
+    recoveryGeneration: 1,
+    remoteChannelRoutes: () => [{ origin: "https://example.test", name: "主通道" }],
+    setRemoteChannelMeasurements() {},
+    observeChannelConfiguration: () => () => {},
+    recordDiagnostic() {},
+    formatDurationMs: ms => `${Math.round(ms)}ms`,
+    isElvesClient: () => false,
+    privateInputScope: s => s?.device?.id || null,
+    backendAvailable: s => s?.serviceConnected === true,
+    readMainSessionState: () => ({ selectedId: "t1", thread: { id: "t1", requests: [] }, creating: false }),
+    notifySidePanesConnectionChanged() {},
+    notifySidePanesVisibilityChanged() {},
+    syncSharedSettings() {},
+    syncAppearanceThemeControls() {},
+    renderApprovals() {},
+    updateComposer() {},
+    scheduleMessages() {},
+    checkPendingCompactionReceipt() {},
+    threadDeletions: new Map(),
+    checkThreadDeletion: async () => {},
+    retireScheduledMessageRead() {},
+    stopRelatedSessionTimers() {},
+    scheduleRelatedOperationCheck() {},
+    stopGoalLiveTimer() {},
+    messageSkillLoadScope: "",
+    setMessageSkillLoadScope() {},
+    skillScope: "",
+    skillLoading: null,
+    reconnectChangedAuthorization: async () => {},
+    reloadScheduledMessages: async () => {},
+    refreshCachedCatalogs(opts) { catalogRefreshCalls.push(opts || {}); },
+    recoverQuestionReceipts: async () => {},
+    promoteReadPriority() {},
+    ensureStream() {},
+    connect: {},
+    refreshAll: async () => {},
+    loadSidebar: async () => {},
+    selectedThreadReadIncomplete: () => false,
+    selectionController: null,
+    getMainConversationPane: () => null,
+    api(path, _body, _method, signal) {
+      assert.equal(path, "/api/session");
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      const entry = { aborted: false, resolve, reject };
+      signal?.addEventListener("abort", () => {
+        entry.aborted = true;
+        reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+      }, { once: true });
+      pendingApiCalls.push(entry);
+      return promise;
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${strip(stateSource)}\n${strip(connectionSource)}\n${strip(lifecycleSource.slice(pollStart, pollEnd))}\n${strip(lifecycleSource.slice(probeStart, probeEnd))}`,
+    ctx
+  );
+  ctx.setStream({ readyState: 1, hasContinuousCursor: true, noteNetworkChange() {} });
+
+  // 1) 同网络代次下刚发出 300ms 的在途 /api/session，被 probeConnectionRecovery 重叠触发时直接复用不 abort 不重发
+  const p1 = ctx.readConnectionSession();
+  await clock.flushMicrotasks();
+  assert.equal(pendingApiCalls.length, 1);
+  await clock.advance(300);
+  const rec1 = ctx.probeConnectionRecovery({ reason: "manual", replacePending: true });
+  await clock.flushMicrotasks();
+  assert.equal(pendingApiCalls[0].aborted, false, "同网 300ms 新鲜在途 /api/session 不得被无故 abort");
+  assert.equal(pendingApiCalls.length, 1, "应直接复用同网在途 /api/session 而不重发第二条请求");
+  pendingApiCalls[0].resolve({ device: { id: "dev-reuse", createdAtMs: 1 }, serviceConnected: true });
+  assert.equal(await rec1, true);
+  await p1;
+  assert.equal(catalogRefreshCalls.length, 1, "恢复后应触发一次目录错峰刷新");
+  assert.equal(catalogRefreshCalls[0]?.deferMs, 1200, "恢复后目录刷新必须错峰延后 1200ms");
+
+  // 2) 在途 /api/session 已滞留 >= 1000ms 时，probeConnectionRecovery 必须 abort 旧请求并重发
+  const p2 = ctx.readConnectionSession().catch(() => "aborted");
+  await clock.flushMicrotasks();
+  assert.equal(pendingApiCalls.length, 2);
+  await clock.advance(1100);
+  const rec2 = ctx.probeConnectionRecovery({ reason: "manual", replacePending: true });
+  await clock.flushMicrotasks();
+  assert.equal(pendingApiCalls[1].aborted, true, "滞留 >=1000ms 的旧 /api/session 必须被 abort 替换");
+  assert.equal(pendingApiCalls.length, 3);
+  pendingApiCalls[2].resolve({ device: { id: "dev-reuse", createdAtMs: 1 }, serviceConnected: true });
+  assert.equal(await rec2, true);
+  await p2;
+
+  // 3) 真实跨网络代次（networkAuthority.generation 变更）即使 <300ms 也必须 abort 旧网请求重发
+  const p3 = ctx.readConnectionSession().catch(() => "aborted");
+  await clock.flushMicrotasks();
+  assert.equal(pendingApiCalls.length, 4);
+  await clock.advance(100);
+  ctx.setNetworkAuthority({ online: true, priority: 3, reason: "route-change", force: true });
+  const rec3 = ctx.probeConnectionRecovery({ reason: "route-change", replacePending: true });
+  await clock.flushMicrotasks();
+  assert.equal(pendingApiCalls[3].aborted, true, "跨网络代次后旧网卡上的在途探测必须立即 abort");
+  assert.equal(pendingApiCalls.length, 5);
+  pendingApiCalls[4].resolve({ device: { id: "dev-reuse", createdAtMs: 1 }, serviceConnected: true });
+  assert.equal(await rec3, true);
+  await p3;
+  ctx.stopConnectionPoll();
+});
+
+test("WS 活跃期 /api/session 降频至 45s、单通道 /api/channels 降频至 5m 且同会话 relatedThreads 不自取消", async () => {
+  // 1) WS 活跃期 /api/session 降频至 45s；WS 超过 30s 无帧或断开后立即恢复 15s 兜底
+  const clock = createFakeClock();
+  const strip = src => src
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
+  const pollStart = lifecycleSource.indexOf("export function stopConnectionPoll");
+  const pollEnd = lifecycleSource.indexOf("export function retireForegroundReads");
+  let sessionPollCount = 0;
+  const fakeStream = { readyState: 1, lastActivityAt: clock.now, noteNetworkChange() {} };
+  const ctx = {
+    console, Math, Date: clock.Date, performance: { now: () => clock.now },
+    setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+    setInterval: clock.setInterval, clearInterval: clock.clearInterval,
+    AbortController, EventSource: { OPEN: 1 }, Promise, WeakMap, Map, Set, Number, Boolean, String, Object, Array,
+    navigator: { onLine: true },
+    document: { hidden: false, visibilityState: "visible" },
+    $: () => null,
+    connected: true,
+    setConnected(v) { ctx.connected = v; return v; },
+    transportConnected: true,
+    setTransportConnected(v) { ctx.transportConnected = v; return v; },
+    nativeConnectionVersion: 1,
+    pageLeaving: false,
+    session: { device: { id: "dev-poll", createdAtMs: 1 }, serviceConnected: true },
+    setSession(v) { ctx.session = v; return v; },
+    recoveryStore: { observe: async () => null },
+    recoveryGeneration: 1,
+    remoteChannelRoutes: () => [{ origin: "https://example.test", name: "主通道" }],
+    setRemoteChannelMeasurements() {},
+    observeChannelConfiguration: () => () => {},
+    recordDiagnostic() {},
+    formatDurationMs: ms => `${Math.round(ms)}ms`,
+    isElvesClient: () => false,
+    privateInputScope: s => s?.device?.id || null,
+    backendAvailable: s => s?.serviceConnected === true,
+    readMainSessionState: () => ({ selectedId: "t1", thread: { id: "t1", requests: [] }, creating: false }),
+    notifySidePanesConnectionChanged() {},
+    notifySidePanesVisibilityChanged() {},
+    syncSharedSettings() {},
+    syncAppearanceThemeControls() {},
+    renderApprovals() {},
+    updateComposer() {},
+    scheduleMessages() {},
+    checkPendingCompactionReceipt() {},
+    threadDeletions: new Map(),
+    checkThreadDeletion: async () => {},
+    retireScheduledMessageRead() {},
+    stopRelatedSessionTimers() {},
+    scheduleRelatedOperationCheck() {},
+    stopGoalLiveTimer() {},
+    messageSkillLoadScope: "",
+    setMessageSkillLoadScope() {},
+    skillScope: "",
+    skillLoading: null,
+    reconnectChangedAuthorization: async () => {},
+    reloadScheduledMessages: async () => {},
+    refreshCachedCatalogs() {},
+    recoverQuestionReceipts: async () => {},
+    promoteReadPriority() {},
+    ensureStream() {},
+    connect: {},
+    refreshAll: async () => {},
+    loadSidebar: async () => {},
+    selectedThreadReadIncomplete: () => false,
+    selectionController: null,
+    getMainConversationPane: () => null,
+    api: async path => {
+      assert.equal(path, "/api/session");
+      sessionPollCount++;
+      return { device: { id: "dev-poll", createdAtMs: 1 }, serviceConnected: true };
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${strip(connectionStateSource)}\n${strip(connectionSource)}\n${strip(lifecycleSource.slice(pollStart, pollEnd))}`,
+    ctx
+  );
+  ctx.setStream(fakeStream);
+  ctx.startConnectionPoll("dev-poll");
+
+  // 15s / 30s 时 WS 均在近期收到心跳，应跳过 HTTP /api/session
+  await clock.advance(15000);
+  fakeStream.lastActivityAt = clock.now;
+  await clock.advance(15000);
+  assert.equal(sessionPollCount, 0, "WS 持续活跃时 15s/30s 应跳过背景 /api/session 轮询");
+  // 45s 达到降频阈值，应触发一次 /api/session
+  fakeStream.lastActivityAt = clock.now;
+  await clock.advance(15000);
+  assert.equal(sessionPollCount, 1, "达到 45s 后必须执行一次 /api/session 校准");
+  // 若 WS 断开，15s 后必须立即恢复轮询
+  fakeStream.readyState = 0;
+  await clock.advance(15000);
+  assert.equal(sessionPollCount, 2, "WS 断开后必须立即恢复 15s /api/session 轮询");
+  ctx.stopConnectionPoll();
+
+  // 2) 单通道稳态下 /api/channels 从 60s 降频至 5 分钟（300s）
+  let channelDiscoverCalls = 0;
+  const hCh = createChannelsHarness();
+  hCh.context.fetch = async url => {
+    if (String(url).includes("/api/channels")) {
+      channelDiscoverCalls++;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({
+          ok: true,
+          schemaVersion: 1,
+          deviceId: "dev-single",
+          serverId: "11111111-1111-1111-1111-111111111111",
+          token: "a".repeat(64),
+          expiresAtMs: hCh.clock.now + 3600_000,
+          secondaryEnabled: false,
+          origins: ["https://mobile.shares.zrok.io"],
+        }),
+      };
+    }
+    return { ok: true, status: 200, headers: new Headers(), json: async () => ({ ok: true }) };
+  };
+  hCh.context.activateRemoteChannels("dev-single");
+  await hCh.clock.flushMicrotasks();
+  assert.equal(channelDiscoverCalls, 1, "启动时应拉取一次 /api/channels");
+  await hCh.clock.advance(240_000);
+  assert.equal(channelDiscoverCalls, 1, "单通道稳态 4 分钟内不得重复轮询 /api/channels");
+  await hCh.clock.advance(60_000);
+  assert.equal(channelDiscoverCalls, 2, "满 5 分钟后应刷新一次 /api/channels");
+  hCh.context.clearRemoteChannels();
+
+  // 3) session-menu.js：同会话重复 updateContext 与能力位收敛不得取消在途 relatedThreads，切其他会话仍立即取消
+  const sessionMenuSource = await readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8");
+  const makeMiniEl = tag => ({
+    tagName: tag.toUpperCase(), dataset: {}, style: {}, hidden: false, disabled: false, isConnected: true,
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {}, getAttribute: () => null, removeAttribute() {}, hasAttribute: () => false,
+    addEventListener() {}, removeEventListener() {}, append() {}, prepend() {},
+    replaceChildren() {}, remove() {}, closest: () => null, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+  });
+  const received = [];
+  let activeThread = "thread-1";
+  let sideEnabled = false;
+  const menuCtx = vm.createContext({
+    console, Map, Set, Date, Math, JSON, Promise, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+    document: { body: makeMiniEl("body"), createElement: makeMiniEl, addEventListener() {}, removeEventListener() {}, hidden: false },
+    window: { innerWidth: 400, innerHeight: 800, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) },
+    requestAnimationFrame: fn => { fn(); return 1; }, cancelAnimationFrame() {},
+    globalThis: { matchMedia: () => ({ matches: false }) },
+    element: tag => makeMiniEl(tag), button: () => makeMiniEl("button"), icon: () => makeMiniEl("span"),
+    createMenuTitle: () => makeMiniEl("div"), createMenuItem: () => makeMiniEl("button"),
+    createMenuEmpty: () => makeMiniEl("div"), createMenuSeparator: () => makeMiniEl("div"),
+    createMenuDescription: () => makeMiniEl("div"), createMenuButton: () => makeMiniEl("button"),
+    normalizeSessionStatus: () => null, sessionStatusPresentation: () => ({ state: "idle", label: "" }),
+    backgroundTaskCount: () => null, normalizeBackgroundTasks: () => [], updateSessionMenuAria() {},
+  });
+  vm.runInContext(sessionMenuSource.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), menuCtx);
+  const menuApi = menuCtx.mountSessionMenu({
+    trigger: makeMiniEl("button"),
+    getContext: () => ({
+      deviceId: "dev", cacheScope: "scope", threadId: activeThread, connected: true,
+      subagentsEnabled: true, sideThreadsEnabled: sideEnabled, relatedScope: "dev:1"
+    }),
+    load: (tid, signal) => new Promise(() => { received.push({ tid, signal }); }),
+    openChanges() {}, openFiles() {}, openBrowser() {},
+  });
+  menuApi.updateContext();
+  await Promise.resolve();
+  assert.equal(received.length, 1);
+  // 同 owner 再次 updateContext 不得自杀
+  menuApi.updateContext();
+  await Promise.resolve();
+  assert.equal(received[0].signal.aborted, false, "同一会话重复 updateContext 绝不得取消自身在途 relatedThreads");
+  assert.equal(received.length, 1);
+  // 同 threadId 能力位收敛（sideThreadsEnabled false -> true）应无缝过户复用，不取消不重发
+  sideEnabled = true;
+  menuApi.updateContext();
+  await Promise.resolve();
+  assert.equal(received[0].signal.aborted, false, "同一 threadId 能力位收敛必须过户复用在途请求");
+  assert.equal(received.length, 1);
+  // 切换到不同 threadId 必须立即取消旧会话请求
+  activeThread = "thread-2";
+  menuApi.updateContext();
+  await Promise.resolve();
+  assert.equal(received[0].signal.aborted, true, "切换到其他主会话仍必须立即取消旧会话在途请求");
+  assert.equal(received.length, 2);
+  menuApi.dispose();
+
+  // 4) Android MainActivity 翻滚防抖逻辑约束
+  assert.match(mainActivitySource, /NETWORK_FLAP_WINDOW_MS = 5000L/);
+  assert.match(mainActivitySource, /private long networkDispatchDelayMs\(long nowElapsedMs\)/);
+  assert.match(mainActivitySource, /mainHandler\.postDelayed\(task, delayMs\)/);
+});
+
+test("右上角连接指示器静默探测：11ms 在线点击探测保持 11ms 不切换状态显示，后台探测完成后更新，硬断连显示短描述“连接中断”", async () => {
+  const clock = createFakeClock();
+  const strip = src => src
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
+  const pollStart = lifecycleSource.indexOf("export function stopConnectionPoll");
+  const pollEnd = lifecycleSource.indexOf("export function retireForegroundReads");
+  const probeStart = lifecycleSource.indexOf("export function probeConnectionRecovery");
+  const probeEnd = lifecycleSource.indexOf("export async function refreshConnectionFromIndicator");
+
+  const classes = new Set();
+  const attrs = new Map();
+  const indicator = {
+    textContent: "",
+    title: "",
+    disabled: false,
+    children: [],
+    classList: {
+      toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
+      contains(name) { return classes.has(name); }
+    },
+    setAttribute(name, value) { attrs.set(name, String(value)); },
+    replaceChildren(...nodes) { this.children = nodes; }
+  };
+
+  let pendingResolve = null;
+  let apiCalls = 0;
+  const ctx = {
+    console, Math, Date: clock.Date, performance: { now: () => clock.now },
+    setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+    setInterval: clock.setInterval, clearInterval: clock.clearInterval,
+    AbortController, EventSource: { OPEN: 1 }, Promise, WeakMap, Map, Set, Number, Boolean, String, Object, Array,
+    navigator: { onLine: true },
+    document: { hidden: false, visibilityState: "visible" },
+    $: sel => (sel === "#connection-state" ? indicator : null),
+    connected: true,
+    setConnected(v) { ctx.connected = v; return v; },
+    transportConnected: true,
+    setTransportConnected(v) { ctx.transportConnected = v; return v; },
+    nativeConnectionVersion: 1,
+    pageLeaving: false,
+    session: { device: { id: "dev-silent", createdAtMs: 1 }, serviceConnected: true },
+    setSession(v) { ctx.session = v; return v; },
+    recoveryStore: { observe: async () => null },
+    recoveryGeneration: 1,
+    remoteChannelRoutes: () => [{ origin: "https://example.test", name: "FRP" }],
+    setRemoteChannelMeasurements() {},
+    observeChannelConfiguration: () => () => {},
+    recordDiagnostic() {},
+    formatDurationMs: ms => `${Math.round(ms)}ms`,
+    isElvesClient: () => false,
+    privateInputScope: s => s?.device?.id || null,
+    backendAvailable: s => s?.serviceConnected === true,
+    readMainSessionState: () => ({ selectedId: "t1", thread: { id: "t1", requests: [] }, creating: false }),
+    notifySidePanesConnectionChanged() {},
+    notifySidePanesVisibilityChanged() {},
+    syncSharedSettings() {},
+    syncAppearanceThemeControls() {},
+    renderApprovals() {},
+    updateComposer() {},
+    scheduleMessages() {},
+    checkPendingCompactionReceipt() {},
+    threadDeletions: new Map(),
+    checkThreadDeletion: async () => {},
+    retireScheduledMessageRead() {},
+    stopRelatedSessionTimers() {},
+    scheduleRelatedOperationCheck() {},
+    stopGoalLiveTimer() {},
+    messageSkillLoadScope: "",
+    setMessageSkillLoadScope() {},
+    skillScope: "",
+    skillLoading: null,
+    reconnectChangedAuthorization: async () => {},
+    reloadScheduledMessages: async () => {},
+    refreshCachedCatalogs() {},
+    recoverQuestionReceipts: async () => {},
+    promoteReadPriority() {},
+    ensureStream() {},
+    connect: {},
+    refreshAll: async () => {},
+    loadSidebar: async () => {},
+    selectedThreadReadIncomplete: () => false,
+    selectionController: null,
+    getMainConversationPane: () => null,
+    api(path) {
+      assert.equal(path, "/api/session");
+      apiCalls++;
+      return new Promise(res => { pendingResolve = res; });
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${strip(connectionStateSource)}\n${strip(connectionSource)}\n${strip(lifecycleSource.slice(pollStart, pollEnd))}\n${strip(lifecycleSource.slice(probeStart, probeEnd))}`,
+    ctx
+  );
+  ctx.setStream({ readyState: 1, hasContinuousCursor: true, noteNetworkChange() {} });
+  ctx.setConnectionRtt({ deviceId: "dev-silent", nativeVersion: 1, connectionVersion: 0, milliseconds: 11 });
+  ctx.renderConnectionIndicator();
+  assert.equal(indicator.textContent, "11ms");
+  assert.equal(classes.has("online"), true);
+
+  // 手动触发探测：后台已发出 /api/session，但界面稳稳保持 "11ms" 和 online 绿态，绝不切换为 "正在探测…" 或 "连接中…"
+  const probePromise = ctx.probeConnectionRecovery({ reason: "manual", replacePending: true });
+  await clock.flushMicrotasks();
+  assert.equal(apiCalls, 1, "后台必须照常发起 /api/session 探测");
+  assert.equal(indicator.textContent, "11ms", "静默探测期间必须保持 11ms 显示不变");
+  assert.equal(classes.has("online"), true, "静默探测期间必须保持在线绿态");
+
+  // 24ms 后探测返回：无缝刷新为最新延迟 24ms
+  await clock.advance(24);
+  pendingResolve({ device: { id: "dev-silent", createdAtMs: 1 }, serviceConnected: true });
+  assert.equal(await probePromise, true);
+  assert.equal(indicator.textContent, "24ms");
+
+  // 硬断连显示短描述 "连接中断"，静默探测期间仍保持 "连接中断"
+  ctx.setConnection(false);
+  assert.equal(indicator.textContent, "连接中断");
+  const offlineProbe = ctx.probeConnectionRecovery({ reason: "manual", replacePending: true });
+  await clock.flushMicrotasks();
+  assert.equal(apiCalls, 2);
+  assert.equal(indicator.textContent, "连接中断", "硬断连静默探测期间同样不切为正在探测…");
+  pendingResolve({ device: { id: "dev-silent", createdAtMs: 1 }, serviceConnected: true });
+  await offlineProbe;
+  ctx.stopConnectionPoll();
 });
