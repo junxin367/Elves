@@ -93,9 +93,10 @@ pub(crate) struct SkillTarget {
     pub local_skills_dir: PathBuf,
     pub config_file_path: Option<PathBuf>,
     pub claude_config_dir_override: Option<String>,
-    /// 本机 Antigravity CLI 原生自动扫描 `~/.agents/skills/`，源目录内 Skill 默认自动生效。
-    pub auto_loads_agents_skills: bool,
-    /// 本机 `~/.agents/skills` 唯一源目录路径（用于 Codex 写/清 disabled 覆盖及 Junction 目标判定）。
+    /// 该实例是否原生直接扫描 `~/.agents/skills/`（如本机 Codex、本机 Antigravity；
+    /// 启用/关闭通过原生配置文件 `config.toml` / `skills.json` 控制，而非复制或建立冗余目录链接）。
+    pub reads_agents_skills: bool,
+    /// 本机 `~/.agents/skills` 唯一源目录路径（用于直读扫描、禁用覆盖及 Junction 目标判定）。
     pub canonical_agents_skills_dir: Option<PathBuf>,
 }
 
@@ -112,8 +113,11 @@ pub(crate) struct NativeSkillEntry {
     pub is_link: bool,
     /// 若为链接，记录其解析后的规范目标路径（仅本机内部对账与展示用）。
     pub link_target: Option<String>,
-    /// 该链接是否直接指向当前唯一源 `~/.agents/skills/<id>`。
+    /// 该链接是否直接指向当前唯一源 `~/.agents/skills/<id>`（或条目本身直接来自 `~/.agents/skills/<id>`）。
     pub points_to_canonical: bool,
+    /// 目标实例独立目录（如 `<codex_home>/skills/<id>`、`~/.gemini/config/skills/<id>`）中
+    /// 是否存在非指向权威源目录的实体副本或外部链接（用于未纳管/差异发现与关闭时保护用户文件）。
+    pub has_local_copy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +126,8 @@ pub(crate) struct NativeSkillsSnapshot {
     pub available: bool,
     pub error: Option<String>,
     pub revision: String,
+    /// 运行时确认该实例是否直接读取 `~/.agents/skills/`（包含本机直读及 WSL 软链共享宿主机 `.agents`）。
+    pub reads_agents_skills: bool,
     pub entries: BTreeMap<String, NativeSkillEntry>,
 }
 
@@ -325,6 +331,8 @@ pub(crate) fn compute_dir_revision(
         hasher.update(if entry.enabled { b"1" } else { b"0" });
         hasher.update(b"\0");
         hasher.update(if entry.is_link { b"L" } else { b"D" });
+        hasher.update(b"\0");
+        hasher.update(if entry.has_local_copy { b"C" } else { b"S" });
         hasher.update(b"\0");
         hasher.update(entry.content_hash.as_bytes());
         hasher.update(b"\n");

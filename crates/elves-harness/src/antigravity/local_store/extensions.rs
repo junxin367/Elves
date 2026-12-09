@@ -194,6 +194,85 @@ pub(super) fn collect_skill_scan_dirs(
     dirs
 }
 
+pub(crate) fn skills_config_path(gemini_root: &Path) -> PathBuf {
+    gemini_root.join("config").join("skills.json")
+}
+
+fn is_wsl_unc_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with(r"\\wsl.localhost\")
+        || lower.starts_with(r"\\wsl$\")
+        || lower.starts_with(r"\\?\unc\wsl.localhost\")
+        || lower.starts_with(r"\\?\unc\wsl$\")
+}
+
+fn exclude_case_insensitive(gemini_root: &Path) -> bool {
+    cfg!(windows) && !is_wsl_unc_path(gemini_root)
+}
+
+fn skill_exclude_key(raw: &str, case_insensitive: bool) -> String {
+    let trimmed = raw.trim();
+    if case_insensitive {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn collect_excludes_from_manifest(
+    path: &Path,
+    case_insensitive: bool,
+    out: &mut std::collections::HashSet<String>,
+) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let clean = text.trim_start_matches('\u{feff}');
+    let Ok(doc) = serde_json::from_str::<Value>(clean) else {
+        return;
+    };
+    if let Some(arr) = doc.get("exclude").and_then(Value::as_array) {
+        for item in arr.iter().filter_map(Value::as_str) {
+            let key = skill_exclude_key(item, case_insensitive);
+            if !key.is_empty() {
+                out.insert(key);
+            }
+        }
+    }
+}
+
+/// 读取 Antigravity 全局 `~/.gemini/config/skills.json`（及工作区 `.agents/skills.json`）中的顶层 `exclude` 目录名集合。
+/// 与官方 `agy` 规则对齐：顶层 `exclude` 按文件夹名屏蔽全局与工作区技能，但不影响 `~/.gemini/antigravity-cli/skills/`。
+pub(super) fn read_skills_json_excludes(
+    gemini_root: &Path,
+    workspace_root: Option<&Path>,
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let case_insensitive = exclude_case_insensitive(gemini_root);
+    if gemini_root.is_absolute() {
+        collect_excludes_from_manifest(
+            &skills_config_path(gemini_root),
+            case_insensitive,
+            &mut out,
+        );
+    }
+    if let Some(ws) = workspace_root.filter(|p| p.is_absolute()) {
+        collect_excludes_from_manifest(
+            &ws.join(".agents").join("skills.json"),
+            case_insensitive,
+            &mut out,
+        );
+    }
+    out
+}
+
 /// 扫描当前会话/工作区及用户级目录下的可用 Skills（返回名称、描述与真实 `SKILL.md` 路径）。
 pub(crate) fn scan_discovered_skills(
     gemini_root: &Path,
@@ -201,13 +280,23 @@ pub(crate) fn scan_discovered_skills(
     workspace_root: Option<&Path>,
 ) -> Vec<DiscoveredSkillSummary> {
     let dirs = collect_skill_scan_dirs(gemini_root, user_home_root, workspace_root);
+    let case_insensitive = exclude_case_insensitive(gemini_root);
+    let excludes = read_skills_json_excludes(gemini_root, workspace_root);
     let mut seen = BTreeSet::new();
     let mut rows: Vec<(String, DiscoveredSkillSummary)> = Vec::new();
-    for (_tag, dir) in dirs {
+    for (tag, dir) in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            let folder_name = entry.file_name().to_string_lossy().into_owned();
+            // 对齐官方 agy 发现规则：`skills.json` 顶层 `exclude` 按目录名隐藏除 `cli` 外全部来源的同名 Skill。
+            if tag != "cli"
+                && !excludes.is_empty()
+                && excludes.contains(&skill_exclude_key(&folder_name, case_insensitive))
+            {
+                continue;
+            }
             let folder = entry.path();
             let Ok(folder_meta) = std::fs::symlink_metadata(&folder) else {
                 continue;
@@ -232,7 +321,6 @@ pub(crate) fn scan_discovered_skills(
             let Ok(text) = std::fs::read_to_string(&skill_file) else {
                 continue;
             };
-            let folder_name = entry.file_name().to_string_lossy().into_owned();
             let (parsed_name, description) = parse_skill_frontmatter(&text);
             let name = if parsed_name.is_empty() {
                 folder_name
@@ -309,6 +397,34 @@ pub(crate) fn compute_skills_mcp_fingerprint(
         records.push("mcp|missing".into());
     }
 
+    // 同步跟踪 `~/.gemini/config/skills.json` 及工作区 `.agents/skills.json`（含顶层 `exclude` 开关变更），确保共享宿主及时温和换代。
+    let skills_json_path = skills_config_path(root);
+    if let Ok(meta) = std::fs::metadata(&skills_json_path) {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        records.push(format!("skills_json|{}|{}", meta.len(), mtime));
+    } else {
+        records.push("skills_json|missing".into());
+    }
+    if let Some(ws) = workspace_root.filter(|p| p.is_absolute()) {
+        let ws_skills_json_path = ws.join(".agents").join("skills.json");
+        if let Ok(meta) = std::fs::metadata(&ws_skills_json_path) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            records.push(format!("ws_skills_json|{}|{}", meta.len(), mtime));
+        } else {
+            records.push("ws_skills_json|missing".into());
+        }
+    }
+
     for (tag, dir) in collect_skill_scan_dirs(root, user_home, workspace_root) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -375,6 +491,8 @@ pub(crate) fn scan_local_skills(
         roots.push(("agents", home.join(".agents").join("skills")));
     }
 
+    let case_insensitive = exclude_case_insensitive(gemini_root);
+    let excludes = read_skills_json_excludes(gemini_root, None);
     let mut seen = BTreeSet::new();
     let mut rows: Vec<(String, Value)> = Vec::new();
     for (scope, dir) in roots {
@@ -382,6 +500,13 @@ pub(crate) fn scan_local_skills(
             continue;
         };
         for entry in entries.flatten() {
+            let folder_name = entry.file_name().to_string_lossy().into_owned();
+            if scope != "cli"
+                && !excludes.is_empty()
+                && excludes.contains(&skill_exclude_key(&folder_name, case_insensitive))
+            {
+                continue;
+            }
             let folder = entry.path();
             let Ok(folder_meta) = std::fs::symlink_metadata(&folder) else {
                 continue;
@@ -406,7 +531,6 @@ pub(crate) fn scan_local_skills(
             let Ok(text) = std::fs::read_to_string(&skill_file) else {
                 continue;
             };
-            let folder_name = entry.file_name().to_string_lossy().into_owned();
             let (parsed_name, description) = parse_skill_frontmatter(&text);
             let name = if parsed_name.is_empty() {
                 folder_name

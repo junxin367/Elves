@@ -353,3 +353,33 @@ test("MCP 与 Skills 设置页的悬停预读与打开读取共享在途 Promise
     assert.match(src, /preload\(\)\s*\{[\s\S]*startOrJoinSharedRead\(/, `${label} preload 须写入共享在途请求`);
   }
 });
+
+test("直读 ~/.agents/skills 的实例（Codex / Antigravity）在矩阵与新建弹窗中均可自由开关，不锁定控件", () => {
+  const skillsSettings = fs.readFileSync(new URL("../assets/harness/features/settings/skills-settings.js", import.meta.url), "utf8");
+  const skillsModals = fs.readFileSync(new URL("../assets/harness/features/settings/skills-modals.js", import.meta.url), "utf8");
+  assert.doesNotMatch(skillsSettings, /autoLoadsAgentsSkills|autoLocked/, "矩阵页不得因读取 .agents 而锁定开关");
+  assert.doesNotMatch(skillsModals, /autoLoadsAgentsSkills|autoLocked/, "新建弹窗不得因读取 .agents 而锁定实例选择");
+  assert.match(skillsSettings, /inst\.readsAgentsSkills/, "矩阵页应识别 readsAgentsSkills 展示原生配置提示");
+
+  const restore = createModalTestDom();
+  try {
+    const directInstances = [
+      { id: "codex:local", backend: "codex", name: "Codex", distribution: "", isWsl: false, available: true, readsAgentsSkills: true },
+      { id: "claude:local", backend: "claude", name: "Claude", distribution: "", isWsl: false, available: true, readsAgentsSkills: false },
+      { id: "antigravity:local", backend: "antigravity", name: "Antigravity", distribution: "", isWsl: false, available: true, readsAgentsSkills: true },
+    ];
+    const modal = openSkillEditModal({
+      mode: "create",
+      instances: directInstances,
+      existingIds: new Set(),
+      onSave: async () => {},
+    });
+    const checkboxes = modal.body.querySelectorAll("input");
+    const targetChecks = checkboxes.filter(el => el.type === "checkbox");
+    assert.equal(targetChecks.length, 3);
+    assert.ok(targetChecks.every(cb => cb.disabled === false), "Codex 与 Antigravity 复选框均须可自由勾选/取消");
+    modal.close("test");
+  } finally {
+    restore();
+  }
+});

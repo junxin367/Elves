@@ -117,8 +117,8 @@ export function openSkillEditModal({
   const modal = createModalDialog({
     title: isEdit ? `编辑 Skill · ${skill.name || skill.id}` : "添加 Skill",
     subtitle: isEdit
-      ? "保存后将直接更新 ~/.agents/skills/ 唯一源目录中的 SKILL.md（保留原有附带文件），全部已软链实例实时生效。"
-      : "在 ~/.agents/skills/ 创建唯一源目录，并为勾选的会话实例自动建立软链接。",
+      ? "保存后将直接更新 ~/.agents/skills/ 唯一源目录中的 SKILL.md（保留原有附带文件），全部已启用实例实时生效。"
+      : "在 ~/.agents/skills/ 创建唯一源目录，并按所选会话实例自动启用或写入禁用配置。",
     className: "mcp-modal-dialog skill-modal-dialog",
     bodyClassName: "mcp-modal-body",
     closeOnBackdrop: false,
@@ -258,18 +258,17 @@ export function openSkillEditModal({
   if (!isEdit && instances.length > 0) {
     const targetSection = element("div", "mcp-form-field");
     const targetHead = element("div", "mcp-form-label-row");
-    targetHead.append(element("span", "mcp-form-label", "创建后为以下实例建立软链接"));
+    targetHead.append(element("span", "mcp-form-label", "创建后为以下实例启用"));
     targetSection.append(targetHead);
     const targetList = element("div", "mcp-modal-inst-grid");
     for (const inst of instances) {
-      const autoLocked = Boolean(inst.autoLoadsAgentsSkills);
-      const chip = element("label", `mcp-modal-inst-chip${!inst.available || autoLocked ? " is-disabled" : ""}`);
+      // 用户要求（2026-12-09）：即使实例直读 ~/.agents/skills/（Codex / Antigravity），新建时也可自由取消勾选，
+      // 未勾选时后端自动写入对应的 config.toml / skills.json 禁用项。
+      const chip = element("label", `mcp-modal-inst-chip${!inst.available ? " is-disabled" : ""}`);
       const cb = createCheckbox({
-        checked: autoLocked ? true : draft.enabledInstances.has(inst.id),
-        disabled: !inst.available || autoLocked,
-        ariaLabel: autoLocked
-          ? `${instanceDisplayLabel(inst)} 自动加载 ~/.agents/skills/`
-          : `为 ${instanceDisplayLabel(inst)} 建立软链接`,
+        checked: draft.enabledInstances.has(inst.id),
+        disabled: !inst.available,
+        ariaLabel: `创建后为 ${instanceDisplayLabel(inst)} 启用`,
         onChange: checked => {
           if (checked) draft.enabledInstances.add(inst.id);
           else draft.enabledInstances.delete(inst.id);
@@ -278,8 +277,6 @@ export function openSkillEditModal({
       chip.append(cb, icon(inst.backend), element("span", "", instanceDisplayLabel(inst)));
       if (!inst.available) {
         chip.append(createBadge({ label: "离线", variant: "warning", size: "sm" }));
-      } else if (autoLocked) {
-        chip.append(createBadge({ label: "自动生效", variant: "neutral", size: "sm" }));
       }
       targetList.append(chip);
     }
@@ -372,7 +369,7 @@ export function openSkillEditModal({
             element(
               "span",
               "",
-              `此 Skill 源目录还包含 ${extraCount} 个附带文件（共 ${formatSkillBytes(res?.totalBytes || 0)}），编辑 SKILL.md 时会自动保留，全部软链实例即时共享。`,
+              `此 Skill 源目录还包含 ${extraCount} 个附带文件（共 ${formatSkillBytes(res?.totalBytes || 0)}），编辑 SKILL.md 时会自动保留，全部已启用实例即时共享。`,
             ),
           );
         }
@@ -412,7 +409,7 @@ export function openSkillImportModal({
 
   const modal = createModalDialog({
     title: "从实例导入 Skill",
-    subtitle: "扫描全部在线实例中尚未纳入 ~/.agents/skills/（或与源目录存在差异）的独立副本；导入后会汇入 ~/.agents/skills/ 并自动将原实例目录切换为软链接。",
+    subtitle: "扫描全部在线实例中尚未纳入 ~/.agents/skills/（或与源目录存在差异）的独立副本；导入后会汇入 ~/.agents/skills/ 并自动收敛原实例中的独立副本（直读清理副本或切换为软链接）。",
     className: "mcp-modal-dialog",
     bodyClassName: "mcp-modal-body",
     closeOnBackdrop: false,
@@ -429,7 +426,7 @@ export function openSkillImportModal({
     const empty = element("div", "mcp-import-empty");
     empty.append(
       icon("check"),
-      element("span", "", "所有在线实例中的 Skill 均已统一至 ~/.agents/skills/ 并通过软链接管理，暂无待导入项。"),
+      element("span", "", "所有在线实例中的 Skill 均已统一至 ~/.agents/skills/ 并完成共享收敛，暂无待导入项。"),
     );
     listWrap.append(empty);
   } else {
@@ -456,7 +453,7 @@ export function openSkillImportModal({
         titleLine.append(createBadge({ label: `${item.fileCount} 文件`, variant: "neutral", size: "sm" }));
       }
       if (item.conflict) {
-        titleLine.append(createBadge({ label: "覆盖源目录并转软链", variant: "warning", size: "sm" }));
+        titleLine.append(createBadge({ label: "覆盖源目录并收敛", variant: "warning", size: "sm" }));
       }
       main.append(titleLine);
       if (item.description) {
@@ -547,7 +544,7 @@ export function openSkillDetailModal({
 
   const modal = createModalDialog({
     title: `Skill 详情 · ${skill.name || skill.id}`,
-    subtitle: "唯一实体数据保存在 ~/.agents/skills/，其余实例通过软链接共享同一份目录。",
+    subtitle: "唯一实体数据保存在 ~/.agents/skills/，各实例通过原生直读或软链接共享同一份目录。",
     className: "mcp-modal-dialog skill-modal-dialog",
     bodyClassName: "mcp-modal-body",
     closeOnBackdrop: true,
@@ -614,14 +611,14 @@ export function openSkillDetailModal({
     }
     if (Array.isArray(detail?.targetPaths) && detail.targetPaths.length) {
       const stateLabels = {
-        auto: "源目录自动生效",
+        direct: "直读启用",
         linked: "已软链",
         copy: "历史副本",
         disabled: "已禁用",
         unlinked: "未链接",
         offline: "离线",
       };
-      pathsBox.append(element("div", "mcp-form-label", "各实例链接目标"));
+      pathsBox.append(element("div", "mcp-form-label", "各实例同步与启停状态"));
       const list = element("div", "skill-detail-list");
       for (const item of detail.targetPaths) {
         const row = element("div", "skill-detail-row");
@@ -631,11 +628,15 @@ export function openSkillDetailModal({
         if (tag) {
           label.append(createBadge({
             label: tag,
-            variant: item.state === "linked" || item.state === "auto" ? "success" : item.state === "offline" || item.state === "copy" ? "warning" : "neutral",
+            variant: item.state === "linked" || item.state === "direct" ? "success" : item.state === "offline" || item.state === "copy" ? "warning" : "neutral",
             size: "sm",
           }));
         }
-        row.append(label, element("code", "skill-detail-row-path", item.path || ""));
+        const pathEl = element("code", "skill-detail-row-path", item.path || "");
+        if (item.configPath) {
+          pathEl.title = `启停配置文件：${item.configPath}`;
+        }
+        row.append(label, pathEl);
         list.append(row);
       }
       pathsBox.append(list);

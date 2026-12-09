@@ -1,12 +1,13 @@
 //! 跨实例统一 Skills 管理子系统入口（`POST /api/settings/skills`）。
 //!
-//! 用户要求（2026-12-07）：唯一实体数据默认保存在 `~/.agents/skills/<id>/`，其余实例统一通过软链接接入：
+//! 用户要求（2026-12-07 & 2026-12-09）：唯一实体数据默认保存在 `~/.agents/skills/<id>/`，各实例按原生机制共享并独立启停：
 //! - `~/.agents/skills/` 直接作为唯一权威源目录，实时扫描生成规范列表与 CAS 修订号，与 `harness.db` 隔离；
-//! - Windows 本机实例（Codex / Claude）通过 NTFS Directory Junction 链接到 `~/.agents/skills/<id>`
-//!   （Codex 停用同步写入 `config.toml` `[[skills.config]] enabled = false`，启用时自动清理）；
-//! - 本机 Antigravity 原生自动扫描 `~/.agents/skills/`，源目录中的 Skill 默认自动生效；
-//! - WSL 实例（WSL Claude / WSL Antigravity）在目标 WSL 内通过 Linux 软链接指向宿主机 `/mnt/<drive>/.../.agents/skills/<id>`；
-//! - 严格区分本机可写管理、远程脱敏切换与只读访问，写操作完成后失效 Codex/Claude 技能缓存并广播
+//! - 原生直接读取 `~/.agents/skills/` 的实例同样支持独立开关，绝不锁定控件：
+//!   - 本机 Codex：直接读取 `~/.agents/skills/`，通过 `<codex_home>/config.toml` `[[skills.config]]` 启停（不建冗余 Junction）；
+//!   - 本机 Antigravity：直接读取 `~/.agents/skills/`，通过 `~/.gemini/config/skills.json` 顶层 `exclude` 启停（无损保留 `entries`/`inherits`）；
+//!   - 共享宿主机 `.agents` 的 WSL Antigravity（如 `~/.agents -> /mnt/c/.../.agents`）：同步识别并通过 WSL `~/.gemini/config/skills.json` 顶层 `exclude` 启停；
+//! - 其余实例（本机 Claude、WSL Claude、独立 WSL Antigravity）通过目录链接接入（Windows NTFS Junction / WSL Linux 软链），关闭仅移除链接不删源文件；
+//! - 严格区分本机可写管理、远程脱敏切换与只读访问，写操作完成后失效 Codex/Claude/Antigravity 技能缓存并广播
 //!   `remote/settingsChanged(kind:"skills")` 刷新输入区 `/` Skill 目录，绝不触发无关模型重探。
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,7 +42,7 @@ use model::{
 use reconcile::build_matrix_response;
 use transport::{
     CanonicalScanHint, SkillSyncAction, export_instance_skill, read_all_snapshots_with_hint,
-    resolve_targets, write_instance_skill,
+    refresh_instance_revision, resolve_targets, write_instance_skill,
 };
 
 static SKILLS_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
@@ -389,8 +390,10 @@ pub(super) async fn endpoint(
                 .iter()
                 .map(|snap| {
                     let t = &snap.target;
-                    let link_mode = if t.auto_loads_agents_skills {
-                        "auto"
+                    let native_opt = snap.entries.get(id);
+                    let has_local_copy = native_opt.is_some_and(|n| n.has_local_copy);
+                    let link_mode = if snap.reads_agents_skills {
+                        "direct"
                     } else if t.is_wsl {
                         "symlink"
                     } else {
@@ -398,11 +401,11 @@ pub(super) async fn endpoint(
                     };
                     let state_tag = if !snap.available {
                         "offline"
-                    } else if t.auto_loads_agents_skills {
-                        "auto"
-                    } else if let Some(native) = snap.entries.get(id) {
+                    } else if let Some(native) = native_opt {
                         if !native.enabled {
                             "disabled"
+                        } else if snap.reads_agents_skills && !native.has_local_copy {
+                            "direct"
                         } else if native.is_link && native.points_to_canonical {
                             "linked"
                         } else {
@@ -411,15 +414,29 @@ pub(super) async fn endpoint(
                     } else {
                         "unlinked"
                     };
-                    json!({
+                    let display_path = if snap.reads_agents_skills && !has_local_copy {
+                        format!("{}/{}", live.canonical_display.trim_end_matches('/'), id)
+                    } else {
+                        format!("{}/{}", t.skills_dir_display.trim_end_matches('/'), id)
+                    };
+                    let mut item = json!({
                         "instanceId": t.id,
                         "label": t.label,
                         "backend": t.backend,
                         "isWsl": t.is_wsl,
+                        "readsAgentsSkills": snap.reads_agents_skills,
                         "linkMode": link_mode,
                         "state": state_tag,
-                        "path": format!("{}/{}", t.skills_dir_display.trim_end_matches('/'), id),
-                    })
+                        "path": display_path,
+                    });
+                    if snap.reads_agents_skills {
+                        if let Some(cfg) = &t.config_file_path {
+                            item["configPath"] = json!(format_display_path(cfg));
+                        } else if t.is_wsl && t.backend == "antigravity" {
+                            item["configPath"] = json!("~/.gemini/config/skills.json");
+                        }
+                    }
+                    item
                 })
                 .collect();
 
@@ -503,11 +520,13 @@ pub(super) async fn endpoint(
                 SkillSyncAction::Link {
                     canonical_dir: &canonical_skill_dir,
                     skill_name: &entry.name,
+                    converge_local_copy: false,
                 }
             } else {
                 SkillSyncAction::Disable {
                     canonical_dir: Some(&canonical_skill_dir),
-                    write_codex_disable_override: true,
+                    skill_name: Some(&entry.name),
+                    write_disable_override: true,
                 }
             };
             let canonical_hint = CanonicalScanHint {
@@ -673,9 +692,9 @@ pub(super) async fn endpoint(
             let next_bundle = SkillBundle { files: next_files };
             validate_bundle(&next_bundle)?;
 
-            // 收集需要建立/收敛链接与需要写入 Codex 禁用的在线实例，并预校验 revision。
+            // 收集需要启用/收敛的在线实例以及未勾选但直读 ~/.agents/skills 的实例（需写原生禁用配置），并预校验 revision。
             let mut link_targets = Vec::new();
-            let mut codex_disable_targets = Vec::new();
+            let mut disable_targets = Vec::new();
             let mut skipped_offline = Vec::new();
             let mut already_linked_instances = Vec::new();
 
@@ -687,12 +706,6 @@ pub(super) async fn endpoint(
                         .collect();
                     for snap in &live.snapshots {
                         let wants_on = selected_set.contains(&snap.target.id);
-                        if snap.target.auto_loads_agents_skills {
-                            if snap.available {
-                                already_linked_instances.push(snap.target.id.clone());
-                            }
-                            continue;
-                        }
                         if !snap.available {
                             if wants_on {
                                 skipped_offline.push(json!({
@@ -703,7 +716,7 @@ pub(super) async fn endpoint(
                             }
                             continue;
                         }
-                        if (wants_on || snap.target.backend == "codex")
+                        if (wants_on || snap.reads_agents_skills)
                             && let Some(exp) = expected_instance_revs.get(&snap.target.id)
                             && !exp.is_empty()
                             && exp != &snap.revision
@@ -718,20 +731,15 @@ pub(super) async fn endpoint(
                         }
                         if wants_on {
                             link_targets.push(snap.clone());
-                        } else if snap.target.backend == "codex" {
-                            // 本机 Codex 未勾选时显式写入 disabled，避免 Codex 原生扫描 ~/.agents/skills 误生效。
-                            codex_disable_targets.push(snap.clone());
+                        } else if snap.reads_agents_skills {
+                            // 直读 ~/.agents/skills 的实例（本机 Codex、本机 Antigravity 及共享宿主机 .agents 的 WSL Antigravity）
+                            // 未勾选时显式写入对应禁用配置，避免新建后原生自动生效。
+                            disable_targets.push(snap.clone());
                         }
                     }
                 }
                 _ => {
                     for snap in &live.snapshots {
-                        if snap.target.auto_loads_agents_skills {
-                            if snap.available {
-                                already_linked_instances.push(snap.target.id.clone());
-                            }
-                            continue;
-                        }
                         if !snap.available {
                             skipped_offline.push(json!({
                                 "instanceId": snap.target.id,
@@ -746,8 +754,10 @@ pub(super) async fn endpoint(
                         if !native.enabled {
                             continue;
                         }
-                        if native.is_link && native.points_to_canonical {
-                            // 已经软链指向 ~/.agents/skills/<id>：只更新源目录即实时生效，无需改写实例目录。
+                        if (snap.reads_agents_skills && !native.has_local_copy)
+                            || (native.is_link && native.points_to_canonical)
+                        {
+                            // 已直读或软链指向 ~/.agents/skills/<id> 且无本地独立副本：只更新源目录即实时生效，无需改写实例目录。
                             already_linked_instances.push(snap.target.id.clone());
                             continue;
                         }
@@ -763,7 +773,7 @@ pub(super) async fn endpoint(
                                 ),
                             ));
                         }
-                        // 若该已启用实例仍为旧版副本，借编辑机会顺手收敛为软链接。
+                        // 若该已启用实例仍为旧版实体副本，借编辑机会顺手收敛。
                         link_targets.push(snap.clone());
                     }
                 }
@@ -797,14 +807,24 @@ pub(super) async fn endpoint(
             let mut synced_instances = already_linked_instances;
             let mut failed_instances = Vec::new();
             for snap in &link_targets {
+                // 写入 ~/.agents/skills/<id> 会同步改变直读型实例的快照修订号；
+                // 此刻仍持有 SKILLS_WRITE 锁且已完成写入前外部 CAS 校验，刷新写入后基线修订号再写入。
+                let effective_rev = if snap.reads_agents_skills {
+                    refresh_instance_revision(&snap.target, Some(&post_write_hint))
+                        .await
+                        .unwrap_or_else(|_| snap.revision.clone())
+                } else {
+                    snap.revision.clone()
+                };
                 match write_instance_skill(
                     &snap.target,
                     id,
                     SkillSyncAction::Link {
                         canonical_dir: &canonical_skill_dir,
                         skill_name: name,
+                        converge_local_copy: mode == "update",
                     },
-                    &snap.revision,
+                    &effective_rev,
                     &authorization,
                     Some(&post_write_hint),
                 )
@@ -818,19 +838,34 @@ pub(super) async fn endpoint(
                     })),
                 }
             }
-            for snap in &codex_disable_targets {
-                let _ = write_instance_skill(
+            for snap in &disable_targets {
+                let effective_rev = if snap.reads_agents_skills {
+                    refresh_instance_revision(&snap.target, Some(&post_write_hint))
+                        .await
+                        .unwrap_or_else(|_| snap.revision.clone())
+                } else {
+                    snap.revision.clone()
+                };
+                if let Err(err) = write_instance_skill(
                     &snap.target,
                     id,
                     SkillSyncAction::Disable {
                         canonical_dir: Some(&canonical_skill_dir),
-                        write_codex_disable_override: true,
+                        skill_name: Some(name),
+                        write_disable_override: true,
                     },
-                    &snap.revision,
+                    &effective_rev,
                     &authorization,
                     Some(&post_write_hint),
                 )
-                .await;
+                .await
+                {
+                    failed_instances.push(json!({
+                        "instanceId": snap.target.id,
+                        "label": snap.target.label,
+                        "message": err.message,
+                    }));
+                }
             }
 
             notify_skills_mutated(&state).await;
@@ -889,17 +924,15 @@ pub(super) async fn endpoint(
                     "~/.agents/skills 源目录已被其他操作更新，请重新读取核对",
                 ));
             }
-            if !live.doc.skills.contains_key(id) {
+            let Some(delete_entry) = live.doc.skills.get(id) else {
                 return Err(SkillError::new(404, "该 Skill 已不存在，请重新读取"));
-            }
+            };
+            let delete_skill_name = delete_entry.name.clone();
 
-            // 预校验全部需清理实例的 revision（本机 Antigravity 无独立链接可跳过；Codex 需顺带清理残留 disabled 项）。
+            // 预校验全部需清理实例的 revision（含直读 ~/.agents/skills 的 Codex/Antigravity，需清理残留禁用配置与旧链接）。
             let mut to_clean = Vec::new();
             let mut skipped_offline = Vec::new();
             for snap in &live.snapshots {
-                if snap.target.auto_loads_agents_skills {
-                    continue;
-                }
                 if !snap.available {
                     skipped_offline.push(json!({
                         "instanceId": snap.target.id,
@@ -908,7 +941,7 @@ pub(super) async fn endpoint(
                     }));
                     continue;
                 }
-                let needs_clean = snap.entries.contains_key(id) || snap.target.backend == "codex";
+                let needs_clean = snap.entries.contains_key(id) || snap.reads_agents_skills;
                 if !needs_clean {
                     continue;
                 }
@@ -927,7 +960,7 @@ pub(super) async fn endpoint(
                 to_clean.push(snap);
             }
 
-            // 先清理各在线实例中的软链/Junction 与 Codex 残留禁用项，避免留下悬空断链。
+            // 先清理各在线实例中的软链/Junction 与残留禁用项，避免留下悬空断链或孤立禁用配置。
             let canonical_skill_dir = registry::skill_dir(&live.canonical_root, id);
             let delete_hint = live.canonical_hint();
             let mut cleaned = Vec::new();
@@ -938,7 +971,8 @@ pub(super) async fn endpoint(
                     id,
                     SkillSyncAction::Disable {
                         canonical_dir: Some(&canonical_skill_dir),
-                        write_codex_disable_override: false,
+                        skill_name: Some(&delete_skill_name),
+                        write_disable_override: false,
                     },
                     &snap.revision,
                     &authorization,
@@ -1121,8 +1155,9 @@ pub(super) async fn endpoint(
             )
             .await?;
 
-            // 导入到 ~/.agents/skills 后，自动将原实例中的独立副本收敛替换为软链/Junction，
-            // 确保磁盘上只有 ~/.agents/skills 这一份实体数据。
+            // 导入到 ~/.agents/skills 后，自动将原实例中的独立副本收敛：
+            // - 直读 ~/.agents/skills 的实例直接清理旧副本并清除禁用项（无需多余软链）；
+            // - 其余实例将独立副本替换为指向 ~/.agents/skills/<id> 的软链/Junction。
             let mut imported_resolved = live.resolved_paths.clone();
             for (id, _, _) in &prepared {
                 let dir = registry::skill_dir(&live.canonical_root, id);
@@ -1136,21 +1171,30 @@ pub(super) async fn endpoint(
                 doc: doc_imported,
                 resolved_paths: imported_resolved,
             };
-            let mut latest_revs: BTreeMap<String, String> = live
-                .snapshots
-                .iter()
-                .map(|s| (s.target.id.clone(), s.revision.clone()))
-                .collect();
+            let mut latest_revs: BTreeMap<String, String> = BTreeMap::new();
+            for snap in &live.snapshots {
+                if !snap.available {
+                    continue;
+                }
+                let rev = if snap.reads_agents_skills {
+                    refresh_instance_revision(&snap.target, Some(&import_hint))
+                        .await
+                        .unwrap_or_else(|_| snap.revision.clone())
+                } else {
+                    snap.revision.clone()
+                };
+                latest_revs.insert(snap.target.id.clone(), rev);
+            }
             for (id, skill_name, _) in &prepared {
                 let canonical_skill_dir = registry::skill_dir(&live.canonical_root, id);
                 for snap in &live.snapshots {
-                    if !snap.available || snap.target.auto_loads_agents_skills {
+                    if !snap.available {
                         continue;
                     }
                     let Some(native) = snap.entries.get(id) else {
                         continue;
                     };
-                    if native.is_link && native.points_to_canonical {
+                    if native.points_to_canonical && !native.has_local_copy {
                         continue;
                     }
                     let rev = latest_revs
@@ -1163,6 +1207,7 @@ pub(super) async fn endpoint(
                         SkillSyncAction::Link {
                             canonical_dir: &canonical_skill_dir,
                             skill_name,
+                            converge_local_copy: true,
                         },
                         &rev,
                         &authorization,

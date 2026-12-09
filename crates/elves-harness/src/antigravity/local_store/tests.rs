@@ -595,6 +595,44 @@ fn scans_local_skills_and_reads_mcp_and_hooks_safely() {
     assert_eq!(skills["data"][0]["name"], "demo-skill");
     assert_eq!(skills["data"][0]["description"], "Use for testing skill scan");
 
+    // 写入 ~/.gemini/config/skills.json 顶层 exclude 后，本地扫描与宿主指纹必须同步过滤并感知变化。
+    let fp_before = compute_skills_mcp_fingerprint(Some(&gemini), None);
+    std::fs::write(cfg.join("skills.json"), r#"{"exclude":["demo-skill"]}"#).unwrap();
+    let fp_after = compute_skills_mcp_fingerprint(Some(&gemini), None);
+    assert_ne!(fp_before, fp_after);
+    assert!(scan_slash_skills(&gemini, Some(dir.path()), None).is_empty());
+    assert!(
+        scan_local_skills(&gemini, Some(dir.path())).unwrap()["data"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_file(cfg.join("skills.json")).unwrap();
+
+    // 工作区 `.agents/skills.json` 顶层 `exclude` 同样生效且驱动宿主指纹变更，但 `~/.gemini/antigravity-cli/skills/` 不受屏蔽。
+    let cli_skill = gemini.join("antigravity-cli").join("skills").join("cli-helper");
+    std::fs::create_dir_all(&cli_skill).unwrap();
+    std::fs::write(
+        cli_skill.join("SKILL.md"),
+        "---\nname: cli-helper\ndescription: CLI skill\n---\n\nAlways visible.\n",
+    )
+    .unwrap();
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(ws.join(".agents")).unwrap();
+    let ws_fp_before = compute_skills_mcp_fingerprint(Some(&gemini), Some(&ws));
+    std::fs::write(
+        ws.join(".agents").join("skills.json"),
+        r#"{"exclude":["demo-skill","cli-helper"]}"#,
+    )
+    .unwrap();
+    let ws_fp_after = compute_skills_mcp_fingerprint(Some(&gemini), Some(&ws));
+    assert_ne!(ws_fp_before, ws_fp_after);
+    let ws_slash = scan_slash_skills(&gemini, Some(dir.path()), Some(&ws));
+    assert_eq!(ws_slash.len(), 1);
+    assert_eq!(ws_slash[0]["command"], "cli-helper");
+    std::fs::remove_dir_all(&ws).unwrap();
+    std::fs::remove_dir_all(gemini.join("antigravity-cli")).unwrap();
+
     let (mcp, _rev) = read_mcp_inventory(&gemini).unwrap();
     let mcp_json = serde_json::to_string(&mcp).unwrap();
     assert!(!mcp_json.contains("do-not-leak"));

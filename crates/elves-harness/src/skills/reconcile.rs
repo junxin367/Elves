@@ -29,8 +29,6 @@ pub(crate) fn build_matrix_response(
         .map(|snap| {
             let enabled_count = if !snap.available {
                 0
-            } else if snap.target.auto_loads_agents_skills {
-                registry.skills.len()
             } else {
                 registry
                     .skills
@@ -51,10 +49,10 @@ pub(crate) fn build_matrix_response(
                 "hiddenInSidebar".into(),
                 json!(snap.target.hidden_in_sidebar),
             );
-            obj.insert(
-                "autoLoadsAgentsSkills".into(),
-                json!(snap.target.auto_loads_agents_skills),
-            );
+            // 用户要求（2026-12-09）：即使实例直接读取 ~/.agents/skills/（如本机 Codex、本机 Antigravity
+            // 及共享宿主机 .agents 的 WSL Antigravity），也必须允许在矩阵中独立开关，绝不锁定控件。
+            // 下发 readsAgentsSkills 仅用于说明启停方式（原生配置文件 vs 目录软链接），不再锁定操作。
+            obj.insert("readsAgentsSkills".into(), json!(snap.reads_agents_skills));
             obj.insert("available".into(), json!(snap.available));
             if let Some(error) = &snap.error {
                 obj.insert("error".into(), json!(error));
@@ -86,8 +84,6 @@ pub(crate) fn build_matrix_response(
             for snap in snapshots {
                 let is_on = if !snap.available {
                     false
-                } else if snap.target.auto_loads_agents_skills {
-                    true
                 } else {
                     snap.entries
                         .get(&skill.id)
@@ -95,8 +91,8 @@ pub(crate) fn build_matrix_response(
                 };
                 enabled_map.insert(snap.target.id.clone(), json!(is_on));
                 if is_on
-                    && !snap.target.auto_loads_agents_skills
                     && let Some(native) = snap.entries.get(&skill.id)
+                    && native.has_local_copy
                     && !native.points_to_canonical
                     && native.content_hash != skill.content_hash
                 {
@@ -176,8 +172,8 @@ fn build_discovered_candidates(
             if validate_skill_id(id).is_err() {
                 continue;
             }
-            // 已正确软链/Junction 指向 ~/.agents/skills/<id> 的条目无需导入或对账差异。
-            if entry.is_link && entry.points_to_canonical {
+            // 已直接读取 ~/.agents/skills/<id> 或已正确软链/Junction 指向源目录且无独立副本的条目无需导入或对账差异。
+            if entry.points_to_canonical && !entry.has_local_copy {
                 continue;
             }
             let lower_id = id.to_ascii_lowercase();
@@ -216,7 +212,7 @@ fn build_discovered_candidates(
                         },
                         conflict: true,
                         conflict_note: format!(
-                            "~/.agents/skills 已有同名 Skill，勾选后将以 {} 中的最新目录覆盖源目录，并将其切换为软链接。",
+                            "~/.agents/skills 已有同名 Skill，勾选后将以 {} 中的最新目录覆盖源目录，并收敛原实例中的独立副本。",
                             snap.target.label
                         ),
                     });
