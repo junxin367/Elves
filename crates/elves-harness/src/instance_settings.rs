@@ -2201,9 +2201,13 @@ async fn antigravity_settings(
     let version_tuple: Option<Result<(u64, u64, u64), String>> = version_result
         .as_ref()
         .map(|res| res.as_ref().map(|(tuple, _)| *tuple).map_err(Clone::clone));
+    let mut catalog_unauthenticated = false;
     let catalog = match catalog_result {
         Some(Ok(value)) => Some(value),
         Some(Err(failure)) if section == "general" => {
+            if failure.code == 401 {
+                catalog_unauthenticated = true;
+            }
             capability_error = format!("无法读取当前 Antigravity 实例模型目录：{}", failure.message);
             None
         }
@@ -2609,6 +2613,10 @@ async fn antigravity_settings(
     }
     if section == "general" {
         if target.installed {
+            // 若本次请求刚经 ACP 模型目录探测明确确认 401 未登录，不再在同一请求内重复触发后台额度/TUI 重探
+            // （即使本机残留旧 app_storage.json 也不再白拉起后台 TUI）。
+            let allow_post_catalog_probe = allow_account_probe && !catalog_unauthenticated;
+            let force_account_reprobe = force_reload && !catalog_unauthenticated;
             response["connection"] = api_config::connection_view(
                 state,
                 instance,
@@ -2617,8 +2625,8 @@ async fn antigravity_settings(
                 &preference["instances"][instance],
                 can_configure_desktop_api,
                 false,
-                allow_account_probe,
-                force_reload,
+                allow_post_catalog_probe,
+                force_account_reprobe,
             )
             .await;
         }

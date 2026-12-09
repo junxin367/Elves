@@ -381,6 +381,13 @@ pub(super) async fn connection_view(
                 None => (None, None),
             };
             let authenticated = email.is_some() || plan.is_some();
+            let email_probing = authenticated
+                && email.is_none()
+                && state
+                    .controller
+                    .antigravity
+                    .is_email_probing(instance)
+                    .await;
             json!({
                 "mode": "account",
                 "authenticated": authenticated,
@@ -388,6 +395,7 @@ pub(super) async fn connection_view(
                 "apiUrl": "",
                 "email": email,
                 "plan": plan,
+                "emailProbing": email_probing,
                 "canConfigureApi": false,
                 "canLogin": !authenticated && can_configure_desktop_api
             })
@@ -1741,12 +1749,123 @@ fn windows_wsl_exe() -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
+fn safe_windows_signal_path(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|ch| {
+            matches!(
+                ch,
+                '"' | '\'' | '&' | '|' | '<' | '>' | '^' | '%' | '$' | '`' | ';' | '\r' | '\n'
+            ) || ch.is_control()
+        })
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+#[cfg(windows)]
+fn windows_path_to_wsl_mnt(path: &Path) -> Option<String> {
+    let raw = safe_windows_signal_path(path)?;
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    if bytes[2] != b'\\' && bytes[2] != b'/' {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let rest = raw[3..].replace('\\', "/");
+    Some(format!("/mnt/{drive}/{rest}"))
+}
+
+#[cfg(windows)]
+fn cleanup_stale_login_signals(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let max_age = std::time::Duration::from_secs(30 * 60);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn render_windows_login_batch_script(
+    spec: &LoginCliSpec,
+    signal_file: Option<&Path>,
+) -> Result<String, ApiError> {
+    if spec
+        .executable
+        .chars()
+        .any(|ch| matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\r' | '\n'))
+    {
+        return Err(ApiError::new(400, "实例可执行文件路径包含不支持的字符"));
+    }
+    let mut cmd_line = format!("call \"{}\"", spec.executable);
+    for arg in &spec.args {
+        cmd_line.push(' ');
+        cmd_line.push_str(arg);
+    }
+    // 使用临时 .cmd 批处理承载复合命令，并使用 goto 标签代替 `if (...) else (...)` 括号块，
+    // 彻底免疫路径中含空格、括号 `(` `)` 及 `desktop_launch::quoted()` 对 `cmd.exe /c` 参数引号转义的影响；
+    // 使用 `EQU 0` 精确比对退出码，避免 Ctrl+C 负退出码被误判为成功。
+    let mut lines = vec![
+        "@echo off".to_owned(),
+        "chcp 65001 >nul".to_owned(),
+    ];
+    if spec.disable_agy_auto_update {
+        lines.push("set \"AGY_CLI_DISABLE_AUTO_UPDATE=true\"".to_owned());
+    }
+    lines.push(cmd_line);
+    lines.push("set \"ELVES_EXIT=%ERRORLEVEL%\"".to_owned());
+    if let Some(sig) = signal_file.and_then(safe_windows_signal_path) {
+        let tmp = format!("{sig}.tmp");
+        lines.push("if %ELVES_EXIT% EQU 0 goto :elves_ok".to_owned());
+        lines.push(format!(">\"{tmp}\" echo fail"));
+        lines.push(format!("move /y \"{tmp}\" \"{sig}\" >nul 2>nul"));
+        lines.push("echo.".to_owned());
+        lines.push("echo 登录未完成（退出码 %ELVES_EXIT%），请查看上方输出后按回车键关闭窗口。".to_owned());
+        lines.push("pause".to_owned());
+        lines.push("exit /b %ELVES_EXIT%".to_owned());
+        lines.push(":elves_ok".to_owned());
+        lines.push(format!(">\"{tmp}\" echo ok"));
+        lines.push(format!("move /y \"{tmp}\" \"{sig}\" >nul 2>nul"));
+        lines.push("echo.".to_owned());
+        lines.push("echo 登录流程已结束，可按回车键关闭窗口。".to_owned());
+        lines.push("pause".to_owned());
+        lines.push("exit /b 0".to_owned());
+    } else {
+        lines.push("echo.".to_owned());
+        lines.push("pause".to_owned());
+    }
+    Ok(lines.join("\r\n") + "\r\n")
+}
+
+#[cfg(windows)]
 fn build_windows_login_launch_request(
     spec: &LoginCliSpec,
     distribution: &str,
     user: &str,
     local_home: &Path,
     terminal: Option<&Path>,
+    signal_file: Option<&Path>,
+    local_batch_script: Option<&Path>,
 ) -> Result<crate::desktop_launch::LaunchRequest, ApiError> {
     use std::ffi::OsString;
     use crate::desktop_launch::{ForegroundPolicy, LaunchAction, LaunchRequest};
@@ -1764,12 +1883,28 @@ fn build_windows_login_launch_request(
         }
         // WSL 启动严格经 /bin/bash -lc 继承目标发行版登录环境与有效时区，固定在 ~ 目录；
         // Antigravity 同步注入 AGY_CLI_DISABLE_AUTO_UPDATE=true 防止登录子进程触发自带弹窗自更新；
-        // 登录命令结束后等待按回车再关闭，避免异常退出时用户来不及查看错误输出。
-        let script = if spec.disable_agy_auto_update {
-            r#"export AGY_CLI_DISABLE_AUTO_UPDATE=true; "$@"; code=$?; echo ""; if [ "$code" -eq 0 ]; then echo "登录流程已结束，可按回车键关闭窗口。"; else echo "登录未完成（退出码 $code），请查看上方输出后按回车键关闭窗口。"; fi; read -r _"#
+        // 成功与失败均原子写入状态信号（ok / fail，不含任何凭据），使登录成功立刻刷新、取消/失败立刻结束等待窗口。
+        let (ok_signal_stmt, fail_signal_stmt) = signal_file
+            .and_then(windows_path_to_wsl_mnt)
+            .map(|mnt| {
+                (
+                    format!(
+                        "(printf 'ok\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true; "
+                    ),
+                    format!(
+                        "(printf 'fail\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true; "
+                    ),
+                )
+            })
+            .unwrap_or_default();
+        let prefix = if spec.disable_agy_auto_update {
+            "export AGY_CLI_DISABLE_AUTO_UPDATE=true; "
         } else {
-            r#""$@"; code=$?; echo ""; if [ "$code" -eq 0 ]; then echo "登录流程已结束，可按回车键关闭窗口。"; else echo "登录未完成（退出码 $code），请查看上方输出后按回车键关闭窗口。"; fi; read -r _"#
+            ""
         };
+        let script = format!(
+            r#"{prefix}"$@"; code=$?; echo ""; if [ "$code" -eq 0 ]; then {ok_signal_stmt}echo "登录流程已结束，可按回车键关闭窗口。"; else {fail_signal_stmt}echo "登录未完成（退出码 $code），请查看上方输出后按回车键关闭窗口。"; fi; read -r _"#
+        );
         wsl_args.extend(
             [
                 "--cd",
@@ -1777,7 +1912,7 @@ fn build_windows_login_launch_request(
                 "--exec",
                 "/bin/bash",
                 "-lc",
-                script,
+                script.as_str(),
                 "--",
                 spec.executable.as_str(),
             ]
@@ -1788,30 +1923,31 @@ fn build_windows_login_launch_request(
         args = wsl_args;
         (wsl_exe, local_home.to_path_buf())
     } else {
-        // 本机 Windows 路径拒绝可能导致 cmd 元字符注入的字符，防止异常可执行路径被解释为多条命令。
-        if spec
-            .executable
-            .chars()
-            .any(|ch| matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\r' | '\n'))
-        {
-            return Err(ApiError::new(400, "实例可执行文件路径包含不支持的字符"));
-        }
         let cmd_exe = windows_cmd_exe();
-        let mut inner = String::new();
-        if spec.disable_agy_auto_update {
-            inner.push_str("set \"AGY_CLI_DISABLE_AUTO_UPDATE=true\" && ");
+        if let Some(batch) = local_batch_script {
+            if terminal.is_some() {
+                // 有 wt.exe 时由 wt.exe 按标准 CRT 规则解析 `/c` 再启动 `cmd.exe /c "<batch>"`，完整保留标题与标签页。
+                args.push(OsString::from("/c"));
+                args.push(batch.as_os_str().to_os_string());
+                (cmd_exe, local_home.to_path_buf())
+            } else {
+                // 无 wt.exe 时直接以 `.cmd` 作为可执行目标交由 ShellExecuteExW / Command 启动可见控制台（lpParameters 为空），
+                // 彻底避免 `desktop_launch::quoted` 把 `"/c"` 加引号导致含空格路径在 `cmd.exe` 去引号规则下必败。
+                (batch.to_path_buf(), local_home.to_path_buf())
+            }
+        } else {
+            if spec
+                .executable
+                .chars()
+                .any(|ch| matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\r' | '\n'))
+            {
+                return Err(ApiError::new(400, "实例可执行文件路径包含不支持的字符"));
+            }
+            args.push(OsString::from("/c"));
+            args.push(OsString::from(&spec.executable));
+            args.extend(spec.args.iter().map(OsString::from));
+            (cmd_exe, local_home.to_path_buf())
         }
-        inner.push_str("call \"");
-        inner.push_str(&spec.executable);
-        inner.push('"');
-        for arg in &spec.args {
-            inner.push(' ');
-            inner.push_str(arg);
-        }
-        inner.push_str(" & echo. & pause");
-        args.push(OsString::from("/c"));
-        args.push(OsString::from(inner));
-        (cmd_exe, local_home.to_path_buf())
     };
 
     let (program, final_args, owner_names, policy) = if let Some(wt) = terminal {
@@ -1910,6 +2046,8 @@ pub(super) async fn launch_instance_login(
     let spec = login_cli_spec(&target.backend, &executable, &environment.distribution)?;
 
     // 清理该实例的登出探测冷却缓存，确保用户在终端完成登录后立即能被设置页复核识别。
+    // Antigravity 额外进入带代次 token 的 5 分钟登录等待窗口，避免登录完成前的轮询写入 60s 认证冷却或触发 30s TUI 阻塞。
+    let mut agy_watch_token: Option<u64> = None;
     match target.backend.as_str() {
         "claude" => {
             state
@@ -1919,11 +2057,13 @@ pub(super) async fn launch_instance_login(
                 .await;
         }
         "antigravity" => {
-            state
-                .controller
-                .antigravity
-                .clear_login_probe_cooldown(instance)
-                .await;
+            agy_watch_token = Some(
+                state
+                    .controller
+                    .antigravity
+                    .begin_login_watch(instance)
+                    .await,
+            );
         }
         _ => {}
     }
@@ -1940,15 +2080,91 @@ pub(super) async fn launch_instance_login(
             })
             .unwrap_or_else(|| std::env::temp_dir());
         let terminal = find_windows_terminal();
+        // 优先使用 state_dir/login-signals；若该路径含不兼容批处理/WSL 的特殊字符，自动回退到系统临时目录，
+        // 避免回落到裸 `cmd.exe /c <exe>` 丢失 `AGY_CLI_DISABLE_AUTO_UPDATE=true` 与 `pause`。
+        let pick_signal_dir = |candidate: std::path::PathBuf| -> Option<std::path::PathBuf> {
+            std::fs::create_dir_all(&candidate).ok()?;
+            let probe = candidate.join("probe.cmd");
+            let usable = if environment.distribution.trim().is_empty() {
+                safe_windows_signal_path(&probe).is_some()
+            } else {
+                windows_path_to_wsl_mnt(&probe).is_some()
+            };
+            usable.then_some(candidate)
+        };
+        let signal_dir = pick_signal_dir(state.controller.state_dir.join("login-signals"))
+            .or_else(|| pick_signal_dir(std::env::temp_dir().join("elves-login-signals")));
+        if let Some(ref dir) = signal_dir {
+            cleanup_stale_login_signals(dir);
+        }
+        let agy_signal = if target.backend == "antigravity"
+            && let Some(ref dir) = signal_dir
+            && let Some(agy_cfg) = target.antigravity_config.clone()
+        {
+            Some((dir.join(format!("agy-{}.done", uuid::Uuid::new_v4())), agy_cfg))
+        } else {
+            None
+        };
+        let local_batch_script = if environment.distribution.trim().is_empty()
+            && let Some(ref dir) = signal_dir
+        {
+            let batch_path = dir.join(format!("login-{}.cmd", uuid::Uuid::new_v4()));
+            let script_text = render_windows_login_batch_script(
+                &spec,
+                agy_signal.as_ref().map(|(path, _)| path.as_path()),
+            )?;
+            std::fs::write(&batch_path, script_text)
+                .map_err(|error| ApiError::new(500, format!("无法准备登录终端脚本：{error}")))?;
+            Some(batch_path)
+        } else {
+            None
+        };
         let request = build_windows_login_launch_request(
             &spec,
             &environment.distribution,
             &environment.user,
             &local_home,
             terminal.as_deref(),
+            agy_signal.as_ref().map(|(path, _)| path.as_path()),
+            local_batch_script.as_deref(),
         )?;
         let pending = crate::desktop_launch::start_visible_app(&request)
             .map_err(|error| ApiError::new(422, format!("无法打开登录终端：{error}")))?;
+        if let (Some((signal_path, agy_cfg)), Some(watch_token)) = (agy_signal, agy_watch_token) {
+            let antigravity = state.controller.antigravity.clone();
+            let instance_id = instance.to_owned();
+            tokio::spawn(async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+                loop {
+                    interval.tick().await;
+                    if !antigravity.is_accepting() || std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    if signal_path.is_file() {
+                        let content = std::fs::read_to_string(&signal_path).unwrap_or_default();
+                        for _ in 0..3 {
+                            if std::fs::remove_file(&signal_path).is_ok() || !signal_path.exists() {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        if content.trim().eq_ignore_ascii_case("ok") {
+                            antigravity
+                                .on_terminal_login_completed(&agy_cfg, watch_token)
+                                .await;
+                        } else {
+                            antigravity.clear_login_watch_if_token(&instance_id, watch_token);
+                        }
+                        return;
+                    }
+                    if !antigravity.is_login_watch_token_active(&instance_id, watch_token) {
+                        break;
+                    }
+                }
+                let _ = std::fs::remove_file(&signal_path);
+            });
+        }
         let outcome = tokio::task::spawn_blocking(move || pending.wait_foreground())
             .await
             .unwrap_or(crate::desktop_launch::LaunchOutcome { foreground: false });
@@ -2001,6 +2217,8 @@ mod login_launch_tests {
             "elves-test",
             Path::new(r"C:\Users\dev"),
             Some(Path::new(r"C:\Apps\wt.exe")),
+            Some(Path::new(r"C:\Users\dev\.elves\login-signals\agy-1.done")),
+            None,
         )
         .unwrap();
         let crate::desktop_launch::LaunchAction::Executable { args, escape_wt_semicolon, .. } = req.action else {
@@ -2011,21 +2229,36 @@ mod login_launch_tests {
         assert!(joined.contains("--distribution wsl-elves-us --user elves-test --cd ~ --exec /bin/bash -lc"));
         assert!(joined.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"));
         assert!(joined.contains("/home/elves-test/.local/bin/agy acp --login"));
+        assert!(joined.contains("/mnt/c/Users/dev/.elves/login-signals/agy-1.done"));
+        assert!(joined.contains("fail"));
 
         let codex_local = login_cli_spec("codex", r"C:\Users\dev\codex.cmd", "").unwrap();
+        let batch_script = render_windows_login_batch_script(&codex_local, None).unwrap();
+        assert!(batch_script.contains(r#"call "C:\Users\dev\codex.cmd" login"#));
+        assert!(!batch_script.contains("AGY_CLI_DISABLE_AUTO_UPDATE"));
+        let agy_local = login_cli_spec("antigravity", r"C:\Users\dev\agy.exe", "").unwrap();
+        let agy_batch = render_windows_login_batch_script(
+            &agy_local,
+            Some(Path::new(r"C:\Users\dev\.elves\login-signals\agy-2.done")),
+        )
+        .unwrap();
+        assert!(agy_batch.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"));
+        assert!(agy_batch.contains("if %ELVES_EXIT% EQU 0 goto :elves_ok"));
+        assert!(agy_batch.contains("echo fail"));
         let req_local = build_windows_login_launch_request(
             &codex_local,
             "",
             "",
-            Path::new(r"C:\Users\dev"),
+            Path::new(r"C:\Users\First Last"),
             None,
+            None,
+            Some(Path::new(r"C:\Users\First Last\.elves\login-signals\login-1.cmd")),
         )
         .unwrap();
-        let crate::desktop_launch::LaunchAction::Executable { args: local_args, .. } = req_local.action else {
+        let crate::desktop_launch::LaunchAction::Executable { program: local_prog, args: local_args, .. } = req_local.action else {
             panic!("expected Executable action");
         };
-        let local_joined = local_args.iter().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
-        assert!(local_joined.contains(r#"call "C:\Users\dev\codex.cmd" login"#));
-        assert!(!local_joined.contains("AGY_CLI_DISABLE_AUTO_UPDATE"));
+        assert_eq!(local_prog, Path::new(r"C:\Users\First Last\.elves\login-signals\login-1.cmd"));
+        assert!(local_args.is_empty());
     }
 }

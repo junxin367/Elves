@@ -144,6 +144,17 @@ impl Identity {
         !self.signed_out && (self.email.is_none() || overdue(self.native_at))
     }
 
+    /// 检查已确认的邮箱是否超过指定时长（用于方案 C 额度弹窗主动点击超过 5 分钟时的邮箱核对）。
+    pub(super) fn email_stale_for(&self, max_age_ms: u64) -> bool {
+        if self.signed_out || self.email.is_none() {
+            return true;
+        }
+        let now = now_ms();
+        self.native_at == 0
+            || self.native_at > now + 30_000
+            || now.saturating_sub(self.native_at) >= max_age_ms
+    }
+
     pub(super) fn needs_tier_revalidate(&self) -> bool {
         !self.signed_out && (self.tier.is_none() || overdue(self.tier_at))
     }
@@ -223,7 +234,8 @@ impl Identity {
             }
         } else if self.signed_out {
             // 从显式登出态经无邮箱通道（如 ACP 等级或无 stderr 邮箱的 usage 兜底）恢复登录时，
-            // 同样推进 changed_at 至重登时刻并写入 Logout 原因，防止旧库无 changedReason 记录被重启误自愈。
+            // 同步轮转 scope 并推进 changed_at，防止登录前在途旧探测携带旧 scope 返回 401 反向抹掉新登录态。
+            self.scope = uuid::Uuid::new_v4().to_string();
             self.changed_at = now_ms();
             self.changed_reason = Some(ChangedReason::Logout);
             self.tier = None;
@@ -353,6 +365,15 @@ fn identity_from_account_record(
     })
 }
 
+/// `observe_quota_identity_detailed` 在 `quota-identity:{id}` 互斥锁内原子返回的状态跃迁摘要，
+/// 消除锁外读取旧缓存的 TOCTOU 竞态，并识别无邮箱 ACP 观测到的订阅等级冲突（暂不覆盖旧账号档案）。
+pub(super) struct ObserveOutcome {
+    pub account: Identity,
+    pub scope_matched: bool,
+    pub prev_signed_out: bool,
+    pub tier_conflict_deferred: bool,
+}
+
 impl Antigravity {
     pub(super) async fn quota_gemini_root(&self, config: &EnvConfig) -> Option<PathBuf> {
         if config.is_local() {
@@ -382,12 +403,57 @@ impl Antigravity {
         client: &super::AcpClient,
         tier: Option<&serde_json::Value>,
     ) {
+        let id = config.instance_id();
         let tier = super::usage::sanitize_subscription_type(tier.and_then(|t| t["name"].as_str()));
-        self.update_quota_identity(
-            config,
-            Some((scope, client.login_email().await, tier.as_deref(), false)),
-        )
-        .await;
+        let email = client.login_email().await;
+        // 原子持锁观测：若 ACP 未提供邮箱且返回的订阅等级与已确认账号旧等级不同，
+        // 暂不将新等级覆写到旧账号的 SQLite 档案中（防外部换号污染历史档案），转由后台 TUI 核对真实邮箱后再落盘。
+        let outcome = self
+            .observe_quota_identity_detailed(
+                config,
+                Some((scope, email.clone(), tier.as_deref(), false)),
+                true,
+            )
+            .await;
+        self.clear_login_watch(&id);
+        if !outcome.scope_matched {
+            return;
+        }
+        let missing_email = !outcome.account.signed_out && outcome.account.email.is_none();
+        if missing_email {
+            if outcome.prev_signed_out {
+                self.clear_login_probe_cooldown(&id).await;
+            }
+            if let Some(service) = self.weak.upgrade() {
+                service
+                    .schedule_quota_probe(
+                        config,
+                        &outcome.account,
+                        super::usage::PendingQuotaProbe {
+                            force_tui_email: outcome.prev_signed_out,
+                            force_tier_refresh: false,
+                            tier_conflict_origin: false,
+                        },
+                    )
+                    .await;
+            }
+        } else if outcome.tier_conflict_deferred
+            && self.can_trigger_tier_change_reprobe(&id)
+            && let Some(service) = self.weak.upgrade()
+        {
+            // 合并排队触发 TUI 核对真实邮箱：仅在真正执行核对时才落位防抖，抢锁繁忙时不丢弃、不提前耗尽防抖。
+            service
+                .schedule_quota_probe(
+                    config,
+                    &outcome.account,
+                    super::usage::PendingQuotaProbe {
+                        force_tui_email: true,
+                        force_tier_refresh: true,
+                        tier_conflict_origin: true,
+                    },
+                )
+                .await;
+        }
     }
     async fn app_login_path(&self, config: &EnvConfig) -> Option<PathBuf> {
         #[cfg(test)]
@@ -435,6 +501,18 @@ impl Antigravity {
         config: &EnvConfig,
         observation: Option<(&str, Option<String>, Option<&str>, bool)>,
     ) -> (Identity, bool) {
+        let outcome = self
+            .observe_quota_identity_detailed(config, observation, false)
+            .await;
+        (outcome.account, outcome.scope_matched)
+    }
+
+    pub(super) async fn observe_quota_identity_detailed(
+        &self,
+        config: &EnvConfig,
+        observation: Option<(&str, Option<String>, Option<&str>, bool)>,
+        defer_unattributed_tier_change: bool,
+    ) -> ObserveOutcome {
         let id = config.instance_id();
         let gate = self.lock(&format!("quota-identity:{id}")).await;
         let _guard = gate.lock().await;
@@ -560,10 +638,62 @@ impl Antigravity {
         let scope_matched = observation
             .as_ref()
             .is_some_and(|(scope, ..)| *scope == account.scope);
+        let mut tier_conflict_deferred = false;
         let updated = if let Some((scope, who, tier, logout)) = observation
             && scope == account.scope
         {
-            account.observe(who, tier, logout)
+            if defer_unattributed_tier_change
+                && !logout
+                && who.is_none()
+                && let Some(new_tier) = tier
+                && !account.signed_out
+                && account.email.is_some()
+                && account
+                    .tier()
+                    .is_some_and(|old| !old.eq_ignore_ascii_case(new_tier))
+            {
+                // 无邮箱观测到订阅等级变化时暂不覆写当前账号档案，等待 TUI 核实真实邮箱后再提交或切号。
+                tier_conflict_deferred = true;
+                false
+            } else {
+                // WSL / 纯 CLI 经 TUI/ACP 切回已存档历史账号（A -> B -> A）时，恢复其原 scope 以保留历史额度快照关联。
+                let restored_stored_scope = if !logout
+                    && let Some(mail) = who.as_deref()
+                    && account.email.as_deref() != Some(mail)
+                {
+                    let dir_lookup = dir.clone();
+                    let id_lookup = id.clone();
+                    let target_scope =
+                        format!("agy:{}:email:{}", config.instance_id(), mail.to_lowercase());
+                    let cfg_lookup = config.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::account_profile::find_account_by_scope(
+                            &dir_lookup,
+                            &id_lookup,
+                            &target_scope,
+                        )
+                        .ok()
+                        .flatten()
+                        .filter(|record| !record.is_signed_out())
+                        .and_then(|record| identity_from_account_record(&record, &cfg_lookup))
+                        .map(|stored| stored.scope)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
+                let did_update = account.observe(who, tier, logout);
+                if did_update
+                    && !account.signed_out
+                    && let Some(old_scope) = restored_stored_scope
+                    && !old_scope.is_empty()
+                {
+                    account.scope = old_scope;
+                }
+                did_update
+            }
         } else {
             false
         };
@@ -641,6 +771,11 @@ impl Antigravity {
                 &serde_json::json!({}),
             );
         }
-        (account, scope_matched)
+        ObserveOutcome {
+            account,
+            scope_matched,
+            prev_signed_out: was_signed_out,
+            tier_conflict_deferred,
+        }
     }
 }

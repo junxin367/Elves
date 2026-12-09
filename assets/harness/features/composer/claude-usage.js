@@ -836,11 +836,14 @@ export function syncClaudeUsage({ manual = false } = {}) {
     const controller = new AbortController();
     state.controller = controller;
     // 用户要求额度按账号所属实例显示；授权或实例切换后丢弃迟到响应，后台页不轮询。
-    // Claude 与 AGY 在上次失败后用户主动展开时均携带 manualRefresh，让服务端在 5 秒最小防抖后触发重试，不影响正常 60 秒轮询。
+    // Claude 与 AGY 在上次失败后用户主动展开时均携带 manualRefresh，让服务端在 5 秒最小防抖后触发重试，不影响正常 60 秒轮询；
+    // 用户确认方案 C（2026-12-09）：AGY 仅在用户主动点击展开额度弹窗（manual=true）时携带 verifyAccount，
+    // 服务端在距上次邮箱核对超 5 分钟时后台走一次 TUI 核对邮箱，60 秒自动轮询保持纯轻量 `agy usage --json`。
     const requestPayload = {
       ...context.payload,
       ...(includeLocal ? { includeLocal: true } : {}),
       ...(manualFailureRetry ? { manualRefresh: true } : {}),
+      ...(antigravity && manual ? { verifyAccount: true } : {}),
     };
     void api("/api/read/claudeUsage", requestPayload,
       undefined, controller.signal, { resourcePriority: "background" })

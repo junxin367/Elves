@@ -183,11 +183,11 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (loginWatchTimer != null) { clearTimeout(loginWatchTimer); loginWatchTimer = null; }
   };
   const getLoginOp = (id = selected) => loginOpByInstance.get(id)
-    || { phase: "idle", command: "", attempts: 0 };
+    || { phase: "idle", command: "", attempts: 0, emailWatchExhausted: false };
   const setLoginOp = (id, next) => {
     if (!id) return;
-    if (!next || next.phase === "idle") loginOpByInstance.delete(id);
-    else loginOpByInstance.set(id, next);
+    if (!next || (next.phase === "idle" && !next.emailWatchExhausted)) loginOpByInstance.delete(id);
+    else loginOpByInstance.set(id, { emailWatchExhausted: false, ...next });
   };
   const isConnectionConfigured = conn => Boolean(
     conn && (
@@ -197,22 +197,103 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       || (typeof conn.plan === "string" && conn.plan.trim())
     )
   );
+  // Antigravity 登录恢复时 ACP 会先拿到订阅等级（plan），后台 TUI 再补齐邮箱（email）。
+  const isAntigravityEmailPending = rec => Boolean(
+    rec && rec.backend === "antigravity" && rec.connection
+    && (rec.connection.authenticated === true || (typeof rec.connection.plan === "string" && rec.connection.plan.trim()))
+    && !(typeof rec.connection.email === "string" && rec.connection.email.trim())
+  );
+  const needsLoginWatch = (op, rec) => {
+    if (op.phase === "waiting") return !isConnectionConfigured(rec?.connection);
+    if (op.phase === "hydrating_email") {
+      if (!isAntigravityEmailPending(rec)) return false;
+      // 已至少核对过一轮且后端明确报告不再探测邮箱时立即收敛，避免后台 TUI 失败后提示卡死。
+      if (op.attempts >= 1 && rec?.connection?.emailProbing === false) return false;
+      return true;
+    }
+    return false;
+  };
+  // 将登录/邮箱补齐状态机跃迁从纯渲染函数 renderIdentity() 中剥离：
+  // 仅在数据到达或显式触发时执行状态收敛，避免 render 与定时器互相改写形成无限复位自旋。
+  const reconcileLoginOp = (id, rec, { resetExhausted = false } = {}) => {
+    if (!id || !rec?.connection) return;
+    const conn = rec.connection;
+    const current = getLoginOp(id);
+    const emailPending = isAntigravityEmailPending(rec);
+    if (resetExhausted && current.emailWatchExhausted) {
+      setLoginOp(id, { ...current, emailWatchExhausted: false });
+    }
+    const op = getLoginOp(id);
+    if (!isConnectionConfigured(conn)) {
+      if (op.phase === "hydrating_email" || op.emailWatchExhausted) {
+        setLoginOp(id, { phase: "idle" });
+        if (id === selected) clearLoginWatchTimer();
+      }
+      return;
+    }
+    if (!emailPending) {
+      if (op.phase !== "idle" || op.emailWatchExhausted) {
+        setLoginOp(id, { phase: "idle" });
+        if (id === selected) clearLoginWatchTimer();
+      }
+      return;
+    }
+    if (op.phase === "waiting") {
+      setLoginOp(id, { phase: "hydrating_email", command: op.command, attempts: 0, emailWatchExhausted: false });
+      return;
+    }
+    if (op.phase === "hydrating_email") {
+      if (op.attempts >= 1 && conn.emailProbing === false) {
+        setLoginOp(id, { phase: "idle", command: "", attempts: 0, emailWatchExhausted: true });
+        if (id === selected) clearLoginWatchTimer();
+      }
+      return;
+    }
+    if (op.phase === "idle") {
+      if (conn.emailProbing === true && !op.emailWatchExhausted) {
+        setLoginOp(id, { phase: "hydrating_email", command: "", attempts: 0, emailWatchExhausted: false });
+      } else if (conn.emailProbing === false && op.emailWatchExhausted) {
+        // 后端已明确结束本轮探测，清除耗尽标记以允许后续新一次主动重探重新展示过渡态。
+        setLoginOp(id, { phase: "idle", command: "", attempts: 0, emailWatchExhausted: false });
+      }
+    }
+  };
+  let lastFocusRefreshAt = 0;
+  let pendingFocusRefresh = false;
+  const triggerFocusLoginRefresh = () => {
+    if (!alive() || name !== "general" || page.closest?.(".appearance-settings-page")?.hidden) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const op = getLoginOp(selected);
+    if (!needsLoginWatch(op, record)) return;
+    const now = Date.now();
+    if (now - lastFocusRefreshAt < 1000) return;
+    lastFocusRefreshAt = now;
+    if (!loading && !detecting && !saving && !resettingMemories) {
+      pendingFocusRefresh = false;
+      void refresh(false, { bypassFresh: true });
+    } else if (loading) {
+      // 切回窗口瞬间恰逢前一次读取在途时记下补发标记，等当前读取结束后立即复查，不再空等 3 秒。
+      pendingFocusRefresh = true;
+    }
+  };
   const scheduleLoginWatch = () => {
     if (loginWatchTimer != null || !alive() || name !== "general") return;
     const id = selected;
     const op = getLoginOp(id);
-    if (op.phase !== "waiting" || op.attempts >= 30) return;
+    const maxAttempts = op.phase === "hydrating_email" ? 15 : 45;
+    if ((op.phase !== "waiting" && op.phase !== "hydrating_email") || op.attempts >= maxAttempts) return;
     loginWatchTimer = setTimeout(() => {
       loginWatchTimer = null;
       if (!alive() || name !== "general" || selected !== id || page.closest?.(".appearance-settings-page")?.hidden) return;
       const currentOp = getLoginOp(id);
-      if (currentOp.phase !== "waiting" || isConnectionConfigured(record?.connection)) {
-        setLoginOp(id, { phase: "idle" });
+      const limit = currentOp.phase === "hydrating_email" ? 15 : 45;
+      if (!needsLoginWatch(currentOp, record)) {
+        setLoginOp(id, { phase: "idle", command: "", attempts: 0, emailWatchExhausted: currentOp.phase === "hydrating_email" });
         renderIdentity();
         return;
       }
-      if (currentOp.attempts >= 30) {
-        setLoginOp(id, { phase: "idle" });
+      if (currentOp.attempts >= limit) {
+        setLoginOp(id, { phase: "idle", command: "", attempts: 0, emailWatchExhausted: currentOp.phase === "hydrating_email" });
         renderIdentity();
         return;
       }
@@ -222,7 +303,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       } else {
         scheduleLoginWatch();
       }
-    }, 4000);
+    }, 3000);
   };
   const scheduleRemoteUpdatingCheck = () => {
     if (remoteUpdatingTimer != null || !alive() || name !== "general") return;
@@ -447,12 +528,13 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         section: "general",
         operation: "login",
       });
-      if (!alive() || selected !== id) return;
       if (!result || result.ok === false) {
         throw new Error(result?.message || "无法打开终端登录窗口");
       }
       const command = typeof result.command === "string" ? result.command.trim() : "";
-      setLoginOp(id, { phase: "waiting", command, attempts: 0 });
+      // 无论用户中途是否切换了其他实例，都必须先结算原实例 id 的 launching 状态，避免切回后按钮永久锁死。
+      setLoginOp(id, { phase: "waiting", command, attempts: 0, emailWatchExhausted: false });
+      if (!alive() || selected !== id) return;
       notice(result.message || (command ? `已在终端启动 ${command}` : "已在终端打开登录流程"));
       renderIdentity();
       sync();
@@ -493,11 +575,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     identityRow.hidden = false;
     identityLabel.textContent = "接入方式";
     identityValue.replaceChildren();
-    // 已确认登录或接入 API 后，立即清除该实例的等待登录状态与轮询。
-    if (isConnectionConfigured(connection) && getLoginOp(selected).phase !== "idle") {
-      setLoginOp(selected, { phase: "idle" });
-      clearLoginWatchTimer();
-    }
+    // renderIdentity() 保持纯只读渲染（状态跃迁由 reconcileLoginOp 在数据到达时显式驱动）。
     // 用户明确要求：Antigravity 不支持 API 模式接入与设置，固定按账号模式展示，仅 Codex 与 Claude 支持 API 模式。
     if (record.backend !== "antigravity" && connection.mode === "api") {
       setIdentityHint("");
@@ -526,7 +604,13 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     const email = typeof connection.email === "string" ? connection.email.trim() : "";
     const plan = typeof connection.plan === "string" ? connection.plan.trim() : "";
     if (email || plan) {
-      setIdentityHint("");
+      // 用户确认优化（2026-12-09）：Antigravity 登录后若先拿到订阅标签、邮箱仍在后台补齐，
+      // 仅在 hydrating_email 过渡态（且未达轮询上限耗尽）展示左侧轻量「正在读取账号邮箱…」（不挤压右侧订阅标签）。
+      const loginOpNow = getLoginOp(selected);
+      const waitingEmail = !email && record.backend === "antigravity"
+        && loginOpNow.phase === "hydrating_email"
+        && !loginOpNow.emailWatchExhausted;
+      setIdentityHint(waitingEmail ? "正在读取账号邮箱…" : "", waitingEmail ? "is-info" : "");
       identityRow.classList?.remove?.("is-unconfigured");
       if (email) {
         const emailNode = element("span", "instance-identity-email", emailRevealed ? email : maskAccountEmail(email));
@@ -635,7 +719,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     } else {
       clearRemoteUpdatingTimer();
     }
-    if (getLoginOp(selected).phase === "waiting" && !isConnectionConfigured(record?.connection)
+    if (needsLoginWatch(getLoginOp(selected), record)
         && alive() && name === "general" && !page.closest?.(".appearance-settings-page")?.hidden) {
       scheduleLoginWatch();
     } else {
@@ -2076,9 +2160,11 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     try { record = cached ? checkedResult(cached.value, id) : null; }
     catch { invalidateInstanceSettings(id); record = null; }
     recordIdentity = instanceSettingsIdentity(id, name);
-    const skipFreshCache = force || bypassFresh || record?.runtime?.updating === true;
+    const skipFreshCache = force || bypassFresh || record?.runtime?.updating === true
+      || needsLoginWatch(getLoginOp(id), record);
     needsRead = force || cached?.blocked === true;
     if (!skipFreshCache && cached?.fresh && record) {
+      reconcileLoginOp(id, record);
       if (record !== previous) render(); else sync();
       return;
     }
@@ -2145,6 +2231,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       record = validated;
       recordIdentity = instanceSettingsIdentity(id, name);
       needsRead = false;
+      reconcileLoginOp(id, record, { resetExhausted: force });
       const existingOp = getRuntimeOp(id);
       if ((force || installStateFlipped) && (existingOp.phase === "error" || existingOp.phase === "success")) {
         setRuntimeOp(id, { phase: "idle" });
@@ -2178,7 +2265,11 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       if (alive() && selected === id && generation === version) {
         loading = false; manualReloading = false;
         if (changed) render(); else sync();
-        if (externalRefresh) { externalRefresh = false; void read(); }
+        if (externalRefresh) { externalRefresh = false; pendingFocusRefresh = false; void read(); }
+        else if (pendingFocusRefresh) {
+          pendingFocusRefresh = false;
+          if (needsLoginWatch(getLoginOp(selected), record)) void refresh(false, { bypassFresh: true });
+        }
       }
     }
   }
@@ -2470,6 +2561,13 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (!apiSettingsView || apiView.hidden) return false;
     return apiSettingsView.handleEscape?.() === true;
   };
+  const onFocusRefresh = () => triggerFocusLoginRefresh();
+  if (name === "general" && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("focus", onFocusRefresh);
+  }
+  if (name === "general" && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", onFocusRefresh);
+  }
   render();
   return {
     show,
@@ -2479,8 +2577,15 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     dispose() {
       disposed = true;
       catalogSyncSeq++;
+      pendingFocusRefresh = false;
       clearRemoteUpdatingTimer();
       clearLoginWatchTimer();
+      if (name === "general" && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("focus", onFocusRefresh);
+      }
+      if (name === "general" && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", onFocusRefresh);
+      }
       closeApiSettings({ restoreFocus: false });
       pendingHidden = null; queuedHidden = null;
       upgradeLogDialog?.close?.(); upgradeLogDialog = null;

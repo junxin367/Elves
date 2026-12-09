@@ -877,12 +877,17 @@ impl Antigravity {
         };
 
         let account = self.quota_identity(config).await;
+        let in_login_watch = self.is_in_login_watch(&inst_id);
+        // 终端登录等待期内采用 3 秒短冷却代替 60 秒长冷却，既不锁死登录后秒级复核，也防止窗口取消后并发狂刷 ACP。
+        let auth_cooldown_ttl = if in_login_watch {
+            Duration::from_secs(3)
+        } else {
+            AUTH_FAILURE_COOLDOWN_TTL
+        };
         if !force {
             let mut cooldowns = self.auth_failure_cooldowns.lock().await;
             if let Some(entry) = cooldowns.get(&inst_id) {
-                if entry.at.elapsed() < AUTH_FAILURE_COOLDOWN_TTL
-                    && entry.account_scope == account.scope
-                {
+                if entry.at.elapsed() < auth_cooldown_ttl && entry.account_scope == account.scope {
                     return Err(anyhow::anyhow!("{}", entry.error));
                 }
                 cooldowns.remove(&inst_id);
@@ -1026,6 +1031,7 @@ impl Antigravity {
                 service
                     .update_quota_identity(&config_owned, Some((&account.scope, None, None, true)))
                     .await;
+                // 统一记录认证失败时间：等待期内按 3 秒短冷却限流，常规路径按 60 秒长冷却防抖。
                 service.auth_failure_cooldowns.lock().await.insert(
                     inst_id.clone(),
                     AuthFailureCooldown {
@@ -1038,6 +1044,7 @@ impl Antigravity {
             let (catalog, cmds) = match outcome {
                 Ok(pair) => {
                     service.auth_failure_cooldowns.lock().await.remove(&inst_id);
+                    service.clear_login_watch(&inst_id);
                     pair
                 }
                 Err(err) => {

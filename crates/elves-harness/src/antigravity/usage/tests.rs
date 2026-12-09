@@ -490,7 +490,7 @@ while ($true) {
     assert!(cached_hit["cacheStatus"]["retryAfterMs"].as_u64().is_some_and(|ms| ms > 0 && ms <= 60_000));
     assert_eq!(count("calls.txt"),1);
     assert_eq!(count("acusage-calls.txt"),1);
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
+    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Some(Instant::now()-USAGE_REFRESH);
     let kick = query().await.unwrap();
     assert_eq!(kick["refreshing"], true, "已有完整缓存到期时应立即返回旧值并转入后台异步刷新");
     assert_eq!(kick["usage"]["observedAtMs"], first["usage"]["observedAtMs"]);
@@ -499,7 +499,7 @@ while ($true) {
     assert_eq!(count("calls.txt"),2);
     assert_eq!(count("starts.txt"),1,"到期自动查询复用同一 TUI");
     assert_eq!(count("acusage-calls.txt"),1,"同账号等级缓存有效时不重复启动 ACP");
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
+    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Some(Instant::now()-USAGE_REFRESH);
     std::fs::write(&reply,"error").unwrap();
     let kick_fail = query().await.unwrap();
     assert_eq!(kick_fail["refreshing"], true);
@@ -518,7 +518,7 @@ while ($true) {
     // 验证手动展开在超过 5 秒最小防抖后允许立即重试并恢复正常数据。
     std::fs::write(&reply,valid.to_string()).unwrap();
     service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
-        Instant::now() - MANUAL_FAILURE_RETRY - Duration::from_secs(1);
+        Some(Instant::now() - MANUAL_FAILURE_RETRY - Duration::from_secs(1));
     let manual_kick = service.subscription_usage(cfg.clone(), true, false, true).await.unwrap();
     assert_eq!(manual_kick["refreshing"], true, "失败超过 5 秒后手动点击应立即启动后台重试");
     let recovered = wait_settled().await;
@@ -541,12 +541,12 @@ while ($true) {
     assert_eq!(third["usage"]["accountEmail"],"third@example.test");
     assert!(third["usage"]["subscriptionType"].is_null());
     assert_eq!(count("acusage-calls.txt"),3);
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
+    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Some(Instant::now()-USAGE_REFRESH);
     let _ = query().await.unwrap();
     let third_again = wait_settled().await;
     assert_eq!(third_again["usage"]["accountEmail"],"third@example.test");
     assert_eq!(count("acusage-calls.txt"),3,"ACP 等级探测失败后在退避期内不重复触发");
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
+    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Some(Instant::now()-USAGE_REFRESH);
     let mut signed_out = valid.clone();
     signed_out["status"] = json!("ERROR");
     std::fs::write(&reply,signed_out.to_string()).unwrap();
@@ -563,7 +563,7 @@ fn quota_cooldown_distinguishes_normal_transient_failure_manual_retry_and_unauth
     let entry = |age: Duration, failure: Value| CachedQuotaUsage {
         config: cfg.clone(),
         scope: "s1".into(),
-        checked: Instant::now() - age,
+        checked: Some(Instant::now() - age),
         retained: None,
         failure,
         tier_probe: None,
@@ -1045,7 +1045,7 @@ async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_af
         CachedQuotaUsage {
             config: cfg.clone(),
             scope: initial.scope.clone(),
-            checked: Instant::now(),
+            checked: Some(Instant::now()),
             retained: Some(fresh_usage),
             failure: Value::Null,
             tier_probe: None,
@@ -1067,7 +1067,7 @@ async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_af
         CachedQuotaUsage {
             config: cfg.clone(),
             scope: initial.scope.clone(),
-            checked: Instant::now() - FAILURE_RETRY - Duration::from_secs(1),
+            checked: Some(Instant::now() - FAILURE_RETRY - Duration::from_secs(1)),
             retained: None,
             failure: crate::cache::failure("query_failed", "tui timeout"),
             tier_probe: None,
@@ -1546,7 +1546,7 @@ while ($true) {
         .await
         .get_mut(&cfg.instance_id())
         .unwrap()
-        .checked = Instant::now() - USAGE_REFRESH;
+        .checked = Some(Instant::now() - USAGE_REFRESH);
     let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
     let via_tui = wait_settled().await;
     assert!(via_tui["cacheStatus"]["error"].is_null());
@@ -1562,7 +1562,7 @@ while ($true) {
         .await
         .get_mut(&cfg.instance_id())
         .unwrap()
-        .checked = Instant::now() - USAGE_REFRESH;
+        .checked = Some(Instant::now() - USAGE_REFRESH);
     let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
     let via_cli_primary = wait_settled().await;
     assert!(via_cli_primary["cacheStatus"]["error"].is_null(), "稳态 usage 主通道应成功: {via_cli_primary}");
@@ -1578,7 +1578,7 @@ while ($true) {
         .await
         .get_mut(&cfg.instance_id())
         .unwrap()
-        .checked = Instant::now() - USAGE_REFRESH;
+        .checked = Some(Instant::now() - USAGE_REFRESH);
     let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
     let both_failed = wait_settled().await;
     let err_msg = both_failed["cacheStatus"]["error"]["message"]
@@ -1600,14 +1600,15 @@ while ($true) {
         .await
         .get_mut(&cfg.instance_id())
         .unwrap()
-        .checked = Instant::now() - USAGE_REFRESH;
+        .checked = Some(Instant::now() - USAGE_REFRESH);
     let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
     let unauth = wait_settled().await;
     assert_eq!(unauth["cacheStatus"]["error"]["kind"], "unauthenticated");
     assert!(unauth["usage"].is_null());
     assert_eq!(lines("usage-calls.txt").len(), 4, "usage 主通道已明确 401 时不得再回退 TUI");
 
-    // 6. 登出态恢复重探时优先走 TUI；TUI 明确返回 401 未登录时，不回退 usage 兜底。
+    // 6. 登出态重探在支持 `agy usage` 时先走秒级 CLI 探活，CLI 返回 401 时立即结束不拉起 30s TUI；
+    //    当 CLI 已恢复成功但 TUI 补邮箱仍返回 401 时，同样严格标记 unauthenticated 不吞掉 401。
     set_tui("unauth");
     set_p("ok");
     service
@@ -1616,12 +1617,12 @@ while ($true) {
         .await
         .get_mut(&cfg.instance_id())
         .unwrap()
-        .checked = Instant::now() - USAGE_REFRESH;
+        .checked = Some(Instant::now() - USAGE_REFRESH);
     let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
     let tui_unauth = wait_settled().await;
     assert_eq!(tui_unauth["cacheStatus"]["error"]["kind"], "unauthenticated");
     assert!(tui_unauth["usage"].is_null());
-    assert_eq!(lines("usage-calls.txt").len(), 4, "TUI 已明确 401 未登录时不得再走 usage 兜底");
+    assert_eq!(lines("usage-calls.txt").len(), 5, "登出态经 CLI 探活后若 TUI 返回 401 须严格标记 unauthenticated");
 
     service.release().await;
 }
@@ -1776,7 +1777,7 @@ while ($true) {
 
     // 2. 第二次尝试 usage 主通道，遇到旧版 `unexpected argument "usage"` 自动回退 TUI 并缓存不支持标记。
     service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
-        Instant::now() - USAGE_REFRESH;
+        Some(Instant::now() - USAGE_REFRESH);
     let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
     let second = wait_settled().await;
     assert!(second["cacheStatus"]["error"].is_null());
@@ -1784,7 +1785,7 @@ while ($true) {
 
     // 3. 第三次到期刷新不再浪费冷启 `agy usage`，直接走 TUI。
     service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
-        Instant::now() - USAGE_REFRESH;
+        Some(Instant::now() - USAGE_REFRESH);
     let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
     let third = wait_settled().await;
     assert!(third["cacheStatus"]["error"].is_null());
@@ -1794,7 +1795,7 @@ while ($true) {
     std::fs::write(root.join("usage-mode.txt"), "ok").unwrap();
     service.invalidate_version_caches(&cfg.instance_id()).await;
     service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
-        Instant::now() - USAGE_REFRESH;
+        Some(Instant::now() - USAGE_REFRESH);
     let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
     let fourth = wait_settled().await;
     assert!(fourth["cacheStatus"]["error"].is_null());
@@ -2504,7 +2505,7 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
         CachedQuotaUsage {
             config: cfg.clone(),
             scope: owner.scope.clone(),
-            checked: Instant::now(),
+            checked: Some(Instant::now()),
             retained: Some(fresh_usage_1),
             failure: Value::Null,
             tier_probe: None,
@@ -2569,7 +2570,7 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
         CachedQuotaUsage {
             config: cfg.clone(),
             scope: owner.scope.clone(),
-            checked: Instant::now(),
+            checked: Some(Instant::now()),
             retained: Some(fresh_usage_2),
             failure: Value::Null,
             tier_probe: None,
@@ -2643,7 +2644,7 @@ async fn agy_006_local_scan_transient_failure_uses_short_backoff_instead_of_60s(
         CachedQuotaUsage {
             config: cfg.clone(),
             scope: owner.scope.clone(),
-            checked: Instant::now(),
+            checked: Some(Instant::now()),
             retained: Some(usage.clone()),
             failure: Value::Null,
             tier_probe: None,
@@ -2941,4 +2942,194 @@ async fn read_pipe_bounded_drains_oversized_stream_without_deadlock() {
     writer_task.await.unwrap();
     assert!(overflow);
     assert_eq!(buf.len(), 1024);
+}
+
+#[test]
+fn please_sign_in_stderr_is_classified_as_unauthenticated() {
+    let stderr = "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n";
+    assert!(is_unauthenticated_message(stderr));
+    assert!(is_cli_usage_unauthenticated(None, stderr, false));
+    assert!(is_cli_usage_unauthenticated(
+        Some(&json!({"status": "ERROR"})),
+        stderr,
+        false
+    ));
+}
+
+#[tokio::test]
+async fn login_watch_clears_auth_and_usage_cooldowns_and_debounces_tier_reprobe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = Antigravity::new(tmp.path()).unwrap();
+    let config = EnvConfig {
+        executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let inst = config.instance_id();
+    service.auth_failure_cooldowns.lock().await.insert(
+        inst.clone(),
+        crate::antigravity::AuthFailureCooldown {
+            at: Instant::now(),
+            account_scope: "s1".to_owned(),
+            error: "Authentication required".to_owned(),
+        },
+    );
+    service.quota_usage_cache.lock().await.insert(
+        inst.clone(),
+        CachedQuotaUsage {
+            config: config.clone(),
+            scope: "s1".to_owned(),
+            checked: Some(Instant::now()),
+            retained: Some(json!({"groups": []})),
+            failure: json!({"kind": "query_failed"}),
+            tier_probe: Some(("s1".to_owned(), Instant::now())),
+            cli_usage_unsupported: true,
+        },
+    );
+    let token1 = service.begin_login_watch(&inst).await;
+    assert!(service.is_in_login_watch(&inst));
+    assert!(service.is_login_watch_token_active(&inst, token1));
+    assert!(!service.auth_failure_cooldowns.lock().await.contains_key(&inst));
+    {
+        let cache = service.quota_usage_cache.lock().await;
+        let entry = cache.get(&inst).expect("清理冷却须保留 cli_usage_unsupported 与 retained");
+        assert!(entry.cli_usage_unsupported);
+        assert!(entry.retained.is_some());
+        assert!(entry.failure.is_null());
+        assert!(entry.tier_probe.is_none());
+        assert!(entry.checked.is_none(), "清冷却必须将 checked 置为 None，绝不受 Windows 开机时长下溢影响");
+    }
+
+    assert!(service.can_trigger_tier_change_reprobe(&inst));
+    service.record_tier_change_reprobe_result(&inst, true);
+    assert!(!service.can_trigger_tier_change_reprobe(&inst));
+
+    let token2 = service.begin_login_watch(&inst).await;
+    assert!(!service.is_login_watch_token_active(&inst, token1));
+    assert!(service.is_login_watch_token_active(&inst, token2));
+    service.clear_login_watch_if_token(&inst, token1);
+    assert!(service.is_login_watch_token_active(&inst, token2));
+    service.clear_login_watch_if_token(&inst, token2);
+    assert!(!service.is_in_login_watch(&inst));
+}
+
+#[tokio::test]
+async fn unattributed_login_recovery_rotates_scope_and_blocks_stale_prelogin_401() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = Antigravity::new(tmp.path()).unwrap();
+    let config = EnvConfig {
+        executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let initial = service.quota_identity(&config).await;
+    let signed_out = service
+        .update_quota_identity(&config, Some((&initial.scope, None, None, true)))
+        .await;
+    assert!(signed_out.signed_out);
+    let old_scope = signed_out.scope.clone();
+
+    // 终端登录后 ACP 先以无邮箱 + tier 恢复登录态：必须轮转 scope。
+    let recovered = service
+        .update_quota_identity(&config, Some((&old_scope, None, Some("Google AI Pro"), false)))
+        .await;
+    assert!(!recovered.signed_out);
+    assert_eq!(recovered.tier(), Some("Google AI Pro"));
+    assert_ne!(recovered.scope, old_scope, "无邮箱退出 signed_out 必须轮转 scope");
+
+    // 登录前在途的旧 401 携带 old_scope 回写：必须被原子拒绝，不得反向抹掉新登录态。
+    let (after_stale_401, matched) = service
+        .observe_quota_identity(&config, Some((&old_scope, None, None, true)))
+        .await;
+    assert!(!matched);
+    assert!(!after_stale_401.signed_out);
+    assert_eq!(after_stale_401.tier(), Some("Google AI Pro"));
+}
+
+#[tokio::test]
+async fn cli_account_switch_back_restores_original_stored_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = Antigravity::new(tmp.path()).unwrap();
+    let config = EnvConfig {
+        distribution: "wsl-cc-us".into(),
+        user: "junes".into(),
+        executable: "/home/junes/.local/bin/agy".into(),
+    };
+    let initial = service.quota_identity(&config).await;
+    let a1 = service
+        .update_quota_identity(
+            &config,
+            Some((&initial.scope, Some("a@example.com".into()), Some("Google AI Pro"), false)),
+        )
+        .await;
+    let b = service
+        .update_quota_identity(
+            &config,
+            Some((&a1.scope, Some("b@example.com".into()), Some("Google AI Ultra"), false)),
+        )
+        .await;
+    assert_ne!(b.scope, a1.scope);
+    let a2 = service
+        .update_quota_identity(
+            &config,
+            Some((&b.scope, Some("a@example.com".into()), Some("Google AI Pro"), false)),
+        )
+        .await;
+    assert_eq!(a2.scope, a1.scope, "WSL/纯 CLI 切回历史账号 A 应恢复原 scope 保留历史额度绑定");
+}
+
+#[tokio::test]
+async fn unattributed_tier_change_does_not_pollute_existing_account_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = Antigravity::new(tmp.path()).unwrap();
+    let config = EnvConfig {
+        executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let initial = service.quota_identity(&config).await;
+    let acct_a = service
+        .update_quota_identity(
+            &config,
+            Some((
+                &initial.scope,
+                Some("a@example.com".to_owned()),
+                Some("Google AI Pro"),
+                false,
+            )),
+        )
+        .await;
+    assert_eq!(acct_a.email.as_deref(), Some("a@example.com"));
+    assert_eq!(acct_a.tier(), Some("Google AI Pro"));
+
+    // 模拟外部换号至 Ultra 后 ACP 返回无邮箱的新等级：绝不能篡改旧账号 A 的 Pro 档案。
+    let outcome = service
+        .observe_quota_identity_detailed(
+            &config,
+            Some((&acct_a.scope, None, Some("Google AI Ultra"), false)),
+            true,
+        )
+        .await;
+    assert!(outcome.scope_matched);
+    assert!(outcome.tier_conflict_deferred);
+    assert_eq!(outcome.account.email.as_deref(), Some("a@example.com"));
+    assert_eq!(outcome.account.tier(), Some("Google AI Pro"));
+}
+
+#[tokio::test]
+async fn email_stale_for_checks_five_minute_window_for_manual_quota_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = Antigravity::new(tmp.path()).unwrap();
+    let config = EnvConfig {
+        executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let initial = service.quota_identity(&config).await;
+    assert!(initial.email_stale_for(MANUAL_EMAIL_REVALIDATE_MS));
+
+    let confirmed = service
+        .update_quota_identity(
+            &config,
+            Some((&initial.scope, Some("user@example.com".to_owned()), Some("Google AI Pro"), false)),
+        )
+        .await;
+    assert!(!confirmed.email_stale_for(MANUAL_EMAIL_REVALIDATE_MS));
+    assert!(confirmed.email_stale_for(0));
 }

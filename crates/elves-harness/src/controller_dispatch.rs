@@ -1747,6 +1747,8 @@ impl HarnessController {
                     .read_only;
             // 用户要求只能经会话所属 WSL 的 Claude 读取额度；已有会话始终使用保存的实例身份。
             let manual_refresh = payload["manualRefresh"] == true;
+            // 方案 C（2026-12-09）：仅用户主动点击展开额度弹窗时携带 verifyAccount，超过 5 分钟才走一次 TUI 核对邮箱。
+            let verify_account = payload["verifyAccount"] == true;
             return if claude_thread {
                 self.claude
                     .session_subscription_usage_with_mode(
@@ -1768,12 +1770,13 @@ impl HarnessController {
             } else if antigravity_thread {
                 // 用户要求 AGY 自动查询：所属实例后台 TUI 负责采集，服务端按账号合并 60 秒内的请求。
                 self.antigravity
-                    .session_subscription_usage_for(
+                    .session_subscription_usage_for_request(
                         thread_id.unwrap(),
                         allow_probe,
                         include_local,
                         manual_refresh,
                         payload["bootstrapGroup"].as_str(),
+                        verify_account,
                     )
                     .await
                     .map_err(antigravity::api_error)
@@ -1784,12 +1787,13 @@ impl HarnessController {
                     self.antigravity_default_config().await?
                 };
                 self.antigravity
-                    .subscription_usage_for(
+                    .subscription_usage_for_request(
                         config,
                         allow_probe,
                         include_local,
                         manual_refresh,
                         payload["bootstrapGroup"].as_str(),
+                        verify_account,
                     )
                     .await
                     .map_err(antigravity::api_error)

@@ -127,7 +127,9 @@ fn is_windows_terminal(program: &Path, escape_wt_semicolon: bool) -> bool {
 }
 
 fn needs_visible_console(program: &Path) -> bool {
-    program.file_name().is_some_and(|name| {
+    program.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+    }) || program.file_name().is_some_and(|name| {
         name.eq_ignore_ascii_case("pwsh.exe")
             || name.eq_ignore_ascii_case("powershell.exe")
             || name.eq_ignore_ascii_case("wsl.exe")

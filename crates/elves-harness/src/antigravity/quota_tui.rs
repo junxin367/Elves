@@ -42,6 +42,9 @@ pub(crate) const AGY_DISABLE_AUTO_UPDATE_VALUE: &str = "true";
 #[derive(Default)]
 pub(super) struct Pool {
     monitors: tokio::sync::Mutex<HashMap<String, Monitor>>,
+    /// 跟踪已触发异步关闭的旧监控任务句柄：保证 `read`、`close_instance` 与 `Pool::close` 均可等待其彻底收尾，
+    /// 既不阻塞 `quota-usage` 锁，也绝不发生新旧 PTY 进程重叠、`agy_update` 租约冲突或关机临时目录残留。
+    closing: tokio::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     closed: AtomicBool,
 }
 
@@ -95,9 +98,17 @@ impl Monitor {
 }
 
 impl Pool {
+    async fn wait_closing(&self, instance_id: &str) {
+        let handle = self.closing.lock().await.remove(instance_id);
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+    }
+
     pub(super) async fn read(&self, config: &EnvConfig, scope: &str) -> anyhow::Result<Value> {
         const MAX_RETRIES: u8 = 2;
         let key = config.instance_id();
+        self.wait_closing(&key).await;
         let mut retries = 0u8;
         loop {
             ensure!(!self.closed.load(Ordering::Acquire), "AGY 额度监控已关闭");
@@ -212,6 +223,26 @@ impl Pool {
             let _ = monitor.sender.send(Request::Stop);
             monitor.close().await;
         }
+        self.wait_closing(instance_id).await;
+    }
+
+    /// 立即将监控移出活跃池并通知退出，同时把后台收尾句柄登记到 `self.closing`：
+    /// 不阻塞当前 `quota-usage` 锁，但后续同实例 `read`、`close_instance`（含 `agy update`）或 `Pool::close` 都会等待其彻底收尾。
+    pub(super) async fn close_instance_detached(&self, instance_id: &str) {
+        let monitor = self.monitors.lock().await.remove(instance_id);
+        if let Some(monitor) = monitor {
+            monitor.stop.store(true, Ordering::Release);
+            let _ = monitor.sender.send(Request::Stop);
+            let mut closing = self.closing.lock().await;
+            let prev = closing.remove(instance_id);
+            let handle = tokio::spawn(async move {
+                if let Some(prev) = prev {
+                    let _ = prev.await;
+                }
+                monitor.close().await;
+            });
+            closing.insert(instance_id.to_owned(), handle);
+        }
     }
 
     pub(super) async fn close(&self) {
@@ -223,6 +254,10 @@ impl Pool {
         }
         for (_, monitor) in monitors {
             monitor.close().await;
+        }
+        let closing = std::mem::take(&mut *self.closing.lock().await);
+        for (_, handle) in closing {
+            let _ = handle.await;
         }
     }
 }

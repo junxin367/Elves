@@ -1934,6 +1934,7 @@ fn map_acp_api_error(code: i64, upstream_status_code: Option<u16>, message: &str
     if code == -32000
         || lower.contains("authentication required")
         || lower.contains("no browser is available here")
+        || lower.contains("please sign in")
     {
         return ApiError::new(401, message);
     }

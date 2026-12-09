@@ -866,6 +866,15 @@ pub(crate) struct Antigravity {
     catalog_store: crate::model_catalog_cache::InstanceCatalogStore<CachedCatalog>,
     command_catalogs: Mutex<HashMap<(String, String), CachedCommands>>,
     auth_failure_cooldowns: Mutex<HashMap<String, AuthFailureCooldown>>,
+    /// 用户主动触发终端登录（`agy acp --login`）后的短期等待窗口（5 分钟，带代次 token 防多次点击互相清理）：
+    /// 期间采用 3 秒短认证冷却并避免未登录态 30 秒 TUI 阻塞，确保登录完成后秒级识别。
+    login_watch_until: std::sync::Mutex<HashMap<String, (u64, Instant)>>,
+    login_watch_seq: AtomicU64,
+    /// ACP 返回订阅等级变化（未带邮箱）时触发后台 TUI 邮箱核对的防抖记录（成功确认 5 分钟，瞬时失败 30 秒退避）。
+    tier_change_reprobe_at: std::sync::Mutex<HashMap<String, (Instant, bool)>>,
+    /// 按实例合并的高优先级账号/额度探测意图槽：当 `quota-usage:{id}` 锁正被常规 60s 刷新占用时，
+    /// 新到的「重新读取」/等级冲突/登录后补邮箱意图合并登记于此，由当前持锁者在释放锁前接续执行，绝不静默丢弃。
+    pending_quota_probes: std::sync::Mutex<HashMap<String, usage::PendingQuotaProbe>>,
     skills_refresh_inflight: std::sync::Mutex<HashSet<(String, String)>>,
     /// 按实例记录 `agy acp` `initialize` 实测是否宣告 `sessionCapabilities.fork`，用于会话视图快速回填。
     fork_support: Mutex<HashMap<String, bool>>,
@@ -1075,6 +1084,10 @@ impl Antigravity {
             catalog_store,
             command_catalogs: Mutex::new(HashMap::new()),
             auth_failure_cooldowns: Mutex::new(HashMap::new()),
+            login_watch_until: std::sync::Mutex::new(HashMap::new()),
+            login_watch_seq: AtomicU64::new(0),
+            tier_change_reprobe_at: std::sync::Mutex::new(HashMap::new()),
+            pending_quota_probes: std::sync::Mutex::new(HashMap::new()),
             skills_refresh_inflight: std::sync::Mutex::new(HashSet::new()),
             fork_support: Mutex::new(HashMap::new()),
             side_support: Mutex::new(HashMap::new()),
@@ -1553,7 +1566,7 @@ impl Antigravity {
         }
     }
 
-    fn is_accepting(&self) -> bool {
+    pub(crate) fn is_accepting(&self) -> bool {
         self.accepting.load(Ordering::Acquire)
             && !self
                 .controller

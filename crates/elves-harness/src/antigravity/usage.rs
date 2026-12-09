@@ -35,15 +35,40 @@ const MAX_CLI_USAGE_OUTPUT: u64 = 256 * 1024;
 const MAX_CLI_USAGE_STDERR: u64 = 64 * 1024;
 const TIER_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const TIER_PROBE_RETRY: Duration = Duration::from_secs(600);
+/// 方案 C（2026-12-09）：用户主动点击打开额度弹窗时，距上次邮箱核对超过 5 分钟才顺带走一次 TUI 核对邮箱；
+/// 自动 60 秒轮询保持纯轻量 `agy usage --json`，不触发 TUI。
+const MANUAL_EMAIL_REVALIDATE_MS: u64 = 5 * 60 * 1000;
+/// 终端登录等待窗口（5 分钟）：期间跳过 60s 认证冷却与未登录态 30s TUI 阻塞。
+const LOGIN_WATCH_TTL: Duration = Duration::from_secs(300);
+/// ACP 返回订阅等级变化（无邮箱）触发后台 TUI 邮箱核对的防抖周期（成功确认 5 分钟，瞬时失败 30 秒退避）。
+const TIER_CHANGE_REPROBE_COOLDOWN: Duration = Duration::from_secs(300);
+const TIER_CHANGE_REPROBE_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_TRANSCRIPT_LINE_BYTES: usize = 16 * 1024 * 1024;
 const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
 const TIMEZONE_PROBE: &str = r#"printf '__ELVES_TZ__%s\n' "${TZ-}"; printf '__ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
 
+/// 按实例合并的高优先级账号/额度探测意图，消除 `try_lock` 静默丢弃强探的架构缺陷。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PendingQuotaProbe {
+    pub(super) force_tui_email: bool,
+    pub(super) force_tier_refresh: bool,
+    pub(super) tier_conflict_origin: bool,
+}
+
+impl PendingQuotaProbe {
+    fn merge(&mut self, other: Self) {
+        self.force_tui_email |= other.force_tui_email;
+        self.force_tier_refresh |= other.force_tier_refresh;
+        self.tier_conflict_origin |= other.tier_conflict_origin;
+    }
+}
+
 pub(super) struct CachedQuotaUsage {
     pub(super) config: EnvConfig,
     scope: String,
-    pub(super) checked: Instant,
+    /// `None` 表示冷却已被显式清零（或尚无实际查询），彻底消除 Windows 开机不足 11 分钟时 `Instant::checked_sub` 下溢反转为“刚刷新”的问题。
+    pub(super) checked: Option<Instant>,
     pub(super) retained: Option<Value>,
     failure: Value,
     tier_probe: Option<(String, Instant)>,
@@ -77,6 +102,7 @@ struct ActiveWindowSpec {
 }
 
 impl Antigravity {
+    #[cfg(test)]
     pub(crate) async fn session_subscription_usage_for(
         self: &Arc<Self>,
         id: &str,
@@ -85,14 +111,35 @@ impl Antigravity {
         manual_refresh: bool,
         bootstrap_group: Option<&str>,
     ) -> anyhow::Result<Value> {
+        self.session_subscription_usage_for_request(
+            id,
+            allow_probe,
+            include_local,
+            manual_refresh,
+            bootstrap_group,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn session_subscription_usage_for_request(
+        self: &Arc<Self>,
+        id: &str,
+        allow_probe: bool,
+        include_local: bool,
+        manual_refresh: bool,
+        bootstrap_group: Option<&str>,
+        verify_account: bool,
+    ) -> anyhow::Result<Value> {
         let parent = super::subagents::parse_id(id).map(|(parent, _)| parent);
         let c = self.conversation(parent.as_deref().unwrap_or(id)).await?;
-        self.subscription_usage_for(
+        self.subscription_usage_for_request(
             c.config,
             allow_probe,
             include_local,
             manual_refresh,
             bootstrap_group,
+            verify_account,
         )
         .await
     }
@@ -108,13 +155,33 @@ impl Antigravity {
         self.subscription_usage_for(config, allow_probe, include_local, manual_refresh, None)
             .await
     }
+    #[cfg(test)]
     pub(crate) async fn subscription_usage_for(
         self: &Arc<Self>,
         config: EnvConfig,
         allow_probe: bool,
         include_local: bool,
         manual_refresh: bool,
+        bootstrap_group: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        self.subscription_usage_for_request(
+            config,
+            allow_probe,
+            include_local,
+            manual_refresh,
+            bootstrap_group,
+            false,
+        )
+        .await
+    }
+    pub(crate) async fn subscription_usage_for_request(
+        self: &Arc<Self>,
+        config: EnvConfig,
+        allow_probe: bool,
+        include_local: bool,
+        manual_refresh: bool,
         _bootstrap_group: Option<&str>,
+        verify_account: bool,
     ) -> anyhow::Result<Value> {
         config.validate()?;
         let initial = self.quota_identity(&config).await;
@@ -128,17 +195,16 @@ impl Antigravity {
             let lock = self.lock(&format!("quota-usage:{instance}")).await;
             match lock.try_lock_owned() {
                 Ok(guard) => {
-                    // 持锁后再复核最新身份、完整快照与缓存新鲜度，消除锁前读缓存的 TOCTOU 竞态。
+                    // 持锁后再复核最新身份（包括同 scope 刚更新的 native_at）、完整快照与缓存新鲜度，消除 TOCTOU 竞态。
                     let latest_owner = self
                         .quota_identities
                         .lock()
                         .await
                         .get(&instance)
-                        .filter(|identity| identity.scope != initial.scope)
                         .cloned()
                         .unwrap_or(initial);
                     let cached_usage = self.quota_snapshots.get(&binding, &latest_owner.scope);
-                    let (fresh, has_prior_failure) = {
+                    let (raw_fresh, has_prior_failure) = {
                         let cache = self.quota_usage_cache.lock().await;
                         let entry = cache.get(&instance);
                         let (fresh, _) = cached_quota_usage(
@@ -154,6 +220,15 @@ impl Antigravity {
                         });
                         (fresh, prior_failure)
                     };
+                    // 方案 C（2026-12-09）：仅对「已登录、已有邮箱、且当前无未恢复失败」的稳态账号，
+                    // 用户主动点击展开额度弹窗且距上次邮箱核对超 5 分钟时，后台异步走一次 TUI 核对邮箱+额度；
+                    // 严禁借此绕过未登录 60s 退避或失败 5s/15s 退避。
+                    let force_tui_email = verify_account
+                        && !latest_owner.signed_out
+                        && latest_owner.email.is_some()
+                        && !has_prior_failure
+                        && latest_owner.email_stale_for(MANUAL_EMAIL_REVALIDATE_MS);
+                    let fresh = raw_fresh && !force_tui_email;
                     if fresh {
                         drop(guard);
                         crate::cache::hit(crate::cache::Kind::AntigravityQuota);
@@ -165,12 +240,17 @@ impl Antigravity {
                         let (service, cfg, request_owner) =
                             (self.clone(), config.clone(), latest_owner.clone());
                         tokio::spawn(async move {
-                            let _ = service
-                                .read_quota_account_usage_locked(
+                            service
+                                .run_quota_usage_with_pending_drain(
                                     guard,
                                     &cfg,
                                     &request_owner,
                                     manual_refresh,
+                                    PendingQuotaProbe {
+                                        force_tui_email,
+                                        force_tier_refresh: false,
+                                        tier_conflict_origin: false,
+                                    },
                                 )
                                 .await;
                         });
@@ -181,11 +261,16 @@ impl Antigravity {
                             (self.clone(), config.clone(), latest_owner.clone());
                         tokio::spawn(async move {
                             service
-                                .read_quota_account_usage_locked(
+                                .run_quota_usage_with_pending_drain(
                                     guard,
                                     &cfg,
                                     &request_owner,
                                     manual_refresh,
+                                    PendingQuotaProbe {
+                                        force_tui_email,
+                                        force_tier_refresh: false,
+                                        tier_conflict_origin: false,
+                                    },
                                 )
                                 .await
                         })
@@ -282,9 +367,236 @@ impl Antigravity {
         )
     }
 
-    /// 清除该实例的额度/登录探测冷却缓存，用于终端登录触发或用户手动强刷后立即复核登录态。
+    /// 清除该实例的额度/登录探测时间冷却与 ACP 认证失败冷却，同时保留旧版 CLI 的 `cli_usage_unsupported` 与 `retained` 快照。
     pub async fn clear_login_probe_cooldown(&self, instance_id: &str) {
-        self.quota_usage_cache.lock().await.remove(instance_id);
+        if let Some(entry) = self.quota_usage_cache.lock().await.get_mut(instance_id) {
+            entry.checked = None;
+            entry.failure = Value::Null;
+            entry.tier_probe = None;
+        }
+        self.auth_failure_cooldowns.lock().await.remove(instance_id);
+    }
+
+    /// 终端登录开始时同步清理冷却缓存并进入 5 分钟登录等待窗口，返回本次代次 token 防多次点击互相干扰。
+    pub async fn begin_login_watch(&self, instance_id: &str) -> u64 {
+        self.clear_login_probe_cooldown(instance_id).await;
+        let token = self
+            .login_watch_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if let Ok(mut map) = self.login_watch_until.lock() {
+            map.insert(
+                instance_id.to_owned(),
+                (token, Instant::now() + LOGIN_WATCH_TTL),
+            );
+        }
+        token
+    }
+
+    pub(crate) fn clear_login_watch(&self, instance_id: &str) {
+        if let Ok(mut map) = self.login_watch_until.lock() {
+            map.remove(instance_id);
+        }
+    }
+
+    pub(crate) fn clear_login_watch_if_token(&self, instance_id: &str, token: u64) {
+        if let Ok(mut map) = self.login_watch_until.lock()
+            && map.get(instance_id).is_some_and(|(cur, _)| *cur == token)
+        {
+            map.remove(instance_id);
+        }
+    }
+
+    pub(crate) fn is_in_login_watch(&self, instance_id: &str) -> bool {
+        let Ok(mut map) = self.login_watch_until.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        match map.get(instance_id).copied() {
+            Some((_, until)) if now < until => true,
+            Some(_) => {
+                map.remove(instance_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_login_watch_token_active(&self, instance_id: &str, token: u64) -> bool {
+        let Ok(mut map) = self.login_watch_until.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        match map.get(instance_id).copied() {
+            Some((cur, until)) if cur == token && now < until => true,
+            Some((_, until)) if now >= until => {
+                map.remove(instance_id);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn can_trigger_tier_change_reprobe(&self, instance_id: &str) -> bool {
+        let Ok(map) = self.tier_change_reprobe_at.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        !map.get(instance_id).is_some_and(|&(at, succeeded)| {
+            let ttl = if succeeded {
+                TIER_CHANGE_REPROBE_COOLDOWN
+            } else {
+                TIER_CHANGE_REPROBE_FAILURE_COOLDOWN
+            };
+            now.saturating_duration_since(at) < ttl
+        })
+    }
+
+    pub(super) fn record_tier_change_reprobe_result(&self, instance_id: &str, succeeded: bool) {
+        if let Ok(mut map) = self.tier_change_reprobe_at.lock() {
+            map.insert(instance_id.to_owned(), (Instant::now(), succeeded));
+        }
+    }
+
+    /// 供设置页查询当前实例是否正在后台执行邮箱/额度探测（`quota-usage` 并发锁被占用或有合并排队意图）。
+    pub async fn is_email_probing(&self, instance_id: &str) -> bool {
+        let lock = self.lock(&format!("quota-usage:{instance_id}")).await;
+        if lock.try_lock().is_err() {
+            return true;
+        }
+        self.pending_quota_probes
+            .lock()
+            .ok()
+            .is_some_and(|map| map.contains_key(instance_id))
+    }
+
+    /// 单一按实例合并的后台账号/额度探测编排入口：
+    /// 若 `quota-usage:{instance}` 锁正被常规 60s 刷新占用，将高优先级意图合并存入 `pending_quota_probes`，
+    /// 由当前持锁者在释放锁前以最新身份接续排空执行，绝不因 `try_lock` 失败而静默丢弃强探。
+    pub(super) async fn schedule_quota_probe(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        owner: &Identity,
+        intent: PendingQuotaProbe,
+    ) {
+        if !self.is_accepting() || config.validate().is_err() {
+            return;
+        }
+        let instance = config.instance_id();
+        let lock = self.lock(&format!("quota-usage:{instance}")).await;
+        if let Ok(guard) = lock.try_lock_owned() {
+            let (service, cfg, request_owner) = (Arc::clone(self), config.clone(), owner.clone());
+            tokio::spawn(async move {
+                service
+                    .run_quota_usage_with_pending_drain(
+                        guard,
+                        &cfg,
+                        &request_owner,
+                        intent.force_tui_email,
+                        intent,
+                    )
+                    .await;
+            });
+        } else if let Ok(mut pending) = self.pending_quota_probes.lock() {
+            pending
+                .entry(instance)
+                .and_modify(|existing| existing.merge(intent))
+                .or_insert(intent);
+        }
+    }
+
+    /// 在单次 `quota-usage:{instance}` 锁生命周期内执行当前探测并排空期间合并的高优先级意图（有界最多补跑 1 轮）；
+    /// 若以“已登录但缺邮箱”进入且最终仍未取得邮箱，释放锁后主动广播设置变更，确保前端撤除「正在读取账号邮箱…」。
+    async fn run_quota_usage_with_pending_drain(
+        self: &Arc<Self>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        config: &EnvConfig,
+        initial_owner: &Identity,
+        initial_manual_refresh: bool,
+        initial_intent: PendingQuotaProbe,
+    ) -> Value {
+        let instance = config.instance_id();
+        let started_missing_email = !initial_owner.signed_out && initial_owner.email.is_none();
+        let mut last = self
+            .read_quota_account_usage_locked_with_options(
+                &guard,
+                config,
+                initial_owner,
+                initial_manual_refresh,
+                initial_intent,
+            )
+            .await;
+        // 排空在途期间由「重新读取」/等级冲突/登录后补邮箱合并写入的高优先级意图。
+        if self.is_accepting()
+            && let Some(follow_up) = self
+                .pending_quota_probes
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&instance))
+        {
+            if follow_up.force_tui_email {
+                self.clear_login_probe_cooldown(&instance).await;
+            }
+            let latest = self.quota_identity(config).await;
+            last = self
+                .read_quota_account_usage_locked_with_options(
+                    &guard,
+                    config,
+                    &latest,
+                    follow_up.force_tui_email,
+                    follow_up,
+                )
+                .await;
+        }
+        drop(guard);
+        if started_missing_email {
+            let still_missing = self
+                .quota_identities
+                .lock()
+                .await
+                .get(&instance)
+                .is_some_and(|id| !id.signed_out && id.email.is_none());
+            if still_missing
+                && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade)
+            {
+                controller.shared_settings.instance_settings_changed(
+                    &controller,
+                    &instance,
+                    &serde_json::json!({}),
+                );
+            }
+        }
+        last
+    }
+
+    /// 终端 `agy acp --login` 以退出码 0 结束后调用：先执行轻量 ACP 目录/订阅探测（约 2 秒，确定登录态与 tier），
+    /// 随后确保在稳定 scope 上经合并编排器触发一次 TUI 邮箱补齐，彻底消除并行改 scope 竞态与 `try_lock` 丢弃。
+    pub async fn on_terminal_login_completed(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        watch_token: u64,
+    ) {
+        if !self.is_accepting() || config.validate().is_err() {
+            return;
+        }
+        let instance = config.instance_id();
+        self.clear_login_watch_if_token(&instance, watch_token);
+        self.clear_login_probe_cooldown(&instance).await;
+        let _ = self.probe_catalog_with_options(config, "", true, false).await;
+        let latest = self.quota_identity(config).await;
+        if latest.email.is_none() {
+            self.clear_login_probe_cooldown(&instance).await;
+            self.schedule_quota_probe(
+                config,
+                &latest,
+                PendingQuotaProbe {
+                    force_tui_email: true,
+                    force_tier_refresh: false,
+                    tier_conflict_origin: false,
+                },
+            )
+            .await;
+        }
     }
 
     /// 会话实例设置页入口：立即返回多端统一的持久化账号邮箱与订阅等级；
@@ -300,7 +612,7 @@ impl Antigravity {
             .await
     }
 
-    /// 支持在用户手动强刷或终端登录后跳过登出退避期，立即触发一次所属实例官方通道登录复核。
+    /// 支持在用户手动强刷（「重新读取」）或终端登录后跳过冷却与 24 小时缓存，立即触发一次所属实例官方通道账号复核。
     pub async fn account_profile_for_settings_with_options(
         self: &Arc<Self>,
         config: &EnvConfig,
@@ -313,22 +625,27 @@ impl Antigravity {
             return profile;
         }
         let instance = config.instance_id();
-        if force_reprobe && (identity.signed_out || profile.0.is_none() || profile.1.is_none()) {
+        // 用户确认方案 C（2026-12-09）：点击设置页「重新读取」（force_reprobe=true）时无条件穿透 24 小时邮箱缓存与冷却，
+        // 强制走官方 TUI statusLine + ACP 重新核对当前 CLI 真实邮箱与订阅等级，解决外部 CLI 退出/换号后仍展示旧账号的问题。
+        if force_reprobe {
             self.clear_login_probe_cooldown(&instance).await;
         }
-        let should_probe_full = if identity.signed_out {
-            // 桌面端显示存在登录账号且不在 10 分钟退避期时，打开设置页触发一次复核以支持终端重登后自愈；
-            // 用户手动强刷或刚发起终端登录时（force_reprobe），WSL 等无桌面状态文件的实例也允许立即复核一次。
-            force_reprobe
-                || (identity.has_desktop_login()
-                    && !self
-                        .quota_usage_cache
-                        .lock()
-                        .await
-                        .get(&instance)
-                        .is_some_and(|c| {
-                            c.config == *config && c.checked.elapsed() < TIER_PROBE_RETRY
-                        }))
+        let should_probe_full = if force_reprobe {
+            true
+        } else if identity.signed_out {
+            // 终端登录等待期内不拉起未登录态 30 秒超时的后台 TUI（也不触发 600 秒退避），
+            // 由轻量 ACP 探测或登录完成信号第一时间确认登录态后再触发邮箱补齐。
+            !self.is_in_login_watch(&instance)
+                && identity.has_desktop_login()
+                && !self
+                    .quota_usage_cache
+                    .lock()
+                    .await
+                    .get(&instance)
+                    .is_some_and(|c| {
+                        c.config == *config
+                            && c.checked.is_some_and(|at| at.elapsed() < TIER_PROBE_RETRY)
+                    })
         } else {
             identity.needs_email_revalidate()
         };
@@ -342,16 +659,19 @@ impl Antigravity {
                     .is_some_and(|c| {
                         c.config == *config
                             && c.scope == identity.scope
-                            && c.checked.elapsed() < USAGE_REFRESH
+                            && c.checked.is_some_and(|at| at.elapsed() < USAGE_REFRESH)
                     });
             if !recent {
-                let lock = self.lock(&format!("quota-usage:{instance}")).await;
-                if lock.try_lock().is_ok() {
-                    let (service, cfg, owner) = (Arc::clone(self), config.clone(), identity);
-                    tokio::spawn(async move {
-                        let _ = service.read_quota_account_usage(&cfg, &owner).await;
-                    });
-                }
+                self.schedule_quota_probe(
+                    config,
+                    &identity,
+                    PendingQuotaProbe {
+                        force_tui_email: force_reprobe,
+                        force_tier_refresh: force_reprobe,
+                        tier_conflict_origin: false,
+                    },
+                )
+                .await;
             }
         } else if identity.needs_tier_revalidate() {
             self.spawn_tier_revalidate(config, &identity.scope, identity.email.clone(), !force_reprobe)
@@ -413,7 +733,7 @@ impl Antigravity {
                         CachedQuotaUsage {
                             config: cfg.clone(),
                             scope: scope.clone(),
-                            checked: now.checked_sub(USAGE_REFRESH).unwrap_or(now),
+                            checked: None,
                             retained: None,
                             failure: Value::Null,
                             tier_probe: Some((scope.clone(), now)),
@@ -452,6 +772,7 @@ impl Antigravity {
         });
     }
 
+    #[cfg(test)]
     async fn read_quota_account_usage(
         self: &Arc<Self>,
         config: &EnvConfig,
@@ -461,6 +782,7 @@ impl Antigravity {
             .await
     }
 
+    #[cfg(test)]
     async fn read_quota_account_usage_with_mode(
         self: &Arc<Self>,
         config: &EnvConfig,
@@ -474,13 +796,34 @@ impl Antigravity {
             .await
     }
 
+    #[cfg(test)]
     async fn read_quota_account_usage_locked(
         self: &Arc<Self>,
-        _guard: tokio::sync::OwnedMutexGuard<()>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         config: &EnvConfig,
         owner: &Identity,
         manual_refresh: bool,
     ) -> Value {
+        self.read_quota_account_usage_locked_with_options(
+            &guard,
+            config,
+            owner,
+            manual_refresh,
+            PendingQuotaProbe::default(),
+        )
+        .await
+    }
+
+    async fn read_quota_account_usage_locked_with_options(
+        self: &Arc<Self>,
+        _guard: &tokio::sync::OwnedMutexGuard<()>,
+        config: &EnvConfig,
+        owner: &Identity,
+        manual_refresh: bool,
+        intent: PendingQuotaProbe,
+    ) -> Value {
+        let force_tui_email = intent.force_tui_email;
+        let force_tier_refresh = intent.force_tier_refresh;
         let instance = config.instance_id();
         let scope = &owner.scope;
         if self
@@ -498,13 +841,14 @@ impl Antigravity {
             scope,
             manual_refresh,
         );
-        if fresh {
+        if !force_tui_email && fresh {
             crate::cache::hit(crate::cache::Kind::AntigravityQuota);
             return previous;
         }
         let mut expected = scope.clone();
         let mut retain_on_error = true;
         let mut failure = Value::Null;
+        let mut tui_email_verified = false;
         let (mut tier_probe, mut cli_usage_unsupported, version_epoch) = {
             let cache = self.quota_usage_cache.lock().await;
             let epoch = self
@@ -518,10 +862,15 @@ impl Antigravity {
             (state.0, state.1, epoch)
         };
         crate::cache::load(crate::cache::Kind::AntigravityQuota);
-        // 账号邮箱已在 24 小时复核窗口内确认且当前 CLI 未被判定不支持 `agy usage`（>= 1.5.22）时，
-        // 稳态刷新优先走轻量无窗口 `agy usage --json` 主通道并关闭残留常驻 TUI；
-        // 首次确认邮箱、24 小时复核到期、已登出重探或旧版 CLI（< 1.5.22）仍先走官方 TUI `statusLine`。
-        let primary = if !owner.needs_email_revalidate()
+        // 通道选择策略：
+        // - 已登出态且 CLI 支持 `agy usage --json` 时，优先走秒级 CLI 探测是否仍未登录（1~2 秒识别 401，避免 30 秒 TUI 卡死）；
+        // - 已登录且邮箱在 24 小时有效期内、无需强制核对邮箱且支持 `agy usage` 时，稳态走轻量 CLI；
+        // - 其余情况（需要首次/强核邮箱，或旧版 CLI 不支持 `agy usage`）走官方 TUI `statusLine`。
+        let signed_out_cli_probe = owner.signed_out && !cli_usage_unsupported;
+        let primary = if signed_out_cli_probe {
+            QuotaChannel::Cli
+        } else if !force_tui_email
+            && !owner.needs_email_revalidate()
             && !owner.signed_out
             && !cli_usage_unsupported
         {
@@ -538,20 +887,140 @@ impl Antigravity {
                 &expected,
                 owner.signed_out,
                 &mut tier_probe,
+                force_tier_refresh,
+                signed_out_cli_probe,
             )
             .await
         {
             QuotaChannelOutcome::StaleIdentity => return Value::Null,
             QuotaChannelOutcome::Complete {
                 expected: next_expected,
-                usage,
+                mut usage,
             } => {
                 expected = next_expected;
-                if primary == QuotaChannel::Cli {
-                    // `agy usage --json` 稳态主通道成功后释放可能残留的空闲 TUI，避免继续占用进程与阻塞更新。
-                    self.quota_tui.close_instance(&instance).await;
+                if primary == QuotaChannel::Tui {
+                    tui_email_verified = true;
                 }
-                usage
+                // 已登出态经秒级 `agy usage --json` 证实已重新登录但尚缺邮箱时，
+                // 延迟到此处统一走一次官方 TUI 补邮箱与单次 ACP 等级，并完整处理 401/失活/失败全部 5 分支。
+                let mut final_usage = usage.clone();
+                if signed_out_cli_probe
+                    && self
+                        .quota_identities
+                        .lock()
+                        .await
+                        .get(&instance)
+                        .is_some_and(|id| !id.signed_out && id.email.is_none())
+                {
+                    match self
+                        .probe_quota_channel(
+                            QuotaChannel::Tui,
+                            config,
+                            &instance,
+                            &expected,
+                            false,
+                            &mut tier_probe,
+                            force_tier_refresh,
+                            false,
+                        )
+                        .await
+                    {
+                        QuotaChannelOutcome::StaleIdentity => return Value::Null,
+                        QuotaChannelOutcome::Complete {
+                            expected: tui_expected,
+                            usage: tui_usage,
+                        } => {
+                            expected = tui_expected;
+                            final_usage = tui_usage;
+                            tui_email_verified = true;
+                        }
+                        QuotaChannelOutcome::Unauthenticated {
+                            expected: tui_expected,
+                            error: tui_err,
+                        } => {
+                            crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                            let _ = crate::diagnostic_log::append_diagnostic_log(
+                                "antigravity.quota_query_failed",
+                                json!({
+                                    "instanceId": instance,
+                                    "unauthenticated": true,
+                                    "error": format!("{tui_err:#}"),
+                                }),
+                            );
+                            let Some(out_scope) = self
+                                .mark_quota_unauthenticated(
+                                    config,
+                                    &tui_expected,
+                                    format!("{tui_err:#}"),
+                                    &mut failure,
+                                    &mut retain_on_error,
+                                )
+                                .await
+                            else {
+                                return Value::Null;
+                            };
+                            expected = out_scope;
+                            final_usage = Value::Null;
+                        }
+                        QuotaChannelOutcome::Incomplete {
+                            expected: tui_expected,
+                            ..
+                        }
+                        | QuotaChannelOutcome::Failed {
+                            expected: tui_expected,
+                            ..
+                        } => {
+                            // TUI 补邮箱瞬时失败/不完整：仅在此退化路径为 Cli 快照补齐单次 ACP 等级与 WSL 时区。
+                            expected = tui_expected;
+                            let current = self.quota_identity(config).await;
+                            if current.scope == expected && !current.signed_out {
+                                expected = self
+                                    .ensure_quota_tier_synced(
+                                        config,
+                                        &instance,
+                                        &current,
+                                        &mut tier_probe,
+                                        false,
+                                    )
+                                    .await;
+                                if !config.is_local()
+                                    && let Some(tz) = native_wsl_time_zone(config).await
+                                {
+                                    usage["timeZone"] = json!(tz);
+                                }
+                                final_usage = usage;
+                            } else {
+                                return Value::Null;
+                            }
+                        }
+                    }
+                } else if signed_out_cli_probe {
+                    // Cli 阶段已从 stderr 拿到邮箱（无需再跑 TUI），补齐一次 ACP 等级与 WSL 时区。
+                    let current = self.quota_identity(config).await;
+                    if current.scope == expected && !current.signed_out {
+                        expected = self
+                            .ensure_quota_tier_synced(
+                                config,
+                                &instance,
+                                &current,
+                                &mut tier_probe,
+                                force_tier_refresh,
+                            )
+                            .await;
+                        if !config.is_local()
+                            && let Some(tz) = native_wsl_time_zone(config).await
+                        {
+                            usage["timeZone"] = json!(tz);
+                        }
+                        final_usage = usage;
+                    }
+                }
+                if !cli_usage_unsupported && (primary == QuotaChannel::Cli || force_tui_email) {
+                    // 稳态 CLI 成功，或显式邮箱核对（force_tui_email）且 CLI 支持 `agy usage --json` 时，
+                    // 受跟踪地异步释放后台 TUI 进程（首次冷启动普通 TUI 读暂留待下周期 CLI 确认版本后再回收，避免旧版 CLI 重复冷启）。
+                    self.quota_tui.close_instance_detached(&instance).await;
+                }
+                final_usage
             }
             QuotaChannelOutcome::Unauthenticated {
                 expected: next_expected,
@@ -638,6 +1107,12 @@ impl Antigravity {
 
                 // 用户要求（2026-12-04/12-05）：主通道非 401 失败或不完整时，统一对称降级到备选官方通道；
                 // 任一通道明确返回 401 未登录时均立即标记登出并清空快照，不跨通道重试。
+                // TUI 失败回退到 Cli 时严禁透传 `force_tier_refresh`（避免未核对邮箱就用无邮箱 ACP 新等级覆写旧账号档案）。
+                let secondary_force_tier = if secondary == QuotaChannel::Tui {
+                    force_tier_refresh
+                } else {
+                    false
+                };
                 match self
                     .probe_quota_channel(
                         secondary,
@@ -646,6 +1121,8 @@ impl Antigravity {
                         &expected,
                         next_signed_out,
                         &mut tier_probe,
+                        secondary_force_tier,
+                        false,
                     )
                     .await
                 {
@@ -655,10 +1132,13 @@ impl Antigravity {
                         usage,
                     } => {
                         expected = fb_expected;
+                        if secondary == QuotaChannel::Tui {
+                            tui_email_verified = true;
+                        }
                         if secondary == QuotaChannel::Cli {
-                            // 外部手动升级 CLI 后由 TUI 回退到 `agy usage --json` 成功时，自愈清零旧版不支持标记并回收空闲 TUI。
+                            // 外部手动升级 CLI 后由 TUI 回退到 `agy usage --json` 成功时，自愈清零旧版不支持标记并异步回收空闲 TUI。
                             cli_usage_unsupported = false;
-                            self.quota_tui.close_instance(&instance).await;
+                            self.quota_tui.close_instance_detached(&instance).await;
                         }
                         let mut ok_payload = json!({
                             "instanceId": instance,
@@ -768,6 +1248,10 @@ impl Antigravity {
                 }
             }
         };
+        if intent.tier_conflict_origin {
+            // 仅在真正执行完等级冲突核对后落位防抖：TUI 核实成功记 5 分钟防抖，瞬时失败仅 30 秒短退避。
+            self.record_tier_change_reprobe_result(&instance, tui_email_verified);
+        }
         if self.quota_identity(config).await.scope != expected {
             return Value::Null;
         }
@@ -814,7 +1298,7 @@ impl Antigravity {
                 instance,
                 CachedQuotaUsage {
                     config: config.clone(),
-                    checked: Instant::now(),
+                    checked: Some(Instant::now()),
                     scope: expected,
                     retained: retained.is_object().then(|| retained.clone()),
                     failure,
@@ -852,6 +1336,7 @@ impl Antigravity {
         scope: &str,
         raw: &Value,
         tier_probe: &mut Option<(String, Instant)>,
+        force_tier_refresh: bool,
     ) -> Option<(String, Value)> {
         // 查询期间账号已切换时丢弃旧 TUI 回调，不将它绑定到新账号。
         if self.quota_identity(config).await.scope != *scope {
@@ -869,7 +1354,13 @@ impl Antigravity {
             return None;
         }
         let expected = self
-            .ensure_quota_tier_synced(config, instance, &renewed, tier_probe)
+            .ensure_quota_tier_synced(
+                config,
+                instance,
+                &renewed,
+                tier_probe,
+                force_tier_refresh && tier.is_none(),
+            )
             .await;
         let mut normalized = normalize_tui_usage(raw, now_ms(), config.is_local());
         if normalized.is_object()
@@ -889,6 +1380,8 @@ impl Antigravity {
         expected_scope: &str,
         expected_signed_out: bool,
         tier_probe: &mut Option<(String, Instant)>,
+        force_tier_refresh: bool,
+        defer_cli_post_enrich: bool,
     ) -> QuotaChannelOutcome {
         match channel {
             QuotaChannel::Cli => {
@@ -902,6 +1395,8 @@ impl Antigravity {
                             &doc,
                             stderr_email,
                             tier_probe,
+                            force_tier_refresh,
+                            defer_cli_post_enrich,
                         )
                         .await
                     {
@@ -949,6 +1444,7 @@ impl Antigravity {
                         expected_scope,
                         &raw,
                         tier_probe,
+                        force_tier_refresh,
                     )
                     .await
                 {
@@ -998,6 +1494,8 @@ impl Antigravity {
         doc: &Value,
         stderr_email: Option<String>,
         tier_probe: &mut Option<(String, Instant)>,
+        force_tier_refresh: bool,
+        defer_post_enrich: bool,
     ) -> Option<(String, Value)> {
         if self.quota_identity(config).await.scope != *scope {
             return None;
@@ -1013,10 +1511,11 @@ impl Antigravity {
                     Some((scope, stderr_email.clone(), None, false)),
                 )
                 .await;
+            // 无邮箱且非登出恢复时 scope 必须不变；从 signed_out 恢复时会主动轮转新 scope 防在途 401 反写。
             if !scope_matched
                 || updated.signed_out
                 || (stderr_email.is_some() && updated.email != stderr_email)
-                || (stderr_email.is_none() && updated.scope != *scope)
+                || (stderr_email.is_none() && !expected_signed_out && updated.scope != *scope)
             {
                 return None;
             }
@@ -1028,8 +1527,13 @@ impl Antigravity {
             }
             current
         };
+        if defer_post_enrich {
+            return Some((current.scope, normalized));
+        }
+        // 未从 CLI stderr 拿到真实邮箱时严禁借 `force_tier_refresh` 强行覆写旧账号的订阅等级。
+        let cli_force_tier = force_tier_refresh && stderr_email.is_some();
         let expected = self
-            .ensure_quota_tier_synced(config, instance, &current, tier_probe)
+            .ensure_quota_tier_synced(config, instance, &current, tier_probe, cli_force_tier)
             .await;
         if !config.is_local()
             && let Some(tz) = native_wsl_time_zone(config).await
@@ -1045,15 +1549,17 @@ impl Antigravity {
         instance: &str,
         renewed: &Identity,
         tier_probe: &mut Option<(String, Instant)>,
+        force_tier_refresh: bool,
     ) -> String {
         let mut expected = renewed.scope.clone();
         // 用户明确要求通过两个官方通道分别补齐账号和版本：
-        // - 首次缺等级时同步补齐一次，确保首次弹窗即展示完整等级；
+        // - 首次缺等级或显式要求刷新等级（如「重新读取」/等级冲突核实后）时同步补齐一次；
         // - 已有等级但距上次自然更新超过 24 小时定期复核周期时，先继续返回已有等级不阻塞展示，并在后台静默复核更新。
-        if renewed.tier().is_none() {
-            let in_cooldown = tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
-                probed_scope == &expected && at.elapsed() < TIER_PROBE_RETRY
-            });
+        if renewed.tier().is_none() || force_tier_refresh {
+            let in_cooldown = !force_tier_refresh
+                && tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
+                    probed_scope == &expected && at.elapsed() < TIER_PROBE_RETRY
+                });
             if !in_cooldown {
                 *tier_probe = Some((expected.clone(), Instant::now()));
                 match probe_quota_tier_acp(config).await {
@@ -1549,9 +2055,12 @@ fn extract_cli_usage_error_fields(doc: &Value) -> CliUsageErrorFields<'_> {
 
 fn is_unauthenticated_message(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    // 实机 agy 1.5.27 未登录执行 `agy usage` / `agy models` 输出：
+    // `Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.`
     lower.contains("not logged into antigravity")
         || lower.contains("authentication required")
         || lower.contains("unauthenticated")
+        || lower.contains("please sign in")
 }
 
 fn is_unauthenticated_code_value(code: &Value) -> bool {
@@ -2331,9 +2840,10 @@ fn quota_cache_cooldown(cached: &CachedQuotaUsage, manual_refresh: bool) -> Dura
 }
 
 fn quota_retry_after_ms(cached: &CachedQuotaUsage) -> Option<u64> {
+    let checked = cached.checked?;
     let cooldown = quota_cache_cooldown(cached, false);
     cooldown
-        .checked_sub(cached.checked.elapsed())
+        .checked_sub(checked.elapsed())
         .map(|remaining| remaining.as_millis().min(u64::MAX as u128) as u64)
         .filter(|&ms| ms > 0)
 }
@@ -2345,8 +2855,10 @@ fn cached_quota_usage(
     manual_refresh: bool,
 ) -> (bool, Value) {
     let cached = cached.filter(|c| c.config == *config && c.scope == scope);
-    let recent =
-        cached.is_some_and(|c| c.checked.elapsed() < quota_cache_cooldown(c, manual_refresh));
+    let recent = cached.is_some_and(|c| {
+        c.checked
+            .is_some_and(|at| at.elapsed() < quota_cache_cooldown(c, manual_refresh))
+    });
     // 完整额度观测长期保留，不因超过 72 小时自动丢弃；正常刷新按 60 秒、瞬时失败按短退避重试。
     let retained = cached.and_then(|c| c.retained.as_ref());
     (recent, retained.cloned().unwrap_or(Value::Null))
