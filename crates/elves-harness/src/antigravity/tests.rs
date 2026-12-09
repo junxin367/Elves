@@ -194,6 +194,7 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
         }
     })];
     let snapshot = transcript_metrics::Snapshot {
+        request_steps: Default::default(),
         turns: vec![json!({
             "id": "agy-local-turn-0",
             // 比宿主机 turnStartedAtMs 早 2 秒（模拟 WSL 时钟偏移）
@@ -215,6 +216,7 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
 
     // 超出 10s 负向容差（如早 20s）不得误匹配历史轮。
     let too_old = transcript_metrics::Snapshot {
+        request_steps: Default::default(),
         turns: vec![json!({
             "id": "agy-local-turn-0",
             "turnStartedAtMs": 80_000,
@@ -266,6 +268,7 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
     assert_eq!(two_same[0]["_acpUsage"]["totalTokens"], 5000, "第 1 轮必须拿到 5000");
     assert_eq!(two_same[1]["_acpUsage"]["totalTokens"], 300, "第 2 轮不得抢占第 1 轮用量");
     let snap_two = transcript_metrics::Snapshot {
+        request_steps: Default::default(),
         turns: first_native,
         checkpoints: Vec::new(),
         usage: Value::Null,
@@ -315,6 +318,7 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
         json!({"id":"p2","turnStartedAtMs":0,"items":[{"type":"userMessage","content":[{"type":"text","text":"无时间戳轮"}]}]}),
     ];
     let snap_prev = transcript_metrics::Snapshot {
+        request_steps: Default::default(),
         turns: vec![
             json!({"id":"n-old","turnStartedAtMs":97_000,"_metricsUserHash":crate::hash("继续"),
                 "_acpUsage":{"inputTokens":4500,"uncachedInputTokens":4500,"cachedReadTokens":0,"outputTokens":500,"totalTokens":5000,"source":"transcript"}}),
@@ -572,7 +576,7 @@ async fn agy_metrics_reads_model_steps_while_running_without_replacing_messages(
     let first_metrics = ag.session_metrics_from_root(c, Some(dir.path().to_owned())).await.unwrap();
     assert_eq!(first_metrics["turnTokens"], 130);
     assert_eq!(first_metrics["steps"], 1);
-    assert_eq!(first_metrics["tokensPerSecond"], 5.0);
+    assert!(first_metrics["tokensPerSecond"].is_null());
     assert_eq!(first_metrics["cacheObservedAtMs"], 3000);
     let mut completed = ag.conversation("antigravity-audit").await.unwrap();
     completed.turns[0]["_acpUsage"] = json!({
@@ -598,7 +602,7 @@ async fn agy_metrics_reads_model_steps_while_running_without_replacing_messages(
     assert_eq!(second_metrics["totalTokens"], 280);
     assert_eq!(second_metrics["cachedInputTokens"], 45);
     assert_eq!(second_metrics["steps"], 2);
-    assert_eq!(second_metrics["tokensPerSecond"], 6.25);
+    assert!(second_metrics["tokensPerSecond"].is_null());
     assert_eq!(second_metrics["cacheObservedAtMs"], 5000);
     assert_eq!(second_metrics["_billingParts"].as_array().unwrap().len(), 2);
     file.write_all(second.as_bytes()).unwrap();
@@ -3822,7 +3826,7 @@ fn syncs_multi_step_turn_usage_and_computes_complete_session_metrics() {
     assert_eq!(metrics["totalTokens"], 21_200);
     assert_eq!(metrics["firstTokenMs"], 400);
     assert_eq!(metrics["durationMs"], 2_400);
-    assert!((metrics["tokensPerSecond"].as_f64().unwrap() - 500.0 / 2.4).abs() < 1e-6);
+    assert!(metrics["tokensPerSecond"].is_null());
     assert!(metrics["cacheHitRate"].as_f64().unwrap() <= 1.0);
     assert_eq!(metrics["cacheExpirySource"], "model-default");
     assert_eq!(metrics["cacheObservedAtMs"], 3_400, "缓存依据实际结束时间，不采用原生请求开始时间");

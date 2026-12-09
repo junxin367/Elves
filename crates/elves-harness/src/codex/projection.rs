@@ -1154,8 +1154,7 @@ impl Projection {
         }
         // 模型发起新工具调用（item/started）标志着本次模型吐完工具参数、工具尚未执行：
         // 若本步已有首个流式分片则推进尾边界并封口；上下文压缩等非模型工具项只封口不延长。
-        // 收到 thread/tokenUsage/updated 时，将本步真实 last.outputTokens 与本步已封口耗时一对一配对入账，
-        // 静默无流式分片的纯工具步同步跳过分子分母。
+        // 用量通知只封口可见生成区间，不再用该区间推算完整请求速度。
         if meta.method == "thread/tokenUsage/updated" {
             let turn = frame["params"]["turnId"].as_str();
             if let Some(timing) = self
@@ -1163,14 +1162,7 @@ impl Projection {
                 .get_mut(id)
                 .filter(|timing| turn == Some(timing.turn_id.as_str()))
             {
-                let usage = &frame["params"]["tokenUsage"];
-                let total_tokens = usage["total"]["totalTokens"]
-                    .as_u64()
-                    .or_else(|| usage["total"]["total_tokens"].as_u64());
-                let step_output = usage["last"]["outputTokens"]
-                    .as_u64()
-                    .or_else(|| usage["last"]["output_tokens"].as_u64());
-                timing.settle_codex_step(total_tokens, step_output);
+                timing.boundary();
             }
         } else if meta.method == "item/started" {
             let item_type = frame["params"]["item"]["type"].as_str();

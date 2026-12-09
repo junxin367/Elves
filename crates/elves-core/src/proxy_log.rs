@@ -1264,27 +1264,31 @@ pub fn confirmed_response_models(thread: &str) -> BTreeMap<(String, String), Opt
     confirmed_response_models_at(&default_log_path(), thread)
 }
 
-fn confirmed_response_models_at(path: &Path, thread: &str) -> BTreeMap<(String, String), Option<String>> {
-    // 只读有界的新版索引，不回填旧日志、不刷写队列；迟到记录可在下次读取时接替推定值。
-    let mut out = BTreeMap::new();
-    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= PROXY_INDEX_COMPACT_BYTES * 2) { return out; }
-    let Ok(file) = fs::File::open(path) else { return out };
+fn confirmed_index_rows(path: &Path) -> Option<Vec<ProxyRequestSummary>> {
+    // 只读有界摘要，不取正文、不回填旧日志、不刷写队列。
+    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= PROXY_INDEX_COMPACT_BYTES * 2) { return None; }
+    let file = fs::File::open(path).ok()?;
     use std::io::{BufRead, BufReader};
     let mut lines = BufReader::new(file.take(PROXY_INDEX_COMPACT_BYTES * 2)).lines();
     if !lines
         .next()
         .is_some_and(|l| l.is_ok_and(|s| is_supported_index_header_line(&s)))
     {
-        return out;
+        return None;
     }
     let mut rows = Vec::new();
     for line in lines {
         // 先以请求 ID 去重，再检查成功；后续没有型号或失败的记录也能否决旧证据。
-        let Ok(line) = line else { return out };
-        let Ok(s) = serde_json::from_str::<ProxyRequestSummary>(&line) else {return out};
+        let line = line.ok()?;
+        let s = serde_json::from_str::<ProxyRequestSummary>(&line).ok()?;
         rows.push(s);
     }
-    for s in dedupe_summaries(rows) {
+    Some(dedupe_summaries(rows))
+}
+
+fn confirmed_response_models_at(path: &Path, thread: &str) -> BTreeMap<(String, String), Option<String>> {
+    let mut out = BTreeMap::new();
+    for s in confirmed_index_rows(path).unwrap_or_default() {
         if s.audit.thread_id.as_deref() != Some(thread) || s.audit.outcome != Some(ProxyRequestOutcome::Succeeded)
             || s.state != ProxyRequestState::Completed { continue; }
         if let (Some(turn), Some((id, model))) = (s.audit.turn_id, s.audit.confirmed_response_model) {
@@ -1294,6 +1298,46 @@ fn confirmed_response_models_at(path: &Path, thread: &str) -> BTreeMap<(String, 
         }
     }
     out
+}
+
+/// 只返回同线程、同一响应 ID 与输出量严格匹配的成功代理摘要。不取正文，不按时间近似匹配。
+pub fn matched_request_timing_rows(
+    path: &Path, thread: &str, turn: &str, outputs: &BTreeMap<String, Option<u64>>,
+) -> Option<BTreeMap<String, (u64, u64)>> {
+    if outputs.is_empty() { return None; }
+    type Index = BTreeMap<(String,String), Option<(Option<String>,u64,u64)>>;
+    type Cached = (PathBuf,u64,std::time::SystemTime,std::sync::Arc<Index>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Cached>>> = std::sync::OnceLock::new();
+    let path = path.to_path_buf();
+    let meta = fs::metadata(&path).ok()?;
+    let stamp = meta.modified().ok()?;
+    let cache = CACHE.get_or_init(Default::default);
+    let cached = cache.lock().ok()?.as_ref().filter(|(p,n,t,_)| p==&path && *n==meta.len() && *t==stamp).map(|e| e.3.clone());
+    let index = if let Some(map)=cached { map } else {
+        let mut map = Index::new();
+        for s in confirmed_index_rows(&path)? {
+            if s.state!=ProxyRequestState::Completed || s.audit.outcome!=Some(ProxyRequestOutcome::Succeeded)
+                || !s.status_code.is_some_and(|c| (200..300).contains(&c)) || s.fallback_count!=Some(0)
+                || s.compaction_requested!=Some(false) || s.layered_compaction_triggered || s.error.is_some() {continue}
+            if let (Some(thread),Some((resp,_)),Some(output),Some(ms)) =
+                (s.audit.thread_id,s.audit.confirmed_response_model,s.output_tokens,s.duration_ms.filter(|n|*n>0))
+            {
+                map.entry((thread,resp)).and_modify(|v|*v=None).or_insert(Some((s.audit.turn_id,output,ms)));
+            }
+        }
+        let after=fs::metadata(&path).ok()?;
+        if after.len()!=meta.len() || after.modified().ok()?!=stamp {return None}
+        let index=std::sync::Arc::new(map);
+        *cache.lock().ok()?=Some((path,meta.len(),stamp,index.clone()));
+        index
+    };
+    let mut matched = BTreeMap::new();
+    for (id, expected) in outputs {
+        let Some(Some((owner,out,duration)))=index.get(&(thread.to_owned(),id.clone())) else {continue};
+        if expected!=&Some(*out) || owner.as_deref().is_some_and(|o|o!=turn) {continue}
+        matched.insert(id.to_owned(), (*out, *duration));
+    }
+    (!matched.is_empty()).then_some(matched)
 }
 
 pub fn find_record(id: &str) -> std::io::Result<Option<ProxyRequestRecord>> {

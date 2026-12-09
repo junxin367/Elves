@@ -38,7 +38,7 @@ fn safe_descendant_path(root: &Path, components: &[&str]) -> Option<(PathBuf, st
     safe_descendant_path_checked(root, components).ok().flatten()
 }
 
-fn safe_descendant_path_checked(
+pub(super) fn safe_descendant_path_checked(
     root: &Path, components: &[&str],
 ) -> std::io::Result<Option<(PathBuf, std::fs::Metadata)>> {
     let optional = |result: std::io::Result<_>| match result {
@@ -263,7 +263,7 @@ fn normalize_summary_timestamp(raw: &str) -> String {
         .unwrap_or_default()
 }
 
-fn sqlite_discovery_uri(path: &Path, immutable: bool) -> anyhow::Result<String> {
+pub(super) fn sqlite_discovery_uri(path: &Path, immutable: bool) -> anyhow::Result<String> {
     let raw = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Antigravity 会话索引路径编码无效"))?;

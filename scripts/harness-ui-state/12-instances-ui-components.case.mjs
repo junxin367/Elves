@@ -35,7 +35,7 @@ test("Token 明细按当前轮次更新，切换会话和等待新轮统计时�
 });
 
 
-test("Token 弹窗本轮耗时在执行中按真实墙钟每秒原地刷新，且缺新速度时保留之前速度不隐藏", async () => {
+test("Token 弹窗本轮耗时按墙钟刷新，工具等待期间保留后端仍能确认的请求前缀", async () => {
   const h = composerMetricsHarness(), c = h.context;
   let open = false, currentContent = null, hooks = null, patchTarget = null;
   c.composerTooltips = {
@@ -57,7 +57,7 @@ test("Token 弹窗本轮耗时在执行中按真实墙钟每秒原地刷新，�
   const startMs = c.Date.now() - 2_463_000;
   c.turns.set("turn-current", { id: "turn-current", status: "inProgress", turnStartedAtMs: startMs, items: [] });
   c.syncComposerMetrics();
-  h.complete(0, { durationMs: 673_000, tokensPerSecond: 99, generationDurationMs: 207_000 });
+  h.complete(0, { durationMs: 673_000, outputTokens: 99, timedOutputTokens: 99, requestDurationMs: 1000, generationDurationMs: 207_000 });
   await h.flush();
   assert.match(h.latestText, /本轮耗时 41m3s/, "执行中本轮耗时应与正文已处理墙钟一致，而非停留在 11m13s");
   assert.equal(c.composerMetricsState.durationTimer, null, "弹窗未展开时不启动每秒计时器");
@@ -82,11 +82,12 @@ test("Token 弹窗本轮耗时在执行中按真实墙钟每秒原地刷新，�
   hooks.onClose();
   assert.equal(c.composerMetricsState.durationTimer, null);
 
-  // 新快照若本轮已有步数但暂缺最新 tk 速度，保留此前已确认速度，绝不隐藏。
+  // 新步骤尚无时长，后端只结算已经配对的旧前缀；不能把新增的 7 步输出算进该前缀。
   h.advance(2001); c.syncComposerMetrics();
-  h.complete(1, { steps: 27, turnTokens: 3_900_000, tokensPerSecond: null, durationMs: 673_000 });
+  h.complete(1, { steps: 27, turnTokens: 3_900_000, outputTokens: 170, timedRequests: 20, timedOutputTokens: 99,
+    requestDurationMs: 1000, durationMs: 673_000 });
   await h.flush();
-  assert.equal(c.composerMetricsState.value.tokensPerSecond, 99, "缺少最新 tk 速度时应保留之前的数据");
+  assert.equal(c.composerMetricsState.value.tokensPerSecond, 99, "仅按配对的 99 个输出 token 和 1 秒计算");
   assert.match(h.text(), /^99tk\/s/);
 
   // 轮次完成后冻结为终态耗时（不会倒退回旧 metrics.durationMs）；

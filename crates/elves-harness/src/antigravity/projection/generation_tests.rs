@@ -20,7 +20,7 @@ fn generation_timing_agy_ignores_tool_results_polling_and_terminal_delay() {
 }
 
 #[test]
-fn generation_timing_agy_pairs_visible_steps_and_excludes_silent_tool_steps_and_ahead_transcript() {
+fn generation_timing_agy_counts_visible_spans_without_inferring_request_speed_from_usage() {
     let mut turn = json!({
         "id": "turn",
         "status": "inProgress",
@@ -49,20 +49,18 @@ fn generation_timing_agy_pairs_visible_steps_and_excludes_silent_tool_steps_and_
         "lastObservedAtMs": 69_000,
         "model": "gemini-4-neon",
     });
-    // 运行中：只配对双方都已结算的第 2 步 (400 / 4s = 100 tk/s)，
-    // 弹窗生成耗时同步显示 4s（绝不显示 43s 并把第 3 步 6000 token 除进 4s 虚高成 2600 tk/s）。
+    // 运行中只有第 2 步的 4s 可见区间已封口；即使用量先落盘，也不能用这 4s 计算速度。
     let mid = compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 70_000);
     assert_eq!(mid["generationDurationMs"], 4_000);
-    assert_eq!(mid["tokensPerSecond"], 100.0);
+    assert!(mid["tokensPerSecond"].is_null());
 
-    // 轮次结束：第 3 步 39s 封口，配对 (400 + 6000) / (4s + 39s) = 6400 / 43s，仍剔除静默第 1 步的 4000 token。
+    // 轮末新增 39s 可见生成时间；没有原生请求计时，仍不显示速度。
     turn["status"] = json!("completed");
     turn["turnCompletedAtMs"] = json!(70_000);
     finalize_turn_items(&mut turn, false, false, 70_000);
     let done = compute_session_metrics(&[turn], &Value::Null, "gemini-4-neon", 71_000);
     assert_eq!(done["generationDurationMs"], 43_000);
-    let expected = 6_400.0 / 43.0;
-    assert!((done["tokensPerSecond"].as_f64().unwrap() - expected).abs() < 1e-6);
+    assert!(done["tokensPerSecond"].is_null());
 }
 
 #[test]
@@ -96,20 +94,15 @@ fn generation_timing_agy_prompt_summary_never_divides_full_output_by_single_visi
     });
     let before_transcript = compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 30_000);
     assert_eq!(before_transcript["generationDurationMs"], 843);
-    let fallback_tps = before_transcript["tokensPerSecond"].as_f64().unwrap();
-    assert!(
-        fallback_tps < 50.0,
-        "source=prompt 整轮汇总绝不能拿 616 除以单步 843ms 暴涨至 731 tk/s，实际 {fallback_tps}"
-    );
+    assert!(before_transcript["tokensPerSecond"].is_null());
 
-    // 转录刷盘提供逐照明细后，按可见步 (256, 843ms) 精确配对。
+    // 转录即使补出可见步骤的 256 个输出 token，843ms 仍不是模型请求耗时。
     turn["_acpUsage"]["source"] = json!("transcript");
     turn["_acpUsage"]["visibleStreamComplete"] = json!(true);
     turn["_acpUsage"]["visibleStreamStepOutputs"] = json!([256]);
     let after_transcript = compute_session_metrics(&[turn], &Value::Null, "gemini-4-neon", 31_000);
     assert_eq!(after_transcript["generationDurationMs"], 843);
-    let expected = 256.0 / 0.843;
-    assert!((after_transcript["tokensPerSecond"].as_f64().unwrap() - expected).abs() < 1e-6);
+    assert!(after_transcript["tokensPerSecond"].is_null());
 }
 
 #[test]

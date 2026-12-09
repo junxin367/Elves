@@ -346,6 +346,8 @@ class Host:
         if previous and index <= previous[0]:
             return None
         self.api_baseline = (index, cumulative)
+        if frame.get("is_error") is True or frame.get("subtype", "success") != "success":
+            return None
         # 进程累计值可能包含排队轮次或子代理工作；即使知道主消息 ID 也不能把这些用时全部归给主轮次。
         agents = frame.get("subagent_stats")
         if (frame.get("queued_turn_count", 0) != 0

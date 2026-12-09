@@ -29,6 +29,7 @@ image.workspace = true
 notify = "8.2"
 pdf-extract = "0.12"
 portable-pty = "0.9"
+prost = "0.14"
 pulldown-cmark = { version = "0.13", default-features = false }
 reqwest.workspace = true
 ring = "0.17"

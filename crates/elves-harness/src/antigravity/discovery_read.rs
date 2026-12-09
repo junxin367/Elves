@@ -1351,8 +1351,9 @@ impl Antigravity {
         &self, mut c: Conversation, root: Option<PathBuf>,
     ) -> anyhow::Result<Value> {
         // 与其他实例共用 2 秒刷新：执行中只读当前会话追加的统计记录，不同步正文、不取得发送锁。
+        let requested_turn = c.turns.last().and_then(|t| t["id"].as_str()).map(str::to_owned);
         // 若刚完成 `/rewind` 且原生转录文件尚未增长超过回退水位，跳过旧尾部统计避免把已回退轮次用量写回。
-        let snapshot = if let Some(root) = root {
+        let snapshot = if let Some(root) = root.clone() {
             let native_id = c.native_id.clone();
             let rewound_len = c.rewound_transcript_len;
             let directory = self.directory.clone();
@@ -1437,6 +1438,17 @@ impl Antigravity {
             passive,
         );
         if metrics.is_object() {
+            // 本轮第一个已完成请求即可结算，不等待 ACP prompt 结束；只复用已有轮次归属，不扫描其他实例。
+            if let (Some(root), Some(s)) = (root, snapshot.as_ref()) {
+                let witnesses = super::request_timing::witnesses(&c.turns, s);
+                let native = c.native_id.clone();
+                if !witnesses.is_empty()
+                    && let Ok(Some(totals)) = tokio::task::spawn_blocking(move ||
+                        super::request_timing::read(&root, &native, &witnesses)).await
+                {
+                    totals.apply(&mut metrics);
+                }
+            }
             let usage = snapshot.as_ref().filter(|s| s.complete)
                 .map(|s| reconciled_session_usage(&c.turns, s));
             if let Some((usage, total)) = usage.and_then(|u| transcript_metrics::total(&u).map(|n| (u, n))) {
@@ -1460,6 +1472,12 @@ impl Antigravity {
                 crate::session_metrics_cost::attach_session(&mut metrics, Value::Null, false);
             }
         }
+        // 本地库读取不持发送锁；读取中若换轮、回退或换原生会话，则不用迟到的结果覆盖新轮。
+        if !self.saved.read_snapshot().conversations.get(&c.id).is_some_and(|current|
+            !current.deleted && current.native_id == c.native_id && current.edit_history_head == c.edit_history_head
+            && current.active_turn_id == c.active_turn_id
+            && current.turns.last().and_then(|t|t["id"].as_str()) == requested_turn.as_deref())
+        { return Ok(Value::Null); }
         Ok(metrics)
     }
 

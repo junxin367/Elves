@@ -221,6 +221,8 @@ impl Runtime {
                     continue;
                 };
                 if frame.get("method").is_some() {
+                    // 只拦截 Elves 自己的观测回调，不展示额外活动项，也不影响用户配置的其他钩子。
+                    if crate::codex_request_timing::is_timing_notice(&frame) { continue; }
                     // 在接收原生事件时固定时间，生成计时不能被后续目录刷新、队列核对或落盘等待拉长。
                     frame["_generationObservedAtMs"] = json!(crate::now_ms());
                     if let Some(id) = frame["params"]["threadId"]

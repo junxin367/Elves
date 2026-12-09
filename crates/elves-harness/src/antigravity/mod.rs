@@ -30,6 +30,7 @@ mod steering;
 pub(crate) mod subagents;
 mod task_notices;
 mod transcript_metrics;
+mod request_timing;
 pub(crate) mod usage;
 mod deletion;
 

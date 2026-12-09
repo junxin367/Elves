@@ -17,7 +17,7 @@ use crate::session_metrics_cost as billing;
 
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_CAPACITY: usize = 64;
-const LEDGER_VERSION: u32 = 2;
+const LEDGER_VERSION: u32 = 3;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Ledger {
@@ -33,6 +33,7 @@ struct Ledger {
 #[derive(Clone)]
 pub(crate) struct Snapshot {
     pub turns: Vec<Value>,
+    pub(super) request_steps: BTreeMap<u64, Vec<super::request_timing::Witness>>,
     pub(super) checkpoints: Vec<super::checkpoints::Checkpoint>,
     pub usage: Value,
     pub unassigned_usage: Value,
@@ -100,7 +101,7 @@ pub(super) fn planner_usage(entry: &Value) -> Value {
         "thoughtTokens":entry.get("thinking_tokens").or_else(||entry.get("thought_tokens")),
         "steps":1, "model":model, "lastObservedAtMs":timestamp(&entry["created_at"]),
         "lastStepIndex":entry["step_index"], "lastStepTokens":total,
-        "visibleStream":visible_stream,
+        "visibleStream":visible_stream, "requestCompleted":entry["status"] == "DONE",
         "billingParts":[billing::responses_part(&model,
             &json!({"inputTokens":input,"outputTokens":output,"cachedInputTokens":cached,
                 "reasoningOutputTokens":entry.get("thinking_tokens").or_else(||entry.get("thought_tokens"))}),
@@ -294,12 +295,18 @@ impl Ledger {
 
     fn snapshot(&self) -> Snapshot {
         let mut groups: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
+        let mut request_steps: BTreeMap<u64, Vec<_>> = BTreeMap::new();
         let mut all = Vec::new();
         let mut unassigned = Vec::new();
-        for (owner, usage) in self.calls.values() {
+        for (&step, (owner, usage)) in &self.calls {
             all.push(usage.clone());
             if let Some(owner) = owner {
                 groups.entry(*owner).or_default().push(usage.clone());
+                if usage["requestCompleted"] == true
+                    && let (Some(output), Some(at)) = (usage["outputTokens"].as_u64(), usage["lastObservedAtMs"].as_u64())
+                {
+                    request_steps.entry(*owner).or_default().push(super::request_timing::Witness { step, output, at });
+                }
             } else {
                 unassigned.push(usage.clone());
             }
@@ -356,6 +363,7 @@ impl Ledger {
         let complete = self.complete && (self.calls.is_empty() || total(&usage).is_some());
         Snapshot {
             turns,
+            request_steps,
             // 展示侧只推最近 128 个检查点；账本保留旧边界，较深回退仍能恢复正确上下文基线。
             checkpoints: self.checkpoints.values().rev().take(128).cloned()
                 .collect::<Vec<_>>().into_iter().rev().collect(),

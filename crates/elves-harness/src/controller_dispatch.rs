@@ -616,6 +616,7 @@ impl HarnessController {
     pub(super) async fn codex_session_metrics_fallback(&self, id: String) -> Value {
         let live_home = self.harness.live_codex_home_dir().await;
         let settings_path = self.state_dir.join("settings.json");
+        let timing_directory = self.state_dir.clone();
         let first_token = self.harness.session_first_token(&id).await;
         let live_turn = self.harness.session_live_turn(&id).await;
         let attached = self.harness.any_side(&id).await;
@@ -626,7 +627,7 @@ impl HarnessController {
                     .unwrap_or_default();
                 crate::codex_home::codex_home_dir_for_settings(&settings)
             });
-            session_metrics::codex_thread_live(&home, &id, first_token, attached, live_turn)
+            session_metrics::codex_thread_live_at(&timing_directory, &home, &id, first_token, attached, live_turn)
         })
         .await
         .unwrap_or(Value::Null)
@@ -1312,8 +1313,20 @@ impl HarnessController {
                 self.claude.session_metrics(id).await?
             } else if antigravity_thread {
                 self.antigravity.session_metrics(id).await?
-            } else if let Some(metrics) = self.harness.side_session_metrics(&id).await {
-                metrics
+            } else if let Some(mut side) = self.harness.side_session_metrics(&id).await {
+                let live = self.harness.session_live_turn(id).await.map(|(turn,_)| turn);
+                if let Some(turn) = live.or_else(||side["turnId"].as_str().map(str::to_owned))
+                    && let Some(home) = self.harness.live_codex_home_dir().await {
+                    let directory = self.state_dir.clone();
+                    let thread = id.to_owned();
+                    let owner = turn.clone();
+                    if let Ok(Some(timing)) = tokio::task::spawn_blocking(move ||
+                        crate::codex_request_timing::read(&directory,&home,&thread,&owner,None)).await {
+                        if side["turnId"]!=turn {side=json!({"source":"codex-side","turnId":turn});}
+                        timing.apply(&mut side);
+                    }
+                }
+                side
             } else {
                 Box::pin(self.codex_session_metrics_fallback(id.to_owned())).await
             };

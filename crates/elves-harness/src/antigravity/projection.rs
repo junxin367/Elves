@@ -632,7 +632,7 @@ pub(crate) fn apply_session_update(
                 return effect;
             };
             // 只用新工具调用切开输出区间；后台工具迟到的完成更新不能截断正在生成的新回复。
-            // 用户要求按每步真实模型吐字时间算速度：非终态新 tool_call 到达时刻代表模型刚吐完工具参数、工具尚未执行，
+            // 用户要求「生成耗时」包含工具参数输出；这里不是请求速度的分母。非终态新 tool_call 到达时工具尚未执行，
             // 若本步已有首个流式分片则先将尾边界推进到 now_ms 再封口；直接终态的 tool_call_update 只封口不延长，绝不混入工具执行耗时。
             if !turn["items"].as_array().into_iter().flatten().any(|item| item["id"] == format!("agy-tool-{tool_call_id}")) {
                 let terminal = matches!(
@@ -3010,14 +3010,12 @@ pub(crate) fn compute_session_metrics_with_passive(
     }
 
     let last_usage = turn.get("_acpUsage").filter(|v| v.is_object());
-    let mut turn_out_for_speed = 0u64;
     if let Some(u) = last_usage {
         let turn_cached = u["cachedReadTokens"]
             .as_u64()
             .or_else(|| u["cachedInputTokens"].as_u64());
         let turn_in = super::transcript_metrics::input(u);
         let turn_out = u["outputTokens"].as_u64();
-        turn_out_for_speed = turn_out.unwrap_or(0);
         metrics["turnTokens"] = json!(super::transcript_metrics::total(u));
         metrics["inputTokens"] = json!(turn_in);
         metrics["outputTokens"] = json!(turn_out);
@@ -3042,8 +3040,7 @@ pub(crate) fn compute_session_metrics_with_passive(
         .filter(|&t| t > 0 && !historical);
     // 用户要求“本轮耗时”与“速度分母”解耦：
     // - 本轮耗时在执行中按真实墙钟 now_ms 推进（不再停留在末次模型响应时刻），完成后冻结为终态；
-    // - 速度优先由下方 apply_turn 按生成耗时计算，缺失可靠生成耗时时回退至 completed_ms.or(observed) 跨度，不随轮询延长分母且不隐藏速度。
-    let speed_end_ms = completed_ms.or(observed);
+    // - 速度只由所属原生请求库结算，不用本轮墙钟或流式输出跨度兜底。
     let duration_end_ms = completed_ms
         .or_else(|| {
             (turn["status"] == "inProgress" && !historical)
@@ -3070,13 +3067,6 @@ pub(crate) fn compute_session_metrics_with_passive(
             metrics["durationMs"] = json!(duration);
         }
     }
-    if let (Some(start), Some(end)) = (start_ms, speed_end_ms)
-        && end > start
-        && turn_out_for_speed > 0
-        && let Some(speed) = crate::generation_metrics::compute_speed(turn_out_for_speed, end - start)
-    {
-        metrics["tokensPerSecond"] = json!(speed);
-    }
     crate::generation_metrics::apply_turn(turn, &mut metrics);
 
     // 推断缓存过期倒计时（仅基于最后一次真实模型响应时间计算，轮询不会续期）。
@@ -3085,8 +3075,8 @@ pub(crate) fn compute_session_metrics_with_passive(
             .as_str()
             .filter(|s| !s.is_empty())
             .unwrap_or(fallback_model);
-        // 与速度使用同一次真实用量观测；原生请求开始时间不能充当缓存完成时间。
-        let observed_at = observed.or(speed_end_ms).filter(|&t| t > 0 && !historical);
+        // 原生请求开始时间不能充当缓存完成时间。
+        let observed_at = observed.or(completed_ms).filter(|&t| t > 0 && !historical);
         if let Some(at) = observed_at
             && !model.is_empty()
         {

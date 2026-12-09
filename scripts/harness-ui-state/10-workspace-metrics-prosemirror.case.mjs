@@ -625,8 +625,7 @@ test("会话底栏统计按步数在前展示，百万与千单位一致，未�
   assert.equal(c.composerMetricsCompact(12400), "12.4k");
   assert.equal(c.composerMetricsCompact(null), "—");
   c.syncComposerMetrics();
-  assert.equal(h.node.hidden, true, "尚无实测数据时不显示统计底栏");
-  assert.equal(h.text(), "");
+  assert.equal(h.text(), "—tk/s", "本轮首笔结算前只显示未知速度");
   h.complete(); await h.flush();
   assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
   assert.equal(h.node.hidden, false);
@@ -800,13 +799,13 @@ test("侧边会话按自身身份读取 Token 统计，主会话迟到回执不�
   assert.equal(c.composerMetricsState.value, null, "即使请求 ID 匹配，也不采信主会话统计源");
   h.advance(2001); c.syncComposerMetrics();
   h.complete(2, { source: "codex-side", turnId: "side-turn", steps: 2, turnTokens: 400, totalTokens: 400,
-    tokensPerSecond: 25, firstTokenMs: 1000, durationMs: 4000, cacheHitRate: 0.4 }); await h.flush();
+    requestDurationMs: 1920, firstTokenMs: 1000, durationMs: 4000, cacheHitRate: 0.4 }); await h.flush();
   assert.equal(h.text(), "25tk/s  本轮 2步 400  总 400");
   assert.equal(h.tooltip(), "首 Token 时间 1s · 本轮耗时 4s · 缓存命中率 40%");
   h.advance(2001); c.syncComposerMetrics();
   h.complete(3, { source: "codex-side", turnId: "side-turn", steps: null, turnTokens: null,
     totalTokens: null, tokensPerSecond: null, totalIncomplete: true }); await h.flush();
-  assert.equal(h.node.hidden, true, "有缺口时不能继续展示先前的总量");
+  assert.equal(h.text(), "—tk/s", "有缺口时不沿用先前的总量或速度");
   h.advance(2001); c.syncComposerMetrics();
   c.document.hidden = true;
   c.syncComposerMetrics();
@@ -868,26 +867,39 @@ test("会话底栏统计切换实例和授权后中止旧请求，迟到结果�
 });
 
 
-test("会话底栏统计新轮次保留上一轮数据，拒绝错会话响应，实测数据返回后更新", async () => {
+test("新轮速度先清空，拒绝错会话响应，第一笔请求结算就出数", async () => {
   const h = composerMetricsHarness(), c = h.context;
+  const legacy = h.value({ tokensPerSecond: 96 });
+  delete legacy.requestDurationMs; delete legacy.timedRequests; delete legacy.timedOutputTokens;
+  assert.equal(c.normalizeComposerMetrics(legacy).tokensPerSecond, null, "旧缓存不能恢复可见分片推算的速度");
+  const partial = c.normalizeComposerMetrics(h.value({ steps: 100, timedRequests: 1, timedOutputTokens: 473, requestDurationMs: 11524, requestTimingSource: "client" }));
+  assert.equal(Math.round(partial.tokensPerSecond), 41);
+  assert.match(c.composerRequestDuration(partial), /1\/100步，473 输出/);
+  assert.match(c.composerRequestDuration(partial), /客户端计时/);
+  const corrected = c.normalizeComposerMetrics(h.value({ steps: 8, outputTokens: 900, tokensPerSecond: null }), partial);
+  assert.equal(corrected.tokensPerSecond, null, "完整同轮快照不复用无法核对身份的旧请求");
+  assert.equal(c.normalizeComposerMetrics(h.value({ requestTimingSource: "unknown" })).tokensPerSecond, null);
+  assert.equal(c.normalizeComposerMetrics(h.value({ requestTimingSource: "mixed", requestTimingVersion: 2 })).tokensPerSecond, null);
+  assert.equal(c.normalizeComposerMetrics(h.value({ requestTimingSource: "proxy", requestTimingVersion: null })).tokensPerSecond, 48);
+  assert.match(c.composerRequestDuration({ ...partial, steps: null }), /已计 1 笔，总步数未知/);
   c.syncComposerMetrics(); h.complete(); await h.flush();
   c.turns.set("next", { id: "next", status: "inProgress" }); ++c.messageVersion;
   c.syncComposerMetrics();
-  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
+  assert.equal(h.text(), "—tk/s  本轮 20步 1M  总 5M");
   assert.equal(h.tooltip(), "", "新轮次尚未返回时不把上一轮摘要标成本轮");
   h.requests[1].resolve({ ok: true, backend: "codex", threadId: "other-thread", metrics: h.value({ turnId: "next" }) });
   await h.flush();
   assert.equal(c.composerMetricsState.value.turnId, "turn-current");
-  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
+  assert.equal(h.text(), "—tk/s  本轮 20步 1M  总 5M");
   h.advance(2001); c.syncComposerMetrics();
   h.complete(2, { turnId: "next", inputTokens: null, outputTokens: null, turnTokens: null, steps: null,
     durationMs: 500, tokensPerSecond: null });
   await h.flush();
   assert.equal(c.composerMetricsState.value.turnId, "turn-current", "仅有累计值不能覆盖上一轮统计");
-  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
+  assert.equal(h.text(), "—tk/s  本轮 20步 1M  总 5M");
   h.advance(2001); c.syncComposerMetrics();
   h.complete(3, { turnId: "next", inputTokens: 1200, outputTokens: 100, turnTokens: 1300,
-    steps: 1, totalTokens: 5001300, tokensPerSecond: 100 });
+    steps: 1, totalTokens: 5001300, requestDurationMs: 1000 });
   await h.flush();
   assert.equal(c.composerMetricsState.value.turnId, "next");
   assert.equal(h.text(), "100tk/s  本轮 1步 1.3k  总 5M");
@@ -900,18 +912,16 @@ test("会话底栏统计空数据保持隐藏，部分数据仅展示已知项�
   const empty = { inputTokens: null, outputTokens: null, turnTokens: null, steps: null,
     totalTokens: null, durationMs: 200, tokensPerSecond: null };
   c.syncComposerMetrics(); h.complete(0, empty); await h.flush();
-  assert.equal(h.node.hidden, true);
-  assert.equal(c.composerMetricsState.value, null, "仅有时长不算 Token 统计");
-  assert.equal(h.remembered.length, 0, "空值不能写入统计展示缓存");
+  assert.equal(h.text(), "—tk/s", "有轮次但尚无结算样本");
+  assert.equal(c.composerMetricsState.value.tokensPerSecond, null);
   h.advance(2001); c.syncComposerMetrics();
   h.complete(1, { ...empty, turnTokens: 1234 }); await h.flush();
   assert.equal(h.node.hidden, false);
-  assert.equal(h.text(), "本轮 1.2k");
-  assert.doesNotMatch(h.text(), /[—–]/);
+  assert.equal(h.text(), "—tk/s  本轮 1.2k");
   h.advance(2001); c.syncComposerMetrics();
   h.complete(2, { inputTokens: 0, outputTokens: 0, turnTokens: 0, steps: 0, totalTokens: 0, tokensPerSecond: 0 });
   await h.flush();
-  assert.equal(h.text(), "0tk/s  本轮 0步 0  总 0");
+  assert.equal(h.text(), "—tk/s  本轮 0步 0  总 0");
 });
 
 
@@ -923,13 +933,34 @@ test("Codex、Claude 和 AGY 新轮次的空响应及失败都保留上一轮统
     c.turns.set("next", { id: "next", status: "inProgress" }); ++c.messageVersion;
     c.syncComposerMetrics();
     h.requests[1].resolve({ ok: true, threadId: c.selectedId, backend, metrics: null }); await h.flush();
-    assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
+    assert.equal(h.text(), "—tk/s  本轮 20步 1M  总 5M");
     assert.equal(h.remembered.length, 1);
     h.advance(2001); c.syncComposerMetrics();
     h.requests[2].reject(new Error("新轮次统计暂不可用")); await h.flush();
     assert.equal(h.node.hidden, false);
-    assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
+    assert.equal(h.text(), "—tk/s  本轮 20步 1M  总 5M");
     assert.equal(c.composerMetricsState.value.turnId, "turn-current");
+  }
+});
+
+test("有速度后回放同轮空占位、读取失败、有效计时清空与恢复，原生用量不被误清", async () => {
+  for (const [backend, source] of [["codex", "codex-rollout"], ["antigravity", "antigravity-acp"]]) {
+    const h = composerMetricsHarness(), c = h.context;
+    c.backend = backend; c.instance = `${backend}:fixture`;
+    c.syncComposerMetrics(); h.complete(0, { source }); await h.flush();
+    const confirmed = h.text(), initial = c.composerMetricsState.value;
+    h.advance(2001); c.syncComposerMetrics();
+    h.requests[1].resolve({ ok: true, threadId: c.selectedId, backend, metrics: { source, turnId: initial.turnId } }); await h.flush();
+    assert.equal(h.text(), confirmed);
+    assert.equal(h.remembered.length, 1, "只有身份的占位不能写回空快照");
+    h.advance(2001); c.syncComposerMetrics();
+    h.requests[2].reject(new Error("暂不可读")); await h.flush();
+    assert.equal(c.composerMetricsState.value, initial);
+    h.advance(15001); c.syncComposerMetrics();
+    h.complete(3, { source, tokensPerSecond: null }); await h.flush();
+    assert.equal(h.text(), "—tk/s  本轮 20步 1M  总 5M");
+    h.advance(2001); c.syncComposerMetrics(); h.complete(4, { source }); await h.flush();
+    assert.equal(h.text(), confirmed);
   }
 });
 
@@ -939,9 +970,9 @@ test("AGY Token 逐步更新复用数字动画与 hover，结束后降频，重�
   c.backend = "antigravity"; c.instance = "antigravity:local";
   c.composerTooltips = { update: (_node, _title, content) => details.push(content), clearContent() {} };
   const first = { source: "antigravity-acp", inputTokens: 120, outputTokens: 10, cachedInputTokens: 20,
-    turnTokens: 130, totalTokens: 130, steps: 1, tokensPerSecond: 5, durationMs: 2000, cacheHitRate: 1 / 6 };
+    turnTokens: 130, totalTokens: 130, steps: 1, requestDurationMs: 2000, durationMs: 2000, cacheHitRate: 1 / 6 };
   const second = { ...first, inputTokens: 255, outputTokens: 25, cachedInputTokens: 45,
-    turnTokens: 280, totalTokens: 280, steps: 2, tokensPerSecond: 6.25, durationMs: 4000, cacheHitRate: 45 / 255 };
+    turnTokens: 280, totalTokens: 280, steps: 2, requestDurationMs: 4000, durationMs: 4000, cacheHitRate: 45 / 255 };
   c.syncComposerMetrics(); h.complete(0, first); await h.flush();
   assert.equal(h.text(), "5tk/s  本轮 1步 130  总 130");
   assert.equal(h.animations.length, 0, "首次实际值不从虚构的零滚动");
@@ -957,8 +988,11 @@ test("AGY Token 逐步更新复用数字动画与 hover，结束后降频，重�
   assert.ok([...h.timers.values()].some(timer => timer.delay === 15000));
   c.resetComposerMetrics(); c.syncComposerMetrics();
   assert.equal(h.text(), "6tk/s  本轮 2步 280  总 280", "重新打开先复用同会话缓存");
+  c.turns.clear(); ++c.messageVersion; c.renderComposerMetrics();
+  assert.match(h.text(), /^—tk\/s/, "没有当前轮身份时，空闲也不展示缓存速度");
+  c.turns.set("turn-current", { id: "turn-current", status: "completed" }); ++c.messageVersion;
   const beforeRefresh = h.animations.length;
-  h.complete(3, { ...second, outputTokens: 26, turnTokens: 281, totalTokens: 281, tokensPerSecond: 6.5 });
+  h.complete(3, { ...second, outputTokens: 26, turnTokens: 281, totalTokens: 281 });
   await h.flush();
   assert.ok(h.animations.length > beforeRefresh, "缓存恢复后收到新值仍使用数字动画");
   c.resetComposerMetrics();
@@ -974,13 +1008,12 @@ test("AGY 不完整统计不显示尾部小计为总量，全部未知时关闭�
   h.complete(1, { source: "antigravity-acp", totalIncomplete: true,
     inputTokens: null, outputTokens: null, turnTokens: null, totalTokens: null, steps: null, tokensPerSecond: null });
   await h.flush();
-  assert.equal(h.node.hidden, true);
-  assert.equal(cleared.at(-1), h.node);
+  assert.equal(h.text(), "—tk/s");
   h.advance(2000); c.syncComposerMetrics();
   h.complete(2, { source: "antigravity-acp", totalIncomplete: true,
     inputTokens: 90, outputTokens: 10, cachedInputTokens: 0, turnTokens: 100, totalTokens: null, steps: 1, tokensPerSecond: null });
   await h.flush();
-  assert.equal(h.text(), "本轮 1步 100");
+  assert.equal(h.text(), "—tk/s  本轮 1步 100");
 });
 
 
@@ -1005,7 +1038,7 @@ test("AGY 编辑重发新轮次过渡期收到 totalIncomplete 与仅累计快�
   });
   await h.flush();
   assert.equal(h.node.hidden, false, "新轮次暂态 totalIncomplete 不得隐藏上一轮底栏");
-  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
+  assert.equal(h.text(), "—tk/s  本轮 20步 1M  总 5M");
   assert.equal(c.composerMetricsState.value.turnId, "turn-current");
   assert.equal(h.tooltip(), "", "新轮次尚无实测值时不展示残缺详情");
 
@@ -1019,7 +1052,7 @@ test("AGY 编辑重发新轮次过渡期收到 totalIncomplete 与仅累计快�
     billing: { models: [], rows: [], totalTokens: null, totalCostUsd: null, sessionTotalCostUsd: 3.29 },
   });
   await h.flush();
-  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M", "仅有累计和耗时的新轮快照不得把底栏退化为孤立的总量");
+  assert.equal(h.text(), "—tk/s  本轮 20步 1M  总 5M", "保留其他用量但绝不保留上一轮速度");
   assert.equal(c.composerMetricsState.value.turnId, "turn-current");
 
   // 新轮次首步实测值到达后正常切换。
@@ -1028,7 +1061,7 @@ test("AGY 编辑重发新轮次过渡期收到 totalIncomplete 与仅累计快�
     source: "antigravity-acp",
     turnId: "turn-edited",
     inputTokens: 250_000, outputTokens: 256, turnTokens: 250_256,
-    totalTokens: 9_689_627, steps: 1, tokensPerSecond: 185,
+    totalTokens: 9_689_627, steps: 1, requestDurationMs: 1384,
   });
   await h.flush();
   assert.equal(c.composerMetricsState.value.turnId, "turn-edited");
@@ -1069,8 +1102,8 @@ test("会话底栏统计收到 tokenUsageVersion 事件后防抖 120ms 提前拉
   const h = composerMetricsHarness(), c = h.context;
   c.backend = "antigravity"; c.instance = "antigravity:local";
   const step1 = { source: "antigravity-acp", turnId: "turn-current", steps: 1, turnTokens: 400_000,
-    totalTokens: 2_000_000, tokensPerSecond: 50, inputTokens: 398_000, outputTokens: 2_000 };
-  const step2 = { ...step1, steps: 2, turnTokens: 820_000, totalTokens: 2_420_000, tokensPerSecond: 58 };
+    totalTokens: 2_000_000, requestDurationMs: 40_000, inputTokens: 398_000, outputTokens: 2_000 };
+  const step2 = { ...step1, steps: 2, turnTokens: 820_000, totalTokens: 2_420_000, outputTokens: 4_060, requestDurationMs: 70_000 };
   const fireMetricsTimer = () => {
     const id = c.composerMetricsState.timer, task = h.timers.get(id);
     assert.ok(task, "应存在待触发的统计定时器");
@@ -1124,26 +1157,26 @@ test("轮次结束首读未落盘或缺少步数时仅短补刷 2 次后回归 1
   const h1 = composerMetricsHarness(), c1 = h1.context;
   c1.backend = "antigravity"; c1.instance = "antigravity:local";
   const prev = { source: "antigravity-acp", turnId: "turn-current", steps: 4, turnTokens: 1_600_000,
-    totalTokens: 24_000_000, tokensPerSecond: 60 };
+    totalTokens: 24_000_000, requestDurationMs: 800 };
   c1.syncComposerMetrics(); h1.complete(0, prev); await h1.flush();
   c1.turns.set("turn-next", { id: "turn-next", status: "inProgress" }); ++c1.messageVersion;
   c1.syncComposerMetrics();
   h1.requests[1].resolve({ ok: true, threadId: c1.selectedId, backend: "antigravity", metrics: null });
   await h1.flush();
-  assert.equal(h1.text(), "60tk/s  本轮 4步 1.6M  总 24M", "新轮未落盘时保留上一轮快照");
+  assert.equal(h1.text(), "—tk/s  本轮 4步 1.6M  总 24M", "补刷时保留原用量，不借上一轮速度");
 
   c1.turns.get("turn-next").status = "completed"; c1.active = false; ++c1.messageVersion;
   c1.syncComposerMetrics();
   assert.equal(h1.requests.length, 3);
   h1.complete(2, { source: "antigravity-acp", turnId: "turn-next", steps: null, turnTokens: 422_933,
-    totalTokens: 24_422_933, tokensPerSecond: 65 });
+    totalTokens: 24_422_933, requestDurationMs: 738 });
   await h1.flush();
   assert.equal(h1.timers.get(c1.composerMetricsState.timer).delay, 300, "缺少 steps 时安排 300ms 短补刷");
 
   fireMetricsTimer(h1, c1);
   assert.equal(h1.requests.length, 4);
   h1.complete(3, { source: "antigravity-acp", turnId: "turn-next", steps: 1, turnTokens: 422_933,
-    totalTokens: 24_422_933, tokensPerSecond: 65 });
+    totalTokens: 24_422_933, requestDurationMs: 738 });
   await h1.flush();
   assert.equal(h1.text(), "65tk/s  本轮 1步 422.9k  总 24.4M");
   assert.equal(h1.timers.get(c1.composerMetricsState.timer).delay, 15000, "补齐后立刻回到 15 秒空闲周期");
@@ -1155,7 +1188,7 @@ test("轮次结束首读未落盘或缺少步数时仅短补刷 2 次后回归 1
   c2.syncComposerMetrics();
   h2.requests[1].resolve({ ok: true, threadId: c2.selectedId, backend: "codex", metrics: null });
   await h2.flush();
-  assert.equal(h2.text(), "48tk/s  本轮 20步 1M  总 5M", "补刷扑空仍保留上一轮快照不清空");
+  assert.equal(h2.text(), "—tk/s  本轮 20步 1M  总 5M", "补刷扑空仍保留上一轮用量，不借速度");
   assert.equal(h2.timers.get(c2.composerMetricsState.timer).delay, 300);
   fireMetricsTimer(h2, c2);
   h2.requests[2].resolve({ ok: true, threadId: c2.selectedId, backend: "codex", metrics: null });
@@ -1170,8 +1203,8 @@ test("轮次结束首读未落盘或缺少步数时仅短补刷 2 次后回归 1
   const h3 = composerMetricsHarness(), c3 = h3.context;
   c3.backend = "antigravity"; c3.instance = "antigravity:local";
   const s1 = { source: "antigravity-acp", turnId: "turn-current", steps: 1, turnTokens: 400_000,
-    totalTokens: 1_400_000, tokensPerSecond: 50 };
-  const s2 = { ...s1, steps: 2, turnTokens: 820_000, totalTokens: 1_820_000, tokensPerSecond: 60 };
+    totalTokens: 1_400_000, requestDurationMs: 960 };
+  const s2 = { ...s1, steps: 2, turnTokens: 820_000, totalTokens: 1_820_000, outputTokens: 120, requestDurationMs: 2000 };
   c3.syncComposerMetrics(); h3.complete(0, s1); await h3.flush();
   h3.advance(500);
   c3.tokenUsageVersion += 1; c3.syncComposerMetrics();
@@ -1184,6 +1217,11 @@ test("轮次结束首读未落盘或缺少步数时仅短补刷 2 次后回归 1
   h3.complete(2, s2); await h3.flush();
   assert.equal(h3.text(), "60tk/s  本轮 2步 820k  总 1.8M");
   assert.equal(h3.timers.get(c3.composerMetricsState.timer).delay, 15000);
+  const late = composerMetricsHarness(), lc = late.context;
+  lc.syncComposerMetrics(); late.complete(0); await late.flush();
+  lc.active = false; ++lc.messageVersion; lc.syncComposerMetrics();
+  late.complete(1, { steps: 2, timedRequests: 1, timedOutputTokens: 48, requestDurationMs: 1000 }); await late.flush();
+  assert.equal(late.timers.get(lc.composerMetricsState.timer).delay, 300, "最终步数已到但时长尚缺也要补读");
 });
 
 

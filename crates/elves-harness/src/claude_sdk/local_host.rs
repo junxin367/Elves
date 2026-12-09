@@ -927,6 +927,9 @@ impl HostCore {
             return None;
         }
         self.api_baseline = Some((index, cumulative));
+        if frame["is_error"] == true || frame["subtype"].as_str().is_some_and(|s| s != "success") {
+            return None;
+        }
 
         let queued_nonzero = frame
             .get("queued_turn_count")

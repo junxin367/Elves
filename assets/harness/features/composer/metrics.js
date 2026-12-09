@@ -24,6 +24,19 @@ export function composerMetricsNumber(value) {
 export function composerMetricsHasTurn(value) {
   return ["tokensPerSecond", "steps", "turnTokens"].some(key => composerMetricsNumber(value?.[key]));
 }
+export function composerRequestDuration(metrics) {
+  if (!(metrics?.requestDurationMs > 0) || !(metrics.timedRequests > 0)) return null;
+  const duration = formatDurationMs(metrics.requestDurationMs);
+  // 部分请求没有可靠时长时仍展示全部用量；详情说明速度用了哪一部分，避免拿总输出除以部分时长。
+  const detail = [];
+  if (!Number.isSafeInteger(metrics.steps))
+    detail.push(`已计 ${metrics.timedRequests} 笔，总步数未知，${formatTokenCount(metrics.timedOutputTokens)} 输出`);
+  else if (metrics.steps > metrics.timedRequests)
+    detail.push(`${metrics.timedRequests}/${metrics.steps}步，${formatTokenCount(metrics.timedOutputTokens)} 输出`);
+  const source = { client: "客户端计时", proxy: "代理计时", mixed: "代理与客户端计时" }[metrics.requestTimingSource];
+  if (source) detail.push(source);
+  return detail.length ? `${duration}（${detail.join("；")}）` : duration;
+}
 function normalizeComposerBilling(value) {
   if (!value || !Array.isArray(value.rows) || value.rows.length > 6) return null;
   const kinds = ["input", "output", "cacheRead", "cacheWrite5m", "cacheWrite1h", "cacheWrite"];
@@ -49,9 +62,24 @@ export function normalizeComposerMetrics(value, previous = null) {
   const result = { source: value.source, turnId: value.turnId };
   if (value.totalIncomplete === true)
     result.totalIncomplete = true;
-  for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "turnTokens", "steps", "totalTokens", "durationMs", "generationDurationMs", "tokensPerSecond", "firstTokenMs", "cacheExpiresAtMs", "cacheObservedAtMs", "cacheTtlMs"])
+  for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "turnTokens", "steps", "totalTokens", "durationMs", "generationDurationMs", "requestDurationMs", "timedOutputTokens", "timedRequests", "firstTokenMs", "cacheExpiresAtMs", "cacheObservedAtMs", "cacheTtlMs"])
     result[key] = composerMetricsNumber(value[key])
-      && (key === "tokensPerSecond" || Number.isSafeInteger(value[key])) ? value[key] : null;
+      && (key === "requestDurationMs" || Number.isSafeInteger(value[key])) ? value[key] : null;
+  // 只恢复能对账的请求速度；旧缓存即使有 tokensPerSecond，也可能来自不完整的可见输出区间。
+  const isCodex = result.source === "codex-rollout" || result.source === "codex-side";
+  // 代理耗时一直来自上游；旧客户端缓存可能含超时后积压的钩子，只有带往返确认的 v3 才可恢复。
+  const validSource = value.requestTimingSource === "proxy"
+    || value.requestTimingVersion === 3 && ["client", "mixed"].includes(value.requestTimingSource);
+  const rate = result.timedOutputTokens * 1000 / result.requestDurationMs;
+  result.tokensPerSecond = result.turnId && result.requestDurationMs > 0 && result.timedRequests > 0
+    && result.timedOutputTokens != null && (!isCodex || validSource) && composerMetricsNumber(rate) ? rate : null;
+  if (result.tokensPerSecond != null && isCodex) {
+    result.requestTimingSource = value.requestTimingSource;
+    if (value.requestTimingVersion === 3) result.requestTimingVersion = 3;
+  }
+  if (result.tokensPerSecond == null) {
+    result.requestDurationMs = result.timedRequests = result.timedOutputTokens = null;
+  }
   result.cacheHitRate = composerMetricsNumber(value.cacheHitRate) && value.cacheHitRate <= 1 ? value.cacheHitRate : null;
   result.billing = normalizeComposerBilling(value.billing);
   // 整会话累计 Token 未知或不完整时，禁止保留孤立的整会话累计费用。
@@ -70,15 +98,8 @@ export function normalizeComposerMetrics(value, previous = null) {
         && Number.isSafeInteger(previous.cacheExpiresAtMs) && result.cacheExpiresAtMs != null)
       result.cacheExpiresAtMs = Math.min(result.cacheExpiresAtMs, previous.cacheExpiresAtMs);
   }
-  // 用户要求不能隐藏已有统计数据（例如 tk 速度，没有最新数据时显示之前的数据）：
-  // 同一会话同源已有实测轮次数据时，若新快照暂缺 tokensPerSecond，则沿用上一次有效速度；
-  // 全空/不完整缺口重置（无本轮统计）不受此保留影响。
-  if (result.tokensPerSecond == null && composerMetricsHasTurn(result)
-      && previous?.source === result.source && composerMetricsNumber(previous.tokensPerSecond)) {
-    result.tokensPerSecond = previous.tokensPerSecond;
-  }
-  // 用户要求无数据时不显示；只有原生实际返回的可展示数值才算统计，零值仍是有效数据。
-  return composerMetricsHasTurn(result) || composerMetricsNumber(result.totalTokens) || result.totalIncomplete ? result : null;
+  // 后端返回本轮有效请求前缀。成功快照缺计时即为未知；计数没有下降也不能证明请求身份没变。
+  return result.turnId || composerMetricsHasTurn(result) || composerMetricsNumber(result.totalTokens) || result.totalIncomplete ? result : null;
 }
 // 用户要求底栏、Token 详情与上下文用量共用统一 Token 简写（k / M / B，至多 1 位小数去尾零，边界自动进位）。
 export function composerMetricsCompact(value) {
@@ -394,7 +415,7 @@ export function composerMetricsDetail(metrics, timings) {
     totals.push(["累计", { tokens: metrics.totalTokens, costUsd: billing.sessionTotalCostUsd ?? null }, "session-total"]);
   }
   const timingValues = new Map(timings);
-  const timingFields = ["速度", "首 Token", "缓存命中", "本轮耗时", "生成耗时", "工具耗时", "压缩耗时"]
+  const timingFields = ["速度", "模型请求耗时", "首 Token", "缓存命中", "本轮耗时", "生成耗时", "工具耗时", "压缩耗时"]
     .map(label => [label, timingValues.get(label)])
     .filter(([, value]) => typeof value === "string" ? value.trim().length > 0
       : typeof value === "number" && Number.isFinite(value));
@@ -473,15 +494,17 @@ export function renderComposerMetrics() {
     clearTimeout(state.durationTimer); state.durationTimer = null;
   }
   if (!node) return;
-  const value = state?.value;
+  const latest = state ? composerMetricsLatestTurn(state) : null;
+  const value = state?.value ?? (latest?.id ? { turnId: latest.id } : null);
   node.hidden = !value;
   if (!value) { delete node.dataset.overflow; composerTooltips?.clearContent?.(node); return; }
-  const latest = composerMetricsLatestTurn(state);
-  // 用户要求新轮次等待统计时保留上一轮完整显示；快照仍保留原 turnId，不能伪造为新轮次实测。
-  const sameTurn = !latest || !value.turnId || latest.id === value.turnId;
+  // 其他用量保持既有缓存策略；新轮尚无成功请求时速度必须立即清空。
+  const sameTurn = Boolean(latest?.id && latest.id === value.turnId);
   const metrics = value, labels = [], round = [];
   // 未提供的单项也不放“—”占位；已有实测值继续显示，直到收到可展示的新轮次统计。
-  if (composerMetricsNumber(metrics.tokensPerSecond)) labels.push(`${Math.round(metrics.tokensPerSecond)}tk/s`);
+  const speed = sameTurn ? value.tokensPerSecond : null;
+  const showSpeed = Boolean(latest?.id || value.turnId);
+  if (showSpeed) labels.push(composerMetricsNumber(speed) ? `${Math.round(speed)}tk/s` : "—tk/s");
   if (composerMetricsNumber(metrics.steps)) round.push(`${metrics.steps}步`);
   if (composerMetricsNumber(metrics.turnTokens)) round.push(composerMetricsCompact(metrics.turnTokens));
   if (round.length) labels.push(`本轮 ${round.join(" ")}`);
@@ -495,9 +518,9 @@ export function renderComposerMetrics() {
     node.dataset.metrics = signature;
     const groups = [], used = new Set();
     const number = (key, amount, format) => { used.add(key); return composerMetricNumber(state, key, amount, format); };
-    if (composerMetricsNumber(metrics.tokensPerSecond)) {
+    if (showSpeed) {
       const group = element("span", "composer-metric-group");
-      group.append(number("speed", metrics.tokensPerSecond, value => String(Math.round(value))), element("span", "", "tk/s"));
+      group.append(composerMetricsNumber(speed) ? number("speed", speed, value => String(Math.round(value))) : element("span", "", "—"), element("span", "", "tk/s"));
       groups.push(group);
     }
     if (round.length) {
@@ -551,7 +574,9 @@ export function renderComposerMetrics() {
   if (sameTurn && composerMetricsNumber(metrics?.firstTokenMs)) timingData.push(["首 Token", formatDurationMs(metrics.firstTokenMs)]);
   if (sameTurn && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
   if (sameTurn && composerMetricsNumber(metrics?.cacheHitRate)) timingData.push(["缓存命中", `${Number((metrics.cacheHitRate * 100).toFixed(1))}%`]);
-  if (sameTurn && composerMetricsNumber(metrics?.tokensPerSecond)) timingData.push(["速度", `${Math.round(metrics.tokensPerSecond)}tk/s`]);
+  if (composerMetricsNumber(speed)) timingData.push(["速度", `${Math.round(speed)}tk/s`]);
+  const requestDuration = composerMetricsNumber(speed) && composerRequestDuration(metrics);
+  if (requestDuration) timingData.push(["模型请求耗时", requestDuration]);
   // 用户明确生成耗时为每次模型首个有效输出至最后一个输出的累计；只在 Token 弹窗显示，不混入工具/首字等待。
   // 旧 llmDurationMs 是原生 API 总耗时，不能改名冒充新口径，也不使用整轮耗时减首 Token 或工具时间补算。
   if (sameTurn && value.turnId && composerMetricsNumber(metrics.generationDurationMs)) {
@@ -561,7 +586,7 @@ export function renderComposerMetrics() {
   if (sameTurn && composerMetricsNumber(metrics?.firstTokenMs)) details.push(`首 Token 时间 ${composerMetricsDuration(metrics.firstTokenMs)}`);
   if (sameTurn && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
   if (sameTurn && composerMetricsNumber(metrics?.cacheHitRate)) details.push(`缓存命中率 ${Number((metrics.cacheHitRate * 100).toFixed(1))}%`);
-  if (latest && latest.id === value.turnId) {
+  if (state.value && latest && latest.id === value.turnId) {
     const turn = readMainSessionState().turns.get(latest.id);
     if (state.timingTurn !== turn || state.timingMessageVersion !== readMainSessionState().messageVersion) {
       state.timingTurn = turn;

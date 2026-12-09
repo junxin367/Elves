@@ -1,5 +1,5 @@
 //! 编辑框底行只读原生用量；与发送、审批及正文投影互不等待。
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -140,9 +140,6 @@ fn summary(
     first_token: Option<u64>,
     cached_input: Option<u64>,
 ) -> Value {
-    let speed = usage
-        .zip(duration)
-        .and_then(|((_, output, _, _), ms)| (ms > 0).then_some(output as f64 * 1000.0 / ms as f64));
     // 用户要求缓存命中率只使用原生实测值：本轮缓存读取量除以本轮输入总量，分母无效或字段不完整时不输出。
     let cache_hit_rate = usage
         .zip(cached_input)
@@ -152,7 +149,7 @@ fn summary(
     json!({"source":source,"turnId":turn_id,"totalTokens":total,
         "inputTokens":usage.map(|usage| usage.0),"outputTokens":usage.map(|usage| usage.1),
         "turnTokens":usage.map(|usage| usage.2),"steps":usage.map(|usage| usage.3),
-        "durationMs":duration,"tokensPerSecond":speed,"firstTokenMs":first_token,
+        "durationMs":duration,"tokensPerSecond":null,"firstTokenMs":first_token,
         "cacheHitRate":cache_hit_rate,"cachedInputTokens":cached_input})
 }
 
@@ -195,6 +192,8 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
         .filter(|parts| !parts.is_empty())
         .map(|parts| parts.iter().collect())
         .unwrap_or_else(|| vec![raw]);
+    let unsuitable = parts.iter().any(|p| p["type"].as_str().is_some_and(|k| k != "message"))
+        || frame.get("parent_tool_use_id").is_some_and(|v| !v.is_null());
     let mut input = 0_u64;
     let mut output = 0_u64;
     let mut steps = 0_u64;
@@ -242,6 +241,8 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
         return;
     }
     let current = &turn["_metricsRequests"][id];
+    let unsuitable = unsuitable || current["apiTimingIneligible"] == true;
+    let changed_output = count(&current["outputTokens"]).is_none_or(|n| output > n);
     input = input.max(count(&current["inputTokens"]).unwrap_or(0));
     output = output.max(count(&current["outputTokens"]).unwrap_or(0));
     steps = steps.max(count(&current["steps"]).unwrap_or(0));
@@ -274,7 +275,10 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
     turn["_metricsRequests"][id] = json!({"inputTokens":input,"outputTokens":output,
         "cachedInputTokens":cached_input,"steps":steps,"observedAtMs":frame["timestampMs"],
         "cacheObservedAtMs":cache_observed,"cacheModel":message["model"],"cacheExpiry":cache_expiry,
-        "billingParts":billing_parts});
+        "billingParts":billing_parts, "apiTimingIneligible":unsuitable});
+    if changed_output && !turn["_metricsLlmDurationMs"].is_null() {
+        turn.as_object_mut().unwrap().remove("_metricsLlmDurationMs");
+    }
 }
 
 /// 只接受本会话、本条原生输入、完整助手请求集合一致的计时；重放相同回执不算更新。
@@ -313,7 +317,7 @@ pub(super) fn retain_claude_api_timings(turns: &mut [Value], previous: &[Value])
         let (Some(user), Some(requests)) = (turn["_nativeUserId"].as_str(), turn["_metricsRequests"].as_object()) else { continue };
         if let Some((ms, old)) = saved.get(user)
             && old.len() == requests.len()
-            && requests.keys().all(|id| old.contains_key(id))
+            && requests.iter().all(|(id, req)| old.get(id).is_some_and(|prior| prior["outputTokens"] == req["outputTokens"]))
         {
             turn["_metricsLlmDurationMs"] = json!(ms);
         }
@@ -473,7 +477,7 @@ pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
         })
     });
     // 用户要求“本轮耗时”与“速度分母”解耦：运行中在已知实时时钟时按墙钟 now - start 计算本轮耗时，
-    // 终态沿用原生 durationMs 或起止时间；速度回退口径仍用 speed_duration，避免轮询拉长分母。
+    // 终态沿用原生 durationMs 或起止时间；它们均不是速度分母。
     let live_duration = live_now_ms.and_then(|now| {
         let turn = latest?;
         // 仅对明确进行中且尚无终态耗时的轮次推进墙钟，防止已结束但缺终态时间戳的旧轮次被误算为数小时。
@@ -506,10 +510,18 @@ pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
     }
     if let Some(ms) = latest.and_then(|turn| count(&turn["_metricsLlmDurationMs"])) {
         metrics["llmDurationMs"] = json!(ms);
+        // 宿主已按同一 CLI 进程的连续结果差分，并核对本轮全部消息身份。不能拆成逐请求速度。
+        if let Some(turn) = latest
+            && !matches!(turn["status"].as_str(), Some("failed" | "interrupted" | "cancelled"))
+            && let Some(requests) = turn["_metricsRequests"].as_object()
+            && requests.values().all(|r| r["apiTimingIneligible"] != true && count(&r["outputTokens"]).is_some())
+            && let Some(us) = ms.checked_mul(1000)
+        {
+            let mut totals = crate::request_metrics::RequestTotals::default();
+            if totals.add(output, us, steps).is_some() { totals.apply(&mut metrics); }
+        }
     }
     // 用户要求汇总本轮各次模型生成区间；缺任一次首尾输出证据就隐藏，不用旧 API 总耗时替代。
-    // 同时速度按已结算的每条请求 `(output_tokens, generation_ms)` 一一配对汇总（剔除 0ms 单包突发噪点），
-    // 若无可配对有效步则保留上方回退速度，绝不隐藏速度数据。
     if let Some(turn) = latest
         && let Some(requests) = turn["_metricsRequests"].as_object().filter(|requests| !requests.is_empty())
     {
@@ -518,17 +530,6 @@ pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
                 .filter(|n| *n <= SAFE_INTEGER)
         }) {
             metrics["generationDurationMs"] = json!(ms);
-        }
-        let paired: Vec<(u64, u64)> = requests
-            .iter()
-            .filter_map(|(id, usage)| {
-                let req_out = count(&usage["outputTokens"])?;
-                let req_ms = count(&turn["_metricsGenerationRequests"][id])?;
-                Some((req_out, req_ms))
-            })
-            .collect();
-        if let Some((speed, _)) = crate::generation_metrics::compute_paired_speed(&paired) {
-            metrics["tokensPerSecond"] = json!(speed);
         }
     }
     if let Some((at, expiry, model)) = latest_cache {
@@ -766,18 +767,18 @@ impl CodexSideMetrics {
         let Some(turn) = turns.iter().rev().find(|turn| turn["id"] == round.id) else {
             return Value::Null;
         };
-        let start = codex_side_time(&turn["turnStartedAtMs"]).or_else(|| codex_side_time(&turn["startedAt"]));
+        let start = timestamp(&turn["turnStartedAtMs"]).or_else(|| codex_side_time(&turn["startedAt"]));
         let speed_duration = count(&turn["durationMs"]).or_else(|| {
-            let end = codex_side_time(&turn["turnCompletedAtMs"])
+            let end = timestamp(&turn["turnCompletedAtMs"])
                 .or_else(|| codex_side_time(&turn["completedAt"]))
                 .unwrap_or(round.observed_at);
             end.checked_sub(start?)
         });
-        // 临时侧边在明确活跃且当前轮次未终态时按实时墙钟推进本轮耗时，同时保留 speed_duration 作回退速度分母。
+        // 临时侧边只在明确活跃且未终态时推进本轮墙钟，不改变请求速度。
         let live_duration = live_now_ms.and_then(|now| {
             if turn["status"] != "inProgress"
                 || count(&turn["durationMs"]).is_some()
-                || codex_side_time(&turn["turnCompletedAtMs"]).is_some()
+                || timestamp(&turn["turnCompletedAtMs"]).is_some()
                 || codex_side_time(&turn["completedAt"]).is_some()
             {
                 return None;
@@ -815,6 +816,9 @@ impl CodexSideMetrics {
 
 #[derive(Clone, Default)]
 struct CodexMetrics {
+    response_outputs: BTreeMap<String, Option<u64>>,
+    response_thread: Option<String>,
+    response_ambiguous: bool,
     model: String,
     service_tier: Value,
     billing_parts: Vec<Value>,
@@ -845,6 +849,7 @@ impl CodexMetrics {
         // 正文和图片不参与统计，不解析它们的大 JSON。
         if ![
             b"\"token_count\"".as_slice(),
+            b"\"token_usage_record\"",
             b"\"task_started\"",
             b"\"task_complete\"",
             b"\"task_completed\"",
@@ -861,6 +866,23 @@ impl CodexMetrics {
             return;
         };
         let payload = &row["payload"];
+        if row["type"] == "token_usage_record" {
+            // 只有完全一致的原生响应身份可与代理摘要对账；用量仍只由 token_count 路径累计。
+            if self.turn_id.is_empty() || payload["turn_id"] != self.turn_id || self.response_ambiguous { return; }
+            if let (Some(thread), Some(id), Some(out)) = (payload["thread_id"].as_str(),
+                payload["response_id"].as_str().filter(|s| !s.is_empty() && s.len()<=512), count(&payload["usage"]["output_tokens"]))
+            {
+                if self.response_thread.as_deref().is_some_and(|known|known!=thread)
+                    || self.response_outputs.len()>=billing::MAX_PARTS && !self.response_outputs.contains_key(id) {
+                    self.response_ambiguous=true;
+                    self.response_outputs.clear();
+                } else {
+                    self.response_thread.get_or_insert_with(||thread.into());
+                    self.response_outputs.entry(id.into()).and_modify(|n|{if *n!=Some(out){*n=None;}}).or_insert(Some(out));
+                }
+            }
+            return;
+        }
         if row["type"] == "turn_context" {
             if let Some(model) = payload["model"].as_str() {
                 if self.model != model {
@@ -900,6 +922,9 @@ impl CodexMetrics {
                     self.tokens = 0;
                     self.steps = 0;
                     self.billing_parts.clear();
+                    self.response_thread = None;
+                    self.response_outputs.clear();
+                    self.response_ambiguous = false;
                     self.billing_complete = true;
                 }
             }
@@ -1002,7 +1027,7 @@ impl CodexMetrics {
             .zip(self.ended.or(self.observed))
             .and_then(|(start, end)| end.checked_sub(start));
         // 仅当活跃连接确认当前轮次正在运行且尚未 task_complete 时，才用墙钟推进本轮耗时；
-        // 绝不对崩溃残留 rollout 误算墙钟，同时保持 speed_duration 作为回退速度分母。
+        // 绝不对崩溃残留 rollout 误算墙钟；墙钟不参与请求速度。
         let live_duration = if self.ended.is_none() {
             live_turn
                 .filter(|(turn_id, _)| turn_id == &self.turn_id)
@@ -1109,13 +1134,24 @@ pub(super) fn codex_thread_live(
     attached: bool,
     live_turn: Option<(String, u64)>,
 ) -> Value {
-    let Some(path) = super::context_usage::rollout_path(home, id) else {
-        return Value::Null;
-    };
-    with_cache_expiry(
-        read_codex_kind(&path, first_token, attached, live_turn.as_ref()).unwrap_or(Value::Null),
-        id,
-    )
+    codex_thread_live_at(&crate::paths::default_app_state_dir(), home, id, first_token, attached, live_turn)
+}
+
+pub(super) fn codex_thread_live_at(dir: &Path, home: &Path, id: &str, first_token: Option<(String,u64)>,
+    attached: bool, live_turn: Option<(String,u64)>) -> Value {
+    let mut value = super::context_usage::rollout_path(home,id).and_then(|path|
+        read_codex_kind(&path, first_token, attached, live_turn.as_ref(), Some((dir,home,id))).ok()).unwrap_or(Value::Null);
+    if let Some((turn,_)) = live_turn
+        && value["turnId"] != turn
+    {
+        // 钩子可能比首个 rollout 用量更早；只创建当前轮的速度，不把之前的本轮用量改名搬过来。
+        let mut fresh=json!({"source":if attached {"codex-side"} else {"codex-rollout"},"turnId":turn});
+        if let Some(totals)=crate::codex_request_timing::read(dir,home,id,&turn,None) {
+            totals.apply(&mut fresh);
+            value=fresh;
+        }
+    }
+    with_cache_expiry(value,id)
 }
 
 #[cfg(test)]
@@ -1128,7 +1164,7 @@ fn read_codex_with_first_token(
     path: &Path,
     first_token: Option<(String, u64)>,
 ) -> std::io::Result<Value> {
-    read_codex_kind(path, first_token, false, None)
+    read_codex_kind(path, first_token, false, None, None)
 }
 
 fn read_codex_kind(
@@ -1136,7 +1172,18 @@ fn read_codex_kind(
     first_token: Option<(String, u64)>,
     attached: bool,
     live_turn: Option<&(String, u64)>,
+    source: Option<(&Path,&Path,&str)>,
 ) -> std::io::Result<Value> {
+    let project = |parser: &CodexMetrics| {
+        let mut metrics = parser.value_for_thread_at(first_token.clone(), attached, live_turn);
+        if let Some((dir,home,thread))=source && !parser.turn_id.is_empty() {
+            let witnesses=(!parser.response_ambiguous && parser.response_thread.as_deref()==Some(thread)).then_some(&parser.response_outputs);
+            if let Some(totals)=crate::codex_request_timing::read(dir,home,thread,&parser.turn_id,witnesses) {
+                totals.apply(&mut metrics);
+            }
+        }
+        metrics
+    };
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut file = File::open(path)?;
@@ -1160,7 +1207,7 @@ fn read_codex_kind(
         && entry.len == len
         && entry.modified == modified
     {
-        return Ok(entry.parser.value_for_thread_at(first_token, attached, live_turn));
+        return Ok(project(&entry.parser));
     }
     let mut parser = CodexMetrics::default();
     let mut offset = len.saturating_sub(MAX_READ_BYTES);
@@ -1223,7 +1270,7 @@ fn read_codex_kind(
         let keep_from = combined.len().saturating_sub(128);
         combined[keep_from..].to_vec()
     };
-    let result = parser.value_for_thread_at(first_token, attached, live_turn);
+    let result = project(&parser);
     let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
     if cache.len() >= CACHE_CAPACITY
         && !cache.contains_key(path)

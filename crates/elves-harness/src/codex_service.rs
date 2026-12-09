@@ -273,6 +273,7 @@ async fn spawn_candidate(
 }
 
 fn apply_service_environment(command: &mut Command, candidate: &Candidate, codex_home: &Path) {
+    crate::codex_request_timing::configure(command, codex_home, candidate.version.as_ref());
     // 用户要求服务模式独立于 Codex App；为 app-server 及其命令子进程注入 Elves 自带工具，
     // 只修改子进程环境，不写入用户或系统 PATH。私有服务与 stdio 兜底必须使用同一套环境。
     let tool_runtime = crate::tool_runtime::apply_to_command(command);

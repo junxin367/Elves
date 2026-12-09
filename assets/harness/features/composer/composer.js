@@ -227,7 +227,11 @@ export function syncComposerMetrics(metricsNode = null) {
       // 新轮次可能先只返回累计、空统计或回退水位过渡期的 totalIncomplete；这时保留上一轮快照，等本轮速度、步数或 Token 实测值到达再替换。
       // 仅当同一轮次自身出现缺口（previous.turnId === value.turnId）时才用 totalIncomplete 撤掉先前总量，避免跨轮过渡冲空底栏。
       const sameTurnAsPrevious = !previous?.turnId || !value?.turnId || previous.turnId === value.turnId;
-      if (value && ((value.totalIncomplete && sameTurnAsPrevious) || !composerMetricsHasTurn(previous) || composerMetricsHasTurn(value))) {
+      const currentTurnId = composerMetricsLatestTurn(state)?.id;
+      if (currentTurnId && previous?.turnId === currentTurnId && value?.turnId && value.turnId !== currentTurnId) return;
+      // 空轮次占位不是撤销证据：同轮读空不能把上次已确认的速度、步数和累计一起写成空值。
+      if (value && ((sameTurnAsPrevious && value.totalIncomplete)
+          || !composerMetricsHasTurn(previous) || composerMetricsHasTurn(value))) {
         state.value = value;
         getMainConversationPane()?.applySessionMetrics?.(value, { threadId: result.threadId });
         rememberThreadDisplay({ id: result.threadId, sessionMetrics: value }, { persist: !isActiveThread() });
@@ -236,11 +240,19 @@ export function syncComposerMetrics(metricsNode = null) {
       const advanced = !!value && (!previous || previous.turnId !== value.turnId
         || value.steps !== previous.steps || value.turnTokens !== previous.turnTokens
         || value.totalTokens !== previous.totalTokens);
+      // 原生用量可以先于请求计时入库。每个用量信号最多再补读一次，不按输出字符或轮询时钟更新速度。
+      if (active && context.source !== "claude-native" && state.usageSignalAt > 0
+          && state.requestTimingRetry !== state.usageSignalAt && value?.turnId === latestTurnId
+          && value.steps > (value.timedRequests || 0)) {
+        state.requestTimingRetry = state.usageSignalAt;
+        state.refreshAt = Date.now() + 300;
+      }
       if (advanced) state.usageSignalAt = 0;
       if (state.fingerprint === fingerprint && !active && state.settleTurnId === latestTurnId && state.settleDelays.length) {
         const waitingUsageFlush = state.usageSignalAt > 0 && Date.now() - state.usageSignalAt < 150 && !advanced;
         const settled = !!value && value.turnId === latestTurnId
-          && typeof value.steps === "number" && composerMetricsHasTurn(value) && !waitingUsageFlush;
+          && typeof value.steps === "number" && composerMetricsHasTurn(value) && !waitingUsageFlush
+          && (context.source === "claude-native" || value.steps <= (value.timedRequests || 0));
         if (settled) {
           state.settleTurnId = ""; state.settleDelays = [];
         } else {

@@ -1,6 +1,14 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    // 只为所属 Codex 提供可复用的无窗口 stdio 计时入口；不初始化桌面、Tokio 或代理。
+    let mut hook_args = std::env::args_os().skip(1);
+    if hook_args.next().as_deref() == Some(std::ffi::OsStr::new(elves_harness::CODEX_TIMING_HOOK_ARG)) {
+        if let Some(scope) = hook_args.next().and_then(|s| s.into_string().ok()) {
+            elves_harness::run_codex_timing_hook(&scope);
+        }
+        return;
+    }
     // 用户要求（2026-12-03）优化 Antigravity 历史编辑与额度查询响应速度：
     // 用原生无窗口 `elves.exe --agy-statusline-sink rewind|quota` 替代每次冷启 powershell.exe（单次 300–800ms），
     // 在入口最前方纯同步落盘后立即退出（~5–15ms），不初始化 Tokio、WebView 或后台服务。

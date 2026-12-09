@@ -56,7 +56,7 @@ import {
 import {
   composerMetricNumber, composerMetricsCacheCountdown, composerMetricsCompact,
   composerMetricsDetail, composerMetricsDuration, composerMetricsHasTurn,
-  composerMetricsNumber, composerMetricsTurnDuration, composerMetricsTurnTimings,
+  composerMetricsNumber, composerMetricsTurnDuration, composerMetricsTurnTimings, composerRequestDuration,
   normalizeComposerMetrics
 } from "./metrics.js";
 import {
@@ -845,13 +845,16 @@ export function createSessionAuxController({
       clearTimeout(metricsState.cacheTimer); metricsState.cacheTimer = null;
       clearTimeout(metricsState.durationTimer); metricsState.durationTimer = null;
     }
-    const value = metricsState?.value;
+    const latest = [...pane.state.turns.values()].at(-1);
+    const value = metricsState?.value ?? (metricsState && latest?.id ? { turnId: latest.id } : null);
     metricsNode.hidden = !value;
     if (!value) { composerTooltips?.clearContent?.(metricsNode); return; }
-    const latest = [...pane.state.turns.values()].at(-1);
-    const sameTurn = !latest || !value.turnId || latest.id === value.turnId;
+    const sameTurn = Boolean(latest?.id && latest.id === value.turnId);
     const labels = [], round = [];
-    if (composerMetricsNumber(value.tokensPerSecond)) labels.push(`${Math.round(value.tokensPerSecond)}tk/s`);
+    // 侧边也只显示自身当前轮已结算请求的速度；新轮首笔尚未完成时显示占位。
+    const speed = sameTurn ? value.tokensPerSecond : null;
+    const showSpeed = Boolean(latest?.id || value.turnId);
+    if (showSpeed) labels.push(composerMetricsNumber(speed) ? `${Math.round(speed)}tk/s` : "—tk/s");
     if (composerMetricsNumber(value.steps)) round.push(`${value.steps}步`);
     if (composerMetricsNumber(value.turnTokens)) round.push(composerMetricsCompact(value.turnTokens));
     if (round.length) labels.push(`本轮 ${round.join(" ")}`);
@@ -865,9 +868,9 @@ export function createSessionAuxController({
       metricsNode.dataset.metrics = signature;
       const groups = [], used = new Set();
       const num = (k, amount, fmt) => { used.add(k); return composerMetricNumber(metricsState, k, amount, fmt); };
-      if (composerMetricsNumber(value.tokensPerSecond)) {
+      if (showSpeed) {
         const g = element("span", "composer-metric-group");
-        g.append(num("speed", value.tokensPerSecond, v => String(Math.round(v))), element("span", "", "tk/s"));
+        g.append(composerMetricsNumber(speed) ? num("speed", speed, v => String(Math.round(v))) : element("span", "", "—"), element("span", "", "tk/s"));
         groups.push(g);
       }
       if (round.length) {
@@ -912,7 +915,9 @@ export function createSessionAuxController({
     if (sameTurn && composerMetricsNumber(value.firstTokenMs)) timingData.push(["首 Token", formatDurationMs(value.firstTokenMs)]);
     if (sameTurn && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
     if (sameTurn && composerMetricsNumber(value.cacheHitRate)) timingData.push(["缓存命中", `${Number((value.cacheHitRate * 100).toFixed(1))}%`]);
-    if (sameTurn && composerMetricsNumber(value.tokensPerSecond)) timingData.push(["速度", `${Math.round(value.tokensPerSecond)}tk/s`]);
+    if (composerMetricsNumber(speed)) timingData.push(["速度", `${Math.round(speed)}tk/s`]);
+    const requestDuration = composerMetricsNumber(speed) && composerRequestDuration(value);
+    if (requestDuration) timingData.push(["模型请求耗时", requestDuration]);
     if (sameTurn && value.turnId && composerMetricsNumber(value.generationDurationMs)) {
       timingData.push(["生成耗时", formatDurationMs(value.generationDurationMs)]);
       details.push(`生成耗时 ${composerMetricsDuration(value.generationDurationMs)}`);
@@ -1011,7 +1016,8 @@ export function createSessionAuxController({
     const nowActive = pane.isActiveThread();
     if (metricsState.lastActive !== nowActive) {
       metricsState.lastActive = nowActive;
-      if (nowActive && metricsState.timer != null) {
+      metricsState.timingRetryKey = null;
+      if (metricsState.timer != null) {
         clearTimeout(metricsState.timer);
         metricsState.timer = null;
       }
@@ -1026,13 +1032,23 @@ export function createSessionAuxController({
       try {
         const result = await api("/api/read/sessionMetrics", ctx.payload, undefined, controller.signal, { resourcePriority: "background" });
         if (controller.signal.aborted || metricsState !== stateRef || isDisposed()) return;
-        const normalized = normalizeComposerMetrics(result?.metrics, stateRef.value);
-        // 与主面板一致：新轮次尚无本轮实测值（含回退水位过渡期 totalIncomplete）时保留上一轮快照，不提前清空速度与本轮统计；
+        if (result?.ok !== true || result.threadId !== ctx.payload.threadId || result.backend !== ctx.payload.backend) return;
+        const normalized = normalizeComposerMetrics(result.metrics, stateRef.value);
+        const latestId = [...pane.state.turns.values()].at(-1)?.id;
+        if (latestId && stateRef.value?.turnId === latestId && normalized?.turnId && normalized.turnId !== latestId) return;
+        // 其他统计保留原轮次身份，但 renderMetrics 已将不属于当前轮的速度置为未知；
         // 仅同轮自身出现缺口时撤掉先前总量。
         const sameTurnAsPrevious = !stateRef.value?.turnId || !normalized?.turnId || stateRef.value.turnId === normalized.turnId;
         if (normalized && normalized.source === ctx.source
-            && ((normalized.totalIncomplete && sameTurnAsPrevious) || !composerMetricsHasTurn(stateRef.value) || composerMetricsHasTurn(normalized))) {
+            && ((sameTurnAsPrevious && normalized.totalIncomplete)
+              || !composerMetricsHasTurn(stateRef.value) || composerMetricsHasTurn(normalized))) {
           stateRef.value = normalized;
+          const timingKey = `${normalized.turnId}:${normalized.steps}`;
+          if (ctx.source !== "claude-native" && normalized.turnId === latestId && normalized.steps > (normalized.timedRequests || 0)
+              && stateRef.timingRetryKey !== timingKey) {
+            stateRef.timingRetryKey = timingKey;
+            stateRef.timingRetry = true;
+          }
           pane.applySessionMetrics?.(normalized, { threadId: ctx.payload.threadId });
           renderMetrics();
         }
@@ -1043,7 +1059,8 @@ export function createSessionAuxController({
         if (!isDisposed() && metricsState === stateRef && pane.visible && paneOnline() && !document.hidden) {
           stateRef.timer = setTimeout(() => {
             if (metricsState === stateRef) { stateRef.timer = null; void run(); }
-          }, pane.isActiveThread() ? 2000 : 10000);
+          }, stateRef.timingRetry ? 300 : pane.isActiveThread() ? 2000 : 15000);
+          stateRef.timingRetry = false;
         }
       }
     };

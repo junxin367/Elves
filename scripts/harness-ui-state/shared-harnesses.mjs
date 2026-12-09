@@ -1971,9 +1971,19 @@ export function composerMetricsHarness({ animate = false, reducedMotion = false 
     },
   });
   nodeVm.runInContext((sourceSection("function composerMet", "function tok") + "\n" + sourceSection("function syncCom")), context);
-  const value = overrides => ({ source: "codex-rollout", turnId: "turn-current",
+  const value = overrides => {
+    const metrics = { source: "codex-rollout", turnId: "turn-current",
     inputTokens: 999952, outputTokens: 48, turnTokens: 1000000, steps: 20, totalTokens: 5000000,
-    durationMs: 18620, tokensPerSecond: 48, firstTokenMs: 1240, cacheHitRate: 0.968, ...overrides });
+    durationMs: 18620, tokensPerSecond: 48, firstTokenMs: 1240, cacheHitRate: 0.968, ...overrides };
+    if (metrics.tokensPerSecond != null && metrics.steps > 0 && metrics.outputTokens > 0) {
+      metrics.timedRequests ??= metrics.steps;
+      metrics.timedOutputTokens ??= metrics.outputTokens;
+      metrics.requestDurationMs ??= 1000;
+      if (!Object.hasOwn(metrics, "requestTimingSource")) metrics.requestTimingSource = "client";
+      if (!Object.hasOwn(metrics, "requestTimingVersion")) metrics.requestTimingVersion = 3;
+    }
+    return metrics;
+  };
   return { context, requests, timers, node, quota, properties, remembered, value, animations,
     text: () => node.children.map(child => child.textContent).join("  "),
     tooltip: () => tooltipText,

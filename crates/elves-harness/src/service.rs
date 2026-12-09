@@ -349,6 +349,7 @@ const NON_CLIENT_ELVES_FLAGS: &[&str] = &[
     elves_core::local_proxy_service::PROXY_SERVICE_ARG,
     crate::CLAUDE_HOST_ARG,
     crate::AGY_STATUSLINE_SINK_ARG,
+    crate::CODEX_TIMING_HOOK_ARG,
     "--prepare-shutdown",
     "--install-harness-upgrade",
     "--migrate-legacy-data",

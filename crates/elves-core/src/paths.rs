@@ -143,7 +143,11 @@ pub fn default_proxy_log_path() -> PathBuf {
     if let Some(path) = proxy_log_path_for_tests() {
         return path;
     }
-    default_app_state_dir().join(PROXY_LOG_FILE)
+    proxy_log_path_in(&default_app_state_dir())
+}
+
+pub fn proxy_log_path_in(state_dir: &Path) -> PathBuf {
+    state_dir.join(PROXY_LOG_FILE)
 }
 
 pub fn obsolete_session_backup_cleanup_needed() -> bool {

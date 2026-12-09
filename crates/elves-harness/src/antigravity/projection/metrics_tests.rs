@@ -25,14 +25,14 @@ fn agy_metrics_context_updates_are_not_billable_tokens_or_model_steps() {
 }
 
 #[test]
-fn agy_metrics_live_speed_uses_observed_usage_time_instead_of_poll_time() {
+fn agy_metrics_usage_time_sets_cache_expiry_but_does_not_supply_request_speed() {
     let turn = json!({"id":"current","status":"inProgress","turnStartedAtMs":1000,
         "firstTokenAtMs":1200,"_acpUsage":{"inputTokens":100,"outputTokens":60,
             "cachedReadTokens":20,"lastObservedAtMs":3000,"model":"gemini-4-neon","steps":1}});
     let first = compute_session_metrics(&[turn.clone()], &Value::Null, "", 4000);
     let later = compute_session_metrics(&[turn], &Value::Null, "", 9000);
-    assert_eq!(first["tokensPerSecond"], 30.0);
-    assert_eq!(later["tokensPerSecond"], first["tokensPerSecond"], "等待工具或轮询不能改变已观测速度");
+    assert!(first["tokensPerSecond"].is_null());
+    assert_eq!(later["tokensPerSecond"], first["tokensPerSecond"], "等待工具或轮询不能凭空产生速度");
     assert_eq!(first["cacheObservedAtMs"], 3000);
     assert_eq!(first["cacheTtlMs"], 900_000, "AGY Gemini 缓存倒计时应为 15 分钟");
     assert_eq!(first["cacheExpiresAtMs"], 3000 + 900_000);
@@ -47,7 +47,7 @@ fn agy_metrics_live_speed_uses_observed_usage_time_instead_of_poll_time() {
 }
 
 #[test]
-fn agy_metrics_live_duration_advances_during_wait_and_speed_prefers_generation_time() {
+fn agy_metrics_live_wall_time_advances_without_turning_visible_duration_into_speed() {
     let mut turn = json!({
         "id": "current",
         "status": "inProgress",
@@ -66,21 +66,21 @@ fn agy_metrics_live_duration_advances_during_wait_and_speed_prefers_generation_t
     let chunk = |text| json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
     apply_session_update(&mut turn, &chunk("part1"), 1_010_000);
     apply_session_update(&mut turn, &chunk("part2"), 1_210_000);
-    // 仅携带 {used, size} 的 usage_update 也应封口本步生成耗时（200s），避免后续等待影响速度。
+    // 仅携带 {used, size} 的 usage_update 也应封口本步可见生成耗时（200s），不把后续等待算入其中。
     apply_session_update(&mut turn, &json!({"sessionUpdate":"usage_update","used":120_000,"size":1_000_000}), 1_673_000);
     // 30 分钟后台等待后（总已运行 41m03s = 2_463_000ms）：
     let metrics = compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 3_463_000);
     assert_eq!(metrics["durationMs"], 2_463_000, "运行中本轮耗时应跟随墙钟推进，而非冻结在 11m13s");
     assert_eq!(metrics["generationDurationMs"], 200_000);
-    assert_eq!(metrics["tokensPerSecond"], 100.0, "速度应按纯生成耗时 20000 / 200s = 100tk/s 计算");
+    assert!(metrics["tokensPerSecond"].is_null(), "可见输出时间不是请求耗时");
 
-    // 若新步正在流式输出但尚未结算 outputTokens，速度仍以已封口段（200s）计算，不产生临时稀释。
+    // 新步正在流式输出，但没有原生请求耗时；已有可见区间再长也不能补出速度。
     apply_session_update(&mut turn, &chunk("streaming"), 3_464_000);
     apply_session_update(&mut turn, &chunk("more"), 3_564_000);
     let during_stream = compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 3_564_000);
-    assert_eq!(during_stream["tokensPerSecond"], 100.0);
+    assert!(during_stream["tokensPerSecond"].is_null());
 
-    // R1-P1-4：主轮终态后进入被动唤醒，durationMs 应按被动唤醒墙钟推进，且 invalidate() 防止用旧生成耗时除以合并 outputTokens 虚高速度。
+    // 被动唤醒重置墙钟并作废旧可见区间；没有同批请求计时时，追加输出不产生速度。
     turn["status"] = json!("completed");
     turn["turnCompletedAtMs"] = json!(3_600_000);
     finalize_turn_items(&mut turn, false, false, 3_600_000);
@@ -95,7 +95,7 @@ fn agy_metrics_live_duration_advances_during_wait_and_speed_prefers_generation_t
     );
     assert_eq!(passive["durationMs"], 30_000, "被动唤醒期间应按本次唤醒起点推进墙钟");
     assert!(passive["generationDurationMs"].is_null(), "被动唤醒追加输出后旧生成计时应失效隐藏");
-    assert_eq!(passive["tokensPerSecond"], 20.0, "应安全回退至 52000 / 2600s = 20tk/s，绝不隐藏速度");
+    assert!(passive["tokensPerSecond"].is_null(), "不能拿新输出除以旧轮墙钟");
 
     // R2-P2-2：被动唤醒时刻相同（0ms）或时钟回拨（now_ms < started）绝不穿透回唤醒前旧主轮耗时。
     let passive_zero = compute_session_metrics_with_passive(
