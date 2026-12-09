@@ -299,6 +299,13 @@ export function setPromptSelection(prompt, start, end = start, afterSkills = tru
     try {
       const nextSel = TextSelection.create(pmDoc, fromPos, toPos);
       view.dispatch(view.state.tr.setSelection(nextSel).setMeta("addToHistory", false).setMeta("elvesSyncSource", "silent"));
+      // 用户要求（2026-12-09）：通过左下角「+」菜单点击「目标」后光标必须落在「目标」标签之后（与 `/` 路径一致）。
+      // 失焦期间改写文档（如「+」菜单点击「目标」/「定时发送」）不会写回浏览器 DOM Selection，且 ProseMirror domSel.synced 可能仍保持 true；
+      // 若此时 nextSel 恰好与 view.state.selection 相等，updateStateInner 会跳过 domSel.sync() 导致可见光标滞留在标签左侧的旧 DOM 位置。
+      // 编辑器已获焦且非输入法组合期间，显式调用 view.focus() 强制同步 DOM 选区，确保可见光标与 ProseMirror 权威选区一致。
+      if (!ctrl.isComposing?.() && !view.composing && typeof view.hasFocus === "function" && view.hasFocus() && typeof view.focus === "function") {
+        view.focus();
+      }
     } catch {}
   }
 }

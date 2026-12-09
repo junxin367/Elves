@@ -3388,6 +3388,61 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         })()`);
         assert.equal(afterGoalUndo, "/goal", "P2-4：Slash 激活 /goal 后按一次 Ctrl+Z 须单步恢复原 /goal 文本");
 
+        // 真实浏览器回归：空编辑区先获焦后，经左下角「+」按钮点击「目标」，焦点与真实 DOM 光标必须落在目标标签之后（与 /goal 一致）
+        await setPromptAndInput("");
+        await cdp.clickSelector("#prompt");
+        await cdp.clickSelector("#composer-add");
+        await waitFor(`!!document.querySelector('#active-popup button[data-value="goal"]')`);
+        await cdp.clickSelector('#active-popup button[data-value="goal"]');
+        await waitFor(`!!document.querySelector("#prompt .inline-goal")`);
+        // 等待超过菜单 120ms 淡出时长，确保弹层回收不会干扰编辑器焦点或光标位置
+        await new Promise(resolve => setTimeout(resolve, 180));
+        const plusGoalCaret = await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          const firstP = p?.querySelector("p");
+          const badge = firstP?.querySelector(".inline-goal");
+          const ph = firstP?.querySelector(".prompt-inline-placeholder");
+          const children = [...(firstP?.childNodes || [])];
+          const badgeIdx = badge ? children.indexOf(badge) : -1;
+          const phIdx = ph ? children.indexOf(ph) : -1;
+          const sel = window.getSelection();
+          return {
+            focused: document.activeElement === p,
+            badgeIdx,
+            phIdx,
+            rangeCount: sel?.rangeCount ?? 0,
+            anchorInFirstP: sel?.anchorNode === firstP,
+            focusInFirstP: sel?.focusNode === firstP,
+            anchorOffset: sel?.anchorOffset ?? -1,
+            focusOffset: sel?.focusOffset ?? -1,
+          };
+        })()`);
+        assert.equal(plusGoalCaret.focused, true, "经左下角「+」点击「目标」后焦点须回到编辑区");
+        assert.ok(plusGoalCaret.badgeIdx >= 0, "编辑区应已渲染 .inline-goal 标签");
+        assert.equal(plusGoalCaret.anchorInFirstP && plusGoalCaret.focusInFirstP, true, `光标应位于首段内，实际 ${JSON.stringify(plusGoalCaret)}`);
+        assert.equal(plusGoalCaret.anchorOffset, plusGoalCaret.badgeIdx + 1, `光标起点必须紧随「目标」标签之后而非滞留在标签前，实际 ${JSON.stringify(plusGoalCaret)}`);
+        assert.equal(plusGoalCaret.focusOffset, plusGoalCaret.badgeIdx + 1, `光标终点必须紧随「目标」标签之后，实际 ${JSON.stringify(plusGoalCaret)}`);
+        if (plusGoalCaret.phIdx >= 0) {
+          assert.ok(plusGoalCaret.anchorOffset <= plusGoalCaret.phIdx, "光标不得越过目标占位提示之后");
+        }
+        await insertChars("目标续写");
+        await waitFor(`document.getElementById("prompt")?.value === "目标续写"`);
+        const afterPlusGoalType = await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          const firstP = p?.querySelector("p");
+          const children = [...(firstP?.childNodes || [])];
+          const badgeIdx = children.findIndex(n => n.nodeType === 1 && n.classList?.contains("inline-goal"));
+          const textIdx = children.findIndex(n => n.nodeType === 3 && n.data === "目标续写");
+          return { badgeIdx, textIdx, value: p?.value || "" };
+        })()`);
+        assert.ok(afterPlusGoalType.badgeIdx >= 0 && afterPlusGoalType.textIdx > afterPlusGoalType.badgeIdx, `直接输入的文本须落在「目标」标签之后，实际 ${JSON.stringify(afterPlusGoalType)}`);
+        // 清理目标模式与正文，避免影响后续 IME 测试
+        await cdp.clickSelector("#composer-add");
+        await waitFor(`!!document.querySelector('#active-popup button[data-value="goal"]')`);
+        await cdp.clickSelector('#active-popup button[data-value="goal"]');
+        await waitFor(`!document.querySelector("#prompt .inline-goal")`);
+        await setPromptAndInput("");
+
         // UI-006 手机补充：中文输入法的字母仍在组合中时，也须实时显示 /fai 候选。
         const sendsBeforeIme = mock.apiLog.filter(item => item.path === "/api/action/send").length;
         for (const width of [1280, 390]) {

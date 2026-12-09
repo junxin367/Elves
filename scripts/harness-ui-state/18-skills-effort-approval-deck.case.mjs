@@ -1968,6 +1968,64 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
   assert.equal(expandingPrompt._approvalTransitioning, false, "用户主动输入 followEnd 应立刻解除过渡锁并跟手重算高度");
   assert.equal(expandingPrompt.style.height, "120px");
 
+  // 4) setPromptSelection：编辑器已获焦且非输入法组合期间须显式调用 view.focus() 强制同步 DOM 选区，
+  //    避免失焦期间插入 goalBadge 后 state.selection 相等导致 updateStateInner 跳过 domSel.sync()、光标滞留目标标签左侧。
+  let pmDispatches = 0;
+  let pmFocusSyncs = 0;
+  let pmHasFocus = true;
+  let pmComposing = false;
+  let ctrlComposing = false;
+  const mockPromptNode = {
+    isConnected: true,
+    contains: () => false,
+    ownerDocument: null,
+  };
+  const mockDoc = { activeElement: mockPromptNode, body: {}, documentElement: {} };
+  mockPromptNode.ownerDocument = mockDoc;
+  const mockTr = {
+    setSelection() { return this; },
+    setMeta() { return this; },
+  };
+  const mockPmCtrl = {
+    isComposing: () => ctrlComposing,
+    view: {
+      isDestroyed: false,
+      get composing() { return pmComposing; },
+      state: { doc: { content: { size: 4 } }, tr: mockTr },
+      hasFocus: () => pmHasFocus,
+      dispatch() { pmDispatches += 1; },
+      focus() { pmFocusSyncs += 1; },
+    },
+  };
+  const selCtx = vm.createContext({
+    document: mockDoc,
+    window: { getSelection: () => ({ isCollapsed: true, rangeCount: 0 }) },
+    getPromptPmView: () => mockPmCtrl,
+    plainOffsetToPmPos: () => 2,
+    clampInlinePos: (_doc, pos) => pos,
+    TextSelection: { create: (_doc, from, to) => ({ from, to }) },
+  });
+  vm.runInContext(sourceSection("function setPromptSelection(", "function promptHasContent("), selCtx);
+  selCtx.setPromptSelection(mockPromptNode, 0, 0, true);
+  assert.equal(pmDispatches, 1);
+  assert.equal(pmFocusSyncs, 1, "已聚焦且非输入法组合期间，setPromptSelection 须调用 view.focus() 强制同步 DOM 光标");
+  pmHasFocus = false;
+  mockDoc.activeElement = mockDoc.body;
+  selCtx.setPromptSelection(mockPromptNode, 0, 0, true);
+  assert.equal(pmFocusSyncs, 1, "未聚焦时 setPromptSelection 不得调用 view.focus() 误抢焦点");
+  pmHasFocus = true;
+  mockDoc.activeElement = mockPromptNode;
+  ctrlComposing = true;
+  selCtx.setPromptSelection(mockPromptNode, 0, 0, true);
+  assert.equal(pmFocusSyncs, 1, "输入法组合期间 setPromptSelection 不得调用 view.focus() 打断组合");
+  ctrlComposing = false;
+  pmComposing = true;
+  selCtx.setPromptSelection(mockPromptNode, 0, 0, true);
+  assert.equal(pmFocusSyncs, 1, "ProseMirror view.composing 期间不得调用 view.focus()");
+  pmComposing = false;
+  selCtx.setPromptSelection(mockPromptNode, 0, 0, true);
+  assert.equal(pmFocusSyncs, 2, "组合结束后再次调用 setPromptSelection 应恢复同步 DOM 光标");
+
   // 4) fitFloatingApprovalArea 在文档流 .composer-dock-stage 下动态保留正文阅读高度，且 --approval-lift 固定 0px
   const stageStyles = new Map();
   const fakeAnchor = { getBoundingClientRect: () => ({ height: 80 }) };
