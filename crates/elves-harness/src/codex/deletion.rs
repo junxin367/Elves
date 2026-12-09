@@ -417,6 +417,7 @@ impl CodexHarness {
         // 先登记删除事实，阻止迟到状态恢复已删除会话；不持有 thread_lock，避免事件接收与 RPC 互相等待。
         self.projection.write().await.forget_deleted_thread(id);
         self.loaded.lock().await.remove(id);
+        self.idle_reclaim.lock().await.remove_main(id);
         self.queue_recovery_after.lock().await.remove(id);
         self.runtime.invalidate_read(id).await;
         self.runtime.invalidate_read("thread/list").await;

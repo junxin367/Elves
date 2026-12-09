@@ -822,6 +822,57 @@ fn terminate_same_process(process_id: u32, created: u64) -> bool {
 }
 
 #[cfg(windows)]
+fn count_non_conhost_descendants(
+    root: u32,
+    processes: &[elves_core::windows_integration::WindowsProcessInfo],
+) -> usize {
+    let mut parents = std::collections::HashSet::from([root]);
+    let mut counted = std::collections::HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for process in processes {
+            if parents.contains(&process.parent_process_id)
+                && process.process_id != root
+                && parents.insert(process.process_id)
+            {
+                // 刚启动的干净 codex.exe 在 Windows 上会自带 1 个直属 conhost.exe；
+                // 判定是否存在待清理的 MCP / 工具残留子进程时排除 conhost.exe 与零线程死亡壳，避免空转反复重启。
+                if process.thread_count > 0 && !process.exe_file.eq_ignore_ascii_case("conhost.exe")
+                {
+                    counted.insert(process.process_id);
+                }
+                changed = true;
+            }
+        }
+    }
+    counted.len()
+}
+
+/// 统计私有 Codex 服务下存活的非 `conhost.exe` 后代子进程数量（MCP Server / 包装器 / 工具进程等），
+/// 供私有服务全空闲整树换代判断是否确有残留子进程需要清理；先校验 `alive(server)` 防止 PID 复用误计。
+pub(crate) fn non_conhost_descendant_count_for_server(server: &PrivateServer) -> usize {
+    if !alive(server) {
+        return 0;
+    }
+    non_conhost_descendant_count(server.process_id)
+}
+
+/// 统计给定根 PID 下存活的非 `conhost.exe` 后代子进程数量。
+pub(crate) fn non_conhost_descendant_count(root: u32) -> usize {
+    #[cfg(windows)]
+    {
+        let processes = elves_core::windows_integration::enumerate_processes();
+        count_non_conhost_descendants(root, &processes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        0
+    }
+}
+
+#[cfg(windows)]
 fn descendant_process_ids(root: u32) -> Vec<u32> {
     let processes = elves_core::windows_integration::enumerate_processes();
     let mut found = Vec::new();
@@ -947,5 +998,35 @@ mod tests {
         let dotdot = nested.join("..").join("bin").join("CODEX.EXE");
         assert!(same_file(&exe, &dotdot));
         assert!(!same_file(&exe, &nested.join("other.exe")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_conhost_descendant_count_ignores_conhost_and_counts_nested_mcp_tree() {
+        use elves_core::windows_integration::WindowsProcessInfo;
+        let proc = |pid, ppid, exe: &str, threads| WindowsProcessInfo {
+            process_id: pid,
+            parent_process_id: ppid,
+            exe_file: exe.into(),
+            executable_path: None,
+            thread_count: threads,
+        };
+        // 干净刚启动的 codex.exe（仅带 1 个 conhost.exe）：必须计为 0，避免空转重启。
+        let clean = vec![proc(100, 1, "codex.exe", 8), proc(101, 100, "conhost.exe", 2)];
+        assert_eq!(count_non_conhost_descendants(100, &clean), 0);
+
+        // 挂有嵌套 MCP 树（codex -> cmd -> node -> cmd -> node，附带各自的 conhost 与已退出僵尸壳）：只统计存活非 conhost 后代。
+        let with_mcp = vec![
+            proc(100, 1, "codex.exe", 8),
+            proc(101, 100, "conhost.exe", 2),
+            proc(200, 100, "cmd.exe", 1),
+            proc(201, 200, "conhost.exe", 2),
+            proc(202, 200, "node.exe", 6),
+            proc(203, 202, "cmd.exe", 1),
+            proc(204, 203, "node.exe", 5),
+            proc(205, 100, "python.exe", 0), // 零线程死亡壳不计入
+            proc(300, 999, "node.exe", 4),   // 其他树进程不计入
+        ];
+        assert_eq!(count_non_conhost_descendants(100, &with_mcp), 4);
     }
 }

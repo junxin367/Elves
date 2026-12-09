@@ -110,7 +110,11 @@ impl CodexHarness {
             Ok(_) => native_thread["name"] = json!(title),
             Err(failure) => warnings.push(format!("分支已创建，标题设置未确认：{failure}")),
         }
-        self.loaded.lock().await.insert(new_id.clone(), generation);
+        self.loaded
+            .lock()
+            .await
+            .insert(new_id.clone(), generation.clone());
+        self.touch_main_thread_loaded(&new_id, &generation).await;
         let event = json!({"method":"thread/started","params":{"thread":native_thread}});
         self.catalog.observe(&event).await;
         self.projection.write().await.ingest(event);

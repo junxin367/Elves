@@ -480,7 +480,7 @@ impl CodexHarness {
     }
 }
 
-fn safe_status(status: &Value) -> bool {
+pub(super) fn safe_status(status: &Value) -> bool {
     matches!(
         status.as_str().or_else(|| status["type"].as_str()),
         Some("idle" | "notLoaded" | "completed" | "failed" | "interrupted")

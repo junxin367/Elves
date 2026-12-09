@@ -184,6 +184,7 @@ impl CodexHarness {
             .request("thread/unsubscribe", json!({"threadId": id}), guard)
             .await;
         self.loaded.lock().await.remove(id);
+        self.idle_reclaim.lock().await.remove_main(id);
         let identity = self
             .runtime
             .read("thread/read", json!({"threadId": id, "includeTurns": false}))
@@ -244,6 +245,8 @@ impl CodexHarness {
                 .lock()
                 .await
                 .loaded(id, &connection.generation, false);
+        } else {
+            self.touch_main_thread_loaded(id, &connection.generation).await;
         }
         Ok(())
     }

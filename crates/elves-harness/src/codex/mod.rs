@@ -10,6 +10,7 @@ mod defaults;
 mod deletion;
 mod fast;
 mod forks;
+mod idle_reclaim;
 mod message_edit;
 mod naming;
 mod pins;
@@ -33,7 +34,7 @@ pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
     let _: store::Data = serde_json::from_value(value.clone())?;
     Ok(())
 }
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -99,6 +100,12 @@ pub(super) struct CodexHarness {
     queue_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     side_idle_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     side_idle: Arc<Mutex<side_idle::SideIdle>>,
+    idle_reclaim: Arc<Mutex<idle_reclaim::IdleReclaimState>>,
+    active_calls: Arc<AtomicUsize>,
+    #[cfg(test)]
+    pub(super) test_server_descendant_count: std::sync::Mutex<Option<usize>>,
+    #[cfg(test)]
+    pub(super) test_recycle_stop_count: Arc<std::sync::atomic::AtomicUsize>,
     /// 关联子智能体汇总的服务端缓存，见 subagents.rs 的 `RELATED_CACHE_TTL`。
     related_cache: Mutex<subagents::RelatedCache>,
     background_reads: crate::cache::ReadCache,
@@ -263,6 +270,12 @@ impl CodexHarness {
             queue_worker: Mutex::new(None),
             side_idle_worker: Mutex::new(None),
             side_idle: Arc::new(Mutex::new(side_idle::SideIdle::default())),
+            idle_reclaim: Arc::new(Mutex::new(idle_reclaim::IdleReclaimState::default())),
+            active_calls: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_server_descendant_count: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_recycle_stop_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             related_cache: Mutex::new(subagents::RelatedCache::default()),
             background_reads: crate::cache::ReadCache::default(),
             locks: Mutex::new(HashMap::new()),
@@ -338,6 +351,7 @@ impl CodexHarness {
                             || frame["_generation"] == service.projection.read().await.generation
                         {
                             service.side_idle.lock().await.observe(&frame);
+                            service.idle_reclaim.lock().await.observe(&frame);
                         }
                         service.observe_open_commands(&frame).await;
                         // 加载标记只属于当前独立引擎；收到卸载事件后清除旧代次记录。
@@ -495,7 +509,15 @@ impl CodexHarness {
                     loop {
                         tick.tick().await;
                         let Some(service) = weak.upgrade() else { break };
-                        if service.enabled.load(Ordering::Acquire) { service.release_idle_sides().await; }
+                        if service.enabled.load(Ordering::Acquire) {
+                            service.release_idle_sides().await;
+                            // 用户确认的两级 Codex 空闲回收：阶段 1 退订 20 分钟安全空闲主会话，
+                            // 阶段 2 在全空闲满 10 分钟且残留非 conhost 子进程时整树换代私有服务。
+                            let policy = idle_reclaim::IdleReclaimPolicy::default();
+                            service.reclaim_idle_main_threads(&policy).await;
+                            #[cfg(not(test))]
+                            service.recycle_idle_private_server(&policy).await;
+                        }
                     }
                 },
             ));
@@ -504,6 +526,7 @@ impl CodexHarness {
         let connection = self.runtime.connection().await?;
         // start 可先于排队的连接事件完成；按单调代次登记，旧连接事件不能清掉新侧边的回收记录。
         self.side_idle.lock().await.connected(&connection.generation, connection.generation_index);
+        self.idle_reclaim.lock().await.connected(&connection.generation, connection.generation_index);
         self.projection
             .write()
             .await
@@ -713,6 +736,7 @@ impl CodexHarness {
             return Err(error(409, "无法卸载当前 Codex 会话占用，请稍后重试"));
         }
         self.loaded.lock().await.remove(id);
+        self.idle_reclaim.lock().await.remove_main(id);
         self.runtime.invalidate_read(id).await;
         Ok(())
     }
@@ -1104,7 +1128,7 @@ impl CodexHarness {
             if self.connection_identity.lock().await.0 != generation {
                 return;
             }
-            let running = match self
+            let (running, is_main_thread) = match self
                 .runtime
                 .request(
                     "thread/read",
@@ -1113,9 +1137,19 @@ impl CodexHarness {
                 )
                 .await
             {
-                Ok(read) => native_execution(&read["thread"]) == NativeExecution::Running,
-                Err(_) => false,
+                Ok(read) => {
+                    let raw = &read["thread"];
+                    let running = native_execution(raw) == NativeExecution::Running;
+                    let is_main = raw["ephemeral"] != true
+                        && crate::codex_service::attached_parent_id(raw).is_none();
+                    (running, is_main)
+                }
+                Err(_) => (false, false),
             };
+            if is_main_thread && !self.is_known_side_thread(&id).await {
+                // 重启/交接继承的已加载主会话同步纳入阶段 1 空闲追踪（运行中的会话会被实时事件和状态检查保护，跑完满 20 分钟后自动退订）。
+                self.track_inherited_main_thread(&id, generation).await;
+            }
             if !running && !with_commands.contains(&id) {
                 continue;
             }
@@ -1214,6 +1248,7 @@ impl CodexHarness {
         self.runtime.shutdown().await;
         self.loaded.lock().await.clear();
         self.side_idle.lock().await.clear_loaded();
+        self.idle_reclaim.lock().await.clear();
         self.open_commands.lock().await.clear();
         // 用户要求（2026-11-21）：确认空闲后释放引擎时，Elves 私有 Codex 服务一并停止，不在后台留下没有
         // 任务的进程。只有 stop_preparation 核对 idle 后、或关停判定确认没有可继续的任务时才会调用这里。
@@ -1281,6 +1316,9 @@ impl CodexHarness {
     ) -> anyhow::Result<()> {
         let connection = self.runtime.connection().await?;
         if self.loaded.lock().await.get(id) == Some(&connection.generation) {
+            if !self.is_known_side_thread(id).await {
+                self.touch_main_thread_loaded(id, &connection.generation).await;
+            }
             crate::send_timing::set_cold_start(false);
             return Ok(());
         }
@@ -1372,8 +1410,11 @@ impl CodexHarness {
             .threads
             .insert(id.to_owned(), thread);
         loaded.insert(id.to_owned(), connection.generation.clone());
+        drop(loaded);
         if persistent_side {
             self.side_idle.lock().await.loaded(id, &connection.generation, false);
+        } else {
+            self.touch_main_thread_loaded(id, &connection.generation).await;
         }
         Ok(())
     }
@@ -1424,6 +1465,16 @@ impl CodexHarness {
         payload: Value,
         authorization: Option<&HarnessAuthorization>,
     ) -> anyhow::Result<Value> {
+        struct ActiveCallGuard(Arc<AtomicUsize>);
+        impl Drop for ActiveCallGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _active_call = (!(action == "sidebar" && payload["lightweight"] == true)).then(|| {
+            self.active_calls.fetch_add(1, Ordering::AcqRel);
+            ActiveCallGuard(self.active_calls.clone())
+        });
         if let Some(authorization) = authorization {
             authorization.check().await?;
         }
@@ -1512,6 +1563,7 @@ impl CodexHarness {
                 let lock = self.thread_lock(id).await;
                 let _serial = lock.lock().await;
                 authorization.check().await?;
+                self.idle_reclaim.lock().await.reset_server_idle();
                 self.command(action, payload, authorization).await
             }
         }?;

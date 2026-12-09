@@ -1344,10 +1344,9 @@ impl CodexHarness {
             // 新会话的 Fast 仅取本次草稿；后续新会话仍默认关闭，不继承全局或其它会话。
             initial_settings["fastMode"] = json!(payload["fastMode"] == true);
             self.remember_settings(&id, &initial_settings).await?;
-            self.loaded.lock().await.insert(
-                id.clone(),
-                self.runtime.connection().await?.generation.clone(),
-            );
+            let generation = self.runtime.connection().await?.generation.clone();
+            self.loaded.lock().await.insert(id.clone(), generation.clone());
+            self.touch_main_thread_loaded(&id, &generation).await;
         }
         // 派发首轮前先登记 owner，避免极速快回合先于外层 accepted("create") 结束而丢弃首轮终态标记。
         authorization

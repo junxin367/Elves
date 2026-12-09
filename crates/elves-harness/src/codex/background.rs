@@ -202,6 +202,42 @@ impl CodexHarness {
         Ok(result)
     }
 
+    /// 供主会话空闲退订使用的轻量后台终端存在性检查（limit=1，不拉起新引擎）：
+    /// - `Some(true)`：明确存在运行中后台终端，必须阻止退订；
+    /// - `Some(false)`：明确无运行中后台终端（或旧引擎不支持此方法且本地 `open_commands` 已核对无未结束命令）；
+    /// - `None`：连接失活、超时或查询异常，调用方按 fail-closed 保守跳过。
+    pub(super) async fn existing_thread_has_background_terminals(
+        &self,
+        thread: &str,
+        generation: &str,
+        request_timeout: Duration,
+    ) -> Option<bool> {
+        let connection = self.runtime.existing_task_connection().await?;
+        if connection.generation != generation {
+            return None;
+        }
+        let reply = tokio::time::timeout(
+            request_timeout,
+            connection.request(
+                "thread/backgroundTerminals/list",
+                json!({"threadId": thread, "limit": 1, "cursor": Value::Null}),
+                None,
+            ),
+        )
+        .await
+        .ok()?;
+        match reply {
+            Ok(page) => page["data"].as_array().map(|rows| !rows.is_empty()),
+            Err(err) => {
+                let text = format!("{err:#}");
+                let unsupported = text.contains("-32601")
+                    || text.to_ascii_lowercase().contains("method not found")
+                    || text.contains("不支持此方法");
+                unsupported.then_some(false)
+            }
+        }
+    }
+
     async fn background_terminals(
         &self,
         thread: &str,

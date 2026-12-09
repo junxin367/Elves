@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -98,15 +98,34 @@ pub(super) struct Connection {
     pub user_agent: OnceLock<String>,
     pub(super) codex_home: Option<PathBuf>,
     transport: ServiceTransport,
-    /// 私有服务身份；断线后仍保留，关停判定据此区分“私有服务状态未知”与“stdio 子进程断开”。
-    server: Option<crate::codex_server::PrivateServer>,
+    /// 私有服务身份；断线后仍保留，关停判定与空闲换代据此识别私有服务进程与代次。
+    pub(super) server: Option<crate::codex_server::PrivateServer>,
     alive: Arc<AtomicBool>,
     stdin: mpsc::Sender<WriteFrame>,
     write_gate: Mutex<()>,
     pending: Pending,
     next_id: AtomicU64,
+    active_ops: AtomicUsize,
     new_thread_metadata: Mutex<HashMap<String, Instant>>,
     reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+struct ConnectionOpGuard {
+    connection: Arc<Connection>,
+}
+
+impl std::ops::Deref for ConnectionOpGuard {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.connection
+    }
+}
+
+impl Drop for ConnectionOpGuard {
+    fn drop(&mut self) {
+        self.connection.active_ops.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Drop for Connection {
@@ -149,6 +168,30 @@ impl Runtime {
 
     pub async fn connection(&self) -> anyhow::Result<Arc<Connection>> {
         let mut current = self.connection.lock().await;
+        self.ensure_connection_locked(&mut current).await
+    }
+
+    async fn connection_for_op(&self) -> anyhow::Result<ConnectionOpGuard> {
+        let mut current = self.connection.lock().await;
+        let connection = self.ensure_connection_locked(&mut current).await?;
+        connection.active_ops.fetch_add(1, Ordering::AcqRel);
+        Ok(ConnectionOpGuard { connection })
+    }
+
+    async fn existing_connection_for_op(&self, generation: &str) -> Option<ConnectionOpGuard> {
+        let current = self.connection.lock().await;
+        let connection = current
+            .as_ref()
+            .filter(|c| c.generation == generation && c.alive.load(Ordering::Acquire))?
+            .clone();
+        connection.active_ops.fetch_add(1, Ordering::AcqRel);
+        Some(ConnectionOpGuard { connection })
+    }
+
+    async fn ensure_connection_locked(
+        &self,
+        current: &mut Option<Arc<Connection>>,
+    ) -> anyhow::Result<Arc<Connection>> {
         if let Some(connection) = current.as_ref().filter(|c| c.alive.load(Ordering::Acquire)) {
             return Ok(connection.clone());
         }
@@ -277,6 +320,7 @@ impl Runtime {
             write_gate: Mutex::new(()),
             pending,
             next_id: AtomicU64::new(1),
+            active_ops: AtomicUsize::new(0),
             new_thread_metadata: Mutex::new(HashMap::new()),
             reader: Mutex::new(Some(reader)),
         });
@@ -314,7 +358,7 @@ impl Runtime {
         params: Value,
         guard: Option<&dyn ServiceDispatchGuard>,
     ) -> anyhow::Result<Value> {
-        let connection = self.connection().await?;
+        let connection = self.connection_for_op().await?;
         execution::transport(connection.transport.execution_label(), method, guard.is_some());
         if guard.is_some()
             && let Some(id) = params["threadId"].as_str()
@@ -332,7 +376,7 @@ impl Runtime {
     }
 
     pub async fn read(&self, method: &str, params: Value) -> anyhow::Result<Value> {
-        let connection = self.connection().await?;
+        let connection = self.connection_for_op().await?;
         execution::transport(connection.transport.execution_label(), method, false);
         let scope = params["threadId"].as_str().unwrap_or_else(|| {
             if method == "skills/list" {
@@ -355,7 +399,7 @@ impl Runtime {
         params: Value,
         guard: &dyn ServiceDispatchGuard,
     ) -> anyhow::Result<Value> {
-        let connection = self.connection().await?;
+        let connection = self.connection_for_op().await?;
         execution::transport(connection.transport.execution_label(), method, true);
         // 临时侧边会话只属于创建它的引擎，断线后不能把旧写入交给新进程或自动 resume。
         if connection.generation != generation {
@@ -373,9 +417,7 @@ impl Runtime {
     pub(super) async fn idle_side_request(&self, generation: &str, id: &str,
         guard: Option<&dyn ServiceDispatchGuard>) -> anyhow::Result<Option<Value>> {
         // 仅供已核对安全空闲的服务自有侧边使用；不能为了后台回收启动新引擎或复用设备写入授权。
-        let connection = self.connection.lock().await.clone()
-            .filter(|connection| connection.generation == generation && connection.alive.load(Ordering::Acquire));
-        let Some(connection) = connection else { return Ok(None) };
+        let Some(connection) = self.existing_connection_for_op(generation).await else { return Ok(None) };
         let method = if guard.is_some() { "thread/unsubscribe" } else { "thread/read" };
         execution::transport(connection.transport.execution_label(), method, guard.is_some());
         let result = connection.request(method, json!({"threadId":id,"includeTurns":false}), guard).await;
@@ -384,10 +426,120 @@ impl Runtime {
     }
 
     pub(super) async fn idle_side_goal(&self, generation: &str, id: &str) -> anyhow::Result<Option<Value>> {
-        let connection = self.connection.lock().await.clone()
-            .filter(|connection| connection.generation == generation && connection.alive.load(Ordering::Acquire));
-        let Some(connection) = connection else { return Ok(None) };
+        let Some(connection) = self.existing_connection_for_op(generation).await else { return Ok(None) };
         connection.request("thread/goal/get", json!({"threadId":id}), None).await.map(Some)
+    }
+
+    /// 只读查询当前指定代次存活连接中已加载的全部原生线程 ID；绝不为后台空闲回收自动拉起或重连引擎。
+    pub(super) async fn existing_loaded_list(
+        &self,
+        generation: &str,
+        request_timeout: Duration,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        let Some(connection) = self.existing_connection_for_op(generation).await else {
+            return Ok(None);
+        };
+        let mut loaded_ids = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cursors = HashSet::new();
+        let mut params = json!({"limit": 100});
+        loop {
+            let page = tokio::time::timeout(
+                request_timeout,
+                connection.request("thread/loaded/list", params.clone(), None),
+            )
+            .await
+            .context("查询私有 Codex 已加载线程超时")??;
+            if !connection.alive.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let rows = page["data"]
+                .as_array()
+                .context("私有 Codex 已加载会话列表格式无效")?;
+            for row in rows {
+                let Some(id) = row
+                    .as_str()
+                    .or_else(|| row["id"].as_str())
+                    .or_else(|| row["threadId"].as_str())
+                    .filter(|id| !id.is_empty())
+                else {
+                    bail!("私有 Codex 已加载会话列表包含无效 ID");
+                };
+                if seen.insert(id.to_owned()) {
+                    loaded_ids.push(id.to_owned());
+                }
+            }
+            let Some(cursor) = page["nextCursor"]
+                .as_str()
+                .filter(|cursor| !cursor.is_empty())
+            else {
+                return Ok(Some(loaded_ids));
+            };
+            anyhow::ensure!(
+                cursors.insert(cursor.to_owned()),
+                "私有 Codex 已加载会话分页游标重复"
+            );
+            params["cursor"] = json!(cursor);
+        }
+    }
+
+    /// 原子换代回收全空闲的私有 Codex 服务：
+    /// 在持有 `self.connection` 锁的同一临界区内二次核对代次、服务身份与零在途 RPC，
+    /// 随后断开连接并经 `stop_fn` 整树终止旧 `codex.exe` 及其残留 MCP 后代，
+    /// 彻底阻断 `poll_health()` 或并发请求在关闭窗口抢连到旧 socket；且不写入 3s `retry_after`，
+    /// 释放锁后即可无感建立全新 0-MCP 连接。
+    pub(super) async fn recycle_private_server<F>(
+        &self,
+        expected_generation: &str,
+        expected_server_generation: &str,
+        stop_fn: F,
+    ) -> anyhow::Result<bool>
+    where
+        F: FnOnce(&crate::codex_server::PrivateServer) -> anyhow::Result<()> + Send + 'static,
+    {
+        let mut current = self.connection.lock().await;
+        let matches = current.as_ref().is_some_and(|c| {
+            c.alive.load(Ordering::Acquire)
+                && c.generation == expected_generation
+                && c.transport == ServiceTransport::PrivateServer
+                && c.server
+                    .as_ref()
+                    .is_some_and(|s| s.generation == expected_server_generation)
+        });
+        if !matches {
+            return Ok(false);
+        }
+        {
+            let conn = current.as_ref().expect("just checked connection present");
+            if conn.active_ops.load(Ordering::Acquire) > 0 {
+                return Ok(false);
+            }
+            let mut pending = conn.pending.lock().await;
+            pending.retain(|_, req| !req.reply.is_closed());
+            if !pending.is_empty() {
+                return Ok(false);
+            }
+        }
+        let connection = current.take().expect("just checked connection present");
+        let server = connection
+            .server
+            .clone()
+            .expect("PrivateServer transport must carry PrivateServer metadata");
+        connection.alive.store(false, Ordering::Release);
+        connection.pending.lock().await.clear();
+        if let Some(reader) = connection.reader.lock().await.take() {
+            reader.abort();
+            let _ = reader.await;
+        }
+        self.reads.clear().await;
+        self.health.lock().await.take();
+        *self.retry_after.lock().await = None;
+        let stop_res = tokio::task::spawn_blocking(move || stop_fn(&server))
+            .await
+            .context("私有 Codex 服务空闲回收任务异常退出")?;
+        drop(current);
+        stop_res?;
+        Ok(true)
     }
 
     pub(super) async fn external_thread_writer(
@@ -407,7 +559,7 @@ impl Runtime {
         owned: &HashMap<String, String>,
     ) -> anyhow::Result<HashMap<String, bool>> {
         if ids.is_empty() { return Ok(HashMap::new()); }
-        let connection = self.connection().await?;
+        let connection = self.connection_for_op().await?;
         let mut result = HashMap::new();
         // 用户要求列表也显示外部占用；同一批只枚举一次私有服务归属，不能逐行发 RPC。
         let mut unchecked = Vec::new();
@@ -498,11 +650,8 @@ impl Runtime {
         guard: &dyn ServiceDispatchGuard,
     ) -> anyhow::Result<()> {
         let connection = self
-            .connection
-            .lock()
+            .existing_connection_for_op(generation)
             .await
-            .clone()
-            .filter(|c| c.generation == generation && c.alive.load(Ordering::Acquire))
             .context("审批所属的执行引擎已断开，请刷新会话")?;
         execution::transport(
             connection.transport.execution_label(),
@@ -588,7 +737,7 @@ impl Runtime {
     }
 
     pub async fn check_health(&self) -> anyhow::Result<()> {
-        let connection = self.connection().await?;
+        let connection = self.connection_for_op().await?;
         let mut health = self.health.lock().await;
         // 用户要求服务健康不依赖桌面注入；5 秒内复用探测结果，限制每分钟最多 12 次只读 RPC，
         // 单次最多等 3 秒；不 resume 会话或发送消息，也不以普通读取缓存冒充引擎可用。
