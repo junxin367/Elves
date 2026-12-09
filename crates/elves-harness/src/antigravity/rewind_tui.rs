@@ -4,6 +4,9 @@
 //! - 每次 `statusLine` 回调写入独立原子命名文件，彻底消除 Windows 轮询读取与 `[IO.File]::Replace` 的共享锁冲突；
 //! - 严格校验 `Rewind Conversation` 面板停留在 `> (current)`、目标末条消息摘要匹配且单次上移选中目标项后才确认回车，并结合排空窗口与终态稳态确认区分多轮原位回退与单轮清空新会话。
 
+mod picker;
+
+use picker::{Candidate, Evidence, Focus, Target};
 use super::acp::EnvConfig;
 #[cfg(windows)]
 use super::quota_tui::ProcessJob;
@@ -17,6 +20,7 @@ use base64::Engine;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +28,12 @@ use std::time::{Duration, Instant};
 const INIT_TIMEOUT: Duration = Duration::from_secs(25);
 const PICKER_TIMEOUT: Duration = Duration::from_secs(10);
 const SELECT_TIMEOUT: Duration = Duration::from_secs(4);
+// 与实际 PTY 尺寸共用，中文宽字符和光标定位必须落在与官方终端相同的单元格上。
+const ROWS: NonZeroU16 = NonZeroU16::new(40).unwrap();
+const COLS: NonZeroU16 = NonZeroU16::new(160).unwrap();
+// 连续观察同一候选至少 120ms 再操作；300ms 仍读不全时每阶段最多请求一次无按键重绘。
+const PICKER_SETTLE: Duration = Duration::from_millis(120);
+const PICKER_REDRAW_AFTER: Duration = Duration::from_millis(300);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 // 用户要求（2026-12-03）优化 Antigravity 历史消息编辑响应速度：
 // Windows 本机切换至原生 `elves.exe --agy-statusline-sink` 后单次回调耗时由 300–800ms 降至 ~10ms，
@@ -184,9 +194,8 @@ fn run_blocking(
         config,
         thread_id,
         native_id,
-        cwd,
-        linux_cwd,
         occupancy_lease,
+        |directory| build_command(config, native_id, cwd, linux_cwd, directory),
     ) {
         Ok(terminal) => terminal,
         Err(err) => {
@@ -587,6 +596,29 @@ fn build_command(
     Ok((cmd, uses_native_sink))
 }
 
+struct RewindOutput {
+    recent: Vec<u8>,
+    screen: vt100::Parser,
+}
+
+impl RewindOutput {
+    fn new() -> Self {
+        Self {
+            recent: Vec::new(),
+            screen: vt100::Parser::new(ROWS, COLS, 0),
+        }
+    }
+
+    fn process(&mut self, chunk: &[u8]) {
+        // 用户要求：菜单按屏幕位置读取。VT 状态自进程启动起连续保存，跨读块的光标指令和 UTF-8 不能拆开解码。
+        self.screen.process(chunk);
+        self.recent.extend_from_slice(chunk);
+        if self.recent.len() > MAX_OUTPUT {
+            self.recent.drain(..self.recent.len() - MAX_OUTPUT);
+        }
+    }
+}
+
 struct RewindTerminal {
     config: EnvConfig,
     thread_id: String,
@@ -595,7 +627,7 @@ struct RewindTerminal {
     child: Box<dyn Child + Send + Sync>,
     master: Option<Box<dyn MasterPty + Send>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    output: Arc<Mutex<Vec<u8>>>,
+    output: Arc<Mutex<RewindOutput>>,
     reader: Option<std::thread::JoinHandle<()>>,
     directory: tempfile::TempDir,
     #[cfg(windows)]
@@ -612,9 +644,8 @@ impl RewindTerminal {
         config: &EnvConfig,
         thread_id: &str,
         native_id: &str,
-        cwd: &str,
-        linux_cwd: &str,
         occupancy_lease: Option<super::OwnedSessionLease>,
+        command: impl FnOnce(&Path) -> anyhow::Result<(CommandBuilder, bool)>,
     ) -> anyhow::Result<Self> {
         let lease = super::agy_update::lease(config);
         let directory = tempfile::Builder::new()
@@ -623,21 +654,15 @@ impl RewindTerminal {
         // 全程无窗口运行：Windows 通过 ConPTY、Unix 通过 PTY 启动官方 CLI，禁止可见终端弹窗。
         let pair = portable_pty::native_pty_system()
             .openpty(PtySize {
-                rows: 40,
-                cols: 160,
+                rows: ROWS.get(),
+                cols: COLS.get(),
                 pixel_width: 0,
                 pixel_height: 0,
             })
             .context("无法创建 AGY /rewind 后台伪终端")?;
         let mut reader = pair.master.try_clone_reader()?;
         let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
-        let (command, uses_native_sink) = build_command(
-            config,
-            native_id,
-            cwd,
-            linux_cwd,
-            directory.path(),
-        )?;
+        let (command, uses_native_sink) = command(directory.path())?;
         let mut child = pair
             .slave
             .spawn_command(command)
@@ -656,7 +681,7 @@ impl RewindTerminal {
                 return Err(error);
             }
         };
-        let output = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::new(Mutex::new(RewindOutput::new()));
         let (sink, input) = (output.clone(), writer.clone());
         let pump = std::thread::Builder::new()
             .name("agy-rewind-output".into())
@@ -676,12 +701,7 @@ impl RewindTerminal {
                     if tail.len() > 3 {
                         tail.drain(..tail.len() - 3);
                     }
-                    let mut bytes = sink.lock().unwrap_or_else(|e| e.into_inner());
-                    bytes.extend_from_slice(&chunk[..n]);
-                    if bytes.len() > MAX_OUTPUT {
-                        let extra = bytes.len() - MAX_OUTPUT;
-                        bytes.drain(..extra);
-                    }
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).process(&chunk[..n]);
                 }
             });
         let reader = match pump {
@@ -755,32 +775,60 @@ impl RewindTerminal {
     }
 
     fn plain_output(&self) -> String {
-        strip_ansi(&self.output.lock().unwrap_or_else(|e| e.into_inner()))
+        strip_ansi(&self.output.lock().unwrap_or_else(|e| e.into_inner()).recent)
     }
 
     fn clear_output(&self) {
-        self.output.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // 仅清空用于错误和回退完成检测的阶段增量，不清除终端可见画面。
+        self.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recent
+            .clear();
+    }
+
+    fn candidate(&self) -> Option<Candidate> {
+        let screen = self
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .screen
+            .screen()
+            .contents();
+        Candidate::read(&screen)
+    }
+
+    fn resize(&self, cols: NonZeroU16) {
+        if let Some(master) = self.master.as_ref() {
+            // 不持有读线程的屏幕锁调用 ConPTY：resize 期间子进程仍需排空输出。
+            let old = {
+                let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+                let old = output.screen.screen().size().1;
+                output.screen.set_size(ROWS, cols);
+                old
+            };
+            let size = PtySize {
+                rows: ROWS.get(),
+                cols: cols.get(),
+                pixel_width: 0,
+                pixel_height: 0,
+            };
+            if master.resize(size).is_err() {
+                self.output
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .screen
+                    .set_size(ROWS, old);
+            }
+        }
     }
 
     /// 触发一次无按键副作用的伪终端尺寸抖动（160 -> 159 -> 160），
     /// 迫使 Windows ConPTY / 官方 TUI 退出差量缓存并全量重绘当前主输入区横线（`────`）。
     fn trigger_redraw_resize(&self) {
-        let Some(master) = self.master.as_ref() else {
-            return;
-        };
-        let _ = master.resize(PtySize {
-            rows: 40,
-            cols: 159,
-            pixel_width: 0,
-            pixel_height: 0,
-        });
+        self.resize(NonZeroU16::new(COLS.get() - 1).unwrap());
         std::thread::sleep(Duration::from_millis(30));
-        let _ = master.resize(PtySize {
-            rows: 40,
-            cols: 160,
-            pixel_width: 0,
-            pixel_height: 0,
-        });
+        self.resize(COLS);
     }
 
     fn wsl_directory(&self) -> String {
@@ -920,9 +968,89 @@ impl RewindTerminal {
         );
     }
 
+    fn wait_for_candidate(
+        &mut self,
+        target: &Target,
+        opened: Option<&Candidate>,
+    ) -> anyhow::Result<Candidate> {
+        let (focus, phase, timeout) = if opened.is_some() {
+            (Focus::Last, "select_last", SELECT_TIMEOUT)
+        } else {
+            (Focus::Current, "open_picker", PICKER_TIMEOUT)
+        };
+        let started = Instant::now();
+        let mut observed = None;
+        let mut changed_at = started;
+        let mut redrawn = false;
+        loop {
+            self.check_alive("核对 /rewind 面板", true)
+                .inspect_err(|_| {
+                    self.log_phase(
+                        phase,
+                        Some("failed"),
+                        Some(started.elapsed()),
+                        None,
+                        Some("AGY 后台 TUI 在核对回退目标时退出或回调失败"),
+                    );
+                })?;
+            let candidate = self.candidate().filter(|c| c.focus == focus);
+            let now = Instant::now();
+            if candidate != observed {
+                observed = candidate;
+                changed_at = now;
+            }
+            let settled = now.duration_since(changed_at) >= PICKER_SETTLE;
+            let evidence = observed
+                .as_ref()
+                .map_or(Evidence::Incomplete, |c| target.compare(c));
+            if let Some(row) = observed.take_if(|row| {
+                settled
+                    && evidence == Evidence::Matches
+                    && opened.is_none_or(|first| first.same_entry(row))
+            }) {
+                return Ok(row);
+            }
+            if now.duration_since(started) >= timeout {
+                let _ = self.send(b"\x1b");
+                let (outcome, reason) = if settled && evidence == Evidence::Different {
+                    (
+                        "mismatch",
+                        "Antigravity /rewind 面板中的末条消息与预期编辑目标不一致，未执行回退",
+                    )
+                } else if focus == Focus::Current
+                    && observed.is_none()
+                    && is_no_rewindable_messages(&self.plain_output())
+                {
+                    ("empty", "Antigravity 原生会话没有可回退的历史消息")
+                } else {
+                    (
+                        "unconfirmed",
+                        "无法确认 Antigravity /rewind 面板的最后一条消息，未执行回退",
+                    )
+                };
+                self.log_phase(
+                    phase,
+                    Some(outcome),
+                    Some(started.elapsed()),
+                    None,
+                    Some(reason),
+                );
+                bail!("{reason}");
+            }
+            if !redrawn && now.duration_since(started) >= PICKER_REDRAW_AFTER {
+                // 缺帧时仅刷新画面，不再发方向键或回车；重绘后重新观察候选是否稳定。
+                self.trigger_redraw_resize();
+                observed = None;
+                changed_at = Instant::now();
+                redrawn = true;
+            }
+            std::thread::sleep(self.poll_interval());
+        }
+    }
+
     fn execute(mut self, native_id: &str, expected_text: &str) -> anyhow::Result<RewindOutcome> {
         let execute_started = Instant::now();
-        let expected_snippet = expected_rewind_snippet_pair(expected_text);
+        let target = Target::new(expected_text);
         // 阶段 1：等待目标会话恢复并进入空闲可交互态（含带待审阅 Artifact 时的 `reviewing`）；
         // 若首次在 TUI 打开该目录触发信任提示，按确认继续。
         let init_started = Instant::now();
@@ -1006,6 +1134,9 @@ impl RewindTerminal {
             }
             std::thread::sleep(self.poll_interval());
         }
+        if self.candidate().is_some() {
+            bail!("无法确认 Antigravity 处于命令输入状态，未执行回退");
+        }
         self.clear_output();
         if let Err(err) = self.send(b"\x15/rewind\r") {
             self.log_phase(
@@ -1017,58 +1148,7 @@ impl RewindTerminal {
             );
             return Err(err);
         }
-        let picker_deadline = Instant::now() + PICKER_TIMEOUT;
-        loop {
-            if let Err(err) = self.check_alive("打开 /rewind 面板", true) {
-                self.log_phase(
-                    "open_picker",
-                    Some("failed"),
-                    Some(picker_started.elapsed()),
-                    None,
-                    Some("AGY 后台 TUI 在打开 /rewind 面板阶段退出或回调失败"),
-                );
-                return Err(err);
-            }
-            let plain = self.plain_output();
-            if is_no_rewindable_messages(&plain) {
-                let _ = self.send(b"\x1b");
-                self.log_phase(
-                    "open_picker",
-                    Some("failed"),
-                    Some(picker_started.elapsed()),
-                    None,
-                    Some("Antigravity 原生会话没有可回退的历史消息"),
-                );
-                bail!("Antigravity 原生会话没有可回退的历史消息");
-            }
-            if is_rewind_picker_at_current(&plain) {
-                if !expected_snippet.is_empty()
-                    && !picker_last_entry_matches(&plain, &expected_snippet)
-                {
-                    let _ = self.send(b"\x1b");
-                    self.log_phase(
-                        "open_picker",
-                        Some("failed"),
-                        Some(picker_started.elapsed()),
-                        None,
-                        Some("Antigravity /rewind 面板末条消息与预期编辑目标不一致"),
-                    );
-                    bail!("Antigravity /rewind 面板中的末条消息与预期编辑目标不一致，已取消回退");
-                }
-                break;
-            }
-            if Instant::now() >= picker_deadline {
-                self.log_phase(
-                    "open_picker",
-                    Some("timeout"),
-                    Some(picker_started.elapsed()),
-                    None,
-                    Some("打开 /rewind 选择面板超时"),
-                );
-                bail!("未能在 Antigravity TUI 中打开 /rewind 选择面板");
-            }
-            std::thread::sleep(self.poll_interval());
-        }
+        let opened = self.wait_for_candidate(&target, None)?;
 
         // 阶段 3：上移一次选中最后一条用户消息，核对光标已离开 `> (current)` 且命中目标消息后再回车确认。
         let select_started = Instant::now();
@@ -1083,35 +1163,7 @@ impl RewindTerminal {
             );
             return Err(err);
         }
-        let select_deadline = Instant::now() + SELECT_TIMEOUT;
-        loop {
-            if let Err(err) = self.check_alive("选择末条消息", true) {
-                self.log_phase(
-                    "select_last",
-                    Some("failed"),
-                    Some(select_started.elapsed()),
-                    None,
-                    Some("AGY 后台 TUI 在选择末条消息阶段退出或回调失败"),
-                );
-                return Err(err);
-            }
-            let plain = self.plain_output();
-            if is_rewind_selection_moved_off_current(&plain, &expected_snippet) {
-                break;
-            }
-            if Instant::now() >= select_deadline {
-                let _ = self.send(b"\x1b");
-                self.log_phase(
-                    "select_last",
-                    Some("timeout"),
-                    Some(select_started.elapsed()),
-                    None,
-                    Some("选中目标最后一条用户消息超时"),
-                );
-                bail!("未能在 /rewind 面板中选中目标最后一条用户消息，已取消回退");
-            }
-            std::thread::sleep(self.poll_interval());
-        }
+        let selected = self.wait_for_candidate(&target, Some(&opened))?;
 
         // 阶段 4：排空在途旧回调后回车确认官方 `/rewind`，通过严格更新的 statusLine 与稳态窗口区分原位回退与单轮清空。
         let confirm_started = Instant::now();
@@ -1128,6 +1180,13 @@ impl RewindTerminal {
                 return Err(err);
             }
         };
+        // 用户要求：即使之前选中过目标，排空回调期间光标或文字发生变化也不得按确认回车。
+        if self.candidate().as_ref() != Some(&selected) {
+            let _ = self.send(b"\x1b");
+            let reason = "无法再次确认 Antigravity /rewind 选中的末条消息，未执行回退";
+            self.log_phase("confirm", Some("unconfirmed"), Some(confirm_started.elapsed()), None, Some(reason));
+            bail!("{reason}");
+        }
         self.clear_output();
         if let Err(err) = self.send(b"\r") {
             self.log_phase(
@@ -1158,7 +1217,7 @@ impl RewindTerminal {
                 return Err(err);
             }
             let plain = self.plain_output();
-            let picker_open = is_rewind_picker_open(&plain);
+            let picker_open = self.candidate().is_some() || is_rewind_picker_open(&plain);
             let prompt_ready = !picker_open && is_rewind_completed_prompt(&plain);
             let confirm_diag = if let Some((value, token)) = self.snapshot() {
                 let is_fresh = before_confirm
@@ -1362,65 +1421,6 @@ fn compact_text(plain: &str) -> String {
         .collect()
 }
 
-/// `/rewind` 列表与光标选中校验使用的双层结构化指纹：
-/// - `primary`：主指纹（最多 24 个非空白字符）；当首行是低熵固定标头或短句首 `/skill` 时向下拼入后续非空行以区分连续同技能/同代码片段轮次；
-/// - `first_line_fallback`：仅当确实拼入了后续行（`primary != first_line_compact`）且首行非空时保留首行最多 24 字符，
-///   在官方 `agy /rewind` 对多行消息单行截断（如 `/fai-ops ... (1m ago)`、`/x (1m ago)`）或多行折叠窄截断（如 `/fai-ops > [AI] 关键报错... (1m ago)`）时
-///   配合截断/时间戳边界匹配，同时跳过无边界短前缀避免连续同 `/skill` 不同引用碰撞。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RewindSnippet {
-    primary: String,
-    first_line_fallback: Option<String>,
-}
-
-impl RewindSnippet {
-    fn is_empty(&self) -> bool {
-        self.primary.is_empty()
-    }
-}
-
-/// 从待编辑用户消息首行提取结构化 `/rewind` 匹配指纹：
-/// 兼容「引用在前」的极短来源前缀（如 `> [AI] ...` 或 `` `path:L1-L2` ``）；
-/// 当首行仅为低熵固定围栏、`> [角色] 代码片段` 标头，或较短的句首 `/skill` 命令（不足 24 个非空白字符）时，
-/// 向下拼入紧随非空行提升连续代码引用及同技能带不同引用轮次的区分度，同时保留首行回退指纹以兼容 TUI 单行截断展示。
-fn expected_rewind_snippet_pair(expected_text: &str) -> RewindSnippet {
-    let mut non_empty = expected_text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    let Some(first_line) = non_empty.next() else {
-        return RewindSnippet {
-            primary: String::new(),
-            first_line_fallback: None,
-        };
-    };
-    let is_low_entropy_header = first_line.starts_with("```")
-        || (first_line.starts_with("> [") && first_line.ends_with("代码片段"));
-    let first_line_raw = compact_text(first_line);
-    let first_line_compact: String = first_line_raw.chars().take(24).collect();
-    let mut combined = first_line_raw;
-    if is_low_entropy_header || (first_line.starts_with('/') && combined.chars().count() < 24) {
-        for next_line in non_empty {
-            if combined.chars().count() >= 24 {
-                break;
-            }
-            combined.push_str(&compact_text(next_line));
-        }
-    }
-    let primary: String = combined.chars().take(24).collect();
-    let first_line_fallback =
-        (!first_line_compact.is_empty() && primary != first_line_compact).then_some(first_line_compact);
-    RewindSnippet {
-        primary,
-        first_line_fallback,
-    }
-}
-
-#[cfg(test)]
-fn expected_rewind_snippet(expected_text: &str) -> String {
-    expected_rewind_snippet_pair(expected_text).primary
-}
-
 fn last_current_is_selected(compact: &str) -> bool {
     let Some(pos) = compact.rfind("(current)") else {
         return false;
@@ -1448,102 +1448,6 @@ fn is_rewind_picker_at_current(plain: &str) -> bool {
     let tail = &compact[current_pos + ">(current)".len()..];
     head.contains("rewindconversation")
         && (tail.contains("enterselect") || tail.contains("esccancel"))
-}
-
-/// 在已去空白文本 `haystack` 中检查 `primary` 的带截断省略号前缀（字符长度覆盖 `min_chars..primary_chars`，
-/// 涵盖单行截断 `len == fl_chars` 与多行折叠窄截断 `fl_chars < len < primary_chars`，同时兼容 ASCII `...` 与 Unicode `…`）。
-fn has_truncated_primary_prefix(
-    haystack: &str,
-    prefix_marker: &str,
-    primary: &str,
-    min_chars: usize,
-) -> bool {
-    let mut char_count = 0usize;
-    for (byte_idx, _) in primary.char_indices() {
-        if char_count >= min_chars && byte_idx > 0 {
-            let p = &primary[..byte_idx];
-            if haystack.contains(&format!("{prefix_marker}{p}..."))
-                || haystack.contains(&format!("{prefix_marker}{p}…"))
-            {
-                return true;
-            }
-        }
-        char_count += 1;
-    }
-    false
-}
-
-fn picker_last_entry_matches(plain: &str, snippet: &RewindSnippet) -> bool {
-    if snippet.is_empty() {
-        return true;
-    }
-    let compact = compact_text(plain);
-    let Some(current_pos) = compact.rfind(">(current)") else {
-        return false;
-    };
-    // 仅检验 `> (current)` 之前紧邻的末条候选项窗口（最多回溯 260 字符），防止较早轮次同名内容误放行。
-    let before = &compact[..current_pos];
-    let tail_window: String = before
-        .chars()
-        .rev()
-        .take(260)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if tail_window.contains(&snippet.primary) {
-        return true;
-    }
-    // 未拼入后续行的常规首行继续沿用 12 字符阶梯兜底；
-    // 已拼入后续行的低熵/短 `/skill` 指纹跳过无边界 12 字符短前缀（防止连续同 `/skill` 未截断碰撞），
-    // 改为先检查单行时间戳边界 `{fl}(`，再按字符边界枚举 `fl_chars..primary_chars` 的带省略号截断前缀（兼容 `...` 与 `…`）。
-    if let Some(ref fl) = snippet.first_line_fallback {
-        if tail_window.contains(&format!("{fl}(")) {
-            return true;
-        }
-        return has_truncated_primary_prefix(
-            &tail_window,
-            "",
-            &snippet.primary,
-            fl.chars().count(),
-        );
-    }
-    let mid_prefix: String = snippet.primary.chars().take(12).collect();
-    tail_window.contains(&mid_prefix)
-}
-
-fn is_rewind_selection_moved_off_current(plain: &str, snippet: &RewindSnippet) -> bool {
-    let compact = compact_text(plain);
-    if compact.is_empty() || last_current_is_selected(&compact) {
-        return false;
-    }
-    if !snippet.is_empty() {
-        // 选中末条消息后，光标标记 `>` 紧邻目标消息前缀：优先完整 24 字符主指纹。
-        let needle = format!(">{}", snippet.primary);
-        if compact.contains(&needle) {
-            return true;
-        }
-        // 已拼入后续行的低熵/短 `/skill` 指纹跳过无边界 12/8 短前缀（防止连续同 `/skill` 不同引用在多行折叠下误碰），
-        // 改为先检查单行时间戳边界 `>{fl}(`，再按字符边界枚举 `fl_chars..primary_chars` 的带省略号截断前缀（兼容 `...` 与 `…`）。
-        if let Some(ref fl) = snippet.first_line_fallback {
-            if compact.contains(&format!(">{fl}(")) {
-                return true;
-            }
-            return has_truncated_primary_prefix(
-                &compact,
-                ">",
-                &snippet.primary,
-                fl.chars().count(),
-            );
-        }
-        let mid_prefix: String = snippet.primary.chars().take(12).collect();
-        let short_prefix: String = snippet.primary.chars().take(8).collect();
-        let mid_needle = format!(">{mid_prefix}");
-        let short_needle = format!(">{short_prefix}");
-        return compact.contains(&mid_needle) || compact.contains(&short_needle);
-    }
-    // 纯图片无正文消息时：要求出现非 `> (current)` 的选中光标且不是纯状态栏刷新。
-    plain.contains('>') && compact != "elves-rewind"
 }
 
 /// 判断官方 `agy` TUI `statusLine.agent_state` 是否处于可接收 `/rewind` 或已完成回退的空闲交互态：
@@ -1624,18 +1528,20 @@ mod tests {
         let trust = "Accessing workspace:\nDo you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit";
         assert!(is_workspace_trust_prompt(trust));
 
-        let snippet = expected_rewind_snippet_pair("Overwrite probe.txt with exact text v2");
-        let wrong_snippet = expected_rewind_snippet_pair("Remember codeword ALPHA-111.");
-        let opened = " Rewind Conversation   Remember codeword ALPHA-111. (7m ago)   Overwrite probe.txt with exact text v2 ... (6m ago) · 1 file changed +1 -1 > (current) Keyboard: ↑/↓ Navigate  enter Select  esc Cancel";
-        assert!(is_rewind_picker_at_current(opened));
-        assert!(picker_last_entry_matches(opened, &snippet));
-        assert!(!is_rewind_selection_moved_off_current(opened, &snippet));
-        assert!(!is_rewind_completed_prompt(opened));
-
-        let moved_up = " > Overwrite probe.txt with exact text v2 ...   (current) Auto mode: edits & safe commands auto-approved";
-        assert!(!is_rewind_picker_at_current(moved_up));
-        assert!(is_rewind_selection_moved_off_current(moved_up, &snippet));
-        assert!(!is_rewind_selection_moved_off_current(moved_up, &wrong_snippet));
+        let target = "Overwrite probe.txt with exact text v2";
+        let wrong = "Remember codeword ALPHA-111.";
+        let panel = |row, current| format!(
+            "Rewind Conversation\n  {wrong} (7m ago)\n{row} {target} ... (6m ago) · 1 file changed +1 -1\n{current} (current)\nKeyboard: ↑/↓ Navigate  enter Select  esc Cancel"
+        );
+        let opened = panel(" ", ">");
+        let opened_row = Candidate::read(&opened).unwrap();
+        assert_eq!(opened_row.focus, Focus::Current);
+        assert_eq!(Target::new(target).compare(&opened_row), Evidence::Matches);
+        assert_eq!(Target::new(wrong).compare(&opened_row), Evidence::Different);
+        assert!(!is_rewind_completed_prompt(&opened));
+        let moved = Candidate::read(&panel(">", " ")).unwrap();
+        assert_eq!(moved.focus, Focus::Last);
+        assert!(opened_row.same_entry(&moved));
 
         // 仅有状态栏或零星 `>` 不得被误判为已完成回退。
         assert!(!is_rewind_completed_prompt("elves-rewind"));
@@ -1659,175 +1565,247 @@ mod tests {
         assert!(!is_rewind_completed_prompt(spaced_picker));
     }
 
-    #[test]
-    fn handles_user_message_containing_literal_current_marker() {
-        let text = "Explain > (current) in TUI";
-        let snippet = expected_rewind_snippet_pair(text);
-        let opened = " Rewind Conversation   Explain > (current) in TUI (1m ago) > (current) enter Select esc Cancel";
-        assert!(is_rewind_picker_at_current(opened));
-        assert!(picker_last_entry_matches(opened, &snippet));
-        assert!(!is_rewind_selection_moved_off_current(opened, &snippet));
-
-        let moved_up = " > Explain > (current) in TUI (1m ago)   (current)";
-        assert!(is_rewind_selection_moved_off_current(moved_up, &snippet));
+    fn test_panel(selected: bool, label: &str) -> String {
+        let (row, current) = if selected { (">", " ") } else { (" ", ">") };
+        format!(
+            "Rewind Conversation\n  Earlier (2m ago)\n\n{row} {label}\n    (1m ago)\n\n{current} (current)\n  [50-54 of 54 items]\nKeyboard: ↑/↓ Navigate  enter Select  esc Cancel"
+        )
     }
 
     #[test]
-    fn distinguishes_consecutive_quote_first_lines_with_24_char_rewind_snippet() {
-        let round1 = "> [AI] 第一轮引用内容 alpha_111\n\n帮我看这段";
-        let round2 = "> [AI] 第二轮引用内容 beta_222\n\n再看这一段";
-        let s1 = expected_rewind_snippet_pair(round1);
-        let s2 = expected_rewind_snippet_pair(round2);
-        assert_ne!(s1.primary, s2.primary);
-        assert_eq!(s1.first_line_fallback, None);
-        assert_eq!(s2.first_line_fallback, None);
-        let opened = " Rewind Conversation   > [AI] 第一轮引用内容 alpha_111 ... (2m ago)   > [AI] 第二轮引用内容 beta_222 ... (1m ago) > (current) enter Select esc Cancel";
-        assert!(picker_last_entry_matches(opened, &s2));
-        let moved_up = " > > [AI] 第二轮引用内容 beta_222 ... (1m ago)   (current)";
-        assert!(is_rewind_selection_moved_off_current(moved_up, &s2));
-        assert!(!is_rewind_selection_moved_off_current(moved_up, &s1));
-
-        // 连续纯代码片段引用（低熵固定标头 `> [AI] 代码片段`）也必须通过后续行区分，不得碰撞。
-        let code1 = "> [AI] 代码片段\n```rust\nfn alpha_one() {}\n```\n\n检查一";
-        let code2 = "> [AI] 代码片段\n```rust\nfn beta_two() {}\n```\n\n检查二";
-        let c1 = expected_rewind_snippet(code1);
-        let c2 = expected_rewind_snippet(code2);
-        assert_ne!(c1, c2);
-        assert!(c1.contains("alpha_one") || c1.contains("fnalpha"));
-        assert!(c2.contains("beta_two") || c2.contains("fnbeta"));
-
-        // 句首短 `/skill` + 引用（提问在前、引用在后）也须拼接后续非空引用行，避免连续同技能轮次碰撞。
-        let short_skill = expected_rewind_snippet("/x\n\n> [AI] 具体引用内容 alpha_123");
-        assert!(short_skill.starts_with("/x>[ai]具体引用内容"));
-        assert!(short_skill.chars().count() <= 24);
-        assert!(short_skill.chars().count() > "/x".len());
-
-        let skill_quote_1 = expected_rewind_snippet("/fai-ops\n\n> [AI] 不同引用一 alpha");
-        let skill_quote_2 = expected_rewind_snippet("/fai-ops\n\n> [AI] 不同引用二 beta");
-        assert_ne!(skill_quote_1, skill_quote_2);
-        assert!(skill_quote_1.starts_with("/fai-ops>[ai]不同引用一"));
-        assert!(skill_quote_2.starts_with("/fai-ops>[ai]不同引用二"));
-    }
-
-    #[test]
-    fn rewind_snippet_handles_single_line_truncation_and_multiline_folded_skills() {
-        // 1. 单行截断 TUI 画面（`/fai-ops ... (1m ago)` 与 `/x (1m ago)`）通过首行边界兜底精准匹配，且不误匹配 `/fai-ops-extra ...`。
-        let fai_ops = expected_rewind_snippet_pair("/fai-ops\n\n> [AI] 帮我看线上日志 alpha");
-        assert_eq!(fai_ops.first_line_fallback.as_deref(), Some("/fai-ops"));
-        let opened_truncated =
-            " Rewind Conversation   /fai-ops ... (1m ago) > (current) enter Select esc Cancel";
-        assert!(picker_last_entry_matches(opened_truncated, &fai_ops));
-        let moved_up_truncated = " > /fai-ops ... (1m ago)   (current)";
-        assert!(is_rewind_selection_moved_off_current(
-            moved_up_truncated,
-            &fai_ops
-        ));
-
-        let opened_extra =
-            " Rewind Conversation   /fai-ops-extra ... (1m ago) > (current) enter Select esc Cancel";
-        assert!(!picker_last_entry_matches(opened_extra, &fai_ops));
-        let moved_up_extra = " > /fai-ops-extra ... (1m ago)   (current)";
-        assert!(!is_rewind_selection_moved_off_current(
-            moved_up_extra,
-            &fai_ops
-        ));
-
-        let short_x = expected_rewind_snippet_pair("/x\n\n> [AI] 极短技能命令引用");
-        assert_eq!(short_x.first_line_fallback.as_deref(), Some("/x"));
-        let opened_x =
-            " Rewind Conversation   /x (1m ago) > (current) enter Select esc Cancel";
-        assert!(picker_last_entry_matches(opened_x, &short_x));
-        let moved_up_x = " > /x (1m ago)   (current)";
-        assert!(is_rewind_selection_moved_off_current(moved_up_x, &short_x));
-        let opened_x_extra =
-            " Rewind Conversation   /x-other (1m ago) > (current) enter Select esc Cancel";
-        assert!(!picker_last_entry_matches(opened_x_extra, &short_x));
-
-        // 2. 多行折叠 TUI 画面下，连续两轮同 `/fai-ops` 不同引用仍可准确区分，不发生短前缀碰撞。
-        let round1 = expected_rewind_snippet_pair("/fai-ops\n\n> [AI] 不同引用一 alpha");
-        let round2 = expected_rewind_snippet_pair("/fai-ops\n\n> [AI] 不同引用二 beta");
-        let opened_round2_only = " Rewind Conversation   /fai-ops > [AI] 不同引用二 beta ... (1m ago) > (current) enter Select esc Cancel";
-        assert!(picker_last_entry_matches(opened_round2_only, &round2));
-        assert!(!picker_last_entry_matches(opened_round2_only, &round1));
-        let moved_up_round2 = " > /fai-ops > [AI] 不同引用二 beta ... (1m ago)   (current)";
-        assert!(is_rewind_selection_moved_off_current(
-            moved_up_round2,
-            &round2
-        ));
-        assert!(!is_rewind_selection_moved_off_current(
-            moved_up_round2,
-            &round1
-        ));
-
-        // 3. 多行折叠窄截断（含 `...` 与 Unicode `…`）：`/fai-ops` 跨行指纹可精准命中，且不与不同引用碰撞。
-        let narrow_skill =
-            expected_rewind_snippet_pair("/fai-ops\n\n> [AI] 关键报错堆栈信息 very long detail");
-        let narrow_skill_other =
-            expected_rewind_snippet_pair("/fai-ops\n\n> [AI] 另一段日志内容 very long detail");
-        for ellipsis in ["...", "…"] {
-            let opened_narrow = format!(
-                " Rewind Conversation   /fai-ops > [AI] 关键报错{ellipsis} (1m ago) > (current) enter Select esc Cancel"
-            );
-            assert!(
-                picker_last_entry_matches(&opened_narrow, &narrow_skill),
-                "窄截断省略号 {ellipsis} 下 picker_last_entry_matches 应命中"
-            );
-            assert!(
-                !picker_last_entry_matches(&opened_narrow, &narrow_skill_other),
-                "窄截断省略号 {ellipsis} 下不同引用不应碰撞"
-            );
-            let moved_up_narrow = format!(
-                " > /fai-ops > [AI] 关键报错{ellipsis} (1m ago)   (current)"
-            );
-            assert!(
-                is_rewind_selection_moved_off_current(&moved_up_narrow, &narrow_skill),
-                "窄截断省略号 {ellipsis} 下 is_rewind_selection_moved_off_current 应命中"
-            );
-            assert!(
-                !is_rewind_selection_moved_off_current(&moved_up_narrow, &narrow_skill_other),
-                "窄截断省略号 {ellipsis} 下光标选中不同引用不应碰撞"
-            );
+    fn matches_the_visible_candidate_in_both_focus_states() {
+        for selected in [false, true] {
+            for (source, visible, matches) in [
+                (
+                    "Explain > (current) in TUI",
+                    "Explain > (current) in TUI",
+                    true,
+                ),
+                ("Explain (1m ago)", "Explain (1m ago)", true),
+                ("Rewind Conversation", "Rewind Conversation", true),
+                ("> [AI] 第一轮引用\n\n检查", "> [AI] 第二轮引用", false),
+                ("/x\n\n> [AI] 引用", "/x", true),
+                ("/x\n\n> [AI] 引用", "/x-other", false),
+                ("/fai-ops\n\n> [AI] 不同引用二 beta", "/fai-ops ...", true),
+                (
+                    "/fai-ops\n\n> [AI] 不同引用二 beta",
+                    "/fai-ops-extra ...",
+                    false,
+                ),
+                (
+                    "/fai-ops\n\n> [AI] 关键报错堆栈",
+                    "/fai-ops > [AI] 关键报错…",
+                    true,
+                ),
+                (
+                    "/fai-ops\n\n> [AI] 其他报错堆栈",
+                    "/fai-ops > [AI] 关键报错…",
+                    false,
+                ),
+                (
+                    "> [AI] 代码片段\n```rust\nfn alpha() {}",
+                    "> [AI] 代码片段 ```rust fn al...",
+                    true,
+                ),
+                (
+                    "> [AI] 代码片段\n```rust\nfn beta() {}",
+                    "> [AI] 代码片段 ```rust fn al...",
+                    false,
+                ),
+                (
+                    "```rs\nfn main() { let x = 1; }",
+                    "```rs fn main() { let…",
+                    true,
+                ),
+                (
+                    "```rs\nfn beta() { let x = 1; }",
+                    "```rs fn main() { let…",
+                    false,
+                ),
+                ("", "[Image]", true),
+            ] {
+                let row = Candidate::read(&test_panel(selected, visible)).unwrap();
+                assert_eq!(
+                    row.focus,
+                    if selected {
+                        Focus::Last
+                    } else {
+                        Focus::Current
+                    }
+                );
+                assert_eq!(
+                    Target::new(source).compare(&row) == Evidence::Matches,
+                    matches,
+                    "{visible:?}"
+                );
+            }
         }
+    }
 
-        // 4. 低熵固定标头（`> [AI] 代码片段` 与 ```rs）在 12–23 字窄截断画面下可精准命中，且不与不同代码轮次碰撞。
-        let code_alpha = expected_rewind_snippet_pair(
-            "> [AI] 代码片段\n```rust\nfn alpha_one_long_name() {}\n```",
+    #[test]
+    fn reads_identical_picker_after_late_or_retained_wide_character_row() {
+        let text = "新版 · 中文阶段 LLM 处理耗时增加，需要优化";
+        let target = Target::new(text);
+        let label = format!("\x1b[3;1H  {text}");
+        let frame = "\x1b[1;1HRewind Conversation\x1b[4;1H    (1m ago)\x1b[6;1H> (current)\x1b[7;1H  [50-54 of 54 items]\x1b[9;1HKeyboard: enter Select esc Cancel";
+        let mut retained = RewindOutput::new();
+        retained.process(label.as_bytes());
+        retained.recent.clear(); // 打开菜单后这一行未重画。
+        retained.process(frame.as_bytes());
+        let mut late = RewindOutput::new();
+        late.process(frame.as_bytes());
+        assert!(
+            Candidate::read(&late.screen.screen().contents())
+                .is_none_or(|c| target.compare(&c) == Evidence::Incomplete)
         );
-        let code_beta = expected_rewind_snippet_pair(
-            "> [AI] 代码片段\n```rust\nfn beta_two_long_name() {}\n```",
+        for b in label.as_bytes() {
+            late.process(&[*b]);
+        } // 连 UTF-8 和光标指令也按字节分块。
+        let opened = Candidate::read(&late.screen.screen().contents()).unwrap();
+        assert_eq!(
+            Some(&opened),
+            Candidate::read(&retained.screen.screen().contents()).as_ref()
         );
-        let opened_code_alpha = " Rewind Conversation   > [AI] 代码片段 ```rust fn al... (1m ago) > (current) enter Select esc Cancel";
-        assert!(picker_last_entry_matches(opened_code_alpha, &code_alpha));
-        assert!(!picker_last_entry_matches(opened_code_alpha, &code_beta));
-        let moved_code_alpha = " > > [AI] 代码片段 ```rust fn al... (1m ago)   (current)";
-        assert!(is_rewind_selection_moved_off_current(
-            moved_code_alpha,
-            &code_alpha
-        ));
-        assert!(!is_rewind_selection_moved_off_current(
-            moved_code_alpha,
-            &code_beta
-        ));
+        assert_eq!(target.compare(&opened), Evidence::Matches);
+        late.process(b"\x1b[3;1H>"); // 旧光标尚未擦掉，不得确认。
+        assert!(Candidate::read(&late.screen.screen().contents()).is_none());
+        late.process(b"\x1b[6;1H ");
+        let selected = Candidate::read(&late.screen.screen().contents()).unwrap();
+        assert_eq!(selected.focus, Focus::Last);
+        assert!(opened.same_entry(&selected));
+        late.process(b"\x1b[3;1H\x1b[2K> different");
+        let changed = Candidate::read(&late.screen.screen().contents()).unwrap();
+        assert!(!selected.same_entry(&changed));
+        assert_eq!(target.compare(&changed), Evidence::Different);
+    }
 
-        let fence_alpha = expected_rewind_snippet_pair(
-            "```rs\nfn main() { let x = 1234567890; }\n```",
+    #[test]
+    fn reads_long_multiline_entry_without_scanning_earlier_items() {
+        let original = format!("核对长消息\n\n{}\n\n最后一个段落", "跨行说明".repeat(180));
+        let target = Target::new(&original);
+        for selected in [false, true] {
+            let mut output = RewindOutput::new();
+            let panel = test_panel(selected, &original).replace('\n', "\r\n");
+            output.process(panel.as_bytes());
+            let row = Candidate::read(&output.screen.screen().contents()).unwrap();
+            assert_eq!(row.focus, if selected { Focus::Last } else { Focus::Current });
+            assert_eq!(target.compare(&row), Evidence::Matches);
+            let summary = Candidate::read(&test_panel(selected, "核对长消息")).unwrap();
+            assert_eq!(target.compare(&summary), Evidence::Matches);
+        }
+    }
+
+    #[test]
+    fn rejects_other_rows_literal_markers_and_incomplete_menus() {
+        let original = "共享的很长前缀不代表同一个目标，原来的请求";
+        let other = "共享的很长前缀不代表同一个目标，不同的请求";
+        let screen = test_panel(false, other).replace("Earlier", original);
+        assert_eq!(
+            Target::new(original).compare(&Candidate::read(&screen).unwrap()),
+            Evidence::Different
         );
-        let fence_beta = expected_rewind_snippet_pair(
-            "```rs\nfn beta() { let y = 9876543210; }\n```",
+        let indented = screen.replacen("Rewind Conversation", "  Rewind  Conversation", 1);
+        assert_eq!(Candidate::read(&indented), Candidate::read(&screen));
+        let selected_earlier = test_panel(false, "> quoted")
+            .replace("  Earlier", "> Earlier")
+            .replace("> (current)", "  (current)");
+        assert!(Candidate::read(&selected_earlier).is_none());
+        assert!(Candidate::read(&format!("{screen}\n> new prompt")).is_none());
+        assert!(Candidate::read(&screen.replace("esc Cancel", "")).is_none());
+        assert!(Candidate::read(&screen.replace("50-54 of 54", "49-53 of 54")).is_none());
+        let blank_slot = screen.replace(&format!("  {other}\n    (1m ago)"), "\n");
+        assert!(Candidate::read(&blank_slot).is_none());
+        let new_page = Candidate::read(&screen.replace("50-54 of 54", "51-55 of 55")).unwrap();
+        assert!(!new_page.same_entry(&Candidate::read(&screen).unwrap()));
+        let without_age = test_panel(true, original).replace("    (1m ago)", "");
+        assert!(
+            Candidate::read(&without_age)
+                .is_none_or(|row| Target::new(original).compare(&row) == Evidence::Incomplete)
         );
-        let opened_fence_alpha =
-            " Rewind Conversation   ```rs fn main() { let… (1m ago) > (current) enter Select esc Cancel";
-        assert!(picker_last_entry_matches(opened_fence_alpha, &fence_alpha));
-        assert!(!picker_last_entry_matches(opened_fence_alpha, &fence_beta));
-        let moved_fence_alpha = " > ```rs fn main() { let… (1m ago)   (current)";
-        assert!(is_rewind_selection_moved_off_current(
-            moved_fence_alpha,
-            &fence_alpha
-        ));
-        assert!(!is_rewind_selection_moved_off_current(
-            moved_fence_alpha,
-            &fence_beta
-        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_edit_confirms_only_the_matching_selected_last_row() {
+        // 真 ConPTY + 隔离菜单：既不启动 agy，也不接触用户会话或文件；按键记录是确认回车是否真的发出的依据。
+        let fixture = r#"
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::TreatControlCAsInput = $true
+function put($y,$s) { [Console]::SetCursorPosition(0,$y); [Console]::Write($s) }
+function status($n) { [IO.File]::WriteAllText((Join-Path $env:ELVES_AGY_REWIND_DIR "status-$n.json"),'{"agent_state":"idle","conversation_id":"fixture"}') }
+function keylog($s) { [IO.File]::AppendAllText($env:FIXTURE_KEYS,$s) }
+put 0 '────────────────'
+status '01'
+$command=''
+do {
+    $k=[Console]::ReadKey($true)
+    if (![char]::IsControl($k.KeyChar)) { $command+=$k.KeyChar }
+} until ($k.Key -eq 'Enter')
+if ($command -ne '/rewind') { exit 2 }
+keylog 'O'
+[Console]::Clear()
+put 0 'Rewind Conversation'
+put 3 '    (1m ago)'
+put 5 '> (current)'
+put 6 '  [50-54 of 54 items]'
+put 8 'Keyboard: enter Select esc Cancel'
+Start-Sleep -Milliseconds 180
+put 2 ('  '+$env:FIXTURE_TEXT)
+$k=[Console]::ReadKey($true)
+if ($k.Key -ne 'UpArrow') { exit 3 }
+keylog 'U'
+put 5 '  (current)'
+put 2 ('> '+$env:FIXTURE_SELECTED)
+$k=[Console]::ReadKey($true)
+if ($k.Key -eq 'Enter') {
+    keylog 'C'
+    [Console]::Clear()
+    put 0 '────────────────'
+    put 1 '> ready'
+    put 2 '────────────────'
+    status '02'
+    $null=[Console]::ReadKey($true)
+}
+"#;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(
+            fixture
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let shell = Path::new(&std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let text = "中文 · 终端 LLM 回退测试 A";
+        for (selected, keys) in [(text, "OUC"), ("中文 · 终端 LLM 回退测试 B", "OU")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let audit = tmp.path().join("keys");
+            let terminal =
+                RewindTerminal::start(&EnvConfig::default(), "fixture", "fixture", None, |dir| {
+                    let mut cmd = hidden_conpty_command(shell.to_str().unwrap());
+                    cmd.args([
+                        "-NoLogo",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-EncodedCommand",
+                        &encoded,
+                    ]);
+                    cmd.cwd(tmp.path());
+                    cmd.env(SINK_DIR_ENV, dir);
+                    cmd.env("FIXTURE_KEYS", &audit);
+                    cmd.env("FIXTURE_TEXT", text);
+                    cmd.env("FIXTURE_SELECTED", selected);
+                    Ok((cmd, true))
+                })
+                .unwrap();
+            let outcome = terminal.execute("fixture", text);
+            if selected == text {
+                assert_eq!(outcome.unwrap(), RewindOutcome::RewoundInPlace);
+            } else {
+                assert!(outcome.unwrap_err().to_string().contains("不一致"));
+            }
+            assert_eq!(std::fs::read_to_string(audit).unwrap(), keys);
+        }
     }
 
     #[test]
