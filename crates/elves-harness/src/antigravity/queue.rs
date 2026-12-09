@@ -401,9 +401,14 @@ impl AntigravityQueue {
         msg
     }
 
+    pub(crate) fn has_unconfirmed_message(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|m| matches!(m.state.as_str(), "sending" | "unknown"))
+    }
+
     pub(crate) fn next_ready(&self) -> Option<QueuedMessage> {
-        if self.paused
-            || self.messages.iter().any(|m| matches!(m.state.as_str(), "sending" | "unknown")) {
+        if self.paused || self.has_unconfirmed_message() {
             return None;
         }
         // 严格 FIFO：仅跳过正在取回编辑的草稿槽位与隐藏直发保护项，绝不跳过处于 paused 状态的队头消息。

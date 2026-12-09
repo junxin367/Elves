@@ -690,6 +690,52 @@ export function hasRicherQueueEditAttachments(previousEdits, nextEdits) {
   return improved;
 }
 
+export function isQueueMessageUnconfirmed(message) {
+  return Boolean(
+    message && (
+      message.submission?.status === "sending"
+      || message.submission?.status === "outcome-unknown"
+      || message.remoteDeliveryState === "outcome-unknown"
+    )
+  );
+}
+
+function visibleQueueMessageKey(message) {
+  return message?.clientUserMessageId ?? message?.submissionOptions?.clientUserMessageId
+    ?? (!message?.serverQueuedMessageId ? message?.id : null);
+}
+
+export function sameVisibleQueueMessages(previousMessages, nextMessages) {
+  if (!Array.isArray(previousMessages) || !Array.isArray(nextMessages)
+      || previousMessages.length !== nextMessages.length) return false;
+  for (let index = 0; index < previousMessages.length; index++) {
+    const prev = previousMessages[index], next = nextMessages[index];
+    if (visibleQueueMessageKey(prev) !== visibleQueueMessageKey(next)) return false;
+    if (Boolean(prev?.paused) !== Boolean(next?.paused)
+        || Boolean(prev?.manualPaused) !== Boolean(next?.manualPaused)
+        || (prev?.submission?.status ?? null) !== (next?.submission?.status ?? null)
+        || (prev?.remoteDeliveryState ?? null) !== (next?.remoteDeliveryState ?? null)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function sameVisibleQueueEdits(previousEdits, nextEdits) {
+  if (!Array.isArray(nextEdits)) return true;
+  const prevList = Array.isArray(previousEdits) ? previousEdits : [];
+  if (prevList.length !== nextEdits.length) return false;
+  for (let index = 0; index < prevList.length; index++) {
+    const prev = prevList[index], next = nextEdits[index];
+    if ((prev?.editId ?? null) !== (next?.editId ?? null)
+        || (prev?.state ?? prev?.editState ?? null) !== (next?.state ?? next?.editState ?? null)
+        || Boolean(prev?.message?.paused) !== Boolean(next?.message?.paused)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function reconcileThreadReadSnapshot(latest, prevThread, {
   usageChanged = false,
   notifiedTokenUsage = undefined,
@@ -743,6 +789,11 @@ export function reconcileThreadReadSnapshot(latest, prevThread, {
     if (!serverNewerRev) {
       latest.queuedMessages = notifiedQueue;
       if (notifiedQueueEdits) latest.queuedEdits = notifiedQueueEdits;
+      if (Array.isArray(notifiedQueue) && notifiedQueue.some(isQueueMessageUnconfirmed)) {
+        // 与 preserveCurrentQueue() 同源：在途旧 /api/read/thread 快照撞上更新的未确认队列事件时不得复活编辑入口。
+        latest.messageEditReady = false;
+        latest.editableMessage = null;
+      }
     }
   }
   if (fastChanged && typeof notifiedFastMode === "boolean") {

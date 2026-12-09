@@ -45,6 +45,9 @@ impl Data {
         }
         if self.has_queue(id) {
             let gate = self.queue_gates.entry(id.to_owned()).or_default();
+            if gate.phase != "paused" || gate.reason != reason {
+                paused = true;
+            }
             gate.phase = "paused".into();
             gate.reason = reason.into();
         }
@@ -1044,6 +1047,22 @@ mod tests {
         assert_eq!(item["paused"], true);
         assert_eq!(item["manualPaused"], false);
         assert_eq!(item["pausedReason"], INTERRUPTED_END);
+
+        // recovering 门禁即使仅包含已系统暂停项，pause_queue 将门禁切往 paused 并补全原因时也须返回 true 触发广播，再次同原因调用幂等返回 false。
+        let mut gate_only = Data::default();
+        gate_only.queues.insert("thread-gate".into(), vec![make("m0", "paused", false)]);
+        gate_only.queue_gates.insert(
+            "thread-gate".into(),
+            QueueGate {
+                turn_id: None,
+                kind: "turn".into(),
+                phase: "recovering".into(),
+                reason: String::new(),
+            },
+        );
+        assert!(gate_only.pause_queue("thread-gate", UNKNOWN_END));
+        assert_eq!(gate_only.queue_gates["thread-gate"].phase, "paused");
+        assert!(!gate_only.pause_queue("thread-gate", UNKNOWN_END));
 
         // recovering 门禁下对另一条消息授权编辑提交时，同队列的 manual_paused 项与编辑原件必须同步升级为系统暂停，
         // 避免门禁转 ready 后原手动暂停项借 resumeQueued 绕过重启完成核对。

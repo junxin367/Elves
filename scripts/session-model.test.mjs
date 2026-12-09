@@ -2398,3 +2398,208 @@ test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持�
     stateMod.setConnected(prevConnected);
   }
 });
+
+test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direct-unknown 推高版本时，同步收敛 messageEditReady 与重读", async () => {
+  const stateMod = await import("../assets/harness/core/state.js");
+  const liveStoreMod = await import("../assets/harness/features/conversation/live-store.js");
+  const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");
+  const { createSessionDataController } = await import("../assets/harness/features/conversation/session-reader.js");
+
+  const prevSession = stateMod.session;
+  const prevConnected = stateMod.connected;
+  stateMod.setSession({ device: { id: "dev-queue-edit" }, host: { id: "local" } });
+  stateMod.setConnected(true);
+  const scope = "http://127.0.0.1:45223|dev-queue-edit";
+  const threadId = "agy-queue-edit-sync";
+  const bgThreadId = "codex-bg-queue-edit-sync";
+
+  const pausedMsg = {
+    id: "q-1",
+    clientUserMessageId: "q-1",
+    paused: true,
+    manualPaused: false,
+    remoteDeliveryState: "queued",
+    submission: { status: "queued" }
+  };
+  const sendingMsg = {
+    ...pausedMsg,
+    paused: false,
+    submission: { status: "sending" }
+  };
+  const unknownMsg = {
+    ...pausedMsg,
+    paused: false,
+    remoteDeliveryState: "outcome-unknown",
+    submission: { status: "outcome-unknown" }
+  };
+
+  let lifecycle = createSessionLifecycleState({ ephemeral: false });
+  lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: true }, freshness: "fresh" };
+  const state = {
+    threadId,
+    bindingEpoch: 1,
+    thread: {
+      id: threadId,
+      backend: "antigravity",
+      status: { type: "idle" },
+      messageEditReady: true,
+      editableMessage: { turnId: "t-1", messageId: "m-1", editable: true },
+      queuedMessages: [pausedMsg],
+      queuedEdits: [],
+      queueEpoch: "ep-1",
+      queueRevision: 1
+    },
+    turns: new Map(),
+    transcriptEvents: new Map(),
+    turnVersions: new Map(),
+    itemVersions: new Map(),
+    turnFieldVersions: new Map(),
+    partialItems: new Set(),
+    sessionPlan: null,
+    claudeOrder: null,
+    claudeOrderVersion: 0,
+    historyCursor: null,
+    get lifecycle() { return lifecycle; },
+    set lifecycle(v) { lifecycle = v; },
+    get historyInitialized() { return lifecycle.historyFetch.initialized; },
+    get historyError() { return lifecycle.historyFetch.error; },
+    get transcriptChecking() { return lifecycle.freshness === "stale"; },
+    get threadMissing() { return isSessionMissing(lifecycle); },
+    get threadMissingChecking() { return isSessionMissingChecking(lifecycle); },
+    queueSnapshotVersion: { queueEpoch: "ep-1", queueRevision: 1 },
+    retiredQueueEpochs: new Set(),
+    notifiedQueue: [pausedMsg],
+    notifiedQueueEdits: [],
+    notifiedQueueRevision: 1,
+    queueVersion: 1,
+    pendingRenderDirty: false
+  };
+
+  let composerUpdates = 0;
+  let messageSchedules = 0;
+  let reloadCalls = 0;
+  const hookEvents = [];
+
+  const controller = createSessionDataController({
+    paneId: "main-queue-edit-sync",
+    paneMode: "main",
+    getThreadId: () => threadId,
+    getBindingEpoch: () => 1,
+    ownerScope: scope,
+    getOwnerScope: () => scope,
+    allowPoll: false,
+    recordDiagnostics: false,
+    state,
+    getMessagesEl: () => null,
+    isDisposed: () => false,
+    isVisible: () => true,
+    isScopeValid: () => true,
+    isActiveThread: () => false,
+    onRenderMessages() {},
+    onScheduleMessages() { messageSchedules += 1; },
+    onUpdateComposer() { composerUpdates += 1; },
+    onSyncTabState() {},
+    onSyncPresence() {},
+    onSyncSubagentMetaBar() {},
+    onThreadLoaded() {},
+    onUpdateContextUsage() {},
+    onRenderGoalStatus() {},
+    onRenderQueueArea() {},
+    onQueueSnapshotApplied(detail) { hookEvents.push(detail); },
+    onQueueRemovedReload() { reloadCalls += 1; },
+    onRequestsChanged() {},
+    onAsyncQuestionsChanged() {},
+    onScheduledMessagesChanged() {},
+    onMarkVisibleRead() {}
+  });
+
+  try {
+    // 1) 原地 paused -> sending：立即撤下 messageEditReady/editableMessage 并刷新编辑器与消息操作栏，不等待移除消息。
+    const sendingOutcome = controller.applyQueueSnapshot(
+      [sendingMsg],
+      [],
+      { queueEpoch: "ep-1", queueRevision: 2, queuedMessages: [sendingMsg], queuedEdits: [] },
+      { authoritative: false, threadId }
+    );
+    assert.equal(sendingOutcome.applied, true);
+    assert.equal(sendingOutcome.editReadinessChanged, true);
+    assert.equal(state.thread.messageEditReady, false);
+    assert.equal(state.thread.editableMessage, null);
+    assert.equal(hookEvents.at(-1)?.editReadinessChanged, true);
+    assert.equal(composerUpdates, 1);
+    assert.equal(messageSchedules, 1);
+    assert.equal(reloadCalls, 0);
+
+    // 2) sending -> paused（投递明确失败退回暂停，removedMessage === false）：触发重读以恢复服务端 messageEditReady。
+    controller.applyQueueSnapshot(
+      [pausedMsg],
+      [],
+      { queueEpoch: "ep-1", queueRevision: 3, queuedMessages: [pausedMsg], queuedEdits: [] },
+      { authoritative: false, threadId }
+    );
+    assert.equal(reloadCalls, 1, "从 sending 原地退回 paused 时必须重读对齐 messageEditReady");
+
+    // 模拟重读恢复可用态后，再验证隐藏 direct-unknown（可见队列不变但 queueRevision 递增）触发重读。
+    state.thread = {
+      ...state.thread,
+      messageEditReady: true,
+      editableMessage: { turnId: "t-1", messageId: "m-1", editable: true }
+    };
+    controller.applyQueueSnapshot(
+      [pausedMsg],
+      [],
+      { queueEpoch: "ep-1", queueRevision: 4, queuedMessages: [pausedMsg], queuedEdits: [] },
+      { authoritative: false, threadId }
+    );
+    assert.equal(reloadCalls, 2, "空闲会话隐藏 direct-unknown 推高 queueRevision 时必须重读对齐 messageEditReady");
+
+    // 3) 后台 live-ingest 收到含 outcome-unknown 的 thread/queue/changed 时，同步清零陈旧 messageEditReady / editableMessage。
+    liveStoreMod.putLiveThreadStore(scope, bgThreadId, {
+      thread: {
+        id: bgThreadId,
+        backend: "codex",
+        status: { type: "idle" },
+        messageEditReady: true,
+        editableMessage: { turnId: "t-bg", messageId: "m-bg", editable: true },
+        queuedMessages: [pausedMsg],
+        queuedEdits: [],
+        queueEpoch: "ep-bg",
+        queueRevision: 1
+      },
+      turns: new Map(),
+      hydrated: true
+    });
+    const ingested = ingestBackgroundThreadEvent(scope, { method: "thread/queue/changed" }, {
+      threadId: bgThreadId,
+      queueEpoch: "ep-bg",
+      queueRevision: 2,
+      queuedMessages: [unknownMsg],
+      queuedEdits: []
+    }, { selectedId: threadId });
+    assert.equal(ingested, true);
+    const bgStore = liveStoreMod.getLiveThreadStore(scope, bgThreadId);
+    assert.equal(bgStore.thread.messageEditReady, false);
+    assert.equal(bgStore.thread.editableMessage, null);
+
+    // 4) reconcileThreadReadSnapshot 在途旧快照撞上更新的未确认 notifiedQueue 时，同样不得复活 messageEditReady / editableMessage。
+    const reconciled = reconcileThreadReadSnapshot({
+      id: threadId,
+      status: { type: "idle" },
+      messageEditReady: true,
+      editableMessage: { turnId: "t-old", messageId: "m-old", editable: true },
+      queuedMessages: [pausedMsg],
+      queueRevision: 1
+    }, null, {
+      queueChanged: true,
+      notifiedQueue: [unknownMsg],
+      notifiedQueueRevision: 2
+    });
+    assert.equal(reconciled.messageEditReady, false);
+    assert.equal(reconciled.editableMessage, null);
+  } finally {
+    controller.dispose();
+    liveStoreMod.clearLiveThreadStores(scope);
+    stateMod.setSession(prevSession);
+    stateMod.setConnected(prevConnected);
+  }
+});

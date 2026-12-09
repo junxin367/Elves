@@ -941,8 +941,11 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
     onRenderGoalStatus: () => {
       if (typeof renderGoalStatus === "function") renderGoalStatus();
     },
-    onQueueSnapshotApplied({ threadId, edits, render }) {
+    onQueueSnapshotApplied({ threadId, edits, render, editReadinessChanged }) {
       reconcileQueuedEditRecovery(threadId, edits);
+      if (editReadinessChanged && typeof syncEditableMessageMetadata === "function") {
+        syncEditableMessageMetadata();
+      }
       if (render && typeof restoreUnfinishedQueuedMessageEdit === "function" && restoreUnfinishedQueuedMessageEdit()) {
         updateComposer();
         return { handledQueueRender: true };

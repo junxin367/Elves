@@ -26,10 +26,10 @@ import {
 import {
   applySideIdleReleasedToThread, canSessionAcceptEvents, canSessionReadHistory,
   evaluateQueueSnapshot, hasRicherQueueAttachments, hasRicherQueueEditAttachments,
-  isMissingThreadErrorForSession, isSessionEnded, isSessionExpired, isSessionHardEnded,
-  isVersionedQueueSnapshot, mergeThreadMetaEvent, publishSessionStoreUpdate,
+  isMissingThreadErrorForSession, isQueueMessageUnconfirmed, isSessionEnded, isSessionExpired,
+  isSessionHardEnded, isVersionedQueueSnapshot, mergeThreadMetaEvent, publishSessionStoreUpdate,
   reconcileThreadReadSnapshot, reduceSessionLifecycle, resolveAvailabilityFromThread,
-  stripLiveThreadFields, subscribeSessionStore
+  sameVisibleQueueEdits, sameVisibleQueueMessages, stripLiveThreadFields, subscribeSessionStore
 } from "./session-model.js";
 import { clearStreamPacer, flushStreamPacer, seedStreamPacerFromTurns } from "./stream-pacer.js";
 import { replaceTranscriptEvents } from "./transcript-events.js";
@@ -666,10 +666,17 @@ export function createSessionDataController({
       return { decision: "ignore", applied: false, needsReload: false, removedMessage: false, sentDisplayChanged: false };
     }
     const retired = ensureRetiredQueueEpochs();
+    const hadKnownQueue = (state.thread?.id === targetId && Array.isArray(state.thread.queuedMessages))
+      || Array.isArray(state.notifiedQueue);
     const previousMessages = state.thread?.id === targetId && Array.isArray(state.thread.queuedMessages)
       ? state.thread.queuedMessages
       : (Array.isArray(state.notifiedQueue) ? state.notifiedQueue : []);
+    const previousEdits = state.thread?.id === targetId && Array.isArray(state.thread.queuedEdits)
+      ? state.thread.queuedEdits
+      : (Array.isArray(state.notifiedQueueEdits) ? state.notifiedQueueEdits : []);
     const removedMessage = queueSnapshotRemovedMessage(previousMessages, messages);
+    const hadUnconfirmed = previousMessages.some(isQueueMessageUnconfirmed);
+    const hasUnconfirmed = messages.some(isQueueMessageUnconfirmed);
     const evaluation = evaluateQueueSnapshot({
       currentVersion: state.queueSnapshotVersion,
       retiredEpochs: retired,
@@ -684,11 +691,7 @@ export function createSessionDataController({
       && state.queueSnapshotVersion.queueEpoch === snapshot.queueEpoch
       && snapshot.queueRevision === state.queueSnapshotVersion.queueRevision
       && (hasRicherQueueAttachments(previousMessages, messages)
-        || hasRicherQueueEditAttachments(
-          state.thread?.id === targetId && Array.isArray(state.thread.queuedEdits)
-            ? state.thread.queuedEdits : state.notifiedQueueEdits,
-          edits
-        ));
+        || hasRicherQueueEditAttachments(previousEdits, edits));
     if (evaluation.decision === "ignore" && !sameVersionEnrich) {
       return { decision: "ignore", applied: false, needsReload: false, removedMessage: false, sentDisplayChanged: false };
     }
@@ -703,13 +706,17 @@ export function createSessionDataController({
     }
     state.notifiedQueue = messages;
     if (Array.isArray(edits)) state.notifiedQueueEdits = edits;
+    const editReadinessChanged = hasUnconfirmed
+      && state.thread?.id === targetId
+      && (state.thread.messageEditReady === true || state.thread.editableMessage != null);
     if (state.thread?.id === targetId) {
       const queuePatch = {
         queuedMessages: messages,
         ...(Array.isArray(edits) ? { queuedEdits: edits } : {}),
         ...(evaluation.nextVersion
           ? { queueEpoch: evaluation.nextVersion.queueEpoch, queueRevision: evaluation.nextVersion.queueRevision }
-          : {})
+          : {}),
+        ...(editReadinessChanged ? { messageEditReady: false, editableMessage: null } : {})
       };
       state.thread = {
         ...state.thread,
@@ -726,20 +733,30 @@ export function createSessionDataController({
       snapshot,
       removedMessage,
       sentDisplayChanged,
+      editReadinessChanged,
       render
     }) || null;
     if (render) {
       onSyncTabState?.();
       if (isVisible()) {
         if (hookResult?.handledQueueRender !== true) onRenderQueueArea?.();
-        if (sentDisplayChanged || messages.some(message => confirmedSendDisplayFor(message, targetId))) {
+        if (editReadinessChanged && hookResult?.handledQueueRender !== true) onUpdateComposer?.();
+        if (editReadinessChanged || sentDisplayChanged || messages.some(message => confirmedSendDisplayFor(message, targetId))) {
           onScheduleMessages?.();
         }
       } else {
         state.pendingRenderDirty = true;
       }
     }
-    if (removedMessage) {
+    const snapshotHasAuthoritativeEditReady = typeof snapshot?.messageEditReady === "boolean";
+    // 队列未移除消息但原地从 sending/unknown 退回 paused/queued，或空闲会话下隐藏 direct-* 状态推高 queueRevision 时，
+    // 同步触发轻量详情重载以对齐服务端 messageEditReady / editableMessage。
+    const unconfirmedSettledInPlace = hadUnconfirmed && !hasUnconfirmed && !snapshotHasAuthoritativeEditReady;
+    const hiddenQueueMutatedOnIdle = hadKnownQueue && !authoritative && !sameVersionEnrich
+      && !snapshotHasAuthoritativeEditReady && !isActiveThread() && !hasUnconfirmed
+      && sameVisibleQueueMessages(previousMessages, messages)
+      && sameVisibleQueueEdits(previousEdits, edits);
+    if (removedMessage || unconfirmedSettledInPlace || hiddenQueueMutatedOnIdle) {
       if (typeof onQueueRemovedReload === "function") onQueueRemovedReload();
       else scheduleSessionReload(180);
     }
@@ -749,6 +766,7 @@ export function createSessionDataController({
       needsReload: false,
       removedMessage,
       sentDisplayChanged,
+      editReadinessChanged,
       queueSnapshotVersion: state.queueSnapshotVersion
     };
   }
@@ -760,7 +778,13 @@ export function createSessionDataController({
       const preservedQueue = state.thread?.id === targetId && Array.isArray(state.thread.queuedMessages)
         ? state.thread.queuedMessages
         : (Array.isArray(state.notifiedQueue) ? state.notifiedQueue : null);
-      if (preservedQueue) latest.queuedMessages = preservedQueue;
+      if (preservedQueue) {
+        latest.queuedMessages = preservedQueue;
+        if (preservedQueue.some(isQueueMessageUnconfirmed)) {
+          latest.messageEditReady = false;
+          latest.editableMessage = null;
+        }
+      }
       const preservedEdits = state.thread?.id === targetId && Array.isArray(state.thread.queuedEdits)
         ? state.thread.queuedEdits
         : (Array.isArray(state.notifiedQueueEdits) ? state.notifiedQueueEdits : null);

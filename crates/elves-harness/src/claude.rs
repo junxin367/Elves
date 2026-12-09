@@ -515,8 +515,10 @@ impl Conversation {
             "lastTurnOutcome":last_turn_outcome,
             "priority":priority,
             "editableMessage":null,"editHistoryHead":self.native_history_head,
+            // 三实例统一队列门控口径：普通/已暂停排队消息与排队草稿不阻断编辑，仅拦截发送中或送达未知（sending/unknown）消息。
             "messageEditReady":self.shared && self.native_status["tempo"]=="idle"
-                && self.native_status["needs"].is_null() && self.native_status["sessionStatus"]!="waiting",
+                && self.native_status["needs"].is_null() && self.native_status["sessionStatus"]!="waiting"
+                && !self.remote_queue.delivery_pending(),
             "queuedMessages":self.remote_queue.messages(&self.queued_messages),
             "queuedEdits":self.remote_queue.edits(),"goal":self.native_control["goal"],"tokenUsage":self.token_usage,
             "compaction":self.native_control["compaction"],

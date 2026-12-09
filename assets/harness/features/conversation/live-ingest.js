@@ -8,7 +8,7 @@ import {
   getLiveThreadStore, isLiveStoreActive, pruneLiveThreadStores, putLiveThreadStore, touchLiveThreadStore
 } from "./live-store.js";
 import {
-  applySideIdleReleasedToThread, evaluateQueueSnapshot, isVersionedQueueSnapshot
+  applySideIdleReleasedToThread, evaluateQueueSnapshot, isQueueMessageUnconfirmed, isVersionedQueueSnapshot
 } from "./session-model.js";
 import {
   enrichTurnTranscriptEvents, mergeItemProjection, mergeTranscriptEventEntry
@@ -431,13 +431,15 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, {
       }
       if (evaluation.retireEpoch) store.retiredQueueEpochs.add(evaluation.retireEpoch);
       store.queueSnapshotVersion = evaluation.nextVersion;
+      const hasUnconfirmed = params.queuedMessages.some(isQueueMessageUnconfirmed);
       store.thread = {
         ...store.thread,
         queuedMessages: params.queuedMessages,
         ...(Array.isArray(params.queuedEdits) ? { queuedEdits: params.queuedEdits } : {}),
         ...(evaluation.nextVersion
           ? { queueEpoch: evaluation.nextVersion.queueEpoch, queueRevision: evaluation.nextVersion.queueRevision }
-          : {})
+          : {}),
+        ...(hasUnconfirmed ? { messageEditReady: false, editableMessage: null } : {})
       };
     }
     return true;

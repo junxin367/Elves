@@ -3737,6 +3737,35 @@ fn history_edit_metadata_supports_earlier_messages_and_requires_native_idle() {
     assert_eq!(c.view()["messageEditReady"], false);
     c.native_status = json!({"tempo":"unknown"});
     assert_eq!(c.view()["messageEditReady"], false);
+    // 队列门控与 Codex / Antigravity 对齐：存在已暂停排队消息时仍可编辑，存在 sending/unknown 未确认消息时禁止。
+    c.native_status = json!({"tempo":"idle","sessionStatus":"idle"});
+    c.remote_queue = serde_json::from_value(json!({
+        "paused": true,
+        "messages": [{
+            "id": "q-paused",
+            "payload": {"prompt": "已暂停排队消息"},
+            "createdAt": 1000,
+            "deviceId": "dev-1",
+            "keyId": "key-1",
+            "state": "paused"
+        }]
+    }))
+    .unwrap();
+    assert_eq!(c.view()["messageEditReady"], true);
+    for state in ["sending", "unknown"] {
+        c.remote_queue = serde_json::from_value(json!({
+            "messages": [{
+                "id": format!("q-{state}"),
+                "payload": {"prompt": "未确认消息"},
+                "createdAt": 1000,
+                "deviceId": "dev-1",
+                "keyId": "key-1",
+                "state": state
+            }]
+        }))
+        .unwrap();
+        assert_eq!(c.view()["messageEditReady"], false);
+    }
 }
 
 #[tokio::test]

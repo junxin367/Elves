@@ -3177,7 +3177,26 @@ rl.on('line',line=>{
         )),
     );
 
-    // 3. 多轮原位回退（RewoundInPlace）：优雅释放旧连接 -> 无豁免占用校验 -> 执行 /rewind -> 截断末轮并设置 rewound_transcript_len -> 续接原 native_id 重发且保留原图。
+    // 3. 多轮原位回退（RewoundInPlace）：同时验证存在已暂停排队消息时仍可编辑，回退后保留旧暂停项不被自动续发且解除整队 paused。
+    {
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
+        conv.remote_queue.enqueue(
+            json!({ "prompt": "queued-after-stop", "clientUserMessageId": "agy-paused-keep" }),
+            1000,
+        );
+        conv.remote_queue.pause("收到停止请求，队列已暂停");
+    }
+    let view_with_paused = ag
+        .conversation("antigravity-audit")
+        .await
+        .unwrap()
+        .view(false, "audit", None, None);
+    assert_eq!(
+        view_with_paused["messageEditReady"], true,
+        "存在已暂停排队消息时仍须开放末条编辑（与 Claude 一致）"
+    );
+    assert_eq!(view_with_paused["editableMessage"]["turnId"], "turn-2");
     ag.published_events.lock().unwrap().clear();
     let res_in_place = ag.command("editMessage", &json!({
         "threadId": "antigravity-audit",
@@ -3201,6 +3220,27 @@ rl.on('line',line=>{
     assert_eq!(after_in_place.turns.len(), 2, "原 turn-1 保留 + 编辑后新 turn-2");
     assert_eq!(after_in_place.turns[0]["id"], "turn-1");
     assert_ne!(after_in_place.turns[1]["id"], "turn-2");
+    assert!(
+        !after_in_place.remote_queue.paused,
+        "编辑重发启动新轮次后须解除整队 paused，同时保持原暂停消息固化为 paused"
+    );
+    assert_eq!(after_in_place.remote_queue.messages.len(), 1);
+    assert_eq!(after_in_place.remote_queue.messages[0].id, "agy-paused-keep");
+    assert_eq!(after_in_place.remote_queue.messages[0].state, "paused");
+    assert!(
+        after_in_place.remote_queue.next_ready().is_none(),
+        "旧暂停排队消息在编辑重发完成后不得被自动续发"
+    );
+    {
+        let mut saved = ag.saved.lock().await;
+        saved
+            .conversations
+            .get_mut("antigravity-audit")
+            .unwrap()
+            .remote_queue
+            .messages
+            .clear();
+    }
     let new_user_content = after_in_place.turns[1]["items"][0]["content"].as_array().unwrap();
     assert!(new_user_content.iter().any(|p| p["type"] == "text" && p["text"] == "edited-2"));
     assert!(new_user_content.iter().any(|p| p["type"] == "image" && p["url"] == tiny_png), "编辑必须保留原消息附带图片");
@@ -9035,6 +9075,94 @@ async fn editable_last_message_allows_native_cancelled_last_turn() {
         assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.code), Some(409), "{label}应返回 409: {err:#}");
     }
     assert_eq!(rewind_calls.load(Ordering::SeqCst), 0, "被拒绝的编辑不得触发 /rewind");
+
+    // 4) 队列门控对齐 Claude（2026-12-09）：点击停止后存在已暂停、单条手动暂停、普通排队或取回草稿时仍须开放编辑；
+    // 仅在存在 sending / unknown 未确认消息时阻止编辑并在触发 /rewind 前返回 409。
+    set_last_turn(json!({
+        "id": "turn-stopped-with-queue", "status": "interrupted", "_stopRequested": true,
+        "items": [user("user-stopped-q")]
+    })).await;
+    let base_stopped = ag.conversation(tid).await.unwrap();
+    let mut paused_queue_conv = base_stopped.clone();
+    paused_queue_conv.remote_queue.enqueue(
+        json!({ "prompt": "排队消息", "clientUserMessageId": "q-1" }),
+        1000,
+    );
+    paused_queue_conv.remote_queue.pause("收到停止请求，队列已暂停");
+    assert_eq!(
+        paused_queue_conv.editable_last_message(),
+        Some(("turn-stopped-with-queue".into(), "user-stopped-q".into())),
+        "停止后保留已暂停排队消息仍须允许编辑最后一条消息"
+    );
+    assert_eq!(
+        paused_queue_conv.view(false, "audit", None, None)["messageEditReady"],
+        true
+    );
+
+    let mut manual_paused_conv = base_stopped.clone();
+    manual_paused_conv.remote_queue.enqueue(
+        json!({ "prompt": "手动暂停", "clientUserMessageId": "q-manual" }),
+        1000,
+    );
+    manual_paused_conv.remote_queue.pause_item("q-manual").unwrap();
+    manual_paused_conv.remote_queue.enqueue(
+        json!({ "prompt": "后续排队", "clientUserMessageId": "q-next" }),
+        1001,
+    );
+    assert_eq!(
+        manual_paused_conv.view(false, "audit", None, None)["messageEditReady"],
+        true
+    );
+
+    let mut editing_draft_conv = base_stopped.clone();
+    editing_draft_conv.remote_queue.enqueue(
+        json!({ "prompt": "待取回", "clientUserMessageId": "q-edit" }),
+        1000,
+    );
+    editing_draft_conv
+        .remote_queue
+        .begin_edit(
+            "q-edit",
+            "edit-1",
+            &json!({ "originalText": "待取回", "clientUserMessageId": "q-edit", "createdAt": 1000 }),
+        )
+        .unwrap();
+    assert_eq!(
+        editing_draft_conv.view(false, "audit", None, None)["messageEditReady"],
+        true
+    );
+
+    for (label, state) in [("发送中消息", "sending"), ("送达未知消息", "unknown")] {
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.remote_queue.messages.clear();
+            c.remote_queue.enqueue(
+                json!({ "prompt": label, "clientUserMessageId": format!("q-{state}") }),
+                1000,
+            );
+            c.remote_queue.messages[0].state = state.into();
+        }
+        let conv = ag.conversation(tid).await.unwrap();
+        assert!(conv.editable_last_message().is_none(), "{label}必须阻断末条编辑");
+        assert_eq!(conv.view(false, "audit", None, None)["messageEditReady"], false, "{label}");
+        let err = ag
+            .command(
+                "editMessage",
+                &json!({
+                    "threadId": tid,
+                    "turnId": "turn-stopped-with-queue",
+                    "messageId": "user-stopped-q",
+                    "historyHead": "agy-head-stop",
+                    "prompt": "改一下"
+                }),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.code), Some(409), "{label}应返回 409: {err:#}");
+    }
+    assert_eq!(rewind_calls.load(Ordering::SeqCst), 0, "未确认消息拦截时不得触发 /rewind");
 }
 
 #[tokio::test]

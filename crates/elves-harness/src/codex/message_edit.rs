@@ -55,13 +55,17 @@ impl CodexHarness {
         }
         drop(projection);
         let store = self.store_read();
+        // 用户要求（2026-12-09）：Codex 历史消息编辑的队列门控对齐 Claude——
+        // 存在排队消息（含点击停止/出错后已暂停或单条手动暂停项）及排队取回草稿（editing）时仍允许编辑历史；
+        // 仅拦截发送中/送达未知消息（sending/unknown/direct-sending/direct-unknown）及未确认的队列编辑事务。
         !store
             .0
             .queues
             .get(id)
-            .is_some_and(|queue| !queue.is_empty())
+            .is_some_and(|queue| super::store::has_unconfirmed_message(queue))
             && !store.0.edits.values().any(|edit| {
-                edit.thread_id == id && !matches!(edit.state.as_str(), "committed" | "canceled")
+                edit.thread_id == id
+                    && !matches!(edit.state.as_str(), "editing" | "committed" | "canceled")
             })
     }
 
@@ -120,7 +124,7 @@ impl CodexHarness {
         if !self.message_edit_ready(id, &identity["thread"]).await {
             return Err(error(
                 409,
-                "会话仍有执行、压缩、排队消息或待确认操作，暂不能编辑历史",
+                "会话仍有执行、压缩、未确认消息或待确认操作，暂不能编辑历史",
             ));
         }
         let mut cursor = Value::Null;
@@ -432,12 +436,33 @@ impl CodexHarness {
                 projection.push(json!({"method":"remote/threadReverted","params":{"threadId":id}}));
                 projection.push(json!({"method":"thread/editProgress","params":{"threadId":id,"stage":"sending"}}));
                 drop(projection);
-                self.store.lock().await.commit(|data| {
+                // 仅在 thread/revert 实际成功后才冻结原 paused / recovering 队列，避免回退前失败误改旧队列门禁与排队状态；
+                // 先固化残留未冻结项（含编辑原件）为系统 paused，再执行 start_input -> wait_queue，防止新轮次结束误放行旧项。
+                let paused_legacy_queue = self.store.lock().await.commit(|data| {
                     if data.generation_timings.get(id).is_some_and(|timing| removed.contains(&timing.turn_id)) {
                         data.generation_timings.remove(id);
                     }
-                    Ok(())
+                    let paused_legacy = if let Some(reason) = data
+                        .queue_gates
+                        .get(id)
+                        .filter(|gate| matches!(gate.phase.as_str(), "paused" | "recovering"))
+                        .map(|gate| {
+                            if gate.reason.is_empty() {
+                                "上次任务未确认正常结束，待发送消息已暂停；请手动重试。".to_owned()
+                            } else {
+                                gate.reason.clone()
+                            }
+                        })
+                    {
+                        data.pause_queue(id, &reason)
+                    } else {
+                        false
+                    };
+                    Ok(paused_legacy)
                 })?;
+                if paused_legacy_queue {
+                    self.queue_changed(id).await;
+                }
                 self.start_input(id, &followup, input, authorization).await
             }
             Ok(_) => Err(anyhow::anyhow!(
@@ -445,6 +470,7 @@ impl CodexHarness {
             )),
             Err(failure) => Err(failure),
         };
+        let mut marked_unknown = false;
         self.store.lock().await.commit(|data| {
             let queue = data.queues.entry(id.to_owned()).or_default();
             match &result {
@@ -461,11 +487,15 @@ impl CodexHarness {
                     if let Some(message) = queue.iter_mut().find(|message| message.id == intent.id)
                     {
                         message.state = "direct-unknown".into();
+                        marked_unknown = true;
                     }
                 }
             }
             Ok(())
         })?;
+        if marked_unknown {
+            self.queue_changed(id).await;
+        }
         result
     }
 }

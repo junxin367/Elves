@@ -792,8 +792,10 @@ impl Conversation {
     }
 
     /// 用户要求（2026-12-02）：Antigravity 仅开放最后一条原始用户消息通过官方 `/rewind` 编辑。
-    /// 仅当会话未删除、历史已加载、空闲、非压缩、无排队/队列编辑且存在有效原生 ID，
-    /// 同时末轮为已完成或已被原生确认取消（用户点“停止”）且无错误（含 ACP 错误帧拆出的尾部 `error` 项）、
+    /// 用户要求（2026-12-09）：队列门控与 Claude 保持一致——允许会话存在普通/已暂停排队消息及排队取回草稿时编辑最后一条消息
+    /// （如点击“停止”后保留已暂停队列的场景），仅拦截存在发送中或送达未知（`sending` / `unknown`）的未确认消息；
+    /// 同时仍要求会话未删除、非侧边、历史已加载、空闲、非压缩且存在有效原生 ID，
+    /// 末轮为已完成或已被原生确认取消（用户点“停止”）且无错误（含 ACP 错误帧拆出的尾部 `error` 项）、
     /// 无未落盘挂起输入、非继承快照、非纯压缩、不含引导消息且仅含单条用户消息时返回 `(turn_id, message_id)`。
     ///
     /// 用户要求（AGY-003，2026-12-06）：点击“停止”后的最后一条消息必须仍可编辑。
@@ -810,8 +812,7 @@ impl Conversation {
             || (self.discovered && !self.history_loaded)
             || self.active()
             || self.compacting()
-            || !self.remote_queue.messages.is_empty()
-            || self.remote_queue.edits.values().any(|e| e.state == "editing")
+            || self.remote_queue.has_unconfirmed_message()
         {
             return None;
         }
@@ -893,8 +894,8 @@ impl Conversation {
                     }
                 }
                 if item["type"] == "userMessage" {
-                    // 用户要求（2026-12-02）：Antigravity 仅开放最后一条原始用户消息经官方 `/rewind` 编辑，
-                    // 较早历史轮次、运行中、等待审批、外部占用或含引导/队列时保持 editable: false。
+                    // 用户要求（2026-12-02 / 2026-12-09）：Antigravity 仅开放最后一条原始用户消息经官方 `/rewind` 编辑，
+                    // 队列门控对齐 Claude（放行普通/已暂停排队消息与取回草稿），较早历史轮次、运行中、等待审批、外部占用、含引导或未确认消息时保持 editable: false。
                     let is_editable = editable_target.as_ref().is_some_and(|(t_id, m_id)| {
                         turn["id"].as_str() == Some(t_id.as_str())
                             && item["id"].as_str() == Some(m_id.as_str())

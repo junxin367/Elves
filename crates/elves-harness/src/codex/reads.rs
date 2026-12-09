@@ -646,8 +646,8 @@ impl CodexHarness {
         thread["forkedFrom"] = self.store_read().0.fork_sources.get(id).cloned()
             .unwrap_or(Value::Null);
         thread["editHistoryHead"] = super::message_edit::history_head(latest.as_ref());
-        thread["messageEditReady"] =
-            json!(latest.is_some() && self.message_edit_ready(id, &thread).await);
+        let message_edit_ready = latest.is_some() && self.message_edit_ready(id, &thread).await;
+        thread["messageEditReady"] = json!(message_edit_ready);
         let normalized_latest = latest
             .as_ref()
             .map(|turn| crate::service_history::normalize_history_turn(turn.clone()));
@@ -716,13 +716,9 @@ impl CodexHarness {
             }
         }
         let queue = self.queue(id).await;
-        if queue["queuedMessages"]
-            .as_array()
-            .is_some_and(|q| !q.is_empty())
-            || queue["queuedEdits"]
-                .as_array()
-                .is_some_and(|q| !q.is_empty())
-        {
+        // 用户要求（2026-12-09）：兼容字段 editableMessage 与 messageEditReady 保持同口径，
+        // 不再因存在普通/已暂停排队消息或排队编辑草稿而清零，仅在会话未就绪（含未确认发送/队列编辑事务）时置空。
+        if !message_edit_ready {
             thread["editableMessage"] = Value::Null;
         }
         for key in [

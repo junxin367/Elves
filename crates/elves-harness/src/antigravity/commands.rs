@@ -962,18 +962,24 @@ impl Antigravity {
                 "请等待 Antigravity 结束当前执行后再编辑最后一条消息",
             ));
         }
-        if !c.remote_queue.messages.is_empty()
-            || c.remote_queue.edits.values().any(|e| e.state == "editing")
-            || self
-                .requests
-                .lock()
-                .await
-                .get(id)
-                .is_some_and(|r| !r.is_empty())
+        // 用户要求（2026-12-09）：队列门控与 Claude 保持一致，允许带着已暂停/待发排队消息及取回草稿编辑，
+        // 仅拦截发送中或送达未知（sending/unknown）消息以及待确认的审批/提问。
+        if c.remote_queue.has_unconfirmed_message() {
+            return Err(error(
+                409,
+                "请先核对尚未确认的消息，再编辑最后一条消息",
+            ));
+        }
+        if self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|r| !r.is_empty())
         {
             return Err(error(
                 409,
-                "请先处理待发送消息、队列编辑和审批，再编辑最后一条消息",
+                "请先处理待确认的审批或提问，再编辑最后一条消息",
             ));
         }
         // 回退前强制校验并同步最新本地转录（Fail-Closed），避免外部新增轮次或未落盘轮次导致误回退上一轮。
@@ -985,18 +991,22 @@ impl Antigravity {
                 "请等待 Antigravity 结束当前执行后再编辑最后一条消息",
             ));
         }
-        if !c.remote_queue.messages.is_empty()
-            || c.remote_queue.edits.values().any(|e| e.state == "editing")
-            || self
-                .requests
-                .lock()
-                .await
-                .get(id)
-                .is_some_and(|r| !r.is_empty())
+        if c.remote_queue.has_unconfirmed_message() {
+            return Err(error(
+                409,
+                "请先核对尚未确认的消息，再编辑最后一条消息",
+            ));
+        }
+        if self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|r| !r.is_empty())
         {
             return Err(error(
                 409,
-                "请先处理待发送消息、队列编辑和审批，再编辑最后一条消息",
+                "请先处理待确认的审批或提问，再编辑最后一条消息",
             ));
         }
         if !c.edit_history_head.is_empty()
@@ -1113,6 +1123,7 @@ impl Antigravity {
         discovery_guard: tokio::sync::MutexGuard<'_, ()>,
         edit_lease: Option<OwnedSessionLease>,
     ) -> anyhow::Result<Arc<ActiveRuntime>> {
+        let mut queue_unpaused = false;
         let persist_res: anyhow::Result<()> = async {
             let mut saved = self.saved.lock().await;
             let conv = saved
@@ -1142,6 +1153,14 @@ impl Antigravity {
             conv.token_usage = restored_usage;
             conv.goal = Value::Null;
             conv.permission_mode = c.permission_mode.clone();
+            if conv.remote_queue.paused {
+                // 用户要求（2026-12-09）：编辑重发对齐 Claude 与 cmd_send——先固化原暂停队列中的所有旧项（含编辑原件）为系统 paused，
+                // 再解除全局 paused，既保证旧暂停项不被自动续发，也不阻塞新轮次期间的后续排队与单条暂停/恢复。
+                conv.remote_queue.freeze_pending_if_paused();
+                conv.remote_queue.paused = false;
+                conv.remote_queue.revision += 1;
+                queue_unpaused = true;
+            }
             self.persist_locked(&mut saved, Some(id)).await?;
             Ok(())
         }
@@ -1151,6 +1170,9 @@ impl Antigravity {
                 p.bundle.client.close().await;
             }
             return Err(err);
+        }
+        if queue_unpaused {
+            self.queue_changed(id).await;
         }
         self.subagent_discovery_cache.lock().await.remove(id);
         drop(discovery_guard);
@@ -1196,6 +1218,7 @@ impl Antigravity {
         // 单轮会话回退已不可逆地还原工作区并清空官方 TUI 会话（原磁盘轨迹仍保留旧首轮）：
         // 先立即把旧 native_id 移入 superseded_native_ids 并清空轮次与指标落盘，
         // 确保即便后续建连/派发失败，会话也已与工作区事实一致且无法触发二次 `/rewind`。
+        let mut queue_unpaused = false;
         let persist_res: anyhow::Result<()> = async {
             let mut saved = self.saved.lock().await;
             let conv = saved
@@ -1228,6 +1251,13 @@ impl Antigravity {
             conv.permission_mode = c.permission_mode.clone();
             conv.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
             conv.updated_at = now_ms();
+            if conv.remote_queue.paused {
+                // 单轮清空新建原生会话时同样先冻结原暂停队列项再解除整队 paused，保持与原位回退及 cmd_send 一致。
+                conv.remote_queue.freeze_pending_if_paused();
+                conv.remote_queue.paused = false;
+                conv.remote_queue.revision += 1;
+                queue_unpaused = true;
+            }
             self.persist_locked(&mut saved, Some(id)).await?;
             Ok(())
         }
@@ -1237,6 +1267,9 @@ impl Antigravity {
                 p.bundle.client.close().await;
             }
             return Err(err);
+        }
+        if queue_unpaused {
+            self.queue_changed(id).await;
         }
         self.subagent_discovery_cache.lock().await.remove(id);
         // 旧 native_id 已清空并移入 superseded_native_ids，后续将创建全新原生会话，释放旧 native_id 的编辑过渡租约。

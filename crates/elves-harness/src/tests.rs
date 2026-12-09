@@ -2874,6 +2874,227 @@ async fn harness_history_edit_unknown_send_confirms_only_the_same_new_message_wi
 }
 
 #[tokio::test]
+async fn harness_history_edit_allows_paused_queue_and_blocks_unconfirmed_messages() {
+    let (directory, authorization) = harness_fixture().await;
+    let controller = &authorization.controller;
+    let wait_idle = |thread_id: &str| {
+        let controller = controller.clone();
+        let authorization = authorization.clone();
+        let tid = thread_id.to_owned();
+        async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let detail = controller
+                        .call_authorized("thread", json!({"threadId":tid}), &authorization)
+                        .await
+                        .unwrap();
+                    if detail["thread"]["status"]["type"] == "idle" {
+                        return detail;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let created = controller
+        .call_authorized(
+            "create",
+            json!({"projectId":"project-a","prompt":"wait 首轮执行"}),
+            &authorization,
+        )
+        .await
+        .unwrap();
+    let id = created["threadId"].as_str().unwrap().to_owned();
+    controller
+        .call_authorized(
+            "send",
+            json!({"threadId":id,"prompt":"排队待保留","clientUserMessageId":"codex-paused-q1"}),
+            &authorization,
+        )
+        .await
+        .unwrap();
+    let q2_resp = controller
+        .call_authorized(
+            "send",
+            json!({"threadId":id,"prompt":"排队草稿待保留","clientUserMessageId":"codex-paused-q2"}),
+            &authorization,
+        )
+        .await
+        .unwrap();
+    let q2_msg = q2_resp["queuedMessages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["clientUserMessageId"] == "codex-paused-q2")
+        .unwrap()
+        .clone();
+    controller
+        .call_authorized("stop", json!({"threadId":id}), &authorization)
+        .await
+        .unwrap();
+    let detail = wait_idle(&id).await;
+    assert_eq!(
+        detail["thread"]["messageEditReady"], true,
+        "点击停止后保留已暂停排队消息时，Codex 仍须允许编辑历史消息"
+    );
+    assert!(
+        detail["thread"]["editableMessage"].is_object(),
+        "兼容字段 editableMessage 须与 messageEditReady 同口径保持可用"
+    );
+    assert_eq!(
+        detail["thread"]["queuedMessages"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(detail["thread"]["queuedMessages"][0]["paused"], true);
+    assert_eq!(detail["thread"]["queuedMessages"][1]["paused"], true);
+    // 取回其中一条作为排队编辑草稿后，仍须允许编辑历史；重发后再撤销取回仍保持系统暂停。
+    controller
+        .call_authorized(
+            "beginQueuedEdit",
+            json!({
+                "threadId": id,
+                "messageId": q2_msg["id"],
+                "editId": "draft-paused-q2",
+                "originalText": q2_msg["text"],
+                "clientUserMessageId": "codex-paused-q2",
+                "createdAt": q2_msg["createdAt"]
+            }),
+            &authorization,
+        )
+        .await
+        .unwrap();
+    let detail_with_draft = controller
+        .call_authorized("thread", json!({"threadId":id}), &authorization)
+        .await
+        .unwrap();
+    assert_eq!(
+        detail_with_draft["thread"]["messageEditReady"], true,
+        "存在排队取回草稿（editing）时，Codex 仍须允许编辑历史消息"
+    );
+    assert_eq!(
+        detail_with_draft["thread"]["queuedEdits"].as_array().unwrap().len(),
+        1
+    );
+    let history = controller
+        .call_authorized("history", json!({"threadId":id}), &authorization)
+        .await
+        .unwrap();
+    let first_turn = &history["data"][0];
+    let turn_id = first_turn["id"].as_str().unwrap().to_owned();
+    let message_id = first_turn["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "userMessage")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let edited = controller
+        .call_authorized(
+            "editMessage",
+            json!({
+                "threadId": id,
+                "turnId": turn_id,
+                "messageId": message_id,
+                "historyHead": detail_with_draft["thread"]["editHistoryHead"],
+                "clientUserMessageId": "codex-edit-with-paused-queue",
+                "prompt": "修改首轮内容"
+            }),
+            &authorization,
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited["deliveryState"], "accepted");
+    let uncertain_detail = wait_idle(&id).await;
+    let queue_after = controller
+        .call_authorized("queue", json!({"threadId":id}), &authorization)
+        .await
+        .unwrap();
+    assert_eq!(
+        queue_after["queuedMessages"].as_array().unwrap().len(),
+        1,
+        "编辑重发完成后，原已暂停排队消息必须保留且不被自动续发"
+    );
+    assert_eq!(queue_after["queuedMessages"][0]["paused"], true);
+    let canceled_draft = controller
+        .call_authorized(
+            "cancelQueuedEdit",
+            json!({"threadId":id,"editId":"draft-paused-q2"}),
+            &authorization,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        canceled_draft["queuedMessages"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(canceled_draft["queuedMessages"][1]["paused"], true);
+    let reverts = harness_engine_requests(directory.path())
+        .into_iter()
+        .filter(|frame| frame["method"] == "thread/revert" && frame["params"]["threadId"] == id)
+        .count();
+    assert_eq!(reverts, 1);
+
+    // 存在送达状态未确认消息（direct-unknown）时，必须阻断历史编辑并下发 messageEditReady=false。
+    let uncertain_history = controller
+        .call_authorized("history", json!({"threadId":id}), &authorization)
+        .await
+        .unwrap();
+    let latest_turn = &uncertain_history["data"][0];
+    let latest_turn_id = latest_turn["id"].as_str().unwrap().to_owned();
+    let latest_msg_id = latest_turn["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "userMessage")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        controller
+            .call_authorized(
+                "send",
+                json!({
+                    "threadId": id,
+                    "prompt": "uncertain 未确认发送",
+                    "clientUserMessageId": "codex-uncertain-block"
+                }),
+                &authorization,
+            )
+            .await
+            .is_err()
+    );
+    let blocked_detail = wait_idle(&id).await;
+    assert_eq!(blocked_detail["thread"]["status"]["type"], "idle");
+    assert_eq!(blocked_detail["thread"]["messageEditReady"], false);
+    assert!(blocked_detail["thread"]["editableMessage"].is_null());
+    let blocked_err = controller
+        .call_authorized(
+            "editMessage",
+            json!({
+                "threadId": id,
+                "turnId": latest_turn_id,
+                "messageId": latest_msg_id,
+                "historyHead": uncertain_detail["thread"]["editHistoryHead"],
+                "clientUserMessageId": "codex-edit-blocked-by-unknown",
+                "prompt": "不应放行"
+            }),
+            &authorization,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        blocked_err.to_string().contains("未确认消息"),
+        "存在未确认消息时必须返回拒绝提示: {blocked_err:#}"
+    );
+    controller.harness.release().await;
+}
+
+#[tokio::test]
 async fn harness_delete_receipt_confirms_success_and_replays_without_deleting_again() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
