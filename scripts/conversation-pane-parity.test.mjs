@@ -1728,14 +1728,15 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         mock.state.onSendAction = null;
 
         // 6.6 [R3-BUG7]:
-        // (1) 不支持 goalComposer 的线程按 72dc6824 语义关闭 /goal 前缀解析，输入 "/goal 目标校验" 作为普通正文完整发送、绝不静默剥离 /goal；
-        // (2) 支持 goalComposer 但存在阻断条件（已有未完成目标）的线程输入 "/goal 目标校验" 提交时必须拦截发送且完整保留输入框内 /goal 前缀。
+        // (1) 不支持 goalComposer 的线程按 72dc6824 语义关闭 /goal 前缀解析，输入 "/goal 目标校验" 作为普通正文完整发送、绝不静默剥离 /goal，也不得调用 /api/action/setGoal；
+        // (2) 支持 goalComposer 但存在阻断条件（已有未完成目标）的线程输入 "/goal 目标校验" 提交时必须拦截发送且完整保留输入框内 /goal 前缀，按线程校验 /api/action/send 与 /api/action/setGoal 均零新增请求。
         const ngSel = await h.openThreadInTarget(target, NOGOAL_PARITY_ID, "禁目标基底消息");
         const noGoalSentBodies = [];
         mock.state.onSendAction = async (body, reqId) => {
           noGoalSentBodies.push(body);
           return { status: 200, body: { requestId: reqId, state: "completed", result: { ok: true, threadId: body.threadId, deliveryState: "accepted", queuedMessages: [] } } };
         };
+        const ngLogStart = mock.apiLog.length;
         await h.setPromptText(ngSel, "/goal 目标校验");
         await h.waitFor(`document.querySelector(${JSON.stringify(`${ngSel} .send-button`)})?.disabled === false`);
         await cdp.eval(`(() => {
@@ -1748,9 +1749,13 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         }
         assert.equal(noGoalSentBodies.length, 1, `[${target.label}][R3-BUG7] 禁目标线程应按普通消息完整发送`);
         assert.equal(noGoalSentBodies[0]?.prompt, "/goal 目标校验", `[${target.label}][R3-BUG7] 禁目标线程不得静默剥离 /goal 前缀，实得：${noGoalSentBodies[0]?.prompt}`);
+        const ngSetGoalCalls = mock.apiLog.slice(ngLogStart).filter(entry =>
+          entry.path === "/api/action/setGoal" && entry.body?.threadId === NOGOAL_PARITY_ID
+        );
+        assert.deepEqual(ngSetGoalCalls, [], `[${target.label}][R3-BUG7] 禁目标线程不得调用 /api/action/setGoal，实得：${JSON.stringify(ngSetGoalCalls)}`);
         mock.state.onSendAction = null;
 
-        // 切到支持 goalComposer 的 CODEX_PARITY_ID 并写入进行中目标，校验 /goal 被阻断时不剥离前缀且不发请求
+        // 切到支持 goalComposer 的 CODEX_PARITY_ID 并写入进行中目标，校验 /goal 被阻断时不剥离前缀且不发 send/setGoal 请求
         mock.state.threads.get(CODEX_PARITY_ID).status = { type: "idle" };
         mock.state.threads.get(CODEX_PARITY_ID).goal = { objective: "进行中目标", status: "active" };
         const goalBlockedSel = await h.openThreadInTarget(target, CODEX_PARITY_ID, "保留基底消息");
@@ -1758,6 +1763,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         await new Promise(resolve => setTimeout(resolve, 80));
         let blockedGoalSendCalls = 0;
         mock.state.onSendAction = async (_b, reqId) => { blockedGoalSendCalls += 1; return { status: 200, body: { requestId: reqId, state: "completed", result: { ok: true } } }; };
+        const blockedLogStart = mock.apiLog.length;
         await h.setPromptText(goalBlockedSel, "/goal 目标校验");
         await new Promise(resolve => setTimeout(resolve, 60));
         await cdp.eval(`(() => {
@@ -1768,6 +1774,11 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         const blockedGoalPrompt = await cdp.eval(`document.querySelector(${JSON.stringify(`${goalBlockedSel} .prompt-editor`)})?.value || ""`);
         assert.ok(blockedGoalPrompt.includes("/goal"), `[${target.label}][R3-BUG7] /goal 被阻断时不得静默剥离 /goal 前缀，实得：${blockedGoalPrompt}`);
         assert.equal(blockedGoalSendCalls, 0, `[${target.label}][R3-BUG7] /goal 被阻断时不得调用 /api/action/send`);
+        const blockedGoalWriteCalls = mock.apiLog.slice(blockedLogStart).filter(entry =>
+          (entry.path === "/api/action/send" || entry.path === "/api/action/setGoal")
+          && entry.body?.threadId === CODEX_PARITY_ID
+        );
+        assert.deepEqual(blockedGoalWriteCalls, [], `[${target.label}][R3-BUG7] /goal 被阻断时目标线程不得产生 /api/action/send 或 /api/action/setGoal 请求，实得：${JSON.stringify(blockedGoalWriteCalls)}`);
         await h.setPromptText(goalBlockedSel, "");
         delete mock.state.threads.get(CODEX_PARITY_ID).goal;
         mock.pushEvent({ method: "thread/goal/cleared", params: { threadId: CODEX_PARITY_ID } });

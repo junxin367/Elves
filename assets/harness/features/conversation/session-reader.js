@@ -92,6 +92,7 @@ export function createSessionDataController({
   let queueRequest = null;
   let pollTimer = null;
   let reloadTimer = null;
+  let reloadSkipHistoryIfFresh = false;
   let unsubscribeSibling = () => {};
   let lastExecutedEffects = [];
   let syncedLiveStoreRef = null;
@@ -235,6 +236,7 @@ export function createSessionDataController({
     pollTimer = null;
     clearTimeout(reloadTimer);
     reloadTimer = null;
+    reloadSkipHistoryIfFresh = false;
   }
 
   function maybeCheckPendingCompaction() {
@@ -602,11 +604,21 @@ export function createSessionDataController({
     }, 2000);
   }
 
-  function scheduleSessionReload(delay = 180) {
-    if (!activeThreadId() || isDisposed() || !isVisible() || !isScopeValid() || reloadTimer != null) return;
+  function scheduleSessionReload(delay = 180, { skipInitialHistoryIfFresh = false } = {}) {
+    if (!activeThreadId() || isDisposed() || !isVisible() || !isScopeValid()) return;
+    if (reloadTimer != null) {
+      // 合并窗口内只要存在非指纹跳过的全量刷新请求，就降级为完整重读，避免漏拉历史。
+      if (!skipInitialHistoryIfFresh) reloadSkipHistoryIfFresh = false;
+      return;
+    }
+    reloadSkipHistoryIfFresh = skipInitialHistoryIfFresh === true;
     reloadTimer = setTimeout(() => {
+      const skipHistory = reloadSkipHistoryIfFresh;
       reloadTimer = null;
-      if (activeThreadId() && !isDisposed() && isVisible() && isScopeValid()) void reloadSessionThread().catch(() => {});
+      reloadSkipHistoryIfFresh = false;
+      if (activeThreadId() && !isDisposed() && isVisible() && isScopeValid()) {
+        void reloadSessionThread({ skipInitialHistoryIfFresh: skipHistory }).catch(() => {});
+      }
     }, delay);
   }
 
@@ -1125,6 +1137,7 @@ export function createSessionDataController({
     if (reloadTimer != null) {
       clearTimeout(reloadTimer);
       reloadTimer = null;
+      reloadSkipHistoryIfFresh = false;
     }
     const generation = foregroundReadGeneration;
     if (threadRequest?.generation === generation && threadRequest.threadId === threadId
@@ -1550,15 +1563,16 @@ export function createSessionDataController({
       onSyncSubagentMetaBar?.();
       onScheduleMessages?.();
       // 主面板由 history.js 的 onEventApplied 在空闲/完成事件后调度重读；
-      // 侧边与子智能体面板无 onEventApplied，须在此对齐空闲/完成/终态错误后的轻量重读，避免依赖 2s 轮询或不轮询线程永不同步。
+      // 侧边与子智能体面板无 onEventApplied，仅对明确的终态/空闲状态触发轻量重读，
+      // 并通过 skipInitialHistoryIfFresh 先查 /api/read/thread 核对 historyFingerprint，指纹一致时免发 /api/read/history。
       if (paneMode !== "main" && isPaneOnline() && !isEnded() && !document.hidden && !pageLeaving) {
         if (method === "turn/completed" || nativeError?.terminal) {
-          scheduleSessionReload(180);
+          scheduleSessionReload(180, { skipInitialHistoryIfFresh: true });
         } else if (method === "thread/status/changed") {
           const raw = params?.status?.status || params?.status;
           const statusType = typeof raw === "string" ? raw : raw?.type;
-          if (!["active", "inProgress", "running", "pending"].includes(statusType)) {
-            scheduleSessionReload(180);
+          if (["idle", "completed", "failed", "interrupted"].includes(statusType)) {
+            scheduleSessionReload(180, { skipInitialHistoryIfFresh: true });
           }
         }
       }

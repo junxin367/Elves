@@ -154,11 +154,13 @@ if (linkCheck.status !== 0) {
 
 // 链接检查只核对“导入了但对方没导出”；用了却没导入的名字要到运行时才暴露，页面里有同名 id 的元素时还会被浏览器
 // 变成同名全局变量，表现为“notice is not a function”。因此再用 TypeScript 的名称解析核对一遍（约 3 秒，不含 vendor）。
-// TypeScript 随管理端前端安装；没有安装时跳过并提示，不让检查因缺依赖而失败。
+// TypeScript 随管理端前端安装（CI 均先在 apps/elves-management 执行 npm ci）；缺少必需依赖时必须以非零状态失败，禁止静默跳过并输出“均有效”。
 {
-  const ts = loadTypeScript(resolve(root, "apps/elves-management/package.json"));
-  if (!ts) console.warn("未找到 TypeScript，已跳过网页模块的未声明名字与重复属性键检查（先在 apps/elves-management 执行 npm ci）。");
-  else {
+  const tsPackageJson = process.env.HARNESS_TS_PACKAGE_JSON || resolve(root, "apps/elves-management/package.json");
+  const ts = loadTypeScript(tsPackageJson);
+  if (!ts) {
+    errors.push("未找到 TypeScript，无法执行网页模块的未声明名字、重复属性键、重复声明与未使用变量/导入检查（请先在 apps/elves-management 执行 npm ci）。");
+  } else {
     const checked = new Map([...sources].filter(([file]) => !file.startsWith("vendor/"))
       .map(([file, text]) => [resolve(assetRoot, file), text]));
     const { undeclared, duplicates, redeclared, unused } = analyzeHarnessModules(ts, checked);

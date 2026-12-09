@@ -1782,4 +1782,235 @@ test("[侧边排队统一] 侧边会话完全复用主会话排队效果、按�
   }
 });
 
+test("[P2-3] 非主面板仅对明确终态/空闲状态触发轻量重读，且历史指纹一致时跳过 /api/read/history", async () => {
+  const [stateMod, modelMod, liveStoreMod, readerMod] = await Promise.all([
+    import(new URL("../assets/harness/core/state.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/session-model.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/live-store.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/session-reader.js", import.meta.url).href),
+  ]);
+
+  const prevSession = stateMod.session;
+  const prevConnected = stateMod.connected;
+  const prevDoc = globalThis.document;
+  const prevLocation = globalThis.location;
+  const prevFetch = globalThis.fetch;
+  const prevSessionStorage = globalThis.sessionStorage;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const makeMemoryStorage = () => {
+    const map = new Map();
+    return {
+      getItem: key => (map.has(String(key)) ? map.get(String(key)) : null),
+      setItem: (key, val) => { map.set(String(key), String(val)); },
+      removeItem: key => { map.delete(String(key)); },
+      clear: () => { map.clear(); },
+    };
+  };
+  globalThis.sessionStorage = makeMemoryStorage();
+  globalThis.localStorage = makeMemoryStorage();
+  const scope = JSON.stringify(["p2-3-dev", 1]);
+  const threadId = "side-p2-3-fp";
+  const apiCalls = [];
+  let serverFingerprint = {
+    latestTurnId: "t1",
+    turnCount: 1,
+    latestTurnStatus: "completed",
+    latestItemCount: 1,
+    incompleteItemCount: 0,
+    latestItemId: "a1",
+  };
+  let serverTurns = [{
+    id: "t1",
+    status: "completed",
+    items: [{ id: "a1", type: "agentMessage", status: "completed", text: "首轮回复" }],
+  }];
+
+  globalThis.document = { ...(prevDoc || {}), hidden: false };
+  globalThis.location = { ...(prevLocation || {}), origin: "http://127.0.0.1:45222", href: "http://127.0.0.1:45222/" };
+  globalThis.fetch = async (input) => {
+    const pathname = new URL(String(input), "http://127.0.0.1:45222").pathname;
+    apiCalls.push(pathname);
+    if (pathname === "/api/read/thread") {
+      return new Response(JSON.stringify({
+        thread: {
+          id: threadId,
+          backend: "codex",
+          viewKind: "side",
+          ephemeral: false,
+          status: { type: "idle" },
+          historyFingerprint: serverFingerprint,
+        }
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (pathname === "/api/read/history") {
+      return new Response(JSON.stringify({
+        data: [...serverTurns].reverse(),
+        nextCursor: null,
+        sideHistoryVersion: 1,
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+
+  try {
+    stateMod.setSession({ device: { id: "p2-3-dev", createdAtMs: 1 }, capabilities: { serviceSideThreads: true } });
+    stateMod.setConnected(true);
+    const lc = modelMod.reduceSessionLifecycle(
+      modelMod.reduceSessionLifecycle(
+        modelMod.createSessionLifecycleState({ ephemeral: false }),
+        { type: "THREAD_LOADED", thread: { id: threadId, status: { type: "idle" } }, requestId: 1 }
+      ).state,
+      { type: "HISTORY_LOADED", latestPage: true }
+    ).state;
+    const initialTurns = new Map([["t1", structuredClone(serverTurns[0])]]);
+    const paneState = {
+      threadId,
+      thread: { id: threadId, backend: "codex", viewKind: "side", ephemeral: false, status: { type: "idle" } },
+      turns: initialTurns,
+      transcriptEvents: new Map(),
+      turnVersions: new Map(),
+      itemVersions: new Map(),
+      turnFieldVersions: new Map(),
+      partialItems: new Set(),
+      sessionPlan: null,
+      claudeOrder: null,
+      historyCursor: null,
+      lifecycle: lc,
+      get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
+      get historyError() { return this.lifecycle.historyFetch.error; },
+      get transcriptChecking() { return this.lifecycle.freshness === "stale"; },
+      get threadMissing() { return modelMod.isSessionMissing(this.lifecycle); },
+      get threadMissingChecking() { return modelMod.isSessionMissingChecking(this.lifecycle); },
+      historyLoading: false,
+      historyLoadingOlder: false,
+      historyLoadingTurnId: null,
+      historyLoadingVersion: -1,
+      historyAutoFailed: false,
+      latestHistoryReadFailed: false,
+      followMessages: true,
+      historyScrollTop: 0,
+      messageVersion: 1,
+      threadReadVersion: 1,
+      statusVersion: 0,
+      tokenUsageVersion: 0,
+      goalVersion: 0,
+      queueVersion: 0,
+      questionVersion: 0,
+      fastModeVersion: 0,
+      knownTurnCount: 1,
+      sideHistoryVersion: 1,
+      pendingRenderDirty: false,
+    };
+    liveStoreMod.putLiveThreadStore(scope, threadId, {
+      thread: paneState.thread,
+      turns: initialTurns,
+      historyCursor: null,
+      knownTurnCount: 1,
+      hydrated: true,
+      syncState: "live",
+      sideHistoryVersion: 1,
+    });
+    const store = liveStoreMod.getLiveThreadStore(scope, threadId);
+    store.hydrated = true;
+    store.syncState = "live";
+    store.knownTurnCount = 1;
+
+    const loadedThreads = [];
+    const readErrors = [];
+    const controller = readerMod.createSessionDataController({
+      paneId: "side-p2-3",
+      paneMode: "side",
+      fixedThreadId: threadId,
+      ownerScope: scope,
+      allowPoll: false,
+      recordDiagnostics: false,
+      state: paneState,
+      getMessagesEl: () => null,
+      isDisposed: () => false,
+      isVisible: () => true,
+      isScopeValid: () => true,
+      isActiveThread: () => false,
+      onSyncState: () => {},
+      onRenderMessages: () => {},
+      onScheduleMessages: () => {},
+      onStreamItemUpdate: () => {},
+      onSyncHistoryButtons: () => {},
+      onSyncTabState: () => {},
+      onSyncPresence: () => {},
+      onReleasePresence: () => {},
+      onSyncSubagentMetaBar: () => {},
+      onThreadLoaded: thread => loadedThreads.push(thread),
+      onThreadReadError: (_tid, err) => { readErrors.push(err); return false; },
+      onUpdateComposer: () => {},
+      onUpdateContextUsage: () => {},
+      onRenderGoalStatus: () => {},
+      onRenderQueueArea: () => {},
+      onRequestsChanged: () => {},
+      onAsyncQuestionsChanged: () => {},
+      onScheduledMessagesChanged: () => {},
+      onMarkVisibleRead: () => {},
+    });
+
+    try {
+      // 1) waiting / notLoaded / active / 缺失 status 不得触发任何重读
+      controller.handleEvent({ method: "thread/status/changed", params: { threadId, status: { type: "waiting" } } });
+      controller.handleEvent({ method: "thread/status/changed", params: { threadId, status: { type: "notLoaded" } } });
+      controller.handleEvent({ method: "thread/status/changed", params: { threadId, status: { type: "active" } } });
+      controller.handleEvent({ method: "thread/status/changed", params: { threadId } });
+      await new Promise(resolve => prevSetTimeout(resolve, 260));
+      assert.deepEqual(apiCalls, [], `waiting/notLoaded/active/缺失状态不得触发重读，实得：${JSON.stringify(apiCalls)}`);
+
+      // 2) idle 状态与 turn/completed 在 historyFingerprint 与本地一致时，只发 /api/read/thread，跳过 /api/read/history
+      controller.handleEvent({ method: "thread/status/changed", params: { threadId, status: { type: "idle" } } });
+      await new Promise(resolve => prevSetTimeout(resolve, 260));
+      assert.deepEqual(readErrors.map(e => String(e)), [], `步骤 2 不应发生读取错误：${readErrors.map(e => e?.stack || String(e)).join("\n")}`);
+      assert.equal(loadedThreads.length, 1, "步骤 2 应实际完成 /api/read/thread 并触发 onThreadLoaded");
+      assert.deepEqual(apiCalls, ["/api/read/thread"], `指纹新鲜时应只查 /api/read/thread 而跳过 /api/read/history，实得：${JSON.stringify(apiCalls)}`);
+
+      apiCalls.length = 0;
+      controller.handleEvent({ method: "turn/completed", params: { threadId, turn: { id: "t1", status: "completed" } } });
+      await new Promise(resolve => prevSetTimeout(resolve, 260));
+      assert.equal(loadedThreads.length, 2, "turn/completed 在指纹一致时也应完成 /api/read/thread");
+      assert.deepEqual(apiCalls, ["/api/read/thread"], `turn/completed 指纹新鲜时应跳过 /api/read/history，实得：${JSON.stringify(apiCalls)}`);
+
+      // 3) 当服务端 historyFingerprint 发生变化（新轮次未同步）时，须自动补读 /api/read/history
+      apiCalls.length = 0;
+      serverTurns = [
+        serverTurns[0],
+        { id: "t2", status: "completed", items: [{ id: "a2", type: "agentMessage", status: "completed", text: "补拉回复" }] },
+      ];
+      serverFingerprint = {
+        latestTurnId: "t2",
+        turnCount: 2,
+        latestTurnStatus: "completed",
+        latestItemCount: 1,
+        incompleteItemCount: 0,
+        latestItemId: "a2",
+      };
+      controller.handleEvent({ method: "thread/status/changed", params: { threadId, status: { type: "completed" } } });
+      await new Promise(resolve => prevSetTimeout(resolve, 260));
+      assert.deepEqual(readErrors.map(e => String(e)), [], `步骤 3 不应发生读取错误：${readErrors.map(e => e?.stack || String(e)).join("\n")}`);
+      assert.equal(loadedThreads.length, 3, "步骤 3 应完成 /api/read/thread 并触发 onThreadLoaded");
+      assert.deepEqual(apiCalls, ["/api/read/thread", "/api/read/history"],
+        `指纹失配时必须先查 /api/read/thread 再补读 /api/read/history，实得：${JSON.stringify(apiCalls)}`);
+      assert.ok(paneState.turns.has("t2"), "补读 /api/read/history 后应将新轮次 t2 合并入面板状态");
+    } finally {
+      controller.dispose();
+    }
+  } finally {
+    liveStoreMod.clearLiveThreadStores(scope);
+    stateMod.setSession(prevSession);
+    stateMod.setConnected(prevConnected);
+    globalThis.document = prevDoc;
+    globalThis.location = prevLocation;
+    globalThis.fetch = prevFetch;
+    globalThis.sessionStorage = prevSessionStorage;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+  }
+});
+
 
