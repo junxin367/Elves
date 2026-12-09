@@ -6,7 +6,9 @@
 
 mod picker;
 
-use picker::{Candidate, Evidence, Focus, PickerInspection, PickerScreenDiag, Target};
+use picker::{
+    Candidate, Evidence, Focus, PickerInspection, PickerScreenDiag, Target,
+};
 use super::acp::EnvConfig;
 #[cfg(windows)]
 use super::quota_tui::ProcessJob;
@@ -34,6 +36,23 @@ const COLS: NonZeroU16 = NonZeroU16::new(160).unwrap();
 // 连续观察同一候选至少 120ms 再操作；300ms 仍读不全时每阶段最多请求一次无按键重绘。
 const PICKER_SETTLE: Duration = Duration::from_millis(120);
 const PICKER_REDRAW_AFTER: Duration = Duration::from_millis(300);
+// 用户要求（2026-12-09）：修复长会话在历史流式加载完成前过早发送 `/rewind` 导致弹出静态空面板或半载残缺面板的问题。
+// 实测 `agy` 首次回调 `statusLine(idle)` 时长会话仍停留在空白欢迎页，随后 0.6–2.8s 才集中流式渲染历史；
+// 已渲染历史的小会话走 40ms 快速路径不增延迟，欢迎页或历史流突增时等待落稳后再发 `/rewind`。
+const LOCAL_HISTORY_READY_TIMEOUT: Duration = Duration::from_millis(2500);
+const WSL_HISTORY_READY_TIMEOUT: Duration = Duration::from_millis(3500);
+const HISTORY_STREAM_QUIET_WINDOW: Duration = Duration::from_millis(150);
+const FAST_PROMPT_READY_DELAY: Duration = Duration::from_millis(40);
+// `agy` 已打开的 `/rewind` 面板为静态快照，不会随后台历史继续加载自动刷新；
+// 仅在 `open_picker` 阶段遇到空面板或疑似半载不一致时，按 `Esc` 关闭并等历史落稳后重开 `/rewind`（最多 3 次）。
+const MAX_PICKER_REOPEN_ATTEMPTS: u8 = 3;
+const PICKER_EMPTY_REOPEN_SETTLE: Duration = Duration::from_millis(250);
+const PICKER_CLOSE_TIMEOUT: Duration = Duration::from_millis(800);
+const PICKER_REOPEN_MIN_WAIT: Duration = Duration::from_millis(350);
+const PICKER_REOPEN_MAX_WAIT: Duration = Duration::from_millis(1800);
+// 重开后至少为新面板预留 800ms（渲染 + PICKER_SETTLE 120ms），避免关面板耗尽预算后必定超时。
+const PICKER_REOPEN_POST_RESERVE: Duration = Duration::from_millis(800);
+const PICKER_REOPEN_MIN_REMAINING: Duration = Duration::from_millis(1600);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 // 用户要求（2026-12-03）优化 Antigravity 历史消息编辑响应速度：
 // Windows 本机切换至原生 `elves.exe --agy-statusline-sink` 后单次回调耗时由 300–800ms 降至 ~10ms，
@@ -246,6 +265,11 @@ fn screen_diag_json(diag: &PickerScreenDiag, cursor: (u16, u16)) -> Value {
     map.insert("cursorRow".into(), json!(cursor.0));
     map.insert("cursorCol".into(), json!(cursor.1));
     map.insert("promptBarRows".into(), json!(diag.prompt_bar_rows));
+    map.insert(
+        "hasBottomPromptBar".into(),
+        json!(diag.has_bottom_prompt_bar),
+    );
+    map.insert("isSplashOnly".into(), json!(diag.is_splash_only));
     map.insert("hasRewindCmd".into(), json!(diag.has_rewind_cmd));
     map.insert("hasStatuslineMarker".into(), json!(diag.has_statusline_marker));
     map.insert("hasHeaderAnywhere".into(), json!(diag.has_header_anywhere));
@@ -764,6 +788,15 @@ fn build_command(
     Ok((cmd, uses_native_sink))
 }
 
+struct HistoryReadyOutcome {
+    prompt_bar_ready: bool,
+    waited_for_history: bool,
+    reason: &'static str,
+    elapsed: Duration,
+    inspection: PickerInspection,
+    cursor: (u16, u16),
+}
+
 struct RewindOutput {
     recent: Vec<u8>,
     screen: vt100::Parser,
@@ -1195,6 +1228,168 @@ impl RewindTerminal {
         }
     }
 
+    fn history_ready_timeout(&self) -> Duration {
+        if self.config.is_local() {
+            LOCAL_HISTORY_READY_TIMEOUT
+        } else {
+            WSL_HISTORY_READY_TIMEOUT
+        }
+    }
+
+    /// 等待 `agy` 终端离开空白欢迎页、底部输入区横线绘出且历史流式输出落稳后再发送 `/rewind`。
+    /// 小会话进入时历史已在屏上且 PTY 安静，40ms 快速返回不增延迟；大/长会话等流式历史渲染完成再发指令。
+    fn wait_for_history_ready_before_rewind(&mut self) -> anyhow::Result<HistoryReadyOutcome> {
+        let started = Instant::now();
+        let deadline = started + self.history_ready_timeout();
+        let initial_stats = self.output_stats();
+        let mut saw_splash_or_burst = false;
+        loop {
+            self.check_alive("等待历史加载", true)?;
+            let (inspection, cursor) = self.inspect_screen();
+            let stats = self.output_stats();
+            let now = Instant::now();
+            if inspection.candidate.is_some() {
+                return Ok(HistoryReadyOutcome {
+                    prompt_bar_ready: inspection.diag.has_bottom_prompt_bar,
+                    waited_for_history: saw_splash_or_burst,
+                    reason: "unexpected_picker",
+                    elapsed: started.elapsed(),
+                    inspection,
+                    cursor,
+                });
+            }
+            let is_splash = inspection.diag.is_splash_only;
+            let has_bar = inspection.diag.has_bottom_prompt_bar;
+            let bytes_since_start = stats.total_bytes.saturating_sub(initial_stats.total_bytes);
+            let quiet_for = stats
+                .last_chunk_at
+                .map_or(HISTORY_STREAM_QUIET_WINDOW, |t| now.saturating_duration_since(t));
+            if is_splash || !has_bar || bytes_since_start >= 1024 {
+                saw_splash_or_burst = true;
+            }
+            if !saw_splash_or_burst && has_bar && !is_splash {
+                std::thread::sleep(FAST_PROMPT_READY_DELAY);
+                let (after_inspection, after_cursor) = self.inspect_screen();
+                if after_inspection.candidate.is_some() {
+                    return Ok(HistoryReadyOutcome {
+                        prompt_bar_ready: after_inspection.diag.has_bottom_prompt_bar,
+                        waited_for_history: false,
+                        reason: "unexpected_picker",
+                        elapsed: started.elapsed(),
+                        inspection: after_inspection,
+                        cursor: after_cursor,
+                    });
+                }
+                let after_stats = self.output_stats();
+                if after_stats.total_bytes.saturating_sub(stats.total_bytes) < 1024
+                    && after_inspection.diag.has_bottom_prompt_bar
+                    && !after_inspection.diag.is_splash_only
+                {
+                    return Ok(HistoryReadyOutcome {
+                        prompt_bar_ready: true,
+                        waited_for_history: false,
+                        reason: "fast_ready",
+                        elapsed: started.elapsed(),
+                        inspection: after_inspection,
+                        cursor: after_cursor,
+                    });
+                }
+                saw_splash_or_burst = true;
+                continue;
+            }
+            if saw_splash_or_burst
+                && has_bar
+                && !is_splash
+                && quiet_for >= HISTORY_STREAM_QUIET_WINDOW
+            {
+                return Ok(HistoryReadyOutcome {
+                    prompt_bar_ready: true,
+                    waited_for_history: true,
+                    reason: "history_settled",
+                    elapsed: started.elapsed(),
+                    inspection,
+                    cursor,
+                });
+            }
+            if now >= deadline {
+                let reason = if is_splash {
+                    "splash_timeout"
+                } else if !has_bar {
+                    "no_prompt_bar_timeout"
+                } else {
+                    "stream_busy_timeout"
+                };
+                return Ok(HistoryReadyOutcome {
+                    prompt_bar_ready: has_bar,
+                    waited_for_history: true,
+                    reason,
+                    elapsed: started.elapsed(),
+                    inspection,
+                    cursor,
+                });
+            }
+            std::thread::sleep(self.poll_interval());
+        }
+    }
+
+    /// 仅在 `open_picker` 阶段遇到静态空面板或疑似半载旧列表时调用：
+    /// 先发 `Esc` 确认面板关闭并回到主输入区，扣除关面板耗时并预留重开后稳态窗口，
+    /// 等待后台历史流输出落稳且再次复核已处于主输入区后，才重发 `\x15/rewind\r` 拉取最新列表。
+    fn reopen_picker(&mut self, remaining_budget: Duration) -> anyhow::Result<bool> {
+        let reopen_started = Instant::now();
+        self.send(b"\x1b")?;
+        let close_deadline = Instant::now() + PICKER_CLOSE_TIMEOUT.min(remaining_budget);
+        let mut closed = false;
+        while Instant::now() < close_deadline {
+            self.check_alive("关闭残缺 /rewind 面板", true)?;
+            let (inspection, _) = self.inspect_screen();
+            if picker::is_picker_closed_to_prompt(&inspection.diag)
+                && inspection.candidate.is_none()
+            {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(self.poll_interval());
+        }
+        if !closed {
+            return Ok(false);
+        }
+        let remaining_after_close = remaining_budget.saturating_sub(reopen_started.elapsed());
+        if remaining_after_close < PICKER_REOPEN_POST_RESERVE {
+            return Ok(false);
+        }
+        let wait_budget = remaining_after_close.saturating_sub(PICKER_REOPEN_POST_RESERVE);
+        let max_wait = PICKER_REOPEN_MAX_WAIT.min(wait_budget);
+        let min_wait = PICKER_REOPEN_MIN_WAIT.min(max_wait);
+        let wait_started = Instant::now();
+        while wait_started.elapsed() < max_wait {
+            self.check_alive("重开 /rewind 前等待历史流", true)?;
+            let (inspection, _) = self.inspect_screen();
+            let stats = self.output_stats();
+            let now = Instant::now();
+            let quiet_for = stats
+                .last_chunk_at
+                .map_or(HISTORY_STREAM_QUIET_WINDOW, |t| now.saturating_duration_since(t));
+            if wait_started.elapsed() >= min_wait
+                && !inspection.diag.is_splash_only
+                && picker::is_picker_closed_to_prompt(&inspection.diag)
+                && inspection.candidate.is_none()
+                && quiet_for >= HISTORY_STREAM_QUIET_WINDOW
+            {
+                break;
+            }
+            std::thread::sleep(self.poll_interval());
+        }
+        // 发送 `/rewind` 前强制复核仍处于主输入态而非已打开面板，防止误向菜单发送回车。
+        let (pre_send, _) = self.inspect_screen();
+        if !picker::is_picker_closed_to_prompt(&pre_send.diag) || pre_send.candidate.is_some() {
+            return Ok(false);
+        }
+        self.clear_output();
+        self.send(b"\x15/rewind\r")?;
+        Ok(true)
+    }
+
     fn wait_for_candidate(
         &mut self,
         native_id: &str,
@@ -1208,11 +1403,19 @@ impl RewindTerminal {
         };
         let started = Instant::now();
         let pty_start = self.output_stats();
+        let mut attempt_started = started;
         let mut observed: Option<Candidate> = None;
         let mut changed_at = started;
         let mut redrawn = false;
+        let mut redraw_count: u8 = 0;
         let mut redraw_at_ms: Option<u64> = None;
         let mut redraw_pty_start: Option<PtyOutputStats> = None;
+        let mut reopen_attempts: u8 = 0;
+        let mut reopen_aborted = false;
+        let mut reopen_reasons: Vec<&'static str> = Vec::new();
+        let mut empty_picker_since: Option<Instant> = None;
+        let mut last_mismatch_candidate: Option<Candidate> = None;
+        let mut confirmed_mismatch = false;
         let mut polls = 0u32;
         let mut observed_changes = 0u32;
         let mut ever_saw_header = false;
@@ -1242,6 +1445,8 @@ impl RewindTerminal {
                 extra.insert("expectedFocus".into(), json!(focus.as_str()));
                 extra.insert("polls".into(), json!(polls));
                 extra.insert("redrawn".into(), json!(redrawn));
+                extra.insert("reopenAttempts".into(), json!(reopen_attempts));
+                extra.insert("reopenReasons".into(), json!(reopen_reasons));
                 extra.insert("pty".into(), pty_delta_json(pty_start, self.output_stats(), now));
                 extra.insert("screen".into(), screen_diag_json(&inspection.diag, cursor));
                 self.log_phase_detail(
@@ -1273,6 +1478,12 @@ impl RewindTerminal {
             if diag.has_header_anywhere || diag.has_footer || diag.has_current_anywhere {
                 promote_stage(2, "picker_landmarks");
             }
+            let is_empty_static_picker = focus == Focus::Current
+                && diag.parse_reject == "no_entry_above_current"
+                && diag.has_header_anywhere
+                && diag.has_footer
+                && diag.has_selected_current;
+            let is_splash_now = diag.is_splash_only;
             let mut parsed_other_focus = None;
             if let Some(parsed) = inspection.candidate.as_ref() {
                 ever_parsed_candidate = true;
@@ -1316,8 +1527,14 @@ impl RewindTerminal {
                 extra.insert("polls".into(), json!(polls));
                 extra.insert("observedChanges".into(), json!(observed_changes));
                 extra.insert("redrawn".into(), json!(redrawn));
+                extra.insert("redrawCount".into(), json!(redraw_count));
                 if let Some(ms) = redraw_at_ms {
                     extra.insert("redrawAtMs".into(), json!(ms));
+                }
+                extra.insert("reopenAttempts".into(), json!(reopen_attempts));
+                extra.insert("reopenAborted".into(), json!(reopen_aborted));
+                if !reopen_reasons.is_empty() {
+                    extra.insert("reopenReasons".into(), json!(reopen_reasons));
                 }
                 extra.insert(
                     "pty".into(),
@@ -1334,7 +1551,67 @@ impl RewindTerminal {
                 );
                 return Ok(row);
             }
-            if now.duration_since(started) >= timeout {
+            // 仅在 open_picker 阶段对“空面板”或“首次疑似半载不一致”尝试 Esc 关闭并重开 `/rewind`；
+            // select_last（已发上移键）严禁重开，保持只读复核。
+            if focus == Focus::Current {
+                let remaining = timeout.saturating_sub(now.duration_since(started));
+                if is_empty_static_picker {
+                    let since = *empty_picker_since.get_or_insert(now);
+                    if !reopen_aborted
+                        && reopen_attempts < MAX_PICKER_REOPEN_ATTEMPTS
+                        && now.duration_since(since) >= PICKER_EMPTY_REOPEN_SETTLE
+                        && remaining >= PICKER_REOPEN_MIN_REMAINING
+                    {
+                        if self.reopen_picker(remaining)? {
+                            reopen_attempts += 1;
+                            reopen_reasons.push("empty_picker");
+                            observed = None;
+                            changed_at = Instant::now();
+                            attempt_started = changed_at;
+                            redrawn = false;
+                            redraw_at_ms = None;
+                            redraw_pty_start = None;
+                            empty_picker_since = None;
+                            continue;
+                        } else {
+                            reopen_aborted = true;
+                            reopen_reasons.push("empty_reopen_aborted");
+                        }
+                    }
+                } else {
+                    empty_picker_since = None;
+                }
+
+                if settled && evidence == Evidence::Different {
+                    let same_as_prev_mismatch = last_mismatch_candidate.is_some()
+                        && last_mismatch_candidate.as_ref() == observed.as_ref();
+                    if same_as_prev_mismatch && reopen_attempts >= 1 && !is_splash_now {
+                        // 重开前后历史均非欢迎页且列表末条与总数完全相同，确认是真实目标不一致，快速失败。
+                        confirmed_mismatch = true;
+                    } else if !reopen_aborted
+                        && reopen_attempts < MAX_PICKER_REOPEN_ATTEMPTS
+                        && remaining >= PICKER_REOPEN_MIN_REMAINING
+                    {
+                        last_mismatch_candidate = observed.take();
+                        if self.reopen_picker(remaining)? {
+                            reopen_attempts += 1;
+                            reopen_reasons.push("stale_mismatch");
+                            changed_at = Instant::now();
+                            attempt_started = changed_at;
+                            redrawn = false;
+                            redraw_at_ms = None;
+                            redraw_pty_start = None;
+                            empty_picker_since = None;
+                            continue;
+                        }
+                        // 未能安全关闭并重开时中止后续重开，恢复 observed 交由超时/不一致路径收尾。
+                        reopen_aborted = true;
+                        reopen_reasons.push("mismatch_reopen_aborted");
+                        observed = last_mismatch_candidate.take();
+                    }
+                }
+            }
+            if confirmed_mismatch || now.duration_since(started) >= timeout {
                 let plain_before_esc = self.plain_output();
                 let final_stats = self.output_stats();
                 let (final_diag, final_cursor) = (inspection.diag, cursor);
@@ -1384,9 +1661,16 @@ impl RewindTerminal {
                 extra.insert("polls".into(), json!(polls));
                 extra.insert("observedChanges".into(), json!(observed_changes));
                 extra.insert("redrawn".into(), json!(redrawn));
+                extra.insert("redrawCount".into(), json!(redraw_count));
                 if let Some(ms) = redraw_at_ms {
                     extra.insert("redrawAtMs".into(), json!(ms));
                 }
+                extra.insert("reopenAttempts".into(), json!(reopen_attempts));
+                extra.insert("reopenAborted".into(), json!(reopen_aborted));
+                if !reopen_reasons.is_empty() {
+                    extra.insert("reopenReasons".into(), json!(reopen_reasons));
+                }
+                extra.insert("confirmedMismatch".into(), json!(confirmed_mismatch));
                 extra.insert("pty".into(), pty_delta_json(pty_start, final_stats, now));
                 if let Some(rs) = redraw_pty_start {
                     extra.insert("ptyAfterRedraw".into(), pty_delta_json(rs, final_stats, now));
@@ -1433,8 +1717,12 @@ impl RewindTerminal {
                 );
                 bail!("{reason}");
             }
-            if !redrawn && now.duration_since(started) >= PICKER_REDRAW_AFTER {
+            if !redrawn
+                && empty_picker_since.is_none()
+                && now.duration_since(attempt_started) >= PICKER_REDRAW_AFTER
+            {
                 // 缺帧时仅刷新画面，不再发方向键或回车；重绘后重新观察候选是否稳定。
+                redraw_count = redraw_count.saturating_add(1);
                 redraw_at_ms = Some(now.duration_since(started).as_millis() as u64);
                 redraw_pty_start = Some(self.output_stats());
                 self.trigger_redraw_resize();
@@ -1575,23 +1863,19 @@ impl RewindTerminal {
             );
         }
 
-        // 阶段 2：等待主输入区横线就绪（最多 150ms）后发送 `/rewind`，替代无条件 200ms 干等。
+        // 阶段 2：等待终端离开空白欢迎页、底部输入区横线绘出且历史流输出落稳后再发 `/rewind`；
+        // 小会话直接走 40ms 快速路径，大/长会话等历史流刷完再发指令，避免弹出空面板或半载残缺列表。
         let picker_started = Instant::now();
-        let prompt_ready_deadline = picker_started + Duration::from_millis(150);
-        let mut prompt_bar_ready = false;
-        while Instant::now() < prompt_ready_deadline {
-            if self.plain_output().contains("────") {
-                prompt_bar_ready = true;
-                std::thread::sleep(Duration::from_millis(40));
-                break;
-            }
-            std::thread::sleep(self.poll_interval());
-        }
-        let prompt_wait_elapsed = picker_started.elapsed();
-        let (before_send_inspection, before_send_cursor) = self.inspect_screen();
+        let ready = self.wait_for_history_ready_before_rewind()?;
+        let prompt_bar_ready = ready.prompt_bar_ready;
+        let prompt_wait_elapsed = ready.elapsed;
+        let before_send_inspection = ready.inspection;
+        let before_send_cursor = ready.cursor;
         if before_send_inspection.candidate.is_some() {
             let mut extra = serde_json::Map::new();
             extra.insert("promptBarReady".into(), json!(prompt_bar_ready));
+            extra.insert("waitedForHistory".into(), json!(ready.waited_for_history));
+            extra.insert("historyReadyReason".into(), json!(ready.reason));
             extra.insert(
                 "promptWaitMs".into(),
                 json!(prompt_wait_elapsed.as_millis() as u64),
@@ -1615,6 +1899,8 @@ impl RewindTerminal {
         if let Err(err) = self.send(b"\x15/rewind\r") {
             let mut extra = serde_json::Map::new();
             extra.insert("promptBarReady".into(), json!(prompt_bar_ready));
+            extra.insert("waitedForHistory".into(), json!(ready.waited_for_history));
+            extra.insert("historyReadyReason".into(), json!(ready.reason));
             extra.insert(
                 "promptWaitMs".into(),
                 json!(prompt_wait_elapsed.as_millis() as u64),
@@ -1634,6 +1920,8 @@ impl RewindTerminal {
             let stats = self.output_stats();
             let mut extra = serde_json::Map::new();
             extra.insert("promptBarReady".into(), json!(prompt_bar_ready));
+            extra.insert("waitedForHistory".into(), json!(ready.waited_for_history));
+            extra.insert("historyReadyReason".into(), json!(ready.reason));
             extra.insert(
                 "promptWaitMs".into(),
                 json!(prompt_wait_elapsed.as_millis() as u64),
@@ -2625,5 +2913,95 @@ if ($k.Key -eq 'Enter') {
                 (Evidence::Incomplete, "no_age")
             );
         }
+    }
+
+    #[test]
+    fn picker_recognizes_absolute_dates_and_distinguishes_splash_vs_loaded_screens() {
+        // 1. 跨天/跨月短日期与带年份日期都能正确截断历史条目边界并标为 has_age=true
+        let older_panel = "\
+Rewind Conversation
+  前一条消息
+    (Dec 3) · 10 files changed +961 -399
+
+  没有问题 (方案 A)
+    (Dec 3) · 6 files changed +177 -79
+
+  继续
+    (Dec 4) · 30 files changed +12059 -183
+
+> (current)
+  [7-14 of 14 items]
+Keyboard: ↑/↓ Navigate  enter Select  esc Cancel";
+        let insp = Candidate::inspect(older_panel);
+        assert_eq!(insp.diag.parse_reject, "ok");
+        assert_eq!(insp.diag.age_rows, 3);
+        let row = insp.candidate.expect("Dec 4 条目应被正确单独切分");
+        assert!(row.has_age());
+        assert_eq!(Target::new("继续").compare_detailed(&row), (Evidence::Matches, "exact_text"));
+
+        for date_tag in ["(Nov 26)", "(Dec 3, 2025)", "(2026-12-03)", "(yesterday)"] {
+            let panel = format!(
+                "Rewind Conversation\n  Earlier\n    {date_tag}\n\n  目标消息 (v2)\n    {date_tag}\n\n> (current)\nKeyboard: ↑/↓ Navigate  enter Select  esc Cancel"
+            );
+            let parsed = Candidate::inspect(&panel).candidate.expect(date_tag);
+            assert!(parsed.has_age(), "{date_tag}");
+            assert_eq!(
+                Target::new("目标消息 (v2)").compare_detailed(&parsed),
+                (Evidence::Matches, "exact_text"),
+                "{date_tag}"
+            );
+        }
+
+        // 2. 启动欢迎页（仅 logo + 空输入区）应被识别为 splash_only，避免过早发 /rewind
+        let splash = format!(
+            "\n      ▄▀▀▄        Antigravity CLI 1.5.27\n     ▀▀▀▀▀▀       user@example.com\n    ▀▀▀▀▀▀▀▀      E:/repo\n   ▄▀▀    ▀▀▄\n  ▄▀▀      ▀▀▄\n\n{bar}\n>\n{bar}\nelves-rewind",
+            bar = "─".repeat(160)
+        );
+        assert!(picker::has_bottom_prompt_bar(&splash));
+        assert!(picker::is_splash_only_screen(&splash));
+
+        // 3. 历史流渲染 Markdown 短横线/表格线时，底部无输入区纯横线，不得提前判为 prompt_bar_ready
+        let streaming_table = "  ──────\n  维度 │ 选择 A │ 选择 B\n  ────────┼────────┼────────\n  内容 │ 1 │ 2\n  内容 │ 3 │ 4\n  内容 │ 5 │ 6\n  内容 │ 7 │ 8\n  内容 │ 9 │ 10";
+        assert!(!picker::has_bottom_prompt_bar(streaming_table));
+        assert!(!picker::is_splash_only_screen(streaming_table));
+
+        // 4. 即使只有 1 轮极短对话保留在欢迎页下方（总行数 <= 6 但含 `> 你好`），也不得误判为 splash_only
+        let one_turn_compact = format!(
+            "\n      ▄▀▀▄        Antigravity CLI 1.5.27\n     ▀▀▀▀▀▀       user@example.com\n    ▀▀▀▀▀▀▀▀      E:/repo\n   ▄▀▀    ▀▀▄\n  ▄▀▀      ▀▀▄\n> 你好\n{bar}\n>\n{bar}\nelves-rewind",
+            bar = "─".repeat(160)
+        );
+        assert!(picker::has_bottom_prompt_bar(&one_turn_compact));
+        assert!(!picker::is_splash_only_screen(&one_turn_compact));
+
+        // 5. 欢迎页多出 2 行提示信息（共 7 行且无对话轮次）仍应识别为 splash_only
+        let splash_with_tips = format!(
+            "\n      ▄▀▀▄        Antigravity CLI 1.5.27\n     ▀▀▀▀▀▀       user@example.com\n    ▀▀▀▀▀▀▀▀      E:/repo\n   ▄▀▀    ▀▀▄\n  ▄▀▀      ▀▀▄\n  Tip: press ? for shortcuts\n  Workspace trusted\n{bar}\n>\n{bar}\nelves-rewind",
+            bar = "─".repeat(160)
+        );
+        assert!(picker::is_splash_only_screen(&splash_with_tips));
+
+        // 6. 聊天历史正文含字面 `(current)` 与底栏字样（无论是否含标题）时，关面板回到主输入框均应正确判为已关闭
+        let bar = "─".repeat(160);
+        let history_with_literal_markers = format!(
+            "  Explain > (current) in TUI\n  Keyboard: ↑/↓ Navigate  enter Select  esc Cancel\n{bar}\n>\n{bar}\nelves-rewind"
+        );
+        let closed_insp = Candidate::inspect(&history_with_literal_markers);
+        assert!(closed_insp.candidate.is_none());
+        assert_eq!(closed_insp.diag.parse_reject, "no_header");
+        assert!(closed_insp.diag.has_current_anywhere);
+        assert!(closed_insp.diag.prompt_after_footer_row.is_some());
+        assert!(picker::is_picker_closed_to_prompt(&closed_insp.diag));
+
+        let history_with_full_panel_quote = format!(
+            "  Rewind Conversation\n  Keyboard: ↑/↓ Navigate  enter Select  esc Cancel\n{bar}\n>\n{bar}\nelves-rewind"
+        );
+        let closed_full = Candidate::inspect(&history_with_full_panel_quote);
+        assert!(closed_full.candidate.is_none());
+        assert_eq!(closed_full.diag.parse_reject, "prompt_after_footer");
+        assert!(picker::is_picker_closed_to_prompt(&closed_full.diag));
+
+        // 7. 正常打开的 /rewind 面板不得误判为已关闭
+        let opened_insp = Candidate::inspect(older_panel);
+        assert!(!picker::is_picker_closed_to_prompt(&opened_insp.diag));
     }
 }

@@ -65,6 +65,8 @@ impl Evidence {
 pub(super) struct PickerScreenDiag {
     pub(super) non_empty_rows: usize,
     pub(super) prompt_bar_rows: usize,
+    pub(super) has_bottom_prompt_bar: bool,
+    pub(super) is_splash_only: bool,
     pub(super) has_rewind_cmd: bool,
     pub(super) has_statusline_marker: bool,
     pub(super) has_header_anywhere: bool,
@@ -169,6 +171,136 @@ impl Target {
     }
 }
 
+fn is_english_month_abbr(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "jan"
+            | "feb"
+            | "mar"
+            | "apr"
+            | "may"
+            | "jun"
+            | "jul"
+            | "aug"
+            | "sep"
+            | "oct"
+            | "nov"
+            | "dec"
+    )
+}
+
+fn is_valid_day(s: &str) -> bool {
+    (1..=2).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u8>().is_ok_and(|d| (1..=31).contains(&d))
+}
+
+/// 识别官方 `/rewind` 面板条目时间：兼容相对时间（`now` / `just now` / `yesterday` / `* ago`）、
+/// 跨天/跨月短日期（`Dec 3`、`Nov 26`、`Dec 3, 2025`）及 ISO 日期（`2026-12-03`）。
+/// 用户要求（2026-12-09）：修复多日前旧会话因日期格式为 `(Dec 3)` / `(Nov 26)` 导致整页条目拼接与 `no_age` 超时。
+fn is_age_or_date_token(age: &str) -> bool {
+    let lower = age.to_ascii_lowercase();
+    if lower == "now" || lower == "just now" || lower == "yesterday" || lower.ends_with(" ago") {
+        return true;
+    }
+    let parts: Vec<&str> = age.split_ascii_whitespace().collect();
+    match parts.as_slice() {
+        [month, day] => return is_english_month_abbr(month) && is_valid_day(day),
+        [month, day_comma, year] => {
+            let Some(day) = day_comma.strip_suffix(',') else {
+                return false;
+            };
+            return is_english_month_abbr(month)
+                && is_valid_day(day)
+                && year.len() == 4
+                && year.bytes().all(|b| b.is_ascii_digit())
+                && year
+                    .parse::<u16>()
+                    .is_ok_and(|y| (1970..=2999).contains(&y));
+        }
+        _ => {}
+    }
+    if age.len() == 10 {
+        let b = age.as_bytes();
+        if b[4] == b'-' && b[7] == b'-' {
+            let y = &age[0..4];
+            let m = &age[5..7];
+            let d = &age[8..10];
+            if y.bytes().all(|c| c.is_ascii_digit())
+                && m.bytes().all(|c| c.is_ascii_digit())
+                && d.bytes().all(|c| c.is_ascii_digit())
+                && y.parse::<u16>().is_ok_and(|v| (1970..=2999).contains(&v))
+                && m.parse::<u8>().is_ok_and(|v| (1..=12).contains(&v))
+                && d.parse::<u8>().is_ok_and(|v| (1..=31).contains(&v))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 判断屏幕某行是否为底部输入区纯水平边框线（允许 ConPTY 插入空白，排除 Markdown 短分隔线与表格线）。
+fn is_prompt_bar_row(row: &str) -> bool {
+    let mut count = 0usize;
+    for ch in row.chars() {
+        if ch == '─' {
+            count += 1;
+        } else if !ch.is_whitespace() {
+            return false;
+        }
+    }
+    count >= 16
+}
+
+/// 仅检查终端底部最后 5 条非空行内是否已绘出输入区纯横线，
+/// 避免长会话流式渲染历史正文中的 Markdown 横线或表格边框提前触发 `/rewind`。
+pub(super) fn has_bottom_prompt_bar(screen: &str) -> bool {
+    screen
+        .lines()
+        .filter(|r| !r.trim().is_empty())
+        .rev()
+        .take(5)
+        .any(is_prompt_bar_row)
+}
+
+/// 判断当前终端是否仍停留在 `agy` 刚启动时的空白欢迎页（仅 logo/提示 + 空输入框，历史对话尚未流式到达）。
+/// 实测大/长会话（3MB–19MB）在首次 `statusLine(idle)` 时仍处于此态，此时立即发送 `/rewind`
+/// 会打开 0 条或半载的静态残缺面板且不会自动刷新。
+pub(super) fn is_splash_only_screen(screen: &str) -> bool {
+    let rows: Vec<_> = screen.lines().collect();
+    let Some(last_bar) = rows.iter().rposition(|r| is_prompt_bar_row(r)) else {
+        return false;
+    };
+    let prompt_top = (last_bar.saturating_sub(8)..last_bar)
+        .rev()
+        .find(|&i| is_prompt_bar_row(rows[i]))
+        .unwrap_or(last_bar);
+    let above: Vec<_> = rows[..prompt_top]
+        .iter()
+        .copied()
+        .filter(|r| !r.trim().is_empty())
+        .collect();
+    let has_turn_content = above.iter().any(|r| {
+        is_prompt_bar_row(r)
+            || r.trim_start()
+                .starts_with(['>', '❯', '▸', '○', '●', '⎿'])
+    });
+    !above.is_empty()
+        && above.len() <= 8
+        && !has_turn_content
+        && above
+            .iter()
+            .any(|r| compact_text(r).contains("antigravitycli"))
+}
+
+/// 判断 `/rewind` 面板是否已真正关闭并回到主输入区：
+/// 避免直接依赖全屏扫描的 `has_current_anywhere`（历史消息正文可能包含字面 `(current)`），
+/// 同时兼容历史正文恰好包含 `Keyboard: ... enter Select ... esc Cancel` 的极端情况。
+pub(super) fn is_picker_closed_to_prompt(diag: &PickerScreenDiag) -> bool {
+    (!diag.has_footer || diag.prompt_after_footer_row.is_some()) && diag.has_bottom_prompt_bar
+}
+
 // 原生新面板把时间放在下一行，旧面板与单行预览可放在同一行；正文自己的括号不是条目边界。
 fn split_age(line: &str) -> (&str, bool) {
     for (i, _) in line.rmatch_indices('(') {
@@ -180,7 +312,7 @@ fn split_age(line: &str) -> (&str, bool) {
             continue;
         }
         let age = age.trim();
-        if age == "now" || age == "just now" || age.ends_with(" ago") {
+        if is_age_or_date_token(age) {
             return (line[..i].trim_end(), true);
         }
     }
@@ -248,6 +380,8 @@ impl Candidate {
         let mut diag = PickerScreenDiag {
             non_empty_rows: 0,
             prompt_bar_rows: 0,
+            has_bottom_prompt_bar: has_bottom_prompt_bar(screen),
+            is_splash_only: is_splash_only_screen(screen),
             has_rewind_cmd: false,
             has_statusline_marker: false,
             has_header_anywhere: false,
@@ -329,6 +463,11 @@ impl Candidate {
         };
         diag.has_footer = true;
         diag.footer_row = Some(footer);
+        // 先行探测底栏下方是否已出现主输入提示符，避免 `no_header` 提前返回时漏填该字段影响 `is_picker_closed_to_prompt`。
+        diag.prompt_after_footer_row = rows[footer + 1..]
+            .iter()
+            .position(|r| r.trim_start().starts_with(['>', '❯']))
+            .map(|offset| footer + 1 + offset);
 
         // 标题和键盘提示可能有不同缩进。恰好名为 Rewind Conversation 的用户条目后面有自己的时间行。
         let Some(header) = (0..footer).rev().find(|&i| {
@@ -342,11 +481,7 @@ impl Candidate {
         diag.header_row = Some(header);
 
         // 保留官方底部状态栏和边框；其后已经出现主输入提示符时，不能再把旧面板当作当前菜单。
-        if let Some(offset) = rows[footer + 1..]
-            .iter()
-            .position(|r| r.trim_start().starts_with(['>', '❯']))
-        {
-            diag.prompt_after_footer_row = Some(footer + 1 + offset);
+        if diag.prompt_after_footer_row.is_some() {
             return reject(diag, "prompt_after_footer");
         }
 
