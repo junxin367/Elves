@@ -1014,11 +1014,12 @@ test("显示模式保留空目录的自定义输入，关闭模式清除隐藏�
 });
 
 
-test("公共菜单搜索等待输入法完成、去重组合事件且旧输入不能污染新菜单", () => {
+test("公共菜单搜索等待输入法完成、通过标准 compositionend 监听上屏去重且旧输入不能污染新菜单", async () => {
   const h = sessionFilterPopupHarness();
   h.trigger.searchMode = "on";
   h.open();
   const oldPopup = h.context.activePopup, input = oldPopup.input;
+  assert.equal(input.oncompositionend, undefined, "不得依赖真实浏览器不存在的 input.oncompositionend 属性");
   const render = h.context.renderPopup;
   let renders = 0;
   h.context.renderPopup = () => { renders++; render(); };
@@ -1026,10 +1027,16 @@ test("公共菜单搜索等待输入法完成、去重组合事件且旧输入�
   input.oninput({ isComposing: true });
   assert.equal(oldPopup.query, "");
   assert.equal(renders, 0);
-  input.oncompositionend();
+  input.dispatchEvent({ type: "compositionend" });
   input.oninput({ isComposing: false });
   assert.equal(oldPopup.query, "中文");
   assert.equal(renders, 1, "组合结束和随后的 input 只提交一次查询");
+  // 兼容部分中文输入法在 compositionend 当刻尚未写完最终值、紧随微任务才刷新的场景
+  input.dispatchEvent({ type: "compositionend" });
+  input.value = "git";
+  await Promise.resolve();
+  assert.equal(oldPopup.query, "git");
+  assert.equal(renders, 2, "微任务兜底应在 compositionend 晚写值时提交查询且不重复触发");
   const another = h.element("button");
   another.menuOptions = [{ label: "另一个菜单", action() {} }];
   h.context.openPopup(another);

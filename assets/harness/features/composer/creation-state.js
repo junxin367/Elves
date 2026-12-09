@@ -23,10 +23,11 @@ export function newChatProjectOptions(projects = []) {
   return [
     ...projects.map(project => ({
       value: project.id, label: project.name, title: project.name,
+      // 用户要求项目选择搜索仅按项目名匹配：不注入工作区路径 searchText，且重名项目用于视觉区分的路径 description 也不参与搜索。
       description: names.get(project.name) > 1
         ? (Array.isArray(project.roots) ? project.roots.join(" · ") : project.cwd || "")
         : "",
-      searchText: Array.isArray(project.roots) ? project.roots.join(" ") : project.cwd || "",
+      searchLabelOnly: true,
       icon: "folder"
     })),
     { value: "", label: "不在项目中工作", icon: "close", footer: true }

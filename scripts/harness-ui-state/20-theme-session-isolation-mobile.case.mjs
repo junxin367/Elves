@@ -537,6 +537,8 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
   assert.equal(options[1].description, "E:/repo/one");
   assert.equal(options[3].description, "");
   assert.equal(options[3].title, "超长项目名称用于验证菜单单行超出隐藏不要换行展示效果");
+  assert.ok(options.slice(1).every(o => o.searchText === undefined && o.searchLabelOnly === true),
+    "定时任务项目选项不得注入路径 searchText，且须仅按项目名搜索");
 
   assert.match(scheduledSrc, /projectSelect\.popupClassName\s*=\s*"project-picker-popup"/);
   assert.match(scheduledSrc, /projectSelect\.popupWidth\s*=\s*400/);
@@ -734,7 +736,7 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
   const popup9 = popupCtx.getActivePopup();
   const searchInput = popup9.input;
   assert.ok(searchInput, "9 个项目应自动显示搜索框");
-  assert.equal(searchInput.placeholder, "搜索项目名称或路径");
+  assert.equal(searchInput.placeholder, "搜索项目名称");
   assert.equal(doc.activeElement, searchInput, "PC 应自动聚焦搜索框");
 
   searchInput.value = "Project-7";
@@ -752,6 +754,29 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
     stopPropagation() {},
   });
   assert.deepEqual(committed, ["p-7"], "搜索后在输入框直接回车应提交首个命中的项目而非顶部固定项");
+
+  // 2.1) 仅按项目名搜索：不匹配 roots/cwd 及同名项目用于展示区分的路径 description
+  popupCtx.closePopup(false, { immediate: true });
+  const triggerNameOnly = el("button", "scheduled-select");
+  triggerNameOnly.searchMode = "on";
+  triggerNameOnly.popupClassName = "project-picker-popup";
+  triggerNameOnly.value = "";
+  triggerNameOnly.selectOptions = [
+    { value: "", label: "不在项目中工作", icon: "close", header: true },
+    { value: "p-zero", label: "ZeroOne", title: "ZeroOne", description: "", searchLabelOnly: true, icon: "folder" },
+    { value: "p-dup-git", label: "sc_code", title: "sc_code", description: "E:\\code\\junes\\github\\sc_code", searchLabelOnly: true, icon: "folder" },
+    { value: "p-dup-d", label: "sc_code", title: "sc_code", description: "D:\\code\\sc\\sc_code", searchLabelOnly: true, icon: "folder" },
+    { value: "p-gitnest", label: "GitNest", title: "GitNest", description: "", searchLabelOnly: true, icon: "folder" },
+  ];
+  popupCtx.openPopup(triggerNameOnly);
+  const nameOnlyPopup = popupCtx.getActivePopup();
+  nameOnlyPopup.input.value = "git";
+  nameOnlyPopup.input.oninput({ isComposing: false });
+  assert.deepEqual(
+    Array.from(nameOnlyPopup.list.children[1].querySelectorAll("button"), node => node.dataset.value),
+    ["p-gitnest"],
+    "搜索 git 时不得命中路径或同名项目 description 中含 github 的其他项目"
+  );
 
   // 3) 样式契约：顶部固定分隔线 + 单行超出隐藏不换行
   assert.match(styleCss, /\.ui-popup \.popup-list\.has-header,\.ui-popup \.popup-list\.has-footer\{display:flex;flex-direction:column;overflow:hidden\}/);

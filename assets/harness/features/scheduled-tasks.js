@@ -242,7 +242,7 @@ function scheduledProjectOptions(selectedId = "") {
   for (const project of projects) {
     counts.set(project.name, (counts.get(project.name) || 0) + 1);
   }
-  // 用户要求定时任务项目菜单与新建会话项目菜单保持一致，并将“不在项目中工作”固定在顶部（header: true）且单行省略不换行。
+  // 用户要求定时任务项目菜单与新建会话项目菜单保持一致，仅按项目名搜索（不匹配路径），并将“不在项目中工作”固定在顶部（header: true）且单行省略不换行。
   const options = [
     { value: "", label: "不在项目中工作", icon: "close", header: true },
     ...projects.map(project => ({
@@ -252,7 +252,7 @@ function scheduledProjectOptions(selectedId = "") {
       description: counts.get(project.name) > 1
         ? (Array.isArray(project.roots) ? project.roots.join(" · ") : project.cwd || "")
         : "",
-      searchText: Array.isArray(project.roots) ? project.roots.join(" ") : project.cwd || "",
+      searchLabelOnly: true,
       icon: "folder"
     }))
   ];
@@ -262,6 +262,7 @@ function scheduledProjectOptions(selectedId = "") {
       value: selectedId,
       label: fallbackLabel,
       title: fallbackLabel,
+      searchLabelOnly: true,
       icon: "folder"
     });
   }

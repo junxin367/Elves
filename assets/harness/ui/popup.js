@@ -385,7 +385,7 @@ function syncPopupSearch(popup) {
     const search = createMenuSearch({
       className: "popup-search", value: popup.query,
       label: trigger.selectSearchLabel || "搜索可选项目",
-      placeholder: trigger.selectSearchPlaceholder || "搜索项目名称或路径",
+      placeholder: trigger.selectSearchPlaceholder || "搜索项目名称",
       onQuery(value) {
         if (activePopup !== popup || popup.input !== search) return;
         popup.query = value; popup.index = 0;
@@ -413,8 +413,14 @@ export function renderPopup({ skipUnchanged = false } = {}) {
   if (!activePopup) return;
   const searchFocusRemoved = syncPopupSearch(activePopup);
   const { trigger, list, query, submenu } = activePopup;
-  const rawChoices = (trigger.selectOptions || trigger.menuOptions).filter(option =>
-    option.header || option.footer || !query || `${option.label} ${option.description || ""} ${option.searchText || ""}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const rawChoices = (trigger.selectOptions || trigger.menuOptions).filter(option => {
+    if (option.header || option.footer || !query) return true;
+    // 用户要求项目选择搜索仅按项目名匹配，不匹配工作区路径（含同名项目用于区分展示的 description 路径）。
+    const haystack = (trigger.selectSearchLabelOnly || option.searchLabelOnly)
+      ? String(option.label || "")
+      : `${option.label} ${option.description || ""} ${option.searchText || ""}`;
+    return haystack.toLowerCase().includes(query.trim().toLowerCase());
+  });
   const custom = trigger.selectCustomOption?.(query);
   if (custom && !trigger.selectOptions.some(option => option.value === custom.value)) rawChoices.push(custom);
   const hasHeader = rawChoices.some(option => option.header);

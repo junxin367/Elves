@@ -35,6 +35,8 @@ test("项目选择只保留已保存项目，真实同名项目显示路径，�
   assert.deepEqual(Array.from(options, option => option.value), ["saved-z", "saved-a", "saved-unique", ""]);
   assert.deepEqual(Array.from(options.slice(0, 3), option => option.description),
     ["C:\\repo\\one", "D:\\repo\\two", ""]);
+  assert.ok(options.slice(0, 3).every(option => option.searchText === undefined && option.searchLabelOnly === true),
+    "项目选择选项不得注入路径 searchText，且须仅按项目名搜索");
   assert.equal(options.at(-1).label, "不在项目中工作");
   assert.deepEqual(options, context.newChatProjectOptions(projects.filter(project => !project.synthetic)));
 });

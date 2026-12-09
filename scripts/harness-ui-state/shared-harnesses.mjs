@@ -64,8 +64,23 @@ export function sessionFilterPopupHarness({ enabled = ["codex:local", "claude:ws
   class PopupNode {
     constructor(tag, className = "", text = "") {
       this.tag = tag; this.className = className; this.textContent = text; this.children = [];
-      this.dataset = {}; this.attributes = new Map(); this.style = {}; this.disabled = false; this.isConnected = true;
+      this.dataset = {}; this.attributes = new Map(); this.listeners = new Map();
+      this.style = {}; this.disabled = false; this.isConnected = true;
       this.classList = { toggle() {}, add() {}, remove() {} };
+    }
+    addEventListener(name, callback) {
+      if (!this.listeners.has(name)) this.listeners.set(name, []);
+      this.listeners.get(name).push(callback);
+    }
+    removeEventListener(name, callback) {
+      const list = this.listeners.get(name);
+      if (!list) return;
+      this.listeners.set(name, list.filter(fn => fn !== callback));
+    }
+    dispatchEvent(event) {
+      const evt = typeof event === "string" ? { type: event, target: this } : { target: this, ...event };
+      for (const fn of [...(this.listeners.get(evt.type) || [])]) fn.call(this, evt);
+      return true;
     }
     append(...children) { for (const child of children) { child.parentElement = this; this.children.push(child); } }
     prepend(...children) { for (const child of children) child.parentElement = this; this.children.unshift(...children); }

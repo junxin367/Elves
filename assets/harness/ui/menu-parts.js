@@ -208,8 +208,16 @@ export function createMenuSearch({ id, label, placeholder = label, value = "", o
     if (input.value === applied) return;
     applied = input.value; onQuery?.(input.value);
   };
-  input.oninput = event => { if (!event.isComposing) update(); };
-  input.oncompositionend = update;
+  input.oninput = event => { if (!event?.isComposing) update(); };
+  // HTMLInputElement 不存在标准 oncompositionend 属性，真实浏览器/WebView2 必须通过 addEventListener 监听；
+  // 同时补一次去重微任务，兼容部分中文输入法（如微信输入法、搜狗）在 compositionend 后稍晚刷入最终值且不再补发 input 的时序。
+  const onCompositionEnd = () => {
+    update();
+    Promise.resolve().then(() => {
+      if (input.isConnected !== false) update();
+    });
+  };
+  input.addEventListener?.("compositionend", onCompositionEnd);
   return input;
 }
 
