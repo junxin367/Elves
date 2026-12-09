@@ -585,7 +585,7 @@ impl Antigravity {
             }
         }
 
-        let supports_image = init["agentCapabilities"]["promptCapabilities"]["image"] == true;
+        let prompt_caps = projection::PromptCapabilities::from_initialize(&init);
         let supports_steering = projection::supports_prompt_steering(&init);
         let has_own_turns = c.turns.iter().any(|t| !is_inherited_turn(t));
         let receipt_source = gemini_root.and_then(|root| {
@@ -605,7 +605,9 @@ impl Antigravity {
             native_session_id,
             receipt_source,
             initialize_result: init,
-            supports_image,
+            supports_image: prompt_caps.image,
+            supports_audio: prompt_caps.audio,
+            supports_embedded_context: prompt_caps.embedded_context,
             supports_steering,
             dangerously_skip_permissions,
         });
@@ -671,7 +673,7 @@ impl Antigravity {
                 }
             }
         }
-        let supports_image = init["agentCapabilities"]["promptCapabilities"]["image"] == true;
+        let prompt_caps = projection::PromptCapabilities::from_initialize(&init);
         let supports_steering = projection::supports_prompt_steering(&init);
         let receipt_source = gemini_root.and_then(|root| {
             input_receipt::Source::new(
@@ -691,7 +693,9 @@ impl Antigravity {
             native_session_id: new_native_id,
             receipt_source,
             initialize_result: init,
-            supports_image,
+            supports_image: prompt_caps.image,
+            supports_audio: prompt_caps.audio,
+            supports_embedded_context: prompt_caps.embedded_context,
             supports_steering,
             dangerously_skip_permissions,
         });

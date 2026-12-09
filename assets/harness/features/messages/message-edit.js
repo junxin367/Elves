@@ -725,7 +725,21 @@ export function updateMessageEditor({ followEnd = false } = {}) {
     ? isGoalSlashPrompt(value)
     : /^\/goal(?=\s|$)/i.test(String(value ?? "").trimStart()));
   const goalQuoteConflict = hasQuotes && isGoalPrompt(edit.text);
-  const sendDisabled = locked || unavailable || unsupportedModelSettings || goalQuoteConflict || (!edit.text.trim() && !hasQuotes);
+  // 用户要求（2026-12-09）：纯图片或纯音频/视频/PDF 附件消息（无文字正文）在历史行内编辑时同样允许直接重发；
+  // Claude 后端仅通过 retain_history_files 保留文件附件，Antigravity / Codex 可完整保留图片、文件及外部多模态媒体。
+  const hasPreservedAttachments = Boolean(
+    edit.preservedAttachments && (
+      claudeThreadId(edit.threadId)
+        ? (Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0)
+        : (
+          (Array.isArray(edit.preservedAttachments.content) && edit.preservedAttachments.content.length > 0)
+          || (Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0)
+          || (Array.isArray(edit.preservedAttachments.remoteImages) && edit.preservedAttachments.remoteImages.length > 0)
+          || (Array.isArray(edit.preservedAttachments.remoteVideos) && edit.preservedAttachments.remoteVideos.length > 0)
+        )
+    )
+  );
+  const sendDisabled = locked || unavailable || unsupportedModelSettings || goalQuoteConflict || (!edit.text.trim() && !hasQuotes && !hasPreservedAttachments);
   edit.form.setAttribute("aria-busy", String(locked));
   edit.input.readOnly = locked || unavailable;
   // 遵循 DESIGN.md 第 30/49 条：提交期间对编辑区发送按钮启用锁宽 loading 态，避免按钮尺寸跳动与重复提交。
@@ -867,7 +881,19 @@ async function submitMessageEdit() {
     : [];
   const combinedQuotes = [...(edit.quotes || []), ...reconciledInlineQuotes];
   const quotesPayload = typeof serializeQuotesPayload === "function" ? serializeQuotesPayload(combinedQuotes) : [];
-  if (!prompt && !quotesPayload.length) { notice("请输入修改后的消息"); return; }
+  const hasPreservedAttachments = Boolean(
+    edit.preservedAttachments && (
+      claudeThreadId(edit.threadId)
+        ? (Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0)
+        : (
+          (Array.isArray(edit.preservedAttachments.content) && edit.preservedAttachments.content.length > 0)
+          || (Array.isArray(edit.preservedAttachments.fileAttachments) && edit.preservedAttachments.fileAttachments.length > 0)
+          || (Array.isArray(edit.preservedAttachments.remoteImages) && edit.preservedAttachments.remoteImages.length > 0)
+          || (Array.isArray(edit.preservedAttachments.remoteVideos) && edit.preservedAttachments.remoteVideos.length > 0)
+        )
+    )
+  );
+  if (!prompt && !quotesPayload.length && !hasPreservedAttachments) { notice("请输入修改后的消息"); return; }
   const isGoalPrompt = value => (typeof isGoalSlashPrompt === "function"
     ? isGoalSlashPrompt(value)
     : /^\/goal(?=\s|$)/i.test(String(value ?? "").trimStart()));

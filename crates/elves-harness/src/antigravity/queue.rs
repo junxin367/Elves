@@ -719,19 +719,8 @@ impl AntigravityQueue {
         images.extend(payload["images"].as_array().into_iter().flatten().cloned());
         updated.payload["images"] = json!(images);
         crate::validate_merged_input_images(&updated.payload)?;
-        // 提交阶段快速核验图片可读性及无文件附件时的非空内容，派发时再执行无感压缩。
-        let has_files = updated.payload["files"].as_array().is_some_and(|files| !files.is_empty());
-        if has_files {
-            if !updated.payload["images"].as_array().is_none_or(|imgs| imgs.is_empty()) {
-                let mut check = updated.payload.clone();
-                if check["prompt"].as_str().is_none_or(|s| s.trim().is_empty()) {
-                    check["prompt"] = json!(" ");
-                }
-                super::projection::validate_prompt_inputs(&check, true)?;
-            }
-        } else {
-            super::projection::validate_prompt_inputs(&updated.payload, true)?;
-        }
+        // 提交阶段快速核验图片可读性与非空内容（原生兼容文件与外部媒体附件），派发时再执行无感压缩与多模态适配。
+        super::projection::validate_prompt_inputs(&updated.payload, true)?;
         updated.state = "queued".into();
         updated.reason.clear();
         updated.manual_paused = false;

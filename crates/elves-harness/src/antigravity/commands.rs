@@ -1048,7 +1048,12 @@ impl Antigravity {
             .join("\n");
         let mut edited_payload =
             crate::input_files::retain_history_files(&self.directory, original, payload)?;
-        // 保留原消息附带图片（含统一暂存 localImage、内联 image 与外部本地转录同步而来的图片；外部图片无法安全还原时 Fail-Closed 拦截）。
+        // 始终清除客户端可能传入的内部键，仅允许由下方 `resolve_external_media` 经受控 `.user_uploaded/` 校验后写入。
+        if let Some(obj) = edited_payload.as_object_mut() {
+            obj.remove("_agyExternalMediaBlocks");
+        }
+        // 保留原消息附带媒体（含统一暂存 localImage、内联 image 与外部本地转录同步而来的图片/音频/视频/PDF；
+        // 外部媒体无法安全还原时 Fail-Closed 拦截）。
         let mut preserved_images: Vec<Value> = original["content"]
             .as_array()
             .into_iter()
@@ -1066,19 +1071,32 @@ impl Antigravity {
                 _ => None,
             })
             .collect();
-        if preserved_images.is_empty() {
-            preserved_images = self.resolve_external_media_images(c, original).await?;
+        let has_external_media = original["_agyExternalMedia"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty());
+        if has_external_media {
+            let resolved = self.resolve_external_media(c, original).await?;
+            if preserved_images.is_empty() && !resolved.images.is_empty() {
+                preserved_images = resolved.images;
+            }
+            if !resolved.media_blocks.is_empty() {
+                edited_payload["_agyExternalMediaBlocks"] = json!(resolved.media_blocks);
+            }
         }
         edited_payload["images"] = json!(preserved_images);
-        // 在触发不可逆 `/rewind` 前按当前实例已知图片能力完成提示词块校验，避免无效载荷先回退磁盘与历史。
-        let known_supports_image = self
+        // 在触发不可逆 `/rewind` 前按当前实例已知多模态能力完成提示词块校验，避免无效载荷先回退磁盘与历史。
+        let known_caps = self
             .runtimes
             .lock()
             .await
             .get(id)
-            .map(|rt| rt.supports_image)
-            .unwrap_or(true);
-        projection::validate_prompt_inputs(&edited_payload, known_supports_image)?;
+            .map(|rt| rt.prompt_capabilities())
+            .unwrap_or(projection::PromptCapabilities {
+                image: true,
+                audio: true,
+                embedded_context: true,
+            });
+        projection::validate_prompt_inputs_with_caps(&edited_payload, known_caps)?;
 
         let active_goal = match parsed_goal {
             Some(AgyGoalCommand::Set(objective))
@@ -1297,7 +1315,10 @@ impl Antigravity {
         };
         let prepared = async {
             Self::apply_acp_options(&mount.runtime, c, edited_payload).await?;
-            projection::validate_prompt_inputs(dispatch_payload, mount.runtime.supports_image)?;
+            projection::validate_prompt_inputs_with_caps(
+                dispatch_payload,
+                mount.runtime.prompt_capabilities(),
+            )?;
             let mut saved = self.saved.lock().await;
             let conv = saved
                 .conversations

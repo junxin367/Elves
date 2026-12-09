@@ -16,6 +16,7 @@ mod turn_dispatch;
 mod elicitation;
 mod input_receipt;
 pub(crate) mod local_store;
+mod media;
 pub(crate) mod order_barrier;
 pub(crate) mod projection;
 pub(crate) mod queue;
@@ -165,11 +166,21 @@ struct ActiveRuntime {
     #[allow(dead_code)]
     initialize_result: Value,
     supports_image: bool,
+    supports_audio: bool,
+    supports_embedded_context: bool,
     supports_steering: bool,
     dangerously_skip_permissions: bool,
 }
 
 impl ActiveRuntime {
+    pub(super) fn prompt_capabilities(&self) -> projection::PromptCapabilities {
+        projection::PromptCapabilities {
+            image: self.supports_image,
+            audio: self.supports_audio,
+            embedded_context: self.supports_embedded_context,
+        }
+    }
+
     /// 构造无共享宿主的独立运行时（仅限单元测试夹具，保持全部既有单测与旧单进程关闭语义兼容）。
     #[cfg(test)]
     fn standalone(
@@ -181,6 +192,7 @@ impl ActiveRuntime {
         supports_steering: bool,
         dangerously_skip_permissions: bool,
     ) -> Self {
+        let caps = projection::PromptCapabilities::from_initialize(&initialize_result);
         let order = client.order().clone();
         Self {
             client,
@@ -192,6 +204,8 @@ impl ActiveRuntime {
             receipt_source,
             initialize_result,
             supports_image,
+            supports_audio: caps.audio,
+            supports_embedded_context: caps.embedded_context,
             supports_steering,
             dangerously_skip_permissions,
         }

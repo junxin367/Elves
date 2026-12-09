@@ -217,7 +217,7 @@ pub(super) fn probe_windows_db_handle_with_exempt(
 
 /// 严格路径校验：仅目标或中间目录不存在（`NotFound`）时返回 `Ok(None)`；
 /// 遇到符号链接/重解析点、路径越界、权限不足或其他 IO 错误一律返回 `Err`（Fail-Closed）。
-pub(super) fn safe_descendant_path_strict(
+pub(crate) fn safe_descendant_path_strict(
     root: &Path,
     components: &[&str],
 ) -> Result<Option<(PathBuf, std::fs::Metadata)>, String> {

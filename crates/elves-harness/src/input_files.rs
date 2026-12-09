@@ -358,6 +358,46 @@ fn owned_attachment_path(directory: &Path, source: &str) -> Option<(PathBuf, Str
     Some((slot.join(parts[4]), parts[0].into(), parts[2].into(), index, parts[4].into()))
 }
 
+/// 核验路径归属当前服务暂存区（兼容本机路径与 WSL `/mnt/<drive>/...` 路径）且为普通文件，
+/// 在核验后直接通过已打开的文件句柄复核大小上限并有界读取字节，消除 stat-to-read TOCTOU 与大文件读爆风险。
+pub(crate) fn read_owned_staged_file_bounded(
+    directory: &Path,
+    source: &str,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    if max_bytes == 0 {
+        return None;
+    }
+    let (path, _, _, _, _) = owned_attachment_path(directory, source)?;
+    checked_file(&path).ok()?;
+    let file = std::fs::File::open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    let file_len = usize::try_from(meta.len()).ok()?;
+    if !meta.is_file() || file_len == 0 || file_len > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(file_len);
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() > max_bytes || bytes.len() != file_len {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// 按统一 `PATH_BLOCK_PREFIX` 格式拼接正文与附加路径（供 `append_paths` 与 Antigravity 回退路径复用，保持格式单源）。
+pub(crate) fn format_bridged_paths_text(base_prompt: &str, paths: &[String]) -> String {
+    if paths.is_empty() {
+        return base_prompt.to_owned();
+    }
+    let references = paths
+        .iter()
+        .map(|path| serde_json::to_string(path).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{base_prompt}{PATH_BLOCK_PREFIX}{references}")
+}
+
 fn stored_file_attachment(directory: &Path, source: &str) -> Option<Value> {
     let (path, root, batch, index, name) = owned_attachment_path(directory, source)?;
     let (kind, size) = if root == STAGED_ROOT {
@@ -384,22 +424,53 @@ fn stored_file_attachment(directory: &Path, source: &str) -> Option<Value> {
     Some(json!({"kind":kind,"name":name,"path":source,"size":size}))
 }
 
+fn is_owned_path_in_root(directory: &Path, source: &str) -> bool {
+    let root = attachment_path_key(&directory.to_string_lossy());
+    let path = attachment_path_key(source);
+    [STAGED_ROOT, "remote-input-files"]
+        .iter()
+        .any(|kind| path.starts_with(&format!("{}/{kind}/", root.trim_end_matches('/'))))
+}
+
 fn bridged_message(directory: &Path, item: &Value) -> Option<(String, Vec<Value>)> {
     if item["type"] != "userMessage" {
         return None;
     }
     let mut texts = Vec::new();
     let mut files = Vec::new();
-    for part in item["content"].as_array()?.iter().filter(|part| part["type"] == "text") {
-        let text = part["text"].as_str()?;
-        if let Some((prompt, paths)) = bridged_paths(text) {
-            // 整个附件块都确认后才隐藏路径；格式损坏、普通引用及无法核对的路径保留原文。
-            let attachments = paths.iter().map(|path| stored_file_attachment(directory, path))
-                .collect::<Option<Vec<_>>>()?;
-            texts.push(prompt.to_owned());
-            files.extend(attachments);
-        } else {
-            texts.push(text.to_owned());
+    let mut seen_paths = std::collections::HashSet::new();
+    for part in item["content"].as_array()? {
+        match part["type"].as_str() {
+            Some("text") => {
+                let text = part["text"].as_str()?;
+                if let Some((prompt, paths)) = bridged_paths(text) {
+                    // 整个附件块都确认后才隐藏路径；格式损坏、普通引用及无法核对的路径保留原文。
+                    let attachments = paths
+                        .iter()
+                        .map(|path| stored_file_attachment(directory, path))
+                        .collect::<Option<Vec<_>>>()?;
+                    texts.push(prompt.to_owned());
+                    for attachment in attachments {
+                        let key = attachment["path"].as_str().unwrap_or("").to_owned();
+                        if seen_paths.insert(key) {
+                            files.push(attachment);
+                        }
+                    }
+                } else {
+                    texts.push(text.to_owned());
+                }
+            }
+            // Antigravity ACP 原生多模态直传的文件不在正文中追加路径，以 `acpMedia: true` mention 记录于 content，
+            // 仍须经同一暂存归属核验恢复到 fileAttachments，保障历史芯片展示与 `/rewind` 编辑完整保留。
+            Some("mention") if part["acpMedia"] == true => {
+                let path = part["path"].as_str()?;
+                let attachment = stored_file_attachment(directory, path)?;
+                let key = attachment["path"].as_str().unwrap_or("").to_owned();
+                if seen_paths.insert(key) {
+                    files.push(attachment);
+                }
+            }
+            _ => {}
         }
     }
     (!files.is_empty()).then_some((texts.join("\n"), files))
@@ -409,16 +480,20 @@ fn has_owned_bridge(directory: &Path, item: &Value) -> bool {
     if item["type"] != "userMessage" {
         return false;
     }
-    let root = attachment_path_key(&directory.to_string_lossy());
-    item["content"].as_array().into_iter().flatten()
-        .filter(|part| part["type"] == "text")
-        .filter_map(|part| part["text"].as_str())
-        .filter_map(bridged_paths)
-        .any(|(_, paths)| paths.iter().any(|path| {
-            let path = attachment_path_key(path);
-            [STAGED_ROOT, "remote-input-files"].iter().any(|kind|
-                path.starts_with(&format!("{}/{kind}/", root.trim_end_matches('/'))))
-        }))
+    item["content"].as_array().into_iter().flatten().any(|part| {
+        if part["type"] == "text"
+            && let Some(text) = part["text"].as_str()
+            && let Some((_, paths)) = bridged_paths(text)
+        {
+            return paths.iter().any(|path| is_owned_path_in_root(directory, path));
+        }
+        if part["type"] == "mention" && part["acpMedia"] == true {
+            return part["path"]
+                .as_str()
+                .is_some_and(|path| is_owned_path_in_root(directory, path));
+        }
+        false
+    })
 }
 
 /// true 表示已处理本服务的附件传输块；核对失败会显式清除展示字段，仍保留完整原生正文。
@@ -463,11 +538,24 @@ pub(super) fn retain_history_files(
     }
     // 编辑框只回传用户原文；附件只从同一原消息恢复，禁止接收页面任意指定的路径。
     let paths: Vec<String> = files.iter().filter_map(|file| file["path"].as_str().map(str::to_owned)).collect();
+    let text_bridged_paths: Vec<String> = item["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .filter_map(bridged_paths)
+        .flat_map(|(_, ps)| ps)
+        .collect();
     let prompt = payload["prompt"].as_str().unwrap_or("");
-    // 编辑缓存或重复准备可能已含原附件说明；只分离与本条原消息全部路径完全相同的末尾块，
+    // 编辑缓存或重复准备可能已含原附件说明；只分离与本条原消息全部路径（或原正文回退路径）完全相同的末尾块，
     // 其他路径引用仍是用户原文，不能裁剪，也不能把它们登记成附件。
-    let prompt = bridged_paths(prompt).filter(|(_, attached)| attached == &paths)
-        .map(|(text, _)| text).unwrap_or(prompt);
+    let prompt = bridged_paths(prompt)
+        .filter(|(_, attached)| {
+            attached == &paths || (!text_bridged_paths.is_empty() && attached == &text_bridged_paths)
+        })
+        .map(|(text, _)| text)
+        .unwrap_or(prompt);
     updated["inputPrompt"] = json!(prompt);
     updated["files"] = json!(files);
     append_paths(&mut updated, paths);
@@ -1019,12 +1107,7 @@ pub(super) fn append_paths(payload: &mut Value, paths: Vec<String>) {
         return;
     }
     // 文件路径来自服务端落盘结果；用 JSON 字符串保留空格/中文，不能拼接为 shell 命令。
-    let references = paths
-        .iter()
-        .map(|path| serde_json::to_string(path).unwrap())
-        .collect::<Vec<_>>()
-        .join("\n");
-    payload["prompt"] = serde_json::json!(format!("{prompt}{PATH_BLOCK_PREFIX}{references}"));
+    payload["prompt"] = serde_json::json!(format_bridged_paths_text(&prompt, &paths));
 }
 
 #[cfg(test)]

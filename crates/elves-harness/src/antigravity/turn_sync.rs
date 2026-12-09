@@ -70,31 +70,67 @@ pub(crate) fn validate_ephemeral_side_goal_payload(payload: &Value) -> Result<()
 
 /// 判断排队载荷的实际投递文本是否与待核对正文 `expected` 同文（用于避免与在途/未知队列项串认）：
 /// 无论实例是否支持原生 `/goal`，原串相等直接命中；若队列项为带前导空白的 `/goal <目标>`，
-/// 同时比对去除前导空白后的规范化串，彻底消除 `native_goal_supported` 开关两侧的口径漂移。
+/// 同时比对去除前导空白后的规范化串；若队列项附带 `files`（入队时已将原始文本保存在 `inputPrompt`
+/// 并把路径拼进 `prompt`），同步比对 `inputPrompt` 及剥离回退路径后的纯净正文，覆盖直传多模态与混合回退场景。
 pub(super) fn queue_payload_matches_expected_prompt(payload: &Value, expected: &str) -> bool {
     let stripped_boundary = sides::strip_side_boundary_prefix(expected);
     let normalized_expected = stripped_boundary.unwrap_or(expected);
-    // AGY 侧边首条纯图片仅携带边界文本块（剥离后为空串）：若队中已有同为纯图片的 unknown/sending 消息，
-    // 同样视为同态冲突，禁用快速转录核对并退回原 ACP 确认。
+    let has_files = payload["files"]
+        .as_array()
+        .is_some_and(|files| !files.is_empty());
+    let clean_prompt = crate::queue_input::prompt(payload)
+        .as_str()
+        .unwrap_or("");
+    // AGY 侧边首条纯媒体（图片或音频/视频/PDF 附件）仅携带边界文本块（剥离后为空串）：
+    // 使用 `queue_input::prompt`（而非已拼路径块的 `payload["prompt"]`）判定用户正文是否为空，
+    // 防止带文件的入队消息被 `PATH_BLOCK_PREFIX` 误判为非空正文而跳过冲突保护。
     if stripped_boundary == Some("") {
-        let prompt_empty = payload["prompt"]
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty());
+        let prompt_empty = clean_prompt.trim().is_empty();
         let has_images = payload["images"]
             .as_array()
             .is_some_and(|images| !images.is_empty());
-        if prompt_empty && has_images {
+        if prompt_empty && (has_images || has_files) {
             return true;
         }
     }
-    let Some(raw) = payload["prompt"].as_str() else {
-        return false;
+    let is_goal = matches!(parse_antigravity_goal_prompt(payload), Some(AgyGoalCommand::Set(_)));
+    let expected_clean = crate::input_files::bridged_paths(normalized_expected)
+        .map(|(text, _)| text)
+        .unwrap_or(normalized_expected);
+    let matches_candidate = |candidate: &str, allow_clean_expected: bool| -> bool {
+        if candidate == expected || candidate == normalized_expected {
+            return true;
+        }
+        if allow_clean_expected && !expected_clean.is_empty() && candidate == expected_clean {
+            return true;
+        }
+        if is_goal {
+            let trimmed = candidate.trim_start();
+            if trimmed == expected
+                || trimmed == normalized_expected
+                || (allow_clean_expected && !expected_clean.is_empty() && trimmed == expected_clean)
+            {
+                return true;
+            }
+        }
+        false
     };
-    if raw == expected || raw == normalized_expected {
+    if let Some(raw) = payload["prompt"].as_str()
+        && matches_candidate(raw, false)
+    {
         return true;
     }
-    matches!(parse_antigravity_goal_prompt(payload), Some(AgyGoalCommand::Set(_)))
-        && (raw.trim_start() == expected || raw.trim_start() == normalized_expected)
+    if has_files {
+        if !clean_prompt.is_empty() && matches_candidate(clean_prompt, true) {
+            return true;
+        }
+        // 非侧边会话的空正文纯附件队列（部分直传 + 部分回退）：
+        // 若待核对正文剥离回退路径后同样为空，保守判定存在并发冲突，退回原 ACP 确认避免串认。
+        if clean_prompt.trim().is_empty() && expected_clean.trim().is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 /// 手打带前导空白的 `  /goal <目标>` 在确认按原生目标派发时，仅剥离 prompt 前导空白（保留正文及后续附件路径），
@@ -748,18 +784,11 @@ pub(super) fn reconciled_session_usage(saved_turns: &[Value], snapshot: &transcr
     transcript_metrics::combine(&usages)
 }
 
-/// 剥离推送给前端的 item 中的内部 ACP 投影字段，与 `displayed_turn` 保持一致。
+/// 剥离推送给前端的 item 中的全部内部 `_` 前缀控制与元数据键（与 `displayed_turn` 保持一致），
+/// 防止 `_agyExternalMedia`（含 `sourceNativeId`）、`_namingPrompt`、`_quoteTitleSource` 等外泄到前端与 SSE。
 pub(super) fn sanitize_emitted_item(mut item: Value) -> Value {
     if let Some(obj) = item.as_object_mut() {
-        obj.remove("_acpKind");
-        obj.remove("_acpTitle");
-        obj.remove("_acpRawInput");
-        obj.remove("_acpRawOutput");
-        obj.remove("_acpDiffFromContent");
-        obj.remove("_agySubagentNativeId");
-        obj.remove("_agySpawnAccepted");
-        obj.remove("_agyTimerAccepted");
-        obj.remove("_agySpawnCompletedAtMs");
+        obj.retain(|key, _| !key.starts_with('_'));
     }
     item
 }

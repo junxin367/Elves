@@ -34,17 +34,19 @@ impl std::error::Error for DispatchFailure {}
 
 pub(crate) struct WriteFrame {
     bytes: Vec<u8>,
+    timeout: Option<Duration>,
     completion: oneshot::Sender<Result<(), String>>,
 }
 
 pub(crate) fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(
     mut writer: W,
-    timeout: Duration,
+    default_timeout: Duration,
 ) -> (mpsc::Sender<WriteFrame>, JoinHandle<()>) {
     let (sender, mut receiver) = mpsc::channel::<WriteFrame>(1);
     let task = tokio::spawn(async move {
         while let Some(frame) = receiver.recv().await {
-            let result = tokio::time::timeout(timeout, writer.write_all(&frame.bytes))
+            let effective_timeout = frame.timeout.unwrap_or(default_timeout);
+            let result = tokio::time::timeout(effective_timeout, writer.write_all(&frame.bytes))
                 .await
                 .map_err(|_| "写入 Codex 请求超时".to_string())
                 .and_then(|result| result.map_err(|error| error.to_string()));
@@ -86,7 +88,11 @@ pub(crate) async fn guarded_write(
         None => Box::new(TrustedPermit) as Box<dyn ServiceDispatchPermit>,
     };
     let (completion, result) = oneshot::channel();
-    let frame = WriteFrame { bytes, completion };
+    let frame = WriteFrame {
+        bytes,
+        timeout: Some(timeout),
+        completion,
+    };
     let sender = sender.clone();
     let dispatched = Arc::new(AtomicBool::new(false));
     let queued = Arc::clone(&dispatched);

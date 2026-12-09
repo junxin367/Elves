@@ -25,14 +25,14 @@ pub(super) enum TranscriptOrigin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExpectedInput {
     pub text: String,
-    pub image_count: usize,
+    pub media_count: usize,
 }
 
-/// 首轮转录尚未建盘即发起运行中引导时，用于精确识别并仅跳过 1 次本轮初始 `USER_INPUT`（兼容纯文本、斜杠、图文、纯图片及 AGY 侧边首条物理边界前缀）。
+/// 首轮转录尚未建盘即发起运行中引导时，用于精确识别并仅跳过 1 次本轮初始 `USER_INPUT`（兼容纯文本、斜杠、图文、音频/视频/PDF、纯媒体及 AGY 侧边首条物理边界前缀）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct InitialTurnInput {
     pub text: Option<String>,
-    pub image_count: usize,
+    pub media_count: usize,
     /// 仅对 AGY 侧边会话置 `true`：原生首条 `USER_INPUT` 可能带有 Elves 注入的
     /// `<side_conversation_boundary>` 前缀，跳过首轮记录前先剥离前缀再严格比对用户原文。
     pub strip_side_boundary: bool,
@@ -60,13 +60,13 @@ const ANCHOR_BYTES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PromotionMatcher {
-    /// 常规单段文字（可带图片）：复用与直认相同的严格全文 + 媒体 + 时间窗核对。
+    /// 常规单段文字（可带图片/音频/视频/PDF 媒体）：复用与直认相同的严格全文 + 媒体 + 时间窗核对。
     Exact(ExpectedInput),
-    /// 已通过 `prompt_superseded` 确认接单但无法走严格正文直认的引导（如纯图片、斜杠命令、同文重复、长文本）：
+    /// 已通过 `prompt_superseded` 确认接单但无法走严格正文直认的引导（如纯媒体、斜杠命令、同文重复、长文本）：
     /// 仅用于本轮已知待生效引导的落盘原地晋升定位，绝不用于提前确认接单。
     Fallback {
         expected_text: Option<String>,
-        image_count: usize,
+        media_count: usize,
     },
 }
 
@@ -84,9 +84,35 @@ pub(super) enum PromotionScan {
     Stop,
 }
 
+/// 校验单个 ACP `ContentBlock` 是否属于可落盘至 `USER_INPUT.media` 的合法内联多模态块（图片 / 音频 / 视频 / PDF）。
+fn is_valid_acp_media_block(block: &Value) -> bool {
+    match block["type"].as_str() {
+        Some("image") => {
+            block["data"].as_str().is_some_and(|s| !s.is_empty())
+                && block["mimeType"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("image/") && m.len() > "image/".len())
+        }
+        Some("audio") => {
+            block["data"].as_str().is_some_and(|s| !s.is_empty())
+                && block["mimeType"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("audio/") && m.len() > "audio/".len())
+        }
+        Some("resource") => {
+            let res = &block["resource"];
+            res["blob"].as_str().is_some_and(|s| !s.is_empty())
+                && res["mimeType"]
+                    .as_str()
+                    .is_some_and(super::media::is_supported_acp_media_mime)
+        }
+        _ => false,
+    }
+}
+
 /// 为已由 `prompt_superseded` 确认接单的引导构造后台晋升匹配器：
-/// 有严格匹配凭据时沿用 `Exact`，否则按块提取可选原文与图片数构造 `Fallback`，
-/// 防止前序纯图片/斜杠命令/同文重复引导落盘时卡死同轮后续引导的晋升。
+/// 有严格匹配凭据时沿用 `Exact`，否则按块提取可选原文与媒体数构造 `Fallback`，
+/// 防止前序纯媒体/斜杠命令/同文重复引导落盘时卡死同轮后续引导的晋升。
 pub(super) fn promotion_matcher_for_blocks(
     blocks: &[Value],
     exact: Option<&ExpectedInput>,
@@ -95,24 +121,14 @@ pub(super) fn promotion_matcher_for_blocks(
         return PromotionMatcher::Exact(expected.clone());
     }
     let mut texts = Vec::new();
-    let mut image_count = 0usize;
+    let mut media_count = 0usize;
     for block in blocks {
-        match block["type"].as_str() {
-            Some("text") => {
-                if let Some(text) = block["text"].as_str().filter(|s| !s.is_empty()) {
-                    texts.push(text);
-                }
+        if block["type"] == "text" {
+            if let Some(text) = block["text"].as_str().filter(|s| !s.is_empty()) {
+                texts.push(text);
             }
-            Some("image") => {
-                if block["data"].as_str().is_some_and(|s| !s.is_empty())
-                    && block["mimeType"]
-                        .as_str()
-                        .is_some_and(|m| m.starts_with("image/") && m.len() > "image/".len())
-                {
-                    image_count += 1;
-                }
-            }
-            _ => {}
+        } else if is_valid_acp_media_block(block) {
+            media_count += 1;
         }
     }
     let expected_text = if texts.len() == 1 {
@@ -122,14 +138,14 @@ pub(super) fn promotion_matcher_for_blocks(
     };
     PromotionMatcher::Fallback {
         expected_text,
-        image_count,
+        media_count,
     }
 }
 
 /// 从已写入 `turn["items"]` 的待生效引导条目恢复兜底晋升匹配器（用于前序引导基线超时后由后续引导补全扫描目标）。
 pub(super) fn fallback_promotion_matcher_for_item(item: &Value) -> PromotionMatcher {
     let mut texts = Vec::new();
-    let mut image_count = 0usize;
+    let mut media_count = 0usize;
     if let Some(parts) = item["content"].as_array() {
         for part in parts {
             match part["type"].as_str() {
@@ -139,7 +155,12 @@ pub(super) fn fallback_promotion_matcher_for_item(item: &Value) -> PromotionMatc
                     }
                 }
                 Some("image" | "localImage") => {
-                    image_count += 1;
+                    media_count += 1;
+                }
+                Some("mention")
+                    if part["acpMedia"] == true || part["externalAcpMedia"] == true =>
+                {
+                    media_count += 1;
                 }
                 _ => {}
             }
@@ -152,7 +173,7 @@ pub(super) fn fallback_promotion_matcher_for_item(item: &Value) -> PromotionMatc
     };
     PromotionMatcher::Fallback {
         expected_text,
-        image_count,
+        media_count,
     }
 }
 
@@ -161,13 +182,11 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
         send_timing::checkpoint("agy_receipt_unavailable", json!({"reason":reason}));
         None
     };
-    // 用户要求（2026-12-08）：放开单独或句首 `/` 斜杠命令与 `/skill`（含附带引用/图片）的本地转录快速送达核对，
-    // 消除 `/learn`、`/skill` 等因一刀切 `unmatchable_text` 被迫等待 5–15s 模型首包（first_event）的问题。
-    // 实测官方 `agy acp` 会在 `<USER_REQUEST>` 中原样落盘 `/learn`、`/skill` 正文并将展开内容写入 `<ADDITIONAL_METADATA>`；
-    // 若个别命令未原样落盘或改写正文，下游 `matches_user_input_row` 严格全文匹配会拒认并经 `tokio::select!` 安全退回 ACP 事件/终态确认。
-    // 纯图片、多段正文及含 `<USER_REQUEST>` 包装标记的输入仍交由 ACP 事件/终态确认。
+    // 用户要求（2026-12-08 / 2026-12-09）：支持文本+图片/音频/视频/PDF 多模态及斜杠命令的本地转录快速送达核对；
+    // 实测官方 `agy acp 1.5.27` 会将 `image`/`audio`/`resource(blob)` 一并落盘至 `USER_INPUT.media`，
+    // 纯媒体无正文、多段正文及含 `<USER_REQUEST>` 包装标记的输入仍交由 ACP 事件/终态确认。
     let mut text = None;
-    let mut image_count = 0usize;
+    let mut media_count = 0usize;
     for block in blocks {
         match block["type"].as_str() {
             Some("text") => {
@@ -177,14 +196,16 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
                 text = block["text"].as_str();
             }
             Some("image") => {
-                if !block["data"].as_str().is_some_and(|s| !s.is_empty())
-                    || !block["mimeType"]
-                        .as_str()
-                        .is_some_and(|m| m.starts_with("image/") && m.len() > "image/".len())
-                {
+                if !is_valid_acp_media_block(block) {
                     return unavailable("invalid_image");
                 }
-                image_count += 1;
+                media_count += 1;
+            }
+            Some("audio" | "resource") => {
+                if !is_valid_acp_media_block(block) {
+                    return unavailable("unsupported_block");
+                }
+                media_count += 1;
             }
             _ => return unavailable("unsupported_block"),
         }
@@ -227,7 +248,7 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
     }
     Some(ExpectedInput {
         text: text.to_owned(),
-        image_count,
+        media_count,
     })
 }
 
@@ -396,7 +417,7 @@ impl Cursor {
     pub(super) fn allow_skip_initial_turn_user_once(&mut self, initial: Option<InitialTurnInput>) {
         if self.is_uninitialized_empty() {
             self.skip_initial_user_once = initial.filter(|info| {
-                info.text.as_deref().is_some_and(|s| !s.is_empty()) || info.image_count > 0
+                info.text.as_deref().is_some_and(|s| !s.is_empty()) || info.media_count > 0
             });
         }
     }
@@ -405,7 +426,7 @@ impl Cursor {
         if row["type"] != "USER_INPUT"
             || row["source"] != "USER_EXPLICIT"
             || row["status"] != "DONE"
-            || !self.media_matches(row, initial.image_count)
+            || !self.media_matches(row, initial.media_count)
         {
             return false;
         }
@@ -427,8 +448,8 @@ impl Cursor {
             }
             Some(text) => extracted.is_some_and(|body| body == text),
             None => {
-                // 首轮纯图片无文本：要求媒体数量/归属匹配且无非空用户文本。
-                initial.image_count > 0
+                // 首轮纯媒体无文本：要求媒体数量/归属匹配且无非空用户文本。
+                initial.media_count > 0
                     && extracted.is_none_or(|body| body.trim().is_empty())
             }
         }
@@ -440,25 +461,26 @@ impl Cursor {
         self.inspect_input(expected, since, false)
     }
 
-    fn media_matches(&self, row: &Value, expected_images: usize) -> bool {
+    fn media_matches(&self, row: &Value, expected_media: usize) -> bool {
         let media = match row.get("media") {
             None | Some(Value::Null) => &[][..],
             Some(Value::Array(items)) => items.as_slice(),
             Some(_) => return false,
         };
-        if media.len() != expected_images {
+        if media.len() != expected_media {
             return false;
         }
-        if expected_images == 0 {
+        if expected_media == 0 {
             return true;
         }
-        // 官方 agy CLI 保存大图时可能重编码格式（如 PNG 转为 JPEG），
-        // 因此校验图片数量、image/* 类型及落盘路径归属本会话 .user_uploaded 目录，不按原始字节或源 MIME 误拒。
+        // 官方 agy CLI 保存大图或媒体时可能规范化格式（如 PNG 转为 JPEG、audio/m4a 与 audio/mp4），
+        // 因此校验媒体总数、合法多模态 MIME（image/* / audio/* / video/* / application/pdf）
+        // 及落盘路径归属本会话 `.user_uploaded/` 目录，不按原始字节或源 MIME 误拒。
         let needle = format!("/brain/{}/.user_uploaded/", self.source.native);
         media.iter().all(|entry| {
             let mime_ok = entry["mime_type"]
                 .as_str()
-                .is_some_and(|mime| mime.starts_with("image/") && mime.len() > "image/".len());
+                .is_some_and(super::media::is_supported_acp_media_mime);
             let uri_ok = entry["uri"].as_str().is_some_and(|uri| {
                 let normalized = uri.replace('\\', "/");
                 !normalized.contains("/../")
@@ -481,7 +503,7 @@ impl Cursor {
             || row["status"] != "DONE"
             || created < since / 1000
             || created > super::now_ms() / 1000
-            || !self.media_matches(row, expected.image_count)
+            || !self.media_matches(row, expected.media_count)
             || !row["content"].as_str().is_some_and(|raw| {
                 raw.strip_prefix("<USER_REQUEST>\n")
                     .and_then(|s| s.split_once("\n</USER_REQUEST>"))
@@ -513,7 +535,7 @@ impl Cursor {
         &self,
         row: &Value,
         expected_text: Option<&str>,
-        image_count: usize,
+        media_count: usize,
         dispatched_at: u64,
     ) -> bool {
         let Some(created) = row["created_at"]
@@ -528,7 +550,7 @@ impl Cursor {
             || row["status"] != "DONE"
             || created < dispatched_at / 1000
             || created > super::now_ms() / 1000
-            || !self.media_matches(row, image_count)
+            || !self.media_matches(row, media_count)
         {
             return false;
         }
@@ -547,8 +569,8 @@ impl Cursor {
                 body == text || super::sides::strip_side_boundary_prefix(body) == Some(text)
             }),
             None => {
-                // 纯图片或多段正文：校验至少有媒体或非空正文归属本轮派发时间窗。
-                image_count > 0 || !raw.trim().is_empty()
+                // 纯媒体或多段正文：校验至少有媒体或非空正文归属本轮派发时间窗。
+                media_count > 0 || !raw.trim().is_empty()
             }
         }
     }
@@ -560,11 +582,11 @@ impl Cursor {
                 .is_some(),
             PromotionMatcher::Fallback {
                 expected_text,
-                image_count,
+                media_count,
             } => self.matches_fallback_promotion_row(
                 row,
                 expected_text.as_deref(),
-                *image_count,
+                *media_count,
                 target.dispatched_at,
             ),
         }
@@ -737,7 +759,7 @@ impl Cursor {
                                 self.matches_fallback_promotion_row(
                                     &row,
                                     Some(expected.text.as_str()),
-                                    expected.image_count,
+                                    expected.media_count,
                                     target.dispatched_at,
                                 )
                             }
@@ -989,7 +1011,7 @@ mod tests {
     fn text_input(text: &str) -> ExpectedInput {
         ExpectedInput {
             text: text.into(),
-            image_count: 0,
+            media_count: 0,
         }
     }
 
@@ -1029,17 +1051,26 @@ mod tests {
         let item = json!({"type":"userMessage","content":[text.clone()]});
         assert_eq!(
             matchable_input(std::slice::from_ref(&text), &[]),
-            Some(ExpectedInput { text: "继续".into(), image_count: 0 })
+            Some(ExpectedInput { text: "继续".into(), media_count: 0 })
         );
-        // 带图片消息与单独/句首 `/` 斜杠命令、`/skill`（含带引用）均允许走严格原文快速核对；
-        // 纯图片、非法图片块、多段正文及含 `<USER_REQUEST>` 包装标记仍不走快速路径。
+        // 带图片/音频/视频/PDF 消息与单独/句首 `/` 斜杠命令、`/skill`（含带引用）均允许走严格原文快速核对；
+        // 纯媒体、非法媒体块、多段正文及含 `<USER_REQUEST>` 包装标记仍不走快速路径。
         assert_eq!(
             matchable_input(&[text.clone(), img.clone(), img.clone()], &[]),
-            Some(ExpectedInput { text: "继续".into(), image_count: 2 })
+            Some(ExpectedInput { text: "继续".into(), media_count: 2 })
         );
+        let audio = json!({"type":"audio","data":"fixture","mimeType":"audio/mpeg"});
+        let video = json!({"type":"resource","resource":{"uri":"file:///demo.mp4","mimeType":"video/mp4","blob":"fixture"}});
+        let pdf = json!({"type":"resource","resource":{"uri":"file:///doc.pdf","mimeType":"application/pdf","blob":"fixture"}});
+        assert_eq!(
+            matchable_input(&[text.clone(), audio.clone(), video.clone(), pdf.clone()], &[]),
+            Some(ExpectedInput { text: "继续".into(), media_count: 3 })
+        );
+        assert!(matchable_input(std::slice::from_ref(&audio), &[]).is_none());
+        assert!(matchable_input(&[text.clone(), json!({"type":"resource","resource":{"uri":"file:///x.bin","mimeType":"application/octet-stream","blob":"fixture"}})], &[]).is_none());
         assert_eq!(
             matchable_input(&[json!({"type":"text","text":"/learn"})], &[]),
-            Some(ExpectedInput { text: "/learn".into(), image_count: 0 })
+            Some(ExpectedInput { text: "/learn".into(), media_count: 0 })
         );
         assert_eq!(
             matchable_input(
@@ -1048,7 +1079,7 @@ mod tests {
             ),
             Some(ExpectedInput {
                 text: "/tapd-release-report 检查发布计划\n\n> [AI] 摘要".into(),
-                image_count: 0,
+                media_count: 0,
             })
         );
         assert!(matchable_input(std::slice::from_ref(&img), &[]).is_none());
@@ -1058,7 +1089,7 @@ mod tests {
         let completed = json!({"status":"completed","_pendingPrompts":0,"items":[item.clone()]});
         assert_eq!(
             matchable_input(std::slice::from_ref(&text), &[completed]),
-            Some(ExpectedInput { text: "继续".into(), image_count: 0 })
+            Some(ExpectedInput { text: "继续".into(), media_count: 0 })
         );
         for unsettled in [
             json!({"items":[item.clone()]}),
@@ -1093,14 +1124,27 @@ mod tests {
             ]
         });
         fs::write(&path, format!("{base}{row}\n")).unwrap();
-        let two_images = ExpectedInput { text: "优化菜单".into(), image_count: 2 };
+        let two_images = ExpectedInput { text: "优化菜单".into(), media_count: 2 };
         assert_eq!(cursor.inspect(&two_images, now), Some(true));
         assert_eq!(cursor.inspect(&text_input("优化菜单"), now), Some(false), "带图记录不能冒充纯文本发送");
         assert_eq!(
-            cursor.inspect(&ExpectedInput { text: "优化菜单".into(), image_count: 1 }, now),
+            cursor.inspect(&ExpectedInput { text: "优化菜单".into(), media_count: 1 }, now),
             Some(false),
-            "图片数量不一致不能确认"
+            "媒体数量不一致不能确认"
         );
+        // 音频、视频与 PDF 媒体同样按数量、合法多模态 MIME 与 .user_uploaded 会话归属校验通过。
+        let mut multi_media = row.clone();
+        multi_media["media"] = json!([
+            {"mime_type": "audio/mpeg", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/audit/.user_uploaded/voice.mp3"},
+            {"mime_type": "video/mp4", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/audit/.user_uploaded/clip.mp4"},
+            {"mime_type": "application/pdf", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/audit/.user_uploaded/spec.pdf"}
+        ]);
+        fs::write(&path, format!("{base}{multi_media}\n")).unwrap();
+        assert_eq!(
+            cursor.inspect(&ExpectedInput { text: "优化菜单".into(), media_count: 3 }, now),
+            Some(true)
+        );
+        fs::write(&path, format!("{base}{row}\n")).unwrap();
         for bad_media in [
             json!([]),
             json!([
@@ -1341,7 +1385,7 @@ mod tests {
                 item_id: "turn-1-steer-slash".into(),
                 matcher: PromotionMatcher::Fallback {
                     expected_text: Some("/review".into()),
-                    image_count: 0,
+                    media_count: 0,
                 },
                 dispatched_at: now,
             },
@@ -1452,7 +1496,7 @@ mod tests {
                 item_id: "steer-text-fallback".into(),
                 matcher: PromotionMatcher::Fallback {
                     expected_text: Some("继续".into()),
-                    image_count: 0,
+                    media_count: 0,
                 },
                 dispatched_at: now,
             },
@@ -1488,7 +1532,7 @@ mod tests {
         assert!(fork_cursor.is_uninitialized_empty());
         fork_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
             text: Some("分支首轮提问".into()),
-            image_count: 0,
+            media_count: 0,
             strip_side_boundary: false,
         }));
         let fork_targets = vec![PendingSteeringTarget {
@@ -1538,14 +1582,14 @@ mod tests {
         let mut img_cursor = source4.baseline(TranscriptOrigin::FreshNew).await.unwrap();
         img_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
             text: None,
-            image_count: 1,
+            media_count: 1,
             strip_side_boundary: false,
         }));
         let img_targets = vec![PendingSteeringTarget {
             item_id: "steer-img-1".into(),
             matcher: PromotionMatcher::Fallback {
                 expected_text: None,
-                image_count: 1,
+                media_count: 1,
             },
             dispatched_at: now,
         }];
@@ -1591,7 +1635,7 @@ mod tests {
         let mut side_cursor = source5.baseline(TranscriptOrigin::ForkedFromParent).await.unwrap();
         side_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
             text: Some("侧边首轮提问".into()),
-            image_count: 0,
+            media_count: 0,
             strip_side_boundary: true,
         }));
         let boundary = crate::antigravity::sides::build_side_first_prompt_boundary(Some("parent-id"));
@@ -1641,7 +1685,7 @@ mod tests {
         let mut side_img_cursor = source6.baseline(TranscriptOrigin::ForkedFromParent).await.unwrap();
         side_img_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
             text: None,
-            image_count: 1,
+            media_count: 1,
             strip_side_boundary: true,
         }));
         let side_img_initial = json!({

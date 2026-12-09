@@ -1119,6 +1119,10 @@ impl HarnessController {
         if self.closing.load(Ordering::Acquire) {
             return Err(ApiError::new(503, "远程服务正在关闭，操作尚未派发").into());
         }
+        // 剥离仅限服务端内部写入的受信任多模态还原字段，防止客户端请求体伪造绕过暂存区与路径归属校验。
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("_agyExternalMediaBlocks");
+        }
         let action_kind = HarnessAction::parse(action);
         if matches!(
             action_kind,

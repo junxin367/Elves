@@ -356,10 +356,16 @@ impl Antigravity {
         if self.has_pending_form(thread_id).await {
             return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
         }
-        let blocks = {
+        let built = {
             let _stage = crate::send_timing::stage("agyBuildBlocksMs");
-            projection::build_prompt_blocks_async(payload, runtime.supports_image).await?
+            projection::build_prompt_for_dispatch_async(
+                self.directory.clone(),
+                payload,
+                runtime.prompt_capabilities(),
+            )
+            .await?
         };
+        let blocks = built.blocks;
         let now = now_ms();
         let client_msg_id = payload["clientUserMessageId"]
             .as_str()
@@ -369,18 +375,11 @@ impl Antigravity {
         let turn_id = format!("agy-turn-{}", uuid::Uuid::new_v4());
         crate::send_timing::set_turn_id(&turn_id);
 
-        let mut user_content = Vec::new();
-        if let Some(text) = payload["prompt"].as_str().filter(|s| !s.trim().is_empty()) {
-            user_content.push(json!({ "type": "text", "text": text }));
-        }
-        for image in payload["images"].as_array().into_iter().flatten() {
-            if let Some(path) = image["localPath"].as_str() {
-                // 统一暂存原图直接记为 localImage 路径引用，既避免 SQLite 存档存入巨型 Base64，也由历史投影统一注册缩略图。
-                user_content.push(json!({ "type": "localImage", "path": path }));
-            } else if let Some(url) = image["dataUrl"].as_str() {
-                user_content.push(json!({ "type": "image", "url": url }));
-            }
-        }
+        let user_content = projection::build_user_message_content(
+            built.acp_text.as_deref(),
+            payload,
+            &built.inline_files,
+        );
         let mut user_item = json!({
             "id": format!("{turn_id}-user"),
             "clientId": client_msg_id,
@@ -400,6 +399,12 @@ impl Antigravity {
         }
         if let Some(title_src) = payload.get("_quoteTitleSource") {
             user_item["_quoteTitleSource"] = title_src.clone();
+        }
+        let external_media_meta = projection::external_media_metadata_from_payload(payload);
+        if !external_media_meta.is_empty() {
+            // 经 `/rewind` 编辑重发的外部音频/视频/PDF 须延续 `_agyExternalMedia` 元数据（展示层会剥离内部键），
+            // 确保换绑新原生会话或二次 `/rewind` 编辑时不会静默丢附件。
+            user_item["_agyExternalMedia"] = json!(external_media_meta);
         }
         let turn = json!({
             "id": turn_id,
@@ -635,7 +640,7 @@ impl Antigravity {
             "clientUserMessageId": client_msg_id,
             "confirmed": true,
             "deliveryState": "accepted",
-            "item": user_item,
+            "item": sanitize_emitted_item(user_item),
             "backend": "antigravity",
         }))
     }
@@ -735,7 +740,7 @@ impl Antigravity {
             }));
         }
         self.publish(json!({"method":"item/updated",
-            "params":{"threadId":thread_id,"turnId":turn_id,"item":item}}));
+            "params":{"threadId":thread_id,"turnId":turn_id,"item":sanitize_emitted_item(item.clone())}}));
         if let Some(prompt) = item["_namingPrompt"].as_str()
             && let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller.conversation_naming.accepted_existing(thread_id,
@@ -1128,11 +1133,8 @@ impl Antigravity {
                 Some(AgyGoalCommand::Set(_)) => normalize_leading_goal_prompt_payload(&msg.payload),
                 None => msg.payload.clone(),
             };
-            if !c.is_side()
-                && !c.active()
-                && let Some(mode) = effective_queued_payload["permissionMode"].as_str()
-            {
-                c.permission_mode = Some(mode.to_owned());
+            if let Some(timing) = crate::send_timing::current() {
+                timing.set_input(&effective_queued_payload, &msg.id);
             }
             // 被动唤醒态下并无受管 session/prompt 在途，提前拒绝立即引导并保留队列为 queued，不得误触发 delivery_failed 暂停整条队列。
             if allow_steering && c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
@@ -1140,80 +1142,125 @@ impl Antigravity {
                 direct_restricted_fallback = msg.direct;
                 return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
             }
-            let (runtime, _) = self.ensure_runtime(&c, false).await?;
-            crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
-            if let Some(timing) = crate::send_timing::current() {
-                timing.set_input(&effective_queued_payload, &msg.id);
-            }
-            let blocks = {
-                let _stage = crate::send_timing::stage("agyBuildBlocksMs");
-                projection::build_prompt_blocks_async(&effective_queued_payload, runtime.supports_image).await?
-            };
-            // 异步准备后重读当前轮次，不能按点击时的旧状态取消任务或错误引导。
-            c = self.conversation(id).await?;
-            if c.compacting() {
-                deferred_for_active = true;
-                direct_restricted_fallback = msg.direct;
-                return Err(error(
-                    409,
-                    if msg.direct {
-                        "压缩期间暂不支持引导，消息已加入排队"
-                    } else {
-                        "压缩期间不能引导消息"
-                    },
-                ));
-            }
-            if self.has_pending_form(id).await {
-                waiting_for_form = true;
-                direct_restricted_fallback = msg.direct && c.active();
-                return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
-            }
-            // 用户拍板（OPT-003，2026-12-08）：执行中直发引导（msg.direct）遇普通工具审批或问答等待时统一静默降级入队。
-            if msg.direct
-                && self
-                    .requests
-                    .lock()
-                    .await
-                    .get(id)
-                    .is_some_and(|map| !map.is_empty())
-            {
-                waiting_for_form = true;
-                direct_restricted_fallback = c.active();
-                return Err(error(409, "当前有待处理审批或问答，消息已加入排队"));
-            }
-            if allow_steering && c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
-                deferred_for_active = true;
-                direct_restricted_fallback = msg.direct;
-                return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
-            }
-            // 若首轮为斜杠命令（未注入物理边界）且运行中发起非斜杠引导，同步在首条非斜杠引导前注入
-            // `<side_conversation_boundary>`，同时排除已有在途分界注入（首轮普通消息或在途引导占位）防重复注入。
-            let steering_inject_side_boundary = c.active_turn_id.is_some()
-                && allow_steering
-                && runtime.supports_steering
-                && c.side
-                    .as_ref()
-                    .is_some_and(|side| sides::should_inject_side_first_prompt_boundary(side, &blocks))
-                && !sides::has_in_flight_side_boundary(&c.turns);
-            let steering_blocks = if steering_inject_side_boundary {
-                let parent_native_id = c.side.as_ref().and_then(|side| side.parent_native_id());
-                let prior_slash = sides::count_prior_side_slash_user_messages(&c.turns);
-                sides::prepend_side_boundary_to_blocks_with_prior_slash(
-                    &blocks,
-                    parent_native_id,
-                    prior_slash,
-                )
+            // 仅在确认走运行中引导路径（`allow_steering && c.active()`）时才提前 `ensure_runtime` 并构块；
+            // 空闲出队（`drain_queues`）与 `!allow_steering` 直接进入下方空闲路径，避免重复读取/压缩 30 MiB 媒体与提前建连。
+            let mut steering_prep = if allow_steering && c.active() {
+                let (runtime, _) = self.ensure_runtime(&c, false).await?;
+                crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
+                let built = {
+                    let _stage = crate::send_timing::stage("agyBuildBlocksMs");
+                    projection::build_prompt_for_dispatch_async(
+                        self.directory.clone(),
+                        &effective_queued_payload,
+                        runtime.prompt_capabilities(),
+                    )
+                    .await?
+                };
+                // 异步准备后重读当前轮次，不能按点击时的旧状态取消任务或错误引导。
+                c = self.conversation(id).await?;
+                if c.compacting() {
+                    deferred_for_active = true;
+                    direct_restricted_fallback = msg.direct;
+                    return Err(error(
+                        409,
+                        if msg.direct {
+                            "压缩期间暂不支持引导，消息已加入排队"
+                        } else {
+                            "压缩期间不能引导消息"
+                        },
+                    ));
+                }
+                if self.has_pending_form(id).await {
+                    waiting_for_form = true;
+                    direct_restricted_fallback = msg.direct && c.active();
+                    return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+                }
+                // 用户拍板（OPT-003，2026-12-08）：执行中直发引导（msg.direct）遇普通工具审批或问答等待时统一静默降级入队。
+                if msg.direct
+                    && self
+                        .requests
+                        .lock()
+                        .await
+                        .get(id)
+                        .is_some_and(|map| !map.is_empty())
+                {
+                    waiting_for_form = true;
+                    direct_restricted_fallback = c.active();
+                    return Err(error(409, "当前有待处理审批或问答，消息已加入排队"));
+                }
+                if c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
+                    deferred_for_active = true;
+                    direct_restricted_fallback = msg.direct;
+                    return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
+                }
+                // 若首轮为斜杠命令（未注入物理边界）且运行中发起非斜杠引导，同步在首条非斜杠引导前注入
+                // `<side_conversation_boundary>`，同时排除已有在途分界注入（首轮普通消息或在途引导占位）防重复注入。
+                let steering_inject_side_boundary = c.active_turn_id.is_some()
+                    && runtime.supports_steering
+                    && c.side
+                        .as_ref()
+                        .is_some_and(|side| sides::should_inject_side_first_prompt_boundary(side, &built.blocks))
+                    && !sides::has_in_flight_side_boundary(&c.turns);
+                let steering_blocks = if steering_inject_side_boundary {
+                    let parent_native_id = c.side.as_ref().and_then(|side| side.parent_native_id());
+                    let prior_slash = sides::count_prior_side_slash_user_messages(&c.turns);
+                    sides::prepend_side_boundary_to_blocks_with_prior_slash(
+                        &built.blocks,
+                        parent_native_id,
+                        prior_slash,
+                    )
+                } else {
+                    built.blocks.clone()
+                };
+                let receipt_prep = if c.active_turn_id.is_some() && runtime.supports_steering {
+                    let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
+                    Some(self.steering_receipt(&c, &runtime, &steering_blocks, &msg.id).await)
+                } else {
+                    None
+                };
+                crate::send_timing::checkpoint(
+                    "agy_receipt_probe_ready",
+                    json!({"ready":receipt_prep.as_ref().is_some_and(|p| p.verify_proof.is_some())}),
+                );
+                Some((
+                    runtime,
+                    built,
+                    steering_inject_side_boundary,
+                    steering_blocks,
+                    receipt_prep,
+                ))
             } else {
-                blocks.clone()
+                if c.compacting() {
+                    deferred_for_active = true;
+                    direct_restricted_fallback = msg.direct;
+                    return Err(error(
+                        409,
+                        if msg.direct {
+                            "压缩期间暂不支持引导，消息已加入排队"
+                        } else {
+                            "压缩期间不能引导消息"
+                        },
+                    ));
+                }
+                if self.has_pending_form(id).await {
+                    waiting_for_form = true;
+                    direct_restricted_fallback = msg.direct && c.active();
+                    return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+                }
+                if msg.direct
+                    && self
+                        .requests
+                        .lock()
+                        .await
+                        .get(id)
+                        .is_some_and(|map| !map.is_empty())
+                {
+                    waiting_for_form = true;
+                    direct_restricted_fallback = c.active();
+                    return Err(error(409, "当前有待处理审批或问答，消息已加入排队"));
+                }
+                None
             };
-            let receipt_prep = if c.active_turn_id.is_some() && allow_steering && runtime.supports_steering {
-                let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
-                Some(self.steering_receipt(&c, &runtime, &steering_blocks, &msg.id).await)
-            } else { None };
-            crate::send_timing::checkpoint(
-                "agy_receipt_probe_ready",
-                json!({"ready":receipt_prep.as_ref().is_some_and(|p| p.verify_proof.is_some())}),
-            );
             let active = {
                 let _stage = crate::send_timing::stage("agyPersistTurnMs");
                 let mut saved = self.saved.lock().await;
@@ -1222,18 +1269,27 @@ impl Antigravity {
                     return Err(error(409, reason));
                 }
                 // OPT-003 消除 steering_receipt 异步探测窗口（最长 350ms）内的 TOCTOU：
-                // 严格按全局锁序 `saved -> requests` 在 mark_sending 之前二次复核实时表单与审批状态。
-                let (has_live_form, has_any_request) = {
+                // 严格按全局锁序 `saved -> requests / runtimes`（两把子锁分步释放、不嵌套）在 mark_sending 前复核实时表单与审批状态。
+                let (has_form_req, has_any_request) = {
                     let requests = self.requests.lock().await;
-                    let has_form_req = requests
+                    let form_req = requests
                         .get(id)
                         .is_some_and(|map| map.values().any(PendingRequest::is_form));
-                    let has_any = requests.get(id).is_some_and(|map| !map.is_empty());
-                    (
-                        has_form_req || (runtime.client.is_live() && runtime.has_pending_elicitation()),
-                        has_any,
-                    )
+                    let any_req = requests.get(id).is_some_and(|map| !map.is_empty());
+                    (form_req, any_req)
                 };
+                let live_elicitation = if has_form_req {
+                    true
+                } else if let Some((rt, ..)) = steering_prep.as_ref() {
+                    rt.client.is_live() && rt.has_pending_elicitation()
+                } else {
+                    self.runtimes
+                        .lock()
+                        .await
+                        .get(id)
+                        .is_some_and(|rt| rt.client.is_live() && rt.has_pending_elicitation())
+                };
+                let has_live_form = has_form_req || live_elicitation;
                 if has_live_form {
                     waiting_for_form = true;
                     direct_restricted_fallback = msg.direct && c.active();
@@ -1257,16 +1313,21 @@ impl Antigravity {
                             },
                         ));
                     }
-                    if !allow_steering || !runtime.supports_steering {
-                        deferred_for_active = true;
-                        direct_restricted_fallback = msg.direct;
-                        return Err(error(409, "当前 Antigravity 不支持运行中引导，消息已保留，请等待本轮结束"));
-                    }
-                    // 被动唤醒态下并无受管 session/prompt 在途，不能递增 _pendingPrompts 走常规引导，避免计数永不归零。
+                    // 先核对被动唤醒态（并发窗口内 `runtime_events` 可能在无 `steering_prep` 时激活被动唤醒），
+                    // 避免将原生异步续跑误报为“当前 Antigravity 不支持运行中引导”。
                     if c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
                         deferred_for_active = true;
                         direct_restricted_fallback = msg.direct;
                         return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
+                    }
+                    let can_steer = allow_steering
+                        && steering_prep
+                            .as_ref()
+                            .is_some_and(|(rt, ..)| rt.supports_steering);
+                    if !can_steer {
+                        deferred_for_active = true;
+                        direct_restricted_fallback = msg.direct;
+                        return Err(error(409, "当前 Antigravity 不支持运行中引导，消息已保留，请等待本轮结束"));
                     }
                     let Some(idx) = c.turns.iter().position(|t| Some(t["id"].as_str().unwrap_or("")) == c.active_turn_id.as_deref()) else {
                         deferred_for_active = true;
@@ -1277,6 +1338,9 @@ impl Antigravity {
                 } else { None };
                 // 先通过 mark_sending 校验后再修改 turn 字段，避免 mark_sending 失败留下半成品内存态。
                 c.remote_queue.mark_sending(&msg.id)?;
+                let steering_inject_side_boundary = steering_prep
+                    .as_ref()
+                    .is_some_and(|(_, _, inject, ..)| *inject);
                 let steering_boundary_valid = steering_inject_side_boundary
                     && active_turn_idx.is_some()
                     && c.side.as_ref().is_some_and(|s| !s.boundary_injected)
@@ -1324,6 +1388,9 @@ impl Antigravity {
                 self.queue_changed(id).await;
             }
             let mut response = if let Some((turn_id, (superseded_rx, superseded_before), steering_boundary_valid)) = active {
+                let (runtime, built, steering_inject_side_boundary, steering_blocks, receipt_prep) =
+                    steering_prep.take().expect("active steering path always prepares runtime");
+                let blocks = built.blocks;
                 crate::send_timing::set_turn_id(&turn_id);
                 // 用户要求（2026-12-07）ACP 内采用双层状态模型 + 秒级接单（不强杀慢步骤）：
                 // 收到本条原生转录落盘证据或前序 prompt 正常让位信号即返回送达，原 RPC 继续处理执行终态。
@@ -1358,6 +1425,8 @@ impl Antigravity {
                         steering_msg,
                         turn_id,
                         dispatched_steering_blocks,
+                        built.acp_text,
+                        built.inline_files,
                         prep,
                         superseded_rx,
                         superseded_before,
@@ -1493,6 +1562,11 @@ impl Antigravity {
                 } else {
                     msg.payload.clone()
                 };
+                crate::send_timing::set_model_and_effort(
+                    &current.model,
+                    &current.effort,
+                    current.permission_mode.as_deref(),
+                );
                 match self
                     .dispatch_turn_releasing(
                         id,

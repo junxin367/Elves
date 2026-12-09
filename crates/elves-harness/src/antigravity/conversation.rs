@@ -865,6 +865,9 @@ impl Conversation {
         if let Some(obj) = value.as_object_mut() {
             obj.retain(|key, _| !key.starts_with('_'));
         }
+        // 先由子代理装饰消费 `_agySubagentNativeId` 生成可点击的 `agentThreadId`，
+        // 再统一剥离 items 中全部 `_` 前缀内部控制与元数据键（与 `sanitize_emitted_item` / turn 层清理同源）。
+        subagents::decorate_turn_with_native(&self.id, &self.native_id, &mut value);
         if let Some(items) = value["items"].as_array_mut() {
             let turn_in_progress = turn["status"] == "inProgress";
             // 明确给前端下一个原生条目的位置；晚到的完成快照也不能把自动压缩推到所有回复之后。
@@ -878,16 +881,7 @@ impl Conversation {
             }
             for item in items.iter_mut() {
                 if let Some(obj) = item.as_object_mut() {
-                    obj.remove("_acpKind");
-                    obj.remove("_acpTitle");
-                    obj.remove("_acpRawInput");
-                    obj.remove("_acpRawOutput");
-                    obj.remove("_acpDiffFromContent");
-                    obj.remove("_agyExternalMedia");
-                    obj.remove("_agyContentTruncated");
-                    obj.remove("_agySpawnAccepted");
-                    obj.remove("_agyTimerAccepted");
-                    obj.remove("_agySpawnCompletedAtMs");
+                    obj.retain(|key, _| !key.starts_with('_'));
                     // 非活跃历史轮次防御性剥离待生效引导标记，确保仅运行中轮次的待生效引导固定在底部承接区。
                     if !turn_in_progress {
                         obj.remove("pendingSteering");
@@ -914,7 +908,6 @@ impl Conversation {
         if !skip_timestamps {
             crate::service_history::project_message_timestamps(&mut value);
         }
-        subagents::decorate_turn_with_native(&self.id, &self.native_id, &mut value);
         value
     }
 

@@ -297,6 +297,7 @@ pub(crate) fn edit_content(
         }
     }
     let updated_obj = updated.as_object_mut().unwrap();
+    updated_obj.remove("_agyExternalMediaBlocks");
     for internal_key in ["_workspaceMentions", "_quoteTitleSource", "_quoteNamingSource"] {
         updated_obj.remove(internal_key);
         if let Some(value) = edit.get(internal_key) {

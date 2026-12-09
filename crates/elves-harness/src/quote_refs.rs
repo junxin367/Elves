@@ -882,6 +882,7 @@ pub(crate) fn strip_internal_fields(payload: &mut Value) {
         "_quoteNamingSource",
         "_namingInput",
         "_queueEditFingerprint",
+        "_agyExternalMediaBlocks",
     ] {
         obj.remove(key);
     }

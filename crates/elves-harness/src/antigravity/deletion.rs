@@ -1423,6 +1423,8 @@ mod tests {
                 receipt_source: None,
                 initialize_result: json!(null),
                 supports_image: false,
+                supports_audio: false,
+                supports_embedded_context: false,
                 supports_steering: false,
                 dangerously_skip_permissions: false,
             });

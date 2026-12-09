@@ -19,12 +19,14 @@ use super::{ApiError, MAX_REMOTE_IMAGE_DIMENSION, MAX_REMOTE_IMAGE_PIXELS};
 
 /// 用户要求无感处理超限图片，不弹提示要求手动压缩：
 /// - Claude 对齐官方 claude.exe 实测约束：最长边 2000px，原始字节上限 3.75 MiB（Base64 严格 <= 5 MiB）；
-/// - Antigravity ACP 约束：单图原始字节 <= 10 MiB，MIME 为 PNG/JPEG/WebP/BMP（GIF 静默转 PNG）。
+/// - Antigravity ACP 约束（对齐 agy 1.5.27 实测）：单张图片预算最高 10 MiB，单条消息全部内联媒体总预算 <= 30 MiB
+///   （多图按 30 MiB 共享总上限均分，剩余额度留给同条消息的音频/视频/PDF），MIME 为 PNG/JPEG/WebP/BMP（GIF 静默转 PNG）。
 pub(crate) const CLAUDE_MAX_EDGE: u32 = 2000;
 pub(crate) const CLAUDE_TARGET_RAW_BYTES: usize = 3_932_160;
 pub(crate) const CLAUDE_MAX_MESSAGE_RAW_BYTES: usize = 15 * 1024 * 1024;
 pub(crate) const ANTIGRAVITY_MAX_EDGE: u32 = 4096;
 pub(crate) const ANTIGRAVITY_MAX_RAW_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const ANTIGRAVITY_MAX_MESSAGE_RAW_BYTES: usize = 30 * 1024 * 1024;
 
 const MAX_ADAPT_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_STAGED_ADAPT_SOURCE_BYTES: u64 = 100 * 1024 * 1024;
@@ -55,12 +57,29 @@ pub(crate) fn per_image_budget(target: ImageTarget, image_count: usize) -> usize
             let shared = CLAUDE_MAX_MESSAGE_RAW_BYTES / count;
             CLAUDE_TARGET_RAW_BYTES.min(shared).max(512 * 1024)
         }
-        ImageTarget::Antigravity => ANTIGRAVITY_MAX_RAW_BYTES,
+        ImageTarget::Antigravity => {
+            let shared = ANTIGRAVITY_MAX_MESSAGE_RAW_BYTES / count;
+            ANTIGRAVITY_MAX_RAW_BYTES.min(shared).max(512 * 1024)
+        }
     }
 }
 
 /// 快速校验图片条目是否合法且可读（用于入队 / 排队编辑，避免对大图提前执行耗时的压缩重编码）。
 pub(crate) fn validate_entry_readable(image: &Value, target: ImageTarget) -> Result<(), ApiError> {
+    let default_budget = match target {
+        ImageTarget::Claude => CLAUDE_TARGET_RAW_BYTES,
+        ImageTarget::Antigravity => ANTIGRAVITY_MAX_RAW_BYTES,
+    };
+    validate_entry_readable_with_budget(image, target, default_budget)
+}
+
+/// 按调用方规划出的单图实际预算快速校验图片条目是否合法且可读，
+/// 使 Antigravity 内联 BMP（不支持重压缩）在前置校验阶段即可与派发预算严格对齐。
+pub(crate) fn validate_entry_readable_with_budget(
+    image: &Value,
+    target: ImageTarget,
+    max_raw_bytes: usize,
+) -> Result<(), ApiError> {
     if let Some(path) = image["localPath"].as_str() {
         let fs_path = Path::new(path);
         if !super::input_files::staged_image_is_readable(fs_path, image["size"].as_u64()) {
@@ -114,8 +133,18 @@ pub(crate) fn validate_entry_readable(image: &Value, target: ImageTarget) -> Res
     if bytes.len() as u64 > MAX_STAGED_ADAPT_SOURCE_BYTES {
         return Err(ApiError::new(413, "图片体积超出可处理范围"));
     }
-    if mime == "image/bmp" && target == ImageTarget::Antigravity && bytes.len() > ANTIGRAVITY_MAX_RAW_BYTES {
-        return Err(ApiError::new(400, "Antigravity 单张图片大小需小于 10 MiB"));
+    if mime == "image/bmp" && target == ImageTarget::Antigravity {
+        if bytes.len() < 26 || &bytes[..2] != b"BM" {
+            return Err(ApiError::new(400, "BMP 图片内容无效或已损坏"));
+        }
+        if bytes.len() > max_raw_bytes {
+            let message = if max_raw_bytes < ANTIGRAVITY_MAX_RAW_BYTES {
+                "Antigravity 单条消息内联图片与媒体总大小超出 30 MiB 共享上限"
+            } else {
+                "Antigravity 单张图片大小需小于 10 MiB"
+            };
+            return Err(ApiError::new(400, message));
+        }
     }
     Ok(())
 }
@@ -194,15 +223,24 @@ pub(crate) fn adapt_bytes(
     if source.is_empty() {
         return Err(ApiError::new(400, "图片内容为空"));
     }
-    // Antigravity 兼容已有内联 BMP：image crate 未启用 bmp 特性，在 10 MiB 内直接透传。
+    // Antigravity 兼容已有内联 BMP：image crate 未启用 bmp 特性，校验最小 BMP 文件头后在预算内直接透传，
+    // 防止明显损坏的伪造 BMP 直传 agy 1.5.27 触发 `-32602` 硬拒绝。
     if target == ImageTarget::Antigravity && hint_mime == "image/bmp" {
+        if source.len() < 26 || &source[..2] != b"BM" {
+            return Err(ApiError::new(400, "BMP 图片内容无效或已损坏"));
+        }
         if source.len() <= max_raw_bytes {
             return Ok(AdaptedImage {
                 mime: "image/bmp",
                 bytes: source.to_vec(),
             });
         }
-        return Err(ApiError::new(400, "Antigravity 单张图片大小需小于 10 MiB"));
+        let message = if max_raw_bytes < ANTIGRAVITY_MAX_RAW_BYTES {
+            "Antigravity 单条消息内联图片与媒体总大小超出 30 MiB 共享上限"
+        } else {
+            "Antigravity 单张图片大小需小于 10 MiB"
+        };
+        return Err(ApiError::new(400, message));
     }
 
     let guessed = image::guess_format(source).ok();
@@ -648,5 +686,23 @@ mod tests {
         assert!(adapted.bytes.len() <= budget);
         let decoded = image::load_from_memory(&adapted.bytes).unwrap();
         assert!(decoded.width() <= CLAUDE_MAX_EDGE && decoded.height() <= CLAUDE_MAX_EDGE);
+    }
+
+    #[test]
+    fn antigravity_shares_30mib_budget_across_multiple_images_and_validates_bmp_header() {
+        // 1~3 张每张保持 10 MiB；4 张均分 7.5 MiB；8 张均分 3.75 MiB，保证总和 <= 30 MiB
+        assert_eq!(per_image_budget(ImageTarget::Antigravity, 1), ANTIGRAVITY_MAX_RAW_BYTES);
+        assert_eq!(per_image_budget(ImageTarget::Antigravity, 3), ANTIGRAVITY_MAX_RAW_BYTES);
+        assert_eq!(per_image_budget(ImageTarget::Antigravity, 4), 7_864_320);
+        assert_eq!(per_image_budget(ImageTarget::Antigravity, 8), 3_932_160);
+        assert!(per_image_budget(ImageTarget::Antigravity, 8) * 8 <= ANTIGRAVITY_MAX_MESSAGE_RAW_BYTES);
+
+        // 非法 BMP 必须被拦截，最小合法 BM 头允许透传
+        assert!(adapt_bytes(b"not-a-bmp", "image/bmp", ImageTarget::Antigravity, ANTIGRAVITY_MAX_RAW_BYTES).is_err());
+        let mut valid_bmp = vec![0u8; 54];
+        valid_bmp[0] = b'B';
+        valid_bmp[1] = b'M';
+        let ok = adapt_bytes(&valid_bmp, "image/bmp", ImageTarget::Antigravity, ANTIGRAVITY_MAX_RAW_BYTES).unwrap();
+        assert_eq!(ok.mime, "image/bmp");
     }
 }

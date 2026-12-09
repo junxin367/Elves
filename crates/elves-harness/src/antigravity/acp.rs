@@ -22,8 +22,11 @@ use super::order_barrier::{OrderBarriers, OrderWait};
 use crate::service_transport::{WriteFrame, guarded_write, spawn_writer};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 多模态大帧（最高 30 MiB 原始媒体 → ~40 MiB Base64 JSON）经本机/WSL stdio 管道写入的动态超时封顶。
+const MAX_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// 放宽单帧读取上限至 48 MiB，兼容 `session/load` 回放包含最大 30 MiB 原始媒体的单条 Base64 JSON 帧。
+const MAX_FRAME_BYTES: usize = 48 * 1024 * 1024;
 const STDERR_TAIL_LIMIT: usize = 8192;
 const ANTIGRAVITY_AUTH_STDOUT_PREFIX: &str =
     "Open the following link to authenticate the ACP server: ";
@@ -826,7 +829,7 @@ impl AcpClient {
                     Err(error) => break (format!("读取 Antigravity ACP 输出失败：{error}"), true),
                 };
                 if size > MAX_FRAME_BYTES {
-                    break (String::from("Antigravity ACP 输出帧超过 32 MiB 上限"), true);
+                    break (String::from("Antigravity ACP 输出帧超过 48 MiB 上限"), true);
                 }
                 let text = String::from_utf8_lossy(&line);
                 let trimmed = text.trim();
@@ -1386,7 +1389,7 @@ impl AcpClient {
             )
             .into());
         }
-        match tokio::time::timeout(WRITE_TIMEOUT, self.writer.reserve()).await {
+        match tokio::time::timeout(MAX_WRITE_TIMEOUT, self.writer.reserve()).await {
             Ok(Ok(permit)) => {
                 // 已确认容量-1 通道空闲且仍持有 `_gate`（无其他并发写者可抢占槽位），释放 permit 交由 guarded_write 立即写入。
                 drop(permit);
@@ -1409,7 +1412,12 @@ impl AcpClient {
         self.activity_ms.store(crate::now_ms(), Ordering::Relaxed);
         let mut bytes = serde_json::to_vec(frame)?;
         bytes.push(b'\n');
-        let res = guarded_write(&self.writer, bytes, None, WRITE_TIMEOUT).await;
+        // 小帧维持 15s 写超时；多模态大帧每 MiB 额外给 1s（封顶 60s），避免 30 MiB 媒体经 WSL 管道写入被误判超时毒死共享宿主。
+        let extra_secs = (bytes.len() / (1024 * 1024)) as u64;
+        let write_timeout = WRITE_TIMEOUT
+            .saturating_add(Duration::from_secs(extra_secs))
+            .min(MAX_WRITE_TIMEOUT);
+        let res = guarded_write(&self.writer, bytes, None, write_timeout).await;
         if res.is_err() {
             self.writer_broken.store(true, Ordering::Release);
         }

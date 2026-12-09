@@ -184,93 +184,199 @@ impl Antigravity {
         }
         Ok(())
     }
+}
 
-    /// 为外部/本地转录同步而来的带图用户消息安全还原 `.user_uploaded/` 下的图片 data URL；
-    /// 任一外部图片无法安全读取时 Fail-Closed 拒绝编辑，防止编辑后静默丢图。
+/// 从外部本地转录同步而来的 `.user_uploaded/` 媒体还原结果：
+/// - `images` 还原为 `dataUrl` 进入 `payload["images"]`（受 `image_adapter` 统一 30 MiB 共享预算适配）；
+/// - `media_blocks` 还原为受信任内部结构化载荷，供 `/rewind` 重发时保留音频 / 视频 / PDF 原生多模态块。
+#[derive(Default, Debug)]
+pub(super) struct ResolvedExternalMedia {
+    pub(super) images: Vec<Value>,
+    pub(super) media_blocks: Vec<Value>,
+}
+
+impl Antigravity {
+    /// 兼容入口：仅返回外部消息中的图片还原项；任一外部媒体缺失、越界或超限时 Fail-Closed 拒绝编辑。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn resolve_external_media_images(
         &self,
         c: &Conversation,
         original: &Value,
     ) -> anyhow::Result<Vec<Value>> {
+        self.resolve_external_media(c, original)
+            .await
+            .map(|resolved| resolved.images)
+    }
+
+    /// 为外部/本地转录同步而来的带媒体用户消息安全还原 `.user_uploaded/` 下的图片与音频/视频/PDF；
+    /// 对齐 `agy 1.5.27` 单媒体 20 MiB 与总媒体 30 MiB 上限，逐级防符号链接/重解析点与越界，
+    /// 任一外部媒体无法安全读取时 Fail-Closed 拒绝编辑，防止编辑后静默丢附件。
+    pub(super) async fn resolve_external_media(
+        &self,
+        c: &Conversation,
+        original: &Value,
+    ) -> anyhow::Result<ResolvedExternalMedia> {
         let Some(media) = original["_agyExternalMedia"].as_array() else {
-            return Ok(Vec::new());
+            return Ok(ResolvedExternalMedia::default());
         };
         if media.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ResolvedExternalMedia::default());
         }
         let gemini_root = self
             .resolve_gemini_root(&c.config)
             .await
-            .ok_or_else(|| error(409, "无法访问该外部消息的图片附件，已取消编辑以避免丢失图片"))?;
+            .ok_or_else(|| error(409, "无法访问该外部消息的媒体附件，已取消编辑以避免丢失附件"))?;
         let native_id = c.native_id.clone();
-        let entries: Vec<(String, String)> = media
+        // 仅允许从当前原生会话或其历史 `/rewind` 换绑遗留会话（superseded_native_ids）的 `.user_uploaded/` 还原，
+        // 既支持单轮 `/rewind` 换绑后二次编辑继续找回原附件，又严防越界访问其他会话目录。
+        let mut allowed_native_ids = HashSet::new();
+        if local_store::valid_native_id(&native_id) {
+            allowed_native_ids.insert(native_id.clone());
+        }
+        for prev in &c.superseded_native_ids {
+            if local_store::valid_native_id(prev) {
+                allowed_native_ids.insert(prev.clone());
+            }
+        }
+        if allowed_native_ids.is_empty() {
+            return Err(error(
+                409,
+                "该外部消息的原生会话标识无效，已取消编辑以避免丢失附件",
+            ));
+        }
+        let entries: Vec<(String, String, String)> = media
             .iter()
             .map(|entry| {
+                let source_native = entry["sourceNativeId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&native_id)
+                    .to_owned();
                 (
                     entry["mimeType"].as_str().unwrap_or("").to_owned(),
                     entry["fileName"].as_str().unwrap_or("").to_owned(),
+                    source_native,
                 )
             })
             .collect();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
+        tokio::task::spawn_blocking(move || -> anyhow::Result<ResolvedExternalMedia> {
             use base64::Engine;
-            const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
-            let mut images = Vec::with_capacity(entries.len());
-            for (mime, file_name) in entries {
-                if !mime.starts_with("image/")
-                    || mime.len() <= "image/".len()
+            use std::io::Read as _;
+            let max_media_bytes = super::media::ANTIGRAVITY_MAX_MEDIA_BYTES as u64;
+            let max_total_bytes = super::media::ANTIGRAVITY_MAX_TOTAL_MEDIA_BYTES;
+            let mut resolved = ResolvedExternalMedia::default();
+            let mut total_non_image_bytes = 0usize;
+            for (mime, file_name, source_native_id) in entries {
+                let is_image = mime.to_ascii_lowercase().starts_with("image/")
+                    && mime.trim().len() > "image/".len();
+                let is_non_image_media = super::media::transport_for_non_image_mime(&mime).is_some();
+                if (!is_image && !is_non_image_media)
+                    || !allowed_native_ids.contains(&source_native_id)
                     || file_name.is_empty()
                     || file_name.contains(['/', '\\', '\0'])
                     || matches!(file_name.as_str(), "." | "..")
                 {
                     return Err(error(
                         409,
-                        "该外部消息包含无法识别或越界的图片附件，已取消编辑以避免丢失图片",
+                        "该外部消息包含无法识别或越界的媒体附件，已取消编辑以避免丢失附件",
                     ));
                 }
                 let mut resolved_path = None;
                 for dir in ["antigravity-cli", "antigravity", "antigravity-ide"] {
-                    let candidate = gemini_root
-                        .join(dir)
-                        .join("brain")
-                        .join(&native_id)
-                        .join(".user_uploaded")
-                        .join(&file_name);
-                    let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
-                        continue;
-                    };
-                    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_IMAGE_BYTES {
-                        return Err(error(
-                            409,
-                            "该外部消息包含受限或过大的图片附件，已取消编辑以避免丢失图片",
-                        ));
+                    match local_store::safe_descendant_path_strict(
+                        &gemini_root,
+                        &[dir, "brain", &source_native_id, ".user_uploaded", &file_name],
+                    ) {
+                        Ok(Some((path, meta))) => {
+                            if !meta.is_file() || meta.len() == 0 || meta.len() > max_media_bytes {
+                                return Err(error(
+                                    409,
+                                    "该外部消息包含受限或过大的媒体附件，已取消编辑以避免丢失附件",
+                                ));
+                            }
+                            resolved_path = Some(path);
+                            break;
+                        }
+                        Ok(None) => continue,
+                        Err(_) => {
+                            return Err(error(
+                                409,
+                                "该外部消息包含受限或越界的媒体附件，已取消编辑以避免丢失附件",
+                            ));
+                        }
                     }
-                    resolved_path = Some(candidate);
-                    break;
                 }
                 let Some(path) = resolved_path else {
                     return Err(error(
                         409,
-                        "该外部消息附带的本地图片已缺失，已取消编辑以避免丢失图片",
+                        "该外部消息附带的本地媒体已缺失，已取消编辑以避免丢失附件",
                     ));
                 };
-                let bytes = std::fs::read(&path).map_err(|_| {
-                    error(409, "无法读取该外部消息附带的本地图片，已取消编辑以避免丢失图片")
+                // 打开句柄后通过同一句柄二次核验普通文件属性与有界读取，消除 stat-to-read TOCTOU。
+                let file = std::fs::File::open(&path).map_err(|_| {
+                    error(409, "无法读取该外部消息附带的本地媒体，已取消编辑以避免丢失附件")
                 })?;
-                if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                let handle_meta = file.metadata().map_err(|_| {
+                    error(409, "无法核对该外部消息附带的本地媒体，已取消编辑以避免丢失附件")
+                })?;
+                if !handle_meta.is_file()
+                    || handle_meta.len() == 0
+                    || handle_meta.len() > max_media_bytes
+                {
                     return Err(error(
                         409,
-                        "该外部消息包含过大的图片附件，已取消编辑以避免丢失图片",
+                        "该外部消息包含受限或过大的媒体附件，已取消编辑以避免丢失附件",
                     ));
                 }
-                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-                images.push(json!({ "dataUrl": format!("data:{mime};base64,{encoded}") }));
+                let mut bytes = Vec::with_capacity(handle_meta.len() as usize);
+                file.take(max_media_bytes + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| {
+                        error(409, "无法读取该外部消息附带的本地媒体，已取消编辑以避免丢失附件")
+                    })?;
+                if bytes.is_empty() || bytes.len() as u64 > max_media_bytes {
+                    return Err(error(
+                        409,
+                        "该外部消息包含过大的媒体附件，已取消编辑以避免丢失附件",
+                    ));
+                }
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                if is_image {
+                    resolved
+                        .images
+                        .push(json!({ "dataUrl": format!("data:{mime};base64,{encoded}") }));
+                } else {
+                    if !super::media::validate_binary_media(&mime, &bytes) {
+                        return Err(error(
+                            409,
+                            "该外部消息附带的媒体内容已损坏，已取消编辑以避免丢失附件",
+                        ));
+                    }
+                    total_non_image_bytes = total_non_image_bytes.saturating_add(bytes.len());
+                    if total_non_image_bytes > max_total_bytes {
+                        return Err(error(
+                            409,
+                            "该外部消息附带的多模态媒体总大小超过 30 MiB 上限，已取消编辑以避免丢失附件",
+                        ));
+                    }
+                    resolved.media_blocks.push(json!({
+                        "mimeType": mime,
+                        "fileName": file_name,
+                        "sourceNativeId": source_native_id,
+                        "uri": super::media::file_path_to_uri(&path.to_string_lossy()),
+                        "data": encoded,
+                        "byteLen": bytes.len() as u64,
+                    }));
+                }
             }
-            Ok(images)
+            Ok(resolved)
         })
         .await
-        .context("外部图片读取任务异常")?
+        .context("外部媒体读取任务异常")?
     }
+}
+
+impl Antigravity {
 
     /// 优先直接读取本地 Antigravity JSONL 转录文件（毫秒级完成），避免打开历史会话时阻塞在 `agy acp session/load` 冷启动上。
     /// 同一会话并发进入（如切会话同时请求 detail + history）经 singleflight 合并，避免双读 32 MiB 转录与双落盘。

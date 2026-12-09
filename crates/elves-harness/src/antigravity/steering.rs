@@ -264,13 +264,17 @@ impl Antigravity {
                         .and_then(|p| p["text"].as_str())
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    let image_count = parts
+                    let media_count = parts
                         .iter()
-                        .filter(|p| matches!(p["type"].as_str(), Some("image" | "localImage")))
+                        .filter(|p| {
+                            matches!(p["type"].as_str(), Some("image" | "localImage"))
+                                || (p["type"] == "mention"
+                                    && (p["acpMedia"] == true || p["externalAcpMedia"] == true))
+                        })
                         .count();
                     input_receipt::InitialTurnInput {
                         text,
-                        image_count,
+                        media_count,
                         strip_side_boundary: c.is_side(),
                     }
                 });
@@ -724,6 +728,7 @@ impl Antigravity {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn deliver_steering(
         self: &Arc<Self>,
         id: String,
@@ -731,6 +736,8 @@ impl Antigravity {
         message: queue::QueuedMessage,
         turn_id: String,
         blocks: Vec<Value>,
+        acp_text: Option<String>,
+        inline_files: Vec<Value>,
         receipt_prep: SteeringReceiptPrep,
         mut superseded_rx: tokio::sync::watch::Receiver<u64>,
         superseded_before: u64,
@@ -832,6 +839,8 @@ impl Antigravity {
                                     &runtime.native_session_id,
                                     &turn_id,
                                     &message,
+                                    acp_text.as_deref(),
+                                    &inline_files,
                                     SteeringConfirmMode::Direct {
                                         require_active: true,
                                         confirm_by: "transcript_receipt",
@@ -852,6 +861,8 @@ impl Antigravity {
                                     &runtime.native_session_id,
                                     &turn_id,
                                     &message,
+                                    acp_text.as_deref(),
+                                    &inline_files,
                                     SteeringConfirmMode::PendingSuperseded,
                                     injected_side_boundary,
                                 )
@@ -900,6 +911,8 @@ impl Antigravity {
                                 &runtime.native_session_id,
                                 &turn_id,
                                 &message,
+                                acp_text.as_deref(),
+                                &inline_files,
                                 SteeringConfirmMode::PromptComplete {
                                     allow_pending_if_superseded,
                                 },
@@ -975,16 +988,29 @@ impl Antigravity {
         message: &queue::QueuedMessage,
         mode: SteeringConfirmMode,
     ) -> anyhow::Result<Value> {
-        self.confirm_steering_message_with_boundary(id, native_id, turn_id, message, mode, false)
-            .await
+        let prompt = message.payload["prompt"].as_str();
+        self.confirm_steering_message_with_boundary(
+            id,
+            native_id,
+            turn_id,
+            message,
+            prompt,
+            &[],
+            mode,
+            false,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn confirm_steering_message_with_boundary(
         &self,
         id: &str,
         native_id: &str,
         turn_id: &str,
         message: &queue::QueuedMessage,
+        acp_text: Option<&str>,
+        inline_files: &[Value],
         mode: SteeringConfirmMode,
         injected_side_boundary: bool,
     ) -> anyhow::Result<Value> {
@@ -998,17 +1024,8 @@ impl Antigravity {
             error.outcome_unknown = true;
             anyhow::Error::from(error)
         };
-        let mut content = Vec::new();
-        if let Some(text) = message.payload["prompt"].as_str() {
-            content.push(json!({"type":"text","text":text}));
-        }
-        for image in message.payload["images"].as_array().into_iter().flatten() {
-            if let Some(path) = image["localPath"].as_str() {
-                content.push(json!({"type":"localImage","path":path}));
-            } else if let Some(url) = image["dataUrl"].as_str() {
-                content.push(json!({"type":"image","url":url}));
-            }
-        }
+        let content =
+            projection::build_user_message_content(acp_text, &message.payload, inline_files);
         let item_id = format!("{turn_id}-steer-{}", message.id);
         let mut item = json!({"id":item_id,"clientId":message.id,"type":"userMessage",
             "content":content,"sentAtMs":message.created_at,

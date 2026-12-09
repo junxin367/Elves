@@ -1918,6 +1918,7 @@ pub(crate) fn read_subagent_local_transcript(
 
 mod extensions;
 mod occupancy;
+pub(super) use occupancy::safe_descendant_path_strict;
 mod transcript_parser;
 pub(crate) use extensions::*;
 pub(crate) use occupancy::*;

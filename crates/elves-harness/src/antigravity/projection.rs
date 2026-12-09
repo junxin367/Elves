@@ -1,10 +1,12 @@
 //! Antigravity ACP 协议载荷与 Elves 会话模型的纯映射函数。
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use super::super::ApiError;
+pub(crate) use super::media::PromptCapabilities;
 
 /// 归一化 `session/list` 或只读本地索引返回的 cwd：
 /// - 仅在带 `file://`（不区分大小写）或 `/<drive>%3a` / `/<drive>:/` 等 URI 形态时做百分号解码，保证对已归一化路径幂等，不破坏目录名里的字面 `%20` 等片段；
@@ -123,13 +125,14 @@ pub(crate) fn normalize_acp_cwd(raw: &str, is_wsl: bool) -> String {
 /// 归一化 ACP 工具载荷中的文件路径：
 /// Windows 下的 `agy acp` 常返回 `/E:/code/...`、`/e%3A/code/...` 或 `file:///E:/code/...` 形式，
 /// 需转为 `E:\code\...` 才能与 `rawInput.Path` 去重，并让前端正确剥离项目根目录显示相对路径；
-/// POSIX / WSL 绝对路径（如 `/home/...`、`/tmp/...`）原样保留。
+/// POSIX / WSL 绝对路径（含 `file:///home/...`、`file://localhost/home/...`）保留前导 `/`；
+/// Windows UNC `file://server/share/...` 还原为 `\\server\share\...`。
 pub(crate) fn normalize_acp_file_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let has_uri_prefix = trimmed.starts_with("file://");
+    let has_uri_prefix = trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://");
     let has_encoded_drive = trimmed.len() >= 5
         && trimmed.as_bytes()[0] == b'/'
         && trimmed.as_bytes()[1].is_ascii_alphabetic()
@@ -139,22 +142,49 @@ pub(crate) fn normalize_acp_file_path(raw: &str) -> String {
     } else {
         trimmed.to_owned()
     };
-    let stripped = if has_uri_prefix {
-        decoded
-            .strip_prefix("file:///")
-            .or_else(|| decoded.strip_prefix("file://"))
-            .unwrap_or(&decoded)
+    if has_uri_prefix {
+        let after_scheme = &decoded[7..];
+        let local_path = if let Some(rest) = after_scheme.strip_prefix('/') {
+            // `file:///C:/...` -> `C:/...`；`file:///home/...` -> `/home/...`
+            if rest.len() >= 2
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':'
+            {
+                let drive = (rest.as_bytes()[0] as char).to_ascii_uppercase();
+                let tail = rest[1..].replace('/', "\\");
+                return format!("{drive}{tail}");
+            }
+            return format!("/{rest}");
+        } else if after_scheme.len() >= 10
+            && after_scheme[..10].eq_ignore_ascii_case("localhost/")
+        {
+            let rest = &after_scheme[10..];
+            if rest.len() >= 2
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':'
+            {
+                let drive = (rest.as_bytes()[0] as char).to_ascii_uppercase();
+                let tail = rest[1..].replace('/', "\\");
+                return format!("{drive}{tail}");
+            }
+            return format!("/{rest}");
+        } else if let Some((host, rest)) = after_scheme.split_once('/')
+            && !host.is_empty()
+        {
+            return format!("\\\\{}\\{}", host, rest.replace('/', "\\"));
+        } else {
+            after_scheme
+        };
+        return local_path.to_owned();
+    }
+    let win_candidate = if decoded.starts_with('/')
+        && decoded.len() >= 3
+        && decoded.as_bytes()[1].is_ascii_alphabetic()
+        && decoded.as_bytes()[2] == b':'
+    {
+        &decoded[1..]
     } else {
         decoded.as_str()
-    };
-    let win_candidate = if stripped.starts_with('/')
-        && stripped.len() >= 3
-        && stripped.as_bytes()[1].is_ascii_alphabetic()
-        && stripped.as_bytes()[2] == b':'
-    {
-        &stripped[1..]
-    } else {
-        stripped
     };
     if win_candidate.len() >= 2
         && win_candidate.as_bytes()[0].is_ascii_alphabetic()
@@ -164,7 +194,7 @@ pub(crate) fn normalize_acp_file_path(raw: &str) -> String {
         let rest = win_candidate[1..].replace('/', "\\");
         return format!("{drive}{rest}");
     }
-    stripped.to_owned()
+    decoded
 }
 
 pub(super) fn percent_decode(input: &str) -> String {
@@ -429,75 +459,347 @@ fn infer_model_efforts(
     global_efforts.to_vec()
 }
 
+/// 面向 ACP `session/prompt` 与本地 `userMessage` 存储的统一构造结果。
+#[derive(Clone, Debug)]
+pub(crate) struct BuiltPrompt {
+    /// 实际发往 `agy acp` `session/prompt` 的 `ContentBlock[]`。
+    pub blocks: Vec<Value>,
+    /// 实际发往 `agy acp` 的文本正文（不含已直传多模态文件路径，仅含干净正文 + 回退文件路径）。
+    pub acp_text: Option<String>,
+    /// 本次走 ACP 原生多模态直传的暂存文件条目（`{ kind, name, path, size }`）。
+    pub inline_files: Vec<Value>,
+}
+
 /// 快速校验 Antigravity 输入载荷（用于排队编辑与 `/rewind` 前置核验，避免提前执行耗时图片压缩）。
 pub(crate) fn validate_prompt_inputs(
     payload: &Value,
     supports_image: bool,
 ) -> anyhow::Result<()> {
+    validate_prompt_inputs_with_caps(
+        payload,
+        PromptCapabilities {
+            image: supports_image,
+            audio: true,
+            embedded_context: true,
+        },
+    )
+}
+
+/// 与外部非图媒体共存时，为每张保留图片预留的最小压缩预算下限（64 KiB），
+/// 用于 `/rewind` 前置校验及动态扣减图片预算，防止不可逆回退后才因 30 MiB 共享上限报错。
+const MIN_ADAPTED_IMAGE_BYTES: usize = 64 * 1024;
+
+struct PlannedExternalMedia<'a> {
+    transport: super::media::AcpMediaTransport,
+    mime: &'a str,
+    uri: &'a str,
+    data: &'a str,
+}
+
+/// 前置校验（`validate_prompt_inputs_with_caps`）与真正派发（`build_prompt_for_dispatch`）共用的
+/// 单一真源预算规划结果，确保两处能力判定、外媒 20/30 MiB 校验与单图共享预算完全一致、绝不漂移。
+struct PromptMediaPlan<'a> {
+    images: Vec<&'a Value>,
+    files: Vec<&'a Value>,
+    external_media: Vec<PlannedExternalMedia<'a>>,
+    external_total_bytes: usize,
+    per_image_budget: usize,
+}
+
+fn plan_prompt_media<'a>(
+    payload: &'a Value,
+    caps: PromptCapabilities,
+) -> anyhow::Result<PromptMediaPlan<'a>> {
     let has_prompt = payload["prompt"]
         .as_str()
         .is_some_and(|s| !s.trim().is_empty());
-    let images = payload["images"].as_array();
-    let has_images = images.is_some_and(|items| !items.is_empty());
-    if !has_prompt && !has_images {
-        return Err(ApiError::new(400, "请输入消息或添加图片").into());
+    let images: Vec<&Value> = payload["images"].as_array().into_iter().flatten().collect();
+    let files: Vec<&Value> = payload["files"].as_array().into_iter().flatten().collect();
+    let external_entries: Vec<&Value> = payload["_agyExternalMediaBlocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    if !has_prompt && images.is_empty() && files.is_empty() && external_entries.is_empty() {
+        return Err(ApiError::new(400, "请输入消息或添加附件").into());
     }
-    for image in images.into_iter().flatten() {
-        if !supports_image {
-            return Err(ApiError::new(400, "当前 Antigravity ACP 实例未宣告图片输入能力").into());
+    if !images.is_empty() && !caps.image {
+        return Err(ApiError::new(400, "当前 Antigravity ACP 实例未宣告图片输入能力").into());
+    }
+
+    let mut external_total_bytes = 0usize;
+    let mut external_media = Vec::with_capacity(external_entries.len());
+    for entry in external_entries {
+        let mime = entry["mimeType"].as_str().unwrap_or("");
+        let data = entry["data"].as_str().unwrap_or("");
+        let uri = entry["uri"].as_str().unwrap_or("");
+        let byte_len = entry["byteLen"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let Some(transport) = super::media::transport_for_non_image_mime(mime) else {
+            return Err(ApiError::new(409, "该外部消息包含不受支持的多模态附件，无法保留编辑").into());
+        };
+        if !super::media::capability_allows(caps, transport) {
+            return Err(ApiError::new(409, "当前 Antigravity ACP 实例未宣告该外部媒体所需的输入能力，已取消编辑以避免丢失附件").into());
         }
-        crate::image_adapter::validate_entry_readable(
+        if data.is_empty() || byte_len == 0 || byte_len > super::media::ANTIGRAVITY_MAX_MEDIA_BYTES {
+            return Err(ApiError::new(409, "该外部消息附带的多模态附件体积无效或超过 20 MiB 上限，已取消编辑以避免丢失附件").into());
+        }
+        external_total_bytes = external_total_bytes.saturating_add(byte_len);
+        if external_total_bytes > super::media::ANTIGRAVITY_MAX_TOTAL_MEDIA_BYTES {
+            return Err(ApiError::new(409, "该外部消息附带的多模态附件总大小超过 30 MiB 上限，已取消编辑以避免丢失附件").into());
+        }
+        external_media.push(PlannedExternalMedia {
+            transport,
+            mime,
+            uri,
+            data,
+        });
+    }
+
+    let per_image_budget = if images.is_empty() {
+        0
+    } else {
+        let remaining_for_images =
+            super::media::ANTIGRAVITY_MAX_TOTAL_MEDIA_BYTES.saturating_sub(external_total_bytes);
+        let min_needed = images.len().saturating_mul(MIN_ADAPTED_IMAGE_BYTES);
+        if remaining_for_images < min_needed {
+            return Err(ApiError::new(409, "该外部消息附带的图片与多模态媒体合计超过 30 MiB 上限，已取消编辑以避免丢失附件").into());
+        }
+        let default_budget = crate::image_adapter::per_image_budget(
+            crate::image_adapter::ImageTarget::Antigravity,
+            images.len(),
+        );
+        default_budget.min(remaining_for_images / images.len())
+    };
+
+    Ok(PromptMediaPlan {
+        images,
+        files,
+        external_media,
+        external_total_bytes,
+        per_image_budget,
+    })
+}
+
+/// 按完整 `PromptCapabilities` 快速校验 Antigravity 输入载荷（含文件附件与 `/rewind` 外部多模态还原块）。
+/// 复用 `plan_prompt_media` 单一真源规划，与 `build_prompt_for_dispatch` 保持完全一致的能力与预算口径。
+pub(crate) fn validate_prompt_inputs_with_caps(
+    payload: &Value,
+    caps: PromptCapabilities,
+) -> anyhow::Result<()> {
+    let plan = plan_prompt_media(payload, caps)?;
+    for image in plan.images {
+        crate::image_adapter::validate_entry_readable_with_budget(
             image,
             crate::image_adapter::ImageTarget::Antigravity,
+            plan.per_image_budget,
         )?;
     }
     Ok(())
 }
 
-/// 将 Elves 发送载荷转换为 ACP `session/prompt` 的 `ContentBlock[]`。
-/// 支持统一暂存原图（localPath）与内联图片，超 10 MiB 或 GIF 格式自动无感压缩/转码，不改磁盘原图。
-pub(crate) fn build_prompt_blocks(
+/// 从 `payload["_agyExternalMediaBlocks"]` 提取回写到 `userMessage["_agyExternalMedia"]` 的轻量元数据，
+/// 使外部音频/视频/PDF 经 `/rewind`（含 `ClearedToNewSession` 换绑）重发后仍可支持再次编辑。
+pub(crate) fn external_media_metadata_from_payload(payload: &Value) -> Vec<Value> {
+    payload["_agyExternalMediaBlocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let mime = entry["mimeType"].as_str().filter(|s| !s.is_empty())?;
+            let file_name = entry["fileName"].as_str().filter(|s| !s.is_empty())?;
+            let mut item = json!({
+                "mimeType": mime,
+                "fileName": file_name,
+            });
+            if let Some(source_native) = entry["sourceNativeId"].as_str().filter(|s| !s.is_empty()) {
+                item["sourceNativeId"] = json!(source_native);
+            }
+            Some(item)
+        })
+        .collect()
+}
+
+/// 统一构造 Elves 存储层 `userMessage["content"]`：
+/// - 文本块使用与 `agy acp` 完全一致的 `acp_text`（已直传媒体不拼路径），保证 `/rewind`、本地转录同步与回执 1-to-1 对齐；
+/// - 已直传的音频/视频/PDF 文件以带 `acpMedia: true` 标记的 `mention` 存入，供前端无感展示文件胶囊及 `/rewind` 编辑完整保留；
+/// - 经 `/rewind` 保留的外部非图媒体以 `externalAcpMedia: true`（不设 `acpMedia: true`）存入，保证展示与引导媒体计数对齐且不触发暂存目录核对误报。
+pub(crate) fn build_user_message_content(
+    acp_text: Option<&str>,
     payload: &Value,
-    supports_image: bool,
-) -> anyhow::Result<Vec<Value>> {
-    let mut blocks = Vec::new();
-    if let Some(prompt) = payload["prompt"].as_str().filter(|s| !s.trim().is_empty()) {
-        blocks.push(json!({ "type": "text", "text": prompt }));
+    inline_files: &[Value],
+) -> Vec<Value> {
+    let mut content = Vec::new();
+    if let Some(text) = acp_text.filter(|s| !s.trim().is_empty()) {
+        content.push(json!({ "type": "text", "text": text }));
     }
-    let images: Vec<_> = payload["images"].as_array().into_iter().flatten().collect();
-    let budget = crate::image_adapter::per_image_budget(
-        crate::image_adapter::ImageTarget::Antigravity,
-        images.len(),
-    );
-    for image in images {
-        if !supports_image {
-            return Err(ApiError::new(400, "当前 Antigravity ACP 实例未宣告图片输入能力").into());
+    for image in payload["images"].as_array().into_iter().flatten() {
+        if let Some(path) = image["localPath"].as_str() {
+            // 统一暂存原图直接记为 localImage 路径引用，既避免 SQLite 存档存入巨型 Base64，也由历史投影统一注册缩略图。
+            content.push(json!({ "type": "localImage", "path": path }));
+        } else if let Some(url) = image["dataUrl"].as_str() {
+            content.push(json!({ "type": "image", "url": url }));
         }
+    }
+    for file in inline_files {
+        if let (Some(name), Some(path)) = (
+            file["name"].as_str().filter(|s| !s.is_empty()),
+            file["path"].as_str().filter(|s| !s.is_empty()),
+        ) {
+            content.push(json!({
+                "type": "mention",
+                "kind": file["kind"].as_str().unwrap_or("file"),
+                "name": name,
+                "path": path,
+                "size": file["size"].as_u64().unwrap_or(0),
+                "acpMedia": true,
+            }));
+        }
+    }
+    for entry in payload["_agyExternalMediaBlocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(file_name) = entry["fileName"].as_str().filter(|s| !s.is_empty()) {
+            content.push(json!({
+                "type": "mention",
+                "kind": "file",
+                "name": file_name,
+                "path": "",
+                "externalAcpMedia": true,
+            }));
+        }
+    }
+    content
+}
+
+/// 将 Elves 发送载荷转换为 ACP `session/prompt` 所需的 `BuiltPrompt`：
+/// - 图片按 30 MiB 共享总预算与单图 10 MiB 上限无感压缩/转码，绝不改写磁盘暂存原图；
+/// - 音频/视频/PDF 附件按用户要求无感路由：满足实例能力、`<= 20 MiB`、剩余 `30 MiB` 总预算与容器完整性校验时
+///   走 ACP 原生 `audio` / `resource(blob)` 直传并从正文省略其路径；否则静默回退到本地路径文本。
+pub(crate) fn build_prompt_for_dispatch(
+    state_dir: Option<&Path>,
+    payload: &Value,
+    caps: PromptCapabilities,
+) -> anyhow::Result<BuiltPrompt> {
+    let plan = plan_prompt_media(payload, caps)?;
+    let raw_prompt = payload["prompt"].as_str().unwrap_or("");
+    let all_file_paths: Vec<String> = plan
+        .files
+        .iter()
+        .filter_map(|f| f["path"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect();
+    // 若 `payload["prompt"]` 末尾已由 `input_files::append_paths` 拼接了本次全部文件路径，先剥离以得到纯净用户正文，
+    // 随后仅将真正回退到本地路径的文件重新拼回，避免直传媒体在正文中重复附带路径诱发模型额外 `read_file`。
+    let (base_prompt, stripped_all_paths) = if !all_file_paths.is_empty()
+        && let Some((stripped, attached)) = crate::input_files::bridged_paths(raw_prompt)
+        && attached == all_file_paths
+    {
+        (stripped, true)
+    } else {
+        (raw_prompt, false)
+    };
+
+    // 1) 直接复用 `plan_prompt_media` 已校验的外部非图多模态附件与已扣减预算。
+    let mut used_media_bytes = plan.external_total_bytes;
+    let mut media_blocks: Vec<Value> = plan
+        .external_media
+        .into_iter()
+        .map(|entry| {
+            super::media::build_media_block(
+                entry.transport,
+                entry.mime,
+                entry.uri,
+                entry.data.to_owned(),
+            )
+        })
+        .collect();
+
+    // 2) 适配图片：严格使用 `plan.per_image_budget`（单图 10 MiB 上限与扣除外部媒体后的共享 30 MiB 均分预算）。
+    let mut image_blocks = Vec::with_capacity(plan.images.len());
+    for image in plan.images {
         let adapted = crate::image_adapter::adapt_image_entry(
             image,
             crate::image_adapter::ImageTarget::Antigravity,
-            budget,
+            plan.per_image_budget,
         )?;
-        blocks.push(json!({
+        used_media_bytes = used_media_bytes.saturating_add(adapted.bytes.len());
+        image_blocks.push(json!({
             "type": "image",
             "data": adapted.base64_data(),
             "mimeType": adapted.mime,
         }));
     }
-    if blocks.is_empty() {
-        return Err(ApiError::new(400, "请输入消息或添加图片").into());
+
+    let mut inline_files = Vec::new();
+    let mut fallback_paths = Vec::new();
+    for file in plan.files {
+        let remaining =
+            super::media::ANTIGRAVITY_MAX_TOTAL_MEDIA_BYTES.saturating_sub(used_media_bytes);
+        if let Some(dir) = state_dir
+            && let Some((block, byte_len, record)) =
+                super::media::try_build_staged_media_block(dir, file, caps, remaining)
+        {
+            used_media_bytes = used_media_bytes.saturating_add(byte_len);
+            media_blocks.push(block);
+            inline_files.push(record);
+        } else if let Some(path) = file["path"].as_str().filter(|s| !s.is_empty()) {
+            fallback_paths.push(path.to_owned());
+        }
     }
-    Ok(blocks)
+
+    let final_text = if !fallback_paths.is_empty() {
+        let already_appended = !stripped_all_paths
+            && crate::input_files::bridged_paths(base_prompt)
+                .is_some_and(|(_, existing)| existing == fallback_paths);
+        if already_appended {
+            base_prompt.to_owned()
+        } else {
+            crate::input_files::format_bridged_paths_text(base_prompt, &fallback_paths)
+        }
+    } else {
+        base_prompt.to_owned()
+    };
+    let acp_text = (!final_text.trim().is_empty()).then_some(final_text);
+
+    let mut blocks = Vec::with_capacity(1 + image_blocks.len() + media_blocks.len());
+    if let Some(text) = &acp_text {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    blocks.extend(image_blocks);
+    blocks.extend(media_blocks);
+    if blocks.is_empty() {
+        return Err(ApiError::new(400, "请输入消息或添加附件").into());
+    }
+    Ok(BuiltPrompt {
+        blocks,
+        acp_text,
+        inline_files,
+    })
 }
 
-pub(crate) async fn build_prompt_blocks_async(
+/// 兼容旧调用点与单元测试：不启用暂存区多模态直传，仅按 `supports_image` 构造 ACP `ContentBlock[]`。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn build_prompt_blocks(
     payload: &Value,
     supports_image: bool,
 ) -> anyhow::Result<Vec<Value>> {
+    build_prompt_for_dispatch(None, payload, PromptCapabilities::image_only(supports_image))
+        .map(|built| built.blocks)
+}
+
+pub(crate) async fn build_prompt_for_dispatch_async(
+    state_dir: PathBuf,
+    payload: &Value,
+    caps: PromptCapabilities,
+) -> anyhow::Result<BuiltPrompt> {
     let payload = payload.clone();
-    tokio::task::spawn_blocking(move || build_prompt_blocks(&payload, supports_image))
+    tokio::task::spawn_blocking(move || build_prompt_for_dispatch(Some(&state_dir), &payload, caps))
         .await
-        .map_err(|_| ApiError::new(503, "适配 Antigravity 图片任务已中断"))?
+        .map_err(|_| ApiError::new(503, "适配 Antigravity 媒体任务已中断"))?
 }
 
 /// `apply_session_update` 产生的副作用，用于推送 Elves SSE 事件与更新会话元数据。
@@ -2853,14 +3155,111 @@ pub(crate) fn build_permission_response(
     json!({ "outcome": { "outcome": "cancelled" } })
 }
 
+fn extract_replay_user_media_parts(content: &Value) -> Vec<Value> {
+    let entries: Vec<&Value> = if let Some(arr) = content.as_array() {
+        arr.iter().collect()
+    } else if content.is_object() {
+        vec![content]
+    } else {
+        return Vec::new();
+    };
+    let mut parts = Vec::new();
+    for entry in entries {
+        let block = if entry["type"].is_string() {
+            entry
+        } else if entry["content"]["type"].is_string() {
+            &entry["content"]
+        } else {
+            continue;
+        };
+        match block["type"].as_str() {
+            Some("image") => {
+                let mime = block["mimeType"].as_str().unwrap_or("").trim();
+                let lower_mime = mime.to_ascii_lowercase();
+                if lower_mime.starts_with("image/")
+                    && lower_mime.len() > "image/".len()
+                    && let Some(data) = block["data"].as_str().filter(|d| !d.is_empty())
+                {
+                    parts.push(json!({
+                        "type": "image",
+                        "url": format!("data:{mime};base64,{data}"),
+                    }));
+                }
+            }
+            Some("audio") => {
+                let mime = block["mimeType"].as_str().unwrap_or("").trim();
+                let lower_mime = mime.to_ascii_lowercase();
+                if lower_mime.starts_with("audio/")
+                    && lower_mime.len() > "audio/".len()
+                    && block["data"].as_str().is_some_and(|d| !d.is_empty())
+                {
+                    let ext = lower_mime
+                        .split('/')
+                        .nth(1)
+                        .and_then(|s| s.split(';').next())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("audio");
+                    parts.push(json!({
+                        "type": "mention",
+                        "kind": "file",
+                        "name": format!("音频附件.{ext}"),
+                        "path": "",
+                    }));
+                }
+            }
+            Some("resource") => {
+                let res = &block["resource"];
+                let mime = res["mimeType"].as_str().unwrap_or("").trim();
+                let lower_mime = mime.to_ascii_lowercase();
+                if lower_mime.starts_with("image/") && lower_mime.len() > "image/".len() {
+                    if let Some(data) = res["blob"].as_str().filter(|d| !d.is_empty()) {
+                        parts.push(json!({
+                            "type": "image",
+                            "url": format!("data:{mime};base64,{data}"),
+                        }));
+                    }
+                } else if super::media::is_supported_acp_media_mime(mime) {
+                    let raw_uri = res["uri"].as_str().unwrap_or("");
+                    let normalized = normalize_acp_file_path(raw_uri);
+                    let name = normalized
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if lower_mime == "application/pdf" {
+                                "PDF 附件.pdf".to_owned()
+                            } else if lower_mime.starts_with("video/") {
+                                "视频附件.mp4".to_owned()
+                            } else {
+                                "音频附件".to_owned()
+                            }
+                        });
+                    parts.push(json!({
+                        "type": "mention",
+                        "kind": "file",
+                        "name": name,
+                        "path": normalized,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    parts
+}
+
 /// 将 `session/load` 回放通知流组装为历史轮次列表（若 ACP 返回了回放帧）。
+/// 同时兼容文本与多模态非文本块（图片 / 音频 / 视频 / PDF），避免纯媒体用户轮次在回放时被静默丢弃。
 pub(crate) fn collect_replay_turns(updates: &[Value], now_ms: u64) -> Vec<Value> {
     let mut turns: Vec<Value> = Vec::new();
     for update in updates {
         let kind = update["sessionUpdate"].as_str().unwrap_or("");
         if matches!(kind, "user_message_chunk" | "user_message") {
             let text = extract_content_text(&update["content"]);
-            if text.is_empty() {
+            let media_parts = extract_replay_user_media_parts(&update["content"]);
+            if text.is_empty() && media_parts.is_empty() {
                 continue;
             }
             // 只有流式分片 `user_message_chunk` 才应追加到同一用户消息泡；
@@ -2873,15 +3272,26 @@ pub(crate) fn collect_replay_turns(updates: &[Value], now_ms: u64) -> Vec<Value>
                 });
             if append_user {
                 let last = turns.last_mut().unwrap();
-                let mut current = last["items"][0]["content"][0]["text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned();
-                current.push_str(&text);
-                last["items"][0]["content"][0]["text"] = json!(current);
+                if let Some(parts) = last["items"][0]["content"].as_array_mut() {
+                    if !text.is_empty() {
+                        if let Some(first_text) = parts.iter_mut().find(|p| p["type"] == "text") {
+                            let mut current = first_text["text"].as_str().unwrap_or("").to_owned();
+                            current.push_str(&text);
+                            first_text["text"] = json!(current);
+                        } else {
+                            parts.insert(0, json!({ "type": "text", "text": text }));
+                        }
+                    }
+                    parts.extend(media_parts);
+                }
             } else {
                 let turn_id = format!("agy-replay-{}", turns.len() + 1);
                 let msg_id = format!("{turn_id}-user");
+                let mut content = Vec::with_capacity(1 + media_parts.len());
+                if !text.is_empty() {
+                    content.push(json!({ "type": "text", "text": text }));
+                }
+                content.extend(media_parts);
                 // ACP session/load 回放帧不含原生消息时间戳；标记 _agyReplayedWithoutTimestamps，
                 // 禁止将回放时钟 now_ms 伪造成历史 userMessage/agentMessage 的 sentAtMs。
                 turns.push(json!({
@@ -2891,7 +3301,7 @@ pub(crate) fn collect_replay_turns(updates: &[Value], now_ms: u64) -> Vec<Value>
                     "items": [{
                         "id": msg_id,
                         "type": "userMessage",
-                        "content": [{ "type": "text", "text": text }],
+                        "content": content,
                     }]
                 }));
             }
@@ -3169,3 +3579,344 @@ mod generation_tests;
 
 #[cfg(test)]
 mod metrics_tests;
+
+#[cfg(test)]
+mod multimodal_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn make_valid_mp4_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&20u32.to_be_bytes());
+        out.extend_from_slice(b"ftyp");
+        out.extend_from_slice(b"isom\x00\x00\x02\x00isom");
+        out.extend_from_slice(&16u32.to_be_bytes());
+        out.extend_from_slice(b"moov");
+        out.extend_from_slice(&8u32.to_be_bytes());
+        out.extend_from_slice(b"mvhd");
+        out
+    }
+
+    fn stage_file_in_state_dir(
+        state_dir: &Path,
+        batch_id: &str,
+        index: usize,
+        name: &str,
+        bytes: &[u8],
+    ) -> PathBuf {
+        let owner = crate::hash("test-device");
+        let batch_dir = state_dir
+            .join("desktop-input-files")
+            .join(&owner)
+            .join(batch_id);
+        let slot_dir = batch_dir.join(index.to_string());
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let file_path = slot_dir.join(name);
+        std::fs::write(&file_path, bytes).unwrap();
+        let manifest_path = batch_dir.join("inputs.json");
+        let mut entries: Vec<Value> = if manifest_path.exists() {
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap()
+        } else {
+            Vec::new()
+        };
+        if entries.len() <= index {
+            entries.resize(index + 1, json!(null));
+        }
+        entries[index] = json!({
+            "kind": "file",
+            "name": name,
+            "size": bytes.len() as u64,
+            "staged": {
+                "id": batch_id,
+                "index": index,
+                "entries": 1
+            }
+        });
+        std::fs::write(&manifest_path, serde_json::to_vec(&entries).unwrap()).unwrap();
+        file_path
+    }
+
+    #[test]
+    fn seamless_routing_inlines_valid_media_and_silently_falls_back_on_limits_or_bad_containers() {
+        let dir = tempfile::tempdir().unwrap();
+        let batch_id = "11111111-2222-4333-8444-555555555501";
+        let audio_path = stage_file_in_state_dir(
+            dir.path(),
+            batch_id,
+            0,
+            "voice.mp3",
+            b"ID3\x03\x00\x00\x00\x00\x00\x00frame",
+        );
+        let video_path = stage_file_in_state_dir(
+            dir.path(),
+            batch_id,
+            1,
+            "demo.mp4",
+            &make_valid_mp4_bytes(),
+        );
+        let pdf_path = stage_file_in_state_dir(
+            dir.path(),
+            batch_id,
+            2,
+            "spec.pdf",
+            b"%PDF-1.7\n1 0 obj\n%%EOF",
+        );
+        // 缺少 moov 的损坏 MP4 应静默回退本地路径，而非报错阻塞
+        let broken_mp4_path = stage_file_in_state_dir(
+            dir.path(),
+            batch_id,
+            3,
+            "broken.mp4",
+            b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom",
+        );
+        let text_path = stage_file_in_state_dir(dir.path(), batch_id, 4, "readme.txt", b"hello");
+
+        let paths: Vec<String> = [&audio_path, &video_path, &pdf_path, &broken_mp4_path, &text_path]
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let mut payload = json!({
+            "prompt": "帮我分析这些附件",
+            "files": [
+                { "kind": "file", "name": "voice.mp3", "size": 15, "path": paths[0] },
+                { "kind": "file", "name": "demo.mp4", "size": 36, "path": paths[1] },
+                { "kind": "file", "name": "spec.pdf", "size": 22, "path": paths[2] },
+                { "kind": "file", "name": "broken.mp4", "size": 20, "path": paths[3] },
+                { "kind": "file", "name": "readme.txt", "size": 5, "path": paths[4] },
+            ]
+        });
+        crate::input_files::append_paths(&mut payload, paths.clone());
+
+        let caps = PromptCapabilities {
+            image: true,
+            audio: true,
+            embedded_context: true,
+        };
+        let built = build_prompt_for_dispatch(Some(dir.path()), &payload, caps).unwrap();
+        assert_eq!(built.inline_files.len(), 3);
+        // 文本块仅保留回退的两个文件（broken.mp4 与 readme.txt），不再重复拼接已直传媒体路径
+        let acp_text = built.acp_text.as_deref().unwrap();
+        assert!(acp_text.starts_with("帮我分析这些附件"));
+        assert!(!acp_text.contains("voice.mp3"));
+        assert!(!acp_text.contains("demo.mp4"));
+        assert!(!acp_text.contains("spec.pdf"));
+        assert!(acp_text.contains("broken.mp4"));
+        assert!(acp_text.contains("readme.txt"));
+
+        // ACP blocks: 1 text + 1 audio + 2 resource(blob)
+        assert_eq!(built.blocks.len(), 4);
+        assert_eq!(built.blocks[0]["type"], "text");
+        assert_eq!(built.blocks[1]["type"], "audio");
+        assert_eq!(built.blocks[1]["mimeType"], "audio/mpeg");
+        assert_eq!(built.blocks[2]["type"], "resource");
+        assert_eq!(built.blocks[2]["resource"]["mimeType"], "video/mp4");
+        assert!(built.blocks[2]["resource"]["blob"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(built.blocks[3]["type"], "resource");
+        assert_eq!(built.blocks[3]["resource"]["mimeType"], "application/pdf");
+
+        // 构造 userMessage 并通过 input_files::project_file_message / retain_history_files 核对无感投影与编辑保留
+        let mut user_item = json!({
+            "type": "userMessage",
+            "content": build_user_message_content(built.acp_text.as_deref(), &payload, &built.inline_files),
+        });
+        assert!(crate::input_files::project_file_message(dir.path(), &mut user_item));
+        assert_eq!(user_item["displayText"], "帮我分析这些附件");
+        assert_eq!(user_item["fileAttachments"].as_array().unwrap().len(), 5);
+        let retained = crate::input_files::retain_history_files(
+            dir.path(),
+            &user_item,
+            &json!({ "prompt": "修改后的问题" }),
+        )
+        .unwrap();
+        assert_eq!(retained["files"].as_array().unwrap().len(), 5);
+        assert_eq!(retained["inputPrompt"], "修改后的问题");
+
+        // 旧版 agy 未宣告 audio 与 embeddedContext 时，全部文件静默回退本地路径，不报错
+        let old_caps = PromptCapabilities {
+            image: true,
+            audio: false,
+            embedded_context: false,
+        };
+        let fallback_built = build_prompt_for_dispatch(Some(dir.path()), &payload, old_caps).unwrap();
+        assert!(fallback_built.inline_files.is_empty());
+        assert_eq!(fallback_built.blocks.len(), 1);
+        assert_eq!(fallback_built.blocks[0]["type"], "text");
+        let fallback_text = fallback_built.acp_text.as_deref().unwrap();
+        assert!(fallback_text.contains("voice.mp3"));
+        assert!(fallback_text.contains("demo.mp4"));
+        assert!(fallback_text.contains("spec.pdf"));
+    }
+
+    #[test]
+    fn pure_media_prompt_and_replay_preserve_non_text_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = stage_file_in_state_dir(
+            dir.path(),
+            "11111111-2222-4333-8444-555555555502",
+            0,
+            "only.pdf",
+            b"%PDF-1.7\n1 0 obj\n%%EOF",
+        );
+        let path_str = pdf_path.to_string_lossy().into_owned();
+        let mut payload = json!({
+            "prompt": "",
+            "files": [{ "kind": "file", "name": "only.pdf", "size": 22, "path": path_str }]
+        });
+        crate::input_files::append_paths(&mut payload, vec![path_str.clone()]);
+        validate_prompt_inputs(&payload, true).unwrap();
+
+        let caps = PromptCapabilities {
+            image: true,
+            audio: true,
+            embedded_context: true,
+        };
+        let built = build_prompt_for_dispatch(Some(dir.path()), &payload, caps).unwrap();
+        assert!(built.acp_text.is_none());
+        assert_eq!(built.blocks.len(), 1);
+        assert_eq!(built.blocks[0]["type"], "resource");
+        assert_eq!(built.blocks[0]["resource"]["mimeType"], "application/pdf");
+
+        // session/load 回放纯音频 + 纯视频/PDF 用户消息不再被静默跳过
+        let sample_b64 = base64::engine::general_purpose::STANDARD.encode(b"data");
+        let turns = collect_replay_turns(
+            &[
+                json!({
+                    "sessionUpdate": "user_message",
+                    "content": [{ "type": "audio", "mimeType": "audio/mpeg", "data": sample_b64 }]
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "已听完音频" }
+                }),
+                json!({
+                    "sessionUpdate": "user_message",
+                    "content": [{
+                        "type": "resource",
+                        "resource": {
+                            "uri": "file:///C:/tmp/clip.mp4",
+                            "mimeType": "video/mp4",
+                            "blob": sample_b64
+                        }
+                    }]
+                }),
+            ],
+            1234,
+        );
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["items"][0]["type"], "userMessage");
+        assert_eq!(turns[0]["items"][0]["content"][0]["type"], "mention");
+        assert_eq!(turns[1]["items"][0]["content"][0]["name"], "clip.mp4");
+    }
+
+    #[test]
+    fn shared_30mib_budget_falls_back_overflow_media_while_keeping_smaller_media_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let batch_id = "11111111-2222-4333-8444-555555555503";
+        // 构造两个 16 MiB 的合法 PDF（各自 <= 20 MiB，但合计 32 MiB > 30 MiB）再加一个 1 KiB 的合法音频：
+        // 第一个 16 MiB PDF 走直传，第二个 16 MiB PDF 超出剩余 14 MiB 静默回退路径，第三个小音频仍可走直传。
+        let mut big_pdf = vec![b' '; 16 * 1024 * 1024];
+        big_pdf[..9].copy_from_slice(b"%PDF-1.7\n");
+        let pdf1 = stage_file_in_state_dir(dir.path(), batch_id, 0, "first.pdf", &big_pdf);
+        let pdf2 = stage_file_in_state_dir(dir.path(), batch_id, 1, "second.pdf", &big_pdf);
+        let small_mp3 = stage_file_in_state_dir(
+            dir.path(),
+            batch_id,
+            2,
+            "tiny.mp3",
+            b"ID3\x03\x00\x00\x00\x00\x00\x00tiny",
+        );
+        let paths: Vec<String> = [&pdf1, &pdf2, &small_mp3]
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let mut payload = json!({
+            "prompt": "汇总文档与语音",
+            "files": [
+                { "kind": "file", "name": "first.pdf", "size": big_pdf.len() as u64, "path": paths[0] },
+                { "kind": "file", "name": "second.pdf", "size": big_pdf.len() as u64, "path": paths[1] },
+                { "kind": "file", "name": "tiny.mp3", "size": 14, "path": paths[2] },
+            ]
+        });
+        crate::input_files::append_paths(&mut payload, paths);
+        let caps = PromptCapabilities {
+            image: true,
+            audio: true,
+            embedded_context: true,
+        };
+        let built = build_prompt_for_dispatch(Some(dir.path()), &payload, caps).unwrap();
+        assert_eq!(built.inline_files.len(), 2);
+        assert_eq!(built.inline_files[0]["name"], "first.pdf");
+        assert_eq!(built.inline_files[1]["name"], "tiny.mp3");
+        let acp_text = built.acp_text.as_deref().unwrap();
+        assert!(!acp_text.contains("first.pdf"));
+        assert!(acp_text.contains("second.pdf"));
+        assert!(!acp_text.contains("tiny.mp3"));
+        assert_eq!(built.blocks.len(), 3);
+        assert_eq!(built.blocks[1]["type"], "resource");
+        assert_eq!(built.blocks[2]["type"], "audio");
+    }
+
+    #[test]
+    fn external_media_rewind_enforces_precheck_budget_and_preserves_display_and_metadata() {
+        let caps = PromptCapabilities {
+            image: true,
+            audio: true,
+            embedded_context: true,
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7\n1 0 obj\n%%EOF");
+        // 两个 16 MiB 外部 PDF 合计 32 MiB > 30 MiB，必须在 `/rewind` 前置校验即被拦截
+        let oversized = json!({
+            "prompt": "编辑后正文",
+            "_agyExternalMediaBlocks": [
+                { "mimeType": "application/pdf", "fileName": "a.pdf", "sourceNativeId": "11111111-2222-4333-8444-555555555555", "uri": "file:///a.pdf", "data": b64, "byteLen": 16 * 1024 * 1024 },
+                { "mimeType": "application/pdf", "fileName": "b.pdf", "sourceNativeId": "11111111-2222-4333-8444-555555555555", "uri": "file:///b.pdf", "data": b64, "byteLen": 16 * 1024 * 1024 },
+            ]
+        });
+        assert!(validate_prompt_inputs_with_caps(&oversized, caps).is_err());
+
+        // 单个合法外部 PDF：前置通过、userMessage 保留只读展示项（不含 acpMedia）并延续元数据供二次编辑
+        let valid = json!({
+            "prompt": "",
+            "_agyExternalMediaBlocks": [
+                { "mimeType": "application/pdf", "fileName": "doc.pdf", "sourceNativeId": "11111111-2222-4333-8444-555555555555", "uri": "file:///doc.pdf", "data": b64, "byteLen": 22 }
+            ]
+        });
+        validate_prompt_inputs_with_caps(&valid, caps).unwrap();
+        let content = build_user_message_content(None, &valid, &[]);
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "mention");
+        assert_eq!(content[0]["name"], "doc.pdf");
+        assert_eq!(content[0]["externalAcpMedia"], true);
+        assert!(content[0].get("acpMedia").is_none());
+        let meta = external_media_metadata_from_payload(&valid);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0]["fileName"], "doc.pdf");
+        assert_eq!(meta[0]["sourceNativeId"], "11111111-2222-4333-8444-555555555555");
+
+        // 核验 file:// URI 归一化保留 POSIX 前导 / 与 Windows UNC 前缀，且不破坏盘符路径
+        assert_eq!(normalize_acp_file_path("file:///home/u/.gemini/a.mp4"), "/home/u/.gemini/a.mp4");
+        assert_eq!(normalize_acp_file_path("file:///mnt/c/tmp/%E6%B5%8B%E8%AF%95.pdf"), "/mnt/c/tmp/测试.pdf");
+        assert_eq!(normalize_acp_file_path("file://fileserver/share/clip%201.mp4"), r"\\fileserver\share\clip 1.mp4");
+        assert_eq!(normalize_acp_file_path("file:///C:/tmp/clip.mp4"), r"C:\tmp\clip.mp4");
+
+        // 单一真源验证：26 MiB 外部 PDF（拆分 2 个 13 MiB）+ 5 MiB 合法内联 BMP（超出剩余 4 MiB 共享预算），
+        // 在 `validate_prompt_inputs_with_caps` 前置校验阶段即被拦下，无需等到派发或不可逆 `/rewind` 之后。
+        let mut bmp_5mib = vec![0u8; 5 * 1024 * 1024];
+        bmp_5mib[0] = b'B';
+        bmp_5mib[1] = b'M';
+        let bmp_url = format!(
+            "data:image/bmp;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bmp_5mib)
+        );
+        let shared_overflow = json!({
+            "prompt": "混合超限",
+            "images": [{ "dataUrl": bmp_url }],
+            "_agyExternalMediaBlocks": [
+                { "mimeType": "application/pdf", "fileName": "p1.pdf", "uri": "file:///p1.pdf", "data": b64, "byteLen": 13 * 1024 * 1024 },
+                { "mimeType": "application/pdf", "fileName": "p2.pdf", "uri": "file:///p2.pdf", "data": b64, "byteLen": 13 * 1024 * 1024 },
+            ]
+        });
+        let err = validate_prompt_inputs_with_caps(&shared_overflow, caps).unwrap_err();
+        assert!(err.to_string().contains("30 MiB"));
+    }
+}
