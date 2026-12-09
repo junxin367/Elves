@@ -1525,7 +1525,7 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
   const { WORKSPACE_READ_ENDPOINTS, WORKSPACE_READ_ENDPOINT_BY_PATH } = await import("../../assets/harness/channels.js");
   const apiSource = await readFile(new URL("../../assets/harness/features/api.js", import.meta.url), "utf8");
   const channelsSource = await readFile(new URL("../../assets/harness/channels.js", import.meta.url), "utf8");
-  const rustLibSource = await readFile(new URL("../../crates/elves-harness/src/lib.rs", import.meta.url), "utf8");
+  const rustHttpApiSource = await readFile(new URL("../../crates/elves-harness/src/http_api.rs", import.meta.url), "utf8");
   const rustChannelsSource = await readFile(new URL("../../crates/elves-harness/src/channels.rs", import.meta.url), "utf8");
   const devHarnessSource = await readFile(new URL("../../scripts/dev-harness.mjs", import.meta.url), "utf8");
   const androidOriginSource = await readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/ServiceOrigin.java", import.meta.url), "utf8");
@@ -1541,8 +1541,8 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
   assert.match(channelsSource, /WORKSPACE_READ_ENDPOINT_BY_PATH\.has\(pathname\)/, "channels.js HTTP 只读白名单必须消费单一端点表");
   assert.match(channelsSource, /WORKSPACE_READ_ENDPOINTS\.filter\(entry => entry\.secondaryAllowed\)/, "channels.js 次通道 WS 白名单必须消费单一端点表");
   for (const entry of WORKSPACE_READ_ENDPOINTS) {
-    assert.ok(rustLibSource.includes(`"${entry.path}"`), `lib.rs HTTP 路由缺少 ${entry.path}`);
-    assert.ok(rustLibSource.includes(`"${entry.wsAction}" => Some((Method::POST, "${entry.path}"))`), `lib.rs ws_rpc_http_mapping 缺少 ${entry.wsAction}`);
+    assert.ok(rustHttpApiSource.includes(`"${entry.path}"`), `http_api.rs HTTP 路由缺少 ${entry.path}`);
+    assert.ok(rustHttpApiSource.includes(`"${entry.wsAction}" => Some((Method::POST, "${entry.path}"))`), `http_api.rs ws_rpc_http_mapping 缺少 ${entry.wsAction}`);
     assert.ok(rustChannelsSource.includes(`"${entry.path}"`), `channels.rs WORKSPACE_READ_PATHS 缺少 ${entry.path}`);
     assert.ok(devHarnessSource.includes(`"${entry.path}"`), `dev-harness.mjs 缺少 ${entry.path}`);
     assert.ok(androidOriginSource.includes(`"${entry.path}"`), `Android ServiceOrigin.java 缺少 ${entry.path}`);

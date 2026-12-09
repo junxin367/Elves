@@ -321,7 +321,7 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
     assert.doesNotMatch(text, forbiddenFrontend, `${path.relative(repoRoot, file)} 不得残留旧 iframe/postMessage/side-thread 逻辑`);
   }
 
-  const [paneSrc, composerSrc, rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc, libRs, desktopRs] = await Promise.all([
+  const [paneSrc, composerSrc, rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc, libRs, httpApiRs, desktopRs] = await Promise.all([
     readFile(path.join(repoRoot, "assets/harness/features/conversation/conversation-pane.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-composer.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/composer-rules.js"), "utf8"),
@@ -329,6 +329,7 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-send-controller.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-aux-controller.js"), "utf8"),
     readFile(path.join(repoRoot, "crates/elves-harness/src/lib.rs"), "utf8"),
+    readFile(path.join(repoRoot, "crates/elves-harness/src/http_api.rs"), "utf8"),
     readFile(path.join(repoRoot, "apps/elves/src-tauri/src/desktop.rs"), "utf8"),
   ]);
   const allComposerSrc = [composerSrc, rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc].join("\n");
@@ -370,11 +371,13 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
   }
   assert.match(paneSrc, /\bisVisible:/, "conversation-pane.js 必须暴露 isVisible() 供 receipt-context.js 校验可见性");
 
-  // Rust 后端与桌面端彻底移除 /side-thread 路由与同源嵌入例外
-  assert.doesNotMatch(libRs, /\.route\("\/side-thread"/, "Rust 后端不得再注册 /side-thread 路由");
-  assert.doesNotMatch(libRs, /side_thread_panel/, "Rust 后端不得再保留 /side-thread SAMEORIGIN 嵌入例外");
-  assert.match(libRs, /headers\.insert\("x-frame-options",\s*HeaderValue::from_static\("DENY"\)\)/);
-  assert.match(libRs, /frame-ancestors 'none'; form-action 'self'/);
+  // Rust 后端与桌面端彻底移除 /side-thread 路由与同源嵌入例外（HTTP 路由与安全响应头现位于 http_api.rs）
+  assert.doesNotMatch(libRs, /\.route\("\/side-thread"/, "Rust 后端 lib.rs 不得再注册 /side-thread 路由");
+  assert.doesNotMatch(libRs, /side_thread_panel/, "Rust 后端 lib.rs 不得再保留 /side-thread SAMEORIGIN 嵌入例外");
+  assert.doesNotMatch(httpApiRs, /\.route\("\/side-thread"/, "Rust 后端 http_api.rs 不得再注册 /side-thread 路由");
+  assert.doesNotMatch(httpApiRs, /side_thread_panel/, "Rust 后端 http_api.rs 不得再保留 /side-thread SAMEORIGIN 嵌入例外");
+  assert.match(httpApiRs, /headers\.insert\("x-frame-options",\s*HeaderValue::from_static\("DENY"\)\)/);
+  assert.match(httpApiRs, /frame-ancestors 'none'; form-action 'self'/);
   assert.doesNotMatch(desktopRs, /"\/side-thread"/, "Windows 客户端白名单不得残留 /side-thread");
 });
 

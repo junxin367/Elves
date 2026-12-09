@@ -171,16 +171,23 @@ if (linkCheck.status !== 0) {
 
 // 静态架构契约门禁：
 // 1. 全仓 icon("...") 字面量必须已在 ui/icons.js 注册，杜绝空白图标回归；
-// 2. 全仓 /api/action/<name> 与 mutate("<name>") 字面量必须在 Rust 后端 lib.rs 白名单内；
+// 2. 全仓 /api/action/<name> 与 mutate("<name>") 字面量必须在 Rust 后端 http_api.rs 写动作白名单内；
 // 3. 禁止已废弃幽灵选择器 .workspace-reader-dock 回归；
 // 4. 禁止在 display-labels.js 之外重复定义思考深度字典或英文思考深度选项表，禁止回流旧称“推理等级”“推理强度”“思路深度”“思考等级”（UI-004）。
 {
   const iconsSource = sources.get("ui/icons.js") || "";
   const iconsPathsBlock = iconsSource.match(/const paths = \{([\s\S]*?)\n\s*\};/)?.[1] || iconsSource;
   const registeredIcons = new Set([...iconsPathsBlock.matchAll(/(?:^|[{,\s])([a-zA-Z0-9_]+)\s*:\s*['"`]/gm)].map(m => m[1]));
-  const libRs = await readFile(resolve(root, "crates/elves-harness/src/lib.rs"), "utf8");
-  const actionBlock = libRs.match(/if !matches!\(\s*action\.as_str\(\),([\s\S]*?)\)\s*\{\s*return Err\(ApiError::new\(404,\s*"不支持的会话操作"\)\);/)?.[1] || "";
+  if (!registeredIcons.size) {
+    errors.push("未能从 assets/harness/ui/icons.js 提取已注册图标列表，无法校验前端图标名");
+  }
+  const httpApiRs = await readFile(resolve(root, "crates/elves-harness/src/http_api.rs"), "utf8");
+  // 使用 [^)]* 严格限定在 action() 的 matches! 块内，避免跨函数误吞 execute_read_value 中的读动作；提取为空必须报错，禁止静默跳过校验。
+  const actionBlock = httpApiRs.match(/if !matches!\(\s*action\.as_str\(\),([^)]*)\)\s*\{\s*return Err\(ApiError::new\(404,\s*"不支持的会话操作"\)\);/)?.[1] || "";
   const allowedActions = new Set([...actionBlock.matchAll(/"([a-zA-Z0-9_]+)"/g)].map(m => m[1]));
+  if (!allowedActions.size) {
+    errors.push("未能从 crates/elves-harness/src/http_api.rs 提取 HTTP 写动作白名单，无法校验网页动作名");
+  }
 
   for (const [file, text] of sources) {
     if (file.startsWith("vendor/")) continue;
@@ -201,12 +208,12 @@ if (linkCheck.status !== 0) {
     if (allowedActions.size) {
       for (const match of stripped.matchAll(/\/api\/action\/([a-zA-Z0-9_]+)/g)) {
         if (!allowedActions.has(match[1])) {
-          errors.push(`assets/harness/${file}: 调用了后端 lib.rs 白名单之外的操作 /api/action/${match[1]}`);
+          errors.push(`assets/harness/${file}: 调用了后端 http_api.rs 白名单之外的操作 /api/action/${match[1]}`);
         }
       }
       for (const match of stripped.matchAll(/\bmutate\(\s*"([a-zA-Z0-9_]+)"/g)) {
         if (!allowedActions.has(match[1])) {
-          errors.push(`assets/harness/${file}: mutate("${match[1]}") 不在后端 lib.rs 白名单内`);
+          errors.push(`assets/harness/${file}: mutate("${match[1]}") 不在后端 http_api.rs 白名单内`);
         }
       }
     }

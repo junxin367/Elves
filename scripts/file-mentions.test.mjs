@@ -215,8 +215,8 @@ test("[行内 @文件提及] 主题对比度：--file-mention-text 浅/深色对
 });
 
 test("[行内 @文件提及] 6 处 /api/workspace/mention-search 端点与样式同款契约校验", async () => {
-  const [libRs, channelsRs, channelsJs, devHarness, androidOrigin, styleCss] = await Promise.all([
-    readFile(path.join(rootDir, "crates/elves-harness/src/lib.rs"), "utf8"),
+  const [httpApiRs, channelsRs, channelsJs, devHarness, androidOrigin, styleCss] = await Promise.all([
+    readFile(path.join(rootDir, "crates/elves-harness/src/http_api.rs"), "utf8"),
     readFile(path.join(rootDir, "crates/elves-harness/src/channels.rs"), "utf8"),
     readFile(path.join(assetRoot, "channels.js"), "utf8"),
     readFile(path.join(rootDir, "scripts/dev-harness.mjs"), "utf8"),
@@ -224,7 +224,7 @@ test("[行内 @文件提及] 6 处 /api/workspace/mention-search 端点与样式
     readFile(path.join(assetRoot, "style.css"), "utf8")
   ]);
   for (const [name, content] of [
-    ["lib.rs", libRs],
+    ["http_api.rs", httpApiRs],
     ["channels.rs", channelsRs],
     ["channels.js", channelsJs],
     ["dev-harness.mjs", devHarness],
