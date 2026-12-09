@@ -1818,17 +1818,22 @@ impl HarnessController {
         }
         // 用户要求默认仅 Codex；旧客户端或后台读取未显式启用 Claude 时也不能启动 WSL 扫描。
         let include_claude = payload["includeClaude"] == true;
+        let is_sidebar = action_kind == HarnessAction::Read(ReadAction::Sidebar);
+        // 托盘后台未读角标轮询携带 lightweight=true：仅做纯内存未读聚合，跳过全部目录发现与外部占用扫描。
+        let lightweight_sidebar = is_sidebar && payload["lightweight"] == true;
         let enabled_instances = parse_enabled_instance_ids(&payload)?;
         if let Some(object) = payload.as_object_mut() {
             object.remove("instanceId");
             object.remove("enabledInstanceIds");
             object.remove("backend");
+            if !lightweight_sidebar {
+                object.remove("lightweight");
+            }
         }
         // 实例显示开关不改变既有项目发现；仅在 Codex 未启用且目录确实不可用时保留 Harness 自有项目。
         send_timing::set_backend("codex");
         send_timing::set_instance_id("codex:local");
         let _codex_backend_stage = send_timing::stage("backendTotalMs");
-        let is_sidebar = action_kind == HarnessAction::Read(ReadAction::Sidebar);
         let mut result = match self
             .call_codex_backend(action_kind.as_str(), payload, authorization)
             .await
@@ -1858,57 +1863,82 @@ impl HarnessController {
         {
             // 按实例筛选只改变返回列表；关闭实例不停止原生任务，也不删除会话。
             instances::filter_sidebar(&mut result, ids);
-            // 用户要求完整支持本机与 WSL Claude 识别和发现；对所有已启用 claude:* 实例执行只读发现。
-            for id in ids.iter().filter(|id| id.starts_with("claude:")) {
-                let outcome = async {
-                    let config = self.claude_instance_config(id).await?;
-                    self.claude.discover_in(&config, &result).await
+            if lightweight_sidebar {
+                self.claude
+                    .merge_sidebar_instances_lightweight(&mut result, Some(ids))
+                    .await;
+                self.antigravity
+                    .merge_sidebar_instances_lightweight(&mut result, Some(ids))
+                    .await;
+            } else {
+                // 用户要求完整支持本机与 WSL Claude 识别和发现；对所有已启用 claude:* 实例执行只读发现。
+                for id in ids.iter().filter(|id| id.starts_with("claude:")) {
+                    let outcome = async {
+                        let config = self.claude_instance_config(id).await?;
+                        self.claude.discover_in(&config, &result).await
+                    }
+                    .await;
+                    if let Err(failure) = outcome {
+                        // 首次升级后若存在未运行且尚未探测过的 WSL，不因暂未解析出该实例配置而在侧栏误报红字。
+                        let suppressed_stopped_wsl = id.starts_with("claude:wsl:")
+                            && failure.downcast_ref::<ApiError>().is_some_and(|e| e.code == 409)
+                            && preferences::detect(&self.state_dir, false)
+                                .await
+                                .iter()
+                                .any(|env| {
+                                    env.error.as_deref()
+                                        == Some(preferences::WSL_STOPPED_UNPROBED_ERROR)
+                                });
+                        if !suppressed_stopped_wsl {
+                            result["claudeDiscoveryError"] =
+                                json!(format!("Claude 实例发现暂不可用：{failure}"));
+                        }
+                    }
                 }
-                .await;
-                if let Err(failure) = outcome {
-                    result["claudeDiscoveryError"] =
-                        json!(format!("Claude 实例发现暂不可用：{failure}"));
+                self.claude
+                    .merge_sidebar_instances(&mut result, Some(ids))
+                    .await;
+                // 用户要求（2026-12-02）：对齐 Claude 只读发现逻辑，Antigravity 会话发现仅走本地只读索引
+                // （`conversation_summaries.db`），不再冷启 `agy acp` 与 MCP；先原子抢占 in-flight 守卫，
+                // 再将环境配置解析与只读扫描一并下沉至后台批量任务，彻底消除冷启动阻塞与 TOCTOU 并发重入。
+                let mut due_antigravity = Vec::new();
+                for id in ids.iter().filter(|id| id.starts_with("antigravity:")) {
+                    if self.antigravity.should_schedule_discovery(id).await
+                        && let Some(guard) = self.antigravity.try_acquire_discovery_inflight(id)
+                    {
+                        due_antigravity.push((id.clone(), guard));
+                    }
+                    if let Some(failure) = self.antigravity.last_discovery_error(id).await {
+                        result["antigravityDiscoveryError"] =
+                            json!(format!("Antigravity 实例发现暂不可用：{failure}"));
+                    }
                 }
+                if !due_antigravity.is_empty() {
+                    let controller = authorization.controller.clone();
+                    let sidebar_snapshot = result.clone();
+                    tokio::spawn(async move {
+                        controller
+                            .run_antigravity_discovery_batch(due_antigravity, sidebar_snapshot)
+                            .await;
+                    });
+                }
+                self.antigravity
+                    .merge_sidebar_instances(&mut result, Some(ids))
+                    .await;
             }
-            self.claude
-                .merge_sidebar_instances(&mut result, Some(ids))
-                .await;
-            // 用户要求（2026-12-02）：对齐 Claude 只读发现逻辑，Antigravity 会话发现仅走本地只读索引
-            // （`conversation_summaries.db`），不再冷启 `agy acp` 与 MCP；先原子抢占 in-flight 守卫，
-            // 再将环境配置解析与只读扫描一并下沉至后台批量任务，彻底消除冷启动阻塞与 TOCTOU 并发重入。
-            let mut due_antigravity = Vec::new();
-            for id in ids.iter().filter(|id| id.starts_with("antigravity:")) {
-                if self.antigravity.should_schedule_discovery(id).await
-                    && let Some(guard) = self.antigravity.try_acquire_discovery_inflight(id)
-                {
-                    due_antigravity.push((id.clone(), guard));
-                }
-                if let Some(failure) = self.antigravity.last_discovery_error(id).await {
-                    result["antigravityDiscoveryError"] =
-                        json!(format!("Antigravity 实例发现暂不可用：{failure}"));
-                }
-            }
-            if !due_antigravity.is_empty() {
-                let controller = authorization.controller.clone();
-                let sidebar_snapshot = result.clone();
-                tokio::spawn(async move {
-                    controller
-                        .run_antigravity_discovery_batch(due_antigravity, sidebar_snapshot)
-                        .await;
-                });
-            }
-            self.antigravity
-                .merge_sidebar_instances(&mut result, Some(ids))
-                .await;
         } else if is_sidebar && include_claude {
             // 用户要求默认仅启用 Codex；网页明确关闭 Claude 时不触发 WSL 原生会话发现。
             // 用户要求在正常列表刷新中只读发现指定 WSL 原生会话；不能复制其他服务登记文件或启动/恢复模型来“发现”。
-            if let Err(failure) = self.claude.discover(&result).await {
-                result["claudeDiscoveryError"] =
-                    json!(format!("Claude 原生会话发现暂不可用：{failure}"));
+            if lightweight_sidebar {
+                self.claude.merge_sidebar_lightweight(&mut result).await;
+            } else {
+                if let Err(failure) = self.claude.discover(&result).await {
+                    result["claudeDiscoveryError"] =
+                        json!(format!("Claude 原生会话发现暂不可用：{failure}"));
+                }
+                // 两种后端共用同一项目目录；在同一服务目录中合并 Claude 会话。
+                self.claude.merge_sidebar(&mut result).await;
             }
-            // 两种后端共用同一项目目录；在同一服务目录中合并 Claude 会话。
-            self.claude.merge_sidebar(&mut result).await;
         }
         Ok(result)
     }
@@ -1985,12 +2015,21 @@ impl HarnessController {
                     executable: instance.executable.clone(),
                 });
             let Some(config) = config else {
-                self.antigravity
-                    .record_discovery_error(
-                        &id,
-                        "所选 Antigravity 实例暂不可用或未检测到 agy CLI".into(),
-                    )
-                    .await;
+                let has_stopped_unprobed_wsl = id.starts_with("antigravity:wsl:")
+                    && environments.iter().any(|env| {
+                        env.error.as_deref() == Some(preferences::WSL_STOPPED_UNPROBED_ERROR)
+                    });
+                if has_stopped_unprobed_wsl {
+                    // 目标 WSL 当前未运行且尚未探测过：静默推迟复查，不向侧栏输出误导性错误，也不冷启 WSL。
+                    self.antigravity.defer_stopped_wsl_discovery(&id).await;
+                } else {
+                    self.antigravity
+                        .record_discovery_error(
+                            &id,
+                            "所选 Antigravity 实例暂不可用或未检测到 agy CLI".into(),
+                        )
+                        .await;
+                }
                 continue;
             };
             if let Err(error) = self

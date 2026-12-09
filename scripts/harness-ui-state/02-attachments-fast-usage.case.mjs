@@ -150,12 +150,13 @@ test("任务栏角标按会话栏未读状态计数并排除执行中会话", ()
 });
 
 
-test("后台角标读取共享请求并合并后续刷新，不更新聊天正文或侧栏对象", async () => {
+test("后台角标读取共享请求并合并后续刷新，携带轻量标记且不更新聊天正文或侧栏对象", async () => {
   const { context, counts, requests } = clientUnreadBadgeHarness();
   const original = { recent: [], projects: [], pinnedThreads: [] };
   context.sidebar = original;
   const first = context.refreshClientUnreadBadge(), second = context.refreshClientUnreadBadge();
   assert.equal(requests.length, 1);
+  assert.equal(requests[0].payload.lightweight, true);
   requests[0].resolve({ recent: [{ id: "a", hasUnreadTurn: true }], pinnedThreads: [], projects: [] });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(requests.length, 2);
@@ -180,11 +181,12 @@ test("角标授权切换和回到前台拒绝旧结果，网络错误不伪造�
 });
 
 
-test("仅独立客户端后台保留十五秒角标轮询，停止后清零且迟到读取不能恢复旧数字", async () => {
+test("仅独立客户端后台保留六十秒轻量角标轮询，停止后清零且迟到读取不能恢复旧数字", async () => {
   const { context, counts, requests, intervals } = clientUnreadBadgeHarness();
   context.startClientUnreadBadgePolling();
-  assert.equal(intervals[0].delay, 15000);
+  assert.equal(intervals[0].delay, 60000);
   assert.equal(requests.length, 1);
+  assert.equal(requests[0].payload.lightweight, true);
   context.stopClientUnreadBadgePolling(true);
   assert.equal(requests[0].signal.aborted, true);
   requests[0].resolve({ recent: [{ id: "late", hasUnreadTurn: true }] });

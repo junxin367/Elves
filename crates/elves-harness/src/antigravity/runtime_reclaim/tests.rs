@@ -1080,3 +1080,49 @@ async fn shared_host_pinned_background_command_drains_host_and_draining_empty_cl
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
 }
+
+#[tokio::test]
+async fn stopped_wsl_skips_antigravity_discovery_and_sidebar_occupancy_without_wakeup() {
+    use crate::antigravity::acp;
+
+    let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
+    initial_rt.client.close().await;
+    service.runtimes.lock().await.clear();
+
+    // 显式注入空的运行中 WSL 列表：模拟目标发行版处于 Stopped 状态。
+    *service.test_running_wsl.lock().unwrap() = Some(Vec::new());
+    let wsl_cfg = acp::EnvConfig {
+        distribution: "StoppedFakeWslDistro".into(),
+        user: "elves-test".into(),
+        executable: "/home/elves-test/.local/bin/agy".into(),
+    };
+    let inst_id = wsl_cfg.instance_id();
+    let sidebar = json!({"recent":[],"pinnedThreads":[],"projects":[]});
+
+    let changed = service
+        .discover_in_and_notify(&wsl_cfg, &sidebar)
+        .await
+        .expect("已停止 WSL 跳过发现不应返回错误");
+    assert!(!changed);
+    assert!(
+        service.last_discovery_error(&inst_id).await.is_none(),
+        "已停止 WSL 静默跳过不得向侧栏写入错误提示"
+    );
+    assert!(
+        !service.should_schedule_discovery(&inst_id).await,
+        "跳过后应进入短冷却窗口，避免高频侧栏刷新反复加锁检查"
+    );
+
+    let native_id = "12345678-1234-4123-8123-123456789abc".to_string();
+    let epoch = service
+        .read_occupancy_cache_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let states = service
+        .sidebar_wsl_occupancy_for_instance(&inst_id, &wsl_cfg, &[native_id.clone()], epoch)
+        .await;
+    assert_eq!(
+        states.get(&native_id),
+        Some(&None),
+        "已停止 WSL 外部占用查询必须直接短路返回未占用，绝不拉起 wsl.exe python3"
+    );
+}

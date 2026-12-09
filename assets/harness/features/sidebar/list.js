@@ -164,7 +164,9 @@ async function refreshClientUnreadBadge() {
     try {
       do {
         request.again = false;
-        const value = await api("/api/read/sidebar", { cursor: null, enabledInstanceIds: instances },
+        // 托盘后台未读角标轮询只需纯内存未读计数，携带 lightweight=true 让服务端跳过全部目录发现与外部占用扫描，
+        // 避免窗口隐藏过夜时持续驱动 WSL 探测或扫盘。
+        const value = await api("/api/read/sidebar", { cursor: null, enabledInstanceIds: instances, lightweight: true },
           undefined, request.controller.signal, { resourcePriority: "background" });
         if (!current()) return;
         filterDeletedSidebar(value);
@@ -186,9 +188,9 @@ export function startClientUnreadBadgePolling() {
   stopClientUnreadBadgePolling();
   if (!clientUnreadBadgeAvailable() || !session || !document.hidden || pageLeaving) return;
   // 仅独立客户端主窗口在后台保留轻量未读刷新；实时事件沿用原 1.2 秒合并，
-  // 无事件或断线后以 15 秒只读查询补齐，不恢复正文、模型、用量等前台轮询。
+  // 无事件或断线后以 60 秒纯内存轻量只读查询（lightweight: true）补齐，不触发目录发现、占用扫描或前台轮询。
   void refreshClientUnreadBadge();
-  setClientUnreadBadgeTimer(setInterval(() => void refreshClientUnreadBadge(), 15000));
+  setClientUnreadBadgeTimer(setInterval(() => void refreshClientUnreadBadge(), 60000));
 }
 export async function loadSidebar(cursor = null, { fresh = false, resourcePriority = "foreground" } = {}) {
   if (pageLeaving) return;

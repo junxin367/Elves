@@ -26,12 +26,23 @@ const MAX_INSTRUCTION_BYTES: usize = 128 * 1024;
 // 放宽探测上限至 20 秒避免启动高峰误杀新发行版（热态仅约 200ms，不增加正常路径耗时）。
 const DETECTION_TIMEOUT: Duration = Duration::from_secs(20);
 const RUNNING_WSL_TIMEOUT: Duration = Duration::from_secs(8);
+// 用户要求（2026-12-09）：共享运行中 WSL 发行版列表缓存（5s + singleflight），
+// 让同一次侧栏刷新中的 Antigravity / Claude 发现、外部占用与环境探测共用一份状态快照，
+// 既不反复拉起 `wsl.exe --list --running --quiet`，也绝不唤醒已停止的 WSL 发行版。
+const RUNNING_WSL_CACHE_TTL: Duration = Duration::from_secs(5);
+// 运行中且已成功探测的 WSL 静态元数据（home/user/CLI 路径）在后台非强制刷新时 5 分钟内直接复用，
+// 避免每 60 秒对运行中发行版重复拉起 `sh -c`。
+const RUNNING_WSL_REPROBE_TTL: Duration = Duration::from_secs(5 * 60);
+const WSL_PROBE_BACKOFF_BASE: Duration = Duration::from_secs(30);
+const WSL_PROBE_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+const WSL_ENV_CACHE_FILE: &str = "wsl-environments-cache.json";
+pub(super) const WSL_STOPPED_UNPROBED_ERROR: &str = "WSL 发行版未运行，启动后将自动识别";
 const ENV_CACHE_FRESH_TTL: Duration = Duration::from_secs(60);
-// 若某次环境扫描出现 wsl --list 失败或任一 WSL 探测报错/超时，缩短缓存 TTL 为 5 秒，
-// 防止残缺快照把新改名或刚就绪的 WSL 锁死整整 60 秒。
+// 仅当 `wsl --list` 列表命令本身失败/超时时缩短缓存 TTL 为 5 秒；
+// 单个 WSL 发行版探测超时改由按发行版独立指数退避吸收，避免引发全局 5 秒雪崩冷启。
 const ENV_CACHE_DEGRADED_TTL: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Environment {
     pub id: String,
@@ -69,7 +80,33 @@ struct EnvSnapshot {
 struct InflightEnvRefresh {
     seq: u64,
     started_at: Instant,
+    force: bool,
     rx: tokio::sync::watch::Receiver<Option<Arc<EnvSnapshot>>>,
+}
+
+#[derive(Clone)]
+struct RunningWslCacheEntry {
+    checked_at: Instant,
+    distributions: Arc<Vec<String>>,
+}
+
+#[derive(Clone)]
+struct WslProbeRecord {
+    /// 最近一次有效（`error.is_none()` 且 `home` 非空）的环境快照，用于发行版停止或临时退避时兜底复用。
+    last_valid: Option<Environment>,
+    /// 最近一次探测结果（可能包含错误）。
+    latest: Environment,
+    /// 最近一次实际执行 `probe_wsl` 的时刻（从磁盘持久化缓存恢复时尚未实测则为 `None`）。
+    probed_at: Option<Instant>,
+    failures: u32,
+    next_retry_at: Option<Instant>,
+}
+
+#[derive(Debug)]
+enum WslProbeDecision {
+    ProbeNow,
+    Reuse(Environment),
+    StoppedUnknown,
 }
 
 struct EnvRefreshGuard {
@@ -88,11 +125,31 @@ impl Drop for EnvRefreshGuard {
     }
 }
 
+struct RunningWslInflightGuard;
+
+impl Drop for RunningWslInflightGuard {
+    fn drop(&mut self) {
+        if let Some(inflight) = RUNNING_WSL_INFLIGHT.get()
+            && let Ok(mut guard) = inflight.lock()
+        {
+            *guard = None;
+        }
+    }
+}
+
 static ENV_REFRESH_SEQ: AtomicU64 = AtomicU64::new(1);
 static ENVIRONMENTS: OnceLock<std::sync::RwLock<HashMap<PathBuf, Arc<EnvSnapshot>>>> =
     OnceLock::new();
 static ENV_REFRESH_INFLIGHT: OnceLock<std::sync::Mutex<HashMap<PathBuf, InflightEnvRefresh>>> =
     OnceLock::new();
+static RUNNING_WSL_CACHE: OnceLock<std::sync::RwLock<Option<RunningWslCacheEntry>>> =
+    OnceLock::new();
+static RUNNING_WSL_INFLIGHT: OnceLock<
+    std::sync::Mutex<Option<tokio::sync::watch::Receiver<Option<Arc<Vec<String>>>>>>,
+> = OnceLock::new();
+static WSL_PROBE_RECORDS: OnceLock<
+    std::sync::Mutex<HashMap<PathBuf, HashMap<String, WslProbeRecord>>>,
+> = OnceLock::new();
 static INSTRUCTION_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
 #[cfg(test)]
 static TEST_ENVIRONMENTS: OnceLock<Mutex<BTreeMap<PathBuf, Vec<Environment>>>> = OnceLock::new();
@@ -262,11 +319,7 @@ pub(super) async fn output(command: Command) -> Result<Vec<u8>, ApiError> {
     output_with_options(command, DETECTION_TIMEOUT, None).await
 }
 
-/// 当前已在运行的 WSL 发行版名称。只用于“不为更新 agy 而唤醒未运行的发行版”；
-/// 读取失败（含没有任何发行版在运行时 `wsl.exe` 的非零退出）一律按都未运行处理。
-// 唯一调用方是后台更新循环，该循环在测试构建中不启动。
-#[cfg_attr(test, allow(dead_code))]
-pub(super) async fn running_wsl_distributions() -> Vec<String> {
+async fn query_running_wsl_distributions_raw() -> Vec<String> {
     if !cfg!(windows) {
         return Vec::new();
     }
@@ -276,6 +329,85 @@ pub(super) async fn running_wsl_distributions() -> Vec<String> {
         .await
         .map(|bytes| wsl_names(&bytes))
         .unwrap_or_default()
+}
+
+fn update_running_wsl_cache(distributions: Vec<String>) -> Arc<Vec<String>> {
+    let shared = Arc::new(distributions);
+    let cache = RUNNING_WSL_CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    *cache.write().unwrap_or_else(|e| e.into_inner()) = Some(RunningWslCacheEntry {
+        checked_at: Instant::now(),
+        distributions: shared.clone(),
+    });
+    shared
+}
+
+/// 判断指定发行版名称是否出现在给定的运行中 WSL 列表内（大小写不敏感）。
+pub(super) fn distribution_in_running_list(distribution: &str, running: &[String]) -> bool {
+    !distribution.is_empty()
+        && running
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(distribution))
+}
+
+/// 直接刷新一次运行中 WSL 发行版列表并回写 5s 共享缓存；不启动任何已停止发行版。
+async fn running_wsl_distributions_fresh() -> Vec<String> {
+    let list = query_running_wsl_distributions_raw().await;
+    update_running_wsl_cache(list).as_ref().clone()
+}
+
+/// 当前已在运行的 WSL 发行版名称（5s 内存缓存 + singleflight 去重，不唤醒未运行发行版）；
+/// 供后台只读发现、外部占用探测、环境探测及自动更新门禁共用。
+/// 读取失败（含没有任何发行版在运行时 `wsl.exe` 的非零退出）一律按都未运行处理。
+pub(super) async fn running_wsl_distributions() -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    if let Some(entry) = RUNNING_WSL_CACHE
+        .get_or_init(|| std::sync::RwLock::new(None))
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        && entry.checked_at.elapsed() < RUNNING_WSL_CACHE_TTL
+    {
+        return entry.distributions.as_ref().clone();
+    }
+    for _ in 0..2 {
+        let mut rx = {
+            let inflight = RUNNING_WSL_INFLIGHT.get_or_init(|| std::sync::Mutex::new(None));
+            let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref() {
+                existing.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                *guard = Some(rx.clone());
+                drop(guard);
+                tokio::spawn(async move {
+                    let _guard = RunningWslInflightGuard;
+                    let shared = update_running_wsl_cache(query_running_wsl_distributions_raw().await);
+                    let _ = tx.send(Some(shared));
+                });
+                rx
+            }
+        };
+        loop {
+            if let Some(shared) = rx.borrow().clone() {
+                return shared.as_ref().clone();
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+    running_wsl_distributions_fresh().await
+}
+
+/// 被动后台 WSL 门禁：检查目标发行版当前是否处于 `Running` 状态（命中 5s 共享缓存）。
+pub(super) async fn is_wsl_distribution_running(distribution: &str) -> bool {
+    if distribution.is_empty() || !cfg!(windows) {
+        return false;
+    }
+    let running = running_wsl_distributions().await;
+    distribution_in_running_list(distribution, &running)
 }
 
 fn wsl_names(bytes: &[u8]) -> Vec<String> {
@@ -412,18 +544,158 @@ pub(super) async fn cached_user_home(directory: &Path, distribution: &str, user:
         .filter(|s| s.starts_with('/'))
 }
 
-async fn probe_all_environments(directory: PathBuf, seq: u64) -> Arc<EnvSnapshot> {
-    // 将同步 PATH 遍历与文件读取下沉到阻塞线程池，避免在 Tokio worker 上执行磁盘 stat。
+fn is_valid_wsl_env_cache_entry(env: &Environment) -> bool {
+    !env.distribution.is_empty()
+        && valid_distribution_name(&env.distribution)
+        && env.error.is_none()
+        && env.home.starts_with('/')
+        && !env.user.is_empty()
+}
+
+fn load_persisted_wsl_environments(directory: &Path) -> HashMap<String, Environment> {
+    let path = directory.join(WSL_ENV_CACHE_FILE);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return HashMap::new();
+    };
+    let Ok(items) = serde_json::from_slice::<Vec<Environment>>(&bytes) else {
+        return HashMap::new();
+    };
+    items
+        .into_iter()
+        .filter(is_valid_wsl_env_cache_entry)
+        .map(|env| (env.distribution.to_ascii_lowercase(), env))
+        .collect()
+}
+
+fn save_persisted_wsl_environments(directory: &Path, values: &[Environment]) {
+    let mut valid: Vec<&Environment> = values
+        .iter()
+        .filter(|env| is_valid_wsl_env_cache_entry(env))
+        .collect();
+    valid.sort_by(|a, b| a.distribution.to_ascii_lowercase().cmp(&b.distribution.to_ascii_lowercase()));
+    let Ok(serialized) = serde_json::to_vec(&valid) else {
+        return;
+    };
+    let path = directory.join(WSL_ENV_CACHE_FILE);
+    if std::fs::read(&path).is_ok_and(|existing| existing == serialized) {
+        return;
+    }
+    let _ = crate::settings::atomic_write(&path, &serialized);
+}
+
+fn wsl_probe_backoff(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(4);
+    let multiplier = 1u64 << shift;
+    Duration::from_secs(
+        WSL_PROBE_BACKOFF_BASE
+            .as_secs()
+            .saturating_mul(multiplier)
+            .min(WSL_PROBE_BACKOFF_MAX.as_secs()),
+    )
+}
+
+fn normalize_reused_wsl_environment(
+    mut env: Environment,
+    distribution: &str,
+    configured: &Value,
+) -> Environment {
+    let selected = configured["distribution"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(distribution));
+    env.id = format!("wsl:{distribution}");
+    env.label = format!("WSL · {distribution}");
+    env.distribution = distribution.to_owned();
+    env.configured = selected;
+    env
+}
+
+fn stopped_unknown_environment(distribution: &str, configured: &Value) -> Environment {
+    let selected = configured["distribution"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(distribution));
+    Environment {
+        id: format!("wsl:{distribution}"),
+        label: format!("WSL · {distribution}"),
+        distribution: distribution.to_owned(),
+        user: String::new(),
+        home: String::new(),
+        claude_executable: String::new(),
+        executables: BTreeMap::new(),
+        configured: selected,
+        error: Some(WSL_STOPPED_UNPROBED_ERROR.into()),
+        codex_home: String::new(),
+        claude_home: String::new(),
+    }
+}
+
+/// 决定单个已安装 WSL 发行版在本轮环境扫描中应立即探测、复用缓存，还是返回未运行占位：
+/// - 处于 `Stopped` 状态的发行版一律绝不执行 `probe_wsl`（避免唤醒未运行发行版触发 VHDX 反复挂载/读盘），
+///   优先复用内存或磁盘持久化的上次有效元数据；
+/// - 处于 `Running` 状态的发行版在 `force=true` 时立即重探，常规刷新遵循 5 分钟热复用与按发行版独立指数退避。
+fn decide_wsl_probe(
+    distribution: &str,
+    running: &[String],
+    record: Option<&WslProbeRecord>,
+    persisted: Option<&Environment>,
+    configured: &Value,
+    force: bool,
+    now: Instant,
+) -> WslProbeDecision {
+    let best_valid = record
+        .and_then(|r| r.last_valid.as_ref())
+        .or(persisted)
+        .filter(|env| is_valid_wsl_env_cache_entry(env));
+    if !distribution_in_running_list(distribution, running) {
+        return match best_valid {
+            Some(env) => WslProbeDecision::Reuse(normalize_reused_wsl_environment(
+                env.clone(),
+                distribution,
+                configured,
+            )),
+            None => WslProbeDecision::StoppedUnknown,
+        };
+    }
+    if force {
+        return WslProbeDecision::ProbeNow;
+    }
+    if let Some(rec) = record {
+        if rec.next_retry_at.is_some_and(|until| now < until) {
+            let env = best_valid.unwrap_or(&rec.latest).clone();
+            return WslProbeDecision::Reuse(normalize_reused_wsl_environment(
+                env,
+                distribution,
+                configured,
+            ));
+        }
+        if rec.latest.error.is_none()
+            && is_valid_wsl_env_cache_entry(&rec.latest)
+            && rec
+                .probed_at
+                .is_some_and(|at| now.saturating_duration_since(at) < RUNNING_WSL_REPROBE_TTL)
+        {
+            return WslProbeDecision::Reuse(normalize_reused_wsl_environment(
+                rec.latest.clone(),
+                distribution,
+                configured,
+            ));
+        }
+    }
+    WslProbeDecision::ProbeNow
+}
+
+async fn probe_all_environments(directory: PathBuf, seq: u64, force: bool) -> Arc<EnvSnapshot> {
+    // 将同步 PATH 遍历、配置与持久化 WSL 环境缓存读取下沉到阻塞线程池，避免在 Tokio worker 上执行磁盘 stat。
     let dir_for_local = directory.clone();
-    let (local_env, configured) = tokio::task::spawn_blocking(move || {
+    let (local_env, configured, persisted) = tokio::task::spawn_blocking(move || {
         let local = native_environment();
         let configured = std::fs::read(dir_for_local.join("remote-claude-wsl.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        (local, configured)
+        let persisted = load_persisted_wsl_environments(&dir_for_local);
+        (local, configured, persisted)
     })
     .await
-    .unwrap_or_else(|_| (native_environment(), None));
+    .unwrap_or_else(|_| (native_environment(), None, HashMap::new()));
     // 实例探测与 Claude 执行使用同一默认发行版和用户，不覆盖显式选择。
     let configured = configured.unwrap_or_else(|| json!(super::claude::WslConfig::default()));
     let mut values = vec![local_env];
@@ -431,18 +703,126 @@ async fn probe_all_environments(directory: PathBuf, seq: u64) -> Arc<EnvSnapshot
     if cfg!(windows) {
         let mut command = crate::process::hidden_tokio_command("wsl.exe");
         command.args(["--list", "--quiet"]);
-        match output_with_options(command, DETECTION_TIMEOUT, Some("wsl:list")).await {
+        let (list_result, running_names) = tokio::join!(
+            output_with_options(command, DETECTION_TIMEOUT, Some("wsl:list")),
+            running_wsl_distributions_fresh()
+        );
+        match list_result {
             Ok(bytes) => {
-                let probes = wsl_names(&bytes)
-                    .into_iter()
-                    .map(|name| probe_wsl(name, &configured));
-                let probed = stream::iter(probes).buffered(3).collect::<Vec<_>>().await;
-                if probed.iter().any(|env| env.error.is_some()) {
-                    degraded = true;
+                let installed_names = wsl_names(&bytes);
+                let existing_records: HashMap<String, WslProbeRecord> = {
+                    let store =
+                        WSL_PROBE_RECORDS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+                    store
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&directory)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                let now = Instant::now();
+                let mut to_probe: Vec<(usize, String)> = Vec::new();
+                let mut wsl_slots: Vec<Option<Environment>> = Vec::with_capacity(installed_names.len());
+                for (index, name) in installed_names.iter().enumerate() {
+                    let key = name.to_ascii_lowercase();
+                    match decide_wsl_probe(
+                        name,
+                        &running_names,
+                        existing_records.get(&key),
+                        persisted.get(&key),
+                        &configured,
+                        force,
+                        now,
+                    ) {
+                        WslProbeDecision::ProbeNow => {
+                            wsl_slots.push(None);
+                            to_probe.push((index, name.clone()));
+                        }
+                        WslProbeDecision::Reuse(env) => {
+                            wsl_slots.push(Some(env));
+                        }
+                        WslProbeDecision::StoppedUnknown => {
+                            wsl_slots.push(Some(stopped_unknown_environment(name, &configured)));
+                        }
+                    }
                 }
-                values.extend(probed);
+                let probed_results = stream::iter(to_probe.into_iter().map(|(index, name)| {
+                    let configured = configured.clone();
+                    async move { (index, name.clone(), probe_wsl(name, &configured).await) }
+                }))
+                .buffered(3)
+                .collect::<Vec<_>>()
+                .await;
+                let probe_finished_at = Instant::now();
+                let installed_keys: std::collections::HashSet<String> = installed_names
+                    .iter()
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect();
+                {
+                    let store =
+                        WSL_PROBE_RECORDS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+                    let mut all_dirs = store.lock().unwrap_or_else(|e| e.into_inner());
+                    let dir_records = all_dirs.entry(directory.clone()).or_default();
+                    // 清理已卸载或改名的旧 WSL 发行版缓存，避免幽灵残留。
+                    dir_records.retain(|key, _| installed_keys.contains(key));
+                    for (index, name, probed_env) in probed_results {
+                        let key = name.to_ascii_lowercase();
+                        let prev_valid = dir_records
+                            .get(&key)
+                            .and_then(|rec| rec.last_valid.clone())
+                            .or_else(|| persisted.get(&key).cloned())
+                            .filter(is_valid_wsl_env_cache_entry);
+                        let (resolved, next_record) = if probed_env.error.is_none()
+                            && is_valid_wsl_env_cache_entry(&probed_env)
+                        {
+                            let rec = WslProbeRecord {
+                                last_valid: Some(probed_env.clone()),
+                                latest: probed_env.clone(),
+                                probed_at: Some(probe_finished_at),
+                                failures: 0,
+                                next_retry_at: None,
+                            };
+                            (probed_env, rec)
+                        } else {
+                            // 单个运行中发行版探测失败/超时时按发行版独立指数退避（不触发全局 5s 降级），
+                            // 若有历史有效元数据则继续平滑返回，避免偶发抖动打断现有实例路由。
+                            let prev_failures =
+                                dir_records.get(&key).map_or(0, |rec| rec.failures);
+                            let failures = prev_failures.saturating_add(1);
+                            let retry_after = wsl_probe_backoff(failures);
+                            let fallback = prev_valid
+                                .as_ref()
+                                .map(|env| {
+                                    normalize_reused_wsl_environment(
+                                        env.clone(),
+                                        &name,
+                                        &configured,
+                                    )
+                                })
+                                .unwrap_or_else(|| probed_env.clone());
+                            let rec = WslProbeRecord {
+                                last_valid: prev_valid,
+                                latest: probed_env,
+                                probed_at: Some(probe_finished_at),
+                                failures,
+                                next_retry_at: Some(probe_finished_at + retry_after),
+                            };
+                            (fallback, rec)
+                        };
+                        dir_records.insert(key, next_record);
+                        wsl_slots[index] = Some(resolved);
+                    }
+                }
+                values.extend(wsl_slots.into_iter().flatten());
+                let dir_for_save = directory.clone();
+                let values_for_save = values.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    save_persisted_wsl_environments(&dir_for_save, &values_for_save);
+                })
+                .await;
             }
             Err(_) => {
+                // 仅当 `wsl.exe --list --quiet` 本身失败时才标记全局降级（5s 后重试列表）。
                 degraded = true;
             }
         }
@@ -467,11 +847,13 @@ async fn probe_all_environments(directory: PathBuf, seq: u64) -> Arc<EnvSnapshot
 fn start_or_join_env_refresh(
     directory: &Path,
     min_started_at: Option<Instant>,
+    force: bool,
 ) -> tokio::sync::watch::Receiver<Option<Arc<EnvSnapshot>>> {
     let inflight = ENV_REFRESH_INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = guard.get(directory)
         && min_started_at.is_none_or(|min_at| entry.started_at >= min_at)
+        && (!force || entry.force)
     {
         return entry.rx.clone();
     }
@@ -483,6 +865,7 @@ fn start_or_join_env_refresh(
         InflightEnvRefresh {
             seq,
             started_at: Instant::now(),
+            force,
             rx: rx.clone(),
         },
     );
@@ -494,7 +877,7 @@ fn start_or_join_env_refresh(
             directory: dir_owned.clone(),
             seq,
         };
-        let snapshot = probe_all_environments(dir_owned, seq).await;
+        let snapshot = probe_all_environments(dir_owned, seq, force).await;
         let _ = tx.send(Some(snapshot));
     });
     rx
@@ -527,17 +910,16 @@ pub(super) async fn detect(directory: &Path, force: bool) -> Vec<Environment> {
             ENV_CACHE_FRESH_TTL
         };
         if snap.detected_at.elapsed() >= ttl {
-            // SWR（Stale-While-Revalidate）：TTL 过期后立即返回旧快照并在后台单飞刷新，
-            // 彻底消除每 60 秒全站请求排队等待 wsl.exe 探测的 8～16 秒卡顿尖峰；
-            // 降级快照（含超时/列表失败）缩短至 5 秒后即后台重探。
-            let _ = start_or_join_env_refresh(directory, None);
+            // SWR（Stale-While-Revalidate）：TTL 过期后立即返回旧快照并在后台单飞刷新；
+            // 后台刷新只探测当前处于 Running 状态的 WSL，绝不唤醒已停止发行版。
+            let _ = start_or_join_env_refresh(directory, None, false);
         }
         return snap.values.clone();
     }
     // force=true 要求拿到不早于本次点击启动的探测结果，避免直接复用点击前已开始的陈旧后台 SWR 任务。
     let min_started_at = force.then(Instant::now);
     for _ in 0..2 {
-        let mut rx = start_or_join_env_refresh(directory, min_started_at);
+        let mut rx = start_or_join_env_refresh(directory, min_started_at, force);
         loop {
             if let Some(snap) = rx.borrow().clone() {
                 return snap.values.clone();
@@ -548,7 +930,7 @@ pub(super) async fn detect(directory: &Path, force: bool) -> Vec<Environment> {
         }
     }
     let seq = ENV_REFRESH_SEQ.fetch_add(1, Ordering::Relaxed);
-    probe_all_environments(directory.to_path_buf(), seq)
+    probe_all_environments(directory.to_path_buf(), seq, force)
         .await
         .values
         .clone()
@@ -1353,5 +1735,103 @@ mod tests {
                 && ENV_CACHE_DEGRADED_TTL <= Duration::from_secs(10),
             "包含探测失败或超时的降级快照必须缩短 TTL，防止长期锁死新改名 WSL"
         );
+    }
+
+    #[test]
+    fn decide_wsl_probe_never_wakes_stopped_distribution_and_reuses_persisted_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let cached_env = Environment {
+            id: "wsl:wsl-elves-us".into(),
+            label: "WSL · wsl-elves-us".into(),
+            distribution: "wsl-elves-us".into(),
+            user: "elves-test".into(),
+            home: "/home/elves-test".into(),
+            claude_executable: "/home/elves-test/.local/bin/claude".into(),
+            executables: BTreeMap::from([
+                ("claude".into(), "/home/elves-test/.local/bin/claude".into()),
+                ("antigravity".into(), "/home/elves-test/.local/bin/agy".into()),
+            ]),
+            configured: false,
+            error: None,
+            codex_home: "/home/elves-test/.codex".into(),
+            claude_home: "/home/elves-test/.claude".into(),
+        };
+        let invalid_env = stopped_unknown_environment("wsl-stopped-new", &json!({}));
+        save_persisted_wsl_environments(temp.path(), &[cached_env.clone(), invalid_env]);
+        let persisted = load_persisted_wsl_environments(temp.path());
+        assert_eq!(persisted.len(), 1, "仅有效且无错误的 WSL 环境元数据允许持久化缓存");
+        let now = Instant::now();
+        let running = vec!["wsl-cc-us".to_owned()];
+
+        // 1) 已停止且命中磁盘持久缓存的发行版：无论 force=false 还是 force=true 均复用缓存，绝不唤醒。
+        for force in [false, true] {
+            match decide_wsl_probe(
+                "wsl-elves-us",
+                &running,
+                None,
+                persisted.get("wsl-elves-us"),
+                &json!({}),
+                force,
+                now,
+            ) {
+                WslProbeDecision::Reuse(env) => {
+                    assert_eq!(env.user, "elves-test");
+                    assert!(env.error.is_none());
+                    assert_eq!(
+                        env.executables.get("antigravity").map(String::as_str),
+                        Some("/home/elves-test/.local/bin/agy")
+                    );
+                }
+                other => panic!("已停止发行版（force={force}）必须复用持久缓存而非唤醒：{other:?}"),
+            }
+        }
+
+        // 2) 已停止且从未探测过的发行版：返回 StoppedUnknown 占位，绝不冷启。
+        assert!(matches!(
+            decide_wsl_probe("wsl-brand-new", &running, None, None, &json!({}), false, now),
+            WslProbeDecision::StoppedUnknown
+        ));
+
+        // 3) 正在运行的发行版：5 分钟热态复用；独立退避期内复用历史有效值；force=true 立即重探。
+        let fresh_rec = WslProbeRecord {
+            last_valid: Some(cached_env.clone()),
+            latest: cached_env.clone(),
+            probed_at: Some(now),
+            failures: 0,
+            next_retry_at: None,
+        };
+        assert!(matches!(
+            decide_wsl_probe("wsl-cc-us", &running, Some(&fresh_rec), None, &json!({}), false, now),
+            WslProbeDecision::Reuse(_)
+        ));
+        assert!(matches!(
+            decide_wsl_probe("wsl-cc-us", &running, Some(&fresh_rec), None, &json!({}), true, now),
+            WslProbeDecision::ProbeNow
+        ));
+        let backed_off = WslProbeRecord {
+            last_valid: Some(cached_env),
+            latest: Environment {
+                error: Some("环境检测超时".into()),
+                ..stopped_unknown_environment("wsl-cc-us", &json!({}))
+            },
+            probed_at: Some(now),
+            failures: 2,
+            next_retry_at: Some(now + Duration::from_secs(60)),
+        };
+        match decide_wsl_probe(
+            "wsl-cc-us",
+            &running,
+            Some(&backed_off),
+            None,
+            &json!({}),
+            false,
+            now,
+        ) {
+            WslProbeDecision::Reuse(env) => assert!(env.error.is_none(), "单发行版退避期间应平滑回退上次有效缓存"),
+            other => panic!("退避期内不得立即重探：{other:?}"),
+        }
+        assert_eq!(wsl_probe_backoff(1), Duration::from_secs(30));
+        assert_eq!(wsl_probe_backoff(2), Duration::from_secs(60));
+        assert_eq!(wsl_probe_backoff(10), WSL_PROBE_BACKOFF_MAX);
     }
 }

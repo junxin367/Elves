@@ -73,10 +73,12 @@ const UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(20);
 const RECLAIM_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 // 探测等待 available_commands_update 超时时仅短退避，不将假阴性固化 300s。
 const COMMAND_TIMEOUT_TTL: Duration = Duration::from_secs(15);
-// 用户要求（2026-12-02）：对齐 Claude 架构，Antigravity 会话发现改为纯本地只读逻辑（只读 `conversation_summaries.db`），
-// 绝不冷启动 `agy acp`、不拉起 MCP、不复用任何活跃会话连接；本机 10s / WSL 30s 节流，失败按 60s 退避。
+// 用户要求（2026-12-02 / 2026-12-09）：对齐 Claude 架构，Antigravity 会话发现改为纯本地只读逻辑
+// （只读 `conversation_summaries.db`），绝不冷启动 `agy acp`、不拉起 MCP、不复用任何活跃会话连接；
+// 本机 10s / 运行中 WSL 60s 节流（失败按 60s 退避），已停止 WSL 绝不唤醒（每 30s 仅复查共享运行态缓存）。
 const DISCOVERY_TTL: Duration = Duration::from_secs(10);
-const WSL_DISCOVERY_TTL: Duration = Duration::from_secs(30);
+const WSL_DISCOVERY_TTL: Duration = Duration::from_secs(60);
+const WSL_STOPPED_DISCOVERY_RECHECK_TTL: Duration = Duration::from_secs(30);
 const DISCOVERY_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 const USAGE_TTL: Duration = Duration::from_secs(60);
 // 用户要求最小化兼容 Antigravity 原生异步唤醒（后台任务/子代理回信在主 session/prompt 返回后继续推送）：
@@ -861,6 +863,8 @@ pub(crate) struct Antigravity {
     #[cfg(test)]
     test_gemini_root: std::sync::Mutex<Option<PathBuf>>,
     #[cfg(test)]
+    pub(super) test_running_wsl: std::sync::Mutex<Option<Vec<String>>>,
+    #[cfg(test)]
     test_passive_watchdog_override: std::sync::Mutex<Option<Duration>>,
     #[cfg(test)]
     test_rewind_override: std::sync::Mutex<
@@ -1043,6 +1047,8 @@ impl Antigravity {
             published_events: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             test_gemini_root: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_running_wsl: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_passive_watchdog_override: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1871,6 +1877,24 @@ impl Antigravity {
             .await
             .get(instance_id)
             .is_some_and(|state| now < state.next_allowed_at)
+    }
+
+    /// 被动后台 WSL 运行态门禁：检查目标发行版当前是否处于 `Running` 状态（命中 5s 共享缓存），
+    /// 绝不为后台会话发现或外部占用扫描冷启动已停止的 WSL 发行版。
+    pub(super) async fn is_wsl_running(&self, distribution: &str) -> bool {
+        if distribution.is_empty() {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(running) = self
+            .test_running_wsl
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return crate::preferences::distribution_in_running_list(distribution, &running);
+        }
+        crate::preferences::is_wsl_distribution_running(distribution).await
     }
 
     /// 返回最近一次只读会话发现缓存的错误描述（不触发进程启动）。

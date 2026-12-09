@@ -695,13 +695,22 @@ struct DiscoveryState {
     config: Option<WslConfig>,
     process: Option<Arc<Process>>,
     checked: Option<Instant>,
+    last_used_at: Option<Instant>,
 }
 
 #[derive(Default)]
 struct FastReaderState {
     config: Option<WslConfig>,
     process: Option<Arc<Process>>,
+    last_used_at: Option<Instant>,
 }
+
+/// WSL 只读读取器（慢通道 discovery 与快通道 fast）空闲回收阈值与扫描周期：
+/// 连续 15 分钟无请求且该实例无活跃 Claude 会话进程时自动释放，避免空壳读取器永久钉住 WSL 发行版。
+#[cfg_attr(test, allow(dead_code))]
+const NATIVE_READER_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+#[cfg(not(test))]
+const NATIVE_READER_RECLAIM_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Claude 存档双层锁（Publish-After-Commit）：
 /// - `write`：`tokio::sync::Mutex<Saved>` 串行化 `change` / `change_lazy` / `flush`，100% 保留原有 `undo` 回滚契约；
@@ -815,6 +824,8 @@ pub(super) struct Claude {
     // 单元测试默认不核对持有者（没有真实 WSL 可问）；核对占用的测试装上假读取器后把它置为 false。
     #[cfg(test)]
     test_skip_holders: AtomicBool,
+    #[cfg(test)]
+    pub(super) test_running_wsl: std::sync::Mutex<Option<Vec<String>>>,
     skill_metadata: Mutex<HashMap<String, (Instant, Value)>>,
     reconnect_enabled: AtomicBool,
     lifecycle_gate: RwLock<()>,
@@ -931,6 +942,8 @@ impl Claude {
             test_holders: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             test_skip_holders: AtomicBool::new(true),
+            #[cfg(test)]
+            test_running_wsl: std::sync::Mutex::new(None),
             skill_metadata: Mutex::new(HashMap::new()),
             reconnect_enabled: AtomicBool::new(true),
             lifecycle_gate: RwLock::new(()),
@@ -969,6 +982,118 @@ impl Claude {
                 service.drain_remote_queues().await;
             }
         });
+        #[cfg(not(test))]
+        {
+            let service = Arc::downgrade(self);
+            runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(NATIVE_READER_RECLAIM_INTERVAL).await;
+                    let Some(service) = service.upgrade() else {
+                        break;
+                    };
+                    if !service.accepting() {
+                        break;
+                    }
+                    service
+                        .reclaim_idle_native_readers(NATIVE_READER_IDLE_TTL)
+                        .await;
+                }
+            });
+        }
+    }
+
+    /// 回收长时间空闲的 WSL 只读读取器（慢通道 `discovery` 与快通道 `fast`）：
+    /// 仅当目标为 WSL 实例、连续 `idle_limit` 无访问且该实例下无活跃 Claude 会话连接时释放进程，
+    /// 通过关闭 stdin 让 Python 读取器优雅退出，使闲置的 WSL 发行版能够正常休眠。
+    #[cfg_attr(test, allow(dead_code))]
+    pub(super) async fn reclaim_idle_native_readers(&self, idle_limit: Duration) -> usize {
+        let active_instances: std::collections::HashSet<String> = {
+            let live_ids: Vec<String> = self
+                .processes
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, p)| p.channel.live.load(Ordering::Acquire))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let saved = self.saved.read_snapshot();
+            live_ids
+                .into_iter()
+                .filter_map(|id| saved.get(&id).map(|c| c.config.instance_id()))
+                .collect()
+        };
+        let mut reclaimed = 0usize;
+        let disc_states: Vec<Arc<Mutex<DiscoveryState>>> =
+            self.discovery.lock().await.values().cloned().collect();
+        for slot in disc_states {
+            let mut state = slot.lock().await;
+            let should_reclaim = state.process.is_some()
+                && state
+                    .config
+                    .as_ref()
+                    .is_some_and(|cfg| !cfg.is_local() && !active_instances.contains(&cfg.instance_id()))
+                && state
+                    .last_used_at
+                    .is_some_and(|at| at.elapsed() >= idle_limit);
+            if should_reclaim && let Some(process) = state.process.take() {
+                process.channel.live.store(false, Ordering::Release);
+                reclaimed += 1;
+            }
+        }
+        let fast_states: Vec<Arc<Mutex<FastReaderState>>> =
+            self.fast_readers.lock().await.values().cloned().collect();
+        for slot in fast_states {
+            let mut state = slot.lock().await;
+            let should_reclaim = state.process.is_some()
+                && state
+                    .config
+                    .as_ref()
+                    .is_some_and(|cfg| !cfg.is_local() && !active_instances.contains(&cfg.instance_id()))
+                && state
+                    .last_used_at
+                    .is_some_and(|at| at.elapsed() >= idle_limit);
+            if should_reclaim && let Some(process) = state.process.take() {
+                process.channel.live.store(false, Ordering::Release);
+                reclaimed += 1;
+            }
+        }
+        reclaimed
+    }
+
+    /// 被动后台 WSL 运行态门禁：检查目标 WSL 发行版当前是否处于 `Running` 状态（命中 5s 共享缓存），
+    /// 绝不为侧栏自动发现或外部占用探测冷启动已停止的 WSL 发行版。
+    /// 调用方不得持有 `discovery_state` 锁进入此方法。
+    pub(super) async fn is_wsl_running(&self, config: &WslConfig) -> bool {
+        if config.is_local() {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            if let Some(running) = self
+                .test_running_wsl
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                return crate::preferences::distribution_in_running_list(
+                    &config.distribution,
+                    &running,
+                );
+            }
+            // 兼容既有单元测试向 discovery_state 直接注入存活 mock 进程的场景。
+            if let Ok(disc_state) = self.discovery_state(config).await {
+                let disc = disc_state.lock().await;
+                if disc.config.as_ref() == Some(config)
+                    && disc
+                        .process
+                        .as_ref()
+                        .is_some_and(|p| p.channel.live.load(Ordering::Acquire))
+                {
+                    return true;
+                }
+            }
+        }
+        crate::preferences::is_wsl_distribution_running(&config.distribution).await
     }
 
     pub fn reconnect(self: &Arc<Self>) {
@@ -1717,6 +1842,7 @@ impl Claude {
     async fn spawn_native_reader_process(
         self: &Arc<Self>,
         config: &WslConfig,
+        role: &'static str,
     ) -> anyhow::Result<Arc<Process>> {
         // 停机释放期间禁止再拉起新的 WSL Python 读取进程，防止 release() 清空后复活孤儿进程。
         let _gate = self
@@ -1777,7 +1903,16 @@ impl Claude {
             Self::linux_cwd(config, path.to_str().context("Claude 连接端路径编码无效")?).await?;
         let mut command = Self::wsl(config)?;
         Self::wsl_login_exec(&mut command, "python3");
-        command.args(["-u", &linux_path, "--cli", &config.executable, "--discover"]);
+        // 通过 `--role` 显式区分慢通道（discovery）与快通道（fast），便于进程观测且保持向后兼容。
+        command.args([
+            "-u",
+            &linux_path,
+            "--cli",
+            &config.executable,
+            "--discover",
+            "--role",
+            role,
+        ]);
         self.launch(&probe, command, Some(json!({}))).await
     }
 

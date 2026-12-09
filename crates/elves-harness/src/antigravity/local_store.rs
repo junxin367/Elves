@@ -1131,7 +1131,7 @@ pub(crate) async fn discover_wsl_sessions(
         Ok::<_, anyhow::Error>((status, out_buf, err_buf))
     };
     let (status, out_buf, err_buf) =
-        match tokio::time::timeout(std::time::Duration::from_secs(5), read_io).await {
+        match tokio::time::timeout(std::time::Duration::from_secs(8), read_io).await {
             Ok(Ok(res)) => res,
             Ok(Err(err)) => {
                 let _ = child.kill().await;

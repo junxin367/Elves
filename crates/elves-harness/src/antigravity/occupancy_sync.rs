@@ -1031,13 +1031,27 @@ impl Antigravity {
                             if already_fresh {
                                 return;
                             }
-                            let (fresh, _all_ok) = service
-                                .probe_and_cache_sidebar_wsl_occupancy(
-                                    &inst_owned,
-                                    &cfg_owned,
-                                    &ids_owned,
-                                )
-                                .await;
+                            // 目标 WSL 已停止时不可能存在外部进程占锁，直接清空旧缓存并按全未占用收敛，绝不冷启 WSL。
+                            let fresh = if !service.is_wsl_running(&cfg_owned.distribution).await {
+                                service
+                                    .sidebar_wsl_occupancy_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&inst_owned);
+                                ids_owned
+                                    .iter()
+                                    .map(|id| (id.clone(), None))
+                                    .collect::<HashMap<String, Option<&'static str>>>()
+                            } else {
+                                service
+                                    .probe_and_cache_sidebar_wsl_occupancy(
+                                        &inst_owned,
+                                        &cfg_owned,
+                                        &ids_owned,
+                                    )
+                                    .await
+                                    .0
+                            };
                             // 仅对比本次实际探测成功的键；探测失败缺失的键不得被误判为“已释放”引发重复广播风暴。
                             let changed = ids_owned.iter().any(|id| {
                                 let Some(after_opt) = fresh.get(id) else {
@@ -1063,6 +1077,14 @@ impl Antigravity {
         let current_epoch = self.read_occupancy_cache_epoch.load(Ordering::Acquire);
         if let CacheLookup::Fresh(states) = lookup_cache(current_epoch) {
             return states;
+        }
+        // 已停止的 WSL 发行版不可能存在外部进程占锁：直接短路返回全部未占用并清理过期缓存，绝不拉起 wsl.exe python3。
+        if !self.is_wsl_running(&config.distribution).await {
+            self.sidebar_wsl_occupancy_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(instance);
+            return ids.iter().map(|id| (id.clone(), None)).collect();
         }
         self.probe_and_cache_sidebar_wsl_occupancy(instance, config, ids)
             .await

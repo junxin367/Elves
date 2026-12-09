@@ -13,16 +13,20 @@ impl Claude {
             state.config = Some(config.clone());
             state.process = None;
             state.checked = None;
+            state.last_used_at = None;
         }
         if let Some(process) = state
             .process
             .as_ref()
             .filter(|process| process.channel.live.load(Ordering::Acquire))
+            .cloned()
         {
-            return Ok(process.clone());
+            state.last_used_at = Some(Instant::now());
+            return Ok(process);
         }
-        let process = self.spawn_native_reader_process(config).await?;
+        let process = self.spawn_native_reader_process(config, "discovery").await?;
         state.process = Some(process.clone());
+        state.last_used_at = Some(Instant::now());
         Ok(process)
     }
 
@@ -52,16 +56,20 @@ impl Claude {
         if state.config.as_ref() != Some(config) {
             state.config = Some(config.clone());
             state.process = None;
+            state.last_used_at = None;
         }
         if let Some(process) = state
             .process
             .as_ref()
             .filter(|process| process.channel.live.load(Ordering::Acquire))
+            .cloned()
         {
-            return Ok(process.clone());
+            state.last_used_at = Some(Instant::now());
+            return Ok(process);
         }
-        let process = self.spawn_native_reader_process(config).await?;
+        let process = self.spawn_native_reader_process(config, "fast").await?;
         state.process = Some(process.clone());
+        state.last_used_at = Some(Instant::now());
         Ok(process)
     }
 
@@ -89,6 +97,17 @@ impl Claude {
             {
                 return Ok(());
             }
+        }
+        // 用户要求（2026-12-09）：已停止的 WSL 发行版不可能产生新的原生 Claude 会话，
+        // 侧栏被动发现前必须先检查共享运行态缓存；未运行时静默跳过并推进冷却，绝不冷启 WSL 或拉起常驻读取器。
+        if !config.is_local() && !self.is_wsl_running(config).await {
+            let mut state = discovery_state.lock().await;
+            if state.config.as_ref() != Some(config) {
+                state.process = None;
+                state.config = Some(config.clone());
+            }
+            state.checked = Some(Instant::now());
+            return Ok(());
         }
         // 将 10s 冷却写入、WSL 发现读取器启动、discover 扫描、水位推进（register_native_sessions）与已打开会话补读
         // 统一放入持有发现串行锁的不可取消任务：既避免 rpcCancel 提前毒化 10s 冷却并腰斩冷启读取器，
@@ -554,13 +573,26 @@ impl Claude {
     }
 
     pub async fn merge_sidebar(self: &Arc<Self>, sidebar: &mut Value) {
+        self.merge_sidebar_with_options(sidebar, true).await;
+    }
+
+    pub async fn merge_sidebar_lightweight(self: &Arc<Self>, sidebar: &mut Value) {
+        self.merge_sidebar_with_options(sidebar, false).await;
+    }
+
+    async fn merge_sidebar_with_options(
+        self: &Arc<Self>,
+        sidebar: &mut Value,
+        include_occupancy: bool,
+    ) {
         let ids: Vec<_> = self
             .config()
             .ok()
             .map(|config| config.instance_id())
             .into_iter()
             .collect();
-        self.merge_sidebar_instances(sidebar, Some(&ids)).await;
+        self.merge_sidebar_instances_with_options(sidebar, Some(&ids), include_occupancy)
+            .await;
     }
 
     /// 供 `clearRecentPriority` 使用的纯内存轻量投影：仅读取命中 `requested` 的已保存会话与挂起请求，
@@ -619,6 +651,26 @@ impl Claude {
     }
 
     pub async fn merge_sidebar_instances(self: &Arc<Self>, sidebar: &mut Value, enabled: Option<&[String]>) {
+        self.merge_sidebar_instances_with_options(sidebar, enabled, true)
+            .await;
+    }
+
+    /// 供托盘后台未读角标轮询使用的纯内存侧栏投影：跳过 `external_writers_for_sidebar` 跨进程/WSL `/proc` 占用核对。
+    pub async fn merge_sidebar_instances_lightweight(
+        self: &Arc<Self>,
+        sidebar: &mut Value,
+        enabled: Option<&[String]>,
+    ) {
+        self.merge_sidebar_instances_with_options(sidebar, enabled, false)
+            .await;
+    }
+
+    async fn merge_sidebar_instances_with_options(
+        self: &Arc<Self>,
+        sidebar: &mut Value,
+        enabled: Option<&[String]>,
+        include_occupancy: bool,
+    ) {
         // 先读取会话快照再紧接读取挂起请求，缩小两者间的状态竞态窗口；只投影请求方法，不把正文带入目录。
         let (rows, instances) = {
             let conversations = self.saved.read_snapshot();
@@ -630,7 +682,7 @@ impl Claude {
                         && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
                 })
                 .map(|c| {
-                    if c.resumed && uuid::Uuid::parse_str(&c.native_id).is_ok() {
+                    if include_occupancy && c.resumed && uuid::Uuid::parse_str(&c.native_id).is_ok() {
                         instances.entry(c.config.instance_id()).or_insert_with(|| (c.config.clone(), Vec::new()))
                             .1.push(c.native_id.clone());
                     }
@@ -645,11 +697,14 @@ impl Claude {
                 .map(|request| json!({"method":request["method"]})).collect())).collect();
         let mut rows = rows;
         // 用户要求列表无需先打开正文即可显示占用；每实例批量只读核对，不持有会话存储锁等待 WSL。
+        // 托盘未读角标等轻量读取（include_occupancy=false）直接跳过外部占用核对。
         let mut ownership = HashMap::new();
-        for (instance, (config, ids)) in instances {
-            for chunk in ids.chunks(4096) {
-                if let Ok(states) = self.external_writers_for_sidebar(&config, chunk).await {
-                    ownership.extend(states.into_iter().map(|(id, held)| ((instance.clone(), id), held)));
+        if include_occupancy {
+            for (instance, (config, ids)) in instances {
+                for chunk in ids.chunks(4096) {
+                    if let Ok(states) = self.external_writers_for_sidebar(&config, chunk).await {
+                        ownership.extend(states.into_iter().map(|(id, held)| ((instance.clone(), id), held)));
+                    }
                 }
             }
         }

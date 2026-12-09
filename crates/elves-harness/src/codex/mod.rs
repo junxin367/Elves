@@ -1458,8 +1458,13 @@ impl CodexHarness {
             } else {
                 false
             };
-        if !retained_side && !retained_deletion && !local_project && !matches!(action,
-            "sidePresence" | "backgroundTasks" | "backgroundTaskDetail" | "backgroundTaskRecords" | "stopBackgroundTask") {
+        let lightweight_sidebar = action == "sidebar" && payload["lightweight"] == true;
+        if !retained_side
+            && !retained_deletion
+            && !local_project
+            && !lightweight_sidebar
+            && !matches!(action,
+                "sidePresence" | "backgroundTasks" | "backgroundTaskDetail" | "backgroundTaskRecords" | "stopBackgroundTask") {
             self.start().await.map_err(|failure| {
                 if action == "deleteThread" {
                     deletion::delete_preflight_failure(failure)
@@ -1479,7 +1484,8 @@ impl CodexHarness {
                 Ok(self.projection.read().await.events(&payload))
             }
             "notifications" => Ok(self.projection.read().await.notifications(&payload)),
-            "sidebar" => self.sidebar().await,
+            "sidebar" if lightweight_sidebar => self.sidebar_lightweight().await,
+            "sidebar" => self.sidebar_with_options(true).await,
             "models" => self.models(&payload).await,
             "newSessionDefaults" => self
                 .creation_defaults(&payload)

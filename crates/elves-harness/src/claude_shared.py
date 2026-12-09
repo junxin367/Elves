@@ -2824,6 +2824,8 @@ def main():
     arguments.add_argument("--cli", required=True)
     arguments.add_argument("--native-id", default="")
     arguments.add_argument("--discover", action="store_true")
+    # 可选角色标签（discovery / fast），用于进程列表中直观区分慢通道全量发现与快通道按需读取。
+    arguments.add_argument("--role", default="")
     options = arguments.parse_args()
     # 用户要求改用 Claude Agent SDK 对接：这里只有两种只读角色——发现（列出原生会话、读历史、核对持有者）
     # 和单个会话的历史读取器；不连接原生后台、不读取终端画面、不控制 CLI（只有用户确认“关闭其他占用”才会结束别的进程）。
@@ -2833,23 +2835,33 @@ def main():
     native.incoming = incoming
 
     def read_input():
-        for line in sys.stdin:
-            incoming.put(line)
-        incoming.put(None)
+        try:
+            for line in sys.stdin:
+                incoming.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            incoming.put(None)
 
     threading.Thread(target=read_input, daemon=True).start()
+    # NativeDiscovery.poll() 为空实现，仅 SdkReader 需要 0.25s 定时轮询；
+    # 发现/快通道常驻进程改为纯事件阻塞等待，消除每秒 8 次无效空转唤醒。
+    needs_poll = not options.discover
     next_poll = 0
     while True:
-        if time.monotonic() >= next_poll:
+        if needs_poll:
+            if time.monotonic() >= next_poll:
+                try:
+                    native.poll()
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                next_poll = time.monotonic() + 0.25
             try:
-                native.poll()
-            except (OSError, ValueError, RuntimeError):
-                pass
-            next_poll = time.monotonic() + 0.25
-        try:
-            line = incoming.get(timeout=0.25)
-        except queue.Empty:
-            continue
+                line = incoming.get(timeout=0.25)
+            except queue.Empty:
+                continue
+        else:
+            line = incoming.get()
         if line is None:
             # 对端关闭连接：读取器随之退出，没有需要保留的后台会话。
             if hasattr(native, "release_held_edit_lock"):

@@ -14,6 +14,17 @@ impl Antigravity {
         );
     }
 
+    /// 目标 WSL 当前处于 `Stopped` 状态时静默推迟下一次运行态复查，不写入错误提示也不唤醒发行版。
+    pub(crate) async fn defer_stopped_wsl_discovery(&self, instance_id: &str) {
+        self.discoveries.lock().await.insert(
+            instance_id.to_owned(),
+            DiscoveryState {
+                next_allowed_at: Instant::now() + WSL_STOPPED_DISCOVERY_RECHECK_TTL,
+                last_error: None,
+            },
+        );
+    }
+
     /// 纯只读扫描指定本机或 WSL Antigravity 实例的已落盘会话索引（`conversation_summaries.db`），
     /// 绝不启动 `agy acp`、不拉起 MCP、不触碰凭据或上游网络。
     pub(super) async fn read_only_discover_sessions(
@@ -92,6 +103,18 @@ impl Antigravity {
             }
         }
         let started = Instant::now();
+        // 用户要求（2026-12-09）：已停止的 WSL 发行版内不可能有外部 CLI 写入新会话，
+        // 被动发现前必须检查共享运行态缓存；未运行时静默跳过并保留已有会话，绝不冷启 VHDX。
+        if !config.is_local() && !self.is_wsl_running(&config.distribution).await {
+            self.discoveries.lock().await.insert(
+                inst_id,
+                DiscoveryState {
+                    next_allowed_at: Instant::now() + WSL_STOPPED_DISCOVERY_RECHECK_TTL,
+                    last_error: None,
+                },
+            );
+            return Ok(false);
+        }
         let outcome = match self.read_only_discover_sessions(config).await {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -386,6 +409,27 @@ impl Antigravity {
         sidebar: &mut Value,
         enabled: Option<&[String]>,
     ) {
+        self.merge_sidebar_instances_with_options(sidebar, enabled, true)
+            .await;
+    }
+
+    /// 供托盘后台未读角标轮询使用的纯内存侧栏投影：保留完整的未读、优先事项与侧边关注聚合，
+    /// 跳过本机 `.db` 句柄/Restart Manager 扫描与 WSL `wsl.exe python3` 外部占用探测。
+    pub(crate) async fn merge_sidebar_instances_lightweight(
+        &self,
+        sidebar: &mut Value,
+        enabled: Option<&[String]>,
+    ) {
+        self.merge_sidebar_instances_with_options(sidebar, enabled, false)
+            .await;
+    }
+
+    async fn merge_sidebar_instances_with_options(
+        &self,
+        sidebar: &mut Value,
+        enabled: Option<&[String]>,
+        include_occupancy: bool,
+    ) {
         let live: HashMap<String, String> = self
             .runtimes
             .lock()
@@ -503,97 +547,139 @@ impl Antigravity {
         }
         // 用户要求已确认的外部占用在列表显示锁；Elves 自己的 ACP（含启动中、关闭中与后台同步）不算占用，
         // 多实例并发探测（本机与 WSL 互不串行阻塞），WSL 实例使用受 `read_occupancy_cache_epoch` 保护的短 TTL 缓存与后台 SWR 刷新。
-        let probe_epoch_before = self.read_occupancy_cache_epoch.load(Ordering::Acquire);
+        // 托盘未读角标等轻量读取（include_occupancy=false）跳过全部磁盘/句柄/WSL 占用探测。
         let mut ownership: HashMap<(String, String), Option<(&'static str, Option<i32>)>> =
             HashMap::new();
-        let probe_results = futures_util::future::join_all(instances.iter().map(
-            |(instance, (config, ids))| async move {
-                let mut per_instance: Vec<((String, String), Option<(&'static str, Option<i32>)>)> =
-                    Vec::new();
-                if config.is_local() {
-                    if let Some(root) = self.resolve_gemini_root(config).await {
-                        let ids = ids.clone();
-                        let exempt_pids = self
-                            .acp_pool
-                            .local_pids_holding_idle_natives(instance, &ids);
-                        let states = tokio::task::spawn_blocking(move || {
-                            local_store::local_session_occupancy_detailed_with_exempt(
-                                &root,
-                                &ids,
-                                true,
-                                &exempt_pids,
+        let mut live_after: HashMap<String, String> = HashMap::new();
+        let mut lease_after: HashMap<String, OwnedSessionCheck> = HashMap::new();
+        let mut live_owners_by_native: HashMap<(String, String), Vec<String>> = HashMap::new();
+        let mut aba_recheck_override: HashMap<String, Value> = HashMap::new();
+        if include_occupancy {
+            let probe_epoch_before = self.read_occupancy_cache_epoch.load(Ordering::Acquire);
+            let probe_results = futures_util::future::join_all(instances.iter().map(
+                |(instance, (config, ids))| async move {
+                    let mut per_instance: Vec<((String, String), Option<(&'static str, Option<i32>)>)> =
+                        Vec::new();
+                    if config.is_local() {
+                        if let Some(root) = self.resolve_gemini_root(config).await {
+                            let ids = ids.clone();
+                            let exempt_pids = self
+                                .acp_pool
+                                .local_pids_holding_idle_natives(instance, &ids);
+                            let states = tokio::task::spawn_blocking(move || {
+                                local_store::local_session_occupancy_detailed_with_exempt(
+                                    &root,
+                                    &ids,
+                                    true,
+                                    &exempt_pids,
+                                )
+                            })
+                            .await
+                            .unwrap_or_default();
+                            per_instance.extend(states.into_iter().map(|(id, hit)| {
+                                (
+                                    (instance.clone(), id),
+                                    hit.map(|h| (h.kind.as_str(), h.os_error)),
+                                )
+                            }));
+                        }
+                    } else {
+                        let states = self
+                            .sidebar_wsl_occupancy_for_instance(
+                                instance,
+                                config,
+                                ids,
+                                probe_epoch_before,
                             )
-                        })
-                        .await
-                        .unwrap_or_default();
+                            .await;
                         per_instance.extend(states.into_iter().map(|(id, hit)| {
-                            (
-                                (instance.clone(), id),
-                                hit.map(|h| (h.kind.as_str(), h.os_error)),
-                            )
+                            ((instance.clone(), id), hit.map(|kind| (kind, None)))
                         }));
                     }
-                } else {
-                    let states = self
-                        .sidebar_wsl_occupancy_for_instance(
-                            instance,
-                            config,
-                            ids,
-                            probe_epoch_before,
-                        )
-                        .await;
-                    per_instance.extend(states.into_iter().map(|(id, hit)| {
-                        ((instance.clone(), id), hit.map(|kind| (kind, None)))
-                    }));
+                    per_instance
+                },
+            ))
+            .await;
+            for per_instance in probe_results {
+                ownership.extend(per_instance);
+            }
+            // 异步查盘/查 WSL 返回后，在持有 `self.runtimes` 锁的同一临界区内原子快照活跃连接与 `owned_sessions`，
+            // 消除 `runtimes.insert` 与 `drop(_startup_lease)` 之间的非原子交接窗口，
+            // 同时核对同实例其他会话是否持有同 native_id（对齐 check_self_managed_occupancy）。
+            let saved_after = self.saved.read_snapshot();
+            let probe_epoch_after = {
+                let runtimes = self.runtimes.lock().await;
+                live_after = runtimes
+                    .iter()
+                    .filter(|(_, rt)| rt.client.is_live())
+                    .map(|(id, rt)| (id.clone(), rt.native_session_id.clone()))
+                    .collect();
+                lease_after = rows
+                    .iter()
+                    .filter_map(|row| {
+                        let row_id = row["id"].as_str()?;
+                        let inst_id = row["instanceId"].as_str().unwrap_or("");
+                        let native_id = row["nativeId"].as_str().unwrap_or("");
+                        Some((
+                            row_id.to_owned(),
+                            self.owned_sessions.check(Some(row_id), inst_id, native_id),
+                        ))
+                    })
+                    .collect();
+                self.read_occupancy_cache_epoch.load(Ordering::Acquire)
+            };
+            for (tid, sid) in &live_after {
+                if let Some(conv) = saved_after.conversations.get(tid) {
+                    live_owners_by_native
+                        .entry((conv.config.instance_id(), sid.clone()))
+                        .or_default()
+                        .push(tid.clone());
                 }
-                per_instance
-            },
-        ))
-        .await;
-        for per_instance in probe_results {
-            ownership.extend(per_instance);
-        }
-        // 异步查盘/查 WSL 返回后，在持有 `self.runtimes` 锁的同一临界区内原子快照活跃连接与 `owned_sessions`，
-        // 消除 `runtimes.insert` 与 `drop(_startup_lease)` 之间的非原子交接窗口，
-        // 同时核对同实例其他会话是否持有同 native_id（对齐 check_self_managed_occupancy）。
-        let saved_after = self.saved.read_snapshot();
-        let (live_after, lease_after, probe_epoch_after) = {
-            let runtimes = self.runtimes.lock().await;
-            let live_after: HashMap<String, String> = runtimes
-                .iter()
-                .filter(|(_, rt)| rt.client.is_live())
-                .map(|(id, rt)| (id.clone(), rt.native_session_id.clone()))
-                .collect();
-            let lease_after: HashMap<String, OwnedSessionCheck> = rows
-                .iter()
-                .filter_map(|row| {
-                    let row_id = row["id"].as_str()?;
+            }
+            drop(saved_after);
+            // 若批量探测期间发生过自托管租约切换（ABA 窗口，例如短暂 sync_discovered / fork_source / rewind），
+            // 仅对本批即将判为外部占用的极少数行做一次实时复核，防止把已结束的自身短暂租约留成误报。
+            if probe_epoch_after != probe_epoch_before {
+                for row in &rows {
+                    let row_id = row["id"].as_str().unwrap_or("");
                     let inst_id = row["instanceId"].as_str().unwrap_or("");
                     let native_id = row["nativeId"].as_str().unwrap_or("");
-                    Some((
-                        row_id.to_owned(),
-                        self.owned_sessions.check(Some(row_id), inst_id, native_id),
-                    ))
-                })
-                .collect();
-            let epoch = self.read_occupancy_cache_epoch.load(Ordering::Acquire);
-            (live_after, lease_after, epoch)
-        };
-        let mut live_owners_by_native: HashMap<(String, String), Vec<String>> = HashMap::new();
-        for (tid, sid) in &live_after {
-            if let Some(conv) = saved_after.conversations.get(tid) {
-                live_owners_by_native
-                    .entry((conv.config.instance_id(), sid.clone()))
-                    .or_default()
-                    .push(tid.clone());
+                    let lease_state = lease_after
+                        .get(row_id)
+                        .copied()
+                        .unwrap_or(OwnedSessionCheck::Unowned);
+                    let live_self = self_owned_before.contains(row_id)
+                        || live_after
+                            .get(row_id)
+                            .is_some_and(|sid| sid == native_id);
+                    let held_by_other_runtime = live_owners_by_native
+                        .get(&(inst_id.to_owned(), native_id.to_owned()))
+                        .is_some_and(|owners| owners.iter().any(|tid| tid != row_id));
+                    if !live_self
+                        && lease_state == OwnedSessionCheck::Unowned
+                        && !held_by_other_runtime
+                        && matches!(
+                            ownership.get(&(inst_id.to_owned(), native_id.to_owned())),
+                            Some(Some(_))
+                        )
+                        && let Some((config, _)) = instances.get(inst_id)
+                    {
+                        let rechecked = self
+                            .probe_external_occupancy(Some(row_id), config, native_id, true, "sidebar")
+                            .await;
+                        let value = match rechecked {
+                            ExternalOccupancy::Occupied => json!(true),
+                            ExternalOccupancy::Free => json!(false),
+                            ExternalOccupancy::Unknown => Value::Null,
+                        };
+                        aba_recheck_override.insert(row_id.to_owned(), value);
+                    }
+                }
             }
         }
-        drop(saved_after);
-        // 若批量探测期间发生过自托管租约切换（ABA 窗口，例如短暂 sync_discovered / fork_source / rewind），
-        // 仅对本批即将判为外部占用的极少数行做一次实时复核，防止把已结束的自身短暂租约留成误报。
-        let mut aba_recheck_override: HashMap<String, Value> = HashMap::new();
-        if probe_epoch_after != probe_epoch_before {
-            for row in &rows {
+        rows.sort_by_key(|row| std::cmp::Reverse(row["updatedAt"].as_u64().unwrap_or(0)));
+        for mut row in rows {
+            if include_occupancy {
                 let row_id = row["id"].as_str().unwrap_or("");
                 let inst_id = row["instanceId"].as_str().unwrap_or("");
                 let native_id = row["nativeId"].as_str().unwrap_or("");
@@ -608,85 +694,51 @@ impl Antigravity {
                 let held_by_other_runtime = live_owners_by_native
                     .get(&(inst_id.to_owned(), native_id.to_owned()))
                     .is_some_and(|owners| owners.iter().any(|tid| tid != row_id));
-                if !live_self
-                    && lease_state == OwnedSessionCheck::Unowned
-                    && !held_by_other_runtime
-                    && matches!(
-                        ownership.get(&(inst_id.to_owned(), native_id.to_owned())),
-                        Some(Some(_))
-                    )
-                    && let Some((config, _)) = instances.get(inst_id)
+                row["externalWriter"] = if live_self || lease_state == OwnedSessionCheck::OwnedByExempt
                 {
-                    let rechecked = self
-                        .probe_external_occupancy(Some(row_id), config, native_id, true, "sidebar")
-                        .await;
-                    let value = match rechecked {
-                        ExternalOccupancy::Occupied => json!(true),
-                        ExternalOccupancy::Free => json!(false),
-                        ExternalOccupancy::Unknown => Value::Null,
-                    };
-                    aba_recheck_override.insert(row_id.to_owned(), value);
-                }
-            }
-        }
-        rows.sort_by_key(|row| std::cmp::Reverse(row["updatedAt"].as_u64().unwrap_or(0)));
-        for mut row in rows {
-            let row_id = row["id"].as_str().unwrap_or("");
-            let inst_id = row["instanceId"].as_str().unwrap_or("");
-            let native_id = row["nativeId"].as_str().unwrap_or("");
-            let lease_state = lease_after
-                .get(row_id)
-                .copied()
-                .unwrap_or(OwnedSessionCheck::Unowned);
-            let live_self = self_owned_before.contains(row_id)
-                || live_after
-                    .get(row_id)
-                    .is_some_and(|sid| sid == native_id);
-            let held_by_other_runtime = live_owners_by_native
-                .get(&(inst_id.to_owned(), native_id.to_owned()))
-                .is_some_and(|owners| owners.iter().any(|tid| tid != row_id));
-            row["externalWriter"] = if live_self || lease_state == OwnedSessionCheck::OwnedByExempt
-            {
-                json!(false)
-            } else if held_by_other_runtime {
-                self.record_external_occupancy_hit(
-                    "sidebar",
-                    Some(row_id),
-                    inst_id,
-                    native_id,
-                    "other_runtime",
-                    None,
-                );
-                json!(true)
-            } else if lease_state == OwnedSessionCheck::OwnedByOther {
-                self.record_external_occupancy_hit(
-                    "sidebar",
-                    Some(row_id),
-                    inst_id,
-                    native_id,
-                    "other_owned_lease",
-                    None,
-                );
-                json!(true)
-            } else if let Some(overridden) = aba_recheck_override.get(row_id) {
-                overridden.clone()
-            } else {
-                match ownership.get(&(inst_id.to_owned(), native_id.to_owned())) {
-                    Some(Some((hit_kind, os_error))) => {
-                        self.record_external_occupancy_hit(
-                            "sidebar",
-                            Some(row_id),
-                            inst_id,
-                            native_id,
-                            hit_kind,
-                            *os_error,
-                        );
-                        json!(true)
+                    json!(false)
+                } else if held_by_other_runtime {
+                    self.record_external_occupancy_hit(
+                        "sidebar",
+                        Some(row_id),
+                        inst_id,
+                        native_id,
+                        "other_runtime",
+                        None,
+                    );
+                    json!(true)
+                } else if lease_state == OwnedSessionCheck::OwnedByOther {
+                    self.record_external_occupancy_hit(
+                        "sidebar",
+                        Some(row_id),
+                        inst_id,
+                        native_id,
+                        "other_owned_lease",
+                        None,
+                    );
+                    json!(true)
+                } else if let Some(overridden) = aba_recheck_override.get(row_id) {
+                    overridden.clone()
+                } else {
+                    match ownership.get(&(inst_id.to_owned(), native_id.to_owned())) {
+                        Some(Some((hit_kind, os_error))) => {
+                            self.record_external_occupancy_hit(
+                                "sidebar",
+                                Some(row_id),
+                                inst_id,
+                                native_id,
+                                hit_kind,
+                                *os_error,
+                            );
+                            json!(true)
+                        }
+                        Some(None) => json!(false),
+                        None => Value::Null,
                     }
-                    Some(None) => json!(false),
-                    None => Value::Null,
-                }
-            };
+                };
+            } else {
+                row["externalWriter"] = Value::Null;
+            }
             // 对齐 Claude 侧栏项目映射：先把历史/启动期写入的 desktopProjectId / serverProjectId 等规范化为当前 project.id，
             // 若仍未命中当前任一项目再按 cwd 回退归组，防止项目视图漏挂。
             if let Some(project) = sidebar["projects"]

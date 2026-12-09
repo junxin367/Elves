@@ -721,7 +721,7 @@ async fn discovery_fixture_response(
         .await = DiscoveryState {
         config: Some(WslConfig::default()),
         process: Some(process),
-        checked: None,
+        ..Default::default()
     };
     calls
 }
@@ -4840,4 +4840,90 @@ async fn add_known_instances_hides_renamed_or_removed_wsl_distributions() {
         .find(|item| item.id == "claude:local")
         .expect("本机默认 Claude 槽位应保留");
     assert_eq!(local_claude.status, "已有会话，环境暂未检测到");
+}
+
+#[tokio::test]
+async fn stopped_wsl_skips_claude_discovery_and_sidebar_holders_and_idle_reclaim_closes_readers() {
+    let (_dir, service, _) = fixture();
+    service.test_skip_holders.store(false, Ordering::Relaxed);
+    *service.test_running_wsl.lock().unwrap() = Some(Vec::new());
+
+    let wsl_cfg = WslConfig {
+        distribution: "StoppedClaudeWsl".into(),
+        user: "elves-test".into(),
+        executable: "/home/elves-test/.local/bin/claude".into(),
+    };
+    let sidebar = json!({"recent":[],"pinnedThreads":[],"projects":[]});
+
+    service
+        .discover_in(&wsl_cfg, &sidebar)
+        .await
+        .expect("已停止 WSL 跳过 Claude 发现不得报错");
+    let disc_slot = service.discovery_state(&wsl_cfg).await.unwrap();
+    assert!(
+        disc_slot.lock().await.process.is_none(),
+        "已停止 WSL 跳过发现后不得启动常驻 claude-shared.py 慢通道"
+    );
+
+    let native_id = "38515c78-cbe6-4961-b5b0-6ee76e81876c".to_owned();
+    let writers = service
+        .external_writers_for_sidebar(&wsl_cfg, &[native_id.clone()])
+        .await
+        .expect("已停止 WSL 侧栏占用查询必须直接短路成功");
+    assert_eq!(writers.get(&native_id), Some(&false));
+    let fast_slot = service.fast_reader_state(&wsl_cfg).await.unwrap();
+    assert!(
+        fast_slot.lock().await.process.is_none(),
+        "已停止 WSL 侧栏占用短路后不得启动常驻 claude-shared.py 快通道"
+    );
+
+    // 验证空闲回收会释放长时间未使用的 WSL 慢/快读取器并置 live=false。
+    let (writer_a, _rx_a) = mpsc::channel(1);
+    let (writer_b, _rx_b) = mpsc::channel(1);
+    let proc_disc = Arc::new(Process {
+        _child: Mutex::new(None),
+        writer: writer_a,
+        channel: Arc::new(Channel {
+            live: AtomicBool::new(true),
+            generation: "test-disc".into(),
+            pending: Mutex::new(HashMap::new()),
+        }),
+        shared: true,
+        initialization: json!({}),
+        stateless_reader: true,
+        catalog_epoch: 0,
+    });
+    let proc_fast = Arc::new(Process {
+        _child: Mutex::new(None),
+        writer: writer_b,
+        channel: Arc::new(Channel {
+            live: AtomicBool::new(true),
+            generation: "test-fast".into(),
+            pending: Mutex::new(HashMap::new()),
+        }),
+        shared: true,
+        initialization: json!({}),
+        stateless_reader: true,
+        catalog_epoch: 0,
+    });
+    {
+        let mut s = disc_slot.lock().await;
+        s.config = Some(wsl_cfg.clone());
+        s.process = Some(proc_disc.clone());
+        s.last_used_at = Some(Instant::now() - Duration::from_secs(20 * 60));
+    }
+    {
+        let mut s = fast_slot.lock().await;
+        s.config = Some(wsl_cfg.clone());
+        s.process = Some(proc_fast.clone());
+        s.last_used_at = Some(Instant::now() - Duration::from_secs(20 * 60));
+    }
+    let reclaimed = service
+        .reclaim_idle_native_readers(Duration::from_secs(15 * 60))
+        .await;
+    assert_eq!(reclaimed, 2);
+    assert!(!proc_disc.channel.live.load(Ordering::Acquire));
+    assert!(!proc_fast.channel.live.load(Ordering::Acquire));
+    assert!(disc_slot.lock().await.process.is_none());
+    assert!(fast_slot.lock().await.process.is_none());
 }

@@ -121,6 +121,10 @@ impl Claude {
         if self.test_skip_holders.load(Ordering::Relaxed) {
             return Ok(ids.iter().cloned().map(|id| (id, false)).collect());
         }
+        // 已停止的 WSL 发行版不可能存在外部进程占锁：直接返回全部未占用，绝不为侧栏轮询冷启 WSL 或拉起快通道读取器。
+        if !config.is_local() && !self.is_wsl_running(config).await {
+            return Ok(ids.iter().cloned().map(|id| (id, false)).collect());
+        }
         let own = self.own_holder_markers(config).await?;
         let reader = self.native_fast_reader(config).await?;
         let response = reader.control(json!({

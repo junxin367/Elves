@@ -176,7 +176,125 @@ impl CodexHarness {
         Ok(all)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn sidebar(&self) -> anyhow::Result<Value> {
+        self.sidebar_with_options(true).await
+    }
+
+    /// 托盘后台未读角标轮询专用纯内存侧栏聚合：
+    /// 绝不启动引擎、绝不发起 `thread/list`/`project/list`/外部占用 RPC、绝不重读 `.codex-global-state.json`，
+    /// 避免后台 60s 角标轮询打断 Codex 阶段 2 的 10 分钟私有服务全空闲换代计时。
+    pub(super) async fn sidebar_lightweight(&self) -> anyhow::Result<Value> {
+        let (rows, complete) = self.catalog.cached_snapshot().await;
+        let (thread_pins, preferences, active_queue_threads, stored_persistent_sides) = {
+            let snap = self.store_read();
+            (
+                snap.0.thread_pins.clone(),
+                snap.0.preferences.clone(),
+                snap.0.active_queue_thread_ids(),
+                snap.0.persistent_sides.clone(),
+            )
+        };
+        let projection = self.projection.read().await;
+        let mut side_ids = Vec::new();
+        let mut side_parents = serde_json::Map::new();
+        let mut unread_sides = Vec::new();
+        let mut side_attention = std::collections::HashMap::<String, Value>::new();
+        let mut seen_sides = std::collections::HashSet::<String>::new();
+        for (id, side) in &stored_persistent_sides {
+            if projection.is_deleted(id) || !seen_sides.insert(id.clone()) {
+                continue;
+            }
+            side_ids.push(id.clone());
+            side_parents.insert(id.clone(), json!(side.parent));
+        }
+        for (id, parent) in &projection.persistent_sides {
+            if projection.is_deleted(id) || !seen_sides.insert(id.clone()) {
+                continue;
+            }
+            side_ids.push(id.clone());
+            side_parents.insert(id.clone(), json!(parent));
+        }
+        for (id, side) in &projection.sides.threads {
+            if side.closed {
+                continue;
+            }
+            let summary = projection.thread(id, side.view()?);
+            let active = summary["priority"]["active"] == true;
+            let waiting = summary["priority"]["attentionState"] == "waiting";
+            let unread = side.unread && !active && !waiting;
+            let has_active_queue = !side.expired && !side.closing && side.queue.has_active_queue(id);
+            if seen_sides.insert(id.clone()) {
+                side_ids.push(id.clone());
+                side_parents.insert(id.clone(), json!(side.parent));
+            }
+            if unread {
+                unread_sides.push(json!({"id":id,"parentThreadId":side.parent}));
+            }
+            let flags = side_attention
+                .entry(side.parent.clone())
+                .or_insert_with(|| json!({"active":false,"waiting":false,"unread":false}));
+            flags["active"] = json!(flags["active"] == true || active);
+            flags["waiting"] = json!(flags["waiting"] == true || waiting);
+            merge_side_waiting_kinds(flags, &summary, waiting);
+            flags["unread"] = json!(flags["unread"] == true || unread);
+            flags["error"] = json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
+            flags["activeQueue"] = json!(flags["activeQueue"] == true || has_active_queue);
+        }
+        let mut recent = Vec::new();
+        for row in rows {
+            let raw_id = row["id"].as_str().unwrap_or("");
+            if raw_id.is_empty() || projection.is_deleted(raw_id) || seen_sides.contains(raw_id) {
+                continue;
+            }
+            let Ok(mut thread) = normalize_thread(&row) else {
+                continue;
+            };
+            thread["projectId"] = Value::Null;
+            thread["pinned"] = json!(thread_pins.contains(raw_id));
+            thread = projection.thread(raw_id, thread);
+            thread["externalWriter"] = Value::Null;
+            thread["hasActiveQueue"] = json!(active_queue_threads.contains(raw_id));
+            if let Some(attention) = side_attention.get(raw_id) {
+                thread["sideThreadAttention"] = attention.clone();
+            }
+            recent.push(thread);
+        }
+        drop(projection);
+        let pins: Vec<_> = recent
+            .iter()
+            .filter(|t| t["pinned"] == true)
+            .cloned()
+            .collect();
+        let preferences = if preferences.is_object() {
+            preferences
+        } else {
+            json!({"mode":"project","chats":"updated_at","projects":"updated_at","pinned":"manual"})
+        };
+        Ok(json!({
+            "ok": true,
+            "nativeBridge": "harness",
+            "complete": complete,
+            "projects": [],
+            "recent": recent,
+            "pinnedThreads": pins,
+            "pinnedThreadsComplete": complete,
+            "nextCursor": null,
+            "sideThreadIds": side_ids,
+            "sideThreadParents": side_parents,
+            "projectPreferencesWarning": Value::Null,
+            "sideThreadsComplete": true,
+            "sideThreadsError": Value::Null,
+            "unreadSideThreads": unread_sides,
+            "creationAvailable": true,
+            "preferences": preferences,
+        }))
+    }
+
+    pub(super) async fn sidebar_with_options(
+        &self,
+        include_occupancy: bool,
+    ) -> anyhow::Result<Value> {
         // 会话与项目互不依赖；首屏只等最近一页，后续目录由服务后台补齐。
         let ((mut rows, complete), project_rows, native_pins, (desktop, project_warning)) = tokio::try_join!(
             self.catalog.snapshot(&self.runtime, &self.projection),
@@ -261,10 +379,20 @@ impl CodexHarness {
             rows.extend(pins);
         }
         let owned = self.loaded.lock().await.clone();
-        let ownership = self.runtime.external_thread_writers(
-            rows.iter().filter_map(|row| row["id"].as_str().map(str::to_owned)).collect(),
-            &owned,
-        ).await.unwrap_or_default();
+        // 托盘后台未读角标等轻量侧栏读取跳过外部写入者探测，避免后台周期扫描进程句柄。
+        let ownership = if include_occupancy {
+            self.runtime
+                .external_thread_writers(
+                    rows.iter()
+                        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                        .collect(),
+                    &owned,
+                )
+                .await
+                .unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
         let mut recent = Vec::new();
         let (persistent, persistent_errors) = self.persistent_sidebar_rows().await;
         // 用户要求三端会话列表统一显示已确认的后台任务终端图标：

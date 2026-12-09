@@ -75,6 +75,12 @@ impl Drop for Catalog {
 }
 
 impl Catalog {
+    /// 纯内存只读快照（供托盘后台轻量角标轮询使用）：不连接或启动引擎、不发 `thread/list` RPC、不触发后台刷新。
+    pub async fn cached_snapshot(&self) -> (Vec<Value>, bool) {
+        let state = self.state.lock().await;
+        (state.rows.values().cloned().collect(), state.complete)
+    }
+
     pub async fn snapshot(
         self: &Arc<Self>,
         runtime: &Arc<Runtime>,
