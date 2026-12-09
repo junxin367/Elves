@@ -6,6 +6,8 @@ import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.net.ConnectivityManager;
@@ -80,6 +82,7 @@ public final class MainActivity extends Activity {
     private static final String DEVICE_COOKIE = "elves_device=";
     private static final String ZROK_HEADER = "skip_zrok_interstitial";
     private static final int FILE_CHOOSER_REQUEST = 4107;
+    private static final String LOGIN_LOGO_ASSET_PATH = "/icons/elves-login-logo.png";
     private static final long READY_TIMEOUT_MS = 15_000L;
     private static final long UPDATE_CHECK_INTERVAL_MS = 15L * 60L * 1000L;
     private static final long MAX_ATTACHMENT_BYTES = 512L * 1024L * 1024L;
@@ -440,12 +443,41 @@ public final class MainActivity extends Activity {
 
     private View buildLoginView(String message) {
         LoginView login = new LoginView(this, haptics);
-        login.setInitialValues(sessionStore.getOrigin(), message);
+        String savedOrigin = sessionStore.getOrigin();
+        login.setInitialValues(savedOrigin, message);
+        loadSyncedLoginLogo(login, savedOrigin);
         login.setOnSubmit(() -> authenticate(login));
         login.setOnExport(() -> exportDiagnostics(
             () -> !isFinishing() && !isDestroyed() && webView == null, null, null
         ));
         return login;
+    }
+
+    // 用户要求 Android 原生登录页 Logo 跟随远端资源包自动同步；在后台线程读取已校验的本地缓存并解码，避免阻塞主线程。
+    private void loadSyncedLoginLogo(LoginView login, String savedOrigin) {
+        if (savedOrigin == null || savedOrigin.trim().isEmpty()) {
+            return;
+        }
+        final long generation = connectionGeneration.get();
+        ResourceStore.Cancellation cancellation = new ResourceStore.Cancellation(
+            () -> !isFinishing() && !isDestroyed() && connectionGeneration.get() == generation
+        );
+        background.execute(() -> {
+            byte[] bytes = resourceStore.readCachedAssetBytes(savedOrigin, LOGIN_LOGO_ASSET_PATH, cancellation);
+            if (bytes == null || cancellation.isCancelled()) {
+                return;
+            }
+            Bitmap decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+            if (decoded == null || cancellation.isCancelled()) {
+                return;
+            }
+            mainHandler.post(() -> {
+                if (!isFinishing() && !isDestroyed() && connectionGeneration.get() == generation
+                    && login.isAttachedToWindow()) {
+                    login.setBrandLogo(decoded);
+                }
+            });
+        });
     }
 
     private void authenticate(LoginView login) {

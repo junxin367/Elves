@@ -25,7 +25,8 @@ const maximumOptionalInterruptions = 2;
 const deferredResourcePaths = new Set([
   "/markdown-renderer.js", "/vendor/marked.esm.js", "/vendor/dompurify.esm.js",
   "/vendor/mermaid.esm.js", "/manifest.webmanifest",
-  "/icons/elves-pwa-192.png", "/icons/elves-pwa-512.png", "/icons/elves-apple-touch-icon.png"
+  "/icons/elves-pwa-192.png", "/icons/elves-pwa-512.png", "/icons/elves-apple-touch-icon.png",
+  "/icons/elves-login-logo.png"
 ]);
 const criticalResourceOrder = [
   "/", "/style.css", "/platform.js", "/pwa.js", "/markdown.js", "/app.js",

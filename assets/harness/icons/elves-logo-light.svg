@@ -1,18 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img">
 <defs>
-<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FAFCFF"/><stop offset="52%" stop-color="#EFF4FF"/><stop offset="100%" stop-color="#E6E9FB"/></linearGradient>
-<linearGradient id="upper" x1="0.08" y1="0.05" x2="0.95" y2="0.95"><stop offset="0%" stop-color="#22D3EE"/><stop offset="46%" stop-color="#3B82F6"/><stop offset="100%" stop-color="#6366F1"/></linearGradient>
-<linearGradient id="lower" x1="0.1" y1="0.95" x2="0.9" y2="0.1"><stop offset="0%" stop-color="#818CF8"/><stop offset="54%" stop-color="#6366F1"/><stop offset="100%" stop-color="#4338CA"/></linearGradient>
-<linearGradient id="mid" x1="0" y1="0.5" x2="1" y2="0.5"><stop offset="0%" stop-color="#14B8A6"/><stop offset="100%" stop-color="#0EA5E9"/></linearGradient>
+<linearGradient id="lower" x1="0.05" y1="0.94" x2="0.94" y2="0.12"><stop offset="0%" stop-color="#C026D3"/><stop offset="40%" stop-color="#6D28D9"/><stop offset="100%" stop-color="#312E81"/></linearGradient>
+<linearGradient id="mid" x1="0" y1="0.5" x2="1" y2="0.5"><stop offset="0%" stop-color="#0D9488"/><stop offset="55%" stop-color="#06B6D4"/><stop offset="100%" stop-color="#2563EB"/></linearGradient>
+<linearGradient id="core" x1="0" y1="0.5" x2="1" y2="0.5"><stop offset="0%" stop-color="#CCFBF1" stop-opacity="0.28"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.40"/></linearGradient>
+<linearGradient id="upper" x1="0.04" y1="0.06" x2="0.94" y2="0.94"><stop offset="0%" stop-color="#10B981"/><stop offset="44%" stop-color="#0EA5E9"/><stop offset="100%" stop-color="#2563EB"/></linearGradient>
 </defs>
-<g id="bg-plate">
-<rect x="0" y="0" width="1024" height="1024" rx="224" fill="url(#bg)"/>
-<rect x="12" y="12" width="1000" height="1000" rx="212" fill="none" stroke="#C7D2FE" stroke-opacity="0.85" stroke-width="6"/>
-</g>
-<!-- 用户要求 Logo 光学水平居中：前景五条路径整体 X +22px（左留白 226px、主图形中心 521、全前景质心 503.5，兼顾 Android 66dp 安全圆边界）；须与 elves-logo.svg 保持坐标一致。 -->
-<path id="mark-lower" d="M 286 662 L 522 662 L 686 498 C 708 476 744 476 766 498 L 786 518 C 806 538 806 570 786 590 L 606 770 C 586 790 560 800 532 800 L 286 800 C 253 800 226 773 226 740 L 226 722 C 226 689 253 662 286 662 Z" fill="url(#lower)"/>
-<path id="mark-fold" d="M 638 546 L 754 488 L 790 524 L 702 612 Z" fill="#312E81" opacity="0.2"/>
-<path id="mark-upper" d="M 286 224 L 532 224 C 560 224 586 234 606 254 L 796 444 C 824 472 824 518 796 546 L 770 572 C 750 592 718 592 698 572 L 522 362 L 286 362 C 253 362 226 335 226 302 L 226 284 C 226 251 253 224 286 224 Z" fill="url(#upper)"/>
-<path id="mark-mid" d="M 284 454 L 516 454 C 532 454 547 460 558 472 L 588 502 C 594 508 594 518 588 524 L 558 554 C 547 566 532 572 516 572 L 284 572 C 252 572 226 546 226 514 L 226 512 C 226 480 252 454 284 454 Z" fill="url(#mid)"/>
-<path id="mark-star" d="M 784 208 C 792 250 796 254 838 262 C 796 270 792 274 784 316 C 776 274 772 270 730 262 C 772 254 776 250 784 208 Z" fill="#4F46E5"/>
+<!-- 用户选定「无底板·蝶翼折光琉璃」浅色配对版并要求在 App 中光学居中：提高浅底饱和度与描边对比度，整体 X +30px，须与 elves-logo.svg 保持坐标一致。 -->
+<path id="mark-lower" d="M 234 754 L 368 754 C 446 754 496 756 548 704 L 802 450 A 88 88 0 0 1 926 574 L 646 850 C 540 956 334 960 140 932 C 116 929 102 918 112 892 L 138 828 C 158 780 188 754 234 754 Z" fill="url(#lower)" fill-opacity="0.94" stroke="#A855F7" stroke-opacity="0.28" stroke-width="9"/>
+<path id="mark-mid" d="M 208 432 L 486 432 C 534 432 578 450 614 484 L 636 502 Q 648 512 636 522 L 614 540 C 578 574 534 592 486 592 L 208 592 A 80 80 0 0 1 208 432 Z" fill="url(#mid)" fill-opacity="0.94" stroke="#0EA5E9" stroke-opacity="0.34" stroke-width="8"/>
+<path id="mark-core" d="M 218 462 L 474 462 C 512 462 548 476 580 502 Q 590 512 580 522 C 548 548 512 562 474 562 L 218 562 A 50 50 0 0 1 218 462 Z" fill="url(#core)"/>
+<path id="mark-upper" d="M 140 92 C 334 64 540 68 646 174 L 926 450 A 88 88 0 0 1 802 574 L 548 320 C 496 268 446 270 368 270 L 234 270 C 188 270 158 244 138 196 L 112 132 C 102 106 116 95 140 92 Z" fill="url(#upper)" fill-opacity="0.82" stroke="#0284C7" stroke-opacity="0.42" stroke-width="9"/>
 </svg>

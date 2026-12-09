@@ -115,22 +115,21 @@ body {
   border-right: 1px solid var(--line);
 }
 
+/* 品牌 Logo 已升级为无底板蝶翼折光琉璃，去掉旧方框描边避免套娃感，改用贴合图形轮廓的柔和投影。 */
 .about-brand-tile {
   display: grid;
   place-items: center;
   width: 76px;
   height: 76px;
-  border-radius: 18px;
-  overflow: hidden;
   flex-shrink: 0;
-  box-shadow: 0 0 0 1px var(--logo-ring), 0 8px 24px var(--logo-glow);
 }
 
 .about-brand-tile .brand-icon {
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  filter: drop-shadow(0 8px 18px var(--logo-glow));
 }
 
 .about-rail-meta {

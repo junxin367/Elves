@@ -1,5 +1,6 @@
-// 用户指定双主题品牌源：elves-logo.svg（深色主版，方案 A 星翼终端）与 elves-logo-light.svg（浅色配对，方案 A2 晴空琉璃）。
-// 网页与桌面界面按当前主题切换深浅 SVG；Windows / PWA / Apple touch / Android 单图标默认使用深色主版派生，Android 浅色登录页使用浅色配对版。
+// 用户指定双主题无底板品牌源：elves-logo.svg（深色主版，蝶翼折光琉璃，光学居中 X +30px）与 elves-logo-light.svg（浅色配对）。
+// Windows 桌面端（主程序与代理管理器）、网页与桌面界面直接使用无底板满幅图形；
+// PWA / Apple touch 由本脚本自动合成深色圆角/全铺底板；Android 自适应前景缩放至 54% 严格落入 66dp 安全圆，浅色登录页使用浅色无底板版。
 import { readFile, writeFile, mkdir, copyFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -31,6 +32,10 @@ function png(value, size) {
   }).render().asPng();
 }
 
+function innerSvg(svgText) {
+  return svgText.replace(/^[\s\S]*?<svg\b[^>]*>/, "").replace(/<\/svg>\s*$/, "");
+}
+
 function sourceTag(svgText, tag, attribute) {
   const matches = [...svgText.matchAll(new RegExp(`<${tag}\\b[^>]*>`, "g"))]
     .map(match => match[0]).filter(value => value.includes(attribute));
@@ -38,35 +43,57 @@ function sourceTag(svgText, tag, attribute) {
   return matches[0];
 }
 
-function monochrome(svgText) {
-  // 方案 A 单色剪影：下折翼降不透明度保留折纸层次，上折翼、中枢光刃与星芒保持纯白实心。
-  const lower = sourceTag(svgText, "path", 'id="mark-lower"')
-    .replace(/fill="[^"]*"/, 'fill="white" opacity="0.72"');
-  const upper = sourceTag(svgText, "path", 'id="mark-upper"')
-    .replace(/fill="[^"]*"/, 'fill="white"');
-  const mid = sourceTag(svgText, "path", 'id="mark-mid"')
-    .replace(/fill="[^"]*"/, 'fill="white"');
-  const star = sourceTag(svgText, "path", 'id="mark-star"')
-    .replace(/fill="[^"]*"/, 'fill="white"');
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-    ${lower}${upper}${mid}${star}</svg>`;
+function cleanMonoShape(tag, fillOpacity) {
+  return tag
+    .replace(/\s*fill="[^"]*"/g, "")
+    .replace(/\s*fill-opacity="[^"]*"/g, "")
+    .replace(/\s*stroke="[^"]*"/g, "")
+    .replace(/\s*stroke-opacity="[^"]*"/g, "")
+    .replace(/\s*stroke-width="[^"]*"/g, "")
+    .replace(/\s*\/>$/, ` fill="white"${fillOpacity ? ` fill-opacity="${fillOpacity}"` : ""}/>`);
 }
 
-function stripBgPlate(svgText) {
-  // Android 自适应图标前景不保留圆角外框，避免在圆形/泪滴裁切下出现双层套框，由 launcher_background 提供统一深底。
-  return svgText.replace(/<g id="bg-plate">[\s\S]*?<\/g>/, "");
+function monochrome(svgText) {
+  // 蝶翼折光琉璃单色剪影：下翼降不透明度保留叠翼层次，中枢羽刃与上翼保持纯白实心。
+  const lower = cleanMonoShape(sourceTag(svgText, "path", 'id="mark-lower"'), "0.68");
+  const mid = cleanMonoShape(sourceTag(svgText, "path", 'id="mark-mid"'));
+  const upper = cleanMonoShape(sourceTag(svgText, "path", 'id="mark-upper"'));
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+    ${lower}${mid}${upper}</svg>`;
+}
+
+function centeredScale(value, scale) {
+  const offset = +(512 * (1 - scale)).toFixed(2);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+    <g transform="translate(${offset} ${offset}) scale(${scale})">${innerSvg(value)}</g></svg>`;
 }
 
 function adaptive(value) {
-  // Android 前景画布为 108dp；缩放到 75% 后，主图形（约 60% 画布）落在 66dp 安全区域内。
-  // 外围由 launcher_background（#0B1026）补齐；这里必须与 Android 的背景色和两个 adaptive-icon XML 同步。
-  const body = value.replace(/^[\s\S]*?<svg\b[^>]*>/, "").replace(/<\/svg>\s*$/, "");
+  // 无底板主图形占 1024 画布约 86%（最远角距中心约 552px）；缩放到 54% 后最大半径约 298px，
+  // 严格落在 Android 108dp 自适应图标 66dp 安全圆（半径 313px）内且保持光学居中，外围由 launcher_background（#0B1026）补齐。
+  return centeredScale(value, 0.54);
+}
+
+function withDarkPlate(value, { rx = 224, scale = 0.72 } = {}) {
+  // PWA 与 iOS Apple Touch Icon（iOS 不透明全铺由系统裁圆角）自动合成深邃靛青底板，保持与移动端图标语言统一。
+  const offset = +(512 * (1 - scale)).toFixed(2);
+  const border = rx > 0
+    ? `<rect x="14" y="14" width="996" height="996" rx="${Math.max(0, rx - 12)}" fill="none" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="4"/>`
+    : "";
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-    <g transform="translate(128 128) scale(0.75)">${body}</g></svg>`;
+    <defs>
+      <linearGradient id="plate-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0E1738"/><stop offset="52%" stop-color="#0B1026"/><stop offset="100%" stop-color="#19133B"/></linearGradient>
+      <radialGradient id="plate-glow" cx="30%" cy="18%" r="72%"><stop offset="0%" stop-color="#38BDF8" stop-opacity="0.26"/><stop offset="55%" stop-color="#6366F1" stop-opacity="0.08"/><stop offset="100%" stop-color="#0B1026" stop-opacity="0"/></radialGradient>
+    </defs>
+    <rect x="0" y="0" width="1024" height="1024" rx="${rx}" fill="url(#plate-bg)"/>
+    <rect x="0" y="0" width="1024" height="1024" rx="${rx}" fill="url(#plate-glow)"/>
+    ${border}
+    <g transform="translate(${offset} ${offset}) scale(${scale})">${innerSvg(value)}</g>
+  </svg>`;
 }
 
 function ico(svgText) {
-  // Windows 窗口、托盘、任务栏与安装程序共享同一 ICO，包含小图标及高 DPI 尺寸，不能仅封装单张 256px 图片。
+  // Windows 窗口、托盘、任务栏与安装程序共享同一无底板满幅 ICO，包含小图标及高 DPI 尺寸，不能仅封装单张 256px 图片。
   const sizes = [16, 20, 24, 32, 48, 64, 128, 256];
   const frames = sizes.map(size => png(svgText, size));
   const header = Buffer.alloc(6 + sizes.length * 16);
@@ -87,14 +114,18 @@ function ico(svgText) {
 
 const appIconPng = png(darkSvg, 256);
 const appIconIco = ico(darkSvg);
+const pwaSvg = withDarkPlate(darkSvg, { rx: 224, scale: 0.72 });
+const appleTouchSvg = withDarkPlate(darkSvg, { rx: 0, scale: 0.72 });
 
 for (const [path, bytes] of [
   ["apps/elves/src-tauri/icons/elves-app-icon.png", appIconPng],
   ["apps/elves-manager/src-tauri/icons/icon.png", appIconPng],
-  ["assets/harness/icons/elves-pwa-192.png", png(darkSvg, 192)],
-  ["assets/harness/icons/elves-pwa-512.png", png(darkSvg, 512)],
-  ["assets/harness/icons/elves-apple-touch-icon.png", png(darkSvg, 180)],
-  // Android 原生登录页为纯白浅色界面（login_background=#FFFFFF），使用浅色 A2 配对版保持视觉协调。
+  ["assets/harness/icons/elves-pwa-192.png", png(pwaSvg, 192)],
+  ["assets/harness/icons/elves-pwa-512.png", png(pwaSvg, 512)],
+  ["assets/harness/icons/elves-apple-touch-icon.png", png(appleTouchSvg, 180)],
+  // 用户要求 Android 原生登录页 Logo 可跟随远端资源包自动同步；由 Harness 随静态资源分发，供 ResourceStore 本地校验加载。
+  ["assets/harness/icons/elves-login-logo.png", png(lightSvg, 256)],
+  // Android 原生登录页为纯白浅色界面（login_background=#FFFFFF），内置兜底图与远端同步图同源。
   ["apps/elves-android/app/src/main/res/drawable-nodpi/elves_login_logo.png", png(lightSvg, 512)],
 ]) {
   await save(path, bytes);
@@ -105,6 +136,6 @@ await copyFile(darkSource, resolve(root, "apps/elves/web/elves-startup-logo.svg"
 await copyFile(lightSource, resolve(root, "apps/elves/web/elves-startup-logo-light.svg"));
 await copyFile(darkSource, resolve(root, "apps/elves/web/elves-about-logo.svg"));
 await copyFile(lightSource, resolve(root, "apps/elves/web/elves-about-logo-light.svg"));
-await save("apps/elves-android/app/src/main/res/drawable-nodpi/elves_launcher_foreground.png", png(adaptive(stripBgPlate(darkSvg)), 1024));
+await save("apps/elves-android/app/src/main/res/drawable-nodpi/elves_launcher_foreground.png", png(adaptive(darkSvg), 1024));
 await save("apps/elves-android/app/src/main/res/drawable-nodpi/elves_launcher_monochrome.png", png(adaptive(monochrome(darkSvg)), 1024));
-console.log("已从双主题品牌 SVG 生成 Windows（主程序与代理管理器）、PWA、Apple touch、Android 图标及深浅启动/关于页 SVG。");
+console.log("已从双主题无底板品牌 SVG 生成 Windows（主程序与代理管理器）、PWA、Apple touch、Android 图标及深浅启动/关于页 SVG。");

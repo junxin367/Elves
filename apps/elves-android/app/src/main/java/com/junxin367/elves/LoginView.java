@@ -1,6 +1,7 @@
 package com.junxin367.elves;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.text.method.PasswordTransformationMethod;
@@ -21,6 +22,7 @@ final class LoginView extends ScrollView {
     final TextView status;
     private final Button connect;
     private final ImageButton keyVisibility;
+    private final ImageView brandLogo;
     private final LinearLayout panel;
     private boolean busy;
     private boolean keyVisible;
@@ -34,6 +36,7 @@ final class LoginView extends ScrollView {
         setBackgroundColor(context.getColor(R.color.login_background));
         View.inflate(context, R.layout.view_login, this);
         panel = findViewById(R.id.login_panel);
+        brandLogo = findViewById(R.id.login_brand_logo);
         originInput = findViewById(R.id.login_origin);
         keyInput = findViewById(R.id.login_key);
         // 访问密钥不进入 Activity 的页面恢复状态。
@@ -104,6 +107,13 @@ final class LoginView extends ScrollView {
         originInput.setText(savedOrigin);
         status.setText(message);
         status.setVisibility(message == null ? View.INVISIBLE : View.VISIBLE);
+    }
+
+    // 用户要求原生登录页 Logo 跟随远端资源包自动更新；未命中远端缓存或解码失败时保留 APK 内置兜底图。
+    void setBrandLogo(Bitmap bitmap) {
+        if (bitmap != null && brandLogo != null) {
+            brandLogo.setImageBitmap(bitmap);
+        }
     }
 
     void setOnSubmit(Runnable action) {

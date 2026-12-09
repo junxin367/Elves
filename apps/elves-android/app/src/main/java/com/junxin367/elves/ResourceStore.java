@@ -184,6 +184,78 @@ final class ResourceStore {
             .commit();
     }
 
+    // 用户要求原生登录页 Logo 跟随远端资源包自动同步；只读校验已缓存的更新版本（revision 严格大于 APK 内置版本），
+    // 不改变 active/trial 状态、不发起网络请求，无更新或校验失败时返回 null 由界面回退到 APK 内置图。
+    byte[] readCachedAssetBytes(String origin, String route, Cancellation cancellation) {
+        if (origin == null || origin.trim().isEmpty() || route == null || route.isEmpty()) {
+            return null;
+        }
+        final String normalized;
+        try {
+            normalized = ServiceOrigin.normalize(origin);
+        } catch (IllegalArgumentException invalidOrigin) {
+            return null;
+        }
+        final String pending;
+        final String active;
+        synchronized (this) {
+            String prefix = prefix(normalized);
+            pending = preferences.getString(prefix + "pending", "");
+            active = preferences.getString(prefix + "active", BUILTIN);
+        }
+        long bundledRevision = -1L;
+        try {
+            bundledRevision = loadSnapshot(normalized, BUILTIN, cancellation, false).manifest.revision;
+        } catch (CancelledException cancelled) {
+            return null;
+        } catch (IOException ignored) {
+            // APK 内置清单不可读时仍尝试读取已校验的远端缓存。
+        }
+        String[] candidates = new String[] { pending, active };
+        for (String version : candidates) {
+            if (version == null || version.isEmpty() || BUILTIN.equals(version)) {
+                continue;
+            }
+            try {
+                cancellation.check();
+                Snapshot candidate = loadSnapshot(normalized, version, cancellation, false);
+                if (bundledRevision >= 0 && candidate.manifest.revision <= bundledRevision) {
+                    continue;
+                }
+                ResourceManifest.Entry entry = candidate.manifest.byPath.get(route);
+                if (entry == null || entry.size <= 0 || entry.size > 2L * 1024L * 1024L) {
+                    continue;
+                }
+                byte[] bytes;
+                try (InputStream input = new BufferedInputStream(candidate.open(entry, context))) {
+                    ByteArrayOutputStream output = new ByteArrayOutputStream((int) entry.size);
+                    byte[] buffer = new byte[16 * 1024];
+                    int read;
+                    while ((read = input.read(buffer)) != -1) {
+                        cancellation.check();
+                        if (output.size() + read > entry.size) {
+                            output = null;
+                            break;
+                        }
+                        output.write(buffer, 0, read);
+                    }
+                    if (output == null || output.size() != entry.size) {
+                        continue;
+                    }
+                    bytes = output.toByteArray();
+                }
+                if (entry.sha256.equals(sha256(bytes))) {
+                    return bytes;
+                }
+            } catch (CancelledException cancelled) {
+                return null;
+            } catch (IOException ignored) {
+                // 缓存损坏或缺项时继续尝试下一候选或回退到内置图。
+            }
+        }
+        return null;
+    }
+
     UpdateResult checkForUpdate(
         String origin,
         Snapshot current,
