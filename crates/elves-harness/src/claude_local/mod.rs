@@ -922,6 +922,7 @@ mod tests {
             label: Some("AI".into()),
             source_message_id: Some("m-1".into()),
             source_thread_id: None,
+            source_project_id: None,
             path: None,
             line_start: None,
             line_end: None,
