@@ -3026,6 +3026,11 @@ test("生成耗时仅使用同轮原生输出区间，旧 API 耗时、缺失或
   assert.match(shown(), /生成耗时0ms/);
   h.advance(2001); c.syncComposerMetrics(); h.complete(3,{llmDurationMs:9999}); await h.flush();
   assert.doesNotMatch(shown(), /生成耗时/);
+  h.advance(2001); c.syncComposerMetrics(); h.complete(4,{generationDurationMs:137}); await h.flush();
+  assert.match(shown(), /生成耗时137ms/);
   c.turns.set("next", {id:"next",items:[]}); c.renderComposerMetrics();
-  assert.equal(detail,null);
+  assert.ok(detail, "新一轮数据尚未到达时仍保留上一轮弹窗详情");
+  assert.match(shown(), /生成耗时137ms/, "新一轮数据尚未到达时弹窗继续显示上一轮已有生成耗时");
+  h.advance(2001); c.syncComposerMetrics(); h.complete(5,{turnId:"next",steps:1,turnTokens:100,llmDurationMs:9999}); await h.flush();
+  assert.doesNotMatch(shown(), /生成耗时/, "新一轮数据到达后即切为新轮结果，不沿用上一轮生成耗时");
 });

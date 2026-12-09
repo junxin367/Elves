@@ -549,13 +549,21 @@ export function renderComposerMetrics() {
     }
     node.replaceChildren(...groups);
   }
-  // 用户要求工具和压缩耗时只进入当前轮的 Token hover，不改底栏及其他页面；未返回字段整项省略。
-  // 弹窗与纯文本 title 共用 formatDurationMs / formatDuration 紧凑英文耗时格式，避免中英混杂。
+  // 用户要求工具和压缩耗时只进入对应轮次的 Token 弹窗，不改底栏及其他页面；未返回字段整项省略。
+  // 用户要求（2026-12-09）：新一轮已发起但新轮 Token 数据尚未更新时，点击弹窗仍须正常打开并继续显示上一轮已有数据，
+  // 待新一轮数据返回后再无缝刷新为新一轮数据（切换会话/授权/连接代次仍由 resetComposerMetrics 清理）。
+  // 弹窗与纯文本摘要共用 formatDurationMs / formatDuration 紧凑英文耗时格式，避免中英混杂。
+  const hasMetricsSnapshot = Boolean(state?.value);
+  const showSnapshot = sameTurn || hasMetricsSnapshot;
   const details = [], timingData = [];
   const activeThreadDisplay = currentThreadDisplay();
-  const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId) ? latest : null;
+  const sourceTurn = value.turnId ? readMainSessionState().turns.get(value.turnId) ?? null : null;
+  const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId)
+    ? latest
+    : (hasMetricsSnapshot ? sourceTurn : null);
   const passiveActive = Boolean(
-    matchedTurn?.id
+    sameTurn
+    && matchedTurn?.id
     && activeThreadDisplay?.passiveActiveTurnId === matchedTurn.id
     && !(typeof compactionLocked === "function" && compactionLocked())
   );
@@ -565,33 +573,34 @@ export function renderComposerMetrics() {
   const running = typeof mainPane?.isActiveThread === "function"
     ? mainPane.isActiveThread()
     : (typeof isActiveThread === "function" ? isActiveThread() : false);
-  const turnDuration = sameTurn
+  const turnDuration = showSnapshot
     ? composerMetricsTurnDuration(matchedTurn, metrics, {
-      running,
+      // 仅当展示当前轮数据时才随运行态实时读秒；过渡期展示上一轮数据时保持上一轮冻结终态耗时。
+      running: sameTurn && running,
       passiveActive,
       passiveStartedAtMs
     }) : null;
-  if (sameTurn && composerMetricsNumber(metrics?.firstTokenMs)) timingData.push(["首 Token", formatDurationMs(metrics.firstTokenMs)]);
-  if (sameTurn && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
-  if (sameTurn && composerMetricsNumber(metrics?.cacheHitRate)) timingData.push(["缓存命中", `${Number((metrics.cacheHitRate * 100).toFixed(1))}%`]);
-  if (composerMetricsNumber(speed)) timingData.push(["速度", `${Math.round(speed)}tk/s`]);
-  const requestDuration = composerMetricsNumber(speed) && composerRequestDuration(metrics);
+  const detailSpeed = showSnapshot ? value.tokensPerSecond : null;
+  if (showSnapshot && composerMetricsNumber(metrics?.firstTokenMs)) timingData.push(["首 Token", formatDurationMs(metrics.firstTokenMs)]);
+  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
+  if (showSnapshot && composerMetricsNumber(metrics?.cacheHitRate)) timingData.push(["缓存命中", `${Number((metrics.cacheHitRate * 100).toFixed(1))}%`]);
+  if (composerMetricsNumber(detailSpeed)) timingData.push(["速度", `${Math.round(detailSpeed)}tk/s`]);
+  const requestDuration = composerMetricsNumber(detailSpeed) && composerRequestDuration(metrics);
   if (requestDuration) timingData.push(["模型请求耗时", requestDuration]);
   // 用户明确生成耗时为每次模型首个有效输出至最后一个输出的累计；只在 Token 弹窗显示，不混入工具/首字等待。
   // 旧 llmDurationMs 是原生 API 总耗时，不能改名冒充新口径，也不使用整轮耗时减首 Token 或工具时间补算。
-  if (sameTurn && value.turnId && composerMetricsNumber(metrics.generationDurationMs)) {
+  if (showSnapshot && value.turnId && composerMetricsNumber(metrics.generationDurationMs)) {
     timingData.push(["生成耗时", formatDurationMs(metrics.generationDurationMs)]);
     details.push(`生成耗时 ${composerMetricsDuration(metrics.generationDurationMs)}（各次模型首 Token 至最后一个 Token，不含工具间隔）`);
   }
-  if (sameTurn && composerMetricsNumber(metrics?.firstTokenMs)) details.push(`首 Token 时间 ${composerMetricsDuration(metrics.firstTokenMs)}`);
-  if (sameTurn && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
-  if (sameTurn && composerMetricsNumber(metrics?.cacheHitRate)) details.push(`缓存命中率 ${Number((metrics.cacheHitRate * 100).toFixed(1))}%`);
-  if (state.value && latest && latest.id === value.turnId) {
-    const turn = readMainSessionState().turns.get(latest.id);
-    if (state.timingTurn !== turn || state.timingMessageVersion !== readMainSessionState().messageVersion) {
-      state.timingTurn = turn;
+  if (showSnapshot && composerMetricsNumber(metrics?.firstTokenMs)) details.push(`首 Token 时间 ${composerMetricsDuration(metrics.firstTokenMs)}`);
+  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
+  if (showSnapshot && composerMetricsNumber(metrics?.cacheHitRate)) details.push(`缓存命中率 ${Number((metrics.cacheHitRate * 100).toFixed(1))}%`);
+  if (state?.value && sourceTurn) {
+    if (state.timingTurn !== sourceTurn || state.timingMessageVersion !== readMainSessionState().messageVersion) {
+      state.timingTurn = sourceTurn;
       state.timingMessageVersion = readMainSessionState().messageVersion;
-      state.timings = composerMetricsTurnTimings(turn, value.source);
+      state.timings = composerMetricsTurnTimings(sourceTurn, value.source);
     }
     if (state.timings?.tool != null) {
       const basis = value.source === "claude-native" ? "（调用至结果）" : state.timings.toolObserved ? "（按事件计时）" : "";
@@ -608,7 +617,7 @@ export function renderComposerMetrics() {
   const description = details.join(" · ");
   // 复用编辑区现有主题弹层组件，不再创建一套配色或监听器；
   // 用户要求 Token 统计弹窗改为点击出现、去除 hover 出现逻辑，不再写入 DOM 原生 title，由 composerTooltips.update 与 aria-label 承载摘要。
-  const content = sameTurn ? composerMetricsDetail(value, timingData) : null;
+  const content = showSnapshot ? composerMetricsDetail(value, timingData) : null;
   node.setAttribute("role", "button");
   node.setAttribute("aria-haspopup", "dialog");
   node.setAttribute("aria-label", [labels.join("，"), content?.label, description].filter(Boolean).join("。"));

@@ -897,36 +897,45 @@ export function createSessionAuxController({
       }
       metricsNode.replaceChildren(...groups);
     }
+    // 与主面板 metrics.js 一致（2026-12-09）：新一轮已发起但新轮 Token 数据尚未返回时，
+    // 弹窗继续可正常打开并展示上一轮已有数据（冻结上一轮耗时），待新轮数据更新后再自动刷新。
+    const hasMetricsSnapshot = Boolean(metricsState?.value);
+    const showSnapshot = sameTurn || hasMetricsSnapshot;
     const details = [], timingData = [];
     const currentThread = activeThread();
-    const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId) ? latest : null;
+    const sourceTurn = value.turnId ? pane.state.turns.get(value.turnId) ?? null : null;
+    const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId)
+      ? latest
+      : (hasMetricsSnapshot ? sourceTurn : null);
     const passiveActive = Boolean(
-      matchedTurn?.id
+      sameTurn
+      && matchedTurn?.id
       && currentThread?.passiveActiveTurnId === matchedTurn.id
       && !compactionLocked(currentThreadId())
     );
     const passiveStartedAtMs = passiveActive ? currentThread.passiveStartedAtMs ?? null : null;
-    const turnDuration = sameTurn
+    const turnDuration = showSnapshot
       ? composerMetricsTurnDuration(matchedTurn, value, {
-        running: pane.isActiveThread(),
+        running: sameTurn && pane.isActiveThread(),
         passiveActive,
         passiveStartedAtMs
       }) : null;
-    if (sameTurn && composerMetricsNumber(value.firstTokenMs)) timingData.push(["首 Token", formatDurationMs(value.firstTokenMs)]);
-    if (sameTurn && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
-    if (sameTurn && composerMetricsNumber(value.cacheHitRate)) timingData.push(["缓存命中", `${Number((value.cacheHitRate * 100).toFixed(1))}%`]);
-    if (composerMetricsNumber(speed)) timingData.push(["速度", `${Math.round(speed)}tk/s`]);
-    const requestDuration = composerMetricsNumber(speed) && composerRequestDuration(value);
+    const detailSpeed = showSnapshot ? value.tokensPerSecond : null;
+    if (showSnapshot && composerMetricsNumber(value.firstTokenMs)) timingData.push(["首 Token", formatDurationMs(value.firstTokenMs)]);
+    if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
+    if (showSnapshot && composerMetricsNumber(value.cacheHitRate)) timingData.push(["缓存命中", `${Number((value.cacheHitRate * 100).toFixed(1))}%`]);
+    if (composerMetricsNumber(detailSpeed)) timingData.push(["速度", `${Math.round(detailSpeed)}tk/s`]);
+    const requestDuration = composerMetricsNumber(detailSpeed) && composerRequestDuration(value);
     if (requestDuration) timingData.push(["模型请求耗时", requestDuration]);
-    if (sameTurn && value.turnId && composerMetricsNumber(value.generationDurationMs)) {
+    if (showSnapshot && value.turnId && composerMetricsNumber(value.generationDurationMs)) {
       timingData.push(["生成耗时", formatDurationMs(value.generationDurationMs)]);
       details.push(`生成耗时 ${composerMetricsDuration(value.generationDurationMs)}`);
     }
-    if (sameTurn && composerMetricsNumber(value.firstTokenMs)) details.push(`首 Token 时间 ${composerMetricsDuration(value.firstTokenMs)}`);
-    if (sameTurn && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
-    if (sameTurn && composerMetricsNumber(value.cacheHitRate)) details.push(`缓存命中率 ${Number((value.cacheHitRate * 100).toFixed(1))}%`);
-    if (latest && latest.id === value.turnId) {
-      const timings = composerMetricsTurnTimings(latest, value.source);
+    if (showSnapshot && composerMetricsNumber(value.firstTokenMs)) details.push(`首 Token 时间 ${composerMetricsDuration(value.firstTokenMs)}`);
+    if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
+    if (showSnapshot && composerMetricsNumber(value.cacheHitRate)) details.push(`缓存命中率 ${Number((value.cacheHitRate * 100).toFixed(1))}%`);
+    if (metricsState?.value && sourceTurn) {
+      const timings = composerMetricsTurnTimings(sourceTurn, value.source);
       if (timings.tool != null) {
         const basis = value.source === "claude-native" ? "（调用至结果）" : timings.toolObserved ? "（按事件计时）" : "";
         const formatted = formatDurationMs(timings.tool);
@@ -940,7 +949,7 @@ export function createSessionAuxController({
       }
     }
     const description = details.join(" · ");
-    const content = sameTurn ? composerMetricsDetail(value, timingData) : null;
+    const content = showSnapshot ? composerMetricsDetail(value, timingData) : null;
     metricsNode.setAttribute("role", "button");
     metricsNode.setAttribute("aria-haspopup", "dialog");
     metricsNode.setAttribute("aria-label", [labels.join("，"), content?.label, description].filter(Boolean).join("。"));
@@ -1002,7 +1011,7 @@ export function createSessionAuxController({
         lastActive: pane.isActiveThread()
       };
     }
-    // 与主面板 composer.js 对齐：每次同步都无条件刷新视图，确保轮次切换关闭旧弹窗、
+    // 与主面板 composer.js 对齐：每次同步都无条件刷新视图，确保轮次切换保留上一轮详情并在新轮到达后无缝更新、
     // 被动唤醒/转活跃立即启表、轮次结束立即冻结以及离线立即停表。
     const paneOnline = () => (pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected));
     renderMetrics();

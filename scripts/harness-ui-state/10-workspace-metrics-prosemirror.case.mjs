@@ -684,8 +684,8 @@ test("Token hover 只展示本轮工具实测区间并集和去重后的上下�
   turn.itemsComplete = true; turn.items = [tool("zero", { startedAtMs: 2000, completedAtMs: 2000 })];
   c.messageVersion++; c.renderComposerMetrics();
   assert.match(h.tooltip(), /工具耗时 0ms$/u, "同一个轮次对象发生实时变化后仍重新计算");
-  c.turns.set("next-turn", { id: "next-turn", items: turn.items }); c.renderComposerMetrics();
-  assert.equal(h.tooltip(), "", "等新轮统计时不沿用上一轮的 hover");
+  c.turns.set("next-turn", { id: "next-turn", itemsComplete: true, items: [tool("next-only", { startedAtMs: 2000, completedAtMs: 12000 })] }); c.renderComposerMetrics();
+  assert.match(h.tooltip(), /工具耗时 0ms$/u, "等新轮统计时弹窗继续保留上一轮已有工具耗时，不混入新轮工具项");
 
   const claude = composerMetricsHarness(), ctx = claude.context;
   ctx.backend = "claude";
@@ -886,7 +886,7 @@ test("新轮速度先清空，拒绝错会话响应，第一笔请求结算就�
   c.turns.set("next", { id: "next", status: "inProgress" }); ++c.messageVersion;
   c.syncComposerMetrics();
   assert.equal(h.text(), "—tk/s  本轮 20步 1M  总 5M");
-  assert.equal(h.tooltip(), "", "新轮次尚未返回时不把上一轮摘要标成本轮");
+  assert.equal(h.tooltip(), "首 Token 时间 1.24s · 本轮耗时 18s · 缓存命中率 96.8%", "新轮次尚未返回时弹窗继续保留上一轮已有数据，确保点击可正常打开");
   h.requests[1].resolve({ ok: true, backend: "codex", threadId: "other-thread", metrics: h.value({ turnId: "next" }) });
   await h.flush();
   assert.equal(c.composerMetricsState.value.turnId, "turn-current");
@@ -1040,7 +1040,7 @@ test("AGY 编辑重发新轮次过渡期收到 totalIncomplete 与仅累计快�
   assert.equal(h.node.hidden, false, "新轮次暂态 totalIncomplete 不得隐藏上一轮底栏");
   assert.equal(h.text(), "—tk/s  本轮 20步 1M  总 5M");
   assert.equal(c.composerMetricsState.value.turnId, "turn-current");
-  assert.equal(h.tooltip(), "", "新轮次尚无实测值时不展示残缺详情");
+  assert.equal(h.tooltip(), "首 Token 时间 1.24s · 本轮耗时 18s · 缓存命中率 96.8%", "新轮次尚无实测值时弹窗保留上一轮完整详情，不展示残缺数据");
 
   h.advance(2000); c.syncComposerMetrics();
   h.complete(2, {

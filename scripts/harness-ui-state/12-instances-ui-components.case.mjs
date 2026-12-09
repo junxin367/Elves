@@ -21,17 +21,94 @@ import {
   composerMetricsHarness,
 } from "./shared-harnesses.mjs";
 
-test("Token 明细按当前轮次更新，切换会话和等待新轮统计时清理旧浮层", async () => {
+test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上一轮数据，数据更新后自动刷新，切换会话立即清理", async () => {
   const h = composerMetricsHarness(), c = h.context, updates = [], cleared = [];
-  c.composerTooltips = { update: (_node, _title, content) => updates.push(content),
-    clearContent: node => cleared.push(node) };
-  c.syncComposerMetrics(); h.complete(); await h.flush();
-  assert.ok(updates.at(-1));
-  c.turns.set("next", { id: "next", items: [] });
+  let open = false, currentContent = null, hooks = null;
+  c.composerTooltips = {
+    isOpen: target => open && target === h.node,
+    setHooks(target, entry) { if (target === h.node) hooks = entry; },
+    update(target, _title, content) {
+      if (target !== h.node) return;
+      currentContent = content;
+      updates.push(content);
+    },
+    clearContent(target) {
+      if (target !== h.node) return;
+      open = false;
+      currentContent = null;
+      cleared.push(target);
+    }
+  };
+  const renderedText = content => {
+    if (!content) return "";
+    const root = c.element("div");
+    content.render(root);
+    return root.textContent;
+  };
+
+  // 1) 上一轮已有完整统计数据并完成
+  h.advance(100_000);
+  const prevStart = c.Date.now() - 20_000;
+  c.turns.set("turn-current", {
+    id: "turn-current",
+    status: "completed",
+    turnStartedAtMs: prevStart,
+    turnCompletedAtMs: prevStart + 18_000,
+    items: []
+  });
+  c.active = false;
+  c.syncComposerMetrics();
+  h.complete(0, { steps: 20, turnTokens: 1_000_000, totalTokens: 5_000_000, requestDurationMs: 1000, outputTokens: 48, timedOutputTokens: 48, durationMs: 18_000 });
+  await h.flush();
+  const prevContent = updates.at(-1);
+  assert.ok(prevContent, "上一轮应生成 Token 详情");
+  assert.match(renderedText(prevContent), /本轮1M.*累计5M.*速度48tk\/s.*本轮耗时18s/);
+
+  // 2) 新一轮已发起（进行中），但新一轮 Token 数据尚未返回：
+  //    点击打开弹窗必须能正常展开并继续展示上一轮已有数据，且不对上一轮启动读秒计时器。
+  const nextStart = c.Date.now();
+  c.active = true;
+  c.turns.set("next", { id: "next", status: "inProgress", turnStartedAtMs: nextStart, items: [] });
+  ++c.messageVersion;
   c.renderComposerMetrics();
-  assert.equal(updates.at(-1), null);
+  assert.equal(h.text(), "—tk/s  本轮 20步 1M  总 5M", "底栏新轮速度先占位，其余保留上一轮数据");
+  hooks.beforeOpen();
+  open = true;
+  hooks.onOpen();
+  assert.ok(currentContent, "新一轮数据未更新前点击弹窗必须能正常打开（content 非空）");
+  assert.match(renderedText(currentContent), /本轮1M.*累计5M.*速度48tk\/s.*本轮耗时18s/, "更新前弹窗继续展示上一轮完整数据");
+  assert.equal(c.composerMetricsState.durationTimer, null, "展示上一轮冻结数据时不得误启动读秒计时器");
+
+  // 3) 新一轮 Token 数据到达后，已打开的弹窗自动刷新为新一轮数据并按新轮启动墙钟读秒。
+  h.advance(3000);
+  c.syncComposerMetrics();
+  h.complete(1, {
+    turnId: "next",
+    steps: 1,
+    inputTokens: 1200,
+    outputTokens: 100,
+    timedOutputTokens: 100,
+    turnTokens: 1300,
+    totalTokens: 5_001_300,
+    requestDurationMs: 1000,
+    durationMs: 3000
+  });
+  await h.flush();
+  assert.ok(currentContent, "新一轮数据到达后弹窗保持打开");
+  assert.notEqual(currentContent.key, prevContent.key, "新一轮数据到达后详情 key 必须变化以触发原地刷新");
+  assert.match(renderedText(currentContent), /本轮1\.3k.*累计5M.*速度100tk\/s.*本轮耗时3s/, "新一轮数据到达后弹窗立即显示更新后的新轮数据");
+  assert.ok(c.composerMetricsState.durationTimer != null, "切到运行中的新一轮数据后应启动每秒墙钟读秒");
+
+  // 4) 切换会话 / resetComposerMetrics 仍立即清空并关闭旧浮层。
   c.resetComposerMetrics();
   assert.equal(cleared.at(-1), h.node);
+  assert.equal(currentContent, null);
+
+  // 5) 侧边面板 session-aux-controller.js 静态契约：同步采用 showSnapshot = sameTurn || hasMetricsSnapshot，不得在新轮过渡期置空弹窗。
+  const auxSrc = await readFile(new URL("../../assets/harness/features/composer/session-aux-controller.js", import.meta.url), "utf8");
+  assert.match(auxSrc, /const hasMetricsSnapshot = Boolean\(metricsState\?\.value\);/);
+  assert.match(auxSrc, /const showSnapshot = sameTurn \|\| hasMetricsSnapshot;/);
+  assert.match(auxSrc, /const content = showSnapshot \? composerMetricsDetail\(value, timingData\) : null;/);
 });
 
 
