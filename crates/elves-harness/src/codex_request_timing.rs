@@ -439,13 +439,14 @@ fn client_rows(
 }
 fn combine(
     mut client: BTreeMap<String, (u64, u64)>,
-    proxy: BTreeMap<String, (u64, u64)>,
+    proxy: BTreeMap<String, (u64, u64, Option<u64>)>,
 ) -> Option<CodexTotals> {
     let mut totals = RequestTotals::default();
     let has_proxy = !proxy.is_empty();
-    for (id, (out, ms)) in proxy {
+    for (id, (out, ms, first_ms)) in proxy {
         client.remove(&id);
-        totals.add(out, ms.checked_mul(1000)?, 1)?;
+        let first_us = first_ms.and_then(|v| v.checked_mul(1000));
+        totals.add_with_first_token(out, ms.checked_mul(1000)?, first_us, 1)?;
     }
     let source = match (has_proxy, client.is_empty()) {
         (true, true) => "proxy",
@@ -591,21 +592,29 @@ mod tests {
             ("b".into(), (100, 2_600_000)),
         ]);
         let mut m = json!({});
-        combine(client.clone(), BTreeMap::from([("a".into(), (40, 1500))]))
-            .unwrap()
-            .apply(&mut m);
+        combine(
+            client.clone(),
+            BTreeMap::from([("a".into(), (40, 1500, Some(300)))]),
+        )
+        .unwrap()
+        .apply(&mut m);
         assert_eq!(m["timedRequests"], 2);
         assert_eq!(m["requestDurationMs"], 4100.0);
         assert_eq!(m["timedOutputTokens"], 140);
         assert_eq!(m["requestTimingSource"], "mixed");
+        assert!(m.get("avgFirstTokenMs").is_none(), "混合来源缺客户端首字时不冒充整批平均首字");
         combine(
             client,
-            BTreeMap::from([("a".into(), (40, 1500)), ("b".into(), (100, 2490))]),
+            BTreeMap::from([
+                ("a".into(), (40, 1500, Some(300))),
+                ("b".into(), (100, 2490, Some(500))),
+            ]),
         )
         .unwrap()
         .apply(&mut m);
         assert_eq!(m["requestTimingSource"], "proxy");
         assert_eq!(m["requestDurationMs"], 3990.0);
+        assert_eq!(m["avgFirstTokenMs"], 400);
     }
     fn wire_frames(events: &[&str]) -> String {
         let args =

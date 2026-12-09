@@ -24,10 +24,14 @@ export function composerMetricsNumber(value) {
 export function composerMetricsHasTurn(value) {
   return ["tokensPerSecond", "steps", "turnTokens"].some(key => composerMetricsNumber(value?.[key]));
 }
+// 用户要求（2026-12-09）：「模型耗时」卡片只显示纯耗时数值，不附带括号内的计步或来源说明，避免撑宽卡片或折行。
 export function composerRequestDuration(metrics) {
   if (!(metrics?.requestDurationMs > 0) || !(metrics.timedRequests > 0)) return null;
-  const duration = formatDurationMs(metrics.requestDurationMs);
-  // 部分请求没有可靠时长时仍展示全部用量；详情说明速度用了哪一部分，避免拿总输出除以部分时长。
+  return formatDurationMs(metrics.requestDurationMs);
+}
+// 计步覆盖范围与代理/客户端计时来源仅保留在无障碍说明中（与工具耗时规范一致）。
+export function composerRequestDurationDetail(metrics) {
+  if (!(metrics?.requestDurationMs > 0) || !(metrics.timedRequests > 0)) return null;
   const detail = [];
   if (!Number.isSafeInteger(metrics.steps))
     detail.push(`已计 ${metrics.timedRequests} 笔，总步数未知，${formatTokenCount(metrics.timedOutputTokens)} 输出`);
@@ -35,7 +39,7 @@ export function composerRequestDuration(metrics) {
     detail.push(`${metrics.timedRequests}/${metrics.steps}步，${formatTokenCount(metrics.timedOutputTokens)} 输出`);
   const source = { client: "客户端计时", proxy: "代理计时", mixed: "代理与客户端计时" }[metrics.requestTimingSource];
   if (source) detail.push(source);
-  return detail.length ? `${duration}（${detail.join("；")}）` : duration;
+  return detail.length ? `模型耗时 ${formatDurationMs(metrics.requestDurationMs)}（${detail.join("；")}）` : null;
 }
 function normalizeComposerBilling(value) {
   if (!value || !Array.isArray(value.rows) || value.rows.length > 6) return null;
@@ -62,7 +66,7 @@ export function normalizeComposerMetrics(value, previous = null) {
   const result = { source: value.source, turnId: value.turnId };
   if (value.totalIncomplete === true)
     result.totalIncomplete = true;
-  for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "turnTokens", "steps", "totalTokens", "durationMs", "generationDurationMs", "requestDurationMs", "timedOutputTokens", "timedRequests", "firstTokenMs", "cacheExpiresAtMs", "cacheObservedAtMs", "cacheTtlMs"])
+  for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "turnTokens", "steps", "totalTokens", "durationMs", "generationDurationMs", "requestDurationMs", "timedOutputTokens", "timedRequests", "avgFirstTokenMs", "firstTokenMs", "cacheExpiresAtMs", "cacheObservedAtMs", "cacheTtlMs"])
     result[key] = composerMetricsNumber(value[key])
       && (key === "requestDurationMs" || Number.isSafeInteger(value[key])) ? value[key] : null;
   // 只恢复能对账的请求速度；旧缓存即使有 tokensPerSecond，也可能来自不完整的可见输出区间。
@@ -78,7 +82,7 @@ export function normalizeComposerMetrics(value, previous = null) {
     if (value.requestTimingVersion === 3) result.requestTimingVersion = 3;
   }
   if (result.tokensPerSecond == null) {
-    result.requestDurationMs = result.timedRequests = result.timedOutputTokens = null;
+    result.requestDurationMs = result.timedRequests = result.timedOutputTokens = result.avgFirstTokenMs = null;
   }
   result.cacheHitRate = composerMetricsNumber(value.cacheHitRate) && value.cacheHitRate <= 1 ? value.cacheHitRate : null;
   result.billing = normalizeComposerBilling(value.billing);
@@ -98,8 +102,9 @@ export function normalizeComposerMetrics(value, previous = null) {
         && Number.isSafeInteger(previous.cacheExpiresAtMs) && result.cacheExpiresAtMs != null)
       result.cacheExpiresAtMs = Math.min(result.cacheExpiresAtMs, previous.cacheExpiresAtMs);
   }
-  // 后端返回本轮有效请求前缀。成功快照缺计时即为未知；计数没有下降也不能证明请求身份没变。
-  return result.turnId || composerMetricsHasTurn(result) || composerMetricsNumber(result.totalTokens) || result.totalIncomplete ? result : null;
+  // 用户要求（2026-12-09）：尚无数据时不显示统计底栏；仅凭 turnId 不能视为已有数据，
+  // 只有实际返回的可展示底栏数值（速度/步数/本轮或累计用量）或明确缺口标记才返回快照。
+  return composerMetricsHasTurn(result) || composerMetricsNumber(result.totalTokens) || result.totalIncomplete ? result : null;
 }
 // 用户要求底栏、Token 详情与上下文用量共用统一 Token 简写（k / M / B，至多 1 位小数去尾零，边界自动进位）。
 export function composerMetricsCompact(value) {
@@ -415,7 +420,9 @@ export function composerMetricsDetail(metrics, timings) {
     totals.push(["累计", { tokens: metrics.totalTokens, costUsd: billing.sessionTotalCostUsd ?? null }, "session-total"]);
   }
   const timingValues = new Map(timings);
-  const timingFields = ["速度", "模型请求耗时", "首 Token", "缓存命中", "本轮耗时", "生成耗时", "工具耗时", "压缩耗时"]
+  // 用户确认（2026-12-09）：下半区恢复 7 项等宽双列排序（常规 6 项 3 行满排对称）：
+  // 输出速度 = 输出 Token ÷ 模型耗时（均含首字），平均首字优先展示多步均值，移除旧「生成耗时」与冗余「模型请求耗时」。
+  const timingFields = ["输出速度", "平均首字", "缓存命中", "本轮耗时", "模型耗时", "工具耗时", "压缩耗时"]
     .map(label => [label, timingValues.get(label)])
     .filter(([, value]) => typeof value === "string" ? value.trim().length > 0
       : typeof value === "number" && Number.isFinite(value));
@@ -494,17 +501,18 @@ export function renderComposerMetrics() {
     clearTimeout(state.durationTimer); state.durationTimer = null;
   }
   if (!node) return;
+  // 用户要求（2026-12-09）：
+  // 1. 底部统计在数据尚未生成前保持隐藏，只有已有数据时才显示；
+  // 2. 底部绝不显示“—tk/s”占位；新轮首个有效数据尚未生成前继续完整显示上一轮已有数据（含速度），待新数据生成后一并替换。
   const latest = state ? composerMetricsLatestTurn(state) : null;
-  const value = state?.value ?? (latest?.id ? { turnId: latest.id } : null);
+  const value = state?.value;
   node.hidden = !value;
   if (!value) { delete node.dataset.overflow; composerTooltips?.clearContent?.(node); return; }
-  // 其他用量保持既有缓存策略；新轮尚无成功请求时速度必须立即清空。
   const sameTurn = Boolean(latest?.id && latest.id === value.turnId);
   const metrics = value, labels = [], round = [];
-  // 未提供的单项也不放“—”占位；已有实测值继续显示，直到收到可展示的新轮次统计。
-  const speed = sameTurn ? value.tokensPerSecond : null;
-  const showSpeed = Boolean(latest?.id || value.turnId);
-  if (showSpeed) labels.push(composerMetricsNumber(speed) ? `${Math.round(speed)}tk/s` : "—tk/s");
+  // 未提供的单项不放“—”占位；已有实测值继续完整显示，直到收到可展示的新轮次统计后一并替换。
+  const speed = metrics.tokensPerSecond;
+  if (composerMetricsNumber(speed)) labels.push(`${Math.round(speed)}tk/s`);
   if (composerMetricsNumber(metrics.steps)) round.push(`${metrics.steps}步`);
   if (composerMetricsNumber(metrics.turnTokens)) round.push(composerMetricsCompact(metrics.turnTokens));
   if (round.length) labels.push(`本轮 ${round.join(" ")}`);
@@ -518,9 +526,9 @@ export function renderComposerMetrics() {
     node.dataset.metrics = signature;
     const groups = [], used = new Set();
     const number = (key, amount, format) => { used.add(key); return composerMetricNumber(state, key, amount, format); };
-    if (showSpeed) {
+    if (composerMetricsNumber(speed)) {
       const group = element("span", "composer-metric-group");
-      group.append(composerMetricsNumber(speed) ? number("speed", speed, value => String(Math.round(value))) : element("span", "", "—"), element("span", "", "tk/s"));
+      group.append(number("speed", speed, value => String(Math.round(value))), element("span", "", "tk/s"));
       groups.push(group);
     }
     if (round.length) {
@@ -581,19 +589,19 @@ export function renderComposerMetrics() {
       passiveStartedAtMs
     }) : null;
   const detailSpeed = showSnapshot ? value.tokensPerSecond : null;
-  if (showSnapshot && composerMetricsNumber(metrics?.firstTokenMs)) timingData.push(["首 Token", formatDurationMs(metrics.firstTokenMs)]);
+  // 平均首字优先采用同批已结算多步请求的均值（avgFirstTokenMs），缺失逐笔拆分时回退本轮首字耗时（firstTokenMs）。
+  const avgFirstTokenMs = showSnapshot
+    ? (composerMetricsNumber(metrics?.avgFirstTokenMs) ? metrics.avgFirstTokenMs : metrics?.firstTokenMs)
+    : null;
+  if (composerMetricsNumber(avgFirstTokenMs)) timingData.push(["平均首字", formatDurationMs(avgFirstTokenMs)]);
   if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
   if (showSnapshot && composerMetricsNumber(metrics?.cacheHitRate)) timingData.push(["缓存命中", `${Number((metrics.cacheHitRate * 100).toFixed(1))}%`]);
-  if (composerMetricsNumber(detailSpeed)) timingData.push(["速度", `${Math.round(detailSpeed)}tk/s`]);
-  const requestDuration = composerMetricsNumber(detailSpeed) && composerRequestDuration(metrics);
-  if (requestDuration) timingData.push(["模型请求耗时", requestDuration]);
-  // 用户明确生成耗时为每次模型首个有效输出至最后一个输出的累计；只在 Token 弹窗显示，不混入工具/首字等待。
-  // 旧 llmDurationMs 是原生 API 总耗时，不能改名冒充新口径，也不使用整轮耗时减首 Token 或工具时间补算。
-  if (showSnapshot && value.turnId && composerMetricsNumber(metrics.generationDurationMs)) {
-    timingData.push(["生成耗时", formatDurationMs(metrics.generationDurationMs)]);
-    details.push(`生成耗时 ${composerMetricsDuration(metrics.generationDurationMs)}（各次模型首 Token 至最后一个 Token，不含工具间隔）`);
-  }
-  if (showSnapshot && composerMetricsNumber(metrics?.firstTokenMs)) details.push(`首 Token 时间 ${composerMetricsDuration(metrics.firstTokenMs)}`);
+  if (composerMetricsNumber(detailSpeed)) timingData.push(["输出速度", `${Math.round(detailSpeed)}tk/s`]);
+  // 模型耗时为本轮已配对模型请求的完整耗时总和（含首字，直接作为输出速度分母）；卡片只显示纯耗时数值。
+  const modelDuration = composerMetricsNumber(detailSpeed) && composerRequestDuration(metrics);
+  const modelDurationDetail = composerMetricsNumber(detailSpeed) ? composerRequestDurationDetail(metrics) : null;
+  if (modelDuration) timingData.push(["模型耗时", modelDuration]);
+  if (composerMetricsNumber(avgFirstTokenMs)) details.push(`平均首字 ${composerMetricsDuration(avgFirstTokenMs)}`);
   if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
   if (showSnapshot && composerMetricsNumber(metrics?.cacheHitRate)) details.push(`缓存命中率 ${Number((metrics.cacheHitRate * 100).toFixed(1))}%`);
   if (state?.value && sourceTurn) {
@@ -620,7 +628,7 @@ export function renderComposerMetrics() {
   const content = showSnapshot ? composerMetricsDetail(value, timingData) : null;
   node.setAttribute("role", "button");
   node.setAttribute("aria-haspopup", "dialog");
-  node.setAttribute("aria-label", [labels.join("，"), content?.label, description].filter(Boolean).join("。"));
+  node.setAttribute("aria-label", [labels.join("，"), content?.label, modelDurationDetail, description].filter(Boolean).join("。"));
   composerTooltips?.setHooks?.(node, {
     beforeOpen() {
       if (composerMetricsState === state && node.isConnected) renderComposerMetrics();

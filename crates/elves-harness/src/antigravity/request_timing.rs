@@ -104,7 +104,7 @@ struct Key {
 type Cache = HashMap<PathBuf, HashMap<Key, i64>>;
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
-fn paired_generation<'a>(data: &[u8], keys: &'a BTreeMap<u64, Key>) -> Option<(&'a Key, u64)> {
+fn paired_generation<'a>(data: &[u8], keys: &'a BTreeMap<u64, Key>) -> Option<(&'a Key, u64, u64)> {
     let g = Generation::decode(data).ok()?;
     if !g.error.is_empty() || g.injected.is_some() {
         return None;
@@ -128,8 +128,9 @@ fn paired_generation<'a>(data: &[u8], keys: &'a BTreeMap<u64, Key>) -> Option<(&
     {
         return None;
     }
-    let micros = chat.first?.micros()?.checked_add(chat.stream?.micros()?)?;
-    (micros > 0).then_some((k, micros))
+    let first_us = chat.first?.micros()?;
+    let micros = first_us.checked_add(chat.stream?.micros()?)?;
+    (micros > 0).then_some((k, micros, first_us))
 }
 
 #[derive(Debug, PartialEq)]
@@ -364,9 +365,9 @@ fn read_snapshot(
             .query_row([index], |r| r.get::<_, Vec<u8>>(0))
             .optional()
             .ok()?
-            && let Some((k, us)) = paired_generation(&data, &keys)
+            && let Some((k, us, first_us)) = paired_generation(&data, &keys)
         {
-            paired.insert(k, us);
+            paired.insert(k, (us, first_us));
             locations.insert(k.clone(), index);
         }
     }
@@ -395,8 +396,8 @@ fn read_snapshot(
             if bytes > 32 * 1024 * 1024 {
                 break;
             }
-            if let Some((k, us)) = paired_generation(&data, &keys) {
-                paired.insert(k, us);
+            if let Some((k, us, first_us)) = paired_generation(&data, &keys) {
+                paired.insert(k, (us, first_us));
                 locations.insert(k.clone(), index);
             }
             if paired.len() == keys.len() {
@@ -406,11 +407,11 @@ fn read_snapshot(
     }
     let mut totals = RequestTotals::default();
     let mut ids = HashSet::new();
-    for (k, us) in &paired {
+    for (k, &(us, first_us)) in &paired {
         if !ids.insert(&k.response) {
             return None;
         }
-        totals.add(k.output, *us, 1)?;
+        totals.add_with_first_token(k.output, us, Some(first_us), 1)?;
     }
     if !state.wal && (version()? != before || db_path(root, id)? != state) {
         // 任一外部提交、主文件替换或 WAL/日志模式切换都不能拼成半旧半新的请求样本。

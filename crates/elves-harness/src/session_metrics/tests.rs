@@ -176,8 +176,8 @@ fn replay_codex_request_metrics() {
     let matched = crate::proxy_log::matched_request_timing_rows(&crate::proxy_log::default_log_path(),&thread,&turn,&parser.response_outputs).unwrap_or_default();
     let mut totals=crate::request_metrics::RequestTotals::default();
     assert!(matched.len()<=parser.response_outputs.len());
-    for &(out,ms) in matched.values() {
-        totals.add(out,ms*1000,1).unwrap();
+    for &(out,ms,first_ms) in matched.values() {
+        totals.add_with_first_token(out,ms*1000,first_ms.map(|v|v*1000),1).unwrap();
     }
     let mut metrics=json!({});
     totals.apply(&mut metrics);

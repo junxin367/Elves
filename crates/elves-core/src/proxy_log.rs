@@ -1300,12 +1300,12 @@ fn confirmed_response_models_at(path: &Path, thread: &str) -> BTreeMap<(String, 
     out
 }
 
-/// 只返回同线程、同一响应 ID 与输出量严格匹配的成功代理摘要。不取正文，不按时间近似匹配。
+/// 只返回同线程、同一响应 ID 与输出量严格匹配的成功代理摘要（output、duration_ms、first_token_ms）。不取正文，不按时间近似匹配。
 pub fn matched_request_timing_rows(
     path: &Path, thread: &str, turn: &str, outputs: &BTreeMap<String, Option<u64>>,
-) -> Option<BTreeMap<String, (u64, u64)>> {
+) -> Option<BTreeMap<String, (u64, u64, Option<u64>)>> {
     if outputs.is_empty() { return None; }
-    type Index = BTreeMap<(String,String), Option<(Option<String>,u64,u64)>>;
+    type Index = BTreeMap<(String,String), Option<(Option<String>,u64,u64,Option<u64>)>>;
     type Cached = (PathBuf,u64,std::time::SystemTime,std::sync::Arc<Index>);
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Cached>>> = std::sync::OnceLock::new();
     let path = path.to_path_buf();
@@ -1322,7 +1322,8 @@ pub fn matched_request_timing_rows(
             if let (Some(thread),Some((resp,_)),Some(output),Some(ms)) =
                 (s.audit.thread_id,s.audit.confirmed_response_model,s.output_tokens,s.duration_ms.filter(|n|*n>0))
             {
-                map.entry((thread,resp)).and_modify(|v|*v=None).or_insert(Some((s.audit.turn_id,output,ms)));
+                let first_token_ms = s.first_token_ms.filter(|&ft| ft <= ms);
+                map.entry((thread,resp)).and_modify(|v|*v=None).or_insert(Some((s.audit.turn_id,output,ms,first_token_ms)));
             }
         }
         let after=fs::metadata(&path).ok()?;
@@ -1333,9 +1334,9 @@ pub fn matched_request_timing_rows(
     };
     let mut matched = BTreeMap::new();
     for (id, expected) in outputs {
-        let Some(Some((owner,out,duration)))=index.get(&(thread.to_owned(),id.clone())) else {continue};
+        let Some(Some((owner,out,duration,first_token_ms)))=index.get(&(thread.to_owned(),id.clone())) else {continue};
         if expected!=&Some(*out) || owner.as_deref().is_some_and(|o|o!=turn) {continue}
-        matched.insert(id.to_owned(), (*out, *duration));
+        matched.insert(id.to_owned(), (*out, *duration, *first_token_ms));
     }
     (!matched.is_empty()).then_some(matched)
 }

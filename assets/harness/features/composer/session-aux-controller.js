@@ -56,7 +56,8 @@ import {
 import {
   composerMetricNumber, composerMetricsCacheCountdown, composerMetricsCompact,
   composerMetricsDetail, composerMetricsDuration, composerMetricsHasTurn,
-  composerMetricsNumber, composerMetricsTurnDuration, composerMetricsTurnTimings, composerRequestDuration,
+  composerMetricsNumber, composerMetricsTurnDuration, composerMetricsTurnTimings,
+  composerRequestDuration, composerRequestDurationDetail,
   normalizeComposerMetrics
 } from "./metrics.js";
 import {
@@ -845,16 +846,17 @@ export function createSessionAuxController({
       clearTimeout(metricsState.cacheTimer); metricsState.cacheTimer = null;
       clearTimeout(metricsState.durationTimer); metricsState.durationTimer = null;
     }
+    // 与主面板 metrics.js 一致（2026-12-09）：
+    // 1. 底部统计在数据尚未生成前保持隐藏，只有已有数据时才显示；
+    // 2. 底部绝不显示“—tk/s”占位；新轮首个有效数据尚未生成前继续完整显示上一轮已有数据（含速度），待新数据生成后一并替换。
     const latest = [...pane.state.turns.values()].at(-1);
-    const value = metricsState?.value ?? (metricsState && latest?.id ? { turnId: latest.id } : null);
+    const value = metricsState?.value;
     metricsNode.hidden = !value;
     if (!value) { composerTooltips?.clearContent?.(metricsNode); return; }
     const sameTurn = Boolean(latest?.id && latest.id === value.turnId);
     const labels = [], round = [];
-    // 侧边也只显示自身当前轮已结算请求的速度；新轮首笔尚未完成时显示占位。
-    const speed = sameTurn ? value.tokensPerSecond : null;
-    const showSpeed = Boolean(latest?.id || value.turnId);
-    if (showSpeed) labels.push(composerMetricsNumber(speed) ? `${Math.round(speed)}tk/s` : "—tk/s");
+    const speed = value.tokensPerSecond;
+    if (composerMetricsNumber(speed)) labels.push(`${Math.round(speed)}tk/s`);
     if (composerMetricsNumber(value.steps)) round.push(`${value.steps}步`);
     if (composerMetricsNumber(value.turnTokens)) round.push(composerMetricsCompact(value.turnTokens));
     if (round.length) labels.push(`本轮 ${round.join(" ")}`);
@@ -868,9 +870,9 @@ export function createSessionAuxController({
       metricsNode.dataset.metrics = signature;
       const groups = [], used = new Set();
       const num = (k, amount, fmt) => { used.add(k); return composerMetricNumber(metricsState, k, amount, fmt); };
-      if (showSpeed) {
+      if (composerMetricsNumber(speed)) {
         const g = element("span", "composer-metric-group");
-        g.append(composerMetricsNumber(speed) ? num("speed", speed, v => String(Math.round(v))) : element("span", "", "—"), element("span", "", "tk/s"));
+        g.append(num("speed", speed, v => String(Math.round(v))), element("span", "", "tk/s"));
         groups.push(g);
       }
       if (round.length) {
@@ -921,17 +923,19 @@ export function createSessionAuxController({
         passiveStartedAtMs
       }) : null;
     const detailSpeed = showSnapshot ? value.tokensPerSecond : null;
-    if (showSnapshot && composerMetricsNumber(value.firstTokenMs)) timingData.push(["首 Token", formatDurationMs(value.firstTokenMs)]);
+    // 与主面板 metrics.js 一致（2026-12-09）：7 项顺序为输出速度、平均首字、缓存命中、本轮耗时、模型耗时、工具耗时、压缩耗时；
+    // 平均首字优先取多步均值（avgFirstTokenMs）并在缺失时回退首字耗时（firstTokenMs），模型耗时即含首字完整请求耗时。
+    const avgFirstTokenMs = showSnapshot
+      ? (composerMetricsNumber(value.avgFirstTokenMs) ? value.avgFirstTokenMs : value.firstTokenMs)
+      : null;
+    if (composerMetricsNumber(avgFirstTokenMs)) timingData.push(["平均首字", formatDurationMs(avgFirstTokenMs)]);
     if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
     if (showSnapshot && composerMetricsNumber(value.cacheHitRate)) timingData.push(["缓存命中", `${Number((value.cacheHitRate * 100).toFixed(1))}%`]);
-    if (composerMetricsNumber(detailSpeed)) timingData.push(["速度", `${Math.round(detailSpeed)}tk/s`]);
-    const requestDuration = composerMetricsNumber(detailSpeed) && composerRequestDuration(value);
-    if (requestDuration) timingData.push(["模型请求耗时", requestDuration]);
-    if (showSnapshot && value.turnId && composerMetricsNumber(value.generationDurationMs)) {
-      timingData.push(["生成耗时", formatDurationMs(value.generationDurationMs)]);
-      details.push(`生成耗时 ${composerMetricsDuration(value.generationDurationMs)}`);
-    }
-    if (showSnapshot && composerMetricsNumber(value.firstTokenMs)) details.push(`首 Token 时间 ${composerMetricsDuration(value.firstTokenMs)}`);
+    if (composerMetricsNumber(detailSpeed)) timingData.push(["输出速度", `${Math.round(detailSpeed)}tk/s`]);
+    const modelDuration = composerMetricsNumber(detailSpeed) && composerRequestDuration(value);
+    const modelDurationDetail = composerMetricsNumber(detailSpeed) ? composerRequestDurationDetail(value) : null;
+    if (modelDuration) timingData.push(["模型耗时", modelDuration]);
+    if (composerMetricsNumber(avgFirstTokenMs)) details.push(`平均首字 ${composerMetricsDuration(avgFirstTokenMs)}`);
     if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
     if (showSnapshot && composerMetricsNumber(value.cacheHitRate)) details.push(`缓存命中率 ${Number((value.cacheHitRate * 100).toFixed(1))}%`);
     if (metricsState?.value && sourceTurn) {
@@ -952,7 +956,7 @@ export function createSessionAuxController({
     const content = showSnapshot ? composerMetricsDetail(value, timingData) : null;
     metricsNode.setAttribute("role", "button");
     metricsNode.setAttribute("aria-haspopup", "dialog");
-    metricsNode.setAttribute("aria-label", [labels.join("，"), content?.label, description].filter(Boolean).join("。"));
+    metricsNode.setAttribute("aria-label", [labels.join("，"), content?.label, modelDurationDetail, description].filter(Boolean).join("。"));
     const stateRef = metricsState;
     composerTooltips?.setHooks?.(metricsNode, {
       beforeOpen() {
@@ -1045,7 +1049,7 @@ export function createSessionAuxController({
         const normalized = normalizeComposerMetrics(result.metrics, stateRef.value);
         const latestId = [...pane.state.turns.values()].at(-1)?.id;
         if (latestId && stateRef.value?.turnId === latestId && normalized?.turnId && normalized.turnId !== latestId) return;
-        // 其他统计保留原轮次身份，但 renderMetrics 已将不属于当前轮的速度置为未知；
+        // 新轮次尚无实测统计时保留上一轮完整快照（含速度），待新轮实测数据到达后一并替换；
         // 仅同轮自身出现缺口时撤掉先前总量。
         const sameTurnAsPrevious = !stateRef.value?.turnId || !normalized?.turnId || stateRef.value.turnId === normalized.turnId;
         if (normalized && normalized.source === ctx.source
