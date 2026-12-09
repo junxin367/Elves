@@ -2623,18 +2623,148 @@ test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型�
   assert.equal(ctx.peekCachedModelCatalog("antigravity:local"), null, "变更实例的内存热缓存必须同步驱逐");
   assert.equal(ctx.peekCachedModelCatalog("codex")?.models[0]?.model, "gpt-5.4", "无关实例缓存应保留");
 
-  // 3) 运行中服务端 epoch 变更：经 clearCachedModelCatalogs 驱逐该 scope 全部 models 缓存（含未出现在实例列表中的旧缓存）
+  // 3) 运行中同授权服务端 epoch 变更（服务升级重启）：走软失效，保留现有可展示目录并标记 needsRevalidate，同时触发后台静默强刷
   await ctx.readCachedModelCatalog("antigravity:wsl:unlisted");
   assert.equal(ctx.peekCachedModelCatalog("antigravity:wsl:unlisted")?.models[0]?.model, "gemini-4-hydrogen");
   ctx.getMainPaneRef = key => key === "form" ? {} : null;
   ctx.applySnapshot(makeSnapshot("epoch-2", 0, 1), ctx.privateInputScope(session), {}, "epoch-1");
   await new Promise(r => setTimeout(r, 10));
-  assert.ok(removed.includes("invalidate:models"), "全量失效须调用 readCache.invalidate 清理整类 models");
+  assert.ok(!removed.includes("invalidate:models"), "同授权 epoch 重启走软失效，不得先清空整类 models 缓存");
+  assert.equal(ctx.peekCachedModelCatalog("codex")?.models[0]?.model, "gpt-5.4");
+  assert.equal(ctx.peekCachedModelCatalog("codex")?.needsRevalidate, true, "codex 应标记待后台核对");
+  assert.equal(ctx.peekCachedModelCatalog("claude:local")?.needsRevalidate, true, "claude 应标记待后台核对");
+  assert.equal(ctx.peekCachedModelCatalog("antigravity:wsl:unlisted")?.needsRevalidate, true, "未在实例列表的旧缓存也应标记待核对");
+  assert.equal(forceReloads, 1, "运行中 epoch 变更应触发当前实例后台强制重读");
+
+  // 4) 运行中 instanceRevision 跨版本跳号（无单实例 ID）：仍走全量硬驱逐，清理整类 models 缓存
+  ctx.applySnapshot(makeSnapshot("epoch-2", 3, 1), ctx.privateInputScope(session), {}, "epoch-2");
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(removed.includes("invalidate:models"), "跨版本跳号全量硬失效须调用 readCache.invalidate 清理整类 models");
   assert.equal(ctx.peekCachedModelCatalog("codex"), null);
   assert.equal(ctx.peekCachedModelCatalog("claude:local"), null);
   assert.equal(ctx.peekCachedModelCatalog("antigravity:wsl:unlisted"), null, "未出现在当前实例列表的旧缓存也必须同步驱逐");
   assert.equal(store.size, 0, "磁盘 models 持久缓存应已全部失效");
-  assert.equal(forceReloads, 1, "运行中 epoch 变更应触发当前实例强制重读");
+  assert.equal(forceReloads, 2, "跨版本跳号硬失效后应触发当前实例强制重读");
+});
+
+
+test("架构升级回归：v7 兼容旧目录安全降级展示并触发后台强刷，冷启动 list() 一次恢复全实例缓存", async () => {
+  const now = 1_700_000_000_000;
+  const store = new Map([
+    ["models:global", {
+      version: 7,
+      loadedAt: now - 10_000,
+      models: [{
+        id: "gpt-6.1-sol", model: "gpt-6.1-sol", displayName: "GPT 6.1 Sol",
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }]
+      }],
+      defaults: { model: "gpt-6.1-sol", reasoningEffort: "ultra", fastModeAvailability: { available: true } }
+    }],
+    ["models:antigravity:wsl:wsl-cc-us:junes", {
+      version: 7,
+      loadedAt: now - 10_000,
+      models: [{ id: "gemini-4-neon", model: "gemini-4-neon", displayName: "Gemini 4 Neon", supportedReasoningEfforts: [] }],
+      defaults: { model: "gemini-4-neon", reasoningEffort: "", nativeCapabilities: { goal: true, compact: true } }
+    }],
+  ]);
+  const apiCalls = [];
+  const session = { device: { id: "dev-upgrade", createdAtMs: now }, readOnly: false };
+  const readCache = {
+    async activate() {},
+    async get(_scope, kind, id) { return store.get(`${kind}:${id}`) ?? null; },
+    async list(_scope, kind) {
+      const out = [];
+      for (const [k, value] of store.entries()) {
+        if (k.startsWith(`${kind}:`)) out.push({ id: k.slice(kind.length + 1), value });
+      }
+      return out;
+    },
+    async put(_scope, kind, id, value) { store.set(`${kind}:${id}`, value); return true; },
+    async remove(_scope, kind, id) { store.delete(`${kind}:${id}`); },
+  };
+  const ctx = rawVm.createContext({
+    Date: { now: () => now }, Map, Set, Object, Array, JSON, Promise, Math, Number, String, Boolean, RegExp, Error, AbortController,
+    setTimeout, clearTimeout,
+    URLSearchParams, location: { hash: "", pathname: "/", search: "" }, history: { state: null, replaceState() {} },
+    $: () => null, notice() {},
+    session, nativeConnectionVersion: 1, connected: true, sidebar: null, setSidebar(v) { ctx.sidebar = v; },
+    readCache,
+    privateInputScope: s => s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null,
+    activeBackend: () => "antigravity",
+    activeInstanceId: () => "antigravity:wsl:wsl-cc-us:junes",
+    sessionInstanceEnabled: () => true,
+    readMainSessionState: () => ({ selectedId: null, thread: null, creating: true }),
+    readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
+    getAllRegisteredConversationPanes: () => [],
+    notifyAllPanesModelsUpdated() {},
+    notifySidePanesModelsUpdated() {},
+    updateComposer() {},
+    scheduleCatalogRefresh() {},
+    scheduleMessages() {},
+    syncAntigravityForkCapability: () => false,
+    syncAntigravitySideCapability: () => false,
+    threadDeleted: () => false,
+    normalizeRelatedView: () => null,
+    relatedSessionView: null, relatedThreadViews: new Map(), threadSubagentCapabilities: new Map(),
+    recentHistoryPage: null, visibleMessageAnchor: () => null, relatedHistoryKey: "k",
+    catalogCacheMs: 3600_000, catalogRefreshAheadMs: 300_000, catalogRetryMs: 60_000, catalogFallbackMs: 7 * 86400_000,
+    catalogUsable: v => Number.isFinite(v?.loadedAt) && v.loadedAt > 0 && now - v.loadedAt < 7 * 86400_000,
+    catalogFresh: v => Number.isFinite(v?.loadedAt) && now - v.loadedAt < 3600_000,
+    catalogNeedsRefresh: v => !Number.isFinite(v?.loadedAt) || now - v.loadedAt >= 3300_000,
+    validCachedSkill: () => true,
+    setAppliedGlobalSkills() {}, setAppliedSkillCatalog() {}, setGlobalSkillChoices() {}, setGlobalSkillEpoch() {},
+    setGlobalSkillsInvalidated() {}, setGlobalSkillsLoadedAt() {}, setSkillCatalogRevision() {},
+    skillCatalogRequests: new Map(), skillCatalogRetryAt: new Map(), skillCatalogRevision: 0,
+    skillCatalogs: new Map(), skillScopeAliases: new Map(), stopCatalogRefresh() {},
+    creationProject: "",
+    api: async (path, payload) => {
+      apiCalls.push({ path, payload });
+      return {
+        ok: true,
+        catalogComplete: true,
+        defaultModel: "gemini-4-neon",
+        defaultReasoningEffort: "",
+        nativeCapabilities: { goal: false, compact: true },
+        data: [{ id: "gemini-4-neon", model: "gemini-4-neon", displayName: "Gemini 4 Neon Fresh", supportedReasoningEfforts: [] }]
+      };
+    },
+  });
+  for (const mod of [
+    "features/composer/catalog-resource.js",
+    "features/composer/options-state.js",
+    "features/session/thread-cache.js",
+    "features/session/thread-display.js",
+    "features/composer/model-catalog.js",
+    "features/composer/models.js",
+  ]) {
+    rawVm.runInContext(remoteSource.moduleText(mod), ctx, { filename: mod });
+  }
+
+  // 1) 冷启动单次 readCache.list 恢复全部实例，并对 v7 旧快照安全降级（过滤 Ultra、归零 Fast、关闭未验 goal）
+  await ctx.restoreReadViews(session);
+  const codexMem = ctx.peekCachedModelCatalog("codex");
+  assert.equal(codexMem?.models[0]?.model, "gpt-6.1-sol");
+  assert.deepEqual(Array.from(codexMem.models[0].supportedReasoningEfforts, e => e.reasoningEffort), ["high"],
+    "v7 降级快照必须过滤未核对的 Ultra 思考深度");
+  assert.equal(codexMem.defaults.fastModeAvailability, undefined, "v7 降级快照不得放行未核对的 Fast 可用性");
+  assert.equal(codexMem.needsRevalidate, true);
+
+  const agyMem = ctx.peekCachedModelCatalog("antigravity:wsl:wsl-cc-us:junes");
+  assert.equal(agyMem?.models[0]?.model, "gemini-4-neon", "非 Codex 实例冷启动首帧即可直接命中内存热缓存");
+  assert.equal(agyMem?.defaults?.nativeCapabilities?.goal, false, "v7 降级快照必须关闭旧版硬编码 goal:true");
+  assert.equal(agyMem?.needsRevalidate, true);
+
+  // 2) 切入 Antigravity 新建会话：同步展示降级目录（不闪“正在读取模型…”），同时后台静默强刷覆盖为最新 v8 快照
+  ctx.syncBackendModels();
+  assert.equal(rawVm.runInContext("models[0]?.displayName", ctx), "Gemini 4 Neon",
+    "切换实例同步帧立即展示兼容降级目录，不退回“正在读取模型…”");
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(apiCalls.length, 1, "needsRevalidate 快照应自动触发后台强刷");
+  assert.equal(apiCalls[0].payload.forceReload, true);
+  assert.equal(rawVm.runInContext("models[0]?.displayName", ctx), "Gemini 4 Neon Fresh",
+    "后台强刷完成后原子替换为最新模型目录");
+  assert.equal(rawVm.runInContext("modelsNeedsRevalidate", ctx), false, "刷新完成后清除 needsRevalidate 标记");
+  assert.equal(store.get("models:antigravity:wsl:wsl-cc-us:junes")?.version, currentModelCatalogCacheVersion);
 });
 
 

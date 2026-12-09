@@ -1009,10 +1009,13 @@ async fn session_instances_keep_native_ids_readers_models_and_sidebar_independen
     for (config, model) in [(&a, "model-a"), (&b, "model-b")] {
         let key = config.instance_id();
         service
-            .metadata
-            .lock()
-            .await
-            .insert(key, (Instant::now(), json!({"data":[{"model":model}]})));
+            .catalog_store
+            .seed_for_test(
+                key,
+                json!({"data":[{"model":model}]}),
+                Instant::now() + MODEL_CATALOG_TTL,
+            )
+            .await;
         let catalog = service
             .models_in(config.clone(), "/same/project", false)
             .await
@@ -1057,10 +1060,14 @@ async fn discovered_model_choices_use_the_bound_instance_catalog_without_resumin
         .await
         .unwrap();
     let unrelated = json!({"data":[{"model":"another-instance-model"}]});
-    service.metadata.lock().await.insert(
-        WslConfig::default().instance_id(),
-        (Instant::now(), unrelated),
-    );
+    service
+        .catalog_store
+        .seed_for_test(
+            WslConfig::default().instance_id(),
+            unrelated,
+            Instant::now() + MODEL_CATALOG_TTL,
+        )
+        .await;
     let history = service.session_models(&c.id, false, true).await.unwrap();
     assert_eq!(history["catalogComplete"], false);
     assert_eq!(history["data"].as_array().unwrap().len(), 1);
@@ -1072,10 +1079,13 @@ async fn discovered_model_choices_use_the_bound_instance_catalog_without_resumin
     ]}));
     let key = c.config.instance_id();
     service
-        .metadata
-        .lock()
-        .await
-        .insert(key.clone(), (Instant::now(), catalog.clone()));
+        .catalog_store
+        .seed_for_test(
+            key.clone(),
+            catalog.clone(),
+            Instant::now() + MODEL_CATALOG_TTL,
+        )
+        .await;
     let available = service.session_models(&c.id, true, false).await.unwrap();
     // 返回视图按实例偏好叠加 hiddenByInstance（50af590d），原始目录缓存不带该字段；未隐藏的模型为 false。
     let mut shown = catalog["data"].clone();
@@ -1090,10 +1100,10 @@ async fn discovered_model_choices_use_the_bound_instance_catalog_without_resumin
         .await
         .unwrap();
     assert_eq!(another_project, available, "新建与历史会话必须共用实例目录");
-    service.metadata.lock().await.insert(
-        key,
-        (Instant::now() - Duration::from_secs(301), catalog.clone()),
-    );
+    service
+        .catalog_store
+        .seed_for_test(key, catalog.clone(), Instant::now())
+        .await;
     let refreshed_history = service.session_models(&c.id, false, true).await.unwrap();
     assert_eq!(refreshed_history["data"], shown);
     let saved = service.conversation(&c.id).await.unwrap();
@@ -4360,10 +4370,13 @@ async fn api_settings_save_invalidates_sdk_catalogs_and_stale_process_catalogs()
         sdk.insert(other.into(), (Instant::now(), old.clone()));
     }
     service
-        .metadata
-        .lock()
-        .await
-        .insert(key.clone(), (Instant::now(), normalize_models(&old)));
+        .catalog_store
+        .seed_for_test(
+            key.clone(),
+            normalize_models(&old),
+            Instant::now() + MODEL_CATALOG_TTL,
+        )
+        .await;
     let process_with = |service: &Arc<Claude>, initialization: Value, epoch: u64| {
         let (writer_end, _host_end) = tokio::io::duplex(1 << 16);
         let (writer, _) = spawn_writer(writer_end, WRITE_TIMEOUT);
@@ -4389,7 +4402,7 @@ async fn api_settings_save_invalidates_sdk_catalogs_and_stale_process_catalogs()
         .insert(c.id.clone(), process_with(&service, old.clone(), 0));
 
     service.invalidate_models_cache(&key).await;
-    assert!(!service.metadata.lock().await.contains_key(&key));
+    assert!(!service.catalog_store.contains_key_for_test(&key).await);
     {
         let sdk = service.sdk_catalogs.lock().await;
         assert_eq!(sdk.len(), 1, "该实例所有项目目录的 SDK 目录都要丢弃");
@@ -4399,11 +4412,11 @@ async fn api_settings_save_invalidates_sdk_catalogs_and_stale_process_catalogs()
     let stale = service.session_models(&c.id, true, false).await.unwrap();
     assert_eq!(stale["data"][0]["model"], "old-model");
     assert!(
-        !service.metadata.lock().await.contains_key(&key),
+        !service.catalog_store.contains_key_for_test(&key).await,
         "旧进程的目录不能重新写成实例共享目录"
     );
     // 保存之后启动的进程才代表新配置，可以写入共享目录供新建会话和设置页复用。
-    let epoch = service.catalog_epoch.load(Ordering::Acquire);
+    let epoch = service.catalog_store.epoch();
     service
         .processes
         .lock()
@@ -4412,7 +4425,7 @@ async fn api_settings_save_invalidates_sdk_catalogs_and_stale_process_catalogs()
     let fresh = service.session_models(&c.id, true, false).await.unwrap();
     assert_eq!(fresh["data"][0]["model"], "new-model");
     assert_eq!(
-        service.metadata.lock().await.get(&key).unwrap().1["data"][0]["model"],
+        service.catalog_store.get_any(&key).await.unwrap().0["data"][0]["model"],
         "new-model"
     );
 }

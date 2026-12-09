@@ -1,13 +1,16 @@
 // 会话展示缓存：会话元数据、阅读位置、工作区视图与关联菜单缓存，以及切换授权时清理读取视图；显示快照的记录与恢复在 thread-display.js。
 
 import { $ } from "../../ui/dom.js";
-import { readMainSessionState } from "../../core/pane-registry.js";
+import { notifySidePanesModelsUpdated, readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { createTimestampedMemoryCache } from "../composer/catalog-resource.js";
 import {
-  modelCatalogCacheVersion, modelsPromise, setModelDefaults, setModelLoadError, setModels,
-  setModelsLoadedAt, setModelsPromise, setModelsRetryAt, setModelsScope, syncMainModelCatalogMirror
+  bumpModelSettingsVersion, clearModelCatalogEntries, invalidateModelSettings, markModelCatalogEntriesStale,
+  minDisplayableModelCatalogVersion, modelCatalogCacheVersion, modelsPromise, modelsScope,
+  removeModelCatalogEntry, resetMainModelCatalogMirror, setModelDefaults, setModelLoadError, setModels,
+  setModelsLoadedAt, setModelsNeedsRevalidate, setModelsPromise, setModelsRetryAt, setModelsScope,
+  syncMainModelCatalogMirror
 } from "../composer/options-state.js";
 import {
   catalogFallbackMs, catalogUsable, setAppliedGlobalSkills, setAppliedSkillCatalog, setGlobalSkillChoices, setGlobalSkillEpoch,
@@ -26,6 +29,13 @@ import {
 export const threadDisplays = new Map();
 export const cachedModelCatalogs = new Map();
 const modelCatalogMemoryCache = createTimestampedMemoryCache({ store: cachedModelCatalogs });
+// 软失效逻辑水印与写序号：追踪全量（按 scope）与单实例（按 [scope, cacheId]）软失效序号/时间戳及网络写序号，
+// 防止在途 readCachedModelCatalog / restoreReadViews 吞掉软失效标记，并防止异步磁盘补标覆盖或误标脏并发新快照。
+const modelCatalogSoftStaleAll = new Map();
+const modelCatalogSoftStaleByKey = new Map();
+const modelCatalogSoftStaleAllAt = new Map();
+const modelCatalogSoftStaleByKeyAt = new Map();
+const modelCatalogWriteSeq = new Map();
 export let readScope = null, readGeneration = 0, readingPositionTimer = null;
 export function setReadScope(value) { return readScope = value; }
 export function setReadGeneration(value) { return readGeneration = value; }
@@ -116,14 +126,57 @@ export const relatedMenuCache = {
       ? readCache.remove(scope, "session-menu", id) : Promise.resolve();
   }
 };
-// 用户要求模型能力共用目录；缺失 Fast 元数据或未过滤 Ultra 的旧缓存必须重新读取。
+// 用户要求模型能力共用目录；缺失 Fast 元数据或未过滤 Ultra 的早期旧缓存（< minDisplayableModelCatalogVersion）必须拒收重读。
+// 架构升级（SWR 兼容降级）：v7 及以上结构兼容的旧版本快照允许先安全降级展示（保守归零未核对的 Ultra / Fast / nativeCapabilities）
+// 并标记 needsRevalidate=true 促使后台静默刷新，避免客户端升级后新会话重新回退到“正在读取模型…”。
 // 启动恢复（thread-display.js）与切换实例时先读已有目录（OPT-001）共用这一份校验，避免两处标准分叉。
 export function validModelCatalogSnapshot(saved) {
-  return saved?.version === modelCatalogCacheVersion && Array.isArray(saved.models)
-    && saved.models.every(model => model && typeof model.model === "string"
-      && (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean")
-      && (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)))
-    && catalogUsable(saved);
+  return Boolean(normalizeCachedModelCatalog(saved));
+}
+export function normalizeCachedModelCatalog(saved) {
+  if (!saved || typeof saved !== "object" || !Array.isArray(saved.models)
+      || !saved.models.every(model => model && typeof model.model === "string"
+        && (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean")
+        && (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)))
+      || !catalogUsable(saved)) {
+    return null;
+  }
+  if (saved.version === modelCatalogCacheVersion) {
+    return saved.needsRevalidate === true ? saved : { ...saved, needsRevalidate: false };
+  }
+  const minDisplayVersion = typeof minDisplayableModelCatalogVersion === "number"
+    ? minDisplayableModelCatalogVersion : 7;
+  if (modelCatalogCacheVersion >= minDisplayVersion
+      && Number.isInteger(saved.version)
+      && saved.version >= minDisplayVersion
+      && saved.version < modelCatalogCacheVersion) {
+    // 兼容降级期间保守收紧需核对的能力标志：过滤 Ultra、隐藏未确认 Fast 与 AGY 动态命令能力，待后台强刷回包后恢复精确值。
+    const safeModels = saved.models.map(model => ({
+      ...model,
+      supportedReasoningEfforts: Array.isArray(model.supportedReasoningEfforts)
+        ? model.supportedReasoningEfforts.filter(effort => effort?.reasoningEffort !== "ultra")
+        : model.supportedReasoningEfforts
+    }));
+    const prevCaps = saved.defaults?.nativeCapabilities;
+    const safeDefaults = {
+      model: saved.defaults?.model || "",
+      reasoningEffort: saved.defaults?.reasoningEffort === "ultra" ? "" : (saved.defaults?.reasoningEffort || ""),
+      nativeCapabilities: prevCaps && typeof prevCaps === "object"
+        ? { compact: prevCaps.compact === true, goal: false }
+        : undefined,
+      fastModeAvailability: undefined,
+      fastModeOwner: saved.defaults?.fastModeOwner,
+      fastModelAliases: saved.defaults?.fastModelAliases
+    };
+    return {
+      version: saved.version,
+      loadedAt: saved.loadedAt,
+      models: safeModels,
+      defaults: safeDefaults,
+      needsRevalidate: true
+    };
+  }
+  return null;
 }
 export function modelCatalogCacheKey(contextKey) {
   return contextKey === "codex" || contextKey === "codex:local" ? "global" : contextKey;
@@ -134,34 +187,104 @@ export function hasPersistentModelCatalogReader(scope = privateInputScope(sessio
 function modelCatalogMemoryKey(owner, cacheId) {
   return JSON.stringify([owner, cacheId]);
 }
+function softStaleWatermark(owner, cacheId) {
+  const scopeSeq = typeof modelCatalogSoftStaleAll !== "undefined" ? (modelCatalogSoftStaleAll.get(owner) || 0) : 0;
+  const keySeq = typeof modelCatalogSoftStaleByKey !== "undefined"
+    ? (modelCatalogSoftStaleByKey.get(modelCatalogMemoryKey(owner, cacheId)) || 0) : 0;
+  return `${scopeSeq}:${keySeq}`;
+}
+function latestSoftStaleAt(owner, cacheId) {
+  const allAt = typeof modelCatalogSoftStaleAllAt !== "undefined" ? (modelCatalogSoftStaleAllAt.get(owner) || 0) : 0;
+  const keyAt = typeof modelCatalogSoftStaleByKeyAt !== "undefined"
+    ? (modelCatalogSoftStaleByKeyAt.get(modelCatalogMemoryKey(owner, cacheId)) || 0) : 0;
+  return Math.max(allAt, keyAt);
+}
+export function captureModelCatalogRestoreState(scope) {
+  const evictVersions = typeof modelCatalogMemoryCache.snapshotEvictVersions === "function"
+    ? modelCatalogMemoryCache.snapshotEvictVersions()
+    : new Map();
+  const writeSeqs = new Map();
+  if (typeof cachedModelCatalogs !== "undefined" && evictVersions.size === 0) {
+    for (const memKey of cachedModelCatalogs.keys()) {
+      evictVersions.set(memKey, modelCatalogMemoryCache.getEvictVersion(memKey));
+    }
+  }
+  if (typeof modelCatalogWriteSeq !== "undefined") {
+    for (const [memKey, seq] of modelCatalogWriteSeq.entries()) writeSeqs.set(memKey, seq);
+  }
+  return {
+    scope,
+    globalEvictVersion: modelCatalogMemoryCache.getGlobalEvictVersion(),
+    softStaleAllSeq: typeof modelCatalogSoftStaleAll !== "undefined" ? (modelCatalogSoftStaleAll.get(scope) || 0) : 0,
+    evictVersions,
+    writeSeqs
+  };
+}
+export function restoreCachedModelCatalogEntry(scope, contextKey, value, captured = null) {
+  if (!scope || scope !== readScope || scope !== privateInputScope(session) || typeof contextKey !== "string" || !contextKey) {
+    return null;
+  }
+  const normalized = normalizeCachedModelCatalog(value);
+  if (!normalized) return null;
+  const cacheId = modelCatalogCacheKey(contextKey);
+  const memKey = modelCatalogMemoryKey(scope, cacheId);
+  if (captured) {
+    if (modelCatalogMemoryCache.getGlobalEvictVersion() !== captured.globalEvictVersion) return null;
+    const prevEvict = captured.evictVersions?.get(memKey) || 0;
+    if (modelCatalogMemoryCache.getEvictVersion(memKey) !== prevEvict) return null;
+    const prevWrite = captured.writeSeqs?.get(memKey) || 0;
+    const curWrite = typeof modelCatalogWriteSeq !== "undefined" ? (modelCatalogWriteSeq.get(memKey) || 0) : 0;
+    if (curWrite !== prevWrite) return null;
+  }
+  const staleAt = latestSoftStaleAt(scope, cacheId);
+  const scopeSoftStaleChanged = Boolean(captured) && typeof modelCatalogSoftStaleAll !== "undefined"
+    && (modelCatalogSoftStaleAll.get(scope) || 0) !== captured.softStaleAllSeq;
+  const effective = (scopeSoftStaleChanged || (staleAt > 0 && Number(normalized.loadedAt) <= staleAt))
+    ? { ...normalized, needsRevalidate: true }
+    : normalized;
+  modelCatalogMemoryCache.put(memKey, effective, { force: false });
+  return effective;
+}
 export function applyCachedModelCatalog(saved) {
-  setModels(saved.models);
-  setModelDefaults({ model: saved.defaults?.model || "",
-    reasoningEffort: saved.defaults?.reasoningEffort || "",
-    nativeCapabilities: saved.defaults?.nativeCapabilities,
-    fastModeAvailability: saved.defaults?.fastModeAvailability,
-    fastModeOwner: saved.defaults?.fastModeOwner,
-    fastModelAliases: saved.defaults?.fastModelAliases });
-  setModelsLoadedAt(saved.loadedAt);
+  const normalized = normalizeCachedModelCatalog(saved) || saved;
+  setModels(normalized.models);
+  setModelDefaults({ model: normalized.defaults?.model || "",
+    reasoningEffort: normalized.defaults?.reasoningEffort || "",
+    nativeCapabilities: normalized.defaults?.nativeCapabilities,
+    fastModeAvailability: normalized.defaults?.fastModeAvailability,
+    fastModeOwner: normalized.defaults?.fastModeOwner,
+    fastModelAliases: normalized.defaults?.fastModelAliases });
+  setModelsLoadedAt(normalized.loadedAt);
+  if (typeof setModelsNeedsRevalidate === "function") {
+    setModelsNeedsRevalidate(normalized.needsRevalidate === true);
+  }
   if (typeof setModelLoadError === "function") setModelLoadError("");
   if (typeof syncMainModelCatalogMirror === "function") syncMainModelCatalogMirror();
 }
 // 用户要求（OPT-001）：新建会话与切换实例优先同步命中已恢复的实例模型目录，避免同步渲染首帧闪出“模型信息暂不可用”或“正在读取模型…”。
-// 内存热缓存严格按授权 scope 隔离并在每次读取时复核 validModelCatalogSnapshot；设置保存/失效统一经 removeCachedModelCatalog 同步驱逐。
+// 内存热缓存严格按授权 scope 隔离并在每次读取时复核 normalizeCachedModelCatalog；设置保存/失效统一经 removeCachedModelCatalog 同步驱逐。
 export function peekCachedModelCatalog(contextKey) {
   const owner = privateInputScope(session);
   if (!owner || owner !== readScope || typeof contextKey !== "string" || !contextKey) return null;
   const cacheId = modelCatalogCacheKey(contextKey);
-  return modelCatalogMemoryCache.peek(modelCatalogMemoryKey(owner, cacheId), validModelCatalogSnapshot);
+  const saved = modelCatalogMemoryCache.peek(modelCatalogMemoryKey(owner, cacheId), validModelCatalogSnapshot);
+  return saved ? normalizeCachedModelCatalog(saved) : null;
 }
-export function rememberCachedModelCatalog(contextKey, snapshot, { persist = true, maxAge = catalogFallbackMs } = {}) {
+export function rememberCachedModelCatalog(contextKey, snapshot, { persist = true, maxAge = catalogFallbackMs, force = false } = {}) {
   if (typeof contextKey !== "string" || !contextKey) return;
   const cacheId = modelCatalogCacheKey(contextKey);
   const owner = privateInputScope(session);
-  if (owner && owner === readScope && validModelCatalogSnapshot(snapshot)) {
-    modelCatalogMemoryCache.put(modelCatalogMemoryKey(owner, cacheId), snapshot, { force: true });
+  const normalized = normalizeCachedModelCatalog(snapshot);
+  if (owner && owner === readScope && normalized) {
+    const memKey = modelCatalogMemoryKey(owner, cacheId);
+    if (typeof modelCatalogWriteSeq !== "undefined") {
+      modelCatalogWriteSeq.set(memKey, (modelCatalogWriteSeq.get(memKey) || 0) + 1);
+    }
+    modelCatalogMemoryCache.put(memKey, normalized, { force });
   }
-  if (persist) cacheDisplayData("models", cacheId, snapshot, { maxAge });
+  if (persist && snapshot && snapshot.version === modelCatalogCacheVersion) {
+    cacheDisplayData("models", cacheId, snapshot, { maxAge });
+  }
 }
 export function removeCachedModelCatalog(scope, targetId) {
   if (!scope || typeof targetId !== "string" || !targetId) return Promise.resolve();
@@ -180,20 +303,162 @@ export function clearCachedModelCatalogs(scope, fallbackTargets = []) {
   return Promise.all((Array.isArray(fallbackTargets) ? fallbackTargets : []).map(target =>
     readCache.remove(scope, "models", modelCatalogCacheKey(target)).catch(() => {})));
 }
+// 软失效：保留当前可展示的模型目录并打上 needsRevalidate 标记，同时仅在剩余有效期内回写持久化快照（绝不延长 7 天回退上限），
+// 并同步推进软失效水印、补标尚未加载进 L1 内存的磁盘记录，使服务重启（epoch 变更）或 CLI 升级后无需清空界面且不漏标任何实例。
+export function markCachedModelCatalogStale(scope, targetId = null) {
+  if (!scope) return Promise.resolve();
+  const staleStartedAt = Date.now();
+  const targetCacheId = typeof targetId === "string" && targetId ? modelCatalogCacheKey(targetId) : null;
+  if (targetCacheId) {
+    const mk = modelCatalogMemoryKey(scope, targetCacheId);
+    if (typeof modelCatalogSoftStaleByKey !== "undefined") {
+      modelCatalogSoftStaleByKey.set(mk, (modelCatalogSoftStaleByKey.get(mk) || 0) + 1);
+    }
+    if (typeof modelCatalogSoftStaleByKeyAt !== "undefined") {
+      modelCatalogSoftStaleByKeyAt.set(mk, Math.max(modelCatalogSoftStaleByKeyAt.get(mk) || 0, staleStartedAt));
+    }
+  } else {
+    if (typeof modelCatalogSoftStaleAll !== "undefined") {
+      modelCatalogSoftStaleAll.set(scope, (modelCatalogSoftStaleAll.get(scope) || 0) + 1);
+    }
+    if (typeof modelCatalogSoftStaleAllAt !== "undefined") {
+      modelCatalogSoftStaleAllAt.set(scope, Math.max(modelCatalogSoftStaleAllAt.get(scope) || 0, staleStartedAt));
+    }
+  }
+  const writeSeqSnapshot = new Map(typeof modelCatalogWriteSeq !== "undefined" ? modelCatalogWriteSeq.entries() : []);
+  const globalEvictSnapshot = modelCatalogMemoryCache.getGlobalEvictVersion();
+  const evictSnapshot = typeof modelCatalogMemoryCache.snapshotEvictVersions === "function"
+    ? modelCatalogMemoryCache.snapshotEvictVersions()
+    : new Map();
+  const persistStale = (cacheId, record) => {
+    if (!record || record.version !== modelCatalogCacheVersion) return null;
+    if (scope !== readScope || scope !== privateInputScope(session) || typeof readCache?.put !== "function") return null;
+    const remainingMs = Math.max(0, (Number(record.loadedAt) || 0) + catalogFallbackMs - Date.now());
+    if (remainingMs <= 0) return null;
+    return readCache.put(scope, "models", cacheId, record, { maxAge: remainingMs }).catch(() => {});
+  };
+  const updatedIds = new Set();
+  const persistTasks = [];
+  for (const [memKey, record] of [...cachedModelCatalogs.entries()]) {
+    let parsed;
+    try { parsed = JSON.parse(memKey); } catch { continue; }
+    if (!Array.isArray(parsed) || parsed[0] !== scope) continue;
+    const cacheId = parsed[1];
+    if (targetCacheId && cacheId !== targetCacheId) continue;
+    if (!record || !validModelCatalogSnapshot(record)) continue;
+    updatedIds.add(cacheId);
+    const staleRecord = record.needsRevalidate === true ? record : { ...record, needsRevalidate: true };
+    modelCatalogMemoryCache.put(memKey, staleRecord, { force: true });
+    const task = persistStale(cacheId, staleRecord);
+    if (task) persistTasks.push(task);
+  }
+  const canBackfillDiskRecord = (cacheId, disk) => {
+    if (!disk || disk.needsRevalidate === true || !validModelCatalogSnapshot(disk)) return false;
+    // 防并发硬失效复活或新快照回滚：若异步读盘窗口内发生全量/单实例硬驱逐、
+    // 或磁盘记录采集时间不早于本次软失效开始时刻、或期间已有更晚的网络写入，立即跳过补标。
+    if (modelCatalogMemoryCache.getGlobalEvictVersion() !== globalEvictSnapshot) return false;
+    if (Number(disk.loadedAt) >= staleStartedAt) return false;
+    const memKey = modelCatalogMemoryKey(scope, cacheId);
+    const prevEvict = evictSnapshot.get(memKey) || 0;
+    if (modelCatalogMemoryCache.getEvictVersion(memKey) !== prevEvict) return false;
+    const prevSeq = writeSeqSnapshot.get(memKey) || 0;
+    const curSeq = typeof modelCatalogWriteSeq !== "undefined" ? (modelCatalogWriteSeq.get(memKey) || 0) : 0;
+    if (curSeq !== prevSeq) return false;
+    const mem = cachedModelCatalogs.get(memKey);
+    if (mem && Number(mem.loadedAt) >= staleStartedAt) return false;
+    return true;
+  };
+  // 补标尚在 IndexedDB 中但未预热进 L1 的记录，避免后续切入该实例时读到未标脏的 55 分钟新鲜快照。
+  if (scope === readScope && scope === privateInputScope(session)) {
+    const generation = readGeneration;
+    if (targetCacheId && !updatedIds.has(targetCacheId) && typeof readCache?.get === "function") {
+      persistTasks.push((async () => {
+        const disk = await readCache.get(scope, "models", targetCacheId).catch(() => null);
+        if (generation !== readGeneration || scope !== readScope || scope !== privateInputScope(session)) return;
+        if (!canBackfillDiskRecord(targetCacheId, disk)) return;
+        await persistStale(targetCacheId, { ...disk, needsRevalidate: true });
+      })());
+    } else if (!targetCacheId && typeof readCache?.list === "function") {
+      persistTasks.push((async () => {
+        const entries = await readCache.list(scope, "models").catch(() => []);
+        if (generation !== readGeneration || scope !== readScope || scope !== privateInputScope(session)) return;
+        for (const entry of Array.isArray(entries) ? entries : []) {
+          if (!entry || typeof entry.id !== "string" || updatedIds.has(entry.id)) continue;
+          if (!canBackfillDiskRecord(entry.id, entry.value)) continue;
+          await persistStale(entry.id, { ...entry.value, needsRevalidate: true });
+        }
+      })());
+    }
+  }
+  return Promise.all(persistTasks);
+}
+// 统一软/硬模型目录失效协调入口：
+// 一次性收口 L1 热缓存、L2 IndexedDB、运行态 modelCatalogByKey、主面板镜像与跨实例侧边面板通知，
+// 避免设置保存、CLI 升级与跨端事件同步各自拼装零散清理调用而遗漏任意一层状态。
+export function invalidateModelCatalog(scope, {
+  mode = "hard",
+  instanceId = null,
+  fallbackTargets = [],
+  notifySidePanes = true
+} = {}) {
+  const targetKey = typeof instanceId === "string" && instanceId
+    ? (instanceId === "codex:local" ? "codex" : instanceId)
+    : null;
+  let diskTask = Promise.resolve();
+  if (mode === "soft") {
+    if (scope) diskTask = markCachedModelCatalogStale(scope, instanceId).catch(() => {});
+    if (typeof markModelCatalogEntriesStale === "function") markModelCatalogEntriesStale(targetKey);
+  } else if (targetKey) {
+    if (scope) diskTask = removeCachedModelCatalog(scope, instanceId).catch(() => {});
+    if (typeof bumpModelSettingsVersion === "function") bumpModelSettingsVersion(targetKey);
+    if (typeof removeModelCatalogEntry === "function") removeModelCatalogEntry(targetKey);
+    // 单实例硬失效命中当前主面板实例时，只清空主面板全局镜像，绝不调用 invalidateModelSettings() 误杀其他无关实例的缓存与在途请求。
+    if (typeof modelsScope === "string" && targetKey === modelsScope) {
+      if (typeof resetMainModelCatalogMirror === "function") {
+        resetMainModelCatalogMirror();
+      } else {
+        setModels([]); setModelsLoadedAt(0);
+        if (typeof setModelsNeedsRevalidate === "function") setModelsNeedsRevalidate(false);
+        setModelsPromise(null); setModelsRetryAt(0);
+        setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
+      }
+    }
+  } else {
+    if (scope) diskTask = clearCachedModelCatalogs(scope, fallbackTargets).catch(() => {});
+    if (typeof invalidateModelSettings === "function") invalidateModelSettings();
+  }
+  if (notifySidePanes && typeof notifySidePanesModelsUpdated === "function") {
+    notifySidePanesModelsUpdated();
+  }
+  return diskTask;
+}
 // 读取某个实例上次成功保存的模型目录（codex 本机用 global 键）。只返回通过校验、仍在可用期内的快照；
-// 缓存损坏、读缓存被旧标签页锁住或超过 50ms 都当作没有，调用方继续走网络，不能因此阻塞选择或发送。
+// 缓存损坏、读缓存被旧标签页锁住或超过 150ms 都当作没有，调用方继续走网络，不能因此阻塞选择或发送。
 export async function readCachedModelCatalog(contextKey) {
   const owner = privateInputScope(session), generation = readGeneration;
   if (!owner || owner !== readScope || typeof contextKey !== "string" || !contextKey) return null;
   const cacheId = modelCatalogCacheKey(contextKey);
-  return modelCatalogMemoryCache.readThroughDisk(
+  const startWatermark = softStaleWatermark(owner, cacheId);
+  const raw = await modelCatalogMemoryCache.readThroughDisk(
     modelCatalogMemoryKey(owner, cacheId),
-    () => optionalCachedRead(readCache.get(owner, "models", cacheId), 50),
+    async () => {
+      const disk = await optionalCachedRead(readCache.get(owner, "models", cacheId), 150);
+      const normalized = disk ? normalizeCachedModelCatalog(disk) : null;
+      if (!normalized) return null;
+      // 无论软失效发生在读盘途中（watermark 变化），还是读盘抢在异步磁盘补标落盘前（loadedAt <= staleAt），
+      // 均强制补标 needsRevalidate 彻底堵死 TOCTOU 窗口。
+      const staleAt = latestSoftStaleAt(owner, cacheId);
+      return (softStaleWatermark(owner, cacheId) !== startWatermark
+          || (staleAt > 0 && Number(normalized.loadedAt) <= staleAt))
+        ? { ...normalized, needsRevalidate: true }
+        : normalized;
+    },
     {
       validator: validModelCatalogSnapshot,
       isCurrent: () => generation === readGeneration && owner === readScope && owner === privateInputScope(session)
     }
   );
+  return raw ? normalizeCachedModelCatalog(raw) : null;
 }
 // 启动首读与实例列表就绪后静默把各已启用实例的持久模型目录预热进内存热缓存（仅本地只读，不发网络、不阻塞首屏），
 // 使新建会话切到 Claude / Antigravity 时同步帧即可直接展示历史缓存。
@@ -273,6 +538,12 @@ export function clearReadViews() {
   readScope = null; readGeneration++;
   threadDisplays.clear();
   modelCatalogMemoryCache.clear();
+  modelCatalogSoftStaleAll.clear();
+  modelCatalogSoftStaleByKey.clear();
+  modelCatalogSoftStaleAllAt.clear();
+  modelCatalogSoftStaleByKeyAt.clear();
+  modelCatalogWriteSeq.clear();
+  if (typeof clearModelCatalogEntries === "function") clearModelCatalogEntries();
   threadSubagentCapabilities.clear();
   if (typeof threadSideCapabilities !== "undefined" && threadSideCapabilities) {
     threadSideCapabilities.clear();
@@ -296,6 +567,7 @@ export function clearReadViews() {
   setModelsRetryAt(0);
   modelsPromise?.controller?.abort();
   setModels([]); setModelsPromise(null); setModelsLoadedAt(0);
+  if (typeof setModelsNeedsRevalidate === "function") setModelsNeedsRevalidate(false);
   setModelDefaults({ model: "", reasoningEffort: "" });
   setModelLoadError(""); setModelsScope("");
   return readCache.clear(previousScope).catch(() => {});

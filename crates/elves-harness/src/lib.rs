@@ -86,6 +86,7 @@ mod channels;
 mod claude;
 mod codex;
 mod compaction_facts;
+mod model_catalog_cache;
 mod quota_snapshot;
 mod context_usage;
 mod conversation_naming;

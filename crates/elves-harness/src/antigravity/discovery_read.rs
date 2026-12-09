@@ -444,28 +444,20 @@ impl Antigravity {
             .filter_map(|(key, cmds)| cmds.supports_native_goal.map(|val| (key.clone(), val)))
             .collect();
         let instance_fork_support: HashMap<String, bool> = {
-            let mut map: HashMap<String, bool> = self
-                .catalogs
-                .lock()
-                .await
-                .iter()
-                .filter(|(_, cat)| cat.at.elapsed() < CATALOG_TTL)
-                .map(|(inst, cat)| (inst.clone(), cat.supports_session_fork))
-                .collect();
+            let mut map = self
+                .catalog_store
+                .collect_fresh_map(|cat| cat.supports_session_fork)
+                .await;
             for (inst, supported) in self.fork_support.lock().await.iter() {
                 map.entry(inst.clone()).or_insert(*supported);
             }
             map
         };
         let instance_side_support: HashMap<String, bool> = {
-            let mut map: HashMap<String, bool> = self
-                .catalogs
-                .lock()
-                .await
-                .iter()
-                .filter(|(_, cat)| cat.at.elapsed() < CATALOG_TTL)
-                .map(|(inst, cat)| (inst.clone(), cat.supports_side_threads))
-                .collect();
+            let mut map = self
+                .catalog_store
+                .collect_fresh_map(|cat| cat.supports_side_threads)
+                .await;
             for (inst, supported) in self.side_support.lock().await.iter() {
                 map.entry(inst.clone()).or_insert(*supported);
             }
@@ -802,10 +794,7 @@ impl Antigravity {
         cmd_cache_key: &(String, String),
         need_commands: bool,
     ) -> Option<(CachedCatalog, CachedCommands)> {
-        let cached = self.catalogs.lock().await.get(inst_id).cloned()?;
-        if cached.at.elapsed() >= CATALOG_TTL {
-            return None;
-        }
+        let cached = self.catalog_store.get_fresh(inst_id).await?;
         if let Some(cmds) = self
             .command_catalogs
             .lock()
@@ -868,7 +857,9 @@ impl Antigravity {
             return Ok(hit);
         }
 
-        let trimmed_cwd = cwd.trim();
+        // 仅拉取实例模型目录（`!need_commands`）时固定工作目录为空（目标用户 Home），
+        // 避免历史会话的原项目目录已被删除导致整实例 WSL 模型探测失败。
+        let trimmed_cwd = if need_commands { cwd.trim() } else { "" };
         let probe_cwd = if !trimmed_cwd.is_empty() {
             trimmed_cwd.to_owned()
         } else if config.is_local() {
@@ -886,6 +877,7 @@ impl Antigravity {
         };
 
         let account = self.quota_identity(config).await;
+        let catalog_epoch = self.catalog_store.epoch();
         let service = self.clone();
         let config_owned = config.clone();
         // Read-Over-WS 的 rpcCancel 可能在 session_new 创建临时磁盘会话后中止探测请求；
@@ -963,7 +955,6 @@ impl Antigravity {
                 let now = Instant::now();
                 Ok::<_, anyhow::Error>((
                     CachedCatalog {
-                        at: now,
                         models,
                         tier,
                         agent_info: init["agentInfo"].clone(),
@@ -1034,35 +1025,40 @@ impl Antigravity {
             spawn_cleanup(client, temp_session_id, service.clone(), config_owned);
             let probed_fork_support = catalog.supports_session_fork;
             let probed_side_support = catalog.supports_side_threads;
+            // 通过统一 `catalog_store` 原子复核 `epoch` 并提交 L1+L2，随后在各派生能力锁内独立复核 `epoch` 防止覆盖软失效。
             service
-                .fork_support
-                .lock()
-                .await
-                .insert(inst_id.clone(), probed_fork_support);
-            service
-                .side_support
-                .lock()
-                .await
-                .insert(inst_id.clone(), probed_side_support);
-            service
-                .catalogs
-                .lock()
-                .await
-                .insert(inst_id.clone(), catalog.clone());
+                .catalog_store
+                .commit_fresh(&inst_id, catalog_epoch, catalog.clone(), |cat| {
+                    cat.to_persisted(&inst_id)
+                })
+                .await;
+            {
+                let mut fork_map = service.fork_support.lock().await;
+                if service.catalog_store.epoch() == catalog_epoch {
+                    fork_map.insert(inst_id.clone(), probed_fork_support);
+                }
+            }
+            {
+                let mut side_map = service.side_support.lock().await;
+                if service.catalog_store.epoch() == catalog_epoch {
+                    side_map.insert(inst_id.clone(), probed_side_support);
+                }
+            }
             if need_commands || cmds.supports_native_goal.is_some() {
-                service
-                    .command_catalogs
-                    .lock()
-                    .await
-                    .insert(cmd_cache_key, cmds.clone());
+                let mut cmd_map = service.command_catalogs.lock().await;
+                if service.catalog_store.epoch() == catalog_epoch {
+                    cmd_map.insert(cmd_cache_key, cmds.clone());
+                }
             }
             // 同步更新同实例已加载会话的内存能力标记，避免手动升级 CLI 后旧落盘的 Some(false) 继续压制分支或侧边入口。
             {
                 let mut saved = service.saved.lock().await;
-                for conv in saved.conversations.values_mut() {
-                    if !conv.deleted && conv.config.instance_id() == inst_id {
-                        conv.supports_native_fork = Some(probed_fork_support);
-                        conv.supports_native_side = Some(probed_side_support);
+                if service.catalog_store.epoch() == catalog_epoch {
+                    for conv in saved.conversations.values_mut() {
+                        if !conv.deleted && conv.config.instance_id() == inst_id {
+                            conv.supports_native_fork = Some(probed_fork_support);
+                            conv.supports_native_side = Some(probed_side_support);
+                        }
                     }
                 }
             }
@@ -1087,30 +1083,16 @@ impl Antigravity {
 
     pub(super) async fn cached_fork_support(&self, config: &EnvConfig) -> Option<bool> {
         let inst_id = config.instance_id();
-        if let Some(supported) = self
-            .catalogs
-            .lock()
-            .await
-            .get(&inst_id)
-            .filter(|c| c.at.elapsed() < CATALOG_TTL)
-            .map(|c| c.supports_session_fork)
-        {
-            return Some(supported);
+        if let Some(cat) = self.catalog_store.get_fresh(&inst_id).await {
+            return Some(cat.supports_session_fork);
         }
         self.fork_support.lock().await.get(&inst_id).copied()
     }
 
     pub(crate) async fn cached_side_support(&self, config: &EnvConfig) -> Option<bool> {
         let inst_id = config.instance_id();
-        if let Some(supported) = self
-            .catalogs
-            .lock()
-            .await
-            .get(&inst_id)
-            .filter(|c| c.at.elapsed() < CATALOG_TTL)
-            .map(|c| c.supports_side_threads)
-        {
-            return Some(supported);
+        if let Some(cat) = self.catalog_store.get_fresh(&inst_id).await {
+            return Some(cat.supports_side_threads);
         }
         self.side_support.lock().await.get(&inst_id).copied()
     }
@@ -1120,9 +1102,9 @@ impl Antigravity {
             .lock()
             .await
             .insert(instance_id.to_owned(), supported);
-        if let Some(cat) = self.catalogs.lock().await.get_mut(instance_id) {
-            cat.supports_session_fork = supported;
-        }
+        self.catalog_store
+            .mutate_in_place(instance_id, |cat| cat.supports_session_fork = supported)
+            .await;
         if let Some(tid) = thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-")) {
             let changed = {
                 let mut saved = self.saved.lock().await;
@@ -1157,9 +1139,9 @@ impl Antigravity {
             .lock()
             .await
             .insert(instance_id.to_owned(), supported);
-        if let Some(cat) = self.catalogs.lock().await.get_mut(instance_id) {
-            cat.supports_side_threads = supported;
-        }
+        self.catalog_store
+            .mutate_in_place(instance_id, |cat| cat.supports_side_threads = supported)
+            .await;
         if let Some(tid) = thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-")) {
             let changed = {
                 let mut saved = self.saved.lock().await;
@@ -1208,16 +1190,79 @@ impl Antigravity {
             .is_ok_and(|(_, cmds)| cmds.supports_native_goal == Some(true))
     }
 
+    /// 后台 SWR 刷新 Antigravity 模型目录；复用 `catalog_store` 的 RAII 单飞去重并固定在用户 Home 目录探测，
+    /// 传 `force: false` 避免与并发预热撞车双重冷启，失败保留旧缓存，绝不阻塞前端首帧展示。
+    fn refresh_models_in_background(self: &Arc<Self>, config: &EnvConfig) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let inst_id = config.instance_id();
+        let service = self.clone();
+        let cfg = config.clone();
+        runtime.spawn(async move {
+            let Some(_guard) = service.catalog_store.try_begin_refresh(inst_id) else {
+                return;
+            };
+            let _ = service
+                .probe_catalog_with_options(&cfg, "", false, false)
+                .await;
+        });
+    }
+
     pub(crate) async fn models_in(
         self: &Arc<Self>,
         config: EnvConfig,
         cwd: &str,
         force: bool,
     ) -> anyhow::Result<Value> {
-        let (catalog, cmds) = self
-            .probe_catalog_with_options(&config, cwd, force, false)
-            .await?;
         let inst_id = config.instance_id();
+        let cmd_cache_key = (inst_id.clone(), Self::command_catalog_cwd_key(&config, cwd));
+        let (catalog, cmds) = if !force {
+            if let Some(hit) = self
+                .try_cached_catalog(&inst_id, &cmd_cache_key, false)
+                .await
+            {
+                hit
+            } else {
+                // 三层 SWR：经统一 `catalog_store` 先查 L1 过期/软失效条目，再查 L2 持久化盘回退（内部带 epoch 线性化）。
+                let stale_or_disk = match self.catalog_store.get_any(&inst_id).await {
+                    Some((cat, fresh)) => Some((cat, !fresh)),
+                    None => self
+                        .catalog_store
+                        .restore_from_disk(&inst_id, CachedCatalog::from_persisted)
+                        .await
+                        .map(|(cat, fresh)| (cat, !fresh)),
+                };
+                if let Some((cat, needs_refresh)) = stale_or_disk {
+                    if needs_refresh {
+                        self.refresh_models_in_background(&config);
+                    }
+                    let fallback_goal = self
+                        .command_catalogs
+                        .lock()
+                        .await
+                        .iter()
+                        .find(|((id, _), c)| {
+                            id == &inst_id && c.is_fresh() && c.supports_native_goal.is_some()
+                        })
+                        .and_then(|(_, c)| c.supports_native_goal);
+                    (
+                        cat,
+                        CachedCommands {
+                            at: Instant::now(),
+                            commands: Vec::new(),
+                            supports_native_goal: fallback_goal,
+                        },
+                    )
+                } else {
+                    self.probe_catalog_with_options(&config, cwd, false, false)
+                        .await?
+                }
+            }
+        } else {
+            self.probe_catalog_with_options(&config, cwd, true, false)
+                .await?
+        };
         let mut decorated = crate::instance_settings::decorate_antigravity_model_visibility(
             &self.directory,
             &inst_id,

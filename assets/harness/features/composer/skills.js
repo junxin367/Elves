@@ -15,7 +15,7 @@ import {
 } from "./catalog-resource.js";
 import { modelContextKey } from "./model-catalog.js";
 import {
-  modelDefaults, modelsLoadedAt, modelsPromise, modelsRetryAt, modelsScope, setModelDefaults
+  modelDefaults, modelsLoadedAt, modelsNeedsRevalidate, modelsPromise, modelsRetryAt, modelsScope, setModelDefaults
 } from "./options-state.js";
 import {
   appliedGlobalSkills, appliedSkillCatalog, catalogCacheMs, catalogFallbackMs, catalogFresh,
@@ -115,9 +115,12 @@ export function scheduleCatalogRefresh() {
   const online = typeof connected === "undefined" || connected;
   const deadlines = [], time = Date.now();
   const due = loadedAt => loadedAt + catalogCacheMs - catalogRefreshAheadMs;
-  if (online && modelsLoadedAt && !modelsPromise)
+  if (online && modelsLoadedAt && !modelsPromise) {
+    const modelsFreshNow = !(typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate)
+      && catalogFresh({ loadedAt: modelsLoadedAt });
     deadlines.push(Math.max(modelDefaults.fastModeAvailability?.available === null ? time
-      : catalogFresh({ loadedAt: modelsLoadedAt }) ? due(modelsLoadedAt) : time, modelsRetryAt));
+      : modelsFreshNow ? due(modelsLoadedAt) : time, modelsRetryAt));
+  }
   const writable = typeof isSkillTargetWritable === "function" ? isSkillTargetWritable() : true;
   const context = online && writable ? activeSkillCatalogContext() : null;
   const instanceOk = !context?.payload?.instanceId

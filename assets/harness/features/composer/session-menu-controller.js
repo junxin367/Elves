@@ -713,7 +713,7 @@ export function createSessionMenuController({
       modelMenu.append(element("p", "popover-empty muted", "正在读取可用模型…"));
       fitSessionModelMenu();
     }
-    if (!cached || isIsolated || Date.now() - paneCatalog.loadedAt > 60_000) {
+    if (!cached || paneCatalog.needsRevalidate === true || isIsolated || Date.now() - paneCatalog.loadedAt > 60_000) {
       try {
         const loadOpts = capabilities.fixedThread
           ? { includeAvailable: isIsolated, context: { backend, instanceId, threadId: currentThreadId() || undefined } }

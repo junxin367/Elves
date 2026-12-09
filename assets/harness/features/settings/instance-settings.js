@@ -21,11 +21,11 @@ import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId, availableSessionInstances, sessionInstanceEnabled, sessionInstances } from "../session/instances.js";
 import { setInstanceDisplay } from "../session/instance-catalog.js";
-import { removeCachedModelCatalog } from "../session/thread-cache.js";
+import { invalidateModelCatalog } from "../session/thread-cache.js";
 import {
   formatSendShortcutLabels, isMacShortcutPlatform, normalizeSendShortcut
 } from "../composer/composer-rules.js";
-import { invalidateModelSettings, setSelectedEffort } from "../composer/options-state.js";
+import { setSelectedEffort } from "../composer/options-state.js";
 import { sharedSettingsState, sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
 import {
   abortInstanceSettingsRead, cachedInstanceSettings, hydratePersistedInstanceSettings,
@@ -40,12 +40,6 @@ const sections = {
 };
 const settingsInstanceIdPattern = /^[a-z][a-z0-9:_-]{0,159}$/;
 const rememberedSettingsInstances = new Map();
-function evictModelCatalog(scope, targetId) {
-  return (typeof removeCachedModelCatalog === "function"
-    ? removeCachedModelCatalog(scope, targetId)
-    : readCache.remove(scope, "models", targetId === "codex:local" ? "global" : targetId)
-  ).catch(() => {});
-}
 function settingsInstanceStorageKey(scope) {
   return scope ? `elves-settings-instance:${scope}` : "";
 }
@@ -417,11 +411,11 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         mainView.hidden = false;
         syncApiSubpageHeader(null);
         invalidateInstanceSettings(targetId);
-        void evictModelCatalog(scope, targetId);
+        void invalidateModelCatalog(scope, { mode: "hard", instanceId: targetId, notifySidePanes: true }).catch(() => {});
         if (targetId === activeInstanceId()) {
-          invalidateModelSettings();
-          // evictModelCatalog 已同步驱逐内存热缓存并写入 readCache 删除标记；先同步启动强刷登记 modelsPromise，再更新输入区。
-          if (scope === privateInputScope(session)) void loadModels(true).catch(() => {});
+          // 统一失效入口已同步驱逐 L1/L2 与运行态槽位；先同步启动强刷登记 promise，再更新输入区。
+          // 透传 includeAvailable:true，避免当前停留在 Claude 历史会话时被后端返回 catalogComplete:false 导致目录清空。
+          if (scope === privateInputScope(session)) void loadModels(true, { includeAvailable: true }).catch(() => {});
           updateComposer();
         }
         void refresh(true).then(() => {
@@ -1285,10 +1279,12 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         setRuntimeOp(id, { phase: "success", message: okMsg, output: "", failedAction: "" });
         if (alive() && selected === id) notice(okMsg);
         if (upgrade?.upgraded) {
-          void evictModelCatalog(scope, id);
+          // 架构收敛（软失效）：CLI 升级完成后保留当前目录过渡展示并标记待核对，随后后台静默强刷，
+          // 不清空当前模型列表，避免用户升级后切回新会话看到“正在读取模型…”。
+          void invalidateModelCatalog(scope, { mode: "soft", instanceId: id, notifySidePanes: true }).catch(() => {});
           if (id === activeInstanceId()) {
-            invalidateModelSettings();
-            if (scope === privateInputScope(session)) void loadModels(true).catch(() => {});
+            // 透传 includeAvailable:true，确保 Claude 历史会话的后台强刷真正触发原生重探而非命中后端旧缓存。
+            if (scope === privateInputScope(session)) void loadModels(true, { background: true, includeAvailable: true }).catch(() => {});
             updateComposer();
           }
         }
@@ -2227,23 +2223,23 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       if (name === "models" || name === "general"
           && ["ultraReasoningEnabled", "defaultServiceTier", "hiddenModelIds"]
             .some(key => Object.hasOwn(settings, key))) {
-        // 已确认的配置变更即使设置窗口已关闭也须失效缓存；其他实例的旧磁盘目录同样不能在下次启动恢复。
-        void evictModelCatalog(scope, id);
-        if (id === activeInstanceId()) {
+        if (id === activeInstanceId() && record.backend === "codex" && record.settings.ultraReasoningEnabled === false) {
           // 关闭 Ultra 后清理所有已挂载面板（主会话与侧边会话）尚未提交的 Ultra 选择，避免下一次发送继续携带禁用等级；已有原生会话深度保持原值。
-          if (record.backend === "codex" && record.settings.ultraReasoningEnabled === false) {
-            if (readMainComposerState().selectedEffort === "ultra") setSelectedEffort("");
-            if (typeof getAllRegisteredConversationPanes === "function") {
-              for (const pane of getAllRegisteredConversationPanes()) {
-                if (pane?.composer?.state?.selectedEffort === "ultra" && pane.backend !== "claude") {
-                  pane.composer.state.selectedEffort = "";
-                }
+          if (readMainComposerState().selectedEffort === "ultra") setSelectedEffort("");
+          if (typeof getAllRegisteredConversationPanes === "function") {
+            for (const pane of getAllRegisteredConversationPanes()) {
+              if (pane?.composer?.state?.selectedEffort === "ultra" && pane.backend !== "claude") {
+                pane.composer.state.selectedEffort = "";
               }
             }
           }
-          invalidateModelSettings();
+        }
+        // 已确认的配置变更通过统一硬失效入口同步驱逐 L1/L2、运行态注册表并通知侧边面板。
+        void invalidateModelCatalog(scope, { mode: "hard", instanceId: id, notifySidePanes: true }).catch(() => {});
+        if (id === activeInstanceId()) {
           if (scope === privateInputScope(session)) {
-            void loadModels(!Object.hasOwn(settings, "hiddenModelIds")).catch(() => {});
+            // 仅改 hiddenModelIds 时保持 force=false（后端直接按现有缓存重算可见性），同时透传 includeAvailable:true 兼容 Claude 历史会话。
+            void loadModels(!Object.hasOwn(settings, "hiddenModelIds"), { includeAvailable: true }).catch(() => {});
           }
           updateComposer();
         }

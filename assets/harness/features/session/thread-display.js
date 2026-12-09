@@ -6,6 +6,7 @@ import { readMainSessionState } from "../../core/pane-registry.js";
 import { session, setSidebar, sidebar } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { contextUsage, normalizeComposerMetrics } from "../composer/metrics.js";
+import { modelsLoadedAt, modelsScope } from "../composer/options-state.js";
 import {
   catalogUsable, setGlobalSkillChoices, setGlobalSkillEpoch, setGlobalSkillsInvalidated,
   setGlobalSkillsLoadedAt, validCachedSkill
@@ -18,10 +19,10 @@ import {
   relatedHistoryKey, relatedSessionView, threadSideCapabilities, threadSubagentCapabilities
 } from "./related-state.js";
 import {
-  applyCachedModelCatalog, cacheDisplayData, currentThreadDisplay, discardPersistentThreadDisplay,
-  optionalCachedRead, persistentThreadDisplayAllowed, readGeneration, readScope, rememberCachedModelCatalog,
-  setReadGeneration, setReadScope, sidebarSnapshot, threadDisplayKey, threadDisplays, threadEphemeralState,
-  validModelCatalogSnapshot
+  applyCachedModelCatalog, cacheDisplayData, captureModelCatalogRestoreState, currentThreadDisplay,
+  discardPersistentThreadDisplay, optionalCachedRead, persistentThreadDisplayAllowed, readGeneration,
+  readScope, rememberCachedModelCatalog, restoreCachedModelCatalogEntry, setReadGeneration, setReadScope,
+  sidebarSnapshot, threadDisplayKey, threadDisplays, threadEphemeralState, validModelCatalogSnapshot
 } from "./thread-cache.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 
@@ -151,11 +152,19 @@ export async function restoreReadViews(value) {
   if (readScope === scope && sidebar) return;
   setReadScope(scope);
   const revision = setReadGeneration(readGeneration + 1);
+  // 读盘前采样 L1 驱逐代次与软失效水印，防止异步读盘窗口内发生硬驱逐/软失效后旧磁盘记录复活或吞掉待核对标记。
+  const modelRestoreState = typeof captureModelCatalogRestoreState === "function"
+    ? captureModelCatalogRestoreState(scope) : null;
   const load = (async () => {
     await readCache.activate(scope);
-    const [savedSidebar, view, modelCatalog, globalSkills] = await Promise.all([
+    const [savedSidebar, view, modelCatalogEntries, globalSkills] = await Promise.all([
       readCache.get(scope, "sidebar", "main"), readCache.get(scope, "view", "last"),
-      readCache.get(scope, "models", "global"), readCache.get(scope, "skills", "global")
+      // 架构优化：单次只读事务批量恢复当前授权下全部实例的模型目录（Codex + Claude + Antigravity），
+      // 消除重启后首帧切入非 Codex 实例因异步预热尚未完成或 50ms 读盘竞态导致的“正在读取模型…”。
+      typeof readCache.list === "function"
+        ? readCache.list(scope, "models")
+        : readCache.get(scope, "models", "global").then(value => (value ? [{ id: "global", value }] : [])),
+      readCache.get(scope, "skills", "global")
     ]);
     const requested = new URLSearchParams(location.hash.slice(1)).get("thread");
     const id = requested || view?.threadId;
@@ -163,7 +172,7 @@ export async function restoreReadViews(value) {
     // 此处仅恢复会话选择与展示元数据（thread），不再将旧 IndexedDB transcript 预灌进内存缓存。
     const display = typeof id === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(id)
       ? await readCache.get(scope, "thread", id) : null;
-    return { savedSidebar, view, modelCatalog, globalSkills, id, display, requested };
+    return { savedSidebar, view, modelCatalogEntries, globalSkills, id, display, requested };
   })().catch(() => null);
   // 缓存损坏、空间不足或旧标签页锁住数据库时，首屏直接走网络，不等待缓存修复。
   const saved = await optionalCachedRead(load);
@@ -177,9 +186,22 @@ export async function restoreReadViews(value) {
         && project.threads.every(validSummary)))
     setSidebar(sidebarSnapshot(saved.savedSidebar));
   // 模型目录校验与恢复和切换实例时共用（thread-cache.js 的 validModelCatalogSnapshot / applyCachedModelCatalog）。
-  if (validModelCatalogSnapshot(saved.modelCatalog)) {
-    rememberCachedModelCatalog("codex", saved.modelCatalog, { persist: false });
-    applyCachedModelCatalog(saved.modelCatalog);
+  for (const entry of Array.isArray(saved.modelCatalogEntries) ? saved.modelCatalogEntries : []) {
+    if (!entry || typeof entry.id !== "string" || !validModelCatalogSnapshot(entry.value)) continue;
+    const contextKey = entry.id === "global" ? "codex" : entry.id;
+    let restored = entry.value;
+    if (typeof restoreCachedModelCatalogEntry === "function" && modelRestoreState) {
+      restored = restoreCachedModelCatalogEntry(scope, contextKey, entry.value, modelRestoreState);
+      if (!restored) continue;
+    } else {
+      rememberCachedModelCatalog(contextKey, entry.value, { persist: false });
+    }
+    const currentScope = typeof modelsScope === "string" && modelsScope ? modelsScope : "codex";
+    const currentLoadedAt = typeof modelsLoadedAt === "number" ? modelsLoadedAt : 0;
+    if (contextKey === "codex" && currentScope === "codex"
+        && (!currentLoadedAt || Number(restored.loadedAt) > currentLoadedAt)) {
+      applyCachedModelCatalog(restored);
+    }
   }
   if (saved.globalSkills && Array.isArray(saved.globalSkills.data)
       && saved.globalSkills.data.every(validCachedSkill)

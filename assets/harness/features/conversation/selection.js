@@ -21,10 +21,11 @@ import {
 } from "../composer/creation-state.js";
 import { restoreDraft, restoreQueuedMessageEdit } from "../composer/draft-restore.js";
 import { draftKey, rememberDraft } from "../composer/drafts.js";
-import { reconcileRemoteFastPreference } from "../composer/model-catalog.js";
+import { modelContextKey, reconcileRemoteFastPreference } from "../composer/model-catalog.js";
 import { resetComposerOptions } from "../composer/new-chat.js";
 import {
-  modelsLoadedAt, modelsPromise, setModelLoadError, setModelsPromise, setModelsRetryAt
+  modelCatalogByKey, modelsLoadedAt, modelsPromise, modelsScope, setModelLoadError, setModelsPromise,
+  setModelsRetryAt
 } from "../composer/options-state.js";
 import { focusPromptEnd, requestPromptEndFocus, syncRequestedPromptEndFocus } from "../composer/prompt-editor.js";
 import { renderSelectedSkills } from "../composer/selected-skills.js";
@@ -119,14 +120,31 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   restoreDraft(draftKey()); resetComposerOptions(); renderApprovals();
   if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
   else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
-  // 若同实例目录尚未完整加载（例如刚看过历史 Claude 会话仅收到 catalogComplete:false、历史读取仍在途或上次读取临时失败），
-  // 显式进入新建会话时中止陈旧的历史读取并清除退避与旧错误，让 updateComposer -> syncBackendModels 立即补读完整目录。
-  if (!modelsLoadedAt) {
-    if (modelsPromise?.threadId) {
-      modelsPromise.controller?.abort();
-      setModelsPromise(null);
+  // 按目标新建实例精准核对权威槽位与主面板镜像：若目标实例目录尚未完整加载（如刚看过历史 Claude 会话仅收到 catalogComplete:false、
+  // 历史读取仍在途或上次读取临时失败），只清理目标实例的历史读取、退避与旧错误，绝不误杀旧会话实例的在途请求，
+  // 让紧随其后的 updateComposer -> syncBackendModels 立即补读目标实例完整目录。
+  const targetModelKey = typeof modelContextKey === "function"
+    ? modelContextKey(creationInstanceId)
+    : (creationInstanceId === "codex:local" ? "codex" : creationInstanceId);
+  const targetModelEntry = typeof modelCatalogByKey !== "undefined" ? modelCatalogByKey.get(targetModelKey) : null;
+  const targetScopeMatches = typeof modelsScope === "string" ? modelsScope === targetModelKey : true;
+  const targetLoadedAt = targetScopeMatches ? modelsLoadedAt : (targetModelEntry ? targetModelEntry.loadedAt : 0);
+  if (!targetLoadedAt) {
+    if (targetModelEntry) {
+      if (targetModelEntry.promise?.threadId) {
+        targetModelEntry.promise.controller?.abort?.();
+        targetModelEntry.promise = null;
+      }
+      targetModelEntry.retryAt = 0;
+      targetModelEntry.error = "";
     }
-    setModelsRetryAt(0); setModelLoadError("");
+    if (targetScopeMatches) {
+      if (modelsPromise?.threadId) {
+        modelsPromise.controller?.abort?.();
+        setModelsPromise(null);
+      }
+      setModelsRetryAt(0); setModelLoadError("");
+    }
   }
   $("#thread-title").textContent = "新建会话";
   // 用户要求新建会话顶部副标题随当前所选本机/WSL 实例动态展示，不再写死“在本机创建会话”。

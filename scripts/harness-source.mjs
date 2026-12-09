@@ -1044,6 +1044,27 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     // 实例设置新增的模型配置版本由入口模块初始化；源码片段测试只加载函数时也从同一初值开始。
     if (!Object.hasOwn(context, "modelSettingsVersion") && /\bmodelSettingsVersion\b/.test(code))
       context.modelSettingsVersion = 0;
+    if (!Object.hasOwn(context, "modelSettingsVersionByKey")
+        && /\b(modelSettingsVersionByKey|getModelSettingsVersion|bumpModelSettingsVersion)\b/.test(code)) {
+      const versionMap = new Map();
+      const normKey = key => (typeof key === "string" && key ? (key === "codex:local" ? "codex" : key) : "");
+      context.modelSettingsVersionByKey = versionMap;
+      if (!Object.hasOwn(context, "getModelSettingsVersion") && !code.includes("function getModelSettingsVersion(")) {
+        context.getModelSettingsVersion = (key = "") => {
+          const normalized = normKey(key);
+          return normalized ? (versionMap.get(normalized) || 0) : 0;
+        };
+      }
+      if (!Object.hasOwn(context, "bumpModelSettingsVersion") && !code.includes("function bumpModelSettingsVersion(")) {
+        context.bumpModelSettingsVersion = key => {
+          const normalized = normKey(key);
+          if (!normalized) return 0;
+          const next = (versionMap.get(normalized) || 0) + 1;
+          versionMap.set(normalized, next);
+          return next;
+        };
+      }
+    }
     // 旧的局部函数用例默认没有独立客户端本机附件；专门验证该能力的用例必须注入真实附件状态。
     for (const [name, value] of Object.entries({
       composerLocalInputsPayload: () => [], composerLocalInputsSupported: () => false,
@@ -1587,15 +1608,20 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       definitions.push(moduleText("features/composer/skill-context.js"));
     }
     const modelCatalogHelpers = [
-      "validModelCatalogSnapshot", "modelCatalogCacheKey", "hasPersistentModelCatalogReader",
+      "validModelCatalogSnapshot", "normalizeCachedModelCatalog", "modelCatalogCacheKey",
+      "hasPersistentModelCatalogReader", "captureModelCatalogRestoreState", "restoreCachedModelCatalogEntry",
       "applyCachedModelCatalog", "peekCachedModelCatalog", "rememberCachedModelCatalog",
-      "removeCachedModelCatalog", "clearCachedModelCatalogs", "readCachedModelCatalog",
-      "warmCachedModelCatalogs", "readCachedInstanceModels"
+      "removeCachedModelCatalog", "clearCachedModelCatalogs", "markCachedModelCatalogStale",
+      "invalidateModelCatalog", "readCachedModelCatalog", "warmCachedModelCatalogs",
+      "readCachedInstanceModels"
     ];
     if (modelCatalogHelpers.some(missing)) {
       if (!Object.hasOwn(context, "optionalCachedRead")) context.optionalCachedRead = task => task;
       if (!Object.hasOwn(context, "catalogFallbackMs")) context.catalogFallbackMs = 7 * 24 * 60 * 60 * 1000;
-      for (const [setter, name] of [["setModels", "models"], ["setModelDefaults", "modelDefaults"], ["setModelsLoadedAt", "modelsLoadedAt"]]) {
+      for (const [setter, name] of [
+        ["setModels", "models"], ["setModelDefaults", "modelDefaults"],
+        ["setModelsLoadedAt", "modelsLoadedAt"], ["setModelsNeedsRevalidate", "modelsNeedsRevalidate"]
+      ]) {
         if (!Object.hasOwn(context, setter) && !definitions.some(line => line.startsWith(`function ${setter}(`))) {
           definitions.push(`function ${setter}(value) { return ${name} = value; }`);
         }
@@ -1605,7 +1631,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         .replace(/\breadScope\b/g, '(typeof readScope !== "undefined" ? readScope : null)')
         .replace(/\breadGeneration\b/g, '(typeof readGeneration !== "undefined" ? readGeneration : 0)');
       const helperImpl = runInContext(
-        `(() => {\n${moduleText("features/composer/catalog-resource.js")}\nconst cachedModelCatalogs = typeof globalThis.cachedModelCatalogs !== "undefined" ? globalThis.cachedModelCatalogs : new Map();\nconst modelCatalogMemoryCache = createTimestampedMemoryCache({ store: cachedModelCatalogs });\n${helperSource}\nreturn { ${modelCatalogHelpers.join(", ")} };\n})()`,
+        `(() => {\n${moduleText("features/composer/catalog-resource.js")}\nconst cachedModelCatalogs = typeof globalThis.cachedModelCatalogs !== "undefined" ? globalThis.cachedModelCatalogs : new Map();\nconst modelCatalogMemoryCache = createTimestampedMemoryCache({ store: cachedModelCatalogs });\nconst modelCatalogSoftStaleAll = new Map();\nconst modelCatalogSoftStaleByKey = new Map();\nconst modelCatalogSoftStaleAllAt = new Map();\nconst modelCatalogSoftStaleByKeyAt = new Map();\nconst modelCatalogWriteSeq = new Map();\n${helperSource}\nreturn { ${modelCatalogHelpers.join(", ")} };\n})()`,
         context
       );
       const customReadCached = Object.hasOwn(context, "readCachedModelCatalog");

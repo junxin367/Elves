@@ -142,7 +142,8 @@ export function createTimestampedMemoryCache({
     evictByPredicate,
     clear,
     getGlobalEvictVersion: () => globalEvictVersion,
-    getEvictVersion: key => evictVersions.get(key) || 0
+    getEvictVersion: key => evictVersions.get(key) || 0,
+    snapshotEvictVersions: () => new Map(evictVersions)
   };
 }
 

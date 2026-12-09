@@ -14,7 +14,7 @@ import {
 } from "./creation-state.js";
 import { deleteDraft, draftKey, snapshotDraft, storeDraft } from "./drafts.js";
 import { modelForId } from "./model-catalog.js";
-import { instancePermissionCatalogs, modelSettingsVersion } from "./options-state.js";
+import { getModelSettingsVersion, instancePermissionCatalogs, modelSettingsVersion } from "./options-state.js";
 import { activeBackend, isAntigravity, isClaude, privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId } from "../session/instances.js";
 import { sharedSettingsState } from "../settings/shared-state.js";
@@ -91,9 +91,10 @@ export function rememberNewChatSettings(patch) {
   });
 }
 export function codexCreationDefaultsKey() {
-  // 实例模型设置变更后，新建默认值和在途旧读取同时失效，不能继续显示旧模型或已关闭的 Ultra。
+  // 实例模型设置变更（含单实例硬失效）后，新建默认值和在途旧读取同时失效，不能继续显示旧模型或已关闭的 Ultra。
+  const instanceVersion = typeof getModelSettingsVersion === "function" ? getModelSettingsVersion(activeInstanceId()) : 0;
   return readMainSessionState().creating && session?.capabilities?.codexSessionDefaults === true && !isClaude() && !isAntigravity()
-    ? JSON.stringify([privateInputScope(session), nativeConnectionVersion, creationProject, readMainSessionState().selectionVersion, modelSettingsVersion]) : "";
+    ? JSON.stringify([privateInputScope(session), nativeConnectionVersion, creationProject, readMainSessionState().selectionVersion, modelSettingsVersion, instanceVersion]) : "";
 }
 export function codexCreationDefaults() {
   const key = codexCreationDefaultsKey();

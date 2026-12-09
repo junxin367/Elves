@@ -7,9 +7,10 @@ import {
 import { session } from "../../core/state.js";
 import { creationProject } from "./creation-state.js";
 import {
-  ensureModelCatalogEntry, modelCatalogByKey, modelDefaults, modelLoadError, models, modelsLoadedAt, modelsPromise,
-  modelsRetryAt, modelsScope, setModelDefaults, setModelLoadError, setModels, setModelsLoadedAt, setModelsPromise,
-  setModelsRetryAt, setModelsScope, syncMainModelCatalogMirror
+  ensureModelCatalogEntry, modelCatalogByKey, modelDefaults, modelLoadError, models, modelsLoadedAt,
+  modelsNeedsRevalidate, modelsPromise, modelsRetryAt, modelsScope, setModelDefaults, setModelLoadError,
+  setModels, setModelsLoadedAt, setModelsNeedsRevalidate, setModelsPromise, setModelsRetryAt, setModelsScope,
+  syncMainModelCatalogMirror
 } from "./options-state.js";
 import { activeBackend, isClaude, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
@@ -51,18 +52,21 @@ export function syncBackendModels() {
     if (modelsLoadedAt > 0 && typeof syncMainModelCatalogMirror === "function") {
       syncMainModelCatalogMirror(modelsScope);
     }
-    modelsPromise?.controller?.abort();
+    // 架构收敛：在途请求归属于各自实例槽位（entry.promise），主面板切走时仅切换主面板投影指针，
+    // 不再中止旧实例请求，避免误杀侧边面板正在等待的同实例加载。
     setModelsScope(key);
-    setModelsPromise(null);
     const savedEntry = typeof modelCatalogByKey !== "undefined" ? modelCatalogByKey.get(key) : null;
-    if (savedEntry && savedEntry.loadedAt > 0) {
+    if (savedEntry) {
       setModels(savedEntry.models);
       setModelDefaults(savedEntry.defaults);
       setModelsLoadedAt(savedEntry.loadedAt);
+      if (typeof setModelsNeedsRevalidate === "function") setModelsNeedsRevalidate(savedEntry.needsRevalidate === true);
       setModelsRetryAt(savedEntry.retryAt || 0);
       setModelLoadError(savedEntry.error || "");
+      setModelsPromise(savedEntry.promise || null);
     } else {
-      setModels([]); setModelsLoadedAt(0); setModelsRetryAt(0);
+      setModels([]); setModelsLoadedAt(0); setModelsRetryAt(0); setModelsPromise(null);
+      if (typeof setModelsNeedsRevalidate === "function") setModelsNeedsRevalidate(false);
       setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
     }
   }
@@ -85,6 +89,7 @@ export function readModelCatalogForInstance(instanceId = null) {
       models,
       defaults: modelDefaults,
       loadedAt: modelsLoadedAt,
+      needsRevalidate: typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate,
       retryAt: modelsRetryAt,
       error: modelLoadError,
       promise: modelsPromise
@@ -97,6 +102,7 @@ export function readModelCatalogForInstance(instanceId = null) {
       entry.models = Array.isArray(memoryCached.models) ? memoryCached.models : [];
       entry.defaults = memoryCached.defaults || { model: "", reasoningEffort: "" };
       entry.loadedAt = Number(memoryCached.loadedAt) || 0;
+      entry.needsRevalidate = memoryCached.needsRevalidate === true;
       entry.error = "";
     }
   }
@@ -105,6 +111,7 @@ export function readModelCatalogForInstance(instanceId = null) {
     models: entry.models,
     defaults: entry.defaults,
     loadedAt: entry.loadedAt,
+    needsRevalidate: entry.needsRevalidate === true,
     retryAt: entry.retryAt,
     error: entry.error,
     promise: entry.promise

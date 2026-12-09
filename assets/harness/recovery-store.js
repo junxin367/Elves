@@ -380,7 +380,7 @@ export function createReadCache({ indexedDB = globalThis.indexedDB,
         try {
           if (!scope || owner !== scope || revision !== generation || readOwner.result !== scope)
             throw new Error("只读快照所属授权已变化");
-          work(tx, Array.isArray(readIndex.result) ? readIndex.result : [], done);
+          work(tx, Array.isArray(readIndex.result) ? readIndex.result : [], done, fail);
         } catch (error) { fail(error); }
       };
     }, mode);
@@ -515,6 +515,103 @@ export function createReadCache({ indexedDB = globalThis.indexedDB,
             if (value !== null && owner === scope && generation === revision) accessedAtOverlay.set(key, time);
             done(value);
           };
+        }, "readonly");
+      });
+    },
+    // 按类型一次性只读拉取当前授权下全部未过期快照（在事务开启同步采样 pendingWrites 与 pendingKindInvalidations 叠加层，
+    // 消除 await open() 窗口竞态并在读取完成后复核授权，供冷启动首读批量预热各实例模型目录）。
+    list(scope, kind) {
+      if (!readCacheKinds.has(kind)) return Promise.reject(new Error("缓存类型无效"));
+      const revision = generation;
+      if (!scope || owner !== scope || revision !== generation)
+        return Promise.reject(new Error("只读快照所属授权已变化"));
+      return lifecycle.then(() => {
+        if (!scope || owner !== scope || revision !== generation)
+          return Promise.reject(new Error("只读快照所属授权已变化"));
+        return owned(scope, revision, (tx, index, done, fail) => {
+          const readTime = now();
+          const kindInv = pendingKindInvalidations.get(kind);
+          const kindInvalidatedAt = kindInv && kindInv.scope === scope && kindInv.revision === revision
+            ? kindInv.opId : 0;
+          const overlay = new Map();
+          for (const [key, pending] of pendingWrites) {
+            if (pending.kind !== kind || pending.scope !== scope || pending.revision !== revision
+                || pending.opId <= kindInvalidatedAt) continue;
+            let parsedKey;
+            try { parsedKey = JSON.parse(key); } catch { continue; }
+            const id = Array.isArray(parsedKey) && typeof parsedKey[1] === "string" ? parsedKey[1] : "";
+            if (!id) continue;
+            if (pending.type === "delete" || pending.expiresAt <= readTime) {
+              overlay.set(id, { deleted: true });
+              continue;
+            }
+            try {
+              const value = JSON.parse(pending.serialized);
+              overlay.set(id, { deleted: false, value, key });
+            } catch {
+              overlay.set(id, { deleted: true });
+            }
+          }
+          if (kindInvalidatedAt > 0) {
+            const results = [];
+            for (const [id, entry] of overlay) {
+              if (!entry.deleted && entry.value !== null) {
+                accessedAtOverlay.set(entry.key, readTime);
+                results.push({ id, value: entry.value });
+              }
+            }
+            done(results);
+            return;
+          }
+          const candidates = index.filter(entry => entry.kind === kind);
+          const merged = new Map();
+          const finalize = () => {
+            if (!scope || owner !== scope || revision !== generation) {
+              fail(new Error("只读快照所属授权已变化"));
+              return;
+            }
+            for (const [id, entry] of overlay) {
+              if (entry.deleted) merged.delete(id);
+              else if (entry.value !== null) {
+                accessedAtOverlay.set(entry.key, readTime);
+                merged.set(id, entry.value);
+              }
+            }
+            done([...merged.entries()].map(([id, value]) => ({ id, value })));
+          };
+          let remaining = 0;
+          const store = tx.objectStore("records");
+          for (const record of candidates) {
+            let parsedKey;
+            try { parsedKey = JSON.parse(record.key); } catch { continue; }
+            const id = Array.isArray(parsedKey) && typeof parsedKey[1] === "string" ? parsedKey[1] : "";
+            if (!id) continue;
+            if (overlay.has(id)) continue;
+            if (record.expiresAt <= readTime) {
+              void removeIfStaleOrCorrupt(scope, kind, id).catch(() => {});
+              continue;
+            }
+            remaining++;
+            const read = store.get(record.key);
+            read.onsuccess = () => {
+              if (typeof read.result === "string") {
+                try {
+                  const value = JSON.parse(read.result);
+                  if (value !== null) {
+                    if (owner === scope && generation === revision) accessedAtOverlay.set(record.key, readTime);
+                    merged.set(id, value);
+                  }
+                } catch {
+                  void removeIfStaleOrCorrupt(scope, kind, id).catch(() => {});
+                }
+              } else {
+                void removeIfStaleOrCorrupt(scope, kind, id).catch(() => {});
+              }
+              remaining--;
+              if (remaining === 0) finalize();
+            };
+          }
+          if (remaining === 0) finalize();
         }, "readonly");
       });
     },

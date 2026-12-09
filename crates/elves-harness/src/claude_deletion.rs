@@ -212,7 +212,6 @@ impl permanent::Backend for Claude {
             self.processes.lock().await.remove(id);
             self.requests.lock().await.remove(id);
             self.observed.lock().await.remove(id);
-            self.metadata.lock().await.remove(id);
             self.publish(json!({"method":"thread/deleted","params":{"threadId":id}}));
         }
         saved

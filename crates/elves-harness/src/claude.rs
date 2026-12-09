@@ -808,14 +808,12 @@ pub(super) struct Claude {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     // 记录最近一次发现会话同步完成的时刻，合并同一次切换会话并发进入的 thread/history 双重全量 read_history。
     discovered_synced_at: std::sync::Mutex<HashMap<String, Instant>>,
-    metadata: Mutex<HashMap<String, (Instant, Value)>>,
-    // 实例原生配置（API 设置等）改变模型目录的代数：在代数变化之前开始的探测、启动的 CLI 进程，其目录结果已过期，
-    // 不能再写入 metadata / sdk_catalogs 共享缓存，否则保存 API 设置后旧模型列表会被重新缓存。
-    catalog_epoch: AtomicU64,
+    /// 统一实例模型目录三层 SWR 协调器（托管 L1 内存、精确 `fresh_until`、L2 持久化、`epoch` 与 RAII 单飞刷新）。
+    catalog_store: crate::model_catalog_cache::InstanceCatalogStore<Value>,
     // SDK 传输用的原生初始化目录（模型、命令等）；按实例和项目目录缓存，避免每个会话启动都拉起一次探测进程。
     sdk_catalogs: Mutex<HashMap<String, (Instant, Value)>>,
-    // 正在后台重新探测的目录键，避免同一目录同时起多个探测进程。
-    sdk_catalog_refreshing: Mutex<std::collections::HashSet<String>>,
+    // 正在后台重新探测的 SDK 目录键（统一复用 `InflightRefreshTracker` RAII 守卫）。
+    sdk_catalog_refreshing: crate::model_catalog_cache::InflightRefreshTracker,
     // 正在后台唤醒空闲队列的会话 ID 集合，防止重复 resumeQueued 引发并发唤醒风暴。
     queue_wakeups: std::sync::Mutex<std::collections::HashSet<String>>,
     // SDK 宿主/读取器脚本在各 WSL 实例里的路径；用来判断哪些 CLI 进程属于本程序，数据目录不变，进程生命周期内只换算一次。
@@ -920,6 +918,11 @@ impl Claude {
             }
         }
         let deletions = crate::session_deletion::Store::new(directory, "claude")?;
+        let catalog_store = crate::model_catalog_cache::InstanceCatalogStore::new(
+            storage.clone(),
+            "claude",
+            MODEL_CATALOG_TTL,
+        );
         Ok(Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             _storage: storage,
@@ -934,10 +937,9 @@ impl Claude {
             processes: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             discovered_synced_at: std::sync::Mutex::new(HashMap::new()),
-            metadata: Mutex::new(HashMap::new()),
-            catalog_epoch: AtomicU64::new(0),
+            catalog_store,
             sdk_catalogs: Mutex::new(HashMap::new()),
-            sdk_catalog_refreshing: Mutex::new(std::collections::HashSet::new()),
+            sdk_catalog_refreshing: crate::model_catalog_cache::InflightRefreshTracker::new(),
             queue_wakeups: std::sync::Mutex::new(std::collections::HashSet::new()),
             sdk_scripts: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -986,6 +988,7 @@ impl Claude {
         });
         #[cfg(not(test))]
         {
+            self.spawn_catalog_warmup(&runtime);
             let service = Arc::downgrade(self);
             runtime.spawn(async move {
                 loop {
@@ -1002,6 +1005,67 @@ impl Claude {
                 }
             });
         }
+    }
+
+    /// 服务启动后错峰空闲预热已启用 Claude 实例的模型目录（延迟 8 秒，避开首屏与 Antigravity 预热高峰）。
+    /// 仅对本机或当前已运行的 WSL 实例执行（循环内逐项实时核对，绝不唤醒已停止的 WSL 发行版），
+    /// 纳入 `models_refreshing` 单飞去重，已有新鲜内存/磁盘缓存时跳过。
+    #[cfg(not(test))]
+    fn spawn_catalog_warmup(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
+        let weak = Arc::downgrade(self);
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let Some(service) = weak.upgrade() else {
+                return;
+            };
+            if !service.accepting() {
+                return;
+            }
+            let Some(controller) = service.controller.get().and_then(Weak::upgrade) else {
+                return;
+            };
+            let enabled = controller.shared_settings.enabled_claude_instance_ids().await;
+            if enabled.is_empty() {
+                return;
+            }
+            let environments = super::preferences::detect(&controller.state_dir, false).await;
+            let targets: Vec<WslConfig> = super::instances::catalog(&environments)
+                .into_iter()
+                .filter(|instance| {
+                    instance.backend == "claude"
+                        && instance.ready
+                        && enabled.iter().any(|id| id == &instance.id)
+                })
+                .map(|instance| WslConfig {
+                    distribution: instance.distribution,
+                    user: instance.user,
+                    executable: instance.executable,
+                })
+                .collect();
+            for config in targets {
+                if !service.accepting() {
+                    break;
+                }
+                if !config.is_local() && !service.is_wsl_running(&config).await {
+                    continue;
+                }
+                let key = config.instance_id();
+                if service.catalog_store.get_fresh(&key).await.is_some() {
+                    continue;
+                }
+                if let Some((_, true)) = service
+                    .catalog_store
+                    .restore_from_disk(&key, |record| record.models)
+                    .await
+                {
+                    continue;
+                }
+                let Some(_refresh_guard) = service.catalog_store.try_begin_refresh(key) else {
+                    continue;
+                };
+                let _ = service.probe_models_if_needed(config, "").await;
+            }
+        });
     }
 
     /// 回收长时间空闲的 WSL 只读读取器（慢通道 `discovery` 与快通道 `fast`）：

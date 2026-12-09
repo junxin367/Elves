@@ -46,7 +46,10 @@ import {
   queueCapability, threadReadOnly, threadReadOnlyMessage
 } from "../session/capabilities.js";
 import { recordRuntimeDiagnostic, stream } from "../session/connection-state.js";
-import { activeInstanceId, conversationInstanceId, newChatBackendOptions, sessionInstanceEnabled } from "../session/instances.js";
+import {
+  activeInstanceId, conversationInstanceId, newChatBackendOptions, sessionInstanceEnabled,
+  threadInstanceConfirmed
+} from "../session/instances.js";
 import { relatedSessionView } from "../session/related-state.js";
 import { sideThreadExpired } from "../session/related.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
@@ -84,7 +87,7 @@ import {
 } from "./prompt-editor.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import { composerDiagnosticState, queuedEditHasOriginalImages, sendSyncSatisfied, setComposerDiagnosticState } from "./send-state.js";
-import { globalSkillChoices, skillCatalogs, skillChoices } from "./skill-catalog.js";
+import { catalogNeedsRefresh, globalSkillChoices, skillCatalogs, skillChoices } from "./skill-catalog.js";
 import { warmSessionOnInput } from "./warm.js";
 import {
   MAX_INLINE_QUOTES, MAX_TOTAL_QUOTE_CHARS, addQuoteToList, isGoalSlashPrompt,
@@ -1734,11 +1737,24 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const paneCatalog = fixedThread && typeof readModelCatalogForInstance === "function"
       ? readModelCatalogForInstance(instanceId)
       : { models, defaults: modelDefaults, loadedAt: modelsLoadedAt, retryAt: 0, error: modelLoadError, promise: modelsPromise };
-    // 跨后端/跨实例侧边面板打开且本地尚无本实例目录时，静默按本实例上下文拉取模型目录（不覆盖主面板目录），
-    // 确保 Codex 侧边面板 Fast 按钮与模型名称及时就绪。
-    if (fixedThread && paneOnline && sessionTypeEnabled && !paneCatalog.loadedAt && !paneCatalog.promise
-        && Date.now() >= (paneCatalog.retryAt || 0) && typeof loadModels === "function" && instanceId) {
-      void loadModels(false, { syncFromComposer: true, context: { backend, instanceId, threadId: id || undefined } }).catch(() => {});
+    // 跨后端/跨实例侧边面板打开且已确认实例归属后，按本实例上下文静默拉取或后台 SWR 刷新模型目录（不覆盖主面板目录）：
+    // - 历史 Claude 侧边面板无缓存时保持只读（避免每 60s 反复发送必返 catalogComplete:false 的无效请求，留待点开菜单时传 includeAvailable:true）；
+    // - 已有缓存且需后台核对/过期时（含 Claude），带 includeAvailable:true 与 background:true 后台刷新，绝不污染错误提示。
+    const sideInstanceConfirmed = !id || typeof threadInstanceConfirmed !== "function"
+      || threadInstanceConfirmed(id, backend, t);
+    const sideStaleCatalog = paneCatalog.loadedAt > 0
+      && (paneCatalog.needsRevalidate === true
+        || (typeof catalogNeedsRefresh === "function" && catalogNeedsRefresh({ loadedAt: paneCatalog.loadedAt })));
+    const sideNeedsCatalog = sideStaleCatalog || (!paneCatalog.loadedAt && backend !== "claude");
+    if (fixedThread && paneOnline && sessionTypeEnabled && sideInstanceConfirmed && sideNeedsCatalog
+        && !paneCatalog.promise && Date.now() >= (paneCatalog.retryAt || 0)
+        && typeof loadModels === "function" && instanceId) {
+      void loadModels(false, {
+        syncFromComposer: true,
+        background: sideStaleCatalog,
+        ...(sideStaleCatalog && backend === "claude" ? { includeAvailable: true, allowStaleCache: true } : {}),
+        context: { backend, instanceId, threadId: id || undefined }
+      }).catch(() => {});
     }
     const blockedBy = !sessionTypeEnabled && action !== "stop" ? "backend-disabled"
       : editingMsg ? "message-edit"

@@ -333,12 +333,41 @@ impl PendingRequest {
 
 #[derive(Clone)]
 struct CachedCatalog {
-    at: Instant,
     models: Value,
     tier: Option<Value>,
     agent_info: Value,
     supports_session_fork: bool,
     supports_side_threads: bool,
+}
+
+impl CachedCatalog {
+    fn to_persisted(&self, inst_id: &str) -> Option<crate::model_catalog_cache::PersistedModelCatalog> {
+        self.models["data"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+            .then(|| crate::model_catalog_cache::PersistedModelCatalog {
+                version: crate::model_catalog_cache::CACHE_VERSION,
+                instance_id: inst_id.to_owned(),
+                backend: "antigravity".to_owned(),
+                collected_at_ms: crate::now_ms(),
+                stale: false,
+                models: self.models.clone(),
+                tier: self.tier.clone(),
+                agent_info: self.agent_info.clone(),
+                supports_session_fork: Some(self.supports_session_fork),
+                supports_side_threads: Some(self.supports_side_threads),
+            })
+    }
+
+    fn from_persisted(record: crate::model_catalog_cache::PersistedModelCatalog) -> Self {
+        Self {
+            models: record.models,
+            tier: record.tier,
+            agent_info: record.agent_info,
+            supports_session_fork: record.supports_session_fork.unwrap_or(false),
+            supports_side_threads: record.supports_side_threads.unwrap_or(false),
+        }
+    }
 }
 
 /// 按 `(instance_id, cwd_key)` 隔离缓存 ACP `available_commands_update` 结果，
@@ -818,7 +847,8 @@ pub(crate) struct Antigravity {
     deferred_deletion_notify: Arc<tokio::sync::Notify>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     requests: Mutex<HashMap<String, BTreeMap<String, PendingRequest>>>,
-    catalogs: Mutex<HashMap<String, CachedCatalog>>,
+    /// 统一实例模型目录三层 SWR 协调器（托管 L1 内存、精确 `fresh_until`、L2 持久化、`epoch` 与 RAII 单飞刷新）。
+    catalog_store: crate::model_catalog_cache::InstanceCatalogStore<CachedCatalog>,
     command_catalogs: Mutex<HashMap<(String, String), CachedCommands>>,
     /// 按实例记录 `agy acp` `initialize` 实测是否宣告 `sessionCapabilities.fork`，用于会话视图快速回填。
     fork_support: Mutex<HashMap<String, bool>>,
@@ -1008,6 +1038,11 @@ impl Antigravity {
         }
         let deferred_deletion_notify = Arc::new(tokio::sync::Notify::new());
         let acp_pool = acp_pool::AcpPool::new(deferred_deletion_notify.clone());
+        let catalog_store = crate::model_catalog_cache::InstanceCatalogStore::new(
+            storage.clone(),
+            "antigravity",
+            CATALOG_TTL,
+        );
         Ok(Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             directory: directory.to_owned(),
@@ -1020,7 +1055,7 @@ impl Antigravity {
             deferred_deletion_notify,
             locks: Mutex::new(HashMap::new()),
             requests: Mutex::new(HashMap::new()),
-            catalogs: Mutex::new(HashMap::new()),
+            catalog_store,
             command_catalogs: Mutex::new(HashMap::new()),
             fork_support: Mutex::new(HashMap::new()),
             side_support: Mutex::new(HashMap::new()),
@@ -1093,6 +1128,8 @@ impl Antigravity {
         self.spawn_runtime_reclaimer(&runtime);
         #[cfg(not(test))]
         self.spawn_deferred_deletion_worker(&runtime);
+        #[cfg(not(test))]
+        self.spawn_catalog_warmup(&runtime);
         // 用户要求（2026-12-05）：启动程序时自动更新一次 agy，之后在实例空闲时再更新（详见 `agy_update`）。
         // 单元测试里不启动，避免在开发机上真的执行 `agy update`；运维可设 `ELVES_AGY_UPDATE=off` 整体关闭。
         #[cfg(not(test))]
@@ -1230,9 +1267,78 @@ impl Antigravity {
         agy_update::clamp_wait(earliest)
     }
 
-    /// agy 更新成功后，按版本缓存的模型目录、命令清单与 `agy usage` 子命令支持标记作废，下次使用时重新探测。
+    /// 服务启动后错峰空闲预热已启用 Antigravity 实例的模型目录（延迟 6 秒，避免与首屏探测争抢）。
+    /// 仅对本机或当前已运行的 WSL 实例执行（循环内逐项实时核对，绝不唤醒已停止的 WSL 发行版），
+    /// 纳入 `catalog_refreshing` 单飞去重，已有新鲜内存/磁盘缓存时直接跳过。
+    #[cfg(not(test))]
+    fn spawn_catalog_warmup(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
+        let weak = Arc::downgrade(self);
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let Some(service) = weak.upgrade() else {
+                return;
+            };
+            if !service.is_accepting() {
+                return;
+            }
+            let Some(controller) = service.controller.get().and_then(Weak::upgrade) else {
+                return;
+            };
+            let enabled = controller.shared_settings.enabled_antigravity_instance_ids().await;
+            if enabled.is_empty() {
+                return;
+            }
+            let environments = super::preferences::detect(&controller.state_dir, false).await;
+            let targets: Vec<EnvConfig> = super::instances::catalog(&environments)
+                .into_iter()
+                .filter(|instance| {
+                    instance.backend == "antigravity"
+                        && instance.ready
+                        && enabled.iter().any(|id| id == &instance.id)
+                })
+                .map(|instance| EnvConfig {
+                    distribution: instance.distribution,
+                    user: instance.user,
+                    executable: instance.executable,
+                })
+                .collect();
+            for config in targets {
+                if !service.is_accepting() {
+                    break;
+                }
+                if !config.is_local() && !service.is_wsl_running(&config.distribution).await {
+                    continue;
+                }
+                let inst_id = config.instance_id();
+                if service.catalog_store.get_fresh(&inst_id).await.is_some() {
+                    continue;
+                }
+                if let Some((_, true)) = service
+                    .catalog_store
+                    .restore_from_disk(&inst_id, CachedCatalog::from_persisted)
+                    .await
+                {
+                    continue;
+                }
+                let Some(_refresh_guard) = service.catalog_store.try_begin_refresh(inst_id) else {
+                    continue;
+                };
+                let _ = service
+                    .probe_catalog_with_options(&config, "", false, false)
+                    .await;
+            }
+        });
+    }
+
+    /// agy 更新成功后，通过统一 `catalog_store` 在持 L1 锁内同步推进目录代次与版本代次、对模型目录做软失效
+    /// （保留旧列表供立即展示并强制后台重探），同时作废命令清单、分支/侧边能力与 `agy usage` 子命令支持标记。
     async fn invalidate_version_caches(&self, instance_id: &str) {
-        self.catalogs.lock().await.remove(instance_id);
+        self.catalog_store
+            .soft_invalidate(instance_id, || {
+                self.quota_version_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            })
+            .await;
         self.command_catalogs
             .lock()
             .await
@@ -1250,8 +1356,6 @@ impl Antigravity {
         }
         {
             let mut cache = self.quota_usage_cache.lock().await;
-            self.quota_version_epoch
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if let Some(entry) = cache.get_mut(instance_id) {
                 entry.cli_usage_unsupported = false;
             }

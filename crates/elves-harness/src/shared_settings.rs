@@ -353,6 +353,28 @@ impl SharedSettings {
         ids
     }
 
+    /// 读取共享设置中显式启用的 Claude 实例标识列表（供 Harness 启动后空闲错峰预热模型目录复用）。
+    pub async fn enabled_claude_instance_ids(&self) -> Vec<String> {
+        let _serial = self.serial.lock().await;
+        let Ok((document, _)) = self.read() else {
+            return Vec::new();
+        };
+        let Ok(settings) = effective(&document.values) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = settings["sessionInstances"]
+            .as_object()
+            .into_iter()
+            .flat_map(|entries| entries.iter())
+            .filter_map(|(id, enabled)| {
+                (id.starts_with("claude:") && enabled.as_bool() == Some(true))
+                    .then(|| id.clone())
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
     pub fn instance_version(&self) -> (&str, u64) {
         // 用户要求保存后不重复加载；回执携带同一服务的原生设置版本，用于识别随后到达的同版本通知。
         (&self.epoch, self.instance_revision.load(Ordering::Acquire))

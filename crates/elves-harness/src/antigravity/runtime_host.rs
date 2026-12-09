@@ -537,33 +537,48 @@ impl Antigravity {
             if models["data"].as_array().is_some_and(|rows| !rows.is_empty()) {
                 let inst_id = c.config.instance_id();
                 let gate = self.lock(&format!("catalog:{inst_id}")).await;
-                if let Ok(_guard) = gate.try_lock()
-                    && self
-                        .quota_version_epoch
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        == version_epoch_before
-                {
+                if let Ok(_guard) = gate.try_lock() {
                     let supports_session_fork = projection::supports_session_fork(&init);
                     let supports_side_threads = projection::supports_side_threads(&init);
-                    self.fork_support
-                        .lock()
-                        .await
-                        .insert(inst_id.clone(), supports_session_fork);
-                    self.side_support
-                        .lock()
-                        .await
-                        .insert(inst_id.clone(), supports_side_threads);
-                    self.catalogs.lock().await.insert(
-                        inst_id,
-                        CachedCatalog {
-                            at: Instant::now(),
-                            models,
-                            tier: tier.clone(),
-                            agent_info: init["agentInfo"].clone(),
-                            supports_session_fork,
-                            supports_side_threads,
-                        },
-                    );
+                    let cached = CachedCatalog {
+                        models,
+                        tier: tier.clone(),
+                        agent_info: init["agentInfo"].clone(),
+                        supports_session_fork,
+                        supports_side_threads,
+                    };
+                    self.catalog_store
+                        .commit_fresh_if(
+                            &inst_id,
+                            || {
+                                self.quota_version_epoch
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    == version_epoch_before
+                            },
+                            cached,
+                            |cat| cat.to_persisted(&inst_id),
+                        )
+                        .await;
+                    {
+                        let mut fork_map = self.fork_support.lock().await;
+                        if self
+                            .quota_version_epoch
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == version_epoch_before
+                        {
+                            fork_map.insert(inst_id.clone(), supports_session_fork);
+                        }
+                    }
+                    {
+                        let mut side_map = self.side_support.lock().await;
+                        if self
+                            .quota_version_epoch
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == version_epoch_before
+                        {
+                            side_map.insert(inst_id, supports_side_threads);
+                        }
+                    }
                 }
             }
         }

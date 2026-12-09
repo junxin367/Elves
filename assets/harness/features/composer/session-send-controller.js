@@ -74,7 +74,7 @@ import {
   rememberedNewChatSettings, selectCreatedThread
 } from "./new-chat-settings.js";
 import {
-  draftPermissionChoices, instancePermissionCatalogs, modelDefaults, modelLoadError,
+  draftPermissionChoices, getModelSettingsVersion, instancePermissionCatalogs, modelDefaults, modelLoadError,
   modelSettingsVersion, models, modelsLoadedAt,
   remoteFastWrites, remoteFastWriting, selectedDraftFast, setRemoteFastState,
   setRemoteFastWriting, setSelectedDraftFast
@@ -1383,13 +1383,16 @@ export function createSessionSendController({
     const instancePreferences = isolatedNewChat ? rememberedNewChatSettings() : null;
     if (instancePreferences && (instancePreferences.model || instancePreferences.reasoningEffort || instancePreferences.permissionMode)) {
       const prefScope = newChatPreferenceScope(), project = creationProject,
-        connection = nativeConnectionVersion, settingsVer = modelSettingsVersion, targetAntigravity = backend === "antigravity";
+        connection = nativeConnectionVersion, settingsVer = modelSettingsVersion,
+        instanceSettingsVer = typeof getModelSettingsVersion === "function" ? getModelSettingsVersion(instanceId) : 0,
+        targetAntigravity = backend === "antigravity";
       const needsModels = Boolean(instancePreferences.model || instancePreferences.reasoningEffort);
       const current = () => currentAuthorization() && creatingNow()
         && (targetAntigravity ? activePaneBackend() === "antigravity" : activePaneBackend() === "claude")
         && newChatPreferenceScope() === prefScope && creationProject === project
         && pane.bindingEpoch === startEpoch && nativeConnectionVersion === connection
-        && modelSettingsVersion === settingsVer;
+        && modelSettingsVersion === settingsVer
+        && (typeof getModelSettingsVersion !== "function" || getModelSettingsVersion(instanceId) === instanceSettingsVer);
       let loadedModels;
       try {
         // 用户要求新建会话恢复三项记忆；模型目录及权限能力读取完成后再构造请求，不能把加载中误判为已失效。

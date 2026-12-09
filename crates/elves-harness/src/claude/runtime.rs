@@ -43,11 +43,19 @@ impl Claude {
     /// 旧版 Elves 的后台任务仍持有会话时，按“已在另一个应用中打开”处理，既不迁移也不停止它们。
     pub(super) async fn spawn(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Arc<Process>> {
         self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
-        let catalog = {
+        let (catalog, catalog_epoch) = {
             let _stage = crate::send_timing::stage("claudeSpawnCatalogMs");
-            let mut catalog = self.sdk_catalog(c).await?;
+            // 在获取 sdk_catalog 前同步采样 catalog_epoch，避免后续 ensure_not_held_elsewhere 等异步检查期间
+            // 发生 invalidate_models_cache 后，旧目录仍被打上新 epoch 复活进 catalog_store。
+            let epoch_before = self.catalog_store.epoch();
+            let (mut catalog, fresh) = self.sdk_catalog_with_freshness(c).await?;
             catalog["permissionModes"] = json!(crate::permissions::claude_modes(&c.config).await);
-            catalog
+            let effective_epoch = if fresh && self.catalog_store.epoch() == epoch_before {
+                epoch_before
+            } else {
+                u64::MAX
+            };
+            (catalog, effective_epoch)
         };
         // 用户要求别的应用持有会话时不能在这里继续：两个 CLI 写同一份记录会损坏历史。
         // 接回自己宿主里仍在执行的 CLI 不受影响（WSL 按脚本路径识别，本机按 `--claude-host` / 当前进程识别）。
@@ -85,8 +93,17 @@ impl Claude {
                 )
                 || c.native_status["background"].is_string());
         let _stage = crate::send_timing::stage("claudeSpawnLaunchIoMs");
-        self.launch_io(c, writer, reader, None, None, Some(catalog), attach)
-            .await
+        self.launch_io_with_epoch(
+            c,
+            writer,
+            reader,
+            None,
+            None,
+            Some(catalog),
+            attach,
+            Some(catalog_epoch),
+        )
+        .await
     }
 
     /// 宿主和读取器脚本写入数据目录并换算成该实例里的路径（每个实例只换算一次，脚本内容随程序版本固定）。
@@ -221,32 +238,43 @@ impl Claude {
     /// 模型目录、命令目录仍由同一 WSL 的原生 CLI 初始化响应提供（探测进程不恢复会话、不发送模型消息）。
     /// 同一实例和项目目录五分钟内共用一次探测结果；用户要求缩短操作等待：过期的结果先继续使用并在后台重新探测，
     /// 发送和重连不再为了更新目录多等一次完整的 CLI 启动（实测冷启动一次 6–29 秒）。只有从未探测过才同步等待。
-    pub(super) async fn sdk_catalog(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Value> {
+    pub(super) async fn sdk_catalog_with_freshness(
+        self: &Arc<Self>,
+        c: &Conversation,
+    ) -> anyhow::Result<(Value, bool)> {
         let key = format!("{}\n{}", c.config.instance_id(), c.linux_cwd);
         let cached = self.sdk_catalogs.lock().await.get(&key).cloned();
         match catalog_plan(cached.as_ref().map(|(at, _)| at.elapsed())) {
-            CatalogPlan::Serve => return Ok(cached.unwrap().1),
+            CatalogPlan::Serve => return Ok((cached.unwrap().1, true)),
             CatalogPlan::ServeAndRefresh => {
                 self.refresh_sdk_catalog_in_background(c, key);
-                return Ok(cached.unwrap().1);
+                return Ok((cached.unwrap().1, false));
             }
             CatalogPlan::Probe => {}
         }
         let gate = self.lock(&format!("sdk-catalog:{key}")).await;
         let _serial = gate.lock().await;
         // 等锁期间别的调用可能已经探测完成。
-        if let Some((_, catalog)) = self.sdk_catalogs.lock().await.get(&key) {
-            return Ok(catalog.clone());
+        if let Some((at, catalog)) = self.sdk_catalogs.lock().await.get(&key) {
+            return Ok((catalog.clone(), at.elapsed() < MODEL_CATALOG_TTL));
         }
-        let epoch = self.catalog_epoch.load(Ordering::Acquire);
+        let epoch = self.catalog_store.epoch();
         let catalog = self.probe_sdk_catalog(c).await?;
-        if self.catalog_epoch.load(Ordering::Acquire) == epoch {
-            self.sdk_catalogs
-                .lock()
-                .await
-                .insert(key, (Instant::now(), catalog.clone()));
-        }
-        Ok(catalog)
+        let committed = {
+            let mut cache = self.sdk_catalogs.lock().await;
+            if self.catalog_store.epoch() == epoch {
+                cache.insert(key, (Instant::now(), catalog.clone()));
+                true
+            } else {
+                false
+            }
+        };
+        Ok((catalog, committed))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn sdk_catalog(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Value> {
+        self.sdk_catalog_with_freshness(c).await.map(|(v, _)| v)
     }
 
     pub(super) async fn probe_sdk_catalog(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Value> {
@@ -261,33 +289,24 @@ impl Claude {
         Ok(self.spawn_stdio(&probe).await?.initialization.clone())
     }
 
-    /// 后台重新探测过期的目录；同一目录同时只探测一次，失败保留旧结果，下次使用时再试。
+    /// 后台重新探测过期的目录；通过 `InflightRefreshTracker` RAII 单飞去重，失败保留旧结果，下次使用时再试。
     pub(super) fn refresh_sdk_catalog_in_background(self: &Arc<Self>, c: &Conversation, key: String) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let (service, conversation) = (self.clone(), c.clone());
         runtime.spawn(async move {
-            if !service
-                .sdk_catalog_refreshing
-                .lock()
-                .await
-                .insert(key.clone())
-            {
+            let Some(_guard) = service.sdk_catalog_refreshing.try_acquire(key.clone()) else {
                 return;
-            }
-            let epoch = service.catalog_epoch.load(Ordering::Acquire);
+            };
+            let epoch = service.catalog_store.epoch();
             let probed = service.probe_sdk_catalog(&conversation).await;
-            service.sdk_catalog_refreshing.lock().await.remove(&key);
-            // 探测开始后实例配置被改写（保存 API 设置）：这份目录已过期，丢弃，下次启动会话时重新探测。
-            if let Ok(catalog) = probed
-                && service.catalog_epoch.load(Ordering::Acquire) == epoch
-            {
-                service
-                    .sdk_catalogs
-                    .lock()
-                    .await
-                    .insert(key, (Instant::now(), catalog));
+            // 探测开始后实例配置被改写（保存 API 设置）：在持 `sdk_catalogs` 锁内复核代数，过期则丢弃。
+            if let Ok(catalog) = probed {
+                let mut cache = service.sdk_catalogs.lock().await;
+                if service.catalog_store.epoch() == epoch {
+                    cache.insert(key, (Instant::now(), catalog));
+                }
             }
         });
     }
@@ -337,6 +356,22 @@ impl Claude {
         guard: Option<Box<dyn Send>>,
         shared_catalog: Option<Value>,
         attach: bool,
+    ) -> anyhow::Result<Arc<Process>> {
+        self.launch_io_with_epoch(c, stdin, stdout, stderr, guard, shared_catalog, attach, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_io_with_epoch(
+        self: &Arc<Self>,
+        c: &Conversation,
+        stdin: impl AsyncWrite + Send + Unpin + 'static,
+        stdout: impl AsyncRead + Send + Unpin + 'static,
+        stderr: Option<Box<dyn AsyncRead + Send + Unpin>>,
+        guard: Option<Box<dyn Send>>,
+        shared_catalog: Option<Value>,
+        attach: bool,
+        catalog_epoch_override: Option<u64>,
     ) -> anyhow::Result<Arc<Process>> {
         let (writer, _) = spawn_writer(stdin, WRITE_TIMEOUT);
         let channel = Arc::new(Channel {
@@ -460,7 +495,7 @@ impl Claude {
             initialization: Value::Null,
             shared: shared_catalog.is_some(),
             stateless_reader: c.id.is_empty(),
-            catalog_epoch: self.catalog_epoch.load(Ordering::Acquire),
+            catalog_epoch: catalog_epoch_override.unwrap_or_else(|| self.catalog_store.epoch()),
         };
         process.initialization = process
             .control(if let Some(catalog) = shared_catalog {
@@ -479,27 +514,86 @@ impl Claude {
         if !process.shared {
             let data = normalize_models(&process.initialization);
             if data["data"].as_array().is_some_and(|m| !m.is_empty()) {
-                let mut metadata = self.metadata.lock().await;
-                if self.catalog_epoch.load(Ordering::Acquire) == process.catalog_epoch {
-                    metadata.insert(c.config.instance_id(), (Instant::now(), data));
-                }
+                let key = c.config.instance_id();
+                self.catalog_store
+                    .commit_fresh(&key, process.catalog_epoch, data, |v| {
+                        Self::encode_persisted_models(&key, v)
+                    })
+                    .await;
             }
         }
         Ok(Arc::new(process))
     }
 
-    /// 实例的 API 设置等原生配置已改写：丢弃该实例全部模型目录缓存。
-    /// 除 `metadata` 外还必须清掉 `sdk_catalogs`（会话启动时交给 CLI 宿主的目录，按“实例\n项目目录”缓存）：
-    /// 它过期后仍会先返回旧结果，不清除则保存 API 设置后新启动的会话仍用旧模型列表，新增模型发送时被判为不在可用列表。
-    /// 同时推进代数，使保存前已开始的探测与已启动的 CLI 进程不会再把旧目录写回共享缓存。
+    fn encode_persisted_models(
+        instance_id: &str,
+        data: &Value,
+    ) -> Option<crate::model_catalog_cache::PersistedModelCatalog> {
+        data["data"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+            .then(|| crate::model_catalog_cache::PersistedModelCatalog {
+                version: crate::model_catalog_cache::CACHE_VERSION,
+                instance_id: instance_id.to_owned(),
+                backend: "claude".to_owned(),
+                collected_at_ms: crate::now_ms(),
+                stale: false,
+                models: data.clone(),
+                tier: None,
+                agent_info: Value::Null,
+                supports_session_fork: None,
+                supports_side_threads: None,
+            })
+    }
+
+    /// 后台单飞探测：仅在锁内复核内存缓存仍缺失或已过期时才真正启动 CLI，避免与空闲预热或并发请求撞车双重冷启。
+    pub(super) async fn probe_models_if_needed(
+        self: &Arc<Self>,
+        config: WslConfig,
+        cwd: &str,
+    ) -> anyhow::Result<()> {
+        config.validate()?;
+        let key = config.instance_id();
+        let probe_lock = self.lock(&format!("models:{key}")).await;
+        let _probe_guard = probe_lock.lock().await;
+        if self.catalog_store.get_fresh(&key).await.is_some() {
+            return Ok(());
+        }
+        let process = self.catalog_process(config, cwd).await?;
+        let data = normalize_models(&process.initialization);
+        anyhow::ensure!(
+            data["data"].as_array().is_some_and(|m| !m.is_empty()),
+            "Claude 未返回可用模型"
+        );
+        // `catalog_process -> spawn_stdio -> launch_io` 已对非 shared 原生进程执行原子 `commit_fresh`，此处无需重复写 L1+L2。
+        Ok(())
+    }
+
+    fn refresh_models_in_background(self: &Arc<Self>, config: &WslConfig, cwd: &str) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let key = config.instance_id();
+        let service = self.clone();
+        let cfg = config.clone();
+        let cwd_owned = cwd.to_owned();
+        runtime.spawn(async move {
+            let Some(_guard) = service.catalog_store.try_begin_refresh(key) else {
+                return;
+            };
+            let _ = service.probe_models_if_needed(cfg, &cwd_owned).await;
+        });
+    }
+
+    /// 实例的 API 设置等原生配置已改写：先持 `sdk_catalogs` 锁清除目标实例缓存，
+    /// 再在同临界区内通过统一 `catalog_store` 非阻塞原子推进代数并硬驱逐 L1+L2，
+    /// 确保并发 `spawn()` 一旦观测到新 `epoch` 必无法读到失效前的旧 `sdk_catalogs` 目录，
+    /// 彻底消除旧目录复活窗口且不阻塞 Tokio worker（`catalog_store.entries` 为内部叶子锁，无死锁风险）。
     pub async fn invalidate_models_cache(&self, instance_id: &str) {
-        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
-        self.metadata.lock().await.remove(instance_id);
         let prefix = format!("{instance_id}\n");
-        self.sdk_catalogs
-            .lock()
-            .await
-            .retain(|key, _| !key.starts_with(&prefix));
+        let mut sdk_catalogs = self.sdk_catalogs.lock().await;
+        sdk_catalogs.retain(|key, _| !key.starts_with(&prefix));
+        self.catalog_store.hard_invalidate(instance_id).await;
     }
 
     pub async fn models(self: &Arc<Self>, cwd: &str, force: bool) -> anyhow::Result<Value> {
@@ -516,28 +610,34 @@ impl Claude {
         config.validate()?;
         // 用户要求同一类型实例共用模型目录；项目及会话不参与缓存键，刷新仍沿用五分钟有效期。
         let key = config.instance_id();
+        if !force {
+            // 三层 SWR：经统一 `catalog_store` 查 L1 -> 查 L2 持久化盘（内部自动带 epoch 校验与精确剩余新鲜期）。
+            let hit = match self.catalog_store.get_any(&key).await {
+                Some(entry) => Some(entry),
+                None => self
+                    .catalog_store
+                    .restore_from_disk(&key, |record| record.models)
+                    .await,
+            };
+            if let Some((data, fresh)) = hit {
+                if !fresh {
+                    self.refresh_models_in_background(&config, "");
+                }
+                return self.model_visibility(&key, data).await;
+            }
+        }
         let probe_lock = self.lock(&format!("models:{key}")).await;
         let _probe_guard = probe_lock.lock().await;
-        if !force
-            && let Some((at, data)) = self.metadata.lock().await.get(&key)
-            && at.elapsed() < MODEL_CATALOG_TTL
-        {
-            return self.model_visibility(&key, data.clone()).await;
+        if !force && let Some(data) = self.catalog_store.get_fresh(&key).await {
+            return self.model_visibility(&key, data).await;
         }
-        let epoch = self.catalog_epoch.load(Ordering::Acquire);
         let process = self.catalog_process(config, cwd).await?;
         let data = normalize_models(&process.initialization);
         anyhow::ensure!(
             data["data"].as_array().is_some_and(|m| !m.is_empty()),
             "Claude 未返回可用模型"
         );
-        // 探测期间实例配置又被改写时，这次结果只返回给本次调用，不写入缓存，下一次读取重新探测。
-        {
-            let mut metadata = self.metadata.lock().await;
-            if self.catalog_epoch.load(Ordering::Acquire) == epoch {
-                metadata.insert(key.clone(), (Instant::now(), data.clone()));
-            }
-        }
+        // `catalog_process -> spawn_stdio -> launch_io` 已按精确 `process.catalog_epoch` 原子提交 L1+L2，无需重复提交。
         self.model_visibility(&key, data).await
     }
 
@@ -618,31 +718,48 @@ impl Claude {
         }
         let c = self.conversation(id).await?;
         let key = c.config.instance_id();
-        if let Some((at, data)) = self.metadata.lock().await.get(&key)
-            && (!include_available || !force && at.elapsed() < MODEL_CATALOG_TTL)
+        if (!force || !include_available)
+            && let Some((data, fresh)) = self.catalog_store.get_any(&key).await
         {
-            // 浏览历史只复用实例目录，不启动 CLI；显式打开选择器时按相同有效期核对完整选项。
-            return self.model_visibility(&key, data.clone()).await;
+            // 浏览历史（!include_available）只复用已有实例目录，不启动 CLI；
+            // 显式打开选择器（include_available && !force）命中过期缓存时先返回旧目录并在用户 Home 后台单飞刷新。
+            if !fresh && include_available {
+                self.refresh_models_in_background(&c.config, "");
+            }
+            return self.model_visibility(&key, data).await;
         }
-        let process = self
-            .processes
-            .lock()
-            .await
-            .get(id)
-            .filter(|p| p.channel.live.load(Ordering::Acquire))
-            .cloned();
-        if let Some(process) = process {
-            let data = normalize_models(&process.initialization);
-            if data["data"].as_array().is_some_and(|rows| !rows.is_empty()) {
-                // 进程在实例配置（API 设置）改写之前启动时，它的目录仍是旧的：本会话继续按它自己的目录展示与校验，
-                // 但不能写成实例共享目录，否则新建会话和设置页会在五分钟内读到已被替换的旧模型。
-                if process.catalog_epoch == self.catalog_epoch.load(Ordering::Acquire) {
-                    self.metadata
-                        .lock()
-                        .await
-                        .insert(key.clone(), (Instant::now(), data.clone()));
+        if !force {
+            let process = self
+                .processes
+                .lock()
+                .await
+                .get(id)
+                .filter(|p| p.channel.live.load(Ordering::Acquire))
+                .cloned();
+            if let Some(process) = process {
+                let data = normalize_models(&process.initialization);
+                if data["data"].as_array().is_some_and(|rows| !rows.is_empty()) {
+                    // 仅在 L1 尚无该实例缓存且 `process.catalog_epoch` 一致时原子回填，
+                    // 既兼容 API 变更后新启动进程补填缓存，又杜绝锁外判空 TOCTOU 覆盖更新目录或老进程非法续命。
+                    self.catalog_store
+                        .commit_fresh_if_missing(&key, process.catalog_epoch, data.clone(), |v| {
+                            Self::encode_persisted_models(&key, v)
+                        })
+                        .await;
+                    return self.model_visibility(&key, data).await;
                 }
-                return self.model_visibility(&key, data).await;
+            }
+        }
+        if !force || !include_available {
+            if let Some((persisted, fresh)) = self
+                .catalog_store
+                .restore_from_disk(&key, |record| record.models)
+                .await
+            {
+                if !fresh && include_available {
+                    self.refresh_models_in_background(&c.config, "");
+                }
+                return self.model_visibility(&key, persisted).await;
             }
         }
         if c.discovered && !include_available {

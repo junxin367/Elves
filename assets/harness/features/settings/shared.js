@@ -11,11 +11,11 @@ import { api } from "../api.js";
 import { applyAppearance } from "../appearance/apply.js";
 import { appearance, legacySharedAppearance, syncAppearanceThemeControls } from "../appearance/theme.js";
 import { newChatModels } from "../composer/creation-state.js";
-import { instancePermissionCatalogs, invalidateModelSettings, models } from "../composer/options-state.js";
+import { instancePermissionCatalogs, models, modelsLoadedAt } from "../composer/options-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { applySessionPreferences, loadSessionInstances } from "../session/instance-catalog.js";
 import { activeInstanceId, availableSessionInstances } from "../session/instances.js";
-import { clearCachedModelCatalogs, removeCachedModelCatalog } from "../session/thread-cache.js";
+import { invalidateModelCatalog } from "../session/thread-cache.js";
 import { projectVisibleThreadCounts } from "../sidebar/list-state.js";
 import { defaultSharedSettings, notifySharedSettings, sharedSettingsState as state } from "./shared-state.js";
 
@@ -61,6 +61,8 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
   if (scope !== privateInputScope(session)) return false;
   if (state.scope === scope && state.epoch !== expectedEpoch) return false;
   const initial = !state.scope || !state.epoch;
+  const scopeChanged = !initial && state.scope !== scope;
+  const epochRestarted = !initial && !scopeChanged && state.epoch !== snapshot.epoch;
   const reset = state.scope !== scope || state.epoch !== snapshot.epoch;
   if (!reset && snapshot.revision < state.revision) return false;
   const recovered = !state.ready;
@@ -111,19 +113,27 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
     for (const target of instances) {
       instancePermissionCatalogs.delete(target);
     }
+    const hadLoadedCatalog = typeof modelsLoadedAt === "number" && modelsLoadedAt > 0;
     if (modelsChanged) {
-      // 全量失效（如运行中 epoch 变更或跳号）统一清整类 models 缓存，避免遗漏暂未出现在实例列表中的旧快照。
-      if (id) void removeCachedModelCatalog(scope, id).catch(() => {});
-      else void clearCachedModelCatalogs(scope, instances).catch(() => {});
+      // 架构收敛：通过统一失效协调入口一次性完成 L1/L2/运行态注册表/主面板镜像与侧边面板通知：
+      // - 同授权后台重启（epochRestarted）走软失效，保留现有模型列表过渡并后台重验；
+      // - 显式实例配置变更或跨授权/跳号走硬驱逐，确保隐藏模型与禁用能力绝不残留。
+      void invalidateModelCatalog(scope, {
+        mode: epochRestarted ? "soft" : "hard",
+        instanceId: epochRestarted ? null : (id || null),
+        fallbackTargets: instances,
+        notifySidePanes: true
+      }).catch(() => {});
     }
     if (!id || id === activeInstanceId()) {
-      if (modelsChanged) {
-        invalidateModelSettings();
-        if (getMainPaneRef("form")) {
-          // 先同步启动 loadModels 登记 modelsPromise，再更新输入区，避免失效瞬间按钮闪现“模型信息暂不可用”。
-          void loadModels(true).catch(() => {});
-          updateComposer();
-        }
+      if (modelsChanged && getMainPaneRef("form")) {
+        // 先同步启动 loadModels 登记 promise，再更新输入区，避免硬失效瞬间按钮闪现“模型信息暂不可用”；
+        // 已有目录的软失效或显式硬失效需透传 includeAvailable:true，避免 Claude 历史会话被后端直接返回旧缓存或 catalogComplete:false。
+        const reloadOpts = epochRestarted
+          ? { background: true, ...(hadLoadedCatalog ? { includeAvailable: true } : {}) }
+          : { includeAvailable: true };
+        void loadModels(true, reloadOpts).catch(() => {});
+        updateComposer();
       }
       if (skillsChanged && getMainPaneRef("form")) void refreshSkillCatalog().catch(() => {});
     }

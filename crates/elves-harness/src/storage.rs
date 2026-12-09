@@ -111,10 +111,11 @@ pub(crate) enum Domain {
     ApiProfiles,
     ProfilePreferences,
     QuoteReferences,
+    ModelCatalogCache,
 }
 
 impl Domain {
-    pub(crate) const ALL: [Self; 17] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::Codex,
         Self::Claude,
         Self::Antigravity,
@@ -132,6 +133,7 @@ impl Domain {
         Self::ApiProfiles,
         Self::ProfilePreferences,
         Self::QuoteReferences,
+        Self::ModelCatalogCache,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -153,6 +155,7 @@ impl Domain {
             Self::ApiProfiles => 14,
             Self::ProfilePreferences => 15,
             Self::QuoteReferences => 16,
+            Self::ModelCatalogCache => 17,
         }
     }
 
@@ -175,6 +178,7 @@ impl Domain {
             Self::ApiProfiles => "api-profile",
             Self::ProfilePreferences => "profile-preference",
             Self::QuoteReferences => "quote-references",
+            Self::ModelCatalogCache => "model-catalog-cache",
         }
     }
 
@@ -197,7 +201,8 @@ impl Domain {
             | Self::AccountProfiles
             | Self::ApiProfiles
             | Self::ProfilePreferences
-            | Self::QuoteReferences => return None,
+            | Self::QuoteReferences
+            | Self::ModelCatalogCache => return None,
         })
     }
 
@@ -214,6 +219,7 @@ impl Domain {
                 | Self::ApiProfiles
                 | Self::ProfilePreferences
                 | Self::QuoteReferences
+                | Self::ModelCatalogCache
         )
     }
 
@@ -229,7 +235,8 @@ impl Domain {
             Self::ClaudeDeletions | Self::AntigravityDeletions => "deletion_guards",
             Self::Priority => "priority_records",
             Self::SharedSettings => "shared_preferences",
-            Self::InstancePreferences => "instance_preferences",
+            // 实例模型目录持久化缓存复用既有 `instance_preferences` 表（FORMAT = 1，不新增物理表）。
+            Self::InstancePreferences | Self::ModelCatalogCache => "instance_preferences",
             Self::Naming => "naming_records",
             // OPT-011 旁路引用索引复用既有 `session_records` 表（FORMAT = 1，不新增物理表）。
             Self::Claude | Self::Antigravity | Self::QuoteReferences => "session_records",
@@ -644,6 +651,53 @@ impl Database {
                 ON CONFLICT(domain) DO NOTHING",
                 [domain.name()],
             )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// 在单一写线程事务内原子执行 `SELECT -> transform -> UPDATE/DELETE`，
+    /// 避免在异步互斥锁内同步阻塞 SQLite 读盘或与 `submit_record` 产生读改写竞态。
+    /// `transform` 返回 `None` 表示无需修改；`Some(Some(v))` 表示写回；`Some(None)` 表示删除。
+    pub(crate) fn submit_record_transform(
+        &self,
+        domain: Domain,
+        key: String,
+        transform: impl FnOnce(Option<Value>) -> Option<Option<Value>> + Send + 'static,
+    ) -> Write {
+        self.submit_job(domain, move |connection| {
+            ensure!(domain.direct_map(), "该记录类型不支持单条更新");
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            read_shape(&tx, domain)?;
+            let table = domain.table("");
+            let existing: Option<String> = tx
+                .query_row(
+                    &format!(
+                        "SELECT payload FROM {table} WHERE domain=?1 AND section='' AND record_key=?2"
+                    ),
+                    params![domain.name(), &key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let current = existing.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            let Some(next) = transform(current) else {
+                return Ok(());
+            };
+            if let Some(value) = next {
+                put_row(&tx, domain, "", &key, 0, &value)?;
+                tx.execute(
+                    "INSERT INTO document_shapes(domain,shape) VALUES (?1,'{\"root\":\"map\"}')
+                    ON CONFLICT(domain) DO NOTHING",
+                    [domain.name()],
+                )?;
+            } else {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE domain=?1 AND section='' AND record_key=?2"
+                    ),
+                    params![domain.name(), &key],
+                )?;
+            }
             tx.commit()?;
             Ok(())
         })
