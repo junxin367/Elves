@@ -47,6 +47,7 @@ SetCompress off
 !insertmacro MUI_LANGUAGE "English"
 Var ElevatedRetry
 Var UserProfileDir
+Var UserAppDataDir
 Var UserLocalAppDataDir
 Var CustomStateDir
 Var UserDesktopDir
@@ -394,6 +395,7 @@ Var ElevationReason
     ${EndIf}
     WriteINIStr "$R0" "Context" "ELEVATED" "1"
     WriteINIStr "$R0" "Context" "USER_PROFILE" "$UserProfileDir"
+    WriteINIStr "$R0" "Context" "USER_APPDATA" "$UserAppDataDir"
     WriteINIStr "$R0" "Context" "USER_LOCALAPPDATA" "$UserLocalAppDataDir"
     ; 仅当原非提权环境本就存在自定义 ELVES_STATE_DIR 时才透传；
     ; 常规安装留空，让提权进程经 ELVES_USER_PROFILE 定位 ~/.elves 且保持 state_dir_redirected() == false。
@@ -414,6 +416,7 @@ Var ElevationReason
 
     StrCpy $ElevatedRetry "0"
     StrCpy $UserProfileDir "$PROFILE"
+    StrCpy $UserAppDataDir "$APPDATA"
     StrCpy $UserLocalAppDataDir "$LOCALAPPDATA"
     StrCpy $UserDesktopDir "$DESKTOP"
     StrCpy $UserSmProgramsDir "$SMPROGRAMS"
@@ -453,6 +456,15 @@ Var ElevationReason
           ${If} $3 == "1"
             StrCpy $UserProfileDir $2
             System::Call 'Kernel32::SetEnvironmentVariableW(t "ELVES_USER_PROFILE", t r2)'
+          ${EndIf}
+        ${EndIf}
+        ReadINIStr $2 "$1" "Context" "USER_APPDATA"
+        ${If} $2 != ""
+          Push $2
+          Call ${UN}IsValidAbsDir
+          Pop $3
+          ${If} $3 == "1"
+            StrCpy $UserAppDataDir $2
           ${EndIf}
         ${EndIf}
         ReadINIStr $2 "$1" "Context" "USER_LOCALAPPDATA"
@@ -938,6 +950,68 @@ FunctionEnd
   Delete "$UserSmProgramsDir\Elves\Elves 远程会话.lnk"
   Delete "$UserSmProgramsDir\Elves\Elves 管理工具.lnk"
 !macroend
+; 用户要求覆盖升级后自动刷新 Windows 桌面、开始菜单与已固定任务栏快捷方式图标缓存：
+; 仅触碰 Elves 自身已存在的快捷方式时间戳并调用 Shell 刷新 API（不重启 explorer.exe，不干扰其他无关应用，且全程无窗口）。
+!macro NotifyShellItemUpdated ITEM_PATH
+  ${If} ${FileExists} "${ITEM_PATH}"
+    ; SHCNE_UPDATEITEM (0x00002000), SHCNF_PATHW (0x0005)
+    System::Call 'Shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "${ITEM_PATH}", p 0)'
+  ${EndIf}
+!macroend
+!macro TouchPinnedShortcutAndNotify SHORTCUT_PATH
+  ${If} ${FileExists} "${SHORTCUT_PATH}"
+    Push $0
+    Push $1
+    Push $2
+    StrCpy $0 "${SHORTCUT_PATH}"
+    ; 仅以 FILE_WRITE_ATTRIBUTES (0x100) 更新修改时间，不改写用户已有固定快捷方式属性。
+    System::Call 'Kernel32::CreateFileW(t r0, i 0x100, i 7, p 0, i 3, i 0x80, p 0) p .r1'
+    ${If} $1 != -1
+    ${AndIf} $1 != 0
+      System::Call '*(&i4 0, &i4 0) p .r2'
+      ${If} $2 != 0
+        System::Call 'Kernel32::GetSystemTimeAsFileTime(p r2)'
+        System::Call 'Kernel32::SetFileTime(p r1, p 0, p 0, p r2)'
+        System::Free $2
+      ${EndIf}
+      System::Call 'Kernel32::CloseHandle(p r1)'
+    ${EndIf}
+    Pop $2
+    Pop $1
+    Pop $0
+    !insertmacro NotifyShellItemUpdated "${SHORTCUT_PATH}"
+  ${EndIf}
+!macroend
+!macro RefreshElvesShellIcons
+  Push $0
+  Push $1
+  !insertmacro NotifyShellItemUpdated "$INSTDIR\elves.exe"
+  !insertmacro NotifyShellItemUpdated "$INSTDIR\elves-manager.exe"
+  !insertmacro NotifyShellItemUpdated "$UserDesktopDir\Elves.lnk"
+  !insertmacro NotifyShellItemUpdated "$UserSmProgramsDir\Elves\Elves.lnk"
+  !insertmacro NotifyShellItemUpdated "$UserSmProgramsDir\Elves\Elves 代理管理器.lnk"
+  ${If} $UserAppDataDir != ""
+    !insertmacro TouchPinnedShortcutAndNotify "$UserAppDataDir\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Elves.lnk"
+    !insertmacro TouchPinnedShortcutAndNotify "$UserAppDataDir\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Elves 代理管理器.lnk"
+  ${EndIf}
+  ; SHCNE_ASSOCCHANGED (0x08000000), SHCNF_IDLIST | SHCNF_FLUSH (0x1000)
+  System::Call 'Shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
+  ; 同账户会话下静默触发 Windows 10/11 图标缓存刷新；32 位 NSIS 在 64 位系统需优先经 Sysnative 访问 64 位 System32\ie4uinit.exe。
+  ${If} $PROFILE == $UserProfileDir
+    StrCpy $0 ""
+    ${If} ${FileExists} "$WINDIR\Sysnative\ie4uinit.exe"
+      StrCpy $0 "$WINDIR\Sysnative\ie4uinit.exe"
+    ${ElseIf} ${FileExists} "$SYSDIR\ie4uinit.exe"
+      StrCpy $0 "$SYSDIR\ie4uinit.exe"
+    ${EndIf}
+    ${If} $0 != ""
+      nsExec::Exec '"$0" -show'
+      Pop $1
+    ${EndIf}
+  ${EndIf}
+  Pop $1
+  Pop $0
+!macroend
 !macro ShowErrorFileAndAbort ERROR_FILE FALLBACK_DIALOG SHORT_STATUS
   Push $R0
   Push $R1
@@ -1158,6 +1232,7 @@ Section "Install"
       ${EndIf}
     ${EndIf}
   ${EndIf}
+  !insertmacro RefreshElvesShellIcons
 SectionEnd
 
 Section "Uninstall"
@@ -1193,4 +1268,5 @@ Section "Uninstall"
     DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Elves"
     DeleteRegKey HKLM "Software\Elves"
   ${EndIf}
+  System::Call 'Shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
 SectionEnd
