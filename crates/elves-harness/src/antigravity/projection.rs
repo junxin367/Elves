@@ -1487,6 +1487,13 @@ fn project_tool_call(
     if !result_text.is_empty() {
         item["result"] = json!({ "text": result_text });
     }
+    // 用户要求父轮交回控制权但原生定时等待不被回收。仅 ACP 明确确认登记才保护；
+    // 轮次统一收尾生成的 completed 或单纯收到工具参数均不是登记回执。
+    if item["tool"] == "schedule" && (update["status"] == "completed"
+        || existing.is_some_and(|old| old["_agyTimerAccepted"] == true))
+        && !matches!(status, "failed" | "interrupted") {
+        item["_agyTimerAccepted"] = json!(true);
+    }
     let prev_confirmed_answers = existing
         .and_then(|prev| prev.get("questionAnswers"))
         .filter(|val| val.is_array())

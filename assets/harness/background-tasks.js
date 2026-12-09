@@ -52,10 +52,19 @@ export function taskNoticeText(item) {
   let label;
   if (item.type === "backgroundTaskContinuation") {
     const backend = { claude: "Claude", antigravity: "AGY", codex: "Codex" }[item.source];
-    if (typeof backend !== "string" || item.status !== "completed" || typeof item.taskId !== "string"
+    if (typeof backend !== "string" || typeof item.taskId !== "string"
         || !item.taskId.trim() || item.statusOnly === true) return null;
-    const subject = { command: "后台命令", agent: "后台子代理", monitor: "监控" }[item.kind] || "后台任务";
-    label = `${subject}${item.kind === "monitor" ? "已结束" : "已完成"} · ${backend} 自动继续`;
+    // AGY 进度/计时器/子代理回信都能唤醒已交回控制权的父会话，但不能显示为「命令已完成」。
+    if (["progress", "timer", "agentReply"].includes(item.kind)) {
+      const expected = { progress: ["notified", "后台命令仍在运行"], timer: ["triggered", "定时器已触发"],
+        agentReply: ["received", "子代理已回信"] }[item.kind];
+      if (item.source !== "antigravity" || item.status !== expected[0]) return null;
+      label = `${expected[1]} · AGY 自动继续`;
+    } else {
+      if (item.status !== "completed") return null;
+      const subject = { command: "后台命令", agent: "后台子代理", monitor: "监控" }[item.kind] || "后台任务";
+      label = `${subject}${item.kind === "monitor" ? "已结束" : "已完成"} · ${backend} 自动继续`;
+    }
   } else if (item.type === "claudeTaskNotification" && item.source === "claude" && item.statusOnly !== true) {
     // 定时触发、监控收到事件是已有的独立功能；旧缓存里的后台终态不能重新显示成“自动继续”。
     if (item.kind === "schedule") label = "定时任务已触发";
@@ -97,28 +106,87 @@ export function updateSessionMenuAria(trigger) {
 
 // Codex 只查前台当前会话。切换、断线、隐藏页面或更换授权后，旧查询不得点亮新会话。
 export function watchTaskList(context, read, changed) {
-  let owner="",items=null,reason="",supported=null,timer=null,abort=null,closed=false;
-  function update(){
-    const c=context(),next=!document.hidden&&c.connected&&c.poll?c.scope:"";
-    if(next===owner||closed)return;
-    clearTimeout(timer);abort?.abort();abort=null;items=null;reason="";supported=null;owner=next;
-    if(owner)void load(c,owner);
+  let owner = "", items = null, reason = "", supported = null, timer = null, due = 0;
+  let request = null, closed = false, recheck = false, retryAt = 0, routineDue = 0, startTimer = false;
+  const commands = new Map();
+  const scopeOf = c => !document.hidden && c.connected && c.poll ? c.scope : "";
+  function update() {
+    const c = context(), next = scopeOf(c);
+    if (closed || next === owner) return;
+    clearTimeout(timer); timer = null;
+    request?.abort(); request = null; commands.clear();
+    owner = next; items = null; reason = ""; supported = null; recheck = false; retryAt = 0; routineDue = 0;
+    if (owner) void load(c, owner);
   }
-  async function load(c,key){
-    const ctrl=abort=new AbortController();
-    try{
-      const r=await read(c.id,ctrl.signal);
-      if(closed||ctrl.signal.aborted||context().scope!==key||owner!==key)return;
-      if(r?.threadId!==c.id||r.ok!==true)throw Error("后台任务列表身份无效");
-      // 当前 Codex 终端列表不能证明转后台；服务明确不支持时清除旧提示并停止轮询，换连接后再核对。
-      supported=r.supported!==false;
-      items=supported&&Array.isArray(r.items)?r.items:supported?null:[];reason=r.reason||"";
-      changed();
-    }catch(e){if(!closed&&!ctrl.signal.aborted&&owner===key){items=null;reason=e.message;changed();}}
-    finally{if(!closed&&!ctrl.signal.aborted&&owner===key){abort=null;
-      if(supported!==false)timer=setTimeout(()=>{update();if(owner===key)void load(context(),key);},items?.length?2500:items===null?15000:7000);}}
+  function schedule(delay, onlyForStart = false) {
+    if (!owner || closed || supported === false || request) return;
+    const at = Math.max(Date.now() + delay, retryAt), key = owner;
+    if (timer !== null && due <= at) {
+      if (!onlyForStart) startTimer = false;
+      return;
+    }
+    clearTimeout(timer); due = at; startTimer = onlyForStart;
+    timer = setTimeout(() => {
+      timer = null; update();
+      if (owner === key && !closed && !request) void load(context(), key);
+    }, Math.max(0, at - Date.now()));
   }
-  function visibility(){update();changed();}
-  document.addEventListener("visibilitychange",visibility);
-  return {value(){update();return {items,reason,supported};},dispose(){closed=true;clearTimeout(timer);abort?.abort();document.removeEventListener("visibilitychange",visibility);}};
+  async function load(c, key) {
+    const ctrl = request = new AbortController();
+    const current = () => !closed && request === ctrl && scopeOf(context()) === key;
+    try {
+      const r = await read(c.id, ctrl.signal);
+      if (!current()) return;
+      if (r?.threadId !== c.id || r.ok !== true) throw Error("后台任务列表身份无效");
+      supported = r.supported !== false;
+      // 命令结束时在途读取可能仍带旧结果；等合并后的新读取确认，不短暂恢复已结束的任务。
+      if (!supported || !recheck) {
+        items = supported ? Array.isArray(r.items) ? r.items : null : [];
+        reason = r.reason || "";
+        retryAt = supported && items === null ? Date.now() + 15000 : 0;
+        changed();
+      }
+    } catch (e) {
+      if (current()) { items = null; reason = e.message; retryAt = Date.now() + 15000; changed(); }
+    } finally {
+      if (request === ctrl) {
+        request = null;
+        for (const [id, until] of commands) if (until <= Date.now()) commands.delete(id);
+        const routine = items?.length ? 2500 : items === null ? 15000 : 7000;
+        routineDue = Date.now() + routine;
+        const fast = !recheck && commands.size > 0;
+        schedule(recheck ? 100 : fast ? 1000 : routine, fast); recheck = false;
+      }
+    }
+  }
+  function observe(thread, method, item) {
+    const c = context();
+    if (closed || scopeOf(c) === "" || c.id !== thread) return;
+    update();
+    if (!owner || supported === false) return;
+    if (item?.type === "commandExecution" && typeof item.id === "string" && item.id) {
+      if (method === "item/started") {
+        // 用户要求及时识别短后台命令：开始事件只开启至多 30 秒的 1 秒复核，不作转后台证据。
+        // 普通短命令先预留 1 秒完成；同屏并行共用一个查询，事件丢失也不会永久高频轮询。
+        if (commands.size >= 64) commands.delete(commands.keys().next().value);
+        commands.set(item.id, Date.now() + 30000); schedule(1000, true);
+      } else if (method === "item/completed") {
+        const tracked = commands.delete(item.id);
+        if (tracked && !commands.size && startTimer && timer !== null && !items?.length) {
+          // 普通前台命令在首个快查前已结束：恢复原轮询截止点，不为每次 git status 增加一次读盘。
+          clearTimeout(timer); timer = null; schedule(Math.max(0, routineDue - Date.now()));
+        }
+        if (!items?.some(row => row.id === item.id) && !(tracked && request)) return;
+        if (request) recheck = true; else schedule(100);
+      }
+    } else if (method === "turn/completed" || method === "item/commandExecution/terminalInteraction") {
+      // 父轮可先结束，后台句柄继续存在。只合并一次快查，不改父轮状态、不唤醒模型。
+      if (request) recheck = true; else schedule(100);
+    }
+  }
+  function visibility() { update(); changed(); }
+  document.addEventListener("visibilitychange", visibility);
+  return { value() { update(); return { items, reason, supported }; }, observe,
+    dispose() { closed = true; owner = ""; commands.clear(); clearTimeout(timer); request?.abort(); request = null;
+      document.removeEventListener("visibilitychange", visibility); } };
 }

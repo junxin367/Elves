@@ -177,6 +177,7 @@ pub(super) fn exposed_permission_modes(raw: &[String]) -> Vec<String> {
 #[derive(Default)]
 pub(super) struct SyncLocalTurnsOutcome {
     pub(super) tail_changed: bool,
+    pub(super) task_view_changed: bool,
     pub(super) latest_external_at_ms: u64,
     /// 本次同步确认并移除了被原生 `/rewind` 回退的已保存轮次。
     pub(super) reverted: bool,
@@ -755,6 +756,7 @@ pub(super) fn sanitize_emitted_item(mut item: Value) -> Value {
         obj.remove("_acpDiffFromContent");
         obj.remove("_agySubagentNativeId");
         obj.remove("_agySpawnAccepted");
+        obj.remove("_agyTimerAccepted");
         obj.remove("_agySpawnCompletedAtMs");
     }
     item

@@ -87,6 +87,13 @@ function claudeExecutionFeedbackHarness(turn) {
 
 
 test("后台任务只渲染原生续跑，失败与旧缓存均不切断原回复", () => {
+  for (const [kind, status, label] of [["progress","notified","后台命令仍在运行"],["timer","triggered","定时器已触发"],
+    ["agentReply","received","子代理已回信"]]) {
+    const item = { type:"backgroundTaskContinuation", source:"antigravity", taskId:"native", kind, status };
+    assert.equal(taskNoticeText(item).label, `${label} · AGY 自动继续`);
+    assert.equal(taskNoticeText({...item, status:"completed"}), null);
+    assert.equal(taskNoticeText({...item, source:"codex"}), null);
+  }
   for (const [source, name] of [["claude", "Claude"], ["antigravity", "AGY"], ["codex", "Codex"]]) {
     const confirmed = { id: "notice", taskId: "task", source, type: "backgroundTaskContinuation",
       status: "completed", kind: "command", summary: " \t原生摘要\r\n" };

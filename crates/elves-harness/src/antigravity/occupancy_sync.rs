@@ -619,7 +619,8 @@ impl Antigravity {
                             usage_ev = Some((before, merged, conv.model.clone(), conv.config.instance_id()));
                         }
                     }
-                    let release_idle = outcome.tail_changed && !conv.active() && !conv.compacting();
+                    let release_idle = outcome.tail_changed && !conv.active() && !conv.compacting()
+                        && !conv.has_pending_native_wait();
                     let inst_id = conv.config.instance_id();
                     if service
                         .persist_locked(&mut saved, Some(&thread_id_owned))
@@ -642,6 +643,11 @@ impl Antigravity {
                         } else {
                             None
                         };
+                        // 已核实的工具状态/唤醒行落盘后刷新该会话；这不是外部新增轮次，不能据此分离运行时。
+                        if outcome.task_view_changed && !outcome.reverted {
+                            service.publish(json!({"method":"remote/resync","params":{
+                                "threadId":thread_id_owned,"reason":"antigravity_background_receipt"}}));
+                        }
                         if outcome.reverted {
                             // 外部 `/rewind` 让已展示的轮次被移除：落盘成功后先通知前端清缓存，再由调用方广播重读。
                             service.publish(json!({
@@ -822,12 +828,7 @@ impl Antigravity {
         if conv.deleted {
             return IdleDetachOutcome::NotMatched;
         }
-        let has_unsettled = spec.protect_unsettled_command
-            && !conv.native_id.is_empty()
-            && conv
-                .turns
-                .iter()
-                .any(|turn| task_notices::has_unsettled_command(turn, &conv.native_id));
+        let has_unsettled = spec.protect_unsettled_command && conv.has_pending_native_wait();
         if conv.active() || conv.compacting() || has_unsettled {
             return IdleDetachOutcome::Busy;
         }

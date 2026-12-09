@@ -245,7 +245,10 @@ export function antigravityToolPresentation(item) {
     case "update_steps": case "update_focus":
       return { icon: "queue", description: clip(input.focus) || "更新任务状态" };
     case "schedule":
-      return { icon: "recent", description: "设置计划唤醒" };
+      // 工具返回只代表登记成功；只有同一计时器的原生回执能将描述改为已触发或已停止。
+      return { icon: "recent", description: item.backgroundKind === "timer"
+        ? ({ completed: "定时器已触发", stopped: "定时器已停止", unknown: "已登记后台定时器" }[item.backgroundStatus] || "设置计划唤醒")
+        : "设置计划唤醒" };
     default: {
       const title = typeof input.title === "string" ? clip(input.title) : "";
       const explore = /^(?:read|view|list|find|grep|search)\b/i.test(tool);

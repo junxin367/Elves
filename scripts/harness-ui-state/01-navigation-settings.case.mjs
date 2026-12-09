@@ -1119,6 +1119,51 @@ test("后台任务明确不支持后清除旧终端并停止轮询，切换连�
 });
 
 
+test("Codex 短后台任务在两个慢轮询之间核实，结束及切换时丢弃在途快照", async () => {
+  const source = await readFile(new URL("../../assets/harness/background-tasks.js", import.meta.url), "utf8");
+  let time = 0, seq = 0, scope = { id: "a", scope: "dev:a", connected: true, poll: true };
+  const pending = [], timers = new Map(), doc = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  const vm = rawVm.createContext({ AbortController, document: doc, Date: { now: () => time },
+    clearTimeout: id => timers.delete(id),
+    setTimeout: (fn, ms) => { const id = ++seq; timers.set(id, { fn, at: time + ms }); return id; } });
+  rawVm.runInContext(source.replace(/^export /gm, ""), vm);
+  const watcher = vm.watchTaskList(() => scope, (id, signal) => new Promise(resolve => pending.push({ id, signal, resolve })), () => {});
+  const answer = async (index, items) => {
+    pending[index].resolve({ ok: true, threadId: pending[index].id, items });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const advance = async until => {
+    for (;;) {
+      const next = [...timers].sort((a,b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > until) break;
+      time = next[1].at; timers.delete(next[0]); next[1].fn();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    time = until;
+  };
+  const cmd = { type: "commandExecution", id: "call" }, task = { id: "call", status: "running" };
+  watcher.value(); await answer(0, []);
+  watcher.observe("other", "item/started", cmd);
+  await advance(1500); assert.equal(pending.length, 1);
+  watcher.observe("a", "item/started", cmd);
+  await advance(2500); assert.equal(pending.length, 2);
+  assert.equal(watcher.value().items.length, 0, "开始事件不能点亮普通命令");
+  await answer(1, []); // 前台等待尚未转后台。
+  watcher.observe("a", "turn/completed"); await advance(2600); await answer(2, [task]);
+  assert.equal(watcher.value().items[0].id, "call", "不等原先的 7 秒空列表轮询");
+  await advance(3600);
+  watcher.observe("a", "item/completed", cmd);
+  watcher.observe("a", "turn/completed");
+  assert.equal(pending.length, 4, "多个事件共享同一在途请求");
+  await answer(3, [task]); await advance(3700); await answer(4, []);
+  assert.equal(watcher.value().items.length, 0);
+  watcher.observe("a", "turn/completed"); await advance(3800);
+  scope = { ...scope, id: "b", scope: "dev:b" }; watcher.value();
+  assert.ok(pending[5].signal.aborted); await answer(6, []); await answer(5, [task]);
+  assert.equal(watcher.value().items.length, 0, "旧会话迟到的快照不能点亮新会话");
+  watcher.dispose(); assert.equal(timers.size, 0);
+});
+
 test("后台任务只接受当前运行记录，明确空列表优先于旧摘要，不编造时长", () => {
   const items = normalizeBackgroundTasks([
     { id: "a", kind: "local_bash", name: "<原生命令>", status: "running", elapsedMs: 0 },

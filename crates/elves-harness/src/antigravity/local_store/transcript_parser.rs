@@ -283,7 +283,7 @@ pub(super) fn parse_transcript_rows(
             }
         }
 
-        notices.observe(native_id, &entry, &mut turns);
+        notices.observe(native_id, &entry, &mut turns, &subagent_observer);
         match entry_type {
             "SYSTEM_MESSAGE" if source == "SYSTEM" && subagent_parent_native_id.is_some() => {
                 pending_tool_batch = None;
@@ -734,6 +734,7 @@ pub(super) fn parse_transcript_rows(
         last_token_usage["modelContextWindow"] = json!(window);
         last_token_usage["modelContextWindowSource"] = json!({"kind":"model-default","key":last_model});
     }
+    notices.project_waits(&mut turns);
     LocalTranscript {
         turns,
         background_tasks: notices.tasks,

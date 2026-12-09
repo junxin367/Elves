@@ -27,6 +27,41 @@ fn parse_background_rows(rows: &[Value]) -> LocalTranscript {
 }
 
 #[test]
+fn background_task_timer_yields_and_only_its_own_native_message_settles_it() {
+    let mut rows = vec![
+        json!({"type":"USER_INPUT","step_index":0,"content":"测试"}),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,
+            "tool_calls":[{"name":"schedule","args":{"DurationSeconds":1800,"Prompt":"检查结果","TimerCondition":"any"}}]}),
+        json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","step_index":2,"created_at":"2026-12-01T08:33:41Z",
+            "content":"Tool is running as a background task with task id: local/task-2\nTask Description: Timer: 30m, Prompt: 检查结果\nTask logs are available at: file:///native/task-2.log"}),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":3,"content":"等待"}),
+    ];
+    let open = parse_background_rows(&rows);
+    assert_eq!(open.background_tasks.len(), 1);
+    assert_eq!(open.background_tasks[0]["backgroundKind"], "timer");
+    assert_eq!(open.turns[0]["items"][1]["backgroundTaskId"], "local/task-2");
+    let signal = |sender: &str, body: &str| json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":4,
+        "content":format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T09:03:41Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={body}\n</SYSTEM_MESSAGE>")});
+    let reply = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":5,"content":"继续工作"});
+    for wrong in [signal("other/task-2", "检查结果"), signal("local/task-2", "不相关")] {
+        let mut sample = rows.clone();
+        sample.extend([wrong, reply.clone()]);
+        assert_eq!(parse_background_rows(&sample).background_tasks[0]["backgroundStatus"], "unknown");
+    }
+    rows.push(signal("local/task-2","检查结果"));
+    let ended = parse_background_rows(&rows);
+    assert_eq!(ended.background_tasks[0]["backgroundStatus"], "completed");
+    assert!(!ended.turns[0]["items"].as_array().unwrap().iter().any(|i| i["type"] == "backgroundTaskContinuation"));
+    rows.push(reply);
+    let parsed = parse_background_rows(&rows);
+    let notice = parsed.turns[0]["items"].as_array().unwrap().iter().find(|i| i["type"] == "backgroundTaskContinuation").unwrap();
+    assert_eq!((&notice["kind"], &notice["status"]), (&json!("timer"), &json!("triggered")));
+    assert!(parsed.background_tasks[0]["exitCode"].is_null());
+    let records = crate::background_tasks::historical(&parsed.turns, None);
+    assert_eq!(records["local/task-2"]["kind"], "timer");
+}
+
+#[test]
 fn background_tasks_include_mixed_parallel_commands_and_low_priority_cancellation() {
     let mut rows = background_rows(&["first\nsecond", "another"]);
     rows.push(background_end(5, 4, "LOW", "was canceled with result:", "Tool execution was canceled"));
@@ -40,6 +75,79 @@ fn background_tasks_include_mixed_parallel_commands_and_low_priority_cancellatio
     assert_eq!(parsed.turns[0]["items"][2]["backgroundTaskId"], "local/task-3");
     assert_eq!(parsed.turns[0]["items"][3]["backgroundTaskId"], "local/task-4");
     assert!(parsed.turns[0]["items"].as_array().unwrap().iter().all(|i| i["type"] != "backgroundTaskContinuation"));
+}
+
+#[test]
+fn background_task_native_progress_and_child_replies_require_a_yield_and_real_output() {
+    let model = |step, text: &str| json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "model":"m","step_index":step,"content":text});
+    let note = |step, sender: &str, body: &str| json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE",
+        "step_index":step,"content":format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T08:42:02Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={body}\n</SYSTEM_MESSAGE>")});
+    let mut rows = background_rows(&["audit"]);
+    rows.extend([model(4, "等回执"), note(5, "local/task-3","Background command is still running after 900s: audit"),
+        model(6, "处理进度")]);
+    let parsed = parse_background_rows(&rows);
+    let items = parsed.turns[0]["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["kind"] == "progress" && i["status"] == "notified"));
+    assert_eq!(parsed.background_tasks[0]["backgroundStatus"], "unknown", "进度不是命令完成");
+    rows[5] = note(5, "local/task-3","Background command is still running after 900s: other");
+    assert!(!parse_background_rows(&rows).turns[0]["items"].as_array().unwrap().iter().any(|i| i["kind"] == "progress"));
+    rows.truncate(1);
+    rows.extend([
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,
+            "tool_calls":[{"name":"invoke_subagent","args":{"Role":"worker","Prompt":"核查"}}]}),
+        json!({"type":"GENERIC","source":"MODEL","status":"DONE","step_index":2,
+            "content":"Created the following subagent:\n{\"conversationId\":\"worker\"}"}),
+        model(3,"等回信"), note(4,"worker","完成核查"), model(5,"处理回信"),
+    ]);
+    let parsed = parse_background_rows(&rows);
+    assert!(parsed.turns[0]["items"].as_array().unwrap().iter().any(|i| i["kind"] == "agentReply" && i["status"] == "received"));
+    rows[4] = note(4,"other","完成核查");
+    assert!(!parse_background_rows(&rows).turns[0]["items"].as_array().unwrap().iter().any(|i| i["kind"] == "agentReply"));
+}
+
+#[test]
+fn background_task_managed_wait_from_native_turn_does_not_need_card_output() {
+    let mut rows = background_rows(&["same", "same"]);
+    rows[0]["created_at"] = json!("2026-11-30T01:00:00Z");
+    let mut saved = vec![json!({"id":"agy-turn-managed","items":[
+        {"id":"user","type":"userMessage","content":[{"type":"text","text":"测试"}]},
+        {"id":"cmd-a","type":"commandExecution","command":"same"},
+        {"id":"cmd-b","type":"commandExecution","command":"same"}]})];
+    let parsed = parse_background_rows(&rows);
+    saved[0]["turnStartedAtMs"] = parsed.turns[0]["turnStartedAtMs"].clone();
+    super::super::task_notices::merge_managed(&mut saved, &parsed.turns);
+    assert!(super::super::task_notices::has_pending_wait(&saved[0], "local", 0));
+    assert!(saved[0]["items"][1]["backgroundTaskId"].is_null(), "并行同文不猜卡片，但宿主仍需保护");
+    super::super::task_notices::merge_managed(&mut saved, &parse_background_rows(&rows[..1]).turns);
+    assert!(super::super::task_notices::has_pending_wait(&saved[0], "local", 0), "缺少启动的快照不能释放连接");
+    rows.push(background_end(5,3,"HIGH","finished with result:","Command exited with code 0."));
+    rows.push(background_end(6,4,"LOW","was canceled with result:","Tool execution was canceled"));
+    super::super::task_notices::merge_managed(&mut saved, &parse_background_rows(&rows).turns);
+    assert!(!super::super::task_notices::has_pending_wait(&saved[0], "local", 0));
+    super::super::task_notices::merge_managed(&mut saved, &parsed.turns);
+    assert!(!super::super::task_notices::has_pending_wait(&saved[0], "local", 0), "迟到启动不能复活已结算的等待");
+}
+
+#[test]
+fn background_task_from_earlier_turn_explains_only_the_later_native_reply_once() {
+    let mut rows = background_rows(&["audit"]);
+    rows[0]["created_at"] = json!("2026-11-30T00:59:59Z");
+    rows.extend([
+        json!({"type":"USER_INPUT","step_index":4,"created_at":"2026-11-30T01:00:03Z","content":"第二轮输入"}),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":5,"content":"稍等"}),
+        background_end(6,3,"HIGH","finished with result:","Command exited with code 0."),
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":7,"content":"收到结果"}),
+    ]);
+    let parsed = parse_background_rows(&rows);
+    let mut saved = parsed.turns.clone();
+    for (index, turn) in saved.iter_mut().enumerate() {
+        turn["id"] = json!(format!("agy-turn-{index}"));
+        turn["items"].as_array_mut().unwrap().retain(|i| i["type"] != "backgroundTaskContinuation");
+    }
+    for _ in 0..2 { super::super::task_notices::merge_managed(&mut saved, &parsed.turns); }
+    let notices = |t: &Value| t["items"].as_array().unwrap().iter().filter(|i| i["type"] == "backgroundTaskContinuation").count();
+    assert_eq!((notices(&saved[0]), notices(&saved[1])), (0,1));
 }
 
 #[test]
@@ -125,15 +233,15 @@ fn background_task_receipts_only_explain_a_verified_native_continuation() {
     let mut managed = vec![json!({"id":"agy-turn-test","error":{"message":"原错误"},"items":[
         {"type":"commandExecution","id":"agy-tool-one","command":"test","aggregatedOutput":LAUNCH},
         {"type":"agentMessage","id":"agy-msg-one","text":"原生回复"}]})];
-    assert!(super::super::task_notices::has_unsettled_command(&managed[0], "local"));
-    assert!(!super::super::task_notices::has_unsettled_command(&managed[0], "different"));
+    assert!(super::super::task_notices::has_pending_wait(&managed[0], "local", 0));
+    assert!(!super::super::task_notices::has_pending_wait(&managed[0], "different", 0));
     for _ in 0..2 { super::super::task_notices::merge_managed(&mut managed, &projected); }
     assert_eq!(count(&managed), 1);
     assert_eq!(managed[0]["items"][1]["id"], items[3]["id"]);
     assert_eq!(managed[0]["items"][2]["id"], "agy-msg-one");
     assert_eq!(managed[0]["items"][0]["aggregatedOutput"], "Command exited with code 0.");
     assert_eq!(managed[0]["error"]["message"], "原错误");
-    assert!(!super::super::task_notices::has_unsettled_command(&managed[0], "local"));
+    assert!(!super::super::task_notices::has_pending_wait(&managed[0], "local", 0));
     for (tail, line, expected) in [
         ("finished with result:", "Command exited with code 1.", "failed"),
         ("was canceled with result:", "Tool execution was canceled", "stopped"),

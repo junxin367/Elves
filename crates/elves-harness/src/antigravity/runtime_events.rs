@@ -281,6 +281,7 @@ impl Antigravity {
                     }
                     Some("tool_call" | "tool_call_update") => effect.changed_items.iter().any(|item| {
                         item["type"] != "collabAgentToolCall"
+                            && !task_notices::background_handoff(item, &c.native_id)
                             && matches!(item["status"].as_str(), Some("inProgress" | "running" | "pending"))
                     }),
                     _ => false,
@@ -293,7 +294,7 @@ impl Antigravity {
                         if in_cooldown {
                             // 停止冷却期内若原生仍输出新内容，同样使旧主轮 _generationTiming 失效，防止与迟到 transcript 用量错配虚高速度。
                             crate::generation_metrics::update_turn(&mut c.turns[idx], |timing| timing.invalidate());
-                            for finalized in finalize_lingering_passive_items(&mut c.turns[idx], now) {
+                            for finalized in finalize_lingering_passive_items(&mut c.turns[idx], now, &c.native_id) {
                                 if let Some(slot) = effect
                                     .changed_items
                                     .iter_mut()
@@ -371,7 +372,7 @@ impl Antigravity {
                 }
             }
             // ACP 空闲后送来的用量边界仅触发现有的历史刷新，不能用它伪造续跑。只核对本会话仍待收尾的后台命令。
-            if effect.token_usage.is_some() && !c.active() && task_notices::has_unsettled_command(&c.turns[idx], &c.native_id) {
+            if effect.token_usage.is_some() && !c.active() && c.has_pending_native_wait() {
                 if !c.passive_wakeup.dirty_since_sync && c.local_transcript_mtime_ms > 0 {
                     c.passive_wakeup.last_canonical_watermark =
                         Some((c.local_transcript_mtime_ms, c.local_transcript_len));
@@ -979,7 +980,7 @@ impl Antigravity {
                 let actual_turn_id_str = actual_turn_id.as_str().unwrap_or("passive").to_owned();
                 let mut interrupted_item_id: Option<String> = None;
                 // 退出回空闲并落盘前统一收尾所有非子代理的残留进行中条目，绝不将进行中卡片留在已空闲轮次中。
-                for item in finalize_lingering_passive_items(turn, now) {
+                for item in finalize_lingering_passive_items(turn, now, &c.native_id) {
                     if item["status"] == "interrupted" && interrupted_item_id.is_none() {
                         interrupted_item_id = item["id"]
                             .as_str()
@@ -1053,8 +1054,20 @@ impl Antigravity {
                         .await;
                 }
             }
+            self.refresh_waits_after_yield(thread_id);
             self.queue_changed(thread_id).await;
         }
+    }
+
+    /// 等待身份由服务自己核对，不依赖菜单、网页轮询或伪造一条用户消息。磁盘同步在前台交回控制权之后进行。
+    pub(super) fn refresh_waits_after_yield(&self, thread_id: &str) {
+        let Some(service) = self.weak.upgrade() else { return };
+        if !self.saved.read_snapshot().conversations.get(thread_id).is_some_and(|c|
+            !c.active() && (c.has_pending_native_wait() || c.turns.last().is_some_and(task_notices::may_have_wait_receipts))) {
+            return;
+        }
+        let id = thread_id.to_owned();
+        tokio::spawn(async move { service.sync_local_transcript_if_available(&id).await; });
     }
 
     /// 用户要求 AGY 会话正文子代理卡片实时可点击：当 `agy acp` 的 `invoke_subagent` 完成更新未携带

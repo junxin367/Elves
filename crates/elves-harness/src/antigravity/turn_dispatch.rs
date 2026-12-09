@@ -1022,6 +1022,7 @@ impl Antigravity {
         if needs_post_turn_subagent_bind {
             self.spawn_live_subagent_bind(thread_id);
         }
+        self.refresh_waits_after_yield(thread_id);
         self.spawn_capture_idle_transcript_tail(thread_id);
         self.queue_changed(thread_id).await;
         turn_missing_session

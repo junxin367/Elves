@@ -1867,12 +1867,7 @@ impl Antigravity {
                     .get(&id)
                     .is_some_and(|m| !m.is_empty());
                 let current_rt = self.runtimes.lock().await.get(&id).cloned();
-                let unsettled_bg_cmd = saved.conversations.get(&id).is_some_and(|c| {
-                    !c.native_id.is_empty()
-                        && c.turns
-                            .iter()
-                            .any(|turn| task_notices::has_unsettled_command(turn, &c.native_id))
-                });
+                let unsettled_bg_cmd = saved.conversations.get(&id).is_some_and(Conversation::has_pending_native_wait);
                 // 使用 ActiveRuntime 会话级探针判定忙闲，避免共享 ACP 宿主上的父会话或其他兄弟会话保活此临时侧边。
                 let runtime_busy = match &current_rt {
                     Some(rt) if rt.client.is_live() => {

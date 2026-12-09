@@ -297,6 +297,10 @@ export function receive(event) {
     return;
   }
   const eventThreadId = rawParams.threadId ?? rawParams.conversationId ?? rawParams.thread?.id;
+  if (rawParams.item?.type === "commandExecution" || event.method === "turn/completed"
+      || event.method === "item/commandExecution/terminalInteraction") {
+    sessionMenu?.observeTaskEvent?.(eventThreadId, event.method, rawParams.item);
+  }
   if (event.method === "claude/history/updated") {
     receiveClaudeHistory(rawParams, dispatched);
     return;

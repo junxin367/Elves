@@ -45,7 +45,7 @@ function menuSignature(data) {
 
 export function mountSessionMenu({
   trigger, getContext, getBackgroundTasks, load, openChanges, openBrowser, openFiles, openSubagent, openSubagents, createSideThread, openSideThread,
-  closeSideThread, renameSideThread, beforeOpen, onError, onData, cache, renderSubagentIcon, openTask, openTaskRecords, disposeTasks
+  closeSideThread, renameSideThread, beforeOpen, onError, onData, cache, renderSubagentIcon, openTask, openTaskRecords, disposeTasks, observeTaskEvent
 }) {
   let disposed = false, opened = false, owner = "", authorization = "", context = null, cached = null;
   let suspended = false, covered = false, renderPending = false;
@@ -1334,6 +1334,7 @@ export function mountSessionMenu({
     },
     // 用户要求编辑框发光描边及提示前缀与会话实时后台任务严格同步：主视图直接复用菜单同源列表，covered 侧边视图读取当前可见会话。
     hasBackgroundTasks: () => !disposed && (covered ? activeBackgroundHasTasks : backgroundItems.length > 0),
+    observeTaskEvent,
     canCreateSideThread() {
       return !disposed && canMutate(syncContext()) && cached?.data.canCreateSideThread !== false;
     },

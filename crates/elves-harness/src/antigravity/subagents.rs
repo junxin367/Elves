@@ -292,6 +292,12 @@ pub(crate) struct SubagentObserver {
 }
 
 impl SubagentObserver {
+    pub(super) fn can_send_wake(&self, child: &str) -> bool {
+        self.item_to_child.iter().any(|(_, id)| id == child)
+            && self.records.get(child).is_some_and(|rec| !rec.spawn_failed
+                && rec.killed_at_ms.is_none_or(|k| k < rec.last_activation_ms))
+    }
+
     pub(crate) fn interrupt(&mut self) {
         self.batch = None;
     }
@@ -698,10 +704,22 @@ impl SubagentObserver {
         if kind == "SYSTEM_MESSAGE" && source == "SYSTEM" {
             // 并行工具返回间隙可能穿插早先子智能体的 SYSTEM_MESSAGE 回信，不能清空未消费的工具批次。
             let content = row["content"].as_str().unwrap_or("");
-            if let Some((env_ts, sender, _body)) =
-                parse_system_message_envelope(content, entry_content_truncated(row))
-                && let Some(rec) = self.records.get_mut(&sender)
-            {
+            let Some((env_ts, sender, body)) = parse_system_message_envelope(content, entry_content_truncated(row)) else { return };
+            if row["status"] == "DONE" && !entry_content_truncated(row) && super::task_notices::native_stopped_all(&sender, &body) {
+                let stopped: HashSet<_> = self.records.iter().filter(|(id, rec)| self.can_send_wake(id)
+                    && parent_reply_covers_latest_activation(rec).is_none()).map(|(id, _)| id.clone()).collect();
+                for id in &stopped {
+                    if let Some(rec) = self.records.get_mut(id) { rec.killed_at_ms = Some(env_ts.max(ts_ms)); }
+                }
+                for (item, child) in &self.item_to_child {
+                    if stopped.contains(child) { set_turn_item_status(turns, item, "interrupted"); }
+                }
+                for spawn in &mut self.spawns {
+                    if stopped.contains(&spawn.native_id) { spawn.display_status = "interrupted".to_owned(); }
+                }
+                return;
+            }
+            if let Some(rec) = self.records.get_mut(&sender) {
                 let reply_ts = env_ts.max(ts_ms);
                 rec.last_reply_ms = Some(rec.last_reply_ms.map_or(reply_ts, |p| p.max(reply_ts)));
                 rec.reply_count = rec.reply_count.saturating_add(1);

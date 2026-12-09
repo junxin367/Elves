@@ -58,7 +58,8 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 //  v8 补齐官方 `/rewind` 后追加转录的 step_index 倒退截断语义，
 //  v9 补齐外部本地转录用户消息附带图片元数据的记录与编辑保留校验，
 //  v10 补齐托管轮次 collabAgentToolCall 子智能体身份与状态从本地转录回填）。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 11;
+// v12 重新投影原生后台计时器、进度与子代理唤醒，区分父轮收尾与后台等待。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 12;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -941,7 +942,7 @@ impl Antigravity {
                 } else {
                     // 被动唤醒期间若有写操作触发落盘且服务随后重启，末轮虽保持原终态但可能残留进行中非子代理条目；
                     // 启动恢复时统一收尾，若确有工具被强制中断且存在排队消息则暂停队列等待人工核对。
-                    let finalized = finalize_lingering_passive_items(last, now_ms());
+                    let finalized = finalize_lingering_passive_items(last, now_ms(), &conversation.native_id);
                     if let Some(interrupted_item) =
                         finalized.iter().find(|it| it["status"] == "interrupted")
                         && !conversation.remote_queue.messages.is_empty()
@@ -1270,10 +1271,7 @@ impl Antigravity {
             if let Some(rt) = runtime_snapshot.get(&c.id)
                 && rt.client.is_live()
             {
-                let has_unsettled = !c.native_id.is_empty()
-                    && c.turns
-                        .iter()
-                        .any(|turn| task_notices::has_unsettled_command(turn, &c.native_id));
+                let has_unsettled = c.has_pending_native_wait();
                 if has_unsettled
                     || rt.has_pending_elicitation()
                     || rt.has_in_flight_requests().await
@@ -1312,10 +1310,7 @@ impl Antigravity {
                 .filter(|(id, rt)| {
                     rt.client.is_live()
                         && saved.conversations.get(id).is_some_and(|c| {
-                            let has_unsettled = !c.native_id.is_empty()
-                                && c.turns.iter().any(|turn| {
-                                    task_notices::has_unsettled_command(turn, &c.native_id)
-                                });
+                            let has_unsettled = c.has_pending_native_wait();
                             !c.deleted
                                 && c.config.instance_id() == instance_id
                                 && !c.active()
@@ -1519,10 +1514,7 @@ impl Antigravity {
                 .values()
                 .filter(|c| !c.deleted && c.config.instance_id() == instance_id)
             {
-                let has_unsettled = !c.native_id.is_empty()
-                    && c.turns
-                        .iter()
-                        .any(|turn| task_notices::has_unsettled_command(turn, &c.native_id));
+                let has_unsettled = c.has_pending_native_wait();
                 if !c.active()
                     && !c.compacting()
                     && !has_unsettled

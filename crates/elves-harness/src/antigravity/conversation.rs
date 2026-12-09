@@ -585,7 +585,7 @@ pub(super) fn turn_ended_with_acp_error_key(turn: &Value, fallback_index: usize)
 
 /// 收尾被动唤醒末轮中残留的进行中条目（排除独立生命周期的 `collabAgentToolCall` 与用户消息），
 /// 返回状态发生变更的条目快照列表，供 `settle_passive_active` 广播与 `Antigravity::new` 启动自愈共用。
-pub(super) fn finalize_lingering_passive_items(turn: &mut Value, now: u64) -> Vec<Value> {
+pub(super) fn finalize_lingering_passive_items(turn: &mut Value, now: u64, session: &str) -> Vec<Value> {
     let mut updated = Vec::new();
     let Some(items) = turn["items"].as_array_mut() else {
         return updated;
@@ -607,7 +607,13 @@ pub(super) fn finalize_lingering_passive_items(turn: &mut Value, now: u64) -> Ve
             Some("agentMessage" | "reasoning" | "collabAgentToolCall" | "userMessage" | "steeringUserMessage")
         ) && matches!(item["status"].as_str(), Some("inProgress" | "running" | "pending"))
         {
-            item["status"] = json!("interrupted");
+            // 工具已把执行交给原生后台任务：父轮空闲不代表命令被中断，后台终态仍要等同任务回执。
+            if task_notices::background_handoff(item, session) {
+                item["status"] = json!("completed");
+                if item["backgroundStatus"].is_null() { item["backgroundStatus"] = json!("unknown"); }
+            } else {
+                item["status"] = json!("interrupted");
+            }
             if item["completedAtMs"].is_null() {
                 item["completedAtMs"] = json!(now);
             }
@@ -633,6 +639,11 @@ impl Conversation {
                 .turns
                 .last()
                 .is_some_and(|t| t["status"] == "inProgress")
+    }
+
+    pub(super) fn has_pending_native_wait(&self) -> bool {
+        let now = now_ms();
+        self.turns.iter().any(|turn| task_notices::has_pending_wait(turn, &self.native_id, now))
     }
 
     /// 原子收尾已关闭的临时侧边会话状态：将所有残留 `inProgress` 轮次及条目收敛为 `interrupted`，
@@ -695,7 +706,8 @@ impl Conversation {
                 !matches!(
                     item["type"].as_str(),
                     Some("agentMessage" | "reasoning" | "collabAgentToolCall" | "userMessage" | "steeringUserMessage")
-                ) && matches!(item["status"].as_str(), Some("inProgress" | "running" | "pending"))
+                ) && !task_notices::background_handoff(item, &self.native_id)
+                    && matches!(item["status"].as_str(), Some("inProgress" | "running" | "pending"))
             })
     }
 
@@ -872,6 +884,7 @@ impl Conversation {
                     obj.remove("_agyExternalMedia");
                     obj.remove("_agyContentTruncated");
                     obj.remove("_agySpawnAccepted");
+                    obj.remove("_agyTimerAccepted");
                     obj.remove("_agySpawnCompletedAtMs");
                     // 非活跃历史轮次防御性剥离待生效引导标记，确保仅运行中轮次的待生效引导固定在底部承接区。
                     if !turn_in_progress {
@@ -1010,6 +1023,7 @@ impl Conversation {
             }
             return SyncLocalTurnsOutcome {
                 tail_changed,
+                task_view_changed: false,
                 latest_external_at_ms,
                 reverted: false,
             };
@@ -1031,6 +1045,7 @@ impl Conversation {
             }
             return SyncLocalTurnsOutcome {
                 tail_changed,
+                task_view_changed: false,
                 latest_external_at_ms,
                 reverted: false,
             };
@@ -1042,6 +1057,7 @@ impl Conversation {
             .iter()
             .rposition(is_inherited_turn)
             .map_or(0, |idx| idx + 1);
+        let mut task_view_changed = false;
         if own_prefix_start < protected_len {
             let own_prefix = &mut self.turns[own_prefix_start..protected_len];
             sync_turn_usage_from_transcript(own_prefix, &turns);
@@ -1055,13 +1071,13 @@ impl Conversation {
                     .as_deref()
                     .or(self.passive_wakeup.turn_id()),
             );
-            task_notices::merge_managed(own_prefix, &turns);
+            task_view_changed = task_notices::merge_managed(own_prefix, &turns);
             checkpoints::merge(own_prefix, checkpoints);
         }
 
         let Some(tail_start) = find_external_tail_start(&self.turns[..protected_len], &turns)
         else {
-            return SyncLocalTurnsOutcome::default();
+            return SyncLocalTurnsOutcome { task_view_changed, ..Default::default() };
         };
         let new_tail = &turns[tail_start..];
         let existing_tail = &self.turns[protected_len..];
@@ -1069,7 +1085,7 @@ impl Conversation {
             || new_tail.len() < existing_tail.len()
             || existing_tail == new_tail
         {
-            return SyncLocalTurnsOutcome::default();
+            return SyncLocalTurnsOutcome { task_view_changed, ..Default::default() };
         }
         let tail_ids_changed = existing_tail.len() != new_tail.len()
             || existing_tail
@@ -1088,6 +1104,7 @@ impl Conversation {
         }
         SyncLocalTurnsOutcome {
             tail_changed: true,
+            task_view_changed,
             latest_external_at_ms,
             reverted: false,
         }

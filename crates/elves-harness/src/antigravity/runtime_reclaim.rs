@@ -14,7 +14,7 @@
 //! 绝不回收的情形（都按“仍在忙”处理，只会让会话或宿主多活一会儿，不会破坏会话）：
 //! - 会话正在执行、被动唤醒中、压缩中，或有待处理的审批/问答；
 //! - 该会话还有已发出未回执的请求，或正持有会话锁的操作；
-//! - 本会话有“已启动、未收到结束回执”的后台命令：官方 ACP 没有查询后台任务是否存活的接口
+//! - 本会话有已登记的后台命令、定时器或待回信子代理：官方 ACP 没有查询后台任务是否存活的接口
 //!   （见 product-behavior 的后台任务边界），回收会连同用户让 agy 在后台跑的命令一起结束，
 //!   所以保护它（最多保护 `background_pin_max` = 4 小时），同时将该会话所在共享 `Active` 宿主标为
 //!   `Draining`，避免后续新会话继续粘连在受长时保护的宿主上。
@@ -26,9 +26,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::json;
 
-use super::{ActiveRuntime, Antigravity, task_notices};
+use super::{ActiveRuntime, Antigravity};
 
 /// 回收参数。生产环境用 `Default`；测试传入更小的数值，不依赖真实等待。
 #[derive(Clone, Copy, Debug)]
@@ -105,6 +106,17 @@ impl Antigravity {
             .map(|(id, runtime)| (id.clone(), runtime.clone()))
             .collect();
         if !snapshot.is_empty() {
+            // 后台结束不一定产生新一轮或通知网页；仅给已有等待的空闲挂载核对磁盘水位，
+            // 文件未变复用已发布快照。绝不在持有 saved/requests/runtimes 锁时等待文件读取。
+            let pinned_ids: Vec<_> = {
+                let saved = self.saved.read_snapshot();
+                snapshot.iter().filter(|(id, rt)| rt.client.is_live()
+                    && saved.conversations.get(id).is_some_and(|c| !c.active() && c.has_pending_native_wait()))
+                    .map(|(id, _)| id.clone()).collect()
+            };
+            futures_util::stream::iter(pinned_ids).for_each_concurrent(4, |id| async move {
+                self.sync_local_transcript_if_available(&id).await;
+            }).await;
             let waiting: HashSet<String> = self
                 .requests
                 .lock()
@@ -120,10 +132,7 @@ impl Antigravity {
                 .iter()
                 .filter(|(id, _)| snapshot.iter().any(|(thread_id, _)| thread_id == *id))
                 .map(|(id, c)| {
-                    let pinned = !c.native_id.is_empty()
-                        && c.turns
-                            .iter()
-                            .any(|turn| task_notices::has_unsettled_command(turn, &c.native_id));
+                    let pinned = c.has_pending_native_wait();
                     let is_side = c.is_side();
                     let side_busy = is_side
                         && (self.is_side_viewed(id)
@@ -403,6 +412,13 @@ impl Antigravity {
         policy: &ReclaimPolicy,
     ) -> bool {
         let id = candidate.thread_id.as_str();
+        // 写盘可能晚于 prompt 回执；即使没有网页打开，分离前也要用此会话的转录再核对一次。
+        // 同文件水位复用已有同步缓存；读盘在 saved/会话锁以外，随后仍在锁内复核代次、活动与等待。
+        if !matches!(reason, ReclaimReason::BackgroundPinExpired)
+            && self.saved.read_snapshot().conversations.get(id).is_some_and(|c|
+                !c.active() && c.turns.last().is_some_and(super::task_notices::may_have_wait_receipts)) {
+            self.sync_local_transcript_if_available(id).await;
+        }
         let Ok(_lifecycle) = self.lifecycle_gate.try_read() else {
             return false;
         };

@@ -562,6 +562,7 @@ export function shell() {
       summary: cur?.id === id ? cur.backgroundTasks : ""
     });},
     openTask:task=>sessionTools?.openTask(task),openTaskRecords:()=>sessionTools?.openTaskRecords(),disposeTasks:()=>taskList.dispose(),
+    observeTaskEvent:taskList.observe,
     getContext: () => {
       const id = mainThreadId(), cur = mainThread(), isCreating = mainCreating();
       // 关联会话（含侧边与只读子智能体）整页覆盖期间，底层主会话菜单始终绑定原父会话身份，

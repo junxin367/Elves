@@ -193,6 +193,46 @@ async fn session_lock_held_by_another_operation_skips_reclaim() {
 }
 
 #[tokio::test]
+async fn background_task_accepted_timer_and_child_pin_an_idle_parent_independently() {
+    let (_dir, service, _auth, runtime) = audit_fixture(QUIET_FIXTURE, false, false).await;
+    let id = "antigravity-audit";
+    let now = crate::now_ms();
+    {
+        let mut saved = service.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        let mut turn = json!({"id":"turn-timer","status":"completed","items":[]});
+        for frame in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"timer","title":"Run schedule","kind":"other",
+                "status":"in_progress","rawInput":{"DurationSeconds":1800,"Prompt":"检查结果","TimerCondition":"any"}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"timer","status":"completed"}),
+        ] { projection::apply_session_update(&mut turn, &frame, now); }
+        assert!(super::super::task_notices::has_pending_wait(&turn, "audit", now));
+        assert!(!super::super::task_notices::has_pending_wait(&turn, "audit", now+1_860_001));
+        let mut inherited = turn.clone();
+        inherited["_agyInheritedHistory"] = json!(true);
+        assert!(!super::super::task_notices::has_pending_wait(&inherited, "audit", now));
+        c.turns = vec![turn].into();
+        assert!(!c.active(), "原生定时器已登记但父轮已交回控制权");
+    }
+    assert!(service.enqueue_send_if_active(id, &json!({"prompt":"新消息"})).await.unwrap().is_none(),
+        "父轮空闲时，新消息仍走普通直发，不因为定时器被扣在队列");
+    assert_eq!(service.reclaim_runtimes(&immediately()).await, 0);
+    {
+        let mut saved = service.saved.lock().await;
+        let c = saved.conversations.get_mut(id).unwrap();
+        c.turns[0]["items"][0]["backgroundStatus"] = json!("completed");
+        c.turns[0]["items"].as_array_mut().unwrap().push(json!({
+            "type":"collabAgentToolCall","source":"antigravity","tool":"spawn_agent","displayStatus":"active",
+            "_agySubagentNativeId":"audit-child"}));
+        assert!(!c.active(), "子代理等待同样不占用父轮");
+    }
+    assert_eq!(service.reclaim_runtimes(&immediately()).await, 0);
+    service.saved.lock().await.conversations.get_mut(id).unwrap().turns[0]["items"][1]["displayStatus"] = json!("completed");
+    assert_eq!(service.reclaim_runtimes(&immediately()).await, 1);
+    assert!(!runtime.client.is_live());
+}
+
+#[tokio::test]
 async fn over_limit_closes_the_longest_idle_but_never_a_busy_session() {
     let (_dir, service, _auth, a) = audit_fixture(QUIET_FIXTURE, false, false).await;
     // 依次创建，保证空闲时长 a > b > c > d（每个进程的最后活动时间即创建时间）。
