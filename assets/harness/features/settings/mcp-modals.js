@@ -80,6 +80,55 @@ function normalizeReturnFocus(target) {
 }
 
 /**
+ * 渲染已开启实例与统一仓库存在配置差异的按需说明块（仅在主动打开「编辑 / 查看原生配置映射」且存在差异时挂载）。
+ */
+function buildInstanceDiffsSection({
+  diffs = [],
+  instances = [],
+  note = "",
+  actionButton = null,
+}) {
+  if (!Array.isArray(diffs) || diffs.length === 0) return null;
+  const instMap = new Map(instances.map(i => [i.id, i]));
+  const box = element("div", "mcp-diff-callout");
+  const head = element("div", "mcp-diff-callout-head");
+  const titleWrap = element("div", "mcp-diff-callout-title-wrap");
+  titleWrap.append(
+    icon("warning"),
+    element("span", "mcp-diff-callout-title", `有 ${diffs.length} 个已开启实例当前配置与统一仓库不一致`),
+  );
+  head.append(titleWrap);
+  if (actionButton) head.append(actionButton);
+  box.append(head);
+  if (note) {
+    box.append(element("div", "mcp-diff-callout-note", note));
+  }
+  const list = element("div", "mcp-diff-list");
+  for (const diff of diffs) {
+    const inst = instMap.get(diff.instanceId);
+    const row = element("div", "mcp-diff-row");
+    const rowTop = element("div", "mcp-diff-row-top");
+    const instTag = element("span", "mcp-import-source-chip");
+    if (inst) {
+      instTag.append(icon(inst.backend), element("span", "", instanceDisplayLabel(inst)));
+    } else {
+      instTag.textContent = diff.instanceId;
+    }
+    const reasons = Array.isArray(diff.summary) && diff.summary.length
+      ? diff.summary.join("；")
+      : "原生配置与统一仓库不同";
+    rowTop.append(instTag, element("span", "mcp-diff-row-reason", reasons));
+    row.append(rowTop);
+    if (diff.targetPreview) {
+      row.append(element("div", "mcp-diff-row-preview", diff.targetPreview));
+    }
+    list.append(row);
+  }
+  box.append(list);
+  return box;
+}
+
+/**
  * 打开新增或编辑统一 MCP 服务弹窗（遵循 DESIGN.md：表单弹窗禁止点击遮罩关闭、未保存关闭二次确认；
  * 上方字段保留 18px 预留错误槽，底部 KV 校验与表单提交错误按需挂载以避免空占位留白）。
  */
@@ -168,6 +217,16 @@ export function openMcpEditModal({
     control: idInput,
     errorNode: idError,
   }));
+
+  if (isEdit && Array.isArray(server?.instanceDiffs) && server.instanceDiffs.length > 0) {
+    // 用户要求（2026-12-09）：所有实例共用同一份 MCP 配置；不在主界面常驻打扰，仅在主动编辑时展示当前差异并随保存同步生效。
+    const diffSection = buildInstanceDiffsSection({
+      diffs: server.instanceDiffs,
+      instances,
+      note: "所有实例共用统一配置；点击「保存并同步」将把下方配置同步覆盖全部已开启且在线的实例。",
+    });
+    if (diffSection) modal.body.append(diffSection);
+  }
 
   // 传输方式分段切换
   const transportSeg = createSegmented({
@@ -464,7 +523,9 @@ export function openMcpEditModal({
 }
 
 /**
- * 打开「从实例导入」弹窗：批量将原生配置中未纳管或存在差异的 MCP 吸收进统一仓库。
+ * 打开「从实例导入」弹窗：批量将原生配置中未纳管的 MCP 吸收进统一仓库；
+ * 用户要求（2026-12-09）：当同一 MCP 在多个实例中的凭据或配置不同时，在导入弹窗内单选其中一个实例导入，
+ * 并由后端同步覆盖其他已开启该 MCP 的在线实例，确保所有实例共用同一份配置。
  */
 export function openMcpImportModal({
   discovered = [],
@@ -475,20 +536,26 @@ export function openMcpImportModal({
 }) {
   const instMap = new Map(instances.map(i => [i.id, i]));
   const selected = new Map();
+  const chosenSources = new Map();
   for (const item of discovered) {
-    // 新增未纳管项默认勾选，已有同名差异项默认不勾选以防误覆盖
-    if (!item.conflict) selected.set(item.id, item);
+    selected.set(item.id, item);
+    chosenSources.set(item.id, item.sourceInstanceId || item.sources?.[0] || "");
   }
   let importing = false;
+  let closed = false;
+  const itemControls = [];
 
   const modal = createModalDialog({
     title: "从实例导入 MCP",
-    subtitle: "扫描全部已接入且在线实例的用户级原生配置；导入仅纳入 Elves 统一列表，不会改写原实例配置文件。",
+    subtitle: "扫描全部已接入且在线实例的未纳管用户级配置；导入后将作为统一配置并同步覆盖其他已开启该 MCP 的在线实例。",
     className: "mcp-modal-dialog",
     bodyClassName: "mcp-modal-body",
     closeOnBackdrop: false,
     returnFocus: normalizeReturnFocus(returnFocus),
-    onClose,
+    onClose: detail => {
+      closed = true;
+      return onClose?.(detail);
+    },
     canClose: () => !importing,
   });
 
@@ -500,50 +567,114 @@ export function openMcpImportModal({
     const empty = element("div", "mcp-import-empty");
     empty.append(
       icon("check"),
-      element("span", "", "所有在线实例中的用户级 MCP 服务均已纳入统一列表且与仓库一致，暂无待导入项。"),
+      element("span", "", "所有在线实例中的用户级 MCP 服务均已纳入统一列表，暂无待导入项。"),
     );
     listWrap.append(empty);
   } else {
     for (const item of discovered) {
-      const row = element("label", `mcp-import-item${item.conflict ? " is-conflict" : ""}`);
+      const sourceOptions = Array.isArray(item.sourceOptions) ? item.sourceOptions : [];
+      const hasMultiChoice = Boolean(item.hasSourceDiff) && sourceOptions.length > 1;
+      // DESIGN.md 第 53/61 条：卡片内含互斥单选来源选择器时，外层使用 div 避免整卡点击产生歧义，由复选框与单选组各自承担交互。
+      const row = element(
+        hasMultiChoice ? "div" : "label",
+        `mcp-import-item${hasMultiChoice ? " is-multi-source" : ""}`,
+      );
       const cb = createCheckbox({
         checked: selected.has(item.id),
         ariaLabel: `选择导入 ${item.id}`,
         onChange: checked => {
+          if (importing) return;
           if (checked) selected.set(item.id, item);
           else selected.delete(item.id);
           syncFoot();
         },
       });
+      itemControls.push(cb);
       const copy = element("div", "mcp-import-item-copy");
       const top = element("div", "mcp-import-item-top");
-      top.append(
-        element("span", "mcp-server-name", item.id),
-        createBadge({ label: item.transport, variant: "neutral", size: "sm", className: "mcp-badge-mono" }),
-      );
-      if (item.conflict) {
-        top.append(createBadge({ label: "同名存在差异", variant: "warning", size: "sm" }));
+      const transportBadge = createBadge({
+        label: item.transport,
+        variant: "neutral",
+        size: "sm",
+        className: "mcp-badge-mono",
+      });
+      top.append(element("span", "mcp-server-name", item.id), transportBadge);
+      if (hasMultiChoice) {
+        top.append(createBadge({ label: "多实例存在差异 · 请单选来源", variant: "warning", size: "sm" }));
       }
       copy.append(top);
-      if (item.targetPreview) {
-        copy.append(element("div", "mcp-import-preview", item.targetPreview));
-      }
-      if (item.conflict && item.conflictNote) {
-        copy.append(element("div", "mcp-import-conflict-note", item.conflictNote));
-      }
-      const sources = element("div", "mcp-import-sources");
-      for (const instId of item.sources || []) {
-        const inst = instMap.get(instId);
-        const tag = element("span", "mcp-import-source-chip");
-        if (inst) {
-          const glyph = icon(inst.backend);
-          tag.append(glyph, element("span", "", instanceDisplayLabel(inst)));
-        } else {
-          tag.textContent = instId;
+
+      if (hasMultiChoice) {
+        if (item.sourceDiffNote) {
+          copy.append(element("div", "mcp-import-conflict-note", item.sourceDiffNote));
         }
-        sources.append(tag);
+        const picker = element("div", "mcp-import-source-picker");
+        picker.setAttribute("role", "radiogroup");
+        picker.setAttribute("aria-label", `选择 ${item.id} 的导入来源实例`);
+        const radioName = `mcp-import-src-${item.id}`;
+        const optionNodes = [];
+        for (const opt of sourceOptions) {
+          const optRow = element("label", "mcp-import-source-option");
+          const radio = element("input", "mcp-import-source-radio");
+          radio.type = "radio";
+          radio.name = radioName;
+          radio.value = opt.instanceId;
+          const isCurrent = (chosenSources.get(item.id) || "") === opt.instanceId;
+          radio.checked = isCurrent;
+          optRow.classList.toggle("is-selected", isCurrent);
+
+          radio.addEventListener("change", () => {
+            if (importing || !radio.checked) return;
+            chosenSources.set(item.id, opt.instanceId);
+            transportBadge.textContent = opt.transport || item.transport;
+            for (const entry of optionNodes) {
+              entry.node.classList.toggle("is-selected", entry.instanceId === opt.instanceId);
+            }
+          });
+          itemControls.push(radio);
+
+          const optCopy = element("div", "mcp-import-source-option-copy");
+          const optHead = element("div", "mcp-import-source-option-head");
+          const inst = instMap.get(opt.instanceId);
+          if (inst) {
+            const glyph = icon(inst.backend);
+            optHead.append(glyph, element("span", "mcp-import-source-option-name", instanceDisplayLabel(inst)));
+          } else {
+            optHead.append(element("span", "mcp-import-source-option-name", opt.instanceId));
+          }
+          if (opt.variantLabel) {
+            optHead.append(createBadge({ label: opt.variantLabel, variant: "info", size: "sm" }));
+          }
+          if (!opt.enabled) {
+            optHead.append(createBadge({ label: "当前已关闭", variant: "neutral", size: "sm" }));
+          }
+          optCopy.append(optHead);
+          if (opt.targetPreview) {
+            optCopy.append(element("div", "mcp-import-preview", opt.targetPreview));
+          }
+          optRow.append(radio, optCopy);
+          optionNodes.push({ instanceId: opt.instanceId, node: optRow });
+          picker.append(optRow);
+        }
+        copy.append(picker);
+      } else {
+        if (item.targetPreview) {
+          copy.append(element("div", "mcp-import-preview", item.targetPreview));
+        }
+        const sources = element("div", "mcp-import-sources");
+        for (const instId of item.sources || []) {
+          const inst = instMap.get(instId);
+          const tag = element("span", "mcp-import-source-chip");
+          if (inst) {
+            const glyph = icon(inst.backend);
+            tag.append(glyph, element("span", "", instanceDisplayLabel(inst)));
+          } else {
+            tag.textContent = instId;
+          }
+          sources.append(tag);
+        }
+        copy.append(sources);
       }
-      copy.append(sources);
       row.append(cb, copy);
       listWrap.append(row);
     }
@@ -566,21 +697,29 @@ export function openMcpImportModal({
       importing = true;
       setImportError("");
       cancelBtn.disabled = true;
+      listWrap.classList.add("is-importing");
+      for (const ctrl of itemControls) ctrl.disabled = true;
       setButtonLoading(importBtn, true, { busyLabel: "正在导入" });
       try {
         const items = [...selected.values()].map(item => ({
           id: item.id,
-          sourceInstanceId: item.sourceInstanceId,
+          sourceInstanceId: chosenSources.get(item.id) || item.sourceInstanceId,
         }));
         await onImport(items);
-        modal.close("imported");
+        if (!closed) modal.close("imported");
       } catch (error) {
-        setImportError(error?.message || "导入失败，请重新读取后重试", { scrollIntoView: true });
+        if (!closed) {
+          setImportError(error?.message || "导入失败，请重新读取后重试", { scrollIntoView: true });
+        }
       } finally {
         importing = false;
-        cancelBtn.disabled = false;
-        setButtonLoading(importBtn, false);
-        syncFoot();
+        if (!closed) {
+          cancelBtn.disabled = false;
+          listWrap.classList.remove("is-importing");
+          for (const ctrl of itemControls) ctrl.disabled = false;
+          setButtonLoading(importBtn, false);
+          syncFoot();
+        }
       }
     },
   });
@@ -600,11 +739,16 @@ export function openMcpImportModal({
 }
 
 /**
- * 打开「查看原生配置映射」弹窗：调用后端真实三端 Codec 生成 TOML / JSON 片段，所见即所写。
+ * 打开「查看原生配置映射」弹窗：调用后端真实三端 Codec 生成 TOML / JSON 片段，所见即所写；
+ * 若当前存在与统一仓库配置不一致的已开启实例，按需展示差异并支持一键同步统一。
  */
 export function openMcpPreviewModal({
   serverId,
+  server = null,
+  instances = [],
   hasWsl = false,
+  canSync = false,
+  onSync = null,
   fetchPreview,
   onClose = null,
   returnFocus = null,
@@ -617,6 +761,8 @@ export function openMcpPreviewModal({
   let loadToken = 0;
   let abortController = null;
   let closed = false;
+  let syncing = false;
+  let currentDiffs = Array.isArray(server?.instanceDiffs) ? [...server.instanceDiffs] : [];
 
   const modal = createModalDialog({
     title: `原生配置映射 · ${serverId}`,
@@ -625,6 +771,7 @@ export function openMcpPreviewModal({
     bodyClassName: "mcp-modal-body",
     closeOnBackdrop: true,
     returnFocus: normalizeReturnFocus(returnFocus),
+    canClose: () => !syncing,
     onClose: detail => {
       closed = true;
       abortController?.abort();
@@ -664,7 +811,9 @@ export function openMcpPreviewModal({
   }
 
   const codePre = element("pre", "mcp-code-preview");
-  modal.body.append(bar, codePre);
+  const diffHost = element("div", "mcp-diff-host");
+  const syncErrorNode = createDynamicError("mcp-modal-submit-error");
+  const setSyncError = (message, opts) => setDynamicError(modal.body, syncErrorNode, message, opts);
 
   const copyBtn = createButton({
     label: "复制片段",
@@ -684,8 +833,58 @@ export function openMcpPreviewModal({
     label: "关闭",
     variant: "primary",
     size: "md",
-    onClick: () => modal.close("close"),
+    onClick: () => modal.requestClose("close"),
   });
+
+  function renderDiffHost() {
+    const hadSyncFocus = typeof document !== "undefined" && diffHost.contains(document.activeElement);
+    diffHost.replaceChildren();
+    diffHost.hidden = currentDiffs.length === 0;
+    if (!currentDiffs.length) {
+      if (hadSyncFocus && !closed) closeBtn.focus?.();
+      return;
+    }
+    const syncBtn = canSync && typeof onSync === "function"
+      ? createButton({
+        label: "同步到全部已开启实例",
+        variant: "secondary",
+        size: "sm",
+        onClick: async () => {
+          if (syncing) return;
+          syncing = true;
+          setSyncError("");
+          closeBtn.disabled = true;
+          setButtonLoading(syncBtn, true, { busyLabel: "正在同步" });
+          try {
+            const updatedServer = await onSync();
+            if (closed) return;
+            currentDiffs = Array.isArray(updatedServer?.instanceDiffs) ? [...updatedServer.instanceDiffs] : [];
+            renderDiffHost();
+          } catch (error) {
+            if (!closed) {
+              setSyncError(error?.message || "同步失败，请重新读取核对后重试", { scrollIntoView: true });
+            }
+          } finally {
+            syncing = false;
+            if (!closed) {
+              closeBtn.disabled = false;
+              setButtonLoading(syncBtn, false);
+            }
+          }
+        },
+      })
+      : null;
+    const section = buildInstanceDiffsSection({
+      diffs: currentDiffs,
+      instances,
+      note: "所有实例共用统一仓库配置；同步后将用上方原生映射覆盖上述已开启的在线实例。",
+      actionButton: syncBtn,
+    });
+    if (section) diffHost.append(section);
+  }
+  renderDiffHost();
+
+  modal.body.append(bar, codePre, diffHost);
   modal.foot.append(copyBtn, closeBtn);
 
   function currentSnippet() {

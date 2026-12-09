@@ -19,7 +19,7 @@ import {
   parseArgsText,
   validateMcpDraft,
 } from "../assets/harness/features/settings/mcp-header-model.js";
-import { openMcpEditModal, openMcpImportModal } from "../assets/harness/features/settings/mcp-modals.js";
+import { openMcpEditModal, openMcpImportModal, openMcpPreviewModal } from "../assets/harness/features/settings/mcp-modals.js";
 
 const LOCAL_3 = [
   { id: "codex:local", backend: "codex", name: "Codex", distribution: "", isWsl: false, available: true },
@@ -371,6 +371,118 @@ test("Claude 实例图标采用官方满幅 12 瓣星芒实心填充，与 Codex
     assert.match(claudeIcon.innerHTML, /viewBox="0 0 24 24"/);
     assert.match(claudeIcon.innerHTML, /fill="currentColor" stroke="none"/);
     assert.match(claudeIcon.innerHTML, /m4\.714 15\.956/);
+  } finally {
+    restore();
+  }
+});
+
+test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编辑与原生映射弹窗按需展示差异并支持一键同步", async () => {
+  const restore = createModalTestDom();
+  try {
+    // 1) 从实例导入弹窗：多实例凭据不同 -> 单选切换第二个来源并提交其 sourceInstanceId（导入期间锁定控件）
+    let importedPayload = null;
+    let resolveImport = null;
+    const importModal = openMcpImportModal({
+      discovered: [
+        {
+          id: "mcp-server-tapd",
+          transport: "stdio",
+          targetPreview: "uvx mcp-server-tapd",
+          sourceInstanceId: "codex:local",
+          sources: ["codex:local", "claude:local"],
+          hasSourceDiff: true,
+          sourceDiffNote: "多实例配置存在差异（环境变量不同（TAPD_ACCESS_TOKEN）），请单选其中一个实例导入。",
+          sourceOptions: [
+            { instanceId: "codex:local", transport: "stdio", targetPreview: "uvx mcp-server-tapd", enabled: true, variantLabel: "凭据版本 A" },
+            { instanceId: "claude:local", transport: "stdio", targetPreview: "uvx mcp-server-tapd", enabled: true, variantLabel: "凭据版本 B" },
+          ],
+        },
+      ],
+      instances: LOCAL_3,
+      onImport: items => new Promise(resolve => {
+        importedPayload = items;
+        resolveImport = resolve;
+      }),
+    });
+
+    const radios = importModal.body.querySelectorAll(".mcp-import-source-radio");
+    const importCb = importModal.body.querySelector("input");
+    assert.equal(radios.length, 2, "多实例差异项应渲染互斥单选来源");
+    assert.equal(radios[0].checked, true);
+    assert.equal(radios[1].checked, false);
+
+    // 切换选中 claude:local
+    radios[0].checked = false;
+    radios[1].checked = true;
+    radios[1].dispatch("change");
+
+    const importList = importModal.body.querySelector(".mcp-import-list");
+    const importBtn = importModal.foot.querySelector(".ui-button--primary");
+    importBtn.dispatch("click");
+    assert.equal(importList.classList.contains("is-importing"), true, "导入期间列表容器应标记禁用态");
+    assert.equal(importCb.disabled, true, "导入期间复选框应禁用");
+    assert.equal(radios[0].disabled, true, "导入期间单选来源按钮应禁用");
+    resolveImport();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(importedPayload, [{ id: "mcp-server-tapd", sourceInstanceId: "claude:local" }]);
+    importModal.close("test");
+
+    // 2) 编辑弹窗：存在 instanceDiffs 时按需渲染差异块，无差异时不渲染
+    const editWithDiff = openMcpEditModal({
+      mode: "update",
+      server: {
+        id: "mcp-server-tapd",
+        transport: "stdio",
+        command: "uvx",
+        args: ["mcp-server-tapd"],
+        env: {},
+        instanceDiffs: [{ instanceId: "claude:local", summary: ["环境变量不同（TAPD_ACCESS_TOKEN）"], targetPreview: "uvx mcp-server-tapd" }],
+      },
+      instances: LOCAL_3,
+      existingIds: new Set(["mcp-server-tapd"]),
+      onSave: async () => {},
+    });
+    assert.equal(editWithDiff.body.querySelectorAll(".mcp-diff-callout").length, 1);
+    editWithDiff.close("test");
+
+    // 3) 原生配置映射弹窗：展示差异并支持一键同步，同步期间禁止底栏关闭按钮强关，同步后自动隐藏差异块
+    let syncCalls = 0;
+    let resolveSync = null;
+    const previewModal = openMcpPreviewModal({
+      serverId: "mcp-server-tapd",
+      server: {
+        id: "mcp-server-tapd",
+        instanceDiffs: [{ instanceId: "claude:local", summary: ["环境变量不同（TAPD_ACCESS_TOKEN）"], targetPreview: "uvx mcp-server-tapd" }],
+      },
+      instances: LOCAL_3,
+      hasWsl: false,
+      canSync: true,
+      onSync: () => new Promise(resolve => {
+        syncCalls += 1;
+        resolveSync = resolve;
+      }),
+      fetchPreview: async () => ({ previews: { codexToml: "[mcp_servers.mcp-server-tapd]", claudeJson: "{}", antigravityJson: "{}" } }),
+    });
+    const diffHost = previewModal.body.querySelector(".mcp-diff-host");
+    assert.equal(diffHost.hidden, false);
+    const syncBtn = diffHost.querySelector("button");
+    const closeBtn = previewModal.foot.querySelector(".ui-button--primary");
+    assert.ok(syncBtn, "原生映射弹窗存在差异且可写时应提供一键同步按钮");
+    syncBtn.dispatch("click");
+    assert.equal(closeBtn.disabled, true, "同步期间底栏关闭按钮应禁用");
+    closeBtn.dispatch("click");
+    assert.equal(previewModal.dialog.open, true, "同步期间点击关闭按钮不得强行关闭弹窗");
+    resolveSync({ id: "mcp-server-tapd", instanceDiffs: [] });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(syncCalls, 1);
+    assert.equal(closeBtn.disabled, false);
+    assert.equal(diffHost.hidden, true, "全部实例同步一致后应隐藏差异区");
+    previewModal.close("test");
+
+    // 4) 主界面底栏文案不再出现“未纳管或存在差异”
+    const mcpSettingsSrc = fs.readFileSync(new URL("../assets/harness/features/settings/mcp-settings.js", import.meta.url), "utf8");
+    assert.doesNotMatch(mcpSettingsSrc, /未纳管或存在差异/);
+    assert.match(mcpSettingsSrc, /发现 \$\{discovered\.length\} 个未纳管的 MCP/);
   } finally {
     restore();
   }

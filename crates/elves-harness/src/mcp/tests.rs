@@ -474,3 +474,185 @@ fn registry_read_missing_file_returns_empty_and_stable_revision() {
     // 未显式写入时不应凭空创建 mcp-registry.json
     assert!(!registry::registry_path(dir.path()).exists());
 }
+
+#[test]
+fn drift_noise_reduction_and_unmanaged_only_discovery_with_multi_source_selection() {
+    use super::reconcile::describe_entry_diffs;
+
+    // 1) Windows 侧 cmd /c <portable> 与裸可移植命令等价，不产生伪差异
+    let bare_npx = sample_stdio("sequential-thinking", "npx", &["-y", "@modelcontextprotocol/server-sequential-thinking"]);
+    let wrapped_npx = sample_stdio("sequential-thinking", "cmd", &["/c", "npx", "-y", "@modelcontextprotocol/server-sequential-thinking"]);
+    assert!(!entry_drifted_from_registry(&bare_npx, &wrapped_npx, "claude", false));
+    assert!(!entry_drifted_from_registry(&wrapped_npx, &bare_npx, "codex", false));
+
+    // 2) Codex node_repl 的动态命名管道环境变量 SKY_CUA_NATIVE_PIPE_DIRECTORY 变化不判为漂移，但其他 env 变更仍会检出
+    let mut node_reg = sample_stdio("node_repl", "C:\\Program Files\\node_repl.exe", &[]);
+    node_reg.stdio.as_mut().unwrap().env.insert(
+        "SKY_CUA_NATIVE_PIPE_DIRECTORY".into(),
+        "\\\\.\\pipe\\codex-computer-use-1111".into(),
+    );
+    let mut node_native = node_reg.clone();
+    node_native.stdio.as_mut().unwrap().env.insert(
+        "SKY_CUA_NATIVE_PIPE_DIRECTORY".into(),
+        "\\\\.\\pipe\\codex-computer-use-2222".into(),
+    );
+    assert!(!entry_drifted_from_registry(&node_reg, &node_native, "codex", false));
+    node_native.stdio.as_mut().unwrap().env.insert("API_SECRET".into(), "changed-secret".into());
+    let env_diffs = describe_entry_diffs(&node_reg, &node_native, "codex", false);
+    assert_eq!(env_diffs, vec!["环境变量不同（API_SECRET）"]);
+
+    // 3) 已纳管项即使存在跨端差异也不进入 discovered；仅记录到桌面端 instanceDiffs 且远程端严格剥离
+    let mut doc = super::model::RegistryDocument::default();
+    let managed_tapd = sample_stdio("mcp-server-tapd", "uvx", &["mcp-server-tapd"]);
+    doc.servers.insert(managed_tapd.id.clone(), managed_tapd.clone());
+
+    let mut drifted_tapd = managed_tapd.clone();
+    drifted_tapd.stdio.as_mut().unwrap().env.insert("API_SECRET".into(), "other-token-value".into());
+
+    let mut new_multi_a = sample_stdio("new-shared", "uvx", &["new-shared"]);
+    new_multi_a.stdio.as_mut().unwrap().env.insert("API_SECRET".into(), "token-from-codex".into());
+    let mut new_multi_b = sample_stdio("new-shared", "uvx", &["new-shared"]);
+    new_multi_b.stdio.as_mut().unwrap().env.insert("API_SECRET".into(), "token-from-claude".into());
+
+    let new_same_win = sample_stdio("new-equiv", "cmd", &["/c", "npx", "-y", "demo-mcp"]);
+    let new_same_wsl = sample_stdio("new-equiv", "npx", &["-y", "demo-mcp"]);
+
+    let make_target = |id: &str, backend: &str, is_wsl: bool| InstanceTarget {
+        id: id.into(),
+        backend: backend.into(),
+        name: backend.into(),
+        label: id.into(),
+        environment_id: if is_wsl { "wsl:u" } else { "local" }.into(),
+        distribution: if is_wsl { "u" } else { "" }.into(),
+        user: if is_wsl { "junes" } else { "" }.into(),
+        is_wsl,
+        hidden_in_sidebar: false,
+        config_path_display: "/cfg".into(),
+        local_path: std::path::PathBuf::from("/cfg"),
+        claude_config_dir_override: None,
+    };
+
+    let snapshots = vec![
+        NativeInstanceSnapshot {
+            target: make_target("codex:local", "codex", false),
+            available: true,
+            error: None,
+            revision: "r1".into(),
+            entries: BTreeMap::from([
+                ("mcp-server-tapd".into(), super::model::NativeServerEntry { enabled: true, server: managed_tapd }),
+                ("new-shared".into(), super::model::NativeServerEntry { enabled: true, server: new_multi_a }),
+                ("new-equiv".into(), super::model::NativeServerEntry { enabled: true, server: new_same_win }),
+            ]),
+        },
+        NativeInstanceSnapshot {
+            target: make_target("claude:local", "claude", false),
+            available: true,
+            error: None,
+            revision: "r2".into(),
+            entries: BTreeMap::from([
+                ("mcp-server-tapd".into(), super::model::NativeServerEntry { enabled: true, server: drifted_tapd }),
+                ("new-shared".into(), super::model::NativeServerEntry { enabled: true, server: new_multi_b }),
+            ]),
+        },
+        NativeInstanceSnapshot {
+            target: make_target("claude:wsl:u:junes", "claude", true),
+            available: true,
+            error: None,
+            revision: "r3".into(),
+            entries: BTreeMap::from([
+                ("new-equiv".into(), super::model::NativeServerEntry { enabled: true, server: new_same_wsl }),
+            ]),
+        },
+    ];
+
+    let desktop = build_matrix_response(&doc, "reg-1", &snapshots, true, false);
+    let discovered = desktop["discovered"].as_array().unwrap();
+    let discovered_ids: Vec<&str> = discovered.iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(discovered_ids, vec!["new-equiv", "new-shared"], "已纳管的 mcp-server-tapd 不得进入 discovered");
+
+    let equiv = discovered.iter().find(|d| d["id"] == "new-equiv").unwrap();
+    assert_eq!(equiv["hasSourceDiff"], false, "Windows cmd /c npx 与 WSL npx 投影等价，不标记多源差异");
+
+    let shared = discovered.iter().find(|d| d["id"] == "new-shared").unwrap();
+    assert_eq!(shared["hasSourceDiff"], true);
+    assert_eq!(shared["sourceOptions"].as_array().unwrap().len(), 2);
+    assert_eq!(shared["sourceOptions"][0]["variantLabel"], "凭据版本 A");
+    assert_eq!(shared["sourceOptions"][1]["variantLabel"], "凭据版本 B");
+    let shared_json = serde_json::to_string(shared).unwrap();
+    assert!(!shared_json.contains("token-from-codex") && !shared_json.contains("token-from-claude"), "发现载荷不得泄露凭据明文");
+
+    // 桌面端 servers 行按需携带 instanceDiffs，远程端彻底剥离
+    let desktop_row = desktop["servers"].as_array().unwrap().iter().find(|r| r["id"] == "mcp-server-tapd").unwrap();
+    assert_eq!(desktop_row["instanceDiffs"].as_array().unwrap().len(), 1);
+    assert_eq!(desktop_row["instanceDiffs"][0]["instanceId"], "claude:local");
+    assert_eq!(desktop_row["instanceDiffs"][0]["summary"], json!(["环境变量不同（API_SECRET）"]));
+
+    let remote = build_matrix_response(&doc, "reg-1", &snapshots, false, false);
+    assert!(remote["discovered"].as_array().unwrap().is_empty());
+    let remote_row = remote["servers"].as_array().unwrap().iter().find(|r| r["id"] == "mcp-server-tapd").unwrap();
+    assert!(remote_row.get("instanceDiffs").is_none());
+    let remote_text = serde_json::to_string(&remote).unwrap();
+    assert!(!remote_text.contains("other-token-value") && !remote_text.contains("token-from-codex"));
+
+    // 4) 跨平台（Windows Claude sse vs WSL Antigravity http）必须检出协议差异，且等价 WSLENV/cwd 不产生假凭据版本标签
+    let win_claude_sse = super::model::McpServer {
+        id: "remote-cross".into(),
+        transport: McpTransport::Sse,
+        stdio: None,
+        remote: Some(super::model::RemoteSpec {
+            url: "https://mcp.example.com/sse".into(),
+            headers: BTreeMap::new(),
+        }),
+        backend_extras: Default::default(),
+        updated_at: 0,
+    };
+    let wsl_agy_http = super::model::McpServer {
+        id: "remote-cross".into(),
+        transport: McpTransport::Http,
+        stdio: None,
+        remote: Some(super::model::RemoteSpec {
+            url: "https://mcp.example.com/sse".into(),
+            headers: BTreeMap::new(),
+        }),
+        backend_extras: Default::default(),
+        updated_at: 0,
+    };
+    let mut win_exe = sample_stdio("exe-tool", "C:\\tools\\app.exe", &["--a"]);
+    win_exe.stdio.as_mut().unwrap().env.insert("API_KEY".into(), "same-key".into());
+    win_exe.stdio.as_mut().unwrap().cwd = Some("C:\\work".into());
+    let mut wsl_exe = sample_stdio("exe-tool", "/mnt/c/tools/app.exe", &["--b"]);
+    wsl_exe.stdio.as_mut().unwrap().env.insert("API_KEY".into(), "same-key".into());
+    wsl_exe.stdio.as_mut().unwrap().env.insert("WSLENV".into(), "API_KEY".into());
+    wsl_exe.stdio.as_mut().unwrap().cwd = Some("/mnt/c/work".into());
+
+    let cross_snapshots = vec![
+        NativeInstanceSnapshot {
+            target: make_target("claude:local", "claude", false),
+            available: true,
+            error: None,
+            revision: "r1".into(),
+            entries: BTreeMap::from([
+                ("remote-cross".into(), super::model::NativeServerEntry { enabled: true, server: win_claude_sse }),
+                ("exe-tool".into(), super::model::NativeServerEntry { enabled: true, server: win_exe }),
+            ]),
+        },
+        NativeInstanceSnapshot {
+            target: make_target("antigravity:wsl:u:junes", "antigravity", true),
+            available: true,
+            error: None,
+            revision: "r2".into(),
+            entries: BTreeMap::from([
+                ("remote-cross".into(), super::model::NativeServerEntry { enabled: true, server: wsl_agy_http }),
+                ("exe-tool".into(), super::model::NativeServerEntry { enabled: true, server: wsl_exe }),
+            ]),
+        },
+    ];
+    let cross_res = build_matrix_response(&super::model::RegistryDocument::default(), "reg-2", &cross_snapshots, true, false);
+    let cross_disc = cross_res["discovered"].as_array().unwrap();
+    let remote_cross = cross_disc.iter().find(|d| d["id"] == "remote-cross").unwrap();
+    assert_eq!(remote_cross["hasSourceDiff"], true, "Windows Claude sse 与 WSL Antigravity http 不可漏判协议差异");
+    let exe_tool = cross_disc.iter().find(|d| d["id"] == "exe-tool").unwrap();
+    assert_eq!(exe_tool["hasSourceDiff"], true);
+    assert_eq!(exe_tool["sourceOptions"][0]["variantLabel"], "", "等价的 WSLENV 与 /mnt 盘符工作目录不得生成假凭据版本标签");
+    assert_eq!(exe_tool["sourceOptions"][1]["variantLabel"], "");
+}

@@ -28,7 +28,7 @@ mod tests;
 
 use driver::render_native_previews;
 use model::{McpError, McpServer, parse_server_input, validate_server_id};
-use reconcile::build_matrix_response;
+use reconcile::{build_matrix_response, entry_drifted_from_registry};
 use transport::{read_all_snapshots, resolve_targets, write_instance_entry};
 
 static MCP_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
@@ -745,6 +745,15 @@ pub(super) async fn endpoint(
                 .filter(|arr| !arr.is_empty() && arr.len() <= model::MAX_SERVERS)
                 .ok_or_else(|| McpError::new(400, "请选择至少 1 个待导入的 MCP 服务"))?;
             let expected_registry_rev = require_registry_revision(&payload)?;
+            let expected_instance_revs: BTreeMap<String, String> = payload
+                .get("expectedInstanceRevisions")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
 
             let _write_guard = MCP_WRITE.get_or_init(|| Mutex::new(())).lock().await;
             let authorization = state
@@ -764,9 +773,13 @@ pub(super) async fn endpoint(
             }
 
             let mut imported: Vec<McpServer> = Vec::new();
+            let mut seen_import_ids: HashSet<String> = HashSet::new();
             for item in items {
                 let id = item["id"].as_str().map(str::trim).unwrap_or_default();
                 validate_server_id(id)?;
+                if !seen_import_ids.insert(id.to_owned()) {
+                    continue;
+                }
                 let source_id = item["sourceInstanceId"]
                     .as_str()
                     .map(str::trim)
@@ -787,6 +800,18 @@ pub(super) async fn endpoint(
                         format!("源实例中已无法读取「{id}」，请重新读取核对"),
                     )
                 })?;
+                if let Some(exp) = expected_instance_revs.get(&source_snap.target.id)
+                    && !exp.is_empty()
+                    && exp != &source_snap.revision
+                {
+                    return Err(McpError::revision_conflict(
+                        Some(source_snap.target.id.clone()),
+                        format!(
+                            "{} 配置文件已在外部变化，请重新读取核对后再导入",
+                            source_snap.target.label
+                        ),
+                    ));
+                }
                 let mut srv = source_snap.entries[id].server.clone();
                 // 若同时在多个后端存在同名原生配置，合并各后端专有 extras 避免丢失未知扩展字段。
                 for snap in &snapshots {
@@ -828,19 +853,121 @@ pub(super) async fn endpoint(
                 imported.push(srv);
             }
 
+            // 用户要求（2026-12-09）：不同实例的 MCP 配置不允许不一致，所有实例共用同一份配置。
+            // 两阶段导入同步：先预校验所有已开启该 MCP 且当前配置与所选来源不一致的在线实例 revision 与 WSL 投影兼容性，
+            // 再提交统一仓库并同步覆盖其他已开启的在线实例（离线实例明示于 syncReport.skippedOffline）。
+            let mut sync_tasks: Vec<(usize, usize)> = Vec::new();
+            let mut skipped_offline: Vec<Value> = Vec::new();
+            let mut seen_offline: HashSet<String> = HashSet::new();
+            for (srv_idx, srv) in imported.iter().enumerate() {
+                for (snap_idx, snap) in snapshots.iter().enumerate() {
+                    if !snap.available {
+                        if seen_offline.insert(snap.target.id.clone()) {
+                            skipped_offline.push(json!({
+                                "instanceId": snap.target.id,
+                                "label": snap.target.label,
+                                "reason": snap.error.clone().unwrap_or_else(|| "实例当前离线".into()),
+                            }));
+                        }
+                        continue;
+                    }
+                    let Some(native) = snap.entries.get(&srv.id) else {
+                        continue;
+                    };
+                    if !native.enabled {
+                        continue;
+                    }
+                    if !entry_drifted_from_registry(
+                        srv,
+                        &native.server,
+                        &snap.target.backend,
+                        snap.target.is_wsl,
+                    ) {
+                        continue;
+                    }
+                    if let Some(exp) = expected_instance_revs.get(&snap.target.id)
+                        && !exp.is_empty()
+                        && exp != &snap.revision
+                    {
+                        return Err(McpError::revision_conflict(
+                            Some(snap.target.id.clone()),
+                            format!(
+                                "{} 配置文件已在外部变化，请重新读取核对后再导入",
+                                snap.target.label
+                            ),
+                        ));
+                    }
+                    if snap.target.is_wsl && srv.transport == model::McpTransport::Stdio {
+                        let _ = driver::project_stdio_for_target(srv, true)?;
+                    }
+                    sync_tasks.push((srv_idx, snap_idx));
+                }
+            }
+
             let imported_count = imported.len();
+            let imported_for_registry = imported.clone();
             registry::mutate_checked(
                 &state.controller.state_dir,
                 &existing_rev,
                 &authorization,
                 move |doc| {
-                    for srv in imported {
+                    for srv in imported_for_registry {
                         doc.servers.insert(srv.id.clone(), srv);
                     }
                     Ok(())
                 },
             )
             .await?;
+
+            // 同一批导入多条服务且需同步至同一实例时，链式传递最新 revision 防止连续写入自撞 409。
+            let mut live_revs: HashMap<String, String> = snapshots
+                .iter()
+                .filter(|s| s.available)
+                .map(|s| (s.target.id.clone(), s.revision.clone()))
+                .collect();
+            let mut synced_instances: Vec<String> = Vec::new();
+            let mut failed_instances: Vec<Value> = Vec::new();
+            let mut aborted_instances: HashSet<String> = HashSet::new();
+            let mut seen_failed: HashSet<String> = HashSet::new();
+            for (srv_idx, snap_idx) in sync_tasks {
+                let srv = &imported[srv_idx];
+                let snap = &snapshots[snap_idx];
+                if aborted_instances.contains(&snap.target.id) {
+                    continue;
+                }
+                let expected_rev = live_revs
+                    .get(&snap.target.id)
+                    .cloned()
+                    .unwrap_or_else(|| snap.revision.clone());
+                match write_instance_entry(
+                    &snap.target,
+                    &srv.id,
+                    Some(srv),
+                    &expected_rev,
+                    &authorization,
+                )
+                .await
+                {
+                    Ok(new_rev) => {
+                        live_revs.insert(snap.target.id.clone(), new_rev);
+                        if !synced_instances.contains(&snap.target.id) {
+                            synced_instances.push(snap.target.id.clone());
+                        }
+                    }
+                    Err(err) => {
+                        if err.outcome_unknown || err.error_code == Some("revisionConflict") {
+                            aborted_instances.insert(snap.target.id.clone());
+                        }
+                        if seen_failed.insert(snap.target.id.clone()) {
+                            failed_instances.push(json!({
+                                "instanceId": snap.target.id,
+                                "label": snap.target.label,
+                                "message": err.message,
+                            }));
+                        }
+                    }
+                }
+            }
 
             invalidate_read_cache(&state.controller.state_dir);
             state
@@ -859,6 +986,163 @@ pub(super) async fn endpoint(
                 read_only,
             );
             body["importedCount"] = json!(imported_count);
+            body["syncReport"] = json!({
+                "synced": synced_instances,
+                "skippedOffline": skipped_offline,
+                "failed": failed_instances,
+            });
+            Ok(no_store(body))
+        }
+        "sync" => {
+            // 用户要求（2026-12-09）：所有实例共用统一仓库的同一份 MCP 配置；
+            // 提供按服务一键同步入口，将统一仓库配置覆盖写入全部已开启该 MCP 且当前存在差异的在线实例。
+            if !desktop_management_allowed(&state, &device, read_only) {
+                return Err(McpError::new(
+                    403,
+                    "仅 Elves 本机可写端支持同步统一 MCP 配置",
+                ));
+            }
+            let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
+            validate_server_id(id)?;
+            let expected_registry_rev = require_registry_revision(&payload)?;
+            let expected_instance_revs: BTreeMap<String, String> = payload
+                .get("expectedInstanceRevisions")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let _write_guard = MCP_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let authorization = state
+                .controller
+                .authorization(device, Some("mcpSettings"));
+            authorization
+                .check()
+                .await
+                .map_err(super::authorization_error)?;
+
+            let (existing_doc, existing_rev, snapshots) = load_live_state(&state, false).await?;
+            if existing_rev != expected_registry_rev {
+                return Err(McpError::revision_conflict(
+                    None,
+                    "统一 MCP 仓库已被其他窗口更新，请重新读取核对",
+                ));
+            }
+            let Some(server) = existing_doc.servers.get(id).cloned() else {
+                return Err(McpError::new(404, "该 MCP 服务已不在统一列表中，请重新读取"));
+            };
+
+            let mut online_targets = Vec::new();
+            let mut skipped_offline = Vec::new();
+            for snap in &snapshots {
+                if !snap.available {
+                    skipped_offline.push(json!({
+                        "instanceId": snap.target.id,
+                        "label": snap.target.label,
+                        "reason": snap.error.clone().unwrap_or_else(|| "实例当前离线".into()),
+                    }));
+                    continue;
+                }
+                let Some(native) = snap.entries.get(&server.id) else {
+                    continue;
+                };
+                if !native.enabled {
+                    continue;
+                }
+                if !entry_drifted_from_registry(
+                    &server,
+                    &native.server,
+                    &snap.target.backend,
+                    snap.target.is_wsl,
+                ) {
+                    continue;
+                }
+                if let Some(exp) = expected_instance_revs.get(&snap.target.id)
+                    && !exp.is_empty()
+                    && exp != &snap.revision
+                {
+                    return Err(McpError::revision_conflict(
+                        Some(snap.target.id.clone()),
+                        format!(
+                            "{} 配置文件已在外部变化，请重新读取核对后再同步",
+                            snap.target.label
+                        ),
+                    ));
+                }
+                if snap.target.is_wsl && server.transport == model::McpTransport::Stdio {
+                    let _ = driver::project_stdio_for_target(&server, true)?;
+                }
+                online_targets.push(snap.clone());
+            }
+
+            let mut synced_instances = Vec::new();
+            let mut failed_instances = Vec::new();
+            let mut first_fatal_err: Option<McpError> = None;
+            for snap in &online_targets {
+                match write_instance_entry(
+                    &snap.target,
+                    &server.id,
+                    Some(&server),
+                    &snap.revision,
+                    &authorization,
+                )
+                .await
+                {
+                    Ok(_) => synced_instances.push(snap.target.id.clone()),
+                    Err(err) => {
+                        let should_replace = match &first_fatal_err {
+                            None => true,
+                            Some(prev) => {
+                                (!prev.outcome_unknown && err.outcome_unknown)
+                                    || (!prev.outcome_unknown
+                                        && prev.error_code != Some("revisionConflict")
+                                        && err.error_code == Some("revisionConflict"))
+                            }
+                        };
+                        if should_replace {
+                            first_fatal_err = Some(err.clone());
+                        }
+                        failed_instances.push(json!({
+                            "instanceId": snap.target.id,
+                            "label": snap.target.label,
+                            "message": err.message,
+                        }));
+                    }
+                }
+            }
+
+            if synced_instances.is_empty()
+                && let Some(err) = first_fatal_err
+            {
+                return Err(err);
+            }
+
+            if !synced_instances.is_empty() {
+                invalidate_read_cache(&state.controller.state_dir);
+                state
+                    .controller
+                    .shared_settings
+                    .mcp_settings_changed(&state.controller);
+            }
+
+            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+                .await
+                .map_err(post_commit_read_error)?;
+            let mut body = build_matrix_response(
+                &doc_after,
+                &rev_after,
+                &snapshots_after,
+                is_desktop,
+                read_only,
+            );
+            body["syncReport"] = json!({
+                "synced": synced_instances,
+                "skippedOffline": skipped_offline,
+                "failed": failed_instances,
+            });
             Ok(no_store(body))
         }
         _ => Err(McpError::new(400, "不支持的 MCP 操作类型")),

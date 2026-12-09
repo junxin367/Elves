@@ -468,6 +468,24 @@ pub(crate) fn unwrap_windows_cmd_wrapper(command: &str, args: &[String]) -> Opti
     Some((inner_lower, inner_args))
 }
 
+/// Windows 侧等价命令归一化（仅用于差异比对，不改变实际落盘命令）：
+/// 用户要求实际数据相同、仅配置写法不同时不暴露伪差异，因此将 `cmd /c npx ...` 与 `npx ...`
+/// （白名单可移植工具）在比对时统一归约为 `(tool_lower, args)`。
+pub(crate) fn canonical_windows_portable_command(
+    command: &str,
+    args: &[String],
+) -> (String, Vec<String>) {
+    if let Some((inner_cmd, inner_args)) = unwrap_windows_cmd_wrapper(command, args) {
+        return (inner_cmd, inner_args);
+    }
+    let trimmed = command.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if PORTABLE_WRAPPED_TOOLS.contains(&lower.as_str()) {
+        return (lower, args.to_vec());
+    }
+    (trimmed.to_owned(), args.to_vec())
+}
+
 /// 判断路径文本是否为 Windows 专有路径（盘符、UNC 或反斜杠）。
 pub(crate) fn is_windows_path(value: &str) -> bool {
     let trimmed = value.trim();

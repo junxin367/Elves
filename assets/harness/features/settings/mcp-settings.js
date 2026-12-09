@@ -442,7 +442,7 @@ export function mountMcpSettings(host) {
     importDot.hidden = !showImportDot;
     if (showImportDot) {
       importDot.textContent = String(discovered.length);
-      importDot.setAttribute("aria-label", `发现 ${discovered.length} 个未纳管或存在差异的 MCP`);
+      importDot.setAttribute("aria-label", `发现 ${discovered.length} 个未纳管的 MCP`);
     }
 
     // 标题行固定槽静态徽章（0px 纵向位移）
@@ -508,7 +508,7 @@ export function mountMcpSettings(host) {
       const wrap = element("span", "mcp-footer-status-inline is-info");
       wrap.append(
         icon("info"),
-        element("span", "", `在各实例原生配置中发现 ${discovered.length} 个未纳管或存在差异的 MCP，点击右上角「从实例导入」查看。`),
+        element("span", "", `在各实例原生配置中发现 ${discovered.length} 个未纳管的 MCP，点击右上角「从实例导入」查看。`),
       );
       footerStatus.append(wrap);
     } else if (readOnly) {
@@ -1118,8 +1118,12 @@ export function mountMcpSettings(host) {
         action: () => {
           const modal = openMcpPreviewModal({
             serverId: server.id,
+            server,
+            instances,
             hasWsl,
-            returnFocus: trigger,
+            canSync: canDesktopManage() && !conflict,
+            onSync: () => handleSyncServer(server),
+            returnFocus: focusResolverForTrigger(trigger),
             onClose: () => releaseModal(modal),
             fetchPreview: (id, wsl, signal) => api("/api/settings/mcp", { action: "preview", id, wsl }, undefined, signal),
           });
@@ -1160,6 +1164,13 @@ export function mountMcpSettings(host) {
     localState.conflictMessage = error?.message || fallbackMsg;
   }
 
+  function focusResolverForTrigger(trigger) {
+    const focusKey = trigger?.getAttribute?.("data-mcp-focus") || "";
+    if (!focusKey) return trigger;
+    return () => [...cardBody.querySelectorAll("[data-mcp-focus]")]
+      .find(el => el.getAttribute("data-mcp-focus") === focusKey) || trigger;
+  }
+
   function openEditFlow(mode, server, { trigger = null } = {}) {
     if (!canDesktopManage() || localState.conflictPending) return;
     const existingIds = new Set(currentServers().map(s => s.id));
@@ -1169,7 +1180,7 @@ export function mountMcpSettings(host) {
       server,
       instances: currentInstances(),
       existingIds,
-      returnFocus: trigger,
+      returnFocus: focusResolverForTrigger(trigger),
       onClose: () => releaseModal(modal),
       onSave: ({ mode: saveMode, server: payloadServer, enabledInstances }) => enqueueMutation(async () => {
         if (localState.disposed) return;
@@ -1213,6 +1224,54 @@ export function mountMcpSettings(host) {
     trackModal(modal);
   }
 
+  function handleSyncServer(server) {
+    if (!canDesktopManage() || localState.conflictPending) {
+      return Promise.reject(new Error(localState.conflictMessage || "当前无法同步，请先重新读取核对"));
+    }
+    const expectedScope = currentScopeKey();
+    return enqueueMutation(async () => {
+      if (localState.disposed) return null;
+      if (localState.conflictPending) {
+        throw new Error(localState.conflictMessage || "外部变化或结果待核对，已暂停写入，请关闭弹窗并点击「重新读取」核对");
+      }
+      if (currentScopeKey() !== expectedScope) {
+        throw new Error("当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再同步");
+      }
+      try {
+        const res = await api("/api/settings/mcp", {
+          action: "sync",
+          id: server.id,
+          expectedRegistryRevision: localState.snapshot?.registryRevision || "",
+          expectedInstanceRevisions: expectedInstanceRevisions(),
+        });
+        if (localState.disposed) return null;
+        if (currentScopeKey() !== expectedScope) {
+          throw new Error("当前访问权限或会话状态已变化，请重新读取核对");
+        }
+        applyServerSnapshot(res);
+        renderBody();
+        const suffix = formatSyncReportSuffix(res.syncReport);
+        const syncedCount = res.syncReport?.synced?.length || 0;
+        const failedCount = res.syncReport?.failed?.length || 0;
+        if (syncedCount === 0 && !failedCount && res.syncReport?.skippedOffline?.length) {
+          notice(`「${server.id}」暂无在线差异实例可同步${suffix}`);
+        } else {
+          notice(
+            `已将「${server.id}」统一配置同步至已开启实例${suffix}`,
+            Boolean(failedCount),
+          );
+        }
+        return currentServers().find(s => s.id === server.id) || null;
+      } catch (error) {
+        if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
+          markConflictFromError(error);
+          renderBody();
+        }
+        throw error;
+      }
+    });
+  }
+
   function openImportFlow(trigger = null) {
     if (!canDesktopManage() || localState.conflictPending) return;
     const expectedScope = currentScopeKey();
@@ -1234,6 +1293,7 @@ export function mountMcpSettings(host) {
             action: "import",
             items,
             expectedRegistryRevision: localState.snapshot?.registryRevision || "",
+            expectedInstanceRevisions: expectedInstanceRevisions(),
           });
           if (localState.disposed) return;
           if (currentScopeKey() !== expectedScope) {
@@ -1241,7 +1301,11 @@ export function mountMcpSettings(host) {
           }
           applyServerSnapshot(res);
           renderBody();
-          notice(`已导入 ${res.importedCount ?? items.length} 个 MCP 服务`);
+          const suffix = formatSyncReportSuffix(res.syncReport);
+          notice(
+            `已导入 ${res.importedCount ?? items.length} 个 MCP 服务${suffix}`,
+            Boolean(res.syncReport?.failed?.length),
+          );
         } catch (error) {
           if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
             markConflictFromError(error);
