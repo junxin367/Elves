@@ -1202,6 +1202,19 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
   assert.match(css, /\.pair-submit\{[^}]*font-size:var\(--control-font-size-lg\)/);
   assert.match(css, /\.composer \.prompt-editor\{font-size:var\(--font-size\)/);
   assert.match(css, /\.instruction-content\{[^}]*font-size:var\(--code-font-size,12px\)/);
+  // 会话 Markdown 表格字号对齐 Codex App：max(代码字号, 正文 × 0.875)，且位于文件查看器 .session-files-markdown table 之前不破坏其独立阅读字号
+  const markdownTableFallbackRule = /\.markdown table\{font-size:max\(var\(--code-font-size,12px\),\.875em\)\}/;
+  const sessionFilesTableRule = /\.session-files-markdown table\{font-size:\.85714em\}/;
+  assert.match(css, markdownTableFallbackRule);
+  assert.match(css, sessionFilesTableRule);
+  assert.ok(
+    css.search(markdownTableFallbackRule) > css.indexOf(".markdown table{border-collapse:collapse;"),
+    "会话 Markdown 表格兜底规则须覆写基础 0.85714rem 规则",
+  );
+  assert.ok(
+    css.search(markdownTableFallbackRule) < css.search(sessionFilesTableRule),
+    "会话 Markdown 表格规则须位于文件查看器 .session-files-markdown table 之前",
+  );
   assert.match(css, /\.appearance-screen \.appearance-reading-font-hint>\.text-button\{font-size:inherit\}/);
   assert.match(css, /--settings-control-height:36px/);
   // 右上角常驻会话菜单同样按统一比例取整缩放：条目用 --menu-font-size，分组名称与标题动作按最小比例 --menu-description-font-size

@@ -2316,6 +2316,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .markdown li{padding:0}
 .markdown p{margin-bottom:1em}
 .markdown .code-block{margin-block:1.25em}
+/* 用户要求会话 Markdown 表格字号对齐 Codex App：按所在正文 87.5% 缩放并以 --code-font-size 兜底，
+ * 避免小界面字号或大代码字号下表格文字小于表内代码；须位于下方 .session-files-markdown table 之前，
+ * 确保文件查看器 Markdown 表格继续相对 --file-reading-font-size 独立缩放。 */
+.markdown table{font-size:max(var(--code-font-size,12px),.875em)}
 .mermaid-render-stage{position:fixed;left:-100000px;top:0;width:800px;visibility:hidden;pointer-events:none;font-size:16px}
 .mermaid-block .code-header{gap:8px;flex-wrap:nowrap}
 .mermaid-block .code-header>:first-child{margin-right:auto}
