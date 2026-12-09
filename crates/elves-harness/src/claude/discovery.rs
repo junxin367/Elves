@@ -829,9 +829,11 @@ impl Claude {
                 .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Claude 会话不存在"))?;
             // 空 turns 场景（如已发现但尚未打开历史，或 sidecar 缺失/损坏）不能因 `.all(...)` 空真直接跳过补读。
+            let missing_spent: Vec<_> = c.spent_requests.iter().filter(|(_,r)| r.get("billingParts").is_none())
+                .map(|(id,r)| (id.clone(), r["inputTokens"].clone(), r["outputTokens"].clone())).collect();
             let needs_backfill = c.shared
                 && !c.native_id.is_empty()
-                && (c.turns.is_empty() || c.turns.iter().any(|turn| turn["_metricsVersion"] != 2));
+                && (!missing_spent.is_empty() || c.turns.is_empty() || !c.turns.iter().all(crate::session_metrics::claude_billing_checked));
             if !needs_backfill {
                 return Ok(c.metrics());
             }
@@ -840,6 +842,7 @@ impl Claude {
                 c.native_id.clone(),
                 c.native_clients.clone(),
                 c.model.clone(),
+                missing_spent,
             )
         };
         // 旧存档只在独立统计请求中按需补读一次当前 JSONL；不进入 thread/send 路径，不取得发送锁、不启动 Claude。
@@ -883,7 +886,7 @@ impl Claude {
             .filter(|c| !c.deleted && c.native_id == backfill.1)
             .ok_or_else(|| error(404, "Claude 会话不存在"))?;
         // 补读期间原生快照或另一页可能已补齐数字，不能让较早的只读结果覆盖新统计。
-        if !c.turns.is_empty() && c.turns.iter().all(|turn| turn["_metricsVersion"] == 2) {
+        if backfill.4.is_empty() && !c.turns.is_empty() && c.turns.iter().all(crate::session_metrics::claude_billing_checked) {
             return Ok(c.metrics());
         }
         // 同步吸收本次只读补读中的 retired_usage 到内存 spent_requests（仅补全缺失或更大值，不改动正文与未读状态）。
@@ -891,6 +894,15 @@ impl Claude {
             for (req_id, usage) in retired {
                 merge_spent_request(&mut c.spent_requests, req_id, usage);
             }
+        }
+        // 旧账本也可能只剩已经退役的请求缺费用。只修复本次读取前已经存在、输入输出仍一致的身份。
+        for (id, input, output) in &backfill.4 {
+            let Some(req) = c.spent_requests.get_mut(id) else { continue };
+            if req.get("billingParts").is_some() || req["inputTokens"] != *input || req["outputTokens"] != *output { continue; }
+            if let Some(row) = by_id.values().find_map(|requests| requests.get(id)) {
+                crate::session_metrics::restore_claude_request_fee(req, row);
+            }
+            if req.get("billingParts").is_none() { req["billingParts"] = Value::Null; }
         }
         if c.turns.is_empty() {
             // 正文尚未加载进内存时，直接基于只读投影与退役账本返回统计，不改写正文、未读或回执状态。
@@ -905,13 +917,20 @@ impl Claude {
         }
         let last_index = c.turns.len().saturating_sub(1);
         for (idx, turn) in c.turns.untracked().iter_mut().enumerate() {
-            // 已为 v2 的轮次（包括正在流式写入的最新轮）直接跳过，避免滞后磁盘快照覆写实时统计。
-            if turn["_metricsVersion"] == 2 {
+            // 已确认过费用来源的轮次直接跳过，避免滞后磁盘快照覆写实时统计。
+            if crate::session_metrics::claude_billing_checked(turn) {
                 continue;
             }
             if let Some(requests) = turn["id"].as_str().and_then(|id| by_id.get(id)) {
-                turn["_metricsRequests"] = requests.clone();
-                turn["_metricsVersion"] = json!(2);
+                if turn["_metricsVersion"] == 2 {
+                    // 旧 v2 的原生用量仍有效；仅按同一请求身份和用量补费用，不覆盖并发实时数据。
+                    crate::session_metrics::restore_claude_billing(turn, requests);
+                } else {
+                    turn["_metricsRequests"] = requests.clone();
+                }
+                if !matches!(turn["status"].as_str(), Some("inProgress" | "pending" | "unknown"))
+                    || crate::session_metrics::claude_billing_checked(turn)
+                { turn["_metricsVersion"] = json!(3); }
             } else {
                 // 仅对执行中/待定轮次（或缺少状态的末轮）保持未封顶等待日志落盘；
                 // 已终态（completed/failed/interrupted）的历史未命中旧轮封顶标记，杜绝 2 秒全量重读风暴。
@@ -920,7 +939,7 @@ impl Claude {
                     Some("inProgress" | "pending" | "unknown")
                 ) || (idx == last_index && turn["status"].is_null());
                 if !still_pending {
-                    turn["_metricsVersion"] = json!(2);
+                    turn["_metricsVersion"] = json!(3);
                 }
             }
         }

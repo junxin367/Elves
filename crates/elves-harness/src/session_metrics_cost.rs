@@ -3,6 +3,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+mod book;
+pub(crate) use book::SessionBill;
+
 const SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub(super) const MAX_PARTS: usize = 2048;
 const FIELDS: [(&str, &str); 6] = [
@@ -165,6 +168,7 @@ pub(super) fn attach(metrics: &mut Value, parts: Value, complete: bool) {
 /// 附加整会话累计计费明细；由 `with_prices` 统一核算为 `billing.sessionTotalCostUsd` 并清除临时字段。
 pub(super) fn attach_session(metrics: &mut Value, parts: Value, complete: bool) {
     if metrics.is_object() {
+        metrics.as_object_mut().unwrap().remove("_sessionFeeBook");
         metrics["_sessionBillingParts"] = parts;
         metrics["_sessionBillingComplete"] = json!(complete);
     }
@@ -331,6 +335,7 @@ pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
     let raw = object.remove("_billingParts").unwrap_or(Value::Null);
     let complete = object.remove("_billingComplete") != Some(json!(false));
     let session_raw = object.remove("_sessionBillingParts").unwrap_or(Value::Null);
+    let book = object.remove("_sessionFeeBook");
     // 须显式声明 _sessionBillingComplete == true 才允许核算整会话费用，避免未调用 attach_session 的空快照意外放行 0 费用。
     let session_complete = object.remove("_sessionBillingComplete") == Some(json!(true));
     let parts = raw
@@ -399,6 +404,9 @@ pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
     // 任一历史调用缺失或无单价时保持 null，前端诚实显示“—”，不以局部历史伪造整会话费用。
     let session_total_cost = if session_complete && metrics["totalIncomplete"] != true {
         count(&metrics["totalTokens"]).and_then(|session_tokens| {
+            if let Some(book) = book {
+                return serde_json::from_value::<SessionBill>(book).ok()?.quote(prices, session_tokens, antigravity);
+            }
             let session_parts = session_raw.as_array()?;
             if session_parts.len() > MAX_PARTS {
                 return None;
@@ -428,6 +436,13 @@ pub(super) fn enrich(metrics: Value, directory: &Path) -> Value {
     let prices = crate::public_prices::snapshot(directory);
     let antigravity = antigravity_metrics(&metrics);
     if prices.is_object() {
+        for group in metrics["_sessionFeeBook"]["groups"].as_array().into_iter().flatten() {
+            if let Some(model) = group["model"].as_str()
+                && model_price(&prices, model, antigravity).is_none()
+            {
+                crate::public_prices::notify_missing(directory, model);
+            }
+        }
         for key in ["_billingParts", "_sessionBillingParts"] {
             if let Some(parts) = metrics[key].as_array() {
                 for part in parts {

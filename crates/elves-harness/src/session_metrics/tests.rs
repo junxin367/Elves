@@ -14,6 +14,56 @@ fn turn(id: &str) -> Value {
 }
 
 #[test]
+fn session_fee_long_claude_history_reprices_without_guessing_or_counting_duplicates() {
+    let mut reqs = serde_json::Map::new();
+    let mut expected = 0;
+    for i in 0..billing::MAX_PARTS + 5 {
+        let n = if i % 2 == 0 { 20 } else { 1001 };
+        let part = billing::responses_part("model", &json!({"input_tokens":n,"cached_input_tokens":2,"output_tokens":1}), false, &Value::Null);
+        reqs.insert(i.to_string(),json!({"inputTokens":n,"outputTokens":1,"steps":1,"billingParts":[part]}));
+        expected += n + 1;
+    }
+    let saved = json!({"id":"t","items":[{"type":"userMessage"}],"_metricsRequests":reqs});
+    let other = json!({"_metricsRetired":true,"_metricsRequests":{"0":saved["_metricsRequests"]["0"]}});
+    let data = claude(&[saved, other]);
+    assert_eq!(data["totalTokens"], expected);
+    let cheap = json!({"model":{"input_cost_per_token":1.0,"input_cost_per_token_above_1k_tokens":2.0,
+        "cache_read_input_token_cost":0.25,"output_cost_per_token":3.0}});
+    let count = (billing::MAX_PARTS + 5) as u64;
+    let cost = (count.div_ceil(2) as f64)*21.5 + ((count/2) as f64)*2001.5;
+    let billed = billing::with_prices(data.clone(), &cheap);
+    assert_eq!(billed["billing"]["sessionTotalCostUsd"], cost);
+    assert!(billed.get("_sessionFeeBook").is_none());
+    assert!(billing::with_prices(data, &json!({}))["billing"]["sessionTotalCostUsd"].is_null());
+}
+
+#[test]
+fn session_fee_legacy_claude_v2_only_restores_same_native_request() {
+    let part = billing::responses_part("model", &json!({"input_tokens":10,"cached_input_tokens":5,"output_tokens":2}), false, &Value::Null);
+    let native = json!({"a":{"inputTokens":10,"outputTokens":2,"billingParts":[part]}});
+    let mut legacy = json!({"_metricsVersion":2,"_metricsRequests":{"a":{"inputTokens":10,"outputTokens":2}}});
+    assert!(!claude_billing_checked(&legacy));
+    let mut live = legacy.clone();
+    live["_metricsRequests"]["a"]["outputTokens"] = json!(3);
+    restore_claude_billing(&mut live, &native);
+    assert!(live["_metricsRequests"]["a"]["billingParts"].is_null());
+    restore_claude_billing(&mut legacy, &native);
+    assert!(claude_billing_checked(&legacy));
+    assert_eq!(billing::parts_total(&legacy["_metricsRequests"]["a"]["billingParts"]),Some(12));
+}
+
+#[test]
+#[ignore = "只读指定 Elves Claude 会话用量副本和本地价格表，不启动 CLI"]
+fn replay_session_fee_claude() {
+    let read = |key| serde_json::from_reader::<_,Value>(File::open(std::env::var_os(key).unwrap()).unwrap()).unwrap();
+    let turns = read("ELVES_REPLAY_CLAUDE_TURNS");
+    let value = claude(turns.as_array().unwrap());
+    let bill = billing::with_prices(value, &read("ELVES_REPLAY_PRICES")["models"]);
+    assert!(bill["billing"]["sessionTotalCostUsd"].is_number());
+    println!("Claude total={} usd={}",bill["totalTokens"],bill["billing"]["sessionTotalCostUsd"]);
+}
+
+#[test]
 fn generation_timing_counts_only_output_spans_and_rejects_unknown_clock_and_scope() {
     use crate::generation_metrics::GenerationTiming;
     let mut timing = GenerationTiming::new("turn");

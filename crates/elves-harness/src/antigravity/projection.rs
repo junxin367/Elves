@@ -3123,6 +3123,12 @@ pub(crate) fn compute_session_metrics_with_passive(
         json!(session_billing_parts),
         has_turn_usage && cumulative_total.is_some() && session_billing_complete,
     );
+    if !session_billing_complete && has_turn_usage && cumulative_total.is_some() {
+        let mut book = crate::session_metrics_cost::SessionBill::default();
+        let complete = turns.iter().filter_map(|turn| turn.get("_acpUsage").filter(|u| u.is_object()))
+            .all(|u| super::transcript_metrics::add_session_bill(&mut book, u).is_some());
+        book.attach(&mut metrics, complete);
+    }
     metrics
 }
 

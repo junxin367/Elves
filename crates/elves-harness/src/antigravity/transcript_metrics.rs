@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::local_store;
 use crate::session_metrics_cost as billing;
+use crate::session_metrics::file_identity;
 
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_CAPACITY: usize = 64;
@@ -110,6 +111,38 @@ pub(super) fn planner_usage(entry: &Value) -> Value {
     })
 }
 
+/// 明细窗口之外仍保有原生 step 的互斥用量；只从同一步恢复，不能给 prompt 汇总猜一个型号或上下文。
+pub(super) fn add_session_bill(book: &mut billing::SessionBill, usage: &Value) -> Option<()> {
+    let tokens = total(usage)?;
+    if let Some(raw) = usage.get("billingBook") {
+        let nested: billing::SessionBill = serde_json::from_value(raw.clone()).ok()?;
+        if nested.tokens() != Some(tokens) { return None; }
+        book.merge(&nested);
+    } else if usage["billingComplete"] != false && billing::parts_total(&usage["billingParts"]) == Some(tokens) {
+        book.add_parts(&usage["billingParts"]);
+    } else {
+        if usage["source"] != "transcript" || usage["steps"] != 1 || !usage["lastStepIndex"].is_u64()
+            || !usage["visibleStream"].is_boolean() || usage.get("billingParts").is_some() { return None; }
+        let input = usage["inputTokens"].as_u64()?;
+        let cached = usage["cachedReadTokens"].as_u64()?;
+        let output = usage["outputTokens"].as_u64()?;
+        if usage["uncachedInputTokens"].as_u64()?.checked_add(cached) != Some(input) || input.checked_add(output) != Some(tokens) { return None; }
+        book.add(&billing::responses_part(usage["model"].as_str()?, &json!({"inputTokens":input,
+            "cachedInputTokens":cached,"outputTokens":output,"reasoningOutputTokens":usage["thoughtTokens"]}), true, &Value::Null));
+    }
+    Some(())
+}
+
+pub(super) fn attach_usage_bill(metrics: &mut Value, usage: &Value) {
+    if usage.get("billingBook").is_some() {
+        let mut book = billing::SessionBill::default();
+        let complete = add_session_bill(&mut book, usage).is_some();
+        book.attach(metrics, complete);
+    } else {
+        billing::attach_session(metrics, usage["billingParts"].clone(), usage["billingComplete"] != false);
+    }
+}
+
 /// 输入与缓存互斥；缺失字段保持未知，不能把一次不完整的调用当作零。
 pub(crate) fn combine(usages: &[Value]) -> Value {
     if usages.is_empty() {
@@ -165,7 +198,7 @@ pub(crate) fn combine(usages: &[Value]) -> Value {
         }
     }
     let last = usages.last().unwrap();
-    json!({
+    let mut result = json!({
         "inputTokens": input,
         "uncachedInputTokens": input.zip(cached).and_then(|(i,c)| i.checked_sub(c)),
         "cachedReadTokens": cached, "outputTokens": output, "totalTokens": sum(total),
@@ -176,7 +209,14 @@ pub(crate) fn combine(usages: &[Value]) -> Value {
         "visibleStreamStepOutputs": visible_step_outputs,
         "visibleStreamComplete": visible_complete,
         "billingParts": parts, "billingComplete": complete, "source": "transcript",
-    })
+    });
+    if !complete && let Some(total) = result["totalTokens"].as_u64() {
+        let mut book = billing::SessionBill::default();
+        if usages.iter().all(|u| add_session_bill(&mut book, u).is_some()) && book.tokens() == Some(total) {
+            result["billingBook"] = json!(book);
+        }
+    }
+    result
 }
 
 impl Ledger {
@@ -429,24 +469,6 @@ fn read_cached(path: &Path, state: Option<&Path>) -> std::io::Result<Arc<Snapsho
     Ok(snapshot)
 }
 
-#[cfg(windows)]
-fn file_identity(file: &File) -> std::io::Result<(u64, u64, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
-        .map_err(std::io::Error::other)?;
-    Ok((info.dwVolumeSerialNumber.into(), info.nFileIndexHigh.into(), info.nFileIndexLow.into()))
-}
-
-#[cfg(not(windows))]
-fn file_identity(file: &File) -> std::io::Result<(u64, u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = file.metadata()?;
-    Ok((metadata.dev(), 0, metadata.ino()))
-}
-
 fn prefix_digest(file: &mut File, len: u64) -> std::io::Result<Sha256> {
     file.seek(SeekFrom::Start(0))?;
     let mut digest = Sha256::new();
@@ -589,6 +611,12 @@ mod tests {
                 consume(&mut ledger, call(step, 2, 1));
             }
             assert_eq!(ledger.snapshot().usage["billingComplete"], false);
+            let snapshot = ledger.snapshot();
+            let mut metrics = json!({"source":"antigravity-acp","totalTokens":total(&snapshot.usage)});
+            attach_usage_bill(&mut metrics,&snapshot.usage);
+            let prices = json!({"gemini-4-neon":{"input_cost_per_token":1.0,"output_cost_per_token":2.0}});
+            let usd = billing::with_prices(metrics,&prices)["billing"]["sessionTotalCostUsd"].as_f64().unwrap();
+            assert_eq!(usd, (billing::MAX_PARTS+2+usize::from(with_prefix)) as f64 * 4.0);
             consume(&mut ledger, user(start - 1, "新分支", "2026-12-06T00:02:00Z"));
             consume(&mut ledger, call(start, 10, 1));
             let snapshot = ledger.snapshot();
@@ -615,6 +643,7 @@ mod tests {
         consume(&mut ledger, call(1, 2, 1));
         let repaired = ledger.snapshot();
         assert!(repaired.complete, "补正旧调用的缺字段后可以恢复完整累计");
+        assert!(repaired.usage["billingBook"].is_object());
         assert_eq!(total(&repaired.usage), Some((billing::MAX_PARTS as u64 + 2) * 3));
         consume(&mut ledger, call(1, 2, 1));
         assert_eq!(ledger.snapshot().usage, repaired.usage, "重复补正不能双算");
@@ -625,6 +654,19 @@ mod tests {
         consume(&mut ledger, user(0, "重新开始", "2026-12-06T00:02:00Z"));
         consume(&mut ledger, call(1, 10, 1));
         assert_eq!(total(&ledger.snapshot().usage), Some(11), "超过 128 个输入仍可撤销旧分支");
+    }
+
+    #[test]
+    #[ignore = "只读指定 AGY 原生转录和本地价格表，不启动 CLI"]
+    fn replay_session_fee_agy() {
+        let root = PathBuf::from(std::env::var_os("ELVES_REPLAY_GEMINI_ROOT").unwrap());
+        let snapshot = read(&root, &std::env::var("ELVES_REPLAY_AGY_ID").unwrap()).unwrap().unwrap();
+        let mut metrics = json!({"source":"antigravity-acp","totalTokens":total(&snapshot.usage)});
+        attach_usage_bill(&mut metrics,&snapshot.usage);
+        let prices:Value=serde_json::from_reader(File::open(std::env::var_os("ELVES_REPLAY_PRICES").unwrap()).unwrap()).unwrap();
+        let billed = billing::with_prices(metrics,&prices["models"]);
+        assert!(snapshot.complete && billed["billing"]["sessionTotalCostUsd"].is_number());
+        println!("AGY steps={} total={} usd={}",snapshot.usage["steps"],billed["totalTokens"],billed["billing"]["sessionTotalCostUsd"]);
     }
 
     #[test]

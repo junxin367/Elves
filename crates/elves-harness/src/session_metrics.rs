@@ -10,6 +10,26 @@ use elves_core::cache_expiry::{CacheExpiry, SessionCacheExpiry, infer_cache_expi
 use serde_json::{Value, json};
 use super::session_metrics_cost as billing;
 
+mod fee_history;
+
+#[cfg(windows)]
+pub(crate) fn file_identity(file: &File) -> std::io::Result<(u64, u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(std::io::Error::other)?;
+    Ok((info.dwVolumeSerialNumber.into(), info.nFileIndexHigh.into(), info.nFileIndexLow.into()))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn file_identity(file: &File) -> std::io::Result<(u64, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), 0, meta.ino()))
+}
+
 const SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 // 用户要求统计不能拖慢会话：只定位当前会话文件，首次最多尾读 8 MiB，后续只读追加；不扫描子代理或整个归档。
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
@@ -362,6 +382,29 @@ pub(super) fn claude(turns: &[Value]) -> Value {
     claude_at(turns, None)
 }
 
+pub(super) fn claude_billing_checked(turn: &Value) -> bool {
+    // 早期 v2 只保存 token，不能因版本号相同阻止从原生记录补齐费用。
+    turn["_metricsVersion"] == 3 || (turn["_metricsVersion"] == 2
+        && turn["_metricsRequests"].as_object().into_iter().flatten().all(|(_, r)| r["billingParts"].is_array()))
+}
+
+pub(super) fn restore_claude_billing(turn: &mut Value, native: &Value) {
+    let Some(requests) = turn["_metricsRequests"].as_object_mut() else { return };
+    for (id, req) in requests {
+        if req["billingParts"].is_array() { continue; }
+        restore_claude_request_fee(req, &native[id]);
+    }
+}
+
+pub(super) fn restore_claude_request_fee(req: &mut Value, orig: &Value) {
+    let expected = count(&req["inputTokens"]).zip(count(&req["outputTokens"])).and_then(|(i,o)| i.checked_add(o));
+    if expected.is_some() && req["inputTokens"] == orig["inputTokens"] && req["outputTokens"] == orig["outputTokens"]
+        && billing::parts_total(&orig["billingParts"]) == expected
+    {
+        req["billingParts"] = orig["billingParts"].clone();
+    }
+}
+
 pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
     let latest = turns.iter().rev().find(|turn| {
         turn["items"]
@@ -414,7 +457,7 @@ pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
         .fold(0_u64, |sum, (input, output)| {
             sum.saturating_add(*input).saturating_add(*output)
         });
-    let mut session_billing_parts = Vec::new();
+    let mut session_bill = billing::SessionBill::default();
     let mut session_billing_complete = any_usage && total <= SAFE_INTEGER;
     if session_billing_complete {
         for (id, (req_in, req_out)) in &by_id {
@@ -423,17 +466,11 @@ pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
                 session_billing_complete = false;
                 break;
             };
-            let Some(parts) = parts_val.as_array() else {
-                session_billing_complete = false;
-                break;
-            };
-            if billing::parts_total(parts_val) != Some(expected)
-                || session_billing_parts.len() + parts.len() > billing::MAX_PARTS
-            {
+            if billing::parts_total(parts_val) != Some(expected) {
                 session_billing_complete = false;
                 break;
             }
-            session_billing_parts.extend(parts.iter().cloned());
+            session_bill.add_parts(parts_val);
         }
     }
     let mut input = 0_u64;
@@ -536,11 +573,7 @@ pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
         add_native_cache_expiry(&mut metrics, Some(at), model, expiry);
     }
     billing::attach(&mut metrics, json!(billing_parts), billing_complete);
-    billing::attach_session(
-        &mut metrics,
-        json!(session_billing_parts),
-        session_billing_complete,
-    );
+    session_bill.attach(&mut metrics, session_billing_complete);
     metrics
 }
 
@@ -561,7 +594,7 @@ pub(super) struct CodexSideMetrics {
     total_incomplete: bool,
     round: Option<CodexSideRound>,
     cache: Option<(u64, String, Option<CacheExpiry>)>,
-    session_billing_parts: Vec<Value>,
+    session_bill: billing::SessionBill,
     session_billing_incomplete: bool,
 }
 
@@ -593,10 +626,8 @@ impl CodexSideMetrics {
         if !gap
             && !model.is_empty()
             && input.checked_add(output) == Some(tokens)
-            && self.session_billing_parts.len() < billing::MAX_PARTS
         {
-            self.session_billing_parts
-                .push(billing::responses_part(model, last, true, service_tier));
+            self.session_bill.add(&billing::responses_part(model, last, true, service_tier));
         } else {
             self.session_billing_incomplete = true;
         }
@@ -805,11 +836,7 @@ impl CodexSideMetrics {
             add_native_cache_expiry(&mut metrics, Some(*at), model, *expiry);
         }
         billing::attach(&mut metrics, json!(round.billing_parts), !round.incomplete && !round.billing_incomplete);
-        billing::attach_session(
-            &mut metrics,
-            json!(self.session_billing_parts),
-            !self.total_incomplete && !self.session_billing_incomplete,
-        );
+        self.session_bill.attach(&mut metrics, !self.total_incomplete && !self.session_billing_incomplete);
         metrics
     }
 }
@@ -823,7 +850,7 @@ struct CodexMetrics {
     service_tier: Value,
     billing_parts: Vec<Value>,
     billing_complete: bool,
-    session_billing_parts: Vec<Value>,
+    session_bill: billing::SessionBill,
     session_billing_incomplete: bool,
     tail_skipped: bool,
     cache_request: Value,
@@ -988,17 +1015,15 @@ impl CodexMetrics {
                     self.tokens = self.tokens.saturating_add(tokens);
                     self.steps += 1;
                     self.observed = at;
-                    if input.checked_add(output) == Some(tokens)
-                        && self.billing_parts.len() < billing::MAX_PARTS
-                    {
+                    if input.checked_add(output) == Some(tokens) {
                         let part = billing::responses_part(
                             &self.model, last, false, &self.service_tier,
                         );
-                        self.billing_parts.push(part.clone());
-                        if self.session_billing_parts.len() < billing::MAX_PARTS {
-                            self.session_billing_parts.push(part);
+                        self.session_bill.add(&part);
+                        if self.billing_parts.len() < billing::MAX_PARTS {
+                            self.billing_parts.push(part);
                         } else {
-                            self.session_billing_incomplete = true;
+                            self.billing_complete = false;
                         }
                     } else {
                         self.billing_complete = false;
@@ -1063,11 +1088,7 @@ impl CodexMetrics {
             self.cache_expiry,
         );
         billing::attach(&mut metrics, json!(self.billing_parts), self.billing_complete);
-        billing::attach_session(
-            &mut metrics,
-            json!(self.session_billing_parts),
-            !self.tail_skipped && !self.session_billing_incomplete,
-        );
+        self.session_bill.attach(&mut metrics, !self.tail_skipped && !self.session_billing_incomplete);
         metrics
     }
 
@@ -1097,11 +1118,7 @@ impl CodexMetrics {
                 value["totalIncomplete"] = json!(true);
                 Value::Null
             };
-            billing::attach_session(
-                &mut value,
-                json!(self.session_billing_parts),
-                self.own_complete && !self.session_billing_incomplete,
-            );
+            self.session_bill.attach(&mut value, self.own_complete && !self.session_billing_incomplete);
         }
         value
     }
@@ -1176,6 +1193,16 @@ fn read_codex_kind(
 ) -> std::io::Result<Value> {
     let project = |parser: &CodexMetrics| {
         let mut metrics = parser.value_for_thread_at(first_token.clone(), attached, live_turn);
+        // 同一主会话可由多个原生分页文件组成；临时/持久侧边绝不能借父会话的消费。
+        if let Some((dir, home, thread)) = source
+            && !attached
+            && let Some(total) = count(&metrics["totalTokens"])
+            && (parser.tail_skipped || parser.session_billing_incomplete || parser.session_bill.tokens() != Some(total))
+        {
+            if let Some(book) = fee_history::read(dir, home, thread, path, total) {
+                book.attach(&mut metrics, true);
+            }
+        }
         if let Some((dir,home,thread))=source && !parser.turn_id.is_empty() {
             let witnesses=(!parser.response_ambiguous && parser.response_thread.as_deref()==Some(thread)).then_some(&parser.response_outputs);
             if let Some(totals)=crate::codex_request_timing::read(dir,home,thread,&parser.turn_id,witnesses) {

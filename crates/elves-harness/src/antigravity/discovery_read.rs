@@ -1460,11 +1460,7 @@ impl Antigravity {
                     "inputTokens":usage["inputTokens"],"outputTokens":usage["outputTokens"],
                     "cachedInputTokens":usage["cachedReadTokens"],"reasoningTokens":usage["thoughtTokens"],
                 });
-                crate::session_metrics_cost::attach_session(
-                    &mut metrics,
-                    usage["billingParts"].clone(),
-                    usage["billingComplete"] != false,
-                );
+                transcript_metrics::attach_usage_bill(&mut metrics, &usage);
             } else {
                 metrics["totalTokens"] = Value::Null;
                 metrics["totalIncomplete"] = json!(true);
