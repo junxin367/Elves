@@ -1879,20 +1879,8 @@ impl HarnessController {
                     }
                     .await;
                     if let Err(failure) = outcome {
-                        // 首次升级后若存在未运行且尚未探测过的 WSL，不因暂未解析出该实例配置而在侧栏误报红字。
-                        let suppressed_stopped_wsl = id.starts_with("claude:wsl:")
-                            && failure.downcast_ref::<ApiError>().is_some_and(|e| e.code == 409)
-                            && preferences::detect(&self.state_dir, false)
-                                .await
-                                .iter()
-                                .any(|env| {
-                                    env.error.as_deref()
-                                        == Some(preferences::WSL_STOPPED_UNPROBED_ERROR)
-                                });
-                        if !suppressed_stopped_wsl {
-                            result["claudeDiscoveryError"] =
-                                json!(format!("Claude 实例发现暂不可用：{failure}"));
-                        }
+                        result["claudeDiscoveryError"] =
+                            json!(format!("Claude 实例发现暂不可用：{failure}"));
                     }
                 }
                 self.claude
@@ -2015,21 +2003,12 @@ impl HarnessController {
                     executable: instance.executable.clone(),
                 });
             let Some(config) = config else {
-                let has_stopped_unprobed_wsl = id.starts_with("antigravity:wsl:")
-                    && environments.iter().any(|env| {
-                        env.error.as_deref() == Some(preferences::WSL_STOPPED_UNPROBED_ERROR)
-                    });
-                if has_stopped_unprobed_wsl {
-                    // 目标 WSL 当前未运行且尚未探测过：静默推迟复查，不向侧栏输出误导性错误，也不冷启 WSL。
-                    self.antigravity.defer_stopped_wsl_discovery(&id).await;
-                } else {
-                    self.antigravity
-                        .record_discovery_error(
-                            &id,
-                            "所选 Antigravity 实例暂不可用或未检测到 agy CLI".into(),
-                        )
-                        .await;
-                }
+                self.antigravity
+                    .record_discovery_error(
+                        &id,
+                        "所选 Antigravity 实例暂不可用或未检测到 agy CLI".into(),
+                    )
+                    .await;
                 continue;
             };
             if let Err(error) = self

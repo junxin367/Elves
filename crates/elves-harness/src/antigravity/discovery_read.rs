@@ -15,7 +15,7 @@ impl Antigravity {
     }
 
     /// 目标 WSL 当前处于 `Stopped` 状态时静默推迟下一次运行态复查，不写入错误提示也不唤醒发行版。
-    pub(crate) async fn defer_stopped_wsl_discovery(&self, instance_id: &str) {
+    async fn defer_stopped_wsl_discovery(&self, instance_id: &str) {
         self.discoveries.lock().await.insert(
             instance_id.to_owned(),
             DiscoveryState {
@@ -106,13 +106,7 @@ impl Antigravity {
         // 用户要求（2026-12-09）：已停止的 WSL 发行版内不可能有外部 CLI 写入新会话，
         // 被动发现前必须检查共享运行态缓存；未运行时静默跳过并保留已有会话，绝不冷启 VHDX。
         if !config.is_local() && !self.is_wsl_running(&config.distribution).await {
-            self.discoveries.lock().await.insert(
-                inst_id,
-                DiscoveryState {
-                    next_allowed_at: Instant::now() + WSL_STOPPED_DISCOVERY_RECHECK_TTL,
-                    last_error: None,
-                },
-            );
+            self.defer_stopped_wsl_discovery(&inst_id).await;
             return Ok(false);
         }
         let outcome = match self.read_only_discover_sessions(config).await {
