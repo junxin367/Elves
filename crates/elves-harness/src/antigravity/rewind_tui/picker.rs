@@ -6,6 +6,15 @@ pub(super) enum Focus {
     Last,
 }
 
+impl Focus {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Last => "last",
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct Candidate {
     pub(super) focus: Focus,
@@ -15,11 +24,75 @@ pub(super) struct Candidate {
     total: Option<usize>,
 }
 
+impl Candidate {
+    pub(super) fn has_age(&self) -> bool {
+        self.has_age
+    }
+
+    pub(super) fn gutter(&self) -> usize {
+        self.gutter
+    }
+
+    pub(super) fn total(&self) -> Option<usize> {
+        self.total
+    }
+
+    pub(super) fn label_chars(&self) -> usize {
+        self.label.chars().count()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Evidence {
     Matches,
     Different,
     Incomplete,
+}
+
+impl Evidence {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Matches => "matches",
+            Self::Different => "different",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+/// 终端 `/rewind` 画面与菜单解析的脱敏结构诊断：
+/// 仅包含行列号、布尔地标、字符计数与固定枚举，严禁写入消息正文或原始终端文本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PickerScreenDiag {
+    pub(super) non_empty_rows: usize,
+    pub(super) prompt_bar_rows: usize,
+    pub(super) has_rewind_cmd: bool,
+    pub(super) has_statusline_marker: bool,
+    pub(super) has_header_anywhere: bool,
+    pub(super) has_footer: bool,
+    pub(super) has_enter_select: bool,
+    pub(super) has_esc_cancel: bool,
+    pub(super) has_current_anywhere: bool,
+    pub(super) has_selected_current: bool,
+    pub(super) has_selected_current_chevron: bool,
+    pub(super) has_pagination_bracket: bool,
+    pub(super) age_rows: usize,
+    pub(super) last_non_empty_row_kind: &'static str,
+    pub(super) parse_reject: &'static str,
+    pub(super) header_row: Option<usize>,
+    pub(super) footer_row: Option<usize>,
+    pub(super) prompt_after_footer_row: Option<usize>,
+    pub(super) menu_rows: Option<usize>,
+    pub(super) menu_chevron_rows: usize,
+    pub(super) blank_gap_above_current: Option<usize>,
+    pub(super) gutter_cursor_count: Option<usize>,
+    pub(super) pagination_range_end: Option<usize>,
+    pub(super) pagination_total: Option<usize>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PickerInspection {
+    pub(super) candidate: Option<Candidate>,
+    pub(super) diag: PickerScreenDiag,
 }
 
 pub(super) struct Target {
@@ -40,20 +113,36 @@ impl Target {
         }
     }
 
+    pub(super) fn text_chars(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub(super) fn first_line_chars(&self) -> usize {
+        self.first_line.chars().count()
+    }
+
+    #[cfg(test)]
     pub(super) fn compare(&self, candidate: &Candidate) -> Evidence {
+        self.compare_detailed(candidate).0
+    }
+
+    pub(super) fn compare_detailed(&self, candidate: &Candidate) -> (Evidence, &'static str) {
         let label = candidate.label.as_str();
         if !candidate.has_age {
-            return Evidence::Incomplete;
+            return (Evidence::Incomplete, "no_age");
         }
         if self.text.is_empty() {
             // 纯图片没有文字指纹，仍须取得真实候选行，并在上移后核对同一行内容和选中光标。
-            return Evidence::Matches;
+            return (Evidence::Matches, "empty_target");
         }
         if label.is_empty() {
-            return Evidence::Incomplete;
+            return (Evidence::Incomplete, "empty_label");
         }
-        if label == self.text || label == self.first_line {
-            return Evidence::Matches;
+        if label == self.text {
+            return (Evidence::Matches, "exact_text");
+        }
+        if label == self.first_line {
+            return (Evidence::Matches, "exact_first_line");
         }
         if let Some(prefix) = label
             .strip_suffix("...")
@@ -62,18 +151,20 @@ impl Target {
             // 原生可只显示首行（含短 /skill），也可折叠多行后截断。不能因前 12 个字相同而忽略后面可见的冲突。
             if self.text.starts_with(prefix) {
                 // 短预览须至少包含完整首行（例如 /x）；更长截断至少取 8 个可见字符。
-                return if prefix.starts_with(&self.first_line) || prefix.chars().count() >= 8 {
-                    Evidence::Matches
+                return if prefix.starts_with(&self.first_line) {
+                    (Evidence::Matches, "ellipsis_first_line")
+                } else if prefix.chars().count() >= 8 {
+                    (Evidence::Matches, "ellipsis_prefix")
                 } else {
-                    Evidence::Incomplete
+                    (Evidence::Incomplete, "ellipsis_too_short")
                 };
             }
         }
         if self.text.starts_with(label) {
             // 只有半行文字、尚无条目布局或还可能继续补字时，不能据此报告目标不同。
-            Evidence::Incomplete
+            (Evidence::Incomplete, "partial_prefix")
         } else {
-            Evidence::Different
+            (Evidence::Different, "text_mismatch")
         }
     }
 }
@@ -103,66 +194,226 @@ fn trim_blank_end<'a>(mut rows: &'a [&'a str]) -> &'a [&'a str] {
     rows
 }
 
+fn is_rewind_cmd_row(row: &str) -> bool {
+    let trimmed = row.trim_start();
+    if trimmed.starts_with("/rewind") {
+        return true;
+    }
+    trimmed
+        .strip_prefix(['>', '❯'])
+        .map(str::trim_start)
+        .is_some_and(|rest| rest.starts_with("/rewind"))
+}
+
+fn classify_row_kind(row: &str) -> &'static str {
+    let trimmed = row.trim();
+    if trimmed.is_empty() {
+        return "empty";
+    }
+    let compact = compact_text(trimmed);
+    if compact.contains("elves-rewind") {
+        return "statusline";
+    }
+    if compact.starts_with("keyboard:")
+        && compact.contains("enterselect")
+        && compact.contains("esccancel")
+    {
+        return "footer";
+    }
+    if compact.contains("────") {
+        return "prompt_bar";
+    }
+    if trimmed.ends_with("(current)") {
+        return "current";
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return "pagination";
+    }
+    if trimmed.starts_with(['>', '❯']) {
+        return "prompt_cursor";
+    }
+    "other"
+}
+
 impl Candidate {
     /// 用户要求：只看实际屏幕中 `(current)` 紧邻的候选，不搜索历史正文、上一条或分页脚注。
+    #[cfg(test)]
     pub(super) fn read(screen: &str) -> Option<Self> {
+        Self::inspect(screen).candidate
+    }
+
+    /// 解析当前屏幕中的候选条目，同时产出脱敏结构诊断以便排查未确认/误判原因。
+    pub(super) fn inspect(screen: &str) -> PickerInspection {
         let rows: Vec<_> = screen.lines().collect();
-        let footer = rows.iter().rposition(|r| {
+        let mut diag = PickerScreenDiag {
+            non_empty_rows: 0,
+            prompt_bar_rows: 0,
+            has_rewind_cmd: false,
+            has_statusline_marker: false,
+            has_header_anywhere: false,
+            has_footer: false,
+            has_enter_select: false,
+            has_esc_cancel: false,
+            has_current_anywhere: false,
+            has_selected_current: false,
+            has_selected_current_chevron: false,
+            has_pagination_bracket: false,
+            age_rows: 0,
+            last_non_empty_row_kind: "empty",
+            parse_reject: "ok",
+            header_row: None,
+            footer_row: None,
+            prompt_after_footer_row: None,
+            menu_rows: None,
+            menu_chevron_rows: 0,
+            blank_gap_above_current: None,
+            gutter_cursor_count: None,
+            pagination_range_end: None,
+            pagination_total: None,
+        };
+        for row in &rows {
+            if row.trim().is_empty() {
+                continue;
+            }
+            diag.non_empty_rows += 1;
+            diag.last_non_empty_row_kind = classify_row_kind(row);
+            if is_rewind_cmd_row(row) {
+                diag.has_rewind_cmd = true;
+            }
+            if split_age(row).1 {
+                diag.age_rows += 1;
+            }
+            let compact = compact_text(row);
+            if compact.contains("────") {
+                diag.prompt_bar_rows += 1;
+            }
+            if compact.contains("elves-rewind") {
+                diag.has_statusline_marker = true;
+            }
+            if compact.contains("rewindconversation") {
+                diag.has_header_anywhere = true;
+            }
+            let trimmed = row.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.contains(" of ") {
+                diag.has_pagination_bracket = true;
+            }
+            if compact.contains("enterselect") {
+                diag.has_enter_select = true;
+            }
+            if compact.contains("esccancel") {
+                diag.has_esc_cancel = true;
+            }
+            if compact.contains("(current)") {
+                diag.has_current_anywhere = true;
+            }
+            if compact.contains(">(current)") {
+                diag.has_selected_current = true;
+            }
+            if compact.contains("❯(current)") {
+                diag.has_selected_current_chevron = true;
+            }
+        }
+        let reject = |mut diag: PickerScreenDiag, reason: &'static str| {
+            diag.parse_reject = reason;
+            PickerInspection {
+                candidate: None,
+                diag,
+            }
+        };
+
+        let Some(footer) = rows.iter().rposition(|r| {
             let s = compact_text(r);
             s.starts_with("keyboard:") && s.contains("enterselect") && s.contains("esccancel")
-        })?;
+        }) else {
+            return reject(diag, "no_footer");
+        };
+        diag.has_footer = true;
+        diag.footer_row = Some(footer);
+
         // 标题和键盘提示可能有不同缩进。恰好名为 Rewind Conversation 的用户条目后面有自己的时间行。
-        let header = (0..footer).rev().find(|&i| {
+        let Some(header) = (0..footer).rev().find(|&i| {
             compact_text(rows[i]) == "rewindconversation" && {
                 let (prefix, has_age) = split_age(rows[i + 1]);
                 !has_age || !prefix.trim().is_empty()
             }
-        })?;
+        }) else {
+            return reject(diag, "no_header");
+        };
+        diag.header_row = Some(header);
+
         // 保留官方底部状态栏和边框；其后已经出现主输入提示符时，不能再把旧面板当作当前菜单。
-        if rows[footer + 1..]
+        if let Some(offset) = rows[footer + 1..]
             .iter()
-            .any(|r| r.trim_start().starts_with(['>', '❯']))
+            .position(|r| r.trim_start().starts_with(['>', '❯']))
         {
-            return None;
+            diag.prompt_after_footer_row = Some(footer + 1 + offset);
+            return reject(diag, "prompt_after_footer");
         }
+
         let menu = &rows[header + 1..footer];
+        diag.menu_rows = Some(menu.len());
+        diag.menu_chevron_rows = menu
+            .iter()
+            .filter(|r| r.trim_start().starts_with(['❯', '›', '▸']))
+            .count();
         let mut items = trim_blank_end(menu);
         let mut total = None;
         if let Some((last, rest)) = items.split_last() {
             let s = last.trim();
             if s.starts_with('[') {
-                let page = s.strip_prefix('[')?.strip_suffix(" items]")?;
-                let (range, count) = page.split_once(" of ")?;
-                let count: usize = count.parse().ok()?;
-                let end: usize = range.rsplit(['-', '–']).next()?.parse().ok()?;
+                diag.has_pagination_bracket = true;
+                let Some(page) = s.strip_prefix('[').and_then(|v| v.strip_suffix(" items]")) else {
+                    return reject(diag, "invalid_pagination_format");
+                };
+                let Some((range, count)) = page.split_once(" of ") else {
+                    return reject(diag, "invalid_pagination_format");
+                };
+                let Ok(count) = count.parse::<usize>() else {
+                    return reject(diag, "invalid_pagination_format");
+                };
+                let Some(Ok(end)) = range.rsplit(['-', '–']).next().map(str::parse::<usize>) else {
+                    return reject(diag, "invalid_pagination_format");
+                };
+                diag.pagination_range_end = Some(end);
+                diag.pagination_total = Some(count);
                 // 分页画面只认最后一页；上移和确认前总条数也不能中途变化。
                 if count == 0 || end != count {
-                    return None;
+                    return reject(diag, "pagination_not_last_page");
                 }
                 total = Some(count);
                 items = trim_blank_end(rest);
             }
         }
-        let (current, entries) = items.split_last()?;
-        let prefix = current.trim_end().strip_suffix("(current)")?;
+        let Some((current, entries)) = items.split_last() else {
+            return reject(diag, "no_items");
+        };
+        let Some(prefix) = current.trim_end().strip_suffix("(current)") else {
+            return reject(diag, "no_current_row");
+        };
         let at_current = match prefix.trim() {
             ">" => true,
             "" => false,
-            _ => return None,
+            _ => return reject(diag, "bad_current_prefix"),
         };
         let visible = trim_blank_end(entries);
+        let blank_gap = entries.len() - visible.len();
+        diag.blank_gap_above_current = Some(blank_gap);
         // 原生条目之间至多一行留白；末条整块尚未绘出时不能跨空槽取上一条。
-        if entries.len() - visible.len() > 1 {
-            return None;
+        if blank_gap > 1 {
+            return reject(diag, "blank_gap_above_current");
         }
-        let (last, earlier) = visible.split_last()?;
+        let Some((last, earlier)) = visible.split_last() else {
+            return reject(diag, "no_entry_above_current");
+        };
         let (title, has_age) = split_age(last);
         let (title, earlier) = if has_age && title.trim().is_empty() {
             // 不跨空行寻找候选：时间已画、标题未画时，上一条绝不能代替末条。
-            let (label, earlier) = earlier.split_last()?;
+            let Some((label, earlier)) = earlier.split_last() else {
+                return reject(diag, "age_without_title");
+            };
             let (before_age, age_only) = split_age(label);
             if age_only && before_age.trim().is_empty() {
-                return None;
+                return reject(diag, "double_age_row");
             }
             (*label, earlier)
         } else {
@@ -182,27 +433,33 @@ impl Candidate {
             .copied()
             .skip_while(|r| r.trim().is_empty())
             .chain(std::iter::once(title));
-        let lead = lines.next()?;
+        let Some(lead) = lines.next() else {
+            return reject(diag, "no_lead_line");
+        };
         let first_col = lead.len() - lead.trim_start().len();
         let (focus, gutter, label) = if at_current {
-            let gutter = prefix.find('>')?;
+            let Some(gutter) = prefix.find('>') else {
+                return reject(diag, "missing_current_gutter");
+            };
             if !lead.trim().is_empty() && first_col <= gutter {
-                return None;
+                return reject(diag, "entry_indent_not_right_of_gutter");
             }
             (Focus::Current, gutter, lead.trim_start())
         } else {
             // 标记必须在条目内容列左边，不能把引用文本自己的 `>` 认成选中光标。
             if first_col >= prefix.len() {
-                return None;
+                return reject(diag, "selected_cursor_not_left_of_current");
             }
-            let label = lead.trim_start().strip_prefix('>')?;
+            let Some(label) = lead.trim_start().strip_prefix('>') else {
+                return reject(diag, "selected_missing_cursor");
+            };
             if !label.is_empty() && !label.starts_with(char::is_whitespace) {
-                return None;
+                return reject(diag, "selected_cursor_no_space");
             }
             (Focus::Last, first_col, label.trim_start())
         };
         // 光标切换可能分两次重绘。两个 `>` 同时留在光标列时，不能认作上移已完成。
-        if menu
+        let gutter_cursors = menu
             .iter()
             .filter(|row| {
                 row.len() - row.trim_start().len() == gutter
@@ -212,22 +469,25 @@ impl Candidate {
                             || rest.starts_with(char::is_whitespace)
                     })
             })
-            .count()
-            != 1
-        {
-            return None;
+            .count();
+        diag.gutter_cursor_count = Some(gutter_cursors);
+        if gutter_cursors != 1 {
+            return reject(diag, "cursor_count_not_one");
         }
         let mut label = compact_text(label);
         for line in lines {
             label.push_str(&compact_text(line));
         }
-        Some(Self {
-            focus,
-            gutter,
-            label,
-            has_age,
-            total,
-        })
+        PickerInspection {
+            candidate: Some(Self {
+                focus,
+                gutter,
+                label,
+                has_age,
+                total,
+            }),
+            diag,
+        }
     }
 
     pub(super) fn same_entry(&self, other: &Self) -> bool {

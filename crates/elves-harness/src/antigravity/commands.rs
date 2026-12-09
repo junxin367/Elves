@@ -800,22 +800,30 @@ impl Antigravity {
         let id = ctx.id;
         let payload = ctx.payload;
         let mut c = ctx.conversation;
+        let prepare_started = std::time::Instant::now();
         let prepared = self.prepare_edit_message(id, payload, &mut c).await?;
+        let prepare_elapsed = prepare_started.elapsed();
 
         // 遵守 `lifecycle_gate -> thread_lock -> discover:<inst_id>` 严格锁序：
         // 优雅关闭自身持有的空闲 ACP 连接后，再做一次无豁免 Fail-Closed 外部占用复核，确认无外部客户端持有句柄后才执行 `/rewind`。
+        let discover_lock_started = std::time::Instant::now();
         let discovery_gate = self
             .lock(&format!("discover:{}", c.config.instance_id()))
             .await;
         let discovery_guard = discovery_gate.lock().await;
+        let discover_lock_elapsed = discover_lock_started.elapsed();
         self.publish(json!({
             "method": "thread/editProgress",
             "params": { "threadId": id, "stage": "rewinding" }
         }));
+        let close_runtime_started = std::time::Instant::now();
         self.close_idle_runtime_for_maintenance(id, &c.native_id)
             .await?;
+        let close_runtime_elapsed = close_runtime_started.elapsed();
+        let occupancy_check_started = std::time::Instant::now();
         self.ensure_maintenance_unoccupied(None, &c.config, &c.native_id, "目标会话")
             .await?;
+        let occupancy_check_elapsed = occupancy_check_started.elapsed();
         // 贯穿 `/rewind`、历史落盘、广播 `remote/threadReverted` 直至新 ACP 宿主接管入表期间持续持有本会话托管租约，
         // 消除 `rewind_lease` 释放与 `ensure_runtime_inner` 之间的无租约空窗，避免桌面端等并发 `detail`/`history`/`sidebar`
         // 在重连瞬间落盘探测旧 `Draining` 宿主残留句柄。
@@ -827,6 +835,17 @@ impl Antigravity {
         );
 
         let before_transcript_len = self.probe_transcript_file_len(&c).await;
+        rewind_tui::log_rewind_preflight(
+            &c.config,
+            id,
+            &c.native_id,
+            prepare_elapsed,
+            discover_lock_elapsed,
+            close_runtime_elapsed,
+            occupancy_check_elapsed,
+            before_transcript_len,
+            &prepared.original_text,
+        );
         // 用户要求（2026-12-03）优化 Antigravity 历史编辑响应速度：
         // 实测 `agy acp` 冷启动耗时 90% 以上在 `initialize + authenticate`（3.3–11.6s），且此阶段不触碰任何会话 `.db` 或锁；
         // 预热仍与 `/rewind` TUI 并行，但必须在 `openpty` 返回并通知就绪后再启动，

@@ -6,7 +6,7 @@
 
 mod picker;
 
-use picker::{Candidate, Evidence, Focus, Target};
+use picker::{Candidate, Evidence, Focus, PickerInspection, PickerScreenDiag, Target};
 use super::acp::EnvConfig;
 #[cfg(windows)]
 use super::quota_tui::ProcessJob;
@@ -81,8 +81,10 @@ struct RewindPollDiag {
     has_completed_prompt: Option<bool>,
 }
 
-/// 记录 `/rewind` 分阶段脱敏诊断日志：仅允许实例 ID、会话 ID、阶段名、结果枚举、耗时、读线程处理方式、固定错误摘要
-/// 及受限布尔/枚举轮询状态，严禁写入用户消息正文、`expected_text`、TUI 输出、statusLine JSON、邮箱或本机路径。
+/// 记录 `/rewind` 分阶段脱敏诊断日志：仅允许实例 ID、会话 ID、阶段名、结果枚举、耗时、读线程处理方式、固定错误摘要、
+/// 受限布尔/枚举轮询状态及结构化脱敏诊断（行列号、字节/字符计数、固定 UI 地标与解析枚举），
+/// 严禁写入用户消息正文、`expected_text`、TUI 原始输出、statusLine JSON、邮箱或本机路径。
+/// 用户要求（2026-12-09）：补充 `/rewind` 全阶段操作与画面解析脱敏日志，用于排查长会话下编辑末条消息失败或变慢原因。
 #[allow(clippy::too_many_arguments)]
 fn log_rewind_event(
     config: &EnvConfig,
@@ -94,6 +96,7 @@ fn log_rewind_event(
     reader_handling: Option<&'static str>,
     error_summary: Option<&'static str>,
     poll_diag: Option<&RewindPollDiag>,
+    extra: Option<serde_json::Map<String, Value>>,
 ) {
     let mut detail = serde_json::Map::new();
     detail.insert("instanceId".into(), json!(config.instance_id()));
@@ -140,7 +143,168 @@ fn log_rewind_event(
             detail.insert("hasCompletedPrompt".into(), json!(prompt_ready));
         }
     }
+    if let Some(extra) = extra {
+        for (key, value) in extra {
+            detail.insert(key, value);
+        }
+    }
     let _ = crate::diagnostic_log::append_diagnostic_log("antigravity.rewind", Value::Object(detail));
+}
+
+/// 记录 `/rewind` 进入 PTY 前的准备阶段耗时与目标文本结构摘要（仅计数与毫秒耗时，不含正文）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn log_rewind_preflight(
+    config: &EnvConfig,
+    thread_id: &str,
+    native_id: &str,
+    prepare_elapsed: Duration,
+    discover_lock_elapsed: Duration,
+    close_runtime_elapsed: Duration,
+    occupancy_check_elapsed: Duration,
+    before_transcript_len: Option<u64>,
+    expected_text: &str,
+) {
+    let target = Target::new(expected_text);
+    let mut extra = serde_json::Map::new();
+    extra.insert("prepareMs".into(), json!(prepare_elapsed.as_millis() as u64));
+    extra.insert(
+        "discoverLockWaitMs".into(),
+        json!(discover_lock_elapsed.as_millis() as u64),
+    );
+    extra.insert(
+        "closeRuntimeMs".into(),
+        json!(close_runtime_elapsed.as_millis() as u64),
+    );
+    extra.insert(
+        "occupancyCheckMs".into(),
+        json!(occupancy_check_elapsed.as_millis() as u64),
+    );
+    if let Some(len) = before_transcript_len {
+        extra.insert("beforeTranscriptBytes".into(), json!(len));
+    }
+    extra.insert("targetTextChars".into(), json!(target.text_chars()));
+    extra.insert("targetFirstLineChars".into(), json!(target.first_line_chars()));
+    extra.insert(
+        "targetLineCount".into(),
+        json!(expected_text.lines().count()),
+    );
+    log_rewind_event(
+        config,
+        thread_id,
+        native_id,
+        "preflight",
+        Some("ready"),
+        Some(
+            prepare_elapsed
+                + discover_lock_elapsed
+                + close_runtime_elapsed
+                + occupancy_check_elapsed,
+        ),
+        None,
+        None,
+        None,
+        Some(extra),
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PtyOutputStats {
+    total_bytes: u64,
+    total_chunks: u64,
+    last_chunk_at: Option<Instant>,
+    cursor_pos_queries: u32,
+}
+
+fn pty_delta_json(start: PtyOutputStats, end: PtyOutputStats, now: Instant) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "bytes".into(),
+        json!(end.total_bytes.saturating_sub(start.total_bytes)),
+    );
+    map.insert(
+        "chunks".into(),
+        json!(end.total_chunks.saturating_sub(start.total_chunks)),
+    );
+    map.insert("totalBytes".into(), json!(end.total_bytes));
+    map.insert("totalChunks".into(), json!(end.total_chunks));
+    map.insert(
+        "cursorPosQueries".into(),
+        json!(end.cursor_pos_queries.saturating_sub(start.cursor_pos_queries)),
+    );
+    if let Some(last) = end.last_chunk_at {
+        map.insert(
+            "lastOutputAgoMs".into(),
+            json!(now.saturating_duration_since(last).as_millis() as u64),
+        );
+    }
+    Value::Object(map)
+}
+
+fn screen_diag_json(diag: &PickerScreenDiag, cursor: (u16, u16)) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("nonEmptyRows".into(), json!(diag.non_empty_rows));
+    map.insert("cursorRow".into(), json!(cursor.0));
+    map.insert("cursorCol".into(), json!(cursor.1));
+    map.insert("promptBarRows".into(), json!(diag.prompt_bar_rows));
+    map.insert("hasRewindCmd".into(), json!(diag.has_rewind_cmd));
+    map.insert("hasStatuslineMarker".into(), json!(diag.has_statusline_marker));
+    map.insert("hasHeaderAnywhere".into(), json!(diag.has_header_anywhere));
+    map.insert("hasFooter".into(), json!(diag.has_footer));
+    map.insert("hasEnterSelect".into(), json!(diag.has_enter_select));
+    map.insert("hasEscCancel".into(), json!(diag.has_esc_cancel));
+    map.insert("hasCurrentAnywhere".into(), json!(diag.has_current_anywhere));
+    map.insert("hasSelectedCurrent".into(), json!(diag.has_selected_current));
+    map.insert(
+        "hasSelectedCurrentChevron".into(),
+        json!(diag.has_selected_current_chevron),
+    );
+    map.insert(
+        "hasPaginationBracket".into(),
+        json!(diag.has_pagination_bracket),
+    );
+    map.insert("ageRows".into(), json!(diag.age_rows));
+    map.insert("lastRowKind".into(), json!(diag.last_non_empty_row_kind));
+    map.insert("parseReject".into(), json!(diag.parse_reject));
+    if let Some(row) = diag.header_row {
+        map.insert("headerRow".into(), json!(row));
+    }
+    if let Some(row) = diag.footer_row {
+        map.insert("footerRow".into(), json!(row));
+    }
+    if let Some(row) = diag.prompt_after_footer_row {
+        map.insert("promptAfterFooterRow".into(), json!(row));
+    }
+    if let Some(rows) = diag.menu_rows {
+        map.insert("menuRows".into(), json!(rows));
+    }
+    if diag.menu_chevron_rows > 0 {
+        map.insert("menuChevronRows".into(), json!(diag.menu_chevron_rows));
+    }
+    if let Some(gap) = diag.blank_gap_above_current {
+        map.insert("blankGapAboveCurrent".into(), json!(gap));
+    }
+    if let Some(count) = diag.gutter_cursor_count {
+        map.insert("gutterCursorCount".into(), json!(count));
+    }
+    if let Some(end) = diag.pagination_range_end {
+        map.insert("paginationRangeEnd".into(), json!(end));
+    }
+    if let Some(total) = diag.pagination_total {
+        map.insert("paginationTotal".into(), json!(total));
+    }
+    Value::Object(map)
+}
+
+fn candidate_diag_json(candidate: &Candidate) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("focus".into(), json!(candidate.focus.as_str()));
+    map.insert("hasAge".into(), json!(candidate.has_age()));
+    map.insert("gutter".into(), json!(candidate.gutter()));
+    map.insert("labelChars".into(), json!(candidate.label_chars()));
+    if let Some(total) = candidate.total() {
+        map.insert("total".into(), json!(total));
+    }
+    Value::Object(map)
 }
 
 pub(super) async fn rewind_last_message(
@@ -211,10 +375,13 @@ fn run_blocking(
                 None,
                 Some("启动 AGY /rewind 后台终端失败"),
                 None,
+                None,
             );
             return Err(err);
         }
     };
+    let mut ready_extra = serde_json::Map::new();
+    ready_extra.insert("usesNativeSink".into(), json!(terminal.uses_native_sink));
     log_rewind_event(
         config,
         thread_id,
@@ -225,6 +392,7 @@ fn run_blocking(
         None,
         None,
         None,
+        Some(ready_extra),
     );
     // 必须在 openpty（Windows CreatePseudoConsole）返回并建立好终端后才触发预热，
     // 避免 ConPTY 创建期间的临时可继承管道句柄被并发子进程继承。
@@ -599,6 +767,10 @@ fn build_command(
 struct RewindOutput {
     recent: Vec<u8>,
     screen: vt100::Parser,
+    total_bytes: u64,
+    total_chunks: u64,
+    last_chunk_at: Option<Instant>,
+    cursor_pos_queries: u32,
 }
 
 impl RewindOutput {
@@ -606,15 +778,31 @@ impl RewindOutput {
         Self {
             recent: Vec::new(),
             screen: vt100::Parser::new(ROWS, COLS, 0),
+            total_bytes: 0,
+            total_chunks: 0,
+            last_chunk_at: None,
+            cursor_pos_queries: 0,
         }
     }
 
     fn process(&mut self, chunk: &[u8]) {
         // 用户要求：菜单按屏幕位置读取。VT 状态自进程启动起连续保存，跨读块的光标指令和 UTF-8 不能拆开解码。
         self.screen.process(chunk);
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
+        self.total_chunks = self.total_chunks.saturating_add(1);
+        self.last_chunk_at = Some(Instant::now());
         self.recent.extend_from_slice(chunk);
         if self.recent.len() > MAX_OUTPUT {
             self.recent.drain(..self.recent.len() - MAX_OUTPUT);
+        }
+    }
+
+    fn stats(&self) -> PtyOutputStats {
+        PtyOutputStats {
+            total_bytes: self.total_bytes,
+            total_chunks: self.total_chunks,
+            last_chunk_at: self.last_chunk_at,
+            cursor_pos_queries: self.cursor_pos_queries,
         }
     }
 }
@@ -694,14 +882,21 @@ impl RewindTerminal {
                     }
                     tail.extend_from_slice(&chunk[..n]);
                     // 响应 ConPTY / TUI 光标位置查询，防止初始化卡死。
-                    if tail.windows(4).any(|p| p == b"\x1b[6n") {
+                    let answered_cpr = if tail.windows(4).any(|p| p == b"\x1b[6n") {
                         let mut guard = input.lock().unwrap_or_else(|e| e.into_inner());
                         let _ = guard.write_all(b"\x1b[1;1R");
-                    }
+                        true
+                    } else {
+                        false
+                    };
                     if tail.len() > 3 {
                         tail.drain(..tail.len() - 3);
                     }
-                    sink.lock().unwrap_or_else(|e| e.into_inner()).process(&chunk[..n]);
+                    let mut out = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    if answered_cpr {
+                        out.cursor_pos_queries = out.cursor_pos_queries.saturating_add(1);
+                    }
+                    out.process(&chunk[..n]);
                 }
             });
         let reader = match pump {
@@ -787,15 +982,24 @@ impl RewindTerminal {
             .clear();
     }
 
-    fn candidate(&self) -> Option<Candidate> {
-        let screen = self
-            .output
+    fn output_stats(&self) -> PtyOutputStats {
+        self.output
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .screen
-            .screen()
-            .contents();
-        Candidate::read(&screen)
+            .stats()
+    }
+
+    fn inspect_screen(&self) -> (PickerInspection, (u16, u16)) {
+        let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        let screen = output.screen.screen();
+        let cursor = screen.cursor_position();
+        let contents = screen.contents();
+        drop(output);
+        (Candidate::inspect(&contents), cursor)
+    }
+
+    fn candidate(&self) -> Option<Candidate> {
+        self.inspect_screen().0.candidate
     }
 
     fn resize(&self, cols: NonZeroU16) {
@@ -896,9 +1100,10 @@ impl RewindTerminal {
         Ok(())
     }
 
-    fn drain_inflight_callbacks(&mut self) -> anyhow::Result<Option<String>> {
+    fn drain_inflight_callbacks(&mut self) -> anyhow::Result<(Option<String>, u32)> {
         // 确认回车前等待在途的阶段 2/3 statusLine 回调落盘静止，避免迟到旧回调污染阶段 4 终态判定。
         let mut last_token = self.snapshot().map(|(_, token)| token);
+        let mut changes = 0u32;
         let mut last_change = Instant::now();
         let quiet = self.quiet_before_confirm();
         let deadline = Instant::now() + self.max_drain_before_confirm();
@@ -907,13 +1112,14 @@ impl RewindTerminal {
             let current = self.snapshot().map(|(_, token)| token);
             if current != last_token {
                 last_token = current;
+                changes = changes.saturating_add(1);
                 last_change = Instant::now();
             } else if last_change.elapsed() >= quiet {
                 break;
             }
             std::thread::sleep(self.poll_interval());
         }
-        Ok(last_token)
+        Ok((last_token, changes))
     }
 
     fn graceful_exit_and_drop(mut self, relaxed: bool) {
@@ -943,10 +1149,11 @@ impl RewindTerminal {
         reader_handling: Option<&'static str>,
         error_summary: Option<&'static str>,
     ) {
-        self.log_phase_with_diag(phase, outcome, elapsed, reader_handling, error_summary, None);
+        self.log_phase_detail(phase, outcome, elapsed, reader_handling, error_summary, None, None);
     }
 
-    fn log_phase_with_diag(
+    #[allow(clippy::too_many_arguments)]
+    fn log_phase_detail(
         &self,
         phase: &'static str,
         outcome: Option<&'static str>,
@@ -954,6 +1161,7 @@ impl RewindTerminal {
         reader_handling: Option<&'static str>,
         error_summary: Option<&'static str>,
         poll_diag: Option<&RewindPollDiag>,
+        extra: Option<serde_json::Map<String, Value>>,
     ) {
         log_rewind_event(
             &self.config,
@@ -965,11 +1173,31 @@ impl RewindTerminal {
             reader_handling,
             error_summary,
             poll_diag,
+            extra,
         );
+    }
+
+    fn snapshot_poll_diag(&self, native_id: &str) -> RewindPollDiag {
+        if let Some((value, _)) = self.snapshot() {
+            let conv = value["conversation_id"].as_str().unwrap_or("");
+            RewindPollDiag {
+                has_snapshot: true,
+                is_fresh: None,
+                agent_state: Some(sanitized_agent_state(&value)),
+                conversation_matches: Some(conv == native_id),
+                conversation_empty: Some(conv.is_empty()),
+                tool_confirmation_pending: Some(value["tool_confirmation_pending"] == true),
+                picker_open: None,
+                has_completed_prompt: None,
+            }
+        } else {
+            RewindPollDiag::default()
+        }
     }
 
     fn wait_for_candidate(
         &mut self,
+        native_id: &str,
         target: &Target,
         opened: Option<&Candidate>,
     ) -> anyhow::Result<Candidate> {
@@ -979,38 +1207,137 @@ impl RewindTerminal {
             (Focus::Current, "open_picker", PICKER_TIMEOUT)
         };
         let started = Instant::now();
-        let mut observed = None;
+        let pty_start = self.output_stats();
+        let mut observed: Option<Candidate> = None;
         let mut changed_at = started;
         let mut redrawn = false;
+        let mut redraw_at_ms: Option<u64> = None;
+        let mut redraw_pty_start: Option<PtyOutputStats> = None;
+        let mut polls = 0u32;
+        let mut observed_changes = 0u32;
+        let mut ever_saw_header = false;
+        let mut ever_saw_footer = false;
+        let mut ever_saw_enter_select = false;
+        let mut ever_saw_esc_cancel = false;
+        let mut ever_saw_current = false;
+        let mut ever_saw_selected_current = false;
+        let mut ever_saw_rewind_cmd = false;
+        let mut ever_parsed_candidate = false;
+        let mut ever_saw_wrong_focus = false;
+        let mut first_parse_reject: Option<&'static str> = None;
+        let mut best_stage: &'static str = "none";
+        let mut stage_rank = 0u8;
+        let mut promote_stage = |rank: u8, name: &'static str| {
+            if rank > stage_rank {
+                stage_rank = rank;
+                best_stage = name;
+            }
+        };
         loop {
-            self.check_alive("核对 /rewind 面板", true)
-                .inspect_err(|_| {
-                    self.log_phase(
-                        phase,
-                        Some("failed"),
-                        Some(started.elapsed()),
-                        None,
-                        Some("AGY 后台 TUI 在核对回退目标时退出或回调失败"),
-                    );
-                })?;
-            let candidate = self.candidate().filter(|c| c.focus == focus);
+            polls = polls.saturating_add(1);
+            if let Err(err) = self.check_alive("核对 /rewind 面板", true) {
+                let (inspection, cursor) = self.inspect_screen();
+                let now = Instant::now();
+                let mut extra = serde_json::Map::new();
+                extra.insert("expectedFocus".into(), json!(focus.as_str()));
+                extra.insert("polls".into(), json!(polls));
+                extra.insert("redrawn".into(), json!(redrawn));
+                extra.insert("pty".into(), pty_delta_json(pty_start, self.output_stats(), now));
+                extra.insert("screen".into(), screen_diag_json(&inspection.diag, cursor));
+                self.log_phase_detail(
+                    phase,
+                    Some("failed"),
+                    Some(started.elapsed()),
+                    None,
+                    Some("AGY 后台 TUI 在核对回退目标时退出或回调失败"),
+                    None,
+                    Some(extra),
+                );
+                return Err(err);
+            }
+            let (inspection, cursor) = self.inspect_screen();
+            let diag = &inspection.diag;
+            ever_saw_header |= diag.has_header_anywhere;
+            ever_saw_footer |= diag.has_footer;
+            ever_saw_enter_select |= diag.has_enter_select;
+            ever_saw_esc_cancel |= diag.has_esc_cancel;
+            ever_saw_current |= diag.has_current_anywhere;
+            ever_saw_selected_current |= diag.has_selected_current;
+            ever_saw_rewind_cmd |= diag.has_rewind_cmd;
+            if first_parse_reject.is_none() && diag.parse_reject != "ok" {
+                first_parse_reject = Some(diag.parse_reject);
+            }
+            if diag.has_rewind_cmd {
+                promote_stage(1, "rewind_cmd");
+            }
+            if diag.has_header_anywhere || diag.has_footer || diag.has_current_anywhere {
+                promote_stage(2, "picker_landmarks");
+            }
+            let mut parsed_other_focus = None;
+            if let Some(parsed) = inspection.candidate.as_ref() {
+                ever_parsed_candidate = true;
+                if parsed.focus != focus {
+                    ever_saw_wrong_focus = true;
+                    parsed_other_focus = Some(candidate_diag_json(parsed));
+                    promote_stage(3, "candidate_wrong_focus");
+                }
+            }
+            let candidate = inspection.candidate.filter(|c| c.focus == focus);
             let now = Instant::now();
             if candidate != observed {
                 observed = candidate;
                 changed_at = now;
+                observed_changes = observed_changes.saturating_add(1);
             }
             let settled = now.duration_since(changed_at) >= PICKER_SETTLE;
-            let evidence = observed
+            let (evidence, evidence_detail) = observed
                 .as_ref()
-                .map_or(Evidence::Incomplete, |c| target.compare(c));
+                .map_or((Evidence::Incomplete, "no_candidate"), |c| {
+                    target.compare_detailed(c)
+                });
+            if observed.is_some() {
+                match evidence {
+                    Evidence::Incomplete => promote_stage(4, "candidate_incomplete"),
+                    Evidence::Different => promote_stage(5, "candidate_different"),
+                    Evidence::Matches => promote_stage(6, "candidate_matches"),
+                }
+            }
             if let Some(row) = observed.take_if(|row| {
                 settled
                     && evidence == Evidence::Matches
                     && opened.is_none_or(|first| first.same_entry(row))
             }) {
+                let mut extra = serde_json::Map::new();
+                extra.insert("expectedFocus".into(), json!(focus.as_str()));
+                extra.insert("evidenceDetail".into(), json!(evidence_detail));
+                extra.insert("candidate".into(), candidate_diag_json(&row));
+                extra.insert("targetTextChars".into(), json!(target.text_chars()));
+                extra.insert("targetFirstLineChars".into(), json!(target.first_line_chars()));
+                extra.insert("polls".into(), json!(polls));
+                extra.insert("observedChanges".into(), json!(observed_changes));
+                extra.insert("redrawn".into(), json!(redrawn));
+                if let Some(ms) = redraw_at_ms {
+                    extra.insert("redrawAtMs".into(), json!(ms));
+                }
+                extra.insert(
+                    "pty".into(),
+                    pty_delta_json(pty_start, self.output_stats(), now),
+                );
+                self.log_phase_detail(
+                    phase,
+                    Some("matched"),
+                    Some(started.elapsed()),
+                    None,
+                    None,
+                    None,
+                    Some(extra),
+                );
                 return Ok(row);
             }
             if now.duration_since(started) >= timeout {
+                let plain_before_esc = self.plain_output();
+                let final_stats = self.output_stats();
+                let (final_diag, final_cursor) = (inspection.diag, cursor);
                 let _ = self.send(b"\x1b");
                 let (outcome, reason) = if settled && evidence == Evidence::Different {
                     (
@@ -1019,7 +1346,7 @@ impl RewindTerminal {
                     )
                 } else if focus == Focus::Current
                     && observed.is_none()
-                    && is_no_rewindable_messages(&self.plain_output())
+                    && is_no_rewindable_messages(&plain_before_esc)
                 {
                     ("empty", "Antigravity 原生会话没有可回退的历史消息")
                 } else {
@@ -1028,17 +1355,88 @@ impl RewindTerminal {
                         "无法确认 Antigravity /rewind 面板的最后一条消息，未执行回退",
                     )
                 };
-                self.log_phase(
+                let mut extra = serde_json::Map::new();
+                extra.insert("expectedFocus".into(), json!(focus.as_str()));
+                extra.insert("targetTextChars".into(), json!(target.text_chars()));
+                extra.insert("targetFirstLineChars".into(), json!(target.first_line_chars()));
+                extra.insert("settled".into(), json!(settled));
+                extra.insert(
+                    "stableForMs".into(),
+                    json!(now.saturating_duration_since(changed_at).as_millis() as u64),
+                );
+                extra.insert(
+                    "evidence".into(),
+                    json!(if observed.is_some() {
+                        evidence.as_str()
+                    } else {
+                        "none"
+                    }),
+                );
+                extra.insert("evidenceDetail".into(), json!(evidence_detail));
+                if let (Some(first), Some(cur)) = (opened, observed.as_ref()) {
+                    extra.insert("sameEntry".into(), json!(first.same_entry(cur)));
+                }
+                if let Some(cur) = observed.as_ref() {
+                    extra.insert("candidate".into(), candidate_diag_json(cur));
+                } else if let Some(parsed) = parsed_other_focus {
+                    extra.insert("parsedOtherFocus".into(), parsed);
+                }
+                extra.insert("polls".into(), json!(polls));
+                extra.insert("observedChanges".into(), json!(observed_changes));
+                extra.insert("redrawn".into(), json!(redrawn));
+                if let Some(ms) = redraw_at_ms {
+                    extra.insert("redrawAtMs".into(), json!(ms));
+                }
+                extra.insert("pty".into(), pty_delta_json(pty_start, final_stats, now));
+                if let Some(rs) = redraw_pty_start {
+                    extra.insert("ptyAfterRedraw".into(), pty_delta_json(rs, final_stats, now));
+                }
+                extra.insert(
+                    "history".into(),
+                    json!({
+                        "everSawHeader": ever_saw_header,
+                        "everSawFooter": ever_saw_footer,
+                        "everSawEnterSelect": ever_saw_enter_select,
+                        "everSawEscCancel": ever_saw_esc_cancel,
+                        "everSawCurrent": ever_saw_current,
+                        "everSawSelectedCurrent": ever_saw_selected_current,
+                        "everSawRewindCmd": ever_saw_rewind_cmd,
+                        "everParsedCandidate": ever_parsed_candidate,
+                        "everSawWrongFocus": ever_saw_wrong_focus,
+                        "firstParseReject": first_parse_reject,
+                        "bestStage": best_stage,
+                    }),
+                );
+                extra.insert(
+                    "screen".into(),
+                    screen_diag_json(&final_diag, final_cursor),
+                );
+                extra.insert(
+                    "plainFlags".into(),
+                    json!({
+                        "recentPlainBytes": plain_before_esc.len(),
+                        "hasStatuslineError": plain_before_esc.contains("Statusline Error")
+                            || plain_before_esc.contains("Statusline error:"),
+                        "hasTrustPrompt": is_workspace_trust_prompt(&plain_before_esc),
+                        "hasNoRewindable": is_no_rewindable_messages(&plain_before_esc),
+                    }),
+                );
+                let poll_diag = self.snapshot_poll_diag(native_id);
+                self.log_phase_detail(
                     phase,
                     Some(outcome),
                     Some(started.elapsed()),
                     None,
                     Some(reason),
+                    Some(&poll_diag),
+                    Some(extra),
                 );
                 bail!("{reason}");
             }
             if !redrawn && now.duration_since(started) >= PICKER_REDRAW_AFTER {
                 // 缺帧时仅刷新画面，不再发方向键或回车；重绘后重新观察候选是否稳定。
+                redraw_at_ms = Some(now.duration_since(started).as_millis() as u64);
+                redraw_pty_start = Some(self.output_stats());
                 self.trigger_redraw_resize();
                 observed = None;
                 changed_at = Instant::now();
@@ -1054,16 +1452,32 @@ impl RewindTerminal {
         // 阶段 1：等待目标会话恢复并进入空闲可交互态（含带待审阅 Artifact 时的 `reviewing`）；
         // 若首次在 TUI 打开该目录触发信任提示，按确认继续。
         let init_started = Instant::now();
+        let init_pty_start = self.output_stats();
         let init_deadline = init_started + INIT_TIMEOUT;
         let mut trust_confirmed = false;
+        let mut init_snapshot_changes = 0u32;
+        let mut init_last_token: Option<String> = None;
+        let ready_agent_state;
         loop {
             if let Err(err) = self.check_alive("初始化", true) {
-                self.log_phase(
+                let (inspection, cursor) = self.inspect_screen();
+                let mut extra = serde_json::Map::new();
+                extra.insert("usesNativeSink".into(), json!(self.uses_native_sink));
+                extra.insert("trustConfirmed".into(), json!(trust_confirmed));
+                extra.insert("snapshotChanges".into(), json!(init_snapshot_changes));
+                extra.insert(
+                    "pty".into(),
+                    pty_delta_json(init_pty_start, self.output_stats(), Instant::now()),
+                );
+                extra.insert("screen".into(), screen_diag_json(&inspection.diag, cursor));
+                self.log_phase_detail(
                     "init",
                     Some("failed"),
                     Some(init_started.elapsed()),
                     None,
                     Some("AGY 后台 TUI 在初始化阶段退出或回调失败"),
+                    None,
+                    Some(extra),
                 );
                 return Err(err);
             }
@@ -1081,7 +1495,11 @@ impl RewindTerminal {
                 }
                 trust_confirmed = true;
             }
-            let init_diag = if let Some((value, _)) = self.snapshot() {
+            let init_diag = if let Some((value, token)) = self.snapshot() {
+                if init_last_token.as_deref() != Some(token.as_str()) {
+                    init_last_token = Some(token);
+                    init_snapshot_changes = init_snapshot_changes.saturating_add(1);
+                }
                 let conv = value["conversation_id"].as_str().unwrap_or("");
                 let tool_pending = value["tool_confirmation_pending"] == true;
                 if is_rewind_ready_agent_state(&value) && conv == native_id {
@@ -1095,6 +1513,7 @@ impl RewindTerminal {
                         );
                         bail!("Antigravity 原生会话存在待确认工具操作，无法执行 /rewind");
                     }
+                    ready_agent_state = sanitized_agent_state(&value);
                     break;
                 }
                 RewindPollDiag {
@@ -1111,44 +1530,133 @@ impl RewindTerminal {
                 RewindPollDiag::default()
             };
             if Instant::now() >= init_deadline {
-                self.log_phase_with_diag(
+                let (inspection, cursor) = self.inspect_screen();
+                let mut extra = serde_json::Map::new();
+                extra.insert("usesNativeSink".into(), json!(self.uses_native_sink));
+                extra.insert("trustConfirmed".into(), json!(trust_confirmed));
+                extra.insert("snapshotChanges".into(), json!(init_snapshot_changes));
+                extra.insert(
+                    "pty".into(),
+                    pty_delta_json(init_pty_start, self.output_stats(), Instant::now()),
+                );
+                extra.insert("screen".into(), screen_diag_json(&inspection.diag, cursor));
+                self.log_phase_detail(
                     "init",
                     Some("timeout"),
                     Some(init_started.elapsed()),
                     None,
                     Some("等待 Antigravity 会话就绪超时"),
                     Some(&init_diag),
+                    Some(extra),
                 );
                 bail!("等待 Antigravity 会话就绪超时，未能执行 /rewind");
             }
             std::thread::sleep(self.poll_interval());
         }
+        let init_elapsed = init_started.elapsed();
+        {
+            let mut extra = serde_json::Map::new();
+            extra.insert("usesNativeSink".into(), json!(self.uses_native_sink));
+            extra.insert("trustConfirmed".into(), json!(trust_confirmed));
+            extra.insert("agentState".into(), json!(ready_agent_state));
+            extra.insert("snapshotChanges".into(), json!(init_snapshot_changes));
+            extra.insert(
+                "pty".into(),
+                pty_delta_json(init_pty_start, self.output_stats(), Instant::now()),
+            );
+            self.log_phase_detail(
+                "init",
+                Some("ready"),
+                Some(init_elapsed),
+                None,
+                None,
+                None,
+                Some(extra),
+            );
+        }
 
         // 阶段 2：等待主输入区横线就绪（最多 150ms）后发送 `/rewind`，替代无条件 200ms 干等。
         let picker_started = Instant::now();
         let prompt_ready_deadline = picker_started + Duration::from_millis(150);
+        let mut prompt_bar_ready = false;
         while Instant::now() < prompt_ready_deadline {
             if self.plain_output().contains("────") {
+                prompt_bar_ready = true;
                 std::thread::sleep(Duration::from_millis(40));
                 break;
             }
             std::thread::sleep(self.poll_interval());
         }
-        if self.candidate().is_some() {
+        let prompt_wait_elapsed = picker_started.elapsed();
+        let (before_send_inspection, before_send_cursor) = self.inspect_screen();
+        if before_send_inspection.candidate.is_some() {
+            let mut extra = serde_json::Map::new();
+            extra.insert("promptBarReady".into(), json!(prompt_bar_ready));
+            extra.insert(
+                "promptWaitMs".into(),
+                json!(prompt_wait_elapsed.as_millis() as u64),
+            );
+            extra.insert(
+                "screen".into(),
+                screen_diag_json(&before_send_inspection.diag, before_send_cursor),
+            );
+            self.log_phase_detail(
+                "send_rewind",
+                Some("unexpected_picker"),
+                Some(prompt_wait_elapsed),
+                None,
+                Some("无法确认 Antigravity 处于命令输入状态，未执行回退"),
+                None,
+                Some(extra),
+            );
             bail!("无法确认 Antigravity 处于命令输入状态，未执行回退");
         }
         self.clear_output();
         if let Err(err) = self.send(b"\x15/rewind\r") {
-            self.log_phase(
+            let mut extra = serde_json::Map::new();
+            extra.insert("promptBarReady".into(), json!(prompt_bar_ready));
+            extra.insert(
+                "promptWaitMs".into(),
+                json!(prompt_wait_elapsed.as_millis() as u64),
+            );
+            self.log_phase_detail(
                 "open_picker",
                 Some("failed"),
                 Some(picker_started.elapsed()),
                 None,
                 Some("发送 /rewind 指令失败"),
+                None,
+                Some(extra),
             );
             return Err(err);
         }
-        let opened = self.wait_for_candidate(&target, None)?;
+        {
+            let stats = self.output_stats();
+            let mut extra = serde_json::Map::new();
+            extra.insert("promptBarReady".into(), json!(prompt_bar_ready));
+            extra.insert(
+                "promptWaitMs".into(),
+                json!(prompt_wait_elapsed.as_millis() as u64),
+            );
+            extra.insert(
+                "screen".into(),
+                screen_diag_json(&before_send_inspection.diag, before_send_cursor),
+            );
+            extra.insert(
+                "pty".into(),
+                pty_delta_json(init_pty_start, stats, Instant::now()),
+            );
+            self.log_phase_detail(
+                "send_rewind",
+                Some("sent"),
+                Some(picker_started.elapsed()),
+                None,
+                None,
+                None,
+                Some(extra),
+            );
+        }
+        let opened = self.wait_for_candidate(native_id, &target, None)?;
 
         // 阶段 3：上移一次选中最后一条用户消息，核对光标已离开 `> (current)` 且命中目标消息后再回车确认。
         let select_started = Instant::now();
@@ -1163,12 +1671,12 @@ impl RewindTerminal {
             );
             return Err(err);
         }
-        let selected = self.wait_for_candidate(&target, Some(&opened))?;
+        let selected = self.wait_for_candidate(native_id, &target, Some(&opened))?;
 
         // 阶段 4：排空在途旧回调后回车确认官方 `/rewind`，通过严格更新的 statusLine 与稳态窗口区分原位回退与单轮清空。
         let confirm_started = Instant::now();
-        let before_confirm = match self.drain_inflight_callbacks() {
-            Ok(token) => token,
+        let (before_confirm, drain_snapshot_changes) = match self.drain_inflight_callbacks() {
+            Ok(result) => result,
             Err(err) => {
                 self.log_phase(
                     "confirm",
@@ -1180,14 +1688,35 @@ impl RewindTerminal {
                 return Err(err);
             }
         };
+        let drain_elapsed = confirm_started.elapsed();
         // 用户要求：即使之前选中过目标，排空回调期间光标或文字发生变化也不得按确认回车。
-        if self.candidate().as_ref() != Some(&selected) {
+        let (recheck_inspection, recheck_cursor) = self.inspect_screen();
+        if recheck_inspection.candidate.as_ref() != Some(&selected) {
             let _ = self.send(b"\x1b");
             let reason = "无法再次确认 Antigravity /rewind 选中的末条消息，未执行回退";
-            self.log_phase("confirm", Some("unconfirmed"), Some(confirm_started.elapsed()), None, Some(reason));
+            let mut extra = serde_json::Map::new();
+            extra.insert("drainMs".into(), json!(drain_elapsed.as_millis() as u64));
+            extra.insert("drainSnapshotChanges".into(), json!(drain_snapshot_changes));
+            extra.insert(
+                "screen".into(),
+                screen_diag_json(&recheck_inspection.diag, recheck_cursor),
+            );
+            if let Some(parsed) = recheck_inspection.candidate.as_ref() {
+                extra.insert("candidate".into(), candidate_diag_json(parsed));
+            }
+            self.log_phase_detail(
+                "confirm",
+                Some("unconfirmed"),
+                Some(confirm_started.elapsed()),
+                None,
+                Some(reason),
+                None,
+                Some(extra),
+            );
             bail!("{reason}");
         }
         self.clear_output();
+        let confirm_pty_start = self.output_stats();
         if let Err(err) = self.send(b"\r") {
             self.log_phase(
                 "confirm",
@@ -1197,6 +1726,24 @@ impl RewindTerminal {
                 Some("发送 /rewind 确认回车失败"),
             );
             return Err(err);
+        }
+        {
+            let mut extra = serde_json::Map::new();
+            extra.insert("drainMs".into(), json!(drain_elapsed.as_millis() as u64));
+            extra.insert("drainSnapshotChanges".into(), json!(drain_snapshot_changes));
+            extra.insert(
+                "beforeConfirmHasToken".into(),
+                json!(before_confirm.is_some()),
+            );
+            self.log_phase_detail(
+                "confirm_sent",
+                Some("sent"),
+                Some(confirm_started.elapsed()),
+                None,
+                None,
+                None,
+                Some(extra),
+            );
         }
         let confirm_deadline = Instant::now() + CONFIRM_TIMEOUT;
         let settle_window = self.in_place_settle_window();
@@ -1279,25 +1826,47 @@ impl RewindTerminal {
                 }
             };
             if Instant::now() >= confirm_deadline {
-                self.log_phase_with_diag(
+                let (inspection, cursor) = self.inspect_screen();
+                let mut extra = serde_json::Map::new();
+                extra.insert("redrawAttempts".into(), json!(redraw_attempts));
+                extra.insert(
+                    "pty".into(),
+                    pty_delta_json(confirm_pty_start, self.output_stats(), Instant::now()),
+                );
+                extra.insert("screen".into(), screen_diag_json(&inspection.diag, cursor));
+                self.log_phase_detail(
                     "confirm",
                     Some("timeout"),
                     Some(confirm_started.elapsed()),
                     None,
                     Some("等待 Antigravity /rewind 完成确认超时"),
                     Some(&confirm_diag),
+                    Some(extra),
                 );
                 bail!("等待 Antigravity /rewind 完成确认超时；请核对工作区文件与会话状态后再试");
             }
             std::thread::sleep(self.poll_interval());
         };
         // 必须在进入 Drop 收尾前落盘结果已确定日志，便于后续排查是否卡在回退生效后的收尾阶段。
-        self.log_phase(
+        let mut outcome_extra = serde_json::Map::new();
+        outcome_extra.insert("usesNativeSink".into(), json!(self.uses_native_sink));
+        outcome_extra.insert(
+            "confirmMs".into(),
+            json!(confirm_started.elapsed().as_millis() as u64),
+        );
+        outcome_extra.insert("confirmRedrawAttempts".into(), json!(redraw_attempts));
+        outcome_extra.insert(
+            "pty".into(),
+            pty_delta_json(confirm_pty_start, self.output_stats(), Instant::now()),
+        );
+        self.log_phase_detail(
             "outcome_determined",
             Some(outcome.as_log_str()),
             Some(execute_started.elapsed()),
             None,
             None,
+            None,
+            Some(outcome_extra),
         );
 
         match outcome {
@@ -1994,5 +2563,67 @@ if ($k.Key -eq 'Enter') {
             std::fs::read_to_string(&quota_file).unwrap(),
             r#"{"quota":100}"#
         );
+    }
+
+    #[test]
+    fn picker_inspection_reports_sanitized_reject_reasons_without_user_text() {
+        let secret = "SECRET-USER-PAYLOAD-987654";
+        let ok_screen = test_panel(false, secret);
+        let inspected = Candidate::inspect(&ok_screen);
+        assert_eq!(inspected.diag.parse_reject, "ok");
+        assert!(inspected.diag.has_header_anywhere);
+        assert!(inspected.diag.has_footer);
+        assert!(inspected.diag.has_current_anywhere);
+        assert!(inspected.diag.has_selected_current);
+        assert!(inspected.diag.has_pagination_bracket);
+        assert_eq!(inspected.diag.pagination_range_end, Some(54));
+        assert_eq!(inspected.diag.pagination_total, Some(54));
+        let candidate = inspected.candidate.expect("有效面板应解析出候选");
+        assert_eq!(
+            Target::new(secret).compare_detailed(&candidate),
+            (Evidence::Matches, "exact_text")
+        );
+        assert_eq!(
+            Target::new("DIFFERENT-PAYLOAD").compare_detailed(&candidate),
+            (Evidence::Different, "text_mismatch")
+        );
+        let screen_json = screen_diag_json(&inspected.diag, (12, 4)).to_string();
+        let candidate_json = candidate_diag_json(&candidate).to_string();
+        assert!(!screen_json.contains(secret));
+        assert!(!candidate_json.contains(secret));
+
+        // 1. 尚停留在主输入区（含未执行的 /rewind）
+        let stuck_input = "────────────────\n> /rewind\n────────────────\nelves-rewind";
+        let stuck = Candidate::inspect(stuck_input);
+        assert!(stuck.candidate.is_none());
+        assert_eq!(stuck.diag.parse_reject, "no_footer");
+        assert!(stuck.diag.has_rewind_cmd);
+        assert_eq!(stuck.diag.prompt_bar_rows, 2);
+        assert!(stuck.diag.has_statusline_marker);
+        assert_eq!(stuck.diag.last_non_empty_row_kind, "statusline");
+
+        // 2. 底栏下方出现主提示符
+        let after_prompt = Candidate::inspect(&format!("{ok_screen}\n> new prompt"));
+        assert!(after_prompt.candidate.is_none());
+        assert_eq!(after_prompt.diag.parse_reject, "prompt_after_footer");
+        assert!(after_prompt.diag.prompt_after_footer_row.is_some());
+
+        // 3. 分页不在最后一页或分页格式不匹配
+        let not_last = Candidate::inspect(&ok_screen.replace("50-54 of 54", "49-53 of 54"));
+        assert_eq!(not_last.diag.parse_reject, "pagination_not_last_page");
+        assert_eq!(not_last.diag.pagination_range_end, Some(53));
+        assert_eq!(not_last.diag.pagination_total, Some(54));
+
+        let bad_page = Candidate::inspect(&ok_screen.replace("[50-54 of 54 items]", "[page 5/5]"));
+        assert_eq!(bad_page.diag.parse_reject, "invalid_pagination_format");
+
+        // 4. 缺时间行导致比对返回 Incomplete("no_age")
+        let no_age = Candidate::inspect(&test_panel(true, secret).replace("    (1m ago)", ""));
+        if let Some(row) = no_age.candidate {
+            assert_eq!(
+                Target::new(secret).compare_detailed(&row),
+                (Evidence::Incomplete, "no_age")
+            );
+        }
     }
 }
