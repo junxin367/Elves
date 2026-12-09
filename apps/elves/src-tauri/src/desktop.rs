@@ -187,6 +187,8 @@ struct ClientState {
     navigation_id: AtomicU64,
     titlebar_theme: Mutex<HashMap<String, ThemeSnapshot>>,
     unread_badge: Mutex<Option<u32>>,
+    // 按窗口标签记录子 WebView2 最近一次同步的可见状态，避免普通拖动缩放反复调用 SetIsVisible。
+    content_webview_visible: Mutex<HashMap<String, bool>>,
     session_windows: Mutex<HashMap<String, SessionWindow>>,
     window_sequence: AtomicU64,
     cache: Arc<ResourceCache>,
@@ -905,14 +907,63 @@ fn client_unread_badge(
     Ok(())
 }
 
+/// 同步 `add_child` 挂载的子 WebView2 可见性：
+/// Tauri 2 的 `Window::hide()` 仅隐藏宿主 Win32 HWND，不会向子 WebView2 转发 `ICoreWebView2Controller::SetIsVisible(false)`，
+/// 导致主窗口收进托盘或窗口最小化后 Chromium 合成器、CSS 动画与前台轮询永不休眠、持续消耗核显 3D 与 CPU。
+/// 这里仅同步 WebView2 可见性（不调用 `TrySuspend`），让渲染/合成立即休眠并触发 `document.hidden`，
+/// 同时保留后台 60s 轻量托盘未读角标轮询与实时事件通道正常工作。
+fn sync_content_webview_visibility(window: &tauri::Window, visible: bool) {
+    let label = window.label();
+    let app = window.app_handle();
+    let Some(content) = app.get_webview(&content_label(label)) else {
+        return;
+    };
+    let state = app.state::<ClientState>();
+    let previous = {
+        let mut map = state.content_webview_visible.lock().unwrap();
+        let prev = map.get(label).copied();
+        if prev == Some(visible) {
+            return;
+        }
+        map.insert(label.to_owned(), visible);
+        prev
+    };
+    let result = if visible {
+        content.show()
+    } else {
+        content.hide()
+    };
+    if result.is_err() {
+        let mut map = state.content_webview_visible.lock().unwrap();
+        match previous {
+            Some(prev) => {
+                map.insert(label.to_owned(), prev);
+            }
+            None => {
+                map.remove(label);
+            }
+        }
+    }
+}
+
 fn show_window(app: &tauri::AppHandle) {
     if app.state::<ClientState>().lifecycle.is_exiting() {
         return;
     }
     if let Some(window) = app.get_window(WINDOW_LABEL) {
-        let _ = window.unminimize();
-        let _ = window.show();
+        // 先尽早唤醒子 WebView2 合成器，再按是否最小化安排恢复与布局顺序，避免唤回首帧闪现父窗口空白底板，
+        // 同时仅在确为最小化时调用 unminimize，避免最大化收进托盘唤回触发 tao 冗余闪切。
+        sync_content_webview_visibility(&window, true);
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = layout_webviews(&window);
+        } else {
+            let _ = layout_webviews(&window);
+            let _ = window.show();
+        }
         let _ = window.set_focus();
+        restore_content_focus(&window);
         // 收进托盘期间可能已更新未读数；重新显示任务栏按钮时恢复最后确认的角标。
         let count = *app.state::<ClientState>().unread_badge.lock().unwrap();
         if let Some(count) = count
@@ -1154,7 +1205,9 @@ fn restore_window(window: &tauri::Window, settings: &Settings) -> tauri::Result<
         // 调试验收可隐藏独立测试窗口，避免打断用户的实际会话；发布版不启用此入口。
         return Ok(());
     }
-    window.show()
+    sync_content_webview_visibility(window, true);
+    window.show()?;
+    Ok(())
 }
 
 fn layout_webviews(window: &tauri::Window) -> tauri::Result<()> {
@@ -1814,10 +1867,12 @@ fn hide_and_close_client_windows(app: &tauri::AppHandle) {
     if let Some(window) = app.get_window(WINDOW_LABEL) {
         remember_window(&window, true);
         let _ = window.hide();
+        sync_content_webview_visibility(&window, false);
     }
     for (label, window) in app.windows() {
         if label != WINDOW_LABEL {
             let _ = window.hide();
+            sync_content_webview_visibility(&window, false);
             let _ = window.close();
         }
     }
@@ -2912,6 +2967,13 @@ fn create_client_window(
     window.on_window_event(move |event| match event {
         WindowEvent::Moved(_) if main => remember_window(&event_window, false),
         WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            let minimized = event_window.is_minimized().unwrap_or(false);
+            let window_visible = event_window.is_visible().unwrap_or(false);
+            if minimized {
+                sync_content_webview_visibility(&event_window, false);
+            } else if window_visible {
+                sync_content_webview_visibility(&event_window, true);
+            }
             let _ = layout_webviews(&event_window);
             if main {
                 remember_window(&event_window, false);
@@ -2920,6 +2982,11 @@ fn create_client_window(
         WindowEvent::Focused(active) => {
             app_bar::set_active(&event_window, *active);
             if *active {
+                if event_window.is_visible().unwrap_or(false)
+                    && !event_window.is_minimized().unwrap_or(false)
+                {
+                    sync_content_webview_visibility(&event_window, true);
+                }
                 restore_content_focus(&event_window);
             }
         }
@@ -2948,13 +3015,21 @@ fn create_client_window(
             let app = event_window.app_handle();
             if !app.state::<ClientState>().lifecycle.is_exiting() {
                 // 主窗口关闭继续收进托盘；独立窗口关闭只销毁自身，不停止后台会话，也不改主窗口位置。
+                // 先隐藏顶层窗口再通知子 WebView2 SetIsVisible(false)：避免先撤走 WebView Surface 闪现空白底板，
+                // 且 SW_HIDE 不触发 WM_SIZE 或 Focused(true)，不会反向恢复可见态。
                 api.prevent_close();
                 remember_window(&event_window, true);
                 let _ = event_window.hide();
+                sync_content_webview_visibility(&event_window, false);
             }
         }
         WindowEvent::Destroyed if !main => {
             let state = event_window.app_handle().state::<ClientState>();
+            state
+                .content_webview_visible
+                .lock()
+                .unwrap()
+                .remove(event_window.label());
             state
                 .session_windows
                 .lock()
@@ -3100,6 +3175,7 @@ pub fn run(
                 navigation_id: AtomicU64::new(0),
                 titlebar_theme: Mutex::new(HashMap::new()),
                 unread_badge: Mutex::new(None),
+                content_webview_visible: Mutex::new(HashMap::new()),
                 session_windows: Mutex::new(HashMap::new()),
                 window_sequence: AtomicU64::new(1),
                 cache: cache.clone(),

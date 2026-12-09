@@ -99,18 +99,32 @@ function installPromptFocusTracking() {
     if (!getMainPaneRef("prompt")?.contains(event.target)) promptFocusSnapshot = null;
   }, true);
 }
-function resumePage() {
+let resumedFromLeaveVisible = false;
+function resumePage({ fromVisibility = false } = {}) {
   const wasLeaving = pageLeaving;
   setPageLeaving(false);
   if (typeof setConnectionWasReconnectingBeforeHide === "function") setConnectionWasReconnectingBeforeHide(false);
   recordRuntimeDiagnostic("page.resume");
   if (!session) { retryConnectionRecovery(); return; }
   if (!wasLeaving) return;
+  if (!fromVisibility && !document.hidden) resumedFromLeaveVisible = true;
   refreshCachedCatalogs();
+  syncClaudeUsage();
+  syncComposerMetrics();
+  syncActivityTimer();
   syncGoalLiveTimer();
   if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(true);
-  startConnectionPoll(session.device.id);
+  scheduleRelatedSessionCheck();
   scheduleRelatedOperationCheck();
+  startConnectionPoll(session.device.id);
+  const networkOnline = typeof isNetworkOnline === "function"
+    ? isNetworkOnline()
+    : globalThis.navigator?.onLine !== false;
+  if (!networkOnline) {
+    setConnection(false);
+    stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: false, immediate: true });
+    return;
+  }
   ensureStream({ suppressErrors: wasLeaving });
   void withRecoveryErrorSilence(() => refreshConnectedSession())
     .catch(() => {}).finally(drainPendingNotificationOpen);
@@ -372,8 +386,15 @@ export function installPageLifecycle() {
       showConnectionRecovery(new TypeError("网络已离线"));
     }
   });
+  const syncPageHiddenAttribute = (forceHidden = null) => {
+    const dataset = document?.documentElement?.dataset;
+    if (dataset) dataset.pageHidden = (forceHidden === null ? document.hidden : forceHidden) ? "true" : "false";
+  };
+  syncPageHiddenAttribute();
   document.addEventListener("visibilitychange", () => {
+    syncPageHiddenAttribute();
     if (document.hidden) {
+      resumedFromLeaveVisible = false;
       stopCatalogRefresh();
       rememberPromptFocus();
       resetClaudeUsage();
@@ -408,7 +429,8 @@ export function installPageLifecycle() {
     syncClientUnreadBadge();
     recordRuntimeDiagnostic("page.visible");
     restorePromptFocus();
-    if (pageLeaving) { resumePage(); return; }
+    if (pageLeaving) { resumedFromLeaveVisible = false; resumePage({ fromVisibility: true }); return; }
+    if (resumedFromLeaveVisible) { resumedFromLeaveVisible = false; return; }
     const wasReconnectingBeforeHide = typeof connectionWasReconnectingBeforeHide === "boolean"
       && connectionWasReconnectingBeforeHide;
     if (typeof setConnectionWasReconnectingBeforeHide === "function") setConnectionWasReconnectingBeforeHide(false);
@@ -445,7 +467,7 @@ export function installPageLifecycle() {
     }
     retryConnectionRecovery({ suppressStreamErrors: true });
   });
-  window.addEventListener("pagehide", suspendPage);
+  window.addEventListener("pagehide", () => { resumedFromLeaveVisible = false; syncPageHiddenAttribute(true); suspendPage(); });
   window.addEventListener("blur", () => { rememberPromptFocus(); finishQueueDrag(); });
   window.addEventListener("focus", restorePromptFocus);
   window.addEventListener("beforeunload", () => {
@@ -453,7 +475,7 @@ export function installPageLifecycle() {
     // 导航可能被取消或交给 App 内置浏览器；只有 pagehide 才表示当前文档真正离开。
     rememberPageInputs();
   });
-  window.addEventListener("pageshow", resumePage);
+  window.addEventListener("pageshow", () => { syncPageHiddenAttribute(); resumePage(); });
   window.addEventListener("popstate", event => {
     if (!session) return;
     // 用户要求（UI-008）：popstate 在 window 上按注册顺序触发，先同步手机子智能体列表整页的挂起/恢复状态，

@@ -1993,7 +1993,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 @keyframes thinking-bulb-core{0%,100%{opacity:.16;transform:scale(.86)}50%{opacity:.56;transform:scale(1.06)}}
 @keyframes thinking-bulb-spark{0%,100%{opacity:.24}50%{opacity:.95}}
 @keyframes terminal-cursor-pulse{0%,100%{opacity:.16}45%,65%{opacity:1}}
-@keyframes globe-meridian-scan{0%{stroke-dashoffset:0;opacity:.42}50%{opacity:1}100%{stroke-dashoffset:-28;opacity:.42}}
+/* 避免动画 stroke-dashoffset 触发每帧主线程 SVG 路径重光栅化，保留虚线造型并改为纯 opacity 合成器呼吸。 */
+@keyframes globe-meridian-scan{0%,100%{opacity:.38}50%{opacity:1}}
 @keyframes search-lens-glint{0%,100%{opacity:.24;transform:scale(.82)}50%{opacity:.96;transform:scale(1.08)}}
 @keyframes tool-mod-pulse-a{0%,100%{opacity:.4}50%{opacity:1}}
 @keyframes tool-mod-pulse-b{0%,100%{opacity:1}50%{opacity:.4}}
@@ -2787,9 +2788,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .ui-icon .session-tools-background-task{display:none}
 .session-tools-trigger.has-background-tasks .session-tools-upper-right{display:none}
 .session-tools-trigger.has-background-tasks .session-tools-background-task{display:inline;color:var(--accent-indicator);animation:session-background-breathe 2s ease-in-out infinite}
+/* 遵循 DESIGN.md 第 33 条改用纯 opacity 合成器呼吸，避免每帧触发 drop-shadow / brightness 滤镜 Shader Pass。 */
 @keyframes session-background-breathe{
-  0%,100%{filter:brightness(1) drop-shadow(0 0 0 transparent)}
-  50%{filter:brightness(1.35) drop-shadow(0 0 .6px var(--accent-indicator))}
+  0%,100%{opacity:.58}
+  50%{opacity:1}
 }
 @media(prefers-reduced-motion:reduce){.session-tools-trigger.has-background-tasks .session-tools-background-task{animation:none}}
 .session-tools-menu-dismiss{position:fixed;inset:0;z-index:calc(var(--layer-menu) - 1);background:transparent}
@@ -3044,8 +3046,11 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
    标题、路径字号及两行间距共用下列规则，随全局字号放大；手机断点须同步核对，分支标签不能额外撑高路径行。
    用户要求 Android 全屏沉浸态下顶部栏保持原有避让系统状态栏的位置（不可被后续 padding-block/min-height 覆盖掉 --safe-area-top），
    并为顶部栏背景色增加透明度（72% 主题底色 + 轻模糊），兼顾背景图透出与状态栏/按钮可读性。 */
-.session-tools-heading{min-height:52px;padding-block:6px;background:color-mix(in srgb,var(--bg) 72%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
-.conversation-header{min-height:calc(52px + var(--safe-area-top));padding-top:calc(6px + var(--safe-area-top));padding-bottom:6px;background:color-mix(in srgb,var(--bg) 72%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+/* 顶栏位于独立 flex 槽中（不浮于滚动正文上方），仅在开启自定义背景图（data-has-background="true"）时
+   启用全宽 backdrop-filter 高斯模糊；无背景图时省去默认 blur(10px)，视觉一致且消除每帧 3D 模糊 Shader 开销。 */
+.session-tools-heading{min-height:52px;padding-block:6px;background:color-mix(in srgb,var(--bg) 72%,transparent)}
+.conversation-header{min-height:calc(52px + var(--safe-area-top));padding-top:calc(6px + var(--safe-area-top));padding-bottom:6px;background:color-mix(in srgb,var(--bg) 72%,transparent)}
+:root[data-has-background="true"] .session-tools-heading,:root[data-has-background="true"] .conversation-header{backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
 .thread-heading,.session-tools-heading-copy{gap:5px}
 .thread-title-line,.thread-heading strong,.session-tools-heading h1{font-size:1rem;line-height:normal}
 .thread-heading>span,.session-tools-heading-path,.session-tools-heading-location{font-size:.71429rem}
@@ -4733,3 +4738,12 @@ body{font-weight:var(--ui-font-weight,400)}
   .quote-selection-toolbar,.quote-preview-popover,.quote-pill,.message-quote-line,.message-quote-chip{transition:none}
   .quote-locate-pulse{animation:none}
 }
+/* 渲染性能与后台休眠隔离：
+ * 1) 将流光文字（@property background-position）与运行态小型 SVG 图标槽隔离到独立小合成/绘制边界，
+ *    防止单行流光或 16px 旋转图标每帧向上污染整个 .messages / .sidebar-content 滚动纹理层；
+ *    图标槽不使用 contain:paint 以保留星轨彗星 overflow:visible 外扩柔光晕；
+ * 2) 页面不可见（data-page-hidden="true"，配合桌面端 SetIsVisible(false) 与浏览器切后台）兜底暂停全部 CSS 动画。 */
+:is(.command-group-title,.thinking-status,.tool-description).working-label{contain:style paint;transform:translateZ(0)}
+.transcript-event-label.working-label{transform:translateZ(0)}
+.thread-state.active,.workspace-reader-tab-icon.active,.session-related-menu-state.active,.tool-state.is-active,.command-group.running>.command-group-summary>.command-group-state,.subagent-item.running>.subagent-icon{transform:translateZ(0);isolation:isolate}
+:root[data-page-hidden="true"] *,:root[data-page-hidden="true"] *::before,:root[data-page-hidden="true"] *::after,:root[data-page-hidden="true"] .thread-state.active .session-active-rotor,:root[data-page-hidden="true"] .workspace-reader-tab-icon.active .session-active-rotor{animation-play-state:paused!important}

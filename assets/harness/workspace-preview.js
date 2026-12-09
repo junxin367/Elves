@@ -246,7 +246,15 @@ function startPreviewPage() {
       if (version === generation) showError(controller.signal.aborted ? "读取超时，请检查网络后重试。" : error.message);
     } finally { clearTimeout(timeout); }
   }
-  // 独立文件预览窗口未挂载主页面 global-input.js，补充输入模态仲裁（与 global-input.js 一致）、统一文本右键菜单及点击外部、Esc 收起弹层。
+  // 独立文件预览窗口未挂载主页面 global-input.js 与 page-lifecycle.js，补充隐藏态动画暂停同步、输入模态仲裁、统一文本右键菜单及点击外部、Esc 收起弹层。
+  const syncPageHiddenAttribute = (forceHidden = null) => {
+    const dataset = document?.documentElement?.dataset;
+    if (dataset) dataset.pageHidden = (forceHidden === null ? document.hidden : forceHidden) ? "true" : "false";
+  };
+  syncPageHiddenAttribute();
+  document.addEventListener("visibilitychange", () => syncPageHiddenAttribute());
+  window.addEventListener("pagehide", () => syncPageHiddenAttribute(true));
+  window.addEventListener("pageshow", () => syncPageHiddenAttribute());
   document.documentElement.dataset.inputModality = "pointer";
   const isTextEditableTarget = target => {
     if (!target || typeof target !== "object") return false;

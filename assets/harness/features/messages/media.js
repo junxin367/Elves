@@ -265,7 +265,8 @@ function unwrapStreamFadeSpans(root) {
 // 跳过代码块 <pre>、按钮与系统减少动态效果模式，并在单帧新增段过多时退化为整段单 span 防低端机 DOM 膨胀。
 function applyStreamWordFadeIn(root, prevPlainLen) {
   const reduced = typeof prefersReducedMotion === "function" && prefersReducedMotion();
-  if (!root || reduced || typeof document.createTreeWalker !== "function") return false;
+  const hidden = typeof document !== "undefined" && document.hidden === true;
+  if (!root || reduced || hidden || typeof document.createTreeWalker !== "function") return false;
   if (root.matches?.(".code-block") || root.querySelector?.("pre")) return false;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const targets = [];

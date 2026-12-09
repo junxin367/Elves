@@ -753,10 +753,12 @@ export function scheduleRelatedMenuRefresh(event, { suppressReadRefresh = false 
   if (suppressReadRefresh && event.method === "remote/sidebarChanged") return;
   const relevant = sessionMenu?.invalidate(event.method === "thread/deleted" ? null : id, params.parentThreadId);
   const { selectedId } = readMainSessionState();
-  if (!relevant || relatedSessionView || !selectedId || !connected || relatedMenuTimer) return;
+  if (!relevant || relatedSessionView || !selectedId || !connected || relatedMenuTimer
+      || (typeof document !== "undefined" && document.hidden)) return;
   const scope = privateInputScope(session), parent = selectedId;
   setRelatedMenuTimer(setTimeout(() => {
     setRelatedMenuTimer(null);
+    if (typeof document !== "undefined" && document.hidden) return;
     if (scope === privateInputScope(session) && readMainSessionState().selectedId === parent && !relatedSessionView)
       void Promise.resolve(sessionMenu.refresh({ background: true })).catch(() => {});
   }, 450));
