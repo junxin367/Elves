@@ -712,7 +712,8 @@ test("缓存倒计时在总 Token 后显示，满一分钟用分钟，到期隐�
   c.syncComposerMetrics(); h.complete(0, { cacheRemainingMs: 59_000, cacheObservedAtMs: 12,
     cacheExpirySource: "response" }); await h.flush();
   assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M  缓存 59秒");
-  assert.match(h.node.children.at(-1).title, /响应缓存明细估算/);
+  assert.equal(h.node.children.at(-1).title, undefined, "底栏缓存项不写入 title，不弹出悬停气泡");
+  assert.match(h.node.children.at(-1).attributes["aria-label"], /响应缓存明细估算/);
   const tick = () => {
     const id = c.composerMetricsState.cacheTimer, task = h.timers.get(id);
     h.timers.delete(id); h.advance(task.delay); task.callback();

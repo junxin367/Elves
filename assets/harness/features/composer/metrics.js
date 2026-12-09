@@ -428,7 +428,8 @@ export function composerMetricsDetail(metrics, timings) {
       : typeof value === "number" && Number.isFinite(value));
   if (!fields.length && !totals.length && !timingFields.length) return null;
   const accessible = (label, row) => `${label} ${Number.isSafeInteger(row?.tokens) ? formatExactTokenCount(row.tokens) : "—"} Token，费用 ${composerMetricsFee(row?.costUsd)}`;
-  const model = billing.models.join(" · ") || "Token 统计";
+  // 用户要求（2026-12-09）：同轮调用多个模型时以 " / " 拼接展示。
+  const model = billing.models.join(" / ") || "Token 统计";
   const structureKey = JSON.stringify([
     metrics.turnId, model, fields, totals,
     timingFields.map(([label, value]) => [label, label === "本轮耗时" ? null : value])
@@ -546,8 +547,8 @@ export function renderComposerMetrics() {
     }
     if (cache) {
       const group = element("span", "composer-metric-group", "缓存 ");
+      // 用户要求（2026-12-09）：删除底栏缓存项悬停气泡弹窗，不再写入 DOM title，估算依据仅保留在无障碍 aria-label 中。
       const basis = { response: "响应缓存明细", request: "请求缓存配置", "model-default": "模型默认规则" }[value.cacheExpirySource] || "已有缓存证据";
-      group.title = `缓存剩余时间按${basis}估算，实际可用性由上游决定。`;
       group.setAttribute("aria-label", `${cache.label}，按${basis}估算`);
       // 切换分/秒时使用独立数字记录，避免 1 分变为 59 秒被当作缓存时间增加。
       group.append(number(`cache-${cache.unit}`, cache.amount), element("span", "", cache.unit)); groups.push(group);

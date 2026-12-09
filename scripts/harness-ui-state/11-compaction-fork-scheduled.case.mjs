@@ -2837,6 +2837,11 @@ test("Token 明细按双列显示整串数量与金额，汇总行同排显示�
   content.render(pinned, true);
   assert.equal(pinned.textContent, root.textContent);
   assert.equal(flatten(pinned).filter(node => node.tag === "button").length, 0);
+  // 同轮调用多模型时标题使用 " / " 拼接。
+  const multiModelRoot = c.element("div", "");
+  c.composerMetricsDetail(c.normalizeComposerMetrics(h.value({ billing: { ...billing, models: ["model-a", "model-b"] } })), [])
+    .render(multiModelRoot);
+  assert.equal(multiModelRoot.children[0].children[0].textContent, "model-a / model-b");
   // 校验两列等宽网格布局、方案 A 双列汇总行（左本轮/右累计）与单侧汇总跨列回退。
   const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
   assert.match(css, /\.composer-metrics-detail-body\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
