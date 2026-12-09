@@ -198,17 +198,29 @@ impl Store {
                 deletion.state = "unknown".into();
             }
         }
-        for queue in data.queues.values_mut() {
-            for message in queue
-                .iter_mut()
-                .filter(|message| matches!(message.state.as_str(), "sending" | "direct-sending"))
-            {
-                message.state = if message.state == "direct-sending" {
-                    "direct-unknown"
-                } else {
-                    "unknown"
+        // 用户要求（2026-12-09）：排队消息不再使用跨端服务端编辑事务；重启时若存档中仍残留旧版 state == "editing" 项，
+        // 必须恢复为可见的普通系统暂停项并结束对应 editing 事务标记，避免永久隐藏或阻塞删除/编辑/空闲回收。
+        let mut recovered_editing_threads = BTreeSet::new();
+        for (id, queue) in &mut data.queues {
+            for message in queue.iter_mut() {
+                if matches!(message.state.as_str(), "sending" | "direct-sending") {
+                    message.state = if message.state == "direct-sending" {
+                        "direct-unknown"
+                    } else {
+                        "unknown"
+                    }
+                    .into();
+                } else if message.state == "editing" {
+                    message.state = "paused".into();
+                    message.manual_paused = false;
+                    recovered_editing_threads.insert(id.clone());
                 }
-                .into();
+            }
+        }
+        for edit in data.edits.values_mut() {
+            if edit.state == "editing" {
+                edit.state = "canceled".into();
+                recovered_editing_threads.insert(edit.thread_id.clone());
             }
         }
         // 用户要求异常退出后不自动续发：保留上一轮依赖，重启后重新核对正常完成凭据。
@@ -228,6 +240,9 @@ impl Store {
                     });
                 if gate.phase == "waiting" {
                     gate.phase = "recovering".into();
+                }
+                if recovered_editing_threads.contains(id) && gate.reason.is_empty() {
+                    gate.reason = "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑".into();
                 }
             }
         }

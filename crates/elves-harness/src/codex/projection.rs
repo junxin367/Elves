@@ -1572,6 +1572,19 @@ impl Projection {
         }
     }
 
+    /// 异步问答经历史轮次重建（不在内存 `requests` 表中）结案后，仍须推进 `sequence`（即 `requestsRevision`）
+    /// 并广播 `remote/asyncQuestionsChanged`，避免其他端刷新因版本号不变被旧快照缓存复活已答问题。
+    pub fn notify_async_questions_changed(&mut self, thread_id: &str, requests: Vec<Value>) {
+        self.priority_runtime_changed();
+        self.push(json!({
+            "method": "remote/asyncQuestionsChanged",
+            "params": {
+                "threadId": thread_id,
+                "requests": requests,
+            }
+        }));
+    }
+
     fn notify(&mut self, thread_id: &str, kind: &str, pending_key: Option<&str>) {
         if thread_id.is_empty() {
             return;

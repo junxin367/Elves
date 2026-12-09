@@ -63,6 +63,44 @@ let transcriptPersistCanceler = null;
 export function registerTranscriptPersistCanceler(fn) {
   transcriptPersistCanceler = typeof fn === "function" ? fn : null;
 }
+let messageEditRecoveryHandler = null;
+export function registerMessageEditRecovery(fn) {
+  messageEditRecoveryHandler = typeof fn === "function" ? fn : null;
+}
+// 当其他端启动新轮次、触发上下文压缩或历史裁剪导致当前空闲（非提交在途）行内编辑目标失效时，
+// 自动退出编辑态并将未提交的修改文字与引用保存到失败恢复横幅，避免取消按钮消失或输入区被永久锁死。
+export function abortIdleMessageEdit(threadId, { reason = "", preserveDraft = true, reschedule = true } = {}) {
+  if (!editingMessage || editingMessage.threadId !== threadId) return false;
+  if (typeof isLocalMessageEditInFlight === "function" && isLocalMessageEditInFlight(threadId)) return false;
+  if (editingMessage.submitting) return false;
+  const editQuotes = Array.isArray(editingMessage.quotes) ? editingMessage.quotes : [];
+  const origQuotes = Array.isArray(editingMessage.originalQuotes) ? editingMessage.originalQuotes : [];
+  const editQuotesChanged = JSON.stringify(editQuotes) !== JSON.stringify(origQuotes);
+  const hasUnsaved = (editingMessage.text !== editingMessage.originalText || editQuotesChanged)
+    && (editingMessage.text.trim() || editQuotes.length > 0);
+  const unsavedText = editingMessage.text;
+  const unsavedQuotes = editQuotes.map(entry => ({ ...entry }));
+  setEditingMessage(null);
+  if (preserveDraft && hasUnsaved && typeof messageEditRecoveryHandler === "function") {
+    void messageEditRecoveryHandler({
+      id: `aborted-edit-${randomId()}`,
+      action: "editMessage",
+      deviceId: session?.device?.id,
+      payload: {
+        threadId,
+        prompt: unsavedText,
+        ...(unsavedQuotes.length ? { quotes: unsavedQuotes } : {})
+      },
+      draft: { text: unsavedText, skills: [], attachments: [], quotes: unsavedQuotes, goalMode: null },
+    }).catch(() => {});
+  }
+  updateComposer();
+  if (reschedule) scheduleMessages();
+  if (reason) {
+    notice(hasUnsaved ? `${reason}，你未提交的编辑内容已保留。` : `${reason}，已退出历史消息编辑。`, hasUnsaved);
+  }
+  return true;
+}
 
 // 幂等去重表：记录已完成原位接替的 (scope, threadId, clientUserMessageId)，
 // 防止 item/updated、claude/history/updated、readHistoryPage、submitMessageEdit 与 resolvePending 多路径重复裁剪或闪屏。

@@ -653,64 +653,209 @@ test("队列编辑组合输入仍保存一次当前文本，并延后规范化",
 });
 
 
-test("队列编辑保存只持久化一次最新草稿，再提交可靠写入", async () => {
-  const { context, prompt, attachments, persisted, submissions } = queuedEditPersistenceHarness();
-  await context.submitQueuedMessageEdit();
-  assert.equal(persisted.length, 1);
-  const [saved] = JSON.parse(persisted[0].value);
-  assert.equal(saved.text, prompt.value);
-  assert.deepEqual(saved.attachments, attachments);
-  assert.equal(submissions.length, 1);
-  assert.equal(submissions[0].action, "editQueued");
-  assert.equal(submissions[0].payload.prompt, prompt.value.trim());
-  assert.equal(context.busy, false);
+test("排队消息取回即普通草稿：经 removeQueued(returnDraft: true) 原子取出并还原正文、Skill、引用、图片与文件，无编辑态限制", async () => {
+  const prompt = { value: "", focus() {} };
+  const stored = new Map();
+  const calls = [], notices = [], snapshots = [];
+  const msg = {
+    id: "q-1",
+    text: "请帮我查 $review 日志",
+    clientUserMessageId: "c-1",
+    createdAt: 100,
+    context: {
+      prompt: "请帮我查 $review 日志",
+      skills: [{ name: "review", path: "/skills/review/SKILL.md" }],
+      composerDraft: {
+        text: "请帮我查  日志",
+        skills: [{ name: "review", path: "/skills/review/SKILL.md", _offset: 5, _order: 0 }]
+      },
+      quotes: [{ id: "q-ref-1", kind: "message", text: "引用片段" }],
+      imageAttachments: [{ src: "inline:abc", name: "shot.png" }],
+      fileAttachments: [{ kind: "file", name: "app.log", size: 42, source: "a".repeat(64) }]
+    }
+  };
+  const stagedImg = { name: "shot.png", mime: "image/png", size: 321, staged: { id: "11111111-1111-4111-8111-111111111111", index: 0, entries: 1 } };
+  const stagedFile = { kind: "file", name: "app.log", size: 42, staged: { id: "22222222-2222-4222-8222-222222222222", index: 0, entries: 1 } };
+  const context = nodeVm.createContext({
+    Set, Map, WeakSet, Array, Number, JSON, Promise, Object, Error, Math, String,
+    session: { device: { id: "dev-a" }, capabilities: { queuedWithdrawDraft: true } },
+    connected: true, busy: false, stopping: false, pending: null,
+    editingMessage: null, editingQueuedMessage: null,
+    queuedEdits: new Map(), queuedActionBusy: new Set(), recoveryGeneration: 1,
+    MAX_FILE_MENTIONS: 32, MAX_INLINE_QUOTES: 10, MAX_QUOTES: 5,
+    isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder",
+    privateInputScope: s => s?.device?.id || "",
+    readMainSessionState: () => ({
+      selectedId: "t-main", creating: false, selectionVersion: 1, queueVersion: 2,
+      thread: { id: "t-main", backend: "antigravity", queuedMessages: [msg], queuedEdits: [] }
+    }),
+    getMainPaneRef: key => (key === "prompt" ? prompt : null),
+    getMainPaneAttachments: () => ({ isLoading: () => false }),
+    getMainConversationPane: () => ({
+      threadId: "t-main",
+      applyQueueSnapshot: (messages, edits, snap, opts) => snapshots.push({ messages, edits, snap, opts }),
+      reloadQueue: async () => {}
+    }),
+    getConversationPanesForThread: () => [],
+    threadReadOnly: () => false, confirmedSendDisplayFor: () => false,
+    threadDeletionLocked: () => false, activeInstanceId: () => "antigravity:local", sessionInstanceEnabled: () => true,
+    queuedMessageInputDraft: m => ({
+      text: m.context?.composerDraft?.text ?? m.text ?? "",
+      skills: m.context?.composerDraft?.skills || [],
+      fileMentions: [],
+      inlineQuotes: [],
+      quotes: m.context?.quotes || []
+    }),
+    queueMessageQuotes: m => m?.context?.quotes || [],
+    snapshotDraft: () => ({ text: prompt.value, skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null }),
+    storedDraft: tid => stored.get(tid) || { text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null },
+    storeDraft: (tid, draft) => stored.set(tid, structuredClone(draft)),
+    restoreDraft: tid => { prompt.value = stored.get(tid)?.text || ""; },
+    focusPromptEditor() {}, resizeComposerInput() {}, closePopup() {}, closeComposerMenus() {}, updateComposer() {},
+    captureReceiptOwner: payload => ({ payload }),
+    beginReceiptActivity: () => () => {},
+    receiptForPayload: () => null,
+    reportMutationError: err => notices.push(err.message),
+    notice: msgText => notices.push(msgText),
+    mutate: async (action, payload) => {
+      calls.push({ action, payload });
+      return {
+        ok: true,
+        messageId: payload.messageId,
+        queueEpoch: "ep-1",
+        queueRevision: 3,
+        queuedMessages: [],
+        queuedEdits: [],
+        draft: {
+          prompt: "请帮我查 $review 日志",
+          skills: [{ name: "review", path: "/skills/review/SKILL.md" }],
+          composerDraft: {
+            text: "请帮我查  日志",
+            skills: [{ name: "review", path: "/skills/review/SKILL.md", _offset: 5, _order: 0 }]
+          },
+          quotes: [{ id: "q-ref-1", kind: "message", text: "引用片段" }],
+          images: [stagedImg],
+          files: [stagedFile]
+        }
+      };
+    }
+  });
+  nodeVm.runInContext([
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("const MAX_ORDINARY_IMAGES =", "function finishQueuedMessageEdit("),
+  ].join("\n"), context);
+
+  assert.equal(await context.beginQueuedMessageEdit("t-main", msg), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, "removeQueued");
+  assert.equal(calls[0].payload.returnDraft, true);
+  assert.equal(calls[0].payload.messageId, "q-1");
+  assert.equal(context.editingQueuedMessage, null, "取回后不再进入受限 editingQueuedMessage");
+  assert.equal(context.queuedEdits.size, 0, "取回后不再写入 queuedEdits");
+  assert.equal(prompt.value, "请帮我查  日志");
+  const saved = stored.get("t-main");
+  assert.equal(saved.skills[0].name, "review");
+  assert.equal(saved.skills[0]._offset, 5);
+  assert.equal(saved.quotes[0].id, "q-ref-1");
+  assert.equal(saved.attachments.length, 2);
+  assert.equal(saved.attachments[0].kind, "staged-image");
+  assert.equal(saved.attachments[1].kind, "file");
+  assert.equal(snapshots.length, 1, "取回后应立即同步最新队列快照");
+  assert.deepEqual(notices, []);
+
+  // 幂等防护：断网恢复后的延迟回执若携带同一 messageId，不会重复合并两遍草稿
+  assert.equal(context.applyWithdrawnQueuedMessageDraft("t-main", {
+    ok: true, messageId: "q-1", queuedMessages: [], draft: { prompt: "请帮我查  日志" }
+  }, { interactive: false }), false, "同一 messageId 不得重复合并两次");
 });
 
 
-test("压缩期间编辑后的队列消息可按原 editId 重新提交", async () => {
-  const { context, edit, submissions } = queuedEditPersistenceHarness();
-  context.compactionLocked = () => true;
-  await context.submitQueuedMessageEdit();
-  assert.equal(submissions.length, 1);
-  assert.equal(submissions[0].action, "editQueued");
-  assert.equal(submissions[0].payload.editId, edit.editId);
-  assert.equal(context.busy, false);
-});
+test("排队消息取回前超限检查（图片/文件/引用/目标引用互斥）与老服务端兜底本地化保护", async () => {
+  const prompt = { value: "原草稿", focus() {} };
+  const calls = [], notices = [], stored = new Map();
+  let currentDraft = {
+    text: "原草稿",
+    skills: [],
+    fileMentions: [],
+    inlineQuotes: [],
+    attachments: Array.from({ length: 8 }, (_, idx) => ({ kind: "inline", name: `i${idx}.png`, mime: "image/png", dataUrl: "data:image/png;base64,AQID", size: 3 })),
+    quotes: [],
+    goalMode: null,
+    scheduledAtMs: null
+  };
+  const msgWithImg = {
+    id: "q-img", text: "带图排队消息", clientUserMessageId: "c-img", createdAt: 200,
+    remoteImages: [{ source: "inline:1", url: "data:image/png;base64,AQID", mime: "image/png", name: "extra.png" }],
+    context: { prompt: "带图排队消息", imageAttachments: [{ src: "inline:1", name: "extra.png" }], fileAttachments: [] }
+  };
+  const context = nodeVm.createContext({
+    Set, Map, WeakSet, Array, Number, JSON, Promise, Object, Error, Math, String,
+    btoa: globalThis.btoa,
+    session: { device: { id: "dev-a" }, capabilities: { queuedWithdrawDraft: false } },
+    connected: true, busy: false, stopping: false, pending: null,
+    editingMessage: null, editingQueuedMessage: null,
+    queuedEdits: new Map(), queuedActionBusy: new Set(), recoveryGeneration: 1,
+    MAX_FILE_MENTIONS: 32, MAX_INLINE_QUOTES: 10, MAX_QUOTES: 5,
+    isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder",
+    privateInputScope: s => s?.device?.id || "",
+    readMainSessionState: () => ({
+      selectedId: "t-1", creating: false, selectionVersion: 1, queueVersion: 1,
+      thread: { id: "t-1", backend: "codex", queuedMessages: [msgWithImg], queuedEdits: [] }
+    }),
+    getMainPaneRef: key => (key === "prompt" ? prompt : null),
+    getMainPaneAttachments: () => ({ isLoading: () => false }),
+    getMainConversationPane: () => ({ threadId: "t-1", applyQueueSnapshot() {}, reloadQueue: async () => {} }),
+    getConversationPanesForThread: () => [],
+    threadReadOnly: () => false, confirmedSendDisplayFor: () => false,
+    threadDeletionLocked: () => false, activeInstanceId: () => "codex:local", sessionInstanceEnabled: () => true,
+    attachmentsFromQueuedMessage: async () => [{ kind: "remote", name: "extra.png", mime: "image/png", url: "data:image/png;base64,AQID", source: "inline:1" }],
+    queuedMessageInputDraft: m => ({ text: m.text, skills: [], fileMentions: [], inlineQuotes: [], quotes: m.context?.quotes || [] }),
+    queueMessageQuotes: m => m?.context?.quotes || [],
+    snapshotDraft: () => structuredClone(currentDraft),
+    storedDraft: tid => stored.get(tid) || structuredClone(currentDraft),
+    storeDraft: (tid, draft) => stored.set(tid, structuredClone(draft)),
+    restoreDraft: tid => { prompt.value = stored.get(tid)?.text || ""; },
+    focusPromptEditor() {}, resizeComposerInput() {}, closePopup() {}, closeComposerMenus() {}, updateComposer() {},
+    captureReceiptOwner: payload => ({ payload }),
+    beginReceiptActivity: () => () => {},
+    receiptForPayload: () => null,
+    reportMutationError: err => notices.push(err.message),
+    notice: msgText => notices.push(msgText),
+    mutate: async (action, payload) => {
+      calls.push({ action, payload });
+      return { ok: true, messageId: payload.messageId, queuedMessages: [], queuedEdits: [] };
+    }
+  });
+  nodeVm.runInContext([
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("const MAX_ORDINARY_IMAGES =", "function finishQueuedMessageEdit("),
+  ].join("\n"), context);
 
+  // 1) 图片超限（8 + 1 > 8）：提前拦截提示，绝不发 removeQueued 删原队列项
+  assert.equal(await context.beginQueuedMessageEdit("t-1", msgWithImg), false);
+  assert.equal(calls.length, 0, "合并超限时不得移除原排队项");
+  assert.match(notices[0], /图片总数超过 8 张上限/);
 
-test("取回队列消息重新发送只更新输入，不携带另选的模型和思考深度", async () => {
-  const { context, submissions } = queuedEditPersistenceHarness();
-  context.selectedModel = "gpt-6.1-other";
-  context.selectedEffort = "high";
-  await context.submitQueuedMessageEdit();
-  assert.equal(submissions[0].payload.model, undefined);
-  assert.equal(submissions[0].payload.reasoningEffort, undefined);
-  assert.equal(context.selectedModel, "gpt-6.1-other");
-  assert.equal(context.selectedEffort, "high");
-});
+  // 2) 目标模式草稿合并带引用的排队消息：提前拦截不删队列
+  notices.length = 0;
+  currentDraft.attachments = [];
+  currentDraft.goalMode = "goal-1";
+  const msgWithQuote = { id: "q-quote", text: "带引用", context: { quotes: [{ id: "qr1", kind: "message", text: "ctx" }] } };
+  assert.equal(await context.beginQueuedMessageEdit("t-1", msgWithQuote), false);
+  assert.equal(calls.length, 0);
+  assert.match(notices[0], /目标模式.*不支持合并带引用/);
 
-
-test("排队编辑复用普通 Skill 组装，支持新增、删除和文件保留身份", async () => {
-  const h = queuedEditPersistenceHarness(), c = h.context;
-  h.edit.completeInput = true;
-  c.queueCapability = () => true;
-  c.composerLocalInputsSupported = () => true;
-  c.session.capabilities.localFileInput = true;
-  c.selectedSkills = [{ name: "review", path: "/skills/review/SKILL.md", _offset: 2 }];
-  h.prompt.value = "前文后文";
-  c.composerRemoteFileSources = () => ["a".repeat(64)];
-  await c.submitQueuedMessageEdit();
-  const payload = h.submissions[0].payload;
-  assert.equal(payload.prompt, "前文 $review 后文");
-  assert.deepEqual(JSON.parse(JSON.stringify(payload.skills)), [{ name: "review", path: "/skills/review/SKILL.md" }]);
-  assert.equal(payload.composerDraft.skills[0]._offset, 2);
-  assert.deepEqual(Array.from(payload.retainedFileSources), ["a".repeat(64)]);
-  assert.equal(JSON.parse(h.persisted[0].value)[0].skills[0]._offset, 2);
-  c.selectedSkills = []; c.composerRemoteFileSources = () => [];
-  await c.submitQueuedMessageEdit();
-  assert.deepEqual(Array.from(h.submissions[1].payload.skills), []);
-  assert.deepEqual(Array.from(h.submissions[1].payload.retainedFileSources), []);
-  assert.equal(h.submissions[1].payload.prompt, "前文后文");
+  // 3) 连接老服务端（响应不含 draft）：前端先本地化 dataUrl 图片为 inline 普通附件，再移出队列并合并进普通草稿
+  notices.length = 0;
+  currentDraft.goalMode = null;
+  assert.equal(await context.beginQueuedMessageEdit("t-1", msgWithImg), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, "removeQueued");
+  const saved = stored.get("t-1");
+  assert.equal(saved.text, "原草稿\n带图排队消息");
+  assert.equal(saved.attachments.length, 1);
+  assert.equal(saved.attachments[0].kind, "inline");
+  assert.equal(saved.attachments[0].name, "extra.png");
 });
 
 
@@ -810,82 +955,19 @@ test("队列草稿发送完成保留新模型选择，不恢复为取回前的�
 });
 
 
-test("队列编辑存储失败时保留最新草稿、提示一次并阻止提交", async () => {
-  const { context, prompt, edit, attachments, persisted, notices, submissions }
-    = queuedEditPersistenceHarness({ storageFails: true });
-  await context.submitQueuedMessageEdit();
-  assert.equal(persisted.length, 1);
-  assert.equal(submissions.length, 0);
-  assert.equal(notices.length, 1);
-  assert.match(notices[0], /无法保存队列编辑草稿，操作未提交/);
-  assert.equal(edit.text, prompt.value);
-  assert.deepEqual(edit.attachments, attachments);
-  assert.equal(edit.state, "editing");
-  assert.equal(context.busy, false);
-  assert.equal(context.queuedActionBusy.size, 0);
-});
-
-
-test("未完成队列编辑在重新打开后直接恢复原输入和 editId，不显示引导也不自动提交", () => {
+test("跨端不自动拉回服务端 queuedEdits，且升级自动清理旧版会话存储残留", () => {
   const h = unfinishedQueueEditHarness();
-  assert.equal(h.context.restoreUnfinishedQueuedMessageEdit(), true);
-  assert.equal(h.prompt.value, "取回时原文");
-  assert.equal(h.context.editingQueuedMessage.editId, h.summary.editId);
-  assert.equal(h.context.editingQueuedMessage.message.id, h.summary.messageId);
-  assert.equal(h.context.editingQueuedMessage.state, "editing");
-  assert.equal(h.context.selectedModel, "selected-model");
-  assert.equal(h.context.selectedEffort, "high");
-  assert.equal(h.context.attachmentOptions.readOnly, true, "只有服务记录时仍由服务保留原图，不伪造可删除图片");
+  assert.equal(h.context.restoreUnfinishedQueuedMessageEdit(), false, "不再把服务端遗留 queuedEdits 自动拉回任何端输入框");
+  assert.equal(h.prompt.value, "");
+  assert.equal(h.context.editingQueuedMessage, null);
   assert.deepEqual(h.writes, []);
-  h.prompt.value = "恢复后继续修改";
-  assert.equal(h.context.restoreUnfinishedQueuedMessageEdit(), false);
-  assert.equal(h.prompt.value, "恢复后继续修改", "重复状态刷新不能把新修改还原");
-  assert.deepEqual(h.notices, []);
-});
-
-
-test("压缩期间重开会话仍恢复已确认的队列编辑，不自动提交或引导", () => {
-  const h = unfinishedQueueEditHarness();
-  h.context.compacting = true;
-  assert.equal(h.context.restoreUnfinishedQueuedMessageEdit(), true);
-  assert.equal(h.prompt.value, h.summary.originalText);
-  assert.equal(h.context.editingQueuedMessage.editId, h.summary.editId);
-  assert.deepEqual(h.writes, []);
-});
-
-
-test("旧取回记录在已显示草稿时补齐 Skill 和附件，保留本页修改且不持久化加载锁", async () => {
-  const h = unfinishedQueueEditHarness(), c = h.context;
-  h.summary.originalText = "$review 原文";
-  h.summary.message = { text: h.summary.originalText, context: { completeInput: true,
-    skills: [{ name: "review", path: "/skills/review/SKILL.md" }], imageAttachments: [],
-    fileAttachments: [{ kind: "file", name: "资料.txt", source: "a".repeat(64) }] } };
-  const edit = { threadId: "main", editId: h.summary.editId, message: { id: h.summary.messageId },
-    deviceId: "device-a", state: "editing", originalText: h.summary.originalText,
-    text: "$review 本页修改", skills: [], attachments: [], backup: { text: "", skills: [], attachments: [] } };
-  c.queuedEdits.set("main", edit); c.editingQueuedMessage = edit; h.prompt.value = edit.text;
-  c.hydratedQueuedEdits = new WeakSet(); c.queueCapability = () => true; c.updateComposer = () => {};
-  c.attachmentsFromQueuedMessage = async () => [{ kind: "remote-file", name: "资料.txt", size: 1, source: "a".repeat(64) }];
-  assert.equal(c.restoreUnfinishedQueuedMessageEdit(), false);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(c.composerPrompt(h.prompt.value, c.selectedSkills), "$review 本页修改");
-  assert.equal(c.selectedSkills[0].name, "review");
-  assert.equal(c.attachments[0].name, "资料.txt");
-  assert.equal(edit.completeInput, true);
-  assert.equal(edit.hydrating, false);
-  assert.equal(c.attachmentOptions.readOnly, false);
-  const saved = JSON.parse(h.disk.getItem("elves-queue-edits"));
-  assert.equal("hydrating" in saved[0], false);
-  edit.completeInput = false; edit.imageEditing = edit.imageRemoval = true;
-  edit.attachments = [{ kind: "inline", name: "本页新增.png", mime: "image/png", dataUrl: "data:image/png;base64,AQID", size: 3 }];
-  h.summary.message.context.fileAttachments = [];
-  h.summary.message.context.imageAttachments = [{ src: "inline:original" }];
-  c.attachmentsFromQueuedMessage = async () => [{ kind: "remote", source: "inline:original" }];
-  c.hydratedQueuedEdits.delete(edit);
-  c.restoreUnfinishedQueuedMessageEdit();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(edit.attachments[0].name, "本页新增.png", "升级恢复不能撤销用户的图片增删");
-  assert.equal(edit.attachments.length, 1);
+  const diskMap = new Map([["elves-queue-edits", JSON.stringify([{ threadId: "main", editId: "old-1" }])]]);
+  const disk = { getItem: k => diskMap.get(k) ?? null, setItem: (k, v) => diskMap.set(k, v), removeItem: k => diskMap.delete(k) };
+  const stateCtx = nodeVm.createContext({ sessionStorage: disk, queuedEdits: new Map() });
+  nodeVm.runInContext(sourceSection("function restoreQueuedEdits(", "async function queuedEditFingerprint("), stateCtx);
+  stateCtx.restoreQueuedEdits();
+  assert.equal(disk.getItem("elves-queue-edits"), null, "restoreQueuedEdits 须清理旧版 elves-queue-edits 残留");
+  assert.equal(stateCtx.queuedEdits.size, 0);
 });
 
 
@@ -907,100 +989,19 @@ test("普通队列消息恢复编辑不显示图片保留提示，原消息有�
 });
 
 
-test("自动恢复队列编辑保留已有普通文字、Skill、附件和目标，不覆盖输入", () => {
-  for (const change of [
-    h => { h.prompt.value = "刚输入的普通草稿"; },
-    h => { h.context.selectedSkills = [{ name: "skill", path: "/skill" }]; },
-    h => { h.context.attachments = [{ kind: "inline", dataUrl: "data:image/png;base64,AQID" }]; },
-    h => { h.context.selectedGoal = "goal-draft"; },
-  ]) {
-    const h = unfinishedQueueEditHarness();
-    change(h);
-    const before = structuredClone(h.context.snapshotDraft());
-    assert.equal(h.context.restoreUnfinishedQueuedMessageEdit(), false);
-    assert.deepEqual(structuredClone(h.context.snapshotDraft()), before);
-    assert.equal(h.context.editingQueuedMessage, null);
-    assert.deepEqual(h.writes, []);
-  }
-});
-
-
-test("重开时输入框中的内容若只是取回前备份，会被未完成编辑正文替换；用户新改内容不会被覆盖", () => {
-  const h = unfinishedQueueEditHarness();
-  const edit = { threadId: "main", editId: h.summary.editId, deviceId: "device-a", state: "editing",
-    message: { id: h.summary.messageId }, originalText: h.summary.originalText, text: "重启前的队列修改",
-    attachments: [], originalImageSources: [], imageRemoval: false, imageEditing: false,
-    backup: { text: "取回前备份", skills: [], attachments: [], goalMode: null } };
-  h.context.queuedEdits.set("main", edit);
-  h.context.snapshotDraft = () => ({ text: h.prompt.value, skills: [], attachments: [], goalMode: null });
-  h.prompt.value = "取回前备份";
-  assert.equal(h.context.restoreUnfinishedQueuedMessageEdit(), true);
-  assert.equal(h.prompt.value, edit.text);
-  const next = unfinishedQueueEditHarness();
-  next.context.queuedEdits.set("main", edit);
-  next.context.snapshotDraft = () => ({ text: next.prompt.value, skills: [], attachments: [], goalMode: null });
-  next.prompt.value = "用户刚输入的新内容";
-  assert.equal(next.context.restoreUnfinishedQueuedMessageEdit(), false);
-  assert.equal(next.prompt.value, "用户刚输入的新内容");
-});
-
-
-test("自动恢复队列编辑遇到未知回执、其他编辑、只读、离线或会话变化时不解除保护", () => {
-  for (const change of [
-    h => { h.context.pending = { id: "original-receipt", action: "editQueued" }; },
-    h => { h.context.busy = true; }, h => { h.context.stopping = true; },
-    h => { h.context.editingMessage = { id: "history-message" }; },
-    h => { h.context.readonly = true; }, h => { h.context.connected = false; },
-    h => { h.context.thread.id = "another-thread"; },
-    h => { h.summary.state = "unknown"; },
-    h => { h.context.queuedEdits.set("main", { editId: h.summary.editId, deviceId: "another-device" }); },
-  ]) {
-    const h = unfinishedQueueEditHarness();
-    change(h);
-    const pending = h.context.pending;
-    assert.equal(h.context.restoreUnfinishedQueuedMessageEdit(), false);
-    assert.equal(h.context.editingQueuedMessage, null);
-    assert.equal(h.context.pending, pending);
-    assert.deepEqual(h.writes, []);
-  }
-});
-
-
-test("取回中断后仅在服务端确认同一编辑且没有待确认回执时恢复编辑正文", () => {
-  const h = unfinishedQueueEditHarness();
-  const edit = { editId: h.summary.editId, threadId: "main", deviceId: "device-a", state: "starting",
-    message: { id: h.summary.messageId }, text: "要继续编辑的原消息",
-    backup: { text: "取回前的普通草稿", skills: [], attachments: [] } };
-  h.context.queuedEdits.set("main", edit);
-  h.context.editingQueuedMessage = edit;
-  h.prompt.value = edit.backup.text;
-  h.context.pending = { id: "original-request", action: "beginQueuedEdit" };
-  assert.equal(h.context.restoreUnfinishedQueuedMessageEdit(), false);
-  assert.equal(edit.state, "starting");
-  h.context.pending = null;
-  assert.equal(h.context.restoreUnfinishedQueuedMessageEdit(), true);
-  assert.equal(edit.state, "editing");
-  assert.equal(h.prompt.value, edit.text);
-  assert.equal(edit.backup.text, "取回前的普通草稿");
-});
-
-
-test("未完成队列编辑只从可继续编辑的状态恢复，正常编辑不再出现继续编辑引导", () => {
+test("服务端遗留 queuedEdits 不在队列区渲染旧版编辑恢复提示，且不干扰普通草稿", () => {
   const h = cachedControlsHarness();
   h.context.thread = { id: "main", queuedMessages: [], queuedEdits: [
-    { state: "editing", editId: "recoverable", messageId: "original", originalText: "输入内容" }
+    { state: "editing", editId: "legacy-1", messageId: "original", originalText: "旧内容" },
+    { state: "unknown", editId: "legacy-2", messageId: "original-2", originalText: "旧未知" }
   ] };
-  h.context.renderQueuedEditRecoveryControls = node => node.append({ text: "核对编辑状态" });
   h.context.renderQueueArea();
   assert.equal(h.queue.querySelector(".queued-edit-recovery"), null);
-  h.context.thread.queuedEdits[0].state = "unknown";
-  h.context.renderQueueArea();
-  assert.equal(h.queue.querySelector(".queued-edit-recovery-text").text, "正在确认队列编辑结果。");
-  assert.equal(h.queue.hidden, false, "真正未知的结果仍保留核对入口");
+  assert.equal(h.queue.hidden, true);
 });
 
 
-test("服务端已返回编辑完成后，刷新不会再次恢复旧编辑记录；待确认回执仍保留", () => {
+test("服务端已返回编辑完成后，清理残留 queuedEdits 且待确认回执仍保留", () => {
   const h = cachedControlsHarness();
   const edit = { threadId: "main", editId: "finished-edit", deviceId: "device-a", state: "editing",
     message: { id: "original" }, originalText: "原文", text: "已修改", backup: { text: "" } };
@@ -1029,47 +1030,28 @@ test("服务端已返回编辑完成后，刷新不会再次恢复旧编辑记�
 });
 
 
-test("客户端丢失会话存储后，从持久草稿恢复最新队列修改和附件，完成后清理编辑身份", async () => {
-  for (const backupText of ["", "编辑前的普通草稿"]) {
-  const backup = { text: backupText, skills: [], attachments: [], goalMode: null };
-  const shared = sharedOrdinaryDraftHarness(), first = shared.page("first", backup);
-  shared.disk.set("main", structuredClone(backup));
-  const edit = { threadId: "main", editId: "durable-edit", deviceId: "shared-device", state: "editing",
-    message: { id: "original-message" }, originalText: "取回原文", text: "取回原文",
-    backup, attachments: [], modelChoiceVersion: 1, model: "model", effort: "high" };
-  first.context.editingQueuedMessage = edit;
-  first.context.queuedEdits.set("main", edit);
-  first.context.sessionStorage = { setItem() {}, removeItem() {} };
-  first.context.composerAttachmentSnapshot = () => first.context.currentAttachments;
-  nodeVm.runInContext([
-    sourceSection("function persistQueuedEditDraft(", "function persistQueuedEdits("),
-    sourceSection("function persistQueuedEdits(", "function mat"),
-  ].join("\n"), first.context);
-  first.prompt.value = "重启前最后修改的内容";
-  first.context.selectedSkills = [{ name: "review", path: "/skills/review/SKILL.md", _offset: 3 }];
-  first.context.currentAttachments = [{ kind: "inline", name: "草稿.png", dataUrl: "data:image/png;base64,AQID" }];
-  first.context.rememberQueuedMessageEdit();
-  await first.settled();
-  const saved = shared.disk.get("main");
-  const savedEdit = shared.disk.get(`$queue-edit:${edit.editId}`);
-  assert.equal(saved.text, backup.text, "编辑稿不能替换原普通草稿备份");
-  assert.ok(savedEdit, `队列编辑持久化记录缺失：${JSON.stringify(shared.writes)}`);
-  assert.equal(savedEdit.text, first.prompt.value);
-  assert.equal(savedEdit.attachments[0].name, "草稿.png");
-  assert.equal(savedEdit.skills[0]._offset, 3);
+test("客户端重启后仅恢复普通草稿，旧版持久化 queue-edit 记录自动清理而不锁死输入框", async () => {
+  const shared = sharedOrdinaryDraftHarness();
+  const ordinary = { text: "重启前保留的普通草稿", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null };
+  shared.disk.set("main", structuredClone(ordinary));
+  shared.disk.set("$queue-edit:legacy-edit", {
+    threadId: "main", editId: "legacy-edit", deviceId: "shared-device", state: "editing",
+    message: { id: "original-message" }, originalText: "旧取回原文", text: "旧取回内容",
+    backup: { text: "", skills: [], attachments: [], goalMode: null }, attachments: [], skills: [], recoveryScope: JSON.stringify(["shared-device", 1])
+  });
   const reopened = shared.page("reopened"), context = reopened.context;
+  const removedLegacy = [];
   Object.assign(context, {
     pending: null, submittedDrafts: new WeakMap(), goalComposerRecoveries: new Map(), failedInputRecoveries: new Map(),
     privateInputScope: value => JSON.stringify([value.device.id, value.device.createdAtMs]),
     validSkillSelection: Array.isArray,
     validFileMentionSelection: value => value == null || Array.isArray(value),
     validInlineQuoteSelection: value => value == null || Array.isArray(value),
-    fileMentionDrafts: new Map(),
-    inlineQuoteDrafts: new Map(), validQueuedImageSources: Array.isArray,
+    fileMentionDrafts: new Map(), inlineQuoteDrafts: new Map(), validQueuedImageSources: Array.isArray,
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     renderSelectedSkills() {}, selectedModel: "", selectedEffort: "", modelChoiceVersion: 1,
     setComposerAttachments: value => { context.currentAttachments = value; },
-    thread: { id: "main", queuedEdits: [{ editId: edit.editId }] }, notifiedQueueEdits: null,
+    thread: { id: "main", queuedEdits: [] }, notifiedQueueEdits: null,
   });
   context.recoveryStore.activate = async () => {};
   context.recoveryStore.list = async (_scope, kind) => {
@@ -1081,27 +1063,18 @@ test("客户端丢失会话存储后，从持久草稿恢复最新队列修改�
         .map(([id, value]) => ({ id: id.slice("$queue-edit:".length), value: structuredClone(value) }));
     return [];
   };
+  context.recoveryStore.remove = async (_scope, kind, id) => {
+    if (kind === "queue-edit") removedLegacy.push(id);
+  };
   nodeVm.runInContext([
-    sourceSection("function validQueuedMessageEdit(", "function restoreQueuedEdits("),
     sourceSection("async function restorePr", "async functi"),
-    (sourceSection("function restoreDraf", "function cle") + "\n" + sourceSection("function persistQueu", "function mat")),
-    sourceSection("function finishQueuedMessageEdit(", "function completeQueuedEditAction("),
+    sourceSection("function restoreDraf", "function cle"),
   ].join("\n"), context);
   await context.restorePrivateInputs(context.session);
-  context.restoreQueuedMessageEdit();
-  assert.equal(reopened.prompt.value, "重启前最后修改的内容");
-  assert.equal(context.editingQueuedMessage.editId, edit.editId);
-  assert.equal(context.currentAttachments[0].name, "草稿.png");
-  assert.equal(context.selectedSkills[0].name, "review");
-  assert.equal(context.selectedSkills[0]._offset, 3);
-  assert.equal(context.selectedScheduledAt, null, "普通草稿的定时标记不能带入排队编辑");
-  context.finishQueuedMessageEdit(context.editingQueuedMessage);
-  await reopened.settled();
-  assert.equal(reopened.prompt.value, backup.text);
-  assert.equal(context.editingQueuedMessage, null);
-  assert.equal(shared.disk.get("main")?.queuedEdit, undefined, "完成后不能在下次重开时复活旧编辑");
-  assert.equal(shared.disk.has(`$queue-edit:${edit.editId}`), false, "结束后清理准确的编辑记录，不能回写或删除其他窗口的普通草稿");
-  }
+  context.restoreDraft("main");
+  assert.equal(reopened.prompt.value, "重启前保留的普通草稿");
+  assert.equal(context.queuedEdits.size, 0, "旧版 queue-edit 不得复活到 queuedEdits");
+  assert.deepEqual(removedLegacy, ["legacy-edit"], "旧版 IndexedDB queue-edit 必须自动清理");
 });
 
 
@@ -1530,64 +1503,90 @@ test("取回排队消息后沿用普通输入和发送入口，修改或清空�
 });
 
 
-test("排队输入发送明确失败时保留草稿和原编辑身份，并恢复普通发送入口", async () => {
-  const h = queuedEditFeedbackHarness(), operation = h.context.submitQueuedMessageEdit();
-  assert.equal(h.send.attributes["aria-label"], "发送中…");
-  assert.ok(h.send.querySelector(".send-sending-icon"));
-  assert.ok(h.send.querySelector(".sessionActive"));
-  assert.equal(h.send.disabled, true);
-  h.response.reject(new Error("发送操作明确失败"));
-  await operation;
-  assert.equal(h.send.attributes["aria-label"], "发送消息");
-  assert.ok(h.send.querySelector(".arrowUp"));
-  assert.equal(h.send.querySelector(".send-sending-icon"), null);
-  assert.equal(h.send.disabled, false);
-  assert.equal(h.status.textContent, "");
-  assert.equal(h.context.editingQueuedMessage, h.edit);
-  assert.equal(h.edit.text, h.prompt.value);
-  assert.deepEqual(h.submissions.map(({ action, payload }) => [action, payload.editId]),
-    [["editQueued", h.edit.editId]]);
-  assert.deepEqual(h.notices, ["发送操作明确失败"]);
-});
-
-
-test("排队输入使用原编辑身份发送，在途重复点击不重复提交，成功后恢复普通草稿", async () => {
-  const h = queuedEditFeedbackHarness();
-  h.context.completeQueuedEditAction = () => {
-    h.context.editingQueuedMessage = null; h.context.editing = false;
+test("排队消息取回失败（409/网络错误）时不改动普通草稿并刷新队列，侧边面板同样对等取回为普通草稿", async () => {
+  const mainPrompt = { value: "原草稿", focus() {} };
+  const sidePrompt = { value: "", focus() {} };
+  const stored = new Map([["t-side", { text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null }]]);
+  const notices = [];
+  let mainReloads = 0;
+  let shouldFail = true;
+  const msg = { id: "q-side-1", text: "侧边排队内容", clientUserMessageId: "cs-1", createdAt: 300 };
+  const sidePane = {
+    id: "side-1",
+    primaryMain: false,
+    threadId: "t-side",
+    bindingEpoch: 1,
+    disposed: false,
+    state: { thread: { id: "t-side", backend: "codex", queuedMessages: [msg], queuedEdits: [] }, queueVersion: 1 },
+    applyQueueSnapshot() {},
+    reloadQueue: async () => {},
+    composer: {
+      refs: { prompt: sidePrompt },
+      state: { sending: false, stopping: false },
+      attachments: { isLoading: () => false },
+      draftSnapshot: () => ({ text: sidePrompt.value, skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null }),
+      restoreDraft: tid => { sidePrompt.value = stored.get(tid)?.text || ""; },
+      closeMenus() {},
+      updateComposer() {}
+    }
   };
-  const operation = h.context.submitQueuedMessageEdit();
-  assert.equal(h.status.textContent, "发送中…");
-  assert.equal(h.send.attributes["aria-label"], "发送中…");
-  assert.ok(h.send.querySelector(".send-sending-icon"));
-  assert.ok(h.send.querySelector(".sessionActive"));
-  assert.equal(h.send.disabled, true);
-  await h.context.submitQueuedMessageEdit();
-  assert.deepEqual(h.submissions.map(({ action, payload }) => [action, payload.editId, payload.prompt]),
-    [["editQueued", h.edit.editId, h.prompt.value.trim()]]);
-  h.response.resolve({});
-  await operation;
-  assert.equal(h.status.textContent, "");
-  assert.equal(h.send.attributes["aria-label"], "发送消息");
-  assert.equal(h.send.querySelector(".send-sending-icon"), null);
-  assert.equal(h.send.disabled, false);
-});
+  const ctx = nodeVm.createContext({
+    Set, Map, WeakSet, Array, Number, JSON, Promise, Object, Error, Math, String,
+    session: { device: { id: "dev-s" }, capabilities: { queuedWithdrawDraft: true } },
+    connected: true, busy: false, stopping: false, pending: null,
+    editingMessage: null, editingQueuedMessage: null,
+    queuedEdits: new Map(), queuedActionBusy: new Set(), recoveryGeneration: 1,
+    MAX_FILE_MENTIONS: 32, MAX_INLINE_QUOTES: 10, MAX_QUOTES: 5,
+    isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder",
+    privateInputScope: s => s?.device?.id || "",
+    backendConnected: () => true,
+    readMainSessionState: () => ({
+      selectedId: "t-main", creating: false, selectionVersion: 1, queueVersion: 1,
+      thread: { id: "t-main", backend: "codex", queuedMessages: [msg], queuedEdits: [] }
+    }),
+    getMainPaneRef: key => (key === "prompt" ? mainPrompt : null),
+    getMainPaneAttachments: () => ({ isLoading: () => false }),
+    getMainConversationPane: () => ({
+      threadId: "t-main", applyQueueSnapshot() {}, reloadQueue: async () => { mainReloads += 1; }
+    }),
+    getConversationPanesForThread: tid => (tid === "t-side" ? [sidePane] : []),
+    threadReadOnly: () => false, confirmedSendDisplayFor: () => false,
+    threadDeletionLocked: () => false, activeInstanceId: () => "codex:local",
+    conversationInstanceId: () => "codex:local", sessionInstanceEnabled: () => true,
+    queuedMessageInputDraft: m => ({ text: m.text, skills: [], fileMentions: [], inlineQuotes: [], quotes: [] }),
+    queueMessageQuotes: () => [],
+    snapshotDraft: () => ({ text: mainPrompt.value, skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null }),
+    storedDraft: tid => stored.get(tid) || { text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null },
+    storeDraft: (tid, draft) => stored.set(tid, structuredClone(draft)),
+    restoreDraft: tid => { mainPrompt.value = stored.get(tid)?.text || ""; },
+    focusPromptEditor() {}, resizeComposerInput() {}, resizeEditorInput() {}, closePopup() {}, closeComposerMenus() {}, updateComposer() {},
+    captureReceiptOwner: payload => ({ payload }),
+    beginReceiptActivity: () => () => {},
+    receiptActivityForThread: () => null,
+    receiptForPayload: () => null,
+    reportMutationError: err => notices.push(err.message),
+    notice: text => notices.push(text),
+    mutate: async (_action, payload) => {
+      if (shouldFail) throw Object.assign(new Error("队列消息已变化"), { code: 409 });
+      return { ok: true, messageId: payload.messageId, queuedMessages: [], queuedEdits: [], draft: { prompt: "侧边排队内容" } };
+    }
+  });
+  nodeVm.runInContext([
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("const MAX_ORDINARY_IMAGES =", "function finishQueuedMessageEdit("),
+  ].join("\n"), ctx);
 
+  // 1) 主面板取回失败：保留原草稿、报原错、刷新队列
+  assert.equal(await ctx.beginQueuedMessageEdit("t-main", msg), false);
+  assert.equal(mainPrompt.value, "原草稿");
+  assert.equal(notices[0], "队列消息已变化");
+  assert.equal(mainReloads, 1);
 
-test("排队输入发送结果未知时保留原回执和草稿，停止spinner并锁定重复发送", async () => {
-  const h = queuedEditFeedbackHarness(), operation = h.context.submitQueuedMessageEdit();
-  h.response.resolve({ outcomeUnknown: true });
-  await operation;
-  const record = h.context.pending;
-  assert.equal(h.context.busy, false);
-  assert.equal(h.send.disabled, true);
-  assert.equal(h.send.querySelector(".send-sending-icon"), null);
-  assert.equal(h.context.pendingFeedbackReady(record), true);
-  assert.equal(h.context.pending, record);
-  assert.equal(h.context.editingQueuedMessage, h.edit);
-  await h.context.submitQueuedMessageEdit();
-  assert.equal(h.submissions.length, 1);
-  assert.deepEqual(h.notices, []);
+  // 2) 侧边面板取回成功：直接写入侧边普通草稿，无 editingQueuedMessage
+  shouldFail = false;
+  assert.equal(await ctx.beginQueuedMessageEdit("t-side", msg, sidePane), true);
+  assert.equal(sidePrompt.value, "侧边排队内容");
+  assert.equal(ctx.editingQueuedMessage, null);
 });
 
 

@@ -37,7 +37,7 @@ import { isElvesClient } from "../main-navigation.js";
 import { openImagePreview } from "../messages/media-state.js";
 import { editingMessage, queuedEditSubmittingAction } from "../messages/message-edit.js";
 import {
-  maybeEditLastQueuedMessageFromKeydown, restoreUnfinishedQueuedMessageEdit, undoQueuedMessageEdit
+  maybeEditLastQueuedMessageFromKeydown, undoQueuedMessageEdit
 } from "../queue/queued-edit.js";
 import { editingQueuedMessage, getPaneEditingQueuedMessage, setPaneEditingQueuedMessage } from "../queue/state.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
@@ -2473,9 +2473,6 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       auxController.onRebind();
     },
     onThreadLoaded: () => {
-      if (!pane.primaryMain && capabilities?.queuedEdit === true) {
-        restoreUnfinishedQueuedMessageEdit(pane);
-      }
       updateSessionComposer();
       if (!auxController.isScheduledLoaded() && pane.visible) void auxController.loadScheduledMessages();
     },

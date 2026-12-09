@@ -1443,20 +1443,20 @@ test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷�
   await h.context.selectThread("other", { force: true });
   assert.equal(requests.length, 1, "强制补读当前会话也不能重置光标");
 
-  // 异步恢复未完成排队编辑：若原焦点已位于编辑区，恢复内容后重新请求末尾定位；焦点在别处时不抢焦点。
+  // 用户要求（2026-12-09）：不再跨端自动拉回服务端未提交排队编辑事务，也不抢占输入框焦点。
   const focusedRestore = unfinishedQueueEditHarness();
   let refocusCount = 0;
   focusedRestore.context.document = { activeElement: focusedRestore.prompt };
   focusedRestore.context.requestPromptEndFocus = () => { ++refocusCount; };
-  assert.equal(focusedRestore.context.restoreUnfinishedQueuedMessageEdit(), true);
-  assert.equal(refocusCount, 1, "编辑区已获焦时异步恢复排队编辑应补回末尾定位请求");
+  assert.equal(focusedRestore.context.restoreUnfinishedQueuedMessageEdit(), false);
+  assert.equal(refocusCount, 0, "不再跨端拉回排队编辑或触发额外焦点请求");
 
   const unfocusedRestore = unfinishedQueueEditHarness();
   let unfocusedRefocus = 0;
   unfocusedRestore.context.document = { activeElement: {} };
   unfocusedRestore.context.requestPromptEndFocus = () => { ++unfocusedRefocus; };
-  assert.equal(unfocusedRestore.context.restoreUnfinishedQueuedMessageEdit(), true);
-  assert.equal(unfocusedRefocus, 0, "焦点不在编辑区时异步恢复排队编辑不得抢回焦点");
+  assert.equal(unfocusedRestore.context.restoreUnfinishedQueuedMessageEdit(), false);
+  assert.equal(unfocusedRefocus, 0, "焦点不在编辑区时同样不拉回排队编辑或抢焦点");
 
   // startNewChat 统一走 canMainPaneTakeFocus + focusPromptEnd(..., { allowEmpty: true })，与切会话共用跨端焦点策略。
   assert.match(remoteSource.moduleText("features/conversation/selection.js"),

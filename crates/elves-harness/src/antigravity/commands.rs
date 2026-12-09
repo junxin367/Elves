@@ -480,22 +480,82 @@ impl Antigravity {
             QueueAction::Remove => {
                 let message_id = payload["messageId"].as_str().context("缺少消息 ID")?;
                 let confirmed = payload["confirmed"] == true;
-                {
+                let return_draft = payload["returnDraft"] == true;
+                let prepared_draft = if return_draft {
+                    let (target_payload, expected_at) = {
+                        let saved = self.saved.lock().await;
+                        let conv = saved
+                            .conversations
+                            .get(id)
+                            .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                        let ready = conv.remote_queue.ready_by_id(message_id)?;
+                        if ready.compact {
+                            return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
+                        }
+                        if let Some(expected_cid) = payload.get("expectedClientUserMessageId")
+                            && !expected_cid.is_null()
+                            && expected_cid != &ready.payload["clientUserMessageId"]
+                        {
+                            return Err(error(409, "队列消息的内容或身份已变化"));
+                        }
+                        if let Some(expected_at) = payload.get("expectedCreatedAt")
+                            && !expected_at.is_null()
+                            && expected_at != &json!(ready.created_at)
+                        {
+                            return Err(error(409, "队列消息的内容或身份已变化"));
+                        }
+                        (ready.payload, ready.created_at)
+                    };
+                    let restaged = crate::input_files::restage_queued_draft_async(
+                        self.directory.clone(),
+                        ctx.authorization.device.id.clone(),
+                        target_payload.clone(),
+                    )
+                    .await?;
+                    if let Err(err) = ctx.authorization.check().await {
+                        restaged.cleanup_orphans();
+                        return Err(err);
+                    }
+                    Some((restaged, expected_at, target_payload))
+                } else {
+                    None
+                };
+                let commit_result: anyhow::Result<()> = async {
                     let mut saved = self.saved.lock().await;
                     let conv = saved
                         .conversations
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    if confirmed {
+                    if let Some((_, expected_at, expected_payload)) = &prepared_draft {
+                        let ready = conv.remote_queue.ready_by_id(message_id)?;
+                        if ready.compact {
+                            return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
+                        }
+                        if ready.created_at != *expected_at || ready.payload != *expected_payload {
+                            return Err(error(409, "队列消息的内容或身份已变化"));
+                        }
+                        conv.remote_queue.remove(message_id)?;
+                    } else if confirmed {
                         conv.remote_queue.remove_confirmed_unknown(message_id)?;
                     } else {
                         conv.remote_queue.remove(message_id)?;
                     }
                     self.persist_locked(&mut saved, None).await?;
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = commit_result {
+                    if let Some((restaged, _, _)) = &prepared_draft {
+                        restaged.cleanup_orphans();
+                    }
+                    return Err(err);
                 }
                 self.queue_changed(id).await;
                 let mut view = self.queue(id).await?;
                 view["messageId"] = json!(message_id);
+                if let Some((restaged, _, _)) = prepared_draft {
+                    view["draft"] = restaged.draft;
+                }
                 Ok(view)
             }
             QueueAction::Pause => {

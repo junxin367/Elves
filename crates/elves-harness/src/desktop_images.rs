@@ -64,7 +64,7 @@ pub(super) fn has_refs(payload: &Value) -> bool {
         .is_some_and(|images| images.iter().any(|image| image.get("staged").is_some()))
 }
 
-fn inspect_original(
+pub(super) fn inspect_original(
     path: &FsPath,
 ) -> Result<(&'static str, ImageFormat, std::fs::File, std::fs::Metadata), ApiError> {
     let (eligible, extension_mime) =

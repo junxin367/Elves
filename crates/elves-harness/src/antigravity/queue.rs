@@ -124,6 +124,18 @@ impl AntigravityQueue {
                     self.paused = true;
                 }
                 changed = true;
+            } else if msg.state == "editing" {
+                // 用户要求（2026-12-09）：重启后不再保留旧版服务端 editing 事务，恢复为可见暂停项供核对、重试或取回草稿。
+                msg.state = "paused".into();
+                msg.manual_paused = false;
+                msg.reason = "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑".into();
+                changed = true;
+            }
+        }
+        for edit in self.edits.values_mut() {
+            if edit.state == "editing" {
+                edit.state = "canceled".into();
+                changed = true;
             }
         }
         // OPT-003 防僵尸死锁：进程在 enqueue_direct 落盘后、mark_sending 派发前崩溃重启时，
@@ -148,21 +160,6 @@ impl AntigravityQueue {
                     msg.manual_paused = false;
                     if was_manual || msg.reason.is_empty() {
                         msg.reason = "服务曾重启，队列已暂停；请核对后手动重试".into();
-                    }
-                    changed = true;
-                }
-            }
-            for edit in self.edits.values_mut() {
-                if edit.state == "editing"
-                    && (edit.original.state.is_empty()
-                        || edit.original.state == "queued"
-                        || (edit.original.state == "paused" && edit.original.manual_paused))
-                {
-                    let was_manual = edit.original.manual_paused;
-                    edit.original.state = "paused".into();
-                    edit.original.manual_paused = false;
-                    if was_manual || edit.original.reason.is_empty() {
-                        edit.original.reason = "服务曾重启，队列已暂停；请核对后手动重试".into();
                     }
                     changed = true;
                 }
@@ -1202,5 +1199,26 @@ mod tests {
         let after_promote = queue.snapshot("t", "ep");
         assert_eq!(after_promote["queuedMessages"].as_array().unwrap().len(), 2);
         assert_eq!(after_promote["queuedMessages"][1]["id"], direct_promote.id);
+    }
+
+    #[test]
+    fn recover_restores_legacy_editing_items_to_visible_paused_state() {
+        let mut queue = AntigravityQueue::default();
+        let m1 = queue.enqueue(json!({"prompt":"旧编辑项","clientUserMessageId":"legacy-e1"}), 1);
+        let m2 = queue.enqueue(json!({"prompt":"后续排队","clientUserMessageId":"legacy-q2"}), 2);
+        queue
+            .begin_edit(&m1.id, "legacy-edit", &json!({"originalText":"旧编辑项","clientUserMessageId":"legacy-e1","createdAt":1}))
+            .unwrap();
+        let rev_before = queue.revision;
+        queue.recover();
+        assert!(queue.revision > rev_before, "恢复旧 editing 项必须推进 revision");
+        assert_eq!(queue.messages[0].state, "paused");
+        assert!(!queue.messages[0].manual_paused);
+        assert_eq!(queue.messages[1].id, m2.id);
+        assert_eq!(queue.messages[1].state, "queued");
+        assert_eq!(queue.edits["legacy-edit"].state, "canceled");
+        let snap = queue.snapshot("t", "ep");
+        assert_eq!(snap["queuedMessages"].as_array().unwrap().len(), 2);
+        assert_eq!(snap["queuedEdits"].as_array().unwrap().len(), 0);
     }
 }

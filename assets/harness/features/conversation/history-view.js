@@ -48,7 +48,9 @@ import { renderEditedFiles } from "../messages/edited-files.js";
 import { reasoningPreviewText, reconcileChildren } from "../messages/item-presentation.js";
 import { itemMediaReadVersion, markdownRenderVersion, scheduleMermaidBlocks } from "../messages/media-state.js";
 import { resolvePendingFileReferencesInRoot } from "../messages/media.js";
-import { beginMessageEdit, editingMessage } from "../messages/message-edit.js";
+import {
+  abortIdleMessageEdit, beginMessageEdit, editingMessage, isLocalMessageEditInFlight, updateMessageEditor
+} from "../messages/message-edit.js";
 import { claudeQuestionReplies } from "../messages/question-reply.js";
 import { isSubagentItem, subagentTool } from "../messages/subagents.js";
 import {
@@ -510,6 +512,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     children.push(load);
   }
   let hasRunningTurn = false;
+  let renderedEditingNode = false;
   for (const turn of sorted) {
     if (hiddenTurnIds.has(turn.id)) continue;
     const group = activeRenderedTurns.get(turn.id) || element("section", "turn"), items = [];
@@ -600,7 +603,11 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         streamDisplayedLength: nextStreamState.displayedLength,
         streamActive: nextStreamState.active
       });
-      if (editing) node.messageActionBinding?.dispose();
+      if (editing) {
+        renderedEditingNode = true;
+        node.messageActionBinding?.dispose();
+        if (cached?.node === node && typeof updateMessageEditor === "function") updateMessageEditor();
+      }
       else if (item.type === "userMessage" || item.type === "agentMessage") {
         const threadId = activeThreadId;
         const paneReadOnly = pane ? pane.isReadOnly() : threadReadOnly(threadId);
@@ -790,6 +797,14 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     }
     reconcileChildren(group, items);
     if (items.length) children.push(group);
+  }
+  if (allowEdit && activeHistoryInitialized && activeThreadId
+      && editingMessage?.threadId === activeThreadId && !renderedEditingNode
+      && typeof isLocalMessageEditInFlight === "function" && !isLocalMessageEditInFlight(activeThreadId)
+      && typeof abortIdleMessageEdit === "function") {
+    // 历史重读或分支变化导致承载行内编辑器的消息已不在当前记录中且并非本地编辑提交在途时，
+    // 自动退出编辑并保留未提交文字，防止取消按钮消失后锁死主输入区。
+    abortIdleMessageEdit(activeThreadId, { reason: "正在编辑的历史消息已不在当前记录中", reschedule: false });
   }
   // 场景 04b：已有会话发送遇到鉴权失效、未登录或 CLI 启动/退出失败时，在会话流末尾展示统一无边框错误提示。
   const inlineError = !activeCreating && activeThreadId && !isThreadRunning()

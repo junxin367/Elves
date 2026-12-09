@@ -332,7 +332,10 @@ fn attachment_path_key(path: &str) -> String {
     }
 }
 
-fn owned_attachment_path(directory: &Path, source: &str) -> Option<(PathBuf, String, String, usize, String)> {
+fn owned_attachment_location(
+    directory: &Path,
+    source: &str,
+) -> Option<(PathBuf, String, String, String, usize, String)> {
     let root = attachment_path_key(directory.to_str()?);
     let path = attachment_path_key(source);
     let tail = path.strip_prefix(&format!("{}/", root.trim_end_matches('/')))?;
@@ -355,7 +358,19 @@ fn owned_attachment_path(directory: &Path, source: &str) -> Option<(PathBuf, Str
         slot.push(part);
         checked_directory(&slot).ok()?;
     }
-    Some((slot.join(parts[4]), parts[0].into(), parts[2].into(), index, parts[4].into()))
+    Some((
+        slot.join(parts[4]),
+        parts[0].into(),
+        parts[1].to_ascii_lowercase(),
+        parts[2].into(),
+        index,
+        parts[4].into(),
+    ))
+}
+
+fn owned_attachment_path(directory: &Path, source: &str) -> Option<(PathBuf, String, String, usize, String)> {
+    let (path, root, _, batch, index, name) = owned_attachment_location(directory, source)?;
+    Some((path, root, batch, index, name))
 }
 
 /// 核验路径归属当前服务暂存区（兼容本机路径与 WSL `/mnt/<drive>/...` 路径）且为普通文件，
@@ -1108,6 +1123,432 @@ pub(super) fn append_paths(payload: &mut Value, paths: Vec<String>) {
     }
     // 文件路径来自服务端落盘结果；用 JSON 字符串保留空格/中文，不能拼接为 shell 命令。
     payload["prompt"] = serde_json::json!(format_bridged_paths_text(&prompt, &paths));
+}
+
+fn collect_staged_tree(
+    root: &Path,
+    prefix: &str,
+    files: &mut Vec<(UploadFile, PathBuf)>,
+    directories: &mut Vec<String>,
+    total_size: &mut u64,
+    total_entries: &mut usize,
+) -> Result<(), ApiError> {
+    let entries = std::fs::read_dir(root)
+        .map_err(|_| ApiError::new(409, "原排队附件目录不可读，尚未取回"))?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| ApiError::new(409, "原排队附件目录不可读，尚未取回"))?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for child in children {
+        let Some(name) = child.file_name().and_then(|value| value.to_str()) else {
+            return Err(ApiError::new(409, "原排队附件文件名无效，尚未取回"));
+        };
+        if !safe_component(name) {
+            return Err(ApiError::new(409, "原排队附件文件名无效，尚未取回"));
+        }
+        let rel = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let metadata = plain_metadata(&child)
+            .map_err(|_| ApiError::new(409, "原排队附件已不可用，尚未取回"))?;
+        *total_entries = total_entries.saturating_add(1);
+        if *total_entries >= MAX_ENTRIES {
+            return Err(invalid("每条消息最多包含 512 个文件和目录项"));
+        }
+        if metadata.is_dir() {
+            directories.push(rel.clone());
+            collect_staged_tree(&child, &rel, files, directories, total_size, total_entries)?;
+        } else if metadata.is_file() {
+            let size = metadata.len();
+            *total_size = total_size
+                .checked_add(size)
+                .ok_or_else(|| invalid("附件大小超出限制"))?;
+            files.push((UploadFile { path: rel, size }, child));
+        } else {
+            return Err(ApiError::new(409, "原排队附件类型不支持，尚未取回"));
+        }
+    }
+    Ok(())
+}
+
+fn staged_batch_dir(directory: &Path, device: &str, batch_id: &str) -> PathBuf {
+    directory
+        .join(STAGED_ROOT)
+        .join(super::hash(device))
+        .join(batch_id)
+}
+
+fn clone_path_to_device_batch(
+    directory: &Path,
+    device: &str,
+    kind: &str,
+    name: &str,
+    src_path: &Path,
+) -> Result<(StagedInput, PathBuf), ApiError> {
+    if !safe_component(name) {
+        return Err(ApiError::new(409, "原排队附件文件名无效，尚未取回"));
+    }
+    let (input, sources) = if kind == "folder" {
+        checked_directory(src_path)
+            .map_err(|_| ApiError::new(409, "原排队文件夹附件已不可用，尚未取回"))?;
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        let mut total_size = 0u64;
+        let mut total_entries = 0usize;
+        collect_staged_tree(
+            src_path,
+            "",
+            &mut files,
+            &mut dirs,
+            &mut total_size,
+            &mut total_entries,
+        )?;
+        let (upload_files, src_files): (Vec<_>, Vec<_>) = files.into_iter().unzip();
+        (
+            Input {
+                kind: "folder".into(),
+                name: name.to_owned(),
+                size: total_size,
+                files: upload_files,
+                directories: dirs,
+            },
+            src_files,
+        )
+    } else {
+        let metadata = checked_file(src_path)
+            .map_err(|_| ApiError::new(409, "原排队文件附件已不可用，尚未取回"))?;
+        let size = metadata.len();
+        (
+            Input {
+                kind: "file".into(),
+                name: name.to_owned(),
+                size,
+                files: vec![UploadFile {
+                    path: name.to_owned(),
+                    size,
+                }],
+                directories: Vec::new(),
+            },
+            vec![src_path.to_path_buf()],
+        )
+    };
+    let batch = DesktopBatch::prepare(directory, device, vec![input])?;
+    if batch.targets.len() != sources.len() {
+        return Err(ApiError::new(503, "原排队附件复制清单不一致，尚未取回"));
+    }
+    for ((target_path, expected_size), source_path) in batch.targets.iter().zip(sources) {
+        let mut source = std::fs::File::open(&source_path)
+            .map_err(|_| ApiError::new(409, "原排队附件不可读，尚未取回"))?;
+        let mut target = std::fs::File::create_new(target_path).map_err(upload_io)?;
+        let copied = std::io::copy(&mut source, &mut target).map_err(upload_io)?;
+        if copied != *expected_size {
+            return Err(ApiError::new(409, "原排队附件内容已变化，尚未取回"));
+        }
+    }
+    let mut published = batch.publish()?;
+    let staged = published
+        .pop()
+        .ok_or_else(|| ApiError::new(503, "无法发布取回的暂存附件"))?;
+    let batch_dir = staged_batch_dir(directory, device, &staged.staged.id);
+    Ok((staged, batch_dir))
+}
+
+fn image_ext_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+fn has_matching_image_extension(name: &str, expected_mime: &str) -> bool {
+    let Some(ext) = Path::new(name).extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => expected_mime == "image/png",
+        "jpg" | "jpeg" => expected_mime == "image/jpeg",
+        "gif" => expected_mime == "image/gif",
+        "webp" => expected_mime == "image/webp",
+        _ => false,
+    }
+}
+
+fn safe_inline_image_name(raw: Option<&str>, mime: &str) -> String {
+    if let Some(name) = raw
+        && !name.is_empty()
+        && name.len() <= 255
+        && !name.chars().any(|ch| ch.is_control() || ch == '\u{7f}')
+    {
+        return name.to_owned();
+    }
+    format!("image.{}", image_ext_for_mime(mime))
+}
+
+fn stage_bytes_to_device_batch(
+    directory: &Path,
+    device: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(StagedInput, PathBuf), ApiError> {
+    use std::io::Write;
+    let size = bytes.len() as u64;
+    let batch = DesktopBatch::prepare(
+        directory,
+        device,
+        vec![Input {
+            kind: "file".into(),
+            name: name.to_owned(),
+            size,
+            files: vec![UploadFile {
+                path: name.to_owned(),
+                size,
+            }],
+            directories: Vec::new(),
+        }],
+    )?;
+    let Some((target_path, _)) = batch.targets.first() else {
+        return Err(ApiError::new(503, "无法准备暂存图片目标"));
+    };
+    let mut target = std::fs::File::create_new(target_path).map_err(upload_io)?;
+    target.write_all(bytes).map_err(upload_io)?;
+    let mut published = batch.publish()?;
+    let staged = published
+        .pop()
+        .ok_or_else(|| ApiError::new(503, "无法发布取回的暂存图片"))?;
+    let batch_dir = staged_batch_dir(directory, device, &staged.staged.id);
+    Ok((staged, batch_dir))
+}
+
+fn restage_queued_image(
+    directory: &Path,
+    device: &str,
+    caller_owner_hash: &str,
+    image: &Value,
+    created_batches: &mut Vec<PathBuf>,
+) -> Result<Value, ApiError> {
+    if let Some(data_url) = image["dataUrl"].as_str().filter(|value| !value.is_empty()) {
+        match super::decode_data_image(data_url, super::MAX_INPUT_IMAGE_BYTES) {
+            Ok(decoded) => {
+                let name = safe_inline_image_name(image["name"].as_str(), decoded.mime);
+                return Ok(json!({
+                    "name": name,
+                    "mime": decoded.mime,
+                    "dataUrl": data_url,
+                    "size": decoded.bytes.len(),
+                }));
+            }
+            Err(err) if err.code == 413 => {
+                // 超过 5 MiB 内联上限的历史/兼容 dataUrl 转写为当前设备暂存原图（上限受 MAX_REMOTE_IMAGE_BYTES 约束），
+                // 确保取回后草稿可正常走 desktop_images::resolve 重发。
+                let decoded = super::decode_data_image(data_url, super::MAX_REMOTE_IMAGE_BYTES as usize)?;
+                let staged_name = image["name"]
+                    .as_str()
+                    .filter(|value| safe_component(value) && has_matching_image_extension(value, decoded.mime))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("image.{}", image_ext_for_mime(decoded.mime)));
+                let (staged, batch_dir) =
+                    stage_bytes_to_device_batch(directory, device, &staged_name, &decoded.bytes)?;
+                created_batches.push(batch_dir);
+                return Ok(json!({
+                    "name": staged.name,
+                    "mime": decoded.mime,
+                    "size": staged.size,
+                    "staged": staged.staged,
+                }));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let local_path = image["localPath"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::new(409, "原排队图片记录不完整，尚未取回"))?;
+    // 严格限制在受管暂存根目录内，禁止读取或克隆任意宿主文件系统路径及符号链接。
+    let (src_path, root, owner_hash, batch_id, index, disk_name) =
+        owned_attachment_location(directory, local_path)
+            .ok_or_else(|| ApiError::new(409, "原排队图片已不可用，尚未取回"))?;
+    let (actual_mime, _, _, metadata) = super::desktop_images::inspect_original(&src_path)
+        .map_err(|_| ApiError::new(409, "原排队图片已不可用，尚未取回"))?;
+    let disk_size = metadata.len();
+    if disk_size == 0 {
+        return Err(ApiError::new(409, "原排队图片为空或已损坏，尚未取回"));
+    }
+    if image["size"]
+        .as_u64()
+        .is_some_and(|expected| expected != disk_size)
+    {
+        return Err(ApiError::new(409, "原排队图片已变化，尚未取回"));
+    }
+    if root == STAGED_ROOT {
+        let (verified_path, verified_size) =
+            staged_image_file_by_owner_hash(directory, &owner_hash, &batch_id, index)
+                .map_err(|_| ApiError::new(409, "原排队图片已不可用，尚未取回"))?;
+        if verified_size != disk_size || verified_path != src_path {
+            return Err(ApiError::new(409, "原排队图片已变化，尚未取回"));
+        }
+        if owner_hash == caller_owner_hash {
+            return Ok(json!({
+                "name": disk_name,
+                "mime": actual_mime,
+                "size": verified_size,
+                "staged": { "id": batch_id, "index": index, "entries": 1 },
+            }));
+        }
+    }
+    let target_name = image["name"]
+        .as_str()
+        .filter(|value| safe_component(value) && has_matching_image_extension(value, actual_mime))
+        .unwrap_or(disk_name.as_str());
+    let (cloned, batch_dir) =
+        clone_path_to_device_batch(directory, device, "file", target_name, &src_path)?;
+    created_batches.push(batch_dir);
+    Ok(json!({
+        "name": cloned.name,
+        "mime": actual_mime,
+        "size": cloned.size,
+        "staged": cloned.staged,
+    }))
+}
+
+fn restage_queued_file(
+    directory: &Path,
+    device: &str,
+    file: &Value,
+    created_batches: &mut Vec<PathBuf>,
+) -> Result<Value, ApiError> {
+    let kind = file["kind"].as_str().unwrap_or("");
+    let name = file["name"].as_str().unwrap_or("");
+    if !matches!(kind, "file" | "folder") || !safe_component(name) {
+        return Err(ApiError::new(409, "原排队文件记录不完整，尚未取回"));
+    }
+    let path_str = file["path"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::new(409, "原排队文件路径缺失，尚未取回"))?;
+    let (src_path, root, _, _, _) = owned_attachment_path(directory, path_str)
+        .ok_or_else(|| ApiError::new(409, "原排队文件已不可用，尚未取回"))?;
+    if root == STAGED_ROOT
+        && let Some(staged_val) = file.get("staged").filter(|value| !value.is_null())
+        && let Ok(slot) = serde_json::from_value::<StagedSlot>(staged_val.clone())
+        && let Some(size) = file["size"].as_u64()
+    {
+        let candidate = StagedInput {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            size,
+            staged: slot,
+        };
+        if staged_path(directory, device, &candidate).is_ok() {
+            return Ok(json!(candidate));
+        }
+    }
+    let (cloned, batch_dir) = clone_path_to_device_batch(directory, device, kind, name, &src_path)?;
+    created_batches.push(batch_dir);
+    Ok(json!(cloned))
+}
+
+pub(crate) struct RestagedDraft {
+    pub(crate) draft: Value,
+    created_batches: Vec<PathBuf>,
+}
+
+impl RestagedDraft {
+    pub(crate) fn cleanup_orphans(&self) {
+        for dir in &self.created_batches {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// 用户要求（2026-12-09）：排队消息取回直接转为当前端的普通草稿，不再建服务端编辑事务或附加任何额外限制，
+/// 后续在对应端直接走普通发送/重新排队。此函数负责将排队载荷及其图片/文件附件无损准备为调用设备可直接普通发送的草稿。
+pub(crate) fn restage_queued_draft(
+    directory: &Path,
+    device: &str,
+    queued_payload: &Value,
+) -> Result<RestagedDraft, ApiError> {
+    let caller_owner_hash = super::hash(device);
+    let mut created_batches = Vec::new();
+    let result = (|| -> Result<Value, ApiError> {
+        let mut images = Vec::new();
+        for image in queued_payload["images"].as_array().into_iter().flatten() {
+            images.push(restage_queued_image(
+                directory,
+                device,
+                &caller_owner_hash,
+                image,
+                &mut created_batches,
+            )?);
+        }
+        let mut files = Vec::new();
+        for file in queued_payload["files"].as_array().into_iter().flatten() {
+            files.push(restage_queued_file(
+                directory,
+                device,
+                file,
+                &mut created_batches,
+            )?);
+        }
+        let prompt = super::queue_input::prompt(queued_payload)
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let mut draft = serde_json::Map::new();
+        draft.insert("prompt".into(), json!(prompt));
+        if let Some(skills) = queued_payload.get("skills").filter(|v| v.is_array()) {
+            draft.insert("skills".into(), skills.clone());
+        }
+        if let Some(composer_draft) = queued_payload.get("composerDraft").filter(|v| v.is_object()) {
+            draft.insert("composerDraft".into(), composer_draft.clone());
+        }
+        if let Some(quotes) = queued_payload.get("quotes").filter(|v| v.is_array()) {
+            draft.insert("quotes".into(), quotes.clone());
+        }
+        if !images.is_empty() {
+            draft.insert("images".into(), Value::Array(images));
+        }
+        if !files.is_empty() {
+            draft.insert("files".into(), Value::Array(files));
+        }
+        Ok(Value::Object(draft))
+    })();
+    match result {
+        Ok(draft) => Ok(RestagedDraft {
+            draft,
+            created_batches,
+        }),
+        Err(err) => {
+            for dir in &created_batches {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            Err(err)
+        }
+    }
+}
+
+pub(crate) async fn restage_queued_draft_async(
+    directory: PathBuf,
+    device: String,
+    queued_payload: Value,
+) -> Result<RestagedDraft, ApiError> {
+    let has_attachments = queued_payload["images"]
+        .as_array()
+        .is_some_and(|list| !list.is_empty())
+        || queued_payload["files"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty());
+    if !has_attachments {
+        return restage_queued_draft(&directory, &device, &queued_payload);
+    }
+    tokio::task::spawn_blocking(move || restage_queued_draft(&directory, &device, &queued_payload))
+        .await
+        .map_err(|_| ApiError::new(503, "取回排队附件任务已中断，原消息未移除"))?
 }
 
 #[cfg(test)]

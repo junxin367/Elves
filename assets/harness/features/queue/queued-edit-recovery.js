@@ -8,18 +8,19 @@ import { mutate, updateComposer } from "../../core/actions.js";
 import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { busy, connected, session } from "../../core/state.js";
 import { api } from "../api.js";
+import { recoveryGeneration } from "../composer/drafts.js";
 import { focusPromptEditor } from "../composer/prompt-editor.js";
 import { pending } from "../conversation/pending-state.js";
 import { savePending } from "../conversation/pending-store.js";
 import { receiptForPayload, receiptById } from "../conversation/receipt-registry.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread, receiptNotice } from "../conversation/receipt-context.js";
 import { applyQueueRead, reloadQueue } from "./queue.js";
-import { completeQueuedEditAction } from "./queued-edit.js";
+import { completeQueuedEditAction, finishQueuedMessageEdit } from "./queued-edit.js";
 import {
   editingQueuedMessage, getPaneEditingQueuedMessage, queuedEditActions, queuedEditById,
   queuedEditCheckVersion, queuedEditChecks, queuedEditFingerprint, queuedEdits, setQueuedEditCheckVersion
 } from "./state.js";
-import { backendConnected, queueCapability, threadReadOnly } from "../session/capabilities.js";
+import { backendConnected, privateInputScope, queueCapability, threadReadOnly } from "../session/capabilities.js";
 
 export async function checkQueuedMessageEdit(threadId, editId, pane = null) {
   const isSide = Boolean(pane && !pane.primaryMain);
@@ -67,8 +68,10 @@ export async function checkQueuedMessageEdit(threadId, editId, pane = null) {
       }
       return result;
     } catch (error) {
-      if (session?.device.id === deviceId && queuedEditChecks.get(editId) === request)
+      if (session?.device.id === deviceId && queuedEditChecks.get(editId) === request) {
         request.error = error.message || "无法核对队列编辑状态";
+        request.notFound = error?.code === 404;
+      }
       return null;
     } finally {
       request.loading = false; request.promise = null; setQueuedEditCheckVersion(queuedEditCheckVersion + 1);
@@ -120,6 +123,59 @@ export function renderQueuedEditRecoveryControls(root, threadId, editId, pane = 
       onClick: () => void dismissQueuedMessageEdit(threadId, editId, pane),
     });
     actions.append(finish);
+  }
+  // 当 /api/read/queueEdit 返回 404（会话已删或旧服务端/重启已无记录）或核对失败无结果时，
+  // 开放人工确认解除锁定入口，避免旧排队编辑回执永久死锁输入区。
+  if (check?.error && !result && !check.loading) {
+    const manualClear = createButton({
+      label: "已人工确认",
+      accessibleLabel: "确认会话和队列状态后解除待确认队列编辑锁定",
+      variant: "text",
+      size: "sm",
+      compact: true,
+      disabled: isBusy || threadReadOnly(threadId),
+      onClick: async () => {
+        const deviceId = session?.device?.id;
+        const scope = typeof privateInputScope === "function" ? privateInputScope(session) : "";
+        const generation = typeof recoveryGeneration === "number" ? recoveryGeneration : 0;
+        const beforeCheck = check;
+        const beforeReceipt = typeof receiptForPayload === "function"
+          ? receiptForPayload({ threadId })
+          : (!isSide ? pending : null);
+        const activeThreadId = () => (isSide ? (pane?.threadId || "") : readMainSessionState().selectedId);
+        const liveBusy = () => (isSide
+          ? Boolean(pane?.composer?.state?.sending || receiptActivityForThread(threadId)?.busy)
+          : busy);
+        const body = beforeCheck.notFound
+          ? "未找到该会话或编辑记录（可能已被其他端删除或服务已重启）。解除锁定不会修改队列或重发消息，需要保留的文字请先复制。"
+          : "核对队列编辑状态失败。请先检查当前会话与队列状态，确认后再解除锁定；解除锁定不会修改队列或重发消息。";
+        if (!await confirmAction("解除队列编辑锁定", body, "已核对，解除锁定", true)) return;
+        const afterScope = typeof privateInputScope === "function" ? privateInputScope(session) : "";
+        const afterGeneration = typeof recoveryGeneration === "number" ? recoveryGeneration : 0;
+        if ((isSide && pane?.disposed) || activeThreadId() !== threadId
+            || session?.device?.id !== deviceId || afterScope !== scope || afterGeneration !== generation
+            || liveBusy() || threadReadOnly(threadId)
+            || queuedEditChecks.get(editId) !== beforeCheck) return;
+        const cur = typeof receiptForPayload === "function"
+          ? receiptForPayload({ threadId })
+          : (!isSide ? pending : null);
+        if (beforeReceipt && cur?.id !== beforeReceipt.id) return;
+        if (cur && queuedEditActions.has(cur.action)
+            && cur.payload?.threadId === threadId && cur.payload?.editId === editId) {
+          savePending(null, cur);
+        }
+        const existingEdit = (typeof queuedEditById === "function" ? queuedEditById(threadId, editId) : null)
+          || queuedEdits.get(threadId);
+        if (existingEdit?.editId === editId && typeof finishQueuedMessageEdit === "function") {
+          finishQueuedMessageEdit(existingEdit);
+        }
+        queuedEditChecks.delete(editId);
+        setQueuedEditCheckVersion(queuedEditCheckVersion + 1);
+        if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
+        else updateComposer();
+      },
+    });
+    actions.append(manualClear);
   }
   root.append(actions);
   if (check?.error) root.append(element("p", "queued-edit-recovery-text", check.error));

@@ -2084,8 +2084,9 @@ test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令
   assert.match(statusSource, /controls\.hidden = threadReadOnly\(\) \|\| !canEdit && !canToggle && !canDelete/);
   assert.match(statusSource, /当前轮次由 Antigravity 原生 \/goal 执行/);
 
-  const queuedEditSource = await readFile(new URL("../../assets/harness/features/queue/queued-edit.js", import.meta.url), "utf8");
-  assert.match(queuedEditSource, /antigravityUnsupportedGoalControl\(prompt,\s*\{\s*backend\s*\}\)/, "队列编辑提交前也须基于序列化后的 prompt 校验 Antigravity 非法 /goal 子命令并传入目标会话 backend");
+  // 用户要求（2026-12-09）：排队消息取回后直接转为普通草稿，发送时统一经 session-send-controller.js 校验 Antigravity 非法 /goal 子命令。
+  const sendCtrlSource = await readFile(new URL("../../assets/harness/features/composer/session-send-controller.js", import.meta.url), "utf8");
+  assert.match(sendCtrlSource, /antigravityUnsupportedGoalControl\(/, "普通发送与取回排队草稿发送均须校验 Antigravity 非法 /goal 子命令");
 
   const liveIngestSource = await readFile(new URL("../../assets/harness/features/conversation/live-ingest.js", import.meta.url), "utf8");
   const readerSource = await readFile(new URL("../../assets/harness/features/conversation/session-reader.js", import.meta.url), "utf8");

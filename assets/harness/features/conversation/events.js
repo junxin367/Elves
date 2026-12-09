@@ -39,7 +39,7 @@ import { receiptActivityForThread } from "./receipt-context.js";
 import { receiptForPayload } from "./receipt-registry.js";
 import { cancelPendingTranscriptPersist } from "./transcript.js";
 import {
-  applyMessageEditProgress, clearCompletedLocalEditReverts, consumeLocalEditRevertEcho,
+  abortIdleMessageEdit, applyMessageEditProgress, clearCompletedLocalEditReverts, consumeLocalEditRevertEcho,
   editingMessage, isLocalMessageEditInFlight, markMessageEditApplied, noteLocalEditReverted,
   setEditingMessage, settleLocalEditRevertAfterApply
 } from "../messages/message-edit.js";
@@ -517,6 +517,9 @@ export function receive(event) {
   }
   if (event.method === "item/started" && rawParams.item?.type === "contextCompaction" && rawParams.afterItemId) {
     if (typeof eventThreadId === "string") {
+      if (typeof abortIdleMessageEdit === "function" && editingMessage?.threadId === eventThreadId) {
+        abortIdleMessageEdit(eventThreadId, { reason: "会话已开始压缩上下文" });
+      }
       applyAnchoredCompactionsEvent(eventThreadId, [rawParams], event, rawParams, dispatched);
     }
     return;
@@ -552,6 +555,9 @@ export function receive(event) {
   }
   if (event.method === "turn/started" && typeof eventThreadId === "string") {
     if (typeof clearThreadInlineError === "function") clearThreadInlineError(eventThreadId);
+    if (typeof abortIdleMessageEdit === "function" && editingMessage?.threadId === eventThreadId) {
+      abortIdleMessageEdit(eventThreadId, { reason: "会话已开始新轮次" });
+    }
     sidebarChanged = applySidebarThreadStarted(eventThreadId, params.turn) || sidebarChanged;
   }
   if (event.method === "thread/status/changed" && typeof eventThreadId === "string") {
@@ -643,6 +649,10 @@ export function receive(event) {
     return;
   }
   if (params.item?.type === "contextCompaction" && ["item/started", "item/completed"].includes(event.method)) {
+    if (event.method === "item/started" && typeof eventThreadId === "string"
+        && typeof abortIdleMessageEdit === "function" && editingMessage?.threadId === eventThreadId) {
+      abortIdleMessageEdit(eventThreadId, { reason: "会话已开始压缩上下文" });
+    }
     params.item = { ...params.item, completed: event.method === "item/completed" };
   }
   if (event.method === "thread/queue/changed") {

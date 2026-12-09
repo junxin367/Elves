@@ -8,7 +8,7 @@ import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, openPopup, togglePopup } from "../../ui/popup.js";
 import {
-  closeComposerMenus, mutate, reloadThread, renderMessages, renderQueuedEditRecoveryControls,
+  closeComposerMenus, mutate, reloadThread, renderMessages,
   renderSidebar, updateComposer
 } from "../../core/actions.js";
 import {
@@ -34,7 +34,7 @@ import {
   queueMessageDisplayPrompt, queueMessageIdentity, queueMessageQuotes, queueMessageText,
   queueReorder, queueSnapshotIsVersioned,
   queuedActionBusy, queuedEditActions, queuedEditChain, queuedEditCheckVersion,
-  queuedEditContainsMessage, queuedEdits, sameQueueOrder, scrollQueueDrag,
+  queuedEdits, sameQueueOrder, scrollQueueDrag,
   setPendingSteer, setQueueDrag, setQueueReorder, setQueueReorderFor
 } from "./state.js";
 import { backendConnected, isActiveThread, privateInputScope, threadReadOnly } from "../session/capabilities.js";
@@ -597,14 +597,9 @@ function renderQueuedMessages(messages, previous = null, pane = null) {
       ...(!compact ? [{
         label: "编辑消息",
         icon: "edit",
-        // 用户要求参考 Codex App：编辑某条排队消息时允许直接点击编辑其他排队消息，
-        // 仅在取回/加载进行中、历史消息编辑中、请求在途、编辑栈达上限或当前消息缺少编辑身份时禁用。
-        disabled: accepted || activeEdit?.state === "starting" || !!activeEdit?.hydrating
-          || !!activeEditingMsg || isBusy || !!activeReceipt
-          || (typeof hasQueuedActionBusyForThread === "function" ? hasQueuedActionBusyForThread(threadId) : queuedActionBusy.size > 0)
-          || (typeof queuedEditChain === "function" && queuedEditChain(activeEdit).length >= 32)
-          || (typeof queuedEditContainsMessage === "function" && queuedEditContainsMessage(activeEdit, messageId))
-          || typeof message?.clientUserMessageId !== "string" || !Number.isFinite(message?.createdAt),
+        // 用户要求（2026-12-09）：点击“编辑消息”直接将排队项取出为当前端普通草稿，不再受旧编辑事务身份或编辑栈上限限制。
+        disabled: accepted || awaitingReceipt || unavailable || !!activeEditingMsg
+          || (typeof hasQueuedActionBusyForThread === "function" ? hasQueuedActionBusyForThread(threadId) : queuedActionBusy.size > 0),
         action: () => beginQueuedMessageEdit(threadId, message, pane)
       }] : []),
       ...(!accepted ? [{
@@ -721,17 +716,7 @@ export function renderQueueArea(rootOverride = null, pane = null) {
   root.dataset.queueThread = threadId || "";
   root.dataset.queueDevice = session?.device.id || "";
   const queue = renderQueuedMessages(messages, previous, pane);
-  const recovery = !threadReadOnly(threadId) && !activeEdit && thread?.queuedEdits?.find(edit => edit.state !== "editing"
-    && typeof edit.editId === "string"
-    && !(queuedEditActions.has(activeReceipt?.action) && activeReceipt.payload?.editId === edit.editId));
   const children = queue ? [queue] : [];
-  if (recovery) {
-    const row = element("div", "queued-edit-recovery");
-    const status = element("p", "queued-edit-recovery-text", "正在确认队列编辑结果。");
-    row.append(status);
-    renderQueuedEditRecoveryControls(row, threadId, recovery.editId, pane);
-    children.push(row);
-  }
   // 队列重绘将销毁旧行内菜单按钮；若当前弹层挂载于队列区内则先收起，防止陈旧菜单悬挂并触发过时写操作。
   if (typeof activePopup !== "undefined" && activePopup?.trigger && root.contains?.(activePopup.trigger)) closePopup();
   root.hidden = !children.length;

@@ -36,12 +36,11 @@ import { cancelPendingTranscriptPersist, rememberTranscript, resetMessages } fro
 import { acceptedSendItem } from "./pending-state.js";
 import { receiptForPayload } from "./receipt-registry.js";
 import {
-  applyAcceptedMessageEdit, editingMessage, isLocalMessageEditInFlight, noteLocalEditReverted,
+  abortIdleMessageEdit, applyAcceptedMessageEdit, editingMessage, isLocalMessageEditInFlight, noteLocalEditReverted,
   prepareHistoryPageEditHandoff, setEditingMessage
 } from "../messages/message-edit.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { reconcileQueuedEditRecovery } from "../queue/queue.js";
-import { restoreUnfinishedQueuedMessageEdit } from "../queue/queued-edit.js";
 import { reconcileConfirmedInputOrder, reconcileSentMessageDisplays } from "../queue/sent-display.js";
 import { pendingSteer, setPendingSteer, syncEditableMessageMetadata } from "../queue/state.js";
 import { claudeThreadId, isActiveThread, normalizeRelatedView, privateInputScope } from "../session/capabilities.js";
@@ -302,9 +301,17 @@ export function pruneCachedHistory(snapshots, readVersion, protectedIds = null, 
   const live = turn => (targetTurnVersions.get(turn.id) || 0) > readVersion
     || ["plan", "diff"].some(field => (targetTurnFieldVersions.get(`${turn.id}:${field}`) || 0) > readVersion)
     || (turn.items || []).some(item => (targetItemVersions.get(`${turn.id}:${item.id}`) || 0) > readVersion);
+  let prunedEditingTurn = false;
   for (const turn of known) if (!ids.has(turn.id) && !earlierIds.has(turn.id) && !protectedEditIds?.has(turn.id) && !live(turn)) {
+    if (!state && typeof editingMessage !== "undefined" && editingMessage?.threadId === activeSelectedId
+        && editingMessage.turnId === turn.id) {
+      prunedEditingTurn = true;
+    }
     targetTurns.delete(turn.id);
     for (const [key, event] of targetTranscriptEvents) if (event.turnId === turn.id) targetTranscriptEvents.delete(key);
+  }
+  if (prunedEditingTurn && typeof abortIdleMessageEdit === "function") {
+    abortIdleMessageEdit(activeSelectedId, { reason: "目标历史消息已变化" });
   }
   for (const snapshot of snapshots) {
     const current = targetTurns.get(snapshot.id);
@@ -941,14 +948,10 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
     onRenderGoalStatus: () => {
       if (typeof renderGoalStatus === "function") renderGoalStatus();
     },
-    onQueueSnapshotApplied({ threadId, edits, render, editReadinessChanged }) {
+    onQueueSnapshotApplied({ threadId, edits, editReadinessChanged }) {
       reconcileQueuedEditRecovery(threadId, edits);
       if (editReadinessChanged && typeof syncEditableMessageMetadata === "function") {
         syncEditableMessageMetadata();
-      }
-      if (render && typeof restoreUnfinishedQueuedMessageEdit === "function" && restoreUnfinishedQueuedMessageEdit()) {
-        updateComposer();
-        return { handledQueueRender: true };
       }
       return null;
     },

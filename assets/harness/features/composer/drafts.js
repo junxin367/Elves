@@ -65,16 +65,29 @@ export function snapshotDraft() {
   const promptEl = getMainPaneRef("prompt");
   const att = typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null;
   const composerState = readMainComposerState();
+  const text = promptEl?.value || "";
+  const skills = composerState.selectedSkills.map(skill => ({ ...skill }));
+  const fileMentions = (composerState.selectedFileMentions || []).map(item => ({ ...item }));
+  const inlineQuotes = (composerState.selectedInlineQuotes || []).map(item => ({ ...item }));
+  const attachments = att?.snapshot?.() || [];
+  const quotes = (composerState.quotedReferences || []).map(entry => ({ ...entry }));
+  const goalMode = composerState.selectedGoal;
+  const scheduledAtMs = composerState.selectedScheduledAt;
+  const hasVisibleContent = Boolean(
+    text || skills.length || fileMentions.length || inlineQuotes.length
+    || attachments.length || quotes.length || goalMode
+    || (Number.isSafeInteger(scheduledAtMs) && scheduledAtMs > 0)
+  );
   return {
-    text: promptEl?.value || "",
-    skills: composerState.selectedSkills.map(skill => ({ ...skill })),
-    fileMentions: (composerState.selectedFileMentions || []).map(item => ({ ...item })),
-    inlineQuotes: (composerState.selectedInlineQuotes || []).map(item => ({ ...item })),
-    attachments: att?.snapshot?.() || [],
-    quotes: (composerState.quotedReferences || []).map(entry => ({ ...entry })),
-    goalMode: composerState.selectedGoal,
-    scheduledAtMs: composerState.selectedScheduledAt,
-    ...(scheduledMessageDrafts.has(draftKey()) ? { scheduledMessage: {
+    text,
+    skills,
+    fileMentions,
+    inlineQuotes,
+    attachments,
+    quotes,
+    goalMode,
+    scheduledAtMs,
+    ...(hasVisibleContent && scheduledMessageDrafts.has(draftKey()) ? { scheduledMessage: {
       ...scheduledMessageDrafts.get(draftKey()), model: composerState.selectedModel, reasoningEffort: composerState.selectedEffort
     } } : {}),
     ...(draftPermissionChoices.has(draftKey()) ? { permissionMode: draftPermissionChoices.get(draftKey()) } : {})
@@ -139,7 +152,15 @@ export function storeDraft(key, draft) {
   if (Number.isSafeInteger(draft.scheduledAtMs) && draft.scheduledAtMs > 0)
     scheduledAtDrafts.set(key, draft.scheduledAtMs);
   else scheduledAtDrafts.delete(key);
-  if (draft.scheduledMessage) scheduledMessageDrafts.set(key, { ...draft.scheduledMessage });
+  // 定时撤回元数据仅附着于非空草稿；清空全部可见内容时同步清除，防止陈旧模型/权限配置串入后续普通消息。
+  const hasVisibleContent = Boolean(
+    draft.text || (Array.isArray(draft.skills) && draft.skills.length)
+    || nextFileMentions.length || nextInlineQuotes.length
+    || (Array.isArray(draft.attachments) && draft.attachments.length)
+    || nextQuotes.length || draft.goalMode
+    || (Number.isSafeInteger(draft.scheduledAtMs) && draft.scheduledAtMs > 0)
+  );
+  if (draft.scheduledMessage && hasVisibleContent) scheduledMessageDrafts.set(key, { ...draft.scheduledMessage });
   else scheduledMessageDrafts.delete(key);
   const permissionBackend = draftKeyBackend(key);
   if (permissionBackend && typeof draft.permissionMode === "string"
@@ -158,12 +179,11 @@ export function deleteDraft(key) {
 export function inputDraftEmpty(draft) {
   return !draft?.text && !draft?.skills?.length && !draft?.fileMentions?.length && !draft?.inlineQuotes?.length
     && !draft?.attachments?.length && !draft?.quotes?.length && !draft?.goalMode
-    && !draft?.scheduledAtMs && !draft?.permissionMode;
+    && !draft?.scheduledAtMs && !draft?.scheduledMessage && !draft?.permissionMode;
 }
-// 供侧栏“状态优先”排序切离缓冲判断会话是否存在未发送草稿（含非空文本、Skill、工作区文件提及、行内短引用、附件、引用、目标、定时及排队编辑草稿）。
+// 供侧栏“状态优先”排序切离缓冲判断会话是否存在未发送草稿（含非空文本、Skill、工作区文件提及、行内短引用、附件、引用、目标与定时）。
 export function threadHasUnsentDraft(id) {
   if (typeof id !== "string" || !id) return false;
-  if (queuedEdits.has(id)) return true;
   const mainState = readMainSessionState();
   const draft = !mainState.creating && mainState.selectedId === id ? snapshotDraft() : storedDraft(id);
   return !!(String(draft?.text || "").trim()
@@ -173,8 +193,7 @@ export function threadHasUnsentDraft(id) {
     || draft?.attachments?.length
     || draft?.quotes?.length
     || draft?.goalMode
-    || (Number.isSafeInteger(draft?.scheduledAtMs) && draft.scheduledAtMs > 0)
-    || draft?.scheduledMessage);
+    || (Number.isSafeInteger(draft?.scheduledAtMs) && draft.scheduledAtMs > 0));
 }
 export function persistInputDraft(key, remove = false) {
   if (!recoveryScope || !session) return Promise.resolve();
@@ -275,7 +294,11 @@ export function rememberDraft() {
     // 编辑后即使又改回相同文字，也属于新草稿，不能被旧回执清空。
     draft.goalMode = setSelectedGoal(randomId());
   }
-  storeDraft(key, draft);
+  if (typeof inputDraftEmpty === "function" && typeof deleteDraft === "function" && inputDraftEmpty(draft)) {
+    deleteDraft(key);
+  } else {
+    storeDraft(key, draft);
+  }
 }
 export function persistQueuedEditDraft(edit, remove = false) {
   if (!recoveryScope || !session || edit?.deviceId !== session.device.id

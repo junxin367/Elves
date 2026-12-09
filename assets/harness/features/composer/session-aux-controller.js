@@ -38,7 +38,6 @@ import {
 } from "../goal/state.js";
 import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
 import { finishQueueDrag, reconcileQueuedEditRecovery } from "../queue/queue.js";
-import { restoreUnfinishedQueuedMessageEdit } from "../queue/queued-edit.js";
 import { editingQueuedMessage, getPaneEditingQueuedMessage, queueDrag, queuedEditActions } from "../queue/state.js";
 import { antigravityThreadId, backendConnected, claudeThreadId, conversationBackend, privateInputScope } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
@@ -66,7 +65,7 @@ import {
 } from "./prompt-editor.js";
 import {
   getScheduledMessageDialog, openScheduledMessagePicker as openFullSchedulePicker,
-  renderScheduledMessages as renderFullScheduledMessages
+  reloadScheduledMessages, renderScheduledMessages as renderFullScheduledMessages
 } from "./scheduled-message.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import { claudeGiveUpDelayMs, pendingFeedbackReady } from "./send-state.js";
@@ -259,13 +258,9 @@ export function createSessionAuxController({
     renderFullQueueArea(queuedArea, pane);
   }
 
-  function onQueueSnapshotApplied({ threadId, edits, render } = {}) {
+  function onQueueSnapshotApplied({ threadId, edits } = {}) {
     if (pane.primaryMain || capabilities.queuedEdit !== true) return null;
     reconcileQueuedEditRecovery(threadId, edits);
-    if (render && restoreUnfinishedQueuedMessageEdit(pane)) {
-      updateComposer();
-      return { handledQueueRender: true };
-    }
     return null;
   }
 
@@ -533,6 +528,7 @@ export function createSessionAuxController({
         : claudeOrAgyMessage ? "正在确认消息送达，确认后会自动更新，无需操作。"
         : receipt.action === "reorderQueued" ? "正在确认队列排序结果。"
         : receipt.action === "forkThread" ? "正在确认新聊天分支创建结果；不会重复创建。"
+        : pendingWithdrawal && receipt.receiptMissing ? "未找到定时消息撤回回执，请检查定时消息列表与草稿；不会重复撤回或发送。"
         : pendingWithdrawal ? "正在确认定时消息撤回结果；原内容与回执已保留，不会重复撤回或发送。"
         : pendingGoal ? "正在确认目标提交结果。"
         : pendingQueueItem && receipt.receiptMissing ? "未找到队列操作回执，请核对原生会话；不会自动重发。"
@@ -578,8 +574,8 @@ export function createSessionAuxController({
           size: "sm",
           onClick: () => void manuallyResolveGoalComposer(receipt)
         }));
-      } else if (!claudeOrAgyMessage && !queuedEditActions.has(receipt.action) && !pendingWithdrawal
-          && (unavailable || !pendingQueueItem || receipt.receiptMissing)) {
+      } else if (!claudeOrAgyMessage && !queuedEditActions.has(receipt.action)
+          && (unavailable || (!pendingQueueItem && !pendingWithdrawal) || receipt.receiptMissing)) {
         box.append(createButton({
           label: pendingGoal && !unavailable ? "已人工核对" : "已人工确认",
           accessibleLabel: "确认检查会话后解除锁定",
@@ -588,9 +584,13 @@ export function createSessionAuxController({
           compact: true,
           onClick: async () => {
             const generation = recoveryGeneration;
-            const title = pendingQueueItem ? "解除队列操作锁定" : pendingGoal ? "核对目标提交" : "解除发送锁定";
-            const body = pendingQueueItem
-              ? "请先检查本机或网页会话中的队列状态。解除锁定不会重复提交该队列操作；仅在已核对结果后继续。"
+            const title = pendingWithdrawal ? "解除定时撤回锁定"
+              : pendingQueueItem ? "解除队列操作锁定"
+              : pendingGoal ? "核对目标提交" : "解除发送锁定";
+            const body = pendingWithdrawal
+              ? "请先检查定时消息列表与输入框草稿。解除锁定不会重复撤回或发送；仅在已核对结果后继续。"
+              : pendingQueueItem
+                ? "请先检查本机或网页会话中的队列状态。解除锁定不会重复提交该队列操作；仅在已核对结果后继续。"
               : pendingGoal
                 ? "请先检查本机或网页会话中的目标状态。解除锁定不会重复提交该目标；仅在已核对结果后继续。"
                 : "请先检查本机或网页会话。解除锁定不会重发，但再次发送可能重复执行；仅在已核对结果后继续。";
@@ -600,7 +600,13 @@ export function createSessionAuxController({
             savePending(null, receipt);
             updateComposer();
             const paneOnlineNow = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
-            if (pendingQueueItem && paneOnlineNow && currentThreadId() === receipt.payload?.threadId) {
+            if (pendingWithdrawal && paneOnlineNow && currentThreadId() === receipt.payload?.threadId) {
+              if (capabilities.fullScheduledControls === true && typeof reloadScheduledMessages === "function") {
+                void reloadScheduledMessages(receipt.payload?.threadId).catch(() => {});
+              } else {
+                void fetchScheduledMessages();
+              }
+            } else if (pendingQueueItem && paneOnlineNow && currentThreadId() === receipt.payload?.threadId) {
               void pane.reloadQueue?.().catch(() => {});
             } else if (paneOnlineNow && id) {
               void pane.reloadThread().catch(() => {});
@@ -718,21 +724,20 @@ export function createSessionAuxController({
             }
           }
         }));
-        if (!capabilities.allowCreating) {
-          box.append(createButton({
-            label: "忽略",
-            accessibleLabel: "丢弃上次失败保留的草稿",
-            variant: "text",
-            size: "sm",
-            compact: true,
-            onClick: () => {
-              failedInputRecoveries.delete(recId);
-              if (failed.sessionRecovery) persistSmallInputRecoveries();
-              else void recoveryStore.remove(failed.recoveryScope || scope, "failed", recId).catch(() => {});
-              renderSessionPendingArea();
-            }
-          }));
-        }
+        // 主会话与侧边面板统一开放“忽略”入口，允许用户在不清空当前草稿的前提下丢弃不再需要的恢复记录。
+        box.append(createButton({
+          label: "忽略",
+          accessibleLabel: "丢弃保留的恢复草稿",
+          variant: "text",
+          size: "sm",
+          compact: true,
+          onClick: () => {
+            failedInputRecoveries.delete(recId);
+            if (failed.sessionRecovery) persistSmallInputRecoveries();
+            else void recoveryStore.remove(failed.recoveryScope || scope, "failed", recId).catch(() => {});
+            renderSessionPendingArea();
+          }
+        }));
         stage.append(box);
       }
     }

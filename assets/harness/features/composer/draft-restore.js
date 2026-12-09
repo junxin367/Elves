@@ -50,11 +50,11 @@ import { allReceipts, clearReceiptRegistry, installReceipt, receiptById } from "
 import { clearReceiptActivity, clearStoredReceipts, receiptBelongsHere } from "../conversation/receipt-context.js";
 import { clearAllGoalEditState, goalComposerRecoveries, setSelectedGoal } from "../goal/state.js";
 import { setSelectedScheduledAt } from "./scheduled-state.js";
-import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
+import { editingMessage, registerMessageEditRecovery, setEditingMessage } from "../messages/message-edit.js";
 import { sentMessageDisplays } from "../queue/sent-display.js";
 import {
-  clearPaneEditingQueuedMessages, clearQueueReorders, editingQueuedMessage, queuedEditChain, queuedEdits,
-  setEditingQueuedMessage, setPaneEditingQueuedMessage, validQueuedMessageEdit
+  clearPaneEditingQueuedMessages, clearQueueReorders, editingQueuedMessage, queuedEdits,
+  setEditingQueuedMessage, setPaneEditingQueuedMessage
 } from "../queue/state.js";
 import { isAntigravity, isClaude, privateInputScope } from "../session/capabilities.js";
 import { setSessionInstanceRequest, setSessionInstances } from "../session/instances.js";
@@ -164,25 +164,10 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
       installReceipt({ ...record, recoveryRef: record.id });
   }
   for (const record of allReceipts()) if (record.draft) submittedDrafts.set(record.payload, record.draft);
-  // 用户要求客户端重开后直接恢复最后的编辑正文和附件；恢复记录与普通草稿分开，不能跨授权借用。
-  // 连续切换编辑产生的栈式记录中，优先恢复栈顶（未被其他记录作为 previousEdit 引用），避免旧底层记录遮蔽最新编辑。
-  const referencedPreviousEditIds = new Set();
-  for (const { id, value: edit } of savedQueueEdits) {
-    if (!validQueuedMessageEdit(edit) || edit.editId !== id || edit.deviceId !== value.device.id
-        || edit.recoveryScope !== scope) continue;
-    const chain = typeof queuedEditChain === "function" ? queuedEditChain(edit.previousEdit)
-      : (() => {
-        const list = [];
-        for (let node = edit.previousEdit, steps = 0; node && steps < 32; node = node.previousEdit, ++steps)
-          list.push(node);
-        return list;
-      })();
-    for (const node of chain) referencedPreviousEditIds.add(node.editId);
+  // 用户要求（2026-12-09）：排队消息取回直接作为普通草稿，不再恢复受限排队编辑态，启动恢复时顺手清理旧版 queue-edit 持久化残留。
+  for (const { id } of savedQueueEdits) {
+    void recoveryStore.remove(scope, "queue-edit", id).catch(() => {});
   }
-  for (const { id, value: edit } of savedQueueEdits)
-    if (validQueuedMessageEdit(edit) && edit.editId === id && edit.deviceId === value.device.id
-        && edit.recoveryScope === scope && !referencedPreviousEditIds.has(id) && !queuedEdits.has(edit.threadId))
-      queuedEdits.set(edit.threadId, edit);
   for (const { id: savedId, value: draft } of savedDrafts) {
     const id = savedId.startsWith("$new:claude:") && value.claudeInstanceId
       ? newDraftKey(savedId.slice("$new:claude:".length), "claude", value.claudeInstanceId) : savedId;
@@ -231,7 +216,14 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
     if (draft.goalMode) goalDrafts.set(id, draft.goalMode);
     if (Number.isSafeInteger(draft.scheduledAtMs) && draft.scheduledAtMs > 0)
       scheduledAtDrafts.set(id, draft.scheduledAtMs);
-    if (typeof draft.scheduledMessage?.withdrawalId === "string") scheduledMessageDrafts.set(id, draft.scheduledMessage);
+    const hasVisibleDraftContent = Boolean(
+      draft.text || draft.skills.length || fileMentionDrafts.has(id) || inlineQuoteDrafts.has(id)
+      || draft.attachments.length || (typeof quoteDrafts !== "undefined" && quoteDrafts.has(id))
+      || draft.goalMode || scheduledAtDrafts.has(id)
+    );
+    if (hasVisibleDraftContent && typeof draft.scheduledMessage?.withdrawalId === "string") {
+      scheduledMessageDrafts.set(id, draft.scheduledMessage);
+    }
     const permissionBackend = draftKeyBackend(id);
     if (permissionBackend && typeof draft.permissionMode === "string"
         && permissionModeKnown(permissionBackend, draft.permissionMode))
@@ -493,4 +485,7 @@ export function clearSubmittedDraft(payload, current = true) {
       else pane.clearSubmittedInput?.(payload);
     }
   }
+}
+if (typeof registerMessageEditRecovery === "function") {
+  registerMessageEditRecovery(recoverFailedInput);
 }

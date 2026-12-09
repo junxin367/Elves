@@ -353,81 +353,47 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
     return src.slice(start, end);
   };
 
-  // 1) 队列编辑 submitQueuedMessageEdit：仅校验最终序列化载荷 prompt，前导空白 + Skill + /goal + 引用绝不误拦
-  const submitQueuedSrc = extractRange(
-    queuedEditSrc,
-    "export async function submitQueuedMessageEdit(",
-    "\n  if (quotes.length && session.capabilities?.quotedReferences !== true)"
-  ).replace(/^export\s+/, "") + "\n  return { passedGoalQuoteCheck: true, prompt, quotes };\n}";
+  // 1) 用户要求（2026-12-09）：排队消息取回后即为普通草稿，发送统一走普通发送路径；
+  //    合并前若当前草稿已开启目标模式且待取回排队消息含引用，须提前拦截并保留原排队项，不静默丢弃引用也不误删队列。
   const composerPromptFn = extractRange(
     promptEditorSrc,
     "export function composerPrompt(",
     "\nexport function resizeEditorInput("
   ).replace(/\bexport\s+/g, "");
-
-  const runQueuedEditGoalCheck = async ({ text, skills = [], quotes = [] }) => {
-    const notices = [];
-    const ctx = vm.createContext({
-      editingQueuedMessage: { state: "editing", threadId: "t-1", hydrating: false },
-      busy: false,
-      stopping: false,
-      pending: null,
-      connected: true,
-      session: { capabilities: { quotedReferences: true } },
-      readMainSessionState: () => ({ selectedId: "t-1", thread: { id: "t-1", backend: "codex" } }),
-      threadReadOnly: () => false,
-      getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
-      snapshotDraft: () => ({ text, skills, quotes }),
-      commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
-        : String(p).startsWith("antigravity-skill:") ? "antigravity" : ""),
-      antigravityUnsupportedGoalControl: () => "",
-      isGoalSlashPrompt,
-      notice: (msg, err) => notices.push({ msg, err })
-    });
-    vm.runInContext(
-      `${composerPromptFn}
-       function composerInputContent(draft) {
-         return { prompt: composerPrompt(draft.text, draft.skills, false), quotes: draft.quotes || [] };
-       }
-       ${submitQueuedSrc}`,
-      ctx
-    );
-    const result = await ctx.submitQueuedMessageEdit(null);
-    return { result, notices };
-  };
+  const queuedEditHelpers = [
+    extractRange(queuedEditSrc, "const MAX_ORDINARY_IMAGES =", "\nfunction applyRemovedQueueSnapshot("),
+    extractRange(queuedEditSrc, "export function restoreUnfinishedQueuedMessageEdit(", "\n// 用户要求（2026-12-09）：点击"),
+    extractRange(queuedEditSrc, "export async function submitQueuedMessageEdit(", "\n// 空输入框按上方向键")
+  ].join("\n").replace(/\bexport\s+/g, "");
+  const qeCtx = vm.createContext({
+    Set, Array, Object, Number, String, Math, JSON, Promise,
+    MAX_FILE_MENTIONS: 32, MAX_INLINE_QUOTES: 10, MAX_QUOTES: 5,
+    isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder",
+    inputDraftEmpty: draft => !draft?.text && !(draft?.skills?.length) && !(draft?.attachments?.length) && !(draft?.quotes?.length),
+    commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
+      : String(p).startsWith("antigravity-skill:") ? "antigravity" : "")
+  });
+  vm.runInContext(`${composerPromptFn}\n${queuedEditHelpers}`, qeCtx);
+  assert.equal(await qeCtx.submitQueuedMessageEdit(), false, "已取消受限排队编辑态，发送统一走普通发送路径");
+  assert.equal(qeCtx.restoreUnfinishedQueuedMessageEdit(), false, "不再跨端自动拉回服务端未提交排队编辑事务");
 
   const sampleQuote = [{ id: "q1", kind: "message", text: "参考上下文" }];
-  const leadingSpaceSkillRes = await runQueuedEditGoalCheck({
-    text: "  /goal 说明",
-    skills: [{ name: "fai-ops", path: "/repo/skills/fai-ops/SKILL.md", _offset: 2 }],
-    quotes: sampleQuote
-  });
-  assert.equal(leadingSpaceSkillRes.result?.passedGoalQuoteCheck, true, "队列编辑「前导空白 + Skill 芯片 + /goal + 引用」序列化为 $fai-ops /goal 说明，不得误拦");
-  assert.equal(leadingSpaceSkillRes.result?.prompt, "$fai-ops /goal 说明");
-  assert.equal(leadingSpaceSkillRes.notices.length, 0);
-
-  const exactGoalQueuedRes = await runQueuedEditGoalCheck({
-    text: "  /goal 说明",
-    skills: [],
-    quotes: sampleQuote
-  });
-  assert.equal(exactGoalQueuedRes.result, undefined, "队列编辑句首 /goal + 引用必须拦截");
-  assert.match(exactGoalQueuedRes.notices[0]?.msg || "", /目标模式暂不支持附带引用/);
-
-  const brokenSkillQueuedRes = await runQueuedEditGoalCheck({
-    text: "/goal 说明",
-    skills: [{ name: "missing", path: "", _offset: 0 }],
-    quotes: sampleQuote
-  });
-  assert.equal(brokenSkillQueuedRes.result, undefined, "队列编辑失效 Skill（path === ''）被剥离后暴露 /goal + 引用必须拦截");
-  assert.match(brokenSkillQueuedRes.notices[0]?.msg || "", /目标模式暂不支持附带引用/);
-
-  const gooalQueuedRes = await runQueuedEditGoalCheck({
-    text: "/gooal 说明",
-    skills: [],
-    quotes: sampleQuote
-  });
-  assert.equal(gooalQueuedRes.result?.passedGoalQuoteCheck, true, "队列编辑无 goalMode，/gooal + 引用与后端一致不拦截");
+  const mergedWithLeadingSpace = qeCtx.mergeOrdinaryDrafts(
+    { text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null },
+    {
+      text: "  /goal 说明",
+      skills: [{ name: "fai-ops", path: "/repo/skills/fai-ops/SKILL.md", _offset: 2 }],
+      quotes: sampleQuote
+    }
+  );
+  assert.equal(
+    qeCtx.composerPrompt(mergedWithLeadingSpace.text, mergedWithLeadingSpace.skills, false),
+    "$fai-ops /goal 说明",
+    "取回为普通草稿后「前导空白 + Skill 芯片 + /goal + 引用」序列化结果保持一致"
+  );
+  assert.equal(mergedWithLeadingSpace.quotes.length, 1);
+  assert.match(queuedEditSrc, /base\.goalMode && \(mergedQuotes\.length > 0 \|\| incomingMeta\.inlineQuoteCount > 0\)/,
+    "目标模式普通草稿合并含引用的排队消息前必须预检拦截");
 
   // 2) session-composer.js 统一 /gooal 口径与 quoteConflictReason || queueImageNote 优先级
   const goalRulesSnippet = extractRange(
@@ -948,57 +914,29 @@ test("[OPT-011 第 3 轮回归] 队列编辑 fast/permissions-saving 拦截、se
   assert.equal(normalBrokenGoalModeClear.passed, false, "AGY 目标模式失效 Skill + /goal clear 剥离后必须拦截");
   assert.match(normalBrokenGoalModeClear.notices[0]?.msg || "", /Antigravity 仅支持 \/goal/);
 
-  // 3b) 队列编辑路径（queued-edit.js）
-  const submitQueuedSrc = extractRange(
+  // 3b) 排队取回为普通草稿后同样走上述普通发送 AGY Skill + /goal 校验路径，不再存在独立受限 submitQueuedMessageEdit 路径
+  const ordinaryFn = extractRange(
     queuedEditSrc,
-    "export async function submitQueuedMessageEdit(",
-    "\n  if (quotes.length && session.capabilities?.quotedReferences !== true)"
-  ).replace(/^export\s+/, "") + "\n  return { passed: true, prompt };\n}";
-  const runQueuedAgyGoalCheck = async ({ text, skills = [] }) => {
-    const notices = [];
-    const ctx = vm.createContext({
-      editingQueuedMessage: { state: "editing", threadId: "t-agy", hydrating: false },
-      busy: false,
-      stopping: false,
-      pending: null,
-      connected: true,
-      session: { capabilities: { quotedReferences: true } },
-      readMainSessionState: () => ({ selectedId: "t-agy", thread: { id: "t-agy", backend: "antigravity" } }),
-      threadReadOnly: () => false,
-      getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
-      snapshotDraft: () => ({ text, skills, quotes: [] }),
-      isAntigravity: () => true,
-      commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
-        : String(p).startsWith("antigravity-skill:") ? "antigravity" : ""),
-      isGoalSlashPrompt,
-      notice: (msg, err) => notices.push({ msg, err })
-    });
-    vm.runInContext(
-      `${composerPromptFn}
-       ${agyGoalControlFn}
-       function composerInputContent(draft) {
-         return { prompt: composerPrompt(draft.text, draft.skills, false), quotes: draft.quotes || [] };
-       }
-       ${submitQueuedSrc}`,
-      ctx
-    );
-    const result = await ctx.submitQueuedMessageEdit(null);
-    return { result, notices };
-  };
-
-  const queuedAgySkillGoal = await runQueuedAgyGoalCheck({ text: "/goal", skills: [agySkill] });
-  assert.equal(queuedAgySkillGoal.result?.passed, true, "AGY 队列编辑 [Skill] + /goal 不得被误拦");
-  assert.equal(queuedAgySkillGoal.result?.prompt, "/fai-ops /goal");
-  assert.equal(queuedAgySkillGoal.notices.length, 0);
-
-  const queuedAgySkillGoalClear = await runQueuedAgyGoalCheck({ text: "/goal clear", skills: [agySkill] });
-  assert.equal(queuedAgySkillGoalClear.result?.passed, true, "AGY 队列编辑 [Skill] + /goal clear 不得被误拦");
-  assert.equal(queuedAgySkillGoalClear.result?.prompt, "/fai-ops /goal clear");
-  assert.equal(queuedAgySkillGoalClear.notices.length, 0);
-
-  const queuedAgyBrokenSkill = await runQueuedAgyGoalCheck({ text: "/goal clear", skills: [brokenSkill] });
-  assert.equal(queuedAgyBrokenSkill.result, undefined, "AGY 队列编辑失效 Skill (path === '') + /goal clear 剥离后必须拦截");
-  assert.match(queuedAgyBrokenSkill.notices[0]?.msg || "", /Antigravity 仅支持 \/goal/);
+    "export function buildDraftFromQueuedPayload(",
+    "\n// 兼容连接旧版后端"
+  ).replace(/\bexport\s+/g, "");
+  const agyDraftCtx = vm.createContext({
+    Array, Object,
+    isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder",
+    queuedMessageInputDraft: msg => ({
+      text: msg.context?.composerDraft?.text ?? msg.text ?? "",
+      skills: msg.context?.composerDraft?.skills || [],
+      fileMentions: [], inlineQuotes: [], quotes: []
+    })
+  });
+  vm.runInContext(ordinaryFn, agyDraftCtx);
+  const restoredAgyDraft = agyDraftCtx.buildDraftFromQueuedPayload({
+    prompt: "/fai-ops /goal clear",
+    skills: [],
+    composerDraft: { text: "/goal clear", skills: [agySkill] }
+  });
+  assert.deepEqual(runNormalAgyGoalCheck({ text: restoredAgyDraft.text, skills: restoredAgyDraft.skills }), { passed: true, notices: [] },
+    "AGY 取回排队消息为普通草稿后，[Skill] + /goal clear 走普通发送不得被误拦");
 });
 
 async function findChromiumExecutable() {

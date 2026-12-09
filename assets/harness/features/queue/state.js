@@ -85,14 +85,10 @@ export function validQueuedMessageEdit(edit, depth = 0) {
     && (edit.previousEdit == null || validQueuedMessageEdit(edit.previousEdit, depth + 1))
     && ["starting", "editing"].includes(edit.state);
 }
-// 从会话存储恢复未完成的排队消息编辑。
+// 用户要求（2026-12-09）：排队消息取回即为普通草稿，升级后自动清理旧版会话存储中的受限队列编辑残留。
 export function restoreQueuedEdits() {
   try {
-    const stored = JSON.parse(sessionStorage.getItem("elves-queue-edits") || "[]");
-    if (Array.isArray(stored)) for (const edit of stored) {
-      if (!validQueuedMessageEdit(edit)) continue;
-      queuedEdits.set(edit.threadId, edit);
-    }
+    sessionStorage.removeItem("elves-queue-edits");
   } catch {}
 }
 export async function queuedEditFingerprint(action, payload) {

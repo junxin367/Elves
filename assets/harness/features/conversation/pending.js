@@ -30,7 +30,7 @@ import {
 } from "../messages/message-edit.js";
 import { applyQueueReorderResult, confirmQueuedSteerDisplay, reloadQueue } from "../queue/queue.js";
 import { checkQueuedMessageEdit } from "../queue/queued-edit-recovery.js";
-import { completeQueuedEditAction, finishQueuedMessageEdit } from "../queue/queued-edit.js";
+import { applyWithdrawnQueuedMessageDraft, completeQueuedEditAction, finishQueuedMessageEdit } from "../queue/queued-edit.js";
 import { clearSentMessageDisplays, confirmSendDisplay } from "../queue/sent-display.js";
 import {
   pendingSteer, queuedEditActions, queuedEditById, queuedEdits, setPendingSteer
@@ -95,8 +95,10 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
         // AGY 普通消息受理期间只复用发送按钮，不把“等待开始/响应”做成回执提示；传输或送达未知另行处理。
         ...(!goalAction && (action === "send" && antigravityThreadId(payload.threadId)
           || action === "create" && payload.backend === "antigravity") ? { agySending: true } : {}),
-        ...(["send", "create", "setGoal", "editMessage", "withdrawScheduledMessage"].includes(action) ? {
+        ...(["send", "create", "setGoal", "editMessage", "withdrawScheduledMessage"].includes(action)
+          || (action === "removeQueued" && payload?.returnDraft === true && recoveryDraft) ? {
           // 历史回退事件会重新加载正文；先保存编辑文字与引用，失败或刷新后不能随旧消息节点一起丢失。
+          // 排队取回（removeQueued + returnDraft）同步保存本地兜底草稿，兼容连接旧版服务端时断网恢复不丢稿。
           draft: action === "editMessage"
             ? {
               text: payload.prompt,
@@ -105,7 +107,9 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
               quotes: Array.isArray(payload.quotes) ? payload.quotes.map(entry => ({ ...entry })) : [],
               goalMode: null
             }
-            : action === "withdrawScheduledMessage" && recoveryDraft ? recoveryDraft : submittedDrafts.get(payload) || snapshotDraft(),
+            : (action === "withdrawScheduledMessage" || action === "removeQueued") && recoveryDraft
+              ? recoveryDraft
+              : submittedDrafts.get(payload) || snapshotDraft(),
           ...(goalAction && (!payload?.threadId || readMainSessionState().selectedId === payload.threadId)
             ? { goalReadVersion: readMainSessionState().goalVersion } : {}),
           ...(action === "withdrawScheduledMessage" ? { scheduledMessageData: recoveryData } : {})
@@ -474,6 +478,12 @@ async function checkOriginalReceipt(current) {
       if (receipt.state === "completed") {
         if (current.action === "steerQueued")
           confirmQueuedSteerDisplay(id, current.payload.messageId, receipt.result);
+        if (current.action === "removeQueued" && current.payload?.returnDraft === true) {
+          applyWithdrawnQueuedMessageDraft(id, { ...receipt.result, messageId: current.payload.messageId }, {
+            fallbackDraft: current.draft || null,
+            interactive: false
+          });
+        }
         await dispatchReceiptEvent(id, {
           kind: "queue_completed",
           action: current.action,
@@ -656,6 +666,11 @@ async function checkOriginalReceipt(current) {
           }
         }
         // 未确认的原请求继续保留为页面内提示，避免每次恢复连接都弹同一条红色错误。
+        if (!current.receiptMissing) savePending({ ...current, receiptMissing: true });
+        updateComposer(); return;
+      }
+      if (current.action === "withdrawScheduledMessage") {
+        // 定时消息撤回回执 404 无法证明原撤回是否已完成，标记 receiptMissing 以开放横幅“已人工确认”解锁入口。
         if (!current.receiptMissing) savePending({ ...current, receiptMissing: true });
         updateComposer(); return;
       }

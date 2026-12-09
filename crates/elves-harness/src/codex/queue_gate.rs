@@ -847,12 +847,13 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        // 用户要求（2026-12-09）：重启恢复时旧版 state == "editing" 项自动还原为可见系统暂停项，避免永久隐藏阻塞。
         assert_eq!(
             restored.data.queues["thread"]
                 .iter()
                 .map(|message| message.state.as_str())
                 .collect::<Vec<_>>(),
-            ["paused", "paused", "unknown", "editing"]
+            ["paused", "paused", "unknown", "paused"]
         );
         assert_eq!(
             restored.data.queues["thread"]

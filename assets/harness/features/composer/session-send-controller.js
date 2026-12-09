@@ -166,16 +166,29 @@ export function createSessionSendController({
   function draftSnapshot() {
     syncSelectedSkillsFromPrompt(prompt);
     const key = currentKey();
+    const text = promptPlainText(prompt);
+    const skills = state.selectedSkills.map(skill => ({ ...skill }));
+    const fileMentions = (state.selectedFileMentions || []).map(item => ({ ...item }));
+    const inlineQuotes = (state.selectedInlineQuotes || []).map(item => ({ ...item }));
+    const att = attachments.snapshot();
+    const quotes = (state.quotedReferences || []).map(entry => ({ ...entry }));
+    const goalMode = state.selectedGoal;
+    const scheduledAtMs = state.selectedScheduledAt;
+    const hasVisibleContent = Boolean(
+      text || skills.length || fileMentions.length || inlineQuotes.length
+      || att.length || quotes.length || goalMode
+      || (Number.isSafeInteger(scheduledAtMs) && scheduledAtMs > 0)
+    );
     return {
-      text: promptPlainText(prompt),
-      skills: state.selectedSkills.map(skill => ({ ...skill })),
-      fileMentions: (state.selectedFileMentions || []).map(item => ({ ...item })),
-      inlineQuotes: (state.selectedInlineQuotes || []).map(item => ({ ...item })),
-      attachments: attachments.snapshot(),
-      quotes: (state.quotedReferences || []).map(entry => ({ ...entry })),
-      goalMode: state.selectedGoal,
-      scheduledAtMs: state.selectedScheduledAt,
-      ...(key && scheduledMessageDrafts.has(key) ? {
+      text,
+      skills,
+      fileMentions,
+      inlineQuotes,
+      attachments: att,
+      quotes,
+      goalMode,
+      scheduledAtMs,
+      ...(hasVisibleContent && key && scheduledMessageDrafts.has(key) ? {
         scheduledMessage: {
           ...scheduledMessageDrafts.get(key),
           model: state.selectedModel,

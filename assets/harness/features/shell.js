@@ -58,7 +58,6 @@ import { editingMessage, updateMessageEditor } from "./messages/message-edit.js"
 import { createSubagentIcon, subagentName } from "./messages/subagents.js";
 import { markVisibleThreadRead } from "./messages/user-content.js";
 import { setPendingNotificationOpen } from "./notifications.js";
-import { restoreUnfinishedQueuedMessageEdit } from "./queue/queued-edit.js";
 import {
   activeBackend, anyBackendConnected, isAntigravity, isClaude, isTransportConnected, privateInputScope,
   sideThreadsEnabled, subagentsEnabled, threadReadOnly
@@ -175,7 +174,6 @@ export function shell() {
         workspaceOpenIn?.updateContext();
         sessionTools?.updateContext();
         syncRelatedSessionLayout();
-        if (typeof restoreUnfinishedQueuedMessageEdit === "function") restoreUnfinishedQueuedMessageEdit();
         if (composerRefs?.permissionsBtn) updateComposerPermissions();
         const backendSelect = composerRefs?.backendSelect;
         const distribution = JSON.stringify([availableSessionInstances(), appearance.sessionInstances, creationInstanceId]);

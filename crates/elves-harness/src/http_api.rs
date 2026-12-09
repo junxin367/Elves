@@ -1312,6 +1312,8 @@ pub(super) async fn session(
     // 用户要求全端全实例统一暂存附件架构：显式声明统一暂存上传与编辑区视频预览能力，兼容连接旧后端的降级路径。
     response["capabilities"]["unifiedStagedInputs"] = json!(native_write_available);
     response["capabilities"]["stagedVideoPreview"] = json!(true);
+    // 用户要求（2026-12-09）：排队消息取回直接作为普通草稿，支持 removeQueued(returnDraft: true) 原子取出并重暂存附件。
+    response["capabilities"]["queuedWithdrawDraft"] = json!(native_write_available);
     response["capabilities"]["sideIdleRelease"] = json!(true);
     // 用户要求各端都提供“关闭其他占用”，不再区分设备；仍声明为能力，是为了让内置旧网页包（如 Android 先于服务端升级）
     // 连到不认识该动作的旧后台时不显示按钮。单独赋值：上面的 json! 已接近宏递归上限，再加一项无法编译。

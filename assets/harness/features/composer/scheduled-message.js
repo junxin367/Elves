@@ -11,7 +11,7 @@ import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "..
 import { notice } from "../../ui/notice.js";
 import { closeComposerMenus, mutate, renderSidebar, updateComposer } from "../../core/actions.js";
 import {
-  canMainPaneTakeFocus, getMainConversationPane, getMainPaneAttachments, getMainPaneRef,
+  canMainPaneTakeFocus, getConversationPanesForThread, getMainConversationPane, getMainPaneAttachments, getMainPaneRef,
   readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
 import { busy, connected, nativeConnectionVersion, pageLeaving, session, stopping } from "../../core/state.js";
@@ -288,14 +288,32 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
   const before = current();
   const replaceable = () => inputDraftEmpty(current()) || visible() && record.selectionToken === readMainSessionState().selectionToken
     && JSON.stringify(current()) === JSON.stringify(record.draft);
-  if (!replaceable()) { updateComposer(); return; }
+  const syncSidePanesAfterWithdrawal = ({ restore = false } = {}) => {
+    if (typeof getConversationPanesForThread !== "function") return;
+    for (const sidePane of getConversationPanesForThread(key)) {
+      if (sidePane.primaryMain || sidePane.disposed) continue;
+      if (restore) sidePane.composer?.restoreDraft?.(key);
+      sidePane.composer?.onScheduledMessagesChanged?.();
+      sidePane.composer?.onReceiptChanged?.();
+      sidePane.composer?.updateComposer?.();
+    }
+  };
+  if (!replaceable()) {
+    updateComposer();
+    syncSidePanesAfterWithdrawal({ restore: false });
+    return;
+  }
   if (!inputDraftEmpty(before)) {
     const backup = { ...recovery, id: `scheduled-backup-${record.id}`, draft: before, recoveryReason: "scheduled-edit-backup" };
     await recoveryStore.put(scope, [{ kind: "failed", id: backup.id, value: backup }]);
     if (!authorized()) return;
     failedInputRecoveries.set(backup.id, backup);
   }
-  if (!replaceable()) { updateComposer(); return; }
+  if (!replaceable()) {
+    updateComposer();
+    syncSidePanesAfterWithdrawal({ restore: false });
+    return;
+  }
   storeDraft(key, draft);
   if (visible()) {
     restoreDraft(key);
@@ -314,6 +332,7 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
   if (!authorized()) return;
   failedInputRecoveries.delete(recovery.id);
   updateComposer();
+  syncSidePanesAfterWithdrawal({ restore: true });
 }
 
 export async function submitScheduledMessage(payload) {

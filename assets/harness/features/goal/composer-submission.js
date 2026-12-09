@@ -22,7 +22,7 @@ import { selectCreatedThread } from "../composer/new-chat-settings.js";
 import { focusPromptEditor } from "../composer/prompt-editor.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
 import { pending } from "../conversation/pending-state.js";
-import { installReceipt, receiptById } from "../conversation/receipt-registry.js";
+import { installReceipt, receiptById, receiptForPayload } from "../conversation/receipt-registry.js";
 import { receiptInView, receiptNotice } from "../conversation/receipt-context.js";
 import { savePending } from "../conversation/pending-store.js";
 import { dismissGoalComposerRecovery, goalPayloadForThread, persistGoalComposerRecoveries } from "./composer.js";
@@ -127,6 +127,9 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
   } else if (outcome === "succeeded") {
     clearSubmittedDraft(record.payload, ownsSelection && readMainSessionState().selectedId === record.payload.threadId);
     goalComposerRecoveries.delete(threadId); persistGoalComposerRecoveries();
+  } else if (outcome === "failed" && threadId && goalComposerRecoveries.get(threadId)?.id === record.id) {
+    goalComposerRecoveries.set(threadId, { ...updated, recoveryState: "failed" });
+    persistGoalComposerRecoveries();
   }
   const targetPanes = pane
     ? [pane]
@@ -164,18 +167,24 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
   return outcome;
 }
 export async function manuallyResolveGoalComposer(record) {
-  if (pending?.id !== record.id || record.deviceId !== session?.device.id || busy || !connected) return;
   const id = goalRecordThreadId(record);
+  const findInstalledReceipt = () => (typeof receiptById === "function" ? receiptById(record.id) : null)
+    || (pending?.id === record.id ? pending : null);
+  const isCurrentRecord = () => Boolean(
+    findInstalledReceipt()
+    || (id && goalComposerRecoveries.get(id)?.id === record.id)
+  );
+  if (!isCurrentRecord() || record.deviceId !== session?.device.id || busy || !connected) return;
   // 精简解锁说明，保留本机核对、草稿处理和结果未知时禁止重发的边界。
   const description = id
     ? "本机核对首条消息和目标后，仅继续设置目标，不重建会话或重发。未完成目标请从目标栏编辑。"
     : "本机确认未创建会话、未执行首条消息后解锁，草稿保留。无法确认时保留回执，勿重复提交。";
   if (!await confirmAction("核对目标提交", description, "已在本机核对，解除锁定", true)
-      || pending?.id !== record.id || record.deviceId !== session?.device.id || busy || !connected) return;
+      || !isCurrentRecord() || record.deviceId !== session?.device.id || busy || !connected) return;
   if (id) {
     try {
       const read = await api("/api/read/thread", { threadId: id });
-      if (pending?.id !== record.id || record.deviceId !== session?.device.id) return;
+      if (!isCurrentRecord() || record.deviceId !== session?.device.id) return;
       if (read.thread?.id !== id) throw new Error("会话读取结果不匹配，请保留原回执继续核对");
       // 只核对会话存在与当前目标，不把相同正文当成本次提交成功证据。
       if (readMainSessionState().selectedId === id) await reloadThread();
@@ -185,9 +194,24 @@ export async function manuallyResolveGoalComposer(record) {
       await applyGoalComposerReceipt({ ...record, goalSubmission: state },
         { state: "failed", result: { ...record.result, goalSubmission: state } },
         { allowSelection: true, manuallyVerified: true });
-    } catch (error) { notice(`核对失败，仍保留目标提交锁定：${error.message}`, true); return; }
+    } catch (error) {
+      // 目标所属会话已被其他端删除时 /api/read/thread 返回 404，允许按人工核对解除目标恢复锁定，避免死锁。
+      if (error?.code === 404) {
+        if (!isCurrentRecord() || record.deviceId !== session?.device.id) return;
+        goalComposerRecoveries.delete(id);
+        persistGoalComposerRecoveries();
+        const installed = findInstalledReceipt();
+        if (installed) savePending(null, installed);
+        updateComposer();
+        notice("目标所属会话已不存在，已解除锁定。");
+        return;
+      }
+      notice(`核对失败，仍保留目标提交锁定：${error.message}`, true); return;
+    }
   } else {
-    savePending(null); updateComposer();
+    const installed = findInstalledReceipt();
+    if (installed) savePending(null, installed);
+    updateComposer();
   }
   notice("已按人工核对解除锁定，目标草稿已保留。已有会话只会重试设置目标。");
 }
@@ -231,13 +255,21 @@ export function renderGoalComposerRecovery(root) {
         } catch (error) { notice(`原目标回执尚未确认：${error.message}`, true); }
       },
     });
+    // 仅同会话存在其他未结案回执时禁用本会话目标恢复核对，避免其他会话的待确认回执跨会话锁死当前目标恢复。
+    const threadReceipt = recoveryThreadId && typeof receiptForPayload === "function"
+      ? receiptForPayload({ threadId: recoveryThreadId })
+      : pending;
+    const hasOtherThreadPending = Boolean(threadReceipt && threadReceipt.id !== record.id);
     const confirm = createButton({
       label: "已人工核对", accessibleLabel: "在本机核对后解除目标设置锁定",
-      variant: "text", size: "sm", disabled: !connected || busy || !!pending,
+      variant: "text", size: "sm", disabled: !connected || busy || hasOtherThreadPending,
       onClick: async () => {
-        if (pending && pending.id !== record.id) { notice("请先核对当前提交回执", true); return; }
-        if (!pending) savePending(record);
-        await manuallyResolveGoalComposer(pending);
+        const liveReceipt = recoveryThreadId && typeof receiptForPayload === "function"
+          ? receiptForPayload({ threadId: recoveryThreadId })
+          : pending;
+        if (liveReceipt && liveReceipt.id !== record.id) { notice("请先核对当前提交回执", true); return; }
+        // 不得在确认弹窗前提前写入 savePending(record)，否则用户取消弹窗会污染 elves-pending 并劫持新建会话。
+        await manuallyResolveGoalComposer(record);
       },
     });
     box.append(check, confirm);

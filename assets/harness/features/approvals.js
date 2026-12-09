@@ -7,10 +7,10 @@ import { element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { createActionInput, createTextarea, createTextInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
-import { getMainPaneRef, readMainSessionState } from "../core/pane-registry.js";
+import { getMainPaneRef, notifySidePanesApprovalChanged, readMainSessionState } from "../core/pane-registry.js";
 import { connected, session } from "../core/state.js";
-import { renderQueueArea, renderSidebar, updateComposer } from "../core/actions.js";
-import { submitAsyncQuestion, submitBlockingRequest } from "./approval-requests.js";
+import { reloadThread, renderQueueArea, renderSidebar, updateComposer } from "../core/actions.js";
+import { recoverQuestionReceipts, submitAsyncQuestion, submitBlockingRequest } from "./approval-requests.js";
 import { applyCompactApprovalDeck, collectExistingApprovalCards } from "./approval-deck.js";
 import {
   appendQuestionHeader,
@@ -29,7 +29,7 @@ import {
   blockingApprovalDraft, blockingApprovalDraftKey, blockingApprovalIdentity, blockingRequestState,
   disconnectApprovalResizeObserver, mcpToolApprovalPresentation, observeApprovalCommands,
   questionDrafts, questionReplyReceipts,
-  renderCommandApproval, renderMcpToolApproval, setApprovalSignature,
+  renderCommandApproval, renderMcpToolApproval, setApprovalSignature, setQuestionReceipt,
   updateBlockingApprovalControls
 } from "./approval-state.js";
 import { claudePlanOptionLabel, claudeRewindDialogText } from "./claude-notices.js";
@@ -170,8 +170,58 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
       || fields.some(question => !draft.get(question.id)?.trim());
   };
   if (submissionState) {
-    if (submissionState === "unknown")
+    if (submissionState === "unknown") {
       status.textContent = receipt?.skip ? "正在确认问题跳过结果。" : "正在确认回答结果。";
+      if (receipt && !threadReadOnly(requestThreadId)) {
+        actions.append(createButton({
+          label: "查回执",
+          accessibleLabel: "只查询原问答提交回执，不会重复提交",
+          variant: "text",
+          size: "sm",
+          compact: true,
+          disabled: !targetOnline,
+          onClick: () => {
+            if (typeof recoverQuestionReceipts === "function") void recoverQuestionReceipts();
+          },
+        }));
+        actions.append(createButton({
+          label: "已人工确认",
+          accessibleLabel: "确认会话记录后解除问答提交锁定",
+          variant: "text",
+          size: "sm",
+          compact: true,
+          onClick: async () => {
+            if (typeof confirmAction !== "function") return;
+            const deviceId = session?.device?.id;
+            const ok = await confirmAction(
+              "解除问答提交锁定",
+              "请先检查会话记录确认此问题是否已处理。解除锁定不会自动重发，但重新提交可能导致重复回答；仅在已核对结果后继续。",
+              "已核对，解除锁定",
+              true
+            );
+            if (!ok || session?.device?.id !== deviceId || questionReplyReceipts.get(key) !== receipt) return;
+            if (typeof setQuestionReceipt === "function") {
+              try { setQuestionReceipt(key, null); } catch { questionReplyReceipts.delete(key); }
+            } else {
+              questionReplyReceipts.delete(key);
+            }
+            // 主/侧同时打开同一会话时，侧边解锁须同步刷新主面板与侧边面板审批区，避免主面板滞留失效锁卡片。
+            if (typeof setApprovalSignature === "function") setApprovalSignature(null);
+            renderApprovals();
+            target?.onRefresh?.();
+            if (typeof renderSidebar === "function") renderSidebar();
+            if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(requestThreadId);
+            const liveOnline = typeof backendConnected === "function" ? backendConnected(target?.thread || requestThreadId) : connected;
+            if (liveOnline) {
+              if (target?.onReload) void target.onReload().catch(() => {});
+              if (typeof reloadThread === "function" && readMainSessionState().selectedId === requestThreadId) {
+                void reloadThread().catch(() => {});
+              }
+            }
+          },
+        }));
+      }
+    }
     if (receipt?.skip) skip.textContent = "跳过中…";
     else submit.textContent = "提交中…";
   } else if (!allowed) {
@@ -206,7 +256,7 @@ export function renderApprovals() {
     [...approvalReplies].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === activeThreadId)
       .map(([key, reply]) => [key, reply.state, pendingFeedbackReady(reply)]),
     [...questionReplyReceipts].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === activeThreadId)
-      .map(([key, reply]) => [key, reply.state, pendingFeedbackReady(reply)])]);
+      .map(([key, reply]) => [key, reply.state, Boolean(reply.receiptMissing), pendingFeedbackReady(reply)])]);
   const prevSig = root._paneApprovalSignature ?? null;
   if (signature === prevSig) {
     if (typeof resolvePendingFileReferencesInRoot === "function") {
@@ -259,6 +309,7 @@ function renderApprovalCards(root, activeThread, target = null) {
       request.params?.nativeQuestion ? request.params.questions?.map(question => question.multiSelect === true) : null,
       readOnly, approvalsAllowed(activeThread || requestThreadId), targetOnline,
       asyncQuestion ? [questionReplyReceipts.get(questionKey)?.state,
+        Boolean(questionReplyReceipts.get(questionKey)?.receiptMissing),
         pendingFeedbackReady(questionReplyReceipts.get(questionKey))] : null]);
     const stableRequestKey = JSON.stringify([requestThreadId, request.method, request.id]);
     const previous = previousCards.get(requestSignature);

@@ -1617,102 +1617,50 @@ test("消息队列同时展示图片与文件芯片及多附件计数，编辑�
     [{ editId: "e1", message: richMsg }]
   ), true, "同版本 queuedEdits 补齐 remoteImages 时应允许增强");
 
-  // 4) completeQueuedEditAction：取回前快照缺 remoteImages 时，用 beginQueuedEdit 权威 result.message 回填编辑框附件并解锁编辑
+  // 4) 用户要求（2026-12-09）：排队消息取回直接作为普通草稿，removeQueued(returnDraft: true) 返回的权威 draft
+  //    同时无损还原 staged-image 图片与 staged 视频/文件附件并直接写入普通草稿（零只读锁）。
   const queuedEditSource = await readFile(new URL("../../assets/harness/features/queue/queued-edit.js", import.meta.url), "utf8");
-  const appliedCalls = [];
-  const prompt = { value: "" };
-  const edit = {
-    threadId: "claude-t1",
-    editId: "edit-auth-1",
-    deviceId: "dev-1",
-    state: "starting",
-    message: { id: "m1", clientUserMessageId: "c1", createdAt: 100 },
-    originalText: "看截图和文档",
-    text: "看截图和文档",
-    initialText: "看截图和文档",
-    skills: [],
-    initialSkills: [],
-    initialAttachmentKeys: [],
-    completeInput: true,
-    attachments: [{ kind: "remote-file", name: "doc.txt", size: 10, source: "d".repeat(64) }],
-    originalImageSources: [],
-    imageRemoval: false,
-    imageEditing: false,
-    backup: { text: "", skills: [], attachments: [], goalMode: null },
-    previousEdit: null
-  };
-  const editCtx = rawVm.createContext({
-    session: { device: { id: "dev-1" } },
-    queuedEdits: new Map([["claude-t1", edit]]),
-    editingQueuedMessage: edit,
-    hydratedQueuedEdits: new WeakSet(),
-    readMainSessionState: () => ({ selectedId: "claude-t1", thread: { id: "claude-t1", queuedEdits: [] } }),
-    readMainComposerState: () => ({ modelChoiceVersion: 1 }),
-    getMainPaneRef: key => (key === "prompt" ? prompt : null),
-    getMainPaneAttachments: () => ({
-      setAttachments: (list, opts) => { appliedCalls.push({ list, opts }); },
-      snapshot: () => appliedCalls.at(-1)?.list || []
-    }),
-    applyQueuedSendResult: () => {},
-    queuedEditById: (_tid, eid) => (eid === edit.editId ? edit : null),
-    setSelectedSkills: () => {},
-    setSelectedGoal: () => {},
-    setSelectedScheduledAt: () => {},
-    setSelectedModel: () => {},
-    setSelectedEffort: () => "",
-    renderSelectedSkills: () => {},
-    snapshotDraft: () => ({ text: prompt.value, skills: [], attachments: appliedCalls.at(-1)?.list || [] }),
-    queuedEditAttachmentKeys: list => (list || []).map(item => `${item.kind}:${item.source}`),
-    queuedMessageInputDraft: msg => ({ text: msg.text || "", skills: [] }),
-    queueCapability: () => true,
-    validQueuedImageSources: () => true,
-    persistQueuedEdits: () => {},
-    restoreQueuedMessageEdit: () => {
-      appliedCalls.push({
-        restored: true,
-        list: edit.attachments,
-        opts: { readOnly: edit.imageEditing !== true, removableRemote: edit.imageRemoval === true }
-      });
-    },
-    attachmentsFromQueuedMessage: async msg => attachmentsFromQueuedMessage(msg),
-    finishQueuedMessageEdit: () => {},
-    updateComposer: () => {},
-    notice: msg => { throw new Error(`unexpected notice: ${msg}`); }
-  });
-  const hydrationBlock = queuedEditSource.slice(
-    queuedEditSource.indexOf("function messageHasRecoverableImages("),
-    queuedEditSource.indexOf("export async function beginQueuedMessageEdit(")
-  );
-  const completeBlock = queuedEditSource.slice(
-    queuedEditSource.indexOf("export function completeQueuedEditAction("),
-    queuedEditSource.indexOf("export async function submitQueuedMessageEdit(")
+  const parseBlock = queuedEditSource.slice(
+    queuedEditSource.indexOf("export function buildDraftFromQueuedPayload("),
+    queuedEditSource.indexOf("// 兼容连接旧版后端")
   ).replace(/^export /gm, "");
-  rawVm.runInContext(`${hydrationBlock}\n${completeBlock}`, editCtx);
-  const authResult = {
-    ok: true,
-    editId: edit.editId,
-    editState: "editing",
-    message: {
-      id: "m1",
-      text: "看截图和文档",
-      remoteImages: [{ source: "C:\\a.png", url: `/api/images/${"e".repeat(64)}`, mime: "image/png" }],
-      context: {
-        completeInput: true,
-        prompt: "看截图和文档",
-        imageAttachments: [{ src: "C:\\a.png", name: "a.png" }],
-        fileAttachments: [{ kind: "file", name: "doc.txt", size: 10, source: "d".repeat(64) }]
+  const draftCtx = rawVm.createContext({
+    Array, Object,
+    isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder",
+    queuedMessageInputDraft: msg => ({ text: msg.text || "", skills: [], fileMentions: [], inlineQuotes: [], quotes: [] })
+  });
+  rawVm.runInContext(parseBlock, draftCtx);
+  const authDraft = {
+    prompt: "看截图和视频",
+    skills: [],
+    images: [{
+      name: "a.png",
+      mime: "image/png",
+      size: 1234,
+      staged: { id: "11111111-1111-4111-8111-111111111111", index: 0, entries: 1 }
+    }],
+    files: [
+      {
+        kind: "file",
+        name: "demo.mp4",
+        size: 5678,
+        staged: { id: "22222222-2222-4222-8222-222222222222", index: 0, entries: 1 }
+      },
+      {
+        kind: "file",
+        name: "doc.txt",
+        size: 10,
+        staged: { id: "22222222-2222-4222-8222-222222222222", index: 1, entries: 1 }
       }
-    }
+    ]
   };
-  editCtx.completeQueuedEditAction("beginQueuedEdit", { threadId: "claude-t1", editId: edit.editId }, authResult, 1);
-  await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(edit.imageEditing, true, "经权威 result.message 补全后必须解锁图片编辑");
-  assert.equal(edit.imageRemoval, true, "经权威 result.message 补全后必须解锁图片删除");
-  assert.deepEqual(Array.from(edit.originalImageSources), ["C:\\a.png"]);
-  assert.equal(edit.attachments.length, 2, "编辑框附件须同时包含原文件与原图片");
-  assert.equal(appliedCalls.at(-1)?.restored, true, "补全后必须刷新编辑框回显");
-  assert.equal(appliedCalls.at(-1)?.opts?.readOnly, false, "补全后附件区不能再停留在只读锁定态");
+  const restoredDraft = draftCtx.buildDraftFromQueuedPayload(authDraft);
+  assert.equal(restoredDraft.text, "看截图和视频");
+  assert.equal(restoredDraft.attachments.length, 3, "取回普通草稿须同时还原图片、视频与文件附件");
+  assert.equal(restoredDraft.attachments[0].kind, "staged-image", "服务端重暂存图片应还原为可直接预览和普通发送的 staged-image");
+  assert.equal(restoredDraft.attachments[1].kind, "file");
+  assert.equal(restoredDraft.attachments[1].staged.id, "22222222-2222-4222-8222-222222222222", "视频保留暂存槽位用于普通草稿封面预览与播放");
+  assert.equal(restoredDraft.attachments[2].name, "doc.txt");
 });
 
 

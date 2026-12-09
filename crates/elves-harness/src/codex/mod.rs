@@ -118,6 +118,7 @@ pub(super) struct CodexHarness {
     connection_identity: Mutex<(String, Option<String>)>,
     pin_capability: Mutex<Option<(String, bool)>>,
     project_preferences: Mutex<Option<(std::path::PathBuf, projects::ProjectPreferences)>>,
+    state_dir: std::path::PathBuf,
     #[cfg(test)]
     project_codex_home: std::path::PathBuf,
     pub enabled: AtomicBool,
@@ -285,6 +286,7 @@ impl CodexHarness {
             connection_identity: Mutex::new((String::new(), None)),
             pin_capability: Mutex::new(None),
             project_preferences: Mutex::new(None),
+            state_dir: directory.to_path_buf(),
             #[cfg(test)]
             project_codex_home: directory.to_path_buf(),
             enabled: AtomicBool::new(false),

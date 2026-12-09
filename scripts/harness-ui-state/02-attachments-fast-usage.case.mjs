@@ -1339,8 +1339,9 @@ test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染�
   const sendControllerSource = await readFile(new URL("../../assets/harness/features/composer/session-send-controller.js", import.meta.url), "utf8");
   assert.match(sessionComposerSource, /const unifiedStaged = session\?\.capabilities\?\.unifiedStagedInputs === true;/);
   assert.match(sendControllerSource, /session\?\.capabilities\?\.unifiedStagedInputs !== true/);
+  // 用户要求（2026-12-09）：排队消息取回后直接作为普通草稿走统一发送链路（session-send-controller.js），不再保留独立 commitQueuedEdit 路径。
   const queuedEdit = await readFile(new URL("../../assets/harness/features/queue/queued-edit.js", import.meta.url), "utf8");
-  assert.match(queuedEdit, /session\.capabilities\?\.unifiedStagedInputs !== true/);
+  assert.match(queuedEdit, /returnDraft:\s*true/);
 });
 
 

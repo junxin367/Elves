@@ -610,7 +610,9 @@ impl RemoteQueue {
     }
     pub(super) fn recover(&mut self) {
         // 用户要求断线不丢消息；派发中断只能待核对，服务重启绝不能把未知结果恢复成可自动发送。
+        // 用户要求（2026-12-09）：重启后不再保留旧版服务端 editing 事务，恢复为可见系统暂停项避免永久阻塞队列与权限切换。
         let mut had_sending = false;
+        let mut recovered_editing = false;
         for message in &mut self.messages {
             if message.state == "sending" {
                 message.state = "unknown".into();
@@ -618,13 +620,24 @@ impl RemoteQueue {
                 // 从服务重启起算：重启后对端重新接上原生会话，这段时间里仍可能出现接收记录。
                 message.since = now_ms();
                 had_sending = true;
+            } else if message.state == "editing" {
+                message.state = "paused".into();
+                message.manual_paused = false;
+                message.reason = "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑".into();
+                recovered_editing = true;
+            }
+        }
+        for edit in self.edits.values_mut() {
+            if edit.state == "editing" {
+                edit.state = "canceled".into();
+                recovered_editing = true;
             }
         }
         if had_sending {
             self.pause_with_reason("服务曾重启，队列已暂停，请核对后手动重试");
         } else if self.paused {
-            // 旧存档或重启前在整队系统暂停期入队的 queued / manual_paused 项（含编辑原件）启动时统一归一化为系统暂停。
-            let mut changed = false;
+            // 旧存档或重启前在整队系统暂停期入队的 queued / manual_paused 项启动时统一归一化为系统暂停。
+            let mut changed = recovered_editing;
             for message in &mut self.messages {
                 if !message.direct
                     && (message.state == "queued"
@@ -639,24 +652,11 @@ impl RemoteQueue {
                     changed = true;
                 }
             }
-            for edit in self.edits.values_mut() {
-                if edit.state == "editing"
-                    && !edit.original.direct
-                    && (edit.original.state == "queued"
-                        || (edit.original.state == "paused" && edit.original.manual_paused))
-                {
-                    let was_manual = edit.original.manual_paused;
-                    edit.original.state = "paused".into();
-                    edit.original.manual_paused = false;
-                    if was_manual || edit.original.reason.is_empty() {
-                        edit.original.reason = "服务曾重启，队列已暂停，请核对后手动重试".into();
-                    }
-                    changed = true;
-                }
-            }
             if changed {
                 self.revision += 1;
             }
+        } else if recovered_editing {
+            self.revision += 1;
         }
     }
 
@@ -1653,23 +1653,99 @@ impl Claude {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         authorization.check().await?;
+        let return_draft = action == "removeQueued" && payload["returnDraft"] == true;
+        let prepared_draft = if return_draft {
+            let message_id = required(payload, "messageId")?;
+            let (target_payload, expected_at) = {
+                let c = self.conversation(id).await?;
+                let msg = c
+                    .remote_queue
+                    .messages
+                    .iter()
+                    .find(|m| !m.direct && m.id == message_id)
+                    .ok_or_else(|| error(409, "此消息已交给 Claude，或队列已经变化"))?;
+                if !matches!(msg.state.as_str(), "queued" | "paused") {
+                    return Err(error(409, "消息正在编辑、发送或等待核对"));
+                }
+                if msg.compact {
+                    return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
+                }
+                if let Some(expected_cid) = payload.get("expectedClientUserMessageId")
+                    && !expected_cid.is_null()
+                    && expected_cid != &msg.payload["clientUserMessageId"]
+                {
+                    return Err(error(409, "队列消息的内容或身份已变化"));
+                }
+                if let Some(expected_created) = payload.get("expectedCreatedAt")
+                    && !expected_created.is_null()
+                    && expected_created != &json!(msg.created_at)
+                {
+                    return Err(error(409, "队列消息的内容或身份已变化"));
+                }
+                (msg.payload.clone(), msg.created_at)
+            };
+            let restaged = crate::input_files::restage_queued_draft_async(
+                self.directory.clone(),
+                authorization.device.id.clone(),
+                target_payload.clone(),
+            )
+            .await?;
+            if let Err(err) = authorization.check().await {
+                restaged.cleanup_orphans();
+                return Err(err);
+            }
+            Some((restaged, expected_at, target_payload))
+        } else {
+            None
+        };
         // 在单一 saved 写锁内原子判断与变更：幂等空操作自动回滚免写盘，杜绝锁外只读预检与异步 ingest 的竞态。
-        let (mut response, mutated) = self
+        let commit_result = self
             .change_if_changed(|saved| {
                 let c = saved
                     .conversations
                     .get_mut(id)
                     .context("Claude 会话不存在")?;
-                let (result, changed) =
+                if let Some((restaged, expected_at, expected_payload)) = &prepared_draft {
+                    let message_id = required(payload, "messageId")?;
+                    let msg = c
+                        .remote_queue
+                        .messages
+                        .iter()
+                        .find(|m| !m.direct && m.id == message_id)
+                        .ok_or_else(|| error(409, "此消息已交给 Claude，或队列已经变化"))?;
+                    if !matches!(msg.state.as_str(), "queued" | "paused") {
+                        return Err(error(409, "消息正在编辑、发送或等待核对"));
+                    }
+                    if msg.compact {
+                        return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
+                    }
+                    if msg.created_at != *expected_at || msg.payload != *expected_payload {
+                        return Err(error(409, "队列消息的内容或身份已变化"));
+                    }
+                    let _ = restaged;
+                }
+                let (mut result, changed) =
                     c.remote_queue
                         .edit_with_auth(action, payload, Some(authorization))?;
+                if let Some((restaged, _, _)) = &prepared_draft {
+                    result["draft"] = restaged.draft.clone();
+                }
                 if changed {
                     c.remote_queue.compact();
                     c.remote_queue.revision += 1;
                 }
                 Ok((result, changed))
             })
-            .await?;
+            .await;
+        let (mut response, mutated) = match commit_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some((restaged, _, _)) = &prepared_draft {
+                    restaged.cleanup_orphans();
+                }
+                return Err(err);
+            }
+        };
         let c = self.conversation(id).await?;
         for (key, value) in c.queue_snapshot(&self.epoch).as_object().unwrap() {
             response[key] = value.clone();
