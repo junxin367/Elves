@@ -905,10 +905,30 @@ export function recentPriorityMenuOptions(
   ];
 }
 export function renderSidebar() {
+  // 页面隐藏（最小化/收进托盘/窗口遮挡/切后台）期间收到实时状态事件时，仅同步内存过滤与桌面托盘未读角标，
+  // 跳过侧栏 DOM 重排与隐藏态星轨图标挂载；切回前台时由 features/session/page-lifecycle.js 经 flushDeferredSidebarRender() 立即补绘。
+  if (typeof document !== "undefined" && document.hidden === true) {
+    if (sidebar) {
+      filterDeletedSidebar(sidebar);
+      filterSideThreadSidebar(sidebar);
+      syncClientUnreadBadge();
+    }
+    const hiddenRoot = $("#sidebar-content");
+    if (hiddenRoot) {
+      const projectionOnly = typeof priorityStatusStorageProjectionOnly === "boolean" && priorityStatusStorageProjectionOnly;
+      hiddenRoot._sidebarHiddenDeferredProjectionOnly = hiddenRoot._sidebarHiddenDeferred
+        ? hiddenRoot._sidebarHiddenDeferredProjectionOnly && projectionOnly
+        : projectionOnly;
+      hiddenRoot._sidebarHiddenDeferred = true;
+    }
+    return;
+  }
   renderSessionFilter();
   syncSideThreadUnread();
   const root = $("#sidebar-content");
   if (!root || !sidebar) return;
+  root._sidebarHiddenDeferred = false;
+  root._sidebarHiddenDeferredProjectionOnly = false;
   // 点击会话行或分组头期间（pointerdown 至 pointerup/click）若后台 SSE、轮询或切回窗口触发 renderSidebar()
   // 引起上方行增删位移或节点搬运，浏览器会把 click 派发给公共祖先而吞掉切换点击；
   // 在 #sidebar-content 上安装一次性按压守卫，按压期延后后台重绘，并在释放后下一宏任务补绘（click 命中后立即解锁）。
@@ -1657,4 +1677,22 @@ export function renderSidebar() {
     restored?.focus({ preventScroll: true });
   }
   fitPopup();
+}
+
+// 配合 renderSidebar() 的隐藏态延后重绘：页面切回前台后仅在存在挂起更新时立即同步补绘一次。
+export function flushDeferredSidebarRender() {
+  if (typeof document !== "undefined" && document.hidden === true) return false;
+  const root = $("#sidebar-content");
+  if (!root?._sidebarHiddenDeferred) return false;
+  const projectionOnly = root._sidebarHiddenDeferredProjectionOnly === true;
+  root._sidebarHiddenDeferred = false;
+  root._sidebarHiddenDeferredProjectionOnly = false;
+  if (projectionOnly) {
+    priorityStatusStorageProjectionOnly = true;
+    try { renderSidebar(); }
+    finally { priorityStatusStorageProjectionOnly = false; }
+  } else {
+    renderSidebar();
+  }
+  return true;
 }

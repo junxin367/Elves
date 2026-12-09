@@ -1,5 +1,6 @@
 // 页面生命周期：前后台切换时暂停与恢复，以及连接恢复重试。
 
+import { syncSessionActiveAnimations } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { selectThread, showWelcome } from "../../core/actions.js";
 import {
@@ -41,7 +42,9 @@ import { relatedExitTransition, relatedHistoryKey, relatedSessionView } from "./
 import { scheduleRelatedOperationCheck, scheduleRelatedSessionCheck } from "./related.js";
 import { rememberReadingPosition } from "./thread-cache.js";
 import { sessionTools } from "../shell-state.js";
-import { startClientUnreadBadgePolling, stopClientUnreadBadgePolling, syncClientUnreadBadge } from "../sidebar/list.js";
+import {
+  flushDeferredSidebarRender, startClientUnreadBadgePolling, stopClientUnreadBadgePolling, syncClientUnreadBadge
+} from "../sidebar/list.js";
 
 let promptFocusSnapshot = null;
 function rememberPromptFocus(target = document.activeElement) {
@@ -387,8 +390,15 @@ export function installPageLifecycle() {
     }
   });
   const syncPageHiddenAttribute = (forceHidden = null) => {
+    const hidden = forceHidden === null ? document.hidden : forceHidden;
     const dataset = document?.documentElement?.dataset;
-    if (dataset) dataset.pageHidden = (forceHidden === null ? document.hidden : forceHidden) ? "true" : "false";
+    if (dataset) dataset.pageHidden = hidden ? "true" : "false";
+    // 解除 :root[data-page-hidden="true"] 隐藏态暂停后，在首帧绘制前按序补齐隐藏期延后的侧栏 DOM 渲染，
+    // 并同步重对齐运行中星轨彗星的 startTime=0，消除暂停恢复相位漂移且避免首帧闪跳。
+    if (!hidden) {
+      if (typeof flushDeferredSidebarRender === "function") flushDeferredSidebarRender();
+      if (typeof syncSessionActiveAnimations === "function") syncSessionActiveAnimations();
+    }
   };
   syncPageHiddenAttribute();
   document.addEventListener("visibilitychange", () => {

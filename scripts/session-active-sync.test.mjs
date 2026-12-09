@@ -5,7 +5,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { installSessionActiveAnimationSync } from "../assets/harness/ui/icons.js";
+import vm from "node:vm";
+import { installSessionActiveAnimationSync, syncSessionActiveAnimations } from "../assets/harness/ui/icons.js";
+import { loadHarnessAppSource } from "./harness-source.mjs";
 import { spawnHidden } from "./hidden-process.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
@@ -75,15 +77,167 @@ test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画�
   cleanup();
   assert.equal(listeners.size, 0, "清理函数应完整移除监听");
 
-  // 4) 入口装配契约：app.js 必须导入并调用 installSessionActiveAnimationSync()
-  const [appJs, styleCss] = await Promise.all([
+  // 4) syncSessionActiveAnimations 精准作用域：优先仅查星轨节点，无运行会话时零 getAnimations() 调用，
+  // 且页面隐藏（document.hidden 或 data-page-hidden="true"）时不触碰暂停态动画。
+  let docGetAnimationsCalls = 0;
+  let queryCalls = [];
+  let pageHiddenAttr = "false";
+  let matchedNodes = [];
+  const scopedDoc = {
+    hidden: false,
+    documentElement: {
+      getAttribute: name => (name === "data-page-hidden" ? pageHiddenAttr : null),
+    },
+    querySelectorAll(selector) {
+      queryCalls.push(selector);
+      return matchedNodes;
+    },
+    getAnimations() {
+      docGetAnimationsCalls += 1;
+      return [];
+    }
+  };
+  syncSessionActiveAnimations(scopedDoc);
+  assert.deepEqual(queryCalls, [".session-active-rotor, .session-active-halo"]);
+  assert.equal(docGetAnimationsCalls, 0, "存在 querySelectorAll 时不得退化扫描全文档 doc.getAnimations()");
+
+  const resumedOrbit = { animationName: "session-active-orbit", playState: "running", startTime: 920, timeline: { currentTime: 2400 } };
+  const resumedHalo = { animationName: "session-active-halo", playState: "running", startTime: 920, timeline: { currentTime: 2400 } };
+  const unrelatedAnim = { animationName: "thread-spin", playState: "running", startTime: 880, timeline: { currentTime: 2400 } };
+  matchedNodes = [
+    { getAnimations: () => [resumedOrbit, unrelatedAnim] },
+    { getAnimations: () => [resumedHalo] },
+  ];
+
+  // 页面隐藏期间直接跳过，不得触碰动画
+  pageHiddenAttr = "true";
+  syncSessionActiveAnimations(scopedDoc);
+  assert.equal(resumedOrbit.startTime, 920, "data-page-hidden=true 时不得修改动画 startTime");
+  scopedDoc.hidden = true;
+  pageHiddenAttr = "false";
+  syncSessionActiveAnimations(scopedDoc);
+  assert.equal(resumedOrbit.startTime, 920, "document.hidden=true 时不得修改动画 startTime");
+
+  // 恢复可见后精准对齐全部星轨节点，不影响无关动画且不扫描全文档
+  scopedDoc.hidden = false;
+  pageHiddenAttr = "false";
+  syncSessionActiveAnimations(scopedDoc);
+  assert.equal(resumedOrbit.startTime, 0, "切回前台同步调用后旋转动画 startTime 必须归零");
+  assert.equal(resumedHalo.startTime, 0, "切回前台同步调用后光晕动画 startTime 必须归零");
+  assert.equal(unrelatedAnim.startTime, 880, "不得影响无关动画");
+  assert.equal(docGetAnimationsCalls, 0, "精准节点同步不得触发全文档 doc.getAnimations()");
+
+  // 5) 入口与生命周期显式联动契约
+  const [appJs, styleCss, pageLifecycleJs] = await Promise.all([
     readFile(path.join(HARNESS_ROOT, "app.js"), "utf8"),
     readFile(path.join(HARNESS_ROOT, "style.css"), "utf8"),
+    readFile(path.join(HARNESS_ROOT, "features", "session", "page-lifecycle.js"), "utf8"),
   ]);
   assert.match(appJs, /import\s*\{\s*installSessionActiveAnimationSync\s*\}\s*from\s*"\.\/ui\/icons\.js"/);
   assert.match(appJs, /installSessionActiveAnimationSync\(\);/);
+  assert.match(pageLifecycleJs, /import\s*\{\s*syncSessionActiveAnimations\s*\}\s*from\s*"\.\.\/\.\.\/ui\/icons\.js"/);
+  assert.match(pageLifecycleJs, /flushDeferredSidebarRender/);
+  assert.match(
+    pageLifecycleJs,
+    /const syncPageHiddenAttribute[\s\S]*?flushDeferredSidebarRender\(\)[\s\S]*?syncSessionActiveAnimations\(\)/,
+    "syncPageHiddenAttribute 解除隐藏态后须先补齐延后的侧栏 DOM 渲染，再同步重对齐星轨彗星"
+  );
   assert.match(styleCss, /@keyframes session-active-orbit\{/);
   assert.match(styleCss, /@keyframes session-active-halo\{/);
+  assert.match(styleCss, /:root\[data-page-hidden="true"\][^{]*\{animation-play-state:paused!important\}/);
+});
+
+test("隐藏态 renderSidebar 仅更新过滤与托盘未读角标、跳过 DOM 重排，回前台经 flushDeferredSidebarRender 补绘", async () => {
+  const { section } = await loadHarnessAppSource();
+  const root = {
+    children: [],
+    scrollTop: 0,
+    contains: () => false,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  let sessionFilterCalls = 0;
+  let sideUnreadCalls = 0;
+  let filterDeletedCalls = 0;
+  let filterSideCalls = 0;
+  let badgeSyncCalls = 0;
+  let domRenderPassCount = 0;
+
+  const ctx = {
+    document: { hidden: true, activeElement: null },
+    sidebar: { recent: [{ id: "t1", hasUnreadTurn: true }], pinnedThreads: [], projects: [], preferences: { mode: "recent" } },
+    priorityStatusStorageProjectionOnly: false,
+    $: sel => (sel === "#sidebar-content" ? root : null),
+    renderSessionFilter() { sessionFilterCalls += 1; },
+    syncSideThreadUnread() { sideUnreadCalls += 1; },
+    filterDeletedSidebar() { filterDeletedCalls += 1; },
+    filterSideThreadSidebar() { filterSideCalls += 1; },
+    syncClientUnreadBadge() { badgeSyncCalls += 1; },
+    restoreSidebarPreferences() { domRenderPassCount += 1; throw new Error("STOP_AFTER_DOM_ENTER"); },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(section("function renderSidebar("), ctx);
+
+  // 1) 隐藏态多次触发 renderSidebar：仅做过滤与托盘未读同步，绝不触碰侧栏 DOM
+  ctx.renderSidebar();
+  ctx.renderSidebar();
+  assert.equal(filterDeletedCalls, 2);
+  assert.equal(filterSideCalls, 2);
+  assert.equal(badgeSyncCalls, 2, "隐藏态仍须实时更新桌面托盘未读角标");
+  assert.equal(sessionFilterCalls, 0, "隐藏态不得执行筛选器 DOM 渲染");
+  assert.equal(sideUnreadCalls, 0, "隐藏态不得执行侧边按钮 DOM 更新");
+  assert.equal(domRenderPassCount, 0, "隐藏态不得进入侧栏 DOM 渲染流程");
+  assert.equal(root._sidebarHiddenDeferred, true);
+  assert.equal(ctx.flushDeferredSidebarRender(), false, "仍处于隐藏态时 flush 不应提前渲染");
+
+  // 2) 切回可见态：flushDeferredSidebarRender 立即消费脏标记并同步执行一次 renderSidebar
+  ctx.document.hidden = false;
+  assert.throws(() => ctx.flushDeferredSidebarRender(), /STOP_AFTER_DOM_ENTER/);
+  assert.equal(sessionFilterCalls, 1);
+  assert.equal(sideUnreadCalls, 1);
+  assert.equal(domRenderPassCount, 1);
+  assert.equal(root._sidebarHiddenDeferred, false);
+  assert.equal(ctx.flushDeferredSidebarRender(), false, "无挂起更新时再次 flush 应为空操作");
+
+  // 3) 仅包含只读 storage 投影的隐藏态更新，恢复补绘时应保持 priorityStatusStorageProjectionOnly=true
+  let observedProjectionFlag = null;
+  ctx.restoreSidebarPreferences = () => {
+    observedProjectionFlag = ctx.priorityStatusStorageProjectionOnly;
+    throw new Error("STOP_PROJECTION_CHECK");
+  };
+  ctx.document.hidden = true;
+  ctx.priorityStatusStorageProjectionOnly = true;
+  ctx.renderSidebar();
+  ctx.priorityStatusStorageProjectionOnly = false;
+  ctx.document.hidden = false;
+  assert.throws(() => ctx.flushDeferredSidebarRender(), /STOP_PROJECTION_CHECK/);
+  assert.equal(observedProjectionFlag, true, "隐藏期纯只读投影延后补绘须保持只读标记防止回写 localStorage");
+  assert.equal(ctx.priorityStatusStorageProjectionOnly, false, "补绘结束后必须恢复只读标记");
+
+  // 4) 隐藏期先有纯只读投影、后夹杂本页权威更新时，恢复补绘须降级为权威模式（false）
+  observedProjectionFlag = null;
+  ctx.document.hidden = true;
+  ctx.priorityStatusStorageProjectionOnly = true;
+  ctx.renderSidebar();
+  ctx.priorityStatusStorageProjectionOnly = false;
+  ctx.renderSidebar();
+  ctx.document.hidden = false;
+  assert.throws(() => ctx.flushDeferredSidebarRender(), /STOP_PROJECTION_CHECK/);
+  assert.equal(observedProjectionFlag, false, "混合权威更新后恢复补绘须取消只读标记");
+
+  // 5) 冷启动隐藏态（#sidebar-content 尚不存在或 sidebar 为 null）不得抛错
+  const savedSidebar = ctx.sidebar;
+  const savedDollar = ctx.$;
+  ctx.document.hidden = true;
+  ctx.$ = () => null;
+  assert.doesNotThrow(() => ctx.renderSidebar());
+  ctx.sidebar = null;
+  ctx.$ = savedDollar;
+  assert.doesNotThrow(() => ctx.renderSidebar());
+  ctx.document.hidden = false;
+  assert.equal(ctx.flushDeferredSidebarRender(), true, "sidebar 曾置空后回到可见态仍应正常消费挂起标记并在 !sidebar 时安全早退");
+  assert.equal(root._sidebarHiddenDeferred, false);
+  ctx.sidebar = savedSidebar;
 });
 
 async function findChromiumExecutable() {
@@ -345,20 +499,129 @@ test("真实无头 Chromium 验收：分时挂载与隐藏重显的星轨彗星�
     assert.equal(result.haloStartCount, 3, "3 个彗星的光晕 animationstart 不得因对齐产生重入循环");
     assert.ok(result.lateSpinnerStart > 0, `无关动画 thread-spin 的 startTime 不应被归零，实测=${result.lateSpinnerStart}`);
 
-    // 切换 prefers-reduced-motion: reduce 验证仍在 1.4s 轨道保持一致且不报错
+    // 模拟桌面端最小化/托盘隐藏/窗口遮挡（data-page-hidden="true" -> animation-play-state:paused）
+    // 经 page-lifecycle.js 的 syncPageHiddenAttribute 路径同步解除暂停并调用 syncSessionActiveAnimations()，
+    // 验证隐藏期保持 paused 休眠、恢复瞬间零首帧闪跳，且多轮隐显与隐藏期挂载后全部彗星严格同相位。
+    const afterPauseResume = await cdp.eval(`(async () => {
+      const { icon, syncSessionActiveAnimations } = await import("/ui/icons.js");
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      const raf = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const stage = document.getElementById("stage");
+      const setPageHidden = hidden => {
+        document.documentElement.dataset.pageHidden = hidden ? "true" : "false";
+        if (!hidden) syncSessionActiveAnimations();
+      };
+      const makeItem = id => {
+        const wrap = document.createElement("span");
+        wrap.className = "thread-state active";
+        wrap.id = id;
+        wrap.append(icon("sessionActive"));
+        return wrap;
+      };
+      const readComet = id => {
+        const root = document.getElementById(id);
+        const rotor = root.querySelector(".session-active-rotor");
+        const halo = root.querySelector(".session-active-halo");
+        const rotorAnim = rotor.getAnimations().find(a => a.animationName === "session-active-orbit");
+        const haloAnim = halo.getAnimations().find(a => a.animationName === "session-active-halo");
+        return {
+          rotorPlay: rotorAnim?.playState ?? null,
+          rotorStart: rotorAnim?.startTime ?? null,
+          rotorCurrent: rotorAnim?.currentTime ?? null,
+          rotorTransform: getComputedStyle(rotor).transform,
+          haloPlay: haloAnim?.playState ?? null,
+          haloStart: haloAnim?.startTime ?? null,
+          haloCurrent: haloAnim?.currentTime ?? null,
+          haloOpacity: getComputedStyle(halo).opacity,
+        };
+      };
+
+      // 第 1 次隐藏：期间新增隐藏期挂载的 comet-e，验证隐藏期确实进入 paused 休眠
+      setPageHidden(true);
+      await sleep(260);
+      stage.append(makeItem("comet-e"));
+      await sleep(160);
+      const pausedSnapshot = {
+        a: readComet("comet-a"),
+        e: readComet("comet-e"),
+      };
+
+      // 第 1 次恢复：验证同步返回瞬间（首帧绘制前）startTime 已归零，随后新增 comet-f
+      setPageHidden(false);
+      const immediateRestore = {
+        a: readComet("comet-a"),
+        e: readComet("comet-e"),
+      };
+      await raf();
+      await sleep(140);
+      stage.append(makeItem("comet-f"));
+      await raf();
+
+      // 第 2 次隐藏并恢复后新增 comet-g
+      setPageHidden(true);
+      await sleep(310);
+      setPageHidden(false);
+      await raf();
+      stage.append(makeItem("comet-g"));
+      await raf();
+      await sleep(80);
+      await raf();
+
+      const lateSpinnerAnim = document.getElementById("late-spinner")
+        .getAnimations().find(an => an.animationName === "thread-spin");
+
+      return {
+        pausedSnapshot,
+        immediateRestore,
+        a: readComet("comet-a"),
+        e: readComet("comet-e"),
+        f: readComet("comet-f"),
+        g: readComet("comet-g"),
+        lateSpinnerStart: lateSpinnerAnim?.startTime ?? null,
+      };
+    })()`);
+
+    assert.equal(afterPauseResume.pausedSnapshot.a.rotorPlay, "paused", "隐藏期既有彗星必须保持 paused 休眠");
+    assert.equal(afterPauseResume.pausedSnapshot.e.rotorPlay, "paused", "隐藏期新挂载彗星必须保持 paused 休眠");
+    assert.equal(afterPauseResume.immediateRestore.a.rotorStart, 0, "恢复瞬间首帧绘制前 A 旋转 startTime 即应归零");
+    assert.equal(afterPauseResume.immediateRestore.e.rotorStart, 0, "恢复瞬间首帧绘制前 E 旋转 startTime 即应归零");
+    for (const [label, item] of [["A", afterPauseResume.a], ["隐藏期挂载 E", afterPauseResume.e], ["恢复1后挂载 F", afterPauseResume.f], ["恢复2后挂载 G", afterPauseResume.g]]) {
+      assert.equal(item.rotorPlay, "running", `${label} 恢复后必须处于 running 状态`);
+      assert.equal(item.rotorStart, 0, `${label} 经后台暂停恢复后旋转 startTime 必须仍对齐为 0`);
+      assert.equal(item.haloStart, 0, `${label} 经后台暂停恢复后光晕 startTime 必须仍对齐为 0`);
+    }
+    assert.equal(afterPauseResume.a.rotorCurrent, afterPauseResume.e.rotorCurrent, "A 与隐藏期挂载的 E 旋转 currentTime 必须一致");
+    assert.equal(afterPauseResume.e.rotorCurrent, afterPauseResume.f.rotorCurrent, "E 与 F 旋转 currentTime 必须一致");
+    assert.equal(afterPauseResume.f.rotorCurrent, afterPauseResume.g.rotorCurrent, "F 与 G 旋转 currentTime 必须一致");
+    assert.equal(afterPauseResume.a.rotorTransform, afterPauseResume.e.rotorTransform, "A 与 E 旋转矩阵必须一致");
+    assert.equal(afterPauseResume.e.rotorTransform, afterPauseResume.f.rotorTransform, "E 与 F 旋转矩阵必须一致");
+    assert.equal(afterPauseResume.f.rotorTransform, afterPauseResume.g.rotorTransform, "F 与 G 旋转矩阵必须一致");
+    assert.equal(afterPauseResume.a.haloOpacity, afterPauseResume.e.haloOpacity, "A 与 E 光晕透明度必须一致");
+    assert.equal(afterPauseResume.e.haloOpacity, afterPauseResume.g.haloOpacity, "E 与 G 光晕透明度必须一致");
+    assert.ok(afterPauseResume.lateSpinnerStart > 0, `隐藏恢复重对齐不得影响无关动画 thread-spin，实测=${afterPauseResume.lateSpinnerStart}`);
+
+    // 切换 prefers-reduced-motion: reduce 验证仍在 1.4s 轨道保持一致且经隐藏恢复不漂移、不报错
     await cdp.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "reduce" }]
     });
     const reduced = await cdp.eval(`(async () => {
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
       const raf = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       await raf();
       const stage = document.getElementById("stage");
-      const { icon } = await import("/ui/icons.js");
+      const { icon, syncSessionActiveAnimations } = await import("/ui/icons.js");
       const d = document.createElement("span");
       d.id = "comet-d";
       d.className = "thread-state active";
       d.append(icon("sessionActive"));
       stage.append(d);
+      await raf();
+      document.documentElement.dataset.pageHidden = "true";
+      await sleep(220);
+      document.documentElement.dataset.pageHidden = "false";
+      syncSessionActiveAnimations();
+      await raf();
+      await sleep(60);
       await raf();
       const readOrbit = id => {
         const rotor = document.getElementById(id).querySelector(".session-active-rotor");
@@ -377,8 +640,96 @@ test("真实无头 Chromium 验收：分时挂载与隐藏重显的星轨彗星�
     assert.equal(reduced.d.duration, 1400, "减少动态模式下新增彗星周期应为 1400ms");
     assert.equal(reduced.a.start, 0);
     assert.equal(reduced.d.start, 0);
-    assert.equal(reduced.a.current, reduced.d.current, "减少动态模式下已有与新增彗星 currentTime 必须完全一致");
-    assert.equal(reduced.a.transform, reduced.d.transform, "减少动态模式下计算旋转矩阵必须完全一致");
+    assert.equal(reduced.a.current, reduced.d.current, "减少动态模式下已有与新增彗星经隐藏恢复后 currentTime 必须完全一致");
+    assert.equal(reduced.a.transform, reduced.d.transform, "减少动态模式下经隐藏恢复后计算旋转矩阵必须完全一致");
+
+    // 切回正常动效模式（reduce -> no-preference）并同场验证全部 6 处 sessionActive 入口容器经隐藏恢复后严格同相位
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }]
+    });
+    const restoredAllEntries = await cdp.eval(`(async () => {
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      const raf = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await raf();
+      const stage = document.getElementById("stage");
+      const { icon, syncSessionActiveAnimations } = await import("/ui/icons.js");
+
+      // 挂载其余 5 处真实入口容器形态（编辑区发送中、过程明细、查看图像、相关会话菜单、侧边阅读器标签）
+      const sendBtn = document.createElement("button");
+      sendBtn.className = "send-button";
+      const sendIcon = icon("sessionActive");
+      sendIcon.id = "entry-send";
+      sendIcon.classList.add("send-sending-icon");
+      sendBtn.append(sendIcon);
+
+      const toolIcon = icon("sessionActive");
+      toolIcon.id = "entry-tool";
+      toolIcon.classList.add("tool-state", "is-active");
+
+      const imageIcon = document.createElement("span");
+      imageIcon.id = "entry-image";
+      imageIcon.className = "image-view-icon is-active";
+      imageIcon.innerHTML = icon("sessionActive").innerHTML;
+
+      const menuIcon = icon("sessionActive");
+      menuIcon.id = "entry-menu";
+      menuIcon.classList.add("session-related-menu-state", "active", "session-related-menu-running");
+
+      const tabIcon = document.createElement("span");
+      tabIcon.id = "entry-tab";
+      tabIcon.className = "workspace-reader-tab-icon active";
+      tabIcon.innerHTML = icon("sessionActive").innerHTML;
+
+      stage.append(sendBtn, toolIcon, imageIcon, menuIcon, tabIcon);
+      await raf();
+
+      document.documentElement.dataset.pageHidden = "true";
+      await sleep(180);
+      document.documentElement.dataset.pageHidden = "false";
+      syncSessionActiveAnimations();
+      await raf();
+      await sleep(70);
+      await raf();
+
+      const readEntry = id => {
+        const root = document.getElementById(id);
+        const rotor = root.querySelector(".session-active-rotor");
+        const halo = root.querySelector(".session-active-halo");
+        const rotorAnim = rotor.getAnimations().find(a => a.animationName === "session-active-orbit");
+        const haloAnim = halo.getAnimations().find(a => a.animationName === "session-active-halo");
+        return {
+          rotorPlay: rotorAnim?.playState ?? null,
+          rotorStart: rotorAnim?.startTime ?? null,
+          rotorCurrent: rotorAnim?.currentTime ?? null,
+          rotorDuration: rotorAnim?.effect?.getTiming?.().duration ?? null,
+          rotorTransform: getComputedStyle(rotor).transform,
+          haloPlay: haloAnim?.playState ?? null,
+          haloStart: haloAnim?.startTime ?? null,
+          haloCurrent: haloAnim?.currentTime ?? null,
+          haloOpacity: getComputedStyle(halo).opacity,
+        };
+      };
+      return {
+        sidebar: readEntry("comet-a"),
+        send: readEntry("entry-send"),
+        tool: readEntry("entry-tool"),
+        image: readEntry("entry-image"),
+        menu: readEntry("entry-menu"),
+        tab: readEntry("entry-tab"),
+      };
+    })()`);
+
+    for (const [label, entry] of Object.entries(restoredAllEntries)) {
+      assert.equal(entry.rotorPlay, "running", `${label} 切回正常模式后旋转必须 running`);
+      assert.equal(entry.rotorDuration, 1150, `${label} 切回正常模式后旋转周期必须恢复 1150ms`);
+      assert.equal(entry.rotorStart, 0, `${label} 旋转 startTime 必须对齐为 0`);
+      assert.equal(entry.haloPlay, "running", `${label} 切回正常模式后光晕必须 running`);
+      assert.equal(entry.haloStart, 0, `${label} 光晕 startTime 必须对齐为 0`);
+      assert.equal(entry.rotorCurrent, restoredAllEntries.sidebar.rotorCurrent, `${label} 与侧栏旋转 currentTime 必须一致`);
+      assert.equal(entry.rotorTransform, restoredAllEntries.sidebar.rotorTransform, `${label} 与侧栏旋转矩阵必须一致`);
+      assert.equal(entry.haloCurrent, restoredAllEntries.sidebar.haloCurrent, `${label} 与侧栏光晕 currentTime 必须一致`);
+      assert.equal(entry.haloOpacity, restoredAllEntries.sidebar.haloOpacity, `${label} 与侧栏光晕透明度必须一致`);
+    }
 
     assert.deepEqual(cdp.exceptions, [], `真实浏览器执行期间不应出现未捕获 JS 异常: ${cdp.exceptions.join("; ")}`);
   } finally {

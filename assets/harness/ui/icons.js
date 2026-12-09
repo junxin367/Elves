@@ -195,6 +195,7 @@ export function icon(name) {
 }
 
 const SESSION_ACTIVE_ANIMATION_NAMES = new Set(["session-active-orbit", "session-active-halo"]);
+const SESSION_ACTIVE_ANIMATION_SELECTOR = ".session-active-rotor, .session-active-halo";
 let sessionActiveAnimationSyncInstalled = false;
 
 function alignSessionActiveAnimations(animations, targetName = "") {
@@ -209,9 +210,38 @@ function alignSessionActiveAnimations(animations, targetName = "") {
   }
 }
 
+function isDocumentHidden(doc) {
+  if (!doc) return true;
+  if (doc.hidden === true) return true;
+  const root = doc.documentElement;
+  if (!root) return false;
+  if (typeof root.getAttribute === "function") return root.getAttribute("data-page-hidden") === "true";
+  return root.dataset?.pageHidden === "true";
+}
+
 // 用户要求全站会话执行中的星轨彗星动效（session-active-orbit / session-active-halo）保持一致步调：
-// 在文档级捕获 animationstart，通过 Web Animations API 将运行中的彗星 CSS 动画 startTime 统一对齐到 document.timeline 起点 0；
-// 须与 style.css 中 session-active-orbit / session-active-halo 关键帧名称保持同步，零定时器/rAF 开销，旧环境无 getAnimations 时静默回退。
+// 页面从隐藏/最小化/托盘恢复且 data-page-hidden 已置回 false 后，由 features/session/page-lifecycle.js
+// 显式调用本函数，仅扫描当前文档上的星轨彗星节点（无运行会话时直接零开销返回），在首帧绘制前把 startTime 归零；
+// 消除 animation-play-state:paused 恢复造成的相位漂移，同时保持隐藏期 paused 休眠零干预与无全文档 getAnimations() 扫描。
+export function syncSessionActiveAnimations(doc = typeof document === "undefined" ? null : document) {
+  if (!doc || isDocumentHidden(doc)) return;
+  if (typeof doc.querySelectorAll === "function") {
+    const nodes = doc.querySelectorAll(SESSION_ACTIVE_ANIMATION_SELECTOR);
+    if (!nodes || !nodes.length) return;
+    for (const node of nodes) {
+      if (typeof node?.getAnimations !== "function") continue;
+      alignSessionActiveAnimations(node.getAnimations());
+    }
+    return;
+  }
+  if (typeof doc.getAnimations === "function") {
+    alignSessionActiveAnimations(doc.getAnimations());
+  }
+}
+
+// 在文档级捕获 animationstart，将新挂载或 display:none 重显启动的彗星 CSS 动画 startTime 统一对齐到 document.timeline 起点 0；
+// 后台暂停恢复由 features/session/page-lifecycle.js 在解除 data-page-hidden 后显式调用 syncSessionActiveAnimations() 衔接。
+// 须与 style.css 中 session-active-orbit / session-active-halo 关键帧名及 data-page-hidden 规则同步核对，旧环境无 getAnimations 时静默回退。
 export function installSessionActiveAnimationSync(doc = typeof document === "undefined" ? null : document) {
   if (!doc || typeof doc.addEventListener !== "function") return () => {};
   const isDefaultDocument = typeof document !== "undefined" && doc === document;
@@ -225,9 +255,7 @@ export function installSessionActiveAnimationSync(doc = typeof document === "und
     alignSessionActiveAnimations(target.getAnimations(), name);
   };
   doc.addEventListener("animationstart", onAnimationStart, true);
-  if (typeof doc.getAnimations === "function") {
-    alignSessionActiveAnimations(doc.getAnimations());
-  }
+  syncSessionActiveAnimations(doc);
   return () => {
     doc.removeEventListener?.("animationstart", onAnimationStart, true);
     if (isDefaultDocument) sessionActiveAnimationSyncInstalled = false;
