@@ -1807,12 +1807,12 @@ export function cachedControlsHarness(existing = null) {
     sourceSection("function renderQueuedMessages(", "async function removeQueuedMessage("),
     (sourceSection("function isActiveThread()") + sourceSection("let expandedClaudeGoalNotice")),
     sourceSection("const goalStatusLabels =", "function formatGoalTokens("),
-    sourceSection("function renderGoalStatus(rootOverride = null)"),
+    sourceSection("function renderFullGoalStatus("),
   ].join("\n"), context);
   const display = { id: "main", model: "test-model", ephemeral: false,
     goal: { objective: "已有目标立即显示", status: "active", createdAt: 1 },
     queuedMessages: [{ id: "queued-a", text: "已有排队消息", clientUserMessageId: "client-a", createdAt: 1 }] };
-  const render = () => { context.renderGoalStatus(); context.renderQueueArea(); };
+  const render = () => { context.renderFullGoalStatus(goal); context.renderQueueArea(); };
   return { context, persisted, goal, queue, display, render };
 }
 

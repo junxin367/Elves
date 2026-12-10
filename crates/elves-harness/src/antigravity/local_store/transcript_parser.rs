@@ -555,16 +555,43 @@ pub(super) fn parse_transcript_rows(
                     // 用户要求 Antigravity 助手回复与 Codex/Claude 一致展示真实时间：
                     // 仅将原生 PLANNER_RESPONSE.created_at 写入 sentAtMs，绝不写入 startedAtMs/completedAtMs，
                     // 以免 compute_session_metrics 把历史请求开始时间误算作首 Token 延迟或生成耗时。
-                    let mut msg = json!({
-                        "id": format!("agy-local-msg-{step_index}"),
-                        "type": "agentMessage",
-                        "text": reply,
-                        "status": item_status,
-                    });
-                    if ts_ms > 0 {
-                        msg["sentAtMs"] = json!(ts_ms);
+                    // 同时剥离原生 `/goal` 的 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 哨兵并生成 `goalCompleted` 事件项。
+                    let (cleaned_reply, goal_outcome) =
+                        crate::antigravity::turn_sync::strip_goal_sentinel_markers(reply);
+                    if !cleaned_reply.trim().is_empty() {
+                        let mut msg = json!({
+                            "id": format!("agy-local-msg-{step_index}"),
+                            "type": "agentMessage",
+                            "text": cleaned_reply,
+                            "status": item_status,
+                        });
+                        if ts_ms > 0 {
+                            msg["sentAtMs"] = json!(ts_ms);
+                        }
+                        items.push(msg);
                     }
-                    items.push(msg);
+                    if let Some(outcome) = goal_outcome
+                        && !turn["items"]
+                            .as_array()
+                            .is_some_and(|list| list.iter().any(|item| item["type"] == "goalCompleted"))
+                    {
+                        let started_at_ms = turn["turnStartedAtMs"].as_u64().filter(|&v| v > 0);
+                        let duration_ms = started_at_ms
+                            .filter(|_| ts_ms > 0)
+                            .map(|start| ts_ms.saturating_sub(start))
+                            .filter(|&ms| ms > 0);
+                        let objective =
+                            crate::antigravity::turn_sync::extract_goal_objective_from_turn(turn);
+                        let event = crate::antigravity::turn_sync::build_goal_completed_item(
+                            format!("agy-local-goal-{step_index}"),
+                            outcome,
+                            objective.as_deref(),
+                            (ts_ms > 0).then_some(ts_ms),
+                            duration_ms,
+                            "calculated",
+                        );
+                        turn["items"].as_array_mut().unwrap().push(event);
+                    }
                 }
                 if let Some(plan) = latest_plan {
                     turn["plan"] = json!(plan);

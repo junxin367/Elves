@@ -217,7 +217,6 @@ function buildTestHarnessHtml() {
       reconnectChangedAuthorization: async () => {},
       reloadThread: async () => {},
       renderApprovals: () => {},
-      renderGoalStatus: () => {},
       renderItem: () => document.createElement("div"),
       renderMessages: () => {},
       renderQueueArea,

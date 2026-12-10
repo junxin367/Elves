@@ -28,7 +28,6 @@ import { mutate, resolvePending } from "./features/conversation/pending.js";
 import { selectThread, showWelcome, startNewChat } from "./features/conversation/selection.js";
 import { installBackNavigationHandlers, installGlobalInputHandlers } from "./features/global-input.js";
 import { restoreGoalComposerRecoveries } from "./features/goal/composer.js";
-import { renderGoalStatus } from "./features/goal/status.js";
 import { installLocalFileOpenListener } from "./features/local-files.js";
 import { renderItem } from "./features/messages/items.js";
 import { installMarkdownRefresh } from "./features/messages/media.js";
@@ -60,7 +59,7 @@ registerActions({
   applyQueuedSendResult, closeComposerMenus, loadModels, loadPaneSkillChoices, loadSidebar, loadSkillChoices, refreshSkillCatalog,
   receiveSharedSettings, refreshSharedSettings, saveSharedSettings, syncSharedSettings,
   messageEditor, mutate, receive, reconnectChangedAuthorization, reloadThread, renderApprovals,
-  renderGoalStatus, renderItem, renderMessages, renderQueueArea, renderQueuedEditRecoveryControls,
+  renderItem, renderMessages, renderQueueArea, renderQueuedEditRecoveryControls,
   renderSidebar, requireAuthentication, resolvePending, retryConnectionRecovery, scheduleMessages,
   scheduleStreamItemUpdate, selectThread, shell, showWelcome, startNewChat, updateComposer
 });

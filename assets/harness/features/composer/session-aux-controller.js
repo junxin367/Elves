@@ -3,7 +3,7 @@
 // 待确认回执/压缩/删除/失败恢复横幅、审批区避让挂载与 sessionMetrics 统计轮询。
 
 import {
-  closeComposerMenus, renderGoalStatus as renderFullGoalStatus,
+  closeComposerMenus,
   renderQueueArea as renderFullQueueArea, renderQueuedEditRecoveryControls,
   resolvePending, selectThread
 } from "../../core/actions.js";
@@ -22,7 +22,7 @@ import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
 import { composerTooltips } from "../../ui/tooltip.js";
-import { api, receiptResultState } from "../api.js";
+import { api } from "../api.js";
 import { renderApprovals } from "../approvals.js";
 import { renderClaudeControlNotices } from "../claude-notices.js";
 import {
@@ -33,9 +33,9 @@ import { receiptActivityForPayload, receiptActivityForThread } from "../conversa
 import { receiptById, receiptForPayload } from "../conversation/receipt-registry.js";
 import { manuallyResolveGoalComposer, renderGoalComposerRecovery } from "../goal/composer-submission.js";
 import {
-  goalComposerAction, goalComposerRecoveries, goalEditBaseline,
-  goalRecordThreadId, goalStatusView, validGoalEditPayload
+  goalComposerAction, goalComposerRecoveries, goalRecordThreadId
 } from "../goal/state.js";
+import { createGoalStatusController } from "../goal/status.js";
 import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
 import { finishQueueDrag, reconcileQueuedEditRecovery } from "../queue/queue.js";
 import { editingQueuedMessage, getPaneEditingQueuedMessage, queueDrag, queuedEditActions } from "../queue/state.js";
@@ -106,7 +106,6 @@ export function createSessionAuxController({
   let scheduledLoading = false;
   let scheduledReloadPending = false;
   let scheduledController = null;
-  let goalActionBusy = false;
   let metricsState = null;
   const cancellingScheduledIds = new Set();
   const restoringRecoveryIds = new Set();
@@ -374,99 +373,23 @@ export function createSessionAuxController({
     scheduledArea.replaceChildren(list);
   }
 
-  // ---- 目标状态区 ----
-  async function deleteSessionGoal(goal) {
-    const id = currentThreadId();
-    const paneOnline = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
-    if (!id || goalActionBusy || isReadOnly() || !paneOnline || goal?.source === "antigravity") return;
-    const baseline = goalEditBaseline(goal);
-    if (!baseline) { notice("当前目标状态不可更新，请重新读取会话", true); return; }
-    const payload = {
-      threadId: id,
-      operation: "delete",
-      objective: baseline.objective,
-      expectedCreatedAt: baseline.createdAt,
-      expectedObjective: baseline.objective,
-      expectedStatus: baseline.status
-    };
-    if (!validGoalEditPayload(payload)) return;
-    if (!await confirmAction("删除目标", "删除当前目标？会话消息会保留。", "删除目标", true)) return;
-    const paneOnlineAfter = pane.primaryMain ? connected : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected);
-    if (!isScopeValid() || isReadOnly() || !paneOnlineAfter) return;
-    goalActionBusy = true;
-    renderSessionGoalStatus();
-    try {
-      const requestId = randomId();
-      let receipt = await api("/api/action/updateGoal", payload, requestId);
-      let receiptState = receiptResultState(receipt);
-      for (let attempt = 0; attempt < 20 && receiptState === "pending" && isScopeValid(); attempt++) {
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        if (!isScopeValid()) return;
-        receipt = await api(`/api/receipts/${requestId}`);
-        receiptState = receiptResultState(receipt);
-      }
-      if (!isScopeValid()) return;
-      if (receiptState === "failed") {
-        throw new Error(receipt?.result?.message || "删除目标失败");
-      }
-      if (receiptState !== "completed") {
-        notice("删除目标回执待确认，正在重新核对会话状态。");
-      }
-      void pane.reloadThread().catch(() => {});
-    } catch (error) {
-      if (isScopeValid()) notice(error?.message || "删除目标失败", true);
-    } finally {
-      goalActionBusy = false;
-      if (!isDisposed()) renderSessionGoalStatus();
-    }
-  }
-
-  function renderSessionGoalStatus() {
-    if (capabilities.fullGoalControls === true) {
-      renderFullGoalStatus(goalArea);
-      return;
-    }
-    if (isMissing()) {
-      goalArea.replaceChildren();
-      goalArea.hidden = true;
-      return;
-    }
-    const t = activeThread();
-    const goal = isPersistentSideThread(t) ? t?.goal : null;
-    const objective = typeof goal?.objective === "string" ? goal.objective.trim() : "";
-    const status = typeof goal?.status === "string" ? goal.status : "";
-    const hasCurrentGoal = !!objective && !!status && status !== "complete";
-    if (!hasCurrentGoal) {
-      goalArea.replaceChildren();
-      goalArea.hidden = true;
-      return;
-    }
-    goalArea.hidden = false;
-    const statusView = goalStatusView(status);
-    const agyReadOnly = goal?.source === "antigravity";
-    const card = element("div", `goal-status goal-${statusView.tone}`);
-    const copy = element("div", "goal-status-copy");
-    copy.append(
-      element("strong", "", statusView.title),
-      element("span", "muted", objective)
-    );
-    if (goal?.source === "claude" && typeof goal.reason === "string" && goal.reason) {
-      copy.append(element("span", "muted", goal.reason));
-    }
-    card.append(copy);
-    if (!agyReadOnly && goalEditBaseline(goal)) {
-      const stop = createButton({
-        label: goalActionBusy ? "停止中…" : "停止目标",
-        accessibleLabel: "停止当前目标模式",
-        variant: "secondary",
-        size: "sm",
-        disabled: isReadOnly() || goalActionBusy,
-        onClick: () => void deleteSessionGoal(goal)
-      });
-      card.append(stop);
-    }
-    goalArea.replaceChildren(card);
-  }
+  // ---- 目标状态区（统一委托给 goal/status.js 的 createGoalStatusController） ----
+  const goalStatusController = createGoalStatusController({
+    root: goalArea,
+    pane,
+    capabilities,
+    getThreadId: currentThreadId,
+    isDisposed,
+    isScopeValid,
+    isMissing,
+    isReadOnly,
+    activeThread,
+    activeBackend: activePaneBackend,
+    isGoalSupported: isPersistentSideThread,
+    reloadThread: () => pane.reloadThread()
+  });
+  const renderSessionGoalStatus = () => goalStatusController.render();
+  const stopSessionGoalLiveTimer = () => goalStatusController.stopTimer();
 
   // ---- 待确认回执、压缩、删除与失败恢复横幅 ----
   function summarizePendingNode(node) {
@@ -1096,6 +1019,7 @@ export function createSessionAuxController({
   }
 
   function onRebind() {
+    goalStatusController.onRebind();
     cancelOwnedQueueDrag();
     scheduledMessages = [];
     scheduledLoaded = false;
@@ -1107,6 +1031,7 @@ export function createSessionAuxController({
   }
 
   function dispose() {
+    goalStatusController.dispose();
     cancelOwnedQueueDrag();
     if (scheduleDialog) {
       closeSessionScheduleDialog();
@@ -1132,6 +1057,7 @@ export function createSessionAuxController({
     onQueueSnapshotApplied,
     renderScheduledArea: renderSessionScheduledArea,
     renderGoalStatus: renderSessionGoalStatus,
+    stopGoalLiveTimer: stopSessionGoalLiveTimer,
     renderPendingArea: renderSessionPendingArea,
     renderApprovals: renderSessionApprovals,
     fitApprovalArea: fitSessionApprovalArea,

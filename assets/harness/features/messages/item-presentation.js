@@ -39,26 +39,126 @@ function claudeEventText(item) {
   }
   return { label: `Claude 提示：${clip(text, 120)}`, description: text || "原生提示没有内容。" };
 }
-export function renderTranscriptEvent(item, previous, ctx = null) {
+// 统一会话事件行组件封装（2026-12-09）：
+// 压缩、目标已完成/已取消、模型切换、任务通知与 Claude 提示均通过此函数渲染，
+// 共用全局双侧渐隐横线（.transcript-event）、图标、文案、主题化点击固定详情气泡及原位节点复用逻辑。
+export function renderTranscriptEventLine({
+  id = "",
+  variantClass = "",
+  iconName = "info",
+  label = "",
+  description = "",
+  working = false,
+  role = "note",
+  enableTooltip = true,
+  reuseKey = ""
+}, previous = null) {
   const node = previous || element("div");
+  const normalizedVariant = String(variantClass || "").trim();
+  node.className = `transcript-event muted${normalizedVariant ? ` ${normalizedVariant}` : ""}`;
+  const view = reuseKey && node.transcriptEventView?.key === reuseKey ? node.transcriptEventView : null;
+  const symbol = view && view.iconName === iconName ? view.symbol : icon(iconName);
+  symbol.classList.add("transcript-event-icon");
+  const text = view?.text || element("span");
+  text.className = `transcript-event-label${working ? " working-label" : ""}`;
+  if (text.textContent !== label) text.textContent = label;
+  const info = view?.info || button("", description, event => {
+    event.stopPropagation();
+    if (!event.currentTarget._pinnableTooltip) return;
+    if (typeof composerTooltips?.toggleEventTooltip === "function") composerTooltips.toggleEventTooltip(event.currentTarget);
+    else composerTooltips?.toggleCompaction?.(event.currentTarget);
+  }, "transcript-event-info");
+  const pinnableTooltip = Boolean(enableTooltip && description);
+  info._pinnableTooltip = pinnableTooltip;
+  if (info.dataset) info.dataset.eventTooltipEnabled = pinnableTooltip ? "true" : "false";
+  info.hidden = !description;
+  // 同一次事件刷新或进入终态时保留点击固定的原按钮；replaceChildren 即使重新放回同一按钮也会使其失焦。
+  // 仅原位更新文字和提示，不重置已展开的 aria-expanded；换事件或图标变化时才重新挂载子节点。
+  if (!view || view.iconName !== iconName) {
+    if (!view) info.append(icon("info"));
+    node.replaceChildren(symbol, text, info);
+  }
+  if (pinnableTooltip) {
+    const hasExpanded = typeof info.hasAttribute === "function"
+      ? info.hasAttribute("aria-expanded")
+      : Boolean(info.attributes?.["aria-expanded"]);
+    if (!hasExpanded) info.setAttribute("aria-expanded", "false");
+  } else {
+    // 必须先关闭已固定的气泡（tooltip.close 内部会回写 aria-expanded="false"），再移除 aria-expanded 属性。
+    if (composerTooltips?.isOpen?.(info)) composerTooltips.close();
+    info.removeAttribute?.("aria-expanded");
+  }
+  node.transcriptEventView = reuseKey ? { key: reuseKey, id, iconName, symbol, text, info } : null;
+  node.compactionView = normalizedVariant === "context-compaction" && id ? { id, symbol, text, info } : null;
+  info.setAttribute("title", description);
+  info.setAttribute("aria-label", description);
+  if (description) composerTooltips?.update?.(info, description);
+  else {
+    composerTooltips?.update?.(info, "");
+    if (composerTooltips?.isOpen?.(info)) composerTooltips.close();
+  }
+  node.setAttribute("role", role);
+  node.setAttribute("aria-label", description ? `${label}。${description}` : label);
+  return node;
+}
+
+function goalCompletedEventPresentation(item) {
+  const cancelled = item.outcome === "cancelled" || item.outcome === "canceled";
+  const label = cancelled ? "目标已取消" : "目标已完成";
+  const details = [cancelled ? "该目标已按指令取消。" : "目标已达成。"];
+  const objective = typeof item.objective === "string" ? item.objective.trim() : "";
+  if (objective) details.push(`目标：${objective}`);
+  const validCount = value => Number.isSafeInteger(value) && value >= 0;
+  const completedAtMs = validCount(item.completedAtMs) && item.completedAtMs > 0 && item.completedAtMs <= 8640000000000000
+    ? item.completedAtMs : null;
+  if (completedAtMs) details.push(`完成时间：${formatDateTime(completedAtMs)}`);
+  const durationMs = validCount(item.durationMs)
+    && (item.durationMs > 0 || item.durationSource === "native")
+    ? item.durationMs : null;
+  if (durationMs != null) {
+    details.push(`累计耗时：${formatDurationMs(durationMs)}`);
+  }
+  if (validCount(item.tokensUsed) && item.tokensUsed > 0) {
+    details.push(`已用 Token：${formatTokenCount(item.tokensUsed)}`);
+  }
+  if (validCount(item.iterations) && item.iterations > 0) {
+    details.push(`执行轮次：${item.iterations}`);
+  }
+  const reason = typeof item.reason === "string" ? item.reason.trim() : "";
+  if (reason) details.push(`说明：${reason}`);
+  return {
+    variantClass: `goal-event ${cancelled ? "goal-event--cancelled" : "goal-event--completed"}`,
+    iconName: cancelled ? "closeCircle" : "goalComplete",
+    label,
+    description: details.join("\n"),
+    working: false,
+    role: "note"
+  };
+}
+
+export function renderTranscriptEvent(item, previous, ctx = null) {
   const compaction = item.type === "contextCompaction";
-  const view = compaction && item.id && node.compactionView?.id === item.id ? node.compactionView : null;
+  const goalEvent = item.type === "goalCompleted";
   const notification = (item.type === "claudeTaskNotification" || item.type === "backgroundTaskContinuation")
     && taskNoticeText(item);
   const claudeEvent = ["claudeLocalCommand", "claudeNotice"].includes(item.type);
-  node.className = `transcript-event muted ${item.type === "contextCompaction" ? "context-compaction"
-    : notification ? "task-notification" : claudeEvent ? "claude-event" : "model-change"}`;
-  const symbol = view?.symbol || icon(item.type === "contextCompaction" ? "compaction" : notification ? "play"
-    : item.type === "claudeLocalCommand" ? "terminal" : claudeEvent ? "info" : "model");
-  symbol.classList.add("transcript-event-icon");
+  if (goalEvent) {
+    const presentation = goalCompletedEventPresentation(item);
+    return renderTranscriptEventLine({
+      id: item.id || "",
+      ...presentation,
+      enableTooltip: true,
+      reuseKey: item.id ? `goal:${item.id}` : ""
+    }, previous);
+  }
   // 用户要求切回会话仍显示压缩状态；服务历史可能只有起止时间，不能等下一条实时消息补 completed。
   const status = typeof item.status === "string" ? item.status : item.status?.type;
   const ended = item.completed === true || Number.isFinite(item.completedAtMs)
     || ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(status);
-  const compacting = item.type === "contextCompaction" && !ended && status !== "unknown"
+  const compacting = compaction && !ended && status !== "unknown"
     && (item.completed === false || Number.isFinite(item.startedAtMs) || ["inProgress", "running"].includes(status));
   let label, description;
-  if (item.type === "contextCompaction") {
+  if (compaction) {
     const failed = status === "failed", interrupted = ["interrupted", "cancelled", "canceled"].includes(status);
     label = failed ? "上下文压缩失败" : interrupted ? "上下文压缩已中断"
       : item.outcome === "noop" ? "当前历史无需压缩"
@@ -126,28 +226,22 @@ export function renderTranscriptEvent(item, previous, ctx = null) {
       ? `已根据 Claude 原生实际请求确认${item.remoteInlineEvent ? "，从此处开始使用此配置" : "，此配置用于下方消息"}。`
       : `模型切换可能触发上下文压缩。${item.reason ? ` 原因：${item.reason}` : ""}`;
   }
-  const text = view?.text || element("span");
-  text.className = `transcript-event-label${compacting && item.status !== "failed" ? " working-label" : ""}`;
-  if (text.textContent !== label) text.textContent = label;
-  // 用户要求压缩信息图标可点击查看原悬停内容，触屏与键盘也能展开；其他事件保持原交互。
-  const info = view?.info || button("", description, event => {
-    event.stopPropagation();
-    if (compaction) composerTooltips?.toggleCompaction(event.currentTarget);
-  }, "transcript-event-info");
-  // 同一次压缩刷新或进入终态时，必须保留点击固定的原按钮；replaceChildren 即使重新放回同一按钮也会使其失焦。
-  // 仅原位更新文字和提示，不重置 aria-expanded；换事件或首次渲染才重新创建节点。
-  if (!view) {
-    if (compaction) info.setAttribute("aria-expanded", "false");
-    info.append(icon("info"));
-    node.replaceChildren(symbol, text, info);
-    node.compactionView = compaction ? { id: item.id, symbol, text, info } : null;
-  }
-  info.setAttribute("title", description);
-  info.setAttribute("aria-label", description);
-  if (compaction) composerTooltips?.update(info, description);
-  node.setAttribute("role", compacting && item.status !== "failed" ? "status" : "note");
-  node.setAttribute("aria-label", `${label}。${description}`);
-  return node;
+  return renderTranscriptEventLine({
+    id: item.id || "",
+    variantClass: compaction ? "context-compaction"
+      : notification ? "task-notification"
+      : claudeEvent ? "claude-event" : "model-change",
+    iconName: compaction ? "compaction"
+      : notification ? "play"
+      : item.type === "claudeLocalCommand" ? "terminal"
+      : claudeEvent ? "info" : "model",
+    label,
+    description,
+    working: compacting && item.status !== "failed",
+    role: compacting && item.status !== "failed" ? "status" : "note",
+    enableTooltip: compaction,
+    reuseKey: item.id ? `${item.type}:${item.id}` : ""
+  }, previous);
 }
 function readableToolName(item) {
   const words = value => String(value || "").replace(/^mcp__/, "").replace(/([a-z\d])([A-Z])/g, "$1 $2")

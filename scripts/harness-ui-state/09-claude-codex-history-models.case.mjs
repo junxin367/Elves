@@ -80,8 +80,37 @@ function claudeExecutionFeedbackHarness(turn) {
   nodeVm.runInContext(sourceSection("function compactionAfterTurn(", "function enrichTurnTranscriptEvents(")
     + sourceSection("function finalMessageIndex(", "function updateActivitySummary(")
     + sourceSection("function renderMessa", "function res"), context);
+  const pane = {
+    mode: "main",
+    get threadId() { return context.selectedId; },
+    get thread() { return context.thread; },
+    get turns() { return context.turns; },
+    root,
+    get followMessages() { return context.followMessages; },
+    get sessionPlan() { return context.sessionPlan; },
+    get creating() { return context.creating === true; },
+    get backend() { return context.activeBackend(); },
+    renderedItems: context.renderedItems,
+    renderedTurns: context.renderedTurns,
+    renderedActivities: context.renderedActivities,
+    get historyCursor() { return context.historyCursor; },
+    get historyError() { return context.historyError; },
+    get historyInitialized() { return context.historyInitialized; },
+    capabilities: { allowEdit: true, allowFork: true, allowCreating: true },
+    reconcileSentDisplays: () => context.reconcileSentMessageDisplays?.(),
+    getSortedTurns: () => context.withSentMessageDisplays(),
+    isActiveThread: () => context.isActiveThread(),
+    compactionLocked: () => context.compactionLocked(),
+    isReadOnly: () => context.threadReadOnly(),
+    renderPlaceholder: () => makeNode(),
+    loadHistory: () => {},
+    syncHistoryButtons: () => context.syncHistoryButtons?.(),
+    updateScrollControl: () => context.updateScrollControl?.(),
+    scheduleHistoryLoad: () => context.scheduleHistoryLoad?.(),
+    setHistoryScrollTop: top => { context.historyScrollTop = top; },
+  };
   return { context, activities, taskPlans, root, render() {
-    activities.length = 0; taskPlans.length = 0; context.renderMessages(); return activities;
+    activities.length = 0; taskPlans.length = 0; context.renderMessages(true, pane); return activities;
   } };
 }
 

@@ -36,6 +36,17 @@ pub(super) struct Projection {
     pub persistent_sides: HashMap<String, String>,
     pub requests: HashMap<String, Value>,
     pub active: HashMap<String, String>,
+    /// 记录各会话最近已知的轮次 ID（含已结束末轮），供紧随 `turn/completed` 到达的 `thread/goal/updated(complete)` 精准锚定。
+    last_turn_ids: HashMap<String, String>,
+    /// 各会话原生 `thread/goal/*` 通知修订号，防止飞行中的 `reads.rs::thread()` 回写旧 `thread/goal/get` 快照覆盖新状态。
+    goal_revisions: HashMap<String, u64>,
+    /// 内存级目标完成轮次记录（按 thread_id 保存），供实时广播后立即刷历史时补齐。
+    goal_records: HashMap<String, Vec<Value>>,
+    /// 待落盘的新增目标完成锚点（供 `codex/mod.rs` 事件循环取出后写入 `store.data.goal_completions`）。
+    pending_goal_completions: HashMap<String, (String, Value)>,
+    /// 仅当 `thread/goal/updated(complete)` 未命中去重/隐藏/临时侧边且内存无已知轮次 ID 时登记，
+    /// 供 `codex/mod.rs` 显式回查一次 `latest_turn` 补齐锚定，避免误触发冗余 RPC 或错绑新轮次。
+    pending_goal_turn_lookups: HashMap<String, (Value, u64)>,
     // 用户要求重装后按原生现状恢复执行与压缩；异步读取只能接替读取开始前的状态，不能覆盖期间的新事件。
     activity_revisions: HashMap<String, u64>,
     pub queue_turn_outcomes: HashMap<String, Value>,
@@ -79,6 +90,11 @@ impl Default for Projection {
             persistent_sides: HashMap::new(),
             requests: HashMap::new(),
             active: HashMap::new(),
+            last_turn_ids: HashMap::new(),
+            goal_revisions: HashMap::new(),
+            goal_records: HashMap::new(),
+            pending_goal_completions: HashMap::new(),
+            pending_goal_turn_lookups: HashMap::new(),
             activity_revisions: HashMap::new(),
             queue_turn_outcomes: HashMap::new(),
             compactions: HashMap::new(),
@@ -240,6 +256,11 @@ impl Projection {
         self.queue_turn_outcomes.remove(id);
         self.first_token_observations.remove(id);
         self.generation_timings.remove(id);
+        self.last_turn_ids.remove(id);
+        self.goal_revisions.remove(id);
+        self.goal_records.remove(id);
+        self.pending_goal_completions.remove(id);
+        self.pending_goal_turn_lookups.remove(id);
         self.plans.retain(|(thread, _), _| thread != id);
         self.retired_plan_turns.retain(|(thread, _)| thread != id);
         self.notifications.retain(|entry| entry["threadId"] != id);
@@ -569,6 +590,18 @@ impl Projection {
         if self.generation_timings.get(id).is_some_and(|timing| turns.contains(&timing.turn_id)) {
             self.generation_timings.remove(id);
         }
+        if let Some(rows) = self.goal_records.get_mut(id) {
+            rows.retain(|row| row["turnId"].as_str().is_none_or(|tid| !turns.iter().any(|r| r == tid)));
+            if rows.is_empty() {
+                self.goal_records.remove(id);
+            }
+        }
+        if self.pending_goal_completions.get(id).is_some_and(|(tid, _)| turns.contains(tid)) {
+            self.pending_goal_completions.remove(id);
+        }
+        if self.last_turn_ids.get(id).is_some_and(|tid| turns.contains(tid)) {
+            self.last_turn_ids.remove(id);
+        }
     }
 
     fn decorate_turn_plan(&self, id: &str, turn: &mut Value) {
@@ -685,6 +718,91 @@ impl Projection {
 
     pub(super) fn compaction_event(&self, id: &str, turn: &str, item: &str) -> Option<&Value> {
         self.compaction_records.iter().rev().find(|r|r.thread_id==id && r.turn_id==turn && r.item["id"]==item).map(|r|&r.item)
+    }
+
+    pub(super) fn goal_records_for(&self, id: &str) -> Vec<Value> {
+        self.goal_records.get(id).cloned().unwrap_or_default()
+    }
+
+    pub(super) fn goal_version(&self, id: &str) -> (String, u64) {
+        (
+            self.generation.clone(),
+            self.goal_revisions.get(id).copied().unwrap_or(0),
+        )
+    }
+
+    /// 持锁原子核对并回写原生 `thread/goal/get` 快照：
+    /// 仅当读取期间同代次内未收到更新的 `thread/goal/*` 事件时写入并返回该快照，
+    /// 否则保留投影中的更新值并返回它，彻底消除锁外二次加读锁 TOCTOU 与跨重连碰撞。
+    pub(super) fn reconcile_native_goal(&mut self, id: &str, version: &(String, u64), goal: &Value) -> Value {
+        if self.goal_version(id) != *version {
+            return self
+                .threads
+                .get(id)
+                .and_then(|t| t.get("goal"))
+                .cloned()
+                .unwrap_or_else(|| goal.clone());
+        }
+        self.threads
+            .entry(id.to_owned())
+            .or_insert_with(|| json!({}))["goal"] = goal.clone();
+        goal.clone()
+    }
+
+    pub(super) fn take_pending_goal_completion(&mut self, id: &str) -> Option<(String, String, Value)> {
+        self.pending_goal_completions
+            .remove(id)
+            .map(|(turn_id, item)| (id.to_owned(), turn_id, item))
+    }
+
+    pub(super) fn take_pending_goal_turn_lookup(&mut self, id: &str) -> Option<(Value, u64)> {
+        self.pending_goal_turn_lookups.remove(id)
+    }
+
+    pub(super) fn remember_latest_turn_id(&mut self, id: &str, turn_id: &str) {
+        if !turn_id.is_empty() && !self.active.contains_key(id) {
+            self.last_turn_ids.insert(id.to_owned(), turn_id.to_owned());
+        }
+    }
+
+    /// 重启冷启动期间收到 `thread/goal/updated(complete)` 且内存 `last_turn_ids` 为空时，
+    /// 由事件循环异步补查 `latest_turn` 后调用本方法补记旁路锚点并即时推送 `item/completed(goalCompleted)`。
+    pub(super) fn record_goal_completion_for_turn(
+        &mut self,
+        id: &str,
+        turn_id: &str,
+        goal: &Value,
+        observed_at: u64,
+    ) -> Option<Value> {
+        if turn_id.is_empty() || self.is_deleted(id) || self.sides.threads.contains_key(id) {
+            return None;
+        }
+        let item = super::goal_events::build_codex_goal_completed_item(goal, turn_id, observed_at, false)?;
+        let next_ident = super::goal_events::goal_completion_identity(&item);
+        let already_recorded = self.goal_records.get(id).is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["turnId"] == turn_id && row["item"]["id"] == item["id"]
+                    || (!next_ident.is_empty()
+                        && super::goal_events::goal_completion_identity(&row["item"]) == next_ident)
+            })
+        });
+        if already_recorded {
+            return None;
+        }
+        self.last_turn_ids.entry(id.to_owned()).or_insert_with(|| turn_id.to_owned());
+        self.goal_records
+            .entry(id.to_owned())
+            .or_default()
+            .push(json!({"turnId": turn_id, "item": item}));
+        self.push(json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": id,
+                "turnId": turn_id,
+                "item": item,
+            }
+        }));
+        Some(item)
     }
 
     /// 检查投影层是否持有尚未落盘进 `latest_turn` 的活跃计划轮次或压缩记录（严格对齐 `history()` 补轮条件）：
@@ -967,8 +1085,80 @@ impl Projection {
                 }
             }
             "thread/goal/updated" | "thread/goal/cleared" => {
+                *self.goal_revisions.entry(id.clone()).or_insert(0) += 1;
+                let prev_goal = self
+                    .threads
+                    .get(&id)
+                    .and_then(|t| t.get("goal"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let next_goal = frame["params"]["goal"].clone();
                 self.threads.entry(id.clone()).or_insert_with(|| json!({}))["goal"] =
-                    frame["params"]["goal"].clone();
+                    next_goal.clone();
+                if method == "thread/goal/updated"
+                    && next_goal["status"].as_str() == Some("complete")
+                    && !self.sides.threads.contains_key(&id)
+                {
+                    let prev_was_same_complete = prev_goal["status"].as_str() == Some("complete")
+                        && prev_goal["createdAt"] == next_goal["createdAt"]
+                        && prev_goal["objective"] == next_goal["objective"];
+                    let turn_id = self
+                        .active
+                        .get(&id)
+                        .or_else(|| self.last_turn_ids.get(&id))
+                        .cloned();
+                    if !prev_was_same_complete {
+                        if let Some(ref turn_id) = turn_id
+                            && let Some(item) = super::goal_events::build_codex_goal_completed_item(
+                                &next_goal,
+                                turn_id,
+                                observed_at,
+                                false,
+                            )
+                        {
+                            let next_ident = super::goal_events::goal_completion_identity(&item);
+                            let already_recorded = self
+                                .goal_records
+                                .get(&id)
+                                .is_some_and(|rows| {
+                                    rows.iter().any(|row| {
+                                        row["turnId"] == turn_id.as_str() && row["item"]["id"] == item["id"]
+                                            || (!next_ident.is_empty()
+                                                && super::goal_events::goal_completion_identity(
+                                                    &row["item"],
+                                                ) == next_ident)
+                                    })
+                                });
+                            if !already_recorded {
+                                self.goal_records
+                                    .entry(id.clone())
+                                    .or_default()
+                                    .push(json!({"turnId": turn_id, "item": item}));
+                                self.pending_goal_completions
+                                    .insert(id.clone(), (turn_id.clone(), item.clone()));
+                                // 先发原 `thread/goal/updated` 收起顶部目标条，再发 `item/completed(goalCompleted)` 渲染正文完成事件行。
+                                frame.as_object_mut().unwrap().remove("_generation");
+                                frame.as_object_mut().unwrap().remove("_generationIndex");
+                                frame.as_object_mut().unwrap().remove("_generationObservedAtMs");
+                                frame.as_object_mut().unwrap().remove("_queueRecoveryCheck");
+                                self.push(frame);
+                                self.push(json!({
+                                    "method": "item/completed",
+                                    "params": {
+                                        "threadId": id,
+                                        "turnId": turn_id,
+                                        "item": item,
+                                    }
+                                }));
+                                return;
+                            }
+                        } else if turn_id.is_none() {
+                            // 仅在内存确无已知轮次 ID（如冷启动刚重连）且未去重时，显式登记一次回查。
+                            self.pending_goal_turn_lookups
+                                .insert(id.clone(), (next_goal, observed_at));
+                        }
+                    }
+                }
             }
             "thread/tokenUsage/updated" => {
                 self.threads.entry(id.clone()).or_insert_with(|| json!({}))["tokenUsage"] =
@@ -1007,6 +1197,11 @@ impl Projection {
         self.notifications.clear();
         self.notification_sequence = 0;
         self.active.clear();
+        self.last_turn_ids.clear();
+        self.goal_revisions.clear();
+        self.goal_records.clear();
+        self.pending_goal_completions.clear();
+        self.pending_goal_turn_lookups.clear();
         for timing in self.generation_timings.values_mut() {
             timing.disconnect();
         }
@@ -1317,6 +1512,7 @@ impl Projection {
 
     fn ingest_turn_started(&mut self, frame: &Value, id: &str) {
         if let Some(turn_id) = frame["params"]["turn"]["id"].as_str() {
+            self.last_turn_ids.insert(id.to_owned(), turn_id.to_owned());
             if self
                 .generation_timings
                 .get(id)
@@ -1351,6 +1547,9 @@ impl Projection {
 
     fn ingest_turn_completed(&mut self, frame: &Value, id: &str) -> IngestFlow {
         let turn = &frame["params"]["turn"];
+        if let Some(turn_id) = turn["id"].as_str() {
+            self.last_turn_ids.insert(id.to_owned(), turn_id.to_owned());
+        }
         if frame["_queueRecoveryCheck"] != true
             && let Some(timing) = self
                 .generation_timings
@@ -1526,6 +1725,11 @@ impl Projection {
     fn ingest_disconnected(&mut self) {
         self.pending_compaction_models.clear();
         self.active.clear();
+        self.last_turn_ids.clear();
+        self.goal_revisions.clear();
+        self.goal_records.clear();
+        self.pending_goal_completions.clear();
+        self.pending_goal_turn_lookups.clear();
         self.priority_runtime_changed();
         let sides: Vec<_> = self.sides.threads.keys().cloned().collect();
         for id in sides {
@@ -1535,6 +1739,9 @@ impl Projection {
         self.pending_notifications.clear();
         for thread in self.threads.values_mut() {
             thread["status"] = json!({"type":"notLoaded"});
+            if let Some(obj) = thread.as_object_mut() {
+                obj.remove("goal");
+            }
         }
         self.push(json!({"method":"remote/resync"}));
     }

@@ -488,6 +488,7 @@ fn fingerprint_item_completed(item: &Value, turn_terminal: bool) -> bool {
     if item["remoteItemCompleted"] == true
         || is_terminal_lifecycle_status(status)
         || item["completedAtMs"].is_number()
+        || item["type"] == "goalCompleted"
         || (item["type"] == "contextCompaction" && item["completed"] == true)
     {
         return true;
@@ -634,6 +635,57 @@ pub fn build_history_fingerprint(
         fp["subagentStates"] = Value::Array(subagent_states);
     }
     fp
+}
+
+/// 三实例统一的目标完成/取消事件项构造契约（Codex / Claude / Antigravity 共用单一字段口径）。
+#[derive(Default)]
+pub(crate) struct GoalCompletedSpec<'a> {
+    pub id: String,
+    pub backend: &'a str,
+    pub outcome: &'a str,
+    pub objective: Option<&'a str>,
+    pub reason: Option<&'a str>,
+    pub completed_at_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub duration_source: Option<&'a str>,
+    pub tokens_used: Option<u64>,
+    pub iterations: Option<u64>,
+    pub goal_created_at: Option<u64>,
+}
+
+pub(crate) fn build_goal_completed_item(spec: GoalCompletedSpec<'_>) -> Value {
+    let mut item = json!({
+        "id": spec.id,
+        "type": "goalCompleted",
+        "backend": spec.backend,
+        "outcome": spec.outcome,
+        "remoteInlineEvent": true,
+    });
+    if let Some(created) = spec.goal_created_at.filter(|&v| v > 0) {
+        item["goalCreatedAt"] = json!(created);
+    }
+    if let Some(obj) = spec.objective.map(str::trim).filter(|s| !s.is_empty()) {
+        item["objective"] = json!(obj);
+    }
+    if let Some(reason) = spec.reason.map(str::trim).filter(|s| !s.is_empty()) {
+        item["reason"] = json!(reason);
+    }
+    if let Some(at) = spec.completed_at_ms.filter(|&v| v > 0) {
+        item["completedAtMs"] = json!(at);
+    }
+    if let Some(ms) = spec.duration_ms.filter(|&v| v > 0 || spec.duration_source == Some("native")) {
+        item["durationMs"] = json!(ms);
+        if let Some(src) = spec.duration_source.filter(|s| !s.is_empty()) {
+            item["durationSource"] = json!(src);
+        }
+    }
+    if let Some(tokens) = spec.tokens_used.filter(|&v| v > 0) {
+        item["tokensUsed"] = json!(tokens);
+    }
+    if let Some(iterations) = spec.iterations.filter(|&v| v > 0) {
+        item["iterations"] = json!(iterations);
+    }
+    item
 }
 
 #[cfg(test)]

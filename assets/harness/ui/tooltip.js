@@ -4,15 +4,16 @@ import { element } from "./dom.js";
 
 export function installComposerTooltips() {
   // 用户要求 hover 信息跟随 Codex 配色；浏览器原生 title 无法应用网页主题，编辑区改用可访问的普通提示层。
-  // 压缩信息沿用同一提示层并支持点击固定；其他提示和已有独立上下文提示的触屏交互不变。
-  const scope = ".composer-area,.composer-popover,.composer-add-popup,.queued-message-popup,.context-compaction";
+  // 全部会话事件行（压缩、目标已完成、切换模型等）统一复用同一提示层并支持点击固定；其他提示和已有独立上下文提示的触屏交互不变。
+  const scope = ".composer-area,.composer-popover,.composer-add-popup,.queued-message-popup,.transcript-event";
   let pending = null, timer = null, closeTimer = null, node = null, observer = null;
   const contents = new WeakMap(), titles = new WeakMap(), hooks = new WeakMap();
   const isMetrics = trigger => trigger?.id === "session-metrics" || trigger?.classList?.contains?.("composer-metrics") === true;
+  const isTranscriptEventTrigger = trigger => Boolean(trigger?.closest?.(".transcript-event"));
   const available = trigger => trigger.isConnected && !trigger.closest("[hidden],[inert]");
-  const pinnedCompaction = () => pending?.pinned && pending.trigger.closest(".context-compaction");
-  function repositionCompaction() {
-    if (!node || !pinnedCompaction()) return false;
+  const pinnedEventTooltip = () => pending?.pinned && isTranscriptEventTrigger(pending.trigger);
+  function repositionEventTooltip() {
+    if (!node || !pinnedEventTooltip()) return false;
     const { trigger } = pending;
     if (!available(trigger)) { close(); return true; }
     const anchor = trigger.getBoundingClientRect(), view = window.visualViewport;
@@ -137,11 +138,16 @@ export function installComposerTooltips() {
     if (!pending || node) return;
     const { trigger, title } = pending;
     if (!available(trigger)) { close(); return; }
-    // Token 统计宽度不足时自然换行；压缩正文提示仍按模型、前后 Token、缩减及耗时分行。
+    // Token 统计宽度不足时自然换行；会话事件行（压缩、目标完成、切换模型等）统一按多行详情气泡排版。
     const className = isMetrics(trigger) ? "composer-tooltip composer-metrics-tooltip"
-      : trigger.closest(".context-compaction") ? "composer-tooltip compaction-tooltip" : "composer-tooltip";
+      : trigger.closest(".context-compaction") ? "composer-tooltip compaction-tooltip"
+      : isTranscriptEventTrigger(trigger) ? "composer-tooltip transcript-event-tooltip" : "composer-tooltip";
     node = element("div", className + (pending.content ? " composer-metrics-detail" : ""), pending.content ? "" : title);
-    node.id = "composer-hover-tooltip"; node.setAttribute("role", "tooltip");
+    node.id = "composer-hover-tooltip"; node.setAttribute("role", pending.pinned && isTranscriptEventTrigger(trigger) ? "dialog" : "tooltip");
+    if (pending.pinned && isTranscriptEventTrigger(trigger)) {
+      node.dataset.pinned = "true";
+      node.setAttribute("aria-modal", "false");
+    }
     renderContent();
     const descriptions = (trigger.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
     trigger.setAttribute("aria-describedby", [...new Set([...descriptions, node.id])].join(" "));
@@ -150,7 +156,7 @@ export function installComposerTooltips() {
     if (node.hasAttribute("popover")) node.showPopover();
     position();
     observer = new MutationObserver(() => {
-      if (!repositionCompaction() && (!available(trigger) || (!pending?.pinned && pending?.openedByFocus && trigger.disabled))) close();
+      if (!repositionEventTooltip() && (!available(trigger) || (!pending?.pinned && pending?.openedByFocus && trigger.disabled))) close();
     });
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "inert", "disabled"] });
     hooks.get(trigger)?.onOpen?.();
@@ -161,8 +167,11 @@ export function installComposerTooltips() {
     // 用户要求全站 hover 触发弹窗、气泡等提示至少延迟 300ms 后再显示，避免移动鼠标经过时意外闪现。
     timer = setTimeout(show, HOVER_POPUP_DELAY_MS);
   }
-  function toggleCompaction(trigger) {
+  function toggleEventTooltip(trigger) {
     togglePinned(trigger);
+  }
+  function toggleCompaction(trigger) {
+    toggleEventTooltip(trigger);
   }
   function togglePinned(trigger) {
     clearTimeout(closeTimer); closeTimer = null;
@@ -171,8 +180,15 @@ export function installComposerTooltips() {
     // 点击或轻触立即显示同一提示；已经悬停时固定原浮层，不另建一份。
     pending.pinned = true;
     pending.point = null;
-    if (node) { renderContent(); position(); }
-    else show();
+    if (node) {
+      if (isTranscriptEventTrigger(trigger)) {
+        node.dataset.pinned = "true";
+        node.setAttribute("role", "dialog");
+        node.setAttribute("aria-modal", "false");
+      }
+      renderContent();
+      position();
+    } else show();
     if (node) trigger.setAttribute("aria-expanded", "true");
   }
   document.addEventListener("pointerover", event => {
@@ -222,10 +238,10 @@ export function installComposerTooltips() {
   });
   document.addEventListener("focusout", event => {
     if (!pending) return;
-    // 同一压缩行被移动或浏览器自动调整焦点时，没有新的聚焦目标不代表用户离开；真实移除由观察器确认。
-    if (pinnedCompaction() && (!event.relatedTarget || node?.contains(event.relatedTarget))) return;
-    // 点击展开后的统计允许选择文本；点到卡片内普通文字导致按钮失焦时不能把卡片关闭。
-    if (pending.pinned && (pending.content || isMetrics(pending.trigger))) return;
+    // 同一事件行被移动或浏览器自动调整焦点时，没有新的聚焦目标不代表用户离开；真实移除由观察器确认。
+    if (pinnedEventTooltip() && (!event.relatedTarget || node?.contains(event.relatedTarget))) return;
+    // 点击展开后的统计与事件详情气泡允许选择文本；点到卡片内文字或按 Tab 离开按钮时不误关固定气泡。
+    if (pending.pinned && (pending.content || isMetrics(pending.trigger) || isTranscriptEventTrigger(pending.trigger))) return;
     if (pending.content && (node?.contains(event.relatedTarget) || pending.trigger.contains(event.relatedTarget))) return;
     if (pending.trigger.contains(event.target) || pending.content && node?.contains(event.target)) close();
   });
@@ -237,8 +253,8 @@ export function installComposerTooltips() {
   });
   document.addEventListener("pointerdown", event => {
     if (event.target?.closest?.(".composer-metrics")) return;
-    if ((pending?.content || isMetrics(pending?.trigger) || pinnedCompaction()) && node?.contains(event.target)) return;
-    if (pending?.trigger.closest(".context-compaction") && pending.trigger.contains(event.target)) return;
+    if ((pending?.content || isMetrics(pending?.trigger) || pinnedEventTooltip()) && node?.contains(event.target)) return;
+    if (isTranscriptEventTrigger(pending?.trigger) && pending.trigger.contains(event.target)) return;
     close();
   }, true);
   document.addEventListener("keydown", event => {
@@ -253,15 +269,15 @@ export function installComposerTooltips() {
   }, true);
   document.addEventListener("keydown", () => { if (!pending?.pinned) close(); });
   document.addEventListener("scroll", event => {
-    if ((pending?.content || isMetrics(pending?.trigger) || pinnedCompaction()) && node?.contains(event.target)) return;
-    if (!repositionCompaction()) close();
+    if ((pending?.content || isMetrics(pending?.trigger) || pinnedEventTooltip()) && node?.contains(event.target)) return;
+    if (!repositionEventTooltip()) close();
   }, true);
-  const viewportChanged = () => { if (!repositionCompaction()) close(); };
+  const viewportChanged = () => { if (!repositionEventTooltip()) close(); };
   window.addEventListener("resize", viewportChanged);
   window.addEventListener("blur", close);
   window.visualViewport?.addEventListener("resize", viewportChanged);
   window.visualViewport?.addEventListener("scroll", viewportChanged);
-  return { close, update, toggleCompaction, togglePinned,
+  return { close, update, toggleEventTooltip, toggleCompaction, togglePinned,
     isOpen(trigger) { return Boolean(node && pending?.trigger === trigger); },
     setHooks(trigger, entry) {
       if (!trigger) return;

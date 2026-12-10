@@ -1946,7 +1946,7 @@ test("Claude 首次生效提示位于对应问题前，中途变更保持原生�
   vm.createContext(context);
   context.nativeConnectionVersion ??= 1;
   vm.runInContext([
-    sourceSection("const transcriptEventTyp", "function mergeRe"),
+    (sourceSection("const transcriptEventTypes =", "const threadInlineErrors =") + "\n" + sourceSection("function replaceTranscriptEvents(", "function mergeRe")),
     (sourceSection("function completedIt") + "\n" + sourceSection("function mergeRe")),
   ].join("\n"), context);
   const input = { id: "input", type: "userMessage" }, first = { id: "first", type: "agentMessage" },
@@ -1966,7 +1966,7 @@ test("Claude 压缩只按原生锚点定位，手动完成与后续没有用户�
   vm.createContext(context);
   context.nativeConnectionVersion ??= 1;
   vm.runInContext([
-    sourceSection("const transcriptEventTyp", "function mergeRe"),
+    (sourceSection("const transcriptEventTypes =", "const threadInlineErrors =") + "\n" + sourceSection("function replaceTranscriptEvents(", "function mergeRe")),
     (sourceSection("function completedIt") + "\n" + sourceSection("function mergeRe")),
   ].join("\n"), context);
   const input = { id: "input", type: "userMessage" };
@@ -2019,7 +2019,7 @@ test("压缩历史仅有时间字段时，切回会话即可显示进行中或�
 test("AGY 自动压缩按原生锚点渲染一次，摘要输出不能冒充压缩后的上下文", () => {
   const context = { transcriptEvents: new Map(), itemVersions: new Map(), messageImageMediaReads: new WeakMap() };
   vm.createContext(context);
-  vm.runInContext([sourceSection("const transcriptEventTyp", "function mergeRe"),
+  vm.runInContext([(sourceSection("const transcriptEventTypes =", "const threadInlineErrors =") + "\n" + sourceSection("function replaceTranscriptEvents(", "function mergeRe")),
     sourceSection("function completedIt"), sourceSection("function mergeRe")].join("\n"), context);
   const input = { id:"input", type:"userMessage" }, reply = { id:"reply", type:"agentMessage" };
   const event = { type:"contextCompaction", backend:"antigravity", source:"automatic", status:"completed",
@@ -2052,7 +2052,7 @@ test("切回会话的迟到快照不能抹掉压缩完成事件或把它恢复�
   vm.createContext(context);
   context.nativeConnectionVersion ??= 1;
   vm.runInContext([
-    sourceSection("const transcriptEventTyp", "function mergeRe"),
+    (sourceSection("const transcriptEventTypes =", "const threadInlineErrors =") + "\n" + sourceSection("function replaceTranscriptEvents(", "function mergeRe")),
     (sourceSection("function completedIt") + "\n" + sourceSection("function mergeRe")),
   ].join("\n"), context);
   const completed = { turnId: "compact-turn", item: {
@@ -2089,7 +2089,7 @@ test("服务历史先补回继续消息，再翻页时保留顺序且不重复�
   vm.createContext(context);
   context.nativeConnectionVersion ??= 1;
   vm.runInContext([
-    sourceSection("const transcriptEventTyp", "function mergeRe"),
+    (sourceSection("const transcriptEventTypes =", "const threadInlineErrors =") + "\n" + sourceSection("function replaceTranscriptEvents(", "function mergeRe")),
     (sourceSection("function mergeLi") + "\n" + sourceSection("function mergeRe") + "\n" + sourceSection("function mergeHi", "async functi")),
   ].join("\n"), context);
   const items = Array.from({ length: 114 }, (_, index) => ({

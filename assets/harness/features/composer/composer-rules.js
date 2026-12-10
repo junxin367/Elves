@@ -31,7 +31,7 @@ export function sessionHasUnfinishedGoal(thread) {
   const goal = isPersistentSideThread(thread) ? thread?.goal : null;
   const objective = typeof goal?.objective === "string" ? goal.objective.trim() : "";
   const status = typeof goal?.status === "string" ? goal.status : "";
-  return !!objective && !!status && status !== "complete";
+  return !!objective && !!status && status !== "complete" && status !== "completed";
 }
 
 export function isThreadOwnedElsewhere(thread) {

@@ -3,10 +3,10 @@
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { formatDuration, formatExactTokenCount, formatTokenCount } from "../../format.js";
-import { getMainPaneComposer, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
+import { getMainPaneComposer, isWorkspaceVisible, readMainSessionState } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session } from "../../core/state.js";
 import { SLASH_COMMAND_ALIASES, scoreSlashCandidate } from "../composer/composer-rules.js";
-import { isAntigravity } from "../session/capabilities.js";
+import { backendConnected, isAntigravity } from "../session/capabilities.js";
 
 const antigravityGoalControlHint = "Antigravity 仅支持 /goal <目标内容> 启动原生目标，不支持查看、编辑、暂停、恢复或清除子命令。如需停止当前目标，请先点击停止中断本轮，再发消息告知 Antigravity 停止追求该目标。";
 export function antigravityUnsupportedGoalControl(text, { goalMode = false, backend = "" } = {}) {
@@ -55,34 +55,106 @@ export function goalStatusView(status) {
 function formatGoalTokens(value) {
   return formatTokenCount(value, { fallback: null });
 }
-function formatGoalDuration(seconds) {
+export function formatGoalDuration(seconds) {
   return formatDuration(seconds);
 }
+function goalTimestampMs(value) {
+  if (!Number.isFinite(value) || value <= 0) return null;
+  // 兼容标准 Unix 秒（Codex/Claude/新版 AGY）与旧版毫秒时间戳，防止毫秒被重复乘 1000 锁死在 0s。
+  return value >= 1e11 ? value : value * 1000;
+}
 let goalLiveTimer = null;
-function goalDurationSeconds(goal, now = Date.now()) {
+// 架构统一（2026-12-09）：主窗格与侧边窗格共享单一 1s 目标计时调度器，按 root 注册绑定，
+// 避免每个侧边面板重复创建 setInterval 与 document visibilitychange 监听，并统一按 backendConnected 判定在线态。
+const goalLiveTimerBindings = new Map();
+// 用户要求（2026-12-09）：AGY 目标条与 Codex 一致具备顶部动态计时效果；
+// AGY 优先按 Elves 记录的精确毫秒起点 startedAtMs 计算（与最终完成事件耗时同源且不跳秒），
+// 缺失时安全回退至 updatedAt/createdAt + timeUsedSeconds（缺失 timeUsedSeconds 按 0 起点兜底）。
+export function goalDurationSeconds(goal, now = Date.now()) {
+  if (!goal || typeof goal !== "object") return null;
+  if (goal.source === "antigravity") {
+    const baseSeconds = Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0 ? goal.timeUsedSeconds : 0;
+    const anchorMs = goalTimestampMs(goal.startedAtMs)
+      ?? goalTimestampMs(goal.updatedAt)
+      ?? goalTimestampMs(goal.createdAt);
+    if (goal.status !== "active" || anchorMs == null) {
+      return Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0 ? goal.timeUsedSeconds : null;
+    }
+    const milliseconds = baseSeconds * 1000 + now - anchorMs;
+    return Number.isFinite(milliseconds) ? Math.max(milliseconds, 0) / 1000 : baseSeconds;
+  }
   const seconds = goal?.timeUsedSeconds;
   if (!Number.isFinite(seconds) || seconds < 0) return null;
-  // Claude 与 Antigravity 均不自行累计计时；AGY ACP 不汇报目标耗时，不补造秒表。
-  if (["claude", "antigravity"].includes(goal.source)) return seconds;
-  if (goal.status !== "active" || !Number.isFinite(goal.updatedAt) || goal.updatedAt < 0) return seconds;
-  const milliseconds = seconds * 1000 + now - goal.updatedAt * 1000;
+  // Claude 仅展示原生评估上报耗时，不自行补造秒表。
+  if (goal.source === "claude") return seconds;
+  const updatedMs = goalTimestampMs(goal.updatedAt);
+  if (goal.status !== "active" || updatedMs == null) return seconds;
+  const milliseconds = seconds * 1000 + now - updatedMs;
   return Number.isFinite(milliseconds) ? Math.max(milliseconds, 0) / 1000 : seconds;
 }
-export function stopGoalLiveTimer() {
+export function goalSupportsLiveTimer(goal) {
+  if (!goal || goal.source === "claude" || goal.status !== "active") return false;
+  if (goal.source === "antigravity") {
+    return (goalTimestampMs(goal.startedAtMs) ?? goalTimestampMs(goal.updatedAt) ?? goalTimestampMs(goal.createdAt)) != null;
+  }
+  return Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0
+    && goalTimestampMs(goal.updatedAt) != null;
+}
+export function stopGoalLiveTimer(root = null) {
+  if (root) {
+    stopGoalLiveTimerFor(root);
+    return;
+  }
+  clearGoalLiveInterval();
+}
+// 架构约束（2026-12-09）：单面板停表/注销必须调用 stopGoalLiveTimerFor(root)，
+// 即使主面板尚未挂载（root 为 null）也只做安全空操作，绝不误停其他正在运行的侧边窗格共享定时器。
+export function stopGoalLiveTimerFor(root) {
+  if (!root) return;
+  goalLiveTimerBindings.delete(root);
+  syncGoalLiveTimer();
+}
+function goalTimerOnline(target = null) {
+  return typeof backendConnected === "function" ? backendConnected(target) : connected;
+}
+function clearGoalLiveInterval() {
   clearInterval(goalLiveTimer);
   goalLiveTimer = null;
 }
+export function registerGoalLiveTimer(root, binding, { sync = true } = {}) {
+  if (!root || !binding) return;
+  goalLiveTimerBindings.set(root, binding);
+  if (sync) syncGoalLiveTimer();
+}
+export function unregisterGoalLiveTimer(root) {
+  stopGoalLiveTimerFor(root);
+}
 export function syncGoalLiveTimer() {
-  const root = getMainPaneRef("goalArea"), goal = readMainSessionState().thread?.goal;
-  if (!session || !connected || pageLeaving || document.hidden
-      || !root || root.hidden || readMainSessionState().thread?.id !== readMainSessionState().selectedId || root.dataset.goalThread !== readMainSessionState().selectedId
-      || ["claude", "antigravity"].includes(goal?.source) || goal?.status !== "active"
-      || !Number.isFinite(goal.timeUsedSeconds) || goal.timeUsedSeconds < 0
-      || !Number.isFinite(goal.updatedAt) || goal.updatedAt < 0) {
-    stopGoalLiveTimer();
+  if (!session || pageLeaving || document.hidden
+      || (typeof isWorkspaceVisible === "function" && !isWorkspaceVisible())) {
+    clearGoalLiveInterval();
     return;
   }
-  updateGoalDurationView(root, goal);
+  let anyActive = false;
+  for (const [root, binding] of [...goalLiveTimerBindings.entries()]) {
+    if (!root || root.isConnected === false || binding.isDisposed?.()) {
+      goalLiveTimerBindings.delete(root);
+      continue;
+    }
+    const goal = binding.getGoal?.();
+    const online = typeof binding.isOnline === "function"
+      ? binding.isOnline()
+      : goalTimerOnline(binding.getBackend?.() || (goal?.source ? { backend: goal.source } : null));
+    if (!online || root.hidden || binding.isActive?.() === false || !goalSupportsLiveTimer(goal)) {
+      continue;
+    }
+    (binding.onTick || updateGoalDurationView)(root, goal);
+    anyActive = true;
+  }
+  if (!anyActive) {
+    clearGoalLiveInterval();
+    return;
+  }
   if (goalLiveTimer == null) goalLiveTimer = setInterval(syncGoalLiveTimer, 1000);
 }
 const goalEditStorageKey = "elves-goal-edit-pending";
@@ -274,7 +346,7 @@ export function fitGoalEditor() {
   dialog.style.setProperty("--goal-edit-viewport-height", `${height}px`);
   dialog.style.setProperty("--goal-edit-viewport-top", `${viewport?.offsetTop || 0}px`);
 }
-function updateGoalDurationView(root, goal) {
+export function updateGoalDurationView(root, goal) {
   const duration = formatGoalDuration(goalDurationSeconds(goal));
   const durationNode = root.querySelector(".goal-duration");
   if (durationNode) {
@@ -289,7 +361,7 @@ function updateGoalDurationView(root, goal) {
   }
   return duration;
 }
-export function updateGoalLiveView(root, goal) {
+export function updateGoalLiveView(root, goal, { syncTimer = true } = {}) {
   const duration = updateGoalDurationView(root, goal);
   const tokensUsed = formatGoalTokens(goal?.tokensUsed);
   const tokenBudget = formatGoalTokens(goal?.tokenBudget);
@@ -325,7 +397,7 @@ export function updateGoalLiveView(root, goal) {
     }
     metrics.hidden = visible === 0;
   }
-  syncGoalLiveTimer();
+  if (syncTimer) syncGoalLiveTimer();
 }
 
 export function setSelectedGoal(value) {

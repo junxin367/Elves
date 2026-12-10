@@ -2540,6 +2540,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       // 通过 overlay-coordinator 按 ownerPaneId 精准关闭当前面板归属浮层（含引用预览），绝不跨面板误关主面板预览。
       menuController.closeOwnedOverlays("owner-hidden");
       auxController.cancelOwnedQueueDrag?.();
+      auxController.stopGoalLiveTimer?.();
       auxController.resetMetrics();
     },
     onVisible: () => {
@@ -2548,6 +2549,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     },
     onPageHidden: () => {
       cancelQuestionAutoAdvance(approvalArea);
+      auxController.stopGoalLiveTimer?.();
       auxController.resetMetrics();
     },
     onPageVisible: () => {

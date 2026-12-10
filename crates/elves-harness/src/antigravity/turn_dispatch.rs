@@ -367,6 +367,16 @@ impl Antigravity {
         };
         let blocks = built.blocks;
         let now = now_ms();
+        // 统一将运行态目标起点校准到本轮实际派发时刻 `now`（与 turnStartedAtMs 同一毫秒），
+        // 消除冷启动、切模型或 /rewind 准备期耗时导致的顶部动态读秒领先及收尾瞬间回跳。
+        let turn_goal = turn_goal.map(|mut goal| {
+            let now_secs = now / 1000;
+            goal["createdAt"] = json!(now_secs);
+            goal["updatedAt"] = json!(now_secs);
+            goal["startedAtMs"] = json!(now);
+            goal["timeUsedSeconds"] = json!(0);
+            goal
+        });
         let client_msg_id = payload["clientUserMessageId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -501,9 +511,16 @@ impl Antigravity {
             c.local_transcript_mtime_ms = 0;
             c.local_transcript_len = 0;
             let _ = self.bump_passive_settle_gen(thread_id);
-            if let Some(goal) = turn_goal.as_ref() {
+            let cleared_stale_goal = if let Some(goal) = turn_goal.as_ref() {
                 c.goal = goal.clone();
-            }
+                false
+            } else if !c.goal.is_null() {
+                // 新发普通消息（非 /goal）时清理可能残留的前轮旧目标，防止新轮误挂旧目标条。
+                c.goal = Value::Null;
+                true
+            } else {
+                false
+            };
             c.updated_at = now;
             c.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
             self.persist_locked(&mut saved, Some(thread_id)).await?;
@@ -534,6 +551,11 @@ impl Antigravity {
                         "threadId": thread_id,
                         "goal": goal,
                     }
+                }));
+            } else if cleared_stale_goal {
+                self.publish(json!({
+                    "method": "thread/goal/cleared",
+                    "params": { "threadId": thread_id }
                 }));
             }
         }
@@ -892,6 +914,14 @@ impl Antigravity {
                 if c.active_turn_id.as_deref() == Some(turn_id) {
                     c.active_turn_id = None;
                 }
+                if !c.goal.is_null() {
+                    c.goal = Value::Null;
+                    saved.publish_now();
+                    self.publish(json!({
+                        "method": "thread/goal/cleared",
+                        "params": { "threadId": thread_id }
+                    }));
+                }
                 return turn_missing_session;
             };
             let (status, error_obj, interrupted, failed, prompt_usage) = match result {
@@ -979,8 +1009,16 @@ impl Antigravity {
                     "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
                 );
             }
-            // 用户确认方案 A（2026-12-01）：Antigravity ACP 不上报目标状态，原生 `/goal` 仅覆盖当前这一轮；
-            // 本轮无论完成、失败还是中断，结束时立即清除单轮运行态目标并通知前端移除只读目标条。
+            // 用户确认方案 A（2026-12-01 / 2026-12-09）：Antigravity ACP 不上报目标状态，原生 `/goal` 仅覆盖当前这一轮；
+            // 本轮结束时若正文包含 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->`，剥离哨兵并附加实测耗时 `goalCompleted` 事件项，
+            // 同时清除单轮运行态目标并通知前端移除只读目标条。
+            let goal_objective = c.goal["objective"].as_str().map(str::to_owned);
+            let goal_proj = turn_sync::project_turn_goal_completion(
+                turn,
+                goal_objective.as_deref(),
+                Some(now),
+                "observed",
+            );
             let goal_cleared = !c.goal.is_null();
             if goal_cleared {
                 c.goal = Value::Null;
@@ -996,6 +1034,17 @@ impl Antigravity {
             let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
             // 在释放 saved 写锁前同步发布快照与 turn/completed，确保紧随其后的被动唤醒 thread/status/changed(active) 绝不抢先到达。
             saved.publish_now();
+            // 对流式阶段曾推送但因纯哨兵被移除的 agentMessage 补发空文本更新，确保前端 live-ingest 立即隐藏幽灵气泡。
+            for removed in goal_proj.removed_items {
+                self.publish(json!({
+                    "method": "item/updated",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": removed,
+                    }
+                }));
+            }
             if goal_cleared {
                 self.publish(json!({
                     "method": "thread/goal/cleared",

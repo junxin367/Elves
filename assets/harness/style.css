@@ -1253,7 +1253,9 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 /* 320px 手机仅收窄外侧留白；仍按相同顺序补位，字号和数值自身的空格不变。 */
 @media(max-width:340px){.composer-tooltip.composer-metrics-detail{--detail-pad:7px;--detail-gutter:8px;--detail-gap:5px}}
 /* 用户要求压缩 hover 分行展示模型与实测统计；宽度最多 420px，继续使用通用提示层的 8px 视口边距。 */
-.composer-tooltip.compaction-tooltip{max-width:min(420px,calc(100vw - 16px));padding:10px 12px;white-space:pre-line;font-variant-numeric:tabular-nums;line-height:1.65}
+.composer-tooltip.compaction-tooltip,.composer-tooltip.transcript-event-tooltip{max-width:min(420px,calc(100vw - 16px));padding:10px 12px;white-space:pre-line;font-variant-numeric:tabular-nums;line-height:1.65}
+/* 点击固定后的事件详情气泡开放可选中与长文本内部滚动，避免 pointer-events:none 穿透误关或裁切长目标/说明。 */
+.composer-tooltip.compaction-tooltip[data-pinned=true],.composer-tooltip.transcript-event-tooltip[data-pinned=true]{pointer-events:auto;-webkit-user-select:text;user-select:text;max-height:min(60dvh,360px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
 /* 用户要求上下文用量文字使用主题正文色；兼容旧标签页仍保有 muted 类时加载到这份样式。 */
 .context-usage-value{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
 @media(pointer:coarse){.context-info{flex-basis:32px;width:32px;height:36px}}
@@ -1899,10 +1901,21 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .local-file-reference-popup .popup-option-label>span{white-space:normal}
 .attachment-placeholder{display:block;margin-top:8px;color:var(--muted);font-size:.85714rem}
 .image-load-retry{white-space:normal}
+/* 用户选定方案 A + 方案 D 双侧渐变横线（2026-12-09）并要求全局生效：
+   全部会话事件行（压缩、切换模型、目标已完成/已取消、任务通知等）统一复用双侧渐变淡出横线，
+   各类事件仅通过 --transcript-event-line-end 覆盖靠近中心一侧的语义色，不各自重复画线。 */
 .transcript-event{display:flex;align-items:center;gap:7px;min-width:0;margin:20px 0;font-size:.78571rem;line-height:1.5;text-align:center}
-.transcript-event::before,.transcript-event::after{content:"";height:1px;min-width:18px;flex:1;background:var(--line)}
+.transcript-event::before,.transcript-event::after{content:"";height:1px;min-width:18px;flex:1}
+.transcript-event::before{background:linear-gradient(90deg,transparent,var(--line) 35%,var(--transcript-event-line-end,var(--line-heavy)))}
+.transcript-event::after{background:linear-gradient(90deg,var(--transcript-event-line-end,var(--line-heavy)),var(--line) 65%,transparent)}
 .transcript-event-icon{width:14px;height:14px;flex-shrink:0;opacity:.72}
 .transcript-event-label{min-width:0;overflow-wrap:anywhere}
+.transcript-event.goal-event.goal-event--completed{--transcript-event-line-end:var(--line-heavy)}
+@supports (color:color-mix(in srgb,red,blue)){.transcript-event.goal-event.goal-event--completed{--transcript-event-line-end:color-mix(in srgb,var(--green) 28%,var(--line))}}
+.transcript-event.goal-event.goal-event--completed .transcript-event-icon{color:var(--green);opacity:1}
+.transcript-event.goal-event.goal-event--completed .transcript-event-label{color:var(--text);font-weight:500}
+.transcript-event.goal-event.goal-event--cancelled{--transcript-event-line-end:var(--line-heavy)}
+.transcript-event.goal-event.goal-event--cancelled .transcript-event-icon{color:var(--muted);opacity:.85}
 .transcript-event-info{display:grid;width:var(--control-inline-size);height:var(--control-inline-size);flex:0 0 var(--control-inline-size);place-items:center;padding:0;border:0;border-radius:50%;color:var(--muted)}
 .transcript-event-info:hover,:root:not([data-input-modality=pointer]) .transcript-event-info:focus-visible{color:var(--text)}
 .transcript-event-info>.ui-icon{width:16px;height:16px}
@@ -3024,7 +3037,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .conversation-pane--side .scheduled-message-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
 .conversation-pane--side .goal-status{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;min-height:var(--composer-context-row-height);padding:6px 10px}
 .conversation-pane--side .goal-status-copy{display:flex;flex-direction:column;gap:2px;flex:1 1 auto;min-width:0}
-.conversation-pane--side .goal-status-copy>strong{font-size:.85714rem;font-weight:600;line-height:1.3}
+.conversation-pane--side .goal-status-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.conversation-pane--side .goal-status-head>strong,.conversation-pane--side .goal-status-copy>strong{font-size:.85714rem;font-weight:600;line-height:1.3}
 .conversation-pane--side .goal-status-copy>.muted{font-size:.78571rem;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .conversation-pane--side .composer-toolbar>.composer-controls{gap:4px}
 .conversation-pane--side .composer-toolbar .model-button{max-width:100%;min-width:0}

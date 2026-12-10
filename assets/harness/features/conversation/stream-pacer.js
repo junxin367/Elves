@@ -187,9 +187,15 @@ export function unregisterStreamPacerListener(id) {
   tickListeners.delete(id);
 }
 
+function reasoningTextForSeed(item) {
+  return [item.summary, item.content]
+    .flatMap(value => Array.isArray(value) ? value.map(entry => entry?.text || entry) : [value || ""])
+    .join("\n\n");
+}
+
 // 切回多会话实时状态池中的活跃会话或初次加载运行中历史时调用：
 // 仅对尚未进入调度器的条目以当前全文长度打底，确保切回后不从第 0 字重播打字机，且不打扰已在平稳推进的条目。
-export function seedStreamPacerFromTurns(turnsCollection, keyPrefix = "") {
+export function seedStreamPacerFromTurns(turnsCollection, keyPrefix = "", renderedItems = null) {
   if (!turnsCollection) return;
   const list = turnsCollection instanceof Map ? turnsCollection.values()
     : Array.isArray(turnsCollection) ? turnsCollection : [];
@@ -201,7 +207,16 @@ export function seedStreamPacerFromTurns(turnsCollection, keyPrefix = "") {
         && !turn.items.some(item => item?.status === "inProgress")) continue;
     for (const item of turn.items) {
       if (!item?.id) continue;
-      const text = itemTextForSeed(item);
+      if (item.remoteItemCompleted === true
+          || ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(item.status)) continue;
+      let text = itemTextForSeed(item);
+      if (text == null && item.type === "reasoning" && renderedItems instanceof Map) {
+        // 切回已展开 <details> 思考区时以当前全文打底，避免恢复既有 .tool-body 触发 seedIfNew=false 从第 0 字重播。
+        const cached = renderedItems.get(`${turn.id}:${item.id}`);
+        if (cached?.node?.tagName === "DETAILS" && cached.node.open) {
+          text = reasoningTextForSeed(item);
+        }
+      }
       if (text == null) continue;
       const key = `${keyPrefix}${turn.id}:${item.id}`;
       if (entries.has(key)) continue;

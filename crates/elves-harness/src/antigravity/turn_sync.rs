@@ -172,15 +172,340 @@ pub(super) fn format_native_goal_prompt(objective: &str) -> String {
     format!("/goal {}", objective.trim())
 }
 
-/// 构造 Antigravity 单轮运行态只读目标视图（不编造 iterations / tokenBudget / timeUsedSeconds）。
-pub(super) fn build_antigravity_turn_goal(objective: &str, now: u64) -> Value {
+/// 构造 Antigravity 单轮运行态只读目标视图：
+/// 用户要求（2026-12-09）：AGY 原生 ACP 不汇报目标耗时，由 Elves 自身按启动时刻计时并展示动态累计耗时；
+/// createdAt/updatedAt 统一为 Unix 秒与 Codex/Claude 口径对齐，同时附带毫秒级 startedAtMs 消除整秒取整跳秒偏差，
+/// 仍不编造 iterations / tokenBudget。
+pub(super) fn build_antigravity_turn_goal(objective: &str, now_ms: u64) -> Value {
+    let now_secs = now_ms / 1000;
     json!({
         "objective": objective,
         "status": "active",
-        "createdAt": now,
-        "updatedAt": now,
+        "createdAt": now_secs,
+        "updatedAt": now_secs,
+        "startedAtMs": now_ms,
+        "timeUsedSeconds": 0,
         "source": "antigravity",
     })
+}
+
+/// 规范化返回给前端的 Antigravity 活跃目标对象，兼容旧存档中缺失 `timeUsedSeconds` 或毫秒级 `createdAt/updatedAt` 的情况，
+/// 确保升级前后运行中的 AGY 目标条均能正常启动动态计时。
+pub(super) fn normalize_active_antigravity_goal(goal: &Value) -> Value {
+    let mut normalized = goal.clone();
+    let Some(obj) = normalized.as_object_mut() else {
+        return normalized;
+    };
+    let normalize_ts = |raw: u64| -> (u64, Option<u64>) {
+        if raw >= 100_000_000_000 {
+            (raw / 1000, Some(raw))
+        } else {
+            (raw, None)
+        }
+    };
+    let mut inferred_started_ms = obj.get("startedAtMs").and_then(Value::as_u64).filter(|&v| v > 0);
+    for key in ["createdAt", "updatedAt"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_u64).filter(|&v| v > 0) {
+            let (secs, ms) = normalize_ts(raw);
+            obj.insert(key.to_owned(), json!(secs));
+            if inferred_started_ms.is_none() {
+                inferred_started_ms = ms;
+            }
+        }
+    }
+    if let Some(ms) = inferred_started_ms {
+        obj.insert("startedAtMs".to_owned(), json!(ms));
+    }
+    if obj.get("timeUsedSeconds").and_then(Value::as_f64).is_none() {
+        obj.insert("timeUsedSeconds".to_owned(), json!(0));
+    }
+    if obj.get("source").and_then(Value::as_str).is_none() {
+        obj.insert("source".to_owned(), json!("antigravity"));
+    }
+    normalized
+}
+
+fn advance_fence_state(
+    open_fence: Option<(char, usize)>,
+    trimmed_line: &str,
+) -> Option<(char, usize)> {
+    let first = trimmed_line.chars().next()?;
+    if first != '`' && first != '~' {
+        return open_fence;
+    }
+    let count = trimmed_line.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return open_fence;
+    }
+    let info = &trimmed_line[count..];
+    match open_fence {
+        None => {
+            if first == '`' && info.contains('`') {
+                None
+            } else {
+                Some((first, count))
+            }
+        }
+        Some((marker, len)) => {
+            if marker == first && count >= len && info.trim().is_empty() {
+                None
+            } else {
+                open_fence
+            }
+        }
+    }
+}
+
+fn is_escaped_at(bytes: &[u8], index: usize) -> bool {
+    let mut slashes = 0usize;
+    let mut i = index;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        slashes += 1;
+        i -= 1;
+    }
+    slashes % 2 == 1
+}
+
+fn match_goal_sentinel_at(rest: &str) -> Option<(usize, &'static str)> {
+    let inner = rest.strip_prefix("<!--")?;
+    let end = inner.find("-->")?;
+    let body = inner[..end].trim();
+    let outcome = match body {
+        "GOAL_COMPLETE" => "completed",
+        "GOAL_CANCELLED" => "cancelled",
+        _ => return None,
+    };
+    Some((4 + end + 3, outcome))
+}
+
+/// 剥离 Antigravity 原生 `/goal` 在非代码块正文中输出的 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 哨兵标记，
+/// 返回清理后的正文及命中的目标终态（`completed` / `cancelled`）；代码块与行内代码中的示例文本原样保留。
+pub(super) fn strip_goal_sentinel_markers(text: &str) -> (String, Option<&'static str>) {
+    if text.is_empty() || !text.contains("<!--") {
+        return (text.to_owned(), None);
+    }
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut inline_len: Option<usize> = None;
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut matched_outcome: Option<&'static str> = None;
+
+    for raw_line in text.split('\n') {
+        let was_fenced = open_fence.is_some();
+        open_fence = advance_fence_state(open_fence, raw_line.trim_start());
+        if (!was_fenced && open_fence.is_some())
+            || (open_fence.is_none() && raw_line.trim().is_empty())
+        {
+            inline_len = None;
+        }
+        if was_fenced || open_fence.is_some() {
+            out_lines.push(raw_line.to_owned());
+            continue;
+        }
+        let bytes = raw_line.as_bytes();
+        let mut cleaned = String::with_capacity(raw_line.len());
+        let mut cursor = 0usize;
+        let mut i = 0usize;
+        let mut removed_any = false;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                if inline_len.is_none() && is_escaped_at(bytes, i) {
+                    i += 1;
+                    continue;
+                }
+                let mut end = i + 1;
+                while end < bytes.len() && bytes[end] == b'`' {
+                    end += 1;
+                }
+                let tick_len = end - i;
+                inline_len = match inline_len {
+                    Some(open) if open == tick_len => None,
+                    Some(open) => Some(open),
+                    None => Some(tick_len),
+                };
+                i = end;
+                continue;
+            }
+            if inline_len.is_none() && bytes[i] == b'<' && i + 3 < bytes.len() && &bytes[i..i + 4] == b"<!--" {
+                if let Some((len, outcome)) = match_goal_sentinel_at(&raw_line[i..]) {
+                    cleaned.push_str(&raw_line[cursor..i]);
+                    i += len;
+                    cursor = i;
+                    removed_any = true;
+                    matched_outcome = Some(outcome);
+                    continue;
+                }
+            }
+            // 安全步进到下一个 UTF-8 字符边界。
+            let ch_len = raw_line[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
+        cleaned.push_str(&raw_line[cursor..]);
+        if removed_any && cleaned.trim().is_empty() {
+            continue;
+        }
+        if removed_any {
+            out_lines.push(cleaned.trim_end().to_owned());
+        } else {
+            out_lines.push(cleaned);
+        }
+    }
+    if matched_outcome.is_none() {
+        return (text.to_owned(), None);
+    }
+    let result = out_lines.join("\n").trim_end_matches('\n').to_owned();
+    (result, matched_outcome)
+}
+
+pub(super) fn extract_goal_objective_from_turn(turn: &Value) -> Option<String> {
+    let items = turn["items"].as_array()?;
+    for item in items {
+        if item["type"] != "userMessage" {
+            continue;
+        }
+        let raw = item["displayText"].as_str().or_else(|| {
+            item["content"].as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|c| c["type"] == "text")
+                    .and_then(|c| c["text"].as_str())
+            })
+        });
+        let Some(text) = raw else {
+            continue;
+        };
+        if let Some(objective) = strip_leading_goal_command(text).filter(|s| !s.is_empty()) {
+            return Some(objective.to_owned());
+        }
+    }
+    None
+}
+
+pub(super) fn build_goal_completed_item(
+    id: String,
+    outcome: &str,
+    objective: Option<&str>,
+    completed_at_ms: Option<u64>,
+    duration_ms: Option<u64>,
+    duration_source: &str,
+) -> Value {
+    let valid_duration = duration_ms.filter(|&v| v > 0);
+    crate::service_history::build_goal_completed_item(crate::service_history::GoalCompletedSpec {
+        id,
+        backend: "antigravity",
+        outcome,
+        objective,
+        reason: None,
+        completed_at_ms,
+        duration_ms: valid_duration,
+        duration_source: valid_duration.and_then(|_| (!duration_source.is_empty()).then_some(duration_source)),
+        tokens_used: None,
+        iterations: None,
+        goal_created_at: None,
+    })
+}
+
+/// 轮次目标完成投影结果：返回被剥离哨兵后修改的助手消息、因纯哨兵变空而被移除的清理快照（`text: ""`，供实时前端同步清掉流式残留幽灵气泡）及新生成的 `goalCompleted` 事件项。
+#[derive(Default)]
+pub(super) struct GoalCompletionProjection {
+    pub(super) updated_items: Vec<Value>,
+    pub(super) removed_items: Vec<Value>,
+    pub(super) goal_item: Option<Value>,
+}
+
+/// 在 Antigravity 轮次收尾或历史展示投影时统一剥离正文中的 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->`，
+/// 移除因剥离哨兵而变为空白的 `agentMessage`（与 `transcript_parser` 保持一致，避免抢占末条回复时间戳或主回复位置），
+/// 并附加单条 `goalCompleted` 事件项（由 Elves 自身按本轮起止时间计算累计耗时）。
+pub(super) fn project_turn_goal_completion(
+    turn: &mut Value,
+    objective_hint: Option<&str>,
+    completed_at_override_ms: Option<u64>,
+    duration_source: &str,
+) -> GoalCompletionProjection {
+    let mut projection = GoalCompletionProjection::default();
+    let already_has_goal_event = turn["items"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item["type"] == "goalCompleted"));
+    let mut matched_outcome: Option<&'static str> = None;
+    let mut matched_msg_at_ms: Option<u64> = None;
+    let mut empty_indices: Vec<usize> = Vec::new();
+    if let Some(items) = turn["items"].as_array_mut() {
+        for (idx, item) in items.iter_mut().enumerate() {
+            if item["type"] != "agentMessage" {
+                continue;
+            }
+            let Some(text) = item["text"].as_str() else {
+                continue;
+            };
+            let (cleaned, outcome) = strip_goal_sentinel_markers(text);
+            if let Some(hit) = outcome {
+                let msg_ts = item["completedAtMs"]
+                    .as_u64()
+                    .or_else(|| item["sentAtMs"].as_u64())
+                    .filter(|&v| v > 0);
+                matched_msg_at_ms = match (matched_msg_at_ms, msg_ts) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if cleaned.trim().is_empty() {
+                    let mut cleared = item.clone();
+                    cleared["text"] = json!("");
+                    projection.removed_items.push(cleared);
+                    empty_indices.push(idx);
+                } else {
+                    item["text"] = json!(cleaned);
+                    projection.updated_items.push(item.clone());
+                }
+                matched_outcome = Some(hit);
+            }
+        }
+        for idx in empty_indices.into_iter().rev() {
+            items.remove(idx);
+        }
+    }
+    let Some(outcome) = matched_outcome else {
+        return projection;
+    };
+    if already_has_goal_event {
+        return projection;
+    }
+    let turn_id = turn["id"].as_str().unwrap_or("turn").to_owned();
+    let started_at_ms = turn["turnStartedAtMs"]
+        .as_u64()
+        .or_else(|| turn["startedAt"].as_u64())
+        .or_else(|| turn["createdAt"].as_u64())
+        .filter(|&v| v > 0);
+    let turn_completed_ms = turn["turnCompletedAtMs"]
+        .as_u64()
+        .filter(|&v| v > 0)
+        .or_else(|| turn["completedAt"].as_u64().filter(|&v| v > 0));
+    let completed_at_ms = completed_at_override_ms.filter(|&v| v > 0).or_else(|| {
+        // 被动唤醒续跑产出更晚消息时，取轮次记录与消息时刻的较晚值，避免被首波收尾时间截断。
+        match (turn_completed_ms, matched_msg_at_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    });
+    let duration_ms = started_at_ms
+        .zip(completed_at_ms)
+        .map(|(start, end)| end.saturating_sub(start))
+        .filter(|&ms| ms > 0);
+    let objective = objective_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| extract_goal_objective_from_turn(turn));
+    let event = build_goal_completed_item(
+        format!("agy-goal-{turn_id}"),
+        outcome,
+        objective.as_deref(),
+        completed_at_ms,
+        duration_ms,
+        duration_source,
+    );
+    projection.goal_item = Some(event.clone());
+    if let Some(items) = turn["items"].as_array_mut() {
+        items.push(event);
+    }
+    projection
 }
 
 pub(super) fn normalize_path_key(path: &str) -> String {

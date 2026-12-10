@@ -17,7 +17,8 @@ import { reloadScheduledMessages, retireScheduledMessageRead } from "../composer
 import {
   messageSkillLoadScope, setMessageSkillLoadScope, skillLoading, skillScope
 } from "../composer/skill-catalog.js";
-import { stopGoalLiveTimer } from "../goal/state.js";
+import { stopGoalLiveTimer, syncGoalLiveTimer } from "../goal/state.js";
+import { resumePendingGoalEditReceipts } from "../goal/status.js";
 import { backendAvailable, privateInputScope } from "./capabilities.js";
 import {
   channelRtts, connectionCycleVersion, connectionFastProbeTimer, connectionGraceDeadline,
@@ -218,6 +219,7 @@ export function setConnection(value, { transport = undefined } = {}) {
         void checkThreadDeletion(record, { background: true, followPending: true, fromConnection: !restored });
       }
     }
+    if (typeof resumePendingGoalEditReceipts === "function") resumePendingGoalEditReceipts();
   }
   if (changed) recordRuntimeDiagnostic("connection.state");
   if (!value) stopRelatedSessionTimers();
@@ -225,13 +227,14 @@ export function setConnection(value, { transport = undefined } = {}) {
   if (restored && messageSkillLoadScope && skillScope !== messageSkillLoadScope && !skillLoading) {
     setMessageSkillLoadScope(""); scheduleMessages();
   }
-  if (!value) stopGoalLiveTimer();
   if (!value) { setConnectionRtt(null); channelRtts.clear(); }
   else if (connectionRtt && (connectionRtt.deviceId !== session?.device.id
       || connectionRtt.nativeVersion !== nativeConnectionVersion
       || connectionRtt.connectionVersion !== connectionCycleVersion)) setConnectionRtt(null);
   renderConnectionIndicator();
   updateComposer();
+  if (typeof syncGoalLiveTimer === "function") syncGoalLiveTimer();
+  else if (!value) stopGoalLiveTimer();
   if (changed) syncAppearanceThemeControls?.();
   if ((changed || transportChanged) && typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(nextTransport);
   if (changed && readMainSessionState().selectedId && typeof scheduleMessages === "function") scheduleMessages();

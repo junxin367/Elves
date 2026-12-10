@@ -6,7 +6,7 @@ import { createButton } from "../../ui/button.js";
 import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import {
-  renderApprovals, renderGoalStatus, renderMessages, renderSidebar, resolvePending, scheduleMessages,
+  renderApprovals, renderMessages, renderSidebar, resolvePending, scheduleMessages,
   selectThread, updateComposer
 } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
@@ -944,9 +944,6 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
     },
     onUpdateContextUsage: () => {
       if (typeof updateContextUsage === "function") updateContextUsage();
-    },
-    onRenderGoalStatus: () => {
-      if (typeof renderGoalStatus === "function") renderGoalStatus();
     },
     onQueueSnapshotApplied({ threadId, edits, editReadinessChanged }) {
       reconcileQueuedEditRecovery(threadId, edits);

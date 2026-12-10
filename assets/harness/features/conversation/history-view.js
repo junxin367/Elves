@@ -1,7 +1,7 @@
 // 会话正文视图：调度并渲染消息列表、恢复已暂存的正文；滚动、跟随与分页按钮等视图状态在 history-state.js，正文暂存在 transcript.js，加载占位在 history.js。
 
 import {
-  clearScrollShrinkBuffer, noteScrollShrinkBaseline, settleScrollAfterContentChange
+  clearScrollShrinkBuffer, noteScrollShrinkBaseline, settleScrollAfterContentChange, stripGoalSentinelForDisplay
 } from "../../markdown.js";
 import { renderMessageActions } from "../../message-actions.js";
 import { visibleTaskTurn } from "../../background-tasks.js";
@@ -11,7 +11,7 @@ import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { restoreTrackedScrollersIn } from "../../ui/scroll-follow.js";
 import { syncExclusiveEmptyStage } from "../../ui/state-block.js";
-import { renderItem, renderQueueArea, selectThread } from "../../core/actions.js";
+import { renderItem, selectThread } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { busy, connected, session, stopping } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
@@ -20,14 +20,11 @@ import { setSelectedEffort, setSelectedModel } from "../composer/options-state.j
 import { resizeEditorInput } from "../composer/prompt-editor.js";
 import { skillRenderVersion } from "../composer/skill-catalog.js";
 import { observeSendTimingMessages } from "../composer/send-timing.js";
-import { compactionLocked } from "./compaction.js";
 import { forkAvailable, forkThread } from "./fork.js";
 import {
-  historyLoadButton, legacySentDisplayTurn, messageFrame, renderTurnPlan,
-  setMessageFrame, setRecentHistoryPage, syncHistoryButtons, threadInlineError, updateScrollControl,
-  visibleMessageAnchor
+  historyLoadButton, legacySentDisplayTurn, renderTurnPlan,
+  setRecentHistoryPage, threadInlineError, visibleMessageAnchor
 } from "./history-state.js";
-import { historyPlaceholder, loadHistory, scheduleHistoryLoad } from "./history.js";
 import { cloneTurnsMap, getLiveThreadStore, removeLiveThreadStore, takeLiveThreadView } from "./live-store.js";
 import { feedStreamText, pruneStreamPacer, seedStreamPacerFromTurns, streamPacerRenderState } from "./stream-pacer.js";
 import { pending } from "./pending-state.js";
@@ -40,8 +37,7 @@ import {
   turnErrorSignature
 } from "./turn-error.js";
 import {
-  activityPresentation, claudeTurnAwaitingStart, finalMessageIndex, renderedActivities,
-  syncActivityTimer
+  activityPresentation, claudeTurnAwaitingStart, finalMessageIndex, syncActivityTimer
 } from "../messages/activity-state.js";
 import { renderActivity } from "../messages/activity.js";
 import { renderEditedFiles } from "../messages/edited-files.js";
@@ -56,274 +52,65 @@ import { isSubagentItem, subagentTool } from "../messages/subagents.js";
 import {
   loadMessageSkillChoices, messageCopyText, textContent, userMessageHasSkills
 } from "../messages/user-content.js";
-import { reconcileSentMessageDisplays, withSentMessageDisplays } from "../queue/sent-display.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { threadSentMessageEditAllowed } from "../session/action-capabilities.js";
 import {
-  activeBackend, claudeThreadId, isActiveThread, normalizeRelatedView, privateInputScope, subagentsEnabled,
-  threadForkAllowed, threadForkHistoryAllowed, threadReadOnly
+  claudeThreadId, normalizeRelatedView, privateInputScope, subagentsEnabled,
+  threadForkAllowed, threadForkHistoryAllowed
 } from "../session/capabilities.js";
 import { relatedSessionView, relatedThreadViews, setRelatedSessionView } from "../session/related-state.js";
 import { syncRelatedSessionLayout } from "../session/related.js";
 import { currentThreadDisplay, readScope } from "../session/thread-cache.js";
-import { composerScroll, messagesWidthAnchor } from "../shell-state.js";
+import { messagesWidthAnchor } from "../shell-state.js";
 
-let pendingStreamItemFrame = null;
-let pendingStreamSelection = null;
-const pendingStreamItems = new Map();
-
-function clearPendingStreamItems() {
-  pendingStreamItems.clear();
-  pendingStreamSelection = null;
-  if (pendingStreamItemFrame != null && typeof cancelAnimationFrame === "function") {
-    cancelAnimationFrame(pendingStreamItemFrame);
-    pendingStreamItemFrame = null;
-  }
-}
-
+// 架构统一（2026-12-09）：主/侧/子智能体正文调度与流式快速路径全部收归 ConversationPane 实例，
+// 以下全局入口仅保留为主面板实例的薄委托，不再维护无 mainPane 的历史单面板回退轨。
 export function scheduleMessages() {
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-  if (mainPane) {
-    mainPane.scheduleMessages();
-    return;
-  }
-  clearPendingStreamItems();
-  if (messageFrame != null) return;
-  setMessageFrame(requestAnimationFrame(() => { setMessageFrame(null); renderMessages(); }));
+  getMainConversationPane()?.scheduleMessages?.();
 }
 
-function flushPendingStreamItems() {
-  pendingStreamItemFrame = null;
-  const expected = pendingStreamSelection;
-  pendingStreamSelection = null;
-  const mainState = readMainSessionState();
-  if (messageFrame != null || !pendingStreamItems.size
-      || (expected && (expected.selectedId !== mainState.selectedId || expected.selectionVersion !== mainState.selectionVersion))) {
-    pendingStreamItems.clear();
-    return;
-  }
-  const entries = [...pendingStreamItems.entries()];
-  pendingStreamItems.clear();
-  const root = $("#messages");
-  if (!root) return;
-  const bottom = mainState.followMessages && !composerScroll?.collapsed;
-  const oldTop = root.scrollTop;
-  const shrinkBaseline = bottom && typeof noteScrollShrinkBaseline === "function"
-    ? noteScrollShrinkBaseline(root) : null;
-  let needsFullRender = false;
-  for (const [key, nextItem] of entries) {
-    const cached = mainState.renderedItems.get(key);
-    if (!cached || !cached.node?.isConnected) {
-      needsFullRender = true;
-      break;
+function settleFastPathScroll(root, {
+  bottom,
+  oldTop,
+  shrinkBaseline,
+  widthAnchor = null,
+  onScrollTop = null,
+  syncScrollControl = null,
+  onlyNotifyMoved = true
+}) {
+  const hiddenByLayout = !root || root.isConnected === false || (root.clientHeight === 0 && root.scrollHeight === 0);
+  if (hiddenByLayout) return;
+  let scrollMutated = false;
+  if (bottom) {
+    if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
+      scrollMutated = settleScrollAfterContentChange(root, shrinkBaseline, { follow: true, allowAbsorb: true });
+    } else {
+      root.scrollTop = root.scrollHeight;
+      scrollMutated = root.scrollTop !== oldTop;
     }
-    const nextNode = renderItem(nextItem, cached.node, cached.inActivity, cached.running, key);
-    if (nextNode !== cached.node) {
-      needsFullRender = true;
-      break;
-    }
-    cached.item = nextItem;
-    if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = nextItem;
   }
-  if (needsFullRender) {
-    renderMessages();
-    return;
+  widthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
+  if (!onlyNotifyMoved || scrollMutated || Math.abs(root.scrollTop - oldTop) >= 0.5) {
+    onScrollTop?.(root.scrollTop);
   }
-  const hiddenByLayout = root.clientHeight === 0 && root.scrollHeight === 0;
-  if (!hiddenByLayout) {
-    let scrollMutated = false;
-    if (bottom) {
-      if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
-        scrollMutated = settleScrollAfterContentChange(root, shrinkBaseline, { follow: true, allowAbsorb: true });
-      } else root.scrollTop = root.scrollHeight;
-    }
-    if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
-    getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
-    updateScrollControl();
-  }
+  syncScrollControl?.();
 }
 
-// 纯流式 delta 快路径：已挂载条目直接喂给 StreamTextPacer 或原位刷新单节点，不置位 messageFrame，
-// 防止每条 delta 击穿 flushStreamingTick() 退化为 60fps 全量 renderMessages() 拖慢切会话与点击响应；
-// 仅在快路径确实接管渲染时才推进 cached.item，避免 prefers-reduced-motion 或同帧回退全量渲染时误判未变化而丢增量。
-export function scheduleStreamItemUpdate(turnId, item) {
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-  if (mainPane) {
-    mainPane.scheduleStreamItemUpdate(turnId, item);
-    return;
-  }
-  if (!turnId || !item?.id) { scheduleMessages(); return; }
-  const mainState = readMainSessionState();
-  const key = `${turnId}:${item.id}`;
-  const cached = mainState.renderedItems.get(key);
-  if (!cached || !cached.node?.isConnected || cached.item?.type !== item.type) {
-    scheduleMessages();
-    return;
-  }
-  if (item.type === "reasoning" || item.type === "commandExecution") {
-    // 折叠态 <details> 不渲染正文且摘要不随 delta 变化，同步引用后即可跳过整页重绘。
-    if (cached.node.tagName === "DETAILS" && !cached.node.open) {
-      cached.item = item;
-      cached.node._toolOutputItem = item;
-      return;
-    }
-    if (item.type === "reasoning") {
-      const text = [item.summary, item.content]
-        .flatMap(value => Array.isArray(value) ? value.map(entry => entry?.text || entry) : [value || ""])
-        .join("\n\n");
-      if (typeof feedStreamText === "function" && feedStreamText(key, text)) {
-        cached.item = item;
-        if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = item;
-        return;
-      }
-    }
-    if (messageFrame == null && typeof requestAnimationFrame === "function") {
-      pendingStreamItems.set(key, item);
-      pendingStreamSelection = { selectedId: mainState.selectedId, selectionVersion: mainState.selectionVersion };
-      if (pendingStreamItemFrame == null) pendingStreamItemFrame = requestAnimationFrame(flushPendingStreamItems);
-      return;
-    }
-    scheduleMessages();
-    return;
-  }
-  if (item.type === "agentMessage" || item.type === "plan") {
-    const text = textContent(item);
-    if (!text.trim()) { scheduleMessages(); return; }
-    if (typeof feedStreamText === "function" && feedStreamText(key, text)) {
-      cached.item = item;
-      return;
-    }
-  }
-  scheduleMessages();
-}
-
-// StreamTextPacer 每帧推进优先走同帧局部原位更新快路径：直接复用当前 RAF 帧仅刷新脏节点并保持贴底，
-// 消除二次 RAF 跳数与 60fps 全量遍历历史轮次/操作栏的开销；仅在节点未挂载、类型替换或退场收尾时回退完整 renderMessages()。
-export function flushStreamingTick(dirtyKeys) {
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-  if (mainPane) {
-    mainPane.flushStreamingTick(dirtyKeys);
-    return;
-  }
-  if (messageFrame != null || !Array.isArray(dirtyKeys) || !dirtyKeys.length) {
-    scheduleMessages();
-    return;
-  }
-  const root = $("#messages");
-  if (!root) return;
-  const mainState = readMainSessionState();
-  const bottom = mainState.followMessages && !composerScroll?.collapsed;
-  const oldTop = root.scrollTop;
-  const shrinkBaseline = bottom && typeof noteScrollShrinkBaseline === "function"
-    ? noteScrollShrinkBaseline(root) : null;
-  let needsFullRender = false;
-  for (const key of dirtyKeys) {
-    const cached = mainState.renderedItems.get(key);
-    if (!cached || !cached.node?.isConnected) {
-      needsFullRender = true;
-      break;
-    }
-    const streamState = typeof streamPacerRenderState === "function"
-      ? streamPacerRenderState(key) : { displayedLength: -1, active: false };
-    if (cached.streamDisplayedLength === streamState.displayedLength
-        && cached.streamActive === streamState.active) {
-      continue;
-    }
-    if (streamState.displayedLength < 0) {
-      needsFullRender = true;
-      break;
-    }
-    const nextNode = renderItem(cached.item, cached.node, cached.inActivity, cached.running, key);
-    if (nextNode !== cached.node) {
-      needsFullRender = true;
-      break;
-    }
-    const nextStreamState = typeof streamPacerRenderState === "function"
-      ? streamPacerRenderState(key) : { displayedLength: -1, active: false };
-    cached.streamDisplayedLength = nextStreamState.displayedLength;
-    cached.streamActive = nextStreamState.active;
-  }
-  if (needsFullRender) {
-    renderMessages();
-    return;
-  }
-  const hiddenByLayout = root.clientHeight === 0 && root.scrollHeight === 0;
-  if (!hiddenByLayout) {
-    let scrollMutated = false;
-    if (bottom) {
-      if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
-        scrollMutated = settleScrollAfterContentChange(root, shrinkBaseline, { follow: true, allowAbsorb: true });
-      } else root.scrollTop = root.scrollHeight;
-    }
-    if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
-    getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
-    updateScrollControl();
-  }
-}
-export function flushStreamingTickFor(pane, dirtyKeys) {
-  if (!pane || pane.disposed || !pane.visible || !Array.isArray(dirtyKeys) || !dirtyKeys.length) return;
-  if (pane.hasPendingRenderFrame?.()) {
-    pane.scheduleMessages?.();
-    return;
-  }
-  const root = pane.root;
-  if (!root?.isConnected) return;
-  const prefix = pane.streamKeyPrefix || "";
-  const bottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true);
-  const oldTop = root.scrollTop;
-  const shrinkBaseline = bottom && typeof noteScrollShrinkBaseline === "function"
-    ? noteScrollShrinkBaseline(root) : null;
-  const itemCtx = {
+function buildPaneFastPathItemCtx(pane, prefix) {
+  return {
     mode: pane.mode,
     threadId: pane.threadId,
+    backend: pane.backend,
+    thread: pane.thread,
     streamKeyPrefix: prefix,
     markdownOptions: pane.markdownOptions || null,
-    pane
+    pane: pane.paneRef || pane
   };
-  let needsFullRender = false;
-  for (const fullKey of dirtyKeys) {
-    const key = prefix && fullKey.startsWith(prefix) ? fullKey.slice(prefix.length) : fullKey;
-    const cached = pane.renderedItems.get(key);
-    if (!cached || !cached.node?.isConnected) {
-      needsFullRender = true;
-      break;
-    }
-    const streamState = typeof streamPacerRenderState === "function"
-      ? streamPacerRenderState(fullKey) : { displayedLength: -1, active: false };
-    if (cached.streamDisplayedLength === streamState.displayedLength
-        && cached.streamActive === streamState.active) continue;
-    if (streamState.displayedLength < 0) {
-      needsFullRender = true;
-      break;
-    }
-    const nextNode = renderItem(cached.item, cached.node, cached.inActivity, cached.running, key, itemCtx);
-    if (nextNode !== cached.node) {
-      needsFullRender = true;
-      break;
-    }
-    const nextStreamState = typeof streamPacerRenderState === "function"
-      ? streamPacerRenderState(fullKey) : { displayedLength: -1, active: false };
-    cached.streamDisplayedLength = nextStreamState.displayedLength;
-    cached.streamActive = nextStreamState.active;
-  }
-  if (needsFullRender) {
-    pane.renderMessages?.();
-    return;
-  }
-  const hiddenByLayout = root.clientHeight === 0 && root.scrollHeight === 0;
-  if (!hiddenByLayout) {
-    let scrollMutated = false;
-    if (bottom) {
-      if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
-        scrollMutated = settleScrollAfterContentChange(root, shrinkBaseline, { follow: true, allowAbsorb: true });
-      } else root.scrollTop = root.scrollHeight;
-    }
-    pane.widthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
-    if (scrollMutated || Math.abs(root.scrollTop - oldTop) >= 0.5) {
-      pane.setHistoryScrollTop?.(root.scrollTop);
-    }
-    pane.updateScrollControl?.();
-  }
+}
+
+// 纯流式 delta 快路径：已挂载条目直接喂给 StreamTextPacer 或原位合帧刷新单节点，不置位 messageFrame。
+export function scheduleStreamItemUpdate(turnId, item) {
+  getMainConversationPane()?.scheduleStreamItemUpdate?.(turnId, item);
 }
 
 export function scheduleStreamItemUpdateFor(pane, turnId, item) {
@@ -331,12 +118,13 @@ export function scheduleStreamItemUpdateFor(pane, turnId, item) {
   if (!turnId || !item?.id) { pane.scheduleMessages?.(); return; }
   const key = `${turnId}:${item.id}`;
   const fullKey = pane.streamKeyPrefix ? `${pane.streamKeyPrefix}${key}` : key;
-  const cached = pane.renderedItems.get(key);
+  const cached = pane.renderedItems?.get(key);
   if (!cached || !cached.node?.isConnected || cached.item?.type !== item.type) {
     pane.scheduleMessages?.();
     return;
   }
   if (item.type === "reasoning" || item.type === "commandExecution") {
+    // 折叠态 <details> 不渲染正文且摘要不随 delta 变化，同步引用后即可跳过整页重绘。
     if (cached.node.tagName === "DETAILS" && !cached.node.open) {
       cached.item = item;
       cached.node._toolOutputItem = item;
@@ -357,13 +145,135 @@ export function scheduleStreamItemUpdateFor(pane, turnId, item) {
   }
   if (item.type === "agentMessage" || item.type === "plan") {
     const text = textContent(item);
-    if (!text.trim()) { pane.scheduleMessages?.(); return; }
+    const visibleText = (typeof stripGoalSentinelForDisplay === "function"
+      ? stripGoalSentinelForDisplay(text, { streaming: true })
+      : text).trim();
+    if (!visibleText) { pane.scheduleMessages?.(); return; }
     if (typeof feedStreamText === "function" && feedStreamText(fullKey, text)) {
       cached.item = item;
       return;
     }
   }
   pane.scheduleMessages?.();
+}
+
+// StreamTextPacer 每帧推进走同帧局部原位更新快路径：直接复用当前 RAF 帧仅刷新脏节点并保持贴底，
+// 仅在节点未挂载、类型替换或退场收尾时回退完整 renderMessages()。
+export function flushStreamingTick(dirtyKeys) {
+  getMainConversationPane()?.flushStreamingTick?.(dirtyKeys);
+}
+
+export function flushStreamingTickFor(pane, dirtyKeys) {
+  if (!pane || pane.disposed || !pane.visible || !Array.isArray(dirtyKeys) || !dirtyKeys.length) return;
+  if (pane.hasPendingRenderFrame?.()) {
+    pane.scheduleMessages?.();
+    return;
+  }
+  const root = pane.root;
+  if (!root?.isConnected) return;
+  const prefix = pane.streamKeyPrefix || "";
+  const followBottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true);
+  const oldTop = root.scrollTop;
+  const shrinkBaseline = followBottom && typeof noteScrollShrinkBaseline === "function"
+    ? noteScrollShrinkBaseline(root) : null;
+  const itemCtx = buildPaneFastPathItemCtx(pane, prefix);
+  let needsFullRender = false;
+  let updatedAny = false;
+  for (const fullKey of dirtyKeys) {
+    if (typeof fullKey !== "string") continue;
+    if (prefix) {
+      if (!fullKey.startsWith(prefix)) continue;
+    } else if (fullKey.startsWith("pane:")) {
+      continue;
+    }
+    const key = prefix ? fullKey.slice(prefix.length) : fullKey;
+    const cached = pane.renderedItems?.get(key);
+    if (!cached || !cached.node?.isConnected) {
+      needsFullRender = true;
+      break;
+    }
+    const streamState = typeof streamPacerRenderState === "function"
+      ? streamPacerRenderState(fullKey) : { displayedLength: -1, active: false };
+    if (cached.streamDisplayedLength === streamState.displayedLength
+        && cached.streamActive === streamState.active) {
+      continue;
+    }
+    if (streamState.displayedLength < 0) {
+      needsFullRender = true;
+      break;
+    }
+    const nextNode = renderItem(cached.item, cached.node, cached.inActivity, cached.running, key, itemCtx);
+    if (nextNode !== cached.node) {
+      needsFullRender = true;
+      break;
+    }
+    const nextStreamState = typeof streamPacerRenderState === "function"
+      ? streamPacerRenderState(fullKey) : { displayedLength: -1, active: false };
+    cached.streamDisplayedLength = nextStreamState.displayedLength;
+    cached.streamActive = nextStreamState.active;
+    updatedAny = true;
+  }
+  if (needsFullRender) {
+    pane.renderMessages?.();
+    return;
+  }
+  if (!updatedAny) return;
+  settleFastPathScroll(root, {
+    bottom: followBottom,
+    oldTop,
+    shrinkBaseline,
+    widthAnchor: pane.widthAnchor || null,
+    onScrollTop: top => pane.setHistoryScrollTop?.(top),
+    syncScrollControl: () => pane.updateScrollControl?.(),
+    onlyNotifyMoved: true
+  });
+}
+
+export function flushPendingStreamItemsFor(pane, entries) {
+  if (!pane || pane.disposed || !pane.visible || !Array.isArray(entries) || !entries.length) return;
+  if (pane.hasPendingRenderFrame?.()) return;
+  const root = pane.root;
+  if (!root?.isConnected) return;
+  const prefix = pane.streamKeyPrefix || "";
+  const followBottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true);
+  const oldTop = root.scrollTop;
+  const shrinkBaseline = followBottom && typeof noteScrollShrinkBaseline === "function"
+    ? noteScrollShrinkBaseline(root) : null;
+  const itemCtx = buildPaneFastPathItemCtx(pane, prefix);
+  let needsFullRender = false;
+  for (const [key, nextItem] of entries) {
+    const cached = pane.renderedItems?.get(key);
+    if (!cached || !cached.node?.isConnected) {
+      needsFullRender = true;
+      break;
+    }
+    const nextNode = renderItem(nextItem, cached.node, cached.inActivity, cached.running, key, itemCtx);
+    if (nextNode !== cached.node) {
+      needsFullRender = true;
+      break;
+    }
+    cached.item = nextItem;
+    if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = nextItem;
+    if (typeof streamPacerRenderState === "function") {
+      const fullKey = prefix ? `${prefix}${key}` : key;
+      const nextStreamState = streamPacerRenderState(fullKey);
+      cached.streamDisplayedLength = nextStreamState.displayedLength;
+      cached.streamActive = nextStreamState.active;
+    }
+  }
+  if (needsFullRender) {
+    pane.renderMessages?.();
+    return;
+  }
+  settleFastPathScroll(root, {
+    bottom: followBottom,
+    oldTop,
+    shrinkBaseline,
+    widthAnchor: pane.widthAnchor || null,
+    onScrollTop: top => pane.setHistoryScrollTop?.(top),
+    syncScrollControl: () => pane.updateScrollControl?.(),
+    onlyNotifyMoved: true
+  });
 }
 
 function historyGapIndex(turn) {
@@ -391,31 +301,25 @@ export function syncMessagesEmptyState(root) {
   return active;
 }
 export function renderMessages(keepScroll = true, paneCtx = null) {
-  const mainPane = !paneCtx && typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-  if (mainPane) {
-    mainPane.renderMessages(keepScroll);
+  if (!paneCtx) {
+    getMainConversationPane()?.renderMessages?.(keepScroll);
     return;
   }
-  const pane = paneCtx || null;
-  const mainState = pane ? null : readMainSessionState();
-  const allowEdit = pane ? pane.capabilities?.allowEdit === true : true;
-  const allowFork = pane ? pane.capabilities?.allowFork === true : true;
-  const allowCreating = pane ? pane.capabilities?.allowCreating === true : true;
-  const useMainOrigin = !pane || pane.mode === "main";
-  if (!pane) {
-    if (typeof clearPendingStreamItems === "function") clearPendingStreamItems();
-    cancelAnimationFrame(messageFrame); setMessageFrame(null);
-  }
-  const root = pane ? pane.root : $("#messages");
+  const pane = paneCtx;
+  const allowEdit = pane.capabilities?.allowEdit === true;
+  const allowFork = pane.capabilities?.allowFork === true;
+  const allowCreating = pane.capabilities?.allowCreating === true;
+  const useMainOrigin = pane.mode === "main";
+  const root = pane.root;
   if (!root) return;
   const timingRenderStarted = globalThis.performance?.now?.() ?? Date.now();
   scheduleMermaidBlocks();
-  const activeThreadId = pane ? pane.threadId : mainState.selectedId;
-  const activeTurns = pane ? pane.turns : mainState.turns;
-  const activeFollow = pane ? pane.followMessages : mainState.followMessages;
-  const activeSessionPlan = pane ? pane.sessionPlan : mainState.sessionPlan;
-  const activeCreating = pane ? (pane.creating === true) : (mainState.creating === true);
-  const bottom = activeFollow && !(pane ? (pane.isComposerCollapsed?.() === true) : Boolean(composerScroll?.collapsed));
+  const activeThreadId = pane.threadId;
+  const activeTurns = pane.turns;
+  const activeFollow = pane.followMessages;
+  const activeSessionPlan = pane.sessionPlan;
+  const activeCreating = pane.creating === true;
+  const bottom = activeFollow && !(pane.isComposerCollapsed?.() === true);
   const oldHeight = root.scrollHeight, oldTop = root.scrollTop;
   const shrinkBaseline = keepScroll && bottom && typeof noteScrollShrinkBaseline === "function"
     ? noteScrollShrinkBaseline(root) : null;
@@ -424,12 +328,8 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const anchor = !keepScroll || !bottom ? visibleMessageAnchor(root) : null;
   const children = [], itemKeys = new Set(), turnKeys = new Set(), activityKeys = new Set();
   const relatedViewKind = useMainOrigin ? (relatedSessionView?.kind || "") : pane.mode;
-  if (pane) {
-    pane.reconcileSentDisplays?.();
-  } else if (reconcileSentMessageDisplays(activeThreadId, currentThreadDisplay()?.queuedMessages)) {
-    renderQueueArea();
-  }
-  const sorted = (pane ? pane.getSortedTurns() : withSentMessageDisplays()).map(visibleTaskTurn);
+  pane.reconcileSentDisplays?.();
+  const sorted = pane.getSortedTurns().map(visibleTaskTurn);
   const origin = useMainOrigin ? currentThreadDisplay()?.forkedFrom : null;
   if (origin?.threadId && origin.threadId !== activeThreadId) {
     // 遵循 DESIGN.md 第 12.1 / 56.1 条：折行首行居中由独立 .fork-source-icon 槽位容器承载，.ui-icon 仅保留 16px 图形规格。
@@ -446,9 +346,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     children.push(source);
   }
   const lastRealTurn = [...sorted].reverse().find(turn => activeTurns.has(turn.id));
-  const currentBackend = pane
-    ? pane.backend
-    : (typeof activeBackend === "function" ? activeBackend() : "codex");
+  const currentBackend = pane.backend || "codex";
   const { suppressedErrorTurnIds, hiddenTurnIds, continuationTurnIds } = typeof computeRetryChainState === "function"
     ? computeRetryChainState(sorted, currentBackend)
     : { suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() };
@@ -461,23 +359,23 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   }
   // Claude 通过原生轮次标记或会话级快照识别；任务展示仍以各轮次自己的 plan 快照为准。
   const claudeSession = sorted.some(turn => turn?._nativeUserId) || Array.isArray(activeSessionPlan);
-  const activeThread = pane ? pane.thread : mainState.thread;
+  const activeThread = pane.thread;
   loadMessageSkillChoices(sorted.flatMap(turn => turn.items || []), {
     threadId: activeThreadId,
     backend: currentBackend,
     thread: activeThread
   });
-  const activeRenderedItems = pane ? pane.renderedItems : mainState.renderedItems;
-  const activeRenderedTurns = pane ? pane.renderedTurns : mainState.renderedTurns;
-  const activeRenderedActivities = pane ? pane.renderedActivities : (mainState.renderedActivities?.size ? mainState.renderedActivities : renderedActivities);
-  const activeHistoryCursor = pane ? pane.historyCursor : mainState.historyCursor;
-  const activeHistoryError = pane ? pane.historyError : mainState.historyError;
-  const activeHistoryInitialized = pane ? pane.historyInitialized : mainState.historyInitialized;
-  const activeWidthAnchor = pane ? pane.widthAnchor : (typeof messagesWidthAnchor !== "undefined" ? messagesWidthAnchor : null);
-  const streamKeyPrefix = pane?.streamKeyPrefix || "";
-  const isThreadRunning = () => pane ? pane.isActiveThread() : isActiveThread();
-  const isCompactionLocked = () => pane ? pane.compactionLocked() : compactionLocked();
-  const itemCtx = pane ? {
+  const activeRenderedItems = pane.renderedItems;
+  const activeRenderedTurns = pane.renderedTurns;
+  const activeRenderedActivities = pane.renderedActivities;
+  const activeHistoryCursor = pane.historyCursor;
+  const activeHistoryError = pane.historyError;
+  const activeHistoryInitialized = pane.historyInitialized;
+  const activeWidthAnchor = pane.widthAnchor || null;
+  const streamKeyPrefix = pane.streamKeyPrefix || "";
+  const isThreadRunning = () => pane.isActiveThread();
+  const isCompactionLocked = () => pane.compactionLocked();
+  const itemCtx = {
     mode: pane.mode,
     threadId: activeThreadId,
     backend: currentBackend,
@@ -485,28 +383,20 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     streamKeyPrefix,
     markdownOptions: pane.markdownOptions || null,
     pane: pane.paneRef || pane
-  } : {
-    mode: "main",
-    threadId: activeThreadId,
-    backend: currentBackend,
-    thread: activeThread,
-    streamKeyPrefix,
-    markdownOptions: null,
-    pane: typeof getMainConversationPane === "function" ? getMainConversationPane() : null
   };
-  const activityCtx = pane ? {
+  const activityCtx = {
     renderedActivities: activeRenderedActivities,
     thread: activeThread,
     scheduleMessages: pane.scheduleMessages,
     scheduleHistoryLoad: pane.scheduleHistoryLoad,
     compactionLocked: isCompactionLocked,
     nativeDialog: pane.nativeDialog ?? null
-  } : null;
+  };
   if (activeHistoryError && sorted.length)
-    children.push(historyLoadButton("最新记录加载失败，重试", () => void (pane ? pane.loadHistory(false) : loadHistory())));
+    children.push(historyLoadButton("最新记录加载失败，重试", () => void pane.loadHistory(false)));
   if (activeHistoryCursor) {
     const load = root.querySelector(":scope > .history-load[data-history-page='older']")
-      || historyLoadButton("加载更早的消息", () => void (pane ? pane.loadHistory(true) : loadHistory(true)));
+      || historyLoadButton("加载更早的消息", () => void pane.loadHistory(true));
     load.dataset.turnId = "";
     load.dataset.historyPage = "older";
     children.push(load);
@@ -520,8 +410,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     let historyLoad = null;
     if (turn.itemsNextCursor) {
       historyLoad = group.querySelector(".history-load")
-        || historyLoadButton("加载更早的过程记录",
-          () => void (pane ? pane.loadHistory(true, turn.id) : loadHistory(true, readMainSessionState().selectionVersion, turn.id)), turn.id);
+        || historyLoadButton("加载更早的过程记录", () => void pane.loadHistory(true, turn.id), turn.id);
       historyLoad.dataset.historyPage = "older";
     }
     const nativeErrorTexts = typeof nativeTurnErrorTexts === "function" ? nativeTurnErrorTexts(turn.error) : null;
@@ -538,7 +427,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       && currentBackend === "antigravity"
       && activeThread != null
       && activeThread.viewKind !== "subagent"
-      && (!pane || pane.mode !== "subagent")
+      && pane.mode !== "subagent"
       && activeThread.passiveActiveTurnId === turn.id
       && isThreadRunning()
       && turn.status !== "inProgress"
@@ -564,11 +453,14 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     const timelineFinalIndex = finalIndex >= 0
       ? (pendingSteerings.length ? timelineItems.indexOf(turnItems[finalIndex]) : finalIndex)
       : -1;
-    for (const item of turnItems) itemKeys.add(`${turn.id}:${item.id}`);
     const renderMessage = (item, inActivity = false) => {
       const key = `${turn.id}:${item.id}`, cached = activeRenderedItems.get(key);
+      // 仅对实际进入渲染挂载的条目登记 itemKeys，确保纯哨兵、空 reasoning、wait_agent 等跳过分支能及时回收缓存与 StreamTextPacer。
+      itemKeys.add(key);
       const streamKey = streamKeyPrefix ? `${streamKeyPrefix}${key}` : key;
-      const running = turnRunning && (["inProgress", "running"].includes(item.status) || item.type === "reasoning" && item === timelineItems.at(-1));
+      const running = turnRunning && (["inProgress", "running"].includes(item.status)
+        || (item.type === "reasoning" && item === timelineItems.at(-1)
+          && !["completed", "failed", "interrupted", "cancelled", "canceled"].includes(item.status)));
       const editing = allowEdit && item.type === "userMessage" && editingMessage?.threadId === activeThreadId && editingMessage.messageId === item.id;
       const skillKey = userMessageHasSkills(item, activeThreadId, currentBackend)
         ? JSON.stringify([skillRenderVersion, (item.content || []).filter(part => part.type === "skill")]) : "";
@@ -610,7 +502,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       }
       else if (item.type === "userMessage" || item.type === "agentMessage") {
         const threadId = activeThreadId;
-        const paneReadOnly = pane ? pane.isReadOnly() : threadReadOnly(threadId);
+        const paneReadOnly = pane.isReadOnly();
         // 用户要求（2026-12-07）：Antigravity ACP `session/fork` 仅支持从最新进度分支（`forkHistory: false`），
         // 因此仅在最后一条已结束回复下方提供 ⋯ → 分支到新聊天，较早历史回复不渲染该入口。
         const forkHistoryAllowed = typeof threadForkHistoryAllowed === "function"
@@ -664,7 +556,21 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       if (index === timelineFinalIndex) continue;
       if (isDuplicateAgyErrorMessage(item)) continue;
       // 用户要求 Claude 压缩从开始就位于正确位置；同一锚点的运行、未知与终态共用尾部事件区。
+      // 用户要求目标已完成事件行（方案 A）置于该轮附属卡片（已编辑文件等）之后；仅当后续无实际可见正文/工具时归入尾部事件区。
+      const isVisibleNonEventItem = (candidate, candidateIndex) => {
+        if (transcriptEventTypes.has(candidate.type) || candidate.remoteHistoryContext) return false;
+        if (isDuplicateAgyErrorMessage(candidate)) return false;
+        if (isSubagentItem(candidate) && ["wait", "wait_agent"].includes(subagentTool(candidate))) return false;
+        if (candidate.type === "reasoning" && !reasoningPreviewText(candidate)
+            && !(turnRunning && candidateIndex === timelineItems.length - 1)) return false;
+        if (["agentMessage", "plan"].includes(candidate.type)
+            && !stripGoalSentinelForDisplay(textContent(candidate), { streaming: turnRunning }).trim()) return false;
+        return true;
+      };
+      const goalAfterTurn = item.type === "goalCompleted"
+        && !timelineItems.slice(index + 1).some((candidate, offset) => isVisibleNonEventItem(candidate, index + 1 + offset));
       if ((timelineFinalIndex >= 0 || item.backend === "claude") && compactionAfterTurn(item, timelineItems, index)
+          || goalAfterTurn
           || afterTurnEvents[0]?.backend === "claude" && transcriptEventTypes.has(item.type)) {
         afterTurnEvents.push(item);
         continue;
@@ -676,7 +582,8 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       }
       if (isSubagentItem(item) && ["wait", "wait_agent"].includes(subagentTool(item))) continue;
       if (item.type === "reasoning" && !reasoningPreviewText(item) && !(turnRunning && item === timelineItems.at(-1))) continue;
-      if (["agentMessage", "plan"].includes(item.type) && !textContent(item).trim()) continue;
+      if (["agentMessage", "plan"].includes(item.type)
+          && !stripGoalSentinelForDisplay(textContent(item), { streaming: turnRunning }).trim()) continue;
       // 已回答的 Claude 与 Antigravity 提问是用户发出的回复，与用户消息一样在原位置单独显示，不并入折叠的工作分组。
       if (item.type === "userMessage" || transcriptEventTypes.has(item.type) || claudeQuestionReplies(item)) {
         flushActivity(); content.push({ item });
@@ -730,11 +637,10 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     // 三实例终态错误统一采用无边框扁平提示；已被后续原位重试接替或折叠的失败轮次不再展示旧错误。
     if (turn.error && !suppressedErrorTurnIds.has(turn.id)) {
       const existingNotice = group.querySelector?.(":scope > .turn-error-notice") || null;
-      const retryPane = pane || (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
-      const canRetry = typeof retryPane?.canRetryFailedTurn === "function"
-        ? retryPane.canRetryFailedTurn(turn, lastRealTurn, currentBackend) === true
+      const canRetry = typeof pane.canRetryFailedTurn === "function"
+        ? pane.canRetryFailedTurn(turn, lastRealTurn, currentBackend) === true
         : false;
-      const retrying = canRetry && retryPane?.isRetryingTurn?.(turn.id) === true;
+      const retrying = canRetry && pane.isRetryingTurn?.(turn.id) === true;
       const sig = typeof turnErrorSignature === "function"
         ? turnErrorSignature(turn.error, { nativeTexts: nativeErrorTexts, canRetry, retrying }) : "";
       if (existingNotice && sig && existingNotice.dataset?.errorSignature === sig) {
@@ -745,7 +651,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
           canRetry,
           retrying,
           itemId: turn.id ? `turn-error:${turn.id}` : "",
-          onRetry: canRetry ? () => void retryPane.retryFailedTurn?.(turn.id) : null
+          onRetry: canRetry ? () => void pane.retryFailedTurn?.(turn.id) : null
         }));
       }
     }
@@ -835,7 +741,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     } else {
       children.push(activeCreating ? welcomeNode()
         : activeThreadId && (!activeHistoryInitialized || activeHistoryError)
-          ? (pane?.renderPlaceholder ? pane.renderPlaceholder() : historyPlaceholder())
+          ? pane.renderPlaceholder()
         : !activeThreadId ? welcomeNode()
         : element("div", "empty-conversation", "此会话暂无消息。"));
     }
@@ -855,14 +761,13 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   }
   for (const key of activeRenderedTurns.keys()) if (!turnKeys.has(key)) activeRenderedTurns.delete(key);
   const retiredActivities = [];
-  const activitiesMap = typeof activeRenderedActivities !== "undefined" ? activeRenderedActivities : renderedActivities;
-  for (const key of [...activitiesMap.keys()]) if (!activityKeys.has(key)) {
-    retiredActivities.push(activitiesMap.get(key));
-    activitiesMap.delete(key);
+  for (const key of [...activeRenderedActivities.keys()]) if (!activityKeys.has(key)) {
+    retiredActivities.push(activeRenderedActivities.get(key));
+    activeRenderedActivities.delete(key);
   }
   if (retiredActivities.length) {
     const activeCommandGroups = new Set();
-    for (const activity of activitiesMap.values()) {
+    for (const activity of activeRenderedActivities.values()) {
       if (!activity?.commandGroups) continue;
       for (const group of activity.commandGroups.values()) activeCommandGroups.add(group);
     }
@@ -874,8 +779,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     }
   }
   syncActivityTimer();
-  if (pane) pane.syncHistoryButtons?.();
-  else syncHistoryButtons();
+  pane.syncHistoryButtons?.();
   const activityAutoCollapsed = prevOpenActivities.some(node => node?.isConnected && !node.open);
   const hiddenByLayout = root.clientHeight === 0 && root.scrollHeight === 0;
   if ((!sorted.length || !keepScroll || !bottom || activityAutoCollapsed)
@@ -905,17 +809,10 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     }
     activeWidthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
     const scrollSynced = scrollMutated || !keepScroll || Math.abs(root.scrollTop - oldTop) >= 0.5;
-    if (pane) {
-      if (scrollSynced) pane.setHistoryScrollTop?.(root.scrollTop);
-      if (!activeFollow) activeWidthAnchor?.scheduleRefresh?.();
-      pane.updateScrollControl?.();
-      pane.scheduleHistoryLoad?.();
-    } else {
-      if (scrollSynced) getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
-      if (!activeFollow) activeWidthAnchor?.scheduleRefresh();
-      updateScrollControl();
-      scheduleHistoryLoad();
-    }
+    if (scrollSynced) pane.setHistoryScrollTop?.(root.scrollTop);
+    if (!activeFollow) activeWidthAnchor?.scheduleRefresh?.();
+    pane.updateScrollControl?.();
+    pane.scheduleHistoryLoad?.();
   }
   if (typeof resolvePendingFileReferencesInRoot === "function") {
     resolvePendingFileReferencesInRoot(root, pane?.markdownOptions || null);
@@ -923,6 +820,26 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   if (typeof observeSendTimingMessages === "function")
     observeSendTimingMessages(activeThreadId, root, activeRenderedItems,
       (globalThis.performance?.now?.() ?? Date.now()) - timingRenderStarted);
+}
+function restoreTranscriptViewport(mainPane, { followMessages, scrollTop, anchor }) {
+  if (mainPane?.restoreViewportScroll) {
+    mainPane.restoreViewportScroll({ anchor: anchor || null, scrollTop: scrollTop || 0, force: true });
+    return;
+  }
+  const root = mainPane?.refs?.messages || $("#messages");
+  if (!root) return;
+  if (typeof clearScrollShrinkBuffer === "function") clearScrollShrinkBuffer(root);
+  if (root.clientHeight === 0 && root.scrollHeight === 0) return;
+  const beforeTop = root.scrollTop;
+  root.scrollTop = followMessages ? root.scrollHeight : scrollTop || 0;
+  const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
+  const anchorNode = anchor && activeRendered.get(anchor.key)?.node;
+  if (!followMessages && anchorNode?.isConnected)
+    root.scrollTop += anchorNode.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
+  if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
+  mainPane?.setHistoryScrollTop?.(root.scrollTop);
+  if (typeof restoreTrackedScrollersIn === "function") restoreTrackedScrollersIn(root, ".tool-output, .turn-plan");
+  if (!followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
 }
 export function restoreTranscript(id) {
   const scope = typeof privateInputScope === "function" ? privateInputScope(session) : null;
@@ -1014,30 +931,11 @@ export function restoreTranscript(id) {
     };
     setRecentHistoryPage(snapshot);
     // 切回已在后台流式输出的会话时，直接以当前已累计全文长度打底，绝不从第 0 字重播打字机。
-    if (typeof seedStreamPacerFromTurns === "function") {
-      seedStreamPacerFromTurns(restoredTurns, mainPane?.streamKeyPrefix || "");
+    if (mainPane && typeof seedStreamPacerFromTurns === "function") {
+      seedStreamPacerFromTurns(restoredTurns, mainPane.streamKeyPrefix || "", mainPane.state?.renderedItems || null);
     }
     renderMessages();
-    if (mainPane?.restoreViewportScroll) {
-      mainPane.restoreViewportScroll({ anchor: liveStore.anchor || null, scrollTop: liveStore.scrollTop || 0, force: true });
-    } else {
-      const root = mainPane?.refs?.messages || $("#messages");
-      if (root) {
-        if (typeof clearScrollShrinkBuffer === "function") clearScrollShrinkBuffer(root);
-        if (!(root.clientHeight === 0 && root.scrollHeight === 0)) {
-          const beforeTop = root.scrollTop;
-          root.scrollTop = liveStore.followMessages ? root.scrollHeight : liveStore.scrollTop || 0;
-          const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
-          const anchor = liveStore.anchor && activeRendered.get(liveStore.anchor.key)?.node;
-          if (!liveStore.followMessages && anchor?.isConnected)
-            root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - liveStore.anchor.offset;
-          if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
-          mainPane?.setHistoryScrollTop?.(root.scrollTop);
-          if (typeof restoreTrackedScrollersIn === "function") restoreTrackedScrollersIn(root, ".tool-output, .turn-plan");
-          if (!liveStore.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
-        }
-      }
-    }
+    restoreTranscriptViewport(mainPane, liveStore);
     return snapshot;
   }
   const cached = returning?.snapshot || transcriptCache.get(session?.device.id, id);
@@ -1086,29 +984,10 @@ export function restoreTranscript(id) {
     });
   }
   setRecentHistoryPage(cached);
-  if (typeof seedStreamPacerFromTurns === "function") {
-    seedStreamPacerFromTurns(nextTurns, mainPane?.streamKeyPrefix || "");
+  if (mainPane && typeof seedStreamPacerFromTurns === "function") {
+    seedStreamPacerFromTurns(nextTurns, mainPane.streamKeyPrefix || "", mainPane.state?.renderedItems || null);
   }
   renderMessages();
-  if (mainPane?.restoreViewportScroll) {
-    mainPane.restoreViewportScroll({ anchor: cached.anchor || null, scrollTop: cached.scrollTop || 0, force: true });
-  } else {
-    const root = mainPane?.refs?.messages || $("#messages");
-    if (root) {
-      if (typeof clearScrollShrinkBuffer === "function") clearScrollShrinkBuffer(root);
-      if (!(root.clientHeight === 0 && root.scrollHeight === 0)) {
-        const beforeTop = root.scrollTop;
-        root.scrollTop = cached.followMessages ? root.scrollHeight : cached.scrollTop || 0;
-        const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
-        const anchor = cached.anchor && activeRendered.get(cached.anchor.key)?.node;
-        if (!cached.followMessages && anchor?.isConnected)
-          root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - cached.anchor.offset;
-        if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
-        mainPane?.setHistoryScrollTop?.(root.scrollTop);
-        if (typeof restoreTrackedScrollersIn === "function") restoreTrackedScrollersIn(root, ".tool-output, .turn-plan");
-        if (!cached.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
-      }
-    }
-  }
+  restoreTranscriptViewport(mainPane, cached);
   return cached;
 }

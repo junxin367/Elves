@@ -105,6 +105,8 @@ export function icon(name) {
     closeCircle: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>',
     queue: '<path d="M8 6h12M8 12h12M8 18h8"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/>',
     target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>',
+    // 用户选定方案 A（2026-12-09）：会话「目标已完成」事件行使用圆环打勾图标，与 14px 事件行高度对齐。
+    goalComplete: '<circle cx="12" cy="12" r="8.5"/><path d="m8.6 12.2 2.3 2.3 4.6-4.8" stroke-width="1.9"/>',
     trash: '<path d="M4 7h16M9 7V4h6v3m3 0-1 14H7L6 7m4 4v6m4-6v6"/>',
     eraser: '<path d="m18.8 4.6 1.6 1.6a2 2 0 0 1 0 2.8L9 20H5l-2.4-2.4a2 2 0 0 1 0-2.8L14.6 4.6a3 3 0 0 1 4.2 0Z"/><path d="m6 11 7 7M9 20h13"/>',
     // 列表行向右移出图形，用于最近会话“优先事项”分组右键菜单的“移出分组”，避免与退出登录图标混淆。

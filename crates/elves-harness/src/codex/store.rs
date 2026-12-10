@@ -173,6 +173,8 @@ pub(super) struct Data {
     pub compaction_model_restores: BTreeMap<String, CompactionModelRestore>,
     /// 按原生会话、轮次、条目保存压缩证据；历史有对应条目才附加，不据此复活轮次。
     pub compaction_details: BTreeMap<String, Vec<Value>>,
+    /// 按原生会话保存目标完成轮次锚点（原生优先 + Elves 旁路持久化），支持刷新/重启与同会话多目标回放。
+    pub goal_completions: BTreeMap<String, Vec<Value>>,
     /// 只持久保存已观察完整的最后一轮生成计时；重连不能用未完成区间补造历史。
     pub generation_timings: BTreeMap<String, crate::generation_metrics::GenerationTiming>,
 }

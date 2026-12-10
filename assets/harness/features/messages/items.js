@@ -2,6 +2,7 @@
 
 import { bindMessageVideos, renderMessageFileAttachment, videoPreviewMarkup } from "../../attachments.js";
 import { prepareRemoteTunnelAccess } from "../../channels.js";
+import { stripGoalSentinelForDisplay } from "../../markdown.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { messageEditor } from "../../core/actions.js";
@@ -143,9 +144,11 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     node.className = `message agent-message${inActivity || item.phase === "commentary" ? " commentary" : ""}`;
     const body = $(".markdown", node) || element("div", "markdown");
     // 经由 StreamTextPacer 获取展示层游标切片（绝不改写 item.text 真源），流式期开启增量分块与 0.35s 词元渐显。
+    // 展示层兜底剥离非代码块中的 <!-- GOAL_COMPLETE --> / <!-- GOAL_CANCELLED -->，避免旧缓存或流式末尾闪现裸注释。
     const paced = streamKey && typeof syncStreamText === "function"
       ? syncStreamText(streamKey, textContent(item), { running }) : { text: textContent(item), streaming: running };
-    setMarkdown(body, paced.text, item.remoteImages, { ...(mdBase || {}), remoteVideos: item.remoteVideos, streaming: paced.streaming });
+    const displayText = stripGoalSentinelForDisplay(paced.text, { streaming: paced.streaming });
+    setMarkdown(body, displayText, item.remoteImages, { ...(mdBase || {}), remoteVideos: item.remoteVideos, streaming: paced.streaming });
     reconcileChildren(node, [body]);
     return node;
   }

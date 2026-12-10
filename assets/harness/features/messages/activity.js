@@ -1,6 +1,7 @@
 // 执行活动渲染：活动区与命令分组；最终消息定位、活动摘要与计时在 activity-state.js。
 
 import { element } from "../../ui/dom.js";
+import { stripGoalSentinelForDisplay } from "../../markdown.js";
 import { icon } from "../../ui/icons.js";
 import { markTrackedScrollersHiddenIn, restoreTrackedScrollersIn } from "../../ui/scroll-follow.js";
 import { scheduleMessages } from "../../core/actions.js";
@@ -434,7 +435,8 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
       thinking.setAttribute("role", "status");
       children.push(thinking);
     }
-    const visibleWork = work.filter(item => !["agentMessage", "plan"].includes(item.type) || textContent(item).trim());
+    const visibleWork = work.filter(item => !["agentMessage", "plan"].includes(item.type)
+      || stripGoalSentinelForDisplay(textContent(item), { streaming: running }).trim());
     const isCommandRecord = item => item.type === "commandExecution" ? !skillReadInfo(item)
       : ["fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "reasoning"].includes(item.type);
     for (let index = 0; index < visibleWork.length;) {

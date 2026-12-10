@@ -1830,7 +1830,7 @@ test("主会话和侧边会话的长轮次分页输入接替发送副本，附�
         turnFieldVersions: new Map(), partialItems: new Set(),
       });
       vm.runInContext([
-        sourceSection("const transcriptEventTyp", "function mergeRe"),
+        (sourceSection("const transcriptEventTypes =", "const threadInlineErrors =") + "\n" + sourceSection("function replaceTranscriptEvents(", "function mergeRe")),
         sourceSection("function mergeLi"), sourceSection("function mergeRe"),
         sourceSection("function mergeHi", "async functi"),
       ].join("\n"), context);
@@ -2081,14 +2081,28 @@ test("真实渲染入口过滤未确认占位，已确认正文在后续渲染�
     getMainConversationPane: () => null,
     $: (selector, root) => !root && selector === "#messages" ? messagesRoot : originalQuery(selector, root),
   });
+  const pane = {
+    mode: "main",
+    threadId: "main",
+    root: messagesRoot,
+    turns: context.turns,
+    followMessages: true,
+    sessionPlan: null,
+    creating: false,
+    backend: "codex",
+    thread: context.thread,
+    capabilities: { allowEdit: true, allowFork: true, allowCreating: true },
+    reconcileSentDisplays: () => context.reconcileSentMessageDisplays("main", context.currentThreadDisplay()?.queuedMessages),
+    getSortedTurns: () => context.withSentMessageDisplays(),
+  };
   vm.runInContext(sourceSection("function renderMessages(", "  loadMessageSkillChoices(sorted.flatMap")
     .replace("function renderMessages(", "function projectDisplayTurns(") + "\nreturn sorted;\n}", context);
-  assert.equal(context.projectDisplayTurns().flatMap(turn => turn.items).length, 0);
+  assert.equal(context.projectDisplayTurns(true, pane).flatMap(turn => turn.items).length, 0);
   context.confirmSendDisplay({ threadId: "main", clientUserMessageId: "success", prompt: "已经成功" },
     { ok: true, threadId: "main", deliveryState: "accepted" });
-  assert.equal(context.projectDisplayTurns().flatMap(turn => turn.items).length, 1);
+  assert.equal(context.projectDisplayTurns(true, pane).flatMap(turn => turn.items).length, 1);
   context.clearSentMessageDisplays("main");
-  assert.equal(context.projectDisplayTurns().flatMap(turn => turn.items).length, 0, "明确回退可清除成功展示缓存");
+  assert.equal(context.projectDisplayTurns(true, pane).flatMap(turn => turn.items).length, 0, "明确回退可清除成功展示缓存");
 });
 
 

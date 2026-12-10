@@ -6,6 +6,7 @@ mod background_receipts;
 mod commands;
 mod compaction;
 mod compaction_details;
+mod goal_events;
 mod defaults;
 mod deletion;
 mod fast;
@@ -411,23 +412,88 @@ impl CodexHarness {
                             || (frame["method"] == "item/completed"
                                 && frame["params"]["item"]["type"] == "contextCompaction");
                         service.catalog.observe(&frame).await;
-                        let facts = {
+                        let (facts, goal_completed_fact, goal_complete_missing_turn) = {
                             let mut projection = service.projection.write().await;
                             let p = &frame["params"];
                             let key = p["turnId"].as_str().zip(p["item"]["id"].as_str()).filter(|_| {
                                 p["item"]["type"] == "contextCompaction" && frame.get("id").is_none()
                                     && generation == projection.generation && matches!(frame["method"].as_str(), Some("item/started" | "item/completed"))
                             }).map(|(turn,item)| (turn.to_owned(),item.to_owned()));
+                            let is_goal_update = frame["method"] == "thread/goal/updated"
+                                && frame.get("id").is_none()
+                                && generation == projection.generation;
                             projection.ingest(frame);
-                            affected.as_deref().zip(key).and_then(|(id,(turn,item))| {
+                            let compaction_fact = affected.as_deref().zip(key).and_then(|(id,(turn,item))| {
                                 if projection.sides.threads.contains_key(id) || projection.is_deleted(id) { return None; }
                                 let detail = projection.compaction_event(id,&turn,&item)?;
                                 Some((id.to_owned(), turn, detail.clone()))
-                            })
+                            });
+                            let goal_fact = if is_goal_update {
+                                affected.as_deref().and_then(|id| {
+                                    if projection.sides.threads.contains_key(id) || projection.is_deleted(id) { return None; }
+                                    projection.take_pending_goal_completion(id)
+                                })
+                            } else {
+                                None
+                            };
+                            let missing_turn = if is_goal_update {
+                                affected.as_deref().and_then(|id| {
+                                    if projection.sides.threads.contains_key(id) || projection.is_deleted(id) { return None; }
+                                    projection
+                                        .take_pending_goal_turn_lookup(id)
+                                        .map(|(goal, observed_at)| (id.to_owned(), goal, observed_at))
+                                })
+                            } else {
+                                None
+                            };
+                            (compaction_fact, goal_fact, missing_turn)
                         };
                         if let Some((id, turn, item)) = facts {
                             if let Err(err) = service.save_compaction_detail(&id,&turn,&item).await {
                                 let _ = crate::diagnostic_log::append_diagnostic_log("harness.compaction_facts_save_failed",json!({"error":err.to_string()}));
+                            }
+                        }
+                        if let Some((id, turn, item)) = goal_completed_fact {
+                            if let Err(err) = service.save_goal_completion(&id, &turn, &item).await {
+                                let _ = crate::diagnostic_log::append_diagnostic_log(
+                                    "harness.goal_completion_save_failed",
+                                    json!({"threadId": id, "error": err.to_string()}),
+                                );
+                            }
+                        } else if let Some((id, goal, observed_at)) = goal_complete_missing_turn {
+                            // 仅在 projection 显式确认内存缺失已知轮次 ID 且未去重时回查 latest_turn，
+                            // 并在补记前核对持久化旁路中是否已存同目标记录，防止跨重连把旧目标错绑到新轮次。
+                            let already_persisted = service
+                                .store_read()
+                                .0
+                                .goal_completions
+                                .get(&id)
+                                .is_some_and(|rows| {
+                                    rows.iter().any(|row| {
+                                        let item = &row["item"];
+                                        let same_created = goal["createdAt"].as_u64().filter(|&v| v > 0).is_some()
+                                            && item["goalCreatedAt"] == goal["createdAt"];
+                                        let same_obj = goal["objective"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                                            == item["objective"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                                        same_created || (goal["createdAt"].as_u64().filter(|&v| v > 0).is_none() && same_obj)
+                                    })
+                                });
+                            if !already_persisted
+                                && let Ok(Some(latest)) = service.latest_turn(&id).await
+                                && let Some(turn_id) = latest["id"].as_str().filter(|s| !s.is_empty())
+                            {
+                                let item = {
+                                    let mut projection = service.projection.write().await;
+                                    projection.record_goal_completion_for_turn(&id, turn_id, &goal, observed_at)
+                                };
+                                if let Some(item) = item
+                                    && let Err(err) = service.save_goal_completion(&id, turn_id, &item).await
+                                {
+                                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                                        "harness.goal_completion_save_failed",
+                                        json!({"threadId": id, "error": err.to_string()}),
+                                    );
+                                }
                             }
                         }
                         if generation_finished && let Some(id) = affected.as_deref() {

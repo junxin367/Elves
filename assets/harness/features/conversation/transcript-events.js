@@ -1,12 +1,11 @@
 // 会话正文事件：Claude 事件与压缩完成等正文事件的合并与刷新，以及历史条目与远程图片投影的合并。
 
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
-import { completedItem } from "./history-state.js";
+import { completedItem, storedTranscriptEventTypes, transcriptEventTypes } from "./history-state.js";
 import { messageImageMediaReads } from "../messages/media-state.js";
 
 // 后台任务的原生续跑由所属适配器确认；旧 Claude 原始通知不是续跑凭证，两者只随所属轮次恢复。
-export const transcriptEventTypes = new Set(["modelChanged", "modelRerouted", "contextCompaction",
-  "backgroundTaskContinuation", "claudeTaskNotification", "claudeLocalCommand", "claudeNotice"]);
+export { storedTranscriptEventTypes, transcriptEventTypes };
 export function replaceTranscriptEvents(entries, readVersion = null, {
   targetMap = readMainSessionState().transcriptEvents,
   versionsMap = readMainSessionState().itemVersions
@@ -26,7 +25,8 @@ export function replaceTranscriptEvents(entries, readVersion = null, {
     targetMap.set(key, {
       turnId: entry.turnId,
       // 切换会话已清空映射；这里只升级新快照中仍存在的同一条目，不复活已回退的压缩。
-      item: item.type === "contextCompaction" && retained.has(key) ? mergeItemProjection(retained.get(key).item, item) : item,
+      item: (item.type === "contextCompaction" || item.type === "goalCompleted") && retained.has(key)
+        ? mergeItemProjection(retained.get(key).item, item) : item,
       beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : null
     });
   }
@@ -39,7 +39,8 @@ export function mergeTranscriptEventEntry(targetMap, entry) {
       || item.type === "backgroundTaskContinuation") return false;
   const key = `${entry.turnId}:${item.id}`, previous = targetMap.get(key);
   // 已收到的完成证据不能被迟到的进行中历史覆盖；失败和中断状态也随完成记录一起保留。
-  const merged = item.type === "contextCompaction" ? mergeItemProjection(previous?.item, item) : item;
+  const merged = (item.type === "contextCompaction" || item.type === "goalCompleted")
+    ? mergeItemProjection(previous?.item, item) : item;
   targetMap.set(key, {
     turnId: entry.turnId,
     item: merged,
@@ -90,7 +91,7 @@ export function enrichTurnTranscriptEvents(turn, eventsMap = readMainSessionStat
       initialCompaction = entry;
     const existing = items.findIndex(item => item.id === entry.item.id);
     if (existing >= 0) {
-      const item = entry.item.type === "contextCompaction"
+      const item = (entry.item.type === "contextCompaction" || entry.item.type === "goalCompleted")
         ? mergeItemProjection(items[existing], entry.item) : { ...items[existing], ...entry.item };
       // Claude 同一轮中途换配置时保留原生请求位置，不能把后半轮的变化提前到用户问题之前。
       if (item.type !== "modelChanged" || item.remoteInlineEvent) { items[existing] = item; continue; }
@@ -267,6 +268,27 @@ export function mergeItemProjection(previous, item, options = null) {
     if (Number.isSafeInteger(previous.recordedAtMs) && timeRanks[previous.recordedAtSource] > (timeRanks[item.recordedAtSource] || 0)) {
       merged.recordedAtMs = previous.recordedAtMs;
       merged.recordedAtSource = previous.recordedAtSource;
+    }
+    return JSON.stringify(previous) === JSON.stringify(merged) ? previous : merged;
+  }
+  if (previous?.id === item.id && item.type === "goalCompleted" && previous.type === item.type) {
+    // 目标完成事件耗时证据优先级：原生明确时长 > Elves 实测计时 > 历史起止推算；避免刷新近似值覆盖实测毫秒耗时。
+    const merged = { ...previous, ...item };
+    const rank = v => !Number.isSafeInteger(v.durationMs) || v.durationMs < 0 ? 0
+      : v.durationSource === "native" ? 3
+      : v.durationSource === "observed" ? (v.durationMs > 0 ? 2 : 0)
+      : v.durationSource === "calculated" ? (v.durationMs > 0 ? 1 : 0)
+      : Number(v.durationMs > 0);
+    const best = rank(previous) >= rank(item) ? previous : item;
+    if (rank(best)) {
+      merged.durationMs = best.durationMs;
+      if (best.durationSource) merged.durationSource = best.durationSource;
+    } else {
+      delete merged.durationMs;
+      delete merged.durationSource;
+    }
+    for (const k of ["objective", "reason", "completedAtMs", "tokensUsed", "iterations", "outcome"]) {
+      if (merged[k] == null && previous[k] != null) merged[k] = previous[k];
     }
     return JSON.stringify(previous) === JSON.stringify(merged) ? previous : merged;
   }

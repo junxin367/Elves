@@ -608,7 +608,10 @@ impl CodexHarness {
         if self.known_side(id).await {
             return self.side_detail(id).await;
         }
-        let activity_version = self.projection.read().await.activity_version(id);
+        let (activity_version, goal_version) = {
+            let proj = self.projection.read().await;
+            (proj.activity_version(id), proj.goal_version(id))
+        };
         let response = match self
             .runtime
             .read("thread/read", json!({"threadId":id,"includeTurns":false}))
@@ -633,14 +636,23 @@ impl CodexHarness {
             self.runtime.read("thread/goal/get", json!({"threadId":id})),
             self.latest_turn(id)
         )?;
-        {
+        let resolved_goal = {
             let mut projection = self.projection.write().await;
             // 用户要求重装后恢复真实执行状态；旧 thread/started 快照不能覆盖本次原生 idle，
             // 压缩开始发生在旧连接时，从同一原生轮次补回条目，保留读取期间新事件的优先级。
             projection.reconcile_native_activity(id, &activity_version, &response["thread"], latest.as_ref());
+            // 在同一把写锁内原子完成代次+修订号核对与回写，消除锁外二次加读锁 TOCTOU 竞态。
+            let resolved_goal = projection.reconcile_native_goal(id, &goal_version, &goal["goal"]);
+            if let Some(latest_id) = latest
+                .as_ref()
+                .and_then(|t| t["id"].as_str())
+            {
+                projection.remember_latest_turn_id(id, latest_id);
+            }
             thread = projection.thread(id, thread);
-        }
-        thread["goal"] = goal["goal"].clone();
+            resolved_goal
+        };
+        thread["goal"] = resolved_goal;
         // 用户要求 Codex 任意历史轮次可编辑；逐条标记由 history 提供，不能再只暴露最后一条。
         thread["capabilities"]["messageEdit"] = json!(true);
         thread["capabilities"]["messageEditHistory"] = json!(true);
@@ -814,7 +826,8 @@ impl CodexHarness {
                 "itemsComplete":page.next_cursor.is_none(),"itemsNextCursor":page.next_cursor,
                 "newestSnapshotItemId":page.newest_snapshot_item_id,"pageLimit":HISTORY_ITEM_PAGE_LIMIT,"transcriptEvents":[]});
             let history=self.projection.read().await.history(id, history, false);
-            return Ok(self.compaction_history_details(id,history,item_cursor.is_none()).await);
+            let history=self.compaction_history_details(id,history,item_cursor.is_none()).await;
+            return Ok(self.apply_goal_history_events(id, history, false, item_cursor.is_none(), subagent).await);
         }
         let page = self
             .runtime
@@ -857,7 +870,8 @@ impl CodexHarness {
             "turnOrder":"desc","itemOrder":"asc","turnsPageComplete":true,
             "turnsComplete":next_cursor.is_none(),"itemsPaginationByTurnId":pagination,"transcriptEvents":[]});
         let history=self.projection.read().await.history(id,history,cursor.is_none());
-        Ok(self.compaction_history_details(id,history,true).await)
+        let history=self.compaction_history_details(id,history,true).await;
+        Ok(self.apply_goal_history_events(id, history, cursor.is_none(), true, subagent).await)
     }
 
     async fn history_items_page(

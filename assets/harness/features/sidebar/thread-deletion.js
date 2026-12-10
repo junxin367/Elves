@@ -6,7 +6,7 @@ import { notice } from "../../ui/notice.js";
 import {
   loadSidebar, mutate, renderApprovals, renderSidebar, showWelcome, updateComposer
 } from "../../core/actions.js";
-import { cancelPaneOptimizationsForThread, readMainSessionState } from "../../core/pane-registry.js";
+import { cancelPaneOptimizationsForThread, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { busy, connected, session, sidebar, stopping } from "../../core/state.js";
 import { readCache, recoveryStore, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
@@ -26,7 +26,7 @@ import { persistGoalComposerRecoveries } from "../goal/composer.js";
 import {
   goalComposerAction, goalComposerRecoveries, goalEditDraft, goalEditDraftFor, goalEditPending,
   goalEditPendingFor, goalRecordThreadId, setGoalEditDraft, setGoalEditDraftFor,
-  setGoalEditPending, setGoalEditPendingFor, stopGoalLiveTimer
+  setGoalEditPending, setGoalEditPendingFor, stopGoalLiveTimer, stopGoalLiveTimerFor
 } from "../goal/state.js";
 import { readMarkRequests } from "../messages/user-content.js";
 import { clearSentMessageDisplays } from "../queue/sent-display.js";
@@ -68,13 +68,16 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
     if (activeSide && parentId && !threadDeleted(parentId) && typeof returnToParentSession === "function") {
       // 手机/Android 整页正在查看侧边时被关闭或单删：优先退回所属父会话并保留提示，绝不抢占跳进「新建会话」页。
       if (typeof relatedBackPending === "undefined" || !relatedBackPending) {
-        stopGoalLiveTimer();
+        if (typeof stopGoalLiveTimerFor === "function") stopGoalLiveTimerFor(typeof getMainPaneRef === "function" ? getMainPaneRef("goalArea") : null);
+        else stopGoalLiveTimer();
         const isAgy = typeof antigravityThreadId === "function" && antigravityThreadId(id);
         notice(isAgy ? "此侧边会话已关闭或删除" : "此侧边会话已删除");
         void returnToParentSession();
       }
     } else {
-      stopGoalLiveTimer(); showWelcome();
+      if (typeof stopGoalLiveTimerFor === "function") stopGoalLiveTimerFor(typeof getMainPaneRef === "function" ? getMainPaneRef("goalArea") : null);
+      else stopGoalLiveTimer();
+      showWelcome();
     }
   }
   // showWelcome 会先保存当前草稿；永久删除后再清理，避免把草稿重新留在内存。

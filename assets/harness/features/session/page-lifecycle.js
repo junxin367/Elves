@@ -17,6 +17,7 @@ import { stopCatalogRefresh } from "../composer/skill-catalog.js";
 import { refreshCachedCatalogs } from "../composer/skills.js";
 import { flushPendingTranscriptPersists, rememberTranscript } from "../conversation/transcript.js";
 import { stopGoalLiveTimer, syncGoalLiveTimer } from "../goal/state.js";
+import { resumePendingGoalEditReceipts } from "../goal/status.js";
 import { stopActivityTimer, syncActivityTimer } from "../messages/activity-state.js";
 import { drainPendingNotificationOpen } from "../notifications.js";
 import { finishQueueDrag } from "../queue/queue.js";
@@ -129,6 +130,7 @@ function resumePage({ fromVisibility = false } = {}) {
     stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: false, immediate: true });
     return;
   }
+  if (typeof resumePendingGoalEditReceipts === "function") resumePendingGoalEditReceipts();
   ensureStream({ suppressErrors: wasLeaving });
   void withRecoveryErrorSilence(() => refreshConnectedSession())
     .catch(() => {}).finally(drainPendingNotificationOpen);
@@ -476,6 +478,7 @@ export function installPageLifecycle() {
       stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: false, immediate: true });
       return;
     }
+    if (typeof resumePendingGoalEditReceipts === "function") resumePendingGoalEditReceipts();
     retryConnectionRecovery({ suppressStreamErrors: true });
   });
   window.addEventListener("pagehide", () => { resumedFromLeaveVisible = false; syncPageHiddenAttribute(true); suspendPage(); });

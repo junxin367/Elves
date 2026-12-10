@@ -908,6 +908,15 @@ impl Conversation {
         if !skip_timestamps {
             crate::service_history::project_message_timestamps(&mut value);
         }
+        // 兼容已落盘的存量旧 AGY 轮次：非运行态轮次在展示投影出口剥离遗留哨兵并补齐 `goalCompleted` 事件项。
+        if turn["status"] != "inProgress" {
+            let duration_source = if is_local_turn(turn) {
+                "calculated"
+            } else {
+                "observed"
+            };
+            turn_sync::project_turn_goal_completion(&mut value, None, None, duration_source);
+        }
         value
     }
 
@@ -1218,7 +1227,7 @@ impl Conversation {
             && !self.goal.is_null()
             && self.goal["status"] == "active"
         {
-            self.goal.clone()
+            turn_sync::normalize_active_antigravity_goal(&self.goal)
         } else {
             Value::Null
         };

@@ -491,46 +491,41 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
 
 
 test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即高亮且核心读抢先发、隐藏侧边停轮询与旧菜单取消", async () => {
-  // 1) StreamTextPacer feedStreamText + scheduleStreamItemUpdate：已挂载流式正文走局部更新，不置位 messageFrame；折叠态思考不触发重绘。
+  // 1) StreamTextPacer feedStreamText + scheduleStreamItemUpdateFor：已挂载流式正文走局部更新，不触发全量重绘；折叠态思考不触发重绘。
   const pacer = await import("../../assets/harness/features/conversation/stream-pacer.js");
   pacer.clearStreamPacer();
   const seeded = pacer.syncStreamText("turn-1:msg-1", "你好", { running: true });
   assert.equal(seeded.streaming, true);
   let scheduleFullCount = 0;
+  const pendingQueued = new Map();
   const renderedItems = new Map();
   const msgNode = { isConnected: true, tagName: "ARTICLE" };
   const foldReasonNode = { isConnected: true, tagName: "DETAILS", open: false, _toolOutputItem: null };
   renderedItems.set("turn-1:msg-1", { item: { id: "msg-1", type: "agentMessage", text: "你好" }, node: msgNode });
   renderedItems.set("turn-1:reason-1", { item: { id: "reason-1", type: "reasoning", content: ["初始"] }, node: foldReasonNode });
-  const hvCtx = rawVm.createContext({
+  const pane = {
+    disposed: false,
+    visible: true,
     renderedItems,
-    messageFrame: null,
-    setMessageFrame() { scheduleFullCount++; },
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame() {},
-    selectedId: "t1",
-    selectionVersion: 1,
+    streamKeyPrefix: "",
+    scheduleMessages() { pendingQueued.clear(); scheduleFullCount++; },
+    schedulePendingStreamItem(key, item) { pendingQueued.set(key, item); },
+  };
+  const hvCtx = rawVm.createContext({
     feedStreamText: pacer.feedStreamText,
     textContent: item => item.text || "",
-    renderMessages() { scheduleFullCount++; },
-    renderItem() {},
-    $: () => null,
-    followMessages: true,
-    composerScroll: null,
-    setHistoryScrollTop() {},
-    updateScrollControl() {},
   });
   wiredVm.runInContext(
-    sourceSection("let pendingStreamItemFrame = null;", "function flushStreamingTick("),
+    sourceSection("function scheduleStreamItemUpdateFor(", "function flushStreamingTick("),
     hvCtx,
   );
   const nextMsg = { id: "msg-1", type: "agentMessage", text: "你好世界，流式增量更新" };
-  hvCtx.scheduleStreamItemUpdate("turn-1", nextMsg);
-  assert.equal(scheduleFullCount, 0, "流式正文 delta 命中 feedStreamText 时绝不得置位 messageFrame 击穿局部快路径");
+  hvCtx.scheduleStreamItemUpdateFor(pane, "turn-1", nextMsg);
+  assert.equal(scheduleFullCount, 0, "流式正文 delta 命中 feedStreamText 时绝不得触发全量重绘击穿局部快路径");
   assert.strictEqual(renderedItems.get("turn-1:msg-1").item, nextMsg, "缓存项引用须同步更新为最新原文对象");
 
   const nextReason = { id: "reason-1", type: "reasoning", content: ["初始", "更多思考"] };
-  hvCtx.scheduleStreamItemUpdate("turn-1", nextReason);
+  hvCtx.scheduleStreamItemUpdateFor(pane, "turn-1", nextReason);
   assert.equal(scheduleFullCount, 0, "折叠态思考收到 delta 不得触发全量重绘");
   assert.strictEqual(foldReasonNode._toolOutputItem, nextReason, "折叠态须同步 _toolOutputItem 以便用户点开即看最新全文");
   // 回退路径保护：当 feedStreamText 返回 false（如 prefers-reduced-motion）或展开态命令被同帧 scheduleMessages() 抢占时，
@@ -539,14 +534,15 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
   const openCmdNode = { isConnected: true, tagName: "DETAILS", open: true, _toolOutputItem: oldCmd };
   renderedItems.set("turn-1:cmd-1", { item: oldCmd, node: openCmdNode });
   const nextCmd = { id: "cmd-1", type: "commandExecution", aggregatedOutput: "line1\nline2\n" };
-  hvCtx.scheduleStreamItemUpdate("turn-1", nextCmd);
+  hvCtx.scheduleStreamItemUpdateFor(pane, "turn-1", nextCmd);
+  assert.equal(pendingQueued.get("turn-1:cmd-1"), nextCmd, "展开态命令应进入合帧队列");
   assert.strictEqual(renderedItems.get("turn-1:cmd-1").item, oldCmd, "展开态命令在 RAF 实际渲染前不得提前覆盖 cached.item");
-  hvCtx.scheduleMessages();
+  pane.scheduleMessages();
   assert.strictEqual(renderedItems.get("turn-1:cmd-1").item, oldCmd, "同帧被 scheduleMessages() 抢占取消后 cached.item 仍须保留旧引用以便全量重绘");
   const unseededMsg = { id: "msg-2", type: "agentMessage", text: "旧文本" };
   renderedItems.set("turn-1:msg-2", { item: unseededMsg, node: { isConnected: true, tagName: "ARTICLE" } });
   const updatedUnseeded = { id: "msg-2", type: "agentMessage", text: "新文本" };
-  hvCtx.scheduleStreamItemUpdate("turn-1", updatedUnseeded);
+  hvCtx.scheduleStreamItemUpdateFor(pane, "turn-1", updatedUnseeded);
   assert.strictEqual(renderedItems.get("turn-1:msg-2").item, unseededMsg, "feedStreamText 未接管回退全量渲染时不得提前覆写 cached.item");
   pacer.clearStreamPacer();
 

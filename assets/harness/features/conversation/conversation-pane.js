@@ -6,14 +6,14 @@
 
 import {
   clearScrollShrinkBuffer, createWidthScrollAnchor, decayScrollShrinkBufferOnUserScroll,
-  getScrollShrinkBufferPx, noteScrollShrinkBaseline, settleScrollAfterContentChange, withStableMessageLayout
+  getScrollShrinkBufferPx, withStableMessageLayout
 } from "../../markdown.js";
 import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { sessionStatusPresentation } from "../../session-status.js";
 import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import {
-  attachDelegatedScrollFollow, createAutoFollowScroller, isElementLayoutHidden,
+  attachDelegatedScrollFollow, createAutoFollowScroller,
   isElementLayoutVisible, markTrackedScrollersHiddenIn, restoreTrackedScrollersIn
 } from "../../ui/scroll-follow.js";
 import { createStateBlock } from "../../ui/state-block.js";
@@ -28,8 +28,8 @@ import { sendSyncSatisfied } from "../composer/send-state.js";
 import { skillScopeKey } from "../composer/skill-catalog.js";
 import { replaceAsyncQuestions, replaceBlockingRequests } from "../approval-state.js";
 import { localFileReferenceActions } from "../local-files.js";
+import { syncGoalLiveTimer } from "../goal/state.js";
 import { registerActivityMap, unregisterActivityMap } from "../messages/activity-state.js";
-import { renderItem } from "../messages/items.js";
 import { transcriptModelName } from "../messages/item-presentation.js";
 import { abortMessageImageRefreshes, markdownRenderVersion } from "../messages/media-state.js";
 import { resolvePendingFileReferencesInRoot } from "../messages/media.js";
@@ -44,7 +44,9 @@ import { releasePaneSidePresence, syncPaneSidePresence } from "../session/side-p
 import { sidebarAttentionState } from "../sidebar/list-state.js";
 import { compactionLocked } from "./compaction.js";
 import { visibleMessageAnchor } from "./history-state.js";
-import { flushStreamingTickFor, renderMessages, scheduleStreamItemUpdateFor } from "./history-view.js";
+import {
+  flushPendingStreamItemsFor, flushStreamingTickFor, renderMessages, scheduleStreamItemUpdateFor
+} from "./history-view.js";
 import { cloneTurnsMap, getLiveThreadStore, pruneLiveThreadStores, removeLiveThreadStore } from "./live-store.js";
 import { beginReceiptActivity, syncReceiptNotices } from "./receipt-context.js";
 import {
@@ -456,43 +458,15 @@ export function createSessionPanel({
     }
     const entries = [...pendingStreamItems.entries()];
     pendingStreamItems.clear();
-    const following = state.followMessages && !(callbacks.isComposerCollapsed?.() === true);
-    const oldTop = messagesEl.scrollTop;
-    const shrinkBaseline = following ? noteScrollShrinkBaseline(messagesEl) : null;
-    let needsFullRender = false;
-    const itemCtx = { mode: paneMode, threadId: currentThreadId(), streamKeyPrefix, markdownOptions, pane };
-    for (const [key, nextItem] of entries) {
-      const cached = state.renderedItems.get(key);
-      if (!cached || !cached.node?.isConnected) {
-        needsFullRender = true;
-        break;
-      }
-      const nextNode = renderItem(nextItem, cached.node, cached.inActivity, cached.running, key, itemCtx);
-      if (nextNode !== cached.node) {
-        needsFullRender = true;
-        break;
-      }
-      cached.item = nextItem;
-      if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = nextItem;
-    }
-    if (needsFullRender) {
-      doRenderMessages(true);
-      return;
-    }
-    const hiddenByLayout = isElementLayoutHidden(messagesEl);
-    if (!hiddenByLayout) {
-      let scrollMutated = false;
-      if (following) scrollMutated = settleScrollAfterContentChange(messagesEl, shrinkBaseline, { follow: true, allowAbsorb: true });
-      widthAnchor?.noteProgrammaticScroll?.(messagesEl, oldTop, { force: scrollMutated });
-      if (scrollMutated || Math.abs(messagesEl.scrollTop - oldTop) >= 0.5) {
-        state.historyScrollTop = messagesEl.scrollTop;
-      }
-      updateScrollControl();
-    }
+    flushPendingStreamItemsFor(buildRenderContext(), entries);
   }
 
   function schedulePendingStreamItem(key, item) {
     if (disposed || !visible || messageFrame != null) return;
+    if (typeof requestAnimationFrame !== "function") {
+      doRenderMessages(true);
+      return;
+    }
     pendingStreamItems.set(key, item);
     if (pendingStreamFrame != null) return;
     pendingStreamFrame = requestAnimationFrame(flushPendingStreamItems);
@@ -722,7 +696,6 @@ export function createSessionPanel({
     },
     onRenderGoalStatus: () => {
       composerController?.renderGoalStatus?.();
-      callbacks.onRenderGoalStatus?.();
     },
     onRenderQueueArea: () => composerController?.renderQueueArea?.(),
     onQueueSnapshotApplied: detail => {
@@ -2285,6 +2258,8 @@ export function createSessionPanel({
         visible = false;
         dataController.stopPolling();
         clearPendingStreamItems();
+        // 隐藏面板时清空该面板的 StreamTextPacer 陈旧游标，避免切回标签后大段重播打字机或终态闪回退字。
+        clearStreamPacer(streamKeyPrefix);
         if (messageFrame != null && typeof cancelAnimationFrame === "function") {
           cancelAnimationFrame(messageFrame);
           messageFrame = null;
@@ -2311,7 +2286,7 @@ export function createSessionPanel({
       const savedScrollTop = state.historyScrollTop;
       const restoreAnchor = state.savedAnchor || (!state.followMessages && scope && id ? getLiveThreadStore(scope, id)?.anchor || null : null);
       dataController.pullStateFromLiveStore();
-      seedStreamPacerFromTurns(state.turns, streamKeyPrefix);
+      seedStreamPacerFromTurns(state.turns, streamKeyPrefix, state.renderedItems);
       composerController?.onVisible?.();
       doRenderMessages(state.pendingScrollKeep);
       restoreViewportScroll({ anchor: restoreAnchor, scrollTop: savedScrollTop, force: true });
@@ -2335,10 +2310,12 @@ export function createSessionPanel({
       if (!target) {
         captureViewportHidden();
         workspaceVisible = false;
+        syncGoalLiveTimer();
         return;
       }
       workspaceVisible = true;
       if (visible) restoreViewportScroll({ force: true });
+      syncGoalLiveTimer();
     },
     dispose({ sync = true } = {}) {
       if (disposed) return;

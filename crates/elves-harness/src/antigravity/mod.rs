@@ -61,7 +61,7 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 //  v9 补齐外部本地转录用户消息附带图片元数据的记录与编辑保留校验，
 //  v10 补齐托管轮次 collabAgentToolCall 子智能体身份与状态从本地转录回填）。
 // v12 重新投影原生后台计时器、进度与子代理唤醒，区分父轮收尾与后台等待。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 12;
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 13;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -134,7 +134,7 @@ fn error(code: u16, message: impl Into<String>) -> anyhow::Error {
 
 pub(crate) fn api_error(failure: anyhow::Error) -> anyhow::Error {
     if failure.downcast_ref::<ApiError>().is_some() {
-        failure
+        crate::sanitize_backend_api_error(failure)
     } else {
         ApiError::new(503, format!("Antigravity ACP 操作失败：{failure}")).into()
     }

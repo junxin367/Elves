@@ -458,6 +458,12 @@ impl CodexHarness {
                     if data.generation_timings.get(id).is_some_and(|timing| removed.contains(&timing.turn_id)) {
                         data.generation_timings.remove(id);
                     }
+                    if let Some(rows) = data.goal_completions.get_mut(id) {
+                        rows.retain(|row| row["turnId"].as_str().is_none_or(|tid| !removed.iter().any(|r| r == tid)));
+                        if rows.is_empty() {
+                            data.goal_completions.remove(id);
+                        }
+                    }
                     let paused_legacy = if let Some(reason) = data
                         .queue_gates
                         .get(id)

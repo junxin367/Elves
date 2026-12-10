@@ -3072,7 +3072,7 @@ test("切会话零加载与首读防三段闪烁：冷启动 SSE 握手中不闪
     replaceTranscriptEvents() {}, renderMessages() {},
   });
   wiredVm.runInContext(
-    loaded.section("function legacySentDisplayTurn(", "function orderClaudeHistoryTurns(") + "\n" + loaded.section("function restoreTranscript("),
+    loaded.section("function legacySentDisplayTurn(", "function orderClaudeHistoryTurns(") + "\n" + loaded.section("function restoreTranscriptViewport("),
     context
   );
 
@@ -3504,7 +3504,7 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
     });
     wiredVm.runInContext(
       loaded.section("function legacySentDisplayTurn(", "function orderClaudeHistoryTurns(")
-      + "\n" + loaded.section("function restoreTranscript(")
+      + "\n" + loaded.section("function restoreTranscriptViewport(")
       + "\n" + loaded.section("function mergeHistoryTurn(", "async function reloadThread("),
       context
     );
@@ -3591,7 +3591,7 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
     });
     wiredVm.runInContext(
       loaded.section("function legacySentDisplayTurn(", "function orderClaudeHistoryTurns(")
-      + "\n" + loaded.section("function restoreTranscript("),
+      + "\n" + loaded.section("function restoreTranscriptViewport("),
       context
     );
 

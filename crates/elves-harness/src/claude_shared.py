@@ -2201,7 +2201,8 @@ class NativeSession:
                     absorbed = queued_human_prompt(attachment)
                     if attachment.get("type") == "goal_status":
                         row = {**row, "attachment": {key: attachment[key] for key in
-                               ("type", "condition", "met", "sentinel", "reason") if key in attachment}}
+                               ("type", "condition", "met", "sentinel", "reason", "tokens", "iterations", "durationMs")
+                               if key in attachment}}
                     elif absorbed is not None:
                         # 原版执行中吸收用户排队/引导消息时记为附件；它已实际接收，必须关联原消息并清掉排队残留。
                         # 行自己的 uuid 是 CLI 新生成的，网页发送帧的 UUID 只在 source_uuid 里，随行保留供读取器对账；

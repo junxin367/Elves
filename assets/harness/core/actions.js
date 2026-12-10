@@ -31,7 +31,6 @@ export function receive(...args) { return run("receive", args); } // features/co
 export function reconnectChangedAuthorization(...args) { return run("reconnectChangedAuthorization", args); } // features/session/lifecycle.js
 export function reloadThread(...args) { return run("reloadThread", args); } // features/conversation/history.js
 export function renderApprovals(...args) { return run("renderApprovals", args); } // features/approvals.js
-export function renderGoalStatus(...args) { return run("renderGoalStatus", args); } // features/goal/status.js
 export function renderItem(...args) { return run("renderItem", args); } // features/messages/items.js
 export function renderMessages(...args) { return run("renderMessages", args); } // features/conversation/history-view.js
 export function renderQueueArea(...args) { return run("renderQueueArea", args); } // features/queue/queue.js

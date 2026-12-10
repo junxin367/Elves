@@ -48,7 +48,7 @@ import {
   setSuppressAutomaticNewChat, syncNewChatHash, syncThreadHash, welcomeNode
 } from "./selection-state.js";
 import { rememberTranscript, resetMessages } from "./transcript.js";
-import { setSelectedGoal, stopGoalLiveTimer } from "../goal/state.js";
+import { setSelectedGoal, stopGoalLiveTimer, stopGoalLiveTimerFor } from "../goal/state.js";
 import { cancelMessageEdit } from "../messages/message-edit.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { applyQueueRead } from "../queue/queue.js";
@@ -222,7 +222,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     } else if (relatedParentDeleted) {
       // 从只读子智能体/侧边整页返回已被删除的父会话时，主动退出关联视图回欢迎页，避免停留在孤立子视图。
       applyThreadDeletion(id);
-      stopGoalLiveTimer();
+      if (typeof stopGoalLiveTimerFor === "function") stopGoalLiveTimerFor(typeof getMainPaneRef === "function" ? getMainPaneRef("goalArea") : null);
+      else stopGoalLiveTimer();
       showWelcome({ clearHash: true });
     }
     return;
@@ -258,7 +259,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   }
   // 仅在真正切换会话或视图时推进 relatedSelectionVersion，避免退出动画期间再次点击同会话误取消已预发的 /api/read/thread。
   const navigationVersion = setRelatedSelectionVersion(relatedSelectionVersion + 1);
-  stopGoalLiveTimer();
+  if (typeof stopGoalLiveTimerFor === "function") stopGoalLiveTimerFor(typeof getMainPaneRef === "function" ? getMainPaneRef("goalArea") : null);
+  else stopGoalLiveTimer();
   cancelMessageEdit({ focus: false });
   closePopup();
   rememberDraft();

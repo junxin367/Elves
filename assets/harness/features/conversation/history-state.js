@@ -16,6 +16,12 @@ export let recentHistoryPage = null;
 export function setRecentHistoryPage(value) { return recentHistoryPage = value; }
 export let messageFrame = null;
 export function setMessageFrame(value) { return messageFrame = value; }
+// 单一真源：正文事件行白名单（transcript-events 与 live-store 共用，避免多处手写漂移且零循环依赖）。
+export const transcriptEventTypes = new Set(["modelChanged", "modelRerouted", "contextCompaction", "goalCompleted",
+  "backgroundTaskContinuation", "claudeTaskNotification", "claudeLocalCommand", "claudeNotice"]);
+export const storedTranscriptEventTypes = new Set(
+  [...transcriptEventTypes].filter(type => type !== "claudeTaskNotification" && type !== "backgroundTaskContinuation")
+);
 // 场景 04b：已有会话中因鉴权失效、未登录或 CLI 启动/退出失败导致发送直接被拒时，
 // 在当前会话末尾内联显示与终态错误一致的无边框错误提示（按授权作用域隔离，切会话/删会话/登出/新轮开始时清除）。
 const threadInlineErrors = new Map();

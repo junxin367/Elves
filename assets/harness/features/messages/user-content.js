@@ -1,5 +1,6 @@
 // 用户消息内容：原生用户请求的展示文本、复制文本、消息内 Skill 与可见消息已读标记。
 
+import { stripGoalSentinelForDisplay } from "../../markdown.js";
 import { COMMAND_SKILL_NAME_RE, canonicalSkillPathKey, resolveMessageSkillPath } from "../../skill-path.js";
 import { loadPaneSkillChoices, loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
@@ -115,7 +116,12 @@ export function messageEditText(item) {
     : display.text;
 }
 export function messageCopyText(item) {
-  if (item.type !== "userMessage") return textContent(item).replace(/\uE200[^\uE201]*\uE201/g, "");
+  if (item.type !== "userMessage") {
+    return stripGoalSentinelForDisplay(
+      textContent(item).replace(/\uE200[^\uE201]*\uE201/g, ""),
+      { streaming: false }
+    );
+  }
   const display = userDisplayContent(item);
   if (display.questionReplies) {
     return display.questionReplies.map(reply => `${reply.question.trim()}\n${reply.answer}`).join("\n\n");

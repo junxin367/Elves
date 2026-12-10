@@ -7,12 +7,11 @@ import {
   appearance, liveThreadCacheDefault, liveThreadCacheMax, liveThreadCacheMin
 } from "../appearance/theme.js";
 import { isProtectedLiveThread } from "../../core/pane-registry.js";
-import { completedItem } from "./history-state.js";
+import { completedItem, storedTranscriptEventTypes } from "./history-state.js";
 import { evaluateQueueSnapshot, getSessionLeaseCount, isVersionedQueueSnapshot } from "./session-model.js";
 
 const stores = new Map();
 const MAX_PARKED_TURNS = 24;
-const storedTranscriptEventTypes = new Set(["modelChanged", "modelRerouted", "contextCompaction", "claudeLocalCommand", "claudeNotice"]);
 
 export function currentLiveThreadLimit() {
   const raw = appearance?.liveThreadCacheLimit;
@@ -59,6 +58,7 @@ export function isFingerprintItemCompleted(item, turnTerminal = false) {
   if (item.remoteItemCompleted === true
       || isTerminalStatusType(status)
       || (typeof item.completedAtMs === "number" && Number.isFinite(item.completedAtMs))
+      || item.type === "goalCompleted"
       || (item.type === "contextCompaction" && item.completed === true)) {
     return true;
   }
@@ -140,7 +140,9 @@ function normalizeTranscriptEventsMap(input) {
   for (const entry of entries) {
     const item = entry?.item;
     if (typeof entry?.turnId !== "string" || typeof item?.id !== "string"
-        || !storedTranscriptEventTypes.has(item.type)) continue;
+        || !(typeof storedTranscriptEventTypes !== "undefined"
+          ? storedTranscriptEventTypes.has(item.type)
+          : ["modelChanged", "modelRerouted", "contextCompaction", "goalCompleted", "claudeLocalCommand", "claudeNotice"].includes(item.type))) continue;
     result.set(`${entry.turnId}:${item.id}`, {
       turnId: entry.turnId,
       item,

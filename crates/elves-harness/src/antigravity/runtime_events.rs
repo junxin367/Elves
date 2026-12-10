@@ -973,24 +973,72 @@ impl Antigravity {
                 .rposition(|t| t["id"].as_str() == Some(turn_id.as_str()))
                 .or_else(|| c.turns.len().checked_sub(1));
             let mut paused_for_error = false;
+            let goal_objective = c.goal["objective"].as_str().map(str::to_owned);
+            let passive_goal_cleared = if !c.goal.is_null() {
+                c.goal = Value::Null;
+                true
+            } else {
+                false
+            };
             if let Some(idx) = target_idx
                 && let Some(turn) = c.turns.get_mut(idx)
             {
                 let actual_turn_id = turn["id"].clone();
                 let actual_turn_id_str = actual_turn_id.as_str().unwrap_or("passive").to_owned();
                 let mut interrupted_item_id: Option<String> = None;
-                // 退出回空闲并落盘前统一收尾所有非子代理的残留进行中条目，绝不将进行中卡片留在已空闲轮次中。
-                for item in finalize_lingering_passive_items(turn, now, &c.native_id) {
+                // 先定稿残留进行中条目（但不急着广播原始含哨兵正文），再统一剥离目标哨兵并推送干净条目与 goalCompleted。
+                let mut finalized_items = finalize_lingering_passive_items(turn, now, &c.native_id);
+                let goal_proj = turn_sync::project_turn_goal_completion(
+                    turn,
+                    goal_objective.as_deref(),
+                    Some(now),
+                    "observed",
+                );
+                let mut emitted_ids = std::collections::HashSet::new();
+                for item in finalized_items.drain(..) {
                     if item["status"] == "interrupted" && interrupted_item_id.is_none() {
                         interrupted_item_id = item["id"]
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned);
                     }
+                    let item_id = item["id"].as_str().unwrap_or_default().to_owned();
+                    let replacement = goal_proj
+                        .updated_items
+                        .iter()
+                        .chain(goal_proj.removed_items.iter())
+                        .find(|cand| cand["id"].as_str() == Some(item_id.as_str()))
+                        .cloned()
+                        .unwrap_or(item);
+                    if !item_id.is_empty() {
+                        emitted_ids.insert(item_id);
+                    }
+                    let clean = decorate_emitted_item(thread_id, &c.native_id, replacement);
+                    events.push(json!({
+                        "method": "item/updated",
+                        "params": { "threadId": thread_id, "turnId": actual_turn_id, "item": clean }
+                    }));
+                }
+                // 补发已定稿但本次被剥离/清空哨兵的助手消息，防止前端残留原始注释或空白气泡。
+                for item in goal_proj
+                    .updated_items
+                    .into_iter()
+                    .chain(goal_proj.removed_items.into_iter())
+                {
+                    let item_id = item["id"].as_str().unwrap_or_default();
+                    if !item_id.is_empty() && emitted_ids.contains(item_id) {
+                        continue;
+                    }
                     let clean = decorate_emitted_item(thread_id, &c.native_id, item);
                     events.push(json!({
                         "method": "item/updated",
                         "params": { "threadId": thread_id, "turnId": actual_turn_id, "item": clean }
+                    }));
+                }
+                if let Some(goal_item) = goal_proj.goal_item {
+                    events.push(json!({
+                        "method": "item/completed",
+                        "params": { "threadId": thread_id, "turnId": actual_turn_id, "item": goal_item }
                     }));
                 }
                 // 被动唤醒以实时 ACP 错误项、被强行中断的运行中工具或意外断连异常收尾时，
@@ -1027,6 +1075,12 @@ impl Antigravity {
                 && let Ok(_gate) = self.lifecycle_gate.try_read()
             {
                 let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+            }
+            if passive_goal_cleared {
+                events.push(json!({
+                    "method": "thread/goal/cleared",
+                    "params": { "threadId": thread_id }
+                }));
             }
             events.push(json!({
                 "method": "thread/status/changed",

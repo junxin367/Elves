@@ -2,6 +2,7 @@
 
 import { pageLeaving, session } from "../../core/state.js";
 import { formatDurationMs } from "../../format.js";
+import { stripGoalSentinelForDisplay } from "../../markdown.js";
 import { genericToolPresentation, reasoningPreviewText } from "./item-presentation.js";
 import { skillReadInfo } from "./tool-info.js";
 import { textContent } from "./user-content.js";
@@ -25,7 +26,7 @@ export function finalMessageIndex(turn, { ignoreItem = null, running = turn.stat
   let trailingCompletedWork = false;
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index];
-    if (item.type === "contextCompaction") continue;
+    if (item.type === "contextCompaction" || item.type === "goalCompleted") continue;
     // 运行中的待生效引导固定在正文底部承接区，不打断上方慢步骤流式正文的 finalMessageIndex 判定。
     if (running && item.type === "userMessage" && item.pendingSteering === true) continue;
     if (typeof ignoreItem === "function" && ignoreItem(item)) continue;
@@ -33,7 +34,11 @@ export function finalMessageIndex(turn, { ignoreItem = null, running = turn.stat
     // 再由 history-view.js 将回复后的 error 项放在 afterFinalEvents 中紧随其后独占一行渲染。
     if (item.type === "error") continue;
     if (item.type === "agentMessage") {
-      if (!textContent(item).trim() || item.delivery === "async" || item.requestUserInputAsync != null) return -1;
+      const rawText = textContent(item);
+      const visibleText = (typeof stripGoalSentinelForDisplay === "function"
+        ? stripGoalSentinelForDisplay(rawText, { streaming: running }) : rawText).trim();
+      if (!visibleText) continue;
+      if (item.delivery === "async" || item.requestUserInputAsync != null) return -1;
       if (item.phase === "commentary") return -1;
       return !trailingCompletedWork || item.phase === "final_answer" ? index : -1;
     }
@@ -50,7 +55,12 @@ export function claudeTurnAwaitingStart(turn) {
   return typeof turn?._nativeUserId === "string" && !!turn._nativeUserId
     && turn.status === "pending" && turn._nativeDone !== true
     && (turn.items || []).some(item => item.type === "userMessage" && !item.remotePendingInput)
-    && !(turn.items || []).some(item => item.type === "agentMessage" && textContent(item).trim());
+    && !(turn.items || []).some(item => {
+      if (item.type !== "agentMessage") return false;
+      const rawText = textContent(item);
+      return (typeof stripGoalSentinelForDisplay === "function"
+        ? stripGoalSentinelForDisplay(rawText, { streaming: false }) : rawText).trim();
+    });
 }
 function activityTimestamp(value, milliseconds = false) {
   if (!Number.isFinite(value) || value <= 0) return null;
@@ -66,8 +76,13 @@ export function activityPresentation(turn, running, now = Date.now(), { passiveS
       : dialog ? "等待 Claude 本机确认" : "等待 Claude 开始";
     return { text: `已接收，${waiting}`, ticking: false, live: false };
   }
-  const final = (turn.items || []).findLast(item => item.type === "agentMessage" && item.phase === "final_answer"
-    && item.delivery !== "async" && item.requestUserInputAsync == null && textContent(item).trim());
+  const final = (turn.items || []).findLast(item => {
+    if (item.type !== "agentMessage" || item.phase !== "final_answer"
+        || item.delivery === "async" || item.requestUserInputAsync != null) return false;
+    const rawText = textContent(item);
+    return Boolean((typeof stripGoalSentinelForDisplay === "function"
+      ? stripGoalSentinelForDisplay(rawText, { streaming: running }) : rawText).trim());
+  });
   // Antigravity 原生被动唤醒复用旧终态末轮时，仅以本次被动唤醒起点 passiveStartedAtMs 计时，
   // 绝不沿用数小时前的旧 turnStartedAtMs 制造“已处理数小时”后瞬间回跳的错觉。
   const passiveRunning = running && turn.status !== "inProgress";

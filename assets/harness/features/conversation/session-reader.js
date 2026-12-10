@@ -518,6 +518,11 @@ export function createSessionDataController({
         }
       }
       syncAuthoritativeRequests(nextThread, threadId);
+      if (prevThread && Object.hasOwn(prevThread, "goal") && Object.hasOwn(liveStore.thread, "goal")
+          && JSON.stringify(prevThread.goal ?? null) !== JSON.stringify(nextThread.goal ?? null)) {
+        state.goalVersion = (state.goalVersion || 0) + 1;
+        state.notifiedGoal = nextThread.goal ?? null;
+      }
       state.thread = nextThread;
     }
     if (allowMetaOnly && !liveStore.hydrated) {
@@ -1609,6 +1614,7 @@ export function createSessionDataController({
     }
     if (method === "thread/goal/updated" || method === "thread/goal/cleared") {
       onRenderGoalStatus?.();
+      onUpdateComposer?.();
       return;
     }
     if (method === "thread/settings/updated") {

@@ -2047,7 +2047,16 @@ impl NativeSession {
                         let absorbed = queued_human_prompt(Some(&att));
                         if att.get("type").and_then(Value::as_str) == Some("goal_status") {
                             let mut slim = Map::new();
-                            for k in ["type", "condition", "met", "sentinel", "reason"] {
+                            for k in [
+                                "type",
+                                "condition",
+                                "met",
+                                "sentinel",
+                                "reason",
+                                "tokens",
+                                "iterations",
+                                "durationMs",
+                            ] {
                                 if let Some(v) = att.get(k) {
                                     slim.insert(k.to_owned(), v.clone());
                                 }

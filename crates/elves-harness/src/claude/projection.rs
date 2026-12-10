@@ -694,7 +694,82 @@ pub(super) fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -
         if tools::attach_local_output(&mut turns, row) {
             continue;
         }
-        if row["nativeControlOutput"].is_object() || row["attachment"]["type"] == "goal_status" {
+        if row["nativeControlOutput"].is_object() {
+            continue;
+        }
+        if row["attachment"]["type"] == "goal_status" {
+            // 用户要求（2026-12-09）：Claude 原生目标自动达成（非 sentinel 且 met=true）在会话流中投影为
+            // 统一 `goalCompleted` 事件行（方案 A）；手动 `/goal clear` 产生的 sentinel=true 记录仍跳过，绝不误报目标达成。
+            let att = &row["attachment"];
+            if att["sentinel"] == true || att["met"] != true {
+                continue;
+            }
+            let cond = att["condition"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            // 避免同一轮内连续重复写入的同目标 `met=true` 评估附件投影出多条重复的 `goalCompleted` 事件行。
+            let duplicate_in_last_turn = turns.last().is_some_and(|turn| {
+                turn["items"].as_array().is_some_and(|items| {
+                    items.iter().rev().any(|existing| {
+                        existing["type"] == "goalCompleted"
+                            && existing["backend"] == "claude"
+                            && existing["objective"].as_str() == cond
+                    })
+                })
+            });
+            if duplicate_in_last_turn {
+                continue;
+            }
+            let native_uuid = row["uuid"].as_str().unwrap_or_default();
+            let fallback_seq = turns.len();
+            let item_id = if native_uuid.is_empty() {
+                format!("claude-goal-{fallback_seq}")
+            } else {
+                format!("claude-goal-{native_uuid}")
+            };
+            let duration_ms = att["durationMs"]
+                .as_u64()
+                .or_else(|| {
+                    att["durationMs"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.round() as u64)
+                })
+                .filter(|&ms| ms > 0);
+            let item = crate::service_history::build_goal_completed_item(
+                crate::service_history::GoalCompletedSpec {
+                    id: item_id,
+                    backend: "claude",
+                    outcome: "completed",
+                    objective: cond,
+                    reason: att["reason"].as_str(),
+                    completed_at_ms: row["timestampMs"].as_u64(),
+                    duration_ms,
+                    duration_source: duration_ms.map(|_| "native"),
+                    tokens_used: att["tokens"].as_u64(),
+                    iterations: att["iterations"].as_u64(),
+                    goal_created_at: None,
+                },
+            );
+            let event_id = item["id"].as_str().unwrap_or_default().to_owned();
+            if let Some(turn) = turns.last_mut() {
+                turn["items"].as_array_mut().unwrap().push(item);
+            } else {
+                let turn_id = if native_uuid.is_empty() {
+                    format!("goal-{fallback_seq}")
+                } else {
+                    format!("goal-{native_uuid}")
+                };
+                turns.push(json!({
+                    "id": turn_id,
+                    "_nativeUserId": row["uuid"],
+                    "_nativeDone": true,
+                    "status": "completed",
+                    "itemsComplete": true,
+                    "items": [item],
+                }));
+            }
+            if !native_uuid.is_empty() {
+                native_positions.insert(native_uuid.to_owned(), (turns.len() - 1, event_id));
+            }
             continue;
         }
         if row["subtype"] == "compact_boundary" {

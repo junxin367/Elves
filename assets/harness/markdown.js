@@ -463,8 +463,92 @@ function autoCloseLineDelimiter(text, delim, initialInlineLength = null) {
   return `${trimmed}${suffix}${text.slice(trimmed.length)}`;
 }
 
-export function stabilizeStreamingMarkdown(text) {
+const GOAL_SENTINEL_RE = /<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/g;
+const GOAL_SENTINEL_WORDS = ["GOAL_COMPLETE", "GOAL_CANCELLED"];
+
+function isPartialGoalSentinelTail(rest) {
+  const s = rest.trimEnd();
+  if (!s.startsWith("<!")) return false;
+  if ("<!--".startsWith(s)) return true;
+  if (!s.startsWith("<!--")) return false;
+  const afterOpen = s.slice(4).replace(/^\s+/u, "");
+  if (!afterOpen) return true;
+  for (const word of GOAL_SENTINEL_WORDS) {
+    if (word.startsWith(afterOpen)) return true;
+    if (afterOpen.startsWith(word)) {
+      const afterWord = afterOpen.slice(word.length).replace(/^\s+/u, "");
+      if (!afterWord || "-->".startsWith(afterWord)) return true;
+    }
+  }
+  return false;
+}
+
+// 用户要求（2026-12-09）：Antigravity 原生 /goal 的 <!-- GOAL_COMPLETE --> / <!-- GOAL_CANCELLED -->
+// 在正文展示层剥离且流式吐字期间暂隐半截尾部，防止闪现裸注释；仅扫描围栏/缩进代码块与行内代码之外的正文，
+// 且仅在实际剥离或暂隐目标哨兵时裁剪尾部空行，绝不误改普通正文或示例代码。
+export function stripGoalSentinelForDisplay(text, { streaming = false } = {}) {
   const source = String(text ?? "");
+  if (!source || !source.includes("<!")) return source;
+  const lines = source.split("\n");
+  let openFence = null;
+  let inlineLength = null;
+  let strippedAny = false;
+  const out = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    const rawLine = lines[idx];
+    const wasFenced = openFence != null;
+    openFence = advanceFenceState(openFence, rawLine.trimStart());
+    if ((!wasFenced && openFence != null) || (openFence == null && !rawLine.trim())) {
+      inlineLength = null;
+    }
+    if (wasFenced || openFence != null || (inlineLength == null && /^(?: {4}|\t)/u.test(rawLine))) {
+      out.push(rawLine);
+      continue;
+    }
+    let cleaned = "";
+    let cursor = 0;
+    let i = 0;
+    let removedAny = false;
+    while (i < rawLine.length) {
+      if (rawLine[i] === "`") {
+        if (inlineLength == null && isEscapedAt(rawLine, i)) { i++; continue; }
+        const next = advanceInlineCode(rawLine, i, inlineLength);
+        inlineLength = next.openLength;
+        i = next.end;
+        continue;
+      }
+      if (inlineLength == null && rawLine[i] === "<" && rawLine[i + 1] === "!") {
+        const rest = rawLine.slice(i);
+        GOAL_SENTINEL_RE.lastIndex = 0;
+        const m = GOAL_SENTINEL_RE.exec(rest);
+        if (m && m.index === 0) {
+          cleaned += rawLine.slice(cursor, i);
+          i += m[0].length;
+          cursor = i;
+          removedAny = true;
+          strippedAny = true;
+          continue;
+        }
+        if (streaming && idx === lines.length - 1 && isPartialGoalSentinelTail(rest)) {
+          cleaned += rawLine.slice(cursor, i);
+          cursor = rawLine.length;
+          removedAny = true;
+          strippedAny = true;
+          break;
+        }
+      }
+      i++;
+    }
+    cleaned += rawLine.slice(cursor);
+    if (removedAny && !cleaned.trim()) continue;
+    out.push(removedAny ? cleaned.trimEnd() : cleaned);
+  }
+  if (!strippedAny) return source;
+  return out.join("\n").replace(/\n+$/u, "");
+}
+
+export function stabilizeStreamingMarkdown(text) {
+  const source = stripGoalSentinelForDisplay(text, { streaming: true });
   if (!source) return "";
   let out = source.replace(STREAM_INCOMPLETE_CITATION_RE, "");
   if (!out) return "";
