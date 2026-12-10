@@ -888,7 +888,7 @@ impl Antigravity {
             let mut cooldowns = self.auth_failure_cooldowns.lock().await;
             if let Some(entry) = cooldowns.get(&inst_id) {
                 if entry.at.elapsed() < auth_cooldown_ttl && entry.account_scope == account.scope {
-                    return Err(anyhow::anyhow!("{}", entry.error));
+                    return Err(ApiError::backend_auth_required(entry.error.clone()).into());
                 }
                 cooldowns.remove(&inst_id);
             }
@@ -910,10 +910,11 @@ impl Antigravity {
                 let init = client.initialize().await?;
                 // 先调用只读 session/list 确认已登录；未登录时会立即返回 -32000，不触发 authenticate 的交互式 OAuth 阻塞。
                 let _sessions = client.session_list().await?;
-                let auth = client
-                    .authenticate("oauth-personal")
-                    .await
-                    .unwrap_or(Value::Null);
+                let auth = match client.authenticate("oauth-personal").await {
+                    Ok(value) => value,
+                    Err(err) if acp::needs_login(&err) => return Err(err),
+                    Err(_) => Value::Null,
+                };
                 let mut tier = projection::extract_tier(&auth);
                 // 直接创建轻量临时 ACP 会话获取完整模型/思考深度/模式目录及 available_commands_update，
                 // 绝不对 session/list 中的任意桌面 App 历史会话调用 session/load（跨 app-data-dir 或外部占用会报 404 trajectory not found）。
@@ -1593,9 +1594,7 @@ impl Antigravity {
             }
             Err(failure) => {
                 let message = failure.to_string();
-                let auth_required = failure
-                    .downcast_ref::<ApiError>()
-                    .is_some_and(|e| e.code == 401);
+                let auth_required = acp::needs_login(&failure);
                 json!({
                     "ok": true,
                     "backend": "antigravity",
@@ -2063,8 +2062,29 @@ impl Antigravity {
                 return Ok(reply);
             }
             if let Some(native) = rejection {
-                return Ok(json!({"ok":true,"threadId":id,"clientUserMessageId":client_id,"confirmed":false,
-                    "state":"failed","deliveryState":"failed","code":native["statusCode"],"message":native["nativeMessage"]}));
+                let message = native["nativeMessage"]
+                    .as_str()
+                    .or_else(|| native["message"].as_str())
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("原生操作未完成");
+                let status_code = native["statusCode"].as_u64().map(|v| v as u16);
+                let backend_auth = native["backendAuthRequired"] == true
+                    || status_code == Some(401)
+                    || status_code == Some(crate::BACKEND_AUTH_REQUIRED_STATUS);
+                let mut reply = json!({
+                    "ok": true,
+                    "threadId": id,
+                    "clientUserMessageId": client_id,
+                    "confirmed": false,
+                    "state": "failed",
+                    "deliveryState": "failed",
+                    "code": if backend_auth { json!(crate::BACKEND_AUTH_REQUIRED_STATUS) } else { native["statusCode"].clone() },
+                    "message": message,
+                });
+                if backend_auth {
+                    reply["backendAuthRequired"] = json!(true);
+                }
+                return Ok(reply);
             }
         }
         Ok(fallback_state.unwrap())

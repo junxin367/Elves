@@ -129,6 +129,10 @@ fn extract_error_http_status_inner(error: &Value, depth: u8) -> Option<u16> {
     };
     for ptr in pointers {
         if let Some(code) = error.pointer(ptr).and_then(parse_http_status_value) {
+            // 424（BACKEND_AUTH_REQUIRED_STATUS）是 Elves 本地隔离码，不是真实上游 HTTP 状态码。
+            if *ptr != "/upstreamStatusCode" && code == crate::BACKEND_AUTH_REQUIRED_STATUS {
+                continue;
+            }
             return Some(code);
         }
     }
@@ -147,6 +151,12 @@ fn extract_error_http_status(error: &Value) -> Option<u16> {
 }
 
 fn is_rate_limit_error(error: &Value) -> bool {
+    if error["backendAuthRequired"] == true
+        || error["statusCode"].as_u64() == Some(crate::BACKEND_AUTH_REQUIRED_STATUS as u64)
+        || error["code"].as_u64() == Some(crate::BACKEND_AUTH_REQUIRED_STATUS as u64)
+    {
+        return false;
+    }
     let status = extract_error_http_status(error);
     if matches!(status, Some(400 | 401 | 402 | 403)) {
         return false;

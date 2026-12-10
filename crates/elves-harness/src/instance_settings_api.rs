@@ -1499,10 +1499,10 @@ async fn api_settings_inner(
             )
             .await
             .map_err(|err| {
-                ApiError::new(
-                    err.code,
-                    format!("原生 Codex API 配置已更新，但保存 Elves 实例偏好失败：{}", err.message),
-                )
+                err.with_message(format!(
+                    "原生 Codex API 配置已更新，但保存 Elves 实例偏好失败：{}",
+                    err.message
+                ))
             })?;
         } else {
             let (name, claude_cfg) = validate_claude_api_payload(&payload)?;
@@ -1564,10 +1564,10 @@ async fn api_settings_inner(
             )
             .await
             .map_err(|err| {
-                ApiError::new(
-                    err.code,
-                    format!("原生 Claude API 配置已更新，但保存 Elves 实例偏好失败：{}", err.message),
-                )
+                err.with_message(format!(
+                    "原生 Claude API 配置已更新，但保存 Elves 实例偏好失败：{}",
+                    err.message
+                ))
             })?;
         }
         state.controller.shared_settings.instance_settings_changed(

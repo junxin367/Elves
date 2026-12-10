@@ -78,6 +78,8 @@ use crate::codex_service::{ServiceDispatchGuard, ServiceDispatchPermit};
 use crate::settings::{RemoteAccessSettings, SettingsStore};
 
 mod account_profile;
+mod api_error;
+pub(crate) use api_error::{ApiError, BACKEND_AUTH_REQUIRED_STATUS, sanitize_backend_api_error};
 mod antigravity;
 mod background_tasks;
 mod browser;
@@ -307,7 +309,7 @@ impl HarnessAuthorization {
                 device.id == self.device.id
                     && constant_time_eq(&device.token_hash, &self.device.token_hash)
             }) {
-                return Err(ApiError::new(401, "Elves 本机授权已失效").into());
+                return Err(ApiError::device_unauthorized("Elves 本机授权已失效").into());
             }
             return Ok(HarnessDispatchPermit {
                 authorization: self.clone(),
@@ -323,7 +325,7 @@ impl HarnessAuthorization {
             .controller
             .access_key_snapshot()
             .await
-            .map_err(|_| ApiError::new(401, "设备授权无法确认，请重新连接"))?;
+            .map_err(|_| ApiError::device_unauthorized("设备授权无法确认，请重新连接"))?;
         self.controller.sync_access_key(&mut auth, key, locked);
         let current_key = auth.access_key.as_ref().map(|key| key.id.as_str());
         let current = auth
@@ -336,7 +338,7 @@ impl HarnessAuthorization {
                     && constant_time_eq(&device.token_hash, &self.device.token_hash)
                     && device.expires_at_ms > now_ms()
             })
-            .ok_or_else(|| ApiError::new(401, "设备授权已撤销或过期"))?;
+            .ok_or_else(|| ApiError::device_unauthorized("设备授权已撤销或过期"))?;
         let expires_at_ms = current.expires_at_ms;
         Ok(HarnessDispatchPermit {
             authorization: self.clone(),
@@ -398,7 +400,7 @@ impl HarnessDispatchPermit {
             return Err(ApiError::new(503, "远程访问服务已停止").into());
         }
         if self.expires_at_ms <= now_ms() {
-            return Err(ApiError::new(401, "设备授权已撤销或过期").into());
+            return Err(ApiError::device_unauthorized("设备授权已撤销或过期").into());
         }
         if let Some(action) = &self.authorization.write_action {
             if policy.read_only {
@@ -1982,63 +1984,11 @@ struct RequestTrustContext {
 }
 
 
-#[derive(Debug, Clone)]
-struct ApiError {
-    code: u16,
-    message: String,
-    outcome_unknown: bool,
-}
-
-impl std::fmt::Display for ApiError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ApiError {}
-
 fn authorization_error(error: anyhow::Error) -> ApiError {
     error
         .downcast_ref::<ApiError>()
         .cloned()
         .unwrap_or_else(|| ApiError::new(503, "无法确认当前访问权限，请重新连接"))
-}
-
-impl ApiError {
-    fn new(code: u16, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            outcome_unknown: false,
-        }
-    }
-
-    fn after_admission(mut self) -> Self {
-        self.outcome_unknown = true;
-        self.message =
-            "访问授权已失效，无法确认原操作结果。请勿重复发送，重新连接后请查看会话确认。".into();
-        self
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let mut payload = json!({"ok":false,"message":self.message});
-        if self.outcome_unknown {
-            payload["outcomeUnknown"] = json!(true);
-        } else {
-            // 用户要求明确未执行时不显示回执确认；与 execute 的 ApiError 判定保持一致，
-            // 503 等服务拒绝也携带未派发证据，不能让前端仅凭 HTTP 码误判为结果未知。
-            payload["notSent"] = json!(true);
-        }
-        let mut response = (
-            StatusCode::from_u16(self.code).unwrap_or(StatusCode::BAD_REQUEST),
-            Json(payload),
-        )
-            .into_response();
-        response.extensions_mut().insert(RejectReason(self.message));
-        response
-    }
 }
 
 // 拒绝原因随响应带给连接诊断：只记状态码时，反复出现的 403 无法区分是地址、来源还是凭证问题。

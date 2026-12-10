@@ -260,9 +260,11 @@ test("主侧共享输入区业务规则契约（composer-rules.js）：Fast、�
   assert.match(externalHolderLabelFor({ kind: "interactive", entrypoint: "cli", pid: 4321 }), /终端里打开的 claude.*PID 4321/);
   assert.match(externalHolderLabelFor({ kind: "bg", pid: 99 }), /后台任务.*PID 99/);
 
-  // 04b 内联发送失败分类：本地权限策略 403 不内联，服务端 502 / 401 鉴权失败内联
+  // 04b 内联发送失败分类：本地权限策略 403 不内联，服务端 502 / 401 / 424 下游 CLI 未登录内联
   assert.equal(classifyInlineSendFailure("send", "t1", { code: 403, message: "当前会话只读，无权发送" }).inline, false);
   assert.equal(classifyInlineSendFailure("send", "t1", { code: 502, message: "Bad Gateway" }).inline, true);
+  assert.equal(classifyInlineSendFailure("send", "t1", { code: 424, backendAuthRequired: true, message: "Please sign in" }).inline, true);
+  assert.equal(classifyInlineSendFailure("send", "t1", { code: 424, message: "" }).backendAuthRequired, true);
   assert.equal(classifyInlineSendFailure("setGoal", "t1", { code: 502, message: "Bad Gateway" }).inline, false);
 
   // Skill 上下文按后端隔离

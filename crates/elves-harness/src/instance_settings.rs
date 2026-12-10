@@ -2204,8 +2204,9 @@ async fn antigravity_settings(
     let mut catalog_unauthenticated = false;
     let catalog = match catalog_result {
         Some(Ok(value)) => Some(value),
+        Some(Err(failure)) if failure.is_device_auth() => return Err(failure),
         Some(Err(failure)) if section == "general" => {
-            if failure.code == 401 {
+            if failure.is_backend_auth_required() {
                 catalog_unauthenticated = true;
             }
             capability_error = format!("无法读取当前 Antigravity 实例模型目录：{}", failure.message);

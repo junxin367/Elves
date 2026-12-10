@@ -241,7 +241,7 @@ fn snapshot_from_result(
         Err(error) => NativeInstanceSnapshot {
             target,
             available: false,
-            error: Some(error.message),
+            error: Some(error.into_api_error().message),
             revision: String::new(),
             entries: BTreeMap::new(),
         },
@@ -327,13 +327,13 @@ async fn commit_permissions_save(
             Ok(()) => Ok(Ok(())),
             Err(err) => {
                 if let Some(api_err) = err.downcast_ref::<super::super::ApiError>() {
-                    if api_err.code == 409 {
+                    if api_err.status_code() == 409 {
                         return Ok(Err(McpError::revision_conflict(
                             Some(instance_id_owned.clone()),
                             format!("{label_owned} 已在外部变化，请重新读取核对"),
                         )));
                     }
-                    return Ok(Err(McpError::new(api_err.code, api_err.message.clone())));
+                    return Ok(Err(McpError::from(api_err.clone())));
                 }
                 Ok(Err(McpError::new(
                     503,

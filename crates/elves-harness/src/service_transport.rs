@@ -217,11 +217,7 @@ mod tests {
             crate::ApiError::new(409, "rejected before send")
         )));
         assert!(!is_confirmed_not_sent(&anyhow::Error::from(
-            crate::ApiError {
-                code: 503,
-                message: "timeout".into(),
-                outcome_unknown: true,
-            }
+            crate::ApiError::new(503, "timeout").with_outcome_unknown(true)
         )));
         assert!(is_confirmed_not_sent(&anyhow::Error::from(
             DispatchFailure::unwritten("queue full")

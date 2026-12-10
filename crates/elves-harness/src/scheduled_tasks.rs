@@ -1647,7 +1647,7 @@ mod tests {
             .begin_manual(&inserted.id, now + 2)
             .await
             .unwrap_err();
-        assert_eq!(error.code, 409);
+        assert_eq!(error.status_code(), 409);
         let remove_conflict = service.remove(&inserted.id).await.unwrap_err();
         assert_eq!(remove_conflict.code, 409);
     }
@@ -1999,7 +1999,7 @@ mod tests {
             3,
         )
         .unwrap_err();
-        assert_eq!(err.code, 400);
+        assert_eq!(err.status_code(), 400);
     }
 
     #[test]
@@ -2018,7 +2018,7 @@ mod tests {
                 now,
             )
             .unwrap_err();
-            assert_eq!(err.code, 400, "Antigravity 定时任务应拦截 {bad}");
+            assert_eq!(err.status_code(), 400, "Antigravity 定时任务应拦截 {bad}");
         }
         for allowed in ["/goal 修好单测", "/goals 列出目标"] {
             assert!(

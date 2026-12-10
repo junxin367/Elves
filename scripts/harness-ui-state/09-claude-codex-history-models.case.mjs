@@ -305,6 +305,15 @@ test("三实例会话内错误统一无边框展示：拆壳、真实上游错�
     const nestedBilling429 = { statusCode: 429, message: JSON.stringify({ error: { type: "insufficient_quota", message: "You exceeded your current quota." } }) };
     assert.equal(parseTurnError(nestedBilling429).tone, "danger");
     assert.equal(isRetryableTurnError(nestedBilling429), false, "JSON 壳内 insufficient_quota 即使带 429 也不允许原位重试");
+    // 本地隔离码 424（下游 CLI 未登录）不得作为上游 HTTP 错误码前缀展示，但仍须归 danger 且不可重试
+    const backendAuth424 = { code: 424, statusCode: 424, backendAuthRequired: true, message: "No browser is available here" };
+    const parsed424 = parseTurnError(backendAuth424);
+    assert.equal(parsed424.httpCode, null, "本地隔离码 424 绝不能当作真实上游 HTTP 前缀展示");
+    assert.equal(parsed424.tone, "danger");
+    assert.equal(isRetryableTurnError(backendAuth424), false);
+    const backendAuthWithRateWord = { statusCode: 424, backendAuthRequired: true, statusCodeSource: "localFallback", message: "Please sign in (quota limit)" };
+    assert.equal(parseTurnError(backendAuthWithRateWord).tone, "danger", "backendAuthRequired 即使含限流词也必须归 danger");
+    assert.equal(isRetryableTurnError(backendAuthWithRateWord), false);
     // XSS 防护：javascript: 协议与 HTML 标签不得被解析为链接或标签
     const xssNode = elementMock();
     appendLinkedText(xssNode, "<img src=x onerror=1> javascript:alert(1) https://example.com/a");

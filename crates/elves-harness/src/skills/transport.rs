@@ -427,7 +427,7 @@ fn snapshot_from_result(
         Err(error) => NativeSkillsSnapshot {
             target,
             available: false,
-            error: Some(error.message),
+            error: Some(error.into_api_error().message),
             revision: String::new(),
             reads_agents_skills,
             entries: BTreeMap::new(),

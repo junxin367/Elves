@@ -508,8 +508,8 @@ function loadClaudeUsageDetails() {
     })
     .catch(error => {
       if (claudeUsageState !== state || state.tip !== tip || state.detailsController !== controller) return;
-      if ([401, 403].includes(error.code)) {
-        state.value = null; state.details = null; state.lastForecasts = null; claudeUsageCache.delete(state.key);
+      if ([401, 403, 424].includes(error.code) || error.backendAuthRequired === true) {
+        state.value = null; state.details = null; state.lastForecasts = null; state.profile = null; state.accountScope = null; claudeUsageCache.delete(state.key);
       }
     })
     .finally(() => {
@@ -939,7 +939,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
         if (error.name !== "AbortError") receiveUsageStatus(state, {
           cacheStatus: { error: { kind: "request_failed", message: error.message || "额度请求失败" } }
         });
-        if ([401, 403].includes(error.code)) {
+        if ([401, 403, 424].includes(error.code) || error.backendAuthRequired === true) {
           state.value = null; state.details = null; state.lastForecasts = null; state.profile = null; state.accountScope = null; claudeUsageCache.delete(state.key);
         } else if (state.value) {
           state.value = { ...state.value, historical: true,

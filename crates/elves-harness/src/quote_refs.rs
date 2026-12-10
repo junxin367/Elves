@@ -3274,7 +3274,7 @@ mod tests {
         let legacy_no_quotes = json!({ "prompt": "仅改文字" });
         let legacy_err = crate::queue_input::edit_content(&original, &legacy_no_quotes, false).unwrap_err();
         assert_eq!(
-            legacy_err.downcast_ref::<ApiError>().map(|e| e.code),
+            legacy_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
             Some(409)
         );
         // A-02：旧版 queuedDraftEditing 客户端带 composerDraft 但不知 quotes 时也必须报 409，绝不静默清空引用
@@ -3284,7 +3284,7 @@ mod tests {
         });
         let legacy_draft_err = crate::queue_input::edit_content(&original, &legacy_with_draft, false).unwrap_err();
         assert_eq!(
-            legacy_draft_err.downcast_ref::<ApiError>().map(|e| e.code),
+            legacy_draft_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
             Some(409)
         );
         // A-03：任意写请求省略顶层 quotes 却偷渡非空 composerDraft.quotes 必须被 validate_draft 拒绝

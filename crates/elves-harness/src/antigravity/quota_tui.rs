@@ -1789,10 +1789,10 @@ fn validate_idle_session(value: &Value) -> anyhow::Result<()> {
 fn validate_snapshot(value: &Value) -> anyhow::Result<()> {
     validate_idle_session(value)?;
     if super::quota_identity::email(value["email"].as_str().unwrap_or("")).is_none() {
-        return Err(super::error(
-            401,
+        return Err(super::ApiError::backend_auth_required(
             "Antigravity 官方 CLI 未返回可确认的登录账号",
-        ));
+        )
+        .into());
     }
     ensure!(
         value["quota"].as_object().is_some_and(|q| !q.is_empty()),

@@ -1417,7 +1417,7 @@ impl Antigravity {
                     Err(err) => {
                         let is_401 = err
                             .downcast_ref::<super::ApiError>()
-                            .is_some_and(|e| e.code == 401);
+                            .is_some_and(|e| e.is_backend_auth_required());
                         if is_401 {
                             QuotaChannelOutcome::Unauthenticated {
                                 expected: expected_scope.to_owned(),
@@ -1466,7 +1466,7 @@ impl Antigravity {
                 Err(err) => {
                     let is_401 = err
                         .downcast_ref::<super::ApiError>()
-                        .is_some_and(|e| e.code == 401);
+                        .is_some_and(|e| e.is_backend_auth_required());
                     if is_401 {
                         QuotaChannelOutcome::Unauthenticated {
                             expected: expected_scope.to_owned(),
@@ -2583,7 +2583,9 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
             return Err(anyhow::Error::new(CliUsageUnsupportedError));
         }
         if is_cli_usage_unauthenticated(doc.as_ref().ok(), &stderr_text, success) {
-            return Err(super::error(401, "Antigravity 当前实例未登录"));
+            return Err(
+                super::ApiError::backend_auth_required("Antigravity 当前实例未登录").into(),
+            );
         }
         if !success {
             if let Some(summary) = cli_usage_stderr_summary(&stderr_text) {

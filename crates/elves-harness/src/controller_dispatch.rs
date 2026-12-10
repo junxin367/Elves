@@ -2805,7 +2805,7 @@ impl HarnessController {
                 .resolve_device(desktop.as_ref(), &device.id, Some(&device.key_id))
                 .is_some_and(|current| constant_time_eq(&current.token_hash, &device.token_hash))
             {
-                return Err(ApiError::new(401, "设备授权已撤销或过期"));
+                return Err(ApiError::device_unauthorized("设备授权已撤销或过期"));
             }
             let mut active_devices = auth
                 .devices
@@ -2938,14 +2938,12 @@ impl HarnessController {
                         .is_some_and(|error| !error.outcome_unknown) =>
                 {
                     let error = error.downcast_ref::<ApiError>().unwrap();
-                    timing_error_code = Some(error.code);
+                    timing_error_code = Some(error.status_code());
                     receipt.state = "failed".into();
-                    receipt.result = Some(
-                        json!({"ok":false,"notSent":true,"code":error.code,"message":error.message}),
-                    );
+                    receipt.result = Some(error.error_payload(true));
                 }
                 Err(error) => {
-                    timing_error_code = error.downcast_ref::<ApiError>().map(|e| e.code);
+                    timing_error_code = error.downcast_ref::<ApiError>().map(ApiError::status_code);
                     // 服务引擎可能已接受操作；连接中断不能据此宣告失败或自动重发。
                     receipt.state = "unknown".into();
                     // 用户要求删除失败能定位原因；删除回执不能套用发送提示，类型化原生错误也不能被吞掉。

@@ -92,7 +92,7 @@ fn dispatched_unknown(mut failure: ApiError) -> ApiError {
 
 pub(super) fn api_error(failure: anyhow::Error) -> anyhow::Error {
     if failure.downcast_ref::<ApiError>().is_some() {
-        failure
+        crate::sanitize_backend_api_error(failure)
     } else {
         let unknown = failure
             .downcast_ref::<crate::service_transport::DispatchFailure>()

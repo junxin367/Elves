@@ -896,7 +896,7 @@ pub(super) async fn initialize_claude_recaps(
             Ok(initialized) => json!({"instanceId":instance.id,"initialized":initialized}),
             // 初始化失败不能阻止检测其他实例，也不能被当成已关闭；网页必须展示具体失败原因。
             Err(failure) => json!({
-                "instanceId":instance.id,"initialized":false,"error":failure.message,"code":failure.code
+                "instanceId":instance.id,"initialized":false,"error":failure.message,"code":failure.status_code()
             }),
         });
     }

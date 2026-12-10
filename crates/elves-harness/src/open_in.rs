@@ -882,7 +882,7 @@ mod tests {
                 .await
                 .unwrap_err();
             let error = error.downcast_ref::<ApiError>().unwrap();
-            assert_eq!(error.code, 403);
+            assert_eq!(error.status_code(), 403);
             assert_eq!(error.message, DESKTOP_ONLY);
         }
     }

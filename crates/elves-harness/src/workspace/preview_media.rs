@@ -19,7 +19,7 @@ pub(super) fn read_local_with_prefix(
 ) -> Result<Side, ApiError> {
     let file = match open_local(root, relative) {
         Ok(file) => file,
-        Err(error) if error.code == 422 => return Ok(Side::unsupported()),
+        Err(error) if error.status_code() == 422 => return Ok(Side::unsupported()),
         Err(error) => return Err(error),
     };
     let Some(mut file) = file else {
@@ -111,7 +111,7 @@ pub(super) fn read_tracked_local(root: &Path, relative: &str) -> Result<Side, Ap
     let target = match tracked_local_target(root, relative) {
         Ok(Some(target)) => target,
         Ok(None) => return Ok(Side::absent()),
-        Err(error) if error.code == 422 => return Ok(Side::unsupported()),
+        Err(error) if error.status_code() == 422 => return Ok(Side::unsupported()),
         Err(error) => return Err(error),
     };
     // 目录联接可以指向本机共享目录，但只读取 index 已确认的单个普通文件。

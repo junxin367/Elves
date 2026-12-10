@@ -524,19 +524,11 @@ pub(crate) async fn stream_websocket_events(
                                                     "serverTiming": timing
                                                 }),
                                                 Err(err) => {
-                                                    let mut err_body = json!({
-                                                        "ok": false,
-                                                        "message": err.message
-                                                    });
-                                                    if err.outcome_unknown {
-                                                        err_body["outcomeUnknown"] = json!(true);
-                                                    } else {
-                                                        err_body["notSent"] = json!(true);
-                                                    }
+                                                    let err_body = err.error_payload(false);
                                                     json!({
                                                         "method": "remote/rpcResult",
                                                         "id": task_id,
-                                                        "status": err.code,
+                                                        "status": err.status_code(),
                                                         "body": err_body
                                                     })
                                                 }

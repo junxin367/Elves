@@ -126,6 +126,7 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
           ? { notSubmitted: true } : {}),
         ...(typeof payloadResult?.errorCode === "string" ? { errorCode: payloadResult.errorCode } : {}),
         ...(typeof payloadResult?.conflictInstanceId === "string" ? { conflictInstanceId: payloadResult.conflictInstanceId } : {}),
+        ...(payloadResult?.backendAuthRequired === true ? { backendAuthRequired: true } : {}),
         ...(payloadResult?.outcomeUnknown === true ? { outcomeUnknown: true } : {})
       }
     );
@@ -159,7 +160,7 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
             const wsLargePayload = rpc.status === 413 && rpc.body?.wsPayloadTooLarge === true;
             // 仅第二通道鉴权失效或非结构化网关 502/503/504 才判定通道故障；
             // 后端经已连通 WS 返回的应用层结构化 502/503/504（body.ok === false）或单主通道错误必须原样抛出，避免误标脏唯一主通道锁死全站 HTTP。
-            const wsChannelFailure = (rpc.status === 401 && rpc.secondaryChannel)
+            const wsChannelFailure = (rpc.status === 401 && rpc.secondaryChannel && rpc.body?.backendAuthRequired !== true)
               || ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
             if (wsChannelFailure && rpc.origin) {
               markWsOriginUnavailable(rpc.origin);
@@ -236,7 +237,8 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     if (isMutatingRequest && !error?.notSubmitted && typeof bumpReadMutationEpoch === "function") {
       bumpReadMutationEpoch();
     }
-    if (error.code === 401 && !error.secondaryChannel && !path.endsWith("/connect") && session && deviceId === session.device.id)
+    // 仅真正的 Elves 设备/本机授权 401 才触发重新登录；下游模型 CLI 未登录（424 / backendAuthRequired）绝不能踢出设备会话。
+    if (error.code === 401 && !error.backendAuthRequired && !error.secondaryChannel && !path.endsWith("/connect") && session && deviceId === session.device.id)
       requireAuthentication();
     if (error.notSubmitted) throw error;
     if (timedOut && actionTimeout) throw Object.assign(

@@ -789,7 +789,7 @@ mod shared_settings_development {
             )
             .await
             .unwrap_err();
-        assert_eq!(failure.code, 409);
+        assert_eq!(failure.status_code(), 409);
         assert_eq!(
             settings.snapshot().await.unwrap()["settings"]["conversationWidth"],
             1100
@@ -960,7 +960,7 @@ mod shared_settings_development {
             )
             .await
             .unwrap_err();
-        assert_eq!(failure.code, 403);
+        assert_eq!(failure.status_code(), 403);
         assert_eq!(
             auth.controller.shared_settings.snapshot().await.unwrap()["revision"],
             0
@@ -1279,7 +1279,7 @@ mod shared_settings_development {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(err.code, 400);
+            assert_eq!(err.status_code(), 400);
         }
         assert_eq!(
             settings.snapshot().await.unwrap()["revision"],
@@ -1385,7 +1385,7 @@ mod shared_settings_development {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(err.code, 400);
+            assert_eq!(err.status_code(), 400);
         }
         assert_eq!(
             settings.snapshot().await.unwrap()["revision"],

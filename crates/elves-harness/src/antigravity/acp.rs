@@ -840,7 +840,7 @@ impl AcpClient {
                 read_activity.store(now_ms, Ordering::Relaxed);
                 if trimmed.starts_with(ANTIGRAVITY_AUTH_STDOUT_PREFIX) {
                     // 未登录环境下 agy acp 收到 authenticate 会打印 OAuth 链接并阻塞等待浏览器回调；
-                    // Elves 不在后台探测或普通请求中无限阻塞，立即按 401 返回登录指引。
+                    // Elves 不在后台探测或普通请求中无限阻塞，立即按 424（backendAuthRequired）返回登录指引。
                     let mut waiters = read_pending.lock().unwrap_or_else(|e| e.into_inner());
                     let r = read_router.lock().unwrap_or_else(|e| e.into_inner());
                     for (_, reply) in waiters.drain() {
@@ -850,8 +850,7 @@ impl AcpClient {
                             reply.ordered_legacy,
                             reply.ordered_session.as_deref(),
                         );
-                        let _ = reply.tx.send((Err(ApiError::new(
-                            401,
+                        let _ = reply.tx.send((Err(ApiError::backend_auth_required(
                             "Antigravity 实例尚未登录，请先在目标环境执行 `agy` 或 `agy acp --login` 完成登录后重试",
                         )
                         .into()), order));
@@ -1791,7 +1790,7 @@ fn map_mutating_rpc_error(failure: anyhow::Error) -> anyhow::Error {
     }
     if let Some(api) = failure
         .downcast_ref::<ApiError>()
-        .filter(|e| matches!(e.code, 503 | 504))
+        .filter(|e| matches!(e.status_code(), 503 | 504))
     {
         let mut mapped = api.clone();
         mapped.outcome_unknown = true;
@@ -1888,7 +1887,18 @@ pub(super) fn turn_error(failure: &anyhow::Error) -> Value {
             value["nativeDetails"] = json!(native.native_details);
         }
         value["code"] = json!(native.code);
-        value["statusCode"] = json!(native.api.code);
+        let is_backend_auth = native.api.is_backend_auth_required()
+            || native.upstream_status_code == Some(401);
+        if is_backend_auth {
+            value["backendAuthRequired"] = json!(true);
+        }
+        // 会话内报错渲染仍以 401 表达下游/上游认证失败（不经 HTTP 响应头传输，不会触发设备退出）。
+        let display_status = if is_backend_auth {
+            401
+        } else {
+            native.api.status_code()
+        };
+        value["statusCode"] = json!(display_status);
         // 区分上游真实 HTTP 状态码与本地 JSON-RPC 映射兜底（例如 -32603 映射的 503）；
         // 前端仅展示真实上游 HTTP 错误码，绝不将本地兜底 503 伪装为上游错误码前缀。
         if let Some(upstream_code) = native.upstream_status_code {
@@ -1898,28 +1908,41 @@ pub(super) fn turn_error(failure: &anyhow::Error) -> Value {
             value["statusCodeSource"] = json!("localFallback");
         }
     } else if let Some(api) = failure.downcast_ref::<ApiError>() {
-        value["statusCode"] = json!(api.code);
+        // 仅将下游 BackendAuth 标为 backendAuthRequired，严禁把 Elves DeviceAuth(401) 误标为 AGY 未登录。
+        let is_backend_auth = api.is_backend_auth_required();
+        if is_backend_auth {
+            value["backendAuthRequired"] = json!(true);
+        }
+        let display_status = if is_backend_auth {
+            401
+        } else {
+            api.status_code()
+        };
+        value["statusCode"] = json!(display_status);
     }
     value
 }
 
-pub(super) fn needs_login(failure:&anyhow::Error)->bool {
-    failure.downcast_ref::<AcpRpcFailure>().is_some_and(|e|e.api.code==401)
-        || failure.downcast_ref::<ApiError>().is_some_and(|e|e.code==401)
+pub(super) fn needs_login(failure: &anyhow::Error) -> bool {
+    failure.downcast_ref::<AcpRpcFailure>().is_some_and(|e| {
+        e.api.is_backend_auth_required() || e.upstream_status_code == Some(401)
+    }) || failure
+        .downcast_ref::<ApiError>()
+        .is_some_and(ApiError::is_backend_auth_required)
 }
 
 /// 识别官方 `agy acp` 返回的会话不存在错误（1.5.20/1.5.23 统一使用标准 JSON-RPC `-32002`，旧版可能返回 `trajectory not found`）。
 /// 绝不将上游模型/资源 HTTP 404（如 `-32603` + `statusCode: 404`）或 401 未认证误判为会话不存在，避免误杀健康连接。
 pub(super) fn is_session_not_found(failure: &anyhow::Error) -> bool {
     if let Some(e) = failure.downcast_ref::<AcpRpcFailure>() {
-        return e.api.code == 404
+        return e.api.status_code() == 404
             && (e.code == -32002
                 || e.native_message
                     .to_ascii_lowercase()
                     .contains("trajectory not found"));
     }
     failure.downcast_ref::<ApiError>().is_some_and(|e| {
-        if e.code != 404 {
+        if e.status_code() != 404 {
             return false;
         }
         let lower = e.message.to_ascii_lowercase();
@@ -1931,12 +1954,14 @@ pub(super) fn is_session_not_found(failure: &anyhow::Error) -> bool {
 
 fn map_acp_api_error(code: i64, upstream_status_code: Option<u16>, message: &str) -> ApiError {
     let lower = message.to_ascii_lowercase();
+    // 下游 agy 未登录或上游 HTTP 401 统一映射为 424（backendAuthRequired），严禁输出 401，
+    // 防止远程/手机端/桌面端将其误判为 Elves 设备授权失效而退出登录。
     if code == -32000
         || lower.contains("authentication required")
         || lower.contains("no browser is available here")
         || lower.contains("please sign in")
     {
-        return ApiError::new(401, message);
+        return ApiError::backend_auth_required(message);
     }
     if lower.contains("subscription_required") {
         return ApiError::new(403, message);
@@ -1953,6 +1978,9 @@ fn map_acp_api_error(code: i64, upstream_status_code: Option<u16>, message: &str
         return ApiError::new(400, message);
     }
     if let Some(http_code) = upstream_status_code {
+        if http_code == 401 {
+            return ApiError::backend_auth_required(message);
+        }
         return ApiError::new(http_code, message);
     }
     ApiError::new(503, message)

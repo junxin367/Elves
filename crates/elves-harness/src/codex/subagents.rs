@@ -94,7 +94,7 @@ pub(super) fn missing_thread_read(failure: &anyhow::Error) -> bool {
         .downcast_ref::<super::super::ApiError>()
         .is_some_and(|error| {
             let message = error.message.to_lowercase();
-            error.code == 409
+            error.status_code() == 409
                 && [
                     "thread not loaded",
                     "no rollout found",
@@ -378,7 +378,7 @@ impl CodexHarness {
                 if failure
                     .downcast_ref::<super::super::ApiError>()
                     .is_some_and(|api| {
-                        api.code == 409
+                        api.status_code() == 409
                             && api
                                 .message
                                 .contains("ephemeral threads do not support includeTurns")

@@ -26,6 +26,88 @@ fn turn_error_marks_local_fallback_vs_upstream_http_code() {
 
     let auth_401 = map_acp_rpc_error(401, "Unauthorized", None);
     assert!(needs_login(&auth_401), "真实 401 状态码应触发登录引导");
+    assert_eq!(
+        auth_401.downcast_ref::<ApiError>().map(|e| e.status_code()),
+        Some(crate::BACKEND_AUTH_REQUIRED_STATUS),
+        "下游上游 401 必须映射为 424，禁止对外输出 401 误踢 Elves 设备授权"
+    );
+    assert_eq!(turn_error(&auth_401)["statusCode"], 401);
+    assert_eq!(turn_error(&auth_401)["upstreamStatusCode"], 401);
+
+    let auth_rpc = map_acp_rpc_error(-32000, "Authentication required", None);
+    assert!(needs_login(&auth_rpc));
+    assert_eq!(
+        auth_rpc.downcast_ref::<ApiError>().map(|e| (e.status_code(), e.is_backend_auth_required())),
+        Some((crate::BACKEND_AUTH_REQUIRED_STATUS, true)),
+        "ACP -32000 Authentication required 必须映射为 424 而非 HTTP 401"
+    );
+    let projected_auth_rpc = turn_error(&auth_rpc);
+    assert_eq!(projected_auth_rpc["statusCode"], 401);
+    assert_eq!(projected_auth_rpc["backendAuthRequired"], true);
+
+    let bare_backend_auth = anyhow::Error::new(ApiError::backend_auth_required("Please sign in"));
+    let projected_bare_auth = turn_error(&bare_backend_auth);
+    assert_eq!(projected_bare_auth["statusCode"], 401);
+    assert_eq!(projected_bare_auth["backendAuthRequired"], true);
+
+    let upstream_401_in_data = map_acp_rpc_error(
+        -32603,
+        "Upstream rejected",
+        Some(&json!({"statusCode": 401})),
+    );
+    assert!(needs_login(&upstream_401_in_data));
+    assert_eq!(
+        upstream_401_in_data.downcast_ref::<ApiError>().map(|e| e.status_code()),
+        Some(crate::BACKEND_AUTH_REQUIRED_STATUS),
+        "data.statusCode=401 同样必须隔离为 424，不得透传为 Elves 401"
+    );
+
+    // 出口硬防线：antigravity::api_error 与 claude::api_error 必须放行合法 Elves DeviceAuth (401)，
+    // 且动态传入 401 的 ApiError::new(401, ...) 经出口与构造期双重隔离后恒为 424（保留 outcome_unknown）。
+    let device_401 = ApiError::device_unauthorized("设备授权已撤销或过期")
+        .with_outcome_unknown(true);
+    assert!(!needs_login(&anyhow::Error::new(device_401.clone())), "Elves 设备授权 401 绝不能被误判为 AGY 未登录");
+    let projected_device = turn_error(&anyhow::Error::new(device_401.clone()));
+    assert!(projected_device.get("backendAuthRequired").is_none());
+    let kept_agy = crate::antigravity::api_error(anyhow::Error::new(device_401.clone()));
+    let kept_agy_api = kept_agy.downcast_ref::<ApiError>().expect("应为 ApiError");
+    assert!(kept_agy_api.is_device_auth());
+    assert_eq!(kept_agy_api.status_code(), 401);
+    let kept_claude = crate::claude::api_error(anyhow::Error::new(device_401));
+    let kept_claude_api = kept_claude.downcast_ref::<ApiError>().expect("应为 ApiError");
+    assert!(kept_claude_api.is_device_auth());
+    assert_eq!(kept_claude_api.status_code(), 401);
+
+    let dynamic_401 = ApiError::new(401, "Authentication required").with_outcome_unknown(true);
+    let sanitized = crate::antigravity::api_error(anyhow::Error::new(dynamic_401.clone()));
+    let sanitized_api = sanitized.downcast_ref::<ApiError>().expect("应为 ApiError");
+    assert_eq!(sanitized_api.status_code(), crate::BACKEND_AUTH_REQUIRED_STATUS);
+    assert!(sanitized_api.is_backend_auth_required());
+    assert!(!sanitized_api.is_device_auth());
+    assert!(sanitized_api.outcome_unknown);
+    let sanitized_claude = crate::claude::api_error(anyhow::Error::new(dynamic_401));
+    let sanitized_claude_api = sanitized_claude.downcast_ref::<ApiError>().expect("应为 ApiError");
+    assert_eq!(sanitized_claude_api.status_code(), crate::BACKEND_AUTH_REQUIRED_STATUS);
+    assert!(sanitized_claude_api.is_backend_auth_required());
+    assert!(!sanitized_claude_api.is_device_auth());
+    assert!(sanitized_claude_api.outcome_unknown);
+
+    // 单源错误序列化（HTTP / WS / 回执）与 native_result 桥接一致性。
+    let backend_auth = ApiError::backend_auth_required("Authentication required");
+    let payload = backend_auth.error_payload(true);
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["code"], crate::BACKEND_AUTH_REQUIRED_STATUS);
+    assert_eq!(payload["backendAuthRequired"], true);
+    assert_eq!(payload["notSent"], true);
+    let bridged = crate::native_result(json!({
+        "ok": false,
+        "code": 401,
+        "backendAuthRequired": true,
+        "message": "Authentication required"
+    }))
+    .unwrap_err();
+    assert_eq!(bridged.status_code(), crate::BACKEND_AUTH_REQUIRED_STATUS);
+    assert!(bridged.is_backend_auth_required());
 
     let generic = anyhow::anyhow!("Antigravity CLI exited unexpectedly");
     let projected_generic = turn_error(&generic);
@@ -36,7 +118,7 @@ fn turn_error_marks_local_fallback_vs_upstream_http_code() {
     let missing_session = map_acp_rpc_error(-32002, "session not found", None);
     assert!(is_session_not_found(&missing_session));
     assert_eq!(
-        missing_session.downcast_ref::<ApiError>().map(|e| e.code),
+        missing_session.downcast_ref::<ApiError>().map(|e| e.status_code()),
         Some(404)
     );
     let projected_missing = turn_error(&missing_session);
@@ -55,7 +137,7 @@ fn turn_error_marks_local_fallback_vs_upstream_http_code() {
         "models/foo not found",
         Some(&json!({"statusCode": 404})),
     );
-    assert_eq!(model_404.downcast_ref::<ApiError>().map(|e| e.code), Some(404));
+    assert_eq!(model_404.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(404));
     assert!(
         !is_session_not_found(&model_404),
         "上游模型 404 不得被误判为会话不存在"
@@ -1055,7 +1137,7 @@ rl.on('line', (line) => {
     let api_err = prompt_err
         .downcast_ref::<ApiError>()
         .expect("session_prompt 应经 map_mutating_rpc_error 将写前 DispatchFailure 映射为 ApiError");
-    assert_eq!(api_err.code, 503);
+    assert_eq!(api_err.status_code(), 503);
     assert!(
         !api_err.outcome_unknown,
         "坏写入器写前快速失败必须保持 outcome_unknown = false，不阻断可靠重试"

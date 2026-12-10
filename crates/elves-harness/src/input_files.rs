@@ -1343,7 +1343,7 @@ fn restage_queued_image(
                     "size": decoded.bytes.len(),
                 }));
             }
-            Err(err) if err.code == 413 => {
+            Err(err) if err.status_code() == 413 => {
                 // 超过 5 MiB 内联上限的历史/兼容 dataUrl 转写为当前设备暂存原图（上限受 MAX_REMOTE_IMAGE_BYTES 约束），
                 // 确保取回后草稿可正常走 desktop_images::resolve 重发。
                 let decoded = super::decode_data_image(data_url, super::MAX_REMOTE_IMAGE_BYTES as usize)?;

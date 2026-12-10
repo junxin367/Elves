@@ -509,7 +509,7 @@ impl Claude {
         // 本机文案与 `claude_local/discovery.rs::LocalNativeDiscovery::refresh_native` 强联动。
         if !observed.unread
             || !failure.downcast_ref::<ApiError>().is_some_and(|failure| {
-                failure.code == 503
+                failure.status_code() == 503
                     && matches!(
                         failure.message.as_str(),
                         "Claude 控制请求失败：指定 WSL 内没有该原生会话的有效历史"

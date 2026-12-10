@@ -2541,7 +2541,7 @@ fn claude_single_message_pause_and_resume_keeps_siblings_normal_and_respects_fif
         .edit_with_auth("resumeQueued", &json!({"messageId": "m2"}), None)
         .unwrap_err();
     assert_eq!(
-        sys_err.downcast_ref::<ApiError>().map(|e| e.code),
+        sys_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
         Some(409)
     );
     // removeQueued 响应同样返回 messageId，保障回执校验不死锁。
@@ -2704,7 +2704,7 @@ async fn send_mode_steer_dispatches_directly_skips_model_change_and_falls_back_w
         .await
         .unwrap_err();
     assert_eq!(
-        steer_err.downcast_ref::<ApiError>().map(|e| e.code),
+        steer_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
         Some(409),
         "needs 为字符串时 steerQueued 必须直接返回 409 拒绝"
     );

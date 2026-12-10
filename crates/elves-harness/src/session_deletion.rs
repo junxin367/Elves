@@ -410,12 +410,9 @@ pub(crate) fn deferred_result(id: &str, partial: bool) -> Value {
 }
 
 pub(crate) fn unknown(message: impl Into<String>) -> anyhow::Error {
-    super::ApiError {
-        code: 503,
-        message: message.into(),
-        outcome_unknown: true,
-    }
-    .into()
+    super::ApiError::new(503, message)
+        .with_outcome_unknown(true)
+        .into()
 }
 
 pub(crate) fn ids(plan: &Value) -> anyhow::Result<Vec<String>> {

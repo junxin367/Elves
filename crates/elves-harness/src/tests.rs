@@ -497,7 +497,7 @@ async fn receipt_http_rejection_preserves_not_sent_and_unknown_evidence() {
     for code in [409, 503, 504] {
         for unknown in [false, true] {
             let message = "  原生错误\n保留原文  ";
-            let error = ApiError { code, message: message.into(), outcome_unknown: unknown };
+            let error = ApiError::new(code, message).with_outcome_unknown(unknown);
             let response = error.into_response();
             assert_eq!(response.status().as_u16(), code);
             let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
@@ -825,7 +825,7 @@ async fn harness_diagnostics_is_rejected_for_remote_read_entry() {
     )
     .await
     .unwrap_err();
-    assert_eq!(error.code, 403);
+    assert_eq!(error.status_code(), 403);
     assert_eq!(error.message, "Harness 诊断仅可在 Elves 独立客户端使用");
 }
 
@@ -6736,7 +6736,7 @@ async fn harness_service_side_mode_reports_only_the_matching_running_compaction(
             "turns":[{"id":turn,"status":"inProgress","items":[]}]})).await.unwrap();
         let failure = create().await.unwrap_err();
         let failure = failure.downcast_ref::<ApiError>().unwrap();
-        assert_eq!((failure.code, failure.message.as_str()), (code, text));
+        assert_eq!((failure.status_code(), failure.message.as_str()), (code, text));
     }
     assert!(!harness_engine_requests(directory.path()).iter().any(|c| c["method"] == "thread/fork"));
     for (next, mode) in [("bad-context", "unsupported"), ("ready-context", "plan")] {
@@ -6863,7 +6863,7 @@ async fn harness_service_side_boundary_failure_never_opens_or_replays_an_unisola
             .await
             .unwrap_err();
         let failure = failure.downcast_ref::<ApiError>().unwrap();
-        assert_eq!(failure.code, 503);
+        assert_eq!(failure.status_code(), 503);
         assert_eq!(failure.outcome_unknown, outcome_unknown);
         assert!(failure.message.contains("侧边会话初始化失败"));
         let requests = harness_engine_requests(directory.path());
@@ -11347,7 +11347,7 @@ fn remote_input_images_keep_eight_for_both_backends_and_reject_the_ninth() {
             .unwrap()
             .push(image.clone());
         let error = validate_input_images(&payload).unwrap_err();
-        assert_eq!(error.code, 400);
+        assert_eq!(error.status_code(), 400);
         assert!(error.message.contains("8 张图片"));
     }
     let mut edit = json!({"threadId":"thread","editId":"edit","prompt":"编辑",
@@ -12676,7 +12676,7 @@ async fn login_client_identity_reuses_cookie_and_never_revives_revoked_device() 
     )
     .await
     .unwrap_err();
-    assert_eq!(failure.code, 409);
+    assert_eq!(failure.status_code(), 409);
     assert_eq!(device_name(&HeaderMap::new(), true), "Android App");
 }
 
@@ -12727,7 +12727,7 @@ async fn login_lock_is_global_at_four_failures_and_skips_non_key_errors() {
         let error = login_lock_attempt(&state, "wrong-login-key", peer)
             .await
             .unwrap_err();
-        assert_eq!(error.code, if index == 3 { 423 } else { 401 });
+        assert_eq!(error.status_code(), if index == 3 { 423 } else { 401 });
         assert!(
             error
                 .into_response()
@@ -12776,7 +12776,7 @@ async fn login_lock_success_resets_counter_and_preserves_existing_device() {
         let error = login_lock_attempt(&state, "wrong-login-key", "192.0.2.2:2000")
             .await
             .unwrap_err();
-        assert_eq!(error.code, if index == 3 { 423 } else { 401 });
+        assert_eq!(error.status_code(), if index == 3 { 423 } else { 401 });
         assert!(state.controller.authorize(&headers).await.is_some());
     }
     assert!(authorization_events.try_recv().is_err());
@@ -12916,7 +12916,7 @@ async fn login_lock_write_failure_is_durable_and_does_not_revoke_devices() {
     let error = login_lock_attempt(&state, "wrong-login-key", "192.0.2.1:1000")
         .await
         .unwrap_err();
-    assert_eq!(error.code, 503);
+    assert_eq!(error.status_code(), 503);
     assert!(
         error
             .into_response()

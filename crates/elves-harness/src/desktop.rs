@@ -82,7 +82,7 @@ pub(super) async fn authorize(state: &WebState, headers: &HeaderMap) -> Result<D
     }
     let token = crate::cookie_value(headers, COOKIE)
         .filter(|value| value.len() <= 256)
-        .ok_or_else(|| ApiError::new(401, "Elves 本机授权尚未就绪"))?;
+        .ok_or_else(|| ApiError::device_unauthorized("Elves 本机授权尚未就绪"))?;
     state
         .controller
         .desktop_device
@@ -91,7 +91,7 @@ pub(super) async fn authorize(state: &WebState, headers: &HeaderMap) -> Result<D
         .as_ref()
         .filter(|device| constant_time_eq(&device.token_hash, &hash(token)))
         .cloned()
-        .ok_or_else(|| ApiError::new(401, "Elves 本机授权已失效，请重试启动"))
+        .ok_or_else(|| ApiError::device_unauthorized("Elves 本机授权已失效，请重试启动"))
 }
 
 pub(super) async fn connect(state: WebState) -> Result<Response, ApiError> {

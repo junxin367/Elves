@@ -538,7 +538,7 @@ async fn release_external_holders_reports_stubborn_processes_to_remote_and_local
         .await
         .unwrap_err();
     let failure = failure.downcast_ref::<ApiError>().unwrap();
-    assert_eq!(failure.code, 409);
+    assert_eq!(failure.status_code(), 409);
     assert_eq!(failure.message, "仍有 1 个进程没有退出，未能关闭其他占用");
     assert_eq!(
         service.detail(&c.id).await.unwrap()["thread"]["externalWriter"],
@@ -554,7 +554,7 @@ async fn release_external_holders_reports_stubborn_processes_to_remote_and_local
         .await
         .unwrap_err();
     let failure = failure.downcast_ref::<ApiError>().unwrap();
-    assert_eq!(failure.code, 409);
+    assert_eq!(failure.status_code(), 409);
     assert_eq!(failure.message, "仍有 1 个进程没有退出，未能关闭其他占用");
     assert_eq!(calls.lock().await.len(), 2);
 }
@@ -3716,7 +3716,7 @@ fn shared_native_image_attachment_stays_in_its_user_message_on_reconnect() {
 fn history_edit_dispatch_unknown_keeps_native_failure_reason() {
     let failure = dispatched_unknown(ApiError::new(503, "原生回退界面未能确认"));
     assert!(failure.outcome_unknown);
-    assert_eq!(failure.code, 503);
+    assert_eq!(failure.status_code(), 503);
     assert_eq!(failure.message, "原生回退界面未能确认");
 }
 

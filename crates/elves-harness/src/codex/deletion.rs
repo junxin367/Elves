@@ -174,11 +174,13 @@ impl CodexHarness {
             )
             .await
             .map_err(|failure| {
-                let code = failure
-                    .downcast_ref::<ApiError>()
-                    .map_or(503, |failure| failure.code);
-                // 此处尚未派发主会话删除，因此即使侧边关闭结果未知，也能确定主会话未删除。
-                error(code, &format!("关闭侧边会话失败，主会话未删除：{failure}"))
+                let message = format!("关闭侧边会话失败，主会话未删除：{failure}");
+                // 此处尚未派发主会话删除，因此即使侧边关闭结果未知，也能确定主会话未删除；
+                // 使用 with_message 保留原错误域（避免合法 DeviceAuth 401 被误降级为 424）。
+                anyhow::Error::from(failure.downcast_ref::<ApiError>().map_or_else(
+                    || ApiError::new(503, message.clone()),
+                    |err| err.with_message(message.clone()).with_outcome_unknown(false),
+                ))
             })?;
         }
         Ok(())
@@ -361,12 +363,9 @@ impl CodexHarness {
             Ok(response) if response.as_object().is_some_and(serde_json::Map::is_empty) => {
                 return Ok(self.confirm_thread_deleted(id).await);
             }
-            Ok(_) => ApiError {
-                code: 503,
-                message: "原生删除回执格式无效".into(),
-                outcome_unknown: true,
-            }
-            .into(),
+            Ok(_) => ApiError::new(503, "原生删除回执格式无效")
+                .with_outcome_unknown(true)
+                .into(),
             Err(failure) => delete_failure(id, failure),
         };
         // 原生删除通知可能早于 RPC 错误：根会话已删除的事实不回退，但不承诺全部后代也删除成功。
@@ -403,11 +402,11 @@ impl CodexHarness {
                 deletion.state = "unknown".into();
             }
             store.publish_snapshot();
-            return Err(ApiError {
-                code: 503,
-                message: format!("删除状态保存失败，原回执保护已保留：{failure}"),
-                outcome_unknown: true,
-            }
+            return Err(ApiError::new(
+                503,
+                format!("删除状态保存失败，原回执保护已保留：{failure}"),
+            )
+            .with_outcome_unknown(true)
             .into());
         }
         Err(failure)
@@ -533,10 +532,14 @@ fn deletion_result(id: &str, cleanup_pending: bool) -> Value {
 }
 
 pub(super) fn delete_preflight_failure(failure: anyhow::Error) -> anyhow::Error {
-    let code = failure
+    let message = format!("删除前校验失败，本次未删除：{failure}");
+    failure
         .downcast_ref::<ApiError>()
-        .map_or(503, |failure| failure.code);
-    error(code, &format!("删除前校验失败，本次未删除：{failure}"))
+        .map_or_else(
+            || ApiError::new(503, message.clone()),
+            |err| err.with_message(message.clone()).with_outcome_unknown(false),
+        )
+        .into()
 }
 
 fn delete_failure(id: &str, failure: anyhow::Error) -> anyhow::Error {
@@ -551,23 +554,22 @@ fn delete_failure(id: &str, failure: anyhow::Error) -> anyhow::Error {
     }
     if let Some(api) = failure.downcast_ref::<ApiError>() {
         if !api.outcome_unknown
-            && api.code == 409
+            && api.status_code() == 409
             && api.message == format!("Codex 操作失败：thread {id} already has an active writer")
         {
             // 用户要求占用提示简洁；仅映射目标会话已确认的写入锁拒绝，不扩展到后代删除或未知结果。
             return error(409, "该会话由其他 Codex 持有，当前无法删除。");
         }
-        if matches!(api.code, 401 | 403) && !api.outcome_unknown {
+        if (api.is_device_auth() || api.is_backend_auth_required() || api.status_code() == 403)
+            && !api.outcome_unknown
+        {
             return failure;
         }
     }
     // 后代删除或引擎内部错误可能发生于部分写入之后，不能将所有 -32600 当作完整删除前拒绝。
-    ApiError {
-        code: 503,
-        message: failure.to_string(),
-        outcome_unknown: true,
-    }
-    .into()
+    ApiError::new(503, failure.to_string())
+        .with_outcome_unknown(true)
+        .into()
 }
 
 #[cfg(test)]

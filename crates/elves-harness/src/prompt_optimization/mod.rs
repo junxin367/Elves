@@ -481,14 +481,14 @@ impl RemotePromptOptimization {
         let snapshot = match authorization.controller.shared_settings.snapshot().await {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                return Ok(json!({"ok": false, "code": error.code, "message": error.message}));
+                return Ok(json!({"ok": false, "code": error.status_code(), "message": error.message}));
             }
         };
         let preferences = match validate_settings(&snapshot["settings"]["promptOptimization"], false)
         {
             Ok(pref) => pref,
             Err(error) => {
-                return Ok(json!({"ok": false, "code": error.code, "message": error.message}));
+                return Ok(json!({"ok": false, "code": error.status_code(), "message": error.message}));
             }
         };
         // 用户要求：首次未手动选择模型时，直接通知前端打开弹窗让用户选择模型，不做隐式兜底执行。
@@ -503,7 +503,7 @@ impl RemotePromptOptimization {
         let effective = match build_effective_request(id.to_string(), &preferences, &payload) {
             Ok(req) => req,
             Err(error) => {
-                return Ok(json!({"ok": false, "code": error.code, "message": error.message}));
+                return Ok(json!({"ok": false, "code": error.status_code(), "message": error.message}));
             }
         };
         let target = match resolve_target_engine(&authorization.controller, &effective.instance_id)
@@ -511,7 +511,7 @@ impl RemotePromptOptimization {
         {
             Ok(target) => target,
             Err(error) => {
-                return Ok(json!({"ok": false, "code": error.code, "message": error.message}));
+                return Ok(json!({"ok": false, "code": error.status_code(), "message": error.message}));
             }
         };
         super::execution::transport(target_transport_label(&target), action, false);

@@ -965,7 +965,7 @@ mod tests {
 
         // reorder 校验 expectedMessageIds 顺序基线冲突返回 409
         let err = pq.reorder_with_expected(Some(&[pc.id.clone(), pb.id.clone(), pa.id.clone()]), &[pb.id.clone(), pa.id.clone(), pc.id.clone()]).unwrap_err();
-        assert_eq!(err.code, 409);
+        assert_eq!(err.status_code(), 409);
 
         // dismiss_edit 禁止清除仍在 editing 中的项，对已 missing 项幂等返回
         let mut dq = AntigravityQueue::default();

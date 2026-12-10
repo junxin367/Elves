@@ -2081,7 +2081,7 @@ mod tests {
         let api_err = err
             .downcast_ref::<ApiError>()
             .expect("应返回结构化 409 ApiError");
-        assert_eq!(api_err.code, 409);
+        assert_eq!(api_err.status_code(), 409);
 
         let db_main = gemini_root
             .join("antigravity-cli")

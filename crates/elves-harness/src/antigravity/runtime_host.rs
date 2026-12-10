@@ -397,7 +397,7 @@ impl Antigravity {
                                 .is_some()
                             || err
                                 .downcast_ref::<ApiError>()
-                                .is_some_and(|e| matches!(e.code, 503 | 504)) =>
+                                .is_some_and(|e| matches!(e.status_code(), 503 | 504)) =>
                     {
                         return Err(err);
                     }
@@ -447,7 +447,7 @@ impl Antigravity {
                         .is_some_and(|d| !d.dispatched)
                     || err
                         .downcast_ref::<ApiError>()
-                        .is_some_and(|e| e.code != 503 && e.code != 504);
+                        .is_some_and(|e| e.status_code() != 503 && e.status_code() != 504);
                 if definitely_not_opened
                     && let Some((_, guard)) = pre_attached.as_mut()
                 {

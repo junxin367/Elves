@@ -336,7 +336,7 @@ export async function requestRemote(path, options, consume, measurements = chann
       if (!featureReadFailure && !cancelled && observedGeneration === generation
           && (transportFailure || [429, 502, 503, 504].includes(error.code)))
         currentFailure = failedRoute(route, response, requestSequence);
-      if (!cancelled && currentFailure && (transportFailure || route.token && error.code === 401))
+      if (!cancelled && currentFailure && (transportFailure || route.token && error.code === 401 && !error.backendAuthRequired))
         onUnavailable?.(route.origin);
       if (!read || featureReadFailure || cancelled || options.signal?.aborted || observedGeneration !== generation || error.outcomeUnknown
           || receivedResponse && !attemptTimedOut && !error.responseReadFailed && ![429, 502, 503, 504].includes(error.code)) throw error;

@@ -104,28 +104,24 @@ fn sorted_sidebar_key(ids: Option<&HashSet<String>>) -> Option<Vec<String>> {
 
 impl IntoResponse for McpError {
     fn into_response(self) -> Response {
-        let mut payload = json!({
-            "ok": false,
-            "message": self.message,
-        });
-        if let Some(code) = self.error_code {
+        let error_code = self.error_code;
+        let conflict_instance_id = self.conflict_instance_id.clone();
+        let api = self.into_api_error();
+        let status = api.status_code();
+        let mut payload = api.error_payload(false);
+        if let Some(code) = error_code {
             payload["errorCode"] = json!(code);
         }
-        if let Some(instance_id) = self.conflict_instance_id {
+        if let Some(instance_id) = conflict_instance_id {
             payload["conflictInstanceId"] = json!(instance_id);
         }
-        if self.outcome_unknown {
-            payload["outcomeUnknown"] = json!(true);
-        } else {
-            payload["notSent"] = json!(true);
-        }
         let mut response = (
-            StatusCode::from_u16(self.code).unwrap_or(StatusCode::BAD_REQUEST),
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
             [(header::CACHE_CONTROL, "no-store")],
             Json(payload),
         )
             .into_response();
-        response.extensions_mut().insert(RejectReason(self.message));
+        response.extensions_mut().insert(RejectReason(api.message));
         response
     }
 }

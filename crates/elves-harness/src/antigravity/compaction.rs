@@ -94,7 +94,7 @@ impl Antigravity {
         match runtime.client.session_set_mode(&runtime.native_session_id, mode).await {
             Ok(_) => Ok(()),
             // 只对官方未实现的设置入口使用另一个公开入口；参数拒绝、登录或连接失败必须原样返回。
-            Err(err) if err.downcast_ref::<ApiError>().is_some_and(|e| e.code == 501) => {
+            Err(err) if err.downcast_ref::<ApiError>().is_some_and(|e| e.status_code() == 501) => {
                 runtime.client.session_set_config_option(&runtime.native_session_id, "mode", mode).await?;
                 Ok(())
             }

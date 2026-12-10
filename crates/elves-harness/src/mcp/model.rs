@@ -14,21 +14,25 @@ pub(crate) const MAX_KV_ENTRIES: usize = 128;
 
 #[derive(Debug, Clone)]
 pub(crate) struct McpError {
-    pub code: u16,
-    pub message: String,
+    api: super::super::ApiError,
     pub error_code: Option<&'static str>,
     pub conflict_instance_id: Option<String>,
-    pub outcome_unknown: bool,
+}
+
+impl std::ops::Deref for McpError {
+    type Target = super::super::ApiError;
+
+    fn deref(&self) -> &Self::Target {
+        &self.api
+    }
 }
 
 impl McpError {
     pub fn new(code: u16, message: impl Into<String>) -> Self {
         Self {
-            code,
-            message: message.into(),
+            api: super::super::ApiError::new(code, message),
             error_code: None,
             conflict_instance_id: None,
-            outcome_unknown: false,
         }
     }
 
@@ -37,37 +41,36 @@ impl McpError {
         message: impl Into<String>,
     ) -> Self {
         Self {
-            code: 409,
-            message: message.into(),
+            api: super::super::ApiError::new(409, message),
             error_code: Some("revisionConflict"),
             conflict_instance_id: instance_id,
-            outcome_unknown: false,
         }
     }
 
     pub fn outcome_unknown(message: impl Into<String>) -> Self {
         Self {
-            code: 503,
-            message: message.into(),
+            api: super::super::ApiError::new(503, message).with_outcome_unknown(true),
             error_code: Some("outcomeUnknown"),
             conflict_instance_id: None,
-            outcome_unknown: true,
         }
+    }
+
+    pub(crate) fn into_api_error(self) -> super::super::ApiError {
+        self.api
     }
 }
 
 impl From<super::super::ApiError> for McpError {
     fn from(error: super::super::ApiError) -> Self {
+        let error_code = if error.status_code() == 409 {
+            Some("revisionConflict")
+        } else {
+            None
+        };
         Self {
-            code: error.code,
-            message: error.message,
-            error_code: if error.code == 409 {
-                Some("revisionConflict")
-            } else {
-                None
-            },
+            api: error,
+            error_code,
             conflict_instance_id: None,
-            outcome_unknown: error.outcome_unknown,
         }
     }
 }

@@ -142,10 +142,9 @@ impl CodexHarness {
                 "beforeThreadId":null
             }), Some(authorization)).await?;
             self.runtime.invalidate_read("thread/list").await;
-            let unconfirmed = || ApiError {
-                code: 503,
-                message: "原生置顶操作已派发，状态尚未确认，请刷新后核对".into(),
-                outcome_unknown: true,
+            let unconfirmed = || {
+                ApiError::new(503, "原生置顶操作已派发，状态尚未确认，请刷新后核对")
+                    .with_outcome_unknown(true)
             };
             let current = self
                 .runtime

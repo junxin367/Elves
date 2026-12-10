@@ -1866,8 +1866,12 @@ export function createSessionSendController({
         if (failure.inline && !wasCreating && id) {
           setThreadInlineError(id, {
             source: backend,
-            message: failure.message || (failure.code ? `HTTP ${failure.code}` : "发送失败"),
+            message: failure.message
+              || (failure.backendAuthRequired
+                ? "当前实例尚未登录，请先完成登录后重试"
+                : failure.code ? `HTTP ${failure.code}` : "发送失败"),
             ...(failure.code ? { statusCode: failure.code } : {}),
+            ...(failure.backendAuthRequired ? { backendAuthRequired: true } : {}),
             statusCodeSource: "localFallback",
             inlineSendFailure: true
           });

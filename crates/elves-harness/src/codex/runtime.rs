@@ -43,7 +43,7 @@ fn is_empty_rollout_metadata_failure(failure: &anyhow::Error) -> bool {
         .downcast_ref::<super::super::ApiError>()
         .is_some_and(|error| {
             let message = error.message.to_ascii_lowercase();
-            error.code == 503
+            error.status_code() == 503
                 && !error.outcome_unknown
                 && message.contains("failed to read session metadata")
                 && message.contains("rollout at ")
@@ -863,14 +863,16 @@ impl Connection {
         if let Some(error) = frame.get("error") {
             let rejected = matches!(error["code"].as_i64(), Some(-32600 | -32601 | -32602));
             // 引擎内部错误可能出现在写入之后，不能当作“尚未发送”而允许重放。
-            let failure = anyhow::Error::from(super::super::ApiError {
-                code: if rejected { 409 } else { 503 },
-                message: format!(
-                    "Codex 操作失败：{}",
-                    error["message"].as_str().unwrap_or("未知错误")
-                ),
-                outcome_unknown: guard.is_some() && !rejected,
-            });
+            let failure = anyhow::Error::from(
+                super::super::ApiError::new(
+                    if rejected { 409 } else { 503 },
+                    format!(
+                        "Codex 操作失败：{}",
+                        error["message"].as_str().unwrap_or("未知错误")
+                    ),
+                )
+                .with_outcome_unknown(guard.is_some() && !rejected),
+            );
             // 仅 -32601 允许兼容旧引擎；权限、参数、内部错误或超时不能伪装成不支持置顶。
             return Err(if error["code"] == -32601 {
                 failure.context(UnsupportedMethod)

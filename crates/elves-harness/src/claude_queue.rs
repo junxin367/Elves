@@ -1029,10 +1029,9 @@ impl Claude {
                 .control(json!({"subtype":"shared_sync"}), Some(authorization))
                 .await
                 .map_err(|failure| {
-                    if failure
-                        .downcast_ref::<ApiError>()
-                        .is_some_and(|e| matches!(e.code, 401 | 403))
-                    {
+                    if failure.downcast_ref::<ApiError>().is_some_and(|e| {
+                        e.is_device_auth() || e.is_backend_auth_required() || e.status_code() == 403
+                    }) {
                         failure
                     } else {
                         // 提示里带上 Claude 连接端给出的实际原因（例如历史读取器启动失败），不能只说“无法核对”。
@@ -1386,7 +1385,7 @@ impl Claude {
                 .as_ref()
                 .err()
                 .and_then(|e| e.downcast_ref::<ApiError>())
-                .is_some_and(|e| e.code == 409);
+                .is_some_and(|e| e.status_code() == 409);
         let deferred = result.as_ref().is_ok_and(|r| r["deferred"] == true);
         let manual_version_recovery = result.as_ref().is_ok_and(|r| {
             matches!(

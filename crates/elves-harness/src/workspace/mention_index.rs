@@ -799,7 +799,7 @@ pub(crate) async fn mention_search_value(
         let cwd = crate::workspace_context(state, &identity, &authorization).await?;
         let root = match resolve_workspace_root(cwd, &authorization).await {
             Ok(root) => root,
-            Err(error) if error.code == 504 => return Err(ApiError::new(503, error.message)),
+            Err(error) if error.status_code() == 504 => return Err(ApiError::new(503, error.message)),
             Err(error) => return Err(error),
         };
         let watch_generation = state

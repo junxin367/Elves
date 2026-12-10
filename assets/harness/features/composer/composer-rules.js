@@ -1280,12 +1280,14 @@ export function deriveSlashMenuViewState(prev, {
 export function classifyInlineSendFailure(action, threadId, error) {
   const code = Number.isSafeInteger(error?.code) ? error.code : null;
   const msg = typeof error?.message === "string" ? error.message : "";
+  const backendAuthRequired = error?.backendAuthRequired === true || code === 424;
   const isLocalPolicyReject = code === 403 && /只读|暂存|远程|未开启|已关闭|不支持|无权/u.test(msg);
   const inline = action === "send" && !!threadId && !isLocalPolicyReject && (
-    [401, 402, 403, 500, 502, 503, 504].includes(code)
-    || /authentication|unauthorized|forbidden|not\s+logged\s+in|subscription_required|billing|credit\s+balance|unsupported_country_region_territory|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu.test(msg)
+    backendAuthRequired
+    || [401, 402, 403, 424, 500, 502, 503, 504].includes(code)
+    || /authentication|unauthorized|please\s+sign\s+in|forbidden|not\s+logged\s+in|subscription_required|billing|credit\s+balance|unsupported_country_region_territory|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu.test(msg)
   );
-  return { inline, code, message: msg };
+  return { inline, code, message: msg, backendAuthRequired };
 }
 
 // 用户要求全部模型菜单（含主输入区、侧边会话、设置及任务）统一最小宽度 250px、最大 350px，

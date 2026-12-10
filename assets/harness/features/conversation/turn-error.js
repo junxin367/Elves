@@ -148,7 +148,8 @@ function extractRealUpstreamHttpCode(error, unwrappedCode) {
     ];
   for (const candidate of candidates) {
     const code = validHttpStatusCode(candidate);
-    if (code != null) return code;
+    // 424（BACKEND_AUTH_REQUIRED_STATUS）是 Elves 后端隔离下游未登录的本地传输码，不是真实上游 HTTP 状态码，绝不展示为错误码前缀。
+    if (code != null && (code !== 424 || candidate === error?.upstreamStatusCode)) return code;
   }
   return null;
 }
@@ -161,7 +162,7 @@ function stripLeadingDuplicateCode(text, httpCode) {
 }
 
 // 明确不可恢复的阻断类错误判定（用于视觉 danger 优先级与重试拦截共用，避免 403/400/余额不足/上下文超限误归为瞬时限流）。
-const blockingErrorTextPattern = /unsupported_country_region_territory|country,\s*region,\s*or\s*territory\s*not\s*supported|not\s+available\s+in\s+your\s+(?:country|region)|region\s+not\s+supported|location\s+is\s+not\s+supported|authentication\s+required|authentication_error|invalid[\s_-]*api[\s_-]*key|\bunauthorized\b|subscription_required|credit\s+balance\s+is\s+too\s+low|insufficient[\s_-]*(?:quota|balance|credits)|context[\s_-]*window|not\s+logged\s+in|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu;
+const blockingErrorTextPattern = /unsupported_country_region_territory|country,\s*region,\s*or\s*territory\s*not\s*supported|not\s+available\s+in\s+your\s+(?:country|region)|region\s+not\s+supported|location\s+is\s+not\s+supported|authentication\s+required|authentication_error|invalid[\s_-]*api[\s_-]*key|\bunauthorized\b|no\s+browser\s+is\s+available\s+here|please\s+sign\s+in|subscription_required|credit\s+balance\s+is\s+too\s+low|insufficient[\s_-]*(?:quota|balance|credits)|context[\s_-]*window|not\s+logged\s+in|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu;
 // 瞬时受限 / 额度用完 / 服务器过载 / 容量不足 -> warning（琥珀警告，覆盖 Codex/Claude/AGY 原文）。
 const transientLimitOverloadTextPattern = /\b(?:usage[\s_-]*limit|rate[\s_-]*limit|ratelimit|too many requests|quota[\s_-]*(?:exceeded|exhausted|limit)|resource[\s_-]*exhausted|hit\s+your\s+(?:usage\s+)?limit|server[\s_-]*overloaded|overloaded_error|temporarily overloaded|capacity[\s_-]*(?:unavailable|exhausted))\b/iu;
 // 与后端 `crates/elves-harness/src/codex/projection.rs::is_retryable_turn_error` 保持完全一致的可重试文本白名单。
@@ -174,7 +175,10 @@ function classifyErrorTone(error, httpCode, message, extraDetails, unwrappedType
 
   // 1) 优先判定明确的鉴权/订阅/余额/地区/模型不存在/上下文超限/参数无效/未登录/CLI 退出失败 -> danger（错误红）
   //    优先于限流/过载文本判断，避免 403/401/400/404/insufficient_quota/context_window 因附带关键词被误染为琥珀黄。
-  if ([400, 401, 402, 403, 404, 413, 422].includes(httpCode)
+  if (error?.backendAuthRequired === true
+      || error?.statusCode === 424
+      || error?.code === 424
+      || [400, 401, 402, 403, 404, 413, 422, 424].includes(httpCode)
       || ["unauthorized", "contextwindowexceeded", "context_window_exceeded", "badrequest", "bad_request",
         "sandboxerror", "sandbox_error"].includes(variant)
       || ["authentication_failed", "authentication_error", "billing_error", "subscription_required",
@@ -200,7 +204,10 @@ function classifyErrorTone(error, httpCode, message, extraDetails, unwrappedType
 export function isRetryableTurnError(error, parsed = null) {
   if (!error || typeof error !== "object") return false;
   const info = parsed || parseTurnError(error);
-  if ([400, 401, 402, 403, 404, 413, 422].includes(info.httpCode)) return false;
+  if (error?.backendAuthRequired === true
+      || error?.statusCode === 424
+      || error?.code === 424
+      || [400, 401, 402, 403, 404, 413, 422, 424].includes(info.httpCode)) return false;
 
   const variant = codexErrorVariant(error);
   const errorCode = String(error?.errorCode || info.errorType || error?.error?.type || error?.error?.code || "").toLowerCase();

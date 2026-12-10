@@ -150,7 +150,7 @@ fn local_unrestricted_target_reads_outside_files_but_keeps_path_safety_rules() {
     ];
     for (path, code) in rejected {
         let error = local_unrestricted_target(&project_root, &path).unwrap_err();
-        assert_eq!(error.code, code, "{path}");
+        assert_eq!(error.status_code(), code, "{path}");
     }
     if cfg!(windows) {
         // Windows 上无盘符的 /xxx 会被系统当成当前盘根目录，不能当作本机路径。
@@ -1957,7 +1957,7 @@ async fn project_files_reject_outside_paths_and_revoked_devices() {
     let error = file(State(state.clone()), headers.clone(),
         Json(json!({"threadId":"thread-1","path":display_project_path(&outside.path().join("secret.txt"))})))
         .await.unwrap_err();
-    assert_eq!(error.code, 403);
+    assert_eq!(error.status_code(), 403);
     assert_eq!(
         files(
             State(state.clone()),
@@ -4906,7 +4906,7 @@ async fn workspace_live_dubious_ownership_repo_behavior() {
             "未信任的 dubious ownership 仓库不应伪装为无 Git 分支: {meta}"
         );
         let err = Repository::discover(target, auth).await.err().unwrap();
-        assert_eq!(err.code, 403, "unexpected err: {}", err.message);
+        assert_eq!(err.status_code(), 403, "unexpected err: {}", err.message);
         assert!(
             err.message.contains("safe.directory"),
             "错误提示应引导配置 safe.directory: {}",
@@ -5822,7 +5822,7 @@ async fn paths_exist_batch_checks_regular_files_and_rejects_escape_and_invalid_i
         let err = paths_exist_value(&web_state, device.clone(), bad)
             .await
             .unwrap_err();
-        assert_eq!(err.code, 400);
+        assert_eq!(err.status_code(), 400);
     }
 }
 
@@ -6118,7 +6118,7 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
         let err = mention_search_value(&web_state, device.clone(), bad)
             .await
             .unwrap_err();
-        assert_eq!(err.code, 400);
+        assert_eq!(err.status_code(), 400);
     }
 
     let _ = std::fs::remove_file(&escape_link);
@@ -6178,7 +6178,7 @@ async fn mention_search_does_not_cache_timed_out_or_cancelled_partial_index() {
         MentionChangeSet::empty(),
     )
     .unwrap_err();
-    assert_eq!(err.code, 503);
+    assert_eq!(err.status_code(), 503);
     assert!(
         web_state
             .controller

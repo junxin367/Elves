@@ -460,7 +460,7 @@ mod tests {
         ];
         for bad in invalid_cases {
             let err = validate_draft(&bad).expect_err(&format!("应拒绝非法草稿: {bad}"));
-            assert_eq!(err.code, 400);
+            assert_eq!(err.status_code(), 400);
             assert_eq!(err.message, "输入草稿格式无效");
         }
     }

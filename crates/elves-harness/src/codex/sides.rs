@@ -1552,19 +1552,21 @@ impl CodexHarness {
                 .is_some_and(|id| !id.is_empty() && id != parent)
             && crate::codex_service::subagent_parent_id(raw).is_none();
         if !valid {
-            return Err(ApiError {
-                code: 503,
-                message: "侧边会话已创建，但身份尚未确认；请查询原回执，不要重复创建".into(),
-                outcome_unknown: true,
-            }
+            return Err(ApiError::new(
+                503,
+                "侧边会话已创建，但身份尚未确认；请查询原回执，不要重复创建",
+            )
+            .with_outcome_unknown(true)
             .into());
         }
         let id = raw["id"].as_str().unwrap().to_owned();
         if persistent {
             return self.finish_persistent_side(parent, &fork, collaboration_mode,
                 payload["permissionMode"].clone(), &connection.generation, authorization).await
-                .map_err(|failure| ApiError { code:503, outcome_unknown:true,
-                    message:format!("持久侧边已创建，但初始化尚未全部确认；请查询原回执，不要重复创建：{failure}") }.into());
+                .map_err(|failure| ApiError::new(
+                    503,
+                    format!("持久侧边已创建，但初始化尚未全部确认；请查询原回执，不要重复创建：{failure}"),
+                ).with_outcome_unknown(true).into());
         }
         // 必须先确认边界已写入模型上下文，再登记可发送的侧边会话；失败不允许降级为普通 fork。
         let initialized = async {
@@ -1599,16 +1601,16 @@ impl CodexHarness {
                             Some("unsubscribed" | "notLoaded" | "notSubscribed")
                         )
                     });
-                return Err(ApiError {
-                code: 503,
-                message: if released {
-                    format!("侧边会话初始化失败，临时分支已关闭：{failure}")
-                } else {
-                    format!("侧边会话初始化失败，关闭结果待核对；请查询原回执，不要重复创建：{failure}")
-                },
-                outcome_unknown: !released,
-            }
-            .into());
+                return Err(ApiError::new(
+                    503,
+                    if released {
+                        format!("侧边会话初始化失败，临时分支已关闭：{failure}")
+                    } else {
+                        format!("侧边会话初始化失败，关闭结果待核对；请查询原回执，不要重复创建：{failure}")
+                    },
+                )
+                .with_outcome_unknown(!released)
+                .into());
             }
         };
         let mut metadata = raw.clone();
@@ -1642,12 +1644,9 @@ impl CodexHarness {
         };
         let mut projection = self.projection.write().await;
         if projection.generation != connection.generation {
-            return Err(ApiError {
-                code: 503,
-                message: "创建侧边会话期间服务连接已变化，请查询原回执".into(),
-                outcome_unknown: true,
-            }
-            .into());
+            return Err(ApiError::new(503, "创建侧边会话期间服务连接已变化，请查询原回执")
+                .with_outcome_unknown(true)
+                .into());
         }
         // 只清理已关闭的旧身份记录；过期侧边保留已取得的正文，用户明确关闭时才释放。
         if projection.sides.threads.len() >= 512 {
@@ -1819,12 +1818,9 @@ impl CodexHarness {
                         response["status"].as_str(),
                         Some("unsubscribed" | "notLoaded" | "notSubscribed")
                     ) {
-                        return Err(ApiError {
-                            code: 503,
-                            message: "侧边会话关闭结果未确认，请查询原回执".into(),
-                            outcome_unknown: true,
-                        }
-                        .into());
+                        return Err(ApiError::new(503, "侧边会话关闭结果未确认，请查询原回执")
+                            .with_outcome_unknown(true)
+                            .into());
                     }
                     self.projection.write().await.close_side(id);
                     self.loaded.lock().await.remove(id);
@@ -2585,11 +2581,10 @@ impl CodexHarness {
             .or_else(|| response["turnId"].as_str())
             .or(active.as_deref())
             .ok_or_else(|| {
-                anyhow::Error::from(ApiError {
-                    code: 503,
-                    message: "侧边消息轮次尚未确认，请查询原回执".into(),
-                    outcome_unknown: true,
-                })
+                anyhow::Error::from(
+                    ApiError::new(503, "侧边消息轮次尚未确认，请查询原回执")
+                        .with_outcome_unknown(true),
+                )
             })?
             .to_owned();
         let mut result = json!({"ok":true,"confirmed":true,"threadId":id,"turnId":turn,"clientUserMessageId":client,

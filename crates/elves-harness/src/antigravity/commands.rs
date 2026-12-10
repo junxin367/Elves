@@ -395,7 +395,7 @@ impl Antigravity {
                 let pre_commit_409 = ctx.thread_guard.is_some()
                     && err
                         .downcast_ref::<ApiError>()
-                        .is_some_and(|e| e.code == 409 && !e.outcome_unknown);
+                        .is_some_and(|e| e.status_code() == 409 && !e.outcome_unknown);
                 if pre_commit_409 {
                     Self::restore_acp_options(
                         &runtime,
@@ -809,7 +809,7 @@ impl Antigravity {
                 let pre_commit_409 = ctx.thread_guard.is_some()
                     && err
                         .downcast_ref::<ApiError>()
-                        .is_some_and(|e| e.code == 409 && !e.outcome_unknown);
+                        .is_some_and(|e| e.status_code() == 409 && !e.outcome_unknown);
                 if pre_commit_409 {
                     Self::restore_acp_options(
                         &runtime,

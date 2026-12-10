@@ -53,8 +53,7 @@ pub(super) fn consume_local_proof(
     if record.is_none_or(|(directory, expires)| {
         directory != state.controller.state_dir || expires <= now_ms()
     }) {
-        return Err(ApiError::new(
-            401,
+        return Err(ApiError::device_unauthorized(
             "本机授权已失效，请在 Elves 中重试启动",
         ));
     }

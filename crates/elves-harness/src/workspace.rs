@@ -878,7 +878,7 @@ fn probe_disk_capabilities_json(root: &Path, relative: &str) -> Result<Value, Ap
             }))
         }
         Ok(None) => Ok(empty_file_capabilities()),
-        Err(error) if matches!(error.code, 403 | 404 | 422) => Ok(empty_file_capabilities()),
+        Err(error) if matches!(error.status_code(), 403 | 404 | 422) => Ok(empty_file_capabilities()),
         Err(error) => Err(error),
     }
 }
@@ -965,7 +965,7 @@ pub(super) async fn file_capabilities_value(
             .await
             {
                 Ok(repo) => repo,
-                Err(error) if matches!(error.code, 403 | 404 | 409 | 422) => {
+                Err(error) if matches!(error.status_code(), 403 | 404 | 409 | 422) => {
                     return Ok::<_, ApiError>(empty_file_capabilities());
                 }
                 Err(error) => return Err(error),
@@ -979,7 +979,7 @@ pub(super) async fn file_capabilities_value(
             );
             let can_preview = match preview_res {
                 Ok(value) => value,
-                Err(error) if matches!(error.code, 403 | 404 | 409 | 422) => false,
+                Err(error) if matches!(error.status_code(), 403 | 404 | 409 | 422) => false,
                 Err(error) => return Err(error),
             };
             let mut disk = disk_res.map_err(|_| ApiError::new(503, "无法确认文件能力"))??;
@@ -1003,7 +1003,7 @@ pub(super) async fn file_capabilities_value(
         {
             Ok(target) => target,
             // 含 .. 越界、.git、工作区根路径、WSL 越界等均统一返回无可用磁盘能力，避免前端回退到乐观静态规则。
-            Err(error) if matches!(error.code, 400 | 403 | 404 | 422) => {
+            Err(error) if matches!(error.status_code(), 400 | 403 | 404 | 422) => {
                 return Ok(empty_file_capabilities());
             }
             Err(error) => return Err(error),
@@ -1086,7 +1086,7 @@ fn classify_paths_exist_targets(
         };
         let target = match project_relative_path(workspace_root, &effective, false) {
             Ok(relative) => ClassifiedPathExistTarget::Workspace(relative),
-            Err(error) if error.code == 403 && is_absolute_workspace_path(&effective) => {
+            Err(error) if error.status_code() == 403 && is_absolute_workspace_path(&effective) => {
                 needs_harness_roots = true;
                 ClassifiedPathExistTarget::ExternalAbsolute(effective)
             }
@@ -1218,7 +1218,7 @@ fn evaluate_paths_exist_batch_with_options(
                             }
                             break;
                         }
-                        Err(error) if error.code == 403 => continue,
+                        Err(error) if error.status_code() == 403 => continue,
                         Err(_) => break,
                     }
                 }
@@ -1309,7 +1309,7 @@ pub(super) async fn paths_exist_value(
         let workspace_root = match resolve_workspace_root(cwd.clone(), &authorization).await {
             Ok(root) => root,
             // 对齐 resolve_file_target_with_base / file_capabilities_value：工作区根不可解析时直接返回全 false，绝不落入引擎目录。
-            Err(error) if matches!(error.code, 403 | 404 | 422) => {
+            Err(error) if matches!(error.status_code(), 403 | 404 | 422) => {
                 let mut map = serde_json::Map::with_capacity(unique_paths.len());
                 for requested in unique_paths {
                     map.insert(requested, Value::Bool(false));
@@ -1317,7 +1317,7 @@ pub(super) async fn paths_exist_value(
                 return Ok::<_, ApiError>((map, serde_json::Map::new()));
             }
             // Git 10s 超时归口为应用层 503，在 HTTP 路径命中 featureReadFailure，避免慢仓库触发次通道重试与全站线路熔断。
-            Err(error) if error.code == 504 => return Err(ApiError::new(503, error.message)),
+            Err(error) if error.status_code() == 504 => return Err(ApiError::new(503, error.message)),
             Err(error) => return Err(error),
         };
         let (classified, needs_harness_roots) =
@@ -1681,7 +1681,7 @@ async fn resolve_file_target_with_scope(
     match project_relative_path(&root, &effective, allow_root) {
         Ok(path) => return Ok((root, path, false)),
         // 文件树仍以会话项目为根；仅外部文件引用扩展到所属引擎目录。
-        Err(error) if error.code == 403 && !allow_root => {}
+        Err(error) if error.status_code() == 403 && !allow_root => {}
         Err(error) => return Err(error),
     }
     let local_desktop = is_local_desktop(authorization);
@@ -1692,7 +1692,7 @@ async fn resolve_file_target_with_scope(
         Err(error) => return Err(error),
     };
     tokio::task::spawn_blocking(move || match harness_file_target(&roots, &effective) {
-        Err(error) if local_desktop && error.code == 403 => {
+        Err(error) if local_desktop && error.status_code() == 403 => {
             local_unrestricted_target(&root, &effective).map(|(r, p)| (r, p, true))
         }
         Ok((r, p)) => Ok((r, p, true)),
@@ -1718,7 +1718,7 @@ pub(super) async fn resolve_file_target_with_registered_projects(
         .await
     {
         Ok(found) => return Ok(found),
-        Err(error) if error.code == 403 && !allow_root => {
+        Err(error) if error.status_code() == 403 && !allow_root => {
             let trimmed = requested.trim();
             let unified = trimmed.replace('\\', "/");
             let bytes = unified.as_bytes();
@@ -2088,7 +2088,7 @@ fn harness_file_target(roots: &[PathBuf], requested: &str) -> Result<(PathBuf, S
     for root in roots {
         let path = match project_relative_path(root, requested, false) {
             Ok(path) => path,
-            Err(error) if error.code == 403 => continue,
+            Err(error) if error.status_code() == 403 => continue,
             Err(error) => return Err(error),
         };
         let canonical = std::fs::canonicalize(root)

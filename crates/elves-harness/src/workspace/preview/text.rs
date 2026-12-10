@@ -43,7 +43,7 @@ pub(super) fn can_read_initial_window(
     let default_window = Window::default();
     match window(f, size, enc, ext, &default_window) {
         Ok(_) => Ok(true),
-        Err(error) if error.code == 422 => Ok(false),
+        Err(error) if error.status_code() == 422 => Ok(false),
         Err(error) => Err(error),
     }
 }

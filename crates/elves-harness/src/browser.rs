@@ -124,7 +124,7 @@ pub(super) async fn tunnel(
                 error = authorization_lost(&authorization) => Err(error),
             };
             if let Err(error) = result {
-                let response = json!({"ok":false,"code":error.code,"message":error.message});
+                let response = json!({"ok":false,"code":error.status_code(),"message":error.message});
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
                     socket.send(WebSocketMessage::Text(response.to_string().into())),

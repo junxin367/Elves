@@ -1132,7 +1132,7 @@ mod tests {
             Err(("error", "会话繁忙".into()))
         );
         assert_eq!(
-            send_outcome(Err(ApiError::new(401, "授权失效").after_admission()))
+            send_outcome(Err(ApiError::device_unauthorized("授权失效").after_admission()))
                 .unwrap_err()
                 .0,
             "unknown",
@@ -1883,7 +1883,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(err.code, 400, "update 应拒绝非法子命令：{bad}");
+            assert_eq!(err.status_code(), 400, "update 应拒绝非法子命令：{bad}");
         }
         // 合法更新同时刷新 prompt 与 inputPrompt。
         let updated = store

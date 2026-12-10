@@ -1379,7 +1379,10 @@ fn agy_native_error_preserves_text_and_only_explicit_details() {
     let transport = anyhow::Error::new(ApiError::new(503, "connection closed"));
     assert!(acp::turn_error(&transport).get("nativeMessage").is_none());
     let auth = acp::map_acp_rpc_error(-32000, "Authentication required", None);
-    assert_eq!(auth.downcast_ref::<ApiError>().unwrap().code, 401);
+    let auth_api = auth.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(auth_api.status_code(), crate::BACKEND_AUTH_REQUIRED_STATUS);
+    assert!(auth_api.is_backend_auth_required());
+    assert_eq!(acp::turn_error(&auth)["statusCode"], 401);
 }
 
 #[tokio::test]
@@ -2230,7 +2233,7 @@ async fn audit_stop_closed_writer_returns_failure_without_marking_cancelled() {
     rt.client.close().await;
     let failure = ag.command("stop", &json!({"threadId":"antigravity-audit"}), &auth).await.unwrap_err();
     let api = failure.downcast_ref::<ApiError>().unwrap();
-    assert_eq!(api.code, 503);
+    assert_eq!(api.status_code(), 503);
     assert!(api.message.contains("停止请求发送失败"));
     assert!(!api.outcome_unknown, "写入队列未接收取消请求时仍可明确返回发送失败");
     let c = ag.conversation("antigravity-audit").await.unwrap();
@@ -3604,7 +3607,7 @@ fn queue_supports_enqueue_reorder_edit_and_pause() {
     assert_eq!(view["action"], "compact");
     assert_eq!(view["text"], "压缩上下文");
     let err = cq.begin_edit(&compact_item.id, "edit-compact", &json!({"originalText":null,"clientUserMessageId":null,"createdAt":30})).unwrap_err();
-    assert_eq!(err.code, 400);
+    assert_eq!(err.status_code(), 400);
 }
 
 #[test]
@@ -3964,7 +3967,7 @@ async fn naming_context_and_rename_expected_name_support_antigravity() {
         .await
         .unwrap_err();
     assert_eq!(
-        stale.downcast_ref::<ApiError>().map(|e| e.code),
+        stale.downcast_ref::<ApiError>().map(|e| e.status_code()),
         Some(409)
     );
     // 已有自定义标题后，初始自动命名 eligible 为 false。
@@ -6791,7 +6794,7 @@ async fn passive_wakeup_round2_regressions_cross_channel_request_cooldown_merge_
         .await
         .unwrap_err();
     assert_eq!(
-        close_err.downcast_ref::<ApiError>().map(|e| e.code),
+        close_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
         Some(409)
     );
     assert!(ag.runtimes.lock().await.contains_key(tid));
@@ -6955,14 +6958,14 @@ async fn passive_wakeup_round3_regressions_queue_409_stale_baseline_and_request_
         .deliver_queued(tid, normal_msg, false, guard, lc1)
         .await
         .unwrap_err();
-    assert_eq!(normal_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(normal_err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
     let lc2 = ag.lifecycle_gate.read().await;
     let guard2 = lock.lock_owned().await;
     let compact_err = ag
         .deliver_queued(tid, compact_msg, false, guard2, lc2)
         .await
         .unwrap_err();
-    assert_eq!(compact_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(compact_err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
     let after_defer = ag.conversation(tid).await.unwrap();
     assert!(!after_defer.remote_queue.paused, "409 延后不得暂停整条队列");
     assert_eq!(after_defer.remote_queue.messages[0].state, "queued");
@@ -7092,7 +7095,7 @@ async fn passive_wakeup_round4_regressions_tool_watchdog_bound_rewound_cross_fil
             )
             .await
             .unwrap_err();
-        assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+        assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
         assert!(
             guard_slot.is_some() && lc_slot.is_some(),
             "pre-commit 409 返回时必须保留 thread_lock 与 lifecycle_gate 供调用方原子回滚"
@@ -8930,7 +8933,7 @@ async fn editable_last_message_blocks_acp_trailing_error_and_allows_mid_turn_err
         .await
         .unwrap_err();
     assert_eq!(
-        edit_err.downcast_ref::<ApiError>().map(|e| e.code),
+        edit_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
         Some(409),
         "报错末轮调用 editMessage 必须返回 409: {edit_err:#}"
     );
@@ -9072,7 +9075,7 @@ async fn editable_last_message_allows_native_cancelled_last_turn() {
             )
             .await
             .unwrap_err();
-        assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.code), Some(409), "{label}应返回 409: {err:#}");
+        assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409), "{label}应返回 409: {err:#}");
     }
     assert_eq!(rewind_calls.load(Ordering::SeqCst), 0, "被拒绝的编辑不得触发 /rewind");
 
@@ -9160,7 +9163,7 @@ async fn editable_last_message_allows_native_cancelled_last_turn() {
             )
             .await
             .unwrap_err();
-        assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.code), Some(409), "{label}应返回 409: {err:#}");
+        assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409), "{label}应返回 409: {err:#}");
     }
     assert_eq!(rewind_calls.load(Ordering::SeqCst), 0, "未确认消息拦截时不得触发 /rewind");
 }
@@ -9373,20 +9376,20 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         json!({ "threadId": tid, "turnId": "" }),
     ] {
         let err = ag.command("forkThread", &bad_payload, &auth).await.unwrap_err();
-        assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.code), Some(400), "非法载荷应返回 400: {bad_payload}");
+        assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(400), "非法载荷应返回 400: {bad_payload}");
     }
     let early_err = ag
         .command("forkThread", &json!({ "threadId": tid, "turnId": "turn-1" }), &auth)
         .await
         .unwrap_err();
-    assert_eq!(early_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(early_err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
     assert!(early_err.to_string().contains("仅支持从最新进度分支"));
 
     let missing_err = ag
         .command("forkThread", &json!({ "threadId": tid, "turnId": "turn-missing" }), &auth)
         .await
         .unwrap_err();
-    assert_eq!(missing_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(missing_err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
 
     // 3) 运行中与压缩中必须返回 409 拒绝分支。
     {
@@ -9394,7 +9397,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         saved.conversations.get_mut(tid).unwrap().active_turn_id = Some("turn-2".into());
     }
     let active_err = ag.command("forkThread", &json!({ "threadId": tid }), &auth).await.unwrap_err();
-    assert_eq!(active_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(active_err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
     {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
@@ -9402,7 +9405,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         c.compaction = json!({ "state": "running" });
     }
     let compact_err = ag.command("forkThread", &json!({ "threadId": tid }), &auth).await.unwrap_err();
-    assert_eq!(compact_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(compact_err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
     {
         let mut saved = ag.saved.lock().await;
         saved.conversations.get_mut(tid).unwrap().compaction = json!({ "state": "idle" });
@@ -9548,7 +9551,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         .command("forkThread", &json!({ "threadId": tid }), &auth)
         .await
         .unwrap_err();
-    assert_eq!(unsup_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(unsup_err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
     let downgraded = ag.conversation(tid).await.unwrap();
     assert_eq!(downgraded.supports_native_fork, Some(false));
     assert_eq!(
@@ -9848,7 +9851,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         .command("createSideThread", &json!({ "threadId": tid }), &auth)
         .await
         .unwrap_err();
-    assert_eq!(no_append_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(no_append_err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
 
     // 3) 恢复双能力支持，在父会话执行中并发创建临时侧边（默认 persistentSideThreads=false）。
     std::fs::write(&mode_file, "ok").unwrap();
@@ -9939,7 +9942,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         body["threadId"] = json!(temp_side_id);
         let err = ag.command(action, &body, &auth).await.unwrap_err();
         assert_eq!(
-            err.downcast_ref::<ApiError>().map(|e| e.code),
+            err.downcast_ref::<ApiError>().map(|e| e.status_code()),
             Some(409),
             "侧边会话应拒绝 {action}: {err}"
         );
@@ -10091,7 +10094,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         .await
         .unwrap_err();
     assert_eq!(
-        edit_goal_err.downcast_ref::<ApiError>().map(|e| e.code),
+        edit_goal_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
         Some(409),
         "临时侧边 editQueued 必须拦截 /goal 目标命令"
     );
@@ -10174,7 +10177,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     assert_eq!(released_detail["thread"]["readOnly"], true);
     // R2 回归：只读/退订侧边调用 naming_context 必须直接返回 409，避免白耗推理。
     let readonly_naming_err = ag.naming_context(&temp_side_id, false).await.unwrap_err();
-    assert_eq!(readonly_naming_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(readonly_naming_err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
     assert!(
         ag.conversation(&temp_side_id).await.unwrap().side.unwrap().native_cleaned,
         "临时侧边闲置退订清盘后必须持久化 native_cleaned=true"
@@ -10184,7 +10187,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         .command("rename", &json!({ "threadId": temp_side_id, "title": "不应改名" }), &auth)
         .await
         .unwrap_err();
-    assert_eq!(rename_readonly_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(rename_readonly_err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
     let mark_read_ok = ag
         .command("markRead", &json!({ "threadId": temp_side_id }), &auth)
         .await
@@ -10203,7 +10206,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         .command("send", &json!({ "threadId": temp_side_id, "prompt": "再发" }), &auth)
         .await
         .unwrap_err();
-    assert_eq!(blocked_send.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(blocked_send.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
 
     // 9) 关闭临时侧边：隐藏条目、验证重复关闭幂等（不报 404），并防止 merge_discovered_session 将其复活进主列表。
     let closed_temp = ag
@@ -10275,7 +10278,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         .await
         .unwrap_err();
     assert_eq!(
-        rebind_side_err.downcast_ref::<ApiError>().map(|e| e.code),
+        rebind_side_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
         Some(409),
         "admin_rebind_native_id 必须拒绝侧边会话"
     );
@@ -10368,7 +10371,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         .command("deleteThread", &json!({ "threadId": tid, "permanent": true }), &auth)
         .await
         .unwrap_err();
-    assert_eq!(parent_busy_side_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+    assert_eq!(parent_busy_side_err.downcast_ref::<ApiError>().map(|e| e.status_code()), Some(409));
     assert!(
         parent_busy_side_err.to_string().contains("侧边会话执行中"),
         "侧边运行中必须拒绝删除主会话: {parent_busy_side_err}"
@@ -11298,7 +11301,7 @@ async fn command_metadata_guards_warm_and_unknown_characterization() {
         .await
         .unwrap_err();
     let api = unknown_err.downcast_ref::<ApiError>().unwrap();
-    assert_eq!(api.code, 409);
+    assert_eq!(api.status_code(), 409);
     assert_eq!(api.message, "此操作暂不支持 Antigravity 会话");
 
     // storage_failed=true 时非 stop 在入口即被 503 拦截；stop 豁免入口门禁进入 cmd_stop 保留内存暂停意图。

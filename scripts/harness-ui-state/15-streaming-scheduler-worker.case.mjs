@@ -1041,6 +1041,46 @@ test("首轮加固：调度器优先级提升、多订阅方深拷贝隔离、Sh
     "回落 HTTP 时须传入已显式标脏次通道的新测量快照，防止再选到刚 401 的次通道"
   );
 
+  // 4b-2) 下游模型 CLI 未登录（424 / backendAuthRequired）绝不能触发 Elves 设备退出或标脏次通道。
+  unavailableOrigins.length = 0;
+  httpCalls.length = 0;
+  nextWsReply = {
+    status: 424,
+    body: { ok: false, message: "Authentication required", backendAuthRequired: true, notSent: true },
+    origin: "http://127.0.0.1:45223",
+    secondaryChannel: false
+  };
+  await assert.rejects(
+    () => apiCtx.api("/api/read/skills", { backend: "antigravity", instanceId: "antigravity:wsl:test" }),
+    err => err?.code === 424 && err?.backendAuthRequired === true
+  );
+  assert.equal(authRequiredCount, 0, "424 下游 CLI 未登录不得触发主页面登出");
+  assert.equal(unavailableOrigins.length, 0, "424 下游 CLI 未登录不得标脏通道");
+
+  nextWsReply = {
+    status: 401,
+    body: { ok: false, message: "Authentication required", backendAuthRequired: true, notSent: true },
+    origin: "http://127.0.0.1:45223",
+    secondaryChannel: false
+  };
+  await assert.rejects(
+    () => apiCtx.api("/api/read/models", { backend: "antigravity", instanceId: "antigravity:wsl:test" }),
+    err => err?.code === 401 && err?.backendAuthRequired === true
+  );
+  assert.equal(authRequiredCount, 0, "带 backendAuthRequired 标记的 401 纵深防线不得触发主页面登出");
+
+  nextWsReply = {
+    status: 401,
+    body: { ok: false, message: "设备授权已撤销或过期" },
+    origin: "http://127.0.0.1:45223",
+    secondaryChannel: false
+  };
+  await assert.rejects(
+    () => apiCtx.api("/api/read/models", { backend: "codex" }),
+    err => err?.code === 401 && !err?.backendAuthRequired
+  );
+  assert.equal(authRequiredCount, 1, "真正的 Elves 设备授权 401 仍必须触发主页面重新登录");
+
   // 4c) harnessDiagnostics 不走 WS 直走 HTTP；只读 /api/settings/permissions 不推进 epoch，回执完成推进 epoch。
   wsCalls.length = 0;
   httpCalls.length = 0;

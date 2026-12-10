@@ -159,14 +159,18 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
   try { result = await api(`/api/action/${action}`, payload, id); }
   catch (error) {
     if (!currentAuthorization()) throw error;
+    const backendAuth = source => source?.backendAuthRequired === true || source?.code === 424
+      ? { backendAuthRequired: true } : {};
     const failureState = operationErrorState(error);
     if (error.notSubmitted && failureState === "failed") {
       if (goalAction) Object.assign(error, { receiptId: id, goalReceipt: {
-        state: "failed", result: { ok: false, notSent: true, message: error.message }
+        state: "failed", result: { ok: false, notSent: true, message: error.message, ...(error.code ? { code: error.code } : {}), ...backendAuth(error) }
       } });
       if (ownsPending()) {
         const unsent = own();
-        markReceiptFeedback(unsent, "failed", { ok: false, notSent: true, message: error.message, code: error.code });
+        markReceiptFeedback(unsent, "failed", {
+          ok: false, notSent: true, message: error.message, code: error.code, ...backendAuth(error)
+        });
         try {
           await recoverFailedInput(unsent);
           if (own() === unsent) savePending(null, unsent);
@@ -179,8 +183,8 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
     }
     if (goalAction && ownsPending()) {
       const receipt = { state: failureState,
-        result: { ok: false, message: error.message, code: error.code, outcomeUnknown: failureState === "unknown" } };
-      Object.assign(error, { goalReceipt: receipt, receiptId: id, result: receipt.result, outcomeUnknown: failureState === "unknown" });
+        result: { ok: false, message: error.message, code: error.code, ...backendAuth(error), outcomeUnknown: failureState === "unknown" } };
+      Object.assign(error, { goalReceipt: receipt, receiptId: id, result: receipt.result, ...backendAuth(error), outcomeUnknown: failureState === "unknown" });
       updateGoalComposerPending({ ...own(), result: receipt.result, receiptState: receipt.state });
       throw error;
     }
@@ -190,7 +194,9 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
     if (reliable) {
       if (failureState === "failed" && ownsPending()) {
         const rejected = own();
-        markReceiptFeedback(rejected, "failed", { ok: false, message: error.message, code: error.code });
+        markReceiptFeedback(rejected, "failed", {
+          ok: false, message: error.message, code: error.code, ...backendAuth(error)
+        });
         try {
           await recoverFailedInput(rejected);
           if (own() === rejected) savePending(null, rejected);
@@ -237,7 +243,9 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
     throw Object.assign(new Error(data.message || (result.state === "pending"
       ? "目标提交仍在处理，请稍后查回执" : "目标未确认完成，草稿与回执已保留")), {
       goalReceipt: result, receiptId: id, result: data, goalSubmission,
-      code: data.code, outcomeUnknown: ["pending", "unknown"].includes(goalReceiptOutcome(result, action))
+      code: data.code,
+      ...(data.backendAuthRequired === true || data.code === 424 ? { backendAuthRequired: true } : {}),
+      outcomeUnknown: ["pending", "unknown"].includes(goalReceiptOutcome(result, action))
     });
   }
   if (result.state === "pending") {
@@ -309,6 +317,7 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
       result: result.result, goalSubmission: result.result?.goalSubmission, code: result.result?.code,
       receiptId: id, operationState: "failed",
       ...(result.result?.notSent === true ? { notSent: true } : {}),
+      ...(result.result?.backendAuthRequired === true || result.result?.code === 424 ? { backendAuthRequired: true } : {}),
       ...(["approve", "answer"].includes(action) ? { approvalState: "failed" } : {})
     });
   }

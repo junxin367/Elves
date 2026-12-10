@@ -986,7 +986,7 @@ pub(super) async fn authorized(state: &WebState, headers: &HeaderMap) -> Result<
         .controller
         .authorize(headers)
         .await
-        .ok_or_else(|| ApiError::new(401, "设备未授权或授权已过期"))
+        .ok_or_else(|| ApiError::device_unauthorized("设备未授权或授权已过期"))
 }
 
 #[derive(Default)]
@@ -1121,7 +1121,7 @@ pub(super) async fn complete_login(
         .access_key
         .clone()
         .filter(|key| key.id == verified_key.id)
-        .ok_or_else(|| ApiError::new(401, "访问密钥刚被更换，请使用新密钥"))?;
+        .ok_or_else(|| ApiError::device_unauthorized("访问密钥刚被更换，请使用新密钥"))?;
     if !state.controller.accepting_requests() {
         return Err(ApiError::new(503, "服务已关闭"));
     }
@@ -1143,7 +1143,7 @@ pub(super) async fn complete_login(
         return Err(if auth.login_locked {
             login_locked_error()
         } else {
-            ApiError::new(401, "访问密钥不正确")
+            ApiError::device_unauthorized("访问密钥不正确")
         });
     }
     let previous_devices = auth.devices.clone();
@@ -1852,7 +1852,7 @@ pub(super) async fn execute_read_value(
                 })?;
             let result = native_result(raw).map_err(|error| {
                 let error_message = error.message.to_ascii_lowercase();
-                if error.code == 410
+                if error.status_code() == 410
                     || error_message.contains("thread not loaded:")
                     || error_message.contains("unknown thread:")
                     || error_message.contains("no rollout found for thread id ")
@@ -1862,7 +1862,7 @@ pub(super) async fn execute_read_value(
                         json!({
                             "action": action,
                             "threadId": payload.get("threadId").and_then(Value::as_str),
-                            "code": error.code,
+                            "code": error.status_code(),
                             "message": error.message.clone()
                         }),
                     );
@@ -2352,10 +2352,13 @@ pub(super) fn native_result(value: Value) -> Result<Value, ApiError> {
     if value["ok"] == true {
         Ok(value)
     } else {
-        Err(ApiError::new(
-            value["code"].as_u64().unwrap_or(503) as u16,
-            value["message"].as_str().unwrap_or("原生会话操作失败"),
-        ))
+        let message = value["message"].as_str().unwrap_or("原生会话操作失败");
+        let code = value["code"].as_u64().unwrap_or(503) as u16;
+        if value["backendAuthRequired"] == true || code == super::BACKEND_AUTH_REQUIRED_STATUS {
+            Err(ApiError::backend_auth_required(message))
+        } else {
+            Err(ApiError::new(code, message))
+        }
     }
 }
 
