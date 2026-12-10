@@ -6,6 +6,12 @@ import {
   COMMAND_SKILL_NAME_RE, SKILL_MD_PATH_RE, canonicalSkillPathKey, commandSkillBackendFromPath,
   decodeLocalSkillUri, isCommandSkillPath, isOpenableSkillPath, normalizeSkillFilePath
 } from "../../skill-path.js";
+import {
+  canScheduleMessage,
+  canStartGoal,
+  canSteerRunningTurn,
+  evaluateComposerGuards
+} from "../../core/action-guards.js";
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH } from "../../ui/menu-parts.js";
 import { menuHorizontalLeft } from "../../ui/position.js";
 import { parseFileMentionPath } from "./file-mentions.js";
@@ -80,6 +86,15 @@ export function supportedModelEffortsFor(model) {
 
 // 用户要求服务模式与注入的 GPT 名称判定一致，不再依赖 API 模型目录声明 Fast；
 // requestModel 保留别名实际目标，不能因显示名像 GPT 就为 Claude 等模型开放。
+/**
+ * @param {string} modelId
+ * @param {{
+ *   fastModelAliases?: { [key: string]: string } | null,
+ *   modelsList?: Array<{ id?: string, requestModel?: string, request_model?: string, model?: string }>,
+ *   lookupModel?: ((id: string) => { id?: string, requestModel?: string, request_model?: string, model?: string } | null | undefined) | null
+ * }} [options]
+ * @returns {string}
+ */
 export function resolveFastRequestModel(modelId, {
   fastModelAliases = null,
   modelsList = [],
@@ -101,6 +116,16 @@ export function isFastModelSupported(modelId, options = {}) {
     && /^gpt-\d/i.test(requestModel.trim().split("/").at(-1) || "");
 }
 
+/**
+ * @param {{
+ *   modelSupported?: boolean,
+ *   directoryReady?: boolean,
+ *   availability?: { available?: boolean, reason?: string } | null,
+ *   preference?: boolean,
+ *   serviceFastMode?: boolean,
+ *   modelLoadError?: string
+ * }} [options]
+ */
 export function evaluateFastModePolicy({
   modelSupported = false,
   directoryReady = false,
@@ -481,6 +506,12 @@ export function scoreSlashCandidate(rawQuery, { names = [], description = "" } =
   return scoreSlashDescription(description, q);
 }
 
+/**
+ * @param {string} text
+ * @param {number} index
+ * @param {{ has?: (value: number) => boolean } | null} [boundaryOffsets]
+ * @returns {boolean}
+ */
 function isSlashBoundaryAt(text, index, boundaryOffsets = null) {
   if (index === 0) return true;
   if (index < 0 || index > text.length) return false;
@@ -489,6 +520,12 @@ function isSlashBoundaryAt(text, index, boundaryOffsets = null) {
   return typeof boundaryOffsets?.has === "function" && boundaryOffsets.has(index);
 }
 
+/**
+ * @param {string} text
+ * @param {string} prefix
+ * @param {{ has?: (value: number) => boolean } | null} [boundaryOffsets]
+ * @returns {number[]}
+ */
 function locateAllSlashPrefixes(text, prefix, boundaryOffsets = null) {
   const positions = [];
   if (!prefix) return positions;
@@ -538,6 +575,12 @@ function assignOrderPreservingMinCost(rows, cols, costFn) {
   return pairs;
 }
 
+/**
+ * @param {any[]} entries
+ * @param {any} query
+ * @param {string} normalizedText
+ * @param {{ has?: (value: number) => boolean } | null} [boundaryOffsets]
+ */
 function evaluateCommittedList(entries, query, normalizedText, boundaryOffsets = null) {
   const groups = new Map();
   for (const entry of entries) {
@@ -608,6 +651,13 @@ function caseInsensitivePrefixLength(text, start, expectedLower) {
   return matched === expectedLower ? idx - start : -1;
 }
 
+/**
+ * @param {any} entry
+ * @param {any} query
+ * @param {string} normalizedText
+ * @param {boolean} hasPromptText
+ * @param {{ has?: (value: number) => boolean } | null} [boundaryOffsets]
+ */
 function evaluateEscapedEntry(entry, query, normalizedText, hasPromptText, boundaryOffsets = null) {
   const rawDismissed = normalizeSlashSpaces(entry?.queryRaw ?? "");
   const dismissedLower = rawDismissed.toLowerCase();
@@ -690,6 +740,11 @@ export function recordSlashSuppression(suppressed, entry) {
 // 对齐 Codex App `dismissedMatch`（Esc 抑制 + 退格恢复）与 Elves Claude/Antigravity 插入 `/<command> ` 防复弹保护；
 // 兼容单条状态对象及复合多命令容器 `{ scope, escaped, committed: [...] }`。
 // 同步核对：session-menu-controller.js（pane-skill Esc 回调、recordCommittedSlash、resolveUnsuppressedSlashQuery、resetSlashSuppression）。
+/**
+ * @param {any} suppressed
+ * @param {any} query
+ * @param {{ promptText?: string, scope?: string, boundaryOffsets?: { has?: (value: number) => boolean } | null }} [options]
+ */
 export function evaluateSlashSuppression(suppressed, query, { promptText, scope = "", boundaryOffsets = null } = {}) {
   if (!suppressed) return { nextSuppressed: null, blocked: false };
   if (suppressed.scope != null && suppressed.scope !== scope) {
@@ -737,6 +792,13 @@ const AT_QUERY_MAX_LENGTH = 160;
 const AT_TRIGGER_DELIMITERS = new Set([..."([{\uFF08\u3010，。、；：！？“‘「『《,;:!?"]);
 const AT_UNQUOTED_STOP_RE = /[\s\u00A0@"'`<>，。、；：！？（）【】《》「」『』“”‘’,;!?]/;
 
+/**
+ * @param {string} text
+ * @param {number} index
+ * @param {number} [boundary]
+ * @param {{ has?: (value: number) => boolean } | null} [boundaryOffsets]
+ * @returns {boolean}
+ */
 function isAtBoundaryAt(text, index, boundary = 0, boundaryOffsets = null) {
   if (index === boundary || index === 0) return true;
   if (index < 0 || index > text.length) return false;
@@ -745,6 +807,10 @@ function isAtBoundaryAt(text, index, boundary = 0, boundaryOffsets = null) {
   return typeof boundaryOffsets?.has === "function" && boundaryOffsets.has(index);
 }
 
+/**
+ * @param {any} snapshot
+ * @param {{ minStart?: number }} [options]
+ */
 export function readAtQuery(snapshot, { minStart } = {}) {
   if (!snapshot) return null;
   const rawStart = snapshot.selectionStart;
@@ -825,6 +891,11 @@ export function recordAtSuppression(suppressed, entry) {
   };
 }
 
+/**
+ * @param {any} suppressed
+ * @param {any} query
+ * @param {{ promptText?: string, scope?: string, boundaryOffsets?: { has?: (value: number) => boolean } | null }} [options]
+ */
 export function evaluateAtSuppression(suppressed, query, { promptText, scope = "", boundaryOffsets = null } = {}) {
   if (!suppressed) return { nextSuppressed: null, blocked: false };
   if (suppressed.scope != null && suppressed.scope !== scope) {
@@ -1097,7 +1168,7 @@ function parsePastedInlineMentionsCore(html, {
     for (const child of node.childNodes || []) visit(child, tag, nextInPre);
     if (block && hasContent) pendingBlockBreak = true;
   };
-  for (const child of root.childNodes || []) visit(child, "BODY", false);
+  for (const child of Array.from(root.childNodes || [])) visit(child, "BODY", false);
   return { text, skills, fileMentions, inlineQuotes };
 }
 
@@ -1164,6 +1235,9 @@ export function parsePastedFileMentionsFromHtml(html) {
 /**
  * 单次 DOM 遍历统一解析剪贴板 HTML 中的行内 Skill 与 @文件提及芯片，
  * 同时提取同序 `_offset` 与 `_order`，避免混合复制/拖放时先命中 Skill 而丢失 `@file` 芯片。
+ *
+ * @param {string} html
+ * @param {string | { backend?: string } | null} [optionsOrBackend]
  */
 export function parsePastedInlineMentionsFromHtml(html, optionsOrBackend = "codex") {
   const backend = typeof optionsOrBackend === "string"
@@ -1190,6 +1264,15 @@ export function parseGoalPrefix(value, backend = "codex") {
   return { start: 0, end: match[0].length, tokenEnd };
 }
 
+/**
+ * @param {string} text
+ * @param {{
+ *   backend?: string,
+ *   backendGoalReady?: boolean,
+ *   selectedSkills?: Array<{ _offset?: number }>,
+ *   unsupportedGoalControl?: ((value: string) => unknown) | null
+ * }} [options]
+ */
 export function resolveTypedGoalPrefix(text, {
   backend = "codex",
   backendGoalReady = true,
@@ -1221,6 +1304,16 @@ export function resolveSessionSkillContext(threadId, backend, instanceId) {
   };
 }
 
+/**
+ * @param {string} scope
+ * @param {{
+ *   skillScope?: string,
+ *   skillChoices?: unknown[],
+ *   skillCatalogs?: { get?: (key: string) => { backend?: string, data?: unknown[], globalPaths?: string[] } | undefined } | null,
+ *   globalSkillChoices?: Array<{ path?: string }>,
+ *   skillScopeKey?: (value: string) => string
+ * }} [options]
+ */
 export function resolveSessionSkillList(scope, {
   skillScope = "",
   skillChoices = [],
@@ -1233,10 +1326,10 @@ export function resolveSessionSkillList(scope, {
   // 仅当共享目录尚无记录时，兼容回退调用方传入的 skillChoices（如未填充 skillCatalogs 的既有测试夹具）。
   const record = skillCatalogs?.get?.(skillScopeKey(scope));
   if (record && Array.isArray(record.data)) {
-    if (["claude", "antigravity"].includes(record.backend)) return record.data;
+    if (typeof record.backend === "string" && ["claude", "antigravity"].includes(record.backend)) return record.data;
     const allowedGlobals = Array.isArray(record.globalPaths) ? new Set(record.globalPaths) : null;
     const globals = Array.isArray(globalSkillChoices)
-      ? (allowedGlobals ? globalSkillChoices.filter(skill => allowedGlobals.has(skill.path)) : globalSkillChoices)
+      ? (allowedGlobals ? globalSkillChoices.filter(skill => typeof skill?.path === "string" && allowedGlobals.has(skill.path)) : globalSkillChoices)
       : [];
     return [...globals, ...record.data];
   }
@@ -1368,6 +1461,49 @@ export function fitFloatingApprovalArea(root, { containerTop = 0, clearWhenEmpty
   root.style.setProperty("--approval-lift", `${Math.max(0, anchorBottom - bottom)}px`);
 }
 
+/**
+ * 基于 core/action-guards.js 统一评估输入区操作门禁，供发送区、+ 菜单与定时弹窗共享同一份门禁真相源。
+ * 保留 typeof 探测兜底，确保旧 vm 源码切片辅助（scripts/harness-source.mjs）剥离 import 时零回归。
+ *
+ * @param {import("../../core/action-guards.js").ActionGuardInput | null | undefined} snapshot
+ * @returns {import("../../core/action-guards.js").ComposerGuardEvaluation | null}
+ */
+export function evaluateComposerActionGuards(snapshot) {
+  if (typeof evaluateComposerGuards !== "function") return null;
+  return evaluateComposerGuards(snapshot);
+}
+
+/**
+ * 构建输入区左侧“+”添加菜单项；支持直接传入集中式 Action Guards 评估结果（guards / guardSnapshot）
+ * 统一驱动定时发送、目标模式与附件入口的禁用态与说明，同时完全向后兼容既有离散布尔参数。
+ *
+ * @param {{
+ *   readOnly?: boolean,
+ *   inlineDescriptions?: boolean,
+ *   scheduledSupported?: boolean,
+ *   scheduledDisabled?: boolean | null,
+ *   selectedScheduledAt?: number | null,
+ *   scheduledLabel?: string,
+ *   onOpenSchedule?: (() => void) | null,
+ *   compactSupported?: boolean,
+ *   compactUsageText?: string,
+ *   compactDisabled?: boolean,
+ *   onTriggerCompaction?: (() => void) | null,
+ *   goalSupported?: boolean,
+ *   selectedGoal?: string | boolean | null,
+ *   goalDisabled?: boolean,
+ *   goalDescription?: string,
+ *   renderGoalIcon?: (() => unknown) | null,
+ *   onToggleGoal?: (() => void) | null,
+ *   localFilesSupported?: boolean,
+ *   localFilesDisabled?: boolean,
+ *   onChooseLocalFiles?: (() => void) | null,
+ *   imagesDisabled?: boolean,
+ *   onChooseImages?: (() => void) | null,
+ *   guards?: import("../../core/action-guards.js").ComposerGuardEvaluation | null,
+ *   guardSnapshot?: import("../../core/action-guards.js").ActionGuardInput | null
+ * }} [options]
+ */
 export function buildComposerAddMenuOptions({
   readOnly = false,
   inlineDescriptions = false,
@@ -1390,18 +1526,59 @@ export function buildComposerAddMenuOptions({
   localFilesDisabled = false,
   onChooseLocalFiles = null,
   imagesDisabled = false,
-  onChooseImages = null
+  onChooseImages = null,
+  guards = null,
+  guardSnapshot = null
 } = {}) {
   // 用户指定左侧“+”菜单从上到下为定时发送、压缩、目标、文件和文件夹、图片；本机文件入口仍仅在支持原生选择器的独立客户端显示。
   const options = [];
-  const schedDisabled = scheduledDisabled != null ? Boolean(scheduledDisabled) : readOnly;
+  const resolvedGuards = guards || (guardSnapshot ? evaluateComposerActionGuards(guardSnapshot) : null);
+  const guardEnvLocked = Boolean(
+    resolvedGuards?.snapshot && (
+      resolvedGuards.snapshot.readOnly
+      || resolvedGuards.snapshot.closed
+      || resolvedGuards.snapshot.ownedElsewhere
+      || resolvedGuards.snapshot.deleting
+      || !resolvedGuards.snapshot.instanceEnabled
+    )
+  );
+  const effectiveReadOnly = Boolean(readOnly) || guardEnvLocked;
+  const fallbackScheduleGuard = !resolvedGuards && typeof canScheduleMessage === "function"
+    ? canScheduleMessage({
+        readOnly: effectiveReadOnly,
+        supportsScheduled: Boolean(scheduledSupported),
+        goalMode: Boolean(selectedGoal),
+        hasThread: true
+      })
+    : null;
+  const scheduleGuard = resolvedGuards?.schedule || fallbackScheduleGuard;
+  const schedDisabled = scheduledDisabled != null
+    ? Boolean(scheduledDisabled)
+    : (scheduleGuard ? !scheduleGuard.allowed : (effectiveReadOnly || Boolean(selectedGoal)));
+
+  const fallbackGoalGuard = !resolvedGuards && !selectedGoal && typeof canStartGoal === "function"
+    ? canStartGoal({
+        readOnly: effectiveReadOnly,
+        supportsGoal: Boolean(goalSupported),
+        scheduling: Boolean(selectedScheduledAt),
+        hasThread: true
+      })
+    : null;
+  const goalGuard = !selectedGoal ? (resolvedGuards?.startGoal || fallbackGoalGuard) : null;
+  const effectiveGoalDisabled = effectiveReadOnly || Boolean(goalDisabled) || Boolean(goalGuard && !goalGuard.allowed);
+  const effectiveGoalDescription = goalDescription
+    || (resolvedGuards && goalGuard && !goalGuard.allowed && goalGuard.reason ? goalGuard.reason : "设置要持续追求的目标");
+
   if (scheduledSupported) {
+    const inlineScheduleDescription = selectedScheduledAt
+      ? scheduledLabel
+      : (resolvedGuards && schedDisabled && scheduleGuard?.reason ? scheduleGuard.reason : "设置未来 24 小时内的发送时间");
     options.push(inlineDescriptions ? {
       value: "scheduled",
       label: "定时发送",
       icon: "recent",
       // 用户要求定时发送的说明与“目标”一致，紧跟名称同行显示；未设置与已选时间都复用公共菜单排列。
-      description: selectedScheduledAt ? scheduledLabel : "设置未来 24 小时内的发送时间",
+      description: inlineScheduleDescription,
       descriptionPlacement: "inline",
       disabled: schedDisabled,
       action: () => onOpenSchedule?.()
@@ -1421,13 +1598,13 @@ export function buildComposerAddMenuOptions({
       // 用户要求“＋”中的压缩与目标保留同行说明，其字号和图标仍由公共菜单统一计算。
       description: compactUsageText,
       descriptionPlacement: "inline",
-      disabled: readOnly || compactDisabled,
+      disabled: effectiveReadOnly || compactDisabled,
       action: () => onTriggerCompaction?.()
     } : {
       value: "compact",
       label: `压缩上下文${compactUsageText}`,
       icon: "compactContext",
-      disabled: readOnly || compactDisabled,
+      disabled: effectiveReadOnly || compactDisabled,
       action: () => onTriggerCompaction?.()
     });
   }
@@ -1436,15 +1613,15 @@ export function buildComposerAddMenuOptions({
       value: "goal",
       label: "目标",
       icon: "target",
-      description: goalDescription || "设置要持续追求的目标",
+      description: effectiveGoalDescription,
       descriptionPlacement: "inline",
-      disabled: readOnly || goalDisabled,
+      disabled: effectiveGoalDisabled,
       action: () => onToggleGoal?.()
     } : {
       value: "goal",
       label: selectedGoal ? "取消目标模式" : "目标模式",
       renderIcon: () => renderGoalIcon?.(),
-      disabled: readOnly || goalDisabled,
+      disabled: effectiveGoalDisabled,
       action: () => onToggleGoal?.()
     });
   }
@@ -1453,7 +1630,7 @@ export function buildComposerAddMenuOptions({
       value: "files",
       label: "文件和文件夹",
       icon: "folderClosed",
-      disabled: readOnly || localFilesDisabled,
+      disabled: effectiveReadOnly || localFilesDisabled,
       // 用户要求点击一级菜单直接打开系统选择窗口，文件和文件夹无需先选类型。
       action: () => onChooseLocalFiles?.()
     } : {
@@ -1461,7 +1638,7 @@ export function buildComposerAddMenuOptions({
       label: "添加文件或文件夹",
       icon: "folderClosed",
       separatorBefore: options.length > 0,
-      disabled: readOnly || localFilesDisabled,
+      disabled: effectiveReadOnly || localFilesDisabled,
       action: () => onChooseLocalFiles?.()
     });
   }
@@ -1469,14 +1646,14 @@ export function buildComposerAddMenuOptions({
     value: "images",
     label: "图片",
     icon: "image",
-    disabled: readOnly || imagesDisabled,
+    disabled: effectiveReadOnly || imagesDisabled,
     action: () => onChooseImages?.()
   } : {
     value: "images",
     label: "添加图片",
     icon: "image",
     separatorBefore: !localFilesSupported && options.length > 0,
-    disabled: readOnly || imagesDisabled,
+    disabled: effectiveReadOnly || imagesDisabled,
     action: () => onChooseImages?.()
   });
   return options;
@@ -1604,6 +1781,23 @@ export function resolveSendShortcutAction(event, {
  * 计算当前会话在执行态下的有效发送方式（OPT-003 单一前端权威源）：
  * 仅在会话明确处于执行中且服务端宣告支持 sessionSendMode 且无已知受限态时返回 effective: "steer"；
  * 命中已知前端受限态（压缩中、审批/问答等待、旧版 Claude print、已知低版本 AGY 或 AGY 被动续跑）时静默回退为 "queue" 并附简短前置占位说明。
+ * 底层受限态判定统一委托给 core/action-guards.js 的 canSteerRunningTurn，避免门禁规则多处漂移。
+ *
+ * @param {{
+ *   preference?: string,
+ *   backend?: string,
+ *   thread?: {
+ *     capabilities?: { supportsSteering?: boolean } | null,
+ *     passiveActiveTurnId?: string | null,
+ *     activeTurnId?: string | null
+ *   } | null,
+ *   active?: boolean,
+ *   compacting?: boolean,
+ *   claudeNativeQueue?: boolean,
+ *   hasPendingRequests?: boolean,
+ *   serviceSupported?: boolean
+ * }} [options]
+ * @returns {{ preferred: "queue" | "steer", effective: "idle" | "queue" | "steer", restricted: boolean, restrictedReason: string }}
  */
 export function resolveEffectiveSessionSendMode({
   preference = "queue",
@@ -1622,6 +1816,35 @@ export function resolveEffectiveSessionSendMode({
   if (!serviceSupported || preferred !== "steer") {
     return { preferred, effective: "queue", restricted: false, restrictedReason: "" };
   }
+  if (typeof canSteerRunningTurn === "function") {
+    const steerGuard = canSteerRunningTurn({
+      connected: true,
+      instanceEnabled: true,
+      readOnly: false,
+      deleting: false,
+      creating: false,
+      hasThread: true,
+      backend,
+      running: Boolean(active),
+      compacting: Boolean(compacting),
+      supportsSendMode: Boolean(serviceSupported),
+      supportsSteer: !(backend === "antigravity" && thread?.capabilities?.supportsSteering === false),
+      supportsQueue: backend === "claude" ? Boolean(claudeNativeQueue) : true,
+      hasPendingRequests: Boolean(hasPendingRequests),
+      passiveActiveTurn: Boolean(backend === "antigravity" && thread?.passiveActiveTurnId && !thread?.activeTurnId),
+      requireDraftForSteer: false
+    });
+    if (steerGuard.allowed) {
+      return { preferred, effective: "steer", restricted: false, restrictedReason: "" };
+    }
+    return {
+      preferred,
+      effective: "queue",
+      restricted: true,
+      restrictedReason: steerGuard.reason
+    };
+  }
+  // 兼容 scripts/harness-source.mjs 剥离 import 后的旧 vm 测试路径：保留等价受限降级规则。
   if (compacting) {
     return {
       preferred,
