@@ -2,6 +2,102 @@
 
 use super::*;
 
+/// 用户要求（2026-12-10）：冷启动握手发生超时时自动杀旧进程并静默重建重试 1 次（总计最多 2 次尝试），
+/// 避免 Google 上游 `loadCodeAssist` 单连接偶发挂起直接导致新建/恢复会话失败；未登录等非超时错误绝不重试。
+const HANDSHAKE_MAX_ATTEMPTS: usize = 2;
+
+/// 在单次冷启动握手预算内依次执行 `initialize`、`session/list` 登录预检与 `authenticate`。
+/// 与 `acp::HANDSHAKE_RPC_TIMEOUT`（18s）联动：三次 RPC 共享单次尝试总预算，避免 `session/list` 与 `authenticate` 叠加等待。
+async fn handshake_client_once(
+    client: &AcpClient,
+    handshake_timeout: Duration,
+) -> anyhow::Result<(Value, Value)> {
+    let deadline = tokio::time::Instant::now() + handshake_timeout;
+    let remaining = || {
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_millis(1))
+    };
+    let init = {
+        let _stage = crate::send_timing::stage("agyAcpInitializeMs");
+        client.initialize_with_timeout(remaining()).await?
+    };
+    // 用户要求（2026-12-09）：账号未登录时新建/启动会话必须直接失败并提示“账号未登录”，
+    // 绝不能直接调用 `authenticate("oauth-personal")` 触发 `agy acp` 自动拉起浏览器弹出 OAuth 登录链接。
+    // 与 discovery_read.rs / usage.rs 保持一致：先调用只读 `session/list` 预检登录态，
+    // 未登录时立即返回 -32000（backendAuthRequired）；若预检超时或连接已中断必须立即中止并交由外层重建，
+    // 仅非未登录的兼容错误（如未实现 session/list 的单测桩）才继续握手。
+    let mut session_list_ok = false;
+    let session_list_res = {
+        let _stage = crate::send_timing::stage("agyAcpSessionListMs");
+        client.session_list_with_timeout(remaining()).await
+    };
+    match session_list_res {
+        Ok(_) => session_list_ok = true,
+        Err(err) => {
+            if acp::needs_login(&err) {
+                return Err(ApiError::backend_auth_required("账号未登录").into());
+            }
+            if acp::is_rpc_timeout(&err) || !client.is_live() {
+                return Err(err);
+            }
+        }
+    }
+    let auth_timeout = if session_list_ok {
+        // `session/list` 已成功说明 `agy acp` 后端与 `loadCodeAssist` 已就绪，给后续确认留至少 2s 避免临界误杀。
+        remaining().max(Duration::from_secs(2))
+    } else {
+        remaining()
+    };
+    let auth = {
+        let _stage = crate::send_timing::stage("agyAcpAuthenticateMs");
+        client
+            .authenticate_with_timeout("oauth-personal", auth_timeout)
+            .await?
+    };
+    Ok((init, auth))
+}
+
+/// 拉起 `agy acp` 并完成握手；仅在发生本机握手 RPC 超时（`acp::is_rpc_timeout`）时立即销毁旧进程树并静默重建重试。
+async fn spawn_and_handshake_with_retry<F, Fut>(
+    instance_id: &str,
+    handshake_timeout: Duration,
+    max_attempts: usize,
+    mut spawn_client: F,
+) -> anyhow::Result<(Arc<AcpClient>, Value, Value)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Arc<AcpClient>>>,
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 1..=attempts {
+        let client = {
+            let _stage = crate::send_timing::stage("agyAcpSpawnMs");
+            spawn_client().await?
+        };
+        match handshake_client_once(&client, handshake_timeout).await {
+            Ok((init, auth)) => return Ok((client, init, auth)),
+            Err(err) => {
+                client.close().await;
+                if acp::is_rpc_timeout(&err) && attempt < attempts {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "antigravity.handshake_timeout_retry",
+                        json!({
+                            "instanceId": instance_id,
+                            "attempt": attempt,
+                            "maxAttempts": attempts,
+                            "timeoutMs": handshake_timeout.as_millis() as u64,
+                        }),
+                    );
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    unreachable!("max_attempts.max(1) guarantees at least one iteration")
+}
+
 impl Antigravity {
     /// 解析共享宿主分组键及附带运行环境物料（`HostKey`、本地 `.gemini` 根与额度账号身份）。
     pub(super) async fn resolve_host_launch_spec(
@@ -70,48 +166,36 @@ impl Antigravity {
         // 真正触发冷启动拉起新 `agy acp` 进程时即刻标记 coldStart=true，
         // 确保即使 spawn / initialize / authenticate 中途失败，诊断日志仍能准确区分冷启动与复用宿主。
         crate::send_timing::set_cold_start(true);
-        let client = {
-            let _stage = crate::send_timing::stage("agyAcpSpawnMs");
-            AcpClient::spawn_multiplexed(
-                &c.config,
-                &c.cwd,
-                &c.linux_cwd,
-                app_data_dir,
-                dangerously_skip_permissions,
-                auto_compact_override.as_deref(),
-            )
-            .await?
-        };
-        let handshake = async {
-            let init = {
-                let _stage = crate::send_timing::stage("agyAcpInitializeMs");
-                client.initialize().await?
-            };
-            // 用户要求（2026-12-09）：账号未登录时新建/启动会话必须直接失败并提示“账号未登录”，
-            // 绝不能直接调用 `authenticate("oauth-personal")` 触发 `agy acp` 自动拉起浏览器弹出 OAuth 登录链接。
-            // 与 discovery_read.rs / usage.rs 保持一致：先调用只读 `session/list` 预检登录态，
-            // 未登录时立即返回 -32000（backendAuthRequired），仅非未登录的兼容错误（如未实现 session/list 的单测桩）才继续握手。
-            if let Err(err) = client.session_list().await
-                && acp::needs_login(&err)
-            {
-                return Err(ApiError::backend_auth_required("账号未登录").into());
-            }
-            let auth = {
-                let _stage = crate::send_timing::stage("agyAcpAuthenticateMs");
-                client.authenticate("oauth-personal").await?
-            };
-            Ok::<_, anyhow::Error>((init, auth))
-        }
+        let instance_id = c.config.instance_id();
+        let handshake = spawn_and_handshake_with_retry(
+            &instance_id,
+            acp::HANDSHAKE_RPC_TIMEOUT,
+            HANDSHAKE_MAX_ATTEMPTS,
+            || {
+                let config = &c.config;
+                let cwd = &c.cwd;
+                let linux_cwd = &c.linux_cwd;
+                let override_ref = auto_compact_override.as_deref();
+                AcpClient::spawn_multiplexed(
+                    config,
+                    cwd,
+                    linux_cwd,
+                    app_data_dir,
+                    dangerously_skip_permissions,
+                    override_ref,
+                )
+            },
+        )
         .await;
         match handshake {
-            Ok((init, auth)) => {
+            Ok((client, init, auth)) => {
                 let supports_fork = projection::supports_session_fork(&init);
                 let supports_side = projection::supports_side_threads(&init);
                 let target_tid =
                     (!c.id.starts_with("antigravity-pending-")).then_some(c.id.as_str());
-                self.record_fork_support(&c.config.instance_id(), target_tid, supports_fork)
+                self.record_fork_support(&instance_id, target_tid, supports_fork)
                     .await;
-                self.record_side_support(&c.config.instance_id(), target_tid, supports_side)
+                self.record_side_support(&instance_id, target_tid, supports_side)
                     .await;
                 Ok(acp_pool::ReadyHostBundle {
                     key,
@@ -130,7 +214,6 @@ impl Antigravity {
                     self.update_quota_identity(&c.config, Some((&account.scope, None, None, true)))
                         .await;
                 }
-                client.close().await;
                 if is_login_required {
                     return Err(ApiError::backend_auth_required("账号未登录").into());
                 }

@@ -25,6 +25,11 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 多模态大帧（最高 30 MiB 原始媒体 → ~40 MiB Base64 JSON）经本机/WSL stdio 管道写入的动态超时封顶。
 const MAX_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// 用户要求（2026-12-10）：冷启动握手阶段（`initialize` / `session/list` / `authenticate`）单独收紧超时，
+/// 避免 `agy acp` 首次请求 Google 上游 `loadCodeAssist` 单次网络或代理挂起时干等 60 秒才报错；
+/// 正常冷启动实测 3~5 秒（WSL 偶发 10~12 秒），18 秒留足正常余量，且配合 `runtime_host.rs` 的 1 次静默重建重试，
+/// 即使连续失败也可在 40 秒 `response_pending` 窗口内结束，恢复成功时约 22~25 秒内自动建会。
+pub(super) const HANDSHAKE_RPC_TIMEOUT: Duration = Duration::from_secs(18);
 /// 放宽单帧读取上限至 48 MiB，兼容 `session/load` 回放包含最大 30 MiB 原始媒体的单条 Base64 JSON 帧。
 const MAX_FRAME_BYTES: usize = 48 * 1024 * 1024;
 const STDERR_TAIL_LIMIT: usize = 8192;
@@ -1577,6 +1582,10 @@ impl AcpClient {
     }
 
     pub(crate) async fn initialize(&self) -> anyhow::Result<Value> {
+        self.initialize_with_timeout(RPC_TIMEOUT).await
+    }
+
+    pub(crate) async fn initialize_with_timeout(&self, timeout: Duration) -> anyhow::Result<Value> {
         let result = self
             .request_with_timeout(
                 "initialize",
@@ -1595,7 +1604,7 @@ impl AcpClient {
                         "version": crate::version::VERSION
                     }
                 }),
-                Some(RPC_TIMEOUT),
+                Some(timeout),
             )
             .await?;
         *self.initialize_result.lock().await = result.clone();
@@ -1603,17 +1612,32 @@ impl AcpClient {
     }
 
     pub(crate) async fn authenticate(&self, method_id: &str) -> anyhow::Result<Value> {
+        self.authenticate_with_timeout(method_id, RPC_TIMEOUT).await
+    }
+
+    pub(crate) async fn authenticate_with_timeout(
+        &self,
+        method_id: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
         self.request_with_timeout(
             "authenticate",
             json!({ "methodId": method_id }),
-            Some(RPC_TIMEOUT),
+            Some(timeout),
         )
         .await
     }
 
     pub(crate) async fn session_list(&self) -> anyhow::Result<Vec<Value>> {
+        self.session_list_with_timeout(RPC_TIMEOUT).await
+    }
+
+    pub(crate) async fn session_list_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<Value>> {
         let result = self
-            .request_with_timeout("session/list", json!({}), Some(RPC_TIMEOUT))
+            .request_with_timeout("session/list", json!({}), Some(timeout))
             .await?;
         Ok(result["sessions"].as_array().cloned().unwrap_or_default())
     }
@@ -1929,6 +1953,16 @@ pub(super) fn needs_login(failure: &anyhow::Error) -> bool {
     }) || failure
         .downcast_ref::<ApiError>()
         .is_some_and(ApiError::is_backend_auth_required)
+}
+
+/// 识别本机 ACP RPC 超时（仅匹配 `request_with_timeout` 产生的本地 504，不误匹配上游 `AcpRpcFailure` 504），
+/// 供 `runtime_host.rs` 在冷启动握手超时时触发杀旧进程并静默重建重试。
+pub(super) fn is_rpc_timeout(failure: &anyhow::Error) -> bool {
+    failure.downcast_ref::<ApiError>().is_some_and(|e| {
+        e.status_code() == 504
+            && e.message.starts_with("Antigravity ACP 请求 ")
+            && e.message.contains(" 超时")
+    })
 }
 
 /// 识别官方 `agy acp` 返回的会话不存在错误（1.5.20/1.5.23 统一使用标准 JSON-RPC `-32002`，旧版可能返回 `trajectory not found`）。

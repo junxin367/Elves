@@ -2085,14 +2085,35 @@ impl Antigravity {
             AcpClient::spawn(&c.config, &c.cwd, &c.linux_cwd, app_data_dir, false, None).await?;
         let mut updates = Vec::new();
         let outcome = async {
-            let _init = client.initialize().await?;
-            // 先调用只读 session/list 确认已登录，避免账号退出时后台历史同步触发 authenticate 拉起浏览器 OAuth 弹窗。
-            if let Err(err) = client.session_list().await
-                && acp::needs_login(&err)
-            {
-                return Err(ApiError::backend_auth_required("账号未登录").into());
+            let deadline = tokio::time::Instant::now() + acp::HANDSHAKE_RPC_TIMEOUT;
+            let remaining = || {
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .max(Duration::from_millis(1))
+            };
+            let _init = client.initialize_with_timeout(remaining()).await?;
+            // 先调用只读 session/list 确认已登录，避免账号退出时后台历史同步触发 authenticate 拉起浏览器 OAuth 弹窗；
+            // 与 runtime_host.rs 保持一致：预检超时或连接中断时直接中止，不再往卡死进程继续发 authenticate。
+            let mut session_list_ok = false;
+            match client.session_list_with_timeout(remaining()).await {
+                Ok(_) => session_list_ok = true,
+                Err(err) => {
+                    if acp::needs_login(&err) {
+                        return Err(ApiError::backend_auth_required("账号未登录").into());
+                    }
+                    if acp::is_rpc_timeout(&err) || !client.is_live() {
+                        return Err(err);
+                    }
+                }
             }
-            let _auth = client.authenticate("oauth-personal").await?;
+            let auth_timeout = if session_list_ok {
+                remaining().max(Duration::from_secs(2))
+            } else {
+                remaining()
+            };
+            let _auth = client
+                .authenticate_with_timeout("oauth-personal", auth_timeout)
+                .await?;
             let loaded = client.session_load(&c.native_id, &effective_cwd, None).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
             while let Ok(Some(frame)) =
