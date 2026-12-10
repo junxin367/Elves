@@ -4669,3 +4669,227 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   assert.equal(workspace.children.filter(n => n.classList.contains("task-mobile-detail")).length, 1, "浏览器前进回到任务详情路由时应重建详情层");
   mobileTasks2.dispose();
 });
+
+test("PC 端右侧多标签面板方案 A（平滑推栏）：240ms 展开 / 190ms 关闭、开关固定不跳、退场刷新不打断、反向打断衔接、切会话瞬收与 reduced-motion", async () => {
+  const styleSrc = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(styleSrc, /@property --workspace-reader-track\{syntax:"<length>";inherits:true;initial-value:0px\}/,
+    "须声明 @property --workspace-reader-track 支持第三列平滑过渡");
+  assert.match(styleSrc, /\.workspace\.workspace-reader-entering\{\s*transition:--workspace-reader-track 240ms cubic-bezier\(0\.22,1,0\.36,1\)\s*\}/,
+    "方案 A 展开推栏过渡须仅挂载于 .workspace.workspace-reader-entering，常态缩放/调宽零滞后");
+  assert.match(styleSrc, /\.workspace\.workspace-reader-closing\{[\s\S]*?transition:--workspace-reader-track 190ms cubic-bezier\(0\.4,0,1,1\)/,
+    "方案 A 关闭推栏须使用 190ms cubic-bezier(0.4,0,1,1)");
+  assert.match(styleSrc, /\.workspace\.workspace-reader-entering>\.workspace-reader>:is\(\.workspace-reader-toolbar,\.workspace-reader-views,\.workspace-reader-empty\)/,
+    "推栏动画期间 toolbar 与 views/empty 须共同定宽防止标签压窄与 + 按钮折返");
+  assert.match(styleSrc, /\.workspace\.related-session-view,\s*html\[data-session-window=true\] \.workspace\.related-session-view\{--workspace-reader-track:0px;grid-template-columns:minmax\(0,1fr\)\}/,
+    "关联会话单列布局须位于桌面规则之后防止级联被覆盖");
+  assert.match(styleSrc, /\.workspace-reader-toggle\.workspace-reader-toggle-pinned\{position:fixed;z-index:30;margin:0\}/,
+    "推栏动画期间右上角开关须通过 pinned 固定在视口右上角不跳动");
+  assert.match(styleSrc, /\.workspace-reader-toolbar\.workspace-reader-toolbar-toggle-detached\{padding-right:59px\}/,
+    "toggle 移出 toolbar 期间须补足 59px 右内边距占位，防止多标签时 + 按钮与开关重叠并在归位时左跳");
+  assert.match(styleSrc, /@keyframes workspace-reader-tab-in/, "单标签新增应包含轻量入场关键帧");
+
+  // 构建带动画能力（requestAnimationFrame / setTimeout / 区分 reduced-motion 的 matchMedia）的 PC 端沙箱
+  let reducedMotion = false;
+  let desktopMatches = true;
+  const timers = [];
+  const dragCalls = [];
+  const makeEl = (tag, className = "", text = "") => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const styles = new Map();
+    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    const el = {
+      tag,
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach(c => classes.add(c)); },
+      textContent: text,
+      innerHTML: "",
+      children: [],
+      parent: null,
+      get parentElement() { return this.parent; },
+      hidden: false,
+      inert: false,
+      disabled: false,
+      isConnected: true,
+      tabIndex: 0,
+      scrollLeft: 0,
+      clientWidth: 1400,
+      style: {
+        values: styles,
+        setProperty: (k, v) => styles.set(k, v),
+        removeProperty: k => styles.delete(k),
+      },
+      classList: {
+        add: (...names) => names.forEach(n => classes.add(n)),
+        remove: (...names) => names.forEach(n => classes.delete(n)),
+        toggle: (n, f) => { const on = f ?? !classes.has(n); if (on) classes.add(n); else classes.delete(n); return on; },
+        contains: n => classes.has(n),
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (!n) continue;
+          if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
+          n.parent = this;
+          this.children.push(n);
+        }
+      },
+      insertBefore(child, ref) {
+        if (child.parent) child.parent.children = child.parent.children.filter(c => c !== child);
+        child.parent = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, child);
+        else this.children.push(child);
+      },
+      after(child) {
+        if (child.parent) child.parent.children = child.parent.children.filter(c => c !== child);
+        child.parent = this.parent;
+        this.parent.children.splice(this.parent.children.indexOf(this) + 1, 0, child);
+      },
+      remove() { this.isConnected = false; if (this.parent) { this.parent.children = this.parent.children.filter(c => c !== this); this.parent = null; } },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      querySelector(sel) {
+        const name = sel.replace(":scope > ", "").slice(1);
+        return this.children.find(c => c.classList.contains(name)) || null;
+      },
+      getBoundingClientRect() { return { top: 10, right: 1376, width: this.width || 32, height: 32 }; },
+      scrollIntoView() {},
+      focus() {},
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      emit(type, ev = {}) {
+        const event = { target: this, preventDefault() {}, stopPropagation() {}, ...ev };
+        for (const fn of [...(listeners.get(type) || [])]) fn(event);
+      },
+    };
+    return el;
+  };
+  const node = (tag, cls, text) => makeEl(tag, cls, text);
+  const control = (text, label, action, cls) => {
+    const b = node("button", cls, text);
+    b.setAttribute("aria-label", label);
+    b.addEventListener("click", action);
+    return b;
+  };
+  const workspace = node("div", "workspace");
+  const sidebar = node("aside", "sidebar"); sidebar.width = 280;
+  const conversation = node("main", "conversation");
+  const header = node("header", "conversation-header");
+  const trigger = node("button", "session-tools-trigger");
+  header.append(trigger); conversation.append(header); workspace.append(sidebar, conversation);
+
+  const state = { deviceId: "dev", cacheScope: "scope-1", threadId: "thread-a" };
+  const renderer = () => ({ open() {}, updateContext() {}, hide() {}, close() {}, dispose() {}, setVisible() {} });
+  const ctx = vm.createContext({
+    node, control, URL, URLSearchParams,
+    document: { activeElement: null, hidden: false, querySelector: () => null, addEventListener() {}, removeEventListener() {} },
+    window: {
+      innerWidth: 1400,
+      matchMedia: q => ({
+        matches: q.includes("prefers-reduced-motion") ? reducedMotion : desktopMatches,
+        addEventListener() {}, removeEventListener() {},
+      }),
+      location: { href: "http://127.0.0.1:45222/" },
+      addEventListener() {}, removeEventListener() {},
+    },
+    requestAnimationFrame: fn => { fn(); return 1; },
+    setTimeout(fn, ms) { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
+    clearTimeout(t) { if (t) t.cleared = true; },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    localStorage: { getItem: () => null, setItem() {} },
+    icon: () => node("span", "ui-icon"),
+    applyWorkspaceFileIcon,
+    openPopup() {}, closePopup() {},
+    activePopup: null,
+    normalizeSessionStatus, sessionStatusPresentation,
+    isAndroidContainer: () => false,
+    displayWorkspaceName: v => v, displayWorkspacePath: v => v,
+    detailKey: f => JSON.stringify([f.repository || "", f.section, f.path]),
+    displayedPath: f => f.path,
+    sections: [["unstaged", "未暂存"]],
+    mountSessionToolPages: renderer,
+    mountSessionFiles: renderer,
+    mountTaskLauncher: renderer,
+    mountTaskView: renderer,
+    mountSubagentsView: renderer,
+    mountMobileTaskView: renderer,
+    mountMobileSubagentsView: renderer,
+  });
+  vm.runInContext(wrapper, ctx);
+  const api = ctx.mountSessionTools({
+    workspace, trigger, getContext: () => state,
+    beginHostWidthDrag: () => dragCalls.push("begin"),
+    endHostWidthDrag: () => dragCalls.push("end"),
+  });
+  const dock = workspace.children.at(-1);
+  const [, toolbar, , empty] = dock.children;
+  const toggle = header.children[1];
+
+  // 1) 点击开关打开空面板：触发 240ms 平滑推栏进入动画，锚定主会话且把开关临时挂在非 inert 的 workspace 上固定右上角坐标
+  toggle.emit("click");
+  assert.equal(dock.hidden, false);
+  assert.equal(workspace.classList.contains("workspace-reader-entering"), true, "展开时须挂载 workspace-reader-entering");
+  assert.equal(workspace.classList.contains("workspace-reader-open"), true);
+  assert.equal(toggle.classList.contains("workspace-reader-toggle-pinned"), true, "展开动画期间右上角开关须固定坐标不跳动");
+  assert.equal(toolbar.classList.contains("workspace-reader-toolbar-toggle-detached"), true, "toggle 移出期间 toolbar 须保留右内边距占位类");
+  assert.strictEqual(toggle.parentElement, workspace, "推栏动画期间开关须挂在 workspace 下，避免被 dock.inert 或 header backdrop-filter 干扰");
+  assert.strictEqual(workspace.children.at(-1), dock, "临时挂载 toggle 不得破坏 dock 作为 workspace 末节点的契约");
+  assert.equal(toggle.style.values.get("right"), "24px");
+  assert.deepEqual(dragCalls, ["begin"], "推栏展开开始须锁定主会话阅读锚点");
+  // 展开动画未完成（<240ms）时若触发同会话二次 syncLayout（如侧边会话快返替换标签），toggle 不得被提前搬回 toolbar 踢焦
+  api.updateContext();
+  assert.strictEqual(toggle.parentElement, workspace, "入场推栏期间同会话二次 syncLayout 不得提前搬移 pinned 开关");
+  assert.equal(toolbar.classList.contains("workspace-reader-toolbar-toggle-detached"), true);
+  workspace.emit("transitionend", { propertyName: "--workspace-reader-track" });
+  assert.equal(workspace.classList.contains("workspace-reader-entering"), false);
+  assert.equal(toggle.classList.contains("workspace-reader-toggle-pinned"), false);
+  assert.equal(toolbar.classList.contains("workspace-reader-toolbar-toggle-detached"), false, "动画结束后应移除 toolbar 占位类");
+  assert.strictEqual(toggle.parentElement, toolbar, "展开动画结束后开关应归位至 toolbar");
+  assert.deepEqual(dragCalls, ["begin", "end"], "推栏展开结束后须释放主会话阅读锚点");
+
+  // 2) 关闭最后一个标签触发 190ms 关闭推栏动画：toggle 移出 dock.inert 子树保持可点击/可聚焦、不闪出空占位文字，期间 updateContext 不打断
+  const firstCloseBtn = toolbar.children[0].children[0].children[1];
+  firstCloseBtn.emit("click");
+  assert.equal(workspace.classList.contains("workspace-reader-open"), false);
+  assert.equal(workspace.classList.contains("workspace-reader-closing"), true, "关闭最后一个标签须触发 190ms 推栏收起动画");
+  assert.equal(dock.hidden, false, "关闭推栏动画完成前 dock 不得立即 display:none");
+  assert.equal(dock.inert, true, "关闭推栏动画期间 dock 须立即 inert 禁止点击");
+  assert.strictEqual(toggle.parentElement, workspace, "关闭动画期间开关必须已移出 dock.inert 子树，保证点击反向重开与 focus 有效");
+  assert.equal(empty.hidden, true, "关闭最后一个标签退场期间不得闪出“暂无打开的标签页”文字");
+  api.updateContext();
+  assert.equal(workspace.classList.contains("workspace-reader-closing"), true, "退场期间同会话普通 updateContext 不得提前掐断关闭动画");
+  workspace.emit("transitionend", { propertyName: "--workspace-reader-track" });
+  assert.equal(workspace.classList.contains("workspace-reader-closing"), false);
+  assert.equal(dock.hidden, true, "推栏关闭动画结束后应隐藏 dock");
+  assert.strictEqual(toggle.parentElement, header, "推栏关闭动画结束后开关应回归会话页头");
+
+  // 3) 关闭动画途中立即再次点开：应无缝反向切回展开动画而不隐藏 dock
+  toggle.emit("click");
+  workspace.emit("transitionend", { propertyName: "--workspace-reader-track" });
+  toggle.emit("click"); // 开始关闭
+  assert.equal(workspace.classList.contains("workspace-reader-closing"), true);
+  toggle.emit("click"); // 中途反向重开
+  assert.equal(workspace.classList.contains("workspace-reader-closing"), false);
+  assert.equal(workspace.classList.contains("workspace-reader-entering"), true);
+  assert.equal(workspace.classList.contains("workspace-reader-open"), true);
+  assert.equal(dock.hidden, false);
+  workspace.emit("transitionend", { propertyName: "--workspace-reader-track" });
+  assert.equal(workspace.classList.contains("workspace-reader-entering"), false);
+
+  // 4) 切换到未展开面板的会话 B：应立即瞬时收起，不进入 closing 动画
+  state.threadId = "thread-b";
+  api.updateContext();
+  assert.equal(workspace.classList.contains("workspace-reader-closing"), false, "切换会话不得播放上一会话的关闭推栏动画");
+  assert.equal(dock.hidden, true);
+
+  // 5) prefers-reduced-motion: reduce 下展开与关闭直接同步完成
+  reducedMotion = true;
+  toggle.emit("click");
+  assert.equal(dock.hidden, false);
+  assert.equal(workspace.classList.contains("workspace-reader-entering"), false, "减少动效时展开应跳过 entering 过渡");
+  toggle.emit("click");
+  assert.equal(dock.hidden, true, "减少动效时关闭应立即隐藏");
+  assert.equal(workspace.classList.contains("workspace-reader-closing"), false);
+
+  api.dispose();
+});

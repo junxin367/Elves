@@ -32,6 +32,7 @@
 @property --focus-ring{syntax:"<color>";inherits:true;initial-value:#171717}
 @property --selection-bg{syntax:"<color>";inherits:true;initial-value:#e0e0e0}
 @property --working-shimmer-progress{syntax:"<number>";inherits:false;initial-value:0}
+@property --workspace-reader-track{syntax:"<length>";inherits:true;initial-value:0px}
 @property --selection-text{syntax:"<color>";inherits:true;initial-value:#1f1f1f}
 @property --primary-bg{syntax:"<color>";inherits:true;initial-value:#1f1f1f}
 @property --primary-text{syntax:"<color>";inherits:true;initial-value:#ffffff}
@@ -2859,13 +2860,77 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* 用户要求 PC 网页与独立 EXE 的文件/变更在右侧多标签阅读，聊天仍可操作；761px 与工具页的手机断点一致。
    用户确认（方案 B）：未打开右侧标签页时主会话保持下方 3011 行整窗 50vw 居中逻辑；
    打开右侧标签页后，主会话在自身可用列（.conversation）内左右对称居中（50% - 半宽），避免按 (100vw - R)/2 计算时在主流桌面宽度下因左侧主导航+侧栏占位而贴靠左侧 24px；
-   拖动加宽右侧标签页导致主会话可用空间不足时，--content-half-width 按 (100% - 48px)/2 自动收窄并保留两侧 24px 最小边距（联动 session-tools.js widthBounds 与 product-behavior.md）。 */
+   拖动加宽右侧标签页导致主会话可用空间不足时，--content-half-width 按 (100% - 48px)/2 自动收窄并保留两侧 24px 最小边距（联动 session-tools.js widthBounds 与 product-behavior.md）。
+   用户确认（2026-12-09 PC 标签动效方案 A · 平滑推栏）：桌面端展开/收起右侧标签面板通过 @property --workspace-reader-track 驱动第三列网格平滑伸缩
+   （开 240ms cubic-bezier(0.22,1,0.36,1)，关 190ms cubic-bezier(0.4,0,1,1)），主会话同步让位居中、内层定宽防文字重排、右上角开关固定不跳动；
+   切会话/跨断点/拖动调宽及 prefers-reduced-motion 下关闭过渡保持零延迟。 */
 @media(min-width:761px){
-  .workspace.workspace-reader-open{grid-template-columns:var(--sidebar-layout-width) minmax(0,1fr) var(--workspace-reader-width,480px)}
+  .workspace{
+    --workspace-reader-track:0px;
+    grid-template-columns:var(--sidebar-layout-width) minmax(0,1fr) var(--workspace-reader-track)
+  }
+  .workspace.workspace-reader-open{
+    --workspace-reader-track:var(--workspace-reader-width,480px);
+    grid-template-columns:var(--sidebar-layout-width) minmax(0,1fr) var(--workspace-reader-track)
+  }
+  .workspace.workspace-reader-entering{
+    transition:--workspace-reader-track 240ms cubic-bezier(0.22,1,0.36,1)
+  }
+  .workspace.workspace-reader-closing{
+    --workspace-reader-track:0px;
+    transition:--workspace-reader-track 190ms cubic-bezier(0.4,0,1,1)
+  }
+  .workspace.workspace-reader-instant,
+  .workspace.workspace-reader-resizing{transition:none}
   .workspace-reader-open>.conversation{
     --content-padding-start:max(var(--layout-content-gutter,24px),calc(50% - var(--content-half-width)));
     --content-padding-end:max(var(--layout-content-gutter,24px),calc(50% - var(--content-half-width)))
   }
+  .workspace.workspace-reader-entering>.conversation>:is(.messages,.composer-area,.approval-area){
+    transition:padding-left 240ms cubic-bezier(0.22,1,0.36,1),padding-right 240ms cubic-bezier(0.22,1,0.36,1)
+  }
+  .workspace.workspace-reader-closing>.conversation>:is(.messages,.composer-area,.approval-area){
+    transition:padding-left 190ms cubic-bezier(0.4,0,1,1),padding-right 190ms cubic-bezier(0.4,0,1,1)
+  }
+  .workspace.workspace-reader-entering>.workspace-reader,
+  .workspace.workspace-reader-closing>.workspace-reader{overflow:hidden}
+  .workspace.workspace-reader-closing>.workspace-reader{pointer-events:none}
+  .workspace.workspace-reader-entering>.workspace-reader>:is(.workspace-reader-toolbar,.workspace-reader-views,.workspace-reader-empty),
+  .workspace.workspace-reader-closing>.workspace-reader>:is(.workspace-reader-toolbar,.workspace-reader-views,.workspace-reader-empty){
+    width:var(--workspace-reader-width,480px);min-width:var(--workspace-reader-width,480px)
+  }
+  .workspace.workspace-reader-entering:not(.workspace-reader-open)>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
+  .workspace.workspace-reader-entering:not(.workspace-reader-open)>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new){
+    opacity:0;transform:translate3d(18px,0,0)
+  }
+  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
+  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new){
+    opacity:1;transform:translate3d(0,0,0);
+    transition:transform 240ms cubic-bezier(0.22,1,0.36,1),opacity 180ms ease-out
+  }
+  .workspace.workspace-reader-closing>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
+  .workspace.workspace-reader-closing>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new){
+    opacity:0;transform:translate3d(16px,0,0);
+    transition:transform 180ms cubic-bezier(0.4,0,1,1),opacity 140ms ease-in
+  }
+  .workspace-reader-toggle.workspace-reader-toggle-pinned{position:fixed;z-index:30;margin:0}
+  /* 推栏动画期间 toggle 临时移出 toolbar 固定于视口右上角，为 toolbar 补足 32px 开关 + 3px 间距（24px + 35px = 59px）右内边距占位，
+     防止多标签场景下 + 按钮钻入开关下方并在动画结束归位时左跳 35px。 */
+  .workspace-reader-toolbar.workspace-reader-toolbar-toggle-detached{padding-right:59px}
+  @keyframes workspace-reader-tab-in{from{opacity:0;transform:translate3d(-6px,0,0) scale(.96)}to{opacity:1;transform:translate3d(0,0,0) scale(1)}}
+  @keyframes workspace-reader-view-in{from{opacity:0;transform:translate3d(4px,0,0)}to{opacity:1;transform:translate3d(0,0,0)}}
+  .workspace-reader-tab.workspace-reader-tab-entering{animation:workspace-reader-tab-in 160ms cubic-bezier(0.22,1,0.36,1) both}
+  .workspace-reader-view.workspace-reader-view-entering{animation:workspace-reader-view-in 140ms ease-out}
+}
+@media(prefers-reduced-motion:reduce){
+  .workspace.workspace-reader-entering,.workspace.workspace-reader-closing,
+  .workspace.workspace-reader-entering>.conversation>:is(.messages,.composer-area,.approval-area),
+  .workspace.workspace-reader-closing>.conversation>:is(.messages,.composer-area,.approval-area),
+  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
+  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new),
+  .workspace.workspace-reader-closing>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
+  .workspace.workspace-reader-closing>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new){transition:none}
+  .workspace-reader-tab.workspace-reader-tab-entering,.workspace-reader-view.workspace-reader-view-entering{animation:none}
 }
 /* 用户要求标签内容与主会话共用全窗口底色/底图：面板及嵌入页不再额外铺不透明底色或重复混合图片透明度。 */
 .workspace-reader{position:relative;isolation:isolate;display:flex;flex-direction:column;min-width:0;min-height:0;border-left:1px solid var(--line);background:transparent}
@@ -3079,7 +3144,12 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* 用户要求独立窗口只去除左侧列表；完整标题、编辑区、会话菜单和右侧多标签保持普通页面行为。 */
 html[data-session-window=true] .workspace{--sidebar-layout-width:0px;grid-template-columns:minmax(0,1fr)}
 html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true] .sidebar-backdrop,html[data-session-window=true] #open-sidebar{display:none!important}
-@media(min-width:761px){html[data-session-window=true] .workspace.workspace-reader-open{grid-template-columns:minmax(0,1fr) var(--workspace-reader-width,480px)}}
+@media(min-width:761px){
+  html[data-session-window=true] .workspace{grid-template-columns:minmax(0,1fr) var(--workspace-reader-track)}
+  html[data-session-window=true] .workspace.workspace-reader-open{grid-template-columns:minmax(0,1fr) var(--workspace-reader-track)}
+  .workspace.related-session-view,
+  html[data-session-window=true] .workspace.related-session-view{--workspace-reader-track:0px;grid-template-columns:minmax(0,1fr)}
+}
 /* 独立文件预览沿用标签里的完整文件/差异组件，铺满内容窗口，不创建聊天或额外的右侧面板。 */
 .standalone-file-preview{background:var(--bg);font-family:var(--ui-font-family,inherit)}
 .standalone-file-preview>.session-tools-status{padding:20px}
