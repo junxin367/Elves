@@ -1653,6 +1653,25 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
   saveBtn.click();
   assert.equal(submitCount, 1);
 
+  // 4b. loadingIcon: "sessionActive" 挂载星轨彗星加载图标并保持锁宽结构（用于编辑会话消息发送按钮）
+  const editSendBtn = context.createButton({
+    label: "发送",
+    variant: "primary",
+    size: "sm",
+    compact: true,
+    type: "submit",
+    className: "message-editor-send",
+    loadingIcon: "sessionActive",
+  });
+  context.setButtonLoading(editSendBtn, true, { busyLabel: "正在提交修改后的消息" });
+  assert.equal(editSendBtn.getAttribute("aria-busy"), "true");
+  assert.equal(editSendBtn.children.length, 2);
+  assert.equal(editSendBtn.children[0].className, "ui-button-content");
+  assert.equal(editSendBtn.children[1].className, "ui-button-spinner ui-button-spinner--icon");
+  assert.ok(editSendBtn.children[1].children[0].className.includes("icon-sessionActive"), "星轨彗星加载态应挂载 sessionActive 图标");
+  context.setButtonLoading(editSendBtn, false);
+  assert.equal(editSendBtn.getAttribute("aria-busy"), "false");
+
   // 5. applyButton 对静态按钮补齐并切换变体与尺寸类（不重复叠加）
   const staticNode = makeFakeNode("button");
   staticNode.className = "custom-btn";
@@ -1671,7 +1690,7 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
 
 
 test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规范且核心页面已统一接入", async () => {
-  const [css, indexHtml, dialogJs, remoteJs, scheduledJs, apiSettingsJs, instanceJs, approvalsJs, loginJs, shellJs, taskViewsJs] = await Promise.all([
+  const [css, indexHtml, dialogJs, remoteJs, scheduledJs, apiSettingsJs, instanceJs, approvalsJs, loginJs, shellJs, taskViewsJs, messageEditJs] = await Promise.all([
     readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/index.html", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
@@ -1683,6 +1702,7 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
     readFile(new URL("../../assets/harness/features/session/login.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/task-views.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/features/messages/message-edit.js", import.meta.url), "utf8"),
   ]);
 
   // 1. index.html 预加载 ui/button.js，启动缓存重试按钮使用 .ui-button
@@ -1700,6 +1720,11 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   assert.match(css, /\.ui-button:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
   assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-content\{visibility:hidden\}/);
   assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-spinner\{display:inline-block;/);
+  assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-spinner\.ui-button-spinner--icon\{display:inline-flex;animation:none\}/);
+  assert.match(css, /\.ui-button-spinner\.ui-button-spinner--icon \.session-active-track\{stroke:currentColor;stroke-opacity:\.24\}/);
+  assert.match(css, /\.message-editor-send\[aria-busy=true\]\{opacity:1;cursor:wait\}/);
+  assert.match(messageEditJs, /className:\s*"message-editor-send",\s*loadingIcon:\s*"sessionActive"/);
+  assert.match(messageEditJs, /setButtonLoading\(edit\.send,\s*submitting,\s*\{[\s\S]*?loadingIcon:\s*"sessionActive"/);
   assert.match(css, /\.ui-button--primary\{background:var\(--surface-button-bg,var\(--button-bg\)\);/);
 
   // 3. 关键页面均已统一接入 ui/button.js / .ui-button

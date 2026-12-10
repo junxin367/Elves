@@ -73,6 +73,42 @@ function resolveIconNode(iconInput) {
   return iconInput;
 }
 
+function normalizeLoadingIcon(loadingIcon) {
+  return typeof loadingIcon === "string" ? loadingIcon.trim() : "";
+}
+
+function createSpinnerNode(makeNode, loadingIcon = "") {
+  const iconName = normalizeLoadingIcon(loadingIcon);
+  const glyph = iconName && typeof icon === "function" ? icon(iconName) : null;
+  const spinner = makeNode("span", glyph ? "ui-button-spinner ui-button-spinner--icon" : "ui-button-spinner");
+  setAttr(spinner, "aria-hidden", "true");
+  if (glyph) {
+    setAttr(glyph, "aria-hidden", "true");
+    spinner.append(glyph);
+  }
+  return spinner;
+}
+
+function syncSpinnerIcon(spinner, loadingIcon = "") {
+  if (!spinner) return;
+  const iconName = normalizeLoadingIcon(loadingIcon);
+  if (!iconName || typeof icon !== "function") return;
+  if (spinner.dataset?.loadingIcon === iconName) return;
+  const glyph = icon(iconName);
+  if (!glyph) return;
+  setAttr(glyph, "aria-hidden", "true");
+  if (spinner.classList?.add) spinner.classList.add("ui-button-spinner--icon");
+  else if (!String(spinner.className || "").split(/\s+/).includes("ui-button-spinner--icon")) {
+    spinner.className = `${spinner.className || "ui-button-spinner"} ui-button-spinner--icon`.trim();
+  }
+  if (spinner.dataset) spinner.dataset.loadingIcon = iconName;
+  if (typeof spinner.replaceChildren === "function") spinner.replaceChildren(glyph);
+  else {
+    if (Array.isArray(spinner.children)) spinner.children.length = 0;
+    spinner.append?.(glyph);
+  }
+}
+
 /**
  * 为已存在的静态 HTML <button> 补齐统一 .ui-button 变体与尺寸类（不重建 DOM 节点）。
  */
@@ -107,6 +143,7 @@ export function applyButton(node, {
       labelNode: null,
       contentNode: null,
       spinnerNode: null,
+      loadingIcon: "",
       baseAccessible,
       preLoadingAria: "",
       baseTitle: node.title || "",
@@ -138,6 +175,7 @@ export function createButton({
   iconPosition = "start",
   loading = false,
   supportLoading = false,
+  loadingIcon = "",
   busyLabel = "",
   disabled = false,
   id = "",
@@ -195,8 +233,10 @@ export function createButton({
     if (supportLoading || loading) {
       contentNode = createNode("span", "ui-button-content");
       contentNode.append(...items);
-      spinnerNode = createNode("span", "ui-button-spinner");
-      setAttr(spinnerNode, "aria-hidden", "true");
+      spinnerNode = createSpinnerNode(createNode, loadingIcon);
+      if (spinnerNode && normalizeLoadingIcon(loadingIcon) && spinnerNode.dataset) {
+        spinnerNode.dataset.loadingIcon = normalizeLoadingIcon(loadingIcon);
+      }
       node.append(contentNode, spinnerNode);
     } else if (items.length) {
       node.append(...items);
@@ -207,6 +247,7 @@ export function createButton({
     labelNode,
     contentNode,
     spinnerNode,
+    loadingIcon: normalizeLoadingIcon(loadingIcon),
     baseAccessible: resolvedAria || "",
     baseTitle: effectiveTitle || "",
     loading: false,
@@ -255,15 +296,17 @@ export function setButtonLabel(node, label) {
 /**
  * 切换按钮 Loading 状态：通过隐藏内部内容占位 + 居中加载圈保持原始宽度，同时禁用点击防重复提交。
  */
-export function setButtonLoading(node, loading, { busyLabel = "", disabled = null } = {}) {
+export function setButtonLoading(node, loading, { busyLabel = "", disabled = null, loadingIcon = "" } = {}) {
   if (!node) return;
   const active = Boolean(loading);
+  const requestedIcon = normalizeLoadingIcon(loadingIcon);
   let state = buttonStates.get(node);
   if (!state && (active || typeof disabled === "boolean")) {
     state = {
       labelNode: null,
       contentNode: null,
       spinnerNode: null,
+      loadingIcon: requestedIcon,
       baseAccessible: node.getAttribute?.("aria-label") || node.title || node.textContent || "",
       preLoadingAria: "",
       baseTitle: node.title || "",
@@ -274,6 +317,7 @@ export function setButtonLoading(node, loading, { busyLabel = "", disabled = nul
     buttonStates.set(node, state);
   }
   if (state) {
+    if (requestedIcon) state.loadingIcon = requestedIcon;
     const wasLoading = Boolean(state.loading);
     // 尚未构建占位结构时按需包装当前内容（优先遍历 childNodes 以保留静态图文按钮中的纯文本节点），确保进入 Loading 不改变宽度。
     const makeNode = state.createNode || (typeof document !== "undefined" ? createNode : null);
@@ -305,8 +349,8 @@ export function setButtonLoading(node, loading, { busyLabel = "", disabled = nul
         state.labelNode = makeNode("span", "ui-button-label", node.textContent || "");
         content.append(state.labelNode);
       }
-      const spinner = makeNode("span", "ui-button-spinner");
-      setAttr(spinner, "aria-hidden", "true");
+      const spinner = createSpinnerNode(makeNode, state.loadingIcon);
+      if (spinner && state.loadingIcon && spinner.dataset) spinner.dataset.loadingIcon = state.loadingIcon;
       state.contentNode = content;
       state.spinnerNode = spinner;
       if (typeof node.replaceChildren === "function") node.replaceChildren(content, spinner);
@@ -315,6 +359,8 @@ export function setButtonLoading(node, loading, { busyLabel = "", disabled = nul
         else if (Array.isArray(node.children)) node.children.length = 0;
         node.append(content, spinner);
       }
+    } else if (active && state.spinnerNode && state.loadingIcon) {
+      syncSpinnerIcon(state.spinnerNode, state.loadingIcon);
     }
     if (active && !wasLoading) {
       // 仅在 false -> true 切入 Loading 时快照当前 aria-label 与 disabled，避免常规同步覆写挂载后更新的 aria-label。

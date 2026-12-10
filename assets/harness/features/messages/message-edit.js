@@ -780,9 +780,14 @@ export function updateMessageEditor({ followEnd = false } = {}) {
   const sendDisabled = locked || unavailable || unsupportedModelSettings || goalQuoteConflict || (!edit.text.trim() && !hasQuotes && !hasPreservedAttachments);
   edit.form.setAttribute("aria-busy", String(locked));
   edit.input.readOnly = locked || unavailable;
-  // 遵循 DESIGN.md 第 30/49 条：提交期间对编辑区发送按钮启用锁宽 loading 态，避免按钮尺寸跳动与重复提交。
+  // 遵循 DESIGN.md 第 30/49 条：提交期间对编辑区发送按钮启用锁宽 loading 态，避免按钮尺寸跳动与重复提交；
+  // 用户要求编辑会话消息发送中转圈同步使用方案 B 星轨彗星（sessionActive），与主编辑区发送按钮保持一致。
   if (typeof setButtonLoading === "function") {
-    setButtonLoading(edit.send, submitting, { busyLabel: "正在提交修改后的消息", disabled: sendDisabled });
+    setButtonLoading(edit.send, submitting, {
+      busyLabel: "正在提交修改后的消息",
+      disabled: sendDisabled,
+      loadingIcon: "sessionActive",
+    });
   } else {
     edit.send.disabled = sendDisabled;
   }
@@ -821,9 +826,10 @@ export function messageEditor() {
       label: "取消", accessibleLabel: "取消编辑消息", title: false, variant: "secondary", size: "sm", compact: true,
       className: "message-editor-cancel", onClick: () => cancelMessageEdit(),
     });
+    // 用户要求编辑会话消息的发送中转圈同步采用方案 B 星轨彗星（sessionActive），与主编辑区发送按钮一致。
     const send = createButton({
       label: "发送", accessibleLabel: "发送修改后的消息", title: false, variant: "primary", size: "sm", compact: true,
-      type: "submit", className: "message-editor-send",
+      type: "submit", className: "message-editor-send", loadingIcon: "sessionActive",
     });
     const actions = element("div", "message-editor-actions");
     // 用户要求（2026-12-02）：当所对接引擎编辑提交会回退工作区文件时，在按钮行左侧给出明确提示；

@@ -550,6 +550,14 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-button[aria-busy=true]>.ui-button-content{visibility:hidden}
 .ui-button[aria-busy=true]>.ui-button-spinner{display:inline-block;animation:thread-spin .75s linear infinite}
 @media(prefers-reduced-motion:reduce){.ui-button[aria-busy=true]>.ui-button-spinner{animation:none}}
+/* 用户要求编辑会话消息发送按钮等接入方案 B 星轨彗星（sessionActive）的按钮加载态：
+ * 复用 .ui-button 锁宽占位容器，关闭外层 CSS 边框转圈（border/thread-spin）防止双重旋转，
+ * 内层 16px 星轨彗星 SVG 沿用按钮文字色（currentColor），底轨按 24% 透明度派生以适配实心主按钮，overflow:visible 保留柔光晕。 */
+.ui-button-spinner.ui-button-spinner--icon{width:16px;height:16px;border:0;border-radius:0;align-items:center;justify-content:center}
+.ui-button[aria-busy=true]>.ui-button-spinner.ui-button-spinner--icon{display:inline-flex;animation:none}
+.ui-button-spinner.ui-button-spinner--icon>.ui-icon{width:16px;height:16px;color:currentColor}
+.ui-button-spinner.ui-button-spinner--icon>.ui-icon>svg{overflow:visible}
+.ui-button-spinner.ui-button-spinner--icon .session-active-track{stroke:currentColor;stroke-opacity:.24}
 .ui-button--secondary{border-color:var(--line);background:var(--control-bg,var(--bg));color:var(--text)}
 @media(hover:hover) and (pointer:fine){.ui-button--secondary:hover:not(:disabled){background:var(--control-hover,var(--hover))}}
 .ui-button--secondary:active:not(:disabled){background:var(--hover)}
@@ -2513,6 +2521,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .message-editor-cancel:hover:not(:disabled){background:color-mix(in srgb,var(--text) 12%,transparent)}
 .message-editor-send,.message-editor-send:disabled:hover{background:var(--text);color:var(--bg)}
 .message-editor-send:hover:not(:disabled){background:var(--text);opacity:.85}
+/* 发送中保持全不透明与 wait 光标（与主编辑区 .send-button[data-action=sending] 一致），避免 .ui-button:disabled 45% 透明度冲淡星轨彗星。 */
+.message-editor-send[aria-busy=true]{opacity:1;cursor:wait}
 .message-editor-status{display:block;flex:1;min-width:0;margin:0;font-size:var(--control-font-size-sm,.85714rem);line-height:1.45;overflow-wrap:anywhere}
 /* 用户要求（2026-12-02）：当对接引擎编辑提交会回退工作区文件（如 Antigravity /rewind）时，在按钮行左侧明确提示；
    操作行始终保持单行不折行（不加 flex-wrap），使用 >=4.5:1 对比度的 --warning-text，
