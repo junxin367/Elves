@@ -124,14 +124,22 @@ fn request_and_weighted_round_robin_distribute_in_order() {
     let rr_settings = settings(AggregateRelayStrategy::RequestRoundRobin);
     let mut rr = RelayRotationSelector::from_settings(&rr_settings).unwrap();
     let rr_ids = (0..4)
-        .map(|_| rr.select(&rr_settings, RotationContext::default()).unwrap().id)
+        .map(|_| {
+            rr.select(&rr_settings, RotationContext::default())
+                .unwrap()
+                .id
+        })
         .collect::<Vec<_>>();
     assert_eq!(rr_ids, vec!["relay-a", "relay-b", "relay-c", "relay-a"]);
 
     let w_settings = settings(AggregateRelayStrategy::WeightedRoundRobin);
     let mut w = RelayRotationSelector::from_settings(&w_settings).unwrap();
     let w_ids = (0..5)
-        .map(|_| w.select(&w_settings, RotationContext::default()).unwrap().id)
+        .map(|_| {
+            w.select(&w_settings, RotationContext::default())
+                .unwrap()
+                .id
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         w_ids,

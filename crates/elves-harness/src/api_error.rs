@@ -309,18 +309,15 @@ mod tests {
         // 3) 原始字符串 r"..." / r#"..."# / br#"..."# / cr#"..."#
         let raw_prefix = if bytes[start] == b'r' {
             Some(start + 1)
-        } else if start + 1 < n
-            && matches!(bytes[start], b'b' | b'c')
-            && bytes[start + 1] == b'r'
-        {
+        } else if start + 1 < n && matches!(bytes[start], b'b' | b'c') && bytes[start + 1] == b'r' {
             Some(start + 2)
         } else {
             None
         };
         if let Some(mut j) = raw_prefix {
             // 仅当前面不是标识符字符时才可能是原始字符串前缀
-            let preceded_by_ident = start > 0
-                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            let preceded_by_ident =
+                start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
             if !preceded_by_ident {
                 let mut hashes = 0usize;
                 while j < n && bytes[j] == b'#' {
@@ -332,7 +329,8 @@ mod tests {
                     while j < n {
                         if bytes[j] == b'"' {
                             let mut matched = 0usize;
-                            while matched < hashes && j + 1 + matched < n
+                            while matched < hashes
+                                && j + 1 + matched < n
                                 && bytes[j + 1 + matched] == b'#'
                             {
                                 matched += 1;
@@ -584,7 +582,9 @@ mod tests {
         assert!(stripped.contains("prod_ok"));
         assert!(!has_raw_401_constructor(&stripped));
         assert!(has_raw_401_constructor("self::error(401, \"x\")"));
-        assert!(has_raw_401_constructor("crate::antigravity::error(401u16, \"x\")"));
+        assert!(has_raw_401_constructor(
+            "crate::antigravity::error(401u16, \"x\")"
+        ));
         assert!(has_raw_401_constructor("McpError::new(401, \"x\")"));
         assert!(has_raw_401_constructor("SkillError::new(401, \"x\")"));
         assert!(!has_raw_401_constructor("logger.error(401, \"x\")"));

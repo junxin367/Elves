@@ -119,11 +119,22 @@ pub(super) fn merge_claude_parts(previous: &Value, mut next: Value) -> Value {
             return Value::Null;
         }
         // 写入三档是同一次调用的互斥分解；逐档取最大值会把先报的未知时长和后来补齐的 5m/1h 算两遍。
-        let write_keys = ["cacheWrite5mTokens", "cacheWrite1hTokens", "cacheWriteTokens"];
-        let write_total = |value: &Value| write_keys.iter().try_fold(0_u64, |sum, k| sum.checked_add(count(&value[*k])?));
+        let write_keys = [
+            "cacheWrite5mTokens",
+            "cacheWrite1hTokens",
+            "cacheWriteTokens",
+        ];
+        let write_total = |value: &Value| {
+            write_keys
+                .iter()
+                .try_fold(0_u64, |sum, k| sum.checked_add(count(&value[*k])?))
+        };
         if let Some(old_total) = write_total(old)
-            && write_total(part).is_none_or(|new| new < old_total
-                || new == old_total && count(&old["cacheWriteTokens"]) < count(&part["cacheWriteTokens"]))
+            && write_total(part).is_none_or(|new| {
+                new < old_total
+                    || new == old_total
+                        && count(&old["cacheWriteTokens"]) < count(&part["cacheWriteTokens"])
+            })
         {
             for key in write_keys {
                 part[key] = old[key].clone();
@@ -409,7 +420,11 @@ pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
     let session_total_cost = if session_complete && metrics["totalIncomplete"] != true {
         count(&metrics["totalTokens"]).and_then(|session_tokens| {
             if let Some(book) = book {
-                return serde_json::from_value::<SessionBill>(book).ok()?.quote(prices, session_tokens, antigravity);
+                return serde_json::from_value::<SessionBill>(book).ok()?.quote(
+                    prices,
+                    session_tokens,
+                    antigravity,
+                );
             }
             let session_parts = session_raw.as_array()?;
             if session_parts.len() > MAX_PARTS {
@@ -440,7 +455,11 @@ pub(super) fn enrich(metrics: Value, directory: &Path) -> Value {
     let prices = crate::public_prices::snapshot(directory);
     let antigravity = antigravity_metrics(&metrics);
     if prices.is_object() {
-        for group in metrics["_sessionFeeBook"]["groups"].as_array().into_iter().flatten() {
+        for group in metrics["_sessionFeeBook"]["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             if let Some(model) = group["model"].as_str()
                 && model_price(&prices, model, antigravity).is_none()
             {
@@ -579,14 +598,20 @@ mod tests {
             "cache_read_input_tokens":0,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":8}}});
         let partial = claude_parts(&message);
         let unknown = metrics(partial.clone(), 40);
-        assert_eq!(unknown["billing"]["rows"][2], json!({"kind":"cacheWrite","tokens":20,"costUsd":null}));
+        assert_eq!(
+            unknown["billing"]["rows"][2],
+            json!({"kind":"cacheWrite","tokens":20,"costUsd":null})
+        );
         assert!(unknown["billing"]["totalCostUsd"].is_null());
         message["usage"]["cache_creation"]["ephemeral_1h_input_tokens"] = json!(12);
         let resolved = merge_claude_parts(&partial, claude_parts(&message));
         for snapshot in [resolved.clone(), merge_claude_parts(&resolved, partial)] {
             let value = metrics(snapshot, 40);
             let rows = value["billing"]["rows"].as_array().unwrap();
-            assert_eq!((rows.len(), &rows[2]["tokens"], &rows[3]["tokens"]), (4, &json!(8), &json!(12)));
+            assert_eq!(
+                (rows.len(), &rows[2]["tokens"], &rows[3]["tokens"]),
+                (4, &json!(8), &json!(12))
+            );
             close(&value["billing"]["totalCostUsd"], 0.000282);
         }
     }
@@ -635,7 +660,10 @@ mod tests {
         let mut fallback_value = json!({"turnTokens":220100});
         attach(&mut fallback_value, json!([no_context]), true);
         // priority 基础档：20_000 * 4e-6 + 100 * 2e-5 + 200_000 * 4e-7 = 0.08 + 0.002 + 0.08 = 0.162
-        close(&with_prices(fallback_value, &prices)["billing"]["totalCostUsd"], 0.162);
+        close(
+            &with_prices(fallback_value, &prices)["billing"]["totalCostUsd"],
+            0.162,
+        );
     }
 
     #[test]
@@ -922,19 +950,29 @@ mod tests {
         // 2) totalTokens 与明细合计不一致或 totalIncomplete=true 时，严禁返回半截整会话费用。
         let mut mismatched = json!({"turnId": "t2", "turnTokens": 2200, "totalTokens": 4000});
         attach(&mut mismatched, json!([second_turn.clone()]), true);
-        attach_session(&mut mismatched, json!([first_turn.clone(), second_turn.clone()]), true);
+        attach_session(
+            &mut mismatched,
+            json!([first_turn.clone(), second_turn.clone()]),
+            true,
+        );
         assert!(with_prices(mismatched, &prices())["billing"]["sessionTotalCostUsd"].is_null());
 
         let mut incomplete = json!({"turnId": "t2", "turnTokens": 2200, "totalTokens": 3300, "totalIncomplete": true});
         attach(&mut incomplete, json!([second_turn.clone()]), true);
-        attach_session(&mut incomplete, json!([first_turn.clone(), second_turn.clone()]), true);
+        attach_session(
+            &mut incomplete,
+            json!([first_turn.clone(), second_turn.clone()]),
+            true,
+        );
         assert!(with_prices(incomplete, &prices())["billing"]["sessionTotalCostUsd"].is_null());
 
         // 3) 未显式声明 _sessionBillingComplete == true（即使 totalTokens == 0 且带空数组）绝不放行 0 费用。
         let zero_without_flag = json!({
             "turnId": "t0", "turnTokens": 0, "totalTokens": 0, "_sessionBillingParts": []
         });
-        assert!(with_prices(zero_without_flag, &prices())["billing"]["sessionTotalCostUsd"].is_null());
+        assert!(
+            with_prices(zero_without_flag, &prices())["billing"]["sessionTotalCostUsd"].is_null()
+        );
 
         // 4) 整会话明细超出 MAX_PARTS (2048) 上限时，整会话累计费用必须诚实降级为 null。
         let unit = responses_part(
@@ -981,7 +1019,10 @@ mod tests {
                 "billingParts":[part2.clone()],"billingComplete":true}}),
         ];
         let metrics = crate::antigravity::projection::compute_session_metrics(
-            &turns, &Value::Null, "gemini-4-neon", 1000,
+            &turns,
+            &Value::Null,
+            "gemini-4-neon",
+            1000,
         );
         let billed = with_prices(metrics, &prices);
         let cost1 = 500.0 * 2e-6 + 100.0 * 1e-5 + 500.0 * 2e-7;
@@ -997,7 +1038,10 @@ mod tests {
                 "billingParts":[part2],"billingComplete":true}}),
         ];
         let gap_metrics = crate::antigravity::projection::compute_session_metrics(
-            &gap_turns, &Value::Null, "gemini-4-neon", 1000,
+            &gap_turns,
+            &Value::Null,
+            "gemini-4-neon",
+            1000,
         );
         let gap_billed = with_prices(gap_metrics, &prices);
         close(&gap_billed["billing"]["totalCostUsd"], cost2);

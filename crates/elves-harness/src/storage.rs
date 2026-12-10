@@ -298,9 +298,9 @@ struct WalConnectionGuard {
 impl Drop for WalConnectionGuard {
     fn drop(&mut self) {
         // 无论是正常停机还是初始化阶段中途报错退出，均在持有 USE_LOCK 期间截断 WAL 并切回 DELETE，避免目录残留 -wal/-shm 文件。
-        let _ = self.connection.execute_batch(
-            "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;",
-        );
+        let _ = self
+            .connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;");
     }
 }
 
@@ -361,7 +361,10 @@ impl Drop for Inner {
             let mut registry = lock.lock().unwrap_or_else(|e| e.into_inner());
             registry.insert(self.path.clone(), RegistrySlot::Busy);
         }
-        self.readers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.sender.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -518,7 +521,10 @@ impl Database {
         });
         {
             let mut registry = lock.lock().unwrap_or_else(|e| e.into_inner());
-            registry.insert(inner.path.clone(), RegistrySlot::Live(Arc::downgrade(&inner)));
+            registry.insert(
+                inner.path.clone(),
+                RegistrySlot::Live(Arc::downgrade(&inner)),
+            );
             opening_guard.committed = true;
         }
         cvar.notify_all();
@@ -575,7 +581,10 @@ impl Database {
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )
                 .with_context(|| {
-                    format!("无法以只读方式打开 Harness 数据库 {}", self.0.path.display())
+                    format!(
+                        "无法以只读方式打开 Harness 数据库 {}",
+                        self.0.path.display()
+                    )
                 })?;
                 conn.busy_timeout(Duration::from_secs(5))?;
                 conn
@@ -1011,8 +1020,7 @@ pub(crate) fn validate_schema(connection: &Connection) -> anyhow::Result<()> {
         "Harness 数据库格式不匹配（版本 {format}），请运行匹配的升级安装程序；未覆盖数据"
     );
     // 单条 SQL 一次拉回全部表名在内存比对，替代 19 次逐表 SELECT EXISTS 查询。
-    let mut statement =
-        connection.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+    let mut statement = connection.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
     let present: std::collections::HashSet<String> = statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<_, _>>()?;
@@ -1883,8 +1891,8 @@ mod tests {
                 let stop_flag = stop.clone();
                 let lat = read_latencies.clone();
                 readers.push(std::thread::spawn(move || {
-                    let conn = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                        .unwrap();
+                    let conn =
+                        Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
                     conn.busy_timeout(Duration::from_secs(5)).unwrap();
                     let mut local = Vec::new();
                     while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
@@ -1926,8 +1934,8 @@ mod tests {
                 assert_eq!(busy, 0, "退出 checkpoint 不得被忙锁阻断");
                 assert_eq!(log, checkpointed, "全部 WAL 帧须合并进主库");
                 drop(writer);
-                let verify = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .unwrap();
+                let verify =
+                    Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
                 let final_val: String = verify
                     .query_row("SELECT v FROM kv WHERE k='seed'", [], |r| r.get(0))
                     .unwrap();
@@ -2004,7 +2012,10 @@ mod tests {
             "失败写入期间绝不能暴露未提交草稿"
         );
         let peak_us = max_read_us.load(std::sync::atomic::Ordering::Relaxed);
-        println!("[MVP-2 Publish-After-Commit] 80ms 慢写期间 16 读者峰值读耗时={}us (0 脏读)", peak_us);
+        println!(
+            "[MVP-2 Publish-After-Commit] 80ms 慢写期间 16 读者峰值读耗时={}us (0 脏读)",
+            peak_us
+        );
         assert!(peak_us < 20_000, "慢写期间并发读不得被 80ms 写盘阻塞");
 
         // 4 个并发成功写依次递增 10 次，验证 write_gate 下严格 0 Lost Update。
@@ -2061,7 +2072,11 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut futs = Vec::new();
         for _ in 0..20 {
-            futs.push(read_swr(snapshot.clone(), refreshing.clone(), probe_calls.clone()));
+            futs.push(read_swr(
+                snapshot.clone(),
+                refreshing.clone(),
+                probe_calls.clone(),
+            ));
         }
         let results = futures_util::future::join_all(futs).await;
         let stale_ms = t0.elapsed().as_millis();
@@ -2074,7 +2089,11 @@ mod tests {
         assert!(stale_ms < 50, "20 路过期并发读必须无阻塞立即返回旧快照");
 
         tokio::time::sleep(Duration::from_millis(320)).await;
-        assert_eq!(probe_calls.load(std::sync::atomic::Ordering::Acquire), 1, "单飞合并仅允许触发 1 次探测");
+        assert_eq!(
+            probe_calls.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "单飞合并仅允许触发 1 次探测"
+        );
         assert_eq!(snapshot.read().await.1, 2, "后台探测完成后应切至新快照");
     }
 }

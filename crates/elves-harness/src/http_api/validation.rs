@@ -52,18 +52,29 @@ pub(crate) fn parse_enabled_instance_ids(payload: &Value) -> Result<Option<Vec<S
 }
 
 pub(crate) fn validate_background_task(action: &str, payload: &Value) -> Result<(), ApiError> {
-    let detail = matches!(action,"backgroundTaskDetail"|"stopBackgroundTask");
-    let stop = action=="stopBackgroundTask";
-    let valid = |v:&Value| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control));
-    if notification_thread_id(&payload["threadId"]).is_none() || detail && !valid(&payload["taskId"])
+    let detail = matches!(action, "backgroundTaskDetail" | "stopBackgroundTask");
+    let stop = action == "stopBackgroundTask";
+    let valid = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+    };
+    if notification_thread_id(&payload["threadId"]).is_none()
+        || detail && !valid(&payload["taskId"])
         || stop && !valid(&payload["token"])
-        || payload.as_object().is_none_or(|m| m.keys().any(|k| !(k=="threadId" || detail && k=="taskId" || stop && k=="token"))) {
-        return Err(ApiError::new(400,"后台任务身份参数无效"));
+        || payload.as_object().is_none_or(|m| {
+            m.keys()
+                .any(|k| !(k == "threadId" || detail && k == "taskId" || stop && k == "token"))
+        })
+    {
+        return Err(ApiError::new(400, "后台任务身份参数无效"));
     }
     Ok(())
 }
 
-pub(crate) fn validate_related_threads_payload(action: &str, payload: &Value) -> Result<(), ApiError> {
+pub(crate) fn validate_related_threads_payload(
+    action: &str,
+    payload: &Value,
+) -> Result<(), ApiError> {
     let object = payload
         .as_object()
         .ok_or_else(|| ApiError::new(400, "关联会话参数无效"))?;
@@ -163,7 +174,10 @@ pub(crate) fn valid_notification_event(event: &Value, epoch: Option<&str>, curso
     }
 }
 
-pub(crate) fn validate_notifications_response(value: &Value, request: &Value) -> Result<(), ApiError> {
+pub(crate) fn validate_notifications_response(
+    value: &Value,
+    request: &Value,
+) -> Result<(), ApiError> {
     let invalid = || ApiError::new(503, "通知元数据暂时不可用，请重试连接");
     let object = value.as_object().ok_or_else(invalid)?;
     let epoch = notification_epoch(&value["notificationEpoch"]).ok_or_else(invalid)?;
@@ -248,7 +262,10 @@ pub(crate) fn read_json_response(value: Value, accept_gzip: bool) -> Result<Resp
     Ok(response)
 }
 
-pub(crate) fn prompt_optimization_request_id(device_id: &str, request_id: &str) -> Result<String, ApiError> {
+pub(crate) fn prompt_optimization_request_id(
+    device_id: &str,
+    request_id: &str,
+) -> Result<String, ApiError> {
     if request_id.is_empty()
         || request_id.len() > 100
         || !request_id
@@ -294,7 +311,10 @@ pub(crate) fn validate_prompt_optimization_payload(payload: &Value) -> Result<()
     Ok(())
 }
 
-pub(crate) fn validate_compaction_queue_send_payload(action: &str, payload: &Value) -> Result<(), ApiError> {
+pub(crate) fn validate_compaction_queue_send_payload(
+    action: &str,
+    payload: &Value,
+) -> Result<(), ApiError> {
     let Some(queue_only) = payload.get("queueOnly") else {
         return Ok(());
     };
@@ -389,7 +409,10 @@ pub(crate) fn validate_fast_payload(action: &str, payload: &Value) -> Result<(),
     Ok(())
 }
 
-pub(crate) fn validate_goal_composer_payload(action: &str, payload: &Value) -> Result<(), ApiError> {
+pub(crate) fn validate_goal_composer_payload(
+    action: &str,
+    payload: &Value,
+) -> Result<(), ApiError> {
     let object = payload
         .as_object()
         .ok_or_else(|| ApiError::new(400, "目标提交参数无效"))?;
@@ -590,14 +613,20 @@ pub(crate) fn validate_goal_update_payload(payload: &Value) -> Result<(), ApiErr
 pub(crate) fn validate_delete_thread_payload(payload: &Value) -> Result<(), ApiError> {
     let object = payload
         .as_object()
-        .filter(|object| object.contains_key("threadId")
-            && (object.len() == 1 || object.len() == 2 && object.get("permanent") == Some(&Value::Bool(true))))
-        .ok_or_else(|| ApiError::new(400, "永久删除参数只允许包含 threadId 和显式 permanent=true"))?;
+        .filter(|object| {
+            object.contains_key("threadId")
+                && (object.len() == 1
+                    || object.len() == 2 && object.get("permanent") == Some(&Value::Bool(true)))
+        })
+        .ok_or_else(|| {
+            ApiError::new(400, "永久删除参数只允许包含 threadId 和显式 permanent=true")
+        })?;
     let thread_id = object
         .get("threadId")
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::new(400, "永久删除需要已创建完成的本机会话 ID"))?;
-    if object.contains_key("permanent") && !claude::Claude::owns_id(thread_id)
+    if object.contains_key("permanent")
+        && !claude::Claude::owns_id(thread_id)
         && !antigravity::Antigravity::owns_id(thread_id)
     {
         return Err(ApiError::new(400, "Codex 删除参数只允许包含 threadId"));
@@ -619,7 +648,10 @@ pub(crate) fn validate_merged_input_images(payload: &Value) -> Result<(), ApiErr
     validate_input_images_inner(payload, true)
 }
 
-pub(crate) fn validate_input_images_inner(payload: &Value, allow_local_path: bool) -> Result<(), ApiError> {
+pub(crate) fn validate_input_images_inner(
+    payload: &Value,
+    allow_local_path: bool,
+) -> Result<(), ApiError> {
     let Some(images) = payload.get("images") else {
         return Ok(());
     };
@@ -701,13 +733,13 @@ pub(crate) fn validate_send_mode_payload(action: &str, payload: &Value) -> Resul
         return Err(ApiError::new(400, "会话发送方式 sendMode 无效"));
     };
     if !matches!(mode, "queue" | "steer") {
-        return Err(ApiError::new(400, "会话发送方式 sendMode 仅支持 queue 或 steer"));
-    }
-    if mode == "steer" && (payload["queueOnly"] == true || payload["goalMode"] == true) {
         return Err(ApiError::new(
             400,
-            "压缩排队或目标模式不支持直接引导发送",
+            "会话发送方式 sendMode 仅支持 queue 或 steer",
         ));
+    }
+    if mode == "steer" && (payload["queueOnly"] == true || payload["goalMode"] == true) {
+        return Err(ApiError::new(400, "压缩排队或目标模式不支持直接引导发送"));
     }
     Ok(())
 }
@@ -743,7 +775,10 @@ pub(crate) fn validate_queue_insert_anchor_payload(
     Ok(())
 }
 
-pub(crate) fn validate_queued_action_payload(action: &str, payload: &Value) -> Result<(), ApiError> {
+pub(crate) fn validate_queued_action_payload(
+    action: &str,
+    payload: &Value,
+) -> Result<(), ApiError> {
     let object = payload
         .as_object()
         .ok_or_else(|| ApiError::new(400, "队列消息参数无效"))?;
@@ -948,7 +983,9 @@ pub(crate) fn validate_queued_action_payload(action: &str, payload: &Value) -> R
                 && !payload["files"]
                     .as_array()
                     .is_some_and(|files| !files.is_empty())
-                && !payload["retainedFileSources"].as_array().is_some_and(|files| !files.is_empty())
+                && !payload["retainedFileSources"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty())
                 && !quote_refs::has_quotes(payload)
             {
                 return Err(ApiError::new(400, "消息不能为空或超过 128 KiB"));

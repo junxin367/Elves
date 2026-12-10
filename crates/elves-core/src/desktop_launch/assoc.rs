@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
-    AL_EFFECTIVE, ASSOCF_INIT_FIXED_PROGID, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR, ASSOCSTR_APPID, ASSOCSTR_EXECUTABLE,
-    AT_URLPROTOCOL, ApplicationAssociationRegistration, AssocQueryStringW,
+    AL_EFFECTIVE, ASSOCF_INIT_FIXED_PROGID, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR, ASSOCSTR_APPID,
+    ASSOCSTR_EXECUTABLE, AT_URLPROTOCOL, ApplicationAssociationRegistration, AssocQueryStringW,
     IApplicationAssociationRegistration,
 };
 use windows::core::{PCWSTR, PWSTR, w};
@@ -33,17 +33,17 @@ pub(super) fn resolve_default_browser_executable(scheme: &str) -> Result<PathBuf
         let mut last_error =
             LaunchError::DefaultBrowserUnavailable("请先在系统设置中选择默认浏览器".into());
         for protocol in schemes {
-            let association =
-                match unsafe { registration.QueryCurrentDefault(protocol, AT_URLPROTOCOL, AL_EFFECTIVE) }
-                {
-                    Ok(value) => value,
-                    Err(_) => {
-                        last_error = LaunchError::DefaultBrowserUnavailable(
-                            "请先在系统设置中选择默认浏览器".into(),
-                        );
-                        continue;
-                    }
-                };
+            let association = match unsafe {
+                registration.QueryCurrentDefault(protocol, AT_URLPROTOCOL, AL_EFFECTIVE)
+            } {
+                Ok(value) => value,
+                Err(_) => {
+                    last_error = LaunchError::DefaultBrowserUnavailable(
+                        "请先在系统设置中选择默认浏览器".into(),
+                    );
+                    continue;
+                }
+            };
             let mut executable = vec![0u16; 32_768];
             let mut length = executable.len() as u32;
             let result = unsafe {
@@ -65,7 +65,8 @@ pub(super) fn resolve_default_browser_executable(scheme: &str) -> Result<PathBuf
                 continue;
             }
             if length < 2 || length as usize > executable.len() {
-                last_error = LaunchError::DefaultBrowserUnavailable("系统默认浏览器路径无效".into());
+                last_error =
+                    LaunchError::DefaultBrowserUnavailable("系统默认浏览器路径无效".into());
                 continue;
             }
             let path = PathBuf::from(OsString::from_wide(&executable[..length as usize - 1]));
@@ -75,7 +76,8 @@ pub(super) fn resolve_default_browser_executable(scheme: &str) -> Result<PathBuf
                 || !path.is_absolute()
                 || !path.is_file()
             {
-                last_error = LaunchError::DefaultBrowserUnavailable("系统默认浏览器路径无效".into());
+                last_error =
+                    LaunchError::DefaultBrowserUnavailable("系统默认浏览器路径无效".into());
                 continue;
             }
             return Ok(path);
@@ -86,7 +88,12 @@ pub(super) fn resolve_default_browser_executable(scheme: &str) -> Result<PathBuf
 }
 
 fn association_value(ext: &str, kind: ASSOCSTR) -> Option<OsString> {
-    if ext.is_empty() || ext.len() > 64 || !ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+    if ext.is_empty()
+        || ext.len() > 64
+        || !ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
         return None;
     }
     let dot_ext: Vec<u16> = format!(".{ext}").encode_utf16().chain([0]).collect();
@@ -138,7 +145,9 @@ pub fn resolve_file_association_app_id(path: &Path) -> Option<String> {
     let id = association_value(ext, ASSOCSTR_APPID)?.into_string().ok()?;
     (id.len() <= 128
         && id.bytes().any(|b| b.is_ascii_alphanumeric())
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-!{}".contains(&b)))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-!{}".contains(&b)))
     .then_some(id)
 }
 
@@ -194,7 +203,10 @@ mod tests {
 
     #[test]
     fn file_association_lookup_handles_unknown_or_missing_extensions_safely() {
-        assert_eq!(resolve_file_association_executable(Path::new("README")), None);
+        assert_eq!(
+            resolve_file_association_executable(Path::new("README")),
+            None
+        );
         assert_eq!(
             resolve_file_association_executable(Path::new("file.elves_no_such_ext_99999")),
             None
@@ -202,7 +214,10 @@ mod tests {
         // .txt 在标准 Windows 桌面环境通常有默认关联（如 notepad.exe），若存在则必须指向真实 .exe。
         if let Some(exe) = resolve_file_association_executable(Path::new("demo.txt")) {
             assert!(exe.is_absolute() && exe.is_file());
-            assert!(exe.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")));
+            assert!(
+                exe.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            );
         }
     }
 }

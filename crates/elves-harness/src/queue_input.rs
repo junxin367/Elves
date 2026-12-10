@@ -18,7 +18,10 @@ pub(crate) fn insert_index_for_anchors<T>(
     is_eligible: impl Fn(&T) -> bool,
     item_id: impl Fn(&T) -> &str,
 ) -> usize {
-    let Some(anchors) = payload.get("queueInsertBeforeIds").and_then(Value::as_array) else {
+    let Some(anchors) = payload
+        .get("queueInsertBeforeIds")
+        .and_then(Value::as_array)
+    else {
         return items.len();
     };
     for anchor in anchors.iter().take(MAX_QUEUE_INSERT_BEFORE_IDS) {
@@ -127,9 +130,15 @@ pub(crate) fn fingerprint(action: &str, payload: &Value) -> String {
             .any(|image| image.get("staged").is_some() || image.get("localPath").is_some())
     });
     if has_staged_or_local_images
-        || ["skills", "files", "retainedFileSources", "composerDraft", "quotes"]
-            .iter()
-            .any(|key| payload.get(key).is_some())
+        || [
+            "skills",
+            "files",
+            "retainedFileSources",
+            "composerDraft",
+            "quotes",
+        ]
+        .iter()
+        .any(|key| payload.get(key).is_some())
     {
         parts.push(json!({
             "skills": payload["skills"],
@@ -189,19 +198,16 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
         crate::quote_refs::validate_draft_quotes(quotes)?;
     }
     if let Some(draft) = payload.get("composerDraft") {
-        if draft
-            .as_object()
-            .is_none_or(|o| {
-                o.keys().any(|k| {
-                    !["text", "skills", "quotes", "fileMentions", "inlineQuotes"]
-                        .contains(&k.as_str())
-                })
+        if draft.as_object().is_none_or(|o| {
+            o.keys().any(|k| {
+                !["text", "skills", "quotes", "fileMentions", "inlineQuotes"].contains(&k.as_str())
             })
-            || draft["text"].as_str().is_none_or(|s| s.len() > 128 * 1024)
+        }) || draft["text"].as_str().is_none_or(|s| s.len() > 128 * 1024)
             || draft["skills"].as_array().is_none_or(|skills| {
                 skills.len() > 16
                     || skills.iter().any(|s| {
-                        s.as_object().is_none_or(|obj| !has_valid_optional_order(obj))
+                        s.as_object()
+                            .is_none_or(|obj| !has_valid_optional_order(obj))
                             || s["_offset"].as_u64().is_none_or(|n| n > 128 * 1024)
                             || s["name"]
                                 .as_str()
@@ -228,8 +234,16 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
                     return Err(ApiError::new(400, "输入草稿格式无效"));
                 };
                 if obj.keys().any(|k| {
-                    !["path", "name", "isDir", "projectId", "_offset", "_order", "promptRange"]
-                        .contains(&k.as_str())
+                    ![
+                        "path",
+                        "name",
+                        "isDir",
+                        "projectId",
+                        "_offset",
+                        "_order",
+                        "promptRange",
+                    ]
+                    .contains(&k.as_str())
                 }) {
                     return Err(ApiError::new(400, "输入草稿格式无效"));
                 }
@@ -237,15 +251,16 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
                     .get("path")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .is_some_and(|p| crate::quote_refs::validate_workspace_relative_path(p).is_ok());
-                let name_ok = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| {
-                        !n.is_empty()
-                            && n.chars().count() <= 256
-                            && !n.chars().any(|c| c.is_control() || c == '\u{7f}' || c == '\u{200b}')
+                    .is_some_and(|p| {
+                        crate::quote_refs::validate_workspace_relative_path(p).is_ok()
                     });
+                let name_ok = obj.get("name").and_then(Value::as_str).is_some_and(|n| {
+                    !n.is_empty()
+                        && n.chars().count() <= 256
+                        && !n
+                            .chars()
+                            .any(|c| c.is_control() || c == '\u{7f}' || c == '\u{200b}')
+                });
                 let is_dir_ok = obj.get("isDir").is_some_and(Value::is_boolean);
                 let project_id_ok = match obj.get("projectId") {
                     None => true,
@@ -355,20 +370,16 @@ pub(crate) fn edit_content(
     } else {
         // 严禁省略顶层 quotes 仅通过 composerDraft.quotes 写入引用（避免绕过顶层组装、/goal 目标模式拒绝与 128 KiB 校验）。
         if crate::quote_refs::has_composer_draft_quotes(edit) {
-            return Err(ApiError::new(
-                400,
-                "编辑含引用的排队消息时必须同时提供顶层 quotes 字段",
-            )
-            .into());
+            return Err(
+                ApiError::new(400, "编辑含引用的排队消息时必须同时提供顶层 quotes 字段").into(),
+            );
         }
         // 无论是否携带旧版 composerDraft（如 OPT-011 前支持 queuedDraftEditing 但不知 quotes 的旧客户端），
         // 省略顶层 quotes 时绝不允许静默清空或撕裂原排队消息的引用与原生 mention，一律返回 409。
         if crate::quote_refs::has_quotes(original) {
-            return Err(ApiError::new(
-                409,
-                "该排队消息包含引用内容，请更新客户端或撤回后重新编辑",
-            )
-            .into());
+            return Err(
+                ApiError::new(409, "该排队消息包含引用内容，请更新客户端或撤回后重新编辑").into(),
+            );
         }
         if edit.get("composerDraft").is_some() {
             updated.as_object_mut().unwrap().remove("quotes");
@@ -376,7 +387,11 @@ pub(crate) fn edit_content(
     }
     let updated_obj = updated.as_object_mut().unwrap();
     updated_obj.remove("_agyExternalMediaBlocks");
-    for internal_key in ["_workspaceMentions", "_quoteTitleSource", "_quoteNamingSource"] {
+    for internal_key in [
+        "_workspaceMentions",
+        "_quoteTitleSource",
+        "_quoteNamingSource",
+    ] {
         updated_obj.remove(internal_key);
         if let Some(value) = edit.get(internal_key) {
             updated_obj.insert(internal_key.into(), value.clone());
@@ -440,14 +455,18 @@ mod tests {
     #[test]
     fn validate_draft_accepts_and_rejects_file_mentions_boundaries() {
         // 缺省 fileMentions 与空数组均放行
-        assert!(validate_draft(&json!({
-            "composerDraft": { "text": "hello", "skills": [] }
-        }))
-        .is_ok());
-        assert!(validate_draft(&json!({
-            "composerDraft": { "text": "hello", "skills": [], "fileMentions": [] }
-        }))
-        .is_ok());
+        assert!(
+            validate_draft(&json!({
+                "composerDraft": { "text": "hello", "skills": [] }
+            }))
+            .is_ok()
+        );
+        assert!(
+            validate_draft(&json!({
+                "composerDraft": { "text": "hello", "skills": [], "fileMentions": [] }
+            }))
+            .is_ok()
+        );
 
         // 合法 fileMentions（文件与目录，含边界 _offset = 128*1024 与 32 项上限）
         let max_items: Vec<Value> = (0..MAX_FILE_MENTIONS)
@@ -460,14 +479,16 @@ mod tests {
                 })
             })
             .collect();
-        assert!(validate_draft(&json!({
-            "composerDraft": {
-                "text": "@src/f0.rs",
-                "skills": [],
-                "fileMentions": max_items
-            }
-        }))
-        .is_ok());
+        assert!(
+            validate_draft(&json!({
+                "composerDraft": {
+                    "text": "@src/f0.rs",
+                    "skills": [],
+                    "fileMentions": max_items
+                }
+            }))
+            .is_ok()
+        );
 
         // 可选 `_order` 放行合法非负整数（0..=100_000）且向后兼容无 `_order` 旧草稿
         assert!(validate_draft(&json!({

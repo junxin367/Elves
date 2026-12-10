@@ -227,7 +227,8 @@ impl RequestContext {
                 continue;
             }
             for value in self.headers.get_all(&name) {
-                if route == UpstreamHeaderRoute::NativeResponsesHttp && name.as_str() == "openai-beta"
+                if route == UpstreamHeaderRoute::NativeResponsesHttp
+                    && name.as_str() == "openai-beta"
                 {
                     if let Ok(text) = value.to_str() {
                         let filtered = text
@@ -235,7 +236,9 @@ impl RequestContext {
                             .map(str::trim)
                             .filter(|token| {
                                 !token.is_empty()
-                                    && !token.to_ascii_lowercase().starts_with("responses_websockets")
+                                    && !token
+                                        .to_ascii_lowercase()
+                                        .starts_with("responses_websockets")
                             })
                             .collect::<Vec<_>>()
                             .join(", ");

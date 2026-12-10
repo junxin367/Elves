@@ -117,10 +117,7 @@ pub(super) struct AcpHost {
 
 impl AcpHost {
     pub(super) fn state(&self) -> HostState {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .state
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).state
     }
 
     pub(super) fn active_session_count(&self) -> usize {
@@ -462,7 +459,11 @@ impl AcpPool {
         hosts.retain(|h| !h.client.has_exited());
     }
 
-    fn register_host(self: &Arc<Self>, bundle: ReadyHostBundle, reserve_slot: bool) -> (Arc<AcpHost>, Option<HostSlotReservation>) {
+    fn register_host(
+        self: &Arc<Self>,
+        bundle: ReadyHostBundle,
+        reserve_slot: bool,
+    ) -> (Arc<AcpHost>, Option<HostSlotReservation>) {
         let host_id = self.next_host_id.fetch_add(1, Ordering::Relaxed) + 1;
         let host = Arc::new(AcpHost {
             id: host_id,
@@ -786,7 +787,11 @@ impl AcpPool {
                 .detach_session_if_token(native_session_id, expected_token);
         }
         if should_close {
-            self.spawn_close_host_if_empty(host.clone(), HOST_GRACEFUL_CLOSE_WAIT, "draining_empty");
+            self.spawn_close_host_if_empty(
+                host.clone(),
+                HOST_GRACEFUL_CLOSE_WAIT,
+                "draining_empty",
+            );
         }
     }
 
@@ -914,10 +919,7 @@ impl AcpPool {
     }
 
     /// 将所有实例的现有 `Active` 宿主温和标为 `Draining`（用于设置页全局 Skills / MCP 变更后平滑换代）。
-    pub(super) fn drain_all_hosts(
-        self: &Arc<Self>,
-        reason: &'static str,
-    ) -> Vec<Arc<AcpHost>> {
+    pub(super) fn drain_all_hosts(self: &Arc<Self>, reason: &'static str) -> Vec<Arc<AcpHost>> {
         let matched: Vec<Arc<AcpHost>> = {
             let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
             Self::cleanup_dead_hosts_locked(&mut hosts);
@@ -1069,11 +1071,8 @@ impl AcpPool {
             .collect();
         for host in initial_closing {
             let mut exited = host.client.exited_watch();
-            let waited = tokio::time::timeout(
-                Duration::from_secs(10),
-                exited.wait_for(|done| *done),
-            )
-            .await;
+            let waited =
+                tokio::time::timeout(Duration::from_secs(10), exited.wait_for(|done| *done)).await;
             if waited.is_err() && for_deletion {
                 anyhow::bail!("关闭中的共享宿主未在超时内退出，本次未删除");
             }
@@ -1148,13 +1147,12 @@ impl AcpPool {
         let mut first_err: Option<anyhow::Error> = None;
         for host in newly_closing {
             let mut exited = host.client.exited_watch();
-            let waited = tokio::time::timeout(
-                Duration::from_secs(10),
-                exited.wait_for(|done| *done),
-            )
-            .await;
+            let waited =
+                tokio::time::timeout(Duration::from_secs(10), exited.wait_for(|done| *done)).await;
             if waited.is_err() && for_deletion && first_err.is_none() {
-                first_err = Some(anyhow::anyhow!("关闭中的共享宿主未在超时内退出，本次未删除"));
+                first_err = Some(anyhow::anyhow!(
+                    "关闭中的共享宿主未在超时内退出，本次未删除"
+                ));
             }
         }
         for handle in close_handles {
@@ -1289,7 +1287,12 @@ impl AcpPool {
         })
     }
 
-    async fn close_marked_host(self: &Arc<Self>, host: Arc<AcpHost>, wait: Duration, immediate: bool) {
+    async fn close_marked_host(
+        self: &Arc<Self>,
+        host: Arc<AcpHost>,
+        wait: Duration,
+        immediate: bool,
+    ) {
         let _ = self.spawn_close_marked_host(host, wait, immediate).await;
     }
 
@@ -1535,7 +1538,11 @@ mod tests {
 
         let (res1, cold1) = t1.await.unwrap();
         let (res2, cold2) = t2.await.unwrap();
-        assert_eq!(spawns.load(Ordering::Relaxed), 1, "并发同 Key 冷启动应合并为 1 次");
+        assert_eq!(
+            spawns.load(Ordering::Relaxed),
+            1,
+            "并发同 Key 冷启动应合并为 1 次"
+        );
         assert!(cold1 && !cold2);
         let h1 = res1.commit("nid-a", "t-a");
         let h2 = res2.commit("nid-b", "t-b");
@@ -1611,10 +1618,16 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while host.state() != HostState::Closing {
-            assert!(Instant::now() < deadline, "Draining 空宿主应迅速转入 Closing");
+            assert!(
+                Instant::now() < deadline,
+                "Draining 空宿主应迅速转入 Closing"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(!host.client.has_exited(), "300ms 退出窗口内 OS 进程应仍在退出中");
+        assert!(
+            !host.client.has_exited(),
+            "300ms 退出窗口内 OS 进程应仍在退出中"
+        );
         assert!(
             pool.local_pids_holding_idle_native("antigravity:local", "nid-closing")
                 .contains(&pid),
@@ -1625,7 +1638,9 @@ mod tests {
             "snapshot_live_hosts 应跳过已进入 Closing 的宿主"
         );
         assert!(
-            pool.snapshot_non_exited_hosts().iter().any(|h| h.id == host.id),
+            pool.snapshot_non_exited_hosts()
+                .iter()
+                .any(|h| h.id == host.id),
             "snapshot_non_exited_hosts 必须仍能观测到未完成 OS 退出的 Closing 宿主"
         );
 
@@ -1667,7 +1682,10 @@ mod tests {
         drop(guard);
         let deadline = Instant::now() + Duration::from_secs(2);
         while host.active_session_count() > 0 {
-            assert!(Instant::now() < deadline, "CommittedSessionGuard Drop 应自动解绑会话槽位");
+            assert!(
+                Instant::now() < deadline,
+                "CommittedSessionGuard Drop 应自动解绑会话槽位"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
@@ -1749,7 +1767,11 @@ mod tests {
             .await
             .expect("leader 取消后 waiter2 不得死锁")
             .unwrap();
-        assert_eq!(spawns.load(Ordering::Relaxed), 1, "接棒后仍应 singleflight 合并为 1 次冷启动");
+        assert_eq!(
+            spawns.load(Ordering::Relaxed),
+            1,
+            "接棒后仍应 singleflight 合并为 1 次冷启动"
+        );
         assert_eq!(r1.host().id, r2.host().id);
     }
 
@@ -1916,7 +1938,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!cold_side, "侧边/分支必须复用父会话所在共享宿主，不得冷启动");
+        assert!(
+            !cold_side,
+            "侧边/分支必须复用父会话所在共享宿主，不得冷启动"
+        );
         assert_eq!(r_side.host().id, h_parent.id);
         assert_eq!(h_parent.state(), HostState::Active);
         assert_eq!(spawns.load(Ordering::Relaxed), 1);
@@ -1957,7 +1982,8 @@ mod tests {
             .await
             .unwrap();
         assert!(cold1);
-        r1.host().init_skills_mcp_fingerprint_if_unset("fp-v1".into());
+        r1.host()
+            .init_skills_mcp_fingerprint_if_unset("fp-v1".into());
         assert_eq!(r1.host().skills_mcp_fingerprint().as_deref(), Some("fp-v1"));
         let h1 = r1.commit_with_token("nid-parent", "t-parent", 1);
 
@@ -1967,7 +1993,8 @@ mod tests {
         assert_eq!(h1.state(), HostState::Active);
 
         // 2) 指纹变化（例如新装 ego-browser 或改了 mcp_config.json）：旧宿主温和标 Draining，父会话仍保持挂载不被强杀。
-        let drained_changed = pool.drain_stale_fingerprint_hosts(&k, "fp-v2", "skills_or_mcp_changed");
+        let drained_changed =
+            pool.drain_stale_fingerprint_hosts(&k, "fp-v2", "skills_or_mcp_changed");
         assert_eq!(drained_changed.len(), 1);
         assert_eq!(drained_changed[0].id, h1.id);
         assert_eq!(h1.state(), HostState::Draining);
@@ -1994,7 +2021,8 @@ mod tests {
             .unwrap();
         assert!(cold2);
         assert_ne!(r2.host().id, h1.id);
-        r2.host().init_skills_mcp_fingerprint_if_unset("fp-v2".into());
+        r2.host()
+            .init_skills_mcp_fingerprint_if_unset("fp-v2".into());
         let h2 = r2.commit_with_token("nid-side", "t-side", 2);
         assert_eq!(h2.state(), HostState::Active);
         assert_eq!(spawns.load(Ordering::Relaxed), 2);

@@ -2,7 +2,7 @@
 mod action;
 mod controller_dispatch;
 mod http_api;
-pub use http_api::{access_addresses, web_router};
+pub use elves_core::settings;
 pub(crate) use http_api::{
     StaticWebAsset, authorized, canonical_item_image_sources, canonical_path_is_local,
     canonical_queue_image_sources, cookie_value, decode_data_image, eligible_image_path,
@@ -12,12 +12,12 @@ pub(crate) use http_api::{
     register_remote_image, replace_item_inline_image_sources, replace_queue_inline_image_sources,
     request_host, scoped_router, strong_etag, validate_delete_thread_payload,
     validate_input_images, validate_merged_input_images, validate_queue_insert_anchor_payload,
-    validate_send_mode_payload,
-    workspace_context, workspace_file_context, workspace_identity, zrok_target,
+    validate_send_mode_payload, workspace_context, workspace_file_context, workspace_identity,
+    zrok_target,
 };
+pub use http_api::{access_addresses, web_router};
 #[cfg(test)]
 pub(crate) use http_api::{action, receipt, validate_notifications_response};
-pub use elves_core::settings;
 mod codex_server;
 mod codex_service;
 pub use elves_core::assets;
@@ -31,7 +31,6 @@ pub use elves_core::local_proxy_service;
 pub use elves_core::model_capabilities;
 pub use elves_core::model_catalog;
 pub use elves_core::paths;
-pub use input_files::stage_desktop_files;
 pub use elves_core::ports;
 pub use elves_core::process;
 pub use elves_core::protocol_proxy;
@@ -39,6 +38,7 @@ pub use elves_core::proxy_log;
 pub use elves_core::relay_config;
 pub use elves_core::tool_runtime;
 pub use elves_core::version;
+pub use input_files::stage_desktop_files;
 mod service_history;
 mod service_transport;
 pub use elves_core::windows_create_hidden_process;
@@ -88,9 +88,8 @@ mod cache;
 mod channels;
 mod claude;
 mod codex;
+mod codex_request_timing;
 mod compaction_facts;
-mod model_catalog_cache;
-mod quota_snapshot;
 mod context_usage;
 mod conversation_naming;
 mod credentials;
@@ -100,19 +99,20 @@ mod desktop_remote_access;
 mod diagnostics;
 mod document_preview;
 pub(crate) mod execution;
+mod extension_store;
 mod frp_recovery;
 mod frp_tunnel;
+mod generation_metrics;
 mod image_adapter;
 mod image_preview;
 mod input_files;
-mod isolated_inference;
-mod queue_input;
 mod instance_settings;
 mod instances;
+mod isolated_inference;
 mod local_proof;
-mod extension_store;
 mod mcp;
 mod memory_report;
+mod model_catalog_cache;
 mod ngrok_tunnel;
 mod open_in;
 mod permissions;
@@ -120,33 +120,33 @@ mod preferences;
 mod primary_route;
 mod prompt_optimization;
 mod public_prices;
+mod queue_input;
+mod quota_snapshot;
 mod quote_refs;
 mod receipts;
 mod recent_priority;
+mod request_metrics;
 mod scheduled_messages;
 mod scheduled_tasks;
 mod send_timing;
-mod session_metrics;
 mod session_deletion;
-mod generation_metrics;
-mod request_metrics;
-mod codex_request_timing;
+mod session_metrics;
 pub use codex_request_timing::{CODEX_TIMING_HOOK_ARG, run_codex_timing_hook};
 mod session_metrics_cost;
 mod shared_settings;
 mod skills;
-#[cfg(windows)]
-mod terminal_launch;
 mod storage;
 pub mod storage_upgrade;
+#[cfg(windows)]
+mod terminal_launch;
 
 mod service;
 mod video;
 mod workspace;
 mod zrok_tunnel;
-use credentials::{AccessKey, AccessKeyStore, lock_access_key_store};
 pub use antigravity::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
 pub use claude::{CLAUDE_HOST_ARG, run_claude_host_process};
+use credentials::{AccessKey, AccessKeyStore, lock_access_key_store};
 pub use credentials::{access_credentials_status, configure_access_key};
 pub use frp_tunnel::program_directory as frp_program_directory;
 pub use service::{
@@ -631,7 +631,9 @@ impl HarnessController {
     async fn recover_delete_receipt(&self, receipt: &Receipt, value: Value) -> Value {
         let value = self.harness.recover_delete_receipt(receipt, value).await;
         let value = self.claude.recover_delete_receipt(receipt, value).await;
-        self.antigravity.recover_delete_receipt(receipt, value).await
+        self.antigravity
+            .recover_delete_receipt(receipt, value)
+            .await
     }
 
     pub fn new(state_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
@@ -987,7 +989,11 @@ impl HarnessController {
         let event_thread_id = event
             .pointer("/params/threadId")
             .and_then(Value::as_str)
-            .or_else(|| event.pointer("/params/turn/threadId").and_then(Value::as_str))
+            .or_else(|| {
+                event
+                    .pointer("/params/turn/threadId")
+                    .and_then(Value::as_str)
+            })
             .or_else(|| event.pointer("/params/thread/id").and_then(Value::as_str))
             .map(str::to_owned);
         for item in event
@@ -1027,7 +1033,11 @@ impl HarnessController {
             .as_str()
             .or_else(|| value["conversationId"].as_str())
             .or_else(|| value.pointer("/result/threadId").and_then(Value::as_str))
-            .or_else(|| value.pointer("/result/conversationId").and_then(Value::as_str))
+            .or_else(|| {
+                value
+                    .pointer("/result/conversationId")
+                    .and_then(Value::as_str)
+            })
             .map(str::to_owned);
         if let Some(item) = value.get_mut("item") {
             self.attach_item_images_for_thread(item, response_thread_id.as_deref());
@@ -1688,7 +1698,6 @@ impl HarnessController {
         device.last_seen_at_ms = now_ms();
         Some(device.clone())
     }
-
 }
 
 fn receipt_value(receipt: &Receipt) -> Value {
@@ -1991,7 +2000,6 @@ struct RequestTrustContext {
     external_https: bool,
 }
 
-
 fn authorization_error(error: anyhow::Error) -> ApiError {
     error
         .downcast_ref::<ApiError>()
@@ -2002,7 +2010,6 @@ fn authorization_error(error: anyhow::Error) -> ApiError {
 // 拒绝原因随响应带给连接诊断：只记状态码时，反复出现的 403 无法区分是地址、来源还是凭证问题。
 #[derive(Clone)]
 struct RejectReason(String);
-
 
 /// 访问密钥文件与登录锁定标记的长度和修改时间。两者都没变时，内存里的授权状态就是磁盘上的状态。
 #[derive(Clone, PartialEq, Eq)]

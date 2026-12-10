@@ -104,7 +104,8 @@ unsafe extern "system" fn collect(hwnd: HWND, state: LPARAM) -> BOOL {
     {
         return true.into();
     }
-    if state.filter_main_windows && !is_eligible_main_window(hwnd, state.explorer_file_window_only) {
+    if state.filter_main_windows && !is_eligible_main_window(hwnd, state.explorer_file_window_only)
+    {
         return true.into();
     }
     let mut title = [0u16; 1024];
@@ -547,19 +548,43 @@ mod tests {
     #[test]
     fn editors_prefer_fresh_and_title_matching_without_blind_fallback() {
         assert_eq!(
-            candidate_rank(ForegroundPolicy::FreshOrTitleMatch, true, true, false, false),
+            candidate_rank(
+                ForegroundPolicy::FreshOrTitleMatch,
+                true,
+                true,
+                false,
+                false
+            ),
             Some(6)
         );
         assert_eq!(
-            candidate_rank(ForegroundPolicy::FreshOrTitleMatch, false, true, false, false),
+            candidate_rank(
+                ForegroundPolicy::FreshOrTitleMatch,
+                false,
+                true,
+                false,
+                false
+            ),
             Some(4)
         );
         assert_eq!(
-            candidate_rank(ForegroundPolicy::FreshOrTitleMatch, true, false, false, false),
+            candidate_rank(
+                ForegroundPolicy::FreshOrTitleMatch,
+                true,
+                false,
+                false,
+                false
+            ),
             Some(2)
         );
         assert_eq!(
-            candidate_rank(ForegroundPolicy::FreshOrTitleMatch, false, false, true, true),
+            candidate_rank(
+                ForegroundPolicy::FreshOrTitleMatch,
+                false,
+                false,
+                true,
+                true
+            ),
             None
         );
     }
@@ -601,14 +626,53 @@ mod tests {
         );
         // 优先级顺序：新窗口+命中 > 命中+标题变化 > 命中 > 新窗口 > 标题变化 > 延迟回退。
         let scores = [
-            candidate_rank(ForegroundPolicy::BrowserOrSingleInstanceFallback, true, true, false, true),
-            candidate_rank(ForegroundPolicy::BrowserOrSingleInstanceFallback, false, true, true, true),
-            candidate_rank(ForegroundPolicy::BrowserOrSingleInstanceFallback, false, true, false, true),
-            candidate_rank(ForegroundPolicy::BrowserOrSingleInstanceFallback, true, false, false, true),
-            candidate_rank(ForegroundPolicy::BrowserOrSingleInstanceFallback, false, false, true, true),
-            candidate_rank(ForegroundPolicy::BrowserOrSingleInstanceFallback, false, false, false, true),
+            candidate_rank(
+                ForegroundPolicy::BrowserOrSingleInstanceFallback,
+                true,
+                true,
+                false,
+                true,
+            ),
+            candidate_rank(
+                ForegroundPolicy::BrowserOrSingleInstanceFallback,
+                false,
+                true,
+                true,
+                true,
+            ),
+            candidate_rank(
+                ForegroundPolicy::BrowserOrSingleInstanceFallback,
+                false,
+                true,
+                false,
+                true,
+            ),
+            candidate_rank(
+                ForegroundPolicy::BrowserOrSingleInstanceFallback,
+                true,
+                false,
+                false,
+                true,
+            ),
+            candidate_rank(
+                ForegroundPolicy::BrowserOrSingleInstanceFallback,
+                false,
+                false,
+                true,
+                true,
+            ),
+            candidate_rank(
+                ForegroundPolicy::BrowserOrSingleInstanceFallback,
+                false,
+                false,
+                false,
+                true,
+            ),
         ];
-        assert!(scores.windows(2).all(|pair| pair[0] > pair[1]), "{scores:?}");
+        assert!(
+            scores.windows(2).all(|pair| pair[0] > pair[1]),
+            "{scores:?}"
+        );
     }
 
     #[test]
@@ -626,8 +690,8 @@ mod tests {
 
     #[test]
     fn owner_collection_tracks_launcher_descendants_and_declared_hosts() {
-        use std::path::PathBuf;
         use crate::windows_integration::WindowsProcessInfo;
+        use std::path::PathBuf;
 
         let processes = vec![
             WindowsProcessInfo {

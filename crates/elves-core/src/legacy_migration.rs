@@ -114,10 +114,7 @@ impl LegacyDataSources {
         }
     }
 
-    pub fn from_user_dirs(
-        user_profile: Option<&Path>,
-        user_local_app_data: Option<&Path>,
-    ) -> Self {
+    pub fn from_user_dirs(user_profile: Option<&Path>, user_local_app_data: Option<&Path>) -> Self {
         Self {
             state_dir: user_profile.map(|home| home.join(crate::paths::LEGACY_APP_STATE_DIR)),
             desktop_candidates: crate::paths::legacy_desktop_data_candidates_from(
@@ -179,7 +176,10 @@ impl MigrationReport {
                     lines.push(format!("{}：已完成历史同步，保留当前数据", scope.name));
                 }
                 ScopeOutcome::NoLegacySource => {
-                    lines.push(format!("{}：未检测到旧版目录，直接使用新版目录", scope.name));
+                    lines.push(format!(
+                        "{}：未检测到旧版目录，直接使用新版目录",
+                        scope.name
+                    ));
                 }
                 ScopeOutcome::Migrated | ScopeOutcome::Partial => {
                     let source = scope
@@ -197,10 +197,7 @@ impl MigrationReport {
                         scope.name, status, scope.copied_files, scope.skipped_existing_files
                     );
                     if scope.skipped_locked_files > 0 {
-                        detail.push_str(&format!(
-                            "，跳过被占用 {} 个",
-                            scope.skipped_locked_files
-                        ));
+                        detail.push_str(&format!("，跳过被占用 {} 个", scope.skipped_locked_files));
                     }
                     if !scope.failed_files.is_empty() {
                         detail.push_str(&format!("，失败 {} 个", scope.failed_files.len()));
@@ -255,8 +252,17 @@ pub fn migrate_legacy_data_at(
         .lock_exclusive()
         .context("无法锁定旧版数据迁移流程")?;
 
-    let mut state = migrate_state_scope(sources.state_dir.as_deref(), target_state_dir, &migrations_dir)?;
-    migrate_input_attachments(sources.state_dir.as_deref(), target_state_dir, &migrations_dir, &mut state)?;
+    let mut state = migrate_state_scope(
+        sources.state_dir.as_deref(),
+        target_state_dir,
+        &migrations_dir,
+    )?;
+    migrate_input_attachments(
+        sources.state_dir.as_deref(),
+        target_state_dir,
+        &migrations_dir,
+        &mut state,
+    )?;
     let desktop = migrate_desktop_scope(
         &sources.desktop_candidates,
         &target_state_dir.join("desktop"),
@@ -283,13 +289,17 @@ fn migrate_input_attachments(
     report: &mut ScopeReport,
 ) -> anyhow::Result<()> {
     let marker = migrations.join(INPUT_ATTACHMENTS_MARKER);
-    if marker.is_file() { return Ok(()); }
+    if marker.is_file() {
+        return Ok(());
+    }
     // 用户要求草稿与队列引用的附件升级后继续可用。独立标记覆盖早期已同步主目录、但曾跳过附件的安装。
     let Some(source) = source.filter(|path| is_usable_source_dir(path, target)) else {
         return write_marker(&marker, "no_legacy_source");
     };
     let from = source.join("desktop-input-files");
-    if !from.exists() { return write_marker(&marker, "no_attachments"); }
+    if !from.exists() {
+        return write_marker(&marker, "no_attachments");
+    }
     let mut stats = CopyStats::default();
     copy_input_attachments(&from, &target.join("desktop-input-files"), &mut stats)?;
     report.copied_files += stats.copied_files;
@@ -299,7 +309,9 @@ fn migrate_input_attachments(
         if stats.copied_files > 0 {
             report.outcome = ScopeOutcome::Migrated;
             report.source = Some(source.into());
-            report.notes.push("已保留旧草稿和队列引用的附件原件，未覆盖当前附件".into());
+            report
+                .notes
+                .push("已保留旧草稿和队列引用的附件原件，未覆盖当前附件".into());
         }
     } else {
         report.outcome = ScopeOutcome::Partial;
@@ -308,10 +320,20 @@ fn migrate_input_attachments(
     Ok(())
 }
 
-fn copy_input_attachments(source: &Path, target: &Path, stats: &mut CopyStats) -> anyhow::Result<()> {
-    anyhow::ensure!(!is_reparse_or_symlink(source)? && is_regular_dir(source), "旧附件目录不是普通目录");
+fn copy_input_attachments(
+    source: &Path,
+    target: &Path,
+    stats: &mut CopyStats,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !is_reparse_or_symlink(source)? && is_regular_dir(source),
+        "旧附件目录不是普通目录"
+    );
     if target.exists() {
-        anyhow::ensure!(!is_reparse_or_symlink(target)? && is_regular_dir(target), "目标附件目录不是普通目录");
+        anyhow::ensure!(
+            !is_reparse_or_symlink(target)? && is_regular_dir(target),
+            "目标附件目录不是普通目录"
+        );
     }
     for entry in fs::read_dir(source)? {
         let entry = entry?;
@@ -521,8 +543,12 @@ fn migrate_webview_atomically<F>(
 where
     F: FnOnce(&Path, &Path, &Path, &mut CopyStats) -> anyhow::Result<()>,
 {
-    remove_path_if_exists(staging_webview)
-        .with_context(|| format!("清理上次残余 WebView 暂存目录失败：{}", staging_webview.display()))?;
+    remove_path_if_exists(staging_webview).with_context(|| {
+        format!(
+            "清理上次残余 WebView 暂存目录失败：{}",
+            staging_webview.display()
+        )
+    })?;
 
     let mut webview_stats = CopyStats::default();
     if let Err(error) = copier(
@@ -554,7 +580,11 @@ where
     if staging_webview.symlink_metadata().is_ok() {
         if let Err(error) = fs::rename(staging_webview, target_webview) {
             let _ = remove_path_if_exists(staging_webview);
-            record_failure(stats, DESKTOP_WEBVIEW_DIR, &format!("暂存目录落位失败：{error}"));
+            record_failure(
+                stats,
+                DESKTOP_WEBVIEW_DIR,
+                &format!("暂存目录落位失败：{error}"),
+            );
             return Ok(());
         }
     }
@@ -736,7 +766,8 @@ fn copy_cli_dir(
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
-            return Err(error).with_context(|| format!("读取旧 CLI 目录失败：{}", source.display()));
+            return Err(error)
+                .with_context(|| format!("读取旧 CLI 目录失败：{}", source.display()));
         }
     };
     let is_root = relative.as_os_str().is_empty();
@@ -822,8 +853,7 @@ fn copy_webview_dir(
             }
             copy_webview_dir(&source_path, &target_path, &child_relative, stats)?;
         } else if metadata.is_file() {
-            if is_temp_or_lock_filename(&name)
-                || matches_any_ignore_case(&name, WEBVIEW_SKIP_FILES)
+            if is_temp_or_lock_filename(&name) || matches_any_ignore_case(&name, WEBVIEW_SKIP_FILES)
             {
                 continue;
             }
@@ -922,7 +952,10 @@ impl TempFileGuard {
 
     fn persist_noclobber(mut self, target: &Path) -> io::Result<()> {
         if target.symlink_metadata().is_ok() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "target exists"));
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "target exists",
+            ));
         }
         fs::rename(&self.path, target)?;
         self.armed = false;
@@ -1021,7 +1054,8 @@ fn is_usable_source_dir(source: &Path, target: &Path) -> bool {
     if !is_regular_dir(source) {
         return false;
     }
-    if let (Ok(source_canon), Ok(target_canon)) = (fs::canonicalize(source), fs::canonicalize(target))
+    if let (Ok(source_canon), Ok(target_canon)) =
+        (fs::canonicalize(source), fs::canonicalize(target))
         && source_canon == target_canon
     {
         return false;
@@ -1083,18 +1117,50 @@ mod tests {
         fs::create_dir_all(source.join("desktop-input-files/slot")).unwrap();
         fs::create_dir_all(target.join("desktop-input-files/slot")).unwrap();
         fs::create_dir_all(target.join(MIGRATIONS_DIR)).unwrap();
-        fs::write(target.join(MIGRATIONS_DIR).join(STATE_MIGRATION_MARKER), "done").unwrap();
-        fs::write(source.join("desktop-input-files/slot/user.tmp"), "attachment").unwrap();
+        fs::write(
+            target.join(MIGRATIONS_DIR).join(STATE_MIGRATION_MARKER),
+            "done",
+        )
+        .unwrap();
+        fs::write(
+            source.join("desktop-input-files/slot/user.tmp"),
+            "attachment",
+        )
+        .unwrap();
         fs::write(source.join("desktop-input-files/slot/keep.txt"), "old").unwrap();
         fs::write(target.join("desktop-input-files/slot/keep.txt"), "current").unwrap();
-        let sources = LegacyDataSources { state_dir: Some(source.clone()), desktop_candidates: Vec::new(), cli_dir: None };
+        let sources = LegacyDataSources {
+            state_dir: Some(source.clone()),
+            desktop_candidates: Vec::new(),
+            cli_dir: None,
+        };
         let report = migrate_legacy_data_at(&sources, &target).unwrap();
         assert!(!report.has_failures());
-        assert_eq!(fs::read_to_string(target.join("desktop-input-files/slot/user.tmp")).unwrap(), "attachment");
-        assert_eq!(fs::read_to_string(target.join("desktop-input-files/slot/keep.txt")).unwrap(), "current");
-        assert_eq!(fs::read_to_string(source.join("desktop-input-files/slot/keep.txt")).unwrap(), "old");
-        assert!(target.join(MIGRATIONS_DIR).join(INPUT_ATTACHMENTS_MARKER).is_file());
-        assert_eq!(migrate_legacy_data_at(&sources, &target).unwrap().state.copied_files, 0);
+        assert_eq!(
+            fs::read_to_string(target.join("desktop-input-files/slot/user.tmp")).unwrap(),
+            "attachment"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("desktop-input-files/slot/keep.txt")).unwrap(),
+            "current"
+        );
+        assert_eq!(
+            fs::read_to_string(source.join("desktop-input-files/slot/keep.txt")).unwrap(),
+            "old"
+        );
+        assert!(
+            target
+                .join(MIGRATIONS_DIR)
+                .join(INPUT_ATTACHMENTS_MARKER)
+                .is_file()
+        );
+        assert_eq!(
+            migrate_legacy_data_at(&sources, &target)
+                .unwrap()
+                .state
+                .copied_files,
+            0
+        );
     }
 
     #[test]
@@ -1123,14 +1189,26 @@ mod tests {
         )
         .unwrap();
         fs::write(legacy_state.join("harness-service.json"), r#"{"pid":1}"#).unwrap();
-        fs::write(legacy_state.join("remote-access-service.json"), r#"{"pid":2}"#).unwrap();
+        fs::write(
+            legacy_state.join("remote-access-service.json"),
+            r#"{"pid":2}"#,
+        )
+        .unwrap();
         fs::write(legacy_state.join("harness-service.lock"), "").unwrap();
         fs::write(legacy_state.join("local-proxy-service.lock"), "").unwrap();
         fs::write(legacy_state.join("claude-shared.py"), "# runtime helper").unwrap();
-        fs::write(legacy_state.join("codex-app-server").join("manifest.json"), "{}").unwrap();
+        fs::write(
+            legacy_state.join("codex-app-server").join("manifest.json"),
+            "{}",
+        )
+        .unwrap();
         fs::write(legacy_state.join("locks").join("45221.lock"), "").unwrap();
         fs::write(legacy_state.join("tool-runtime").join("rg.exe"), "bin").unwrap();
-        fs::write(legacy_state.join("desktop-input-files").join("tmp.bin"), "tmp").unwrap();
+        fs::write(
+            legacy_state.join("desktop-input-files").join("tmp.bin"),
+            "tmp",
+        )
+        .unwrap();
         // 已删除功能留下的数据：旧更新安装包、任务看板 WebView2、注入皮肤和旧产品名日志。
         for directory in ["updates", "task-board-webview2/EBWebView", "skin-images"] {
             fs::create_dir_all(legacy_state.join(directory)).unwrap();
@@ -1149,7 +1227,11 @@ mod tests {
         fs::create_dir_all(legacy_desktop.join("webview/EBWebView/Default/Cache")).unwrap();
         fs::create_dir_all(legacy_desktop.join("webview/EBWebView/Crashpad")).unwrap();
         fs::create_dir_all(legacy_desktop.join("web-resources/origin1")).unwrap();
-        fs::write(legacy_desktop.join("settings.json"), r#"{"window":{"width":1200}}"#).unwrap();
+        fs::write(
+            legacy_desktop.join("settings.json"),
+            r#"{"window":{"width":1200}}"#,
+        )
+        .unwrap();
         fs::write(
             legacy_desktop.join("webview/EBWebView/Default/Local Storage/data.ldb"),
             "storage",
@@ -1211,7 +1293,10 @@ mod tests {
         assert!(!target_state.join("codex-app-server").exists());
         assert!(!target_state.join("locks").exists());
         assert!(!target_state.join("tool-runtime").exists());
-        assert_eq!(fs::read_to_string(target_state.join("desktop-input-files/tmp.bin")).unwrap(), "tmp");
+        assert_eq!(
+            fs::read_to_string(target_state.join("desktop-input-files/tmp.bin")).unwrap(),
+            "tmp"
+        );
         for obsolete in [
             "updates",
             "task-board-webview2",
@@ -1235,9 +1320,21 @@ mod tests {
                 .join("desktop/webview/EBWebView/Default/Local Storage/data.ldb")
                 .is_file()
         );
-        assert!(!target_state.join("desktop/webview/EBWebView/Default/Cache").exists());
-        assert!(!target_state.join("desktop/webview/EBWebView/Default/LOCK").exists());
-        assert!(!target_state.join("desktop/webview/EBWebView/Crashpad").exists());
+        assert!(
+            !target_state
+                .join("desktop/webview/EBWebView/Default/Cache")
+                .exists()
+        );
+        assert!(
+            !target_state
+                .join("desktop/webview/EBWebView/Default/LOCK")
+                .exists()
+        );
+        assert!(
+            !target_state
+                .join("desktop/webview/EBWebView/Crashpad")
+                .exists()
+        );
         assert!(
             target_state
                 .join("desktop/web-resources/origin1/index.html")
@@ -1280,7 +1377,11 @@ mod tests {
         fs::create_dir_all(com_elves.join("EBWebView")).unwrap();
         fs::write(com_elves.join("EBWebView/dummy"), "about").unwrap();
         fs::create_dir_all(&fallback_desktop).unwrap();
-        fs::write(fallback_desktop.join("settings.json"), r#"{"window":{"width":1400}}"#).unwrap();
+        fs::write(
+            fallback_desktop.join("settings.json"),
+            r#"{"window":{"width":1400}}"#,
+        )
+        .unwrap();
 
         let sources = LegacyDataSources {
             state_dir: None,
@@ -1288,7 +1389,10 @@ mod tests {
             cli_dir: None,
         };
         let report = migrate_legacy_data_at(&sources, &target_state).unwrap();
-        assert_eq!(report.desktop.source.as_deref(), Some(fallback_desktop.as_path()));
+        assert_eq!(
+            report.desktop.source.as_deref(),
+            Some(fallback_desktop.as_path())
+        );
         assert_eq!(
             fs::read_to_string(target_state.join("desktop/settings.json")).unwrap(),
             r#"{"window":{"width":1400}}"#
@@ -1297,9 +1401,16 @@ mod tests {
 
         // 场景 2：com.elves.app 拥有真实的 settings.json 时优先同步 com.elves.app
         let target_state_2 = temp.path().join(".elves-2");
-        fs::write(com_elves.join("settings.json"), r#"{"window":{"width":1600}}"#).unwrap();
+        fs::write(
+            com_elves.join("settings.json"),
+            r#"{"window":{"width":1600}}"#,
+        )
+        .unwrap();
         let report_2 = migrate_legacy_data_at(&sources, &target_state_2).unwrap();
-        assert_eq!(report_2.desktop.source.as_deref(), Some(com_elves.as_path()));
+        assert_eq!(
+            report_2.desktop.source.as_deref(),
+            Some(com_elves.as_path())
+        );
         assert_eq!(
             fs::read_to_string(target_state_2.join("desktop/settings.json")).unwrap(),
             r#"{"window":{"width":1600}}"#
@@ -1356,10 +1467,8 @@ mod tests {
             "legacy-window"
         );
         assert_eq!(
-            fs::read_to_string(
-                target_state.join("desktop/webview/EBWebView/Default/Preferences")
-            )
-            .unwrap(),
+            fs::read_to_string(target_state.join("desktop/webview/EBWebView/Default/Preferences"))
+                .unwrap(),
             "new-pref"
         );
         assert!(
@@ -1456,12 +1565,14 @@ mod tests {
         fs::create_dir_all(&legacy_state).unwrap();
         fs::create_dir_all(&legacy_desktop).unwrap();
         fs::write(legacy_state.join("settings.json"), r#"{"user":"alice"}"#).unwrap();
-        fs::write(legacy_desktop.join("settings.json"), r#"{"window":{"width":1360}}"#).unwrap();
+        fs::write(
+            legacy_desktop.join("settings.json"),
+            r#"{"window":{"width":1360}}"#,
+        )
+        .unwrap();
 
-        let sources = LegacyDataSources::from_user_dirs(
-            Some(&original_profile),
-            Some(&original_local),
-        );
+        let sources =
+            LegacyDataSources::from_user_dirs(Some(&original_profile), Some(&original_local));
         let report = migrate_legacy_data_at(&sources, &target_state).unwrap();
 
         assert!(!report.has_failures());
@@ -1486,7 +1597,11 @@ mod tests {
         let migrations_dir = temp.path().join(".elves").join("migrations");
 
         fs::create_dir_all(legacy_desktop.join("webview/EBWebView/Default/Local Storage")).unwrap();
-        fs::write(legacy_desktop.join("settings.json"), r#"{"window":{"width":1280}}"#).unwrap();
+        fs::write(
+            legacy_desktop.join("settings.json"),
+            r#"{"window":{"width":1280}}"#,
+        )
+        .unwrap();
         fs::write(
             legacy_desktop.join("webview/EBWebView/Default/Local Storage/data.ldb"),
             "storage-data",
@@ -1509,7 +1624,11 @@ mod tests {
                 fs::create_dir_all(staging.join("EBWebView/Default")).unwrap();
                 fs::write(staging.join("EBWebView/Default/Preferences"), "prefs-data").unwrap();
                 stats.copied_files += 1;
-                record_failure(stats, "webview/EBWebView/Default/Local Storage/data.ldb", "模拟 I/O 失败");
+                record_failure(
+                    stats,
+                    "webview/EBWebView/Default/Local Storage/data.ldb",
+                    "模拟 I/O 失败",
+                );
                 Ok(())
             },
         )

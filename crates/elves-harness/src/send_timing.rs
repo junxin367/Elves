@@ -96,7 +96,10 @@ impl Collector {
                 instance_id,
                 thread_id,
                 message_id: payload["messageId"].as_str().unwrap_or("").to_owned(),
-                client_user_message_id: payload["clientUserMessageId"].as_str().unwrap_or("").to_owned(),
+                client_user_message_id: payload["clientUserMessageId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
                 device_id,
                 desktop_channel,
                 model,
@@ -118,7 +121,9 @@ impl Collector {
 
     pub(crate) fn set_input(&self, payload: &Value, message_id: &str) {
         if let Ok(mut state) = self.state.lock() {
-            state.prompt_chars = payload["prompt"].as_str().map_or(0, |s| s.chars().count() as u64);
+            state.prompt_chars = payload["prompt"]
+                .as_str()
+                .map_or(0, |s| s.chars().count() as u64);
             state.image_count = payload["images"].as_array().map_or(0, |v| v.len() as u64);
             state.file_count = payload["files"].as_array().map_or(0, |v| v.len() as u64);
             if !message_id.is_empty() {
@@ -134,7 +139,9 @@ impl Collector {
     /// 每个阶段只记一次；附加字段只接收固定枚举、数值和布尔值，不透传正文、路径或原生错误。
     pub(crate) fn checkpoint(&self, phase: &'static str, fields: Value) {
         let detail = {
-            let Ok(mut state) = self.state.lock() else { return };
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
             if !state.checkpoints.insert(phase) {
                 return;
             }
@@ -143,10 +150,14 @@ impl Collector {
             // 用户要求降低检查点日志量：requestId 与阶段耗时始终保留，身份只写新增/变化值。
             // 身份在持同一把锁时比较并推进，离线分析按 requestId 合并，清空身份也要显式记录。
             for (key, value) in [
-                ("action", state.action.clone()), ("backend", state.backend.clone()),
-                ("instanceId", state.instance_id.clone()), ("threadId", state.thread_id.clone()),
-                ("turnId", state.turn_id.clone()), ("nativeSessionId", state.native_session_id.clone()),
-                ("messageId", state.message_id.clone()), ("clientUserMessageId", state.client_user_message_id.clone()),
+                ("action", state.action.clone()),
+                ("backend", state.backend.clone()),
+                ("instanceId", state.instance_id.clone()),
+                ("threadId", state.thread_id.clone()),
+                ("turnId", state.turn_id.clone()),
+                ("nativeSessionId", state.native_session_id.clone()),
+                ("messageId", state.message_id.clone()),
+                ("clientUserMessageId", state.client_user_message_id.clone()),
             ] {
                 let previous = state.checkpoint_identity.insert(key, value.clone());
                 if previous.as_ref() != Some(&value) && (!value.is_empty() || previous.is_some()) {
@@ -156,8 +167,19 @@ impl Collector {
             if let Some(at) = state.dispatched_at {
                 detail["sinceDispatchMs"] = json!(duration_ms(at.elapsed()));
             }
-            for key in ["rpcId", "deltaBytes", "baselineStep", "nativeStep", "nativeCreatedAtMs",
-                "nativeTimestampResolutionMs", "polls", "readMs", "durationMs", "ready", "ok"] {
+            for key in [
+                "rpcId",
+                "deltaBytes",
+                "baselineStep",
+                "nativeStep",
+                "nativeCreatedAtMs",
+                "nativeTimestampResolutionMs",
+                "polls",
+                "readMs",
+                "durationMs",
+                "ready",
+                "ok",
+            ] {
                 if let Some(value) = fields.get(key).filter(|v| v.is_u64() || v.is_boolean()) {
                     detail[key] = value.clone();
                 }
@@ -212,7 +234,12 @@ impl Collector {
         }
     }
 
-    pub(crate) fn set_model_and_effort(&self, model: &str, effort: &str, permission_mode: Option<&str>) {
+    pub(crate) fn set_model_and_effort(
+        &self,
+        model: &str,
+        effort: &str,
+        permission_mode: Option<&str>,
+    ) {
         if let Ok(mut state) = self.state.lock() {
             if !model.is_empty() {
                 state.model = model.to_owned();
@@ -267,7 +294,9 @@ impl Collector {
         }
     }
 
-    pub(crate) fn snapshot_for_tracker(&self) -> Option<(String, String, String, String, Instant, Instant)> {
+    pub(crate) fn snapshot_for_tracker(
+        &self,
+    ) -> Option<(String, String, String, String, Instant, Instant)> {
         let state = self.state.lock().ok()?;
         let dispatched = state.dispatched_at.unwrap_or_else(Instant::now);
         Some((
@@ -280,7 +309,12 @@ impl Collector {
         ))
     }
 
-    pub(crate) fn absorb_response(&self, receipt_state: &str, result: Option<&Value>, error_code: Option<u16>) {
+    pub(crate) fn absorb_response(
+        &self,
+        receipt_state: &str,
+        result: Option<&Value>,
+        error_code: Option<u16>,
+    ) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -355,7 +389,10 @@ impl Collector {
                 detail.insert("messageId".into(), json!(state.message_id));
             }
             if !state.client_user_message_id.is_empty() {
-                detail.insert("clientUserMessageId".into(), json!(state.client_user_message_id));
+                detail.insert(
+                    "clientUserMessageId".into(),
+                    json!(state.client_user_message_id),
+                );
             }
             detail.insert("deviceId".into(), json!(state.device_id));
             detail.insert("desktopChannel".into(), json!(state.desktop_channel));
@@ -416,7 +453,10 @@ pub(crate) async fn scope<F: Future>(collector: Arc<Collector>, fut: F) -> F::Ou
     CURRENT.scope(collector, fut).await
 }
 
-pub(crate) async fn optional_scope<F: Future>(collector: Option<Arc<Collector>>, fut: F) -> F::Output {
+pub(crate) async fn optional_scope<F: Future>(
+    collector: Option<Arc<Collector>>,
+    fut: F,
+) -> F::Output {
     match collector {
         Some(collector) => scope(collector, fut).await,
         None => fut.await,
@@ -598,7 +638,12 @@ impl FirstOutputTracker {
         enforce_limit(&mut map);
     }
 
-    pub(crate) fn bind_turn_and_accepted(&self, thread_id: &str, request_id: &str, turn_id: Option<&str>) {
+    pub(crate) fn bind_turn_and_accepted(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+        turn_id: Option<&str>,
+    ) {
         if thread_id.is_empty() || request_id.is_empty() {
             return;
         }
@@ -638,7 +683,10 @@ impl FirstOutputTracker {
         if !is_turn_start && !is_output {
             return;
         }
-        let Some(thread_id) = event["params"]["threadId"].as_str().filter(|s| !s.is_empty()) else {
+        let Some(thread_id) = event["params"]["threadId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        else {
             return;
         };
         let event_turn_id = event["params"]["turnId"]
@@ -701,11 +749,15 @@ impl FirstOutputTracker {
         }
         detail.insert(
             "sinceRequestStartMs".into(),
-            json!(duration_ms(now.saturating_duration_since(entry.request_started_at))),
+            json!(duration_ms(
+                now.saturating_duration_since(entry.request_started_at)
+            )),
         );
         detail.insert(
             "sinceDispatchMs".into(),
-            json!(duration_ms(now.saturating_duration_since(entry.dispatched_at))),
+            json!(duration_ms(
+                now.saturating_duration_since(entry.dispatched_at)
+            )),
         );
         if let Some(accepted_at) = entry.accepted_at {
             detail.insert(
@@ -810,16 +862,20 @@ fn truncate_token(value: &str, max_chars: usize) -> String {
 fn valid_id(value: &str, max_len: usize) -> bool {
     !value.is_empty()
         && value.len() <= max_len
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.' | b'@' | b'/'))
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.' | b'@' | b'/')
+        })
 }
 
 fn bounded_u64(value: &Value, max: u64) -> Option<u64> {
     value.as_u64().filter(|v| *v <= max)
 }
 
-fn sanitize_client_report(payload: &Value, device: &Device, desktop_channel: bool) -> Result<Value, ApiError> {
+fn sanitize_client_report(
+    payload: &Value,
+    device: &Device,
+    desktop_channel: bool,
+) -> Result<Value, ApiError> {
     let Some(obj) = payload.as_object() else {
         return Err(ApiError::new(400, "发送耗时上报格式无效"));
     };
@@ -841,7 +897,12 @@ fn sanitize_client_report(payload: &Value, device: &Device, desktop_channel: boo
     let outcome = obj
         .get("outcome")
         .and_then(Value::as_str)
-        .filter(|s| matches!(*s, "completed" | "queued" | "pending" | "unknown" | "failed" | "aborted"))
+        .filter(|s| {
+            matches!(
+                *s,
+                "completed" | "queued" | "pending" | "unknown" | "failed" | "aborted"
+            )
+        })
         .unwrap_or("unknown");
 
     let mut detail = Map::new();
@@ -881,16 +942,24 @@ fn sanitize_client_report(payload: &Value, device: &Device, desktop_channel: boo
         detail.insert("turnId".into(), json!(turn_id));
     }
     for field in ["messageId", "clientUserMessageId"] {
-        if let Some(value) = obj.get(field).and_then(Value::as_str).filter(|s| valid_id(s, 160)) {
+        if let Some(value) = obj
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| valid_id(s, 160))
+        {
             detail.insert(field.into(), json!(value));
         }
     }
-    if let Some(phase) = obj.get("reportPhase").and_then(Value::as_str)
+    if let Some(phase) = obj
+        .get("reportPhase")
+        .and_then(Value::as_str)
         .filter(|s| matches!(*s, "started" | "receipt" | "rendered" | "expired"))
     {
         detail.insert("reportPhase".into(), json!(phase));
     }
-    if let Some(target) = obj.get("visualTarget").and_then(Value::as_str)
+    if let Some(target) = obj
+        .get("visualTarget")
+        .and_then(Value::as_str)
         .filter(|s| matches!(*s, "message" | "queue"))
     {
         detail.insert("visualTarget".into(), json!(target));
@@ -978,8 +1047,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("delta.jsonl");
         let _guard = diagnostic_log::test_log_guard(path.clone());
-        let timing = Collector::new("delta-request".into(), "steerQueued".into(), "device".into(), true,
-            &json!({"backend":"antigravity","threadId":"thread","messageId":"queued"}), Instant::now());
+        let timing = Collector::new(
+            "delta-request".into(),
+            "steerQueued".into(),
+            "device".into(),
+            true,
+            &json!({"backend":"antigravity","threadId":"thread","messageId":"queued"}),
+            Instant::now(),
+        );
         timing.checkpoint("received", json!({}));
         timing.checkpoint("unchanged", json!({"polls":2,"prompt":"never-log-this"}));
         timing.set_turn_id("turn-2");
@@ -988,7 +1063,10 @@ mod tests {
         timing.checkpoint("changed", json!({}));
         timing.checkpoint("changed", json!({}));
         let raw = std::fs::read_to_string(path).unwrap();
-        let rows: Vec<Value> = raw.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["detail"].clone()).collect();
+        let rows: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["detail"].clone())
+            .collect();
         assert_eq!(rows.len(), 3);
         for row in &rows {
             assert_eq!(row["requestId"], "delta-request");
@@ -1035,10 +1113,17 @@ mod tests {
             set_confirm_by("first_event");
             set_turn_id("agy-turn-1");
             tracker.register_current("antigravity-sess-1", Some("agy-turn-1"));
-            tracker.bind_turn_and_accepted("antigravity-sess-1", "req-timing-1", Some("agy-turn-1"));
-            collector.checkpoint("agy_prompt_written", json!({
-                "rpcId":7,"ok":true,"prompt":"秘密正文内容","path":"C:/private/input.png"
-            }));
+            tracker.bind_turn_and_accepted(
+                "antigravity-sess-1",
+                "req-timing-1",
+                Some("agy-turn-1"),
+            );
+            collector.checkpoint(
+                "agy_prompt_written",
+                json!({
+                    "rpcId":7,"ok":true,"prompt":"秘密正文内容","path":"C:/private/input.png"
+                }),
+            );
             collector.checkpoint("agy_prompt_written", json!({"rpcId":7,"ok":true}));
         })
         .await;
@@ -1096,11 +1181,19 @@ mod tests {
         assert_eq!(records[0]["detail"]["confirmBy"], "first_event");
         assert_eq!(records[0]["detail"]["imageCount"], 1);
         assert_eq!(records[0]["detail"]["promptChars"], 15);
-        assert!(records[0]["detail"]["stages"]["agyEnsureRuntimeMs"].as_u64().unwrap() >= 4);
+        assert!(
+            records[0]["detail"]["stages"]["agyEnsureRuntimeMs"]
+                .as_u64()
+                .unwrap()
+                >= 4
+        );
 
         assert_eq!(records[1]["event"], "send_timing.first_output");
         assert_eq!(records[1]["detail"]["requestId"], "req-timing-1");
-        assert_eq!(records[1]["detail"]["firstEventMethod"], "item/agentMessage/delta");
+        assert_eq!(
+            records[1]["detail"]["firstEventMethod"],
+            "item/agentMessage/delta"
+        );
         assert!(records[1]["detail"]["sinceDispatchMs"].as_u64().is_some());
     }
 

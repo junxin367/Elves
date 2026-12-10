@@ -65,11 +65,10 @@ fn effective_user_agent(user_agent: &str) -> String {
     }
 }
 
-fn client_cache(
-) -> &'static Mutex<HashMap<(String, Option<Duration>, bool), Arc<reqwest::Client>>> {
-    static CACHE: OnceLock<
-        Mutex<HashMap<(String, Option<Duration>, bool), Arc<reqwest::Client>>>,
-    > = OnceLock::new();
+fn client_cache() -> &'static Mutex<HashMap<(String, Option<Duration>, bool), Arc<reqwest::Client>>>
+{
+    static CACHE: OnceLock<Mutex<HashMap<(String, Option<Duration>, bool), Arc<reqwest::Client>>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

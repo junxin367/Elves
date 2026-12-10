@@ -255,9 +255,10 @@ pub(super) fn replace_paths(payload: &mut Value, paths: Vec<PathBuf>) -> Result<
                     value.insert(key.to_owned(), field.clone());
                 }
             }
-            let entries = file["staged"]["entries"].as_u64().unwrap_or_else(||
+            let entries = file["staged"]["entries"].as_u64().unwrap_or_else(|| {
                 (file["files"].as_array().map_or(0, Vec::len)
-                    + file["directories"].as_array().map_or(0, Vec::len)) as u64);
+                    + file["directories"].as_array().map_or(0, Vec::len)) as u64
+            });
             value.insert("entries".into(), json!(entries));
             // Codex 使用结构化 mention 输入；路径来自服务端已核对的暂存目录，
             // 不再把它拼入用户正文。保留 staged 引用供本机草稿和队列继续核对。
@@ -273,7 +274,10 @@ pub(super) fn replace_paths(payload: &mut Value, paths: Vec<PathBuf>) -> Result<
 }
 
 pub(super) fn mentioned_file_attachments(text: &str) -> Vec<Value> {
-    let Some(body) = text.trim_start().strip_prefix("# Files mentioned by the user:") else {
+    let Some(body) = text
+        .trim_start()
+        .strip_prefix("# Files mentioned by the user:")
+    else {
         return Vec::new();
     };
     let mut attachments = Vec::new();
@@ -304,12 +308,17 @@ pub(super) fn mentioned_file_attachments(text: &str) -> Vec<Value> {
 
 pub(crate) fn bridged_paths(text: &str) -> Option<(&str, Vec<String>)> {
     let (prompt, tail) = text.rsplit_once(PATH_BLOCK_PREFIX)?;
-    let paths: Vec<String> = tail.lines()
+    let paths: Vec<String> = tail
+        .lines()
         .map(serde_json::from_str::<String>)
-        .collect::<Result<_, _>>().ok()?;
-    (!paths.is_empty() && paths.len() <= MAX_ROOTS
-        && paths.iter().all(|path| !path.is_empty() && path.len() <= 32_767))
-        .then_some((prompt, paths))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    (!paths.is_empty()
+        && paths.len() <= MAX_ROOTS
+        && paths
+            .iter()
+            .all(|path| !path.is_empty() && path.len() <= 32_767))
+    .then_some((prompt, paths))
 }
 
 fn attachment_path_key(path: &str) -> String {
@@ -346,9 +355,15 @@ fn owned_attachment_location(
     }
     let hex = |value: &str| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
     let index: usize = parts[3].parse().ok()?;
-    if !hex(parts[1]) || index >= MAX_ROOTS || parts[3] != index.to_string()
+    if !hex(parts[1])
+        || index >= MAX_ROOTS
+        || parts[3] != index.to_string()
         || !safe_component(parts[4])
-        || if parts[0] == STAGED_ROOT { !valid_id(parts[2]) } else { !hex(parts[2]) }
+        || if parts[0] == STAGED_ROOT {
+            !valid_id(parts[2])
+        } else {
+            !hex(parts[2])
+        }
     {
         return None;
     }
@@ -368,7 +383,10 @@ fn owned_attachment_location(
     ))
 }
 
-fn owned_attachment_path(directory: &Path, source: &str) -> Option<(PathBuf, String, String, usize, String)> {
+fn owned_attachment_path(
+    directory: &Path,
+    source: &str,
+) -> Option<(PathBuf, String, String, usize, String)> {
     let (path, root, _, batch, index, name) = owned_attachment_location(directory, source)?;
     Some((path, root, batch, index, name))
 }
@@ -393,7 +411,9 @@ pub(crate) fn read_owned_staged_file_bounded(
         return None;
     }
     let mut bytes = Vec::with_capacity(file_len);
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes).ok()?;
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.is_empty() || bytes.len() > max_bytes || bytes.len() != file_len {
         return None;
     }
@@ -420,9 +440,12 @@ fn stored_file_attachment(directory: &Path, source: &str) -> Option<Value> {
         if checked_file(&manifest).ok()?.len() > MAX_MANIFEST_BYTES as u64 {
             return None;
         }
-        let inputs: Vec<StagedInput> = serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
+        let inputs: Vec<StagedInput> =
+            serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
         let input = inputs.get(index)?;
-        if input.name != name || input.staged.id != batch || input.staged.index != index
+        if input.name != name
+            || input.staged.id != batch
+            || input.staged.index != index
             || !matches!(input.kind.as_str(), "file" | "folder")
         {
             return None;
@@ -434,7 +457,10 @@ fn stored_file_attachment(directory: &Path, source: &str) -> Option<Value> {
         if !metadata.is_file() && !metadata.is_dir() {
             return None;
         }
-        (if metadata.is_dir() { "folder" } else { "file" }.into(), metadata.len())
+        (
+            if metadata.is_dir() { "folder" } else { "file" }.into(),
+            metadata.len(),
+        )
     };
     Some(json!({"kind":kind,"name":name,"path":source,"size":size}))
 }
@@ -495,20 +521,26 @@ fn has_owned_bridge(directory: &Path, item: &Value) -> bool {
     if item["type"] != "userMessage" {
         return false;
     }
-    item["content"].as_array().into_iter().flatten().any(|part| {
-        if part["type"] == "text"
-            && let Some(text) = part["text"].as_str()
-            && let Some((_, paths)) = bridged_paths(text)
-        {
-            return paths.iter().any(|path| is_owned_path_in_root(directory, path));
-        }
-        if part["type"] == "mention" && part["acpMedia"] == true {
-            return part["path"]
-                .as_str()
-                .is_some_and(|path| is_owned_path_in_root(directory, path));
-        }
-        false
-    })
+    item["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|part| {
+            if part["type"] == "text"
+                && let Some(text) = part["text"].as_str()
+                && let Some((_, paths)) = bridged_paths(text)
+            {
+                return paths
+                    .iter()
+                    .any(|path| is_owned_path_in_root(directory, path));
+            }
+            if part["type"] == "mention" && part["acpMedia"] == true {
+                return part["path"]
+                    .as_str()
+                    .is_some_and(|path| is_owned_path_in_root(directory, path));
+            }
+            false
+        })
 }
 
 /// true 表示已处理本服务的附件传输块；核对失败会显式清除展示字段，仍保留完整原生正文。
@@ -547,12 +579,19 @@ pub(super) fn retain_history_files(
         let (path, _, _, _, _) = owned_attachment_path(directory, source)
             .ok_or_else(|| invalid("原消息附件已不可用，尚未重发"))?;
         // 与 Codex 普通发送共用校验：本机文件的大小以已发布暂存清单为准，零字节同样有效。
-        if !staged_attachment_is_readable(&path, file["kind"].as_str().unwrap_or(""), file["size"].as_u64()) {
+        if !staged_attachment_is_readable(
+            &path,
+            file["kind"].as_str().unwrap_or(""),
+            file["size"].as_u64(),
+        ) {
             return Err(invalid("原消息附件已变化或不可读，尚未重发"));
         }
     }
     // 编辑框只回传用户原文；附件只从同一原消息恢复，禁止接收页面任意指定的路径。
-    let paths: Vec<String> = files.iter().filter_map(|file| file["path"].as_str().map(str::to_owned)).collect();
+    let paths: Vec<String> = files
+        .iter()
+        .filter_map(|file| file["path"].as_str().map(str::to_owned))
+        .collect();
     let text_bridged_paths: Vec<String> = item["content"]
         .as_array()
         .into_iter()
@@ -567,7 +606,8 @@ pub(super) fn retain_history_files(
     // 其他路径引用仍是用户原文，不能裁剪，也不能把它们登记成附件。
     let prompt = bridged_paths(prompt)
         .filter(|(_, attached)| {
-            attached == &paths || (!text_bridged_paths.is_empty() && attached == &text_bridged_paths)
+            attached == &paths
+                || (!text_bridged_paths.is_empty() && attached == &text_bridged_paths)
         })
         .map(|(text, _)| text)
         .unwrap_or(prompt);
@@ -617,7 +657,10 @@ fn checked_file(path: &Path) -> Result<std::fs::Metadata, ApiError> {
 }
 
 fn valid_owner_hash(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn staged_slot(
@@ -657,7 +700,9 @@ fn staged_slot_by_owner_hash(
     let input = manifest
         .into_iter()
         .nth(index)
-        .filter(|input| input.staged.id == id && input.staged.index == index && safe_component(&input.name))
+        .filter(|input| {
+            input.staged.id == id && input.staged.index == index && safe_component(&input.name)
+        })
         .ok_or_else(|| invalid("暂存附件清单无效，请重新添加"))?;
     Ok((slot.join(&input.name), input))
 }
@@ -691,7 +736,8 @@ pub(super) fn staged_image_file_by_owner_hash(
     index: usize,
 ) -> Result<(PathBuf, u64), ApiError> {
     let (path, input) = staged_slot_by_owner_hash(directory, owner_hash, id, index)?;
-    if input.kind != "file" || input.staged.entries != 1 || checked_file(&path)?.len() != input.size {
+    if input.kind != "file" || input.staged.entries != 1 || checked_file(&path)?.len() != input.size
+    {
         return Err(invalid("暂存图片已变化，请重新添加"));
     }
     Ok((path, input.size))
@@ -1115,7 +1161,10 @@ pub(super) async fn stage(
 
 pub(super) fn append_paths(payload: &mut Value, paths: Vec<String>) {
     // 用户要求取回时可完整编辑附件；原始正文与已核对路径分开保存，不能把旧路径留在新正文中。
-    let prompt = super::queue_input::prompt(payload).as_str().unwrap_or("").to_owned();
+    let prompt = super::queue_input::prompt(payload)
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
     payload["inputPrompt"] = json!(&prompt);
     payload["prompt"] = json!(&prompt);
     if paths.is_empty() {
@@ -1346,10 +1395,13 @@ fn restage_queued_image(
             Err(err) if err.status_code() == 413 => {
                 // 超过 5 MiB 内联上限的历史/兼容 dataUrl 转写为当前设备暂存原图（上限受 MAX_REMOTE_IMAGE_BYTES 约束），
                 // 确保取回后草稿可正常走 desktop_images::resolve 重发。
-                let decoded = super::decode_data_image(data_url, super::MAX_REMOTE_IMAGE_BYTES as usize)?;
+                let decoded =
+                    super::decode_data_image(data_url, super::MAX_REMOTE_IMAGE_BYTES as usize)?;
                 let staged_name = image["name"]
                     .as_str()
-                    .filter(|value| safe_component(value) && has_matching_image_extension(value, decoded.mime))
+                    .filter(|value| {
+                        safe_component(value) && has_matching_image_extension(value, decoded.mime)
+                    })
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("image.{}", image_ext_for_mime(decoded.mime)));
                 let (staged, batch_dir) =
@@ -1504,7 +1556,10 @@ pub(crate) fn restage_queued_draft(
         if let Some(skills) = queued_payload.get("skills").filter(|v| v.is_array()) {
             draft.insert("skills".into(), skills.clone());
         }
-        if let Some(composer_draft) = queued_payload.get("composerDraft").filter(|v| v.is_object()) {
+        if let Some(composer_draft) = queued_payload
+            .get("composerDraft")
+            .filter(|v| v.is_object())
+        {
             draft.insert("composerDraft".into(), composer_draft.clone());
         }
         if let Some(quotes) = queued_payload.get("quotes").filter(|v| v.is_array()) {
@@ -1626,10 +1681,7 @@ mod tests {
         value["prompt"] = json!("请处理");
         replace_paths(
             &mut value,
-            vec![
-                PathBuf::from("/tmp/素材"),
-                PathBuf::from("/tmp/empty.txt"),
-            ],
+            vec![PathBuf::from("/tmp/素材"), PathBuf::from("/tmp/empty.txt")],
         )
         .unwrap();
         assert_eq!(value["prompt"], "请处理");
@@ -1669,7 +1721,11 @@ mod tests {
         value["prompt"] = json!("请处理");
         append_paths(&mut value, vec!["/tmp/含 空格/a.txt".into()]);
         assert_eq!(value["inputPrompt"], "请处理");
-        assert_eq!(value["files"], sample()["files"], "保留附件身份用于队列取回");
+        assert_eq!(
+            value["files"],
+            sample()["files"],
+            "保留附件身份用于队列取回"
+        );
         assert!(value["prompt"].as_str().unwrap().starts_with("请处理\n\n"));
         assert!(
             value["prompt"]
@@ -1685,11 +1741,25 @@ mod tests {
     fn bridge_fixture(root: &Path, prompt: &str) -> (Value, Vec<PathBuf>) {
         let mut payload = sample();
         payload["prompt"] = json!(prompt);
-        let paths = store(root, "display-device", &uuid::Uuid::new_v4().to_string(),
-            &parse(&payload, false).unwrap()).unwrap();
+        let paths = store(
+            root,
+            "display-device",
+            &uuid::Uuid::new_v4().to_string(),
+            &parse(&payload, false).unwrap(),
+        )
+        .unwrap();
         replace_paths(&mut payload, paths.clone()).unwrap();
-        append_paths(&mut payload, paths.iter().map(|path| path.to_string_lossy().into_owned()).collect());
-        (json!({"id":"message","type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]}), paths)
+        append_paths(
+            &mut payload,
+            paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+        );
+        (
+            json!({"id":"message","type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]}),
+            paths,
+        )
     }
 
     #[tokio::test]
@@ -1697,7 +1767,10 @@ mod tests {
         let (directory, auth) = super::super::tests::service_dispatch_fixture().await;
         let (item, _) = bridge_fixture(directory.path(), "查看附件");
         let assert_item = |projected: &Value| {
-            assert_eq!(projected["content"], item["content"], "不能改动原生输入及其回执匹配");
+            assert_eq!(
+                projected["content"], item["content"],
+                "不能改动原生输入及其回执匹配"
+            );
             assert_eq!(projected["displayText"], "查看附件");
             assert_eq!(projected["fileAttachments"][0]["kind"], "folder");
             assert_eq!(projected["fileAttachments"][0]["name"], "素材");
@@ -1712,10 +1785,17 @@ mod tests {
         auth.controller.attach_event_images(&mut event);
         assert_item(&event["params"]["turn"]["items"][0]);
         for scope in ["items", "turns"] {
-            let mut history = if scope == "items" { json!({"scope":scope,"data":[item]}) }
-                else { json!({"scope":scope,"data":[{"items":[item]}]}) };
+            let mut history = if scope == "items" {
+                json!({"scope":scope,"data":[item]})
+            } else {
+                json!({"scope":scope,"data":[{"items":[item]}]})
+            };
             auth.controller.attach_history_images(&mut history);
-            assert_item(if scope == "items" { &history["data"][0] } else { &history["data"][0]["items"][0] });
+            assert_item(if scope == "items" {
+                &history["data"][0]
+            } else {
+                &history["data"][0]["items"][0]
+            });
         }
         let mut receipt = json!({"item":item,"result":{"item":item}});
         auth.controller.attach_response_images(&mut receipt);
@@ -1727,7 +1807,10 @@ mod tests {
     fn input_files_display_bridge_keeps_file_only_images_quotes_and_unknown_paths() {
         let directory = tempfile::tempdir().unwrap();
         let (mut item, _) = bridge_fixture(directory.path(), "");
-        item["content"].as_array_mut().unwrap().push(json!({"type":"image","url":"inline:original"}));
+        item["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"image","url":"inline:original"}));
         let original = item["content"].clone();
         assert!(project_file_message(directory.path(), &mut item));
         assert_eq!(item["displayText"], "");
@@ -1743,8 +1826,10 @@ mod tests {
             assert_eq!(quoted, original);
         }
         let mut mixed = item.clone();
-        mixed["content"][0]["text"] = json!(format!("{}\n\"/outside/missing.txt\"",
-            original[0]["text"].as_str().unwrap()));
+        mixed["content"][0]["text"] = json!(format!(
+            "{}\n\"/outside/missing.txt\"",
+            original[0]["text"].as_str().unwrap()
+        ));
         mixed.as_object_mut().unwrap().remove("displayText");
         mixed.as_object_mut().unwrap().remove("fileAttachments");
         assert!(project_file_message(directory.path(), &mut mixed));
@@ -1756,16 +1841,25 @@ mod tests {
     fn input_files_history_edit_preserves_only_original_files_and_rejects_missing_ones() {
         let directory = tempfile::tempdir().unwrap();
         let (item, paths) = bridge_fixture(directory.path(), "旧问题");
-        let edited = retain_history_files(directory.path(), &item,
-            &json!({"prompt":"新问题","files":[{"path":"/untrusted/injected"}]})).unwrap();
+        let edited = retain_history_files(
+            directory.path(),
+            &item,
+            &json!({"prompt":"新问题","files":[{"path":"/untrusted/injected"}]}),
+        )
+        .unwrap();
         assert_eq!(edited["inputPrompt"], "新问题");
         assert_eq!(edited["files"].as_array().unwrap().len(), 2);
         assert!(edited["prompt"].as_str().unwrap().starts_with("新问题\n\n"));
         assert!(!edited["prompt"].as_str().unwrap().contains("injected"));
-        assert_eq!(edited["files"][0]["path"], paths[0].to_string_lossy().as_ref());
+        assert_eq!(
+            edited["files"][0]["path"],
+            paths[0].to_string_lossy().as_ref()
+        );
         std::fs::remove_file(&paths[1]).unwrap();
-        assert!(retain_history_files(directory.path(), &item, &json!({"prompt":"新问题"})).is_err(),
-            "展示元数据缺失时不能把编辑重发降成纯文字");
+        assert!(
+            retain_history_files(directory.path(), &item, &json!({"prompt":"新问题"})).is_err(),
+            "展示元数据缺失时不能把编辑重发降成纯文字"
+        );
     }
 
     #[test]
@@ -1773,14 +1867,22 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (item, _) = bridge_fixture(directory.path(), "原问题");
         let transport = item["content"][0]["text"].clone();
-        let edited = retain_history_files(directory.path(), &item, &json!({"prompt":transport})).unwrap();
-        assert_eq!(edited["prompt"], transport, "编辑器携带原路径说明时不能再次追加");
+        let edited =
+            retain_history_files(directory.path(), &item, &json!({"prompt":transport})).unwrap();
+        assert_eq!(
+            edited["prompt"], transport,
+            "编辑器携带原路径说明时不能再次追加"
+        );
         assert_eq!(edited["inputPrompt"], "原问题");
         let repeated = retain_history_files(directory.path(), &item, &edited).unwrap();
         assert_eq!(repeated, edited, "重建同一编辑输入不能累积内部路径");
         let quoted = "用户保留的引用\n\n附加的本地文件和文件夹：\n\"/outside/quoted.txt\"";
-        let literal = retain_history_files(directory.path(), &item, &json!({"prompt":quoted})).unwrap();
-        assert_eq!(literal["inputPrompt"], quoted, "不同路径的用户原文不能被当成原附件说明移除");
+        let literal =
+            retain_history_files(directory.path(), &item, &json!({"prompt":quoted})).unwrap();
+        assert_eq!(
+            literal["inputPrompt"], quoted,
+            "不同路径的用户原文不能被当成原附件说明移除"
+        );
     }
 
     #[test]
@@ -1788,19 +1890,31 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("empty-source");
         std::fs::write(&source, b"").unwrap();
-        let inputs = stage_desktop_files(directory.path(), "display-device",
+        let inputs = stage_desktop_files(
+            directory.path(),
+            "display-device",
             json!([{"kind":"file","name":"empty.txt","size":0,"directories":[],
                 "files":[{"path":"empty.txt","size":0}]}]),
-            vec![std::fs::File::open(&source).unwrap()]).unwrap();
-        let paths = store(directory.path(), "display-device", "request",
-            &parse(&json!({"files":inputs}), true).unwrap()).unwrap();
+            vec![std::fs::File::open(&source).unwrap()],
+        )
+        .unwrap();
+        let paths = store(
+            directory.path(),
+            "display-device",
+            "request",
+            &parse(&json!({"files":inputs}), true).unwrap(),
+        )
+        .unwrap();
         let mut payload = json!({"prompt":"检查"});
         append_paths(&mut payload, vec![paths[0].to_string_lossy().into_owned()]);
-        let item = json!({"type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]});
+        let item =
+            json!({"type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]});
         assert!(retain_history_files(directory.path(), &item, &json!({"prompt":"再查"})).is_ok());
         std::fs::write(&paths[0], b"changed").unwrap();
-        assert!(retain_history_files(directory.path(), &item, &json!({"prompt":"再查"})).is_err(),
-            "本机附件被改写后，编辑重发应与普通发送一样核对暂存大小");
+        assert!(
+            retain_history_files(directory.path(), &item, &json!({"prompt":"再查"})).is_err(),
+            "本机附件被改写后，编辑重发应与普通发送一样核对暂存大小"
+        );
     }
 
     #[test]
@@ -1812,8 +1926,10 @@ mod tests {
         std::fs::remove_file(&paths[1]).unwrap();
         for mut item in [original.clone(), cached] {
             project_file_message(directory.path(), &mut item);
-            assert!(item.get("displayText").is_some_and(Value::is_null),
-                "失效结果要明确撤回展示原文，不能让旧浏览器缓存继续隐藏路径");
+            assert!(
+                item.get("displayText").is_some_and(Value::is_null),
+                "失效结果要明确撤回展示原文，不能让旧浏览器缓存继续隐藏路径"
+            );
             assert_eq!(item["fileAttachments"], json!([]));
             assert_eq!(item["content"], original["content"]);
         }
@@ -1822,28 +1938,45 @@ mod tests {
     #[test]
     fn input_files_display_uses_desktop_manifest_after_content_is_unavailable() {
         let directory = tempfile::tempdir().unwrap();
-        let inputs = stage_desktop_files(directory.path(), "display-device",
-            json!([{"kind":"folder","name":"空 目录","size":0,"directories":[],"files":[]}]), vec![]).unwrap();
-        let paths = store(directory.path(), "display-device", "request",
-            &parse(&json!({"files":inputs}), true).unwrap()).unwrap();
+        let inputs = stage_desktop_files(
+            directory.path(),
+            "display-device",
+            json!([{"kind":"folder","name":"空 目录","size":0,"directories":[],"files":[]}]),
+            vec![],
+        )
+        .unwrap();
+        let paths = store(
+            directory.path(),
+            "display-device",
+            "request",
+            &parse(&json!({"files":inputs}), true).unwrap(),
+        )
+        .unwrap();
         let mut payload = json!({"prompt":"检查","files":inputs});
         append_paths(&mut payload, vec![paths[0].to_string_lossy().into_owned()]);
-        let original = json!({"type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]});
+        let original =
+            json!({"type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]});
         std::fs::remove_dir(&paths[0]).unwrap();
         let mut item = original.clone();
         assert!(project_file_message(directory.path(), &mut item));
         assert_eq!(item["fileAttachments"][0]["kind"], "folder");
-        assert!(retain_history_files(directory.path(), &original, &json!({"prompt":"再查"})).is_err());
+        assert!(
+            retain_history_files(directory.path(), &original, &json!({"prompt":"再查"})).is_err()
+        );
         #[cfg(windows)]
         {
             let path = paths[0].to_string_lossy().replace('\\', "/");
             let mapped = format!("/mnt/{}{}", path[..1].to_ascii_lowercase(), &path[2..]);
             payload["inputPrompt"] = json!("检查");
             append_paths(&mut payload, vec![mapped]);
-            let mut wsl = json!({"type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]});
+            let mut wsl =
+                json!({"type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]});
             assert!(project_file_message(directory.path(), &mut wsl));
             assert_eq!(wsl["fileAttachments"][0]["name"], "空 目录");
-            assert_eq!(wsl["fileAttachments"][0]["kind"], "folder", "WSL 路径仍沿用原始目录类型");
+            assert_eq!(
+                wsl["fileAttachments"][0]["kind"], "folder",
+                "WSL 路径仍沿用原始目录类型"
+            );
         }
     }
 
@@ -2044,7 +2177,10 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, remote).await.unwrap() });
         let origin = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let cookie_a = format!("{}=isolated-service-dispatch-token", super::super::COOKIE_NAME);
+        let cookie_a = format!(
+            "{}=isolated-service-dispatch-token",
+            super::super::COOKIE_NAME
+        );
         let cookie_b = format!("{}=other-remote-device-token", super::super::COOKIE_NAME);
 
         // 构造一张 512x512 真实 PNG（触发缩略图缩放）以及一段模拟 MP4 字节。
@@ -2084,7 +2220,10 @@ mod tests {
             .post(format!("{origin}/api/input-files"))
             .header("Origin", &origin)
             .header("Cookie", &cookie_a)
-            .header("Content-Type", "multipart/form-data; boundary=elves-unified")
+            .header(
+                "Content-Type",
+                "multipart/form-data; boundary=elves-unified",
+            )
             .body(body)
             .send()
             .await
@@ -2092,7 +2231,10 @@ mod tests {
         assert_eq!(upload.status(), 200);
         let uploaded: Value = upload.json().await.unwrap();
         assert_eq!(uploaded["ok"], true);
-        let batch_id = uploaded["inputs"][0]["staged"]["id"].as_str().unwrap().to_owned();
+        let batch_id = uploaded["inputs"][0]["staged"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
 
         // 2) 缩略图走 Lanczos3 + PreviewCache + ETag + Cache-Control: private, no-cache，且支持 304
         let thumb_url = format!("{origin}/api/input-files/{batch_id}/0/image/thumbnail");
@@ -2104,7 +2246,10 @@ mod tests {
             .unwrap();
         assert_eq!(thumb_resp.status(), 200);
         assert_eq!(
-            thumb_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            thumb_resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
             Some("private, no-cache")
         );
         let etag = thumb_resp
@@ -2134,7 +2279,10 @@ mod tests {
             .unwrap();
         assert_eq!(img_head.status(), 200);
         assert_eq!(
-            img_head.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            img_head
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
             Some("image/png")
         );
 
@@ -2148,7 +2296,10 @@ mod tests {
             .unwrap();
         assert_eq!(poster_resp.status(), 200);
         assert_eq!(
-            poster_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            poster_resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
             Some("private, no-cache")
         );
         let poster_etag = poster_resp
@@ -2176,15 +2327,30 @@ mod tests {
             .unwrap();
         assert_eq!(video_range.status(), 206);
         assert_eq!(
-            video_range.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            video_range
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
             Some("video/mp4")
         );
-        assert_eq!(video_range.bytes().await.unwrap().as_ref(), &video_bytes[0..4]);
+        assert_eq!(
+            video_range.bytes().await.unwrap().as_ref(),
+            &video_bytes[0..4]
+        );
 
         // 5) 设备严格隔离：其他远程设备不可访问设备 A 的暂存图片或视频
         for url in [&thumb_url, &img_url, &poster_url, &video_url] {
-            let forbidden = client.get(url).header("Cookie", &cookie_b).send().await.unwrap();
-            assert_ne!(forbidden.status(), 200, "其他设备绝不能读取设备 A 的暂存媒体: {url}");
+            let forbidden = client
+                .get(url)
+                .header("Cookie", &cookie_b)
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(
+                forbidden.status(),
+                200,
+                "其他设备绝不能读取设备 A 的暂存媒体: {url}"
+            );
         }
 
         // 6) 远程单文件超 100 MiB 上限直接返回 413
@@ -2196,7 +2362,10 @@ mod tests {
             .post(format!("{origin}/api/input-files"))
             .header("Origin", &origin)
             .header("Cookie", &cookie_a)
-            .header("Content-Type", "multipart/form-data; boundary=elves-unified")
+            .header(
+                "Content-Type",
+                "multipart/form-data; boundary=elves-unified",
+            )
             .body(oversized_body)
             .send()
             .await
@@ -2209,7 +2378,10 @@ mod tests {
             .post(format!("{origin}/api/input-files"))
             .header("Origin", &origin)
             .header("Cookie", &cookie_a)
-            .header("Content-Type", "multipart/form-data; boundary=elves-unified")
+            .header(
+                "Content-Type",
+                "multipart/form-data; boundary=elves-unified",
+            )
             .body("--elves-unified--\r\n")
             .send()
             .await
@@ -2227,14 +2399,22 @@ mod tests {
                 "staged": uploaded["inputs"][0]["staged"]
             }]
         });
-        super::super::desktop_images::resolve(temporary.path().to_owned(), &mut payload, &authorization)
-            .await
-            .unwrap();
-        let resolved_path = payload["images"][0]["localPath"].as_str().unwrap().to_owned();
+        super::super::desktop_images::resolve(
+            temporary.path().to_owned(),
+            &mut payload,
+            &authorization,
+        )
+        .await
+        .unwrap();
+        let resolved_path = payload["images"][0]["localPath"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let claude_blocks = super::super::claude::input_content(&payload).unwrap();
         assert_eq!(claude_blocks.len(), 2);
         assert_eq!(claude_blocks[1]["type"], "image");
-        let agy_blocks = super::super::antigravity::projection::build_prompt_blocks(&payload, true).unwrap();
+        let agy_blocks =
+            super::super::antigravity::projection::build_prompt_blocks(&payload, true).unwrap();
         assert_eq!(agy_blocks.len(), 2);
         assert_eq!(agy_blocks[1]["type"], "image");
         assert_eq!(std::fs::read(&resolved_path).unwrap(), png_bytes);
@@ -2246,7 +2426,9 @@ mod tests {
         let mut huge_img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(3000, 3000);
         let mut rng: u64 = 0x1234_5678_9abc_def0;
         for pixel in huge_img.pixels_mut() {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             *pixel = Rgba([(rng >> 24) as u8, (rng >> 32) as u8, (rng >> 40) as u8, 255]);
         }
         huge_png.clear();
@@ -2267,8 +2449,13 @@ mod tests {
         )
         .unwrap();
         let huge_batch = huge_staged[0]["staged"]["id"].as_str().unwrap();
-        let (huge_path, _) = staged_image_file(temporary.path(), &authorization.device.id, huge_batch, 0).unwrap();
-        let registered_id = controller.images.write().unwrap().register(huge_path.clone());
+        let (huge_path, _) =
+            staged_image_file(temporary.path(), &authorization.device.id, huge_batch, 0).unwrap();
+        let registered_id = controller
+            .images
+            .write()
+            .unwrap()
+            .register(huge_path.clone());
         // 设备 B 访问 /api/input-files/... 仍被严格拒绝，但访问已登记会话历史的 /api/images/{id} 与 /thumbnail 必须 200 + 304！
         let direct_b = client
             .get(format!("{origin}/api/input-files/{huge_batch}/0/image"))
@@ -2276,15 +2463,29 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_ne!(direct_b.status(), 200, "设备 B 不能直接访问设备 A 的暂存槽位");
+        assert_ne!(
+            direct_b.status(),
+            200,
+            "设备 B 不能直接访问设备 A 的暂存槽位"
+        );
         let hist_thumb_b = client
             .get(format!("{origin}/api/images/{registered_id}/thumbnail"))
             .header("Cookie", &cookie_b)
             .send()
             .await
             .unwrap();
-        assert_eq!(hist_thumb_b.status(), 200, "设备 B 必须能查看设备 A 发出的 >25 MiB 历史图缩略图");
-        let hist_thumb_etag = hist_thumb_b.headers().get("etag").unwrap().to_str().unwrap().to_owned();
+        assert_eq!(
+            hist_thumb_b.status(),
+            200,
+            "设备 B 必须能查看设备 A 发出的 >25 MiB 历史图缩略图"
+        );
+        let hist_thumb_etag = hist_thumb_b
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
         let hist_thumb_304 = client
             .get(format!("{origin}/api/images/{registered_id}/thumbnail"))
             .header("Cookie", &cookie_b)
@@ -2299,9 +2500,16 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(hist_orig_head_b.status(), 200, "设备 B 必须能流式查看 >25 MiB 历史原图，不能返回 413");
         assert_eq!(
-            hist_orig_head_b.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            hist_orig_head_b.status(),
+            200,
+            "设备 B 必须能流式查看 >25 MiB 历史原图，不能返回 413"
+        );
+        assert_eq!(
+            hist_orig_head_b
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
             Some(huge_png.len().to_string().as_str())
         );
 

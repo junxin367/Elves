@@ -82,7 +82,10 @@ fn safe_path(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
     } else {
         format!("{root_key}/")
     };
-    ensure!(cur_key == root_key || cur_key.starts_with(&prefix), "删除路径越界");
+    ensure!(
+        cur_key == root_key || cur_key.starts_with(&prefix),
+        "删除路径越界"
+    );
     Ok(cur)
 }
 
@@ -344,7 +347,13 @@ pub(crate) fn prepare_in(root: &Path, sid: &str) -> anyhow::Result<Value> {
         let meta = fs::symlink_metadata(&target)?;
         ensure!(!is_link_meta(&meta), "会话数据包含链接或重解析点，未删除");
         if meta.is_dir() {
-            collect_tree(&root, &target, &mut files, &mut directories, &mut file_counter)?;
+            collect_tree(
+                &root,
+                &target,
+                &mut files,
+                &mut directories,
+                &mut file_counter,
+            )?;
         } else {
             ensure!(meta.is_file(), "会话记录不是普通文件");
             file_counter += 1;
@@ -438,11 +447,20 @@ fn ensure_no_holders(root: &Path, ids: &[String]) -> anyhow::Result<()> {
 }
 
 fn validate_plan(root: &Path, plan: &Value) -> anyhow::Result<Vec<String>> {
-    ensure!(plan["backend"].as_str() == Some("claude"), "原生会话所属环境已变化");
+    ensure!(
+        plan["backend"].as_str() == Some("claude"),
+        "原生会话所属环境已变化"
+    );
     let plan_root = plan["root"].as_str().context("原生会话所属环境已变化")?;
-    ensure!(norm_key(Path::new(plan_root)) == norm_key(root), "原生会话所属环境已变化");
+    ensure!(
+        norm_key(Path::new(plan_root)) == norm_key(root),
+        "原生会话所属环境已变化"
+    );
     let ids: Vec<String> = serde_json::from_value(plan["ids"].clone())?;
-    ensure!(!ids.is_empty() && ids.len() <= MAX_IDS, "原生会话清理条件未满足");
+    ensure!(
+        !ids.is_empty() && ids.len() <= MAX_IDS,
+        "原生会话清理条件未满足"
+    );
     for sid in &ids {
         validate_uuid(sid)?;
     }
@@ -512,7 +530,10 @@ pub(crate) fn delete_in(root: &Path, plan: &Value) -> Value {
                 let kind = idx["kind"].as_str().context("索引类型无效")?;
                 let expected = &idx["stamp"];
                 let path = safe_path(&root, rel)?;
-                ensure!(&file_stamp(&path)? == expected, "会话索引已变化，本次未删除");
+                ensure!(
+                    &file_stamp(&path)? == expected,
+                    "会话索引已变化，本次未删除"
+                );
                 let filtered = filter_index(kind, &read_index(&path)?, &id_set)?;
                 replacements.push((path, filtered, expected.clone()));
             }

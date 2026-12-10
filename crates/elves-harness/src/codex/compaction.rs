@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use super::store::{CompactionModelRestore, Queued};
 use super::{CodexHarness, error};
 use crate::HarnessAuthorization;
-use crate::codex_service::normalize_session_response;
 use crate::codex_service::ServiceDispatchGuard;
+use crate::codex_service::normalize_session_response;
 
 impl CodexHarness {
     pub(super) async fn compact(
@@ -187,7 +187,10 @@ impl CodexHarness {
         self.idle_reclaim.lock().await.remove_main(id);
         let identity = self
             .runtime
-            .read("thread/read", json!({"threadId": id, "includeTurns": false}))
+            .read(
+                "thread/read",
+                json!({"threadId": id, "includeTurns": false}),
+            )
             .await?;
         let config = self
             .runtime
@@ -211,10 +214,7 @@ impl CodexHarness {
         }
         self.apply_auto_compact(&config, Some(model), &mut params)
             .await;
-        let response = self
-            .runtime
-            .request("thread/resume", params, guard)
-            .await?;
+        let response = self.runtime.request("thread/resume", params, guard).await?;
         let mut thread = normalize_session_response(&response)?;
         self.decorate_persistent_side(&response["thread"], &mut thread)
             .await;
@@ -246,7 +246,8 @@ impl CodexHarness {
                 .await
                 .loaded(id, &connection.generation, false);
         } else {
-            self.touch_main_thread_loaded(id, &connection.generation).await;
+            self.touch_main_thread_loaded(id, &connection.generation)
+                .await;
         }
         Ok(())
     }
@@ -309,7 +310,8 @@ impl CodexHarness {
                     &controller.state_dir,
                     "codex:local",
                 )
-                && pref.enabled && pref.model.is_some()
+                && pref.enabled
+                && pref.model.is_some()
             {
                 let (saved_model, saved_effort, saved_tier) = {
                     let store = self.store.lock().await;
@@ -337,7 +339,10 @@ impl CodexHarness {
                 let original_model = saved_model.or(proj_model).unwrap_or_default();
                 let original_model = if original_model.is_empty() {
                     self.runtime
-                        .read("thread/read", json!({"threadId": id, "includeTurns": false}))
+                        .read(
+                            "thread/read",
+                            json!({"threadId": id, "includeTurns": false}),
+                        )
                         .await
                         .ok()
                         .and_then(|read| read["thread"]["model"].as_str().map(str::to_owned))
@@ -347,7 +352,9 @@ impl CodexHarness {
                 };
                 if !original_model.is_empty() {
                     let cache_valid = pref.needs_cache_check(&original_model)
-                        && self.manual_compaction_cache_valid(id, &original_model).await;
+                        && self
+                            .manual_compaction_cache_valid(id, &original_model)
+                            .await;
                     if let Some(target_model) =
                         crate::instance_settings::resolve_manual_compaction_model(
                             &pref,
@@ -405,7 +412,8 @@ impl CodexHarness {
             let mut p = self.projection.write().await;
             // 切换成功且即将发出本次手动命令才冻结目标；错误回执、恢复或连接代次变化均清除。
             if let Some(restore) = &switched_restore {
-                p.pending_compaction_models.insert(id.to_owned(), restore.compaction_model.clone());
+                p.pending_compaction_models
+                    .insert(id.to_owned(), restore.compaction_model.clone());
             }
             p.compaction_revision(id)
         };

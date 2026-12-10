@@ -367,20 +367,20 @@ async fn fetch_json_bounded(
 
 pub async fn check_for(current_version: &str) -> anyhow::Result<Option<Release>> {
     let client = check_client()?;
-    let mut release =
-        if let Some(latest_json) = fetch_json_bounded(&client, RELEASE_API, 1024 * 1024).await? {
-            let is_android_tag = latest_json["tag_name"]
-                .as_str()
-                .is_some_and(|tag| tag.to_ascii_lowercase().starts_with("android-"));
-            if !is_android_tag && latest_json["draft"] != true && latest_json["prerelease"] != true
-            {
-                Some(Release::parse(&latest_json)?)
-            } else {
-                None
-            }
+    let mut release = if let Some(latest_json) =
+        fetch_json_bounded(&client, RELEASE_API, 1024 * 1024).await?
+    {
+        let is_android_tag = latest_json["tag_name"]
+            .as_str()
+            .is_some_and(|tag| tag.to_ascii_lowercase().starts_with("android-"));
+        if !is_android_tag && latest_json["draft"] != true && latest_json["prerelease"] != true {
+            Some(Release::parse(&latest_json)?)
         } else {
             None
-        };
+        }
+    } else {
+        None
+    };
     if release.is_none() {
         // 若 /releases/latest 命中 Android 独立发行版或返回 404，回落查询发行版列表筛选最新桌面正式版。
         if let Some(list_json) =
@@ -509,8 +509,9 @@ pub fn cleanup_obsolete_installers(
         };
         if let Some((version, build)) = parse_installer_version_and_build(&name) {
             let obsolete_by_current = (&version, build) <= current_key;
-            let obsolete_by_newer = keep_target
-                .is_some_and(|(keep_ver, keep_build)| (&version, build) != (keep_ver, keep_build.max(1)));
+            let obsolete_by_newer = keep_target.is_some_and(|(keep_ver, keep_build)| {
+                (&version, build) != (keep_ver, keep_build.max(1))
+            });
             if (obsolete_by_current || obsolete_by_newer) && std::fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
@@ -737,7 +738,9 @@ mod tests {
         older_desktop["tag_name"] = json!("v1.1.0");
         older_desktop["html_url"] = json!("https://github.com/junxin367/Elves/releases/tag/v1.1.0");
         older_desktop["assets"][0]["name"] = json!("Elves-1.1.0-windows-x64-setup.exe");
-        older_desktop["assets"][0]["browser_download_url"] = json!("https://github.com/junxin367/Elves/releases/download/v1.1.0/Elves-1.1.0-windows-x64-setup.exe");
+        older_desktop["assets"][0]["browser_download_url"] = json!(
+            "https://github.com/junxin367/Elves/releases/download/v1.1.0/Elves-1.1.0-windows-x64-setup.exe"
+        );
         let list = json!([android, older_desktop, release()]);
         let picked = Release::parse_latest_desktop_from_list(&list)
             .unwrap()
@@ -840,12 +843,15 @@ mod tests {
         assert!(newest.exists());
 
         // 同版本热修清理验证：当前 0.4.0 build 2 启动时清理 build 1 与 build 2，保留 build 3
-        let hotfix_b2 = directory.path().join("Elves-0.4.0-b2-windows-x64-setup.exe");
-        let hotfix_b3 = directory.path().join("Elves-0.4.0-b3-windows-x64-setup.exe");
+        let hotfix_b2 = directory
+            .path()
+            .join("Elves-0.4.0-b2-windows-x64-setup.exe");
+        let hotfix_b3 = directory
+            .path()
+            .join("Elves-0.4.0-b3-windows-x64-setup.exe");
         std::fs::write(&hotfix_b2, b"MZ-stub").unwrap();
         std::fs::write(&hotfix_b3, b"MZ-stub").unwrap();
-        let removed_hotfix =
-            cleanup_obsolete_installers(directory.path(), &keep, 2, None, false);
+        let removed_hotfix = cleanup_obsolete_installers(directory.path(), &keep, 2, None, false);
         assert_eq!(removed_hotfix, 2);
         assert!(!newest.exists());
         assert!(!hotfix_b2.exists());
@@ -943,8 +949,16 @@ mod tests {
             server.join().unwrap();
             if failure.is_empty() {
                 assert_eq!(std::fs::read(result.unwrap()).unwrap(), body);
-                assert!(events.iter().any(|ev| !ev.verifying && ev.downloaded_bytes == 0));
-                assert!(events.iter().any(|ev| ev.verifying && ev.downloaded_bytes == body.len() as u64));
+                assert!(
+                    events
+                        .iter()
+                        .any(|ev| !ev.verifying && ev.downloaded_bytes == 0)
+                );
+                assert!(
+                    events
+                        .iter()
+                        .any(|ev| ev.verifying && ev.downloaded_bytes == body.len() as u64)
+                );
             } else {
                 assert!(result.is_err(), "{failure}");
                 assert_eq!(

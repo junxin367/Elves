@@ -484,7 +484,10 @@ impl CodexHarness {
     async fn cached_related_subagents(&self, root: &str) -> Option<Value> {
         let (generation, version) = {
             let projection = self.projection.read().await;
-            (projection.generation.clone(), projection.related_version(root))
+            (
+                projection.generation.clone(),
+                projection.related_version(root),
+            )
         };
         let mut value = self
             .related_cache
@@ -509,10 +512,16 @@ impl CodexHarness {
         // 版本在重建开始前取：重建期间若有新的关联事件，存下的结果版本已落后，下一次读取会再重建。
         let (generation, version) = {
             let projection = self.projection.read().await;
-            (projection.generation.clone(), projection.related_version(root))
+            (
+                projection.generation.clone(),
+                projection.related_version(root),
+            )
         };
         crate::cache::load(crate::cache::Kind::Related);
-        let value = self.build_related_subagents(root).await.inspect_err(|_| crate::cache::failed(crate::cache::Kind::Related))?;
+        let value = self
+            .build_related_subagents(root)
+            .await
+            .inspect_err(|_| crate::cache::failed(crate::cache::Kind::Related))?;
         if value["subagentsComplete"] == true {
             self.related_cache
                 .lock()

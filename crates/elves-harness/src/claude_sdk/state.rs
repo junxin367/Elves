@@ -161,19 +161,19 @@ impl PeerState {
         self.alive
     }
     pub(super) fn owns_shell_task(&self, id: &str, run: &str) -> bool {
-        self.alive && self.tasks.can_control(id,run)
+        self.alive && self.tasks.can_control(id, run)
     }
-    pub(super) fn recognizes_finished_shell(&self,id:&str,run:&str)->bool{
-        self.alive && self.tasks.finished_shell(id,run)
+    pub(super) fn recognizes_finished_shell(&self, id: &str, run: &str) -> bool {
+        self.alive && self.tasks.finished_shell(id, run)
     }
-    pub(super) fn save_shell_output(&mut self,id:&str,run:&str,reply:&Value)->bool{
-        self.tasks.save_output(id,run,reply)
+    pub(super) fn save_shell_output(&mut self, id: &str, run: &str, reply: &Value) -> bool {
+        self.tasks.save_output(id, run, reply)
     }
-    pub(super) fn mark_task_stop(&mut self,id:&str,run:&str,value:bool)->bool {
-        self.alive && self.task_stop_supported() && self.tasks.stop_marker(id,run,value)
+    pub(super) fn mark_task_stop(&mut self, id: &str, run: &str, value: bool) -> bool {
+        self.alive && self.task_stop_supported() && self.tasks.stop_marker(id, run, value)
     }
-    pub(super) fn task_stop_supported(&self)->bool{
-        crate::background_tasks::supported_since(&self.version,"2.1.330")
+    pub(super) fn task_stop_supported(&self) -> bool {
+        crate::background_tasks::supported_since(&self.version, "2.1.330")
     }
 
     #[cfg(test)]
@@ -475,19 +475,27 @@ impl PeerState {
                 }
                 seen.dirty = true;
             }
-            Some("background_tasks_changed" | "task_started" | "task_progress" | "task_notification") => {
+            Some(
+                "background_tasks_changed" | "task_started" | "task_progress" | "task_notification",
+            ) => {
                 let work_changed = match frame["subtype"].as_str() {
                     Some("background_tasks_changed") => {
-                        let next = frame["tasks"].as_array().into_iter().flatten()
+                        let next = frame["tasks"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
                             .filter(|task| task["ambient"] != true)
-                            .filter_map(|task| task["task_id"].as_str().map(str::to_owned)).collect();
+                            .filter_map(|task| task["task_id"].as_str().map(str::to_owned))
+                            .collect();
                         let changed = self.native_task_work != next;
                         self.native_task_work = next;
                         changed
                     }
-                    Some("task_started") => frame["task_id"].as_str()
+                    Some("task_started") => frame["task_id"]
+                        .as_str()
                         .is_some_and(|id| self.native_task_work.insert(id.to_owned())),
-                    Some("task_notification") => frame["task_id"].as_str()
+                    Some("task_notification") => frame["task_id"]
+                        .as_str()
                         .is_some_and(|id| self.native_task_work.remove(id)),
                     _ => false,
                 };
@@ -771,7 +779,11 @@ impl PeerState {
             status["sessionStatusAtMs"] = json!(self.since_ms);
         }
         // 用户要求后台任务进入会话菜单；明细只来自当前在线 CLI，不缓存成历史运行状态。
-        status["backgroundTaskItems"] = if self.alive { self.tasks.items() } else { json!([]) };
+        status["backgroundTaskItems"] = if self.alive {
+            self.tasks.items()
+        } else {
+            json!([])
+        };
         status["taskStopSupported"] = json!(self.alive && self.task_stop_supported());
         if self.alive && self.tasks.has_tasks() {
             status["background"] = json!(self.tasks.summary());
@@ -1169,12 +1181,26 @@ mod tests {
     fn foreground_task_is_hidden_without_removing_native_lifetime_protection() {
         let mut state = state();
         state.set_alive(true, 1);
-        state.observe_cli(&json!({"type":"system","subtype":"task_started",
-            "task_id":"foreground","task_type":"local_bash","is_backgrounded":false}), 2);
-        assert!(state.has_background_tasks(), "只调整显示，仍保留原生任务保活保护");
-        assert!(state.status()["backgroundTaskItems"].as_array().unwrap().is_empty());
-        state.observe_cli(&json!({"type":"system","subtype":"task_notification",
-            "task_id":"foreground","status":"completed"}), 3);
+        state.observe_cli(
+            &json!({"type":"system","subtype":"task_started",
+            "task_id":"foreground","task_type":"local_bash","is_backgrounded":false}),
+            2,
+        );
+        assert!(
+            state.has_background_tasks(),
+            "只调整显示，仍保留原生任务保活保护"
+        );
+        assert!(
+            state.status()["backgroundTaskItems"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        state.observe_cli(
+            &json!({"type":"system","subtype":"task_notification",
+            "task_id":"foreground","status":"completed"}),
+            3,
+        );
         assert!(!state.has_background_tasks());
     }
 
@@ -1188,8 +1214,14 @@ mod tests {
         assert!(!state.observe_cli(&ended, 3).dirty);
         state.set_alive(false, 4);
         let frame = state.compose(&json!({"messages":[]}), &Value::Null);
-        assert_eq!(frame["background_task_results"].as_array().unwrap().len(), 1);
-        assert_eq!(frame["background_task_results"][0]["summary"], "  原生错误\r\n ");
+        assert_eq!(
+            frame["background_task_results"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            frame["background_task_results"][0]["summary"],
+            "  原生错误\r\n "
+        );
         assert_eq!(frame["messages"], json!([]));
         assert_eq!(frame["native_status"]["backgroundTaskItems"], json!([]));
         assert!(!state.has_background_tasks());
@@ -1279,7 +1311,10 @@ mod tests {
         assert!(state.observe_cli(&err_result, 4).dirty);
         let snap2 = state.compose(&json!({"messages":[]}), &json!({}));
         assert!(snap2.get("sdk_api_retry").is_none());
-        assert_eq!(snap2["sdk_turn_error"]["message"], "API Error: 529 Overloaded");
+        assert_eq!(
+            snap2["sdk_turn_error"]["message"],
+            "API Error: 529 Overloaded"
+        );
 
         state.observe_cli(
             &json!({"type":"system","subtype":"status","status":"requesting","user_message_uuids":["u2"]}),
@@ -1312,7 +1347,10 @@ mod tests {
         state.set_alive(false, 5);
         let snap = state.compose(&json!({"messages":[]}), &json!({}));
         assert_eq!(snap["sdk_turn_error"]["userUuids"], json!(["u-prev"]));
-        assert_eq!(snap["sdk_turn_error"]["message"], "API Error: 529 Overloaded");
+        assert_eq!(
+            snap["sdk_turn_error"]["message"],
+            "API Error: 529 Overloaded"
+        );
         // 直到下次发送或新一轮开始才清除。
         state.record_sent("client-next");
         let snap_after_send = state.compose(&json!({"messages":[]}), &json!({}));

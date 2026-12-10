@@ -52,12 +52,14 @@ impl Ord for SkillSemver {
             .cmp(&other.major)
             .then_with(|| self.minor.cmp(&other.minor))
             .then_with(|| self.patch.cmp(&other.patch))
-            .then_with(|| match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
-                (true, true) => std::cmp::Ordering::Equal,
-                (true, false) => std::cmp::Ordering::Greater,
-                (false, true) => std::cmp::Ordering::Less,
-                (false, false) => self.prerelease.cmp(&other.prerelease),
-            })
+            .then_with(
+                || match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    (false, false) => self.prerelease.cmp(&other.prerelease),
+                },
+            )
     }
 }
 
@@ -78,7 +80,10 @@ pub(super) fn parse_semver_u64(raw: &str) -> Option<u64> {
 }
 
 pub(super) fn parse_skill_semver(raw: &str) -> Option<SkillSemver> {
-    let trimmed = raw.strip_prefix('v').or_else(|| raw.strip_prefix('V')).unwrap_or(raw);
+    let trimmed = raw
+        .strip_prefix('v')
+        .or_else(|| raw.strip_prefix('V'))
+        .unwrap_or(raw);
     let without_build = trimmed.split_once('+').map_or(trimmed, |(core, _)| core);
     let (core, pre) = match without_build.split_once('-') {
         Some((c, p)) if !p.is_empty() => (c, Some(p)),
@@ -101,7 +106,10 @@ pub(super) fn parse_skill_semver(raw: &str) -> Option<SkillSemver> {
                 }
                 if ident.bytes().all(|b| b.is_ascii_digit()) {
                     items.push(SkillPreIdent::Numeric(parse_semver_u64(ident)?));
-                } else if ident.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                } else if ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
                     items.push(SkillPreIdent::AlphaNumeric(ident.to_owned()));
                 } else {
                     return None;
@@ -185,7 +193,10 @@ pub(super) fn collect_skill_scan_dirs(
     }
     if gemini_root.is_absolute() {
         dirs.push(("config", gemini_root.join("config").join("skills")));
-        dirs.push(("antigravity", gemini_root.join("antigravity").join("skills")));
+        dirs.push((
+            "antigravity",
+            gemini_root.join("antigravity").join("skills"),
+        ));
         dirs.push(("cli", gemini_root.join("antigravity-cli").join("skills")));
     }
     if let Some(home) = user_home_root.filter(|p| p.is_absolute()) {
@@ -484,7 +495,10 @@ pub(crate) fn scan_local_skills(
 ) -> Result<Value, ApiError> {
     let mut roots: Vec<(&str, PathBuf)> = vec![
         ("config", gemini_root.join("config").join("skills")),
-        ("antigravity", gemini_root.join("antigravity").join("skills")),
+        (
+            "antigravity",
+            gemini_root.join("antigravity").join("skills"),
+        ),
         ("cli", gemini_root.join("antigravity-cli").join("skills")),
     ];
     if let Some(home) = user_home_root {
@@ -583,7 +597,8 @@ pub(super) fn parse_skill_frontmatter(text: &str) -> (String, String) {
             break;
         }
         if let Some(target) = multiline_target {
-            if stripped.starts_with(' ') || stripped.starts_with('\t') || stripped.trim().is_empty() {
+            if stripped.starts_with(' ') || stripped.starts_with('\t') || stripped.trim().is_empty()
+            {
                 let part = stripped.trim();
                 if !part.is_empty() {
                     if target == "description" {
@@ -634,8 +649,7 @@ pub(super) fn parse_skill_frontmatter(text: &str) -> (String, String) {
 pub(super) fn unquote_yaml_scalar(raw: &str) -> String {
     let s = raw.trim();
     if s.len() >= 2
-        && ((s.starts_with('\'') && s.ends_with('\''))
-            || (s.starts_with('"') && s.ends_with('"')))
+        && ((s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')))
     {
         return s[1..s.len() - 1].trim().to_owned();
     }
@@ -661,7 +675,10 @@ pub(crate) fn read_mcp_inventory(gemini_root: &Path) -> Result<(Value, String), 
             .map_err(|_| ApiError::new(422, "Antigravity mcp_config.json 格式无效，未覆盖原文件"))?
     };
     if !document.is_object() {
-        return Err(ApiError::new(422, "Antigravity mcp_config.json 必须为 JSON 对象"));
+        return Err(ApiError::new(
+            422,
+            "Antigravity mcp_config.json 必须为 JSON 对象",
+        ));
     }
     let servers = match document.get("mcpServers") {
         None | Some(Value::Null) => None,
@@ -732,7 +749,10 @@ pub(crate) async fn update_mcp_server_enabled(
     let path = mcp_config_path(gemini_root);
     let (text, revision) = permissions::read_file(&path)?;
     if revision != expected_revision {
-        return Err(ApiError::new(409, "Antigravity MCP 配置已变化，请重新读取后再保存"));
+        return Err(ApiError::new(
+            409,
+            "Antigravity MCP 配置已变化，请重新读取后再保存",
+        ));
     }
     let mut document: Value = if text.trim().is_empty() {
         json!({})
@@ -777,7 +797,10 @@ pub(crate) fn read_hooks_inventory(gemini_root: &Path) -> Result<(Value, String)
             .map_err(|_| ApiError::new(422, "Antigravity hooks.json 格式无效，未覆盖原文件"))?
     };
     let Some(map) = document.as_object() else {
-        return Err(ApiError::new(422, "Antigravity hooks.json 必须为 JSON 对象"));
+        return Err(ApiError::new(
+            422,
+            "Antigravity hooks.json 必须为 JSON 对象",
+        ));
     };
     let mut rows: Vec<(String, Value)> = map
         .iter()
@@ -840,7 +863,10 @@ pub(crate) async fn update_hook_enabled(
     let path = hooks_config_path(gemini_root);
     let (text, revision) = permissions::read_file(&path)?;
     if revision != expected_revision {
-        return Err(ApiError::new(409, "Antigravity 钩子配置已变化，请重新读取后再保存"));
+        return Err(ApiError::new(
+            409,
+            "Antigravity 钩子配置已变化，请重新读取后再保存",
+        ));
     }
     let mut document: Value = if text.trim().is_empty() {
         json!({})
@@ -865,7 +891,11 @@ pub(crate) async fn update_hook_enabled(
 }
 
 pub(super) fn format_json_preserving_style(original: &str, document: &Value) -> String {
-    let ending = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    let ending = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut output = serde_json::to_string_pretty(document)
         .expect("JSON 序列化不应失败")
         .replace('\n', ending);

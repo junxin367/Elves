@@ -260,7 +260,9 @@ fn probe_webm_metadata(file: &mut File, size: u64) -> Option<VideoMetadata> {
     for _ in 0..16 {
         let (id, after_id) = read_ebml_vint(&buf, pos, true)?;
         let (sz, body) = read_ebml_vint(&buf, after_id, false)?;
-        let end = body.saturating_add(sz.min(buf.len() as u64) as usize).min(buf.len());
+        let end = body
+            .saturating_add(sz.min(buf.len() as u64) as usize)
+            .min(buf.len());
         if id == 0x1853_8067 {
             seg_start = Some(body);
             seg_end = end;
@@ -286,7 +288,9 @@ fn probe_webm_metadata(file: &mut File, size: u64) -> Option<VideoMetadata> {
         let Some((sz, body)) = read_ebml_vint(&buf, after_id, false) else {
             break;
         };
-        let end = body.saturating_add(sz.min(seg_end as u64) as usize).min(seg_end);
+        let end = body
+            .saturating_add(sz.min(seg_end as u64) as usize)
+            .min(seg_end);
         if id == 0x1549_A966 {
             let mut p = body;
             while p < end {
@@ -452,7 +456,11 @@ fn probe_webm_metadata(file: &mut File, size: u64) -> Option<VideoMetadata> {
 }
 
 // 仅按容器盒偏移跳转读取视频真实尺寸（含手机竖屏旋转矩阵）与时长，不读取整段视频正文。
-pub(super) fn probe_video_metadata(file: &mut File, size: u64, mime: &str) -> Option<VideoMetadata> {
+pub(super) fn probe_video_metadata(
+    file: &mut File,
+    size: u64,
+    mime: &str,
+) -> Option<VideoMetadata> {
     match mime {
         "video/mp4" | "video/quicktime" => probe_mp4_metadata(file, size),
         "video/webm" => probe_webm_metadata(file, size),
@@ -784,7 +792,10 @@ fn poster_no_content() -> Response {
     (
         StatusCode::NO_CONTENT,
         [
-            (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
             (
                 header::HeaderName::from_static("cross-origin-resource-policy"),
                 HeaderValue::from_static("same-origin"),
@@ -903,7 +914,10 @@ pub(crate) async fn poster(
             StatusCode::NOT_MODIFIED,
             [
                 (header::ETAG, etag),
-                (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                ),
             ],
         )
             .into_response());
@@ -916,8 +930,14 @@ pub(crate) async fn poster(
                 HeaderValue::from_str(&image.bytes.len().to_string()).unwrap(),
             ),
             (header::ETAG, etag),
-            (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
-            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
             (
                 header::HeaderName::from_static("cross-origin-resource-policy"),
                 HeaderValue::from_static("same-origin"),
@@ -941,7 +961,13 @@ mod tests {
         out
     }
 
-    fn make_mp4(width: u32, height: u32, rotated_90: bool, duration_secs: u32, moov_at_end: bool) -> Vec<u8> {
+    fn make_mp4(
+        width: u32,
+        height: u32,
+        rotated_90: bool,
+        duration_secs: u32,
+        moov_at_end: bool,
+    ) -> Vec<u8> {
         let ftyp = mp4_box(b"ftyp", b"isom\0\0\x02\0isommp41");
         let mdat = mp4_box(b"mdat", &vec![0u8; 4096]);
         let mut mvhd_body = vec![0u8; 96];
@@ -1025,7 +1051,10 @@ mod tests {
             .unwrap();
         f.write_all(&bytes).unwrap();
         let meta = probe_video_metadata(&mut f, bytes.len() as u64, "video/mp4").unwrap();
-        assert_eq!(meta.width, 1080, "90° 旋转的 1920×1080 手机视频应解析为 1080×1920 竖屏");
+        assert_eq!(
+            meta.width, 1080,
+            "90° 旋转的 1920×1080 手机视频应解析为 1080×1920 竖屏"
+        );
         assert_eq!(meta.height, 1920);
         assert_eq!(meta.duration, Some(28.0));
         drop(f);
@@ -1115,7 +1144,10 @@ mod tests {
         let meta = probe_video_metadata(&mut f, bytes.len() as u64, "video/webm").unwrap();
         assert_eq!(meta.width, 720);
         assert_eq!(meta.height, 1280);
-        assert_eq!(meta.duration, None, "跨 256 KiB 截短的 8 字节 Duration 必须跳过，不能按 4 字节 f32 误解");
+        assert_eq!(
+            meta.duration, None,
+            "跨 256 KiB 截短的 8 字节 Duration 必须跳过，不能按 4 字节 f32 误解"
+        );
         drop(f);
 
         // 2) 2 字节 PixelHeight 跨 256 KiB 边界仅剩 1 字节时必须跳过，不能误解码成极小高度。
@@ -1194,7 +1226,8 @@ mod tests {
         let mut fallback_video = Vec::new();
         fallback_video.extend_from_slice(&ebml_elem(&[0xB0], &720u16.to_be_bytes()));
         fallback_video.extend_from_slice(&ebml_elem(&[0xBA], &1280u16.to_be_bytes()));
-        fallback_video.extend_from_slice(&ebml_elem(&[0x54, 0xB0], &overflow_display.to_be_bytes()));
+        fallback_video
+            .extend_from_slice(&ebml_elem(&[0x54, 0xB0], &overflow_display.to_be_bytes()));
         fallback_video.extend_from_slice(&ebml_elem(&[0x54, 0xBA], &1080u16.to_be_bytes()));
         let fallback_tracks = ebml_elem(
             &[0x16, 0x54, 0xAE, 0x6B],
@@ -1213,7 +1246,8 @@ mod tests {
             .open(&path_fb)
             .unwrap();
         f2.write_all(&fallback_bytes).unwrap();
-        let meta = probe_video_metadata(&mut f2, fallback_bytes.len() as u64, "video/webm").unwrap();
+        let meta =
+            probe_video_metadata(&mut f2, fallback_bytes.len() as u64, "video/webm").unwrap();
         assert_eq!(meta.width, 720);
         assert_eq!(meta.height, 1280);
         drop(f2);
@@ -1222,7 +1256,8 @@ mod tests {
 
     #[test]
     fn ignores_webm_duration_when_timestamp_scale_truncated_or_malformed() {
-        let dir = std::env::temp_dir().join(format!("elves-webm-scale-trunc-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("elves-webm-scale-trunc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ebml = ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
 
@@ -1305,10 +1340,17 @@ mod tests {
             .open(&path_malformed)
             .unwrap();
         f2.write_all(&malformed_bytes).unwrap();
-        let meta2 = probe_video_metadata(&mut f2, malformed_bytes.len() as u64, "video/webm").unwrap();
-        assert_eq!(meta2.width, 720, "畸形超长 DisplayUnit 应放弃显示宽高并回退像素宽高");
+        let meta2 =
+            probe_video_metadata(&mut f2, malformed_bytes.len() as u64, "video/webm").unwrap();
+        assert_eq!(
+            meta2.width, 720,
+            "畸形超长 DisplayUnit 应放弃显示宽高并回退像素宽高"
+        );
         assert_eq!(meta2.height, 1280);
-        assert_eq!(meta2.duration, None, "超过 8 字节的畸形 TimestampScale 必须令 duration 置空");
+        assert_eq!(
+            meta2.duration, None,
+            "超过 8 字节的畸形 TimestampScale 必须令 duration 置空"
+        );
         drop(f2);
         let _ = std::fs::remove_dir_all(&dir);
     }

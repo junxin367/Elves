@@ -46,8 +46,8 @@ fn normalize_api_url(url: &str) -> Result<String, ApiError> {
         return Err(ApiError::new(400, "请输入有效的 API 请求地址"));
     }
     let without_hash = trimmed.trim_end_matches('#');
-    let parsed_url =
-        reqwest::Url::parse(without_hash).map_err(|_| ApiError::new(400, "API 请求地址格式无效"))?;
+    let parsed_url = reqwest::Url::parse(without_hash)
+        .map_err(|_| ApiError::new(400, "API 请求地址格式无效"))?;
     if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
         return Err(ApiError::new(400, "API 请求地址必须为 http 或 https 链接"));
     }
@@ -497,10 +497,7 @@ pub(super) fn apply_codex_remote_compaction_v2(
 
 /// 生成 Codex「连接与模型推理」首项 `WebSocket` 的纯开关视图。
 /// 用户要求彻底简化 WebSocket 设置：直接读写 Codex 原生 `supports_websockets`，不做上游探测也不限制本地代理。
-pub(super) fn codex_websocket_view(
-    document: &Value,
-    adapter_read_only: bool,
-) -> Value {
+pub(super) fn codex_websocket_view(document: &Value, adapter_read_only: bool) -> Value {
     let Some(provider_id) = codex_active_provider_id(document)
         .filter(|id| !id.eq_ignore_ascii_case("openai"))
         .filter(|id| document["model_providers"][id].is_object())
@@ -529,10 +526,7 @@ pub(super) fn codex_websocket_view(
 }
 
 /// 写入 Codex 自定义 provider 的 `supports_websockets`，不探测上游、保留原文件注释与无关键。
-pub(super) fn apply_codex_websocket_enabled(
-    text: &str,
-    enabled: bool,
-) -> Result<String, ApiError> {
+pub(super) fn apply_codex_websocket_enabled(text: &str, enabled: bool) -> Result<String, ApiError> {
     let document_json = native_document("codex", text)?;
     let Some(provider_id) = codex_active_provider_id(&document_json)
         .filter(|id| !id.eq_ignore_ascii_case("openai"))
@@ -594,7 +588,9 @@ pub(super) async fn save_instance_preferences_patch(
         .map_err(crate::authorization_error)
 }
 
-pub(super) fn parse_api_models_from_value(value: &Value) -> Result<Vec<InstanceApiModelSpec>, ApiError> {
+pub(super) fn parse_api_models_from_value(
+    value: &Value,
+) -> Result<Vec<InstanceApiModelSpec>, ApiError> {
     let rows = value
         .as_array()
         .filter(|rows| !rows.is_empty() && rows.len() <= MAX_API_MODELS)
@@ -611,7 +607,10 @@ pub(super) fn parse_api_models_from_value(value: &Value) -> Result<Vec<InstanceA
                     && !text.chars().any(char::is_control)
             })
             .ok_or_else(|| {
-                ApiError::new(400, format!("第 {} 行实际请求模型不能为空或包含非法字符", index + 1))
+                ApiError::new(
+                    400,
+                    format!("第 {} 行实际请求模型不能为空或包含非法字符", index + 1),
+                )
             })?;
         if !seen.insert(request.to_lowercase()) {
             return Err(ApiError::new(
@@ -628,12 +627,19 @@ pub(super) fn parse_api_models_from_value(value: &Value) -> Result<Vec<InstanceA
         }
         let context = row["context"]
             .as_u64()
-            .or_else(|| row["context"].as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            .or_else(|| {
+                row["context"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            })
             .filter(|value| (1..=MAX_CONTEXT_WINDOW).contains(value))
             .ok_or_else(|| {
                 ApiError::new(
                     400,
-                    format!("第 {} 行上下文窗口必须为 1～{MAX_CONTEXT_WINDOW} 的正整数", index + 1),
+                    format!(
+                        "第 {} 行上下文窗口必须为 1～{MAX_CONTEXT_WINDOW} 的正整数",
+                        index + 1
+                    ),
                 )
             })?;
         specs.push(InstanceApiModelSpec {
@@ -725,9 +731,7 @@ pub(super) struct ClaudeApiConfigPayload {
 /// 拆分模型 ID 末尾的 `[1m]` 扩展上下文后缀，避免重复拼接 `[1m]`。
 pub(super) fn strip_1m_suffix(raw: &str) -> (&str, bool) {
     let trimmed = raw.trim();
-    if trimmed.len() >= 4
-        && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b"[1m]")
-    {
+    if trimmed.len() >= 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b"[1m]") {
         (trimmed[..trimmed.len() - 4].trim(), true)
     } else {
         (trimmed, false)
@@ -758,7 +762,9 @@ fn validate_common_api_fields(payload: &Value) -> Result<(String, String, String
     Ok((name.to_owned(), url, key.to_owned()))
 }
 
-fn validate_api_payload(payload: &Value) -> Result<(String, String, String, Vec<InstanceApiModelSpec>), ApiError> {
+fn validate_api_payload(
+    payload: &Value,
+) -> Result<(String, String, String, Vec<InstanceApiModelSpec>), ApiError> {
     let (name, url, key) = validate_common_api_fields(payload)?;
     let models = parse_api_models_from_value(&payload["models"])?;
     Ok((name, url, key, models))
@@ -767,12 +773,19 @@ fn validate_api_payload(payload: &Value) -> Result<(String, String, String, Vec<
 /// 校验 Claude 单表合并「模型映射」提交载荷：
 /// 用户要求前 4 行固定为 Sonnet / Opus / Fable / Haiku 原生角色槽位，第 5 行起为可增删自定义行，
 /// 留空档位自动沿用 Sonnet（或首个已填档），全表合并去重写入原生 `modelPicker` 与 `availableModels`。
-fn validate_claude_api_payload(payload: &Value) -> Result<(String, ClaudeApiConfigPayload), ApiError> {
+fn validate_claude_api_payload(
+    payload: &Value,
+) -> Result<(String, ClaudeApiConfigPayload), ApiError> {
     let (name, url, key) = validate_common_api_fields(payload)?;
     let auth_mode = match payload["authMode"].as_str().unwrap_or("auth_token") {
         "auth_token" => "auth_token".to_owned(),
         "api_key" => "api_key".to_owned(),
-        _ => return Err(ApiError::new(400, "Claude 鉴权方式仅支持 auth_token 或 api_key")),
+        _ => {
+            return Err(ApiError::new(
+                400,
+                "Claude 鉴权方式仅支持 auth_token 或 api_key",
+            ));
+        }
     };
     let rows = payload["mappings"]
         .as_array()
@@ -1163,14 +1176,18 @@ pub(super) fn prepare_codex_auth_api_key_bytes(
             } else {
                 let parsed: Value = serde_json::from_str(trimmed)
                     .map_err(|_| ApiError::new(422, "Codex auth.json 格式无效，未覆盖原文件"))?;
-                parsed
-                    .as_object()
-                    .cloned()
-                    .ok_or_else(|| ApiError::new(422, "Codex auth.json 必须为 JSON 对象，未覆盖原文件"))?
+                parsed.as_object().cloned().ok_or_else(|| {
+                    ApiError::new(422, "Codex auth.json 必须为 JSON 对象，未覆盖原文件")
+                })?
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
-        Err(_) => return Err(ApiError::new(500, "读取 Codex auth.json 失败，未覆盖原文件")),
+        Err(_) => {
+            return Err(ApiError::new(
+                500,
+                "读取 Codex auth.json 失败，未覆盖原文件",
+            ));
+        }
     };
     root.insert("OPENAI_API_KEY".to_owned(), json!(api_key));
     if root
@@ -1389,7 +1406,10 @@ async fn api_settings_inner(
     read_only_channel: bool,
 ) -> Result<Value, ApiError> {
     if !state.desktop || device.key_id != crate::desktop::DEVICE_KEY_ID {
-        return Err(ApiError::new(403, "会话实例 API 设置仅限 Elves 本机客户端使用"));
+        return Err(ApiError::new(
+            403,
+            "会话实例 API 设置仅限 Elves 本机客户端使用",
+        ));
     }
     let instance = payload["instanceId"]
         .as_str()
@@ -1438,9 +1458,7 @@ async fn api_settings_inner(
         if payload["expectedRevision"] != config_revision {
             return Err(ApiError::new(409, "实例配置已变化，请重新读取后再保存"));
         }
-        let expected_pref = payload["expectedPreferenceRevision"]
-            .as_str()
-            .unwrap_or("");
+        let expected_pref = payload["expectedPreferenceRevision"].as_str().unwrap_or("");
         if expected_pref != preference_revision {
             return Err(ApiError::new(409, "实例偏好已变化，请重新读取后再保存"));
         }
@@ -1476,7 +1494,11 @@ async fn api_settings_inner(
             )
             .map_err(|failure| ApiError::new(500, format!("生成模型目录失败：{failure}")))?;
             // 原生配置落盘后立即失效运行时缓存，并将唯一 API 方案同步写入 api_profiles（保留原活跃账号为 inactive 不丢失）。
-            state.controller.harness.invalidate_api_config_caches().await;
+            state
+                .controller
+                .harness
+                .invalidate_api_config_caches()
+                .await;
             let updated_doc = native_document("codex", &updated_config).unwrap_or(Value::Null);
             let (_, rc_val) = codex_remote_compaction_v2_row(&updated_doc, false);
             crate::account_profile::sync_codex_api_mode(
@@ -1509,8 +1531,7 @@ async fn api_settings_inner(
             })?;
         } else {
             let (name, claude_cfg) = validate_claude_api_payload(&payload)?;
-            let (change_payload, pref_models, mapping_meta) =
-                resolve_claude_api_plan(&claude_cfg)?;
+            let (change_payload, pref_models, mapping_meta) = resolve_claude_api_plan(&claude_cfg)?;
             let api_name_value = if name.is_empty() {
                 Value::Null
             } else {
@@ -1539,8 +1560,10 @@ async fn api_settings_inner(
                 .await;
             let updated_claude_doc =
                 native_document("claude", &updated_json).unwrap_or(Value::Null);
-            let (_, _, synced_auth_mode, synced_mappings) =
-                read_claude_api_state(&updated_claude_doc, &json!({"apiModels": api_models_value, "claudeMappingMeta": mapping_meta}));
+            let (_, _, synced_auth_mode, synced_mappings) = read_claude_api_state(
+                &updated_claude_doc,
+                &json!({"apiModels": api_models_value, "claudeMappingMeta": mapping_meta}),
+            );
             crate::account_profile::sync_claude_api_mode(
                 directory,
                 instance,
@@ -1862,13 +1885,30 @@ fn login_cli_spec(
         format!("WSL {}", distribution.trim())
     };
     let onboarding = backend == "antigravity" && agy_mode == AgyLoginMode::InteractiveOnboarding;
-    let (args, display_command, brand_label, disable_agy_auto_update, title_action) = match backend {
+    let (args, display_command, brand_label, disable_agy_auto_update, title_action) = match backend
+    {
         "codex" => (vec!["login"], "codex login", "Codex", false, "登录"),
-        "claude" => (vec!["auth", "login"], "claude auth login", "Claude", false, "登录"),
+        "claude" => (
+            vec!["auth", "login"],
+            "claude auth login",
+            "Claude",
+            false,
+            "登录",
+        ),
         "antigravity" => match agy_mode {
-            AgyLoginMode::InteractiveOnboarding => (vec![], "agy", "Antigravity", true, "登录与引导"),
-            AgyLoginMode::TopLevelLogin => (vec!["login"], "agy login", "Antigravity", true, "登录"),
-            AgyLoginMode::AcpLogin => (vec!["acp", "--login"], "agy acp --login", "Antigravity", true, "登录"),
+            AgyLoginMode::InteractiveOnboarding => {
+                (vec![], "agy", "Antigravity", true, "登录与引导")
+            }
+            AgyLoginMode::TopLevelLogin => {
+                (vec!["login"], "agy login", "Antigravity", true, "登录")
+            }
+            AgyLoginMode::AcpLogin => (
+                vec!["acp", "--login"],
+                "agy acp --login",
+                "Antigravity",
+                true,
+                "登录",
+            ),
         },
         _ => return Err(ApiError::new(400, "当前实例不支持终端账号登录")),
     };
@@ -1891,7 +1931,10 @@ struct LoginSignalOutcome {
 /// 解析终端登录结束信号文件（向后兼容纯 `ok` / `fail`，以及成功时附带的 `email=<addr>` 行）。
 /// 仅在状态为 `ok` 时采纳经 `quota_identity::email` 严格校验的邮箱，失败退出码一律丢弃邮箱。
 fn parse_login_signal(content: &str) -> LoginSignalOutcome {
-    let mut lines = content.lines().map(str::trim).filter(|line| !line.is_empty());
+    let mut lines = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
     let Some(status) = lines.next() else {
         return LoginSignalOutcome {
             succeeded: false,
@@ -2218,7 +2261,9 @@ fn render_windows_login_batch_script(
         lines.push(format!(">\"{tmp}\" echo fail"));
         lines.push(format!("move /y \"{tmp}\" \"{sig}\" >nul 2>nul"));
         lines.push("echo.".to_owned());
-        lines.push("echo 登录未完成（退出码 %ELVES_EXIT%），请查看上方输出后按回车键关闭窗口。".to_owned());
+        lines.push(
+            "echo 登录未完成（退出码 %ELVES_EXIT%），请查看上方输出后按回车键关闭窗口。".to_owned(),
+        );
         lines.push("pause".to_owned());
         lines.push("exit /b %ELVES_EXIT%".to_owned());
         lines.push(":elves_ok".to_owned());
@@ -2242,10 +2287,7 @@ fn render_windows_login_batch_script(
 }
 
 #[cfg(windows)]
-fn render_wsl_login_shell_script(
-    spec: &LoginCliSpec,
-    signal_file: Option<&Path>,
-) -> String {
+fn render_wsl_login_shell_script(spec: &LoginCliSpec, signal_file: Option<&Path>) -> String {
     // 使用临时 LF 换行 `.sh` 脚本承载 WSL 登录复合命令，由 `/bin/bash -l -- <script>` 执行：
     // - 与本机临时 `.cmd` 同构，彻底避免 `wt.exe` 二次重拼命令行时未转义内嵌双引号 `"` 导致 `wsl.exe` 拆词截断（如在 `echo ""; if` 处截断报 `if: -c: line 1: unexpected EOF`）；
     // - 严格保留 `-l` 登录环境以继承目标 WSL 用户有效时区与 PATH；Antigravity 同步注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`；
@@ -2401,7 +2443,9 @@ fn render_wsl_login_shell_script(
         lines.push("if command -v python3 >/dev/null 2>&1; then".to_owned());
         lines.push(format!("  email_file='{mnt}.email'"));
         lines.push("  rm -f \"$email_file\" 2>/dev/null || true".to_owned());
-        lines.push(format!("  python3 -c '{py_capture}' \"$email_file\" \"$@\""));
+        lines.push(format!(
+            "  python3 -c '{py_capture}' \"$email_file\" \"$@\""
+        ));
         lines.push("  code=$?".to_owned());
         lines.push("  if [ \"$code\" -eq 0 ] && [ -f \"$email_file\" ]; then".to_owned());
         lines.push("    IFS= read -r login_email < \"$email_file\" || true".to_owned());
@@ -2443,7 +2487,9 @@ fn render_wsl_login_shell_script(
             "  (printf 'fail\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
         ));
     }
-    lines.push("  echo \"登录未完成（退出码 $code），请查看上方输出后按回车键关闭窗口。\"".to_owned());
+    lines.push(
+        "  echo \"登录未完成（退出码 $code），请查看上方输出后按回车键关闭窗口。\"".to_owned(),
+    );
     lines.push("fi".to_owned());
     lines.push("read -r _".to_owned());
     lines.join("\n") + "\n"
@@ -2459,23 +2505,31 @@ fn build_windows_login_launch_request(
     signal_file: Option<&Path>,
     login_script: Option<&Path>,
 ) -> Result<crate::desktop_launch::LaunchRequest, ApiError> {
-    use std::ffi::OsString;
-    use crate::antigravity::agy_update::{AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE};
+    use crate::antigravity::agy_update::{
+        AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE,
+    };
     use crate::desktop_launch::{LaunchAction, LaunchRequest};
     use crate::terminal_launch::{
         BASH_RUN_ARGS_ZERO_DQ, WslBashInvocation, build_wsl_login_exec_args,
         terminal_foreground_policy, terminal_owner_exe_names, windows_cmd_exe, windows_wsl_exe,
         wt_new_tab_prefix,
     };
+    use std::ffi::OsString;
 
     let mut args: Vec<OsString> = Vec::new();
     let (direct_program, current_dir) = if !distribution.trim().is_empty() {
         let dist = distribution.trim();
         let wsl_user = user.trim();
-        if dist.chars().any(|ch| matches!(ch, '"' | ';') || ch.is_control()) {
+        if dist
+            .chars()
+            .any(|ch| matches!(ch, '"' | ';') || ch.is_control())
+        {
             return Err(ApiError::new(400, "WSL 发行版名称包含不支持的字符"));
         }
-        if wsl_user.chars().any(|ch| matches!(ch, '"' | ';') || ch.is_control()) {
+        if wsl_user
+            .chars()
+            .any(|ch| matches!(ch, '"' | ';') || ch.is_control())
+        {
             return Err(ApiError::new(400, "WSL 用户名包含不支持的字符"));
         }
         if spec
@@ -2574,7 +2628,10 @@ fn build_windows_login_launch_request(
                 // 无 wt.exe 且无临时批处理脚本时，直接将目标程序作为 lpFile 交由 ShellExecuteExW / Command 启动，
                 // 避免经过 `cmd.exe "/c" "<含空格路径>"` 触发 `cmd.exe` 去首尾引号缺陷。
                 args.extend(spec.args.iter().map(OsString::from));
-                (std::path::PathBuf::from(&spec.executable), local_home.to_path_buf())
+                (
+                    std::path::PathBuf::from(&spec.executable),
+                    local_home.to_path_buf(),
+                )
             }
         }
     };
@@ -2690,7 +2747,12 @@ pub(super) async fn launch_instance_login(
         }
         // 已引导的 Antigravity 实例在确认 CLI >= 1.5.28 时优先切到官方顶层 `agy login`
         // （内置无头/WSL 粘贴授权码兜底），低版本或版本未知时安全回落 `agy acp --login`。
-        let supports_top_level = match state.controller.antigravity.cached_cli_supports_1_5_28(instance).await {
+        let supports_top_level = match state
+            .controller
+            .antigravity
+            .cached_cli_supports_1_5_28(instance)
+            .await
+        {
             Some(flag) => flag,
             None => match target.antigravity_config.as_ref() {
                 Some(cfg) => matches!(
@@ -2728,7 +2790,8 @@ pub(super) async fn launch_instance_login(
         // 优先使用 state_dir/login-signals；同时校验盘符绝对路径（剥离 `\\?\`）与真实可写性，
         // 若目录只读或路径含不兼容字符则自动回退到系统临时目录。
         let pick_signal_dir = |candidate: std::path::PathBuf| -> Option<std::path::PathBuf> {
-            let normalized = std::path::PathBuf::from(crate::desktop_launch::display_path(&candidate));
+            let normalized =
+                std::path::PathBuf::from(crate::desktop_launch::display_path(&candidate));
             let probe = normalized.join(format!(".write-probe-{}.tmp", uuid::Uuid::new_v4()));
             let usable = if environment.distribution.trim().is_empty() {
                 safe_windows_signal_path(&probe).is_some()
@@ -2763,7 +2826,8 @@ pub(super) async fn launch_instance_login(
                     && !spec.interactive_agy_onboarding
                     && let Some(ref sig_path) = agy_signal_path
                 {
-                    let email_path = std::path::PathBuf::from(format!("{}.email", sig_path.display()));
+                    let email_path =
+                        std::path::PathBuf::from(format!("{}.email", sig_path.display()));
                     let ps1_path = dir.join(format!("login-capture-{}.ps1", uuid::Uuid::new_v4()));
                     if let Ok(ps1_text) = render_windows_login_capture_ps1(&spec, &email_path)
                         && std::fs::write(&ps1_path, ps1_text).is_ok()
@@ -2786,10 +2850,10 @@ pub(super) async fn launch_instance_login(
                 Some(batch_path)
             } else {
                 let shell_path = dir.join(format!("login-{}.sh", uuid::Uuid::new_v4()));
-                let script_text =
-                    render_wsl_login_shell_script(&spec, agy_signal_path.as_deref());
-                std::fs::write(&shell_path, script_text)
-                    .map_err(|error| ApiError::new(500, format!("无法准备登录终端脚本：{error}")))?;
+                let script_text = render_wsl_login_shell_script(&spec, agy_signal_path.as_deref());
+                std::fs::write(&shell_path, script_text).map_err(|error| {
+                    ApiError::new(500, format!("无法准备登录终端脚本：{error}"))
+                })?;
                 Some(shell_path)
             }
         } else {
@@ -2844,14 +2908,13 @@ pub(super) async fn launch_instance_login(
             .as_ref()
             .map(crate::antigravity::agy_update::lease_helper);
 
-        let launch_result = tokio::task::spawn_blocking(move || {
-            crate::desktop_launch::start_visible_app(&request)
-        })
-        .await
-        .map_err(|error| ApiError::new(503, format!("无法打开登录终端：{error}")))
-        .and_then(|res| {
-            res.map_err(|error| ApiError::new(422, format!("无法打开登录终端：{error}")))
-        });
+        let launch_result =
+            tokio::task::spawn_blocking(move || crate::desktop_launch::start_visible_app(&request))
+                .await
+                .map_err(|error| ApiError::new(503, format!("无法打开登录终端：{error}")))
+                .and_then(|res| {
+                    res.map_err(|error| ApiError::new(422, format!("无法打开登录终端：{error}")))
+                });
         let pending = match launch_result {
             Ok(pending) => pending,
             Err(error) => {
@@ -2947,7 +3010,10 @@ pub(super) async fn launch_instance_login(
     {
         Err(ApiError::new(
             422,
-            format!("当前平台暂不支持自动打开终端，请手动执行 {}", spec.display_command),
+            format!(
+                "当前平台暂不支持自动打开终端，请手动执行 {}",
+                spec.display_command
+            ),
         ))
     }
 }
@@ -2968,7 +3034,10 @@ pub(super) async fn logout_instance_account(
         return Err(ApiError::new(400, "当前仅支持 Antigravity 实例退出登录"));
     }
     let Some(agy_cfg) = target.antigravity_config.as_ref() else {
-        return Err(ApiError::new(409, "未检测到当前 Antigravity 实例的可执行配置"));
+        return Err(ApiError::new(
+            409,
+            "未检测到当前 Antigravity 实例的可执行配置",
+        ));
     };
     state
         .controller
@@ -2988,7 +3057,8 @@ mod login_launch_tests {
 
     #[test]
     fn login_cli_spec_maps_each_backend_to_official_command() {
-        let codex = login_cli_spec("codex", r"C:\npm\codex.cmd", "", AgyLoginMode::AcpLogin).unwrap();
+        let codex =
+            login_cli_spec("codex", r"C:\npm\codex.cmd", "", AgyLoginMode::AcpLogin).unwrap();
         assert_eq!(codex.args, vec!["login"]);
         assert_eq!(codex.display_command, "codex login");
         assert!(!codex.disable_agy_auto_update);
@@ -3181,7 +3251,8 @@ mod login_launch_tests {
 
         // 路径规范化与非法字符边界校验（含 \\?\ Verbatim 前缀与 UNC 拦截）
         assert_eq!(
-            windows_path_to_wsl_mnt(Path::new(r"\\?\C:\Users\First Last\.elves\login-1.sh")).as_deref(),
+            windows_path_to_wsl_mnt(Path::new(r"\\?\C:\Users\First Last\.elves\login-1.sh"))
+                .as_deref(),
             Some("/mnt/c/Users/First Last/.elves/login-1.sh")
         );
         assert_eq!(
@@ -3189,7 +3260,10 @@ mod login_launch_tests {
             Some(r"C:\Users\中文\.elves\login-1.cmd")
         );
         assert!(safe_windows_signal_path(Path::new(r"\\server\share\login-1.cmd")).is_none());
-        assert!(safe_windows_signal_path(Path::new(r"relative\login-1.cmd")).is_none(), "相对路径不得用作登录信号/脚本路径");
+        assert!(
+            safe_windows_signal_path(Path::new(r"relative\login-1.cmd")).is_none(),
+            "相对路径不得用作登录信号/脚本路径"
+        );
         assert!(windows_path_to_wsl_mnt(Path::new(r"C:\Users\bad'name\login-1.sh")).is_none());
 
         let req = build_windows_login_launch_request(
@@ -3202,7 +3276,12 @@ mod login_launch_tests {
             Some(Path::new(r"C:\Users\dev\.elves\login-signals\login-1.sh")),
         )
         .unwrap();
-        let crate::desktop_launch::LaunchAction::Executable { args, escape_wt_semicolon, .. } = req.action else {
+        let crate::desktop_launch::LaunchAction::Executable {
+            args,
+            escape_wt_semicolon,
+            ..
+        } = req.action
+        else {
             panic!("expected Executable action");
         };
         assert!(escape_wt_semicolon);
@@ -3213,7 +3292,11 @@ mod login_launch_tests {
             }),
             "经 wt.exe 启动 WSL 临时脚本时参数不得含双引号或分号，避免二次拆词截断"
         );
-        let joined = args.iter().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let joined = args
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(joined.contains(
             "--distribution wsl-elves-us --user elves-test --cd ~ --exec /bin/bash -l -- /mnt/c/Users/dev/.elves/login-signals/login-1.sh /home/elves-test/.local/bin/agy acp --login"
         ));
@@ -3238,12 +3321,16 @@ mod login_launch_tests {
             panic!("expected Executable action");
         };
         assert!(!wsl_no_wt_escape);
-        assert!(wsl_no_wt_args
-            .iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(" ")
-            .contains("--exec /bin/bash -l -- /mnt/c/Users/dev/.elves/login-signals/login-1.sh"));
+        assert!(
+            wsl_no_wt_args
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(
+                    "--exec /bin/bash -l -- /mnt/c/Users/dev/.elves/login-signals/login-1.sh"
+                )
+        );
 
         // 无 signal_dir 时的真实兜底路径（signal_file 与 login_script 均为 None）
         let req_fallback = build_windows_login_launch_request(
@@ -3256,11 +3343,17 @@ mod login_launch_tests {
             None,
         )
         .unwrap();
-        let crate::desktop_launch::LaunchAction::Executable { args: fallback_args, .. } = req_fallback.action else {
+        let crate::desktop_launch::LaunchAction::Executable {
+            args: fallback_args,
+            ..
+        } = req_fallback.action
+        else {
             panic!("expected Executable action");
         };
         assert!(
-            fallback_args.iter().all(|arg| !arg.to_string_lossy().contains('"')),
+            fallback_args
+                .iter()
+                .all(|arg| !arg.to_string_lossy().contains('"')),
             "WSL 兜底内联脚本经 wt.exe 传递时也不得含双引号"
         );
         let fallback_joined = fallback_args
@@ -3281,18 +3374,50 @@ mod login_launch_tests {
             AgyLoginMode::AcpLogin,
         )
         .unwrap();
-        assert!(build_windows_login_launch_request(
-            &bad_exec, "wsl-elves-us", "elves-test", Path::new(r"C:\Users\dev"), None, None, None
-        ).is_err());
-        assert!(build_windows_login_launch_request(
-            &agy_wsl, "wsl;bad", "elves-test", Path::new(r"C:\Users\dev"), None, None, None
-        ).is_err());
-        assert!(build_windows_login_launch_request(
-            &agy_wsl, "wsl-elves-us", "bad\"user", Path::new(r"C:\Users\dev"), None, None, None
-        ).is_err());
+        assert!(
+            build_windows_login_launch_request(
+                &bad_exec,
+                "wsl-elves-us",
+                "elves-test",
+                Path::new(r"C:\Users\dev"),
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            build_windows_login_launch_request(
+                &agy_wsl,
+                "wsl;bad",
+                "elves-test",
+                Path::new(r"C:\Users\dev"),
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            build_windows_login_launch_request(
+                &agy_wsl,
+                "wsl-elves-us",
+                "bad\"user",
+                Path::new(r"C:\Users\dev"),
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
 
-        let codex_local =
-            login_cli_spec("codex", r"C:\Users\dev\codex.cmd", "", AgyLoginMode::AcpLogin).unwrap();
+        let codex_local = login_cli_spec(
+            "codex",
+            r"C:\Users\dev\codex.cmd",
+            "",
+            AgyLoginMode::AcpLogin,
+        )
+        .unwrap();
         let batch_script = render_windows_login_batch_script(&codex_local, None, None).unwrap();
         assert!(batch_script.contains("setlocal DisableDelayedExpansion"));
         assert!(batch_script.contains(r#"call "C:\Users\dev\codex.cmd" login"#));
@@ -3310,7 +3435,10 @@ mod login_launch_tests {
             Path::new(r"C:\Users\dev\.elves\login-signals\agy-2.done.email"),
         )
         .unwrap();
-        assert!(agy_ps1.starts_with('\u{FEFF}'), "Windows PowerShell 5.1 临时脚本须带 UTF-8 BOM");
+        assert!(
+            agy_ps1.starts_with('\u{FEFF}'),
+            "Windows PowerShell 5.1 临时脚本须带 UTF-8 BOM"
+        );
         assert!(agy_ps1.contains("$psi.RedirectStandardInput = $false"));
         assert!(agy_ps1.contains("logged in as"));
         assert!(agy_ps1.contains("signed in as"));
@@ -3328,9 +3456,18 @@ mod login_launch_tests {
         assert!(agy_batch.contains("if not exist \"C:\\Users\\dev\\.elves\\login-signals\\agy-2.done.email\" goto :elves_ok_move"));
         assert!(agy_batch.contains("echo fail"));
         // 本机 Antigravity 缺少批处理脚本时必须拒绝裸启，防止遗漏 AGY_CLI_DISABLE_AUTO_UPDATE=true
-        assert!(build_windows_login_launch_request(
-            &agy_local, "", "", Path::new(r"C:\Users\dev"), Some(Path::new(r"C:\Apps\wt.exe")), None, None
-        ).is_err());
+        assert!(
+            build_windows_login_launch_request(
+                &agy_local,
+                "",
+                "",
+                Path::new(r"C:\Users\dev"),
+                Some(Path::new(r"C:\Apps\wt.exe")),
+                None,
+                None
+            )
+            .is_err()
+        );
         // 有 wt.exe 时的本机 .cmd 路径
         let req_local_wt = build_windows_login_launch_request(
             &agy_local,
@@ -3338,20 +3475,31 @@ mod login_launch_tests {
             "",
             Path::new(r"C:\Users\First Last"),
             Some(Path::new(r"C:\Apps\wt.exe")),
-            Some(Path::new(r"C:\Users\First Last\.elves\login-signals\agy-2.done")),
-            Some(Path::new(r"C:\Users\First Last\.elves\login-signals\login-2.cmd")),
+            Some(Path::new(
+                r"C:\Users\First Last\.elves\login-signals\agy-2.done",
+            )),
+            Some(Path::new(
+                r"C:\Users\First Last\.elves\login-signals\login-2.cmd",
+            )),
         )
         .unwrap();
-        let crate::desktop_launch::LaunchAction::Executable { args: local_wt_args, escape_wt_semicolon: local_wt_escape, .. } = req_local_wt.action else {
+        let crate::desktop_launch::LaunchAction::Executable {
+            args: local_wt_args,
+            escape_wt_semicolon: local_wt_escape,
+            ..
+        } = req_local_wt.action
+        else {
             panic!("expected Executable action");
         };
         assert!(local_wt_escape);
-        assert!(local_wt_args
-            .iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(" ")
-            .contains(r"/c C:\Users\First Last\.elves\login-signals\login-2.cmd"));
+        assert!(
+            local_wt_args
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(r"/c C:\Users\First Last\.elves\login-signals\login-2.cmd")
+        );
         let req_local = build_windows_login_launch_request(
             &codex_local,
             "",
@@ -3359,13 +3507,23 @@ mod login_launch_tests {
             Path::new(r"C:\Users\First Last"),
             None,
             None,
-            Some(Path::new(r"C:\Users\First Last\.elves\login-signals\login-1.cmd")),
+            Some(Path::new(
+                r"C:\Users\First Last\.elves\login-signals\login-1.cmd",
+            )),
         )
         .unwrap();
-        let crate::desktop_launch::LaunchAction::Executable { program: local_prog, args: local_args, .. } = req_local.action else {
+        let crate::desktop_launch::LaunchAction::Executable {
+            program: local_prog,
+            args: local_args,
+            ..
+        } = req_local.action
+        else {
             panic!("expected Executable action");
         };
-        assert_eq!(local_prog, Path::new(r"C:\Users\First Last\.elves\login-signals\login-1.cmd"));
+        assert_eq!(
+            local_prog,
+            Path::new(r"C:\Users\First Last\.elves\login-signals\login-1.cmd")
+        );
         assert!(local_args.is_empty());
         // 无 wt.exe 且无临时批处理脚本时，含空格可执行路径直启不经 cmd.exe /c，避免去引号缺陷
         let codex_space = login_cli_spec(
@@ -3393,7 +3551,10 @@ mod login_launch_tests {
         else {
             panic!("expected Executable action");
         };
-        assert_eq!(fallback_prog, Path::new(r"C:\Program Files\Codex\codex.cmd"));
+        assert_eq!(
+            fallback_prog,
+            Path::new(r"C:\Program Files\Codex\codex.cmd")
+        );
         assert_eq!(
             fallback_local_args
                 .iter()
@@ -3412,7 +3573,9 @@ mod login_launch_tests {
         .unwrap();
         let agy_local_onboard_batch = render_windows_login_batch_script(
             &agy_local_onboard,
-            Some(Path::new(r"C:\Users\dev\.elves\login-signals\agy-onboard.done")),
+            Some(Path::new(
+                r"C:\Users\dev\.elves\login-signals\agy-onboard.done",
+            )),
             Some(ps1_path),
         )
         .unwrap();
@@ -3432,7 +3595,9 @@ mod login_launch_tests {
         .unwrap();
         let agy_wsl_onboard_shell = render_wsl_login_shell_script(
             &agy_wsl_onboard,
-            Some(Path::new(r"C:\Users\dev\.elves\login-signals\agy-onboard.done")),
+            Some(Path::new(
+                r"C:\Users\dev\.elves\login-signals\agy-onboard.done",
+            )),
         );
         assert!(!agy_wsl_onboard_shell.contains('\r'));
         assert!(agy_wsl_onboard_shell.contains("export AGY_CLI_DISABLE_AUTO_UPDATE=true"));

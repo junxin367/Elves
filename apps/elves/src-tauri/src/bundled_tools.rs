@@ -119,7 +119,9 @@ pub fn prepare(state_directory: &Path) -> anyhow::Result<PathBuf> {
     let stamp_path = directory.join(READY_STAMP);
     regular_target(&stamp_path)?;
     if let Ok(mut temporary) = tempfile::NamedTempFile::new_in(&directory)
-        && temporary.write_all(expected_ready_stamp().as_bytes()).is_ok()
+        && temporary
+            .write_all(expected_ready_stamp().as_bytes())
+            .is_ok()
     {
         let _ = temporary.persist(&stamp_path);
     }

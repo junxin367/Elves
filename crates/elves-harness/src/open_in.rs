@@ -333,9 +333,9 @@ fn application_for(
             let session = cli_session.filter(|session| session.backend == backend)?;
             let executable = match &session.launch {
                 CliSessionLaunch::Wsl { .. } => windows::find_application("wsl", root)?,
-                CliSessionLaunch::Local { executable } => {
-                    (executable.is_absolute() && executable.is_file()).then(|| executable.clone())?
-                }
+                CliSessionLaunch::Local { executable } => (executable.is_absolute()
+                    && executable.is_file())
+                .then(|| executable.clone())?,
             };
             Some(Application {
                 target: spec.id,
@@ -346,25 +346,21 @@ fn application_for(
                 file: None,
             })
         }
-        TargetKind::Standard => windows::find_application(spec.id, root).map(|executable| {
-            Application {
+        TargetKind::Standard => {
+            windows::find_application(spec.id, root).map(|executable| Application {
                 target: spec.id,
                 label: spec.label,
                 executable,
                 wsl_shell: None,
                 cli_session: None,
                 file: None,
-            }
-        }),
+            })
+        }
     }
 }
 
 #[cfg(not(windows))]
-fn applications(
-    _: &Path,
-    _: Option<&WslShellContext>,
-    _: Option<&CliSession>,
-) -> Vec<Application> {
+fn applications(_: &Path, _: Option<&WslShellContext>, _: Option<&CliSession>) -> Vec<Application> {
     Vec::new()
 }
 
@@ -500,7 +496,11 @@ async fn cli_session(
     Ok(session)
 }
 
-fn build_file_target_entries(apps: Vec<Application>, is_text_like: bool, default_file: Option<&Path>) -> Vec<Value> {
+fn build_file_target_entries(
+    apps: Vec<Application>,
+    is_text_like: bool,
+    default_file: Option<&Path>,
+) -> Vec<Value> {
     let mut targets: Vec<Value> = if is_text_like {
         apps.into_iter()
             .filter(|app| {
@@ -660,7 +660,10 @@ fn validate_open_agy_onboarding(payload: &Value) -> Result<&str, ApiError> {
         return Err(ApiError::new(400, "缺少 Antigravity 会话标识"));
     };
     if !crate::antigravity::Antigravity::owns_id(thread_id) {
-        return Err(ApiError::new(400, "仅 Antigravity 会话支持打开首次引导终端"));
+        return Err(ApiError::new(
+            400,
+            "仅 Antigravity 会话支持打开首次引导终端",
+        ));
     }
     if crate::antigravity::Antigravity::is_subagent_id(thread_id) {
         return Err(ApiError::new(400, "子智能体会话不支持打开首次引导终端"));
@@ -677,7 +680,10 @@ pub(super) async fn open_agy_onboarding(
 ) -> Result<Response, ApiError> {
     let device = super::authorized(&state, &headers).await?;
     if !available(&state, &device) {
-        return Err(ApiError::new(403, "仅 Elves 本机客户端支持打开 Antigravity 引导终端"));
+        return Err(ApiError::new(
+            403,
+            "仅 Elves 本机客户端支持打开 Antigravity 引导终端",
+        ));
     }
     let authorization = state
         .controller
@@ -775,8 +781,7 @@ pub(super) async fn dispatch(
         let target_spec_ref = target_spec(target);
         let needs_cli_session =
             target_spec_ref.is_some_and(|spec| matches!(spec.kind, TargetKind::SessionCli(_)));
-        let needs_wsl_shell =
-            target_spec_ref.is_some_and(|spec| spec.kind == TargetKind::WslShell);
+        let needs_wsl_shell = target_spec_ref.is_some_and(|spec| spec.kind == TargetKind::WslShell);
         let target_label = target_spec_ref.map_or("终端", |spec| spec.label);
         let wsl_shell = needs_wsl_shell
             .then(|| wsl_shell_context(&identity, &metadata))
@@ -790,9 +795,7 @@ pub(super) async fn dispatch(
             (None, None)
         };
         let mut release = false;
-        if needs_cli_session
-            && let Some(occupancy) = occupancy
-        {
+        if needs_cli_session && let Some(occupancy) = occupancy {
             // 用户要求：已被其他应用打开的会话不能抢占；Elves 自己占用时必须先经用户确认再关闭，旧网页不带确认也不会被静默释放。
             let is_claude = cli_session
                 .as_ref()
@@ -837,7 +840,13 @@ pub(super) async fn dispatch(
                 .as_ref()
                 .map_or("codex", |session| session.backend);
             match backend {
-                "claude" => state.controller.claude.release_for_terminal(thread_id).await,
+                "claude" => {
+                    state
+                        .controller
+                        .claude
+                        .release_for_terminal(thread_id)
+                        .await
+                }
                 "antigravity" => {
                     state
                         .controller
@@ -880,10 +889,9 @@ pub(super) async fn dispatch(
                     application.file = file;
                     start_launch(&application, &root)
                 }
-                None => start_default_file(
-                    &root,
-                    file.as_ref().ok_or_else(default_app_requires_file)?,
-                ),
+                None => {
+                    start_default_file(&root, file.as_ref().ok_or_else(default_app_requires_file)?)
+                }
             }
             .map_err(anyhow::Error::from)
         })?;
@@ -1110,8 +1118,18 @@ mod tests {
             ],
             "文本文件仅保留文本编辑器与紧随 VS Code 后的 Default app，去除 File Explorer 与仓库/终端工具"
         );
-        for excluded in ["fileManager", "githubDesktop", "gitBash", "cmder", "powershell", "wsl"] {
-            assert!(!text_ids.contains(&excluded), "文件打开方式不应包含 {excluded}");
+        for excluded in [
+            "fileManager",
+            "githubDesktop",
+            "gitBash",
+            "cmder",
+            "powershell",
+            "wsl",
+        ] {
+            assert!(
+                !text_ids.contains(&excluded),
+                "文件打开方式不应包含 {excluded}"
+            );
         }
 
         // 无 VS Code 时 Default app 置于首项
@@ -1126,7 +1144,13 @@ mod tests {
             .collect();
         assert_eq!(
             no_vscode_ids,
-            vec![DEFAULT_FILE_APP, "visualStudio", "intellij", "sublimeText", "rider"]
+            vec![
+                DEFAULT_FILE_APP,
+                "visualStudio",
+                "intellij",
+                "sublimeText",
+                "rider"
+            ]
         );
 
         // 非文本文件仅保留 Default app

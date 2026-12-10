@@ -177,7 +177,12 @@ impl RelayRotationSelector {
             return self.select_next_request();
         };
         if let Some(relay_id) = self.conversation_assignments.get(&conversation_id) {
-            if self.aggregate.members.iter().any(|m| &m.relay_id == relay_id) {
+            if self
+                .aggregate
+                .members
+                .iter()
+                .any(|m| &m.relay_id == relay_id)
+            {
                 return relay_id.clone();
             }
         }
@@ -230,7 +235,10 @@ pub fn select_relay_for_request(
     let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let needs_new_selector = guard
         .as_ref()
-        .map(|selector| selector.aggregate.id != effective.id || selector.aggregate.strategy != effective.strategy)
+        .map(|selector| {
+            selector.aggregate.id != effective.id
+                || selector.aggregate.strategy != effective.strategy
+        })
         .unwrap_or(true);
     if needs_new_selector {
         *guard = Some(RelayRotationSelector::from_settings(settings)?);
@@ -382,9 +390,11 @@ fn effective_usable_aggregate_for(
         usable_members.push(member.clone());
     }
     if usable_members.is_empty() {
-        return Err(first_error.unwrap_or_else(|| SelectionError::EmptyAggregateMembers {
-            aggregate_id: aggregate.id.clone(),
-        }));
+        return Err(
+            first_error.unwrap_or_else(|| SelectionError::EmptyAggregateMembers {
+                aggregate_id: aggregate.id.clone(),
+            }),
+        );
     }
     let mut effective = aggregate.clone();
     effective.members = usable_members;

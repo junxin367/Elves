@@ -19,10 +19,10 @@ use crate::gateway::ir::{
     build_web_search_fallback_arguments, clamp_reasoning_effort_for_model,
     combine_namespace_description, decode_server_content_envelope,
     decode_thinking_signature_envelope, encode_server_content_envelope,
-    encode_thinking_signature_envelope, format_sse_frame, generate_id,
-    is_builtin_proxy_tool_type, is_local_encrypted_content, is_openai_reasoning_model,
-    is_web_search_tool_type, lookup_gemini_thought_signature, normalized_model_slug,
-    parse_tool_args_object, safe_openai_call_id,
+    encode_thinking_signature_envelope, format_sse_frame, generate_id, is_builtin_proxy_tool_type,
+    is_local_encrypted_content, is_openai_reasoning_model, is_web_search_tool_type,
+    lookup_gemini_thought_signature, normalized_model_slug, parse_tool_args_object,
+    safe_openai_call_id,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
 
@@ -91,7 +91,11 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
                         item.get("arguments")
                             .and_then(Value::as_str)
                             .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                            .and_then(|v| v.get("query").and_then(Value::as_str).map(ToOwned::to_owned))
+                            .and_then(|v| {
+                                v.get("query")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                            })
                             .as_deref()
                             .map(|_| "")
                     });
@@ -245,7 +249,10 @@ fn decode_responses_tool_choice(
                 "none" => return Ok(Some(IrToolChoice::None)),
                 "required" => return Ok(Some(IrToolChoice::Required)),
                 "allowed_tools" => {
-                    let allowed = map.get("allowed_tools").and_then(Value::as_object).unwrap_or(map);
+                    let allowed = map
+                        .get("allowed_tools")
+                        .and_then(Value::as_object)
+                        .unwrap_or(map);
                     let mode = allowed
                         .get("mode")
                         .and_then(Value::as_str)
@@ -329,13 +336,7 @@ fn resolve_tool_choice_target(target: &Value, catalog: &ToolCatalog) -> Option<S
 
 fn dedupe_decoded_tools(tools: &mut Vec<IrTool>) {
     let mut seen: HashSet<(String, Option<String>, String)> = HashSet::new();
-    tools.retain(|t| {
-        seen.insert((
-            t.tool_type.clone(),
-            t.namespace.clone(),
-            t.name.clone(),
-        ))
-    });
+    tools.retain(|t| seen.insert((t.tool_type.clone(), t.namespace.clone(), t.name.clone())));
 }
 
 fn decode_responses_tool(
@@ -585,10 +586,8 @@ fn decode_responses_tool(
 }
 
 fn merge_namespace_description(ns_desc: Option<&str>, tool_desc: Option<&str>) -> Option<String> {
-    let combined = combine_namespace_description(
-        ns_desc.unwrap_or_default(),
-        tool_desc.unwrap_or_default(),
-    );
+    let combined =
+        combine_namespace_description(ns_desc.unwrap_or_default(), tool_desc.unwrap_or_default());
     (!combined.is_empty()).then_some(combined)
 }
 
@@ -791,10 +790,7 @@ fn decode_input_items(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let raw_name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
                 let ns = item.get("namespace").and_then(Value::as_str);
                 let name = catalog
                     .resolve_alias(ns, raw_name)
@@ -836,10 +832,7 @@ fn decode_input_items(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let raw_name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
                 let ns = item.get("namespace").and_then(Value::as_str);
                 let name = catalog
                     .resolve_alias(ns, raw_name)
@@ -977,10 +970,7 @@ fn decode_input_items(
                 );
             }
             _ => {
-                let role_str = item
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("user");
+                let role_str = item.get("role").and_then(Value::as_str).unwrap_or("user");
                 let role = match role_str {
                     "system" => IrRole::System,
                     "developer" => IrRole::Developer,
@@ -1077,7 +1067,9 @@ fn decode_responses_input_file(item: &Value) -> anyhow::Result<(DocumentSource, 
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty())
     {
-        anyhow::bail!("跨协议请求不支持 OpenAI 平台专属 file_id 文件引用，请改传 file_data 或 file_url");
+        anyhow::bail!(
+            "跨协议请求不支持 OpenAI 平台专属 file_id 文件引用，请改传 file_data 或 file_url"
+        );
     }
     anyhow::bail!("input_file 缺少有效的 file_data 或 file_url");
 }
@@ -1107,8 +1099,7 @@ fn decode_message_content(content: Option<&Value>) -> anyhow::Result<Vec<IrPart>
                         let url = item
                             .get("image_url")
                             .and_then(|v| {
-                                v.as_str()
-                                    .or_else(|| v.get("url").and_then(Value::as_str))
+                                v.as_str().or_else(|| v.get("url").and_then(Value::as_str))
                             })
                             .or_else(|| item.get("url").and_then(Value::as_str));
                         if let Some(url) = url.filter(|s| !s.trim().is_empty()) {
@@ -1160,8 +1151,7 @@ fn decode_tool_output_content(output: Option<&Value>) -> anyhow::Result<Vec<IrTo
                         let url = item
                             .get("image_url")
                             .and_then(|v| {
-                                v.as_str()
-                                    .or_else(|| v.get("url").and_then(Value::as_str))
+                                v.as_str().or_else(|| v.get("url").and_then(Value::as_str))
                             })
                             .or_else(|| item.get("url").and_then(Value::as_str));
                         if let Some(url) = url.filter(|s| !s.trim().is_empty()) {
@@ -1442,8 +1432,11 @@ pub fn encode_request(req: &IrRequest) -> Value {
         .is_some_and(|e| !e.trim().is_empty() && !e.eq_ignore_ascii_case("none"));
     if reasoning_enabled {
         let effort = req.reasoning_effort.as_deref().unwrap_or("medium").trim();
-        let clamped =
-            clamp_reasoning_effort_for_model(&req.model, effort, UpstreamResponseProtocol::Responses);
+        let clamped = clamp_reasoning_effort_for_model(
+            &req.model,
+            effort,
+            UpstreamResponseProtocol::Responses,
+        );
         obj.insert(
             "reasoning".into(),
             json!({"effort": clamped, "summary": "auto"}),
@@ -1980,9 +1973,7 @@ fn build_responses_tool_call_item(
     }
 
     let entry = catalog.entry(alias);
-    let orig_name = entry
-        .map(|e| e.original_name.as_str())
-        .unwrap_or(alias);
+    let orig_name = entry.map(|e| e.original_name.as_str()).unwrap_or(alias);
     let namespace = entry.and_then(|e| e.namespace.as_deref());
     let is_custom = entry.is_some_and(|e| e.is_custom);
     let is_collaboration = entry.is_some_and(|e| e.is_collaboration);
@@ -2089,10 +2080,7 @@ pub fn encode_responses_usage(usage: &IrUsage) -> Value {
 
     let mut root = Map::new();
     root.insert("input_tokens".into(), json!(usage.input_tokens));
-    root.insert(
-        "input_tokens_details".into(),
-        Value::Object(input_details),
-    );
+    root.insert("input_tokens_details".into(), Value::Object(input_details));
     root.insert("output_tokens".into(), json!(usage.output_tokens));
     root.insert(
         "output_tokens_details".into(),
@@ -3277,7 +3265,14 @@ impl ResponsesStreamEncoder {
                     IrStopReason::MaxTokens | IrStopReason::ContentFilter
                 );
                 self.close_reasoning(&mut out);
-                self.close_message(if is_truncated { "incomplete" } else { "completed" }, &mut out);
+                self.close_message(
+                    if is_truncated {
+                        "incomplete"
+                    } else {
+                        "completed"
+                    },
+                    &mut out,
+                );
 
                 if is_truncated {
                     // 截断响应绝不发布半截工具调用，并清理尚未确认的残留工具项。

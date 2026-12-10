@@ -78,8 +78,8 @@ fn resolve_skill_dir_allow_root_link(dir: &Path) -> Result<PathBuf, SkillError> 
             .ok_or_else(|| SkillError::new(404, "Skill 链接目标无效或已失效"))?;
         let canonical = fs::canonicalize(&target)
             .map_err(|_| SkillError::new(404, "Skill 链接目标目录不存在（断链）"))?;
-        let target_meta = fs::metadata(&canonical)
-            .map_err(|_| SkillError::new(404, "Skill 链接目标不可访问"))?;
+        let target_meta =
+            fs::metadata(&canonical).map_err(|_| SkillError::new(404, "Skill 链接目标不可访问"))?;
         if !target_meta.is_dir() {
             return Err(SkillError::new(403, "Skill 链接目标不是目录"));
         }
@@ -100,8 +100,8 @@ fn walk_fingerprint_dir(
     files: &mut BTreeMap<String, (PathBuf, u64, u128)>,
     total_bytes: &mut u64,
 ) -> Result<(), SkillError> {
-    let entries = fs::read_dir(current)
-        .map_err(|_| SkillError::new(503, "无法枚举 Skill 目录内容"))?;
+    let entries =
+        fs::read_dir(current).map_err(|_| SkillError::new(503, "无法枚举 Skill 目录内容"))?;
     let mut children: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -160,8 +160,9 @@ pub(crate) fn summarize_dir_allow_root_link(
     let mut total_bytes: u64 = 0;
     walk_fingerprint_dir(&resolved, "", &mut files, &mut total_bytes)?;
 
-    let Some((skill_md_size, skill_md_mtime_ns)) =
-        files.get("SKILL.md").map(|(_, size, mtime)| (*size, *mtime))
+    let Some((skill_md_size, skill_md_mtime_ns)) = files
+        .get("SKILL.md")
+        .map(|(_, size, mtime)| (*size, *mtime))
     else {
         return Err(SkillError::new(422, "Skill 目录缺少必需的 SKILL.md 文件"));
     };
@@ -194,8 +195,8 @@ pub(crate) fn summarize_dir_allow_root_link(
     for (rel, (path, _, _)) in &files {
         let base = rel.rsplit('/').next().unwrap_or(rel);
         if rel == "SKILL.md" {
-            let bytes = fs::read(path)
-                .map_err(|_| SkillError::new(503, "无法读取 Skill 文件 SKILL.md"))?;
+            let bytes =
+                fs::read(path).map_err(|_| SkillError::new(503, "无法读取 Skill 文件 SKILL.md"))?;
             if bytes.len() > MAX_SKILL_MD_BYTES {
                 return Err(SkillError::new(413, "SKILL.md 超过 64 KiB 上限"));
             }
@@ -303,7 +304,10 @@ pub(crate) fn canonical_skills_root(
     if let Some(base) = directories::BaseDirs::new() {
         return Ok(base.home_dir().join(".agents").join("skills"));
     }
-    Err(SkillError::new(503, "无法解析本机用户主目录以定位 ~/.agents/skills"))
+    Err(SkillError::new(
+        503,
+        "无法解析本机用户主目录以定位 ~/.agents/skills",
+    ))
 }
 
 pub(crate) fn skill_dir(canonical_root: &Path, id: &str) -> PathBuf {
@@ -423,7 +427,12 @@ pub(crate) fn scan_canonical_store_with_paths(
         .map_err(|_| SkillError::new(403, "无法枚举 ~/.agents/skills 源目录"))?;
     let mut children: Vec<(String, PathBuf)> = read_dir
         .flatten()
-        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
         .collect();
     children.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -496,31 +505,33 @@ where
     let state_dir_owned = state_dir.to_path_buf();
     let canonical_owned = canonical_root.to_path_buf();
     let expected_owned = expected_revision.to_owned();
-    let result = permit.commit(move || -> anyhow::Result<Result<(T, SkillRegistryDocument, String), SkillError>> {
-        let _lock = match lock_registry(&state_dir_owned) {
-            Ok(lock) => lock,
-            Err(err) => return Ok(Err(err)),
-        };
-        let (doc, current_rev) = match scan_canonical_store(&canonical_owned) {
-            Ok(pair) => pair,
-            Err(err) => return Ok(Err(err)),
-        };
-        if expected_owned.is_empty() || current_rev != expected_owned {
-            return Ok(Err(SkillError::revision_conflict(
-                None,
-                "~/.agents/skills 源目录已被其他操作更新，请重新读取核对后再保存",
-            )));
-        }
-        let value = match mutate(&doc, &canonical_owned) {
-            Ok(v) => v,
-            Err(err) => return Ok(Err(err)),
-        };
-        let (doc_after, rev_after) = match scan_canonical_store(&canonical_owned) {
-            Ok(pair) => pair,
-            Err(err) => return Ok(Err(err)),
-        };
-        Ok(Ok((value, doc_after, rev_after)))
-    });
+    let result = permit.commit(
+        move || -> anyhow::Result<Result<(T, SkillRegistryDocument, String), SkillError>> {
+            let _lock = match lock_registry(&state_dir_owned) {
+                Ok(lock) => lock,
+                Err(err) => return Ok(Err(err)),
+            };
+            let (doc, current_rev) = match scan_canonical_store(&canonical_owned) {
+                Ok(pair) => pair,
+                Err(err) => return Ok(Err(err)),
+            };
+            if expected_owned.is_empty() || current_rev != expected_owned {
+                return Ok(Err(SkillError::revision_conflict(
+                    None,
+                    "~/.agents/skills 源目录已被其他操作更新，请重新读取核对后再保存",
+                )));
+            }
+            let value = match mutate(&doc, &canonical_owned) {
+                Ok(v) => v,
+                Err(err) => return Ok(Err(err)),
+            };
+            let (doc_after, rev_after) = match scan_canonical_store(&canonical_owned) {
+                Ok(pair) => pair,
+                Err(err) => return Ok(Err(err)),
+            };
+            Ok(Ok((value, doc_after, rev_after)))
+        },
+    );
     match result {
         Ok(inner) => inner,
         Err(err) => Err(super::super::authorization_error(err).into()),
@@ -528,13 +539,13 @@ where
 }
 
 /* ============================================================================
-   规范 Skill 目录树读写与安全原子替换
-   ============================================================================ */
+规范 Skill 目录树读写与安全原子替换
+============================================================================ */
 
 /// 递归读取指定 Skill 实体目录包（顶层与内部均拒绝符号链接/重解析点）。
 pub(crate) fn read_dir_bundle(dir: &Path) -> Result<SkillBundle, SkillError> {
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|_| SkillError::new(404, "未找到指定的 Skill 目录"))?;
+    let meta =
+        fs::symlink_metadata(dir).map_err(|_| SkillError::new(404, "未找到指定的 Skill 目录"))?;
     if is_link_or_reparse(dir) || !meta.is_dir() {
         return Err(SkillError::new(
             403,
@@ -557,8 +568,8 @@ pub(crate) fn read_dir_bundle_allow_root_link(dir: &Path) -> Result<SkillBundle,
             .ok_or_else(|| SkillError::new(404, "Skill 链接目标无效或已失效"))?;
         let canonical = fs::canonicalize(&target)
             .map_err(|_| SkillError::new(404, "Skill 链接目标目录不存在（断链）"))?;
-        let target_meta = fs::metadata(&canonical)
-            .map_err(|_| SkillError::new(404, "Skill 链接目标不可访问"))?;
+        let target_meta =
+            fs::metadata(&canonical).map_err(|_| SkillError::new(404, "Skill 链接目标不可访问"))?;
         if !target_meta.is_dir() {
             return Err(SkillError::new(403, "Skill 链接目标不是目录"));
         }
@@ -585,8 +596,8 @@ fn walk_bundle_dir(
     files: &mut BTreeMap<String, Vec<u8>>,
     total_bytes: &mut usize,
 ) -> Result<(), SkillError> {
-    let entries = fs::read_dir(current)
-        .map_err(|_| SkillError::new(503, "无法枚举 Skill 目录内容"))?;
+    let entries =
+        fs::read_dir(current).map_err(|_| SkillError::new(503, "无法枚举 Skill 目录内容"))?;
     let mut children: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -727,7 +738,10 @@ fn write_skill_md_in_place(dir: &Path, bytes: &[u8]) -> Result<(), SkillError> {
     if let Ok(meta) = fs::symlink_metadata(&target)
         && (is_link_or_reparse(&target) || !meta.is_file())
     {
-        return Err(SkillError::new(403, "SKILL.md 为符号链接或非普通文件，已拒绝覆写"));
+        return Err(SkillError::new(
+            403,
+            "SKILL.md 为符号链接或非普通文件，已拒绝覆写",
+        ));
     }
     crate::settings::atomic_write(&target, bytes)
         .map_err(|_| SkillError::new(503, "保存 SKILL.md 失败"))?;

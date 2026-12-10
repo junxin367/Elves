@@ -376,17 +376,24 @@ pub(super) fn recent_updates(turns: &mut [Value], checkpoints: &[Checkpoint]) ->
         })
         .collect();
     let mut changed = Vec::new();
-    merge_evidence(turns, fresh, |index, item| changed.push((index, item.clone())));
-    changed.into_iter().map(|(index, mut item)| {
-        let turn = &turns[index];
-        if let Some(items) = turn["items"].as_array() {
-            // 与历史投影共用同一个插入位置，只随事件发下一个正文 ID，不复制整轮回复。
-            let at = insertion_index(items, &item);
-            item["beforeItemId"] = items[at..].iter().find(|i| !i["nativeCheckpointStep"].is_u64())
-                .map_or(Value::Null, |i| i["id"].clone());
-        }
-        json!({"turnId":turn["id"],"item":item})
-    }).collect()
+    merge_evidence(turns, fresh, |index, item| {
+        changed.push((index, item.clone()))
+    });
+    changed
+        .into_iter()
+        .map(|(index, mut item)| {
+            let turn = &turns[index];
+            if let Some(items) = turn["items"].as_array() {
+                // 与历史投影共用同一个插入位置，只随事件发下一个正文 ID，不复制整轮回复。
+                let at = insertion_index(items, &item);
+                item["beforeItemId"] = items[at..]
+                    .iter()
+                    .find(|i| !i["nativeCheckpointStep"].is_u64())
+                    .map_or(Value::Null, |i| i["id"].clone());
+            }
+            json!({"turnId":turn["id"],"item":item})
+        })
+        .collect()
 }
 
 fn merge_evidence<'a>(
@@ -397,17 +404,18 @@ fn merge_evidence<'a>(
     let mut changed = false;
     for cp in checkpoints {
         // 已从转录导入的条目按原生步骤和时间对齐，不重复生成，也不移动任何已有消息。
-        if let Some((index,item)) = turns
-            .iter_mut().enumerate()
-            .filter(|(_,t)| {
+        if let Some((index, item)) = turns
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, t)| {
                 t["_agyInheritedHistory"] != true
                     && t["id"]
                         .as_str()
                         .is_some_and(|id| id.starts_with("agy-local-"))
             })
-            .filter_map(|(index,t)| Some((index,t.get_mut("items")?.as_array_mut()?)))
-            .flat_map(|(index,items)| items.iter_mut().map(move |i| (index,i)))
-            .find(|(_,i)| {
+            .filter_map(|(index, t)| Some((index, t.get_mut("items")?.as_array_mut()?)))
+            .flat_map(|(index, items)| items.iter_mut().map(move |i| (index, i)))
+            .find(|(_, i)| {
                 i["id"] == cp.item["id"]
                     && i["type"] == "contextCompaction"
                     && i["recordedAtMs"]
@@ -416,7 +424,10 @@ fn merge_evidence<'a>(
                         == Some(cp.at)
             })
         {
-            if replace_checkpoint(item, cp, None) { changed = true; on_change(index, item); }
+            if replace_checkpoint(item, cp, None) {
+                changed = true;
+                on_change(index, item);
+            }
             continue;
         }
         let mut matches = turns
@@ -438,7 +449,10 @@ fn merge_evidence<'a>(
         }
         let events = turn["_agyCheckpoints"].as_array_mut().unwrap();
         if let Some(old) = events.iter_mut().find(|i| i["id"] == cp.item["id"]) {
-            if replace_checkpoint(old, cp, observed_duration) { changed = true; on_change(index, old); }
+            if replace_checkpoint(old, cp, observed_duration) {
+                changed = true;
+                on_change(index, old);
+            }
         } else {
             let mut item = cp.item();
             if let Some(ms) = observed_duration
@@ -523,10 +537,18 @@ fn local_step(id: &str) -> Option<u64> {
 fn insertion_index(items: &[Value], event: &Value) -> usize {
     let step = event["nativeCheckpointStep"].as_u64().unwrap_or(0);
     let at = event["recordedAtMs"].as_u64().unwrap_or(0);
-    items.iter().position(|i| {
-        if let Some(native) = i["id"].as_str().and_then(local_step) { return native > step; }
-        i["startedAtMs"].as_u64().or_else(|| i["sentAtMs"].as_u64()).is_some_and(|ms| ms / 1000 > at / 1000)
-    }).unwrap_or(items.len())
+    items
+        .iter()
+        .position(|i| {
+            if let Some(native) = i["id"].as_str().and_then(local_step) {
+                return native > step;
+            }
+            i["startedAtMs"]
+                .as_u64()
+                .or_else(|| i["sentAtMs"].as_u64())
+                .is_some_and(|ms| ms / 1000 > at / 1000)
+        })
+        .unwrap_or(items.len())
 }
 
 pub(super) fn display(turn: &mut Value) {
@@ -541,8 +563,10 @@ pub(super) fn display(turn: &mut Value) {
     };
     events.sort_by_key(|e| e["nativeCheckpointStep"].as_u64());
     for event in events.iter() {
-        if !event["nativeCheckpointStep"].is_u64() || !event["recordedAtMs"].is_u64()
-            || items.iter().any(|i| i["id"] == event["id"]) {
+        if !event["nativeCheckpointStep"].is_u64()
+            || !event["recordedAtMs"].is_u64()
+            || items.iter().any(|i| i["id"] == event["id"])
+        {
             continue;
         }
         // 原生导入项有步骤号，托管 ACP 项有接收时间；同秒不倒置已显示的项。没有后项时就停在当前位置。

@@ -6,9 +6,6 @@
 
 mod picker;
 
-use picker::{
-    Candidate, Evidence, Focus, PickerInspection, PickerScreenDiag, Target,
-};
 use super::acp::EnvConfig;
 #[cfg(windows)]
 use super::quota_tui::ProcessJob;
@@ -19,6 +16,7 @@ use super::quota_tui::{
 };
 use anyhow::{Context, bail, ensure};
 use base64::Engine;
+use picker::{Candidate, Evidence, Focus, PickerInspection, PickerScreenDiag, Target};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -168,7 +166,8 @@ fn log_rewind_event(
             detail.insert(key, value);
         }
     }
-    let _ = crate::diagnostic_log::append_diagnostic_log("antigravity.rewind", Value::Object(detail));
+    let _ =
+        crate::diagnostic_log::append_diagnostic_log("antigravity.rewind", Value::Object(detail));
 }
 
 /// 记录 `/rewind` 进入 PTY 前的准备阶段耗时与目标文本结构摘要（仅计数与毫秒耗时，不含正文）。
@@ -186,7 +185,10 @@ pub(super) fn log_rewind_preflight(
 ) {
     let target = Target::new(expected_text);
     let mut extra = serde_json::Map::new();
-    extra.insert("prepareMs".into(), json!(prepare_elapsed.as_millis() as u64));
+    extra.insert(
+        "prepareMs".into(),
+        json!(prepare_elapsed.as_millis() as u64),
+    );
     extra.insert(
         "discoverLockWaitMs".into(),
         json!(discover_lock_elapsed.as_millis() as u64),
@@ -203,7 +205,10 @@ pub(super) fn log_rewind_preflight(
         extra.insert("beforeTranscriptBytes".into(), json!(len));
     }
     extra.insert("targetTextChars".into(), json!(target.text_chars()));
-    extra.insert("targetFirstLineChars".into(), json!(target.first_line_chars()));
+    extra.insert(
+        "targetFirstLineChars".into(),
+        json!(target.first_line_chars()),
+    );
     extra.insert(
         "targetLineCount".into(),
         json!(expected_text.lines().count()),
@@ -249,7 +254,10 @@ fn pty_delta_json(start: PtyOutputStats, end: PtyOutputStats, now: Instant) -> V
     map.insert("totalChunks".into(), json!(end.total_chunks));
     map.insert(
         "cursorPosQueries".into(),
-        json!(end.cursor_pos_queries.saturating_sub(start.cursor_pos_queries)),
+        json!(
+            end.cursor_pos_queries
+                .saturating_sub(start.cursor_pos_queries)
+        ),
     );
     if let Some(last) = end.last_chunk_at {
         map.insert(
@@ -272,13 +280,22 @@ fn screen_diag_json(diag: &PickerScreenDiag, cursor: (u16, u16)) -> Value {
     );
     map.insert("isSplashOnly".into(), json!(diag.is_splash_only));
     map.insert("hasRewindCmd".into(), json!(diag.has_rewind_cmd));
-    map.insert("hasStatuslineMarker".into(), json!(diag.has_statusline_marker));
+    map.insert(
+        "hasStatuslineMarker".into(),
+        json!(diag.has_statusline_marker),
+    );
     map.insert("hasHeaderAnywhere".into(), json!(diag.has_header_anywhere));
     map.insert("hasFooter".into(), json!(diag.has_footer));
     map.insert("hasEnterSelect".into(), json!(diag.has_enter_select));
     map.insert("hasEscCancel".into(), json!(diag.has_esc_cancel));
-    map.insert("hasCurrentAnywhere".into(), json!(diag.has_current_anywhere));
-    map.insert("hasSelectedCurrent".into(), json!(diag.has_selected_current));
+    map.insert(
+        "hasCurrentAnywhere".into(),
+        json!(diag.has_current_anywhere),
+    );
+    map.insert(
+        "hasSelectedCurrent".into(),
+        json!(diag.has_selected_current),
+    );
     map.insert(
         "hasSelectedCurrentChevron".into(),
         json!(diag.has_selected_current_chevron),
@@ -379,32 +396,29 @@ fn run_blocking(
     occupancy_lease: Option<super::OwnedSessionLease>,
 ) -> anyhow::Result<RewindOutcome> {
     let start_at = Instant::now();
-    let terminal = match RewindTerminal::start(
-        config,
-        thread_id,
-        native_id,
-        occupancy_lease,
-        |directory| build_command(config, native_id, cwd, linux_cwd, directory),
-    ) {
-        Ok(terminal) => terminal,
-        Err(err) => {
-            // start 失败时直接丢弃 pty_ready，通知并行预热任务取消且不启动 agy acp 进程。
-            drop(pty_ready);
-            log_rewind_event(
-                config,
-                thread_id,
-                native_id,
-                "pty_start",
-                Some("failed"),
-                Some(start_at.elapsed()),
-                None,
-                Some("启动 AGY /rewind 后台终端失败"),
-                None,
-                None,
-            );
-            return Err(err);
-        }
-    };
+    let terminal =
+        match RewindTerminal::start(config, thread_id, native_id, occupancy_lease, |directory| {
+            build_command(config, native_id, cwd, linux_cwd, directory)
+        }) {
+            Ok(terminal) => terminal,
+            Err(err) => {
+                // start 失败时直接丢弃 pty_ready，通知并行预热任务取消且不启动 agy acp 进程。
+                drop(pty_ready);
+                log_rewind_event(
+                    config,
+                    thread_id,
+                    native_id,
+                    "pty_start",
+                    Some("failed"),
+                    Some(start_at.elapsed()),
+                    None,
+                    Some("启动 AGY /rewind 后台终端失败"),
+                    None,
+                    None,
+                );
+                return Err(err);
+            }
+        };
     let mut ready_extra = serde_json::Map::new();
     ready_extra.insert("usesNativeSink".into(), json!(terminal.uses_native_sink));
     log_rewind_event(
@@ -1189,7 +1203,15 @@ impl RewindTerminal {
         reader_handling: Option<&'static str>,
         error_summary: Option<&'static str>,
     ) {
-        self.log_phase_detail(phase, outcome, elapsed, reader_handling, error_summary, None, None);
+        self.log_phase_detail(
+            phase,
+            outcome,
+            elapsed,
+            reader_handling,
+            error_summary,
+            None,
+            None,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1270,7 +1292,9 @@ impl RewindTerminal {
             let bytes_since_start = stats.total_bytes.saturating_sub(initial_stats.total_bytes);
             let quiet_for = stats
                 .last_chunk_at
-                .map_or(HISTORY_STREAM_QUIET_WINDOW, |t| now.saturating_duration_since(t));
+                .map_or(HISTORY_STREAM_QUIET_WINDOW, |t| {
+                    now.saturating_duration_since(t)
+                });
             if is_splash || !has_bar || bytes_since_start >= 1024 {
                 saw_splash_or_burst = true;
             }
@@ -1376,7 +1400,9 @@ impl RewindTerminal {
             let now = Instant::now();
             let quiet_for = stats
                 .last_chunk_at
-                .map_or(HISTORY_STREAM_QUIET_WINDOW, |t| now.saturating_duration_since(t));
+                .map_or(HISTORY_STREAM_QUIET_WINDOW, |t| {
+                    now.saturating_duration_since(t)
+                });
             if wait_started.elapsed() >= min_wait
                 && !inspection.diag.is_splash_only
                 && picker::is_picker_closed_to_prompt(&inspection.diag)
@@ -1454,7 +1480,10 @@ impl RewindTerminal {
                 extra.insert("redrawn".into(), json!(redrawn));
                 extra.insert("reopenAttempts".into(), json!(reopen_attempts));
                 extra.insert("reopenReasons".into(), json!(reopen_reasons));
-                extra.insert("pty".into(), pty_delta_json(pty_start, self.output_stats(), now));
+                extra.insert(
+                    "pty".into(),
+                    pty_delta_json(pty_start, self.output_stats(), now),
+                );
                 extra.insert("screen".into(), screen_diag_json(&inspection.diag, cursor));
                 self.log_phase_detail(
                     phase,
@@ -1530,7 +1559,10 @@ impl RewindTerminal {
                 extra.insert("evidenceDetail".into(), json!(evidence_detail));
                 extra.insert("candidate".into(), candidate_diag_json(&row));
                 extra.insert("targetTextChars".into(), json!(target.text_chars()));
-                extra.insert("targetFirstLineChars".into(), json!(target.first_line_chars()));
+                extra.insert(
+                    "targetFirstLineChars".into(),
+                    json!(target.first_line_chars()),
+                );
                 extra.insert("polls".into(), json!(polls));
                 extra.insert("observedChanges".into(), json!(observed_changes));
                 extra.insert("redrawn".into(), json!(redrawn));
@@ -1642,7 +1674,10 @@ impl RewindTerminal {
                 let mut extra = serde_json::Map::new();
                 extra.insert("expectedFocus".into(), json!(focus.as_str()));
                 extra.insert("targetTextChars".into(), json!(target.text_chars()));
-                extra.insert("targetFirstLineChars".into(), json!(target.first_line_chars()));
+                extra.insert(
+                    "targetFirstLineChars".into(),
+                    json!(target.first_line_chars()),
+                );
                 extra.insert("settled".into(), json!(settled));
                 extra.insert(
                     "stableForMs".into(),
@@ -1680,7 +1715,10 @@ impl RewindTerminal {
                 extra.insert("confirmedMismatch".into(), json!(confirmed_mismatch));
                 extra.insert("pty".into(), pty_delta_json(pty_start, final_stats, now));
                 if let Some(rs) = redraw_pty_start {
-                    extra.insert("ptyAfterRedraw".into(), pty_delta_json(rs, final_stats, now));
+                    extra.insert(
+                        "ptyAfterRedraw".into(),
+                        pty_delta_json(rs, final_stats, now),
+                    );
                 }
                 extra.insert(
                     "history".into(),
@@ -1698,10 +1736,7 @@ impl RewindTerminal {
                         "bestStage": best_stage,
                     }),
                 );
-                extra.insert(
-                    "screen".into(),
-                    screen_diag_json(&final_diag, final_cursor),
-                );
+                extra.insert("screen".into(), screen_diag_json(&final_diag, final_cursor));
                 extra.insert(
                     "plainFlags".into(),
                     json!({
@@ -2274,8 +2309,18 @@ pub(super) fn strip_ansi(bytes: &[u8]) -> String {
                         if ('@'..='~').contains(&c) {
                             if matches!(
                                 c,
-                                'C' | 'H' | 'f' | 'G' | 'a' | 'd' | 'e' | 'E' | 'F' | 'A' | 'B'
-                                    | 'D' | 'X'
+                                'C' | 'H'
+                                    | 'f'
+                                    | 'G'
+                                    | 'a'
+                                    | 'd'
+                                    | 'e'
+                                    | 'E'
+                                    | 'F'
+                                    | 'A'
+                                    | 'B'
+                                    | 'D'
+                                    | 'X'
                             ) {
                                 plain.push(' ');
                             }
@@ -2420,9 +2465,9 @@ pub(crate) fn onboarding_display_command(config: &EnvConfig) -> String {
         exe
     };
     let linux_safe = !target_exe.is_empty()
-        && target_exe.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+')
-        });
+        && target_exe
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'));
     if linux_safe {
         parts.push(target_exe.to_owned());
     } else if !has_unsafe_host_shell_meta(target_exe) && !target_exe.contains('\\') {
@@ -2531,20 +2576,49 @@ mod tests {
 
     #[test]
     fn accepts_idle_and_reviewing_as_rewind_ready_agent_states() {
-        assert!(is_rewind_ready_agent_state(&json!({ "agent_state": "idle" })));
-        assert!(is_rewind_ready_agent_state(&json!({ "agent_state": "reviewing" })));
-        assert!(!is_rewind_ready_agent_state(&json!({ "agent_state": "working" })));
-        assert!(!is_rewind_ready_agent_state(&json!({ "agent_state": "authenticating" })));
+        assert!(is_rewind_ready_agent_state(
+            &json!({ "agent_state": "idle" })
+        ));
+        assert!(is_rewind_ready_agent_state(
+            &json!({ "agent_state": "reviewing" })
+        ));
+        assert!(!is_rewind_ready_agent_state(
+            &json!({ "agent_state": "working" })
+        ));
+        assert!(!is_rewind_ready_agent_state(
+            &json!({ "agent_state": "authenticating" })
+        ));
         assert!(!is_rewind_ready_agent_state(&json!({})));
 
-        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "idle" })), "idle");
-        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "reviewing" })), "reviewing");
-        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "working" })), "working");
-        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "authenticating" })), "authenticating");
-        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "initializing" })), "initializing");
-        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "" })), "missing");
+        assert_eq!(
+            sanitized_agent_state(&json!({ "agent_state": "idle" })),
+            "idle"
+        );
+        assert_eq!(
+            sanitized_agent_state(&json!({ "agent_state": "reviewing" })),
+            "reviewing"
+        );
+        assert_eq!(
+            sanitized_agent_state(&json!({ "agent_state": "working" })),
+            "working"
+        );
+        assert_eq!(
+            sanitized_agent_state(&json!({ "agent_state": "authenticating" })),
+            "authenticating"
+        );
+        assert_eq!(
+            sanitized_agent_state(&json!({ "agent_state": "initializing" })),
+            "initializing"
+        );
+        assert_eq!(
+            sanitized_agent_state(&json!({ "agent_state": "" })),
+            "missing"
+        );
         assert_eq!(sanitized_agent_state(&json!({})), "missing");
-        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "unexpected_custom" })), "other");
+        assert_eq!(
+            sanitized_agent_state(&json!({ "agent_state": "unexpected_custom" })),
+            "other"
+        );
     }
 
     #[test]
@@ -2615,9 +2689,11 @@ mod tests {
 
         let target = "Overwrite probe.txt with exact text v2";
         let wrong = "Remember codeword ALPHA-111.";
-        let panel = |row, current| format!(
-            "Rewind Conversation\n  {wrong} (7m ago)\n{row} {target} ... (6m ago) · 1 file changed +1 -1\n{current} (current)\nKeyboard: ↑/↓ Navigate  enter Select  esc Cancel"
-        );
+        let panel = |row, current| {
+            format!(
+                "Rewind Conversation\n  {wrong} (7m ago)\n{row} {target} ... (6m ago) · 1 file changed +1 -1\n{current} (current)\nKeyboard: ↑/↓ Navigate  enter Select  esc Cancel"
+            )
+        };
         let opened = panel(" ", ">");
         let opened_row = Candidate::read(&opened).unwrap();
         assert_eq!(opened_row.focus, Focus::Current);
@@ -2638,8 +2714,11 @@ mod tests {
         // 历史对话正文包含 `Rewind Conversation` / `> (current)` 时，只要末尾已重绘主输入区横线与状态栏，应正常判为完成。
         let history_mentions_picker_then_prompt = "Rewind Conversation > (current) enter Select esc Cancel\n────────────\n> Overwrite probe.txt with exact text v2\n────────────\nelves-rewind";
         assert!(!is_rewind_picker_open(history_mentions_picker_then_prompt));
-        assert!(is_rewind_completed_prompt(history_mentions_picker_then_prompt));
-        let after_enter = "────────────\n> Overwrite probe.txt with exact text v2\n────────────\nelves-rewind";
+        assert!(is_rewind_completed_prompt(
+            history_mentions_picker_then_prompt
+        ));
+        let after_enter =
+            "────────────\n> Overwrite probe.txt with exact text v2\n────────────\nelves-rewind";
         assert!(is_rewind_completed_prompt(after_enter));
         // ConPTY 光标定位可能在横线字符间插入空白，去空白后仍应准确识别完成态与未关闭面板。
         let spaced_after_enter = "─ ─ ─ ─ ─ ─\n> Overwrite probe.txt\n─ ─ ─ ─ ─ ─\nelves-rewind";
@@ -2773,7 +2852,14 @@ mod tests {
             let panel = test_panel(selected, &original).replace('\n', "\r\n");
             output.process(panel.as_bytes());
             let row = Candidate::read(&output.screen.screen().contents()).unwrap();
-            assert_eq!(row.focus, if selected { Focus::Last } else { Focus::Current });
+            assert_eq!(
+                row.focus,
+                if selected {
+                    Focus::Last
+                } else {
+                    Focus::Current
+                }
+            );
             assert_eq!(target.compare(&row), Evidence::Matches);
             let summary = Candidate::read(&test_panel(selected, "核对长消息")).unwrap();
             assert_eq!(target.compare(&summary), Evidence::Matches);
@@ -2927,7 +3013,10 @@ if ($k.Key -eq 'Enter') {
             None,
         )
         .unwrap();
-        assert_eq!(direct.command, r"C:\Elves\elves.exe --agy-statusline-sink quota");
+        assert_eq!(
+            direct.command,
+            r"C:\Elves\elves.exe --agy-statusline-sink quota"
+        );
         assert!(direct.prepend_path_dir.is_none());
         assert!(!direct.command.contains('"'));
 
@@ -3013,9 +3102,14 @@ if ($k.Key -eq 'Enter') {
             executable: fake_exe.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        let (local_cmd, _) =
-            build_command(&local_cfg, "11111111-1111-1111-1111-111111111111", "", "", dir.path())
-                .unwrap();
+        let (local_cmd, _) = build_command(
+            &local_cfg,
+            "11111111-1111-1111-1111-111111111111",
+            "",
+            "",
+            dir.path(),
+        )
+        .unwrap();
         assert_eq!(
             local_cmd.get_env(AGY_DISABLE_AUTO_UPDATE_ENV),
             Some(std::ffi::OsStr::new(AGY_DISABLE_AUTO_UPDATE_VALUE))
@@ -3035,12 +3129,10 @@ if ($k.Key -eq 'Enter') {
                 dir.path(),
             )
             .unwrap();
-            assert!(
-                wsl_cmd
-                    .get_argv()
-                    .iter()
-                    .any(|arg| arg.to_string_lossy().contains("export AGY_CLI_DISABLE_AUTO_UPDATE=true;"))
-            );
+            assert!(wsl_cmd.get_argv().iter().any(|arg| {
+                arg.to_string_lossy()
+                    .contains("export AGY_CLI_DISABLE_AUTO_UPDATE=true;")
+            }));
         }
     }
 
@@ -3165,7 +3257,10 @@ Keyboard: ↑/↓ Navigate  enter Select  esc Cancel";
         assert_eq!(insp.diag.age_rows, 3);
         let row = insp.candidate.expect("Dec 4 条目应被正确单独切分");
         assert!(row.has_age());
-        assert_eq!(Target::new("继续").compare_detailed(&row), (Evidence::Matches, "exact_text"));
+        assert_eq!(
+            Target::new("继续").compare_detailed(&row),
+            (Evidence::Matches, "exact_text")
+        );
 
         for date_tag in ["(Nov 26)", "(Dec 3, 2025)", "(2026-12-03)", "(yesterday)"] {
             let panel = format!(

@@ -560,9 +560,7 @@ pub(crate) fn read_session(
     }
     if let Some(allowed) = allowed_turns {
         candidates.retain(|turn| {
-            turn == current_turn
-                || fallback_turn == Some(turn.as_str())
-                || allowed.contains(turn)
+            turn == current_turn || fallback_turn == Some(turn.as_str()) || allowed.contains(turn)
         });
     }
     if let Some(excluded) = excluded_turns {
@@ -737,7 +735,10 @@ mod tests {
         assert_eq!(m["requestDurationMs"], 4100.0);
         assert_eq!(m["timedOutputTokens"], 140);
         assert_eq!(m["requestTimingSource"], "mixed");
-        assert!(m.get("avgFirstTokenMs").is_none(), "混合来源缺客户端首字时不冒充整批平均首字");
+        assert!(
+            m.get("avgFirstTokenMs").is_none(),
+            "混合来源缺客户端首字时不冒充整批平均首字"
+        );
         combine(
             client,
             BTreeMap::from([
@@ -766,7 +767,17 @@ mod tests {
             params![T, "turn-1", "req-2", "resp-2", 200i64, 2_000_000i64],
         ).unwrap();
         // 单轮有效时同样输出平均速度
-        let single = read_session(dir.path(), dir.path(), T, "turn-1", None, None, None, None, None);
+        let single = read_session(
+            dir.path(),
+            dir.path(),
+            T,
+            "turn-1",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         let mut single_val = json!({});
         single.current.as_ref().unwrap().apply(&mut single_val);
         single.session_avg.apply(&mut single_val);

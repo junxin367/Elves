@@ -317,7 +317,10 @@ pub async fn handle_downstream_websocket(
                 body,
             } => {
                 if (200..300).contains(&status) {
-                    if content_type.to_ascii_lowercase().contains("text/event-stream") {
+                    if content_type
+                        .to_ascii_lowercase()
+                        .contains("text/event-stream")
+                    {
                         // 兼容 2xx Buffered SSE 响应（例如本地压缩或 Claude wait-for-user），
                         // 按 SSE 逐帧转发为 WS 事件并同步更新 held_turns，避免误按单 JSON 解析报 502。
                         if forward_buffered_sse_to_ws(
@@ -417,7 +420,13 @@ pub async fn handle_downstream_websocket(
                         if let Some(out) = val.get("output").and_then(Value::as_array) {
                             combined.extend(out.iter().cloned());
                         }
-                        push_held_turn(&mut held_turns, HeldTurn { id, items: combined });
+                        push_held_turn(
+                            &mut held_turns,
+                            HeldTurn {
+                                id,
+                                items: combined,
+                            },
+                        );
                     }
                     if socket
                         .send(Message::Text(
@@ -594,7 +603,13 @@ pub async fn handle_downstream_websocket(
                 } else if let Some(id) = completed_id.filter(|s| !s.is_empty()) {
                     let mut combined = full_input_items;
                     combined.extend(turn_output_items);
-                    push_held_turn(&mut held_turns, HeldTurn { id, items: combined });
+                    push_held_turn(
+                        &mut held_turns,
+                        HeldTurn {
+                            id,
+                            items: combined,
+                        },
+                    );
                 }
             }
         }
@@ -660,7 +675,13 @@ async fn forward_buffered_sse_to_ws(
     if let Some(id) = completed_id.filter(|s| !s.is_empty()) {
         let mut combined = full_input_items;
         combined.extend(turn_output_items);
-        push_held_turn(held_turns, HeldTurn { id, items: combined });
+        push_held_turn(
+            held_turns,
+            HeldTurn {
+                id,
+                items: combined,
+            },
+        );
     }
     false
 }
@@ -686,7 +707,10 @@ async fn forward_sse_frame_to_ws(
     };
 
     // 若上游 SSE 将事件类型写在 `event:` 而 JSON 内部漏了 `type`，自动补齐。
-    if !map.get("type").is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
+    if !map
+        .get("type")
+        .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+    {
         if let Some(ev) = event_name.map(str::trim).filter(|s| !s.is_empty()) {
             map.insert("type".to_string(), Value::String(ev.to_string()));
         }
@@ -724,10 +748,7 @@ async fn forward_sse_frame_to_ws(
         }
         // 中转未单独发 `response.output_item.done` 时，从 `response.completed.response.output` 兜底收集助手历史。
         if turn_output_items.is_empty() {
-            if let Some(arr) = val
-                .pointer("/response/output")
-                .and_then(Value::as_array)
-            {
+            if let Some(arr) = val.pointer("/response/output").and_then(Value::as_array) {
                 turn_output_items.extend(arr.iter().cloned());
             }
         }
@@ -1051,9 +1072,10 @@ mod tests {
             let _ = axum::serve(ws_listener, app).await;
         });
 
-        let (mut client, _) = connect_async(format!("ws://127.0.0.1:{}/v1/responses", ws_addr.port()))
-            .await
-            .unwrap();
+        let (mut client, _) =
+            connect_async(format!("ws://127.0.0.1:{}/v1/responses", ws_addr.port()))
+                .await
+                .unwrap();
 
         // 1) 下游 WS 触发本地压缩，应按 SSE 逐帧返回 completed 且不报 502。
         client
@@ -1163,10 +1185,9 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let (mut client, _) =
-            connect_async(format!("ws://127.0.0.1:{}/buffered-sse", addr.port()))
-                .await
-                .unwrap();
+        let (mut client, _) = connect_async(format!("ws://127.0.0.1:{}/buffered-sse", addr.port()))
+            .await
+            .unwrap();
         let frames = read_ws_turn_frames(&mut client).await;
         assert!(frames.iter().all(|f| f["type"] != "error"));
         assert_eq!(frames.last().unwrap()["type"], "response.completed");
@@ -1327,9 +1348,7 @@ mod tests {
             .await
             .unwrap();
         let warmup_frames = read_ws_turn_frames(&mut client).await;
-        let warmup_id = warmup_frames
-            .last()
-            .unwrap()["response"]["id"]
+        let warmup_id = warmup_frames.last().unwrap()["response"]["id"]
             .as_str()
             .unwrap()
             .to_string();
@@ -1352,10 +1371,12 @@ mod tests {
         let terminal = cmp_frames.last().unwrap();
         assert_eq!(terminal["type"], "response.completed");
         assert_eq!(terminal["response"]["output"][0]["type"], "compaction");
-        assert!(terminal["response"]["output"][0]["encrypted_content"]
-            .as_str()
-            .unwrap()
-            .contains("单对象触发摘要"));
+        assert!(
+            terminal["response"]["output"][0]["encrypted_content"]
+                .as_str()
+                .unwrap()
+                .contains("单对象触发摘要")
+        );
 
         let (upstream_path, upstream_body) = req_rx.await.unwrap();
         assert_eq!(upstream_path, "/v1/messages");

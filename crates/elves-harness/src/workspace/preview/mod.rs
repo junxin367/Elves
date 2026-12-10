@@ -154,12 +154,7 @@ fn file_content_from_side_bytes(
     log: bool,
     bytes: Vec<u8>,
 ) -> Result<Value, ApiError> {
-    file_content_from_side(
-        root,
-        path,
-        log,
-        Side::regular(size, bytes, false, None),
-    )
+    file_content_from_side(root, path, log, Side::regular(size, bytes, false, None))
 }
 
 fn is_valid_utf16_bom_bytes(bytes: &[u8]) -> bool {
@@ -227,9 +222,7 @@ fn disk_is_valid_text(
         let bytes = read_all_bytes(file, size)?;
         return Ok(log_preview_text(&bytes, false).is_some());
     }
-    if prefix.contains(&0)
-        || std::str::from_utf8(prefix).is_err_and(|e| e.error_len().is_some())
-    {
+    if prefix.contains(&0) || std::str::from_utf8(prefix).is_err_and(|e| e.error_len().is_some()) {
         return Ok(false);
     }
     if size <= SAMPLE as u64 {
@@ -319,7 +312,10 @@ fn classify_disk_file(
             admission: formats::zip_admission(file, size),
         });
     }
-    if matches!(ext, "xlsx" | "xlsm" | "xltx" | "ods" | "docx" | "odt" | "pptx") {
+    if matches!(
+        ext,
+        "xlsx" | "xlsm" | "xltx" | "ods" | "docx" | "odt" | "pptx"
+    ) {
         return Ok(DiskFileClass::Office {
             admission: formats::zip_admission(file, size),
         });
@@ -399,7 +395,10 @@ fn classify_disk_file(
     Ok(DiskFileClass::TextLike { is_html, text })
 }
 
-pub(crate) fn probe_disk_file(file: &mut File, path: &str) -> Result<DiskFileCapabilities, ApiError> {
+pub(crate) fn probe_disk_file(
+    file: &mut File,
+    path: &str,
+) -> Result<DiskFileCapabilities, ApiError> {
     let size = file.metadata().map_err(io_error)?.len();
     let prefix = sample(file, size)?;
     let ext = Path::new(path)
@@ -501,94 +500,93 @@ fn inspect(root: &Path, path: &str, w: &Window, desktop: bool) -> Result<Value, 
         .unwrap_or("")
         .to_ascii_lowercase();
     let delimited = matches!(ext.as_str(), "csv" | "tsv");
-    let mut result =
-        if delimited && (w.representation.as_deref() == Some("text") || w.direction.is_some()) {
-            let enc = text::encoding(&prefix)
-                .ok_or_else(|| ApiError::new(422, "表格不是可识别的文本编码"))?;
-            text::window(&mut file, size, enc, &ext, w)?
-        } else {
-            match classify_disk_file(&mut file, path, size, &prefix, &ext, ClassifyMode::Inspect)? {
-                DiskFileClass::Media { mime } => {
-                    let mut value = json!({"kind":"media","mime":mime});
-                    // 用户要求文件打开视频时读取视频真实信息并按真实宽高比例显示（而非默认横屏 16:9）；
-                    // 仅按容器元数据偏移解析尺寸与时长，不读取整段视频正文。
-                    if mime.starts_with("video/")
-                        && let Some(meta) = media::probe_video_metadata(&mut file, size, mime)
-                    {
-                        value["width"] = json!(meta.width);
-                        value["height"] = json!(meta.height);
-                        if let Some(duration) = meta.duration {
-                            value["duration"] = json!(duration);
-                        }
-                    }
-                    value
-                }
-                DiskFileClass::MediaUnsupported => {
-                    formats::unsupported("音视频格式无法识别或文件已损坏")
-                }
-                DiskFileClass::Raster { mime, probe } => {
-                    formats::render_raster(&mut file, size, mime, probe, desktop)?
-                }
-                DiskFileClass::RasterInvalid => {
-                    formats::unsupported("文件内容不是受支持的 PNG、JPEG、GIF、WebP 或 ICO 图片")
-                }
-                DiskFileClass::Svg {
-                    oversized, bytes, ..
-                } => {
-                    if oversized {
-                        formats::unsupported("SVG 超出安全校验预算，未作为图像加载")
-                    } else {
-                        file_content_from_side_bytes(
-                            root,
-                            path,
-                            size,
-                            false,
-                            bytes.unwrap_or_default(),
-                        )?
+    let mut result = if delimited
+        && (w.representation.as_deref() == Some("text") || w.direction.is_some())
+    {
+        let enc = text::encoding(&prefix)
+            .ok_or_else(|| ApiError::new(422, "表格不是可识别的文本编码"))?;
+        text::window(&mut file, size, enc, &ext, w)?
+    } else {
+        match classify_disk_file(&mut file, path, size, &prefix, &ext, ClassifyMode::Inspect)? {
+            DiskFileClass::Media { mime } => {
+                let mut value = json!({"kind":"media","mime":mime});
+                // 用户要求文件打开视频时读取视频真实信息并按真实宽高比例显示（而非默认横屏 16:9）；
+                // 仅按容器元数据偏移解析尺寸与时长，不读取整段视频正文。
+                if mime.starts_with("video/")
+                    && let Some(meta) = media::probe_video_metadata(&mut file, size, mime)
+                {
+                    value["width"] = json!(meta.width);
+                    value["height"] = json!(meta.height);
+                    if let Some(duration) = meta.duration {
+                        value["duration"] = json!(duration);
                     }
                 }
-                DiskFileClass::Pdf { valid, .. } => {
-                    if !valid {
-                        formats::unsupported("文件不是可识别的 PDF")
-                    } else if w.representation.as_deref() == Some("text")
-                        && size <= MAX_TEXT_BYTES as u64
-                    {
-                        let bytes = read_all_bytes(&mut file, size)?;
-                        file_content_from_side_bytes(root, path, size, false, bytes)?
-                    } else {
-                        formats::render_pdf(&mut file, size, w)
-                    }
-                }
-                DiskFileClass::Archive { admission } => match admission {
-                    Ok(_) => formats::render_zip(&mut file, w)?,
-                    Err(err) => formats::unsupported(&err),
-                },
-                DiskFileClass::Office { admission } => match admission {
-                    Ok(_) => formats::render_office(&mut file, size, &ext, w)?,
-                    Err(err) => formats::unsupported(&err),
-                },
-                DiskFileClass::LegacyOffice => {
-                    formats::unsupported("旧版 Office 二进制文件请另存为 XLSX、DOCX 或 PPTX 后查看")
-                }
-                DiskFileClass::BlockedBinary => {
-                    formats::unsupported("仅提供文件信息，不展开或执行此类型的文件")
-                }
-                DiskFileClass::Delimited(text) | DiskFileClass::TextLike { text, .. } => {
-                    match text {
-                        TextClassification::InspectSmall(bytes) => {
-                            file_content_from_side_bytes(root, path, size, ext == "log", bytes)?
-                        }
-                        TextClassification::InspectLarge(Some(enc)) => {
-                            text::window(&mut file, size, enc, &ext, w)?
-                        }
-                        TextClassification::InspectLarge(None) => {
-                            formats::unsupported("此文件类型暂不支持内容预览")
-                        }
-                        TextClassification::Probed { .. } => unreachable!(),
-                    }
+                value
+            }
+            DiskFileClass::MediaUnsupported => {
+                formats::unsupported("音视频格式无法识别或文件已损坏")
+            }
+            DiskFileClass::Raster { mime, probe } => {
+                formats::render_raster(&mut file, size, mime, probe, desktop)?
+            }
+            DiskFileClass::RasterInvalid => {
+                formats::unsupported("文件内容不是受支持的 PNG、JPEG、GIF、WebP 或 ICO 图片")
+            }
+            DiskFileClass::Svg {
+                oversized, bytes, ..
+            } => {
+                if oversized {
+                    formats::unsupported("SVG 超出安全校验预算，未作为图像加载")
+                } else {
+                    file_content_from_side_bytes(
+                        root,
+                        path,
+                        size,
+                        false,
+                        bytes.unwrap_or_default(),
+                    )?
                 }
             }
-        };
+            DiskFileClass::Pdf { valid, .. } => {
+                if !valid {
+                    formats::unsupported("文件不是可识别的 PDF")
+                } else if w.representation.as_deref() == Some("text")
+                    && size <= MAX_TEXT_BYTES as u64
+                {
+                    let bytes = read_all_bytes(&mut file, size)?;
+                    file_content_from_side_bytes(root, path, size, false, bytes)?
+                } else {
+                    formats::render_pdf(&mut file, size, w)
+                }
+            }
+            DiskFileClass::Archive { admission } => match admission {
+                Ok(_) => formats::render_zip(&mut file, w)?,
+                Err(err) => formats::unsupported(&err),
+            },
+            DiskFileClass::Office { admission } => match admission {
+                Ok(_) => formats::render_office(&mut file, size, &ext, w)?,
+                Err(err) => formats::unsupported(&err),
+            },
+            DiskFileClass::LegacyOffice => {
+                formats::unsupported("旧版 Office 二进制文件请另存为 XLSX、DOCX 或 PPTX 后查看")
+            }
+            DiskFileClass::BlockedBinary => {
+                formats::unsupported("仅提供文件信息，不展开或执行此类型的文件")
+            }
+            DiskFileClass::Delimited(text) | DiskFileClass::TextLike { text, .. } => match text {
+                TextClassification::InspectSmall(bytes) => {
+                    file_content_from_side_bytes(root, path, size, ext == "log", bytes)?
+                }
+                TextClassification::InspectLarge(Some(enc)) => {
+                    text::window(&mut file, size, enc, &ext, w)?
+                }
+                TextClassification::InspectLarge(None) => {
+                    formats::unsupported("此文件类型暂不支持内容预览")
+                }
+                TextClassification::Probed { .. } => unreachable!(),
+            },
+        }
+    };
     if version(&file)? != ver {
         return Err(changed());
     }
@@ -649,7 +647,10 @@ async fn resolve_with_scope(
         obj.remove("pathBase");
     }
     let (cwd, ctx) = crate::workspace_file_context(state, &identity, auth).await?;
-    super::resolve_file_target_with_registered_projects(state, cwd, &ctx, path, false, path_base, auth).await
+    super::resolve_file_target_with_registered_projects(
+        state, cwd, &ctx, path, false, path_base, auth,
+    )
+    .await
 }
 
 pub(in crate::workspace) async fn resolve(
@@ -673,12 +674,15 @@ pub(crate) async fn read_value(
         .ok_or_else(|| ApiError::new(400, "文件查看请求无效"))?;
     let w: Window = serde_json::from_value(obj.remove("window").unwrap_or(json!({})))
         .map_err(|_| ApiError::new(400, "文件预览范围无效"))?;
-    if obj
-        .keys()
-        .any(|k| !matches!(k.as_str(), "path" | "pathBase" | "threadId" | "projectId" | "ifRevision"))
-        || w.direction
-            .as_deref()
-            .is_some_and(|s| !matches!(s, "head" | "tail" | "next" | "prev"))
+    if obj.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "path" | "pathBase" | "threadId" | "projectId" | "ifRevision"
+        )
+    }) || w
+        .direction
+        .as_deref()
+        .is_some_and(|s| !matches!(s, "head" | "tail" | "next" | "prev"))
         || w.offset.is_some() != matches!(w.direction.as_deref(), Some("next" | "prev"))
         || w.representation.as_deref().is_some_and(|s| s != "text")
         || w.direction.is_some()

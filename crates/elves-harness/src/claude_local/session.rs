@@ -48,10 +48,7 @@ fn rewind_refusal(reason: &str) -> (&'static str, String) {
             "ESTALE",
             "原生会话有网页尚未显示的新内容，请刷新后重新编辑".to_owned(),
         ),
-        "state_changed" => (
-            "ESTALE",
-            "原生会话状态已变化，请刷新后重新编辑".to_owned(),
-        ),
+        "state_changed" => ("ESTALE", "原生会话状态已变化，请刷新后重新编辑".to_owned()),
         "turn_running" => ("EBUSY", "Claude 仍在执行，请等待结束后再编辑".to_owned()),
         "commands_queued" => (
             "EBUSY",
@@ -156,9 +153,9 @@ fn parse_data_image_url(url: &str) -> Option<(&str, &str)> {
         return None;
     }
     if b64.is_empty()
-        || !b64.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\r' | b'\n')
-        })
+        || !b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\r' | b'\n'))
     {
         return None;
     }
@@ -208,7 +205,10 @@ pub(super) struct NativeSession {
     pub initialized: bool,
     pub seen: HashSet<String>,
     pub scheduled_fires: HashMap<String, String>,
-    preview_context_cache: Option<((String, Option<FileIdentity>, Option<u128>, u64, usize), Option<String>)>,
+    preview_context_cache: Option<(
+        (String, Option<FileIdentity>, Option<u128>, u64, usize),
+        Option<String>,
+    )>,
     pub delivery_started: bool,
     context_files: HashMap<PathBuf, ((u128, u64), HashMap<String, Value>)>,
     pub native_context: Map<String, Value>,
@@ -405,10 +405,11 @@ impl NativeSession {
                 self.actual_settings
                     .insert(name.to_owned(), Value::String(val.to_owned()));
             }
-            if let Some(change) = changes
-                .and_then(|c| c.get(name))
-                .and_then(Value::as_object)
-                && change.get("id").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            if let Some(change) = changes.and_then(|c| c.get(name)).and_then(Value::as_object)
+                && change
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
             {
                 self.setting_changes
                     .insert(name.to_owned(), Value::Object(change.clone()));
@@ -430,8 +431,10 @@ impl NativeSession {
             && permission.get("requested").and_then(Value::as_str)
                 == self.permission_mode.as_deref()
         {
-            self.setting_changes
-                .insert("permissionMode".to_owned(), Value::Object(permission.clone()));
+            self.setting_changes.insert(
+                "permissionMode".to_owned(),
+                Value::Object(permission.clone()),
+            );
         }
     }
 
@@ -487,9 +490,7 @@ impl NativeSession {
             let matches_any = ["value", "resolvedModel", "displayName"]
                 .iter()
                 .any(|k| model.get(*k).and_then(Value::as_str) == Some(label));
-            if matches_any
-                && let Some(val) = model.get("value").and_then(Value::as_str)
-            {
+            if matches_any && let Some(val) = model.get("value").and_then(Value::as_str) {
                 return Some(val.to_owned());
             }
         }
@@ -707,7 +708,10 @@ impl NativeSession {
 
     pub(super) fn compaction_anchor(&self, before: Option<i64>) -> Option<String> {
         for row in self.messages.iter().rev() {
-            let Some(uuid) = row.get("uuid").and_then(Value::as_str).filter(|s| !s.is_empty())
+            let Some(uuid) = row
+                .get("uuid")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
             else {
                 continue;
             };
@@ -899,7 +903,10 @@ impl NativeSession {
         let row_uuid = row.get("uuid").and_then(Value::as_str).unwrap_or("");
 
         if kind == Some("attachment")
-            && attachment.and_then(|a| a.get("type")).and_then(Value::as_str) == Some("goal_status")
+            && attachment
+                .and_then(|a| a.get("type"))
+                .and_then(Value::as_str)
+                == Some("goal_status")
         {
             let Some(att) = attachment else { return };
             let Some(condition) = att
@@ -1020,7 +1027,10 @@ impl NativeSession {
                         )
                 })
                 .cloned();
-            let current_ev = self.compaction_events.get(&self.compaction_event_id).cloned();
+            let current_ev = self
+                .compaction_events
+                .get(&self.compaction_event_id)
+                .cloned();
             let stale = if let Some(ref active) = active_cmd {
                 automatic
                     || at < active.get("issuedAt").and_then(Value::as_i64).unwrap_or(0)
@@ -1085,7 +1095,10 @@ impl NativeSession {
                     || row.get("logicalParentUuid").and_then(Value::as_str)
                         == Some(ev_uuid.as_str()))
             {
-                fields.insert("compactionModel".to_owned(), Value::String(ev_model.clone()));
+                fields.insert(
+                    "compactionModel".to_owned(),
+                    Value::String(ev_model.clone()),
+                );
                 fields.insert("compactionModelSource".to_owned(), json!("inferred"));
             }
             self.compact_history_model = None;
@@ -1154,7 +1167,8 @@ impl NativeSession {
                 .is_none_or(|(cached_sig, _)| *cached_sig != sig);
             if need_reload
                 && let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(data) = serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
+                && let Ok(data) =
+                    serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
             {
                 let mut extracted = HashMap::new();
                 if let Some(env_map) = data.get("env").and_then(Value::as_object) {
@@ -1169,10 +1183,7 @@ impl NativeSession {
             if let Some((_, configured)) = self.context_files.get(&path) {
                 for &name in &keys {
                     if let Some(v) = configured.get(name) {
-                        values.insert(
-                            name,
-                            (v.as_str().map(str::to_owned), "user-settings.env"),
-                        );
+                        values.insert(name, (v.as_str().map(str::to_owned), "user-settings.env"));
                     }
                 }
             }
@@ -1317,7 +1328,11 @@ impl NativeSession {
         self.native_context = report;
     }
 
-    pub(super) fn prepare_text(&self, content: &[Value], client_id: &str) -> Result<String, NativeError> {
+    pub(super) fn prepare_text(
+        &self,
+        content: &[Value],
+        client_id: &str,
+    ) -> Result<String, NativeError> {
         let mut text = content
             .iter()
             .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
@@ -1375,7 +1390,10 @@ impl NativeSession {
         fs::create_dir_all(&self.lock_folder)
             .map_err(|_| NativeError::new("ESESSION", "无法创建编辑锁目录，未修改历史"))?;
         if is_reparse_or_symlink(&self.lock_folder) {
-            return Err(NativeError::new("ESESSION", "编辑锁目录归属异常，未修改历史"));
+            return Err(NativeError::new(
+                "ESESSION",
+                "编辑锁目录归属异常，未修改历史",
+            ));
         }
         let lock_path = self.lock_folder.join(format!("edit-{parsed}.lock"));
         if is_reparse_or_symlink(&lock_path) {
@@ -1606,7 +1624,11 @@ impl NativeSession {
         Err(RewindError::Native(NativeError::new(code, message)))
     }
 
-    pub(super) fn edit_content(&self, target_idx: usize, prompt: &str) -> Result<Vec<Value>, NativeError> {
+    pub(super) fn edit_content(
+        &self,
+        target_idx: usize,
+        prompt: &str,
+    ) -> Result<Vec<Value>, NativeError> {
         let target = &self.messages[target_idx];
         let mut content = vec![json!({"type": "text", "text": prompt})];
         let mut total = 0usize;
@@ -1653,7 +1675,10 @@ impl NativeSession {
                 block.get("source").cloned().unwrap_or(Value::Null)
             };
             let Some(img_obj) = image.as_object() else {
-                return Err(NativeError::new("EIMAGE", "原消息图片暂不可恢复，未回退历史"));
+                return Err(NativeError::new(
+                    "EIMAGE",
+                    "原消息图片暂不可恢复，未回退历史",
+                ));
             };
             if img_obj.get("type").and_then(Value::as_str) != Some("base64")
                 || !matches!(
@@ -1661,7 +1686,10 @@ impl NativeSession {
                     Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
                 )
             {
-                return Err(NativeError::new("EIMAGE", "原消息图片暂不可恢复，未回退历史"));
+                return Err(NativeError::new(
+                    "EIMAGE",
+                    "原消息图片暂不可恢复，未回退历史",
+                ));
             }
             let size = img_obj
                 .get("data")
@@ -1870,7 +1898,10 @@ impl NativeSession {
         self.log_identity = Some(stat.identity);
         self.log_mtime = Some(stat.mtime_ns);
 
-        let uploads_prefix = format!("{}/", normalized_path_key(&self.root.join("remote-attachments")));
+        let uploads_prefix = format!(
+            "{}/",
+            normalized_path_key(&self.root.join("remote-attachments"))
+        );
 
         if let Ok(file) = open_shared_read(&log_path) {
             let mut reader = BufReader::new(file);
@@ -1969,7 +2000,9 @@ impl NativeSession {
                     }
                     let text_content = if row.get("type").and_then(Value::as_str) == Some("system")
                     {
-                        row.get("content").and_then(Value::as_str).map(str::to_owned)
+                        row.get("content")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
                     } else {
                         row.get("message")
                             .and_then(|m| m.get("content"))
@@ -1980,12 +2013,9 @@ impl NativeSession {
                         && (c_str.contains("<command-name>") || c_str.contains("<local-command-"))
                     {
                         let recent_start = self.all_messages.len().saturating_sub(8);
-                        let parent = self.all_messages[recent_start..]
-                            .iter()
-                            .rev()
-                            .find(|m| {
-                                m.get("uuid").and_then(Value::as_str) == parent_uuid.as_deref()
-                            });
+                        let parent = self.all_messages[recent_start..].iter().rev().find(|m| {
+                            m.get("uuid").and_then(Value::as_str) == parent_uuid.as_deref()
+                        });
                         if let Some(lc) = native_local_command(&row, parent) {
                             row.as_object_mut()
                                 .unwrap()
@@ -2097,10 +2127,8 @@ impl NativeSession {
                             let Some(b64) = source.get("base64").and_then(Value::as_str) else {
                                 continue;
                             };
-                            let filename = att
-                                .get("filename")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
+                            let filename =
+                                att.get("filename").and_then(Value::as_str).unwrap_or("");
                             let remote_upload = !filename.is_empty()
                                 && normalized_path_key(Path::new(filename))
                                     .starts_with(&uploads_prefix);
@@ -2201,7 +2229,9 @@ impl NativeSession {
                             .unwrap()
                             .insert("nativeSkillCommand".to_owned(), skill);
                     }
-                    if kind.as_deref() == Some("user") && (native_turn_start(&row) || notification.is_some()) {
+                    if kind.as_deref() == Some("user")
+                        && (native_turn_start(&row) || notification.is_some())
+                    {
                         self.reply_owners.insert(uuid.clone(), uuid.clone());
                     }
                     self.seen.insert(uuid.clone());
@@ -2482,9 +2512,9 @@ impl NativeSession {
         if let Some((ref cached_key, ref cached_basis)) = self.preview_context_cache
             && *cached_key == key
         {
-            return cached_basis
-                .as_ref()
-                .map(|basis| PreviewContext { basis: basis.clone() });
+            return cached_basis.as_ref().map(|basis| PreviewContext {
+                basis: basis.clone(),
+            });
         }
         let mut start = self.messages.iter().rposition(native_turn_start);
         if let Some(idx) = start

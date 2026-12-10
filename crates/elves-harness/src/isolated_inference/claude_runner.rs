@@ -152,8 +152,8 @@ impl ClaudeFlags {
         if self.effort.is_some() {
             let cli_missing_flag = lower.contains("--effort")
                 && (lower.contains("unknown option") || lower.contains("unrecognized"));
-            let naming_model_rejects =
-                caller == Caller::ConversationNaming && super::is_unsupported_effort_error(error_text);
+            let naming_model_rejects = caller == Caller::ConversationNaming
+                && super::is_unsupported_effort_error(error_text);
             if cli_missing_flag || naming_model_rejects {
                 self.effort = None;
                 return true;
@@ -298,8 +298,8 @@ where
     let label = request.caller.label();
     for attempt in 0..=MAX_COMPAT_RETRIES {
         let mode = flags.isolation_mode();
-        let mut command = build_command(flags)
-            .map_err(|error| DispatchError::definitive(error, Some(mode)))?;
+        let mut command =
+            build_command(flags).map_err(|error| DispatchError::definitive(error, Some(mode)))?;
         let attempt_res = execute_once(&mut command, request, mode, label, authorization).await;
         match attempt_res {
             Ok(outcome) => return Ok(outcome),
@@ -546,10 +546,10 @@ mod tests {
             Caller::PromptOptimize,
         ));
         assert!(opt_flags.effort.is_some());
-        assert!(opt_flags.apply_compat_fallback(
-            "error: unknown option '--effort'",
-            Caller::PromptOptimize,
-        ));
+        assert!(
+            opt_flags
+                .apply_compat_fallback("error: unknown option '--effort'", Caller::PromptOptimize,)
+        );
         assert!(opt_flags.effort.is_none());
 
         assert!(!flags.apply_compat_fallback("rate_limit_error", Caller::ConversationNaming));
@@ -693,7 +693,10 @@ for (let i = 0; i < 64; i++) {
             started.elapsed() < Duration::from_secs(5),
             "超长 stdout 必须立即短路，不能死锁到 15s 超时"
         );
-        assert!(!err.outcome_unknown, "超长输出是明确失败，不得误标为 outcome_unknown");
+        assert!(
+            !err.outcome_unknown,
+            "超长输出是明确失败，不得误标为 outcome_unknown"
+        );
         assert!(format!("{:#}", err.error).contains("输出超过限制"));
     }
 }

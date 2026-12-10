@@ -140,11 +140,15 @@ fn conversation_naming_context_contains_only_bounded_text() {
         first_user_message(&[json!({"items":[{"type":"agentMessage","text":"无法读取仓库"}]})])
             .is_none()
     );
-    assert_eq!(first_user_message(&[
-        json!({"items":[{"type":"userMessage","content":[{"type":"image","url":"image"}]}]}),
-        json!({"items":[{"type":"userMessage","text":"/compact"}]}),
-        json!({"items":[{"type":"userMessage","text":"第一条有效文字"}]})
-    ]).as_deref(), Some("第一条有效文字"));
+    assert_eq!(
+        first_user_message(&[
+            json!({"items":[{"type":"userMessage","content":[{"type":"image","url":"image"}]}]}),
+            json!({"items":[{"type":"userMessage","text":"/compact"}]}),
+            json!({"items":[{"type":"userMessage","text":"第一条有效文字"}]})
+        ])
+        .as_deref(),
+        Some("第一条有效文字")
+    );
 }
 
 #[test]
@@ -180,19 +184,35 @@ fn conversation_naming_refresh_prioritizes_latest_turns_and_strips_commentary() 
     assert_eq!(ctx.turns_passed, 8);
     assert_eq!(ctx.turns_included, 8);
     assert!(!ctx.truncated);
-    assert_eq!(ctx.turns[6]["users"][0], "任务记录改名为后台任务，修改后提交代码");
-    assert_eq!(ctx.turns[7]["users"][0], "后续标题更新改为命名更新，双条件合并为一行");
+    assert_eq!(
+        ctx.turns[6]["users"][0],
+        "任务记录改名为后台任务，修改后提交代码"
+    );
+    assert_eq!(
+        ctx.turns[7]["users"][0],
+        "后续标题更新改为命名更新，双条件合并为一行"
+    );
     assert!(ctx.turns[7].get("assistantSummary").is_none());
     let summary0 = ctx.turns[0]["assistantSummary"].as_str().unwrap();
-    assert!(summary0.starts_with("最终结论-0-"), "应优先保留 final_answer 而非过程播报");
+    assert!(
+        summary0.starts_with("最终结论-0-"),
+        "应优先保留 final_answer 而非过程播报"
+    );
     assert_eq!(summary0.chars().count(), ASSISTANT_SUMMARY_CHARS);
-    assert!(!serde_json::to_string(&ctx.turns).unwrap().contains("过程播报"));
+    assert!(
+        !serde_json::to_string(&ctx.turns)
+            .unwrap()
+            .contains("过程播报")
+    );
 
     // 新增边界拆分：增量 2 条用户消息应精准切出最后 2 轮
     let (earlier, newer) = split_refresh_turns(&ctx.turns, 2);
     assert_eq!(earlier.len(), 6);
     assert_eq!(newer.len(), 2);
-    assert_eq!(newer[1]["users"][0], "后续标题更新改为命名更新，双条件合并为一行");
+    assert_eq!(
+        newer[1]["users"][0],
+        "后续标题更新改为命名更新，双条件合并为一行"
+    );
     // 增量为 0（手动重新生成）时至少把最新 1 轮放进 newTurnsSinceLastCheck
     let (earlier_manual, newer_manual) = split_refresh_turns(&ctx.turns, 0);
     assert_eq!(earlier_manual.len(), 7);
@@ -200,17 +220,24 @@ fn conversation_naming_refresh_prioritizes_latest_turns_and_strips_commentary() 
 
     // 极端超长用户消息场景（每轮超 1200/2000 字，总计超 12000 预算）：倒序保底最新轮，仅淘汰最旧轮
     let huge_turns: Vec<Value> = (0..12)
-        .map(|idx| json!({"items": [
-            {"type": "userMessage", "text": format!("轮次{idx}-{}", "文".repeat(2500))}
-        ]}))
+        .map(|idx| {
+            json!({"items": [
+                {"type": "userMessage", "text": format!("轮次{idx}-{}", "文".repeat(2500))}
+            ]})
+        })
         .collect();
     let huge_ctx = refresh_context(&huge_turns);
     assert!(huge_ctx.truncated);
     assert!(huge_ctx.turns_included < 12);
     let newest_text = huge_ctx.turns.last().unwrap()["users"][0].as_str().unwrap();
-    assert!(newest_text.starts_with("轮次11-"), "预算耗尽时最新轮次绝不可被截断丢弃");
+    assert!(
+        newest_text.starts_with("轮次11-"),
+        "预算耗尽时最新轮次绝不可被截断丢弃"
+    );
     assert_eq!(newest_text.chars().count(), FIRST_INPUT_CHARS);
-    let second_newest = huge_ctx.turns[huge_ctx.turns.len() - 2]["users"][0].as_str().unwrap();
+    let second_newest = huge_ctx.turns[huge_ctx.turns.len() - 2]["users"][0]
+        .as_str()
+        .unwrap();
     assert!(second_newest.starts_with("轮次10-"));
     assert_eq!(second_newest.chars().count(), FIRST_INPUT_CHARS);
     assert!(huge_ctx.user_chars <= REFRESH_TOTAL_CHARS);
@@ -243,7 +270,10 @@ fn conversation_naming_extract_filters_async_inprogress_commentary_and_unconfirm
     assert_eq!(ctx.valid_turns, 2);
     assert_eq!(ctx.turns_included, 2);
     assert!(!ctx.truncated);
-    assert_eq!(ctx.turns[0]["users"], json!(["排查同步状态卡滞", "优先看 AGY 分支"]));
+    assert_eq!(
+        ctx.turns[0]["users"],
+        json!(["排查同步状态卡滞", "优先看 AGY 分支"])
+    );
     assert!(
         ctx.turns[0].get("assistantSummary").is_none(),
         "仅含 commentary / async / inProgress / requestUserInputAsync 时不得误填 assistantSummary"
@@ -251,7 +281,8 @@ fn conversation_naming_extract_filters_async_inprogress_commentary_and_unconfirm
     assert_eq!(ctx.turns[1]["assistantSummary"], "已修复 AGY 状态同步");
 
     // 2) 单轮多条超长引导消息不得吃光全部 12,000 预算，必须保底留住该轮首条原始需求及较早轮次
-    let mut multi_steer_items = vec![json!({"type": "userMessage", "text": format!("原始主任务-{}", "主".repeat(1800))})];
+    let mut multi_steer_items =
+        vec![json!({"type": "userMessage", "text": format!("原始主任务-{}", "主".repeat(1800))})];
     for i in 0..7 {
         multi_steer_items.push(json!({
             "type": "steeringUserMessage",
@@ -289,7 +320,10 @@ fn conversation_naming_extract_filters_async_inprogress_commentary_and_unconfirm
         })
         .collect();
     let partial_ctx = refresh_context(&partial_summary_turns);
-    assert!(partial_ctx.truncated, "assistantSummary 被总预算裁剪时必须置 truncated=true");
+    assert!(
+        partial_ctx.truncated,
+        "assistantSummary 被总预算裁剪时必须置 truncated=true"
+    );
     assert!(partial_ctx.user_chars + partial_ctx.assistant_chars <= REFRESH_TOTAL_CHARS);
 }
 
@@ -297,8 +331,7 @@ fn conversation_naming_extract_filters_async_inprogress_commentary_and_unconfirm
 fn conversation_naming_acceptance_requires_delivered_user_text_and_stable_identity() {
     use workflow::accepted_input;
     let payload = json!({"threadId":"t","prompt":"新增文字","clientUserMessageId":"c1"});
-    let accepted =
-        json!({"ok":true,"threadId":"t","deliveryState":"accepted","confirmed":true});
+    let accepted = json!({"ok":true,"threadId":"t","deliveryState":"accepted","confirmed":true});
     let first = accepted_input("send", &payload, &accepted).unwrap();
     assert_eq!(first.2.chars().count(), 4);
     for patch in [
@@ -374,7 +407,11 @@ fn conversation_naming_message_or_character_thresholds_deduplicate_and_persist()
     }
     let reopened = ConversationNaming::new(directory.path()).unwrap();
     // 提交当轮 turn/completed：保持 pending_boundary，不触发 refresh
-    reopened.observe(&completed_turn_with_users("fixture", "turn-commit", &["提交相关代码"]));
+    reopened.observe(&completed_turn_with_users(
+        "fixture",
+        "turn-commit",
+        &["提交相关代码"],
+    ));
     {
         let state = reopened.runtime.lock().unwrap();
         let rec = &state.saved.records["fixture"];
@@ -493,12 +530,16 @@ fn storage_handoff_failed_manual_protection_does_not_modify_memory_or_future_sav
     let service = ConversationNaming::new(directory.path()).unwrap();
     service.remember_owner("fixture", "device");
     let before = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
-    let blocked = crate::storage::block_domain_for_tests(directory.path(), crate::storage::Domain::Naming);
+    let blocked =
+        crate::storage::block_domain_for_tests(directory.path(), crate::storage::Domain::Naming);
     assert!(service.manual("fixture").is_err());
     assert!(service.manual("new-fixture").is_err());
     let after = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
     drop(blocked);
-    assert_eq!(after, before, "失败的手动操作不能留在内存中等待后续意外落盘");
+    assert_eq!(
+        after, before,
+        "失败的手动操作不能留在内存中等待后续意外落盘"
+    );
     service.remember_owner("other", "device");
     let reopened = ConversationNaming::new(directory.path()).unwrap();
     let state = reopened.runtime.lock().unwrap();
@@ -514,17 +555,24 @@ async fn storage_handoff_failed_naming_resume_does_not_queue_later_generation() 
     service.manual(&id).unwrap();
     let before = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
     let inputs_before = generation.inputs.lock().unwrap().len();
-    let blocked = crate::storage::block_domain_for_tests(directory.path(), crate::storage::Domain::Naming);
-    let result = service.request(&json!({"threadId":id,"mode":"resume"}), &authorization).await;
+    let blocked =
+        crate::storage::block_domain_for_tests(directory.path(), crate::storage::Domain::Naming);
+    let result = service
+        .request(&json!({"threadId":id,"mode":"resume"}), &authorization)
+        .await;
     let after = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
     drop(blocked);
     if before == after {
-        service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+        service
+            .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
         wait_idle(service).await;
     }
     release_engine(&authorization).await;
     assert!(result.is_err());
-    assert_eq!(after, before, "受理失败不能遗留 force/queued 状态并被恢复任务重新派发");
+    assert_eq!(
+        after, before,
+        "受理失败不能遗留 force/queued 状态并被恢复任务重新派发"
+    );
     assert_eq!(generation.inputs.lock().unwrap().len(), inputs_before);
 }
 
@@ -534,19 +582,28 @@ fn storage_handoff_naming_revision_limit_keeps_the_original_record() {
     let service = ConversationNaming::new(directory.path()).unwrap();
     {
         let mut state = service.runtime.lock().unwrap();
-        state.saved.records.insert("fixture".into(), Record {
-            revision: u64::MAX,
-            phase: "queued".into(),
-            force: true,
-            ..Default::default()
-        });
+        state.saved.records.insert(
+            "fixture".into(),
+            Record {
+                revision: u64::MAX,
+                phase: "queued".into(),
+                force: true,
+                ..Default::default()
+            },
+        );
         service.persist(&state).unwrap();
     }
     let before = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
     assert!(service.manual("fixture").is_err());
-    assert_eq!(serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap(), before);
+    assert_eq!(
+        serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap(),
+        before
+    );
     let reopened = ConversationNaming::new(directory.path()).unwrap();
-    assert_eq!(serde_json::to_value(&reopened.runtime.lock().unwrap().saved).unwrap(), before);
+    assert_eq!(
+        serde_json::to_value(&reopened.runtime.lock().unwrap().saved).unwrap(),
+        before
+    );
 }
 
 async fn naming_fixture(
@@ -568,7 +625,9 @@ async fn naming_fixture(
         model: "fixture-model".into(),
         ..Default::default()
     };
-    crate::storage::test_write(directory.path(), crate::storage::Domain::SharedSettings,
+    crate::storage::test_write(
+        directory.path(),
+        crate::storage::Domain::SharedSettings,
         &serde_json::to_vec(&json!({"revision":1,"values":{"conversationNaming":settings}}))
             .unwrap(),
     )
@@ -682,7 +741,9 @@ async fn conversation_naming_first_failure_does_not_consume_initial_generation()
         model: "fixture-model".into(),
         ..Default::default()
     };
-    crate::storage::test_write(directory.path(), crate::storage::Domain::SharedSettings,
+    crate::storage::test_write(
+        directory.path(),
+        crate::storage::Domain::SharedSettings,
         &serde_json::to_vec(&json!({"revision":1,"values":{"conversationNaming":settings}}))
             .unwrap(),
     )
@@ -729,8 +790,7 @@ async fn conversation_naming_first_failure_does_not_consume_initial_generation()
         text: r#"{"title":"首次命名恢复成功","description":"恢复"}"#.into(),
         ..generation.clone()
     });
-    service
-        .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
     wait_idle(service).await;
     assert_eq!(native_title(&auth, id).await, "首次命名恢复成功");
     assert_eq!(generation.inputs.lock().unwrap().len(), 2);
@@ -749,7 +809,13 @@ async fn conversation_naming_keeps_messages_arriving_during_generation() {
         release: Some(release.clone()),
         ..generation.clone()
     });
-    accepted_without_wait(&auth, &id, "shift-before", "接下来处理 AGY-003 停止后编辑问题").await;
+    accepted_without_wait(
+        &auth,
+        &id,
+        "shift-before",
+        "接下来处理 AGY-003 停止后编辑问题",
+    )
+    .await;
     auth.controller
         .publish_event(completed_turn(&id, "turn-shift-before"));
     tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
@@ -799,8 +865,7 @@ async fn conversation_naming_unknown_write_reconciles_without_repeating_inferenc
         });
         record.clone()
     };
-    service
-        .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
     wait_idle(service).await;
     assert_eq!(generation.inputs.lock().unwrap().len(), 1);
     assert_eq!(
@@ -824,8 +889,7 @@ async fn conversation_naming_unknown_write_reconciles_without_repeating_inferenc
             .attempt
             .is_some()
     );
-    service
-        .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
     wait_idle(service).await;
     assert_eq!(generation.inputs.lock().unwrap().len(), 1);
     assert_eq!(
@@ -867,7 +931,13 @@ async fn conversation_naming_rechecks_after_each_threshold_without_compaction() 
         text: r#"{"decision":"keep","title":"模型试图微调的措辞","description":"保持原名"}"#.into(),
         ..generation.clone()
     });
-    accepted_for_test(&auth, &id, "after-commit", "优化会话流式输出滚动与手动滚轮冲突").await;
+    accepted_for_test(
+        &auth,
+        &id,
+        "after-commit",
+        "优化会话流式输出滚动与手动滚轮冲突",
+    )
+    .await;
     auth.controller
         .publish_event(completed_turn(&id, "t-after-commit"));
     wait_idle(service).await;
@@ -877,7 +947,11 @@ async fn conversation_naming_rechecks_after_each_threshold_without_compaction() 
         assert_eq!(inputs[1]["mode"], "refresh");
         assert_eq!(inputs[1]["triggerReason"], "closure_boundary");
         assert_eq!(inputs[1]["taskClosedSinceAnchor"], true);
-        assert!(inputs[1]["activeTaskAnchor"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            inputs[1]["activeTaskAnchor"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
         assert!(
             inputs[1]["recentTurns"]
                 .as_array()
@@ -892,16 +966,31 @@ async fn conversation_naming_rechecks_after_each_threshold_without_compaction() 
         "模型返回 decision=keep 时必须强制保留原名，即使 title 文本不同"
     );
     // 3) 重复回执不重计；新工单编号触发 explicit_shift 并通过 decision=switch 更新标题与锚点
-    accepted_for_test(&auth, &id, "after-commit", "优化会话流式输出滚动与手动滚轮冲突").await;
-    auth.controller
-        .publish_event(completed_turn(&id, "t-dup"));
+    accepted_for_test(
+        &auth,
+        &id,
+        "after-commit",
+        "优化会话流式输出滚动与手动滚轮冲突",
+    )
+    .await;
+    auth.controller.publish_event(completed_turn(&id, "t-dup"));
     wait_idle(service).await;
-    assert_eq!(generation.inputs.lock().unwrap().len(), 2, "重复回执不能重计");
+    assert_eq!(
+        generation.inputs.lock().unwrap().len(),
+        2,
+        "重复回执不能重计"
+    );
     *service.test_generation.lock().unwrap() = Some(TestGeneration {
         text: r#"{"decision":"switch","title":"处理 OPT-011 引用效果稿","description":"OPT-011 引用"}"#.into(),
         ..generation.clone()
     });
-    accepted_for_test(&auth, &id, "ticket-new", "处理 OPT-011 引用效果稿并补充对比").await;
+    accepted_for_test(
+        &auth,
+        &id,
+        "ticket-new",
+        "处理 OPT-011 引用效果稿并补充对比",
+    )
+    .await;
     auth.controller
         .publish_event(completed_turn(&id, "t-ticket"));
     wait_idle(service).await;
@@ -927,7 +1016,13 @@ async fn conversation_naming_confirmed_failure_keeps_progress_and_retries() {
         text: "invalid-json".into(),
         ..generation.clone()
     });
-    accepted_for_test(&auth, &id, "shift-fail", "接下来处理 AGY-009 连接顺序屏障问题").await;
+    accepted_for_test(
+        &auth,
+        &id,
+        "shift-fail",
+        "接下来处理 AGY-009 连接顺序屏障问题",
+    )
+    .await;
     auth.controller
         .publish_event(completed_turn(&id, "turn-shift-fail"));
     wait_idle(service).await;
@@ -948,8 +1043,7 @@ async fn conversation_naming_confirmed_failure_keeps_progress_and_retries() {
         text: r#"{"title":"新的任务标题","description":"新任务"}"#.into(),
         ..generation.clone()
     });
-    service
-        .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
     wait_idle(service).await;
     assert_eq!(native_title(&auth, &id).await, "新的任务标题");
     assert_eq!(generation.inputs.lock().unwrap().len(), 3);
@@ -1018,7 +1112,10 @@ async fn conversation_naming_names_side_once_without_compaction_refresh() {
     wait_idle(service).await;
     std::fs::write(
         directory.path().join("side-policy.json"),
-        serde_json::to_vec(&json!({"ephemeralHistoryUnavailable":true,"sideUserMessagePending":true})).unwrap(),
+        serde_json::to_vec(
+            &json!({"ephemeralHistoryUnavailable":true,"sideUserMessagePending":true}),
+        )
+        .unwrap(),
     )
     .unwrap();
     let side_generation = TestGeneration {
@@ -1054,20 +1151,31 @@ async fn conversation_naming_names_side_once_without_compaction_refresh() {
     wait_idle(service).await;
     assert_eq!(native_title(&authorization, &side_id).await, "侧边自动标题");
     assert_eq!(side_generation.inputs.lock().unwrap().len(), 1);
-    assert_eq!(side_generation.inputs.lock().unwrap()[0]["firstUserMessage"], "wait 侧边首次命名");
-    let history = controller.call_authorized("history", json!({"threadId":side_id}), &authorization)
-        .await.unwrap();
-    assert!(first_side_user_message(history["data"].as_array().unwrap()).is_none(),
-        "原生用户正文尚未到达，也应按已接受输入完成首次命名");
+    assert_eq!(
+        side_generation.inputs.lock().unwrap()[0]["firstUserMessage"],
+        "wait 侧边首次命名"
+    );
+    let history = controller
+        .call_authorized("history", json!({"threadId":side_id}), &authorization)
+        .await
+        .unwrap();
+    assert!(
+        first_side_user_message(history["data"].as_array().unwrap()).is_none(),
+        "原生用户正文尚未到达，也应按已接受输入完成首次命名"
+    );
     {
         let state = service.runtime.lock().unwrap();
         assert!(!state.saved.records[&side_id].manual);
         assert_eq!(state.saved.records[&side_id].title_source, "auto");
     }
-    controller.harness.seed_test_history(json!({"threadId":side_id,"events":[{
-        "method":"item/completed","params":{"threadId":side_id,"turnId":sent["turnId"],
-            "item":{"id":"late-user","type":"userMessage","text":"wait 侧边首次命名"}}
-    }]})).await.unwrap();
+    controller
+        .harness
+        .seed_test_history(json!({"threadId":side_id,"events":[{
+            "method":"item/completed","params":{"threadId":side_id,"turnId":sent["turnId"],
+                "item":{"id":"late-user","type":"userMessage","text":"wait 侧边首次命名"}}
+        }]}))
+        .await
+        .unwrap();
     controller.publish_event(compaction(&side_id, "side-boundary", "side-compact"));
     for index in 0..8 {
         controller.publish_event(completed_turn(&side_id, &format!("side-turn-{index}")));
@@ -1095,37 +1203,74 @@ async fn conversation_naming_side_manual_and_legacy_protection_require_explicit_
     };
     *service.test_generation.lock().unwrap() = Some(generation.clone());
     for (index, legacy) in [false, true].into_iter().enumerate() {
-        let side = controller.call_authorized("createSideThread", json!({"threadId":parent}),
-            &authorization).await.unwrap();
+        let side = controller
+            .call_authorized(
+                "createSideThread",
+                json!({"threadId":parent}),
+                &authorization,
+            )
+            .await
+            .unwrap();
         let id = side["threadId"].as_str().unwrap();
         if legacy {
             let mut state = service.runtime.lock().unwrap();
-            state.saved.records.insert(id.into(), serde_json::from_value(json!({
-                "manual":true,"side":true,"attempted":false,"owner":authorization.device.id
-            })).unwrap());
+            state.saved.records.insert(
+                id.into(),
+                serde_json::from_value(json!({
+                    "manual":true,"side":true,"attempted":false,"owner":authorization.device.id
+                }))
+                .unwrap(),
+            );
             service.persist(&state).unwrap();
         } else {
-            controller.call_authorized("rename", json!({"threadId":id,"title":"侧边聊天"}),
-                &authorization).await.unwrap();
+            controller
+                .call_authorized(
+                    "rename",
+                    json!({"threadId":id,"title":"侧边聊天"}),
+                    &authorization,
+                )
+                .await
+                .unwrap();
         }
         let prompt = "wait 核对手动保护后的首条输入";
-        controller.call_authorized("send", json!({"threadId":id,"prompt":prompt,
-            "clientUserMessageId":"protected-first"}), &authorization).await.unwrap();
+        controller
+            .call_authorized(
+                "send",
+                json!({"threadId":id,"prompt":prompt,
+            "clientUserMessageId":"protected-first"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
         accepted_for_test(&authorization, id, "protected-first", prompt).await;
         assert_eq!(generation.inputs.lock().unwrap().len(), index);
-        assert_eq!(native_title(&authorization, id).await,
-            if legacy {side_title_from_message(prompt)} else {"侧边聊天".into()});
+        assert_eq!(
+            native_title(&authorization, id).await,
+            if legacy {
+                side_title_from_message(prompt)
+            } else {
+                "侧边聊天".into()
+            }
+        );
         let reopened = ConversationNaming::new(directory.path()).unwrap();
         {
             let state = reopened.runtime.lock().unwrap();
             let record = &state.saved.records[id];
             assert!(record.manual, "没有操作来源的旧标记不能自动解除");
             assert!(!record.attempted);
-            assert_eq!(record.title_source, if legacy {""} else {"manual"});
+            assert_eq!(record.title_source, if legacy { "" } else { "manual" });
         }
-        controller.call_authorized("nameConversation", json!({"threadId":id,"mode":"resume"}),
-            &authorization).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), generation.started.notified()).await.unwrap();
+        controller
+            .call_authorized(
+                "nameConversation",
+                json!({"threadId":id,"mode":"resume"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), generation.started.notified())
+            .await
+            .unwrap();
         wait_idle(service).await;
         assert_eq!(native_title(&authorization, id).await, "恢复侧边自动命名");
         assert_eq!(generation.inputs.lock().unwrap().len(), index + 1);
@@ -1140,8 +1285,12 @@ async fn conversation_naming_persistent_side_waits_for_first_text_without_protec
     let controller = &authorization.controller;
     let service = &controller.conversation_naming;
     wait_idle(service).await;
-    crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
-        r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
+    crate::storage::test_write(
+        directory.path(),
+        crate::storage::Domain::InstancePreferences,
+        r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#,
+    )
+    .unwrap();
     let policy = directory.path().join("side-policy.json");
     std::fs::write(&policy, r#"{"sideUserMessagePending":true}"#).unwrap();
     let generation = TestGeneration {
@@ -1151,12 +1300,25 @@ async fn conversation_naming_persistent_side_waits_for_first_text_without_protec
         inputs: Arc::default(),
     };
     *service.test_generation.lock().unwrap() = Some(generation.clone());
-    let side = controller.call_authorized("createSideThread", json!({"threadId":parent}),
-        &authorization).await.unwrap();
+    let side = controller
+        .call_authorized(
+            "createSideThread",
+            json!({"threadId":parent}),
+            &authorization,
+        )
+        .await
+        .unwrap();
     let id = side["threadId"].as_str().unwrap();
     let prompt = "wait 持久侧边首条文字";
-    let sent = controller.call_authorized("send", json!({"threadId":id,"prompt":prompt,
-        "clientUserMessageId":"persistent-first"}), &authorization).await.unwrap();
+    let sent = controller
+        .call_authorized(
+            "send",
+            json!({"threadId":id,"prompt":prompt,
+        "clientUserMessageId":"persistent-first"}),
+            &authorization,
+        )
+        .await
+        .unwrap();
     accepted_for_test(&authorization, id, "persistent-first", prompt).await;
     assert!(generation.inputs.lock().unwrap().is_empty());
     {
@@ -1170,19 +1332,42 @@ async fn conversation_naming_persistent_side_waits_for_first_text_without_protec
     }
     std::fs::write(&policy, "{}").unwrap();
     // 正文同步会产生原生事件并使只读缓存失效；仅改夹具文件会在 200ms 缓存内再次读到旧空正文。
-    controller.harness.seed_test_history(json!({"threadId":id,"events":[{
-        "method":"item/completed","params":{"threadId":id,"turnId":sent["turnId"],
-            "item":{"id":"persistent-user","type":"userMessage","text":prompt}}
-    }]})).await.unwrap();
-    assert_eq!(controller.harness.naming_context(id, true).await.unwrap()["firstUserMessage"], prompt);
-    service.runtime.lock().unwrap().saved.records.get_mut(id).unwrap().retry_at = None;
+    controller
+        .harness
+        .seed_test_history(json!({"threadId":id,"events":[{
+            "method":"item/completed","params":{"threadId":id,"turnId":sent["turnId"],
+                "item":{"id":"persistent-user","type":"userMessage","text":prompt}}
+        }]}))
+        .await
+        .unwrap();
+    assert_eq!(
+        controller.harness.naming_context(id, true).await.unwrap()["firstUserMessage"],
+        prompt
+    );
+    service
+        .runtime
+        .lock()
+        .unwrap()
+        .saved
+        .records
+        .get_mut(id)
+        .unwrap()
+        .retry_at = None;
     accepted_for_test(&authorization, id, "persistent-first", prompt).await;
-    tokio::time::timeout(Duration::from_secs(5), generation.started.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), generation.started.notified())
+        .await
+        .unwrap();
     wait_idle(service).await;
     assert_eq!(native_title(&authorization, id).await, "持久侧边自动标题");
     assert_eq!(generation.inputs.lock().unwrap().len(), 1);
-    assert_eq!(generation.inputs.lock().unwrap()[0]["firstUserMessage"], prompt);
-    assert_eq!(service.runtime.lock().unwrap().saved.records[id].messages, 1);
+    assert_eq!(
+        generation.inputs.lock().unwrap()[0]["firstUserMessage"],
+        prompt
+    );
+    assert_eq!(
+        service.runtime.lock().unwrap().saved.records[id].messages,
+        1
+    );
     release_engine(&authorization).await;
 }
 
@@ -1254,11 +1439,11 @@ async fn conversation_naming_disabled_during_generation_discards_late_result() {
             model: "fixture-model".into(),
             ..Default::default()
         };
-        crate::storage::test_write(directory.path(), crate::storage::Domain::SharedSettings,
-            &serde_json::to_vec(
-                &json!({"revision":2,"values":{"conversationNaming":settings}}),
-            )
-            .unwrap(),
+        crate::storage::test_write(
+            directory.path(),
+            crate::storage::Domain::SharedSettings,
+            &serde_json::to_vec(&json!({"revision":2,"values":{"conversationNaming":settings}}))
+                .unwrap(),
         )
         .unwrap();
     }
@@ -1291,7 +1476,13 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
         text: "not-json".into(),
         ..generation.clone()
     });
-    accepted_for_test(&auth, &id, "auto-fail-1", "接下来处理 OPT-022 表格换行渲染问题").await;
+    accepted_for_test(
+        &auth,
+        &id,
+        "auto-fail-1",
+        "接下来处理 OPT-022 表格换行渲染问题",
+    )
+    .await;
     auth.controller
         .publish_event(completed_turn(&id, "turn-auto-fail-1"));
     wait_idle(service).await;
@@ -1321,8 +1512,7 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
         let mut state = service.runtime.lock().unwrap();
         state.saved.records.get_mut(&id).unwrap().retry_at = Some(0);
     }
-    service
-        .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
     wait_idle(service).await;
     assert_eq!(native_title(&auth, &id).await, "修复 <br> 表格换行");
     let mut completed_events = Vec::new();
@@ -1369,8 +1559,7 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
         let mut state = service.runtime.lock().unwrap();
         state.saved.records.get_mut(&id).unwrap().retry_at = Some(0);
     }
-    service
-        .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
     wait_idle(service).await;
     let mut retry_events = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -1500,8 +1689,7 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
             .unwrap(),
     )
     .unwrap();
-    service
-        .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
     wait_idle(service).await;
     assert!(
         !service.runtime.lock().unwrap().saved.records[&id].notify_manual_failure,
@@ -1519,8 +1707,7 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
             .unwrap(),
     )
     .unwrap();
-    service
-        .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
     wait_idle(service).await;
     let mut reopen_events = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -1534,10 +1721,13 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
     );
 
     // 7) 持久化兼容与重启清零：旧存档无 notifyManualFailure 通过校验，重启加载残留 true 必须清零
-    assert!(validate_storage(&json!({
-        "records": {"legacy": {"owner": "d1", "phase": "queued", "force": true}},
-        "status": {}
-    })).is_ok());
+    assert!(
+        validate_storage(&json!({
+            "records": {"legacy": {"owner": "d1", "phase": "queued", "force": true}},
+            "status": {}
+        }))
+        .is_ok()
+    );
     {
         let mut state = service.runtime.lock().unwrap();
         let record = state.saved.records.get_mut(&id).unwrap();
@@ -1629,7 +1819,9 @@ fn conversation_naming_plan_a_signals_anti_hijack_and_weak_initial_defer() {
     assert!(signals::is_weak_initial_prompt("1"));
     assert!(signals::is_weak_initial_prompt("修复这个问题"));
     assert!(signals::is_weak_initial_prompt("为什么说这个文件不存在"));
-    assert!(!signals::is_weak_initial_prompt("排查 AGY 实例误显示占用问题"));
+    assert!(!signals::is_weak_initial_prompt(
+        "排查 AGY 实例误显示占用问题"
+    ));
 
     // 2) 复现 9def8040 场景：T07 提交收口后，T09-T11 设计并落地新版内置浏览器触发一次，
     //    未收口阶段顺带报修 T12 偶发 502 不触发第二次改名，避免覆盖主需求
@@ -1656,7 +1848,11 @@ fn conversation_naming_plan_a_signals_anti_hijack_and_weak_initial_defer() {
         "强追问不应触发刷新"
     );
     // T07 提交收口
-    service.observe(&completed_turn_with_users("t9def", "turn-7", &["提交相关代码"]));
+    service.observe(&completed_turn_with_users(
+        "t9def",
+        "turn-7",
+        &["提交相关代码"],
+    ));
     {
         let state = service.runtime.lock().unwrap();
         assert!(state.saved.records["t9def"].pending_boundary);
@@ -1792,7 +1988,10 @@ fn conversation_naming_r1_bugfixes_regression() {
     }
     service.on_turn_settled(
         "claude-shared-1",
-        SettledTurn::from_turn(&json!({"id": "ct-1", "status": "interrupted", "items": []}), None),
+        SettledTurn::from_turn(
+            &json!({"id": "ct-1", "status": "interrupted", "items": []}),
+            None,
+        ),
     );
     assert!(
         service.runtime.lock().unwrap().saved.records["claude-shared-1"].defer_initial_to_turn_end,
@@ -1815,7 +2014,10 @@ fn conversation_naming_r1_bugfixes_regression() {
     {
         let mut state = service.runtime.lock().unwrap();
         let rec = state.saved.records.get_mut("claude-shared-1").unwrap();
-        assert!(!rec.defer_initial_to_turn_end, "Claude 回合终态应唤醒弱首条首命名");
+        assert!(
+            !rec.defer_initial_to_turn_end,
+            "Claude 回合终态应唤醒弱首条首命名"
+        );
         assert_eq!(rec.phase, "queued");
         rec.generated_title = Some("修复登录白屏问题".into());
         rec.active_task_anchor = Some("修复登录白屏问题".into());
@@ -1840,7 +2042,10 @@ fn conversation_naming_r1_bugfixes_regression() {
     {
         let state = service.runtime.lock().unwrap();
         let rec = &state.saved.records["claude-shared-1"];
-        assert!(!rec.pending_refresh, "超 24 字收口语句 + git commit 本轮绝不能自消费触发刷新");
+        assert!(
+            !rec.pending_refresh,
+            "超 24 字收口语句 + git commit 本轮绝不能自消费触发刷新"
+        );
         assert!(rec.pending_boundary, "本轮收口应留待下一轮消费");
     }
     // Bug #5 + #6: 下一轮先发实质新需求，再发 steering "继续"，聚合评估仍命中 closure_boundary
@@ -2049,7 +2254,10 @@ fn conversation_naming_r2_bugfixes_regression() {
     {
         let state = service.runtime.lock().unwrap();
         let rec = &state.saved.records["claude-r2"];
-        assert!(rec.pending_boundary, "已完成轮次末尾的手动 /compact 完成应置位 pending_boundary");
+        assert!(
+            rec.pending_boundary,
+            "已完成轮次末尾的手动 /compact 完成应置位 pending_boundary"
+        );
         assert_eq!(rec.last_observed_compaction_id, "cmp-10");
     }
 
@@ -2080,7 +2288,8 @@ fn conversation_naming_r2_bugfixes_regression() {
         let mut state = service.runtime.lock().unwrap();
         state.settings_flags = Some((false, false));
     }
-    service.observe(&json!({"method": "remote/settingsChanged", "params": {"kind": "preferences"}}));
+    service
+        .observe(&json!({"method": "remote/settingsChanged", "params": {"kind": "preferences"}}));
     assert_eq!(
         service.runtime.lock().unwrap().settings_flags,
         None,
@@ -2100,7 +2309,10 @@ async fn conversation_naming_r3_and_architecture_regression() {
         rec.receive("first-u".into(), "将整个模块重构为异步管线并补齐测试");
         rec.generated_title = Some("重构模块为异步管线".into());
         rec.active_task_anchor = Some("将整个模块重构为异步管线并补齐测试".into());
-        state.saved.records.insert("codex-turn1-compact".into(), rec);
+        state
+            .saved
+            .records
+            .insert("codex-turn1-compact".into(), rec);
     }
     // 第 1 轮已 turn/started，轮中自动压缩必须留在轮内缓冲，绝不提前置 pending_boundary 造成同轮 steering 自消费
     service.observe(&json!({
@@ -2131,8 +2343,14 @@ async fn conversation_naming_r3_and_architecture_regression() {
     {
         let state = service.runtime.lock().unwrap();
         let rec = &state.saved.records["codex-turn1-compact"];
-        assert!(!rec.pending_refresh, "第 1 轮轮中自动压缩绝不可被同轮 steering 当轮自消费");
-        assert!(rec.pending_boundary, "第 1 轮结束后应把轮中压缩转存为 pending_boundary 供第 2 轮使用");
+        assert!(
+            !rec.pending_refresh,
+            "第 1 轮轮中自动压缩绝不可被同轮 steering 当轮自消费"
+        );
+        assert!(
+            rec.pending_boundary,
+            "第 1 轮结束后应把轮中压缩转存为 pending_boundary 供第 2 轮使用"
+        );
     }
 
     // 空闲态独立手动 /compact（无活跃 turn/started）立即持久化 pending_boundary 且跨重启保留
@@ -2216,7 +2434,10 @@ async fn conversation_naming_r3_and_architecture_regression() {
         let state = reopened.runtime.lock().unwrap();
         let rec = &state.saved.records["claude-multi"];
         assert!(rec.pending_boundary, "ct-1 提交收口应落定 pending_boundary");
-        assert!(!rec.pending_refresh, "ct-1 结算绝不能提前消费进行中的 ct-2 输入");
+        assert!(
+            !rec.pending_refresh,
+            "ct-1 结算绝不能提前消费进行中的 ct-2 输入"
+        );
     }
 
     // 另一会话测试同帧双终态 [T_n(completed), T_{n+1}(completed)] 按时间正序逐轮结算
@@ -2250,7 +2471,10 @@ async fn conversation_naming_r3_and_architecture_regression() {
     {
         let state = reopened.runtime.lock().unwrap();
         let rec = &state.saved.records["claude-double"];
-        assert!(rec.pending_refresh, "同帧双终态应先结算 ct-1 落边界再由 ct-2 触发 closure_boundary");
+        assert!(
+            rec.pending_refresh,
+            "同帧双终态应先结算 ct-1 落边界再由 ct-2 触发 closure_boundary"
+        );
         assert_eq!(rec.pending_refresh_reason, "closure_boundary");
         assert!(!rec.pending_boundary, "ct-1 收口不得错留到 ct-2 之后");
         assert_eq!(rec.last_observed_turn_id, "ct-2");
@@ -2259,7 +2483,10 @@ async fn conversation_naming_r3_and_architecture_regression() {
     // 3) 极速快回合弱首条：on_turn_settled 先于 receive() 到达时通过 first_turn_settled 避免卡死
     {
         let mut state = reopened.runtime.lock().unwrap();
-        state.saved.records.insert("fast-weak".into(), Record::default());
+        state
+            .saved
+            .records
+            .insert("fast-weak".into(), Record::default());
     }
     reopened.on_turn_settled(
         "fast-weak",
@@ -2294,12 +2521,18 @@ async fn conversation_naming_r3_and_architecture_regression() {
         pure_quote.receive("pq1".into(), "a.log 片段摘录");
         pure_quote.generated_title = Some("排查 a.log 片段报错".into());
         pure_quote.active_task_anchor = Some("a.log 片段摘录".into());
-        state.saved.records.insert("pure-quoted-first".into(), pure_quote);
+        state
+            .saved
+            .records
+            .insert("pure-quoted-first".into(), pure_quote);
     }
     // 先经历一次首轮空失败，再重试成功并带同轮 steering
     reopened.on_turn_settled(
         "quoted-first",
-        SettledTurn::from_turn(&json!({"id": "qf-fail", "status": "failed", "items": []}), None),
+        SettledTurn::from_turn(
+            &json!({"id": "qf-fail", "status": "failed", "items": []}),
+            None,
+        ),
     );
     reopened.on_turn_settled(
         "quoted-first",
@@ -2322,7 +2555,10 @@ async fn conversation_naming_r3_and_architecture_regression() {
     );
     reopened.on_turn_settled(
         "pure-quoted-first",
-        SettledTurn::from_turn(&json!({"id": "pq-fail", "status": "failed", "items": []}), None),
+        SettledTurn::from_turn(
+            &json!({"id": "pq-fail", "status": "failed", "items": []}),
+            None,
+        ),
     );
     reopened.on_turn_settled(
         "pure-quoted-first",
@@ -2360,7 +2596,10 @@ async fn conversation_naming_r3_and_architecture_regression() {
     let prev_ended = reopened.runtime.lock().unwrap().saved.records["idle-retry"].turn_ended_at;
     reopened.on_turn_settled(
         "idle-retry",
-        SettledTurn::from_turn(&json!({"id": "ir-fail", "status": "failed", "items": []}), None),
+        SettledTurn::from_turn(
+            &json!({"id": "ir-fail", "status": "failed", "items": []}),
+            None,
+        ),
     );
     assert_eq!(
         reopened.runtime.lock().unwrap().saved.records["idle-retry"].turn_ended_at,
@@ -2384,7 +2623,10 @@ async fn conversation_naming_r3_and_architecture_regression() {
     {
         let state = reopened.runtime.lock().unwrap();
         let rec = &state.saved.records["idle-retry"];
-        assert!(rec.pending_refresh, "空失败重试后应仍能命中 60 分钟 idle_resume");
+        assert!(
+            rec.pending_refresh,
+            "空失败重试后应仍能命中 60 分钟 idle_resume"
+        );
         assert_eq!(rec.pending_refresh_reason, "idle_resume");
     }
 
@@ -2399,7 +2641,8 @@ async fn conversation_naming_r3_and_architecture_regression() {
         .unwrap(),
     )
     .unwrap();
-    reopened.observe(&json!({"method": "remote/settingsChanged", "params": {"kind": "preferences"}}));
+    reopened
+        .observe(&json!({"method": "remote/settingsChanged", "params": {"kind": "preferences"}}));
     assert_eq!(
         reopened.runtime.lock().unwrap().settings_flags,
         Some((false, false)),
@@ -2426,7 +2669,10 @@ async fn conversation_naming_r3_and_architecture_regression() {
     {
         let state = naming.runtime.lock().unwrap();
         let rec = &state.saved.records[&id];
-        assert_eq!(rec.phase, "idle", "任何 !due 下的残留 retry 都必须收敛回 idle 防止 5 秒空转");
+        assert_eq!(
+            rec.phase, "idle",
+            "任何 !due 下的残留 retry 都必须收敛回 idle 防止 5 秒空转"
+        );
         assert_eq!(rec.retry_count, 0);
         assert!(rec.retry_at.is_none());
     }
@@ -2440,7 +2686,10 @@ async fn conversation_naming_r3_and_architecture_regression() {
     auth.controller
         .publish_event(completed_turn(&id, "turn-r3-fail"));
     wait_idle(naming).await;
-    assert_eq!(naming.runtime.lock().unwrap().saved.records[&id].phase, "retry");
+    assert_eq!(
+        naming.runtime.lock().unwrap().saved.records[&id].phase,
+        "retry"
+    );
 
     let off_refresh = Settings {
         enabled: true,
@@ -2460,7 +2709,10 @@ async fn conversation_naming_r3_and_architecture_regression() {
     {
         let state = naming.runtime.lock().unwrap();
         let rec = &state.saved.records[&id];
-        assert_eq!(rec.phase, "idle", "关闭自动更新命名后 retry 必须收敛回 idle 防止 5 秒空转");
+        assert_eq!(
+            rec.phase, "idle",
+            "关闭自动更新命名后 retry 必须收敛回 idle 防止 5 秒空转"
+        );
         assert_eq!(rec.retry_count, 0);
         assert!(rec.retry_at.is_none());
         assert!(!rec.pending_refresh);

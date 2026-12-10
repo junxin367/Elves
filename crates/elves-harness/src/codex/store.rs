@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 
 use super::super::{HarnessAuthorization, now_ms};
 
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Queued {
@@ -244,7 +243,9 @@ impl Store {
                     gate.phase = "recovering".into();
                 }
                 if recovered_editing_threads.contains(id) && gate.reason.is_empty() {
-                    gate.reason = "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑".into();
+                    gate.reason =
+                        "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑"
+                            .into();
                 }
             }
         }
@@ -470,7 +471,10 @@ mod tests {
         // 仅编辑草稿与直发记录不算活跃队列
         data.queues.insert(
             "t-editing".into(),
-            vec![make("e1", "editing", false), make("d1", "direct-sending", false)],
+            vec![
+                make("e1", "editing", false),
+                make("d1", "direct-sending", false),
+            ],
         );
         assert!(!data.has_active_queue("t-editing"));
 
@@ -665,7 +669,12 @@ mod tests {
             .unwrap();
         let reopened = Store::open(directory.path()).unwrap();
         assert_eq!(reopened.data.deletions["pending"].state, "unknown");
-        assert_eq!(reopened.data.deletions["pending"].attached_to_thread_id.as_deref(), Some("parent"));
+        assert_eq!(
+            reopened.data.deletions["pending"]
+                .attached_to_thread_id
+                .as_deref(),
+            Some("parent")
+        );
         assert_eq!(
             reopened.data.deletions["pending"].request_id.as_deref(),
             Some("delete-pending")
@@ -697,7 +706,10 @@ mod tests {
     fn legacy_task_records_are_retired_only_after_successful_installation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("remote-harness-state.json");
-        let bytes = serde_json::to_vec(&json!({"threadPins":["pinned"],"taskRecords":{"a":[{"id":"old"}]}})).unwrap();
+        let bytes = serde_json::to_vec(
+            &json!({"threadPins":["pinned"],"taskRecords":{"a":[{"id":"old"}]}}),
+        )
+        .unwrap();
         std::fs::write(&path, &bytes).unwrap();
         assert!(Store::open(directory.path()).is_err());
         let report = crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
@@ -706,9 +718,22 @@ mod tests {
         assert!(report.cleanup.warnings.is_empty());
         let mut store = Store::open(directory.path()).unwrap();
         assert!(store.data.thread_pins.contains("pinned"));
-        store.commit(|data| { data.thread_pins.insert("new".into()); Ok(()) }).unwrap();
+        store
+            .commit(|data| {
+                data.thread_pins.insert("new".into());
+                Ok(())
+            })
+            .unwrap();
         assert!(!path.exists());
-        assert!(store.database.read(crate::storage::Domain::Codex).unwrap().unwrap().get("taskRecords").is_none());
+        assert!(
+            store
+                .database
+                .read(crate::storage::Domain::Codex)
+                .unwrap()
+                .unwrap()
+                .get("taskRecords")
+                .is_none()
+        );
     }
 
     #[test]
@@ -728,13 +753,21 @@ mod tests {
     fn generation_timing_completed_codex_turn_survives_store_restart() {
         let directory = tempfile::tempdir().unwrap();
         let mut timing = crate::generation_metrics::GenerationTiming::new("turn");
-        timing.token(10); timing.token(151); timing.finish();
-        Store::open(directory.path()).unwrap().commit(|data| {
-            data.generation_timings.insert("thread".into(), timing);
-            Ok(())
-        }).unwrap();
+        timing.token(10);
+        timing.token(151);
+        timing.finish();
+        Store::open(directory.path())
+            .unwrap()
+            .commit(|data| {
+                data.generation_timings.insert("thread".into(), timing);
+                Ok(())
+            })
+            .unwrap();
         let store = Store::open(directory.path()).unwrap();
-        assert_eq!(store.data.generation_timings["thread"].duration(), Some(141));
+        assert_eq!(
+            store.data.generation_timings["thread"].duration(),
+            Some(141)
+        );
     }
 
     #[test]
@@ -779,10 +812,16 @@ mod tests {
         assert_eq!(live_items.len(), 2);
         assert_eq!(live_items[0]["paused"], true);
         assert_eq!(live_items[0]["manualPaused"], true);
-        assert_eq!(live_items[0]["pausedReason"], "已暂停自动发送，点击重试恢复");
+        assert_eq!(
+            live_items[0]["pausedReason"],
+            "已暂停自动发送，点击重试恢复"
+        );
         assert_eq!(live_items[1]["paused"], false);
         assert_eq!(live_items[1]["manualPaused"], false);
-        assert!(live_items[1]["pausedReason"].is_null(), "运行态其他排队消息不受单条手动暂停影响");
+        assert!(
+            live_items[1]["pausedReason"].is_null(),
+            "运行态其他排队消息不受单条手动暂停影响"
+        );
 
         // 重启后：即使 waiting 门禁转入 recovering，单条手动暂停仍保留自身标记与提示，不被旧系统原因覆盖；
         // 未暂停的 queued 项即使附带 gate.reason，其显式 paused 布尔字段仍为 false。
@@ -791,7 +830,10 @@ mod tests {
         let reopened_items = reopened_view["queuedMessages"].as_array().unwrap();
         assert_eq!(reopened_items[0]["paused"], true);
         assert_eq!(reopened_items[0]["manualPaused"], true);
-        assert_eq!(reopened_items[0]["pausedReason"], "已暂停自动发送，点击重试恢复");
+        assert_eq!(
+            reopened_items[0]["pausedReason"],
+            "已暂停自动发送，点击重试恢复"
+        );
         assert_eq!(reopened_items[1]["paused"], false);
         assert_eq!(reopened_items[1]["manualPaused"], false);
         assert_eq!(reopened_items[1]["pausedReason"], "旧系统原因");
@@ -807,15 +849,23 @@ mod tests {
         let ready_view = reopened_ready.queue("thread-manual", "ep");
         let ready_items = ready_view["queuedMessages"].as_array().unwrap();
         assert_eq!(ready_items[0]["manualPaused"], true);
-        assert_eq!(ready_items[0]["pausedReason"], "已暂停自动发送，点击重试恢复");
+        assert_eq!(
+            ready_items[0]["pausedReason"],
+            "已暂停自动发送，点击重试恢复"
+        );
         assert_eq!(ready_items[1]["manualPaused"], false);
-        assert!(ready_items[1]["pausedReason"].is_null(), "ready 状态下其他排队消息不受单条手动暂停影响");
+        assert!(
+            ready_items[1]["pausedReason"].is_null(),
+            "ready 状态下其他排队消息不受单条手动暂停影响"
+        );
 
         // 队列仅剩 manual_paused 项且原门禁为 waiting 时，重启后同样须转为 recovering，不能残留过期 waiting 门禁。
         store
             .commit(|data| {
-                data.queues
-                    .insert("thread-only-paused".into(), vec![make("p1", "唯一手动暂停", "paused", true)]);
+                data.queues.insert(
+                    "thread-only-paused".into(),
+                    vec![make("p1", "唯一手动暂停", "paused", true)],
+                );
                 data.queue_gates.insert(
                     "thread-only-paused".into(),
                     QueueGate {
@@ -830,8 +880,7 @@ mod tests {
             .unwrap();
         let reopened_only = Store::open(directory.path()).unwrap();
         assert_eq!(
-            reopened_only.data.queue_gates["thread-only-paused"].phase,
-            "recovering",
+            reopened_only.data.queue_gates["thread-only-paused"].phase, "recovering",
             "仅剩手动暂停项的队列重启后也必须将 waiting 门禁转入 recovering"
         );
     }

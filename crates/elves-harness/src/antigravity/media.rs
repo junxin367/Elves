@@ -205,7 +205,11 @@ pub(crate) fn file_path_to_uri(path: &str) -> String {
         if let Some(after_wsl) = lower
             .strip_prefix("wsl.localhost/")
             .map(|_| &unc_rest["wsl.localhost/".len()..])
-            .or_else(|| lower.strip_prefix("wsl$/").map(|_| &unc_rest["wsl$/".len()..]))
+            .or_else(|| {
+                lower
+                    .strip_prefix("wsl$/")
+                    .map(|_| &unc_rest["wsl$/".len()..])
+            })
             && let Some((_, linux_tail)) = after_wsl.split_once('/')
         {
             return format!("file:///{}", encode_path(linux_tail, false));
@@ -271,7 +275,8 @@ pub(crate) fn try_build_staged_media_block(
         return None;
     }
     // 严格核验文件位于本服务暂存区且非符号链接/重解析点，并直接通过已打开的文件句柄有界读取（消除 TOCTOU）。
-    let bytes = crate::input_files::read_owned_staged_file_bounded(state_dir, target_path, max_allowed)?;
+    let bytes =
+        crate::input_files::read_owned_staged_file_bounded(state_dir, target_path, max_allowed)?;
     let file_len = bytes.len();
     if !validate_binary_media(spec.mime, &bytes) {
         return None;
@@ -338,7 +343,9 @@ fn validate_id3v2_header(bytes: &[u8]) -> bool {
         | ((bytes[7] as usize) << 14)
         | ((bytes[8] as usize) << 7)
         | (bytes[9] as usize);
-    10usize.checked_add(tag_size).is_some_and(|end| end <= bytes.len())
+    10usize
+        .checked_add(tag_size)
+        .is_some_and(|end| end <= bytes.len())
 }
 
 fn validate_mp3(bytes: &[u8]) -> bool {
@@ -387,9 +394,7 @@ fn validate_mpeg(bytes: &[u8]) -> bool {
     }
     // MPEG-PS / elementary stream start code `00 00 01 xx` 或标准 188 字节对齐 MPEG-TS 包（禁止 < 188 字节误放行）
     (bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0x01)
-        || (bytes[0] == 0x47
-            && bytes.len() >= 188
-            && (bytes.len() == 188 || bytes[188] == 0x47))
+        || (bytes[0] == 0x47 && bytes.len() >= 188 && (bytes.len() == 188 || bytes[188] == 0x47))
 }
 
 /// 严格校验 ISO-BMFF（MP4 / MOV / 3GP / M4A）顶层 box 结构与 `moov` 存在性，
@@ -450,7 +455,15 @@ fn validate_isobmff(bytes: &[u8]) -> bool {
         if box_count == 0 {
             saw_valid_first = matches!(
                 box_type,
-                b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot" | b"pdin" | b"uuid"
+                b"ftyp"
+                    | b"moov"
+                    | b"mdat"
+                    | b"free"
+                    | b"skip"
+                    | b"wide"
+                    | b"pnot"
+                    | b"pdin"
+                    | b"uuid"
             );
             if !saw_valid_first {
                 return false;
@@ -840,9 +853,13 @@ mod tests {
         // 构造 ffmpeg / MediaRecorder 常见形态：8 字节未知长度 Segment (`01 FF FF FF FF FF FF FF`)
         let mut streaming_webm = Vec::new();
         streaming_webm.extend_from_slice(&[0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01]);
-        streaming_webm.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        streaming_webm.extend_from_slice(&[
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
         // 未知长度 Cluster (`01 FF FF FF FF FF FF FF`) + 合法 SimpleBlock
-        streaming_webm.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        streaming_webm.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
         streaming_webm.extend_from_slice(&[0xE7, 0x81, 0x00, 0xA3, 0x84, 0x81, 0x00, 0x00, 0x80]);
         assert!(validate_binary_media("video/webm", &streaming_webm));
         // 在未知长度 Cluster 尾部追加一个声称 10 字节但仅剩 2 字节的截断 SimpleBlock，应判定无效
@@ -853,9 +870,17 @@ mod tests {
         // 未知长度多 Cluster：第一个仅含 Timecode，第二个含 SimpleBlock 应通过；第二个尾部截断应拒绝
         let mut multi_cluster = Vec::new();
         multi_cluster.extend_from_slice(&[0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01]);
-        multi_cluster.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
-        multi_cluster.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xE7, 0x81, 0x00]);
-        multi_cluster.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xE7, 0x81, 0x01, 0xA3, 0x84, 0x81, 0x00, 0x00, 0x80]);
+        multi_cluster.extend_from_slice(&[
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        multi_cluster.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xE7, 0x81,
+            0x00,
+        ]);
+        multi_cluster.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xE7, 0x81,
+            0x01, 0xA3, 0x84, 0x81, 0x00, 0x00, 0x80,
+        ]);
         assert!(validate_binary_media("video/webm", &multi_cluster));
         assert!(validate_binary_media("video/x-matroska", &multi_cluster));
         let mut multi_truncated = multi_cluster.clone();
@@ -865,8 +890,13 @@ mod tests {
         // SimpleBlock 使用未知长度 VINT 必须拒绝
         let mut unknown_block = Vec::new();
         unknown_block.extend_from_slice(&[0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01]);
-        unknown_block.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
-        unknown_block.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xA3, 0xFF, 0x81, 0x00]);
+        unknown_block.extend_from_slice(&[
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        unknown_block.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xA3, 0xFF,
+            0x81, 0x00,
+        ]);
         assert!(!validate_binary_media("video/webm", &unknown_block));
 
         // Cluster 内非块子元素（如 Timecode 0xE7）或 Segment 内非 Cluster 元素（如 Cues）使用未知长度必须拒绝
@@ -884,9 +914,15 @@ mod tests {
         bad_moov.extend_from_slice(&16u32.to_be_bytes());
         bad_moov.extend_from_slice(b"moov\x00\x00\x00\x00\x00\x00\x00\x00");
         assert!(!validate_binary_media("video/mp4", &bad_moov));
-        assert!(!validate_binary_media("video/mpeg", b"GIF89a\x01\x00\x01\x00"));
+        assert!(!validate_binary_media(
+            "video/mpeg",
+            b"GIF89a\x01\x00\x01\x00"
+        ));
         assert!(!validate_binary_media("audio/mpeg", b"ID3 "));
-        assert!(!validate_binary_media("audio/mpeg", &[0xFF, 0xFF, 0xFF, 0xFF]));
+        assert!(!validate_binary_media(
+            "audio/mpeg",
+            &[0xFF, 0xFF, 0xFF, 0xFF]
+        ));
     }
 
     #[test]
@@ -896,8 +932,14 @@ mod tests {
         assert!(validate_binary_media("video/mp4", &valid_mp4));
         assert!(validate_binary_media("audio/mp4", &valid_mp4));
         assert!(!validate_binary_media("video/mp4", &valid_mp4[..20])); // 无 moov
-        assert!(!validate_binary_media("video/mp4", &valid_mp4[..valid_mp4.len() - 2])); // 截断
-        assert!(!validate_binary_media("video/mp4", b"not an mp4 file at all"));
+        assert!(!validate_binary_media(
+            "video/mp4",
+            &valid_mp4[..valid_mp4.len() - 2]
+        )); // 截断
+        assert!(!validate_binary_media(
+            "video/mp4",
+            b"not an mp4 file at all"
+        ));
 
         // WebM: 含 Cluster+SimpleBlock 通过，缺媒体块或截断拒绝
         let valid_webm = make_minimal_webm(true);
@@ -905,14 +947,32 @@ mod tests {
         assert!(validate_binary_media("audio/webm", &valid_webm));
         let no_block_webm = make_minimal_webm(false);
         assert!(!validate_binary_media("video/webm", &no_block_webm));
-        assert!(!validate_binary_media("video/webm", &valid_webm[..valid_webm.len() - 2]));
+        assert!(!validate_binary_media(
+            "video/webm",
+            &valid_webm[..valid_webm.len() - 2]
+        ));
 
         // PDF & WAV & MP3
-        assert!(validate_binary_media("application/pdf", b"%PDF-1.7\n1 0 obj\n%%EOF"));
-        assert!(!validate_binary_media("application/pdf", b"plain text renamed to pdf"));
-        assert!(validate_binary_media("audio/wav", b"RIFF\x24\x00\x00\x00WAVEfmt "));
-        assert!(!validate_binary_media("audio/wav", b"RIFF\x24\x00\x00\x00AVI "));
-        assert!(validate_binary_media("audio/mpeg", b"ID3\x03\x00\x00\x00\x00\x00\x00"));
+        assert!(validate_binary_media(
+            "application/pdf",
+            b"%PDF-1.7\n1 0 obj\n%%EOF"
+        ));
+        assert!(!validate_binary_media(
+            "application/pdf",
+            b"plain text renamed to pdf"
+        ));
+        assert!(validate_binary_media(
+            "audio/wav",
+            b"RIFF\x24\x00\x00\x00WAVEfmt "
+        ));
+        assert!(!validate_binary_media(
+            "audio/wav",
+            b"RIFF\x24\x00\x00\x00AVI "
+        ));
+        assert!(validate_binary_media(
+            "audio/mpeg",
+            b"ID3\x03\x00\x00\x00\x00\x00\x00"
+        ));
         assert!(!validate_binary_media("audio/mpeg", b"hello world"));
     }
 }

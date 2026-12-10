@@ -278,14 +278,19 @@ impl Identity {
             } else {
                 None
             };
-            let keep_origin = keep_signed_out.then(|| self.signed_out_origin.clone()).flatten();
+            let keep_origin = keep_signed_out
+                .then(|| self.signed_out_origin.clone())
+                .flatten();
             let (restored_scope, changed_at, changed_reason) = if !same_config {
                 (None, now_ms(), Some(ChangedReason::Config))
             } else if let Some(origin) = same_email_relogin {
                 (
                     Some(origin.scope),
                     origin.changed_at,
-                    origin.changed_reason.as_deref().and_then(ChangedReason::from_str),
+                    origin
+                        .changed_reason
+                        .as_deref()
+                        .and_then(ChangedReason::from_str),
                 )
             } else if self.signed_out && desktop.is_some() {
                 (None, now_ms(), Some(ChangedReason::Logout))
@@ -341,9 +346,7 @@ impl Identity {
         let email = native.clone().or_else(|| self.email.clone());
         let switched_known_email = self.email.is_some() && self.email != email;
         let email_changed = self.email != email;
-        let same_email_origin = if !switched_known_email
-            && let Some(mail) = email.as_deref()
-        {
+        let same_email_origin = if !switched_known_email && let Some(mail) = email.as_deref() {
             self.signed_out_origin
                 .as_ref()
                 .filter(|origin| origin.email.eq_ignore_ascii_case(mail))
@@ -442,7 +445,11 @@ pub(super) fn format_account_profile(identity: &Identity) -> (Option<String>, Op
 
 fn antigravity_account_scope(config: &EnvConfig, identity: &Identity) -> String {
     if let Some(email) = identity.email.as_deref().filter(|s| !s.trim().is_empty()) {
-        format!("agy:{}:email:{}", config.instance_id(), email.to_lowercase())
+        format!(
+            "agy:{}:email:{}",
+            config.instance_id(),
+            email.to_lowercase()
+        )
     } else {
         format!("agy:{}:pending:{}", config.instance_id(), identity.scope)
     }
@@ -469,7 +476,10 @@ fn identity_to_account_record(
         } else {
             "active".to_owned()
         },
-        observed_at: account.native_at.max(account.tier_at).max(account.changed_at),
+        observed_at: account
+            .native_at
+            .max(account.tier_at)
+            .max(account.changed_at),
         rpc_verified_at: account.tier_at,
         last_used_at: now,
         metadata: serde_json::json!({
@@ -518,9 +528,13 @@ fn identity_from_account_record(
         desktop,
         scope,
         email: record.email.clone(),
-        native_at: record.metadata["nativeAt"].as_u64().unwrap_or(record.observed_at),
+        native_at: record.metadata["nativeAt"]
+            .as_u64()
+            .unwrap_or(record.observed_at),
         tier,
-        tier_at: record.metadata["tierAt"].as_u64().unwrap_or(record.rpc_verified_at),
+        tier_at: record.metadata["tierAt"]
+            .as_u64()
+            .unwrap_or(record.rpc_verified_at),
         signed_out: record.is_signed_out(),
         changed_at: record.metadata["changedAt"].as_u64().unwrap_or(0),
         changed_reason: record.metadata["changedReason"]
@@ -686,120 +700,125 @@ impl Antigravity {
         let dir = self.directory.clone();
         let cached = self.quota_identities.lock().await.get(&id).cloned();
         let cfg = config.clone();
-        let (mut account, changed, healed_legacy_changed_at, previous_profile, prev_pending_profile_id) =
-            tokio::task::spawn_blocking({
-                let dir = dir.clone();
-                let id_read = id.clone();
-                move || {
-                    let stamp = app.as_ref().and_then(|p| {
-                        let m = p.symlink_metadata().ok()?;
-                        (m.is_file()
-                            && m.len() <= 2 * 1024 * 1024
-                            && p.parent()?.symlink_metadata().ok()?.is_dir())
-                        .then_some((p.clone(), m.len(), m.modified().ok()?))
-                    });
-                    let desktop = if stamp.is_some()
-                        && cached.as_ref().is_some_and(|i| i.desktop_stamp == stamp)
+        let (
+            mut account,
+            changed,
+            healed_legacy_changed_at,
+            previous_profile,
+            prev_pending_profile_id,
+        ) = tokio::task::spawn_blocking({
+            let dir = dir.clone();
+            let id_read = id.clone();
+            move || {
+                let stamp = app.as_ref().and_then(|p| {
+                    let m = p.symlink_metadata().ok()?;
+                    (m.is_file()
+                        && m.len() <= 2 * 1024 * 1024
+                        && p.parent()?.symlink_metadata().ok()?.is_dir())
+                    .then_some((p.clone(), m.len(), m.modified().ok()?))
+                });
+                let desktop = if stamp.is_some()
+                    && cached.as_ref().is_some_and(|i| i.desktop_stamp == stamp)
+                {
+                    cached.as_ref().and_then(|i| i.desktop.clone())
+                } else {
+                    app.as_deref().and_then(app_email)
+                };
+                let mut healed_legacy_changed_at = false;
+                let previous = cached.or_else(|| {
+                    let record = crate::account_profile::read_active_account(&dir, &id_read)
+                        .ok()
+                        .flatten()?;
+                    let mut identity = identity_from_account_record(&record, &cfg)?;
+                    // 用户确认（AGY-006 方案 A 保守安全自愈）：
+                    // 旧版曾把 WSL/纯 CLI 实例首次由 TUI/CLI 确认邮箱（None -> Some）误写入 changedAt，
+                    // 仅当旧库记录缺少 changedReason、无桌面登录来源（desktop 为空）、状态为 active
+                    // 且该实例在 account_profiles 中仅有唯一账号档案时安全归零，绝不放宽多账号切换隔离。
+                    if record.is_active()
+                        && identity.email.is_some()
+                        && identity.desktop.is_none()
+                        && desktop.is_none()
+                        && identity.changed_at > 0
+                        && identity.changed_reason.is_none()
+                        && let Ok(profiles) =
+                            crate::account_profile::list_account_profiles(&dir, &id_read)
+                        && profiles.len() == 1
+                        && profiles[0].profile_id == record.profile_id
                     {
-                        cached.as_ref().and_then(|i| i.desktop.clone())
-                    } else {
-                        app.as_deref().and_then(app_email)
-                    };
-                    let mut healed_legacy_changed_at = false;
-                    let previous = cached.or_else(|| {
-                        let record = crate::account_profile::read_active_account(&dir, &id_read)
-                            .ok()
-                            .flatten()?;
-                        let mut identity = identity_from_account_record(&record, &cfg)?;
-                        // 用户确认（AGY-006 方案 A 保守安全自愈）：
-                        // 旧版曾把 WSL/纯 CLI 实例首次由 TUI/CLI 确认邮箱（None -> Some）误写入 changedAt，
-                        // 仅当旧库记录缺少 changedReason、无桌面登录来源（desktop 为空）、状态为 active
-                        // 且该实例在 account_profiles 中仅有唯一账号档案时安全归零，绝不放宽多账号切换隔离。
-                        if record.is_active()
-                            && identity.email.is_some()
-                            && identity.desktop.is_none()
-                            && desktop.is_none()
-                            && identity.changed_at > 0
-                            && identity.changed_reason.is_none()
-                            && let Ok(profiles) =
-                                crate::account_profile::list_account_profiles(&dir, &id_read)
-                            && profiles.len() == 1
-                            && profiles[0].profile_id == record.profile_id
-                        {
-                            identity.changed_at = 0;
-                            healed_legacy_changed_at = true;
-                        }
-                        Some(identity)
-                    });
-                    let previous_profile = previous.as_ref().map(format_account_profile);
-                    let prev_pending_id = previous.as_ref().and_then(|prev| {
-                        prev.email.is_none().then(|| {
-                            let scope = antigravity_account_scope(&cfg, prev);
-                            crate::account_profile::account_profile_id(&id_read, &scope)
-                        })
-                    });
-                    let first = previous.is_none() && desktop.is_some();
-                    // 多账号无缝切回：若桌面登录邮箱切换到另一个已存档历史账号，直接恢复其原 scope、等级与额度绑定。
-                    let switched_to_stored = desktop.as_deref().and_then(|mail| {
-                        let changing_user = previous
-                            .as_ref()
-                            .is_none_or(|prev| prev.desktop.as_deref() != Some(mail));
-                        if !changing_user {
-                            return None;
-                        }
-                        let target_scope =
-                            format!("agy:{}:email:{}", cfg.instance_id(), mail.to_lowercase());
-                        crate::account_profile::find_account_by_scope(&dir, &id_read, &target_scope)
-                            .ok()
-                            .flatten()
-                            .filter(|record| !record.is_signed_out())
-                            .and_then(|record| identity_from_account_record(&record, &cfg))
-                            .map(|mut restored| {
-                                restored.desktop = desktop.clone();
-                                restored.signed_out_origin = None;
-                                if let Some(prev) = previous.as_ref() {
-                                    if prev.email.is_some() && prev.email != restored.email {
-                                        // 多账号切回历史账号时刷新 changed_at 并持久化，防止切换前其他账号的本地转录混入当前窗口消耗预测。
-                                        restored.changed_at = now_ms();
-                                        restored.changed_reason = Some(ChangedReason::Switch);
-                                    } else if prev.signed_out {
-                                        restored.changed_at = now_ms();
-                                        restored.changed_reason = Some(ChangedReason::Logout);
-                                    } else if prev.changed_at > restored.changed_at {
-                                        // 即便经由未确认邮箱中间态切回历史存档，changed_at 水位也绝不倒退，防止跨账号污染。
-                                        restored.changed_at = prev.changed_at;
-                                        restored.changed_reason =
-                                            prev.changed_reason.or(restored.changed_reason);
-                                    } else if prev.changed_at == restored.changed_at
-                                        && restored.changed_reason.is_none()
-                                    {
-                                        restored.changed_reason = prev.changed_reason;
-                                    }
+                        identity.changed_at = 0;
+                        healed_legacy_changed_at = true;
+                    }
+                    Some(identity)
+                });
+                let previous_profile = previous.as_ref().map(format_account_profile);
+                let prev_pending_id = previous.as_ref().and_then(|prev| {
+                    prev.email.is_none().then(|| {
+                        let scope = antigravity_account_scope(&cfg, prev);
+                        crate::account_profile::account_profile_id(&id_read, &scope)
+                    })
+                });
+                let first = previous.is_none() && desktop.is_some();
+                // 多账号无缝切回：若桌面登录邮箱切换到另一个已存档历史账号，直接恢复其原 scope、等级与额度绑定。
+                let switched_to_stored = desktop.as_deref().and_then(|mail| {
+                    let changing_user = previous
+                        .as_ref()
+                        .is_none_or(|prev| prev.desktop.as_deref() != Some(mail));
+                    if !changing_user {
+                        return None;
+                    }
+                    let target_scope =
+                        format!("agy:{}:email:{}", cfg.instance_id(), mail.to_lowercase());
+                    crate::account_profile::find_account_by_scope(&dir, &id_read, &target_scope)
+                        .ok()
+                        .flatten()
+                        .filter(|record| !record.is_signed_out())
+                        .and_then(|record| identity_from_account_record(&record, &cfg))
+                        .map(|mut restored| {
+                            restored.desktop = desktop.clone();
+                            restored.signed_out_origin = None;
+                            if let Some(prev) = previous.as_ref() {
+                                if prev.email.is_some() && prev.email != restored.email {
+                                    // 多账号切回历史账号时刷新 changed_at 并持久化，防止切换前其他账号的本地转录混入当前窗口消耗预测。
+                                    restored.changed_at = now_ms();
+                                    restored.changed_reason = Some(ChangedReason::Switch);
+                                } else if prev.signed_out {
+                                    restored.changed_at = now_ms();
+                                    restored.changed_reason = Some(ChangedReason::Logout);
+                                } else if prev.changed_at > restored.changed_at {
+                                    // 即便经由未确认邮箱中间态切回历史存档，changed_at 水位也绝不倒退，防止跨账号污染。
+                                    restored.changed_at = prev.changed_at;
+                                    restored.changed_reason =
+                                        prev.changed_reason.or(restored.changed_reason);
+                                } else if prev.changed_at == restored.changed_at
+                                    && restored.changed_reason.is_none()
+                                {
+                                    restored.changed_reason = prev.changed_reason;
                                 }
-                                restored
-                            })
-                    });
-                    let (mut account, changed) = if let Some(restored) = switched_to_stored {
-                        (restored, true)
-                    } else {
-                        let mut account =
-                            previous.unwrap_or_else(|| Identity::new(&cfg, desktop.clone()));
-                        let changed =
-                            account.reconcile(&cfg, desktop) || first || healed_legacy_changed_at;
-                        (account, changed)
-                    };
-                    account.desktop_stamp = stamp;
-                    (
-                        account,
-                        changed,
-                        healed_legacy_changed_at,
-                        previous_profile,
-                        prev_pending_id,
-                    )
-                }
-            })
-            .await
-            .unwrap_or_else(|_| (Identity::new(config, None), false, false, None, None));
+                            }
+                            restored
+                        })
+                });
+                let (mut account, changed) = if let Some(restored) = switched_to_stored {
+                    (restored, true)
+                } else {
+                    let mut account =
+                        previous.unwrap_or_else(|| Identity::new(&cfg, desktop.clone()));
+                    let changed =
+                        account.reconcile(&cfg, desktop) || first || healed_legacy_changed_at;
+                    (account, changed)
+                };
+                account.desktop_stamp = stamp;
+                (
+                    account,
+                    changed,
+                    healed_legacy_changed_at,
+                    previous_profile,
+                    prev_pending_id,
+                )
+            }
+        })
+        .await
+        .unwrap_or_else(|_| (Identity::new(config, None), false, false, None, None));
         let prev_scope_before_observe = account.scope.clone();
         let was_signed_out = account.signed_out;
         let scope_matched = observation
@@ -880,7 +899,8 @@ impl Antigravity {
                     .is_ok()
                 } else {
                     let record = identity_to_account_record(&id_write, &write);
-                    let ok = crate::account_profile::upsert_active_account(&dir, record.clone()).is_ok();
+                    let ok =
+                        crate::account_profile::upsert_active_account(&dir, record.clone()).is_ok();
                     if ok
                         && let Some(old_pending) = cleanup_pending
                         && old_pending != record.profile_id

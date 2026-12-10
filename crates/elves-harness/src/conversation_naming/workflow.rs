@@ -152,7 +152,10 @@ impl ConversationNaming {
         self.change_record(&mut state, id, |record| {
             record.manual = true;
             record.title_source = "manual".into();
-            record.revision = record.revision.checked_add(1).context("命名修订号已达上限")?;
+            record.revision = record
+                .revision
+                .checked_add(1)
+                .context("命名修订号已达上限")?;
             record.phase = "idle".into();
             record.force = false;
             record.pending_refresh = false;
@@ -260,10 +263,7 @@ impl ConversationNaming {
                         record.defer_initial_to_turn_end = false;
                         dirty = true;
                         if enabled {
-                            if matches!(
-                                record.phase.as_str(),
-                                "" | "idle" | "failed" | "retry"
-                            ) {
+                            if matches!(record.phase.as_str(), "" | "idle" | "failed" | "retry") {
                                 record.phase = "queued".into();
                                 record.retry_count = 0;
                                 record.retry_at = None;
@@ -303,9 +303,8 @@ impl ConversationNaming {
                             for text in &effective_inputs {
                                 tickets.extend(signals::extract_ticket_ids(text));
                             }
-                            let has_new_ticket = tickets
-                                .iter()
-                                .any(|t| !record.anchor_tickets.contains(t));
+                            let has_new_ticket =
+                                tickets.iter().any(|t| !record.anchor_tickets.contains(t));
                             let has_explicit_shift = effective_inputs
                                 .iter()
                                 .any(|text| signals::has_explicit_shift_text(text));
@@ -374,10 +373,8 @@ impl ConversationNaming {
                                 record.pending_refresh_reason = reason.into();
                                 record.substantive_since_check = 0;
                                 record.pending_anchor_candidate = Some(clip_anchor(primary_input));
-                                if matches!(
-                                    record.phase.as_str(),
-                                    "" | "idle" | "failed" | "retry"
-                                ) {
+                                if matches!(record.phase.as_str(), "" | "idle" | "failed" | "retry")
+                                {
                                     record.phase = "queued".into();
                                     record.retry_count = 0;
                                     record.retry_at = None;
@@ -490,17 +487,13 @@ impl ConversationNaming {
             }
             "item/completed" => {
                 let item = &event["params"]["item"];
-                let turn_id = event["params"]["turnId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty());
+                let turn_id = event["params"]["turnId"].as_str().filter(|s| !s.is_empty());
                 if signals::item_is_completed_compaction(item) {
                     let compaction_id = item["id"]
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
-                        .unwrap_or_else(|| {
-                            format!("{}:compaction", turn_id.unwrap_or("item"))
-                        });
+                        .unwrap_or_else(|| format!("{}:compaction", turn_id.unwrap_or("item")));
                     let is_active_turn = {
                         let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                         let active = turn_id.is_some_and(|tid| {
@@ -668,8 +661,8 @@ impl ConversationNaming {
             };
             let outcome = async {
                 let settings = service.settings(&controller).await?;
-                let side = controller.harness.any_side(&id).await
-                    || controller.antigravity.is_side(&id);
+                let side =
+                    controller.harness.any_side(&id).await || controller.antigravity.is_side(&id);
                 let spawn_worker = {
                     let mut state = service.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     let is_codex = !crate::claude::Claude::owns_id(&id)
@@ -797,10 +790,7 @@ impl ConversationNaming {
     /// - 尚无共享设置文档时，已挂载 controller 的真实实例返回默认 `(false, true)`（保守不触发），
     ///   未挂载 controller 的纯单元测试返回 `None`。
     fn read_settings_flags_sync(&self) -> Option<(bool, bool)> {
-        match self
-            .storage
-            .read(crate::storage::Domain::SharedSettings)
-        {
+        match self.storage.read(crate::storage::Domain::SharedSettings) {
             Ok(Some(doc)) => {
                 let naming = &doc["values"]["conversationNaming"];
                 let enabled = naming["enabled"].as_bool().unwrap_or(false);
@@ -1649,8 +1639,7 @@ impl ConversationNaming {
         authorization.check().await?;
         // 仅校验会话存在与可访问，不在此同步等外部 WSL 历史；真正后台执行 run() 时再按需同步。
         self.context(controller, id, false, false).await?;
-        let side = controller.harness.any_side(id).await
-            || controller.antigravity.is_side(id);
+        let side = controller.harness.any_side(id).await || controller.antigravity.is_side(id);
         let lock = self.rename_lock(id).await;
         let _rename = lock.lock().await;
         let permit = authorization.prepare_dispatch().await?;
@@ -1667,7 +1656,10 @@ impl ConversationNaming {
                 }
                 record.owner = authorization.device.id.clone();
                 record.side = side;
-                record.revision = record.revision.checked_add(1).context("命名修订号已达上限")?;
+                record.revision = record
+                    .revision
+                    .checked_add(1)
+                    .context("命名修订号已达上限")?;
                 record.force = true;
                 record.notify_manual_failure = true;
                 record.pending_refresh = false;

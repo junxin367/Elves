@@ -232,10 +232,8 @@ fn summarize(action: &str, duration_ms: u64, now_ms: u64) {
         due
     };
     if let Some(record) = due {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "remote_access.execution_summary",
-            record,
-        );
+        let _ =
+            crate::diagnostic_log::append_diagnostic_log("remote_access.execution_summary", record);
     }
 }
 
@@ -247,10 +245,8 @@ pub(crate) fn flush_summary(force: bool) {
         .unwrap_or_else(|e| e.into_inner())
         .take(super::now_ms(), force);
     if let Some(record) = due {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "remote_access.execution_summary",
-            record,
-        );
+        let _ =
+            crate::diagnostic_log::append_diagnostic_log("remote_access.execution_summary", record);
     }
 }
 
@@ -289,12 +285,23 @@ mod tests {
 
     #[test]
     fn writes_failures_queued_and_slow_calls_stay_individual_while_fast_reads_are_summarized() {
-        assert!(logs_individually(true, &json!("completed"), 5), "写操作总是逐条记录");
+        assert!(
+            logs_individually(true, &json!("completed"), 5),
+            "写操作总是逐条记录"
+        );
         for outcome in ["failed", "rejected", "unknown", "queued"] {
             assert!(logs_individually(false, &json!(outcome), 5), "{outcome}");
         }
-        assert!(logs_individually(false, &json!("completed"), SLOW_EXECUTION_MS));
-        assert!(!logs_individually(false, &json!("completed"), SLOW_EXECUTION_MS - 1));
+        assert!(logs_individually(
+            false,
+            &json!("completed"),
+            SLOW_EXECUTION_MS
+        ));
+        assert!(!logs_individually(
+            false,
+            &json!("completed"),
+            SLOW_EXECUTION_MS - 1
+        ));
     }
 
     #[test]
@@ -305,7 +312,10 @@ mod tests {
             summary.add("sidebar", duration, 1_000 + index as u64);
         }
         summary.add("history", 40, 2_000);
-        assert!(summary.take(1_000 + SUMMARY_WINDOW_MS - 1, false).is_none(), "未满一分钟不写");
+        assert!(
+            summary.take(1_000 + SUMMARY_WINDOW_MS - 1, false).is_none(),
+            "未满一分钟不写"
+        );
         let record = summary.take(1_000 + SUMMARY_WINDOW_MS, false).unwrap();
         assert_eq!(record["windowStartMs"], 1_000);
         assert_eq!(
@@ -319,7 +329,10 @@ mod tests {
         assert!(summary.take(10_000_000, true).is_none(), "写出后窗口清空");
         summary.add("thread", 2, 5_000);
         let forced = summary.take(5_001, true).unwrap();
-        assert_eq!(forced["actions"]["thread"]["count"], 1, "退出前强制写出未满一分钟的窗口");
+        assert_eq!(
+            forced["actions"]["thread"]["count"], 1,
+            "退出前强制写出未满一分钟的窗口"
+        );
     }
 }
 

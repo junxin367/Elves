@@ -136,7 +136,10 @@ pub(super) async fn handle(
 ) -> Result<Json<Value>, ApiError> {
     // 网页、PWA、Android 不开放远程会话管理接口；远程密码和设备授权不能提升为本机管理权限。
     if !state.desktop {
-        return Err(ApiError::new(403, "远程会话管理仅可在 Elves 本机客户端使用"));
+        return Err(ApiError::new(
+            403,
+            "远程会话管理仅可在 Elves 本机客户端使用",
+        ));
     }
     let device = authorized(&state, &headers).await?;
     let native_owner = state.desktop
@@ -145,7 +148,10 @@ pub(super) async fn handle(
         && crate::request_host(&headers, &uri) == format!("127.0.0.1:{}", state.settings.port)
         && device.key_id == desktop::DEVICE_KEY_ID;
     if !native_owner {
-        return Err(ApiError::new(403, "远程会话管理仅可在 Elves 本机客户端使用"));
+        return Err(ApiError::new(
+            403,
+            "远程会话管理仅可在 Elves 本机客户端使用",
+        ));
     }
     state
         .controller

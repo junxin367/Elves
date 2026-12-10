@@ -110,13 +110,23 @@ impl Antigravity {
             // 文件未变复用已发布快照。绝不在持有 saved/requests/runtimes 锁时等待文件读取。
             let pinned_ids: Vec<_> = {
                 let saved = self.saved.read_snapshot();
-                snapshot.iter().filter(|(id, rt)| rt.client.is_live()
-                    && saved.conversations.get(id).is_some_and(|c| !c.active() && c.has_pending_native_wait()))
-                    .map(|(id, _)| id.clone()).collect()
+                snapshot
+                    .iter()
+                    .filter(|(id, rt)| {
+                        rt.client.is_live()
+                            && saved
+                                .conversations
+                                .get(id)
+                                .is_some_and(|c| !c.active() && c.has_pending_native_wait())
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
             };
-            futures_util::stream::iter(pinned_ids).for_each_concurrent(4, |id| async move {
-                self.sync_local_transcript_if_available(&id).await;
-            }).await;
+            futures_util::stream::iter(pinned_ids)
+                .for_each_concurrent(4, |id| async move {
+                    self.sync_local_transcript_if_available(&id).await;
+                })
+                .await;
             let waiting: HashSet<String> = self
                 .requests
                 .lock()
@@ -125,36 +135,35 @@ impl Antigravity {
                 .filter(|(_, map)| !map.is_empty())
                 .map(|(id, _)| id.clone())
                 .collect();
-            let states: HashMap<String, SessionState> = self
-                .saved
-                .read_snapshot()
-                .conversations
-                .iter()
-                .filter(|(id, _)| snapshot.iter().any(|(thread_id, _)| thread_id == *id))
-                .map(|(id, c)| {
-                    let pinned = c.has_pending_native_wait();
-                    let is_side = c.is_side();
-                    let side_busy = is_side
-                        && (self.is_side_viewed(id)
-                            || !c.remote_queue.messages.is_empty()
-                            || c.remote_queue
-                                .edits
-                                .values()
-                                .any(|e| !matches!(e.state.as_str(), "committed" | "canceled")));
-                    (
-                        id.clone(),
-                        SessionState {
-                            instance_id: c.config.instance_id(),
-                            busy: c.deleted
-                                || c.active()
-                                || c.compacting()
-                                || waiting.contains(id)
-                                || side_busy,
-                            pinned,
-                        },
-                    )
-                })
-                .collect();
+            let states: HashMap<String, SessionState> =
+                self.saved
+                    .read_snapshot()
+                    .conversations
+                    .iter()
+                    .filter(|(id, _)| snapshot.iter().any(|(thread_id, _)| thread_id == *id))
+                    .map(|(id, c)| {
+                        let pinned = c.has_pending_native_wait();
+                        let is_side = c.is_side();
+                        let side_busy = is_side
+                            && (self.is_side_viewed(id)
+                                || !c.remote_queue.messages.is_empty()
+                                || c.remote_queue.edits.values().any(|e| {
+                                    !matches!(e.state.as_str(), "committed" | "canceled")
+                                }));
+                        (
+                            id.clone(),
+                            SessionState {
+                                instance_id: c.config.instance_id(),
+                                busy: c.deleted
+                                    || c.active()
+                                    || c.compacting()
+                                    || waiting.contains(id)
+                                    || side_busy,
+                                pinned,
+                            },
+                        )
+                    })
+                    .collect();
 
             let mut by_instance: HashMap<String, Vec<Candidate>> = HashMap::new();
             for (thread_id, runtime) in snapshot {
@@ -310,7 +319,12 @@ impl Antigravity {
                 let empty_ms = host.empty_for().map(|d| d.as_millis() as u64).unwrap_or(0);
                 if self
                     .acp_pool
-                    .try_close_host_if_empty(host.clone(), policy.graceful_wait, true, Duration::ZERO)
+                    .try_close_host_if_empty(
+                        host.clone(),
+                        policy.graceful_wait,
+                        true,
+                        Duration::ZERO,
+                    )
                     .await
                 {
                     reclaimed += 1;
@@ -415,8 +429,18 @@ impl Antigravity {
         // 写盘可能晚于 prompt 回执；即使没有网页打开，分离前也要用此会话的转录再核对一次。
         // 同文件水位复用已有同步缓存；读盘在 saved/会话锁以外，随后仍在锁内复核代次、活动与等待。
         if !matches!(reason, ReclaimReason::BackgroundPinExpired)
-            && self.saved.read_snapshot().conversations.get(id).is_some_and(|c|
-                !c.active() && c.turns.last().is_some_and(super::task_notices::may_have_wait_receipts)) {
+            && self
+                .saved
+                .read_snapshot()
+                .conversations
+                .get(id)
+                .is_some_and(|c| {
+                    !c.active()
+                        && c.turns
+                            .last()
+                            .is_some_and(super::task_notices::may_have_wait_receipts)
+                })
+        {
             self.sync_local_transcript_if_available(id).await;
         }
         let Ok(_lifecycle) = self.lifecycle_gate.try_read() else {
@@ -445,7 +469,9 @@ impl Antigravity {
                     expected_runtime: Some(&candidate.runtime),
                     protect_unsettled_command: matches!(
                         reason,
-                        ReclaimReason::Idle | ReclaimReason::OverLimit | ReclaimReason::WriterBroken
+                        ReclaimReason::Idle
+                            | ReclaimReason::OverLimit
+                            | ReclaimReason::WriterBroken
                     ),
                     lease_reason: if reason == ReclaimReason::WriterBroken {
                         "writer_broken_reclaim"

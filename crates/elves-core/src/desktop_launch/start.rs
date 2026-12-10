@@ -30,7 +30,9 @@ impl ShellFileItem {
         unsafe { SHParseDisplayName(PCWSTR(path.as_ptr()), None, &mut item, 0, None) }
             .map_err(|error| LaunchError::LaunchFailed(error.to_string()))?;
         if item.is_null() {
-            return Err(LaunchError::LaunchFailed("无法取得所选文件的原生位置".into()));
+            return Err(LaunchError::LaunchFailed(
+                "无法取得所选文件的原生位置".into(),
+            ));
         }
         Ok(Self(item))
     }
@@ -127,17 +129,18 @@ fn is_windows_terminal(program: &Path, escape_wt_semicolon: bool) -> bool {
 }
 
 fn needs_visible_console(program: &Path) -> bool {
-    program.extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
-    }) || program.file_name().is_some_and(|name| {
-        name.eq_ignore_ascii_case("pwsh.exe")
-            || name.eq_ignore_ascii_case("powershell.exe")
-            || name.eq_ignore_ascii_case("wsl.exe")
-            || name.eq_ignore_ascii_case("cmd.exe")
-            || name.eq_ignore_ascii_case("codex.exe")
-            || name.eq_ignore_ascii_case("claude.exe")
-            || name.eq_ignore_ascii_case("agy.exe")
-    })
+    program
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+        || program.file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case("pwsh.exe")
+                || name.eq_ignore_ascii_case("powershell.exe")
+                || name.eq_ignore_ascii_case("wsl.exe")
+                || name.eq_ignore_ascii_case("cmd.exe")
+                || name.eq_ignore_ascii_case("codex.exe")
+                || name.eq_ignore_ascii_case("claude.exe")
+                || name.eq_ignore_ascii_case("agy.exe")
+        })
 }
 
 fn prepare_arguments(args: &[OsString], is_wt: bool) -> Vec<OsString> {
@@ -164,7 +167,9 @@ pub(super) fn launch_executable(
     // 保留 Electron 应用的既有环境隔离；存在该变量时继续使用已移除变量的 Command，禁止修改服务的全局环境。
     if preserve_electron_isolation && std::env::var_os("ELECTRON_RUN_AS_NODE").is_some() {
         let mut command = crate::process::visible_interactive_command(program);
-        command.args(&effective_args).env_remove("ELECTRON_RUN_AS_NODE");
+        command
+            .args(&effective_args)
+            .env_remove("ELECTRON_RUN_AS_NODE");
         if let Some(dir) = current_dir {
             command.current_dir(dir);
         }
@@ -265,7 +270,9 @@ mod tests {
         assert!(is_windows_terminal(Path::new(r"C:\Apps\custom.exe"), true));
 
         assert!(needs_visible_console(Path::new("pwsh.exe")));
-        assert!(needs_visible_console(Path::new("C:/Windows/System32/wsl.exe")));
+        assert!(needs_visible_console(Path::new(
+            "C:/Windows/System32/wsl.exe"
+        )));
         assert!(needs_visible_console(Path::new(
             r"C:\Windows\System32\WindowsPowerShell\v1.0\POWERSHELL.EXE"
         )));

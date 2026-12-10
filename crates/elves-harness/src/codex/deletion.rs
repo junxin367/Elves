@@ -29,11 +29,19 @@ impl CodexHarness {
             {
                 let store = self.store.lock().await;
                 // 后代删除超时后可能已退出原生列表；列表缺失不能解除原删除回执的未知结果保护。
-                if store.data.deletions.iter().any(|(id, deletion)| deletion.state != "deleted"
-                    && (deletion.attached_to_thread_id.as_deref() == Some(source.as_str())
-                        || store.data.persistent_sides.get(id).is_some_and(|side| side.parent == source)))
-                {
-                    return Err(error(409, "持久侧边有尚未确认的删除，主会话未删除；请先核对原侧边删除回执"));
+                if store.data.deletions.iter().any(|(id, deletion)| {
+                    deletion.state != "deleted"
+                        && (deletion.attached_to_thread_id.as_deref() == Some(source.as_str())
+                            || store
+                                .data
+                                .persistent_sides
+                                .get(id)
+                                .is_some_and(|side| side.parent == source))
+                }) {
+                    return Err(error(
+                        409,
+                        "持久侧边有尚未确认的删除，主会话未删除；请先核对原侧边删除回执",
+                    ));
                 }
             }
             // 用户要求主会话删除覆盖全部持久侧边，包含重启后未加载及已归档的后代；只读列举不会恢复执行。
@@ -57,13 +65,22 @@ impl CodexHarness {
 
     async fn preflight_persistent_child(&self, id: &str, parent: &str) -> anyhow::Result<()> {
         self.check_deletion_barrier(id).await?;
-        let identity = self.runtime.request("thread/read",
-            json!({"threadId":id,"includeTurns":false}), None).await?;
+        let identity = self
+            .runtime
+            .request(
+                "thread/read",
+                json!({"threadId":id,"includeTurns":false}),
+                None,
+            )
+            .await?;
         crate::codex_service::normalize_session_response(&identity)?;
         if identity["thread"]["id"] != id
             || crate::codex_service::attached_parent_id(&identity["thread"]) != Some(parent)
         {
-            return Err(error(409, "持久侧边原生身份或父会话关系已变化，主会话未删除"));
+            return Err(error(
+                409,
+                "持久侧边原生身份或父会话关系已变化，主会话未删除",
+            ));
         }
         let status = &identity["thread"]["status"];
         let projection = self.projection.read().await;
@@ -99,11 +116,17 @@ impl CodexHarness {
         }
         drop(projection);
         let store = self.store.lock().await;
-        if store.data.queues.get(id).is_some_and(|queue| queue.iter().any(|message|
-            matches!(message.state.as_str(), "sending" | "unknown" | "direct-sending" | "direct-unknown")))
-            || store.data.edits.values().any(|edit| edit.thread_id == id
-                && !matches!(edit.state.as_str(), "editing" | "committed" | "canceled"))
-        {
+        if store.data.queues.get(id).is_some_and(|queue| {
+            queue.iter().any(|message| {
+                matches!(
+                    message.state.as_str(),
+                    "sending" | "unknown" | "direct-sending" | "direct-unknown"
+                )
+            })
+        }) || store.data.edits.values().any(|edit| {
+            edit.thread_id == id
+                && !matches!(edit.state.as_str(), "editing" | "committed" | "canceled")
+        }) {
             return Err(error(409, "侧边会话仍有待核对的发送或编辑，无法删除"));
         }
         Ok(())
@@ -179,7 +202,10 @@ impl CodexHarness {
                 // 使用 with_message 保留原错误域（避免合法 DeviceAuth 401 被误降级为 424）。
                 anyhow::Error::from(failure.downcast_ref::<ApiError>().map_or_else(
                     || ApiError::new(503, message.clone()),
-                    |err| err.with_message(message.clone()).with_outcome_unknown(false),
+                    |err| {
+                        err.with_message(message.clone())
+                            .with_outcome_unknown(false)
+                    },
                 ))
             })?;
         }
@@ -259,7 +285,10 @@ impl CodexHarness {
             }
         }
         if !terminal_status && !terminal_failure_status {
-            return Err(error(409, "会话执行状态未确认，本次未删除。请先重新读取并确认结束。"));
+            return Err(error(
+                409,
+                "会话执行状态未确认，本次未删除。请先重新读取并确认结束。",
+            ));
         }
         {
             let projection = self.projection.read().await;
@@ -282,7 +311,10 @@ impl CodexHarness {
                 return Err(error(409, "侧边会话执行中，无法删除"));
             }
         }
-        let descendants = self.persistent_descendants(id).await.map_err(delete_preflight_failure)?;
+        let descendants = self
+            .persistent_descendants(id)
+            .await
+            .map_err(delete_preflight_failure)?;
         for (child, parent) in &descendants {
             self.preflight_persistent_child(child, parent).await?;
         }
@@ -316,7 +348,8 @@ impl CodexHarness {
                 })
             }) || store.data.edits.values().any(|edit| {
                 // 用户要求取回草稿不锁住会话删除；未知编辑和在途发送仍须核对。
-                edit.thread_id == id && !matches!(edit.state.as_str(), "editing" | "committed" | "canceled")
+                edit.thread_id == id
+                    && !matches!(edit.state.as_str(), "editing" | "committed" | "canceled")
             }) {
                 return Err(error(
                     409,
@@ -326,8 +359,11 @@ impl CodexHarness {
             drop(store);
             for (child, _) in &descendants {
                 // 原生 attached 后代必须子级优先删除；每个子删除仍独立保存未知结果保护，失败不派发父删除。
-                Box::pin(self.delete_thread(child, authorization)).await.map_err(|failure|
-                    error(503, &format!("删除持久侧边失败，主会话未删除：{failure}")))?;
+                Box::pin(self.delete_thread(child, authorization))
+                    .await
+                    .map_err(|failure| {
+                        error(503, &format!("删除持久侧边失败，主会话未删除：{failure}"))
+                    })?;
             }
             // 仅关闭已经确认空闲的侧边，避免主会话删除后留下孤立正文；执行中侧边已在预检和锁内复查拦截。
             self.close_sides_for_deletion(id, authorization).await?;
@@ -342,7 +378,10 @@ impl CodexHarness {
                             device_id: authorization.device.id.clone(),
                             request_id: authorization.request_id.clone(),
                             cleanup_pending: false,
-                            attached_to_thread_id: crate::codex_service::attached_parent_id(&identity["thread"]).map(str::to_owned),
+                            attached_to_thread_id: crate::codex_service::attached_parent_id(
+                                &identity["thread"],
+                            )
+                            .map(str::to_owned),
                         },
                     );
                     Ok(())
@@ -537,7 +576,10 @@ pub(super) fn delete_preflight_failure(failure: anyhow::Error) -> anyhow::Error 
         .downcast_ref::<ApiError>()
         .map_or_else(
             || ApiError::new(503, message.clone()),
-            |err| err.with_message(message.clone()).with_outcome_unknown(false),
+            |err| {
+                err.with_message(message.clone())
+                    .with_outcome_unknown(false)
+            },
         )
         .into()
 }

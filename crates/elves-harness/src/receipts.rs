@@ -36,7 +36,6 @@ const COMPACT_STRING_LIMIT: usize = 512;
 const COMPACT_AFTER_LINES: usize = 4096;
 const COMPACT_AFTER_BYTES: u64 = 32 * 1024 * 1024;
 
-
 /// 按保留规则整理内存中的回执。`reserve` 是本次即将新增的条数，整理后保证还有这么多空位（除非剩下的都不能淘汰）。
 pub(crate) fn apply_retention(
     receipts: &mut HashMap<String, Receipt>,
@@ -111,7 +110,10 @@ fn validate_records(records: &HashMap<String, Receipt>) -> anyhow::Result<()> {
             "回执身份与主键不一致"
         );
         anyhow::ensure!(
-            matches!(receipt.state.as_str(), "pending" | "unknown" | "completed" | "failed"),
+            matches!(
+                receipt.state.as_str(),
+                "pending" | "unknown" | "completed" | "failed"
+            ),
             "不支持的回执状态，未改写原记录"
         );
     }
@@ -131,15 +133,27 @@ pub(crate) struct ReceiptLog {
 
 pub(crate) struct ReceiptWrite(crate::storage::Write);
 impl ReceiptWrite {
-    pub(crate) async fn finished(self) -> anyhow::Result<()> { self.0.finished().await }
+    pub(crate) async fn finished(self) -> anyhow::Result<()> {
+        self.0.finished().await
+    }
 }
 
 impl ReceiptLog {
     #[cfg(test)]
-    pub(crate) fn start(state_dir: &Path, receipts: &HashMap<String, Receipt>, rewrite: bool) -> anyhow::Result<Self> {
+    pub(crate) fn start(
+        state_dir: &Path,
+        receipts: &HashMap<String, Receipt>,
+        rewrite: bool,
+    ) -> anyhow::Result<Self> {
         let database = crate::storage::Database::open(state_dir)?;
-        if rewrite { database.write(crate::storage::Domain::Receipts, receipts)?; }
-        Ok(Self { database, pending_lines: AtomicUsize::new(0), pending_bytes: AtomicU64::new(0) })
+        if rewrite {
+            database.write(crate::storage::Domain::Receipts, receipts)?;
+        }
+        Ok(Self {
+            database,
+            pending_lines: AtomicUsize::new(0),
+            pending_bytes: AtomicU64::new(0),
+        })
     }
 
     /// 增量持久化启动期恢复的少量 `pending -> unknown` 回执，避免整域重写全部 20,000 条回执表，
@@ -175,8 +189,15 @@ impl ReceiptLog {
         match value {
             Ok(value) => {
                 self.pending_lines.fetch_add(1, Ordering::AcqRel);
-                self.pending_bytes.fetch_add(value.as_ref().map_or(0, |v| v.to_string().len() as u64), Ordering::AcqRel);
-                ReceiptWrite(self.database.submit_record(crate::storage::Domain::Receipts, key.into(), value))
+                self.pending_bytes.fetch_add(
+                    value.as_ref().map_or(0, |v| v.to_string().len() as u64),
+                    Ordering::AcqRel,
+                );
+                ReceiptWrite(self.database.submit_record(
+                    crate::storage::Domain::Receipts,
+                    key.into(),
+                    value,
+                ))
             }
             Err(error) => ReceiptWrite(crate::storage::Write::failed(error.to_string())),
         }
@@ -185,7 +206,8 @@ impl ReceiptLog {
     // 分级保留仍在业务内存中计算；定期事务同步精简与淘汰，不清理 unknown/pending/删除保护记录。
     pub(crate) fn compact_if_needed(&self, receipts: &HashMap<String, Receipt>) {
         if self.pending_lines.load(Ordering::Acquire) >= COMPACT_AFTER_LINES
-            || self.pending_bytes.load(Ordering::Acquire) >= COMPACT_AFTER_BYTES {
+            || self.pending_bytes.load(Ordering::Acquire) >= COMPACT_AFTER_BYTES
+        {
             drop(self.compact(receipts));
         }
     }
@@ -195,7 +217,10 @@ impl ReceiptLog {
             Ok(value) => {
                 self.pending_lines.store(0, Ordering::Release);
                 self.pending_bytes.store(0, Ordering::Release);
-                ReceiptWrite(self.database.submit(crate::storage::Domain::Receipts, value))
+                ReceiptWrite(
+                    self.database
+                        .submit(crate::storage::Domain::Receipts, value),
+                )
             }
             Err(error) => ReceiptWrite(crate::storage::Write::failed(error.to_string())),
         }
@@ -211,7 +236,6 @@ pub(crate) fn persisted(state_dir: &Path) -> HashMap<String, Value> {
         .map(|(key, receipt)| (key, serde_json::to_value(receipt).unwrap()))
         .collect()
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -250,14 +274,21 @@ mod tests {
             ("device:request", "device", "request", "unsupported"),
         ] {
             let directory = tempfile::tempdir().unwrap();
-            let value = serde_json::to_value(HashMap::from([
-                (key.to_owned(), receipt(device, request, state, 1, Value::Null)),
-            ])).unwrap();
-            crate::storage::save(directory.path(), crate::storage::Domain::Receipts, &value).unwrap();
+            let value = serde_json::to_value(HashMap::from([(
+                key.to_owned(),
+                receipt(device, request, state, 1, Value::Null),
+            )]))
+            .unwrap();
+            crate::storage::save(directory.path(), crate::storage::Domain::Receipts, &value)
+                .unwrap();
             assert!(validate_storage(&value).is_err());
             assert!(load(directory.path()).is_err());
-            assert_eq!(crate::storage::read_only(directory.path(), crate::storage::Domain::Receipts)
-                .unwrap(), Some(value), "校验失败必须保留原回执");
+            assert_eq!(
+                crate::storage::read_only(directory.path(), crate::storage::Domain::Receipts)
+                    .unwrap(),
+                Some(value),
+                "校验失败必须保留原回执"
+            );
         }
     }
 
@@ -447,9 +478,11 @@ mod tests {
         log.compact(&replayed).finished().await.unwrap();
         assert!(!directory.path().join(JOURNAL_FILE).exists());
         // 只保留当前业务库，不再双写旧版存档。
-        let snapshot: HashMap<String, Value> =
-            serde_json::from_slice(&crate::storage::test_bytes(directory.path(), crate::storage::Domain::Receipts))
-                .unwrap();
+        let snapshot: HashMap<String, Value> = serde_json::from_slice(&crate::storage::test_bytes(
+            directory.path(),
+            crate::storage::Domain::Receipts,
+        ))
+        .unwrap();
         assert_eq!(snapshot["d:r1"]["state"], "completed");
         assert!(
             snapshot["d:r1"].get("compacted").is_none(),
@@ -495,8 +528,7 @@ mod tests {
         .finished()
         .await
         .unwrap();
-        let blocked =
-            crate::storage::block_writes_for_tests(directory.path());
+        let blocked = crate::storage::block_writes_for_tests(directory.path());
         let error = log.compact(&HashMap::new()).finished().await.unwrap_err();
         assert!(error.to_string().contains("readonly"), "{error:#}");
         drop(blocked);

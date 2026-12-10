@@ -3,7 +3,9 @@ use serde_json::{Value, json};
 use super::super::HarnessAuthorization;
 use super::store::{Edit, Queued};
 use super::{CodexHarness, error, required, sent_key};
-use crate::codex_service::{attached_parent_id, normalize_session_response, normalize_thread_response};
+use crate::codex_service::{
+    attached_parent_id, normalize_session_response, normalize_thread_response,
+};
 
 #[cfg(test)]
 mod timing_tests {
@@ -14,46 +16,113 @@ mod timing_tests {
         for side in [false, true] {
             let (directory, authorization) = crate::tests::harness_fixture().await;
             let controller = &authorization.controller;
-            let main = controller.call_authorized("create",
-                json!({"projectId":"project-a","prompt":"wait"}), &authorization).await.unwrap();
+            let main = controller
+                .call_authorized(
+                    "create",
+                    json!({"projectId":"project-a","prompt":"wait"}),
+                    &authorization,
+                )
+                .await
+                .unwrap();
             let thread = if side {
-                let result = controller.call_authorized("createSideThread",
-                    json!({"threadId":main["threadId"]}), &authorization).await.unwrap();
-                controller.call_authorized("send", json!({"threadId":result["threadId"],
-                    "prompt":"wait","clientUserMessageId":"first"}), &authorization).await.unwrap();
+                let result = controller
+                    .call_authorized(
+                        "createSideThread",
+                        json!({"threadId":main["threadId"]}),
+                        &authorization,
+                    )
+                    .await
+                    .unwrap();
+                controller
+                    .call_authorized(
+                        "send",
+                        json!({"threadId":result["threadId"],
+                    "prompt":"wait","clientUserMessageId":"first"}),
+                        &authorization,
+                    )
+                    .await
+                    .unwrap();
                 result["threadId"].as_str().unwrap().to_owned()
-            } else { main["threadId"].as_str().unwrap().to_owned() };
+            } else {
+                main["threadId"].as_str().unwrap().to_owned()
+            };
             let file = directory.path().join("timing-attachment.txt");
             std::fs::write(&file, b"fixture").unwrap();
             let mut png = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
-            let data_url = format!("data:image/png;base64,{}",
-                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png.into_inner()));
+            image::DynamicImage::new_rgba8(1, 1)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let data_url = format!(
+                "data:image/png;base64,{}",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    png.into_inner()
+                )
+            );
             let input = json!({"prompt":"引导🙂A","clientUserMessageId":"selected-client",
                 "images":[{"dataUrl":data_url},{"dataUrl":data_url}],
                 "files":[{"kind":"file","name":"fixture","path":file,"size":7}]});
             let selected = Queued::new(input.clone(), &authorization);
             let message_id = selected.id.clone();
-            let sibling = Queued::new(json!({"prompt":"different sibling","clientUserMessageId":"sibling"}), &authorization);
+            let sibling = Queued::new(
+                json!({"prompt":"different sibling","clientUserMessageId":"sibling"}),
+                &authorization,
+            );
             if side {
-                controller.harness.projection.write().await.sides.threads.get_mut(&thread).unwrap()
-                    .queue.queues.insert(thread.clone(), vec![sibling, selected]);
+                controller
+                    .harness
+                    .projection
+                    .write()
+                    .await
+                    .sides
+                    .threads
+                    .get_mut(&thread)
+                    .unwrap()
+                    .queue
+                    .queues
+                    .insert(thread.clone(), vec![sibling, selected]);
             } else {
-                controller.harness.store.lock().await.commit(|data| {
-                    data.queues.insert(thread.clone(), vec![sibling, selected]);
-                    Ok(())
-                }).unwrap();
+                controller
+                    .harness
+                    .store
+                    .lock()
+                    .await
+                    .commit(|data| {
+                        data.queues.insert(thread.clone(), vec![sibling, selected]);
+                        Ok(())
+                    })
+                    .unwrap();
             }
             let path = directory.path().join("queued-timing.log");
             let _guard = crate::diagnostic_log::test_log_guard(path.clone());
-            let timing = crate::send_timing::Collector::new("codex-selected".into(), "steerQueued".into(),
-                "test-device".into(), true, &json!({"threadId":thread,"messageId":message_id}), std::time::Instant::now());
-            crate::send_timing::scope(timing.clone(), controller.harness.command("steerQueued",
-                json!({"threadId":thread,"messageId":message_id}), &authorization)).await.unwrap();
+            let timing = crate::send_timing::Collector::new(
+                "codex-selected".into(),
+                "steerQueued".into(),
+                "test-device".into(),
+                true,
+                &json!({"threadId":thread,"messageId":message_id}),
+                std::time::Instant::now(),
+            );
+            crate::send_timing::scope(
+                timing.clone(),
+                controller.harness.command(
+                    "steerQueued",
+                    json!({"threadId":thread,"messageId":message_id}),
+                    &authorization,
+                ),
+            )
+            .await
+            .unwrap();
             timing.emit();
             let raw = std::fs::read_to_string(path).unwrap();
-            let row = raw.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .find(|row| row["event"] == "send_timing.backend" && row["detail"]["requestId"] == "codex-selected").unwrap();
+            let row = raw
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|row| {
+                    row["event"] == "send_timing.backend"
+                        && row["detail"]["requestId"] == "codex-selected"
+                })
+                .unwrap();
             assert_eq!(row["detail"]["promptChars"], 4, "side={side}");
             assert_eq!(row["detail"]["imageCount"], 2);
             assert_eq!(row["detail"]["fileCount"], 1);
@@ -65,7 +134,8 @@ mod timing_tests {
     }
 
     #[tokio::test]
-    async fn send_mode_steer_steers_active_turn_without_mutating_queue_and_falls_back_when_restricted() {
+    async fn send_mode_steer_steers_active_turn_without_mutating_queue_and_falls_back_when_restricted()
+     {
         for side in [false, true] {
             let (_directory, authorization) = crate::tests::harness_fixture().await;
             let controller = &authorization.controller;
@@ -148,8 +218,15 @@ mod timing_tests {
                 .await
                 .unwrap();
             let queued_list = queue_after["thread"]["queuedMessages"].as_array().unwrap();
-            assert_eq!(queued_list.len(), 1, "side={side} 引导直发不得删改已有排队或残留隐藏项");
-            assert_eq!(queued_list[0]["clientUserMessageId"], "q-existing", "side={side}");
+            assert_eq!(
+                queued_list.len(),
+                1,
+                "side={side} 引导直发不得删改已有排队或残留隐藏项"
+            );
+            assert_eq!(
+                queued_list[0]["clientUserMessageId"], "q-existing",
+                "side={side}"
+            );
 
             // 3) 命中待处理审批/问答请求时静默降级入队并附 steeringFallback
             {
@@ -178,13 +255,25 @@ mod timing_tests {
                 .unwrap();
             assert_eq!(fallback_req["deliveryState"], "queued", "side={side}");
             assert_eq!(fallback_req["steeringFallback"], true, "side={side}");
-            assert!(fallback_req["steeringFallbackReason"].as_str().unwrap_or("").contains("审批"));
-            controller.harness.projection.write().await.requests.remove("req-opt003");
+            assert!(
+                fallback_req["steeringFallbackReason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("审批")
+            );
+            controller
+                .harness
+                .projection
+                .write()
+                .await
+                .requests
+                .remove("req-opt003");
 
             // 4) 命中压缩态时降级入队并附 steeringFallback；主会话 steerQueued 压缩中返回 409
             {
                 let mut proj = controller.harness.projection.write().await;
-                proj.compactions.insert(thread.clone(), json!({"id": "cmp-opt003"}));
+                proj.compactions
+                    .insert(thread.clone(), json!({"id": "cmp-opt003"}));
             }
             let fallback_cmp = controller
                 .call_authorized(
@@ -201,13 +290,22 @@ mod timing_tests {
                 .unwrap();
             assert_eq!(fallback_cmp["deliveryState"], "queued", "side={side}");
             assert_eq!(fallback_cmp["steeringFallback"], true, "side={side}");
-            assert!(fallback_cmp["steeringFallbackReason"].as_str().unwrap_or("").contains("压缩"));
+            assert!(
+                fallback_cmp["steeringFallbackReason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("压缩")
+            );
 
             if !side {
                 let first_id = queued_list[0]["id"].as_str().unwrap();
                 let steer_err = controller
                     .harness
-                    .command("steerQueued", json!({"threadId": thread, "messageId": first_id}), &authorization)
+                    .command(
+                        "steerQueued",
+                        json!({"threadId": thread, "messageId": first_id}),
+                        &authorization,
+                    )
                     .await
                     .unwrap_err();
                 assert!(
@@ -270,7 +368,10 @@ impl CodexHarness {
         if action_kind == Some(CommandAction::CreateSideThread) {
             return self.create_side(&payload, authorization).await;
         }
-        if self.known_side(payload["threadId"].as_str().unwrap_or("")).await {
+        if self
+            .known_side(payload["threadId"].as_str().unwrap_or(""))
+            .await
+        {
             return self.side_command(raw_action, &payload, authorization).await;
         }
         if action_kind == Some(CommandAction::PinThread)
@@ -482,7 +583,9 @@ impl CodexHarness {
                     self.catalog.observe(&event).await;
                     self.projection.write().await.ingest(event);
                     if !identity["readState"]["firstUnread"].is_null()
-                        && read["readState"].get("firstUnread").is_some_and(Value::is_null)
+                        && read["readState"]
+                            .get("firstUnread")
+                            .is_some_and(Value::is_null)
                     {
                         // 已读只刷新各端的清除资格；即使原生只返回回执，也不能直接移出共享名单。
                         // 用户要求（2026-12-10）：三端主会话 markRead 统一广播 reason: "read"，持久侧边统一向父会话广播 reason: "sideRead"。
@@ -504,7 +607,8 @@ impl CodexHarness {
             CommandAction::UpdateGoal => self.update_goal(&id, &payload, authorization).await,
             CommandAction::EditMessage => self.edit_message(&id, &payload, authorization).await,
             CommandAction::Approve | CommandAction::Answer => {
-                self.respond(&id, cmd.as_str(), &payload, authorization).await
+                self.respond(&id, cmd.as_str(), &payload, authorization)
+                    .await
             }
             CommandAction::Queue(q) => {
                 self.edit_queue(&id, q.as_str(), &payload, authorization)
@@ -564,13 +668,18 @@ impl CodexHarness {
                 }
                 let input = inputs(&message.payload)?;
                 self.store.lock().await.commit(|data| {
-                    let queue = data.queues.get_mut(&id).ok_or_else(|| error(409, "队列消息已变化"))?;
+                    let queue = data
+                        .queues
+                        .get_mut(&id)
+                        .ok_or_else(|| error(409, "队列消息已变化"))?;
                     if super::store::has_unconfirmed_message(queue) {
                         return Err(error(409, "请先核对尚未确认的消息"));
                     }
                     let queued = queue
                         .iter_mut()
-                        .find(|q| q.id == message_id && ["queued", "paused"].contains(&q.state.as_str()))
+                        .find(|q| {
+                            q.id == message_id && ["queued", "paused"].contains(&q.state.as_str())
+                        })
                         .ok_or_else(|| error(409, "队列消息已变化"))?;
                     queued.state = "sending".into();
                     queued.manual_paused = false;
@@ -613,7 +722,12 @@ impl CodexHarness {
                 self.queue_changed(&id).await;
                 let mut result = result?;
                 let snapshot = self.queue(&id).await;
-                for key in ["queueEpoch", "queueRevision", "queuedMessages", "queuedEdits"] {
+                for key in [
+                    "queueEpoch",
+                    "queueRevision",
+                    "queuedMessages",
+                    "queuedEdits",
+                ] {
                     if let Some(value) = snapshot.get(key) {
                         result[key] = value.clone();
                     }
@@ -723,24 +837,25 @@ impl CodexHarness {
         // 用户拍板（OPT-003，2026-12-08）：执行中「发送当前」选「引导方式」且非压缩排队时，直接发起原生 turn/steer；
         // 若命中压缩中、存在待处理审批/问答或无活跃轮次等受限态，静默自动降级为入队等待（前端不弹顶部提示，响应附带结构化原因供诊断/测试核验）。
         let want_steer = payload["sendMode"] == "steer" && payload["queueOnly"] != true;
-        let (direct_steer, steering_fallback_reason): (bool, Option<&'static str>) = if !direct && want_steer {
-            let projection = self.projection.read().await;
-            if projection.compactions.contains_key(id) {
-                (false, Some("压缩期间暂不支持引导，消息已加入排队"))
-            } else if projection.is_waiting_interaction(id)
-                || super::projection::Projection::status_waiting_interaction(
-                    &fresh_thread["status"],
-                )
-            {
-                (false, Some("当前有待处理审批或问答，消息已加入排队"))
-            } else if projection.active.get(id).is_none() {
-                (false, Some("当前任务状态暂不支持引导，消息已加入排队"))
+        let (direct_steer, steering_fallback_reason): (bool, Option<&'static str>) =
+            if !direct && want_steer {
+                let projection = self.projection.read().await;
+                if projection.compactions.contains_key(id) {
+                    (false, Some("压缩期间暂不支持引导，消息已加入排队"))
+                } else if projection.is_waiting_interaction(id)
+                    || super::projection::Projection::status_waiting_interaction(
+                        &fresh_thread["status"],
+                    )
+                {
+                    (false, Some("当前有待处理审批或问答，消息已加入排队"))
+                } else if projection.active.get(id).is_none() {
+                    (false, Some("当前任务状态暂不支持引导，消息已加入排队"))
+                } else {
+                    (true, None)
+                }
             } else {
-                (true, None)
-            }
-        } else {
-            (false, None)
-        };
+                (false, None)
+            };
         let anchor = if direct || direct_steer {
             None
         } else {
@@ -837,7 +952,9 @@ impl CodexHarness {
             return self.dispatch_direct(id, &message, authorization).await;
         }
         if direct_steer {
-            return self.dispatch_direct_steer(id, &message, authorization).await;
+            return self
+                .dispatch_direct_steer(id, &message, authorization)
+                .await;
         }
         crate::send_timing::set_delivery_state("queued");
         self.queue_changed(id).await;
@@ -863,22 +980,40 @@ impl CodexHarness {
         let status = status.as_str().or_else(|| status["type"].as_str());
         let reconcile = {
             let projection = self.projection.read().await;
-            (matches!(status, Some("idle" | "completed" | "failed" | "interrupted"))
-                && projection.compactions.contains_key(id))
-                .then(|| projection.activity_version(id))
+            (matches!(
+                status,
+                Some("idle" | "completed" | "failed" | "interrupted")
+            ) && projection.compactions.contains_key(id))
+            .then(|| projection.activity_version(id))
         };
         if let Some(version) = reconcile {
             // 用户要求重装后不被已结束压缩卡在排队：派发前以同一原生轮次核对旧压缩标记，
             // 读取失败仍返回真实错误，不把未知回执当成成功，也不重发上一条操作。
-            let page = self.runtime.request("thread/turns/list",
-                json!({"threadId":id,"limit":1,"itemsView":"full","sortDirection":"desc"}), None).await?;
+            let page = self
+                .runtime
+                .request(
+                    "thread/turns/list",
+                    json!({"threadId":id,"limit":1,"itemsView":"full","sortDirection":"desc"}),
+                    None,
+                )
+                .await?;
             // fresh_thread 的读取发生在进入本方法之前；版本保护覆盖下面这次重读，避免期间新任务被旧 idle 清掉。
-            let identity = self.runtime.request("thread/read",
-                json!({"threadId":id,"includeTurns":false}), None).await?;
+            let identity = self
+                .runtime
+                .request(
+                    "thread/read",
+                    json!({"threadId":id,"includeTurns":false}),
+                    None,
+                )
+                .await?;
             crate::codex_service::normalize_session_response(&identity)?;
             current_thread = identity["thread"].clone();
-            self.projection.write().await.reconcile_native_activity(id, &version, &current_thread,
-                page["data"].as_array().and_then(|turns| turns.first()));
+            self.projection.write().await.reconcile_native_activity(
+                id,
+                &version,
+                &current_thread,
+                page["data"].as_array().and_then(|turns| turns.first()),
+            );
         }
         let projection = self.projection.read().await;
         if projection.compactions.contains_key(id) {
@@ -964,8 +1099,8 @@ impl CodexHarness {
                     }
                 }
                 Err(failure) => {
-                    let not_sent = !attempted
-                        || crate::service_transport::is_confirmed_not_sent(failure);
+                    let not_sent =
+                        !attempted || crate::service_transport::is_confirmed_not_sent(failure);
                     if let Some(queue) = data.queues.get_mut(id) {
                         if not_sent {
                             queue.retain(|q| q.id != message.id);
@@ -1068,8 +1203,8 @@ impl CodexHarness {
                     }
                 }
                 Err(failure) => {
-                    let not_sent = !attempted
-                        || crate::service_transport::is_confirmed_not_sent(failure);
+                    let not_sent =
+                        !attempted || crate::service_transport::is_confirmed_not_sent(failure);
                     if let Some(queue) = data.queues.get_mut(id) {
                         if not_sent {
                             queue.retain(|q| q.id != message.id);
@@ -1116,14 +1251,27 @@ impl CodexHarness {
             return Err(error(409, "当前会话正在执行或压缩，请等待结束后再重试"));
         }
         if !self.projection.read().await.requests_for(id).is_empty() {
-            return Err(error(409, "当前会话存在待处理的审批或提问，请先处理后再重试"));
+            return Err(error(
+                409,
+                "当前会话存在待处理的审批或提问，请先处理后再重试",
+            ));
         }
-        if self.store.lock().await.data.queues.get(id).into_iter().flatten().any(|message| {
-            matches!(
-                message.state.as_str(),
-                "sending" | "unknown" | "direct-sending" | "direct-unknown"
-            )
-        }) {
+        if self
+            .store
+            .lock()
+            .await
+            .data
+            .queues
+            .get(id)
+            .into_iter()
+            .flatten()
+            .any(|message| {
+                matches!(
+                    message.state.as_str(),
+                    "sending" | "unknown" | "direct-sending" | "direct-unknown"
+                )
+            })
+        {
             return Err(error(409, "请先核对尚未确认的消息"));
         }
         let latest = self
@@ -1211,7 +1359,14 @@ impl CodexHarness {
             .unwrap_or("")
             .to_owned();
         // 会话菜单只覆盖后续新轮次；steer 不更改正在执行的轮次权限。
-        if !self.store.lock().await.data.persistent_sides.contains_key(id) {
+        if !self
+            .store
+            .lock()
+            .await
+            .data
+            .persistent_sides
+            .contains_key(id)
+        {
             super::super::permissions::apply_codex(payload, &mut params, &cwd, false)?;
         }
         for (source, target) in [
@@ -1398,7 +1553,10 @@ impl CodexHarness {
             initial_settings["fastMode"] = json!(payload["fastMode"] == true);
             self.remember_settings(&id, &initial_settings).await?;
             let generation = self.runtime.connection().await?.generation.clone();
-            self.loaded.lock().await.insert(id.clone(), generation.clone());
+            self.loaded
+                .lock()
+                .await
+                .insert(id.clone(), generation.clone());
             self.touch_main_thread_loaded(&id, &generation).await;
         }
         // 派发首轮前先登记 owner，避免极速快回合先于外层 accepted("create") 结束而丢弃首轮终态标记。
@@ -1758,7 +1916,10 @@ impl CodexHarness {
                         .ok_or_else(|| error(400, "缺少队列顺序基线"))?;
                     if ids.len() != visible.len()
                         || expected.len() != visible.len()
-                        || visible.iter().zip(expected).any(|(q, id)| id != &json!(q.id))
+                        || visible
+                            .iter()
+                            .zip(expected)
+                            .any(|(q, id)| id != &json!(q.id))
                         || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
                         || visible
                             .iter()
@@ -1771,7 +1932,8 @@ impl CodexHarness {
                     }
                     // 只重排仍可见的待发项，取回草稿的槽位留在原处。
                     let mut reordered: Vec<_> = visible.into_iter().cloned().collect();
-                    reordered.sort_by_key(|q| ids.iter().position(|id| id == &json!(q.id)).unwrap());
+                    reordered
+                        .sort_by_key(|q| ids.iter().position(|id| id == &json!(q.id)).unwrap());
                     for (slot, message) in queue
                         .iter_mut()
                         .filter(|q| q.state != "editing" && !q.state.starts_with("direct-"))
@@ -1828,11 +1990,18 @@ impl CodexHarness {
                         .find(|q| q.id == edit.message_id && q.state == "editing")
                         .ok_or_else(|| error(409, "编辑中的队列消息已变化"))?;
                     if action == "editQueued" {
-                        message.payload = crate::queue_input::edit_content(&message.payload, payload, false)?;
+                        message.payload =
+                            crate::queue_input::edit_content(&message.payload, payload, false)?;
                         let retained = payload["retainedImageSources"].as_array();
-                        if retained.is_some_and(|sources| sources.iter().any(|source|
-                            !edit.original.payload["images"].as_array().into_iter().flatten()
-                                .any(|image| *source == json!(image_source(image))))) {
+                        if retained.is_some_and(|sources| {
+                            sources.iter().any(|source| {
+                                !edit.original.payload["images"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|image| *source == json!(image_source(image)))
+                            })
+                        }) {
                             return Err(error(409, "保留图片的来源已变化"));
                         }
                         let mut images: Vec<_> = edit.original.payload["images"]
@@ -1840,7 +2009,8 @@ impl CodexHarness {
                             .into_iter()
                             .flatten()
                             .filter(|i| {
-                                retained.is_none_or(|sources| sources.contains(&json!(image_source(i))))
+                                retained
+                                    .is_none_or(|sources| sources.contains(&json!(image_source(i))))
                             })
                             .cloned()
                             .collect();
@@ -1864,11 +2034,9 @@ impl CodexHarness {
                     }
                     message.state = if action == "cancelQueuedEdit"
                         && (edit.original.state == "paused"
-                            || data
-                                .queue_gates
-                                .get(id)
-                                .is_some_and(|gate| matches!(gate.phase.as_str(), "paused" | "recovering")))
-                    {
+                            || data.queue_gates.get(id).is_some_and(|gate| {
+                                matches!(gate.phase.as_str(), "paused" | "recovering")
+                            })) {
                         "paused"
                     } else {
                         "queued"
@@ -1887,7 +2055,8 @@ impl CodexHarness {
                     response["editState"] = json!(&edit.state);
                     response["messageId"] = json!(&message.id);
                     edit.result = response.clone();
-                    edit.terminal_fingerprint = Some(crate::queue_input::operation_fingerprint(action, payload));
+                    edit.terminal_fingerprint =
+                        Some(crate::queue_input::operation_fingerprint(action, payload));
                     if action == "editQueued" {
                         data.authorize_queue_edit(
                             id,
@@ -1927,7 +2096,9 @@ impl CodexHarness {
                 let message_id = target_id.as_str();
                 let removable_unknown = confirmed_unknown
                     && matches!(queue[index].state.as_str(), "unknown" | "direct-unknown");
-                if !["queued", "paused"].contains(&queue[index].state.as_str()) && !removable_unknown {
+                if !["queued", "paused"].contains(&queue[index].state.as_str())
+                    && !removable_unknown
+                {
                     return Err(error(409, "消息正在发送或待核对"));
                 }
                 if action == "removeQueued" {
@@ -2059,7 +2230,8 @@ impl CodexHarness {
                 Ok(())
             };
             let is_noop_pause_resume = |data: &super::store::Data| -> bool {
-                let Some(message_id) = payload["messageId"].as_str().filter(|s| !s.is_empty()) else {
+                let Some(message_id) = payload["messageId"].as_str().filter(|s| !s.is_empty())
+                else {
                     return false;
                 };
                 let Some(msg) = data
@@ -2092,15 +2264,12 @@ impl CodexHarness {
                         .as_str()
                         .filter(|s| !s.is_empty())
                     && !side.queue.queues.get(id).into_iter().flatten().any(|q| {
-                        payload["messageId"]
-                            .as_str()
-                            .is_some_and(|mid| q.id == mid)
+                        payload["messageId"].as_str().is_some_and(|mid| q.id == mid)
                             || q.payload["clientUserMessageId"] == cid
                     })
-                    && side
-                        .sent
-                        .get(cid)
-                        .is_some_and(|(_, r)| crate::service_transport::is_removable_unknown_side_receipt(r))
+                    && side.sent.get(cid).is_some_and(|(_, r)| {
+                        crate::service_transport::is_removable_unknown_side_receipt(r)
+                    })
                 {
                     // OPT-003：允许人工 confirmed=true 核销卡在 side.sent 中的直发引导 unknown 保护项，避免永久锁死侧边队列。
                     permit.commit(|| {
@@ -2243,7 +2412,11 @@ pub(super) fn inputs(payload: &Value) -> anyhow::Result<Vec<Value>> {
     }
     // OPT-011 + 方案 A：工作区原位整文件引用与行内 `@path` 提及（已在 lib.rs 经工作区严格解析器核验安全范围），
     // 按规范化物理路径去重后映射为 Codex 原生 mention。
-    for mention in payload["_workspaceMentions"].as_array().into_iter().flatten() {
+    for mention in payload["_workspaceMentions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         if let (Some(name), Some(path)) = (mention["name"].as_str(), mention["path"].as_str())
             && seen_mention_paths.insert(crate::quote_refs::normalize_mention_cmp_path(path))
         {

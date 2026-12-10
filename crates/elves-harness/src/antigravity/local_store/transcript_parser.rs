@@ -241,9 +241,7 @@ pub(super) fn parse_transcript_rows(
             pending_tool_batch = None;
             continue;
         };
-        let step_index = entry["step_index"]
-            .as_u64()
-            .unwrap_or(line_idx as u64);
+        let step_index = entry["step_index"].as_u64().unwrap_or(line_idx as u64);
         let ts_ms = entry["created_at"]
             .as_str()
             .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
@@ -260,10 +258,16 @@ pub(super) fn parse_transcript_rows(
         if (entry_type == "USER_INPUT" || source == "USER") && entry["step_index"].is_u64() {
             usage_inputs.insert(step_index, ts_ms);
         }
-        if entry_type == "PLANNER_RESPONSE" && ts_ms > 0
-            && (usage_inputs.range(..step_index).next_back().is_some_and(|(_, at)| ts_ms < *at)
-                || usage_calls.get(&step_index)
-                    .and_then(|(_, u)| u["lastObservedAtMs"].as_u64()).is_some_and(|at| ts_ms < at))
+        if entry_type == "PLANNER_RESPONSE"
+            && ts_ms > 0
+            && (usage_inputs
+                .range(..step_index)
+                .next_back()
+                .is_some_and(|(_, at)| ts_ms < *at)
+                || usage_calls
+                    .get(&step_index)
+                    .and_then(|(_, u)| u["lastObservedAtMs"].as_u64())
+                    .is_some_and(|at| ts_ms < at))
         {
             continue;
         }
@@ -288,11 +292,13 @@ pub(super) fn parse_transcript_rows(
             "SYSTEM_MESSAGE" if source == "SYSTEM" && subagent_parent_native_id.is_some() => {
                 pending_tool_batch = None;
                 // 子智能体详情视图：将所属父会话通过原生 SYSTEM_MESSAGE 派发的任务与续发指令投影为用户轮次。
-                let allow_truncated = crate::antigravity::subagents::entry_content_truncated(&entry);
-                if let Some((env_ts, sender, body)) = crate::antigravity::subagents::parse_system_message_envelope(
-                    entry["content"].as_str().unwrap_or(""),
-                    allow_truncated,
-                )
+                let allow_truncated =
+                    crate::antigravity::subagents::entry_content_truncated(&entry);
+                if let Some((env_ts, sender, body)) =
+                    crate::antigravity::subagents::parse_system_message_envelope(
+                        entry["content"].as_str().unwrap_or(""),
+                        allow_truncated,
+                    )
                     && Some(sender.as_str()) == subagent_parent_native_id
                     && !body.trim().is_empty()
                 {
@@ -348,7 +354,9 @@ pub(super) fn parse_transcript_rows(
                     .collect();
                 // 原生 /compact 会记录一条仅含 `/compact` 的 USER_INPUT 与紧随的 CHECKPOINT；
                 // 重读本地轨迹时不将控制命令伪装成普通用户消息泡。
-                if (user_text.is_empty() && external_media.is_empty()) || user_text.trim() == "/compact" {
+                if (user_text.is_empty() && external_media.is_empty())
+                    || user_text.trim() == "/compact"
+                {
                     continue;
                 }
                 let mut content = Vec::new();
@@ -397,10 +405,11 @@ pub(super) fn parse_transcript_rows(
                 if entry["status"].as_str() == Some("DONE")
                     && let Some(cp_step) = entry["step_index"].as_u64()
                 {
-                    latest_checkpoint_step =
-                        Some(latest_checkpoint_step.unwrap_or(0).max(cp_step));
+                    latest_checkpoint_step = Some(latest_checkpoint_step.unwrap_or(0).max(cp_step));
                 }
-                let Some(boundary) = boundary else { continue; };
+                let Some(boundary) = boundary else {
+                    continue;
+                };
                 if let crate::antigravity::checkpoints::Boundary::Automatic(cp) = boundary {
                     // 用户要求在发生处看见自动压缩：已有轮次时插在前后内容之间，不另起一轮或挪到最终回复后。
                     if turns.is_empty() {
@@ -408,12 +417,17 @@ pub(super) fn parse_transcript_rows(
                         turns.push(json!({"id":format!("agy-local-turn-{step_index}"),"status":"completed",
                             "createdAt":ts_ms,"turnStartedAtMs":ts_ms,"_nativeRequestTimestamps":true,"items":[]}));
                     }
-                    turns.last_mut().unwrap()["items"].as_array_mut().unwrap().push(cp.item());
+                    turns.last_mut().unwrap()["items"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(cp.item());
                     checkpoints.push(cp);
                     continue;
                 }
-                let summary_input = entry["input_tokens"].as_u64().zip(entry["cache_read_tokens"].as_u64())
-                    .and_then(|(a,b)| a.checked_add(b));
+                let summary_input = entry["input_tokens"]
+                    .as_u64()
+                    .zip(entry["cache_read_tokens"].as_u64())
+                    .and_then(|(a, b)| a.checked_add(b));
                 let item_id = format!("agy-local-compact-{step_index}");
                 let mut item = json!({
                     "id": item_id,
@@ -427,10 +441,21 @@ pub(super) fn parse_transcript_rows(
                     "remoteCompactionLifecycle": true,
                 });
                 // 手动和自动同一口径：检查点是摘要调用用量，一个落盘时间也不是两个计时端点。
-                if let Some(input) = summary_input { item["summaryInputTokens"] = json!(input); }
-                if let Some(output) = entry["output_tokens"].as_u64() { item["summaryOutputTokens"] = json!(output); }
-                if let Some(model_raw) = entry["model"].as_str().and_then(crate::compaction_facts::model) {
-                    crate::compaction_facts::set_model(&mut item, Some(&split_model_effort(model_raw).0), "native");
+                if let Some(input) = summary_input {
+                    item["summaryInputTokens"] = json!(input);
+                }
+                if let Some(output) = entry["output_tokens"].as_u64() {
+                    item["summaryOutputTokens"] = json!(output);
+                }
+                if let Some(model_raw) = entry["model"]
+                    .as_str()
+                    .and_then(crate::compaction_facts::model)
+                {
+                    crate::compaction_facts::set_model(
+                        &mut item,
+                        Some(&split_model_effort(model_raw).0),
+                        "native",
+                    );
                 }
                 if let Some(ms) = entry["duration_ms"].as_u64() {
                     item["durationMs"] = json!(ms);
@@ -450,7 +475,11 @@ pub(super) fn parse_transcript_rows(
             "PLANNER_RESPONSE" => {
                 pending_tool_batch = None;
                 let planner_canceled = is_canceled_step_status(entry_status);
-                if let Some(model_raw) = entry["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(model_raw) = entry["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     let (base, effort) = split_model_effort(model_raw);
                     last_model = base;
                     if !effort.is_empty() {
@@ -532,13 +561,16 @@ pub(super) fn parse_transcript_rows(
                     let initial_tool_status = item_status;
                     // 单个 PLANNER_RESPONSE 可能同批发起多个工具调用（如 [update_steps, ask_question]），
                     // 按原始顺序记录全部槽位，供后续 GENERIC 回填问答或标记被取消的工具。
-                    let mut batch_slots: Vec<Option<(usize, usize, bool)>> = Vec::with_capacity(calls.len());
+                    let mut batch_slots: Vec<Option<(usize, usize, bool)>> =
+                        Vec::with_capacity(calls.len());
                     for (idx, call) in calls.iter().enumerate() {
                         if !tool_calls_truncated
                             && call["name"].as_str().map(str::trim) == Some("update_steps")
                             && let Some(steps) = call["args"]["steps"].as_array()
                         {
-                            latest_plan = Some(crate::antigravity::projection::normalize_plan_entries(steps));
+                            latest_plan = Some(
+                                crate::antigravity::projection::normalize_plan_entries(steps),
+                            );
                         }
                         let mut slot = None;
                         if let Some(item) = project_local_tool_call(
@@ -580,9 +612,9 @@ pub(super) fn parse_transcript_rows(
                         items.push(msg);
                     }
                     if let Some(outcome) = goal_outcome
-                        && !turn["items"]
-                            .as_array()
-                            .is_some_and(|list| list.iter().any(|item| item["type"] == "goalCompleted"))
+                        && !turn["items"].as_array().is_some_and(|list| {
+                            list.iter().any(|item| item["type"] == "goalCompleted")
+                        })
                     {
                         let started_at_ms = turn["turnStartedAtMs"].as_u64().filter(|&v| v > 0);
                         let duration_ms = started_at_ms
@@ -616,7 +648,10 @@ pub(super) fn parse_transcript_rows(
                     entry["error"]["message"].as_str(),
                     entry["content"].as_str(),
                     entry["error"]["details"].as_str(),
-                ].into_iter().flatten() {
+                ]
+                .into_iter()
+                .flatten()
+                {
                     if !text.is_empty() && !texts.contains(&text) {
                         texts.push(text);
                     }
@@ -663,18 +698,26 @@ pub(super) fn parse_transcript_rows(
                         batch.consume_generic(step_index, source, status)
                 {
                     match outcome {
-                        BatchStepConsume::Matched { slot: &slot, exhausted } => {
+                        BatchStepConsume::Matched {
+                            slot: &slot,
+                            exhausted,
+                        } => {
                             if let Some((turn_idx, item_idx, is_untruncated_ask)) = slot {
                                 if batch_status == GenericBatchStatus::Done
                                     && is_untruncated_ask
-                                    && !crate::antigravity::subagents::entry_content_truncated(&entry)
+                                    && !crate::antigravity::subagents::entry_content_truncated(
+                                        &entry,
+                                    )
                                     && let Some(content) = entry["content"].as_str()
                                     && let Some(item) = turns
                                         .get_mut(turn_idx)
                                         .and_then(|t| t["items"].as_array_mut())
                                         .and_then(|items| items.get_mut(item_idx))
                                     && let Some(answers) =
-                                        crate::antigravity::elicitation::parse_ask_question_answers(&item["arguments"], content)
+                                        crate::antigravity::elicitation::parse_ask_question_answers(
+                                            &item["arguments"],
+                                            content,
+                                        )
                                 {
                                     item["questionAnswers"] = json!(answers);
                                 } else if batch_status == GenericBatchStatus::Canceled
@@ -741,10 +784,16 @@ pub(super) fn parse_transcript_rows(
         } else if usage_complete {
             turn["_agyNoModelUsage"] = json!(true);
         }
-        if !usage_complete { turn["_agyUsageIncomplete"] = json!(true); }
+        if !usage_complete {
+            turn["_agyUsageIncomplete"] = json!(true);
+        }
     }
     let all = crate::antigravity::transcript_metrics::combine(
-        &usage_calls.values().map(|(_, u)| u.clone()).collect::<Vec<_>>());
+        &usage_calls
+            .values()
+            .map(|(_, u)| u.clone())
+            .collect::<Vec<_>>(),
+    );
     let latest_checkpoint_step = checkpoints
         .iter()
         .map(|cp| cp.step)
@@ -766,9 +815,12 @@ pub(super) fn parse_transcript_rows(
         });
     }
     if let Some(window) = known_antigravity_context_window(&last_model) {
-        if !last_token_usage.is_object() { last_token_usage = json!({}); }
+        if !last_token_usage.is_object() {
+            last_token_usage = json!({});
+        }
         last_token_usage["modelContextWindow"] = json!(window);
-        last_token_usage["modelContextWindowSource"] = json!({"kind":"model-default","key":last_model});
+        last_token_usage["modelContextWindowSource"] =
+            json!({"kind":"model-default","key":last_model});
     }
     notices.project_waits(&mut turns);
     LocalTranscript {
@@ -870,11 +922,16 @@ pub(super) fn project_local_tool_call(
                 "status": initial_status,
             }))
         }
-        "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" | "write_to_file" => {
+        "edit_file"
+        | "write_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "write_to_file" => {
             // 仅在原生转录未截断 tool_calls 时还原真实 diff（transcript_full.jsonl）；
             // 紧凑 transcript.jsonl 的 truncated_fields 含 tool_calls 时参数已被截断，不伪造残缺补丁。
             let changes = if !tool_calls_truncated {
-                let built = crate::antigravity::projection::build_changes_from_tool_input(name, &args);
+                let built =
+                    crate::antigravity::projection::build_changes_from_tool_input(name, &args);
                 if !built.is_empty() {
                     built
                 } else {
@@ -945,7 +1002,9 @@ pub(super) fn project_local_tool_call(
         _ => {
             let mut normalized_args = args;
             if let Some(raw_path) = normalized_args["Path"].as_str().filter(|s| !s.is_empty()) {
-                normalized_args["Path"] = json!(crate::antigravity::projection::normalize_acp_file_path(raw_path));
+                normalized_args["Path"] = json!(
+                    crate::antigravity::projection::normalize_acp_file_path(raw_path)
+                );
             }
             Some(json!({
                 "id": id,

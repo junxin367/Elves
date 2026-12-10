@@ -296,7 +296,10 @@ impl CodexHarness {
         let is_abs_normalized = |p: &str| -> bool {
             let bytes = p.as_bytes();
             p.starts_with('/')
-                || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/')
+                || (bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && bytes[2] == b'/')
         };
         let cwd_raw = identity["thread"]["cwd"].as_str().filter(|s| !s.is_empty());
         let cwd_norm = cwd_raw.map(normalize_cmp_path);
@@ -326,14 +329,24 @@ impl CodexHarness {
         let prev_inline_rels = crate::quote_refs::extract_inline_workspace_mentions(&original_text);
         // 同步提取旧消息中的跨项目绝对路径 `@path`（如 `@E:/projA/README.md`、`@/mnt/e/...`），
         // 确保历史编辑删除跨项目 `@file` 时从原生 `input` 彻底移除对应的旧 `UserInput::Mention`。
-        for abs_path in crate::quote_refs::extract_inline_absolute_workspace_mentions(&original_text) {
+        for abs_path in
+            crate::quote_refs::extract_inline_absolute_workspace_mentions(&original_text)
+        {
             let norm = normalize_cmp_path(&abs_path);
             if !norm.is_empty() {
                 prev_quote_targets.insert(norm);
             }
             let bytes = abs_path.as_bytes();
-            if bytes.len() > 6 && abs_path.to_ascii_lowercase().starts_with("/mnt/") && bytes[5].is_ascii_alphabetic() && bytes[6] == b'/' {
-                let win = format!("{}:{}", (bytes[5] as char).to_ascii_uppercase(), &abs_path[6..]);
+            if bytes.len() > 6
+                && abs_path.to_ascii_lowercase().starts_with("/mnt/")
+                && bytes[5].is_ascii_alphabetic()
+                && bytes[6] == b'/'
+            {
+                let win = format!(
+                    "{}:{}",
+                    (bytes[5] as char).to_ascii_uppercase(),
+                    &abs_path[6..]
+                );
                 let win_norm = normalize_cmp_path(&win);
                 if !win_norm.is_empty() {
                     prev_quote_targets.insert(win_norm);
@@ -410,7 +423,11 @@ impl CodexHarness {
             .filter_map(|item| item["path"].as_str())
             .map(normalize_cmp_path)
             .collect();
-        for mention in payload["_workspaceMentions"].as_array().into_iter().flatten() {
+        for mention in payload["_workspaceMentions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             if let (Some(name), Some(path)) = (mention["name"].as_str(), mention["path"].as_str())
                 && existing_mentions.insert(normalize_cmp_path(path))
             {
@@ -433,10 +450,9 @@ impl CodexHarness {
                 })
             })?;
         }
-        self.projection
-            .write()
-            .await
-            .push(json!({"method":"thread/editProgress","params":{"threadId":id,"stage":"rewinding"}}));
+        self.projection.write().await.push(
+            json!({"method":"thread/editProgress","params":{"threadId":id,"stage":"rewinding"}}),
+        );
         let reverted = self
             .runtime
             .request(
@@ -455,11 +471,19 @@ impl CodexHarness {
                 // 仅在 thread/revert 实际成功后才冻结原 paused / recovering 队列，避免回退前失败误改旧队列门禁与排队状态；
                 // 先固化残留未冻结项（含编辑原件）为系统 paused，再执行 start_input -> wait_queue，防止新轮次结束误放行旧项。
                 let paused_legacy_queue = self.store.lock().await.commit(|data| {
-                    if data.generation_timings.get(id).is_some_and(|timing| removed.contains(&timing.turn_id)) {
+                    if data
+                        .generation_timings
+                        .get(id)
+                        .is_some_and(|timing| removed.contains(&timing.turn_id))
+                    {
                         data.generation_timings.remove(id);
                     }
                     if let Some(rows) = data.goal_completions.get_mut(id) {
-                        rows.retain(|row| row["turnId"].as_str().is_none_or(|tid| !removed.iter().any(|r| r == tid)));
+                        rows.retain(|row| {
+                            row["turnId"]
+                                .as_str()
+                                .is_none_or(|tid| !removed.iter().any(|r| r == tid))
+                        });
                         if rows.is_empty() {
                             data.goal_completions.remove(id);
                         }
@@ -474,8 +498,7 @@ impl CodexHarness {
                             } else {
                                 gate.reason.clone()
                             }
-                        })
-                    {
+                        }) {
                         data.pause_queue(id, &reason)
                     } else {
                         false

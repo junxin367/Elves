@@ -159,7 +159,9 @@ impl SidePresenceTracker {
         self.views
             .iter()
             .any(|((tid, _, _), (_, visible, seen_at, _))| {
-                tid == thread_id && *visible && now.saturating_duration_since(*seen_at) < SIDE_PRESENCE_LEASE
+                tid == thread_id
+                    && *visible
+                    && now.saturating_duration_since(*seen_at) < SIDE_PRESENCE_LEASE
             })
     }
 
@@ -183,8 +185,9 @@ impl SidePresenceTracker {
                 *visible = false;
             }
         }
-        self.views
-            .retain(|_, (_, _, seen_at, _)| now.saturating_duration_since(*seen_at) < SIDE_PRESENCE_LEASE * 2);
+        self.views.retain(|_, (_, _, seen_at, _)| {
+            now.saturating_duration_since(*seen_at) < SIDE_PRESENCE_LEASE * 2
+        });
     }
 }
 
@@ -265,8 +268,7 @@ pub(super) fn count_prior_side_slash_user_messages(turns: &[Value]) -> usize {
         })
         .filter(|item| item["type"] == "userMessage")
         .filter(|item| {
-            extract_user_item_text(item)
-                .is_some_and(|text| text.trim_start().starts_with('/'))
+            extract_user_item_text(item).is_some_and(|text| text.trim_start().starts_with('/'))
         })
         .count()
 }
@@ -311,8 +313,10 @@ pub(super) fn prepend_side_boundary_to_blocks_with_prior_slash(
     parent_native_id: Option<&str>,
     prior_side_slash_messages: usize,
 ) -> Vec<Value> {
-    let boundary =
-        build_side_first_prompt_boundary_with_prior_slash(parent_native_id, prior_side_slash_messages);
+    let boundary = build_side_first_prompt_boundary_with_prior_slash(
+        parent_native_id,
+        prior_side_slash_messages,
+    );
     let mut out = blocks.to_vec();
     for block in &mut out {
         if block["type"] == "text"
@@ -388,7 +392,9 @@ pub(super) fn build_side_system_prompt(parent_native_id: Option<&str>) -> String
         None => "Parent session context is inherited read-only history.".to_owned(),
     };
     let parent_bg_clause = match parent_id {
-        Some(pid) => format!(" (including any background task whose `taskId` starts with `{pid}/`)"),
+        Some(pid) => {
+            format!(" (including any background task whose `taskId` starts with `{pid}/`)")
+        }
         None => String::new(),
     };
     format!(
@@ -503,10 +509,7 @@ pub(super) fn build_side_system_prompt_with_skills(
 
 /// 读取轮次列表中的最大时间戳（毫秒），用于防御性过滤分支转录中可能混入的父历史步骤。
 fn latest_turn_timestamp_ms(turns: &[Value]) -> Option<u64> {
-    turns
-        .iter()
-        .filter_map(turn_timestamp_ms)
-        .max()
+    turns.iter().filter_map(turn_timestamp_ms).max()
 }
 
 fn turn_timestamp_ms(turn: &Value) -> Option<u64> {
@@ -514,9 +517,9 @@ fn turn_timestamp_ms(turn: &Value) -> Option<u64> {
         .as_u64()
         .or_else(|| turn["startedAt"].as_u64())
         .or_else(|| {
-            turn["items"].as_array().and_then(|items| {
-                items.iter().find_map(|item| item["sentAtMs"].as_u64())
-            })
+            turn["items"]
+                .as_array()
+                .and_then(|items| items.iter().find_map(|item| item["sentAtMs"].as_u64()))
         })
         .filter(|ts| *ts > 0)
 }
@@ -586,7 +589,10 @@ pub(super) fn sanitize_side_local_turns(
 }
 
 #[cfg(test)]
-pub(super) fn filter_side_local_turns(side: &SideConversationState, turns: Vec<Value>) -> Vec<Value> {
+pub(super) fn filter_side_local_turns(
+    side: &SideConversationState,
+    turns: Vec<Value>,
+) -> Vec<Value> {
     sanitize_side_local_turns(side, turns).0
 }
 
@@ -678,7 +684,11 @@ impl Antigravity {
         let skills = if let Some(root) = root {
             let user_home = root.parent().map(Path::to_path_buf);
             tokio::task::spawn_blocking(move || {
-                local_store::scan_discovered_skills(&root, user_home.as_deref(), workspace_path.as_deref())
+                local_store::scan_discovered_skills(
+                    &root,
+                    user_home.as_deref(),
+                    workspace_path.as_deref(),
+                )
             })
             .await
             .unwrap_or_default()
@@ -781,9 +791,7 @@ impl Antigravity {
         let mut self_owned_before: HashSet<String> = HashSet::new();
         let mut check_ids: Vec<String> = Vec::new();
         for c in &side_convs {
-            let self_owned_now = live
-                .get(&c.id)
-                .is_some_and(|sid| sid == &c.native_id)
+            let self_owned_now = live.get(&c.id).is_some_and(|sid| sid == &c.native_id)
                 || self
                     .owned_sessions
                     .check(Some(&c.id), &parent_inst_id, &c.native_id)
@@ -813,9 +821,11 @@ impl Antigravity {
                     })
                     .await
                     .unwrap_or_default();
-                    ownership.extend(states.into_iter().map(|(id, hit)| {
-                        (id, hit.map(|h| (h.kind.as_str(), h.os_error)))
-                    }));
+                    ownership.extend(
+                        states
+                            .into_iter()
+                            .map(|(id, hit)| (id, hit.map(|h| (h.kind.as_str(), h.os_error)))),
+                    );
                 }
             } else {
                 for chunk in check_ids.chunks(128) {
@@ -877,9 +887,7 @@ impl Antigravity {
                     .copied()
                     .unwrap_or(super::OwnedSessionCheck::Unowned);
                 let live_self = self_owned_before.contains(&c.id)
-                    || live_after
-                        .get(&c.id)
-                        .is_some_and(|sid| sid == &c.native_id);
+                    || live_after.get(&c.id).is_some_and(|sid| sid == &c.native_id);
                 let held_by_other_runtime = live_owners_by_native
                     .get(&c.native_id)
                     .is_some_and(|owners| owners.iter().any(|tid| tid != &c.id));
@@ -1026,14 +1034,14 @@ impl Antigravity {
         items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let catalog_side = self.cached_side_support(&parent.config).await;
-        let supports_side = catalog_side.or(parent.supports_native_side).unwrap_or(false);
+        let supports_side = catalog_side
+            .or(parent.supports_native_side)
+            .unwrap_or(false);
         let occupied = self
             .is_externally_occupied_for_read(parent, "related_threads")
             .await;
-        let can_create = supports_side
-            && !parent.native_id.is_empty()
-            && !parent.compacting()
-            && !occupied;
+        let can_create =
+            supports_side && !parent.native_id.is_empty() && !parent.compacting() && !occupied;
 
         (items.into_iter().map(|(_, _, v)| v).collect(), can_create)
     }
@@ -1156,7 +1164,10 @@ impl Antigravity {
         let inst_id = parent.config.instance_id();
         self.deletions.barrier(&inst_id, &parent.native_id)?;
         if parent.native_id.is_empty() {
-            return Err(error(409, "当前 Antigravity 会话尚未建立原生会话，暂不能创建侧边会话"));
+            return Err(error(
+                409,
+                "当前 Antigravity 会话尚未建立原生会话，暂不能创建侧边会话",
+            ));
         }
         if parent.compacting() {
             return Err(error(
@@ -1218,7 +1229,8 @@ impl Antigravity {
         let _discovery_guard = discovery_gate.lock().await;
         {
             let snap = self.saved.read_snapshot();
-            let Some(latest_parent) = snap.conversations.get(parent_id).filter(|c| !c.deleted) else {
+            let Some(latest_parent) = snap.conversations.get(parent_id).filter(|c| !c.deleted)
+            else {
                 return Err(error(404, "Antigravity 会话不存在或已删除"));
             };
             if latest_parent.native_id.is_empty() || latest_parent.native_id != parent.native_id {
@@ -1253,8 +1265,11 @@ impl Antigravity {
                 if let Some(account) = &account
                     && acp::needs_login(&err)
                 {
-                    self.update_quota_identity(&parent.config, Some((&account.scope, None, None, true)))
-                        .await;
+                    self.update_quota_identity(
+                        &parent.config,
+                        Some((&account.scope, None, None, true)),
+                    )
+                    .await;
                     self.acp_pool.drain_host(&host, "auth_required");
                 } else if host.client.is_writer_broken() {
                     self.acp_pool.drain_host(&host, "writer_broken");
@@ -1284,7 +1299,11 @@ impl Antigravity {
         );
         if new_native_id == parent.native_id
             || new_id == parent_id
-            || self.saved.read_snapshot().conversations.contains_key(&new_id)
+            || self
+                .saved
+                .read_snapshot()
+                .conversations
+                .contains_key(&new_id)
         {
             // 若异常 CLI 返回父会话 ID 或同宿主已有活跃挂载 ID，绝不发 `session/close` 误杀共享宿主上的活跃会话。
             if new_native_id != parent.native_id && !host.has_any_attached(&new_native_id) {
@@ -1549,7 +1568,9 @@ impl Antigravity {
                 .await;
         }
 
-        let catalog_goal_support = self.cached_goal_support(&new_conv.config, &new_conv.cwd).await;
+        let catalog_goal_support = self
+            .cached_goal_support(&new_conv.config, &new_conv.cwd)
+            .await;
         let mut thread_view = new_conv.view_with_capabilities(
             false,
             &self.epoch,
@@ -1652,19 +1673,16 @@ impl Antigravity {
             && live_rt.client.is_live()
         {
             if c.active() {
-                let _ = live_rt.client.session_cancel(&live_rt.native_session_id).await;
+                let _ = live_rt
+                    .client
+                    .session_cancel(&live_rt.native_session_id)
+                    .await;
             }
             let _ = self.cancel_pending_permissions(id, &live_rt).await;
         }
         let removed_runtime = {
             let mut runtimes = self.runtimes.lock().await;
-            self.remove_runtime_with_closing_lease(
-                &mut runtimes,
-                id,
-                &inst_id,
-                None,
-                "side_close",
-            )
+            self.remove_runtime_with_closing_lease(&mut runtimes, id, &inst_id, None, "side_close")
         };
         if let Some((rt, closing_lease)) = removed_runtime {
             let _ = super::spawn_close_runtime_with_lease(
@@ -1705,7 +1723,8 @@ impl Antigravity {
             "params": { "threadId": parent_id, "reason": "sideClosed" },
         }));
 
-        self.cleanup_ephemeral_side_native(&target_for_cleanup).await;
+        self.cleanup_ephemeral_side_native(&target_for_cleanup)
+            .await;
 
         Ok(json!({
             "ok": true,
@@ -1771,10 +1790,9 @@ impl Antigravity {
 
     /// 返回侧边会话最近一次活跃查看或租约到期时间戳（毫秒），供 3 小时无查看闲置退订起算。
     pub(super) fn side_last_viewed_ms(&self, thread_id: &str) -> u64 {
-        self.side_presence
-            .lock()
-            .ok()
-            .map_or(0, |mut tracker| tracker.last_viewed_ms(thread_id, Instant::now()))
+        self.side_presence.lock().ok().map_or(0, |mut tracker| {
+            tracker.last_viewed_ms(thread_id, Instant::now())
+        })
     }
 
     /// 校验侧边会话是否命中待核对（pending）永久删除保护屏障；命中时禁止后台退订或启动清盘二次删盘。
@@ -1855,8 +1873,8 @@ impl Antigravity {
         if self.has_deletion_barrier(c) {
             return false;
         }
-        let already_cleaned = c.native_id.is_empty()
-            || c.side.as_ref().is_some_and(|s| s.native_cleaned);
+        let already_cleaned =
+            c.native_id.is_empty() || c.side.as_ref().is_some_and(|s| s.native_cleaned);
         if already_cleaned {
             let mut published_deleted = false;
             let mut saved = self.saved.lock().await;
@@ -1874,7 +1892,9 @@ impl Antigravity {
             drop(saved);
             if published_deleted {
                 let _ = std::fs::remove_file(
-                    self.directory.join(TURNS_DIR).join(format!("{}.json", c.id)),
+                    self.directory
+                        .join(TURNS_DIR)
+                        .join(format!("{}.json", c.id)),
                 );
                 self.publish(json!({ "method": "thread/deleted", "params": { "threadId": c.id } }));
             }
@@ -1905,7 +1925,9 @@ impl Antigravity {
         drop(saved);
         if published_deleted {
             let _ = std::fs::remove_file(
-                self.directory.join(TURNS_DIR).join(format!("{}.json", c.id)),
+                self.directory
+                    .join(TURNS_DIR)
+                    .join(format!("{}.json", c.id)),
             );
             self.publish(json!({ "method": "thread/deleted", "params": { "threadId": c.id } }));
         }
@@ -1980,7 +2002,10 @@ impl Antigravity {
                     .get(&id)
                     .is_some_and(|m| !m.is_empty());
                 let current_rt = self.runtimes.lock().await.get(&id).cloned();
-                let unsettled_bg_cmd = saved.conversations.get(&id).is_some_and(Conversation::has_pending_native_wait);
+                let unsettled_bg_cmd = saved
+                    .conversations
+                    .get(&id)
+                    .is_some_and(Conversation::has_pending_native_wait);
                 // 使用 ActiveRuntime 会话级探针判定忙闲，避免共享 ACP 宿主上的父会话或其他兄弟会话保活此临时侧边。
                 let runtime_busy = match &current_rt {
                     Some(rt) if rt.client.is_live() => {
@@ -2006,13 +2031,12 @@ impl Antigravity {
                                     && !c.active()
                                     && !c.compacting()
                                     && c.remote_queue.messages.is_empty()
-                                    && c.remote_queue
-                                        .edits
-                                        .values()
-                                        .all(|e| matches!(e.state.as_str(), "committed" | "canceled"))
-                                    && now_ms()
-                                        .saturating_sub(c.updated_at.max(s.forked_at_ms).max(last_viewed))
-                                        >= limit_ms
+                                    && c.remote_queue.edits.values().all(|e| {
+                                        matches!(e.state.as_str(), "committed" | "canceled")
+                                    })
+                                    && now_ms().saturating_sub(
+                                        c.updated_at.max(s.forked_at_ms).max(last_viewed),
+                                    ) >= limit_ms
                             })
                     });
                 if ok {
@@ -2045,10 +2069,9 @@ impl Antigravity {
                 let close_task = tokio::spawn(async move {
                     let _lease = closing_lease;
                     let mut ok = true;
-                    let still_attached = rt
-                        .host
-                        .as_ref()
-                        .is_none_or(|host| host.has_attached_token(&rt.native_session_id, rt.attach_token));
+                    let still_attached = rt.host.as_ref().is_none_or(|host| {
+                        host.has_attached_token(&rt.native_session_id, rt.attach_token)
+                    });
                     // 同时检查外层超时与内层 session_close RPC 错误，任一失败按 Fail-Closed 置 idle_release_unknown。
                     if live
                         && still_attached
@@ -2198,7 +2221,10 @@ impl Antigravity {
             if latest_needs_disk
                 && !self
                     .acp_pool
-                    .live_hosts_holding_any_native(&inst_id, std::slice::from_ref(&latest.native_id))
+                    .live_hosts_holding_any_native(
+                        &inst_id,
+                        std::slice::from_ref(&latest.native_id),
+                    )
                     .is_empty()
             {
                 continue;
@@ -2275,12 +2301,22 @@ mod tests {
         assert_eq!(side.parent_native_id(), Some("parent-abc"));
 
         let slash_blocks = vec![json!({ "type": "text", "text": "  /learn 规则" })];
-        assert!(!should_inject_side_first_prompt_boundary(&side, &slash_blocks));
+        assert!(!should_inject_side_first_prompt_boundary(
+            &side,
+            &slash_blocks
+        ));
 
         let text_blocks = vec![json!({ "type": "text", "text": "> [AI] ref\n\n查一下版本说明" })];
-        assert!(should_inject_side_first_prompt_boundary(&side, &text_blocks));
+        assert!(should_inject_side_first_prompt_boundary(
+            &side,
+            &text_blocks
+        ));
         let wrapped_text = prepend_side_boundary_to_blocks(&text_blocks, side.parent_native_id());
-        assert_eq!(wrapped_text.len(), 1, "文本消息应保持单 text block 以维持转录快速回执");
+        assert_eq!(
+            wrapped_text.len(),
+            1,
+            "文本消息应保持单 text block 以维持转录快速回执"
+        );
         let sent_text = wrapped_text[0]["text"].as_str().unwrap();
         assert!(sent_text.contains("parent-abc/task-*"));
         assert!(!sent_text.contains("<USER_REQUEST>"));
@@ -2309,10 +2345,12 @@ mod tests {
         assert_eq!(wrapped_img.len(), 2);
         let img_boundary = wrapped_img[0]["text"].as_str().unwrap();
         assert_eq!(strip_side_boundary_prefix(img_boundary), Some(""));
-        assert!(super::super::turn_sync::queue_payload_matches_expected_prompt(
-            &json!({ "images": [{ "localPath": "a.png" }] }),
-            img_boundary
-        ));
+        assert!(
+            super::super::turn_sync::queue_payload_matches_expected_prompt(
+                &json!({ "images": [{ "localPath": "a.png" }] }),
+                img_boundary
+            )
+        );
         assert_eq!(
             crate::conversation_naming::first_user_text(img_boundary),
             None
@@ -2375,7 +2413,10 @@ mod tests {
         assert!(cleaned[2]["items"][0].get("_agyContentTruncated").is_none());
 
         side.boundary_injected = true;
-        assert!(!should_inject_side_first_prompt_boundary(&side, &text_blocks));
+        assert!(!should_inject_side_first_prompt_boundary(
+            &side,
+            &text_blocks
+        ));
 
         // 5) 旧版 harness.db 缺省 boundaryInjected 字段反序列化按 true 兼容，避免对存量老侧边重复注入。
         let legacy: SideConversationState = serde_json::from_value(json!({
@@ -2434,8 +2475,14 @@ mod tests {
         assert!(delayed_text.contains("new-rewound-uuid/task-*"));
         assert!(delayed_text.contains("the preceding 1 side-conversation slash-command message"));
         assert!(delayed_text.contains("The preceding 1 slash-command message(s)"));
-        assert!(!delayed_text.contains("Everything before this message is inherited parent-thread history"));
-        assert_eq!(strip_side_boundary_prefix(delayed_text), Some("继续刚才的目标"));
+        assert!(
+            !delayed_text
+                .contains("Everything before this message is inherited parent-thread history")
+        );
+        assert_eq!(
+            strip_side_boundary_prefix(delayed_text),
+            Some("继续刚才的目标")
+        );
 
         // 8) 在途分界判定：仅 inProgress 轮次的 _sideBoundaryInjected / _sideBoundarySteeringId 生效。
         assert!(has_in_flight_side_boundary(&[json!({
@@ -2487,8 +2534,11 @@ mod tests {
         assert!(found[0].skill_file.ends_with("SKILL.md"));
 
         // 修改 mcp_config.json 后指纹同样变化。
-        std::fs::write(gemini.join("config").join("mcp_config.json"), r#"{"mcpServers":{}}"#)
-            .unwrap();
+        std::fs::write(
+            gemini.join("config").join("mcp_config.json"),
+            r#"{"mcpServers":{}}"#,
+        )
+        .unwrap();
         let fp2 = local_store::compute_skills_mcp_fingerprint(Some(&gemini), None);
         assert_ne!(fp1, fp2);
     }

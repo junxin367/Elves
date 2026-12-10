@@ -12,7 +12,10 @@ impl Antigravity {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         let lifecycle = self.lifecycle_gate.read().await;
-        anyhow::ensure!(self.is_accepting(), "远程服务正在关闭，Antigravity 操作尚未派发");
+        anyhow::ensure!(
+            self.is_accepting(),
+            "远程服务正在关闭，Antigravity 操作尚未派发"
+        );
         config.validate()?;
         // 新建会话可复用同项目共享 ACP 宿主，不能在此硬编码 set_cold_start(true)（会被 send_timing 粘性锁定），
         // 统一由后续 start_runtime / spawn_ready_host_bundle 按实际是否冷启动宿主写入。
@@ -72,8 +75,10 @@ impl Antigravity {
         if effective_payload["permissionMode"]
             .as_str()
             .is_none_or(|s| s.trim().is_empty())
-            && let Ok(default_mode) =
-                crate::instance_settings::antigravity_default_permission_mode(&self.directory, &inst_id)
+            && let Ok(default_mode) = crate::instance_settings::antigravity_default_permission_mode(
+                &self.directory,
+                &inst_id,
+            )
             && !default_mode.is_empty()
             && default_mode != "default"
         {
@@ -94,7 +99,9 @@ impl Antigravity {
             },
             model: String::new(),
             effort: String::new(),
-            permission_mode: effective_payload["permissionMode"].as_str().map(str::to_owned),
+            permission_mode: effective_payload["permissionMode"]
+                .as_str()
+                .map(str::to_owned),
             permission_revision: u64::from(effective_payload["permissionMode"].is_string()),
             available_modes: vec![
                 "default".into(),
@@ -241,15 +248,15 @@ impl Antigravity {
         if confirmed_goal_support.is_some() {
             c.supports_native_goal = confirmed_goal_support;
         }
-            let confirmed_fork_support =
-                projection::supports_session_fork(&mount.runtime.initialize_result);
-            let confirmed_fork_history_support =
-                projection::supports_session_fork_at_turn(&mount.runtime.initialize_result);
-            let confirmed_side_support =
-                projection::supports_side_threads(&mount.runtime.initialize_result);
-            c.supports_native_fork = Some(confirmed_fork_support);
-            c.supports_native_fork_history = Some(confirmed_fork_history_support);
-            c.supports_native_side = Some(confirmed_side_support);
+        let confirmed_fork_support =
+            projection::supports_session_fork(&mount.runtime.initialize_result);
+        let confirmed_fork_history_support =
+            projection::supports_session_fork_at_turn(&mount.runtime.initialize_result);
+        let confirmed_side_support =
+            projection::supports_side_threads(&mount.runtime.initialize_result);
+        c.supports_native_fork = Some(confirmed_fork_support);
+        c.supports_native_fork_history = Some(confirmed_fork_history_support);
+        c.supports_native_side = Some(confirmed_side_support);
 
         {
             let _stage = crate::send_timing::stage("agyPersistCreateMs");
@@ -288,7 +295,9 @@ impl Antigravity {
         }));
 
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
-            controller.conversation_naming.remember_owner(&id, &authorization.device.id);
+            controller
+                .conversation_naming
+                .remember_owner(&id, &authorization.device.id);
         }
         let mut no_guard = None;
         let mut lifecycle_slot = Some(lifecycle);
@@ -360,7 +369,10 @@ impl Antigravity {
         lifecycle: &mut Option<tokio::sync::RwLockReadGuard<'_, ()>>,
     ) -> anyhow::Result<Value> {
         if self.has_pending_form(thread_id).await {
-            return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+            return Err(error(
+                409,
+                "Antigravity 正在等待问题答复，请先回答或取消当前表单",
+            ));
         }
         let built = {
             let _stage = crate::send_timing::stage("agyBuildBlocksMs");
@@ -433,21 +445,31 @@ impl Antigravity {
             "_generationTiming": crate::generation_metrics::GenerationTiming::new(&turn_id),
         });
 
-        let (transcript_origin, expected_input, native_at_start, dispatched_blocks, injected_side_boundary) = {
+        let (
+            transcript_origin,
+            expected_input,
+            native_at_start,
+            dispatched_blocks,
+            injected_side_boundary,
+        ) = {
             let saved = self.saved.lock().await;
-            let c = saved.conversations.get(thread_id)
+            let c = saved
+                .conversations
+                .get(thread_id)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
             if c.active() {
-                return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束或使用队列引导"));
+                return Err(error(
+                    409,
+                    "Antigravity 当前轮次仍在执行，请等待结束或使用队列引导",
+                ));
             }
             // 用户拍板（2026-12-09，方案 C）：AGY 侧边会话首条非斜杠用户消息前注入一次性
             // `<side_conversation_boundary>` 物理分界标记，仅修改派发给原生 `agy acp` 的 blocks，
             // 前端展示的 `user_item` 与标题保持干净原文；同时用实际派发的 `dispatched_blocks` 核对转录送达回执。
-            let inject_side_boundary = c
-                .side
-                .as_ref()
-                .is_some_and(|side| sides::should_inject_side_first_prompt_boundary(side, &blocks))
-                && !sides::has_in_flight_side_boundary(&c.turns);
+            let inject_side_boundary =
+                c.side.as_ref().is_some_and(|side| {
+                    sides::should_inject_side_first_prompt_boundary(side, &blocks)
+                }) && !sides::has_in_flight_side_boundary(&c.turns);
             let dispatched_blocks = if inject_side_boundary {
                 let parent_native_id = c.side.as_ref().and_then(|side| side.parent_native_id());
                 let prior_slash = sides::count_prior_side_slash_user_messages(&c.turns);
@@ -460,12 +482,19 @@ impl Antigravity {
                 blocks
             };
             let transcript_origin = c.transcript_origin_for_dispatch();
-            let expected = runtime.receipt_source.as_ref().filter(|_| c.native_id == runtime.native_session_id)
+            let expected = runtime
+                .receipt_source
+                .as_ref()
+                .filter(|_| c.native_id == runtime.native_session_id)
                 .and_then(|_| input_receipt::matchable_input(&dispatched_blocks, &c.turns))
                 // 另一条在途或结果未知的队列消息也可能迟到落盘；同文时仍由原 ACP 请求确认（同时兼容原串与 `/goal` 规范化后双口径）。
-                .filter(|expected| !c.remote_queue.messages.iter().any(|m| m.id != client_msg_id
-                    && matches!(m.state.as_str(), "unknown" | "sending")
-                    && queue_payload_matches_expected_prompt(&m.payload, &expected.text)));
+                .filter(|expected| {
+                    !c.remote_queue.messages.iter().any(|m| {
+                        m.id != client_msg_id
+                            && matches!(m.state.as_str(), "unknown" | "sending")
+                            && queue_payload_matches_expected_prompt(&m.payload, &expected.text)
+                    })
+                });
             (
                 transcript_origin,
                 expected,
@@ -493,7 +522,10 @@ impl Antigravity {
         {
             let _stage = crate::send_timing::stage("agyPersistTurnMs");
             let mut saved = self.saved.lock().await;
-            let c = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted)
+            let c = saved
+                .conversations
+                .get_mut(thread_id)
+                .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
             if !c.can_accept_runtime_write() {
                 return Err(error(409, "临时侧边会话已关闭，无法继续发送"));
@@ -531,12 +563,26 @@ impl Antigravity {
             c.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
             self.persist_locked(&mut saved, Some(thread_id)).await?;
             self.prompt_confirmations.lock().await.insert(
-                turn_id.clone(), (confirmation, crate::send_timing::current()));
+                turn_id.clone(),
+                (confirmation, crate::send_timing::current()),
+            );
             let mut emitted_turn = turn.clone();
-            emitted_turn.as_object_mut().unwrap().remove("_pendingUserItem");
-            emitted_turn.as_object_mut().unwrap().remove("_pendingPrompts");
-            emitted_turn.as_object_mut().unwrap().remove("_generationTiming");
-            emitted_turn.as_object_mut().unwrap().remove("_sideBoundaryInjected");
+            emitted_turn
+                .as_object_mut()
+                .unwrap()
+                .remove("_pendingUserItem");
+            emitted_turn
+                .as_object_mut()
+                .unwrap()
+                .remove("_pendingPrompts");
+            emitted_turn
+                .as_object_mut()
+                .unwrap()
+                .remove("_generationTiming");
+            emitted_turn
+                .as_object_mut()
+                .unwrap()
+                .remove("_sideBoundaryInjected");
             // 在释放 saved 写锁前同步发布快照与 turn/started，杜绝与前序 settle_passive_active 或后续通知乱序。
             saved.publish_now();
             self.publish(json!({
@@ -581,41 +627,63 @@ impl Antigravity {
         let (written, write_observed) = oneshot::channel();
         let dispatched_at = now_ms();
         // 独立原生任务继承本次计时；收到送达回执后仍保留 RPC 结束事件，不与后续请求串线。
-        tokio::spawn(crate::send_timing::optional_scope(prompt_timing, async move {
-            let prompt_res = rt
-                .client
-                .session_prompt_observing_write(&rt.native_session_id, dispatched_blocks, Some(written))
-                .await;
-            let session_missing = prompt_res
-                .as_ref()
-                .err()
-                .is_some_and(acp::is_session_not_found);
-            if prompt_res.is_ok() {
-                service.confirm_turn_message(&tid, &active_turn_id, "prompt_complete").await;
-            }
-            // 无论成功路径因会话变化提前返回还是 RPC 失败，都须结清确认通道，防止等待方挂死；
-            // 明确原生拒绝保留 outcome_unknown=false，连接中断等未知终态保持 outcome_unknown=true。
-            if let Some((sender, _)) = service.prompt_confirmations.lock().await.remove(&active_turn_id) {
-                let api = match &prompt_res {
-                    Err(failure) => failure.downcast_ref::<ApiError>().cloned()
-                        .unwrap_or_else(|| ApiError::new(503, failure.to_string())),
-                    Ok(_) => {
-                        let mut err = ApiError::new(503, "Antigravity 消息送达结果待核对，未自动重发");
-                        err.outcome_unknown = true;
-                        err
-                    }
-                };
-                let _ = sender.send(Err(api));
-            }
-            let should_evict = service
-                .finish_turn_checking_missing_session(&tid, &active_turn_id, prompt_res, session_missing)
-                .await;
-            if should_evict {
-                service
-                    .evict_stale_runtime_on_missing_session(&tid, &rt)
+        tokio::spawn(crate::send_timing::optional_scope(
+            prompt_timing,
+            async move {
+                let prompt_res = rt
+                    .client
+                    .session_prompt_observing_write(
+                        &rt.native_session_id,
+                        dispatched_blocks,
+                        Some(written),
+                    )
                     .await;
-            }
-        }));
+                let session_missing = prompt_res
+                    .as_ref()
+                    .err()
+                    .is_some_and(acp::is_session_not_found);
+                if prompt_res.is_ok() {
+                    service
+                        .confirm_turn_message(&tid, &active_turn_id, "prompt_complete")
+                        .await;
+                }
+                // 无论成功路径因会话变化提前返回还是 RPC 失败，都须结清确认通道，防止等待方挂死；
+                // 明确原生拒绝保留 outcome_unknown=false，连接中断等未知终态保持 outcome_unknown=true。
+                if let Some((sender, _)) = service
+                    .prompt_confirmations
+                    .lock()
+                    .await
+                    .remove(&active_turn_id)
+                {
+                    let api = match &prompt_res {
+                        Err(failure) => failure
+                            .downcast_ref::<ApiError>()
+                            .cloned()
+                            .unwrap_or_else(|| ApiError::new(503, failure.to_string())),
+                        Ok(_) => {
+                            let mut err =
+                                ApiError::new(503, "Antigravity 消息送达结果待核对，未自动重发");
+                            err.outcome_unknown = true;
+                            err
+                        }
+                    };
+                    let _ = sender.send(Err(api));
+                }
+                let should_evict = service
+                    .finish_turn_checking_missing_session(
+                        &tid,
+                        &active_turn_id,
+                        prompt_res,
+                        session_missing,
+                    )
+                    .await;
+                if should_evict {
+                    service
+                        .evict_stale_runtime_on_missing_session(&tid, &rt)
+                        .await;
+                }
+            },
+        ));
 
         // 轮次已持久化并交给原生 ACP：此时才释放会话锁与生命周期锁（pre-commit 失败路径保持持锁供调用方原子回滚）。
         guard.take();
@@ -629,7 +697,11 @@ impl Antigravity {
             let matched = input_receipt::verify(proof, write_observed, dispatched_at, false).await;
             matched
                 && runtime.client.is_live()
-                && self.runtimes.lock().await.get(thread_id)
+                && self
+                    .runtimes
+                    .lock()
+                    .await
+                    .get(thread_id)
                     .is_some_and(|rt| Arc::ptr_eq(rt, runtime))
         };
         let outcome = {
@@ -648,7 +720,10 @@ impl Antigravity {
         match outcome {
             Ok(Ok(confirm_by)) => {
                 crate::send_timing::set_confirm_by(confirm_by);
-                crate::send_timing::checkpoint("agy_delivery_confirmed", json!({"confirmBy":confirm_by}));
+                crate::send_timing::checkpoint(
+                    "agy_delivery_confirmed",
+                    json!({"confirmBy":confirm_by}),
+                );
             }
             Ok(Err(err)) => {
                 crate::send_timing::set_confirm_by("error");
@@ -673,7 +748,11 @@ impl Antigravity {
         }))
     }
 
-    pub(super) async fn confirm_active_turn_message(&self, thread_id: &str, confirm_by: &'static str) {
+    pub(super) async fn confirm_active_turn_message(
+        &self,
+        thread_id: &str,
+        confirm_by: &'static str,
+    ) {
         // 流式通知只读取当前轮次标识，走只读快照避免与写锁竞争或复制整段会话历史。
         let turn_id = self
             .saved
@@ -682,12 +761,19 @@ impl Antigravity {
             .get(thread_id)
             .and_then(|c| c.active_turn_id.clone());
         if let Some(turn_id) = turn_id {
-            self.confirm_turn_message(thread_id, &turn_id, confirm_by).await;
+            self.confirm_turn_message(thread_id, &turn_id, confirm_by)
+                .await;
         }
     }
 
-    pub(super) async fn confirm_turn_message(&self, thread_id: &str, turn_id: &str, confirm_by: &'static str) {
-        self.confirm_matching_turn_message(thread_id, turn_id, None, confirm_by).await;
+    pub(super) async fn confirm_turn_message(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        confirm_by: &'static str,
+    ) {
+        self.confirm_matching_turn_message(thread_id, turn_id, None, confirm_by)
+            .await;
     }
 
     pub(super) async fn confirm_matching_turn_message(
@@ -697,7 +783,12 @@ impl Antigravity {
         native: Option<&str>,
         confirm_by: &'static str,
     ) {
-        let timing = self.prompt_confirmations.lock().await.get(turn_id).and_then(|(_, timing)| timing.clone());
+        let timing = self
+            .prompt_confirmations
+            .lock()
+            .await
+            .get(turn_id)
+            .and_then(|(_, timing)| timing.clone());
         let item = {
             let lock_started = Instant::now();
             let mut saved = self.saved.lock().await;
@@ -711,10 +802,25 @@ impl Antigravity {
             else {
                 return;
             };
-            if native.is_some_and(|id| c.native_id != id || c.active_turn_id.as_deref() != Some(turn_id)) { return; }
-            let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) else { return };
-            if native.is_some() && (turn["_pendingPrompts"] != 1 || turn["_promptError"].is_object()) { return; }
-            let Some(item) = turn.as_object_mut().and_then(|t| t.remove("_pendingUserItem")) else { return };
+            if native
+                .is_some_and(|id| c.native_id != id || c.active_turn_id.as_deref() != Some(turn_id))
+            {
+                return;
+            }
+            let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) else {
+                return;
+            };
+            if native.is_some()
+                && (turn["_pendingPrompts"] != 1 || turn["_promptError"].is_object())
+            {
+                return;
+            }
+            let Some(item) = turn
+                .as_object_mut()
+                .and_then(|t| t.remove("_pendingUserItem"))
+            else {
+                return;
+            };
             let injected_side_boundary = turn
                 .as_object_mut()
                 .and_then(|t| t.remove("_sideBoundaryInjected"))
@@ -723,10 +829,11 @@ impl Antigravity {
             if let Some(timing) = &timing {
                 timing.checkpoint("agy_confirmation_evidence", json!({"confirmBy":confirm_by}));
             }
-            turn["items"].as_array_mut().unwrap().insert(0, item.clone());
-            if injected_side_boundary
-                && let Some(side) = c.side.as_mut()
-            {
+            turn["items"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, item.clone());
+            if injected_side_boundary && let Some(side) = c.side.as_mut() {
                 side.boundary_injected = true;
             }
             if let Some(client_id) = item["clientId"].as_str() {
@@ -753,7 +860,10 @@ impl Antigravity {
                 }
             }
             let persist_started = Instant::now();
-            let persisted = self.persist_locked(&mut saved, Some(thread_id)).await.is_ok();
+            let persisted = self
+                .persist_locked(&mut saved, Some(thread_id))
+                .await
+                .is_ok();
             if let Some(timing) = &timing {
                 timing.add_stage_duration("agyConfirmationPersistMs", persist_started.elapsed());
                 timing.checkpoint("agy_confirmation_saved", json!({"ok":persisted}));
@@ -770,7 +880,8 @@ impl Antigravity {
         self.publish(json!({"method":"item/updated",
             "params":{"threadId":thread_id,"turnId":turn_id,"item":sanitize_emitted_item(item.clone())}}));
         if let Some(prompt) = item["_namingPrompt"].as_str()
-            && let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
+        {
             controller.conversation_naming.accepted_existing(thread_id,
                 &json!({"threadId":thread_id,"clientUserMessageId":item["clientId"],"prompt":prompt}),
                 &json!({"ok":true,"threadId":thread_id,"clientUserMessageId":item["clientId"],
@@ -782,7 +893,12 @@ impl Antigravity {
         self.queue_changed(thread_id).await;
     }
 
-    pub(super) async fn finish_turn(&self, thread_id: &str, turn_id: &str, result: anyhow::Result<Value>) {
+    pub(super) async fn finish_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        result: anyhow::Result<Value>,
+    ) {
         let _ = self
             .finish_turn_checking_missing_session(thread_id, turn_id, result, false)
             .await;
@@ -827,7 +943,11 @@ impl Antigravity {
                     if value["usage"].is_object() {
                         turn["_promptUsage"] = value["usage"].clone();
                         turn["_agyPromptUsageResponses"] = json!(
-                            turn["_agyPromptUsageResponses"].as_u64().unwrap_or(0).saturating_add(1));
+                            turn["_agyPromptUsageResponses"]
+                                .as_u64()
+                                .unwrap_or(0)
+                                .saturating_add(1)
+                        );
                     }
                     if matches!(value["stopReason"].as_str(), Some("cancelled" | "canceled")) {
                         turn["_promptStop"] = value["stopReason"].clone();
@@ -841,7 +961,10 @@ impl Antigravity {
                     turn["_promptError"] = acp::turn_error(&err);
                 }
             }
-            let remaining = turn["_pendingPrompts"].as_u64().unwrap_or(1).saturating_sub(1);
+            let remaining = turn["_pendingPrompts"]
+                .as_u64()
+                .unwrap_or(1)
+                .saturating_sub(1);
             turn["_pendingPrompts"] = json!(remaining);
             if remaining > 0 {
                 // 官方 `agy acp` 受理运行中引导后（FinishSteer），会立即让前序在途 session/prompt 以 end_turn 返回；
@@ -870,25 +993,38 @@ impl Antigravity {
             }
             // 回执观察期结束后才返回原生拒绝，也要让同一条消息的只读查询结案。已经有接受证据或仅断线均不能据此判拒绝。
             if let Some(pending) = turn.as_object_mut().unwrap().remove("_pendingUserItem")
-                && turn["_promptError"]["source"] == "antigravity" && pending["clientId"].is_string() {
+                && turn["_promptError"]["source"] == "antigravity"
+                && pending["clientId"].is_string()
+            {
                 turn["_rejectedInputId"] = pending["clientId"].clone();
             }
             let outcome = if turn["_promptError"].is_object() {
                 Err(turn["_promptError"].clone())
             } else {
-                Ok(json!({"stopReason":turn["_promptStop"].as_str().unwrap_or("end_turn"),"usage":turn["_promptUsage"]}))
+                Ok(
+                    json!({"stopReason":turn["_promptStop"].as_str().unwrap_or("end_turn"),"usage":turn["_promptUsage"]}),
+                )
             };
             (outcome, turn_missing_session, injected_side_boundary)
         };
         let _ = notify_superseded;
         self.clear_turn_steering_signals(turn_id);
         let now = now_ms();
-        let ended = result.is_err() || result.as_ref().is_ok_and(|value|
-            matches!(value["stopReason"].as_str(), Some("cancelled" | "canceled")));
+        let ended = result.is_err()
+            || result.as_ref().is_ok_and(|value| {
+                matches!(value["stopReason"].as_str(), Some("cancelled" | "canceled"))
+            });
         if ended {
-            let pending = self.requests.lock().await.get(thread_id).cloned().unwrap_or_default();
-            for (id, request) in pending.into_iter().filter(|(_, request)|
-                request.is_form() && request.turn_id.as_deref() == Some(turn_id)) {
+            let pending = self
+                .requests
+                .lock()
+                .await
+                .get(thread_id)
+                .cloned()
+                .unwrap_or_default();
+            for (id, request) in pending.into_iter().filter(|(_, request)| {
+                request.is_form() && request.turn_id.as_deref() == Some(turn_id)
+            }) {
                 let _ = self.cancel_pending_request(thread_id, &id, &request).await;
             }
         }
@@ -898,11 +1034,17 @@ impl Antigravity {
             if let Some(requests) = all.get_mut(thread_id) {
                 let before = requests.len();
                 // 旧轮次迟到的结束结果不能清除下一轮的审批或问答。
-                requests.retain(|_, request| request.is_form() || request.turn_id.as_deref() != Some(turn_id));
+                requests.retain(|_, request| {
+                    request.is_form() || request.turn_id.as_deref() != Some(turn_id)
+                });
                 let removed = before != requests.len();
-                if requests.is_empty() { all.remove(thread_id); }
+                if requests.is_empty() {
+                    all.remove(thread_id);
+                }
                 removed
-            } else { false }
+            } else {
+                false
+            }
         };
         if removed_requests {
             self.requests_changed(thread_id).await;
@@ -942,13 +1084,7 @@ impl Antigravity {
                         ("completed", Value::Null, false, false, usage)
                     }
                 }
-                Err(error_obj) => (
-                    "failed",
-                    error_obj,
-                    false,
-                    true,
-                    None,
-                ),
+                Err(error_obj) => ("failed", error_obj, false, true, None),
             };
             turn["status"] = json!(status);
             turn["turnCompletedAtMs"] = json!(now);
@@ -968,8 +1104,13 @@ impl Antigravity {
                 // UI-002：只给已确认单次 prompt 的最终回执授予本轮覆盖，旧存量数字和
                 // 多 prompt 共用轮次均不能靠取最大值冒充全轮；后者等待原生逐调用账本。
                 let single = turn["_agyPromptUsageResponses"].as_u64() == Some(1)
-                    && turn["items"].as_array().into_iter().flatten()
-                        .filter(|i| i["type"] == "userMessage").count() == 1;
+                    && turn["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|i| i["type"] == "userMessage")
+                        .count()
+                        == 1;
                 u["promptScope"] = json!(if single { "single" } else { "unknown" });
                 if !c.model.is_empty() {
                     u["model"] = json!(c.model);
@@ -978,7 +1119,8 @@ impl Antigravity {
                 // PromptResponse.usage 是整轮所有模型调用的累计总和，不能覆盖单次请求上下文占用 c.token_usage.last；
                 // 仅当原生明确提供上下文占用（used）或窗口容量（size）时才更新上下文视图并广播。
                 if let Some(normalized) = projection::normalize_context_usage_from_prompt(&u) {
-                    let merged = projection::merge_token_usage(&c.token_usage, &normalized, &c.model);
+                    let merged =
+                        projection::merge_token_usage(&c.token_usage, &normalized, &c.model);
                     c.token_usage = merged.clone();
                     usage_ev = Some((merged, c.model.clone(), c.config.instance_id()));
                 }
@@ -1036,7 +1178,8 @@ impl Antigravity {
                 .await
                 .get(thread_id)
                 .is_some_and(|m| !m.is_empty());
-            let displayed = c.displayed_turn_with_edit(&turn_snapshot, !has_waiting && !c.is_side());
+            let displayed =
+                c.displayed_turn_with_edit(&turn_snapshot, !has_waiting && !c.is_side());
             let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
             // 在释放 saved 写锁前同步发布快照与 turn/completed，确保紧随其后的被动唤醒 thread/status/changed(active) 绝不抢先到达。
             saved.publish_now();
@@ -1723,14 +1866,17 @@ impl Antigravity {
                     let _ = self.persist_locked(&mut saved, None).await;
                 }
             } else if !steering_dispatched && !waiting_for_form && !deferred_for_active {
-                let unknown = failure.downcast_ref::<ApiError>().is_some_and(|e| e.outcome_unknown);
+                let unknown = failure
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|e| e.outcome_unknown);
                 let mut saved = self.saved.lock().await;
                 if let Some(c) = saved
                     .conversations
                     .get_mut(id)
                     .filter(|c| c.can_accept_runtime_write())
                 {
-                    c.remote_queue.delivery_failed(&msg.id, unknown, &failure.to_string());
+                    c.remote_queue
+                        .delivery_failed(&msg.id, unknown, &failure.to_string());
                     if msg.direct && unknown {
                         direct_visible_unknown = true;
                     }
@@ -1744,7 +1890,8 @@ impl Antigravity {
                     .get_mut(id)
                     .filter(|c| c.can_accept_runtime_write())
                 {
-                    c.remote_queue.delivery_failed(&msg.id, false, &failure.to_string());
+                    c.remote_queue
+                        .delivery_failed(&msg.id, false, &failure.to_string());
                     let _ = self.persist_locked(&mut saved, None).await;
                 }
             }
@@ -1777,7 +1924,9 @@ impl Antigravity {
     /// 定期检查空闲 Antigravity 会话的待发送队列并顺序派发。
     /// 用户确认方案 A（2026-12-01）：目标改走原生 `/goal`，不再由宿主定时器循环续跑。
     pub(super) async fn drain_queues(self: &Arc<Self>) {
-        if self.storage_failed.load(Ordering::Acquire) { return; }
+        if self.storage_failed.load(Ordering::Acquire) {
+            return;
+        }
         let candidates: Vec<String> = {
             let saved = self.saved.read_snapshot();
             saved
@@ -1841,16 +1990,12 @@ impl Antigravity {
             }
             let (next, paused_for_error) = {
                 let mut saved = self.saved.lock().await;
-                let Some(c) = saved
-                    .conversations
-                    .get_mut(&id)
-                    .filter(|c| {
-                        !c.deleted
-                            && !c.active()
-                            && !c.compacting()
-                            && !c.side.as_ref().is_some_and(|s| s.is_readonly())
-                    })
-                else {
+                let Some(c) = saved.conversations.get_mut(&id).filter(|c| {
+                    !c.deleted
+                        && !c.active()
+                        && !c.compacting()
+                        && !c.side.as_ref().is_some_and(|s| s.is_readonly())
+                }) else {
                     continue;
                 };
                 // 队列自动续发前再次核对末轮结果：若最新轮次失败或带有错误且尚未触发暂停，
@@ -1895,8 +2040,13 @@ impl Antigravity {
 
     /// 在持有 `saved` 写锁时二次核对真实执行状态：仅当会话确处于执行中（受管或被动唤醒）才入队并返回 `Some(snap)`，
     /// 若异步准备期间已转为空闲则返回 `None` 交由调用方继续直接发送，严格遵守禁止空闲误入队约束。
-    pub(super) async fn enqueue_send_if_active(&self, id: &str, payload: &Value) -> anyhow::Result<Option<Value>> {
-        self.enqueue_send_if_active_with_fallback(id, payload, None).await
+    pub(super) async fn enqueue_send_if_active(
+        &self,
+        id: &str,
+        payload: &Value,
+    ) -> anyhow::Result<Option<Value>> {
+        self.enqueue_send_if_active_with_fallback(id, payload, None)
+            .await
     }
 
     pub(super) async fn enqueue_send_if_active_with_fallback(
@@ -1921,7 +2071,9 @@ impl Antigravity {
             {
                 obj.remove("permissionMode");
             }
-            let msg = conv.remote_queue.enqueue_checked_unpausing(queued_payload, now_ms())?;
+            let msg = conv
+                .remote_queue
+                .enqueue_checked_unpausing(queued_payload, now_ms())?;
             self.persist_locked(&mut saved, None).await?;
             msg
         };
@@ -1993,7 +2145,9 @@ impl Antigravity {
                 obj.remove("permissionMode");
             }
             if let Some(reason) = fallback_reason {
-                let msg = conv.remote_queue.enqueue_checked_unpausing(queued_payload, now_ms())?;
+                let msg = conv
+                    .remote_queue
+                    .enqueue_checked_unpausing(queued_payload, now_ms())?;
                 self.persist_locked(&mut saved, None).await?;
                 Err((msg, reason))
             } else {
@@ -2034,7 +2188,11 @@ impl Antigravity {
         Ok(Some(resp))
     }
 
-    pub(super) async fn enqueue_compact_if_active(&self, id: &str, payload: &Value) -> anyhow::Result<Option<Value>> {
+    pub(super) async fn enqueue_compact_if_active(
+        &self,
+        id: &str,
+        payload: &Value,
+    ) -> anyhow::Result<Option<Value>> {
         let msg = {
             let mut saved = self.saved.lock().await;
             let conv = saved
@@ -2133,13 +2291,22 @@ impl Antigravity {
         self.deletions
             .barrier(&initial.config.instance_id(), &initial.native_id)?;
         if initial.native_id.is_empty() {
-            return Err(error(409, "当前 Antigravity 会话尚未建立原生会话，暂不能分支"));
+            return Err(error(
+                409,
+                "当前 Antigravity 会话尚未建立原生会话，暂不能分支",
+            ));
         }
         if initial.active() {
-            return Err(error(409, "当前 Antigravity 会话正在执行中，请等待本轮结束或停止后再分支"));
+            return Err(error(
+                409,
+                "当前 Antigravity 会话正在执行中，请等待本轮结束或停止后再分支",
+            ));
         }
         if initial.compacting() {
-            return Err(error(409, "当前 Antigravity 会话正在压缩上下文，请在压缩完成后再分支"));
+            return Err(error(
+                409,
+                "当前 Antigravity 会话正在压缩上下文，请在压缩完成后再分支",
+            ));
         }
         if self
             .requests
@@ -2148,21 +2315,34 @@ impl Antigravity {
             .get(id)
             .is_some_and(|map| !map.is_empty())
         {
-            return Err(error(409, "当前 Antigravity 会话存在待处理审批或问答，请先处理后再分支"));
+            return Err(error(
+                409,
+                "当前 Antigravity 会话存在待处理审批或问答，请先处理后再分支",
+            ));
         }
 
         // 先同步源会话最新本地转录，保证分支继承的历史与末轮核对基于磁盘最新状态。
         self.sync_local_transcript_before_write(id).await;
         let c = self.conversation(id).await?;
-        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+        self.deletions
+            .barrier(&c.config.instance_id(), &c.native_id)?;
         if c.native_id.is_empty() {
-            return Err(error(409, "当前 Antigravity 会话尚未建立原生会话，暂不能分支"));
+            return Err(error(
+                409,
+                "当前 Antigravity 会话尚未建立原生会话，暂不能分支",
+            ));
         }
         if c.active() {
-            return Err(error(409, "当前 Antigravity 会话正在执行中，请等待本轮结束或停止后再分支"));
+            return Err(error(
+                409,
+                "当前 Antigravity 会话正在执行中，请等待本轮结束或停止后再分支",
+            ));
         }
         if c.compacting() {
-            return Err(error(409, "当前 Antigravity 会话正在压缩上下文，请在压缩完成后再分支"));
+            return Err(error(
+                409,
+                "当前 Antigravity 会话正在压缩上下文，请在压缩完成后再分支",
+            ));
         }
         if self
             .requests
@@ -2171,7 +2351,10 @@ impl Antigravity {
             .get(id)
             .is_some_and(|map| !map.is_empty())
         {
-            return Err(error(409, "当前 Antigravity 会话存在待处理审批或问答，请先处理后再分支"));
+            return Err(error(
+                409,
+                "当前 Antigravity 会话存在待处理审批或问答，请先处理后再分支",
+            ));
         }
         let mut target_turn_idx: Option<usize> = None;
         if let Some(target) = turn_id.as_deref() {
@@ -2261,7 +2444,12 @@ impl Antigravity {
         );
         host.record_loaded_native(&c.native_id);
         let setup = match client
-            .session_fork(&c.native_id, &effective_cwd, None, fork_message_id.as_deref())
+            .session_fork(
+                &c.native_id,
+                &effective_cwd,
+                None,
+                fork_message_id.as_deref(),
+            )
             .await
         {
             Ok(setup) => {
@@ -2310,7 +2498,13 @@ impl Antigravity {
                 "message": "原生分支返回身份无效，请核对会话列表；不要重复创建",
             }));
         }
-        if new_id == id || self.saved.read_snapshot().conversations.contains_key(&new_id) {
+        if new_id == id
+            || self
+                .saved
+                .read_snapshot()
+                .conversations
+                .contains_key(&new_id)
+        {
             if !host.has_any_attached(&new_native_id) {
                 let _ = client.session_close(&new_native_id).await;
             }
@@ -2446,9 +2640,10 @@ impl Antigravity {
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
             rewound_transcript_len: None,
-            last_turn_outcome: encode_cached_outcome(
-                crate::service_history::latest_turn_outcome(&inherited_turns, false),
-            ),
+            last_turn_outcome: encode_cached_outcome(crate::service_history::latest_turn_outcome(
+                &inherited_turns,
+                false,
+            )),
             turns: inherited_turns.into(),
         };
 
@@ -2557,7 +2752,13 @@ impl Antigravity {
         drop(_discovery_guard);
         if keep_runtime {
             let _ = mount
-                .install(self, new_id.clone(), &c.config.instance_id(), Vec::new(), false)
+                .install(
+                    self,
+                    new_id.clone(),
+                    &c.config.instance_id(),
+                    Vec::new(),
+                    false,
+                )
                 .await;
         } else {
             mount
@@ -2568,7 +2769,9 @@ impl Antigravity {
                 .await;
         }
 
-        let catalog_goal_support = self.cached_goal_support(&new_conv.config, &new_conv.cwd).await;
+        let catalog_goal_support = self
+            .cached_goal_support(&new_conv.config, &new_conv.cwd)
+            .await;
         let thread_view = new_conv.view_with_capabilities(
             false,
             &self.epoch,
@@ -2612,7 +2815,8 @@ impl Antigravity {
                 .get(id)
                 .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
-            self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+            self.deletions
+                .barrier(&c.config.instance_id(), &c.native_id)?;
             if !c.unread {
                 return Ok(json!({
                     "ok": true,
@@ -2630,7 +2834,8 @@ impl Antigravity {
                 .get_mut(id)
                 .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
-            self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+            self.deletions
+                .barrier(&c.config.instance_id(), &c.native_id)?;
             match action {
                 "markRead" => {
                     // 已读会话切入也会上报 markRead：权威状态本就是已读时幂等短路，

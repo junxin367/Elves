@@ -282,9 +282,7 @@ pub(super) fn is_splash_only_screen(screen: &str) -> bool {
         .filter(|r| !r.trim().is_empty())
         .collect();
     let has_turn_content = above.iter().any(|r| {
-        is_prompt_bar_row(r)
-            || r.trim_start()
-                .starts_with(['>', '❯', '▸', '○', '●', '⎿'])
+        is_prompt_bar_row(r) || r.trim_start().starts_with(['>', '❯', '▸', '○', '●', '⎿'])
     });
     !above.is_empty()
         && above.len() <= 8
@@ -506,7 +504,8 @@ impl Candidate {
                 let Ok(count) = count.parse::<usize>() else {
                     return reject(diag, "invalid_pagination_format");
                 };
-                let Some(Ok(end)) = range.rsplit(['-', '–']).next().map(str::parse::<usize>) else {
+                let Some(Ok(end)) = range.rsplit(['-', '–']).next().map(str::parse::<usize>)
+                else {
                     return reject(diag, "invalid_pagination_format");
                 };
                 diag.pagination_range_end = Some(end);

@@ -21,8 +21,7 @@ pub(crate) fn registry_path(state_dir: &Path) -> PathBuf {
 }
 
 fn lock_registry(state_dir: &Path) -> Result<File, McpError> {
-    fs::create_dir_all(state_dir)
-        .map_err(|_| McpError::new(503, "无法创建统一 MCP 仓库目录"))?;
+    fs::create_dir_all(state_dir).map_err(|_| McpError::new(503, "无法创建统一 MCP 仓库目录"))?;
     let lock_path = state_dir.join(REGISTRY_LOCK);
     if let Ok(meta) = lock_path.symlink_metadata()
         && (!meta.is_file() || crate::storage::is_link(&meta))
@@ -167,41 +166,43 @@ where
         .prepare_dispatch()
         .await
         .map_err(super::super::authorization_error)?;
-    let result = permit.commit(|| -> anyhow::Result<Result<(RegistryDocument, String), McpError>> {
-        let _lock = match lock_registry(state_dir) {
-            Ok(lock) => lock,
-            Err(err) => return Ok(Err(err)),
-        };
-        let (mut doc, current_rev) = match read_unlocked(state_dir) {
-            Ok(pair) => pair,
-            Err(err) => return Ok(Err(err)),
-        };
-        if expected_revision.is_empty() || current_rev != expected_revision {
-            return Ok(Err(McpError::revision_conflict(
-                None,
-                "统一 MCP 仓库已被其他窗口更新，请重新读取后再保存",
-            )));
-        }
-        if let Err(err) = mutate(&mut doc) {
-            return Ok(Err(err));
-        }
-        if let Err(err) = validate_document(&doc) {
-            return Ok(Err(err));
-        }
-        let mut encoded = match serde_json::to_vec_pretty(&doc) {
-            Ok(bytes) => bytes,
-            Err(_) => return Ok(Err(McpError::new(500, "序列化统一 MCP 仓库失败"))),
-        };
-        encoded.push(b'\n');
-        if encoded.len() > MAX_REGISTRY_BYTES {
-            return Ok(Err(McpError::new(413, "统一 MCP 仓库超过 2 MiB 上限")));
-        }
-        let new_rev = compute_revision(true, &encoded);
-        if let Err(err) = write_atomic_private(&registry_path(state_dir), &encoded) {
-            return Ok(Err(err));
-        }
-        Ok(Ok((doc, new_rev)))
-    });
+    let result = permit.commit(
+        || -> anyhow::Result<Result<(RegistryDocument, String), McpError>> {
+            let _lock = match lock_registry(state_dir) {
+                Ok(lock) => lock,
+                Err(err) => return Ok(Err(err)),
+            };
+            let (mut doc, current_rev) = match read_unlocked(state_dir) {
+                Ok(pair) => pair,
+                Err(err) => return Ok(Err(err)),
+            };
+            if expected_revision.is_empty() || current_rev != expected_revision {
+                return Ok(Err(McpError::revision_conflict(
+                    None,
+                    "统一 MCP 仓库已被其他窗口更新，请重新读取后再保存",
+                )));
+            }
+            if let Err(err) = mutate(&mut doc) {
+                return Ok(Err(err));
+            }
+            if let Err(err) = validate_document(&doc) {
+                return Ok(Err(err));
+            }
+            let mut encoded = match serde_json::to_vec_pretty(&doc) {
+                Ok(bytes) => bytes,
+                Err(_) => return Ok(Err(McpError::new(500, "序列化统一 MCP 仓库失败"))),
+            };
+            encoded.push(b'\n');
+            if encoded.len() > MAX_REGISTRY_BYTES {
+                return Ok(Err(McpError::new(413, "统一 MCP 仓库超过 2 MiB 上限")));
+            }
+            let new_rev = compute_revision(true, &encoded);
+            if let Err(err) = write_atomic_private(&registry_path(state_dir), &encoded) {
+                return Ok(Err(err));
+            }
+            Ok(Ok((doc, new_rev)))
+        },
+    );
     match result {
         Ok(inner) => inner,
         Err(err) => Err(super::super::authorization_error(err).into()),

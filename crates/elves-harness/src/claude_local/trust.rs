@@ -333,11 +333,7 @@ pub(super) fn confirm_in(
     }))
 }
 
-pub(crate) fn inspect_or_confirm(
-    cwd: &str,
-    managed: bool,
-    confirmed_path: Option<&str>,
-) -> Value {
+pub(crate) fn inspect_or_confirm(cwd: &str, managed: bool, confirmed_path: Option<&str>) -> Value {
     let result = match confirmed_path {
         Some(expected) => confirm_in(cwd, expected, managed, None),
         None => inspect_in(cwd, managed, None),

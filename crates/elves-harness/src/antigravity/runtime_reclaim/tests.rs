@@ -30,8 +30,7 @@ async fn add_session(
         false,
         false,
     ));
-    let mut conversation =
-        service.saved.read_snapshot().conversations["antigravity-audit"].clone();
+    let mut conversation = service.saved.read_snapshot().conversations["antigravity-audit"].clone();
     conversation.id = id.into();
     conversation.native_id = id.into();
     if let Some(distribution) = distribution {
@@ -62,8 +61,7 @@ fn immediately() -> ReclaimPolicy {
     }
 }
 
-const QUIET_FIXTURE: &str =
-    r#"console.log(JSON.stringify({jsonrpc:"2.0",id:q.id,result:{}}));"#;
+const QUIET_FIXTURE: &str = r#"console.log(JSON.stringify({jsonrpc:"2.0",id:q.id,result:{}}));"#;
 
 #[tokio::test]
 async fn idle_runtime_is_removed_from_the_map_and_its_process_closed() {
@@ -205,17 +203,33 @@ async fn background_task_accepted_timer_and_child_pin_an_idle_parent_independent
             json!({"sessionUpdate":"tool_call","toolCallId":"timer","title":"Run schedule","kind":"other",
                 "status":"in_progress","rawInput":{"DurationSeconds":1800,"Prompt":"检查结果","TimerCondition":"any"}}),
             json!({"sessionUpdate":"tool_call_update","toolCallId":"timer","status":"completed"}),
-        ] { projection::apply_session_update(&mut turn, &frame, now); }
-        assert!(super::super::task_notices::has_pending_wait(&turn, "audit", now));
-        assert!(!super::super::task_notices::has_pending_wait(&turn, "audit", now+1_860_001));
+        ] {
+            projection::apply_session_update(&mut turn, &frame, now);
+        }
+        assert!(super::super::task_notices::has_pending_wait(
+            &turn, "audit", now
+        ));
+        assert!(!super::super::task_notices::has_pending_wait(
+            &turn,
+            "audit",
+            now + 1_860_001
+        ));
         let mut inherited = turn.clone();
         inherited["_agyInheritedHistory"] = json!(true);
-        assert!(!super::super::task_notices::has_pending_wait(&inherited, "audit", now));
+        assert!(!super::super::task_notices::has_pending_wait(
+            &inherited, "audit", now
+        ));
         c.turns = vec![turn].into();
         assert!(!c.active(), "原生定时器已登记但父轮已交回控制权");
     }
-    assert!(service.enqueue_send_if_active(id, &json!({"prompt":"新消息"})).await.unwrap().is_none(),
-        "父轮空闲时，新消息仍走普通直发，不因为定时器被扣在队列");
+    assert!(
+        service
+            .enqueue_send_if_active(id, &json!({"prompt":"新消息"}))
+            .await
+            .unwrap()
+            .is_none(),
+        "父轮空闲时，新消息仍走普通直发，不因为定时器被扣在队列"
+    );
     assert_eq!(service.reclaim_runtimes(&immediately()).await, 0);
     {
         let mut saved = service.saved.lock().await;
@@ -227,7 +241,14 @@ async fn background_task_accepted_timer_and_child_pin_an_idle_parent_independent
         assert!(!c.active(), "子代理等待同样不占用父轮");
     }
     assert_eq!(service.reclaim_runtimes(&immediately()).await, 0);
-    service.saved.lock().await.conversations.get_mut(id).unwrap().turns[0]["items"][1]["displayStatus"] = json!("completed");
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .get_mut(id)
+        .unwrap()
+        .turns[0]["items"][1]["displayStatus"] = json!("completed");
     assert_eq!(service.reclaim_runtimes(&immediately()).await, 1);
     assert!(!runtime.client.is_live());
 }
@@ -310,7 +331,8 @@ fn default_policy_matches_the_confirmed_parameters() {
 }
 
 #[tokio::test]
-async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_real_external_after_exit() {
+async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_real_external_after_exit()
+ {
     let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
     initial_rt.client.close().await;
     service.runtimes.lock().await.clear();
@@ -348,7 +370,10 @@ async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_rea
     {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !super::super::local_store::is_local_session_occupied(&gemini_root, native_id) {
-            assert!(std::time::Instant::now() < deadline, "测试子进程应打开 .db 句柄");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "测试子进程应打开 .db 句柄"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -506,11 +531,10 @@ async fn owned_session_lease_exempts_self_blocks_others_and_invalidates_read_cac
         .insert(thread_id.clone(), conv.clone());
 
     // 预置一条过期的只读缓存项，验证登记与释放租约都会立刻失效缓存。
-    service
-        .read_occupancy_cache
-        .lock()
-        .unwrap()
-        .insert((inst_id.clone(), native_id.into()), (std::time::Instant::now(), true));
+    service.read_occupancy_cache.lock().unwrap().insert(
+        (inst_id.clone(), native_id.into()),
+        (std::time::Instant::now(), true),
+    );
 
     let lease = service
         .acquire_owned_session_lease(&inst_id, native_id, Some(&thread_id), "sync_discovered")
@@ -525,10 +549,7 @@ async fn owned_session_lease_exempts_self_blocks_others_and_invalidates_read_cac
     );
     // 本会话在持有过渡租约期间，即便磁盘锁被持有，详情与侧栏均须返回 externalWriter=false。
     assert_eq!(
-        service
-            .detail_authorized(&thread_id, None)
-            .await
-            .unwrap()["thread"]["externalWriter"],
+        service.detail_authorized(&thread_id, None).await.unwrap()["thread"]["externalWriter"],
         false
     );
     let mut sidebar = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
@@ -558,11 +579,10 @@ async fn owned_session_lease_exempts_self_blocks_others_and_invalidates_read_cac
     );
 
     // 释放租约后若磁盘锁仍被外部持有，立刻恢复检出 externalWriter=true。
-    service
-        .read_occupancy_cache
-        .lock()
-        .unwrap()
-        .insert((inst_id.clone(), native_id.into()), (std::time::Instant::now(), false));
+    service.read_occupancy_cache.lock().unwrap().insert(
+        (inst_id.clone(), native_id.into()),
+        (std::time::Instant::now(), false),
+    );
     drop(lease);
     assert!(
         !service
@@ -573,10 +593,7 @@ async fn owned_session_lease_exempts_self_blocks_others_and_invalidates_read_cac
         "释放托管租约时须立即失效只读占用缓存"
     );
     assert_eq!(
-        service
-            .detail_authorized(&thread_id, None)
-            .await
-            .unwrap()["thread"]["externalWriter"],
+        service.detail_authorized(&thread_id, None).await.unwrap()["thread"]["externalWriter"],
         true
     );
 
@@ -593,13 +610,20 @@ async fn wsl_read_occupancy_cache_never_overrides_live_runtime_or_cross_contamin
     conv_a.config.distribution = "Ubuntu".into();
     conv_a.config.user = "tester".into();
     let inst_id = conv_a.config.instance_id();
-    assert!(!conv_a.config.is_local(), "测试会话须为 WSL 实例以覆盖 WSL 缓存路径");
+    assert!(
+        !conv_a.config.is_local(),
+        "测试会话须为 WSL 实例以覆盖 WSL 缓存路径"
+    );
     let mut conv_b = conv_a.clone();
     conv_b.id = "antigravity-audit-dup".into();
     {
         let mut saved = service.saved.lock().await;
-        saved.conversations.insert(conv_a.id.clone(), conv_a.clone());
-        saved.conversations.insert(conv_b.id.clone(), conv_b.clone());
+        saved
+            .conversations
+            .insert(conv_a.id.clone(), conv_a.clone());
+        saved
+            .conversations
+            .insert(conv_b.id.clone(), conv_b.clone());
     }
 
     service.read_occupancy_cache.lock().unwrap().insert(
@@ -607,13 +631,17 @@ async fn wsl_read_occupancy_cache_never_overrides_live_runtime_or_cross_contamin
         (std::time::Instant::now(), true),
     );
     assert!(
-        !service.is_externally_occupied_for_read(&conv_a, "detail").await,
+        !service
+            .is_externally_occupied_for_read(&conv_a, "detail")
+            .await,
         "实时活跃 runtime 必须优先于 WSL 只读缓存，不得把自身活跃会话标为占用"
     );
     // 清空缓存后，用 thread B 查询：应识别为 other_runtime 返回 true，但不得写入共享缓存污染 thread A。
     service.read_occupancy_cache.lock().unwrap().clear();
     assert!(
-        service.is_externally_occupied_for_read(&conv_b, "detail").await,
+        service
+            .is_externally_occupied_for_read(&conv_b, "detail")
+            .await,
         "同实例另一会话持有相同 native_id 时必须判定为 Occupied"
     );
     assert!(
@@ -847,10 +875,7 @@ async fn cancelling_close_future_keeps_closing_lease_until_child_exits() {
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
     loop {
         assert_eq!(
-            service
-                .detail_authorized(&thread_id, None)
-                .await
-                .unwrap()["thread"]["externalWriter"],
+            service.detail_authorized(&thread_id, None).await.unwrap()["thread"]["externalWriter"],
             false,
             "外层关闭 Future 被取消后，后台关闭任务仍须持租约豁免直到子进程退出"
         );
@@ -858,7 +883,8 @@ async fn cancelling_close_future_keeps_closing_lease_until_child_exits() {
             .owned_sessions
             .check(Some(&thread_id), &inst_id, native_id)
             == super::super::OwnedSessionCheck::Unowned;
-        let disk_free = !super::super::local_store::is_local_session_occupied(&gemini_root, native_id);
+        let disk_free =
+            !super::super::local_store::is_local_session_occupied(&gemini_root, native_id);
         if unowned && disk_free {
             break;
         }
@@ -961,7 +987,8 @@ async fn spawn_shared_host_with_sessions(
 }
 
 #[tokio::test]
-async fn shared_host_two_stage_reclaim_detaches_idle_session_without_killing_busy_sibling_and_closes_empty_host() {
+async fn shared_host_two_stage_reclaim_detaches_idle_session_without_killing_busy_sibling_and_closes_empty_host()
+ {
     let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
     initial_rt.client.close().await;
     service.runtimes.lock().await.clear();
@@ -993,7 +1020,10 @@ async fn shared_host_two_stage_reclaim_detaches_idle_session_without_killing_bus
     assert_eq!(reclaimed_1, 1);
     assert!(!service.runtimes.lock().await.contains_key(tid_a));
     assert!(service.runtimes.lock().await.contains_key(tid_b));
-    assert!(host.client.is_live(), "同宿主有忙会话 B 时宿主进程必须保持存活");
+    assert!(
+        host.client.is_live(),
+        "同宿主有忙会话 B 时宿主进程必须保持存活"
+    );
     assert_eq!(host.active_session_count(), 1);
     assert!(host.holds_idle_native_handle("shared-idle-a"));
 
@@ -1016,7 +1046,10 @@ async fn shared_host_two_stage_reclaim_detaches_idle_session_without_killing_bus
     tokio::time::sleep(Duration::from_millis(80)).await;
     let reclaimed_3 = service.reclaim_runtimes(&policy).await;
     assert_eq!(reclaimed_3, 1, "热待机期满后阶段 2 应关闭空置 Active 宿主");
-    assert!(!host.client.is_live(), "空置期满的 Active 宿主必须已优雅退出");
+    assert!(
+        !host.client.is_live(),
+        "空置期满的 Active 宿主必须已优雅退出"
+    );
 }
 
 #[tokio::test]

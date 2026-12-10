@@ -124,11 +124,20 @@ pub(super) fn shared_history_has_new_content(previous: &[Value], current: &[Valu
         })
         .collect();
     let previous = items(previous);
-    let previous_task_summaries: std::collections::HashSet<_> = previous.values()
-        .filter(|item| matches!(item["type"].as_str(),
-            Some("claudeTaskNotification" | "backgroundTaskContinuation")))
-        .filter_map(|item| Some((item["taskId"].as_str().filter(|id| !id.is_empty())?,
-            item["summary"].as_str()?)))
+    let previous_task_summaries: std::collections::HashSet<_> = previous
+        .values()
+        .filter(|item| {
+            matches!(
+                item["type"].as_str(),
+                Some("claudeTaskNotification" | "backgroundTaskContinuation")
+            )
+        })
+        .filter_map(|item| {
+            Some((
+                item["taskId"].as_str().filter(|id| !id.is_empty())?,
+                item["summary"].as_str()?,
+            ))
+        })
         .collect();
     items(current).into_iter().any(|(key, item)| {
         if key.1 == "turnError"
@@ -149,13 +158,21 @@ pub(super) fn shared_history_has_new_content(previous: &[Value], current: &[Valu
                     // 仅忽略状态字段，真实新增工具输出及任务完成通知仍沿用内容与消息身份判断。
                     !matches!(
                         field.as_str(),
-                        "id" | "clientId" | "status" | "sentAtMs" | "backgroundStatus"
-                            | "statusOnly" | "ambient" | "_sdkTaskResult"
-                            | "startedAtMs" | "backgroundEndedAtMs"
+                        "id" | "clientId"
+                            | "status"
+                            | "sentAtMs"
+                            | "backgroundStatus"
+                            | "statusOnly"
+                            | "ambient"
+                            | "_sdkTaskResult"
+                            | "startedAtMs"
+                            | "backgroundEndedAtMs"
                     ) && if key.1 == "claudeTaskNotification" && field == "type" {
                         false
                     } else if field == "backgroundSummary"
-                        && item["backgroundTaskId"].as_str().zip(value.as_str())
+                        && item["backgroundTaskId"]
+                            .as_str()
+                            .zip(value.as_str())
                             .is_some_and(|entry| previous_task_summaries.contains(&entry))
                     {
                         // 摘要从已读的原生通知补到原命令上，不是新输出；不同摘要及真正新增通知仍提示未读。
@@ -642,15 +659,23 @@ pub(super) fn project_shared_history(frame: &Value, generation: &str) -> Vec<Val
     project_anchored_history(frame, generation).0
 }
 
-pub(super) fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -> (
-    Vec<Value>, Option<native_controls::CompactionAnchor>, std::collections::HashSet<&'a str>,
+pub(super) fn project_anchored_history<'a>(
+    frame: &'a Value,
+    generation: &str,
+) -> (
+    Vec<Value>,
+    Option<native_controls::CompactionAnchor>,
+    std::collections::HashSet<&'a str>,
 ) {
     let mut turns: Vec<Value> = vec![];
     let mut native_owners: HashMap<&str, usize> = HashMap::new();
     let verify_replies = remote_queue::ReplyEvidence::can_confirm(frame, generation);
     let mut reply_evidence = remote_queue::ReplyEvidence::default();
     let mut native_positions = HashMap::new();
-    let ended_anchors = frame["messages"].as_array().into_iter().flatten()
+    let ended_anchors = frame["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|row| row["subtype"] == "turn_duration")
         .filter_map(|row| row["uuid"].as_str().map(str::to_owned))
         .collect::<std::collections::HashSet<_>>();
@@ -704,7 +729,10 @@ pub(super) fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -
             if att["sentinel"] == true || att["met"] != true {
                 continue;
             }
-            let cond = att["condition"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let cond = att["condition"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             // 避免同一轮内连续重复写入的同目标 `met=true` 评估附件投影出多条重复的 `goalCompleted` 事件行。
             let duplicate_in_last_turn = turns.last().is_some_and(|turn| {
                 turn["items"].as_array().is_some_and(|items| {
@@ -780,7 +808,7 @@ pub(super) fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -
                 .unwrap_or_else(|| json!({"id":row["uuid"]}));
             event["status"] = json!("completed");
             event["nativeId"] = row["uuid"].clone();
-            if let Some(at) = row["timestampMs"].as_u64().filter(|n|*n>0) {
+            if let Some(at) = row["timestampMs"].as_u64().filter(|n| *n > 0) {
                 event["completedAtMs"] = json!(at);
             }
             if let Some(trigger) = row["compactMetadata"]["trigger"].as_str() {
@@ -789,12 +817,17 @@ pub(super) fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -
             for key in ["preTokens", "postTokens", "durationMs"] {
                 if let Some(value) = row["compactMetadata"][key].as_u64() {
                     event[key] = json!(value);
-                    if key == "durationMs" { event["compactionDurationSource"] = json!("native"); }
+                    if key == "durationMs" {
+                        event["compactionDurationSource"] = json!("native");
+                    }
                 }
             }
             // 刷新历史时同样只读取这条压缩边界的显式型号；不能把后续消息或当前会话模型当作压缩模型。
-            let model = ["compactionModel", "model"].iter().find_map(|key|
-                row["compactMetadata"][*key].as_str().and_then(crate::compaction_facts::model));
+            let model = ["compactionModel", "model"].iter().find_map(|key| {
+                row["compactMetadata"][*key]
+                    .as_str()
+                    .and_then(crate::compaction_facts::model)
+            });
             crate::compaction_facts::set_model(&mut event, model, "native");
             let Some(mut item) = native_controls::compaction_item(&event) else {
                 continue;
@@ -802,11 +835,18 @@ pub(super) fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -
             let item_id = item["id"].as_str().unwrap().to_owned();
             if let Some(turn) = turns.last_mut() {
                 // 未观察到开始的历史按边界前的原生记录定位；仅真实轮次结束锚点允许放在文件卡片、清单之后。
-                if let Some(after) = turn["items"].as_array().and_then(|items| items.last())
+                if let Some(after) = turn["items"]
+                    .as_array()
+                    .and_then(|items| items.last())
                     .and_then(|item| item["id"].as_str())
                 {
-                    native_controls::set_compaction_anchor(&mut item, after,
-                        previous_native_anchor.as_ref().is_some_and(|id| ended_anchors.contains(id)));
+                    native_controls::set_compaction_anchor(
+                        &mut item,
+                        after,
+                        previous_native_anchor
+                            .as_ref()
+                            .is_some_and(|id| ended_anchors.contains(id)),
+                    );
                 }
                 turn["items"].as_array_mut().unwrap().push(item);
             } else {
@@ -1128,11 +1168,13 @@ pub(super) fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -
             let turn_id = turn["id"].as_str().unwrap_or("");
             let users = sdk_err["userUuids"].as_array();
             let matches_user = match users {
-                Some(users) if !users.is_empty() => users.iter().filter_map(Value::as_str).any(|u| {
-                    (!native_user.is_empty() && u == native_user)
-                        || mapped_client.is_some_and(|client| u == client)
-                        || (!turn_id.is_empty() && u == turn_id)
-                }),
+                Some(users) if !users.is_empty() => {
+                    users.iter().filter_map(Value::as_str).any(|u| {
+                        (!native_user.is_empty() && u == native_user)
+                            || mapped_client.is_some_and(|client| u == client)
+                            || (!turn_id.is_empty() && u == turn_id)
+                    })
+                }
                 _ => {
                     let has_reply = turn["items"].as_array().is_some_and(|items| {
                         items.iter().any(|item| {
@@ -1144,7 +1186,8 @@ pub(super) fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -
                             turn["status"].as_str(),
                             Some("pending" | "unknown" | "failed")
                         ) || turn["_nativeEndedWithoutReply"] == true);
-                    let time_ok = match (sdk_err["atMs"].as_u64(), turn["turnStartedAtMs"].as_u64()) {
+                    let time_ok = match (sdk_err["atMs"].as_u64(), turn["turnStartedAtMs"].as_u64())
+                    {
                         (Some(err_at), Some(started_at)) if started_at > 0 => err_at >= started_at,
                         _ => true,
                     };
@@ -1194,9 +1237,14 @@ pub(super) fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -
                             })
                     })
                 })
-                .or_else(|| (!streaming_recovered).then_some(recorded_retry.as_ref()).flatten());
+                .or_else(|| {
+                    (!streaming_recovered)
+                        .then_some(recorded_retry.as_ref())
+                        .flatten()
+                });
             if let Some(turn_id) = turn["id"].as_str().map(str::to_owned)
-                && let Some(retry_item) = live_retry.and_then(|retry| claude_retry_item(&turn_id, retry))
+                && let Some(retry_item) =
+                    live_retry.and_then(|retry| claude_retry_item(&turn_id, retry))
                 && let Some(items) = turn["items"].as_array_mut()
             {
                 items.retain(|item| item["id"] != retry_item["id"]);
@@ -1226,11 +1274,18 @@ pub(super) fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -
     let anchor = frame["compaction_anchor"].as_str().and_then(|uuid| {
         let (i, item) = native_positions.get(uuid)?;
         Some(native_controls::CompactionAnchor {
-            uuid: uuid.to_owned(), turn: turns[*i]["id"].as_str()?.to_owned(), item: item.clone(),
+            uuid: uuid.to_owned(),
+            turn: turns[*i]["id"].as_str()?.to_owned(),
+            item: item.clone(),
             after_turn: ended_anchors.contains(uuid),
         })
     });
-    native_controls::project_compactions(compactions, &mut turns, &native_positions, &ended_anchors);
+    native_controls::project_compactions(
+        compactions,
+        &mut turns,
+        &native_positions,
+        &ended_anchors,
+    );
     (turns, anchor, reply_evidence.completed)
 }
 
@@ -1325,7 +1380,9 @@ pub(super) fn claude_api_error_value(row: &Value, content: &Value) -> Value {
         "source": "claude",
         "message": message,
     });
-    if let Some(code) = extract_claude_http_status_code(Some(row), err["message"].as_str().unwrap_or("")) {
+    if let Some(code) =
+        extract_claude_http_status_code(Some(row), err["message"].as_str().unwrap_or(""))
+    {
         err["statusCode"] = json!(code);
     }
     if let Some(kind) = row["error"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -1390,14 +1447,28 @@ pub(super) fn new_session_model_defaults(payload: &Value, catalog: &Value) -> Va
         return initial;
     }
     let default = catalog["defaultModel"].as_str().unwrap_or("");
-    let requested = payload["model"].as_str().filter(|model| !model.is_empty()).unwrap_or(default);
-    let row = catalog["data"].as_array().and_then(|rows| rows.iter().find(|row| {
-        row["model"] == requested || row["resolvedModel"].is_string() && row["resolvedModel"] == requested
-    }));
-    if let Some(effort) = catalog["defaultReasoningEffort"].as_str().filter(|effort| !effort.is_empty())
-        && row.is_some_and(|row| row["supportedReasoningEfforts"].as_array().is_some_and(|efforts| {
-            efforts.iter().any(|value| value["reasoningEffort"] == effort)
-        }))
+    let requested = payload["model"]
+        .as_str()
+        .filter(|model| !model.is_empty())
+        .unwrap_or(default);
+    let row = catalog["data"].as_array().and_then(|rows| {
+        rows.iter().find(|row| {
+            row["model"] == requested
+                || row["resolvedModel"].is_string() && row["resolvedModel"] == requested
+        })
+    });
+    if let Some(effort) = catalog["defaultReasoningEffort"]
+        .as_str()
+        .filter(|effort| !effort.is_empty())
+        && row.is_some_and(|row| {
+            row["supportedReasoningEfforts"]
+                .as_array()
+                .is_some_and(|efforts| {
+                    efforts
+                        .iter()
+                        .any(|value| value["reasoningEffort"] == effort)
+                })
+        })
     {
         initial["reasoningEffort"] = json!(effort);
     }
@@ -1450,7 +1521,10 @@ pub(super) fn model_selection<'a>(
     Ok((model, effort))
 }
 
-pub(super) async fn supported_permission_mode(config: &WslConfig, mode: &str) -> anyhow::Result<String> {
+pub(super) async fn supported_permission_mode(
+    config: &WslConfig,
+    mode: &str,
+) -> anyhow::Result<String> {
     let modes = crate::permissions::claude_modes(config).await;
     let selected = if modes.iter().any(|value| value == mode) {
         mode
@@ -1635,7 +1709,9 @@ pub(super) fn validate_input_content(payload: &Value) -> anyhow::Result<()> {
             "Claude 会话不接受 Codex 目标、队列或 Skill 路径",
         ));
     }
-    let has_prompt = payload["prompt"].as_str().is_some_and(|s| !s.trim().is_empty());
+    let has_prompt = payload["prompt"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
     let images = payload["images"].as_array();
     let has_images = images.is_some_and(|items| !items.is_empty());
     if !has_prompt && !has_images {

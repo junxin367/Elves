@@ -116,12 +116,7 @@ impl ProxyRequestAudit {
         status_code: Option<u16>,
         error: Option<String>,
     ) {
-        self.record_attempt_with_transport(
-            model,
-            ProxyRequestTransport::Http,
-            status_code,
-            error,
-        );
+        self.record_attempt_with_transport(model, ProxyRequestTransport::Http, status_code, error);
     }
 
     pub(crate) fn record_attempt_with_transport(
@@ -152,7 +147,8 @@ impl ProxyRequestAudit {
     pub(crate) fn observe_response(&mut self, observer: &UpstreamResponseModelObserver) {
         if let Some(outcome) = observer.outcome {
             self.confirmed_response_model = (outcome == ProxyRequestOutcome::Succeeded)
-                .then(|| observer.confirmed_response_model.clone()).flatten();
+                .then(|| observer.confirmed_response_model.clone())
+                .flatten();
         }
         self.outcome = self.outcome.or(observer.outcome);
         self.error_code = self
@@ -757,29 +753,30 @@ impl UpstreamResponseModelObserver {
         }
         if matches!(protocol, UpstreamResponseProtocol::Responses)
             && self.outcome == Some(ProxyRequestOutcome::Succeeded)
-            && (event_type == "response.completed" || status == Some("completed")
+            && (event_type == "response.completed"
+                || status == Some("completed")
                 || response["object"] == "response.compaction")
         {
-            let bounded = |key: &str| response[key].as_str().filter(|s| !s.trim().is_empty()
-                && s.len() <= 200 && !s.chars().any(char::is_control)).map(str::to_owned);
+            let bounded = |key: &str| {
+                response[key]
+                    .as_str()
+                    .filter(|s| {
+                        !s.trim().is_empty() && s.len() <= 200 && !s.chars().any(char::is_control)
+                    })
+                    .map(str::to_owned)
+            };
             self.confirmed_response_model = bounded("id").zip(bounded("model"));
         }
         let candidates = match protocol {
-            UpstreamResponseProtocol::Responses => [
-                value.pointer("/response/model"),
-                value.get("model"),
-                None,
-            ],
-            UpstreamResponseProtocol::ChatCompletions => [
-                value.get("model"),
-                value.pointer("/response/model"),
-                None,
-            ],
-            UpstreamResponseProtocol::Anthropic => [
-                value.pointer("/message/model"),
-                value.get("model"),
-                None,
-            ],
+            UpstreamResponseProtocol::Responses => {
+                [value.pointer("/response/model"), value.get("model"), None]
+            }
+            UpstreamResponseProtocol::ChatCompletions => {
+                [value.get("model"), value.pointer("/response/model"), None]
+            }
+            UpstreamResponseProtocol::Anthropic => {
+                [value.pointer("/message/model"), value.get("model"), None]
+            }
             UpstreamResponseProtocol::Gemini => [
                 value.get("modelVersion"),
                 value.pointer("/interaction/model"),
@@ -1266,7 +1263,9 @@ pub fn confirmed_response_models(thread: &str) -> BTreeMap<(String, String), Opt
 
 fn confirmed_index_rows(path: &Path) -> Option<Vec<ProxyRequestSummary>> {
     // 只读有界摘要，不取正文、不回填旧日志、不刷写队列。
-    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= PROXY_INDEX_COMPACT_BYTES * 2) { return None; }
+    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= PROXY_INDEX_COMPACT_BYTES * 2) {
+        return None;
+    }
     let file = fs::File::open(path).ok()?;
     use std::io::{BufRead, BufReader};
     let mut lines = BufReader::new(file.take(PROXY_INDEX_COMPACT_BYTES * 2)).lines();
@@ -1286,15 +1285,27 @@ fn confirmed_index_rows(path: &Path) -> Option<Vec<ProxyRequestSummary>> {
     Some(dedupe_summaries(rows))
 }
 
-fn confirmed_response_models_at(path: &Path, thread: &str) -> BTreeMap<(String, String), Option<String>> {
+fn confirmed_response_models_at(
+    path: &Path,
+    thread: &str,
+) -> BTreeMap<(String, String), Option<String>> {
     let mut out = BTreeMap::new();
     for s in confirmed_index_rows(path).unwrap_or_default() {
-        if s.audit.thread_id.as_deref() != Some(thread) || s.audit.outcome != Some(ProxyRequestOutcome::Succeeded)
-            || s.state != ProxyRequestState::Completed { continue; }
-        if let (Some(turn), Some((id, model))) = (s.audit.turn_id, s.audit.confirmed_response_model) {
-            out.entry((turn,id)).and_modify(|old: &mut Option<String>| {
-                if old.as_ref() != Some(&model) { *old = None; }
-            }).or_insert(Some(model));
+        if s.audit.thread_id.as_deref() != Some(thread)
+            || s.audit.outcome != Some(ProxyRequestOutcome::Succeeded)
+            || s.state != ProxyRequestState::Completed
+        {
+            continue;
+        }
+        if let (Some(turn), Some((id, model))) = (s.audit.turn_id, s.audit.confirmed_response_model)
+        {
+            out.entry((turn, id))
+                .and_modify(|old: &mut Option<String>| {
+                    if old.as_ref() != Some(&model) {
+                        *old = None;
+                    }
+                })
+                .or_insert(Some(model));
         }
     }
     out

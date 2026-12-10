@@ -248,7 +248,8 @@ mod tests {
 
         let sending = json!({"outcomeUnknown": true, "deliveryState": "sending"});
         let unknown = json!({"outcomeUnknown": true, "deliveryState": "unknown"});
-        let not_sent = json!({"ok": true, "confirmed": true, "deliveryState": "notSent", "rejected": true});
+        let not_sent =
+            json!({"ok": true, "confirmed": true, "deliveryState": "notSent", "rejected": true});
         assert!(is_unconfirmed_side_receipt(&sending));
         assert!(is_unconfirmed_side_receipt(&unknown));
         assert!(!is_unconfirmed_side_receipt(&not_sent));

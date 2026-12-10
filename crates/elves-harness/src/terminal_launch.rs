@@ -57,8 +57,7 @@ pub(crate) fn windows_cmd_exe() -> PathBuf {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_file())
         .or_else(|| {
-            std::env::var_os("WINDIR")
-                .map(|base| PathBuf::from(base).join(r"System32\cmd.exe"))
+            std::env::var_os("WINDIR").map(|base| PathBuf::from(base).join(r"System32\cmd.exe"))
         })
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
 }

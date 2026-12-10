@@ -139,7 +139,8 @@ fn payload_from_snapshot(store: &SettingsStore, snapshot: SettingsSnapshot) -> S
         settings_path,
         codex_home,
         proxy_port,
-        layered_compaction_default_prompt: elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT,
+        layered_compaction_default_prompt:
+            elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT,
         revision: Some(snapshot.revision),
     }
 }
@@ -156,7 +157,8 @@ fn unavailable_settings_payload(store: &SettingsStore) -> SettingsPayload {
         settings_path,
         codex_home,
         proxy_port,
-        layered_compaction_default_prompt: elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT,
+        layered_compaction_default_prompt:
+            elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT,
         revision: None,
     }
 }

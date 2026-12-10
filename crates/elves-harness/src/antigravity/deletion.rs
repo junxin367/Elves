@@ -176,7 +176,10 @@ impl Antigravity {
             .collect()
     }
 
-    async fn ensure_side_idle_for_parent_deletion(&self, side: &Conversation) -> anyhow::Result<()> {
+    async fn ensure_side_idle_for_parent_deletion(
+        &self,
+        side: &Conversation,
+    ) -> anyhow::Result<()> {
         if side.active() {
             return Err(error(409, "侧边会话执行中，无法删除"));
         }
@@ -239,10 +242,7 @@ impl Antigravity {
         let mut affected: Vec<Conversation> = {
             let saved = self.saved.lock().await;
             if !side_snapshot.matches_saved(&saved, &c.id, &inst_id) {
-                return Err(error(
-                    409,
-                    "关联侧边会话范围已变化，本次未删除，请重试",
-                ));
+                return Err(error(409, "关联侧边会话范围已变化，本次未删除，请重试"));
             }
             saved
                 .conversations
@@ -287,10 +287,7 @@ impl Antigravity {
         {
             let saved = self.saved.lock().await;
             if !side_snapshot.matches_saved(&saved, &c.id, &inst_id) {
-                return Err(error(
-                    409,
-                    "关联侧边会话范围已变化，本次未删除，请重试",
-                ));
+                return Err(error(409, "关联侧边会话范围已变化，本次未删除，请重试"));
             }
         }
         let inst_id_for_owned = inst_id.clone();
@@ -360,10 +357,8 @@ impl Antigravity {
                 if c.config.is_local() {
                     #[cfg(windows)]
                     if let Some(root) = self.resolve_gemini_root(&c.config).await {
-                        let our_pids: Vec<u32> = our_hosts
-                            .iter()
-                            .filter_map(|h| h.client.os_pid())
-                            .collect();
+                        let our_pids: Vec<u32> =
+                            our_hosts.iter().filter_map(|h| h.client.os_pid()).collect();
                         if !our_pids.is_empty() {
                             let check_ids = remaining_busy.clone();
                             let verified = tokio::task::spawn_blocking(move || {
@@ -483,7 +478,12 @@ impl Antigravity {
                     },
                 )
                 .await
-                .map_err(|e| error(503, format!("关闭空闲原生连接任务异常中断，本次未删除：{e}")))??;
+                .map_err(|e| {
+                    error(
+                        503,
+                        format!("关闭空闲原生连接任务异常中断，本次未删除：{e}"),
+                    )
+                })??;
             }
         }
         // 共享宿主处置：
@@ -495,7 +495,12 @@ impl Antigravity {
             .acp_pool
             .close_hosts_for_native_if_idle(&inst_id, &native_ids, true)
             .await
-            .map_err(|e| error(503, format!("无法关闭空闲共享宿主以释放句柄，本次未删除：{e}")))?;
+            .map_err(|e| {
+                error(
+                    503,
+                    format!("无法关闭空闲共享宿主以释放句柄，本次未删除：{e}"),
+                )
+            })?;
         let close_idle_ms = close_started.elapsed().as_millis() as u64;
 
         if let super::acp_pool::DeletionHostDisposition::HeldByBusyHosts(busy_hosts) =
@@ -638,7 +643,9 @@ impl Antigravity {
                     .map_err(|reason| {
                         error(
                             409,
-                            format!("原生会话仍被外部进程占用或无法确认占用归属（{reason}），本次未删除"),
+                            format!(
+                                "原生会话仍被外部进程占用或无法确认占用归属（{reason}），本次未删除"
+                            ),
                         )
                     })?;
                     if let Some(pids) = holders
@@ -664,7 +671,9 @@ impl Antigravity {
                     .map_err(|reason| {
                         error(
                             409,
-                            format!("原生会话仍被外部进程占用或无法确认占用归属（{reason}），本次未删除"),
+                            format!(
+                                "原生会话仍被外部进程占用或无法确认占用归属（{reason}），本次未删除"
+                            ),
                         )
                     })?;
                 }
@@ -682,20 +691,13 @@ impl Antigravity {
             }
             for chunk in native_ids.chunks(128) {
                 let states = self
-                    .wsl_occupancy_detailed_with_explicit_exempt(
-                        &c.config,
-                        chunk,
-                        &explicit_exempt,
-                    )
+                    .wsl_occupancy_detailed_with_explicit_exempt(&c.config, chunk, &explicit_exempt)
                     .await
                     .ok_or_else(|| error(503, "无法核验 WSL 原生会话外部占用状态，本次未删除"))?;
                 for nid in chunk {
                     // Fail-Closed：仅当返回字典明确包含该 nid 且值为 None 时才判定无外部占用。
                     if !matches!(states.get(nid), Some(None)) {
-                        return Err(error(
-                            409,
-                            "目标 WSL 会话正被外部客户端占用，本次未删除",
-                        ));
+                        return Err(error(409, "目标 WSL 会话正被外部客户端占用，本次未删除"));
                     }
                 }
             }
@@ -836,7 +838,12 @@ impl Antigravity {
     }
 
     /// 超过 24 小时仍无法完成延迟物理删盘时仅记一次诊断日志，覆盖 prepare/范围越权/delete 全部阻塞路径。
-    async fn maybe_log_deferred_blocked(&self, latest: &mut Record, reason: &str, force_immediate: bool) {
+    async fn maybe_log_deferred_blocked(
+        &self,
+        latest: &mut Record,
+        reason: &str,
+        force_immediate: bool,
+    ) {
         const BLOCKED_LOG_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
         let age_ms = latest
             .deferred_at_ms
@@ -1046,8 +1053,12 @@ impl Antigravity {
                 let mut staged = latest.clone();
                 staged.plan = plan.clone();
                 if let Err(err) = self.deletions.save_async(staged).await {
-                    self.maybe_log_deferred_blocked(&mut latest, &format!("落盘补删计划失败：{err:#}"), false)
-                        .await;
+                    self.maybe_log_deferred_blocked(
+                        &mut latest,
+                        &format!("落盘补删计划失败：{err:#}"),
+                        false,
+                    )
+                    .await;
                     continue;
                 }
                 latest.plan = plan.clone();
@@ -1066,8 +1077,12 @@ impl Antigravity {
                     Ok(reply) => reply,
                     Err(err) => {
                         // 派发结果未知（如超时/断管）：保留 `latest.plan` 禁止下次补扫重发 delete，并立即记阻断日志。
-                        self.maybe_log_deferred_blocked(&mut latest, &format!("执行延迟删盘结果未知：{err:#}"), true)
-                            .await;
+                        self.maybe_log_deferred_blocked(
+                            &mut latest,
+                            &format!("执行延迟删盘结果未知：{err:#}"),
+                            true,
+                        )
+                        .await;
                         continue;
                     }
                 };
@@ -1079,10 +1094,12 @@ impl Antigravity {
                         // 原生明确确认零盘面改动（如瞬时锁冲突）：清空 plan 允许下轮重新 prepare。
                         latest.plan = Value::Null;
                         let _ = self.deletions.save_async(latest.clone()).await;
-                        self.maybe_log_deferred_blocked(&mut latest, msg, false).await;
+                        self.maybe_log_deferred_blocked(&mut latest, msg, false)
+                            .await;
                     } else {
                         // 已发生部分改动或结果未知：保留 `latest.plan` 供只读 `verify`，严禁二次派发 delete。
-                        self.maybe_log_deferred_blocked(&mut latest, msg, true).await;
+                        self.maybe_log_deferred_blocked(&mut latest, msg, true)
+                            .await;
                     }
                     continue;
                 }
@@ -1434,7 +1451,9 @@ mod tests {
             conv.cwd = cwd.into();
             if active {
                 conv.active_turn_id = Some(format!("turn-{sid}"));
-                conv.turns = vec![json!({"id": format!("turn-{sid}"), "status": "inProgress", "items": []})].into();
+                conv.turns =
+                    vec![json!({"id": format!("turn-{sid}"), "status": "inProgress", "items": []})]
+                        .into();
             } else {
                 conv.active_turn_id = None;
                 conv.turns.clear();
@@ -1451,7 +1470,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_deletion_hides_immediately_drains_busy_host_and_sweeps_disk_after_host_exits() {
+    async fn deferred_deletion_hides_immediately_drains_busy_host_and_sweeps_disk_after_host_exits()
+    {
         let (_dir, service, auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
         initial_rt.client.close().await;
         service.runtimes.lock().await.clear();
@@ -1511,7 +1531,10 @@ mod tests {
             HostState::Draining,
             "握着已删会话句柄的忙共享宿主必须被标为 Draining"
         );
-        assert!(host.client.is_live(), "不得误杀同宿主仍在执行 nid_busy 的共享进程");
+        assert!(
+            host.client.is_live(),
+            "不得误杀同宿主仍在执行 nid_busy 的共享进程"
+        );
         assert!(db_del.exists(), "宿主未退出前磁盘 .db 仍保持存在");
         assert_eq!(
             service.sweep_deferred_deletions().await,
@@ -1529,7 +1552,10 @@ mod tests {
         let swept = service.sweep_deferred_deletions().await;
         assert_eq!(swept, 1, "旧宿主退出后补扫应完成 1 条延迟物理删盘");
         assert!(!db_del.exists(), "延迟补删完成后 .db 必须已从磁盘物理删除");
-        assert!(!brain_del.exists(), "延迟补删完成后 brain 目录必须已物理删除");
+        assert!(
+            !brain_del.exists(),
+            "延迟补删完成后 brain 目录必须已物理删除"
+        );
         assert_eq!(
             service.deletions.get(&tid_del).unwrap().state,
             "cleaned",
@@ -1773,7 +1799,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_deletion_sweep_with_existing_plan_only_verifies_and_never_redispatches_delete() {
+    async fn deferred_deletion_sweep_with_existing_plan_only_verifies_and_never_redispatches_delete()
+     {
         let (_dir, service, auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
         initial_rt.client.close().await;
         service.runtimes.lock().await.clear();
@@ -1835,8 +1862,14 @@ mod tests {
         service.deletions.save_async(rec).await.unwrap();
 
         let swept = service.sweep_deferred_deletions().await;
-        assert_eq!(swept, 0, "已有未确认 plan 且磁盘仍残留时，必须只做只读核对绝不二次派发 delete");
-        assert!(db_del.exists(), "不得在已有未确认 plan 时二次派发 delete 删盘");
+        assert_eq!(
+            swept, 0,
+            "已有未确认 plan 且磁盘仍残留时，必须只做只读核对绝不二次派发 delete"
+        );
+        assert!(
+            db_del.exists(),
+            "不得在已有未确认 plan 时二次派发 delete 删盘"
+        );
         let after = service.deletions.get(&tid_del).unwrap();
         assert_eq!(after.state, "deferred");
         assert_eq!(after.plan, prepared, "原核对 plan 必须完整保留");
@@ -1881,12 +1914,17 @@ mod tests {
             .unwrap();
             // 拷贝未 checkpoint 时的 .db 与 .db-wal 快照并在关闭 conn 后还原（无 -shm），
             // 确保 `steps` 仅存在于 `-wal` 中，严格验证临时副本读写打开重放 WAL 不触发 SQLITE_READONLY_RECOVERY。
-            let wal_src = cli_dir.join("conversations").join(format!("{nid_sub}.db-wal"));
+            let wal_src = cli_dir
+                .join("conversations")
+                .join(format!("{nid_sub}.db-wal"));
             let db_bytes = std::fs::read(&db_sub).unwrap();
             let wal_bytes = std::fs::read(&wal_src).unwrap_or_default();
             drop(conn);
             std::fs::write(&db_sub, db_bytes).unwrap();
-            assert!(!wal_bytes.is_empty(), "WAL 模式未 checkpoint 时应产生非空 .db-wal");
+            assert!(
+                !wal_bytes.is_empty(),
+                "WAL 模式未 checkpoint 时应产生非空 .db-wal"
+            );
             std::fs::write(&wal_src, wal_bytes).unwrap();
         }
 
@@ -1959,7 +1997,10 @@ mod tests {
             (1, 1),
             "统一延迟清盘入口应一次推进延迟删盘记录与推迟清盘的临时侧边"
         );
-        assert!(!db_sub.exists(), "含 WAL 的空白状态子智能体应随路线 2 补扫彻底物理删除");
+        assert!(
+            !db_sub.exists(),
+            "含 WAL 的空白状态子智能体应随路线 2 补扫彻底物理删除"
+        );
         assert!(!db_side.exists(), "临时侧边 .db 必须已被补清");
         assert!(service.saved.read_snapshot().conversations[&tid_side].deleted);
     }
@@ -2013,7 +2054,9 @@ mod tests {
             main_conv.native_id = nid_main.clone();
             main_conv.active_turn_id = None;
             main_conv.turns.clear();
-            saved.conversations.insert(tid_main.clone(), main_conv.clone());
+            saved
+                .conversations
+                .insert(tid_main.clone(), main_conv.clone());
             main_conv
         };
 
@@ -2026,7 +2069,9 @@ mod tests {
         let one_side_snapshot = DeletionSideSnapshot::from_children(std::slice::from_ref(&side_v1));
         {
             let mut saved = service.saved.lock().await;
-            saved.conversations.insert(tid_side.clone(), side_v1.clone());
+            saved
+                .conversations
+                .insert(tid_side.clone(), side_v1.clone());
             assert!(
                 !empty_snapshot.matches_saved(&saved, &tid_main, &inst_id),
                 "discover 期间新增侧边必须被冻结快照拦截，绝不能由事后 affected 掩盖"
@@ -2092,7 +2137,10 @@ mod tests {
             .join("conversations")
             .join(format!("{nid_late_side}.db"));
         assert!(db_main.exists(), "409 拒绝后主会话 .db 不得被删除");
-        assert!(db_side.exists(), "409 拒绝后新侧边 .db 不得成为孤儿或被误删");
+        assert!(
+            db_side.exists(),
+            "409 拒绝后新侧边 .db 不得成为孤儿或被误删"
+        );
         assert!(!service.saved.read_snapshot().conversations[&tid_side].deleted);
     }
 }

@@ -20,7 +20,9 @@ use super::driver::{
     build_claude_entry, parse_antigravity_json, parse_antigravity_servers_map, parse_claude_json,
     parse_claude_servers_map, parse_codex_toml,
 };
-use super::model::{InstanceTarget, McpError, McpServer, NativeInstanceSnapshot, NativeServerEntry};
+use super::model::{
+    InstanceTarget, McpError, McpServer, NativeInstanceSnapshot, NativeServerEntry,
+};
 use super::registry::compute_revision;
 use crate::{HarnessAuthorization, permissions, preferences};
 
@@ -135,8 +137,8 @@ pub(crate) fn resolve_targets(
             continue;
         }
 
-        let hidden_in_sidebar = enabled_sidebar_ids
-            .is_some_and(|enabled| !enabled.contains(&instance.id));
+        let hidden_in_sidebar =
+            enabled_sidebar_ids.is_some_and(|enabled| !enabled.contains(&instance.id));
 
         targets.push(InstanceTarget {
             id: instance.id,
@@ -248,7 +250,11 @@ fn snapshot_from_result(
     }
 }
 
-fn read_local_file_checked(path: &Path, max_bytes: u64, label: &str) -> Result<(String, String), McpError> {
+fn read_local_file_checked(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(String, String), McpError> {
     let (bytes, exists) = match fs::symlink_metadata(path) {
         Ok(meta) => {
             if crate::claude::local::is_reparse_or_symlink(path) || !meta.is_file() {
@@ -388,27 +394,22 @@ pub(crate) async fn write_instance_entry(
                 authorization,
             )
             .await?;
-            let snapshot = parse_codex_toml(&updated).ok().map(|entries| NativeInstanceSnapshot {
-                target: target.clone(),
-                available: true,
-                error: None,
-                revision: new_rev.clone(),
-                entries,
-            });
+            let snapshot = parse_codex_toml(&updated)
+                .ok()
+                .map(|entries| NativeInstanceSnapshot {
+                    target: target.clone(),
+                    available: true,
+                    error: None,
+                    revision: new_rev.clone(),
+                    entries,
+                });
             Ok(WrittenMcpInstanceSnapshot {
                 revision: new_rev,
                 snapshot,
             })
         }
         "claude" => {
-            save_local_claude_json_async(
-                target,
-                id,
-                server,
-                expected_revision,
-                authorization,
-            )
-            .await
+            save_local_claude_json_async(target, id, server, expected_revision, authorization).await
         }
         "antigravity" => {
             // 与 instance_settings 共用 CONFIG_WRITE 互斥锁，防止并发改写 mcp_config.json。
@@ -431,13 +432,15 @@ pub(crate) async fn write_instance_entry(
             )
             .await?;
             let snapshot =
-                parse_antigravity_json(&updated).ok().map(|entries| NativeInstanceSnapshot {
-                    target: target.clone(),
-                    available: true,
-                    error: None,
-                    revision: new_rev.clone(),
-                    entries,
-                });
+                parse_antigravity_json(&updated)
+                    .ok()
+                    .map(|entries| NativeInstanceSnapshot {
+                        target: target.clone(),
+                        available: true,
+                        error: None,
+                        revision: new_rev.clone(),
+                        entries,
+                    });
             Ok(WrittenMcpInstanceSnapshot {
                 revision: new_rev,
                 snapshot,
@@ -476,8 +479,7 @@ async fn acquire_claude_dir_lock_async(
     instance_id: &str,
 ) -> Result<ClaudeDirLock, McpError> {
     if let Some(parent) = cfg_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|_| McpError::new(503, "无法创建 Claude 配置目录"))?;
+        fs::create_dir_all(parent).map_err(|_| McpError::new(503, "无法创建 Claude 配置目录"))?;
     }
     let lock_path = PathBuf::from(format!("{}.lock", cfg_path.display()));
     let deadline = Instant::now() + CLAUDE_LOCK_WAIT;
@@ -496,7 +498,10 @@ async fn acquire_claude_dir_lock_async(
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Err(_) => {
-                return Err(McpError::new(503, "无法锁定 Claude .claude.json，请稍后重试"));
+                return Err(McpError::new(
+                    503,
+                    "无法锁定 Claude .claude.json，请稍后重试",
+                ));
             }
         }
     }
@@ -531,7 +536,10 @@ async fn save_local_claude_json_async(
         .as_ref()
         .is_some_and(fs::Permissions::readonly)
     {
-        return Err(McpError::new(403, "Claude .claude.json 为只读，未修改原文件"));
+        return Err(McpError::new(
+            403,
+            "Claude .claude.json 为只读，未修改原文件",
+        ));
     }
     let updated = apply_claude_json(&text, id, server, is_wsl)?;
     if updated.len() as u64 > CLAUDE_MAX_BYTES {
@@ -622,8 +630,8 @@ async fn save_local_claude_json_async(
 }
 
 /* ============================================================================
-   WSL 单一 Python 传输层（覆盖 WSL Claude 与 WSL Antigravity）
-   ============================================================================ */
+WSL 单一 Python 传输层（覆盖 WSL Claude 与 WSL Antigravity）
+============================================================================ */
 
 async fn read_wsl_batch(
     group: Vec<(usize, InstanceTarget)>,
@@ -760,9 +768,7 @@ async fn read_wsl_batch(
                         let code = item["code"].as_u64().unwrap_or(503) as u16;
                         return Err(McpError::new(
                             code,
-                            item["message"]
-                                .as_str()
-                                .unwrap_or("无法读取 WSL MCP 配置"),
+                            item["message"].as_str().unwrap_or("无法读取 WSL MCP 配置"),
                         ));
                     }
                     let revision = item["revision"].as_str().unwrap_or_default().to_owned();
@@ -819,7 +825,10 @@ async fn write_wsl_instance(
     let mut child = command.spawn().map_err(|_| {
         McpError::new(
             503,
-            format!("无法启动 WSL 发行版 {} 的 MCP 配置写入程序", target.distribution),
+            format!(
+                "无法启动 WSL 发行版 {} 的 MCP 配置写入程序",
+                target.distribution
+            ),
         )
     })?;
     let input = child
@@ -882,23 +891,23 @@ async fn write_wsl_instance(
             msg,
         ));
     }
-    let revision = response["revision"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let snapshot = response.get("mcpServers").and_then(Value::as_object).map(|map| {
-        let entries = match target.backend.as_str() {
-            "claude" => parse_claude_servers_map(map),
-            "antigravity" => parse_antigravity_servers_map(map),
-            _ => BTreeMap::new(),
-        };
-        NativeInstanceSnapshot {
-            target: target.clone(),
-            available: true,
-            error: None,
-            revision: revision.clone(),
-            entries,
-        }
-    });
+    let revision = response["revision"].as_str().unwrap_or_default().to_owned();
+    let snapshot = response
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .map(|map| {
+            let entries = match target.backend.as_str() {
+                "claude" => parse_claude_servers_map(map),
+                "antigravity" => parse_antigravity_servers_map(map),
+                _ => BTreeMap::new(),
+            };
+            NativeInstanceSnapshot {
+                target: target.clone(),
+                available: true,
+                error: None,
+                revision: revision.clone(),
+                entries,
+            }
+        });
     Ok(WrittenMcpInstanceSnapshot { revision, snapshot })
 }

@@ -40,9 +40,7 @@ pub(super) fn build_codex_goal_completed_item(
     let id = if snapshot_fallback {
         format!(
             "codex-goal-snapshot-{}",
-            created_at_secs
-                .or(updated_at_secs)
-                .unwrap_or(0)
+            created_at_secs.or(updated_at_secs).unwrap_or(0)
         )
     } else if let Some(created) = created_at_secs {
         format!("codex-goal-{turn_id}-{created}")
@@ -132,7 +130,13 @@ fn native_goal_completion_from_item(item: &Value, turn_id: &str) -> Option<Value
 }
 
 fn turn_timestamp_ms(turn: &Value) -> Option<u64> {
-    for key in ["turnCompletedAtMs", "completedAt", "turnStartedAtMs", "startedAt", "createdAt"] {
+    for key in [
+        "turnCompletedAtMs",
+        "completedAt",
+        "turnStartedAtMs",
+        "startedAt",
+        "createdAt",
+    ] {
         if let Some(v) = turn[key].as_u64().filter(|&n| n > 0) {
             return Some(if v < 10_000_000_000 { v * 1000 } else { v });
         }
@@ -256,9 +260,17 @@ impl CodexHarness {
                         let ident = goal_completion_identity(&native_ev);
                         let eid = native_ev["id"].as_str().unwrap_or_default().to_owned();
                         seen_turns_with_goal.insert(turn_id.to_owned());
-                        if native_ev["goalCreatedAt"].as_u64().filter(|&v| v > 0).is_none() {
+                        if native_ev["goalCreatedAt"]
+                            .as_u64()
+                            .filter(|&v| v > 0)
+                            .is_none()
+                        {
                             native_turns_without_created_at.insert(turn_id.to_owned());
-                            if let Some(obj) = native_ev["objective"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if let Some(obj) = native_ev["objective"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
                                 native_objectives_without_created_at.insert(obj.to_owned());
                             }
                         }
@@ -281,9 +293,17 @@ impl CodexHarness {
                         let ident = goal_completion_identity(&native_ev);
                         let eid = native_ev["id"].as_str().unwrap_or_default().to_owned();
                         seen_turns_with_goal.insert(turn_id.to_owned());
-                        if native_ev["goalCreatedAt"].as_u64().filter(|&v| v > 0).is_none() {
+                        if native_ev["goalCreatedAt"]
+                            .as_u64()
+                            .filter(|&v| v > 0)
+                            .is_none()
+                        {
                             native_turns_without_created_at.insert(turn_id.to_owned());
-                            if let Some(obj) = native_ev["objective"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if let Some(obj) = native_ev["objective"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
                                 native_objectives_without_created_at.insert(obj.to_owned());
                             }
                         }
@@ -383,7 +403,8 @@ impl CodexHarness {
                         turns
                             .iter()
                             .find(|t| {
-                                turn_timestamp_ms(t).is_some_and(|ts| ts <= target_ms.saturating_add(5_000))
+                                turn_timestamp_ms(t)
+                                    .is_some_and(|ts| ts <= target_ms.saturating_add(5_000))
                             })
                             .and_then(|t| t["id"].as_str())
                     } else {

@@ -732,10 +732,7 @@ fn tool_output_call_id(item: &Value) -> Option<&str> {
 fn tool_call_item_id(item: &Value) -> Option<&str> {
     let kind = item.get("type").and_then(Value::as_str)?;
     match kind {
-        "function_call"
-        | "custom_tool_call"
-        | "local_shell_call"
-        | "tool_call"
+        "function_call" | "custom_tool_call" | "local_shell_call" | "tool_call"
         | "tool_search_call" => item
             .get("call_id")
             .or_else(|| item.get("id"))
@@ -1312,14 +1309,8 @@ fn effective_history_side(item: &Value) -> Option<EffectiveHistorySide> {
             Some("user" | "latest_reminder") => Some(EffectiveHistorySide::User),
             _ => None,
         },
-        "function_call"
-        | "custom_tool_call"
-        | "local_shell_call"
-        | "tool_call"
-        | "tool_search_call"
-        | "reasoning" => {
-            Some(EffectiveHistorySide::Assistant)
-        }
+        "function_call" | "custom_tool_call" | "local_shell_call" | "tool_call"
+        | "tool_search_call" | "reasoning" => Some(EffectiveHistorySide::Assistant),
         "function_call_output"
         | "custom_tool_call_output"
         | "local_shell_call_output"
@@ -1891,22 +1882,22 @@ fn redact_retained_message_media(retained_tail: &mut [Value]) -> bool {
                         }
                         continue;
                     }
-                    let is_image_part = part
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|kind| {
-                            matches!(
-                                kind,
-                                "input_image"
-                                    | "output_image"
-                                    | "image_url"
-                                    | "image"
-                                    | "input_audio"
-                                    | "output_audio"
-                                    | "input_video"
-                                    | "output_video"
-                            )
-                        });
+                    let is_image_part =
+                        part.get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|kind| {
+                                matches!(
+                                    kind,
+                                    "input_image"
+                                        | "output_image"
+                                        | "image_url"
+                                        | "image"
+                                        | "input_audio"
+                                        | "output_audio"
+                                        | "input_video"
+                                        | "output_video"
+                                )
+                            });
                     if is_image_part || retained_detail_contains_media(part) {
                         let tokens = estimate_json_value_tokens(part);
                         *part = json!({
@@ -2458,8 +2449,11 @@ fn extract_summary_block(text: &str) -> Option<&str> {
                         (_, None) => break,
                     }
                 }
-                let end = matched_end
-                    .or_else(|| text[start..].rfind(SUMMARY_CLOSE_TAG).map(|rel| start + rel))?;
+                let end = matched_end.or_else(|| {
+                    text[start..]
+                        .rfind(SUMMARY_CLOSE_TAG)
+                        .map(|rel| start + rel)
+                })?;
                 return Some(&text[start..end]);
             }
         }
@@ -2985,8 +2979,7 @@ pub fn apply_layered_compaction_to_responses_sse(
     if !enabled || !is_compaction_request(Some(request_json)) {
         return LayeredCompactionResult::unchanged(sse_text);
     }
-    let Some(response_object) =
-        crate::protocol_proxy::extract_terminal_response_object(&sse_text)
+    let Some(response_object) = crate::protocol_proxy::extract_terminal_response_object(&sse_text)
     else {
         return LayeredCompactionResult::unchanged(sse_text);
     };

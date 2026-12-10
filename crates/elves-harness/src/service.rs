@@ -272,7 +272,9 @@ impl ClientShutdownReport {
         let mut lines = Vec::new();
         if self.elevation_required || !self.access_denied_pids.is_empty() {
             if self.access_denied_pids.is_empty() {
-                lines.push("检测到高权限运行中的 Elves 进程，需要管理员权限后才能继续安全关闭".to_owned());
+                lines.push(
+                    "检测到高权限运行中的 Elves 进程，需要管理员权限后才能继续安全关闭".to_owned(),
+                );
             } else {
                 lines.push(format!(
                     "检测到高权限运行中的 Elves 进程（PID {}），需要管理员权限后才能继续安全关闭",
@@ -569,30 +571,29 @@ pub fn stop_clients_for_installer() -> ClientShutdownReport {
         let session_map = elves_core::windows_integration::enumerate_process_sessions();
         let current_session =
             elves_core::windows_integration::resolve_process_session_id(current_pid, &session_map);
-        let candidates = snapshot
-            .into_iter()
-            .filter_map(|process| {
-                if process.process_id == current_pid
-                    || process.thread_count == 0
-                    || !ELVES_PROCESS_NAMES.contains(&process.exe_file.to_ascii_lowercase().as_str())
-                {
-                    return None;
-                }
-                // 使用 NtQuerySystemInformation 提供的全系统会话映射精确跳过其他 Windows 登录会话进程，
-                // 避免 ProcessIdToSessionId 因跨用户 ERROR_ACCESS_DENIED 返回 None 而误触发 740 提权；
-                // 当前会话内的异账户高权限进程会话号与 current_session 一致，仍保留以触发 740。
-                let process_session = elves_core::windows_integration::resolve_process_session_id(
-                    process.process_id,
-                    &session_map,
-                );
-                if should_skip_other_session(current_session, process_session) {
-                    return None;
-                }
-                let mut access_denied = matches!(
-                    elves_core::windows_integration::can_terminate_process(process.process_id),
-                    ProcessAccessStatus::AccessDenied
-                );
-                let command_line = match elves_core::windows_integration::query_process_command_line_status(
+        let candidates = snapshot.into_iter().filter_map(|process| {
+            if process.process_id == current_pid
+                || process.thread_count == 0
+                || !ELVES_PROCESS_NAMES.contains(&process.exe_file.to_ascii_lowercase().as_str())
+            {
+                return None;
+            }
+            // 使用 NtQuerySystemInformation 提供的全系统会话映射精确跳过其他 Windows 登录会话进程，
+            // 避免 ProcessIdToSessionId 因跨用户 ERROR_ACCESS_DENIED 返回 None 而误触发 740 提权；
+            // 当前会话内的异账户高权限进程会话号与 current_session 一致，仍保留以触发 740。
+            let process_session = elves_core::windows_integration::resolve_process_session_id(
+                process.process_id,
+                &session_map,
+            );
+            if should_skip_other_session(current_session, process_session) {
+                return None;
+            }
+            let mut access_denied = matches!(
+                elves_core::windows_integration::can_terminate_process(process.process_id),
+                ProcessAccessStatus::AccessDenied
+            );
+            let command_line =
+                match elves_core::windows_integration::query_process_command_line_status(
                     process.process_id,
                 ) {
                     ProcessCommandLineStatus::Ok(cmd) => Some(cmd),
@@ -602,15 +603,15 @@ pub fn stop_clients_for_installer() -> ClientShutdownReport {
                     }
                     ProcessCommandLineStatus::Unavailable => None,
                 };
-                Some(ClientProcessCandidate {
-                    process_id: process.process_id,
-                    parent_process_id: process.parent_process_id,
-                    exe_file: process.exe_file,
-                    command_line,
-                    thread_count: process.thread_count,
-                    access_denied,
-                })
-            });
+            Some(ClientProcessCandidate {
+                process_id: process.process_id,
+                parent_process_id: process.parent_process_id,
+                exe_file: process.exe_file,
+                command_line,
+                thread_count: process.thread_count,
+                access_denied,
+            })
+        });
 
         let plan = classify_installer_client_targets(
             current_pid,
@@ -1546,15 +1547,11 @@ fn adopt_process_into_job(process_id: u32) -> anyhow::Result<ProcessJob> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
     use windows::core::PCWSTR;
 
-    let process = unsafe {
-        OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, process_id)
-    }
-    .context("无法打开目标进程以接管 Harness 后台归属权")?;
+    let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, process_id) }
+        .context("无法打开目标进程以接管 Harness 后台归属权")?;
     let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
 
     let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
@@ -1741,7 +1738,9 @@ mod tests {
     #[test]
     fn claude_execution_active_uses_current_native_state_not_stale_history() {
         let directory = tempfile::tempdir().unwrap();
-        crate::storage::test_write(directory.path(), crate::storage::Domain::Claude,
+        crate::storage::test_write(
+            directory.path(),
+            crate::storage::Domain::Claude,
             serde_json::json!({
                 "conversations": {
                     "idle": {
@@ -1763,7 +1762,9 @@ mod tests {
         .unwrap();
         assert!(!claude_execution_active(directory.path()));
 
-        crate::storage::test_write(directory.path(), crate::storage::Domain::Claude,
+        crate::storage::test_write(
+            directory.path(),
+            crate::storage::Domain::Claude,
             serde_json::json!({
                 "conversations": {
                     "running": {
@@ -1783,7 +1784,9 @@ mod tests {
         for (last_turn_status, expected) in
             [("inProgress", true), ("completed", false), ("", false)]
         {
-            crate::storage::test_write(directory.path(), crate::storage::Domain::Claude,
+            crate::storage::test_write(
+                directory.path(),
+                crate::storage::Domain::Claude,
                 serde_json::json!({
                     "conversations": {
                         "blocked": {
@@ -1805,7 +1808,9 @@ mod tests {
             );
         }
 
-        crate::storage::test_write(directory.path(), crate::storage::Domain::Claude,
+        crate::storage::test_write(
+            directory.path(),
+            crate::storage::Domain::Claude,
             serde_json::json!({
                 "conversations": {
                     "waiting": {
@@ -1998,8 +2003,11 @@ mod tests {
                 if let Some(endpoint) = active_endpoint(directory.path()).await.unwrap() {
                     return endpoint;
                 }
-                assert!(child.try_wait().unwrap().is_none(), "隔离服务启动失败：{}",
-                    std::fs::read_to_string(&stderr_path).unwrap_or_default());
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "隔离服务启动失败：{}",
+                    std::fs::read_to_string(&stderr_path).unwrap_or_default()
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
@@ -2098,7 +2106,8 @@ mod tests {
                 }
                 assert!(
                     child.try_wait().unwrap().is_none(),
-                    "隔离服务启动失败：{}", std::fs::read_to_string(&stderr_path).unwrap_or_default()
+                    "隔离服务启动失败：{}",
+                    std::fs::read_to_string(&stderr_path).unwrap_or_default()
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -2188,15 +2197,16 @@ mod tests {
 
     #[test]
     fn installer_client_classification_separates_clients_from_services_and_unrelated_apps() {
-        let candidate =
-            |pid, ppid, exe: &str, cmd: Option<&str>, threads, access_denied| ClientProcessCandidate {
+        let candidate = |pid, ppid, exe: &str, cmd: Option<&str>, threads, access_denied| {
+            ClientProcessCandidate {
                 process_id: pid,
                 parent_process_id: ppid,
                 exe_file: exe.to_owned(),
                 command_line: cmd.map(ToOwned::to_owned),
                 thread_count: threads,
                 access_denied,
-            };
+            }
+        };
         let known_harness = HashSet::from([300]);
         let known_proxy = HashSet::from([400, 502]);
 
@@ -2206,15 +2216,36 @@ mod tests {
             &known_proxy,
             [
                 // 当前安装 helper、无关进程和无线程错误快照均不纳入关闭目标。
-                candidate(100, 1, "elves.exe", Some("elves.exe --stop-clients"), 4, false),
+                candidate(
+                    100,
+                    1,
+                    "elves.exe",
+                    Some("elves.exe --stop-clients"),
+                    4,
+                    false,
+                ),
                 candidate(101, 1, "elves-shutdown-helper.exe", None, 4, false),
                 candidate(102, 1, "other-app.exe", Some("other-app.exe"), 8, false),
                 candidate(103, 1, "other-manager.exe", None, 6, false),
                 candidate(104, 1, "elves.exe", Some("elves.exe"), 0, false),
                 // 正常运行的客户端（其拉起了 300 号 --harness-service）。
-                candidate(200, 1, "ELVES.EXE", Some(r#""C:\Elves\elves.exe""#), 20, false),
+                candidate(
+                    200,
+                    1,
+                    "ELVES.EXE",
+                    Some(r#""C:\Elves\elves.exe""#),
+                    20,
+                    false,
+                ),
                 // 另一个未拉起服务端的客户端进程。
-                candidate(201, 1, "elves.exe", Some(r#""C:\Elves\elves.exe""#), 10, false),
+                candidate(
+                    201,
+                    1,
+                    "elves.exe",
+                    Some(r#""C:\Elves\elves.exe""#),
+                    10,
+                    false,
+                ),
                 // 读不到命令行的未知 elves.exe，需保守标记 confirmed_non_service = false。
                 candidate(202, 1, "elves.exe", None, 5, false),
                 // 服务端、代理服务与其他安装 helper 绝不能当成客户端提前关闭。

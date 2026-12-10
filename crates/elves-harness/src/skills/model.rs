@@ -202,10 +202,16 @@ pub(crate) fn is_ignored_os_file(name: &str) -> bool {
 
 pub(crate) fn validate_skill_id(id: &str) -> Result<(), SkillError> {
     if id.is_empty() || id.len() > 128 {
-        return Err(SkillError::new(400, "Skill 目录标识长度须在 1～128 字符之间"));
+        return Err(SkillError::new(
+            400,
+            "Skill 目录标识长度须在 1～128 字符之间",
+        ));
     }
     if id == "." || id == ".." || id.starts_with('.') {
-        return Err(SkillError::new(400, "Skill 目录标识不能以点号开头或为保留路径"));
+        return Err(SkillError::new(
+            400,
+            "Skill 目录标识不能以点号开头或为保留路径",
+        ));
     }
     if !id
         .bytes()
@@ -266,7 +272,10 @@ pub(crate) fn validate_relative_file_path(rel: &str) -> Result<(), SkillError> {
     }
     for segment in rel.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." || segment == ".git" {
-            return Err(SkillError::new(400, "Skill 内部文件路径包含越界或非法目录段"));
+            return Err(SkillError::new(
+                400,
+                "Skill 内部文件路径包含越界或非法目录段",
+            ));
         }
         if is_windows_reserved_name(&segment.to_ascii_uppercase()) {
             return Err(SkillError::new(400, "Skill 内部文件名不能使用系统保留名称"));

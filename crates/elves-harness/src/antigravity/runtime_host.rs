@@ -274,7 +274,9 @@ impl Antigravity {
             dangerously_skip_permissions,
             auto_compact_override,
             effective_cwd,
-        ) = self.resolve_host_launch_spec(c, intent.create_new()).await?;
+        ) = self
+            .resolve_host_launch_spec(c, intent.create_new())
+            .await?;
         // 用户要求（2026-12-08，方案 A）：每次获取宿主前做毫秒级只读元数据指纹比对，
         // 若磁盘上 Skills 或 MCP 配置已变动，先温和 Draining 旧宿主（不打断运行中父会话）再按需拉起最新宿主。
         let skills_mcp_fingerprint = if let Some(root) = gemini_root.clone() {
@@ -304,26 +306,27 @@ impl Antigravity {
                 intent.avoid_attached_native(),
                 prewarmed_bundle,
                 || {
-                let service = self.clone();
-                let conv = c.clone();
-                let k = key.clone();
-                let gr = gemini_root.clone();
-                let acc = account.clone();
-                let ov = auto_compact_override.clone();
-                async move {
-                    service
-                        .spawn_ready_host_bundle(
-                            &conv,
-                            k,
-                            gr,
-                            app_data_dir,
-                            acc,
-                            dangerously_skip_permissions,
-                            ov,
-                        )
-                        .await
-                }
-            })
+                    let service = self.clone();
+                    let conv = c.clone();
+                    let k = key.clone();
+                    let gr = gemini_root.clone();
+                    let acc = account.clone();
+                    let ov = auto_compact_override.clone();
+                    async move {
+                        service
+                            .spawn_ready_host_bundle(
+                                &conv,
+                                k,
+                                gr,
+                                app_data_dir,
+                                acc,
+                                dangerously_skip_permissions,
+                                ov,
+                            )
+                            .await
+                    }
+                },
+            )
             .await?;
         if !skills_mcp_fingerprint.is_empty() {
             reservation
@@ -476,11 +479,7 @@ impl Antigravity {
                 let resume_res = {
                     let _stage = crate::send_timing::stage("agyAcpSessionResumeMs");
                     client
-                        .session_resume(
-                            &c.native_id,
-                            effective_cwd,
-                            side_system_prompt.as_deref(),
-                        )
+                        .session_resume(&c.native_id, effective_cwd, side_system_prompt.as_deref())
                         .await
                 };
                 match resume_res {
@@ -512,8 +511,7 @@ impl Antigravity {
                     }
                 }
             };
-            let tier =
-                projection::extract_tier(&auth).or_else(|| projection::extract_tier(&setup));
+            let tier = projection::extract_tier(&auth).or_else(|| projection::extract_tier(&setup));
             Ok::<_, anyhow::Error>((setup, tier))
         }
         .await;
@@ -547,9 +545,7 @@ impl Antigravity {
                     || err
                         .downcast_ref::<ApiError>()
                         .is_some_and(|e| e.status_code() != 503 && e.status_code() != 504);
-                if definitely_not_opened
-                    && let Some((_, guard)) = pre_attached.as_mut()
-                {
+                if definitely_not_opened && let Some((_, guard)) = pre_attached.as_mut() {
                     guard.may_have_opened = false;
                 }
                 drop(pre_attached);
@@ -633,7 +629,10 @@ impl Antigravity {
                 == version_epoch_before
         {
             let models = projection::normalize_models_from_setup(&setup);
-            if models["data"].as_array().is_some_and(|rows| !rows.is_empty()) {
+            if models["data"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+            {
                 let inst_id = c.config.instance_id();
                 let gate = self.lock(&format!("catalog:{inst_id}")).await;
                 if let Ok(_guard) = gate.try_lock() {
@@ -719,7 +718,9 @@ impl Antigravity {
                 root,
                 app_data_dir.unwrap_or("antigravity-cli"),
                 &native_session_id,
-                create_new || c.native_id.is_empty() || (!has_own_turns && c.local_transcript_len == 0),
+                create_new
+                    || c.native_id.is_empty()
+                    || (!has_own_turns && c.local_transcript_len == 0),
             )
         });
         let runtime = Arc::new(ActiveRuntime {
@@ -844,9 +845,8 @@ impl Antigravity {
             .quota_version_epoch
             .load(std::sync::atomic::Ordering::Acquire);
         let intent = HostAcquireIntent::from_bind(c, create_new, true);
-        let (reservation, effective_cwd, cold_start) = self
-            .acquire_shared_host(c, intent, Some(prewarmed))
-            .await?;
+        let (reservation, effective_cwd, cold_start) =
+            self.acquire_shared_host(c, intent, Some(prewarmed)).await?;
         crate::send_timing::set_cold_start(cold_start);
         self.bind_session_on_host(
             reservation,
@@ -870,9 +870,8 @@ impl Antigravity {
             .quota_version_epoch
             .load(std::sync::atomic::Ordering::Acquire);
         let intent = HostAcquireIntent::from_bind(c, create_new, false);
-        let (reservation, effective_cwd, cold_start) = self
-            .acquire_shared_host(c, intent, None)
-            .await?;
+        let (reservation, effective_cwd, cold_start) =
+            self.acquire_shared_host(c, intent, None).await?;
         crate::send_timing::set_cold_start(cold_start);
         self.bind_session_on_host(
             reservation,
@@ -912,7 +911,10 @@ impl Antigravity {
         force_fresh_host: bool,
     ) -> anyhow::Result<(Arc<ActiveRuntime>, Value)> {
         let _ensure_stage = crate::send_timing::stage("agyEnsureRuntimeMs");
-        if let Err(err) = self.deletions.barrier(&c.config.instance_id(), &c.native_id) {
+        if let Err(err) = self
+            .deletions
+            .barrier(&c.config.instance_id(), &c.native_id)
+        {
             if let Some(p) = prewarmed.take() {
                 p.bundle.client.close().await;
             }
@@ -927,9 +929,7 @@ impl Antigravity {
             && existing.client.is_live()
         {
             let client_unhealthy = !existing.client.is_healthy_for_pool();
-            if client_unhealthy
-                && let Some(host) = &existing.host
-            {
+            if client_unhealthy && let Some(host) = &existing.host {
                 self.acp_pool.drain_host(host, "writer_broken");
             }
             let host_draining = client_unhealthy
@@ -1108,7 +1108,13 @@ impl Antigravity {
         }
         let setup = mount.setup.clone();
         let runtime = mount
-            .install(self, c.id.clone(), &c.config.instance_id(), Vec::new(), true)
+            .install(
+                self,
+                c.id.clone(),
+                &c.config.instance_id(),
+                Vec::new(),
+                true,
+            )
             .await;
         Ok((runtime, setup))
     }

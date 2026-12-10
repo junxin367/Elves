@@ -60,8 +60,7 @@ fn countdown_latest_unknown_model_hides_previous_provider_window() {
         ..RelayProfile::default()
     };
     for model in ["gpt-6.1-sol", "unknown-model"] {
-        let request =
-            json!({"model":model,"prompt_cache_key":"countdown-model-switch-session"});
+        let request = json!({"model":model,"prompt_cache_key":"countdown-model-switch-session"});
         let mut observer = CacheResponseObserver::new(
             &relay,
             CacheProtocol::Responses,
@@ -1137,9 +1136,9 @@ fn gemini_small_prompt_with_cached_content_establishes_lease_and_countdown() {
 
     let countdown = session_expiry(session_id).expect("gemini small prompt countdown recorded");
     assert_eq!(countdown.model, "gemini-3.1-pro");
-    let expiry = countdown
-        .expiry
-        .expect("gemini cachedContentTokenCount should infer countdown even below 1024 prompt tokens");
+    let expiry = countdown.expiry.expect(
+        "gemini cachedContentTokenCount should infer countdown even below 1024 prompt tokens",
+    );
     assert_eq!(expiry.ttl_ms, 5 * 60 * 1000);
 }
 

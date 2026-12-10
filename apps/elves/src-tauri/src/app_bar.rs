@@ -1056,8 +1056,7 @@ unsafe extern "system" fn bar_proc(
                 WM_LBUTTONDOWN => {
                     let x = lparam as i16 as i32;
                     let y = (lparam >> 16) as i16 as i32;
-                    if interactive_status_rect(data)
-                        .is_some_and(|rect| point_in_rect(x, y, &rect))
+                    if interactive_status_rect(data).is_some_and(|rect| point_in_rect(x, y, &rect))
                     {
                         (*data).status_pressed = true;
                         (*data).status_hover = true;
@@ -1123,8 +1122,7 @@ unsafe extern "system" fn bar_proc(
                 WM_LBUTTONDBLCLK => {
                     let x = lparam as i16 as i32;
                     let y = (lparam >> 16) as i16 as i32;
-                    if interactive_status_rect(data)
-                        .is_some_and(|rect| point_in_rect(x, y, &rect))
+                    if interactive_status_rect(data).is_some_and(|rect| point_in_rect(x, y, &rect))
                     {
                         // 连续快速点击状态区复制时按普通点击处理，不误触发最大化/还原。
                         (*data).status_pressed = true;

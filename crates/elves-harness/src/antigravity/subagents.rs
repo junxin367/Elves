@@ -219,13 +219,17 @@ impl DiscoveredSubagent {
         if self.requested_model.is_empty() && !other.requested_model.is_empty() {
             self.requested_model = other.requested_model;
         }
-        if self.started_at_ms == 0 || (other.started_at_ms > 0 && other.started_at_ms < self.started_at_ms) {
+        if self.started_at_ms == 0
+            || (other.started_at_ms > 0 && other.started_at_ms < self.started_at_ms)
+        {
             self.started_at_ms = other.started_at_ms;
         }
         if other.last_activation_ms > self.last_activation_ms {
             self.last_activation_ms = other.last_activation_ms;
         }
-        self.fallback_updated_at_ms = self.fallback_updated_at_ms.max(other.fallback_updated_at_ms);
+        self.fallback_updated_at_ms = self
+            .fallback_updated_at_ms
+            .max(other.fallback_updated_at_ms);
         self.activation_count = self.activation_count.max(other.activation_count);
         if let Some(reply) = other.last_reply_ms {
             self.last_reply_ms = Some(self.last_reply_ms.map_or(reply, |prev| prev.max(reply)));
@@ -294,8 +298,9 @@ pub(crate) struct SubagentObserver {
 impl SubagentObserver {
     pub(super) fn can_send_wake(&self, child: &str) -> bool {
         self.item_to_child.iter().any(|(_, id)| id == child)
-            && self.records.get(child).is_some_and(|rec| !rec.spawn_failed
-                && rec.killed_at_ms.is_none_or(|k| k < rec.last_activation_ms))
+            && self.records.get(child).is_some_and(|rec| {
+                !rec.spawn_failed && rec.killed_at_ms.is_none_or(|k| k < rec.last_activation_ms)
+            })
     }
 
     pub(crate) fn interrupt(&mut self) {
@@ -427,231 +432,242 @@ impl SubagentObserver {
                         exhausted,
                     } => {
                         match call {
-                    BatchCallKind::InvokeSubagent {
-                        item_id,
-                        name,
-                        role,
-                        type_name,
-                        requested_model,
-                        prompt_raw,
-                        started_at_ms,
-                    } => {
-                        if let Some(child_native) = extract_created_subagent_id(content)
-                            && child_native != parent_native_id
-                        {
-                            let effective_start = if *started_at_ms > 0 {
-                                *started_at_ms
-                            } else if let Some(prev) = self.records.get(&child_native)
-                                && prev.last_activation_ms > 0
-                            {
-                                prev.last_activation_ms
-                            } else {
-                                ts_ms
-                            };
-                            let display_status = match batch_status {
-                                local_store::GenericBatchStatus::Error => "failed",
-                                local_store::GenericBatchStatus::Canceled => "interrupted",
-                                _ => "active",
-                            };
-                            let completed_at_ms = parse_generic_completed_at_ms(content)
-                                .or((ts_ms > 0).then_some(ts_ms));
-                            let rec = DiscoveredSubagent {
-                                native_id: child_native.clone(),
-                                parent_native_id: parent_native_id.to_owned(),
-                                name: name.clone(),
-                                type_name: type_name.clone(),
-                                requested_model: requested_model.clone(),
-                                started_at_ms: effective_start,
-                                last_activation_ms: effective_start,
-                                fallback_updated_at_ms: 0,
-                                activation_count: 1,
-                                last_reply_ms: None,
-                                reply_count: 0,
-                                killed_at_ms: None,
-                                spawn_failed: batch_status == local_store::GenericBatchStatus::Error,
-                            };
-                            self.record_discovered(rec);
-                            // 同一 step 从 RUNNING 升级为 ERROR 时，在同源 observe 路径显式传播 spawn_failed，
-                            // 不在 merge_from 无条件覆盖（防止 collect_from_turns 的回写失败卡片锁死恢复后的子代理）。
-                            if batch_status == local_store::GenericBatchStatus::Error
-                                && let Some(existing) = self.records.get_mut(&child_native)
-                                && existing.last_reply_ms.is_none()
-                            {
-                                existing.spawn_failed = true;
-                            }
-                            let already_replied = self
-                                .records
-                                .get(&child_native)
-                                .is_some_and(|r| parent_reply_covers_latest_activation(r).is_some());
-                            let effective_display_status = if already_replied {
-                                "completed"
-                            } else {
-                                display_status
-                            };
-                            if !self
-                                .item_to_child
-                                .iter()
-                                .any(|(iid, cid)| iid == item_id && cid == &child_native)
-                            {
-                                self.item_to_child.push((item_id.clone(), child_native.clone()));
-                            }
-                            if let Some(existing_spawn) = self
-                                .spawns
-                                .iter_mut()
-                                .find(|s| s.native_id == child_native)
-                            {
-                                existing_spawn.display_status = effective_display_status.to_owned();
-                                if completed_at_ms.is_some() {
-                                    existing_spawn.completed_at_ms = completed_at_ms;
-                                }
-                            } else {
-                                let turn_user_texts = if self.current_user_text.is_empty() {
-                                    Vec::new()
-                                } else {
-                                    vec![self.current_user_text.clone()]
-                                };
-                                self.spawns.push(SubagentSpawnCandidate {
-                                    native_id: child_native.clone(),
-                                    display_name: name.clone(),
-                                    role: role.clone(),
-                                    type_name: type_name.clone(),
-                                    requested_model: requested_model.clone(),
-                                    prompt_raw: prompt_raw.clone(),
-                                    turn_user_texts,
-                                    turn_started_at_ms: self.current_turn_started_at_ms,
-                                    completed_at_ms,
-                                    display_status: effective_display_status.to_owned(),
-                                });
-                            }
-                            upgrade_turn_item(
-                                turns,
+                            BatchCallKind::InvokeSubagent {
                                 item_id,
                                 name,
-                                Some(&child_native),
-                                effective_display_status,
-                            );
-                        } else if matches!(
-                            batch_status,
-                            local_store::GenericBatchStatus::Error
-                                | local_store::GenericBatchStatus::Canceled
-                        ) {
-                            let next_display = if batch_status == local_store::GenericBatchStatus::Error {
-                                "failed"
-                            } else {
-                                "interrupted"
-                            };
-                            let prior_child = self
-                                .item_to_child
-                                .iter()
-                                .rev()
-                                .find(|(iid, _)| iid == item_id)
-                                .map(|(_, cid)| cid.clone());
-                            let already_replied = prior_child.as_ref().is_some_and(|cid| {
-                                self.records
-                                    .get(cid)
-                                    .is_some_and(|r| parent_reply_covers_latest_activation(r).is_some())
-                            });
-                            let effective_display = if already_replied {
-                                "completed"
-                            } else {
-                                next_display
-                            };
-                            if let Some(ref cid) = prior_child {
-                                for spawn in &mut self.spawns {
-                                    if spawn.native_id == *cid {
-                                        spawn.display_status = effective_display.to_owned();
-                                    }
-                                }
-                                if !already_replied
-                                    && batch_status == local_store::GenericBatchStatus::Error
-                                    && let Some(rec) = self.records.get_mut(cid)
-                                    && rec.last_reply_ms.is_none()
+                                role,
+                                type_name,
+                                requested_model,
+                                prompt_raw,
+                                started_at_ms,
+                            } => {
+                                if let Some(child_native) = extract_created_subagent_id(content)
+                                    && child_native != parent_native_id
                                 {
-                                    rec.spawn_failed = true;
-                                }
-                            }
-                            upgrade_turn_item(
-                                turns,
-                                item_id,
-                                name,
-                                prior_child.as_deref(),
-                                effective_display,
-                            );
-                        }
-                    }
-                    BatchCallKind::SendMessage { recipient, ts_ms: call_ts } => {
-                        if batch_status == local_store::GenericBatchStatus::Done
-                            && let Some(rec) = self.records.get_mut(recipient)
-                        {
-                            let act = (*call_ts).max(ts_ms);
-                            if act > rec.last_activation_ms {
-                                rec.last_activation_ms = act;
-                            }
-                            rec.activation_count = rec.activation_count.saturating_add(1);
-                            rec.spawn_failed = false;
-                            for (item_id, child_id) in &self.item_to_child {
-                                if child_id == recipient {
-                                    set_turn_item_status(turns, item_id, "active");
-                                }
-                            }
-                            for spawn in &mut self.spawns {
-                                if spawn.native_id == *recipient {
-                                    spawn.display_status = "active".to_owned();
-                                }
-                            }
-                        }
-                    }
-                    BatchCallKind::ManageSubagents {
-                        action,
-                        targets,
-                        ts_ms: call_ts,
-                    } => {
-                        if batch_status == local_store::GenericBatchStatus::Done {
-                            let kill_ts = (*call_ts).max(ts_ms).max(1);
-                            if action == "kill_all" {
-                                for rec in self.records.values_mut() {
-                                    if parent_reply_covers_latest_activation(rec).is_none() {
-                                        rec.killed_at_ms = Some(kill_ts);
-                                    }
-                                }
-                                for (item_id, child_id) in &self.item_to_child {
-                                    if self
-                                        .records
-                                        .get(child_id)
-                                        .is_some_and(|r| r.killed_at_ms == Some(kill_ts))
+                                    let effective_start = if *started_at_ms > 0 {
+                                        *started_at_ms
+                                    } else if let Some(prev) = self.records.get(&child_native)
+                                        && prev.last_activation_ms > 0
                                     {
-                                        set_turn_item_status(turns, item_id, "interrupted");
-                                    }
-                                }
-                                for spawn in &mut self.spawns {
-                                    if self
-                                        .records
-                                        .get(&spawn.native_id)
-                                        .is_some_and(|r| r.killed_at_ms == Some(kill_ts))
+                                        prev.last_activation_ms
+                                    } else {
+                                        ts_ms
+                                    };
+                                    let display_status = match batch_status {
+                                        local_store::GenericBatchStatus::Error => "failed",
+                                        local_store::GenericBatchStatus::Canceled => "interrupted",
+                                        _ => "active",
+                                    };
+                                    let completed_at_ms = parse_generic_completed_at_ms(content)
+                                        .or((ts_ms > 0).then_some(ts_ms));
+                                    let rec = DiscoveredSubagent {
+                                        native_id: child_native.clone(),
+                                        parent_native_id: parent_native_id.to_owned(),
+                                        name: name.clone(),
+                                        type_name: type_name.clone(),
+                                        requested_model: requested_model.clone(),
+                                        started_at_ms: effective_start,
+                                        last_activation_ms: effective_start,
+                                        fallback_updated_at_ms: 0,
+                                        activation_count: 1,
+                                        last_reply_ms: None,
+                                        reply_count: 0,
+                                        killed_at_ms: None,
+                                        spawn_failed: batch_status
+                                            == local_store::GenericBatchStatus::Error,
+                                    };
+                                    self.record_discovered(rec);
+                                    // 同一 step 从 RUNNING 升级为 ERROR 时，在同源 observe 路径显式传播 spawn_failed，
+                                    // 不在 merge_from 无条件覆盖（防止 collect_from_turns 的回写失败卡片锁死恢复后的子代理）。
+                                    if batch_status == local_store::GenericBatchStatus::Error
+                                        && let Some(existing) = self.records.get_mut(&child_native)
+                                        && existing.last_reply_ms.is_none()
                                     {
-                                        spawn.display_status = "interrupted".to_owned();
+                                        existing.spawn_failed = true;
                                     }
+                                    let already_replied =
+                                        self.records.get(&child_native).is_some_and(|r| {
+                                            parent_reply_covers_latest_activation(r).is_some()
+                                        });
+                                    let effective_display_status = if already_replied {
+                                        "completed"
+                                    } else {
+                                        display_status
+                                    };
+                                    if !self
+                                        .item_to_child
+                                        .iter()
+                                        .any(|(iid, cid)| iid == item_id && cid == &child_native)
+                                    {
+                                        self.item_to_child
+                                            .push((item_id.clone(), child_native.clone()));
+                                    }
+                                    if let Some(existing_spawn) =
+                                        self.spawns.iter_mut().find(|s| s.native_id == child_native)
+                                    {
+                                        existing_spawn.display_status =
+                                            effective_display_status.to_owned();
+                                        if completed_at_ms.is_some() {
+                                            existing_spawn.completed_at_ms = completed_at_ms;
+                                        }
+                                    } else {
+                                        let turn_user_texts = if self.current_user_text.is_empty() {
+                                            Vec::new()
+                                        } else {
+                                            vec![self.current_user_text.clone()]
+                                        };
+                                        self.spawns.push(SubagentSpawnCandidate {
+                                            native_id: child_native.clone(),
+                                            display_name: name.clone(),
+                                            role: role.clone(),
+                                            type_name: type_name.clone(),
+                                            requested_model: requested_model.clone(),
+                                            prompt_raw: prompt_raw.clone(),
+                                            turn_user_texts,
+                                            turn_started_at_ms: self.current_turn_started_at_ms,
+                                            completed_at_ms,
+                                            display_status: effective_display_status.to_owned(),
+                                        });
+                                    }
+                                    upgrade_turn_item(
+                                        turns,
+                                        item_id,
+                                        name,
+                                        Some(&child_native),
+                                        effective_display_status,
+                                    );
+                                } else if matches!(
+                                    batch_status,
+                                    local_store::GenericBatchStatus::Error
+                                        | local_store::GenericBatchStatus::Canceled
+                                ) {
+                                    let next_display =
+                                        if batch_status == local_store::GenericBatchStatus::Error {
+                                            "failed"
+                                        } else {
+                                            "interrupted"
+                                        };
+                                    let prior_child = self
+                                        .item_to_child
+                                        .iter()
+                                        .rev()
+                                        .find(|(iid, _)| iid == item_id)
+                                        .map(|(_, cid)| cid.clone());
+                                    let already_replied = prior_child.as_ref().is_some_and(|cid| {
+                                        self.records.get(cid).is_some_and(|r| {
+                                            parent_reply_covers_latest_activation(r).is_some()
+                                        })
+                                    });
+                                    let effective_display = if already_replied {
+                                        "completed"
+                                    } else {
+                                        next_display
+                                    };
+                                    if let Some(ref cid) = prior_child {
+                                        for spawn in &mut self.spawns {
+                                            if spawn.native_id == *cid {
+                                                spawn.display_status = effective_display.to_owned();
+                                            }
+                                        }
+                                        if !already_replied
+                                            && batch_status
+                                                == local_store::GenericBatchStatus::Error
+                                            && let Some(rec) = self.records.get_mut(cid)
+                                            && rec.last_reply_ms.is_none()
+                                        {
+                                            rec.spawn_failed = true;
+                                        }
+                                    }
+                                    upgrade_turn_item(
+                                        turns,
+                                        item_id,
+                                        name,
+                                        prior_child.as_deref(),
+                                        effective_display,
+                                    );
                                 }
-                            } else if action == "kill" {
-                                for target in targets {
-                                    if let Some(rec) = self.records.get_mut(target) {
-                                        rec.killed_at_ms = Some(kill_ts);
+                            }
+                            BatchCallKind::SendMessage {
+                                recipient,
+                                ts_ms: call_ts,
+                            } => {
+                                if batch_status == local_store::GenericBatchStatus::Done
+                                    && let Some(rec) = self.records.get_mut(recipient)
+                                {
+                                    let act = (*call_ts).max(ts_ms);
+                                    if act > rec.last_activation_ms {
+                                        rec.last_activation_ms = act;
                                     }
+                                    rec.activation_count = rec.activation_count.saturating_add(1);
+                                    rec.spawn_failed = false;
                                     for (item_id, child_id) in &self.item_to_child {
-                                        if child_id == target {
-                                            set_turn_item_status(turns, item_id, "interrupted");
+                                        if child_id == recipient {
+                                            set_turn_item_status(turns, item_id, "active");
                                         }
                                     }
                                     for spawn in &mut self.spawns {
-                                        if spawn.native_id == *target {
-                                            spawn.display_status = "interrupted".to_owned();
+                                        if spawn.native_id == *recipient {
+                                            spawn.display_status = "active".to_owned();
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
-                    BatchCallKind::Other => {}
+                            BatchCallKind::ManageSubagents {
+                                action,
+                                targets,
+                                ts_ms: call_ts,
+                            } => {
+                                if batch_status == local_store::GenericBatchStatus::Done {
+                                    let kill_ts = (*call_ts).max(ts_ms).max(1);
+                                    if action == "kill_all" {
+                                        for rec in self.records.values_mut() {
+                                            if parent_reply_covers_latest_activation(rec).is_none()
+                                            {
+                                                rec.killed_at_ms = Some(kill_ts);
+                                            }
+                                        }
+                                        for (item_id, child_id) in &self.item_to_child {
+                                            if self
+                                                .records
+                                                .get(child_id)
+                                                .is_some_and(|r| r.killed_at_ms == Some(kill_ts))
+                                            {
+                                                set_turn_item_status(turns, item_id, "interrupted");
+                                            }
+                                        }
+                                        for spawn in &mut self.spawns {
+                                            if self
+                                                .records
+                                                .get(&spawn.native_id)
+                                                .is_some_and(|r| r.killed_at_ms == Some(kill_ts))
+                                            {
+                                                spawn.display_status = "interrupted".to_owned();
+                                            }
+                                        }
+                                    } else if action == "kill" {
+                                        for target in targets {
+                                            if let Some(rec) = self.records.get_mut(target) {
+                                                rec.killed_at_ms = Some(kill_ts);
+                                            }
+                                            for (item_id, child_id) in &self.item_to_child {
+                                                if child_id == target {
+                                                    set_turn_item_status(
+                                                        turns,
+                                                        item_id,
+                                                        "interrupted",
+                                                    );
+                                                }
+                                            }
+                                            for spawn in &mut self.spawns {
+                                                if spawn.native_id == *target {
+                                                    spawn.display_status = "interrupted".to_owned();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            BatchCallKind::Other => {}
                         }
                         if !exhausted {
                             self.batch = Some(batch);
@@ -704,18 +720,38 @@ impl SubagentObserver {
         if kind == "SYSTEM_MESSAGE" && source == "SYSTEM" {
             // 并行工具返回间隙可能穿插早先子智能体的 SYSTEM_MESSAGE 回信，不能清空未消费的工具批次。
             let content = row["content"].as_str().unwrap_or("");
-            let Some((env_ts, sender, body)) = parse_system_message_envelope(content, entry_content_truncated(row)) else { return };
-            if row["status"] == "DONE" && !entry_content_truncated(row) && super::task_notices::native_stopped_all(&sender, &body) {
-                let stopped: HashSet<_> = self.records.iter().filter(|(id, rec)| self.can_send_wake(id)
-                    && parent_reply_covers_latest_activation(rec).is_none()).map(|(id, _)| id.clone()).collect();
+            let Some((env_ts, sender, body)) =
+                parse_system_message_envelope(content, entry_content_truncated(row))
+            else {
+                return;
+            };
+            if row["status"] == "DONE"
+                && !entry_content_truncated(row)
+                && super::task_notices::native_stopped_all(&sender, &body)
+            {
+                let stopped: HashSet<_> = self
+                    .records
+                    .iter()
+                    .filter(|(id, rec)| {
+                        self.can_send_wake(id)
+                            && parent_reply_covers_latest_activation(rec).is_none()
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
                 for id in &stopped {
-                    if let Some(rec) = self.records.get_mut(id) { rec.killed_at_ms = Some(env_ts.max(ts_ms)); }
+                    if let Some(rec) = self.records.get_mut(id) {
+                        rec.killed_at_ms = Some(env_ts.max(ts_ms));
+                    }
                 }
                 for (item, child) in &self.item_to_child {
-                    if stopped.contains(child) { set_turn_item_status(turns, item, "interrupted"); }
+                    if stopped.contains(child) {
+                        set_turn_item_status(turns, item, "interrupted");
+                    }
                 }
                 for spawn in &mut self.spawns {
-                    if stopped.contains(&spawn.native_id) { spawn.display_status = "interrupted".to_owned(); }
+                    if stopped.contains(&spawn.native_id) {
+                        spawn.display_status = "interrupted".to_owned();
+                    }
                 }
                 return;
             }
@@ -1040,7 +1076,10 @@ fn is_unbound_managed_subagent_card(item: &Value) -> bool {
     item["type"] == "collabAgentToolCall"
         && item["source"] == "antigravity"
         && !matches!(item["status"].as_str(), Some("failed" | "interrupted"))
-        && !matches!(item["displayStatus"].as_str(), Some("failed" | "interrupted"))
+        && !matches!(
+            item["displayStatus"].as_str(),
+            Some("failed" | "interrupted")
+        )
         && item["_agySubagentNativeId"]
             .as_str()
             .is_none_or(|s| !valid_segment(s))
@@ -1101,7 +1140,10 @@ pub(crate) fn unbound_subagent_cards_signature(
             turn["id"].as_str().unwrap_or("").hash(&mut hasher);
             item["id"].as_str().unwrap_or("").hash(&mut hasher);
             item["status"].as_str().unwrap_or("").hash(&mut hasher);
-            item["displayStatus"].as_str().unwrap_or("").hash(&mut hasher);
+            item["displayStatus"]
+                .as_str()
+                .unwrap_or("")
+                .hash(&mut hasher);
             is_accepted_spawn_card(item).hash(&mut hasher);
         }
     }
@@ -1320,28 +1362,32 @@ pub(crate) fn bind_managed_turn_subagents(
         return Vec::new();
     }
 
-    let basic_compatible = |card: &CardMeta, cand: &SubagentSpawnCandidate| -> Option<PromptMatch> {
-        if card.display_name != cand.display_name {
-            return None;
-        }
-        if !card.role.is_empty() && !cand.role.is_empty() && card.role != cand.role {
-            return None;
-        }
-        if !card.type_name.is_empty() && !cand.type_name.is_empty() && card.type_name != cand.type_name {
-            return None;
-        }
-        if !card.requested_model.is_empty()
-            && !cand.requested_model.is_empty()
-            && card.requested_model != cand.requested_model
-        {
-            return None;
-        }
-        let pm = prompt_match_kind(&card.prompt, &cand.prompt_raw);
-        if matches!(pm, PromptMatch::Mismatch | PromptMatch::TooShort) {
-            return None;
-        }
-        Some(pm)
-    };
+    let basic_compatible =
+        |card: &CardMeta, cand: &SubagentSpawnCandidate| -> Option<PromptMatch> {
+            if card.display_name != cand.display_name {
+                return None;
+            }
+            if !card.role.is_empty() && !cand.role.is_empty() && card.role != cand.role {
+                return None;
+            }
+            if !card.type_name.is_empty()
+                && !cand.type_name.is_empty()
+                && card.type_name != cand.type_name
+            {
+                return None;
+            }
+            if !card.requested_model.is_empty()
+                && !cand.requested_model.is_empty()
+                && card.requested_model != cand.requested_model
+            {
+                return None;
+            }
+            let pm = prompt_match_kind(&card.prompt, &cand.prompt_raw);
+            if matches!(pm, PromptMatch::Mismatch | PromptMatch::TooShort) {
+                return None;
+            }
+            Some(pm)
+        };
 
     let turn_text_matches = |card: &CardMeta, cand: &SubagentSpawnCandidate| -> bool {
         !card.user_texts.is_empty()
@@ -1364,31 +1410,32 @@ pub(crate) fn bind_managed_turn_subagents(
         None
     };
 
-    let pick_nearest = |candidates: &[SubagentSpawnCandidate],
-                        used: &[bool],
-                        used_ids: &HashSet<String>,
-                        card: &CardMeta,
-                        predicate: &dyn Fn(&SubagentSpawnCandidate, PromptMatch, Option<u64>) -> bool|
-     -> Option<usize> {
-        let mut best: Option<(u64, usize)> = None;
-        for (ci, cand) in candidates.iter().enumerate() {
-            if used[ci] || used_ids.contains(&cand.native_id) {
-                continue;
+    let pick_nearest =
+        |candidates: &[SubagentSpawnCandidate],
+         used: &[bool],
+         used_ids: &HashSet<String>,
+         card: &CardMeta,
+         predicate: &dyn Fn(&SubagentSpawnCandidate, PromptMatch, Option<u64>) -> bool|
+         -> Option<usize> {
+            let mut best: Option<(u64, usize)> = None;
+            for (ci, cand) in candidates.iter().enumerate() {
+                if used[ci] || used_ids.contains(&cand.native_id) {
+                    continue;
+                }
+                let Some(pm) = basic_compatible(card, cand) else {
+                    continue;
+                };
+                let dist = time_distance(card, cand);
+                if !predicate(cand, pm, dist) {
+                    continue;
+                }
+                let rank = dist.unwrap_or(u64::MAX);
+                if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                    best = Some((rank, ci));
+                }
             }
-            let Some(pm) = basic_compatible(card, cand) else {
-                continue;
-            };
-            let dist = time_distance(card, cand);
-            if !predicate(cand, pm, dist) {
-                continue;
-            }
-            let rank = dist.unwrap_or(u64::MAX);
-            if best.is_none_or(|(best_rank, _)| rank < best_rank) {
-                best = Some((rank, ci));
-            }
-        }
-        best.map(|(_, ci)| ci)
-    };
+            best.map(|(_, ci)| ci)
+        };
 
     let mut assigned: Vec<Option<usize>> = vec![None; unbound.len()];
 
@@ -1618,7 +1665,8 @@ pub(crate) fn reconcile_turn_subagent_cards_with_changes(
                 }
             } else if let Some(done) = info.completed_at_ms {
                 let existing_done = item["completedAtMs"].as_u64().unwrap_or(0);
-                let effective_done = if existing_done > done && existing_done / 1000 == done / 1000 {
+                let effective_done = if existing_done > done && existing_done / 1000 == done / 1000
+                {
                     existing_done
                 } else {
                     done
@@ -1658,7 +1706,9 @@ pub(crate) fn collect_from_turns(
                 .as_u64()
                 .or_else(|| item["completedAtMs"].as_u64())
                 .unwrap_or(turn_ts);
-            if item_type == "collabAgentToolCall" || (item_type == "dynamicToolCall" && tool == "invoke_subagent") {
+            if item_type == "collabAgentToolCall"
+                || (item_type == "dynamicToolCall" && tool == "invoke_subagent")
+            {
                 let child_native = item["_agySubagentNativeId"]
                     .as_str()
                     .filter(|s| valid_segment(s))
@@ -1714,7 +1764,10 @@ pub(crate) fn collect_from_turns(
                     order.push(child_native.clone());
                     map.insert(child_native, rec);
                 }
-            } else if item_type == "dynamicToolCall" && tool == "send_message" && item["status"] == "completed" {
+            } else if item_type == "dynamicToolCall"
+                && tool == "send_message"
+                && item["status"] == "completed"
+            {
                 if let Some(recipient) = unwrap_arg_string(&item["arguments"]["Recipient"])
                     && let Some(rec) = map.get_mut(&recipient)
                 {
@@ -1725,7 +1778,10 @@ pub(crate) fn collect_from_turns(
                     rec.activation_count = rec.activation_count.saturating_add(1);
                     rec.spawn_failed = false;
                 }
-            } else if item_type == "dynamicToolCall" && tool == "manage_subagents" && item["status"] == "completed" {
+            } else if item_type == "dynamicToolCall"
+                && tool == "manage_subagents"
+                && item["status"] == "completed"
+            {
                 let action = unwrap_arg_string(&item["arguments"]["Action"])
                     .unwrap_or_default()
                     .to_ascii_lowercase();
@@ -1851,7 +1907,11 @@ fn inspect_child_transcript(
             }
         }
         if entry_type == "PLANNER_RESPONSE" {
-            if let Some(raw_model) = entry["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(raw_model) = entry["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let (base, effort) = local_store::split_model_effort(raw_model);
                 summary.model = base;
                 if !effort.is_empty() {
@@ -2024,14 +2084,32 @@ pub(super) fn turns_subagent_signature(turns: &[Value]) -> u64 {
                 .or_else(|| item["status"]["type"].as_str())
                 .unwrap_or("")
                 .hash(&mut hasher);
-            item["displayStatus"].as_str().unwrap_or("").hash(&mut hasher);
+            item["displayStatus"]
+                .as_str()
+                .unwrap_or("")
+                .hash(&mut hasher);
             item["displayName"].as_str().unwrap_or("").hash(&mut hasher);
-            item["_agySubagentNativeId"].as_str().unwrap_or("").hash(&mut hasher);
-            item["agentThreadId"].as_str().unwrap_or("").hash(&mut hasher);
+            item["_agySubagentNativeId"]
+                .as_str()
+                .unwrap_or("")
+                .hash(&mut hasher);
+            item["agentThreadId"]
+                .as_str()
+                .unwrap_or("")
+                .hash(&mut hasher);
             item["startedAtMs"].as_u64().unwrap_or(0).hash(&mut hasher);
-            item["completedAtMs"].as_u64().unwrap_or(0).hash(&mut hasher);
-            item["result"]["text"].as_str().unwrap_or("").hash(&mut hasher);
-            item["_acpRawOutput"].as_str().unwrap_or("").hash(&mut hasher);
+            item["completedAtMs"]
+                .as_u64()
+                .unwrap_or(0)
+                .hash(&mut hasher);
+            item["result"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .hash(&mut hasher);
+            item["_acpRawOutput"]
+                .as_str()
+                .unwrap_or("")
+                .hash(&mut hasher);
             if let Some(args) = item.get("arguments").filter(|v| v.is_object()) {
                 unwrap_arg_string(&args["Role"]).hash(&mut hasher);
                 unwrap_arg_string(&args["role"]).hash(&mut hasher);
@@ -2109,7 +2187,11 @@ fn needs_occupancy_check(
     if parent_active {
         return false;
     }
-    if rec.killed_at_ms.is_some_and(|k| k >= rec.last_activation_ms) || rec.spawn_failed {
+    if rec
+        .killed_at_ms
+        .is_some_and(|k| k >= rec.last_activation_ms)
+        || rec.spawn_failed
+    {
         return false;
     }
     if parent_reply_covers_latest_activation(rec).is_some() {
@@ -2171,7 +2253,11 @@ fn evaluate_child_status(
             summary.last_step_status.as_str(),
             "CANCELED" | "CANCELLED" | "INTERRUPTED"
         ) {
-            return ("idle", Some("interrupted"), (last_ts > 0).then_some(last_ts));
+            return (
+                "idle",
+                Some("interrupted"),
+                (last_ts > 0).then_some(last_ts),
+            );
         }
     }
 
@@ -2226,7 +2312,10 @@ fn is_workflow_child_rewound(child_ts: u64, workflow_events: &[(u64, bool)]) -> 
         return false;
     }
     // 若生效分支存在缺时间戳的 run_workflow 事件，无法安全建立时间截断界，保守不排除。
-    if workflow_events.iter().any(|&(ts, active)| active && ts == 0) {
+    if workflow_events
+        .iter()
+        .any(|&(ts, active)| active && ts == 0)
+    {
         return false;
     }
     const SLACK_MS: u64 = 2_000;
@@ -2323,7 +2412,8 @@ fn scan_parent_subagents_with_options(
             .unwrap_or(0);
         if let Some(items) = turn["items"].as_array() {
             for item in items {
-                if item["type"] == "dynamicToolCall" && item["tool"].as_str() == Some("run_workflow")
+                if item["type"] == "dynamicToolCall"
+                    && item["tool"].as_str() == Some("run_workflow")
                 {
                     has_run_workflow = true;
                     let ts = item["startedAtMs"].as_u64().unwrap_or(turn_ts);
@@ -2354,7 +2444,8 @@ fn scan_parent_subagents_with_options(
                     "主会话本地转录超过 32 MiB 读取上限，子智能体列表可能不完整",
                 );
             }
-            local_store::TranscriptProbe::Found(path, _, _) => match std::fs::read_to_string(&path) {
+            local_store::TranscriptProbe::Found(path, _, _) => match std::fs::read_to_string(&path)
+            {
                 Err(_) => {
                     note_incomplete(
                         &mut complete,
@@ -2382,9 +2473,9 @@ fn scan_parent_subagents_with_options(
                             .unwrap_or(0);
                         if entry["type"] == "PLANNER_RESPONSE"
                             && entry["tool_calls"].as_array().is_some_and(|calls| {
-                                calls
-                                    .iter()
-                                    .any(|call| call["name"].as_str().map(str::trim) == Some("run_workflow"))
+                                calls.iter().any(|call| {
+                                    call["name"].as_str().map(str::trim) == Some("run_workflow")
+                                })
                             })
                         {
                             has_run_workflow = true;
@@ -2407,7 +2498,11 @@ fn scan_parent_subagents_with_options(
                                 .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
                                 .unwrap_or(0);
                             if ts_ms > 0 {
-                                branch_ts = if branch_ts == 0 { ts_ms } else { branch_ts.min(ts_ms) };
+                                branch_ts = if branch_ts == 0 {
+                                    ts_ms
+                                } else {
+                                    branch_ts.min(ts_ms)
+                                };
                             }
                             if entry["type"] == "PLANNER_RESPONSE"
                                 && entry["tool_calls"].as_array().is_some_and(|calls| {
@@ -2416,9 +2511,15 @@ fn scan_parent_subagents_with_options(
                                     })
                                 })
                             {
-                                workflow_events.push((if ts_ms > 0 { ts_ms } else { branch_ts }, false));
+                                workflow_events
+                                    .push((if ts_ms > 0 { ts_ms } else { branch_ts }, false));
                             }
-                            rewound_obs.observe(root_parent_native_id, &entry, ts_ms, &mut rewound_dummy);
+                            rewound_obs.observe(
+                                root_parent_native_id,
+                                &entry,
+                                ts_ms,
+                                &mut rewound_dummy,
+                            );
                         }
                         for rec in rewound_obs.into_discovered() {
                             rewound_child_ids.insert(rec.native_id);
@@ -2669,9 +2770,17 @@ fn finalize_scanned_subagents(
     entries
         .into_iter()
         .map(|entry| {
-            let child_occupied = occupancy.get(&entry.rec.native_id).copied().unwrap_or(false);
-            let (status, outcome, completed_at_ms) =
-                evaluate_child_status(&entry.rec, &entry.summary, parent_active, child_occupied, now);
+            let child_occupied = occupancy
+                .get(&entry.rec.native_id)
+                .copied()
+                .unwrap_or(false);
+            let (status, outcome, completed_at_ms) = evaluate_child_status(
+                &entry.rec,
+                &entry.summary,
+                parent_active,
+                child_occupied,
+                now,
+            );
             let started_at_ms = if entry.rec.started_at_ms > 0 {
                 entry.rec.started_at_ms
             } else {
@@ -2730,9 +2839,11 @@ impl Antigravity {
         }
         if config.is_local() {
             let root = gemini_root?.to_path_buf();
-            tokio::task::spawn_blocking(move || local_store::local_session_occupancy(&root, &native_ids))
-                .await
-                .ok()
+            tokio::task::spawn_blocking(move || {
+                local_store::local_session_occupancy(&root, &native_ids)
+            })
+            .await
+            .ok()
         } else {
             let mut out = BTreeMap::new();
             for chunk in native_ids.chunks(128) {
@@ -3192,7 +3303,10 @@ impl Antigravity {
             .await?;
         // 仅在完整核对成功（discovery.complete == true）且会话状态未并发变更时同步回写正文卡片，
         // 防止 WSL 占用查询超时或读盘失败把运行中子代理误写死为 interrupted 并落盘。
-        if discovery.complete && !discovery.resolved.is_empty() && turns_have_subagent_cards(&c.turns) {
+        if discovery.complete
+            && !discovery.resolved.is_empty()
+            && turns_have_subagent_cards(&c.turns)
+        {
             self.sync_live_subagent_card_statuses(
                 id,
                 &c.native_id,
@@ -3213,8 +3327,7 @@ impl Antigravity {
                 active.push(item.to_list_item());
             }
         }
-        let (side_threads, can_create_side_thread) =
-            self.collect_side_threads_for_parent(&c).await;
+        let (side_threads, can_create_side_thread) = self.collect_side_threads_for_parent(&c).await;
         let mut response = json!({
             "ok": true,
             "threadId": id,
@@ -3384,7 +3497,11 @@ impl Antigravity {
                 let native = resolved.native_id.clone();
                 let parent_native = resolved.parent_native_id.clone();
                 let read = tokio::task::spawn_blocking(move || {
-                    local_store::read_subagent_local_transcript_checked(&root, &native, &parent_native)
+                    local_store::read_subagent_local_transcript_checked(
+                        &root,
+                        &native,
+                        &parent_native,
+                    )
                 })
                 .await?;
                 match read {
@@ -3436,7 +3553,9 @@ impl Antigravity {
             if let Some(items) = turn["items"].as_array_mut() {
                 for item in items.iter_mut() {
                     if item["type"] == "userMessage"
-                        && let Some(meta) = item.get_mut("messageMetadata").and_then(Value::as_object_mut)
+                        && let Some(meta) = item
+                            .get_mut("messageMetadata")
+                            .and_then(Value::as_object_mut)
                     {
                         meta.insert("editable".to_owned(), json!(false));
                     }

@@ -193,11 +193,7 @@ pub(crate) async fn stream_websocket_events(
     } else {
         WsOutboundFrame::Text(ready_text)
     };
-    if socket
-        .send(ready_frame.into_ws_message())
-        .await
-        .is_err()
-    {
+    if socket.send(ready_frame.into_ws_message()).await.is_err() {
         close("initial_send_failed", None);
         return;
     }
@@ -610,11 +606,7 @@ pub(crate) async fn stream_websocket_events(
         } else {
             WsOutboundFrame::Text(text)
         };
-        if socket
-            .send(outbound.into_ws_message())
-            .await
-            .is_err()
-        {
+        if socket.send(outbound.into_ws_message()).await.is_err() {
             close("send_failed", None);
             break;
         }

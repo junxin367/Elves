@@ -189,7 +189,12 @@ fn describe_unmanaged_pair_diffs(
     if primary_is_wsl && !other_is_wsl {
         return describe_entry_diffs(other_server, primary_server, effective_backend, true);
     }
-    describe_entry_diffs(primary_server, other_server, effective_backend, other_is_wsl)
+    describe_entry_diffs(
+        primary_server,
+        other_server,
+        effective_backend,
+        other_is_wsl,
+    )
 }
 
 /// 用于在多个来源预览文本相同但内部凭据/参数值不同时做分组编号（绝不暴露明文，仅在内存内相等分组）。
@@ -316,9 +321,7 @@ pub(crate) fn build_matrix_response(
                         .get(&server.id)
                         .is_some_and(|entry| entry.enabled);
                 enabled_map.insert(snap.target.id.clone(), json!(is_on));
-                if is_on
-                    && let Some(native) = snap.entries.get(&server.id)
-                {
+                if is_on && let Some(native) = snap.entries.get(&server.id) {
                     let diffs = describe_entry_diffs(
                         server,
                         &native.server,

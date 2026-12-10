@@ -2,37 +2,61 @@ use super::*;
 
 #[test]
 fn attachment_read_locations_do_not_become_file_changes_and_keep_native_tool_name() {
-    let started = project_tool_call("read", None, &json!({
-        "kind":"read","name":"read_file","title":"File /tmp/sample.md","status":"in_progress",
-        "rawInput":{"Path":"/tmp/sample.md","StartLine":1,"EndLine":1},
-        "locations":[{"path":"/tmp/sample.md"}]
-    }), 10);
+    let started = project_tool_call(
+        "read",
+        None,
+        &json!({
+            "kind":"read","name":"read_file","title":"File /tmp/sample.md","status":"in_progress",
+            "rawInput":{"Path":"/tmp/sample.md","StartLine":1,"EndLine":1},
+            "locations":[{"path":"/tmp/sample.md"}]
+        }),
+        10,
+    );
     assert_eq!(started["type"], "dynamicToolCall");
     assert_eq!(started["tool"], "read_file");
     assert_eq!(started["arguments"]["Path"], "/tmp/sample.md");
     assert!(started["changes"].is_null());
-    let completed = project_tool_call("read", Some(&started),
-        &json!({"status":"completed","rawOutput":"first line","locations":[{"path":"/tmp/sample.md"}]}), 20);
+    let completed = project_tool_call(
+        "read",
+        Some(&started),
+        &json!({"status":"completed","rawOutput":"first line","locations":[{"path":"/tmp/sample.md"}]}),
+        20,
+    );
     assert_eq!(completed["type"], "dynamicToolCall");
     assert_eq!(completed["tool"], "read_file");
     assert_eq!(completed["result"]["text"], "first line");
     assert_eq!(completed["completedAtMs"], 20);
     for kind in ["read", "search"] {
-        let preview = project_tool_call("preview", None, &json!({"kind":kind,
+        let preview = project_tool_call(
+            "preview",
+            None,
+            &json!({"kind":kind,
             "locations":[{"path":"/tmp/sample.md"}],
-            "content":[{"type":"diff","path":"/tmp/sample.md","oldText":"a","newText":"b"}]}), 1);
+            "content":[{"type":"diff","path":"/tmp/sample.md","oldText":"a","newText":"b"}]}),
+            1,
+        );
         assert_eq!(preview["type"], "dynamicToolCall");
     }
 }
 
 #[test]
 fn attachment_edits_keep_location_fallback_and_actual_diff() {
-    let update = project_tool_call("edit", None, &json!({"kind":"edit",
-        "locations":[{"path":"/tmp/sample.md"}]}), 1);
+    let update = project_tool_call(
+        "edit",
+        None,
+        &json!({"kind":"edit",
+        "locations":[{"path":"/tmp/sample.md"}]}),
+        1,
+    );
     assert_eq!(update["type"], "fileChange");
     assert_eq!(update["changes"][0]["path"], "/tmp/sample.md");
-    let diff = project_tool_call("edit", None, &json!({"kind":"other",
-        "content":[{"type":"diff","path":"/tmp/sample.md","oldText":"a","newText":"b"}]}), 1);
+    let diff = project_tool_call(
+        "edit",
+        None,
+        &json!({"kind":"other",
+        "content":[{"type":"diff","path":"/tmp/sample.md","oldText":"a","newText":"b"}]}),
+        1,
+    );
     assert_eq!(diff["type"], "fileChange");
     assert_eq!(
         diff["changes"][0]["diff"].as_str().unwrap(),
@@ -71,7 +95,10 @@ fn agy_file_change_emits_standard_hunks_past_line_60_and_raw_content_for_adds() 
     assert_eq!(edit["changes"][0]["path"], r"E:\code\repo\src\activity.js");
     assert_eq!(edit["changes"][0]["kind"], "update");
     let diff = edit["changes"][0]["diff"].as_str().unwrap();
-    assert!(diff.starts_with("@@ -65,7 +65,8 @@\n"), "应输出带精确行号的 unified hunk: {diff}");
+    assert!(
+        diff.starts_with("@@ -65,7 +65,8 @@\n"),
+        "应输出带精确行号的 unified hunk: {diff}"
+    );
     assert!(diff.contains("-line-68\n+line-68-updated\n+line-68-added\n"));
     assert!(!diff.contains("line-1\n"), "不得输出与修改无关的前 60 行");
 
@@ -124,44 +151,71 @@ fn agy_ask_question_preserves_confirmed_answers_and_dedups_strictly_by_titles() 
     });
 
     // 1) 第二题以无 rawOutput 的 completed 到达：仅按题干精准匹配 req2，继承答复并原位替换，不误删同样为 1 题的 req1。
-    apply_session_update(&mut turn, &json!({
-        "sessionUpdate": "tool_call_update",
-        "toolCallId": "tc-2",
-        "name": "ask_question",
-        "title": "ask_question",
-        "status": "completed",
-        "rawInput": { "questions": [{"question": "确认发布？", "options": ["立即发布", "暂缓"]}] }
-    }), 200);
+    apply_session_update(
+        &mut turn,
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-2",
+            "name": "ask_question",
+            "title": "ask_question",
+            "status": "completed",
+            "rawInput": { "questions": [{"question": "确认发布？", "options": ["立即发布", "暂缓"]}] }
+        }),
+        200,
+    );
     let items = turn["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
-    assert_eq!(items[0]["id"], "agy-question-reply-req1", "不同题干的更早问答气泡绝不可被误删");
+    assert_eq!(
+        items[0]["id"], "agy-question-reply-req1",
+        "不同题干的更早问答气泡绝不可被误删"
+    );
     assert_eq!(items[1]["id"], "agy-tool-tc-2");
-    assert_eq!(items[1]["questionAnswers"], json!([{"question": "确认发布？", "answer": "立即发布"}]));
+    assert_eq!(
+        items[1]["questionAnswers"],
+        json!([{"question": "确认发布？", "answer": "立即发布"}])
+    );
 
     // 2) 已确认气泡收到乱序 in_progress 或工具名变更更新时，不得丢失 questionAnswers 或回退为 inProgress。
-    apply_session_update(&mut turn, &json!({
-        "sessionUpdate": "tool_call_update",
-        "toolCallId": "tc-2",
-        "name": "interaction_confirm",
-        "status": "in_progress"
-    }), 250);
+    apply_session_update(
+        &mut turn,
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-2",
+            "name": "interaction_confirm",
+            "status": "in_progress"
+        }),
+        250,
+    );
     assert_eq!(turn["items"][1]["status"], "completed");
     assert_eq!(turn["items"][1]["tool"], "ask_question");
-    assert_eq!(turn["items"][1]["questionAnswers"], json!([{"question": "确认发布？", "answer": "立即发布"}]));
+    assert_eq!(
+        turn["items"][1]["questionAnswers"],
+        json!([{"question": "确认发布？", "answer": "立即发布"}])
+    );
 
     // 3) 第一题以 rawOutput 对象格式后到（乱序完成）：跨过 tc-2 精准原位替换 req1。
-    apply_session_update(&mut turn, &json!({
-        "sessionUpdate": "tool_call_update",
-        "toolCallId": "tc-1",
-        "name": "ask_question",
-        "status": "completed",
-        "rawInput": { "questions": [{"question": "选择方案？", "options": ["方案 A", "方案 B"]}] },
-        "rawOutput": { "output": "A1: 1" }
-    }), 300);
+    apply_session_update(
+        &mut turn,
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-1",
+            "name": "ask_question",
+            "status": "completed",
+            "rawInput": { "questions": [{"question": "选择方案？", "options": ["方案 A", "方案 B"]}] },
+            "rawOutput": { "output": "A1: 1" }
+        }),
+        300,
+    );
     let items_after = turn["items"].as_array().unwrap();
     assert_eq!(items_after.len(), 2);
-    assert_eq!(items_after[0]["id"], "agy-tool-tc-1", "应保持原时间线位置原位替换兜底项");
-    assert_eq!(items_after[0]["questionAnswers"], json!([{"question": "选择方案？", "answer": "方案 A"}]));
+    assert_eq!(
+        items_after[0]["id"], "agy-tool-tc-1",
+        "应保持原时间线位置原位替换兜底项"
+    );
+    assert_eq!(
+        items_after[0]["questionAnswers"],
+        json!([{"question": "选择方案？", "answer": "方案 A"}])
+    );
     assert_eq!(items_after[1]["id"], "agy-tool-tc-2");
 }
 
@@ -184,7 +238,10 @@ fn agy_large_file_edit_falls_back_to_raw_input_and_preserves_diff_across_locatio
         }),
         100,
     );
-    assert_eq!(started["changes"][0]["path"], r"E:\code\repo\scripts\big.test.mjs");
+    assert_eq!(
+        started["changes"][0]["path"],
+        r"E:\code\repo\scripts\big.test.mjs"
+    );
     assert_eq!(
         started["changes"][0]["diff"],
         "@@ -1,2 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 20;\n+const c = 30;"
@@ -201,7 +258,10 @@ fn agy_large_file_edit_falls_back_to_raw_input_and_preserves_diff_across_locatio
         200,
     );
     assert_eq!(completed["status"], "completed");
-    assert_eq!(completed["changes"][0]["diff"], started["changes"][0]["diff"]);
+    assert_eq!(
+        completed["changes"][0]["diff"],
+        started["changes"][0]["diff"]
+    );
 
     // 若收到来自 ACP content[].diff 的整文件精确 diff，应升级覆盖先前的 rawInput 局部 diff，
     // 且此后即使再收到无 content 的完成包也必须继续保留整文件精确 diff。
@@ -219,7 +279,12 @@ fn agy_large_file_edit_falls_back_to_raw_input_and_preserves_diff_across_locatio
         }),
         150,
     );
-    assert!(upgraded["changes"][0]["diff"].as_str().unwrap().starts_with("@@ -3,4 +3,5 @@\n"));
+    assert!(
+        upgraded["changes"][0]["diff"]
+            .as_str()
+            .unwrap()
+            .starts_with("@@ -3,4 +3,5 @@\n")
+    );
     let final_update = project_tool_call(
         "agy-big-1",
         Some(&upgraded),
@@ -229,17 +294,38 @@ fn agy_large_file_edit_falls_back_to_raw_input_and_preserves_diff_across_locatio
         }),
         250,
     );
-    assert_eq!(final_update["changes"][0]["diff"], upgraded["changes"][0]["diff"]);
+    assert_eq!(
+        final_update["changes"][0]["diff"],
+        upgraded["changes"][0]["diff"]
+    );
 }
 
 #[test]
 fn normalize_acp_file_path_strips_windows_uri_slash_and_preserves_posix_paths() {
-    assert_eq!(normalize_acp_file_path("/E:/code/repo/a.rs"), r"E:\code\repo\a.rs");
-    assert_eq!(normalize_acp_file_path("/e%3A/code/repo/a.rs"), r"E:\code\repo\a.rs");
-    assert_eq!(normalize_acp_file_path("file:///c:/Users/a/b.md"), r"C:\Users\a\b.md");
-    assert_eq!(normalize_acp_file_path("e:/code/repo/a.rs"), r"E:\code\repo\a.rs");
-    assert_eq!(normalize_acp_file_path("/home/alice/repo/a.rs"), "/home/alice/repo/a.rs");
-    assert_eq!(normalize_acp_file_path("/tmp/100%25.txt"), "/tmp/100%25.txt");
+    assert_eq!(
+        normalize_acp_file_path("/E:/code/repo/a.rs"),
+        r"E:\code\repo\a.rs"
+    );
+    assert_eq!(
+        normalize_acp_file_path("/e%3A/code/repo/a.rs"),
+        r"E:\code\repo\a.rs"
+    );
+    assert_eq!(
+        normalize_acp_file_path("file:///c:/Users/a/b.md"),
+        r"C:\Users\a\b.md"
+    );
+    assert_eq!(
+        normalize_acp_file_path("e:/code/repo/a.rs"),
+        r"E:\code\repo\a.rs"
+    );
+    assert_eq!(
+        normalize_acp_file_path("/home/alice/repo/a.rs"),
+        "/home/alice/repo/a.rs"
+    );
+    assert_eq!(
+        normalize_acp_file_path("/tmp/100%25.txt"),
+        "/tmp/100%25.txt"
+    );
 }
 
 #[test]
@@ -353,7 +439,10 @@ fn agy_acp_failed_edit_preserves_error_and_update_steps_syncs_turn_plan() {
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["success"], false);
     assert_eq!(failed["arguments"]["Path"], r"E:\code\repo\a.txt");
-    assert_eq!(failed["contentItems"][0]["text"], "target content not found in the file");
+    assert_eq!(
+        failed["contentItems"][0]["text"],
+        "target content not found in the file"
+    );
 
     // 2. "Run update_steps" 同步写入 turn["plan"] 与 effect.plan_changed（支持 done/skipped 映射）。
     let mut turn = json!({ "id": "t-plan", "status": "inProgress", "items": [] });
@@ -376,11 +465,22 @@ fn agy_acp_failed_edit_preserves_error_and_update_steps_syncs_turn_plan() {
         200,
     );
     assert_eq!(effect.changed_items[0]["tool"], "update_steps");
-    let plan = effect.plan_changed.expect("update_steps 应触发 plan_changed");
+    let plan = effect
+        .plan_changed
+        .expect("update_steps 应触发 plan_changed");
     assert_eq!(plan.len(), 3);
-    assert_eq!(plan[0], json!({ "step": "审计投影", "status": "completed" }));
-    assert_eq!(plan[1], json!({ "step": "修复问题", "status": "inProgress" }));
-    assert_eq!(plan[2], json!({ "step": "跳过旧项", "status": "cancelled" }));
+    assert_eq!(
+        plan[0],
+        json!({ "step": "审计投影", "status": "completed" })
+    );
+    assert_eq!(
+        plan[1],
+        json!({ "step": "修复问题", "status": "inProgress" })
+    );
+    assert_eq!(
+        plan[2],
+        json!({ "step": "跳过旧项", "status": "cancelled" })
+    );
     assert_eq!(turn["plan"], json!(plan));
 }
 
@@ -446,6 +546,12 @@ fn agy_acp_command_fallbacks_empty_field_guard_replay_turns_and_edit_approval() 
         }),
     );
     assert!(!mapped_edit.is_user_input);
-    assert_eq!(mapped_edit.elves_request["method"], "item/fileChange/requestApproval");
-    assert_eq!(mapped_edit.elves_request["params"]["path"], r"E:\code\repo\src\app.rs");
+    assert_eq!(
+        mapped_edit.elves_request["method"],
+        "item/fileChange/requestApproval"
+    );
+    assert_eq!(
+        mapped_edit.elves_request["params"]["path"],
+        r"E:\code\repo\src\app.rs"
+    );
 }

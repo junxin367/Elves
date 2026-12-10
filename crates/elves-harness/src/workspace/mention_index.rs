@@ -62,7 +62,11 @@ pub(crate) struct MentionIndexCache {
 }
 
 impl MentionIndexCache {
-    pub(super) fn get(&self, root: &Path, watch_generation: Option<u64>) -> Option<MentionIndexSnapshot> {
+    pub(super) fn get(
+        &self,
+        root: &Path,
+        watch_generation: Option<u64>,
+    ) -> Option<MentionIndexSnapshot> {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let valid = map.get(root).is_some_and(|snapshot| {
             snapshot.loaded_at.elapsed() < MENTION_INDEX_CACHE_TTL
@@ -112,7 +116,10 @@ pub(super) fn is_mention_skipped_directory(name: &str) -> bool {
         )
 }
 
-pub(super) fn canonical_within_workspace_no_git(canonical_root: &Path, canonical_target: &Path) -> bool {
+pub(super) fn canonical_within_workspace_no_git(
+    canonical_root: &Path,
+    canonical_target: &Path,
+) -> bool {
     if !canonical_target.starts_with(canonical_root) {
         return false;
     }
@@ -168,8 +175,8 @@ pub(super) fn index_from_git_ls_files(
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> Result<MentionIndexBuild, ApiError> {
-    let canonical_root = std::fs::canonicalize(root)
-        .map_err(|_| ApiError::new(404, "项目目录不存在或无法读取"))?;
+    let canonical_root =
+        std::fs::canonicalize(root).map_err(|_| ApiError::new(404, "项目目录不存在或无法读取"))?;
     let bytes = if input_truncated {
         &bytes[..bytes
             .iter()
@@ -274,7 +281,8 @@ pub(super) fn index_from_git_ls_files(
             continue;
         };
         let is_dir = if is_link(&meta) {
-            let (Ok(target_meta), Ok(canon)) = (std::fs::metadata(&full), std::fs::canonicalize(&full))
+            let (Ok(target_meta), Ok(canon)) =
+                (std::fs::metadata(&full), std::fs::canonicalize(&full))
             else {
                 continue;
             };
@@ -320,8 +328,8 @@ pub(super) fn index_from_bfs_scan(
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> Result<MentionIndexBuild, ApiError> {
-    let canonical_root = std::fs::canonicalize(root)
-        .map_err(|_| ApiError::new(404, "项目目录不存在或无法读取"))?;
+    let canonical_root =
+        std::fs::canonicalize(root).map_err(|_| ApiError::new(404, "项目目录不存在或无法读取"))?;
     let mut pending = VecDeque::from([String::new()]);
     let mut visited_dirs = HashSet::from([canonical_root.clone()]);
     let mut entries = Vec::new();
@@ -433,7 +441,10 @@ pub(super) fn index_from_bfs_scan(
     })
 }
 
-pub(super) fn parse_mention_change_statuses(bytes: &[u8], input_truncated: bool) -> MentionChangeSet {
+pub(super) fn parse_mention_change_statuses(
+    bytes: &[u8],
+    input_truncated: bool,
+) -> MentionChangeSet {
     let bytes = if input_truncated {
         &bytes[..bytes
             .iter()
@@ -461,7 +472,9 @@ pub(super) fn parse_mention_change_statuses(bytes: &[u8], input_truncated: bool)
         if x == b'?' && y == b'?' {
             if let Some(dir) = raw_path.strip_suffix('/') {
                 if safe_relative_path(dir) {
-                    exact.entry(dir.to_owned()).or_insert_with(|| "A".to_owned());
+                    exact
+                        .entry(dir.to_owned())
+                        .or_insert_with(|| "A".to_owned());
                     untracked_dirs.push(dir.to_owned());
                 }
             } else if safe_relative_path(raw_path) {
@@ -498,7 +511,12 @@ pub(super) async fn load_mention_change_set(
     timeout: Duration,
     authorization: &HarnessAuthorization,
 ) -> MentionChangeSet {
-    if let Some(hot) = state.controller.workspace_changes.hot_change_statuses(root).await {
+    if let Some(hot) = state
+        .controller
+        .workspace_changes
+        .hot_change_statuses(root)
+        .await
+    {
         return MentionChangeSet {
             exact: hot,
             untracked_dirs: Vec::new(),
@@ -562,7 +580,11 @@ pub(super) fn subsequence_fuzzy_bonus(target: &str, query: &str) -> Option<i32> 
 /// 非空查询打分（大小写不敏感）：
 /// 精确 basename(600+) > basename 前缀(500) > basename 子串(400+) > 路径段前缀(300) > 路径子串(200) > 子序列模糊(100..=140)，
 /// Git 变更项小额加分(+25，小于档位间隔 100)，确保排序稳定且高相关度优先。
-pub(super) fn score_mention_entry(entry: &MentionIndexEntry, query_lower: &str, changed: bool) -> Option<i32> {
+pub(super) fn score_mention_entry(
+    entry: &MentionIndexEntry,
+    query_lower: &str,
+    changed: bool,
+) -> Option<i32> {
     let base_score = if entry.name_lower == query_lower {
         if entry.path_lower == query_lower {
             650
@@ -799,7 +821,9 @@ pub(crate) async fn mention_search_value(
         let cwd = crate::workspace_context(state, &identity, &authorization).await?;
         let root = match resolve_workspace_root(cwd, &authorization).await {
             Ok(root) => root,
-            Err(error) if error.status_code() == 504 => return Err(ApiError::new(503, error.message)),
+            Err(error) if error.status_code() == 504 => {
+                return Err(ApiError::new(503, error.message));
+            }
             Err(error) => return Err(error),
         };
         let watch_generation = state
@@ -837,9 +861,10 @@ pub(crate) async fn mention_search_value(
         let _cancel_guard = CancelGuard(cancelled.clone());
 
         let root_for_marker = root.clone();
-        let is_git_repo = tokio::task::spawn_blocking(move || has_repository_marker(&root_for_marker))
-            .await
-            .unwrap_or(false);
+        let is_git_repo =
+            tokio::task::spawn_blocking(move || has_repository_marker(&root_for_marker))
+                .await
+                .unwrap_or(false);
 
         // 并行执行 `git ls-files` 与 `load_mention_change_set`，并为后续 `spawn_blocking` 扫描循环
         // 独立保留至少 `MENTION_SCAN_MIN_TIMEOUT` (1500ms) 的有效时间预算（不超过请求总超时）。
@@ -854,16 +879,20 @@ pub(crate) async fn mention_search_value(
                     git_ls_timeout,
                     git(
                         &root,
-                        &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                        &[
+                            "ls-files",
+                            "-z",
+                            "--cached",
+                            "--others",
+                            "--exclude-standard",
+                        ],
                         MAX_MENTION_GIT_LS_BYTES,
                         &authorization,
                     ),
                 )
                 .await
                 {
-                    Ok(Ok(out)) if out.success || out.truncated => {
-                        Some((out.bytes, out.truncated))
-                    }
+                    Ok(Ok(out)) if out.success || out.truncated => Some((out.bytes, out.truncated)),
                     _ => None,
                 }
             } else {

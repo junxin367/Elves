@@ -62,7 +62,10 @@ pub(crate) fn validate_goal_control_payload(payload: &Value) -> Result<(), ApiEr
 
 /// 供定时消息创建/更新前置校验 Antigravity 临时侧边载荷：禁止临时侧边借定时消息绕过目标模式禁用边界。
 pub(crate) fn validate_ephemeral_side_goal_payload(payload: &Value) -> Result<(), ApiError> {
-    if matches!(parse_antigravity_goal_prompt(payload), Some(AgyGoalCommand::Set(_))) {
+    if matches!(
+        parse_antigravity_goal_prompt(payload),
+        Some(AgyGoalCommand::Set(_))
+    ) {
         return Err(ApiError::new(409, "临时侧边会话不支持目标模式"));
     }
     Ok(())
@@ -78,9 +81,7 @@ pub(super) fn queue_payload_matches_expected_prompt(payload: &Value, expected: &
     let has_files = payload["files"]
         .as_array()
         .is_some_and(|files| !files.is_empty());
-    let clean_prompt = crate::queue_input::prompt(payload)
-        .as_str()
-        .unwrap_or("");
+    let clean_prompt = crate::queue_input::prompt(payload).as_str().unwrap_or("");
     // AGY 侧边首条纯媒体（图片或音频/视频/PDF 附件）仅携带边界文本块（剥离后为空串）：
     // 使用 `queue_input::prompt`（而非已拼路径块的 `payload["prompt"]`）判定用户正文是否为空，
     // 防止带文件的入队消息被 `PATH_BLOCK_PREFIX` 误判为非空正文而跳过冲突保护。
@@ -93,7 +94,10 @@ pub(super) fn queue_payload_matches_expected_prompt(payload: &Value, expected: &
             return true;
         }
     }
-    let is_goal = matches!(parse_antigravity_goal_prompt(payload), Some(AgyGoalCommand::Set(_)));
+    let is_goal = matches!(
+        parse_antigravity_goal_prompt(payload),
+        Some(AgyGoalCommand::Set(_))
+    );
     let expected_clean = crate::input_files::bridged_paths(normalized_expected)
         .map(|(text, _)| text)
         .unwrap_or(normalized_expected);
@@ -149,7 +153,10 @@ pub(super) fn normalize_leading_goal_prompt_payload(payload: &Value) -> Value {
 /// 从 `setGoal` / `create(goalMode: true)` 载荷提取 `(目标展示文本, 原生透传 prompt)`，
 /// 无论是否携带图片/文件附件，均拦截空目标与不支持的控制子命令（clear/pause/resume/edit）。
 pub(super) fn extract_antigravity_goal_input(payload: &Value) -> anyhow::Result<(String, String)> {
-    let raw_input = crate::queue_input::prompt(payload).as_str().unwrap_or("").trim();
+    let raw_input = crate::queue_input::prompt(payload)
+        .as_str()
+        .unwrap_or("")
+        .trim();
     let objective = strip_leading_goal_command(raw_input).unwrap_or(raw_input);
     if objective.is_empty() {
         return Err(error(400, "Antigravity 原生目标需要填写目标描述"));
@@ -203,7 +210,10 @@ pub(super) fn normalize_active_antigravity_goal(goal: &Value) -> Value {
             (raw, None)
         }
     };
-    let mut inferred_started_ms = obj.get("startedAtMs").and_then(Value::as_u64).filter(|&v| v > 0);
+    let mut inferred_started_ms = obj
+        .get("startedAtMs")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
     for key in ["createdAt", "updatedAt"] {
         if let Some(raw) = obj.get(key).and_then(Value::as_u64).filter(|&v| v > 0) {
             let (secs, ms) = normalize_ts(raw);
@@ -325,7 +335,11 @@ pub(super) fn strip_goal_sentinel_markers(text: &str) -> (String, Option<&'stati
                 i = end;
                 continue;
             }
-            if inline_len.is_none() && bytes[i] == b'<' && i + 3 < bytes.len() && &bytes[i..i + 4] == b"<!--" {
+            if inline_len.is_none()
+                && bytes[i] == b'<'
+                && i + 3 < bytes.len()
+                && &bytes[i..i + 4] == b"<!--"
+            {
                 if let Some((len, outcome)) = match_goal_sentinel_at(&raw_line[i..]) {
                     cleaned.push_str(&raw_line[cursor..i]);
                     i += len;
@@ -396,7 +410,8 @@ pub(super) fn build_goal_completed_item(
         reason: None,
         completed_at_ms,
         duration_ms: valid_duration,
-        duration_source: valid_duration.and_then(|_| (!duration_source.is_empty()).then_some(duration_source)),
+        duration_source: valid_duration
+            .and_then(|_| (!duration_source.is_empty()).then_some(duration_source)),
         tokens_used: None,
         iterations: None,
         goal_created_at: None,
@@ -668,11 +683,7 @@ pub(super) fn external_turn_latest_ms(turn: &Value) -> u64 {
 }
 
 pub(super) fn latest_external_turns_ms(turns: &[Value]) -> u64 {
-    turns
-        .iter()
-        .map(external_turn_latest_ms)
-        .max()
-        .unwrap_or(0)
+    turns.iter().map(external_turn_latest_ms).max().unwrap_or(0)
 }
 
 pub(super) fn user_message_text(item: &Value) -> String {
@@ -734,9 +745,7 @@ pub(super) fn match_saved_turn(
                     && turn_start_ms(pt) == start
             });
         }
-        return parsed_turns
-            .iter()
-            .rposition(|pt| pt["id"] == saved["id"]);
+        return parsed_turns.iter().rposition(|pt| pt["id"] == saved["id"]);
     }
     if is_manual_compact_turn(saved) {
         let start = turn_start_ms(saved);
@@ -871,14 +880,34 @@ pub(super) fn match_usage_turns(
         if is_inherited_turn(turn) {
             continue;
         }
-        for item in turn["items"].as_array().into_iter().flatten().filter(|i| i["type"] == "userMessage") {
-            let at = item["sentAtMs"].as_u64().or_else(|| turn["turnStartedAtMs"].as_u64())
-                .or_else(|| turn["createdAt"].as_u64()).unwrap_or(0);
-            if at == 0 { continue; }
-            let text = item["content"].as_array().into_iter().flatten()
-                .filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n").trim().to_owned();
+        for item in turn["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["type"] == "userMessage")
+        {
+            let at = item["sentAtMs"]
+                .as_u64()
+                .or_else(|| turn["turnStartedAtMs"].as_u64())
+                .or_else(|| turn["createdAt"].as_u64())
+                .unwrap_or(0);
+            if at == 0 {
+                continue;
+            }
+            let text = item["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_owned();
             // 原生 created_at 精度为秒；同秒相同文本若对应多个轮次则保持未知，不串用。
-            inputs.entry(crate::hash(&text)).or_default().push((at / 1000 * 1000, index));
+            inputs
+                .entry(crate::hash(&text))
+                .or_default()
+                .push((at / 1000 * 1000, index));
         }
     }
     // 预计算每个托管轮次的前序/后继有效起始秒（跳过 turnStartedAtMs == 0 的缺时间戳轮次，避免误封杀前序轮）。
@@ -906,17 +935,33 @@ pub(super) fn match_usage_turns(
     let mut matched: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (native_index, native) in parsed_turns.iter().enumerate() {
         let at = native["turnStartedAtMs"].as_u64().unwrap_or(0);
-        if at == 0 { continue; }
+        if at == 0 {
+            continue;
+        }
         // 统计缓存只保留输入指纹，完整历史读取仍使用原生正文；不在 2 秒热路径长期复制用户消息。
-        let fingerprint = native["_metricsUserHash"].as_str().map(str::to_owned).unwrap_or_else(|| {
-            let text = native["items"].as_array().into_iter().flatten()
-                .find(|i| i["type"] == "userMessage")
-                .and_then(|i| i["content"].as_array())
-                .map(|parts| parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"))
-                .unwrap_or_default();
-            crate::hash(text.trim())
-        });
-        let Some(candidates) = inputs.get(&fingerprint) else { continue };
+        let fingerprint = native["_metricsUserHash"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let text = native["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|i| i["type"] == "userMessage")
+                    .and_then(|i| i["content"].as_array())
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|p| p["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                crate::hash(text.trim())
+            });
+        let Some(candidates) = inputs.get(&fingerprint) else {
+            continue;
+        };
         let used = used_slots.get_mut(&fingerprint).unwrap();
 
         let forward_ok = |start: u64, index: usize| -> bool {
@@ -952,7 +997,9 @@ pub(super) fn match_usage_turns(
                     .map(|(start, _)| *start)
                     .max()
             });
-        let Some(chosen_start) = chosen_start else { continue };
+        let Some(chosen_start) = chosen_start else {
+            continue;
+        };
         let owners: HashSet<_> = candidates
             .iter()
             .filter(|(start, _)| *start == chosen_start)
@@ -969,7 +1016,10 @@ pub(super) fn match_usage_turns(
                 used[slot] = true;
             }
             if include_empty_native || native["_acpUsage"].is_object() {
-                matched.entry(*owners.iter().next().unwrap()).or_default().push(native_index);
+                matched
+                    .entry(*owners.iter().next().unwrap())
+                    .or_default()
+                    .push(native_index);
             }
         }
     }
@@ -978,29 +1028,58 @@ pub(super) fn match_usage_turns(
 
 pub(super) fn usage_can_lead_transcript(turn: &Value) -> bool {
     let usage = &turn["_acpUsage"];
-    if usage["source"] == "transcript" || usage["source"] == "usage-update"
-        || usage["promptScope"] == "unknown" { return false; }
-    let inputs = turn["items"].as_array().into_iter().flatten()
-        .filter(|i| i["type"] == "userMessage").count();
-    inputs == 1 && (turn["status"] == "inProgress"
-        || (usage["source"] == "prompt" && usage["promptScope"] == "single" && usage["turnId"] == turn["id"]))
+    if usage["source"] == "transcript"
+        || usage["source"] == "usage-update"
+        || usage["promptScope"] == "unknown"
+    {
+        return false;
+    }
+    let inputs = turn["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["type"] == "userMessage")
+        .count();
+    inputs == 1
+        && (turn["status"] == "inProgress"
+            || (usage["source"] == "prompt"
+                && usage["promptScope"] == "single"
+                && usage["turnId"] == turn["id"]))
 }
 
 pub(super) fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Value]) {
     for (index, native_indices) in match_usage_turns(saved_turns, parsed_turns, false) {
         let turn = &mut saved_turns[index];
-        let mut incoming = transcript_metrics::combine(&native_indices.iter()
-            .map(|i| parsed_turns[*i]["_acpUsage"].clone()).collect::<Vec<_>>());
+        let mut incoming = transcript_metrics::combine(
+            &native_indices
+                .iter()
+                .map(|i| parsed_turns[*i]["_acpUsage"].clone())
+                .collect::<Vec<_>>(),
+        );
         let previous = &turn["_acpUsage"];
         if usage_can_lead_transcript(turn)
             && let Some(previous_total) = transcript_metrics::total(previous)
-            && transcript_metrics::total(&incoming).is_none_or(|total| total < previous_total) {
+            && transcript_metrics::total(&incoming).is_none_or(|total| total < previous_total)
+        {
             continue;
         }
-        if let (Some(tokens), Some(started)) = (incoming["lastStepTokens"].as_u64(), incoming["lastObservedAtMs"].as_u64()) {
-            if let Some(at) = turn["_acpUsageObservations"].as_array().into_iter().flatten()
-                .rev().find(|o| o["tokens"] == tokens && o["atMs"].as_u64().is_some_and(|at| at >= started.saturating_add(1000)))
-                .and_then(|o| o["atMs"].as_u64()) {
+        if let (Some(tokens), Some(started)) = (
+            incoming["lastStepTokens"].as_u64(),
+            incoming["lastObservedAtMs"].as_u64(),
+        ) {
+            if let Some(at) = turn["_acpUsageObservations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .rev()
+                .find(|o| {
+                    o["tokens"] == tokens
+                        && o["atMs"]
+                            .as_u64()
+                            .is_some_and(|at| at >= started.saturating_add(1000))
+                })
+                .and_then(|o| o["atMs"].as_u64())
+            {
                 // 只在用量一致且排除秒级时间歧义时采用真实通知时间；created_at 是请求开始时间，不当作响应完成时间。
                 incoming["lastResponseObservedAtMs"] = json!(at);
             }
@@ -1074,24 +1153,29 @@ pub(super) fn restore_prefix_token_usage_after_rewind(
     let Some((turn_idx, step_total, step_idx, model)) = found else {
         return (None, Value::Null);
     };
-    let tail_has_compaction = remaining_turns[turn_idx..].iter().enumerate().any(|(rel, turn)| {
-        let Some(items) = turn["items"].as_array() else {
-            return false;
-        };
-        if rel > 0 {
-            return items.iter().any(|item| item["type"] == "contextCompaction");
-        }
-        items.last().is_some_and(|item| item["type"] == "contextCompaction")
-            || items.iter().any(|item| {
-                item["type"] == "contextCompaction"
-                    && step_idx.is_some_and(|s| {
-                        item["stepIndex"]
-                            .as_u64()
-                            .or_else(|| item["step"].as_u64())
-                            .is_some_and(|cp| cp > s)
-                    })
-            })
-    });
+    let tail_has_compaction = remaining_turns[turn_idx..]
+        .iter()
+        .enumerate()
+        .any(|(rel, turn)| {
+            let Some(items) = turn["items"].as_array() else {
+                return false;
+            };
+            if rel > 0 {
+                return items.iter().any(|item| item["type"] == "contextCompaction");
+            }
+            items
+                .last()
+                .is_some_and(|item| item["type"] == "contextCompaction")
+                || items.iter().any(|item| {
+                    item["type"] == "contextCompaction"
+                        && step_idx.is_some_and(|s| {
+                            item["stepIndex"]
+                                .as_u64()
+                                .or_else(|| item["step"].as_u64())
+                                .is_some_and(|cp| cp > s)
+                        })
+                })
+        });
     if tail_has_compaction {
         return (None, Value::Null);
     }
@@ -1126,13 +1210,18 @@ pub(super) fn restore_prefix_token_usage_after_rewind(
 }
 
 /// 完整原生分支提供会话覆盖；实时用量只能替换匹配输入范围，不能用全会话较大值压住回退。
-pub(super) fn reconciled_session_usage(saved_turns: &[Value], snapshot: &transcript_metrics::Snapshot) -> Value {
+pub(super) fn reconciled_session_usage(
+    saved_turns: &[Value],
+    snapshot: &transcript_metrics::Snapshot,
+) -> Value {
     let mut replaced = HashSet::new();
     let mut usages = Vec::new();
     // 纳入 USER_INPUT 已落盘但 PLANNER_RESPONSE 尚未刷盘的原生轮次，避免已确认的 PromptResponse.usage 被遗漏而出现 turnTokens > totalTokens。
     for (index, native_indices) in match_usage_turns(saved_turns, &snapshot.turns, true) {
         let usage = &saved_turns[index]["_acpUsage"];
-        if usage_can_lead_transcript(&saved_turns[index]) && transcript_metrics::total(usage).is_some() {
+        if usage_can_lead_transcript(&saved_turns[index])
+            && transcript_metrics::total(usage).is_some()
+        {
             replaced.extend(native_indices);
             usages.push(usage.clone());
         }
@@ -1175,7 +1264,10 @@ pub(super) fn decorate_emitted_item(thread_id: &str, parent_native_id: &str, ite
 
 /// 对升级前已由 Elves 托管落盘的受保护前缀轮次做只增不删的 `questionAnswers` 回填：
 /// 按同轮用户消息文本与题干序列严格匹配，绝不覆盖已有 `questionAnswers`，也不新增伪造项。
-pub(super) fn sync_turn_question_answers_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Value]) {
+pub(super) fn sync_turn_question_answers_from_transcript(
+    saved_turns: &mut [Value],
+    parsed_turns: &[Value],
+) {
     let turn_user_text = |turn: &Value| -> String {
         turn["items"]
             .as_array()

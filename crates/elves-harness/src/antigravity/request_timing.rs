@@ -276,13 +276,12 @@ fn db_path(root: &Path, id: &str) -> Option<DbState> {
         match std::fs::symlink_metadata(path.with_file_name(&side)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Ok(_) => {
-                let Some((_, m)) = local_store::safe_descendant_path_checked(
-                    root,
-                    &[dir, "conversations", &side],
-                )
-                .ok()
-                .flatten()
-                .filter(|(_, m)| m.is_file()) else {
+                let Some((_, m)) =
+                    local_store::safe_descendant_path_checked(root, &[dir, "conversations", &side])
+                        .ok()
+                        .flatten()
+                        .filter(|(_, m)| m.is_file())
+                else {
                     return None;
                 };
                 *present = true;
@@ -344,7 +343,8 @@ pub(super) fn session_witnesses_with_guard(
             .parse::<u64>()
             .ok()
     };
-    let skip_turn = |t: &Value| turn_sync::is_inherited_turn(t) || turn_sync::is_manual_compact_turn(t);
+    let skip_turn =
+        |t: &Value| turn_sync::is_inherited_turn(t) || turn_sync::is_manual_compact_turn(t);
     // 先登记全部本地轮占用的原生 owner，防止混合会话中托管轮重复认领同一原生轮导致双算。
     let mut claimed_owners: HashSet<u64> = turns
         .iter()
@@ -651,15 +651,14 @@ fn parse_wsl_timing_paired(
             }
         }
     }
-    Some((
-        PairedSnapshot { paired, ineligible },
-        step_hints,
-        step_fps,
-    ))
+    Some((PairedSnapshot { paired, ineligible }, step_hints, step_fps))
 }
 
 #[cfg(test)]
-fn parse_wsl_timing_output(bytes: &[u8], witnesses: &[Witness]) -> Option<(RequestTotals, Vec<i64>)> {
+fn parse_wsl_timing_output(
+    bytes: &[u8],
+    witnesses: &[Witness],
+) -> Option<(RequestTotals, Vec<i64>)> {
     let (snapshot, step_hints, _) = parse_wsl_timing_paired(bytes, witnesses, None, None, None)?;
     let mut totals = RequestTotals::default();
     for &(output, micros, first_us) in snapshot.paired.values() {
@@ -1251,8 +1250,16 @@ mod tests {
     #[test]
     fn parse_wsl_timing_output_validates_witnesses_and_computes_speed() {
         let w = [
-            Witness { step: 10, output: 70, at: 100_000 },
-            Witness { step: 20, output: 130, at: 200_000 },
+            Witness {
+                step: 10,
+                output: 70,
+                at: 100_000,
+            },
+            Witness {
+                step: 20,
+                output: 130,
+                at: 200_000,
+            },
         ];
         let payload = br#"{"paired":[[10,70,1750000,750000,1],[20,130,1250000,250000,2]]}"#;
         let (totals, hints) = parse_wsl_timing_output(payload, &w).unwrap();
@@ -1270,10 +1277,17 @@ mod tests {
         assert!(parse_wsl_timing_output(b"null", &w).is_none());
         assert!(parse_wsl_timing_output(br#"{"paired":[[99,70,1000000,100000,1]]}"#, &w).is_none());
         assert!(parse_wsl_timing_output(br#"{"paired":[[10,71,1000000,100000,1]]}"#, &w).is_none());
-        assert!(parse_wsl_timing_output(br#"{"paired":[[10,70,1000000,100000,1],[10,70,1000000,100000,2]]}"#, &w).is_none());
+        assert!(
+            parse_wsl_timing_output(
+                br#"{"paired":[[10,70,1000000,100000,1],[10,70,1000000,100000,2]]}"#,
+                &w
+            )
+            .is_none()
+        );
         assert!(parse_wsl_timing_output(br#"{"paired":[[10,70,0,0,1]]}"#, &w).is_none());
         // 首字耗时大于总耗时时不计入 avgFirstTokenMs，但保留速度。
-        let (bad_ft, _) = parse_wsl_timing_output(br#"{"paired":[[10,70,1000000,2000000,1]]}"#, &w).unwrap();
+        let (bad_ft, _) =
+            parse_wsl_timing_output(br#"{"paired":[[10,70,1000000,2000000,1]]}"#, &w).unwrap();
         let mut m2 = json!({});
         bad_ft.apply(&mut m2);
         assert_eq!(m2["tokensPerSecond"], 70.0);
@@ -1289,15 +1303,61 @@ mod tests {
                 json!({"id": "agy-local-turn-10", "turnStartedAtMs": 30_000, "_metricsUserHash": crate::hash("q2")}),
             ],
             request_steps: BTreeMap::from([
-                (1, vec![Witness { step: 2, output: 1000, at: 10_000 }]),
-                (3, vec![Witness { step: 4, output: 800, at: 15_000 }]),
-                (5, vec![
-                    Witness { step: 6, output: 100, at: 20_000 },
-                    Witness { step: 7, output: 200, at: 25_000 },
-                ]),
-                (8, vec![Witness { step: 9, output: 0, at: 27_000 }]),
-                (10, vec![Witness { step: 11, output: 40, at: 30_000 }]),
-                (12, vec![Witness { step: 13, output: 500, at: 35_000 }]),
+                (
+                    1,
+                    vec![Witness {
+                        step: 2,
+                        output: 1000,
+                        at: 10_000,
+                    }],
+                ),
+                (
+                    3,
+                    vec![Witness {
+                        step: 4,
+                        output: 800,
+                        at: 15_000,
+                    }],
+                ),
+                (
+                    5,
+                    vec![
+                        Witness {
+                            step: 6,
+                            output: 100,
+                            at: 20_000,
+                        },
+                        Witness {
+                            step: 7,
+                            output: 200,
+                            at: 25_000,
+                        },
+                    ],
+                ),
+                (
+                    8,
+                    vec![Witness {
+                        step: 9,
+                        output: 0,
+                        at: 27_000,
+                    }],
+                ),
+                (
+                    10,
+                    vec![Witness {
+                        step: 11,
+                        output: 40,
+                        at: 30_000,
+                    }],
+                ),
+                (
+                    12,
+                    vec![Witness {
+                        step: 13,
+                        output: 500,
+                        at: 35_000,
+                    }],
+                ),
             ]),
             checkpoints: vec![],
             usage: json!({}),
@@ -1375,9 +1435,21 @@ mod tests {
 
         // WSL 增量复用（reused）与 ineligible 解析联动校验
         let wsl_witnesses = vec![
-            Witness { step: 6, output: 100, at: 20_000 },
-            Witness { step: 7, output: 200, at: 25_000 },
-            Witness { step: 11, output: 40, at: 30_000 },
+            Witness {
+                step: 6,
+                output: 100,
+                at: 20_000,
+            },
+            Witness {
+                step: 7,
+                output: 200,
+                at: 25_000,
+            },
+            Witness {
+                step: 11,
+                output: 40,
+                at: 30_000,
+            },
         ];
         let prev_hints = BTreeMap::from([(6, 101), (7, 102)]);
         let prev_fps = BTreeMap::from([
@@ -1397,7 +1469,10 @@ mod tests {
         assert_eq!(next_hints.get(&11), Some(&103));
         let mut wsl_metrics = json!({});
         let two_turn_session = session_witnesses(
-            &[json!({"id": "agy-local-turn-5"}), json!({"id": "agy-local-turn-10"})],
+            &[
+                json!({"id": "agy-local-turn-5"}),
+                json!({"id": "agy-local-turn-10"}),
+            ],
             &snap,
         );
         aggregate_session_timing(&two_turn_session, &wsl_snap).apply(&mut wsl_metrics);
@@ -1428,8 +1503,14 @@ mod tests {
                 response: format!("r-{idx}"),
             };
             let step = Step {
-                created: Some(Time { seconds: sec, nanos: 0 }),
-                finished: Some(Time { seconds: sec + 1, nanos: 0 }),
+                created: Some(Time {
+                    seconds: sec,
+                    nanos: 0,
+                }),
+                finished: Some(Time {
+                    seconds: sec + 1,
+                    nanos: 0,
+                }),
                 execution: "exec".into(),
                 usage: Some(usage.clone()),
             };
@@ -1438,8 +1519,14 @@ mod tests {
                 execution: "exec".into(),
                 chat: Some(Chat {
                     usage: Some(usage),
-                    first: Some(Time { seconds: 0, nanos: 200_000_000 }),
-                    stream: Some(Time { seconds: 0, nanos: 800_000_000 }),
+                    first: Some(Time {
+                        seconds: 0,
+                        nanos: 200_000_000,
+                    }),
+                    stream: Some(Time {
+                        seconds: 0,
+                        nanos: 800_000_000,
+                    }),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1461,13 +1548,31 @@ mod tests {
         insert(3, 6, 300, 300);
         insert(4, 7, 400, 400);
         let w = [
-            Witness { step: 1, output: 100, at: 100_000 },
-            Witness { step: 2, output: 200, at: 200_000 },
-            Witness { step: 3, output: 300, at: 300_000 },
-            Witness { step: 4, output: 400, at: 400_000 },
+            Witness {
+                step: 1,
+                output: 100,
+                at: 100_000,
+            },
+            Witness {
+                step: 2,
+                output: 200,
+                at: 200_000,
+            },
+            Witness {
+                step: 3,
+                output: 300,
+                at: 300_000,
+            },
+            Witness {
+                step: 4,
+                output: 400,
+                at: 400_000,
+            },
         ];
         let mut metrics = json!({});
-        read(dir.path(), "archived", &w).unwrap().apply(&mut metrics);
+        read(dir.path(), "archived", &w)
+            .unwrap()
+            .apply(&mut metrics);
         assert_eq!(metrics["timedRequests"], 2);
         assert_eq!(metrics["timedOutputTokens"], 300);
         assert_eq!(metrics["tokensPerSecond"], 150.0);

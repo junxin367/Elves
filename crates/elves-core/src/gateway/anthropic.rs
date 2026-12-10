@@ -19,8 +19,8 @@ use crate::gateway::ir::{
     anthropic_model_max_tokens_cap, clamp_reasoning_effort_for_model, claude_major_minor,
     default_anthropic_max_tokens, default_anthropic_reasoning_effort,
     default_thinking_budget_for_effort, format_sse_frame, generate_id,
-    is_claude_adaptive_thinking_model, is_claude_model, is_claude_no_sampling_model,
-    is_kimi_model, is_swe_model, is_web_search_tool_type, parse_tool_args_object,
+    is_claude_adaptive_thinking_model, is_claude_model, is_claude_no_sampling_model, is_kimi_model,
+    is_swe_model, is_web_search_tool_type, parse_tool_args_object,
     resolve_replayable_anthropic_signature, restore_anthropic_call_id, safe_anthropic_call_id,
     supports_anthropic_adaptive_thinking, supports_anthropic_reasoning_effort,
 };
@@ -402,10 +402,7 @@ fn decode_anthropic_content(content: Option<&Value>) -> Vec<IrPart> {
                         });
                     }
                     "tool_use" => {
-                        let raw_id = block
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let raw_id = block.get("id").and_then(Value::as_str).unwrap_or_default();
                         let id = restore_anthropic_call_id(raw_id);
                         let name = block
                             .get("name")
@@ -989,11 +986,7 @@ pub fn encode_request_with_context(
         .max_output_tokens
         .map(|m| m.clamp(1, model_cap))
         .unwrap_or_else(|| {
-            default_anthropic_max_tokens(
-                &req.model,
-                effective_effort.as_deref(),
-                thinking_budget,
-            )
+            default_anthropic_max_tokens(&req.model, effective_effort.as_deref(), thinking_budget)
         });
     obj.insert("max_tokens".into(), json!(max_tokens));
 
@@ -1114,7 +1107,9 @@ fn encode_anthropic_document(
                     }),
                 );
             } else {
-                anyhow::bail!("Anthropic document 仅支持 application/pdf 与纯文本，不支持 {media_type}");
+                anyhow::bail!(
+                    "Anthropic document 仅支持 application/pdf 与纯文本，不支持 {media_type}"
+                );
             }
         }
         DocumentSource::Url(url) => {
@@ -1158,10 +1153,8 @@ fn pair_anthropic_tool_blocks(messages: Vec<(String, Vec<Value>)>) -> Vec<(Strin
                             if expected_ids.iter().any(|e| e == &tid) {
                                 result_by_id.entry(tid).or_insert_with(|| b.clone());
                             } else {
-                                let txt = b
-                                    .get("content")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default();
+                                let txt =
+                                    b.get("content").and_then(Value::as_str).unwrap_or_default();
                                 if !txt.trim().is_empty() {
                                     other_blocks.push(json!({"type": "text", "text": txt}));
                                 }
@@ -1290,10 +1283,7 @@ fn ensure_anthropic_object_schema(schema: &Value) -> Value {
 fn schema_contains_keyword(schema: &Value, keyword: &str) -> bool {
     match schema {
         Value::Object(map) => {
-            map.contains_key(keyword)
-                || map
-                    .values()
-                    .any(|v| schema_contains_keyword(v, keyword))
+            map.contains_key(keyword) || map.values().any(|v| schema_contains_keyword(v, keyword))
         }
         Value::Array(items) => items.iter().any(|v| schema_contains_keyword(v, keyword)),
         _ => false,
@@ -1541,7 +1531,11 @@ fn encode_tool_result_content(content: &[IrToolResultContent]) -> anyhow::Result
                 "source": encode_image_source(src)
             })),
             IrToolResultContent::Document { source, filename } => {
-                blocks.push(encode_anthropic_document(source, filename.as_deref(), None)?);
+                blocks.push(encode_anthropic_document(
+                    source,
+                    filename.as_deref(),
+                    None,
+                )?);
             }
         }
     }
@@ -1611,10 +1605,7 @@ pub fn decode_response(value: &Value) -> anyhow::Result<IrResponse> {
                 }
                 Some("tool_use") => {
                     has_tool_use = true;
-                    let raw_id = block
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
+                    let raw_id = block.get("id").and_then(Value::as_str).unwrap_or_default();
                     let tc_id = restore_anthropic_call_id(raw_id);
                     let name = block
                         .get("name")
@@ -1995,9 +1986,8 @@ impl AnthropicStreamDecoder {
             "content_block_delta" => {
                 let block_idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(sb) = self.server_blocks.get_mut(&block_idx) {
-                    if let Some(partial) = value
-                        .pointer("/delta/partial_json")
-                        .and_then(Value::as_str)
+                    if let Some(partial) =
+                        value.pointer("/delta/partial_json").and_then(Value::as_str)
                     {
                         sb.partial_json.push_str(partial);
                     }

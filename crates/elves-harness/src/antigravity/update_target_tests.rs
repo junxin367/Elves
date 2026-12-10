@@ -1,7 +1,11 @@
 use super::*;
 
 fn instance(backend: &str, distribution: &str, ready: bool) -> super::super::instances::Instance {
-    let user = if distribution.is_empty() { "" } else { "tester" };
+    let user = if distribution.is_empty() {
+        ""
+    } else {
+        "tester"
+    };
     super::super::instances::Instance {
         id: super::super::instances::id(backend, distribution, user),
         backend: backend.into(),
@@ -43,16 +47,15 @@ fn only_enabled_ready_antigravity_instances_are_updated() {
         &HashSet::new(),
     );
     assert_eq!(
-        targets.iter().map(|config| config.distribution.as_str()).collect::<Vec<_>>(),
+        targets
+            .iter()
+            .map(|config| config.distribution.as_str())
+            .collect::<Vec<_>>(),
         vec!["", "enabled-distro"],
         "默认关闭（未启用）、尚未就绪和其他后端的实例都不能被更新"
     );
     let suppressed = HashSet::from([enabled_wsl.id.clone()]);
-    let after_disable = update_targets(
-        &[enabled_local, enabled_wsl],
-        &enabled_ids,
-        &suppressed,
-    );
+    let after_disable = update_targets(&[enabled_local, enabled_wsl], &enabled_ids, &suppressed);
     assert_eq!(
         after_disable
             .iter()
@@ -61,7 +64,5 @@ fn only_enabled_ready_antigravity_instances_are_updated() {
         vec![""],
         "用户在设置中禁用自动升级的 Antigravity 实例必须被后台更新调度跳过"
     );
-    assert!(
-        update_targets(&[instance("antigravity", "", true)], &[], &HashSet::new()).is_empty()
-    );
+    assert!(update_targets(&[instance("antigravity", "", true)], &[], &HashSet::new()).is_empty());
 }

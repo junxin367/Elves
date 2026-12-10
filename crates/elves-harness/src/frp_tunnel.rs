@@ -635,7 +635,8 @@ async fn pump_runtime_logs<R: tokio::io::AsyncBufRead + Unpin>(
         let sanitized = sanitize_runtime_log_line(&line, &context.token);
         let now = tokio::time::Instant::now();
         let is_duplicate = last_message.as_deref() == Some(sanitized.as_str())
-            && last_logged_at.is_some_and(|at| now.saturating_duration_since(at) < RUNTIME_LOG_DEDUP_WINDOW);
+            && last_logged_at
+                .is_some_and(|at| now.saturating_duration_since(at) < RUNTIME_LOG_DEDUP_WINDOW);
         if is_duplicate {
             suppressed_count = suppressed_count.saturating_add(1);
             continue;

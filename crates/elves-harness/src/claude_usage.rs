@@ -342,7 +342,9 @@ impl Claude {
         signed_out: bool,
     ) -> AccountProfile {
         let instance = config.instance_id();
-        let gate = self.lock(&format!("claude-account-profile:{instance}")).await;
+        let gate = self
+            .lock(&format!("claude-account-profile:{instance}"))
+            .await;
         let _guard = gate.lock().await;
         let previous = self.load_account_profile(config).await;
         let previous_display = previous.as_ref().map(AccountProfile::display_pair);
@@ -404,7 +406,9 @@ impl Claude {
                     {
                         return all
                             .into_iter()
-                            .find(|r| !r.is_signed_out() && r.email.as_deref() == Some(mail.as_str()))
+                            .find(|r| {
+                                !r.is_signed_out() && r.email.as_deref() == Some(mail.as_str())
+                            })
                             .and_then(|r| claude_profile_from_record(&r, &cfg_lookup));
                     }
                     None
@@ -598,7 +602,9 @@ impl Claude {
             // 与 deactivate_for_api_mode / save_account_profile 共用同一实例账号锁并二次检查，
             // 防止多只读请求并发恢复或与后台 refresh 交错覆盖新账号快照。
             let instance = config.instance_id();
-            let lock = self.lock(&format!("claude-account-profile:{instance}")).await;
+            let lock = self
+                .lock(&format!("claude-account-profile:{instance}"))
+                .await;
             let _guard = lock.lock().await;
             profile = self.load_account_profile(config).await;
             if profile.is_none() {
@@ -733,7 +739,8 @@ impl Claude {
                     if response["usage"]["accountEmail"].is_null() && fallback_email.is_string() {
                         response["usage"]["accountEmail"] = fallback_email;
                     }
-                    if response["usage"]["subscriptionType"].is_null() && fallback_tier.is_string() {
+                    if response["usage"]["subscriptionType"].is_null() && fallback_tier.is_string()
+                    {
                         response["usage"]["subscriptionType"] = fallback_tier;
                     }
                 }
@@ -742,8 +749,14 @@ impl Claude {
                 }
             }
         }
-        let storage_error = self.quota_snapshots.error(&crate::quota_snapshot::binding("claude", &config));
-        let failure = if response["queryError"].is_null() { &storage_error } else { &response["queryError"] };
+        let storage_error = self
+            .quota_snapshots
+            .error(&crate::quota_snapshot::binding("claude", &config));
+        let failure = if response["queryError"].is_null() {
+            &storage_error
+        } else {
+            &response["queryError"]
+        };
         let refreshing = response["refreshing"] == true;
         let retry_after = if refreshing {
             None
@@ -755,8 +768,12 @@ impl Claude {
                 .filter(|entry| entry.config == config)
                 .and_then(claude_retry_after_ms)
         };
-        response["cacheStatus"] =
-            crate::cache::usage_status_with_retry(&response["usage"], failure, refreshing, retry_after);
+        response["cacheStatus"] = crate::cache::usage_status_with_retry(
+            &response["usage"],
+            failure,
+            refreshing,
+            retry_after,
+        );
         Ok(response)
     }
 
@@ -884,7 +901,12 @@ impl Claude {
                 unavailable = value["rate_limits_available"] == false;
                 state_diagnostic =
                     quota_state_diagnostic(&value, account_email.is_some(), config.is_local());
-                if unavailable { query_error = crate::cache::failure("unsupported", "所属 Claude CLI 未提供当前授权的额度信息"); }
+                if unavailable {
+                    query_error = crate::cache::failure(
+                        "unsupported",
+                        "所属 Claude CLI 未提供当前授权的额度信息",
+                    );
+                }
                 let mut usage =
                     normalize_usage_with_account(&value, now_ms(), account_email.as_deref());
                 if usage.is_object() {
@@ -913,10 +935,13 @@ impl Claude {
                 );
                 query_error = crate::cache::failure("query_failed", format!("{failure:#}"));
                 Value::Null
-            },
+            }
         };
         if query_error.is_null() && !crate::quota_snapshot::complete(&usage) {
-            query_error = crate::cache::failure("incomplete", "所属 Claude CLI 没有返回同次完整的 5h / 7d 额度，已保留上次记录");
+            query_error = crate::cache::failure(
+                "incomplete",
+                "所属 Claude CLI 没有返回同次完整的 5h / 7d 额度，已保留上次记录",
+            );
         }
         // 只在 CLI 成功返回时记录“不提供/不完整”；调用失败已在上面的 Err 分支写 `claude.quota_query_failed`。
         if observed_ok {
@@ -1095,7 +1120,7 @@ impl Claude {
     async fn local_usage(&self, config: &WslConfig, usage: &Value, allow_probe: bool) -> Value {
         let instance = config.instance_id();
         let windows = local_windows(usage);
-        let cache_key=metrics_scope(usage,&windows);
+        let cache_key = metrics_scope(usage, &windows);
         if windows.as_array().is_none_or(Vec::is_empty) {
             return Value::Null;
         }
@@ -1181,7 +1206,7 @@ impl Claude {
             CachedLocalUsage {
                 config: config.clone(),
                 checked: Instant::now(),
-                windows:cache_key,
+                windows: cache_key,
                 retained: retained.clone(),
             },
         );
@@ -1275,7 +1300,10 @@ fn cached_usage(
             response["refreshing"] = json!(true);
             (Some(response), true)
         }
-        Some(response) => { crate::cache::hit(crate::cache::Kind::ClaudeQuota); (Some(response.clone()), false) },
+        Some(response) => {
+            crate::cache::hit(crate::cache::Kind::ClaudeQuota);
+            (Some(response.clone()), false)
+        }
         // 只读设备只看保留结果，不能因此启动可能加载用户配置的 CLI；刷新周期内的失败按退避返回未知。
         None if !allow_probe || recent => (
             Some(
@@ -1428,7 +1456,10 @@ fn parse_local_metrics_stdout(bytes: &[u8]) -> anyhow::Result<Value> {
     Ok(parsed)
 }
 
-async fn native_usage(config: &WslConfig,on_identity:impl FnOnce(&Value)) -> anyhow::Result<(Value, Option<String>)> {
+async fn native_usage(
+    config: &WslConfig,
+    on_identity: impl FnOnce(&Value),
+) -> anyhow::Result<(Value, Option<String>)> {
     // 用户要求所有官方额度读取经过目标本机或所属 WSL 的原生 Claude CLI：仅初始化与 get_usage，不发送 user 帧、不恢复任务。
     // 此专用元数据进程固定在目标用户 Home 目录、不持久化会话、仅在本进程关闭 Hooks/MCP，原实例设置保持原样。
     let mut command = Claude::home_command(config)?;

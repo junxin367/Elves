@@ -159,7 +159,10 @@ impl DesktopUpdateCoordinator {
 
     pub fn current_version_and_build(&self) -> Option<(Version, u64)> {
         let inner = self.inner.lock().unwrap();
-        Some((Version::parse(&inner.current_version).ok()?, inner.current_build))
+        Some((
+            Version::parse(&inner.current_version).ok()?,
+            inner.current_build,
+        ))
     }
 
     /// 清理前获取独占占位：若当前已有检查、下载、校验或拉起任务在途，立即返回 `None` 跳过本轮清理，
@@ -178,7 +181,10 @@ impl DesktopUpdateCoordinator {
         self.inner.lock().unwrap().busy = false;
     }
 
-    fn try_begin_check(&self, manual: bool) -> Result<DesktopUpdateSnapshot, DesktopUpdateSnapshot> {
+    fn try_begin_check(
+        &self,
+        manual: bool,
+    ) -> Result<DesktopUpdateSnapshot, DesktopUpdateSnapshot> {
         let mut inner = self.inner.lock().unwrap();
         if inner.busy {
             if manual && inner.checking_in_flight {
@@ -362,7 +368,10 @@ impl DesktopUpdateCoordinator {
         }
     }
 
-    fn update_download_progress(&self, progress: updates::DownloadProgress) -> DesktopUpdateSnapshot {
+    fn update_download_progress(
+        &self,
+        progress: updates::DownloadProgress,
+    ) -> DesktopUpdateSnapshot {
         let mut inner = self.inner.lock().unwrap();
         inner.snapshot.downloaded_bytes = progress.downloaded_bytes;
         inner.snapshot.total_bytes = progress.total_bytes;
@@ -437,7 +446,11 @@ impl DesktopUpdateCoordinator {
     }
 }
 
-pub fn publish_snapshot(app: &tauri::AppHandle, content_label: &str, snapshot: &DesktopUpdateSnapshot) {
+pub fn publish_snapshot(
+    app: &tauri::AppHandle,
+    content_label: &str,
+    snapshot: &DesktopUpdateSnapshot,
+) {
     let Some(content) = app.get_webview(content_label) else {
         return;
     };
@@ -572,7 +585,15 @@ pub fn trigger_user_action(
         } => {
             publish_snapshot(&app, content_label, &snapshot);
             tauri::async_runtime::spawn(async move {
-                execute_download_and_launch(app, content_label, coordinator, release, installer, updates_dir).await;
+                execute_download_and_launch(
+                    app,
+                    content_label,
+                    coordinator,
+                    release,
+                    installer,
+                    updates_dir,
+                )
+                .await;
             });
             snapshot
         }
@@ -611,10 +632,9 @@ pub fn trigger_user_action(
 
                 let launching_snap = coordinator.mark_launching();
                 publish_snapshot(&app, content_label, &launching_snap);
-                let launch_result = tokio::task::spawn_blocking(move || {
-                    updates::launch_installer(&cached_path)
-                })
-                .await;
+                let launch_result =
+                    tokio::task::spawn_blocking(move || updates::launch_installer(&cached_path))
+                        .await;
                 let err_msg = match launch_result {
                     Ok(Ok(())) => None,
                     Ok(Err(error)) => Some(format!("{error:#}")),
@@ -676,10 +696,8 @@ async fn execute_download_and_launch(
     let launching_snap = coordinator.mark_launching();
     publish_snapshot(&app, content_label, &launching_snap);
 
-    let launch_result = tokio::task::spawn_blocking(move || {
-        updates::launch_installer(&downloaded_path)
-    })
-    .await;
+    let launch_result =
+        tokio::task::spawn_blocking(move || updates::launch_installer(&downloaded_path)).await;
     let err_msg = match launch_result {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(format!("{error:#}")),
@@ -741,7 +759,8 @@ mod tests {
 
         // 2. 发现新版本且本地已有缓存包 -> 直接进入 ready
         assert!(coord.try_begin_check(false).is_ok());
-        let ready = coord.finish_check_result(false, Ok(Some((sample_release("0.2.0", true), true))));
+        let ready =
+            coord.finish_check_result(false, Ok(Some((sample_release("0.2.0", true), true))));
         assert_eq!(ready.status, "ready");
         assert_eq!(ready.latest_version.as_deref(), Some("0.2.0"));
         assert_eq!(ready.progress_percent, 100);
@@ -774,7 +793,13 @@ mod tests {
         assert_eq!(failed.status, "error");
         assert!(failed.visible_on_error);
         assert!(failed.notice_is_error);
-        assert!(failed.notice_message.as_deref().unwrap().contains("更新下载失败"));
+        assert!(
+            failed
+                .notice_message
+                .as_deref()
+                .unwrap()
+                .contains("更新下载失败")
+        );
 
         // 失败后再次点击应直接重试下载（不新增正常态提示）
         let failed_notice_seq = failed.notice_seq;
@@ -814,17 +839,20 @@ mod tests {
         let failed = coord.finish_check_result(false, Err(anyhow::anyhow!("tls handshake failed")));
         assert_eq!(failed.status, "idle");
         assert!(failed.notice_is_error);
-        assert!(failed.notice_message.as_deref().unwrap().contains("检查更新失败"));
+        assert!(
+            failed
+                .notice_message
+                .as_deref()
+                .unwrap()
+                .contains("检查更新失败")
+        );
     }
 
     #[test]
     fn coordinator_exposes_same_version_hotfix_build_numbers() {
         let temp = tempfile::tempdir().unwrap();
-        let coord = DesktopUpdateCoordinator::with_version_and_build(
-            temp.path().to_path_buf(),
-            "0.1.3",
-            1,
-        );
+        let coord =
+            DesktopUpdateCoordinator::with_version_and_build(temp.path().to_path_buf(), "0.1.3", 1);
         assert!(coord.try_begin_check(false).is_ok());
         let avail = coord.finish_check_result(
             false,

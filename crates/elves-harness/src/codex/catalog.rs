@@ -969,8 +969,12 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert!(!service.enabled.load(std::sync::atomic::Ordering::Acquire));
         assert!(service.loaded.lock().await.is_empty());
         assert!(service.store.lock().await.data.queues.is_empty());
-        assert!(crate::storage::read_only(directory.path(), crate::storage::Domain::Codex)
-            .unwrap().is_none(), "预热不能写入业务记录");
+        assert!(
+            crate::storage::read_only(directory.path(), crate::storage::Domain::Codex)
+                .unwrap()
+                .is_none(),
+            "预热不能写入业务记录"
+        );
         let calls = requests(directory.path());
         // Fast 预热需要读取账号与管理员限制，同样必须只读且在并发预热间共享。
         for method in [

@@ -221,10 +221,7 @@ pub(super) fn fill_missing(home: &Path, thread_id: &str, mut value: Value) -> Va
                 .is_some();
             if !has_live_last {
                 if let Some(last_obj) = existing.get_mut("last").and_then(Value::as_object_mut) {
-                    last_obj.insert(
-                        "totalTokens".into(),
-                        usage["last"]["totalTokens"].clone(),
-                    );
+                    last_obj.insert("totalTokens".into(), usage["last"]["totalTokens"].clone());
                 } else {
                     existing.insert("last".into(), usage["last"].clone());
                 }
@@ -341,15 +338,28 @@ mod tests {
     #[test]
     fn rollout_fallback_finds_sessions_and_archived_and_rejects_unsafe_id() {
         let dir = tempfile::tempdir().unwrap();
-        let active_dir = dir.path().join("sessions").join("2026").join("12").join("06");
+        let active_dir = dir
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("06");
         let archived_dir = dir.path().join("archived_sessions");
         fs::create_dir_all(&active_dir).unwrap();
         fs::create_dir_all(&archived_dir).unwrap();
 
         let active_file = active_dir.join("rollout-2026-12-06-thread_active_1.jsonl");
         let archived_file = archived_dir.join("rollout-2026-12-01-thread_archived_2.jsonl");
-        fs::write(&active_file, format!("{}\n", token_count_line(200_000, 12_345))).unwrap();
-        fs::write(&archived_file, format!("{}\n", token_count_line(128_000, 5_432))).unwrap();
+        fs::write(
+            &active_file,
+            format!("{}\n", token_count_line(200_000, 12_345)),
+        )
+        .unwrap();
+        fs::write(
+            &archived_file,
+            format!("{}\n", token_count_line(128_000, 5_432)),
+        )
+        .unwrap();
 
         let found_active = rollout_path(dir.path(), "thread_active_1").unwrap();
         assert_eq!(found_active, active_file);
@@ -379,7 +389,10 @@ mod tests {
         });
         assert!(needs_usage(&input, "tid-live"));
         let filled = fill_missing(dir.path(), "tid-live", input);
-        assert_eq!(filled["thread"]["tokenUsage"]["modelContextWindow"], 272_000);
+        assert_eq!(
+            filled["thread"]["tokenUsage"]["modelContextWindow"],
+            272_000
+        );
         assert_eq!(
             filled["thread"]["tokenUsage"]["last"]["totalTokens"], 48_000,
             "仅缺失窗口上限时不能用较旧 rollout 覆盖已有实时 last.totalTokens"
@@ -388,7 +401,10 @@ mod tests {
             filled["thread"]["tokenUsage"]["last"]["inputTokens"], 40_000,
             "字段级补齐必须保留已有实时明细字段"
         );
-        assert_eq!(filled["thread"]["tokenUsage"]["total"]["totalTokens"], 99_000);
+        assert_eq!(
+            filled["thread"]["tokenUsage"]["total"]["totalTokens"],
+            99_000
+        );
 
         // 已有实时 modelContextWindow 但缺 last.totalTokens 时，仅补齐 last 而不覆写实时窗口上限。
         let only_window = json!({
@@ -399,13 +415,23 @@ mod tests {
             }
         });
         let filled_last = fill_missing(dir.path(), "tid-live", only_window);
-        assert_eq!(filled_last["thread"]["tokenUsage"]["modelContextWindow"], 512_000);
-        assert_eq!(filled_last["thread"]["tokenUsage"]["last"]["totalTokens"], 10_000);
+        assert_eq!(
+            filled_last["thread"]["tokenUsage"]["modelContextWindow"],
+            512_000
+        );
+        assert_eq!(
+            filled_last["thread"]["tokenUsage"]["last"]["totalTokens"],
+            10_000
+        );
 
         // session_meta.payload.id 不匹配时，短 ID 后缀碰撞不能跨会话误命中（含超 128 KiB 截断首行）。
         let collide = sessions.join("rollout-2026-12-06-other-1.jsonl");
         let meta = json!({"type": "session_meta", "payload": {"id": "other-1"}});
-        fs::write(&collide, format!("{meta}\n{}\n", token_count_line(200_000, 123))).unwrap();
+        fs::write(
+            &collide,
+            format!("{meta}\n{}\n", token_count_line(200_000, 123)),
+        )
+        .unwrap();
         assert!(rollout_path(dir.path(), "1").is_none());
         assert_eq!(rollout_path(dir.path(), "other-1"), Some(collide.clone()));
 
@@ -415,7 +441,10 @@ mod tests {
             token_count_line(200_000, 123)
         );
         fs::write(&collide, huge_meta).unwrap();
-        assert!(rollout_path(dir.path(), "1").is_none(), "超 128 KiB 截断的 session_meta 不得 fail-open 放行短 ID 碰撞");
+        assert!(
+            rollout_path(dir.path(), "1").is_none(),
+            "超 128 KiB 截断的 session_meta 不得 fail-open 放行短 ID 碰撞"
+        );
         assert_eq!(rollout_path(dir.path(), "other-1"), Some(collide.clone()));
 
         // 多字节中文在 128 KiB 处按 0/1/2 字节错位截断时，合法 rollout 仍须精准命中且拒绝短 ID 碰撞。

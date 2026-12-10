@@ -136,8 +136,7 @@ fn project_windows_command_to_wsl(cmd: &str, args: &[String]) -> (String, Vec<St
         return (WSL_POWERSHELL_EXE.to_owned(), out_args);
     }
     if matches!(base.as_str(), "cmd" | "cmd.exe") {
-        let resolved =
-            windows_drive_path_to_wsl(trimmed).unwrap_or_else(|| WSL_CMD_EXE.to_owned());
+        let resolved = windows_drive_path_to_wsl(trimmed).unwrap_or_else(|| WSL_CMD_EXE.to_owned());
         return (resolved, args.to_vec());
     }
     if matches!(base.as_str(), "powershell" | "powershell.exe") {
@@ -145,7 +144,10 @@ fn project_windows_command_to_wsl(cmd: &str, args: &[String]) -> (String, Vec<St
             windows_drive_path_to_wsl(trimmed).unwrap_or_else(|| WSL_POWERSHELL_EXE.to_owned());
         return (resolved, args.to_vec());
     }
-    if matches!(base.as_str(), "cscript" | "cscript.exe" | "wscript" | "wscript.exe") {
+    if matches!(
+        base.as_str(),
+        "cscript" | "cscript.exe" | "wscript" | "wscript.exe"
+    ) {
         let exe = if base.ends_with(".exe") {
             base
         } else {
@@ -274,8 +276,8 @@ pub(crate) fn project_stdio_for_target(
 }
 
 /* ============================================================================
-   1. Codex TOML Codec（~/.codex/config.toml）
-   ============================================================================ */
+1. Codex TOML Codec（~/.codex/config.toml）
+============================================================================ */
 
 const CODEX_MANAGED_KEYS: &[&str] = &[
     "command",
@@ -288,7 +290,9 @@ const CODEX_MANAGED_KEYS: &[&str] = &[
     "type",
 ];
 
-pub(crate) fn parse_codex_toml(text: &str) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
+pub(crate) fn parse_codex_toml(
+    text: &str,
+) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
     let clean = text.trim_start_matches('\u{feff}');
     if clean.trim().is_empty() {
         return Ok(BTreeMap::new());
@@ -388,7 +392,10 @@ pub(crate) fn apply_codex_toml(
 
     match server {
         None => {
-            if let Some(mcp_table) = doc.get_mut("mcp_servers").and_then(|v| v.as_table_like_mut()) {
+            if let Some(mcp_table) = doc
+                .get_mut("mcp_servers")
+                .and_then(|v| v.as_table_like_mut())
+            {
                 mcp_table.remove(id);
             }
         }
@@ -399,7 +406,10 @@ pub(crate) fn apply_codex_toml(
                 parent.set_implicit(true);
                 doc.insert("mcp_servers", toml_edit::Item::Table(parent));
             }
-            let Some(mcp_table) = doc.get_mut("mcp_servers").and_then(|v| v.as_table_like_mut()) else {
+            let Some(mcp_table) = doc
+                .get_mut("mcp_servers")
+                .and_then(|v| v.as_table_like_mut())
+            else {
                 return Err(McpError::new(
                     422,
                     "Codex config.toml 中的 mcp_servers 必须为表结构",
@@ -497,12 +507,14 @@ fn json_to_toml_item(value: &Value) -> Option<toml_edit::Item> {
 }
 
 /* ============================================================================
-   2. Claude JSON Codec（~/.claude.json 或 $CLAUDE_CONFIG_DIR/.claude.json）
-   ============================================================================ */
+2. Claude JSON Codec（~/.claude.json 或 $CLAUDE_CONFIG_DIR/.claude.json）
+============================================================================ */
 
 const CLAUDE_MANAGED_KEYS: &[&str] = &["type", "command", "args", "env", "cwd", "url", "headers"];
 
-pub(crate) fn parse_claude_json(text: &str) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
+pub(crate) fn parse_claude_json(
+    text: &str,
+) -> Result<BTreeMap<String, NativeServerEntry>, McpError> {
     let clean = text.trim_start_matches('\u{feff}');
     if clean.trim().is_empty() {
         return Ok(BTreeMap::new());
@@ -659,8 +671,8 @@ pub(crate) fn apply_claude_json(
 }
 
 /* ============================================================================
-   3. Antigravity JSON Codec（~/.gemini/config/mcp_config.json）
-   ============================================================================ */
+3. Antigravity JSON Codec（~/.gemini/config/mcp_config.json）
+============================================================================ */
 
 const ANTIGRAVITY_MANAGED_KEYS: &[&str] = &[
     "command",
@@ -832,8 +844,8 @@ pub(crate) fn apply_antigravity_json(
 }
 
 /* ============================================================================
-   通用 JSON 写入与三端预览生成（所见即所写）
-   ============================================================================ */
+通用 JSON 写入与三端预览生成（所见即所写）
+============================================================================ */
 
 fn apply_json_mcp_servers(
     text: &str,

@@ -1,7 +1,10 @@
 use super::*;
 
 impl Claude {
-    pub(super) async fn spawn_stdio(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Arc<Process>> {
+    pub(super) async fn spawn_stdio(
+        self: &Arc<Self>,
+        c: &Conversation,
+    ) -> anyhow::Result<Arc<Process>> {
         // 用户要求保持原生系统提示、MCP、Skills、Hooks 和权限；不传 bare、替代提示或跳过审批参数。
         let mut command = Self::cwd_command(&c.config, &c.linux_cwd)?;
         command.args([
@@ -42,7 +45,8 @@ impl Claude {
     /// 用户要求改用 Claude Agent SDK 对接，新版本不再有 daemon 后台任务和终端画面识别，也不兼容旧版本遗留的后台任务：
     /// 旧版 Elves 的后台任务仍持有会话时，按“已在另一个应用中打开”处理，既不迁移也不停止它们。
     pub(super) async fn spawn(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Arc<Process>> {
-        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+        self.deletions
+            .barrier(&c.config.instance_id(), &c.native_id)?;
         let (catalog, catalog_epoch) = {
             let _stage = crate::send_timing::stage("claudeSpawnCatalogMs");
             // 在获取 sdk_catalog 前同步采样 catalog_epoch，避免后续 ensure_not_held_elsewhere 等异步检查期间
@@ -117,7 +121,10 @@ impl Claude {
         Ok(scripts)
     }
 
-    pub(super) async fn own_holder_markers(&self, config: &WslConfig) -> anyhow::Result<Vec<String>> {
+    pub(super) async fn own_holder_markers(
+        &self,
+        config: &WslConfig,
+    ) -> anyhow::Result<Vec<String>> {
         if config.is_local() {
             return Ok(local::local_own_markers());
         }
@@ -127,12 +134,17 @@ impl Claude {
 
     /// 别的进程（用户终端里的 claude、旧版 Elves 的后台任务、其他应用的 SDK 宿主等）是否持有这个原生会话。
     /// 只读核对 CLI 的进程登记，不恢复会话、不抢占、不停止对方；本程序自己的宿主和 CLI 不算在内。
-    pub(super) async fn external_holders(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Vec<Value>> {
+    pub(super) async fn external_holders(
+        self: &Arc<Self>,
+        c: &Conversation,
+    ) -> anyhow::Result<Vec<Value>> {
         self.holders(c, true).await
     }
 
     pub(super) async fn external_writers_for_sidebar(
-        self: &Arc<Self>, config: &WslConfig, ids: &[String],
+        self: &Arc<Self>,
+        config: &WslConfig,
+        ids: &[String],
     ) -> anyhow::Result<HashMap<String, bool>> {
         #[cfg(test)]
         if self.test_skip_holders.load(Ordering::Relaxed) {
@@ -144,12 +156,26 @@ impl Claude {
         }
         let own = self.own_holder_markers(config).await?;
         let reader = self.native_fast_reader(config).await?;
-        let response = reader.control(json!({
-            "subtype":"holders", "native_ids":ids, "own":own
-        }), None).await?;
-        let states = response["externalWriters"].as_object().context("Claude 会话占用摘要格式无效")?;
-        Ok(ids.iter().filter_map(|id| states.get(id).and_then(Value::as_bool)
-            .map(|held| (id.clone(), held))).collect())
+        let response = reader
+            .control(
+                json!({
+                    "subtype":"holders", "native_ids":ids, "own":own
+                }),
+                None,
+            )
+            .await?;
+        let states = response["externalWriters"]
+            .as_object()
+            .context("Claude 会话占用摘要格式无效")?;
+        Ok(ids
+            .iter()
+            .filter_map(|id| {
+                states
+                    .get(id)
+                    .and_then(Value::as_bool)
+                    .map(|held| (id.clone(), held))
+            })
+            .collect())
     }
 
     /// 登记为这个原生会话的全部 CLI 进程；`exclude_own` 为真时去掉 Elves 自己的宿主、CLI 和它们的子进程。
@@ -226,7 +252,10 @@ impl Claude {
         Ok(json!({"ok":true,"threadId":c.id,"released":released}))
     }
 
-    pub(super) async fn ensure_not_held_elsewhere(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<()> {
+    pub(super) async fn ensure_not_held_elsewhere(
+        self: &Arc<Self>,
+        c: &Conversation,
+    ) -> anyhow::Result<()> {
         let holders = self
             .external_holders(c)
             .await
@@ -279,7 +308,10 @@ impl Claude {
         self.sdk_catalog_with_freshness(c).await.map(|(v, _)| v)
     }
 
-    pub(super) async fn probe_sdk_catalog(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Value> {
+    pub(super) async fn probe_sdk_catalog(
+        self: &Arc<Self>,
+        c: &Conversation,
+    ) -> anyhow::Result<Value> {
         let probe = Conversation {
             id: String::new(),
             shared: false,
@@ -292,7 +324,11 @@ impl Claude {
     }
 
     /// 后台重新探测过期的目录；通过 `InflightRefreshTracker` RAII 单飞去重，失败保留旧结果，下次使用时再试。
-    pub(super) fn refresh_sdk_catalog_in_background(self: &Arc<Self>, c: &Conversation, key: String) {
+    pub(super) fn refresh_sdk_catalog_in_background(
+        self: &Arc<Self>,
+        c: &Conversation,
+        key: String,
+    ) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -359,8 +395,17 @@ impl Claude {
         shared_catalog: Option<Value>,
         attach: bool,
     ) -> anyhow::Result<Arc<Process>> {
-        self.launch_io_with_epoch(c, stdin, stdout, stderr, guard, shared_catalog, attach, None)
-            .await
+        self.launch_io_with_epoch(
+            c,
+            stdin,
+            stdout,
+            stderr,
+            guard,
+            shared_catalog,
+            attach,
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -616,10 +661,11 @@ impl Claude {
             // 三层 SWR：经统一 `catalog_store` 查 L1 -> 查 L2 持久化盘（内部自动带 epoch 校验与精确剩余新鲜期）。
             let hit = match self.catalog_store.get_any(&key).await {
                 Some(entry) => Some(entry),
-                None => self
-                    .catalog_store
-                    .restore_from_disk(&key, |record| record.models)
-                    .await,
+                None => {
+                    self.catalog_store
+                        .restore_from_disk(&key, |record| record.models)
+                        .await
+                }
             };
             if let Some((data, fresh)) = hit {
                 if !fresh {
@@ -643,7 +689,11 @@ impl Claude {
         self.model_visibility(&key, data).await
     }
 
-    pub(super) async fn model_visibility(&self, instance: &str, catalog: Value) -> anyhow::Result<Value> {
+    pub(super) async fn model_visibility(
+        &self,
+        instance: &str,
+        catalog: Value,
+    ) -> anyhow::Result<Value> {
         // 仅在目标 Claude 实例当前原生配置确为 API 模式时叠加 apiModels 显示名，
         // 切回账号登录后即使残留旧 apiModels 偏好也不覆盖账号原生目录。
         let environments = crate::preferences::detect(&self.directory, false).await;
@@ -717,7 +767,9 @@ impl Claude {
     ) -> anyhow::Result<Value> {
         if Self::is_subagent_id(id) {
             let catalog = self.subagent_models(id).await?;
-            return self.model_visibility(&self.instance_id(id).await?, catalog).await;
+            return self
+                .model_visibility(&self.instance_id(id).await?, catalog)
+                .await;
         }
         let c = self.conversation(id).await?;
         let key = c.config.instance_id();
@@ -778,10 +830,13 @@ impl Claude {
                 })
                 .into_iter()
                 .collect();
-            return self.model_visibility(&key,
-                json!({"ok":true,"backend":"claude","data":rows,"catalogComplete":false,
+            return self
+                .model_visibility(
+                    &key,
+                    json!({"ok":true,"backend":"claude","data":rows,"catalogComplete":false,
                 "defaultModel":c.model,"defaultReasoningEffort":c.effort}),
-            ).await;
+                )
+                .await;
         }
         // 历史与新建共用同一实例目录及默认值，当前模型/等级仍由各会话自身保存。
         self.models_in(c.config.clone(), &c.cwd, force).await
@@ -820,11 +875,7 @@ impl Claude {
             let mut result = tokio::time::timeout(
                 Duration::from_secs(15),
                 tokio::task::spawn_blocking(move || {
-                    local::trust::inspect_or_confirm(
-                        &cwd_owned,
-                        managed,
-                        expected_owned.as_deref(),
-                    )
+                    local::trust::inspect_or_confirm(&cwd_owned, managed, expected_owned.as_deref())
                 }),
             )
             .await
@@ -1000,8 +1051,15 @@ impl Claude {
         )
     }
 
-    pub(super) async fn ingest(&self, id: &str, generation: &str, mut frame: Value) -> anyhow::Result<()> {
-        if self.deletions.confirmed_thread(id) { return Ok(()); }
+    pub(super) async fn ingest(
+        &self,
+        id: &str,
+        generation: &str,
+        mut frame: Value,
+    ) -> anyhow::Result<()> {
+        if self.deletions.confirmed_thread(id) {
+            return Ok(());
+        }
         if id.is_empty() {
             return Ok(());
         } // 模型能力探测没有用户会话，不产生列表记录。
@@ -1188,8 +1246,15 @@ impl Claude {
         Ok(())
     }
 
-    pub(super) async fn ingest_shared(&self, id: &str, generation: &str, frame: &Value) -> anyhow::Result<()> {
-        if self.deletions.confirmed_thread(id) { return Ok(()); }
+    pub(super) async fn ingest_shared(
+        &self,
+        id: &str,
+        generation: &str,
+        frame: &Value,
+    ) -> anyhow::Result<()> {
+        if self.deletions.confirmed_thread(id) {
+            return Ok(());
+        }
         let initialization = {
             let processes = self.processes.lock().await;
             let Some(process) = processes
@@ -1212,7 +1277,9 @@ impl Claude {
         mut initialization: Value,
         track_unread: bool,
     ) -> anyhow::Result<()> {
-        if self.deletions.confirmed_thread(id) { return Ok(()); }
+        if self.deletions.confirmed_thread(id) {
+            return Ok(());
+        }
         // 用户要求重连及配置变化后容量同步更新；只使用本代 WSL 桥接报告，空配置也明确清除旧值，不能串到其他模型/环境。
         if let Some(context) = frame.get("context_configuration") {
             initialization["contextConfiguration"] = context.clone();
@@ -1235,7 +1302,8 @@ impl Claude {
         // 持锁期间只做与当前会话状态相关的合并，其他请求不再排在整段投影之后。
         let native_clients: BTreeMap<String, String> =
             serde_json::from_value(frame["clients"].clone())?;
-        let (mut projected, anchor, completed_replies) = project_anchored_history(frame, generation);
+        let (mut projected, anchor, completed_replies) =
+            project_anchored_history(frame, generation);
         subagents::decorate_turns(id, &mut projected);
         let update = self
             .change_lazy(|saved| {
@@ -1552,7 +1620,9 @@ impl Claude {
         if needs_compaction_restore && let Some(service) = self.weak.upgrade() {
             let thread_id = id.to_owned();
             tokio::spawn(async move {
-                service.restore_compaction_model_background(&thread_id).await;
+                service
+                    .restore_compaction_model_background(&thread_id)
+                    .await;
             });
         }
         Ok(())
@@ -1638,19 +1708,16 @@ impl Claude {
         interrupted: bool,
         generation: Option<&str>,
     ) -> anyhow::Result<()> {
-        if self.deletions.confirmed_thread(id) { return Ok(()); }
+        if self.deletions.confirmed_thread(id) {
+            return Ok(());
+        }
         if id.is_empty() {
             return Ok(());
         }
-        if !self
-            .saved
-            .read_snapshot()
-            .get(id)
-            .is_some_and(|c| {
-                c.active()
-                    && generation.is_none_or(|g| c.turns.last().is_some_and(|t| t["_process"] == g))
-            })
-        {
+        if !self.saved.read_snapshot().get(id).is_some_and(|c| {
+            c.active()
+                && generation.is_none_or(|g| c.turns.last().is_some_and(|t| t["_process"] == g))
+        }) {
             return Ok(());
         }
         let turn = self

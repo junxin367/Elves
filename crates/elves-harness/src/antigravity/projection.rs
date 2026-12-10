@@ -17,8 +17,7 @@ pub(crate) fn normalize_acp_cwd(raw: &str, is_wsl: bool) -> String {
     if trimmed.is_empty() || trimmed.contains('\0') {
         return String::new();
     }
-    let has_file_scheme =
-        trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://");
+    let has_file_scheme = trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://");
     let has_encoded_drive = trimmed.len() >= 5
         && trimmed.as_bytes()[0] == b'/'
         && trimmed.as_bytes()[1].is_ascii_alphabetic()
@@ -33,13 +32,12 @@ pub(crate) fn normalize_acp_cwd(raw: &str, is_wsl: bool) -> String {
             return trimmed.to_owned();
         }
         let after_scheme = &trimmed[7..];
-        let path_part = if after_scheme.len() >= 10
-            && after_scheme[..10].eq_ignore_ascii_case("localhost/")
-        {
-            &after_scheme[9..]
-        } else {
-            after_scheme
-        };
+        let path_part =
+            if after_scheme.len() >= 10 && after_scheme[..10].eq_ignore_ascii_case("localhost/") {
+                &after_scheme[9..]
+            } else {
+                after_scheme
+            };
         let decoded = percent_decode(path_part);
         return if decoded.contains('\0') {
             String::new()
@@ -52,8 +50,7 @@ pub(crate) fn normalize_acp_cwd(raw: &str, is_wsl: bool) -> String {
         let after_scheme = &trimmed[7..];
         let (unc_host, path_part) = if let Some(rest) = after_scheme.strip_prefix('/') {
             (None, rest)
-        } else if after_scheme.len() >= 10
-            && after_scheme[..10].eq_ignore_ascii_case("localhost/")
+        } else if after_scheme.len() >= 10 && after_scheme[..10].eq_ignore_ascii_case("localhost/")
         {
             (None, &after_scheme[10..])
         } else if let Some((host, rest)) = after_scheme.split_once('/')
@@ -155,8 +152,7 @@ pub(crate) fn normalize_acp_file_path(raw: &str) -> String {
                 return format!("{drive}{tail}");
             }
             return format!("/{rest}");
-        } else if after_scheme.len() >= 10
-            && after_scheme[..10].eq_ignore_ascii_case("localhost/")
+        } else if after_scheme.len() >= 10 && after_scheme[..10].eq_ignore_ascii_case("localhost/")
         {
             let rest = &after_scheme[10..];
             if rest.len() >= 2
@@ -254,7 +250,10 @@ pub(crate) fn parse_cli_semver(raw: &str) -> Option<(u64, u64, u64)> {
         let mut parts = core.split('.');
         let major = parts.next()?.parse::<u64>().ok();
         let minor = parts.next().and_then(|p| p.parse::<u64>().ok());
-        let patch = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+        let patch = parts
+            .next()
+            .and_then(|p| p.parse::<u64>().ok())
+            .unwrap_or(0);
         if let (Some(maj), Some(min)) = (major, minor) {
             return Some((maj, min, patch));
         }
@@ -330,15 +329,15 @@ pub(crate) fn normalize_models_from_setup(setup: &Value) -> Value {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let model_opt = config_options.iter().find(|opt| {
-        opt["id"] == "model" || opt["category"] == "model"
-    });
-    let thought_opt = config_options.iter().find(|opt| {
-        opt["category"] == "thought_level" || opt["id"] == "thought_level"
-    });
-    let mode_opt = config_options.iter().find(|opt| {
-        opt["category"] == "mode" || opt["id"] == "mode"
-    });
+    let model_opt = config_options
+        .iter()
+        .find(|opt| opt["id"] == "model" || opt["category"] == "model");
+    let thought_opt = config_options
+        .iter()
+        .find(|opt| opt["category"] == "thought_level" || opt["id"] == "thought_level");
+    let mode_opt = config_options
+        .iter()
+        .find(|opt| opt["category"] == "mode" || opt["id"] == "mode");
 
     let global_efforts: Vec<String> = thought_opt
         .map(extract_select_option_values)
@@ -511,10 +510,7 @@ pub(crate) struct BuiltPrompt {
 }
 
 /// 快速校验 Antigravity 输入载荷（用于排队编辑与 `/rewind` 前置核验，避免提前执行耗时图片压缩）。
-pub(crate) fn validate_prompt_inputs(
-    payload: &Value,
-    supports_image: bool,
-) -> anyhow::Result<()> {
+pub(crate) fn validate_prompt_inputs(payload: &Value, supports_image: bool) -> anyhow::Result<()> {
     validate_prompt_inputs_with_caps(
         payload,
         PromptCapabilities {
@@ -578,17 +574,32 @@ fn plan_prompt_media<'a>(
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(0);
         let Some(transport) = super::media::transport_for_non_image_mime(mime) else {
-            return Err(ApiError::new(409, "该外部消息包含不受支持的多模态附件，无法保留编辑").into());
+            return Err(
+                ApiError::new(409, "该外部消息包含不受支持的多模态附件，无法保留编辑").into(),
+            );
         };
         if !super::media::capability_allows(caps, transport) {
-            return Err(ApiError::new(409, "当前 Antigravity ACP 实例未宣告该外部媒体所需的输入能力，已取消编辑以避免丢失附件").into());
+            return Err(ApiError::new(
+                409,
+                "当前 Antigravity ACP 实例未宣告该外部媒体所需的输入能力，已取消编辑以避免丢失附件",
+            )
+            .into());
         }
-        if data.is_empty() || byte_len == 0 || byte_len > super::media::ANTIGRAVITY_MAX_MEDIA_BYTES {
-            return Err(ApiError::new(409, "该外部消息附带的多模态附件体积无效或超过 20 MiB 上限，已取消编辑以避免丢失附件").into());
+        if data.is_empty() || byte_len == 0 || byte_len > super::media::ANTIGRAVITY_MAX_MEDIA_BYTES
+        {
+            return Err(ApiError::new(
+                409,
+                "该外部消息附带的多模态附件体积无效或超过 20 MiB 上限，已取消编辑以避免丢失附件",
+            )
+            .into());
         }
         external_total_bytes = external_total_bytes.saturating_add(byte_len);
         if external_total_bytes > super::media::ANTIGRAVITY_MAX_TOTAL_MEDIA_BYTES {
-            return Err(ApiError::new(409, "该外部消息附带的多模态附件总大小超过 30 MiB 上限，已取消编辑以避免丢失附件").into());
+            return Err(ApiError::new(
+                409,
+                "该外部消息附带的多模态附件总大小超过 30 MiB 上限，已取消编辑以避免丢失附件",
+            )
+            .into());
         }
         external_media.push(PlannedExternalMedia {
             transport,
@@ -605,7 +616,11 @@ fn plan_prompt_media<'a>(
             super::media::ANTIGRAVITY_MAX_TOTAL_MEDIA_BYTES.saturating_sub(external_total_bytes);
         let min_needed = images.len().saturating_mul(MIN_ADAPTED_IMAGE_BYTES);
         if remaining_for_images < min_needed {
-            return Err(ApiError::new(409, "该外部消息附带的图片与多模态媒体合计超过 30 MiB 上限，已取消编辑以避免丢失附件").into());
+            return Err(ApiError::new(
+                409,
+                "该外部消息附带的图片与多模态媒体合计超过 30 MiB 上限，已取消编辑以避免丢失附件",
+            )
+            .into());
         }
         let default_budget = crate::image_adapter::per_image_budget(
             crate::image_adapter::ImageTarget::Antigravity,
@@ -654,7 +669,8 @@ pub(crate) fn external_media_metadata_from_payload(payload: &Value) -> Vec<Value
                 "mimeType": mime,
                 "fileName": file_name,
             });
-            if let Some(source_native) = entry["sourceNativeId"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(source_native) = entry["sourceNativeId"].as_str().filter(|s| !s.is_empty())
+            {
                 item["sourceNativeId"] = json!(source_native);
             }
             Some(item)
@@ -730,7 +746,12 @@ pub(crate) fn build_prompt_for_dispatch(
     let all_file_paths: Vec<String> = plan
         .files
         .iter()
-        .filter_map(|f| f["path"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+        .filter_map(|f| {
+            f["path"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
         .collect();
     // 若 `payload["prompt"]` 末尾已由 `input_files::append_paths` 拼接了本次全部文件路径，先剥离以得到纯净用户正文，
     // 随后仅将真正回退到本地路径的文件重新拼回，避免直传媒体在正文中重复附带路径诱发模型额外 `read_file`。
@@ -827,8 +848,12 @@ pub(crate) fn build_prompt_blocks(
     payload: &Value,
     supports_image: bool,
 ) -> anyhow::Result<Vec<Value>> {
-    build_prompt_for_dispatch(None, payload, PromptCapabilities::image_only(supports_image))
-        .map(|built| built.blocks)
+    build_prompt_for_dispatch(
+        None,
+        payload,
+        PromptCapabilities::image_only(supports_image),
+    )
+    .map(|built| built.blocks)
 }
 
 pub(crate) async fn build_prompt_for_dispatch_async(
@@ -859,11 +884,7 @@ pub(crate) struct UpdateEffect {
 }
 
 /// 将单条 ACP `session/update` 通知投影到当前 Elves `turn` 中。
-pub(crate) fn apply_session_update(
-    turn: &mut Value,
-    update: &Value,
-    now_ms: u64,
-) -> UpdateEffect {
+pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64) -> UpdateEffect {
     let mut effect = UpdateEffect::default();
     let kind = update["sessionUpdate"].as_str().unwrap_or("");
     // 1.5.28+ `agy acp` 在 `agent_message_chunk` / `agent_thought_chunk` 上附带 step 级 `messageId`（如 `step-12`），
@@ -891,7 +912,9 @@ pub(crate) fn apply_session_update(
                 let skip_timestamps = turn["_agyReplayedWithoutTimestamps"] == true;
                 let items = ensure_items_array(turn);
                 let end = timeline_end(items);
-                effect.closed_items.extend(close_in_progress_text_items(&mut items[..end]));
+                effect
+                    .closed_items
+                    .extend(close_in_progress_text_items(&mut items[..end]));
                 let mut item = json!({
                     "id": next_projected_item_id(items, "agy-error-"),
                     "type": "error",
@@ -925,7 +948,9 @@ pub(crate) fn apply_session_update(
                 last["text"] = json!(current);
                 effect.changed_items.push(last.clone());
             } else {
-                effect.closed_items.extend(close_in_progress_text_items(&mut items[..end]));
+                effect
+                    .closed_items
+                    .extend(close_in_progress_text_items(&mut items[..end]));
                 let item_id = next_projected_item_id(items, "agy-msg-");
                 let item = json!({
                     "id": item_id,
@@ -967,7 +992,9 @@ pub(crate) fn apply_session_update(
                 last["content"] = json!([current]);
                 effect.changed_items.push(last.clone());
             } else {
-                effect.closed_items.extend(close_in_progress_text_items(&mut items[..end]));
+                effect
+                    .closed_items
+                    .extend(close_in_progress_text_items(&mut items[..end]));
                 let item_id = next_projected_item_id(items, "agy-thought-");
                 let item = json!({
                     "id": item_id,
@@ -988,20 +1015,29 @@ pub(crate) fn apply_session_update(
             // 只用新工具调用切开输出区间；后台工具迟到的完成更新不能截断正在生成的新回复。
             // 用户要求「生成耗时」包含工具参数输出；这里不是请求速度的分母。非终态新 tool_call 到达时工具尚未执行，
             // 若本步已有首个流式分片则先将尾边界推进到 now_ms 再封口；直接终态的 tool_call_update 只封口不延长，绝不混入工具执行耗时。
-            if !turn["items"].as_array().into_iter().flatten().any(|item| item["id"] == format!("agy-tool-{tool_call_id}")) {
+            if !turn["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|item| item["id"] == format!("agy-tool-{tool_call_id}"))
+            {
                 let terminal = matches!(
                     update["status"].as_str(),
                     Some("completed" | "failed" | "cancelled" | "canceled" | "declined" | "denied")
                 );
                 if kind == "tool_call" && !terminal && now_ms > 0 {
-                    crate::generation_metrics::update_turn(turn, |timing| timing.end_at_tool_dispatch(now_ms));
+                    crate::generation_metrics::update_turn(turn, |timing| {
+                        timing.end_at_tool_dispatch(now_ms)
+                    });
                 } else {
                     crate::generation_metrics::update_turn(turn, |timing| timing.boundary());
                 }
             }
             let items = ensure_items_array(turn);
             let end = timeline_end(items);
-            effect.closed_items.extend(close_in_progress_text_items(&mut items[..end]));
+            effect
+                .closed_items
+                .extend(close_in_progress_text_items(&mut items[..end]));
             let item_id = format!("agy-tool-{tool_call_id}");
             let existing_idx = items.iter().position(|item| item["id"] == item_id);
             let existing = existing_idx.and_then(|idx| items.get(idx)).cloned();
@@ -1027,7 +1063,9 @@ pub(crate) fn apply_session_update(
                 // 若提交答复时曾插入过临时兜底项（agy-question-reply-*），原生 ask_question 完成到达后
                 // 仅按严格题干序列精准匹配并替换对应单条兜底项；绝不按题数盲删，避免误删同轮更早的其它问答。
                 if projected["questionAnswers"].is_array() {
-                    if let Some(fallback_idx) = find_matching_agy_question_fallback(items, &projected) {
+                    if let Some(fallback_idx) =
+                        find_matching_agy_question_fallback(items, &projected)
+                    {
                         if existing_idx.is_none() {
                             items[fallback_idx] = projected.clone();
                             replaced_fallback_in_place = true;
@@ -1112,7 +1150,11 @@ pub(crate) fn apply_session_update(
             }
         }
         "session_info_update" => {
-            if let Some(title) = update["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(title) = update["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 effect.title_updated = Some(title.to_owned());
             }
         }
@@ -1168,21 +1210,29 @@ pub(crate) fn apply_session_update_in_cooldown(
                 return apply_session_update(turn, update, now_ms);
             }
             let items = ensure_items_array(turn);
-            if items.last().is_some_and(|item| item["type"] == "agentMessage") {
+            if items
+                .last()
+                .is_some_and(|item| item["type"] == "agentMessage")
+            {
                 let last = items.last_mut().unwrap();
                 let mut current = last["text"].as_str().unwrap_or("").to_owned();
                 current.push_str(&text);
                 last["text"] = json!(current);
                 last["status"] = json!("completed");
                 if last["sentAtMs"].is_null() {
-                    let ts = last["startedAtMs"].as_u64().filter(|&v| v > 0).unwrap_or(now_ms);
+                    let ts = last["startedAtMs"]
+                        .as_u64()
+                        .filter(|&v| v > 0)
+                        .unwrap_or(now_ms);
                     if ts > 0 {
                         last["sentAtMs"] = json!(ts);
                     }
                 }
                 effect.changed_items.push(last.clone());
             } else {
-                effect.closed_items.extend(close_in_progress_text_items(items));
+                effect
+                    .closed_items
+                    .extend(close_in_progress_text_items(items));
                 let item_id = format!("agy-msg-{}", items.len() + 1);
                 let mut item = json!({
                     "id": item_id,
@@ -1218,7 +1268,9 @@ pub(crate) fn apply_session_update_in_cooldown(
                 last["status"] = json!("completed");
                 effect.changed_items.push(last.clone());
             } else {
-                effect.closed_items.extend(close_in_progress_text_items(items));
+                effect
+                    .closed_items
+                    .extend(close_in_progress_text_items(items));
                 let item_id = format!("agy-thought-{}", items.len() + 1);
                 let item = json!({
                     "id": item_id,
@@ -1426,7 +1478,11 @@ fn resolve_acp_tool_name(
     title: &str,
     raw_input: &Value,
 ) -> String {
-    if let Some(name) = update["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(name) = update["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return name.to_owned();
     }
     if let Some(rest) = title.strip_prefix("Run ").map(str::trim)
@@ -1514,7 +1570,11 @@ fn extract_web_search_query(raw_input: &Value, title: &str, existing: Option<&Va
         return q.to_owned();
     }
     if let Some(q) = existing
-        .and_then(|e| e["query"].as_str().or_else(|| e["action"]["query"].as_str()))
+        .and_then(|e| {
+            e["query"]
+                .as_str()
+                .or_else(|| e["action"]["query"].as_str())
+        })
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
@@ -1534,12 +1594,20 @@ fn project_tool_call(
     let kind = update["kind"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .or_else(|| existing.and_then(|e| e["_acpKind"].as_str()).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            existing
+                .and_then(|e| e["_acpKind"].as_str())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("other");
     let title = update["title"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .or_else(|| existing.and_then(|e| e["_acpTitle"].as_str()).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            existing
+                .and_then(|e| e["_acpTitle"].as_str())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("工具调用");
     let status = normalize_tool_status(
         update["status"].as_str(),
@@ -1583,8 +1651,16 @@ fn project_tool_call(
     } else {
         extract_tool_diffs(
             &update["content"],
-            if kind == "edit" { &update["locations"] } else { &Value::Null },
-            if kind == "edit" { &raw_input } else { &Value::Null },
+            if kind == "edit" {
+                &update["locations"]
+            } else {
+                &Value::Null
+            },
+            if kind == "edit" {
+                &raw_input
+            } else {
+                &Value::Null
+            },
             &tool_name,
         )
     };
@@ -1654,8 +1730,8 @@ fn project_tool_call(
     }
 
     // 编辑类调用失败或中断时未实际落盘：对齐 Claude 投影，降级为通用工具卡片保留原生报错原文，不混入已编辑文件。
-    let edit_terminal_error = (kind == "edit" || !diff_changes.is_empty())
-        && matches!(status, "failed" | "interrupted");
+    let edit_terminal_error =
+        (kind == "edit" || !diff_changes.is_empty()) && matches!(status, "failed" | "interrupted");
     if (kind == "edit" || !diff_changes.is_empty()) && !edit_terminal_error {
         let existing_changes = existing
             .and_then(|e| e["changes"].as_array().cloned())
@@ -1704,7 +1780,12 @@ fn project_tool_call(
     }
     if matches!(
         tool_name.as_str(),
-        "read_file" | "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" | "write_to_file"
+        "read_file"
+            | "edit_file"
+            | "write_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_to_file"
     ) && let Some(raw_path) = arguments["Path"]
         .as_str()
         .or_else(|| arguments["TargetFile"].as_str())
@@ -1748,7 +1829,11 @@ fn project_tool_call(
         content_text
     } else if let Some(text) = raw_output.as_str() {
         text.to_owned()
-    } else if !raw_output.is_null() && !raw_output.as_object().is_some_and(serde_json::Map::is_empty) {
+    } else if !raw_output.is_null()
+        && !raw_output
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+    {
         serde_json::to_string_pretty(&raw_output).unwrap_or_default()
     } else {
         existing
@@ -1855,9 +1940,11 @@ fn project_tool_call(
     }
     // 用户要求父轮交回控制权但原生定时等待不被回收。仅 ACP 明确确认登记才保护；
     // 轮次统一收尾生成的 completed 或单纯收到工具参数均不是登记回执。
-    if item["tool"] == "schedule" && (update["status"] == "completed"
-        || existing.is_some_and(|old| old["_agyTimerAccepted"] == true))
-        && !matches!(status, "failed" | "interrupted") {
+    if item["tool"] == "schedule"
+        && (update["status"] == "completed"
+            || existing.is_some_and(|old| old["_agyTimerAccepted"] == true))
+        && !matches!(status, "failed" | "interrupted")
+    {
         item["_agyTimerAccepted"] = json!(true);
     }
     let prev_confirmed_answers = existing
@@ -1907,7 +1994,12 @@ pub(crate) fn extract_question_titles_from_args(args: &Value) -> Vec<String> {
     };
     parsed
         .iter()
-        .filter_map(|q| q["question"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .filter_map(|q| {
+            q["question"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -1960,7 +2052,11 @@ fn find_matching_agy_question_fallback(items: &[Value], projected: &Value) -> Op
 #[cfg(test)]
 mod attachment_tests;
 
-fn extract_command_output(raw_output: &Value, content_text: &str, existing: Option<&Value>) -> String {
+fn extract_command_output(
+    raw_output: &Value,
+    content_text: &str,
+    existing: Option<&Value>,
+) -> String {
     if let Some(text) = raw_output["combinedOutput"]
         .as_str()
         .or_else(|| raw_output["combined_output"].as_str())
@@ -2048,7 +2144,11 @@ fn extract_tool_content_items(
     if let Some(text) = raw_output.as_str().filter(|s| !s.is_empty()) {
         return vec![json!({ "type": "text", "text": text })];
     }
-    if !raw_output.is_null() && !raw_output.as_object().is_some_and(serde_json::Map::is_empty) {
+    if !raw_output.is_null()
+        && !raw_output
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+    {
         let pretty = serde_json::to_string_pretty(raw_output).unwrap_or_default();
         if !pretty.is_empty() {
             return vec![json!({ "type": "text", "text": pretty })];
@@ -2078,7 +2178,10 @@ fn extract_tool_content_text(content: &Value) -> String {
         } else {
             entry
         };
-        if matches!(block["type"].as_str(), Some("resource" | "embedded_resource")) {
+        if matches!(
+            block["type"].as_str(),
+            Some("resource" | "embedded_resource")
+        ) {
             if let Some(text) = block["resource"]["text"].as_str().filter(|s| !s.is_empty()) {
                 parts.push(text.to_owned());
             }
@@ -2224,7 +2327,8 @@ fn extract_tool_diffs(
                 let new_lines_len = split_diff_lines(new_text).0.len();
                 let next_old_base = 1usize.saturating_add(old_lines_len).saturating_add(1);
                 let line_delta = new_lines_len as isize - old_lines_len as isize;
-                update_index_by_path.insert(path, (idx, initial_overflow, next_old_base, line_delta));
+                update_index_by_path
+                    .insert(path, (idx, initial_overflow, next_old_base, line_delta));
             }
         }
     }
@@ -2358,7 +2462,10 @@ pub(crate) fn build_changes_from_tool_input(tool_name: &str, input: &Value) -> V
         })];
     }
 
-    if let Some(chunks) = input["ReplacementChunks"].as_array().filter(|arr| !arr.is_empty()) {
+    if let Some(chunks) = input["ReplacementChunks"]
+        .as_array()
+        .filter(|arr| !arr.is_empty())
+    {
         let mut hunks = Vec::new();
         let mut overflowed = false;
         let mut line_delta: isize = 0;
@@ -2722,7 +2829,10 @@ fn build_unified_diff_with_starts_checked(
 pub(crate) fn has_native_goal_command(commands: &[Value]) -> bool {
     let mut goal_count = 0usize;
     for cmd in commands {
-        let Some(name) = cmd["name"].as_str().map(|s| s.trim().trim_start_matches('/')) else {
+        let Some(name) = cmd["name"]
+            .as_str()
+            .map(|s| s.trim().trim_start_matches('/'))
+        else {
             continue;
         };
         if name.eq_ignore_ascii_case("goal") {
@@ -2775,12 +2885,12 @@ pub(crate) fn normalize_usage_update(value: &Value) -> Option<Value> {
     let thought = value["thoughtTokens"]
         .as_u64()
         .or_else(|| value["reasoningOutputTokens"].as_u64());
-    let total = used
-        .or_else(|| value["totalTokens"].as_u64())
-        .or_else(|| match (input, cached, output) {
-            (Some(i), Some(c), Some(o)) => i.checked_add(c)?.checked_add(o),
-            _ => None,
-        });
+    let total =
+        used.or_else(|| value["totalTokens"].as_u64())
+            .or_else(|| match (input, cached, output) {
+                (Some(i), Some(c), Some(o)) => i.checked_add(c)?.checked_add(o),
+                _ => None,
+            });
     if total.is_none() && size.is_none() && input.is_none() && output.is_none() {
         return None;
     }
@@ -2802,7 +2912,8 @@ pub(crate) fn normalize_usage_update(value: &Value) -> Option<Value> {
     });
     if let Some(window) = size.filter(|&w| w > 0) {
         usage["modelContextWindow"] = json!(window);
-        usage["modelContextWindowSource"] = json!({"kind": "native", "key": "acp.usage_update.size"});
+        usage["modelContextWindowSource"] =
+            json!({"kind": "native", "key": "acp.usage_update.size"});
     }
     Some(usage)
 }
@@ -2827,7 +2938,8 @@ pub(crate) fn normalize_context_usage_from_prompt(value: &Value) -> Option<Value
     });
     if let Some(window) = window {
         usage["modelContextWindow"] = json!(window);
-        usage["modelContextWindowSource"] = json!({"kind": "native", "key": "acp.usage_update.size"});
+        usage["modelContextWindowSource"] =
+            json!({"kind": "native", "key": "acp.usage_update.size"});
     }
     Some(usage)
 }
@@ -2850,21 +2962,31 @@ pub(crate) fn merge_token_usage(existing: &Value, incoming: &Value, fallback_mod
         merged["modelContextWindowSource"]["model"] = json!(fallback_model);
     }
     if !merged["modelContextWindow"].is_u64() {
-        if existing["modelContextWindow"].as_u64().is_some_and(|w| w > 0) {
+        if existing["modelContextWindow"]
+            .as_u64()
+            .is_some_and(|w| w > 0)
+        {
             merged["modelContextWindow"] = existing["modelContextWindow"].clone();
             if !existing["modelContextWindowSource"].is_null() {
                 merged["modelContextWindowSource"] = existing["modelContextWindowSource"].clone();
             }
-        } else if let Some(window) = super::local_store::known_antigravity_context_window(fallback_model) {
+        } else if let Some(window) =
+            super::local_store::known_antigravity_context_window(fallback_model)
+        {
             merged["modelContextWindow"] = json!(window);
-            merged["modelContextWindowSource"] = json!({"kind": "model-default", "key": fallback_model});
+            merged["modelContextWindowSource"] =
+                json!({"kind": "model-default", "key": fallback_model});
         }
     } else if merged["modelContextWindowSource"]["kind"] == "model-default"
         && existing["modelContextWindowSource"]["kind"] == "native"
-        && existing["modelContextWindow"].as_u64().is_some_and(|w| w > 0)
+        && existing["modelContextWindow"]
+            .as_u64()
+            .is_some_and(|w| w > 0)
         && native_window_matches_model(
             &existing["modelContextWindowSource"],
-            merged["modelContextWindowSource"]["key"].as_str().unwrap_or(fallback_model),
+            merged["modelContextWindowSource"]["key"]
+                .as_str()
+                .unwrap_or(fallback_model),
         )
     {
         // 用户要求（2026-12-07）：agy Claude 执行中 ACP 实测 1M，空闲后本地转录同步曾用默认表 200k 覆盖。
@@ -2884,7 +3006,10 @@ pub(crate) fn merge_token_usage(existing: &Value, incoming: &Value, fallback_mod
 /// 判断原生容量来源是否属于指定模型（忽略大小写与 `-high` 等思考深度后缀）；
 /// 旧版本持久化的原生来源未记录模型时视为同一模型，优先保留实测值。
 fn native_window_matches_model(native_source: &Value, model: &str) -> bool {
-    let Some(native_model) = native_source["model"].as_str().filter(|m| !m.trim().is_empty()) else {
+    let Some(native_model) = native_source["model"]
+        .as_str()
+        .filter(|m| !m.trim().is_empty())
+    else {
         return true;
     };
     let base = |m: &str| super::local_store::split_model_effort(&m.trim().to_ascii_lowercase()).0;
@@ -3023,7 +3148,10 @@ pub(crate) fn map_permission_request(
     if options.iter().any(|(_, kind, _)| kind == "allow_always") {
         decisions.push("acceptForSession");
     }
-    if options.iter().any(|(_, kind, _)| kind.starts_with("reject")) {
+    if options
+        .iter()
+        .any(|(_, kind, _)| kind.starts_with("reject"))
+    {
         decisions.push("decline");
     }
     decisions.push("cancel");
@@ -3118,7 +3246,11 @@ pub(crate) fn build_permission_response(
 ) -> Value {
     if mapped.is_user_input && action == "answer" {
         // 共享前端与 Claude 一致以 response.answers 提交；ACP 选项提问不支持任意自由文本。
-        let answers = payload.get("response").unwrap_or(payload).get("answers").unwrap_or(&Value::Null);
+        let answers = payload
+            .get("response")
+            .unwrap_or(payload)
+            .get("answers")
+            .unwrap_or(&Value::Null);
         let selected_val = answers
             .get(&mapped.tool_call_id)
             .and_then(|entry| {
@@ -3438,7 +3570,9 @@ pub(crate) fn compute_session_metrics_with_passive(
                 .as_u64()
                 .or_else(|| u["cachedInputTokens"].as_u64());
             has_turn_usage = true;
-            let add = |sum: Option<u64>, value: Option<u64>| sum.zip(value).and_then(|(s,v)|s.checked_add(v));
+            let add = |sum: Option<u64>, value: Option<u64>| {
+                sum.zip(value).and_then(|(s, v)| s.checked_add(v))
+            };
             cumulative_total = add(cumulative_total, super::transcript_metrics::total(u));
             total_input = add(total_input, step_in);
             total_output = add(total_output, u["outputTokens"].as_u64());
@@ -3447,7 +3581,8 @@ pub(crate) fn compute_session_metrics_with_passive(
             if session_billing_complete
                 && u["billingComplete"] != false
                 && let Some(items) = u["billingParts"].as_array()
-                && session_billing_parts.len() + items.len() <= crate::session_metrics_cost::MAX_PARTS
+                && session_billing_parts.len() + items.len()
+                    <= crate::session_metrics_cost::MAX_PARTS
             {
                 session_billing_parts.extend(items.iter().cloned());
             } else {
@@ -3494,7 +3629,7 @@ pub(crate) fn compute_session_metrics_with_passive(
         metrics["inputTokens"] = json!(turn_in);
         metrics["outputTokens"] = json!(turn_out);
         metrics["cachedInputTokens"] = json!(turn_cached);
-        if let Some((input,cached)) = turn_in.zip(turn_cached).filter(|(i,c)| *i > 0 && c <= i) {
+        if let Some((input, cached)) = turn_in.zip(turn_cached).filter(|(i, c)| *i > 0 && c <= i) {
             metrics["cacheHitRate"] = json!(cached as f64 / input as f64);
         }
     }
@@ -3503,11 +3638,18 @@ pub(crate) fn compute_session_metrics_with_passive(
         .as_u64()
         .or_else(|| turn["createdAt"].as_u64())
         .filter(|&t| t > 0);
-    let historical = turn["_nativeRequestTimestamps"] == true
-        || turn_id.starts_with("agy-local-turn-");
-    let first_ms = turn["firstTokenAtMs"].as_u64().filter(|&t| t > 0 && !historical);
-    let observed = last_usage.and_then(|u| u["lastResponseObservedAtMs"].as_u64()
-        .or_else(|| (u["source"] != "transcript").then(|| u["lastObservedAtMs"].as_u64()).flatten()));
+    let historical =
+        turn["_nativeRequestTimestamps"] == true || turn_id.starts_with("agy-local-turn-");
+    let first_ms = turn["firstTokenAtMs"]
+        .as_u64()
+        .filter(|&t| t > 0 && !historical);
+    let observed = last_usage.and_then(|u| {
+        u["lastResponseObservedAtMs"].as_u64().or_else(|| {
+            (u["source"] != "transcript")
+                .then(|| u["lastObservedAtMs"].as_u64())
+                .flatten()
+        })
+    });
     let completed_ms = turn["turnCompletedAtMs"]
         .as_u64()
         .or_else(|| turn["completedAt"].as_u64())
@@ -3528,7 +3670,9 @@ pub(crate) fn compute_session_metrics_with_passive(
     {
         metrics["firstTokenMs"] = json!(first - start);
     }
-    if let Some((_, started)) = passive_wakeup.filter(|(tid, started)| *tid == turn_id && *started > 0) {
+    if let Some((_, started)) =
+        passive_wakeup.filter(|(tid, started)| *tid == turn_id && *started > 0)
+    {
         // 独占被动唤醒分支：时钟回拨时绝不穿透回唤醒前旧主轮耗时，仅 > 0ms 输出与常规分支一致。
         if now_ms > started {
             metrics["durationMs"] = json!(now_ms - started);
@@ -3583,7 +3727,9 @@ pub(crate) fn compute_session_metrics_with_passive(
 
     if token_usage["modelContextWindow"].is_u64() {
         metrics["modelContextWindow"] = token_usage["modelContextWindow"].clone();
-    } else if let Some(window) = super::local_store::known_antigravity_context_window(fallback_model) {
+    } else if let Some(window) =
+        super::local_store::known_antigravity_context_window(fallback_model)
+    {
         metrics["modelContextWindow"] = json!(window);
     }
     if let Some(usage) = last_usage {
@@ -3592,7 +3738,9 @@ pub(crate) fn compute_session_metrics_with_passive(
         // （缺单次上下文由 session_metrics_cost::part_rate 统一按基础档估算），不再让本轮金额和模型标题置空为“—”；
         // 原生转录覆盖为逐调用 billingParts 后自动切回逐调用精确分档计价。
         if usage["billingComplete"] != false
-            && usage["billingParts"].as_array().is_some_and(|parts| !parts.is_empty())
+            && usage["billingParts"]
+                .as_array()
+                .is_some_and(|parts| !parts.is_empty())
         {
             crate::session_metrics_cost::attach(&mut metrics, usage["billingParts"].clone(), true);
         } else if let Some(part) = super::transcript_metrics::prompt_billing_part(usage) {
@@ -3612,7 +3760,9 @@ pub(crate) fn compute_session_metrics_with_passive(
     );
     if !session_billing_complete && has_turn_usage && cumulative_total.is_some() {
         let mut book = crate::session_metrics_cost::SessionBill::default();
-        let complete = turns.iter().filter_map(|turn| turn.get("_acpUsage").filter(|u| u.is_object()))
+        let complete = turns
+            .iter()
+            .filter_map(|turn| turn.get("_acpUsage").filter(|u| u.is_object()))
             .all(|u| super::transcript_metrics::add_session_bill(&mut book, u).is_some());
         book.attach(&mut metrics, complete);
     }
@@ -3620,9 +3770,7 @@ pub(crate) fn compute_session_metrics_with_passive(
 }
 
 /// 聚合所有 Antigravity 会话中来自 ACP 的累计 Token 用量（按实例维度）。
-pub(crate) fn aggregate_instance_acp_tokens(
-    conversations: &BTreeMap<String, Value>,
-) -> Value {
+pub(crate) fn aggregate_instance_acp_tokens(conversations: &BTreeMap<String, Value>) -> Value {
     let mut sessions = 0u64;
     let mut input = Some(0u64);
     let mut output = Some(0u64);
@@ -3630,10 +3778,17 @@ pub(crate) fn aggregate_instance_acp_tokens(
     let mut thought = Some(0u64);
     for entry in conversations.values() {
         sessions += 1;
-        let totals = entry.get("sessionTokens").filter(|value| value.is_object()).unwrap_or(entry);
+        let totals = entry
+            .get("sessionTokens")
+            .filter(|value| value.is_object())
+            .unwrap_or(entry);
         let add = |sum: Option<u64>, key: &str| {
-            if entry["totalIncomplete"] == true { None }
-            else { sum.zip(totals[key].as_u64()).and_then(|(a,b)| a.checked_add(b)) }
+            if entry["totalIncomplete"] == true {
+                None
+            } else {
+                sum.zip(totals[key].as_u64())
+                    .and_then(|(a, b)| a.checked_add(b))
+            }
         };
         input = add(input, "inputTokens");
         output = add(output, "outputTokens");
@@ -3724,13 +3879,8 @@ mod multimodal_tests {
             "voice.mp3",
             b"ID3\x03\x00\x00\x00\x00\x00\x00frame",
         );
-        let video_path = stage_file_in_state_dir(
-            dir.path(),
-            batch_id,
-            1,
-            "demo.mp4",
-            &make_valid_mp4_bytes(),
-        );
+        let video_path =
+            stage_file_in_state_dir(dir.path(), batch_id, 1, "demo.mp4", &make_valid_mp4_bytes());
         let pdf_path = stage_file_in_state_dir(
             dir.path(),
             batch_id,
@@ -3748,10 +3898,16 @@ mod multimodal_tests {
         );
         let text_path = stage_file_in_state_dir(dir.path(), batch_id, 4, "readme.txt", b"hello");
 
-        let paths: Vec<String> = [&audio_path, &video_path, &pdf_path, &broken_mp4_path, &text_path]
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
+        let paths: Vec<String> = [
+            &audio_path,
+            &video_path,
+            &pdf_path,
+            &broken_mp4_path,
+            &text_path,
+        ]
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
         let mut payload = json!({
             "prompt": "帮我分析这些附件",
             "files": [
@@ -3787,7 +3943,11 @@ mod multimodal_tests {
         assert_eq!(built.blocks[1]["mimeType"], "audio/mpeg");
         assert_eq!(built.blocks[2]["type"], "resource");
         assert_eq!(built.blocks[2]["resource"]["mimeType"], "video/mp4");
-        assert!(built.blocks[2]["resource"]["blob"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            built.blocks[2]["resource"]["blob"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
         assert_eq!(built.blocks[3]["type"], "resource");
         assert_eq!(built.blocks[3]["resource"]["mimeType"], "application/pdf");
 
@@ -3796,7 +3956,10 @@ mod multimodal_tests {
             "type": "userMessage",
             "content": build_user_message_content(built.acp_text.as_deref(), &payload, &built.inline_files),
         });
-        assert!(crate::input_files::project_file_message(dir.path(), &mut user_item));
+        assert!(crate::input_files::project_file_message(
+            dir.path(),
+            &mut user_item
+        ));
         assert_eq!(user_item["displayText"], "帮我分析这些附件");
         assert_eq!(user_item["fileAttachments"].as_array().unwrap().len(), 5);
         let retained = crate::input_files::retain_history_files(
@@ -3814,7 +3977,8 @@ mod multimodal_tests {
             audio: false,
             embedded_context: false,
         };
-        let fallback_built = build_prompt_for_dispatch(Some(dir.path()), &payload, old_caps).unwrap();
+        let fallback_built =
+            build_prompt_for_dispatch(Some(dir.path()), &payload, old_caps).unwrap();
         assert!(fallback_built.inline_files.is_empty());
         assert_eq!(fallback_built.blocks.len(), 1);
         assert_eq!(fallback_built.blocks[0]["type"], "text");
@@ -3968,13 +4132,28 @@ mod multimodal_tests {
         let meta = external_media_metadata_from_payload(&valid);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0]["fileName"], "doc.pdf");
-        assert_eq!(meta[0]["sourceNativeId"], "11111111-2222-4333-8444-555555555555");
+        assert_eq!(
+            meta[0]["sourceNativeId"],
+            "11111111-2222-4333-8444-555555555555"
+        );
 
         // 核验 file:// URI 归一化保留 POSIX 前导 / 与 Windows UNC 前缀，且不破坏盘符路径
-        assert_eq!(normalize_acp_file_path("file:///home/u/.gemini/a.mp4"), "/home/u/.gemini/a.mp4");
-        assert_eq!(normalize_acp_file_path("file:///mnt/c/tmp/%E6%B5%8B%E8%AF%95.pdf"), "/mnt/c/tmp/测试.pdf");
-        assert_eq!(normalize_acp_file_path("file://fileserver/share/clip%201.mp4"), r"\\fileserver\share\clip 1.mp4");
-        assert_eq!(normalize_acp_file_path("file:///C:/tmp/clip.mp4"), r"C:\tmp\clip.mp4");
+        assert_eq!(
+            normalize_acp_file_path("file:///home/u/.gemini/a.mp4"),
+            "/home/u/.gemini/a.mp4"
+        );
+        assert_eq!(
+            normalize_acp_file_path("file:///mnt/c/tmp/%E6%B5%8B%E8%AF%95.pdf"),
+            "/mnt/c/tmp/测试.pdf"
+        );
+        assert_eq!(
+            normalize_acp_file_path("file://fileserver/share/clip%201.mp4"),
+            r"\\fileserver\share\clip 1.mp4"
+        );
+        assert_eq!(
+            normalize_acp_file_path("file:///C:/tmp/clip.mp4"),
+            r"C:\tmp\clip.mp4"
+        );
 
         // 单一真源验证：26 MiB 外部 PDF（拆分 2 个 13 MiB）+ 5 MiB 合法内联 BMP（超出剩余 4 MiB 共享预算），
         // 在 `validate_prompt_inputs_with_caps` 前置校验阶段即被拦下，无需等到派发或不可逆 `/rewind` 之后。

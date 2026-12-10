@@ -43,12 +43,8 @@ fn frontmatter_roundtrip_preserves_unknown_keys_and_crlf() {
     assert_eq!(desc, "old: desc");
     assert!(body.contains("# Heading"));
 
-    let updated = update_skill_md_fields(
-        Some(orig),
-        "new-skill",
-        r"path: C:\new\test #1",
-        "New body",
-    );
+    let updated =
+        update_skill_md_fields(Some(orig), "new-skill", r"path: C:\new\test #1", "New body");
     assert!(updated.contains("\r\n"));
     assert!(updated.contains("author: junes"));
     assert!(updated.contains("allowed-tools:"));
@@ -170,9 +166,18 @@ fn legacy_store_migrates_without_overwriting_agents_skills() {
     let legacy_skills = state_dir.join("skills");
     let agents_skills = dir.path().join(".agents").join("skills");
 
-    let old_only = sample_bundle("---\nname: Old Only\ndescription: From legacy\n---\n\nOld\n", &[]);
-    let old_dup = sample_bundle("---\nname: Old Dup\ndescription: Stale\n---\n\nStale\n", &[]);
-    let fresh_dup = sample_bundle("---\nname: Fresh Dup\ndescription: Newer\n---\n\nFresh\n", &[]);
+    let old_only = sample_bundle(
+        "---\nname: Old Only\ndescription: From legacy\n---\n\nOld\n",
+        &[],
+    );
+    let old_dup = sample_bundle(
+        "---\nname: Old Dup\ndescription: Stale\n---\n\nStale\n",
+        &[],
+    );
+    let fresh_dup = sample_bundle(
+        "---\nname: Fresh Dup\ndescription: Newer\n---\n\nFresh\n",
+        &[],
+    );
 
     super::registry::write_dir_bundle_atomic(&legacy_skills, "old-only", &old_only).unwrap();
     super::registry::write_dir_bundle_atomic(&legacy_skills, "shared", &old_dup).unwrap();
@@ -257,7 +262,8 @@ fn codex_claude_and_antigravity_disabled_overrides_roundtrip() {
         &["other"],
     ));
 
-    let claude_json = "{\n  \"theme\": \"dark\",\n  \"skillOverrides\": {\n    \"demo\": \"off\"\n  }\n}\n";
+    let claude_json =
+        "{\n  \"theme\": \"dark\",\n  \"skillOverrides\": {\n    \"demo\": \"off\"\n  }\n}\n";
     let (overrides, claude_tag) = parse_claude_skill_overrides(claude_json);
     assert_eq!(overrides.get("demo").map(String::as_str), Some("off"));
     assert!(!claude_tag.is_empty());
@@ -265,7 +271,10 @@ fn codex_claude_and_antigravity_disabled_overrides_roundtrip() {
         .unwrap()
         .expect("should clear claude override");
     let doc: serde_json::Value = serde_json::from_str(&cleared_claude).unwrap();
-    assert!(doc.get("skillOverrides").is_none(), "清空后应移除空的 skillOverrides 键");
+    assert!(
+        doc.get("skillOverrides").is_none(),
+        "清空后应移除空的 skillOverrides 键"
+    );
     assert_eq!(doc["theme"], json!("dark"));
 
     // Antigravity skills.json 顶层 exclude 读写：保留原有 entries / CRLF / BOM，空数组自动删除 exclude 键
@@ -328,7 +337,8 @@ fn codex_claude_and_antigravity_disabled_overrides_roundtrip() {
     let agents_ext = ext_dir.path().join(".agents").join("skills");
     let real_ext = ext_dir.path().join("ext-real-skill");
     let ext_bundle = sample_bundle("---\nname: ext-skill\ndescription: Ext\n---\n\nBody\n", &[]);
-    super::registry::write_dir_bundle_atomic(ext_dir.path(), "ext-real-skill", &ext_bundle).unwrap();
+    super::registry::write_dir_bundle_atomic(ext_dir.path(), "ext-real-skill", &ext_bundle)
+        .unwrap();
     std::fs::create_dir_all(&agents_ext).unwrap();
     let link_ext = agents_ext.join("ext-skill");
     create_dir_link(&real_ext, &link_ext).unwrap();
@@ -339,11 +349,16 @@ fn codex_claude_and_antigravity_disabled_overrides_roundtrip() {
         "[[skills.config]]\npath = '{}'\nenabled = false\n\n[[skills.config]]\npath = '{}'\nenabled = true\n",
         link_md, real_md
     );
-    let ext_disabled = set_codex_disabled_overrides_toml(&ext_toml, &[link_md.clone()], &["ext-skill"])
-        .unwrap()
-        .expect("should detect trailing real-target enabled=true rule on external link");
+    let ext_disabled =
+        set_codex_disabled_overrides_toml(&ext_toml, &[link_md.clone()], &["ext-skill"])
+            .unwrap()
+            .expect("should detect trailing real-target enabled=true rule on external link");
     let (ext_rules, _) = parse_codex_skill_config_rules(&ext_disabled);
-    assert!(!codex_entry_enabled(&ext_rules, &[link_md, real_md], &["ext-skill"]));
+    assert!(!codex_entry_enabled(
+        &ext_rules,
+        &[link_md, real_md],
+        &["ext-skill"]
+    ));
 }
 
 #[test]
@@ -357,9 +372,18 @@ fn direct_agents_scan_matches_hint_and_reflects_codex_and_antigravity_disables()
     let agy_skills = gemini_cfg.join("skills");
     let agy_manifest = gemini_cfg.join("skills.json");
 
-    let alpha = sample_bundle("---\nname: alpha\ndescription: Alpha\n---\n\nAlpha body\n", &[]);
-    let beta = sample_bundle("---\nname: beta\ndescription: Beta\n---\n\nBeta body\n", &[]);
-    let legacy_only = sample_bundle("---\nname: legacy-only\ndescription: Legacy\n---\n\nLegacy\n", &[]);
+    let alpha = sample_bundle(
+        "---\nname: alpha\ndescription: Alpha\n---\n\nAlpha body\n",
+        &[],
+    );
+    let beta = sample_bundle(
+        "---\nname: beta\ndescription: Beta\n---\n\nBeta body\n",
+        &[],
+    );
+    let legacy_only = sample_bundle(
+        "---\nname: legacy-only\ndescription: Legacy\n---\n\nLegacy\n",
+        &[],
+    );
     write_canonical_bundle(&agents_skills, "alpha", &alpha).unwrap();
     write_canonical_bundle(&agents_skills, "beta", &beta).unwrap();
     super::registry::write_dir_bundle_atomic(&codex_skills, "legacy-only", &legacy_only).unwrap();
@@ -380,7 +404,8 @@ fn direct_agents_scan_matches_hint_and_reflects_codex_and_antigravity_disables()
     std::fs::create_dir_all(&gemini_cfg).unwrap();
     std::fs::write(&agy_manifest, r#"{"exclude":["alpha"]}"#).unwrap();
 
-    let (doc, _, resolved_paths) = super::registry::scan_canonical_store_with_paths(&agents_skills).unwrap();
+    let (doc, _, resolved_paths) =
+        super::registry::scan_canonical_store_with_paths(&agents_skills).unwrap();
     let hint = CanonicalScanHint {
         canonical_root: agents_skills.clone(),
         doc,
@@ -407,7 +432,10 @@ fn direct_agents_scan_matches_hint_and_reflects_codex_and_antigravity_disables()
     let (rev_no_hint, entries_no_hint) = scan_local_instance(&codex_target).unwrap();
     let (rev_with_hint, entries_with_hint) =
         scan_local_instance_with_hint(&codex_target, Some(&hint)).unwrap();
-    assert_eq!(rev_no_hint, rev_with_hint, "直读扫描有无 hint 的 CAS 修订号必须逐字节一致");
+    assert_eq!(
+        rev_no_hint, rev_with_hint,
+        "直读扫描有无 hint 的 CAS 修订号必须逐字节一致"
+    );
     assert_eq!(entries_no_hint, entries_with_hint);
     assert!(entries_with_hint["alpha"].enabled);
     assert!(!entries_with_hint["alpha"].has_local_copy);
@@ -571,11 +599,21 @@ fn local_scan_detects_skills_reads_agents_antigravity_and_remote_redacts() {
         true,
         false,
     );
-    assert_eq!(desktop["canonicalDirPath"], json!("C:/Users/junes/.agents/skills"));
+    assert_eq!(
+        desktop["canonicalDirPath"],
+        json!("C:/Users/junes/.agents/skills")
+    );
     assert_eq!(desktop["instances"][0]["readsAgentsSkills"], json!(true));
-    assert!(desktop["instances"][0].get("autoLoadsAgentsSkills").is_none());
+    assert!(
+        desktop["instances"][0]
+            .get("autoLoadsAgentsSkills")
+            .is_none()
+    );
     assert_eq!(desktop["instances"][0]["enabledCount"], json!(0));
-    assert_eq!(desktop["skills"][0]["enabled"]["antigravity:local"], json!(false));
+    assert_eq!(
+        desktop["skills"][0]["enabled"]["antigravity:local"],
+        json!(false)
+    );
     assert_eq!(desktop["discovered"].as_array().unwrap().len(), 1);
     assert_eq!(desktop["discovered"][0]["id"], json!("local-helper"));
     assert!(desktop["instances"][0].get("skillsDirPath").is_some());
@@ -676,7 +714,10 @@ fn codex_coexisting_canonical_junction_and_drifted_copy_reconcile_correctly() {
 
     let canonical_a = sample_bundle("---\nname: Skill A\ndescription: Canon A\n---\n\nA\n", &[]);
     let canonical_b = sample_bundle("---\nname: Skill B\ndescription: Canon B\n---\n\nB\n", &[]);
-    let drifted_b = sample_bundle("---\nname: Skill B\ndescription: Local B\n---\n\nB local\n", &[]);
+    let drifted_b = sample_bundle(
+        "---\nname: Skill B\ndescription: Local B\n---\n\nB local\n",
+        &[],
+    );
     write_canonical_bundle(&agents_skills, "skill-a", &canonical_a).unwrap();
     write_canonical_bundle(&agents_skills, "skill-b", &canonical_b).unwrap();
 
@@ -688,7 +729,10 @@ fn codex_coexisting_canonical_junction_and_drifted_copy_reconcile_correctly() {
     // 仅禁用 ~/.agents/skills/skill-b/SKILL.md，但本地副本未禁用：Codex 仍可从本地副本加载，因此有效状态为 true。
     std::fs::create_dir_all(&codex_root).unwrap();
     let b_canon_md = super::link::strip_windows_prefix(
-        &agents_skills.join("skill-b").join("SKILL.md").to_string_lossy(),
+        &agents_skills
+            .join("skill-b")
+            .join("SKILL.md")
+            .to_string_lossy(),
     );
     std::fs::write(
         &codex_cfg,
@@ -730,7 +774,10 @@ fn codex_coexisting_canonical_junction_and_drifted_copy_reconcile_correctly() {
     assert!(entries["skill-b"].enabled);
     assert!(!entries["skill-b"].points_to_canonical);
     assert!(entries["skill-b"].has_local_copy);
-    assert_eq!(entries["skill-b"].content_hash, compute_bundle_hash(&drifted_b.files));
+    assert_eq!(
+        entries["skill-b"].content_hash,
+        compute_bundle_hash(&drifted_b.files)
+    );
 
     let matrix = build_matrix_response(
         &doc,
@@ -781,5 +828,9 @@ fn skills_config_inline_table_and_malformed_exclude_handling() {
     assert!(parsed.is_empty());
     assert!(tag.is_empty());
     assert!(set_antigravity_skill_excluded_json(bad_exclude, "demo").is_err());
-    assert!(clear_antigravity_skill_excluded_json(bad_exclude, "demo").unwrap().is_none());
+    assert!(
+        clear_antigravity_skill_excluded_json(bad_exclude, "demo")
+            .unwrap()
+            .is_none()
+    );
 }

@@ -97,7 +97,10 @@ pub(crate) fn create_dir_link(target_dir: &Path, link_path: &Path) -> Result<(),
     if !target_dir.is_dir() {
         return Err(SkillError::new(
             404,
-            format!("源 Skill 目录不存在，无法创建链接：{}", target_dir.display()),
+            format!(
+                "源 Skill 目录不存在，无法创建链接：{}",
+                target_dir.display()
+            ),
         ));
     }
     #[cfg(windows)]
@@ -106,8 +109,12 @@ pub(crate) fn create_dir_link(target_dir: &Path, link_path: &Path) -> Result<(),
     }
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(target_dir, link_path)
-            .map_err(|_| SkillError::new(503, format!("创建 Skill 软链接失败：{}", link_path.display())))
+        std::os::unix::fs::symlink(target_dir, link_path).map_err(|_| {
+            SkillError::new(
+                503,
+                format!("创建 Skill 软链接失败：{}", link_path.display()),
+            )
+        })
     }
     #[cfg(not(any(windows, unix)))]
     {

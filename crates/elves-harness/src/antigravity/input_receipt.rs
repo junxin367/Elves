@@ -157,9 +157,7 @@ pub(super) fn fallback_promotion_matcher_for_item(item: &Value) -> PromotionMatc
                 Some("image" | "localImage") => {
                     media_count += 1;
                 }
-                Some("mention")
-                    if part["acpMedia"] == true || part["externalAcpMedia"] == true =>
-                {
+                Some("mention") if part["acpMedia"] == true || part["externalAcpMedia"] == true => {
                     media_count += 1;
                 }
                 _ => {}
@@ -210,7 +208,9 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
             _ => return unavailable("unsupported_block"),
         }
     }
-    let Some(text) = text else { return unavailable("no_text") };
+    let Some(text) = text else {
+        return unavailable("no_text");
+    };
     if text.is_empty()
         || text.len() > READ_LIMIT
         || text.contains("<USER_REQUEST>")
@@ -307,23 +307,26 @@ impl Source {
                 };
                 let (offset, step, anchor) = match self.open() {
                     Ok(mut file) => {
-                        let Ok(metadata) = file.metadata() else { return unavailable("baseline_metadata_failed") };
+                        let Ok(metadata) = file.metadata() else {
+                            return unavailable("baseline_metadata_failed");
+                        };
                         let end = metadata.len();
                         if end == 0 && allow_empty && self.new_session {
                             (0, None, vec![])
                         } else {
                             // 先读末尾 8 KiB 满足绝大多数尾部记录，末条记录超长时再扩窗至 READ_LIMIT（256 KiB）。
-                            let mut read_tail = |limit: usize| -> Result<(u64, Vec<u8>), &'static str> {
-                                let start = end.saturating_sub(limit as u64);
-                                if file.seek(SeekFrom::Start(start)).is_err() {
-                                    return Err("baseline_read_failed");
-                                }
-                                let mut bytes = vec![0; (end - start) as usize];
-                                if file.read_exact(&mut bytes).is_err() {
-                                    return Err("baseline_read_failed");
-                                }
-                                Ok((start, bytes))
-                            };
+                            let mut read_tail =
+                                |limit: usize| -> Result<(u64, Vec<u8>), &'static str> {
+                                    let start = end.saturating_sub(limit as u64);
+                                    if file.seek(SeekFrom::Start(start)).is_err() {
+                                        return Err("baseline_read_failed");
+                                    }
+                                    let mut bytes = vec![0; (end - start) as usize];
+                                    if file.read_exact(&mut bytes).is_err() {
+                                        return Err("baseline_read_failed");
+                                    }
+                                    Ok((start, bytes))
+                                };
                             let (mut start, mut bytes) = match read_tail(BASELINE_FAST_TAIL_BYTES) {
                                 Ok(pair) => pair,
                                 Err(reason) => return unavailable(reason),
@@ -349,8 +352,10 @@ impl Source {
                                     return unavailable("baseline_record_too_large");
                                 }
                             }
-                            let Some(step) = serde_json::from_slice::<Value>(last).ok()
-                                .and_then(|row| row["step_index"].as_u64()) else {
+                            let Some(step) = serde_json::from_slice::<Value>(last)
+                                .ok()
+                                .and_then(|row| row["step_index"].as_u64())
+                            else {
                                 return unavailable("baseline_missing_step");
                             };
                             let anchor = bytes[bytes.len().saturating_sub(ANCHOR_BYTES)..].to_vec();
@@ -385,9 +390,12 @@ impl Source {
             Ok(Err(_)) => "worker_failed",
             Err(_) => "budget_exhausted",
         };
-        send_timing::checkpoint("agy_receipt_baseline", json!({
-            "reason":reason,"durationMs":started.elapsed().as_millis() as u64
-        }));
+        send_timing::checkpoint(
+            "agy_receipt_baseline",
+            json!({
+                "reason":reason,"durationMs":started.elapsed().as_millis() as u64
+            }),
+        );
         result.ok()?.ok()?
     }
 }
@@ -449,8 +457,7 @@ impl Cursor {
             Some(text) => extracted.is_some_and(|body| body == text),
             None => {
                 // 首轮纯媒体无文本：要求媒体数量/归属匹配且无非空用户文本。
-                initial.media_count > 0
-                    && extracted.is_none_or(|body| body.trim().is_empty())
+                initial.media_count > 0 && extracted.is_none_or(|body| body.trim().is_empty())
             }
         }
     }
@@ -492,7 +499,12 @@ impl Cursor {
         })
     }
 
-    fn matches_user_input_row(&self, row: &Value, expected: &ExpectedInput, since: u64) -> Option<u64> {
+    fn matches_user_input_row(
+        &self,
+        row: &Value,
+        expected: &ExpectedInput,
+        since: u64,
+    ) -> Option<u64> {
         let created = row["created_at"]
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -562,8 +574,7 @@ impl Cursor {
         match expected_text {
             Some(text) if text.trim_start().starts_with('/') => {
                 // 斜杠命令在个别场景下可能被官方 CLI 展开为模板提示词，要求存在非空请求正文且媒体与时间窗匹配。
-                extracted.is_some_and(|body| !body.trim().is_empty())
-                    || !raw.trim().is_empty()
+                extracted.is_some_and(|body| !body.trim().is_empty()) || !raw.trim().is_empty()
             }
             Some(text) => extracted.is_some_and(|body| {
                 body == text || super::sides::strip_side_boundary_prefix(body) == Some(text)
@@ -791,7 +802,11 @@ impl Cursor {
     }
 
     fn inspect_input_observed(
-        &self, expected: &ExpectedInput, since: u64, steering: bool, timing: Option<&Collector>,
+        &self,
+        expected: &ExpectedInput,
+        since: u64,
+        steering: bool,
+        timing: Option<&Collector>,
     ) -> Option<bool> {
         let reject = |reason| {
             if let Some(timing) = timing {
@@ -807,7 +822,9 @@ impl Cursor {
             Err(_) => return reject("metadata_failed"),
             Ok(meta) => {
                 // 首次增长在元数据返回时记录，不能等路径校验/读取完成后才打点，否则慢 WSL 读取会混入原生等待。
-                if meta.len() > self.offset && let Some(timing) = timing {
+                if meta.len() > self.offset
+                    && let Some(timing) = timing
+                {
                     timing.checkpoint("agy_transcript_changed", json!({
                         "deltaBytes":meta.len().checked_sub(self.offset),"baselineStep":self.step
                     }));
@@ -882,8 +899,11 @@ impl Cursor {
             if !matched {
                 // 用户要求运行中引导收到即确认：原任务仍可追加模型/工具记录，
                 // 只跳过明确的 MODEL 记录；其他用户输入、缺失角色或不完整输入不能冒充本条引导。
-                if steering && row["source"] == "MODEL"
-                    && row["type"].as_str().is_some_and(|kind| !kind.is_empty() && kind != "USER_INPUT")
+                if steering
+                    && row["source"] == "MODEL"
+                    && row["type"]
+                        .as_str()
+                        .is_some_and(|kind| !kind.is_empty() && kind != "USER_INPUT")
                 {
                     continue;
                 }
@@ -904,7 +924,11 @@ impl Cursor {
                 "nativeTimestampResolutionMs":1000
             }));
         }
-        if steering && !matched { None } else { Some(matched) }
+        if steering && !matched {
+            None
+        } else {
+            Some(matched)
+        }
     }
 
     pub async fn observe(self, expected: ExpectedInput, since: u64) -> bool {
@@ -926,7 +950,12 @@ impl Cursor {
             let probe_timing = timing.clone();
             let Ok((back, result)) = tokio::task::spawn_blocking(move || {
                 let started = Instant::now();
-                let result = state.0.inspect_input_observed(&state.1, since, steering, probe_timing.as_deref());
+                let result = state.0.inspect_input_observed(
+                    &state.1,
+                    since,
+                    steering,
+                    probe_timing.as_deref(),
+                );
                 if let Some(timing) = probe_timing {
                     timing.add_stage_duration("agyTranscriptReadMs", started.elapsed());
                 }
@@ -934,11 +963,17 @@ impl Cursor {
             })
             .await
             else {
-                send_timing::checkpoint("agy_transcript_rejected", json!({"reason":"worker_failed"}));
+                send_timing::checkpoint(
+                    "agy_transcript_rejected",
+                    json!({"reason":"worker_failed"}),
+                );
                 return false;
             };
             if let Some(confirmed) = result {
-                send_timing::checkpoint("agy_transcript_probe_finished", json!({"ok":confirmed,"polls":polls}));
+                send_timing::checkpoint(
+                    "agy_transcript_probe_finished",
+                    json!({"ok":confirmed,"polls":polls}),
+                );
                 return confirmed;
             }
             state = back;
@@ -960,12 +995,19 @@ pub(super) async fn verify(
     let _stage = send_timing::stage("agyTranscriptWaitMs");
     let result = tokio::time::timeout(Duration::from_secs(15), async {
         if written.await.is_err() {
-            send_timing::checkpoint("agy_transcript_rejected", json!({"reason":"write_not_observed"}));
+            send_timing::checkpoint(
+                "agy_transcript_rejected",
+                json!({"reason":"write_not_observed"}),
+            );
             return false;
         }
-        if steering { cursor.observe_steering(expected, since).await }
-        else { cursor.observe(expected, since).await }
-    }).await;
+        if steering {
+            cursor.observe_steering(expected, since).await
+        } else {
+            cursor.observe(expected, since).await
+        }
+    })
+    .await;
     let reason = match &result {
         Ok(true) => "matched",
         Ok(false) => "unverified",
@@ -1033,7 +1075,11 @@ mod tests {
         assert_eq!(cursor.inspect_input(&expected, now, true), None);
         fs::write(&path, format!("{base}{model}\n{input}\n")).unwrap();
         assert_eq!(cursor.inspect_input(&expected, now, true), Some(true));
-        assert_eq!(cursor.inspect(&expected, now), Some(false), "普通发送仍不跳过额外记录");
+        assert_eq!(
+            cursor.inspect(&expected, now),
+            Some(false),
+            "普通发送仍不跳过额外记录"
+        );
         for other in [
             json!({"step_index":6,"type":"GENERIC"}),
             json!({"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
@@ -1051,26 +1097,41 @@ mod tests {
         let item = json!({"type":"userMessage","content":[text.clone()]});
         assert_eq!(
             matchable_input(std::slice::from_ref(&text), &[]),
-            Some(ExpectedInput { text: "继续".into(), media_count: 0 })
+            Some(ExpectedInput {
+                text: "继续".into(),
+                media_count: 0
+            })
         );
         // 带图片/音频/视频/PDF 消息与单独/句首 `/` 斜杠命令、`/skill`（含带引用）均允许走严格原文快速核对；
         // 纯媒体、非法媒体块、多段正文及含 `<USER_REQUEST>` 包装标记仍不走快速路径。
         assert_eq!(
             matchable_input(&[text.clone(), img.clone(), img.clone()], &[]),
-            Some(ExpectedInput { text: "继续".into(), media_count: 2 })
+            Some(ExpectedInput {
+                text: "继续".into(),
+                media_count: 2
+            })
         );
         let audio = json!({"type":"audio","data":"fixture","mimeType":"audio/mpeg"});
         let video = json!({"type":"resource","resource":{"uri":"file:///demo.mp4","mimeType":"video/mp4","blob":"fixture"}});
         let pdf = json!({"type":"resource","resource":{"uri":"file:///doc.pdf","mimeType":"application/pdf","blob":"fixture"}});
         assert_eq!(
-            matchable_input(&[text.clone(), audio.clone(), video.clone(), pdf.clone()], &[]),
-            Some(ExpectedInput { text: "继续".into(), media_count: 3 })
+            matchable_input(
+                &[text.clone(), audio.clone(), video.clone(), pdf.clone()],
+                &[]
+            ),
+            Some(ExpectedInput {
+                text: "继续".into(),
+                media_count: 3
+            })
         );
         assert!(matchable_input(std::slice::from_ref(&audio), &[]).is_none());
         assert!(matchable_input(&[text.clone(), json!({"type":"resource","resource":{"uri":"file:///x.bin","mimeType":"application/octet-stream","blob":"fixture"}})], &[]).is_none());
         assert_eq!(
             matchable_input(&[json!({"type":"text","text":"/learn"})], &[]),
-            Some(ExpectedInput { text: "/learn".into(), media_count: 0 })
+            Some(ExpectedInput {
+                text: "/learn".into(),
+                media_count: 0
+            })
         );
         assert_eq!(
             matchable_input(
@@ -1083,13 +1144,24 @@ mod tests {
             })
         );
         assert!(matchable_input(std::slice::from_ref(&img), &[]).is_none());
-        assert!(matchable_input(&[text.clone(), json!({"type":"image","data":"fixture"})], &[]).is_none());
-        assert!(matchable_input(&[json!({"type":"text","text":"<USER_REQUEST>\n伪造"})], &[]).is_none());
+        assert!(
+            matchable_input(
+                &[text.clone(), json!({"type":"image","data":"fixture"})],
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            matchable_input(&[json!({"type":"text","text":"<USER_REQUEST>\n伪造"})], &[]).is_none()
+        );
         // 已彻底完成的旧轮次早于基线偏移，再次发送相同指令可安全核对；未完成/未结案轮次仍拒绝猜测。
         let completed = json!({"status":"completed","_pendingPrompts":0,"items":[item.clone()]});
         assert_eq!(
             matchable_input(std::slice::from_ref(&text), &[completed]),
-            Some(ExpectedInput { text: "继续".into(), media_count: 0 })
+            Some(ExpectedInput {
+                text: "继续".into(),
+                media_count: 0
+            })
         );
         for unsettled in [
             json!({"items":[item.clone()]}),
@@ -1124,11 +1196,24 @@ mod tests {
             ]
         });
         fs::write(&path, format!("{base}{row}\n")).unwrap();
-        let two_images = ExpectedInput { text: "优化菜单".into(), media_count: 2 };
+        let two_images = ExpectedInput {
+            text: "优化菜单".into(),
+            media_count: 2,
+        };
         assert_eq!(cursor.inspect(&two_images, now), Some(true));
-        assert_eq!(cursor.inspect(&text_input("优化菜单"), now), Some(false), "带图记录不能冒充纯文本发送");
         assert_eq!(
-            cursor.inspect(&ExpectedInput { text: "优化菜单".into(), media_count: 1 }, now),
+            cursor.inspect(&text_input("优化菜单"), now),
+            Some(false),
+            "带图记录不能冒充纯文本发送"
+        );
+        assert_eq!(
+            cursor.inspect(
+                &ExpectedInput {
+                    text: "优化菜单".into(),
+                    media_count: 1
+                },
+                now
+            ),
             Some(false),
             "媒体数量不一致不能确认"
         );
@@ -1141,7 +1226,13 @@ mod tests {
         ]);
         fs::write(&path, format!("{base}{multi_media}\n")).unwrap();
         assert_eq!(
-            cursor.inspect(&ExpectedInput { text: "优化菜单".into(), media_count: 3 }, now),
+            cursor.inspect(
+                &ExpectedInput {
+                    text: "优化菜单".into(),
+                    media_count: 3
+                },
+                now
+            ),
             Some(true)
         );
         fs::write(&path, format!("{base}{row}\n")).unwrap();
@@ -1174,30 +1265,53 @@ mod tests {
         let path = dir.path().join(&source.relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         assert!(
-            source.clone().baseline(TranscriptOrigin::Existing).await.is_none(),
+            source
+                .clone()
+                .baseline(TranscriptOrigin::Existing)
+                .await
+                .is_none(),
             "旧会话缺文件不允许从零核对"
         );
-        let fresh = source.clone().baseline(TranscriptOrigin::FreshNew).await.unwrap();
-        let forked_fresh = source.clone().baseline(TranscriptOrigin::ForkedFromParent).await.unwrap();
+        let fresh = source
+            .clone()
+            .baseline(TranscriptOrigin::FreshNew)
+            .await
+            .unwrap();
+        let forked_fresh = source
+            .clone()
+            .baseline(TranscriptOrigin::ForkedFromParent)
+            .await
+            .unwrap();
         let base = "{\"step_index\":5,\"type\":\"GENERIC\"}\n";
         fs::write(&path, base).unwrap();
-        let cursor = source.clone().baseline(TranscriptOrigin::Existing).await.unwrap();
-        let rewind_cursor = source.baseline(TranscriptOrigin::RewoundInPlace).await.unwrap();
+        let cursor = source
+            .clone()
+            .baseline(TranscriptOrigin::Existing)
+            .await
+            .unwrap();
+        let rewind_cursor = source
+            .baseline(TranscriptOrigin::RewoundInPlace)
+            .await
+            .unwrap();
         let now = super::super::now_ms();
         let rewound_row = json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","step_index":2,
             "created_at":chrono::Utc::now().to_rfc3339(), "content":"<USER_REQUEST>\n编辑重发\n</USER_REQUEST>"});
         fs::write(&path, format!("{base}{rewound_row}\n")).unwrap();
-        assert_eq!(cursor.inspect(&text_input("编辑重发"), now), Some(false), "普通发送仍拒绝步骤号回退");
-        assert_eq!(rewind_cursor.inspect(&text_input("编辑重发"), now), Some(true), "原位 /rewind 后首次重发允许步骤号回退到 step > 0");
+        assert_eq!(
+            cursor.inspect(&text_input("编辑重发"), now),
+            Some(false),
+            "普通发送仍拒绝步骤号回退"
+        );
+        assert_eq!(
+            rewind_cursor.inspect(&text_input("编辑重发"), now),
+            Some(true),
+            "原位 /rewind 后首次重发允许步骤号回退到 step > 0"
+        );
         fs::write(&path, base).unwrap();
         let row = json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","step_index":6,
             "created_at":chrono::Utc::now().to_rfc3339(), "content":"<USER_REQUEST>\n完整内容\n</USER_REQUEST>"});
         let expected = text_input("完整内容");
-        assert_eq!(
-            cursor.inspect(&expected, now),
-            None,
-            "基线本身不是接收证据"
-        );
+        assert_eq!(cursor.inspect(&expected, now), None, "基线本身不是接收证据");
         fs::write(&path, format!("{base}{row}")).unwrap();
         assert_eq!(cursor.inspect(&expected, now), None, "不能读半行");
         fs::write(&path, format!("{base}{row}\n")).unwrap();
@@ -1279,7 +1393,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agy_steering_promotion_rolls_past_large_model_records_and_matches_consecutive_steers() {
+    async fn agy_steering_promotion_rolls_past_large_model_records_and_matches_consecutive_steers()
+    {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let source = Source::new(dir.path().into(), "antigravity-cli", "audit", false).unwrap();
@@ -1320,10 +1435,16 @@ mod tests {
             writeln!(file, "{big_model}").unwrap();
             writeln!(file, "{checkpoint}").unwrap();
         }
-        assert_eq!(cursor.inspect_steering_promotion(&targets), PromotionScan::Pending);
+        assert_eq!(
+            cursor.inspect_steering_promotion(&targets),
+            PromotionScan::Pending
+        );
         // 游标已滚动越过大记录，再次无新写入直接命中元数据快速返回 Pending。
         assert_eq!(cursor.step, Some(7));
-        assert_eq!(cursor.inspect_steering_promotion(&targets), PromotionScan::Pending);
+        assert_eq!(
+            cursor.inspect_steering_promotion(&targets),
+            PromotionScan::Pending
+        );
 
         // 连续落盘两条引导，应按顺序一并命中。
         let steer1 = json!({
@@ -1371,7 +1492,10 @@ mod tests {
             matcher: PromotionMatcher::Exact(text_input("第三条引导")),
             dispatched_at: now,
         }];
-        assert_eq!(cursor.inspect_steering_promotion(&target3), PromotionScan::Stop);
+        assert_eq!(
+            cursor.inspect_steering_promotion(&target3),
+            PromotionScan::Stop
+        );
 
         // Exact 严格优先于 Fallback：即使队首存在一个宽泛斜杠 Fallback，精确文字引导仍命中自身而非被窃取。
         let dir2 = tempfile::tempdir().unwrap();
@@ -1420,7 +1544,8 @@ mod tests {
     #[tokio::test]
     async fn agy_input_receipt_baseline_fast_tail_and_large_last_record_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let source = Source::new(dir.path().into(), "antigravity-cli", "audit-tail", false).unwrap();
+        let source =
+            Source::new(dir.path().into(), "antigravity-cli", "audit-tail", false).unwrap();
         let path = dir.path().join(&source.relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         // 前序超过 8 KiB + 末条小记录：命中 8 KiB 快读分支。
@@ -1431,7 +1556,11 @@ mod tests {
         });
         let small_last = json!({"step_index": 2, "type": "PLANNER_RESPONSE"});
         fs::write(&path, format!("{old_big}\n{small_last}\n")).unwrap();
-        let c1 = source.clone().baseline(TranscriptOrigin::Existing).await.unwrap();
+        let c1 = source
+            .clone()
+            .baseline(TranscriptOrigin::Existing)
+            .await
+            .unwrap();
         assert_eq!(c1.step, Some(2));
 
         // 末条记录超过 8 KiB 但小于 256 KiB：自动回退 READ_LIMIT 完整读出 step_index。
@@ -1456,7 +1585,11 @@ mod tests {
 
         // 1) `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` 内部含 `<USER_REQUEST>` 文档示例不误拒，
         // 但闭合标签之外若出现额外 `<USER_REQUEST>` 仍必须拒绝。
-        let fresh = source.clone().baseline(TranscriptOrigin::FreshNew).await.unwrap();
+        let fresh = source
+            .clone()
+            .baseline(TranscriptOrigin::FreshNew)
+            .await
+            .unwrap();
         let meta_with_tag = json!({
             "step_index": 0,
             "source": "USER_EXPLICIT",
@@ -1481,7 +1614,13 @@ mod tests {
 
         // 2) 三层晋升优先级：队首斜杠 Exact(`/learn`) 不得窃取队后非斜杠精确文本 Fallback(`继续`)。
         let dir2 = tempfile::tempdir().unwrap();
-        let source2 = Source::new(dir2.path().into(), "antigravity-cli", "audit-r1-tier", false).unwrap();
+        let source2 = Source::new(
+            dir2.path().into(),
+            "antigravity-cli",
+            "audit-r1-tier",
+            false,
+        )
+        .unwrap();
         let path2 = dir2.path().join(&source2.relative);
         fs::create_dir_all(path2.parent().unwrap()).unwrap();
         fs::write(&path2, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
@@ -1525,10 +1664,14 @@ mod tests {
         // 3) 分支/侧边会话首轮转录尚未建盘时启动引导晋升：
         // 必须先消费首轮初始 USER_INPUT（step=24）返回 Pending，杜绝斜杠目标在首行假晋升；再落盘引导后命中 step=25。
         let dir3 = tempfile::tempdir().unwrap();
-        let source3 = Source::new(dir3.path().into(), "antigravity-cli", "audit-r1-fork", true).unwrap();
+        let source3 =
+            Source::new(dir3.path().into(), "antigravity-cli", "audit-r1-fork", true).unwrap();
         let path3 = dir3.path().join(&source3.relative);
         fs::create_dir_all(path3.parent().unwrap()).unwrap();
-        let mut fork_cursor = source3.baseline(TranscriptOrigin::ForkedFromParent).await.unwrap();
+        let mut fork_cursor = source3
+            .baseline(TranscriptOrigin::ForkedFromParent)
+            .await
+            .unwrap();
         assert!(fork_cursor.is_uninitialized_empty());
         fork_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
             text: Some("分支首轮提问".into()),
@@ -1576,7 +1719,8 @@ mod tests {
 
         // 4) 首轮为纯图片无文本时同样先跳过首轮图片记录，再精确晋升后续纯图片引导。
         let dir4 = tempfile::tempdir().unwrap();
-        let source4 = Source::new(dir4.path().into(), "antigravity-cli", "audit-r2-img", true).unwrap();
+        let source4 =
+            Source::new(dir4.path().into(), "antigravity-cli", "audit-r2-img", true).unwrap();
         let path4 = dir4.path().join(&source4.relative);
         fs::create_dir_all(path4.parent().unwrap()).unwrap();
         let mut img_cursor = source4.baseline(TranscriptOrigin::FreshNew).await.unwrap();
@@ -1629,16 +1773,21 @@ mod tests {
 
         // 5) AGY 侧边首轮附带 <side_conversation_boundary> 物理分界前缀时，未建盘即发起引导同样精准跳过首轮初始行。
         let dir5 = tempfile::tempdir().unwrap();
-        let source5 = Source::new(dir5.path().into(), "antigravity-cli", "audit-r3-side", true).unwrap();
+        let source5 =
+            Source::new(dir5.path().into(), "antigravity-cli", "audit-r3-side", true).unwrap();
         let path5 = dir5.path().join(&source5.relative);
         fs::create_dir_all(path5.parent().unwrap()).unwrap();
-        let mut side_cursor = source5.baseline(TranscriptOrigin::ForkedFromParent).await.unwrap();
+        let mut side_cursor = source5
+            .baseline(TranscriptOrigin::ForkedFromParent)
+            .await
+            .unwrap();
         side_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
             text: Some("侧边首轮提问".into()),
             media_count: 0,
             strip_side_boundary: true,
         }));
-        let boundary = crate::antigravity::sides::build_side_first_prompt_boundary(Some("parent-id"));
+        let boundary =
+            crate::antigravity::sides::build_side_first_prompt_boundary(Some("parent-id"));
         let side_initial_row = json!({
             "step_index": 30,
             "source": "USER_EXPLICIT",
@@ -1679,10 +1828,19 @@ mod tests {
         // 6) AGY 侧边首轮为纯图片（仅附带 <side_conversation_boundary> 文本块）时，
         // 未建盘即发起引导同样精准跳过首轮带边界图片行并晋升后续引导。
         let dir6 = tempfile::tempdir().unwrap();
-        let source6 = Source::new(dir6.path().into(), "antigravity-cli", "audit-r4-side-img", true).unwrap();
+        let source6 = Source::new(
+            dir6.path().into(),
+            "antigravity-cli",
+            "audit-r4-side-img",
+            true,
+        )
+        .unwrap();
         let path6 = dir6.path().join(&source6.relative);
         fs::create_dir_all(path6.parent().unwrap()).unwrap();
-        let mut side_img_cursor = source6.baseline(TranscriptOrigin::ForkedFromParent).await.unwrap();
+        let mut side_img_cursor = source6
+            .baseline(TranscriptOrigin::ForkedFromParent)
+            .await
+            .unwrap();
         side_img_cursor.allow_skip_initial_turn_user_once(Some(InitialTurnInput {
             text: None,
             media_count: 1,

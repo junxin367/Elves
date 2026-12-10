@@ -50,11 +50,12 @@ impl StaticWebAsset {
     }
 
     pub(super) fn identity_etag(&self) -> &HeaderValue {
-        self.identity_etag.get_or_init(|| match self.precomputed_sha256 {
-            Some(digest) => HeaderValue::from_str(&format!("\"{digest}\""))
-                .expect("precomputed SHA-256 ETag should be valid"),
-            None => strong_etag(self.identity),
-        })
+        self.identity_etag
+            .get_or_init(|| match self.precomputed_sha256 {
+                Some(digest) => HeaderValue::from_str(&format!("\"{digest}\""))
+                    .expect("precomputed SHA-256 ETag should be valid"),
+                None => strong_etag(self.identity),
+            })
     }
 
     pub(super) fn compressed(&self) -> &CompressedWebAsset {
@@ -251,7 +252,11 @@ pub(super) fn if_none_match_matches(headers: &HeaderMap, etag: &HeaderValue) -> 
         })
 }
 
-pub(super) fn apply_static_asset_headers(response: &mut Response, asset: &StaticWebAsset, gzip: bool) {
+pub(super) fn apply_static_asset_headers(
+    response: &mut Response,
+    asset: &StaticWebAsset,
+    gzip: bool,
+) {
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -271,7 +276,11 @@ pub(super) fn apply_static_asset_headers(response: &mut Response, asset: &Static
     }
 }
 
-pub(super) async fn static_web_asset(State(state): State<WebState>, uri: Uri, headers: HeaderMap) -> Response {
+pub(super) async fn static_web_asset(
+    State(state): State<WebState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
     // 已缓存的静态资源直接同步响应，避免 200+ 个资源命中内存后仍反复调度 spawn_blocking 线程池；
     // 仅在首次需要现算 gzip 或清单序列化时才切到阻塞线程池。
     let gzip = accepts_gzip(&headers);
@@ -317,7 +326,11 @@ pub(super) async fn cache_recovery_asset(uri: Uri, headers: HeaderMap) -> Respon
     web_asset_response(asset, &headers, false)
 }
 
-pub(super) fn web_asset_response(asset: &StaticWebAsset, headers: &HeaderMap, conditional: bool) -> Response {
+pub(super) fn web_asset_response(
+    asset: &StaticWebAsset,
+    headers: &HeaderMap,
+    conditional: bool,
+) -> Response {
     let gzip = accepts_gzip(headers);
     let etag = if gzip {
         &asset.compressed().etag
@@ -410,7 +423,8 @@ pub(super) fn scoped_router(
         )
         .route(
             "/api/diagnostics/send-timing",
-            post(send_timing::report).layer(DefaultBodyLimit::max(send_timing::MAX_CLIENT_BODY_BYTES)),
+            post(send_timing::report)
+                .layer(DefaultBodyLimit::max(send_timing::MAX_CLIENT_BODY_BYTES)),
         )
         .route("/api/read/{action}", post(read))
         .route(
@@ -465,15 +479,15 @@ pub(super) fn scoped_router(
             "/api/workspace/file-capabilities",
             post(workspace::file_capabilities),
         )
-        .route(
-            "/api/workspace/paths-exist",
-            post(workspace::paths_exist),
-        )
+        .route("/api/workspace/paths-exist", post(workspace::paths_exist))
         .route(
             "/api/workspace/mention-search",
             post(workspace::mention_search),
         )
-        .route("/api/workspace/media/{id}", get(workspace::preview::media::content))
+        .route(
+            "/api/workspace/media/{id}",
+            get(workspace::preview::media::content),
+        )
         .route(
             "/api/workspace/media/{id}/poster",
             get(workspace::preview::media::poster),
@@ -530,7 +544,11 @@ pub(super) fn scoped_router(
         .with_state(state)
 }
 
-pub(super) async fn access_boundary(state: State<WebState>, mut request: Request, next: Next) -> Response {
+pub(super) async fn access_boundary(
+    state: State<WebState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     // 用户要求将手机恢复日志与电脑接收记录对应；仅观测带合法 diag 的连接路由，鉴权和返回保持原样。
     let mut diagnostic = ConnectionRequestDiagnostic::start(request.method(), request.uri());
     if let Some(diagnostic) = &diagnostic {
@@ -743,10 +761,12 @@ pub(super) async fn access_boundary_response(
         Some("独立预览仅可在 Elves 本机客户端使用")
     } else if path == "/api/desktop/input-files" || path.starts_with("/api/desktop/input-files/") {
         Some("本机附件暂存仅可在 Elves 独立客户端使用")
-    } else if path == "/api/desktop/remote-access" || path.starts_with("/api/desktop/remote-access/")
+    } else if path == "/api/desktop/remote-access"
+        || path.starts_with("/api/desktop/remote-access/")
     {
         Some("远程会话管理仅可在 Elves 本机客户端使用")
-    } else if path == "/api/settings/instance-api" || path.starts_with("/api/settings/instance-api/")
+    } else if path == "/api/settings/instance-api"
+        || path.starts_with("/api/settings/instance-api/")
     {
         // 用户要求会话实例独立 API 设置仅限本机桌面端使用；在鉴权和正文解析前即返回 403 且禁止缓存。
         Some("会话实例 API 设置仅限 Elves 本机客户端使用")
@@ -754,7 +774,9 @@ pub(super) async fn access_boundary_response(
         None
     };
     // 用户要求远程不打开独立预览。按实际服务入口在路由、缓存复验和鉴权前拒绝，不影响普通文件及变更读取。
-    if !state.desktop && let Some(message) = desktop_only_message {
+    if !state.desktop
+        && let Some(message) = desktop_only_message
+    {
         let mut response = ApiError::new(403, message).into_response();
         response
             .headers_mut()
@@ -841,9 +863,10 @@ pub(super) async fn access_boundary_response(
         )
         && request.uri().query().is_some_and(|query| {
             let expected = web_resource_revision().to_string();
-            query
-                .split('&')
-                .any(|pair| pair.strip_prefix("v=").is_some_and(|value| value == expected))
+            query.split('&').any(|pair| {
+                pair.strip_prefix("v=")
+                    .is_some_and(|value| value == expected)
+            })
         });
     if channels::media_path(request.method(), &path)
         && !request.headers().contains_key(header::AUTHORIZATION)
@@ -1213,8 +1236,7 @@ pub(super) async fn complete_login(
     } else {
         None
     };
-    let cookie_token =
-        cookie_value(&headers, COOKIE_NAME).filter(|value| value.len() <= 256);
+    let cookie_token = cookie_value(&headers, COOKIE_NAME).filter(|value| value.len() <= 256);
     let cookie_hash = cookie_token.map(hash);
     let cookie_index = cookie_hash.as_ref().and_then(|digest| {
         auth.devices.iter().position(|device| {
@@ -1428,13 +1450,17 @@ pub(super) async fn session(
     // 用户要求「设置 → 扩展 → MCP」升级为跨实例统一管理矩阵：显式声明统一 MCP 接口能力，
     // 本机端开放完整增删改导入与原生映射查看（desktopMcpManagement），远程网页/PWA/Android 仅脱敏展示并切换已纳管开关。
     response["capabilities"]["unifiedMcp"] = json!(true);
-    response["capabilities"]["desktopMcpManagement"] =
-        json!(mcp::desktop_management_allowed(&state, &device, !state.desktop && policy.read_only));
+    response["capabilities"]["desktopMcpManagement"] = json!(mcp::desktop_management_allowed(
+        &state,
+        &device,
+        !state.desktop && policy.read_only
+    ));
     // 用户要求「设置 → 扩展 → Skills」采用与 MCP 相同的跨实例统一管理矩阵设计：
     // 本机端开放完整新建/编辑/导入/目录详情查看/删除（desktopSkillsManagement），远程端脱敏展示并切换已纳管开关。
     response["capabilities"]["unifiedSkills"] = json!(true);
-    response["capabilities"]["desktopSkillsManagement"] =
-        json!(skills::desktop_management_allowed(&state, &device, !state.desktop && policy.read_only));
+    response["capabilities"]["desktopSkillsManagement"] = json!(
+        skills::desktop_management_allowed(&state, &device, !state.desktop && policy.read_only)
+    );
     Ok(Json(response))
 }
 
@@ -1828,7 +1854,9 @@ pub(super) async fn execute_read_value(
             | "notifications"
             | "relatedThreads"
             | "sidePresence"
-            | "backgroundTasks" | "backgroundTaskRecords" | "backgroundTaskDetail"
+            | "backgroundTasks"
+            | "backgroundTaskRecords"
+            | "backgroundTaskDetail"
             | "harnessDiagnostics"
             | "scheduledTasks"
             | "scheduledTaskPreview"
@@ -1841,7 +1869,10 @@ pub(super) async fn execute_read_value(
         return Err(ApiError::new(403, "定时任务仅可在 Elves 本机工作区使用"));
     }
     if action == "harnessDiagnostics" && !desktop {
-        return Err(ApiError::new(403, "Harness 诊断仅可在 Elves 独立客户端使用"));
+        return Err(ApiError::new(
+            403,
+            "Harness 诊断仅可在 Elves 独立客户端使用",
+        ));
     }
     if action == "harnessDiagnostics"
         && payload.get("threadId").is_some()
@@ -1864,7 +1895,10 @@ pub(super) async fn execute_read_value(
     if action == "relatedThreads" {
         validate_related_threads_payload(&action, &payload)?;
     }
-    if matches!(action.as_str(), "backgroundTasks" | "backgroundTaskRecords" | "backgroundTaskDetail") {
+    if matches!(
+        action.as_str(),
+        "backgroundTasks" | "backgroundTaskRecords" | "backgroundTaskDetail"
+    ) {
         validate_background_task(&action, &payload)?;
     }
     if action == "fast" {
@@ -2069,7 +2103,9 @@ pub(super) async fn action(
     if action.ends_with("ScheduledTask") && !state.desktop {
         return Err(ApiError::new(403, "定时任务仅可在 Elves 本机工作区使用"));
     }
-    if action == "stopBackgroundTask" { validate_background_task(&action,&payload)?; }
+    if action == "stopBackgroundTask" {
+        validate_background_task(&action, &payload)?;
+    }
     if action == "releaseExternalHolders" {
         // 用户要求“关闭其他占用”在 Elves 本机客户端、网页、PWA、手机和 Android 上一样可用，不做设备特殊处理；
         // 只读访问已在上方统一拒绝。只接受会话标识；要结束哪些进程由服务端重新核对，页面不能指定。
@@ -2193,13 +2229,10 @@ pub(super) async fn action(
     if matches!(
         action.as_str(),
         "send" | "create" | "editMessage" | "createScheduledMessage"
-    ) && payload["prompt"]
-        .as_str()
-        .is_none_or(|text| {
-            text.len() > 128 * 1024
-                || (text.trim().is_empty() && !has_input_images && !has_input_quotes)
-        })
-    {
+    ) && payload["prompt"].as_str().is_none_or(|text| {
+        text.len() > 128 * 1024
+            || (text.trim().is_empty() && !has_input_images && !has_input_quotes)
+    }) {
         return Err(ApiError::new(400, "消息不能为空或超过 128 KiB"));
     }
     if matches!(
@@ -2280,7 +2313,10 @@ pub(super) async fn receipt(
     let receipt = receipt.clone();
     let value = receipt_value(&receipt);
     drop(auth);
-    let value = state.controller.recover_delete_receipt(&receipt, value).await;
+    let value = state
+        .controller
+        .recover_delete_receipt(&receipt, value)
+        .await;
     state
         .controller
         .authorization(device, None)
@@ -2321,7 +2357,8 @@ pub(super) async fn image_response(
         .registered_image(&id)
         .ok_or_else(|| ApiError::new(404, "图片不存在或已过期"))?;
     if let RegisteredImageSource::Path(path) = &image.source
-        && let Some((owner_hash, batch, index)) = input_files::any_staged_file_identity(&state.controller.state_dir, path)
+        && let Some((owner_hash, batch, index)) =
+            input_files::any_staged_file_identity(&state.controller.state_dir, path)
     {
         // 已通过 ImageRegistry 确认该暂存原图属于会话历史/队列，所有已授权设备均可流式查看原图与 PreviewCache 缩略图，
         // 避免跨设备查看 > 25 MiB 暂存原图时落入 read_registered_image 被 413 拦截。

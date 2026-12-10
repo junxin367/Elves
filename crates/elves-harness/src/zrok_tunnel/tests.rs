@@ -4,7 +4,8 @@ use std::sync::Mutex;
 
 const BOUND_STATUS: &str = "Environment:\nAccount Token <<SET>>\nEnvZId <<SET>>";
 const UNBOUND_STATUS: &str = "To create a local environment use the zrok2 enable command.";
-const ALREADY_ENABLED: &str = "[ERROR] you already have an enabled environment, zrok2 disable first before you zrok2 enable";
+const ALREADY_ENABLED: &str =
+    "[ERROR] you already have an enabled environment, zrok2 disable first before you zrok2 enable";
 
 struct ScriptedCommands {
     replies: Mutex<VecDeque<(&'static str, anyhow::Result<CommandOutput>)>>,
@@ -131,10 +132,9 @@ async fn reserved_name_query_stops_after_second_tls_timeout() {
         ("list", command_failure("panic: TLS handshake timeout")),
     ]);
 
-    let error =
-        ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
-            .await
-            .unwrap_err();
+    let error = ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
+        .await
+        .unwrap_err();
 
     assert_eq!(
         error.to_string(),
@@ -148,12 +148,8 @@ async fn reserved_name_query_does_not_retry_credentials_or_invalid_json() {
     for reply in [
         command_failure("permission denied"),
         command_success("invalid json"),
-        command_success(
-            r#"[{"name":"elves-test","namespaceToken":"public","reserved":"true"}]"#,
-        ),
-        command_success(
-            r#"[{"name":"elves-test","namespaceToken":"public","reserved":null}]"#,
-        ),
+        command_success(r#"[{"name":"elves-test","namespaceToken":"public","reserved":"true"}]"#),
+        command_success(r#"[{"name":"elves-test","namespaceToken":"public","reserved":null}]"#),
         command_success(r#"[{"namespaceToken":"public","reserved":true}]"#),
         command_success(r#"[{"name":"elves-test","reserved":true}]"#),
         Err(anyhow::anyhow!("无法执行 zrok 命令")),
@@ -177,10 +173,9 @@ async fn reserved_name_query_does_not_reuse_or_recreate_non_reserved_name() {
     ] {
         let commands = ScriptedCommands::new([("list", command_success(payload))]);
 
-        let error =
-            ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
-                .await
-                .unwrap_err();
+        let error = ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
+            .await
+            .unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -214,10 +209,9 @@ async fn reserved_name_registration_is_not_retried_after_tls_timeout() {
         ("create", command_failure("panic: TLS handshake timeout")),
     ]);
 
-    let error =
-        ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
-            .await
-            .unwrap_err();
+    let error = ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
+        .await
+        .unwrap_err();
 
     assert!(error.to_string().starts_with("固定公网名称注册失败："));
     assert!(!error.to_string().contains("panic"));
@@ -280,9 +274,7 @@ fn validates_fixed_public_names_and_origins() {
 
 #[test]
 fn detects_bound_status_without_reading_secrets() {
-    assert!(
-        status_output_is_bound("Environment:\nAccount Token <<SET>>\nEnvZId <<SET>>").unwrap()
-    );
+    assert!(status_output_is_bound("Environment:\nAccount Token <<SET>>\nEnvZId <<SET>>").unwrap());
     assert!(
         !status_output_is_bound("To create a local environment use the zrok2 enable command.")
             .unwrap()
@@ -296,10 +288,8 @@ fn detects_bound_status_without_reading_secrets() {
         .unwrap()
     );
     assert!(
-        status_output_is_bound(
-            "Environment:\n\x1b[1mAccount Token\x1b[0m <<SET>>\nEnvZId <<SET>>"
-        )
-        .unwrap()
+        status_output_is_bound("Environment:\n\x1b[1mAccount Token\x1b[0m <<SET>>\nEnvZId <<SET>>")
+            .unwrap()
     );
 }
 
@@ -931,19 +921,11 @@ fn reclaims_only_the_current_environments_exact_fixed_public_share() {
     .unwrap();
 
     assert_eq!(
-        reclaimable_share_token(
-            &shares.shares,
-            "current-environment",
-            "elves-junxin367"
-        ),
+        reclaimable_share_token(&shares.shares, "current-environment", "elves-junxin367"),
         Some("reclaim-me")
     );
     assert_eq!(
-        reclaimable_share_token(
-            &shares.shares,
-            "missing-environment",
-            "elves-junxin367"
-        ),
+        reclaimable_share_token(&shares.shares, "missing-environment", "elves-junxin367"),
         None
     );
 }

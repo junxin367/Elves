@@ -3,7 +3,9 @@
 fn main() {
     // 只为所属 Codex 提供可复用的无窗口 stdio 计时入口；不初始化桌面、Tokio 或代理。
     let mut hook_args = std::env::args_os().skip(1);
-    if hook_args.next().as_deref() == Some(std::ffi::OsStr::new(elves_harness::CODEX_TIMING_HOOK_ARG)) {
+    if hook_args.next().as_deref()
+        == Some(std::ffi::OsStr::new(elves_harness::CODEX_TIMING_HOOK_ARG))
+    {
         if let Some(scope) = hook_args.next().and_then(|s| s.into_string().ok()) {
             elves_harness::run_codex_timing_hook(&scope);
         }

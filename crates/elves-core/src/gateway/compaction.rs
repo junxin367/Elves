@@ -37,9 +37,7 @@ use crate::proxy_log::{
     extract_reasoning_tokens_from_response_body,
 };
 use crate::request_headers::{RequestContext, ResponsesRequestOperation};
-use crate::settings::{
-    BackendSettings, LayeredCompactionModelUsage, RelayProfile, RelayProtocol,
-};
+use crate::settings::{BackendSettings, LayeredCompactionModelUsage, RelayProfile, RelayProtocol};
 
 /// 写入 `ProxyRequestRecord` 的分层压缩与独立压缩模型审计字段。
 #[derive(Debug, Clone, Default)]
@@ -77,7 +75,8 @@ pub(crate) fn to_cache_protocol(proto: RelayProtocol) -> CacheProtocol {
 
 /// 展开 Responses 透传请求中的代理合成压缩载荷，同时将旧 v2 合成项转换为普通 assistant 消息。
 pub(crate) fn normalize_responses_synthetic_compaction(body: &Value) -> Value {
-    let mut expanded = layered_compaction::expand_synthetic_local_compaction_request_for_upstream(body);
+    let mut expanded =
+        layered_compaction::expand_synthetic_local_compaction_request_for_upstream(body);
     if let Some(input) = expanded.get_mut("input").and_then(Value::as_array_mut) {
         for item in input {
             if let Some(text) = layered_compaction::synthetic_remote_compaction_history_text(item) {
@@ -191,7 +190,10 @@ fn select_independent_compaction_model(
     if !settings.should_use_independent_compaction_model(lease_valid) {
         return None;
     }
-    Some((configured.to_string(), settings.layered_compaction_model_usage))
+    Some((
+        configured.to_string(),
+        settings.layered_compaction_model_usage,
+    ))
 }
 
 impl Gateway {
@@ -507,13 +509,14 @@ impl Gateway {
                     };
 
                     let before_response_body = serde_json::to_string(&resp_obj).ok();
-                    let mut built = layered_compaction::build_compaction_success_response_with_rollout(
-                        original_request,
-                        kind,
-                        &resp_obj,
-                        &options,
-                        rollout_reference.as_deref(),
-                    );
+                    let mut built =
+                        layered_compaction::build_compaction_success_response_with_rollout(
+                            original_request,
+                            kind,
+                            &resp_obj,
+                            &options,
+                            rollout_reference.as_deref(),
+                        );
                     if !original_model.is_empty() {
                         layered_compaction::restore_response_model(
                             &mut built.response,
@@ -532,9 +535,7 @@ impl Gateway {
                         independent_compaction_model: used_independent
                             .as_ref()
                             .map(|(m, _)| m.clone()),
-                        independent_compaction_usage: used_independent
-                            .as_ref()
-                            .map(|(_, u)| *u),
+                        independent_compaction_usage: used_independent.as_ref().map(|(_, u)| *u),
                         layered_compaction_triggered: built.layered.triggered,
                         layered_compaction_retain_tokens: built
                             .layered

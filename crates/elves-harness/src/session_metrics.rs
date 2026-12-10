@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
+use super::session_metrics_cost as billing;
 use elves_core::cache_expiry::{CacheExpiry, SessionCacheExpiry, infer_cache_expiry};
 use serde_json::{Value, json};
-use super::session_metrics_cost as billing;
 
 mod fee_history;
 
@@ -16,11 +16,17 @@ mod fee_history;
 pub(crate) fn file_identity(file: &File) -> std::io::Result<(u64, u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
         .map_err(std::io::Error::other)?;
-    Ok((info.dwVolumeSerialNumber.into(), info.nFileIndexHigh.into(), info.nFileIndexLow.into()))
+    Ok((
+        info.dwVolumeSerialNumber.into(),
+        info.nFileIndexHigh.into(),
+        info.nFileIndexLow.into(),
+    ))
 }
 
 #[cfg(not(windows))]
@@ -212,8 +218,12 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
         .filter(|parts| !parts.is_empty())
         .map(|parts| parts.iter().collect())
         .unwrap_or_else(|| vec![raw]);
-    let unsuitable = parts.iter().any(|p| p["type"].as_str().is_some_and(|k| k != "message"))
-        || frame.get("parent_tool_use_id").is_some_and(|v| !v.is_null());
+    let unsuitable = parts
+        .iter()
+        .any(|p| p["type"].as_str().is_some_and(|k| k != "message"))
+        || frame
+            .get("parent_tool_use_id")
+            .is_some_and(|v| !v.is_null());
     let mut input = 0_u64;
     let mut output = 0_u64;
     let mut steps = 0_u64;
@@ -275,9 +285,15 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
         return;
     }
     // 同一请求的流式接替不重复计费；低于已确认用量的快照不能回退对应的模型/缓存费用明细。
-    let billing_parts = billing::merge_claude_parts(&current["billingParts"], billing::claude_parts(message));
+    let billing_parts =
+        billing::merge_claude_parts(&current["billingParts"], billing::claude_parts(message));
     let billing_parts = if billing::parts_total(&billing_parts)
-        .is_some_and(|total| total != input.saturating_add(output)) { Value::Null } else { billing_parts };
+        .is_some_and(|total| total != input.saturating_add(output))
+    {
+        Value::Null
+    } else {
+        billing_parts
+    };
     // 用户要求按原生记录倒计时：同一请求的流式接替及历史重读保留首次时间，不用刷新到达时间续期。
     let cache_observed = timestamp(&current["cacheObservedAtMs"])
         .or_else(|| timestamp(&current["observedAtMs"]))
@@ -297,12 +313,18 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
         "cacheObservedAtMs":cache_observed,"cacheModel":message["model"],"cacheExpiry":cache_expiry,
         "billingParts":billing_parts, "apiTimingIneligible":unsuitable});
     if changed_output && !turn["_metricsLlmDurationMs"].is_null() {
-        turn.as_object_mut().unwrap().remove("_metricsLlmDurationMs");
+        turn.as_object_mut()
+            .unwrap()
+            .remove("_metricsLlmDurationMs");
     }
 }
 
 /// 只接受本会话、本条原生输入、完整助手请求集合一致的计时；重放相同回执不算更新。
-pub(super) fn claude_api_timing_update(turns: &[Value], receipt: &Value, native_id: &str) -> Option<(usize, u64)> {
+pub(super) fn claude_api_timing_update(
+    turns: &[Value],
+    receipt: &Value,
+    native_id: &str,
+) -> Option<(usize, u64)> {
     if receipt["session_id"].as_str()? != native_id {
         return None;
     }
@@ -312,20 +334,27 @@ pub(super) fn claude_api_timing_update(turns: &[Value], receipt: &Value, native_
     if ids.is_empty() || ids.len() > billing::MAX_PARTS {
         return None;
     }
-    let (index, turn) = turns.iter().enumerate().rev().find(|(_, t)| t["_nativeUserId"] == owner)?;
+    let (index, turn) = turns
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, t)| t["_nativeUserId"] == owner)?;
     let requests = turn["_metricsRequests"].as_object()?;
     if requests.len() != ids.len() || count(&turn["_metricsLlmDurationMs"]) == Some(ms) {
         return None;
     }
     let unique: HashSet<_> = ids.iter().filter_map(Value::as_str).collect();
-    (unique.len() == ids.len() && requests.keys().all(|id| unique.contains(id.as_str()))).then_some((index, ms))
+    (unique.len() == ids.len() && requests.keys().all(|id| unique.contains(id.as_str())))
+        .then_some((index, ms))
 }
 
 pub(super) fn retain_claude_api_timings(turns: &mut [Value], previous: &[Value]) {
     let mut saved = HashMap::new();
     for old in previous {
         if let (Some(ms), Some(user), Some(requests)) = (
-            count(&old["_metricsLlmDurationMs"]), old["_nativeUserId"].as_str(), old["_metricsRequests"].as_object(),
+            count(&old["_metricsLlmDurationMs"]),
+            old["_nativeUserId"].as_str(),
+            old["_metricsRequests"].as_object(),
         ) {
             saved.insert(user, (ms, requests));
         }
@@ -334,29 +363,61 @@ pub(super) fn retain_claude_api_timings(turns: &mut [Value], previous: &[Value])
         return;
     }
     for turn in turns {
-        let (Some(user), Some(requests)) = (turn["_nativeUserId"].as_str(), turn["_metricsRequests"].as_object()) else { continue };
+        let (Some(user), Some(requests)) = (
+            turn["_nativeUserId"].as_str(),
+            turn["_metricsRequests"].as_object(),
+        ) else {
+            continue;
+        };
         if let Some((ms, old)) = saved.get(user)
             && old.len() == requests.len()
-            && requests.iter().all(|(id, req)| old.get(id).is_some_and(|prior| prior["outputTokens"] == req["outputTokens"]))
+            && requests.iter().all(|(id, req)| {
+                old.get(id)
+                    .is_some_and(|prior| prior["outputTokens"] == req["outputTokens"])
+            })
         {
             turn["_metricsLlmDurationMs"] = json!(ms);
         }
     }
 }
 
-pub(super) fn observe_claude_generation_timings(turns: &mut [Value], receipt: &Value, native_id: &str) {
-    if receipt["session_id"].as_str() != Some(native_id) { return; }
-    let Some(messages) = receipt["messages"].as_array().filter(|messages| messages.len() <= 2048) else { return };
+pub(super) fn observe_claude_generation_timings(
+    turns: &mut [Value],
+    receipt: &Value,
+    native_id: &str,
+) {
+    if receipt["session_id"].as_str() != Some(native_id) {
+        return;
+    }
+    let Some(messages) = receipt["messages"]
+        .as_array()
+        .filter(|messages| messages.len() <= 2048)
+    else {
+        return;
+    };
     let mut durations = HashMap::new();
     for message in messages {
-        let (Some(id), Some(ms)) = (message["message_id"].as_str().filter(|id| !id.is_empty()), count(&message["duration_ms"])) else { return };
-        if durations.insert(id, ms).is_some() { return; }
+        let (Some(id), Some(ms)) = (
+            message["message_id"].as_str().filter(|id| !id.is_empty()),
+            count(&message["duration_ms"]),
+        ) else {
+            return;
+        };
+        if durations.insert(id, ms).is_some() {
+            return;
+        }
     }
     for turn in turns {
-        let request_ids: Vec<_> = turn["_metricsRequests"].as_object().into_iter().flat_map(|requests| requests.keys().cloned()).collect();
+        let request_ids: Vec<_> = turn["_metricsRequests"]
+            .as_object()
+            .into_iter()
+            .flat_map(|requests| requests.keys().cloned())
+            .collect();
         for id in request_ids {
             if let Some(ms) = durations.get(id.as_str()) {
-                if !turn["_metricsGenerationRequests"].is_object() { turn["_metricsGenerationRequests"] = json!({}); }
+                if !turn["_metricsGenerationRequests"].is_object() {
+                    turn["_metricsGenerationRequests"] = json!({});
+                }
                 if turn["_metricsGenerationRequests"][&id].is_null() {
                     turn["_metricsGenerationRequests"][&id] = json!(ms);
                 }
@@ -366,14 +427,33 @@ pub(super) fn observe_claude_generation_timings(turns: &mut [Value], receipt: &V
 }
 
 pub(super) fn retain_claude_generation_timings(turns: &mut [Value], previous: &[Value]) {
-    let saved: HashMap<_, _> = previous.iter().filter_map(|turn|
-        turn["_nativeUserId"].as_str().map(|id| (id, &turn["_metricsGenerationRequests"]))).collect();
+    let saved: HashMap<_, _> = previous
+        .iter()
+        .filter_map(|turn| {
+            turn["_nativeUserId"]
+                .as_str()
+                .map(|id| (id, &turn["_metricsGenerationRequests"]))
+        })
+        .collect();
     for turn in turns {
-        let Some(old) = turn["_nativeUserId"].as_str().and_then(|user| saved.get(user)) else { continue };
-        let request_ids: Vec<_> = turn["_metricsRequests"].as_object().into_iter().flat_map(|requests| requests.keys().cloned()).collect();
-        let timings: serde_json::Map<_, _> = request_ids.into_iter().filter_map(|id|
-            count(&old[&id]).map(|ms| (id, json!(ms)))).collect();
-        if !timings.is_empty() { turn["_metricsGenerationRequests"] = Value::Object(timings); }
+        let Some(old) = turn["_nativeUserId"]
+            .as_str()
+            .and_then(|user| saved.get(user))
+        else {
+            continue;
+        };
+        let request_ids: Vec<_> = turn["_metricsRequests"]
+            .as_object()
+            .into_iter()
+            .flat_map(|requests| requests.keys().cloned())
+            .collect();
+        let timings: serde_json::Map<_, _> = request_ids
+            .into_iter()
+            .filter_map(|id| count(&old[&id]).map(|ms| (id, json!(ms))))
+            .collect();
+        if !timings.is_empty() {
+            turn["_metricsGenerationRequests"] = Value::Object(timings);
+        }
     }
 }
 
@@ -384,21 +464,34 @@ pub(super) fn claude(turns: &[Value]) -> Value {
 
 pub(super) fn claude_billing_checked(turn: &Value) -> bool {
     // 早期 v2 只保存 token，不能因版本号相同阻止从原生记录补齐费用。
-    turn["_metricsVersion"] == 3 || (turn["_metricsVersion"] == 2
-        && turn["_metricsRequests"].as_object().into_iter().flatten().all(|(_, r)| r["billingParts"].is_array()))
+    turn["_metricsVersion"] == 3
+        || (turn["_metricsVersion"] == 2
+            && turn["_metricsRequests"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .all(|(_, r)| r["billingParts"].is_array()))
 }
 
 pub(super) fn restore_claude_billing(turn: &mut Value, native: &Value) {
-    let Some(requests) = turn["_metricsRequests"].as_object_mut() else { return };
+    let Some(requests) = turn["_metricsRequests"].as_object_mut() else {
+        return;
+    };
     for (id, req) in requests {
-        if req["billingParts"].is_array() { continue; }
+        if req["billingParts"].is_array() {
+            continue;
+        }
         restore_claude_request_fee(req, &native[id]);
     }
 }
 
 pub(super) fn restore_claude_request_fee(req: &mut Value, orig: &Value) {
-    let expected = count(&req["inputTokens"]).zip(count(&req["outputTokens"])).and_then(|(i,o)| i.checked_add(o));
-    if expected.is_some() && req["inputTokens"] == orig["inputTokens"] && req["outputTokens"] == orig["outputTokens"]
+    let expected = count(&req["inputTokens"])
+        .zip(count(&req["outputTokens"]))
+        .and_then(|(i, o)| i.checked_add(o));
+    if expected.is_some()
+        && req["inputTokens"] == orig["inputTokens"]
+        && req["outputTokens"] == orig["outputTokens"]
         && billing::parts_total(&orig["billingParts"]) == expected
     {
         req["billingParts"] = orig["billingParts"].clone();
@@ -482,11 +575,9 @@ pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
         }
     }
     let any_usage = !by_id.is_empty();
-    let total = by_id
-        .values()
-        .fold(0_u64, |sum, (input, output)| {
-            sum.saturating_add(*input).saturating_add(*output)
-        });
+    let total = by_id.values().fold(0_u64, |sum, (input, output)| {
+        sum.saturating_add(*input).saturating_add(*output)
+    });
     let mut session_bill = billing::SessionBill::default();
     let mut session_billing_complete = any_usage && total <= SAFE_INTEGER;
     if session_billing_complete {
@@ -555,7 +646,8 @@ pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
         {
             return None;
         }
-        let start = timestamp(&turn["turnStartedAtMs"]).or_else(|| timestamp(&turn["startedAt"]))?;
+        let start =
+            timestamp(&turn["turnStartedAtMs"]).or_else(|| timestamp(&turn["startedAt"]))?;
         now.checked_sub(start).filter(|&ms| ms > 0)
     });
     // 用户确认“步”为模型调用次数，“总”为当前原生会话累计；不把工具数量或子代理汇总混入。
@@ -601,7 +693,9 @@ pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
     session_speed.apply(&mut metrics);
     // 用户要求汇总本轮各次模型生成区间；缺任一次首尾输出证据就隐藏，不用旧 API 总耗时替代。
     if let Some(turn) = latest
-        && let Some(requests) = turn["_metricsRequests"].as_object().filter(|requests| !requests.is_empty())
+        && let Some(requests) = turn["_metricsRequests"]
+            .as_object()
+            .filter(|requests| !requests.is_empty())
     {
         if let Some(ms) = requests.keys().try_fold(0_u64, |sum, id| {
             sum.checked_add(count(&turn["_metricsGenerationRequests"][id])?)
@@ -664,11 +758,9 @@ impl CodexSideMetrics {
         tokens: u64,
         gap: bool,
     ) {
-        if !gap
-            && !model.is_empty()
-            && input.checked_add(output) == Some(tokens)
-        {
-            self.session_bill.add(&billing::responses_part(model, last, true, service_tier));
+        if !gap && !model.is_empty() && input.checked_add(output) == Some(tokens) {
+            self.session_bill
+                .add(&billing::responses_part(model, last, true, service_tier));
         } else {
             self.session_billing_incomplete = true;
         }
@@ -708,7 +800,15 @@ impl CodexSideMetrics {
         }
         self.total_incomplete |= gap;
         self.total = self.total.saturating_add(tokens);
-        self.record_session_billing(model, last, &usage["serviceTier"], input, output, tokens, gap);
+        self.record_session_billing(
+            model,
+            last,
+            &usage["serviceTier"],
+            input,
+            output,
+            tokens,
+            gap,
+        );
         if !model.is_empty() {
             let previous = self
                 .cache
@@ -760,7 +860,15 @@ impl CodexSideMetrics {
         self.native_total = Some(native_total);
         self.total_incomplete |= gap;
         self.total = self.total.saturating_add(tokens);
-        self.record_session_billing(model, last, &usage["serviceTier"], input, output, tokens, gap);
+        self.record_session_billing(
+            model,
+            last,
+            &usage["serviceTier"],
+            input,
+            output,
+            tokens,
+            gap,
+        );
         if !model.is_empty() {
             let previous = self
                 .cache
@@ -772,34 +880,59 @@ impl CodexSideMetrics {
         }
     }
 
-    pub(super) fn observe(&mut self, turn_id: &str, usage: &Value, model: &str, at: u64, has_model_output: bool) {
+    pub(super) fn observe(
+        &mut self,
+        turn_id: &str,
+        usage: &Value,
+        model: &str,
+        at: u64,
+        has_model_output: bool,
+    ) {
         let last = &usage["last"];
         let (Some(native_total), Some(tokens), Some(input), Some(output)) = (
             count(&usage["total"]["totalTokens"]),
             count(&last["totalTokens"]),
             count(&last["inputTokens"]),
             count(&last["outputTokens"]),
-        ) else { return; };
+        ) else {
+            return;
+        };
         // 用户要求独立记账：只累加侧边当前轮次的请求用量；含父历史的原生累计值仅用于判重和检查缺口。
         // 压缩后的上下文估算只有 totalTokens（input=0, output=0），不算模型调用；
         // 对非标中转站（total != input + output）仍计入步数与总计，仅在计费拆分处严格校验相加一致。
-        if tokens == 0 || (input == 0 && output == 0) { return; }
-        let Some(base) = native_total.checked_sub(tokens) else { return; };
+        if tokens == 0 || (input == 0 && output == 0) {
+            return;
+        }
+        let Some(base) = native_total.checked_sub(tokens) else {
+            return;
+        };
         // 仅在尚未建立任何侧边基线且无模型输出时，将首帧视作 fork 继承快照定基线；
         // 基线一旦确立（如先收到继承快照或先执行 /compact），后续新增调用（base >= previous）即使早于 item 帧也不得静默吞掉。
         if self.native_total.is_none() && !has_model_output {
             self.native_total = self.native_total.max(Some(native_total));
             return;
         }
-        if self.native_total.is_some_and(|previous| base < previous) { return; }
+        if self.native_total.is_some_and(|previous| base < previous) {
+            return;
+        }
         let gap = self.native_total.is_some_and(|previous| base > previous);
         self.native_total = Some(native_total);
         self.total_incomplete |= gap;
         self.total = self.total.saturating_add(tokens);
-        self.record_session_billing(model, last, &usage["serviceTier"], input, output, tokens, gap);
+        self.record_session_billing(
+            model,
+            last,
+            &usage["serviceTier"],
+            input,
+            output,
+            tokens,
+            gap,
+        );
         if self.round.as_ref().is_none_or(|round| round.id != turn_id) {
             self.round = Some(CodexSideRound {
-                id: turn_id.to_owned(), cached_input: Some(0), ..Default::default()
+                id: turn_id.to_owned(),
+                cached_input: Some(0),
+                ..Default::default()
             });
         }
         let round = self.round.as_mut().unwrap();
@@ -813,12 +946,22 @@ impl CodexSideMetrics {
             .map(|(total, cached)| total.saturating_add(cached));
         round.observed_at = at;
         round.incomplete |= gap;
-        if input.checked_add(output) == Some(tokens) && round.billing_parts.len() < billing::MAX_PARTS {
-            round.billing_parts.push(billing::responses_part(model, last, true, &usage["serviceTier"]));
+        if input.checked_add(output) == Some(tokens)
+            && round.billing_parts.len() < billing::MAX_PARTS
+        {
+            round.billing_parts.push(billing::responses_part(
+                model,
+                last,
+                true,
+                &usage["serviceTier"],
+            ));
         } else {
             round.billing_incomplete = true;
         }
-        let previous = self.cache.as_ref().filter(|(_, name, _)| name == model)
+        let previous = self
+            .cache
+            .as_ref()
+            .filter(|(_, name, _)| name == model)
             .and_then(|(_, _, expiry)| *expiry);
         let expiry = infer_cache_expiry("responses", model, &Value::Null, last, at, previous);
         self.cache = Some((at, model.to_owned(), expiry));
@@ -835,11 +978,14 @@ impl CodexSideMetrics {
         first_token: Option<(String, u64)>,
         live_now_ms: Option<u64>,
     ) -> Value {
-        let Some(round) = &self.round else { return Value::Null; };
+        let Some(round) = &self.round else {
+            return Value::Null;
+        };
         let Some(turn) = turns.iter().rev().find(|turn| turn["id"] == round.id) else {
             return Value::Null;
         };
-        let start = timestamp(&turn["turnStartedAtMs"]).or_else(|| codex_side_time(&turn["startedAt"]));
+        let start =
+            timestamp(&turn["turnStartedAtMs"]).or_else(|| codex_side_time(&turn["startedAt"]));
         let speed_duration = count(&turn["durationMs"]).or_else(|| {
             let end = timestamp(&turn["turnCompletedAtMs"])
                 .or_else(|| codex_side_time(&turn["completedAt"]))
@@ -857,14 +1003,22 @@ impl CodexSideMetrics {
             }
             now.checked_sub(start?).filter(|&ms| ms > 0)
         });
-        let first_token = first_token.filter(|(id, _)| id == &round.id)
+        let first_token = first_token
+            .filter(|(id, _)| id == &round.id)
             .and_then(|(_, observed)| start.and_then(|start| observed.checked_sub(start)));
         let mut metrics = summary(
-            "codex-side", &round.id,
+            "codex-side",
+            &round.id,
             (!self.total_incomplete && self.total <= SAFE_INTEGER).then_some(self.total),
-            (!round.incomplete && round.tokens <= SAFE_INTEGER)
-                .then_some((round.input, round.output, round.tokens, round.steps)),
-            speed_duration, first_token, round.cached_input,
+            (!round.incomplete && round.tokens <= SAFE_INTEGER).then_some((
+                round.input,
+                round.output,
+                round.tokens,
+                round.steps,
+            )),
+            speed_duration,
+            first_token,
+            round.cached_input,
         );
         if let Some(ms) = live_duration {
             metrics["durationMs"] = json!(ms);
@@ -876,8 +1030,15 @@ impl CodexSideMetrics {
         if let Some((at, model, expiry)) = &self.cache {
             add_native_cache_expiry(&mut metrics, Some(*at), model, *expiry);
         }
-        billing::attach(&mut metrics, json!(round.billing_parts), !round.incomplete && !round.billing_incomplete);
-        self.session_bill.attach(&mut metrics, !self.total_incomplete && !self.session_billing_incomplete);
+        billing::attach(
+            &mut metrics,
+            json!(round.billing_parts),
+            !round.incomplete && !round.billing_incomplete,
+        );
+        self.session_bill.attach(
+            &mut metrics,
+            !self.total_incomplete && !self.session_billing_incomplete,
+        );
         metrics
     }
 }
@@ -952,19 +1113,40 @@ impl CodexMetrics {
         }
         if row["type"] == "token_usage_record" {
             // 只有完全一致的原生响应身份可与代理摘要对账；用量仍只由 token_count 路径累计。
-            if self.turn_id.is_empty() || payload["turn_id"] != self.turn_id || self.response_ambiguous { return; }
-            if let (Some(thread), Some(id), Some(out)) = (payload["thread_id"].as_str(),
-                payload["response_id"].as_str().filter(|s| !s.is_empty() && s.len()<=512), count(&payload["usage"]["output_tokens"]))
+            if self.turn_id.is_empty()
+                || payload["turn_id"] != self.turn_id
+                || self.response_ambiguous
             {
-                if self.response_thread.as_deref().is_some_and(|known|known!=thread)
-                    || self.response_outputs.len()>=billing::MAX_PARTS && !self.response_outputs.contains_key(id) {
-                    self.response_ambiguous=true;
+                return;
+            }
+            if let (Some(thread), Some(id), Some(out)) = (
+                payload["thread_id"].as_str(),
+                payload["response_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 512),
+                count(&payload["usage"]["output_tokens"]),
+            ) {
+                if self
+                    .response_thread
+                    .as_deref()
+                    .is_some_and(|known| known != thread)
+                    || self.response_outputs.len() >= billing::MAX_PARTS
+                        && !self.response_outputs.contains_key(id)
+                {
+                    self.response_ambiguous = true;
                     self.response_outputs.clear();
                     self.ambiguous_turns.insert(self.turn_id.clone());
                     self.turn_witnesses.remove(&self.turn_id);
                 } else {
-                    self.response_thread.get_or_insert_with(||thread.into());
-                    self.response_outputs.entry(id.into()).and_modify(|n|{if *n!=Some(out){*n=None;}}).or_insert(Some(out));
+                    self.response_thread.get_or_insert_with(|| thread.into());
+                    self.response_outputs
+                        .entry(id.into())
+                        .and_modify(|n| {
+                            if *n != Some(out) {
+                                *n = None;
+                            }
+                        })
+                        .or_insert(Some(out));
                 }
             }
             return;
@@ -976,8 +1158,11 @@ impl CodexMetrics {
                     self.cache_observed_at = None;
                 }
                 self.model = model.to_owned();
-                self.service_tier = payload.get("service_tier").or_else(|| payload.get("serviceTier"))
-                    .cloned().unwrap_or(Value::Null);
+                self.service_tier = payload
+                    .get("service_tier")
+                    .or_else(|| payload.get("serviceTier"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 // 保留原生记录明确提供的保留策略；没有记录时按该模型默认值估算。
                 self.cache_request = json!({});
                 for field in ["prompt_cache_options", "prompt_cache_retention"] {
@@ -1084,8 +1269,7 @@ impl CodexMetrics {
                     .zip(count(&last["output_tokens"]))
                     .zip(count(&last["total_tokens"]))
                     .and_then(|((input, output), tokens)| {
-                        (tokens > 0 && (input > 0 || output > 0))
-                            .then_some((input, output, tokens))
+                        (tokens > 0 && (input > 0 || output > 0)).then_some((input, output, tokens))
                     });
                 let Some((input, output, tokens)) = real_call else {
                     return;
@@ -1123,9 +1307,8 @@ impl CodexMetrics {
                     self.steps += 1;
                     self.observed = at;
                     if input.checked_add(output) == Some(tokens) {
-                        let part = billing::responses_part(
-                            &self.model, last, false, &self.service_tier,
-                        );
+                        let part =
+                            billing::responses_part(&self.model, last, false, &self.service_tier);
                         self.session_bill.add(&part);
                         if self.billing_parts.len() < billing::MAX_PARTS {
                             self.billing_parts.push(part);
@@ -1194,8 +1377,15 @@ impl CodexMetrics {
             &self.model,
             self.cache_expiry,
         );
-        billing::attach(&mut metrics, json!(self.billing_parts), self.billing_complete);
-        self.session_bill.attach(&mut metrics, !self.tail_skipped && !self.session_billing_incomplete);
+        billing::attach(
+            &mut metrics,
+            json!(self.billing_parts),
+            self.billing_complete,
+        );
+        self.session_bill.attach(
+            &mut metrics,
+            !self.tail_skipped && !self.session_billing_incomplete,
+        );
         metrics
     }
 
@@ -1225,7 +1415,10 @@ impl CodexMetrics {
                 value["totalIncomplete"] = json!(true);
                 Value::Null
             };
-            self.session_bill.attach(&mut value, self.own_complete && !self.session_billing_incomplete);
+            self.session_bill.attach(
+                &mut value,
+                self.own_complete && !self.session_billing_incomplete,
+            );
         }
         value
     }
@@ -1286,7 +1479,12 @@ pub(super) fn codex(home: &Path, id: &str, first_token: Option<(String, u64)>) -
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn codex_thread(home: &Path, id: &str, first_token: Option<(String, u64)>, attached: bool) -> Value {
+pub(super) fn codex_thread(
+    home: &Path,
+    id: &str,
+    first_token: Option<(String, u64)>,
+    attached: bool,
+) -> Value {
     codex_thread_live(home, id, first_token, attached, None)
 }
 
@@ -1297,14 +1495,34 @@ pub(super) fn codex_thread_live(
     attached: bool,
     live_turn: Option<(String, u64)>,
 ) -> Value {
-    codex_thread_live_at(&crate::paths::default_app_state_dir(), home, id, first_token, attached, live_turn)
+    codex_thread_live_at(
+        &crate::paths::default_app_state_dir(),
+        home,
+        id,
+        first_token,
+        attached,
+        live_turn,
+    )
 }
 
-pub(super) fn codex_thread_live_at(dir: &Path, home: &Path, id: &str, first_token: Option<(String,u64)>,
-    attached: bool, live_turn: Option<(String,u64)>) -> Value {
+pub(super) fn codex_thread_live_at(
+    dir: &Path,
+    home: &Path,
+    id: &str,
+    first_token: Option<(String, u64)>,
+    attached: bool,
+    live_turn: Option<(String, u64)>,
+) -> Value {
     let (mut value, timing_ctx) = super::context_usage::rollout_path(home, id)
         .and_then(|path| {
-            read_codex_kind_with_context(&path, first_token, attached, live_turn.as_ref(), Some((dir, home, id))).ok()
+            read_codex_kind_with_context(
+                &path,
+                first_token,
+                attached,
+                live_turn.as_ref(),
+                Some((dir, home, id)),
+            )
+            .ok()
         })
         .unwrap_or((Value::Null, None));
     if let Some((turn, _)) = live_turn
@@ -1375,7 +1593,9 @@ fn read_codex_kind_with_context(
         if let Some((dir, home, thread)) = source
             && !attached
             && let Some(total) = count(&metrics["totalTokens"])
-            && (parser.tail_skipped || parser.session_billing_incomplete || parser.session_bill.tokens() != Some(total))
+            && (parser.tail_skipped
+                || parser.session_billing_incomplete
+                || parser.session_bill.tokens() != Some(total))
         {
             if let Some(book) = fee_history::read(dir, home, thread, path, total) {
                 book.attach(&mut metrics, true);
@@ -1409,9 +1629,7 @@ fn read_codex_kind_with_context(
     let metadata = file.metadata()?;
     let (len, modified) = (metadata.len(), metadata.modified().ok());
     let cached = {
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(entry) = guard.get_mut(path) {
             entry.accessed = Instant::now();
             Some(entry.clone())

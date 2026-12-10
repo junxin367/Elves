@@ -202,12 +202,17 @@ impl Antigravity {
             CommandAction::Approve | CommandAction::Answer => {
                 self.cmd_respond_pending(cmd.as_str(), &ctx).await
             }
-            CommandAction::ForkThread => self.fork_thread(ctx.id, ctx.payload, ctx.authorization).await,
+            CommandAction::ForkThread => {
+                self.fork_thread(ctx.id, ctx.payload, ctx.authorization)
+                    .await
+            }
             CommandAction::DeleteThread => {
                 self.delete_permanently(&ctx.conversation, ctx.payload, ctx.authorization)
                     .await
             }
-            CommandAction::WarmSession => Ok(json!({ "ok": true, "threadId": ctx.id, "warm": false })),
+            CommandAction::WarmSession => {
+                Ok(json!({ "ok": true, "threadId": ctx.id, "warm": false }))
+            }
             CommandAction::Compact => self.cmd_compact(&ctx).await,
             // 前置已短路或 Antigravity 不支持的动作显式列明。
             CommandAction::RetryTurn
@@ -241,9 +246,8 @@ impl Antigravity {
         if ctx.conversation.side_ephemeral() == Some(true) && parsed_goal.is_some() {
             return Err(error(409, "临时侧边会话不支持目标模式"));
         }
-        let want_steer = payload["sendMode"] == "steer"
-            && payload["queueOnly"] != true
-            && parsed_goal.is_none();
+        let want_steer =
+            payload["sendMode"] == "steer" && payload["queueOnly"] != true && parsed_goal.is_none();
         // 仅在 saved 锁内明确确认当前会话正在执行时允许入队或按 sendMode 直接引导；空闲时直接通过 ACP 发送。
         if let Some(handled) = self
             .handle_active_send_if_needed(
@@ -298,7 +302,12 @@ impl Antigravity {
         } else if let Some(mode) = payload["permissionMode"]
             .as_str()
             .map(str::trim)
-            .filter(|m| matches!(*m, "default" | "accept-edits" | "auto" | "bypassPermissions"))
+            .filter(|m| {
+                matches!(
+                    *m,
+                    "default" | "accept-edits" | "auto" | "bypassPermissions"
+                )
+            })
         {
             c.permission_mode = Some(mode.to_owned());
         }
@@ -754,7 +763,12 @@ impl Antigravity {
         } else if let Some(mode) = payload["permissionMode"]
             .as_str()
             .map(str::trim)
-            .filter(|m| matches!(*m, "default" | "accept-edits" | "auto" | "bypassPermissions"))
+            .filter(|m| {
+                matches!(
+                    *m,
+                    "default" | "accept-edits" | "auto" | "bypassPermissions"
+                )
+            })
         {
             c.permission_mode = Some(mode.to_owned());
         }
@@ -1033,10 +1047,7 @@ impl Antigravity {
         // 用户要求（2026-12-09）：队列门控与 Claude 保持一致，允许带着已暂停/待发排队消息及取回草稿编辑，
         // 仅拦截发送中或送达未知（sending/unknown）消息以及待确认的审批/提问。
         if c.remote_queue.has_unconfirmed_message() {
-            return Err(error(
-                409,
-                "请先核对尚未确认的消息，再编辑最后一条消息",
-            ));
+            return Err(error(409, "请先核对尚未确认的消息，再编辑最后一条消息"));
         }
         if self
             .requests
@@ -1045,10 +1056,7 @@ impl Antigravity {
             .get(id)
             .is_some_and(|r| !r.is_empty())
         {
-            return Err(error(
-                409,
-                "请先处理待确认的审批或提问，再编辑最后一条消息",
-            ));
+            return Err(error(409, "请先处理待确认的审批或提问，再编辑最后一条消息"));
         }
         // 回退前强制校验并同步最新本地转录（Fail-Closed），避免外部新增轮次或未落盘轮次导致误回退上一轮。
         self.sync_local_transcript_strict_for_edit(id, c).await?;
@@ -1060,10 +1068,7 @@ impl Antigravity {
             ));
         }
         if c.remote_queue.has_unconfirmed_message() {
-            return Err(error(
-                409,
-                "请先核对尚未确认的消息，再编辑最后一条消息",
-            ));
+            return Err(error(409, "请先核对尚未确认的消息，再编辑最后一条消息"));
         }
         if self
             .requests
@@ -1072,10 +1077,7 @@ impl Antigravity {
             .get(id)
             .is_some_and(|r| !r.is_empty())
         {
-            return Err(error(
-                409,
-                "请先处理待确认的审批或提问，再编辑最后一条消息",
-            ));
+            return Err(error(409, "请先处理待确认的审批或提问，再编辑最后一条消息"));
         }
         if !c.edit_history_head.is_empty()
             && payload["historyHead"].as_str() != Some(c.edit_history_head.as_str())
@@ -1179,7 +1181,12 @@ impl Antigravity {
         if let Some(mode) = edited_payload["permissionMode"]
             .as_str()
             .map(str::trim)
-            .filter(|m| matches!(*m, "default" | "accept-edits" | "auto" | "bypassPermissions"))
+            .filter(|m| {
+                matches!(
+                    *m,
+                    "default" | "accept-edits" | "auto" | "bypassPermissions"
+                )
+            })
         {
             c.permission_mode = Some(mode.to_owned());
         }
@@ -1222,8 +1229,7 @@ impl Antigravity {
             conv.passive_wakeup.allow_unbaselined_idle_capture = true;
             conv.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
             conv.updated_at = now_ms();
-            conv.rewound_transcript_len =
-                before_transcript_len.or(Some(conv.local_transcript_len));
+            conv.rewound_transcript_len = before_transcript_len.or(Some(conv.local_transcript_len));
             // 清零回退前旧水位，避免重发首轮把回退前 mtime/len 当基线，同时首捕许可仅限紧后单次派发消费一次。
             conv.local_transcript_mtime_ms = 0;
             conv.local_transcript_len = 0;
@@ -1424,16 +1430,18 @@ impl Antigravity {
         let payload = ctx.payload;
         let c = &ctx.conversation;
         if c.is_side() {
-            return Err(error(
-                409,
-                "侧边会话继承所属主会话权限，不能单独修改权限",
-            ));
+            return Err(error(409, "侧边会话继承所属主会话权限，不能单独修改权限"));
         }
         // 用户要求 Antigravity 去除计划模式，增加无限制模式（bypassPermissions）；
         // 切入/切出无限制模式时，若当前会话空闲则关闭旧 ACP 连接，使下一轮按新启动参数接回。
         let mode = payload["permissionMode"]
             .as_str()
-            .filter(|m| matches!(*m, "default" | "accept-edits" | "auto" | "bypassPermissions"))
+            .filter(|m| {
+                matches!(
+                    *m,
+                    "default" | "accept-edits" | "auto" | "bypassPermissions"
+                )
+            })
             .ok_or_else(|| error(400, "Antigravity 权限模式无效"))?;
         let want_skip = mode == "bypassPermissions";
         let mut applied_live = false;
@@ -1635,9 +1643,8 @@ impl Antigravity {
                 } else if conv.active_turn_id.is_none() && conv.passive_wakeup.is_active() {
                     // 实时核对而非沿用 session_cancel 前旧快照：受管轮次刚结束转入被动唤醒时同样触发 AfterStop。
                     conv.passive_wakeup.stop_requested = true;
-                    conv.passive_wakeup.stop_deadline_ms = Some(
-                        now_ms().saturating_add(PASSIVE_STOP_MAX_DELAY.as_millis() as u64),
-                    );
+                    conv.passive_wakeup.stop_deadline_ms =
+                        Some(now_ms().saturating_add(PASSIVE_STOP_MAX_DELAY.as_millis() as u64));
                     passive_stop_gen = Some(self.bump_passive_settle_gen(id));
                 } else {
                     // 即使本次停止仅命中待审批请求或会话刚在 session_cancel 期间结束，
@@ -1769,7 +1776,11 @@ impl Antigravity {
                 let target_turn_idx = pending
                     .turn_id
                     .as_deref()
-                    .and_then(|tid| conv.turns.iter().rposition(|t| t["id"].as_str() == Some(tid)))
+                    .and_then(|tid| {
+                        conv.turns
+                            .iter()
+                            .rposition(|t| t["id"].as_str() == Some(tid))
+                    })
                     .or_else(|| conv.turns.len().checked_sub(1));
                 if let Some(t_idx) = target_turn_idx {
                     let turn = &mut conv.turns[t_idx];

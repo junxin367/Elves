@@ -5,18 +5,29 @@ fn generation_timing_agy_ignores_tool_results_polling_and_terminal_delay() {
     let mut turn = json!({"id":"turn","status":"inProgress","items":[],
         "_generationTiming":crate::generation_metrics::GenerationTiming::new("turn")});
     let chunk = |kind, text| json!({"sessionUpdate":kind,"content":{"type":"text","text":text}});
-    apply_session_update(&mut turn, &chunk("agent_thought_chunk","think"), 1000);
-    apply_session_update(&mut turn, &chunk("agent_message_chunk","answer"), 1300);
+    apply_session_update(&mut turn, &chunk("agent_thought_chunk", "think"), 1000);
+    apply_session_update(&mut turn, &chunk("agent_message_chunk", "answer"), 1300);
     // 非终态新 tool_call 到达代表模型刚吐完工具调用参数（工具尚未执行），将尾边界推进至 9000ms 再封口（8000ms）；
     // 随后 9000..30000 的工具执行与下一步首字等待仍完全不计入。
-    apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call","toolCallId":"tool","status":"in_progress"}), 9000);
-    apply_session_update(&mut turn, &chunk("agent_message_chunk","next"), 30000);
-    apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed"}), 31000);
-    apply_session_update(&mut turn, &chunk("agent_message_chunk","done"), 32000);
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"tool_call","toolCallId":"tool","status":"in_progress"}),
+        9000,
+    );
+    apply_session_update(&mut turn, &chunk("agent_message_chunk", "next"), 30000);
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed"}),
+        31000,
+    );
+    apply_session_update(&mut turn, &chunk("agent_message_chunk", "done"), 32000);
     finalize_turn_items(&mut turn, false, false, 99999);
     let value = compute_session_metrics(&[turn.clone()], &Value::Null, "", 100000);
     assert_eq!(value["generationDurationMs"], 10000);
-    assert_eq!(compute_session_metrics(&[turn], &Value::Null, "", 200000)["generationDurationMs"], 10000);
+    assert_eq!(
+        compute_session_metrics(&[turn], &Value::Null, "", 200000)["generationDurationMs"],
+        10000
+    );
 }
 
 #[test]
@@ -30,12 +41,28 @@ fn generation_timing_agy_counts_visible_spans_without_inferring_request_speed_fr
     });
     let chunk = |kind, text| json!({"sessionUpdate":kind,"content":{"type":"text","text":text}});
     // 第 1 步（静默纯工具步：无任何思考或正文分片，输出 4000 token）
-    apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call","toolCallId":"silent-1","status":"in_progress"}), 10_000);
-    apply_session_update(&mut turn, &json!({"sessionUpdate":"usage_update","used":20_000,"size":1_000_000}), 11_000);
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"tool_call","toolCallId":"silent-1","status":"in_progress"}),
+        10_000,
+    );
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"usage_update","used":20_000,"size":1_000_000}),
+        11_000,
+    );
     // 第 2 步（有思考 + 发起工具，4s，输出 400 token）
     apply_session_update(&mut turn, &chunk("agent_thought_chunk", "plan"), 20_000);
-    apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call","toolCallId":"vis-1","status":"in_progress"}), 24_000);
-    apply_session_update(&mut turn, &json!({"sessionUpdate":"usage_update","used":30_000,"size":1_000_000}), 25_000);
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"tool_call","toolCallId":"vis-1","status":"in_progress"}),
+        24_000,
+    );
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"usage_update","used":30_000,"size":1_000_000}),
+        25_000,
+    );
     // 第 3 步（正在流式输出 39s 尚未封口，但本地转录已抢先落盘该步 6000 token）
     apply_session_update(&mut turn, &chunk("agent_message_chunk", "part1"), 30_000);
     apply_session_update(&mut turn, &chunk("agent_message_chunk", "part2"), 69_000);
@@ -75,8 +102,16 @@ fn generation_timing_agy_prompt_summary_never_divides_full_output_by_single_visi
     });
     let chunk = |kind, text| json!({"sessionUpdate":kind,"content":{"type":"text","text":text}});
     // 前 2 步为静默纯工具步（无流式输出），仅第 3 步有 843ms 可见最终回复。
-    apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call","toolCallId":"t1","status":"in_progress"}), 5_000);
-    apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call","toolCallId":"t2","status":"in_progress"}), 15_000);
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"tool_call","toolCallId":"t1","status":"in_progress"}),
+        5_000,
+    );
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"tool_call","toolCallId":"t2","status":"in_progress"}),
+        15_000,
+    );
     apply_session_update(&mut turn, &chunk("agent_message_chunk", "done-1"), 28_150);
     apply_session_update(&mut turn, &chunk("agent_message_chunk", "done-2"), 28_993);
     finalize_turn_items(&mut turn, false, false, 29_425);
@@ -92,7 +127,8 @@ fn generation_timing_agy_prompt_summary_never_divides_full_output_by_single_visi
         "lastObservedAtMs": 29_425,
         "model": "gemini-4-neon",
     });
-    let before_transcript = compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 30_000);
+    let before_transcript =
+        compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 30_000);
     assert_eq!(before_transcript["generationDurationMs"], 843);
     assert!(before_transcript["tokensPerSecond"].is_null());
 
@@ -108,12 +144,25 @@ fn generation_timing_agy_prompt_summary_never_divides_full_output_by_single_visi
 #[test]
 fn generation_timing_agy_does_not_time_imported_full_messages_or_incomplete_restarts() {
     let mut old = json!({"id":"old","items":[]});
-    apply_session_update(&mut old, &json!({"sessionUpdate":"agent_message","content":{"type":"text","text":"history"}}), 1000);
-    assert!(compute_session_metrics(&[old], &Value::Null, "", 10000)["generationDurationMs"].is_null());
+    apply_session_update(
+        &mut old,
+        &json!({"sessionUpdate":"agent_message","content":{"type":"text","text":"history"}}),
+        1000,
+    );
+    assert!(
+        compute_session_metrics(&[old], &Value::Null, "", 10000)["generationDurationMs"].is_null()
+    );
     let mut current = json!({"id":"current","items":[],
         "_generationTiming":crate::generation_metrics::GenerationTiming::new("current")});
-    apply_session_update(&mut current, &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"x"}}), 1000);
+    apply_session_update(
+        &mut current,
+        &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"x"}}),
+        1000,
+    );
     crate::generation_metrics::update_turn(&mut current, |timing| timing.disconnect());
     finalize_turn_items(&mut current, false, true, 9000);
-    assert!(compute_session_metrics(&[current], &Value::Null, "", 10000)["generationDurationMs"].is_null());
+    assert!(
+        compute_session_metrics(&[current], &Value::Null, "", 10000)["generationDurationMs"]
+            .is_null()
+    );
 }

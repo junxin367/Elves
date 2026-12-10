@@ -2,7 +2,11 @@ use super::*;
 
 fn background_rows(commands: &[&str]) -> Vec<Value> {
     let mut calls = vec![json!({"name":"read_file","args":{"Path":"sample.txt"}})];
-    calls.extend(commands.iter().map(|command| json!({"name":"run_command","args":{"CommandLine":command}})));
+    calls.extend(
+        commands
+            .iter()
+            .map(|command| json!({"name":"run_command","args":{"CommandLine":command}})),
+    );
     let mut rows = vec![
         json!({"type":"USER_INPUT","step_index":0,"content":"测试"}),
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,"tool_calls":calls}),
@@ -17,13 +21,26 @@ fn background_rows(commands: &[&str]) -> Vec<Value> {
     rows
 }
 
-fn background_end(step: usize, task: usize, priority: &str, disposition: &str, result: &str) -> Value {
+fn background_end(
+    step: usize,
+    task: usize,
+    priority: &str,
+    disposition: &str,
+    result: &str,
+) -> Value {
     json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":step,
         "content":format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T01:00:05Z sender=local/task-{task} priority=MESSAGE_PRIORITY_{priority} content=Task id \"local/task-{task}\" {disposition}\n{result}\n\nCommand output:\n  原始输出\n第二行  \n</SYSTEM_MESSAGE>")})
 }
 
 fn parse_background_rows(rows: &[Value]) -> LocalTranscript {
-    parse_transcript_jsonl(&rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"), "local")
+    parse_transcript_jsonl(
+        &rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "local",
+    )
 }
 
 #[test]
@@ -39,23 +56,48 @@ fn background_task_timer_yields_and_only_its_own_native_message_settles_it() {
     let open = parse_background_rows(&rows);
     assert_eq!(open.background_tasks.len(), 1);
     assert_eq!(open.background_tasks[0]["backgroundKind"], "timer");
-    assert_eq!(open.turns[0]["items"][1]["backgroundTaskId"], "local/task-2");
-    let signal = |sender: &str, body: &str| json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":4,
-        "content":format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T09:03:41Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={body}\n</SYSTEM_MESSAGE>")});
+    assert_eq!(
+        open.turns[0]["items"][1]["backgroundTaskId"],
+        "local/task-2"
+    );
+    let signal = |sender: &str, body: &str| {
+        json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":4,
+        "content":format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T09:03:41Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={body}\n</SYSTEM_MESSAGE>")})
+    };
     let reply = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":5,"content":"继续工作"});
-    for wrong in [signal("other/task-2", "检查结果"), signal("local/task-2", "不相关")] {
+    for wrong in [
+        signal("other/task-2", "检查结果"),
+        signal("local/task-2", "不相关"),
+    ] {
         let mut sample = rows.clone();
         sample.extend([wrong, reply.clone()]);
-        assert_eq!(parse_background_rows(&sample).background_tasks[0]["backgroundStatus"], "unknown");
+        assert_eq!(
+            parse_background_rows(&sample).background_tasks[0]["backgroundStatus"],
+            "unknown"
+        );
     }
-    rows.push(signal("local/task-2","检查结果"));
+    rows.push(signal("local/task-2", "检查结果"));
     let ended = parse_background_rows(&rows);
     assert_eq!(ended.background_tasks[0]["backgroundStatus"], "completed");
-    assert!(!ended.turns[0]["items"].as_array().unwrap().iter().any(|i| i["type"] == "backgroundTaskContinuation"));
+    assert!(
+        !ended.turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["type"] == "backgroundTaskContinuation")
+    );
     rows.push(reply);
     let parsed = parse_background_rows(&rows);
-    let notice = parsed.turns[0]["items"].as_array().unwrap().iter().find(|i| i["type"] == "backgroundTaskContinuation").unwrap();
-    assert_eq!((&notice["kind"], &notice["status"]), (&json!("timer"), &json!("triggered")));
+    let notice = parsed.turns[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "backgroundTaskContinuation")
+        .unwrap();
+    assert_eq!(
+        (&notice["kind"], &notice["status"]),
+        (&json!("timer"), &json!("triggered"))
+    );
     assert!(parsed.background_tasks[0]["exitCode"].is_null());
     let records = crate::background_tasks::historical(&parsed.turns, None);
     assert_eq!(records["local/task-2"]["kind"], "timer");
@@ -64,34 +106,92 @@ fn background_task_timer_yields_and_only_its_own_native_message_settles_it() {
 #[test]
 fn background_tasks_include_mixed_parallel_commands_and_low_priority_cancellation() {
     let mut rows = background_rows(&["first\nsecond", "another"]);
-    rows.push(background_end(5, 4, "LOW", "was canceled with result:", "Tool execution was canceled"));
-    rows.push(background_end(6, 3, "HIGH", "finished with result:", "Command exited with code 0."));
+    rows.push(background_end(
+        5,
+        4,
+        "LOW",
+        "was canceled with result:",
+        "Tool execution was canceled",
+    ));
+    rows.push(background_end(
+        6,
+        3,
+        "HIGH",
+        "finished with result:",
+        "Command exited with code 0.",
+    ));
     let parsed = parse_background_rows(&rows);
     assert_eq!(parsed.background_tasks.len(), 2);
     assert_eq!(parsed.background_tasks[0]["backgroundStatus"], "completed");
-    assert_eq!(parsed.background_tasks[1]["backgroundDisposition"], "cancelled");
+    assert_eq!(
+        parsed.background_tasks[1]["backgroundDisposition"],
+        "cancelled"
+    );
     assert_eq!(parsed.background_tasks[0]["command"], "first\nsecond");
-    assert_eq!(parsed.background_tasks[0]["aggregatedOutput"], "  原始输出\n第二行  ");
-    assert_eq!(parsed.turns[0]["items"][2]["backgroundTaskId"], "local/task-3");
-    assert_eq!(parsed.turns[0]["items"][3]["backgroundTaskId"], "local/task-4");
-    assert!(parsed.turns[0]["items"].as_array().unwrap().iter().all(|i| i["type"] != "backgroundTaskContinuation"));
+    assert_eq!(
+        parsed.background_tasks[0]["aggregatedOutput"],
+        "  原始输出\n第二行  "
+    );
+    assert_eq!(
+        parsed.turns[0]["items"][2]["backgroundTaskId"],
+        "local/task-3"
+    );
+    assert_eq!(
+        parsed.turns[0]["items"][3]["backgroundTaskId"],
+        "local/task-4"
+    );
+    assert!(
+        parsed.turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["type"] != "backgroundTaskContinuation")
+    );
 }
 
 #[test]
 fn background_task_native_progress_and_child_replies_require_a_yield_and_real_output() {
-    let model = |step, text: &str| json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
-        "model":"m","step_index":step,"content":text});
-    let note = |step, sender: &str, body: &str| json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE",
-        "step_index":step,"content":format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T08:42:02Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={body}\n</SYSTEM_MESSAGE>")});
+    let model = |step, text: &str| {
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "model":"m","step_index":step,"content":text})
+    };
+    let note = |step, sender: &str, body: &str| {
+        json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE",
+        "step_index":step,"content":format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T08:42:02Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={body}\n</SYSTEM_MESSAGE>")})
+    };
     let mut rows = background_rows(&["audit"]);
-    rows.extend([model(4, "等回执"), note(5, "local/task-3","Background command is still running after 900s: audit"),
-        model(6, "处理进度")]);
+    rows.extend([
+        model(4, "等回执"),
+        note(
+            5,
+            "local/task-3",
+            "Background command is still running after 900s: audit",
+        ),
+        model(6, "处理进度"),
+    ]);
     let parsed = parse_background_rows(&rows);
     let items = parsed.turns[0]["items"].as_array().unwrap();
-    assert!(items.iter().any(|i| i["kind"] == "progress" && i["status"] == "notified"));
-    assert_eq!(parsed.background_tasks[0]["backgroundStatus"], "unknown", "进度不是命令完成");
-    rows[5] = note(5, "local/task-3","Background command is still running after 900s: other");
-    assert!(!parse_background_rows(&rows).turns[0]["items"].as_array().unwrap().iter().any(|i| i["kind"] == "progress"));
+    assert!(
+        items
+            .iter()
+            .any(|i| i["kind"] == "progress" && i["status"] == "notified")
+    );
+    assert_eq!(
+        parsed.background_tasks[0]["backgroundStatus"], "unknown",
+        "进度不是命令完成"
+    );
+    rows[5] = note(
+        5,
+        "local/task-3",
+        "Background command is still running after 900s: other",
+    );
+    assert!(
+        !parse_background_rows(&rows).turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "progress")
+    );
     rows.truncate(1);
     rows.extend([
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,
@@ -101,9 +201,21 @@ fn background_task_native_progress_and_child_replies_require_a_yield_and_real_ou
         model(3,"等回信"), note(4,"worker","完成核查"), model(5,"处理回信"),
     ]);
     let parsed = parse_background_rows(&rows);
-    assert!(parsed.turns[0]["items"].as_array().unwrap().iter().any(|i| i["kind"] == "agentReply" && i["status"] == "received"));
-    rows[4] = note(4,"other","完成核查");
-    assert!(!parse_background_rows(&rows).turns[0]["items"].as_array().unwrap().iter().any(|i| i["kind"] == "agentReply"));
+    assert!(
+        parsed.turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "agentReply" && i["status"] == "received")
+    );
+    rows[4] = note(4, "other", "完成核查");
+    assert!(
+        !parse_background_rows(&rows).turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "agentReply")
+    );
 }
 
 #[test]
@@ -117,16 +229,41 @@ fn background_task_managed_wait_from_native_turn_does_not_need_card_output() {
     let parsed = parse_background_rows(&rows);
     saved[0]["turnStartedAtMs"] = parsed.turns[0]["turnStartedAtMs"].clone();
     super::super::task_notices::merge_managed(&mut saved, &parsed.turns);
-    assert!(super::super::task_notices::has_pending_wait(&saved[0], "local", 0));
-    assert!(saved[0]["items"][1]["backgroundTaskId"].is_null(), "并行同文不猜卡片，但宿主仍需保护");
+    assert!(super::super::task_notices::has_pending_wait(
+        &saved[0], "local", 0
+    ));
+    assert!(
+        saved[0]["items"][1]["backgroundTaskId"].is_null(),
+        "并行同文不猜卡片，但宿主仍需保护"
+    );
     super::super::task_notices::merge_managed(&mut saved, &parse_background_rows(&rows[..1]).turns);
-    assert!(super::super::task_notices::has_pending_wait(&saved[0], "local", 0), "缺少启动的快照不能释放连接");
-    rows.push(background_end(5,3,"HIGH","finished with result:","Command exited with code 0."));
-    rows.push(background_end(6,4,"LOW","was canceled with result:","Tool execution was canceled"));
+    assert!(
+        super::super::task_notices::has_pending_wait(&saved[0], "local", 0),
+        "缺少启动的快照不能释放连接"
+    );
+    rows.push(background_end(
+        5,
+        3,
+        "HIGH",
+        "finished with result:",
+        "Command exited with code 0.",
+    ));
+    rows.push(background_end(
+        6,
+        4,
+        "LOW",
+        "was canceled with result:",
+        "Tool execution was canceled",
+    ));
     super::super::task_notices::merge_managed(&mut saved, &parse_background_rows(&rows).turns);
-    assert!(!super::super::task_notices::has_pending_wait(&saved[0], "local", 0));
+    assert!(!super::super::task_notices::has_pending_wait(
+        &saved[0], "local", 0
+    ));
     super::super::task_notices::merge_managed(&mut saved, &parsed.turns);
-    assert!(!super::super::task_notices::has_pending_wait(&saved[0], "local", 0), "迟到启动不能复活已结算的等待");
+    assert!(
+        !super::super::task_notices::has_pending_wait(&saved[0], "local", 0),
+        "迟到启动不能复活已结算的等待"
+    );
 }
 
 #[test]
@@ -143,42 +280,96 @@ fn background_task_from_earlier_turn_explains_only_the_later_native_reply_once()
     let mut saved = parsed.turns.clone();
     for (index, turn) in saved.iter_mut().enumerate() {
         turn["id"] = json!(format!("agy-turn-{index}"));
-        turn["items"].as_array_mut().unwrap().retain(|i| i["type"] != "backgroundTaskContinuation");
+        turn["items"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|i| i["type"] != "backgroundTaskContinuation");
     }
-    for _ in 0..2 { super::super::task_notices::merge_managed(&mut saved, &parsed.turns); }
-    let notices = |t: &Value| t["items"].as_array().unwrap().iter().filter(|i| i["type"] == "backgroundTaskContinuation").count();
-    assert_eq!((notices(&saved[0]), notices(&saved[1])), (0,1));
+    for _ in 0..2 {
+        super::super::task_notices::merge_managed(&mut saved, &parsed.turns);
+    }
+    let notices = |t: &Value| {
+        t["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["type"] == "backgroundTaskContinuation")
+            .count()
+    };
+    assert_eq!((notices(&saved[0]), notices(&saved[1])), (0, 1));
 }
 
 #[test]
 fn background_tasks_keep_duplicate_commands_separate_without_guessing_chat_owners() {
     let mut rows = background_rows(&["same", "same"]);
-    rows.push(background_end(5, 3, "HIGH", "finished with result:", "Command exited with code 0."));
-    rows.push(background_end(6, 4, "HIGH", "finished with result:", "Command exited with code 7."));
+    rows.push(background_end(
+        5,
+        3,
+        "HIGH",
+        "finished with result:",
+        "Command exited with code 0.",
+    ));
+    rows.push(background_end(
+        6,
+        4,
+        "HIGH",
+        "finished with result:",
+        "Command exited with code 7.",
+    ));
     rows.push(rows[5].clone());
     let parsed = parse_background_rows(&rows);
     assert_eq!(parsed.background_tasks.len(), 2);
     assert_eq!(parsed.background_tasks[0]["exitCode"], 0);
     assert_eq!(parsed.background_tasks[1]["exitCode"], 7);
-    assert!(parsed.turns[0]["items"].as_array().unwrap().iter().all(|i| i["backgroundTaskId"].is_null()));
-    let view = crate::background_tasks::historical(&[json!({"items":parsed.background_tasks})], None);
+    assert!(
+        parsed.turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["backgroundTaskId"].is_null())
+    );
+    let view =
+        crate::background_tasks::historical(&[json!({"items":parsed.background_tasks})], None);
     assert_eq!(view.len(), 2);
-    assert!(view.values().all(|row| row["canStop"] == false && row.get("output").is_none()));
+    assert!(
+        view.values()
+            .all(|row| row["canStop"] == false && row.get("output").is_none())
+    );
 }
 
 #[test]
 fn background_tasks_accept_verified_receipts_between_parallel_results() {
     let mut rows = background_rows(&["first", "second"]);
     let mut second = rows.pop().unwrap();
-    rows.push(background_end(4, 3, "HIGH", "finished with result:", "Command exited with code 0."));
+    rows.push(background_end(
+        4,
+        3,
+        "HIGH",
+        "finished with result:",
+        "Command exited with code 0.",
+    ));
     second["step_index"] = json!(5);
-    second["content"] = json!(second["content"].as_str().unwrap().replace("task-4", "task-5"));
+    second["content"] = json!(
+        second["content"]
+            .as_str()
+            .unwrap()
+            .replace("task-4", "task-5")
+    );
     rows.push(second);
-    rows.push(background_end(6, 5, "LOW", "was canceled with result:", "Tool execution was canceled"));
+    rows.push(background_end(
+        6,
+        5,
+        "LOW",
+        "was canceled with result:",
+        "Tool execution was canceled",
+    ));
     let parsed = parse_background_rows(&rows);
     assert_eq!(parsed.background_tasks.len(), 2);
     assert_eq!(parsed.background_tasks[0]["backgroundStatus"], "completed");
-    assert_eq!(parsed.background_tasks[1]["backgroundDisposition"], "cancelled");
+    assert_eq!(
+        parsed.background_tasks[1]["backgroundDisposition"],
+        "cancelled"
+    );
 }
 
 #[test]
@@ -188,27 +379,73 @@ fn background_tasks_require_native_launch_scope_and_exact_command_description() 
         ("source", json!("USER")),
         ("status", json!("DONE")),
         ("step_index", json!(99)),
-        ("content", json!(original[3]["content"].as_str().unwrap().replace("local/task-", "other/task-"))),
-        ("content", json!(original[3]["content"].as_str().unwrap().replace("Task Description: work", "Task Description: workload"))),
-        ("content", json!("stdout\nTool is running as a background task with task id: local/task-3")),
+        (
+            "content",
+            json!(
+                original[3]["content"]
+                    .as_str()
+                    .unwrap()
+                    .replace("local/task-", "other/task-")
+            ),
+        ),
+        (
+            "content",
+            json!(
+                original[3]["content"]
+                    .as_str()
+                    .unwrap()
+                    .replace("Task Description: work", "Task Description: workload")
+            ),
+        ),
+        (
+            "content",
+            json!("stdout\nTool is running as a background task with task id: local/task-3"),
+        ),
     ] {
         let mut rows = original.clone();
         rows[3][field] = value;
-        rows.push(background_end(4, 3, "HIGH", "finished with result:", "Command exited with code 0."));
-        assert!(parse_background_rows(&rows).background_tasks.is_empty(), "{field}");
+        rows.push(background_end(
+            4,
+            3,
+            "HIGH",
+            "finished with result:",
+            "Command exited with code 0.",
+        ));
+        assert!(
+            parse_background_rows(&rows).background_tasks.is_empty(),
+            "{field}"
+        );
     }
     let mut rows = original;
-    rows.push(background_end(4, 3, "HIGH", "finished with result:", "Command exited with code 0."));
-    let text = format!("{}\n{{broken", rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"));
+    rows.push(background_end(
+        4,
+        3,
+        "HIGH",
+        "finished with result:",
+        "Command exited with code 0.",
+    ));
+    let text = format!(
+        "{}\n{{broken",
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
     let parsed = parse_transcript_jsonl(&text, "local");
-    assert_eq!(parsed.background_tasks[0]["backgroundStatus"], "completed", "截断尾行不能清除已经核实的结果");
+    assert_eq!(
+        parsed.background_tasks[0]["backgroundStatus"], "completed",
+        "截断尾行不能清除已经核实的结果"
+    );
 }
 
 #[test]
 fn background_task_receipts_only_explain_a_verified_native_continuation() {
     const LAUNCH: &str = "Tool is running as a background task with task id: local/task-2";
-    let receipt = |tail: &str, first: &str| format!(
-        "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T02:56:50Z sender=local/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"local/task-2\" {tail}\n{first}\n\nCommand output:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>");
+    let receipt = |tail: &str, first: &str| {
+        format!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T02:56:50Z sender=local/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"local/task-2\" {tail}\n{first}\n\nCommand output:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"
+        )
+    };
     let rows = vec![
         json!({"type":"USER_INPUT","step_index":0,"content":"跑测试"}),
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,
@@ -217,12 +454,26 @@ fn background_task_receipts_only_explain_a_verified_native_continuation() {
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":3,"content":"已转入后台"}),
         json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":4,
             "content":receipt("finished with result:", "Command exited with code 0.")}),
-        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":5,"content":"原生回复"})
+        json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":5,"content":"原生回复"}),
     ];
-    let parse = |rows: &[Value]| parse_transcript_jsonl(&rows.iter().map(Value::to_string)
-        .collect::<Vec<_>>().join("\n"), "local").turns;
-    let count = |turns: &[Value]| turns.iter().flat_map(|turn| turn["items"].as_array().unwrap())
-        .filter(|item| item["type"] == "backgroundTaskContinuation").count();
+    let parse = |rows: &[Value]| {
+        parse_transcript_jsonl(
+            &rows
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "local",
+        )
+        .turns
+    };
+    let count = |turns: &[Value]| {
+        turns
+            .iter()
+            .flat_map(|turn| turn["items"].as_array().unwrap())
+            .filter(|item| item["type"] == "backgroundTaskContinuation")
+            .count()
+    };
     assert_eq!(count(&parse(&rows[..5])), 0, "只有回执，没有续跑");
     let projected = parse(&rows);
     let items = projected[0]["items"].as_array().unwrap();
@@ -230,21 +481,48 @@ fn background_task_receipts_only_explain_a_verified_native_continuation() {
     assert_eq!(items[1]["aggregatedOutput"], "Command exited with code 0.");
     assert_eq!(items[3]["type"], "backgroundTaskContinuation");
     assert_eq!(items[4]["text"], "原生回复");
-    let mut managed = vec![json!({"id":"agy-turn-test","error":{"message":"原错误"},"items":[
+    let mut managed = vec![
+        json!({"id":"agy-turn-test","error":{"message":"原错误"},"items":[
         {"type":"commandExecution","id":"agy-tool-one","command":"test","aggregatedOutput":LAUNCH},
-        {"type":"agentMessage","id":"agy-msg-one","text":"原生回复"}]})];
-    assert!(super::super::task_notices::has_pending_wait(&managed[0], "local", 0));
-    assert!(!super::super::task_notices::has_pending_wait(&managed[0], "different", 0));
-    for _ in 0..2 { super::super::task_notices::merge_managed(&mut managed, &projected); }
+        {"type":"agentMessage","id":"agy-msg-one","text":"原生回复"}]}),
+    ];
+    assert!(super::super::task_notices::has_pending_wait(
+        &managed[0],
+        "local",
+        0
+    ));
+    assert!(!super::super::task_notices::has_pending_wait(
+        &managed[0],
+        "different",
+        0
+    ));
+    for _ in 0..2 {
+        super::super::task_notices::merge_managed(&mut managed, &projected);
+    }
     assert_eq!(count(&managed), 1);
     assert_eq!(managed[0]["items"][1]["id"], items[3]["id"]);
     assert_eq!(managed[0]["items"][2]["id"], "agy-msg-one");
-    assert_eq!(managed[0]["items"][0]["aggregatedOutput"], "Command exited with code 0.");
+    assert_eq!(
+        managed[0]["items"][0]["aggregatedOutput"],
+        "Command exited with code 0."
+    );
     assert_eq!(managed[0]["error"]["message"], "原错误");
-    assert!(!super::super::task_notices::has_pending_wait(&managed[0], "local", 0));
+    assert!(!super::super::task_notices::has_pending_wait(
+        &managed[0],
+        "local",
+        0
+    ));
     for (tail, line, expected) in [
-        ("finished with result:", "Command exited with code 1.", "failed"),
-        ("was canceled with result:", "Tool execution was canceled", "stopped"),
+        (
+            "finished with result:",
+            "Command exited with code 1.",
+            "failed",
+        ),
+        (
+            "was canceled with result:",
+            "Tool execution was canceled",
+            "stopped",
+        ),
         ("finished with result:", "arbitrary tool output", "unknown"),
     ] {
         let mut sample = rows.clone();
@@ -252,18 +530,44 @@ fn background_task_receipts_only_explain_a_verified_native_continuation() {
         let result = parse(&sample);
         assert_eq!(count(&result), 0);
         assert_eq!(result[0]["items"][1]["backgroundStatus"], expected);
-        let records=crate::background_tasks::historical(&result, Some("local/task-2"));
-        let row=records.get("local/task-2").expect("已核实的所属命令");
-        assert_eq!(row["status"], if expected=="stopped" {"cancelled"} else {expected});
-        assert_eq!(row["canStop"],false);
-        let view=crate::background_tasks::result("local",records.into_values().collect(),None,None);
-        assert_eq!(view["records"].as_array().unwrap().len(),usize::from(expected!="unknown"));
-        assert_eq!(result[0]["items"].as_array().unwrap().last().unwrap()["text"], "原生回复");
+        let records = crate::background_tasks::historical(&result, Some("local/task-2"));
+        let row = records.get("local/task-2").expect("已核实的所属命令");
+        assert_eq!(
+            row["status"],
+            if expected == "stopped" {
+                "cancelled"
+            } else {
+                expected
+            }
+        );
+        assert_eq!(row["canStop"], false);
+        let view =
+            crate::background_tasks::result("local", records.into_values().collect(), None, None);
+        assert_eq!(
+            view["records"].as_array().unwrap().len(),
+            usize::from(expected != "unknown")
+        );
+        assert_eq!(
+            result[0]["items"].as_array().unwrap().last().unwrap()["text"],
+            "原生回复"
+        );
     }
-    for (row, key, value) in [(4,"source",json!("USER")),(5,"step_index",json!(7)),
-        (3,"tool_calls",json!([{"name":"read_file"}])),(2,"content",json!("lookalike")),
-        (4,"content",json!(receipt("finished with result:","Command exited with code 0.").replace("sender=local","sender=other")))] {
-        let mut sample = rows.clone(); sample[row][key] = value;
+    for (row, key, value) in [
+        (4, "source", json!("USER")),
+        (5, "step_index", json!(7)),
+        (3, "tool_calls", json!([{"name":"read_file"}])),
+        (2, "content", json!("lookalike")),
+        (
+            4,
+            "content",
+            json!(
+                receipt("finished with result:", "Command exited with code 0.")
+                    .replace("sender=local", "sender=other")
+            ),
+        ),
+    ] {
+        let mut sample = rows.clone();
+        sample[row][key] = value;
         assert_eq!(count(&parse(&sample)), 0, "{key}");
     }
 }
@@ -280,18 +584,32 @@ fn history_error_records_preserve_native_fields_and_record_time() {
             "created_at":"1970-01-01T00:00:02Z","error":raw,"content":detail}),
         json!({"type":"ERROR_MESSAGE","step_index":2,"content":detail,"created_at":"unknown"}),
     ];
-    let parsed = parse_transcript_jsonl(&entries.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"), "test");
+    let parsed = parse_transcript_jsonl(
+        &entries
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "test",
+    );
     let turn = &parsed.turns[0];
     assert!(turn.get("error").is_none(), "历史单条错误不是整轮终态");
     let items = turn["items"].as_array().unwrap();
-    assert_eq!(items.len(), 3, "重复步骤按原生身份去重，不能生成重复错误记录");
+    assert_eq!(
+        items.len(),
+        3,
+        "重复步骤按原生身份去重，不能生成重复错误记录"
+    );
     assert_eq!(items[1]["type"], "error");
     assert_eq!(items[1]["source"], "antigravity");
     assert_eq!(items[1]["nativeMessage"], raw);
     assert_eq!(items[1]["nativeDetails"], json!([detail]));
     assert_eq!(items[1]["recordedAtMs"], 2000);
     assert_eq!(items[2]["nativeMessage"], detail, "content 原文也不能裁剪");
-    assert!(items[2].get("recordedAtMs").is_none(), "未知时间不能借用轮次结束时间");
+    assert!(
+        items[2].get("recordedAtMs").is_none(),
+        "未知时间不能借用轮次结束时间"
+    );
 }
 
 #[test]
@@ -301,19 +619,38 @@ fn history_error_does_not_override_a_later_success_or_invent_a_user_message() {
         json!({"type":"ERROR_MESSAGE","step_index":3,"source":"SYSTEM","status":"DONE","error":raw}),
         json!({"type":"PLANNER_RESPONSE","step_index":4,"status":"DONE","content":"recovered reply"}),
     ];
-    let parsed = parse_transcript_jsonl(&entries.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"), "test");
+    let parsed = parse_transcript_jsonl(
+        &entries
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "test",
+    );
     let turn = &parsed.turns[0];
     assert_eq!(turn["status"], "completed");
     assert!(turn.get("error").is_none());
     assert_eq!(turn["items"][0]["nativeMessage"], raw);
     assert_eq!(turn["items"][1]["text"], "recovered reply");
-    assert!(turn["items"].as_array().unwrap().iter().all(|item| item["type"] != "userMessage"));
+    assert!(
+        turn["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["type"] != "userMessage")
+    );
     let trailing = parse_transcript_jsonl(&json!({
         "type":"ERROR_MESSAGE","step_index":5,"status":"DONE","error":{"message":raw,"details":"detail"}
     }).to_string(), "test");
-    assert!(trailing.turns[0].get("error").is_none(), "文件末尾有错误记录也不能猜测整轮已失败");
+    assert!(
+        trailing.turns[0].get("error").is_none(),
+        "文件末尾有错误记录也不能猜测整轮已失败"
+    );
     assert_eq!(trailing.turns[0]["items"][0]["nativeMessage"], raw);
-    assert_eq!(trailing.turns[0]["items"][0]["nativeDetails"], json!(["detail"]));
+    assert_eq!(
+        trailing.turns[0]["items"][0]["nativeDetails"],
+        json!(["detail"])
+    );
 }
 
 #[test]
@@ -331,29 +668,44 @@ fn agy_metrics_full_history_deduplicates_and_repairs_usage_without_changing_owne
     assert_eq!(parsed.turns[0]["_acpUsage"]["steps"], 1);
     assert_eq!(parsed.turns[1]["_acpUsage"]["totalTokens"], 11);
     assert_eq!(parsed.token_usage["total"]["totalTokens"], 241);
-    let incomplete = parse_transcript_jsonl(concat!(
-        "{\"type\":\"USER_INPUT\",\"step_index\":0,\"content\":\"a\"}\n",
-        "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"input_tokens\":100,\"output_tokens\":10}\n",
-    ), "test");
+    let incomplete = parse_transcript_jsonl(
+        concat!(
+            "{\"type\":\"USER_INPUT\",\"step_index\":0,\"content\":\"a\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"input_tokens\":100,\"output_tokens\":10}\n",
+        ),
+        "test",
+    );
     assert!(incomplete.turns[0]["_acpUsage"]["totalTokens"].is_null());
     assert!(incomplete.turns[0]["_acpUsage"]["cachedReadTokens"].is_null());
-    let missing_step = parse_transcript_jsonl(concat!(
-        "{\"type\":\"USER_INPUT\",\"step_index\":0,\"content\":\"a\"}\n",
-        "{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":10}\n",
-    ), "test");
+    let missing_step = parse_transcript_jsonl(
+        concat!(
+            "{\"type\":\"USER_INPUT\",\"step_index\":0,\"content\":\"a\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":10}\n",
+        ),
+        "test",
+    );
     assert_eq!(missing_step.turns[0]["_agyUsageIncomplete"], true);
-    assert!(missing_step.turns[0]["_acpUsage"].is_null(), "物理行号不能用来伪造调用身份");
+    assert!(
+        missing_step.turns[0]["_acpUsage"].is_null(),
+        "物理行号不能用来伪造调用身份"
+    );
 }
 
 #[test]
 fn parses_real_antigravity_transcript_jsonl_into_elves_turns() {
     let sample = concat!(
-        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-26T02:07:15Z","content":"<USER_REQUEST>\nAntigravity 是否支持自定义系统提示词\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-26T10:07:15+08:00.\n</ADDITIONAL_METADATA>"}"#, "\n",
-        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T02:07:16Z","model":"gemini-4-neon-xhigh","input_tokens":19520,"cache_read_tokens":0,"output_tokens":321,"thinking":"Checking customization docs","tool_calls":[{"name":"read_file","args":{"Path":"C:\\Users\\demo\\SKILL.md"}}]}"#, "\n",
-        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-26T02:07:17Z","content":"tool output"}"#, "\n",
-        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T02:07:20Z","model":"gemini-4-neon-xhigh","input_tokens":3000,"cache_read_tokens":19520,"output_tokens":500,"content":"支持，可通过 ~/.gemini/GEMINI.md 配置。"}"#, "\n",
-        r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-26T02:11:07Z","content":"<USER_REQUEST>\n第二个问题\n</USER_REQUEST>"}"#, "\n",
-        r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T02:11:10Z","model":"gemini-4-neon-high","content":"第二个回答"}"#, "\n"
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-26T02:07:15Z","content":"<USER_REQUEST>\nAntigravity 是否支持自定义系统提示词\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-26T10:07:15+08:00.\n</ADDITIONAL_METADATA>"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T02:07:16Z","model":"gemini-4-neon-xhigh","input_tokens":19520,"cache_read_tokens":0,"output_tokens":321,"thinking":"Checking customization docs","tool_calls":[{"name":"read_file","args":{"Path":"C:\\Users\\demo\\SKILL.md"}}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-26T02:07:17Z","content":"tool output"}"#,
+        "\n",
+        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T02:07:20Z","model":"gemini-4-neon-xhigh","input_tokens":3000,"cache_read_tokens":19520,"output_tokens":500,"content":"支持，可通过 ~/.gemini/GEMINI.md 配置。"}"#,
+        "\n",
+        r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-26T02:11:07Z","content":"<USER_REQUEST>\n第二个问题\n</USER_REQUEST>"}"#,
+        "\n",
+        r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-26T02:11:10Z","model":"gemini-4-neon-high","content":"第二个回答"}"#,
+        "\n"
     );
     let parsed = parse_transcript_jsonl(sample, "test");
     assert_eq!(parsed.turns.len(), 2);
@@ -374,17 +726,24 @@ fn parses_real_antigravity_transcript_jsonl_into_elves_turns() {
         parsed.turns[0]["items"][3]["text"],
         "支持，可通过 ~/.gemini/GEMINI.md 配置。"
     );
-    assert_eq!(parsed.turns[1]["items"][0]["content"][0]["text"], "第二个问题");
+    assert_eq!(
+        parsed.turns[1]["items"][0]["content"][0]["text"],
+        "第二个问题"
+    );
     assert_eq!(parsed.turns[1]["items"][1]["text"], "第二个回答");
 }
 
 #[test]
 fn parses_checkpoint_and_skips_bare_compact_command() {
     let sample = concat!(
-        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-27T02:00:00Z","content":"<USER_REQUEST>\nhello\n</USER_REQUEST>"}"#, "\n",
-        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T02:00:02Z","model":"claude-sonnet-5-5","input_tokens":1000,"cache_read_tokens":2000,"output_tokens":100,"content":"world"}"#, "\n",
-        r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-27T02:01:00Z","content":"<USER_REQUEST>\n/compact\n</USER_REQUEST>"}"#, "\n",
-        r#"{"step_index":3,"source":"MODEL","type":"CHECKPOINT","status":"DONE","created_at":"2026-11-27T02:01:03Z","model":"gemini-3.8-flash-high","input_tokens":19000,"cache_read_tokens":0,"output_tokens":450}"#, "\n"
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-27T02:00:00Z","content":"<USER_REQUEST>\nhello\n</USER_REQUEST>"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T02:00:02Z","model":"claude-sonnet-5-5","input_tokens":1000,"cache_read_tokens":2000,"output_tokens":100,"content":"world"}"#,
+        "\n",
+        r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-27T02:01:00Z","content":"<USER_REQUEST>\n/compact\n</USER_REQUEST>"}"#,
+        "\n",
+        r#"{"step_index":3,"source":"MODEL","type":"CHECKPOINT","status":"DONE","created_at":"2026-11-27T02:01:03Z","model":"gemini-3.8-flash-high","input_tokens":19000,"cache_read_tokens":0,"output_tokens":450}"#,
+        "\n"
     );
     let parsed = parse_transcript_jsonl(sample, "test");
     assert_eq!(parsed.turns.len(), 2);
@@ -394,7 +753,10 @@ fn parses_checkpoint_and_skips_bare_compact_command() {
     assert_eq!(parsed.turns[1]["items"][0]["summaryInputTokens"], 19000);
     assert_eq!(parsed.turns[1]["items"][0]["summaryOutputTokens"], 450);
     assert!(parsed.turns[1]["items"][0].get("postTokens").is_none());
-    assert_eq!(parsed.turns[1]["items"][0]["compactionModel"], "gemini-3.8-flash");
+    assert_eq!(
+        parsed.turns[1]["items"][0]["compactionModel"],
+        "gemini-3.8-flash"
+    );
     assert_eq!(parsed.model, "claude-sonnet-5-5");
 }
 
@@ -412,8 +774,18 @@ fn automatic_checkpoint_stays_at_native_step_without_summary_leak_or_invented_to
     let parsed = parse_transcript_jsonl(&rows.map(|r| r.to_string()).join("\n"), "sample");
     assert_eq!(parsed.turns.len(), 1);
     let items = parsed.turns[0]["items"].as_array().unwrap();
-    assert_eq!(items.iter().map(|i| i["type"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["userMessage","agentMessage","contextCompaction","agentMessage"]);
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| i["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "userMessage",
+            "agentMessage",
+            "contextCompaction",
+            "agentMessage"
+        ]
+    );
     assert_eq!(items[2]["source"], "automatic");
     assert_eq!(items[2]["summaryInputTokens"], 500);
     assert_eq!(items[2]["summaryOutputTokens"], 23);
@@ -423,22 +795,40 @@ fn automatic_checkpoint_stays_at_native_step_without_summary_leak_or_invented_to
 
 #[test]
 fn compaction_model_requires_matching_calls_within_the_same_input() {
-    let user=json!({"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":0,"created_at":"2026-11-26T03:12:00Z","content":"test"});
-    let before=json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":1,"status":"DONE","model":"model-a","content":"before"});
-    let cp=json!({"type":"CHECKPOINT","source":"SYSTEM","step_index":2,"status":"DONE","created_at":"2026-11-26T03:13:00Z"});
-    let after=json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":4,"status":"DONE","model":"model-a","content":"after"});
-    let run=|middle:&[Value],model:&str,checkpoint:Value|{
-        let mut end=after.clone();end["model"]=json!(model);
-        let rows=[user.clone(),before.clone(),checkpoint].into_iter().chain(middle.iter().cloned()).chain([end]);
-        let parsed=parse_transcript_jsonl(&rows.map(|v|v.to_string()).collect::<Vec<_>>().join("\n"),"sandbox");
+    let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":0,"created_at":"2026-11-26T03:12:00Z","content":"test"});
+    let before = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":1,"status":"DONE","model":"model-a","content":"before"});
+    let cp = json!({"type":"CHECKPOINT","source":"SYSTEM","step_index":2,"status":"DONE","created_at":"2026-11-26T03:13:00Z"});
+    let after = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":4,"status":"DONE","model":"model-a","content":"after"});
+    let run = |middle: &[Value], model: &str, checkpoint: Value| {
+        let mut end = after.clone();
+        end["model"] = json!(model);
+        let rows = [user.clone(), before.clone(), checkpoint]
+            .into_iter()
+            .chain(middle.iter().cloned())
+            .chain([end]);
+        let parsed = parse_transcript_jsonl(
+            &rows.map(|v| v.to_string()).collect::<Vec<_>>().join("\n"),
+            "sandbox",
+        );
         parsed.checkpoints[0].item()
     };
-    assert_eq!(run(&[],"model-a",cp.clone())["compactionModelSource"],"inferred");
-    assert!(run(&[],"model-b",cp.clone())["compactionModel"].is_null());
-    assert!(run(&[user.clone()],"model-a",cp.clone())["compactionModel"].is_null());
-    assert!(run(&[json!({"type":"ERROR_MESSAGE","step_index":3})],"model-a",cp.clone())["compactionModel"].is_null());
-    let mut explicit=cp;explicit["model"]=json!("explicit");
-    assert_eq!(run(&[],"model-a",explicit)["compactionModel"],"explicit");
+    assert_eq!(
+        run(&[], "model-a", cp.clone())["compactionModelSource"],
+        "inferred"
+    );
+    assert!(run(&[], "model-b", cp.clone())["compactionModel"].is_null());
+    assert!(run(&[user.clone()], "model-a", cp.clone())["compactionModel"].is_null());
+    assert!(
+        run(
+            &[json!({"type":"ERROR_MESSAGE","step_index":3})],
+            "model-a",
+            cp.clone()
+        )["compactionModel"]
+            .is_null()
+    );
+    let mut explicit = cp;
+    explicit["model"] = json!("explicit");
+    assert_eq!(run(&[], "model-a", explicit)["compactionModel"], "explicit");
 }
 
 #[test]
@@ -447,11 +837,14 @@ fn automatic_checkpoint_in_native_system_session_needs_no_user_bubble() {
     let cp = json!({"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":116,"created_at":"2026-11-26T12:24:26Z"});
     let reply = json!({"type":"PLANNER_RESPONSE","step_index":117,"content":"继续"});
     let parsed = parse_transcript_jsonl(&format!("{root}\n{cp}\n{reply}\n"), "system-session");
-    assert_eq!(parsed.turns[0]["items"][0]["source"],"automatic");
-    assert_eq!(parsed.turns[0]["items"][1]["type"],"agentMessage");
-    assert_eq!(parsed.turns[0]["items"].as_array().unwrap().len(),2);
+    assert_eq!(parsed.turns[0]["items"][0]["source"], "automatic");
+    assert_eq!(parsed.turns[0]["items"][1]["type"], "agentMessage");
+    assert_eq!(parsed.turns[0]["items"].as_array().unwrap().len(), 2);
     let tail = parse_transcript_jsonl(&format!("{cp}\n{reply}\n"), "truncated");
-    assert!(tail.checkpoints.is_empty(), "缺少原生起点的尾部不能借用当前打开会话");
+    assert!(
+        tail.checkpoints.is_empty(),
+        "缺少原生起点的尾部不能借用当前打开会话"
+    );
 }
 
 #[test]
@@ -496,7 +889,11 @@ fn automatic_checkpoint_calculates_duration_from_same_turn_next_step_only() {
             .join("\n"),
         "cross-turn",
     );
-    assert!(parsed_cross.turns[0]["items"][2].get("durationMs").is_none());
+    assert!(
+        parsed_cross.turns[0]["items"][2]
+            .get("durationMs")
+            .is_none()
+    );
 
     // 超出 30 分钟异常跨度不采用。
     let stale_after = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":3,"status":"DONE","created_at":"2026-11-30T04:00:00Z","content":"late"});
@@ -506,7 +903,11 @@ fn automatic_checkpoint_calculates_duration_from_same_turn_next_step_only() {
             .join("\n"),
         "stale",
     );
-    assert!(parsed_stale.turns[0]["items"][2].get("durationMs").is_none());
+    assert!(
+        parsed_stale.turns[0]["items"][2]
+            .get("durationMs")
+            .is_none()
+    );
 }
 
 #[test]
@@ -514,31 +915,55 @@ fn automatic_checkpoint_calculates_duration_from_same_turn_next_step_only() {
 fn replays_native_automatic_checkpoint_positions() {
     let path = std::env::var_os("ELVES_TEST_AGY_TRANSCRIPT").expect("需要原生转录路径");
     let input = std::fs::read_to_string(path).unwrap();
-    let rows: Vec<Value> = input.lines().filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap()).collect();
+    let rows: Vec<Value> = input
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
     let parsed = parse_transcript_jsonl(&input, "offline");
-    let expected: Vec<u64> = rows.iter().filter(|r| r["type"] == "CHECKPOINT" && r["status"] == "DONE"
-        && r["source"] == "SYSTEM").filter_map(|r| r["step_index"].as_u64()).collect();
+    let expected: Vec<u64> = rows
+        .iter()
+        .filter(|r| r["type"] == "CHECKPOINT" && r["status"] == "DONE" && r["source"] == "SYSTEM")
+        .filter_map(|r| r["step_index"].as_u64())
+        .collect();
     assert!(!expected.is_empty());
-    assert!(!rows.iter().any(|r| r["type"] == "USER_INPUT"
-        && extract_user_request_text(r["content"].as_str().unwrap_or("")) == "/compact"), "本用例针对自动压缩样本");
+    assert!(
+        !rows.iter().any(|r| r["type"] == "USER_INPUT"
+            && extract_user_request_text(r["content"].as_str().unwrap_or("")) == "/compact"),
+        "本用例针对自动压缩样本"
+    );
     let mut actual = Vec::new();
-    let mut counts = [0;3];
+    let mut counts = [0; 3];
     for turn in parsed.turns {
         let items = turn["items"].as_array().unwrap();
-        for (ix, i) in items.iter().enumerate().filter(|(_,i)| i["source"] == "automatic") {
+        for (ix, i) in items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i["source"] == "automatic")
+        {
             let step = i["nativeCheckpointStep"].as_u64().unwrap();
-              counts[0] += usize::from(i["recordedAtMs"].is_u64());
-              counts[1] += usize::from(i["compactionModelSource"]=="inferred");
-              counts[2] += usize::from(i["durationMs"].is_u64());
-              assert!(i["preTokens"].is_null() && i["postTokens"].is_null());
-            if rows.iter().any(|r| r["type"] == "USER_INPUT" && r["step_index"].as_u64().is_some_and(|s| s < step)) {
-                assert!(items[..ix].iter().any(|i| i["type"]=="userMessage"));
+            counts[0] += usize::from(i["recordedAtMs"].is_u64());
+            counts[1] += usize::from(i["compactionModelSource"] == "inferred");
+            counts[2] += usize::from(i["durationMs"].is_u64());
+            assert!(i["preTokens"].is_null() && i["postTokens"].is_null());
+            if rows.iter().any(|r| {
+                r["type"] == "USER_INPUT" && r["step_index"].as_u64().is_some_and(|s| s < step)
+            }) {
+                assert!(items[..ix].iter().any(|i| i["type"] == "userMessage"));
             }
-            let steps = |i:&Value| i["id"].as_str()?.strip_prefix("agy-local-")?
-                .split_once('-')?.1.split('-').next()?.parse::<u64>().ok();
+            let steps = |i: &Value| {
+                i["id"]
+                    .as_str()?
+                    .strip_prefix("agy-local-")?
+                    .split_once('-')?
+                    .1
+                    .split('-')
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            };
             assert!(items[..ix].iter().filter_map(steps).all(|s| s < step));
-            assert!(items[ix+1..].iter().filter_map(steps).all(|s| s > step));
+            assert!(items[ix + 1..].iter().filter_map(steps).all(|s| s > step));
             actual.push(step);
         }
     }
@@ -546,16 +971,33 @@ fn replays_native_automatic_checkpoint_positions() {
     if let Some(path) = std::env::var_os("ELVES_TEST_AGY_SAVED_TURNS") {
         // 读取明确选定的同一原生会话存档，只在内存重放托管合并；验证正文、错误与顺序不因补标记改变。
         let mut saved: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let non_events = |turns: &[Value]| turns.iter().flat_map(|t| t["items"].as_array().into_iter().flatten())
-            .filter(|i| i["type"] != "contextCompaction").cloned().collect::<Vec<_>>();
+        let non_events = |turns: &[Value]| {
+            turns
+                .iter()
+                .flat_map(|t| t["items"].as_array().into_iter().flatten())
+                .filter(|i| i["type"] != "contextCompaction")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let prior = non_events(&saved);
         super::super::checkpoints::merge(&mut saved, &parsed.checkpoints);
-        assert!(!super::super::checkpoints::merge(&mut saved, &parsed.checkpoints));
-        for turn in &mut saved { super::super::checkpoints::display(turn); }
-        assert!(non_events(&saved) == prior, "回看检查点不能改变原有会话内容");
-        let restored: Vec<_> = saved.iter().flat_map(|t| t["items"].as_array().into_iter().flatten())
-            .filter_map(|i| i["nativeCheckpointStep"].as_u64()).collect();
-        assert_eq!(restored,expected);
+        assert!(!super::super::checkpoints::merge(
+            &mut saved,
+            &parsed.checkpoints
+        ));
+        for turn in &mut saved {
+            super::super::checkpoints::display(turn);
+        }
+        assert!(
+            non_events(&saved) == prior,
+            "回看检查点不能改变原有会话内容"
+        );
+        let restored: Vec<_> = saved
+            .iter()
+            .flat_map(|t| t["items"].as_array().into_iter().flatten())
+            .filter_map(|i| i["nativeCheckpointStep"].as_u64())
+            .collect();
+        assert_eq!(restored, expected);
     }
     eprintln!("核对原生压缩位置：{actual:?}，有记录时间/推定型号/耗时：{counts:?}");
 }
@@ -593,7 +1035,10 @@ fn scans_local_skills_and_reads_mcp_and_hooks_safely() {
     let skills = scan_local_skills(&gemini, Some(dir.path())).unwrap();
     assert_eq!(skills["data"].as_array().unwrap().len(), 1);
     assert_eq!(skills["data"][0]["name"], "demo-skill");
-    assert_eq!(skills["data"][0]["description"], "Use for testing skill scan");
+    assert_eq!(
+        skills["data"][0]["description"],
+        "Use for testing skill scan"
+    );
 
     // 写入 ~/.gemini/config/skills.json 顶层 exclude 后，本地扫描与宿主指纹必须同步过滤并感知变化。
     let fp_before = compute_skills_mcp_fingerprint(Some(&gemini), None);
@@ -610,7 +1055,10 @@ fn scans_local_skills_and_reads_mcp_and_hooks_safely() {
     std::fs::remove_file(cfg.join("skills.json")).unwrap();
 
     // 工作区 `.agents/skills.json` 顶层 `exclude` 同样生效且驱动宿主指纹变更，但 `~/.gemini/antigravity-cli/skills/` 不受屏蔽。
-    let cli_skill = gemini.join("antigravity-cli").join("skills").join("cli-helper");
+    let cli_skill = gemini
+        .join("antigravity-cli")
+        .join("skills")
+        .join("cli-helper");
     std::fs::create_dir_all(&cli_skill).unwrap();
     std::fs::write(
         cli_skill.join("SKILL.md"),
@@ -665,19 +1113,34 @@ fn detects_session_app_data_dir_across_cli_app_and_ide() {
     std::fs::create_dir_all(gemini.join("antigravity-cli").join("conversations")).unwrap();
     std::fs::create_dir_all(gemini.join("antigravity-ide").join("brain").join("ide-1")).unwrap();
     std::fs::write(
-        gemini.join("antigravity").join("conversations").join("app-1.db"),
+        gemini
+            .join("antigravity")
+            .join("conversations")
+            .join("app-1.db"),
         b"sqlite",
     )
     .unwrap();
     std::fs::write(
-        gemini.join("antigravity-cli").join("conversations").join("cli-1.db"),
+        gemini
+            .join("antigravity-cli")
+            .join("conversations")
+            .join("cli-1.db"),
         b"sqlite",
     )
     .unwrap();
 
-    assert_eq!(detect_session_app_data_dir(&gemini, "app-1"), Some("antigravity"));
-    assert_eq!(detect_session_app_data_dir(&gemini, "cli-1"), Some("antigravity-cli"));
-    assert_eq!(detect_session_app_data_dir(&gemini, "ide-1"), Some("antigravity-ide"));
+    assert_eq!(
+        detect_session_app_data_dir(&gemini, "app-1"),
+        Some("antigravity")
+    );
+    assert_eq!(
+        detect_session_app_data_dir(&gemini, "cli-1"),
+        Some("antigravity-cli")
+    );
+    assert_eq!(
+        detect_session_app_data_dir(&gemini, "ide-1"),
+        Some("antigravity-ide")
+    );
     assert_eq!(detect_session_app_data_dir(&gemini, "missing-1"), None);
     assert_eq!(detect_session_app_data_dir(&gemini, "../escape"), None);
 }
@@ -705,8 +1168,12 @@ fn detects_local_occupancy_via_presence_lock_and_db_handle() {
     owner.lock().unwrap();
     assert!(is_local_session_occupied(&gemini, "app-sess-1"));
     let ids = vec!["app-sess-1".into(), "free-sess".into(), "../escape".into()];
-    assert_eq!(local_session_occupancy(&gemini, &ids),
-        [("app-sess-1".into(), true), ("free-sess".into(), false)].into_iter().collect());
+    assert_eq!(
+        local_session_occupancy(&gemini, &ids),
+        [("app-sess-1".into(), true), ("free-sess".into(), false)]
+            .into_iter()
+            .collect()
+    );
     owner.unlock().unwrap();
     drop(owner);
     assert!(!is_local_session_occupied(&gemini, "app-sess-1"));
@@ -795,7 +1262,10 @@ fn windows_transient_db_handle_is_filtered_by_confirm_while_persistent_handle_is
     let release_gate = std::sync::Arc::new(std::sync::Barrier::new(2));
     let release_worker = std::sync::Arc::clone(&release_gate);
     let scanner = std::thread::spawn(move || {
-        let file = std::fs::OpenOptions::new().read(true).open(&db_for_thread).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&db_for_thread)
+            .unwrap();
         ready_worker.wait();
         release_worker.wait();
         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -823,7 +1293,8 @@ fn windows_transient_db_handle_is_filtered_by_confirm_while_persistent_handle_is
 
 #[cfg(windows)]
 #[test]
-fn windows_pid_exempt_distinguishes_owned_db_handle_from_external_and_never_exempts_presence_lock() {
+fn windows_pid_exempt_distinguishes_owned_db_handle_from_external_and_never_exempts_presence_lock()
+{
     let dir = tempfile::tempdir().unwrap();
     let gemini = dir.path().join(".gemini");
     let presence = gemini.join("antigravity-cli").join("presence");
@@ -845,7 +1316,10 @@ fn windows_pid_exempt_distinguishes_owned_db_handle_from_external_and_never_exem
         .open(&db_path)
         .unwrap();
     let holders = windows_file_holder_pids(&db_path).unwrap();
-    assert!(holders.contains(&self_pid), "RmGetList 应检出当前进程 PID={self_pid}，实际 {holders:?}");
+    assert!(
+        holders.contains(&self_pid),
+        "RmGetList 应检出当前进程 PID={self_pid}，实际 {holders:?}"
+    );
     assert_eq!(
         probe_local_session_occupancy_with_exempt_pids(&gemini, nid, false, &[]).map(|h| h.kind),
         Some(LocalOccupancyKind::DbHandle)
@@ -856,8 +1330,13 @@ fn windows_pid_exempt_distinguishes_owned_db_handle_from_external_and_never_exem
         "仅被自家已豁免共享宿主 PID 持有 .db 句柄时应判定无外部占用"
     );
     assert_eq!(
-        probe_local_session_occupancy_with_exempt_pids(&gemini, nid, false, &[self_pid.wrapping_add(9999)])
-            .map(|h| h.kind),
+        probe_local_session_occupancy_with_exempt_pids(
+            &gemini,
+            nid,
+            false,
+            &[self_pid.wrapping_add(9999)]
+        )
+        .map(|h| h.kind),
         Some(LocalOccupancyKind::DbHandle),
         "持有者不在豁免列表时必须 Fail-Closed 判定占用"
     );
@@ -884,10 +1363,16 @@ fn windows_pid_exempt_distinguishes_owned_db_handle_from_external_and_never_exem
         assert!(line.contains("READY"));
     }
     let ext_pid = child.id();
-    let both = probe_windows_session_db_holders(&gemini, nid).unwrap().unwrap();
-    assert!(both.contains(&self_pid) && both.contains(&ext_pid), "应同时检出双方 PID，实际 {both:?}");
+    let both = probe_windows_session_db_holders(&gemini, nid)
+        .unwrap()
+        .unwrap();
+    assert!(
+        both.contains(&self_pid) && both.contains(&ext_pid),
+        "应同时检出双方 PID，实际 {both:?}"
+    );
     assert_eq!(
-        probe_local_session_occupancy_with_exempt_pids(&gemini, nid, false, &[self_pid]).map(|h| h.kind),
+        probe_local_session_occupancy_with_exempt_pids(&gemini, nid, false, &[self_pid])
+            .map(|h| h.kind),
         Some(LocalOccupancyKind::DbHandle),
         "存在外部子进程同时握着 .db 句柄时绝不能被自家 PID 豁免放行"
     );
@@ -902,7 +1387,8 @@ fn windows_pid_exempt_distinguishes_owned_db_handle_from_external_and_never_exem
         .unwrap();
     lock_holder.lock().unwrap();
     assert_eq!(
-        probe_local_session_occupancy_with_exempt_pids(&gemini, nid, false, &[self_pid]).map(|h| h.kind),
+        probe_local_session_occupancy_with_exempt_pids(&gemini, nid, false, &[self_pid])
+            .map(|h| h.kind),
         Some(LocalOccupancyKind::PresenceLock),
         "presence 排他锁绝不可被 PID 豁免"
     );
@@ -913,7 +1399,10 @@ fn windows_pid_exempt_distinguishes_owned_db_handle_from_external_and_never_exem
     lock_holder.unlock().unwrap();
     drop(lock_holder);
     drop(db_holder);
-    assert_eq!(probe_windows_session_db_holders(&gemini, nid).unwrap(), None);
+    assert_eq!(
+        probe_windows_session_db_holders(&gemini, nid).unwrap(),
+        None
+    );
 }
 
 #[cfg(windows)]
@@ -1042,7 +1531,10 @@ fn local_transcript_restores_unified_diff_for_full_logs_and_skips_truncated_tool
 
     let parsed = parse_transcript_jsonl(&full_transcript, "sess-diff");
     let items = parsed.turns[0]["items"].as_array().unwrap();
-    let edit_item = items.iter().find(|it| it["id"] == "agy-local-tool-1-0").unwrap();
+    let edit_item = items
+        .iter()
+        .find(|it| it["id"] == "agy-local-tool-1-0")
+        .unwrap();
     assert_eq!(edit_item["type"], "fileChange");
     assert_eq!(edit_item["changes"][0]["path"], r"E:\code\repo\src\lib.rs");
     assert_eq!(edit_item["changes"][0]["kind"], "update");
@@ -1052,13 +1544,22 @@ fn local_transcript_restores_unified_diff_for_full_logs_and_skips_truncated_tool
         "@@ -1,2 +1,3 @@\n let a = 1;\n-let b = 2;\n+let b = 3;\n+let c = 4;"
     );
 
-    let write_item = items.iter().find(|it| it["id"] == "agy-local-tool-1-1").unwrap();
+    let write_item = items
+        .iter()
+        .find(|it| it["id"] == "agy-local-tool-1-1")
+        .unwrap();
     assert_eq!(write_item["changes"][0]["path"], r"E:\code\repo\src\new.rs");
     assert_eq!(write_item["changes"][0]["kind"], "add");
     assert_eq!(write_item["changes"][0]["diff"], "pub fn hi() {}\n");
 
-    let truncated_item = items.iter().find(|it| it["id"] == "agy-local-tool-2-0").unwrap();
-    assert_eq!(truncated_item["changes"][0]["path"], r"E:\code\repo\src\truncated.rs");
+    let truncated_item = items
+        .iter()
+        .find(|it| it["id"] == "agy-local-tool-2-0")
+        .unwrap();
+    assert_eq!(
+        truncated_item["changes"][0]["path"],
+        r"E:\code\repo\src\truncated.rs"
+    );
     assert_eq!(truncated_item["changes"][0]["kind"], "update");
     assert_eq!(truncated_item["changes"][0]["diff"], "");
 }
@@ -1116,8 +1617,14 @@ fn local_transcript_restores_web_search_action_query_and_update_steps_plan() {
 
     let plan = turn["plan"].as_array().unwrap();
     assert_eq!(plan.len(), 2);
-    assert_eq!(plan[0], json!({ "step": "搜索文档", "status": "completed" }));
-    assert_eq!(plan[1], json!({ "step": "实现改动", "status": "inProgress" }));
+    assert_eq!(
+        plan[0],
+        json!({ "step": "搜索文档", "status": "completed" })
+    );
+    assert_eq!(
+        plan[1],
+        json!({ "step": "实现改动", "status": "inProgress" })
+    );
 }
 
 #[test]
@@ -1197,13 +1704,16 @@ fn local_transcript_projects_ask_question_answers_and_skips_unanswered_or_trunca
 fn local_transcript_multi_tool_batch_and_truncated_generic_preserve_exact_ask_question_answers() {
     let q_batch = serde_json::to_string(&json!([
         { "question": "并行批处理测试？", "options": ["保留顺序", "跳过"] }
-    ])).unwrap();
+    ]))
+    .unwrap();
     let q_err = serde_json::to_string(&json!([
         { "question": "失败的提问？", "options": ["是", "否"] }
-    ])).unwrap();
+    ]))
+    .unwrap();
     let q_trunc = serde_json::to_string(&json!([
         { "question": "截断输出的提问？", "options": ["A", "B"] }
-    ])).unwrap();
+    ]))
+    .unwrap();
     let transcript = [
         json!({
             "type": "USER_INPUT",
@@ -1301,8 +1811,14 @@ fn local_transcript_multi_tool_batch_and_truncated_generic_preserve_exact_ask_qu
         ask_items[0]["questionAnswers"],
         json!([{ "question": "并行批处理测试？", "answer": "保留顺序" }])
     );
-    assert!(ask_items[1].get("questionAnswers").is_none(), "ask_question 失败后不得把同批 read_file 输出误配成答案");
-    assert!(ask_items[2].get("questionAnswers").is_none(), "GENERIC content 被截断时不得生成残缺气泡");
+    assert!(
+        ask_items[1].get("questionAnswers").is_none(),
+        "ask_question 失败后不得把同批 read_file 输出误配成答案"
+    );
+    assert!(
+        ask_items[2].get("questionAnswers").is_none(),
+        "GENERIC content 被截断时不得生成残缺气泡"
+    );
 }
 
 #[test]
@@ -1363,7 +1879,10 @@ fn local_transcript_projects_native_message_timestamps_without_claiming_stream_l
     assert!(items[1].get("completedAtMs").is_none());
     assert_eq!(items[2]["type"], "agentMessage");
     assert_eq!(items[2]["sentAtMs"], t2);
-    assert!(items[3].get("sentAtMs").is_none(), "缺失 created_at 时不伪造 sentAtMs");
+    assert!(
+        items[3].get("sentAtMs").is_none(),
+        "缺失 created_at 时不伪造 sentAtMs"
+    );
 
     // 历史转录仅写 sentAtMs、不写 startedAtMs/completedAtMs，不能误触发首 Token 或生成速率指标。
     let metrics = crate::antigravity::projection::compute_session_metrics(
@@ -1398,12 +1917,19 @@ fn local_transcript_projects_native_message_timestamps_without_claiming_stream_l
     .map(|row| serde_json::to_string(row).unwrap())
     .collect::<Vec<_>>()
     .join("\n");
-    let sub = parse_transcript_jsonl_internal(&sub_transcript, "child-native", Some("parent-native"));
+    let sub =
+        parse_transcript_jsonl_internal(&sub_transcript, "child-native", Some("parent-native"));
     assert_eq!(sub.turns.len(), 1);
     assert_eq!(sub.turns[0]["items"][0]["type"], "userMessage");
-    assert_eq!(sub.turns[0]["items"][0]["sentAtMs"], ts("2026-12-02T01:05:00Z"));
+    assert_eq!(
+        sub.turns[0]["items"][0]["sentAtMs"],
+        ts("2026-12-02T01:05:00Z")
+    );
     assert_eq!(sub.turns[0]["items"][1]["type"], "agentMessage");
-    assert_eq!(sub.turns[0]["items"][1]["sentAtMs"], ts("2026-12-02T01:05:08Z"));
+    assert_eq!(
+        sub.turns[0]["items"][1]["sentAtMs"],
+        ts("2026-12-02T01:05:08Z")
+    );
 }
 
 #[test]
@@ -1451,9 +1977,19 @@ fn parse_transcript_truncates_rewound_branch_when_user_input_step_index_resets()
     .join("\n");
 
     let parsed = parse_transcript_jsonl(&rewound, "native-rewound");
-    assert_eq!(parsed.turns.len(), 2, "被 /rewind 截断的旧第二轮不得继续出现在轮次列表中");
-    assert_eq!(parsed.turns[0]["items"][0]["content"][0]["text"], "第一轮保留问题");
-    assert_eq!(parsed.turns[1]["items"][0]["content"][0]["text"], "编辑后的新第二轮");
+    assert_eq!(
+        parsed.turns.len(),
+        2,
+        "被 /rewind 截断的旧第二轮不得继续出现在轮次列表中"
+    );
+    assert_eq!(
+        parsed.turns[0]["items"][0]["content"][0]["text"],
+        "第一轮保留问题"
+    );
+    assert_eq!(
+        parsed.turns[1]["items"][0]["content"][0]["text"],
+        "编辑后的新第二轮"
+    );
     assert_eq!(parsed.turns[1]["items"][1]["text"], "新第二轮回答");
     // 仅累计生效分支（step 1 + 新 step 3），不含被回退旧 step 3。
     assert_eq!(parsed.token_usage["total"]["outputTokens"], 25);
@@ -1586,8 +2122,7 @@ fn discover_local_sessions_parses_workspace_uris_timestamps_and_missing_table() 
             .is_ok()
     );
     assert!(
-        chrono::DateTime::parse_from_rfc3339(&normalize_summary_timestamp("1764000000"))
-            .is_ok()
+        chrono::DateTime::parse_from_rfc3339(&normalize_summary_timestamp("1764000000")).is_ok()
     );
 
     // 无 conversation_summaries 表的空库应安全返回空列表而非报错。
@@ -1679,7 +2214,8 @@ fn sqlite_discovery_uri_encodes_windows_unc_with_empty_authority() {
     let db_path = special.join("test.db");
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES(42);").unwrap();
+        conn.execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES(42);")
+            .unwrap();
     }
     let uri = sqlite_discovery_uri(&db_path, true).unwrap();
     let ro = rusqlite::Connection::open_with_flags(
@@ -2051,7 +2587,10 @@ fn read_local_transcript_tail_state_distinguishes_yielded_active_error_partial_a
         r#"{"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧完成"}"#,
     )
     .unwrap();
-    let compact_file = std::fs::OpenOptions::new().write(true).open(&compact).unwrap();
+    let compact_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&compact)
+        .unwrap();
     compact_file.set_modified(older_time).unwrap();
     drop(compact_file);
     let giant_generic = format!(
@@ -2094,8 +2633,18 @@ fn read_local_transcript_tail_state_distinguishes_yielded_active_error_partial_a
         r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮紧凑版"}"#,
     )
     .unwrap();
-    std::fs::OpenOptions::new().write(true).open(&full).unwrap().set_modified(t_full).unwrap();
-    std::fs::OpenOptions::new().write(true).open(&compact).unwrap().set_modified(t_compact).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&full)
+        .unwrap()
+        .set_modified(t_full)
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&compact)
+        .unwrap()
+        .set_modified(t_compact)
+        .unwrap();
     let (_, persisted_mtime, persisted_len) =
         find_local_transcript_file(dir.path(), native_id).unwrap();
     let persisted_watermark =
@@ -2122,7 +2671,12 @@ fn read_local_transcript_tail_state_distinguishes_yielded_active_error_partial_a
         ),
     )
     .unwrap();
-    std::fs::OpenOptions::new().write(true).open(&full).unwrap().set_modified(t_compact).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&full)
+        .unwrap()
+        .set_modified(t_compact)
+        .unwrap();
     let same_ms_active = read_local_transcript_tail_snapshot(dir.path(), native_id);
     assert_eq!(
         same_ms_active.state,
@@ -2142,8 +2696,18 @@ fn read_local_transcript_tail_state_distinguishes_yielded_active_error_partial_a
         r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"新轮紧凑版"}"#,
     )
     .unwrap();
-    std::fs::OpenOptions::new().write(true).open(&full).unwrap().set_modified(t_new_full).unwrap();
-    std::fs::OpenOptions::new().write(true).open(&compact).unwrap().set_modified(t_new_compact).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&full)
+        .unwrap()
+        .set_modified(t_new_full)
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&compact)
+        .unwrap()
+        .set_modified(t_new_compact)
+        .unwrap();
     let advanced_snap = read_local_transcript_tail_snapshot(dir.path(), native_id);
     assert!(
         advanced_snap.is_advanced_past(Some(persisted_watermark), None),
@@ -2227,7 +2791,11 @@ fn token_001_parse_local_transcript_does_not_keep_pre_checkpoint_context_usage()
         json!({"type":"CHECKPOINT","step_index":2,"created_at":"2026-12-06T01:00:10Z","status":"DONE"}),
     ];
     let parsed = parse_transcript_jsonl(
-        &rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"),
+        &rows
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
         "cp-ctx-test",
     );
     assert!(
@@ -2297,14 +2865,26 @@ fn canceled_steps_project_interrupted_status_and_tail_idle_yielded() {
             }]
         }),
     ];
-    let text = rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    let text = rows
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
     let parsed = parse_transcript_jsonl(&text, "cancel-test");
     assert_eq!(parsed.turns.len(), 1);
     assert_eq!(parsed.turns[0]["status"], "interrupted");
     assert_eq!(parsed.turns[0]["items"][1]["type"], "fileChange");
     assert_eq!(parsed.turns[0]["items"][1]["status"], "interrupted");
-    let diff = parsed.turns[0]["items"][1]["changes"][0]["diff"].as_str().unwrap();
-    assert!(diff.contains("-old1") && diff.contains("+new1") && diff.contains("-old2") && diff.contains("+new2"), "{diff}");
+    let diff = parsed.turns[0]["items"][1]["changes"][0]["diff"]
+        .as_str()
+        .unwrap();
+    assert!(
+        diff.contains("-old1")
+            && diff.contains("+new1")
+            && diff.contains("-old2")
+            && diff.contains("+new2"),
+        "{diff}"
+    );
 
     // 2) GENERIC(CANCELED) 后若同轮无后续回复保持 interrupted；有后续 DONE 回复则工具保持 interrupted、轮次恢复 completed。
     let recovered_rows = [
@@ -2314,7 +2894,11 @@ fn canceled_steps_project_interrupted_status_and_tail_idle_yielded() {
         json!({"type":"PLANNER_RESPONSE","step_index":3,"status":"DONE","created_at":"2026-12-06T02:00:03Z","content":"已取消该命令"}),
     ];
     let recovered = parse_transcript_jsonl(
-        &recovered_rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"),
+        &recovered_rows
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
         "cancel-recover-test",
     );
     assert_eq!(recovered.turns[0]["items"][1]["status"], "interrupted");
@@ -2322,7 +2906,9 @@ fn canceled_steps_project_interrupted_status_and_tail_idle_yielded() {
 
     // 3) 尾读判定：PLANNER_RESPONSE(CANCELED) => IdleYielded；GENERIC(CANCELED) 仍保守为 ActiveOrPending。
     let dir = tempfile::tempdir().unwrap();
-    let logs = dir.path().join("antigravity-cli/brain/cancel-tail/.system_generated/logs");
+    let logs = dir
+        .path()
+        .join("antigravity-cli/brain/cancel-tail/.system_generated/logs");
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(logs.join("transcript.jsonl"), format!("{text}\n")).unwrap();
     assert_eq!(
@@ -2361,10 +2947,18 @@ fn skill_discovery_supports_singular_agent_dir_versioned_packages_and_summary_fr
     .unwrap();
 
     // 2) 版本化技能目录：stable 优先于更高 SemVer
-    for (ver, desc) in [("1.0.0", "old"), ("2.0.0", "newer"), ("stable", "stable release")] {
+    for (ver, desc) in [
+        ("1.0.0", "old"),
+        ("2.0.0", "newer"),
+        ("stable", "stable release"),
+    ] {
         let p = gemini.join("config/skills/pkg-stable").join(ver);
         std::fs::create_dir_all(&p).unwrap();
-        std::fs::write(p.join("SKILL.md"), format!("---\ndescription: {desc}\n---\n")).unwrap();
+        std::fs::write(
+            p.join("SKILL.md"),
+            format!("---\ndescription: {desc}\n---\n"),
+        )
+        .unwrap();
     }
 
     // 3) 无 stable 时取最高 SemVer（忽略非 SemVer 子目录，正式版高于预发布版）
@@ -2376,7 +2970,11 @@ fn skill_discovery_supports_singular_agent_dir_versioned_packages_and_summary_fr
     ] {
         let p = gemini.join("config/skills/pkg-semver").join(ver);
         std::fs::create_dir_all(&p).unwrap();
-        std::fs::write(p.join("SKILL.md"), format!("---\ndescription: {desc}\n---\n")).unwrap();
+        std::fs::write(
+            p.join("SKILL.md"),
+            format!("---\ndescription: {desc}\n---\n"),
+        )
+        .unwrap();
     }
 
     let slash = scan_slash_skills(&gemini, None, Some(&ws));
@@ -2389,9 +2987,18 @@ fn skill_discovery_supports_singular_agent_dir_versioned_packages_and_summary_fr
             )
         })
         .collect();
-    assert_eq!(by_name.get("local-audit").map(String::as_str), Some("审计工作区配置"));
-    assert_eq!(by_name.get("pkg-stable").map(String::as_str), Some("stable release"));
-    assert_eq!(by_name.get("pkg-semver").map(String::as_str), Some("highest"));
+    assert_eq!(
+        by_name.get("local-audit").map(String::as_str),
+        Some("审计工作区配置")
+    );
+    assert_eq!(
+        by_name.get("pkg-stable").map(String::as_str),
+        Some("stable release")
+    );
+    assert_eq!(
+        by_name.get("pkg-semver").map(String::as_str),
+        Some("highest")
+    );
     assert!(!by_name.contains_key("notes"));
 
     let local = scan_local_skills(&gemini, None).unwrap();
@@ -2412,15 +3019,25 @@ fn skill_discovery_supports_singular_agent_dir_versioned_packages_and_summary_fr
     }
     let stable_dir = crowded.join("stable");
     std::fs::create_dir_all(&stable_dir).unwrap();
-    std::fs::write(stable_dir.join("SKILL.md"), "---\ndescription: stable-wins\n---\n").unwrap();
+    std::fs::write(
+        stable_dir.join("SKILL.md"),
+        "---\ndescription: stable-wins\n---\n",
+    )
+    .unwrap();
     let resolved = resolve_skill_entry_file(&crowded).expect("超过 128 个子项仍必须命中 stable");
-    assert!(resolved.ends_with(Path::new("stable").join("SKILL.md")), "{resolved:?}");
-    assert!(parse_skill_semver("01.2.3").is_none(), "前导零版本号应被拒绝");
-    assert!(parse_skill_semver("1.0.0-01").is_none(), "前导零数字预发布标识应被拒绝");
-    assert_eq!(
-        parse_skill_semver("1.0.0-1"),
-        parse_skill_semver("1.0.0-1")
+    assert!(
+        resolved.ends_with(Path::new("stable").join("SKILL.md")),
+        "{resolved:?}"
     );
+    assert!(
+        parse_skill_semver("01.2.3").is_none(),
+        "前导零版本号应被拒绝"
+    );
+    assert!(
+        parse_skill_semver("1.0.0-01").is_none(),
+        "前导零数字预发布标识应被拒绝"
+    );
+    assert_eq!(parse_skill_semver("1.0.0-1"), parse_skill_semver("1.0.0-1"));
 }
 
 #[test]
@@ -2437,9 +3054,15 @@ fn canceled_planner_response_marks_partial_reasoning_and_message_as_interrupted(
     assert_eq!(parsed.turns[0]["status"], "interrupted");
     let items = parsed.turns[0]["items"].as_array().unwrap();
     assert_eq!(items[1]["type"], "reasoning");
-    assert_eq!(items[1]["status"], "interrupted", "取消态部分思考不得标为 completed");
+    assert_eq!(
+        items[1]["status"], "interrupted",
+        "取消态部分思考不得标为 completed"
+    );
     assert_eq!(items[2]["type"], "agentMessage");
-    assert_eq!(items[2]["status"], "interrupted", "取消态部分回复不得标为 completed");
+    assert_eq!(
+        items[2]["status"], "interrupted",
+        "取消态部分回复不得标为 completed"
+    );
 
     // PLANNER_RESPONSE(CANCELED) 中的 invoke_subagent 与 GENERIC(CANCELED / INTERRUPTED) 取消的 invoke_subagent 均必须标为 interrupted。
     let subagent_cancel_rows = [
@@ -2457,14 +3080,32 @@ fn canceled_planner_response_marks_partial_reasoning_and_message_as_interrupted(
     .collect::<Vec<_>>()
     .join("\n");
     let parsed_sub = parse_transcript_jsonl(&subagent_cancel_rows, "cancel-subagent-test");
-    assert_eq!(parsed_sub.turns[0]["items"][1]["type"], "collabAgentToolCall");
+    assert_eq!(
+        parsed_sub.turns[0]["items"][1]["type"],
+        "collabAgentToolCall"
+    );
     assert_eq!(parsed_sub.turns[0]["items"][1]["status"], "interrupted");
-    assert_eq!(parsed_sub.turns[0]["items"][1]["displayStatus"], "interrupted");
-    assert_eq!(parsed_sub.turns[1]["items"][1]["type"], "collabAgentToolCall");
-    assert_eq!(parsed_sub.turns[1]["items"][1]["displayStatus"], "interrupted");
+    assert_eq!(
+        parsed_sub.turns[0]["items"][1]["displayStatus"],
+        "interrupted"
+    );
+    assert_eq!(
+        parsed_sub.turns[1]["items"][1]["type"],
+        "collabAgentToolCall"
+    );
+    assert_eq!(
+        parsed_sub.turns[1]["items"][1]["displayStatus"],
+        "interrupted"
+    );
     assert_eq!(parsed_sub.turns[1]["items"][1]["status"], "interrupted");
-    assert_eq!(parsed_sub.turns[2]["items"][1]["type"], "collabAgentToolCall");
-    assert_eq!(parsed_sub.turns[2]["items"][1]["displayStatus"], "interrupted");
+    assert_eq!(
+        parsed_sub.turns[2]["items"][1]["type"],
+        "collabAgentToolCall"
+    );
+    assert_eq!(
+        parsed_sub.turns[2]["items"][1]["displayStatus"],
+        "interrupted"
+    );
     assert_eq!(parsed_sub.turns[2]["items"][1]["status"], "interrupted");
 
     // 并行批次包含后台 run_command(RUNNING) + 被取消 edit_file(CANCELED) 时，
@@ -2486,7 +3127,10 @@ fn canceled_planner_response_marks_partial_reasoning_and_message_as_interrupted(
     .collect::<Vec<_>>()
     .join("\n");
     let parsed_parallel = parse_transcript_jsonl(&parallel_running_rows, "parallel-running-test");
-    assert_eq!(parsed_parallel.turns[0]["items"][1]["type"], "commandExecution");
+    assert_eq!(
+        parsed_parallel.turns[0]["items"][1]["type"],
+        "commandExecution"
+    );
     assert_eq!(
         parsed_parallel.turns[0]["items"][1]["status"], "completed",
         "后台 run_command(RUNNING) 不得被后续槽位的 CANCELED 错位标为 interrupted"
@@ -2526,14 +3170,22 @@ fn canceled_planner_response_marks_partial_reasoning_and_message_as_interrupted(
         json!([{ "question": "交错测试？", "answer": "保留" }]),
         "后槽位先结束后，前槽位迟到的 DONE 仍须准确回填 ask_question 答案"
     );
-    assert_eq!(parsed_interleaved.turns[0]["items"][2]["status"], "interrupted");
+    assert_eq!(
+        parsed_interleaved.turns[0]["items"][2]["status"],
+        "interrupted"
+    );
 
     // find_summary_children 遇到损坏摘要库时必须将 incomplete 置为 true，防止残缺结果写入 15s 缓存。
     let tmp_corrupt = tempfile::tempdir().unwrap();
     let prod_dir = tmp_corrupt.path().join("antigravity-cli");
     std::fs::create_dir_all(&prod_dir).unwrap();
-    std::fs::write(prod_dir.join("conversation_summaries.db"), b"not-a-valid-sqlite-database").unwrap();
-    let corrupt_lookup = find_summary_children(tmp_corrupt.path(), "11111111-1111-4111-8111-111111111111");
+    std::fs::write(
+        prod_dir.join("conversation_summaries.db"),
+        b"not-a-valid-sqlite-database",
+    )
+    .unwrap();
+    let corrupt_lookup =
+        find_summary_children(tmp_corrupt.path(), "11111111-1111-4111-8111-111111111111");
     assert!(
         corrupt_lookup.incomplete,
         "损坏摘要库必须向上传播 incomplete = true"

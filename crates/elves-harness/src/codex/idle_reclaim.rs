@@ -384,8 +384,7 @@ impl CodexHarness {
                     || crate::codex_service::attached_parent_id(raw).is_some()
                 {
                     self.idle_reclaim.lock().await.remove_main(&id);
-                } else if let Some(entry) =
-                    self.idle_reclaim.lock().await.main_threads.get_mut(&id)
+                } else if let Some(entry) = self.idle_reclaim.lock().await.main_threads.get_mut(&id)
                     && entry.generation == generation
                 {
                     entry.last_activity = Instant::now();
@@ -433,8 +432,7 @@ impl CodexHarness {
                     continue;
                 }
             }
-            if !self.main_thread_safe_to_unload(&id).await
-                || !self.enabled.load(Ordering::Acquire)
+            if !self.main_thread_safe_to_unload(&id).await || !self.enabled.load(Ordering::Acquire)
             {
                 continue;
             }
@@ -627,7 +625,11 @@ impl CodexHarness {
             return false;
         }
         // 2) 复用关停最高级别阻塞检查，确保无在途 RPC、无遗留队列/编辑/删除、无运行中任务。
-        if !self.release_blockers(Duration::from_millis(200)).await.is_empty() {
+        if !self
+            .release_blockers(Duration::from_millis(200))
+            .await
+            .is_empty()
+        {
             self.idle_reclaim.lock().await.server_idle_since = None;
             return false;
         }
@@ -803,7 +805,9 @@ rl.on("line", (line) => {
         state.server_idle_since = Some(("srv-1".into(), now));
 
         // 迟到的旧连接事件不能清掉新代次的主会话追踪。
-        state.observe(&json!({"method": "harness/connected", "_generation": "gen-1", "_generationIndex": 1}));
+        state.observe(
+            &json!({"method": "harness/connected", "_generation": "gen-1", "_generationIndex": 1}),
+        );
         state.observe(&json!({"method": "harness/disconnected", "_generation": "gen-1"}));
         assert!(state.main_threads.contains_key("main-1"));
 
@@ -823,9 +827,16 @@ rl.on("line", (line) => {
     }
 
     #[tokio::test]
-    async fn reclaim_idle_main_threads_unsubscribes_safe_idle_and_protects_busy_or_background_or_goal_or_side() {
+    async fn reclaim_idle_main_threads_unsubscribes_safe_idle_and_protects_busy_or_background_or_goal_or_side()
+     {
         let (_dir, service, generation) = mock_private_harness().await;
-        let ids = ["main-idle", "main-bg", "main-goal", "main-running", "side-persistent"];
+        let ids = [
+            "main-idle",
+            "main-bg",
+            "main-goal",
+            "main-running",
+            "side-persistent",
+        ];
         service
             .runtime
             .request(
@@ -913,22 +924,27 @@ rl.on("line", (line) => {
         *service.test_server_descendant_count.lock().unwrap() = Some(0);
         assert!(!service.recycle_idle_private_server(&policy).await);
         assert_eq!(service.test_recycle_stop_count.load(Ordering::Acquire), 0);
-        assert!(service.idle_reclaim.lock().await.server_idle_since.is_none());
+        assert!(
+            service
+                .idle_reclaim
+                .lock()
+                .await
+                .server_idle_since
+                .is_none()
+        );
 
         // 2) 存在残留后代进程但私有服务内仍有未登记的继承线程时：期满核对后拒绝换代，并把线程纳入阶段 1 追踪。
         *service.test_server_descendant_count.lock().unwrap() = Some(4);
         service
             .runtime
-            .request(
-                "test/configure",
-                json!({"loaded": ["inherited-1"]}),
-                None,
-            )
+            .request("test/configure", json!({"loaded": ["inherited-1"]}), None)
             .await
             .unwrap();
         assert!(!service.recycle_idle_private_server(&policy).await);
-        service.idle_reclaim.lock().await.server_idle_since =
-            Some(("srv-idle-test-1".into(), Instant::now() - Duration::from_secs(60)));
+        service.idle_reclaim.lock().await.server_idle_since = Some((
+            "srv-idle-test-1".into(),
+            Instant::now() - Duration::from_secs(60),
+        ));
         assert!(!service.recycle_idle_private_server(&policy).await);
         assert_eq!(service.test_recycle_stop_count.load(Ordering::Acquire), 0);
         assert!(
@@ -949,8 +965,10 @@ rl.on("line", (line) => {
             .await
             .unwrap();
         assert!(!service.recycle_idle_private_server(&policy).await);
-        service.idle_reclaim.lock().await.server_idle_since =
-            Some(("srv-idle-test-1".into(), Instant::now() - Duration::from_secs(60)));
+        service.idle_reclaim.lock().await.server_idle_since = Some((
+            "srv-idle-test-1".into(),
+            Instant::now() - Duration::from_secs(60),
+        ));
         assert!(service.recycle_idle_private_server(&policy).await);
         assert_eq!(service.test_recycle_stop_count.load(Ordering::Acquire), 1);
         assert!(

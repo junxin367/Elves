@@ -36,10 +36,7 @@ impl McpError {
         }
     }
 
-    pub fn revision_conflict(
-        instance_id: Option<String>,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn revision_conflict(instance_id: Option<String>, message: impl Into<String>) -> Self {
         Self {
             api: super::super::ApiError::new(409, message),
             error_code: Some("revisionConflict"),
@@ -224,7 +221,10 @@ fn validate_kv_map(
     strict_env_key: bool,
 ) -> Result<(), McpError> {
     if map.len() > MAX_KV_ENTRIES {
-        return Err(McpError::new(400, format!("{field}最多支持 {MAX_KV_ENTRIES} 项")));
+        return Err(McpError::new(
+            400,
+            format!("{field}最多支持 {MAX_KV_ENTRIES} 项"),
+        ));
     }
     for (key, value) in map {
         let trimmed = key.trim();
@@ -253,7 +253,10 @@ pub(crate) fn validate_server(server: &McpServer) -> Result<(), McpError> {
                 .ok_or_else(|| McpError::new(400, "stdio 传输必须填写启动命令"))?;
             validate_plain_text(&stdio.command, "启动命令", false)?;
             if stdio.args.len() > MAX_ARGS {
-                return Err(McpError::new(400, format!("启动参数最多支持 {MAX_ARGS} 项")));
+                return Err(McpError::new(
+                    400,
+                    format!("启动参数最多支持 {MAX_ARGS} 项"),
+                ));
             }
             for arg in &stdio.args {
                 validate_plain_text(arg, "启动参数", true)?;
@@ -271,7 +274,10 @@ pub(crate) fn validate_server(server: &McpServer) -> Result<(), McpError> {
             validate_plain_text(&remote.url, "服务地址", false)?;
             let trimmed = remote.url.trim();
             if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-                return Err(McpError::new(400, "服务地址必须以 http:// 或 https:// 开头"));
+                return Err(McpError::new(
+                    400,
+                    "服务地址必须以 http:// 或 https:// 开头",
+                ));
             }
             validate_kv_map(&remote.headers, "请求头", false)?;
         }
@@ -410,8 +416,7 @@ pub(crate) fn now_ms() -> i64 {
 
 /// 跨平台工具白名单：Windows 侧若写作 `cmd /c npx ...`，投影至 WSL 时可自动剥离 `cmd /c` 改用 WSL 原生工具。
 const PORTABLE_WRAPPED_TOOLS: &[&str] = &[
-    "npx", "uvx", "node", "npm", "pnpm", "bun", "bunx", "python", "python3", "uv", "docker",
-    "deno",
+    "npx", "uvx", "node", "npm", "pnpm", "bun", "bunx", "python", "python3", "uv", "docker", "deno",
 ];
 
 /// 解析 `cmd /c [call] <inner> ...` 包装，返回内部命令与参数（不限工具白名单）。
@@ -458,7 +463,10 @@ pub(crate) fn unwrap_cmd_c_inner(command: &str, args: &[String]) -> Option<(Stri
 }
 
 /// 判断 `cmd /c <tool> ...` 是否为可自动剥离的跨平台包装命令。
-pub(crate) fn unwrap_windows_cmd_wrapper(command: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+pub(crate) fn unwrap_windows_cmd_wrapper(
+    command: &str,
+    args: &[String],
+) -> Option<(String, Vec<String>)> {
     let (inner_cmd, inner_args) = unwrap_cmd_c_inner(command, args)?;
     if is_windows_only_command(&inner_cmd) {
         return None;
@@ -512,10 +520,7 @@ pub(crate) fn windows_drive_path_to_wsl(value: &str) -> Option<String> {
         return None;
     }
     let drive = (bytes[0] as char).to_ascii_lowercase();
-    let rest = trimmed[2..]
-        .replace('\\', "/")
-        .trim_matches('/')
-        .to_owned();
+    let rest = trimmed[2..].replace('\\', "/").trim_matches('/').to_owned();
     if rest.is_empty() {
         Some(format!("/mnt/{drive}"))
     } else {

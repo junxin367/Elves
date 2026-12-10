@@ -52,7 +52,11 @@ struct Plan {
     paths: Vec<String>,
     #[serde(default)]
     files: BTreeMap<String, Stamp>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "brainTrees")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        rename = "brainTrees"
+    )]
     brain_trees: BTreeMap<String, TreeDigest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     directories: Vec<String>,
@@ -62,7 +66,11 @@ struct Plan {
     databases: Vec<String>,
     #[serde(rename = "busyIds")]
     busy_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "stepCounts")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        rename = "stepCounts"
+    )]
     step_counts: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "is_false", rename = "discoverOnly")]
     discover_only: bool,
@@ -426,7 +434,12 @@ fn rows(root: &Path) -> anyhow::Result<(BTreeMap<String, Vec<Row>>, Vec<String>)
             // 用户要求跨 CLI/桌面/IDE 删除同一原生会话；摘要副本可异步更新，
             // 保留各自来源，不能把步数或缺省状态不同当成全局身份冲突。
             rows.entry(id).or_default().push(Row {
-                product, parent, busy: busy != 0, status, steps, source,
+                product,
+                parent,
+                busy: busy != 0,
+                status,
+                steps,
+                source,
             });
         }
         databases.push(relative);
@@ -874,7 +887,10 @@ fn resolve_scope(
             // 共享 `conversation_summaries.db` 可能被同实例其他活跃 `agy` 进程回写已删会话的幽灵摘要行
             //（如临时侧边闲置退订清盘后的残留索引）：必须先核验连 `.db-wal`/`.db-shm` 在内的全部原生会话文件均已不存在，
             // 且全部摘要副本 `parent` 一致、均非忙碌且 presence 锁空闲，才按孤儿摘要清理摘要行及残留目录。
-            ensure!(!native_data_exists(&root, id)?, "无法唯一定位原生会话数据目录");
+            ensure!(
+                !native_data_exists(&root, id)?,
+                "无法唯一定位原生会话数据目录"
+            );
             let copies = &rows[id];
             if let Some(first_parent) = copies.first().map(|copy| copy.parent.as_str()) {
                 ensure!(
@@ -882,9 +898,9 @@ fn resolve_scope(
                     "目标或关联子会话的父子关联索引互相冲突，本次未删除"
                 );
             }
-            let summaries_clean = copies
-                .iter()
-                .all(|copy| !copy.busy && (copy.status.is_empty() || copy.status == "CASCADE_RUN_STATUS_IDLE"));
+            let summaries_clean = copies.iter().all(|copy| {
+                !copy.busy && (copy.status.is_empty() || copy.status == "CASCADE_RUN_STATUS_IDLE")
+            });
             let idle = summaries_clean && presence_unoccupied(&root, id);
             if !idle {
                 busy_ids.push(id.clone());
@@ -919,13 +935,12 @@ fn resolve_scope(
         // 只对本次删除范围校验关联；执行状态以实际数据所属目录为基础，
         // 任何副本明确忙碌或返回未知状态仍阻止删除。副本的空状态不能替代所属目录的空闲证据；
         // 若所属目录自身因原生 `ListConversations` 同步而为空状态且已有步数，则必须经原生 `.db` 占用锁与 `steps` 终态联合核验。
-        let replicas_clean = copies
-            .iter()
-            .all(|copy| !copy.busy && (copy.status.is_empty() || copy.status == "CASCADE_RUN_STATUS_IDLE"));
+        let replicas_clean = copies.iter().all(|copy| {
+            !copy.busy && (copy.status.is_empty() || copy.status == "CASCADE_RUN_STATUS_IDLE")
+        });
         let owner_idle = !row.busy
             && (row.status == "CASCADE_RUN_STATUS_IDLE"
-                || row.status.is_empty()
-                    && (row.steps == 0 || native_db_idle(&root, product, id)));
+                || row.status.is_empty() && (row.steps == 0 || native_db_idle(&root, product, id)));
         let idle = owner_idle && replicas_clean;
         if !idle {
             busy_ids.push(id.clone());
@@ -1236,7 +1251,10 @@ fn remove_tree_no_follow(dir: &Path) -> anyhow::Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         };
-        ensure!(!link(&child_meta), "暂存清理目录包含链接或重解析点，停止清理");
+        ensure!(
+            !link(&child_meta),
+            "暂存清理目录包含链接或重解析点，停止清理"
+        );
         if child_meta.is_dir() {
             remove_tree_no_follow(&child)?;
         } else {
@@ -1531,7 +1549,9 @@ fn execute(plan: &Plan, defer_trash_cleanup: bool, changed: &mut bool) -> anyhow
     }
     ensure!(
         existing_files.len() == plan.files.len()
-            && existing_files.iter().all(|rel| plan.files.contains_key(rel))
+            && existing_files
+                .iter()
+                .all(|rel| plan.files.contains_key(rel))
             && existing_dirs.len() == plan.brain_trees.len()
             && existing_dirs
                 .iter()
@@ -1805,7 +1825,10 @@ mod tests {
         assert_eq!(blocked["ok"], false);
         assert_eq!(blocked["changed"], false);
         let verified = call(&root, json!({"action":"verify","plan":discovered["plan"]}));
-        assert_eq!(verified["ok"], false, "discoverOnly 计划不能通过 verify 核对: {verified}");
+        assert_eq!(
+            verified["ok"], false,
+            "discoverOnly 计划不能通过 verify 核对: {verified}"
+        );
         assert!(
             root.join("antigravity-cli/conversations")
                 .join(format!("{}.db", ids[0]))
@@ -2206,16 +2229,29 @@ mod tests {
         let failed = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
         assert_eq!(failed["ok"], false, "{failed}");
         assert_eq!(failed["changed"], false, "{failed}");
-        assert!(data.join("brain").join(&ids[0]).exists(), "前序 brain 目录必须已回滚");
+        assert!(
+            data.join("brain").join(&ids[0]).exists(),
+            "前序 brain 目录必须已回滚"
+        );
         assert!(data.join("brain").join(&ids[1]).exists());
-        assert!(data.join("conversations").join(format!("{}.db", ids[0])).exists());
-        assert_eq!(fs::read(data.join("jetbox_summaries_proto.pb")).unwrap(), proto_before);
+        assert!(
+            data.join("conversations")
+                .join(format!("{}.db", ids[0]))
+                .exists()
+        );
+        assert_eq!(
+            fs::read(data.join("jetbox_summaries_proto.pb")).unwrap(),
+            proto_before
+        );
         assert!(!root.join(TRASH_ROOT_DIR).exists());
 
         drop(held);
         let ok = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
         assert_eq!(ok["ok"], true, "{ok}");
-        assert_eq!(call(&root, json!({"action":"verify","plan":prepared["plan"]}))["deleted"], true);
+        assert_eq!(
+            call(&root, json!({"action":"verify","plan":prepared["plan"]}))["deleted"],
+            true
+        );
         assert!(!root.join(TRASH_ROOT_DIR).exists());
     }
 
@@ -2247,9 +2283,18 @@ mod tests {
             let failed = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
             assert_eq!(failed["ok"], false, "{case}: {failed}");
             assert_eq!(failed["changed"], false, "{case}: {failed}");
-            assert!(data.join("brain").join(&ids[0]).exists(), "{case}: brain[0] must roll back");
-            assert!(data.join("brain").join(&ids[1]).exists(), "{case}: brain[1] must roll back");
-            assert!(!root.join(TRASH_ROOT_DIR).exists(), "{case}: staging dir must be removed");
+            assert!(
+                data.join("brain").join(&ids[0]).exists(),
+                "{case}: brain[0] must roll back"
+            );
+            assert!(
+                data.join("brain").join(&ids[1]).exists(),
+                "{case}: brain[1] must roll back"
+            );
+            assert!(
+                !root.join(TRASH_ROOT_DIR).exists(),
+                "{case}: staging dir must be removed"
+            );
             if case == "readonly" {
                 let mut perms = fs::metadata(&target_file).unwrap().permissions();
                 perms.set_readonly(false);
@@ -2278,7 +2323,10 @@ mod tests {
         fs::write(&backup_child, b"precompact-child").unwrap();
 
         let prepared = call(&root, json!({"action":"prepare","nativeId":ids[0]}));
-        assert_eq!(prepared["ok"], true, "含只读 artifact 与预压缩备份的会话应允许准备删除: {prepared}");
+        assert_eq!(
+            prepared["ok"], true,
+            "含只读 artifact 与预压缩备份的会话应允许准备删除: {prepared}"
+        );
         let del = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
         assert_eq!(del["ok"], true, "{del}");
         assert_eq!(
@@ -2287,7 +2335,10 @@ mod tests {
         );
         assert!(!backup_parent.exists(), "父会话预压缩备份必须同步清理");
         assert!(!backup_child.exists(), "子会话预压缩备份必须同步清理");
-        assert!(!data.join("brain").join(&ids[0]).exists(), "含只读文件的 brain 目录必须彻底删除");
+        assert!(
+            !data.join("brain").join(&ids[0]).exists(),
+            "含只读文件的 brain 目录必须彻底删除"
+        );
     }
 
     #[test]
@@ -2296,7 +2347,10 @@ mod tests {
         let prepared = call(&root, json!({"action":"prepare","nativeId":ids[0]}));
         assert_eq!(prepared["ok"], true, "{prepared}");
         let plan_bytes = serde_json::to_vec(&prepared["plan"]).unwrap().len();
-        assert!(plan_bytes < 8 * 1024, "TreeDigest 计划应远小于全量文件清单: {plan_bytes}B");
+        assert!(
+            plan_bytes < 8 * 1024,
+            "TreeDigest 计划应远小于全量文件清单: {plan_bytes}B"
+        );
 
         let deleted = call(
             &root,
@@ -2377,7 +2431,9 @@ mod tests {
         let mut guard = StagingGuard::create(&canonical).unwrap();
         let lock_path = guard.lock_path.clone();
         let batch_dir = guard.batch_dir.clone();
-        guard.stage_dir(canonical.join("antigravity-cli/brain/tree-a"), 0).unwrap();
+        guard
+            .stage_dir(canonical.join("antigravity-cli/brain/tree-a"), 0)
+            .unwrap();
 
         // 在原路径放置非空占位目录使还原 rename 必败，验证 rollback 置 changed=true 且 Drop 不二次误删锁文件。
         let blocker = canonical.join("antigravity-cli/brain/tree-a");
@@ -2416,7 +2472,10 @@ mod tests {
         let prepared = call(&root, json!({"action": "prepare", "nativeId": id}));
         assert_eq!(prepared["ok"], true, "{prepared}");
         let deleted = call(&root, json!({"action": "delete", "plan": prepared["plan"]}));
-        assert_eq!(deleted["ok"], true, "只读 artifact 文件与只读子目录必须完整清理：{deleted}");
+        assert_eq!(
+            deleted["ok"], true,
+            "只读 artifact 文件与只读子目录必须完整清理：{deleted}"
+        );
         assert!(!data.join(format!("brain/{id}")).exists());
         assert!(!precompact_dir.join(format!("{id}.db")).exists());
         assert!(
@@ -2426,12 +2485,17 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_shared_index_updates_and_ghost_summary_writeback_do_not_break_deletion_or_verify() {
+    fn concurrent_shared_index_updates_and_ghost_summary_writeback_do_not_break_deletion_or_verify()
+    {
         let (_temp, root, ids) = build_tree_fixture(2, 2, 1);
         let data = root.join("antigravity-cli");
         let other = uuid::Uuid::new_v4().to_string();
         add_summary_row(&data, &other, "");
-        fs::write(data.join("conversations").join(format!("{other}.db")), b"other-db").unwrap();
+        fs::write(
+            data.join("conversations").join(format!("{other}.db")),
+            b"other-db",
+        )
+        .unwrap();
 
         let prepared = call(&root, json!({"action": "prepare", "nativeId": ids[0]}));
         assert_eq!(prepared["ok"], true, "{prepared}");
@@ -2449,15 +2513,24 @@ mod tests {
 
         // 并发更新无关会话不得中止本次删除，且必须保留并发新写入的无关会话条目。
         let deleted = call(&root, json!({"action": "delete", "plan": prepared["plan"]}));
-        assert_eq!(deleted["ok"], true, "并发共享索引变更不应阻断删除：{deleted}");
+        assert_eq!(
+            deleted["ok"], true,
+            "并发共享索引变更不应阻断删除：{deleted}"
+        );
         let proto_after = String::from_utf8_lossy(&fs::read(&proto_path).unwrap()).into_owned();
         assert!(!proto_after.contains(&ids[0]));
         assert!(!proto_after.contains(&ids[1]));
-        assert!(proto_after.contains(&other), "必须保留并发新写入的无关会话 proto 条目");
+        assert!(
+            proto_after.contains(&other),
+            "必须保留并发新写入的无关会话 proto 条目"
+        );
         let cache_after: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
         assert!(cache_after["conversations"].get(&ids[0]).is_none());
         assert!(cache_after["conversations"].get(&ids[1]).is_none());
-        assert_eq!(cache_after["conversations"][&other]["summary"]["Title"], "并发写入会话");
+        assert_eq!(
+            cache_after["conversations"][&other]["summary"]["Title"],
+            "并发写入会话"
+        );
 
         // 2) 模拟其他旧 agy 进程把已删会话的幽灵摘要重新写回 conversation_summaries.db 与 jetbox_summaries_proto.pb：
         // 只要目标实体文件（conversations/*.db、brain/<id> 等）已彻底清空，verify 仍须判定已删除。
@@ -2467,10 +2540,17 @@ mod tests {
         fs::write(&proto_path, resurrected_proto).unwrap();
         let verified = call(&root, json!({"action": "verify", "plan": prepared["plan"]}));
         assert_eq!(verified["ok"], true, "{verified}");
-        assert_eq!(verified["deleted"], true, "幽灵摘要回写不得使已清空实体的核对失败：{verified}");
+        assert_eq!(
+            verified["deleted"], true,
+            "幽灵摘要回写不得使已清空实体的核对失败：{verified}"
+        );
 
         // 3) 只要任一实体路径仍有残留，verify 必须严格判定未删除并指出残留路径。
-        fs::write(data.join("conversations").join(format!("{}.db", ids[1])), b"residual").unwrap();
+        fs::write(
+            data.join("conversations").join(format!("{}.db", ids[1])),
+            b"residual",
+        )
+        .unwrap();
         let verified_residual = call(&root, json!({"action": "verify", "plan": prepared["plan"]}));
         assert_eq!(verified_residual["ok"], true, "{verified_residual}");
         assert_eq!(verified_residual["deleted"], false, "{verified_residual}");

@@ -86,10 +86,7 @@ impl Registry {
             let Some(path) = file.get("path").and_then(Value::as_str) else {
                 continue;
             };
-            let repo = file
-                .get("repository")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let repo = file.get("repository").and_then(Value::as_str).unwrap_or("");
             let full_rel = if repo.is_empty() {
                 path.to_owned()
             } else {

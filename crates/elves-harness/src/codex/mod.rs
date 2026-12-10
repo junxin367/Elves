@@ -1,29 +1,29 @@
 //! Harness 的 Codex 原生执行适配器：维护会话归属、队列、编辑事务、审批和事件。
 //! 用户要求 Codex 仅保留服务模式；不连接 Codex App，也不包含桌面 IPC、页面脚本或注入回退。
-mod catalog;
 mod background;
 mod background_receipts;
+mod catalog;
 mod commands;
 mod compaction;
 mod compaction_details;
-mod goal_events;
 mod defaults;
 mod deletion;
 mod fast;
 mod forks;
+mod goal_events;
 mod idle_reclaim;
 mod message_edit;
 mod naming;
-mod pins;
 mod persistent_sides;
+mod pins;
 mod projection;
 mod projects;
 mod queue_gate;
 mod reads;
 mod runtime;
 mod settings;
-mod side_settings;
 mod side_idle;
+mod side_settings;
 pub(crate) mod sides;
 mod store;
 mod subagents;
@@ -139,7 +139,9 @@ impl Drop for CodexHarness {
         if let Some(worker) = self.queue_worker.get_mut().take() {
             worker.abort();
         }
-        if let Some(worker) = self.side_idle_worker.get_mut().take() { worker.abort(); }
+        if let Some(worker) = self.side_idle_worker.get_mut().take() {
+            worker.abort();
+        }
     }
 }
 
@@ -240,10 +242,14 @@ impl CodexHarness {
         let store = Store::open(directory)?;
         let recent_priority = Arc::new(RecentPriority::new(directory));
         let event_notify = Arc::new(tokio::sync::Notify::new());
-        let mut initial_projection =
-            Projection::with_recent_priority_and_notify(recent_priority.clone(), event_notify.clone());
+        let mut initial_projection = Projection::with_recent_priority_and_notify(
+            recent_priority.clone(),
+            event_notify.clone(),
+        );
         for (id, side) in &store.data.persistent_sides {
-            initial_projection.persistent_sides.insert(id.clone(), side.parent.clone());
+            initial_projection
+                .persistent_sides
+                .insert(id.clone(), side.parent.clone());
         }
         for (id, deletion) in &store.data.deletions {
             if deletion.state == "deleted" {
@@ -356,8 +362,10 @@ impl CodexHarness {
                 async move {
                     while let Some(frame) = receiver.recv().await {
                         let Some(service) = weak.upgrade() else { break };
-                        if matches!(frame["method"].as_str(), Some("harness/connected" | "harness/disconnected"))
-                            || frame["_generation"] == service.projection.read().await.generation
+                        if matches!(
+                            frame["method"].as_str(),
+                            Some("harness/connected" | "harness/disconnected")
+                        ) || frame["_generation"] == service.projection.read().await.generation
                         {
                             service.side_idle.lock().await.observe(&frame);
                             service.idle_reclaim.lock().await.observe(&frame);
@@ -391,7 +399,8 @@ impl CodexHarness {
                             }
                             continue;
                         }
-                        if frame["method"] == "thread/closed" || frame["method"] == "thread/unloaded"
+                        if frame["method"] == "thread/closed"
+                            || frame["method"] == "thread/unloaded"
                             || frame["method"] == "thread/status/changed"
                                 && frame["params"]["status"]["type"] == "notLoaded"
                         {
@@ -413,7 +422,8 @@ impl CodexHarness {
                             }
                         };
                         let affected = frame["params"]["threadId"].as_str().map(str::to_owned);
-                        let generation_finished = frame["method"] == "turn/completed" && frame["_queueRecoveryCheck"] != true;
+                        let generation_finished = frame["method"] == "turn/completed"
+                            && frame["_queueRecoveryCheck"] != true;
                         let is_compaction_end = frame["method"] == "turn/completed"
                             || (frame["method"] == "item/completed"
                                 && frame["params"]["item"]["type"] == "contextCompaction");
@@ -421,22 +431,40 @@ impl CodexHarness {
                         let (facts, goal_completed_fact, goal_complete_missing_turn) = {
                             let mut projection = service.projection.write().await;
                             let p = &frame["params"];
-                            let key = p["turnId"].as_str().zip(p["item"]["id"].as_str()).filter(|_| {
-                                p["item"]["type"] == "contextCompaction" && frame.get("id").is_none()
-                                    && generation == projection.generation && matches!(frame["method"].as_str(), Some("item/started" | "item/completed"))
-                            }).map(|(turn,item)| (turn.to_owned(),item.to_owned()));
+                            let key = p["turnId"]
+                                .as_str()
+                                .zip(p["item"]["id"].as_str())
+                                .filter(|_| {
+                                    p["item"]["type"] == "contextCompaction"
+                                        && frame.get("id").is_none()
+                                        && generation == projection.generation
+                                        && matches!(
+                                            frame["method"].as_str(),
+                                            Some("item/started" | "item/completed")
+                                        )
+                                })
+                                .map(|(turn, item)| (turn.to_owned(), item.to_owned()));
                             let is_goal_update = frame["method"] == "thread/goal/updated"
                                 && frame.get("id").is_none()
                                 && generation == projection.generation;
                             projection.ingest(frame);
-                            let compaction_fact = affected.as_deref().zip(key).and_then(|(id,(turn,item))| {
-                                if projection.sides.threads.contains_key(id) || projection.is_deleted(id) { return None; }
-                                let detail = projection.compaction_event(id,&turn,&item)?;
-                                Some((id.to_owned(), turn, detail.clone()))
-                            });
+                            let compaction_fact =
+                                affected.as_deref().zip(key).and_then(|(id, (turn, item))| {
+                                    if projection.sides.threads.contains_key(id)
+                                        || projection.is_deleted(id)
+                                    {
+                                        return None;
+                                    }
+                                    let detail = projection.compaction_event(id, &turn, &item)?;
+                                    Some((id.to_owned(), turn, detail.clone()))
+                                });
                             let goal_fact = if is_goal_update {
                                 affected.as_deref().and_then(|id| {
-                                    if projection.sides.threads.contains_key(id) || projection.is_deleted(id) { return None; }
+                                    if projection.sides.threads.contains_key(id)
+                                        || projection.is_deleted(id)
+                                    {
+                                        return None;
+                                    }
                                     projection.take_pending_goal_completion(id)
                                 })
                             } else {
@@ -444,10 +472,14 @@ impl CodexHarness {
                             };
                             let missing_turn = if is_goal_update {
                                 affected.as_deref().and_then(|id| {
-                                    if projection.sides.threads.contains_key(id) || projection.is_deleted(id) { return None; }
-                                    projection
-                                        .take_pending_goal_turn_lookup(id)
-                                        .map(|(goal, observed_at)| (id.to_owned(), goal, observed_at))
+                                    if projection.sides.threads.contains_key(id)
+                                        || projection.is_deleted(id)
+                                    {
+                                        return None;
+                                    }
+                                    projection.take_pending_goal_turn_lookup(id).map(
+                                        |(goal, observed_at)| (id.to_owned(), goal, observed_at),
+                                    )
                                 })
                             } else {
                                 None
@@ -455,12 +487,18 @@ impl CodexHarness {
                             (compaction_fact, goal_fact, missing_turn)
                         };
                         if let Some((id, turn, item)) = facts {
-                            if let Err(err) = service.save_compaction_detail(&id,&turn,&item).await {
-                                let _ = crate::diagnostic_log::append_diagnostic_log("harness.compaction_facts_save_failed",json!({"error":err.to_string()}));
+                            if let Err(err) =
+                                service.save_compaction_detail(&id, &turn, &item).await
+                            {
+                                let _ = crate::diagnostic_log::append_diagnostic_log(
+                                    "harness.compaction_facts_save_failed",
+                                    json!({"error":err.to_string()}),
+                                );
                             }
                         }
                         if let Some((id, turn, item)) = goal_completed_fact {
-                            if let Err(err) = service.save_goal_completion(&id, &turn, &item).await {
+                            if let Err(err) = service.save_goal_completion(&id, &turn, &item).await
+                            {
                                 let _ = crate::diagnostic_log::append_diagnostic_log(
                                     "harness.goal_completion_save_failed",
                                     json!({"threadId": id, "error": err.to_string()}),
@@ -477,23 +515,42 @@ impl CodexHarness {
                                 .is_some_and(|rows| {
                                     rows.iter().any(|row| {
                                         let item = &row["item"];
-                                        let same_created = goal["createdAt"].as_u64().filter(|&v| v > 0).is_some()
-                                            && item["goalCreatedAt"] == goal["createdAt"];
-                                        let same_obj = goal["objective"].as_str().map(str::trim).filter(|s| !s.is_empty())
-                                            == item["objective"].as_str().map(str::trim).filter(|s| !s.is_empty());
-                                        same_created || (goal["createdAt"].as_u64().filter(|&v| v > 0).is_none() && same_obj)
+                                        let same_created =
+                                            goal["createdAt"].as_u64().filter(|&v| v > 0).is_some()
+                                                && item["goalCreatedAt"] == goal["createdAt"];
+                                        let same_obj = goal["objective"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            == item["objective"]
+                                                .as_str()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty());
+                                        same_created
+                                            || (goal["createdAt"]
+                                                .as_u64()
+                                                .filter(|&v| v > 0)
+                                                .is_none()
+                                                && same_obj)
                                     })
                                 });
                             if !already_persisted
                                 && let Ok(Some(latest)) = service.latest_turn(&id).await
-                                && let Some(turn_id) = latest["id"].as_str().filter(|s| !s.is_empty())
+                                && let Some(turn_id) =
+                                    latest["id"].as_str().filter(|s| !s.is_empty())
                             {
                                 let item = {
                                     let mut projection = service.projection.write().await;
-                                    projection.record_goal_completion_for_turn(&id, turn_id, &goal, observed_at)
+                                    projection.record_goal_completion_for_turn(
+                                        &id,
+                                        turn_id,
+                                        &goal,
+                                        observed_at,
+                                    )
                                 };
                                 if let Some(item) = item
-                                    && let Err(err) = service.save_goal_completion(&id, turn_id, &item).await
+                                    && let Err(err) =
+                                        service.save_goal_completion(&id, turn_id, &item).await
                                 {
                                     let _ = crate::diagnostic_log::append_diagnostic_log(
                                         "harness.goal_completion_save_failed",
@@ -505,27 +562,43 @@ impl CodexHarness {
                         if generation_finished && let Some(id) = affected.as_deref() {
                             let timing = {
                                 let projection = service.projection.read().await;
-                                projection.generation_timings.get(id)
-                                    .filter(|timing| timing.finished && timing.duration().is_some()
-                                        && !projection.sides.threads.contains_key(id) && !projection.is_deleted(id)).cloned()
+                                projection
+                                    .generation_timings
+                                    .get(id)
+                                    .filter(|timing| {
+                                        timing.finished
+                                            && timing.duration().is_some()
+                                            && !projection.sides.threads.contains_key(id)
+                                            && !projection.is_deleted(id)
+                                    })
+                                    .cloned()
                             };
                             if let Some(timing) = timing {
                                 if let Err(err) = service.store.lock().await.commit(|data| {
-                                    if !data.deletions.get(id).is_some_and(|deleted| deleted.state == "deleted") {
+                                    if !data
+                                        .deletions
+                                        .get(id)
+                                        .is_some_and(|deleted| deleted.state == "deleted")
+                                    {
                                         data.generation_timings.insert(id.to_owned(), timing);
                                     }
                                     Ok(())
                                 }) {
                                     let _ = crate::diagnostic_log::append_diagnostic_log(
-                                        "harness.generation_timing_save_failed", json!({"threadId":id,"error":err.to_string()}));
+                                        "harness.generation_timing_save_failed",
+                                        json!({"threadId":id,"error":err.to_string()}),
+                                    );
                                 }
                             }
                         }
-                        if is_compaction_end
-                            && let Some(id) = affected.clone()
-                        {
+                        if is_compaction_end && let Some(id) = affected.clone() {
                             // 手动压缩切换过独立压缩模型后，在压缩终态立即切回原会话模型。
-                            let needs_restore = !service.projection.read().await.compactions.contains_key(&id)
+                            let needs_restore = !service
+                                .projection
+                                .read()
+                                .await
+                                .compactions
+                                .contains_key(&id)
                                 && service
                                     .store
                                     .lock()
@@ -578,7 +651,9 @@ impl CodexHarness {
             ));
             let weak = Arc::downgrade(self);
             *self.side_idle_worker.lock().await = Some(execution::spawn_service(
-                self.audit.clone(), "side-idle-release", async move {
+                self.audit.clone(),
+                "side-idle-release",
+                async move {
                     let mut tick = tokio::time::interval(side_idle::CHECK_INTERVAL);
                     loop {
                         tick.tick().await;
@@ -599,8 +674,14 @@ impl CodexHarness {
         drop(worker);
         let connection = self.runtime.connection().await?;
         // start 可先于排队的连接事件完成；按单调代次登记，旧连接事件不能清掉新侧边的回收记录。
-        self.side_idle.lock().await.connected(&connection.generation, connection.generation_index);
-        self.idle_reclaim.lock().await.connected(&connection.generation, connection.generation_index);
+        self.side_idle
+            .lock()
+            .await
+            .connected(&connection.generation, connection.generation_index);
+        self.idle_reclaim
+            .lock()
+            .await
+            .connected(&connection.generation, connection.generation_index);
         self.projection
             .write()
             .await
@@ -668,7 +749,10 @@ impl CodexHarness {
         }
         let response = self
             .runtime
-            .read("thread/read", json!({"threadId": id, "includeTurns": false}))
+            .read(
+                "thread/read",
+                json!({"threadId": id, "includeTurns": false}),
+            )
             .await?;
         let thread = &response["thread"];
         if crate::codex_service::subagent_parent_id(thread).is_some() {
@@ -709,9 +793,11 @@ impl CodexHarness {
         let occupancy = if external_writer {
             Occupancy::External
         } else {
-            let busy = self.is_thread_busy_for_terminal(id, thread, owned_generation.as_deref()).await;
-            let loaded_in_harness =
-                owned_generation.is_some() || thread["status"]["type"].as_str() != Some("notLoaded");
+            let busy = self
+                .is_thread_busy_for_terminal(id, thread, owned_generation.as_deref())
+                .await;
+            let loaded_in_harness = owned_generation.is_some()
+                || thread["status"]["type"].as_str() != Some("notLoaded");
             if busy {
                 Occupancy::HarnessBusy
             } else if loaded_in_harness {
@@ -765,7 +851,11 @@ impl CodexHarness {
             }
         }
         let store = self.store_read();
-        store.0.queues.get(id).is_some_and(|queue| !queue.is_empty())
+        store
+            .0
+            .queues
+            .get(id)
+            .is_some_and(|queue| !queue.is_empty())
             || store.0.edits.values().any(|edit| {
                 edit.thread_id == id && !matches!(edit.state.as_str(), "committed" | "canceled")
             })
@@ -782,11 +872,17 @@ impl CodexHarness {
             .external_thread_writer(id, owned_generation.as_deref())
             .await?
         {
-            return Err(error(409, "该会话已在另一个应用中打开，请先在那边关闭会话后再试"));
+            return Err(error(
+                409,
+                "该会话已在另一个应用中打开，请先在那边关闭会话后再试",
+            ));
         }
         let response = self
             .runtime
-            .read("thread/read", json!({"threadId": id, "includeTurns": false}))
+            .read(
+                "thread/read",
+                json!({"threadId": id, "includeTurns": false}),
+            )
             .await?;
         let thread = &response["thread"];
         if self
@@ -817,12 +913,22 @@ impl CodexHarness {
 
     pub async fn apply_generation_metrics(&self, thread_id: &str, metrics: &mut Value) {
         // 只向同一轮统计附加原生流式计时，账号登录与 API Key 实例使用同一路径，不依赖协议代理。
-        let current = self.projection.read().await.generation_timings.get(thread_id).cloned();
+        let current = self
+            .projection
+            .read()
+            .await
+            .generation_timings
+            .get(thread_id)
+            .cloned();
         if let Some(timing) = current.filter(|timing| metrics["turnId"] == timing.turn_id) {
             timing.apply(metrics);
             return;
         }
-        if let Some(timing) = self.store_read().0.generation_timings.get(thread_id)
+        if let Some(timing) = self
+            .store_read()
+            .0
+            .generation_timings
+            .get(thread_id)
             .filter(|timing| timing.finished)
         {
             timing.apply(metrics);
@@ -1405,7 +1511,8 @@ impl CodexHarness {
         let connection = self.runtime.connection().await?;
         if self.loaded.lock().await.get(id) == Some(&connection.generation) {
             if !self.is_known_side_thread(id).await {
-                self.touch_main_thread_loaded(id, &connection.generation).await;
+                self.touch_main_thread_loaded(id, &connection.generation)
+                    .await;
             }
             crate::send_timing::set_cold_start(false);
             return Ok(());
@@ -1413,12 +1520,18 @@ impl CodexHarness {
         crate::send_timing::set_cold_start(true);
         let resume_config_started = std::time::Instant::now();
         // 仅写操作才 resume；读取不抢占桌面会话，底层 writer lock 决定最终归属。
-        let identity = self.runtime.read(
-            "thread/read", json!({"threadId":id,"includeTurns":false}),
-        ).await?;
-        let config = self.runtime.request(
-            "config/read", json!({"cwd":identity["thread"]["cwd"],"includeLayers":true}), None,
-        ).await?;
+        let identity = self
+            .runtime
+            .read("thread/read", json!({"threadId":id,"includeTurns":false}))
+            .await?;
+        let config = self
+            .runtime
+            .request(
+                "config/read",
+                json!({"cwd":identity["thread"]["cwd"],"includeLayers":true}),
+                None,
+            )
+            .await?;
         let mut params = json!({"threadId":id,"excludeTurns":true});
         super::instance_settings::apply_codex_compaction_default(&config, &mut params);
         if crate::codex_service::attached_parent_id(&identity["thread"]).is_some() {
@@ -1426,7 +1539,9 @@ impl CodexHarness {
             // 用户要求重启后沿用创建权限；resume 本身同样不能借用后来变化的全局权限。
             sides::apply_side_fork_permissions(&mut params, &side.permissions)?;
             if let Some(saved) = self.store.lock().await.data.settings.get(id) {
-                if saved["model"].is_string() { params["model"] = saved["model"].clone(); }
+                if saved["model"].is_string() {
+                    params["model"] = saved["model"].clone();
+                }
                 if saved["reasoningEffort"].is_string() {
                     params["config"]["model_reasoning_effort"] = saved["reasoningEffort"].clone();
                 }
@@ -1463,11 +1578,7 @@ impl CodexHarness {
         let response = {
             let _stage = crate::send_timing::stage("codexThreadResumeMs");
             self.runtime
-                .request(
-                    "thread/resume",
-                    params,
-                    Some(guard),
-                )
+                .request("thread/resume", params, Some(guard))
                 .await?
         };
         if pending_restore.is_some() {
@@ -1482,7 +1593,8 @@ impl CodexHarness {
                 .remove(id);
         }
         let mut thread = crate::codex_service::normalize_session_response(&response)?;
-        self.decorate_persistent_side(&response["thread"], &mut thread).await;
+        self.decorate_persistent_side(&response["thread"], &mut thread)
+            .await;
         for key in ["model", "reasoningEffort", "serviceTier"] {
             if let Some(value) = response.get(key) {
                 thread[key] = value.clone();
@@ -1500,9 +1612,13 @@ impl CodexHarness {
         loaded.insert(id.to_owned(), connection.generation.clone());
         drop(loaded);
         if persistent_side {
-            self.side_idle.lock().await.loaded(id, &connection.generation, false);
+            self.side_idle
+                .lock()
+                .await
+                .loaded(id, &connection.generation, false);
         } else {
-            self.touch_main_thread_loaded(id, &connection.generation).await;
+            self.touch_main_thread_loaded(id, &connection.generation)
+                .await;
         }
         Ok(())
     }
@@ -1602,8 +1718,15 @@ impl CodexHarness {
             && !retained_deletion
             && !local_project
             && !lightweight_sidebar
-            && !matches!(action,
-                "sidePresence" | "backgroundTasks" | "backgroundTaskDetail" | "backgroundTaskRecords" | "stopBackgroundTask") {
+            && !matches!(
+                action,
+                "sidePresence"
+                    | "backgroundTasks"
+                    | "backgroundTaskDetail"
+                    | "backgroundTaskRecords"
+                    | "stopBackgroundTask"
+            )
+        {
             self.start().await.map_err(|failure| {
                 if action == "deleteThread" {
                     deletion::delete_preflight_failure(failure)
@@ -1613,8 +1736,10 @@ impl CodexHarness {
             })?;
         }
         let result = match action {
-            "sidePresence" => self.side_presence(&payload,
-                authorization.context("侧边页面状态缺少设备授权")?).await,
+            "sidePresence" => {
+                self.side_presence(&payload, authorization.context("侧边页面状态缺少设备授权")?)
+                    .await
+            }
             "events" => {
                 self.runtime.check_health().await?;
                 // 只通过独立引擎刷新目录；Catalog 自身合并请求并限制读取频率。
@@ -1639,14 +1764,22 @@ impl CodexHarness {
             "queueEdit" => self.queue_edit(&payload).await,
             "sendState" => self.send_state(&payload).await,
             "relatedThreads" => self.related_sides(&payload).await,
-            "backgroundTasks" | "backgroundTaskRecords" | "backgroundTaskDetail" =>
-                self.read_background_tasks(action, &payload).await,
+            "backgroundTasks" | "backgroundTaskRecords" | "backgroundTaskDetail" => {
+                self.read_background_tasks(action, &payload).await
+            }
             _ => {
                 let authorization = authorization.context("会话写操作缺少设备授权")?;
                 // 祖先删除会同时锁住全部后代；先串行化删除再取会话锁，避免两个删除各持一端互相等待。
                 let _deletion_serial = if action == "deleteThread" {
-                    Some(self.thread_lock("$persistent-side-delete").await.lock_owned().await)
-                } else { None };
+                    Some(
+                        self.thread_lock("$persistent-side-delete")
+                            .await
+                            .lock_owned()
+                            .await,
+                    )
+                } else {
+                    None
+                };
                 let id = payload["threadId"].as_str().unwrap_or("$workspace");
                 let lock = self.thread_lock(id).await;
                 let _serial = lock.lock().await;
@@ -1756,13 +1889,16 @@ impl CodexHarness {
                     }) {
                         return None;
                     }
-                    side.queue.queues.get(&id).and_then(|queue| {
-                        if store::has_unconfirmed_message(queue) {
-                            return None;
-                        }
-                        queue.iter().find(|message| message.state != "editing")
-                    })
-                    .cloned()
+                    side.queue
+                        .queues
+                        .get(&id)
+                        .and_then(|queue| {
+                            if store::has_unconfirmed_message(queue) {
+                                return None;
+                            }
+                            queue.iter().find(|message| message.state != "editing")
+                        })
+                        .cloned()
                 })
             };
             let message = if side_message.is_some() {
@@ -1909,7 +2045,9 @@ impl CodexHarness {
             self.start_turn(id, &message.payload, authorization).await
         };
         // 普通队列实际送达后与直接发送共用命名计数；压缩、取回编辑和未确认的回执不计。
-        if !message.compact && let Ok(response) = &result {
+        if !message.compact
+            && let Ok(response) = &result
+        {
             self.accept_queued_conversation_naming(&message.payload, response, authorization);
         }
         self.store.lock().await.commit(|data| {
@@ -3006,7 +3144,9 @@ input.on('line', line => {
             .await
             .unwrap();
         let side_id = side["threadId"].as_str().unwrap().to_owned();
-        crate::storage::test_write(directory.path(), crate::storage::Domain::SharedSettings,
+        crate::storage::test_write(
+            directory.path(),
+            crate::storage::Domain::SharedSettings,
             &serde_json::to_vec(&json!({
                 "revision":1,
                 "values":{"conversationNaming":{
@@ -3061,7 +3201,8 @@ input.on('line', line => {
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if let Ok(bytes) = crate::storage::test_read(directory.path(), crate::storage::Domain::Naming)
+                if let Ok(bytes) =
+                    crate::storage::test_read(directory.path(), crate::storage::Domain::Naming)
                     && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
                     && value["records"][&side_id]["side"] == true
                 {
@@ -3072,7 +3213,10 @@ input.on('line', line => {
         })
         .await
         .unwrap();
-        let saved: Value = serde_json::from_slice(&crate::storage::test_read(directory.path(), crate::storage::Domain::Naming).unwrap()).unwrap();
+        let saved: Value = serde_json::from_slice(
+            &crate::storage::test_read(directory.path(), crate::storage::Domain::Naming).unwrap(),
+        )
+        .unwrap();
         assert_eq!(saved["records"][&side_id]["side"], true);
         controller.harness.enabled.store(false, Ordering::Release);
         controller.harness.release().await;

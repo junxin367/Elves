@@ -333,7 +333,10 @@ pub fn bind_devtools_proxy(
     spec: RemoteDebuggingPortArg,
     last_port: Option<u16>,
     upstream_port: u16,
-) -> anyhow::Result<(DevtoolsProxyHandle, impl Future<Output = ()> + Send + 'static)> {
+) -> anyhow::Result<(
+    DevtoolsProxyHandle,
+    impl Future<Output = ()> + Send + 'static,
+)> {
     if spec.bind_port() == Some(upstream_port) {
         bail!(
             "请求的 AI 远程调试端口 127.0.0.1:{upstream_port} 与内部 WebView2 调试端口冲突，请改用其他端口或使用 auto"
@@ -354,11 +357,11 @@ pub fn bind_devtools_proxy(
             },
             None => None,
         },
-        RemoteDebuggingPortArg::Fixed(port) => Some(
-            TcpListener::bind(("127.0.0.1", port)).with_context(|| {
+        RemoteDebuggingPortArg::Fixed(port) => {
+            Some(TcpListener::bind(("127.0.0.1", port)).with_context(|| {
                 format!("无法监听 AI 远程调试回环端口 127.0.0.1:{port}（可能已被其他程序占用）")
-            })?,
-        ),
+            })?)
+        }
     };
     let std_listener = match preferred_listener {
         Some(listener) => listener,
@@ -934,10 +937,7 @@ fn is_allowed_loopback_host(raw: &str, expected_port: u16) -> bool {
             return false;
         }
         return suffix.is_empty()
-            || suffix
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok())
-                == Some(expected_port);
+            || suffix.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()) == Some(expected_port);
     }
     let (host, port) = match trimmed.rsplit_once(':') {
         Some((h, p)) => match p.parse::<u16>() {
@@ -1091,7 +1091,10 @@ async fn read_chunked_body(
             buf.extend_from_slice(&tmp[..n]);
         }
         out.extend_from_slice(&buf[..chunk_size]);
-        anyhow::ensure!(&buf[chunk_size..chunk_size + 2] == b"\r\n", "chunked 块尾缺少 CRLF");
+        anyhow::ensure!(
+            &buf[chunk_size..chunk_size + 2] == b"\r\n",
+            "chunked 块尾缺少 CRLF"
+        );
         buf.drain(..needed);
     }
 }
@@ -1154,11 +1157,7 @@ pub fn rewrite_cdp_endpoint_urls(input: &str, upstream_port: u16, external_port:
         &format!("localhost:{upstream_port}"),
         &plain_target,
     );
-    text = replace_host_port_boundary_safe(
-        &text,
-        &format!("[::1]:{upstream_port}"),
-        &plain_target,
-    );
+    text = replace_host_port_boundary_safe(&text, &format!("[::1]:{upstream_port}"), &plain_target);
     text = replace_host_port_boundary_safe(
         &text,
         &format!("127.0.0.1%3A{upstream_port}"),
@@ -1232,23 +1231,19 @@ where
                         .as_str()
                         .is_some_and(|url| valid_loopback_ws_url(port, url));
                     if !ws_ok {
-                        format!(
-                            "127.0.0.1:{port} 返回的 webSocketDebuggerUrl 与预期回环端口不匹配"
-                        )
+                        format!("127.0.0.1:{port} 返回的 webSocketDebuggerUrl 与预期回环端口不匹配")
                     } else {
                         match client.get(&list_url).send().await {
                             Ok(list_resp) if list_resp.status().is_success() => {
                                 match list_resp.json::<Value>().await {
                                     Ok(list)
-                                        if list
-                                            .as_array()
-                                            .is_some_and(|items| items.iter().any(target_belongs_to_elves)) =>
+                                        if list.as_array().is_some_and(|items| {
+                                            items.iter().any(target_belongs_to_elves)
+                                        }) =>
                                     {
                                         break version;
                                     }
-                                    Ok(_) => {
-                                        "CDP 目标列表尚未出现 Elves WebView2 页面".to_owned()
-                                    }
+                                    Ok(_) => "CDP 目标列表尚未出现 Elves WebView2 页面".to_owned(),
                                     Err(err) => format!("解析 /json/list 失败：{err}"),
                                 }
                             }
@@ -1374,7 +1369,10 @@ mod tests {
 
     #[test]
     fn parses_remote_debugging_port_args_and_ephemeral_ports() {
-        assert_eq!(parse_remote_debugging_port_spec(["elves.exe"]).unwrap(), None);
+        assert_eq!(
+            parse_remote_debugging_port_spec(["elves.exe"]).unwrap(),
+            None
+        );
         assert_eq!(
             parse_remote_debugging_port_spec(["elves.exe", "--remote-debugging-port=54321"])
                 .unwrap(),
@@ -1385,12 +1383,14 @@ mod tests {
                 .unwrap(),
             Some(RemoteDebuggingPortArg::Fixed(54322))
         );
-        let auto =
-            parse_remote_debugging_port_spec(["elves.exe", "--remote-debugging-port=auto"])
-                .unwrap();
+        let auto = parse_remote_debugging_port_spec(["elves.exe", "--remote-debugging-port=auto"])
+            .unwrap();
         assert_eq!(auto, Some(RemoteDebuggingPortArg::Auto));
         assert_eq!(auto.unwrap().bind_port(), None);
-        assert_eq!(RemoteDebuggingPortArg::Fixed(54321).bind_port(), Some(54321));
+        assert_eq!(
+            RemoteDebuggingPortArg::Fixed(54321).bind_port(),
+            Some(54321)
+        );
         assert!(parse_remote_debugging_port_spec(["--remote-debugging-port=80"]).is_err());
         assert!(parse_remote_debugging_port_spec(["--remote-debugging-port=0"]).is_err());
         assert!(parse_remote_debugging_port_spec(["--remote-debugging-port"]).is_err());
@@ -1400,10 +1400,7 @@ mod tests {
         let p2 = pick_ephemeral_loopback_port_excluding(Some(p1)).unwrap();
         assert_ne!(p1, p2);
 
-        assert_eq!(
-            extract_raw_remote_debugging_port_arg(["elves.exe"]),
-            None
-        );
+        assert_eq!(extract_raw_remote_debugging_port_arg(["elves.exe"]), None);
         assert_eq!(
             extract_raw_remote_debugging_port_arg(["elves.exe", "--remote-debugging-port=54321"])
                 .as_deref(),
@@ -1462,7 +1459,8 @@ mod tests {
         let bad = b"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:55555\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n";
         assert!(parse_http_request_head(bad).is_none());
 
-        let empty_origin = b"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:55555\r\nOrigin:\r\n\r\n";
+        let empty_origin =
+            b"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:55555\r\nOrigin:\r\n\r\n";
         let req = parse_http_request_head(empty_origin).unwrap();
         assert!(has_origin_header(&req.headers));
     }
@@ -1523,7 +1521,10 @@ mod tests {
         write_endpoint_to(&path, &endpoint).unwrap();
         assert!(path.exists());
         cleanup_endpoint_for_pid_at(&path, 9999);
-        assert!(path.exists(), "其他 PID 不得误删当前活跃客户端的调试端点文件");
+        assert!(
+            path.exists(),
+            "其他 PID 不得误删当前活跃客户端的调试端点文件"
+        );
         cleanup_endpoint_for_pid_at(&path, 4242);
         assert!(!path.exists(), "归属 PID 退出时必须清理调试端点文件");
         assert_eq!(
@@ -1756,9 +1757,10 @@ mod tests {
         tokio::spawn(server_fut);
 
         // 1. 经由代理探活 /json/version 与 /json/list，验证端口重写和 Elves 目标校验通过。
-        let endpoint = probe_devtools_endpoint(external_port, PathBuf::from("C:\\elves-test"), || false)
-            .await
-            .unwrap();
+        let endpoint =
+            probe_devtools_endpoint(external_port, PathBuf::from("C:\\elves-test"), || false)
+                .await
+                .unwrap();
         assert_eq!(endpoint.port, external_port);
         assert_eq!(
             endpoint.web_socket_debugger_url.as_deref(),
@@ -1859,9 +1861,10 @@ mod tests {
         .unwrap();
         assert_eq!(reopened.port(), external_port);
         let running = tokio::spawn(server);
-        let endpoint = probe_devtools_endpoint(external_port, PathBuf::from("C:\\elves-test"), || false)
-            .await
-            .unwrap();
+        let endpoint =
+            probe_devtools_endpoint(external_port, PathBuf::from("C:\\elves-test"), || false)
+                .await
+                .unwrap();
         assert_eq!(endpoint.port, external_port);
         reopened.shutdown();
         tokio::time::timeout(Duration::from_secs(2), running)

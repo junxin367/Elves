@@ -2,26 +2,39 @@ use super::*;
 
 #[test]
 fn agy_metrics_missing_old_turn_keeps_current_usage_but_not_false_total() {
-    let turns = vec![json!({"id":"old","items":[{"type":"userMessage"}]}),
+    let turns = vec![
+        json!({"id":"old","items":[{"type":"userMessage"}]}),
         json!({"id":"current","_acpUsage":{"inputTokens":210,"cachedReadTokens":45,
-            "outputTokens":25,"totalTokens":280}})];
+            "outputTokens":25,"totalTokens":280}}),
+    ];
     let metrics = compute_session_metrics(&turns, &Value::Null, "", 1000);
     assert_eq!(metrics["turnTokens"], 280);
     assert!(metrics["totalTokens"].is_null());
     assert_eq!(metrics["totalIncomplete"], true);
     let aggregate = aggregate_instance_acp_tokens(&BTreeMap::from([("session".into(), metrics)]));
-    assert!(aggregate["totalTokens"].is_null(), "实例本地汇总不能把未知会话补零");
+    assert!(
+        aggregate["totalTokens"].is_null(),
+        "实例本地汇总不能把未知会话补零"
+    );
     assert_eq!(aggregate["totalIncomplete"], true);
 }
 
 #[test]
 fn agy_metrics_context_updates_are_not_billable_tokens_or_model_steps() {
     let usage = normalize_usage_update(&json!({"used": 12000, "size": 100000})).unwrap();
-    let turns = vec![json!({"id":"current","status":"inProgress","turnStartedAtMs":1000,
-        "items":[{"type":"agentMessage","text":"native output"},{"type":"commandExecution","id":"tool"}]})];
+    let turns = vec![
+        json!({"id":"current","status":"inProgress","turnStartedAtMs":1000,
+        "items":[{"type":"agentMessage","text":"native output"},{"type":"commandExecution","id":"tool"}]}),
+    ];
     let metrics = compute_session_metrics(&turns, &usage, "gemini-4-neon", 3000);
-    assert!(metrics["totalTokens"].is_null(), "上下文占用不能充当累计 Token");
-    assert!(metrics["steps"].is_null(), "正文和工具数量不能推算模型调用次数");
+    assert!(
+        metrics["totalTokens"].is_null(),
+        "上下文占用不能充当累计 Token"
+    );
+    assert!(
+        metrics["steps"].is_null(),
+        "正文和工具数量不能推算模型调用次数"
+    );
 }
 
 #[test]
@@ -32,17 +45,29 @@ fn agy_metrics_usage_time_sets_cache_expiry_but_does_not_supply_request_speed() 
     let first = compute_session_metrics(&[turn.clone()], &Value::Null, "", 4000);
     let later = compute_session_metrics(&[turn], &Value::Null, "", 9000);
     assert!(first["tokensPerSecond"].is_null());
-    assert_eq!(later["tokensPerSecond"], first["tokensPerSecond"], "等待工具或轮询不能凭空产生速度");
+    assert_eq!(
+        later["tokensPerSecond"], first["tokensPerSecond"],
+        "等待工具或轮询不能凭空产生速度"
+    );
     assert_eq!(first["cacheObservedAtMs"], 3000);
-    assert_eq!(first["cacheTtlMs"], 900_000, "AGY Gemini 缓存倒计时应为 15 分钟");
+    assert_eq!(
+        first["cacheTtlMs"], 900_000,
+        "AGY Gemini 缓存倒计时应为 15 分钟"
+    );
     assert_eq!(first["cacheExpiresAtMs"], 3000 + 900_000);
-    assert_eq!(later["cacheExpiresAtMs"], first["cacheExpiresAtMs"], "轮询不能延长缓存倒计时");
+    assert_eq!(
+        later["cacheExpiresAtMs"], first["cacheExpiresAtMs"],
+        "轮询不能延长缓存倒计时"
+    );
 
     let claude_turn = json!({"id":"current-claude","status":"inProgress","turnStartedAtMs":1000,
         "_acpUsage":{"inputTokens":2048,"outputTokens":60,
             "cachedReadTokens":20,"lastObservedAtMs":3000,"model":"claude-sonnet-5-5-high","steps":1}});
     let claude_metrics = compute_session_metrics(&[claude_turn], &Value::Null, "", 4000);
-    assert_eq!(claude_metrics["cacheTtlMs"], 300_000, "AGY Claude 缓存倒计时保持 5 分钟不变");
+    assert_eq!(
+        claude_metrics["cacheTtlMs"], 300_000,
+        "AGY Claude 缓存倒计时保持 5 分钟不变"
+    );
     assert_eq!(claude_metrics["cacheExpiresAtMs"], 3000 + 300_000);
 }
 
@@ -63,21 +88,34 @@ fn agy_metrics_live_wall_time_advances_without_turning_visible_duration_into_spe
         "_generationTiming": crate::generation_metrics::GenerationTiming::new("current"),
         "items": []
     });
-    let chunk = |text| json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
+    let chunk =
+        |text| json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
     apply_session_update(&mut turn, &chunk("part1"), 1_010_000);
     apply_session_update(&mut turn, &chunk("part2"), 1_210_000);
     // 仅携带 {used, size} 的 usage_update 也应封口本步可见生成耗时（200s），不把后续等待算入其中。
-    apply_session_update(&mut turn, &json!({"sessionUpdate":"usage_update","used":120_000,"size":1_000_000}), 1_673_000);
+    apply_session_update(
+        &mut turn,
+        &json!({"sessionUpdate":"usage_update","used":120_000,"size":1_000_000}),
+        1_673_000,
+    );
     // 30 分钟后台等待后（总已运行 41m03s = 2_463_000ms）：
-    let metrics = compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 3_463_000);
-    assert_eq!(metrics["durationMs"], 2_463_000, "运行中本轮耗时应跟随墙钟推进，而非冻结在 11m13s");
+    let metrics =
+        compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 3_463_000);
+    assert_eq!(
+        metrics["durationMs"], 2_463_000,
+        "运行中本轮耗时应跟随墙钟推进，而非冻结在 11m13s"
+    );
     assert_eq!(metrics["generationDurationMs"], 200_000);
-    assert!(metrics["tokensPerSecond"].is_null(), "可见输出时间不是请求耗时");
+    assert!(
+        metrics["tokensPerSecond"].is_null(),
+        "可见输出时间不是请求耗时"
+    );
 
     // 新步正在流式输出，但没有原生请求耗时；已有可见区间再长也不能补出速度。
     apply_session_update(&mut turn, &chunk("streaming"), 3_464_000);
     apply_session_update(&mut turn, &chunk("more"), 3_564_000);
-    let during_stream = compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 3_564_000);
+    let during_stream =
+        compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 3_564_000);
     assert!(during_stream["tokensPerSecond"].is_null());
 
     // 被动唤醒重置墙钟并作废旧可见区间；没有同批请求计时时，追加输出不产生速度。
@@ -93,9 +131,18 @@ fn agy_metrics_live_wall_time_advances_without_turning_visible_duration_into_spe
         4_030_000,
         Some(("current", 4_000_000)),
     );
-    assert_eq!(passive["durationMs"], 30_000, "被动唤醒期间应按本次唤醒起点推进墙钟");
-    assert!(passive["generationDurationMs"].is_null(), "被动唤醒追加输出后旧生成计时应失效隐藏");
-    assert!(passive["tokensPerSecond"].is_null(), "不能拿新输出除以旧轮墙钟");
+    assert_eq!(
+        passive["durationMs"], 30_000,
+        "被动唤醒期间应按本次唤醒起点推进墙钟"
+    );
+    assert!(
+        passive["generationDurationMs"].is_null(),
+        "被动唤醒追加输出后旧生成计时应失效隐藏"
+    );
+    assert!(
+        passive["tokensPerSecond"].is_null(),
+        "不能拿新输出除以旧轮墙钟"
+    );
 
     // R2-P2-2：被动唤醒时刻相同（0ms）或时钟回拨（now_ms < started）绝不穿透回唤醒前旧主轮耗时。
     let passive_zero = compute_session_metrics_with_passive(
@@ -113,14 +160,20 @@ fn agy_metrics_live_wall_time_advances_without_turning_visible_duration_into_spe
         3_999_000,
         Some(("current", 4_000_000)),
     );
-    assert!(passive_skew["durationMs"].is_null(), "时钟回拨不得穿透回旧主轮耗时");
+    assert!(
+        passive_skew["durationMs"].is_null(),
+        "时钟回拨不得穿透回旧主轮耗时"
+    );
 }
 
 #[test]
 fn agy_metrics_partial_usage_does_not_invent_cache_hits() {
     let normalized = normalize_usage_update(&json!({"inputTokens":100,"outputTokens":10})).unwrap();
     assert!(normalized["last"]["cachedInputTokens"].is_null());
-    assert!(normalized["last"]["totalTokens"].is_null(), "缺失缓存量时不能把输入输出之和当完整总量");
+    assert!(
+        normalized["last"]["totalTokens"].is_null(),
+        "缺失缓存量时不能把输入输出之和当完整总量"
+    );
 }
 
 #[test]
@@ -129,21 +182,30 @@ fn agy_metrics_explicit_zero_context_replaces_the_previous_usage() {
     let zero = normalize_usage_update(&json!({"used":0,"size":10000})).unwrap();
     assert_eq!(merge_token_usage(&old, &zero, "")["last"]["totalTokens"], 0);
     let window_only = normalize_usage_update(&json!({"size":20000})).unwrap();
-    assert_eq!(merge_token_usage(&old, &window_only, "")["last"]["totalTokens"], 1200);
+    assert_eq!(
+        merge_token_usage(&old, &window_only, "")["last"]["totalTokens"],
+        1200
+    );
 }
 
 #[test]
 fn agy_metrics_history_timestamps_do_not_claim_stream_latency() {
-    let native = super::super::local_store::parse_transcript_jsonl(concat!(
-        "{\"type\":\"USER_INPUT\",\"step_index\":0,\"created_at\":\"1970-01-01T00:00:01Z\",\"content\":\"history\"}\n",
-        "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"created_at\":\"1970-01-01T00:00:01Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":100,\"cache_read_tokens\":20,\"output_tokens\":10}\n"
-    ), "test");
+    let native = super::super::local_store::parse_transcript_jsonl(
+        concat!(
+            "{\"type\":\"USER_INPUT\",\"step_index\":0,\"created_at\":\"1970-01-01T00:00:01Z\",\"content\":\"history\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"created_at\":\"1970-01-01T00:00:01Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":100,\"cache_read_tokens\":20,\"output_tokens\":10}\n"
+        ),
+        "test",
+    );
     let metrics = compute_session_metrics(&native.turns, &native.token_usage, &native.model, 10000);
     assert_eq!(metrics["turnTokens"], 130);
     assert!(metrics["firstTokenMs"].is_null());
     assert!(metrics["durationMs"].is_null());
     assert!(metrics["tokensPerSecond"].is_null());
-    assert!(metrics["cacheObservedAtMs"].is_null(), "请求开始时间不能当作缓存写入或读取完成时间");
+    assert!(
+        metrics["cacheObservedAtMs"].is_null(),
+        "请求开始时间不能当作缓存写入或读取完成时间"
+    );
 }
 
 #[test]
@@ -170,8 +232,14 @@ fn configured_context_window_uses_min_of_setting_and_native_window() {
     let gemini_1m = normalize_usage_update(&json!({"used": 150_000, "size": 1_048_576})).unwrap();
     let capped = apply_configured_context_window(&gemini_1m, "gemini-4-neon-high", Some(600_000));
     assert_eq!(capped["modelContextWindow"], 600_000);
-    assert_eq!(capped["modelContextWindowSource"]["kind"], "instance-setting");
-    assert_eq!(capped["modelContextWindowSource"]["nativeWindow"], 1_048_576);
+    assert_eq!(
+        capped["modelContextWindowSource"]["kind"],
+        "instance-setting"
+    );
+    assert_eq!(
+        capped["modelContextWindowSource"]["nativeWindow"],
+        1_048_576
+    );
     // 清空配置或配置值大于原生窗口时保持原生容量（如 200k 模型不被 600k 设置放大）。
     let restored = apply_configured_context_window(&gemini_1m, "gemini-4-neon-high", None);
     assert_eq!(restored["modelContextWindow"], 1_048_576);
@@ -183,10 +251,14 @@ fn configured_context_window_uses_min_of_setting_and_native_window() {
     let no_size = json!({"last": {"totalTokens": 30_000}});
     let known_small = apply_configured_context_window(&no_size, "claude-sonnet-4-6", Some(600_000));
     assert_eq!(known_small["modelContextWindow"], 200_000);
-    let unknown_model = apply_configured_context_window(&no_size, "custom-unknown-model", Some(600_000));
+    let unknown_model =
+        apply_configured_context_window(&no_size, "custom-unknown-model", Some(600_000));
     assert_eq!(unknown_model["modelContextWindow"], 600_000);
     // 无用量数据时保持 Null，不虚构上下文占用。
-    assert!(apply_configured_context_window(&Value::Null, "gemini-4-neon-high", Some(600_000)).is_null());
+    assert!(
+        apply_configured_context_window(&Value::Null, "gemini-4-neon-high", Some(600_000))
+            .is_null()
+    );
 }
 
 #[test]
@@ -440,8 +512,14 @@ fn edit_file_multi_edits_and_multi_diff_hunks_merge_per_path() {
     assert_eq!(changes[0]["path"], "/repo/src/lib.rs");
     assert_eq!(changes[0]["kind"], "update");
     let diff = changes[0]["diff"].as_str().unwrap();
-    assert!(diff.contains("-let a = 1;") && diff.contains("+let a = 2;"), "{diff}");
-    assert!(diff.contains("-let b = 3;") && diff.contains("+let b = 4;"), "{diff}");
+    assert!(
+        diff.contains("-let a = 1;") && diff.contains("+let a = 2;"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("-let b = 3;") && diff.contains("+let b = 4;"),
+        "{diff}"
+    );
 
     // 2) agy 1.5.22 ACP `content` 为同一路径下发多个 diff hunk 时须合并为单条路径变更
     let (merged, from_content) = extract_tool_diffs(
@@ -458,8 +536,14 @@ fn edit_file_multi_edits_and_multi_diff_hunks_merge_per_path() {
     assert_eq!(merged.len(), 2, "同路径多个 diff hunk 应合并为一条变更");
     assert_eq!(merged[0]["path"], "/repo/src/lib.rs");
     let merged_diff = merged[0]["diff"].as_str().unwrap();
-    assert!(merged_diff.contains("-foo") && merged_diff.contains("+bar"), "{merged_diff}");
-    assert!(merged_diff.contains("-baz") && merged_diff.contains("+qux"), "{merged_diff}");
+    assert!(
+        merged_diff.contains("-foo") && merged_diff.contains("+bar"),
+        "{merged_diff}"
+    );
+    assert!(
+        merged_diff.contains("-baz") && merged_diff.contains("+qux"),
+        "{merged_diff}"
+    );
     assert_eq!(merged[1]["path"], "/repo/src/other.rs");
 }
 
@@ -548,7 +632,11 @@ fn permission_request_exposes_native_options_and_honors_explicit_option_id() {
             ]
         }),
     );
-    assert_eq!(mapped_reject_order.options.len(), 3, "重复 optionId 必须去重");
+    assert_eq!(
+        mapped_reject_order.options.len(),
+        3,
+        "重复 optionId 必须去重"
+    );
     let safe_decline = build_permission_response(
         &mapped_reject_order,
         "approve",
@@ -571,11 +659,8 @@ fn permission_request_exposes_native_options_and_honors_explicit_option_id() {
             ]
         }),
     );
-    let blocked_escalation = build_permission_response(
-        &only_always,
-        "approve",
-        &json!({ "decision": "accept" }),
-    );
+    let blocked_escalation =
+        build_permission_response(&only_always, "approve", &json!({ "decision": "accept" }));
     assert_eq!(
         blocked_escalation["outcome"]["outcome"], "cancelled",
         "缺少 allow_once 时 accept 绝不得回退到 allow_always"
@@ -590,11 +675,8 @@ fn permission_request_exposes_native_options_and_honors_explicit_option_id() {
             ]
         }),
     );
-    let blocked_wrong_dir = build_permission_response(
-        &only_reject,
-        "approve",
-        &json!({ "decision": "accept" }),
-    );
+    let blocked_wrong_dir =
+        build_permission_response(&only_reject, "approve", &json!({ "decision": "accept" }));
     assert_eq!(
         blocked_wrong_dir["outcome"]["outcome"], "cancelled",
         "仅有 reject_once 时 accept 绝不得回退选中 reject_once"
@@ -614,7 +696,10 @@ fn multi_hunk_diff_overflow_clears_entire_diff_and_advances_line_starts_monotoni
         &json!({ "Path": "/repo/big.txt", "Edits": [] }),
         "edit_file",
     );
-    assert_eq!(overflow_first[0]["diff"], "", "首 hunk 超限时整文件 diff 必须安全置空");
+    assert_eq!(
+        overflow_first[0]["diff"], "",
+        "首 hunk 超限时整文件 diff 必须安全置空"
+    );
 
     let (overflow_second, _) = extract_tool_diffs(
         &json!([
@@ -625,7 +710,10 @@ fn multi_hunk_diff_overflow_clears_entire_diff_and_advances_line_starts_monotoni
         &json!({ "Path": "/repo/big.txt", "Edits": [] }),
         "edit_file",
     );
-    assert_eq!(overflow_second[0]["diff"], "", "后续 hunk 超限时整文件 diff 必须安全置空");
+    assert_eq!(
+        overflow_second[0]["diff"], "",
+        "后续 hunk 超限时整文件 diff 必须安全置空"
+    );
 
     let edits_overflow = build_changes_from_tool_input(
         "edit_file",
@@ -637,7 +725,10 @@ fn multi_hunk_diff_overflow_clears_entire_diff_and_advances_line_starts_monotoni
             ]
         }),
     );
-    assert_eq!(edits_overflow[0]["diff"], "", "Edits 任一 hunk 超限时 diff 必须安全置空");
+    assert_eq!(
+        edits_overflow[0]["diff"], "",
+        "Edits 任一 hunk 超限时 diff 必须安全置空"
+    );
 
     // 2) 同文件多段 edit_file 合成基准行号必须单调递增并保留至少 1 行未触及间隔，避免跨 hunk 抵消。
     let edits_multi = build_changes_from_tool_input(
@@ -654,7 +745,10 @@ fn multi_hunk_diff_overflow_clears_entire_diff_and_advances_line_starts_monotoni
     let headers: Vec<&str> = diff_str.lines().filter(|l| l.starts_with("@@ ")).collect();
     assert_eq!(headers.len(), 2, "{diff_str}");
     assert!(headers[0].starts_with("@@ -1,"), "{headers:?}");
-    assert!(headers[1].starts_with("@@ -3,"), "第二个 hunk 行号必须预留 1 行未触及原始行间隔：{headers:?}");
+    assert!(
+        headers[1].starts_with("@@ -3,"),
+        "第二个 hunk 行号必须预留 1 行未触及原始行间隔：{headers:?}"
+    );
 
     // 3) 失败/中断的多段 edit_file（仅提供 Edits 数组）降级为 dynamicToolCall 时必须保留 edit_file 工具名并归一化路径。
     let failed_edit = project_tool_call(
@@ -770,19 +864,37 @@ fn agy_prompt_summary_bills_current_turn_and_session_uniformly() {
     assert_eq!(billed["billing"]["models"], json!(["gemini-4-neon"]));
     assert_eq!(billed["billing"]["totalTokens"], 42);
     assert_eq!(billed["billing"]["totalCostUsd"].as_f64(), Some(29.0));
-    assert_eq!(billed["billing"]["sessionTotalCostUsd"].as_f64(), Some(29.0));
+    assert_eq!(
+        billed["billing"]["sessionTotalCostUsd"].as_f64(),
+        Some(29.0)
+    );
     let rows = billed["billing"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0], json!({"kind": "input", "tokens": 10, "costUsd": 10.0}));
-    assert_eq!(rows[1], json!({"kind": "output", "tokens": 2, "costUsd": 4.0}));
-    assert_eq!(rows[2], json!({"kind": "cacheRead", "tokens": 30, "costUsd": 15.0}));
+    assert_eq!(
+        rows[0],
+        json!({"kind": "input", "tokens": 10, "costUsd": 10.0})
+    );
+    assert_eq!(
+        rows[1],
+        json!({"kind": "output", "tokens": 2, "costUsd": 4.0})
+    );
+    assert_eq!(
+        rows[2],
+        json!({"kind": "cacheRead", "tokens": 30, "costUsd": 15.0})
+    );
 
     // 未确认单轮范围（promptScope != "single"）时仍不猜测本轮与整会话费用。
     let mut unknown_scope = turns;
     unknown_scope[0]["_acpUsage"]["promptScope"] = json!("unknown");
-    let unknown_raw = compute_session_metrics(&unknown_scope, &Value::Null, "gemini-4-neon-high", 10_000);
+    let unknown_raw =
+        compute_session_metrics(&unknown_scope, &Value::Null, "gemini-4-neon-high", 10_000);
     let unknown_billed = crate::session_metrics_cost::with_prices(unknown_raw, &tiered_prices);
-    assert!(unknown_billed["billing"]["models"].as_array().unwrap().is_empty());
+    assert!(
+        unknown_billed["billing"]["models"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert!(unknown_billed["billing"]["totalCostUsd"].is_null());
     assert!(unknown_billed["billing"]["sessionTotalCostUsd"].is_null());
 }

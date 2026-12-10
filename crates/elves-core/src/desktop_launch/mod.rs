@@ -359,8 +359,7 @@ pub fn start_visible_app(request: &LaunchRequest) -> Result<PendingForeground, L
             let expected = assoc::resolve_file_association_executable(path);
             let capture_titles =
                 request.foreground_policy == ForegroundPolicy::BrowserOrSingleInstanceFallback;
-            let snapshot =
-                foreground::Snapshot::capture(expected.as_deref(), &[], capture_titles);
+            let snapshot = foreground::Snapshot::capture(expected.as_deref(), &[], capture_titles);
             foreground::allow_existing_owners(expected.as_deref(), &[]);
             let child = start::open_with_default_app(path)?;
             Ok(PendingForeground {
@@ -391,13 +390,8 @@ pub fn start_visible_app(request: &LaunchRequest) -> Result<PendingForeground, L
             let snapshot = foreground::Snapshot::capture(Some(&explorer), &[], false);
             foreground::allow_existing_owners(Some(&explorer), &[]);
             let target = display_path(path);
-            let child = start::launch_executable(
-                &explorer,
-                &[OsString::from(target)],
-                None,
-                false,
-                false,
-            )?;
+            let child =
+                start::launch_executable(&explorer, &[OsString::from(target)], None, false, false)?;
             Ok(PendingForeground {
                 snapshot,
                 expected_executable: Some(explorer),
@@ -417,9 +411,8 @@ pub fn start_visible_app(request: &LaunchRequest) -> Result<PendingForeground, L
             "当前服务系统尚不支持直接调用默认浏览器打开链接或本地文件"
         }
         LaunchAction::DefaultFileAssociation { .. } => "仅 Windows 支持使用系统默认应用打开文件",
-        LaunchAction::RevealFileInExplorer { .. } | LaunchAction::OpenDirectoryInExplorer { .. } => {
-            "当前服务系统不支持打开桌面文件管理器"
-        }
+        LaunchAction::RevealFileInExplorer { .. }
+        | LaunchAction::OpenDirectoryInExplorer { .. } => "当前服务系统不支持打开桌面文件管理器",
         LaunchAction::Executable { .. } => "当前服务系统不支持打开外部桌面应用",
     };
     Err(LaunchError::UnsupportedPlatform(message.into()))
@@ -459,7 +452,10 @@ mod tests {
     #[test]
     fn url_title_hint_extracts_file_name_or_host() {
         assert_eq!(url_title_hint("file:///E:/repo/report.html"), "report.html");
-        assert_eq!(url_title_hint("https://GitHub.com/junxin367/Elves"), "github.com");
+        assert_eq!(
+            url_title_hint("https://GitHub.com/junxin367/Elves"),
+            "github.com"
+        );
         assert_eq!(url_title_hint("not a url"), "");
     }
 
@@ -468,6 +464,9 @@ mod tests {
         assert_eq!(path_title_hint(Path::new(r"E:\code\Elves")), "elves");
         assert_eq!(path_title_hint(Path::new(r"E:\")), "(e:)");
         assert_eq!(path_title_hint(Path::new(r"\\?\D:\")), "(d:)");
-        assert_eq!(path_title_hint(Path::new(r"\\fileserver\Projects\")), "projects");
+        assert_eq!(
+            path_title_hint(Path::new(r"\\fileserver\Projects\")),
+            "projects"
+        );
     }
 }

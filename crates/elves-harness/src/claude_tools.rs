@@ -159,11 +159,16 @@ fn write_command_result(item: &mut Value, status: &str, summary: &str) {
         // 终态不再单占正文；原生摘要（尤其是失败原因）留在原命令上，不覆盖命令输出。
         item["backgroundSummary"] = json!(summary);
     }
-    let code = summary.trim_end().rsplit_once("exit code ").and_then(|(_, rest)| {
-        let rest = rest.trim_end_matches('.');
-        rest.strip_suffix(')').unwrap_or(rest).parse::<i64>().ok()
-    });
-    if let Some(code) = code { item["exitCode"] = json!(code); }
+    let code = summary
+        .trim_end()
+        .rsplit_once("exit code ")
+        .and_then(|(_, rest)| {
+            let rest = rest.trim_end_matches('.');
+            rest.strip_suffix(')').unwrap_or(rest).parse::<i64>().ok()
+        });
+    if let Some(code) = code {
+        item["exitCode"] = json!(code);
+    }
     match status {
         "failed" => item["status"] = json!("failed"),
         "killed" | "stopped" | "canceled" | "cancelled" => item["status"] = json!("interrupted"),
@@ -178,22 +183,52 @@ fn write_command_result(item: &mut Value, status: &str, summary: &str) {
 
 /// SDK 的 system/task_notification 只更新相同任务和调用的原命令，绝不以它创建轮次或续跑事件。
 pub(super) fn apply_command_receipts(turns: &mut [Value], receipts: &Value) {
-    let Some(receipts) = receipts.as_array().filter(|list| !list.is_empty()) else { return };
-    let by_task: HashMap<_, _> = receipts.iter().filter_map(|r| Some((r["taskId"].as_str()?, r))).collect();
-    for item in turns.iter_mut().flat_map(|t| t["items"].as_array_mut().into_iter().flatten()) {
-        if item["type"] != "commandExecution" { continue; }
-        let Some(receipt) = item["backgroundTaskId"].as_str().and_then(|id| by_task.get(id)) else { continue };
-        if receipt["toolUseId"].as_str().is_some_and(|id| item["id"] != id) { continue; }
-        if let Some(output)=receipt["output"].as_str(){
-            item["backgroundOutput"]=json!(output);
-            item["backgroundOutputTruncated"]=receipt["outputTruncated"].clone();
-            item["_sdkTaskResult"]=json!(true);
+    let Some(receipts) = receipts.as_array().filter(|list| !list.is_empty()) else {
+        return;
+    };
+    let by_task: HashMap<_, _> = receipts
+        .iter()
+        .filter_map(|r| Some((r["taskId"].as_str()?, r)))
+        .collect();
+    for item in turns
+        .iter_mut()
+        .flat_map(|t| t["items"].as_array_mut().into_iter().flatten())
+    {
+        if item["type"] != "commandExecution" {
+            continue;
         }
-        if matches!(item["backgroundStatus"].as_str(),Some("unknown"|"running"))
-            && let Some(status @ ("completed" | "failed" | "killed" | "stopped" | "canceled" | "cancelled")) = receipt["status"].as_str() {
+        let Some(receipt) = item["backgroundTaskId"]
+            .as_str()
+            .and_then(|id| by_task.get(id))
+        else {
+            continue;
+        };
+        if receipt["toolUseId"]
+            .as_str()
+            .is_some_and(|id| item["id"] != id)
+        {
+            continue;
+        }
+        if let Some(output) = receipt["output"].as_str() {
+            item["backgroundOutput"] = json!(output);
+            item["backgroundOutputTruncated"] = receipt["outputTruncated"].clone();
+            item["_sdkTaskResult"] = json!(true);
+        }
+        if matches!(
+            item["backgroundStatus"].as_str(),
+            Some("unknown" | "running")
+        ) && let Some(
+            status @ ("completed" | "failed" | "killed" | "stopped" | "canceled" | "cancelled"),
+        ) = receipt["status"].as_str()
+        {
             write_command_result(item, status, receipt["summary"].as_str().unwrap_or(""));
-            for (field,key) in [("startedAtMs","startedAtMs"),("completedAtMs","backgroundEndedAtMs")] {
-                if receipt[field].is_u64() {item[key]=receipt[field].clone();}
+            for (field, key) in [
+                ("startedAtMs", "startedAtMs"),
+                ("completedAtMs", "backgroundEndedAtMs"),
+            ] {
+                if receipt[field].is_u64() {
+                    item[key] = receipt[field].clone();
+                }
             }
             item["_sdkTaskResult"] = json!(true);
         }
@@ -202,22 +237,51 @@ pub(super) fn apply_command_receipts(turns: &mut [Value], receipts: &Value) {
 
 /// SDK 的终态可能不写入 JSONL；旧快照或重启不能把同一命令恢复为“已转入后台”。
 pub(super) fn retain_command_receipts(previous: &[Value], turns: &mut [Value]) {
-    let receipts: HashMap<_, _> = previous.iter().flat_map(|t| t["items"].as_array().into_iter().flatten())
+    let receipts: HashMap<_, _> = previous
+        .iter()
+        .flat_map(|t| t["items"].as_array().into_iter().flatten())
         .filter(|item| item["_sdkTaskResult"] == true)
-        .filter_map(|item| Some((item["id"].as_str()?, item))).collect();
-    if receipts.is_empty() { return; }
-    for item in turns.iter_mut().flat_map(|t| t["items"].as_array_mut().into_iter().flatten()) {
-        if item["type"] != "commandExecution" { continue; }
-        let Some(old) = item["id"].as_str().and_then(|id| receipts.get(id)).copied() else { continue };
-        if old["backgroundTaskId"] != item["backgroundTaskId"] { continue; }
-        if item["backgroundOutput"].is_null() && old["backgroundOutput"].is_string(){
-            item["backgroundOutput"]=old["backgroundOutput"].clone();
-            item["backgroundOutputTruncated"]=old["backgroundOutputTruncated"].clone();
-            item["_sdkTaskResult"]=json!(true);
+        .filter_map(|item| Some((item["id"].as_str()?, item)))
+        .collect();
+    if receipts.is_empty() {
+        return;
+    }
+    for item in turns
+        .iter_mut()
+        .flat_map(|t| t["items"].as_array_mut().into_iter().flatten())
+    {
+        if item["type"] != "commandExecution" {
+            continue;
         }
-        if !matches!(item["backgroundStatus"].as_str(), Some("running" | "unknown")) {continue;}
-        for field in ["backgroundStatus", "backgroundSummary", "status", "exitCode", "startedAtMs", "backgroundEndedAtMs", "_sdkTaskResult"] {
-            if let Some(value) = old.get(field) { item[field] = value.clone(); }
+        let Some(old) = item["id"].as_str().and_then(|id| receipts.get(id)).copied() else {
+            continue;
+        };
+        if old["backgroundTaskId"] != item["backgroundTaskId"] {
+            continue;
+        }
+        if item["backgroundOutput"].is_null() && old["backgroundOutput"].is_string() {
+            item["backgroundOutput"] = old["backgroundOutput"].clone();
+            item["backgroundOutputTruncated"] = old["backgroundOutputTruncated"].clone();
+            item["_sdkTaskResult"] = json!(true);
+        }
+        if !matches!(
+            item["backgroundStatus"].as_str(),
+            Some("running" | "unknown")
+        ) {
+            continue;
+        }
+        for field in [
+            "backgroundStatus",
+            "backgroundSummary",
+            "status",
+            "exitCode",
+            "startedAtMs",
+            "backgroundEndedAtMs",
+            "_sdkTaskResult",
+        ] {
+            if let Some(value) = old.get(field) {
+                item[field] = value.clone();
+            }
         }
     }
 }
@@ -274,25 +338,41 @@ pub(super) fn notification_turn(
 
 /// 用户要求只有成功完成并真正唤醒原生模型才显示续跑行；不能按通知后的时间顺序认领另一分支的回复。
 pub(super) fn confirm_task_continuation(turn: &mut Value, row: &Value) {
-    if turn["_claudeAutoTurn"] != true || turn["_nativeDone"] == true
-        || row["type"] != "assistant" || row["isApiErrorMessage"] == true
-        || row["message"]["model"].as_str().is_none_or(|model| model.is_empty() || model == "<synthetic>")
-        || !row["message"]["content"].as_array().is_some_and(|blocks| blocks.iter().any(|block| {
-            match block["type"].as_str() {
+    if turn["_claudeAutoTurn"] != true
+        || turn["_nativeDone"] == true
+        || row["type"] != "assistant"
+        || row["isApiErrorMessage"] == true
+        || row["message"]["model"]
+            .as_str()
+            .is_none_or(|model| model.is_empty() || model == "<synthetic>")
+        || !row["message"]["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|block| match block["type"].as_str() {
                 Some("text") => block["text"].as_str().is_some_and(|s| !s.trim().is_empty()),
-                Some("thinking") => block["thinking"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                Some("thinking") => block["thinking"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
                 Some("tool_use") => block["id"].as_str().is_some_and(|s| !s.is_empty()),
                 _ => false,
-            }
-        }))
+            })
+        })
     {
         return;
     }
-    let Some(parent) = row["parentUuid"].as_str() else { return };
+    let Some(parent) = row["parentUuid"].as_str() else {
+        return;
+    };
     let id = format!("{parent}-notification");
-    if let Some(item) = turn["items"].as_array_mut().into_iter().flatten().find(|item|
-        item["type"] == "claudeTaskNotification" && item["id"] == id && item["status"] == "completed"
-        && item["statusOnly"] != true && item["kind"] != "schedule")
+    if let Some(item) = turn["items"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .find(|item| {
+            item["type"] == "claudeTaskNotification"
+                && item["id"] == id
+                && item["status"] == "completed"
+                && item["statusOnly"] != true
+                && item["kind"] != "schedule"
+        })
     {
         item["type"] = json!("backgroundTaskContinuation");
     }

@@ -91,10 +91,7 @@ where
 
     /// 失效指定 `state_dir` 的读缓存与在途只读请求，并单调递增代次序号。
     pub(crate) fn invalidate(&self, state_dir: &Path) -> u64 {
-        let mut guard = self
-            .read_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.read_cache.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(state_dir);
         self.bump_seq_locked(state_dir)
     }
@@ -140,10 +137,7 @@ where
         RevFn: Fn(&Live) -> &str,
         PatchFn: FnOnce(&mut Live) -> bool,
     {
-        let mut guard = self
-            .read_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.read_cache.write().unwrap_or_else(|e| e.into_inner());
         let seq = self.bump_seq_locked(state_dir);
         if self.ttl.is_zero() {
             guard.remove(state_dir);
@@ -195,10 +189,7 @@ where
         let min_started_at = force.then(Instant::now);
         let dir_buf = state_dir.to_path_buf();
         let rx = {
-            let mut inflight = self
-                .read_inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut inflight = self.read_inflight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = inflight.get(&dir_buf)
                 && (!force || existing.force)
                 && (force || existing.sidebar_key == sidebar_key)
@@ -221,7 +212,10 @@ where
                 );
                 let fut = make_loader();
                 let dir_owned = dir_buf.clone();
-                struct InflightCleanupGuard<Live: Clone + Send + Sync + 'static, Err: Clone + Send + Sync + 'static> {
+                struct InflightCleanupGuard<
+                    Live: Clone + Send + Sync + 'static,
+                    Err: Clone + Send + Sync + 'static,
+                > {
                     coordinator: &'static ExtensionStoreCoordinator<Live, Err>,
                     dir: PathBuf,
                     id: u64,
@@ -231,7 +225,9 @@ where
                 {
                     fn drop(&mut self) {
                         if let Ok(mut guard) = self.coordinator.read_inflight.lock()
-                            && guard.get(&self.dir).is_some_and(|entry| entry.id == self.id)
+                            && guard
+                                .get(&self.dir)
+                                .is_some_and(|entry| entry.id == self.id)
                         {
                             guard.remove(&self.dir);
                         }

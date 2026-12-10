@@ -19,7 +19,12 @@ impl Antigravity {
                 .or(c.permission_mode.as_deref())
         }
         .map(str::trim)
-        .filter(|s| matches!(*s, "default" | "accept-edits" | "auto" | "bypassPermissions"));
+        .filter(|s| {
+            matches!(
+                *s,
+                "default" | "accept-edits" | "auto" | "bypassPermissions"
+            )
+        });
         if let Some(mode) = requested_mode
             && (mode == "bypassPermissions") != runtime.dangerously_skip_permissions
         {
@@ -54,8 +59,13 @@ impl Antigravity {
             // 更换模型后采用该模型实际返回的默认思考深度；无 thought_level 的模型不能继承旧模型等级。
             restore_effort = !changing_model;
             if let Some(options) = updated["configOptions"].as_array() {
-                let thought = options.iter().find(|o| o["id"] == "thought_level" || o["category"] == "thought_level");
-                c.effort = thought.and_then(|o| o["currentValue"].as_str()).unwrap_or("").to_owned();
+                let thought = options
+                    .iter()
+                    .find(|o| o["id"] == "thought_level" || o["category"] == "thought_level");
+                c.effort = thought
+                    .and_then(|o| o["currentValue"].as_str())
+                    .unwrap_or("")
+                    .to_owned();
                 restore_effort &= thought.is_some();
             } else if changing_model {
                 c.effort.clear();
@@ -63,7 +73,9 @@ impl Antigravity {
         }
         if let Some(effort) = payload["reasoningEffort"]
             .as_str()
-            .or_else(|| (restore_effort && !saved_effort.is_empty()).then_some(saved_effort.as_str()))
+            .or_else(|| {
+                (restore_effort && !saved_effort.is_empty()).then_some(saved_effort.as_str())
+            })
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -91,11 +103,22 @@ impl Antigravity {
     }
 
     pub(super) async fn set_native_mode(runtime: &ActiveRuntime, mode: &str) -> anyhow::Result<()> {
-        match runtime.client.session_set_mode(&runtime.native_session_id, mode).await {
+        match runtime
+            .client
+            .session_set_mode(&runtime.native_session_id, mode)
+            .await
+        {
             Ok(_) => Ok(()),
             // 只对官方未实现的设置入口使用另一个公开入口；参数拒绝、登录或连接失败必须原样返回。
-            Err(err) if err.downcast_ref::<ApiError>().is_some_and(|e| e.status_code() == 501) => {
-                runtime.client.session_set_config_option(&runtime.native_session_id, "mode", mode).await?;
+            Err(err)
+                if err
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|e| e.status_code() == 501) =>
+            {
+                runtime
+                    .client
+                    .session_set_config_option(&runtime.native_session_id, "mode", mode)
+                    .await?;
                 Ok(())
             }
             Err(err) => Err(err),
@@ -163,7 +186,8 @@ impl Antigravity {
                 .session_set_config_option(&runtime.native_session_id, "model", prev_model)
                 .await;
         }
-        if !prev_effort.is_empty() && (prev_effort != applied.effort || prev_model != applied.model) {
+        if !prev_effort.is_empty() && (prev_effort != applied.effort || prev_model != applied.model)
+        {
             let _ = runtime
                 .client
                 .session_set_config_option(&runtime.native_session_id, "thought_level", prev_effort)
@@ -179,7 +203,9 @@ impl Antigravity {
 
     pub(super) async fn save_options(&self, c: &Conversation) -> anyhow::Result<()> {
         let mut saved = self.saved.lock().await;
-        let current = saved.conversations.get_mut(&c.id)
+        let current = saved
+            .conversations
+            .get_mut(&c.id)
             .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
         current.model = c.model.clone();
         current.effort = c.effort.clone();
@@ -220,11 +246,8 @@ impl Antigravity {
             return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束"));
         }
         // 确保原会话模型与残留的恢复状态先就位。
-        let (prev_model, prev_effort, prev_mode) = (
-            c.model.clone(),
-            c.effort.clone(),
-            c.permission_mode.clone(),
-        );
+        let (prev_model, prev_effort, prev_mode) =
+            (c.model.clone(), c.effort.clone(), c.permission_mode.clone());
         if let Err(err) = Self::apply_acp_options(&runtime, &mut c, payload).await {
             if acp::is_session_not_found(&err) {
                 self.evict_stale_runtime_on_missing_session(thread_id, &runtime)
@@ -284,11 +307,15 @@ impl Antigravity {
         if let Ok(pref) = crate::instance_settings::compaction_model_preference(
             &self.directory,
             &c.config.instance_id(),
-        ) && pref.enabled && pref.model.is_some()
+        ) && pref.enabled
+            && pref.model.is_some()
         {
             let cache_valid = pref.needs_cache_check(&original_model)
                 && crate::session_metrics::cache_is_valid(
-                    &self.session_metrics(thread_id).await.unwrap_or(Value::Null), &original_model, now_ms());
+                    &self.session_metrics(thread_id).await.unwrap_or(Value::Null),
+                    &original_model,
+                    now_ms(),
+                );
             if let Some(target_model) = crate::instance_settings::resolve_manual_compaction_model(
                 &pref,
                 &original_model,
@@ -352,8 +379,15 @@ impl Antigravity {
             "remoteInlineEvent": true,
             "remoteCompactionLifecycle": true,
         });
-        crate::compaction_facts::set_model(&mut item, Some(&actual_model),
-            if switched_restore.is_some() { "specified" } else { "inferred" });
+        crate::compaction_facts::set_model(
+            &mut item,
+            Some(&actual_model),
+            if switched_restore.is_some() {
+                "specified"
+            } else {
+                "inferred"
+            },
+        );
         let turn = json!({
             "id": turn_id,
             "status": "inProgress",
@@ -415,7 +449,8 @@ impl Antigravity {
         if abort_compaction_due_to_active {
             // 与 finish_compaction 对齐：必须先切回原模型/思考深度并确认成功（或连接已断开重连后会重设）再清除 compaction_model_restore。
             if let Some(restore) = switched_restore {
-                let mut restored_cleanly = restore.original_model.is_empty() || !runtime.client.is_live();
+                let mut restored_cleanly =
+                    restore.original_model.is_empty() || !runtime.client.is_live();
                 if !restore.original_model.is_empty() && runtime.client.is_live() {
                     if let Ok(updated) = runtime
                         .client
@@ -426,9 +461,8 @@ impl Antigravity {
                         )
                         .await
                     {
-                        let supports_thought = updated["configOptions"]
-                            .as_array()
-                            .is_some_and(|opts| {
+                        let supports_thought =
+                            updated["configOptions"].as_array().is_some_and(|opts| {
                                 opts.iter().any(|o| {
                                     o["id"] == "thought_level" || o["category"] == "thought_level"
                                 })
@@ -520,8 +554,16 @@ impl Antigravity {
     ) {
         // 时间和型号绑定本次 /compact。ACP 返回即停表，不把恢复会话模型的时间算入压缩。
         let reported_duration = result.as_ref().ok().and_then(|r| r["durationMs"].as_u64());
-        let reported_model = result.as_ref().ok().and_then(|r| r["compactionModel"].as_str().or_else(|| r["model"].as_str()))
-            .and_then(crate::compaction_facts::model).map(str::to_owned);
+        let reported_model = result
+            .as_ref()
+            .ok()
+            .and_then(|r| {
+                r["compactionModel"]
+                    .as_str()
+                    .or_else(|| r["model"].as_str())
+            })
+            .and_then(crate::compaction_facts::model)
+            .map(str::to_owned);
         let mut restored_cleanly = restore.is_none();
         if let Some(restore) = &restore {
             if !restore.original_model.is_empty() && runtime.client.is_live() {
@@ -535,9 +577,8 @@ impl Antigravity {
                     .await
                 {
                     Ok(updated) => {
-                        let supports_thought = updated["configOptions"]
-                            .as_array()
-                            .is_some_and(|opts| {
+                        let supports_thought =
+                            updated["configOptions"].as_array().is_some_and(|opts| {
                                 opts.iter().any(|o| {
                                     o["id"] == "thought_level" || o["category"] == "thought_level"
                                 })
@@ -606,7 +647,8 @@ impl Antigravity {
             if let Some(ref u) = prompt_usage
                 && let Some(normalized) = projection::normalize_context_usage_from_prompt(u)
             {
-                let mut merged = projection::merge_token_usage(&c.token_usage, &normalized, &c.model);
+                let mut merged =
+                    projection::merge_token_usage(&c.token_usage, &normalized, &c.model);
                 if restore.is_some() && !c.token_usage["modelContextWindow"].is_null() {
                     merged["modelContextWindow"] = c.token_usage["modelContextWindow"].clone();
                     merged["modelContextWindowSource"] =
@@ -634,15 +676,28 @@ impl Antigravity {
                     item["completed"] = json!(true);
                     item["completedAtMs"] = json!(now);
                     item["recordedAtMs"] = json!(now);
-                    if let Some(ms) = reported_duration.or_else(|| (duration_ms > 0).then_some(duration_ms)) {
+                    if let Some(ms) =
+                        reported_duration.or_else(|| (duration_ms > 0).then_some(duration_ms))
+                    {
                         item["durationMs"] = json!(ms);
-                        item["compactionDurationSource"] = json!(if reported_duration.is_some() { "native" } else { "observed" });
+                        item["compactionDurationSource"] = json!(if reported_duration.is_some() {
+                            "native"
+                        } else {
+                            "observed"
+                        });
                     }
                     crate::compaction_facts::set_model(item, reported_model.as_deref(), "native");
-                    if !failed && !interrupted && let Some(u) = &prompt_usage {
+                    if !failed
+                        && !interrupted
+                        && let Some(u) = &prompt_usage
+                    {
                         // ACP inputTokens 与缓存读取互斥；缺失不补零，更不能拿本轮或前一轮的用量作前后容量。
-                          if let Some(input) = transcript_metrics::input(u) { item["summaryInputTokens"] = json!(input); }
-                        if let Some(output) = u["outputTokens"].as_u64() { item["summaryOutputTokens"] = json!(output); }
+                        if let Some(input) = transcript_metrics::input(u) {
+                            item["summaryInputTokens"] = json!(input);
+                        }
+                        if let Some(output) = u["outputTokens"].as_u64() {
+                            item["summaryOutputTokens"] = json!(output);
+                        }
                     }
                     item_snapshot = item.clone();
                 }
@@ -654,10 +709,8 @@ impl Antigravity {
                 c.passive_wakeup.recent_stopped_at_ms = Some(now_ms());
             }
             if failed || interrupted {
-                c.remote_queue.pause_for_error(
-                    turn_id,
-                    "压缩未确认完成，后续操作已暂停；请核对后手动重试",
-                );
+                c.remote_queue
+                    .pause_for_error(turn_id, "压缩未确认完成，后续操作已暂停；请核对后手动重试");
             }
             let is_side = c.is_side();
             let displayed = if turn_snapshot.is_object() {
@@ -692,7 +745,9 @@ impl Antigravity {
             let standalone_compaction_id = (!failed
                 && !interrupted
                 && !is_side
-                && crate::conversation_naming::signals::item_is_completed_compaction(&item_snapshot))
+                && crate::conversation_naming::signals::item_is_completed_compaction(
+                    &item_snapshot,
+                ))
             .then(|| {
                 item_snapshot["id"]
                     .as_str()

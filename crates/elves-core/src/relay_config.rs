@@ -48,7 +48,10 @@ pub fn chatgpt_account_identity_from_home(home: &Path) -> Option<(Option<String>
 }
 
 /// 从 Codex Home 当前引用的模型目录文件读取已有模型列表，便于 API 设置页回显。
-pub fn read_instance_model_catalog_specs(home: &Path, config_text: &str) -> Vec<InstanceApiModelSpec> {
+pub fn read_instance_model_catalog_specs(
+    home: &Path,
+    config_text: &str,
+) -> Vec<InstanceApiModelSpec> {
     let mut candidates = Vec::new();
     if let Some(catalog_path) = root_key_string(config_text, "model_catalog_json")
         .map(|value| value.trim().to_string())
@@ -145,20 +148,14 @@ pub fn write_instance_model_catalog_to_home(
         let alias = spec.alias.trim();
         let display_name = if alias.is_empty() { model } else { alias };
         let packaged_model = packaged_model_catalog_entry(model);
-        let (model_base_instructions, model_messages) = generated_catalog_prompt_fields(
-            model,
-            codex_catalog.as_ref(),
-            packaged_model.as_ref(),
-        );
+        let (model_base_instructions, model_messages) =
+            generated_catalog_prompt_fields(model, codex_catalog.as_ref(), packaged_model.as_ref());
         let fast_capability = fast_service_tier_capability(model);
         let protocol = crate::protocol_proxy::UpstreamResponseProtocol::Responses;
         let supported_reasoning_levels =
             crate::protocol_proxy::supported_reasoning_efforts_for_model(model, protocol);
-        let default_reasoning_level = catalog_default_reasoning_effort(
-            model,
-            &reasoning_effort,
-            &supported_reasoning_levels,
-        );
+        let default_reasoning_level =
+            catalog_default_reasoning_effort(model, &reasoning_effort, &supported_reasoning_levels);
         let context_window = if spec.context_window > 0 {
             spec.context_window
         } else {
@@ -407,9 +404,7 @@ fn read_optional_text(path: &Path) -> anyhow::Result<String> {
 
 fn root_key_string(config_text: &str, key: &str) -> Option<String> {
     let doc = config_text.parse::<DocumentMut>().ok()?;
-    doc.get(key)
-        .and_then(Item::as_str)
-        .map(ToOwned::to_owned)
+    doc.get(key).and_then(Item::as_str).map(ToOwned::to_owned)
 }
 
 fn config_multi_agent_v2_enabled(config_text: &str) -> bool {
@@ -561,12 +556,16 @@ fn generated_catalog_prompt_fields(
         .or(packaged_model)
         .or_else(|| {
             codex_catalog
-                .and_then(|catalog| model_catalog_entry(catalog, PACKAGED_CATALOG_FALLBACK_MODEL_SLUG))
+                .and_then(|catalog| {
+                    model_catalog_entry(catalog, PACKAGED_CATALOG_FALLBACK_MODEL_SLUG)
+                })
                 .filter(|m| model_has_usable_prompt(m))
         })
         .or_else(|| {
             packaged_model_catalog()
-                .and_then(|catalog| model_catalog_entry(catalog, PACKAGED_CATALOG_FALLBACK_MODEL_SLUG))
+                .and_then(|catalog| {
+                    model_catalog_entry(catalog, PACKAGED_CATALOG_FALLBACK_MODEL_SLUG)
+                })
                 .filter(|m| model_has_usable_prompt(m))
         });
 

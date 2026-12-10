@@ -32,9 +32,9 @@ pub(crate) mod link;
 pub(crate) mod model;
 pub(crate) mod reconcile;
 pub(crate) mod registry;
-pub(crate) mod transport;
 #[cfg(test)]
 mod tests;
+pub(crate) mod transport;
 
 use frontmatter::split_skill_md;
 use frontmatter::update_skill_md_fields;
@@ -469,11 +469,14 @@ async fn endpoint_inner(
             let environments = preferences::detect(&state.controller.state_dir, false).await;
             let canonical_root = registry::canonical_skills_root(&environments)?;
             let canonical_for_scan = canonical_root.clone();
-            let (doc, current_registry_rev, resolved_paths) = tokio::task::spawn_blocking(move || {
-                registry::scan_canonical_store_with_paths(&canonical_for_scan)
-            })
-            .await
-            .unwrap_or_else(|_| Err(SkillError::new(503, "无法读取 ~/.agents/skills 源目录")))?;
+            let (doc, current_registry_rev, resolved_paths) =
+                tokio::task::spawn_blocking(move || {
+                    registry::scan_canonical_store_with_paths(&canonical_for_scan)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(SkillError::new(503, "无法读取 ~/.agents/skills 源目录"))
+                })?;
             if current_registry_rev != expected_registry_rev {
                 return Err(SkillError::revision_conflict(
                     None,
@@ -481,12 +484,16 @@ async fn endpoint_inner(
                 ));
             }
             let Some(entry) = doc.skills.get(id) else {
-                return Err(SkillError::new(404, "该 Skill 已不在 ~/.agents/skills 中，请重新读取"));
+                return Err(SkillError::new(
+                    404,
+                    "该 Skill 已不在 ~/.agents/skills 中，请重新读取",
+                ));
             };
 
             let sidebar_ids = enabled_sidebar_ids(&state).await;
             let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
-            let targets = resolve_targets(&environments, sidebar_ids.as_ref(), Some(&canonical_root));
+            let targets =
+                resolve_targets(&environments, sidebar_ids.as_ref(), Some(&canonical_root));
             let target = targets
                 .iter()
                 .find(|t| t.id == instance_id)
@@ -571,11 +578,9 @@ async fn endpoint_inner(
                 .as_bool()
                 .ok_or_else(|| SkillError::new(400, "开关状态必须为布尔值"))?;
             let expected_registry_rev = require_registry_revision(&payload)?;
-            let dedup_targets = dedup_toggle_batch_targets(
-                &payload,
-                "批量开关项缺少目标实例 Skills 目录版本号",
-            )
-            .map_err(|(code, msg)| SkillError::new(code, msg))?;
+            let dedup_targets =
+                dedup_toggle_batch_targets(&payload, "批量开关项缺少目标实例 Skills 目录版本号")
+                    .map_err(|(code, msg)| SkillError::new(code, msg))?;
 
             // 批量跨实例并发切换：持源目录读锁，各实例独立加单实例锁后经 join_all 并发执行，
             // 全部完成后仅执行一次缓存补丁/刷新与技能目录失效通知。
@@ -591,11 +596,14 @@ async fn endpoint_inner(
             let environments = preferences::detect(&state.controller.state_dir, false).await;
             let canonical_root = registry::canonical_skills_root(&environments)?;
             let canonical_for_scan = canonical_root.clone();
-            let (doc, current_registry_rev, resolved_paths) = tokio::task::spawn_blocking(move || {
-                registry::scan_canonical_store_with_paths(&canonical_for_scan)
-            })
-            .await
-            .unwrap_or_else(|_| Err(SkillError::new(503, "无法读取 ~/.agents/skills 源目录")))?;
+            let (doc, current_registry_rev, resolved_paths) =
+                tokio::task::spawn_blocking(move || {
+                    registry::scan_canonical_store_with_paths(&canonical_for_scan)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(SkillError::new(503, "无法读取 ~/.agents/skills 源目录"))
+                })?;
             if current_registry_rev != expected_registry_rev {
                 return Err(SkillError::revision_conflict(
                     None,
@@ -603,12 +611,16 @@ async fn endpoint_inner(
                 ));
             }
             let Some(entry) = doc.skills.get(id) else {
-                return Err(SkillError::new(404, "该 Skill 已不在 ~/.agents/skills 中，请重新读取"));
+                return Err(SkillError::new(
+                    404,
+                    "该 Skill 已不在 ~/.agents/skills 中，请重新读取",
+                ));
             };
 
             let sidebar_ids = enabled_sidebar_ids(&state).await;
             let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
-            let resolved_targets = resolve_targets(&environments, sidebar_ids.as_ref(), Some(&canonical_root));
+            let resolved_targets =
+                resolve_targets(&environments, sidebar_ids.as_ref(), Some(&canonical_root));
             let target_by_id: HashMap<&str, &model::SkillTarget> = resolved_targets
                 .iter()
                 .map(|t| (t.id.as_str(), t))
@@ -832,7 +844,9 @@ async fn endpoint_inner(
             {
                 return Err(SkillError::new(
                     409,
-                    format!("~/.agents/skills 中已存在目录标识为「{id}」（或仅大小写不同）的 Skill"),
+                    format!(
+                        "~/.agents/skills 中已存在目录标识为「{id}」（或仅大小写不同）的 Skill"
+                    ),
                 ));
             }
             if mode == "update" && !live.doc.skills.contains_key(id) {
@@ -968,7 +982,11 @@ async fn endpoint_inner(
                 &live.rev,
                 &authorization,
                 move |_, canonical_dir| {
-                    registry::write_canonical_bundle(canonical_dir, &id_for_write, &bundle_for_write)
+                    registry::write_canonical_bundle(
+                        canonical_dir,
+                        &id_for_write,
+                        &bundle_for_write,
+                    )
                 },
             )
             .await?;
@@ -976,7 +994,8 @@ async fn endpoint_inner(
             let canonical_skill_dir = registry::skill_dir(&live.canonical_root, id);
             updated_resolved.insert(
                 id.to_owned(),
-                std::fs::canonicalize(&canonical_skill_dir).unwrap_or_else(|_| canonical_skill_dir.clone()),
+                std::fs::canonicalize(&canonical_skill_dir)
+                    .unwrap_or_else(|_| canonical_skill_dir.clone()),
             );
             let post_write_hint = CanonicalScanHint {
                 canonical_root: live.canonical_root.clone(),
@@ -1091,10 +1110,7 @@ async fn endpoint_inner(
         }
         "delete" => {
             if !desktop_management_allowed(&state, &device, read_only) {
-                return Err(SkillError::new(
-                    403,
-                    "仅 Elves 本机可写端支持删除 Skill",
-                ));
+                return Err(SkillError::new(403, "仅 Elves 本机可写端支持删除 Skill"));
             }
             let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
             validate_skill_id(id)?;
@@ -1210,7 +1226,9 @@ async fn endpoint_inner(
                 &live.canonical_root,
                 &live.rev,
                 &authorization,
-                move |_, canonical_dir| registry::remove_canonical_bundle(canonical_dir, &id_for_rm),
+                move |_, canonical_dir| {
+                    registry::remove_canonical_bundle(canonical_dir, &id_for_rm)
+                },
             )
             .await
             {
@@ -1293,15 +1311,14 @@ async fn endpoint_inner(
                         format!("本次导入包含仅大小写不同的 Skill 标识「{prev_id}」与「{id}」"),
                     ));
                 }
-                if let Some(conflict_id) = live
-                    .doc
-                    .skills
-                    .keys()
-                    .find(|existing_id| existing_id.eq_ignore_ascii_case(id) && existing_id.as_str() != id)
-                {
+                if let Some(conflict_id) = live.doc.skills.keys().find(|existing_id| {
+                    existing_id.eq_ignore_ascii_case(id) && existing_id.as_str() != id
+                }) {
                     return Err(SkillError::new(
                         409,
-                        format!("导入的「{id}」与 ~/.agents/skills 中已有的「{conflict_id}」仅大小写不同，已阻止冲突覆盖"),
+                        format!(
+                            "导入的「{id}」与 ~/.agents/skills 中已有的「{conflict_id}」仅大小写不同，已阻止冲突覆盖"
+                        ),
                     ));
                 }
                 seen_import_lower.insert(lower, id.to_owned());
@@ -1315,9 +1332,9 @@ async fn endpoint_inner(
                         .iter()
                         .find(|s| s.available && s.entries.contains_key(id))
                 } else {
-                    live.snapshots
-                        .iter()
-                        .find(|s| s.available && s.target.id == source_id && s.entries.contains_key(id))
+                    live.snapshots.iter().find(|s| {
+                        s.available && s.target.id == source_id && s.entries.contains_key(id)
+                    })
                 }
                 .ok_or_else(|| {
                     SkillError::revision_conflict(
@@ -1334,7 +1351,8 @@ async fn endpoint_inner(
                 (id, res)
             }))
             .await;
-            let mut prepared: Vec<(String, String, SkillBundle)> = Vec::with_capacity(exported.len());
+            let mut prepared: Vec<(String, String, SkillBundle)> =
+                Vec::with_capacity(exported.len());
             for (id, res) in exported {
                 let bundle = res?;
                 let md_text = bundle.skill_md_text()?;
@@ -1377,10 +1395,8 @@ async fn endpoint_inner(
                                         &old_bundle,
                                     );
                                 } else {
-                                    let _ = registry::remove_canonical_bundle(
-                                        canonical_dir,
-                                        &done_id,
-                                    );
+                                    let _ =
+                                        registry::remove_canonical_bundle(canonical_dir, &done_id);
                                 }
                             }
                             return Err(err);
@@ -1398,10 +1414,7 @@ async fn endpoint_inner(
             let mut imported_resolved = live.resolved_paths.clone();
             for (id, _, _) in &prepared {
                 let dir = registry::skill_dir(&live.canonical_root, id);
-                imported_resolved.insert(
-                    id.clone(),
-                    std::fs::canonicalize(&dir).unwrap_or(dir),
-                );
+                imported_resolved.insert(id.clone(), std::fs::canonicalize(&dir).unwrap_or(dir));
             }
             let import_hint = CanonicalScanHint {
                 canonical_root: live.canonical_root.clone(),
@@ -1427,9 +1440,9 @@ async fn endpoint_inner(
                     let pending_for_inst: Vec<&(String, String, PathBuf)> = items_ref
                         .iter()
                         .filter(|(id, _, _)| {
-                            snap.entries
-                                .get(id)
-                                .is_some_and(|native| !(native.points_to_canonical && !native.has_local_copy))
+                            snap.entries.get(id).is_some_and(|native| {
+                                !(native.points_to_canonical && !native.has_local_copy)
+                            })
                         })
                         .collect();
                     if pending_for_inst.is_empty() {

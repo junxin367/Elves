@@ -368,10 +368,9 @@ pub(super) fn html_unescape(input: &str) -> String {
                         .ok()
                         .and_then(char::from_u32)
                 }
-                _ if entity.starts_with('#') => entity[1..]
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32),
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
                 _ => None,
             };
             if let Some(ch) = decoded {
@@ -398,8 +397,7 @@ pub(super) fn strip_ansi(input: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
             let mut j = i + 2;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_digit() || matches!(bytes[j], b';' | b'?'))
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || matches!(bytes[j], b';' | b'?'))
             {
                 j += 1;
             }
@@ -601,33 +599,20 @@ mod tests {
         )
         .unwrap();
 
-        let inspected = trust::inspect_in(
-            &project.to_string_lossy(),
-            false,
-            Some(&config),
-        )
-        .unwrap();
+        let inspected =
+            trust::inspect_in(&project.to_string_lossy(), false, Some(&config)).unwrap();
         assert_eq!(inspected["ok"], true);
         assert_eq!(inspected["trusted"], true);
 
         // 对未信任的新目录执行 confirm，写入后保留既有字段且再次 inspect 为 true。
         let project2 = dir.path().join("AnotherRepo");
         fs::create_dir_all(&project2).unwrap();
-        let before = trust::inspect_in(
-            &project2.to_string_lossy(),
-            false,
-            Some(&config),
-        )
-        .unwrap();
+        let before = trust::inspect_in(&project2.to_string_lossy(), false, Some(&config)).unwrap();
         assert_eq!(before["trusted"], false);
         let expected = before["trustPath"].as_str().unwrap().to_owned();
-        let confirmed = trust::confirm_in(
-            &project2.to_string_lossy(),
-            &expected,
-            false,
-            Some(&config),
-        )
-        .unwrap();
+        let confirmed =
+            trust::confirm_in(&project2.to_string_lossy(), &expected, false, Some(&config))
+                .unwrap();
         assert_eq!(confirmed["trusted"], true);
 
         let saved: Value = serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
@@ -700,7 +685,8 @@ mod tests {
         f.write_all(format!("{row2}\n").as_bytes()).unwrap();
         drop(f);
 
-        let out2 = usage_stats::collect_in(now + 1000, &windows, &prices, &projects, &cache).unwrap();
+        let out2 =
+            usage_stats::collect_in(now + 1000, &windows, &prices, &projects, &cache).unwrap();
         assert_eq!(out2["fiveHour"]["usedTokens"], 2000);
     }
 
@@ -737,7 +723,8 @@ mod tests {
         fs::write(&log_path, format!("{row}\n")).unwrap();
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut reader = reader::LocalSdkReader::new("unused", sid, Some(root.to_path_buf()), Some(tx));
+        let mut reader =
+            reader::LocalSdkReader::new("unused", sid, Some(root.to_path_buf()), Some(tx));
         reader
             .control(&json!({
                 "subtype": "initialize",
@@ -877,10 +864,22 @@ mod tests {
             "内置斜杠命令落盘后 pending 应清空，剩余: {:?}",
             sess.pending
         );
-        assert_eq!(sess.clients.get("cmd-compact").map(String::as_str), Some("cid-compact"));
-        assert_eq!(sess.clients.get("cmd-status").map(String::as_str), Some("cid-status"));
-        assert_eq!(sess.clients.get("cmd-model-multiline").map(String::as_str), Some("cid-model-multi"));
-        assert_eq!(sess.clients.get("cmd-model-normal").map(String::as_str), Some("cid-model-norm"));
+        assert_eq!(
+            sess.clients.get("cmd-compact").map(String::as_str),
+            Some("cid-compact")
+        );
+        assert_eq!(
+            sess.clients.get("cmd-status").map(String::as_str),
+            Some("cid-status")
+        );
+        assert_eq!(
+            sess.clients.get("cmd-model-multiline").map(String::as_str),
+            Some("cid-model-multi")
+        );
+        assert_eq!(
+            sess.clients.get("cmd-model-normal").map(String::as_str),
+            Some("cid-model-norm")
+        );
 
         // `/model` + 多行引用不得满足 nativeSettingCommand，应落入 nativeLocalCommand 正常展示而非静默丢弃。
         let model_multi = sess
@@ -943,8 +942,7 @@ mod tests {
         .unwrap();
         quote_store.register("thread-claude-skill", assembled.entry.clone());
 
-        let raw_literal_xml =
-            "<command-message>other</command-message><command-name>/other</command-name><command-args>raw</command-args>";
+        let raw_literal_xml = "<command-message>other</command-message><command-name>/other</command-name><command-args>raw</command-args>";
         let rows = [
             json!({
                 "type": "user",
@@ -999,8 +997,14 @@ mod tests {
         // 第一次读取：归一化 skill、核销 pending，并同步 last_clients_count 与 all_messages。
         sess.read_messages();
         assert!(sess.pending.is_empty());
-        assert_eq!(sess.clients.get("u-skill").map(String::as_str), Some("cid-fai"));
-        assert_eq!(sess.clients.get("u-raw-xml").map(String::as_str), Some("cid-raw"));
+        assert_eq!(
+            sess.clients.get("u-skill").map(String::as_str),
+            Some("cid-fai")
+        );
+        assert_eq!(
+            sess.clients.get("u-raw-xml").map(String::as_str),
+            Some("cid-raw")
+        );
         assert_eq!(
             sess.last_clients_count,
             sess.clients.len(),
@@ -1013,8 +1017,7 @@ mod tests {
                 .find(|m| m["uuid"] == "u-skill")
                 .expect("u-skill 应存在");
             assert_eq!(
-                skill_row["message"]["content"],
-                "/fai-ops > [AI] 线上告警详情 alpha",
+                skill_row["message"]["content"], "/fai-ops > [AI] 线上告警详情 alpha",
                 "{label}: 不得退回原始 <command-message> XML"
             );
             assert_eq!(skill_row["nativeSkillCommand"]["accepted"], true);
@@ -1136,22 +1139,46 @@ mod tests {
             "含字面 </command-args> 的斜杠命令均应核销 pending，剩余: {:?}",
             sess.pending
         );
-        assert_eq!(sess.clients.get("u-skill-close").map(String::as_str), Some("cid-skill-c"));
-        assert_eq!(sess.clients.get("u-compact-close").map(String::as_str), Some("cid-compact-c"));
-        assert_eq!(sess.clients.get("u-status-close").map(String::as_str), Some("cid-status-c"));
+        assert_eq!(
+            sess.clients.get("u-skill-close").map(String::as_str),
+            Some("cid-skill-c")
+        );
+        assert_eq!(
+            sess.clients.get("u-compact-close").map(String::as_str),
+            Some("cid-compact-c")
+        );
+        assert_eq!(
+            sess.clients.get("u-status-close").map(String::as_str),
+            Some("cid-status-c")
+        );
 
-        let skill_row = sess.messages.iter().find(|m| m["uuid"] == "u-skill-close").unwrap();
+        let skill_row = sess
+            .messages
+            .iter()
+            .find(|m| m["uuid"] == "u-skill-close")
+            .unwrap();
         assert_eq!(skill_row["nativeSkillCommand"]["accepted"], true);
         assert_eq!(
             skill_row["message"]["content"],
             format!("/fai-ops {quote_with_closing}")
         );
 
-        let compact_row = sess.messages.iter().find(|m| m["uuid"] == "u-compact-close").unwrap();
+        let compact_row = sess
+            .messages
+            .iter()
+            .find(|m| m["uuid"] == "u-compact-close")
+            .unwrap();
         assert_eq!(compact_row["nativeControlCommand"]["name"], "compact");
-        assert_eq!(compact_row["nativeControlCommand"]["value"], quote_with_closing);
+        assert_eq!(
+            compact_row["nativeControlCommand"]["value"],
+            quote_with_closing
+        );
 
-        let status_row = sess.messages.iter().find(|m| m["uuid"] == "u-status-close").unwrap();
+        let status_row = sess
+            .messages
+            .iter()
+            .find(|m| m["uuid"] == "u-status-close")
+            .unwrap();
         assert_eq!(status_row["nativeLocalCommand"]["name"], "/status");
         assert_eq!(status_row["nativeLocalCommand"]["args"], quote_with_closing);
     }

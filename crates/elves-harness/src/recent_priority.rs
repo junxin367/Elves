@@ -383,11 +383,23 @@ mod tests {
                 }
             ]
         });
-        assert!(attention(&sidebar["recent"][0]).is_none(), "历史失败态不自动拉入优先事项");
+        assert!(
+            attention(&sidebar["recent"][0]).is_none(),
+            "历史失败态不自动拉入优先事项"
+        );
         let eligible = clearable(&sidebar);
-        assert!(!eligible.contains("claude-failed"), "已读但失败的会话禁止一键清除/移出优先事项");
-        assert!(!eligible.contains("codex-side-failed"), "侧边异常的会话禁止一键清除/移出优先事项");
-        assert!(eligible.contains("agy-clean"), "空闲已读无异常的会话允许移出优先事项");
+        assert!(
+            !eligible.contains("claude-failed"),
+            "已读但失败的会话禁止一键清除/移出优先事项"
+        );
+        assert!(
+            !eligible.contains("codex-side-failed"),
+            "侧边异常的会话禁止一键清除/移出优先事项"
+        );
+        assert!(
+            eligible.contains("agy-clean"),
+            "空闲已读无异常的会话允许移出优先事项"
+        );
     }
 
     #[test]
@@ -413,7 +425,10 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.removed, 1);
         assert_eq!(outcome.removed_ids, vec!["t-remove-a"]);
-        assert_eq!(outcome.recent_priority_ids, vec!["t-remove-b", "t-keep-unread"]);
+        assert_eq!(
+            outcome.recent_priority_ids,
+            vec!["t-remove-b", "t-keep-unread"]
+        );
         assert_eq!(outcome.revision, observed + 1);
     }
 }

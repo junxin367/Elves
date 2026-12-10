@@ -13,8 +13,8 @@ use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
 use super::{
-    FileIdentity, NativeError, file_stat, find_session_jsonl, html_unescape,
-    is_reparse_or_symlink, is_within_root, normalized_path_key, open_shared_read, strip_ansi,
+    FileIdentity, NativeError, file_stat, find_session_jsonl, html_unescape, is_reparse_or_symlink,
+    is_within_root, normalized_path_key, open_shared_read, strip_ansi,
 };
 
 pub(super) const ROW_LINK_LIMIT: usize = 4096;
@@ -461,7 +461,10 @@ pub(super) fn skill_input_key(text: &str) -> String {
 
 pub(super) fn after_delivery_intent(row: &Value, index: usize, intent: &Value) -> bool {
     if let Some(after_offset) = intent.get("_afterOffset").and_then(Value::as_i64) {
-        row.get("nativeOffset").and_then(Value::as_i64).unwrap_or(-1) >= after_offset
+        row.get("nativeOffset")
+            .and_then(Value::as_i64)
+            .unwrap_or(-1)
+            >= after_offset
     } else {
         let after = intent.get("_after").and_then(Value::as_u64).unwrap_or(0) as usize;
         index >= after
@@ -832,9 +835,7 @@ pub(super) fn native_command_input_key(row: &Value) -> Option<String> {
             row.get("content").and_then(Value::as_str)?
         }
         Some("user") => {
-            let is_native_cmd = row
-                .get("nativeLocalCommand")
-                .is_some_and(|v| !v.is_null())
+            let is_native_cmd = row.get("nativeLocalCommand").is_some_and(|v| !v.is_null())
                 || row
                     .get("nativeControlCommand")
                     .is_some_and(|v| !v.is_null())
@@ -1067,15 +1068,11 @@ pub(super) fn real_user(row: &Value) -> bool {
         || row.get("nativeLocalCommand").is_some_and(|v| !v.is_null())
         || row.get("nativeLocalOutput").is_some_and(|v| !v.is_null())
         || native_setting_command(row).is_some()
-        || row
-            .get("nativeControlOutput")
-            .is_some_and(|v| !v.is_null())
+        || row.get("nativeControlOutput").is_some_and(|v| !v.is_null())
         || row
             .get("nativeSettingCommand")
             .is_some_and(|v| !v.is_null())
-        || row
-            .get("nativeSettingOutput")
-            .is_some_and(|v| !v.is_null())
+        || row.get("nativeSettingOutput").is_some_and(|v| !v.is_null())
     {
         return false;
     }
@@ -1210,7 +1207,10 @@ pub(super) fn remote_upload_url(path: &Path) -> Option<(String, usize)> {
     Some((format!("data:{mime};base64,{encoded}"), size))
 }
 
-pub(super) fn native_question_answers(result: &Map<String, Value>, root: Option<&Path>) -> Option<Value> {
+pub(super) fn native_question_answers(
+    result: &Map<String, Value>,
+    root: Option<&Path>,
+) -> Option<Value> {
     let questions = result.get("questions")?.as_array()?;
     let answers = result.get("answers")?.as_object()?;
     if !questions
@@ -1232,18 +1232,16 @@ pub(super) fn native_question_answers(result: &Map<String, Value>, root: Option<
         let mut images: Vec<Value> = Vec::new();
         let mut folder_key: Option<String> = None;
         for line in answer.lines() {
-            let path = uploads
-                .as_deref()
-                .and_then(|u| remote_upload_path(line, u));
+            let path = uploads.as_deref().and_then(|u| remote_upload_path(line, u));
             let Some(path) = path else {
                 lines.push(line);
                 continue;
             };
-            let pkey = path
-                .parent()
-                .map(normalized_path_key)
-                .unwrap_or_default();
-            if folder_key.as_deref().is_some_and(|existing| existing != pkey) {
+            let pkey = path.parent().map(normalized_path_key).unwrap_or_default();
+            if folder_key
+                .as_deref()
+                .is_some_and(|existing| existing != pkey)
+            {
                 lines.push(line);
                 continue;
             }
@@ -1351,7 +1349,10 @@ pub(super) fn native_tool_result(row: &Value, root: Option<&Path>) -> Option<Val
     if let Some(task) = result.get("backgroundTaskId").and_then(Value::as_str)
         && is_valid_agent_id(task)
     {
-        value.insert("backgroundTaskId".to_owned(), Value::String(task.to_owned()));
+        value.insert(
+            "backgroundTaskId".to_owned(),
+            Value::String(task.to_owned()),
+        );
     }
     if result.get("interrupted") == Some(&Value::Bool(true)) {
         value.insert("interrupted".to_owned(), Value::Bool(true));
@@ -1399,7 +1400,10 @@ impl NativeHistory {
             }
             return;
         }
-        let Some(identity) = row.get("uuid").and_then(Value::as_str).filter(|s| !s.is_empty())
+        let Some(identity) = row
+            .get("uuid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
         else {
             return;
         };
@@ -1428,7 +1432,12 @@ impl NativeHistory {
         self.parents.insert(identity.to_owned(), parent);
         if matches!(kind, Some("user" | "assistant" | "system" | "attachment")) {
             self.head = Some(identity.to_owned());
-            if self.cut_before.as_deref().is_some_and(|cut| cut != identity) && real_user(row) {
+            if self
+                .cut_before
+                .as_deref()
+                .is_some_and(|cut| cut != identity)
+                && real_user(row)
+            {
                 self.cut_before = None;
             }
         }
@@ -1456,7 +1465,10 @@ impl NativeHistory {
         }
         let mut uses = HashSet::new();
         for row in rows {
-            if row.get("uuid").and_then(Value::as_str).is_some_and(|u| active.contains(u))
+            if row
+                .get("uuid")
+                .and_then(Value::as_str)
+                .is_some_and(|u| active.contains(u))
                 && row.get("type").and_then(Value::as_str) == Some("assistant")
                 && let Some(content) = row
                     .get("message")
@@ -1622,17 +1634,16 @@ pub(super) fn preview_text_key(value: &str) -> String {
     let mut lines_out = Vec::new();
     for line in delinked.split('\n') {
         let mut s = line;
-        let leading_ws = s.chars().take_while(|c| c.is_whitespace() && *c != '\n').count();
+        let leading_ws = s
+            .chars()
+            .take_while(|c| c.is_whitespace() && *c != '\n')
+            .count();
         if leading_ws <= 3 {
             let trimmed: &str = s.trim_start_matches(|c: char| c.is_whitespace() && c != '\n');
             let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
             if (1..=6).contains(&hashes) {
                 let after_hash = &trimmed[hashes..];
-                if after_hash
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_whitespace())
-                {
+                if after_hash.chars().next().is_some_and(|c| c.is_whitespace()) {
                     s = after_hash.trim_start();
                 }
             } else if trimmed.starts_with('>') {
@@ -1682,7 +1693,10 @@ pub(super) fn native_pending_tool_uses(rows: &[Value]) -> HashSet<String> {
         for part in content {
             match part.get("type").and_then(Value::as_str) {
                 Some("tool_use") => {
-                    if let Some(id) = part.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    if let Some(id) = part
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                     {
                         pending.insert(id.to_owned());
                     }
@@ -1728,9 +1742,9 @@ pub(super) fn sanitize_message_content(content: &Value) -> Value {
 }
 
 pub(super) fn is_elves_internal_title(custom: &str) -> bool {
-    custom
-        .strip_prefix("elves-")
-        .is_some_and(|rest| rest.len() == 10 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    custom.strip_prefix("elves-").is_some_and(|rest| {
+        rest.len() == 10 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 // ------------------------------------------------------------------ NativeSubagents
@@ -1785,7 +1799,10 @@ impl NativeSubagents {
             return Ok(Vec::new());
         }
         if is_reparse_or_symlink(path) || !is_within_root(path, &self.projects) {
-            return Err(NativeError::new("EACCES", "原生子代理记录不在所属会话目录内"));
+            return Err(NativeError::new(
+                "EACCES",
+                "原生子代理记录不在所属会话目录内",
+            ));
         }
         let stat = file_stat(path)
             .map_err(|e| NativeError::new("EIO", format!("无法读取原生子代理记录：{e}")))?;
@@ -1836,7 +1853,10 @@ impl NativeSubagents {
             if agent_id.is_none() {
                 cached.history.observe(&row);
             }
-            let Some(uuid) = row.get("uuid").and_then(Value::as_str).filter(|s| !s.is_empty())
+            let Some(uuid) = row
+                .get("uuid")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
             else {
                 continue;
             };
@@ -2008,7 +2028,10 @@ impl NativeSubagents {
                 for part in content {
                     let ptype = part.get("type").and_then(Value::as_str);
                     if ptype == Some("tool_use")
-                        && matches!(part.get("name").and_then(Value::as_str), Some("Agent" | "Task"))
+                        && matches!(
+                            part.get("name").and_then(Value::as_str),
+                            Some("Agent" | "Task")
+                        )
                         && let Some(id) = part.get("id").and_then(Value::as_str)
                     {
                         calls.insert(
@@ -2058,7 +2081,10 @@ impl NativeSubagents {
             {
                 for part in content {
                     if part.get("type").and_then(Value::as_str) == Some("tool_use")
-                        && matches!(part.get("name").and_then(Value::as_str), Some("Agent" | "Task"))
+                        && matches!(
+                            part.get("name").and_then(Value::as_str),
+                            Some("Agent" | "Task")
+                        )
                         && let Some(id) = part.get("id").and_then(Value::as_str)
                         && !calls.contains_key(id)
                     {
@@ -2128,7 +2154,8 @@ impl NativeSubagents {
             let metadata_path = directory.join(format!("agent-{identity}.meta.json"));
             let mut metadata = Map::new();
             if metadata_path.exists() {
-                if is_reparse_or_symlink(&metadata_path) || !is_within_root(&metadata_path, &directory)
+                if is_reparse_or_symlink(&metadata_path)
+                    || !is_within_root(&metadata_path, &directory)
                 {
                     return Err(NativeError::new("EACCES", "原生子代理元数据不属于当前会话"));
                 }
@@ -2349,11 +2376,19 @@ impl NativeSubagents {
             );
             entry.insert(
                 "startedAtMs".to_owned(),
-                if started > 0 { json!(started) } else { Value::Null },
+                if started > 0 {
+                    json!(started)
+                } else {
+                    Value::Null
+                },
             );
             entry.insert(
                 "updatedAtMs".to_owned(),
-                if updated > 0 { json!(updated) } else { Value::Null },
+                if updated > 0 {
+                    json!(updated)
+                } else {
+                    Value::Null
+                },
             );
             entry.insert(
                 "parentAgentId".to_owned(),

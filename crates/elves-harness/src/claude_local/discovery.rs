@@ -224,13 +224,12 @@ impl LocalNativeDiscovery {
         if !cached.real || !is_valid_local_cwd(&cached.cwd) {
             return (true, None);
         }
-        let title = if !cached.custom_title.is_empty()
-            && !is_elves_internal_title(&cached.custom_title)
-        {
-            cached.custom_title.clone()
-        } else {
-            cached.title.clone()
-        };
+        let title =
+            if !cached.custom_title.is_empty() && !is_elves_internal_title(&cached.custom_title) {
+                cached.custom_title.clone()
+            } else {
+                cached.title.clone()
+            };
         let row = json!({
             "nativeId": cached.native_id,
             "cwd": cached.cwd,
@@ -293,7 +292,9 @@ impl LocalNativeDiscovery {
         }
         // 与 WSL `claude_shared.py::NativeDiscovery.refresh_native` 及 `claude.rs::clear_missing_history_unread` 强联动：
         // 此处必须返回无错误码的运行时错误（映射为 HTTP 503）并使用精确文案，确保失效会话能正确消除未读而不误判为 404 已删。
-        Err(NativeError::runtime("本机 Claude 内没有该原生会话的有效历史"))
+        Err(NativeError::runtime(
+            "本机 Claude 内没有该原生会话的有效历史",
+        ))
     }
 
     fn get_or_create_reader(&mut self, native: &str) -> &mut LocalSdkReader {
@@ -353,7 +354,10 @@ impl LocalNativeDiscovery {
             return Ok(release_native_holders(&self.root, &native, &own, cli));
         }
         if !matches!(subtype, "read_history" | "read_subagents" | "read_subagent") {
-            return Err(NativeError::new("EUNSUPPORTED", "只读发现连接不接受执行操作"));
+            return Err(NativeError::new(
+                "EUNSUPPORTED",
+                "只读发现连接不接受执行操作",
+            ));
         }
 
         let native = parse_native_id(request)?;

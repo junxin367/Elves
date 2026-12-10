@@ -56,9 +56,7 @@ use crate::gateway::responses::{ResponsesStreamDecoder, ResponsesStreamEncoder};
 use crate::gateway::upstream_ws::{
     UpstreamTransportKind, UpstreamWsConfig, UpstreamWsOutcome, UpstreamWsPool,
 };
-use crate::protocol_proxy::{
-    UpstreamResponseProtocol, stream_idle_timeout_for_reasoning_effort,
-};
+use crate::protocol_proxy::{UpstreamResponseProtocol, stream_idle_timeout_for_reasoning_effort};
 use crate::proxy_log::{
     ProxyRequestAudit, ProxyRequestOutcome, ProxyRequestRecord, ProxyRequestState,
     ProxyRequestTransport, UpstreamResponseModelObserver, append_capture, current_timestamp_ms,
@@ -199,7 +197,10 @@ impl Gateway {
     }
 
     fn effective_anthropic_auth(&self, relay_id: &str, endpoint_url: &str) -> AnthropicAuthStyle {
-        let guard = self.anthropic_auth.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .anthropic_auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(style) = guard.get(relay_id).copied() {
             return style;
         }
@@ -207,7 +208,10 @@ impl Gateway {
     }
 
     fn remember_anthropic_auth(&self, relay_id: &str, style: AnthropicAuthStyle) {
-        let mut guard = self.anthropic_auth.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .anthropic_auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         guard.insert(relay_id.to_string(), style);
     }
 
@@ -350,7 +354,8 @@ impl Gateway {
                 return json_error_response(503, "settings_unavailable", &format!("{err:#}"));
             }
         };
-        self.handle_model_request_with_settings(&settings, req).await
+        self.handle_model_request_with_settings(&settings, req)
+            .await
     }
 
     pub async fn handle_model_request_with_settings(
@@ -370,12 +375,7 @@ impl Gateway {
     ) -> GatewayResponse {
         let mut track = DispatchTrack::default();
         let resp = self
-            .dispatch_model_request(
-                settings,
-                req,
-                Some(&mut track),
-                RequestDispatchMode::Normal,
-            )
+            .dispatch_model_request(settings, req, Some(&mut track), RequestDispatchMode::Normal)
             .await;
         if let Some(slot) = used_protocol {
             *slot = track.outbound_proto;
@@ -427,8 +427,8 @@ impl Gateway {
             }
         };
 
-        let request_context = RequestContext::from_headers(req.headers.clone())
-            .with_responses_path(&req.path);
+        let request_context =
+            RequestContext::from_headers(req.headers.clone()).with_responses_path(&req.path);
         // 用户要求：本地协议代理保持纯协议网关定位，不对提示词优化或会话命名做任何魔术前缀识别或请求清洗；
         // 隔离（无工具、无 AGENTS.md / Skills / MCP、短生命周期 HTTP）由 elves-harness 的 CLI 启动层独立保证。
         let metadata = extract_request_metadata_with_context(Some(&req_json), &request_context);
@@ -440,7 +440,10 @@ impl Gateway {
             .to_string();
         let stream = !req.is_count_tokens
             && req.responses_operation == ResponsesRequestOperation::Create
-            && req_json.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            && req_json
+                .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
         let conversation_key = request_context
             .thread_id()
@@ -470,12 +473,9 @@ impl Gateway {
         }
         if req.responses_operation == ResponsesRequestOperation::Compact {
             return self
-                .forward_auxiliary_passthrough(
-                    &candidates,
-                    &req,
-                    RelayProtocol::Responses,
-                    |p| responses_endpoint_url(p, ResponsesRequestOperation::Compact),
-                )
+                .forward_auxiliary_passthrough(&candidates, &req, RelayProtocol::Responses, |p| {
+                    responses_endpoint_url(p, ResponsesRequestOperation::Compact)
+                })
                 .await;
         }
 
@@ -548,10 +548,10 @@ impl Gateway {
         let mut fallback_count: u32 = 0;
         let mut last_failure: Option<LastFailureRecord> = None;
         let is_aggregate = settings.active_aggregate_relay_profile().is_some();
-        let has_beta_query = req
-            .path
-            .split_once('?')
-            .is_some_and(|(_, q)| q.split('&').any(|pair| pair.eq_ignore_ascii_case("beta=true")));
+        let has_beta_query = req.path.split_once('?').is_some_and(|(_, q)| {
+            q.split('&')
+                .any(|pair| pair.eq_ignore_ascii_case("beta=true"))
+        });
 
         let idle_timeout =
             stream_idle_timeout_for_reasoning_effort(metadata.reasoning_effort.as_deref());
@@ -629,12 +629,12 @@ impl Gateway {
                 let issuer = signature_issuer_id(&endpoint, &upstream.api_key);
 
                 let mut outbound_body = if is_passthrough {
-                    let mut body = if has_synthetic_compaction && outbound_proto == RelayProtocol::Responses
-                    {
-                        normalize_responses_synthetic_compaction(&req_json)
-                    } else {
-                        req_json.clone()
-                    };
+                    let mut body =
+                        if has_synthetic_compaction && outbound_proto == RelayProtocol::Responses {
+                            normalize_responses_synthetic_compaction(&req_json)
+                        } else {
+                            req_json.clone()
+                        };
                     if outbound_proto == RelayProtocol::Responses {
                         // Responses 透传前清理本地跨协议思考封包并按模型能力钳位 effort，防止切回 GPT 报 400。
                         strip_local_reasoning_items(&mut body);
@@ -705,8 +705,7 @@ impl Gateway {
                         && request_context.is_primary_agent_request(&req_json)
                         && outbound_body.get("cache_control").is_none()
                     {
-                        outbound_body["cache_control"] =
-                            json!({"type": "ephemeral", "ttl": "1h"});
+                        outbound_body["cache_control"] = json!({"type": "ephemeral", "ttl": "1h"});
                     }
                 }
 
@@ -727,10 +726,7 @@ impl Gateway {
 
                 // 1) 出站流式 OpenAI Responses 默认优先走上游 WebSocket 连接池加速（首字节前失败无感回退 HTTP）。
                 let mut ws_shun_host_on_http_ok: Option<String> = None;
-                if outbound_proto == RelayProtocol::Responses
-                    && stream
-                    && !is_internal_compaction
-                {
+                if outbound_proto == RelayProtocol::Responses && stream && !is_internal_compaction {
                     let forwarded = request_context.headers_for(if is_passthrough {
                         UpstreamHeaderRoute::NativeResponsesWebSocket
                     } else {
@@ -990,11 +986,11 @@ impl Gateway {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("application/json; charset=utf-8")
                         .to_string();
-                    let err_bytes = match tokio::time::timeout(idle_timeout, http_resp.bytes()).await
-                    {
-                        Ok(Ok(b)) => b.to_vec(),
-                        _ => Vec::new(),
-                    };
+                    let err_bytes =
+                        match tokio::time::timeout(idle_timeout, http_resp.bytes()).await {
+                            Ok(Ok(b)) => b.to_vec(),
+                            _ => Vec::new(),
+                        };
 
                     // 自愈 1：Anthropic 拒绝双鉴权头 -> 依次尝试单 x-api-key、单 Bearer，命中后记住。
                     if outbound_proto == RelayProtocol::Anthropic
@@ -1114,7 +1110,8 @@ impl Gateway {
 
                 let http_resp = match http_outcome {
                     Ok(HttpAttemptResult::Success(resp)) => {
-                        if outbound_proto == RelayProtocol::Anthropic && !tried_auth_fallbacks.is_empty()
+                        if outbound_proto == RelayProtocol::Anthropic
+                            && !tried_auth_fallbacks.is_empty()
                         {
                             self.remember_anthropic_auth(&upstream.id, anthropic_auth);
                         }
@@ -1517,7 +1514,9 @@ impl Gateway {
                     }
 
                     // 上游无视 stream: true 直接返回了完整 JSON（非 SSE），自动转为单响应返回。
-                    let ct_is_json = content_type.to_ascii_lowercase().contains("application/json");
+                    let ct_is_json = content_type
+                        .to_ascii_lowercase()
+                        .contains("application/json");
                     if ct_is_json && !looks_like_sse(&first_bytes) {
                         let mut full = first_bytes.to_vec();
                         while let Ok(Some(Ok(next_chunk))) =
@@ -1589,10 +1588,12 @@ impl Gateway {
                         record_relay_request_event(settings, RotationEvent::Success);
                     }
                     audit.record_attempt(&model, Some(status), None);
-                    let prepended = futures_util::stream::once(async move { Ok(first_bytes) }).chain(
-                        raw_stream
-                            .map(|item| item.map_err(|e| anyhow::anyhow!("读取上游流失败：{e}"))),
-                    );
+                    let prepended = futures_util::stream::once(async move { Ok(first_bytes) })
+                        .chain(
+                            raw_stream.map(|item| {
+                                item.map_err(|e| anyhow::anyhow!("读取上游流失败：{e}"))
+                            }),
+                        );
                     let cache_observer = (!is_internal_compaction)
                         .then(|| {
                             CacheResponseObserver::new(
@@ -1843,10 +1844,10 @@ impl Gateway {
             .collect();
 
         let request_context = RequestContext::from_headers(req.headers.clone());
-        let has_beta_query = req
-            .path
-            .split_once('?')
-            .is_some_and(|(_, q)| q.split('&').any(|pair| pair.eq_ignore_ascii_case("beta=true")));
+        let has_beta_query = req.path.split_once('?').is_some_and(|(_, q)| {
+            q.split('&')
+                .any(|pair| pair.eq_ignore_ascii_case("beta=true"))
+        });
 
         for upstream in anthropic_candidates {
             let mut url = anthropic_count_tokens_endpoint_url(upstream);
@@ -2516,7 +2517,8 @@ fn apply_chat_token_field_swap(body: &mut Value, swap: ChatTokenFieldSwap) {
     match swap {
         ChatTokenFieldSwap::UseMaxCompletionTokens => {
             if let Some(val) = obj.remove("max_tokens") {
-                obj.entry("max_completion_tokens".to_string()).or_insert(val);
+                obj.entry("max_completion_tokens".to_string())
+                    .or_insert(val);
             }
         }
         ChatTokenFieldSwap::UseMaxTokens => {
@@ -2632,7 +2634,9 @@ fn apply_outbound_headers(
                         for token in text.split(',').map(str::trim) {
                             if !token.is_empty()
                                 && !token.to_ascii_lowercase().starts_with("oauth-")
-                                && !betas.iter().any(|existing: &String| existing.eq_ignore_ascii_case(token))
+                                && !betas
+                                    .iter()
+                                    .any(|existing: &String| existing.eq_ignore_ascii_case(token))
                             {
                                 betas.push(token.to_string());
                             }
@@ -2818,16 +2822,17 @@ fn collect_sse_or_json_to_inbound_json(
     let mut stop_reason = ir::IrStopReason::EndTurn;
     let mut usage = ir::IrUsage::default();
 
-    let flush_thinking = |thinking: &mut String, sig: &mut Option<String>, parts: &mut Vec<ir::IrPart>| {
-        if !thinking.is_empty() || sig.is_some() {
-            parts.push(ir::IrPart::Thinking {
-                text: std::mem::take(thinking),
-                signature: sig.take(),
-                redacted_data: None,
-                sealed_responses_content: None,
-            });
-        }
-    };
+    let flush_thinking =
+        |thinking: &mut String, sig: &mut Option<String>, parts: &mut Vec<ir::IrPart>| {
+            if !thinking.is_empty() || sig.is_some() {
+                parts.push(ir::IrPart::Thinking {
+                    text: std::mem::take(thinking),
+                    signature: sig.take(),
+                    redacted_data: None,
+                    sealed_responses_content: None,
+                });
+            }
+        };
 
     for ev in events {
         match ev {
@@ -3216,19 +3221,22 @@ impl InboundEncoder {
         codec_ctx: ProtocolCodecContext,
     ) -> Self {
         match protocol {
-            RelayProtocol::Responses => {
-                Self::Responses(ResponsesStreamEncoder::with_context(default_model, codec_ctx))
-            }
-            RelayProtocol::ChatCompletions => {
-                Self::Chat(ChatStreamEncoder::with_catalog(default_model, codec_ctx.tool_catalog))
-            }
+            RelayProtocol::Responses => Self::Responses(ResponsesStreamEncoder::with_context(
+                default_model,
+                codec_ctx,
+            )),
+            RelayProtocol::ChatCompletions => Self::Chat(ChatStreamEncoder::with_catalog(
+                default_model,
+                codec_ctx.tool_catalog,
+            )),
             RelayProtocol::Anthropic => Self::Anthropic(AnthropicStreamEncoder::with_catalog(
                 default_model,
                 codec_ctx.tool_catalog,
             )),
-            RelayProtocol::Gemini => {
-                Self::Responses(ResponsesStreamEncoder::with_context(default_model, codec_ctx))
-            }
+            RelayProtocol::Gemini => Self::Responses(ResponsesStreamEncoder::with_context(
+                default_model,
+                codec_ctx,
+            )),
         }
     }
 

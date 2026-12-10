@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::process::hidden_command;
 use super::types::{
     GitOutput, UpstreamWorktreeCode, UpstreamWorktreeError, UpstreamWorktreeRequest,
     UpstreamWorktreeResult, UpstreamWorktreeSourceRequest,
 };
+use crate::process::hidden_command;
 
 pub fn validate_branch_name(branch: &str) -> UpstreamWorktreeResult<()> {
     let branch = branch.trim();

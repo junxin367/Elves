@@ -178,10 +178,9 @@ fn rewind_refusal_error(reason: Option<&str>) -> PeerError {
             "ESTALE",
             "原生会话里找不到要编辑的消息（可能已被压缩或回退），请刷新后重试",
         ),
-        "stale_target" | "unseen_later_turn" => (
-            "ESTALE",
-            "原生会话有网页尚未显示的新内容，请刷新后重新编辑",
-        ),
+        "stale_target" | "unseen_later_turn" => {
+            ("ESTALE", "原生会话有网页尚未显示的新内容，请刷新后重新编辑")
+        }
         "state_changed" => ("ESTALE", "原生会话状态已变化，请刷新后重新编辑"),
         "turn_running" => ("EBUSY", "Claude 仍在执行，请等待结束后再编辑"),
         "commands_queued" => ("EBUSY", "Claude 仍有排队中的输入，请等待处理后再编辑"),
@@ -479,40 +478,59 @@ impl Inner {
     }
 
     async fn shell_task_control(&self, request: &Value) -> Reply {
-        let id=request["task_id"].as_str().unwrap_or_default();
-        let run=request["run_id"].as_str().unwrap_or_default();
-        let subtype=request["subtype"].as_str().unwrap_or_default();
-        let key=uuid::Uuid::new_v4().to_string();
-        let (tx,rx)=oneshot::channel();
+        let id = request["task_id"].as_str().unwrap_or_default();
+        let run = request["run_id"].as_str().unwrap_or_default();
+        let subtype = request["subtype"].as_str().unwrap_or_default();
+        let key = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
         // 与 CLI 替换互斥：仅向持有该原生 run_id 的现有 CLI 写单任务控制，不启动或中断会话。
-        let sent={
-            let cli=self.cli.lock().await;
-            let Some(cli)=cli.as_ref().filter(|_|self.state(|s|s.owns_shell_task(id,run)
-                || subtype=="get_task_output" && s.recognizes_finished_shell(id,run))) else {
-                return Err(PeerError::new("ESTALE","任务已结束或运行身份已变化",true));
+        let sent = {
+            let cli = self.cli.lock().await;
+            let Some(cli) = cli.as_ref().filter(|_| {
+                self.state(|s| {
+                    s.owns_shell_task(id, run)
+                        || subtype == "get_task_output" && s.recognizes_finished_shell(id, run)
+                })
+            }) else {
+                return Err(PeerError::new("ESTALE", "任务已结束或运行身份已变化", true));
             };
-            if subtype=="stop_task" && !self.state(|s|s.task_stop_supported()) {
-                return Err(PeerError::new("EINVAL","此 Claude CLI 尚未验证单任务停止",true));
+            if subtype == "stop_task" && !self.state(|s| s.task_stop_supported()) {
+                return Err(PeerError::new(
+                    "EINVAL",
+                    "此 Claude CLI 尚未验证单任务停止",
+                    true,
+                ));
             }
-            if subtype=="stop_task" && !self.state(|s|s.mark_task_stop(id,run,true)) {
+            if subtype == "stop_task" && !self.state(|s| s.mark_task_stop(id, run, true)) {
                 return Ok(json!({"alreadyRequested":true}));
             }
-            lock(&self.cli_pending).insert(key.clone(),tx);
-            Self::write_cli(cli,&json!({"type":"control_request","request_id":key,
-                "request":{"subtype":subtype,"task_id":id}}))
+            lock(&self.cli_pending).insert(key.clone(), tx);
+            Self::write_cli(
+                cli,
+                &json!({"type":"control_request","request_id":key,
+                "request":{"subtype":subtype,"task_id":id}}),
+            )
         };
-        let result=async {
-            let write=sent?;
-            tokio::time::timeout(CLI_CONTROL_TIMEOUT,async {
-                write.await.map_err(|_|PeerError::plain("任务控制写入回执未知",false))?
-                    .map_err(|e|PeerError::plain(e,false))?;
-                rx.await.map_err(|_|PeerError::plain("任务控制回执未知",false))?
-                    .map_err(|e|PeerError::plain(e,false))
-            }).await.map_err(|_|PeerError::plain("等待任务控制回执超时",false))?
-        }.await;
-        if subtype=="stop_task"{
+        let result = async {
+            let write = sent?;
+            tokio::time::timeout(CLI_CONTROL_TIMEOUT, async {
+                write
+                    .await
+                    .map_err(|_| PeerError::plain("任务控制写入回执未知", false))?
+                    .map_err(|e| PeerError::plain(e, false))?;
+                rx.await
+                    .map_err(|_| PeerError::plain("任务控制回执未知", false))?
+                    .map_err(|e| PeerError::plain(e, false))
+            })
+            .await
+            .map_err(|_| PeerError::plain("等待任务控制回执超时", false))?
+        }
+        .await;
+        if subtype == "stop_task" {
             // 不同设备请求也不重发；只有能确认没有写入才撤销标记。标记本身不是结束回执。
-            if result.as_ref().is_err_and(|e|e.not_sent){self.state(|s|s.mark_task_stop(id,run,false));}
+            if result.as_ref().is_err_and(|e| e.not_sent) {
+                self.state(|s| s.mark_task_stop(id, run, false));
+            }
             self.bump();
         }
         lock(&self.cli_pending).remove(&key);
@@ -545,12 +563,16 @@ impl Inner {
     fn emit_snapshot(&self, force: bool) -> bool {
         // 与读取器的小事件共用此锁直到入队；正在合成的旧状态不能在“开始”之后倒发。
         let reader = lock(&self.reader_frame);
-        let Some(reader) = reader.as_ref() else { return false };
+        let Some(reader) = reader.as_ref() else {
+            return false;
+        };
         let signature = (
             self.reader_rev.load(Ordering::Acquire),
             self.state_rev.load(Ordering::Acquire),
         );
-        if !force && *lock(&self.emitted) == signature { return false; }
+        if !force && *lock(&self.emitted) == signature {
+            return false;
+        }
         let changes = lock(&self.changes).clone();
         let frame = self.state(|state| state.compose(reader, &changes));
         *lock(&self.emitted) = signature;
@@ -998,7 +1020,9 @@ impl Inner {
             })?;
         let outcome = match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(CliControlFailure::Refused(message)))) => Err(CliControlError::Refused(message)),
+            Ok(Ok(Err(CliControlFailure::Refused(message)))) => {
+                Err(CliControlError::Refused(message))
+            }
             Ok(Ok(Err(CliControlFailure::Disconnected(message)))) => {
                 Err(CliControlError::Unknown(message))
             }
@@ -1033,7 +1057,9 @@ impl Inner {
         self.touch_activity();
         match frame["type"].as_str() {
             Some("host_hello") => {
-                *lock(&self.cli_pid) = frame["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
+                *lock(&self.cli_pid) = frame["pid"]
+                    .as_u64()
+                    .and_then(|pid| u32::try_from(pid).ok());
                 *lock(&self.link) = Link::Attached;
                 self.link_changed.notify_waiters();
                 self.state(|state| state.set_alive(true, now_ms()));
@@ -1058,7 +1084,9 @@ impl Inner {
                 let detail = if !error.is_empty() && error != "none" {
                     format!("Claude CLI 未能启动：{error}")
                 } else if let Some(code) = frame["code"].as_i64() {
-                    format!("Claude CLI 已退出（退出码 {code}），请检查所选 Claude 实例的安装和登录")
+                    format!(
+                        "Claude CLI 已退出（退出码 {code}），请检查所选 Claude 实例的安装和登录"
+                    )
                 } else {
                     String::new()
                 };
@@ -1109,15 +1137,23 @@ impl Inner {
         }
         let now = now_ms();
         let seen = self.state(|state| state.observe_cli(&frame, now));
-        if seen.dirty && frame["subtype"]=="task_notification"
-            && let (Some(id),Some(run))=(frame["task_id"].as_str(),frame["run_id"].as_str())
-            && self.state(|s|s.recognizes_finished_shell(id,run)) {
+        if seen.dirty
+            && frame["subtype"] == "task_notification"
+            && let (Some(id), Some(run)) = (frame["task_id"].as_str(), frame["run_id"].as_str())
+            && self.state(|s| s.recognizes_finished_shell(id, run))
+        {
             // 读取任务不可阻塞 CLI 读循环（响应走同一管道）。不启动新 CLI，不读取通知中的文件路径。
-            let (inner,id,run)=(self.clone(),id.to_owned(),run.to_owned());
-            tokio::spawn(async move{
-                let reply=inner.shell_task_control(&json!({"subtype":"get_task_output","task_id":id,"run_id":run})).await
-                    .unwrap_or_else(|failure|json!({"error":failure.message}));
-                if inner.state(|s|s.save_shell_output(&id,&run,&reply)){inner.bump();}
+            let (inner, id, run) = (self.clone(), id.to_owned(), run.to_owned());
+            tokio::spawn(async move {
+                let reply = inner
+                    .shell_task_control(
+                        &json!({"subtype":"get_task_output","task_id":id,"run_id":run}),
+                    )
+                    .await
+                    .unwrap_or_else(|failure| json!({"error":failure.message}));
+                if inner.state(|s| s.save_shell_output(&id, &run, &reply)) {
+                    inner.bump();
+                }
             });
         }
         self.apply(seen).await;
@@ -1381,8 +1417,13 @@ impl Inner {
             Some("shared_compaction_started") if frame["native_id"] == self.spec.native_id => {
                 let mut reader = lock(&self.reader_frame);
                 if let Some(cached) = reader.as_mut()
-                    && super::super::native_controls::accept_live_start(&mut cached["native_control"], &frame["event"]) {
-                    lock(&self.initialize_request)["native_control"] = cached["native_control"].clone();
+                    && super::super::native_controls::accept_live_start(
+                        &mut cached["native_control"],
+                        &frame["event"],
+                    )
+                {
+                    lock(&self.initialize_request)["native_control"] =
+                        cached["native_control"].clone();
                     self.reader_rev.fetch_add(1, Ordering::AcqRel);
                     // 在读取器发送全历史前，先透传已定位的原生开始；不在这里触发历史合成。
                     let _ = self.out.send(frame);
@@ -1577,7 +1618,9 @@ impl Inner {
         }
         lock(&self.launch).resumed = true;
         // 压缩意图已先交给上层，不用为“已受理”再排入一份旧历史；开始、终态由读取器照常通知。
-        if name != "compact" { self.emit_now(); }
+        if name != "compact" {
+            self.emit_now();
+        }
         registered["accepted"] = json!(true);
         registered["nativeId"] = json!(self.spec.native_id);
         registered["jobId"] = json!("");
@@ -1750,13 +1793,13 @@ impl Inner {
                 selection.1 = effort.to_owned();
             }
         }
-        if used_in_place
-            && let Err(err) = self.apply_edit_selection(request, !was_alive).await
-        {
+        if used_in_place && let Err(err) = self.apply_edit_selection(request, !was_alive).await {
             let _ = self.sync().await;
             return Err(PeerError::new(
                 "ESESSION",
-                format!("历史已回退，但应用模型或思考深度失败（{err}）；修改后的消息未发送，可直接重新发送"),
+                format!(
+                    "历史已回退，但应用模型或思考深度失败（{err}）；修改后的消息未发送，可直接重新发送"
+                ),
                 true,
             ));
         }
@@ -2116,7 +2159,9 @@ async fn read_reader(
     let mut line = Vec::new();
     while let Some(parsed) = read_json_line(&mut reader, &mut line).await {
         if let Some(frame) = parsed {
-            if inner.reader_generation.load(Ordering::Acquire) != generation { continue; }
+            if inner.reader_generation.load(Ordering::Acquire) != generation {
+                continue;
+            }
             if frame["type"] == "shared_snapshot" {
                 inner.reader_bytes.store(line.len(), Ordering::Release);
             }
@@ -2134,7 +2179,9 @@ async fn emit_loop(inner: Arc<Inner>) {
             return;
         }
         tokio::time::sleep(SNAPSHOT_COALESCE).await;
-        if !inner.emit_snapshot(false) { continue; }
+        if !inner.emit_snapshot(false) {
+            continue;
+        }
         // 放宽下一份的最短间隔；其间的变化已经通过 dirty 通知记下，间隔结束后合并发出最新状态。
         tokio::time::sleep(snapshot_spacing(inner.reader_bytes.load(Ordering::Acquire))).await;
     }

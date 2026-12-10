@@ -3,27 +3,51 @@ use super::*;
 
 // 读取器生成同一身份和锚点，快照和小事件共用；只认当前原生命令或确定的自动开始。
 pub(super) fn accept_live_start(control: &mut Value, event: &Value) -> bool {
-    let Some(id) = event["id"].as_str().filter(|id| !id.is_empty()) else { return false };
-    if !control.is_object() || event["status"] != "inProgress"
-        || control["compactionEvents"].as_array().is_some_and(|events| events.iter().any(|e|
-            e["id"] == id && matches!(e["status"].as_str(), Some("completed" | "interrupted" | "failed")))) {
+    let Some(id) = event["id"].as_str().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    if !control.is_object()
+        || event["status"] != "inProgress"
+        || control["compactionEvents"]
+            .as_array()
+            .is_some_and(|events| {
+                events.iter().any(|e| {
+                    e["id"] == id
+                        && matches!(
+                            e["status"].as_str(),
+                            Some("completed" | "interrupted" | "failed")
+                        )
+                })
+            })
+    {
         return false;
     }
     match event["source"].as_str() {
         Some("manual") => {
-            let Some(cmd) = control["commands"].as_array_mut().and_then(|commands| commands.iter_mut()
-                .find(|c| c["name"] == "compact" && c["id"] == id
-                    && matches!(c["state"].as_str(), Some("pending" | "running" | "unknown")))) else { return false };
+            let Some(cmd) = control["commands"].as_array_mut().and_then(|commands| {
+                commands.iter_mut().find(|c| {
+                    c["name"] == "compact"
+                        && c["id"] == id
+                        && matches!(c["state"].as_str(), Some("pending" | "running" | "unknown"))
+                })
+            }) else {
+                return false;
+            };
             cmd["state"] = json!("running");
         }
         Some("automatic") => (),
         _ => return false,
     }
     control["compaction"] = json!({"state":"running","itemId":id});
-    if !control["compactionEvents"].is_array() { control["compactionEvents"] = json!([]); }
+    if !control["compactionEvents"].is_array() {
+        control["compactionEvents"] = json!([]);
+    }
     let events = control["compactionEvents"].as_array_mut().unwrap();
-    if let Some(existing) = events.iter_mut().find(|e| e["id"] == id) { *existing = event.clone(); }
-    else { events.push(event.clone()); }
+    if let Some(existing) = events.iter_mut().find(|e| e["id"] == id) {
+        *existing = event.clone();
+    } else {
+        events.push(event.clone());
+    }
     true
 }
 
@@ -42,22 +66,35 @@ pub(super) fn set_compaction_anchor(item: &mut Value, after: &str, after_turn: b
 
 impl Conversation {
     fn insert_live_compaction(&mut self, frame: &Value) -> Option<Value> {
-        if self.deleted || !self.shared || frame["native_id"] != self.native_id { return None; }
+        if self.deleted || !self.shared || frame["native_id"] != self.native_id {
+            return None;
+        }
         let event = &frame["event"];
         let mut item = compaction_item(event)?;
         // 只在权威投影能把 afterUuid 对到同一条可见消息时走快路；空历史、重连中的新锚点由原快照定位。
         let anchor = self.compaction_anchor.as_ref()?;
-        if event["afterUuid"] != anchor.uuid { return None; }
+        if event["afterUuid"] != anchor.uuid {
+            return None;
+        }
         let index = self.turns.iter().rposition(|t| t["id"] == anchor.turn)?;
         let items = self.turns[index]["items"].as_array()?;
         let previous = items.iter().position(|i| i["id"] == item["id"]);
-        if previous.is_some_and(|i| items[i]["status"] != "unknown") { return None; }
+        if previous.is_some_and(|i| items[i]["status"] != "unknown") {
+            return None;
+        }
         let at = items.iter().position(|i| i["id"] == anchor.item)? + 1;
         set_compaction_anchor(&mut item, &anchor.item, anchor.after_turn);
-        if !accept_live_start(&mut self.native_control, event) { return None; }
-        let params = json!({"threadId":self.id,"turnId":anchor.turn,"afterItemId":anchor.item,"item":item});
+        if !accept_live_start(&mut self.native_control, event) {
+            return None;
+        }
+        let params =
+            json!({"threadId":self.id,"turnId":anchor.turn,"afterItemId":anchor.item,"item":item});
         let items = self.turns[index]["items"].as_array_mut()?;
-        if let Some(i) = previous { items[i] = item; } else { items.insert(at, item); }
+        if let Some(i) = previous {
+            items[i] = item;
+        } else {
+            items.insert(at, item);
+        }
         Some(json!({"method":"item/started","params":params}))
     }
 }
@@ -67,9 +104,18 @@ impl Claude {
         let event = {
             let mut saved = self.saved.lock().await;
             // 进程正切换时交给新代次权威快照，不同时等待两个全局锁。
-            let Ok(processes) = self.processes.try_lock() else { return };
-            if !processes.get(id).is_some_and(|p| p.channel.generation == generation && p.channel.live.load(Ordering::Acquire)) { return; }
-            saved.conversations.get_mut(id).and_then(|c| c.insert_live_compaction(frame))
+            let Ok(processes) = self.processes.try_lock() else {
+                return;
+            };
+            if !processes.get(id).is_some_and(|p| {
+                p.channel.generation == generation && p.channel.live.load(Ordering::Acquire)
+            }) {
+                return;
+            }
+            saved
+                .conversations
+                .get_mut(id)
+                .and_then(|c| c.insert_live_compaction(frame))
         };
         // 先释放 saved 锁将新 compaction 条目发布到 published 快照，再广播 item/started 避免客户端读到旧快照。
         if let Some(event) = event {
@@ -97,8 +143,11 @@ pub(super) fn compaction_item(event: &Value) -> Option<Value> {
         "preTokens":event["preTokens"],"postTokens":event["postTokens"],"durationMs":event["durationMs"],
         "recordedAtMs":event["recordedAtMs"],"compactionDurationSource":event["compactionDurationSource"],
         "remoteInlineEvent":true,"remoteCompactionLifecycle":true});
-    crate::compaction_facts::set_model(&mut item, event["compactionModel"].as_str(),
-        event["compactionModelSource"].as_str().unwrap_or("native"));
+    crate::compaction_facts::set_model(
+        &mut item,
+        event["compactionModel"].as_str(),
+        event["compactionModelSource"].as_str().unwrap_or("native"),
+    );
     crate::compaction_facts::timing(&mut item);
     Some(item)
 }
@@ -110,26 +159,47 @@ pub(super) fn project_compactions(
     ended_anchors: &std::collections::HashSet<String>,
 ) {
     // 同一原生压缩从开始到结束复用条目 ID；等待受理不进入正文，中断/失败在重连后仍保留。
-    let owners = turns.iter().enumerate().flat_map(|(index, turn)| turn["items"].as_array()
-        .into_iter().flatten().filter_map(move |item| item["id"].as_str().map(|id| (id.to_owned(), index))))
+    let owners = turns
+        .iter()
+        .enumerate()
+        .flat_map(|(index, turn)| {
+            turn["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(move |item| item["id"].as_str().map(|id| (id.to_owned(), index)))
+        })
         .collect::<HashMap<_, _>>();
     let mut standalone = vec![];
     for event in events.iter().rev() {
         let Some(mut item) = compaction_item(event) else {
             continue;
         };
-        let existing = owners.get(item["id"].as_str().unwrap()).and_then(|turn| turns[*turn]["items"].as_array()?
-            .iter().position(|i| i["id"] == item["id"]).map(|index| (*turn, index)));
+        let existing = owners.get(item["id"].as_str().unwrap()).and_then(|turn| {
+            turns[*turn]["items"]
+                .as_array()?
+                .iter()
+                .position(|i| i["id"] == item["id"])
+                .map(|index| (*turn, index))
+        });
         if let Some((index, after)) = event["afterUuid"].as_str().and_then(|id| positions.get(id)) {
-            if !turns[*index]["items"].as_array().is_some_and(|items| items.iter().any(|i| i["id"] == *after)) {
+            if !turns[*index]["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i["id"] == *after))
+            {
                 continue;
             }
             // 完成边界保留原生统计，但仍落在开始时冻结的消息后；不能因回读到 boundary 改换轮次或位置。
             if let Some((turn, at)) = existing {
                 item = turns[turn]["items"].as_array_mut().unwrap().remove(at);
             }
-            set_compaction_anchor(&mut item, after,
-                event["afterUuid"].as_str().is_some_and(|id| ended_anchors.contains(id)));
+            set_compaction_anchor(
+                &mut item,
+                after,
+                event["afterUuid"]
+                    .as_str()
+                    .is_some_and(|id| ended_anchors.contains(id)),
+            );
             let items = turns[*index]["items"].as_array_mut().unwrap();
             let position = items
                 .iter()
@@ -203,8 +273,16 @@ impl Claude {
             return Err(error(409, "当前 Claude CLI 未提供此原生命令"));
         }
         // 只把本次已应用的切模绑定给本次命令；未单独指定时保存发出时的会话快照，标为推定。
-        let selected = c.compaction_model_restore.as_ref().filter(|r| Some(r.command_id.as_str()) == command_id);
-        let model = (name == "compact").then(|| selected.map(|r|r.compaction_model.as_str()).unwrap_or(c.model.as_str()))
+        let selected = c
+            .compaction_model_restore
+            .as_ref()
+            .filter(|r| Some(r.command_id.as_str()) == command_id);
+        let model = (name == "compact")
+            .then(|| {
+                selected
+                    .map(|r| r.compaction_model.as_str())
+                    .unwrap_or(c.model.as_str())
+            })
             .and_then(crate::compaction_facts::model);
         let result = process
             .control(
@@ -228,7 +306,9 @@ impl Claude {
         }
         // 回执只需要控制字段，不复制完整正文；受理不能替代原生开始或结束证据。
         let saved = self.saved.read_snapshot();
-        let current = saved.get(&c.id).filter(|c| !c.deleted)
+        let current = saved
+            .get(&c.id)
+            .filter(|c| !c.deleted)
             .ok_or_else(|| error(404, "Claude 会话不存在或已删除"))?;
         Ok(
             json!({"ok":true,"backend":"claude","threadId":c.id,"status":"created",
@@ -543,12 +623,17 @@ impl Claude {
             if let Ok(pref) = crate::instance_settings::compaction_model_preference(
                 &self.directory,
                 &c.config.instance_id(),
-            ) && pref.enabled && pref.model.is_some()
+            ) && pref.enabled
+                && pref.model.is_some()
             {
                 let original_model = c.model.clone();
                 let original_effort = c.effort.clone();
                 let cache_valid = pref.needs_cache_check(&original_model)
-                    && crate::session_metrics::cache_is_valid(&c.metrics(), &original_model, now_ms());
+                    && crate::session_metrics::cache_is_valid(
+                        &c.metrics(),
+                        &original_model,
+                        now_ms(),
+                    );
                 if let Some(target_model) =
                     crate::instance_settings::resolve_manual_compaction_model(
                         &pref,
@@ -704,21 +789,34 @@ mod tests {
     #[test]
     #[ignore = "显式提供 Elves 现有索引，仅回放指定测试 WSL 用户的压缩字段"]
     fn replays_test_wsl_compaction_controls() {
-        let path=std::env::var_os("ELVES_TEST_CLAUDE_CONTROLS").unwrap();
-        let root:Value=serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
-        let rows=&root["conversations"];
-        let mut counts=[0;4];
-        for c in rows.as_object().into_iter().flat_map(|s|s.values()).chain(rows.as_array().into_iter().flatten())
-            .filter(|c|c["config"]["distribution"]==TEST_WSL_DISTRIBUTION && c["config"]["user"]=="elves-test") {
-            for e in c["nativeControl"]["compactionEvents"].as_array().into_iter().flatten().filter(|e|e["status"]=="completed") {
-                let item=compaction_item(e).unwrap();
-                counts[0]+=1;
-                counts[1]+=usize::from(item["recordedAtMs"].is_u64());
-                counts[2]+=usize::from(item["compactionModel"].is_string());
-                counts[3]+=usize::from(item["durationMs"].is_u64());
+        let path = std::env::var_os("ELVES_TEST_CLAUDE_CONTROLS").unwrap();
+        let root: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        let rows = &root["conversations"];
+        let mut counts = [0; 4];
+        for c in rows
+            .as_object()
+            .into_iter()
+            .flat_map(|s| s.values())
+            .chain(rows.as_array().into_iter().flatten())
+            .filter(|c| {
+                c["config"]["distribution"] == TEST_WSL_DISTRIBUTION
+                    && c["config"]["user"] == "elves-test"
+            })
+        {
+            for e in c["nativeControl"]["compactionEvents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| e["status"] == "completed")
+            {
+                let item = compaction_item(e).unwrap();
+                counts[0] += 1;
+                counts[1] += usize::from(item["recordedAtMs"].is_u64());
+                counts[2] += usize::from(item["compactionModel"].is_string());
+                counts[3] += usize::from(item["durationMs"].is_u64());
             }
         }
-        assert!(counts[0]>0 && counts[0]==counts[1]);
+        assert!(counts[0] > 0 && counts[0] == counts[1]);
         eprintln!("测试 WSL 历史压缩条数/记录时间/型号/耗时：{counts:?}");
     }
 

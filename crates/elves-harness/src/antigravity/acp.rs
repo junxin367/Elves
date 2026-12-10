@@ -118,7 +118,10 @@ struct PendingReply {
 type ReplyEnvelope = (anyhow::Result<Value>, Option<OrderWait>);
 
 /// 把屏障帧排入通知队列并返回等待句柄；通知泵未挂载时返回 `None`（没有可等的顺序）。
-fn enqueue_order_marker(order: &OrderBarriers, updates: &mpsc::UnboundedSender<Value>) -> Option<OrderWait> {
+fn enqueue_order_marker(
+    order: &OrderBarriers,
+    updates: &mpsc::UnboundedSender<Value>,
+) -> Option<OrderWait> {
     order.issue().map(|(marker, wait)| {
         let _ = updates.send(marker);
         wait
@@ -231,7 +234,9 @@ impl SessionRouter {
         let expired: Vec<String> = self
             .early
             .iter()
-            .filter(|(_, (created, _))| now.saturating_duration_since(*created) >= EARLY_SESSION_TTL)
+            .filter(|(_, (created, _))| {
+                now.saturating_duration_since(*created) >= EARLY_SESSION_TTL
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for sid in expired {
@@ -294,9 +299,7 @@ impl SessionRouter {
     fn clear_elicitation(&mut self, id_key: &str) {
         let now_ms = crate::now_ms();
         let removed_legacy = self.legacy_elicitations.remove(id_key);
-        if removed_legacy
-            && let Some(route) = &self.legacy
-        {
+        if removed_legacy && let Some(route) = &self.legacy {
             route.last_activity_ms.store(now_ms, Ordering::Relaxed);
         }
         if let Some(owner) = self.request_owners.remove(id_key) {
@@ -534,8 +537,7 @@ impl AcpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let (client, _) =
-            Self::spawn_command_inner(command, Some(lease), host_id, false).await?;
+        let (client, _) = Self::spawn_command_inner(command, Some(lease), host_id, false).await?;
         Ok(client)
     }
 
@@ -646,7 +648,8 @@ impl AcpClient {
         auto_compact_override: Option<&str>,
         wsl_conn_id: Option<&str>,
     ) -> anyhow::Result<Command> {
-        let verified_data_dir = app_data_dir.filter(|dir| super::local_store::valid_app_data_dir(dir));
+        let verified_data_dir =
+            app_data_dir.filter(|dir| super::local_store::valid_app_data_dir(dir));
         let command = if config.is_local() {
             let mut cmd = crate::process::hidden_tokio_command(&config.executable);
             cmd.env(
@@ -710,7 +713,9 @@ impl AcpClient {
 
     /// 仅测试用：用夹具命令代替真实 agy，不登记更新租约（旧单会话通道模式）。
     #[cfg(test)]
-    pub(crate) async fn spawn_command(command: Command) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
+    pub(crate) async fn spawn_command(
+        command: Command,
+    ) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
         Self::spawn_command_leased(command, None).await
     }
 
@@ -729,7 +734,10 @@ impl AcpClient {
     ) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
         let host_id = uuid::Uuid::new_v4().to_string();
         let (client, channels) = Self::spawn_command_inner(command, lease, host_id, true).await?;
-        Ok((client, channels.expect("legacy spawn always returns channels")))
+        Ok((
+            client,
+            channels.expect("legacy spawn always returns channels"),
+        ))
     }
 
     async fn spawn_command_inner(
@@ -754,8 +762,14 @@ impl AcpClient {
         let os_pid = child.id();
         let tree = Arc::new(ProcessTree::attach(&child));
         let stdin = child.stdin.take().context("Antigravity ACP stdin 不可用")?;
-        let stdout = child.stdout.take().context("Antigravity ACP stdout 不可用")?;
-        let stderr = child.stderr.take().context("Antigravity ACP stderr 不可用")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("Antigravity ACP stdout 不可用")?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("Antigravity ACP stderr 不可用")?;
         let child = Arc::new(Mutex::new(Some(child)));
 
         let (writer, writer_task) = spawn_writer(stdin, WRITE_TIMEOUT);
@@ -862,7 +876,10 @@ impl AcpClient {
                     }
                     drop(r);
                     drop(waiters);
-                    break (String::from("Antigravity 实例尚未登录，已停止等待交互式 OAuth"), true);
+                    break (
+                        String::from("Antigravity 实例尚未登录，已停止等待交互式 OAuth"),
+                        true,
+                    );
                 }
                 let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
@@ -990,10 +1007,7 @@ impl AcpClient {
                         if let Some(sid) = reply.ordered_session.as_deref() {
                             r.touch_session(sid, now_ms);
                         }
-                        r.issue_barrier_for(
-                            reply.ordered_legacy,
-                            reply.ordered_session.as_deref(),
-                        )
+                        r.issue_barrier_for(reply.ordered_legacy, reply.ordered_session.as_deref())
                     };
                     let result = if let Some(error) = frame.get("error").filter(|v| !v.is_null()) {
                         let code = error["code"].as_i64().unwrap_or(-32603);
@@ -1052,11 +1066,11 @@ impl AcpClient {
                 for (_, reply) in waiters.drain() {
                     // 断开前已读到的通知还在队列里，合成的 503 也要排在它们之后，否则轮次会先以错误收尾，
                     // 随后才处理的文字帧落成已结束轮次之后的新消息。此处各路由发送端仍存活，屏障帧排在已入队帧之后。
-                    let order = r.issue_barrier_for(
-                        reply.ordered_legacy,
-                        reply.ordered_session.as_deref(),
-                    );
-                    let _ = reply.tx.send((Err(ApiError::new(503, detail.clone()).into()), order));
+                    let order =
+                        r.issue_barrier_for(reply.ordered_legacy, reply.ordered_session.as_deref());
+                    let _ = reply
+                        .tx
+                        .send((Err(ApiError::new(503, detail.clone()).into()), order));
                 }
                 // 标记路由已关闭并释放所有会话路由发送端，防止迟到的 attach_session 形成强引用环。
                 r.closed = true;
@@ -1434,11 +1448,16 @@ impl AcpClient {
         params: Value,
         timeout: Option<Duration>,
     ) -> anyhow::Result<Value> {
-        self.request_observing_write(method, params, timeout, None).await
+        self.request_observing_write(method, params, timeout, None)
+            .await
     }
 
     async fn request_observing_write(
-        &self, method: &str, params: Value, timeout: Option<Duration>, written: Option<oneshot::Sender<()>>,
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+        written: Option<oneshot::Sender<()>>,
     ) -> anyhow::Result<Value> {
         let req_session_id = params
             .get("sessionId")
@@ -1455,10 +1474,11 @@ impl AcpClient {
                 r.has_pending_elicitation_for(req_session_id.as_deref())
             };
             if blocked {
-                return Err(
-                    ApiError::new(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单")
-                        .into(),
-                );
+                return Err(ApiError::new(
+                    409,
+                    "Antigravity 正在等待问题答复，请先回答或取消当前表单",
+                )
+                .into());
             }
         }
         let _in_flight_guard = req_session_id
@@ -1488,7 +1508,10 @@ impl AcpClient {
         if let Err(error) = self.write_frame(&frame).await {
             if method == "session/prompt" {
                 crate::send_timing::record_stage("agyPromptWriteMs", write_started.elapsed());
-                crate::send_timing::checkpoint("agy_prompt_written", json!({"rpcId":id,"ok":false}));
+                crate::send_timing::checkpoint(
+                    "agy_prompt_written",
+                    json!({"rpcId":id,"ok":false}),
+                );
             }
             return Err(error);
         }
@@ -1498,7 +1521,9 @@ impl AcpClient {
             crate::send_timing::checkpoint("agy_prompt_written", json!({"rpcId":id,"ok":true}));
         }
         // 仅允许开始核对本次写入后的转录；写入本身不是接收回执。
-        if let Some(written) = written { let _ = written.send(()); }
+        if let Some(written) = written {
+            let _ = written.send(());
+        }
         let reply = match timeout {
             Some(duration) => match tokio::time::timeout(duration, rx).await {
                 Ok(received) => received,
@@ -1529,7 +1554,9 @@ impl AcpClient {
                 }
                 result.map_err(Into::into)
             }
-            Err(_) => Err(ApiError::new(503, format!("Antigravity ACP 连接已中断（{method}）")).into()),
+            Err(_) => {
+                Err(ApiError::new(503, format!("Antigravity ACP 连接已中断（{method}）")).into())
+            }
         }
     }
 
@@ -1655,7 +1682,10 @@ impl AcpClient {
     }
 
     fn attach_system_prompt_append(params: &mut Value, system_prompt_append: Option<&str>) {
-        if let Some(append) = system_prompt_append.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(append) = system_prompt_append
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             // 官方 agy acp 1.5.25+ 仅在连接级 session/fork、session/resume、session/load 接受此扩展字段，
             // 且不落盘到 conversations/<id>.db；因此侧边会话每次创建与恢复都必须透传，维持任务边界约束。
             let meta = params
@@ -1799,26 +1829,32 @@ impl AcpClient {
         session_id: &str,
         prompt: Vec<Value>,
     ) -> anyhow::Result<Value> {
-        self.session_prompt_observing_write(session_id, prompt, None).await
+        self.session_prompt_observing_write(session_id, prompt, None)
+            .await
     }
 
     pub(super) async fn session_prompt_observing_write(
-        &self, session_id: &str, prompt: Vec<Value>, written: Option<oneshot::Sender<()>>,
+        &self,
+        session_id: &str,
+        prompt: Vec<Value>,
+        written: Option<oneshot::Sender<()>>,
     ) -> anyhow::Result<Value> {
         if let Some(timing) = crate::send_timing::current() {
             timing.set_native_session_id(session_id);
             timing.mark_dispatched();
             timing.checkpoint("agy_prompt_dispatched", json!({}));
         }
-        let result = self.request_observing_write(
-            "session/prompt",
-            json!({
-                "sessionId": session_id,
-                "prompt": prompt,
-            }),
-            None, written,
-        )
-        .await;
+        let result = self
+            .request_observing_write(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": prompt,
+                }),
+                None,
+                written,
+            )
+            .await;
         crate::send_timing::checkpoint("agy_prompt_completed", json!({"ok":result.is_ok()}));
         // 写入后连接中断不能等同于未发送。保留未知回执，阻止队列自动重发同一消息。
         result.map_err(map_mutating_rpc_error)
@@ -1908,8 +1944,13 @@ pub(crate) fn map_acp_rpc_error(code: i64, message: &str, data: Option<&Value>) 
             data.as_str(),
             data.get("message").and_then(Value::as_str),
             data.get("details").and_then(Value::as_str),
-            data.get("error").and_then(|error| error.get("message")).and_then(Value::as_str),
-        ].into_iter().flatten() {
+            data.get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if detail != message && !native_details.iter().any(|known| known == detail) {
                 native_details.push(detail.to_owned());
             }
@@ -1941,8 +1982,8 @@ pub(super) fn turn_error(failure: &anyhow::Error) -> Value {
             value["nativeDetails"] = json!(native.native_details);
         }
         value["code"] = json!(native.code);
-        let is_backend_auth = native.api.is_backend_auth_required()
-            || native.upstream_status_code == Some(401);
+        let is_backend_auth =
+            native.api.is_backend_auth_required() || native.upstream_status_code == Some(401);
         if is_backend_auth {
             value["backendAuthRequired"] = json!(true);
         }
@@ -1978,11 +2019,12 @@ pub(super) fn turn_error(failure: &anyhow::Error) -> Value {
 }
 
 pub(super) fn needs_login(failure: &anyhow::Error) -> bool {
-    failure.downcast_ref::<AcpRpcFailure>().is_some_and(|e| {
-        e.api.is_backend_auth_required() || e.upstream_status_code == Some(401)
-    }) || failure
-        .downcast_ref::<ApiError>()
-        .is_some_and(ApiError::is_backend_auth_required)
+    failure
+        .downcast_ref::<AcpRpcFailure>()
+        .is_some_and(|e| e.api.is_backend_auth_required() || e.upstream_status_code == Some(401))
+        || failure
+            .downcast_ref::<ApiError>()
+            .is_some_and(ApiError::is_backend_auth_required)
 }
 
 /// 识别本机 ACP RPC 超时（仅匹配 `request_with_timeout` 产生的本地 504，不误匹配上游 `AcpRpcFailure` 504），

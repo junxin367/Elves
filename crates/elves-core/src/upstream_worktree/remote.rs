@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::process::hidden_command;
 use super::defaults::{default_remote_name, refs_from_output, worktree_branches_from_output};
 use super::git::{qualified_remote_ref, source_ref, string_field};
 use super::types::{
@@ -10,6 +9,7 @@ use super::types::{
     UpstreamWorktreeError, UpstreamWorktreeRequest, UpstreamWorktreeResult,
     UpstreamWorktreeSourceRequest,
 };
+use crate::process::hidden_command;
 use crate::remote_ssh::{SshTarget, resolve_ssh_target_for_host_id};
 
 pub fn codex_global_state_path() -> PathBuf {

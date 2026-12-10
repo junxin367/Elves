@@ -76,7 +76,10 @@ pub(super) fn side_permissions(response: &Value) -> anyhow::Result<Value> {
     Ok(permissions)
 }
 
-pub(super) fn apply_side_fork_permissions(params: &mut Value, permissions: &Value) -> anyhow::Result<()> {
+pub(super) fn apply_side_fork_permissions(
+    params: &mut Value,
+    permissions: &Value,
+) -> anyhow::Result<()> {
     if !(permissions["approvalPolicy"].is_string() || permissions["approvalPolicy"].is_object())
         || !permissions["approvalsReviewer"].is_string()
     {
@@ -174,7 +177,13 @@ mod tests {
     #[test]
     fn harness_service_side_naming_remembers_first_accepted_text_without_history() {
         let mut side = side();
-        for text in ["", "  ", "/compact 保留任务", "/status", "Side conversation boundary.\nparent"] {
+        for text in [
+            "",
+            "  ",
+            "/compact 保留任务",
+            "/status",
+            "Side conversation boundary.\nparent",
+        ] {
             side.accept_naming_input(text);
         }
         assert!(side.naming_prompt.is_none());
@@ -186,8 +195,18 @@ mod tests {
         assert!(side.turns.is_empty(), "保存命名输入不能伪造会话正文");
         assert_eq!(initial["eligible"], true);
         assert_eq!(initial["titleSource"], "default");
-        assert_eq!(initial["firstUserMessage"].as_str().unwrap().chars().count(), 2000);
-        assert_eq!(initial["title"], crate::conversation_naming::side_title_from_message(&prompt));
+        assert_eq!(
+            initial["firstUserMessage"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            2000
+        );
+        assert_eq!(
+            initial["title"],
+            crate::conversation_naming::side_title_from_message(&prompt)
+        );
 
         side.accept_naming_input("后续文字不能替换首次命名输入");
         side.observe(&json!({"method":"turn/started","params":{"turn":{
@@ -199,13 +218,20 @@ mod tests {
     #[test]
     fn harness_service_side_naming_finds_text_after_image_only_turns() {
         let mut side = side();
-        side.turns = (0..9).map(|index| json!({"id":index.to_string(),"items":[
-            {"type":"userMessage","content":[{"type":"image","url":"image"}]}
-        ]})).collect();
+        side.turns = (0..9)
+            .map(|index| {
+                json!({"id":index.to_string(),"items":[
+                    {"type":"userMessage","content":[{"type":"image","url":"image"}]}
+                ]})
+            })
+            .collect();
         side.turns.push(json!({"id":"text","items":[
             {"type":"userMessage","text":"图片之后的首条有效文字"}
         ]}));
-        assert_eq!(side.naming_context(true).unwrap()["firstUserMessage"], "图片之后的首条有效文字");
+        assert_eq!(
+            side.naming_context(true).unwrap()["firstUserMessage"],
+            "图片之后的首条有效文字"
+        );
     }
 
     #[test]
@@ -214,11 +240,22 @@ mod tests {
         side.observe(&json!({"method":"turn/started","params":{"turn":{
             "id":"large-turn","status":"inProgress","items":[]}}}));
         let text = "x".repeat(17 * 1024 * 1024);
-        side.observe(&json!({"method":"item/completed","params":{"turnId":"large-turn",
-            "item":{"id":"large-output","type":"agentMessage","text":text}}}));
-        assert!(!side.incomplete, "用户已移除正文容量兜底，超过旧 16 MiB 不应阻断会话");
+        side.observe(
+            &json!({"method":"item/completed","params":{"turnId":"large-turn",
+            "item":{"id":"large-output","type":"agentMessage","text":text}}}),
+        );
+        assert!(
+            !side.incomplete,
+            "用户已移除正文容量兜底，超过旧 16 MiB 不应阻断会话"
+        );
         let history = side.history(&json!({"threadId":"side"})).unwrap();
-        assert_eq!(history["data"][0]["items"][0]["text"].as_str().unwrap().len(), 17 * 1024 * 1024);
+        assert_eq!(
+            history["data"][0]["items"][0]["text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            17 * 1024 * 1024
+        );
     }
 
     #[test]
@@ -308,11 +345,16 @@ mod tests {
         side.observe(&json!({"method":"turn/started","params":{"turn":{
             "id":"turn","startedAt":1,"status":"inProgress","items":[
                 {"id":"input","type":"userMessage","content":[{"type":"text","text":"侧边输入"}]}]}}}));
-        let usage = |turn_id, cumulative| json!({"method":"thread/tokenUsage/updated","emittedAtMs":3000,
+        let usage = |turn_id, cumulative| {
+            json!({"method":"thread/tokenUsage/updated","emittedAtMs":3000,
             "params":{"turnId":turn_id,"tokenUsage":{"total":{"totalTokens":cumulative},"last":{
-                "inputTokens":100,"cachedInputTokens":20,"outputTokens":40,"totalTokens":140}}}});
+                "inputTokens":100,"cachedInputTokens":20,"outputTokens":40,"totalTokens":140}}}})
+        };
         side.observe(&usage("turn", 1000));
-        assert!(side.metrics.value(&side.turns, None).is_null(), "首个模型输出之前不累计 fork 继承快照");
+        assert!(
+            side.metrics.value(&side.turns, None).is_null(),
+            "首个模型输出之前不累计 fork 继承快照"
+        );
         side.observe(&json!({"method":"item/completed","params":{"turnId":"turn",
             "item":{"id":"reply","type":"agentMessage","text":"侧边回复"}}}));
         side.observe(&usage("other-turn", 1140));
@@ -324,7 +366,13 @@ mod tests {
         assert_eq!(metrics["source"], "codex-side");
         assert_eq!(metrics["totalTokens"], 140);
         assert_eq!(metrics["steps"], 1);
-        assert!(!side.history(&json!({"threadId":"side"})).unwrap().to_string().contains("totalTokens"));
+        assert!(
+            !side
+                .history(&json!({"threadId":"side"}))
+                .unwrap()
+                .to_string()
+                .contains("totalTokens")
+        );
         side.expire();
         let retained = side.metrics.value(&side.turns, None);
         assert_eq!(retained["totalTokens"], 140);
@@ -552,7 +600,10 @@ mod tests {
             }
         }));
         let m_after_cp2 = side.metrics.value(&side.turns, None);
-        assert_eq!(m_after_cp2["turnId"], "turn-2", "纯压缩轮不得覆写聊天轮 round");
+        assert_eq!(
+            m_after_cp2["turnId"], "turn-2",
+            "纯压缩轮不得覆写聊天轮 round"
+        );
         assert_eq!(m_after_cp2["totalTokens"], 2070);
 
         // 5. turn-2 完成并立即排队切入 turn-3 后，turn-3 尚无 tokenUsage 时 turn-2 的迟到帧应补全 turn-2 明细；
@@ -583,7 +634,10 @@ mod tests {
         }));
         let m2_before_t3 = side.metrics.value(&side.turns, None);
         assert_eq!(m2_before_t3["turnId"], "turn-2");
-        assert_eq!(m2_before_t3["turnTokens"], 630, "新轮尚无用量时上一轮迟到步须补全本轮明细");
+        assert_eq!(
+            m2_before_t3["turnTokens"], 630,
+            "新轮尚无用量时上一轮迟到步须补全本轮明细"
+        );
         assert_eq!(m2_before_t3["totalTokens"], 2200);
         side.observe(&json!({
             "method": "thread/tokenUsage/updated",
@@ -642,7 +696,10 @@ mod tests {
             }
         }));
         let m4 = side.metrics.value(&side.turns, None);
-        assert_eq!(m4["turnId"], "retry-4", "无 userMessage 的重试轮含模型输出时不得被误判为纯压缩轮");
+        assert_eq!(
+            m4["turnId"], "retry-4",
+            "无 userMessage 的重试轮含模型输出时不得被误判为纯压缩轮"
+        );
         assert_eq!(m4["turnTokens"], 300);
         assert_eq!(m4["totalTokens"], 2970);
     }
@@ -671,9 +728,9 @@ impl SideThread {
 
     fn naming_context(&self, initial: bool) -> anyhow::Result<Value> {
         let first = if initial {
-            self.naming_prompt.clone().or_else(|| {
-                crate::conversation_naming::first_side_user_message(&self.turns)
-            })
+            self.naming_prompt
+                .clone()
+                .or_else(|| crate::conversation_naming::first_side_user_message(&self.turns))
         } else {
             None
         };
@@ -830,7 +887,12 @@ impl SideThread {
     }
 
     fn record_compaction_turn(&mut self, id: &str) {
-        if id.is_empty() || self.standalone_compaction_turns.iter().any(|seen| seen == id) {
+        if id.is_empty()
+            || self
+                .standalone_compaction_turns
+                .iter()
+                .any(|seen| seen == id)
+        {
             return;
         }
         if self.standalone_compaction_turns.len() >= 128 {
@@ -843,7 +905,11 @@ impl SideThread {
         let Some(turn_id) = turn["id"].as_str().filter(|id| !id.is_empty()) else {
             return false;
         };
-        if !self.standalone_compaction_turns.iter().any(|seen| seen == turn_id) {
+        if !self
+            .standalone_compaction_turns
+            .iter()
+            .any(|seen| seen == turn_id)
+        {
             return false;
         }
         // 对齐 side_settings.rs：仅当轮次内不含任何非 contextCompaction 条目时才视作纯压缩轮；
@@ -909,7 +975,10 @@ impl SideThread {
             // 独立 /compact（未进 turns）以及新版 Codex 仅含 contextCompaction 的纯压缩轮次
             // 统一路由至 observe_standalone_compaction，避免覆写聊天轮 round 或因缺 has_model_output 丢弃。
             let is_compaction_only_turn = !turn_id.is_empty()
-                && self.standalone_compaction_turns.iter().any(|seen| seen == turn_id)
+                && self
+                    .standalone_compaction_turns
+                    .iter()
+                    .any(|seen| seen == turn_id)
                 && matched_turn.is_none_or(|(_, turn)| self.is_turn_compaction_only(turn));
             if is_compaction_only_turn {
                 self.metrics
@@ -924,7 +993,9 @@ impl SideThread {
             }) else {
                 return;
             };
-            let Some(id) = turn["id"].as_str() else { return; };
+            let Some(id) = turn["id"].as_str() else {
+                return;
+            };
             // 首次通知可能仅复述 fork 带入的用量。等侧边收到模型条目，不能把刚写入的用户消息当作模型输出。
             let has_model_output = turn["items"].as_array().into_iter().flatten().any(|item| {
                 matches!(
@@ -952,10 +1023,7 @@ impl SideThread {
             let superseded_by_newer_chat_turn = self.turns[turn_idx + 1..]
                 .iter()
                 .any(|later| !self.is_turn_compaction_only(later))
-                && self
-                    .metrics
-                    .current_round_id()
-                    .is_some_and(|rid| rid != id);
+                && self.metrics.current_round_id().is_some_and(|rid| rid != id);
             if superseded_by_newer_chat_turn {
                 self.metrics
                     .observe_late_turn_usage(&usage, model, observed_at, has_model_output);
@@ -1023,7 +1091,9 @@ impl SideThread {
                         matched_latest = idx + 1 == self.turns.len();
                     }
                     let thread_id = self.metadata["id"].as_str().unwrap_or("").to_owned();
-                    let paused = self.queue.pause_queue_on_terminal_error(&thread_id, turn_id);
+                    let paused = self
+                        .queue
+                        .pause_queue_on_terminal_error(&thread_id, turn_id);
                     if paused {
                         self.queue_revision += 1;
                     }
@@ -1356,7 +1426,11 @@ impl CodexHarness {
         Ok(json!({"ok":true,"thread":thread,"nativeBridge":"harness"}))
     }
 
-    pub(super) async fn side_naming_context(&self, id: &str, initial: bool) -> anyhow::Result<Value> {
+    pub(super) async fn side_naming_context(
+        &self,
+        id: &str,
+        initial: bool,
+    ) -> anyhow::Result<Value> {
         let projection = self.projection.read().await;
         let side = projection
             .sides
@@ -1407,16 +1481,18 @@ impl CodexHarness {
             .iter()
             .filter_map(|row| row["id"].as_str().map(str::to_owned))
             .collect();
-        let ownership = self.runtime.external_thread_writers(
-            persistent_ids.clone(),
-            &owned,
-        ).await.unwrap_or_default();
-        let background_tasks = self
-            .sidebar_background_tasks(&persistent_ids, &owned)
-            .await;
+        let ownership = self
+            .runtime
+            .external_thread_writers(persistent_ids.clone(), &owned)
+            .await
+            .unwrap_or_default();
+        let background_tasks = self.sidebar_background_tasks(&persistent_ids, &owned).await;
         related["sideThreadsComplete"] = json!(persistent_errors.is_empty());
-        related["sideThreadsError"] = if persistent_errors.is_empty() { Value::Null }
-            else { json!(persistent_errors.join("；")) };
+        related["sideThreadsError"] = if persistent_errors.is_empty() {
+            Value::Null
+        } else {
+            json!(persistent_errors.join("；"))
+        };
         let projection = self.projection.read().await;
         let mut rows = Vec::new();
         for detail in &persistent_views {
@@ -1434,8 +1510,14 @@ impl CodexHarness {
             for key in ["status", "priority", "lastTurnOutcome"] {
                 row[key] = detail[key].clone();
             }
-            row["requests"] = json!(detail["requests"].as_array().into_iter().flatten()
-                .map(|request| json!({"method":request["method"]})).collect::<Vec<_>>());
+            row["requests"] = json!(
+                detail["requests"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|request| json!({"method":request["method"]}))
+                    .collect::<Vec<_>>()
+            );
         }
         for (id, side) in &projection.sides.threads {
             if side.parent != parent || side.closed {
@@ -1452,8 +1534,14 @@ impl CodexHarness {
             for key in ["status", "priority", "lastTurnOutcome"] {
                 row[key] = detail[key].clone();
             }
-            row["requests"] = json!(detail["requests"].as_array().into_iter().flatten()
-                .map(|request| json!({"method":request["method"]})).collect::<Vec<_>>());
+            row["requests"] = json!(
+                detail["requests"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|request| json!({"method":request["method"]}))
+                    .collect::<Vec<_>>()
+            );
         }
         rows.sort_by_key(|row| row["createdAtMs"].as_u64().unwrap_or(0));
         related["sideThreads"] = json!(rows);
@@ -1483,7 +1571,10 @@ impl CodexHarness {
         if persistent {
             self.require_persistent_sides().await?;
             if identity["thread"].get("attachedToThreadId").is_none() {
-                return Err(error(409, "当前原生引擎未返回侧边关联字段，持久侧边未创建；请升级独立 Codex CLI"));
+                return Err(error(
+                    409,
+                    "当前原生引擎未返回侧边关联字段，持久侧边未创建；请升级独立 Codex CLI",
+                ));
             }
         }
         let collaboration_mode = self
@@ -1679,9 +1770,11 @@ impl CodexHarness {
         };
         let mut projection = self.projection.write().await;
         if projection.generation != connection.generation {
-            return Err(ApiError::new(503, "创建侧边会话期间服务连接已变化，请查询原回执")
-                .with_outcome_unknown(true)
-                .into());
+            return Err(
+                ApiError::new(503, "创建侧边会话期间服务连接已变化，请查询原回执")
+                    .with_outcome_unknown(true)
+                    .into(),
+            );
         }
         // 只清理已关闭的旧身份记录；过期侧边保留已取得的正文，用户明确关闭时才释放。
         if projection.sides.threads.len() >= 512 {
@@ -1702,7 +1795,10 @@ impl CodexHarness {
             .lock()
             .await
             .insert(id.clone(), connection.generation.clone());
-        self.side_idle.lock().await.loaded(&id, &connection.generation, true);
+        self.side_idle
+            .lock()
+            .await
+            .loaded(&id, &connection.generation, true);
         Ok(json!({"ok":true,"threadId":id,"parentThreadId":parent,"thread":view}))
     }
 
@@ -1759,8 +1855,8 @@ impl CodexHarness {
             "send" => self.send_side(id, payload, authorization).await,
             "retryTurn" => self.retry_side(id, payload, authorization).await,
             "rename" => self.rename_side(id, payload, authorization).await,
-            "removeQueued" | "pauseQueued" | "resumeQueued" | "reorderQueued" | "beginQueuedEdit" | "editQueued"
-            | "cancelQueuedEdit" | "dismissQueuedEdit" => {
+            "removeQueued" | "pauseQueued" | "resumeQueued" | "reorderQueued"
+            | "beginQueuedEdit" | "editQueued" | "cancelQueuedEdit" | "dismissQueuedEdit" => {
                 if self
                     .projection
                     .read()
@@ -1911,7 +2007,10 @@ impl CodexHarness {
                 return Err(error(409, "当前会话正在执行或压缩，请等待结束后再重试"));
             }
             if !projection.requests_for(id).is_empty() {
-                return Err(error(409, "当前会话存在待处理的审批或提问，请先处理后再重试"));
+                return Err(error(
+                    409,
+                    "当前会话存在待处理的审批或提问，请先处理后再重试",
+                ));
             }
             let side = projection
                 .sides
@@ -2032,7 +2131,10 @@ impl CodexHarness {
             return Err(error(410, "侧边会话已关闭，不能修改名称"));
         }
         let current = side.metadata["name"].as_str().unwrap_or("").to_owned();
-        if expected.as_deref().is_some_and(|expected| expected != current) {
+        if expected
+            .as_deref()
+            .is_some_and(|expected| expected != current)
+        {
             return Err(error(409, "会话名称已变化，已丢弃自动命名结果"));
         }
         permit.commit(|| {
@@ -2217,9 +2319,10 @@ impl CodexHarness {
             .queues
             .get(id)
             .is_some_and(|queue| super::store::has_unconfirmed_message(queue))
-            || side.sent.values().any(|(_, result)| {
-                crate::service_transport::is_unconfirmed_side_receipt(result)
-            })
+            || side
+                .sent
+                .values()
+                .any(|(_, result)| crate::service_transport::is_unconfirmed_side_receipt(result))
         {
             return Err(error(409, "请先核对尚未确认的消息"));
         }
@@ -2268,8 +2371,9 @@ impl CodexHarness {
                 return Err(error(410, "侧边会话已过期，不能恢复或重新执行"));
             }
             if let Some((hash, result)) = side.sent.get(client) {
-                let is_own_placeholder =
-                    reserved_sending && result["deliveryState"] == "sending" && hash == &fingerprint;
+                let is_own_placeholder = reserved_sending
+                    && result["deliveryState"] == "sending"
+                    && hash == &fingerprint;
                 if !is_own_placeholder {
                     if hash != &fingerprint {
                         return Err(error(409, "消息标识已用于其他内容"));
@@ -2651,7 +2755,11 @@ impl CodexHarness {
             sent.1 = result.clone();
         }
         // 首条已接受的有效文字取 15 个 Unicode 码点；含引用时取纯提问（空正文回退首条引用摘要），仅在送达确认后登记。
-        side.accept_naming_input(crate::queue_input::title_prompt(payload).as_str().unwrap_or(""));
+        side.accept_naming_input(
+            crate::queue_input::title_prompt(payload)
+                .as_str()
+                .unwrap_or(""),
+        );
         if active.is_none() {
             for key in ["model", "reasoningEffort", "serviceTier"] {
                 if payload[key].is_string() {
@@ -2735,9 +2843,10 @@ impl CodexHarness {
             .queues
             .get(id)
             .is_some_and(|queue| super::store::has_unconfirmed_message(queue))
-            || side.sent.values().any(|(_, result)| {
-                crate::service_transport::is_unconfirmed_side_receipt(result)
-            })
+            || side
+                .sent
+                .values()
+                .any(|(_, result)| crate::service_transport::is_unconfirmed_side_receipt(result))
         {
             return if manual {
                 Err(error(409, "请先核对尚未确认的消息"))

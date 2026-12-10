@@ -1019,7 +1019,10 @@ mod tests {
             thread_count: threads,
         };
         // 干净刚启动的 codex.exe（仅带 1 个 conhost.exe）：必须计为 0，避免空转重启。
-        let clean = vec![proc(100, 1, "codex.exe", 8), proc(101, 100, "conhost.exe", 2)];
+        let clean = vec![
+            proc(100, 1, "codex.exe", 8),
+            proc(101, 100, "conhost.exe", 2),
+        ];
         assert_eq!(count_non_conhost_descendants(100, &clean), 0);
 
         // 挂有嵌套 MCP 树（codex -> cmd -> node -> cmd -> node，附带各自的 conhost 与已退出僵尸壳）：只统计存活非 conhost 后代。

@@ -876,12 +876,24 @@ mod tests {
 
     #[test]
     fn terminal_error_classification_accepts_camel_and_snake_case_and_ignores_retries() {
-        assert!(!native_terminal_error(&json!({"willRetry":true,"message":"Reconnecting 1/5"})));
-        assert!(!native_terminal_error(&json!({"will_retry":true,"message":"Reconnecting 1/5"})));
-        assert!(!native_terminal_error(&json!({"codexErrorInfo":"activeTurnNotSteerable"})));
-        assert!(!native_terminal_error(&json!({"codexErrorInfo":"threadRollbackFailed"})));
-        assert!(native_terminal_error(&json!({"willRetry":false,"codexErrorInfo":"usageLimitExceeded","message":"limit"})));
-        assert!(native_terminal_error(&json!({"message":"generic terminal failure"})));
+        assert!(!native_terminal_error(
+            &json!({"willRetry":true,"message":"Reconnecting 1/5"})
+        ));
+        assert!(!native_terminal_error(
+            &json!({"will_retry":true,"message":"Reconnecting 1/5"})
+        ));
+        assert!(!native_terminal_error(
+            &json!({"codexErrorInfo":"activeTurnNotSteerable"})
+        ));
+        assert!(!native_terminal_error(
+            &json!({"codexErrorInfo":"threadRollbackFailed"})
+        ));
+        assert!(native_terminal_error(
+            &json!({"willRetry":false,"codexErrorInfo":"usageLimitExceeded","message":"limit"})
+        ));
+        assert!(native_terminal_error(
+            &json!({"message":"generic terminal failure"})
+        ));
     }
 
     #[test]
@@ -1051,7 +1063,9 @@ mod tests {
 
         // recovering 门禁即使仅包含已系统暂停项，pause_queue 将门禁切往 paused 并补全原因时也须返回 true 触发广播，再次同原因调用幂等返回 false。
         let mut gate_only = Data::default();
-        gate_only.queues.insert("thread-gate".into(), vec![make("m0", "paused", false)]);
+        gate_only
+            .queues
+            .insert("thread-gate".into(), vec![make("m0", "paused", false)]);
         gate_only.queue_gates.insert(
             "thread-gate".into(),
             QueueGate {

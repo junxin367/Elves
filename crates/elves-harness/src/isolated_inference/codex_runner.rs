@@ -85,9 +85,7 @@ fn auth_json_has_rotatable_oauth(bytes: &[u8]) -> bool {
 }
 
 fn expand_tilde_path(raw: &str) -> PathBuf {
-    if let Some(rest) = raw
-        .strip_prefix("~/")
-        .or_else(|| raw.strip_prefix(r"~\"))
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix(r"~\"))
         && let Some(base) = directories::BaseDirs::new()
     {
         return base.home_dir().join(rest);
@@ -126,7 +124,10 @@ pub(crate) fn prepare_codex_home(
     if !is_regular_file(&source_auth) {
         // 用户要求不得提取/伪造 OS Keyring 凭据；无 auth.json（Keyring-only 登录）时保留源 CODEX_HOME，
         // 依靠独立空 cwd、全层 MCP 禁用与加固 thread/start 参数执行隔离。
-        return Ok((source_home.to_path_buf(), IsolationMode::CodexKeyringFallback));
+        return Ok((
+            source_home.to_path_buf(),
+            IsolationMode::CodexKeyringFallback,
+        ));
     }
 
     let auth_bytes = std::fs::read(&source_auth)
@@ -134,7 +135,10 @@ pub(crate) fn prepare_codex_home(
     if auth_json_has_rotatable_oauth(&auth_bytes) {
         // ChatGPT OAuth 刷新令牌为单次轮换：保留主 CODEX_HOME 让 Codex 原生原子回写主 auth.json，
         // 避免临时目录销毁丢失新 refresh_token 导致主会话掉登。
-        return Ok((source_home.to_path_buf(), IsolationMode::CodexKeyringFallback));
+        return Ok((
+            source_home.to_path_buf(),
+            IsolationMode::CodexKeyringFallback,
+        ));
     }
 
     let source_config = source_home.join("config.toml");
@@ -142,7 +146,10 @@ pub(crate) fn prepare_codex_home(
         SourceFileKind::Missing => String::new(),
         SourceFileKind::Unsupported => {
             // 符号链接或非常规文件绝不静默当作空配置（避免丢失自定义 model_provider/base_url 误发默认 OpenAI）。
-            return Ok((source_home.to_path_buf(), IsolationMode::CodexKeyringFallback));
+            return Ok((
+                source_home.to_path_buf(),
+                IsolationMode::CodexKeyringFallback,
+            ));
         }
         SourceFileKind::Regular => std::fs::read_to_string(&source_config)
             .with_context(|| format!("读取 Codex config.toml 失败：{}", source_config.display()))?,
@@ -158,7 +165,10 @@ pub(crate) fn prepare_codex_home(
             .is_some_and(|store| store.trim().eq_ignore_ascii_case("keyring"))
         {
             // 用户显式启用 OS Keyring 存储时，不能拿磁盘残留的旧 auth.json 强制切回 file 模式。
-            return Ok((source_home.to_path_buf(), IsolationMode::CodexKeyringFallback));
+            return Ok((
+                source_home.to_path_buf(),
+                IsolationMode::CodexKeyringFallback,
+            ));
         }
     }
 
@@ -210,7 +220,10 @@ pub(crate) fn build_minimal_codex_config(
         toml::Value::String("file".to_owned()),
     );
 
-    if let Some(catalog) = source.get("model_catalog_json").and_then(toml::Value::as_str) {
+    if let Some(catalog) = source
+        .get("model_catalog_json")
+        .and_then(toml::Value::as_str)
+    {
         let trimmed = catalog.trim();
         if !trimmed.is_empty() && !trimmed.contains('\0') {
             let expanded = expand_tilde_path(trimmed);
@@ -230,13 +243,19 @@ pub(crate) fn build_minimal_codex_config(
         }
     }
 
-    if let Some(providers) = source.get("model_providers").and_then(toml::Value::as_table) {
+    if let Some(providers) = source
+        .get("model_providers")
+        .and_then(toml::Value::as_table)
+    {
         let mut clean_providers = toml::Table::new();
         for (name, provider_value) in providers {
             if let Some(provider_table) = provider_value.as_table() {
                 let mut cloned = provider_table.clone();
                 // 一次性隔离推理永不复用连接，关闭上游 WebSocket 避免占坑主会话/代理 WS 池。
-                cloned.insert("supports_websockets".to_owned(), toml::Value::Boolean(false));
+                cloned.insert(
+                    "supports_websockets".to_owned(),
+                    toml::Value::Boolean(false),
+                );
                 clean_providers.insert(name.clone(), toml::Value::Table(cloned));
             }
         }
@@ -273,10 +292,18 @@ pub(crate) fn collect_disabled_mcp_servers(saved: &Value) -> Map<String, Value> 
             }
         }
     };
-    insert_from(saved.pointer("/config/mcp_servers").and_then(Value::as_object));
+    insert_from(
+        saved
+            .pointer("/config/mcp_servers")
+            .and_then(Value::as_object),
+    );
     if let Some(layers) = saved.get("layers").and_then(Value::as_array) {
         for layer in layers {
-            insert_from(layer.pointer("/config/mcp_servers").and_then(Value::as_object));
+            insert_from(
+                layer
+                    .pointer("/config/mcp_servers")
+                    .and_then(Value::as_object),
+            );
         }
     }
     disabled
@@ -362,7 +389,10 @@ async fn read_frame(
     label: &str,
 ) -> anyhow::Result<Value> {
     let mut line = String::new();
-    let bytes = stdout.take(max_frame_bytes + 1).read_line(&mut line).await?;
+    let bytes = stdout
+        .take(max_frame_bytes + 1)
+        .read_line(&mut line)
+        .await?;
     anyhow::ensure!(
         bytes > 0 && bytes as u64 <= max_frame_bytes,
         "{label}引擎已退出或输出超过限制"
@@ -488,11 +518,11 @@ pub(crate) async fn run_with_spawner<F, Fut>(
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<
-        Output = anyhow::Result<(
-            crate::codex_service::RunningService,
-            Option<CodexCliVersion>,
-        )>,
-    >,
+            Output = anyhow::Result<(
+                crate::codex_service::RunningService,
+                Option<CodexCliVersion>,
+            )>,
+        >,
 {
     let (service, cli_version) = spawn_service()
         .await
@@ -767,9 +797,7 @@ pub(crate) async fn run_with_service(
     .unwrap_or_else(|_| Err(anyhow::anyhow!("{}", request.caller.timeout_message())));
 
     // 超时或中断时先做短时优雅中止，再强制结束临时子进程，防止上游继续空耗。
-    if !terminal
-        && let Some(thread_id) = active_thread_id.as_deref()
-    {
+    if !terminal && let Some(thread_id) = active_thread_id.as_deref() {
         let _ = tokio::time::timeout(CLEANUP_RPC_TIMEOUT, async {
             if let Some(turn_id) = active_turn_id.as_deref() {
                 let _ = write_frame(
@@ -820,7 +848,11 @@ mod tests {
         let source_home = temp.path().join("real-codex");
         let state_dir = temp.path().join("state");
         std::fs::create_dir_all(&source_home).unwrap();
-        std::fs::write(source_home.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-test"}"#).unwrap();
+        std::fs::write(
+            source_home.join("auth.json"),
+            r#"{"OPENAI_API_KEY":"sk-test"}"#,
+        )
+        .unwrap();
         std::fs::write(source_home.join("AGENTS.md"), "# 禁止注入的全局规则").unwrap();
         std::fs::write(source_home.join("catalog.json"), r#"{"models":[]}"#).unwrap();
         std::fs::write(
@@ -1304,7 +1336,10 @@ readline.createInterface({input: process.stdin}).on('line', line => {
         )
         .await
         .unwrap_err();
-        assert!(!err.outcome_unknown, "服务端主动请求拦截应属于明确失败而非未知");
+        assert!(
+            !err.outcome_unknown,
+            "服务端主动请求拦截应属于明确失败而非未知"
+        );
         assert!(format!("{:#}", err.error).contains("请求了交互或工具"));
     }
 }

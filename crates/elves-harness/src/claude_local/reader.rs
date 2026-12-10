@@ -111,7 +111,9 @@ impl LocalSdkReader {
                 });
             if let Some(row_uuid) = matched_uuid {
                 if let Some(cid) = intent.get("clientUserMessageId").and_then(Value::as_str) {
-                    self.session.clients.insert(row_uuid.clone(), cid.to_owned());
+                    self.session
+                        .clients
+                        .insert(row_uuid.clone(), cid.to_owned());
                 }
                 matched_updates.push((row_uuid, intent));
             } else {
@@ -191,12 +193,7 @@ impl LocalSdkReader {
         self.read_messages();
         self.expire_compaction();
         let mut status = native_status_projection(&json!({}), Some(&self.session.messages));
-        if self
-            .session
-            .compaction
-            .get("state")
-            .and_then(Value::as_str)
-            == Some("running")
+        if self.session.compaction.get("state").and_then(Value::as_str) == Some("running")
             && let Some(obj) = status.as_object_mut()
         {
             obj.insert("tempo".to_owned(), json!("active"));
@@ -374,7 +371,10 @@ impl LocalSdkReader {
         if name == "goal" {
             let utf16_len: usize = argument.encode_utf16().count();
             if argument.is_empty() || utf16_len > 4000 {
-                return Err(ReaderError::native("EINVAL", "Claude 目标需要 1–4000 个字符"));
+                return Err(ReaderError::native(
+                    "EINVAL",
+                    "Claude 目标需要 1–4000 个字符",
+                ));
             }
         }
         if name == "compact" && self.session.native_id.is_empty() {
@@ -646,9 +646,7 @@ impl LocalSdkReader {
                 let _ = start;
                 *maybe_end = Some(ended);
             }
-            if cur_stopping
-                && let Some(id) = cur_ev_id
-            {
+            if cur_stopping && let Some(id) = cur_ev_id {
                 self.session
                     .record_compaction_event(&id, "interrupted", None, true, Map::new());
                 self.session.compaction.clear();
@@ -762,12 +760,7 @@ impl LocalSdkReader {
             self.sdk_compact_failed(&text);
         }
         if request.get("stopping") == Some(&Value::Bool(true))
-            && self
-                .session
-                .compaction
-                .get("state")
-                .and_then(Value::as_str)
-                == Some("running")
+            && self.session.compaction.get("state").and_then(Value::as_str) == Some("running")
         {
             if let Some(ev) = self
                 .session
@@ -828,14 +821,11 @@ impl LocalSdkReader {
             .session
             .edit_content(target_idx, prompt)
             .map_err(ReaderError::Native)?;
-        if self
-            .session
-            .compaction
-            .get("state")
-            .and_then(Value::as_str)
-            == Some("running")
-        {
-            return Err(ReaderError::native("EBUSY", "请等待压缩结束后再编辑历史消息"));
+        if self.session.compaction.get("state").and_then(Value::as_str) == Some("running") {
+            return Err(ReaderError::native(
+                "EBUSY",
+                "请等待压缩结束后再编辑历史消息",
+            ));
         }
         let last_seen = self.session.messages.iter().rev().find_map(|row| {
             if row.get("type").and_then(Value::as_str) == Some("user")
@@ -867,7 +857,10 @@ impl LocalSdkReader {
 
     fn sdk_edit_lock_acquire(&mut self, request: &Value) -> Result<Value, ReaderError> {
         if self.session.held_edit_lock.is_some() {
-            return Err(ReaderError::native("EBUSY", "该会话正在编辑历史，请稍后重试"));
+            return Err(ReaderError::native(
+                "EBUSY",
+                "该会话正在编辑历史，请稍后重试",
+            ));
         }
         let lock_file = self
             .session

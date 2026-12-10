@@ -154,9 +154,7 @@ impl Antigravity {
             }
             changed |= Self::merge_discovered_session(&mut saved, config, &entry, sidebar);
         }
-        if changed
-            && let Err(err) = self.persist_locked(&mut saved, None).await
-        {
+        if changed && let Err(err) = self.persist_locked(&mut saved, None).await {
             drop(saved);
             self.record_discovery_error(&inst_id, err.to_string()).await;
             return Err(err);
@@ -221,7 +219,9 @@ impl Antigravity {
         }
         // 用户要求历史编辑后仍只有原 Elves 会话：内部 ID 保持不变，发现时须按同一实例的原生 ID 复用。
         // 已移出的记录仍阻止重复导入；其他实例中恰好同名的原生 ID 不能接替本实例的会话。
-        let id = saved.conversations.values()
+        let id = saved
+            .conversations
+            .values()
             .filter(|c| c.native_id == native_id && c.config.instance_id() == instance_id)
             .min_by_key(|c| c.deleted)
             .map(|c| c.id.clone())
@@ -280,54 +280,70 @@ impl Antigravity {
             }
             return changed;
         }
-        let title = entry["title"].as_str().map(str::trim).filter(|s| !s.is_empty())
-            .unwrap_or("Antigravity 会话").to_owned();
-        let linux_cwd = if config.is_local() { String::new() } else { normalized_cwd };
-        saved.conversations.insert(id.clone(), Conversation {
-            backend: antigravity_backend(),
-            id,
-            native_id: native_id.to_owned(),
-            project_id,
-            cwd: display_cwd,
-            linux_cwd,
-            config: config.clone(),
-            title,
-            model: String::new(),
-            effort: String::new(),
-            permission_mode: Some("default".into()),
-            permission_revision: 0,
-            available_modes: vec!["default".into(), "accept-edits".into(), "auto".into(), "bypassPermissions".into()],
-            created_at: updated_at,
-            updated_at,
-            pinned: false,
-            unread: false,
-            deleted: false,
-            discovered: true,
-            history_loaded: false,
-            local_transcript_mtime_ms: 0,
-            local_transcript_len: 0,
-            local_projection_version: 0,
-            observed_checkpoint_step: None,
-            observed_usage_step: None,
-            edit_history_head: "agy-head-0".into(),
-            token_usage: Value::Null,
-            goal: Value::Null,
-            supports_native_goal: None,
-            supports_native_fork: None,
-            supports_native_fork_history: None,
-            supports_native_side: None,
-            forked_from: None,
-            side: None,
-            remote_queue: AntigravityQueue::default(),
-            active_turn_id: None,
-            passive_wakeup: PassiveWakeupState::default(),
-            compaction: json!({ "state": "idle" }),
-            compaction_model_restore: None,
-            superseded_native_ids: Vec::new(),
-            rewound_transcript_len: None,
-            last_turn_outcome: encode_cached_outcome(Value::Null),
-            turns: SharedTurns::default(),
-        });
+        let title = entry["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Antigravity 会话")
+            .to_owned();
+        let linux_cwd = if config.is_local() {
+            String::new()
+        } else {
+            normalized_cwd
+        };
+        saved.conversations.insert(
+            id.clone(),
+            Conversation {
+                backend: antigravity_backend(),
+                id,
+                native_id: native_id.to_owned(),
+                project_id,
+                cwd: display_cwd,
+                linux_cwd,
+                config: config.clone(),
+                title,
+                model: String::new(),
+                effort: String::new(),
+                permission_mode: Some("default".into()),
+                permission_revision: 0,
+                available_modes: vec![
+                    "default".into(),
+                    "accept-edits".into(),
+                    "auto".into(),
+                    "bypassPermissions".into(),
+                ],
+                created_at: updated_at,
+                updated_at,
+                pinned: false,
+                unread: false,
+                deleted: false,
+                discovered: true,
+                history_loaded: false,
+                local_transcript_mtime_ms: 0,
+                local_transcript_len: 0,
+                local_projection_version: 0,
+                observed_checkpoint_step: None,
+                observed_usage_step: None,
+                edit_history_head: "agy-head-0".into(),
+                token_usage: Value::Null,
+                goal: Value::Null,
+                supports_native_goal: None,
+                supports_native_fork: None,
+                supports_native_fork_history: None,
+                supports_native_side: None,
+                forked_from: None,
+                side: None,
+                remote_queue: AntigravityQueue::default(),
+                active_turn_id: None,
+                passive_wakeup: PassiveWakeupState::default(),
+                compaction: json!({ "state": "idle" }),
+                compaction_model_restore: None,
+                superseded_native_ids: Vec::new(),
+                rewound_transcript_len: None,
+                last_turn_outcome: encode_cached_outcome(Value::Null),
+                turns: SharedTurns::default(),
+            },
+        );
         true
     }
 
@@ -362,7 +378,9 @@ impl Antigravity {
         let mut rows: Vec<Value> = Vec::new();
         for c in saved.conversations.values().filter(|c| {
             !c.deleted
-                && !self.deletions.deleted(&c.config.instance_id(), &c.native_id)
+                && !self
+                    .deletions
+                    .deleted(&c.config.instance_id(), &c.native_id)
                 && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
         }) {
             if let Some(side) = c.side.as_ref() {
@@ -484,8 +502,14 @@ impl Antigravity {
             .iter()
             .filter(|(_, map)| !map.is_empty())
             // 用户要求未打开的会话也区分审批和问答；仅投影原生已映射的方法，不携带请求正文。
-            .map(|(id, map)| (id.clone(), map.values()
-                .map(|pending| json!({"method":pending.view()["method"]})).collect()))
+            .map(|(id, map)| {
+                (
+                    id.clone(),
+                    map.values()
+                        .map(|pending| json!({"method":pending.view()["method"]}))
+                        .collect(),
+                )
+            })
             .collect();
         let saved = self.saved.read_snapshot();
         let mut instances = BTreeMap::<String, (EnvConfig, Vec<String>)>::new();
@@ -494,7 +518,9 @@ impl Antigravity {
         let mut rows: Vec<Value> = Vec::new();
         for c in saved.conversations.values().filter(|c| {
             !c.deleted
-                && !self.deletions.deleted(&c.config.instance_id(), &c.native_id)
+                && !self
+                    .deletions
+                    .deleted(&c.config.instance_id(), &c.native_id)
                 && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
         }) {
             // 侧边会话不进入普通主列表（最近/置顶/项目），统一聚合到所属主会话的 sideThreadAttention
@@ -506,10 +532,10 @@ impl Antigravity {
                 continue;
             }
             let inst_id = c.config.instance_id();
-            let self_owned_now = live
-                .get(&c.id)
-                .is_some_and(|sid| sid == &c.native_id)
-                || self.owned_sessions.check(Some(&c.id), &inst_id, &c.native_id)
+            let self_owned_now = live.get(&c.id).is_some_and(|sid| sid == &c.native_id)
+                || self
+                    .owned_sessions
+                    .check(Some(&c.id), &inst_id, &c.native_id)
                     == OwnedSessionCheck::OwnedByExempt;
             if self_owned_now {
                 self_owned_before.insert(c.id.clone());
@@ -558,8 +584,10 @@ impl Antigravity {
             let probe_epoch_before = self.read_occupancy_cache_epoch.load(Ordering::Acquire);
             let probe_results = futures_util::future::join_all(instances.iter().map(
                 |(instance, (config, ids))| async move {
-                    let mut per_instance: Vec<((String, String), Option<(&'static str, Option<i32>)>)> =
-                        Vec::new();
+                    let mut per_instance: Vec<(
+                        (String, String),
+                        Option<(&'static str, Option<i32>)>,
+                    )> = Vec::new();
                     if config.is_local() {
                         if let Some(root) = self.resolve_gemini_root(config).await {
                             let mut ids = ids.clone();
@@ -570,15 +598,14 @@ impl Antigravity {
                             // 对齐 WSL 侧短 TTL 占用缓存：4 秒内同一 epoch/实例/免检集直接复用结果，
                             // 避免热刷新侧栏高频独占打开全部会话 `.db` 与调用 Windows Restart Manager。
                             const LOCAL_OCCUPANCY_TTL: Duration = Duration::from_secs(4);
-                            type LocalOccupancyCacheKey = (
-                                u64,
-                                String,
-                                Vec<String>,
-                                Vec<(String, Vec<u32>)>,
-                            );
+                            type LocalOccupancyCacheKey =
+                                (u64, String, Vec<String>, Vec<(String, Vec<u32>)>);
                             type LocalOccupancyCacheMap = HashMap<
                                 LocalOccupancyCacheKey,
-                                (Instant, Vec<((String, String), Option<(&'static str, Option<i32>)>)>),
+                                (
+                                    Instant,
+                                    Vec<((String, String), Option<(&'static str, Option<i32>)>)>,
+                                ),
                             >;
                             static LOCAL_OCCUPANCY_CACHE: OnceLock<
                                 std::sync::Mutex<LocalOccupancyCacheMap>,
@@ -632,9 +659,8 @@ impl Antigravity {
                                 .collect();
                             #[cfg(not(test))]
                             {
-                                let mut guard = cache
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner());
+                                let mut guard =
+                                    cache.lock().unwrap_or_else(|error| error.into_inner());
                                 if guard.len() >= 16 {
                                     guard.retain(|(epoch, _, _, _), (at, _)| {
                                         *epoch == probe_epoch_before
@@ -711,9 +737,7 @@ impl Antigravity {
                         .copied()
                         .unwrap_or(OwnedSessionCheck::Unowned);
                     let live_self = self_owned_before.contains(row_id)
-                        || live_after
-                            .get(row_id)
-                            .is_some_and(|sid| sid == native_id);
+                        || live_after.get(row_id).is_some_and(|sid| sid == native_id);
                     let held_by_other_runtime = live_owners_by_native
                         .get(&(inst_id.to_owned(), native_id.to_owned()))
                         .is_some_and(|owners| owners.iter().any(|tid| tid != row_id));
@@ -727,7 +751,13 @@ impl Antigravity {
                         && let Some((config, _)) = instances.get(inst_id)
                     {
                         let rechecked = self
-                            .probe_external_occupancy(Some(row_id), config, native_id, true, "sidebar")
+                            .probe_external_occupancy(
+                                Some(row_id),
+                                config,
+                                native_id,
+                                true,
+                                "sidebar",
+                            )
                             .await;
                         let value = match rechecked {
                             ExternalOccupancy::Occupied => json!(true),
@@ -750,70 +780,74 @@ impl Antigravity {
                     .copied()
                     .unwrap_or(OwnedSessionCheck::Unowned);
                 let live_self = self_owned_before.contains(row_id)
-                    || live_after
-                        .get(row_id)
-                        .is_some_and(|sid| sid == native_id);
+                    || live_after.get(row_id).is_some_and(|sid| sid == native_id);
                 let held_by_other_runtime = live_owners_by_native
                     .get(&(inst_id.to_owned(), native_id.to_owned()))
                     .is_some_and(|owners| owners.iter().any(|tid| tid != row_id));
-                row["externalWriter"] = if live_self || lease_state == OwnedSessionCheck::OwnedByExempt
-                {
-                    json!(false)
-                } else if held_by_other_runtime {
-                    self.record_external_occupancy_hit(
-                        "sidebar",
-                        Some(row_id),
-                        inst_id,
-                        native_id,
-                        "other_runtime",
-                        None,
-                    );
-                    json!(true)
-                } else if lease_state == OwnedSessionCheck::OwnedByOther {
-                    self.record_external_occupancy_hit(
-                        "sidebar",
-                        Some(row_id),
-                        inst_id,
-                        native_id,
-                        "other_owned_lease",
-                        None,
-                    );
-                    json!(true)
-                } else if let Some(overridden) = aba_recheck_override.get(row_id) {
-                    overridden.clone()
-                } else {
-                    match ownership.get(&(inst_id.to_owned(), native_id.to_owned())) {
-                        Some(Some((hit_kind, os_error))) => {
-                            self.record_external_occupancy_hit(
-                                "sidebar",
-                                Some(row_id),
-                                inst_id,
-                                native_id,
-                                hit_kind,
-                                *os_error,
-                            );
-                            json!(true)
+                row["externalWriter"] =
+                    if live_self || lease_state == OwnedSessionCheck::OwnedByExempt {
+                        json!(false)
+                    } else if held_by_other_runtime {
+                        self.record_external_occupancy_hit(
+                            "sidebar",
+                            Some(row_id),
+                            inst_id,
+                            native_id,
+                            "other_runtime",
+                            None,
+                        );
+                        json!(true)
+                    } else if lease_state == OwnedSessionCheck::OwnedByOther {
+                        self.record_external_occupancy_hit(
+                            "sidebar",
+                            Some(row_id),
+                            inst_id,
+                            native_id,
+                            "other_owned_lease",
+                            None,
+                        );
+                        json!(true)
+                    } else if let Some(overridden) = aba_recheck_override.get(row_id) {
+                        overridden.clone()
+                    } else {
+                        match ownership.get(&(inst_id.to_owned(), native_id.to_owned())) {
+                            Some(Some((hit_kind, os_error))) => {
+                                self.record_external_occupancy_hit(
+                                    "sidebar",
+                                    Some(row_id),
+                                    inst_id,
+                                    native_id,
+                                    hit_kind,
+                                    *os_error,
+                                );
+                                json!(true)
+                            }
+                            Some(None) => json!(false),
+                            None => Value::Null,
                         }
-                        Some(None) => json!(false),
-                        None => Value::Null,
-                    }
-                };
+                    };
             } else {
                 row["externalWriter"] = Value::Null;
             }
             // 对齐 Claude 侧栏项目映射：先把历史/启动期写入的 desktopProjectId / serverProjectId 等规范化为当前 project.id，
             // 若仍未命中当前任一项目再按 cwd 回退归组，防止项目视图漏挂。
-            if let Some(project) = sidebar["projects"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|project| {
-                    ["id", "desktopProjectId", "serverProjectId", "harnessProjectId"]
+            if let Some(project) =
+                sidebar["projects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|project| {
+                        [
+                            "id",
+                            "desktopProjectId",
+                            "serverProjectId",
+                            "harnessProjectId",
+                        ]
                         .iter()
                         .any(|key| {
                             row["projectId"].is_string() && project[*key] == row["projectId"]
                         })
-                })
+                    })
             {
                 row["projectId"] = project["id"].clone();
             } else if let Some(cwd) = row["cwd"].as_str() {
@@ -980,7 +1014,8 @@ impl Antigravity {
         tokio::spawn(async move {
             let _guard = guard;
             let (client, mut channels) =
-                AcpClient::spawn_helper(&config_owned, &probe_cwd, &linux_cwd, None, false, None).await?;
+                AcpClient::spawn_helper(&config_owned, &probe_cwd, &linux_cwd, None, false, None)
+                    .await?;
             let mut temp_session_id: Option<String> = None;
             let outcome = async {
                 let init = client.initialize().await?;
@@ -1132,7 +1167,12 @@ impl Antigravity {
                 }
             };
             service
-                .remember_quota_login(&config_owned, &account.scope, &client, catalog.tier.as_ref())
+                .remember_quota_login(
+                    &config_owned,
+                    &account.scope,
+                    &client,
+                    catalog.tier.as_ref(),
+                )
                 .await;
             spawn_cleanup(client, temp_session_id, service.clone(), config_owned);
             let probed_fork_support = catalog.supports_session_fork;
@@ -1214,7 +1254,11 @@ impl Antigravity {
         if let Some(cat) = self.catalog_store.get_fresh(&inst_id).await {
             return Some(cat.supports_fork_history());
         }
-        self.fork_history_support.lock().await.get(&inst_id).copied()
+        self.fork_history_support
+            .lock()
+            .await
+            .get(&inst_id)
+            .copied()
     }
 
     pub(crate) async fn cached_side_support(&self, config: &EnvConfig) -> Option<bool> {
@@ -1225,7 +1269,12 @@ impl Antigravity {
         self.side_support.lock().await.get(&inst_id).copied()
     }
 
-    pub(super) async fn record_fork_support(&self, instance_id: &str, thread_id: Option<&str>, supported: bool) {
+    pub(super) async fn record_fork_support(
+        &self,
+        instance_id: &str,
+        thread_id: Option<&str>,
+        supported: bool,
+    ) {
         self.fork_support
             .lock()
             .await
@@ -1233,7 +1282,9 @@ impl Antigravity {
         self.catalog_store
             .mutate_in_place(instance_id, |cat| cat.supports_session_fork = supported)
             .await;
-        if let Some(tid) = thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-")) {
+        if let Some(tid) =
+            thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-"))
+        {
             let changed = {
                 let mut saved = self.saved.lock().await;
                 if let Some(conv) = saved
@@ -1275,7 +1326,9 @@ impl Antigravity {
         self.catalog_store
             .mutate_in_place(instance_id, |cat| cat.supports_fork_history = supported)
             .await;
-        if let Some(tid) = thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-")) {
+        if let Some(tid) =
+            thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-"))
+        {
             let changed = {
                 let mut saved = self.saved.lock().await;
                 if let Some(conv) = saved
@@ -1304,7 +1357,12 @@ impl Antigravity {
         }
     }
 
-    pub(super) async fn record_side_support(&self, instance_id: &str, thread_id: Option<&str>, supported: bool) {
+    pub(super) async fn record_side_support(
+        &self,
+        instance_id: &str,
+        thread_id: Option<&str>,
+        supported: bool,
+    ) {
         self.side_support
             .lock()
             .await
@@ -1312,7 +1370,9 @@ impl Antigravity {
         self.catalog_store
             .mutate_in_place(instance_id, |cat| cat.supports_side_threads = supported)
             .await;
-        if let Some(tid) = thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-")) {
+        if let Some(tid) =
+            thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-"))
+        {
             let changed = {
                 let mut saved = self.saved.lock().await;
                 if let Some(conv) = saved
@@ -1620,8 +1680,7 @@ impl Antigravity {
     ) -> anyhow::Result<Value> {
         config.validate()?;
         let inst_id = config.instance_id();
-        let inst_label =
-            crate::instances::label("antigravity", &config.distribution, &config.user);
+        let inst_label = crate::instances::label("antigravity", &config.distribution, &config.user);
 
         // 聚合该实例所有会话通过 ACP usage_update / PromptResponse 采集的真实 Token 统计。
         let configured_window = self.configured_context_window(&inst_id);
@@ -1692,10 +1751,7 @@ impl Antigravity {
         let response = match probe_result {
             Ok((catalog, _)) => {
                 let tier = catalog.tier.clone();
-                let tier_name = tier
-                    .as_ref()
-                    .and_then(|t| t["name"].as_str())
-                    .unwrap_or("");
+                let tier_name = tier.as_ref().and_then(|t| t["name"].as_str()).unwrap_or("");
                 let tier_id = tier.as_ref().and_then(|t| t["id"].as_str()).unwrap_or("");
                 let agent_version = catalog.agent_info["version"].as_str().unwrap_or("");
                 json!({
@@ -1793,10 +1849,16 @@ impl Antigravity {
     }
 
     pub(super) async fn session_metrics_from_root(
-        &self, mut c: Conversation, root: Option<PathBuf>,
+        &self,
+        mut c: Conversation,
+        root: Option<PathBuf>,
     ) -> anyhow::Result<Value> {
         // 与其他实例共用 2 秒刷新：执行中只读当前会话追加的统计记录，不同步正文、不取得发送锁。
-        let requested_turn = c.turns.last().and_then(|t| t["id"].as_str()).map(str::to_owned);
+        let requested_turn = c
+            .turns
+            .last()
+            .and_then(|t| t["id"].as_str())
+            .map(str::to_owned);
         // 若刚完成 `/rewind` 且原生转录文件尚未增长超过回退水位，跳过旧尾部统计避免把已回退轮次用量写回。
         let snapshot = if let Some(root) = root.clone() {
             let native_id = c.native_id.clone();
@@ -1830,15 +1892,22 @@ impl Antigravity {
         let mut usage_broadcast: Option<(Value, Value, String, String)> = None;
         let new_checkpoint = {
             let mut saved = self.saved.lock().await;
-            let Some(current) = saved.conversations.get_mut(&c.id).filter(|current|
-                !current.deleted && current.native_id == c.native_id && current.edit_history_head == c.edit_history_head)
-            else { return Ok(Value::Null); };
+            let Some(current) = saved.conversations.get_mut(&c.id).filter(|current| {
+                !current.deleted
+                    && current.native_id == c.native_id
+                    && current.edit_history_head == c.edit_history_head
+            }) else {
+                return Ok(Value::Null);
+            };
             // 空闲、外部进程运行中，或当前尚未建立上下文基线（如原位 `/rewind` 截断老格式轮次后新轮尚无实时 `usage_update`）时，
             // 若增量尾读发现更新的末步 PLANNER_RESPONSE（且其后无更新的自动压缩），同步更新单步上下文占用并在显示口径变化时立即广播；
             // Elves 托管执行/压缩期间且已有有效 `token_usage` 时不回写，防止迟落盘的旧步骤覆盖实时 ACP usage_update。
             if ((!current.active() && !current.compacting()) || current.token_usage.is_null())
-                && let Some((step, lu)) = snapshot.as_ref().and_then(|s| s.last_context_usage.as_ref())
-                && (current.observed_usage_step.is_none_or(|prev| *step > prev) || current.token_usage.is_null())
+                && let Some((step, lu)) = snapshot
+                    .as_ref()
+                    .and_then(|s| s.last_context_usage.as_ref())
+                && (current.observed_usage_step.is_none_or(|prev| *step > prev)
+                    || current.token_usage.is_null())
             {
                 let before = current.token_usage.clone();
                 let merged = projection::merge_token_usage(&before, lu, &current.model);
@@ -1846,17 +1915,26 @@ impl Antigravity {
                 if merged != before {
                     current.token_usage = merged.clone();
                     c.token_usage = merged.clone();
-                    usage_broadcast = Some((before, merged, current.model.clone(), current.config.instance_id()));
+                    usage_broadcast = Some((
+                        before,
+                        merged,
+                        current.model.clone(),
+                        current.config.instance_id(),
+                    ));
                 }
             }
             // 仅在当前托管轮已经确认所属输入时添加只读展示标记，不碰流式 items、压缩锁或发送队列。
             // 前台正在执行时复用已有增量尾读；最后一次轮询也能补到迟落盘的完成检查点。
-            snapshot.as_ref().and_then(|s| current.observe_checkpoints(&s.checkpoints))
+            snapshot
+                .as_ref()
+                .and_then(|s| current.observe_checkpoints(&s.checkpoints))
         };
         if let Some((before, after, model, inst_id)) = usage_broadcast {
             let configured_window = self.configured_context_window(&inst_id);
-            let effective_before = projection::apply_configured_context_window(&before, &model, configured_window);
-            let effective_after = projection::apply_configured_context_window(&after, &model, configured_window);
+            let effective_before =
+                projection::apply_configured_context_window(&before, &model, configured_window);
+            let effective_after =
+                projection::apply_configured_context_window(&after, &model, configured_window);
             if projection::context_usage_display_changed(&effective_before, &effective_after) {
                 self.publish(json!({
                     "method": "thread/tokenUsage/updated",
@@ -1867,7 +1945,9 @@ impl Antigravity {
         if let Some(updates) = new_checkpoint {
             // 只发布原生已完成的检查点；不推测开始，不解除其他手动压缩锁。旧网页仍可按 resync 恢复。
             let mut params = json!({"threadId":c.id,"reason":"antigravity_checkpoint"});
-            if !updates.is_empty() && updates.len() <= 32 { params["transcriptUpdates"] = json!(updates); }
+            if !updates.is_empty() && updates.len() <= 32 {
+                params["transcriptUpdates"] = json!(updates);
+            }
             self.publish(json!({"method":"remote/resync","params":params}));
         }
         let effective_usage = projection::apply_configured_context_window(
@@ -1875,7 +1955,10 @@ impl Antigravity {
             &c.model,
             self.configured_context_window(&c.config.instance_id()),
         );
-        let passive = c.passive_wakeup.turn_id().zip(c.passive_wakeup.started_at_ms);
+        let passive = c
+            .passive_wakeup
+            .turn_id()
+            .zip(c.passive_wakeup.started_at_ms);
         let mut metrics = projection::compute_session_metrics_with_passive(
             &c.turns,
             &effective_usage,
@@ -1922,9 +2005,13 @@ impl Antigravity {
                     }
                 }
             }
-            let usage = snapshot.as_ref().filter(|s| s.complete)
+            let usage = snapshot
+                .as_ref()
+                .filter(|s| s.complete)
                 .map(|s| reconciled_session_usage(&c.turns, s));
-            if let Some((usage, total)) = usage.and_then(|u| transcript_metrics::total(&u).map(|n| (u, n))) {
+            if let Some((usage, total)) =
+                usage.and_then(|u| transcript_metrics::total(&u).map(|n| (u, n)))
+            {
                 // UI-002：累计以完整有效分支为底，仅在同一输入范围有证据时覆盖实时回执；
                 // 不再对整会话取 max，回退及日志补正都允许累计下降。
                 metrics["totalTokens"] = json!(total);
@@ -1942,11 +2029,22 @@ impl Antigravity {
             }
         }
         // 本地库读取不持发送锁；读取中若换轮、回退或换原生会话，则不用迟到的结果覆盖新轮。
-        if !self.saved.read_snapshot().conversations.get(&c.id).is_some_and(|current|
-            !current.deleted && current.native_id == c.native_id && current.edit_history_head == c.edit_history_head
-            && current.active_turn_id == c.active_turn_id
-            && current.turns.last().and_then(|t|t["id"].as_str()) == requested_turn.as_deref())
-        { return Ok(Value::Null); }
+        if !self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(&c.id)
+            .is_some_and(|current| {
+                !current.deleted
+                    && current.native_id == c.native_id
+                    && current.edit_history_head == c.edit_history_head
+                    && current.active_turn_id == c.active_turn_id
+                    && current.turns.last().and_then(|t| t["id"].as_str())
+                        == requested_turn.as_deref()
+            })
+        {
+            return Ok(Value::Null);
+        }
         Ok(metrics)
     }
 
@@ -1989,7 +2087,8 @@ impl Antigravity {
             return Ok(None);
         }
         let c = self.conversation(id).await?;
-        if c.deleted || !local_store::valid_native_id(&c.native_id) || c.config.validate().is_err() {
+        if c.deleted || !local_store::valid_native_id(&c.native_id) || c.config.validate().is_err()
+        {
             return Ok(None);
         }
         let title: String = c
@@ -2097,7 +2196,10 @@ impl Antigravity {
             .probe_external_occupancy(Some(id), &c.config, &c.native_id, true, "open_in_release")
             .await;
         if external == ExternalOccupancy::Occupied {
-            return Err(error(409, "该会话已在另一个应用中打开，请先在那边关闭会话后再试"));
+            return Err(error(
+                409,
+                "该会话已在另一个应用中打开，请先在那边关闭会话后再试",
+            ));
         }
         let removed = {
             let mut runtimes = self.runtimes.lock().await;
@@ -2146,7 +2248,9 @@ impl Antigravity {
     }
 
     pub(crate) async fn queue_edit_state(&self, payload: &Value) -> anyhow::Result<Value> {
-        let id = payload["threadId"].as_str().context("缺少 Antigravity 会话 ID")?;
+        let id = payload["threadId"]
+            .as_str()
+            .context("缺少 Antigravity 会话 ID")?;
         let edit_id = payload["editId"].as_str().context("缺少编辑 ID")?;
         let c = self.conversation(id).await?;
         let mut state = c.remote_queue.snapshot(id, &self.epoch);
@@ -2176,44 +2280,77 @@ impl Antigravity {
     }
 
     pub(crate) async fn queue_send_state(&self, payload: &Value) -> anyhow::Result<Value> {
-        let id = payload["threadId"].as_str().context("缺少 Antigravity 会话 ID")?;
-        let client_id = payload["clientUserMessageId"].as_str().filter(|s| !s.is_empty())
+        let id = payload["threadId"]
+            .as_str()
+            .context("缺少 Antigravity 会话 ID")?;
+        let client_id = payload["clientUserMessageId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| error(400, "缺少客户端消息标识"))?;
         let (delivered_reply, rejection, has_unknown_entry, fallback_state) = {
             let saved = self.saved.read_snapshot();
-            let c = saved.conversations.get(id).filter(|c| !c.deleted)
+            let c = saved
+                .conversations
+                .get(id)
+                .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
             // 原生用户项才表示送达；本地轮次、投递中的队列和未知结果都不能解除回执锁。
             // OPT-003：当在 turns 中确认到匹配 client_id 的原生送达或拒绝证据时，自动核销残留的 unknown 队列项防死锁。
             let mut rejection = None;
             let mut delivered_reply: Option<Value> = None;
             for turn in c.turns.iter().rev() {
-                if let Some(item) = turn["items"].as_array().and_then(|items| items.iter().find(|i|
-                    i["type"] == "userMessage" && i["clientId"] == client_id && i["remotePendingInput"] != true))
-                {
-                    delivered_reply = Some(json!({"ok":true,"threadId":id,"clientUserMessageId":client_id,
-                        "state":"delivered","confirmed":true,"deliveryState":"accepted","turnId":turn["id"],"messageId":item["id"]}));
+                if let Some(item) = turn["items"].as_array().and_then(|items| {
+                    items.iter().find(|i| {
+                        i["type"] == "userMessage"
+                            && i["clientId"] == client_id
+                            && i["remotePendingInput"] != true
+                    })
+                }) {
+                    delivered_reply = Some(
+                        json!({"ok":true,"threadId":id,"clientUserMessageId":client_id,
+                        "state":"delivered","confirmed":true,"deliveryState":"accepted","turnId":turn["id"],"messageId":item["id"]}),
+                    );
                     break;
                 }
-                if turn["_rejectedInputId"] == client_id && turn["error"]["source"] == "antigravity" {
+                if turn["_rejectedInputId"] == client_id && turn["error"]["source"] == "antigravity"
+                {
                     rejection.get_or_insert(turn["error"].clone());
                 }
             }
-            let has_unknown_entry = c.remote_queue.messages.iter().any(|m| m.id == client_id && m.state == "unknown");
+            let has_unknown_entry = c
+                .remote_queue
+                .messages
+                .iter()
+                .any(|m| m.id == client_id && m.state == "unknown");
             let fallback_state = if delivered_reply.is_none() && rejection.is_none() {
-                let queued = c.remote_queue.messages.iter().any(|m| !m.compact && !m.direct && m.id == client_id
-                    && matches!(m.state.as_str(), "" | "queued" | "paused" | "editing"));
-                let mut state = if queued { c.remote_queue.snapshot(id, &self.epoch) } else { json!({"ok":true,"threadId":id}) };
+                let queued = c.remote_queue.messages.iter().any(|m| {
+                    !m.compact
+                        && !m.direct
+                        && m.id == client_id
+                        && matches!(m.state.as_str(), "" | "queued" | "paused" | "editing")
+                });
+                let mut state = if queued {
+                    c.remote_queue.snapshot(id, &self.epoch)
+                } else {
+                    json!({"ok":true,"threadId":id})
+                };
                 state["clientUserMessageId"] = json!(client_id);
                 state["confirmed"] = json!(queued);
                 state["deliveryState"] = json!(if queued { "queued" } else { "unknown" });
                 state["state"] = state["deliveryState"].clone();
-                if queued { state["messageId"] = json!(client_id); }
+                if queued {
+                    state["messageId"] = json!(client_id);
+                }
                 Some(state)
             } else {
                 None
             };
-            (delivered_reply, rejection, has_unknown_entry, fallback_state)
+            (
+                delivered_reply,
+                rejection,
+                has_unknown_entry,
+                fallback_state,
+            )
         };
         if delivered_reply.is_some() || rejection.is_some() {
             if has_unknown_entry {

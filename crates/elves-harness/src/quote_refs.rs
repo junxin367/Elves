@@ -295,7 +295,8 @@ impl QuoteStore {
     /// 供服务启动后在 blocking 池一次性预热最近活跃的会话旁路索引（最多 `MAX_CACHED_THREADS` 条），
     /// 避免重启后未打开历史即自动派发持久化队列项时首次事件漏投影。
     pub(crate) fn warmup_recent(&self) {
-        let Ok(Some(Value::Object(map))) = self.storage.read(storage::Domain::QuoteReferences) else {
+        let Ok(Some(Value::Object(map))) = self.storage.read(storage::Domain::QuoteReferences)
+        else {
             return;
         };
         let mut buckets: Vec<(String, ThreadQuoteBucket)> = map
@@ -400,17 +401,16 @@ impl QuoteStore {
             cache
                 .buckets
                 .get(thread_id)
-                .and_then(|bucket| find_matching_entry(&bucket.entries, target_digest, None).cloned())
+                .and_then(|bucket| {
+                    find_matching_entry(&bucket.entries, target_digest, None).cloned()
+                })
                 .or_else(|| {
                     cache
                         .pending
                         .values()
                         .filter(|item| {
                             item.entry.hash == target_digest
-                                && item
-                                    .thread_id
-                                    .as_deref()
-                                    .is_none_or(|tid| tid == thread_id)
+                                && item.thread_id.as_deref().is_none_or(|tid| tid == thread_id)
                         })
                         .max_by_key(|item| item.entry.updated_at_ms)
                         .map(|item| item.entry.clone())
@@ -429,10 +429,7 @@ impl QuoteStore {
                         .values()
                         .filter(|item| {
                             item.entry.collapsed_hash.as_deref() == Some(target_digest)
-                                && item
-                                    .thread_id
-                                    .as_deref()
-                                    .is_none_or(|tid| tid == thread_id)
+                                && item.thread_id.as_deref().is_none_or(|tid| tid == thread_id)
                         })
                         .max_by_key(|item| item.entry.updated_at_ms)
                         .map(|item| item.entry.clone())
@@ -484,21 +481,24 @@ impl QuoteStore {
                 return;
             }
         }
-        let bucket = match self.storage.record(storage::Domain::QuoteReferences, thread_id) {
-            Ok(Some(value)) => serde_json::from_value::<ThreadQuoteBucket>(value).unwrap_or_else(|_| {
-                ThreadQuoteBucket {
+        let bucket =
+            match self
+                .storage
+                .record(storage::Domain::QuoteReferences, thread_id)
+            {
+                Ok(Some(value)) => serde_json::from_value::<ThreadQuoteBucket>(value)
+                    .unwrap_or_else(|_| ThreadQuoteBucket {
+                        thread_id: thread_id.to_owned(),
+                        entries: Vec::new(),
+                        updated_at_ms: 0,
+                    }),
+                Ok(None) => ThreadQuoteBucket {
                     thread_id: thread_id.to_owned(),
                     entries: Vec::new(),
                     updated_at_ms: 0,
-                }
-            }),
-            Ok(None) => ThreadQuoteBucket {
-                thread_id: thread_id.to_owned(),
-                entries: Vec::new(),
-                updated_at_ms: 0,
-            },
-            Err(_) => return,
-        };
+                },
+                Err(_) => return,
+            };
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
         if !cache.buckets.contains_key(thread_id) {
             cache.insert(thread_id.to_owned(), bucket);
@@ -524,9 +524,9 @@ impl QuoteStore {
             bucket.thread_id = thread_id.to_owned();
             // 同一 clientUserMessageId 重复重放（如回执重试）原地覆盖，避免产生重复项。
             if let Some(client_id) = entry.client_user_message_id.as_deref() {
-                bucket
-                    .entries
-                    .retain(|existing| existing.client_user_message_id.as_deref() != Some(client_id));
+                bucket.entries.retain(|existing| {
+                    existing.client_user_message_id.as_deref() != Some(client_id)
+                });
             }
             bucket.updated_at_ms = entry.updated_at_ms;
             bucket.entries.push(entry);
@@ -625,12 +625,7 @@ impl QuoteStore {
     }
 
     /// 写命令确认接受（或结果未知但可能已落盘）后，将暂存条目正式绑定到目标 `thread_id` 并落盘。
-    pub(crate) fn commit_pending(
-        &self,
-        key: &str,
-        thread_id: &str,
-        fallback: MessageQuoteEntry,
-    ) {
+    pub(crate) fn commit_pending(&self, key: &str, thread_id: &str, fallback: MessageQuoteEntry) {
         let entry = {
             let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
             cache.take_pending(key).unwrap_or(fallback)
@@ -707,19 +702,18 @@ impl QuoteStore {
             } else if let Some(cid) = client_id
                 && let Some(pending) = cache.pending.get(cid)
                 && pending.entry.hash == target_digest
-                && (pending.thread_id.is_none()
-                    || pending.thread_id.as_deref() == Some(thread_id))
+                && (pending.thread_id.is_none() || pending.thread_id.as_deref() == Some(thread_id))
             {
                 Some(pending.entry.clone())
             } else if let Some(pending) = cache.pending.values().find(|pending| {
-                pending.thread_id.as_deref() == Some(thread_id) && pending.entry.hash == target_digest
+                pending.thread_id.as_deref() == Some(thread_id)
+                    && pending.entry.hash == target_digest
             }) {
                 Some(pending.entry.clone())
             } else if !bucket_known
-                && let Some(pending) = cache
-                    .pending
-                    .values()
-                    .find(|pending| pending.thread_id.is_none() && pending.entry.hash == target_digest)
+                && let Some(pending) = cache.pending.values().find(|pending| {
+                    pending.thread_id.is_none() && pending.entry.hash == target_digest
+                })
             {
                 // 仅允许对尚未落桶的新建会话按 `thread_id: None` 兜底，绝不跨已存在的老会话误绑。
                 Some(pending.entry.clone())
@@ -737,8 +731,7 @@ impl QuoteStore {
             } else if let Some(cid) = client_id
                 && let Some(pending) = cache.pending.get(cid)
                 && pending.entry.collapsed_hash.as_deref() == Some(target_digest)
-                && (pending.thread_id.is_none()
-                    || pending.thread_id.as_deref() == Some(thread_id))
+                && (pending.thread_id.is_none() || pending.thread_id.as_deref() == Some(thread_id))
             {
                 Some(pending.entry.clone())
             } else if let Some(pending) = cache.pending.values().find(|pending| {
@@ -856,10 +849,9 @@ fn find_matching_entry<'a>(
     client_id: Option<&str>,
 ) -> Option<&'a MessageQuoteEntry> {
     if let Some(cid) = client_id
-        && let Some(exact) = entries
-            .iter()
-            .rev()
-            .find(|entry| entry.hash == digest && entry.client_user_message_id.as_deref() == Some(cid))
+        && let Some(exact) = entries.iter().rev().find(|entry| {
+            entry.hash == digest && entry.client_user_message_id.as_deref() == Some(cid)
+        })
     {
         return Some(exact);
     }
@@ -1003,10 +995,7 @@ fn format_inline_code_span(text: &str) -> String {
         }
     }
     let ticks = "`".repeat(longest + 1);
-    if text.starts_with('`')
-        || text.ends_with('`')
-        || text.starts_with(' ')
-        || text.ends_with(' ')
+    if text.starts_with('`') || text.ends_with('`') || text.starts_with(' ') || text.ends_with(' ')
     {
         format!("{ticks} {text} {ticks}")
     } else {
@@ -1032,7 +1021,9 @@ pub(crate) fn format_inline_quote_token(quote: &QuotedReferenceInput) -> String 
 }
 
 /// 校验并解析入站 `quotes` 数组（用于 `send` / `create` / `editMessage` / `editQueued` / `createScheduledMessage`）。
-pub(crate) fn parse_and_validate_quotes(value: &Value) -> Result<Vec<QuotedReferenceInput>, ApiError> {
+pub(crate) fn parse_and_validate_quotes(
+    value: &Value,
+) -> Result<Vec<QuotedReferenceInput>, ApiError> {
     let Some(array) = value.as_array() else {
         return Err(ApiError::new(400, "引用内容格式无效"));
     };
@@ -1304,11 +1295,7 @@ pub(crate) fn validate_workspace_relative_path(raw: &str) -> Result<String, ApiE
     {
         return Err(ApiError::new(400, "引用文件路径无效"));
     }
-    if raw.starts_with('/')
-        || raw.starts_with('\\')
-        || raw.contains('\0')
-        || raw.contains(':')
-    {
+    if raw.starts_with('/') || raw.starts_with('\\') || raw.contains('\0') || raw.contains(':') {
         return Err(ApiError::new(
             400,
             "仅支持引用当前工作区内的相对路径文件，项目外文件请使用纯文本引用",
@@ -1524,18 +1511,20 @@ pub(crate) fn assemble_message_with_cross_project_paths(
     }
 
     let mut lines: Vec<String> = Vec::new();
-    let mut summaries: Vec<QuoteSummary> = Vec::with_capacity(top_quotes.len() + inline_quotes.len());
+    let mut summaries: Vec<QuoteSummary> =
+        Vec::with_capacity(top_quotes.len() + inline_quotes.len());
     let mut workspace_file_paths: Vec<(String, String, bool, Option<String>)> = Vec::new();
     let mut seen_workspace_paths: HashSet<(Option<String>, String)> = HashSet::new();
 
-    let mut prompt_line_range = if (prompt_first || top_quotes.is_empty()) && !pure_prompt.is_empty() {
-        let start_line = lines.len();
-        lines.extend(pure_prompt.split('\n').map(str::to_owned));
-        let end_line = lines.len();
-        Some([start_line, end_line])
-    } else {
-        None
-    };
+    let mut prompt_line_range =
+        if (prompt_first || top_quotes.is_empty()) && !pure_prompt.is_empty() {
+            let start_line = lines.len();
+            lines.extend(pure_prompt.split('\n').map(str::to_owned));
+            let end_line = lines.len();
+            Some([start_line, end_line])
+        } else {
+            None
+        };
 
     for normalized_quote in &top_quotes {
         if !lines.is_empty() {
@@ -1544,7 +1533,8 @@ pub(crate) fn assemble_message_with_cross_project_paths(
         let cross_display_path = cross_project_paths.and_then(|map| {
             let pid = normalized_quote.source_project_id.as_deref()?;
             let rel = normalized_quote.path.as_deref()?;
-            map.get(&(pid.to_owned(), rel.to_owned())).map(String::as_str)
+            map.get(&(pid.to_owned(), rel.to_owned()))
+                .map(String::as_str)
         });
         let start_line = lines.len();
         let block_lines = format_quote_block(normalized_quote, cross_display_path);
@@ -1553,7 +1543,8 @@ pub(crate) fn assemble_message_with_cross_project_paths(
 
         if normalized_quote.kind == "workspaceFile"
             && let Some(path) = normalized_quote.path.as_deref()
-            && seen_workspace_paths.insert((normalized_quote.source_project_id.clone(), path.to_owned()))
+            && seen_workspace_paths
+                .insert((normalized_quote.source_project_id.clone(), path.to_owned()))
         {
             let name = Path::new(path)
                 .file_name()
@@ -1745,7 +1736,9 @@ fn format_path_location_header(
     };
     if is_diff {
         match quote.section.as_deref() {
-            Some(section) if !section.is_empty() => format!("`{path}{line_part} (Diff · {section})`"),
+            Some(section) if !section.is_empty() => {
+                format!("`{path}{line_part} (Diff · {section})`")
+            }
             _ => format!("`{path}{line_part} (Diff)`"),
         }
     } else {
@@ -2106,7 +2099,9 @@ fn starts_with_explicit_quote_header(rest: &str) -> bool {
     if first_line.starts_with("```") {
         return true;
     }
-    if let Some(inner) = first_line.strip_prefix('`').and_then(|s| s.strip_suffix('`'))
+    if let Some(inner) = first_line
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
         && !inner.is_empty()
         && !inner.starts_with('`')
         && let Some(next_line) = lines.next()
@@ -2140,7 +2135,10 @@ fn parse_leading_quote_block(lines: &[&str], start: usize) -> Option<(usize, Vec
         && let Some((fence_end, body)) = consume_fenced_block(lines, start + 1)
     {
         let snippet = sanitize_single_line(&body, 80);
-        return Some((fence_end, vec![snippet, "代码片段".into(), "AI 代码".into()]));
+        return Some((
+            fence_end,
+            vec![snippet, "代码片段".into(), "AI 代码".into()],
+        ));
     }
 
     // 3. file / diff / doc：头部反引号位置行 + 紧随围栏或 blockquote
@@ -2222,7 +2220,9 @@ fn consume_blockquote(lines: &[&str], start: usize) -> Option<(usize, String)> {
     let mut i = start;
     let mut stripped_lines = Vec::new();
     while i < lines.len() && lines[i].starts_with('>') {
-        let mut content = lines[i].strip_prefix("> ").unwrap_or_else(|| lines[i].trim_start_matches('>'));
+        let mut content = lines[i]
+            .strip_prefix("> ")
+            .unwrap_or_else(|| lines[i].trim_start_matches('>'));
         if i == start {
             content = content
                 .strip_prefix("[AI]")
@@ -2472,7 +2472,8 @@ pub(crate) fn scan_inline_mention_spans(text: &str) -> Vec<InlineMentionSpan> {
                         let close_ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
                         let rest = &trimmed[close_ticks..];
                         cursor = if next_end < len { next_end + 1 } else { len };
-                        if close_ticks >= fence_len && rest.bytes().all(|b| matches!(b, b' ' | b'\t'))
+                        if close_ticks >= fence_len
+                            && rest.bytes().all(|b| matches!(b, b' ' | b'\t'))
                         {
                             break;
                         }
@@ -2582,9 +2583,7 @@ pub(crate) fn scan_inline_mention_spans(text: &str) -> Vec<InlineMentionSpan> {
                     if !cleaned.is_empty() {
                         // 保留目录尾随 `/`（若紧跟在 cleaned 之后），但不把紧跟的标点纳入替换跨度。
                         let mut token_end = i + 1 + cleaned.len();
-                        while token_end < cursor
-                            && matches!(bytes[token_end], b'/' | b'\\')
-                        {
+                        while token_end < cursor && matches!(bytes[token_end], b'/' | b'\\') {
                             token_end += 1;
                         }
                         spans.push(InlineMentionSpan {
@@ -2649,9 +2648,14 @@ fn normalize_inline_absolute_mention_path(raw: &str) -> Option<String> {
     let unified = value.replace('\\', "/");
     let lower = unified.to_ascii_lowercase();
     // 排除应用上传暂存目录，避免历史编辑误删外部上传附件的 UserInput::Mention。
-    if ["/staged-input-files/", "/desktop-input-files/", "/remote-input-files/", "/input-files/"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    if [
+        "/staged-input-files/",
+        "/desktop-input-files/",
+        "/remote-input-files/",
+        "/input-files/",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
     {
         return None;
     }
@@ -2671,8 +2675,13 @@ fn normalize_inline_absolute_mention_path(raw: &str) -> Option<String> {
             }
             parts.push(seg);
         }
-        return (!parts.is_empty())
-            .then(|| format!("{}:/{}", (bytes[0] as char).to_ascii_uppercase(), parts.join("/")));
+        return (!parts.is_empty()).then(|| {
+            format!(
+                "{}:/{}",
+                (bytes[0] as char).to_ascii_uppercase(),
+                parts.join("/")
+            )
+        });
     }
     let wsl_unc = if lower.starts_with("//wsl.localhost/") {
         Some(("wsl.localhost", &unified["//wsl.localhost/".len()..]))
@@ -2685,7 +2694,12 @@ fn normalize_inline_absolute_mention_path(raw: &str) -> Option<String> {
         let mut iter = rest.splitn(2, '/');
         let distro = iter.next().unwrap_or("");
         let tail = iter.next().unwrap_or("");
-        if distro.is_empty() || distro == "." || distro == ".." || tail.is_empty() || tail.contains(':') {
+        if distro.is_empty()
+            || distro == "."
+            || distro == ".."
+            || tail.is_empty()
+            || tail.contains(':')
+        {
             return None;
         }
         let mut parts = Vec::new();
@@ -2810,14 +2824,25 @@ mod tests {
         ];
         let assembled = assemble_message("请检查这两处逻辑", quotes, Some("cid-1".into())).unwrap();
         // 引用在前、提问在后
-        assert!(assembled.assembled_prompt.starts_with("> [AI] 第一行内容\n> 第二行内容\n\n`src/lib.rs:L10-L12`\n````rust\n"));
+        assert!(
+            assembled
+                .assembled_prompt
+                .starts_with("> [AI] 第一行内容\n> 第二行内容\n\n`src/lib.rs:L10-L12`\n````rust\n")
+        );
         assert!(assembled.assembled_prompt.ends_with("\n\n请检查这两处逻辑"));
         // 含三反引号的内容自动升级为四反引号围栏
-        assert!(assembled.assembled_prompt.contains("````rust\nlet fence = \"```\";\nprintln!(\"{fence}\");\n````"));
+        assert!(
+            assembled
+                .assembled_prompt
+                .contains("````rust\nlet fence = \"```\";\nprintln!(\"{fence}\");\n````")
+        );
 
         let lines: Vec<&str> = assembled.assembled_prompt.split('\n').collect();
         let q0_range = assembled.entry.quotes[0].line_range;
-        assert_eq!(lines[q0_range[0]..q0_range[1]], vec!["> [AI] 第一行内容", "> 第二行内容"]);
+        assert_eq!(
+            lines[q0_range[0]..q0_range[1]],
+            vec!["> [AI] 第一行内容", "> 第二行内容"]
+        );
         let pr = assembled.entry.prompt_line_range.unwrap();
         assert_eq!(lines[pr[0]..pr[1]], vec!["请检查这两处逻辑"]);
     }
@@ -2832,7 +2857,10 @@ mod tests {
         .unwrap();
         assert_eq!(assembled.pure_prompt, "");
         assert_eq!(assembled.entry.prompt_line_range, None);
-        assert_eq!(assembled.assembled_prompt, "> [AI] NullPointerException at line 42");
+        assert_eq!(
+            assembled.assembled_prompt,
+            "> [AI] NullPointerException at line 42"
+        );
         assert_eq!(
             default_title_source(&assembled.pure_prompt, &assembled.quotes),
             "NullPointerException at line 42"
@@ -2898,7 +2926,10 @@ mod tests {
         });
         store.attach_item(Some("thread-skill"), &mut item_with_args);
         assert_eq!(item_with_args["quotePromptText"], "/fai-ops 123");
-        assert_eq!(item_with_args["quotedReferences"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            item_with_args["quotedReferences"].as_array().unwrap().len(),
+            1
+        );
 
         let mut item_claude_collapsed = json!({
             "type": "userMessage",
@@ -2908,7 +2939,13 @@ mod tests {
         });
         store.attach_item(Some("thread-skill"), &mut item_claude_collapsed);
         assert_eq!(item_claude_collapsed["quotePromptText"], "/fai-ops");
-        assert_eq!(item_claude_collapsed["quotedReferences"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            item_claude_collapsed["quotedReferences"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         let naming = store
             .naming_prompt_for_message("thread-skill", "/fai-ops > [AI] 单行引用内容", 2000)
             .unwrap();
@@ -2930,7 +2967,8 @@ mod tests {
     }
 
     #[test]
-    fn store_projects_user_and_steering_items_without_overwriting_display_text_and_supports_fork_and_delete() {
+    fn store_projects_user_and_steering_items_without_overwriting_display_text_and_supports_fork_and_delete()
+     {
         let dir = tempdir().unwrap();
         let db = storage::Database::open(dir.path()).unwrap();
         let store = QuoteStore::new(db);
@@ -2990,7 +3028,9 @@ mod tests {
         let too_many = json!(vec![sample_message_quote("a"); MAX_QUOTES + 1]);
         assert!(parse_and_validate_quotes(&too_many).is_err());
 
-        let too_long_single = json!([sample_message_quote(&"x".repeat(MAX_SINGLE_QUOTE_CHARS + 1))]);
+        let too_long_single = json!([sample_message_quote(
+            &"x".repeat(MAX_SINGLE_QUOTE_CHARS + 1)
+        )]);
         assert!(parse_and_validate_quotes(&too_long_single).is_err());
 
         let too_long_total = json!([
@@ -3007,7 +3047,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let db = storage::Database::open(dir.path()).unwrap();
         let store = QuoteStore::new(db);
-        let assembled = assemble_message("请复查", vec![sample_message_quote("相同摘录")], Some("cid-new".into())).unwrap();
+        let assembled = assemble_message(
+            "请复查",
+            vec![sample_message_quote("相同摘录")],
+            Some("cid-new".into()),
+        )
+        .unwrap();
 
         // 已存在的老会话先加载空桶
         store.ensure_thread_loaded("old-thread");
@@ -3050,13 +3095,24 @@ mod tests {
             None,
         )
         .unwrap();
-        let expected_multi: String = "`foo()` 为什么报错？ 第二段继续补充说明".chars().take(30).collect();
-        assert!(matches_default_title(&expected_multi, &multi.assembled_prompt, 30));
+        let expected_multi: String = "`foo()` 为什么报错？ 第二段继续补充说明"
+            .chars()
+            .take(30)
+            .collect();
+        assert!(matches_default_title(
+            &expected_multi,
+            &multi.assembled_prompt,
+            30
+        ));
         // 经 naming_prompt_source 生成的带 `[引用：...]` 文本也能匹配
         let naming = naming_prompt_source(&multi.pure_prompt, &multi.quotes);
         assert!(matches_default_title(&expected_multi, &naming, 30));
         // 手动修改后的自定义标题绝不误判为默认标题
-        assert!(!matches_default_title("用户手动起的标题", &multi.assembled_prompt, 30));
+        assert!(!matches_default_title(
+            "用户手动起的标题",
+            &multi.assembled_prompt,
+            30
+        ));
 
         // 空正文仅引用 workspaceFile
         let ws_only = assemble_message(
@@ -3084,7 +3140,11 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(matches_default_title("lib.rs", &ws_only.assembled_prompt, 36));
+        assert!(matches_default_title(
+            "lib.rs",
+            &ws_only.assembled_prompt,
+            36
+        ));
 
         // 空正文仅引用文件片段
         let file_only = assemble_message(
@@ -3114,7 +3174,11 @@ mod tests {
         .unwrap();
         let default_file_title = default_title_source("", &file_only.quotes);
         let clipped: String = default_file_title.chars().take(30).collect();
-        assert!(matches_default_title(&clipped, &file_only.assembled_prompt, 30));
+        assert!(matches_default_title(
+            &clipped,
+            &file_only.assembled_prompt,
+            30
+        ));
 
         // 回归 R2-03：超 2000 字长引用 + 短提问、以及引用 + 上传本地文件附件尾块，均须准确匹配默认标题。
         let long_quote = assemble_message(
@@ -3145,8 +3209,18 @@ mod tests {
         let dir = tempdir().unwrap();
         let db = storage::Database::open(dir.path()).unwrap();
         let store = QuoteStore::new(db);
-        let m1 = assemble_message("问题一", vec![sample_message_quote("摘录一")], Some("c1".into())).unwrap();
-        let m2 = assemble_message("问题二", vec![sample_message_quote("摘录二")], Some("c2".into())).unwrap();
+        let m1 = assemble_message(
+            "问题一",
+            vec![sample_message_quote("摘录一")],
+            Some("c1".into()),
+        )
+        .unwrap();
+        let m2 = assemble_message(
+            "问题二",
+            vec![sample_message_quote("摘录二")],
+            Some("c2".into()),
+        )
+        .unwrap();
         store.register("parent", m1.entry.clone());
         store.register("parent", m2.entry.clone());
 
@@ -3272,9 +3346,12 @@ mod tests {
         assert!(crate::queue_input::edit_content(&original, &spoof_draft_only, false).is_err());
 
         let legacy_no_quotes = json!({ "prompt": "仅改文字" });
-        let legacy_err = crate::queue_input::edit_content(&original, &legacy_no_quotes, false).unwrap_err();
+        let legacy_err =
+            crate::queue_input::edit_content(&original, &legacy_no_quotes, false).unwrap_err();
         assert_eq!(
-            legacy_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
+            legacy_err
+                .downcast_ref::<ApiError>()
+                .map(|e| e.status_code()),
             Some(409)
         );
         // A-02：旧版 queuedDraftEditing 客户端带 composerDraft 但不知 quotes 时也必须报 409，绝不静默清空引用
@@ -3282,9 +3359,12 @@ mod tests {
             "prompt": "仅改文字",
             "composerDraft": { "text": "仅改文字", "skills": [] }
         });
-        let legacy_draft_err = crate::queue_input::edit_content(&original, &legacy_with_draft, false).unwrap_err();
+        let legacy_draft_err =
+            crate::queue_input::edit_content(&original, &legacy_with_draft, false).unwrap_err();
         assert_eq!(
-            legacy_draft_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
+            legacy_draft_err
+                .downcast_ref::<ApiError>()
+                .map(|e| e.status_code()),
             Some(409)
         );
         // A-03：任意写请求省略顶层 quotes 却偷渡非空 composerDraft.quotes 必须被 validate_draft 拒绝
@@ -3310,14 +3390,22 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(spaced_goal.assembled_prompt.starts_with("> [AI] 上下文\n\n/ goal 说明一下"));
+        assert!(
+            spaced_goal
+                .assembled_prompt
+                .starts_with("> [AI] 上下文\n\n/ goal 说明一下")
+        );
         let newline_goal = assemble_message(
             "/\ngoal 说明一下",
             vec![sample_message_quote("上下文")],
             None,
         )
         .unwrap();
-        assert!(newline_goal.assembled_prompt.starts_with("> [AI] 上下文\n\n/\ngoal 说明一下"));
+        assert!(
+            newline_goal
+                .assembled_prompt
+                .starts_with("> [AI] 上下文\n\n/\ngoal 说明一下")
+        );
 
         assert!(is_goal_slash_prompt("/goal"));
         assert!(is_goal_slash_prompt("  /GOAL\n目标"));
@@ -3430,7 +3518,11 @@ mod tests {
         // 原真实默认标题（完整纯提问）仍应准确命中。
         assert!(matches_default_title("/fai-ops > 检查这段", raw, 30));
         // Claude 规整的裸技能单行形态（无空行分隔）仍应回退展开并命中。
-        assert!(matches_default_title("/fai-ops", "/fai-ops > [AI] 内容", 30));
+        assert!(matches_default_title(
+            "/fai-ops",
+            "/fai-ops > [AI] 内容",
+            30
+        ));
 
         // Claude 裸技能 + ≥2 条引用规整形态（第 1 条引用并到第 0 行、第 2 条引用由空行分隔）也必须准确命中默认标题。
         assert!(matches_default_title(
@@ -3549,8 +3641,14 @@ mod tests {
         assert_eq!(inline_only.pure_prompt, inline_text_prompt);
         assert_eq!(inline_only.entry.quotes.len(), 2);
         assert_eq!(inline_only.entry.quotes[0].id, "iq-1");
-        assert_eq!(inline_only.entry.quotes[0].placement.as_deref(), Some("inline"));
-        assert_eq!(inline_only.entry.quotes[0].prompt_range, q_inline_msg.prompt_range);
+        assert_eq!(
+            inline_only.entry.quotes[0].placement.as_deref(),
+            Some("inline")
+        );
+        assert_eq!(
+            inline_only.entry.quotes[0].prompt_range,
+            q_inline_msg.prompt_range
+        );
         assert_eq!(inline_only.entry.quotes[1].id, "iq-2");
         assert_eq!(
             naming_prompt_source(&inline_only.pure_prompt, &inline_only.quotes),

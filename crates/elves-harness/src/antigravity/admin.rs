@@ -119,7 +119,10 @@ impl Antigravity {
             .await
             .unwrap_or_else(|_| (json!({ "exists": false }), Vec::new()))
         } else {
-            (json!({ "exists": false, "reason": "gemini_root_unavailable" }), Vec::new())
+            (
+                json!({ "exists": false, "reason": "gemini_root_unavailable" }),
+                Vec::new(),
+            )
         };
         let candidates: Vec<Value> = candidates
             .into_iter()
@@ -185,7 +188,10 @@ impl Antigravity {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.storage_failed.load(Ordering::Acquire),
-            error(503, "Antigravity 业务存储曾写入失败，已暂停维护写入；请先核对磁盘后重启 Elves")
+            error(
+                503,
+                "Antigravity 业务存储曾写入失败，已暂停维护写入；请先核对磁盘后重启 Elves"
+            )
         );
         anyhow::ensure!(
             self.is_accepting(),
@@ -194,12 +200,18 @@ impl Antigravity {
         anyhow::ensure!(!c.deleted, error(409, "目标会话已删除，拒绝在线维护"));
         anyhow::ensure!(
             !c.active() && !c.compacting(),
-            error(409, "目标会话当前正在执行或压缩中，请等待空闲后再执行在线维护")
+            error(
+                409,
+                "目标会话当前正在执行或压缩中，请等待空闲后再执行在线维护"
+            )
         );
         if require_empty_queue {
             anyhow::ensure!(
                 c.remote_queue.messages.is_empty() && c.remote_queue.edits.is_empty(),
-                error(409, "目标会话仍有待发送或编辑中的队列消息，请先清空队列后再重绑 nativeId")
+                error(
+                    409,
+                    "目标会话仍有待发送或编辑中的队列消息，请先清空队列后再重绑 nativeId"
+                )
             );
         } else {
             let has_in_flight_queue = c
@@ -213,7 +225,10 @@ impl Antigravity {
                     .any(|e| !matches!(e.state.as_str(), "editing" | "committed" | "canceled"));
             anyhow::ensure!(
                 !has_in_flight_queue,
-                error(409, "目标会话存在在途或结果待核对的队列消息，请先核对后再维护")
+                error(
+                    409,
+                    "目标会话存在在途或结果待核对的队列消息，请先核对后再维护"
+                )
             );
         }
         let has_requests = self
@@ -247,7 +262,9 @@ impl Antigravity {
             )),
             ExternalOccupancy::Unknown => Err(error(
                 503,
-                format!("无法确认{label}的外部占用状态（WSL 探测失败或本地目录不可解析），已按安全策略拒绝在线维护"),
+                format!(
+                    "无法确认{label}的外部占用状态（WSL 探测失败或本地目录不可解析），已按安全策略拒绝在线维护"
+                ),
             )),
         }
     }
@@ -267,7 +284,10 @@ impl Antigravity {
                 .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
             if conv.native_id != expected_native_id || conv.active() || conv.compacting() {
-                return Err(error(409, "目标会话当前正在执行或状态已变化，本次在线维护已取消"));
+                return Err(error(
+                    409,
+                    "目标会话当前正在执行或状态已变化，本次在线维护已取消",
+                ));
             }
             if self
                 .requests
@@ -276,7 +296,10 @@ impl Antigravity {
                 .get(thread_id)
                 .is_some_and(|map| !map.is_empty())
             {
-                return Err(error(409, "目标会话存在待处理审批或提问，本次在线维护已取消"));
+                return Err(error(
+                    409,
+                    "目标会话存在待处理审批或提问，本次在线维护已取消",
+                ));
             }
             let inst_id = conv.config.instance_id();
             let mut runtimes = self.runtimes.lock().await;
@@ -396,10 +419,12 @@ impl Antigravity {
         self.ensure_maintenance_unoccupied(Some(thread_id), &c.config, &c.native_id, "目标会话")
             .await?;
 
-        let gemini_root = self
-            .resolve_gemini_root(&c.config)
-            .await
-            .ok_or_else(|| error(503, "无法解析该实例的 Antigravity 本地目录，已取消重载并保留现有内容"))?;
+        let gemini_root = self.resolve_gemini_root(&c.config).await.ok_or_else(|| {
+            error(
+                503,
+                "无法解析该实例的 Antigravity 本地目录，已取消重载并保留现有内容",
+            )
+        })?;
         let read_root = gemini_root.clone();
         let read_native_id = c.native_id.clone();
         let parsed = match tokio::task::spawn_blocking(move || {
@@ -537,7 +562,10 @@ impl Antigravity {
             .await?;
         anyhow::ensure!(
             c.native_id != new_native_id,
-            error(409, "目标会话已指向该 nativeId，无需重绑；如需重新投影请使用 reloadThreadFromDisk")
+            error(
+                409,
+                "目标会话已指向该 nativeId，无需重绑；如需重新投影请使用 reloadThreadFromDisk"
+            )
         );
         self.deletions.barrier(&inst_id, &c.native_id)?;
         self.deletions.barrier(&inst_id, new_native_id)?;
@@ -591,9 +619,7 @@ impl Antigravity {
             local_store::LocalTranscriptRead::Unreadable => {
                 return Err(error(
                     422,
-                    format!(
-                        "目标 nativeId={new_native_id} 的本地转录损坏或无法解析，拒绝重绑"
-                    ),
+                    format!("目标 nativeId={new_native_id} 的本地转录损坏或无法解析，拒绝重绑"),
                 ));
             }
             local_store::LocalTranscriptRead::NotFound => {

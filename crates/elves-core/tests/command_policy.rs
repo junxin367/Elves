@@ -21,14 +21,11 @@ const VISIBLE_COMMAND_ALLOWLIST: &[&str] = &[
 ];
 
 /// 仅允许经 ConPTY（无窗口伪终端）验证过的后台 TUI 模块调用 `portable_pty::CommandBuilder::new`。
-const CONPTY_COMMAND_BUILDER_ALLOWLIST: &[&str] = &[
-    "crates/elves-harness/src/antigravity/quota_tui.rs",
-];
+const CONPTY_COMMAND_BUILDER_ALLOWLIST: &[&str] =
+    &["crates/elves-harness/src/antigravity/quota_tui.rs"];
 
 /// 仅允许统一桌面可见唤醒引擎直接调用 Win32 ShellExecute / CreateProcess。
-const WIN32_SHELL_EXEC_ALLOWLIST: &[&str] = &[
-    "crates/elves-core/src/desktop_launch/start.rs",
-];
+const WIN32_SHELL_EXEC_ALLOWLIST: &[&str] = &["crates/elves-core/src/desktop_launch/start.rs"];
 
 const NODE_HIDDEN_PROCESS_HELPER: &str = "scripts/hidden-process.mjs";
 
@@ -116,10 +113,7 @@ fn strip_rust_comments_and_strings(source: &str) -> String {
         if !prev_is_ident {
             let raw_start = if bytes[i] == b'r' {
                 Some(i + 1)
-            } else if i + 1 < len
-                && matches!(bytes[i], b'b' | b'c')
-                && bytes[i + 1] == b'r'
-            {
+            } else if i + 1 < len && matches!(bytes[i], b'b' | b'c') && bytes[i + 1] == b'r' {
                 Some(i + 2)
             } else {
                 None
@@ -136,7 +130,10 @@ fn strip_rust_comments_and_strings(source: &str) -> String {
                     while i < len {
                         if bytes[i] == b'"' {
                             let mut matched = 0usize;
-                            while matched < hashes && i + 1 + matched < len && bytes[i + 1 + matched] == b'#' {
+                            while matched < hashes
+                                && i + 1 + matched < len
+                                && bytes[i + 1 + matched] == b'#'
+                            {
                                 matched += 1;
                             }
                             if matched == hashes {
@@ -429,13 +426,16 @@ fn workspace_rust_code_uses_unified_command_utility_without_bypass() {
         collect_files(&root.join(top), "rs", &mut rust_files);
     }
     rust_files.sort();
-    assert!(!rust_files.is_empty(), "应扫描到 workspace 内的 Rust 源码文件");
+    assert!(
+        !rust_files.is_empty(),
+        "应扫描到 workspace 内的 Rust 源码文件"
+    );
 
     let mut violations = Vec::new();
     for path in rust_files {
         let rel = rel_posix(&root, &path);
-        let source = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("无法读取 {rel}: {error}"));
+        let source =
+            fs::read_to_string(&path).unwrap_or_else(|error| panic!("无法读取 {rel}: {error}"));
         violations.extend(check_rust_source(&rel, &source));
     }
 
@@ -462,9 +462,12 @@ fn workspace_scripts_use_unified_hidden_process_helpers() {
             if rel == NODE_HIDDEN_PROCESS_HELPER {
                 continue;
             }
-            let source = fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("无法读取 {rel}: {error}"));
-            if source.contains("node:child_process") || source.contains("\"child_process\"") || source.contains("'child_process'") {
+            let source =
+                fs::read_to_string(&path).unwrap_or_else(|error| panic!("无法读取 {rel}: {error}"));
+            if source.contains("node:child_process")
+                || source.contains("\"child_process\"")
+                || source.contains("'child_process'")
+            {
                 violations.push(format!(
                     "{rel}: 禁止直接导入 child_process，请统一复用 scripts/hidden-process.mjs"
                 ));
@@ -477,8 +480,8 @@ fn workspace_scripts_use_unified_hidden_process_helpers() {
     ps_files.sort();
     for path in ps_files {
         let rel = rel_posix(&root, &path);
-        let source = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("无法读取 {rel}: {error}"));
+        let source =
+            fs::read_to_string(&path).unwrap_or_else(|error| panic!("无法读取 {rel}: {error}"));
         violations.extend(check_powershell_start_process(&rel, &source));
     }
 

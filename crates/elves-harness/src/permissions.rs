@@ -59,12 +59,8 @@ pub(super) const CLAUDE_MODES: &[&str] = &[
 ];
 // 用户要求 Antigravity 权限菜单去除计划模式，增加无限制模式（bypassPermissions，对应官方 `agy acp --dangerously-skip-permissions`）；
 // 其余三项严格对齐官方 `agy acp` 的 `session/set_mode` 可用模式。
-pub(super) const ANTIGRAVITY_MODES: &[&str] = &[
-    "default",
-    "accept-edits",
-    "auto",
-    "bypassPermissions",
-];
+pub(super) const ANTIGRAVITY_MODES: &[&str] =
+    &["default", "accept-edits", "auto", "bypassPermissions"];
 
 pub(super) fn validate_mode<'a>(backend: &str, value: &'a Value) -> Result<&'a str, ApiError> {
     let modes = match backend {
@@ -91,9 +87,17 @@ pub(super) struct Selection {
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
     let selections: BTreeMap<String, Selection> = serde_json::from_value(value.clone())?;
     for (thread, selection) in selections {
-        anyhow::ensure!(!thread.is_empty() && !selection.instance_id.is_empty(), "会话权限记录缺少身份");
-        let backend = if selection.instance_id.starts_with("claude") { "claude" }
-            else if selection.instance_id.starts_with("antigravity") { "antigravity" } else { "codex" };
+        anyhow::ensure!(
+            !thread.is_empty() && !selection.instance_id.is_empty(),
+            "会话权限记录缺少身份"
+        );
+        let backend = if selection.instance_id.starts_with("claude") {
+            "claude"
+        } else if selection.instance_id.starts_with("antigravity") {
+            "antigravity"
+        } else {
+            "codex"
+        };
         validate_mode(backend, &json!(selection.mode))?;
     }
     Ok(())
@@ -141,7 +145,10 @@ impl SessionPermissions {
             },
         );
         let permit = authorization.prepare_dispatch().await?;
-        permit.commit(|| self.storage.write(crate::storage::Domain::Permissions, &next))?;
+        permit.commit(|| {
+            self.storage
+                .write(crate::storage::Domain::Permissions, &next)
+        })?;
         *selections = next;
         Ok(revision)
     }
@@ -193,7 +200,8 @@ pub(super) fn config_target(
     if home.is_empty() || !root.is_absolute() {
         return Err(ApiError::new(403, "实例配置目录无效"));
     }
-    let antigravity_home_root = if instance.backend == "antigravity" && !environment.home.is_empty() {
+    let antigravity_home_root = if instance.backend == "antigravity" && !environment.home.is_empty()
+    {
         if environment.distribution.is_empty() {
             Some(PathBuf::from(&environment.home))
         } else {
@@ -894,7 +902,10 @@ pub(super) async fn initialize_claude_recaps_with_force(
     // 严格遵守“绝不唤醒已停止 WSL 发行版”约束：正式运行下仅对本机或当前已处于 Running 态的 WSL 实例检查配置，
     // 彻底避免经 `\\wsl.localhost\<distro>\...` UNC 路径冷拉起已停止的 WSL 虚拟机（隔离测试夹具保留原有直测路径）。
     #[cfg(not(test))]
-    let running_wsl: Vec<String> = if candidates.iter().any(|instance| !instance.distribution.is_empty()) {
+    let running_wsl: Vec<String> = if candidates
+        .iter()
+        .any(|instance| !instance.distribution.is_empty())
+    {
         super::preferences::running_wsl_distributions().await
     } else {
         Vec::new()
@@ -907,7 +918,9 @@ pub(super) async fn initialize_claude_recaps_with_force(
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(&instance.distribution))
         {
-            results.push(json!({"instanceId": instance.id, "initialized": false, "skippedStoppedWsl": true}));
+            results.push(
+                json!({"instanceId": instance.id, "initialized": false, "skippedStoppedWsl": true}),
+            );
             continue;
         }
         let target = match config_target(environments, &instance.id) {
@@ -936,10 +949,9 @@ pub(super) async fn initialize_claude_recaps_with_force(
         let result = async {
             // 先在阻塞线程池无锁只读检查；99% 场景已有明确配置，直接缓存并跳过全局 CONFIG_WRITE 写锁。
             let read_path = target.path.clone();
-            let (text, _revision) =
-                tokio::task::spawn_blocking(move || read_file(&read_path))
-                    .await
-                    .map_err(|_| ApiError::new(500, "读取 Claude 配置任务异常"))??;
+            let (text, _revision) = tokio::task::spawn_blocking(move || read_file(&read_path))
+                .await
+                .map_err(|_| ApiError::new(500, "读取 Claude 配置任务异常"))??;
             if missing_claude_recap_default(&text)?.is_none() {
                 recap_init_cache()
                     .lock()

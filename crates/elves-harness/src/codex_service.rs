@@ -77,8 +77,7 @@ impl StdioProcessJob {
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
             .is_ok();
-            let assigned = configured
-                && AssignProcessToJobObject(job, HANDLE(raw_process)).is_ok();
+            let assigned = configured && AssignProcessToJobObject(job, HANDLE(raw_process)).is_ok();
             if !assigned {
                 let _ = CloseHandle(job);
                 return None;
@@ -369,7 +368,10 @@ async fn private_service(
     // .cmd/.sh 包装器启动的是一棵子进程树，记录到的 PID 不是真正的 app-server，无法新托管为私有服务；
     // 但若同一 CODEX_HOME 下已有存活的旧私有服务，必须先复用（有会话时）或安全停止（空闲时），
     // 不能直接跳过接管另起 stdio 进程造成双 app-server 互锁。
-    let selected_version = candidate.version.as_ref().map(|version| version.raw.as_str());
+    let selected_version = candidate
+        .version
+        .as_ref()
+        .map(|version| version.raw.as_str());
     if candidate.shell || selected_version.is_none() {
         let decision = reconcile_running_server_before_stdio(
             crate::codex_server::running(codex_home),
@@ -379,8 +381,7 @@ async fn private_service(
         )
         .await;
         if let RunningServerDecision::Reuse(server) = decision {
-            let connection =
-                crate::codex_server::connect_running(&server, REQUEST_TIMEOUT).await?;
+            let connection = crate::codex_server::connect_running(&server, REQUEST_TIMEOUT).await?;
             return Ok(RunningService {
                 child: connection.child,
                 process_job: None,
@@ -561,10 +562,7 @@ fn stdio_isolated_service(
     })
 }
 
-fn command_with_args<const N: usize>(
-    candidate: &Candidate,
-    args: [&str; N],
-) -> Command {
+fn command_with_args<const N: usize>(candidate: &Candidate, args: [&str; N]) -> Command {
     #[cfg(not(windows))]
     if candidate.shell {
         let command_line = std::iter::once(format!("\"{}\"", candidate.path.display()))
@@ -665,7 +663,9 @@ fn resolve_npm_codex_binary_for_arch(wrapper: &Path, arch: &str) -> Option<PathB
     }
     probes
         .into_iter()
-        .find(|candidate| candidate.is_file() && !crate::cli_wrapper::is_desktop_codex_path(candidate))
+        .find(|candidate| {
+            candidate.is_file() && !crate::cli_wrapper::is_desktop_codex_path(candidate)
+        })
         .map(|candidate| canonical_display_path(&candidate))
 }
 
@@ -722,9 +722,7 @@ async fn discover_candidates() -> Vec<Candidate> {
                         || extension.eq_ignore_ascii_case("bat")
                         || extension.eq_ignore_ascii_case("sh")
                 });
-            if shell
-                && let Some(native_exe) = resolve_windows_npm_codex_binary(&path)
-            {
+            if shell && let Some(native_exe) = resolve_windows_npm_codex_binary(&path) {
                 add(native_exe, false);
             }
             add(path, shell);
@@ -735,17 +733,14 @@ async fn discover_candidates() -> Vec<Candidate> {
     // 在阻塞线程池中按并发上限 4 探测各候选版本，既避免在 Tokio worker 上串行阻塞，也防止异常超长 PATH 瞬时打满线程池。
     use futures_util::StreamExt;
     let candidate_paths: Vec<PathBuf> = candidates.iter().map(|c| c.path.clone()).collect();
-    let probed_versions: Vec<_> = futures_util::stream::iter(candidate_paths.into_iter().map(|path| {
-        async move {
-            tokio::task::spawn_blocking(move || {
-                crate::cli_wrapper::probe_codex_cli_version(&path)
-            })
-            .await
-        }
-    }))
-    .buffered(4)
-    .collect()
-    .await;
+    let probed_versions: Vec<_> =
+        futures_util::stream::iter(candidate_paths.into_iter().map(|path| async move {
+            tokio::task::spawn_blocking(move || crate::cli_wrapper::probe_codex_cli_version(&path))
+                .await
+        }))
+        .buffered(4)
+        .collect()
+        .await;
     for (candidate, version) in candidates.iter_mut().zip(probed_versions) {
         candidate.version = version.ok().flatten();
     }
@@ -919,7 +914,9 @@ pub(crate) fn normalize_thread(thread: &Value) -> anyhow::Result<Value> {
         .and_then(Value::as_object)
         .is_some_and(|source| source.contains_key("subAgent") || source.contains_key("subagent"));
     if ephemeral
-        || thread.get("attachedToThreadId").is_some_and(|parent| !parent.is_null())
+        || thread
+            .get("attachedToThreadId")
+            .is_some_and(|parent| !parent.is_null())
         || parent_thread_id.is_some()
         || source_is_subagent
         || thread_source.is_some_and(|source| source.eq_ignore_ascii_case("subagent"))
@@ -931,7 +928,8 @@ pub(crate) fn normalize_thread(thread: &Value) -> anyhow::Result<Value> {
 }
 
 pub(crate) fn attached_parent_id(thread: &Value) -> Option<&str> {
-    thread["attachedToThreadId"].as_str()
+    thread["attachedToThreadId"]
+        .as_str()
         .filter(|parent| !parent.is_empty() && thread["id"] != *parent)
 }
 
@@ -940,8 +938,10 @@ pub(crate) fn normalize_session_response(response: &Value) -> anyhow::Result<Val
         return normalize_thread_response(response);
     }
     let raw = &response["thread"];
-    anyhow::ensure!(raw["ephemeral"] == false && subagent_parent_id(raw).is_none(),
-        "原生持久侧边身份无效");
+    anyhow::ensure!(
+        raw["ephemeral"] == false && subagent_parent_id(raw).is_none(),
+        "原生持久侧边身份无效"
+    );
     let mut value = normalize_thread_metadata(raw)?;
     value["viewKind"] = json!("side");
     value["serviceSide"] = json!(true);
@@ -1328,9 +1328,13 @@ mod tests {
         );
         let attached = json!({"id":"persistent-side","cwd":"C:/workspace","ephemeral":false,
             "attachedToThreadId":"main","parentThreadId":null});
-        assert!(normalize_thread(&attached).is_err(), "持久侧边不得进入普通主会话目录");
+        assert!(
+            normalize_thread(&attached).is_err(),
+            "持久侧边不得进入普通主会话目录"
+        );
         let normalized = normalize_session_response(&json!({"thread":attached,
-            "readState":{"firstUnread":{"turnId":"side-turn"},"revision":"r1"}})).unwrap();
+            "readState":{"firstUnread":{"turnId":"side-turn"},"revision":"r1"}}))
+        .unwrap();
         assert_eq!(normalized["viewKind"], "side");
         assert_eq!(normalized["ephemeral"], false);
         assert_eq!(normalized["parentThreadId"], "main");
@@ -1405,7 +1409,9 @@ mod tests {
             ordinal: 0,
         };
 
-        let mut service = spawn_candidate(&candidate, &codex_home, true).await.unwrap();
+        let mut service = spawn_candidate(&candidate, &codex_home, true)
+            .await
+            .unwrap();
         assert_eq!(service.transport, ServiceTransport::Stdio);
         assert!(service.server.is_none());
         let _ = service.child.start_kill();
@@ -1596,7 +1602,10 @@ mod tests {
             ordinal: 0,
         };
         let service = stdio_service(&candidate, &codex_home).unwrap();
-        assert!(service.process_job.is_some(), "Windows stdio 兜底必须挂入 KILL_ON_JOB_CLOSE 作业对象");
+        assert!(
+            service.process_job.is_some(),
+            "Windows stdio 兜底必须挂入 KILL_ON_JOB_CLOSE 作业对象"
+        );
 
         // 等待孙进程写出 PID。
         let mut grandchild_pid = None;
@@ -1622,6 +1631,9 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(exited, "释放 stdio 作业对象后孙进程 {grandchild_pid} 应立即退出");
+        assert!(
+            exited,
+            "释放 stdio 作业对象后孙进程 {grandchild_pid} 应立即退出"
+        );
     }
 }

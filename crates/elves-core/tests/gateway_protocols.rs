@@ -31,12 +31,7 @@ async fn spawn_mock_upstream(router: Router) -> (String, tokio::task::JoinHandle
 
 async fn spawn_test_gateway(
     settings: BackendSettings,
-) -> (
-    tempfile::TempDir,
-    String,
-    Arc<Gateway>,
-    LocalProxyRuntime,
-) {
+) -> (tempfile::TempDir, String, Arc<Gateway>, LocalProxyRuntime) {
     let dir = tempfile::tempdir().unwrap();
     let store = SettingsStore::new(dir.path().join("settings.json"));
     store.save(&settings).unwrap();
@@ -126,9 +121,17 @@ async fn concurrent_four_protocol_probe_normalizes_paths_retries_v1_and_rejects_
 
     let by_proto = |p: RelayProtocol| results.iter().find(|r| r.protocol == p).unwrap();
     assert!(by_proto(RelayProtocol::Responses).supported);
-    assert!(by_proto(RelayProtocol::Responses).base_url.ends_with("/proxy/v1"));
+    assert!(
+        by_proto(RelayProtocol::Responses)
+            .base_url
+            .ends_with("/proxy/v1")
+    );
     assert!(by_proto(RelayProtocol::ChatCompletions).supported);
-    assert!(by_proto(RelayProtocol::ChatCompletions).base_url.ends_with("/proxy/v1"));
+    assert!(
+        by_proto(RelayProtocol::ChatCompletions)
+            .base_url
+            .ends_with("/proxy/v1")
+    );
     assert!(by_proto(RelayProtocol::Anthropic).supported);
     assert!(!by_proto(RelayProtocol::Gemini).supported);
 }
@@ -141,27 +144,30 @@ async fn anthropic_inbound_passthrough_and_count_tokens_work_end_to_end() {
     let router = Router::new()
         .route(
             "/v1/messages",
-            post(move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
-                let seen_clone = seen_clone.clone();
-                async move {
-                    let mut guard = seen_clone.lock().await;
-                    if let Some(v) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-                        guard.push(("x-api-key".into(), v.into()));
+            post(
+                move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let seen_clone = seen_clone.clone();
+                    async move {
+                        let mut guard = seen_clone.lock().await;
+                        if let Some(v) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+                            guard.push(("x-api-key".into(), v.into()));
+                        }
+                        if let Some(v) = headers.get("anthropic-beta").and_then(|v| v.to_str().ok())
+                        {
+                            guard.push(("anthropic-beta".into(), v.into()));
+                        }
+                        axum::Json(json!({
+                            "id": "msg_pass_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": body["model"],
+                            "content": [{"type": "text", "text": "hello from anthropic"}],
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 12, "output_tokens": 5}
+                        }))
                     }
-                    if let Some(v) = headers.get("anthropic-beta").and_then(|v| v.to_str().ok()) {
-                        guard.push(("anthropic-beta".into(), v.into()));
-                    }
-                    axum::Json(json!({
-                        "id": "msg_pass_1",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": body["model"],
-                        "content": [{"type": "text", "text": "hello from anthropic"}],
-                        "stop_reason": "end_turn",
-                        "usage": {"input_tokens": 12, "output_tokens": 5}
-                    }))
-                }
-            }),
+                },
+            ),
         )
         .route(
             "/v1/messages/count_tokens",
@@ -211,7 +217,10 @@ async fn anthropic_inbound_passthrough_and_count_tokens_work_end_to_end() {
         .await
         .unwrap();
     assert_eq!(count_resp.status().as_u16(), 200);
-    assert_eq!(count_resp.json::<Value>().await.unwrap()["input_tokens"], 42);
+    assert_eq!(
+        count_resp.json::<Value>().await.unwrap()["input_tokens"],
+        42
+    );
 
     let captured = seen_headers.lock().await;
     assert!(captured.contains(&("x-api-key".into(), "sk-ant-secret".into())));
@@ -631,7 +640,10 @@ async fn aggregate_fails_over_on_503_but_passes_through_429_untouched_and_merges
         .unwrap();
     assert_eq!(failover_resp.status().as_u16(), 200);
     let failover_json: Value = failover_resp.json().await.unwrap();
-    assert_eq!(failover_json["output"][0]["content"][0]["text"], "from backup");
+    assert_eq!(
+        failover_json["output"][0]["content"][0]["text"],
+        "from backup"
+    );
     assert_eq!(backup_hits.load(Ordering::SeqCst), 1);
 
     // 3) 切回单渠道 p1 并模拟返回 429：必须原样透传 429 与 Retry-After，且后续请求不被本地冷却拦截！
@@ -651,7 +663,12 @@ async fn aggregate_fails_over_on_503_but_passes_through_429_untouched_and_merges
             .unwrap();
         assert_eq!(rate_resp.status().as_u16(), 429);
         assert_eq!(
-            rate_resp.headers().get("retry-after").unwrap().to_str().unwrap(),
+            rate_resp
+                .headers()
+                .get("retry-after")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "17"
         );
         assert_eq!(primary_hits.load(Ordering::SeqCst), expected_hits);
@@ -1070,13 +1087,17 @@ async fn aggregate_fails_over_on_401_and_preserves_429_ratelimit_headers() {
         post(|| async {
             let mut resp: Response = (
                 StatusCode::TOO_MANY_REQUESTS,
-                axum::Json(json!({"error": {"type": "rate_limit_error", "message": "too many requests"}})),
+                axum::Json(
+                    json!({"error": {"type": "rate_limit_error", "message": "too many requests"}}),
+                ),
             )
                 .into_response();
             resp.headers_mut()
                 .insert("retry-after", "23".parse().unwrap());
-            resp.headers_mut()
-                .insert("anthropic-ratelimit-requests-remaining", "0".parse().unwrap());
+            resp.headers_mut().insert(
+                "anthropic-ratelimit-requests-remaining",
+                "0".parse().unwrap(),
+            );
             resp
         }),
     );
@@ -1191,7 +1212,12 @@ fn four_protocol_codec_edge_cases_custom_tools_gemini_schema_anthropic_stream_an
     let ant_custom = encode_anthropic_request(&ir_custom).unwrap();
     // Claude 4.5 使用 enabled + budget_tokens；apply_patch 展开为 5 个结构化动作工具。
     assert_eq!(ant_custom["thinking"]["type"], "enabled");
-    assert!(ant_custom["thinking"]["budget_tokens"].as_u64().unwrap_or(0) >= 1024);
+    assert!(
+        ant_custom["thinking"]["budget_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1024
+    );
     let ant_tool_names: Vec<&str> = ant_custom["tools"]
         .as_array()
         .unwrap()
@@ -1556,7 +1582,12 @@ fn codex_namespace_collaboration_long_names_tool_search_and_allowed_tools_roundt
         .iter()
         .find(|t| t.name == "collaboration__spawn_agent")
         .unwrap();
-    assert!(collab_tool.parameters.pointer("/properties/message/properties/encrypted").is_none());
+    assert!(
+        collab_tool
+            .parameters
+            .pointer("/properties/message/properties/encrypted")
+            .is_none()
+    );
     assert!(ir.tools.iter().all(|t| t.name.len() <= 64));
 
     // 2) `allowed_tools` 在三协议下均严格约束在子集内，不放开全量工具！
@@ -1568,7 +1599,10 @@ fn codex_namespace_collaboration_long_names_tool_search_and_allowed_tools_roundt
     assert_eq!(chat_val["tool_choice"]["type"], "allowed_tools");
     assert_eq!(chat_val["tool_choice"]["allowed_tools"]["mode"], "required");
     let gem_val = encode_gemini_request(&ir);
-    assert_eq!(gem_val["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
+    assert_eq!(
+        gem_val["toolConfig"]["functionCallingConfig"]["mode"],
+        "ANY"
+    );
     assert_eq!(
         gem_val["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"]
             .as_array()
@@ -1660,7 +1694,9 @@ fn web_search_all_directions_codex_to_anthropic_chat_and_claude_to_responses() {
         decode_request as decode_anthropic_request, encode_request as encode_anthropic_request,
     };
     use elves_core::gateway::chat::encode_request as encode_chat_request;
-    use elves_core::gateway::ir::{IrPart, IrResponse, IrStopReason, IrUsage, ProtocolCodecContext};
+    use elves_core::gateway::ir::{
+        IrPart, IrResponse, IrStopReason, IrUsage, ProtocolCodecContext,
+    };
     use elves_core::gateway::responses::{
         decode_request as decode_responses_request, encode_request as encode_responses_request,
         encode_response_with_context,
@@ -1731,7 +1767,12 @@ fn web_search_all_directions_codex_to_anthropic_chat_and_claude_to_responses() {
     assert_eq!(rewritten["output"][0]["type"], "function_call");
     assert_eq!(rewritten["output"][0]["namespace"], "mcp__tavily");
     assert_eq!(rewritten["output"][0]["name"], "tavily_search");
-    assert!(rewritten["output"][0]["arguments"].as_str().unwrap().contains("rust 1.90"));
+    assert!(
+        rewritten["output"][0]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("rust 1.90")
+    );
 
     // 3) Claude Code (`web_search_20250305`) -> OpenAI Responses：原生映射为 `{"type": "web_search"}`！
     let claude_in = json!({
@@ -1782,11 +1823,20 @@ fn pdf_documents_all_directions_and_strict_file_id_and_server_state_guards() {
     let ir = decode_responses_request(&pdf_req).unwrap();
     let ant = encode_anthropic_request(&ir).unwrap();
     assert_eq!(ant["messages"][0]["content"][1]["type"], "document");
-    assert_eq!(ant["messages"][0]["content"][1]["source"]["media_type"], "application/pdf");
-    assert_eq!(ant["messages"][2]["content"][0]["content"][0]["type"], "document");
+    assert_eq!(
+        ant["messages"][0]["content"][1]["source"]["media_type"],
+        "application/pdf"
+    );
+    assert_eq!(
+        ant["messages"][2]["content"][0]["content"][0]["type"],
+        "document"
+    );
 
     let gem = encode_gemini_request(&ir);
-    assert_eq!(gem["contents"][0]["parts"][1]["inlineData"]["mimeType"], "application/pdf");
+    assert_eq!(
+        gem["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+        "application/pdf"
+    );
 
     let chat_v = encode_chat_request(&ir);
     assert_eq!(chat_v["messages"][0]["content"][1]["type"], "file");
@@ -1810,19 +1860,28 @@ fn pdf_documents_all_directions_and_strict_file_id_and_server_state_guards() {
     assert_eq!(resp_v["input"][0]["content"][0]["filename"], "spec.pdf");
 
     // 3) 跨协议拒绝 `file_id` 图片及未解析 `previous_response_id` / `item_reference`
-    assert!(decode_responses_request(&json!({
-        "model": "claude-sonnet-4-6",
-        "input": [{"role": "user", "content": [{"type": "input_image", "file_id": "file-123"}]}]
-    })).is_err());
-    assert!(decode_responses_request(&json!({
-        "model": "claude-sonnet-4-6",
-        "previous_response_id": "resp_old_1",
-        "input": "continue"
-    })).is_err());
-    assert!(decode_responses_request(&json!({
-        "model": "claude-sonnet-4-6",
-        "input": [{"type": "item_reference", "id": "item_1"}]
-    })).is_err());
+    assert!(
+        decode_responses_request(&json!({
+            "model": "claude-sonnet-4-6",
+            "input": [{"role": "user", "content": [{"type": "input_image", "file_id": "file-123"}]}]
+        }))
+        .is_err()
+    );
+    assert!(
+        decode_responses_request(&json!({
+            "model": "claude-sonnet-4-6",
+            "previous_response_id": "resp_old_1",
+            "input": "continue"
+        }))
+        .is_err()
+    );
+    assert!(
+        decode_responses_request(&json!({
+            "model": "claude-sonnet-4-6",
+            "input": [{"type": "item_reference", "id": "item_1"}]
+        }))
+        .is_err()
+    );
 }
 
 #[test]
@@ -1842,20 +1901,39 @@ fn stream_truncation_pause_turn_premature_eof_chat_split_tool_dialects_and_usage
 
     // 1) 四协议异常断流（无终态标志提前 EOF）必须返回 IrEvent::Error，绝不伪造 Done！
     let mut ant_eof = AnthropicStreamDecoder::default();
-    ant_eof.decode_frame(Some("message_start"), r#"{"type":"message_start","message":{"id":"m1","model":"claude-sonnet-4-6"}}"#);
-    assert!(matches!(ant_eof.finish().first(), Some(IrEvent::Error { .. })));
+    ant_eof.decode_frame(
+        Some("message_start"),
+        r#"{"type":"message_start","message":{"id":"m1","model":"claude-sonnet-4-6"}}"#,
+    );
+    assert!(matches!(
+        ant_eof.finish().first(),
+        Some(IrEvent::Error { .. })
+    ));
 
     let mut chat_eof = ChatStreamDecoder::default();
     chat_eof.decode_frame(r#"{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"half"},"finish_reason":null}]}"#);
-    assert!(matches!(chat_eof.finish().first(), Some(IrEvent::Error { .. })));
+    assert!(matches!(
+        chat_eof.finish().first(),
+        Some(IrEvent::Error { .. })
+    ));
 
     let mut resp_eof = ResponsesStreamDecoder::default();
-    resp_eof.decode_frame(Some("response.created"), r#"{"type":"response.created","response":{"id":"r1","model":"gpt-5.4"}}"#);
-    assert!(matches!(resp_eof.finish().first(), Some(IrEvent::Error { .. })));
+    resp_eof.decode_frame(
+        Some("response.created"),
+        r#"{"type":"response.created","response":{"id":"r1","model":"gpt-5.4"}}"#,
+    );
+    assert!(matches!(
+        resp_eof.finish().first(),
+        Some(IrEvent::Error { .. })
+    ));
 
     let mut gem_eof = GeminiStreamDecoder::new("gemini-3-pro".into());
-    gem_eof.decode_frame(r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"half"}]}}]}"#);
-    assert!(matches!(gem_eof.finish().first(), Some(IrEvent::Error { .. })));
+    gem_eof
+        .decode_frame(r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"half"}]}}]}"#);
+    assert!(matches!(
+        gem_eof.finish().first(),
+        Some(IrEvent::Error { .. })
+    ));
 
     // 2) Anthropic 未闭合工具块遇 `message_stop` 必须报错；`pause_turn` 必须报错！
     let mut ant_unclosed = AnthropicStreamDecoder::default();
@@ -1864,25 +1942,60 @@ fn stream_truncation_pause_turn_premature_eof_chat_split_tool_dialects_and_usage
     assert!(matches!(stop_evs.first(), Some(IrEvent::Error { .. })));
 
     let mut ant_pause = AnthropicStreamDecoder::default();
-    ant_pause.decode_frame(Some("message_delta"), r#"{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}"#);
+    ant_pause.decode_frame(
+        Some("message_delta"),
+        r#"{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}"#,
+    );
     let pause_evs = ant_pause.decode_frame(Some("message_stop"), r#"{"type":"message_stop"}"#);
-    assert!(matches!(pause_evs.first(), Some(IrEvent::Error { code: Some(c), .. }) if c == "pause_turn"));
+    assert!(
+        matches!(pause_evs.first(), Some(IrEvent::Error { code: Some(c), .. }) if c == "pause_turn")
+    );
 
     // 3) Anthropic 多思考块分别在 `content_block_stop` 发 `ThinkingDone`，Responses 编成两个独立 `rs_` item 不拼串！
     let mut ant_multi_think = AnthropicStreamDecoder::default();
     let mut resp_enc = ResponsesStreamEncoder::new("claude-opus-4-6".into());
     let mut sse_all = String::new();
     for (ev, data) in [
-        ("message_start", r#"{"type":"message_start","message":{"id":"m2","model":"claude-opus-4-6"}}"#),
-        ("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#),
-        ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"first"}}"#),
-        ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_ONE"}}"#),
-        ("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
-        ("content_block_start", r#"{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}"#),
-        ("content_block_delta", r#"{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"second"}}"#),
-        ("content_block_delta", r#"{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"sig_TWO"}}"#),
-        ("content_block_stop", r#"{"type":"content_block_stop","index":1}"#),
-        ("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#),
+        (
+            "message_start",
+            r#"{"type":"message_start","message":{"id":"m2","model":"claude-opus-4-6"}}"#,
+        ),
+        (
+            "content_block_start",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"first"}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_ONE"}}"#,
+        ),
+        (
+            "content_block_stop",
+            r#"{"type":"content_block_stop","index":0}"#,
+        ),
+        (
+            "content_block_start",
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"second"}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"sig_TWO"}}"#,
+        ),
+        (
+            "content_block_stop",
+            r#"{"type":"content_block_stop","index":1}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+        ),
         ("message_stop", r#"{"type":"message_stop"}"#),
     ] {
         for ir_ev in ant_multi_think.decode_frame(Some(ev), data) {
@@ -1907,8 +2020,16 @@ fn stream_truncation_pause_turn_premature_eof_chat_split_tool_dialects_and_usage
         c_evs.extend(chat_dec.decode_frame(chunk));
     }
     c_evs.extend(chat_dec.finish());
-    assert!(c_evs.iter().any(|e| matches!(e, IrEvent::ThinkingDelta(t) if t == "hmm")));
-    assert!(c_evs.iter().any(|e| matches!(e, IrEvent::ToolCallStart { name, .. } if name == "read_file")));
+    assert!(
+        c_evs
+            .iter()
+            .any(|e| matches!(e, IrEvent::ThinkingDelta(t) if t == "hmm"))
+    );
+    assert!(
+        c_evs
+            .iter()
+            .any(|e| matches!(e, IrEvent::ToolCallStart { name, .. } if name == "read_file"))
+    );
 
     // 截断 `MaxTokens`：ResponsesStreamEncoder 丢弃工具并将消息状态标为 `incomplete`
     let mut trunc_enc = ResponsesStreamEncoder::new("claude-sonnet-4-6".into());
@@ -1951,29 +2072,47 @@ fn stream_truncation_pause_turn_premature_eof_chat_split_tool_dialects_and_usage
         "gemini-3-pro",
     )
     .unwrap();
-    assert!(matches!(&gem_resp.parts[0], IrPart::Thinking { signature: None, .. }));
+    assert!(matches!(
+        &gem_resp.parts[0],
+        IrPart::Thinking {
+            signature: None,
+            ..
+        }
+    ));
 
     let carbon_body = encode_gemini_request(&IrRequest {
         model: "gemini-4-carbon".into(),
         reasoning_effort: Some("xhigh".into()),
         messages: vec![IrMessage {
             role: IrRole::User,
-            parts: vec![IrPart::Text { text: "hi".into(), cache_control: None }],
+            parts: vec![IrPart::Text {
+                text: "hi".into(),
+                cache_control: None,
+            }],
         }],
         ..Default::default()
     });
-    assert_eq!(carbon_body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH");
+    assert_eq!(
+        carbon_body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "HIGH"
+    );
 
     let pro31_body = encode_gemini_request(&IrRequest {
         model: "gemini-3.1-pro".into(),
         reasoning_effort: Some("medium".into()),
         messages: vec![IrMessage {
             role: IrRole::User,
-            parts: vec![IrPart::Text { text: "hi".into(), cache_control: None }],
+            parts: vec![IrPart::Text {
+                text: "hi".into(),
+                cache_control: None,
+            }],
         }],
         ..Default::default()
     });
-    assert_eq!(pro31_body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM");
+    assert_eq!(
+        pro31_body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "MEDIUM"
+    );
 
     // GLM-5.2 发往 Anthropic 端点按兼容规则发送纯 adaptive（不带 Claude 4.6+ 专属 display）且 xhigh -> max；
     // 发往 Chat 带 thinking.enabled + reasoning_effort: max，且中途 system 转 user！
@@ -1983,11 +2122,17 @@ fn stream_truncation_pause_turn_premature_eof_chat_split_tool_dialects_and_usage
         messages: vec![
             IrMessage {
                 role: IrRole::User,
-                parts: vec![IrPart::Text { text: "hi".into(), cache_control: None }],
+                parts: vec![IrPart::Text {
+                    text: "hi".into(),
+                    cache_control: None,
+                }],
             },
             IrMessage {
                 role: IrRole::System,
-                parts: vec![IrPart::Text { text: "mid rule".into(), cache_control: None }],
+                parts: vec![IrPart::Text {
+                    text: "mid rule".into(),
+                    cache_control: None,
+                }],
             },
         ],
         ..Default::default()
@@ -2046,15 +2191,13 @@ async fn passthrough_strips_local_signatures_and_anthropic_400_self_heals_signat
             let aa = aa.clone();
             async move {
                 aa.lock().await.push(body.clone());
-                let has_thinking_block = body["messages"]
-                    .as_array()
-                    .is_some_and(|msgs| {
-                        msgs.iter().any(|m| {
-                            m["content"].as_array().is_some_and(|bs| {
-                                bs.iter().any(|b| b["type"] == "thinking")
-                            })
-                        })
-                    });
+                let has_thinking_block = body["messages"].as_array().is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m["content"]
+                            .as_array()
+                            .is_some_and(|bs| bs.iter().any(|b| b["type"] == "thinking"))
+                    })
+                });
                 if has_thinking_block {
                     return (
                         StatusCode::BAD_REQUEST,
@@ -2068,7 +2211,11 @@ async fn passthrough_strips_local_signatures_and_anthropic_400_self_heals_signat
                     )
                         .into_response();
                 }
-                if body.pointer("/output_config/effort").and_then(Value::as_str) == Some("xhigh") {
+                if body
+                    .pointer("/output_config/effort")
+                    .and_then(Value::as_str)
+                    == Some("xhigh")
+                {
                     return (
                         StatusCode::BAD_REQUEST,
                         axum::Json(json!({
@@ -2315,7 +2462,10 @@ fn apply_patch_five_actions_builtin_tools_and_raw_custom_isolation_across_all_pr
         json!({"type": "custom", "namespace": "codex", "name": "apply_patch"});
     let forced_ir = decode_responses_request(&forced_req).unwrap();
     let forced_ant = encode_anthropic_request(&forced_ir).unwrap();
-    assert_eq!(forced_ant["tool_choice"]["name"], "codex__apply_patch_batch");
+    assert_eq!(
+        forced_ant["tool_choice"]["name"],
+        "codex__apply_patch_batch"
+    );
     let forced_chat = encode_chat_request(&forced_ir);
     assert_eq!(
         forced_chat["tool_choice"]["function"]["name"],
@@ -2450,7 +2600,10 @@ fn special_models_kimi_deepseek_glm_swe_qwen_minimax_stepfun_openrouter_all_dire
             .find(|t| t["name"] == "web_search")
             .expect("Kimi declares client web_search");
         assert_eq!(ws_tool["input_schema"]["required"], json!(["query"]));
-        assert_eq!(ant["tool_choice"], json!({"type": "tool", "name": "web_search"}));
+        assert_eq!(
+            ant["tool_choice"],
+            json!({"type": "tool", "name": "web_search"})
+        );
 
         // 已完成轮次的外来无签名思考不回放，当前工具轮次的无签名思考必须保留！
         let ant_str = ant["messages"].to_string();
@@ -2513,13 +2666,15 @@ fn special_models_kimi_deepseek_glm_swe_qwen_minimax_stepfun_openrouter_all_dire
     assert!(sse_fail.contains("web_search_unavailable"));
 
     // 2) DeepSeek / GLM / SWE 默认档位与钳位
-    let ds_default = decode_responses_request(&json!({"model": "deepseek-v4-pro", "input": "hi"})).unwrap();
+    let ds_default =
+        decode_responses_request(&json!({"model": "deepseek-v4-pro", "input": "hi"})).unwrap();
     let ds_ant = encode_anthropic_request(&ds_default).unwrap();
     assert_eq!(ds_ant["thinking"], json!({"type": "adaptive"}));
     assert_eq!(ds_ant["output_config"]["effort"], "max");
     assert_eq!(ds_ant["max_tokens"], 384_000);
 
-    let swe17_default = decode_responses_request(&json!({"model": "swe-1.7", "input": "hi"})).unwrap();
+    let swe17_default =
+        decode_responses_request(&json!({"model": "swe-1.7", "input": "hi"})).unwrap();
     let swe17_ant = encode_anthropic_request(&swe17_default).unwrap();
     assert_eq!(swe17_ant["thinking"], json!({"type": "adaptive"}));
     assert_eq!(swe17_ant["output_config"]["effort"], "medium");
@@ -2530,7 +2685,10 @@ fn special_models_kimi_deepseek_glm_swe_qwen_minimax_stepfun_openrouter_all_dire
         "input": "hi"
     }))
     .unwrap();
-    assert_eq!(encode_chat_request(&swe17_low)["reasoning_effort"], "medium");
+    assert_eq!(
+        encode_chat_request(&swe17_low)["reasoning_effort"],
+        "medium"
+    );
     assert_eq!(
         encode_anthropic_request(&swe17_low).unwrap()["output_config"]["effort"],
         "medium"
@@ -2538,7 +2696,10 @@ fn special_models_kimi_deepseek_glm_swe_qwen_minimax_stepfun_openrouter_all_dire
 
     // 3) 全家族 Chat 思考方言与显式关闭 + Chat 入站反向识别
     let kimi_off = encode_chat_request(
-        &decode_responses_request(&json!({"model": "kimi-k2.5", "reasoning": {"effort": "none"}, "input": "hi"})).unwrap(),
+        &decode_responses_request(
+            &json!({"model": "kimi-k2.5", "reasoning": {"effort": "none"}, "input": "hi"}),
+        )
+        .unwrap(),
     );
     assert_eq!(kimi_off["thinking"], json!({"type": "disabled"}));
     assert!(kimi_off.get("reasoning_effort").is_none());
@@ -2549,18 +2710,27 @@ fn special_models_kimi_deepseek_glm_swe_qwen_minimax_stepfun_openrouter_all_dire
     assert_eq!(qwen_on["enable_thinking"], json!(true));
     assert!(qwen_on.get("reasoning_effort").is_none());
     let qwen_off = encode_chat_request(
-        &decode_responses_request(&json!({"model": "bailian/qwen3-coder", "reasoning": {"effort": "off"}, "input": "hi"})).unwrap(),
+        &decode_responses_request(
+            &json!({"model": "bailian/qwen3-coder", "reasoning": {"effort": "off"}, "input": "hi"}),
+        )
+        .unwrap(),
     );
     assert_eq!(qwen_off["enable_thinking"], json!(false));
 
     let minimax_on = encode_chat_request(
-        &decode_responses_request(&json!({"model": "minimax-m2", "reasoning": {"effort": "high"}, "input": "hi"})).unwrap(),
+        &decode_responses_request(
+            &json!({"model": "minimax-m2", "reasoning": {"effort": "high"}, "input": "hi"}),
+        )
+        .unwrap(),
     );
     assert_eq!(minimax_on["reasoning_split"], json!(true));
     assert!(minimax_on.get("reasoning_effort").is_none());
 
     let step_chat = encode_chat_request(
-        &decode_responses_request(&json!({"model": "step-3.5-flash", "reasoning": {"effort": "high"}, "input": "hi"})).unwrap(),
+        &decode_responses_request(
+            &json!({"model": "step-3.5-flash", "reasoning": {"effort": "high"}, "input": "hi"}),
+        )
+        .unwrap(),
     );
     assert_eq!(step_chat["reasoning_effort"], "high");
 
@@ -2597,7 +2767,8 @@ fn special_models_kimi_deepseek_glm_swe_qwen_minimax_stepfun_openrouter_all_dire
 }
 
 #[tokio::test]
-async fn deepseek_anthropic_400_replays_on_chat_and_primary_claude_1h_cache_and_positional_sig_strip() {
+async fn deepseek_anthropic_400_replays_on_chat_and_primary_claude_1h_cache_and_positional_sig_strip()
+ {
     let seen_paths = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let sp = seen_paths.clone();
 
@@ -2748,7 +2919,10 @@ async fn deepseek_anthropic_400_replays_on_chat_and_primary_claude_1h_cache_and_
         .unwrap();
     assert_eq!(ds_resp.status().as_u16(), 200);
     let ds_json: Value = ds_resp.json().await.unwrap();
-    assert_eq!(ds_json["output"][0]["content"][0]["text"], "deepseek chat ok");
+    assert_eq!(
+        ds_json["output"][0]["content"][0]["text"],
+        "deepseek chat ok"
+    );
 
     // 2) 主智能体 Claude `/root` 设置 1h 缓存，且 `messages.2.content.0` 签名错误仅从 index 2 剥离（保留 messages[0] 前缀思考），
     //    随后 valid levels 报错直接跳至 `medium`！
@@ -2800,7 +2974,10 @@ async fn deepseek_anthropic_400_replays_on_chat_and_primary_claude_1h_cache_and_
     // 5: Claude worker (200)
     assert_eq!(log.len(), 6, "log={log:?}");
     assert_eq!(log[0].0, "/v1/messages");
-    assert!(log[0].1.get("cache_control").is_none(), "DeepSeek 不得设 1h cache");
+    assert!(
+        log[0].1.get("cache_control").is_none(),
+        "DeepSeek 不得设 1h cache"
+    );
     assert_eq!(log[1].0, "/v1/chat/completions");
     assert_eq!(log[1].1["thinking"], json!({"type": "enabled"}));
     assert_eq!(log[1].1["reasoning_effort"], "high");
@@ -2814,7 +2991,10 @@ async fn deepseek_anthropic_400_replays_on_chat_and_primary_claude_1h_cache_and_
         json!({"type": "ephemeral", "ttl": "1h"})
     );
     assert_eq!(log[3].1["messages"][0]["content"][0]["type"], "thinking");
-    assert_eq!(log[3].1["messages"][0]["content"][0]["signature"], "sig_good");
+    assert_eq!(
+        log[3].1["messages"][0]["content"][0]["signature"],
+        "sig_good"
+    );
     assert!(
         log[3].1["messages"][2]["content"]
             .as_array()
@@ -3040,7 +3220,11 @@ async fn non_gpt_models_on_responses_inbound_prefer_native_translation_over_rela
             .iter()
             .all(|t| t.get("type").and_then(Value::as_str) != Some("web_search_20250305"))
     );
-    assert!(kimi_tools.iter().any(|t| t["name"] == "apply_patch_add_file"));
+    assert!(
+        kimi_tools
+            .iter()
+            .any(|t| t["name"] == "apply_patch_add_file")
+    );
 
     assert_eq!(log[1].0, "/v1/messages");
     assert_eq!(log[1].1["output_config"]["effort"], "max");

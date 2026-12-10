@@ -162,10 +162,7 @@ pub(crate) fn resolve_targets(
                     let display = canonical_agents_skills_dir
                         .map(|p| p.to_string_lossy().replace('\\', "/"))
                         .unwrap_or_else(|| {
-                            format!(
-                                "{}/skills",
-                                env.codex_home.trim_end_matches(['/', '\\'])
-                            )
+                            format!("{}/skills", env.codex_home.trim_end_matches(['/', '\\']))
                         });
                     (
                         display,
@@ -182,17 +179,12 @@ pub(crate) fn resolve_targets(
                     } else {
                         format!("{}/.claude", env.home.trim_end_matches(['/', '\\']))
                     };
-                    let claude_root = override_dir
-                        .as_deref()
-                        .unwrap_or(default_root.as_str());
+                    let claude_root = override_dir.as_deref().unwrap_or(default_root.as_str());
                     if claude_root.is_empty() {
                         continue;
                     }
                     let root_buf = PathBuf::from(claude_root);
-                    let display = format!(
-                        "{}/skills",
-                        claude_root.trim_end_matches(['/', '\\'])
-                    );
+                    let display = format!("{}/skills", claude_root.trim_end_matches(['/', '\\']));
                     (
                         display,
                         root_buf.join("skills"),
@@ -213,16 +205,10 @@ pub(crate) fn resolve_targets(
                         canonical_agents_skills_dir
                             .map(|p| p.to_string_lossy().replace('\\', "/"))
                             .unwrap_or_else(|| {
-                                format!(
-                                    "{}/config/skills",
-                                    agy_home.trim_end_matches(['/', '\\'])
-                                )
+                                format!("{}/config/skills", agy_home.trim_end_matches(['/', '\\']))
                             })
                     } else {
-                        format!(
-                            "{}/config/skills",
-                            agy_home.trim_end_matches(['/', '\\'])
-                        )
+                        format!("{}/config/skills", agy_home.trim_end_matches(['/', '\\']))
                     };
                     let config_file = (!is_wsl).then(|| root.join("config").join("skills.json"));
                     (
@@ -240,8 +226,8 @@ pub(crate) fn resolve_targets(
             continue;
         }
 
-        let hidden_in_sidebar = enabled_sidebar_ids
-            .is_some_and(|enabled| !enabled.contains(&instance.id));
+        let hidden_in_sidebar =
+            enabled_sidebar_ids.is_some_and(|enabled| !enabled.contains(&instance.id));
 
         targets.push(SkillTarget {
             id: instance.id,
@@ -396,7 +382,8 @@ pub(crate) async fn refresh_instance_revision(
         if !snap.available {
             return Err(SkillError::new(
                 503,
-                snap.error.unwrap_or_else(|| "刷新 WSL 实例 Skills 修订号失败".into()),
+                snap.error
+                    .unwrap_or_else(|| "刷新 WSL 实例 Skills 修订号失败".into()),
             ));
         }
         return Ok(snap.revision);
@@ -436,9 +423,9 @@ fn snapshot_from_result(
 }
 
 /* ============================================================================
-   Codex config.toml [[skills.config]]、Claude settings.json skillOverrides 与
-   Antigravity skills.json exclude 辅助
-   ============================================================================ */
+Codex config.toml [[skills.config]]、Claude settings.json skillOverrides 与
+Antigravity skills.json exclude 辅助
+============================================================================ */
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CodexSkillConfigRule {
@@ -523,14 +510,8 @@ pub(crate) fn codex_entry_enabled(
         .collect();
     let mut enabled = true;
     for rule in rules {
-        let path_hit = rule
-            .path
-            .as_ref()
-            .is_some_and(|p| path_keys.contains(p));
-        let name_hit = rule
-            .name
-            .as_deref()
-            .is_some_and(|n| name_keys.contains(n));
+        let path_hit = rule.path.as_ref().is_some_and(|p| path_keys.contains(p));
+        let name_hit = rule.name.as_deref().is_some_and(|n| name_keys.contains(n));
         if path_hit || name_hit {
             enabled = rule.enabled;
         }
@@ -695,9 +676,9 @@ pub(crate) fn set_codex_disabled_overrides_toml(
     let mut doc = if clean.trim().is_empty() {
         toml_edit::DocumentMut::new()
     } else {
-        clean
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| SkillError::new(422, "Codex config.toml 格式无效，无法写入 Skill 禁用项"))?
+        clean.parse::<toml_edit::DocumentMut>().map_err(|_| {
+            SkillError::new(422, "Codex config.toml 格式无效，无法写入 Skill 禁用项")
+        })?
     };
 
     if doc.get("skills").is_none() {
@@ -706,7 +687,10 @@ pub(crate) fn set_codex_disabled_overrides_toml(
         doc["skills"] = toml_edit::Item::Table(tbl);
     }
     let Some(skills_tbl) = doc.get_mut("skills").and_then(|s| s.as_table_like_mut()) else {
-        return Err(SkillError::new(422, "Codex config.toml 中的 skills 字段不是表结构"));
+        return Err(SkillError::new(
+            422,
+            "Codex config.toml 中的 skills 字段不是表结构",
+        ));
     };
     if skills_tbl.get("config").is_none() {
         skills_tbl.insert(
@@ -765,7 +749,10 @@ pub(crate) fn set_codex_disabled_overrides_toml(
             arr.push(inline);
         }
     } else {
-        return Err(SkillError::new(422, "Codex config.toml 中的 skills.config 不是数组结构"));
+        return Err(SkillError::new(
+            422,
+            "Codex config.toml 中的 skills.config 不是数组结构",
+        ));
     }
 
     let mut output = doc.to_string();
@@ -788,7 +775,9 @@ pub(crate) fn antigravity_exclude_key(id: &str) -> String {
 }
 
 /// 解析 Antigravity `~/.gemini/config/skills.json` 顶层 `exclude` 列表（按目录名 `id` 精确匹配）。
-pub(crate) fn parse_antigravity_skill_excludes(skills_json_text: &str) -> (HashSet<String>, String) {
+pub(crate) fn parse_antigravity_skill_excludes(
+    skills_json_text: &str,
+) -> (HashSet<String>, String) {
     let clean = skills_json_text.trim_start_matches('\u{feff}');
     if clean.trim().is_empty() {
         return (HashSet::new(), String::new());
@@ -815,7 +804,10 @@ pub(crate) fn parse_antigravity_skill_excludes(skills_json_text: &str) -> (HashS
     (keys.into_iter().collect(), tag)
 }
 
-fn format_json_preserving_original_style(original: &str, doc: &Value) -> Result<String, SkillError> {
+fn format_json_preserving_original_style(
+    original: &str,
+    doc: &Value,
+) -> Result<String, SkillError> {
     let mut rendered = serde_json::to_string_pretty(doc)
         .map_err(|_| SkillError::new(500, "序列化 JSON 配置文件失败"))?;
     rendered.push('\n');
@@ -840,11 +832,18 @@ pub(crate) fn set_antigravity_skill_excluded_json(
     let mut doc: Value = if clean.trim().is_empty() {
         json!({})
     } else {
-        serde_json::from_str(clean)
-            .map_err(|_| SkillError::new(422, "Antigravity skills.json 格式无效，无法写入 Skill 排除项"))?
+        serde_json::from_str(clean).map_err(|_| {
+            SkillError::new(
+                422,
+                "Antigravity skills.json 格式无效，无法写入 Skill 排除项",
+            )
+        })?
     };
     let Some(root) = doc.as_object_mut() else {
-        return Err(SkillError::new(422, "Antigravity skills.json 根节点必须为 JSON 对象"));
+        return Err(SkillError::new(
+            422,
+            "Antigravity skills.json 根节点必须为 JSON 对象",
+        ));
     };
     let mut list: Vec<String> = match root.get("exclude") {
         None | Some(Value::Null) => Vec::new(),
@@ -860,13 +859,23 @@ pub(crate) fn set_antigravity_skill_excluded_json(
             ));
         }
     };
-    if list.iter().any(|item| antigravity_exclude_key(item) == target_key) {
+    if list
+        .iter()
+        .any(|item| antigravity_exclude_key(item) == target_key)
+    {
         return Ok(None);
     }
     list.push(id.to_owned());
-    list.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b)));
+    list.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
     root.insert("exclude".into(), json!(list));
-    Ok(Some(format_json_preserving_original_style(skills_json_text, &doc)?))
+    Ok(Some(format_json_preserving_original_style(
+        skills_json_text,
+        &doc,
+    )?))
 }
 
 /// 从 Antigravity `~/.gemini/config/skills.json` 顶层 `exclude` 移除 Skill 目录标识 `id`（清空后删除 `exclude` 键），
@@ -880,10 +889,17 @@ pub(crate) fn clear_antigravity_skill_excluded_json(
     if clean.trim().is_empty() {
         return Ok(None);
     }
-    let mut doc: Value = serde_json::from_str(clean)
-        .map_err(|_| SkillError::new(422, "Antigravity skills.json 格式无效，无法更新 Skill 排除项"))?;
+    let mut doc: Value = serde_json::from_str(clean).map_err(|_| {
+        SkillError::new(
+            422,
+            "Antigravity skills.json 格式无效，无法更新 Skill 排除项",
+        )
+    })?;
     let Some(root) = doc.as_object_mut() else {
-        return Err(SkillError::new(422, "Antigravity skills.json 根节点必须为 JSON 对象"));
+        return Err(SkillError::new(
+            422,
+            "Antigravity skills.json 根节点必须为 JSON 对象",
+        ));
     };
     let Some(arr) = root.get_mut("exclude").and_then(Value::as_array_mut) else {
         return Ok(None);
@@ -900,10 +916,15 @@ pub(crate) fn clear_antigravity_skill_excluded_json(
     if arr.is_empty() {
         root.remove("exclude");
     }
-    Ok(Some(format_json_preserving_original_style(skills_json_text, &doc)?))
+    Ok(Some(format_json_preserving_original_style(
+        skills_json_text,
+        &doc,
+    )?))
 }
 
-pub(crate) fn parse_claude_skill_overrides(settings_text: &str) -> (BTreeMap<String, String>, String) {
+pub(crate) fn parse_claude_skill_overrides(
+    settings_text: &str,
+) -> (BTreeMap<String, String>, String) {
     let clean = settings_text.trim_start_matches('\u{feff}');
     if clean.trim().is_empty() {
         return (BTreeMap::new(), String::new());
@@ -945,7 +966,10 @@ pub(crate) fn clear_claude_disabled_override_json(
     };
     let mut changed = false;
     let mut remove_parent = false;
-    if let Some(overrides) = root.get_mut("skillOverrides").and_then(Value::as_object_mut) {
+    if let Some(overrides) = root
+        .get_mut("skillOverrides")
+        .and_then(Value::as_object_mut)
+    {
         for key in keys {
             if !key.is_empty() && overrides.get(*key).and_then(Value::as_str) == Some("off") {
                 overrides.remove(*key);
@@ -973,8 +997,8 @@ pub(crate) fn clear_claude_disabled_override_json(
 }
 
 /* ============================================================================
-   本机 Skills 目录扫描、导出与 Junction 同步
-   ============================================================================ */
+本机 Skills 目录扫描、导出与 Junction 同步
+============================================================================ */
 
 #[cfg(test)]
 pub(crate) fn scan_local_instance(
@@ -990,17 +1014,23 @@ pub(crate) fn scan_local_instance_with_hint(
     let (codex_rules, claude_overrides, agy_excludes, cfg_tag) =
         match (target.backend.as_str(), &target.config_file_path) {
             ("codex", Some(cfg)) => {
-                let text = permissions::read_file(cfg).map(|(t, _)| t).unwrap_or_default();
+                let text = permissions::read_file(cfg)
+                    .map(|(t, _)| t)
+                    .unwrap_or_default();
                 let (rules, tag) = parse_codex_skill_config_rules(&text);
                 (rules, BTreeMap::new(), HashSet::new(), tag)
             }
             ("claude", Some(cfg)) => {
-                let text = permissions::read_file(cfg).map(|(t, _)| t).unwrap_or_default();
+                let text = permissions::read_file(cfg)
+                    .map(|(t, _)| t)
+                    .unwrap_or_default();
                 let (overrides, tag) = parse_claude_skill_overrides(&text);
                 (Vec::new(), overrides, HashSet::new(), tag)
             }
             ("antigravity", Some(cfg)) => {
-                let text = permissions::read_file(cfg).map(|(t, _)| t).unwrap_or_default();
+                let text = permissions::read_file(cfg)
+                    .map(|(t, _)| t)
+                    .unwrap_or_default();
                 let (excludes, tag) = parse_antigravity_skill_excludes(&text);
                 (Vec::new(), BTreeMap::new(), excludes, tag)
             }
@@ -1023,9 +1053,10 @@ pub(crate) fn scan_local_instance_with_hint(
         };
         let canonical_source = if let Some(h) = hint {
             Some((h.canonical_root.as_path(), &h.doc, &h.resolved_paths))
-        } else if let (Some(root), Some((doc, _, resolved))) =
-            (target.canonical_agents_skills_dir.as_deref(), fallback_scan.as_ref())
-        {
+        } else if let (Some(root), Some((doc, _, resolved))) = (
+            target.canonical_agents_skills_dir.as_deref(),
+            fallback_scan.as_ref(),
+        ) {
             Some((root, doc, resolved))
         } else {
             None
@@ -1041,7 +1072,11 @@ pub(crate) fn scan_local_instance_with_hint(
                             resolved_paths.get(sid).map(PathBuf::as_path),
                             &mut paths,
                         );
-                        codex_entry_enabled(&codex_rules, &paths, &[entry.name.as_str(), sid.as_str()])
+                        codex_entry_enabled(
+                            &codex_rules,
+                            &paths,
+                            &[entry.name.as_str(), sid.as_str()],
+                        )
                     }
                     "antigravity" => !agy_excludes.contains(&antigravity_exclude_key(sid)),
                     _ => true,
@@ -1078,7 +1113,10 @@ pub(crate) fn scan_local_instance_with_hint(
             if is_link_or_reparse(&target.local_skills_dir) || !meta.is_dir() {
                 return Err(SkillError::new(
                     403,
-                    format!("{} Skills 根目录必须为普通目录，拒绝读取符号链接", target.label),
+                    format!(
+                        "{} Skills 根目录必须为普通目录，拒绝读取符号链接",
+                        target.label
+                    ),
                 ));
             }
             true
@@ -1090,7 +1128,12 @@ pub(crate) fn scan_local_instance_with_hint(
             .map_err(|_| SkillError::new(403, format!("无法枚举 {} Skills 目录", target.label)))?;
         let mut dirs: Vec<(String, PathBuf)> = read_dir
             .flatten()
-            .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                )
+            })
             .collect();
         dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -1156,12 +1199,14 @@ pub(crate) fn scan_local_instance_with_hint(
                 "codex" => {
                     let mut paths = Vec::new();
                     collect_skill_path_candidates(&dir_path, resolved_local.as_deref(), &mut paths);
-                    if points_to_canonical
-                        && let Some(root) = &target.canonical_agents_skills_dir
-                    {
+                    if points_to_canonical && let Some(root) = &target.canonical_agents_skills_dir {
                         collect_skill_path_candidates(&root.join(&sid), None, &mut paths);
                     }
-                    codex_entry_enabled(&codex_rules, &paths, &[display_name.as_str(), sid.as_str()])
+                    codex_entry_enabled(
+                        &codex_rules,
+                        &paths,
+                        &[display_name.as_str(), sid.as_str()],
+                    )
                 }
                 "claude" => {
                     claude_overrides.get(&display_name).map(String::as_str) != Some("off")
@@ -1320,206 +1365,213 @@ pub(crate) async fn write_instance_skill(
         .prepare_dispatch()
         .await
         .map_err(super::super::authorization_error)?;
-    let committed = permit.commit(move || -> anyhow::Result<Result<WrittenInstanceSnapshot, SkillError>> {
-        let (recheck_rev, _) =
-            match scan_local_instance_with_hint(&target_owned, hint_owned.as_ref()) {
-                Ok(pair) => pair,
-                Err(err) => return Ok(Err(err)),
-            };
-        if recheck_rev != expected_owned {
-            return Ok(Err(SkillError::revision_conflict(
-                Some(target_owned.id.clone()),
-                format!(
-                    "{} Skills 目录在保存期间被修改，请重新读取核对",
-                    target_owned.label
-                ),
-            )));
-        }
-        match owned_action {
-            OwnedAction::Link {
-                canonical_dir,
-                skill_name,
-                converge_local_copy,
-            } => {
-                if target_owned.reads_agents_skills {
-                    // 直读 `~/.agents/skills/` 的实例（本机 Codex / 本机 Antigravity）无需创建冗余 Junction：
-                    // 清理对应禁用项，移除指向源目录的旧冗余链接，仅在导入/编辑收敛时清理旧实体副本。
-                    if let Err(err) = clear_local_stale_override(
-                        &target_owned,
-                        &id_owned,
-                        &skill_name,
-                        Some(&canonical_dir),
-                    ) {
-                        return Ok(Err(err));
-                    }
-                    if let Err(err) = cleanup_redundant_local_entry(
-                        &target_owned.local_skills_dir,
-                        &id_owned,
-                        &canonical_dir,
-                        converge_local_copy,
-                    ) {
-                        return Ok(Err(err));
-                    }
-                } else {
-                    if let Err(err) = ensure_instance_link(
-                        &target_owned.local_skills_dir,
-                        &id_owned,
-                        &canonical_dir,
-                    ) {
-                        return Ok(Err(err));
-                    }
-                    if let Err(err) = clear_local_stale_override(
-                        &target_owned,
-                        &id_owned,
-                        &skill_name,
-                        Some(&canonical_dir),
-                    ) {
-                        return Ok(Err(err));
-                    }
-                }
+    let committed = permit.commit(
+        move || -> anyhow::Result<Result<WrittenInstanceSnapshot, SkillError>> {
+            let (recheck_rev, _) =
+                match scan_local_instance_with_hint(&target_owned, hint_owned.as_ref()) {
+                    Ok(pair) => pair,
+                    Err(err) => return Ok(Err(err)),
+                };
+            if recheck_rev != expected_owned {
+                return Ok(Err(SkillError::revision_conflict(
+                    Some(target_owned.id.clone()),
+                    format!(
+                        "{} Skills 目录在保存期间被修改，请重新读取核对",
+                        target_owned.label
+                    ),
+                )));
             }
-            OwnedAction::Disable {
-                canonical_dir,
-                skill_name,
-                write_disable_override,
-            } => {
-                let effective_canonical = canonical_dir
-                    .clone()
-                    .or_else(|| {
-                        target_owned
-                            .canonical_agents_skills_dir
-                            .as_ref()
-                            .map(|root| root.join(&id_owned))
-                    });
-                let skill_name_str = skill_name.as_deref().unwrap_or(&id_owned);
-
-                if target_owned.reads_agents_skills {
-                    if write_disable_override {
-                        // 关闭开关：优先移除指向源目录的冗余旧 Junction，但绝不误删用户独立实体副本；
-                        // Codex 同时对源目录与独立副本写入 `enabled = false`，Antigravity 写入 `skills.json` 顶层 `exclude`。
-                        let local_entry = target_owned.local_skills_dir.join(&id_owned);
-                        let local_has_copy = match fs::symlink_metadata(&local_entry) {
-                            Ok(_) => {
-                                let points_canonical = effective_canonical
-                                    .as_deref()
-                                    .is_some_and(|c| link_points_to(&local_entry, c));
-                                if points_canonical {
-                                    if let Err(err) =
-                                        remove_instance_entry(&target_owned.local_skills_dir, &id_owned)
-                                    {
-                                        return Ok(Err(err));
-                                    }
-                                    false
-                                } else {
-                                    true
-                                }
-                            }
-                            Err(_) => false,
-                        };
-                        match target_owned.backend.as_str() {
-                            "codex" => {
-                                let mut disable_paths = Vec::new();
-                                if let Some(dir) = effective_canonical.as_deref() {
-                                    disable_paths.push(
-                                        dir.join("SKILL.md").to_string_lossy().into_owned(),
-                                    );
-                                    if is_link_or_reparse(dir)
-                                        && let Ok(real) = fs::canonicalize(dir)
-                                        && normalize_slash(&real.to_string_lossy())
-                                            != normalize_slash(&dir.to_string_lossy())
-                                    {
-                                        disable_paths.push(
-                                            real.join("SKILL.md").to_string_lossy().into_owned(),
-                                        );
-                                    }
-                                }
-                                let mut names: Vec<String> = vec![id_owned.clone()];
-                                if !skill_name_str.is_empty() && skill_name_str != id_owned {
-                                    names.push(skill_name_str.to_owned());
-                                }
-                                if local_has_copy {
-                                    disable_paths.push(
-                                        local_entry
-                                            .join("SKILL.md")
-                                            .to_string_lossy()
-                                            .into_owned(),
-                                    );
-                                    if is_link_or_reparse(&local_entry)
-                                        && let Ok(real) = fs::canonicalize(&local_entry)
-                                        && normalize_slash(&real.to_string_lossy())
-                                            != normalize_slash(&local_entry.to_string_lossy())
-                                    {
-                                        disable_paths.push(
-                                            real.join("SKILL.md").to_string_lossy().into_owned(),
-                                        );
-                                    }
-                                    if let Ok((_, summary)) = summarize_dir_allow_root_link(&local_entry)
-                                        && !summary.parsed_name.is_empty()
-                                        && !names.contains(&summary.parsed_name)
-                                    {
-                                        names.push(summary.parsed_name);
-                                    }
-                                }
-                                let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                                if let Err(err) = write_local_codex_disabled_overrides(
-                                    &target_owned,
-                                    &disable_paths,
-                                    &name_refs,
-                                ) {
-                                    return Ok(Err(err));
-                                }
-                            }
-                            "antigravity" => {
-                                if let Err(err) =
-                                    write_local_antigravity_excluded(&target_owned, &id_owned)
-                                {
-                                    return Ok(Err(err));
-                                }
-                            }
-                            _ => {}
+            match owned_action {
+                OwnedAction::Link {
+                    canonical_dir,
+                    skill_name,
+                    converge_local_copy,
+                } => {
+                    if target_owned.reads_agents_skills {
+                        // 直读 `~/.agents/skills/` 的实例（本机 Codex / 本机 Antigravity）无需创建冗余 Junction：
+                        // 清理对应禁用项，移除指向源目录的旧冗余链接，仅在导入/编辑收敛时清理旧实体副本。
+                        if let Err(err) = clear_local_stale_override(
+                            &target_owned,
+                            &id_owned,
+                            &skill_name,
+                            Some(&canonical_dir),
+                        ) {
+                            return Ok(Err(err));
+                        }
+                        if let Err(err) = cleanup_redundant_local_entry(
+                            &target_owned.local_skills_dir,
+                            &id_owned,
+                            &canonical_dir,
+                            converge_local_copy,
+                        ) {
+                            return Ok(Err(err));
                         }
                     } else {
-                        // 全局删除 Skill：清理实例残留链接/副本及配置文件中的禁用/排除项。
-                        if let Err(err) =
-                            remove_instance_entry(&target_owned.local_skills_dir, &id_owned)
-                        {
+                        if let Err(err) = ensure_instance_link(
+                            &target_owned.local_skills_dir,
+                            &id_owned,
+                            &canonical_dir,
+                        ) {
                             return Ok(Err(err));
                         }
                         if let Err(err) = clear_local_stale_override(
                             &target_owned,
                             &id_owned,
-                            skill_name_str,
-                            effective_canonical.as_deref(),
+                            &skill_name,
+                            Some(&canonical_dir),
                         ) {
                             return Ok(Err(err));
                         }
                     }
-                } else if let Err(err) =
-                    remove_instance_entry(&target_owned.local_skills_dir, &id_owned)
-                {
-                    return Ok(Err(err));
+                }
+                OwnedAction::Disable {
+                    canonical_dir,
+                    skill_name,
+                    write_disable_override,
+                } => {
+                    let effective_canonical = canonical_dir.clone().or_else(|| {
+                        target_owned
+                            .canonical_agents_skills_dir
+                            .as_ref()
+                            .map(|root| root.join(&id_owned))
+                    });
+                    let skill_name_str = skill_name.as_deref().unwrap_or(&id_owned);
+
+                    if target_owned.reads_agents_skills {
+                        if write_disable_override {
+                            // 关闭开关：优先移除指向源目录的冗余旧 Junction，但绝不误删用户独立实体副本；
+                            // Codex 同时对源目录与独立副本写入 `enabled = false`，Antigravity 写入 `skills.json` 顶层 `exclude`。
+                            let local_entry = target_owned.local_skills_dir.join(&id_owned);
+                            let local_has_copy = match fs::symlink_metadata(&local_entry) {
+                                Ok(_) => {
+                                    let points_canonical = effective_canonical
+                                        .as_deref()
+                                        .is_some_and(|c| link_points_to(&local_entry, c));
+                                    if points_canonical {
+                                        if let Err(err) = remove_instance_entry(
+                                            &target_owned.local_skills_dir,
+                                            &id_owned,
+                                        ) {
+                                            return Ok(Err(err));
+                                        }
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                }
+                                Err(_) => false,
+                            };
+                            match target_owned.backend.as_str() {
+                                "codex" => {
+                                    let mut disable_paths = Vec::new();
+                                    if let Some(dir) = effective_canonical.as_deref() {
+                                        disable_paths.push(
+                                            dir.join("SKILL.md").to_string_lossy().into_owned(),
+                                        );
+                                        if is_link_or_reparse(dir)
+                                            && let Ok(real) = fs::canonicalize(dir)
+                                            && normalize_slash(&real.to_string_lossy())
+                                                != normalize_slash(&dir.to_string_lossy())
+                                        {
+                                            disable_paths.push(
+                                                real.join("SKILL.md")
+                                                    .to_string_lossy()
+                                                    .into_owned(),
+                                            );
+                                        }
+                                    }
+                                    let mut names: Vec<String> = vec![id_owned.clone()];
+                                    if !skill_name_str.is_empty() && skill_name_str != id_owned {
+                                        names.push(skill_name_str.to_owned());
+                                    }
+                                    if local_has_copy {
+                                        disable_paths.push(
+                                            local_entry
+                                                .join("SKILL.md")
+                                                .to_string_lossy()
+                                                .into_owned(),
+                                        );
+                                        if is_link_or_reparse(&local_entry)
+                                            && let Ok(real) = fs::canonicalize(&local_entry)
+                                            && normalize_slash(&real.to_string_lossy())
+                                                != normalize_slash(&local_entry.to_string_lossy())
+                                        {
+                                            disable_paths.push(
+                                                real.join("SKILL.md")
+                                                    .to_string_lossy()
+                                                    .into_owned(),
+                                            );
+                                        }
+                                        if let Ok((_, summary)) =
+                                            summarize_dir_allow_root_link(&local_entry)
+                                            && !summary.parsed_name.is_empty()
+                                            && !names.contains(&summary.parsed_name)
+                                        {
+                                            names.push(summary.parsed_name);
+                                        }
+                                    }
+                                    let name_refs: Vec<&str> =
+                                        names.iter().map(String::as_str).collect();
+                                    if let Err(err) = write_local_codex_disabled_overrides(
+                                        &target_owned,
+                                        &disable_paths,
+                                        &name_refs,
+                                    ) {
+                                        return Ok(Err(err));
+                                    }
+                                }
+                                "antigravity" => {
+                                    if let Err(err) =
+                                        write_local_antigravity_excluded(&target_owned, &id_owned)
+                                    {
+                                        return Ok(Err(err));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            // 全局删除 Skill：清理实例残留链接/副本及配置文件中的禁用/排除项。
+                            if let Err(err) =
+                                remove_instance_entry(&target_owned.local_skills_dir, &id_owned)
+                            {
+                                return Ok(Err(err));
+                            }
+                            if let Err(err) = clear_local_stale_override(
+                                &target_owned,
+                                &id_owned,
+                                skill_name_str,
+                                effective_canonical.as_deref(),
+                            ) {
+                                return Ok(Err(err));
+                            }
+                        }
+                    } else if let Err(err) =
+                        remove_instance_entry(&target_owned.local_skills_dir, &id_owned)
+                    {
+                        return Ok(Err(err));
+                    }
                 }
             }
-        }
-        let written = match scan_local_instance_with_hint(&target_owned, hint_owned.as_ref()) {
-            Ok((new_rev, entries)) => WrittenInstanceSnapshot {
-                revision: new_rev.clone(),
-                snapshot: Some(NativeSkillsSnapshot {
-                    reads_agents_skills: target_owned.reads_agents_skills,
-                    target: target_owned,
-                    available: true,
-                    error: None,
-                    revision: new_rev,
-                    entries,
-                }),
-            },
-            Err(_) => WrittenInstanceSnapshot {
-                revision: String::new(),
-                snapshot: None,
-            },
-        };
-        Ok(Ok(written))
-    });
+            let written = match scan_local_instance_with_hint(&target_owned, hint_owned.as_ref()) {
+                Ok((new_rev, entries)) => WrittenInstanceSnapshot {
+                    revision: new_rev.clone(),
+                    snapshot: Some(NativeSkillsSnapshot {
+                        reads_agents_skills: target_owned.reads_agents_skills,
+                        target: target_owned,
+                        available: true,
+                        error: None,
+                        revision: new_rev,
+                        entries,
+                    }),
+                },
+                Err(_) => WrittenInstanceSnapshot {
+                    revision: String::new(),
+                    snapshot: None,
+                },
+            };
+            Ok(Ok(written))
+        },
+    );
     match committed {
         Ok(inner) => inner,
         Err(err) => Err(super::super::authorization_error(err).into()),
@@ -1627,8 +1679,8 @@ fn clear_local_stale_override(
 }
 
 /* ============================================================================
-   WSL 单一 Python 传输层（覆盖 WSL Claude 与 WSL Antigravity）
-   ============================================================================ */
+WSL 单一 Python 传输层（覆盖 WSL Claude 与 WSL Antigravity）
+============================================================================ */
 
 /// Windows `CreateProcess` 命令行存在 32,767 字符上限，而 `wsl_skill_store.py` 体积已超过该阈值：
 /// 通过极短 `-c` 引导代码从 `stdin` 首行读取 Base64 脚本并执行，后续字节仍由脚本 `main()` 原样作为 JSON 请求体读取，
@@ -1677,7 +1729,10 @@ fn spawn_wsl_skill_helper(target: &SkillTarget) -> Result<tokio::process::Child,
     command.spawn().map_err(|_| {
         SkillError::new(
             503,
-            format!("WSL 发行版 {} 不可访问或未安装 python3", target.distribution),
+            format!(
+                "WSL 发行版 {} 不可访问或未安装 python3",
+                target.distribution
+            ),
         )
     })
 }
@@ -1689,13 +1744,8 @@ fn target_canonical_wsl_root(target: &SkillTarget) -> Option<String> {
         .and_then(windows_path_to_wsl)
 }
 
-fn parse_wsl_scan_entries(
-    response: &Value,
-) -> (String, BTreeMap<String, NativeSkillEntry>, bool) {
-    let revision = response["revision"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+fn parse_wsl_scan_entries(response: &Value) -> (String, BTreeMap<String, NativeSkillEntry>, bool) {
+    let revision = response["revision"].as_str().unwrap_or_default().to_owned();
     let reads_agents_skills = response["readsAgentsSkills"].as_bool().unwrap_or(false);
     let mut entries = BTreeMap::new();
     if let Some(map) = response["skills"].as_object() {
@@ -1921,8 +1971,18 @@ async fn export_wsl_skill(target: &SkillTarget, id: &str) -> Result<SkillBundle,
     let payload = build_wsl_skill_stdin_payload(&serde_json::to_vec(&req).unwrap_or_default());
     let output = run_wsl_helper_with_timeout(child, payload, WSL_WRITE_TIMEOUT)
         .await
-        .map_err(|_| SkillError::new(504, format!("从 WSL {} 导出 Skill 超时", target.distribution)))?
-        .map_err(|_| SkillError::new(503, format!("无法从 WSL {} 导出 Skill", target.distribution)))?;
+        .map_err(|_| {
+            SkillError::new(
+                504,
+                format!("从 WSL {} 导出 Skill 超时", target.distribution),
+            )
+        })?
+        .map_err(|_| {
+            SkillError::new(
+                503,
+                format!("无法从 WSL {} 导出 Skill", target.distribution),
+            )
+        })?;
     if !output.status.success() || output.stdout.len() > WSL_MAX_EXPORT_STDOUT_BYTES {
         return Err(SkillError::new(
             503,
@@ -1935,7 +1995,9 @@ async fn export_wsl_skill(target: &SkillTarget, id: &str) -> Result<SkillBundle,
         let code = response["code"].as_u64().unwrap_or(503) as u16;
         return Err(SkillError::new(
             code,
-            response["message"].as_str().unwrap_or("导出 WSL Skill 失败"),
+            response["message"]
+                .as_str()
+                .unwrap_or("导出 WSL Skill 失败"),
         ));
     }
     let Some(map) = response["files"].as_object() else {
@@ -1973,9 +2035,8 @@ async fn write_wsl_skill(
             skill_name,
             converge_local_copy,
         } => {
-            let target_wsl = windows_path_to_wsl(canonical_dir).ok_or_else(|| {
-                SkillError::new(500, "无法将源 Skill 路径转换为 WSL /mnt 路径")
-            })?;
+            let target_wsl = windows_path_to_wsl(canonical_dir)
+                .ok_or_else(|| SkillError::new(500, "无法将源 Skill 路径转换为 WSL /mnt 路径"))?;
             json!({
                 "op": "link",
                 "target": target.backend,
@@ -2062,10 +2123,7 @@ async fn write_wsl_skill(
             msg,
         ));
     }
-    let revision = response["revision"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    let revision = response["revision"].as_str().unwrap_or_default().to_owned();
     let snapshot = response.get("skills").and_then(Value::as_object).map(|_| {
         let (parsed_rev, entries, reads_agents_skills) = parse_wsl_scan_entries(&response);
         NativeSkillsSnapshot {

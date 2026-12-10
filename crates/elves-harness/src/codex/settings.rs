@@ -9,7 +9,9 @@ impl CodexHarness {
         execution::Scope::service(self.audit.clone(), "settings-features", &json!({}), None)
             .run(async {
                 if force_reload {
-                    self.runtime.invalidate_read("experimentalFeature/list").await;
+                    self.runtime
+                        .invalidate_read("experimentalFeature/list")
+                        .await;
                 }
                 let mut result = json!({});
                 let mut cursor = Value::Null;

@@ -158,9 +158,13 @@ fn find_numeric_field(value: &Value, keys: &[&str]) -> Option<u64> {
                     return Some(number);
                 }
             }
-            object.values().find_map(|value| find_numeric_field(value, keys))
+            object
+                .values()
+                .find_map(|value| find_numeric_field(value, keys))
         }
-        Value::Array(values) => values.iter().find_map(|value| find_numeric_field(value, keys)),
+        Value::Array(values) => values
+            .iter()
+            .find_map(|value| find_numeric_field(value, keys)),
         _ => None,
     }
 }
@@ -169,7 +173,8 @@ fn find_numeric_field(value: &Value, keys: &[&str]) -> Option<u64> {
 pub fn rate_limit_retry_after_seconds(body: &[u8]) -> Option<u64> {
     let now = crate::proxy_log::current_timestamp_ms();
     let value = serde_json::from_slice::<Value>(body).ok()?;
-    if let Some(seconds) = find_numeric_field(&value, &["retry_after_seconds", "retryAfterSeconds"]) {
+    if let Some(seconds) = find_numeric_field(&value, &["retry_after_seconds", "retryAfterSeconds"])
+    {
         return Some(seconds.max(1));
     }
     let raw = find_numeric_field(&value, &["resets_at", "resetsAt"])?;

@@ -272,7 +272,8 @@ async fn native_codex_exits_after_proxy_websocket_stream_failure() {
 }
 
 #[tokio::test]
-async fn downstream_ws_handles_warmup_delta_completion_missing_id_and_interrupt_across_chat_upstream() {
+async fn downstream_ws_handles_warmup_delta_completion_missing_id_and_interrupt_across_chat_upstream()
+ {
     let seen_chat_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let seen_clone = seen_chat_requests.clone();
 
@@ -354,8 +355,10 @@ async fn downstream_ws_handles_warmup_delta_completion_missing_id_and_interrupt_
     ))
     .await
     .unwrap();
-    let f1: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
-    let f2: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    let f1: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    let f2: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(f1["type"], "response.created");
     assert_eq!(f1["response"]["status"], "in_progress");
     assert!(f1["response"]["created_at"].as_i64().unwrap_or_default() > 0);
@@ -468,7 +471,10 @@ async fn downstream_ws_handles_warmup_delta_completion_missing_id_and_interrupt_
     while let Some(Ok(ClientWsMsg::Text(txt))) = ws.next().await {
         let ev: Value = serde_json::from_str(&txt).unwrap();
         if ev["type"] == "response.created" {
-            slow_id = ev["response"]["id"].as_str().unwrap_or_default().to_string();
+            slow_id = ev["response"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
         }
         if ev["type"] == "response.output_text.delta" {
             break;
@@ -531,7 +537,8 @@ async fn downstream_ws_handles_warmup_delta_completion_missing_id_and_interrupt_
 }
 
 #[tokio::test]
-async fn upstream_ws_pool_reuses_socket_with_incremental_delta_and_recovers_when_relay_ignores_delta() {
+async fn upstream_ws_pool_reuses_socket_with_incremental_delta_and_recovers_when_relay_ignores_delta()
+ {
     let ws_connections = Arc::new(AtomicUsize::new(0));
     let received_frames = Arc::new(Mutex::new(Vec::<Value>::new()));
     let ignore_delta_mode = Arc::new(Mutex::new(false));
@@ -862,7 +869,8 @@ async fn upstream_ws_refusal_shuns_host_and_1009_falls_back_to_http_before_first
 }
 
 #[tokio::test]
-async fn upstream_ws_matches_codex_stripped_history_preserves_caller_prev_id_and_catches_skipped_created() {
+async fn upstream_ws_matches_codex_stripped_history_preserves_caller_prev_id_and_catches_skipped_created()
+ {
     let ws_connections = Arc::new(AtomicUsize::new(0));
     let received_frames = Arc::new(Mutex::new(Vec::<Value>::new()));
     let skip_created_mode = Arc::new(Mutex::new(false));

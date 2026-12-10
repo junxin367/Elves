@@ -83,7 +83,10 @@ fn standard_cli(frame: &Value) -> Vec<Value> {
                 }
                 "set_permission_mode" => vec![success(id, json!({"mode":request["mode"]}))],
                 "rewind_conversation" if request["target_message_uuid"] == "refuse" => {
-                    vec![success(id, json!({"rewound":false,"reason":"stale_target"}))]
+                    vec![success(
+                        id,
+                        json!({"rewound":false,"reason":"stale_target"}),
+                    )]
                 }
                 "rewind_conversation" => vec![success(id, json!({"rewound":true}))],
                 _ => vec![success(id, json!({}))],
@@ -149,9 +152,8 @@ impl Backend for Fake {
                 // 重现真实宿主连接端的缺陷：host_hello 之前收到的内容会被丢掉（曾让 initialize 无人应答）。
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 let mut scratch = [0u8; 65536];
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(10), cli_in.read(&mut scratch))
-                        .await;
+                let _ = tokio::time::timeout(Duration::from_millis(10), cli_in.read(&mut scratch))
+                    .await;
             }
             if attach_only && !host_exists {
                 let exit = json!({"type":"host_exit","code":null,"error":"none","stderr":""});
@@ -485,37 +487,77 @@ async fn initialize_starts_the_reader_but_not_the_cli() {
 
 #[tokio::test(start_paused = true)]
 async fn background_task_control_checks_run_before_writing_and_keeps_other_task_alive() {
-    let mut upper=Upper::start(Arc::new(|frame|{
-        if frame["type"]=="user"{
-            let mut out=standard_cli(frame);
-            out.push(json!({"type":"system","subtype":"init","claude_code_version":"2.1.330"}));
-            for task in ["A","B"]{out.push(json!({"type":"system","subtype":"task_started","task_id":task,
-                "run_id":format!("run-{task}"),"is_backgrounded":true,"task_type":"local_bash"}));}
-            return out;
-        }
-        let req=&frame["request"];
-        match req["subtype"].as_str() {
-            Some("get_task_output")=>vec![success(&frame["request_id"],json!({"output":
-                if req["task_id"]=="A" {" \r\nA [killed]\n"} else {" \r\nB\n"},"truncated":false}))],
-            Some("stop_task")=>vec![success(&frame["request_id"],json!({})),json!({"type":"system",
-                "subtype":"task_notification","task_id":req["task_id"],"run_id":"run-A","status":"stopped"})],
-            _=>standard_cli(frame)
-        }
-    }),false,Duration::from_secs(600));
+    let mut upper = Upper::start(
+        Arc::new(|frame| {
+            if frame["type"] == "user" {
+                let mut out = standard_cli(frame);
+                out.push(json!({"type":"system","subtype":"init","claude_code_version":"2.1.330"}));
+                for task in ["A", "B"] {
+                    out.push(
+                        json!({"type":"system","subtype":"task_started","task_id":task,
+                "run_id":format!("run-{task}"),"is_backgrounded":true,"task_type":"local_bash"}),
+                    );
+                }
+                return out;
+            }
+            let req = &frame["request"];
+            match req["subtype"].as_str() {
+                Some("get_task_output") => vec![success(
+                    &frame["request_id"],
+                    json!({"output":
+                if req["task_id"]=="A" {" \r\nA [killed]\n"} else {" \r\nB\n"},"truncated":false}),
+                )],
+                Some("stop_task") => vec![
+                    success(&frame["request_id"], json!({})),
+                    json!({"type":"system",
+                "subtype":"task_notification","task_id":req["task_id"],"run_id":"run-A","status":"stopped"}),
+                ],
+                _ => standard_cli(frame),
+            }
+        }),
+        false,
+        Duration::from_secs(600),
+    );
     upper.initialize(json!({})).await;
-    let call=|sub:&str,id:&str,run:&str|json!({"subtype":sub,"task_id":id,"run_id":run});
-    assert_eq!(upper.call(call("stop_task","A","run-A")).await["subtype"],"error");
-    upper.call(send_request("client-1","fixture")).await;
-    upper.wait_for(|f|f["native_status"]["backgroundTaskItems"].as_array().is_some_and(|rs|rs.len()==2)).await;
-    assert_eq!(upper.call(call("stop_task","B","run-A")).await["subtype"],"error");
-    assert_eq!(upper.call(call("stop_task","A","run-A")).await["subtype"],"success");
-    let output=upper.call(call("get_task_output","B","run-B")).await;
-    assert_eq!(output["response"]["output"]," \r\nB\n");
-    upper.wait_for(|f|f["background_task_results"].as_array().is_some_and(|rs|rs.iter().any(|r|
-        r["taskId"]=="A" && r["output"]==" \r\nA [killed]\n"))).await;
-    let sent=upper.cli_log();
-    assert_eq!(sent.iter().filter(|f|f["request"]["subtype"]=="stop_task").count(),1);
-    assert!(!sent.iter().any(|f|f["request"]["subtype"]=="interrupt"));
+    let call = |sub: &str, id: &str, run: &str| json!({"subtype":sub,"task_id":id,"run_id":run});
+    assert_eq!(
+        upper.call(call("stop_task", "A", "run-A")).await["subtype"],
+        "error"
+    );
+    upper.call(send_request("client-1", "fixture")).await;
+    upper
+        .wait_for(|f| {
+            f["native_status"]["backgroundTaskItems"]
+                .as_array()
+                .is_some_and(|rs| rs.len() == 2)
+        })
+        .await;
+    assert_eq!(
+        upper.call(call("stop_task", "B", "run-A")).await["subtype"],
+        "error"
+    );
+    assert_eq!(
+        upper.call(call("stop_task", "A", "run-A")).await["subtype"],
+        "success"
+    );
+    let output = upper.call(call("get_task_output", "B", "run-B")).await;
+    assert_eq!(output["response"]["output"], " \r\nB\n");
+    upper
+        .wait_for(|f| {
+            f["background_task_results"].as_array().is_some_and(|rs| {
+                rs.iter()
+                    .any(|r| r["taskId"] == "A" && r["output"] == " \r\nA [killed]\n")
+            })
+        })
+        .await;
+    let sent = upper.cli_log();
+    assert_eq!(
+        sent.iter()
+            .filter(|f| f["request"]["subtype"] == "stop_task")
+            .count(),
+        1
+    );
+    assert!(!sent.iter().any(|f| f["request"]["subtype"] == "interrupt"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -758,7 +800,9 @@ fn approval_cli(frame: &Value) -> Vec<Value> {
             "subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch a"},
             "tool_use_id":"toolu_1","description":"create a file"}}),
         );
-        out.push(json!({"type":"system","subtype":"session_state_changed","state":"requires_action"}));
+        out.push(
+            json!({"type":"system","subtype":"session_state_changed","state":"requires_action"}),
+        );
     }
     out
 }
@@ -1066,9 +1110,7 @@ async fn attaching_to_a_running_host_resumes_the_live_state() {
     let replaying: Script = Arc::new(|frame| {
         let mut out = standard_cli(frame);
         if frame["type"] == "control_request" && frame["request"]["subtype"] == "initialize" {
-            out.push(
-                json!({"type":"system","subtype":"session_state_changed","state":"running"}),
-            );
+            out.push(json!({"type":"system","subtype":"session_state_changed","state":"running"}));
         }
         out
     });
@@ -1132,13 +1174,17 @@ async fn shutdown_refuses_while_active_and_stops_the_cli_when_idle() {
 
 #[tokio::test(start_paused = true)]
 async fn native_commands_are_registered_then_written_as_slash_text() {
-    let mut upper = Upper::start(Arc::new(|frame| {
-        let mut frames = standard_cli(frame);
-        if frame["type"] == "user" {
-            frames.push(json!({"type":"system","subtype":"status","status":"compacting"}));
-        }
-        frames
-    }), false, Duration::from_secs(60));
+    let mut upper = Upper::start(
+        Arc::new(|frame| {
+            let mut frames = standard_cli(frame);
+            if frame["type"] == "user" {
+                frames.push(json!({"type":"system","subtype":"status","status":"compacting"}));
+            }
+            frames
+        }),
+        false,
+        Duration::from_secs(60),
+    );
     upper.initialize(json!({})).await;
     let response = upper
         .call(json!({"subtype":"shared_native_command","id":"cmd-1","name":"compact","argument":"focus","expectedGoal":null}))
@@ -1159,8 +1205,10 @@ async fn native_commands_are_registered_then_written_as_slash_text() {
         .position(|f| f["type"] == "control_response" && f["response"]["request_id"] == "req-2")
         .unwrap();
     assert!(registered < receipt);
-    let started = upper.wait_for(|f| f["type"] == "shared_compaction_started").await;
-    assert_eq!(started["event"]["id"],"cmd-1");
+    let started = upper
+        .wait_for(|f| f["type"] == "shared_compaction_started")
+        .await;
+    assert_eq!(started["event"]["id"], "cmd-1");
     assert!(started.get("messages").is_none());
 }
 
@@ -1249,13 +1297,21 @@ async fn editing_on_cold_session_starts_cli_once_and_rejects_external_holder_bef
     assert_eq!(err["subtype"], "error");
     assert_eq!(err["code"], "ESESSIONOPEN");
     assert_eq!(err["not_sent"], true);
-    assert_eq!(lock(&upper.log.specs).len(), 0, "外部占用拒绝时不得启动 CLI");
+    assert_eq!(
+        lock(&upper.log.specs).len(),
+        0,
+        "外部占用拒绝时不得启动 CLI"
+    );
 
     // 无外部占用时冷编辑只启动 1 次正式 CLI，直接发 rewind_conversation 并重发。
     let ok = upper.call(edit_request("冷编辑内容")).await;
     assert_eq!(ok["subtype"], "success", "{ok}");
     assert_eq!(ok["response"]["reverted"], true);
-    assert_eq!(lock(&upper.log.specs).len(), 1, "冷会话编辑应只启动 1 次 CLI");
+    assert_eq!(
+        lock(&upper.log.specs).len(),
+        1,
+        "冷会话编辑应只启动 1 次 CLI"
+    );
     let cli = upper.cli_log();
     assert!(
         cli.iter()
@@ -1267,7 +1323,8 @@ async fn editing_on_cold_session_starts_cli_once_and_rejects_external_holder_bef
 async fn editing_clears_effort_resets_default_model_and_skips_stale_cold_selection() {
     // 1. 热会话当前处于 sonnet + high：编辑切回 default 模型并清除思考深度（""），必须显式下发 default 与 null。
     let mut hot = Upper::start(Arc::new(finishing_cli), false, Duration::from_secs(600));
-    hot.initialize(json!({"model":"sonnet","effort":"high"})).await;
+    hot.initialize(json!({"model":"sonnet","effort":"high"}))
+        .await;
     assert_eq!(
         hot.call(send_request("client-1", "first")).await["subtype"],
         "success"
@@ -1300,7 +1357,8 @@ async fn editing_clears_effort_resets_default_model_and_skips_stale_cold_selecti
 
     // 2. 冷会话初始为 opus + high：编辑改为 sonnet + "" 时，启动新 CLI 不得先下发旧 opus/high。
     let mut cold = Upper::start(Arc::new(finishing_cli), true, Duration::from_secs(600));
-    cold.initialize(json!({"model":"opus","effort":"high"})).await;
+    cold.initialize(json!({"model":"opus","effort":"high"}))
+        .await;
     let mut cold_req = edit_request("冷编辑切换模型并清空等级");
     cold_req["model"] = json!("sonnet");
     cold_req["effort"] = json!("");
@@ -1386,11 +1444,7 @@ async fn a_refused_rewind_leaves_history_untouched_and_sends_nothing() {
             .any(|r| r["subtype"] == "sdk_edit_lock_release" && r["rewound"] == false),
         "回退被拒后必须释放跨进程编辑锁"
     );
-    assert_eq!(
-        lock(&upper.log.specs).len(),
-        1,
-        "回退失败不重启 CLI"
-    );
+    assert_eq!(lock(&upper.log.specs).len(), 1, "回退失败不重启 CLI");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1565,9 +1619,7 @@ async fn a_cli_that_refuses_to_interrupt_is_force_stopped() {
 async fn an_interrupt_is_done_once_the_session_reports_idle_even_without_a_receipt() {
     let idle_only: Script = Arc::new(|frame| {
         if frame["type"] == "control_request" && frame["request"]["subtype"] == "interrupt" {
-            return vec![
-                json!({"type":"system","subtype":"session_state_changed","state":"idle"}),
-            ];
+            return vec![json!({"type":"system","subtype":"session_state_changed","state":"idle"})];
         }
         standard_cli(frame)
     });

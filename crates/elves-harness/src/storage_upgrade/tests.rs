@@ -1125,6 +1125,9 @@ fn prompt_optimization_install_migration_handles_existing_db_legacy_v4_and_fresh
             stored["values"]["promptOptimization"]["model"],
             "gpt-5.3-codex"
         );
-        assert_eq!(stored["values"]["promptOptimization"]["style"], "structured");
+        assert_eq!(
+            stored["values"]["promptOptimization"]["style"],
+            "structured"
+        );
     }
 }

@@ -374,7 +374,11 @@ fn sanitize_price_row(name: &str, row: &Value) -> Option<Map<String, Value>> {
             && PRICE_FIELDS.iter().any(|prefix| key.starts_with(prefix))
             && let Some(n) = parse_non_negative(value)
         {
-            let kept = if value.is_number() { value.clone() } else { json!(n) };
+            let kept = if value.is_number() {
+                value.clone()
+            } else {
+                json!(n)
+            };
             prices.insert(key.clone(), kept);
         } else if key == "provider_specific_entry"
             && let Some(extra) = value.as_object()
@@ -430,27 +434,26 @@ fn parse_models_dev_row(entry: &Value) -> Option<Map<String, Value>> {
         return None;
     }
     let mut row = Map::new();
-    let insert_cost_block = |dst: &mut Map<String, Value>,
-                             obj: &Map<String, Value>,
-                             suffix: &str| {
-        if let Some(v) = per_token(obj, "input") {
-            dst.insert(format!("input_cost_per_token{suffix}"), json!(v));
-        }
-        if let Some(v) = per_token(obj, "output") {
-            dst.insert(format!("output_cost_per_token{suffix}"), json!(v));
-        }
-        if let Some(v) = per_token(obj, "cache_read") {
-            dst.insert(format!("cache_read_input_token_cost{suffix}"), json!(v));
-        }
-        if let Some(v) = per_token(obj, "cache_write") {
-            dst.insert(format!("cache_creation_input_token_cost{suffix}"), json!(v));
-        }
-        if suffix.is_empty()
-            && let Some(v) = per_token(obj, "cache_write_1h")
-        {
-            dst.insert("cache_creation_input_token_cost_above_1hr".into(), json!(v));
-        }
-    };
+    let insert_cost_block =
+        |dst: &mut Map<String, Value>, obj: &Map<String, Value>, suffix: &str| {
+            if let Some(v) = per_token(obj, "input") {
+                dst.insert(format!("input_cost_per_token{suffix}"), json!(v));
+            }
+            if let Some(v) = per_token(obj, "output") {
+                dst.insert(format!("output_cost_per_token{suffix}"), json!(v));
+            }
+            if let Some(v) = per_token(obj, "cache_read") {
+                dst.insert(format!("cache_read_input_token_cost{suffix}"), json!(v));
+            }
+            if let Some(v) = per_token(obj, "cache_write") {
+                dst.insert(format!("cache_creation_input_token_cost{suffix}"), json!(v));
+            }
+            if suffix.is_empty()
+                && let Some(v) = per_token(obj, "cache_write_1h")
+            {
+                dst.insert("cache_creation_input_token_cost_above_1hr".into(), json!(v));
+            }
+        };
     insert_cost_block(&mut row, cost, "");
     let mut has_tiers = false;
     if let Some(tiers) = cost.get("tiers").and_then(Value::as_array) {
@@ -458,7 +461,10 @@ fn parse_models_dev_row(entry: &Value) -> Option<Map<String, Value>> {
             if tier.pointer("/tier/type").and_then(Value::as_str) != Some("context") {
                 continue;
             }
-            let Some(size) = tier.pointer("/tier/size").and_then(Value::as_u64).filter(|&s| s > 0)
+            let Some(size) = tier
+                .pointer("/tier/size")
+                .and_then(Value::as_u64)
+                .filter(|&s| s > 0)
             else {
                 continue;
             };
@@ -470,9 +476,7 @@ fn parse_models_dev_row(entry: &Value) -> Option<Map<String, Value>> {
         }
     }
     // 新版 models.dev 会把 272k 阶梯镜像写入旧键 context_over_200k；仅在缺少 tiers 时采用旧键。
-    if !has_tiers
-        && let Some(over) = cost.get("context_over_200k").and_then(Value::as_object)
-    {
+    if !has_tiers && let Some(over) = cost.get("context_over_200k").and_then(Value::as_object) {
         insert_cost_block(&mut row, over, "_above_200k_tokens");
     }
     if let Some(modes) = entry
@@ -487,8 +491,11 @@ fn parse_models_dev_row(entry: &Value) -> Option<Map<String, Value>> {
                 .pointer("/provider/body/service_tier")
                 .and_then(Value::as_str)
                 .or_else(|| {
-                    matches!(name.as_str(), "fast" | "priority" | "flex" | "batch" | "ultrafast")
-                        .then_some(name.as_str())
+                    matches!(
+                        name.as_str(),
+                        "fast" | "priority" | "flex" | "batch" | "ultrafast"
+                    )
+                    .then_some(name.as_str())
                 });
             let tier_suffix = match tier_name {
                 Some("priority" | "fast") => Some("_priority"),
@@ -504,13 +511,16 @@ fn parse_models_dev_row(entry: &Value) -> Option<Map<String, Value>> {
                         if tier.pointer("/tier/type").and_then(Value::as_str) != Some("context") {
                             continue;
                         }
-                        let Some(size) =
-                            tier.pointer("/tier/size").and_then(Value::as_u64).filter(|&s| s > 0)
+                        let Some(size) = tier
+                            .pointer("/tier/size")
+                            .and_then(Value::as_u64)
+                            .filter(|&s| s > 0)
                         else {
                             continue;
                         };
                         if let Some(obj) = tier.as_object() {
-                            let combined = format!("{}{}", format_context_suffix(size), tier_suffix);
+                            let combined =
+                                format!("{}{}", format_context_suffix(size), tier_suffix);
                             insert_cost_block(&mut row, obj, &combined);
                         }
                     }
@@ -595,7 +605,9 @@ fn parse_models_dev(data: &Value) -> Option<Map<String, Value>> {
                 if provider_key == "google" {
                     let gemini_alias = format!("gemini/{model_key}");
                     if gemini_alias.len() <= 256 {
-                        qualified.entry(gemini_alias).or_insert_with(|| Value::Object(row.clone()));
+                        qualified
+                            .entry(gemini_alias)
+                            .or_insert_with(|| Value::Object(row.clone()));
                     }
                 }
             }
@@ -630,7 +642,8 @@ fn parse_models_dev(data: &Value) -> Option<Map<String, Value>> {
             }
         };
         if let Some(row) = chosen {
-            out.entry(bare).or_insert_with(|| Value::Object(row.clone()));
+            out.entry(bare)
+                .or_insert_with(|| Value::Object(row.clone()));
         }
     }
     (!out.is_empty()).then_some(out)
@@ -687,7 +700,10 @@ fn parse_openrouter(data: &Value) -> Option<Map<String, Value>> {
             .get("input_cache_write_1h")
             .and_then(parse_non_negative)
         {
-            row.insert("cache_creation_input_token_cost_above_1hr".into(), json!(write_1h));
+            row.insert(
+                "cache_creation_input_token_cost_above_1hr".into(),
+                json!(write_1h),
+            );
         }
         // 仅当推理单价与输出单价明显不同时写入，避免同价模型要求拆分 reasoningTokens。
         if let Some(reasoning) = pricing
@@ -736,13 +752,17 @@ fn parse_openrouter(data: &Value) -> Option<Map<String, Value>> {
             }
             let official = official_vendors_for(bare);
             if official.is_empty() || official.contains(&vendor) {
-                bare_candidates.entry(bare.to_owned()).or_default().push(row);
+                bare_candidates
+                    .entry(bare.to_owned())
+                    .or_default()
+                    .push(row);
             }
         }
     }
     for (bare, list) in bare_candidates {
         if list.len() == 1 {
-            out.entry(bare).or_insert_with(|| Value::Object(list[0].clone()));
+            out.entry(bare)
+                .or_insert_with(|| Value::Object(list[0].clone()));
         }
     }
     (!out.is_empty()).then_some(out)
@@ -783,7 +803,10 @@ fn supplement_missing_fields(primary: &mut Map<String, Value>, fallback: &Map<St
             }
             continue;
         }
-        if SUPPLEMENT_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
+        if SUPPLEMENT_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+        {
             primary.entry(key.clone()).or_insert_with(|| value.clone());
         }
     }
@@ -1271,10 +1294,7 @@ async fn fetch_json(client: &reqwest::Client, url: &str) -> anyhow::Result<Value
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        anyhow::ensure!(
-            bytes.len() + chunk.len() <= MAX_BYTES,
-            "公开模型价格表过大"
-        );
+        anyhow::ensure!(bytes.len() + chunk.len() <= MAX_BYTES, "公开模型价格表过大");
         bytes.extend_from_slice(&chunk);
     }
     Ok(serde_json::from_slice(&bytes)?)
@@ -1483,16 +1503,36 @@ mod tests {
             merged["claude-opus-4-6"]["cache_creation_input_token_cost_above_1hr"],
             1e-5
         );
-        assert_eq!(merged["claude-opus-4-6"]["provider_specific_entry"]["us"], 1.1);
+        assert_eq!(
+            merged["claude-opus-4-6"]["provider_specific_entry"]["us"],
+            1.1
+        );
         // 3. models.dev 的 tiers（272k）与 priority 模式正确映射，不重复导入旧 context_over_200k。
-        assert_eq!(merged["gpt-6.1-sol"]["input_cost_per_token_above_272k_tokens"], 4e-6);
-        assert!(merged["gpt-6.1-sol"].get("input_cost_per_token_above_200k_tokens").is_none());
-        assert_eq!(merged["gpt-6.1-sol"]["output_cost_per_token_priority"], 2e-5);
+        assert_eq!(
+            merged["gpt-6.1-sol"]["input_cost_per_token_above_272k_tokens"],
+            4e-6
+        );
+        assert!(
+            merged["gpt-6.1-sol"]
+                .get("input_cost_per_token_above_200k_tokens")
+                .is_none()
+        );
+        assert_eq!(
+            merged["gpt-6.1-sol"]["output_cost_per_token_priority"],
+            2e-5
+        );
         // 4. LiteLLM 与 OpenRouter 分别兜底独有模型，排除 sample_spec 和非文本模型。
         assert_eq!(merged["litellm-only-model"]["output_cost_per_token"], 4e-6);
         assert_eq!(merged["new-or-model"]["input_cost_per_token"], 1.5e-6);
-        assert_eq!(merged["new-or-model"]["input_cost_per_token_above_200k_tokens"], 3e-6);
-        assert!(merged["new-or-model"].get("output_cost_per_reasoning_token").is_none());
+        assert_eq!(
+            merged["new-or-model"]["input_cost_per_token_above_200k_tokens"],
+            3e-6
+        );
+        assert!(
+            merged["new-or-model"]
+                .get("output_cost_per_reasoning_token")
+                .is_none()
+        );
         assert!(merged.get("sample_spec").is_none());
         assert!(merged.get("audio-vendor/tts-only").is_none());
     }

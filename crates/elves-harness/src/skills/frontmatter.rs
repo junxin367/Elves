@@ -28,35 +28,36 @@ pub(crate) fn split_skill_md(text: &str) -> (String, String, String) {
             if let Some((raw_key, raw_val)) = line.split_once(':') {
                 let key = raw_key.trim();
                 let val_trimmed = raw_val.trim();
-                let (value, next_idx) = if matches!(val_trimmed, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
-                    let fold = val_trimmed.starts_with('>');
-                    let mut collected = Vec::new();
-                    let mut j = idx + 1;
-                    while j < fm_lines.len() {
-                        let sub = fm_lines[j];
-                        if sub.starts_with(' ') || sub.starts_with('\t') {
-                            collected.push(sub.trim());
-                            j += 1;
-                        } else if sub.trim().is_empty() {
-                            collected.push("");
-                            j += 1;
-                        } else {
-                            break;
+                let (value, next_idx) =
+                    if matches!(val_trimmed, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+                        let fold = val_trimmed.starts_with('>');
+                        let mut collected = Vec::new();
+                        let mut j = idx + 1;
+                        while j < fm_lines.len() {
+                            let sub = fm_lines[j];
+                            if sub.starts_with(' ') || sub.starts_with('\t') {
+                                collected.push(sub.trim());
+                                j += 1;
+                            } else if sub.trim().is_empty() {
+                                collected.push("");
+                                j += 1;
+                            } else {
+                                break;
+                            }
                         }
-                    }
-                    let joined = if fold {
-                        collected
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" ")
+                        let joined = if fold {
+                            collected
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        } else {
+                            collected.join("\n").trim().to_owned()
+                        };
+                        (joined, j)
                     } else {
-                        collected.join("\n").trim().to_owned()
+                        (unquote_yaml_scalar(val_trimmed), idx + 1)
                     };
-                    (joined, j)
-                } else {
-                    (unquote_yaml_scalar(val_trimmed), idx + 1)
-                };
                 if key == "name" {
                     name = value;
                 } else if key == "description" {
@@ -106,7 +107,10 @@ pub(crate) fn update_skill_md_fields(
                     if is_block {
                         while end < fm_lines.len() {
                             let sub = fm_lines[end];
-                            if sub.starts_with(' ') || sub.starts_with('\t') || sub.trim().is_empty() {
+                            if sub.starts_with(' ')
+                                || sub.starts_with('\t')
+                                || sub.trim().is_empty()
+                            {
                                 end += 1;
                             } else {
                                 break;
@@ -215,7 +219,10 @@ fn unquote_yaml_scalar(raw: &str) -> String {
 fn format_yaml_scalar(value: &str) -> String {
     let single_line = value.replace('\r', "").replace('\n', " ");
     let needs_quote = single_line.is_empty()
-        || single_line.starts_with([' ', '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`'])
+        || single_line.starts_with([
+            ' ', '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"',
+            '%', '@', '`',
+        ])
         || single_line.ends_with(' ')
         || single_line.contains(": ")
         || single_line.contains(" #")
@@ -227,9 +234,7 @@ fn format_yaml_scalar(value: &str) -> String {
     if !needs_quote {
         return single_line;
     }
-    let escaped = single_line
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+    let escaped = single_line.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
 }
 

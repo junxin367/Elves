@@ -187,14 +187,7 @@ pub(super) async fn content(
     let video = registered(&state, &id)?;
     let (path, metadata) = local_file(&video).await?;
     stream_local_video(
-        &state,
-        device,
-        &id,
-        path,
-        metadata,
-        video.mime,
-        method,
-        &headers,
+        &state, device, &id, path, metadata, video.mime, method, &headers,
     )
     .await
 }
@@ -311,11 +304,7 @@ pub(crate) fn bounded_byte_range(
     byte_range_inner(value, size, (max_open_chunk > 0).then_some(max_open_chunk))
 }
 
-fn byte_range_inner(
-    value: &str,
-    size: u64,
-    max_open_chunk: Option<u64>,
-) -> Option<(u64, u64)> {
+fn byte_range_inner(value: &str, size: u64, max_open_chunk: Option<u64>) -> Option<(u64, u64)> {
     let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
     let decimal = |value: &str| -> Option<u64> {
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -457,8 +446,11 @@ fn local_thumbnail(path: &FsPath) -> Option<LoadedImage> {
 #[cfg(windows)]
 pub(crate) fn local_thumbnail_sized(path: &FsPath, max_edge: i32) -> Option<LoadedImage> {
     let target = max_edge.clamp(64, 1024);
-    extract_windows_thumbnail(path, target)
-        .or_else(|| (target > 256).then(|| extract_windows_thumbnail(path, 256)).flatten())
+    extract_windows_thumbnail(path, target).or_else(|| {
+        (target > 256)
+            .then(|| extract_windows_thumbnail(path, 256))
+            .flatten()
+    })
 }
 
 #[cfg(windows)]

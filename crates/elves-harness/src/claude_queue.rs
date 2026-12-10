@@ -224,7 +224,9 @@ impl RemoteQueue {
         !self.messages.is_empty()
     }
     pub(super) fn delivery_pending(&self) -> bool {
-        self.messages.iter().any(|m| matches!(m.state.as_str(), "sending" | "unknown"))
+        self.messages
+            .iter()
+            .any(|m| matches!(m.state.as_str(), "sending" | "unknown"))
     }
     pub(super) fn is_awaiting_compaction(&self) -> bool {
         self.awaiting_compaction.is_some()
@@ -325,7 +327,8 @@ impl RemoteQueue {
         // 避免后续直接发送或单条引导清除 paused 标志时顺带放行旧消息，也不得掩盖真实系统暂停原因。
         for message in &mut self.messages {
             if !message.direct
-                && (message.state == "queued" || (message.state == "paused" && message.manual_paused))
+                && (message.state == "queued"
+                    || (message.state == "paused" && message.manual_paused))
             {
                 let was_manual = message.manual_paused;
                 message.state = "paused".into();
@@ -533,18 +536,12 @@ impl RemoteQueue {
         let turn = &turns[index];
         // 用户要求引导完成后队列自然续发：CLI 可能把完成回执记在后续提示轮次。
         // 同一顺序历史中后续轮次已完成，也确认此前受理请求结束；不按提示文案识别，不解除既有暂停。
-        if let Some(ended) = turns[index..]
-            .iter()
-            .find(|turn| {
-                turn["_nativeDone"] == true
-                    || turn["status"] == "failed"
-                    || !turn["error"].is_null()
-            })
-        {
+        if let Some(ended) = turns[index..].iter().find(|turn| {
+            turn["_nativeDone"] == true || turn["status"] == "failed" || !turn["error"].is_null()
+        }) {
             self.awaiting_turn = None;
             // 原生中断或带错误终态均不能当作正常回复续发；必须保持暂停并暂停尚未发送的排队项。
-            let ended_with_error =
-                ended["status"] == "failed" || !ended["error"].is_null();
+            let ended_with_error = ended["status"] == "failed" || !ended["error"].is_null();
             if (matches!(ended["status"].as_str(), Some("interrupted" | "failed"))
                 || !ended["error"].is_null()
                 || ended["_nativeEndedWithoutReply"] == true)
@@ -555,7 +552,9 @@ impl RemoteQueue {
                     self.paused_error_turn_id = ended["id"].as_str().map(str::to_owned);
                     self.pause_with_reason("上一轮执行出错，队列已暂停；请核对后手动重试");
                 } else {
-                    self.pause_with_reason("上一轮已中断或未生成回复，队列已暂停；请核对后手动重试");
+                    self.pause_with_reason(
+                        "上一轮已中断或未生成回复，队列已暂停；请核对后手动重试",
+                    );
                 }
             }
         } else if matches!(status["tempo"].as_str(), Some("active" | "blocked")) {
@@ -626,7 +625,8 @@ impl RemoteQueue {
             } else if message.state == "editing" {
                 message.state = "paused".into();
                 message.manual_paused = false;
-                message.reason = "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑".into();
+                message.reason =
+                    "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑".into();
                 recovered_editing = true;
             }
         }
@@ -741,13 +741,27 @@ impl RemoteQueue {
         }
     }
 
-    pub(super) fn naming_confirmations(&self, clients: &BTreeMap<String, String>, pending: &[Value]) -> Vec<(Value, String)> {
+    pub(super) fn naming_confirmations(
+        &self,
+        clients: &BTreeMap<String, String>,
+        pending: &[Value],
+    ) -> Vec<(Value, String)> {
         // 只补同一待核对消息的已接收证据，不把读取到的旧历史或编辑回放计为新输入。
-        self.messages.iter().filter(|m| !m.compact && m.native_edit.is_none()
-            && matches!(m.state.as_str(), "sending" | "unknown"))
-            .filter(|m| clients.values().any(|id| id == &m.id)
-                || pending.iter().any(|p| p["clientUserMessageId"] == m.id && p["deliveryConfirmed"] != false))
-            .map(|m| (m.payload.clone(), m.device_id.clone())).collect()
+        self.messages
+            .iter()
+            .filter(|m| {
+                !m.compact
+                    && m.native_edit.is_none()
+                    && matches!(m.state.as_str(), "sending" | "unknown")
+            })
+            .filter(|m| {
+                clients.values().any(|id| id == &m.id)
+                    || pending.iter().any(|p| {
+                        p["clientUserMessageId"] == m.id && p["deliveryConfirmed"] != false
+                    })
+            })
+            .map(|m| (m.payload.clone(), m.device_id.clone()))
+            .collect()
     }
 
     pub(super) fn mark_steer(&mut self, id: &str) -> anyhow::Result<bool> {
@@ -834,9 +848,7 @@ impl Conversation {
     fn can_auto_send(&self) -> bool {
         let last_turn_failed_unacknowledged = self.turns.last().is_some_and(|turn| {
             let failed = turn["status"] == "failed" || !turn["error"].is_null();
-            failed
-                && self.remote_queue.paused_error_turn_id.as_deref()
-                    != turn["id"].as_str()
+            failed && self.remote_queue.paused_error_turn_id.as_deref() != turn["id"].as_str()
         });
         self.shared
             && !self.deleted
@@ -968,7 +980,10 @@ impl Claude {
         result["operationPending"] = json!(false);
         result["operationFingerprint"] = edit.and_then(|e| e.fingerprint.clone()).into();
         result["result"] = edit.map(|e| e.result.clone()).unwrap_or(Value::Null);
-        result["message"] = edit.filter(|e| e.state == "editing").map(|e| e.original.view(c.remote_queue.paused)).unwrap_or(Value::Null);
+        result["message"] = edit
+            .filter(|e| e.state == "editing")
+            .map(|e| e.original.view(c.remote_queue.paused))
+            .unwrap_or(Value::Null);
         Ok(result)
     }
 
@@ -1050,9 +1065,8 @@ impl Claude {
         // 用户拍板（OPT-003，2026-12-08）：Claude 共享会话执行中选「引导方式」且非历史编辑/压缩排队时，
         // 以隐藏 direct=true, steer=true 直接派发原生 priority="next" 引导，不改动已有排队消息；
         // 命中压缩或待处理交互等受限态时静默自动降级为入队等待。
-        let want_steer = native_edit.is_none()
-            && payload["sendMode"] == "steer"
-            && payload["queueOnly"] != true;
+        let want_steer =
+            native_edit.is_none() && payload["sendMode"] == "steer" && payload["queueOnly"] != true;
         let (direct, direct_steer, steering_fallback_reason) = {
             let _stage = crate::send_timing::stage("claudeQueuePersistMs");
             self.change(|saved| {
@@ -1158,7 +1172,8 @@ impl Claude {
                 result["steered"] = json!(true);
             } else if direct_steer && result["deliveryState"] == "queued" {
                 result["steeringFallback"] = json!(true);
-                result["steeringFallbackReason"] = json!("当前会话状态暂不支持立即引导，消息已加入排队");
+                result["steeringFallbackReason"] =
+                    json!("当前会话状态暂不支持立即引导，消息已加入排队");
             }
             return Ok(result);
         }
@@ -1357,7 +1372,11 @@ impl Claude {
                 let _stage = crate::send_timing::stage("claudeApplyModelMs");
                 apply_model(process, &mut c, &message.payload, authorization).await?;
             }
-            crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
+            crate::send_timing::set_model_and_effort(
+                &c.model,
+                &c.effort,
+                c.permission_mode.as_deref(),
+            );
             self.change(|saved| {
                 let current = saved
                     .conversations
@@ -1468,7 +1487,10 @@ impl Claude {
                         crate::queue_input::reposition_for_anchors(
                             &mut c.remote_queue.messages,
                             &message.id,
-                            |item| !item.direct && !matches!(item.state.as_str(), "sending" | "unknown"),
+                            |item| {
+                                !item.direct
+                                    && !matches!(item.state.as_str(), "sending" | "unknown")
+                            },
                             |item| item.id.as_str(),
                             |item| &item.payload,
                         );
@@ -1566,10 +1588,16 @@ impl Claude {
         });
         response["nativeId"] = json!(c.native_id);
         // 用户要求队列实际接收才累计命名输入；历史编辑和压缩均不成为新的普通消息。
-        if !message.compact && message.native_edit.is_none()
+        if !message.compact
+            && message.native_edit.is_none()
             && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
         {
-            controller.conversation_naming.accepted("send", &message.payload, &response, &authorization.device.id);
+            controller.conversation_naming.accepted(
+                "send",
+                &message.payload,
+                &response,
+                &authorization.device.id,
+            );
         }
         Ok(response)
     }
@@ -1950,7 +1978,10 @@ impl RemoteQueue {
                     self.edits.remove(edit_id);
                 }
                 // 服务端已无该编辑记录（与 /api/read/queueEdit 的 editState: missing / canDismiss: true 对齐），幂等返回。
-                return Ok((json!({"ok":true,"editId":edit_id,"editState":"missing"}), true));
+                return Ok((
+                    json!({"ok":true,"editId":edit_id,"editState":"missing"}),
+                    true,
+                ));
             }
             let edit = self
                 .edits
@@ -2110,8 +2141,7 @@ impl RemoteQueue {
             return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
         }
         if &payload["originalText"] != crate::queue_input::prompt(&self.messages[index].payload)
-            || payload["clientUserMessageId"]
-                != self.messages[index].payload["clientUserMessageId"]
+            || payload["clientUserMessageId"] != self.messages[index].payload["clientUserMessageId"]
             || payload["createdAt"] != self.messages[index].created_at
         {
             return Err(error(409, "队列消息的内容或身份已变化"));
@@ -2147,8 +2177,11 @@ impl RemoteQueue {
                 result: Value::Null,
             },
         );
-        Ok((json!({"ok":true,"editId":edit_id,"messageId":message_id,"editState":"editing",
-            "message":self.edits[edit_id].original.view(self.paused)}), true))
+        Ok((
+            json!({"ok":true,"editId":edit_id,"messageId":message_id,"editState":"editing",
+            "message":self.edits[edit_id].original.view(self.paused)}),
+            true,
+        ))
     }
 }
 

@@ -19,18 +19,27 @@ fn session_fee_long_claude_history_reprices_without_guessing_or_counting_duplica
     let mut expected = 0;
     for i in 0..billing::MAX_PARTS + 5 {
         let n = if i % 2 == 0 { 20 } else { 1001 };
-        let part = billing::responses_part("model", &json!({"input_tokens":n,"cached_input_tokens":2,"output_tokens":1}), false, &Value::Null);
-        reqs.insert(i.to_string(),json!({"inputTokens":n,"outputTokens":1,"steps":1,"billingParts":[part]}));
+        let part = billing::responses_part(
+            "model",
+            &json!({"input_tokens":n,"cached_input_tokens":2,"output_tokens":1}),
+            false,
+            &Value::Null,
+        );
+        reqs.insert(
+            i.to_string(),
+            json!({"inputTokens":n,"outputTokens":1,"steps":1,"billingParts":[part]}),
+        );
         expected += n + 1;
     }
     let saved = json!({"id":"t","items":[{"type":"userMessage"}],"_metricsRequests":reqs});
-    let other = json!({"_metricsRetired":true,"_metricsRequests":{"0":saved["_metricsRequests"]["0"]}});
+    let other =
+        json!({"_metricsRetired":true,"_metricsRequests":{"0":saved["_metricsRequests"]["0"]}});
     let data = claude(&[saved, other]);
     assert_eq!(data["totalTokens"], expected);
     let cheap = json!({"model":{"input_cost_per_token":1.0,"input_cost_per_token_above_1k_tokens":2.0,
         "cache_read_input_token_cost":0.25,"output_cost_per_token":3.0}});
     let count = (billing::MAX_PARTS + 5) as u64;
-    let cost = (count.div_ceil(2) as f64)*21.5 + ((count/2) as f64)*2001.5;
+    let cost = (count.div_ceil(2) as f64) * 21.5 + ((count / 2) as f64) * 2001.5;
     let billed = billing::with_prices(data.clone(), &cheap);
     assert_eq!(billed["billing"]["sessionTotalCostUsd"], cost);
     assert!(billed.get("_sessionFeeBook").is_none());
@@ -39,9 +48,15 @@ fn session_fee_long_claude_history_reprices_without_guessing_or_counting_duplica
 
 #[test]
 fn session_fee_legacy_claude_v2_only_restores_same_native_request() {
-    let part = billing::responses_part("model", &json!({"input_tokens":10,"cached_input_tokens":5,"output_tokens":2}), false, &Value::Null);
+    let part = billing::responses_part(
+        "model",
+        &json!({"input_tokens":10,"cached_input_tokens":5,"output_tokens":2}),
+        false,
+        &Value::Null,
+    );
     let native = json!({"a":{"inputTokens":10,"outputTokens":2,"billingParts":[part]}});
-    let mut legacy = json!({"_metricsVersion":2,"_metricsRequests":{"a":{"inputTokens":10,"outputTokens":2}}});
+    let mut legacy =
+        json!({"_metricsVersion":2,"_metricsRequests":{"a":{"inputTokens":10,"outputTokens":2}}});
     assert!(!claude_billing_checked(&legacy));
     let mut live = legacy.clone();
     live["_metricsRequests"]["a"]["outputTokens"] = json!(3);
@@ -49,18 +64,27 @@ fn session_fee_legacy_claude_v2_only_restores_same_native_request() {
     assert!(live["_metricsRequests"]["a"]["billingParts"].is_null());
     restore_claude_billing(&mut legacy, &native);
     assert!(claude_billing_checked(&legacy));
-    assert_eq!(billing::parts_total(&legacy["_metricsRequests"]["a"]["billingParts"]),Some(12));
+    assert_eq!(
+        billing::parts_total(&legacy["_metricsRequests"]["a"]["billingParts"]),
+        Some(12)
+    );
 }
 
 #[test]
 #[ignore = "只读指定 Elves Claude 会话用量副本和本地价格表，不启动 CLI"]
 fn replay_session_fee_claude() {
-    let read = |key| serde_json::from_reader::<_,Value>(File::open(std::env::var_os(key).unwrap()).unwrap()).unwrap();
+    let read = |key| {
+        serde_json::from_reader::<_, Value>(File::open(std::env::var_os(key).unwrap()).unwrap())
+            .unwrap()
+    };
     let turns = read("ELVES_REPLAY_CLAUDE_TURNS");
     let value = claude(turns.as_array().unwrap());
     let bill = billing::with_prices(value, &read("ELVES_REPLAY_PRICES")["models"]);
     assert!(bill["billing"]["sessionTotalCostUsd"].is_number());
-    println!("Claude total={} usd={}",bill["totalTokens"],bill["billing"]["sessionTotalCostUsd"]);
+    println!(
+        "Claude total={} usd={}",
+        bill["totalTokens"], bill["billing"]["sessionTotalCostUsd"]
+    );
 }
 
 #[test]
@@ -87,7 +111,9 @@ fn generation_timing_counts_only_output_spans_and_rejects_unknown_clock_and_scop
     timing.apply(&mut wrong);
     assert!(wrong["generationDurationMs"].is_null());
     let mut backwards = GenerationTiming::new("turn");
-    backwards.token(3000); backwards.token(2000); backwards.finish();
+    backwards.token(3000);
+    backwards.token(2000);
+    backwards.finish();
     assert_eq!(backwards.duration(), None);
 }
 
@@ -163,26 +189,44 @@ fn replay_codex_request_metrics() {
     let thread = std::env::var("ELVES_REPLAY_THREAD").unwrap();
     let turn = std::env::var("ELVES_REPLAY_TURN").unwrap();
     use std::io::{BufRead, BufReader};
-    let mut parser=CodexMetrics::default();
+    let mut parser = CodexMetrics::default();
     for l in BufReader::new(File::open(path).unwrap()).lines() {
-        let line=l.unwrap();
+        let line = l.unwrap();
         parser.consume(line.as_bytes());
-        if parser.turn_id==turn && parser.ended.is_some() {break}
+        if parser.turn_id == turn && parser.ended.is_some() {
+            break;
+        }
     }
-    assert_eq!(parser.turn_id,turn);
-    assert_eq!(parser.response_thread.as_deref(),Some(thread.as_str()));
+    assert_eq!(parser.turn_id, turn);
+    assert_eq!(parser.response_thread.as_deref(), Some(thread.as_str()));
     assert!(!parser.response_ambiguous);
     assert!(!parser.response_outputs.is_empty());
-    let matched = crate::proxy_log::matched_request_timing_rows(&crate::proxy_log::default_log_path(),&thread,&turn,&parser.response_outputs).unwrap_or_default();
-    let mut totals=crate::request_metrics::RequestTotals::default();
-    assert!(matched.len()<=parser.response_outputs.len());
-    for &(out,ms,first_ms) in matched.values() {
-        totals.add_with_first_token(out,ms*1000,first_ms.map(|v|v*1000),1).unwrap();
+    let matched = crate::proxy_log::matched_request_timing_rows(
+        &crate::proxy_log::default_log_path(),
+        &thread,
+        &turn,
+        &parser.response_outputs,
+    )
+    .unwrap_or_default();
+    let mut totals = crate::request_metrics::RequestTotals::default();
+    assert!(matched.len() <= parser.response_outputs.len());
+    for &(out, ms, first_ms) in matched.values() {
+        totals
+            .add_with_first_token(out, ms * 1000, first_ms.map(|v| v * 1000), 1)
+            .unwrap();
     }
-    let mut metrics=json!({});
+    let mut metrics = json!({});
     totals.apply(&mut metrics);
-    assert_eq!(metrics.get("tokensPerSecond").is_some(),!matched.is_empty());
-    println!("rolloutRequests={} rolloutOutput={} proxyMatches={} {metrics}",parser.response_outputs.len(),parser.output,matched.len());
+    assert_eq!(
+        metrics.get("tokensPerSecond").is_some(),
+        !matched.is_empty()
+    );
+    println!(
+        "rolloutRequests={} rolloutOutput={} proxyMatches={} {metrics}",
+        parser.response_outputs.len(),
+        parser.output,
+        matched.len()
+    );
 }
 
 #[test]
@@ -217,7 +261,10 @@ fn claude_speed_requires_native_result_even_after_all_visible_output_is_settled(
     let finished = claude_at(&turns, Some(20_000));
     assert_eq!(finished["generationDurationMs"], 10_000);
     assert_eq!(finished["tokensPerSecond"], 65.0);
-    assert_eq!(finished["avgTokensPerSecond"], 65.0, "单轮有效时同样输出平均速度");
+    assert_eq!(
+        finished["avgTokensPerSecond"], 65.0,
+        "单轮有效时同样输出平均速度"
+    );
     assert_eq!(finished["avgSpeedTurns"], 1);
 }
 
@@ -250,7 +297,10 @@ fn claude_session_average_speed_uses_arithmetic_mean_of_valid_active_turns() {
 
     // 算术平均 = (100 + 20) / 2 = 60 tk/s（若按加权则为 1050 / 12.5 = 84 tk/s），排除 0 输出、失败与已退役轮。
     let metrics = claude_at(&[retired, t1, t2, zero_out, failed], None);
-    assert!(metrics["tokensPerSecond"].is_null(), "最新轮失败不输出本轮输出速度");
+    assert!(
+        metrics["tokensPerSecond"].is_null(),
+        "最新轮失败不输出本轮输出速度"
+    );
     assert_eq!(metrics["avgTokensPerSecond"], 60.0);
     assert_eq!(metrics["avgSpeedTurns"], 2);
 }
@@ -269,12 +319,24 @@ fn codex_rollout_timing_context_handles_pagination_aborted_and_ambiguous_turns()
     parser.consume(br#"{"type":"token_usage_record","payload":{"thread_id":"th-1","turn_id":"t3","response_id":"r3","usage":{"output_tokens":300}}}"#);
     parser.consume(br#"{"type":"token_usage_record","payload":{"thread_id":"th-other","turn_id":"t3","response_id":"r4","usage":{"output_tokens":400}}}"#);
     let ctx = parser.timing_context("th-1");
-    assert!(ctx.allowed_turns.is_none(), "含 history_base 跨分页 rollout 不以末页 seen_turns 截断前段历史轮");
+    assert!(
+        ctx.allowed_turns.is_none(),
+        "含 history_base 跨分页 rollout 不以末页 seen_turns 截断前段历史轮"
+    );
     assert!(ctx.witnesses_by_turn.contains_key("t1"));
     assert!(ctx.witnesses_by_turn.contains_key("t2"));
-    assert!(!ctx.witnesses_by_turn.contains_key("t3"), "跨线程冲突轮不保留 witness");
-    assert!(ctx.excluded_turns.contains("t3"), "响应归属歧义轮必须进入 excluded_turns 防止绕过");
-    assert!(ctx.excluded_from_avg.contains("t2"), "turn_aborted 轮不计入平均速度");
+    assert!(
+        !ctx.witnesses_by_turn.contains_key("t3"),
+        "跨线程冲突轮不保留 witness"
+    );
+    assert!(
+        ctx.excluded_turns.contains("t3"),
+        "响应归属歧义轮必须进入 excluded_turns 防止绕过"
+    );
+    assert!(
+        ctx.excluded_from_avg.contains("t2"),
+        "turn_aborted 轮不计入平均速度"
+    );
 }
 
 #[test]
@@ -334,7 +396,8 @@ fn generation_timing_claude_requires_each_native_response_and_survives_history_r
     observe_claude(&mut current, &request("request-a", 10, 1));
     observe_claude(&mut current, &request("request-b", 20, 2));
     let mut turns = vec![current];
-    let partial = json!({"session_id":"session","messages":[{"message_id":"request-a","duration_ms":137}]});
+    let partial =
+        json!({"session_id":"session","messages":[{"message_id":"request-a","duration_ms":137}]});
     observe_claude_generation_timings(&mut turns, &partial, "other");
     assert!(claude(&turns)["generationDurationMs"].is_null());
     observe_claude_generation_timings(&mut turns, &partial, "session");
@@ -346,7 +409,10 @@ fn generation_timing_claude_requires_each_native_response_and_survives_history_r
     observe_claude_generation_timings(&mut turns, &final_receipt, "session");
     assert_eq!(claude(&turns)["generationDurationMs"], 200);
     let mut refreshed = turns.clone();
-    refreshed[0].as_object_mut().unwrap().remove("_metricsGenerationRequests");
+    refreshed[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("_metricsGenerationRequests");
     retain_claude_generation_timings(&mut refreshed, &turns);
     assert_eq!(claude(&refreshed)["generationDurationMs"], 200);
     observe_claude(&mut refreshed[0], &request("request-c", 1, 1));
@@ -388,11 +454,16 @@ fn session_metrics_llm_duration_needs_the_same_session_user_and_complete_request
     let ok = apply(&[], &receipt, "session", &turn);
     assert_eq!(claude(&ok)["llmDurationMs"], 137);
     assert_eq!(claude_api_timing_update(&ok, &receipt, "session"), None);
-    assert_eq!(claude(&apply(&ok, &Value::Null, "session", &turn))["llmDurationMs"], 137);
+    assert_eq!(
+        claude(&apply(&ok, &Value::Null, "session", &turn))["llmDurationMs"],
+        137
+    );
     assert!(claude(&apply(&[], &receipt, "other", &turn))["llmDurationMs"].is_null());
     for (key, value) in [
-        ("user_id", json!("other")), ("message_ids", json!(["message-b"])),
-        ("message_ids", json!(["message-a","message-a"])), ("duration_ms", json!(-1)),
+        ("user_id", json!("other")),
+        ("message_ids", json!(["message-b"])),
+        ("message_ids", json!(["message-a", "message-a"])),
+        ("duration_ms", json!(-1)),
     ] {
         let mut bad = receipt.clone();
         bad[key] = value;
@@ -424,7 +495,7 @@ fn session_metrics_claude_cache_ttl_comes_from_native_usage_and_replay_does_not_
 
 #[test]
 fn session_metrics_old_proxy_observation_cannot_override_another_turn_model_or_new_native_response()
- {
+{
     let mut snapshot = SessionCacheExpiry {
         expiry: None,
         model: "gpt-6.1-sol".into(),
@@ -536,8 +607,14 @@ fn session_metrics_codex_side_sums_only_last_usage_and_deduplicates_native_total
 fn session_metrics_codex_side_missing_cache_does_not_hide_other_usage() {
     let current = json!({"id":"side-turn","startedAt":1,"items":[{"type":"userMessage"}]});
     let mut side = CodexSideMetrics::default();
-    side.observe("side-turn", &json!({"total":{"totalTokens":1140},"last":{
-        "inputTokens":100,"outputTokens":40,"totalTokens":140}}), "", 3000, true);
+    side.observe(
+        "side-turn",
+        &json!({"total":{"totalTokens":1140},"last":{
+        "inputTokens":100,"outputTokens":40,"totalTokens":140}}),
+        "",
+        3000,
+        true,
+    );
     let value = side.value(&[current], None);
     assert_eq!(value["turnTokens"], 140);
     assert_eq!(value["durationMs"], 2000);
@@ -546,13 +623,25 @@ fn session_metrics_codex_side_missing_cache_does_not_hide_other_usage() {
 
 #[test]
 fn session_metrics_codex_side_skips_context_estimates_and_flags_usage_gaps() {
-    let turns = [json!({"id":"first"}), json!({"id":"second"}), json!({"id":"third"})];
+    let turns = [
+        json!({"id":"first"}),
+        json!({"id":"second"}),
+        json!({"id":"third"}),
+    ];
     let mut side = CodexSideMetrics::default();
-    let usage = |total| json!({"total":{"totalTokens":total},
-        "last":{"inputTokens":100,"outputTokens":40,"totalTokens":140}});
+    let usage = |total| {
+        json!({"total":{"totalTokens":total},
+        "last":{"inputTokens":100,"outputTokens":40,"totalTokens":140}})
+    };
     side.observe("first", &usage(1140), "", 1000, true);
-    side.observe("second", &json!({"total":{"totalTokens":1140},
-        "last":{"inputTokens":0,"outputTokens":0,"totalTokens":887}}), "", 1200, true);
+    side.observe(
+        "second",
+        &json!({"total":{"totalTokens":1140},
+        "last":{"inputTokens":0,"outputTokens":0,"totalTokens":887}}),
+        "",
+        1200,
+        true,
+    );
     assert_eq!(side.value(&turns, None)["turnId"], "first");
     side.observe("second", &usage(1420), "", 2000, true);
     assert!(side.value(&turns, None)["totalTokens"].is_null());
@@ -661,7 +750,11 @@ fn session_metrics_claude_split_message_keeps_input_and_final_output_without_cou
 fn session_metrics_codex_keeps_model_and_tier_for_each_native_call() {
     let mut parser = CodexMetrics::default();
     for row in [
-        event("task_started", "2026-11-27T00:00:00Z", json!({"turn_id":"turn"})),
+        event(
+            "task_started",
+            "2026-11-27T00:00:00Z",
+            json!({"turn_id":"turn"}),
+        ),
         json!({"type":"turn_context","payload":{"model":"first-model","service_tier":"priority"}}),
         usage(200, 200),
         json!({"type":"turn_context","payload":{"model":"second-model","service_tier":"flex"}}),
@@ -681,10 +774,19 @@ fn session_metrics_codex_keeps_model_and_tier_for_each_native_call() {
 
 #[test]
 fn session_metrics_codex_attached_total_excludes_parent_and_hides_partial_history() {
-    let mut parser = CodexMetrics { own_complete:true, ..Default::default() };
+    let mut parser = CodexMetrics {
+        own_complete: true,
+        ..Default::default()
+    };
     for row in [
-        event("task_started", "2026-11-18T00:00:00Z", json!({"turn_id":"side"})),
-        usage(10200, 200), usage(10200, 200), usage(10500, 300),
+        event(
+            "task_started",
+            "2026-11-18T00:00:00Z",
+            json!({"turn_id":"side"}),
+        ),
+        usage(10200, 200),
+        usage(10200, 200),
+        usage(10500, 300),
     ] {
         parser.consume(&serde_json::to_vec(&row).unwrap());
     }
@@ -732,9 +834,10 @@ fn session_metrics_codex_repeated_usage_and_rate_updates_do_not_increase_steps()
     let first_token_at = timestamp(&json!("2026-11-13T00:00:01.240Z")).unwrap();
     let live = parser.value_with_first_token(Some(("turn".into(), first_token_at)));
     assert_eq!(live["firstTokenMs"], 1240);
-    assert!(parser
-        .value_with_first_token(Some(("other-turn".into(), first_token_at)))["firstTokenMs"]
-        .is_null());
+    assert!(
+        parser.value_with_first_token(Some(("other-turn".into(), first_token_at)))["firstTokenMs"]
+            .is_null()
+    );
 }
 
 #[test]
@@ -848,7 +951,11 @@ fn session_metrics_cache_is_valid_checks_expiry_and_model_matching() {
 fn token_001_codex_compaction_estimate_post_end_and_invalid_cache_guards() {
     let mut parser = CodexMetrics::default();
     let ctx = json!({"type": "turn_context", "timestamp": "2026-11-13T00:00:00Z", "payload": {"model": "gpt-5.4"}});
-    let started = event("task_started", "2026-11-13T00:00:00Z", json!({"turn_id": "t1"}));
+    let started = event(
+        "task_started",
+        "2026-11-13T00:00:00Z",
+        json!({"turn_id": "t1"}),
+    );
     let real_call = event(
         "token_count",
         "2026-11-13T00:00:02Z",
@@ -900,7 +1007,10 @@ fn token_001_codex_compaction_estimate_post_end_and_invalid_cache_guards() {
         parser.consume(&serde_json::to_vec(row).unwrap());
     }
     let value = parser.value();
-    assert_eq!(value["steps"], 2, "同轮迟到真实帧不应被估测帧或 task_complete 吞掉");
+    assert_eq!(
+        value["steps"], 2,
+        "同轮迟到真实帧不应被估测帧或 task_complete 吞掉"
+    );
     assert_eq!(value["totalTokens"], 1650);
     assert_eq!(value["turnTokens"], 1650);
 
@@ -948,7 +1058,10 @@ fn token_001_codex_compaction_estimate_post_end_and_invalid_cache_guards() {
         "gpt-5.4",
         10_000,
     );
-    assert!(forked_side.cache.is_none(), "无基线且 base > 0 的首帧独立压缩不得伪造缓存倒计时");
+    assert!(
+        forked_side.cache.is_none(),
+        "无基线且 base > 0 的首帧独立压缩不得伪造缓存倒计时"
+    );
     assert!(forked_side.total_incomplete);
     forked_side.observe(
         "t1",
@@ -961,7 +1074,10 @@ fn token_001_codex_compaction_estimate_post_end_and_invalid_cache_guards() {
         false,
     );
     let forked_val = forked_side.value(&[json!({"id": "t1"})], None);
-    assert_eq!(forked_val["turnTokens"], 500, "已建基线后首轮早于 item 的 tokenUsage 不得被静默吞掉");
+    assert_eq!(
+        forked_val["turnTokens"], 500,
+        "已建基线后首轮早于 item 的 tokenUsage 不得被静默吞掉"
+    );
 
     // 2) 非空父会话 fork 首轮有模型输出但迟到（observe_late_turn_usage）必须计入本步增量 tokens（不含父基线）。
     let mut late_fork = CodexSideMetrics::default();
@@ -985,7 +1101,10 @@ fn token_001_codex_compaction_estimate_post_end_and_invalid_cache_guards() {
         true,
     );
     let late_val = late_fork.value(&[json!({"id": "t1"}), json!({"id": "t2"})], None);
-    assert_eq!(late_val["totalTokens"], 2_000, "非空父会话 fork 首轮迟到不得静默吞掉 1500 tokens");
+    assert_eq!(
+        late_val["totalTokens"], 2_000,
+        "非空父会话 fork 首轮迟到不得静默吞掉 1500 tokens"
+    );
     assert!(late_val["totalIncomplete"].is_null());
 }
 
@@ -1009,16 +1128,27 @@ fn token_001_codex_partial_tail_anchor_and_attached_incomplete_flag() {
     // read_codex_kind 在文件尾部出现未换行半行后，必须保留原 tail 锚点以便后续重写仍能被检测到。
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("partial-rewrite.jsonl");
-    let started = event("task_started", "2026-11-13T00:00:00Z", json!({"turn_id": "t1"}));
+    let started = event(
+        "task_started",
+        "2026-11-13T00:00:00Z",
+        json!({"turn_id": "t1"}),
+    );
     let first_line = usage(1200, 200);
     std::fs::write(&path, format!("{started}\n{first_line}\n")).unwrap();
     assert_eq!(read_codex(&path).unwrap()["totalTokens"], 1200);
-    let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
     f.write_all(b"{\"type\":\"event_msg\"").unwrap();
     drop(f);
     assert_eq!(read_codex(&path).unwrap()["totalTokens"], 1200);
     // 覆写为更长但开头变化的新内容（长度更大避免仅靠 len < offset 触发，依赖 tail 字节比对）。
-    let alt_started = event("task_started", "2026-11-13T00:00:00Z", json!({"turn_id": "t2"}));
+    let alt_started = event(
+        "task_started",
+        "2026-11-13T00:00:00Z",
+        json!({"turn_id": "t2"}),
+    );
     let alt_line = usage(3400, 400);
     std::fs::write(
         &path,
@@ -1154,7 +1284,14 @@ fn session_billing_aggregates_across_turns_for_codex_side_and_claude() {
     let c1 = 600.0 * 2e-6 + 100.0 * 1e-5 + 400.0 * 2e-7;
     let c2 = 500.0 * 2e-6 + 200.0 * 1e-5 + 1500.0 * 2e-7;
     assert!((codex_billed["billing"]["totalCostUsd"].as_f64().unwrap() - c2).abs() < 1e-10);
-    assert!((codex_billed["billing"]["sessionTotalCostUsd"].as_f64().unwrap() - (c1 + c2)).abs() < 1e-10);
+    assert!(
+        (codex_billed["billing"]["sessionTotalCostUsd"]
+            .as_f64()
+            .unwrap()
+            - (c1 + c2))
+            .abs()
+            < 1e-10
+    );
 
     // 2) Codex 临时侧边多轮 + 独立 /compact 均计入整会话累计费用
     let mut side = CodexSideMetrics::default();
@@ -1185,12 +1322,17 @@ fn session_billing_aggregates_across_turns_for_codex_side_and_claude() {
     let c_compact = 450.0 * 2e-6 + 50.0 * 1e-5;
     assert!((side_billed["billing"]["totalCostUsd"].as_f64().unwrap() - c2).abs() < 1e-10);
     assert!(
-        (side_billed["billing"]["sessionTotalCostUsd"].as_f64().unwrap() - (c1 + c_compact + c2)).abs()
+        (side_billed["billing"]["sessionTotalCostUsd"]
+            .as_f64()
+            .unwrap()
+            - (c1 + c_compact + c2))
+            .abs()
             < 1e-10
     );
 
     // 3) Claude 跨轮累计（含跨轮同 id 请求去重，不重复计费）
-    let mut t1 = json!({"id":"c1","items":[{"type":"userMessage","content":[{"type":"text","text":"hi"}]}]});
+    let mut t1 =
+        json!({"id":"c1","items":[{"type":"userMessage","content":[{"type":"text","text":"hi"}]}]});
     observe_claude(
         &mut t1,
         &json!({"type":"assistant","uuid":"u1","timestampMs":1000,"message":{
@@ -1211,7 +1353,14 @@ fn session_billing_aggregates_across_turns_for_codex_side_and_claude() {
     let cl1 = 100.0 * 3e-6 + 20.0 * 1.5e-5 + 50.0 * 3e-7;
     let cl2 = 200.0 * 3e-6 + 40.0 * 1.5e-5 + 100.0 * 3e-7 + 10.0 * 3.75e-6;
     assert!((claude_billed["billing"]["totalCostUsd"].as_f64().unwrap() - cl2).abs() < 1e-10);
-    assert!((claude_billed["billing"]["sessionTotalCostUsd"].as_f64().unwrap() - (cl1 + cl2)).abs() < 1e-10);
+    assert!(
+        (claude_billed["billing"]["sessionTotalCostUsd"]
+            .as_f64()
+            .unwrap()
+            - (cl1 + cl2))
+            .abs()
+            < 1e-10
+    );
 
     // 4) Codex rollout 发生尾部跳读（tail_skipped=true）及持久侧边（attached=true & own_complete=false）时：
     // 保留本轮 totalCostUsd，整会话 sessionTotalCostUsd 必须诚实置 null。

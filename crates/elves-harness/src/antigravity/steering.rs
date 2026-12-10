@@ -58,9 +58,7 @@ pub(super) enum SteeringConfirmMode {
     /// 本条引导自身的 `session/prompt` 在早期确认前即返回 `Ok(value)`：
     /// 持 `saved` 写锁原子核对本轮是否仍有其他在途 prompt（`_pendingPrompts > 1`，说明本条被紧随引导 `FinishSteer` 顶替返回而非轮次完结）；
     /// 若仍活跃且未被取消/报错，原子落为 `pendingSteering: true` 并交由后台晋升器继续跟踪，避免插错位置或阻断后续引导晋升。
-    PromptComplete {
-        allow_pending_if_superseded: bool,
-    },
+    PromptComplete { allow_pending_if_superseded: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,10 +68,7 @@ enum EarlySteeringAck {
     None,
 }
 
-async fn wait_prompt_superseded(
-    rx: &mut tokio::sync::watch::Receiver<u64>,
-    baseline: u64,
-) -> bool {
+async fn wait_prompt_superseded(rx: &mut tokio::sync::watch::Receiver<u64>, baseline: u64) -> bool {
     if *rx.borrow_and_update() > baseline {
         return true;
     }
@@ -281,9 +276,7 @@ impl Antigravity {
             cur.allow_skip_initial_turn_user_once(initial_input);
         }
         let verify_proof = match (&cursor, exact_expected) {
-            (Some(c), Some(expected)) if !c.is_uninitialized_empty() => {
-                Some((c.clone(), expected))
-            }
+            (Some(c), Some(expected)) if !c.is_uninitialized_empty() => Some((c.clone(), expected)),
             _ => None,
         };
         SteeringReceiptPrep {
@@ -672,12 +665,12 @@ impl Antigravity {
         }
         // 先收尾前序慢步骤仍在 inProgress 的正文/思考项，确保新步骤后续输出严格切分在已晋升的引导气泡下方。
         let timeline_end = projection::timeline_end(items);
-        let mut emitted: Vec<Value> = projection::close_in_progress_text_items(&mut items[..timeline_end]);
+        let mut emitted: Vec<Value> =
+            projection::close_in_progress_text_items(&mut items[..timeline_end]);
         for target_id in item_ids {
-            let Some(pos) = items
-                .iter()
-                .position(|item| item["id"] == target_id.as_str() && item["pendingSteering"] == true)
-            else {
+            let Some(pos) = items.iter().position(|item| {
+                item["id"] == target_id.as_str() && item["pendingSteering"] == true
+            }) else {
                 continue;
             };
             let mut promoted = items.remove(pos);
@@ -779,8 +772,7 @@ impl Antigravity {
                 }
                 let verify_fut = async {
                     let matched =
-                        input_receipt::verify_after_write(verify_proof, dispatched_at, true)
-                            .await;
+                        input_receipt::verify_after_write(verify_proof, dispatched_at, true).await;
                     matched
                         && runtime.client.is_live()
                         && service
@@ -919,7 +911,9 @@ impl Antigravity {
                                 injected_side_boundary,
                             )
                             .await;
-                        if res.as_ref().is_ok_and(|body| body["pendingSteering"] == true)
+                        if res
+                            .as_ref()
+                            .is_ok_and(|body| body["pendingSteering"] == true)
                             && let Some(matcher) = promotion_matcher.take()
                         {
                             let item_id = format!("{turn_id}-steer-{}", message.id);
@@ -953,7 +947,12 @@ impl Antigravity {
             // 尚未接收就被拒绝时，只处理本条引导，不能把仍在执行的原任务标为失败。
             // 若主 prompt 或本条引导任一命中 -32002 且本调用为最后一笔收尾，则在轮次空闲后摘除失效运行时。
             let should_evict = service
-                .finish_turn_checking_missing_session(&id, &turn_id, finish, steering_session_missing)
+                .finish_turn_checking_missing_session(
+                    &id,
+                    &turn_id,
+                    finish,
+                    steering_session_missing,
+                )
                 .await;
             if should_evict {
                 service
@@ -1123,16 +1122,17 @@ impl Antigravity {
                 obj.remove("_sideBoundarySteeringId");
             }
             c.remote_queue.confirm_sent(&message.id);
-            if injected_side_boundary
-                && let Some(side) = c.side.as_mut()
-            {
+            if injected_side_boundary && let Some(side) = c.side.as_mut() {
                 side.boundary_injected = true;
             }
             let native_snapshot = c.native_id.clone();
             {
                 let _stage = crate::send_timing::stage("agyConfirmationPersistMs");
                 let persisted = self.persist_locked(&mut saved, Some(id)).await;
-                crate::send_timing::checkpoint("agy_confirmation_saved", json!({"ok":persisted.is_ok()}));
+                crate::send_timing::checkpoint(
+                    "agy_confirmation_saved",
+                    json!({"ok":persisted.is_ok()}),
+                );
                 persisted.map_err(|err| failure(&format!("引导已接收，但回执保存失败：{err}")))?;
             }
             saved.publish_now();
@@ -1178,7 +1178,12 @@ impl Antigravity {
         Ok(response)
     }
 
-    pub(super) async fn steering_delivery_failed(&self, id: &str, message_id: &str, failure: &anyhow::Error) {
+    pub(super) async fn steering_delivery_failed(
+        &self,
+        id: &str,
+        message_id: &str,
+        failure: &anyhow::Error,
+    ) {
         let unknown = failure
             .downcast_ref::<ApiError>()
             .is_some_and(|error| error.outcome_unknown);

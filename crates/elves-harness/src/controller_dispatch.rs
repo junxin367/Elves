@@ -25,7 +25,10 @@ impl HarnessController {
             payload["_queueEditFingerprint"] = json!(queue_input::fingerprint(action, &payload));
         }
         if action == "nameConversation" {
-            return self.conversation_naming.request(&payload, authorization).await;
+            return self
+                .conversation_naming
+                .request(&payload, authorization)
+                .await;
         }
         // 手动命名与自动标题写回共用锁；用户开始手动改名即停止该会话的后续自动更新。
         let _naming_serial = if action == "rename" {
@@ -55,7 +58,13 @@ impl HarnessController {
                 .action(self, action, &payload, authorization)
                 .await;
         }
-        if matches!(action, "createScheduledMessage" | "cancelScheduledMessage" | "updateScheduledMessage" | "withdrawScheduledMessage") {
+        if matches!(
+            action,
+            "createScheduledMessage"
+                | "cancelScheduledMessage"
+                | "updateScheduledMessage"
+                | "withdrawScheduledMessage"
+        ) {
             return self
                 .scheduled_messages
                 .action(self, action, &payload, authorization)
@@ -91,9 +100,12 @@ impl HarnessController {
                     .await
                     .and_then(|value| native_result(value).map_err(Into::into))
                     .map_err(|error| {
-                        error.downcast_ref::<ApiError>().cloned().unwrap_or_else(|| {
-                            ApiError::new(503, "无法核对会话状态，优先事项未清除")
-                        })
+                        error
+                            .downcast_ref::<ApiError>()
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                ApiError::new(503, "无法核对会话状态，优先事项未清除")
+                            })
                     })?;
                 instances::annotate_codex(&mut value);
                 if let Some(enabled) = &enabled_instances {
@@ -264,7 +276,13 @@ impl HarnessController {
         }
         if matches!(
             action,
-            "send" | "retryTurn" | "setGoal" | "editMessage" | "steerQueued" | "createSideThread" | "forkThread"
+            "send"
+                | "retryTurn"
+                | "setGoal"
+                | "editMessage"
+                | "steerQueued"
+                | "createSideThread"
+                | "forkThread"
         ) {
             let _perm_stage = send_timing::stage("permissionLookupMs");
             if let Some(selection) = match payload["threadId"].as_str() {
@@ -367,11 +385,9 @@ impl HarnessController {
             && payload["backend"] != "antigravity"
             && !creation_instance.starts_with("claude:")
             && !creation_instance.starts_with("antigravity:")
-            && !payload["threadId"]
-                .as_str()
-                .is_some_and(|id| {
-                    claude::Claude::owns_id(id) || antigravity::Antigravity::owns_id(id)
-                });
+            && !payload["threadId"].as_str().is_some_and(|id| {
+                claude::Claude::owns_id(id) || antigravity::Antigravity::owns_id(id)
+            });
         if codex_request
             && payload["reasoningEffort"] == "ultra"
             && !instance_settings::ultra_enabled(&self.state_dir, &creation_instance)?
@@ -408,12 +424,8 @@ impl HarnessController {
             && matches!(action, "create" | "send" | "editMessage" | "editQueued")
             && payload["goalMode"] != true
         {
-            let cross = Box::pin(self.resolve_cross_project_paths(
-                &payload,
-                &[],
-                authorization,
-            ))
-            .await?;
+            let cross =
+                Box::pin(self.resolve_cross_project_paths(&payload, &[], authorization)).await?;
             if !cross.display_by_key.is_empty() {
                 if let Some(raw_prompt) = payload["prompt"].as_str() {
                     let rewritten = rewrite_cross_project_mentions_in_prompt(
@@ -449,11 +461,15 @@ impl HarnessController {
                     .map(str::to_owned)
             })
             .flatten();
-        let naming_input = matches!(action, "create" | "send")
-            .then(|| json!({"threadId":payload["threadId"],"prompt":queue_input::naming_prompt(&payload),
-                "clientUserMessageId":payload["clientUserMessageId"]}));
-        if naming_input.is_some() && let Some(id) = payload["threadId"].as_str().filter(|s| !s.is_empty()) {
-            self.conversation_naming.remember_owner(id, &authorization.device.id);
+        let naming_input = matches!(action, "create" | "send").then(|| {
+            json!({"threadId":payload["threadId"],"prompt":queue_input::naming_prompt(&payload),
+                "clientUserMessageId":payload["clientUserMessageId"]})
+        });
+        if naming_input.is_some()
+            && let Some(id) = payload["threadId"].as_str().filter(|s| !s.is_empty())
+        {
+            self.conversation_naming
+                .remember_owner(id, &authorization.device.id);
         }
         if naming_input.is_some()
             && (payload["backend"] == "antigravity"
@@ -552,22 +568,30 @@ impl HarnessController {
             && value["ok"] == true
             && priority.annotate(&mut value, observed)
         {
-            self.publish_event(json!({"method":"remote/sidebarChanged","params":{"reason":"priority"}}));
+            self.publish_event(
+                json!({"method":"remote/sidebarChanged","params":{"reason":"priority"}}),
+            );
         }
         // 定时消息属于 Harness 自有存储；在三类实例目录合并后统一补摘要，不改变原优先事项名单。
         if action == "sidebar" && value["ok"] == true {
             self.scheduled_messages.annotate_sidebar(&mut value).await;
         }
         if matches!(action, "thread" | "history" | "relatedThreads") && value["ok"] == true {
-            self.scheduled_messages.annotate_response(action, &mut value).await;
+            self.scheduled_messages
+                .annotate_response(action, &mut value)
+                .await;
         }
         // 没有首轮的主会话分支也应出现在所有端；仅浏览和恢复旧会话不产生创建回执。
         if value["ok"] == true
             && matches!(action, "create" | "forkThread")
-            && let Some(id) = value["conversationId"].as_str().or_else(|| value["threadId"].as_str())
+            && let Some(id) = value["conversationId"]
+                .as_str()
+                .or_else(|| value["threadId"].as_str())
         {
             priority.promote(id);
-            self.publish_event(json!({"method":"remote/sidebarChanged","params":{"reason":"priority"}}));
+            self.publish_event(
+                json!({"method":"remote/sidebarChanged","params":{"reason":"priority"}}),
+            );
         }
         if let Some(input) = naming_input {
             self.conversation_naming
@@ -625,15 +649,17 @@ impl HarnessController {
         Ok(value)
     }
 
-    pub(super) async fn fill_context_usage_missing(&self, thread_id: String, value: Value) -> Value {
+    pub(super) async fn fill_context_usage_missing(
+        &self,
+        thread_id: String,
+        value: Value,
+    ) -> Value {
         let live_home = self.harness.live_codex_home_dir().await;
         let settings_path = self.state_dir.join("settings.json");
         let fallback = value.clone();
         tokio::task::spawn_blocking(move || {
             let home = live_home.unwrap_or_else(|| {
-                let settings = SettingsStore::new(settings_path)
-                    .load()
-                    .unwrap_or_default();
+                let settings = SettingsStore::new(settings_path).load().unwrap_or_default();
                 crate::codex_home::codex_home_dir_for_settings(&settings)
             });
             context_usage::fill_missing(&home, &thread_id, value)
@@ -651,12 +677,17 @@ impl HarnessController {
         let attached = self.harness.any_side(&id).await;
         tokio::task::spawn_blocking(move || {
             let home = live_home.unwrap_or_else(|| {
-                let settings = SettingsStore::new(settings_path)
-                    .load()
-                    .unwrap_or_default();
+                let settings = SettingsStore::new(settings_path).load().unwrap_or_default();
                 crate::codex_home::codex_home_dir_for_settings(&settings)
             });
-            session_metrics::codex_thread_live_at(&timing_directory, &home, &id, first_token, attached, live_turn)
+            session_metrics::codex_thread_live_at(
+                &timing_directory,
+                &home,
+                &id,
+                first_token,
+                attached,
+                live_turn,
+            )
         })
         .await
         .unwrap_or(Value::Null)
@@ -868,15 +899,16 @@ impl HarnessController {
         }
 
         // 先快速扫描是否存在任何携带项目来源标记的 quotes 或 fileMentions；无则免做额外上下文查询。
-        let has_any_project_tagged = parsed_quotes
-            .iter()
-            .any(|q| q.source_project_id.as_deref().is_some_and(|s| !s.is_empty()))
-            || payload["composerDraft"]["fileMentions"]
-                .as_array()
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|item| item["projectId"].as_str().is_some_and(|s| !s.is_empty()))
-                });
+        let has_any_project_tagged = parsed_quotes.iter().any(|q| {
+            q.source_project_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        }) || payload["composerDraft"]["fileMentions"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|item| item["projectId"].as_str().is_some_and(|s| !s.is_empty()))
+            });
         if !has_any_project_tagged {
             return Ok(out);
         }
@@ -890,7 +922,11 @@ impl HarnessController {
 
         if let Some(tid) = payload["threadId"].as_str().filter(|s| !s.is_empty()) {
             if let Ok(ctx_res) = self
-                .call_backend("workspaceContext", json!({ "threadId": tid }), authorization)
+                .call_backend(
+                    "workspaceContext",
+                    json!({ "threadId": tid }),
+                    authorization,
+                )
                 .await
                 && let Ok(ctx) = native_result(ctx_res)
             {
@@ -905,13 +941,14 @@ impl HarnessController {
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
-                        .or_else(|| extract_wsl_distro_from_instance_id(ctx["instanceId"].as_str()));
+                        .or_else(|| {
+                            extract_wsl_distro_from_instance_id(ctx["instanceId"].as_str())
+                        });
                 }
                 if let Some(raw_cwd) = ctx["cwd"].as_str().filter(|s| !s.is_empty()) {
                     let effective_cwd = if cfg!(windows)
-                        && let Some(distro) = ctx["wslDistribution"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
+                        && let Some(distro) =
+                            ctx["wslDistribution"].as_str().filter(|s| !s.is_empty())
                         && matches!(ctx["backend"].as_str(), Some("claude" | "antigravity"))
                     {
                         let linux = ctx["linuxCwd"].as_str().unwrap_or(raw_cwd);
@@ -924,18 +961,18 @@ impl HarnessController {
                     target_roots_norm.insert(normalize_project_cwd_cmp(&effective_cwd));
                     let p = PathBuf::from(&effective_cwd);
                     if p.is_absolute()
-                        && let Ok(ws_root) = workspace::resolve_workspace_root(p, authorization).await
+                        && let Ok(ws_root) =
+                            workspace::resolve_workspace_root(p, authorization).await
                     {
-                        target_roots_norm.insert(normalize_project_cwd_cmp(&ws_root.to_string_lossy()));
+                        target_roots_norm
+                            .insert(normalize_project_cwd_cmp(&ws_root.to_string_lossy()));
                     }
                 }
             }
         } else {
             // 新建会话（无 threadId）：省略 instanceId 但 backend 为 claude / antigravity 时回退各自默认实例的 WSL 配置；
             // 有 target_project_id 时拉取目标项目全部 roots 与 Git 工作区根，消除别名与多 root 误判跨项目。
-            if wsl_distro.is_none()
-                && payload["instanceId"].as_str().is_none_or(str::is_empty)
-            {
+            if wsl_distro.is_none() && payload["instanceId"].as_str().is_none_or(str::is_empty) {
                 if payload["backend"] == "claude" {
                     wsl_distro = self.claude.wsl_distribution();
                 } else if payload["backend"] == "antigravity"
@@ -947,7 +984,11 @@ impl HarnessController {
             }
             if let Some(tpid) = target_project_id.as_deref()
                 && let Ok(ctx_res) = self
-                    .call_codex_backend("workspaceContext", json!({ "projectId": tpid }), authorization)
+                    .call_codex_backend(
+                        "workspaceContext",
+                        json!({ "projectId": tpid }),
+                        authorization,
+                    )
                     .await
                 && let Ok(ctx) = native_result(ctx_res)
             {
@@ -956,15 +997,21 @@ impl HarnessController {
                     raw_roots.push(c);
                 }
                 if let Some(arr) = ctx["roots"].as_array() {
-                    raw_roots.extend(arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()));
+                    raw_roots.extend(
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.is_empty()),
+                    );
                 }
                 for r in raw_roots {
                     target_roots_norm.insert(normalize_project_cwd_cmp(r));
                     let p = PathBuf::from(r);
                     if p.is_absolute()
-                        && let Ok(ws_root) = workspace::resolve_workspace_root(p, authorization).await
+                        && let Ok(ws_root) =
+                            workspace::resolve_workspace_root(p, authorization).await
                     {
-                        target_roots_norm.insert(normalize_project_cwd_cmp(&ws_root.to_string_lossy()));
+                        target_roots_norm
+                            .insert(normalize_project_cwd_cmp(&ws_root.to_string_lossy()));
                     }
                 }
             }
@@ -975,8 +1022,14 @@ impl HarnessController {
         let mut by_project: HashMap<String, Vec<String>> = HashMap::new();
         let mut attrs_by_key: HashMap<(String, String), (Option<bool>, bool)> = HashMap::new();
 
-        let mut record_candidate = |src_pid: &str, raw_rel: &str, expected_is_dir: Option<bool>, from_quote: bool| -> Result<(), ApiError> {
-            let Ok(norm_rel) = quote_refs::validate_workspace_relative_path(raw_rel.trim_end_matches(['/', '\\'])) else {
+        let mut record_candidate = |src_pid: &str,
+                                    raw_rel: &str,
+                                    expected_is_dir: Option<bool>,
+                                    from_quote: bool|
+         -> Result<(), ApiError> {
+            let Ok(norm_rel) =
+                quote_refs::validate_workspace_relative_path(raw_rel.trim_end_matches(['/', '\\']))
+            else {
                 return Ok(());
             };
             let key = (src_pid.to_owned(), norm_rel.clone());
@@ -987,7 +1040,9 @@ impl HarnessController {
                         (Some(a), Some(b)) if a != b => {
                             return Err(ApiError::new(
                                 400,
-                                format!("跨项目引用路径「{norm_rel}」同时按文件与目录声明，请检查后重试"),
+                                format!(
+                                    "跨项目引用路径「{norm_rel}」同时按文件与目录声明，请检查后重试"
+                                ),
                             ));
                         }
                         (None, Some(b)) => *existing_dir = Some(b),
@@ -996,7 +1051,10 @@ impl HarnessController {
                 }
                 None => {
                     attrs_by_key.insert(key, (expected_is_dir, from_quote));
-                    by_project.entry(src_pid.to_owned()).or_default().push(norm_rel);
+                    by_project
+                        .entry(src_pid.to_owned())
+                        .or_default()
+                        .push(norm_rel);
                 }
             }
             Ok(())
@@ -1047,11 +1105,18 @@ impl HarnessController {
 
         for (src_pid, expected_rels) in by_project {
             let ctx_res = self
-                .call_codex_backend("workspaceContext", json!({ "projectId": src_pid }), authorization)
+                .call_codex_backend(
+                    "workspaceContext",
+                    json!({ "projectId": src_pid }),
+                    authorization,
+                )
                 .await
-                .map_err(|_| ApiError::new(400, "跨项目引用的来源项目不存在或不可访问，请移除后重试"))?;
-            let ctx = native_result(ctx_res)
-                .map_err(|_| ApiError::new(400, "跨项目引用的来源项目不存在或不可访问，请移除后重试"))?;
+                .map_err(|_| {
+                    ApiError::new(400, "跨项目引用的来源项目不存在或不可访问，请移除后重试")
+                })?;
+            let ctx = native_result(ctx_res).map_err(|_| {
+                ApiError::new(400, "跨项目引用的来源项目不存在或不可访问，请移除后重试")
+            })?;
             if ctx["hostId"] != "local" {
                 return Err(ApiError::new(400, "跨项目引用的来源项目不在本机，无法发送"));
             }
@@ -1084,19 +1149,20 @@ impl HarnessController {
                     (rel.clone(), expected_is_dir)
                 })
                 .collect();
-            let resolved_targets = workspace::resolve_strict_workspace_targets_batch(
-                cwd,
-                batch_items,
-                authorization,
-            )
-            .await
-            .map_err(|_| ApiError::new(400, "跨项目引用路径校验失败，请检查来源项目文件是否存在"))?;
+            let resolved_targets =
+                workspace::resolve_strict_workspace_targets_batch(cwd, batch_items, authorization)
+                    .await
+                    .map_err(|_| {
+                        ApiError::new(400, "跨项目引用路径校验失败，请检查来源项目文件是否存在")
+                    })?;
             let resolved_map: HashMap<String, PathBuf> = resolved_targets.into_iter().collect();
             for rel in expected_rels {
                 let Some(full_path) = resolved_map.get(&rel) else {
                     return Err(ApiError::new(
                         400,
-                        format!("跨项目引用路径「{rel}」不存在、已被移除或超出原项目安全范围，请移除后重试"),
+                        format!(
+                            "跨项目引用路径「{rel}」不存在、已被移除或超出原项目安全范围，请移除后重试"
+                        ),
                     ));
                 };
                 let raw_full = full_path.to_string_lossy().into_owned();
@@ -1108,7 +1174,8 @@ impl HarnessController {
                     .unwrap_or(false);
                 out.raw_by_key
                     .insert((src_pid.clone(), rel.clone()), (raw_full, from_quote));
-                out.display_by_key.insert((src_pid.clone(), rel), display_full);
+                out.display_by_key
+                    .insert((src_pid.clone(), rel), display_full);
             }
         }
 
@@ -1148,7 +1215,8 @@ impl HarnessController {
         if let Some(cross) = cross_resolved {
             for ((src_pid, rel_path), (full_str, from_quote)) in &cross.raw_by_key {
                 if *from_quote {
-                    resolved_scoped.insert((Some(src_pid.clone()), rel_path.clone()), full_str.clone());
+                    resolved_scoped
+                        .insert((Some(src_pid.clone()), rel_path.clone()), full_str.clone());
                 }
                 if seen_physical.insert(quote_refs::normalize_mention_cmp_path(full_str)) {
                     let name = std::path::Path::new(rel_path)
@@ -1169,7 +1237,8 @@ impl HarnessController {
         // 1.5) 历史编辑 `editMessage` 场景：用户保留了正文中原已改写好的跨项目绝对路径 `@E:/projA/...` 时，
         // 对照已登记本地受信任项目边界严格核验并补回 `_workspaceMentions`，既不放行非法路径又不误删保留提及。
         if preserve_inline_abs_mentions {
-            let inline_abs = quote_refs::extract_inline_absolute_workspace_mentions(pure_prompt_text);
+            let inline_abs =
+                quote_refs::extract_inline_absolute_workspace_mentions(pure_prompt_text);
             if !inline_abs.is_empty() {
                 let registered_roots = self.registered_local_project_roots().await;
                 for abs_path in inline_abs {
@@ -1235,7 +1304,8 @@ impl HarnessController {
         }
 
         if !candidates.is_empty() {
-            let identity = if let Some(tid) = payload["threadId"].as_str().filter(|s| !s.is_empty()) {
+            let identity = if let Some(tid) = payload["threadId"].as_str().filter(|s| !s.is_empty())
+            {
                 Some(json!({"threadId": tid}))
             } else if let Some(pid) = target_project_id {
                 Some(json!({"projectId": pid}))
@@ -1254,7 +1324,9 @@ impl HarnessController {
                 if cwd.is_absolute() {
                     let meta_by_rel: HashMap<String, (String, bool)> = candidates
                         .iter()
-                        .map(|(name, rel, _, from_quote)| (rel.clone(), (name.clone(), *from_quote)))
+                        .map(|(name, rel, _, from_quote)| {
+                            (rel.clone(), (name.clone(), *from_quote))
+                        })
                         .collect();
                     let batch_items: Vec<(String, Option<bool>)> = candidates
                         .into_iter()
@@ -1275,11 +1347,15 @@ impl HarnessController {
                             if *from_quote {
                                 resolved_scoped.insert((None, rel_path.clone()), full_str.clone());
                                 if let Some(pid) = target_project_id {
-                                    resolved_scoped
-                                        .insert((Some(pid.to_owned()), rel_path.clone()), full_str.clone());
+                                    resolved_scoped.insert(
+                                        (Some(pid.to_owned()), rel_path.clone()),
+                                        full_str.clone(),
+                                    );
                                 }
                             }
-                            if seen_physical.insert(quote_refs::normalize_mention_cmp_path(&full_str)) {
+                            if seen_physical
+                                .insert(quote_refs::normalize_mention_cmp_path(&full_str))
+                            {
                                 mentions.push(json!({
                                     "name": name,
                                     "path": full_str,
@@ -1316,12 +1392,9 @@ impl HarnessController {
             return Err(ApiError::new(400, "目标模式暂不支持携带引用内容").into());
         }
         let mut parsed_quotes = quote_refs::parse_and_validate_quotes(&payload["quotes"])?;
-        let cross = Box::pin(self.resolve_cross_project_paths(
-            payload,
-            &parsed_quotes,
-            authorization,
-        ))
-        .await?;
+        let cross =
+            Box::pin(self.resolve_cross_project_paths(payload, &parsed_quotes, authorization))
+                .await?;
         let raw_prompt = payload["prompt"].as_str().unwrap_or("").to_owned();
         let effective_prompt = if cross.display_by_key.is_empty() {
             raw_prompt
@@ -1362,7 +1435,10 @@ impl HarnessController {
         payload["quotes"] = sanitized_quotes;
         // 保留前端 composerDraft.text 与 inlineQuotes（含 `_offset`/`_order`）原文不覆写，
         // 仅将顶部块级引用写回 composerDraft.quotes，避免行内短引用误入顶部引用栏或破坏偏移还原。
-        if let Some(draft) = payload.get_mut("composerDraft").and_then(Value::as_object_mut) {
+        if let Some(draft) = payload
+            .get_mut("composerDraft")
+            .and_then(Value::as_object_mut)
+        {
             let top_quotes = quote_refs::sanitize_top_quotes_for_draft(&assembled.quotes);
             if top_quotes.as_array().is_some_and(|list| !list.is_empty()) {
                 draft.insert("quotes".into(), top_quotes);
@@ -1380,8 +1456,8 @@ impl HarnessController {
                     .map(str::to_owned)
             })
             .flatten();
-        let pending_key = client_msg_id
-            .unwrap_or_else(|| format!("{action}-quote-{}", uuid::Uuid::new_v4()));
+        let pending_key =
+            client_msg_id.unwrap_or_else(|| format!("{action}-quote-{}", uuid::Uuid::new_v4()));
         self.quote_refs
             .stage_pending(&pending_key, target_tid.as_deref(), assembled.entry.clone());
         Ok(Some((pending_key, target_tid, assembled.entry)))
@@ -1437,7 +1513,8 @@ impl HarnessController {
                     if let Some(c) = cursor.as_deref() {
                         req["cursor"] = json!(c);
                     }
-                    let Ok(hist_res) = self.call_backend("history", req, authorization).await else {
+                    let Ok(hist_res) = self.call_backend("history", req, authorization).await
+                    else {
                         complete = false;
                         break;
                     };
@@ -1510,7 +1587,9 @@ impl HarnessController {
         if matches!(
             action_kind,
             HarnessAction::Command(
-                CommandAction::Send | CommandAction::Create | CommandAction::Queue(QueueAction::Edit)
+                CommandAction::Send
+                    | CommandAction::Create
+                    | CommandAction::Queue(QueueAction::Edit)
             )
         ) {
             queue_input::validate_draft(&payload)?;
@@ -1568,8 +1647,7 @@ impl HarnessController {
         {
             return Err(ApiError::new(400, "会话后端无效").into());
         }
-        if requested.is_some_and(|backend| !matches!(backend, "codex" | "claude" | "antigravity"))
-        {
+        if requested.is_some_and(|backend| !matches!(backend, "codex" | "claude" | "antigravity")) {
             // 新类型可先注册检测和设置，但必须提供执行适配器后才能派发，不能默认落到 Codex。
             return Err(ApiError::new(409, "该会话类型的执行接入尚未支持").into());
         }
@@ -1614,11 +1692,9 @@ impl HarnessController {
             && antigravity::Antigravity::is_subagent_id(id)
             && !matches!(action_kind, HarnessAction::Read(r) if r.allowed_for_subagent_preflight())
         {
-            return Err(ApiError::new(
-                403,
-                "Antigravity 子代理仅支持只读查看，请返回主会话操作",
-            )
-            .into());
+            return Err(
+                ApiError::new(403, "Antigravity 子代理仅支持只读查看，请返回主会话操作").into(),
+            );
         }
         if desktop_images::has_refs(&payload) {
             let _stage = send_timing::stage("attachmentsStageMs");
@@ -1660,7 +1736,8 @@ impl HarnessController {
                 } else {
                     None
                 };
-                let target_paths = self.claude
+                let target_paths = self
+                    .claude
                     .local_input_paths(thread_id, config, paths)
                     .await
                     .map_err(|error| {
@@ -1668,10 +1745,12 @@ impl HarnessController {
                             409,
                             format!("附件无法映射到目标 Claude 环境，消息尚未发送：{error}"),
                         )
-                    })?
-                    ;
+                    })?;
                 // Claude 原生 CLI 当前仍通过正文接收目标 WSL 路径；Codex 走下方结构化 mention。
-                input_files::replace_paths(&mut payload, target_paths.iter().map(PathBuf::from).collect())?;
+                input_files::replace_paths(
+                    &mut payload,
+                    target_paths.iter().map(PathBuf::from).collect(),
+                )?;
                 input_files::append_paths(&mut payload, target_paths);
             } else if antigravity_thread || requested == Some("antigravity") {
                 let config = if !antigravity_thread {
@@ -1693,7 +1772,10 @@ impl HarnessController {
                         )
                     })?;
                 // Antigravity ACP 协议中通过正文携带映射后的文件路径，保持纯 ACP 协议边界。
-                input_files::replace_paths(&mut payload, target_paths.iter().map(PathBuf::from).collect())?;
+                input_files::replace_paths(
+                    &mut payload,
+                    target_paths.iter().map(PathBuf::from).collect(),
+                )?;
                 input_files::append_paths(&mut payload, target_paths);
             } else {
                 input_files::replace_paths(&mut payload, paths)?;
@@ -1707,13 +1789,18 @@ impl HarnessController {
             } else if antigravity_thread {
                 self.antigravity.session_metrics(id).await?
             } else if let Some(mut side) = self.harness.side_session_metrics(&id).await {
-                let live = self.harness.session_live_turn(id).await.map(|(turn, _)| turn);
+                let live = self
+                    .harness
+                    .session_live_turn(id)
+                    .await
+                    .map(|(turn, _)| turn);
                 let side_turn = side["turnId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 let primary_turn = live.clone().or_else(|| side_turn.clone());
-                let fallback_turn = side_turn.filter(|prev| primary_turn.as_deref() != Some(prev.as_str()));
+                let fallback_turn =
+                    side_turn.filter(|prev| primary_turn.as_deref() != Some(prev.as_str()));
                 if let Some(turn) = primary_turn
                     && let Some(home) = self.harness.live_codex_home_dir().await
                 {
@@ -1761,7 +1848,9 @@ impl HarnessController {
                 Box::pin(self.codex_session_metrics_fallback(id.to_owned())).await
             };
             if !claude_thread && !antigravity_thread {
-                self.harness.apply_generation_metrics(id, &mut metrics).await;
+                self.harness
+                    .apply_generation_metrics(id, &mut metrics)
+                    .await;
             }
             let metrics = session_metrics::with_cache_expiry(metrics, id);
             let metrics = session_metrics_cost::enrich(metrics, &self.state_dir);
@@ -1803,7 +1892,12 @@ impl HarnessController {
                     self.claude.config()?
                 };
                 self.claude
-                    .subscription_usage_with_mode(config, allow_probe, include_local, manual_refresh)
+                    .subscription_usage_with_mode(
+                        config,
+                        allow_probe,
+                        include_local,
+                        manual_refresh,
+                    )
                     .await
             } else if antigravity_thread {
                 // 用户要求 AGY 自动查询：所属实例后台 TUI 负责采集，服务端按账号合并 60 秒内的请求。
@@ -1982,13 +2076,10 @@ impl HarnessController {
                             .await
                     }
                     HarnessAction::Read(ReadAction::BackgroundTasks)
-                    | HarnessAction::Command(CommandAction::StopBackgroundTask) => {
-                        Err(ApiError::new(
-                            409,
-                            "AGY 尚无已验证的实时后台任务列表和单任务停止接口",
-                        )
-                        .into())
-                    }
+                    | HarnessAction::Command(CommandAction::StopBackgroundTask) => Err(
+                        ApiError::new(409, "AGY 尚无已验证的实时后台任务列表和单任务停止接口")
+                            .into(),
+                    ),
                     HarnessAction::Command(cmd) => {
                         self.antigravity
                             .command_action(*cmd, &payload, authorization)
@@ -2292,9 +2383,7 @@ impl HarnessController {
             let projects = result["projects"].as_array().cloned().unwrap_or_default();
             result["projects"] = json!(self.harness.merge_local_projects(projects).await);
         }
-        if is_sidebar
-            && let Some(ids) = &enabled_instances
-        {
+        if is_sidebar && let Some(ids) = &enabled_instances {
             // 按实例筛选只改变返回列表；关闭实例不停止原生任务，也不删除会话。
             instances::filter_sidebar(&mut result, ids);
             if lightweight_sidebar {
@@ -2359,12 +2448,9 @@ impl HarnessController {
                         .get_or_init(|| std::sync::Mutex::new(HashMap::new()));
                     let mut due_claude = Vec::new();
                     {
-                        let mut guard = tracker
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        let err_guard = errors_map
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
+                        let mut guard = tracker.lock().unwrap_or_else(|error| error.into_inner());
+                        let err_guard =
+                            errors_map.lock().unwrap_or_else(|error| error.into_inner());
                         for id in ids.iter().filter(|id| id.starts_with("claude:")) {
                             if let Some(failure) = err_guard.get(id) {
                                 result["claudeDiscoveryError"] =
@@ -2393,8 +2479,8 @@ impl HarnessController {
                         tokio::spawn(async move {
                             let _inflight_guard = inflight_guard;
                             let before_fp = controller.claude.sidebar_revision_fingerprint();
-                            let outcomes = futures_util::future::join_all(due_claude.into_iter().map(
-                                |id| {
+                            let outcomes =
+                                futures_util::future::join_all(due_claude.into_iter().map(|id| {
                                     let controller = controller.clone();
                                     let sidebar_snapshot = sidebar_snapshot.clone();
                                     async move {
@@ -2409,14 +2495,12 @@ impl HarnessController {
                                         .await;
                                         (id, outcome)
                                     }
-                                },
-                            ))
-                            .await;
+                                }))
+                                .await;
                             let mut errors_changed = false;
                             {
-                                let mut err_guard = errors_map
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner());
+                                let mut err_guard =
+                                    errors_map.lock().unwrap_or_else(|error| error.into_inner());
                                 for (id, outcome) in outcomes {
                                     match outcome {
                                         Ok(true) => {
@@ -2497,7 +2581,10 @@ impl HarnessController {
         Ok(result)
     }
 
-    pub(super) async fn claude_instance_config(&self, id: &str) -> anyhow::Result<claude::WslConfig> {
+    pub(super) async fn claude_instance_config(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<claude::WslConfig> {
         if let Ok(default) = self.claude.config()
             && id == default.instance_id()
         {
@@ -2521,7 +2608,10 @@ impl HarnessController {
         if self.closing.load(Ordering::Acquire) {
             return;
         }
-        let ids = self.shared_settings.enabled_antigravity_instance_ids().await;
+        let ids = self
+            .shared_settings
+            .enabled_antigravity_instance_ids()
+            .await;
         if ids.is_empty() {
             return;
         }
@@ -2612,7 +2702,9 @@ impl HarnessController {
         })
     }
 
-    pub(super) async fn antigravity_default_config(&self) -> anyhow::Result<antigravity::acp::EnvConfig> {
+    pub(super) async fn antigravity_default_config(
+        &self,
+    ) -> anyhow::Result<antigravity::acp::EnvConfig> {
         let environments = preferences::detect(&self.state_dir, false).await;
         let mut candidates: Vec<_> = instances::catalog(&environments)
             .into_iter()
@@ -2620,10 +2712,9 @@ impl HarnessController {
             .collect();
         // 优先使用本机 Antigravity 实例，不存在时回退至已检测就绪的 WSL Antigravity 实例。
         candidates.sort_by_key(|instance| !instance.distribution.is_empty());
-        let instance = candidates
-            .into_iter()
-            .next()
-            .ok_or_else(|| ApiError::new(409, "未检测到可用的 Antigravity 实例（需要官方 agy CLI）"))?;
+        let instance = candidates.into_iter().next().ok_or_else(|| {
+            ApiError::new(409, "未检测到可用的 Antigravity 实例（需要官方 agy CLI）")
+        })?;
         Ok(antigravity::acp::EnvConfig {
             distribution: instance.distribution,
             user: instance.user,
@@ -2753,11 +2844,7 @@ impl HarnessController {
         }
 
         for key in ["recent", "pinnedThreads"] {
-            for row in sidebar[key]
-                .as_array_mut()
-                .into_iter()
-                .flatten()
-            {
+            for row in sidebar[key].as_array_mut().into_iter().flatten() {
                 let Some(id) = notification_thread_id(&row["id"]) else {
                     continue;
                 };
@@ -2798,9 +2885,7 @@ impl HarnessController {
             // 仅永久删除会话时清理旁路引用索引；临时侧边闲置释放（sideIdleReleased）仍可恢复历史查看，不得误删索引。
             self.quote_refs.remove_thread(id);
         }
-        if should_remove_scheduled
-            && let Some(id) = event["params"]["threadId"].as_str()
-        {
+        if should_remove_scheduled && let Some(id) = event["params"]["threadId"].as_str() {
             let scheduled_messages = self.scheduled_messages.clone();
             let id = id.to_owned();
             tokio::spawn(async move {
@@ -2810,16 +2895,23 @@ impl HarnessController {
         // Codex 在原生投影接受事件时维护名单；不能在轮询转发历史事件时再次加入已清除项。
         if source == "claude"
             && let Some(id) = event["params"]["threadId"].as_str()
-            && claude::Claude::owns_id(id) && !claude::Claude::is_subagent_id(id)
+            && claude::Claude::owns_id(id)
+            && !claude::Claude::is_subagent_id(id)
         {
             let priority = &self.harness.recent_priority;
             match event["method"].as_str() {
                 Some("thread/deleted") => priority.forget(id),
                 Some("thread/started" | "turn/started") => priority.promote(id),
-                Some("remote/requestsChanged") if event["params"]["requests"].as_array().is_some_and(|requests| !requests.is_empty()) =>
-                    priority.promote(id),
-                Some("turn/completed" | "remote/requestsChanged" | "remote/sidebarChanged") =>
-                    priority.runtime_changed(),
+                Some("remote/requestsChanged")
+                    if event["params"]["requests"]
+                        .as_array()
+                        .is_some_and(|requests| !requests.is_empty()) =>
+                {
+                    priority.promote(id)
+                }
+                Some("turn/completed" | "remote/requestsChanged" | "remote/sidebarChanged") => {
+                    priority.runtime_changed()
+                }
                 _ => {}
             }
         }
@@ -2871,7 +2963,11 @@ impl HarnessController {
         if let Some(tid) = event
             .pointer("/params/threadId")
             .and_then(Value::as_str)
-            .or_else(|| event.pointer("/params/turn/threadId").and_then(Value::as_str))
+            .or_else(|| {
+                event
+                    .pointer("/params/turn/threadId")
+                    .and_then(Value::as_str)
+            })
             .or_else(|| event.pointer("/params/thread/id").and_then(Value::as_str))
             .filter(|id| !id.is_empty())
             && !self.quote_refs.is_thread_loaded(tid)
@@ -3177,22 +3273,35 @@ impl HarnessController {
                 } else {
                     "unknown"
                 };
-                t.absorb_response(final_state, receipt_result_snapshot.as_ref(), timing_error_code);
-                t.checkpoint("receipt_ready", json!({"ok":finalize_ok && final_state == "completed"}));
+                t.absorb_response(
+                    final_state,
+                    receipt_result_snapshot.as_ref(),
+                    timing_error_code,
+                );
+                t.checkpoint(
+                    "receipt_ready",
+                    json!({"ok":finalize_ok && final_state == "completed"}),
+                );
                 let accepted = receipt_result_snapshot
                     .as_ref()
                     .is_some_and(crate::service_transport::is_confirmed_accepted_send_result);
                 if final_state == "completed" && accepted {
                     let tid = receipt_result_snapshot
                         .as_ref()
-                        .and_then(|v| v["threadId"].as_str().or_else(|| v["conversationId"].as_str()))
+                        .and_then(|v| {
+                            v["threadId"]
+                                .as_str()
+                                .or_else(|| v["conversationId"].as_str())
+                        })
                         .unwrap_or("");
                     let turn_id = receipt_result_snapshot
                         .as_ref()
                         .and_then(|v| v["turnId"].as_str());
-                    controller
-                        .send_timing_tracker
-                        .bind_turn_and_accepted(tid, &operation_id, turn_id);
+                    controller.send_timing_tracker.bind_turn_and_accepted(
+                        tid,
+                        &operation_id,
+                        turn_id,
+                    );
                 } else {
                     controller.send_timing_tracker.cancel_request(&operation_id);
                 }
@@ -3301,7 +3410,11 @@ fn format_cross_project_path_for_instance(raw_full: &str, wsl_distro: Option<&st
     let normalized = stripped.replace('\\', "/");
     if let Some(target_distro) = wsl_distro {
         let bytes = normalized.as_bytes();
-        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/'
+        {
             let drive = (bytes[0] as char).to_ascii_lowercase();
             return format!("/mnt/{drive}{}", &normalized[2..]);
         }
@@ -3333,8 +3446,11 @@ fn format_at_token_for_resolved_path(path: &str, is_dir: bool) -> String {
     }
     // 除无引号停止符外，若路径末尾会被 `strip_unquoted_mention_tail` 剥离（如不配对 `)`/`]`/`}` 或尾标点），
     // 同样强制走 `@"..."` 引号输出，保证前后端扫描与历史编辑提取 100% 无损一致。
-    let needs_quote = display.chars().any(quote_refs::is_inline_mention_unquoted_stop)
-        || quote_refs::strip_unquoted_mention_tail(&display) != display.trim_end_matches(['/', '\\']);
+    let needs_quote = display
+        .chars()
+        .any(quote_refs::is_inline_mention_unquoted_stop)
+        || quote_refs::strip_unquoted_mention_tail(&display)
+            != display.trim_end_matches(['/', '\\']);
     if needs_quote {
         let escaped = display.replace('\\', "\\\\").replace('"', "\\\"");
         format!("@\"{escaped}\"")

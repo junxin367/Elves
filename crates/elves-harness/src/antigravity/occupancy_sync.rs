@@ -55,10 +55,12 @@ impl Antigravity {
         c: &Conversation,
     ) -> anyhow::Result<()> {
         let start_settle_gen = self.current_passive_settle_gen(id);
-        let gemini_root = self
-            .resolve_gemini_root(&c.config)
-            .await
-            .ok_or_else(|| error(503, "无法定位该实例的 Antigravity 本地目录，已取消 /rewind 编辑"))?;
+        let gemini_root = self.resolve_gemini_root(&c.config).await.ok_or_else(|| {
+            error(
+                503,
+                "无法定位该实例的 Antigravity 本地目录，已取消 /rewind 编辑",
+            )
+        })?;
         let native_id = c.native_id.clone();
         let probe_root = gemini_root.clone();
         let probe_id = native_id.clone();
@@ -222,10 +224,12 @@ impl Antigravity {
         if media.is_empty() {
             return Ok(ResolvedExternalMedia::default());
         }
-        let gemini_root = self
-            .resolve_gemini_root(&c.config)
-            .await
-            .ok_or_else(|| error(409, "无法访问该外部消息的媒体附件，已取消编辑以避免丢失附件"))?;
+        let gemini_root = self.resolve_gemini_root(&c.config).await.ok_or_else(|| {
+            error(
+                409,
+                "无法访问该外部消息的媒体附件，已取消编辑以避免丢失附件",
+            )
+        })?;
         let native_id = c.native_id.clone();
         // 仅允许从当前原生会话或其历史 `/rewind` 换绑遗留会话（superseded_native_ids）的 `.user_uploaded/` 还原，
         // 既支持单轮 `/rewind` 换绑后二次编辑继续找回原附件，又严防越界访问其他会话目录。
@@ -377,7 +381,6 @@ impl Antigravity {
 }
 
 impl Antigravity {
-
     /// 优先直接读取本地 Antigravity JSONL 转录文件（毫秒级完成），避免打开历史会话时阻塞在 `agy acp session/load` 冷启动上。
     /// 同一会话并发进入（如切会话同时请求 detail + history）经 singleflight 合并，避免双读 32 MiB 转录与双落盘。
     /// 返回 `true` 表示本次同步实际新增或更新了外部轮次正文。
@@ -432,13 +435,17 @@ impl Antigravity {
         let Ok(c) = self.conversation(id).await else {
             return false;
         };
-        if !c.can_accept_runtime_write() || c.active() || !local_store::valid_native_id(&c.native_id) {
+        if !c.can_accept_runtime_write()
+            || c.active()
+            || !local_store::valid_native_id(&c.native_id)
+        {
             return false;
         }
         let Some(gemini_root) = self.resolve_gemini_root(&c.config).await else {
             return false;
         };
-        self.sync_local_transcript_from_root(id, c, gemini_root).await
+        self.sync_local_transcript_from_root(id, c, gemini_root)
+            .await
     }
 
     /// 空闲会话发起新轮次或手动压缩前先同步本地转录，防止外部命令行续聊产生的新轮次被夹在中间漏同步；
@@ -485,9 +492,8 @@ impl Antigravity {
                 {
                     return false;
                 }
-                let need_tail = c.passive_wakeup.last_known_tail.is_none()
-                    && !c.active()
-                    && !c.compacting();
+                let need_tail =
+                    c.passive_wakeup.last_known_tail.is_none() && !c.active() && !c.compacting();
                 let need_clear_rewind = c
                     .rewound_transcript_len
                     .is_some_and(|rewound_len| large_len > rewound_len)
@@ -521,11 +527,10 @@ impl Antigravity {
                         if let Some(snap) = tail_snap
                             && conv.passive_wakeup.last_known_tail.is_none()
                         {
-                            let prev_canonical =
-                                conv.passive_wakeup.effective_canonical_watermark(
-                                    conv.local_transcript_mtime_ms,
-                                    conv.local_transcript_len,
-                                );
+                            let prev_canonical = conv.passive_wakeup.effective_canonical_watermark(
+                                conv.local_transcript_mtime_ms,
+                                conv.local_transcript_len,
+                            );
                             conv.passive_wakeup
                                 .record_observed_tail(&snap, prev_canonical, None);
                         }
@@ -836,7 +841,10 @@ impl Antigravity {
         let service = self.clone();
         let tid = id.to_owned();
         tokio::spawn(async move {
-            let changed = service.sync_discovered_if_needed(&tid).await.unwrap_or(false);
+            let changed = service
+                .sync_discovered_if_needed(&tid)
+                .await
+                .unwrap_or(false);
             service.syncing_discovered.lock().await.remove(&tid);
             if changed {
                 service.publish(json!({
@@ -1131,9 +1139,7 @@ impl Antigravity {
                                     entry.epoch == current_epoch
                                         && entry.checked_at.elapsed()
                                             < SIDEBAR_WSL_OCCUPANCY_FRESH_TTL
-                                        && ids_owned
-                                            .iter()
-                                            .all(|id| entry.states.contains_key(id))
+                                        && ids_owned.iter().all(|id| entry.states.contains_key(id))
                                 })
                             };
                             if already_fresh {
@@ -1180,7 +1186,9 @@ impl Antigravity {
             CacheLookup::Miss => {}
         }
 
-        let gate = self.lock(&format!("sidebar-wsl-occupancy:{instance}")).await;
+        let gate = self
+            .lock(&format!("sidebar-wsl-occupancy:{instance}"))
+            .await;
         let _singleflight = gate.lock().await;
         let current_epoch = self.read_occupancy_cache_epoch.load(Ordering::Acquire);
         if let CacheLookup::Fresh(states) = lookup_cache(current_epoch) {
@@ -1651,7 +1659,10 @@ impl Antigravity {
     }
 
     /// 写操作或启动 ACP 前的强制占用保护：只要检测到外部 Antigravity App / CLI 占用，立即拒绝写入。
-    pub(super) async fn ensure_not_externally_occupied(&self, c: &Conversation) -> anyhow::Result<()> {
+    pub(super) async fn ensure_not_externally_occupied(
+        &self,
+        c: &Conversation,
+    ) -> anyhow::Result<()> {
         if self.is_externally_occupied(c).await {
             return Err(error(
                 409,
@@ -1663,7 +1674,10 @@ impl Antigravity {
 
     /// 检测已有原生会话实际归属的 Antigravity 数据目录（`antigravity` / `antigravity-cli` / `antigravity-ide`），
     /// 供 `agy acp --app-data-dir` 定位轨迹库，避免桌面 App 会话续聊时触发 `trajectory not found`。
-    pub(super) async fn resolve_session_app_data_dir(root: Option<PathBuf>, native_id: &str) -> Option<&'static str> {
+    pub(super) async fn resolve_session_app_data_dir(
+        root: Option<PathBuf>,
+        native_id: &str,
+    ) -> Option<&'static str> {
         if !local_store::valid_native_id(native_id) {
             return None;
         }

@@ -76,7 +76,9 @@ pub(crate) fn validate_connections_storage(value: &Value) -> anyhow::Result<()> 
     let records = value.as_object().context("实例连接状态记录必须是对象")?;
     for (key, record) in records {
         ensure!(!key.trim().is_empty(), "实例连接状态主键不能为空");
-        let obj = record.as_object().context("单条实例连接状态必须是 JSON 对象")?;
+        let obj = record
+            .as_object()
+            .context("单条实例连接状态必须是 JSON 对象")?;
         ensure!(
             serde_json::to_vec(record)?.len() <= MAX_CONNECTION_BYTES,
             "单条实例连接状态超过 8 KiB 上限"
@@ -134,14 +136,19 @@ pub(crate) fn validate_apis_storage(value: &Value) -> anyhow::Result<()> {
     let records = value.as_object().context("API 方案记录必须是对象")?;
     for (key, record) in records {
         ensure!(!key.trim().is_empty(), "API 方案主键不能为空");
-        let obj = record.as_object().context("单条 API 方案必须是 JSON 对象")?;
+        let obj = record
+            .as_object()
+            .context("单条 API 方案必须是 JSON 对象")?;
         ensure!(
             serde_json::to_vec(record)?.len() <= MAX_API_PROFILE_BYTES,
             "单条 API 方案超过 64 KiB 上限"
         );
         ensure_no_secret_keys(record, "API 方案")?;
         ensure!(
-            matches!(obj.get("backend").and_then(Value::as_str), Some("codex" | "claude")),
+            matches!(
+                obj.get("backend").and_then(Value::as_str),
+                Some("codex" | "claude")
+            ),
             "仅 Codex 与 Claude 实例支持保存 API 方案"
         );
     }
@@ -153,7 +160,9 @@ pub(crate) fn validate_preferences_storage(value: &Value) -> anyhow::Result<()> 
     let records = value.as_object().context("接入方案偏好记录必须是对象")?;
     for (key, record) in records {
         ensure!(!key.trim().is_empty(), "接入方案偏好主键不能为空");
-        let obj = record.as_object().context("单条接入方案偏好必须是 JSON 对象")?;
+        let obj = record
+            .as_object()
+            .context("单条接入方案偏好必须是 JSON 对象")?;
         ensure!(
             serde_json::to_vec(record)?.len() <= MAX_PREFERENCE_BYTES,
             "单条接入方案偏好超过 32 KiB 上限"
@@ -289,7 +298,8 @@ pub(crate) fn read_connection(
     directory: &Path,
     instance_id: &str,
 ) -> anyhow::Result<Option<InstanceConnection>> {
-    let Some(value) = Database::open(directory)?.record(Domain::InstanceConnections, instance_id)?
+    let Some(value) =
+        Database::open(directory)?.record(Domain::InstanceConnections, instance_id)?
     else {
         return Ok(None);
     };
@@ -300,7 +310,8 @@ pub(crate) fn list_account_profiles(
     directory: &Path,
     instance_id: &str,
 ) -> anyhow::Result<Vec<AccountProfileRecord>> {
-    let rows = Database::open(directory)?.records_by_instance(Domain::AccountProfiles, instance_id)?;
+    let rows =
+        Database::open(directory)?.records_by_instance(Domain::AccountProfiles, instance_id)?;
     let mut list: Vec<AccountProfileRecord> = rows
         .into_iter()
         .filter_map(|(_, value)| serde_json::from_value::<AccountProfileRecord>(value).ok())
@@ -381,7 +392,9 @@ pub(crate) fn read_last_account(
     {
         return Ok(Some(record));
     }
-    Ok(list_account_profiles(directory, instance_id)?.into_iter().next())
+    Ok(list_account_profiles(directory, instance_id)?
+        .into_iter()
+        .next())
 }
 
 /// 原子激活或更新指定账号档案：
@@ -390,7 +403,10 @@ pub(crate) fn upsert_active_account(
     directory: &Path,
     mut record: AccountProfileRecord,
 ) -> anyhow::Result<()> {
-    ensure!(!record.instance_id.trim().is_empty(), "账号档案缺少 instanceId");
+    ensure!(
+        !record.instance_id.trim().is_empty(),
+        "账号档案缺少 instanceId"
+    );
     ensure!(valid_backend(Some(&record.backend)), "账号档案后端标识无效");
     if record.profile_id.trim().is_empty() {
         record.profile_id = account_profile_id(&record.instance_id, &record.account_scope);
@@ -478,9 +494,9 @@ pub(crate) fn deactivate_account_for_api(
         }
     }
 
-    let already_api = existing_conn
-        .as_ref()
-        .is_some_and(|c| c.active_mode == "api" && c.active_profile_id.as_deref() == Some(API_PROFILE_SLOT_ID));
+    let already_api = existing_conn.as_ref().is_some_and(|c| {
+        c.active_mode == "api" && c.active_profile_id.as_deref() == Some(API_PROFILE_SLOT_ID)
+    });
     if !already_api || changed {
         let conn = InstanceConnection {
             instance_id: instance_id.to_owned(),
@@ -519,10 +535,7 @@ pub(crate) fn mark_active_account_signed_out(
     let mut updates = Vec::new();
     let mut changed = false;
 
-    let mut target = existing_accounts
-        .iter()
-        .find(|a| a.is_active())
-        .cloned();
+    let mut target = existing_accounts.iter().find(|a| a.is_active()).cloned();
     if let Some(mut active) = target.take() {
         let had_display = active.email.is_some() || active.plan.is_some();
         active.status = "signed_out".to_owned();
@@ -541,7 +554,10 @@ pub(crate) fn mark_active_account_signed_out(
             Some(serde_json::to_value(&active)?),
         ));
         changed = had_display || true;
-    } else if !existing_accounts.iter().any(AccountProfileRecord::is_signed_out) {
+    } else if !existing_accounts
+        .iter()
+        .any(AccountProfileRecord::is_signed_out)
+    {
         let signed_out_id = account_profile_id(instance_id, "__signed_out__");
         let record = AccountProfileRecord {
             profile_id: signed_out_id.clone(),
@@ -902,10 +918,7 @@ pub(crate) async fn sync_codex_api_mode(
             .as_ref()
             .is_some_and(|c| c.active_mode == "api" && c.has_api_profile)
             && prev_api.as_ref().is_some_and(|p| {
-                p.name == name
-                    && p.base_url == base_url
-                    && p.models == models
-                    && p.extra == extra
+                p.name == name && p.base_url == base_url && p.models == models && p.extra == extra
             });
         if unchanged {
             return false;
@@ -1017,26 +1030,28 @@ pub(crate) async fn codex_profile_for_settings(
                                     || prev.email == auth_email)
                         })
                     });
-                let (email, plan, rpc_verified_at) = if let Some(prev) = existing_target
-                    .as_ref()
-                    .filter(|p| !p.is_signed_out())
-                {
-                    let email = auth_email.clone().or_else(|| prev.email.clone());
-                    let prev_mtime = prev.metadata["authMtimeMs"].as_u64();
-                    let auth_changed = prev_mtime != auth_mtime_ms;
-                    // 若 auth.json 未变化且此前已通过在线 account/read 更新过订阅版本，保留较新的在线版本不被旧 JWT 回退。
-                    let keep_rpc_plan =
-                        !auth_changed && prev.rpc_verified_at > 0 && prev.plan.is_some();
-                    let plan = if keep_rpc_plan {
-                        prev.plan.clone()
+                let (email, plan, rpc_verified_at) =
+                    if let Some(prev) = existing_target.as_ref().filter(|p| !p.is_signed_out()) {
+                        let email = auth_email.clone().or_else(|| prev.email.clone());
+                        let prev_mtime = prev.metadata["authMtimeMs"].as_u64();
+                        let auth_changed = prev_mtime != auth_mtime_ms;
+                        // 若 auth.json 未变化且此前已通过在线 account/read 更新过订阅版本，保留较新的在线版本不被旧 JWT 回退。
+                        let keep_rpc_plan =
+                            !auth_changed && prev.rpc_verified_at > 0 && prev.plan.is_some();
+                        let plan = if keep_rpc_plan {
+                            prev.plan.clone()
+                        } else {
+                            auth_plan.clone().or_else(|| prev.plan.clone())
+                        };
+                        let rpc_at = if auth_changed {
+                            0
+                        } else {
+                            prev.rpc_verified_at
+                        };
+                        (email, plan, rpc_at)
                     } else {
-                        auth_plan.clone().or_else(|| prev.plan.clone())
+                        (auth_email, auth_plan, 0)
                     };
-                    let rpc_at = if auth_changed { 0 } else { prev.rpc_verified_at };
-                    (email, plan, rpc_at)
-                } else {
-                    (auth_email, auth_plan, 0)
-                };
                 let effective_scope = codex_account_scope(&home_str, email.as_deref());
                 let profile_id = account_profile_id(&inst, &effective_scope);
                 let metadata = json!({
@@ -1059,7 +1074,8 @@ pub(crate) async fn codex_profile_for_settings(
                 };
                 let prev_conn = read_connection(&dir, &inst).ok().flatten();
                 let needs_write = prev_conn.as_ref().is_none_or(|c| {
-                    c.active_mode != "account" || c.active_profile_id.as_deref() != Some(&profile_id)
+                    c.active_mode != "account"
+                        || c.active_profile_id.as_deref() != Some(&profile_id)
                 }) || existing_target.as_ref().is_none_or(|prev| {
                     !prev.is_active()
                         || prev.email != next.email
@@ -1158,17 +1174,15 @@ pub(crate) async fn observe_codex_account_read(
             let auth_email = auth_pair
                 .as_ref()
                 .and_then(|(e, _)| normalize_codex_email(e.as_deref()));
-            let email = rpc_email
-                .or(auth_email)
-                .or_else(|| {
-                    prev_active
-                        .as_ref()
-                        .filter(|p| {
-                            !p.is_signed_out()
-                                && p.metadata["codexHome"].as_str() == Some(home_str.as_str())
-                        })
-                        .and_then(|p| p.email.clone())
-                });
+            let email = rpc_email.or(auth_email).or_else(|| {
+                prev_active
+                    .as_ref()
+                    .filter(|p| {
+                        !p.is_signed_out()
+                            && p.metadata["codexHome"].as_str() == Some(home_str.as_str())
+                    })
+                    .and_then(|p| p.email.clone())
+            });
             let scope = codex_account_scope(&home_str, email.as_deref());
             let existing = find_account_by_scope(&dir, &inst, &scope).ok().flatten();
             let plan = rpc_plan
@@ -1366,7 +1380,10 @@ mod tests {
         .await;
         assert_eq!(
             alice,
-            Some((Some("alice@example.test".to_owned()), Some("Plus".to_owned())))
+            Some((
+                Some("alice@example.test".to_owned()),
+                Some("Plus".to_owned())
+            ))
         );
         observe_codex_account_read(
             state_dir.path(),
@@ -1432,7 +1449,11 @@ mod tests {
         assert_eq!(conn.active_mode, "api");
         assert_eq!(conn.active_profile_id.as_deref(), Some(API_PROFILE_SLOT_ID));
         assert!(conn.has_api_profile);
-        assert!(read_active_account(state_dir.path(), "codex:local").unwrap().is_none());
+        assert!(
+            read_active_account(state_dir.path(), "codex:local")
+                .unwrap()
+                .is_none()
+        );
         let saved_api = read_api_profile(state_dir.path(), "codex:local")
             .unwrap()
             .expect("应保留该实例的唯一 API 方案");
@@ -1454,8 +1475,15 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(alice_back.as_ref().and_then(|(e, _)| e.as_deref()), Some("alice@example.test"));
-        assert!(read_api_profile(state_dir.path(), "codex:local").unwrap().is_some());
+        assert_eq!(
+            alice_back.as_ref().and_then(|(e, _)| e.as_deref()),
+            Some("alice@example.test")
+        );
+        assert!(
+            read_api_profile(state_dir.path(), "codex:local")
+                .unwrap()
+                .is_some()
+        );
         let alice_pref = read_profile_preference(state_dir.path(), "codex:local", &alice_id)
             .unwrap()
             .expect("账号 A 的独立偏好在多账号与 API 切换后应保持完整");
@@ -1476,11 +1504,15 @@ mod tests {
             .is_none()
         );
         let after_logout = list_account_profiles(state_dir.path(), "codex:local").unwrap();
-        assert!(after_logout
-            .iter()
-            .any(|a| a.email.as_deref() == Some("bob@example.test") && a.status == "inactive"));
-        assert!(after_logout
-            .iter()
-            .any(|a| a.profile_id == alice_id && a.status == "signed_out" && a.email.is_none()));
+        assert!(
+            after_logout
+                .iter()
+                .any(|a| a.email.as_deref() == Some("bob@example.test") && a.status == "inactive")
+        );
+        assert!(
+            after_logout
+                .iter()
+                .any(|a| a.profile_id == alice_id && a.status == "signed_out" && a.email.is_none())
+        );
     }
 }

@@ -193,7 +193,10 @@ fn parse_data_url(url: &str) -> Result<(&str, &str), ApiError> {
 fn validate_inline_mime(mime: &str, target: ImageTarget) -> Result<(), ApiError> {
     let ok = match target {
         ImageTarget::Claude => {
-            matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+            matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            )
         }
         ImageTarget::Antigravity => {
             matches!(
@@ -284,7 +287,10 @@ pub(crate) fn adapt_bytes(
 
     let mime_allowed_directly = match target {
         ImageTarget::Claude => {
-            matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+            matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            )
         }
         // Antigravity ACP 接受 png/jpeg/webp/bmp，不支持 gif，需要静默转 PNG。
         ImageTarget::Antigravity => matches!(mime, "image/png" | "image/jpeg" | "image/webp"),
@@ -293,7 +299,8 @@ pub(crate) fn adapt_bytes(
         ImageTarget::Claude => width <= CLAUDE_MAX_EDGE && height <= CLAUDE_MAX_EDGE,
         ImageTarget::Antigravity => true,
     };
-    let needs_orientation_fix = orientation != Orientation::NoTransforms && target == ImageTarget::Claude;
+    let needs_orientation_fix =
+        orientation != Orientation::NoTransforms && target == ImageTarget::Claude;
     if mime_allowed_directly
         && fits_dimensions
         && !needs_orientation_fix
@@ -431,8 +438,11 @@ fn compress_image(
     let (width, height) = (decoded.width(), decoded.height());
     let longest = width.max(height);
     let alpha = has_transparency(&decoded);
-    let prefer_lossless_first =
-        alpha || matches!(original_format, ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP);
+    let prefer_lossless_first = alpha
+        || matches!(
+            original_format,
+            ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP
+        );
 
     let mut edges: Vec<u32> = match target {
         ImageTarget::Claude => vec![CLAUDE_MAX_EDGE, 1568, 1280, 1024, 800, 640, 480, 360],
@@ -518,7 +528,9 @@ mod tests {
         let mut img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(width, height);
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         for pixel in img.pixels_mut() {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let r = (state >> 24) as u8;
             let g = (state >> 32) as u8;
             let b = (state >> 40) as u8;
@@ -546,8 +558,13 @@ mod tests {
     #[test]
     fn claude_passthrough_preserves_small_png_bytes_verbatim() {
         let png = make_noisy_png(120, 80);
-        let adapted =
-            adapt_bytes(&png, "image/png", ImageTarget::Claude, CLAUDE_TARGET_RAW_BYTES).unwrap();
+        let adapted = adapt_bytes(
+            &png,
+            "image/png",
+            ImageTarget::Claude,
+            CLAUDE_TARGET_RAW_BYTES,
+        )
+        .unwrap();
         assert_eq!(adapted.mime, "image/png");
         assert_eq!(adapted.bytes, png);
     }
@@ -556,7 +573,10 @@ mod tests {
     fn claude_silently_compresses_oversized_image_below_5mib_base64_without_mutating_staged_file() {
         // 构造一个 2400x1600 的高熵噪点 PNG（原图 > 10 MiB，且长边 > 2000px）
         let png = make_noisy_png(2400, 1600);
-        assert!(png.len() > CLAUDE_TARGET_RAW_BYTES, "fixture should exceed Claude raw budget");
+        assert!(
+            png.len() > CLAUDE_TARGET_RAW_BYTES,
+            "fixture should exceed Claude raw budget"
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge.png");
@@ -656,26 +676,36 @@ mod tests {
                 *pixel = Rgba([0, 0, 0, 0]);
             } else {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                *pixel = Rgba([(state >> 24) as u8, (state >> 32) as u8, (state >> 40) as u8, 180]);
+                *pixel = Rgba([
+                    (state >> 24) as u8,
+                    (state >> 32) as u8,
+                    (state >> 40) as u8,
+                    180,
+                ]);
             }
         }
         let mut alpha_png = Vec::new();
         PngEncoder::new(&mut alpha_png)
             .write_image(alpha_img.as_raw(), 512, 512, ExtendedColorType::Rgba8)
             .unwrap();
-        let fallback = adapt_bytes(&alpha_png, "image/png", ImageTarget::Claude, 64 * 1024).unwrap();
+        let fallback =
+            adapt_bytes(&alpha_png, "image/png", ImageTarget::Claude, 64 * 1024).unwrap();
         assert_eq!(fallback.mime, "image/jpeg");
         assert!(fallback.bytes.len() <= 64 * 1024);
         let flattened = image::load_from_memory(&fallback.bytes).unwrap().to_rgb8();
         let corner = flattened.get_pixel(8, 8);
-        assert!(corner[0] > 235 && corner[1] > 235 && corner[2] > 235, "透明角应白底合成而非黑底: {corner:?}");
+        assert!(
+            corner[0] > 235 && corner[1] > 235 && corner[2] > 235,
+            "透明角应白底合成而非黑底: {corner:?}"
+        );
     }
 
     #[test]
     fn high_megapixel_image_above_128mib_rgba_buffer_decodes_and_scales_cleanly() {
         // 8000x5000 = 40MP（RGBA8 帧缓冲 ~160 MiB > 旧 128 MiB 上限）；纯色 PNG 体积极小、测试极快，
         // 精准验证超过 128 MiB 解码缓冲但合法的 40MP 原图不会在出站缩放时失败。
-        let big = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_pixel(8000, 5000, Rgba([24, 96, 180, 255]));
+        let big =
+            ImageBuffer::<Rgba<u8>, Vec<u8>>::from_pixel(8000, 5000, Rgba([24, 96, 180, 255]));
         let mut png = Vec::new();
         PngEncoder::new(&mut png)
             .write_image(big.as_raw(), 8000, 5000, ExtendedColorType::Rgba8)
@@ -691,18 +721,40 @@ mod tests {
     #[test]
     fn antigravity_shares_30mib_budget_across_multiple_images_and_validates_bmp_header() {
         // 1~3 张每张保持 10 MiB；4 张均分 7.5 MiB；8 张均分 3.75 MiB，保证总和 <= 30 MiB
-        assert_eq!(per_image_budget(ImageTarget::Antigravity, 1), ANTIGRAVITY_MAX_RAW_BYTES);
-        assert_eq!(per_image_budget(ImageTarget::Antigravity, 3), ANTIGRAVITY_MAX_RAW_BYTES);
+        assert_eq!(
+            per_image_budget(ImageTarget::Antigravity, 1),
+            ANTIGRAVITY_MAX_RAW_BYTES
+        );
+        assert_eq!(
+            per_image_budget(ImageTarget::Antigravity, 3),
+            ANTIGRAVITY_MAX_RAW_BYTES
+        );
         assert_eq!(per_image_budget(ImageTarget::Antigravity, 4), 7_864_320);
         assert_eq!(per_image_budget(ImageTarget::Antigravity, 8), 3_932_160);
-        assert!(per_image_budget(ImageTarget::Antigravity, 8) * 8 <= ANTIGRAVITY_MAX_MESSAGE_RAW_BYTES);
+        assert!(
+            per_image_budget(ImageTarget::Antigravity, 8) * 8 <= ANTIGRAVITY_MAX_MESSAGE_RAW_BYTES
+        );
 
         // 非法 BMP 必须被拦截，最小合法 BM 头允许透传
-        assert!(adapt_bytes(b"not-a-bmp", "image/bmp", ImageTarget::Antigravity, ANTIGRAVITY_MAX_RAW_BYTES).is_err());
+        assert!(
+            adapt_bytes(
+                b"not-a-bmp",
+                "image/bmp",
+                ImageTarget::Antigravity,
+                ANTIGRAVITY_MAX_RAW_BYTES
+            )
+            .is_err()
+        );
         let mut valid_bmp = vec![0u8; 54];
         valid_bmp[0] = b'B';
         valid_bmp[1] = b'M';
-        let ok = adapt_bytes(&valid_bmp, "image/bmp", ImageTarget::Antigravity, ANTIGRAVITY_MAX_RAW_BYTES).unwrap();
+        let ok = adapt_bytes(
+            &valid_bmp,
+            "image/bmp",
+            ImageTarget::Antigravity,
+            ANTIGRAVITY_MAX_RAW_BYTES,
+        )
+        .unwrap();
         assert_eq!(ok.mime, "image/bmp");
     }
 }

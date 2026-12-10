@@ -76,8 +76,7 @@ pub(super) fn inspect_original(
     if !super::canonical_path_is_local(&actual) {
         return Err(ApiError::new(403, "图片不在本机固定磁盘"));
     }
-    let file =
-        std::fs::File::open(actual).map_err(|_| invalid("暂存图片已不可读，请重新添加"))?;
+    let file = std::fs::File::open(actual).map_err(|_| invalid("暂存图片已不可读，请重新添加"))?;
     let metadata = file
         .metadata()
         .map_err(|_| invalid("暂存图片已不可读，请重新添加"))?;
@@ -110,7 +109,12 @@ pub(super) fn inspect_original(
     Ok((mime, format, file, metadata))
 }
 
-fn file_version_etag(scope: &str, path: &FsPath, size: u64, metadata: &std::fs::Metadata) -> HeaderValue {
+fn file_version_etag(
+    scope: &str,
+    path: &FsPath,
+    size: u64,
+    metadata: &std::fs::Metadata,
+) -> HeaderValue {
     let modified = metadata
         .modified()
         .ok()
@@ -244,8 +248,10 @@ pub(super) async fn staged_video(
     .await
     .map_err(|_| ApiError::new(503, "无法读取暂存视频"))??;
     let etag_id = format!("staged-video-{id}-{index}");
-    super::video::stream_local_video(&state, device, &etag_id, path, metadata, mime, method, &headers)
-        .await
+    super::video::stream_local_video(
+        &state, device, &etag_id, path, metadata, mime, method, &headers,
+    )
+    .await
 }
 
 /// 统一暂存视频封面缩略图 `/api/input-files/{batch}/{index}/video/poster`（带 PreviewCache 与 ETag/304）。
@@ -353,7 +359,8 @@ async fn response_for_owner_hash(
     let controller = state.controller.clone();
     let (mime, size, file, preview, original_etag) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let (path, size) = input_files::staged_image_file_by_owner_hash(&directory, &owner_hash, &id, index)?;
+        let (path, size) =
+            input_files::staged_image_file_by_owner_hash(&directory, &owner_hash, &id, index)?;
         if expected_path.is_some_and(|expected| expected != path) {
             return Err(invalid("暂存图片已变化，请重新添加"));
         }
@@ -446,7 +453,10 @@ async fn response_for_owner_hash(
             .map_err(|_| ApiError::new(500, "无法生成图片响应"))?;
         return Ok((
             [
-                (header::CONTENT_TYPE, HeaderValue::from_static("image/svg+xml")),
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("image/svg+xml"),
+                ),
                 (header::CONTENT_LENGTH, content_length),
                 (header::ETAG, etag),
                 (header::VARY, HeaderValue::from_static("Cookie")),

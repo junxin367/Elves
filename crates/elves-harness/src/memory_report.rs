@@ -16,7 +16,11 @@ pub(crate) const FIRST_REPORT_DELAY: Duration = Duration::from_secs(60);
 pub(crate) const REPORT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// 观测的状态文件（相对状态目录），只取大小。目录按其中文件大小合计。
-const STATE_FILES: &[&str] = &["harness.db", "harness.db-journal", "claude-public-model-prices.json"];
+const STATE_FILES: &[&str] = &[
+    "harness.db",
+    "harness.db-journal",
+    "claude-public-model-prices.json",
+];
 const STATE_DIRECTORIES: &[&str] = &["claude-session-turns", "antigravity-session-turns"];
 
 /// 当前进程的内存计数（字节）；取不到时为 null，诊断照常写出其余字段。

@@ -138,11 +138,7 @@ pub fn is_versioned_path(base: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(base) else {
         return false;
     };
-    let segments: Vec<&str> = parsed
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
     if let Some(last) = segments.last() {
         if is_version_segment(last) {
             return true;
@@ -241,7 +237,9 @@ pub fn models_endpoint_url(profile: &RelayProfile) -> String {
         .detected_base_url(RelayProtocol::Responses)
         .or_else(|| profile.detected_base_url(RelayProtocol::ChatCompletions))
         .map(|s| s.trim_end_matches('/').to_string())
-        .unwrap_or_else(|| detect_base(profile.effective_base_url(), RelayProtocol::ChatCompletions));
+        .unwrap_or_else(|| {
+            detect_base(profile.effective_base_url(), RelayProtocol::ChatCompletions)
+        });
     format!("{base}/models")
 }
 
@@ -603,7 +601,8 @@ pub async fn probe_upstream_protocols(
         "上游 Base URL 必须以 http:// 或 https:// 开头"
     );
 
-    let client = crate::http_client::proxied_client_with_timeout(&profile.user_agent, PROBE_TIMEOUT)?;
+    let client =
+        crate::http_client::proxied_client_with_timeout(&profile.user_agent, PROBE_TIMEOUT)?;
     let custom_model = explicit_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -633,7 +632,12 @@ pub async fn probe_upstream_protocols(
 
     let (responses, chat, anthropic, gemini) = tokio::join!(
         probe_single_protocol(&client, profile, RelayProtocol::Responses, &responses_model),
-        probe_single_protocol(&client, profile, RelayProtocol::ChatCompletions, &chat_model),
+        probe_single_protocol(
+            &client,
+            profile,
+            RelayProtocol::ChatCompletions,
+            &chat_model
+        ),
         probe_single_protocol(&client, profile, RelayProtocol::Anthropic, &anthropic_model),
         probe_single_protocol(&client, profile, RelayProtocol::Gemini, &gemini_model),
     );
@@ -825,7 +829,8 @@ async fn send_protocol_probe(
     };
 
     let mut auth_style = default_anthropic_auth_style(&url);
-    let mut outcome = execute_probe_http(client, &url, api_key, protocol, auth_style, &body, false).await;
+    let mut outcome =
+        execute_probe_http(client, &url, api_key, protocol, auth_style, &body, false).await;
 
     // Anthropic 双鉴权头被拒时，依次自动回退单 `x-api-key` 与单 `Authorization: Bearer`。
     if !outcome.supported
@@ -835,10 +840,20 @@ async fn send_protocol_probe(
             .status_code
             .is_some_and(|s| is_both_auth_refused(s, &outcome.raw_body))
     {
-        for fallback_style in [AnthropicAuthStyle::ApiKeyOnly, AnthropicAuthStyle::BearerOnly] {
-            let retry =
-                execute_probe_http(client, &url, api_key, protocol, fallback_style, &body, false)
-                    .await;
+        for fallback_style in [
+            AnthropicAuthStyle::ApiKeyOnly,
+            AnthropicAuthStyle::BearerOnly,
+        ] {
+            let retry = execute_probe_http(
+                client,
+                &url,
+                api_key,
+                protocol,
+                fallback_style,
+                &body,
+                false,
+            )
+            .await;
             if retry.supported {
                 auth_style = fallback_style;
                 outcome = retry;
@@ -861,9 +876,16 @@ async fn send_protocol_probe(
                 "max_completion_tokens": 16,
                 "stream": false
             });
-            outcome =
-                execute_probe_http(client, &url, api_key, protocol, auth_style, &retry_body, false)
-                    .await;
+            outcome = execute_probe_http(
+                client,
+                &url,
+                api_key,
+                protocol,
+                auth_style,
+                &retry_body,
+                false,
+            )
+            .await;
         }
         if !outcome.supported
             && outcome
@@ -876,9 +898,16 @@ async fn send_protocol_probe(
                 "max_tokens": 16,
                 "stream": true
             });
-            outcome =
-                execute_probe_http(client, &url, api_key, protocol, auth_style, &retry_body, true)
-                    .await;
+            outcome = execute_probe_http(
+                client,
+                &url,
+                api_key,
+                protocol,
+                auth_style,
+                &retry_body,
+                true,
+            )
+            .await;
         }
     }
 
@@ -890,9 +919,16 @@ async fn send_protocol_probe(
             .is_some_and(|s| is_stream_required_error(s, &outcome.raw_body))
     {
         let retry_body = responses_probe_body(model, true);
-        outcome =
-            execute_probe_http(client, &url, api_key, protocol, auth_style, &retry_body, true)
-                .await;
+        outcome = execute_probe_http(
+            client,
+            &url,
+            api_key,
+            protocol,
+            auth_style,
+            &retry_body,
+            true,
+        )
+        .await;
     }
 
     outcome
@@ -967,7 +1003,8 @@ async fn execute_probe_http(
         .to_ascii_lowercase();
 
     // 流式探测：增量读取至首个有效内容事件或错误帧即提前返回，避免等待整段回复吐完，同时识别 200 SSE 里的错误帧。
-    if (200..300).contains(&status) && (expect_stream || content_type.contains("text/event-stream")) {
+    if (200..300).contains(&status) && (expect_stream || content_type.contains("text/event-stream"))
+    {
         let mut stream = response.bytes_stream();
         let mut sse = SseParser::default();
         let mut collected = Vec::new();
@@ -987,7 +1024,9 @@ async fn execute_probe_http(
                 };
             }
             for frame in sse.push(&chunk) {
-                if let Some(outcome) = evaluate_probe_sse_frame(status, frame.event.as_deref(), &frame.data) {
+                if let Some(outcome) =
+                    evaluate_probe_sse_frame(status, frame.event.as_deref(), &frame.data)
+                {
                     return outcome;
                 }
             }
@@ -996,7 +1035,9 @@ async fn execute_probe_http(
             }
         }
         for frame in sse.finish() {
-            if let Some(outcome) = evaluate_probe_sse_frame(status, frame.event.as_deref(), &frame.data) {
+            if let Some(outcome) =
+                evaluate_probe_sse_frame(status, frame.event.as_deref(), &frame.data)
+            {
                 return outcome;
             }
         }
@@ -1120,7 +1161,8 @@ fn evaluate_probe_sse_frame(status: u16, event: Option<&str>, data: &str) -> Opt
         .or(event)
         .unwrap_or_default();
     if ev_type == "error" || ev_type == "response.failed" {
-        let msg = extract_embedded_error(&val).unwrap_or_else(|| summarize_error_body(trimmed.as_bytes()));
+        let msg = extract_embedded_error(&val)
+            .unwrap_or_else(|| summarize_error_body(trimmed.as_bytes()));
         return Some(ProbeOutcome {
             supported: false,
             status_code: Some(status),
@@ -1196,9 +1238,7 @@ pub fn looks_like_html(bytes: &[u8]) -> bool {
 pub fn looks_like_sse(bytes: &[u8]) -> bool {
     let raw = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
     let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
-    trimmed.starts_with("data:")
-        || trimmed.starts_with("event:")
-        || trimmed.starts_with(':')
+    trimmed.starts_with("data:") || trimmed.starts_with("event:") || trimmed.starts_with(':')
 }
 
 pub fn summarize_error_body(bytes: &[u8]) -> String {
@@ -1370,7 +1410,14 @@ pub async fn fetch_upstream_model_ids(
     }
 
     let url = models_endpoint_url(profile);
-    match fetch_models_from_endpoint(client, &url, profile.api_key.trim(), RelayProtocol::ChatCompletions).await {
+    match fetch_models_from_endpoint(
+        client,
+        &url,
+        profile.api_key.trim(),
+        RelayProtocol::ChatCompletions,
+    )
+    .await
+    {
         Ok(res) => Ok(res),
         Err(first_err) => {
             // 若 OpenAI 路径失败，且渠道探测支持 Gemini，再试一次 Gemini `/v1beta/models`。
@@ -1517,12 +1564,15 @@ mod tests {
         assert!(is_versioned_path(
             "https://generativelanguage.googleapis.com/v1beta/openai"
         ));
-        assert!(!is_versioned_path("https://relay.example.com/custom-prefix"));
+        assert!(!is_versioned_path(
+            "https://relay.example.com/custom-prefix"
+        ));
     }
 
     #[test]
     fn classifies_unicode_escaped_wrong_endpoint_and_no_channel_and_rate_limit() {
-        let unicode_body = br#"{"error":{"message":"\u65e0\u53ef\u7528\u6e20\u9053","code":"503"}}"#;
+        let unicode_body =
+            br#"{"error":{"message":"\u65e0\u53ef\u7528\u6e20\u9053","code":"503"}}"#;
         assert_eq!(
             classify_upstream_error(503, unicode_body),
             UpstreamErrorClass::NoChannel
@@ -1536,7 +1586,8 @@ mod tests {
             UpstreamErrorClass::ModelNotFound
         );
 
-        let wrong_ep = br#"{"error":{"message":"This model is not supported in the v1/responses endpoint"}}"#;
+        let wrong_ep =
+            br#"{"error":{"message":"This model is not supported in the v1/responses endpoint"}}"#;
         assert_eq!(
             classify_upstream_error(400, wrong_ep),
             UpstreamErrorClass::WrongEndpoint

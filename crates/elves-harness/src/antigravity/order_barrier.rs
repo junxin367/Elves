@@ -58,7 +58,9 @@ pub(super) struct PumpGuard {
 impl OrderBarriers {
     pub(super) fn attach(self: &Arc<Self>) -> PumpGuard {
         self.pumps.fetch_add(1, Ordering::AcqRel);
-        PumpGuard { barriers: self.clone() }
+        PumpGuard {
+            barriers: self.clone(),
+        }
     }
 
     /// 收帧任务在交付回执或请求之前调用：返回应追加到通知队列的屏障帧和等待句柄。
@@ -73,12 +75,22 @@ impl OrderBarriers {
         let (sender, released) = watch::channel(false);
         open.insert(id, sender);
         let marker = json!({ "method": ORDER_BARRIER_METHOD, "params": { "barrierId": id } });
-        Some((marker, OrderWait { released, issued: Instant::now() }))
+        Some((
+            marker,
+            OrderWait {
+                released,
+                issued: Instant::now(),
+            },
+        ))
     }
 
     /// 通知泵读到屏障帧时调用，放行对应的等待方。
     pub(super) fn release(&self, id: u64) {
-        let sender = self.open.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        let sender = self
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         if let Some(sender) = sender {
             let _ = sender.send(true);
         }
@@ -98,7 +110,13 @@ impl OrderBarriers {
 impl Drop for PumpGuard {
     fn drop(&mut self) {
         if self.barriers.pumps.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let drained: Vec<_> = self.barriers.open.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+            let drained: Vec<_> = self
+                .barriers
+                .open
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .collect();
             for (_, sender) in drained {
                 let _ = sender.send(true);
             }
@@ -129,7 +147,8 @@ impl OrderWait {
         let remaining = ORDER_BARRIER_TIMEOUT.saturating_sub(self.issued.elapsed());
         // `wait_for` 返回 Err 表示发送端已全部释放（连接和全部泵都已结束，再没有通知要处理），与放行等价，
         // 所以这里只把超时当作“没等到”。
-        let outcome = tokio::time::timeout(remaining, self.released.wait_for(|released| *released)).await;
+        let outcome =
+            tokio::time::timeout(remaining, self.released.wait_for(|released| *released)).await;
         // 记录的是从屏障入队到放行的总耗时，即通知处理落后于收帧的时长。
         let waited = self.issued.elapsed();
         if outcome.is_err() {
@@ -171,7 +190,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(!waiting.is_finished(), "屏障未释放前必须一直等");
         barriers.release(id);
-        tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(barriers.open_count(), 0);
     }
 
@@ -181,7 +203,9 @@ mod tests {
         let _guard = barriers.attach();
         let (marker, wait) = barriers.issue().unwrap();
         barriers.release(barrier_id(&marker).unwrap());
-        tokio::time::timeout(Duration::from_millis(200), wait.wait("prompt")).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(200), wait.wait("prompt"))
+            .await
+            .unwrap();
     }
 
     // 同一连接若被挂载过两次泵，先退出的泵不能提前放行屏障，也不能把仍存活的泵标记成不存在。
@@ -199,7 +223,10 @@ mod tests {
         assert!(!waiting.is_finished());
         drop(second);
         assert_eq!(barriers.pump_count(), 0);
-        tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(barriers.open_count(), 0);
     }
 
@@ -210,8 +237,14 @@ mod tests {
         let _guard = barriers.attach();
         let (marker, _wait) = barriers.issue().unwrap();
         assert!(barrier_id(&marker).is_some());
-        assert_eq!(barrier_id(&json!({"method":"session/update","params":{"barrierId":9}})), None);
-        assert_eq!(barrier_id(&json!({"method": ORDER_BARRIER_METHOD, "params": {}})), None);
+        assert_eq!(
+            barrier_id(&json!({"method":"session/update","params":{"barrierId":9}})),
+            None
+        );
+        assert_eq!(
+            barrier_id(&json!({"method": ORDER_BARRIER_METHOD, "params": {}})),
+            None
+        );
     }
 
     // 通知泵被长时间卡住时，顺序处理的请求消费者不能每个请求各等满一个上限（N 个请求累计 N 倍）；
@@ -226,8 +259,14 @@ mod tests {
             wait.wait("request").await;
         }
         let waited = started.elapsed();
-        assert!(waited >= ORDER_BARRIER_TIMEOUT.saturating_sub(Duration::from_millis(200)), "第一个应等满上限，实际 {waited:?}");
-        assert!(waited < ORDER_BARRIER_TIMEOUT + Duration::from_millis(800), "其余屏障应立即放行而不是各等一个上限，实际 {waited:?}");
+        assert!(
+            waited >= ORDER_BARRIER_TIMEOUT.saturating_sub(Duration::from_millis(200)),
+            "第一个应等满上限，实际 {waited:?}"
+        );
+        assert!(
+            waited < ORDER_BARRIER_TIMEOUT + Duration::from_millis(800),
+            "其余屏障应立即放行而不是各等一个上限，实际 {waited:?}"
+        );
     }
 
     // 屏障编号单调递增且互不覆盖，并发登记的等待方各自独立。
@@ -239,10 +278,18 @@ mod tests {
         let (second, second_wait) = barriers.issue().unwrap();
         assert_ne!(barrier_id(&first), barrier_id(&second));
         barriers.release(barrier_id(&second).unwrap());
-        tokio::time::timeout(Duration::from_millis(300), second_wait.wait("request")).await.unwrap();
-        let still_waiting = tokio::time::timeout(Duration::from_millis(150), first_wait.clone().wait("prompt")).await;
+        tokio::time::timeout(Duration::from_millis(300), second_wait.wait("request"))
+            .await
+            .unwrap();
+        let still_waiting = tokio::time::timeout(
+            Duration::from_millis(150),
+            first_wait.clone().wait("prompt"),
+        )
+        .await;
         assert!(still_waiting.is_err(), "释放第二个屏障不能放行第一个");
         barriers.release(barrier_id(&first).unwrap());
-        tokio::time::timeout(Duration::from_millis(300), first_wait.wait("prompt")).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(300), first_wait.wait("prompt"))
+            .await
+            .unwrap();
     }
 }

@@ -288,7 +288,11 @@ impl UpstreamWsPool {
             return;
         }
         let now = Instant::now();
-        let Some(age_rem) = self.config.keep_age.checked_sub(now.duration_since(kept.opened)) else {
+        let Some(age_rem) = self
+            .config
+            .keep_age
+            .checked_sub(now.duration_since(kept.opened))
+        else {
             return;
         };
         let idle_wait = self.config.keep_idle.min(age_rem);
@@ -446,16 +450,17 @@ impl UpstreamWsPool {
             } else {
                 None
             };
-            let (send_text, expected_prev_id, transport) = if let Some((prev_id, delta_items)) = delta
-            {
-                let delta_frame = build_ws_create_frame(body_obj, Some(&prev_id), Some(delta_items));
-                match serde_json::to_string(&delta_frame) {
-                    Ok(txt) => (txt, Some(prev_id), UpstreamTransportKind::WsDelta),
-                    Err(_) => (full_text.clone(), None, UpstreamTransportKind::Ws),
-                }
-            } else {
-                (full_text.clone(), None, UpstreamTransportKind::Ws)
-            };
+            let (send_text, expected_prev_id, transport) =
+                if let Some((prev_id, delta_items)) = delta {
+                    let delta_frame =
+                        build_ws_create_frame(body_obj, Some(&prev_id), Some(delta_items));
+                    match serde_json::to_string(&delta_frame) {
+                        Ok(txt) => (txt, Some(prev_id), UpstreamTransportKind::WsDelta),
+                        Err(_) => (full_text.clone(), None, UpstreamTransportKind::Ws),
+                    }
+                } else {
+                    (full_text.clone(), None, UpstreamTransportKind::Ws)
+                };
 
             if self.is_too_big(&host_key, send_text.len()) {
                 let mut sock = kept.socket;
@@ -854,10 +859,9 @@ impl UpstreamWsPool {
                             .and_then(|v| v.pointer("/response/id").and_then(Value::as_str))
                             .map(ToOwned::to_owned);
                         if output_digests.is_empty() {
-                            if let Some(arr) = parsed
-                                .as_ref()
-                                .and_then(|v| v.pointer("/response/output").and_then(Value::as_array))
-                            {
+                            if let Some(arr) = parsed.as_ref().and_then(|v| {
+                                v.pointer("/response/output").and_then(Value::as_array)
+                            }) {
                                 for item in arr {
                                     output_digests.push(canonical_item_digest(item));
                                 }
@@ -960,9 +964,7 @@ impl UpstreamWsPool {
                             ) {
                                 completed_id = parsed
                                     .as_ref()
-                                    .and_then(|v| {
-                                        v.pointer("/response/id").and_then(Value::as_str)
-                                    })
+                                    .and_then(|v| v.pointer("/response/id").and_then(Value::as_str))
                                     .map(ToOwned::to_owned);
                                 if output_digests.is_empty() {
                                     if let Some(arr) = parsed.as_ref().and_then(|v| {
@@ -1003,9 +1005,7 @@ impl UpstreamWsPool {
                         }
                         WsReadOutcome::Error(err) => {
                             let _ = tx
-                                .send(Err(anyhow::anyhow!(
-                                    "upstream websocket read error: {err}"
-                                )))
+                                .send(Err(anyhow::anyhow!("upstream websocket read error: {err}")))
                                 .await;
                             return;
                         }
@@ -1164,7 +1164,9 @@ fn resolve_env_http_proxy(ws_url: &str) -> Option<(reqwest::Url, String, u16)> {
     if !matches!(proxy_url.scheme(), "http" | "https") {
         return None;
     }
-    let target_port = parsed.port_or_known_default().unwrap_or(if is_tls { 443 } else { 80 });
+    let target_port = parsed
+        .port_or_known_default()
+        .unwrap_or(if is_tls { 443 } else { 80 });
     Some((proxy_url, host.to_string(), target_port))
 }
 
@@ -1190,9 +1192,9 @@ async fn dial_via_http_connect(
     target_host: &str,
     target_port: u16,
 ) -> std::io::Result<TcpStream> {
-    let proxy_host = proxy_url
-        .host_str()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing proxy host"))?;
+    let proxy_host = proxy_url.host_str().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing proxy host")
+    })?;
     let proxy_port = proxy_url.port_or_known_default().unwrap_or(8080);
     let mut stream = TcpStream::connect((proxy_host, proxy_port)).await?;
     let mut connect_req = format!(
@@ -1309,7 +1311,9 @@ async fn read_next_ws_text(
                         pong_wait.as_secs()
                     ));
                 }
-                if let Err(err) = socket.send(WsMessage::Ping(Bytes::from_static(b"elves"))).await
+                if let Err(err) = socket
+                    .send(WsMessage::Ping(Bytes::from_static(b"elves")))
+                    .await
                 {
                     return WsReadOutcome::Error(err);
                 }

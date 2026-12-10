@@ -295,7 +295,10 @@ pub(crate) fn infer_cache_expiry_with_hint(
     } else if let Some(previous) = previous.filter(|_| read > 0 && written == 0) {
         (previous.ttl_ms, previous.source)
     } else {
-        (model_default(protocol, model)?, CacheExpirySource::ModelDefault)
+        (
+            model_default(protocol, model)?,
+            CacheExpirySource::ModelDefault,
+        )
     };
     let expires_at_ms = if duration == 12 * HOUR && read > 0 && written == 0 {
         // OpenAI 12h 命中只延长到“原截止时间”和“本次读取后 30m”较晚者，不重新发放 12h。
@@ -501,7 +504,11 @@ mod tests {
         ] {
             let expiry =
                 infer_cache_expiry("antigravity", model, &Value::Null, &usage, 1000, None).unwrap();
-            assert_eq!(expiry.ttl_ms, 15 * MINUTE, "AGY Gemini 模型 {model} 应使用 15m");
+            assert_eq!(
+                expiry.ttl_ms,
+                15 * MINUTE,
+                "AGY Gemini 模型 {model} 应使用 15m"
+            );
             assert_eq!(expiry.expires_at_ms, 1000 + 15 * MINUTE);
             assert_eq!(expiry.source, CacheExpirySource::ModelDefault);
         }
@@ -516,7 +523,11 @@ mod tests {
                 None,
             )
             .unwrap();
-            assert_eq!(expiry.ttl_ms, 5 * MINUTE, "非 AGY 路径 {protocol} 应保持 5m");
+            assert_eq!(
+                expiry.ttl_ms,
+                5 * MINUTE,
+                "非 AGY 路径 {protocol} 应保持 5m"
+            );
         }
         // AGY 上的 Claude 与 GPT 模型不做调整，沿用原有规则。
         for model in ["claude-sonnet-5-5-high", "claude-opus-5-5-high", "gpt-5.5"] {

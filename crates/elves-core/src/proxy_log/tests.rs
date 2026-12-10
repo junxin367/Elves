@@ -1,8 +1,8 @@
 use super::{
-    ProxyRequestRecord, ProxyRequestState, UpstreamResponseModelObserver,
-    append_record_at_path, clear_records_at_path, current_timestamp_ms,
-    extract_reasoning_tokens_from_response_body, extract_request_metadata, find_record_at_path,
-    read_summaries_at_path, serialize_record_for_log,
+    ProxyRequestRecord, ProxyRequestState, UpstreamResponseModelObserver, append_record_at_path,
+    clear_records_at_path, current_timestamp_ms, extract_reasoning_tokens_from_response_body,
+    extract_request_metadata, find_record_at_path, read_summaries_at_path,
+    serialize_record_for_log,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
 
@@ -913,8 +913,7 @@ fn legacy_v1_index_header_reads_cleanly_and_upgrades_on_write() {
     old.audit.outcome = Some(super::ProxyRequestOutcome::Succeeded);
     old.audit.thread_id = Some("thread-1".to_string());
     old.audit.turn_id = Some("turn-1".to_string());
-    old.audit.confirmed_response_model =
-        Some(("resp-1".to_string(), "gpt-6.2-astra".to_string()));
+    old.audit.confirmed_response_model = Some(("resp-1".to_string(), "gpt-6.2-astra".to_string()));
     append_record_at_path(&path, &old).unwrap();
 
     let legacy_index = std::fs::read_to_string(&path).unwrap().replacen(
@@ -1272,38 +1271,57 @@ fn request_result_distinguishes_incomplete_unknown_and_pending() {
 #[test]
 fn compaction_receipts_only_accept_an_upstream_terminal_pair_and_latest_request_state() {
     use serde_json::json;
-    let path=temp_proxy_log_path("compact-receipt");
-    let mut observer=UpstreamResponseModelObserver::default();
-    let protocol=UpstreamResponseProtocol::Responses;
-    observer.observe_value(&json!({"type":"response.created","response":{"id":"resp","model":"early"}}),protocol,None);
-    observer.observe_value(&json!({"type":"response.completed","response":{"id":"resp"}}),protocol,None);
+    let path = temp_proxy_log_path("compact-receipt");
+    let mut observer = UpstreamResponseModelObserver::default();
+    let protocol = UpstreamResponseProtocol::Responses;
+    observer.observe_value(
+        &json!({"type":"response.created","response":{"id":"resp","model":"early"}}),
+        protocol,
+        None,
+    );
+    observer.observe_value(
+        &json!({"type":"response.completed","response":{"id":"resp"}}),
+        protocol,
+        None,
+    );
     assert!(observer.confirmed_response_model.is_none());
-    observer.observe_value(&json!({"type":"response.completed","response":{"id":"resp","model":"actual"}}),protocol,None);
-    let mut record=sample_proxy_record("compact-receipt");
-    record.audit.thread_id=Some("thread".into());
-    record.audit.turn_id=Some("turn".into());
+    observer.observe_value(
+        &json!({"type":"response.completed","response":{"id":"resp","model":"actual"}}),
+        protocol,
+        None,
+    );
+    let mut record = sample_proxy_record("compact-receipt");
+    record.audit.thread_id = Some("thread".into());
+    record.audit.turn_id = Some("turn".into());
     record.audit.observe_response(&observer);
-    record.response_body=json!({"status":"completed","id":"resp","model":"client-alias"}).to_string();
-    let summary=super::ProxyRequestSummary::from(&record);
-    let write=|updates: &[&super::ProxyRequestSummary]|{
-        let mut text=format!("{}\n",super::PROXY_INDEX_HEADER);
-        for s in updates{text.push_str(&format!("{}\n",serde_json::to_string(s).unwrap()));}
-        std::fs::write(&path,text).unwrap();
+    record.response_body =
+        json!({"status":"completed","id":"resp","model":"client-alias"}).to_string();
+    let summary = super::ProxyRequestSummary::from(&record);
+    let write = |updates: &[&super::ProxyRequestSummary]| {
+        let mut text = format!("{}\n", super::PROXY_INDEX_HEADER);
+        for s in updates {
+            text.push_str(&format!("{}\n", serde_json::to_string(s).unwrap()));
+        }
+        std::fs::write(&path, text).unwrap();
     };
-    let key=("turn".to_owned(),"resp".to_owned());
+    let key = ("turn".to_owned(), "resp".to_owned());
     write(&[&summary]);
-    assert_eq!(super::confirmed_response_models_at(&path,"thread")[&key].as_deref(),Some("actual"));
-    assert!(super::confirmed_response_models_at(&path,"other-thread").is_empty());
-    let mut conflict=summary.clone();conflict.id="conflict".into();
-    conflict.audit.confirmed_response_model=Some(("resp".into(),"different".into()));
-    write(&[&summary,&conflict]);
-    assert!(super::confirmed_response_models_at(&path,"thread")[&key].is_none());
-    let mut later=summary.clone();
-    later.audit.outcome=Some(super::ProxyRequestOutcome::Incomplete);
-    later.audit.confirmed_response_model=None;
-    write(&[&summary,&later]);
-    assert!(super::confirmed_response_models_at(&path,"thread").is_empty());
-    record.audit.record_attempt("retry",None,None);
+    assert_eq!(
+        super::confirmed_response_models_at(&path, "thread")[&key].as_deref(),
+        Some("actual")
+    );
+    assert!(super::confirmed_response_models_at(&path, "other-thread").is_empty());
+    let mut conflict = summary.clone();
+    conflict.id = "conflict".into();
+    conflict.audit.confirmed_response_model = Some(("resp".into(), "different".into()));
+    write(&[&summary, &conflict]);
+    assert!(super::confirmed_response_models_at(&path, "thread")[&key].is_none());
+    let mut later = summary.clone();
+    later.audit.outcome = Some(super::ProxyRequestOutcome::Incomplete);
+    later.audit.confirmed_response_model = None;
+    write(&[&summary, &later]);
+    assert!(super::confirmed_response_models_at(&path, "thread").is_empty());
+    record.audit.record_attempt("retry", None, None);
     assert!(record.audit.confirmed_response_model.is_none());
     std::fs::remove_file(path).unwrap();
 }

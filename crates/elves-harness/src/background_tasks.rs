@@ -61,7 +61,11 @@ pub(crate) fn historical(turns: &[Value], detail: Option<&str>) -> BTreeMap<Stri
         let kind = if notice {
             item["kind"].as_str().unwrap_or("task")
         } else {
-            if item["backgroundKind"] == "timer" { "timer" } else { "command" }
+            if item["backgroundKind"] == "timer" {
+                "timer"
+            } else {
+                "command"
+            }
         };
         let row = rows
             .entry(id.to_owned())

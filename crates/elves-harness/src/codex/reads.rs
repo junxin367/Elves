@@ -93,20 +93,28 @@ fn merge_side_waiting_kinds(flags: &mut Value, summary: &Value, waiting: bool) {
     for request in requests.into_iter().flatten() {
         match request["method"].as_str() {
             Some("item/tool/requestUserInput" | "remote/requestUserInputAsync") => reply = true,
-            Some("item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
-                | "item/permissions/requestApproval") => approval = true,
+            Some(
+                "item/commandExecution/requestApproval"
+                | "item/fileChange/requestApproval"
+                | "item/permissions/requestApproval",
+            ) => approval = true,
             _ => unknown = true,
         }
     }
     if requests.is_none_or(Vec::is_empty) {
-        for flag in summary["status"]["activeFlags"].as_array().into_iter().flatten() {
+        for flag in summary["status"]["activeFlags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             approval |= flag == "waitingOnApproval";
             reply |= flag == "waitingOnUserInput";
         }
     }
     flags["approval"] = json!(flags["approval"] == true || approval);
     flags["reply"] = json!(flags["reply"] == true || reply);
-    flags["waitingUnknown"] = json!(flags["waitingUnknown"] == true || unknown || waiting && !approval && !reply);
+    flags["waitingUnknown"] =
+        json!(flags["waitingUnknown"] == true || unknown || waiting && !approval && !reply);
 }
 
 #[cfg(test)]
@@ -116,28 +124,63 @@ mod session_status_tests {
     #[test]
     fn side_waiting_kinds_keep_approval_reply_and_unknown_without_request_payloads() {
         let mut flags = json!({});
-        merge_side_waiting_kinds(&mut flags, &json!({"requests":[
-            {"method":"item/tool/requestUserInput","params":{"questions":["private"]}}
-        ]}), true);
-        assert_eq!(flags, json!({"approval":false,"reply":true,"waitingUnknown":false}));
-        merge_side_waiting_kinds(&mut flags, &json!({"requests":[
-            {"method":"item/permissions/requestApproval","params":{"command":"private"}}
-        ]}), true);
-        assert_eq!(flags, json!({"approval":true,"reply":true,"waitingUnknown":false}));
-        merge_side_waiting_kinds(&mut flags, &json!({"requests":[{"method":"new/request"}]}), true);
-        assert_eq!(flags, json!({"approval":true,"reply":true,"waitingUnknown":true}));
+        merge_side_waiting_kinds(
+            &mut flags,
+            &json!({"requests":[
+                {"method":"item/tool/requestUserInput","params":{"questions":["private"]}}
+            ]}),
+            true,
+        );
+        assert_eq!(
+            flags,
+            json!({"approval":false,"reply":true,"waitingUnknown":false})
+        );
+        merge_side_waiting_kinds(
+            &mut flags,
+            &json!({"requests":[
+                {"method":"item/permissions/requestApproval","params":{"command":"private"}}
+            ]}),
+            true,
+        );
+        assert_eq!(
+            flags,
+            json!({"approval":true,"reply":true,"waitingUnknown":false})
+        );
+        merge_side_waiting_kinds(
+            &mut flags,
+            &json!({"requests":[{"method":"new/request"}]}),
+            true,
+        );
+        assert_eq!(
+            flags,
+            json!({"approval":true,"reply":true,"waitingUnknown":true})
+        );
     }
 
     #[test]
     fn side_waiting_kinds_use_native_flags_and_fresh_snapshots_clear_old_requests() {
         let mut flags = json!({});
-        merge_side_waiting_kinds(&mut flags, &json!({
-            "status":{"activeFlags":["waitingOnApproval","waitingOnUserInput"]},"requests":[]
-        }), true);
-        assert_eq!(flags, json!({"approval":true,"reply":true,"waitingUnknown":false}));
+        merge_side_waiting_kinds(
+            &mut flags,
+            &json!({
+                "status":{"activeFlags":["waitingOnApproval","waitingOnUserInput"]},"requests":[]
+            }),
+            true,
+        );
+        assert_eq!(
+            flags,
+            json!({"approval":true,"reply":true,"waitingUnknown":false})
+        );
         let mut fresh = json!({});
-        merge_side_waiting_kinds(&mut fresh, &json!({"requests":[],"status":{"type":"idle"}}), false);
-        assert_eq!(fresh, json!({"approval":false,"reply":false,"waitingUnknown":false}));
+        merge_side_waiting_kinds(
+            &mut fresh,
+            &json!({"requests":[],"status":{"type":"idle"}}),
+            false,
+        );
+        assert_eq!(
+            fresh,
+            json!({"approval":false,"reply":false,"waitingUnknown":false})
+        );
         merge_side_waiting_kinds(&mut fresh, &json!({}), true);
         assert_eq!(fresh["waitingUnknown"], true);
     }
@@ -174,7 +217,10 @@ impl CodexHarness {
             params["cursor"] = json!(cursor);
         }
         if method == "project/list" {
-            self.projection.write().await.record_native_project_roots(&all);
+            self.projection
+                .write()
+                .await
+                .record_native_project_roots(&all);
         }
         Ok(all)
     }
@@ -226,7 +272,8 @@ impl CodexHarness {
             let active = summary["priority"]["active"] == true;
             let waiting = summary["priority"]["attentionState"] == "waiting";
             let unread = side.unread && !active && !waiting;
-            let has_active_queue = !side.expired && !side.closing && side.queue.has_active_queue(id);
+            let has_active_queue =
+                !side.expired && !side.closing && side.queue.has_active_queue(id);
             if seen_sides.insert(id.clone()) {
                 side_ids.push(id.clone());
                 side_parents.insert(id.clone(), json!(side.parent));
@@ -241,7 +288,8 @@ impl CodexHarness {
             flags["waiting"] = json!(flags["waiting"] == true || waiting);
             merge_side_waiting_kinds(flags, &summary, waiting);
             flags["unread"] = json!(flags["unread"] == true || unread);
-            flags["error"] = json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
+            flags["error"] =
+                json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
             flags["activeQueue"] = json!(flags["activeQueue"] == true || has_active_queue);
         }
         let mut recent = Vec::new();
@@ -427,15 +475,18 @@ impl CodexHarness {
             if unread {
                 unread_sides.push(json!({"id":id,"parentThreadId":parent}));
             }
-            let flags = side_attention.entry(parent.to_owned())
+            let flags = side_attention
+                .entry(parent.to_owned())
                 .or_insert_with(|| json!({"active":false,"waiting":false,"unread":false}));
             flags["active"] = json!(flags["active"] == true || active);
             flags["waiting"] = json!(flags["waiting"] == true || waiting);
             merge_side_waiting_kinds(flags, &summary, waiting);
             flags["unread"] = json!(flags["unread"] == true || unread);
-            flags["error"] = json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
+            flags["error"] =
+                json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
             flags["background"] = json!(flags["background"] == true || has_background);
-            flags["activeQueue"] = json!(flags["activeQueue"] == true || active_queue_threads.contains(id));
+            flags["activeQueue"] =
+                json!(flags["activeQueue"] == true || active_queue_threads.contains(id));
         }
         for (id, side) in &projection.sides.threads {
             if side.closed {
@@ -445,7 +496,8 @@ impl CodexHarness {
             let active = summary["priority"]["active"] == true;
             let waiting = summary["priority"]["attentionState"] == "waiting";
             let unread = side.unread && !active && !waiting;
-            let has_active_queue = !side.expired && !side.closing && side.queue.has_active_queue(id);
+            let has_active_queue =
+                !side.expired && !side.closing && side.queue.has_active_queue(id);
             side_ids.push(id.clone());
             side_parents.insert(id.clone(), json!(side.parent));
             if unread {
@@ -458,7 +510,8 @@ impl CodexHarness {
             flags["waiting"] = json!(flags["waiting"] == true || waiting);
             merge_side_waiting_kinds(flags, &summary, waiting);
             flags["unread"] = json!(flags["unread"] == true || unread);
-            flags["error"] = json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
+            flags["error"] =
+                json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
             flags["activeQueue"] = json!(flags["activeQueue"] == true || has_active_queue);
         }
         for row in rows {
@@ -640,13 +693,15 @@ impl CodexHarness {
             let mut projection = self.projection.write().await;
             // 用户要求重装后恢复真实执行状态；旧 thread/started 快照不能覆盖本次原生 idle，
             // 压缩开始发生在旧连接时，从同一原生轮次补回条目，保留读取期间新事件的优先级。
-            projection.reconcile_native_activity(id, &activity_version, &response["thread"], latest.as_ref());
+            projection.reconcile_native_activity(
+                id,
+                &activity_version,
+                &response["thread"],
+                latest.as_ref(),
+            );
             // 在同一把写锁内原子完成代次+修订号核对与回写，消除锁外二次加读锁 TOCTOU 竞态。
             let resolved_goal = projection.reconcile_native_goal(id, &goal_version, &goal["goal"]);
-            if let Some(latest_id) = latest
-                .as_ref()
-                .and_then(|t| t["id"].as_str())
-            {
+            if let Some(latest_id) = latest.as_ref().and_then(|t| t["id"].as_str()) {
                 projection.remember_latest_turn_id(id, latest_id);
             }
             thread = projection.thread(id, thread);
@@ -658,7 +713,12 @@ impl CodexHarness {
         thread["capabilities"]["messageEditHistory"] = json!(true);
         // 用户要求临时侧边和只读子智能体不出现分支入口；只有此持久主会话路径发布能力。
         thread["capabilities"]["forkThread"] = json!(true);
-        thread["forkedFrom"] = self.store_read().0.fork_sources.get(id).cloned()
+        thread["forkedFrom"] = self
+            .store_read()
+            .0
+            .fork_sources
+            .get(id)
+            .cloned()
             .unwrap_or(Value::Null);
         thread["editHistoryHead"] = super::message_edit::history_head(latest.as_ref());
         let message_edit_ready = latest.is_some() && self.message_edit_ready(id, &thread).await;
@@ -745,12 +805,14 @@ impl CodexHarness {
             thread[key] = queue[key].clone();
         }
         thread["fastMode"] = json!(self.fast_preference(id).await);
-        self.decorate_persistent_side(&response["thread"], &mut thread).await;
+        self.decorate_persistent_side(&response["thread"], &mut thread)
+            .await;
         self.decorate_idle_release(id, &mut thread).await;
         let owned_generation = self.loaded.lock().await.get(id).cloned();
         // 详情接口与侧栏/关联列表保持同口径返回 backgroundTaskItems，避免持久侧边每 2 秒 reloadThread 抹除后台终端图标。
         if let Some(generation) = owned_generation.as_ref() {
-            let owned_single = std::collections::HashMap::from([(id.to_owned(), generation.clone())]);
+            let owned_single =
+                std::collections::HashMap::from([(id.to_owned(), generation.clone())]);
             let bg = self
                 .sidebar_background_tasks(&[id.to_owned()], &owned_single)
                 .await;
@@ -825,9 +887,13 @@ impl CodexHarness {
                 "itemOrder":"asc","itemDirection":"older","itemsPageComplete":true,
                 "itemsComplete":page.next_cursor.is_none(),"itemsNextCursor":page.next_cursor,
                 "newestSnapshotItemId":page.newest_snapshot_item_id,"pageLimit":HISTORY_ITEM_PAGE_LIMIT,"transcriptEvents":[]});
-            let history=self.projection.read().await.history(id, history, false);
-            let history=self.compaction_history_details(id,history,item_cursor.is_none()).await;
-            return Ok(self.apply_goal_history_events(id, history, false, item_cursor.is_none(), subagent).await);
+            let history = self.projection.read().await.history(id, history, false);
+            let history = self
+                .compaction_history_details(id, history, item_cursor.is_none())
+                .await;
+            return Ok(self
+                .apply_goal_history_events(id, history, false, item_cursor.is_none(), subagent)
+                .await);
         }
         let page = self
             .runtime
@@ -869,9 +935,15 @@ impl CodexHarness {
             "nextCursor":next_cursor,"backwardsCursor":page["backwardsCursor"],
             "turnOrder":"desc","itemOrder":"asc","turnsPageComplete":true,
             "turnsComplete":next_cursor.is_none(),"itemsPaginationByTurnId":pagination,"transcriptEvents":[]});
-        let history=self.projection.read().await.history(id,history,cursor.is_none());
-        let history=self.compaction_history_details(id,history,true).await;
-        Ok(self.apply_goal_history_events(id, history, cursor.is_none(), true, subagent).await)
+        let history = self
+            .projection
+            .read()
+            .await
+            .history(id, history, cursor.is_none());
+        let history = self.compaction_history_details(id, history, true).await;
+        Ok(self
+            .apply_goal_history_events(id, history, cursor.is_none(), true, subagent)
+            .await)
     }
 
     async fn history_items_page(
@@ -1075,9 +1147,17 @@ impl CodexHarness {
             });
             if let Some((accepted, result)) = evidence {
                 let naming_message = if accepted {
-                    side.queue.queues.get(id).into_iter().flatten()
-                        .find(|message| !message.compact && message.payload["clientUserMessageId"] == client
-                            && matches!(message.state.as_str(), "sending" | "unknown")).cloned()
+                    side.queue
+                        .queues
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .find(|message| {
+                            !message.compact
+                                && message.payload["clientUserMessageId"] == client
+                                && matches!(message.state.as_str(), "sending" | "unknown")
+                        })
+                        .cloned()
                 } else {
                     None
                 };
@@ -1094,8 +1174,15 @@ impl CodexHarness {
                     }
                 }
                 if let Some(message) = naming_message
-                    && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
-                    controller.conversation_naming.accepted("send", &message.payload, &result, &message.device_id);
+                    && let Some(controller) =
+                        self.controller.get().and_then(std::sync::Weak::upgrade)
+                {
+                    controller.conversation_naming.accepted(
+                        "send",
+                        &message.payload,
+                        &result,
+                        &message.device_id,
+                    );
                 }
                 return Ok(result);
             }
@@ -1261,7 +1348,10 @@ impl CodexHarness {
         snapshot["canDismiss"] = json!(edit.is_none_or(|e| e.state != "editing"));
         snapshot["operationPending"] = json!(false);
         snapshot["operationFingerprint"] = edit.and_then(|e| e.terminal_fingerprint.clone()).into();
-        snapshot["message"] = edit.filter(|e| e.state == "editing").map(|e| e.original.view()).unwrap_or(Value::Null);
+        snapshot["message"] = edit
+            .filter(|e| e.state == "editing")
+            .map(|e| e.original.view())
+            .unwrap_or(Value::Null);
         snapshot["draftText"] = edit
             .map(|e| e.original.payload["prompt"].clone())
             .unwrap_or(json!(""));

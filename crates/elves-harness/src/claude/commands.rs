@@ -142,7 +142,12 @@ impl Claude {
         // 用户要求实例默认思考深度用于后续新会话；仅首条消息补齐缺省值，显式等级和显式恢复默认保持优先。
         {
             let _stage = crate::send_timing::stage("claudeApplyModelMs");
-            let catalog = self.model_visibility(&c.config.instance_id(), normalize_models(&process.initialization)).await?;
+            let catalog = self
+                .model_visibility(
+                    &c.config.instance_id(),
+                    normalize_models(&process.initialization),
+                )
+                .await?;
             let initial_payload = new_session_model_defaults(payload, &catalog);
             apply_model(&process, &mut c, &initial_payload, authorization).await?;
         }
@@ -234,13 +239,20 @@ impl Claude {
             .as_str()
             .context("缺少 Claude 会话 ID")?;
         if action == Some(CommandAction::DeleteThread) && payload["permanent"] != true {
-            return Err(error(409, "永久删除需要新版确认，请刷新页面后重新确认；本次未删除"));
+            return Err(error(
+                409,
+                "永久删除需要新版确认，请刷新页面后重新确认；本次未删除",
+            ));
         }
         // 删除串行锁先于会话锁；其他写入和自动队列也必须遵守跨重启删除保护。
         let _deletion_serial = if action == Some(CommandAction::DeleteThread) {
             Some(self.deletions.serial.lock().await)
-        } else { None };
-        if action == Some(CommandAction::DeleteThread) && let Some(record) = self.deletions.get(id) {
+        } else {
+            None
+        };
+        if action == Some(CommandAction::DeleteThread)
+            && let Some(record) = self.deletions.get(id)
+        {
             return self.reconcile_deletion(record).await;
         }
         self.check_permanent_deletion(id).await?;
@@ -294,16 +306,37 @@ impl Claude {
         // 穷尽匹配全部 CommandAction（禁止 `_ =>` 通配臂），确保新增写动作时三后端同步受编译器检查。
         match cmd {
             CommandAction::StopBackgroundTask => {
-                if c.native_status["taskStopSupported"]!=true{return Err(error(409,"此 Claude CLI 尚未验证单任务停止"));}
-                let proc=self.processes.lock().await.get(id)
-                    .filter(|p|p.shared && p.channel.live.load(Ordering::Acquire)).cloned()
-                    .ok_or_else(||error(409,"此会话没有已连接的 Claude 后台任务"))?;
-                let active=c.native_status["backgroundTaskItems"].as_array().and_then(|rows|rows.iter()
-                    .find(|row|row["id"]==payload["taskId"] && row["kind"]=="local_bash"))
-                    .ok_or_else(||error(409,"此任务已结束或不能单独停止"))?;
-                let run=active["runId"].as_str().filter(|s|!s.is_empty()).ok_or_else(||error(409,"缺少原生任务运行身份"))?;
-                if payload["token"]!=format!("{}:{run}",proc.channel.generation) {return Err(error(409,"任务身份已变化，请重新查看"));}
-                proc.control(json!({"subtype":"stop_task","task_id":payload["taskId"],"run_id":run}),Some(authorization)).await?;
+                if c.native_status["taskStopSupported"] != true {
+                    return Err(error(409, "此 Claude CLI 尚未验证单任务停止"));
+                }
+                let proc = self
+                    .processes
+                    .lock()
+                    .await
+                    .get(id)
+                    .filter(|p| p.shared && p.channel.live.load(Ordering::Acquire))
+                    .cloned()
+                    .ok_or_else(|| error(409, "此会话没有已连接的 Claude 后台任务"))?;
+                let active = c.native_status["backgroundTaskItems"]
+                    .as_array()
+                    .and_then(|rows| {
+                        rows.iter().find(|row| {
+                            row["id"] == payload["taskId"] && row["kind"] == "local_bash"
+                        })
+                    })
+                    .ok_or_else(|| error(409, "此任务已结束或不能单独停止"))?;
+                let run = active["runId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| error(409, "缺少原生任务运行身份"))?;
+                if payload["token"] != format!("{}:{run}", proc.channel.generation) {
+                    return Err(error(409, "任务身份已变化，请重新查看"));
+                }
+                proc.control(
+                    json!({"subtype":"stop_task","task_id":payload["taskId"],"run_id":run}),
+                    Some(authorization),
+                )
+                .await?;
                 // CLI 对不存在的任务也可能返回 {}；不能以控制回执替代任务的原生结束通知。
                 Ok(json!({"ok":true,"threadId":id,"taskId":payload["taskId"],"status":"requested"}))
             }
@@ -332,9 +365,14 @@ impl Claude {
                     return Err(error(409, "原生历史已变化，请重新打开编辑"));
                 }
                 let edit = json!({"native_user_id":turn["_nativeUserId"],"history_head":c.native_history_head});
-                let original = turn["items"].as_array().unwrap().iter()
-                    .find(|item| item["id"] == payload["messageId"]).unwrap();
-                let edited_payload = crate::input_files::retain_history_files(&self.directory, original, payload)?;
+                let original = turn["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["id"] == payload["messageId"])
+                    .unwrap();
+                let edited_payload =
+                    crate::input_files::retain_history_files(&self.directory, original, payload)?;
                 let payload = &edited_payload;
                 let existing = self
                     .processes
@@ -409,7 +447,11 @@ impl Claude {
                     let _stage = crate::send_timing::stage("claudeApplyModelMs");
                     apply_model(&process, &mut c, payload, authorization).await?;
                 }
-                crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
+                crate::send_timing::set_model_and_effort(
+                    &c.model,
+                    &c.effort,
+                    c.permission_mode.as_deref(),
+                );
                 {
                     let _stage = crate::send_timing::stage("claudePersistConversationMs");
                     self.change(|saved| {
@@ -633,7 +675,8 @@ impl Claude {
                 .get(id)
                 .filter(|c| !c.deleted)
                 .context("Claude 会话不存在")?;
-            self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+            self.deletions
+                .barrier(&c.config.instance_id(), &c.native_id)?;
             if !c.unread {
                 return Ok(json!({"ok":true,"threadId":id,"status":"ok"}));
             }
@@ -645,7 +688,8 @@ impl Claude {
                     .get_mut(id)
                     .context("Claude 会话不存在")?;
                 // 元数据快路径不取会话锁，仍须在真正写入时复核删除保护。
-                self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+                self.deletions
+                    .barrier(&c.config.instance_id(), &c.native_id)?;
                 match action {
                     "markRead" => {
                         // 写锁内二次复核未读态，防止并发 markRead 穿透无锁短路造成重复写盘与广播。

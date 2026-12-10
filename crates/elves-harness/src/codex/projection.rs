@@ -158,7 +158,9 @@ impl Projection {
     }
 
     fn promote_priority<'a>(&'a self, mut id: &'a str) {
-        let Some(priority) = &self.recent_priority else { return };
+        let Some(priority) = &self.recent_priority else {
+            return;
+        };
         // 侧边的真实执行及审批沿用主会话的注意状态，不能把侧边子会话单独列入优先事项。
         let mut visited = HashSet::new();
         loop {
@@ -470,7 +472,10 @@ impl Projection {
     }
 
     pub(super) fn activity_version(&self, id: &str) -> (String, u64) {
-        (self.generation.clone(), self.activity_revisions.get(id).copied().unwrap_or(0))
+        (
+            self.generation.clone(),
+            self.activity_revisions.get(id).copied().unwrap_or(0),
+        )
     }
 
     pub(super) fn activity_changed(&mut self, id: &str) {
@@ -490,13 +495,27 @@ impl Projection {
         let status = &native["status"];
         let status_type = status.as_str().or_else(|| status["type"].as_str());
         let running = matches!(status_type, Some("active" | "inProgress" | "running"));
-        let idle = matches!(status_type, Some("idle" | "notLoaded" | "systemError"
-            | "completed" | "failed" | "interrupted" | "cancelled" | "canceled"));
+        let idle = matches!(
+            status_type,
+            Some(
+                "idle"
+                    | "notLoaded"
+                    | "systemError"
+                    | "completed"
+                    | "failed"
+                    | "interrupted"
+                    | "cancelled"
+                    | "canceled"
+            )
+        );
         if !running && !idle {
             return;
         }
         let mut changed = false;
-        let snapshot = self.threads.entry(id.to_owned()).or_insert_with(|| json!({}));
+        let snapshot = self
+            .threads
+            .entry(id.to_owned())
+            .or_insert_with(|| json!({}));
         if snapshot["status"] != *status {
             snapshot["status"] = status.clone();
             changed = true;
@@ -506,41 +525,67 @@ impl Projection {
         }
         if let Some(turn) = latest {
             let turn_id = turn["id"].as_str().unwrap_or("");
-            let terminal = matches!(turn["status"].as_str(),
-                Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled"));
+            let terminal = matches!(
+                turn["status"].as_str(),
+                Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled")
+            );
             let turn_running = turn["status"] == "inProgress";
-            if running && turn_running && !turn_id.is_empty()
+            if running
+                && turn_running
+                && !turn_id.is_empty()
                 && self.active.get(id).is_none_or(|active| active != turn_id)
             {
                 self.active.insert(id.to_owned(), turn_id.to_owned());
                 changed = true;
             }
             let items = turn["items"].as_array();
-            for item in items.into_iter().flatten().filter(|item| item["type"] == "contextCompaction") {
+            for item in items
+                .into_iter()
+                .flatten()
+                .filter(|item| item["type"] == "contextCompaction")
+            {
                 let item_id = item["id"].as_str().unwrap_or("");
-                if turn_id.is_empty() || item_id.is_empty() { continue; }
+                if turn_id.is_empty() || item_id.is_empty() {
+                    continue;
+                }
                 // 原生旧版本的压缩条目没有 status：仅在完整的当前执行轮次中、末项仍是该压缩时恢复进行中。
                 // 结束取同一条目的原生终态或所属轮次终态；重连时间不能补成压缩开始时间或耗时。
-                let item_terminal = matches!(item["status"].as_str(),
-                    Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled"))
-                    || item["completed"] == true
+                let item_terminal = matches!(
+                    item["status"].as_str(),
+                    Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled")
+                ) || item["completed"] == true
                     || turn["completedItemIds"][item_id] == true;
                 let completed = terminal || item_terminal;
-                let active = running && turn_running && !completed
-                    && (item["status"] == "inProgress" || item["completed"] == false
-                        || turn["itemsView"] == "full" && items.and_then(|rows| rows.last()) == Some(item));
-                if !completed && !active { continue; }
-                let already_completed = self.compaction_event(id, turn_id, item_id)
+                let active = running
+                    && turn_running
+                    && !completed
+                    && (item["status"] == "inProgress"
+                        || item["completed"] == false
+                        || turn["itemsView"] == "full"
+                            && items.and_then(|rows| rows.last()) == Some(item));
+                if !completed && !active {
+                    continue;
+                }
+                let already_completed = self
+                    .compaction_event(id, turn_id, item_id)
                     .is_some_and(|record| record["completed"] == true);
-                if active && already_completed { continue; }
+                if active && already_completed {
+                    continue;
+                }
                 let previous = self.compaction_event(id, turn_id, item_id);
                 if previous.is_none() || completed && !already_completed {
                     let mut item = item.clone();
                     item["status"] = if completed {
-                        if terminal && !turn["error"].is_null() { json!("failed") }
-                        else if terminal { turn["status"].clone() }
-                        else { item["status"].clone() }
-                    } else { json!("inProgress") };
+                        if terminal && !turn["error"].is_null() {
+                            json!("failed")
+                        } else if terminal {
+                            turn["status"].clone()
+                        } else {
+                            item["status"].clone()
+                        }
+                    } else {
+                        json!("inProgress")
+                    };
                     self.remember_compaction(id, turn_id, item, completed, false);
                     changed = true;
                 }
@@ -550,8 +595,10 @@ impl Projection {
                         self.compactions.insert(id.to_owned(), value);
                         changed = true;
                     }
-                } else if self.compactions.get(id).is_some_and(|value|
-                    value["turnId"] == turn_id && value["itemId"] == item_id)
+                } else if self
+                    .compactions
+                    .get(id)
+                    .is_some_and(|value| value["turnId"] == turn_id && value["itemId"] == item_id)
                 {
                     self.compactions.remove(id);
                     changed = true;
@@ -587,19 +634,35 @@ impl Projection {
         }
         self.compaction_records
             .retain(|record| record.thread_id != id || !turns.contains(&record.turn_id));
-        if self.generation_timings.get(id).is_some_and(|timing| turns.contains(&timing.turn_id)) {
+        if self
+            .generation_timings
+            .get(id)
+            .is_some_and(|timing| turns.contains(&timing.turn_id))
+        {
             self.generation_timings.remove(id);
         }
         if let Some(rows) = self.goal_records.get_mut(id) {
-            rows.retain(|row| row["turnId"].as_str().is_none_or(|tid| !turns.iter().any(|r| r == tid)));
+            rows.retain(|row| {
+                row["turnId"]
+                    .as_str()
+                    .is_none_or(|tid| !turns.iter().any(|r| r == tid))
+            });
             if rows.is_empty() {
                 self.goal_records.remove(id);
             }
         }
-        if self.pending_goal_completions.get(id).is_some_and(|(tid, _)| turns.contains(tid)) {
+        if self
+            .pending_goal_completions
+            .get(id)
+            .is_some_and(|(tid, _)| turns.contains(tid))
+        {
             self.pending_goal_completions.remove(id);
         }
-        if self.last_turn_ids.get(id).is_some_and(|tid| turns.contains(tid)) {
+        if self
+            .last_turn_ids
+            .get(id)
+            .is_some_and(|tid| turns.contains(tid))
+        {
             self.last_turn_ids.remove(id);
         }
     }
@@ -654,12 +717,22 @@ impl Projection {
         thread["transcriptEvents"] = json!(events);
     }
 
-    fn remember_compaction(&mut self, id: &str, turn_id: &str, mut item: Value, completed: bool, live: bool) {
+    fn remember_compaction(
+        &mut self,
+        id: &str,
+        turn_id: &str,
+        mut item: Value,
+        completed: bool,
+        live: bool,
+    ) {
         if id.is_empty() || turn_id.is_empty() || item["id"].as_str().is_none_or(str::is_empty) {
             return;
         }
         let mut position_at_ms = None;
-        let explicit = item["compactionModel"].as_str().or_else(||item["model"].as_str()).map(str::to_owned);
+        let explicit = item["compactionModel"]
+            .as_str()
+            .or_else(|| item["model"].as_str())
+            .map(str::to_owned);
         // native item 自己带的型号才是原生证据；派发或首次开始时的型号分别标「指定」「推定」并冻结。
         if let Some(name) = explicit.as_deref().and_then(crate::compaction_facts::model) {
             item["compactionModel"] = json!(name);
@@ -674,8 +747,15 @@ impl Projection {
                 item = previous.item;
             } else {
                 // 终态/重放可以缺字段。只合并同一条目的证据，空值不能抹掉已确认的型号和计时。
-                for key in ["hoverObservedStartedAtMs","hoverObservedCompletedAtMs","source","status"] {
-                    if item[key].is_null() && !previous.item[key].is_null() { item[key] = previous.item[key].clone(); }
+                for key in [
+                    "hoverObservedStartedAtMs",
+                    "hoverObservedCompletedAtMs",
+                    "source",
+                    "status",
+                ] {
+                    if item[key].is_null() && !previous.item[key].is_null() {
+                        item[key] = previous.item[key].clone();
+                    }
                 }
                 super::compaction_details::merge(&mut item, &previous.item);
             }
@@ -685,8 +765,17 @@ impl Projection {
             if let Some(name) = self.pending_compaction_models.remove(id) {
                 crate::compaction_facts::set_model(&mut item, Some(&name), "specified");
             } else if !completed {
-                let metadata = self.sides.threads.get(id).map(|s|&s.metadata).or_else(||self.threads.get(id));
-                crate::compaction_facts::set_model(&mut item,metadata.and_then(|t| t["model"].as_str()),"inferred");
+                let metadata = self
+                    .sides
+                    .threads
+                    .get(id)
+                    .map(|s| &s.metadata)
+                    .or_else(|| self.threads.get(id));
+                crate::compaction_facts::set_model(
+                    &mut item,
+                    metadata.and_then(|t| t["model"].as_str()),
+                    "inferred",
+                );
             }
         }
         crate::compaction_facts::timing(&mut item);
@@ -717,7 +806,11 @@ impl Projection {
     }
 
     pub(super) fn compaction_event(&self, id: &str, turn: &str, item: &str) -> Option<&Value> {
-        self.compaction_records.iter().rev().find(|r|r.thread_id==id && r.turn_id==turn && r.item["id"]==item).map(|r|&r.item)
+        self.compaction_records
+            .iter()
+            .rev()
+            .find(|r| r.thread_id == id && r.turn_id == turn && r.item["id"] == item)
+            .map(|r| &r.item)
     }
 
     pub(super) fn goal_records_for(&self, id: &str) -> Vec<Value> {
@@ -734,7 +827,12 @@ impl Projection {
     /// 持锁原子核对并回写原生 `thread/goal/get` 快照：
     /// 仅当读取期间同代次内未收到更新的 `thread/goal/*` 事件时写入并返回该快照，
     /// 否则保留投影中的更新值并返回它，彻底消除锁外二次加读锁 TOCTOU 与跨重连碰撞。
-    pub(super) fn reconcile_native_goal(&mut self, id: &str, version: &(String, u64), goal: &Value) -> Value {
+    pub(super) fn reconcile_native_goal(
+        &mut self,
+        id: &str,
+        version: &(String, u64),
+        goal: &Value,
+    ) -> Value {
         if self.goal_version(id) != *version {
             return self
                 .threads
@@ -749,7 +847,10 @@ impl Projection {
         goal.clone()
     }
 
-    pub(super) fn take_pending_goal_completion(&mut self, id: &str) -> Option<(String, String, Value)> {
+    pub(super) fn take_pending_goal_completion(
+        &mut self,
+        id: &str,
+    ) -> Option<(String, String, Value)> {
         self.pending_goal_completions
             .remove(id)
             .map(|(turn_id, item)| (id.to_owned(), turn_id, item))
@@ -777,7 +878,8 @@ impl Projection {
         if turn_id.is_empty() || self.is_deleted(id) || self.sides.threads.contains_key(id) {
             return None;
         }
-        let item = super::goal_events::build_codex_goal_completed_item(goal, turn_id, observed_at, false)?;
+        let item =
+            super::goal_events::build_codex_goal_completed_item(goal, turn_id, observed_at, false)?;
         let next_ident = super::goal_events::goal_completion_identity(&item);
         let already_recorded = self.goal_records.get(id).is_some_and(|rows| {
             rows.iter().any(|row| {
@@ -789,7 +891,9 @@ impl Projection {
         if already_recorded {
             return None;
         }
-        self.last_turn_ids.entry(id.to_owned()).or_insert_with(|| turn_id.to_owned());
+        self.last_turn_ids
+            .entry(id.to_owned())
+            .or_insert_with(|| turn_id.to_owned());
         self.goal_records
             .entry(id.to_owned())
             .or_default()
@@ -808,12 +912,18 @@ impl Projection {
     /// 检查投影层是否持有尚未落盘进 `latest_turn` 的活跃计划轮次或压缩记录（严格对齐 `history()` 补轮条件）：
     /// - 历史更早轮次的已完成压缩（`position_at_ms < latest_started_ms`）不视为未落盘，避免曾压缩会话指纹永久为 null；
     /// - 同轮压缩若原生 `latest_turn["items"]` 尚未包含该条目或尚未落盘终态，则返回 true 触发安全静默校准。
-    pub(crate) fn has_unpersisted_latest_turn(&self, id: &str, latest_turn: Option<&Value>) -> bool {
+    pub(crate) fn has_unpersisted_latest_turn(
+        &self,
+        id: &str,
+        latest_turn: Option<&Value>,
+    ) -> bool {
         let latest_turn_id = latest_turn
             .and_then(|turn| turn.get("id").or_else(|| turn.get("turnId")))
             .and_then(Value::as_str);
         if let Some(active_turn_id) = self.active.get(id)
-            && self.plans.contains_key(&(id.to_owned(), active_turn_id.clone()))
+            && self
+                .plans
+                .contains_key(&(id.to_owned(), active_turn_id.clone()))
             && latest_turn_id != Some(active_turn_id.as_str())
         {
             return true;
@@ -842,7 +952,13 @@ impl Projection {
                                     native["status"]
                                         .as_str()
                                         .or_else(|| native["status"]["type"].as_str()),
-                                    Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled")
+                                    Some(
+                                        "completed"
+                                            | "failed"
+                                            | "interrupted"
+                                            | "cancelled"
+                                            | "canceled"
+                                    )
                                 )
                         }
                     }
@@ -945,7 +1061,9 @@ impl Projection {
     }
 
     pub fn ingest(&mut self, frame: Value) {
-        let observed_at = frame["_generationObservedAtMs"].as_u64().unwrap_or_else(now_ms);
+        let observed_at = frame["_generationObservedAtMs"]
+            .as_u64()
+            .unwrap_or_else(now_ms);
         self.ingest_at(frame, observed_at);
     }
 
@@ -976,7 +1094,8 @@ impl Projection {
         if matches!(
             method.as_str(),
             "thread/started" | "thread/status/changed" | "turn/started" | "turn/completed"
-        ) || method.starts_with("item/") && frame["params"]["item"]["type"] == "contextCompaction"
+        ) || method.starts_with("item/")
+            && frame["params"]["item"]["type"] == "contextCompaction"
         {
             self.activity_changed(&id);
         }
@@ -1117,18 +1236,16 @@ impl Projection {
                             )
                         {
                             let next_ident = super::goal_events::goal_completion_identity(&item);
-                            let already_recorded = self
-                                .goal_records
-                                .get(&id)
-                                .is_some_and(|rows| {
-                                    rows.iter().any(|row| {
-                                        row["turnId"] == turn_id.as_str() && row["item"]["id"] == item["id"]
-                                            || (!next_ident.is_empty()
-                                                && super::goal_events::goal_completion_identity(
-                                                    &row["item"],
-                                                ) == next_ident)
-                                    })
-                                });
+                            let already_recorded = self.goal_records.get(&id).is_some_and(|rows| {
+                                rows.iter().any(|row| {
+                                    row["turnId"] == turn_id.as_str()
+                                        && row["item"]["id"] == item["id"]
+                                        || (!next_ident.is_empty()
+                                            && super::goal_events::goal_completion_identity(
+                                                &row["item"],
+                                            ) == next_ident)
+                                })
+                            });
                             if !already_recorded {
                                 self.goal_records
                                     .entry(id.clone())
@@ -1139,7 +1256,10 @@ impl Projection {
                                 // 先发原 `thread/goal/updated` 收起顶部目标条，再发 `item/completed(goalCompleted)` 渲染正文完成事件行。
                                 frame.as_object_mut().unwrap().remove("_generation");
                                 frame.as_object_mut().unwrap().remove("_generationIndex");
-                                frame.as_object_mut().unwrap().remove("_generationObservedAtMs");
+                                frame
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .remove("_generationObservedAtMs");
                                 frame.as_object_mut().unwrap().remove("_queueRecoveryCheck");
                                 self.push(frame);
                                 self.push(json!({
@@ -1176,7 +1296,10 @@ impl Projection {
         }
         frame.as_object_mut().unwrap().remove("_generation");
         frame.as_object_mut().unwrap().remove("_generationIndex");
-        frame.as_object_mut().unwrap().remove("_generationObservedAtMs");
+        frame
+            .as_object_mut()
+            .unwrap()
+            .remove("_generationObservedAtMs");
         frame.as_object_mut().unwrap().remove("_queueRecoveryCheck");
         self.push(frame);
     }
@@ -1476,8 +1599,9 @@ impl Projection {
             if matches_active {
                 // 终态错误可能独立于 turn/completed 到达；释放当前活跃轮次，避免重试被永久 409 锁死。
                 self.active.remove(id);
-                self.threads.entry(id.to_owned()).or_insert_with(|| json!({}))["status"] =
-                    json!({"type":"idle"});
+                self.threads
+                    .entry(id.to_owned())
+                    .or_insert_with(|| json!({}))["status"] = json!({"type":"idle"});
                 self.priority_runtime_changed();
             }
             if !turn_id.is_empty() {
@@ -1496,7 +1620,10 @@ impl Projection {
                         "status": "failed",
                         "error": error_payload,
                     });
-                    let thread = self.threads.entry(id.to_owned()).or_insert_with(|| json!({}));
+                    let thread = self
+                        .threads
+                        .entry(id.to_owned())
+                        .or_insert_with(|| json!({}));
                     thread["lastTurnOutcome"] = json!({
                         "turnId": turn_id,
                         "status": "failed",
@@ -1534,7 +1661,10 @@ impl Projection {
             let already_completed = self.completed.contains(&format!("{id}:{turn_id}"));
             self.started(id, turn_id);
             if !already_completed {
-                let thread = self.threads.entry(id.to_owned()).or_insert_with(|| json!({}));
+                let thread = self
+                    .threads
+                    .entry(id.to_owned())
+                    .or_insert_with(|| json!({}));
                 thread["lastTurnOutcome"] = Value::Null;
                 // 报错/失败/中断（如 systemError）后重试或续发时同样切回活跃态，
                 // 与 session_live_turn 共用 is_live_status 口径且不覆盖带 activeFlags 的 active/waiting。
@@ -1569,8 +1699,9 @@ impl Projection {
         {
             // 同一轮次已经结束时立即退出执行态；缺失 thread/status/changed 不能让重连快照一直显示 active。
             // 较旧轮次的迟到完成事件不得清除另一条已经开始的轮次或压缩。
-            self.threads.entry(id.to_owned()).or_insert_with(|| json!({}))["status"] =
-                json!({"type":"idle"});
+            self.threads
+                .entry(id.to_owned())
+                .or_insert_with(|| json!({}))["status"] = json!({"type":"idle"});
         }
         let prior_failed_error = turn["error"]
             .is_null()
@@ -1619,11 +1750,14 @@ impl Projection {
                 .as_u64()
                 .or_else(|| turn["completedAtMs"].as_u64())
         });
-        self.threads.entry(id.to_owned()).or_insert_with(|| json!({}))["lastTurnOutcome"] = outcome;
+        self.threads
+            .entry(id.to_owned())
+            .or_insert_with(|| json!({}))["lastTurnOutcome"] = outcome;
         // 完成事件本身就是新内容的权威边界；当前打开端随后会发 readState changed
         // 清除它，其他端则直接从同一投影得到未读，避免等到点击会话才补出蓝点。
-        self.threads.entry(id.to_owned()).or_insert_with(|| json!({}))["hasUnreadTurn"] =
-            json!(true);
+        self.threads
+            .entry(id.to_owned())
+            .or_insert_with(|| json!({}))["hasUnreadTurn"] = json!(true);
         if self
             .active
             .get(id)
@@ -1700,7 +1834,13 @@ impl Projection {
         {
             return IngestFlow::Stop;
         }
-        self.remember_compaction(id, turn_id, frame["params"]["item"].clone(), completed, true);
+        self.remember_compaction(
+            id,
+            turn_id,
+            frame["params"]["item"].clone(),
+            completed,
+            true,
+        );
         if let Some(enriched) = self.compaction_event(
             id,
             turn_id,
@@ -1749,7 +1889,11 @@ impl Projection {
     pub fn started(&mut self, thread_id: &str, turn_id: &str) {
         if !self.completed.contains(&format!("{thread_id}:{turn_id}")) {
             self.activity_changed(thread_id);
-            if self.active.get(thread_id).is_none_or(|active| active != turn_id) {
+            if self
+                .active
+                .get(thread_id)
+                .is_none_or(|active| active != turn_id)
+            {
                 self.promote_priority(thread_id);
             }
             self.active.insert(thread_id.to_owned(), turn_id.to_owned());
@@ -1785,16 +1929,14 @@ impl Projection {
 
     pub fn side_session_metrics(&self, thread_id: &str) -> Option<Value> {
         let side = self.sides.threads.get(thread_id)?;
-        let live_now = (!side.closed
-            && !side.expired
-            && Self::is_live_status(&side.metadata["status"]))
-            .then(now_ms);
+        let live_now =
+            (!side.closed && !side.expired && Self::is_live_status(&side.metadata["status"]))
+                .then(now_ms);
         // 用户要求侧边统计只使用侧边自己的响应和首 Token，不能回退到父会话 rollout。
-        Some(side.metrics.value_at(
-            &side.turns,
-            self.session_first_token(thread_id),
-            live_now,
-        ))
+        Some(
+            side.metrics
+                .value_at(&side.turns, self.session_first_token(thread_id), live_now),
+        )
     }
 
     pub fn side_session_timing_filters(
@@ -2119,38 +2261,66 @@ pub(super) fn is_retryable_turn_error(error: &Value) -> bool {
 #[test]
 fn error_status_code_and_retryable_classification_cover_camel_and_snake_case() {
     assert_eq!(
-        error_status_code(&json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":529}}})),
+        error_status_code(
+            &json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":529}}})
+        ),
         Some(529)
     );
     assert_eq!(
-        error_status_code(&json!({"codex_error_info":{"response_stream_disconnected":{"http_status_code":429}}})),
+        error_status_code(
+            &json!({"codex_error_info":{"response_stream_disconnected":{"http_status_code":429}}})
+        ),
         Some(429)
     );
     assert_eq!(error_status_code(&json!({"code":-32603})), None);
-    assert!(is_retryable_turn_error(&json!({"statusCode":429,"message":"rate limit"})));
-    assert!(is_retryable_turn_error(&json!({"codexErrorInfo":"serverOverloaded","message":"overloaded"})));
-    assert!(is_retryable_turn_error(&json!({"codexErrorInfo":"policyCapacityUnavailable","message":"capacity"})));
-    assert!(!is_retryable_turn_error(&json!({"statusCode":401,"message":"unauthorized"})));
-    assert!(!is_retryable_turn_error(&json!({"statusCode":403,"message":"unsupported_country_region_territory"})));
-    assert!(!is_retryable_turn_error(&json!({"codexErrorInfo":"contextWindowExceeded","message":"context"})));
-    assert!(!is_retryable_turn_error(&json!({"message":"connection reset by peer"})));
+    assert!(is_retryable_turn_error(
+        &json!({"statusCode":429,"message":"rate limit"})
+    ));
+    assert!(is_retryable_turn_error(
+        &json!({"codexErrorInfo":"serverOverloaded","message":"overloaded"})
+    ));
+    assert!(is_retryable_turn_error(
+        &json!({"codexErrorInfo":"policyCapacityUnavailable","message":"capacity"})
+    ));
+    assert!(!is_retryable_turn_error(
+        &json!({"statusCode":401,"message":"unauthorized"})
+    ));
+    assert!(!is_retryable_turn_error(
+        &json!({"statusCode":403,"message":"unsupported_country_region_territory"})
+    ));
+    assert!(!is_retryable_turn_error(
+        &json!({"codexErrorInfo":"contextWindowExceeded","message":"context"})
+    ));
+    assert!(!is_retryable_turn_error(
+        &json!({"message":"connection reset by peer"})
+    ));
     assert!(
-        !is_retryable_turn_error(&json!({"statusCode":429,"message":"You exceeded your current quota: insufficient_quota"})),
+        !is_retryable_turn_error(
+            &json!({"statusCode":429,"message":"You exceeded your current quota: insufficient_quota"})
+        ),
         "计费余额不足(insufficient_quota)即便带 429 也不允许原位重试"
     );
     assert_eq!(
-        error_status_code(&json!({"message":"{\"error\":{\"status\":529,\"message\":\"Overloaded\"}}"})),
+        error_status_code(
+            &json!({"message":"{\"error\":{\"status\":529,\"message\":\"Overloaded\"}}"})
+        ),
         Some(529)
     );
-    assert!(is_retryable_turn_error(&json!({"message":"{\"error\":{\"status\":429,\"message\":\"rate_limit exceeded\"}}"})));
+    assert!(is_retryable_turn_error(
+        &json!({"message":"{\"error\":{\"status\":429,\"message\":\"rate_limit exceeded\"}}"})
+    ));
 }
 
 #[cfg(test)]
 #[test]
 fn terminal_error_clears_active_and_blank_turn_completed_does_not_overwrite_failed() {
     let mut projection = Projection::default();
-    projection.ingest(json!({"method":"turn/started","params":{"threadId":"t1","turn":{"id":"turn-1"}}}));
-    assert_eq!(projection.active.get("t1").map(String::as_str), Some("turn-1"));
+    projection
+        .ingest(json!({"method":"turn/started","params":{"threadId":"t1","turn":{"id":"turn-1"}}}));
+    assert_eq!(
+        projection.active.get("t1").map(String::as_str),
+        Some("turn-1")
+    );
 
     projection.ingest(json!({
         "method": "error",
@@ -2161,7 +2331,10 @@ fn terminal_error_clears_active_and_blank_turn_completed_does_not_overwrite_fail
             "error": {"statusCode": 429, "message": "usage limit reached"}
         }
     }));
-    assert!(!projection.active.contains_key("t1"), "终态错误须释放 active 锁");
+    assert!(
+        !projection.active.contains_key("t1"),
+        "终态错误须释放 active 锁"
+    );
     assert_eq!(projection.threads["t1"]["status"]["type"], "idle");
     assert_eq!(projection.queue_turn_outcomes["t1"]["status"], "failed");
 
@@ -2174,8 +2347,14 @@ fn terminal_error_clears_active_and_blank_turn_completed_does_not_overwrite_fail
         }
     }));
     assert_eq!(projection.queue_turn_outcomes["t1"]["status"], "failed");
-    assert_eq!(projection.threads["t1"]["lastTurnOutcome"]["status"], "failed");
-    assert_eq!(projection.threads["t1"]["lastTurnOutcome"]["error"]["statusCode"], 429);
+    assert_eq!(
+        projection.threads["t1"]["lastTurnOutcome"]["status"],
+        "failed"
+    );
+    assert_eq!(
+        projection.threads["t1"]["lastTurnOutcome"]["error"]["statusCode"],
+        429
+    );
 }
 
 #[cfg(test)]
@@ -2184,7 +2363,9 @@ fn recent_priority_uses_native_activity_without_replaying_completed_rounds() {
     let dir = tempfile::tempdir().unwrap();
     let priority = Arc::new(RecentPriority::new(dir.path()));
     let mut projection = Projection::with_recent_priority(priority.clone());
-    projection.persistent_sides.insert("side".into(), "main".into());
+    projection
+        .persistent_sides
+        .insert("side".into(), "main".into());
     let mut sidebar = json!({"recent":[
         {"id":"main","status":{"type":"idle"},"hasUnreadTurn":false},
         {"id":"idle","status":{"type":"idle"},"hasUnreadTurn":false}
@@ -2192,17 +2373,22 @@ fn recent_priority_uses_native_activity_without_replaying_completed_rounds() {
     projection.ingest(json!({"method":"thread/status/changed","params":{"threadId":"idle","status":{"type":"idle"}}}));
     priority.annotate(&mut sidebar, priority.revision());
     assert_eq!(sidebar["recentPriorityIds"], json!([]));
-    let started = json!({"method":"turn/started","params":{"threadId":"side","turn":{"id":"first"}}});
+    let started =
+        json!({"method":"turn/started","params":{"threadId":"side","turn":{"id":"first"}}});
     projection.ingest(started.clone());
     priority.annotate(&mut sidebar, priority.revision());
     assert_eq!(sidebar["recentPriorityIds"], json!(["main"]));
     projection.ingest(json!({"method":"turn/completed","params":{"threadId":"side","turn":{"id":"first","status":"completed"}}}));
-    priority.clear(&sidebar, &HashSet::from(["main"]), priority.revision()).unwrap();
+    priority
+        .clear(&sidebar, &HashSet::from(["main"]), priority.revision())
+        .unwrap();
     // 测试引擎重复发旧轮次通知时，优先事项不复活；真正的新轮才再次加入。
     projection.ingest(started);
     priority.annotate(&mut sidebar, priority.revision());
     assert_eq!(sidebar["recentPriorityIds"], json!([]));
-    projection.ingest(json!({"method":"turn/started","params":{"threadId":"side","turn":{"id":"second"}}}));
+    projection.ingest(
+        json!({"method":"turn/started","params":{"threadId":"side","turn":{"id":"second"}}}),
+    );
     priority.annotate(&mut sidebar, priority.revision());
     assert_eq!(sidebar["recentPriorityIds"], json!(["main"]));
 }
@@ -2376,23 +2562,38 @@ mod tests {
     fn session_live_turn_tracks_active_status_and_clears_on_disconnect() {
         let mut p = Projection::default();
         p.ingest(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"t1"}}}));
-        assert_eq!(p.session_live_turn("main").map(|(id, _)| id), Some("t1".into()));
+        assert_eq!(
+            p.session_live_turn("main").map(|(id, _)| id),
+            Some("t1".into())
+        );
         // 审批等待态仍属活跃轮次。
         p.ingest(json!({"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"waiting"}}}));
-        assert_eq!(p.session_live_turn("main").map(|(id, _)| id), Some("t1".into()));
+        assert_eq!(
+            p.session_live_turn("main").map(|(id, _)| id),
+            Some("t1".into())
+        );
         // 完成后立即退出活跃。
         p.ingest(json!({"method":"turn/completed","params":{"threadId":"main","turn":{"id":"t1","status":"completed"}}}));
         assert!(p.session_live_turn("main").is_none());
         // 下一轮 turn/started 即使早于 thread/status/changed 也能恢复活跃。
         p.ingest(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"t2"}}}));
-        assert_eq!(p.session_live_turn("main").map(|(id, _)| id), Some("t2".into()));
+        assert_eq!(
+            p.session_live_turn("main").map(|(id, _)| id),
+            Some("t2".into())
+        );
         // 报错进入 systemError 后重试/续发，turn/started 早于 thread/status/changed 时同样恢复活跃。
         p.ingest(json!({"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"systemError"}}}));
         p.ingest(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"t3"}}}));
-        assert_eq!(p.session_live_turn("main").map(|(id, _)| id), Some("t3".into()));
+        assert_eq!(
+            p.session_live_turn("main").map(|(id, _)| id),
+            Some("t3".into())
+        );
         // 未进入 threads 表的会话在断连后同样必须清除 active，防止 rollout 耗时无限增长。
         p.started("persistent-side", "ps-1");
-        assert_eq!(p.session_live_turn("persistent-side").map(|(id, _)| id), Some("ps-1".into()));
+        assert_eq!(
+            p.session_live_turn("persistent-side").map(|(id, _)| id),
+            Some("ps-1".into())
+        );
         p.ingest(json!({"method":"harness/disconnected","params":{}}));
         assert!(p.session_live_turn("main").is_none());
         assert!(p.session_live_turn("persistent-side").is_none());
@@ -2401,12 +2602,18 @@ mod tests {
     #[test]
     fn generation_timing_codex_excludes_tools_waits_replay_and_other_turns() {
         let mut p = Projection::default();
-        p.ingest_at(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"one"}}}), 1000);
+        p.ingest_at(
+            json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"one"}}}),
+            1000,
+        );
         for at in [1100, 1170] {
             p.ingest_at(json!({"method":"item/reasoning/textDelta","params":{"threadId":"main","turnId":"one","delta":"x"}}), at);
         }
-        p.ingest_at(json!({"method":"item/started","params":{"threadId":"main","turnId":"one",
-            "item":{"id":"tool","type":"commandExecution"}}}), 20_000);
+        p.ingest_at(
+            json!({"method":"item/started","params":{"threadId":"main","turnId":"one",
+            "item":{"id":"tool","type":"commandExecution"}}}),
+            20_000,
+        );
         p.ingest_at(json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"main","turnId":"one","delta":"tool"}}), 50_000);
         // 工具发起（item/started）代表模型刚吐完工具参数、工具尚未执行，尾边界推进到 20_000（18_900ms）；
         // 后续工具输出（50_000）与等待均不计入。
@@ -2417,14 +2624,23 @@ mod tests {
         p.ingest_at(json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":"one"}}), 70_000);
         p.ingest_at(json!({"method":"turn/completed","params":{"threadId":"main","turn":{"id":"one","status":"completed"}}}), 90_000);
         assert_eq!(p.generation_timings["main"].duration(), Some(18_930));
-        p.ingest_at(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"one"}}}), 100_000);
+        p.ingest_at(
+            json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"one"}}}),
+            100_000,
+        );
         p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"one","delta":"late"}}), 200_000);
         assert_eq!(p.generation_timings["main"].duration(), Some(18_930));
-        p.ingest_at(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"two"}}}), 300_000);
+        p.ingest_at(
+            json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"two"}}}),
+            300_000,
+        );
         p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"one","delta":"old"}}), 400_000);
         assert_eq!(p.generation_timings["main"].duration(), None);
         // 审批请求到达在用户等待之前先封口，用户审批后迟到的 item/started 与 contextCompaction 均不延长生成耗时。
-        p.ingest_at(json!({"method":"turn/started","params":{"threadId":"approval","turn":{"id":"a1"}}}), 1_000);
+        p.ingest_at(
+            json!({"method":"turn/started","params":{"threadId":"approval","turn":{"id":"a1"}}}),
+            1_000,
+        );
         p.ingest_at(json!({"method":"item/reasoning/textDelta","params":{"threadId":"approval","turnId":"a1","delta":"think"}}), 2_000);
         p.ingest_at(json!({"id":1,"method":"item/commandExecution/requestApproval","params":{"threadId":"approval","turnId":"a1"}}), 5_000);
         p.ingest_at(json!({"method":"item/started","params":{"threadId":"approval","turnId":"a1","item":{"id":"cmd","type":"commandExecution"}}}), 125_000);
@@ -2464,27 +2680,28 @@ mod tests {
     #[test]
     fn compaction_times_use_the_item_not_its_turn_or_a_new_clock() {
         let mut p = Projection::default();
-        p.threads.insert("main".into(),json!({"model":"main-at-start"}));
-        for (phase,t) in [("started",1000),("completed",1008)] {
-            let mut params=json!({"threadId":"main","turnId":"turn","item":{"id":"cut","type":"contextCompaction"}});
-            params[&format!("{phase}AtMs")]=json!(t);
+        p.threads
+            .insert("main".into(), json!({"model":"main-at-start"}));
+        for (phase, t) in [("started", 1000), ("completed", 1008)] {
+            let mut params = json!({"threadId":"main","turnId":"turn","item":{"id":"cut","type":"contextCompaction"}});
+            params[&format!("{phase}AtMs")] = json!(t);
             p.ingest(json!({"method":format!("item/{phase}"),"params":params}));
-            p.threads.get_mut("main").unwrap()["model"]=json!("changed");
+            p.threads.get_mut("main").unwrap()["model"] = json!("changed");
         }
         p.ingest(json!({"method":"turn/completed","params":{"threadId":"main","turn":{"id":"turn","status":"completed","durationMs":18}}}));
-        let item = p.compaction_event("main","turn","cut").unwrap();
-        assert_eq!(item["recordedAtMs"],1008);
-        assert_eq!(item["durationMs"],8);
-        assert_eq!(item["compactionModel"],"main-at-start");
-        assert_eq!(item["compactionModelSource"],"inferred");
-        let mut mixed=json!({"startedAtMs":1000,"hoverObservedCompletedAtMs":2000});
+        let item = p.compaction_event("main", "turn", "cut").unwrap();
+        assert_eq!(item["recordedAtMs"], 1008);
+        assert_eq!(item["durationMs"], 8);
+        assert_eq!(item["compactionModel"], "main-at-start");
+        assert_eq!(item["compactionModelSource"], "inferred");
+        let mut mixed = json!({"startedAtMs":1000,"hoverObservedCompletedAtMs":2000});
         crate::compaction_facts::timing(&mut mixed);
         assert!(mixed["durationMs"].is_null());
-        let mut claude=json!({"backend":"claude","startedAtMs":1000,"completedAtMs":2000,
+        let mut claude = json!({"backend":"claude","startedAtMs":1000,"completedAtMs":2000,
             "durationMs":12,"compactionDurationSource":"observed"});
         crate::compaction_facts::timing(&mut claude);
-        assert_eq!(claude["compactionDurationSource"],"observed");
-        assert_eq!(claude["durationMs"],12);
+        assert_eq!(claude["compactionDurationSource"], "observed");
+        assert_eq!(claude["durationMs"], 12);
     }
 
     #[test]
@@ -2566,21 +2783,35 @@ mod tests {
     #[test]
     fn restart_activity_recovers_native_compaction_and_retires_stale_execution() {
         let mut projection = Projection::default();
-        projection.ingest(json!({"method":"harness/connected","_generation":"reconnected","_generationIndex":1}));
-        projection.threads.insert("main".into(), json!({"model":"current-model-after-reinstall"}));
-        projection.pending_compaction_models.insert("main".into(), "another-command-model".into());
+        projection.ingest(
+            json!({"method":"harness/connected","_generation":"reconnected","_generationIndex":1}),
+        );
+        projection.threads.insert(
+            "main".into(),
+            json!({"model":"current-model-after-reinstall"}),
+        );
+        projection
+            .pending_compaction_models
+            .insert("main".into(), "another-command-model".into());
         let active = json!({"id":"main","cwd":"test","status":{"type":"active"}});
         let compact = json!({"id":"compact-turn","status":"inProgress","itemsView":"full","items":[
             {"id":"compact-item","type":"contextCompaction"}]});
         let version = projection.activity_version("main");
         projection.reconcile_native_activity("main", &version, &active, Some(&compact));
         assert_eq!(projection.compaction("main")["state"], "running");
-        let item = projection.compaction_event("main", "compact-turn", "compact-item").unwrap();
+        let item = projection
+            .compaction_event("main", "compact-turn", "compact-item")
+            .unwrap();
         assert_eq!(item["completed"], false);
         assert!(item["hoverObservedStartedAtMs"].is_null());
-        assert!(item["compactionModel"].is_null(), "重连时不能借当前型号推定旧压缩型号");
-        assert_eq!(projection.pending_compaction_models["main"], "another-command-model",
-            "恢复历史条目不能消耗另一操作的模型证据");
+        assert!(
+            item["compactionModel"].is_null(),
+            "重连时不能借当前型号推定旧压缩型号"
+        );
+        assert_eq!(
+            projection.pending_compaction_models["main"], "another-command-model",
+            "恢复历史条目不能消耗另一操作的模型证据"
+        );
 
         let mut completed = compact.clone();
         completed["status"] = json!("completed");
@@ -2598,17 +2829,27 @@ mod tests {
         assert_eq!(projection.sequence, sequence, "相同快照不能反复触发重读");
 
         let version = projection.activity_version("main");
-        projection.ingest(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"new-turn"}}}));
+        projection.ingest(
+            json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"new-turn"}}}),
+        );
         projection.reconcile_native_activity("main", &version, &idle, Some(&completed));
-        assert_eq!(projection.active["main"], "new-turn", "迟到读取不能清除新轮次");
+        assert_eq!(
+            projection.active["main"], "new-turn",
+            "迟到读取不能清除新轮次"
+        );
         projection.ingest(json!({"method":"turn/completed","params":{
             "threadId":"main","turn":{"id":"compact-turn","status":"completed"}}}));
         assert_eq!(projection.active["main"], "new-turn");
 
         let version = projection.activity_version("main");
-        projection.ingest(json!({"method":"harness/connected","_generation":"next","_generationIndex":2}));
+        projection.ingest(
+            json!({"method":"harness/connected","_generation":"next","_generationIndex":2}),
+        );
         projection.reconcile_native_activity("main", &version, &active, Some(&compact));
-        assert!(projection.compactions.is_empty(), "旧连接读取不能恢复旧执行");
+        assert!(
+            projection.compactions.is_empty(),
+            "旧连接读取不能恢复旧执行"
+        );
     }
 
     #[test]
@@ -2626,9 +2867,16 @@ mod tests {
             assert_eq!(projection.compaction("main")["state"], "idle");
         }
         let version = projection.activity_version("main");
-        projection.reconcile_native_activity("main", &version,
-            &json!({"id":"main","status":{"type":"unknown"}}), None);
-        assert_eq!(projection.threads["main"]["status"]["type"], "active", "未知读取不能假报空闲");
+        projection.reconcile_native_activity(
+            "main",
+            &version,
+            &json!({"id":"main","status":{"type":"unknown"}}),
+            None,
+        );
+        assert_eq!(
+            projection.threads["main"]["status"]["type"], "active",
+            "未知读取不能假报空闲"
+        );
     }
 
     #[test]
@@ -2678,11 +2926,17 @@ mod tests {
         projection.ingest(json!({"method":"thread/readState/changed","params":{
             "threadId":"main","readState":{"firstUnread":{"turnId":"turn-a"},"revision":"r1"}
         }}));
-        assert_eq!(projection.thread("main", cached.clone())["hasUnreadTurn"], true);
+        assert_eq!(
+            projection.thread("main", cached.clone())["hasUnreadTurn"],
+            true
+        );
         projection.ingest(json!({"method":"thread/readState/changed","params":{
             "threadId":"main","readState":{"firstUnread":null,"revision":"r2"}
         }}));
-        assert_eq!(projection.thread("main", cached.clone())["hasUnreadTurn"], false);
+        assert_eq!(
+            projection.thread("main", cached.clone())["hasUnreadTurn"],
+            false
+        );
         projection.ingest(json!({"method":"turn/completed","params":{
             "threadId":"main","turn":{"id":"turn-b","status":"failed",
                 "error":{"statusCode":429,"message":"rate limit exceeded"}}
@@ -2723,7 +2977,9 @@ mod tests {
             projection.thread("thread-a", json!({}))["lastTurnOutcome"]["status"],
             "completed"
         );
-        projection.active.insert("thread-a".to_owned(), "turn-a".to_owned());
+        projection
+            .active
+            .insert("thread-a".to_owned(), "turn-a".to_owned());
         let sequence = projection.sequence;
         projection.ingest(json!({"method":"turn/completed","_generation":"new",
             "params":{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}}));
@@ -2813,7 +3069,8 @@ mod tests {
     }
 
     #[test]
-    fn has_unpersisted_latest_turn_ignores_older_completed_compactions_and_detects_same_turn_pending() {
+    fn has_unpersisted_latest_turn_ignores_older_completed_compactions_and_detects_same_turn_pending()
+     {
         let mut projection = Projection::default();
         let thread_id = "codex-thread-compact";
         // 1) 更早历史轮次的已完成压缩不得让最新轮次指纹永久为 null（startedAt 按秒自动换算毫秒）
@@ -3009,7 +3266,10 @@ mod tests {
             "_generation": "g1",
             "params": {"threadId": "t-1", "turnId": "turn-1", "tokenUsage": {"total": {"totalTokens": 123}}}
         }));
-        assert_eq!(projection.threads["t-1"]["tokenUsage"]["total"]["totalTokens"], 123);
+        assert_eq!(
+            projection.threads["t-1"]["tokenUsage"]["total"]["totalTokens"],
+            123
+        );
 
         // 5) serverRequest/resolved 经 ingest 路径移除挂起请求。
         projection.ingest(json!({
@@ -3033,8 +3293,11 @@ mod tests {
             "params": {"threadId": "t-1"}
         }));
         assert!(
-            projection.events.iter().any(|(_, ev)| ev["method"] == "remote/sidebarChanged"
-                && ev["params"]["reason"] == "section")
+            projection
+                .events
+                .iter()
+                .any(|(_, ev)| ev["method"] == "remote/sidebarChanged"
+                    && ev["params"]["reason"] == "section")
         );
         projection.ingest(json!({
             "method": "item/started",
@@ -3053,6 +3316,10 @@ mod tests {
             .find(|(_, ev)| ev["method"] == "item/started")
             .unwrap();
         assert_eq!(tool_ev["params"]["item"]["startedAtMs"], 4200);
-        assert!(tool_ev["params"]["item"]["hoverObservedStartedAtMs"].as_u64().is_some());
+        assert!(
+            tool_ev["params"]["item"]["hoverObservedStartedAtMs"]
+                .as_u64()
+                .is_some()
+        );
     }
 }

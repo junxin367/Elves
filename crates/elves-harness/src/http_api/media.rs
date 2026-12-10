@@ -97,7 +97,10 @@ pub(crate) fn canonical_queue_image_sources(message: &Value) -> Vec<String> {
     sources
 }
 
-pub(crate) fn replace_item_inline_image_sources(item: &mut Value, replacements: &HashMap<String, String>) {
+pub(crate) fn replace_item_inline_image_sources(
+    item: &mut Value,
+    replacements: &HashMap<String, String>,
+) {
     if claude_question_answer_images(item).next().is_some() {
         // 提问回答的截图与用户消息相同：data URL 换成 inline:<id>，网页按 remoteImages 取受鉴权地址。
         for reply in item["questionAnswers"].as_array_mut().into_iter().flatten() {
@@ -127,7 +130,10 @@ pub(crate) fn replace_item_inline_image_sources(item: &mut Value, replacements: 
     }
 }
 
-pub(crate) fn replace_queue_inline_image_sources(message: &mut Value, replacements: &HashMap<String, String>) {
+pub(crate) fn replace_queue_inline_image_sources(
+    message: &mut Value,
+    replacements: &HashMap<String, String>,
+) {
     for image in message
         .pointer_mut("/context/imageAttachments")
         .and_then(Value::as_array_mut)

@@ -3,9 +3,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use super::model::{
-    NativeSkillsSnapshot, SkillEntry, SkillRegistryDocument, validate_skill_id,
-};
+use super::model::{NativeSkillsSnapshot, SkillEntry, SkillRegistryDocument, validate_skill_id};
 
 /// 合并 `~/.agents/skills/` 唯一源目录与全部实例的实时快照，生成最终接口响应。
 ///
@@ -60,7 +58,10 @@ pub(crate) fn build_matrix_response(
             obj.insert("revision".into(), json!(snap.revision));
             obj.insert("enabledCount".into(), json!(enabled_count));
             if !redact_sensitive {
-                obj.insert("skillsDirPath".into(), json!(snap.target.skills_dir_display));
+                obj.insert(
+                    "skillsDirPath".into(),
+                    json!(snap.target.skills_dir_display),
+                );
             }
             Value::Object(obj)
         })

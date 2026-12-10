@@ -50,14 +50,12 @@ fn webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
             if data.len() < 30 || chunk_size != 10 {
                 return None;
             }
-            let w = (u32::from(data[24])
-                | (u32::from(data[25]) << 8)
-                | (u32::from(data[26]) << 16))
-                + 1;
-            let h = (u32::from(data[27])
-                | (u32::from(data[28]) << 8)
-                | (u32::from(data[29]) << 16))
-                + 1;
+            let w =
+                (u32::from(data[24]) | (u32::from(data[25]) << 8) | (u32::from(data[26]) << 16))
+                    + 1;
+            let h =
+                (u32::from(data[27]) | (u32::from(data[28]) << 8) | (u32::from(data[29]) << 16))
+                    + 1;
             Some((w, h))
         }
         b"VP8L" => {
@@ -163,7 +161,9 @@ pub(super) fn probe_raster(f: &mut File, size: u64) -> Result<RasterProbe, ApiEr
     let Some((width, height)) = dimensions else {
         // ICO 已直接按目录偏移定界校验，失败说明文件损坏而非 EXIF 截断。
         if format == image::ImageFormat::Ico {
-            return Ok(RasterProbe::Unsupported("ICO 图标格式无效或已损坏，未加载原图"));
+            return Ok(RasterProbe::Unsupported(
+                "ICO 图标格式无效或已损坏，未加载原图",
+            ));
         }
         // 文件超过 256 KiB 采样窗时可能是合法大 EXIF/XMP 头导致截断，与真正畸形小图区分：
         // 仍拒绝内置预览解码，但不阻断浏览器直接打开原文件。

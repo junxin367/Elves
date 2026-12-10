@@ -31,7 +31,10 @@ fn filetime_to_unix_ms(ft: u64) -> u64 {
 }
 
 fn is_valid_job_id(value: &str) -> bool {
-    value.len() == 8 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 8
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn parse_cmdline_tokens(command_line: &str) -> Vec<String> {
@@ -67,7 +70,12 @@ fn parse_cmdline_tokens(command_line: &str) -> Vec<String> {
 fn process_table() -> HashMap<u32, (u32, String, u32)> {
     elves_core::windows_integration::enumerate_processes()
         .into_iter()
-        .map(|p| (p.process_id, (p.parent_process_id, p.exe_file, p.thread_count)))
+        .map(|p| {
+            (
+                p.process_id,
+                (p.parent_process_id, p.exe_file, p.thread_count),
+            )
+        })
         .collect()
 }
 
@@ -112,12 +120,7 @@ fn owned_by_markers(
                 .is_some_and(|(_, exe, _)| exe.eq_ignore_ascii_case("elves.exe"));
             for marker in &text_markers {
                 if *marker == CLAUDE_HOST_ARG {
-                    if exe_is_elves
-                        && tokens
-                            .iter()
-                            .skip(1)
-                            .any(|t| t == CLAUDE_HOST_ARG)
-                    {
+                    if exe_is_elves && tokens.iter().skip(1).any(|t| t == CLAUDE_HOST_ARG) {
                         return true;
                     }
                 } else if tokens.iter().any(|t| t.eq_ignore_ascii_case(marker)) {
@@ -157,8 +160,7 @@ pub(super) fn native_session_holders_by_id(
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if is_reparse_or_symlink(&path)
-            || path.extension().and_then(|e| e.to_str()) != Some("json")
+        if is_reparse_or_symlink(&path) || path.extension().and_then(|e| e.to_str()) != Some("json")
         {
             continue;
         }
@@ -290,7 +292,9 @@ fn holder_alive(holder: &Value) -> bool {
     let Some(pid) = holder["pid"].as_u64().and_then(|v| u32::try_from(v).ok()) else {
         return false;
     };
-    let Some(expected_started) = holder["started"].as_str().and_then(|s| s.parse::<u64>().ok())
+    let Some(expected_started) = holder["started"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
     else {
         return false;
     };
@@ -299,7 +303,11 @@ fn holder_alive(holder: &Value) -> bool {
 
 fn wait_holders_exit(targets: &[Value], timeout: Duration) -> Vec<Value> {
     let deadline = Instant::now() + timeout;
-    let mut alive: Vec<Value> = targets.iter().filter(|h| holder_alive(h)).cloned().collect();
+    let mut alive: Vec<Value> = targets
+        .iter()
+        .filter(|h| holder_alive(h))
+        .cloned()
+        .collect();
     while !alive.is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
         alive.retain(holder_alive);
@@ -376,11 +384,17 @@ pub(super) fn release_native_holders(
         let _ = wait_holders_exit(&job_holders, RELEASE_TERM_WAIT);
     }
 
-    let alive: Vec<Value> = holders.iter().filter(|h| holder_alive(h)).cloned().collect();
+    let alive: Vec<Value> = holders
+        .iter()
+        .filter(|h| holder_alive(h))
+        .cloned()
+        .collect();
     for holder in &alive {
         if let (Some(pid), Some(created)) = (
             holder["pid"].as_u64().and_then(|v| u32::try_from(v).ok()),
-            holder["started"].as_str().and_then(|s| s.parse::<u64>().ok()),
+            holder["started"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok()),
         ) {
             terminate_process_tree(pid, Some(created));
         }
@@ -388,10 +402,7 @@ pub(super) fn release_native_holders(
     let _ = wait_holders_exit(&alive, RELEASE_KILL_WAIT);
 
     let remaining = native_session_holders(root, native_id, own_markers);
-    let present: HashSet<u64> = remaining
-        .iter()
-        .filter_map(|h| h["pid"].as_u64())
-        .collect();
+    let present: HashSet<u64> = remaining.iter().filter_map(|h| h["pid"].as_u64()).collect();
     let released: Vec<u64> = holders
         .iter()
         .filter_map(|h| h["pid"].as_u64())

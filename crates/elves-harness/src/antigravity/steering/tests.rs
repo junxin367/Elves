@@ -1,7 +1,10 @@
 use super::super::tests::{AUDIT_ACTION_TIMEOUT, audit_fixture};
 use super::*;
 
-fn diagnostic_scope() -> (tempfile::TempDir, crate::diagnostic_log::TestDiagnosticLogGuard) {
+fn diagnostic_scope() -> (
+    tempfile::TempDir,
+    crate::diagnostic_log::TestDiagnosticLogGuard,
+) {
     let directory = tempfile::tempdir().unwrap();
     // 本组非日志断言用例同样会产生日志，全部持同一守卫，避免并发写入其他测试的全局落点。
     let guard = crate::diagnostic_log::test_log_guard(directory.path().join("steering.jsonl"));
@@ -163,15 +166,20 @@ async fn steering_ack_returns_on_native_input_and_preserves_later_execution_outc
         let log_path = dir.path().join("steering-timing.jsonl");
         log_guard.set_path(log_path.clone());
         let timing = crate::send_timing::Collector::new(
-            "req-steering-timing".into(), "steerQueued".into(), "test-device".into(), true,
-            &json!({"threadId":"antigravity-audit","messageId":"queued-1"}), Instant::now());
+            "req-steering-timing".into(),
+            "steerQueued".into(),
+            "test-device".into(),
+            true,
+            &json!({"threadId":"antigravity-audit","messageId":"queued-1"}),
+            Instant::now(),
+        );
         let result = crate::send_timing::scope(timing.clone(), async {
             tokio::time::timeout(AUDIT_ACTION_TIMEOUT, send(&service, &auth)).await
         })
-            .await
-            .expect("原生已接收，引导不应等整轮结束")
-            .unwrap()
-            .unwrap();
+        .await
+        .expect("原生已接收，引导不应等整轮结束")
+        .unwrap()
+        .unwrap();
         timing.absorb_response("completed", Some(&result), None);
         timing.emit();
         let before_finish = std::fs::read_to_string(&log_path).unwrap();
@@ -179,7 +187,10 @@ async fn steering_ack_returns_on_native_input_and_preserves_later_execution_outc
         assert!(before_finish.contains("agy_transcript_changed"));
         assert!(before_finish.contains("agy_transcript_matched"));
         assert!(before_finish.contains("agy_confirmation_saved"));
-        assert!(!before_finish.contains("agy_prompt_completed"), "收到引导不等于原 RPC 结束");
+        assert!(
+            !before_finish.contains("agy_prompt_completed"),
+            "收到引导不等于原 RPC 结束"
+        );
         assert!(!before_finish.contains("引导内容"), "诊断不得包含消息正文");
         assert_eq!(result["deliveryState"], "accepted");
         assert_eq!(result["executionTransport"], "antigravity-acp-stdio");
@@ -198,12 +209,23 @@ async fn steering_ack_returns_on_native_input_and_preserves_later_execution_outc
         assert_eq!(state["deliveryState"], "accepted", "接收确认须能跨重启恢复");
         finish(&service, &runtime, failed).await;
         let after_finish = std::fs::read_to_string(&log_path).unwrap();
-        let records: Vec<Value> = after_finish.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
-        let complete = records.iter().find(|row| row["event"] == "send_timing.checkpoint"
-            && row["detail"]["phase"] == "agy_prompt_completed").expect("原 RPC 结束仍保留原请求关联");
+        let records: Vec<Value> = after_finish
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let complete = records
+            .iter()
+            .find(|row| {
+                row["event"] == "send_timing.checkpoint"
+                    && row["detail"]["phase"] == "agy_prompt_completed"
+            })
+            .expect("原 RPC 结束仍保留原请求关联");
         assert_eq!(complete["detail"]["requestId"], "req-steering-timing");
         assert_eq!(complete["detail"]["ok"], !failed);
-        let backend = records.iter().find(|row| row["event"] == "send_timing.backend").unwrap();
+        let backend = records
+            .iter()
+            .find(|row| row["event"] == "send_timing.backend")
+            .unwrap();
         assert_eq!(backend["detail"]["confirmBy"], "transcript_receipt");
         assert_eq!(backend["detail"]["messageId"], "queued-1");
         assert!(backend["detail"]["stages"]["agyTranscriptReadMs"].is_u64());
@@ -314,9 +336,7 @@ async fn steering_ack_survives_cancelled_waiter_without_repeating_the_prompt() {
     .await
     .unwrap();
     let state = service
-        .queue_send_state(
-            &json!({"threadId":"antigravity-audit","clientUserMessageId":"queued-1"}),
-        )
+        .queue_send_state(&json!({"threadId":"antigravity-audit","clientUserMessageId":"queued-1"}))
         .await
         .unwrap();
     assert_eq!(state["deliveryState"], "accepted");
@@ -449,7 +469,8 @@ async fn steering_ack_storage_failure_keeps_the_queue_protected() {
 }
 
 #[tokio::test]
-async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when_transcript_flushes() {
+async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when_transcript_flushes()
+ {
     use std::io::Write;
     let (_logs, mut log_guard) = diagnostic_scope();
     let (dir, service, auth, runtime, path) = fixture(false).await;
@@ -503,7 +524,10 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
 
     let after_ack = service.conversation("antigravity-audit").await.unwrap();
     assert!(after_ack.active());
-    assert!(after_ack.remote_queue.messages.is_empty(), "接单后队列必须立刻清空");
+    assert!(
+        after_ack.remote_queue.messages.is_empty(),
+        "接单后队列必须立刻清空"
+    );
     let items = after_ack.turns[0]["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["type"], "reasoning");
@@ -542,7 +566,10 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
 
     // 模拟慢步骤结束落盘（含 >256KB 大 MODEL 记录 + 引导 USER_INPUT）并推送 usage_update 立即唤醒晋升器。
     {
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         let large_model = json!({
             "step_index": 6,
             "source": "MODEL",
@@ -595,7 +622,10 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
     // 晋升时前序慢步骤正文已收尾，随后新步骤的回复必须新建条目并排在引导气泡下方。
     let promoted = service.conversation("antigravity-audit").await.unwrap();
     let promoted_items = promoted.turns[0]["items"].as_array().unwrap();
-    assert_eq!(promoted_items[1]["status"], "completed", "晋升前必须先收口前序进行中正文");
+    assert_eq!(
+        promoted_items[1]["status"], "completed",
+        "晋升前必须先收口前序进行中正文"
+    );
     assert_eq!(promoted_items[2]["id"], "turn-1-steer-queued-1");
     assert!(promoted_items[2].get("pendingSteering").is_none());
 
@@ -611,11 +641,20 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
 
     runtime
         .client
-        .request_with_timeout("fixture/finish", json!({"failure":false}), Some(AUDIT_ACTION_TIMEOUT))
+        .request_with_timeout(
+            "fixture/finish",
+            json!({"failure":false}),
+            Some(AUDIT_ACTION_TIMEOUT),
+        )
         .await
         .unwrap();
     tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while service.conversation("antigravity-audit").await.unwrap().active() {
+        while service
+            .conversation("antigravity-audit")
+            .await
+            .unwrap()
+            .active()
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -660,7 +699,11 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
         assert_eq!(current.remote_queue.messages[0].state, "sending");
         runtime
             .client
-            .request_with_timeout("fixture/finish", json!({"failure":false}), Some(AUDIT_ACTION_TIMEOUT))
+            .request_with_timeout(
+                "fixture/finish",
+                json!({"failure":false}),
+                Some(AUDIT_ACTION_TIMEOUT),
+            )
             .await
             .unwrap();
         let _ = sending.await;
@@ -674,8 +717,11 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
         pending(&runtime).await;
         {
             let mut saved = service.saved.lock().await;
-            saved.conversations.get_mut("antigravity-audit").unwrap().turns[0]["_stopRequested"] =
-                json!(true);
+            saved
+                .conversations
+                .get_mut("antigravity-audit")
+                .unwrap()
+                .turns[0]["_stopRequested"] = json!(true);
         }
         service
             .finish_turn(
@@ -692,7 +738,11 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
         );
         runtime
             .client
-            .request_with_timeout("fixture/finish", json!({"failure":false}), Some(AUDIT_ACTION_TIMEOUT))
+            .request_with_timeout(
+                "fixture/finish",
+                json!({"failure":false}),
+                Some(AUDIT_ACTION_TIMEOUT),
+            )
             .await
             .unwrap();
         let _ = sending.await;
@@ -714,7 +764,11 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
         // 紧接着在 25ms 微窗内令本条引导 RPC 返回原生错误。
         runtime
             .client
-            .request_with_timeout("fixture/finish", json!({"failure":true}), Some(AUDIT_ACTION_TIMEOUT))
+            .request_with_timeout(
+                "fixture/finish",
+                json!({"failure":true}),
+                Some(AUDIT_ACTION_TIMEOUT),
+            )
             .await
             .unwrap();
         let outcome = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, sending)
@@ -723,7 +777,11 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
             .unwrap();
         assert!(outcome.is_err(), "微窗内原生拒绝必须准确返回错误而非假成功");
         let current = service.conversation("antigravity-audit").await.unwrap();
-        assert_eq!(current.remote_queue.messages.len(), 1, "被拒引导须保留在队列中");
+        assert_eq!(
+            current.remote_queue.messages.len(),
+            1,
+            "被拒引导须保留在队列中"
+        );
         assert!(
             current.turns[0]["items"].as_array().unwrap().is_empty(),
             "被拒引导不得插入正文"
@@ -798,7 +856,11 @@ async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order(
     // 让第 1 条引导的 prompt 返回 end_turn（被第 2 条顶替），第 2 条 prompt 继续在途。
     runtime
         .client
-        .request_with_timeout("fixture/finish", json!({"failure":false}), Some(AUDIT_ACTION_TIMEOUT))
+        .request_with_timeout(
+            "fixture/finish",
+            json!({"failure":false}),
+            Some(AUDIT_ACTION_TIMEOUT),
+        )
         .await
         .unwrap();
     let res2 = tokio::time::timeout(Duration::from_secs(2), sending2)
@@ -829,7 +891,10 @@ async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order(
 
     // 慢步骤落盘两条引导，后台晋升器按序原地晋升。
     {
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         writeln!(
             file,
             "{}",
@@ -885,11 +950,20 @@ async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order(
     // 结束第 2 条 prompt 收尾整轮。
     runtime
         .client
-        .request_with_timeout("fixture/finish", json!({"failure":false}), Some(AUDIT_ACTION_TIMEOUT))
+        .request_with_timeout(
+            "fixture/finish",
+            json!({"failure":false}),
+            Some(AUDIT_ACTION_TIMEOUT),
+        )
         .await
         .unwrap();
     tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while service.conversation("antigravity-audit").await.unwrap().active() {
+        while service
+            .conversation("antigravity-audit")
+            .await
+            .unwrap()
+            .active()
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -900,12 +974,17 @@ async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order(
     assert_eq!(final_items[0]["text"], "旧慢步骤输出");
     assert_eq!(final_items[1]["id"], "turn-1-steer-queued-1");
     assert_eq!(final_items[2]["id"], "turn-1-steer-queued-2");
-    assert!(final_items.iter().all(|i| i.get("pendingSteering").is_none()));
+    assert!(
+        final_items
+            .iter()
+            .all(|i| i.get("pendingSteering").is_none())
+    );
     runtime.client.close().await;
 }
 
 #[tokio::test]
-async fn steering_unmatchable_first_steer_does_not_block_subsequent_steer_and_syncs_before_next_stream() {
+async fn steering_unmatchable_first_steer_does_not_block_subsequent_steer_and_syncs_before_next_stream()
+ {
     use std::io::Write;
     let (_logs, _log_guard) = diagnostic_scope();
     let (_dir, service, auth, runtime, path) = fixture(false).await;
@@ -970,7 +1049,11 @@ async fn steering_unmatchable_first_steer_does_not_block_subsequent_steer_and_sy
     .unwrap();
     runtime
         .client
-        .request_with_timeout("fixture/finish", json!({"failure":false}), Some(AUDIT_ACTION_TIMEOUT))
+        .request_with_timeout(
+            "fixture/finish",
+            json!({"failure":false}),
+            Some(AUDIT_ACTION_TIMEOUT),
+        )
         .await
         .unwrap();
     let res2 = tokio::time::timeout(Duration::from_secs(2), sending2)
@@ -982,7 +1065,10 @@ async fn steering_unmatchable_first_steer_does_not_block_subsequent_steer_and_sy
 
     // 慢步骤落盘 q1（同文 Fallback）与 q2（Exact），不 sleep 直接连发 usage_update 与新步骤首帧正文。
     {
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         writeln!(
             file,
             "{}",
@@ -1024,21 +1110,39 @@ async fn steering_unmatchable_first_steer_does_not_block_subsequent_steer_and_sy
     let after_stream = service.conversation("antigravity-audit").await.unwrap();
     let items = after_stream.turns[0]["items"].as_array().unwrap();
     assert_eq!(items.len(), 5, "items={items:?}");
-    assert_eq!(items[1]["text"], "慢步骤旧回复", "新回复不得粘连进旧慢步骤气泡");
-    assert_eq!(items[1]["status"], "completed", "同步晋升前应先收口旧慢步骤进行中正文");
+    assert_eq!(
+        items[1]["text"], "慢步骤旧回复",
+        "新回复不得粘连进旧慢步骤气泡"
+    );
+    assert_eq!(
+        items[1]["status"], "completed",
+        "同步晋升前应先收口旧慢步骤进行中正文"
+    );
     assert_eq!(items[2]["id"], "turn-1-steer-queued-1");
     assert!(items[2].get("pendingSteering").is_none());
     assert_eq!(items[3]["id"], "turn-1-steer-queued-2");
     assert!(items[3].get("pendingSteering").is_none());
-    assert_eq!(items[4]["text"], "紧随落盘的新回复", "新回复必须排在两条已转正引导下方");
+    assert_eq!(
+        items[4]["text"], "紧随落盘的新回复",
+        "新回复必须排在两条已转正引导下方"
+    );
 
     runtime
         .client
-        .request_with_timeout("fixture/finish", json!({"failure":false}), Some(AUDIT_ACTION_TIMEOUT))
+        .request_with_timeout(
+            "fixture/finish",
+            json!({"failure":false}),
+            Some(AUDIT_ACTION_TIMEOUT),
+        )
         .await
         .unwrap();
     tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while service.conversation("antigravity-audit").await.unwrap().active() {
+        while service
+            .conversation("antigravity-audit")
+            .await
+            .unwrap()
+            .active()
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

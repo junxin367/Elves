@@ -44,8 +44,8 @@ fn unpack_payload(payload_path: &Path, output_dir: &Path) -> Result<(), String> 
     let payload_file = File::open(payload_path)
         .map_err(|err| format!("打开安装载荷失败（{}）：{err}", payload_path.display()))?;
     let reader = BufReader::with_capacity(1024 * 1024, payload_file);
-    let mut decoder = StreamingDecoder::new(reader)
-        .map_err(|err| format!("初始化 zstd 解码器失败：{err}"))?;
+    let mut decoder =
+        StreamingDecoder::new(reader).map_err(|err| format!("初始化 zstd 解码器失败：{err}"))?;
 
     let mut magic = [0u8; 8];
     read_exact_checked(&mut decoder, &mut magic, "载荷魔数")?;
@@ -87,9 +87,7 @@ fn unpack_payload(payload_path: &Path, output_dir: &Path) -> Result<(), String> 
                 .read(&mut buf[..chunk_len])
                 .map_err(|err| format!("解压 {name} 时读取失败：{err}"))?;
             if read == 0 {
-                return Err(format!(
-                    "解压 {name} 提前结束，缺少 {remaining} 字节"
-                ));
+                return Err(format!("解压 {name} 提前结束，缺少 {remaining} 字节"));
             }
             writer
                 .write_all(&buf[..read])

@@ -12,7 +12,10 @@ pub(super) fn git_marker_fingerprint(dir: &Path) -> Option<GitMarkerFingerprint>
     })
 }
 
-pub(super) fn verify_cached_workspace_root(cwd: &Path, entry: &WorkspaceRootCacheEntry) -> Option<PathBuf> {
+pub(super) fn verify_cached_workspace_root(
+    cwd: &Path,
+    entry: &WorkspaceRootCacheEntry,
+) -> Option<PathBuf> {
     let canonical_cwd = std::fs::canonicalize(cwd).ok()?;
     if canonical_cwd != entry.canonical_cwd {
         return None;
@@ -129,7 +132,8 @@ pub(crate) async fn resolve_workspace_root(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.retain(|_, existing| existing.loaded_at.elapsed() < WORKSPACE_ROOT_CACHE_TTL);
-        if guard.len() >= WORKSPACE_ROOT_CACHE_MAX_ENTRIES && !guard.contains_key(&cwd_for_cache)
+        if guard.len() >= WORKSPACE_ROOT_CACHE_MAX_ENTRIES
+            && !guard.contains_key(&cwd_for_cache)
             && let Some(oldest_key) = guard
                 .iter()
                 .min_by_key(|(_, value)| value.loaded_at)
@@ -294,7 +298,10 @@ impl WorkspaceRepositories {
         })
     }
 
-    pub(super) async fn listing(&self, authorization: &HarnessAuthorization) -> Result<Value, ApiError> {
+    pub(super) async fn listing(
+        &self,
+        authorization: &HarnessAuthorization,
+    ) -> Result<Value, ApiError> {
         let deadline = tokio::time::Instant::now() + REPOSITORY_LIST_TIMEOUT;
         // 用户要求并发上限为 6；仍保持目录顺序，响应版本和达到列表上限后的取舍保持稳定。
         let reads = self.paths.iter().cloned().map(|path| {
@@ -374,7 +381,10 @@ impl WorkspaceRepositories {
 }
 
 impl Repository {
-    pub(super) async fn discover(cwd: PathBuf, authorization: HarnessAuthorization) -> Result<Self, ApiError> {
+    pub(super) async fn discover(
+        cwd: PathBuf,
+        authorization: HarnessAuthorization,
+    ) -> Result<Self, ApiError> {
         authorization
             .check()
             .await
@@ -602,7 +612,11 @@ impl Repository {
         }))
     }
 
-    pub(super) async fn index_blob(&self, path: &str, conflict: bool) -> Result<Option<Blob>, ApiError> {
+    pub(super) async fn index_blob(
+        &self,
+        path: &str,
+        conflict: bool,
+    ) -> Result<Option<Blob>, ApiError> {
         let output = git(
             &self.root,
             &["ls-files", "--stage", "-z", "--", path],
@@ -772,13 +786,17 @@ impl Repository {
         .map_err(|_| ApiError::new(503, "无法读取工作目录文件"))?
     }
 
-    pub(super) async fn load_change_sides(&self, entry: &ChangeEntry) -> Result<ChangeSides, ApiError> {
+    pub(super) async fn load_change_sides(
+        &self,
+        entry: &ChangeEntry,
+    ) -> Result<ChangeSides, ApiError> {
         let old_path = entry.old_path.as_deref().unwrap_or(&entry.path);
         let conflict = entry.status == "U";
         let (before_blob, after_blob) = match entry.section.as_str() {
-            "staged" => {
-                tokio::try_join!(self.head_blob(old_path), self.index_blob(&entry.path, false))?
-            }
+            "staged" => tokio::try_join!(
+                self.head_blob(old_path),
+                self.index_blob(&entry.path, false)
+            )?,
             "unstaged" => (self.index_blob(old_path, conflict).await?, None),
             _ => (None, None),
         };
@@ -909,7 +927,11 @@ impl Repository {
         Ok(Some(entry))
     }
 
-    pub(super) async fn change_can_preview(&self, path: &str, section: &str) -> Result<bool, ApiError> {
+    pub(super) async fn change_can_preview(
+        &self,
+        path: &str,
+        section: &str,
+    ) -> Result<bool, ApiError> {
         let Some(entry) = self.snapshot_entry_for_preview(path, section).await? else {
             return Ok(false);
         };
@@ -982,7 +1004,8 @@ impl Repository {
                     if old_path != entry.path {
                         args.push(old_path);
                     }
-                    let output = git(&self.root, &args, MAX_DIFF_BYTES, &self.authorization).await?;
+                    let output =
+                        git(&self.root, &args, MAX_DIFF_BYTES, &self.authorization).await?;
                     if !output.success && !output.truncated {
                         return Err(ApiError::new(
                             409,
@@ -1211,7 +1234,11 @@ pub(super) async fn git(
 }
 
 #[cfg(test)]
-pub(super) async fn git_unchecked(cwd: &Path, args: &[&str], limit: usize) -> Result<GitOutput, ApiError> {
+pub(super) async fn git_unchecked(
+    cwd: &Path,
+    args: &[&str],
+    limit: usize,
+) -> Result<GitOutput, ApiError> {
     git_configured(cwd, args, limit, None, &[]).await
 }
 
@@ -1389,7 +1416,10 @@ pub(super) async fn git_safe_directory_config() -> Result<Vec<String>, ApiError>
     )
     .await?;
     if system.truncated {
-        return Err(ApiError::new(503, "Git 系统 safe.directory 配置超过读取上限"));
+        return Err(ApiError::new(
+            503,
+            "Git 系统 safe.directory 配置超过读取上限",
+        ));
     }
     let global = git_process_with_config_sources(
         &probe_dir,
@@ -1407,7 +1437,10 @@ pub(super) async fn git_safe_directory_config() -> Result<Vec<String>, ApiError>
     )
     .await?;
     if global.truncated {
-        return Err(ApiError::new(503, "Git 全局 safe.directory 配置超过读取上限"));
+        return Err(ApiError::new(
+            503,
+            "Git 全局 safe.directory 配置超过读取上限",
+        ));
     }
     let system_bytes = if system.success {
         system.bytes.as_slice()

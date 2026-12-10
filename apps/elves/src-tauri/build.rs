@@ -38,7 +38,8 @@ fn emit_desktop_build_number() {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let build_number_path = Path::new(&manifest_dir).join("../build-number.txt");
     println!("cargo:rerun-if-changed=../build-number.txt");
-    let raw = std::fs::read_to_string(&build_number_path).expect("read apps/elves/build-number.txt");
+    let raw =
+        std::fs::read_to_string(&build_number_path).expect("read apps/elves/build-number.txt");
     let parsed: u64 = raw
         .trim()
         .parse()
@@ -66,19 +67,20 @@ fn generate_bundled_tools_meta() {
     let manifest_text = std::str::from_utf8(&manifest_bytes).expect("utf8 tool-manifest.json");
     let manifest_sha256 = sha256_hex(&manifest_bytes);
 
-    for (label, path) in [("windows-x64/rg.exe", &rg_path), ("windows-x64/node_repl.exe", &node_path)] {
+    for (label, path) in [
+        ("windows-x64/rg.exe", &rg_path),
+        ("windows-x64/node_repl.exe", &node_path),
+    ] {
         let actual = sha256_hex(&std::fs::read(path).expect("read bundled tool"));
         assert!(
-            manifest_text
-                .to_ascii_lowercase()
-                .contains(&actual),
+            manifest_text.to_ascii_lowercase().contains(&actual),
             "内置工具 {label} 编译期 SHA-256 ({actual}) 与 tool-manifest.json 不匹配"
         );
     }
 
     let code = format!("const MANIFEST_SHA256: &str = {manifest_sha256:?};\n");
-    let target = Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR"))
-        .join("bundled_tools_meta.rs");
+    let target =
+        Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("bundled_tools_meta.rs");
     if std::fs::read(&target).ok().as_deref() != Some(code.as_bytes()) {
         std::fs::write(target, code).expect("write bundled_tools_meta.rs");
     }

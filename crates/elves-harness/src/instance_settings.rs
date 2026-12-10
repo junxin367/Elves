@@ -1,9 +1,12 @@
 //! 设置按实际实例隔离；仅修改明确支持的原生键，远程专属偏好不写入原生配置。
+use anyhow::Context;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use anyhow::Context;
-use std::{collections::{BTreeMap, BTreeSet}, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
 use axum::Json;
 use axum::extract::State;
@@ -15,21 +18,25 @@ use tokio::sync::Mutex;
 use super::permissions::{self, ConfigFile};
 use super::{ApiError, Device, HarnessAuthorization, WebState};
 
-#[path = "instance_settings_options.rs"]
-mod options;
 #[path = "instance_settings_api.rs"]
 mod api_config;
+#[path = "instance_settings_options.rs"]
+mod options;
 #[path = "instance_runtime.rs"]
 pub(crate) mod runtime;
 
 pub(crate) use api_config::is_claude_api_mode;
 pub(super) use api_config::{api_settings, api_settings_read_value};
 
-
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
-    let instances = value["instances"].as_object().context("实例偏好缺少实例目录")?;
+    let instances = value["instances"]
+        .as_object()
+        .context("实例偏好缺少实例目录")?;
     for (id, preferences) in instances {
-        anyhow::ensure!(!id.is_empty() && preferences.is_object(), "实例偏好身份或结构无效");
+        anyhow::ensure!(
+            !id.is_empty() && preferences.is_object(),
+            "实例偏好身份或结构无效"
+        );
         hidden_model_ids(&preferences["hiddenModelIds"])?;
     }
     Ok(())
@@ -69,7 +76,9 @@ const CLAUDE_BOOLEAN_OPTIONS: &[&str] = &[
 
 fn preferences(directory: &Path) -> Result<(Value, String), ApiError> {
     let database = crate::storage::Database::open(directory).map_err(super::authorization_error)?;
-    let stored = database.read(crate::storage::Domain::InstancePreferences).map_err(super::authorization_error)?;
+    let stored = database
+        .read(crate::storage::Domain::InstancePreferences)
+        .map_err(super::authorization_error)?;
     let revision = crate::storage::revision(stored.as_ref()).map_err(super::authorization_error)?;
     let value = stored.unwrap_or_else(|| json!({"instances":{}}));
     if !value.is_object() || !value["instances"].is_object() {
@@ -79,7 +88,9 @@ fn preferences(directory: &Path) -> Result<(Value, String), ApiError> {
 }
 
 /// 返回用户在「设置 → 会话实例」里已开启「禁用自动升级」的实例 ID 集合（用于 Antigravity 后台更新调度跳过）。
-pub(crate) fn disabled_auto_update_instances(directory: &Path) -> std::collections::HashSet<String> {
+pub(crate) fn disabled_auto_update_instances(
+    directory: &Path,
+) -> std::collections::HashSet<String> {
     let Ok((value, _)) = preferences(directory) else {
         return std::collections::HashSet::new();
     };
@@ -96,7 +107,10 @@ fn parse_disable_auto_update_pref(value: &Value) -> Result<bool, ApiError> {
     match value {
         Value::Null => Ok(false),
         Value::Bool(disabled) => Ok(*disabled),
-        _ => Err(ApiError::new(422, "禁用自动升级配置无效，请重新读取实例设置")),
+        _ => Err(ApiError::new(
+            422,
+            "禁用自动升级配置无效，请重新读取实例设置",
+        )),
     }
 }
 
@@ -121,16 +135,23 @@ fn hidden_model_ids(value: &Value) -> Result<Vec<String>, ApiError> {
     }
     // 单实例最多 512 个隐藏 ID；每项沿用原生模型字段的 200 字节上限，避免把配置全文误存为名单。
     let invalid = || ApiError::new(400, "模型隐藏名单需为不重复的模型 ID 列表，最多 512 项");
-    let rows = value.as_array().filter(|rows| rows.len() <= 512).ok_or_else(invalid)?;
+    let rows = value
+        .as_array()
+        .filter(|rows| rows.len() <= 512)
+        .ok_or_else(invalid)?;
     let mut seen = BTreeSet::new();
-    rows.iter().map(|row| {
-        let id = row.as_str().filter(|id| !id.is_empty() && id.len() <= 200
-            && !id.chars().any(char::is_control)).ok_or_else(invalid)?;
-        if !seen.insert(id) {
-            return Err(invalid());
-        }
-        Ok(id.to_owned())
-    }).collect()
+    rows.iter()
+        .map(|row| {
+            let id = row
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control))
+                .ok_or_else(invalid)?;
+            if !seen.insert(id) {
+                return Err(invalid());
+            }
+            Ok(id.to_owned())
+        })
+        .collect()
 }
 
 fn apply_hidden_model_visibility(catalog: &mut Value, hidden: &[String]) {
@@ -138,9 +159,11 @@ fn apply_hidden_model_visibility(catalog: &mut Value, hidden: &[String]) {
     // 仅在返回视图上叠加 hiddenByInstance，保留原生完整目录及能力，隐藏不能改变已有会话的执行模型。
     if let Some(rows) = catalog["data"].as_array_mut() {
         for row in rows {
-            row["hiddenByInstance"] = json!(row["model"]
-                .as_str()
-                .is_some_and(|id| hidden.iter().any(|hidden| hidden == id)));
+            row["hiddenByInstance"] = json!(
+                row["model"]
+                    .as_str()
+                    .is_some_and(|id| hidden.iter().any(|hidden| hidden == id))
+            );
         }
     }
 }
@@ -252,7 +275,9 @@ pub(super) fn antigravity_permission_view(
     let value = &preference["instances"][instance]["defaultPermissionMode"];
     let mode = match value {
         Value::Null => String::new(),
-        Value::String(s) if s.is_empty() || permissions::ANTIGRAVITY_MODES.contains(&s.as_str()) => {
+        Value::String(s)
+            if s.is_empty() || permissions::ANTIGRAVITY_MODES.contains(&s.as_str()) =>
+        {
             s.clone()
         }
         _ => {
@@ -317,10 +342,18 @@ fn validate_hidden_model_selection(
     previous: &[String],
     catalog: Option<&Value>,
 ) -> Result<(), ApiError> {
-    if ids.iter().any(|id| !previous.contains(id) && !catalog.is_some_and(|catalog| {
-        catalog["data"].as_array().is_some_and(|rows| rows.iter().any(|row| row["model"] == id.as_str()))
-    })) {
-        return Err(ApiError::new(409, "待隐藏模型已不在当前实例目录中，请重新读取；恢复显示不受影响"));
+    if ids.iter().any(|id| {
+        !previous.contains(id)
+            && !catalog.is_some_and(|catalog| {
+                catalog["data"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row["model"] == id.as_str()))
+            })
+    }) {
+        return Err(ApiError::new(
+            409,
+            "待隐藏模型已不在当前实例目录中，请重新读取；恢复显示不受影响",
+        ));
     }
     Ok(())
 }
@@ -466,8 +499,14 @@ fn read_codex_catalog_entries(codex_home: &Path, config: &Value) -> Vec<(String,
             let base = entry["context_window"]
                 .as_u64()
                 .filter(|&value| value > 0)
-                .or_else(|| entry["max_context_window"].as_u64().filter(|&value| value > 0));
-            let max_window = entry["max_context_window"].as_u64().filter(|&value| value > 0);
+                .or_else(|| {
+                    entry["max_context_window"]
+                        .as_u64()
+                        .filter(|&value| value > 0)
+                });
+            let max_window = entry["max_context_window"]
+                .as_u64()
+                .filter(|&value| value > 0);
             // 与 openai/codex models-manager `with_config_overrides` 保持一致：model_context_window 不超过模型 max_context_window。
             let resolved = match override_window {
                 Some(cfg) => Some(max_window.map_or(cfg, |max| cfg.min(max))),
@@ -513,9 +552,11 @@ pub(super) fn codex_model_context_window(
     model: Option<&str>,
 ) -> Option<u64> {
     let effective = config.get("config").unwrap_or(config);
-    let target = model
-        .filter(|value| !value.is_empty())
-        .or_else(|| effective["model"].as_str().filter(|value| !value.is_empty()));
+    let target = model.filter(|value| !value.is_empty()).or_else(|| {
+        effective["model"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+    });
     let entries = read_codex_catalog_entries(codex_home, effective);
     if let Some(target) = target {
         if let Some((_, window)) = entries
@@ -598,7 +639,8 @@ pub(super) fn antigravity_context_window_map(
             if !id.starts_with("antigravity:") {
                 continue;
             }
-            if let Ok(Some(window)) = validate_context_window("antigravity", &entry["contextWindow"])
+            if let Ok(Some(window)) =
+                validate_context_window("antigravity", &entry["contextWindow"])
             {
                 map.insert(id.clone(), window);
             }
@@ -720,10 +762,7 @@ fn validate_prompt_cache_ttl(value: &Value) -> Result<Option<&'static str>, ApiE
     }
 }
 
-fn codex_context_window_row(
-    document: &Value,
-    adapter_read_only: bool,
-) -> (Value, Value) {
+fn codex_context_window_row(document: &Value, adapter_read_only: bool) -> (Value, Value) {
     // 用户要求 Codex 上下文大小设置页只读取 config.toml 的 model_context_window，不从模型目录猜单一模型数值；
     // 三端未配置时输入框一律留空（placeholder 为「原生默认」），左侧统一展示「原生默认（随模型）」。
     let raw = &document["model_context_window"];
@@ -891,7 +930,9 @@ fn claude_prompt_cache_ttl_row(document: &Value) -> (Value, Value) {
         (
             Value::Null,
             true,
-            json!("原配置中的 CLAUDE_CODE_PROMPT_CACHE_TTL 取值无效，请在原生配置中核对；未覆盖原文件。"),
+            json!(
+                "原配置中的 CLAUDE_CODE_PROMPT_CACHE_TTL 取值无效，请在原生配置中核对；未覆盖原文件。"
+            ),
             true,
         )
     };
@@ -1305,11 +1346,17 @@ async fn save_preference(
         .await
         .map_err(super::authorization_error)?;
     permit
-        .commit(|| crate::storage::Database::open(directory)?.write_checked(
-            crate::storage::Domain::InstancePreferences, document, Some(expected.into())))
+        .commit(|| {
+            crate::storage::Database::open(directory)?.write_checked(
+                crate::storage::Domain::InstancePreferences,
+                document,
+                Some(expected.into()),
+            )
+        })
         .map_err(super::authorization_error)?;
     // 同步镜像当前激活接入方案的独立偏好（隐藏模型、上下文大小、自动压缩阈值等），方便后续多账号/API 切换零丢失。
-    let _ = crate::account_profile::sync_active_profile_preference(directory, instance, &updated_entry);
+    let _ =
+        crate::account_profile::sync_active_profile_preference(directory, instance, &updated_entry);
     Ok(())
 }
 
@@ -1416,8 +1463,7 @@ pub(super) fn native_document(backend: &str, text: &str) -> Result<Value, ApiErr
     }
 }
 
-const CLAUDE_SKILL_OVERRIDE_STATES: &[&str] =
-    &["on", "name-only", "user-invocable-only", "off"];
+const CLAUDE_SKILL_OVERRIDE_STATES: &[&str] = &["on", "name-only", "user-invocable-only", "off"];
 
 fn claude_skill_name(id: &str) -> Option<&str> {
     let name = id.strip_prefix("claude-skill:")?;
@@ -1429,23 +1475,20 @@ fn claude_skill_name(id: &str) -> Option<&str> {
     .then_some(name)
 }
 
-fn claude_skill_override_state<'a>(
-    document: &'a Value,
-    name: &str,
-) -> Result<&'a str, ApiError> {
+fn claude_skill_override_state<'a>(document: &'a Value, name: &str) -> Result<&'a str, ApiError> {
     let overrides = &document["skillOverrides"];
     if overrides.is_null() {
         return Ok("on");
     }
-    let overrides = overrides.as_object().ok_or_else(|| {
-        ApiError::new(422, "Claude skillOverrides 配置格式无效，未覆盖原文件")
-    })?;
+    let overrides = overrides
+        .as_object()
+        .ok_or_else(|| ApiError::new(422, "Claude skillOverrides 配置格式无效，未覆盖原文件"))?;
     let Some(value) = overrides.get(name) else {
         return Ok("on");
     };
-    let state = value.as_str().filter(|state| {
-        CLAUDE_SKILL_OVERRIDE_STATES.contains(state)
-    });
+    let state = value
+        .as_str()
+        .filter(|state| CLAUDE_SKILL_OVERRIDE_STATES.contains(state));
     state.ok_or_else(|| ApiError::new(422, "Claude Skill 覆盖状态无效，未覆盖原文件"))
 }
 
@@ -1543,11 +1586,18 @@ fn optional_bool(value: &Value) -> Result<Value, ApiError> {
 pub(super) fn apply_codex_compaction_default(config: &Value, params: &mut Value) {
     // 用户指定 Codex 默认压缩提示词沿用旧管理器；显式原生提示词或文件配置继续优先，不能改写代理全局设置。
     // 文件路径可能只出现在原生配置层，不能因顶层序列化没有该字段就覆盖用户的提示词文件。
-    let native_override = |value: &Value| !value["compact_prompt"].is_null()
-        || value["experimental_compact_prompt_file"].as_str().is_some_and(|path| !path.is_empty());
+    let native_override = |value: &Value| {
+        !value["compact_prompt"].is_null()
+            || value["experimental_compact_prompt_file"]
+                .as_str()
+                .is_some_and(|path| !path.is_empty())
+    };
     let effective = config.get("config").unwrap_or(config);
     if native_override(effective)
-        || config["layers"].as_array().into_iter().flatten()
+        || config["layers"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .any(|layer| native_override(&layer["config"]))
     {
         return;
@@ -1556,8 +1606,7 @@ pub(super) fn apply_codex_compaction_default(config: &Value, params: &mut Value)
         params["config"] = json!({});
     }
     if params["config"]["compact_prompt"].is_null() {
-        params["config"]["compact_prompt"] =
-            json!(elves_core::assets::DEFAULT_COMPACTION_PROMPT);
+        params["config"]["compact_prompt"] = json!(elves_core::assets::DEFAULT_COMPACTION_PROMPT);
     }
 }
 
@@ -1577,7 +1626,10 @@ fn general_view(backend: &str, document: &Value) -> Result<Value, ApiError> {
         let disable_external = optional_bool(&document["memories"]["disable_on_external_context"])?;
         let legacy_no_tools =
             optional_bool(&document["memories"]["no_memories_if_mcp_or_web_search"])?;
-        let memories_allow_tools = match disable_external.as_bool().or_else(|| legacy_no_tools.as_bool()) {
+        let memories_allow_tools = match disable_external
+            .as_bool()
+            .or_else(|| legacy_no_tools.as_bool())
+        {
             Some(disabled) => json!(!disabled),
             None => json!(true),
         };
@@ -1670,7 +1722,11 @@ fn updated_native(
             if section == "general" && key == "contextWindow" {
                 let window = validate_context_window("codex", value)?;
                 let replacement = window.map(|tokens| toml_edit::Value::from(tokens as i64));
-                set_toml(document.as_item_mut(), &["model_context_window"], replacement)?;
+                set_toml(
+                    document.as_item_mut(),
+                    &["model_context_window"],
+                    replacement,
+                )?;
                 continue;
             }
             if section == "general" && key == "disableAutoUpdate" {
@@ -2148,9 +2204,16 @@ async fn settings_capabilities(
         && instance == "codex:local"
         && ["general", "models"].contains(&section)
     {
-        match state.controller.harness.settings_features(force_reload).await {
+        match state
+            .controller
+            .harness
+            .settings_features(force_reload)
+            .await
+        {
             Ok(value) => native_features = value,
-            Err(_) => capability_error = "所选 Codex 原生引擎未成功返回特性目录，压缩本地聊天历史暂不可修改，请重新读取。".into(),
+            Err(_) => capability_error =
+                "所选 Codex 原生引擎未成功返回特性目录，压缩本地聊天历史暂不可修改，请重新读取。"
+                    .into(),
         }
     }
     (capabilities, native_features, capability_error)
@@ -2209,7 +2272,8 @@ async fn antigravity_settings(
             if failure.is_backend_auth_required() {
                 catalog_unauthenticated = true;
             }
-            capability_error = format!("无法读取当前 Antigravity 实例模型目录：{}", failure.message);
+            capability_error =
+                format!("无法读取当前 Antigravity 实例模型目录：{}", failure.message);
             None
         }
         Some(Err(failure)) => return Err(failure),
@@ -2244,9 +2308,7 @@ async fn antigravity_settings(
                         instance,
                         "hiddenModelIds",
                         &json!(ids),
-                        payload["expectedPreferenceRevision"]
-                            .as_str()
-                            .unwrap_or(""),
+                        payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
                         authorization,
                     )
                     .await?;
@@ -2254,15 +2316,16 @@ async fn antigravity_settings(
                     if section != "general" || changes.len() != 1 {
                         return Err(ApiError::new(400, "上下文大小需要单独保存"));
                     }
-                    let version = version_tuple
-                        .as_ref()
-                        .ok_or_else(|| ApiError::new(409, "当前 Antigravity 实例不支持上下文大小"))?;
+                    let version = version_tuple.as_ref().ok_or_else(|| {
+                        ApiError::new(409, "当前 Antigravity 实例不支持上下文大小")
+                    })?;
                     let (blocked, reason) =
                         antigravity_auto_compact_version_gate(version, "上下文大小");
                     if blocked {
                         return Err(ApiError::new(
                             409,
-                            reason.unwrap_or_else(|| "当前 Antigravity 实例不支持上下文大小".into()),
+                            reason
+                                .unwrap_or_else(|| "当前 Antigravity 实例不支持上下文大小".into()),
                         ));
                     }
                     validate_context_window("antigravity", &changes["contextWindow"])?;
@@ -2271,9 +2334,7 @@ async fn antigravity_settings(
                         instance,
                         "contextWindow",
                         &changes["contextWindow"],
-                        payload["expectedPreferenceRevision"]
-                            .as_str()
-                            .unwrap_or(""),
+                        payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
                         authorization,
                     )
                     .await?;
@@ -2281,15 +2342,17 @@ async fn antigravity_settings(
                     if section != "general" || changes.len() != 1 {
                         return Err(ApiError::new(400, "自动压缩阈值需要单独保存"));
                     }
-                    let version = version_tuple
-                        .as_ref()
-                        .ok_or_else(|| ApiError::new(409, "当前 Antigravity 实例不支持自动压缩阈值"))?;
+                    let version = version_tuple.as_ref().ok_or_else(|| {
+                        ApiError::new(409, "当前 Antigravity 实例不支持自动压缩阈值")
+                    })?;
                     let (blocked, reason) =
                         antigravity_auto_compact_version_gate(version, "自动压缩阈值");
                     if blocked {
                         return Err(ApiError::new(
                             409,
-                            reason.unwrap_or_else(|| "当前 Antigravity 实例不支持自动压缩阈值".into()),
+                            reason.unwrap_or_else(|| {
+                                "当前 Antigravity 实例不支持自动压缩阈值".into()
+                            }),
                         ));
                     }
                     validate_auto_compact_percent("antigravity", &changes["autoCompactPercent"])?;
@@ -2298,9 +2361,7 @@ async fn antigravity_settings(
                         instance,
                         "autoCompactPercent",
                         &changes["autoCompactPercent"],
-                        payload["expectedPreferenceRevision"]
-                            .as_str()
-                            .unwrap_or(""),
+                        payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
                         authorization,
                     )
                     .await?;
@@ -2316,9 +2377,7 @@ async fn antigravity_settings(
                         instance,
                         "compactionModelEnabled",
                         &json!(enabled),
-                        payload["expectedPreferenceRevision"]
-                            .as_str()
-                            .unwrap_or(""),
+                        payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
                         authorization,
                     )
                     .await?;
@@ -2334,9 +2393,7 @@ async fn antigravity_settings(
                         instance,
                         "compactionModel",
                         &stored,
-                        payload["expectedPreferenceRevision"]
-                            .as_str()
-                            .unwrap_or(""),
+                        payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
                         authorization,
                     )
                     .await?;
@@ -2351,9 +2408,7 @@ async fn antigravity_settings(
                         instance,
                         "compactionModelMode",
                         &json!(mode.as_str()),
-                        payload["expectedPreferenceRevision"]
-                            .as_str()
-                            .unwrap_or(""),
+                        payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
                         authorization,
                     )
                     .await?;
@@ -2370,14 +2425,15 @@ async fn antigravity_settings(
                         instance,
                         "disableAutoUpdate",
                         &json!(disabled),
-                        payload["expectedPreferenceRevision"]
-                            .as_str()
-                            .unwrap_or(""),
+                        payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
                         authorization,
                     )
                     .await?;
                 } else if changes.contains_key("persistentSideThreads") {
-                    if section != "general" || changes.len() != 1 || !changes["persistentSideThreads"].is_boolean() {
+                    if section != "general"
+                        || changes.len() != 1
+                        || !changes["persistentSideThreads"].is_boolean()
+                    {
                         return Err(ApiError::new(400, "持久侧边开关需要单独保存布尔值"));
                     }
                     if changes["persistentSideThreads"] == true {
@@ -2385,7 +2441,9 @@ async fn antigravity_settings(
                             .as_ref()
                             .and_then(|c| c["nativeCapabilities"]["side"].as_bool())
                             .or(match target.antigravity_config.as_ref() {
-                                Some(cfg) => state.controller.antigravity.cached_side_support(cfg).await,
+                                Some(cfg) => {
+                                    state.controller.antigravity.cached_side_support(cfg).await
+                                }
                                 None => None,
                             });
                         if side_supported == Some(false) {
@@ -2401,9 +2459,7 @@ async fn antigravity_settings(
                         instance,
                         "persistentSideThreads",
                         &changes["persistentSideThreads"],
-                        payload["expectedPreferenceRevision"]
-                            .as_str()
-                            .unwrap_or(""),
+                        payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
                         authorization,
                     )
                     .await?;
@@ -2699,7 +2755,9 @@ async fn settings_inner(
     let operation = payload["operation"].as_str().unwrap_or("read");
     let write = match operation {
         "read" => false,
-        "save" | "resetMemories" | "checkUpdate" | "upgrade" | "install" | "login" | "logout" => true,
+        "save" | "resetMemories" | "checkUpdate" | "upgrade" | "install" | "login" | "logout" => {
+            true
+        }
         _ => return Err(ApiError::new(400, "实例设置操作无效")),
     };
     if write && read_only_channel {
@@ -2746,9 +2804,8 @@ async fn settings_inner(
         if !environment.distribution.is_empty() {
             return Err(ApiError::new(400, "一键安装仅支持本机默认实例"));
         }
-        let exec =
-            runtime::execute_local_install(state, &target.backend, instance, &authorization)
-                .await?;
+        let exec = runtime::execute_local_install(state, &target.backend, instance, &authorization)
+            .await?;
         if exec.installed {
             force_reload = true;
             environments = super::preferences::detect(&state.controller.state_dir, true).await;
@@ -2775,7 +2832,10 @@ async fn settings_inner(
                 "该实例尚未安装，请先在「会话实例」页完成安装",
             ));
         }
-        if matches!(operation, "save" | "resetMemories" | "checkUpdate" | "upgrade" | "login" | "logout") {
+        if matches!(
+            operation,
+            "save" | "resetMemories" | "checkUpdate" | "upgrade" | "login" | "logout"
+        ) {
             return Err(ApiError::new(409, "该实例尚未安装，请先安装后再进行此操作"));
         }
         // 未安装实例仅返回运行时与安装视图，跳过读取/解析可能损坏或残留的原生配置文件，避免阻断一键安装。
@@ -2975,14 +3035,9 @@ async fn settings_inner(
         if section != "general" {
             return Err(ApiError::new(400, "手动升级仅在实例常规页支持"));
         }
-        let exec = runtime::execute_manual_upgrade(
-            state,
-            &target,
-            &environment,
-            instance,
-            &authorization,
-        )
-        .await?;
+        let exec =
+            runtime::execute_manual_upgrade(state, &target, &environment, instance, &authorization)
+                .await?;
         if exec.upgraded || (exec.ok && !exec.up_to_date) {
             force_reload = true;
             state
@@ -3001,79 +3056,80 @@ async fn settings_inner(
         }));
     }
     // 模型默认值并入会话实例，读取和保存共用当前实例及同一原生配置版本；models 仅保留兼容入口。
-    let model_settings = target.installed && matches!(section, "general" | "models") && !adapter_read_only;
+    let model_settings =
+        target.installed && matches!(section, "general" | "models") && !adapter_read_only;
     let directory = &state.controller.state_dir;
     let mutates_config = matches!(operation, "save" | "resetMemories");
     // 用户要求设置操作减少等待：能力、目录与版本探测独立并行准备，普通读取/非模型保存复用缓存。
     // 只有用户明确重新读取或刚升级/安装成功时强制刷新；未安装实例跳过能力与模型目录探测，避免无意义报错。
-    let ((capabilities, native_features, mut capability_error), catalog_result, probed_runtime) =
-        tokio::join!(
-            async {
-                if target.installed {
-                    settings_capabilities(state, &target, instance, section, force_reload).await
-                } else {
-                    (json!({}), json!({}), String::new())
+    let ((capabilities, native_features, mut capability_error), catalog_result, probed_runtime) = tokio::join!(
+        async {
+            if target.installed {
+                settings_capabilities(state, &target, instance, section, force_reload).await
+            } else {
+                (json!({}), json!({}), String::new())
+            }
+        },
+        async {
+            if model_settings {
+                Some(model_catalog(state, instance, &authorization, force_reload).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if section != "general" {
+                return None;
+            }
+            if !target.installed {
+                return Some(runtime::ProbedRuntime {
+                    path: String::new(),
+                    version: None,
+                    version_error: String::new(),
+                });
+            }
+            match target.backend.as_str() {
+                "codex" if !adapter_read_only => {
+                    let fallback_exec = environment
+                        .executables
+                        .get("codex")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    Some(runtime::probe_local_codex_runtime(fallback_exec, force_reload).await)
                 }
-            },
-            async {
-                if model_settings {
-                    Some(model_catalog(state, instance, &authorization, force_reload).await)
-                } else {
-                    None
-                }
-            },
-            async {
-                if section != "general" {
-                    return None;
-                }
-                if !target.installed {
-                    return Some(runtime::ProbedRuntime {
-                        path: String::new(),
-                        version: None,
-                        version_error: String::new(),
-                    });
-                }
-                match target.backend.as_str() {
-                    "codex" if !adapter_read_only => {
-                        let fallback_exec = environment
-                            .executables
-                            .get("codex")
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        Some(runtime::probe_local_codex_runtime(fallback_exec, force_reload).await)
-                    }
-                    "codex" => Some(runtime::ProbedRuntime {
-                        path: environment
-                            .executables
-                            .get("codex")
-                            .cloned()
-                            .unwrap_or_default(),
-                        version: None,
-                        version_error: String::new(),
-                    }),
-                    "claude" => match target.claude_config.as_ref() {
-                        Some(config) => match runtime::probe_claude_version(config, force_reload).await {
-                            Ok(version) => Some(runtime::ProbedRuntime {
-                                path: config.executable.clone(),
-                                version: Some(version),
-                                version_error: String::new(),
-                            }),
-                            Err(err) => Some(runtime::ProbedRuntime {
-                                path: config.executable.clone(),
-                                version: None,
-                                version_error: err,
-                            }),
-                        },
-                        None => Some(runtime::ProbedRuntime {
-                            path: String::new(),
+                "codex" => Some(runtime::ProbedRuntime {
+                    path: environment
+                        .executables
+                        .get("codex")
+                        .cloned()
+                        .unwrap_or_default(),
+                    version: None,
+                    version_error: String::new(),
+                }),
+                "claude" => match target.claude_config.as_ref() {
+                    Some(config) => match runtime::probe_claude_version(config, force_reload).await
+                    {
+                        Ok(version) => Some(runtime::ProbedRuntime {
+                            path: config.executable.clone(),
+                            version: Some(version),
+                            version_error: String::new(),
+                        }),
+                        Err(err) => Some(runtime::ProbedRuntime {
+                            path: config.executable.clone(),
                             version: None,
-                            version_error: "未检测到 Claude CLI 可执行文件".into(),
+                            version_error: err,
                         }),
                     },
-                    _ => None,
-                }
+                    None => Some(runtime::ProbedRuntime {
+                        path: String::new(),
+                        version: None,
+                        version_error: "未检测到 Claude CLI 可执行文件".into(),
+                    }),
+                },
+                _ => None,
             }
-        );
+        }
+    );
     let mut catalog = match catalog_result {
         Some(result) => match result {
             Ok(value) => Some(value),
@@ -3082,7 +3138,8 @@ async fn settings_inner(
                 if !capability_error.is_empty() {
                     capability_error.push(' ');
                 }
-                capability_error.push_str(&format!("无法读取当前实例模型目录：{}", failure.message));
+                capability_error
+                    .push_str(&format!("无法读取当前实例模型目录：{}", failure.message));
                 None
             }
             Err(failure) => return Err(failure),
@@ -3124,17 +3181,28 @@ async fn settings_inner(
         )?;
         if changes.contains_key("hiddenModelIds") {
             // 用户要求所有会话实例统一支持显示模型；写入只保存在 Elves 实例偏好，不修改 Codex/Claude 原生配置文件。
-            if !matches!(section, "general" | "models") || changes.len() != 1
+            if !matches!(section, "general" | "models")
+                || changes.len() != 1
                 || !changes["hiddenModelIds"].is_array()
             {
-                return Err(ApiError::new(400, "模型显示设置仅支持单独修改当前实例的隐藏名单"));
+                return Err(ApiError::new(
+                    400,
+                    "模型显示设置仅支持单独修改当前实例的隐藏名单",
+                ));
             }
             let ids = hidden_model_ids(&changes["hiddenModelIds"])?;
             let (preference, _) = preferences(directory)?;
             let previous = hidden_model_ids(&preference["instances"][instance]["hiddenModelIds"])?;
             validate_hidden_model_selection(&ids, &previous, catalog.as_ref())?;
-            save_preference(directory, instance, "hiddenModelIds", &json!(ids),
-                payload["expectedPreferenceRevision"].as_str().unwrap_or(""), &authorization).await?;
+            save_preference(
+                directory,
+                instance,
+                "hiddenModelIds",
+                &json!(ids),
+                payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
+                &authorization,
+            )
+            .await?;
         } else if changes.contains_key("remoteCompactionV2") && target.backend == "codex" {
             if section != "general" || changes.len() != 1 {
                 return Err(ApiError::new(400, "Remote Compaction V2 开关需要单独保存"));
@@ -3178,19 +3246,35 @@ async fn settings_inner(
                 codex_home, enabled,
             );
         } else if changes.contains_key("persistentSideThreads") {
-            if section != "general" || target.backend != "codex" || changes.len() != 1
+            if section != "general"
+                || target.backend != "codex"
+                || changes.len() != 1
                 || !changes["persistentSideThreads"].is_boolean()
             {
                 return Err(ApiError::new(400, "持久侧边开关需要单独保存布尔值"));
             }
             if changes["persistentSideThreads"] == true {
-                state.controller.harness.require_persistent_sides().await
+                state
+                    .controller
+                    .harness
+                    .require_persistent_sides()
+                    .await
                     .map_err(super::authorization_error)?;
             }
-            save_preference(directory, instance, "persistentSideThreads", &changes["persistentSideThreads"],
-                payload["expectedPreferenceRevision"].as_str().unwrap_or(""), &authorization).await?;
+            save_preference(
+                directory,
+                instance,
+                "persistentSideThreads",
+                &changes["persistentSideThreads"],
+                payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
+                &authorization,
+            )
+            .await?;
         } else if changes.contains_key("ultraReasoningEnabled") {
-            if !matches!(section, "general" | "models") || target.backend != "codex" || changes.len() != 1 {
+            if !matches!(section, "general" | "models")
+                || target.backend != "codex"
+                || changes.len() != 1
+            {
                 return Err(ApiError::new(400, "Ultra 开关需要单独保存"));
             }
             let value = &changes["ultraReasoningEnabled"];
@@ -3218,9 +3302,7 @@ async fn settings_inner(
                 instance,
                 "compactionModelEnabled",
                 &json!(enabled),
-                payload["expectedPreferenceRevision"]
-                    .as_str()
-                    .unwrap_or(""),
+                payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
                 &authorization,
             )
             .await?;
@@ -3236,9 +3318,7 @@ async fn settings_inner(
                 instance,
                 "compactionModel",
                 &stored,
-                payload["expectedPreferenceRevision"]
-                    .as_str()
-                    .unwrap_or(""),
+                payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
                 &authorization,
             )
             .await?;
@@ -3253,9 +3333,7 @@ async fn settings_inner(
                 instance,
                 "compactionModelMode",
                 &json!(mode.as_str()),
-                payload["expectedPreferenceRevision"]
-                    .as_str()
-                    .unwrap_or(""),
+                payload["expectedPreferenceRevision"].as_str().unwrap_or(""),
                 &authorization,
             )
             .await?;
@@ -3264,9 +3342,7 @@ async fn settings_inner(
                 return Err(ApiError::new(400, "自动压缩阈值需要单独保存"));
             }
             validate_auto_compact_percent("codex", &changes["autoCompactPercent"])?;
-            let expected_pref = payload["expectedPreferenceRevision"]
-                .as_str()
-                .unwrap_or("");
+            let expected_pref = payload["expectedPreferenceRevision"].as_str().unwrap_or("");
             let (_, current_pref_revision) = preferences(directory)?;
             if current_pref_revision != expected_pref {
                 return Err(ApiError::new(409, "实例偏好已变化，请重新读取后再保存"));
@@ -3331,10 +3407,11 @@ async fn settings_inner(
                 &authorization,
             )
             .await?;
-            state
-                .controller
-                .shared_settings
-                .instance_settings_changed(&state.controller, instance, &payload["settings"]);
+            state.controller.shared_settings.instance_settings_changed(
+                &state.controller,
+                instance,
+                &payload["settings"],
+            );
         } else if changes.contains_key("skill") {
             if section != "skills"
                 || target.backend != "codex"
@@ -3352,10 +3429,11 @@ async fn settings_inner(
                 .settings_skills(&target.home, Some(&changes["skill"]), &authorization)
                 .await
                 .map_err(super::authorization_error)?;
-            state
-                .controller
-                .shared_settings
-                .instance_settings_changed(&state.controller, instance, &payload["settings"]);
+            state.controller.shared_settings.instance_settings_changed(
+                &state.controller,
+                instance,
+                &payload["settings"],
+            );
         } else {
             if changes.contains_key("promptSuggestionEnabled")
                 && capabilities["promptSuggestions"] != true
@@ -3372,14 +3450,17 @@ async fn settings_inner(
             || changes.contains_key("compactionModelMode")
             || changes.contains_key("hiddenModelIds")
         {
-            state
-                .controller
-                .shared_settings
-                .instance_settings_changed(&state.controller, instance, &payload["settings"]);
+            state.controller.shared_settings.instance_settings_changed(
+                &state.controller,
+                instance,
+                &payload["settings"],
+            );
         }
         updated = true;
     }
-    if updated && model_settings && catalog.is_some()
+    if updated
+        && model_settings
+        && catalog.is_some()
         && payload["settings"].get("ultraReasoningEnabled").is_some()
     {
         catalog = Some(model_catalog(&state, instance, &authorization, true).await?);
@@ -3407,7 +3488,8 @@ async fn settings_inner(
     }
     if model_settings {
         values["hiddenModelIds"] = json!(hidden_model_ids(
-            &preference["instances"][instance]["hiddenModelIds"])?);
+            &preference["instances"][instance]["hiddenModelIds"]
+        )?);
     }
     let mut extra_settings = if target.installed {
         options::append_view(
@@ -3425,30 +3507,32 @@ async fn settings_inner(
         Vec::new()
     };
     if section == "general" && target.installed {
-        let ((context_value, context_row), (compact_value, compact_row), (cache_ttl_value, cache_ttl_row)) =
-            if target.backend == "codex" {
-                let ctx = codex_context_window_row(&document, adapter_read_only);
-                let cmp = codex_auto_compact_row(
-                    &preference["instances"][instance]["autoCompactPercent"],
-                    adapter_read_only,
-                )?;
-                let ttl = (Value::Null, unsupported_prompt_cache_ttl_row(""));
-                (ctx, cmp, ttl)
-            } else {
-                (
-                    claude_context_window_row(&document),
-                    claude_auto_compact_row(&document),
-                    claude_prompt_cache_ttl_row(&document),
-                )
-            };
+        let (
+            (context_value, context_row),
+            (compact_value, compact_row),
+            (cache_ttl_value, cache_ttl_row),
+        ) = if target.backend == "codex" {
+            let ctx = codex_context_window_row(&document, adapter_read_only);
+            let cmp = codex_auto_compact_row(
+                &preference["instances"][instance]["autoCompactPercent"],
+                adapter_read_only,
+            )?;
+            let ttl = (Value::Null, unsupported_prompt_cache_ttl_row(""));
+            (ctx, cmp, ttl)
+        } else {
+            (
+                claude_context_window_row(&document),
+                claude_auto_compact_row(&document),
+                claude_prompt_cache_ttl_row(&document),
+            )
+        };
         let comp_enabled = parse_compaction_model_enabled(
             &preference["instances"][instance]["compactionModelEnabled"],
         )?;
         let comp_model =
             parse_compaction_model(&preference["instances"][instance]["compactionModel"])?;
-        let comp_mode = parse_compaction_model_mode(
-            &preference["instances"][instance]["compactionModelMode"],
-        )?;
+        let comp_mode =
+            parse_compaction_model_mode(&preference["instances"][instance]["compactionModelMode"])?;
         values["contextWindow"] = context_value;
         values["autoCompactPercent"] = compact_value;
         values["promptCacheTtl"] = cache_ttl_value;
@@ -3461,14 +3545,20 @@ async fn settings_inner(
             comp_model.as_deref(),
             comp_mode,
             adapter_read_only,
-            adapter_read_only
-                .then(|| "该 Codex 实例的独立执行适配器尚未接入，手动压缩模型仅供查看。".to_owned()),
+            adapter_read_only.then(|| {
+                "该 Codex 实例的独立执行适配器尚未接入，手动压缩模型仅供查看。".to_owned()
+            }),
         );
         let (mut cache_rows, other_rows): (Vec<Value>, Vec<Value>) = extra_settings
             .into_iter()
             .partition(|row| row["group"] == "缓存与压缩");
         // 缓存与压缩 5 项顺序统一：上下文大小 → 自动压缩阈值 → 缓存时间 → 手动压缩模型 → 压缩提示词；Codex 末尾追加第 6 项 Remote Compaction V2。
-        let mut ordered_cache = vec![context_row, compact_row, cache_ttl_row, compaction_model_row];
+        let mut ordered_cache = vec![
+            context_row,
+            compact_row,
+            cache_ttl_row,
+            compaction_model_row,
+        ];
         ordered_cache.append(&mut cache_rows);
         if target.backend == "codex" {
             let (rc_value, rc_row) =

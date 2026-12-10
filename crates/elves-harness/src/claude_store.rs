@@ -10,10 +10,10 @@
 //!   每个文件各自限制 64 MiB，不再由所有会话共用一个上限。
 //! - 写入统一经单个写入任务按提交顺序执行，序列化发生在持锁期间，较晚的内容不会被较早的内容覆盖。
 
+use anyhow::Context;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use anyhow::Context;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -496,16 +496,17 @@ impl Conversations {
             else {
                 continue;
             };
-            anyhow::ensure!(conversation.turns.items.is_empty(), "Claude 存档包含旧内联正文，请运行升级安装程序");
+            anyhow::ensure!(
+                conversation.turns.items.is_empty(),
+                "Claude 存档包含旧内联正文，请运行升级安装程序"
+            );
             conversation.turns.apart = true;
             let eager = conversation.native_status["tempo"] == "active"
                 || conversation.last_turn_status == "inProgress"
                 || conversation.remote_queue.has_messages();
             if !eager {
-                conversation.turns.lazy = Some(Arc::new(LazyTurnsCell::new(
-                    path,
-                    conversation.id.clone(),
-                )));
+                conversation.turns.lazy =
+                    Some(Arc::new(LazyTurnsCell::new(path, conversation.id.clone())));
                 continue;
             }
             match std::fs::read(&path) {
@@ -647,7 +648,10 @@ impl Saved {
         if files.is_empty() {
             return Ok(None);
         }
-        let serial = self.conversations.next_write_serial.checked_add(1)
+        let serial = self
+            .conversations
+            .next_write_serial
+            .checked_add(1)
             .context("Claude 存档写入批次已达上限")?;
         self.conversations.next_write_serial = serial;
         Ok(Some(Prepared {
@@ -821,7 +825,8 @@ mod tests {
 
     /// 与 `Claude::new` 的读取步骤一致：解析主存档，再读取侧文件。
     fn reopen(directory: &Path) -> Saved {
-        let mut saved: Saved = crate::storage::load(directory, crate::storage::Domain::Claude).unwrap();
+        let mut saved: Saved =
+            crate::storage::load(directory, crate::storage::Domain::Claude).unwrap();
         saved.conversations.load_turns(directory).unwrap();
         saved
     }
@@ -852,14 +857,20 @@ mod tests {
         let mut saved = state(vec![conversation(A, true, turns("inProgress"))]);
         let first = saved.prepare(directory.path(), None).unwrap().unwrap();
         write_files(&first.files).unwrap();
-        saved.conversations.get_mut(&format!("claude-{A}")).unwrap().turns[0]["status"] = json!("completed");
+        saved
+            .conversations
+            .get_mut(&format!("claude-{A}"))
+            .unwrap()
+            .turns[0]["status"] = json!("completed");
         let second = saved.prepare(directory.path(), None).unwrap().unwrap();
         write_files(&second.files).unwrap();
         saved.finish(&second.marks, true);
         saved.finish(&first.marks, true);
         saved.finish(&first.marks, false);
-        assert!(saved.prepare(directory.path(), None).unwrap().is_none(),
-            "迟到的旧成功或失败确认都不能让已经完成的新版本再次变脏");
+        assert!(
+            saved.prepare(directory.path(), None).unwrap().is_none(),
+            "迟到的旧成功或失败确认都不能让已经完成的新版本再次变脏"
+        );
     }
 
     #[test]
@@ -874,16 +885,22 @@ mod tests {
         let b = format!("claude-{B}");
         saved.conversations.get_mut(&a).unwrap().turns[0]["status"] = json!("completed");
         saved.conversations.get_mut(&b).unwrap().turns[0]["status"] = json!("failed");
-        let first = saved.prepare(directory.path(), Some(&BTreeSet::from([a.clone()])))
-            .unwrap().unwrap();
+        let first = saved
+            .prepare(directory.path(), Some(&BTreeSet::from([a.clone()])))
+            .unwrap()
+            .unwrap();
         write_files(&first.files).unwrap();
-        let second = saved.prepare(directory.path(), Some(&BTreeSet::from([b.clone()])))
-            .unwrap().unwrap();
+        let second = saved
+            .prepare(directory.path(), Some(&BTreeSet::from([b.clone()])))
+            .unwrap()
+            .unwrap();
         write_files(&second.files).unwrap();
         saved.finish(&second.marks, true);
         saved.finish(&first.marks, true);
-        assert!(saved.prepare(directory.path(), None).unwrap().is_none(),
-            "主存档的新确认不能丢弃其他会话正文尚未处理的有效旧确认");
+        assert!(
+            saved.prepare(directory.path(), None).unwrap().is_none(),
+            "主存档的新确认不能丢弃其他会话正文尚未处理的有效旧确认"
+        );
         let reopened = reopen(directory.path());
         assert_eq!(reopened.conversations[&a].turns[0]["status"], "completed");
         assert_eq!(reopened.conversations[&b].turns[0]["status"], "failed");
@@ -901,11 +918,19 @@ mod tests {
         saved.conversations.insert(id.clone(), replacement);
         saved.finish(&first.marks, true);
         let pending = saved.prepare(directory.path(), None).unwrap().unwrap();
-        assert!(pending.files.iter().any(|(path, _)| path == &sidecar(directory.path(), A)),
-            "相同会话 ID 和修订号不能让旧确认认证新放入的正文");
+        assert!(
+            pending
+                .files
+                .iter()
+                .any(|(path, _)| path == &sidecar(directory.path(), A)),
+            "相同会话 ID 和修订号不能让旧确认认证新放入的正文"
+        );
         write_files(&pending.files).unwrap();
         saved.finish(&pending.marks, true);
-        assert_eq!(reopen(directory.path()).conversations[&id].turns[0]["items"][0]["text"], "重新读取的正文");
+        assert_eq!(
+            reopen(directory.path()).conversations[&id].turns[0]["items"][0]["text"],
+            "重新读取的正文"
+        );
     }
 
     #[test]
@@ -918,17 +943,25 @@ mod tests {
         saved.conversations.begin();
         saved.conversations.get_mut(&id).unwrap().turns[0]["status"] = json!("failed");
         let second = saved.prepare(directory.path(), None).unwrap().unwrap();
-        let blocked = crate::storage::block_domain_for_tests(directory.path(), crate::storage::Domain::Claude);
+        let blocked = crate::storage::block_domain_for_tests(
+            directory.path(),
+            crate::storage::Domain::Claude,
+        );
         assert!(write_files(&second.files).is_err());
         drop(blocked);
         saved.conversations.rollback();
         saved.finish(&second.marks, false);
         saved.finish(&first.marks, true);
-        let repair = saved.prepare(directory.path(), None).unwrap()
+        let repair = saved
+            .prepare(directory.path(), None)
+            .unwrap()
             .expect("较晚批次部分写入失败后仍必须修复侧文件，旧成功回执不能解除修复标记");
         write_files(&repair.files).unwrap();
         saved.finish(&repair.marks, true);
-        assert_eq!(reopen(directory.path()).conversations[&id].turns[0]["status"], "inProgress");
+        assert_eq!(
+            reopen(directory.path()).conversations[&id].turns[0]["status"],
+            "inProgress"
+        );
     }
 
     #[test]
@@ -975,9 +1008,10 @@ mod tests {
         saved.finish(&prepared.marks, true);
         assert!(saved.prepare(directory.path(), None).unwrap().is_none());
 
-        let main: Value =
-            serde_json::from_slice(&crate::storage::test_read(directory.path(), crate::storage::Domain::Claude).unwrap())
-                .unwrap();
+        let main: Value = serde_json::from_slice(
+            &crate::storage::test_read(directory.path(), crate::storage::Domain::Claude).unwrap(),
+        )
+        .unwrap();
         for uuid in [A, B] {
             let stored = &main["conversations"][format!("claude-{uuid}")];
             assert_eq!(stored["turns"], json!([]), "共享会话的正文不写入主存档");
@@ -1174,11 +1208,21 @@ mod tests {
         assert_eq!(loaded.conversations[&format!("claude-{B}")].turns.len(), 1);
         assert_eq!(loaded.conversations[&odd.id].turns.len(), 1);
         let upgrade = tempfile::tempdir().unwrap();
-        std::fs::write(upgrade.path().join(MAIN_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        std::fs::write(
+            upgrade.path().join(MAIN_FILE),
+            serde_json::to_vec(&saved).unwrap(),
+        )
+        .unwrap();
         crate::storage_upgrade::migrate_fixture(upgrade.path()).unwrap();
         let migrated = reopen(upgrade.path());
-        assert_eq!(migrated.conversations[&format!("claude-{B}")].turns, loaded.conversations[&format!("claude-{B}")].turns);
-        assert_eq!(migrated.conversations[&odd.id].turns, loaded.conversations[&odd.id].turns);
+        assert_eq!(
+            migrated.conversations[&format!("claude-{B}")].turns,
+            loaded.conversations[&format!("claude-{B}")].turns
+        );
+        assert_eq!(
+            migrated.conversations[&odd.id].turns,
+            loaded.conversations[&odd.id].turns
+        );
         assert!(!upgrade.path().join(TURNS_DIRECTORY).exists());
     }
 
@@ -1206,20 +1250,35 @@ mod tests {
             reloaded.conversations[&format!("claude-{B}")].turns,
             turns("failed").as_array().unwrap().clone()
         );
-        assert!(crate::storage_upgrade::migrate_fixture(directory.path()).unwrap().already_current);
+        assert!(
+            crate::storage_upgrade::migrate_fixture(directory.path())
+                .unwrap()
+                .already_current
+        );
     }
 
     #[test]
     fn installer_uses_inline_turns_over_the_older_sidecar() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::create_dir(directory.path().join(TURNS_DIRECTORY)).unwrap();
-        std::fs::write(sidecar(directory.path(), A), serde_json::to_vec(&turns("completed")).unwrap()).unwrap();
+        std::fs::write(
+            sidecar(directory.path(), A),
+            serde_json::to_vec(&turns("completed")).unwrap(),
+        )
+        .unwrap();
         let value = json!({"conversations":{format!("claude-{A}"):
             serde_json::to_value(conversation(A,true,turns("failed"))).unwrap()}});
-        std::fs::write(directory.path().join(MAIN_FILE), serde_json::to_vec(&value).unwrap()).unwrap();
+        std::fs::write(
+            directory.path().join(MAIN_FILE),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
         crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
         let reloaded = reopen(directory.path());
-        assert_eq!(reloaded.conversations[&format!("claude-{A}")].turns[0]["status"], "failed");
+        assert_eq!(
+            reloaded.conversations[&format!("claude-{A}")].turns[0]["status"],
+            "failed"
+        );
     }
 
     #[test]

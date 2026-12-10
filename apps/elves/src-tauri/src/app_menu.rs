@@ -318,7 +318,11 @@ fn interactive_targets(spec: &PopupMenuSpec) -> Vec<HitTarget> {
     targets
 }
 
-fn next_target(targets: &[HitTarget], current: Option<HitTarget>, forward: bool) -> Option<HitTarget> {
+fn next_target(
+    targets: &[HitTarget],
+    current: Option<HitTarget>,
+    forward: bool,
+) -> Option<HitTarget> {
     if targets.is_empty() {
         return None;
     }
@@ -512,7 +516,9 @@ pub fn show_popup(
         .status_strip
         .as_ref()
         .and_then(|s| s.action.as_ref())
-        .map_or(0, |act| unsafe { measure_text_width(font_small, &act.label) });
+        .map_or(0, |act| unsafe {
+            measure_text_width(font_small, &act.label)
+        });
     let layout = compute_layout(&spec, scale, strip_btn_text_w);
 
     let work_area = unsafe {
@@ -685,7 +691,15 @@ unsafe fn stroke_round_rect(hdc: HDC, rect: &LayoutBox, radius: i32, border_rgb:
 }
 
 /// 在 1em（13px × scale）图标盒内绘制简洁统一的线性图标，图标尺寸与布局间距解耦（DESIGN.md 第 12.1 条）。
-unsafe fn draw_icon(hdc: HDC, icon: MenuIcon, left: i32, top: i32, size: i32, rgb: [u8; 3], scale: f64) {
+unsafe fn draw_icon(
+    hdc: HDC,
+    icon: MenuIcon,
+    left: i32,
+    top: i32,
+    size: i32,
+    rgb: [u8; 3],
+    scale: f64,
+) {
     let pt = |fx: f64, fy: f64| -> (i32, i32) {
         (
             left + (fx * f64::from(size)).round() as i32,
@@ -884,7 +898,9 @@ unsafe fn paint(hwnd: HWND) {
                     .layout
                     .strip_btn_rect
                     .as_ref()
-                    .map_or(strip_box.right - px(8.0, s.scale), |b| b.left - px(6.0, s.scale));
+                    .map_or(strip_box.right - px(8.0, s.scale), |b| {
+                        b.left - px(6.0, s.scale)
+                    });
                 let mut label_rect = RECT {
                     left: dot_left + dot_size + px(6.0, s.scale),
                     top: strip_box.top,
@@ -962,7 +978,9 @@ unsafe fn paint(hwnd: HWND) {
             let pad_x = px(ITEM_PAD_X, s.scale);
             let icon_gap = px(ICON_GAP, s.scale);
 
-            for (idx, (entry, box_rect)) in s.spec.entries.iter().zip(&s.layout.entry_rects).enumerate() {
+            for (idx, (entry, box_rect)) in
+                s.spec.entries.iter().zip(&s.layout.entry_rects).enumerate()
+            {
                 match entry {
                     MenuEntry::Separator => {
                         let sep_inset = px(SEP_INSET_X, s.scale);
@@ -1017,8 +1035,11 @@ unsafe fn paint(hwnd: HWND) {
                             s.palette.muted
                         };
                         let icon_left = box_rect.left + pad_x;
-                        let icon_top = box_rect.top + (box_rect.bottom - box_rect.top - icon_px) / 2;
-                        draw_icon(memory, *icon, icon_left, icon_top, icon_px, icon_rgb, s.scale);
+                        let icon_top =
+                            box_rect.top + (box_rect.bottom - box_rect.top - icon_px) / 2;
+                        draw_icon(
+                            memory, *icon, icon_left, icon_top, icon_px, icon_rgb, s.scale,
+                        );
 
                         let mut label_right = box_rect.right - pad_x;
                         if let Some(tail_text) = tail.as_deref()
@@ -1111,7 +1132,17 @@ unsafe fn paint(hwnd: HWND) {
                 }
             }
 
-            BitBlt(output, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
+            BitBlt(
+                output,
+                0,
+                0,
+                client.right,
+                client.bottom,
+                memory,
+                0,
+                0,
+                SRCCOPY,
+            );
             SelectObject(memory, old_bitmap);
         }
         if !bitmap.is_null() {
@@ -1210,10 +1241,8 @@ unsafe extern "system" fn menu_proc(
                     } else {
                         None
                     };
-                    let cursor = LoadCursorW(
-                        null_mut(),
-                        if hit.is_some() { IDC_HAND } else { IDC_ARROW },
-                    );
+                    let cursor =
+                        LoadCursorW(null_mut(), if hit.is_some() { IDC_HAND } else { IDC_ARROW });
                     SetCursor(cursor);
                     return 1;
                 }
@@ -1382,11 +1411,21 @@ mod tests {
         let strip = layout.strip_rect.as_ref().unwrap();
         let btn = layout.strip_btn_rect.as_ref().unwrap();
         assert_eq!(
-            hit_test(&spec, &layout, strip.left + 12, (strip.top + strip.bottom) / 2),
+            hit_test(
+                &spec,
+                &layout,
+                strip.left + 12,
+                (strip.top + strip.bottom) / 2
+            ),
             None
         );
         assert_eq!(
-            hit_test(&spec, &layout, (btn.left + btn.right) / 2, (btn.top + btn.bottom) / 2),
+            hit_test(
+                &spec,
+                &layout,
+                (btn.left + btn.right) / 2,
+                (btn.top + btn.bottom) / 2
+            ),
             Some(HitTarget::StripAction)
         );
         // 分隔线不命中，普通项命中各自索引。
@@ -1425,7 +1464,10 @@ mod tests {
                 HitTarget::Item(3)
             ]
         );
-        assert_eq!(next_target(&targets, None, true), Some(HitTarget::StripAction));
+        assert_eq!(
+            next_target(&targets, None, true),
+            Some(HitTarget::StripAction)
+        );
         assert_eq!(next_target(&targets, None, false), Some(HitTarget::Item(3)));
         assert_eq!(
             next_target(&targets, Some(HitTarget::Item(3)), true),
@@ -1445,17 +1487,28 @@ mod tests {
             right: 1920,
             bottom: 1040,
         };
-        assert_eq!(clamp_popup_origin(136, 38, 0, 248, 160, work.clone()), (136, 38));
+        assert_eq!(
+            clamp_popup_origin(136, 38, 0, 248, 160, work.clone()),
+            (136, 38)
+        );
         // 靠右越界时向左贴合工作区右缘
-        assert_eq!(clamp_popup_origin(1800, 38, 0, 248, 160, work.clone()), (1672, 38));
+        assert_eq!(
+            clamp_popup_origin(1800, 38, 0, 248, 160, work.clone()),
+            (1672, 38)
+        );
         // 靠底越界时向上翻转至锚点上方
-        assert_eq!(clamp_popup_origin(136, 980, 944, 248, 160, work), (136, 784));
+        assert_eq!(
+            clamp_popup_origin(136, 980, 944, 248, 160, work),
+            (136, 784)
+        );
     }
 
     #[test]
     fn palette_adapts_cleanly_to_light_and_dark_titlebar_themes() {
-        let light = MenuPalette::from_titlebar(&crate::appearance::AppBarAppearance::new(false).theme);
-        let dark = MenuPalette::from_titlebar(&crate::appearance::AppBarAppearance::new(true).theme);
+        let light =
+            MenuPalette::from_titlebar(&crate::appearance::AppBarAppearance::new(false).theme);
+        let dark =
+            MenuPalette::from_titlebar(&crate::appearance::AppBarAppearance::new(true).theme);
         assert!(!light.dark);
         assert!(dark.dark);
         assert!(light.bg[0] > 240 && light.fg[0] < 40);

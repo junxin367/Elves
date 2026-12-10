@@ -230,10 +230,13 @@ async fn connect_or_spawn_named_pipe(session: &str, spec: LocalHostSpec) -> anyh
                     started = true;
                 }
                 tokio::time::sleep(poll_wait).await;
-                poll_wait = Duration::from_secs_f64((poll_wait.as_secs_f64() * 1.5).min(POLL_MAX.as_secs_f64()));
+                poll_wait = Duration::from_secs_f64(
+                    (poll_wait.as_secs_f64() * 1.5).min(POLL_MAX.as_secs_f64()),
+                );
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("连接本机 Claude 宿主失败（{pipe_name}）"));
+                return Err(error)
+                    .with_context(|| format!("连接本机 Claude 宿主失败（{pipe_name}）"));
             }
         }
     }
@@ -296,7 +299,10 @@ async fn spawn_detached_host_process(
         .write_all(&payload)
         .await
         .context("写入本机 Claude 宿主参数失败")?;
-    stdin.flush().await.context("刷新本机 Claude 宿主参数失败")?;
+    stdin
+        .flush()
+        .await
+        .context("刷新本机 Claude 宿主参数失败")?;
     drop(stdin);
     // 故意不设置 kill_on_drop：宿主作为独立后台进程继续运行直到空闲或显式停止。
     drop(child);
@@ -312,9 +318,7 @@ fn duplex_host_exit_none() -> Io {
             "error": "none",
             "stderr": ""
         });
-        let _ = server_end
-            .write_all(format!("{frame}\n").as_bytes())
-            .await;
+        let _ = server_end.write_all(format!("{frame}\n").as_bytes()).await;
         let _ = server_end.shutdown().await;
     });
     let (reader, writer) = tokio::io::split(client_end);
@@ -427,7 +431,8 @@ async fn run_named_pipe_server(
         Err(error) => {
             // 若管道首实例创建失败，立即回收已拉起的 CLI，防止孤儿进程泄漏。
             host.cleanup().await;
-            return Err(error).with_context(|| format!("创建本机 Claude 宿主管道失败：{pipe_name}"));
+            return Err(error)
+                .with_context(|| format!("创建本机 Claude 宿主管道失败：{pipe_name}"));
         }
     };
 
@@ -579,9 +584,9 @@ impl HostCore {
             .and_then(|frame| frame.get("tasks"))
             .and_then(Value::as_array)
             .is_some_and(|tasks| {
-                tasks.iter().any(|task| {
-                    task.is_object() && task.get("ambient") != Some(&Value::Bool(true))
-                })
+                tasks
+                    .iter()
+                    .any(|task| task.is_object() && task.get("ambient") != Some(&Value::Bool(true)))
             });
         !self.requests.is_empty()
             || !self.flight.is_empty()
@@ -633,10 +638,7 @@ impl HostCore {
             synthetic.push(gen_receipt);
         }
 
-        let kind = frame
-            .get("type")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let kind = frame.get("type").and_then(Value::as_str).map(str::to_owned);
         let sub = frame
             .get("subtype")
             .and_then(Value::as_str)
@@ -667,7 +669,8 @@ impl HostCore {
                     self.last.insert("state", frame.clone());
                 }
                 Some("status") => {
-                    self.compacting = frame.get("status").and_then(Value::as_str) == Some("compacting");
+                    self.compacting =
+                        frame.get("status").and_then(Value::as_str) == Some("compacting");
                     self.last.insert("status", frame.clone());
                 }
                 Some("background_tasks_changed") => {
@@ -734,10 +737,16 @@ impl HostCore {
                 Some("task_notification") => {
                     let terminal = matches!(
                         frame.get("status").and_then(Value::as_str),
-                        Some("completed" | "failed" | "stopped" | "killed" | "cancelled" | "canceled")
+                        Some(
+                            "completed"
+                                | "failed"
+                                | "stopped"
+                                | "killed"
+                                | "cancelled"
+                                | "canceled"
+                        )
                     );
-                    if terminal
-                        && let Some(task_id) = frame.get("task_id").and_then(Value::as_str)
+                    if terminal && let Some(task_id) = frame.get("task_id").and_then(Value::as_str)
                     {
                         self.started.remove(task_id);
                         self.task_started_at.remove(task_id);
@@ -789,7 +798,10 @@ impl HostCore {
     }
 
     fn observe_generation(&mut self, session: &str, frame: &Value) -> Option<Value> {
-        if frame.get("parent_tool_use_id").is_some_and(|v| !v.is_null()) {
+        if frame
+            .get("parent_tool_use_id")
+            .is_some_and(|v| !v.is_null())
+        {
             return None;
         }
         if let Some(frame_session) = frame.get("session_id")
@@ -817,9 +829,7 @@ impl HostCore {
             self.generation_current = if self.generation_open_messages == 1 {
                 identity.and_then(|id| {
                     let char_len = id.chars().count();
-                    if char_len > 0
-                        && char_len <= 256
-                        && !self.generation_timings.contains_key(id)
+                    if char_len > 0 && char_len <= 256 && !self.generation_timings.contains_key(id)
                     {
                         Some(GenerationCurrent {
                             message_id: id.to_owned(),
@@ -866,7 +876,11 @@ impl HostCore {
             }
             let duration_ms = last.duration_since(first).as_millis() as u64;
             let message_id = current.message_id;
-            if self.generation_timings.insert(message_id.clone(), duration_ms).is_none() {
+            if self
+                .generation_timings
+                .insert(message_id.clone(), duration_ms)
+                .is_none()
+            {
                 self.generation_timings_order.push_back(message_id);
             }
             while self.generation_timings.len() > MAX_GENERATION_TIMING_ENTRIES {
@@ -900,7 +914,9 @@ impl HostCore {
 
     fn api_timing(&mut self, session: &str, frame: &Value) -> Option<Value> {
         if frame.get("session_id").and_then(Value::as_str) != Some(session)
-            || frame.get("parent_tool_use_id").is_some_and(|v| !v.is_null())
+            || frame
+                .get("parent_tool_use_id")
+                .is_some_and(|v| !v.is_null())
         {
             return None;
         }
@@ -1045,9 +1061,9 @@ impl LocalHost {
             command.env(key, value);
         }
 
-        let mut child = command.spawn().with_context(|| {
-            format!("无法启动本机 Claude CLI：{}", self.spec.argv[0])
-        })?;
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("无法启动本机 Claude CLI：{}", self.spec.argv[0]))?;
         let pid = child.id();
         let created_time = pid.and_then(|id| process_identity(id).map(|(created, _)| created));
         let stdin = child.stdin.take().context("Claude CLI stdin 不可用")?;
@@ -1398,10 +1414,7 @@ impl LocalHost {
                         SuperviseAction::ExitNow
                     }
                 } else if core.stopping {
-                    let waited = core
-                        .stop_at
-                        .map(|t| t.elapsed())
-                        .unwrap_or_default();
+                    let waited = core.stop_at.map(|t| t.elapsed()).unwrap_or_default();
                     if waited > self.config.stop_timeout + self.config.kill_grace
                         || waited > self.config.stop_timeout
                     {
@@ -1725,7 +1738,9 @@ mod tests {
         assert!(is_valid_session_id("12345678-9abc-def0-1234-56789abcdef0"));
         assert!(!is_valid_session_id("12345678-9ABC-def0-1234-56789abcdef0"));
         assert!(!is_valid_session_id("not-a-uuid"));
-        assert!(!is_valid_session_id("12345678-9abc-def0-1234-56789abcdef00"));
+        assert!(!is_valid_session_id(
+            "12345678-9abc-def0-1234-56789abcdef00"
+        ));
     }
 
     #[test]
@@ -1888,7 +1903,10 @@ rl.on("close", () => process.exit(0));
         .unwrap();
 
         let session = uuid::Uuid::new_v4().to_string();
-        let pipe_name = format!(r"\\.\pipe\elves-claude-test-{}", session_short_hex(&session));
+        let pipe_name = format!(
+            r"\\.\pipe\elves-claude-test-{}",
+            session_short_hex(&session)
+        );
         let spec = LocalHostSpec {
             argv: vec![
                 fake_cli.to_string_lossy().into_owned(),
@@ -2003,7 +2021,10 @@ rl.on("close", () => process.exit(0));
     async fn local_host_reports_startup_failure_and_exits_promptly() {
         let dir = tempfile::tempdir().unwrap();
         let session = uuid::Uuid::new_v4().to_string();
-        let pipe_name = format!(r"\\.\pipe\elves-claude-fail-{}", session_short_hex(&session));
+        let pipe_name = format!(
+            r"\\.\pipe\elves-claude-fail-{}",
+            session_short_hex(&session)
+        );
         let missing_cli = dir.path().join("definitely-missing-claude-cli.exe");
         let spec = LocalHostSpec {
             argv: vec![

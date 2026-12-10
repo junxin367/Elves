@@ -22,11 +22,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::PCWSTR;
 
+use super::{ApiError, Application, CliSessionLaunch, FileTarget, WslShellContext, display_path};
 use crate::desktop_launch::{
     ForegroundPolicy, LaunchAction, LaunchError, LaunchRequest, PendingForeground, path_title_hint,
     start_visible_app,
 };
-use super::{ApiError, Application, CliSessionLaunch, FileTarget, WslShellContext, display_path};
 
 fn find_registry_path(
     subkey: &str,
@@ -476,12 +476,24 @@ pub(super) fn wsl_fallback_icon() -> Option<String> {
 }
 
 pub(super) fn default_app_icon(path: &Path) -> Option<String> {
-    use crate::desktop_launch::{resolve_file_association_app_id, resolve_file_association_executable};
+    use crate::desktop_launch::{
+        resolve_file_association_app_id, resolve_file_association_executable,
+    };
     // 必须展示默认应用而非文档类型图标或文件缩略图；部分商店应用只返回应用 ID，没有关联 EXE。
     resolve_file_association_executable(path)
         .filter(|exe| {
-            exe == path || !["rundll32.exe", "dllhost.exe", "ApplicationFrameHost.exe", "LaunchWinApp.exe"]
-                .iter().any(|host| exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case(host)))
+            exe == path
+                || ![
+                    "rundll32.exe",
+                    "dllhost.exe",
+                    "ApplicationFrameHost.exe",
+                    "LaunchWinApp.exe",
+                ]
+                .iter()
+                .any(|host| {
+                    exe.file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(host))
+                })
         })
         .and_then(|exe| icon_data(&exe))
         .or_else(|| registered_app_icon(&resolve_file_association_app_id(path)?))
@@ -489,7 +501,10 @@ pub(super) fn default_app_icon(path: &Path) -> Option<String> {
 
 fn registered_app_icon(id: &str) -> Option<String> {
     elves_core::windows_integration::ComApartment::run_in_sta(|| {
-        let item: Vec<u16> = format!(r"shell:AppsFolder\{id}").encode_utf16().chain([0]).collect();
+        let item: Vec<u16> = format!(r"shell:AppsFolder\{id}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
         let factory: IShellItemImageFactory =
             unsafe { SHCreateItemFromParsingName(PCWSTR(item.as_ptr()), None) }.ok()?;
         let bitmap = BitmapHandle(
@@ -502,7 +517,8 @@ fn registered_app_icon(id: &str) -> Option<String> {
                 size_of::<BITMAP>() as i32,
                 Some((&mut info as *mut BITMAP).cast()),
             )
-        } == 0 {
+        } == 0
+        {
             return None;
         }
         let (width, height) = (info.bmWidth.unsigned_abs(), info.bmHeight.unsigned_abs());
@@ -518,7 +534,9 @@ fn registered_app_icon(id: &str) -> Option<String> {
             pixel.swap(0, 2);
         }
         png_data_url(width, height, rgba)
-    }).ok().flatten()
+    })
+    .ok()
+    .flatten()
 }
 
 fn icon_data_uncached(path: &Path) -> Option<String> {
@@ -636,11 +654,12 @@ fn command_spec(
 ) -> LaunchCommandSpec {
     let path = display_path(file.unwrap_or(root));
     // 正文打开编辑器时传入原文件；终端进入文件所在目录，会话 CLI（WSL 与本机 CLI）仍按原会话身份恢复，不能执行文件内容或另建对话。
-    let directory = if is_cli_session_target(application.target) || application.target == "githubDesktop" {
-        root
-    } else {
-        file.and_then(Path::parent).unwrap_or(root)
-    };
+    let directory =
+        if is_cli_session_target(application.target) || application.target == "githubDesktop" {
+            root
+        } else {
+            file.and_then(Path::parent).unwrap_or(root)
+        };
     let directory_path = display_path(directory);
     let local_cli_batch = matches!(
         application.target,
@@ -754,16 +773,22 @@ fn validate_workspace_root(root: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn title_hint_for(application: &Application, root: &Path, terminal: Option<&Path>, file: Option<&Path>) -> String {
-    let title_path = if is_cli_session_target(application.target) || application.target == "githubDesktop" {
-        root
-    } else if application.target == "fileManager"
-        || matches!(application.target, "powershell" | "gitBash" | "cmder")
-    {
-        file.and_then(Path::parent).unwrap_or(root)
-    } else {
-        file.unwrap_or(root)
-    };
+fn title_hint_for(
+    application: &Application,
+    root: &Path,
+    terminal: Option<&Path>,
+    file: Option<&Path>,
+) -> String {
+    let title_path =
+        if is_cli_session_target(application.target) || application.target == "githubDesktop" {
+            root
+        } else if application.target == "fileManager"
+            || matches!(application.target, "powershell" | "gitBash" | "cmder")
+        {
+            file.and_then(Path::parent).unwrap_or(root)
+        } else {
+            file.unwrap_or(root)
+        };
     if terminal.is_some() {
         window_title(application, title_path)
     } else {
@@ -924,11 +949,13 @@ fn render_windows_agy_onboarding_batch(
     executable: &str,
     signal_file: Option<&Path>,
 ) -> Result<String, ApiError> {
-    if executable
-        .chars()
-        .any(|ch| matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\r' | '\n') || ch.is_control())
-    {
-        return Err(ApiError::new(400, "Antigravity 可执行文件路径包含不支持的字符"));
+    if executable.chars().any(|ch| {
+        matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\r' | '\n') || ch.is_control()
+    }) {
+        return Err(ApiError::new(
+            400,
+            "Antigravity 可执行文件路径包含不支持的字符",
+        ));
     }
     let mut lines = vec![
         "@echo off".to_owned(),
@@ -1002,7 +1029,9 @@ pub(super) async fn launch_agy_onboarding(
     state_dir: &Path,
     antigravity: std::sync::Arc<crate::antigravity::Antigravity>,
 ) -> Result<(bool, String), ApiError> {
-    use crate::antigravity::agy_update::{AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE};
+    use crate::antigravity::agy_update::{
+        AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE,
+    };
     use crate::terminal_launch::{
         BASH_RUN_ARGS_ZERO_DQ, WslBashInvocation, build_wsl_login_exec_args, find_windows_terminal,
         terminal_foreground_policy, terminal_owner_exe_names, windows_cmd_exe, windows_wsl_exe,
@@ -1060,8 +1089,7 @@ pub(super) async fn launch_agy_onboarding(
     let script_path = if let Some(ref dir) = signal_dir {
         if is_local {
             let batch_path = dir.join(format!("onboarding-{}.cmd", uuid::Uuid::new_v4()));
-            let script_text =
-                render_windows_agy_onboarding_batch(exe, signal_path.as_deref())?;
+            let script_text = render_windows_agy_onboarding_batch(exe, signal_path.as_deref())?;
             std::fs::write(&batch_path, script_text)
                 .map_err(|err| ApiError::new(500, format!("无法准备引导终端脚本：{err}")))?;
             Some(batch_path)
@@ -1094,13 +1122,20 @@ pub(super) async fn launch_agy_onboarding(
     } else {
         let dist = config.distribution.trim();
         let wsl_user = config.user.trim();
-        if dist.is_empty() || dist.chars().any(|ch| matches!(ch, '"' | ';') || ch.is_control()) {
+        if dist.is_empty()
+            || dist
+                .chars()
+                .any(|ch| matches!(ch, '"' | ';') || ch.is_control())
+        {
             if let Some(ref script) = script_path {
                 let _ = std::fs::remove_file(script);
             }
             return Err(ApiError::new(400, "WSL 发行版名称包含不支持的字符"));
         }
-        if wsl_user.chars().any(|ch| matches!(ch, '"' | ';') || ch.is_control()) {
+        if wsl_user
+            .chars()
+            .any(|ch| matches!(ch, '"' | ';') || ch.is_control())
+        {
             if let Some(ref script) = script_path {
                 let _ = std::fs::remove_file(script);
             }
@@ -1230,9 +1265,7 @@ mod tests {
                 Some(system)
             );
         }
-        assert!(
-            open_with_executable(&format!("{} \"%1\"", editor.display()), name).is_none()
-        );
+        assert!(open_with_executable(&format!("{} \"%1\"", editor.display()), name).is_none());
         for invalid in [
             "",
             r#""C:\Tools\other.exe" "D:\Editor\sublime_text.exe" "%1""#,
@@ -1409,10 +1442,19 @@ mod tests {
                 arguments: vec!["--resume".into(), "native-id".into()],
                 window_title: "Antigravity CLI · fixture [native-id]".into(),
             });
-            let agy_cli_spec = command_spec(&agy_cli_app, Path::new(root), Some(Path::new(r"C:\Apps\wt.exe")), None);
+            let agy_cli_spec = command_spec(
+                &agy_cli_app,
+                Path::new(root),
+                Some(Path::new(r"C:\Apps\wt.exe")),
+                None,
+            );
             let agy_args = args(&agy_cli_spec);
             assert!(agy_args.iter().all(|arg| !arg.contains('"')));
-            assert!(agy_args.iter().any(|arg| arg.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true")));
+            assert!(
+                agy_args
+                    .iter()
+                    .any(|arg| arg.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"))
+            );
             let wsl_spec = command_spec(&wsl_app, Path::new(root), None, None);
             assert_eq!(
                 args(&wsl_spec),
@@ -1438,7 +1480,10 @@ mod tests {
             launch: CliSessionLaunch::Local {
                 executable: PathBuf::from(r"C:\Users\me\.local\bin\claude.exe"),
             },
-            arguments: vec!["--resume".into(), "11111111-1111-4111-8111-111111111111".into()],
+            arguments: vec![
+                "--resume".into(),
+                "11111111-1111-4111-8111-111111111111".into(),
+            ],
             window_title: "Claude CLI · demo [11111111]".into(),
         });
         let spec_wt = command_spec(&claude_app, root, Some(Path::new(r"C:\Apps\wt.exe")), None);
@@ -1478,10 +1523,18 @@ mod tests {
         );
         assert_eq!(
             &cmd_args[9..],
-            ["/c", r"C:\nvm4w\nodejs\codex.cmd", "resume", "thread-abc12345"]
+            [
+                "/c",
+                r"C:\nvm4w\nodejs\codex.cmd",
+                "resume",
+                "thread-abc12345"
+            ]
         );
 
-        let mut agy_app = application("antigravityCli", r"C:\Users\me\AppData\Local\agy\bin\agy.exe");
+        let mut agy_app = application(
+            "antigravityCli",
+            r"C:\Users\me\AppData\Local\agy\bin\agy.exe",
+        );
         agy_app.cli_session = Some(super::super::CliSession {
             backend: "antigravity",
             instance_id: "antigravity:local".into(),
@@ -1536,9 +1589,18 @@ mod tests {
             let data = super::super::application_icon(&app);
             assert_eq!(data, icon_data(&app.executable), "{}", spec.label);
             if let Some(data) = data {
-                eprintln!("{}：{:?}，{}", spec.label, assert_visible_png(&data), app.executable.display());
+                eprintln!(
+                    "{}：{:?}，{}",
+                    spec.label,
+                    assert_visible_png(&data),
+                    app.executable.display()
+                );
             } else {
-                assert!(!matches!(spec.id, "gitBash" | "wsl" | "fileManager"), "{}", spec.label);
+                assert!(
+                    !matches!(spec.id, "gitBash" | "wsl" | "fileManager"),
+                    "{}",
+                    spec.label
+                );
             }
         }
     }
@@ -1558,13 +1620,20 @@ mod tests {
         app.cli_session = Some(session.clone());
         assert_eq!(super::super::application_icon(&app), Some(native));
         for launch in [
-            CliSessionLaunch::Local { executable: app.executable.with_extension("cmd") },
+            CliSessionLaunch::Local {
+                executable: app.executable.with_extension("cmd"),
+            },
             CliSessionLaunch::Wsl {
-                distribution: "fixture".into(), user: String::new(), linux_cwd: "/".into(),
+                distribution: "fixture".into(),
+                user: String::new(),
+                linux_cwd: "/".into(),
                 executable: "/usr/bin/claude".into(),
             },
         ] {
-            app.cli_session = Some(super::super::CliSession { launch, ..session.clone() });
+            app.cli_session = Some(super::super::CliSession {
+                launch,
+                ..session.clone()
+            });
             assert!(super::super::application_icon(&app).is_none());
         }
     }
@@ -1577,9 +1646,17 @@ mod tests {
         assert_eq!(entries[0]["icon"].as_str(), Some(expected.as_str()));
         assert!(!entries[0].to_string().contains("explorer.exe"));
         assert!(default_app_icon(Path::new("sample.elves_open_in_no_association")).is_none());
-        for path in [Path::new("sample.md"), Path::new("sample.txt"), Path::new("sample.png")] {
+        for path in [
+            Path::new("sample.md"),
+            Path::new("sample.txt"),
+            Path::new("sample.png"),
+        ] {
             if let Some(data) = default_app_icon(path) {
-                eprintln!("默认应用 {}：{:?}", path.display(), assert_visible_png(&data));
+                eprintln!(
+                    "默认应用 {}：{:?}",
+                    path.display(),
+                    assert_visible_png(&data)
+                );
             }
         }
     }
@@ -1587,8 +1664,8 @@ mod tests {
     #[test]
     #[ignore = "手动验收：设置预期 EXE 时只核对识别路径，否则在桌面打开指定应用"]
     fn desktop_open_in_smoke() {
-        let target = std::env::var("ELVES_OPEN_IN_SMOKE_TARGET")
-            .unwrap_or_else(|_| "fileManager".into());
+        let target =
+            std::env::var("ELVES_OPEN_IN_SMOKE_TARGET").unwrap_or_else(|_| "fileManager".into());
         let root =
             std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
         let spec = super::super::target_spec(&target).unwrap();

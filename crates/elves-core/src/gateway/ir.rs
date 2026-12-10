@@ -208,9 +208,7 @@ pub enum IrPart {
         cache_control: Option<Value>,
     },
     /// Anthropic 服务端内置块（`server_tool_use` / `*_tool_result`）不透明历史回放，非 Anthropic 目标安全跳过。
-    ServerContent {
-        raw: Value,
-    },
+    ServerContent { raw: Value },
     /// 附着在回复正文上的网页引用标注（如 Anthropic `web_search` citations）。
     Citation(IrCitation),
 }
@@ -242,8 +240,10 @@ pub struct IrTool {
 impl IrTool {
     /// Codex `custom`（如 `apply_patch`）、内置代理工具（`local_shell`/`computer_use*`）、`tool_search` 与标准 `function` 均向跨协议目标暴露为可调用函数。
     pub fn is_callable_function(&self) -> bool {
-        matches!(self.tool_type.as_str(), "function" | "custom" | "tool_search")
-            || is_builtin_proxy_tool_type(&self.tool_type)
+        matches!(
+            self.tool_type.as_str(),
+            "function" | "custom" | "tool_search"
+        ) || is_builtin_proxy_tool_type(&self.tool_type)
     }
 
     pub fn is_web_search(&self) -> bool {
@@ -339,11 +339,7 @@ impl ApplyPatchAction {
     }
 }
 
-pub fn detect_custom_tool_kind(
-    name: &str,
-    raw: Option<&Value>,
-    tool_type: &str,
-) -> CustomToolKind {
+pub fn detect_custom_tool_kind(name: &str, raw: Option<&Value>, tool_type: &str) -> CustomToolKind {
     if name == "apply_patch" {
         return CustomToolKind::ApplyPatch;
     }
@@ -571,9 +567,10 @@ impl ToolCatalog {
                     let preferred_action = format!("{raw_base}_{}", action.suffix());
                     let action_alias =
                         allocate_unique_tool_alias(&preferred_action, &mut used_aliases);
-                    catalog
-                        .patch_action_aliases
-                        .insert((ns.clone(), orig_name.clone(), action), action_alias.clone());
+                    catalog.patch_action_aliases.insert(
+                        (ns.clone(), orig_name.clone(), action),
+                        action_alias.clone(),
+                    );
                     catalog.by_alias.insert(
                         action_alias.clone(),
                         ToolAliasEntry {
@@ -685,7 +682,10 @@ impl ToolCatalog {
         }
         if ns.is_none() {
             if self.by_alias.contains_key(trimmed) {
-                return self.by_alias.get(trimmed).map(|e| e.upstream_alias.as_str());
+                return self
+                    .by_alias
+                    .get(trimmed)
+                    .map(|e| e.upstream_alias.as_str());
             }
             // 若调用方仅给扁平名或无命名空间原名，尝试唯一匹配（跳过由 apply_patch 展开出的动作别名）。
             let mut matched: Option<&str> = None;
@@ -845,7 +845,11 @@ impl ToolCatalog {
     ) -> (String, String) {
         let entry = self.by_alias.get(name);
         let is_patch = entry
-            .map(|e| e.is_custom && e.custom_kind == CustomToolKind::ApplyPatch && e.patch_action.is_none())
+            .map(|e| {
+                e.is_custom
+                    && e.custom_kind == CustomToolKind::ApplyPatch
+                    && e.patch_action.is_none()
+            })
             // 兼容没有工具声明的旧 apply_patch 历史，普通 custom 绝不按输入正文猜类型。
             .unwrap_or(name == "apply_patch");
         if !is_patch {
@@ -921,10 +925,7 @@ impl ToolCatalog {
     }
 
     pub fn is_web_search_alias(&self, alias: &str) -> bool {
-        self.by_alias
-            .get(alias)
-            .is_some_and(|e| e.is_web_search)
-            || is_web_search_tool_type(alias)
+        self.by_alias.get(alias).is_some_and(|e| e.is_web_search) || is_web_search_tool_type(alias)
     }
 
     pub fn is_custom_alias(&self, alias: &str) -> bool {
@@ -1654,7 +1655,10 @@ pub fn extract_web_search_query(arguments: &str) -> String {
     }
 }
 
-pub fn build_web_search_fallback_arguments(arguments: &str, spec: &WebSearchFallbackSpec) -> String {
+pub fn build_web_search_fallback_arguments(
+    arguments: &str,
+    spec: &WebSearchFallbackSpec,
+) -> String {
     let query = extract_web_search_query(arguments);
     let mut obj = Map::new();
     if !query.is_empty() {
@@ -2511,9 +2515,7 @@ pub fn clamp_reasoning_effort_for_model(
     protocol: UpstreamResponseProtocol,
 ) -> String {
     let mut normalized = effort.trim().to_ascii_lowercase();
-    if normalized.is_empty()
-        || matches!(normalized.as_str(), "none" | "off" | "disabled")
-    {
+    if normalized.is_empty() || matches!(normalized.as_str(), "none" | "off" | "disabled") {
         return normalized;
     }
     if (is_deepseek_model(model) || is_glm_model(model)) && normalized == "xhigh" {
@@ -2527,10 +2529,7 @@ pub fn clamp_reasoning_effort_for_model(
         return normalized;
     }
     const ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-    let req_rank = ORDER
-        .iter()
-        .position(|&e| e == normalized)
-        .unwrap_or(3);
+    let req_rank = ORDER.iter().position(|&e| e == normalized).unwrap_or(3);
     // 优先向下取不超过目标档位的最高支持档位；若所有支持档位均高于目标则取最低支持档位。
     for rank in (0..=req_rank).rev() {
         let candidate = ORDER[rank];
@@ -2719,9 +2718,10 @@ mod tests {
         let dirty = "mcp:server/tool#1.2";
         let safe = safe_anthropic_call_id(dirty);
         assert!(safe.starts_with("ep_"));
-        assert!(safe
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        assert!(
+            safe.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
         assert_eq!(restore_anthropic_call_id(&safe), dirty);
 
         let long_id = "x".repeat(80);
@@ -2747,17 +2747,29 @@ mod tests {
         assert!(!is_claude_no_sampling_model("glm-5.2"));
         assert!(supports_anthropic_adaptive_thinking("glm-5.2"));
         assert_eq!(
-            clamp_reasoning_effort_for_model("glm-5.2", "xhigh", UpstreamResponseProtocol::Anthropic),
+            clamp_reasoning_effort_for_model(
+                "glm-5.2",
+                "xhigh",
+                UpstreamResponseProtocol::Anthropic
+            ),
             "max"
         );
         // Kimi 自身同时支持 xhigh 与 max，绝不能把 Kimi 的 xhigh 错改成 max
         assert!(is_kimi_model("moonshotai/Kimi-K3"));
         assert_eq!(
-            clamp_reasoning_effort_for_model("moonshotai/Kimi-K3", "xhigh", UpstreamResponseProtocol::ChatCompletions),
+            clamp_reasoning_effort_for_model(
+                "moonshotai/Kimi-K3",
+                "xhigh",
+                UpstreamResponseProtocol::ChatCompletions
+            ),
             "xhigh"
         );
         assert_eq!(
-            clamp_reasoning_effort_for_model("moonshotai/Kimi-K3", "max", UpstreamResponseProtocol::Anthropic),
+            clamp_reasoning_effort_for_model(
+                "moonshotai/Kimi-K3",
+                "max",
+                UpstreamResponseProtocol::Anthropic
+            ),
             "max"
         );
         // SWE 精确识别，排除 sweep-2 / swe-grep，且 low 钳至 medium
@@ -2859,10 +2871,12 @@ mod tests {
     fn issuer_scoped_signature_envelope_blocks_cross_relay_and_cross_model_replay() {
         let iss_a = signature_issuer_id("https://a.example/v1/messages", "sk-a");
         let iss_b = signature_issuer_id("https://b.example/v1/messages", "sk-b");
-        let env = encode_thinking_signature_envelope("sig_real", Some(&iss_a), Some("claude-opus-4-6"));
+        let env =
+            encode_thinking_signature_envelope("sig_real", Some(&iss_a), Some("claude-opus-4-6"));
         assert!(is_local_encrypted_content(&env));
         assert_eq!(
-            resolve_replayable_anthropic_signature(&env, Some(&iss_a), "claude-opus-4-6").as_deref(),
+            resolve_replayable_anthropic_signature(&env, Some(&iss_a), "claude-opus-4-6")
+                .as_deref(),
             Some("sig_real")
         );
         // 换渠道/换 Key 拒绝回放

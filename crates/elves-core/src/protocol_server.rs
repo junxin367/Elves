@@ -421,7 +421,10 @@ fn read_bounded<R: Read>(
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             "payload_too_large",
-            format!("解压后的请求正文超过上限（{} MiB）", MAX_PROXY_HTTP_BODY_BYTES / (1024 * 1024)),
+            format!(
+                "解压后的请求正文超过上限（{} MiB）",
+                MAX_PROXY_HTTP_BODY_BYTES / (1024 * 1024)
+            ),
         ));
     }
     Ok(Bytes::from(out))
@@ -539,9 +542,7 @@ fn append_cors_headers(headers: &mut AxumHeaderMap) {
     );
 }
 
-fn convert_headers(
-    headers: &AxumHeaderMap,
-) -> tokio_tungstenite::tungstenite::http::HeaderMap {
+fn convert_headers(headers: &AxumHeaderMap) -> tokio_tungstenite::tungstenite::http::HeaderMap {
     let mut out = tokio_tungstenite::tungstenite::http::HeaderMap::new();
     for (name, value) in headers {
         if let (Ok(n), Ok(v)) = (
@@ -563,7 +564,10 @@ mod tests {
         let single_sse = into_axum_response(crate::gateway::single_sse_stream_response(
             Bytes::from_static(b"data: [DONE]\n\n"),
         ));
-        assert_eq!(single_sse.headers().get_all("content-type").iter().count(), 1);
+        assert_eq!(
+            single_sse.headers().get_all("content-type").iter().count(),
+            1
+        );
         assert_eq!(
             single_sse.headers().get_all("cache-control").iter().count(),
             1
@@ -588,7 +592,10 @@ mod tests {
             ],
             stream: Box::pin(futures_util::stream::empty::<Result<Bytes, anyhow::Error>>()),
         });
-        assert_eq!(mixed_case.headers().get_all("content-type").iter().count(), 1);
+        assert_eq!(
+            mixed_case.headers().get_all("content-type").iter().count(),
+            1
+        );
         assert_eq!(
             mixed_case.headers().get("content-type").unwrap(),
             "text/event-stream; charset=utf-8"

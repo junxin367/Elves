@@ -124,7 +124,8 @@ pub(super) async fn tunnel(
                 error = authorization_lost(&authorization) => Err(error),
             };
             if let Err(error) = result {
-                let response = json!({"ok":false,"code":error.status_code(),"message":error.message});
+                let response =
+                    json!({"ok":false,"code":error.status_code(),"message":error.message});
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
                     socket.send(WebSocketMessage::Text(response.to_string().into())),
@@ -379,10 +380,9 @@ mod tests {
     ) -> tokio_tungstenite::tungstenite::http::Request<()> {
         let mut request = url.into_client_request().unwrap();
         if authenticated {
-            request.headers_mut().insert(
-                "cookie",
-                "elves_device=browser-cookie".parse().unwrap(),
-            );
+            request
+                .headers_mut()
+                .insert("cookie", "elves_device=browser-cookie".parse().unwrap());
         }
         request
     }

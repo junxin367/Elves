@@ -127,7 +127,10 @@ pub(super) fn read_tracked_local(root: &Path, relative: &str) -> Result<Side, Ap
     Ok(side)
 }
 
-pub(super) fn tracked_local_stamp(root: &Path, relative: &str) -> Result<Option<FileStamp>, ApiError> {
+pub(super) fn tracked_local_stamp(
+    root: &Path,
+    relative: &str,
+) -> Result<Option<FileStamp>, ApiError> {
     let Some(target) = tracked_local_target(root, relative)? else {
         return Ok(None);
     };
@@ -324,12 +327,14 @@ pub(super) fn decode_css_compact(value: &str, strip_comments: bool) -> Option<St
                     && chars[i + 1] == '\n'
                 {
                     i += 2;
-                } else if i < chars.len() && matches!(chars[i], ' ' | '\t' | '\n' | '\r' | '\x0c')
-                {
+                } else if i < chars.len() && matches!(chars[i], ' ' | '\t' | '\n' | '\r' | '\x0c') {
                     i += 1;
                 }
                 let decoded = char::from_u32(hex_val)?;
-                if decoded == '\0' || decoded == '\x7f' || ('\u{0080}'..='\u{009f}').contains(&decoded) {
+                if decoded == '\0'
+                    || decoded == '\x7f'
+                    || ('\u{0080}'..='\u{009f}').contains(&decoded)
+                {
                     return None;
                 }
                 if !decoded.is_ascii_whitespace() && !decoded.is_ascii_control() {
@@ -338,7 +343,10 @@ pub(super) fn decode_css_compact(value: &str, strip_comments: bool) -> Option<St
             } else {
                 let escaped = chars[i];
                 i += 1;
-                if escaped == '\0' || escaped == '\x7f' || ('\u{0080}'..='\u{009f}').contains(&escaped) {
+                if escaped == '\0'
+                    || escaped == '\x7f'
+                    || ('\u{0080}'..='\u{009f}').contains(&escaped)
+                {
                     return None;
                 }
                 if !escaped.is_ascii_whitespace() && !escaped.is_ascii_control() {
@@ -412,7 +420,9 @@ pub(super) fn svg_preview_bytes<'a>(path: &str, bytes: &'a [u8]) -> Option<&'a [
         if node.tag_name().namespace().is_some_and(|ns| {
             ns.eq_ignore_ascii_case("http://www.w3.org/1999/xhtml")
                 || ns.eq_ignore_ascii_case("http://www.w3.org/1998/Math/MathML")
-                || ns.eq_ignore_ascii_case("http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul")
+                || ns.eq_ignore_ascii_case(
+                    "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul",
+                )
         }) {
             return None;
         }
@@ -469,7 +479,14 @@ pub(super) fn svg_preview_bytes<'a>(path: &str, bytes: &'a [u8]) -> Option<&'a [
             }
             if matches!(
                 name.as_str(),
-                "src" | "srcset" | "imagesrcset" | "ping" | "action" | "formaction" | "data" | "poster"
+                "src"
+                    | "srcset"
+                    | "imagesrcset"
+                    | "ping"
+                    | "action"
+                    | "formaction"
+                    | "data"
+                    | "poster"
             ) {
                 return None;
             }
@@ -519,7 +536,9 @@ pub(super) fn browser_file_mime(path: &str, bytes: &[u8]) -> (&'static str, bool
         Some("svg") if svg_preview_bytes(path, bytes).is_some() => ("image/svg+xml", false),
         Some("xml") => ("application/xml; charset=utf-8", false),
         Some("pdf") => ("application/pdf", false),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "ico") => ("application/octet-stream", false),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "ico") => {
+            ("application/octet-stream", false)
+        }
         _ if is_text(bytes) => ("text/plain; charset=utf-8", false),
         _ => ("application/octet-stream", false),
     }

@@ -12,28 +12,48 @@ const LIMIT: u64 = 256 * 1024;
 const WINDOWS: [&str; 2] = ["fiveHour", "sevenDay"];
 
 pub(crate) fn validate_storage(record: &Value) -> anyhow::Result<()> {
-    anyhow::ensure!(serde_json::to_vec(record)?.len() as u64 <= LIMIT, "完整额度快照超过 256 KiB");
-    anyhow::ensure!(record["binding"].as_str().is_some_and(|s| !s.is_empty())
-        && record["scope"].as_str().is_some_and(|s| !s.is_empty()), "额度快照缺少实例或账号范围");
+    anyhow::ensure!(
+        serde_json::to_vec(record)?.len() as u64 <= LIMIT,
+        "完整额度快照超过 256 KiB"
+    );
+    anyhow::ensure!(
+        record["binding"].as_str().is_some_and(|s| !s.is_empty())
+            && record["scope"].as_str().is_some_and(|s| !s.is_empty()),
+        "额度快照缺少实例或账号范围"
+    );
     let usage = &record["usage"];
-    if usage.is_null() { return Ok(()); }
-    let valid = |value: &Value| value["observedAtMs"].as_u64().is_some_and(|at|
-        at <= crate::now_ms() + 30_000 && pair(value, at));
-    anyhow::ensure!(match usage["source"].as_str() {
-        Some("claude-native-usage") => valid(usage),
-        Some("antigravity-native-usage") => usage["groups"].as_array()
-            .is_some_and(|groups| !groups.is_empty() && groups.iter().all(valid)),
-        _ => false,
-    }, "额度快照缺少同次完整窗口或来源无效，未丢弃旧记录");
+    if usage.is_null() {
+        return Ok(());
+    }
+    let valid = |value: &Value| {
+        value["observedAtMs"]
+            .as_u64()
+            .is_some_and(|at| at <= crate::now_ms() + 30_000 && pair(value, at))
+    };
+    anyhow::ensure!(
+        match usage["source"].as_str() {
+            Some("claude-native-usage") => valid(usage),
+            Some("antigravity-native-usage") => usage["groups"]
+                .as_array()
+                .is_some_and(|groups| !groups.is_empty() && groups.iter().all(valid)),
+            _ => false,
+        },
+        "额度快照缺少同次完整窗口或来源无效，未丢弃旧记录"
+    );
     Ok(())
 }
 
 pub(crate) fn complete(usage: &Value) -> bool {
-    let valid = |value: &Value| value["observedAtMs"].as_u64()
-        .or_else(|| usage["observedAtMs"].as_u64()).is_some_and(|at| pair(value, at));
+    let valid = |value: &Value| {
+        value["observedAtMs"]
+            .as_u64()
+            .or_else(|| usage["observedAtMs"].as_u64())
+            .is_some_and(|at| pair(value, at))
+    };
     match usage["source"].as_str() {
         Some("claude-native-usage") => valid(usage),
-        Some("antigravity-native-usage") => usage["groups"].as_array()
+        Some("antigravity-native-usage") => usage["groups"]
+            .as_array()
             .is_some_and(|groups| !groups.is_empty() && groups.iter().all(valid)),
         _ => false,
     }
@@ -52,7 +72,10 @@ fn reset(v: &Value) -> Option<i64> {
     }
     // 兼容原生 CLI 输出 JSON 浮点时间戳（如 1794618000.0 / 1794618000.5），与上下游解析口径保持一致。
     // 亚毫秒正浮点（如 0.0005）截断为 0 时视为无效而非已过期。
-    if let Some(f) = v.as_f64().filter(|n| n.is_finite() && *n > 0.0 && *n <= 9_007_199_254_740_991.0) {
+    if let Some(f) = v
+        .as_f64()
+        .filter(|n| n.is_finite() && *n > 0.0 && *n <= 9_007_199_254_740_991.0)
+    {
         let ms = if f < 1_000_000_000_000.0 {
             f * 1000.0
         } else {
@@ -124,7 +147,8 @@ fn positive_forecast(used: f64, pct: f64) -> Option<f64> {
     (total.is_finite() && total > 0.0 && total <= 9_007_199_254_740_991.0).then_some(total)
 }
 fn merge_forecast_field(out: &mut Value, field: &str, time: &str, value: Option<f64>, at: u64) {
-    let Some(v) = value.filter(|n| n.is_finite() && *n > 0.0 && *n <= 9_007_199_254_740_991.0) else {
+    let Some(v) = value.filter(|n| n.is_finite() && *n > 0.0 && *n <= 9_007_199_254_740_991.0)
+    else {
         return;
     };
     if at > 0
@@ -167,8 +191,18 @@ fn absorb_last_forecast(
     if m.is_object() && m["source"] == expected {
         let fallback_pct = source[key]["usedPercentage"].as_f64();
         for (src_field, dst_field, time, basis) in [
-            ("usedCostUsd", "costUsd", "costObservedAtMs", "costUsedPercentage"),
-            ("usedTokens", "tokens", "tokensObservedAtMs", "tokensUsedPercentage"),
+            (
+                "usedCostUsd",
+                "costUsd",
+                "costObservedAtMs",
+                "costUsedPercentage",
+            ),
+            (
+                "usedTokens",
+                "tokens",
+                "tokensObservedAtMs",
+                "tokensUsedPercentage",
+            ),
         ] {
             let at = m[time]
                 .as_u64()
@@ -415,8 +449,12 @@ impl Snapshots {
         Ok(Some(usage))
     }
     pub(crate) fn error(&self, id: &str) -> Value {
-        self.errors.lock().unwrap_or_else(|e| e.into_inner()).get(id)
-            .map(|message| crate::cache::failure("storage_failed", message.clone())).unwrap_or(Value::Null)
+        self.errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map(|message| crate::cache::failure("storage_failed", message.clone()))
+            .unwrap_or(Value::Null)
     }
     fn save(&self, id: &str, e: &mut Entry) {
         // 用户要求完整额度跨升级且跨多账号切换保留：这是业务观测记录，按 `(binding, scope)` 独立存盘，
@@ -428,7 +466,10 @@ impl Snapshots {
         let key = scoped_key(id, &e.scope);
         let record = json!({"binding":id,"scope":e.scope,"usage":e.usage});
         let result = (|| -> anyhow::Result<()> {
-            anyhow::ensure!(serde_json::to_vec(&record)?.len() as u64 <= LIMIT, "完整额度记录超过 256 KiB");
+            anyhow::ensure!(
+                serde_json::to_vec(&record)?.len() as u64 <= LIMIT,
+                "完整额度记录超过 256 KiB"
+            );
             crate::storage::Database::open(&self.root)?.set_record(
                 crate::storage::Domain::Quota,
                 &key,
@@ -439,9 +480,13 @@ impl Snapshots {
         let mut errors = self.errors.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(error) = result {
             errors.insert(id.into(), format!("完整额度记录保存失败：{error:#}"));
-            let _ = crate::diagnostic_log::append_diagnostic_log("quota.snapshot_write_failed",
-                json!({"error":format!("{error:#}")}));
-        } else { errors.remove(id); }
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "quota.snapshot_write_failed",
+                json!({"error":format!("{error:#}")}),
+            );
+        } else {
+            errors.remove(id);
+        }
     }
     // 只由实例已核对的身份选择磁盘记录；无可核对账号时不跨进程恢复，也不从网页接收缓存路径或账号。
     pub(crate) fn bind(&self, id: &str, scope: &str, durable: bool) -> Value {
@@ -449,20 +494,33 @@ impl Snapshots {
         if let Some(e) = slots.get(id)
             && e.scope == scope
             && e.durable == durable
-            && e.read_failed_at.is_none_or(|at| at.elapsed() < crate::cache::QUOTA_REFRESH)
+            && e.read_failed_at
+                .is_none_or(|at| at.elapsed() < crate::cache::QUOTA_REFRESH)
         {
             return e.usage.clone();
         }
         // 读取失败的空值不是已确认的空记录；复用 60 秒退避后重读，不新增 CLI 查询或改变原采集时间。
-        let loaded = if durable { self.disk(id, scope) } else { Ok(None) };
+        let loaded = if durable {
+            self.disk(id, scope)
+        } else {
+            Ok(None)
+        };
         let read_failed = loaded.is_err();
         let on_disk = loaded.unwrap_or_else(|error| {
-            self.errors.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(),
-                format!("完整额度记录读取失败，原记录未覆盖：{error:#}"));
+            self.errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    id.into(),
+                    format!("完整额度记录读取失败，原记录未覆盖：{error:#}"),
+                );
             None
         });
         if !read_failed {
-            self.errors.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+            self.errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
         }
         let e = Entry {
             scope: scope.into(),
@@ -572,7 +630,9 @@ mod tests {
             assert!(store.bind("instance", "account", true).is_null());
             assert_eq!(store.error("instance")["kind"], "storage_failed");
             assert_eq!(
-                database.record(crate::storage::Domain::Quota, &key).unwrap(),
+                database
+                    .record(crate::storage::Domain::Quota, &key)
+                    .unwrap(),
                 Some(corrupted)
             );
         }
@@ -591,7 +651,10 @@ mod tests {
         assert_eq!(store.error("instance")["kind"], "storage_failed");
         drop(blocked);
         assert_eq!(store.publish("instance", "account", &record, false), first);
-        assert!(store.error("instance").is_null(), "内容相同也必须补存上次失败的记录");
+        assert!(
+            store.error("instance").is_null(),
+            "内容相同也必须补存上次失败的记录"
+        );
         let restored = Snapshots::new(directory.path()).bind("instance", "account", true);
         assert_eq!(restored["observedAtMs"], record["observedAtMs"]);
         assert_eq!(restored["fiveHour"], record["fiveHour"]);
@@ -610,10 +673,16 @@ mod tests {
             .unwrap();
         let store = Snapshots::new(directory.path());
         assert!(store.bind("instance", "account", true).is_null());
-        assert!(store.publish("instance", "account", &broken["usage"], false).is_null());
+        assert!(
+            store
+                .publish("instance", "account", &broken["usage"], false)
+                .is_null()
+        );
         assert_eq!(store.error("instance")["kind"], "storage_failed");
         assert_eq!(
-            database.record(crate::storage::Domain::Quota, &key).unwrap(),
+            database
+                .record(crate::storage::Domain::Quota, &key)
+                .unwrap(),
             Some(broken.clone())
         );
         let mut restored = broken;
@@ -621,8 +690,17 @@ mod tests {
         database
             .set_record(crate::storage::Domain::Quota, &key, Some(restored.clone()))
             .unwrap();
-        assert!(store.bind("instance", "account", true).is_null(), "失败后不能因轮询立即重读");
-        store.slots.lock().unwrap().get_mut("instance").unwrap().read_failed_at =
+        assert!(
+            store.bind("instance", "account", true).is_null(),
+            "失败后不能因轮询立即重读"
+        );
+        store
+            .slots
+            .lock()
+            .unwrap()
+            .get_mut("instance")
+            .unwrap()
+            .read_failed_at =
             Some(Instant::now() - crate::cache::QUOTA_REFRESH - std::time::Duration::from_secs(1));
         let loaded = store.bind("instance", "account", true);
         assert_eq!(loaded["observedAtMs"], restored["usage"]["observedAtMs"]);
@@ -669,7 +747,10 @@ mod tests {
         let next = store.publish(id, a, &next, false);
         assert_eq!(next["historical"], false);
         assert!(next["fiveHour"]["metrics"].is_null());
-        assert!(store.bind(id, b, true).is_null(), "换到新账号 B 时绝不展示账号 A 的旧额度");
+        assert!(
+            store.bind(id, b, true).is_null(),
+            "换到新账号 B 时绝不展示账号 A 的旧额度"
+        );
         assert!(
             store.publish(id, a, &details, true).is_null(),
             "换号后的迟到结果不能写回"
@@ -719,7 +800,8 @@ mod tests {
     }
 
     #[test]
-    fn quota_snapshot_carries_last_forecast_across_reset_restart_and_clears_on_tier_or_account_change() {
+    fn quota_snapshot_carries_last_forecast_across_reset_restart_and_clears_on_tier_or_account_change()
+     {
         let dir = tempfile::tempdir().unwrap();
         let id = "wsl-forecast";
         let scope_a = "user-a";
@@ -748,7 +830,10 @@ mod tests {
         });
         let with_metrics = store.publish(id, scope_a, &cycle1, true);
         assert_eq!(with_metrics["fiveHour"]["lastForecast"]["costUsd"], 20.0);
-        assert_eq!(with_metrics["fiveHour"]["lastForecast"]["tokens"], 4_000_000.0);
+        assert_eq!(
+            with_metrics["fiveHour"]["lastForecast"]["tokens"],
+            4_000_000.0
+        );
 
         // 窗口重置时间刷新到下一周期：当前窗口 metrics 清空，但上一周期的 lastForecast 保留。
         let end2 = end1 + 18_000_000;
@@ -762,7 +847,10 @@ mod tests {
         let reset_snapshot = store.publish(id, scope_a, &cycle2, false);
         assert!(reset_snapshot["fiveHour"]["metrics"].is_null());
         assert_eq!(reset_snapshot["fiveHour"]["lastForecast"]["costUsd"], 20.0);
-        assert_eq!(reset_snapshot["fiveHour"]["lastForecast"]["tokens"], 4_000_000.0);
+        assert_eq!(
+            reset_snapshot["fiveHour"]["lastForecast"]["tokens"],
+            4_000_000.0
+        );
 
         // 新周期 0 消耗扫描不能覆盖或清空上一周期的预估总额度。
         let mut cycle2_zero = cycle2.clone();
@@ -777,7 +865,10 @@ mod tests {
         let after_zero = store.publish(id, scope_a, &cycle2_zero, true);
         assert_eq!(after_zero["fiveHour"]["metrics"]["usedTokens"], 0);
         assert_eq!(after_zero["fiveHour"]["lastForecast"]["costUsd"], 20.0);
-        assert_eq!(after_zero["fiveHour"]["lastForecast"]["tokens"], 4_000_000.0);
+        assert_eq!(
+            after_zero["fiveHour"]["lastForecast"]["tokens"],
+            4_000_000.0
+        );
 
         // 重启后从 SQLite 恢复仍保留上一周期预估。
         drop(store);

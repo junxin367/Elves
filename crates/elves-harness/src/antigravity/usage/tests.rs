@@ -17,9 +17,7 @@ fn quota_identity_reads_only_agy_display_and_accepts_only_native_login_lines() {
     );
     let login = super::super::quota_identity::authenticated_email;
     assert_eq!(login("I1128 11:48:23.781867 52 server_oauth.go:226] OAuth: authenticated successfully as cli@example.test").as_deref(),Some("cli@example.test"));
-    assert!(
-        login("a message] OAuth: authenticated successfully as wrong@example.test").is_none()
-    );
+    assert!(login("a message] OAuth: authenticated successfully as wrong@example.test").is_none());
     assert!(login("I1128 11:48:23.781867 52 other.go:226] OAuth: authenticated successfully as wrong@example.test").is_none());
 
     let extract = super::super::quota_identity::extract_terminal_login_email;
@@ -104,7 +102,10 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
     );
     assert_eq!(
         service.cached_account_profile(&cfg).await,
-        (Some("junxin6376@gmail.com".to_owned()), Some("Ultra".to_owned()))
+        (
+            Some("junxin6376@gmail.com".to_owned()),
+            Some("Ultra".to_owned())
+        )
     );
 
     // 2. 确认已知邮箱换号时，必须清除旧账号等级，不能串号展示。
@@ -229,7 +230,10 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
     .unwrap();
     let aged_service = Antigravity::new(aged_root).unwrap();
     let aged_identity = aged_service.quota_identity(&wsl_cfg).await;
-    assert_eq!(aged_identity.email.as_deref(), Some("wsl.user@example.test"));
+    assert_eq!(
+        aged_identity.email.as_deref(),
+        Some("wsl.user@example.test")
+    );
     assert_eq!(aged_identity.tier(), Some("Google AI Ultra"));
     assert!(aged_identity.needs_email_revalidate());
     assert!(aged_identity.needs_tier_revalidate());
@@ -237,7 +241,10 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
         aged_service
             .account_profile_for_settings(&wsl_cfg, false)
             .await,
-        (Some("wsl.user@example.test".to_owned()), Some("Ultra".to_owned())),
+        (
+            Some("wsl.user@example.test".to_owned()),
+            Some("Ultra".to_owned())
+        ),
         "只读读取超过 72 小时的持久化账号与版本仍应直接复用展示"
     );
     let restarted_aged = Antigravity::new(aged_root).unwrap();
@@ -245,7 +252,10 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
         restarted_aged
             .account_profile_for_settings(&wsl_cfg, false)
             .await,
-        (Some("wsl.user@example.test".to_owned()), Some("Ultra".to_owned())),
+        (
+            Some("wsl.user@example.test".to_owned()),
+            Some("Ultra".to_owned())
+        ),
         "重启应直接从正式表 account_profiles 恢复账号与版本"
     );
     // 验证全新实例（root）写入 SQLite 正式表（且多账号共存，不创建散落 JSON）。
@@ -257,7 +267,10 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
     );
     assert!(
         !root
-            .join(format!("antigravity-account-{}.json", crate::hash(&cfg.instance_id())))
+            .join(format!(
+                "antigravity-account-{}.json",
+                crate::hash(&cfg.instance_id())
+            ))
             .exists(),
         "统一存入 SQLite 后不得再生成散落 antigravity-account-*.json 文件"
     );
@@ -374,8 +387,13 @@ async fn automatic_quota_reads_share_tui_and_isolate_accounts_and_failures() {
     let root = dir.path();
     let app = root.join("fixture-agy/app_storage.json");
     std::fs::create_dir(app.parent().unwrap()).unwrap();
-    let set_user = |who: &str| std::fs::write(&app,
-        json!({"agy.onboarding.lastLoginUsername":who}).to_string()).unwrap();
+    let set_user = |who: &str| {
+        std::fs::write(
+            &app,
+            json!({"agy.onboarding.lastLoginUsername":who}).to_string(),
+        )
+        .unwrap()
+    };
     let tier_file = root.join("tier.txt");
     let set_tier = |tier: &str| std::fs::write(&tier_file, tier).unwrap();
     set_user("first@example.test");
@@ -454,17 +472,28 @@ while ($true) {
     let valid = json!({"quota":{
         "gemini-5h":{"remaining_fraction":0.75,"reset_time":"1970-01-01T00:00:00Z"},
         "gemini-weekly":{"remaining_fraction":0.6,"reset_time":"1970-01-01T00:00:00Z"}}});
-    std::fs::write(&reply,valid.to_string()).unwrap();
-    let count = |name| std::fs::read_to_string(root.join(name)).unwrap_or_default().lines().count();
-    let cfg = EnvConfig { executable:cli.to_string_lossy().into_owned(), ..Default::default() };
+    std::fs::write(&reply, valid.to_string()).unwrap();
+    let count = |name| {
+        std::fs::read_to_string(root.join(name))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let cfg = EnvConfig {
+        executable: cli.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
     let service = Antigravity::new(root).unwrap();
-    let query = || service.subscription_usage(cfg.clone(),true,false,false);
+    let query = || service.subscription_usage(cfg.clone(), true, false, false);
     let wait_settled = || {
         let service = service.clone();
         let cfg = cfg.clone();
         async move {
             for _ in 0..80 {
-                let res = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+                let res = service
+                    .subscription_usage(cfg.clone(), true, false, false)
+                    .await
+                    .unwrap();
                 if res["refreshing"] != true {
                     return res;
                 }
@@ -485,91 +514,184 @@ while ($true) {
         .find(|r| r["refreshing"] == true)
         .or_else(|| results.get(1))
         .unwrap();
-    assert!(first["cacheStatus"]["retryAfterMs"].as_u64().is_some_and(|ms| ms > 0 && ms <= 60_000));
+    assert!(
+        first["cacheStatus"]["retryAfterMs"]
+            .as_u64()
+            .is_some_and(|ms| ms > 0 && ms <= 60_000)
+    );
     if second_concurrent["refreshing"] == true {
         assert!(
             second_concurrent["cacheStatus"]["retryAfterMs"].is_null(),
             "已有首次查询持锁在途时并发请求应立即返回 refreshing=true 而不阻塞"
         );
     } else {
-        assert_eq!(second_concurrent["usage"]["fiveHour"]["usedPercentage"], 25.0);
+        assert_eq!(
+            second_concurrent["usage"]["fiveHour"]["usedPercentage"],
+            25.0
+        );
     }
-    assert_eq!(first["usage"]["fiveHour"]["usedPercentage"],25.0);
-    assert_eq!(first["usage"]["accountEmail"],"first@example.test");
-    assert_eq!(first["usage"]["subscriptionType"],"Google AI Ultra");
-    assert_eq!(first["profile"]["subscriptionType"],"Google AI Ultra");
+    assert_eq!(first["usage"]["fiveHour"]["usedPercentage"], 25.0);
+    assert_eq!(first["usage"]["accountEmail"], "first@example.test");
+    assert_eq!(first["usage"]["subscriptionType"], "Google AI Ultra");
+    assert_eq!(first["profile"]["subscriptionType"], "Google AI Ultra");
     assert_eq!(first["refreshing"], false);
-    assert_eq!(count("calls.txt"),1,"自动并发请求只采集一次");
-    assert_eq!(count("acusage-calls.txt"),1,"缺少 plan_tier 时通过 ACP 补齐一次订阅等级");
+    assert_eq!(count("calls.txt"), 1, "自动并发请求只采集一次");
+    assert_eq!(
+        count("acusage-calls.txt"),
+        1,
+        "缺少 plan_tier 时通过 ACP 补齐一次订阅等级"
+    );
     let cached_hit = query().await.unwrap();
     assert_eq!(cached_hit["refreshing"], false);
-    assert!(cached_hit["cacheStatus"]["retryAfterMs"].as_u64().is_some_and(|ms| ms > 0 && ms <= 60_000));
-    assert_eq!(count("calls.txt"),1);
-    assert_eq!(count("acusage-calls.txt"),1);
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Some(Instant::now()-USAGE_REFRESH);
+    assert!(
+        cached_hit["cacheStatus"]["retryAfterMs"]
+            .as_u64()
+            .is_some_and(|ms| ms > 0 && ms <= 60_000)
+    );
+    assert_eq!(count("calls.txt"), 1);
+    assert_eq!(count("acusage-calls.txt"), 1);
+    service
+        .quota_usage_cache
+        .lock()
+        .await
+        .get_mut(&cfg.instance_id())
+        .unwrap()
+        .checked = Some(Instant::now() - USAGE_REFRESH);
     let kick = query().await.unwrap();
-    assert_eq!(kick["refreshing"], true, "已有完整缓存到期时应立即返回旧值并转入后台异步刷新");
-    assert_eq!(kick["usage"]["observedAtMs"], first["usage"]["observedAtMs"]);
+    assert_eq!(
+        kick["refreshing"], true,
+        "已有完整缓存到期时应立即返回旧值并转入后台异步刷新"
+    );
+    assert_eq!(
+        kick["usage"]["observedAtMs"],
+        first["usage"]["observedAtMs"]
+    );
     let refreshed = wait_settled().await;
-    assert_eq!(refreshed["usage"]["subscriptionType"],"Google AI Ultra");
-    assert_eq!(count("calls.txt"),2);
-    assert_eq!(count("starts.txt"),1,"到期自动查询复用同一 TUI");
-    assert_eq!(count("acusage-calls.txt"),1,"同账号等级缓存有效时不重复启动 ACP");
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Some(Instant::now()-USAGE_REFRESH);
-    std::fs::write(&reply,"error").unwrap();
+    assert_eq!(refreshed["usage"]["subscriptionType"], "Google AI Ultra");
+    assert_eq!(count("calls.txt"), 2);
+    assert_eq!(count("starts.txt"), 1, "到期自动查询复用同一 TUI");
+    assert_eq!(
+        count("acusage-calls.txt"),
+        1,
+        "同账号等级缓存有效时不重复启动 ACP"
+    );
+    service
+        .quota_usage_cache
+        .lock()
+        .await
+        .get_mut(&cfg.instance_id())
+        .unwrap()
+        .checked = Some(Instant::now() - USAGE_REFRESH);
+    std::fs::write(&reply, "error").unwrap();
     let kick_fail = query().await.unwrap();
     assert_eq!(kick_fail["refreshing"], true);
     let failed = wait_settled().await;
-    assert!(failed["cacheStatus"]["error"]["message"].as_str().unwrap().contains("statusLine"));
+    assert!(
+        failed["cacheStatus"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("statusLine")
+    );
     assert!(
         failed["cacheStatus"]["retryAfterMs"]
             .as_u64()
             .is_some_and(|ms| ms > 0 && ms <= FAILURE_RETRY.as_millis() as u64),
         "瞬时失败应按短退避（<= 15 秒）回传剩余退避时间: {failed}"
     );
-    assert_eq!(failed["usage"]["observedAtMs"],refreshed["usage"]["observedAtMs"]);
-    let attempts=count("calls.txt");
-    assert_eq!(query().await.unwrap()["usage"]["observedAtMs"],failed["usage"]["observedAtMs"]);
-    assert_eq!(count("calls.txt"),attempts,"瞬时失败退避期内自动轮询不重复采集");
+    assert_eq!(
+        failed["usage"]["observedAtMs"],
+        refreshed["usage"]["observedAtMs"]
+    );
+    let attempts = count("calls.txt");
+    assert_eq!(
+        query().await.unwrap()["usage"]["observedAtMs"],
+        failed["usage"]["observedAtMs"]
+    );
+    assert_eq!(
+        count("calls.txt"),
+        attempts,
+        "瞬时失败退避期内自动轮询不重复采集"
+    );
     // 验证手动展开在超过 5 秒最小防抖后允许立即重试并恢复正常数据。
-    std::fs::write(&reply,valid.to_string()).unwrap();
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
-        Some(Instant::now() - MANUAL_FAILURE_RETRY - Duration::from_secs(1));
-    let manual_kick = service.subscription_usage(cfg.clone(), true, false, true).await.unwrap();
-    assert_eq!(manual_kick["refreshing"], true, "失败超过 5 秒后手动点击应立即启动后台重试");
+    std::fs::write(&reply, valid.to_string()).unwrap();
+    service
+        .quota_usage_cache
+        .lock()
+        .await
+        .get_mut(&cfg.instance_id())
+        .unwrap()
+        .checked = Some(Instant::now() - MANUAL_FAILURE_RETRY - Duration::from_secs(1));
+    let manual_kick = service
+        .subscription_usage(cfg.clone(), true, false, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        manual_kick["refreshing"], true,
+        "失败超过 5 秒后手动点击应立即启动后台重试"
+    );
     let recovered = wait_settled().await;
-    assert!(recovered["cacheStatus"]["error"].is_null(), "重试成功后应清除失败状态: {recovered}");
-    assert!(count("calls.txt") > attempts, "手动重试应触发新一轮真实 TUI 采集");
+    assert!(
+        recovered["cacheStatus"]["error"].is_null(),
+        "重试成功后应清除失败状态: {recovered}"
+    );
+    assert!(
+        count("calls.txt") > attempts,
+        "手动重试应触发新一轮真实 TUI 采集"
+    );
     let old = service.quota_identity(&cfg).await;
     set_user("second@example.test");
     set_tier("Google AI Pro");
-    let second=query().await.unwrap();
-    assert_ne!(second["accountScope"],first["accountScope"]);
-    assert_eq!(second["usage"]["accountEmail"],"second@example.test");
-    assert_eq!(second["usage"]["subscriptionType"],"Google AI Pro");
-    assert_eq!(count("acusage-calls.txt"),2,"换号后重新通过 ACP 补齐新账号等级");
-    assert!(count("starts.txt")>=2,"换号后释放旧 TUI");
-    assert!(service.read_quota_account_usage(&cfg,&old).await.is_null());
+    let second = query().await.unwrap();
+    assert_ne!(second["accountScope"], first["accountScope"]);
+    assert_eq!(second["usage"]["accountEmail"], "second@example.test");
+    assert_eq!(second["usage"]["subscriptionType"], "Google AI Pro");
+    assert_eq!(
+        count("acusage-calls.txt"),
+        2,
+        "换号后重新通过 ACP 补齐新账号等级"
+    );
+    assert!(count("starts.txt") >= 2, "换号后释放旧 TUI");
+    assert!(service.read_quota_account_usage(&cfg, &old).await.is_null());
     // 验证 ACP 等级探测失败时不阻塞额度返回，并在 10 分钟内退避不重复启动 ACP。
     set_user("third@example.test");
     set_tier("fail");
     let third = query().await.unwrap();
-    assert_eq!(third["usage"]["accountEmail"],"third@example.test");
+    assert_eq!(third["usage"]["accountEmail"], "third@example.test");
     assert!(third["usage"]["subscriptionType"].is_null());
-    assert_eq!(count("acusage-calls.txt"),3);
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Some(Instant::now()-USAGE_REFRESH);
+    assert_eq!(count("acusage-calls.txt"), 3);
+    service
+        .quota_usage_cache
+        .lock()
+        .await
+        .get_mut(&cfg.instance_id())
+        .unwrap()
+        .checked = Some(Instant::now() - USAGE_REFRESH);
     let _ = query().await.unwrap();
     let third_again = wait_settled().await;
-    assert_eq!(third_again["usage"]["accountEmail"],"third@example.test");
-    assert_eq!(count("acusage-calls.txt"),3,"ACP 等级探测失败后在退避期内不重复触发");
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Some(Instant::now()-USAGE_REFRESH);
+    assert_eq!(third_again["usage"]["accountEmail"], "third@example.test");
+    assert_eq!(
+        count("acusage-calls.txt"),
+        3,
+        "ACP 等级探测失败后在退避期内不重复触发"
+    );
+    service
+        .quota_usage_cache
+        .lock()
+        .await
+        .get_mut(&cfg.instance_id())
+        .unwrap()
+        .checked = Some(Instant::now() - USAGE_REFRESH);
     let mut signed_out = valid.clone();
     signed_out["status"] = json!("ERROR");
-    std::fs::write(&reply,signed_out.to_string()).unwrap();
+    std::fs::write(&reply, signed_out.to_string()).unwrap();
     let _ = query().await.unwrap();
     let out = wait_settled().await;
-    assert!(out["profile"]["accountEmail"].is_null() && out["profile"]["subscriptionType"].is_null() && out["usage"].is_null());
-    assert_eq!(out["cacheStatus"]["error"]["kind"],"unauthenticated");
+    assert!(
+        out["profile"]["accountEmail"].is_null()
+            && out["profile"]["subscriptionType"].is_null()
+            && out["usage"].is_null()
+    );
+    assert_eq!(out["cacheStatus"]["error"]["kind"], "unauthenticated");
     service.release().await;
 }
 
@@ -588,20 +710,47 @@ fn quota_cooldown_distinguishes_normal_transient_failure_manual_retry_and_unauth
     };
     let healthy = entry(Duration::from_secs(20), Value::Null);
     assert!(cached_quota_usage(Some(&healthy), &cfg, "s1", false).0);
-    assert!(cached_quota_usage(Some(&healthy), &cfg, "s1", true).0, "健康缓存不受手动点击影响");
+    assert!(
+        cached_quota_usage(Some(&healthy), &cfg, "s1", true).0,
+        "健康缓存不受手动点击影响"
+    );
     assert!(quota_retry_after_ms(&healthy).is_some_and(|ms| ms > 30_000 && ms <= 41_000));
 
-    let transient = entry(Duration::from_secs(8), crate::cache::failure("query_failed", "timeout"));
-    assert!(cached_quota_usage(Some(&transient), &cfg, "s1", false).0, "瞬时失败 8 秒时仍在 15 秒自动退避内");
-    assert!(!cached_quota_usage(Some(&transient), &cfg, "s1", true).0, "瞬时失败超过 5 秒后手动点击允许立即重试");
+    let transient = entry(
+        Duration::from_secs(8),
+        crate::cache::failure("query_failed", "timeout"),
+    );
+    assert!(
+        cached_quota_usage(Some(&transient), &cfg, "s1", false).0,
+        "瞬时失败 8 秒时仍在 15 秒自动退避内"
+    );
+    assert!(
+        !cached_quota_usage(Some(&transient), &cfg, "s1", true).0,
+        "瞬时失败超过 5 秒后手动点击允许立即重试"
+    );
     assert!(quota_retry_after_ms(&transient).is_some_and(|ms| ms > 0 && ms <= 8_000));
 
-    let transient_expired = entry(Duration::from_secs(16), crate::cache::failure("query_failed", "timeout"));
-    assert!(!cached_quota_usage(Some(&transient_expired), &cfg, "s1", false).0, "瞬时失败超过 15 秒自动恢复重试");
+    let transient_expired = entry(
+        Duration::from_secs(16),
+        crate::cache::failure("query_failed", "timeout"),
+    );
+    assert!(
+        !cached_quota_usage(Some(&transient_expired), &cfg, "s1", false).0,
+        "瞬时失败超过 15 秒自动恢复重试"
+    );
 
-    let unauth = entry(Duration::from_secs(20), crate::cache::failure("unauthenticated", "401"));
-    assert!(cached_quota_usage(Some(&unauth), &cfg, "s1", false).0, "未登录仍保持 60 秒自动退避");
-    assert!(!cached_quota_usage(Some(&unauth), &cfg, "s1", true).0, "未登录超过 5 秒后手动点击允许复核");
+    let unauth = entry(
+        Duration::from_secs(20),
+        crate::cache::failure("unauthenticated", "401"),
+    );
+    assert!(
+        cached_quota_usage(Some(&unauth), &cfg, "s1", false).0,
+        "未登录仍保持 60 秒自动退避"
+    );
+    assert!(
+        !cached_quota_usage(Some(&unauth), &cfg, "s1", true).0,
+        "未登录超过 5 秒后手动点击允许复核"
+    );
 }
 
 #[cfg(windows)]
@@ -612,7 +761,11 @@ async fn live_real_local_agy_dual_channel_quota_email_and_tier() {
         && !service_exe.trim().is_empty()
     {
         let path = std::path::PathBuf::from(service_exe);
-        assert!(path.is_file(), "指定的 elves.exe 不存在: {}", path.display());
+        assert!(
+            path.is_file(),
+            "指定的 elves.exe 不存在: {}",
+            path.display()
+        );
         crate::service::set_service_executable(path);
     }
     let exe = directories::BaseDirs::new()
@@ -630,10 +783,7 @@ async fn live_real_local_agy_dual_channel_quota_email_and_tier() {
     crate::account_profile::upsert_active_account(
         dir.path(),
         crate::account_profile::AccountProfileRecord {
-            profile_id: crate::account_profile::account_profile_id(
-                &cfg.instance_id(),
-                &live_scope,
-            ),
+            profile_id: crate::account_profile::account_profile_id(&cfg.instance_id(), &live_scope),
             backend: "antigravity".to_owned(),
             instance_id: cfg.instance_id(),
             account_scope: live_scope,
@@ -668,7 +818,9 @@ async fn live_real_local_agy_dual_channel_quota_email_and_tier() {
     assert_eq!(res["usage"]["accountEmail"].as_str(), Some(email));
     assert_eq!(res["usage"]["subscriptionType"].as_str(), Some(tier));
     assert!(
-        res["usage"]["groups"].as_array().is_some_and(|g| !g.is_empty()),
+        res["usage"]["groups"]
+            .as_array()
+            .is_some_and(|g| !g.is_empty()),
         "真实 TUI 应返回非空额度分组: {res}"
     );
     let (cached_email, cached_plan) = service.cached_account_profile(&cfg).await;
@@ -681,12 +833,11 @@ async fn live_real_local_agy_dual_channel_quota_email_and_tier() {
 #[tokio::test]
 #[ignore = "需要通过环境变量指定已登录官方 agy CLI 的 WSL 发行版（ELVES_LIVE_AGY_WSL_DISTRO / USER / EXE）进行真实双通道联调验收"]
 async fn live_real_wsl_agy_dual_channel_quota_email_and_tier() {
-    let distribution = std::env::var("ELVES_LIVE_AGY_WSL_DISTRO")
-        .expect("请设置 ELVES_LIVE_AGY_WSL_DISTRO");
-    let user = std::env::var("ELVES_LIVE_AGY_WSL_USER")
-        .expect("请设置 ELVES_LIVE_AGY_WSL_USER");
-    let executable = std::env::var("ELVES_LIVE_AGY_WSL_EXE")
-        .expect("请设置 ELVES_LIVE_AGY_WSL_EXE");
+    let distribution =
+        std::env::var("ELVES_LIVE_AGY_WSL_DISTRO").expect("请设置 ELVES_LIVE_AGY_WSL_DISTRO");
+    let user = std::env::var("ELVES_LIVE_AGY_WSL_USER").expect("请设置 ELVES_LIVE_AGY_WSL_USER");
+    let executable =
+        std::env::var("ELVES_LIVE_AGY_WSL_EXE").expect("请设置 ELVES_LIVE_AGY_WSL_EXE");
     let dir = tempfile::tempdir().unwrap();
     let cfg = EnvConfig {
         distribution,
@@ -697,10 +848,7 @@ async fn live_real_wsl_agy_dual_channel_quota_email_and_tier() {
     crate::account_profile::upsert_active_account(
         dir.path(),
         crate::account_profile::AccountProfileRecord {
-            profile_id: crate::account_profile::account_profile_id(
-                &cfg.instance_id(),
-                &live_scope,
-            ),
+            profile_id: crate::account_profile::account_profile_id(&cfg.instance_id(), &live_scope),
             backend: "antigravity".to_owned(),
             instance_id: cfg.instance_id(),
             account_scope: live_scope,
@@ -730,12 +878,17 @@ async fn live_real_wsl_agy_dual_channel_quota_email_and_tier() {
         .unwrap();
     let email = res["profile"]["accountEmail"].as_str().unwrap_or("");
     let tier = res["profile"]["subscriptionType"].as_str().unwrap_or("");
-    assert!(email.contains('@'), "WSL 真实 TUI 应跳过未信任主目录弹窗并返回有效邮箱: {res}");
+    assert!(
+        email.contains('@'),
+        "WSL 真实 TUI 应跳过未信任主目录弹窗并返回有效邮箱: {res}"
+    );
     assert!(!tier.is_empty(), "WSL 真实双通道应保留有效订阅等级: {res}");
     assert_eq!(res["usage"]["accountEmail"].as_str(), Some(email));
     assert_eq!(res["usage"]["subscriptionType"].as_str(), Some(tier));
     assert!(
-        res["usage"]["groups"].as_array().is_some_and(|g| !g.is_empty()),
+        res["usage"]["groups"]
+            .as_array()
+            .is_some_and(|g| !g.is_empty()),
         "WSL 真实 TUI 应返回非空额度分组: {res}"
     );
     let (cached_email, cached_plan) = service.cached_account_profile(&cfg).await;
@@ -778,11 +931,20 @@ fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
         assert_eq!(
             command.as_std().get_args().collect::<Vec<_>>(),
             [
-                "--distribution", "fixture-distro", "--user", "fixture-user",
-                "--cd", "~", "--exec", "/bin/bash", "-lc",
-                "export AGY_CLI_DISABLE_AUTO_UPDATE=true; exec \"$@\"", "--",
+                "--distribution",
+                "fixture-distro",
+                "--user",
+                "fixture-user",
+                "--cd",
+                "~",
+                "--exec",
+                "/bin/bash",
+                "-lc",
+                "export AGY_CLI_DISABLE_AUTO_UPDATE=true; exec \"$@\"",
+                "--",
                 "/fixture/bin/agy"
-            ].map(std::ffi::OsStr::new)
+            ]
+            .map(std::ffi::OsStr::new)
         );
     }
 }
@@ -808,20 +970,33 @@ async fn isolated_cli_is_windowless_and_preserves_stdio_and_failure_status() {
         std::process::exit(17);
     }
     let config = EnvConfig {
-        executable: std::env::current_exe().unwrap().to_string_lossy().into_owned(),
+        executable: std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         ..EnvConfig::default()
     };
-    let mut child = build_isolated_cli_command(&config).unwrap()
+    let mut child = build_isolated_cli_command(&config)
+        .unwrap()
         .args(["--exact", TEST, "--nocapture"])
         .env(STAGE, "leaf")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .spawn().unwrap();
-    child.stdin.take().unwrap().write_all(b"query-payload").await.unwrap();
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"query-payload")
+        .await
+        .unwrap();
     let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(output.status.code(), Some(17));
     assert!(String::from_utf8_lossy(&output.stdout).contains("hidden-query:query-payload"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("hidden-query-error"));
@@ -855,14 +1030,12 @@ fn normalizes_cli_usage_groups_and_epoch_zero_reset_times() {
             }
         }
     });
-    let usage = normalize_cli_usage(
-        &raw,
-        123456,
-        true,
-    );
+    let usage = normalize_cli_usage(&raw, 123456, true);
     assert_eq!(usage["source"], "antigravity-native-usage");
-    assert!(usage["accountEmail"].is_null() && usage["subscriptionType"].is_null(),
-        "额度结果不携带或推测身份，统一从当前账号缓存附加");
+    assert!(
+        usage["accountEmail"].is_null() && usage["subscriptionType"].is_null(),
+        "额度结果不携带或推测身份，统一从当前账号缓存附加"
+    );
     assert_eq!(usage["hostLocal"], true);
     let groups = usage["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 2);
@@ -871,30 +1044,43 @@ fn normalizes_cli_usage_groups_and_epoch_zero_reset_times() {
     assert_eq!(groups[0]["fiveHour"]["resetsAt"], "2026-11-26T17:09:10Z");
     assert_eq!(groups[1]["id"], "thirdParty");
     assert_eq!(groups[1]["fiveHour"]["usedPercentage"], 0.0);
-    assert!(groups[1]["fiveHour"]["resetsAt"].is_null(), "epoch 0 必须归一化为 null");
+    assert!(
+        groups[1]["fiveHour"]["resetsAt"].is_null(),
+        "epoch 0 必须归一化为 null"
+    );
     assert!(groups[1]["sevenDay"]["resetsAt"].is_null());
-    let tui = normalize_tui_usage(&json!({"quota":{
-        "gemini-5h":{"remaining_fraction":0.25,"reset_time":"2026-12-01T07:00:00Z"},
-        "gemini-weekly":{"remaining_fraction":0.0,"reset_time":"2026-12-03T07:00:00Z"},
-        "3p-5h":{"remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"},
-        "3p-weekly":{"remaining_fraction":0.8,"reset_time":"2026-12-03T14:00:00Z"},
-        "ai-credits":{"remaining_amount":42}
-    }}), 123456, false);
+    let tui = normalize_tui_usage(
+        &json!({"quota":{
+            "gemini-5h":{"remaining_fraction":0.25,"reset_time":"2026-12-01T07:00:00Z"},
+            "gemini-weekly":{"remaining_fraction":0.0,"reset_time":"2026-12-03T07:00:00Z"},
+            "3p-5h":{"remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"},
+            "3p-weekly":{"remaining_fraction":0.8,"reset_time":"2026-12-03T14:00:00Z"},
+            "ai-credits":{"remaining_amount":42}
+        }}),
+        123456,
+        false,
+    );
     let groups = tui["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 2, "积分余额不能冒充 5h/7d 额度");
     assert_eq!(groups[0]["id"], "gemini", "TUI 分组顺序必须固定为左 Gemini");
-    assert_eq!(groups[1]["id"], "thirdParty", "TUI 分组顺序必须固定为右 Claude · GPT");
+    assert_eq!(
+        groups[1]["id"], "thirdParty",
+        "TUI 分组顺序必须固定为右 Claude · GPT"
+    );
     let gemini = &groups[0];
     let third_party = &groups[1];
-    assert_eq!(gemini["fiveHour"]["usedPercentage"],75.0);
-    assert_eq!(gemini["sevenDay"]["usedPercentage"],100.0);
-    assert_eq!(third_party["fiveHour"]["usedPercentage"],0.0);
+    assert_eq!(gemini["fiveHour"]["usedPercentage"], 75.0);
+    assert_eq!(gemini["sevenDay"]["usedPercentage"], 100.0);
+    assert_eq!(third_party["fiveHour"]["usedPercentage"], 0.0);
     assert!(third_party["fiveHour"]["resetsAt"].is_null());
     let windows = collect_active_windows(&usage);
-    let earliest = windows.iter().map(|s|s.start_ms).min().unwrap();
-    let latest = windows.iter().map(|s|s.start_ms).max().unwrap();
+    let earliest = windows.iter().map(|s| s.start_ms).min().unwrap();
+    let latest = windows.iter().map(|s| s.start_ms).max().unwrap();
     assert_eq!(local_windows(&usage, earliest).len(), windows.len());
-    assert!(local_windows(&usage, latest+1).is_empty(), "本实例旧窗口跨换号时间时不能用于预测");
+    assert!(
+        local_windows(&usage, latest + 1).is_empty(),
+        "本实例旧窗口跨换号时间时不能用于预测"
+    );
 }
 
 #[test]
@@ -1015,7 +1201,8 @@ fn scans_local_transcript_windows_pricing_subagent_serving_tags_by_base_model() 
 }
 
 #[tokio::test]
-async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_after_failure_or_inflight() {
+async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_after_failure_or_inflight()
+ {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cfg = EnvConfig {
@@ -1076,7 +1263,10 @@ async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_af
         .await
         .unwrap();
     assert_eq!(hit["refreshing"], false);
-    assert_eq!(hit["usage"]["groups"][0]["fiveHour"]["usedPercentage"], 10.0);
+    assert_eq!(
+        hit["usage"]["groups"][0]["fiveHour"]["usedPercentage"],
+        10.0
+    );
 
     // 3. 首次无完整快照且已有过往失败记录、退避到期后：走后台异步刷新返回 refreshing=true，不同步阻塞。
     service.quota_snapshots.clear(&binding, &initial.scope);
@@ -1155,7 +1345,9 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
             "sevenDay": {"usedPercentage": 10.0, "resetsAt": null}
         }]
     });
-    service.quota_snapshots.publish(&binding, &scope_a, &snap_a, false);
+    service
+        .quota_snapshots
+        .publish(&binding, &scope_a, &snap_a, false);
     assert!(
         service
             .quota_snapshots
@@ -1180,7 +1372,9 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
         .await;
     let scope_b = id_b.scope.clone();
     assert_ne!(scope_a, scope_b);
-    service.quota_snapshots.publish(&binding, &scope_b, &snap_a, false);
+    service
+        .quota_snapshots
+        .publish(&binding, &scope_b, &snap_a, false);
     assert!(
         service
             .quota_snapshots
@@ -1201,10 +1395,9 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
         "多账号切回历史账号时必须刷新 changed_at: old={old_changed_at_a}, new={}",
         back_to_a.changed_at
     );
-    let persisted_a =
-        crate::account_profile::read_active_account(root, &cfg.instance_id())
-            .unwrap()
-            .unwrap();
+    let persisted_a = crate::account_profile::read_active_account(root, &cfg.instance_id())
+        .unwrap()
+        .unwrap();
     assert_eq!(
         persisted_a.metadata["changedAt"].as_u64(),
         Some(back_to_a.changed_at),
@@ -1240,7 +1433,10 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
     assert!(logged_out.signed_out);
     assert_ne!(logged_out.scope, scope_a);
     assert!(
-        service.quota_snapshots.get(&binding, &logged_out.scope).is_null(),
+        service
+            .quota_snapshots
+            .get(&binding, &logged_out.scope)
+            .is_null(),
         "显式登出态对外必须立刻隐藏原账号额度快照"
     );
     assert!(
@@ -1269,13 +1465,19 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
         )
         .await;
     assert!(!relogin_same.signed_out);
-    assert_eq!(relogin_same.scope, scope_a, "同邮箱掉线重登应恢复原 scope 以衔接历史预测");
+    assert_eq!(
+        relogin_same.scope, scope_a,
+        "同邮箱掉线重登应恢复原 scope 以衔接历史预测"
+    );
     assert_eq!(
         relogin_same.changed_at, prev_changed_at_a,
         "同邮箱掉线重登不得重复推进 changed_at 屏蔽未重置窗口"
     );
     assert!(
-        service.quota_snapshots.get(&binding, &relogin_same.scope).is_object(),
+        service
+            .quota_snapshots
+            .get(&binding, &relogin_same.scope)
+            .is_object(),
         "同邮箱重登后应立即恢复 SQLite 中的原账号额度快照"
     );
 
@@ -1297,11 +1499,10 @@ async fn local_quota_cache_hits_when_five_hour_expired_and_seven_day_active() {
     let mut owner = service.quota_identity(&cfg).await;
     let now = now_ms();
     owner.changed_at = now.saturating_sub(8 * 24 * 60 * 60 * 1000);
-    let five_expired = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now - 60_000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
+    let five_expired =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now - 60_000) as i64)
+            .unwrap()
+            .to_rfc3339();
     let seven_active = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
         (now + 3 * 24 * 60 * 60 * 1000) as i64,
     )
@@ -1350,16 +1551,12 @@ async fn local_quota_cache_hits_when_five_hour_expired_and_seven_day_active() {
         "5h 已过期、7d 仍活跃时 cached_local_quota_usage 必须命中活跃窗口签名缓存"
     );
     assert_eq!(
-        service
-            .local_quota_usage(&cfg, &owner, &usage, true)
-            .await,
+        service.local_quota_usage(&cfg, &owner, &usage, true).await,
         metrics,
         "60 秒内且官方快照未推进时再次调用 local_quota_usage 必须命中缓存而不触发重扫"
     );
     assert_eq!(
-        service
-            .local_quota_usage(&cfg, &owner, &usage, false)
-            .await,
+        service.local_quota_usage(&cfg, &owner, &usage, false).await,
         metrics
     );
     assert!(
@@ -1383,20 +1580,27 @@ fn cli_usage_unauthenticated_classifier_ignores_boot_warnings_on_success() {
     );
     let err401 = json!({"status":"ERROR","error":{"code":401,"status":"UNAUTHENTICATED"}});
     assert!(is_cli_usage_unauthenticated(Some(&err401), "", true));
-    let err_msg = json!({"status":"ERROR","error":{"message":"You are not logged into Antigravity."}});
+    let err_msg =
+        json!({"status":"ERROR","error":{"message":"You are not logged into Antigravity."}});
     assert!(is_cli_usage_unauthenticated(Some(&err_msg), "", false));
     assert!(is_cli_usage_unauthenticated(
         None,
         "error: You are not logged into Antigravity.",
         false
     ));
-    assert!(!is_cli_usage_unauthenticated(None, "transient network error", false));
+    assert!(!is_cli_usage_unauthenticated(
+        None,
+        "transient network error",
+        false
+    ));
 }
 
 // 旧版 agy 不认识 `usage` 子命令时要识别出来并给出版本要求，而不是当成普通失败。
 #[test]
 fn old_agy_without_usage_subcommand_is_recognized() {
-    assert!(cli_usage_subcommand_unsupported("error: unexpected argument \"usage\" found\n"));
+    assert!(cli_usage_subcommand_unsupported(
+        "error: unexpected argument \"usage\" found\n"
+    ));
     assert!(!cli_usage_subcommand_unsupported("temporary print failure"));
     assert!(!cli_usage_subcommand_unsupported(""));
 }
@@ -1416,12 +1620,7 @@ fn parse_cli_login_status_handles_1_5_28_signed_in_signed_out_and_legacy_1_5_27(
     );
     // 1.5.27 实测退出码 0 但在 stderr 打印 unexpected argument "login"，绝不能误判为已登录。
     assert_eq!(
-        parse_cli_login_status(
-            true,
-            Some(0),
-            "",
-            "Error: unexpected argument \"login\".\n"
-        ),
+        parse_cli_login_status(true, Some(0), "", "Error: unexpected argument \"login\".\n"),
         CliLoginStatus::Unsupported
     );
     assert!(matches!(
@@ -1629,12 +1828,30 @@ while ($true) {
         .await
         .unwrap();
     assert_eq!(first["refreshing"], false);
-    assert!(first["cacheStatus"]["error"].is_null(), "兜底成功后不应残留错误: {first}");
-    assert!((first["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 28.0).abs() < 1e-6);
+    assert!(
+        first["cacheStatus"]["error"].is_null(),
+        "兜底成功后不应残留错误: {first}"
+    );
+    assert!(
+        (first["usage"]["fiveHour"]["usedPercentage"]
+            .as_f64()
+            .unwrap()
+            - 28.0)
+            .abs()
+            < 1e-6
+    );
     assert_eq!(first["usage"]["accountEmail"], "fallback@example.test");
     assert_eq!(first["usage"]["subscriptionType"], "Google AI Pro");
-    assert_eq!(lines("usage-calls.txt"), vec!["usage --json true".to_owned()], "兜底必须以 `usage --json` 触发一次且禁用自动更新");
-    assert_eq!(lines("tui-starts.txt"), vec!["true".to_owned()], "TUI 必须禁用自动更新");
+    assert_eq!(
+        lines("usage-calls.txt"),
+        vec!["usage --json true".to_owned()],
+        "兜底必须以 `usage --json` 触发一次且禁用自动更新"
+    );
+    assert_eq!(
+        lines("tui-starts.txt"),
+        vec!["true".to_owned()],
+        "TUI 必须禁用自动更新"
+    );
 
     // 2. TUI 恢复正常后，因尚未确认原生邮箱（native_at=0），本次先走 TUI 确认邮箱并落盘 native_at。
     set_tui("ok");
@@ -1645,11 +1862,25 @@ while ($true) {
         .get_mut(&cfg.instance_id())
         .unwrap()
         .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
     let via_tui = wait_settled().await;
     assert!(via_tui["cacheStatus"]["error"].is_null());
-    assert!((via_tui["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 40.0).abs() < 1e-6);
-    assert_eq!(lines("usage-calls.txt").len(), 1, "首次确认邮箱阶段 TUI 正常时不调用 usage 兜底");
+    assert!(
+        (via_tui["usage"]["fiveHour"]["usedPercentage"]
+            .as_f64()
+            .unwrap()
+            - 40.0)
+            .abs()
+            < 1e-6
+    );
+    assert_eq!(
+        lines("usage-calls.txt").len(),
+        1,
+        "首次确认邮箱阶段 TUI 正常时不调用 usage 兜底"
+    );
 
     // 3. 邮箱已确认后，稳态到期刷新升级为直接走 `agy usage --json` 主通道（不触发 TUI）。
     set_tui("error");
@@ -1661,11 +1892,28 @@ while ($true) {
         .get_mut(&cfg.instance_id())
         .unwrap()
         .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
     let via_cli_primary = wait_settled().await;
-    assert!(via_cli_primary["cacheStatus"]["error"].is_null(), "稳态 usage 主通道应成功: {via_cli_primary}");
-    assert!((via_cli_primary["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 28.0).abs() < 1e-6);
-    assert_eq!(lines("usage-calls.txt").len(), 2, "邮箱确认后应直接走 usage 主通道");
+    assert!(
+        via_cli_primary["cacheStatus"]["error"].is_null(),
+        "稳态 usage 主通道应成功: {via_cli_primary}"
+    );
+    assert!(
+        (via_cli_primary["usage"]["fiveHour"]["usedPercentage"]
+            .as_f64()
+            .unwrap()
+            - 28.0)
+            .abs()
+            < 1e-6
+    );
+    assert_eq!(
+        lines("usage-calls.txt").len(),
+        2,
+        "邮箱确认后应直接走 usage 主通道"
+    );
 
     // 4. 稳态 usage 主通道失败（非 401）时，自动回退 TUI；若 TUI 也失败，合并报错并带出脱敏 stderr 摘要。
     set_tui("error");
@@ -1677,7 +1925,10 @@ while ($true) {
         .get_mut(&cfg.instance_id())
         .unwrap()
         .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
     let both_failed = wait_settled().await;
     let err_msg = both_failed["cacheStatus"]["error"]["message"]
         .as_str()
@@ -1686,7 +1937,10 @@ while ($true) {
         err_msg.contains("temporary print failure") && err_msg.contains("TUI 兜底"),
         "错误须同时反映 usage 主通道 stderr 原因与 TUI 兜底失败: {err_msg}"
     );
-    assert_eq!(both_failed["usage"]["observedAtMs"], via_cli_primary["usage"]["observedAtMs"]);
+    assert_eq!(
+        both_failed["usage"]["observedAtMs"],
+        via_cli_primary["usage"]["observedAtMs"]
+    );
     assert_eq!(lines("usage-calls.txt").len(), 3);
 
     // 5. 稳态 usage 主通道明确返回 401 未登录时，立即进入 unauthenticated 并清空快照，不回退 TUI。
@@ -1699,11 +1953,18 @@ while ($true) {
         .get_mut(&cfg.instance_id())
         .unwrap()
         .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
     let unauth = wait_settled().await;
     assert_eq!(unauth["cacheStatus"]["error"]["kind"], "unauthenticated");
     assert!(unauth["usage"].is_null());
-    assert_eq!(lines("usage-calls.txt").len(), 4, "usage 主通道已明确 401 时不得再回退 TUI");
+    assert_eq!(
+        lines("usage-calls.txt").len(),
+        4,
+        "usage 主通道已明确 401 时不得再回退 TUI"
+    );
 
     // 6. 登出态重探在支持 `agy usage` 时先走秒级 CLI 探活，CLI 返回 401 时立即结束不拉起 30s TUI；
     //    当 CLI 已恢复成功但 TUI 补邮箱仍返回 401 时，同样严格标记 unauthenticated 不吞掉 401。
@@ -1716,11 +1977,21 @@ while ($true) {
         .get_mut(&cfg.instance_id())
         .unwrap()
         .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
     let tui_unauth = wait_settled().await;
-    assert_eq!(tui_unauth["cacheStatus"]["error"]["kind"], "unauthenticated");
+    assert_eq!(
+        tui_unauth["cacheStatus"]["error"]["kind"],
+        "unauthenticated"
+    );
     assert!(tui_unauth["usage"].is_null());
-    assert_eq!(lines("usage-calls.txt").len(), 5, "登出态经 CLI 探活后若 TUI 返回 401 须严格标记 unauthenticated");
+    assert_eq!(
+        lines("usage-calls.txt").len(),
+        5,
+        "登出态经 CLI 探活后若 TUI 返回 401 须严格标记 unauthenticated"
+    );
 
     service.release().await;
 }
@@ -1813,9 +2084,8 @@ while ($true) {
     )
     .unwrap();
     let now_utc = chrono::Utc::now();
-    let future = |d: chrono::Duration| {
-        (now_utc + d).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    };
+    let future =
+        |d: chrono::Duration| (now_utc + d).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     std::fs::write(
         root.join("usage-reply.json"),
         json!({
@@ -1869,36 +2139,85 @@ while ($true) {
     };
 
     // 1. 首次走 TUI 确认邮箱（40% 已用）。
-    let first = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
-    assert!((first["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 40.0).abs() < 1e-6);
+    let first = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    assert!(
+        (first["usage"]["fiveHour"]["usedPercentage"]
+            .as_f64()
+            .unwrap()
+            - 40.0)
+            .abs()
+            < 1e-6
+    );
     assert_eq!(usage_calls(), 0);
 
     // 2. 第二次尝试 usage 主通道，遇到旧版 `unexpected argument "usage"` 自动回退 TUI 并缓存不支持标记。
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
-        Some(Instant::now() - USAGE_REFRESH);
-    let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+    service
+        .quota_usage_cache
+        .lock()
+        .await
+        .get_mut(&cfg.instance_id())
+        .unwrap()
+        .checked = Some(Instant::now() - USAGE_REFRESH);
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
     let second = wait_settled().await;
     assert!(second["cacheStatus"]["error"].is_null());
     assert_eq!(usage_calls(), 1);
 
     // 3. 第三次到期刷新不再浪费冷启 `agy usage`，直接走 TUI。
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
-        Some(Instant::now() - USAGE_REFRESH);
-    let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+    service
+        .quota_usage_cache
+        .lock()
+        .await
+        .get_mut(&cfg.instance_id())
+        .unwrap()
+        .checked = Some(Instant::now() - USAGE_REFRESH);
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
     let third = wait_settled().await;
     assert!(third["cacheStatus"]["error"].is_null());
-    assert_eq!(usage_calls(), 1, "已标记旧版不支持时不应重复调用 `agy usage`");
+    assert_eq!(
+        usage_calls(),
+        1,
+        "已标记旧版不支持时不应重复调用 `agy usage`"
+    );
 
     // 4. 模拟 `agy update` 升级后失效版本缓存，再次刷新重新切回 `agy usage --json` 主通道（15% 已用）。
     std::fs::write(root.join("usage-mode.txt"), "ok").unwrap();
     service.invalidate_version_caches(&cfg.instance_id()).await;
-    service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
-        Some(Instant::now() - USAGE_REFRESH);
-    let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+    service
+        .quota_usage_cache
+        .lock()
+        .await
+        .get_mut(&cfg.instance_id())
+        .unwrap()
+        .checked = Some(Instant::now() - USAGE_REFRESH);
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
     let fourth = wait_settled().await;
     assert!(fourth["cacheStatus"]["error"].is_null());
-    assert!((fourth["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 15.0).abs() < 1e-6);
-    assert_eq!(usage_calls(), 2, "升级清理版本缓存后应恢复 `agy usage --json` 主通道");
+    assert!(
+        (fourth["usage"]["fiveHour"]["usedPercentage"]
+            .as_f64()
+            .unwrap()
+            - 15.0)
+            .abs()
+            < 1e-6
+    );
+    assert_eq!(
+        usage_calls(),
+        2,
+        "升级清理版本缓存后应恢复 `agy usage --json` 主通道"
+    );
 
     service.release().await;
 }
@@ -2057,7 +2376,11 @@ fn token_001_local_transcript_window_scan_dedup_rewind_stale_dir_unreachable_and
     std::fs::create_dir_all(&stale_logs).unwrap();
     std::fs::create_dir_all(&cli_logs).unwrap();
     let stale_path = stale_logs.join("transcript_full.jsonl");
-    std::fs::write(&stale_path, "{\"type\":\"USER_INPUT\",\"step_index\":0,\"content\":\"old\"}\n").unwrap();
+    std::fs::write(
+        &stale_path,
+        "{\"type\":\"USER_INPUT\",\"step_index\":0,\"content\":\"old\"}\n",
+    )
+    .unwrap();
     std::fs::OpenOptions::new()
         .write(true)
         .open(&stale_path)
@@ -2102,7 +2425,10 @@ fn token_001_local_transcript_window_scan_dedup_rewind_stale_dir_unreachable_and
 
     // 3. 路由与 Bedrock 前缀分类、CHECKPOINT 摘要计入，以及历史坏行仅隔离 7d 而不毒化 5h。
     assert_eq!(classify_model_group("models/gemini-4-neon"), Some("gemini"));
-    assert_eq!(classify_model_group("us.anthropic.claude-sonnet-4-5-v1:0"), Some("thirdParty"));
+    assert_eq!(
+        classify_model_group("us.anthropic.claude-sonnet-4-5-v1:0"),
+        Some("thirdParty")
+    );
     let bad_old_logs = gemini
         .join("antigravity-cli")
         .join("brain")
@@ -2136,7 +2462,10 @@ fn token_001_local_transcript_window_scan_dedup_rewind_stale_dir_unreachable_and
         },
     ];
     // 在 cli_path 追加一条 DONE CHECKPOINT（200 input + 50 output = 250）
-    let mut appended = std::fs::OpenOptions::new().append(true).open(&cli_path).unwrap();
+    let mut appended = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&cli_path)
+        .unwrap();
     use std::io::Write as _;
     writeln!(
         appended,
@@ -2163,19 +2492,18 @@ fn token_001_local_transcript_window_scan_dedup_rewind_stale_dir_unreachable_and
 }
 
 #[tokio::test]
-async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_without_weakening_isolation() {
+async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_without_weakening_isolation()
+ {
     let now = now_ms();
     let legacy_changed_at = now.saturating_sub(2 * 24 * 3600 * 1000);
-    let five_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now + 2 * 3600 * 1000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
-    let seven_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now + 4 * 24 * 3600 * 1000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
+    let five_reset =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 2 * 3600 * 1000) as i64)
+            .unwrap()
+            .to_rfc3339();
+    let seven_reset =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 4 * 24 * 3600 * 1000) as i64)
+            .unwrap()
+            .to_rfc3339();
     let usage = json!({
         "groups": [{
             "id": "gemini",
@@ -2293,7 +2621,10 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
         Some(super::super::quota_identity::ChangedReason::Switch)
     );
     let logged_out_2 = legacy_service
-        .update_quota_identity(&wsl_cfg, Some((relogin_same.scope.as_str(), None, None, true)))
+        .update_quota_identity(
+            &wsl_cfg,
+            Some((relogin_same.scope.as_str(), None, None, true)),
+        )
         .await;
     assert!(logged_out_2.signed_out);
     let relogin_diff = legacy_service
@@ -2487,7 +2818,12 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
     let so_recovered = so_service
         .update_quota_identity(
             &wsl_cfg,
-            Some((so_loaded.scope.as_str(), None, Some("Google AI Ultra"), false)),
+            Some((
+                so_loaded.scope.as_str(),
+                None,
+                Some("Google AI Ultra"),
+                false,
+            )),
         )
         .await;
     assert!(!so_recovered.signed_out);
@@ -2566,21 +2902,18 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
     assert_eq!(owner.changed_at, 0);
 
     let now = now_ms();
-    let step_ts = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now.saturating_sub(60_000)) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
-    let five_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now + 4 * 3600 * 1000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
-    let seven_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now + 6 * 24 * 3600 * 1000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
+    let step_ts =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now.saturating_sub(60_000)) as i64)
+            .unwrap()
+            .to_rfc3339();
+    let five_reset =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 4 * 3600 * 1000) as i64)
+            .unwrap()
+            .to_rfc3339();
+    let seven_reset =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 6 * 24 * 3600 * 1000) as i64)
+            .unwrap()
+            .to_rfc3339();
     std::fs::write(
         &transcript,
         format!(
@@ -2623,7 +2956,14 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
         during_refresh["usage"]["groups"][0]["fiveHour"]["lastForecast"].is_null(),
         "refreshing=true 时不得生成基于旧百分比的失真 lastForecast"
     );
-    assert!(service.local_quota_cache.lock().await.get(&instance).is_none());
+    assert!(
+        service
+            .local_quota_cache
+            .lock()
+            .await
+            .get(&instance)
+            .is_none()
+    );
 
     // 2. 后台刷新发布新官方快照（1.0%），释放锁后前端 5 秒复查带 include_local=true：
     //    立刻按最新 1.0% 配对 50,000 Token，得到准确预估 5,000,000。
@@ -2725,8 +3065,7 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
         .await
         .unwrap();
     assert_eq!(
-        synced_2["usage"]["groups"][0]["fiveHour"]["metrics"]["usedTokens"],
-        100_000,
+        synced_2["usage"]["groups"][0]["fiveHour"]["metrics"]["usedTokens"], 100_000,
         "新官方快照发布后即使在 60 秒内也须立刻重扫最新转录"
     );
     assert_eq!(
@@ -2762,11 +3101,10 @@ async fn agy_006_local_scan_transient_failure_uses_short_backoff_instead_of_60s(
         )
         .await;
     let now = now_ms();
-    let five_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now + 4 * 3600 * 1000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
+    let five_reset =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 4 * 3600 * 1000) as i64)
+            .unwrap()
+            .to_rfc3339();
     let usage = json!({
         "source": "antigravity-native-usage",
         "observedAtMs": now,
@@ -2822,11 +3160,10 @@ async fn agy_006_local_scan_transient_failure_uses_short_backoff_instead_of_60s(
     let logs_dir = gemini
         .join("antigravity-cli/brain/0ca20056-4ad5-4157-b61e-f47ca84d9cd4/.system_generated/logs");
     std::fs::create_dir_all(&logs_dir).unwrap();
-    let step_ts = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now.saturating_sub(30_000)) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
+    let step_ts =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now.saturating_sub(30_000)) as i64)
+            .unwrap()
+            .to_rfc3339();
     std::fs::write(
         logs_dir.join("transcript_full.jsonl"),
         format!(
@@ -2872,22 +3209,38 @@ async fn agy_006_local_scan_transient_failure_uses_short_backoff_instead_of_60s(
 fn redact_stderr_tokens_hides_embedded_urls_json_and_quoted_credentials() {
     let url_err = r#"Post "https://generativelanguage.googleapis.com/v1/models?key=AIzaSyD12345Secret": dial tcp timeout"#;
     let redacted_url = redact_stderr_tokens(url_err);
-    assert!(!redacted_url.contains("AIzaSyD12345Secret"), "{redacted_url}");
+    assert!(
+        !redacted_url.contains("AIzaSyD12345Secret"),
+        "{redacted_url}"
+    );
     assert!(redacted_url.contains("dial tcp timeout"), "{redacted_url}");
 
     let quoted_bearer = r#"Authorization: "Bearer super_secret_token""#;
     let redacted_bearer = redact_stderr_tokens(quoted_bearer);
-    assert!(!redacted_bearer.contains("super_secret_token"), "{redacted_bearer}");
-    assert!(redacted_bearer.contains("Bearer [REDACTED]"), "{redacted_bearer}");
+    assert!(
+        !redacted_bearer.contains("super_secret_token"),
+        "{redacted_bearer}"
+    );
+    assert!(
+        redacted_bearer.contains("Bearer [REDACTED]"),
+        "{redacted_bearer}"
+    );
 
-    let json_tokens = r#"{"access_token":"ya29.a0SecretAccess","refresh_token":"1//0gSecretRefresh"}"#;
+    let json_tokens =
+        r#"{"access_token":"ya29.a0SecretAccess","refresh_token":"1//0gSecretRefresh"}"#;
     let redacted_json = redact_stderr_tokens(json_tokens);
     assert!(!redacted_json.contains("ya29."), "{redacted_json}");
-    assert!(!redacted_json.contains("1//0gSecretRefresh"), "{redacted_json}");
+    assert!(
+        !redacted_json.contains("1//0gSecretRefresh"),
+        "{redacted_json}"
+    );
 
     let spaced_json = r#""access_token": "opaque_secret_val" status=503"#;
     let redacted_spaced = redact_stderr_tokens(spaced_json);
-    assert!(!redacted_spaced.contains("opaque_secret_val"), "{redacted_spaced}");
+    assert!(
+        !redacted_spaced.contains("opaque_secret_val"),
+        "{redacted_spaced}"
+    );
     assert!(redacted_spaced.contains("status=503"), "{redacted_spaced}");
 
     // 覆盖 `=` 分隔后置值、无空格 authorization、Go http.Header 粘连方案与 Basic/OAuth/SAPISIDHASH 等全部认证方案。
@@ -2895,22 +3248,61 @@ fn redact_stderr_tokens_hides_embedded_urls_json_and_quoted_credentials() {
         ("access_token= opaque_eq_secret done", "opaque_eq_secret"),
         ("api_key= secret_after_eq ok", "secret_after_eq"),
         ("authorization= secret_auth_eq ok", "secret_auth_eq"),
-        (r#"{"authorization":"inline_auth_secret"}"#, "inline_auth_secret"),
-        (r#"{"authorization":"Basic dXNlcjpwYXNzMTIz"}"#, "dXNlcjpwYXNzMTIz"),
-        (r#"Authorization="OAuth oauth_quoted_tok""#, "oauth_quoted_tok"),
-        ("Authorization:[Bearer eyJhbGciOiJIUzI1NiJ9.payload]", "eyJhbGciOiJIUzI1NiJ9"),
+        (
+            r#"{"authorization":"inline_auth_secret"}"#,
+            "inline_auth_secret",
+        ),
+        (
+            r#"{"authorization":"Basic dXNlcjpwYXNzMTIz"}"#,
+            "dXNlcjpwYXNzMTIz",
+        ),
+        (
+            r#"Authorization="OAuth oauth_quoted_tok""#,
+            "oauth_quoted_tok",
+        ),
+        (
+            "Authorization:[Bearer eyJhbGciOiJIUzI1NiJ9.payload]",
+            "eyJhbGciOiJIUzI1NiJ9",
+        ),
         ("Authorization:[Basic dXNlcjpwYXNzMTIz]", "dXNlcjpwYXNzMTIz"),
         ("Authorization:[OAuth oauth_secret_999]", "oauth_secret_999"),
-        ("Authorization:[SAPISIDHASH 1700000000_abcdef]", "1700000000_abcdef"),
-        ("Authorization: Basic dXNlcjpwYXNzMTIz timeout", "dXNlcjpwYXNzMTIz"),
-        ("Authorization: OAuth oauth_secret_999 failed", "oauth_secret_999"),
-        (r#"Authorization: Bearer "quoted_second_secret""#, "quoted_second_secret"),
-        (r#"Authorization: Basic "quoted_basic_secret""#, "quoted_basic_secret"),
-        (r#"\"access_token\":\"escaped_json_secret\""#, "escaped_json_secret"),
-        (r#"\"authorization\":\"Basic escaped_basic_secret\""#, "escaped_basic_secret"),
-        (r#"Bearer \"escaped_bearer_secret\""#, "escaped_bearer_secret"),
+        (
+            "Authorization:[SAPISIDHASH 1700000000_abcdef]",
+            "1700000000_abcdef",
+        ),
+        (
+            "Authorization: Basic dXNlcjpwYXNzMTIz timeout",
+            "dXNlcjpwYXNzMTIz",
+        ),
+        (
+            "Authorization: OAuth oauth_secret_999 failed",
+            "oauth_secret_999",
+        ),
+        (
+            r#"Authorization: Bearer "quoted_second_secret""#,
+            "quoted_second_secret",
+        ),
+        (
+            r#"Authorization: Basic "quoted_basic_secret""#,
+            "quoted_basic_secret",
+        ),
+        (
+            r#"\"access_token\":\"escaped_json_secret\""#,
+            "escaped_json_secret",
+        ),
+        (
+            r#"\"authorization\":\"Basic escaped_basic_secret\""#,
+            "escaped_basic_secret",
+        ),
+        (
+            r#"Bearer \"escaped_bearer_secret\""#,
+            "escaped_bearer_secret",
+        ),
         (r#"access_token=\"escaped_eq_secret\""#, "escaped_eq_secret"),
-        (r#"{"token": "json_bare_token_secret"}"#, "json_bare_token_secret"),
+        (
+            r#"{"token": "json_bare_token_secret"}"#,
+            "json_bare_token_secret",
+        ),
         // 多字节 UTF-8 字符落在第 6 字节边界时绝不能 panic 且须完整脱敏。
         (r#"authorization="a中文b""#, "中文"),
         (r#"{"token":"1中文啊"}"#, "中文啊"),
@@ -2983,7 +3375,9 @@ fn cli_usage_edge_cases_detect_exit0_auth_and_error_json() {
         false,
     ));
     assert!(is_cli_usage_unauthenticated(
-        Some(&json!({"status": "ERROR", "command": {"error": {"code": "401", "status": "unauthenticated"}}})),
+        Some(
+            &json!({"status": "ERROR", "command": {"error": {"code": "401", "status": "unauthenticated"}}})
+        ),
         "",
         true,
     ));
@@ -2999,7 +3393,10 @@ fn cli_usage_edge_cases_detect_exit0_auth_and_error_json() {
     });
     let detail = cli_usage_json_error_detail(&err_doc).expect("错误 JSON 必须返回诊断错误");
     assert!(detail.contains("ERROR"), "{detail}");
-    assert!(!detail.contains("AIzaSySecret123"), "错误 JSON 详情同样必须脱敏：{detail}");
+    assert!(
+        !detail.contains("AIzaSySecret123"),
+        "错误 JSON 详情同样必须脱敏：{detail}"
+    );
     assert!(cli_usage_json_error_detail(&json!({"status": "SUCCESS"})).is_none());
 }
 
@@ -3068,7 +3465,10 @@ async fn observe_quota_identity_reports_scope_mismatch_after_concurrent_switch()
             )),
         )
         .await;
-    assert!(!matched_stale, "旧 scope 回写必须报告 scope_matched = false");
+    assert!(
+        !matched_stale,
+        "旧 scope 回写必须报告 scope_matched = false"
+    );
     assert_eq!(after.scope, switched.scope);
     assert!(after.tier().is_none(), "被拒绝的旧观测不得写入新账号 tier");
 }
@@ -3133,15 +3533,26 @@ async fn login_watch_clears_auth_and_usage_cooldowns_and_debounces_tier_reprobe(
     let token1 = service.begin_login_watch(&inst).await;
     assert!(service.is_in_login_watch(&inst));
     assert!(service.is_login_watch_token_active(&inst, token1));
-    assert!(!service.auth_failure_cooldowns.lock().await.contains_key(&inst));
+    assert!(
+        !service
+            .auth_failure_cooldowns
+            .lock()
+            .await
+            .contains_key(&inst)
+    );
     {
         let cache = service.quota_usage_cache.lock().await;
-        let entry = cache.get(&inst).expect("清理冷却须保留 cli_usage_unsupported 与 retained");
+        let entry = cache
+            .get(&inst)
+            .expect("清理冷却须保留 cli_usage_unsupported 与 retained");
         assert!(entry.cli_usage_unsupported);
         assert!(entry.retained.is_some());
         assert!(entry.failure.is_null());
         assert!(entry.tier_probe.is_none());
-        assert!(entry.checked.is_none(), "清冷却必须将 checked 置为 None，绝不受 Windows 开机时长下溢影响");
+        assert!(
+            entry.checked.is_none(),
+            "清冷却必须将 checked 置为 None，绝不受 Windows 开机时长下溢影响"
+        );
     }
 
     assert!(service.can_trigger_tier_change_reprobe(&inst));
@@ -3174,11 +3585,17 @@ async fn unattributed_login_recovery_rotates_scope_and_blocks_stale_prelogin_401
 
     // 终端登录后 ACP 先以无邮箱 + tier 恢复登录态：必须轮转 scope。
     let recovered = service
-        .update_quota_identity(&config, Some((&old_scope, None, Some("Google AI Pro"), false)))
+        .update_quota_identity(
+            &config,
+            Some((&old_scope, None, Some("Google AI Pro"), false)),
+        )
         .await;
     assert!(!recovered.signed_out);
     assert_eq!(recovered.tier(), Some("Google AI Pro"));
-    assert_ne!(recovered.scope, old_scope, "无邮箱退出 signed_out 必须轮转 scope");
+    assert_ne!(
+        recovered.scope, old_scope,
+        "无邮箱退出 signed_out 必须轮转 scope"
+    );
 
     // 登录前在途的旧 401 携带 old_scope 回写：必须被原子拒绝，不得反向抹掉新登录态。
     let (after_stale_401, matched) = service
@@ -3202,23 +3619,41 @@ async fn cli_account_switch_back_restores_original_stored_scope() {
     let a1 = service
         .update_quota_identity(
             &config,
-            Some((&initial.scope, Some("a@example.com".into()), Some("Google AI Pro"), false)),
+            Some((
+                &initial.scope,
+                Some("a@example.com".into()),
+                Some("Google AI Pro"),
+                false,
+            )),
         )
         .await;
     let b = service
         .update_quota_identity(
             &config,
-            Some((&a1.scope, Some("b@example.com".into()), Some("Google AI Ultra"), false)),
+            Some((
+                &a1.scope,
+                Some("b@example.com".into()),
+                Some("Google AI Ultra"),
+                false,
+            )),
         )
         .await;
     assert_ne!(b.scope, a1.scope);
     let a2 = service
         .update_quota_identity(
             &config,
-            Some((&b.scope, Some("a@example.com".into()), Some("Google AI Pro"), false)),
+            Some((
+                &b.scope,
+                Some("a@example.com".into()),
+                Some("Google AI Pro"),
+                false,
+            )),
         )
         .await;
-    assert_eq!(a2.scope, a1.scope, "WSL/纯 CLI 切回历史账号 A 应恢复原 scope 保留历史额度绑定");
+    assert_eq!(
+        a2.scope, a1.scope,
+        "WSL/纯 CLI 切回历史账号 A 应恢复原 scope 保留历史额度绑定"
+    );
 }
 
 #[tokio::test]
@@ -3272,7 +3707,12 @@ async fn email_stale_for_checks_five_minute_window_for_manual_quota_open() {
     let confirmed = service
         .update_quota_identity(
             &config,
-            Some((&initial.scope, Some("user@example.com".to_owned()), Some("Google AI Pro"), false)),
+            Some((
+                &initial.scope,
+                Some("user@example.com".to_owned()),
+                Some("Google AI Pro"),
+                false,
+            )),
         )
         .await;
     assert!(!confirmed.email_stale_for(MANUAL_EMAIL_REVALIDATE_MS));
@@ -3280,7 +3720,8 @@ async fn email_stale_for_checks_five_minute_window_for_manual_quota_open() {
 }
 
 #[tokio::test]
-async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope_forecast_and_changed_at() {
+async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope_forecast_and_changed_at()
+ {
     let dir = tempfile::tempdir().unwrap();
     let cfg = EnvConfig {
         distribution: "Ubuntu".into(),
@@ -3289,16 +3730,14 @@ async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope
     };
     let binding = crate::quota_snapshot::binding("antigravity", &cfg);
     let now = now_ms();
-    let five_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now + 4 * 3600 * 1000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
-    let seven_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now + 6 * 24 * 3600 * 1000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
+    let five_reset =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 4 * 3600 * 1000) as i64)
+            .unwrap()
+            .to_rfc3339();
+    let seven_reset =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 6 * 24 * 3600 * 1000) as i64)
+            .unwrap()
+            .to_rfc3339();
 
     let service = Antigravity::new(dir.path()).unwrap();
     let init = service.quota_identity(&cfg).await;
@@ -3342,7 +3781,12 @@ async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope
         .update_quota_identity(&cfg, Some((&alice.scope, None, None, true)))
         .await;
     assert!(logged_out.signed_out);
-    assert!(service.quota_snapshots.get(&binding, &logged_out.scope).is_null());
+    assert!(
+        service
+            .quota_snapshots
+            .get(&binding, &logged_out.scope)
+            .is_null()
+    );
     service.release().await;
 
     let restarted = Antigravity::new(dir.path()).unwrap();
@@ -3351,7 +3795,10 @@ async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope
 
     // 经无邮箱 ACP 恢复登录：先轮转临时 scope 并保守推进 changed_at，防止未知身份期混算。
     let pending = restarted
-        .update_quota_identity(&cfg, Some((&loaded.scope, None, Some("Google AI Ultra"), false)))
+        .update_quota_identity(
+            &cfg,
+            Some((&loaded.scope, None, Some("Google AI Ultra"), false)),
+        )
         .await;
     assert!(!pending.signed_out);
     assert!(pending.email.is_none());
@@ -3363,7 +3810,12 @@ async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope
     let restored = restarted
         .update_quota_identity(
             &cfg,
-            Some((&pending.scope, Some("alice@example.test".into()), None, false)),
+            Some((
+                &pending.scope,
+                Some("alice@example.test".into()),
+                None,
+                false,
+            )),
         )
         .await;
     assert_eq!(restored.scope, alice.scope);
@@ -3390,21 +3842,18 @@ async fn fresh_official_snapshot_with_force_tui_email_allows_immediate_local_sca
         .join(".system_generated/logs");
     std::fs::create_dir_all(&logs).unwrap();
     let now = now_ms();
-    let step_ts = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now.saturating_sub(60_000)) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
-    let five_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now + 4 * 3600 * 1000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
-    let seven_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now + 6 * 24 * 3600 * 1000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
+    let step_ts =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now.saturating_sub(60_000)) as i64)
+            .unwrap()
+            .to_rfc3339();
+    let five_reset =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 4 * 3600 * 1000) as i64)
+            .unwrap()
+            .to_rfc3339();
+    let seven_reset =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 6 * 24 * 3600 * 1000) as i64)
+            .unwrap()
+            .to_rfc3339();
     std::fs::write(
         logs.join("transcript_full.jsonl"),
         format!(
@@ -3437,7 +3886,12 @@ async fn fresh_official_snapshot_with_force_tui_email_allows_immediate_local_sca
     let owner = service
         .update_quota_identity(
             &cfg,
-            Some((&init.scope, Some("fresh@example.test".into()), Some("Google AI Ultra"), false)),
+            Some((
+                &init.scope,
+                Some("fresh@example.test".into()),
+                Some("Google AI Ultra"),
+                false,
+            )),
         )
         .await;
     // 人为把 nativeAt 设为 10 分钟前，使主动点击弹层满足方案 C（force_tui_email = true）。
@@ -3475,10 +3929,12 @@ async fn fresh_official_snapshot_with_force_tui_email_allows_immediate_local_sca
         .subscription_usage_for_request(cfg.clone(), true, true, false, None, true)
         .await
         .unwrap();
-    assert_eq!(result["refreshing"], true, "方案 C 超过 5 分钟仍应触发后台 TUI 邮箱核对");
     assert_eq!(
-        result["usage"]["groups"][0]["fiveHour"]["metrics"]["usedTokens"],
-        100_000,
+        result["refreshing"], true,
+        "方案 C 超过 5 分钟仍应触发后台 TUI 邮箱核对"
+    );
+    assert_eq!(
+        result["usage"]["groups"][0]["fiveHour"]["metrics"]["usedTokens"], 100_000,
         "官方 60s 快照本身新鲜时，点击展开必须立即算出本地消耗而不空等后台 TUI"
     );
     let forecast = result["usage"]["groups"][0]["fiveHour"]["lastForecast"]["tokens"]

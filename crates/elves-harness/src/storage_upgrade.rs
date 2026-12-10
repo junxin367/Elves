@@ -1011,13 +1011,8 @@ fn migrate_prompt_optimization_into_db(
 
     let mut document = storage::read_document(connection, Domain::SharedSettings)?
         .unwrap_or_else(|| json!({"revision": 0, "values": {}}));
-    let doc_obj = document
-        .as_object_mut()
-        .context("共享设置文档不是对象")?;
-    let revision = doc_obj
-        .get("revision")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let doc_obj = document.as_object_mut().context("共享设置文档不是对象")?;
+    let revision = doc_obj.get("revision").and_then(Value::as_u64).unwrap_or(0);
     let values = doc_obj
         .entry("values")
         .or_insert_with(|| json!({}))
@@ -1027,7 +1022,10 @@ fn migrate_prompt_optimization_into_db(
         report.invalidated_caches += 1;
         return Ok(false);
     }
-    values.insert("promptOptimization".into(), serde_json::to_value(&validated)?);
+    values.insert(
+        "promptOptimization".into(),
+        serde_json::to_value(&validated)?,
+    );
     let next_revision = revision
         .checked_add(1)
         .filter(|rev| *rev <= crate::shared_settings::MAX_REVISION)
@@ -1076,8 +1074,7 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
             drop(source_ro);
             let mut connection = storage::open_connection(&staged_db, false)?;
             let db_updated = migrate_prompt_optimization_into_db(pending, &mut connection, report)?;
-            let check: String =
-                connection.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            let check: String = connection.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
             ensure!(check == "ok", "迁移数据库完整性校验失败");
             connection.close().map_err(|(_, e)| e)?;
             if db_updated {

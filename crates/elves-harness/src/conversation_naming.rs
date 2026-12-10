@@ -248,7 +248,10 @@ fn normalize_timestamp_ms(raw: u64) -> u64 {
     }
 }
 
-pub(crate) fn extract_turn_compaction_id(turn: &Value, turn_id_fallback: Option<&str>) -> Option<String> {
+pub(crate) fn extract_turn_compaction_id(
+    turn: &Value,
+    turn_id_fallback: Option<&str>,
+) -> Option<String> {
     let tid = turn["id"]
         .as_str()
         .or(turn_id_fallback)
@@ -517,7 +520,8 @@ impl ConversationNaming {
     }
 
     fn persist(&self, state: &Runtime) -> anyhow::Result<()> {
-        self.storage.write(crate::storage::Domain::Naming, &state.saved)
+        self.storage
+            .write(crate::storage::Domain::Naming, &state.saved)
     }
 
     fn change_record<T>(
@@ -533,8 +537,12 @@ impl ConversationNaming {
         // 失败恢复该条记录，避免恢复扫描随后执行已向用户报告失败的请求。
         if result.is_err() {
             match previous {
-                Some(record) => { state.saved.records.insert(id.to_owned(), record); }
-                None => { state.saved.records.remove(id); }
+                Some(record) => {
+                    state.saved.records.insert(id.to_owned(), record);
+                }
+                None => {
+                    state.saved.records.remove(id);
+                }
             }
         }
         result
@@ -560,9 +568,7 @@ impl ConversationNaming {
             }
         }
         if settings.instance_id.starts_with("antigravity:") {
-            anyhow::bail!(
-                "Antigravity 实例暂不支持作为自动命名引擎，请改选 Codex 或 Claude 实例"
-            );
+            anyhow::bail!("Antigravity 实例暂不支持作为自动命名引擎，请改选 Codex 或 Claude 实例");
         }
         let (target, effort) = if settings.instance_id.starts_with("claude:") {
             let config = controller
@@ -789,14 +795,19 @@ fn is_confirmed_steering_user_message(item: &Value) -> bool {
     item["serverUserMessageId"]
         .as_str()
         .is_some_and(|id| !id.trim().is_empty())
-        || item["status"].as_str().is_none_or(|status| status == "accepted")
+        || item["status"]
+            .as_str()
+            .is_none_or(|status| status == "accepted")
 }
 
 fn is_terminal_main_agent_message(item: &Value) -> bool {
     if item["delivery"].as_str() == Some("async") {
         return false;
     }
-    if item.get("requestUserInputAsync").is_some_and(|v| !v.is_null()) {
+    if item
+        .get("requestUserInputAsync")
+        .is_some_and(|v| !v.is_null())
+    {
         return false;
     }
     !matches!(
@@ -855,7 +866,13 @@ fn extract_turn_for_refresh(turn: &Value) -> Option<ExtractedTurn> {
     // 彻底剥离过程播报、流式半截输出与后台任务通知，只保留消解短指代所需的极简摘要。
     let assistant_summary = last_final_assistant
         .or(last_any_assistant)
-        .map(|text| text.chars().take(ASSISTANT_SUMMARY_CHARS).collect::<String>().trim().to_owned())
+        .map(|text| {
+            text.chars()
+                .take(ASSISTANT_SUMMARY_CHARS)
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
         .filter(|text| !text.is_empty());
     Some(ExtractedTurn {
         users,
@@ -866,10 +883,7 @@ fn extract_turn_for_refresh(turn: &Value) -> Option<ExtractedTurn> {
 /// 按“最新轮次倒序保底 + 用户优先 + 剥离助手过程播报”构建刷新上下文，
 /// 避免旧轮长篇助手播报或单轮多条引导耗尽 12,000 字符配额并截断最新用户需求。
 pub(super) fn refresh_context(turns: &[Value]) -> RefreshContext {
-    let extracted: Vec<ExtractedTurn> = turns
-        .iter()
-        .filter_map(extract_turn_for_refresh)
-        .collect();
+    let extracted: Vec<ExtractedTurn> = turns.iter().filter_map(extract_turn_for_refresh).collect();
     let valid_turns = extracted.len();
     let mut remaining = REFRESH_TOTAL_CHARS;
     let mut selected = Vec::new();
@@ -980,11 +994,7 @@ pub(super) fn split_refresh_turns(turns: &[Value], new_messages: u64) -> (Vec<Va
     let mut split_at = turns.len().saturating_sub(1);
     for (idx, turn) in turns.iter().enumerate().rev() {
         split_at = idx;
-        covered = covered.saturating_add(
-            turn["users"]
-                .as_array()
-                .map_or(0, Vec::len),
-        );
+        covered = covered.saturating_add(turn["users"].as_array().map_or(0, Vec::len));
         if covered >= target {
             break;
         }
@@ -1115,7 +1125,10 @@ fn item_text(item: &Value) -> String {
         })
 }
 
-pub(super) async fn status_value(state: &WebState, device: crate::Device) -> Result<Value, ApiError> {
+pub(super) async fn status_value(
+    state: &WebState,
+    device: crate::Device,
+) -> Result<Value, ApiError> {
     let authorization = state.controller.authorization(device, None);
     let status = state
         .controller

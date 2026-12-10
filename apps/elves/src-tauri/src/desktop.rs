@@ -717,9 +717,11 @@ async fn local_input_payload(
         identity.device_id.clone()
     };
     let directory = elves_harness::paths::default_app_state_dir();
-    tokio::task::spawn_blocking(move || crate::local_inputs::stage(inputs, clipboard, stage_images, &directory, &device_id))
-        .await
-        .map_err(|_| "本机附件暂存任务已中断。")?
+    tokio::task::spawn_blocking(move || {
+        crate::local_inputs::stage(inputs, clipboard, stage_images, &directory, &device_id)
+    })
+    .await
+    .map_err(|_| "本机附件暂存任务已中断。")?
 }
 
 #[tauri::command]
@@ -755,7 +757,8 @@ async fn client_choose_inputs(
     if webview.url().ok().as_ref() != Some(&source) {
         return Err("会话页面已变化，请重新选择附件。".into());
     }
-    let result = local_input_payload(inputs, staged == Some(true), false, false, &state, &source).await?;
+    let result =
+        local_input_payload(inputs, staged == Some(true), false, false, &state, &source).await?;
     trusted_input_page(&webview, &state)?;
     if webview.url().ok().as_ref() != Some(&source) {
         return Err("会话页面已变化，请重新选择附件。".into());
@@ -772,17 +775,24 @@ async fn client_paste_inputs(
 ) -> Result<serde_json::Value, String> {
     trusted_input_page(&webview, &state)?;
     let source = webview.url().map_err(|error| error.to_string())?;
-    let inputs =
-        tokio::task::spawn_blocking(
-            || crate::local_inputs::capture(crate::local_inputs::clipboard()?),
-        )
-        .await
-        .map_err(|_| "读取剪贴板附件任务已中断。")??;
+    let inputs = tokio::task::spawn_blocking(|| {
+        crate::local_inputs::capture(crate::local_inputs::clipboard()?)
+    })
+    .await
+    .map_err(|_| "读取剪贴板附件任务已中断。")??;
     trusted_input_page(&webview, &state)?;
     if webview.url().ok().as_ref() != Some(&source) {
         return Err("会话页面已变化，请重新粘贴附件。".into());
     }
-    let result = local_input_payload(inputs, staged == Some(true), true, stage_images == Some(true), &state, &source).await?;
+    let result = local_input_payload(
+        inputs,
+        staged == Some(true),
+        true,
+        stage_images == Some(true),
+        &state,
+        &source,
+    )
+    .await?;
     trusted_input_page(&webview, &state)?;
     if webview.url().ok().as_ref() != Some(&source) {
         return Err("会话页面已变化，请重新粘贴附件。".into());
@@ -1894,7 +1904,10 @@ fn close_owned_modal_dialogs() {
         EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
     };
 
-    unsafe extern "system" fn close_modal_proc(hwnd: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
+    unsafe extern "system" fn close_modal_proc(
+        hwnd: HWND,
+        lparam: LPARAM,
+    ) -> windows_sys::core::BOOL {
         let target_pid = lparam as u32;
         let mut window_pid = 0u32;
         unsafe {
@@ -2076,10 +2089,7 @@ fn quit_app(app: &tauri::AppHandle) {
 /// 用户要求（2026-12-02）：采用方案 A，启动时 WebView2 已绑定操作系统分配的内部随机回环 CDP 端口；
 /// 用户要求（2026-12-04）：开启时优先复用上次成功的对外端口，首次或已被占用时才动态分配，
 /// 探活核对 `/json/version` 与 `/json/list` 归属 Elves 后原子写入 `~/.elves/devtools-endpoint.json`。
-fn enable_ai_devtools(
-    app: &tauri::AppHandle,
-    spec: crate::devtools_debug::RemoteDebuggingPortArg,
-) {
+fn enable_ai_devtools(app: &tauri::AppHandle, spec: crate::devtools_debug::RemoteDebuggingPortArg) {
     let state = app.state::<ClientState>();
     if state.lifecycle.is_exiting() {
         return;
@@ -2088,7 +2098,9 @@ fn enable_ai_devtools(
         .devtools_session_seq
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
-    let _ = state.devtools_copy_feedback_seq.fetch_add(1, Ordering::AcqRel);
+    let _ = state
+        .devtools_copy_feedback_seq
+        .fetch_add(1, Ordering::AcqRel);
     let last_port = *state.last_devtools_port.lock().unwrap();
     let preferred_port = spec.bind_port().or(last_port);
     if let Some(old_proxy) = state.devtools_proxy.lock().unwrap().take() {
@@ -2102,7 +2114,8 @@ fn enable_ai_devtools(
 
     let Some(internal_port) = state.internal_cdp_port else {
         let failed_port = preferred_port.unwrap_or(0);
-        let reason = "启动时未能分配内部 WebView2 调试回环端口，无法在当前会话开启 AI 远程调试。".to_owned();
+        let reason =
+            "启动时未能分配内部 WebView2 调试回环端口，无法在当前会话开启 AI 远程调试。".to_owned();
         {
             let mut debug_state = state.devtools_debug_state.lock().unwrap();
             *debug_state = DevtoolsDebugState::Failed {
@@ -2199,7 +2212,8 @@ fn enable_ai_devtools(
                             // 仅当前代次探活成功后更新端口；失败或取消不能覆盖上次可用值。
                             // 磁盘保存失败时仍保留内存值，保证本进程关开复用，并记录原因便于排查跨重启失效。
                             *state.last_devtools_port.lock().unwrap() = Some(endpoint.port);
-                            if let Err(error) = crate::devtools_debug::save_last_port(endpoint.port) {
+                            if let Err(error) = crate::devtools_debug::save_last_port(endpoint.port)
+                            {
                                 let _ = elves_core::diagnostic_log::append_diagnostic_log(
                                     "elves.devtools_debug_port_save_failed",
                                     serde_json::json!({
@@ -2305,7 +2319,9 @@ fn disable_ai_devtools(app: &tauri::AppHandle) {
         return;
     }
     let _ = state.devtools_session_seq.fetch_add(1, Ordering::AcqRel);
-    let _ = state.devtools_copy_feedback_seq.fetch_add(1, Ordering::AcqRel);
+    let _ = state
+        .devtools_copy_feedback_seq
+        .fetch_add(1, Ordering::AcqRel);
     if let Some(proxy_handle) = state.devtools_proxy.lock().unwrap().take() {
         // 用户可立即再次开启；短暂等待本进程释放监听，避免自动复用误判为端口冲突。
         proxy_handle.shutdown_and_wait(std::time::Duration::from_millis(200));
@@ -2329,7 +2345,9 @@ fn disable_ai_devtools(app: &tauri::AppHandle) {
 fn shutdown_ai_devtools_for_exit(app: &tauri::AppHandle) {
     let state = app.state::<ClientState>();
     let _ = state.devtools_session_seq.fetch_add(1, Ordering::AcqRel);
-    let _ = state.devtools_copy_feedback_seq.fetch_add(1, Ordering::AcqRel);
+    let _ = state
+        .devtools_copy_feedback_seq
+        .fetch_add(1, Ordering::AcqRel);
     if let Some(proxy_handle) = state.devtools_proxy.lock().unwrap().take() {
         proxy_handle.shutdown();
     }
@@ -2487,7 +2505,8 @@ pub(crate) fn dispatch_app_menu_action(app: &tauri::AppHandle, action_id: &str) 
             let coordinator = app.state::<ClientState>().desktop_updates.clone();
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = desktop_updates::run_check(app_handle, CONTENT_LABEL, coordinator, true).await;
+                let _ =
+                    desktop_updates::run_check(app_handle, CONTENT_LABEL, coordinator, true).await;
             });
         }
         "quit" => quit_app(app),
@@ -2872,70 +2891,69 @@ fn create_client_window(
     let initial_system_theme = window_system_theme_name(&window);
     let initial_system_theme_script =
         format!("window.__ELVES_NATIVE_SYSTEM_THEME__={initial_system_theme:?};");
-    let build_content_builder = |env: Option<
-        webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
-    >| {
-        let navigation_app = app.clone();
-        let navigation_window = label.to_owned();
-        let mut content_builder = tauri::webview::WebviewBuilder::new(
-            content_label(label),
-            WebviewUrl::External(Url::parse("about:blank").expect("valid blank URL")),
-        )
-        // 用户要求新程序窗口沿用同一登录状态；内容共用用户目录，窗口、原生应用顶栏与资源快照分别管理。
-        // 全 frame 前置注入 CACHE_BOOTSTRAP 屏蔽 Service Worker 并暴露原生缓存标记，
-        // 既免去异步 AddScriptToExecuteOnDocumentCreated 往返，又确保未来升级 wry 后子 frame 仍保持防 SW。
-        .data_directory(webview_dir.clone())
-        .initialization_script_for_all_frames(crate::native_cache::CACHE_BOOTSTRAP)
-        .initialization_script(&initial_system_theme_script)
-        .initialization_script(include_str!("../../web/theme-bridge.js"))
-        .initialization_script(include_str!("../../web/local-inputs-bridge.js"))
-        .initialization_script(include_str!("../../web/diagnostics-bridge.js"))
-        // 用户要求编辑框接收图片、文件和目录拖入；保留 HTML 拖放，不能让窗口级处理抢走 DOM 目录入口。
-        .disable_drag_drop_handler()
-        .on_navigation(move |url| {
-            if url.as_str() == "about:blank" || main && settings::is_startup_page(url) {
-                return true;
-            }
-            if allows_service_url(
-                &navigation_app.state::<ClientState>(),
-                &navigation_window,
-                url,
-            ) {
-                return true;
-            }
-            open_external(url.clone());
-            false
-        })
-        .on_new_window(|url, _| {
-            open_external(url);
-            tauri::webview::NewWindowResponse::Deny
-        });
-        if !main {
-            // 页面标题变化在主线程回调；只改自身窗口的原生标题（任务栏、Alt+Tab），不向网页开放窗口命令。
-            content_builder = content_builder.on_document_title_changed(|webview, title| {
-                if let Some(title) = window_title_from_document(&title) {
-                    let _ = webview.window().set_title(&title);
+    let build_content_builder =
+        |env: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>| {
+            let navigation_app = app.clone();
+            let navigation_window = label.to_owned();
+            let mut content_builder = tauri::webview::WebviewBuilder::new(
+                content_label(label),
+                WebviewUrl::External(Url::parse("about:blank").expect("valid blank URL")),
+            )
+            // 用户要求新程序窗口沿用同一登录状态；内容共用用户目录，窗口、原生应用顶栏与资源快照分别管理。
+            // 全 frame 前置注入 CACHE_BOOTSTRAP 屏蔽 Service Worker 并暴露原生缓存标记，
+            // 既免去异步 AddScriptToExecuteOnDocumentCreated 往返，又确保未来升级 wry 后子 frame 仍保持防 SW。
+            .data_directory(webview_dir.clone())
+            .initialization_script_for_all_frames(crate::native_cache::CACHE_BOOTSTRAP)
+            .initialization_script(&initial_system_theme_script)
+            .initialization_script(include_str!("../../web/theme-bridge.js"))
+            .initialization_script(include_str!("../../web/local-inputs-bridge.js"))
+            .initialization_script(include_str!("../../web/diagnostics-bridge.js"))
+            // 用户要求编辑框接收图片、文件和目录拖入；保留 HTML 拖放，不能让窗口级处理抢走 DOM 目录入口。
+            .disable_drag_drop_handler()
+            .on_navigation(move |url| {
+                if url.as_str() == "about:blank" || main && settings::is_startup_page(url) {
+                    return true;
                 }
+                if allows_service_url(
+                    &navigation_app.state::<ClientState>(),
+                    &navigation_window,
+                    url,
+                ) {
+                    return true;
+                }
+                open_external(url.clone());
+                false
+            })
+            .on_new_window(|url, _| {
+                open_external(url);
+                tauri::webview::NewWindowResponse::Deny
             });
-        }
-        if let Some(environment) = env {
-            // 子窗口与主窗口共享登录 Cookie、IndexedDB 和资源 profile；必须复用同一 WebView2 环境。
-            content_builder = content_builder.with_environment(environment);
-        } else if main && let Some(internal_port) = state.internal_cdp_port {
-            // 开启/关闭 AI 远程调试不得重启客户端；内部调试端口仍动态分配，对外端口另行记忆与复用。
-            // 主窗口 WebView2 启动时始终使用系统动态分配的内部回环 CDP 端口（保留 Wry 默认禁用项，
-            // 不传 `--remote-allow-origins=*`）；对外代理默认关闭，待用户在「帮助」菜单开启后按需转发。
-            // 独立会话窗口复用主窗口 Environment，天然纳入同一 CDP 目标列表。
-            content_builder = content_builder.additional_browser_args(
-                &crate::devtools_debug::webview_additional_browser_args(internal_port),
-            );
-        }
-        if main {
-            content_builder =
-                content_builder.initialization_script(include_str!("../../web/unread-bridge.js"));
-        }
-        content_builder
-    };
+            if !main {
+                // 页面标题变化在主线程回调；只改自身窗口的原生标题（任务栏、Alt+Tab），不向网页开放窗口命令。
+                content_builder = content_builder.on_document_title_changed(|webview, title| {
+                    if let Some(title) = window_title_from_document(&title) {
+                        let _ = webview.window().set_title(&title);
+                    }
+                });
+            }
+            if let Some(environment) = env {
+                // 子窗口与主窗口共享登录 Cookie、IndexedDB 和资源 profile；必须复用同一 WebView2 环境。
+                content_builder = content_builder.with_environment(environment);
+            } else if main && let Some(internal_port) = state.internal_cdp_port {
+                // 开启/关闭 AI 远程调试不得重启客户端；内部调试端口仍动态分配，对外端口另行记忆与复用。
+                // 主窗口 WebView2 启动时始终使用系统动态分配的内部回环 CDP 端口（保留 Wry 默认禁用项，
+                // 不传 `--remote-allow-origins=*`）；对外代理默认关闭，待用户在「帮助」菜单开启后按需转发。
+                // 独立会话窗口复用主窗口 Environment，天然纳入同一 CDP 目标列表。
+                content_builder = content_builder.additional_browser_args(
+                    &crate::devtools_debug::webview_additional_browser_args(internal_port),
+                );
+            }
+            if main {
+                content_builder = content_builder
+                    .initialization_script(include_str!("../../web/unread-bridge.js"));
+            }
+            content_builder
+        };
     let content = if main && environment.is_none() {
         // 快速关闭重开或升级后，旧 msedgewebview2.exe 可能存在短暂目录释放尾迹（触发 0x8007139F）；
         // 主窗口对共享 UserDataFolder 初始化提供有界重试，避免偶发启动报错。
@@ -2958,7 +2976,8 @@ fn create_client_window(
                             "error": error.to_string(),
                         }),
                     );
-                    let _ = crate::devtools_debug::wait_for_webview_dir_release(&webview_dir, delay);
+                    let _ =
+                        crate::devtools_debug::wait_for_webview_dir_release(&webview_dir, delay);
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 Err(error) => return Err(error),
@@ -3121,21 +3140,20 @@ pub fn run(
     // 用户要求（2026-12-04）：跨重启优先复用上次对外端口，但不能自动开启调试。
     // 内部端口仍动态分配，并避让 CLI 显式端口或上次成功端口，避免自己抢占待复用端口；
     // 若系统回环端口分配异常，不影响正常打开工作区，仅在用户主动开启 AI 远程调试时报错提示。
-    let internal_cdp_port =
-        match crate::devtools_debug::pick_ephemeral_loopback_port_excluding(
-            remote_debugging_port_spec
-                .and_then(|spec| spec.bind_port())
-                .or(last_devtools_port),
-        ) {
-            Ok(port) => Some(port),
-            Err(error) => {
-                let _ = elves_core::diagnostic_log::append_diagnostic_log(
-                    "elves.devtools_internal_port_failed",
-                    serde_json::json!({ "message": format!("{error:#}") }),
-                );
-                None
-            }
-        };
+    let internal_cdp_port = match crate::devtools_debug::pick_ephemeral_loopback_port_excluding(
+        remote_debugging_port_spec
+            .and_then(|spec| spec.bind_port())
+            .or(last_devtools_port),
+    ) {
+        Ok(port) => Some(port),
+        Err(error) => {
+            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                "elves.devtools_internal_port_failed",
+                serde_json::json!({ "message": format!("{error:#}") }),
+            );
+            None
+        }
+    };
     let app = tauri::Builder::default()
         // 用户要求再次启动唤回托盘中的同一窗口，不额外创建客户端进程或连接；
         // 若二次启动显式传入 `--remote-debugging-port`，未开启时直接零重启热开启，已开启且指定不同固定端口时明确提示。
@@ -3446,7 +3464,10 @@ mod tests {
         assert!(!state.is_exiting());
 
         // 安装器关闭与常规退出严格互斥；解绑失败可安全回滚回运行态。
-        assert_eq!(state.begin_installer_close(), InstallerCloseTransition::Start);
+        assert_eq!(
+            state.begin_installer_close(),
+            InstallerCloseTransition::Start
+        );
         assert!(state.is_exiting());
         assert!(!state.begin_quit());
         assert_eq!(

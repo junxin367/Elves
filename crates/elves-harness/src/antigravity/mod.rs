@@ -1,41 +1,41 @@
 //! Antigravity 会话执行后端：调用官方运行时与上游在线能力严格经官方 CLI 的 ACP（Agent Client Protocol）协议处理；
 //! 本地用户配置文件与本地已落盘对话转录按本机或所属 WSL 实例直接只读/安全写入（见 AGENTS.md）。
 
-pub(crate) mod agy_update;
 pub(crate) mod acp;
 mod acp_pool;
 mod admin;
+pub(crate) mod agy_update;
 mod checkpoints;
 mod commands;
 mod compaction;
 mod discovery_read;
-mod occupancy_sync;
-mod runtime_events;
-mod runtime_host;
-mod turn_dispatch;
 mod elicitation;
 mod input_receipt;
 pub(crate) mod local_store;
 mod media;
+mod occupancy_sync;
 pub(crate) mod order_barrier;
 pub(crate) mod projection;
 pub(crate) mod queue;
 pub(crate) mod quota_identity;
 mod quota_tui;
 mod rewind_tui;
+mod runtime_events;
+mod runtime_host;
 mod runtime_reclaim;
-pub use rewind_tui::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
+mod turn_dispatch;
 pub(crate) use projection::AGY_1_5_28_MIN_VERSION;
+pub use rewind_tui::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
 pub(crate) use rewind_tui::{instance_display_label, onboarding_display_command};
 mod sides;
 pub(crate) use sides::strip_side_boundary_prefix;
+mod deletion;
+mod request_timing;
 mod steering;
 pub(crate) mod subagents;
 mod task_notices;
 mod transcript_metrics;
-mod request_timing;
 pub(crate) mod usage;
-mod deletion;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -146,11 +146,11 @@ pub(crate) fn api_error(failure: anyhow::Error) -> anyhow::Error {
 mod conversation;
 use conversation::*;
 mod turn_sync;
+use turn_sync::*;
 pub(crate) use turn_sync::{
     validate_ephemeral_side_goal_payload, validate_goal_control_payload,
     validate_goal_control_prompt,
 };
-use turn_sync::*;
 
 #[cfg(test)]
 mod update_target_tests;
@@ -218,7 +218,9 @@ impl ActiveRuntime {
     /// 距本会话最近一次收发帧过去了多久：共享宿主模式下按会话级时间戳判定，单测夹具模式沿用进程级 `client.idle_for()`。
     pub(super) fn idle_for(&self) -> Duration {
         if self.host.is_some() {
-            Duration::from_millis(now_ms().saturating_sub(self.last_activity_ms.load(Ordering::Relaxed)))
+            Duration::from_millis(
+                now_ms().saturating_sub(self.last_activity_ms.load(Ordering::Relaxed)),
+            )
         } else {
             self.client.idle_for()
         }
@@ -283,7 +285,8 @@ impl PrewarmedAcpClient {
         self.bundle.client.is_live()
             && self.bundle.key.dangerously_skip_permissions == want_skip
             && self.effective_cwd == c.effective_cwd()
-            && (!create_new || matches!(self.bundle.key.app_data_dir, None | Some("antigravity-cli")))
+            && (!create_new
+                || matches!(self.bundle.key.app_data_dir, None | Some("antigravity-cli")))
     }
 }
 
@@ -310,23 +313,33 @@ impl PendingRequest {
         }
     }
 
-    fn is_form(&self) -> bool { matches!(&self.kind, PendingRequestKind::Form(_)) }
+    fn is_form(&self) -> bool {
+        matches!(&self.kind, PendingRequestKind::Form(_))
+    }
 
     fn cancelled_response(&self) -> Value {
-        if self.is_form() { json!({"action":"cancel"}) }
-        else { json!({"outcome":{"outcome":"cancelled"}}) }
+        if self.is_form() {
+            json!({"action":"cancel"})
+        } else {
+            json!({"outcome":{"outcome":"cancelled"}})
+        }
     }
 
     fn reply(&self, action: &str, payload: &Value) -> anyhow::Result<Value> {
         match &self.kind {
             PendingRequestKind::Form(form) => {
-                if action != "answer" { return Err(error(400, "问题表单只能提交回答、拒绝或取消")); }
+                if action != "answer" {
+                    return Err(error(400, "问题表单只能提交回答、拒绝或取消"));
+                }
                 Ok(form.reply(payload)?)
             }
             PendingRequestKind::Permission(mapped) => {
                 let reply = projection::build_permission_response(mapped, action, payload);
-                if mapped.is_user_input && action == "answer"
-                    && reply["outcome"]["outcome"] == "cancelled" && payload["response"]["skip"] != true {
+                if mapped.is_user_input
+                    && action == "answer"
+                    && reply["outcome"]["outcome"] == "cancelled"
+                    && payload["response"]["skip"] != true
+                {
                     return Err(error(400, "请选择 Antigravity 提供的一个选项"));
                 }
                 Ok(reply)
@@ -350,7 +363,10 @@ impl CachedCatalog {
         self.supports_session_fork && self.supports_fork_history
     }
 
-    fn to_persisted(&self, inst_id: &str) -> Option<crate::model_catalog_cache::PersistedModelCatalog> {
+    fn to_persisted(
+        &self,
+        inst_id: &str,
+    ) -> Option<crate::model_catalog_cache::PersistedModelCatalog> {
         self.models["data"]
             .as_array()
             .is_some_and(|rows| !rows.is_empty())
@@ -618,11 +634,7 @@ struct PendingRuntimeMount {
 }
 
 impl PendingRuntimeMount {
-    async fn abort_and_close(
-        mut self,
-        acp_pool: Arc<acp_pool::AcpPool>,
-        mode: CloseRuntimeMode,
-    ) {
+    async fn abort_and_close(mut self, acp_pool: Arc<acp_pool::AcpPool>, mode: CloseRuntimeMode) {
         let lease = self.commit_guard.disarm();
         let _ = spawn_close_runtime_with_lease(acp_pool, self.runtime, lease, mode).await;
     }
@@ -734,16 +746,17 @@ fn spawn_close_runtime_with_lease(
                             .client
                             .session_close(&runtime.native_session_id)
                             .await;
-                        if fail_on_session_close_err
-                            && let Err(e) = close_res
-                        {
+                        if fail_on_session_close_err && let Err(e) = close_res {
                             acp_pool.detach_session_with_token(
                                 host,
                                 &runtime.native_session_id,
                                 Some(token),
                                 true,
                             );
-                            return Err(error(503, format!("无法关闭空闲原生连接，本次未删除：{e}")));
+                            return Err(error(
+                                503,
+                                format!("无法关闭空闲原生连接，本次未删除：{e}"),
+                            ));
                         }
                     }
                     Ok(())
@@ -751,10 +764,8 @@ fn spawn_close_runtime_with_lease(
             };
             // 删除/维护路径紧接着会调用 `close_hosts_for_native_if_idle(..., for_deletion)`，
             // 此处关闭后台自动 5s 退出，防止抢跑进入 `Closing` 覆盖删除路径的 10s `close_idle_for_deletion`。
-            let auto_close_draining = !matches!(
-                mode,
-                CloseRuntimeMode::IdleForMaintenanceOrDeletion { .. }
-            );
+            let auto_close_draining =
+                !matches!(mode, CloseRuntimeMode::IdleForMaintenanceOrDeletion { .. });
             acp_pool.detach_session_with_token(
                 host,
                 &runtime.native_session_id,
@@ -794,9 +805,7 @@ fn spawn_close_runtime_with_lease(
                         .client
                         .session_close(&runtime.native_session_id)
                         .await;
-                    if fail_on_session_close_err
-                        && let Err(e) = close_res
-                    {
+                    if fail_on_session_close_err && let Err(e) = close_res {
                         runtime.client.close().await;
                         return Err(error(503, format!("无法关闭空闲原生连接，本次未删除：{e}")));
                     }
@@ -915,7 +924,8 @@ pub(crate) struct Antigravity {
     subagent_bind_scans: std::sync::Mutex<HashMap<String, (String, u64, u64, u64)>>,
     syncing_discovered: Mutex<HashSet<String>>,
     /// 同一会话并发切入（detail + history）的本地转录同步 singleflight，避免并发双读 32 MiB 文件与双落盘。
-    transcript_sync_inflight: std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<bool>>>>,
+    transcript_sync_inflight:
+        std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<bool>>>>,
     /// 覆盖启动中、关闭中、后台同步与 `/rewind` 过渡期的托管原生会话租约，防止 Elves 误判自身进程为外部占用。
     owned_sessions: Arc<OwnedSessionTracker>,
     /// 仅用于只读展示路径（detail/history）的 WSL 外部占用短 TTL 缓存与本机/WSL 统一并发合并；写路径始终实时核对。
@@ -926,7 +936,9 @@ pub(crate) struct Antigravity {
     sidebar_wsl_occupancy_refreshing: Arc<std::sync::Mutex<HashSet<String>>>,
     /// 单调缓存失效代次：每次租约变更、入表或手动失效递增，防止探测完成晚于状态切换时写入 ABA 脏缓存。
     read_occupancy_cache_epoch: Arc<AtomicU64>,
-    read_occupancy_inflight: std::sync::Mutex<HashMap<(String, String, String), tokio::sync::watch::Receiver<Option<bool>>>>,
+    read_occupancy_inflight: std::sync::Mutex<
+        HashMap<(String, String, String), tokio::sync::watch::Receiver<Option<bool>>>,
+    >,
     /// 按 `(instance_id, native_id, source)` 对 `harness.antigravity_external_occupancy` 诊断日志做 30s 节流。
     occupancy_log_throttle: std::sync::Mutex<HashMap<(String, String, &'static str), Instant>>,
     controller: OnceLock<Weak<HarnessController>>,
@@ -934,10 +946,15 @@ pub(crate) struct Antigravity {
     lifecycle_gate: RwLock<()>,
     epoch: String,
     request_revision: AtomicU64,
-    prompt_confirmations: Mutex<HashMap<String, (
-        oneshot::Sender<Result<&'static str, ApiError>>,
-        Option<Arc<crate::send_timing::Collector>>,
-    )>>,
+    prompt_confirmations: Mutex<
+        HashMap<
+            String,
+            (
+                oneshot::Sender<Result<&'static str, ApiError>>,
+                Option<Arc<crate::send_timing::Collector>>,
+            ),
+        >,
+    >,
     /// 每个会话的被动唤醒收敛代次（严格在 `saved` 锁内递增并在收敛前复核，消除与新到 `session/update` 的竞态）。
     passive_settle_gen: std::sync::Mutex<HashMap<String, u64>>,
     /// 按轮次记录前序在途 `session/prompt` 正常让位返回（`end_turn` 且仍有引导在途）的单调序号，
@@ -955,15 +972,23 @@ pub(crate) struct Antigravity {
     test_passive_watchdog_override: std::sync::Mutex<Option<Duration>>,
     #[cfg(test)]
     test_rewind_override: std::sync::Mutex<
-        Option<Arc<dyn Fn(&Conversation, &str) -> anyhow::Result<rewind_tui::RewindOutcome> + Send + Sync>>,
+        Option<
+            Arc<
+                dyn Fn(&Conversation, &str) -> anyhow::Result<rewind_tui::RewindOutcome>
+                    + Send
+                    + Sync,
+            >,
+        >,
     >,
 }
 
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
     let saved: SavedStore = serde_json::from_value(value.clone())?;
     for (id, conversation) in saved.conversations {
-        anyhow::ensure!(id == conversation.id && Antigravity::owns_id(&id)
-            && !id.contains(['/', '\\']), "Antigravity 会话身份无效");
+        anyhow::ensure!(
+            id == conversation.id && Antigravity::owns_id(&id) && !id.contains(['/', '\\']),
+            "Antigravity 会话身份无效"
+        );
     }
     Ok(())
 }
@@ -1073,7 +1098,9 @@ impl Antigravity {
                     } else {
                         "服务曾重启，被动续跑中的工具未确认完成，队列已暂停；请核对后手动重试"
                     };
-                    conversation.remote_queue.pause_for_error(&pause_key, reason);
+                    conversation
+                        .remote_queue
+                        .pause_for_error(&pause_key, reason);
                 }
                 if conversation.edit_history_head.is_empty() {
                     conversation.edit_history_head =
@@ -1100,7 +1127,9 @@ impl Antigravity {
             {
                 let inst_id = conversation.config.instance_id();
                 let blocked_by_deletion = (!conversation.native_id.is_empty()
-                    && deletions.barrier(&inst_id, &conversation.native_id).is_err())
+                    && deletions
+                        .barrier(&inst_id, &conversation.native_id)
+                        .is_err())
                     || conversation
                         .superseded_native_ids
                         .iter()
@@ -1300,7 +1329,10 @@ impl Antigravity {
             return agy_update::clamp_wait(None);
         };
         // 只更新用户在「设置 → 会话实例」里显式启用的实例，默认关闭的不替用户更新。
-        let enabled = controller.shared_settings.enabled_antigravity_instance_ids().await;
+        let enabled = controller
+            .shared_settings
+            .enabled_antigravity_instance_ids()
+            .await;
         if enabled.is_empty() {
             return agy_update::clamp_wait(None);
         }
@@ -1463,7 +1495,10 @@ impl Antigravity {
             let Some(controller) = service.controller.get().and_then(Weak::upgrade) else {
                 return;
             };
-            let enabled = controller.shared_settings.enabled_antigravity_instance_ids().await;
+            let enabled = controller
+                .shared_settings
+                .enabled_antigravity_instance_ids()
+                .await;
             if enabled.is_empty() {
                 return;
             }
@@ -1738,7 +1773,10 @@ impl Antigravity {
             self.runtimes.lock().await.drain().map(|(_, v)| v).collect();
         for runtime in active {
             if runtime.host.is_none() {
-                let _ = runtime.client.session_close(&runtime.native_session_id).await;
+                let _ = runtime
+                    .client
+                    .session_close(&runtime.native_session_id)
+                    .await;
                 runtime.client.close().await;
             }
         }
@@ -1823,10 +1861,7 @@ impl Antigravity {
                 .filter(|c| !c.deleted && c.config.instance_id() == instance_id)
             {
                 let has_unsettled = c.has_pending_native_wait();
-                if !c.active()
-                    && !c.compacting()
-                    && !has_unsettled
-                    && !waiting_ids.contains(&c.id)
+                if !c.active() && !c.compacting() && !has_unsettled && !waiting_ids.contains(&c.id)
                 {
                     idle.push(c.id.clone());
                 }
@@ -1915,7 +1950,11 @@ impl Antigravity {
             .clone()
     }
 
-    async fn persist_locked(&self, saved: &mut SavedStore, touched_turn_id: Option<&str>) -> anyhow::Result<()> {
+    async fn persist_locked(
+        &self,
+        saved: &mut SavedStore,
+        touched_turn_id: Option<&str>,
+    ) -> anyhow::Result<()> {
         // 标记由 persist_locked 显式接管 published 发布，避免 storage_failed / 写入失败 / 回滚读取失败时
         // SavedGuard::drop 把未提交的脏状态发布给并发读者，也避免成功路径在 drop 时重复克隆发布。
         self.saved.suppress_drop_publish();
@@ -1935,7 +1974,9 @@ impl Antigravity {
             }
             *saved = clean;
             self.saved.publish(saved);
-            anyhow::bail!("Antigravity 业务存储曾写入失败，已暂停新的派发；请检查磁盘后退出并重新启动 Elves");
+            anyhow::bail!(
+                "Antigravity 业务存储曾写入失败，已暂停新的派发；请检查磁盘后退出并重新启动 Elves"
+            );
         }
         // 写盘前对目标会话执行可失败物化并序列化：彻底消除 Check-Before-Load 漏洞；
         // 若遇单会话瞬时读锁错误（尚未触碰磁盘/SQLite 写入），仅回滚本次未提交改动到已发布基线并返回错误，
@@ -1980,7 +2021,8 @@ impl Antigravity {
             self.storage
                 .write_async(crate::storage::Domain::Antigravity, metadata)
                 .await
-        }.await;
+        }
+        .await;
         if let Err(failure) = &result {
             // 用户要求写入一致性：失败后业务字段恢复为已提交版本，不复制大段正文；真实运行状态仍来自原生进程。
             // 未能确认落盘后暂停新派发，直到重新启动核对，不能由后来的状态事件把失败的队列偷偷写回。
@@ -2003,8 +2045,10 @@ impl Antigravity {
             }
             *saved = committed;
             self.saved.publish(saved);
-            let _ = crate::diagnostic_log::append_diagnostic_log("antigravity.storage_failed",
-                json!({"error":format!("{failure:#}"),"dispatchPaused":true}));
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "antigravity.storage_failed",
+                json!({"error":format!("{failure:#}"),"dispatchPaused":true}),
+            );
         } else {
             self.saved.publish(saved);
         }
@@ -2048,7 +2092,9 @@ impl Antigravity {
             if !c.config.is_local()
                 && !environments.iter().any(|env| {
                     !env.distribution.is_empty()
-                        && env.distribution.eq_ignore_ascii_case(&c.config.distribution)
+                        && env
+                            .distribution
+                            .eq_ignore_ascii_case(&c.config.distribution)
                 })
             {
                 continue;
@@ -2239,19 +2285,25 @@ impl Antigravity {
     /// 后台同步从 `session/list` 发现且本地尚无转录文件的外部会话：经 ACP `session/load` 补齐元数据和回放历史。
     async fn sync_discovered_if_needed(self: &Arc<Self>, id: &str) -> anyhow::Result<bool> {
         let c = self.conversation(id).await?;
-        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+        self.deletions
+            .barrier(&c.config.instance_id(), &c.native_id)?;
         if !c.discovered || c.history_loaded || self.is_externally_occupied(&c).await {
             return Ok(false);
         }
         let lock = self.lock(id).await;
         let _guard = lock.lock().await;
         let c = self.conversation(id).await?;
-        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+        self.deletions
+            .barrier(&c.config.instance_id(), &c.native_id)?;
         if !c.discovered || c.history_loaded || self.is_externally_occupied(&c).await {
             return Ok(false);
         }
         let effective_cwd = c.effective_cwd().to_owned();
-        let app_data_dir = Self::resolve_session_app_data_dir(self.resolve_gemini_root(&c.config).await, &c.native_id).await;
+        let app_data_dir = Self::resolve_session_app_data_dir(
+            self.resolve_gemini_root(&c.config).await,
+            &c.native_id,
+        )
+        .await;
         // 后台 ACP 同步会短暂以 `session/load` 打开目标原生会话；持有过渡租约直至 `client.close()` 退出释放锁句柄，
         // 避免并发侧栏或详情刷新把 Elves 自己的同步进程误判为外部占用。
         let _sync_lease = self.acquire_owned_session_lease(
@@ -2293,7 +2345,9 @@ impl Antigravity {
             let _auth = client
                 .authenticate_with_timeout("oauth-personal", auth_timeout)
                 .await?;
-            let loaded = client.session_load(&c.native_id, &effective_cwd, None).await?;
+            let loaded = client
+                .session_load(&c.native_id, &effective_cwd, None)
+                .await?;
             let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
             while let Ok(Some(frame)) =
                 tokio::time::timeout_at(deadline, channels.updates.recv()).await
@@ -2323,7 +2377,9 @@ impl Antigravity {
         if let Some(conv) = saved.conversations.get_mut(id) {
             conv.history_loaded = true;
             if conv.model.is_empty()
-                && let Some(m) = models_view["defaultModel"].as_str().filter(|s| !s.is_empty())
+                && let Some(m) = models_view["defaultModel"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
             {
                 conv.model = m.to_owned();
                 updated_any = true;
@@ -2344,7 +2400,8 @@ impl Antigravity {
                     .collect();
             }
             let mut turns_replaced = false;
-            if !replay_turns.is_empty() && conv.turns.try_materialize().is_ok_and(|s| s.is_empty()) {
+            if !replay_turns.is_empty() && conv.turns.try_materialize().is_ok_and(|s| s.is_empty())
+            {
                 // 分叉自未加载历史的外部会话在后续补回放时，必须将分支前历史标为 `_agyInheritedHistory`，
                 // 防止外部 CLI 在新分支续聊后 `merge_local_turns` 用新转录覆盖丢失分支前历史。
                 let next_turns = if conv.forked_from.is_some() {
@@ -2486,10 +2543,16 @@ impl Antigravity {
         }))
     }
 
-    pub(crate) async fn task_records(&self, id: &str, detail: Option<&str>) -> anyhow::Result<Value> {
+    pub(crate) async fn task_records(
+        &self,
+        id: &str,
+        detail: Option<&str>,
+    ) -> anyhow::Result<Value> {
         // AGY 只读取所属会话现有转录；打开记录不拉起 ACP，也不把 session/cancel 当作单任务停止。
         let c = self.conversation(id).await?;
-        let root = self.resolve_gemini_root(&c.config).await
+        let root = self
+            .resolve_gemini_root(&c.config)
+            .await
             .ok_or_else(|| error(503, "无法定位此 AGY 实例的原生转录，暂时无法读取任务记录"))?;
         self.task_records_from_root(id, &c, root, detail).await
     }
@@ -2502,18 +2565,32 @@ impl Antigravity {
         detail: Option<&str>,
     ) -> anyhow::Result<Value> {
         let native_id = conversation.native_id.clone();
-        let parsed = tokio::task::spawn_blocking(move || local_store::read_local_transcript(&root, &native_id))
-            .await?
-            .ok_or_else(|| error(503, "此 AGY 会话的原生转录不存在或暂时无法读取，未将查询失败视为没有任务"))?;
+        let parsed = tokio::task::spawn_blocking(move || {
+            local_store::read_local_transcript(&root, &native_id)
+        })
+        .await?
+        .ok_or_else(|| {
+            error(
+                503,
+                "此 AGY 会话的原生转录不存在或暂时无法读取，未将查询失败视为没有任务",
+            )
+        })?;
         let current = self.conversation(id).await?;
-        if current.native_id != conversation.native_id || current.edit_history_head != conversation.edit_history_head {
+        if current.native_id != conversation.native_id
+            || current.edit_history_head != conversation.edit_history_head
+        {
             return Err(error(409, "AGY 会话历史已变化，请重新读取任务记录"));
         }
         // 用户要求已结束的后台任务可回看：记录直接取原生任务身份，不依赖 ACP 正文的输出快照，
         // 也不按同文命令、时间或条目位置强行匹配受管理历史；不持久化第二份任务输出。
         let turns = [json!({"items":parsed.background_tasks})];
         let records = super::background_tasks::historical(&turns, detail);
-        Ok(super::background_tasks::result(id, records.into_values().collect(), detail, None))
+        Ok(super::background_tasks::result(
+            id,
+            records.into_values().collect(),
+            detail,
+            None,
+        ))
     }
 
     pub(crate) async fn history_authorized(
@@ -2695,9 +2772,7 @@ impl Antigravity {
         // 自动周期刷新已由 conversation_naming::workflow 的 !record.side 门控；
         // 手动触发“重新生成标题 / 恢复自动命名 / 重试”走 initial == false，侧边会话同样需要提供近期消息上下文。
         let refresh = (!initial).then(|| {
-            super::conversation_naming::refresh_context(
-                &c.turns[c.turns.len().saturating_sub(8)..],
-            )
+            super::conversation_naming::refresh_context(&c.turns[c.turns.len().saturating_sub(8)..])
         });
         Ok(json!({
             "title": c.title,

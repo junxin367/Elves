@@ -151,7 +151,9 @@ async fn manager_command(command: String, payload: Value) -> Result<Value, Strin
     };
     let args = &payload["args"];
     let result = match command.as_str() {
-        "load_settings" => serde_json::to_value(commands::load_settings()).map_err(|e| e.to_string()),
+        "load_settings" => {
+            serde_json::to_value(commands::load_settings()).map_err(|e| e.to_string())
+        }
         "settings_revision" => Ok(json!({"status": "ok"})),
         "save_settings" => {
             let settings = argument(args, "settings").map_err(|error| error.to_string())?;
@@ -201,9 +203,8 @@ async fn manager_command(command: String, payload: Value) -> Result<Value, Strin
             serde_json::to_value(commands::read_local_proxy_log_detail(request).await)
                 .map_err(|e| e.to_string())
         }
-        "clear_local_proxy_logs" => {
-            serde_json::to_value(commands::clear_local_proxy_logs().await).map_err(|e| e.to_string())
-        }
+        "clear_local_proxy_logs" => serde_json::to_value(commands::clear_local_proxy_logs().await)
+            .map_err(|e| e.to_string()),
         _ => Err(format!("不支持的管理命令：{command}")),
     }?;
     let mut result = result;
@@ -254,11 +255,9 @@ async fn ensure_proxy_service() -> Result<Value, String> {
             Ok(json!({"status":"running","managed":false}))
         }
         elves_core::local_proxy_service::EnsureServiceResult::Started { process_id } => {
-            let _ = elves_core::local_proxy_service::sync_after_settings_change(
-                &executable,
-                &settings,
-            )
-            .await;
+            let _ =
+                elves_core::local_proxy_service::sync_after_settings_change(&executable, &settings)
+                    .await;
             Ok(json!({"status":"started","managed":true,"processId":process_id}))
         }
     }
@@ -350,7 +349,10 @@ pub fn run() {
             focus_main_window(app)
         }))
         .plugin(window_instance_lock_plugin())
-        .invoke_handler(tauri::generate_handler![manager_command, ensure_proxy_service])
+        .invoke_handler(tauri::generate_handler![
+            manager_command,
+            ensure_proxy_service
+        ])
         .setup(|app| {
             let window = app
                 .get_webview_window("main")

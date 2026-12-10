@@ -239,7 +239,9 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
         _ => Vec::new(),
     };
 
-    let response_format = body.get("response_format").and_then(decode_chat_response_format);
+    let response_format = body
+        .get("response_format")
+        .and_then(decode_chat_response_format);
 
     let reasoning_effort = body
         .get("reasoning_effort")
@@ -444,8 +446,7 @@ fn decode_content_parts(content: Option<&Value>) -> Vec<IrPart> {
                     }
                     "image_url" => {
                         let url = item.get("image_url").and_then(|v| {
-                            v.as_str()
-                                .or_else(|| v.get("url").and_then(Value::as_str))
+                            v.as_str().or_else(|| v.get("url").and_then(Value::as_str))
                         });
                         if let Some(url) = url {
                             parts.push(IrPart::Image {
@@ -486,8 +487,7 @@ fn decode_tool_content(content: Option<&Value>) -> Vec<IrToolResultContent> {
                     }
                     "image_url" => {
                         if let Some(url) = item.get("image_url").and_then(|v| {
-                            v.as_str()
-                                .or_else(|| v.get("url").and_then(Value::as_str))
+                            v.as_str().or_else(|| v.get("url").and_then(Value::as_str))
                         }) {
                             out.push(IrToolResultContent::Image(
                                 ImageSource::from_url_or_data_uri(url),
@@ -637,9 +637,8 @@ pub fn encode_request(req: &IrRequest) -> Value {
                                     "arguments": normalized_args
                                 }
                             });
-                            if let Some(sig) = thought_signature
-                                .as_deref()
-                                .filter(|s| !s.is_empty())
+                            if let Some(sig) =
+                                thought_signature.as_deref().filter(|s| !s.is_empty())
                             {
                                 tc["extra_content"] = json!({
                                     "google": { "thought_signature": sig }
@@ -798,7 +797,10 @@ pub fn encode_request(req: &IrRequest) -> Value {
     apply_chat_reasoning_dialect(&mut obj, &req.model, req.reasoning_effort.as_deref());
 
     if let Some(format) = &req.response_format {
-        obj.insert("response_format".into(), encode_chat_response_format(format));
+        obj.insert(
+            "response_format".into(),
+            encode_chat_response_format(format),
+        );
     }
 
     Value::Object(obj)
@@ -879,7 +881,9 @@ fn pair_chat_tool_messages(raw: Vec<Value>) -> Vec<Value> {
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|tc| tc.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                        .filter_map(|tc| {
+                            tc.get("id").and_then(Value::as_str).map(ToOwned::to_owned)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -991,7 +995,10 @@ fn encode_tool_message(
     let text = text_parts.join("\n");
     let mut obj = Map::new();
     obj.insert("role".into(), json!("tool"));
-    obj.insert("tool_call_id".into(), json!(safe_openai_call_id(tool_call_id)));
+    obj.insert(
+        "tool_call_id".into(),
+        json!(safe_openai_call_id(tool_call_id)),
+    );
     if let Some(name) = name.filter(|n| !n.is_empty()) {
         obj.insert("name".into(), json!(name));
     }
@@ -1296,8 +1303,7 @@ pub fn decode_chat_usage(usage: Option<&Value>) -> IrUsage {
         .or_else(|| u.get("cache_creation_input_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or_else(|| c5.saturating_add(c1h));
-    if u.get("cache_read_input_tokens").is_some()
-        && prompt < cache_read.saturating_add(cache_write)
+    if u.get("cache_read_input_tokens").is_some() && prompt < cache_read.saturating_add(cache_write)
     {
         prompt = prompt
             .saturating_add(cache_read)
@@ -1721,7 +1727,10 @@ impl ChatStreamDecoder {
             events.push(IrEvent::ToolCallDone { index: idx });
         }
 
-        let mut stop_reason = self.last_stop_reason.clone().unwrap_or(IrStopReason::EndTurn);
+        let mut stop_reason = self
+            .last_stop_reason
+            .clone()
+            .unwrap_or(IrStopReason::EndTurn);
         if self.has_any_tool && stop_reason == IrStopReason::EndTurn {
             stop_reason = IrStopReason::ToolUse;
         }

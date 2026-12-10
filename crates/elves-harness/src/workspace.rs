@@ -298,9 +298,7 @@ impl Side {
                     if let Some(mime) = raster_mime(bytes) {
                         Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
                     } else {
-                        svg.map(|raw| {
-                            format!("data:image/svg+xml;base64,{}", STANDARD.encode(raw))
-                        })
+                        svg.map(|raw| format!("data:image/svg+xml;base64,{}", STANDARD.encode(raw)))
                     }
                 } else {
                     None
@@ -389,7 +387,9 @@ fn classify_change_sides(
             .iter()
             .any(|side| side.exists() && raster_mime(side.bytes()).is_none())
         {
-            ChangeDiffClass::ImageUnsupported("文件内容不是受支持的 PNG、JPEG、GIF、WebP 或 ICO 图片。")
+            ChangeDiffClass::ImageUnsupported(
+                "文件内容不是受支持的 PNG、JPEG、GIF、WebP 或 ICO 图片。",
+            )
         } else {
             ChangeDiffClass::ImagePreview
         }
@@ -671,7 +671,9 @@ pub(super) async fn files(
     Json(payload): Json<Value>,
 ) -> Result<Response, ApiError> {
     let device = super::authorized(&state, &headers).await?;
-    Ok(no_store(browse_workspace_value(&state, device, payload, false).await?))
+    Ok(no_store(
+        browse_workspace_value(&state, device, payload, false).await?,
+    ))
 }
 
 pub(super) async fn file(
@@ -680,7 +682,9 @@ pub(super) async fn file(
     Json(payload): Json<Value>,
 ) -> Result<Response, ApiError> {
     let device = super::authorized(&state, &headers).await?;
-    Ok(no_store(browse_workspace_value(&state, device, payload, true).await?))
+    Ok(no_store(
+        browse_workspace_value(&state, device, payload, true).await?,
+    ))
 }
 
 pub(super) async fn open_browser(
@@ -732,13 +736,16 @@ pub(super) async fn open_browser(
         .await
         .map_err(super::authorization_error)?;
     let outcome = tokio::task::spawn_blocking(move || {
-        let pending = permit.commit(|| start_system_browser(&target).map_err(anyhow::Error::from))?;
+        let pending =
+            permit.commit(|| start_system_browser(&target).map_err(anyhow::Error::from))?;
         Ok::<_, anyhow::Error>(pending.wait_foreground())
     })
     .await
     .map_err(|_| ApiError::new(503, "无法启动系统默认浏览器"))?
     .map_err(super::authorization_error)?;
-    Ok(no_store(json!({"ok": true, "foreground": outcome.foreground})))
+    Ok(no_store(
+        json!({"ok": true, "foreground": outcome.foreground}),
+    ))
 }
 
 fn local_browser_file_url(root: &Path, requested: &str) -> Result<reqwest::Url, ApiError> {
@@ -802,7 +809,8 @@ fn probe_disk_file_cached(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.retain(|_, existing| existing.loaded_at.elapsed() < DISK_FILE_CAPS_CACHE_TTL);
-        if guard.len() >= DISK_FILE_CAPS_CACHE_MAX_ENTRIES && !guard.contains_key(&key)
+        if guard.len() >= DISK_FILE_CAPS_CACHE_MAX_ENTRIES
+            && !guard.contains_key(&key)
             && let Some(oldest_key) = guard
                 .iter()
                 .min_by_key(|(_, value)| value.loaded_at)
@@ -878,7 +886,9 @@ fn probe_disk_capabilities_json(root: &Path, relative: &str) -> Result<Value, Ap
             }))
         }
         Ok(None) => Ok(empty_file_capabilities()),
-        Err(error) if matches!(error.status_code(), 403 | 404 | 422) => Ok(empty_file_capabilities()),
+        Err(error) if matches!(error.status_code(), 403 | 404 | 422) => {
+            Ok(empty_file_capabilities())
+        }
         Err(error) => Err(error),
     }
 }
@@ -989,34 +999,40 @@ pub(super) async fn file_capabilities_value(
             return Ok(disk);
         }
 
-        let (cwd, context) = super::workspace_file_context(state, &identity, &authorization).await?;
-        let (root, relative, outside_workspace) = match resolve_file_target_with_registered_projects(
-            state,
-            cwd,
-            &context,
-            &requested,
-            false,
-            path_base,
-            &authorization,
-        )
-        .await
-        {
-            Ok(target) => target,
-            // 含 .. 越界、.git、工作区根路径、WSL 越界等均统一返回无可用磁盘能力，避免前端回退到乐观静态规则。
-            Err(error) if matches!(error.status_code(), 400 | 403 | 404 | 422) => {
-                return Ok(empty_file_capabilities());
-            }
-            Err(error) => return Err(error),
-        };
-        let rel_for_quote = relative.clone();
-        let mut caps = tokio::task::spawn_blocking(move || probe_disk_capabilities_json(&root, &relative))
+        let (cwd, context) =
+            super::workspace_file_context(state, &identity, &authorization).await?;
+        let (root, relative, outside_workspace) =
+            match resolve_file_target_with_registered_projects(
+                state,
+                cwd,
+                &context,
+                &requested,
+                false,
+                path_base,
+                &authorization,
+            )
             .await
-            .map_err(|_| ApiError::new(503, "无法确认文件能力"))??;
+            {
+                Ok(target) => target,
+                // 含 .. 越界、.git、工作区根路径、WSL 越界等均统一返回无可用磁盘能力，避免前端回退到乐观静态规则。
+                Err(error) if matches!(error.status_code(), 400 | 403 | 404 | 422) => {
+                    return Ok(empty_file_capabilities());
+                }
+                Err(error) => return Err(error),
+            };
+        let rel_for_quote = relative.clone();
+        let mut caps =
+            tokio::task::spawn_blocking(move || probe_disk_capabilities_json(&root, &relative))
+                .await
+                .map_err(|_| ApiError::new(503, "无法确认文件能力"))??;
         if let Some(obj) = caps.as_object_mut() {
             // OPT-011：向右键菜单权威透出工作区内外边界与工作区根相对路径（项目外严禁返回路径防泄漏），
             // 解决 Git 子目录会话正文链接相对路径基准错位及目录/文件区分问题。
             obj.insert("outsideWorkspace".into(), json!(outside_workspace));
-            if !outside_workspace && obj.get("exists") == Some(&Value::Bool(true)) && !rel_for_quote.is_empty() {
+            if !outside_workspace
+                && obj.get("exists") == Some(&Value::Bool(true))
+                && !rel_for_quote.is_empty()
+            {
                 obj.insert("workspaceRelativePath".into(), json!(rel_for_quote));
             }
         }
@@ -1143,7 +1159,13 @@ fn evaluate_paths_exist_batch_with_options(
     include_directories: bool,
     cancelled: &AtomicBool,
     deadline: Instant,
-) -> Result<(serde_json::Map<String, Value>, serde_json::Map<String, Value>), ApiError> {
+) -> Result<
+    (
+        serde_json::Map<String, Value>,
+        serde_json::Map<String, Value>,
+    ),
+    ApiError,
+> {
     // 对齐 harness_file_target 语义：先保留逻辑 raw_root 用于前缀匹配，再一次性预规范化 canonical_root，
     // 既避免 64 条循环中重复 canonicalize，又杜绝引擎目录含软链/Junction 时正反双向漂移。
     let prepared_harness_roots: Vec<(PathBuf, Option<PathBuf>)> = if include_directories {
@@ -1152,9 +1174,9 @@ fn evaluate_paths_exist_batch_with_options(
         harness_roots
             .into_iter()
             .map(|raw_root| {
-                let canonical = std::fs::canonicalize(&raw_root)
-                    .ok()
-                    .filter(|canon| canon.is_dir() && is_allowed_local_or_same_wsl(&raw_root, canon));
+                let canonical = std::fs::canonicalize(&raw_root).ok().filter(|canon| {
+                    canon.is_dir() && is_allowed_local_or_same_wsl(&raw_root, canon)
+                });
                 (raw_root, canonical)
             })
             .collect()
@@ -1305,7 +1327,8 @@ pub(super) async fn paths_exist_value(
             .acquire_owned()
             .await
             .map_err(|_| ApiError::new(503, "路径存在性校验繁忙，请稍后重试"))?;
-        let (cwd, context) = super::workspace_file_context(state, &identity, &authorization).await?;
+        let (cwd, context) =
+            super::workspace_file_context(state, &identity, &authorization).await?;
         let workspace_root = match resolve_workspace_root(cwd.clone(), &authorization).await {
             Ok(root) => root,
             // 对齐 resolve_file_target_with_base / file_capabilities_value：工作区根不可解析时直接返回全 false，绝不落入引擎目录。
@@ -1317,7 +1340,9 @@ pub(super) async fn paths_exist_value(
                 return Ok::<_, ApiError>((map, serde_json::Map::new()));
             }
             // Git 10s 超时归口为应用层 503，在 HTTP 路径命中 featureReadFailure，避免慢仓库触发次通道重试与全站线路熔断。
-            Err(error) if error.status_code() == 504 => return Err(ApiError::new(503, error.message)),
+            Err(error) if error.status_code() == 504 => {
+                return Err(ApiError::new(503, error.message));
+            }
             Err(error) => return Err(error),
         };
         let (classified, needs_harness_roots) =
@@ -1375,11 +1400,8 @@ pub(super) async fn paths_exist(
     Json(payload): Json<Value>,
 ) -> Result<Response, ApiError> {
     let device = super::authorized(&state, &headers).await?;
-    Ok(no_store(
-        paths_exist_value(&state, device, payload).await?,
-    ))
+    Ok(no_store(paths_exist_value(&state, device, payload).await?))
 }
-
 
 fn start_system_browser(
     target: &reqwest::Url,
@@ -1448,7 +1470,10 @@ pub(super) async fn view(
                 return Err(ApiError::new(404, "文件不存在或已被删除"));
             }
             if side.is_unsupported() {
-                return Err(ApiError::new(422, "目录或操作系统特殊文件不能在浏览器中打开"));
+                return Err(ApiError::new(
+                    422,
+                    "目录或操作系统特殊文件不能在浏览器中打开",
+                ));
             }
             if side.is_truncated() {
                 return Err(ApiError::new(413, "文件超过 4 MiB，暂不提供浏览器打开"));
@@ -1763,11 +1788,8 @@ pub(super) async fn match_registered_project_absolute_target(
     // 同时单独项目根 `E:/projA/` 剥尾后因 `rel.is_empty()` 仍按 `allow_root == false` 安全拒绝。
     let trimmed_req = strip_non_root_trailing_slashes(unified_requested);
     for candidate_cwd in registered_roots {
-        let mapped = map_cross_project_requested_for_root(
-            trimmed_req,
-            candidate_cwd,
-            session_wsl_distro,
-        )?;
+        let mapped =
+            map_cross_project_requested_for_root(trimmed_req, candidate_cwd, session_wsl_distro)?;
         // 词法预筛选：仅当目标路径与候选项目位于同一盘符或同一 WSL 发行版（或存在祖先/包含可能）时才触发 resolve_workspace_root。
         if !lexically_compatible_root(candidate_cwd, &mapped) {
             continue;
@@ -1776,14 +1798,12 @@ pub(super) async fn match_registered_project_absolute_target(
         else {
             continue;
         };
-        let mapped_for_root = match map_cross_project_requested_for_root(
-            trimmed_req,
-            &proj_root,
-            session_wsl_distro,
-        ) {
-            Some(v) => v,
-            None => continue,
-        };
+        let mapped_for_root =
+            match map_cross_project_requested_for_root(trimmed_req, &proj_root, session_wsl_distro)
+            {
+                Some(v) => v,
+                None => continue,
+            };
         let proj_root_clone = proj_root.clone();
         let check = tokio::task::spawn_blocking(move || {
             let rel = project_relative_path(&proj_root_clone, &mapped_for_root, false)?;
@@ -1842,9 +1862,15 @@ fn lexically_compatible_root(candidate_root: &Path, mapped_requested: &str) -> b
         let root_wsl = super::preferences::wsl_distribution(candidate_root);
         let req_lower = req_str.to_ascii_lowercase();
         let req_wsl = if req_lower.starts_with("//wsl.localhost/") {
-            req_str["//wsl.localhost/".len()..].split('/').next().map(str::to_owned)
+            req_str["//wsl.localhost/".len()..]
+                .split('/')
+                .next()
+                .map(str::to_owned)
         } else if req_lower.starts_with("//wsl$/") {
-            req_str["//wsl$/".len()..].split('/').next().map(str::to_owned)
+            req_str["//wsl$/".len()..]
+                .split('/')
+                .next()
+                .map(str::to_owned)
         } else {
             None
         };
@@ -1937,7 +1963,10 @@ fn resolve_strict_workspace_target_sync(
     let canonical_target = std::fs::canonicalize(&candidate)
         .map_err(|_| ApiError::new(404, "工作区引用目标不存在或无法读取"))?;
     if !canonical_target.starts_with(canonical_root) {
-        return Err(ApiError::new(403, "符号链接目标位于当前工作区外，已拒绝原位引用"));
+        return Err(ApiError::new(
+            403,
+            "符号链接目标位于当前工作区外，已拒绝原位引用",
+        ));
     }
     if canonical_target
         .strip_prefix(canonical_root)
@@ -2588,7 +2617,10 @@ fn file_content_from_side(
     } else if let Some(svg) = svg_preview_bytes(path, bytes) {
         result["kind"] = json!("image");
         result["mime"] = json!("image/svg+xml");
-        result["dataUrl"] = json!(format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg)));
+        result["dataUrl"] = json!(format!(
+            "data:image/svg+xml;base64,{}",
+            STANDARD.encode(svg)
+        ));
     } else if is_svg_path(path) {
         result["message"] = json!("SVG 包含不安全内容，暂不提供预览");
     } else if raster_extension(path) {
@@ -2707,8 +2739,8 @@ fn revision_payload(mut payload: Value, if_revision: Option<&str>) -> Result<Val
 }
 
 mod git;
-pub(crate) use git::{resolve_workspace_root, safe_relative_path};
 use git::*;
+pub(crate) use git::{resolve_workspace_root, safe_relative_path};
 mod preview_media;
 use preview_media::*;
 

@@ -133,11 +133,8 @@ impl CodexHarness {
         };
         // 模型目录仍由实例共享；项目只影响生效配置，不能因切换项目重建模型目录。
         let (config, mut models, requirements) = tokio::try_join!(
-            self.runtime.request(
-                "config/read",
-                json!({"cwd":cwd,"includeLayers":true}),
-                None
-            ),
+            self.runtime
+                .request("config/read", json!({"cwd":cwd,"includeLayers":true}), None),
             self.list_all("model/list", json!({"limit":100,"includeHidden":false})),
             async {
                 match self

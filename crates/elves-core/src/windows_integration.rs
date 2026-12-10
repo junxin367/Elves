@@ -662,10 +662,7 @@ pub fn enumerate_process_sessions() -> HashMap<u32, u32> {
 /// 解析目标进程的 Windows 会话 ID：优先使用 `enumerate_process_sessions()` 返回的内核映射表，
 /// 仅在映射缺失时以 `ProcessIdToSessionId` 兜底。
 #[cfg(windows)]
-pub fn resolve_process_session_id(
-    process_id: u32,
-    sessions: &HashMap<u32, u32>,
-) -> Option<u32> {
+pub fn resolve_process_session_id(process_id: u32, sessions: &HashMap<u32, u32>) -> Option<u32> {
     sessions
         .get(&process_id)
         .copied()
@@ -777,7 +774,8 @@ pub fn query_process_command_line_status(process_id: u32) -> ProcessCommandLineS
     const STATUS_BUFFER_TOO_SMALL: i32 = -1_073_741_789; // 0xC0000023
     const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 
-    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) } {
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }
+    {
         Ok(handle) if !handle.is_invalid() => handle,
         Err(error) if is_win32_error(&error, ERROR_ACCESS_DENIED) => {
             return ProcessCommandLineStatus::AccessDenied;
@@ -823,7 +821,9 @@ pub fn query_process_command_line_status(process_id: u32) -> ProcessCommandLineS
             let ptr = header.buffer as usize;
             if ptr < buf_start
                 || ptr % std::mem::align_of::<u16>() != 0
-                || ptr.checked_add(length_bytes).is_none_or(|end| end > buf_end)
+                || ptr
+                    .checked_add(length_bytes)
+                    .is_none_or(|end| end > buf_end)
             {
                 return ProcessCommandLineStatus::Unavailable;
             }
@@ -887,12 +887,9 @@ fn write_installer_close_token(path: &Path, avoid_nonce: Option<u32>) -> anyhow:
         "安装关闭令牌路径不能是符号链接"
     );
     let uuid_bytes = *uuid::Uuid::new_v4().as_bytes();
-    let raw_nonce = u32::from_le_bytes([
-        uuid_bytes[0],
-        uuid_bytes[1],
-        uuid_bytes[2],
-        uuid_bytes[3],
-    ]) & 0x7FFF_FFFF;
+    let raw_nonce =
+        u32::from_le_bytes([uuid_bytes[0], uuid_bytes[1], uuid_bytes[2], uuid_bytes[3]])
+            & 0x7FFF_FFFF;
     let mut nonce = if raw_nonce == 0 { 1 } else { raw_nonce };
     if avoid_nonce == Some(nonce) {
         nonce = if nonce == 0x7FFF_FFFF { 1 } else { nonce + 1 };
@@ -1063,7 +1060,9 @@ pub fn request_installer_client_close_with_token(
         if thread_id != 0 && timed_out_threads.contains(&thread_id) {
             continue;
         }
-        let timeout_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX).max(1);
+        let timeout_ms = u32::try_from(remaining.as_millis())
+            .unwrap_or(u32::MAX)
+            .max(1);
         let mut reply: usize = 0;
         let ok = unsafe {
             SendMessageTimeoutW(
@@ -1622,8 +1621,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         const STAGE: &str = "ELVES_HIDDEN_TOKIO_TEST_STAGE";
-        const TEST: &str =
-            "windows_integration::tests::hidden_tokio_command_and_breakaway_keep_child_without_console";
+        const TEST: &str = "windows_integration::tests::hidden_tokio_command_and_breakaway_keep_child_without_console";
 
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -1804,7 +1802,10 @@ mod tests {
             !token_path.exists(),
             "InstallerCloseTokenGuard 释放后必须立即清理短期令牌文件"
         );
-        assert!(!verify_installer_close_token_in(temp.path(), nonce as isize));
+        assert!(!verify_installer_close_token_in(
+            temp.path(),
+            nonce as isize
+        ));
     }
 
     #[test]
@@ -1937,7 +1938,11 @@ mod tests {
         };
         let parsed = parse_system_process_sessions(bytes, entry_size, |ptr| unsafe {
             let entry = std::ptr::read_unaligned(ptr.cast::<FakeEntry>());
-            (entry.next_entry_offset, entry.pid as usize, entry.session_id)
+            (
+                entry.next_entry_offset,
+                entry.pid as usize,
+                entry.session_id,
+            )
         });
         assert_eq!(parsed.get(&100), Some(&1));
         assert_eq!(parsed.get(&200), Some(&2));
@@ -1955,7 +1960,11 @@ mod tests {
         };
         let parsed_bad = parse_system_process_sessions(bad_bytes, entry_size, |ptr| unsafe {
             let entry = std::ptr::read_unaligned(ptr.cast::<FakeEntry>());
-            (entry.next_entry_offset, entry.pid as usize, entry.session_id)
+            (
+                entry.next_entry_offset,
+                entry.pid as usize,
+                entry.session_id,
+            )
         });
         assert_eq!(parsed_bad, HashMap::from([(400, 3)]));
     }

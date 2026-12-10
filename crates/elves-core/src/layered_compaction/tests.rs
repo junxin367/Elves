@@ -534,8 +534,7 @@ fn project_default_prompt_preserves_continuation_execution_point() {
 
 #[test]
 fn remote_compaction_v2_bridge_replaces_trigger_and_preserves_claude_tools() {
-    let rewritten =
-        prepare_remote_compaction_v2_bridge_request(&remote_compaction_v2_request());
+    let rewritten = prepare_remote_compaction_v2_bridge_request(&remote_compaction_v2_request());
     assert_eq!(rewritten["tools"], remote_compaction_v2_request()["tools"]);
     assert_eq!(
         rewritten["tool_choice"],
@@ -599,9 +598,8 @@ fn remote_compaction_v2_response_contains_exactly_one_compaction_item() {
         ],
         "usage": { "input_tokens": 100, "output_tokens": 10, "total_tokens": 110 }
     });
-    let rewritten =
-        rewrite_remote_compaction_v2_response(&remote_compaction_v2_request(), &source)
-            .expect("V2 response should be rewritten");
+    let rewritten = rewrite_remote_compaction_v2_response(&remote_compaction_v2_request(), &source)
+        .expect("V2 response should be rewritten");
     assert_eq!(rewritten["status"], "failed");
     assert_eq!(rewritten["output"], json!([]));
 }
@@ -742,9 +740,8 @@ fn remote_compaction_v2_without_summary_fails_closed() {
         }],
         "usage": { "input_tokens": 100, "output_tokens": 10, "total_tokens": 110 }
     });
-    let rewritten =
-        rewrite_remote_compaction_v2_response(&remote_compaction_v2_request(), &source)
-            .expect("V2 completed response must never fall back to ordinary outputs");
+    let rewritten = rewrite_remote_compaction_v2_response(&remote_compaction_v2_request(), &source)
+        .expect("V2 completed response must never fall back to ordinary outputs");
     assert_eq!(rewritten["status"], "failed");
     assert_eq!(rewritten["output"], json!([]));
     assert_eq!(
@@ -801,9 +798,8 @@ fn remote_compaction_v2_incomplete_response_fails_closed() {
         }],
         "incomplete_details": { "reason": "max_output_tokens" }
     });
-    let rewritten =
-        rewrite_remote_compaction_v2_response(&remote_compaction_v2_request(), &source)
-            .expect("V2 incomplete response must fail closed");
+    let rewritten = rewrite_remote_compaction_v2_response(&remote_compaction_v2_request(), &source)
+        .expect("V2 incomplete response must fail closed");
     assert_eq!(rewritten["status"], "failed");
     assert_eq!(rewritten["output"], json!([]));
     assert_eq!(
@@ -1001,11 +997,8 @@ fn legacy_prompt_only_keeps_recent_original_items_in_summary_request() {
             compaction_prompt_item()
         ]
     });
-    let rewritten = prepare_legacy_layered_compaction_request_with_options(
-        &request,
-        "CUSTOM PROMPT",
-        false,
-    );
+    let rewritten =
+        prepare_legacy_layered_compaction_request_with_options(&request, "CUSTOM PROMPT", false);
     let input = rewritten["input"].as_array().unwrap();
     assert_eq!(&input[..3], &request["input"].as_array().unwrap()[..3]);
     assert_eq!(
@@ -1214,8 +1207,7 @@ fn structured_payload_preserves_anchor_user_and_tool_items_exactly() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("structured legacy response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(payload.summary, "较早历史摘要");
     assert_eq!(
@@ -1256,8 +1248,7 @@ fn structured_payload_retains_reasoning_with_the_assistant_tail() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("structured response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert!(payload.retained_tail.contains(&reasoning));
     assert_eq!(
@@ -1462,8 +1453,7 @@ fn upstream_expansion_projects_legacy_and_tagged_context_per_text_block() {
                 user_message("new question")
             ]
         });
-        let expanded =
-            expand_synthetic_local_compaction_request_as_context_for_upstream(&request);
+        let expanded = expand_synthetic_local_compaction_request_as_context_for_upstream(&request);
         let serialized = expanded.to_string();
         assert!(serialized.contains("PROJECT_RULE"), "{kinds}");
         assert!(serialized.contains("GLOBAL_RULE"), "{kinds}");
@@ -1641,8 +1631,7 @@ fn oversized_text_tool_output_is_trimmed_without_breaking_pair() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("trimmed compaction response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(payload.summary, "SUMMARY");
     assert_eq!(payload.retained_tail.len(), 4);
@@ -1720,8 +1709,7 @@ fn image_tool_output_from_failed_session_is_replaced_with_text_marker() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("trimmed compaction response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(payload.retained_tail.len(), 5);
     assert_eq!(payload.retained_tail[2], call);
@@ -1783,8 +1771,7 @@ fn oversized_tool_arguments_are_preserved_even_when_tail_exceeds_target() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("trimmed compaction response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(
         payload.retained_tail[2], call,
@@ -1825,8 +1812,7 @@ fn oversized_legacy_tool_result_preserves_nested_tool_use_id() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("trimmed compaction response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(payload.retained_tail[2], call);
     let trimmed_result = &payload.retained_tail[3];
@@ -1879,8 +1865,7 @@ fn oversized_legacy_tool_call_input_is_preserved_even_when_tail_exceeds_target()
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("trimmed compaction response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(
         payload.retained_tail[2], call,
@@ -1954,8 +1939,7 @@ fn oversized_tool_search_descriptions_are_trimmed_without_losing_tool_schema() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("trimmed compaction response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(payload.retained_tail[2], call);
     let trimmed_output = &payload.retained_tail[3];
@@ -2037,8 +2021,7 @@ fn tool_search_output_with_output_and_tools_redacts_media_description() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("trimmed compaction response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
     let retained_json = serde_json::to_string(&payload.retained_tail).unwrap();
     let output = payload
         .retained_tail
@@ -2090,8 +2073,7 @@ fn embedded_data_url_tool_output_is_replaced_instead_of_partially_truncated() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("trimmed compaction response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
     let trimmed = payload.retained_tail[3]["output"]
         .as_str()
         .expect("media output becomes text marker");
@@ -2139,8 +2121,7 @@ fn media_output_is_redacted_but_call_arguments_stay_original() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("trimmed compaction response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
     let retained_json = serde_json::to_string(&payload.retained_tail).unwrap();
 
     let audio_output = payload
@@ -2289,8 +2270,7 @@ fn multiple_large_tool_outputs_fall_back_to_marker_only_until_under_target() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("trimmed compaction response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     let marker_only_outputs = payload
         .retained_tail
@@ -2430,8 +2410,7 @@ fn oversized_non_tool_tail_uses_configured_limit_as_soft_target() {
     let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
         .expect("soft-limit compaction response");
     let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload =
-        structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
     assert_eq!(payload.retained_tail, vec![anchor, user]);
     assert!(
         estimate_json_value_tokens(&Value::Array(payload.retained_tail))
@@ -2629,9 +2608,15 @@ fn non_completed_status_unchanged() {
 fn model_supports_native_v2_strips_provider_prefix() {
     assert!(model_supports_native_remote_compaction_v2("gpt-5.4"));
     assert!(model_supports_native_remote_compaction_v2("openai/gpt-5.4"));
-    assert!(model_supports_native_remote_compaction_v2("  OpenAI/GPT-5.6-sol "));
-    assert!(!model_supports_native_remote_compaction_v2("anthropic/claude-opus-4-6"));
-    assert!(!model_supports_native_remote_compaction_v2("google/gemini-3.1-pro"));
+    assert!(model_supports_native_remote_compaction_v2(
+        "  OpenAI/GPT-5.6-sol "
+    ));
+    assert!(!model_supports_native_remote_compaction_v2(
+        "anthropic/claude-opus-4-6"
+    ));
+    assert!(!model_supports_native_remote_compaction_v2(
+        "google/gemini-3.1-pro"
+    ));
 }
 
 #[test]
@@ -2698,7 +2683,8 @@ fn extract_summary_block_handles_nested_html_details_summary_and_unbalanced_fall
         "前半段\n<details><summary>展开详情</summary>内部内容</details>\n后半段"
     );
 
-    let unbalanced = "<summary>说明：请使用 <summary> 标签包裹摘要，不能漏写闭合。</summary>trailing";
+    let unbalanced =
+        "<summary>说明：请使用 <summary> 标签包裹摘要，不能漏写闭合。</summary>trailing";
     assert_eq!(
         validate_compaction_response(&tagged_response(unbalanced)).unwrap(),
         "说明：请使用 <summary> 标签包裹摘要，不能漏写闭合。"
@@ -2816,8 +2802,7 @@ fn apply_confirmed_model_override_cleans_reasoning_include_and_prompt_cache_rete
     assert!(non_reasoning_mixed.get("prompt_cache_retention").is_none());
 
     // 切至推理模型：同样移除原模型的 prompt_cache_retention，但保留 include 中的 reasoning.encrypted_content。
-    let reasoning_out =
-        apply_confirmed_compaction_model_override(&single_include, "gpt-5.4-mini");
+    let reasoning_out = apply_confirmed_compaction_model_override(&single_include, "gpt-5.4-mini");
     assert!(reasoning_out.get("prompt_cache_retention").is_none());
     assert_eq!(
         reasoning_out["include"],
@@ -2827,5 +2812,8 @@ fn apply_confirmed_model_override_cleans_reasoning_include_and_prompt_cache_rete
     // 同模型未切换时保持原样。
     let same_model = apply_confirmed_compaction_model_override(&single_include, "gpt-5.6");
     assert_eq!(same_model["prompt_cache_retention"], "24h");
-    assert_eq!(same_model["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(
+        same_model["include"],
+        json!(["reasoning.encrypted_content"])
+    );
 }

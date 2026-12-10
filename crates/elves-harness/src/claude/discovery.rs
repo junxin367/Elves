@@ -24,7 +24,9 @@ impl Claude {
             state.last_used_at = Some(Instant::now());
             return Ok(process);
         }
-        let process = self.spawn_native_reader_process(config, "discovery").await?;
+        let process = self
+            .spawn_native_reader_process(config, "discovery")
+            .await?;
         state.process = Some(process.clone());
         state.last_used_at = Some(Instant::now());
         Ok(process)
@@ -232,7 +234,9 @@ impl Claude {
             }) else {
                 continue;
             };
-            if self.deletions.deleted(&config.instance_id(), native) { continue; }
+            if self.deletions.deleted(&config.instance_id(), native) {
+                continue;
+            }
             let (project_id, cwd) = native_project(sidebar, config, linux_cwd);
             let title = row["title"]
                 .as_str()
@@ -328,7 +332,7 @@ impl Claude {
                 turns: Turns::default(),
                 last_turn_status: String::new(),
                 shared: true,
-                    native_status: row["nativeStatus"].clone(),
+                native_status: row["nativeStatus"].clone(),
                 token_usage: Value::Null,
                 native_control: Value::Null,
                 native_clients: BTreeMap::new(),
@@ -340,8 +344,8 @@ impl Claude {
                 native_title: title.into(),
                 native_history_head: String::new(),
                 spent_requests: BTreeMap::new(),
-            compaction_model_restore: None,
-            last_turn_outcome: Value::Null,
+                compaction_model_restore: None,
+                last_turn_outcome: Value::Null,
             };
             saved.conversations.insert(c.id.clone(), c);
             changed = true;
@@ -406,7 +410,8 @@ impl Claude {
         id: &str,
         authorization: Option<&HarnessAuthorization>,
     ) -> anyhow::Result<()> {
-        self.sync_discovered_inner(id, authorization, true, false).await
+        self.sync_discovered_inner(id, authorization, true, false)
+            .await
     }
 
     pub(super) async fn sync_discovered_inner(
@@ -625,7 +630,9 @@ impl Claude {
                 .filter(|c| {
                     requested.contains(c.id.as_str())
                         && !c.deleted
-                        && !self.deletions.deleted(&c.config.instance_id(), &c.native_id)
+                        && !self
+                            .deletions
+                            .deleted(&c.config.instance_id(), &c.native_id)
                         && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
                 })
                 .map(Conversation::view)
@@ -662,7 +669,11 @@ impl Claude {
             .collect()
     }
 
-    pub async fn merge_sidebar_instances(self: &Arc<Self>, sidebar: &mut Value, enabled: Option<&[String]>) {
+    pub async fn merge_sidebar_instances(
+        self: &Arc<Self>,
+        sidebar: &mut Value,
+        enabled: Option<&[String]>,
+    ) {
         self.merge_sidebar_instances_with_options(sidebar, enabled, true)
             .await;
     }
@@ -690,23 +701,42 @@ impl Claude {
             let rows: Vec<_> = conversations
                 .values()
                 .filter(|c| {
-                    !c.deleted && !self.deletions.deleted(&c.config.instance_id(), &c.native_id)
+                    !c.deleted
+                        && !self
+                            .deletions
+                            .deleted(&c.config.instance_id(), &c.native_id)
                         && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
                 })
                 .map(|c| {
-                    if include_occupancy && c.resumed && uuid::Uuid::parse_str(&c.native_id).is_ok() {
-                        instances.entry(c.config.instance_id()).or_insert_with(|| (c.config.clone(), Vec::new()))
-                            .1.push(c.native_id.clone());
+                    if include_occupancy && c.resumed && uuid::Uuid::parse_str(&c.native_id).is_ok()
+                    {
+                        instances
+                            .entry(c.config.instance_id())
+                            .or_insert_with(|| (c.config.clone(), Vec::new()))
+                            .1
+                            .push(c.native_id.clone());
                     }
                     c.view()
                 })
                 .collect();
             (rows, instances)
         };
-        let waiting: HashMap<String, Vec<Value>> = self.requests.lock().await.iter()
+        let waiting: HashMap<String, Vec<Value>> = self
+            .requests
+            .lock()
+            .await
+            .iter()
             .filter(|(_, requests)| !requests.is_empty())
-            .map(|(id, requests)| (id.clone(), requests.values()
-                .map(|request| json!({"method":request["method"]})).collect())).collect();
+            .map(|(id, requests)| {
+                (
+                    id.clone(),
+                    requests
+                        .values()
+                        .map(|request| json!({"method":request["method"]}))
+                        .collect(),
+                )
+            })
+            .collect();
         let mut rows = rows;
         // 用户要求列表无需先打开正文即可显示占用；每实例并发只读核对，不持有会话存储锁等待 WSL。
         // 引入 4 秒进程内短 TTL 缓存（按实例 + ID 列表签名），避免热刷新反复枚举 Windows 全系统进程或高频打 WSL holders。
@@ -718,7 +748,8 @@ impl Claude {
                 HashMap<(u64, String, Vec<String>), (Instant, HashMap<String, bool>)>;
             static CLAUDE_OCCUPANCY_CACHE: OnceLock<std::sync::Mutex<ClaudeOccupancyCacheMap>> =
                 OnceLock::new();
-            let cache = CLAUDE_OCCUPANCY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+            let cache =
+                CLAUDE_OCCUPANCY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
             let probe_epoch_before = self.occupancy_cache_epoch.load(Ordering::Acquire);
             let probe_results = futures_util::future::join_all(instances.into_iter().map(
                 |(instance, (config, mut ids))| {
@@ -780,7 +811,10 @@ impl Claude {
                 row["instanceId"].as_str().unwrap_or("").to_owned(),
                 row["nativeId"].as_str().unwrap_or("").to_owned(),
             )));
-            let row_requests = waiting.get(row["id"].as_str().unwrap_or("")).cloned().unwrap_or_default();
+            let row_requests = waiting
+                .get(row["id"].as_str().unwrap_or(""))
+                .cloned()
+                .unwrap_or_default();
             apply_claude_waiting_requests(&mut row, row_requests);
             // 用户要求共享 App 添加的项目；历史 Claude 记录中的 App 项目 ID 映射到同一目录的原生 ID。
             if let Some(project) =
@@ -826,8 +860,7 @@ impl Claude {
         let mut c = self.conversation(id).await?;
         // 仅在允许同步且需要最新轮次（刷新模式或首次命名尚无首条文字）时按需只读补读磁盘历史；
         // unknown 核对（sync=false）直接读本地元数据，且绝不在此路径静默清除未读标记。
-        if sync
-            && (!initial || crate::conversation_naming::first_user_message(&c.turns).is_none())
+        if sync && (!initial || crate::conversation_naming::first_user_message(&c.turns).is_none())
         {
             self.sync_discovered_inner(id, None, false, false).await?;
             c = self.conversation(id).await?;
@@ -849,16 +882,16 @@ impl Claude {
                 || first_raw
                     .as_deref()
                     .or(first.as_deref())
-                    .is_some_and(|raw| crate::quote_refs::matches_default_title(&c.title, raw, 30)));
+                    .is_some_and(|raw| {
+                        crate::quote_refs::matches_default_title(&c.title, raw, 30)
+                    }));
         let first_assistant_summary = if initial {
             crate::conversation_naming::first_turn_assistant_summary(&c.turns)
         } else {
             None
         };
         let refresh = (!initial).then(|| {
-            crate::conversation_naming::refresh_context(
-                &c.turns[c.turns.len().saturating_sub(8)..],
-            )
+            crate::conversation_naming::refresh_context(&c.turns[c.turns.len().saturating_sub(8)..])
         });
         Ok(json!({"title":c.title,"expectedName":c.title,
         "eligible":eligible,
@@ -953,11 +986,26 @@ impl Claude {
                 .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Claude 会话不存在"))?;
             // 空 turns 场景（如已发现但尚未打开历史，或 sidecar 缺失/损坏）不能因 `.all(...)` 空真直接跳过补读。
-            let missing_spent: Vec<_> = c.spent_requests.iter().filter(|(_,r)| r.get("billingParts").is_none())
-                .map(|(id,r)| (id.clone(), r["inputTokens"].clone(), r["outputTokens"].clone())).collect();
+            let missing_spent: Vec<_> = c
+                .spent_requests
+                .iter()
+                .filter(|(_, r)| r.get("billingParts").is_none())
+                .map(|(id, r)| {
+                    (
+                        id.clone(),
+                        r["inputTokens"].clone(),
+                        r["outputTokens"].clone(),
+                    )
+                })
+                .collect();
             let needs_backfill = c.shared
                 && !c.native_id.is_empty()
-                && (!missing_spent.is_empty() || c.turns.is_empty() || !c.turns.iter().all(crate::session_metrics::claude_billing_checked));
+                && (!missing_spent.is_empty()
+                    || c.turns.is_empty()
+                    || !c
+                        .turns
+                        .iter()
+                        .all(crate::session_metrics::claude_billing_checked));
             if !needs_backfill {
                 return Ok(c.metrics());
             }
@@ -999,7 +1047,9 @@ impl Claude {
             .iter()
             .filter_map(|turn| {
                 let id = turn["id"].as_str()?;
-                let requests = turn["_metricsRequests"].is_object().then(|| turn["_metricsRequests"].clone())?;
+                let requests = turn["_metricsRequests"]
+                    .is_object()
+                    .then(|| turn["_metricsRequests"].clone())?;
                 Some((id, requests))
             })
             .collect();
@@ -1010,7 +1060,12 @@ impl Claude {
             .filter(|c| !c.deleted && c.native_id == backfill.1)
             .ok_or_else(|| error(404, "Claude 会话不存在"))?;
         // 补读期间原生快照或另一页可能已补齐数字，不能让较早的只读结果覆盖新统计。
-        if backfill.4.is_empty() && !c.turns.is_empty() && c.turns.iter().all(crate::session_metrics::claude_billing_checked) {
+        if backfill.4.is_empty()
+            && !c.turns.is_empty()
+            && c.turns
+                .iter()
+                .all(crate::session_metrics::claude_billing_checked)
+        {
             return Ok(c.metrics());
         }
         // 同步吸收本次只读补读中的 retired_usage 到内存 spent_requests（仅补全缺失或更大值，不改动正文与未读状态）。
@@ -1021,18 +1076,28 @@ impl Claude {
         }
         // 旧账本也可能只剩已经退役的请求缺费用。只修复本次读取前已经存在、输入输出仍一致的身份。
         for (id, input, output) in &backfill.4 {
-            let Some(req) = c.spent_requests.get_mut(id) else { continue };
-            if req.get("billingParts").is_some() || req["inputTokens"] != *input || req["outputTokens"] != *output { continue; }
+            let Some(req) = c.spent_requests.get_mut(id) else {
+                continue;
+            };
+            if req.get("billingParts").is_some()
+                || req["inputTokens"] != *input
+                || req["outputTokens"] != *output
+            {
+                continue;
+            }
             if let Some(row) = by_id.values().find_map(|requests| requests.get(id)) {
                 crate::session_metrics::restore_claude_request_fee(req, row);
             }
-            if req.get("billingParts").is_none() { req["billingParts"] = Value::Null; }
+            if req.get("billingParts").is_none() {
+                req["billingParts"] = Value::Null;
+            }
         }
         if c.turns.is_empty() {
             // 正文尚未加载进内存时，直接基于只读投影与退役账本返回统计，不改写正文、未读或回执状态。
             let mut readonly_turns = projected;
             if !c.spent_requests.is_empty() {
-                readonly_turns.push(json!({"_metricsRetired":true,"_metricsRequests":c.spent_requests}));
+                readonly_turns
+                    .push(json!({"_metricsRetired":true,"_metricsRequests":c.spent_requests}));
             }
             return Ok(crate::session_metrics::with_cache_expiry(
                 crate::session_metrics::claude_at(&readonly_turns, c.active().then(now_ms)),
@@ -1052,9 +1117,13 @@ impl Claude {
                 } else {
                     turn["_metricsRequests"] = requests.clone();
                 }
-                if !matches!(turn["status"].as_str(), Some("inProgress" | "pending" | "unknown"))
-                    || crate::session_metrics::claude_billing_checked(turn)
-                { turn["_metricsVersion"] = json!(3); }
+                if !matches!(
+                    turn["status"].as_str(),
+                    Some("inProgress" | "pending" | "unknown")
+                ) || crate::session_metrics::claude_billing_checked(turn)
+                {
+                    turn["_metricsVersion"] = json!(3);
+                }
             } else {
                 // 仅对执行中/待定轮次（或缺少状态的末轮）保持未封顶等待日志落盘；
                 // 已终态（completed/failed/interrupted）的历史未命中旧轮封顶标记，杜绝 2 秒全量重读风暴。
@@ -1145,62 +1214,130 @@ impl Claude {
             "transcriptEvents":[],"backend":"claude","sessionPlan":tools::session_plan(&c.turns)}))
     }
 
-    pub async fn background_tasks(self:&Arc<Self>, action:&str, payload:&Value, auth:&HarnessAuthorization) -> anyhow::Result<Value> {
-        let id=payload["threadId"].as_str().context("缺少会话标识")?;
-        let detail=payload["taskId"].as_str();
-        if action=="backgroundTaskRecords" { self.sync_discovered(id,Some(auth)).await?; }
-        let c=self.conversation(id).await?;
-        let process=self.processes.lock().await.get(id)
-            .filter(|p|p.shared && p.channel.live.load(Ordering::Acquire)).cloned();
-        let items=background_task_items(&c.native_status,now_ms());
-        if action=="backgroundTasks" {
-            return Ok(json!({"ok":true,"threadId":id,"items":if process.is_some(){items}else{Value::Null}}));
+    pub async fn background_tasks(
+        self: &Arc<Self>,
+        action: &str,
+        payload: &Value,
+        auth: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let id = payload["threadId"].as_str().context("缺少会话标识")?;
+        let detail = payload["taskId"].as_str();
+        if action == "backgroundTaskRecords" {
+            self.sync_discovered(id, Some(auth)).await?;
         }
-        let mut rows=crate::background_tasks::historical(&c.turns,detail);
-        for receipt in c.native_status["taskReceipts"].as_array().into_iter().flatten() {
-            let Some(task)=receipt["taskId"].as_str().filter(|t|detail.is_none_or(|d|d==*t)) else {continue};
-            if receipt["confirmedBackground"]!=true && !rows.contains_key(task) {continue;}
-            let Some(status)=crate::background_tasks::terminal(&receipt["status"]) else {continue};
-            let row=rows.entry(task.into()).or_insert_with(||crate::background_tasks::describe(task,
-                receipt["kind"].as_str().unwrap_or("task"),&receipt["name"]));
-            if row["status"]!="failed" || status!="completed" {row["status"]=json!(status);}
-            for field in ["name","startedAtMs","completedAtMs"] {
-                if row[field].is_null() && !receipt[field].is_null() {row[field]=receipt[field].clone();}
+        let c = self.conversation(id).await?;
+        let process = self
+            .processes
+            .lock()
+            .await
+            .get(id)
+            .filter(|p| p.shared && p.channel.live.load(Ordering::Acquire))
+            .cloned();
+        let items = background_task_items(&c.native_status, now_ms());
+        if action == "backgroundTasks" {
+            return Ok(
+                json!({"ok":true,"threadId":id,"items":if process.is_some(){items}else{Value::Null}}),
+            );
+        }
+        let mut rows = crate::background_tasks::historical(&c.turns, detail);
+        for receipt in c.native_status["taskReceipts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Some(task) = receipt["taskId"]
+                .as_str()
+                .filter(|t| detail.is_none_or(|d| d == *t))
+            else {
+                continue;
+            };
+            if receipt["confirmedBackground"] != true && !rows.contains_key(task) {
+                continue;
             }
-            if detail.is_some() && row["summary"].is_null() {row["summary"]=receipt["summary"].clone();}
+            let Some(status) = crate::background_tasks::terminal(&receipt["status"]) else {
+                continue;
+            };
+            let row = rows.entry(task.into()).or_insert_with(|| {
+                crate::background_tasks::describe(
+                    task,
+                    receipt["kind"].as_str().unwrap_or("task"),
+                    &receipt["name"],
+                )
+            });
+            if row["status"] != "failed" || status != "completed" {
+                row["status"] = json!(status);
+            }
+            for field in ["name", "startedAtMs", "completedAtMs"] {
+                if row[field].is_null() && !receipt[field].is_null() {
+                    row[field] = receipt[field].clone();
+                }
+            }
+            if detail.is_some() && row["summary"].is_null() {
+                row["summary"] = receipt["summary"].clone();
+            }
             if detail.is_some() && receipt["output"].is_string() {
-                row["output"]=receipt["output"].clone();row["outputKind"]=json!("final");
-                row["outputTruncated"]=receipt["outputTruncated"].clone();
+                row["output"] = receipt["output"].clone();
+                row["outputKind"] = json!("final");
+                row["outputTruncated"] = receipt["outputTruncated"].clone();
             }
             if detail.is_some() {
-                row["outputPending"]=json!(receipt["outputPending"]==true && process.is_some());
-                if receipt["outputError"].is_string(){row["outputError"]=receipt["outputError"].clone();}
-            }
-        }
-        if let (Some(task),Some(proc),Some(active))=(detail,process.as_ref(),
-            items.as_array().and_then(|items|items.iter().find(|row|row["id"]==payload["taskId"]))) {
-            let row=rows.entry(task.into()).or_insert_with(||json!({}));
-            for field in ["id","name","kind","status","startedAtMs","elapsedMs"] {
-                row[field]=active[field].clone();
-            }
-            let run=active["runId"].as_str().unwrap_or_default();
-            let token=format!("{}:{run}",proc.channel.generation);
-            let allowed=!run.is_empty() && active["kind"]=="local_bash";
-            row["stopRequested"]=json!(active["stopRequested"]==true);
-            row["canStop"]=json!(allowed && active["stopRequested"]!=true && c.native_status["taskStopSupported"]==true);
-            row["token"]=json!(token);
-            if allowed {
-                match proc.control(json!({"subtype":"get_task_output","task_id":task,"run_id":run}),None).await {
-                    Ok(reply) if reply["output"].is_string() => {
-                        row["output"]=reply["output"].clone(); row["outputKind"]=json!("live");
-                        row["outputTruncated"]=reply["truncated"].clone();
-                    }
-                    Ok(_) => { row["canStop"]=json!(false); row["outputError"]=json!("原生 CLI 未返回任务输出"); }
-                    Err(e) => { row["canStop"]=json!(false); row["outputError"]=json!(e.to_string()); }
+                row["outputPending"] = json!(receipt["outputPending"] == true && process.is_some());
+                if receipt["outputError"].is_string() {
+                    row["outputError"] = receipt["outputError"].clone();
                 }
             }
         }
-        Ok(crate::background_tasks::result(id,rows.into_values().collect(),detail,None))
+        if let (Some(task), Some(proc), Some(active)) = (
+            detail,
+            process.as_ref(),
+            items
+                .as_array()
+                .and_then(|items| items.iter().find(|row| row["id"] == payload["taskId"])),
+        ) {
+            let row = rows.entry(task.into()).or_insert_with(|| json!({}));
+            for field in ["id", "name", "kind", "status", "startedAtMs", "elapsedMs"] {
+                row[field] = active[field].clone();
+            }
+            let run = active["runId"].as_str().unwrap_or_default();
+            let token = format!("{}:{run}", proc.channel.generation);
+            let allowed = !run.is_empty() && active["kind"] == "local_bash";
+            row["stopRequested"] = json!(active["stopRequested"] == true);
+            row["canStop"] = json!(
+                allowed
+                    && active["stopRequested"] != true
+                    && c.native_status["taskStopSupported"] == true
+            );
+            row["token"] = json!(token);
+            if allowed {
+                match proc
+                    .control(
+                        json!({"subtype":"get_task_output","task_id":task,"run_id":run}),
+                        None,
+                    )
+                    .await
+                {
+                    Ok(reply) if reply["output"].is_string() => {
+                        row["output"] = reply["output"].clone();
+                        row["outputKind"] = json!("live");
+                        row["outputTruncated"] = reply["truncated"].clone();
+                    }
+                    Ok(_) => {
+                        row["canStop"] = json!(false);
+                        row["outputError"] = json!("原生 CLI 未返回任务输出");
+                    }
+                    Err(e) => {
+                        row["canStop"] = json!(false);
+                        row["outputError"] = json!(e.to_string());
+                    }
+                }
+            }
+        }
+        Ok(crate::background_tasks::result(
+            id,
+            rows.into_values().collect(),
+            detail,
+            None,
+        ))
     }
 
     pub async fn queue(&self, id: &str) -> anyhow::Result<Value> {

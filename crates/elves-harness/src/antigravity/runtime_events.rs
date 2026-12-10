@@ -68,7 +68,8 @@ impl Antigravity {
                         Some(cur) if Arc::ptr_eq(cur, &update_runtime) => {
                             if !update_runtime.client.is_live() {
                                 runtimes.remove(&tid_updates);
-                                removed_dead_native = Some(update_runtime.native_session_id.clone());
+                                removed_dead_native =
+                                    Some(update_runtime.native_session_id.clone());
                                 if let Some(host) = &update_runtime.host {
                                     detached_dead_host = Some((
                                         host.clone(),
@@ -154,7 +155,11 @@ impl Antigravity {
                 .filter(|c| c.can_accept_runtime_write())
             {
                 let is_ephemeral_side = c.side_ephemeral() == Some(true);
-                let effective_goal = if is_ephemeral_side { false } else { supports_goal };
+                let effective_goal = if is_ephemeral_side {
+                    false
+                } else {
+                    supports_goal
+                };
                 let changed = !is_ephemeral_side && c.supports_native_goal != Some(effective_goal);
                 if !is_ephemeral_side {
                     c.supports_native_goal = Some(effective_goal);
@@ -193,7 +198,9 @@ impl Antigravity {
     }
 
     pub(super) async fn handle_session_update(&self, thread_id: &str, update: &Value) {
-        if self.deletions.confirmed_thread(thread_id) { return; }
+        if self.deletions.confirmed_thread(thread_id) {
+            return;
+        }
         // 在投影新流式内容或用量边界前，若本轮存在待生效引导则同步执行一次有界扫盘晋升，
         // 确保慢步骤刚落盘的 USER_INPUT 严格早于新步骤首帧完成原地转正与旧气泡收口，避免跨步骤粘连或倒序。
         if let Some(kind) = update["sessionUpdate"].as_str() {
@@ -201,10 +208,18 @@ impl Antigravity {
                 .await;
         }
         // ACP 没有独立接收回执；空闲发送只有当前原生执行的输出/工具证据或最终成功才能进入正文。
-        if matches!(update["sessionUpdate"].as_str(),
-            Some("agent_message_chunk" | "agent_message" | "agent_thought_chunk" | "agent_thought" | "tool_call"))
-        {
-            self.confirm_active_turn_message(thread_id, "first_event").await;
+        if matches!(
+            update["sessionUpdate"].as_str(),
+            Some(
+                "agent_message_chunk"
+                    | "agent_message"
+                    | "agent_thought_chunk"
+                    | "agent_thought"
+                    | "tool_call"
+            )
+        ) {
+            self.confirm_active_turn_message(thread_id, "first_event")
+                .await;
         }
         let now = now_ms();
         let mut events = Vec::new();
@@ -250,12 +265,19 @@ impl Antigravity {
             if c.active_turn_id.is_none()
                 && !c.compacting()
                 && !c.passive_wakeup.is_active()
-                && matches!(update["sessionUpdate"].as_str(), Some("agent_message_chunk" | "agent_message"))
+                && matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("agent_message_chunk" | "agent_message")
+                )
                 && c.turns[idx]["status"] == "completed"
-                && c.turns[idx]["items"].as_array().and_then(|items| items.last()).is_some_and(|item| {
-                    item["type"] == "agentMessage" && item["status"] == "completed"
-                })
-                && let Some(since_ms) = c.turns[idx]["turnCompletedAtMs"].as_u64()
+                && c.turns[idx]["items"]
+                    .as_array()
+                    .and_then(|items| items.last())
+                    .is_some_and(|item| {
+                        item["type"] == "agentMessage" && item["status"] == "completed"
+                    })
+                && let Some(since_ms) = c.turns[idx]["turnCompletedAtMs"]
+                    .as_u64()
                     .map(|done| now.saturating_sub(done))
                     .filter(|since| *since <= LATE_TAIL_DIAGNOSTIC_WINDOW_MS)
             {
@@ -274,16 +296,30 @@ impl Antigravity {
             c.updated_at = now;
             let mut passive_generation_invalidated = false;
             if c.active_turn_id.is_none() && !c.compacting() {
-                let has_error_chunk = effect.changed_items.iter().any(|item| item["type"] == "error");
+                let has_error_chunk = effect
+                    .changed_items
+                    .iter()
+                    .any(|item| item["type"] == "error");
                 let is_active_passive_update = match update["sessionUpdate"].as_str() {
-                    Some("agent_message_chunk" | "agent_message" | "agent_thought_chunk" | "agent_thought") => {
-                        effect.changed_items.iter().any(|item| item["type"] != "error")
+                    Some(
+                        "agent_message_chunk"
+                        | "agent_message"
+                        | "agent_thought_chunk"
+                        | "agent_thought",
+                    ) => effect
+                        .changed_items
+                        .iter()
+                        .any(|item| item["type"] != "error"),
+                    Some("tool_call" | "tool_call_update") => {
+                        effect.changed_items.iter().any(|item| {
+                            item["type"] != "collabAgentToolCall"
+                                && !task_notices::background_handoff(item, &c.native_id)
+                                && matches!(
+                                    item["status"].as_str(),
+                                    Some("inProgress" | "running" | "pending")
+                                )
+                        })
                     }
-                    Some("tool_call" | "tool_call_update") => effect.changed_items.iter().any(|item| {
-                        item["type"] != "collabAgentToolCall"
-                            && !task_notices::background_handoff(item, &c.native_id)
-                            && matches!(item["status"].as_str(), Some("inProgress" | "running" | "pending"))
-                    }),
                     _ => false,
                 };
                 if !c.passive_wakeup.is_active() {
@@ -293,8 +329,14 @@ impl Antigravity {
                     if is_active_passive_update {
                         if in_cooldown {
                             // 停止冷却期内若原生仍输出新内容，同样使旧主轮 _generationTiming 失效，防止与迟到 transcript 用量错配虚高速度。
-                            crate::generation_metrics::update_turn(&mut c.turns[idx], |timing| timing.invalidate());
-                            for finalized in finalize_lingering_passive_items(&mut c.turns[idx], now, &c.native_id) {
+                            crate::generation_metrics::update_turn(&mut c.turns[idx], |timing| {
+                                timing.invalidate()
+                            });
+                            for finalized in finalize_lingering_passive_items(
+                                &mut c.turns[idx],
+                                now,
+                                &c.native_id,
+                            ) {
                                 if let Some(slot) = effect
                                     .changed_items
                                     .iter_mut()
@@ -308,7 +350,9 @@ impl Antigravity {
                         } else if let Some(tid_str) = turn_id.as_str().filter(|s| !s.is_empty()) {
                             // 已终态轮次被被动唤醒继续追加输出时，旧主轮 _generationTiming 不再覆盖后续新增的 outputTokens，
                             // 必须显式失效并同步落盘（每波仅触发一次），防止关停或崩溃重启后旧计时复活导致速度虚高。
-                            crate::generation_metrics::update_turn(&mut c.turns[idx], |timing| timing.invalidate());
+                            crate::generation_metrics::update_turn(&mut c.turns[idx], |timing| {
+                                timing.invalidate()
+                            });
                             passive_generation_invalidated = true;
                             c.passive_wakeup.on_enter_passive_wave();
                             c.passive_wakeup.turn_id = Some(tid_str.to_owned());
@@ -323,7 +367,8 @@ impl Antigravity {
                                 c.local_transcript_len,
                             );
                             let settle_gen = self.bump_passive_settle_gen(thread_id);
-                            passive_settle = Some((settle_gen, PassiveSettleMode::ActivityWatchdog));
+                            passive_settle =
+                                Some((settle_gen, PassiveSettleMode::ActivityWatchdog));
                             events.push(json!({
                                 "method": "thread/status/changed",
                                 "params": {
@@ -352,9 +397,11 @@ impl Antigravity {
                             .map(|deadline| deadline.saturating_sub(now))
                             .unwrap_or(0);
                         if remaining_ms > 0 {
-                            let delay = Duration::from_millis(remaining_ms).min(PASSIVE_STOP_SETTLE_DELAY);
+                            let delay =
+                                Duration::from_millis(remaining_ms).min(PASSIVE_STOP_SETTLE_DELAY);
                             let settle_gen = self.bump_passive_settle_gen(thread_id);
-                            passive_settle = Some((settle_gen, PassiveSettleMode::AfterStop(delay)));
+                            passive_settle =
+                                Some((settle_gen, PassiveSettleMode::AfterStop(delay)));
                         }
                     }
                 } else if effect.token_usage.is_some() {
@@ -422,9 +469,14 @@ impl Antigravity {
                         turn["_acpUsageObservations"] = json!([]);
                     }
                     let observations = turn["_acpUsageObservations"].as_array_mut().unwrap();
-                    if observations.last().is_none_or(|previous| previous["tokens"] != used) {
+                    if observations
+                        .last()
+                        .is_none_or(|previous| previous["tokens"] != used)
+                    {
                         // 每轮只保留最近 64 次原生上下文通知，用于匹配末次模型调用的实测完成时间。
-                        if observations.len() == 64 { observations.remove(0); }
+                        if observations.len() == 64 {
+                            observations.remove(0);
+                        }
                         observations.push(json!({"tokens":used,"atMs":now}));
                     }
                 }
@@ -492,15 +544,15 @@ impl Antigravity {
             }));
         }
         if let Some(detail) = late_tail_diag {
-            let _ = crate::diagnostic_log::append_diagnostic_log("harness.antigravity_late_text_after_turn", detail);
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "harness.antigravity_late_text_after_turn",
+                detail,
+            );
         }
         if let Some((model, inst_id, merged)) = usage_context {
             let configured_window = self.configured_context_window(&inst_id);
-            let effective = projection::apply_configured_context_window(
-                &merged,
-                &model,
-                configured_window,
-            );
+            let effective =
+                projection::apply_configured_context_window(&merged, &model, configured_window);
             self.publish(json!({
                 "method": "thread/tokenUsage/updated",
                 "params": { "threadId": thread_id, "tokenUsage": effective }
@@ -658,7 +710,8 @@ impl Antigravity {
                     return;
                 }
                 let snap = service.probe_passive_transcript_tail(&tid).await;
-                if snap.state == local_store::TranscriptTailState::IdleYielded && snap.file_len > 0 {
+                if snap.state == local_store::TranscriptTailState::IdleYielded && snap.file_len > 0
+                {
                     let progressed = match pre_dirty_baseline {
                         Some(prev) => snap.is_advanced_past(Some(prev), None),
                         None => allow_initial_capture,
@@ -722,7 +775,12 @@ impl Antigravity {
         PASSIVE_WATCHDOG_IDLE_TIMEOUT
     }
 
-    pub(super) fn spawn_passive_settle(&self, thread_id: &str, settle_gen: u64, mode: PassiveSettleMode) {
+    pub(super) fn spawn_passive_settle(
+        &self,
+        thread_id: &str,
+        settle_gen: u64,
+        mode: PassiveSettleMode,
+    ) {
         let Some(service) = self.weak.upgrade() else {
             return;
         };
@@ -736,7 +794,13 @@ impl Antigravity {
                         if !service.passive_settle_gen_matches(&tid, settle_gen) {
                             return;
                         }
-                        if service.requests.lock().await.get(&tid).is_some_and(|m| !m.is_empty()) {
+                        if service
+                            .requests
+                            .lock()
+                            .await
+                            .get(&tid)
+                            .is_some_and(|m| !m.is_empty())
+                        {
                             continue;
                         }
                         let has_running_tool = service
@@ -750,7 +814,13 @@ impl Antigravity {
                         }
                         if let Some(cursor) = service.probe_advanced_idle_tail(&tid).await {
                             service
-                                .settle_passive_active(&tid, Some(settle_gen), false, Some(cursor), false)
+                                .settle_passive_active(
+                                    &tid,
+                                    Some(settle_gen),
+                                    false,
+                                    Some(cursor),
+                                    false,
+                                )
                                 .await;
                             return;
                         }
@@ -764,7 +834,13 @@ impl Antigravity {
                         if !service.passive_settle_gen_matches(&tid, settle_gen) {
                             return;
                         }
-                        if service.requests.lock().await.get(&tid).is_some_and(|m| !m.is_empty()) {
+                        if service
+                            .requests
+                            .lock()
+                            .await
+                            .get(&tid)
+                            .is_some_and(|m| !m.is_empty())
+                        {
                             continue;
                         }
                         let (has_running_tool, has_error_tail) = {
@@ -799,7 +875,13 @@ impl Antigravity {
                             continue;
                         }
                         service
-                            .settle_passive_active(&tid, Some(settle_gen), true, advanced_cursor, false)
+                            .settle_passive_active(
+                                &tid,
+                                Some(settle_gen),
+                                true,
+                                advanced_cursor,
+                                false,
+                            )
                             .await;
                         return;
                     }
@@ -820,7 +902,13 @@ impl Antigravity {
                         if !service.passive_settle_gen_matches(&tid, settle_gen) {
                             return;
                         }
-                        if service.requests.lock().await.get(&tid).is_some_and(|m| !m.is_empty()) {
+                        if service
+                            .requests
+                            .lock()
+                            .await
+                            .get(&tid)
+                            .is_some_and(|m| !m.is_empty())
+                        {
                             continue;
                         }
                         let (has_running_tool, has_error_tail) = {
@@ -855,7 +943,13 @@ impl Antigravity {
                             continue;
                         }
                         service
-                            .settle_passive_active(&tid, Some(settle_gen), true, advanced_cursor, false)
+                            .settle_passive_active(
+                                &tid,
+                                Some(settle_gen),
+                                true,
+                                advanced_cursor,
+                                false,
+                            )
                             .await;
                         return;
                     }
@@ -899,7 +993,13 @@ impl Antigravity {
             }
             // 在 saved 锁内做最终 TOCTOU 防护：非停止/断连路径若刚到达待审批/提问或工具调用，立即放弃收敛。
             if expected_gen.is_some() && !c.passive_wakeup.stop_requested {
-                if self.requests.lock().await.get(thread_id).is_some_and(|m| !m.is_empty()) {
+                if self
+                    .requests
+                    .lock()
+                    .await
+                    .get(thread_id)
+                    .is_some_and(|m| !m.is_empty())
+                {
                     return;
                 }
                 if !allow_with_running_tools && c.has_active_passive_tool() {
@@ -919,8 +1019,8 @@ impl Antigravity {
             } else {
                 // 无新游标收敛（AfterStop/看门狗/断连）时，先将进入本波前的未消费基线保留到 pre_dirty_baseline，
                 // 若上一脏态工作单元已消费过旧基线/一次性许可则同步撤销并置脏，确保后续同步拒绝回填更早轮次旧 DONE。
-                let was_consumed_dirty =
-                    c.passive_wakeup.dirty_since_sync && c.passive_wakeup.dirty_authorization_consumed;
+                let was_consumed_dirty = c.passive_wakeup.dirty_since_sync
+                    && c.passive_wakeup.dirty_authorization_consumed;
                 // 与 `effective_baseline()` 保持同一不变式：仅在非脏态允许参考 `local_transcript_mtime_ms/len`，
                 // 防止脏态经 `on_enter_passive_wave()` 撤销授权后在 `settle_passive_active(None)` 复活旧水位。
                 let canonical = (!c.passive_wakeup.dirty_since_sync)
@@ -1051,7 +1151,8 @@ impl Antigravity {
                 }
                 if !paused_for_error && !was_stop_requested && !c.remote_queue.messages.is_empty() {
                     if let Some(item_id) = interrupted_item_id {
-                        let pause_key = format!("{actual_turn_id_str}:passive-interrupted:{item_id}");
+                        let pause_key =
+                            format!("{actual_turn_id_str}:passive-interrupted:{item_id}");
                         paused_for_error = c.remote_queue.pause_for_error(
                             &pause_key,
                             "被动续跑中的工具调用未正常结束，队列已暂停；请核对后手动重试",
@@ -1115,13 +1216,28 @@ impl Antigravity {
 
     /// 等待身份由服务自己核对，不依赖菜单、网页轮询或伪造一条用户消息。磁盘同步在前台交回控制权之后进行。
     pub(super) fn refresh_waits_after_yield(&self, thread_id: &str) {
-        let Some(service) = self.weak.upgrade() else { return };
-        if !self.saved.read_snapshot().conversations.get(thread_id).is_some_and(|c|
-            !c.active() && (c.has_pending_native_wait() || c.turns.last().is_some_and(task_notices::may_have_wait_receipts))) {
+        let Some(service) = self.weak.upgrade() else {
+            return;
+        };
+        if !self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(thread_id)
+            .is_some_and(|c| {
+                !c.active()
+                    && (c.has_pending_native_wait()
+                        || c.turns
+                            .last()
+                            .is_some_and(task_notices::may_have_wait_receipts))
+            })
+        {
             return;
         }
         let id = thread_id.to_owned();
-        tokio::spawn(async move { service.sync_local_transcript_if_available(&id).await; });
+        tokio::spawn(async move {
+            service.sync_local_transcript_if_available(&id).await;
+        });
     }
 
     /// 用户要求 AGY 会话正文子代理卡片实时可点击：当 `agy acp` 的 `invoke_subagent` 完成更新未携带
@@ -1482,16 +1598,28 @@ impl Antigravity {
         req: AcpIncomingRequest,
     ) {
         if req.method == "$/cancel_request" {
-            let pending = self.requests.lock().await.get(thread_id).and_then(|requests|
-                requests.iter().find(|(_, pending)| pending.rpc_id == req.id
-                    && Arc::ptr_eq(&pending.runtime, runtime))
-                    .map(|(id, pending)| (id.clone(), pending.clone())));
+            let pending = self
+                .requests
+                .lock()
+                .await
+                .get(thread_id)
+                .and_then(|requests| {
+                    requests
+                        .iter()
+                        .find(|(_, pending)| {
+                            pending.rpc_id == req.id && Arc::ptr_eq(&pending.runtime, runtime)
+                        })
+                        .map(|(id, pending)| (id.clone(), pending.clone()))
+                });
             if let Some((id, pending)) = pending {
                 let _ = self.cancel_pending_request(thread_id, &id, &pending).await;
             }
             return;
         }
-        if !matches!(req.method.as_str(), "session/request_permission" | "elicitation/create") {
+        if !matches!(
+            req.method.as_str(),
+            "session/request_permission" | "elicitation/create"
+        ) {
             let _ = runtime
                 .client
                 .respond_error(
@@ -1504,28 +1632,58 @@ impl Antigravity {
         }
         let request_id = format!("agy-req-{}", uuid::Uuid::new_v4());
         let kind = if req.method == "elicitation/create" {
-            match elicitation::Form::parse(thread_id, &request_id, &runtime.native_session_id, &req.params) {
+            match elicitation::Form::parse(
+                thread_id,
+                &request_id,
+                &runtime.native_session_id,
+                &req.params,
+            ) {
                 Ok(form) => PendingRequestKind::Form(form),
                 Err(failure) => {
-                    let _ = runtime.client.respond_error(req.id, -32602, &failure.message).await;
+                    let _ = runtime
+                        .client
+                        .respond_error(req.id, -32602, &failure.message)
+                        .await;
                     return;
                 }
             }
         } else {
-            PendingRequestKind::Permission(projection::map_permission_request(thread_id, &request_id, &req.params))
+            PendingRequestKind::Permission(projection::map_permission_request(
+                thread_id,
+                &request_id,
+                &req.params,
+            ))
         };
         // 同一原生连接重放同一 RPC 时复用已有表单，不能清空草稿或重复答复。
-        if self.requests.lock().await.get(thread_id).is_some_and(|requests|
-            requests.values().any(|pending| pending.rpc_id == req.id && Arc::ptr_eq(&pending.runtime, runtime))) {
+        if self
+            .requests
+            .lock()
+            .await
+            .get(thread_id)
+            .is_some_and(|requests| {
+                requests.values().any(|pending| {
+                    pending.rpc_id == req.id && Arc::ptr_eq(&pending.runtime, runtime)
+                })
+            })
+        {
             return;
         }
         let turn_id = self.conversation(thread_id).await.ok().and_then(|c| {
-            c.effective_active_turn_id()
-                .map(str::to_owned)
-                .or_else(|| c.turns.last().and_then(|turn| turn["id"].as_str()).map(str::to_owned))
+            c.effective_active_turn_id().map(str::to_owned).or_else(|| {
+                c.turns
+                    .last()
+                    .and_then(|turn| turn["id"].as_str())
+                    .map(str::to_owned)
+            })
         });
         if let Some(turn_id) = &turn_id {
-            self.confirm_matching_turn_message(thread_id, turn_id, Some(&runtime.native_session_id), "approval_or_form").await;
+            self.confirm_matching_turn_message(
+                thread_id,
+                turn_id,
+                Some(&runtime.native_session_id),
+                "approval_or_form",
+            )
+            .await;
         }
         let request_id_key = request_id.clone();
         // 严格遵守全局锁序 `saved -> runtimes / requests`：在登记待答审批前原子校验会话仍可写且 runtime 归属有效，
@@ -1548,7 +1706,11 @@ impl Antigravity {
                 if let Some(c) = saved.conversations.get_mut(thread_id)
                     && c.active_turn_id.is_some()
                     && let Some(tid) = turn_id.as_deref()
-                    && let Some(turn) = c.turns.iter_mut().rev().find(|t| t["id"].as_str() == Some(tid))
+                    && let Some(turn) = c
+                        .turns
+                        .iter_mut()
+                        .rev()
+                        .find(|t| t["id"].as_str() == Some(tid))
                 {
                     let dispatch_now = now_ms();
                     if dispatch_now > 0 {
@@ -1598,15 +1760,25 @@ impl Antigravity {
             c.passive_wakeup.in_post_stop_cooldown(now)
         };
         let mut cancelled_incoming = false;
-        if self.conversation(thread_id).await.is_ok_and(|c| should_cancel(&c)) {
+        if self
+            .conversation(thread_id)
+            .await
+            .is_ok_and(|c| should_cancel(&c))
+        {
             let lock = self.lock(thread_id).await;
             let _guard = lock.lock().await;
             let current = self.runtimes.lock().await.get(thread_id).cloned();
             if current.is_some_and(|rt| Arc::ptr_eq(&rt, runtime))
-                && self.conversation(thread_id).await.is_ok_and(|c| should_cancel(&c))
+                && self
+                    .conversation(thread_id)
+                    .await
+                    .is_ok_and(|c| should_cancel(&c))
             {
                 cancelled_incoming = true;
-                if let Err(failure) = self.cancel_turn_requests(thread_id, runtime, turn_id.as_deref()).await {
+                if let Err(failure) = self
+                    .cancel_turn_requests(thread_id, runtime, turn_id.as_deref())
+                    .await
+                {
                     // 写入失败保留审批和执行状态；现有等待提示仍可操作，不伪造取消完成。
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "harness.antigravity_cancel_permission_failed",
@@ -1647,8 +1819,15 @@ impl Antigravity {
                         if !c.passive_wakeup.in_post_stop_cooldown(fresh_now)
                             && let Some(tid_str) = turn_id.as_deref().filter(|s| !s.is_empty())
                         {
-                            if let Some(turn) = c.turns.iter_mut().rev().find(|t| t["id"].as_str() == Some(tid_str)) {
-                                crate::generation_metrics::update_turn(turn, |timing| timing.invalidate());
+                            if let Some(turn) = c
+                                .turns
+                                .iter_mut()
+                                .rev()
+                                .find(|t| t["id"].as_str() == Some(tid_str))
+                            {
+                                crate::generation_metrics::update_turn(turn, |timing| {
+                                    timing.invalidate()
+                                });
                             }
                             c.passive_wakeup.on_enter_passive_wave();
                             c.passive_wakeup.turn_id = Some(tid_str.to_owned());
@@ -1691,7 +1870,11 @@ impl Antigravity {
                 }
             };
             if let Some(settle_gen) = passive_gen {
-                self.spawn_passive_settle(thread_id, settle_gen, PassiveSettleMode::ActivityWatchdog);
+                self.spawn_passive_settle(
+                    thread_id,
+                    settle_gen,
+                    PassiveSettleMode::ActivityWatchdog,
+                );
             }
         }
         if self
@@ -1706,25 +1889,55 @@ impl Antigravity {
     }
 
     pub(super) async fn has_pending_form(&self, thread_id: &str) -> bool {
-        if self.requests.lock().await.get(thread_id).is_some_and(|requests| requests.values().any(PendingRequest::is_form)) {
+        if self
+            .requests
+            .lock()
+            .await
+            .get(thread_id)
+            .is_some_and(|requests| requests.values().any(PendingRequest::is_form))
+        {
             return true;
         }
         // 原生请求可能已收帧、业务登记仍在等待落盘；此时同样禁止派发普通消息（按会话隔离，不误伤同宿主兄弟会话）。
         let runtime = self.runtimes.lock().await.get(thread_id).cloned();
         if let Some(runtime) = runtime {
             runtime.client.is_live() && runtime.has_pending_elicitation()
-        } else { false }
+        } else {
+            false
+        }
     }
 
-    pub(super) async fn pending_request_exists(&self, thread_id: &str, id: &str, pending: &PendingRequest) -> bool {
-        self.requests.lock().await.get(thread_id).and_then(|requests| requests.get(id))
-            .is_some_and(|current| current.rpc_id == pending.rpc_id && Arc::ptr_eq(&current.runtime, &pending.runtime))
+    pub(super) async fn pending_request_exists(
+        &self,
+        thread_id: &str,
+        id: &str,
+        pending: &PendingRequest,
+    ) -> bool {
+        self.requests
+            .lock()
+            .await
+            .get(thread_id)
+            .and_then(|requests| requests.get(id))
+            .is_some_and(|current| {
+                current.rpc_id == pending.rpc_id && Arc::ptr_eq(&current.runtime, &pending.runtime)
+            })
     }
 
-    pub(super) async fn cancel_pending_request(&self, thread_id: &str, id: &str, pending: &PendingRequest) -> anyhow::Result<()> {
+    pub(super) async fn cancel_pending_request(
+        &self,
+        thread_id: &str,
+        id: &str,
+        pending: &PendingRequest,
+    ) -> anyhow::Result<()> {
         let _response = pending.response_gate.lock().await;
-        if !self.pending_request_exists(thread_id, id, pending).await { return Ok(()); }
-        pending.runtime.client.respond_result(pending.rpc_id.clone(), pending.cancelled_response()).await?;
+        if !self.pending_request_exists(thread_id, id, pending).await {
+            return Ok(());
+        }
+        pending
+            .runtime
+            .client
+            .respond_result(pending.rpc_id.clone(), pending.cancelled_response())
+            .await?;
         // 严格遵守全局锁序 `saved -> requests / passive_settle_gen`：
         // 若 Agent 经 `$/cancel_request` 主动取消被动唤醒中的待处理请求（非用户手动停止），
         // 在移除请求前先原子递增 passive_settle_gen 并重挂看门狗，防止旧周期看门狗趁 requests 变空瞬间误判空闲。
@@ -1749,7 +1962,11 @@ impl Antigravity {
         Ok(())
     }
 
-    pub(super) async fn expire_runtime_requests(&self, thread_id: &str, runtime: &Arc<ActiveRuntime>) {
+    pub(super) async fn expire_runtime_requests(
+        &self,
+        thread_id: &str,
+        runtime: &Arc<ActiveRuntime>,
+    ) {
         // 断开的旧连接只撤销自己的表单，不能删除重连后新建的问题，也不能把旧答复交给新进程。
         let changed = {
             let mut requests = self.requests.lock().await;
@@ -1757,9 +1974,13 @@ impl Antigravity {
                 let before = requests.len();
                 requests.retain(|_, pending| !Arc::ptr_eq(&pending.runtime, runtime));
                 before != requests.len()
-            } else { false }
+            } else {
+                false
+            }
         };
-        if changed { self.requests_changed(thread_id).await; }
+        if changed {
+            self.requests_changed(thread_id).await;
+        }
     }
 
     pub(super) async fn cancel_pending_permissions(
@@ -1768,26 +1989,49 @@ impl Antigravity {
         runtime: &Arc<ActiveRuntime>,
     ) -> anyhow::Result<()> {
         // 调用方持有会话操作锁，与用户答复、停止及迟到审批串行，避免同一 RPC 被重复答复。
-        let pending = self.requests.lock().await.get(thread_id).cloned().unwrap_or_default();
+        let pending = self
+            .requests
+            .lock()
+            .await
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default();
         for (request_id, request) in pending {
-            if !Arc::ptr_eq(&request.runtime, runtime) { continue; }
-            self.cancel_pending_request(thread_id, &request_id, &request).await.map_err(|failure| {
-                let mut error = ApiError::new(
-                    503, format!("Antigravity 取消审批失败，停止结果待确认：{failure}"),
-                );
-                error.outcome_unknown = true;
-                error
-            })?;
+            if !Arc::ptr_eq(&request.runtime, runtime) {
+                continue;
+            }
+            self.cancel_pending_request(thread_id, &request_id, &request)
+                .await
+                .map_err(|failure| {
+                    let mut error = ApiError::new(
+                        503,
+                        format!("Antigravity 取消审批失败，停止结果待确认：{failure}"),
+                    );
+                    error.outcome_unknown = true;
+                    error
+                })?;
         }
         self.requests_changed(thread_id).await;
         Ok(())
     }
 
-    pub(super) async fn cancel_turn_requests(&self, thread_id: &str, runtime: &Arc<ActiveRuntime>, turn_id: Option<&str>) -> anyhow::Result<()> {
-        let pending = self.requests.lock().await.get(thread_id).cloned().unwrap_or_default();
+    pub(super) async fn cancel_turn_requests(
+        &self,
+        thread_id: &str,
+        runtime: &Arc<ActiveRuntime>,
+        turn_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let pending = self
+            .requests
+            .lock()
+            .await
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default();
         for (id, request) in pending {
             if Arc::ptr_eq(&request.runtime, runtime) && request.turn_id.as_deref() == turn_id {
-                self.cancel_pending_request(thread_id, &id, &request).await?;
+                self.cancel_pending_request(thread_id, &id, &request)
+                    .await?;
             }
         }
         Ok(())

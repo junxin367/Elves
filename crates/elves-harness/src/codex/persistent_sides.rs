@@ -52,13 +52,7 @@ impl CodexHarness {
     }
 
     pub async fn any_side(&self, id: &str) -> bool {
-        if self.known_side(id).await
-            || self
-                .store_read()
-                .0
-                .persistent_sides
-                .contains_key(id)
-        {
+        if self.known_side(id).await || self.store_read().0.persistent_sides.contains_key(id) {
             return true;
         }
         {
@@ -451,7 +445,9 @@ impl CodexHarness {
             return;
         }
         let title = super::super::conversation_naming::side_title_from_message(
-            crate::queue_input::title_prompt(payload).as_str().unwrap_or(""),
+            crate::queue_input::title_prompt(payload)
+                .as_str()
+                .unwrap_or(""),
         );
         if title.is_empty() {
             return;

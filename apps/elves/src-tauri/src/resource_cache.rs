@@ -437,12 +437,8 @@ pub async fn fetch_manifest(
     client: &reqwest::Client,
     origin: &Url,
 ) -> anyhow::Result<(Manifest, String)> {
-    let (bytes, headers) = request(
-        client,
-        origin.join("app-resources.json")?,
-        MAX_MANIFEST,
-    )
-    .await?;
+    let (bytes, headers) =
+        request(client, origin.join("app-resources.json")?, MAX_MANIFEST).await?;
     Ok((Manifest::parse(&bytes)?, headers))
 }
 
@@ -640,7 +636,9 @@ impl ResourceCache {
                     })
                 });
             let snapshot = cached
-                .filter(|value| value.manifest.revision >= cache_for_index.builtin.manifest.revision)
+                .filter(|value| {
+                    value.manifest.revision >= cache_for_index.builtin.manifest.revision
+                })
                 .unwrap_or_else(|| cache_for_index.builtin.with_headers(&index.headers));
             Some((index, snapshot))
         })
@@ -753,7 +751,8 @@ impl ResourceCache {
             return Ok(());
         }
         if manifest.version == old.manifest.version {
-            let disk_index_needs_builtin_cleanup = manifest.version == self.builtin.manifest.version
+            let disk_index_needs_builtin_cleanup = manifest.version
+                == self.builtin.manifest.version
                 && self
                     .index(&origin)
                     .is_some_and(|index| index.active != BUILTIN);
@@ -963,9 +962,7 @@ impl ResourceCache {
             || non_canonical_port
             || rest.as_bytes().contains(&b'\\')
             || trimmed.as_bytes().iter().any(|&b| b < 0x20);
-        let authority = host_port
-            .strip_suffix(default_port)
-            .unwrap_or(host_port);
+        let authority = host_port.strip_suffix(default_port).unwrap_or(host_port);
         Some((scheme, authority, host, rest, non_canonical))
     }
     /// 在 UI 线程 COM 回调中提前快筛无关 URI（如非 http/https、data:/blob:、tauri.localhost 或非目标 Origin 且非隧道域名），
@@ -1148,9 +1145,10 @@ mod tests {
         updated_manifest.version = manifest_version(&updated_manifest.files);
         updated.entry_index = Arc::new(build_entry_index(&updated_manifest.files));
         updated.manifest = Arc::new(updated_manifest);
-        updated
-            .files
-            .insert("/management/index.html".into(), CachedBytes::from(management.clone()));
+        updated.files.insert(
+            "/management/index.html".into(),
+            CachedBytes::from(management.clone()),
+        );
         let manifest = serde_json::to_vec(updated.manifest.as_ref()).unwrap();
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&manifest).unwrap();

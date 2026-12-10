@@ -34,8 +34,8 @@ fn default_remote_prefers_upstream_then_origin_then_first_remote() {
     assert_eq!(default_remote_name(&[]), "upstream");
 }
 
-use std::path::Path;
 use elves_core::process::hidden_command;
+use std::path::Path;
 
 use serde_json::json;
 

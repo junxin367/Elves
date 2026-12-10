@@ -63,7 +63,10 @@ fn resolve_legacy_desktop_candidates_with(
     legacy_desktop_data_candidates_from(local.as_deref())
 }
 
-fn is_state_dir_redirected_with(test_override: bool, explicit_state_dir_env: Option<&OsStr>) -> bool {
+fn is_state_dir_redirected_with(
+    test_override: bool,
+    explicit_state_dir_env: Option<&OsStr>,
+) -> bool {
     test_override || explicit_state_dir_env.is_some_and(|raw| !raw.is_empty())
 }
 
@@ -121,11 +124,7 @@ pub fn legacy_desktop_data_candidates() -> Vec<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA");
     let fallback_local =
         directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf());
-    resolve_legacy_desktop_candidates_with(
-        user_local.as_deref(),
-        local.as_deref(),
-        fallback_local,
-    )
+    resolve_legacy_desktop_candidates_with(user_local.as_deref(), local.as_deref(), fallback_local)
 }
 
 pub fn default_settings_path() -> PathBuf {

@@ -84,7 +84,10 @@ fn parse_http_status_from_text(raw: &str, depth: u8) -> Option<u16> {
         .strip_prefix("API Error:")
         .or_else(|| trimmed.strip_prefix("api error:"))
     {
-        let token = rest.trim_start().split(|c: char| !c.is_ascii_digit()).next()?;
+        let token = rest
+            .trim_start()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?;
         if let Ok(code) = token.parse::<u16>()
             && (400..=599).contains(&code)
         {
@@ -464,7 +467,10 @@ pub fn normalize_history_turn(mut turn: Value) -> Value {
 /// - `null` / 缺省返回 `default_limit`（兼容旧调用与测试）；
 /// - 正整数在 `u64` 上先钳位至 `1..=20` 再转 `usize`（防止 32 位截断）；
 /// - `0`、负数、浮点、字符串、布尔、对象一律返回错误（由外层映射为 HTTP 400）。
-pub fn parse_history_page_limit(value: &Value, default_limit: usize) -> Result<usize, &'static str> {
+pub fn parse_history_page_limit(
+    value: &Value,
+    default_limit: usize,
+) -> Result<usize, &'static str> {
     match value {
         Value::Null => Ok(default_limit),
         Value::Number(n) => match n.as_u64() {
@@ -483,7 +489,10 @@ fn is_terminal_lifecycle_status(status: Option<&str>) -> bool {
 }
 
 fn is_active_lifecycle_status(status: Option<&str>) -> bool {
-    matches!(status, Some("inProgress" | "active" | "running" | "pending"))
+    matches!(
+        status,
+        Some("inProgress" | "active" | "running" | "pending")
+    )
 }
 
 /// 前后端完全同构的指纹条目完成态判定（与前端 live-store.js `isFingerprintItemCompleted` 一一对应）：
@@ -528,7 +537,10 @@ fn is_subagent_fingerprint_item(item: &Value) -> bool {
 }
 
 fn is_inline_meta_event_item(item: &Value) -> bool {
-    matches!(item["type"].as_str(), Some("modelChanged" | "modelRerouted"))
+    matches!(
+        item["type"].as_str(),
+        Some("modelChanged" | "modelRerouted")
+    )
 }
 
 fn utf16_len(text: Option<&str>) -> usize {
@@ -683,7 +695,10 @@ pub(crate) fn build_goal_completed_item(spec: GoalCompletedSpec<'_>) -> Value {
     if let Some(at) = spec.completed_at_ms.filter(|&v| v > 0) {
         item["completedAtMs"] = json!(at);
     }
-    if let Some(ms) = spec.duration_ms.filter(|&v| v > 0 || spec.duration_source == Some("native")) {
+    if let Some(ms) = spec
+        .duration_ms
+        .filter(|&v| v > 0 || spec.duration_source == Some("native"))
+    {
         item["durationMs"] = json!(ms);
         if let Some(src) = spec.duration_source.filter(|s| !s.is_empty()) {
             item["durationSource"] = json!(src);
@@ -971,7 +986,9 @@ mod tests {
         );
         assert_eq!(empty_err["status"], "completed");
         assert!(empty_err["error"].is_null());
-        assert!(latest_turn_outcome(&[json!({ "id": "t-unk", "status": "unknown" })], false).is_null());
+        assert!(
+            latest_turn_outcome(&[json!({ "id": "t-unk", "status": "unknown" })], false).is_null()
+        );
         let restarted = latest_turn_outcome(
             &[json!({
                 "id": "t-restart",
@@ -1053,15 +1070,21 @@ mod tests {
 
         // 5) 挂起请求精确派生审批/回复 activeFlags，未知方法不猜成审批。
         assert_eq!(
-            waiting_active_flags_from_requests(&[json!({ "method": "item/tool/requestUserInput" })]),
+            waiting_active_flags_from_requests(&[
+                json!({ "method": "item/tool/requestUserInput" })
+            ]),
             vec!["waitingOnUserInput"]
         );
         assert_eq!(
-            waiting_active_flags_from_requests(&[json!({ "method": "remote/requestUserInputAsync" })]),
+            waiting_active_flags_from_requests(&[
+                json!({ "method": "remote/requestUserInputAsync" })
+            ]),
             vec!["waitingOnUserInput"]
         );
         assert_eq!(
-            waiting_active_flags_from_requests(&[json!({ "method": "item/permissions/requestApproval" })]),
+            waiting_active_flags_from_requests(&[
+                json!({ "method": "item/permissions/requestApproval" })
+            ]),
             vec!["waitingOnApproval"]
         );
         assert_eq!(
@@ -1083,8 +1106,18 @@ mod tests {
         assert_eq!(parse_history_page_limit(&json!(4), 10), Ok(4));
         assert_eq!(parse_history_page_limit(&json!(99), 10), Ok(20));
         assert_eq!(parse_history_page_limit(&json!(1u64 << 33), 10), Ok(20));
-        for bad in [json!(0), json!(-3), json!(4.5), json!("4"), json!(false), json!({})] {
-            assert!(parse_history_page_limit(&bad, 10).is_err(), "应拒绝非法 limit: {bad}");
+        for bad in [
+            json!(0),
+            json!(-3),
+            json!(4.5),
+            json!("4"),
+            json!(false),
+            json!({}),
+        ] {
+            assert!(
+                parse_history_page_limit(&bad, 10).is_err(),
+                "应拒绝非法 limit: {bad}"
+            );
         }
 
         let turn = json!({
@@ -1114,7 +1147,10 @@ mod tests {
         assert_eq!(fp["latestItemContentLen"], 5);
         assert_eq!(fp["truncatable"], true);
         assert_eq!(fp["subagentStates"][0]["id"], "sub-1");
-        assert_eq!(fp["subagentStates"][0]["agents"], json!([["child-a", "active"]]));
+        assert_eq!(
+            fp["subagentStates"][0]["agents"],
+            json!([["child-a", "active"]])
+        );
 
         // 2) 校验三端完成态契约、内联元事件过滤与子代理状态字节序/字段对齐：
         // - AGY collabAgentToolCall 带 completedAtMs 但 status=inProgress 必须判未完成；
@@ -1145,13 +1181,19 @@ mod tests {
             ]
         });
         let fp2 = build_history_fingerprint(Some(2), Some(&agy_active_sub), false);
-        assert_eq!(fp2["latestItemCount"], 5, "modelChanged/modelRerouted 不应计入核心条目数");
+        assert_eq!(
+            fp2["latestItemCount"], 5,
+            "modelChanged/modelRerouted 不应计入核心条目数"
+        );
         assert_eq!(
             fp2["incompleteItemCount"], 1,
             "仅 status=inProgress 的 sub-agy 未完成；其余终态消息与 completedAtMs 命令均判已完成"
         );
         assert_eq!(fp2["subagentStates"][0]["displayStatus"], "active");
-        assert_eq!(fp2["subagentStates"][0]["agentThreadId"], "antigravity-agent-p__c");
+        assert_eq!(
+            fp2["subagentStates"][0]["agentThreadId"],
+            "antigravity-agent-p__c"
+        );
         assert_eq!(
             fp2["subagentStates"][0]["agents"],
             json!([["B-agent", "completed"], ["a-agent", "active"]]),

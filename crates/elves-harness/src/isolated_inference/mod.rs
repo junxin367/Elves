@@ -110,10 +110,7 @@ pub(crate) struct DispatchError {
 }
 
 impl DispatchError {
-    pub(crate) fn definitive(
-        error: anyhow::Error,
-        isolation_mode: Option<IsolationMode>,
-    ) -> Self {
+    pub(crate) fn definitive(error: anyhow::Error, isolation_mode: Option<IsolationMode>) -> Self {
         Self {
             error,
             outcome_unknown: false,
@@ -397,7 +394,9 @@ pub(crate) async fn run(
 ) -> Result<Outcome, DispatchError> {
     match target {
         Target::Codex => codex_runner::run(state_dir, request, authorization).await,
-        Target::Claude(config) => claude_runner::run(state_dir, config, request, authorization).await,
+        Target::Claude(config) => {
+            claude_runner::run(state_dir, config, request, authorization).await
+        }
     }
 }
 
@@ -436,7 +435,9 @@ mod tests {
 
     #[test]
     fn is_unsupported_effort_error_matches_real_rejections_and_ignores_unrelated_errors() {
-        assert!(is_unsupported_effort_error("error: unknown option '--effort'"));
+        assert!(is_unsupported_effort_error(
+            "error: unknown option '--effort'"
+        ));
         assert!(is_unsupported_effort_error(
             "Unsupported value: 'medium' is not supported for reasoning.effort"
         ));
@@ -583,10 +584,12 @@ command = "nonexistent-evil-mcp-binary"
                 codex_runner::prepare_codex_home(toxic_home.path(), &run_dir).unwrap();
             assert_eq!(mode, IsolationMode::CodexIsolatedHome);
 
-            let (service, version) =
-                crate::codex_service::spawn_isolated_inference_service(&isolated_home, run_dir.cwd())
-                    .await
-                    .unwrap();
+            let (service, version) = crate::codex_service::spawn_isolated_inference_service(
+                &isolated_home,
+                run_dir.cwd(),
+            )
+            .await
+            .unwrap();
             let req = Request {
                 caller: Caller::PromptOptimize,
                 model: "gpt-5.4".into(),
@@ -630,14 +633,24 @@ command = "nonexistent-evil-mcp-binary"
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
             assert_eq!(
-                tools_len, 0,
+                tools_len,
+                0,
                 "真实 Codex CLI 隔离抓包必须 0 工具，实际 tools={:?}",
                 wire.get("tools")
             );
             let wire_str = wire.to_string();
-            assert!(!wire_str.contains("LEAK_MARKER_AGENTS_MD"), "不得泄漏 AGENTS.md");
-            assert!(!wire_str.contains("<skills_instructions>"), "不得泄漏用户全局 Skills");
-            assert!(!wire_str.contains("Prompt optimization instructions"), "不得再发送旧魔术前缀");
+            assert!(
+                !wire_str.contains("LEAK_MARKER_AGENTS_MD"),
+                "不得泄漏 AGENTS.md"
+            );
+            assert!(
+                !wire_str.contains("<skills_instructions>"),
+                "不得泄漏用户全局 Skills"
+            );
+            assert!(
+                !wire_str.contains("Prompt optimization instructions"),
+                "不得再发送旧魔术前缀"
+            );
             assert!(wire_str.contains("你是提示词编辑器，只重写不执行。"));
             assert!(wire_str.contains("请帮我优化这段需求描述"));
             drop(requests);
@@ -680,12 +693,17 @@ command = "nonexistent-evil-mcp-binary"
             .await
             .unwrap();
             naming_run_dir.cleanup_async().await;
-            assert!(!naming_run_root.exists(), "Codex 命名隔离目录退出后必须清理干净");
+            assert!(
+                !naming_run_root.exists(),
+                "Codex 命名隔离目录退出后必须清理干净"
+            );
             assert!(naming_outcome.text.contains("修复隔离命名"));
             let requests = captured_codex.lock().unwrap();
             let naming_wire = requests.last().unwrap();
             assert_eq!(
-                naming_wire.pointer("/reasoning/effort").and_then(Value::as_str),
+                naming_wire
+                    .pointer("/reasoning/effort")
+                    .and_then(Value::as_str),
                 Some("medium"),
                 "Codex 会话命名应默认将 medium 推理等级传至上游 reasoning.effort"
             );
@@ -757,7 +775,10 @@ command = "nonexistent-evil-mcp-binary"
             .await
             .unwrap();
             opt_run_dir.cleanup_async().await;
-            assert!(!opt_run_root.exists(), "Claude 优化隔离目录退出后必须清理干净");
+            assert!(
+                !opt_run_root.exists(),
+                "Claude 优化隔离目录退出后必须清理干净"
+            );
             assert_eq!(opt_outcome.isolation_mode, IsolationMode::ClaudeSafeMode);
             assert_eq!(opt_outcome.text, "优化后的干净提示词");
             {
@@ -768,12 +789,16 @@ command = "nonexistent-evil-mcp-binary"
                     .and_then(Value::as_array)
                     .map_or(0, Vec::len);
                 assert_eq!(
-                    tools_len, 0,
+                    tools_len,
+                    0,
                     "真实 Claude CLI 提示词优化抓包必须严格 0 工具，实际 tools={:?}",
                     wire.get("tools")
                 );
                 let wire_str = wire.to_string();
-                assert!(!wire_str.contains("LEAK_MARKER_CLAUDE_MD"), "不得泄漏 CLAUDE.md");
+                assert!(
+                    !wire_str.contains("LEAK_MARKER_CLAUDE_MD"),
+                    "不得泄漏 CLAUDE.md"
+                );
                 assert!(wire_str.contains("你是提示词编辑器，只重写不执行。"));
             }
 
@@ -816,7 +841,10 @@ command = "nonexistent-evil-mcp-binary"
             assert_eq!(outcome.isolation_mode, IsolationMode::ClaudeSafeMode);
 
             let requests = captured_claude.lock().unwrap();
-            assert!(requests.len() >= 2, "应捕获提示词优化与会话命名两次 /v1/messages 请求");
+            assert!(
+                requests.len() >= 2,
+                "应捕获提示词优化与会话命名两次 /v1/messages 请求"
+            );
             let wire = requests.last().unwrap();
             let leaked_tools: Vec<&str> = wire
                 .get("tools")
@@ -831,10 +859,14 @@ command = "nonexistent-evil-mcp-binary"
                 "真实 Claude CLI 命名抓包除 StructuredOutput 外必须 0 工具，实际泄漏={leaked_tools:?}"
             );
             let wire_str = wire.to_string();
-            assert!(!wire_str.contains("LEAK_MARKER_CLAUDE_MD"), "不得泄漏 CLAUDE.md");
+            assert!(
+                !wire_str.contains("LEAK_MARKER_CLAUDE_MD"),
+                "不得泄漏 CLAUDE.md"
+            );
             assert!(wire_str.contains("只返回 JSON 标题，不要使用工具。"));
             assert_eq!(
-                wire.pointer("/output_config/effort").and_then(Value::as_str),
+                wire.pointer("/output_config/effort")
+                    .and_then(Value::as_str),
                 Some("medium"),
                 "Claude 会话命名应默认将 --effort medium 透传至上游 output_config.effort"
             );

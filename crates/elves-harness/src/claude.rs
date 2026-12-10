@@ -572,22 +572,31 @@ fn background_task_items(status: &Value, now: u64) -> Value {
     let Some(items) = status["backgroundTaskItems"].as_array() else {
         return Value::Null;
     };
-    json!(items.iter().filter(|item| item.is_object() && item["id"].is_string()).map(|item| {
-        let mut item = item.clone();
-        // 在宿主时钟上计算基准时长，网页只续加收到快照之后的时间，避免跨设备时钟偏差。
-        // 没有开始事件或原生用时证据时保留 null；不能把首次打开菜单当成任务开始。
-        let elapsed = item["startedAtMs"].as_u64().and_then(|start| now.checked_sub(start))
-            .or_else(|| {
-                let elapsed = item["elapsedMs"].as_u64()?;
-                let sampled = item["sampledAtMs"].as_u64()?;
-                now.checked_sub(sampled).map(|delta| elapsed.saturating_add(delta))
-            });
-        item["elapsedMs"] = json!(elapsed);
-        if let Some(fields) = item.as_object_mut() {
-            fields.remove("sampledAtMs");
-        }
-        item
-    }).collect::<Vec<_>>())
+    json!(
+        items
+            .iter()
+            .filter(|item| item.is_object() && item["id"].is_string())
+            .map(|item| {
+                let mut item = item.clone();
+                // 在宿主时钟上计算基准时长，网页只续加收到快照之后的时间，避免跨设备时钟偏差。
+                // 没有开始事件或原生用时证据时保留 null；不能把首次打开菜单当成任务开始。
+                let elapsed = item["startedAtMs"]
+                    .as_u64()
+                    .and_then(|start| now.checked_sub(start))
+                    .or_else(|| {
+                        let elapsed = item["elapsedMs"].as_u64()?;
+                        let sampled = item["sampledAtMs"].as_u64()?;
+                        now.checked_sub(sampled)
+                            .map(|delta| elapsed.saturating_add(delta))
+                    });
+                item["elapsedMs"] = json!(elapsed);
+                if let Some(fields) = item.as_object_mut() {
+                    fields.remove("sampledAtMs");
+                }
+                item
+            })
+            .collect::<Vec<_>>()
+    )
 }
 
 fn apply_claude_waiting_requests(view: &mut Value, requests: Vec<Value>) {
@@ -896,9 +905,10 @@ fn lazy_flush_delay(last_cost_ms: u64) -> Duration {
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
     let saved: Saved = serde_json::from_value(value.clone())?;
     for (id, conversation) in saved.conversations.iter() {
-        anyhow::ensure!(id == &conversation.id
-            && conversation.backend == "claude" && Claude::owns_id(id),
-            "Claude 会话类型或身份无效，未改写记录");
+        anyhow::ensure!(
+            id == &conversation.id && conversation.backend == "claude" && Claude::owns_id(id),
+            "Claude 会话类型或身份无效，未改写记录"
+        );
     }
     Ok(())
 }
@@ -1043,7 +1053,10 @@ impl Claude {
             let Some(controller) = service.controller.get().and_then(Weak::upgrade) else {
                 return;
             };
-            let enabled = controller.shared_settings.enabled_claude_instance_ids().await;
+            let enabled = controller
+                .shared_settings
+                .enabled_claude_instance_ids()
+                .await;
             if enabled.is_empty() {
                 return;
             }
@@ -1113,10 +1126,9 @@ impl Claude {
         for slot in disc_states {
             let mut state = slot.lock().await;
             let should_reclaim = state.process.is_some()
-                && state
-                    .config
-                    .as_ref()
-                    .is_some_and(|cfg| !cfg.is_local() && !active_instances.contains(&cfg.instance_id()))
+                && state.config.as_ref().is_some_and(|cfg| {
+                    !cfg.is_local() && !active_instances.contains(&cfg.instance_id())
+                })
                 && state
                     .last_used_at
                     .is_some_and(|at| at.elapsed() >= idle_limit);
@@ -1130,10 +1142,9 @@ impl Claude {
         for slot in fast_states {
             let mut state = slot.lock().await;
             let should_reclaim = state.process.is_some()
-                && state
-                    .config
-                    .as_ref()
-                    .is_some_and(|cfg| !cfg.is_local() && !active_instances.contains(&cfg.instance_id()))
+                && state.config.as_ref().is_some_and(|cfg| {
+                    !cfg.is_local() && !active_instances.contains(&cfg.instance_id())
+                })
                 && state
                     .last_used_at
                     .is_some_and(|at| at.elapsed() >= idle_limit);
@@ -1262,7 +1273,12 @@ impl Claude {
             mix_bytes(&mut hash, c.last_turn_status.as_bytes());
             mix_bytes(
                 &mut hash,
-                &[c.shared as u8, c.deleted as u8, c.pinned as u8, c.unread as u8],
+                &[
+                    c.shared as u8,
+                    c.deleted as u8,
+                    c.pinned as u8,
+                    c.unread as u8,
+                ],
             );
             mix_bytes(&mut hash, c.project_id.to_string().as_bytes());
             mix_bytes(&mut hash, c.native_status.to_string().as_bytes());
@@ -1392,7 +1408,9 @@ impl Claude {
             if !c.config.is_local()
                 && !environments.iter().any(|env| {
                     !env.distribution.is_empty()
-                        && env.distribution.eq_ignore_ascii_case(&c.config.distribution)
+                        && env
+                            .distribution
+                            .eq_ignore_ascii_case(&c.config.distribution)
                 })
             {
                 continue;
@@ -1446,7 +1464,8 @@ impl Claude {
     }
 
     pub(super) fn local_claude_home() -> anyhow::Result<PathBuf> {
-        if let Some(custom) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
+        if let Some(custom) =
+            std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
         {
             let path = PathBuf::from(custom);
             if path.is_absolute() {
@@ -1813,7 +1832,9 @@ impl Claude {
     }
 
     async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
-        if self.deletions.confirmed_thread(id) { return Err(error(404, "Claude 会话已永久删除")); }
+        if self.deletions.confirmed_thread(id) {
+            return Err(error(404, "Claude 会话已永久删除"));
+        }
         self.saved
             .read_snapshot()
             .get(id)
@@ -2070,7 +2091,6 @@ impl Claude {
         ]);
         self.launch(&probe, command, Some(json!({}))).await
     }
-
 }
 
 fn native_project(sidebar: &Value, config: &WslConfig, linux_cwd: &str) -> (Value, String) {
@@ -2146,11 +2166,10 @@ fn native_project(sidebar: &Value, config: &WslConfig, linux_cwd: &str) -> (Valu
         .unwrap_or_else(|| (Value::Null, linux_cwd.to_owned()))
 }
 
-
 mod commands;
 mod discovery;
-mod runtime;
 mod projection;
+mod runtime;
 #[cfg(test)]
 pub(crate) use projection::input_content;
 use projection::*;

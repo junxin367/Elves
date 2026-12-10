@@ -51,7 +51,9 @@ impl PersistedModelCatalog {
         if self.version != CACHE_VERSION {
             return false;
         }
-        if self.collected_at_ms == 0 || self.collected_at_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
+        if self.collected_at_ms == 0
+            || self.collected_at_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS)
+        {
             return false;
         }
         if now_ms.saturating_sub(self.collected_at_ms) >= PERSISTENT_MAX_AGE_MS {
@@ -176,7 +178,10 @@ impl<T: Clone> InstanceCatalogStore<T> {
     }
 
     /// 收集当前 L1 中全部新鲜条目的投影映射（供侧栏批量能力映射复用）。
-    pub(crate) async fn collect_fresh_map<R>(&self, project: impl Fn(&T) -> R) -> HashMap<String, R> {
+    pub(crate) async fn collect_fresh_map<R>(
+        &self,
+        project: impl Fn(&T) -> R,
+    ) -> HashMap<String, R> {
         self.entries
             .lock()
             .await
@@ -341,7 +346,10 @@ impl<T: Clone> InstanceCatalogStore<T> {
 
 fn validate_record(key: &str, value: &Value) -> anyhow::Result<PersistedModelCatalog> {
     let encoded = serde_json::to_vec(value).context("模型目录缓存记录无法序列化")?;
-    ensure!(encoded.len() <= MAX_RECORD_BYTES, "模型目录缓存记录超过 256 KiB");
+    ensure!(
+        encoded.len() <= MAX_RECORD_BYTES,
+        "模型目录缓存记录超过 256 KiB"
+    );
     let record: PersistedModelCatalog =
         serde_json::from_value(value.clone()).context("模型目录缓存记录结构无效")?;
     ensure!(
@@ -356,10 +364,7 @@ fn validate_record(key: &str, value: &Value) -> anyhow::Result<PersistedModelCat
         matches!(record.backend.as_str(), "claude" | "antigravity"),
         "模型目录缓存后端类型无效"
     );
-    ensure!(
-        record.collected_at_ms > 0,
-        "模型目录缓存缺少有效采集时间"
-    );
+    ensure!(record.collected_at_ms > 0, "模型目录缓存缺少有效采集时间");
     ensure!(
         record.models["data"]
             .as_array()

@@ -24,7 +24,8 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
@@ -35,11 +36,14 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 /// 逐级校验目标路径的所有中间目录与末级条目均不是符号链接或 Windows NTFS Junction（重解析点），
 /// 并通过 `canonicalize` 确认最终真实路径严格位于 `root` 之内，防止路径穿越。
 fn safe_descendant_path(root: &Path, components: &[&str]) -> Option<(PathBuf, std::fs::Metadata)> {
-    safe_descendant_path_checked(root, components).ok().flatten()
+    safe_descendant_path_checked(root, components)
+        .ok()
+        .flatten()
 }
 
 pub(super) fn safe_descendant_path_checked(
-    root: &Path, components: &[&str],
+    root: &Path,
+    components: &[&str],
 ) -> std::io::Result<Option<(PathBuf, std::fs::Metadata)>> {
     let optional = |result: std::io::Result<_>| match result {
         Ok(value) => Ok(Some(value)),
@@ -61,7 +65,9 @@ pub(super) fn safe_descendant_path_checked(
             return Ok(None);
         }
         current.push(part);
-        let Some(meta) = optional(std::fs::symlink_metadata(&current))? else { return Ok(None); };
+        let Some(meta) = optional(std::fs::symlink_metadata(&current))? else {
+            return Ok(None);
+        };
         if is_symlink_or_reparse(&meta) {
             return Ok(None);
         }
@@ -136,7 +142,8 @@ pub(crate) fn detect_session_app_data_dir(
     for dir in order {
         for ext in ["db", "pb"] {
             let file_name = format!("{native_id}.{ext}");
-            if let Some((_, meta)) = safe_descendant_path(gemini_root, &[dir, "conversations", &file_name])
+            if let Some((_, meta)) =
+                safe_descendant_path(gemini_root, &[dir, "conversations", &file_name])
                 && meta.is_file()
             {
                 return Some(dir);
@@ -176,10 +183,12 @@ fn extract_workspace_cwd(workspace_uris: &str, is_wsl: bool) -> String {
         return String::new();
     }
     let first_uri = match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Array(items)) => match items
-            .into_iter()
-            .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
-        {
+        Ok(Value::Array(items)) => match items.into_iter().find_map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        }) {
             Some(uri) => uri,
             None => return String::new(),
         },
@@ -405,7 +414,10 @@ fn discover_product_sessions(
     }
     // 校验 SQLite WAL 旁路文件（-wal/-shm）：若存在必须是普通文件且非符号链接/Junction，否则拒绝打开。
     let mut has_active_wal_or_shm = false;
-    for sidecar in ["conversation_summaries.db-wal", "conversation_summaries.db-shm"] {
+    for sidecar in [
+        "conversation_summaries.db-wal",
+        "conversation_summaries.db-shm",
+    ] {
         let side_path = db_path.parent().unwrap_or(gemini_root).join(sidecar);
         match std::fs::symlink_metadata(&side_path) {
             Ok(_) => {
@@ -570,20 +582,24 @@ pub(super) fn probe_summary_db_watermark(gemini_root: &Path) -> u64 {
 }
 
 fn summary_child_has_on_disk_files(gemini_root: &Path, owner: &str, cid: &str) -> bool {
-    let conv_exists = [format!("{cid}.db"), format!("{cid}.pb")].iter().any(|file| {
-        safe_descendant_path(gemini_root, &[owner, "conversations", file])
-            .is_some_and(|(_, meta)| meta.is_file())
-    });
+    let conv_exists = [format!("{cid}.db"), format!("{cid}.pb")]
+        .iter()
+        .any(|file| {
+            safe_descendant_path(gemini_root, &[owner, "conversations", file])
+                .is_some_and(|(_, meta)| meta.is_file())
+        });
     if conv_exists {
         return true;
     }
-    ["transcript_full.jsonl", "transcript.jsonl"].iter().any(|file| {
-        safe_descendant_path(
-            gemini_root,
-            &[owner, "brain", cid, ".system_generated", "logs", file],
-        )
-        .is_some_and(|(_, meta)| meta.is_file())
-    })
+    ["transcript_full.jsonl", "transcript.jsonl"]
+        .iter()
+        .any(|file| {
+            safe_descendant_path(
+                gemini_root,
+                &[owner, "brain", cid, ".system_generated", "logs", file],
+            )
+            .is_some_and(|(_, meta)| meta.is_file())
+        })
 }
 
 pub(super) struct SummaryChildrenLookup {
@@ -628,11 +644,15 @@ pub(super) fn find_summary_children(
         // - 存在 -shm（哪怕 0 字节）或非空 -wal 时一律视为活跃 WAL，不得使用 immutable=1。
         let mut has_active_wal_or_shm = false;
         let mut sidecar_unsafe = false;
-        for sidecar in ["conversation_summaries.db-wal", "conversation_summaries.db-shm"] {
+        for sidecar in [
+            "conversation_summaries.db-wal",
+            "conversation_summaries.db-shm",
+        ] {
             let side_path = db_path.parent().unwrap_or(gemini_root).join(sidecar);
             match std::fs::symlink_metadata(&side_path) {
                 Ok(_) => {
-                    let Some((_, m)) = safe_descendant_path(gemini_root, &[product, sidecar]) else {
+                    let Some((_, m)) = safe_descendant_path(gemini_root, &[product, sidecar])
+                    else {
                         sidecar_unsafe = true;
                         break;
                     };
@@ -699,8 +719,16 @@ pub(super) fn find_summary_children(
         if !cols.contains("conversation_id") || !cols.contains("parent_conversation_id") {
             continue;
         }
-        let title_expr = if cols.contains("title") { "title" } else { "''" };
-        let preview_expr = if cols.contains("preview") { "preview" } else { "''" };
+        let title_expr = if cols.contains("title") {
+            "title"
+        } else {
+            "''"
+        };
+        let preview_expr = if cols.contains("preview") {
+            "preview"
+        } else {
+            "''"
+        };
         let lmt_expr = if cols.contains("last_modified_time") {
             "last_modified_time"
         } else {
@@ -1043,7 +1071,10 @@ finally:
             let Some(cid) = item["id"].as_str().filter(|id| valid_native_id(id)) else {
                 continue;
             };
-            let title = truncate_chars(item["title"].as_str().unwrap_or(""), MAX_DISCOVERY_TITLE_CHARS);
+            let title = truncate_chars(
+                item["title"].as_str().unwrap_or(""),
+                MAX_DISCOVERY_TITLE_CHARS,
+            );
             let raw_lmt = item["lastModifiedTime"].as_str().unwrap_or("");
             let ts_ms = {
                 let norm = normalize_summary_timestamp(raw_lmt);
@@ -1170,7 +1201,10 @@ pub(crate) async fn discover_wsl_sessions(
         let Some(cid) = row["sessionId"].as_str().filter(|id| valid_native_id(id)) else {
             continue;
         };
-        let title = truncate_chars(row["title"].as_str().unwrap_or(""), MAX_DISCOVERY_TITLE_CHARS);
+        let title = truncate_chars(
+            row["title"].as_str().unwrap_or(""),
+            MAX_DISCOVERY_TITLE_CHARS,
+        );
         let raw_uris = row["workspaceUris"].as_str().unwrap_or("");
         let raw_lmt = row["lastModifiedTime"].as_str().unwrap_or("");
         sessions.push(json!({
@@ -1215,11 +1249,17 @@ pub(crate) fn probe_local_transcript_file(gemini_root: &Path, native_id: &str) -
 }
 
 /// 查找某原生会话 ID 对应的本地 JSONL 转录文件（优先完整版 `transcript_full.jsonl`，超限时回退紧凑版）。
-pub(crate) fn find_local_transcript_file(gemini_root: &Path, native_id: &str) -> Option<(PathBuf, u64, u64)> {
+pub(crate) fn find_local_transcript_file(
+    gemini_root: &Path,
+    native_id: &str,
+) -> Option<(PathBuf, u64, u64)> {
     find_transcript_file(gemini_root, native_id, Some(MAX_TRANSCRIPT_BYTES))
 }
 
-pub(super) fn find_metrics_transcript_file(gemini_root: &Path, native_id: &str) -> Option<(PathBuf, u64, u64)> {
+pub(super) fn find_metrics_transcript_file(
+    gemini_root: &Path,
+    native_id: &str,
+) -> Option<(PathBuf, u64, u64)> {
     // 统计采用有界尾读，不因完整历史超过 32 MiB 就停止更新。
     find_transcript_file(gemini_root, native_id, None)
 }
@@ -1474,10 +1514,18 @@ pub(super) fn read_local_transcript_tail_snapshot(
     for dir in PRODUCT_DATA_DIRS {
         let mut dir_within_limit_found = false;
         let mut dir_any_found = false;
-        for (filename, is_compact) in [("transcript_full.jsonl", false), ("transcript.jsonl", true)] {
+        for (filename, is_compact) in [("transcript_full.jsonl", false), ("transcript.jsonl", true)]
+        {
             let Some((candidate, meta)) = safe_descendant_path(
                 gemini_root,
-                &[dir, "brain", native_id, ".system_generated", "logs", filename],
+                &[
+                    dir,
+                    "brain",
+                    native_id,
+                    ".system_generated",
+                    "logs",
+                    filename,
+                ],
             ) else {
                 continue;
             };
@@ -1681,19 +1729,29 @@ pub(super) fn read_local_transcript_tail_state(
     read_local_transcript_tail_snapshot(gemini_root, native_id).state
 }
 
-fn find_transcript_file(gemini_root: &Path, native_id: &str, max_bytes: Option<u64>) -> Option<(PathBuf, u64, u64)> {
-    find_transcript_file_checked(gemini_root, native_id, max_bytes, false).ok().flatten()
+fn find_transcript_file(
+    gemini_root: &Path,
+    native_id: &str,
+    max_bytes: Option<u64>,
+) -> Option<(PathBuf, u64, u64)> {
+    find_transcript_file_checked(gemini_root, native_id, max_bytes, false)
+        .ok()
+        .flatten()
 }
 
 /// 统计采集必须区分没有源文件与权限/IO 失败；不能在无声降级后采信旧托管累计。
 pub(super) fn find_metrics_transcript_file_checked(
-    root: &Path, native_id: &str,
+    root: &Path,
+    native_id: &str,
 ) -> std::io::Result<Option<(PathBuf, u64, u64)>> {
     find_transcript_file_checked(root, native_id, None, true)
 }
 
 fn find_transcript_file_checked(
-    gemini_root: &Path, native_id: &str, max_bytes: Option<u64>, report_errors: bool,
+    gemini_root: &Path,
+    native_id: &str,
+    max_bytes: Option<u64>,
+    report_errors: bool,
 ) -> std::io::Result<Option<(PathBuf, u64, u64)>> {
     if !valid_native_id(native_id) || !gemini_root.is_absolute() {
         return Ok(None);
@@ -1705,7 +1763,14 @@ fn find_transcript_file_checked(
         for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
             let candidate = safe_descendant_path_checked(
                 gemini_root,
-                &[dir, "brain", native_id, ".system_generated", "logs", filename],
+                &[
+                    dir,
+                    "brain",
+                    native_id,
+                    ".system_generated",
+                    "logs",
+                    filename,
+                ],
             );
             let Some((candidate, meta)) = (match candidate {
                 Ok(candidate) => candidate,
@@ -1716,10 +1781,8 @@ fn find_transcript_file_checked(
                         if error.kind() != std::io::ErrorKind::PermissionDenied
                             && transient_io_err.is_none()
                         {
-                            transient_io_err = Some(std::io::Error::new(
-                                error.kind(),
-                                error.to_string(),
-                            ));
+                            transient_io_err =
+                                Some(std::io::Error::new(error.kind(), error.to_string()));
                         }
                         if first_err.is_none() {
                             first_err = Some(error);
@@ -1742,7 +1805,10 @@ fn find_transcript_file_checked(
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            if best.as_ref().is_none_or(|(_, prev_mtime, _)| mtime_ms > *prev_mtime) {
+            if best
+                .as_ref()
+                .is_none_or(|(_, prev_mtime, _)| mtime_ms > *prev_mtime)
+            {
                 best = Some((candidate, mtime_ms, meta.len()));
             }
             // 同目录下优先选 transcript_full.jsonl，命中即不再降级读紧凑版。
@@ -1791,7 +1857,10 @@ pub(crate) fn read_local_transcript_checked(
 }
 
 /// 直接读取本地 Antigravity JSONL 转录并投影为 Elves 轮次列表（仅只读本地文件，不阻塞于 ACP 冷启动）。
-pub(crate) fn read_local_transcript(gemini_root: &Path, native_id: &str) -> Option<LocalTranscript> {
+pub(crate) fn read_local_transcript(
+    gemini_root: &Path,
+    native_id: &str,
+) -> Option<LocalTranscript> {
     match read_local_transcript_checked(gemini_root, native_id) {
         LocalTranscriptRead::Ok(parsed) => Some(parsed),
         _ => None,
@@ -1839,7 +1908,14 @@ pub(crate) fn list_local_transcript_candidates(gemini_root: &Path, limit: usize)
             for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
                 let Some((candidate, meta)) = safe_descendant_path(
                     gemini_root,
-                    &[dir, "brain", &native_id, ".system_generated", "logs", filename],
+                    &[
+                        dir,
+                        "brain",
+                        &native_id,
+                        ".system_generated",
+                        "logs",
+                        filename,
+                    ],
                 ) else {
                     continue;
                 };
@@ -1866,7 +1942,11 @@ pub(crate) fn list_local_transcript_candidates(gemini_root: &Path, limit: usize)
         .into_iter()
         .map(|(id, (mtime, len, dir, path))| (id, mtime, len, dir, path))
         .collect();
-    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+    rows.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     rows.truncate(limit);
     rows.into_iter()
         .map(|(native_id, mtime_ms, file_len, app_data_dir, path)| {
@@ -1887,7 +1967,8 @@ pub(crate) fn read_subagent_local_transcript_checked(
     child_native_id: &str,
     parent_native_id: &str,
 ) -> SubagentTranscriptRead {
-    let (path, mtime_ms, file_len) = match probe_local_transcript_file(gemini_root, child_native_id) {
+    let (path, mtime_ms, file_len) = match probe_local_transcript_file(gemini_root, child_native_id)
+    {
         TranscriptProbe::Found(path, mtime_ms, file_len) => (path, mtime_ms, file_len),
         TranscriptProbe::NotFound => return SubagentTranscriptRead::NotFound,
         TranscriptProbe::TooLarge => return SubagentTranscriptRead::TooLarge,
@@ -1896,7 +1977,8 @@ pub(crate) fn read_subagent_local_transcript_checked(
         Ok(text) => text,
         Err(_) => return SubagentTranscriptRead::IoError,
     };
-    let mut parsed = parse_transcript_jsonl_internal(&text, child_native_id, Some(parent_native_id));
+    let mut parsed =
+        parse_transcript_jsonl_internal(&text, child_native_id, Some(parent_native_id));
     parsed.mtime_ms = mtime_ms;
     parsed.file_len = file_len;
     SubagentTranscriptRead::Ok(parsed)

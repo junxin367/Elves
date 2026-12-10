@@ -489,10 +489,8 @@ fn persist_countdown_entries_to(
         sessions,
     };
     if let Ok(bytes) = serde_json::to_vec(&snapshot) {
-        let _ = crate::settings::atomic_write(
-            &state_dir.join(SESSION_COUNTDOWN_SNAPSHOT_FILE),
-            &bytes,
-        );
+        let _ =
+            crate::settings::atomic_write(&state_dir.join(SESSION_COUNTDOWN_SNAPSHOT_FILE), &bytes);
     }
 }
 

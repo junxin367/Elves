@@ -81,7 +81,9 @@ pub fn encode_request(req: &IrRequest) -> Value {
                     push_gemini_turn(
                         &mut raw_turns,
                         GeminiTurnKind::UserText,
-                        vec![json!({"text": format!("<system-reminder>\n{text}\n</system-reminder>")})],
+                        vec![
+                            json!({"text": format!("<system-reminder>\n{text}\n</system-reminder>")}),
+                        ],
                     );
                 }
             }
@@ -325,7 +327,10 @@ pub fn encode_request(req: &IrRequest) -> Value {
                 }
             };
             if let Some(config) = maybe_cfg {
-                obj.insert("toolConfig".into(), json!({"functionCallingConfig": config}));
+                obj.insert(
+                    "toolConfig".into(),
+                    json!({"functionCallingConfig": config}),
+                );
             }
         }
     }
@@ -522,25 +527,19 @@ fn repair_gemini_turns(
     }
 
     if out.is_empty() {
-        out.push((
-            GeminiTurnKind::UserText,
-            vec![json!({"text": "Continue."})],
-        ));
+        out.push((GeminiTurnKind::UserText, vec![json!({"text": "Continue."})]));
     } else {
-        if out.first().is_some_and(|(k, _)| *k == GeminiTurnKind::Model) {
+        if out
+            .first()
+            .is_some_and(|(k, _)| *k == GeminiTurnKind::Model)
+        {
             out.insert(
                 0,
-                (
-                    GeminiTurnKind::UserText,
-                    vec![json!({"text": "Continue."})],
-                ),
+                (GeminiTurnKind::UserText, vec![json!({"text": "Continue."})]),
             );
         }
         if out.last().is_some_and(|(k, _)| *k == GeminiTurnKind::Model) {
-            out.push((
-                GeminiTurnKind::UserText,
-                vec![json!({"text": "Continue."})],
-            ));
+            out.push((GeminiTurnKind::UserText, vec![json!({"text": "Continue."})]));
         }
     }
 
@@ -770,7 +769,10 @@ fn sanitize_schema_node(
                 out.insert("description".into(), json!(desc));
             }
             if let Some(fmt) = map.get("format").and_then(Value::as_str) {
-                if matches!(fmt, "enum" | "date-time" | "date" | "int32" | "int64" | "float" | "double") {
+                if matches!(
+                    fmt,
+                    "enum" | "date-time" | "date" | "int32" | "int64" | "float" | "double"
+                ) {
                     out.insert("format".into(), json!(fmt));
                 }
             }
@@ -778,16 +780,20 @@ fn sanitize_schema_node(
             // 4) `const` -> 单值字符串 `enum` 或推断类型。
             if let Some(cval) = map.get("const") {
                 if let Some(s) = cval.as_str() {
-                    out.entry("type".to_string()).or_insert_with(|| json!("STRING"));
+                    out.entry("type".to_string())
+                        .or_insert_with(|| json!("STRING"));
                     if !s.is_empty() {
                         out.insert("enum".into(), json!([s]));
                     }
                 } else if cval.is_boolean() {
-                    out.entry("type".to_string()).or_insert_with(|| json!("BOOLEAN"));
+                    out.entry("type".to_string())
+                        .or_insert_with(|| json!("BOOLEAN"));
                 } else if cval.is_i64() || cval.is_u64() {
-                    out.entry("type".to_string()).or_insert_with(|| json!("INTEGER"));
+                    out.entry("type".to_string())
+                        .or_insert_with(|| json!("INTEGER"));
                 } else if cval.is_f64() {
-                    out.entry("type".to_string()).or_insert_with(|| json!("NUMBER"));
+                    out.entry("type".to_string())
+                        .or_insert_with(|| json!("NUMBER"));
                 }
             }
 
@@ -798,7 +804,8 @@ fn sanitize_schema_node(
                     .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(|s| json!(s)))
                     .collect::<Vec<_>>();
                 if !strs.is_empty() {
-                    out.entry("type".to_string()).or_insert_with(|| json!("STRING"));
+                    out.entry("type".to_string())
+                        .or_insert_with(|| json!("STRING"));
                     out.insert("enum".into(), Value::Array(strs));
                 }
             }
@@ -833,7 +840,8 @@ fn sanitize_schema_node(
                         sanitize_schema_node(prop_schema, defs, visited),
                     );
                 }
-                out.entry("type".to_string()).or_insert_with(|| json!("OBJECT"));
+                out.entry("type".to_string())
+                    .or_insert_with(|| json!("OBJECT"));
                 out.insert("properties".into(), Value::Object(clean_props));
             }
 
@@ -852,7 +860,8 @@ fn sanitize_schema_node(
 
             // 9) `items`（数组必须带合法 `items`）。
             if let Some(items) = map.get("items") {
-                out.entry("type".to_string()).or_insert_with(|| json!("ARRAY"));
+                out.entry("type".to_string())
+                    .or_insert_with(|| json!("ARRAY"));
                 out.insert("items".into(), sanitize_schema_node(items, defs, visited));
             } else if out.get("type").and_then(Value::as_str) == Some("ARRAY") {
                 out.insert("items".into(), json!({"type": "STRING"}));
@@ -1074,7 +1083,9 @@ impl GeminiStreamDecoder {
             return events;
         }
 
-        let frame_usage = value.get("usageMetadata").map(|u| decode_gemini_usage(Some(u)));
+        let frame_usage = value
+            .get("usageMetadata")
+            .map(|u| decode_gemini_usage(Some(u)));
 
         if !self.started {
             self.started = true;
@@ -1191,7 +1202,9 @@ impl GeminiStreamDecoder {
         let stop_reason = if self.has_tool_calls {
             IrStopReason::ToolUse
         } else {
-            self.last_stop_reason.clone().unwrap_or(IrStopReason::EndTurn)
+            self.last_stop_reason
+                .clone()
+                .unwrap_or(IrStopReason::EndTurn)
         };
         vec![IrEvent::Done {
             stop_reason,

@@ -3,8 +3,8 @@ use crate::gateway::Gateway;
 use crate::gateway::upstream_ws::UpstreamWsConfig;
 use crate::proxy_log::ProxyRequestTransport;
 use crate::settings::{
-    AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy,
-    DetectedProtocolEndpoint, LayeredCompactionModels, SettingsStore,
+    AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy, DetectedProtocolEndpoint,
+    LayeredCompactionModels, SettingsStore,
 };
 use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,7 +35,8 @@ async fn spawn_mock_http_upstream(
                     }
                 };
                 let head = String::from_utf8_lossy(&buf[..header_end]);
-                let mut first_line_parts = head.lines().next().unwrap_or_default().split_whitespace();
+                let mut first_line_parts =
+                    head.lines().next().unwrap_or_default().split_whitespace();
                 let method = first_line_parts.next().unwrap_or_default().to_string();
                 let request_path = first_line_parts.next().unwrap_or_default().to_string();
                 let content_len = head
@@ -302,13 +303,20 @@ async fn independent_model_http_error_falls_back_to_original_session_model() {
     assert_eq!(status, 200);
     let out: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(out["model"], "gpt-5.6");
-    assert_eq!(out["output"][0]["content"][0]["text"], "回退原模型生成的摘要");
+    assert_eq!(
+        out["output"][0]["content"][0]["text"],
+        "回退原模型生成的摘要"
+    );
 
     let sent = rx.await.unwrap();
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0]["model"], "non-existent-compact-model");
     assert_eq!(sent[1]["model"], "gpt-5.6");
-    assert!(!sent[1].to_string().contains(layered_compaction::COMPACTION_RETRY_INSTRUCTION));
+    assert!(
+        !sent[1]
+            .to_string()
+            .contains(layered_compaction::COMPACTION_RETRY_INSTRUCTION)
+    );
 }
 
 #[tokio::test]
@@ -377,12 +385,16 @@ async fn independent_model_429_passes_through_verbatim_with_retry_after_and_does
         panic!("expected buffered 429 passthrough");
     };
     assert_eq!(status, 429);
-    assert!(headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("retry-after") && v == "12"));
-    assert!(headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("x-request-id") && v == "req_rl_429"));
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("retry-after") && v == "12")
+    );
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-request-id") && v == "req_rl_429")
+    );
     let err_json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(err_json["error"]["message"], "too many requests");
 
@@ -449,9 +461,11 @@ async fn upstream_non_2xx_error_passes_through_original_status_instead_of_200() 
         panic!("expected buffered 401 passthrough");
     };
     assert_eq!(status, 401);
-    assert!(headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("x-request-id") && v == "req_auth_401"));
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-request-id") && v == "req_auth_401")
+    );
     let err_json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(err_json["error"]["code"], "invalid_api_key");
     assert_eq!(rx.await.unwrap().len(), 1);
@@ -546,7 +560,10 @@ async fn independent_model_fallback_uses_first_attempt_and_preserves_original_mo
     assert_eq!(status, 200);
     let out: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(out["model"], "gpt-5.6");
-    assert_eq!(out["output"][0]["content"][0]["text"], "原模型重试后成功摘要");
+    assert_eq!(
+        out["output"][0]["content"][0]["text"],
+        "原模型重试后成功摘要"
+    );
 
     let sent = rx.await.unwrap();
     let has_retry_instruction = |req_body: &Value| {
@@ -560,9 +577,9 @@ async fn independent_model_fallback_uses_first_attempt_and_preserves_original_mo
                     .into_iter()
                     .flatten()
                     .any(|part| {
-                        part["text"]
-                            .as_str()
-                            .is_some_and(|text| text.contains(layered_compaction::COMPACTION_RETRY_INSTRUCTION))
+                        part["text"].as_str().is_some_and(|text| {
+                            text.contains(layered_compaction::COMPACTION_RETRY_INSTRUCTION)
+                        })
                     })
             })
     };
@@ -655,12 +672,16 @@ async fn remote_compaction_v2_non_gpt_bridges_when_layered_disabled_and_streams_
     };
     assert_eq!(status, 200);
     assert!(content_type.contains("text/event-stream"));
-    assert!(headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-cache"));
-    assert!(headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("x-accel-buffering") && v == "no"));
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-cache")
+    );
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-accel-buffering") && v == "no")
+    );
 
     let mut sse_bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -756,10 +777,12 @@ async fn native_gpt_remote_compaction_v2_degrades_to_bridge_when_responses_fails
     let out: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(out["model"], "openai/gpt-5.4");
     assert_eq!(out["output"][0]["type"], "compaction");
-    assert!(out["output"][0]["encrypted_content"]
-        .as_str()
-        .unwrap()
-        .contains("降级 Chat 桥接摘要"));
+    assert!(
+        out["output"][0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .contains("降级 Chat 桥接摘要")
+    );
 
     let sent = rx.await.unwrap();
     assert_eq!(sent.len(), 2);
@@ -897,11 +920,16 @@ async fn independent_model_failure_does_not_advance_failover_and_track_keeps_rea
     // 客户端响应模型名必须还原为会话原模型。
     assert_eq!(out["model"], "gpt-5.6");
     // 观测轨迹记录真实命中的备用渠道、端点、failover 次数以及还原前的真实上游响应模型与思考 token。
-    assert_eq!(track.upstream.as_ref().map(|u| u.id.as_str()), Some("r_backup"));
-    assert!(track
-        .endpoint
-        .as_deref()
-        .is_some_and(|ep| ep.starts_with(&backup_url)));
+    assert_eq!(
+        track.upstream.as_ref().map(|u| u.id.as_str()),
+        Some("r_backup")
+    );
+    assert!(
+        track
+            .endpoint
+            .as_deref()
+            .is_some_and(|ep| ep.starts_with(&backup_url))
+    );
     assert_eq!(
         track.upstream_response_model.as_deref(),
         Some("gpt-5.4-mini-backup-real")
@@ -1022,8 +1050,7 @@ async fn compaction_collects_unexpected_200_sse_response_without_502() {
     )])
     .await;
 
-    let dir =
-        std::env::temp_dir().join(format!("elves-gw-cmp-sse-200-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("elves-gw-cmp-sse-200-{}", uuid::Uuid::new_v4()));
     let gateway = Gateway::with_config(
         SettingsStore::new(dir.join("settings.json")),
         UpstreamWsConfig::default(),
@@ -1055,9 +1082,7 @@ async fn compaction_collects_unexpected_200_sse_response_without_502() {
                 method: "POST".to_string(),
                 path: "/v1/responses".to_string(),
                 headers: HeaderMap::new(),
-                body: Bytes::from(
-                    serde_json::to_vec(&legacy_compaction_body("gpt-5.6")).unwrap(),
-                ),
+                body: Bytes::from(serde_json::to_vec(&legacy_compaction_body("gpt-5.6")).unwrap()),
                 remote_addr: None,
                 transport: ProxyRequestTransport::Http,
             },
@@ -1121,8 +1146,7 @@ async fn compaction_anthropic_stream_required_auto_collects_sse_response() {
     ])
     .await;
 
-    let dir =
-        std::env::temp_dir().join(format!("elves-gw-cmp-ant-sr-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("elves-gw-cmp-ant-sr-{}", uuid::Uuid::new_v4()));
     let gateway = Gateway::with_config(
         SettingsStore::new(dir.join("settings.json")),
         UpstreamWsConfig::default(),
@@ -1170,10 +1194,12 @@ async fn compaction_anthropic_stream_required_auto_collects_sse_response() {
     let out: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(out["model"], "claude-sonnet-4-6");
     assert_eq!(out["output"][0]["type"], "compaction");
-    assert!(out["output"][0]["encrypted_content"]
-        .as_str()
-        .unwrap()
-        .contains("Anthropic 流式自愈摘要"));
+    assert!(
+        out["output"][0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .contains("Anthropic 流式自愈摘要")
+    );
 
     let sent = rx.await.unwrap();
     assert_eq!(sent.len(), 2);
@@ -1365,9 +1391,7 @@ async fn round_robin_original_model_compaction_reuses_outer_selected_candidate()
                 method: "POST".to_string(),
                 path: "/v1/responses".to_string(),
                 headers: HeaderMap::new(),
-                body: Bytes::from(
-                    serde_json::to_vec(&legacy_compaction_body("gpt-5.6")).unwrap(),
-                ),
+                body: Bytes::from(serde_json::to_vec(&legacy_compaction_body("gpt-5.6")).unwrap()),
                 remote_addr: None,
                 transport: ProxyRequestTransport::Http,
             },
@@ -1384,7 +1408,10 @@ async fn round_robin_original_model_compaction_reuses_outer_selected_candidate()
     assert_eq!(status, 200);
     let out: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(out["output"][0]["content"][0]["text"], "首渠道复用摘要");
-    assert_eq!(track.upstream.as_ref().map(|u| u.id.as_str()), Some("r_first"));
+    assert_eq!(
+        track.upstream.as_ref().map(|u| u.id.as_str()),
+        Some("r_first")
+    );
     assert_eq!(second_hits.load(Ordering::SeqCst), 0);
 
     let first_sent = first_rx.await.unwrap();

@@ -106,9 +106,7 @@ pub(super) fn windows_file_holder_pids_unlocked(path: &Path) -> Result<Vec<u32>,
     let _guard = RmSessionGuard(session_handle);
 
     let normalized = strip_extended_prefix_for_rm(path);
-    let mut wide: Vec<u16> = std::ffi::OsStr::new(&normalized)
-        .encode_wide()
-        .collect();
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(&normalized).encode_wide().collect();
     wide.push(0);
     let files = [PCWSTR(wide.as_ptr())];
     let rc = unsafe { RmRegisterResources(session_handle, Some(&files), None, None) };
@@ -119,7 +117,15 @@ pub(super) fn windows_file_holder_pids_unlocked(path: &Path) -> Result<Vec<u32>,
     let mut needed: u32 = 0;
     let mut count: u32 = 0;
     let mut reboot_reasons: u32 = 0;
-    let mut rc = unsafe { RmGetList(session_handle, &mut needed, &mut count, None, &mut reboot_reasons) };
+    let mut rc = unsafe {
+        RmGetList(
+            session_handle,
+            &mut needed,
+            &mut count,
+            None,
+            &mut reboot_reasons,
+        )
+    };
     if rc.0 == 0 && needed == 0 {
         return Ok(Vec::new());
     }
@@ -249,8 +255,8 @@ pub(crate) fn safe_descendant_path_strict(
         }
         last_meta = Some(meta);
     }
-    let canon_target = std::fs::canonicalize(&current)
-        .map_err(|err| format!("无法规范化原生目标路径：{err}"))?;
+    let canon_target =
+        std::fs::canonicalize(&current).map_err(|err| format!("无法规范化原生目标路径：{err}"))?;
     if !canon_target.starts_with(&canon_root) {
         return Err("原生目标路径越界".into());
     }
@@ -258,7 +264,9 @@ pub(crate) fn safe_descendant_path_strict(
 }
 
 #[cfg(windows)]
-pub(super) fn probe_windows_db_handle_strict_unlocked(db_path: &Path) -> Result<Option<LocalOccupancyHit>, String> {
+pub(super) fn probe_windows_db_handle_strict_unlocked(
+    db_path: &Path,
+) -> Result<Option<LocalOccupancyHit>, String> {
     use std::os::windows::fs::OpenOptionsExt;
     match std::fs::OpenOptions::new()
         .read(true)
@@ -331,18 +339,18 @@ pub(crate) fn probe_local_session_blank_status_steps_terminal(
     for dir in PRODUCT_DATA_DIRS {
         let db_name = format!("{native_id}.db");
         let pb_name = format!("{native_id}.pb");
-        let has_db = match safe_descendant_path_strict(gemini_root, &[dir, "conversations", &db_name])
-        {
-            Ok(Some((_, m))) if m.is_file() => true,
-            Ok(None) => false,
-            _ => return false,
-        };
-        let has_pb = match safe_descendant_path_strict(gemini_root, &[dir, "conversations", &pb_name])
-        {
-            Ok(Some((_, m))) if m.is_file() => true,
-            Ok(None) => false,
-            _ => return false,
-        };
+        let has_db =
+            match safe_descendant_path_strict(gemini_root, &[dir, "conversations", &db_name]) {
+                Ok(Some((_, m))) if m.is_file() => true,
+                Ok(None) => false,
+                _ => return false,
+            };
+        let has_pb =
+            match safe_descendant_path_strict(gemini_root, &[dir, "conversations", &pb_name]) {
+                Ok(Some((_, m))) if m.is_file() => true,
+                Ok(None) => false,
+                _ => return false,
+            };
         if has_db || has_pb {
             owner_products.push(dir);
         }
@@ -353,16 +361,17 @@ pub(crate) fn probe_local_session_blank_status_steps_terminal(
     let product = owner_products[0];
     let mut saw_owner_row = false;
     for dir in PRODUCT_DATA_DIRS {
-        let summary_path = match safe_descendant_path_strict(
-            gemini_root,
-            &[dir, "conversation_summaries.db"],
-        ) {
-            Ok(Some((path, meta))) if meta.is_file() => path,
-            Ok(None) => continue,
-            _ => return false,
-        };
+        let summary_path =
+            match safe_descendant_path_strict(gemini_root, &[dir, "conversation_summaries.db"]) {
+                Ok(Some((path, meta))) if meta.is_file() => path,
+                Ok(None) => continue,
+                _ => return false,
+            };
         let mut has_active_wal_or_shm = false;
-        for sidecar in ["conversation_summaries.db-wal", "conversation_summaries.db-shm"] {
+        for sidecar in [
+            "conversation_summaries.db-wal",
+            "conversation_summaries.db-shm",
+        ] {
             match safe_descendant_path_strict(gemini_root, &[dir, sidecar]) {
                 Ok(Some((_, m))) if m.is_file() => {
                     if sidecar.ends_with("-shm") || m.len() > 0 {
@@ -417,12 +426,12 @@ pub(crate) fn probe_local_session_blank_status_steps_terminal(
         return false;
     }
     let wal_name = format!("{native_id}.db-wal");
-    let wal_opt = match safe_descendant_path_strict(gemini_root, &[product, "conversations", &wal_name])
-    {
-        Ok(Some((p, m))) if m.is_file() => Some((p, m.len())),
-        Ok(None) => None,
-        _ => return false,
-    };
+    let wal_opt =
+        match safe_descendant_path_strict(gemini_root, &[product, "conversations", &wal_name]) {
+            Ok(Some((p, m))) if m.is_file() => Some((p, m.len())),
+            Ok(None) => None,
+            _ => return false,
+        };
     let total_bytes = db_meta
         .len()
         .saturating_add(wal_opt.as_ref().map_or(0, |(_, l)| *l));
@@ -504,7 +513,10 @@ pub(crate) fn probe_windows_session_db_holders(
 }
 
 /// 仅核对本机全部三个产品目录的 `presence/<native_id>.lock` 排他锁（永不豁免，绝不被其他目录 `.db` 短路跳过）。
-pub(super) fn probe_local_presence_lock_once(gemini_root: &Path, native_id: &str) -> Option<LocalOccupancyHit> {
+pub(super) fn probe_local_presence_lock_once(
+    gemini_root: &Path,
+    native_id: &str,
+) -> Option<LocalOccupancyHit> {
     if !valid_native_id(native_id) || !gemini_root.is_absolute() {
         return None;
     }
@@ -587,7 +599,12 @@ pub(crate) fn probe_local_session_occupancy(
     native_id: &str,
     confirm_transient_db: bool,
 ) -> Option<LocalOccupancyHit> {
-    probe_local_session_occupancy_with_exempt_pids(gemini_root, native_id, confirm_transient_db, &[])
+    probe_local_session_occupancy_with_exempt_pids(
+        gemini_root,
+        native_id,
+        confirm_transient_db,
+        &[],
+    )
 }
 
 /// 带自家空闲共享宿主 PID 豁免的本机占用探测：
@@ -705,7 +722,8 @@ pub(crate) fn local_session_occupancy_detailed_with_exempt(
 }
 
 pub(crate) fn local_session_occupancy(
-    gemini_root: &Path, native_ids: &[String],
+    gemini_root: &Path,
+    native_ids: &[String],
 ) -> std::collections::BTreeMap<String, bool> {
     local_session_occupancy_detailed(gemini_root, native_ids, false)
         .into_iter()
@@ -953,7 +971,8 @@ pub(crate) async fn wsl_session_occupancy_detailed_with_exempt_mode(
     require_exempt_hit: bool,
 ) -> Option<std::collections::BTreeMap<String, Option<String>>> {
     if !cfg!(windows)
-        || native_ids.is_empty() || native_ids.len() > 128
+        || native_ids.is_empty()
+        || native_ids.len() > 128
         || native_ids.iter().any(|id| !valid_native_id(id))
         || !crate::preferences::valid_distribution_name(distribution)
         || user.is_empty()
@@ -1004,5 +1023,9 @@ pub(crate) async fn wsl_session_occupancy_detailed_with_exempt_mode(
     else {
         return None;
     };
-    output.status.success().then(|| serde_json::from_slice(&output.stdout).ok()).flatten()
+    output
+        .status
+        .success()
+        .then(|| serde_json::from_slice(&output.stdout).ok())
+        .flatten()
 }

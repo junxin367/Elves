@@ -396,9 +396,18 @@ fn merge_event(old: Option<Value>, new: Value) -> Value {
         let mut total_tokens = 0i64;
         let mut ok = true;
         for (a, b) in old_parts.iter().zip(new_parts) {
-            let inp = a["input"].as_i64().unwrap_or(0).max(b["input"].as_i64().unwrap_or(0));
-            let out = a["output"].as_i64().unwrap_or(0).max(b["output"].as_i64().unwrap_or(0));
-            let read = a["read"].as_i64().unwrap_or(0).max(b["read"].as_i64().unwrap_or(0));
+            let inp = a["input"]
+                .as_i64()
+                .unwrap_or(0)
+                .max(b["input"].as_i64().unwrap_or(0));
+            let out = a["output"]
+                .as_i64()
+                .unwrap_or(0)
+                .max(b["output"].as_i64().unwrap_or(0));
+            let read = a["read"]
+                .as_i64()
+                .unwrap_or(0)
+                .max(b["read"].as_i64().unwrap_or(0));
             let a_write = a["write"].as_i64().unwrap_or(0);
             let a_hour = a["hour"].as_i64().unwrap_or(0);
             let b_write = b["write"].as_i64().unwrap_or(0);
@@ -410,7 +419,10 @@ fn merge_event(old: Option<Value>, new: Value) -> Value {
             } else {
                 (a_write, a_hour)
             };
-            let context = inp.saturating_add(read).saturating_add(write).saturating_add(hour);
+            let context = inp
+                .saturating_add(read)
+                .saturating_add(write)
+                .saturating_add(hour);
             let tokens = context.saturating_add(out);
             if tokens > SAFE_INTEGER {
                 ok = false;
@@ -423,12 +435,18 @@ fn merge_event(old: Option<Value>, new: Value) -> Value {
             };
             let speed = if a["speed"] == "fast" || b["speed"] == "fast" {
                 json!("fast")
-            } else if b.get("speed").is_some_and(|v| !v.is_null() && v.as_str() != Some("")) {
+            } else if b
+                .get("speed")
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+            {
                 b["speed"].clone()
             } else {
                 a["speed"].clone()
             };
-            let geo = if b.get("geo").is_some_and(|v| !v.is_null() && v.as_str() != Some("")) {
+            let geo = if b
+                .get("geo")
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+            {
                 b["geo"].clone()
             } else {
                 a["geo"].clone()
@@ -556,7 +574,12 @@ fn read_events(
                     }
                     // 保留已有 complete 状态（不强行写 valid=0, bad_at=0 触发 legacy_bad 循环全量重扫），
                     // 仅靠 new_offset=before != stat.size 令本次 io_complete=false 并在下次续读。
-                    return Ok((records.into_values().collect(), complete, before, max_bad_at));
+                    return Ok((
+                        records.into_values().collect(),
+                        complete,
+                        before,
+                        max_bad_at,
+                    ));
                 }
                 break;
             }
@@ -583,13 +606,17 @@ fn read_events(
             offset = before;
             break;
         }
-        offset = reader.stream_position().unwrap_or(before + buf.len() as u64);
+        offset = reader
+            .stream_position()
+            .unwrap_or(before + buf.len() as u64);
         if !buf
             .windows(b"\"assistant\"".len())
             .any(|w| w == b"\"assistant\"")
         {
             if bad_pending
-                && buf.windows(b"\"timestamp\"".len()).any(|w| w == b"\"timestamp\"")
+                && buf
+                    .windows(b"\"timestamp\"".len())
+                    .any(|w| w == b"\"timestamp\"")
                 && let Ok(parsed) = serde_json::from_slice::<Value>(&buf)
                 && let Some(ts) = parse_timestamp(parsed.get("timestamp")).filter(|&t| t > 0)
             {
@@ -603,8 +630,7 @@ fn read_events(
             bad_pending = true;
             continue;
         };
-        if bad_pending
-            && let Some(ts) = parse_timestamp(parsed.get("timestamp")).filter(|&t| t > 0)
+        if bad_pending && let Some(ts) = parse_timestamp(parsed.get("timestamp")).filter(|&t| t > 0)
         {
             max_bad_at = max_bad_at.max(ts);
             bad_pending = false;
@@ -626,7 +652,12 @@ fn read_events(
         max_bad_at = max_bad_at.max(fallback);
     }
 
-    Ok((records.into_values().collect(), complete, offset, max_bad_at))
+    Ok((
+        records.into_values().collect(),
+        complete,
+        offset,
+        max_bad_at,
+    ))
 }
 
 fn walk_jsonl_files(root: &Path, out: &mut Vec<PathBuf>, complete: &mut bool) {
@@ -799,9 +830,7 @@ pub(crate) fn collect_in(
             let continued = start_offset > 0;
             let (records, mut valid, new_offset, mut file_bad_at) =
                 read_events(&path, cutoff, start_offset, deadline, mtime_ms)?;
-            if continued
-                && let Some((_, _, _, _, _, s_valid, s_bad_at, _)) = saved
-            {
+            if continued && let Some((_, _, _, _, _, s_valid, s_bad_at, _)) = saved {
                 let prev_bad = if s_bad_at > 0 {
                     s_bad_at
                 } else if s_valid == 0 {
@@ -822,11 +851,9 @@ pub(crate) fn collect_in(
                     continue;
                 };
                 let old: Option<String> = tx
-                    .query_row(
-                        "SELECT data FROM events WHERE id = ?1",
-                        params![id],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT data FROM events WHERE id = ?1", params![id], |r| {
+                        r.get(0)
+                    })
                     .optional()?;
                 let old_val = old.and_then(|s| serde_json::from_str::<Value>(&s).ok());
                 let merged = merge_event(old_val, item);
@@ -943,7 +970,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn token_001_advisor_fallback_null_cache_unmetered_split_max_geo_fast_and_bad_at_window_scope() {
+    fn token_001_advisor_fallback_null_cache_unmetered_split_max_geo_fast_and_bad_at_window_scope()
+    {
         let dir = tempfile::tempdir().unwrap();
         let projects = dir.path().join("projects");
         fs::create_dir_all(&projects).unwrap();

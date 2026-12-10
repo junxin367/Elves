@@ -353,15 +353,33 @@ mod tests {
             ..target.clone()
         };
         let pool = Pool::default();
-        pool.monitors.lock().await.insert(target.instance_id(), fake_monitor(&target));
-        pool.monitors.lock().await.insert(other.instance_id(), fake_monitor(&other));
-        assert!(super::super::agy_update::in_use(&target), "额度监控登记着 agy 进程，更新会让路");
+        pool.monitors
+            .lock()
+            .await
+            .insert(target.instance_id(), fake_monitor(&target));
+        pool.monitors
+            .lock()
+            .await
+            .insert(other.instance_id(), fake_monitor(&other));
+        assert!(
+            super::super::agy_update::in_use(&target),
+            "额度监控登记着 agy 进程，更新会让路"
+        );
 
         pool.close_instance(&target.instance_id()).await;
 
-        assert!(!super::super::agy_update::in_use(&target), "关闭后该实例可以更新");
-        assert!(super::super::agy_update::in_use(&other), "其他实例的监控不受影响");
-        assert!(!pool.closed.load(Ordering::Acquire), "不是整体关闭，池仍然可用");
+        assert!(
+            !super::super::agy_update::in_use(&target),
+            "关闭后该实例可以更新"
+        );
+        assert!(
+            super::super::agy_update::in_use(&other),
+            "其他实例的监控不受影响"
+        );
+        assert!(
+            !pool.closed.load(Ordering::Acquire),
+            "不是整体关闭，池仍然可用"
+        );
         // 重复关闭、关闭不存在的实例都不能出错。
         pool.close_instance(&target.instance_id()).await;
         pool.close_instance("antigravity:wsl:never-created").await;
@@ -400,15 +418,9 @@ mod tests {
         assert!(contains_panel_title(
             b"\x1b[1;37mModels\x1b[1C&\x1b[1CQuota\x1b[0m"
         ));
-        assert!(contains_panel_title(
-            b"Models\x1b[2;10H&\x1b[2;12HQuota"
-        ));
-        assert!(contains_panel_title(
-            b"Models\x1b[10G&\x1b[12GQuota"
-        ));
-        assert!(contains_panel_title(
-            b"Models\x1b[3;8f & \x1b[3;12fQuota"
-        ));
+        assert!(contains_panel_title(b"Models\x1b[2;10H&\x1b[2;12HQuota"));
+        assert!(contains_panel_title(b"Models\x1b[10G&\x1b[12GQuota"));
+        assert!(contains_panel_title(b"Models\x1b[3;8f & \x1b[3;12fQuota"));
         assert!(!contains_panel_title(b"\x1b[31mOther Panel\x1b[0m"));
         assert!(!contains_panel_title(b"Models Quota"));
     }
@@ -446,7 +458,10 @@ mod tests {
             &std::fs::canonicalize(dir.path().join("workspace")).unwrap(),
         );
         assert!(dir.path().join("workspace").is_dir());
-        assert_eq!(local_cmd.get_cwd().map(Path::new), Some(expected_ws.as_path()));
+        assert_eq!(
+            local_cmd.get_cwd().map(Path::new),
+            Some(expected_ws.as_path())
+        );
         let argv: Vec<String> = local_cmd
             .get_argv()
             .iter()
@@ -674,7 +689,9 @@ mod tests {
         );
         let send_rebuilt_err = pool.read(&cfg, "send-rebuild").await.unwrap_err();
         assert!(
-            send_rebuilt_err.to_string().contains("无法启动 AGY 后台 TUI"),
+            send_rebuilt_err
+                .to_string()
+                .contains("无法启动 AGY 后台 TUI"),
             "首次 send 失败后应安全重建一次 monitor 并尝试启动终端: {send_rebuilt_err:#}"
         );
 
@@ -762,7 +779,13 @@ mod tests {
             other_finished.load(Ordering::Acquire),
             "失活监控的工作线程必须被 close().await 完整 join，不得静默 detach"
         );
-        assert!(!pool.monitors.lock().await.contains_key("other-dead-instance"));
+        assert!(
+            !pool
+                .monitors
+                .lock()
+                .await
+                .contains_key("other-dead-instance")
+        );
         if let Some(old_ok) = pool.monitors.lock().await.remove(&cfg.instance_id()) {
             old_ok.close().await;
         }
@@ -894,7 +917,8 @@ mod tests {
             "CancelSynchronousIo 生效后读线程必须已结束"
         );
         assert!(
-            elapsed <= PTY_READER_JOIN_TIMEOUT + PTY_READER_CANCEL_TIMEOUT + Duration::from_millis(500),
+            elapsed
+                <= PTY_READER_JOIN_TIMEOUT + PTY_READER_CANCEL_TIMEOUT + Duration::from_millis(500),
             "收尾辅助必须在 T1+T2+0.5s 内返回，实际耗时={elapsed:?}"
         );
     }
@@ -1057,23 +1081,17 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = spawner.join();
-        for mut child in children
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-        {
+        for mut child in children.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             let _ = child.kill();
             let _ = child.wait();
         }
 
         std::thread::sleep(Duration::from_millis(350));
-        let cancel_log_sample = std::fs::read_to_string(&log_path)
-            .ok()
-            .and_then(|text| {
-                text.lines()
-                    .find(|line| line.contains("\"readerCancelled\""))
-                    .map(str::to_owned)
-            });
+        let cancel_log_sample = std::fs::read_to_string(&log_path).ok().and_then(|text| {
+            text.lines()
+                .find(|line| line.contains("\"readerCancelled\""))
+                .map(str::to_owned)
+        });
 
         println!(
             "WINDOWS_CONPTY_REPRO within_bounds={within_bounds}/15 joined={joined} cancelled={cancelled} abandoned={abandoned} max_elapsed_ms={max_elapsed_ms} first_cancel_elapsed_ms={first_cancel_elapsed_ms:?}"
@@ -1081,8 +1099,14 @@ mod tests {
         if let Some(sample) = &cancel_log_sample {
             println!("CANCEL_LOG_SAMPLE={sample}");
         }
-        assert_eq!(within_bounds, 15, "15 次 ConPTY 并发复现必须全部在 T1+T2 内收尾");
-        assert_eq!(abandoned, 0, "Windows CancelSynchronousIo 应能取消阻塞读线程而不必放弃");
+        assert_eq!(
+            within_bounds, 15,
+            "15 次 ConPTY 并发复现必须全部在 T1+T2 内收尾"
+        );
+        assert_eq!(
+            abandoned, 0,
+            "Windows CancelSynchronousIo 应能取消阻塞读线程而不必放弃"
+        );
     }
 }
 
@@ -1250,7 +1274,11 @@ pub(super) fn wsl_temp_directory(directory: &Path) -> Option<String> {
     (!name.is_empty()).then(|| format!("/tmp/{name}"))
 }
 
-pub(super) fn run_wsl_file_command(config: &EnvConfig, script: &str, path: &str) -> Option<Vec<u8>> {
+pub(super) fn run_wsl_file_command(
+    config: &EnvConfig,
+    script: &str,
+    path: &str,
+) -> Option<Vec<u8>> {
     run_wsl_file_command_with_timeout(config, script, path, Duration::from_secs(2))
 }
 
@@ -1416,7 +1444,8 @@ pub(super) fn cleanup_wsl_dir_path(config: &EnvConfig, path: &str) {
         return;
     }
     // 先同步确保 WSL 内本次 TUI 及其子进程已退出并释放 presence 锁，再清理回调、pid 文件与临时目录（不递归删除）。
-    let _ = run_wsl_file_command_with_timeout(config, WSL_CLEANUP_SCRIPT, path, WSL_CLEANUP_TIMEOUT);
+    let _ =
+        run_wsl_file_command_with_timeout(config, WSL_CLEANUP_SCRIPT, path, WSL_CLEANUP_TIMEOUT);
 }
 
 struct Terminal {
@@ -1850,7 +1879,11 @@ impl Drop for Terminal {
         drop(self.master.take());
         if let Some(reader) = self.reader.take() {
             let outcome = join_pty_reader_bounded(reader);
-            log_quota_tui_teardown(&self.config.instance_id(), outcome, teardown_start.elapsed());
+            log_quota_tui_teardown(
+                &self.config.instance_id(),
+                outcome,
+                teardown_start.elapsed(),
+            );
         }
         if !self.config.is_local() {
             cleanup_wsl_dir_path(&self.config, &self.wsl_directory());

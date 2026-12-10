@@ -3,11 +3,7 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    sync::Mutex,
-};
+use std::{collections::BTreeMap, path::Path, sync::Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub(crate) mod agy;
@@ -54,12 +50,19 @@ fn validate_records(records: &BTreeMap<String, Record>) -> anyhow::Result<()> {
             && !r.instance_id.is_empty()
             && !r.native_ids.is_empty()
             && r.native_ids.len() <= MAX_NATIVE_IDS
-            && r.native_ids.iter().all(|id| uuid::Uuid::parse_str(id).is_ok())
+            && r.native_ids
+                .iter()
+                .all(|id| uuid::Uuid::parse_str(id).is_ok())
             && r.root_native_ids.len() <= MAX_NATIVE_IDS
-            && r.root_native_ids.iter().all(|id| uuid::Uuid::parse_str(id).is_ok())
+            && r.root_native_ids
+                .iter()
+                .all(|id| uuid::Uuid::parse_str(id).is_ok())
             && r.thread_ids.contains(&r.thread_id)
             && r.payload_hash.len() == 64
-            && matches!(r.state.as_str(), "pending" | "deferred" | "deleted" | "cleaned")),
+            && matches!(
+                r.state.as_str(),
+                "pending" | "deferred" | "deleted" | "cleaned"
+            )),
         "删除保护记录状态无效，禁止继续会话写入"
     );
     Ok(())
@@ -560,8 +563,16 @@ mod tests {
         let reopened = Store::new(temp.path(), "antigravity").unwrap();
         assert_eq!(reopened.get(&legacy_thread).unwrap().plan, Value::Null);
         assert_eq!(reopened.get(&active_thread).unwrap().plan, Value::Null);
-        assert!(reopened.barrier("antigravity:local", &legacy_native).is_err());
-        assert!(reopened.barrier("antigravity:local", &active_native).is_err());
+        assert!(
+            reopened
+                .barrier("antigravity:local", &legacy_native)
+                .is_err()
+        );
+        assert!(
+            reopened
+                .barrier("antigravity:local", &active_native)
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -581,8 +592,14 @@ mod tests {
         assert_eq!(saved.plan, Value::Null);
         assert_eq!(saved.root_native_ids, vec![native.clone()]);
         assert_eq!(saved.deferred_step_counts.get(&native), Some(&4));
-        assert!(store.deleted("antigravity:local", &native), "deferred 态必须阻断本地只读发现重导入");
-        assert!(store.confirmed_thread(&thread_id), "deferred 态必须阻断事件复活与重复操作");
+        assert!(
+            store.deleted("antigravity:local", &native),
+            "deferred 态必须阻断本地只读发现重导入"
+        );
+        assert!(
+            store.confirmed_thread(&thread_id),
+            "deferred 态必须阻断事件复活与重复操作"
+        );
         assert!(store.barrier("antigravity:local", &native).is_err());
         assert_eq!(store.deferred_records().len(), 1);
         assert_eq!(store.protected_receipts().len(), 1);

@@ -1,8 +1,8 @@
 //! Codex 仅是执行引擎；连接、请求关联和事件接收由 Harness 统一管理。
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -265,7 +265,9 @@ impl Runtime {
                 };
                 if frame.get("method").is_some() {
                     // 只拦截 Elves 自己的观测回调，不展示额外活动项，也不影响用户配置的其他钩子。
-                    if crate::codex_request_timing::is_timing_notice(&frame) { continue; }
+                    if crate::codex_request_timing::is_timing_notice(&frame) {
+                        continue;
+                    }
                     // 在接收原生事件时固定时间，生成计时不能被后续目录刷新、队列核对或落盘等待拉长。
                     frame["_generationObservedAtMs"] = json!(crate::now_ms());
                     if let Some(id) = frame["params"]["threadId"]
@@ -359,7 +361,11 @@ impl Runtime {
         guard: Option<&dyn ServiceDispatchGuard>,
     ) -> anyhow::Result<Value> {
         let connection = self.connection_for_op().await?;
-        execution::transport(connection.transport.execution_label(), method, guard.is_some());
+        execution::transport(
+            connection.transport.execution_label(),
+            method,
+            guard.is_some(),
+        );
         if guard.is_some()
             && let Some(id) = params["threadId"].as_str()
         {
@@ -414,20 +420,47 @@ impl Runtime {
         result
     }
 
-    pub(super) async fn idle_side_request(&self, generation: &str, id: &str,
-        guard: Option<&dyn ServiceDispatchGuard>) -> anyhow::Result<Option<Value>> {
+    pub(super) async fn idle_side_request(
+        &self,
+        generation: &str,
+        id: &str,
+        guard: Option<&dyn ServiceDispatchGuard>,
+    ) -> anyhow::Result<Option<Value>> {
         // 仅供已核对安全空闲的服务自有侧边使用；不能为了后台回收启动新引擎或复用设备写入授权。
-        let Some(connection) = self.existing_connection_for_op(generation).await else { return Ok(None) };
-        let method = if guard.is_some() { "thread/unsubscribe" } else { "thread/read" };
-        execution::transport(connection.transport.execution_label(), method, guard.is_some());
-        let result = connection.request(method, json!({"threadId":id,"includeTurns":false}), guard).await;
-        if guard.is_some() { self.reads.invalidate(id).await; }
+        let Some(connection) = self.existing_connection_for_op(generation).await else {
+            return Ok(None);
+        };
+        let method = if guard.is_some() {
+            "thread/unsubscribe"
+        } else {
+            "thread/read"
+        };
+        execution::transport(
+            connection.transport.execution_label(),
+            method,
+            guard.is_some(),
+        );
+        let result = connection
+            .request(method, json!({"threadId":id,"includeTurns":false}), guard)
+            .await;
+        if guard.is_some() {
+            self.reads.invalidate(id).await;
+        }
         result.map(Some)
     }
 
-    pub(super) async fn idle_side_goal(&self, generation: &str, id: &str) -> anyhow::Result<Option<Value>> {
-        let Some(connection) = self.existing_connection_for_op(generation).await else { return Ok(None) };
-        connection.request("thread/goal/get", json!({"threadId":id}), None).await.map(Some)
+    pub(super) async fn idle_side_goal(
+        &self,
+        generation: &str,
+        id: &str,
+    ) -> anyhow::Result<Option<Value>> {
+        let Some(connection) = self.existing_connection_for_op(generation).await else {
+            return Ok(None);
+        };
+        connection
+            .request("thread/goal/get", json!({"threadId":id}), None)
+            .await
+            .map(Some)
     }
 
     /// 只读查询当前指定代次存活连接中已加载的全部原生线程 ID；绝不为后台空闲回收自动拉起或重连引擎。
@@ -547,10 +580,14 @@ impl Runtime {
         id: &str,
         owned_generation: Option<&str>,
     ) -> anyhow::Result<bool> {
-        let owned = owned_generation.map(|generation| (id.to_owned(), generation.to_owned()))
-            .into_iter().collect();
-        self.external_thread_writers(vec![id.to_owned()], &owned).await?
-            .remove(id).context("无法确认 Codex 会话写入锁")
+        let owned = owned_generation
+            .map(|generation| (id.to_owned(), generation.to_owned()))
+            .into_iter()
+            .collect();
+        self.external_thread_writers(vec![id.to_owned()], &owned)
+            .await?
+            .remove(id)
+            .context("无法确认 Codex 会话写入锁")
     }
 
     pub(super) async fn external_thread_writers(
@@ -558,7 +595,9 @@ impl Runtime {
         ids: Vec<String>,
         owned: &HashMap<String, String>,
     ) -> anyhow::Result<HashMap<String, bool>> {
-        if ids.is_empty() { return Ok(HashMap::new()); }
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
         let connection = self.connection_for_op().await?;
         let mut result = HashMap::new();
         // 用户要求列表也显示外部占用；同一批只枚举一次私有服务归属，不能逐行发 RPC。
@@ -574,15 +613,24 @@ impl Runtime {
             result.extend(unchecked.into_iter().map(|id| (id, false)));
             return Ok(result);
         };
-        let locks = tokio::task::spawn_blocking(move || unchecked.into_iter()
-            .map(|id| { let locked = thread_writer_locked(&home, &id); (id, locked) }).collect::<Vec<_>>())
-            .await
-            .context("检查 Codex 会话占用失败")?;
+        let locks = tokio::task::spawn_blocking(move || {
+            unchecked
+                .into_iter()
+                .map(|id| {
+                    let locked = thread_writer_locked(&home, &id);
+                    (id, locked)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .context("检查 Codex 会话占用失败")?;
         let mut locked = HashSet::new();
         for (id, state) in locks {
             // 无法读取锁的会话保持未知；不能用错误推定它被占用或已释放。
             if let Ok(state) = state {
-                if state { locked.insert(id.clone()); }
+                if state {
+                    locked.insert(id.clone());
+                }
                 result.insert(id, state);
             }
         }
@@ -622,7 +670,9 @@ impl Runtime {
                     result.insert(loaded_id.to_owned(), false);
                 }
             }
-            if locked.is_empty() { return Ok(result); }
+            if locked.is_empty() {
+                return Ok(result);
+            }
             // 只有完整查完仍未找到目标，才能把原生锁判为外部持有；失败或分页异常保留真实错误。
             let cursor = match page.get("nextCursor") {
                 None | Some(Value::Null) => return Ok(result),
@@ -692,7 +742,11 @@ impl Runtime {
     }
 
     pub(super) async fn existing_task_connection(&self) -> Option<Arc<Connection>> {
-        self.connection.lock().await.clone().filter(|c| c.alive.load(Ordering::Acquire))
+        self.connection
+            .lock()
+            .await
+            .clone()
+            .filter(|c| c.alive.load(Ordering::Acquire))
     }
 
     /// 当前连接上仍在等待引擎响应的请求方法（去重、排序）；没有存活连接时为空。
@@ -936,7 +990,10 @@ input.on('line', line => {
         runtime_with_home(transport, None).await
     }
 
-    async fn runtime_with_home(transport: ServiceTransport, codex_home: Option<PathBuf>) -> Runtime {
+    async fn runtime_with_home(
+        transport: ServiceTransport,
+        codex_home: Option<PathBuf>,
+    ) -> Runtime {
         let (events, _receiver) = mpsc::channel(8);
         let runtime = Runtime::new(events, Arc::new(execution::Audit::default()));
         let mut command = crate::process::hidden_tokio_command("node");
@@ -990,12 +1047,18 @@ input.on('line', line => {
             .unwrap();
         for ownership in [None, Some("previous-connection")] {
             assert!(
-                !runtime.external_thread_writer(&id, ownership).await.unwrap(),
+                !runtime
+                    .external_thread_writer(&id, ownership)
+                    .await
+                    .unwrap(),
                 "重启或重连后，私有服务仍持有的会话不能变成外部占用"
             );
         }
         // 已加载列表包含空闲和执行中会话；核对归属无需恢复会话或提前套用写入配置。
-        let reads = runtime.request("test/reads", json!({}), None).await.unwrap();
+        let reads = runtime
+            .request("test/reads", json!({}), None)
+            .await
+            .unwrap();
         assert_eq!(reads.as_array().unwrap().len(), 2);
         assert!(thread_writer_locked(directory.path(), &id).unwrap());
         runtime.shutdown().await;
@@ -1011,9 +1074,7 @@ input.on('line', line => {
             Some(directory.path().to_owned()),
         )
         .await;
-        let first_page: Vec<_> = (0..100)
-            .map(|_| uuid::Uuid::new_v4().to_string())
-            .collect();
+        let first_page: Vec<_> = (0..100).map(|_| uuid::Uuid::new_v4().to_string()).collect();
         runtime
             .request(
                 "test/loadedPages",
@@ -1026,7 +1087,10 @@ input.on('line', line => {
             .await
             .unwrap();
         assert!(!runtime.external_thread_writer(&id, None).await.unwrap());
-        let reads = runtime.request("test/reads", json!({}), None).await.unwrap();
+        let reads = runtime
+            .request("test/reads", json!({}), None)
+            .await
+            .unwrap();
         assert_eq!(reads.as_array().unwrap().len(), 2);
         assert_eq!(reads[1]["params"]["cursor"], "page-2");
 
@@ -1042,7 +1106,10 @@ input.on('line', line => {
         assert!(runtime.external_thread_writer(&id, None).await.unwrap());
         owner.unlock().unwrap();
         assert!(!runtime.external_thread_writer(&id, None).await.unwrap());
-        let reads = runtime.request("test/reads", json!({}), None).await.unwrap();
+        let reads = runtime
+            .request("test/reads", json!({}), None)
+            .await
+            .unwrap();
         assert_eq!(reads.as_array().unwrap().len(), 3, "无锁时无需查询原生归属");
         runtime.shutdown().await;
     }
@@ -1084,17 +1151,41 @@ input.on('line', line => {
         let free = uuid::Uuid::new_v4().to_string();
         let _mine = hold_writer(directory.path(), &mine);
         let held = hold_writer(directory.path(), &external);
-        let runtime = runtime_with_home(ServiceTransport::PrivateServer, Some(directory.path().to_owned())).await;
-        runtime.request("test/loadedPages", json!({"":{"data":[mine],"nextCursor":null}}), None).await.unwrap();
+        let runtime = runtime_with_home(
+            ServiceTransport::PrivateServer,
+            Some(directory.path().to_owned()),
+        )
+        .await;
+        runtime
+            .request(
+                "test/loadedPages",
+                json!({"":{"data":[mine],"nextCursor":null}}),
+                None,
+            )
+            .await
+            .unwrap();
         let ids = vec![mine.clone(), external.clone(), free.clone()];
-        let states = runtime.external_thread_writers(ids.clone(), &HashMap::new()).await.unwrap();
+        let states = runtime
+            .external_thread_writers(ids.clone(), &HashMap::new())
+            .await
+            .unwrap();
         assert_eq!(states[&mine], false);
         assert_eq!(states[&external], true);
         assert_eq!(states[&free], false);
-        let reads = runtime.request("test/reads", json!({}), None).await.unwrap();
-        assert_eq!(reads.as_array().unwrap().len(), 1, "同一批只读取一次归属列表");
+        let reads = runtime
+            .request("test/reads", json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            reads.as_array().unwrap().len(),
+            1,
+            "同一批只读取一次归属列表"
+        );
         held.unlock().unwrap();
-        let states = runtime.external_thread_writers(ids, &HashMap::new()).await.unwrap();
+        let states = runtime
+            .external_thread_writers(ids, &HashMap::new())
+            .await
+            .unwrap();
         assert_eq!(states[&external], false, "释放后重新检查，不缓存占用状态");
         runtime.shutdown().await;
     }

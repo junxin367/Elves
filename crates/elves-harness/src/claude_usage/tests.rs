@@ -27,9 +27,7 @@ async fn quota_disk_reopens_after_native_claude_identity_without_waiting_for_get
         Some(tx),
     );
     assert_ne!(scope, new_scope);
-    assert!(
-        rx.try_recv().is_err() && reopened.quota_snapshots.get(&binding, &new_scope).is_null()
-    );
+    assert!(rx.try_recv().is_err() && reopened.quota_snapshots.get(&binding, &new_scope).is_null());
 }
 
 #[test]
@@ -229,7 +227,10 @@ async fn cached_usage_stays_bound_to_instance_executable_and_freshness() {
             .as_u64()
             .is_some_and(|ms| ms > 0 && ms <= 60_000)
     );
-    actual["cacheStatus"].as_object_mut().unwrap().remove("retryAfterMs");
+    actual["cacheStatus"]
+        .as_object_mut()
+        .unwrap()
+        .remove("retryAfterMs");
     assert_eq!(actual, response);
     for other in [
         WslConfig {
@@ -263,7 +264,13 @@ async fn cached_usage_stays_bound_to_instance_executable_and_freshness() {
         .retained
         .as_mut()
         .unwrap()["usage"]["observedAtMs"] = json!(now_ms() - USAGE_RETENTION_MS);
-    assert_eq!(claude.subscription_usage(config,false,false).await.unwrap()["usage"]["fiveHour"]["usedPercentage"],24);
+    assert_eq!(
+        claude
+            .subscription_usage(config, false, false)
+            .await
+            .unwrap()["usage"]["fiveHour"]["usedPercentage"],
+        24
+    );
 }
 
 #[test]
@@ -330,7 +337,10 @@ fn usage_cache_refreshes_after_a_minute_and_keeps_retained_result_for_display() 
     );
     let outdated = entry(stale, Some(response(now_ms() - USAGE_RETENTION_MS)));
     let (saved, refresh) = cached_usage(Some(&outdated), &config, true, false);
-    assert!(refresh && saved.unwrap()["usage"]["sevenDay"].is_object(),"长期保留不推迟正常刷新");
+    assert!(
+        refresh && saved.unwrap()["usage"]["sevenDay"].is_object(),
+        "长期保留不推迟正常刷新"
+    );
     assert_eq!(
         cached_usage(Some(&outdated), &config, false, false),
         (outdated.retained.clone(), false)
@@ -344,7 +354,10 @@ fn usage_cache_refreshes_after_a_minute_and_keeps_retained_result_for_display() 
         (None, false),
         "其他实例或用户不能复用"
     );
-    assert_eq!(cached_usage(None, &config, false, false), (Some(empty), false));
+    assert_eq!(
+        cached_usage(None, &config, false, false),
+        (Some(empty), false)
+    );
     let mut transient_failed = response(now_ms() - 30 * 60 * 1000);
     transient_failed["queryError"] = crate::cache::failure("query_failed", "timeout");
     let failed_within = entry(Duration::from_secs(3), Some(transient_failed.clone()));
@@ -370,7 +383,10 @@ fn usage_cache_refreshes_after_a_minute_and_keeps_retained_result_for_display() 
         "瞬时失败超过 5 秒后手动展开应允许立即重试"
     );
     assert!(claude_retry_after_ms(&failed_manual_ready).is_some_and(|ms| ms > 0 && ms <= 10_000));
-    let failed_ready = entry(FAILURE_RETRY + Duration::from_secs(1), Some(transient_failed));
+    let failed_ready = entry(
+        FAILURE_RETRY + Duration::from_secs(1),
+        Some(transient_failed),
+    );
     assert_eq!(
         cached_usage(Some(&failed_ready), &config, true, false).1,
         true,
@@ -390,7 +406,10 @@ fn usage_cache_refreshes_after_a_minute_and_keeps_retained_result_for_display() 
         true,
         "incomplete 超过 5 秒后手动展开允许立即重试"
     );
-    let incomplete_ready = entry(FAILURE_RETRY + Duration::from_secs(1), Some(incomplete_failed));
+    let incomplete_ready = entry(
+        FAILURE_RETRY + Duration::from_secs(1),
+        Some(incomplete_failed),
+    );
     assert_eq!(
         cached_usage(Some(&incomplete_ready), &config, true, false).1,
         true,
@@ -461,10 +480,7 @@ async fn local_details_reuse_cache_without_scanning_and_stay_bound_to_instance_a
         .as_object_mut()
         .unwrap()
         .remove("retryAfterMs");
-    assert_eq!(
-        first_read, response,
-        "没有详情缓存时普通读取不能启动扫描"
-    );
+    assert_eq!(first_read, response, "没有详情缓存时普通读取不能启动扫描");
     let metrics = json!({"fiveHour":{"source":"claude-wsl-local-journal","usedTokens":110,"usedCostUsd":null}});
     claude.local_usage_cache.lock().await.insert(
         config.instance_id(),
@@ -488,8 +504,14 @@ async fn local_details_reuse_cache_without_scanning_and_stay_bound_to_instance_a
         detailed["usage"]["fiveHour"]["metrics"],
         metrics["fiveHour"]
     );
-    cached["cacheStatus"].as_object_mut().unwrap().remove("retryAfterMs");
-    detailed["cacheStatus"].as_object_mut().unwrap().remove("retryAfterMs");
+    cached["cacheStatus"]
+        .as_object_mut()
+        .unwrap()
+        .remove("retryAfterMs");
+    detailed["cacheStatus"]
+        .as_object_mut()
+        .unwrap()
+        .remove("retryAfterMs");
     assert_eq!(cached, detailed, "普通读取可直接复用展开时的同一份详情");
     let mut changed = response["usage"].clone();
     changed["fiveHour"]["resetsAt"] = json!(now_ms() + 18000000);
@@ -616,7 +638,10 @@ async fn claude_account_profile_persists_multi_account_and_api_switch_across_res
     let reopened = Claude::new(directory.path()).unwrap();
     assert_eq!(
         reopened.cached_account_profile(&config).await,
-        (Some("sarah@example.test".to_owned()), Some("Pro".to_owned())),
+        (
+            Some("sarah@example.test".to_owned()),
+            Some("Pro".to_owned())
+        ),
         "重启后未开会话也应从持久化记录立即回显账号与版本（超过 72 小时也不清空）"
     );
     let db_record =
@@ -629,13 +654,19 @@ async fn claude_account_profile_persists_multi_account_and_api_switch_across_res
     assert!(
         !directory
             .path()
-            .join(format!("claude-account-{}.json", crate::hash(&config.instance_id())))
+            .join(format!(
+                "claude-account-{}.json",
+                crate::hash(&config.instance_id())
+            ))
             .exists(),
         "统一存入 SQLite 后不得再写入散落 claude-account-*.json 文件"
     );
     assert_eq!(
         reopened.account_profile_for_settings(&config, false).await,
-        (Some("sarah@example.test".to_owned()), Some("Pro".to_owned()))
+        (
+            Some("sarah@example.test".to_owned()),
+            Some("Pro".to_owned())
+        )
     );
     let cold_usage = reopened
         .subscription_usage(config.clone(), false, false)
@@ -652,7 +683,10 @@ async fn claude_account_profile_persists_multi_account_and_api_switch_across_res
         .await;
     assert_eq!(
         reopened.cached_account_profile(&config).await,
-        (Some("sarah@example.test".to_owned()), Some("Pro".to_owned())),
+        (
+            Some("sarah@example.test".to_owned()),
+            Some("Pro".to_owned())
+        ),
         "同账号 initialize 更新不应误清已有版本标签"
     );
     let switched_account = json!({"email":"other@example.test","organizationUuid":"org-2"});
@@ -679,7 +713,10 @@ async fn claude_account_profile_persists_multi_account_and_api_switch_across_res
         .await;
     assert_eq!(
         reopened.cached_account_profile(&config).await,
-        (Some("sarah@example.test".to_owned()), Some("Pro".to_owned())),
+        (
+            Some("sarah@example.test".to_owned()),
+            Some("Pro".to_owned())
+        ),
         "切回已存档账号应自动恢复其保留的版本标签"
     );
 
@@ -703,7 +740,10 @@ async fn claude_account_profile_persists_multi_account_and_api_switch_across_res
     );
     assert_eq!(
         reopened.account_profile_for_settings(&config, false).await,
-        (Some("sarah@example.test".to_owned()), Some("Pro".to_owned())),
+        (
+            Some("sarah@example.test".to_owned()),
+            Some("Pro".to_owned())
+        ),
         "从 API 模式切回账号模式时应自动重新激活并恢复原账号与版本"
     );
 
@@ -713,14 +753,23 @@ async fn claude_account_profile_persists_multi_account_and_api_switch_across_res
         .await;
     drop(reopened);
     let after_logout = Claude::new(directory.path()).unwrap();
-    assert_eq!(after_logout.cached_account_profile(&config).await, (None, None));
+    assert_eq!(
+        after_logout.cached_account_profile(&config).await,
+        (None, None)
+    );
     let remaining =
         crate::account_profile::list_account_profiles(directory.path(), &config.instance_id())
             .unwrap();
-    assert!(remaining.iter().any(|a| a.status == "signed_out" && a.email.is_none()));
-    assert!(remaining.iter().any(|a| {
-        a.email.as_deref() == Some("other@example.test") && a.status == "inactive"
-    }));
+    assert!(
+        remaining
+            .iter()
+            .any(|a| a.status == "signed_out" && a.email.is_none())
+    );
+    assert!(
+        remaining.iter().any(|a| {
+            a.email.as_deref() == Some("other@example.test") && a.status == "inactive"
+        })
+    );
 }
 
 #[tokio::test]
@@ -817,7 +866,11 @@ async fn cold_restart_failed_refresh_rebinds_persisted_profile_and_omits_null_sc
             None,
         )
         .await;
-    assert!(unavailable_resp.get("accountScope").is_some_and(Value::is_null));
+    assert!(
+        unavailable_resp
+            .get("accountScope")
+            .is_some_and(Value::is_null)
+    );
     assert_eq!(unavailable_resp["invalidate"], true);
 }
 
@@ -840,8 +893,7 @@ async fn active_local_windows_keeps_seven_day_when_five_hour_expired() {
 }
 
 #[tokio::test]
-async fn auto_recheck_reports_refreshing_and_omits_retry_after_while_background_refresh_inflight()
-{
+async fn auto_recheck_reports_refreshing_and_omits_retry_after_while_background_refresh_inflight() {
     let directory = tempfile::tempdir().unwrap();
     let claude = Claude::new(directory.path()).unwrap();
     let config = WslConfig::default();
@@ -908,8 +960,7 @@ async fn auto_recheck_reports_refreshing_and_omits_retry_after_while_background_
 }
 
 #[tokio::test]
-async fn consecutive_cold_restart_failures_keep_profile_email_and_tier_and_ignore_empty_scope()
-{
+async fn consecutive_cold_restart_failures_keep_profile_email_and_tier_and_ignore_empty_scope() {
     let directory = tempfile::tempdir().unwrap();
     let config = WslConfig::default();
     let binding = crate::quota_snapshot::binding("claude", &config);
@@ -1007,7 +1058,8 @@ async fn consecutive_cold_restart_failures_keep_profile_email_and_tier_and_ignor
 #[test]
 fn parse_local_metrics_stdout_skips_profile_noise_via_sentinel() {
     let noisy = "Welcome to Ubuntu 24.04\nproxy enabled\n__ELVES_CLAUDE_USAGE_STATS__{\"fiveHour\":{\"usedTokens\":420,\"usedCostUsd\":0.12}}\n";
-    let parsed = parse_local_metrics_stdout(noisy.as_bytes()).expect("哨兵后的 JSON 应能穿透登录横幅解析");
+    let parsed =
+        parse_local_metrics_stdout(noisy.as_bytes()).expect("哨兵后的 JSON 应能穿透登录横幅解析");
     assert_eq!(parsed["fiveHour"]["usedTokens"], 420);
     assert_eq!(parsed["fiveHour"]["usedCostUsd"], 0.12);
 
@@ -1057,5 +1109,8 @@ fn quota_state_diagnostic_distinguishes_unsupported_from_incomplete_without_sens
     assert_eq!(one["local"], true);
     // 4) 不泄露：不含比例、重置时间、邮箱。
     let text = one.to_string();
-    assert!(!text.contains("37") && !text.contains("2026-12-06") && !text.contains('@'), "{text}");
+    assert!(
+        !text.contains("37") && !text.contains("2026-12-06") && !text.contains('@'),
+        "{text}"
+    );
 }

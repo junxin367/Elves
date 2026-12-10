@@ -53,7 +53,17 @@ impl Default for HarnessSettings {
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize, Default,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+    Default,
 )]
 #[serde(rename_all = "camelCase")]
 pub enum RelayProtocol {
@@ -169,7 +179,10 @@ impl RelayProfile {
                 entry.protocol == protocol
                     && entry.supported
                     && !entry.base_url.trim().is_empty()
-                    && detected_url_matches_profile_base(self.effective_base_url(), entry.base_url.trim())
+                    && detected_url_matches_profile_base(
+                        self.effective_base_url(),
+                        entry.base_url.trim(),
+                    )
             })
             .map(|entry| entry.base_url.trim())
     }
@@ -597,7 +610,10 @@ impl BackendSettings {
         family: crate::model_capabilities::ModelFamily,
     ) -> &str {
         if !self.layered_compaction_models.is_empty() {
-            return self.layered_compaction_models.model_for_family(family).trim();
+            return self
+                .layered_compaction_models
+                .model_for_family(family)
+                .trim();
         }
         self.layered_compaction_model.trim()
     }
@@ -976,10 +992,15 @@ fn normalize_gateway_settings(mut settings: BackendSettings) -> BackendSettings 
     settings.layered_compaction_retain_tokens =
         clamp_layered_compaction_retain_tokens(settings.layered_compaction_retain_tokens);
     // 纯空白自定义提示词归空，确保序列化省略该字段且与“空值走项目默认提示词”语义一致。
-    if settings.layered_compaction_prompt_override.trim().is_empty() {
+    if settings
+        .layered_compaction_prompt_override
+        .trim()
+        .is_empty()
+    {
         settings.layered_compaction_prompt_override.clear();
     }
-    settings.layered_compaction_models.gpt = settings.layered_compaction_models.gpt.trim().to_string();
+    settings.layered_compaction_models.gpt =
+        settings.layered_compaction_models.gpt.trim().to_string();
     settings.layered_compaction_models.claude =
         settings.layered_compaction_models.claude.trim().to_string();
     settings.layered_compaction_models.other =
@@ -1693,7 +1714,10 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.relay_profiles.len(), 2);
         assert_eq!(loaded.relay_profiles[0].id, "p1");
-        assert_eq!(loaded.relay_profiles[0].base_url, "https://one.example.com/v1");
+        assert_eq!(
+            loaded.relay_profiles[0].base_url,
+            "https://one.example.com/v1"
+        );
         assert_eq!(loaded.relay_profiles[0].api_key, "sk-one");
         assert_eq!(loaded.relay_profiles[1].id, "p2");
         assert_eq!(loaded.relay_profiles[1].base_url, "https://two.example.com");
@@ -1793,11 +1817,26 @@ mod tests {
 
     #[test]
     fn infers_default_protocol_family_from_model_name() {
-        assert_eq!(infer_relay_protocol_for_model("gpt-5.4"), RelayProtocol::Responses);
-        assert_eq!(infer_relay_protocol_for_model("o4-mini"), RelayProtocol::Responses);
-        assert_eq!(infer_relay_protocol_for_model("claude-opus-4-6"), RelayProtocol::Anthropic);
-        assert_eq!(infer_relay_protocol_for_model("gemini-4-neon"), RelayProtocol::Gemini);
-        assert_eq!(infer_relay_protocol_for_model("deepseek-reasoner"), RelayProtocol::ChatCompletions);
+        assert_eq!(
+            infer_relay_protocol_for_model("gpt-5.4"),
+            RelayProtocol::Responses
+        );
+        assert_eq!(
+            infer_relay_protocol_for_model("o4-mini"),
+            RelayProtocol::Responses
+        );
+        assert_eq!(
+            infer_relay_protocol_for_model("claude-opus-4-6"),
+            RelayProtocol::Anthropic
+        );
+        assert_eq!(
+            infer_relay_protocol_for_model("gemini-4-neon"),
+            RelayProtocol::Gemini
+        );
+        assert_eq!(
+            infer_relay_protocol_for_model("deepseek-reasoner"),
+            RelayProtocol::ChatCompletions
+        );
     }
 
     #[test]
