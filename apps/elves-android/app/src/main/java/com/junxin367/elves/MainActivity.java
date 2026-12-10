@@ -113,6 +113,8 @@ public final class MainActivity extends Activity {
     private ResourceStore.Cancellation resourceCancellation;
     private TextView resourceStatus;
     private Runnable readyTimeout;
+    private AlertDialog legacyWebViewDialog;
+    private Runnable legacyWebViewWarningTask;
     private boolean pageReady;
     private boolean pageAuthenticated;
     private NotificationPublisher.OpenTarget pendingNotificationOpen;
@@ -1977,6 +1979,7 @@ public final class MainActivity extends Activity {
         cancelResourceWork();
         connectionGeneration.incrementAndGet();
         cancelReadyTimeout();
+        dismissLegacyWebViewWarning();
         destroyWebView();
         background.shutdownNow();
         resources.shutdownNow();
@@ -2594,23 +2597,83 @@ public final class MainActivity extends Activity {
         if (legacyWebViewWarningShown) {
             return;
         }
-        legacyWebViewWarningShown = true;
+        // 避免在 post 前过早置位 legacyWebViewWarningShown：若 Activity 在回调执行前销毁，
+        // 保持未提示状态以免整进程永久漏提示；同时托管弹窗与回调生命周期，防止窗口泄漏。
+        if (legacyWebViewWarningTask != null) {
+            mainHandler.removeCallbacks(legacyWebViewWarningTask);
+            legacyWebViewWarningTask = null;
+        }
         final String message = WebViewVersionPolicy.buildUpgradeNotice(major);
-        mainHandler.post(() -> {
-            if (isFinishing() || isDestroyed()) {
-                return;
+        final Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                if (legacyWebViewWarningTask == this) {
+                    legacyWebViewWarningTask = null;
+                }
+                if (legacyWebViewWarningShown || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                AlertDialog dialog = null;
+                try {
+                    dialog = new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("建议升级系统 WebView")
+                        .setMessage(message)
+                        .setCancelable(true)
+                        .setPositiveButton("我知道了", null)
+                        .create();
+                    final AlertDialog created = dialog;
+                    created.setOnDismissListener(d -> {
+                        if (legacyWebViewDialog == created) {
+                            legacyWebViewDialog = null;
+                        }
+                    });
+                    legacyWebViewDialog = created;
+                    created.show();
+                    legacyWebViewWarningShown = true;
+                    return;
+                } catch (Throwable ignored) {
+                    if (legacyWebViewDialog == dialog) {
+                        legacyWebViewDialog = null;
+                    }
+                    if (dialog != null) {
+                        try {
+                            if (dialog.isShowing()) {
+                                dialog.dismiss();
+                            }
+                        } catch (Throwable ignoredDismiss) {
+                            // 忽略异常展示后的收尾失败。
+                        }
+                    }
+                }
+                try {
+                    Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show();
+                    legacyWebViewWarningShown = true;
+                } catch (Throwable ignored) {
+                    // 兜底提示同样失败时不置位，允许后续启动重试且绝不引起崩溃。
+                }
             }
+        };
+        legacyWebViewWarningTask = task;
+        mainHandler.post(task);
+    }
+
+    private void dismissLegacyWebViewWarning() {
+        Runnable pendingTask = legacyWebViewWarningTask;
+        legacyWebViewWarningTask = null;
+        if (pendingTask != null) {
+            mainHandler.removeCallbacks(pendingTask);
+        }
+        AlertDialog dialog = legacyWebViewDialog;
+        legacyWebViewDialog = null;
+        if (dialog != null) {
             try {
-                new AlertDialog.Builder(this)
-                    .setTitle("建议升级系统 WebView")
-                    .setMessage(message)
-                    .setCancelable(true)
-                    .setPositiveButton("我知道了", null)
-                    .show();
-            } catch (RuntimeException ignored) {
-                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                if (dialog.isShowing()) {
+                    dialog.dismiss();
+                }
+            } catch (Throwable ignored) {
+                // Activity 销毁阶段窗口令牌可能已失效，安全吞掉异常避免 WindowLeaked/BadTokenException。
             }
-        });
+        }
     }
 
     private static String normalizedDiagnosticsOrigin(String origin) {

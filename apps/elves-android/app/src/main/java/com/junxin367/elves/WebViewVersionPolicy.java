@@ -19,12 +19,15 @@ final class WebViewVersionPolicy {
     static final int MIN_SUPPORTED_CHROMIUM_MAJOR = 99;
     static final int UNKNOWN_MAJOR = -1;
 
-    // Android minSdk 26 起步即 Chromium 58+；过滤非 Chromium 编号的定制壳包版本号（如 1.0），避免误报。
-    private static final int MIN_PLAUSIBLE_CHROMIUM_MAJOR = 30;
-    private static final int MAX_PLAUSIBLE_CHROMIUM_MAJOR = 9999;
+    // Android minSdk 26 起步即 Chromium 58+；收紧可信主版本区间 [50, 500]，
+    // 排除定制壳版本号（如 30.1.0）及日期/年份格式版本串（如 2024.05.1）短路跳过 UA 回退，避免误判或漏判。
+    private static final int MIN_PLAUSIBLE_CHROMIUM_MAJOR = 50;
+    private static final int MAX_PLAUSIBLE_CHROMIUM_MAJOR = 500;
 
-    private static final Pattern VERSION_MAJOR_PATTERN = Pattern.compile("^\\s*([0-9]{1,5})(?:\\.[0-9]+|$)");
-    private static final Pattern UA_CHROME_MAJOR_PATTERN = Pattern.compile("\\bChrome/([0-9]{1,5})(?:\\.[0-9]+)*");
+    private static final Pattern VERSION_MAJOR_PATTERN =
+        Pattern.compile("^\\s*([0-9]{1,5})(?:\\.[0-9]+|\\s*$)");
+    private static final Pattern UA_CHROME_MAJOR_PATTERN =
+        Pattern.compile("\\bChrome/([0-9]{1,5})(?:\\.[0-9]+)*(?=$|[\\s;)/])");
 
     private WebViewVersionPolicy() {}
 
@@ -67,10 +70,13 @@ final class WebViewVersionPolicy {
             return UNKNOWN_MAJOR;
         }
         Matcher matcher = UA_CHROME_MAJOR_PATTERN.matcher(userAgent);
-        if (!matcher.find()) {
-            return UNKNOWN_MAJOR;
+        while (matcher.find()) {
+            int major = normalizePlausibleMajor(matcher.group(1));
+            if (major != UNKNOWN_MAJOR) {
+                return major;
+            }
         }
-        return normalizePlausibleMajor(matcher.group(1));
+        return UNKNOWN_MAJOR;
     }
 
     static boolean isBelowBaseline(int majorVersion) {
