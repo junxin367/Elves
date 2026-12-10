@@ -383,3 +383,21 @@ test("直读 ~/.agents/skills 的实例（Codex / Antigravity）在矩阵与新�
     restore();
   }
 });
+
+test("Skills 设置页关闭正常信息通知，仅保留异常通知", () => {
+  const skillsSource = fs.readFileSync(new URL("../assets/harness/features/settings/skills-settings.js", import.meta.url), "utf8");
+  const codeOnly = skillsSource
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|\s)\/\/.*$/gm, "$1");
+  // 不再包含正常完成的信息提示文案
+  assert.doesNotMatch(codeOnly, /已为 \$\{instanceDisplayLabel\(latestInst\)\} (开启|关闭)「/);
+  assert.doesNotMatch(codeOnly, /已(在|从) \$\{(closed|changed)\} 个实例(开启|关闭)「/);
+  assert.doesNotMatch(codeOnly, /notice\(`已导入 /);
+
+  // 确认 skills-settings.js 中每一处 notice(...) 调用均为异常通知（第二个参数显式为 true）
+  const calls = [...codeOnly.matchAll(/\bnotice\s*\(([\s\S]*?)\);/g)];
+  assert.equal(calls.length, 7, `应保留保存同步失败、目录冲突、切换失败、批量失败、删除清理失败、删除失败与重新读取失败共 7 处异常通知，实际 ${calls.length} 处`);
+  for (const [, args] of calls) {
+    assert.match(args, /,\s*true\s*,?\s*$/, `Skills 设置页 notice 调用必须为异常通知（第二参数为 true），实际参数：${args}`);
+  }
+});

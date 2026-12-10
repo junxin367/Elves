@@ -9,7 +9,9 @@
 //    - 原生直读 ~/.agents/skills/ 的实例（本机 Codex、本机 Antigravity 及共享宿主机 .agents 的 WSL Antigravity）
 //      均支持独立启停（分别通过 config.toml [[skills.config]] 与 skills.json 顶层 exclude），绝不锁定开关；
 //    - 其余实例（本机/WSL Claude、独立 WSL Antigravity）通过目录链接接入（Windows Junction / WSL 软链），关闭仅移链不删源；
-// 4. 写操作全部串行化（enqueueMutation），写入完成后自动失效并刷新输入区 `/` Skill 目录。
+// 4. 写操作全部串行化（enqueueMutation），写入完成后自动失效并刷新输入区 `/` Skill 目录；
+// 5. 用户要求（2026-12-10）：设置 → Skills 页按钮/勾选/保存/导入/删除操作完成后界面已有即时状态显示，
+//    不再弹出正常信息通知（notice(..., false)），仅在写入/同步/读取失败或目录冲突时保留异常通知（notice(..., true)）。
 
 import { createBadge, setBadgeVariant } from "../../ui/badge.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
@@ -1248,13 +1250,16 @@ export function mountSkillsSettings(host) {
           applyServerSnapshot(res);
           renderBody();
           notifyComposerSkillsRefreshed();
-          const suffix = formatSyncReportSuffix(res.syncReport);
-          notice(
-            saveMode === "create"
-              ? `已添加「${payloadSkill.name || payloadSkill.id}」${suffix}`
-              : `已保存并同步「${payloadSkill.name || payloadSkill.id}」${suffix}`,
-            Boolean(res.syncReport?.failed?.length),
-          );
+          // 用户要求（2026-12-10）：保存/添加成功后列表已有即时状态反馈，关闭正常信息通知，仅同步失败时保留异常通知。
+          if (res.syncReport?.failed?.length) {
+            const suffix = formatSyncReportSuffix(res.syncReport);
+            notice(
+              saveMode === "create"
+                ? `已添加「${payloadSkill.name || payloadSkill.id}」${suffix}`
+                : `已保存并同步「${payloadSkill.name || payloadSkill.id}」${suffix}`,
+              true,
+            );
+          }
         } catch (error) {
           if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
             markConflictFromError(error);
@@ -1296,7 +1301,7 @@ export function mountSkillsSettings(host) {
           applyServerSnapshot(res);
           renderBody();
           notifyComposerSkillsRefreshed();
-          notice(`已导入 ${res.importedCount ?? items.length} 个 Skill`);
+          // 用户要求（2026-12-10）：导入成功后弹窗关闭且列表即已刷新，不再弹出正常信息通知（失败仍由弹窗错误槽与冲突状态提示）。
         } catch (error) {
           if (!localState.disposed && currentScopeKey() === expectedScope && isPauseWriteError(error)) {
             markConflictFromError(error);
@@ -1341,11 +1346,8 @@ export function mountSkillsSettings(host) {
         if (localState.disposed || currentScopeKey() !== expectedScope) return;
         applyServerSnapshot(res);
         notifyComposerSkillsRefreshed();
-        notice(
-          nextChecked
-            ? `已为 ${instanceDisplayLabel(latestInst)} 开启「${latestSkill.name || latestSkill.id}」`
-            : `已为 ${instanceDisplayLabel(latestInst)} 关闭「${latestSkill.name || latestSkill.id}」`,
-        );
+        // 用户要求（2026-12-10）：勾选框/胶囊按钮切换后界面已有明确状态显示，不再弹出正常开启/关闭通知；
+        // 仅在下方 catch 捕获目录冲突或切换失败时保留异常通知（notice(..., true)）。
       } catch (error) {
         if (localState.disposed || currentScopeKey() !== expectedScope) return;
         if (isPauseWriteError(error, { allowPlain409: true })) {
@@ -1370,7 +1372,6 @@ export function mountSkillsSettings(host) {
     const expectedScope = currentScopeKey();
     await enqueueMutation(async () => {
       let closed = 0;
-      let failed = false;
       for (const inst of activeInstances) {
         if (localState.disposed || currentScopeKey() !== expectedScope || localState.conflictPending) break;
         const latestInst = currentInstances().find(i => i.id === inst.id) || inst;
@@ -1391,7 +1392,6 @@ export function mountSkillsSettings(host) {
           applyServerSnapshot(res);
           closed += 1;
         } catch (error) {
-          failed = true;
           if (localState.disposed || currentScopeKey() !== expectedScope) return;
           if (isPauseWriteError(error, { allowPlain409: true })) {
             markConflictFromError(error, latestInst.id);
@@ -1405,7 +1405,7 @@ export function mountSkillsSettings(host) {
       }
       if (!localState.disposed && currentScopeKey() === expectedScope) {
         if (closed > 0) notifyComposerSkillsRefreshed();
-        if (!failed && closed > 0) notice(`已从 ${closed} 个实例关闭「${skill.name || skill.id}」`);
+        // 用户要求（2026-12-10）：批量关闭完成后矩阵勾选与计数已即时更新，不再弹出正常信息通知；中途失败仍保留上方异常通知。
         renderBody();
       }
     });
@@ -1437,7 +1437,10 @@ export function mountSkillsSettings(host) {
         applyServerSnapshot(res);
         renderBody();
         notifyComposerSkillsRefreshed();
-        notice(`已删除「${label}」${formatSyncReportSuffix(res.syncReport)}`, Boolean(res.syncReport?.failed?.length));
+        // 用户要求（2026-12-10）：正常删除后列表已即时移除该项，不再弹出正常信息通知；仅实例清理失败时保留异常通知。
+        if (res.syncReport?.failed?.length) {
+          notice(`已删除「${label}」${formatSyncReportSuffix(res.syncReport)}`, true);
+        }
       } catch (error) {
         if (localState.disposed || currentScopeKey() !== expectedScope) return;
         if (isPauseWriteError(error, { allowPlain409: true })) {
