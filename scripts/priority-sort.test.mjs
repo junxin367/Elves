@@ -1,14 +1,166 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import test from "node:test";
-import nodeVm from "node:vm";
+import test, { afterEach } from "node:test";
 
 import { createSidebarPreferenceStore } from "../assets/harness/recovery-store.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
-import { loadHarnessAppSource } from "./harness-source.mjs";
+import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 
-const { section: sourceSection, moduleText, wireVm } = await loadHarnessAppSource();
-const vm = wireVm(nodeVm);
+const RealDate = globalThis.Date;
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+
+// 多标签页并发隔离槽位栈：
+// priority-sort 测试存在 tabA / tabB 同时存活并通过 localStorage 事件同步回调的场景；
+// 通过动态 getter 将 globalThis 的 document / window / localStorage / Date / 定时器按当前活跃标签页切换，
+// 配合每个标签页独立的 Harness ESM Loader，在不借助 node:vm 的前提下实现 100% 真实多页模块隔离。
+const tabEnvStack = [];
+const activeHarnesses = new Set();
+let scopedGlobalsBackups = null;
+
+function currentTabEnv() {
+  return tabEnvStack.length ? tabEnvStack[tabEnvStack.length - 1] : null;
+}
+
+function runInTabEnv(env, fn) {
+  tabEnvStack.push(env);
+  try {
+    return fn();
+  } finally {
+    tabEnvStack.pop();
+  }
+}
+
+class ScopedDate extends RealDate {
+  constructor(...args) {
+    if (args.length === 0) {
+      const env = currentTabEnv();
+      if (env?.clock) super(env.clock.now());
+      else super();
+    } else {
+      super(...args);
+    }
+  }
+  static now() {
+    const env = currentTabEnv();
+    return env?.clock ? env.clock.now() : RealDate.now();
+  }
+}
+
+function ensureScopedGlobalsInstalled() {
+  if (scopedGlobalsBackups) return;
+  const backups = [];
+  const defineProp = (key, descriptor) => {
+    const existed = Object.prototype.hasOwnProperty.call(globalThis, key);
+    const prev = existed ? Object.getOwnPropertyDescriptor(globalThis, key) : undefined;
+    backups.push({ key, existed, prev });
+    Object.defineProperty(globalThis, key, descriptor);
+  };
+  defineProp("document", {
+    get: () => currentTabEnv()?.document,
+    configurable: true,
+    enumerable: true,
+  });
+  defineProp("window", {
+    get: () => currentTabEnv()?.window,
+    configurable: true,
+    enumerable: true,
+  });
+  defineProp("localStorage", {
+    get: () => {
+      const env = currentTabEnv();
+      return env ? env.readLocalStorage() : undefined;
+    },
+    configurable: true,
+    enumerable: true,
+  });
+  defineProp("Date", {
+    value: ScopedDate,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+  defineProp("setTimeout", {
+    value: (fn, delay, ...args) => {
+      const env = currentTabEnv();
+      if (!env) return realSetTimeout(fn, delay, ...args);
+      if (env.clock) return env.clock.setTimeout(() => runInTabEnv(env, () => fn(...args)), delay);
+      const id = realSetTimeout(() => {
+        env.realTimers.delete(id);
+        runInTabEnv(env, () => fn(...args));
+      }, delay);
+      env.realTimers.add(id);
+      return id;
+    },
+    writable: true,
+    configurable: true,
+    enumerable: true,
+  });
+  defineProp("clearTimeout", {
+    value: id => {
+      const env = currentTabEnv();
+      if (env?.clock) return env.clock.clearTimeout(id);
+      if (env) env.realTimers.delete(id);
+      return realClearTimeout(id);
+    },
+    writable: true,
+    configurable: true,
+    enumerable: true,
+  });
+  scopedGlobalsBackups = backups;
+}
+
+function maybeRestoreScopedGlobals() {
+  if (activeHarnesses.size > 0 || !scopedGlobalsBackups) return;
+  for (let i = scopedGlobalsBackups.length - 1; i >= 0; i--) {
+    const { key, existed, prev } = scopedGlobalsBackups[i];
+    if (existed && prev) Object.defineProperty(globalThis, key, prev);
+    else delete globalThis[key];
+  }
+  scopedGlobalsBackups = null;
+}
+
+afterEach(() => {
+  for (const h of [...activeHarnesses]) h.dispose();
+});
+
+// 真实加载 features/session/thread-cache.js 导出的无状态纯函数 sidebarSnapshot（供冷启动剥离缓存测试复用）
+const realSidebarSnapshot = await withHarnessMocks(
+  {
+    "ui/dom.js": { $: () => null },
+    "core/pane-registry.js": { notifySidePanesModelsUpdated() {}, readMainSessionState: () => ({}) },
+    "core/state.js": { session: null },
+    "core/stores.js": { readCache: { get: async () => null, set: async () => {}, invalidate() {} } },
+    "features/composer/catalog-resource.js": {
+      createTimestampedMemoryCache: () => ({ get: () => null, set() {}, clear() {}, delete() {} }),
+    },
+    "features/composer/options-state.js": {
+      bumpModelSettingsVersion() {}, clearModelCatalogEntries() {}, invalidateModelSettings() {},
+      markModelCatalogEntriesStale() {}, minDisplayableModelCatalogVersion: 0, modelCatalogCacheVersion: 0,
+      modelsPromise: null, modelsScope: null, removeModelCatalogEntry() {}, resetMainModelCatalogMirror() {},
+      setModelDefaults() {}, setModelLoadError() {}, setModels() {}, setModelsLoadedAt() {},
+      setModelsNeedsRevalidate() {}, setModelsPromise() {}, setModelsRetryAt() {}, setModelsScope() {},
+      syncMainModelCatalogMirror() {},
+    },
+    "features/composer/skill-catalog.js": {
+      catalogFallbackMs: 0, catalogUsable: () => false, setAppliedGlobalSkills() {}, setAppliedSkillCatalog() {},
+      setGlobalSkillChoices() {}, setGlobalSkillEpoch() {}, setGlobalSkillsInvalidated() {},
+      setGlobalSkillsLoadedAt() {}, setMessageSkillLoadScope() {}, setSkillCatalogRevision() {},
+      setSkillChoices() {}, setSkillLoadVersion() {}, setSkillLoading() {}, setSkillRenderVersion() {},
+      setSkillScope() {}, skillCatalogFailures: new Map(), skillCatalogHydrating: new Set(),
+      skillCatalogPendingPromotions: new Set(), skillCatalogRequests: new Map(), skillCatalogRetryAt: new Map(),
+      skillCatalogRevision: 0, skillCatalogs: new Map(), skillLoadVersion: 0, skillRenderVersion: 0,
+      skillScopeAliases: new Map(), stopCatalogRefresh() {},
+    },
+    "features/conversation/history-state.js": { recentHistoryPage: () => null, visibleMessageAnchor: () => null },
+    "features/session/capabilities.js": { normalizeRelatedView: v => v, privateInputScope: () => "scope" },
+    "features/session/related-state.js": {
+      relatedSessionView: null, relatedThreadViews: new Map(),
+      threadSideCapabilities: new Map(), threadSubagentCapabilities: new Map(),
+    },
+  },
+  async loader => (await loader.importModule("features/session/thread-cache.js")).sidebarSnapshot
+);
 
 function memoryStorage() {
   const data = new Map();
@@ -135,7 +287,11 @@ function makeMiniDom() {
     }
     dispatchEvent(type, event = {}) {
       const payload = { type, target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...event };
-      for (const fn of this.listeners.get(type) || []) fn(payload);
+      const run = () => {
+        for (const fn of this.listeners.get(type) || []) fn(payload);
+      };
+      if (typeof document._wrapEvent === "function") document._wrapEvent(run);
+      else run();
     }
     focus() { document.activeElement = this; this.onfocus?.(); }
     scrollIntoView() {}
@@ -155,13 +311,18 @@ function makeMiniDom() {
     activeElement: null,
     hidden: false,
     listeners: new Map(),
+    _wrapEvent: null,
     addEventListener(type, fn) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
       this.listeners.get(type).push(fn);
     },
     dispatchEvent(type, event = {}) {
       const payload = { type, target: this, currentTarget: this, ...event };
-      for (const fn of this.listeners.get(type) || []) fn(payload);
+      const run = () => {
+        for (const fn of this.listeners.get(type) || []) fn(payload);
+      };
+      if (typeof this._wrapEvent === "function") this._wrapEvent(run);
+      else run();
     },
     getElementById(id) {
       return [this.body, ...this.body.querySelectorAll("*")].find(n => n.id === id) || null;
@@ -175,7 +336,7 @@ function createFakeClock(initialNow = 1_700_000_000_000) {
   let currentNow = initialNow;
   let nextTimerId = 1;
   const timers = new Map();
-  class FakeDate extends Date {
+  class FakeDate extends RealDate {
     constructor(...args) {
       if (args.length === 0) super(currentNow);
       else super(...args);
@@ -213,7 +374,7 @@ function createFakeClock(initialNow = 1_700_000_000_000) {
   return { Date: FakeDate, setTimeout: setTimeoutFn, clearTimeout: clearTimeoutFn, advance, now: () => currentNow };
 }
 
-function createPopupHarness() {
+async function createPopupHarness() {
   const { element, button, icon, document } = makeMiniDom();
   const trigger = button("", "优先事项更多功能", () => {}, "icon-button priority-options-button");
   trigger.id = "recent-priority-options";
@@ -221,26 +382,88 @@ function createPopupHarness() {
   trigger.popupAutoWidth = true;
   trigger.popupClassName = "priority-options-popup";
   document.body.append(trigger);
-  const context = vm.createContext({
+  const env = {
     document,
-    window: { innerWidth: 1280, innerHeight: 800, visualViewport: null },
-    element,
-    button,
-    icon,
-    setTimeout,
-    clearTimeout,
-    menuHorizontalLeft: (box, w, vp, pad) => Math.max(vp.left + pad, Math.min(box.left, vp.left + vp.width - w - pad)),
+    window: { innerWidth: 1280, innerHeight: 800, visualViewport: null, addEventListener() {}, removeEventListener() {} },
+    clock: null,
+    realTimers: new Set(),
+    readLocalStorage: () => undefined,
+  };
+  ensureScopedGlobalsInstalled();
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": { $: () => null, element, button },
+      "ui/icons.js": { icon },
+      "ui/input.js": { createSearchInput: () => element("input") },
+      "ui/position.js": {
+        menuHorizontalLeft: (box, w, vp, pad) => Math.max(vp.left + pad, Math.min(box.left, vp.left + vp.width - w - pad)),
+      },
+      "ui/clipboard.js": { copyText: async () => {} },
+      "ui/notice.js": { notice() {} },
+      "ui/select.js": { setSelectOptions() {} },
+      "core/actions.js": { mutate: async () => {}, reloadThread: async () => {}, selectThread: async () => {} },
+      "core/pane-registry.js": { getMainConversationPane: () => null, getMainPaneRef: () => null, readMainSessionState: () => ({}) },
+      "core/util.js": { randomId: () => "id-1" },
+      "features/api.js": { api: async () => ({}), promoteReadPriority() {} },
+      "features/appearance/theme.js": { appearance: { projectThreadLimit: 5 } },
+      "features/composer/creation-state.js": { newChatProjectOptions: () => [] },
+      "features/composer/drafts.js": { threadHasUnsentDraft: () => false },
+      "features/composer/new-chat.js": { changeCreationProject() {} },
+      "features/conversation/selection-state.js": { selectionController: { isCurrent: () => true } },
+      "features/conversation/selection.js": { startNewChat() {} },
+      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
+      "features/session/capabilities.js": {
+        antigravityThreadId: () => false, anyBackendConnected: () => true,
+        claudeThreadId: () => false, isActiveThread: () => false, privateInputScope: () => "scope",
+      },
+      "features/session/connection-state.js": { foregroundReadGeneration: 1, initialAuthenticationRequired: false, recordRuntimeDiagnostic() {} },
+      "features/session/instances.js": { enabledInstanceIds: () => [] },
+      "features/session/open-in.js": { applicationIcon: name => icon(name), projectOpenInExplorer: () => null, threadOpenInMenu: () => [] },
+      "features/session/related-state.js": { relatedSessionView: null, syncSideThreadUnread() {} },
+      "features/session/thread-cache.js": { cacheDisplayData() {}, sidebarSnapshot: v => v },
+      "features/sidebar/actions.js": {
+        bindSidebarRowMenu() {}, changeSidebar: async () => {}, filterSideThreadSidebar() {},
+        hasPendingRecentPrioritySort: () => false, independentThreadWindowAvailable: () => false,
+        openIndependentThreadWindow() {}, renameSidebarThread: async () => {}, restoreSidebarPreferences() {},
+        rowMenu: () => element("button"), setLazyRowMenuOptions() {}, setRecentPrioritySort: async () => {},
+        sidebarBusy: false, sidebarFilters: {}, toggleRecentPinnedVisible: async () => {},
+      },
+      "features/settings/shared-state.js": { sharedSettingsState: { ready: false, settings: { sidebar: {} } } },
+      "features/sidebar/deletion-state.js": { filterDeletedSidebar() {}, threadDeletionChecks: new Set(), threadDeletionKey: id => id, threadDeletions: new Map() },
+      "features/sidebar/filters.js": { projectTypeVisible: () => true, renderSessionFilter() {}, sessionTypeVisible: () => true },
+      "features/sidebar/selected-thread-reconcile.js": { createSelectedThreadReconciler: () => () => {} },
+      "features/sidebar/thread-deletion.js": { checkThreadDeletion: async () => {}, deleteSidebarThread: async () => {}, threadDeletionConflict: () => false },
+      "session-id-copy.js": { copySessionId: async () => {}, formatSessionIdForCopy: id => id },
+    },
   });
-  vm.runInContext([
-    moduleText("ui/menu-parts.js"),
-    moduleText("ui/popup.js"),
-    sourceSection("function recentPriorityMenuOptions(", "function renderSidebar("),
-    "function readActivePopup() { return activePopup; }",
-  ].join("\n"), context);
-  return { context, trigger, document };
+  let disposed = false;
+  const handle = {
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const id of env.realTimers) realClearTimeout(id);
+      env.realTimers.clear();
+      loader.dispose();
+      activeHarnesses.delete(handle);
+      maybeRestoreScopedGlobals();
+    },
+  };
+  activeHarnesses.add(handle);
+  const [popupMod, listMod] = await runInTabEnv(env, () => Promise.all([
+    loader.importModule("ui/popup.js"),
+    loader.importModule("features/sidebar/list.js"),
+  ]));
+  document._wrapEvent = fn => runInTabEnv(env, fn);
+  const context = {
+    recentPriorityMenuOptions: (...args) => runInTabEnv(env, () => listMod.recentPriorityMenuOptions(...args)),
+    openPopup: (...args) => runInTabEnv(env, () => popupMod.openPopup(...args)),
+    renderPopup: (...args) => runInTabEnv(env, () => popupMod.renderPopup(...args)),
+    readActivePopup: () => popupMod.activePopup,
+  };
+  return { context, trigger, document, dispose: handle.dispose };
 }
 
-function createPrioritySidebarHarness({
+async function createPrioritySidebarHarness({
   prioritySort = "default",
   showPinned = false,
   readOnly = false,
@@ -266,7 +489,7 @@ function createPrioritySidebarHarness({
     ["#project-select", element("select")],
   ]);
   document.body.append(workspace);
-  const now = clock ? clock.now() : Date.now();
+  const now = clock ? clock.now() : RealDate.now();
   const defaultThreads = threads || [
     { id: "t1", title: "已读空闲会话1", backend: "codex", instanceId: "codex:local", cwd: "/work/a",
       createdAt: now - 60_000, updatedAt: now - 6_000, hasUnreadTurn: false, status: { type: "idle" },
@@ -293,138 +516,268 @@ function createPrioritySidebarHarness({
   const notices = [];
   const loadSidebarCalls = [];
   const unsentDraftIds = new Set();
-  const sidebarDeferredReadRefreshIds = new Set();
   const scopeFor = sess => (sess?.device ? JSON.stringify([sess.device.id, sess.device.createdAtMs]) : null);
   const initialSession = { device: { id: "device-a", createdAtMs: 1 }, readOnly };
-  const sharedSettingsState = {
-    scope: scopeFor(initialSession),
-    ready: sharedReady,
-    settings: {
-      sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned, prioritySort },
-    },
-  };
   const windowListeners = new Map();
-  const context = vm.createContext({
-    document,
-    localStorage,
-    element,
-    button,
-    icon,
-    Date: clock ? clock.Date : Date,
-    Set,
-    Map,
-    JSON,
-    Math,
-    Number,
-    String,
-    Array,
-    Object,
-    Promise,
-    encodeURIComponent,
-    setTimeout: clock ? clock.setTimeout : setTimeout,
-    clearTimeout: clock ? clock.clearTimeout : clearTimeout,
-    window: {
-      innerWidth: 1280,
-      innerHeight: 800,
-      visualViewport: null,
-      addEventListener(type, fn) {
-        if (!windowListeners.has(type)) windowListeners.set(type, []);
-        windowListeners.get(type).push(fn);
-      },
+  const fakeWindow = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    visualViewport: null,
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
     },
+    removeEventListener() {},
+  };
+  const env = {
+    document,
+    window: fakeWindow,
+    clock,
+    realTimers: new Set(),
+    readLocalStorage: () => (typeof localStorageGetter === "function" ? localStorageGetter() : localStorage),
+  };
+  document._wrapEvent = fn => runInTabEnv(env, fn);
+
+  const mainSessionState = {
     selectedId: "t1",
     creating: false,
     thread: { id: "t1", requests: [] },
-    relatedSessionView: null,
-    threadHasUnsentDraft: id => unsentDraftIds.has(id),
-    session: initialSession,
-    connected,
-    sidebar: sidebar || {
-      recent: defaultThreads,
-      pinnedThreads: [],
-      projects: [],
-      recentPriorityIds: recentPriorityIds ?? defaultThreads.map(t => t.id),
-      recentPriorityClearableIds,
-      preferences: { mode: "list", chats: "updated_at", pinned: "manual", projects: "manual" },
-    },
-    sharedSettingsState,
-    sidebarFilters: { mode: null, chats: null, projects: null, pinned: null, showPinned, prioritySort },
-    sidebarPreferenceScope: scopeFor(initialSession),
-    privateInputScope: scopeFor,
-    $: selector => controls.get(selector),
+  };
+  let enabledFilter = null;
+  let stateMod;
+  let sharedStateMod;
+  let listStateMod;
+  let actionsMod;
+  let listMod;
+  let popupMod;
+  let relatedStateMod;
+
+  const hooks = {
     saveSharedSettings: async patch => {
-      if (context.session.readOnly || !context.connected) {
+      if (stateMod.session.readOnly || !stateMod.connected) {
         throw new Error("只读或离线不可修改共享设置");
       }
       savedPatches.push(structuredClone(patch));
-      Object.assign(context.sharedSettingsState.settings.sidebar, patch.sidebar || {});
-      context.sidebarPreferenceScope = null;
-      context.restoreSidebarPreferences();
-      context.renderSidebar();
+      Object.assign(sharedStateMod.sharedSettingsState.settings.sidebar, patch.sidebar || {});
+      actionsMod.setSidebarPreferenceScope(null);
+      runInTabEnv(env, () => {
+        actionsMod.restoreSidebarPreferences();
+        listMod.renderSidebar();
+      });
     },
-    renderSessionFilter() {},
-    syncSideThreadUnread() {},
-    syncClientUnreadBadge() {},
-    filterDeletedSidebar() {},
-    filterSideThreadSidebar() {},
-    setSelectOptions() {},
-    changeCreationProject() {},
-    newChatProjectOptions: () => [],
-    appearance: { projectThreadLimit: 5 },
-    search: "",
-    enabled: null,
-    sessionTypeVisible: item => !context.enabled || context.enabled.has(item.instanceId),
-    projectTypeVisible: () => true,
-    collapsed: new Set(),
-    collapsedSidebarSections: new Set(),
-    projectVisibleThreadCounts: new Map(),
-    recentLimit: 40,
-    threadDeletions: new Map(),
-    threadDeletionKey: id => JSON.stringify(["device-a", id]),
-    threadDeletionChecks: new Set(),
-    threadDeletionConflict: () => false,
-    independentThreadWindowAvailable: () => false,
-    threadOpenInMenu: () => [],
-    threadMenuOptions: (_item, opts) => (opts?.removeFromPriority ? [{ value: "removeFromPriority", ...opts.removeFromPriority }] : []),
-    bindSidebarRowMenu() {},
-    rowMenu: (id, label, options) => Object.assign(element("button", "row-menu-button"), { id, menuOptions: options }),
-    priorityClearRequest: null,
-    enabledInstanceIds: () => ["codex:local", "claude:local", "antigravity:local"],
-    pageLeaving: false,
-    sidebarDeferredReadRefreshIds,
-    loadSidebar: async (cursor, opts) => { loadSidebarCalls.push({ cursor, opts }); },
-    activePopup: null,
-    fitPopup() {},
-    renderPopup() {},
-    closePopup: () => { context.activePopup = null; },
-    togglePopup: trigger => { context.activePopup = { trigger, node: { id: "active-popup" } }; },
-    openPopup: trigger => { context.activePopup = { trigger, node: { id: "active-popup" } }; },
-    claudeThreadId: id => id.startsWith("claude-"),
-    antigravityThreadId: id => id.startsWith("agy-"),
-    threadReadOnly: () => false,
-    threadOwnedElsewhere: () => false,
-    sidebarBusy: false,
-    selectThread: async id => { selectedCalls.push(id); context.selectedId = id; context.creating = false; context.thread = { id, requests: [] }; },
-    notice: (msg, err) => notices.push({ msg, err }),
-    markVisibleThreadRead() {},
-    normalizeBackgroundTasks: (items, summary) => Array.isArray(items) ? items : (summary ? [{ id: "bg" }] : []),
-    backgroundTaskCount: list => list.length,
-    formatScheduledTime: () => "今天 15:00",
+  };
+
+  ensureScopedGlobalsInstalled();
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": { $: selector => controls.get(selector) || null, element, button },
+      "ui/icons.js": { icon },
+      "ui/input.js": { createSearchInput: () => element("input"), createTextInput: () => element("input") },
+      "ui/button.js": { createButton: () => element("button") },
+      "ui/clipboard.js": { copyText: async () => {} },
+      "ui/dialog.js": { createModalDialog: () => element("dialog") },
+      "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err }) },
+      "ui/position.js": {
+        menuHorizontalLeft: (box, w, vp, pad) => Math.max(vp.left + pad, Math.min(box.left, vp.left + vp.width - w - pad)),
+      },
+      "ui/select.js": { setSelectOptions() {} },
+      "platform.js": { desktopWindowBridge: () => null, isAndroidContainer: () => false },
+      "workspace-preview.js": { normalizeWorkspacePreview: v => v, openWorkspacePreviewWindow() {} },
+      "core/actions.js": {
+        closeComposerMenus() {},
+        loadSidebar: async (cursor, opts) => { loadSidebarCalls.push({ cursor, opts }); },
+        mutate: async () => ({ ok: true }),
+        reloadThread: async () => {},
+        renderSidebar: () => runInTabEnv(env, () => listMod.renderSidebar()),
+        saveSharedSettings: patch => runInTabEnv(env, () => hooks.saveSharedSettings(patch)),
+        selectThread: async id => {
+          selectedCalls.push(id);
+          mainSessionState.selectedId = id;
+          mainSessionState.creating = false;
+          mainSessionState.thread = { id, requests: [] };
+        },
+      },
+      "core/pane-registry.js": {
+        getMainConversationPane: () => null,
+        getMainPaneRef: () => null,
+        readMainSessionState: () => mainSessionState,
+      },
+      "core/util.js": { randomId: () => "id-1" },
+      "features/api.js": {
+        api: async (endpoint, payload, _id, _signal, options) => {
+          if (endpoint === "/api/read/sidebar") {
+            loadSidebarCalls.push({
+              cursor: payload?.cursor ?? null,
+              opts: { fresh: true, resourcePriority: options?.resourcePriority || "foreground" },
+            });
+            throw new Error("MOCK_SIDEBAR_FETCH_RECORDED");
+          }
+          return {};
+        },
+        promoteReadPriority() {},
+      },
+      "features/appearance/theme.js": { appearance: { projectThreadLimit: 5 } },
+      "features/composer/creation-state.js": { newChatProjectOptions: () => [] },
+      "features/composer/drafts.js": { recoveryGeneration: 0, threadHasUnsentDraft: id => unsentDraftIds.has(id) },
+      "features/composer/new-chat.js": { changeCreationProject() {} },
+      "features/conversation/selection-state.js": { selectionController: { isCurrent: () => true } },
+      "features/conversation/selection.js": { startNewChat() {} },
+      "features/local-files.js": {
+        buildFileContextMenuOptions: () => [],
+        openLocalFileInBrowser() {},
+        openPopupWithFileCapabilities() {},
+        prefetchFileMenuCapabilities() {},
+        resolveFileCopyPaths: () => ({}),
+      },
+      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
+      "features/quotes/selection.js": { resolveTargetWritablePane: () => null },
+      "features/session/capabilities.js": {
+        antigravityThreadId: id => String(id || "").startsWith("agy-"),
+        anyBackendConnected: () => stateMod.connected,
+        claudeThreadId: id => String(id || "").startsWith("claude-"),
+        isActiveThread: () => false,
+        normalizeRelatedView: v => v,
+        privateInputScope: scopeFor,
+        validRelatedThreadId: () => false,
+      },
+      "features/session/connection-state.js": {
+        foregroundReadGeneration: 1,
+        initialAuthenticationRequired: false,
+        recordRuntimeDiagnostic() {},
+      },
+      "features/session/instances.js": { enabledInstanceIds: () => ["codex:local", "claude:local", "antigravity:local"] },
+      "features/session/open-in.js": {
+        applicationIcon: name => icon(name),
+        fileOpenInMenu: () => null,
+        projectOpenInExplorer: () => null,
+        threadOpenInMenu: () => null,
+      },
+      "features/session/thread-cache.js": { cacheDisplayData() {}, sidebarSnapshot: realSidebarSnapshot },
+      "features/shell-state.js": { sessionMenu: null, sessionTools: null },
+      "features/sidebar/deletion-state.js": {
+        filterDeletedSidebar() {},
+        threadDeleted: () => false,
+        threadDeletionChecks: new Set(),
+        threadDeletionKey: id => JSON.stringify(["device-a", id]),
+        threadDeletionLocked: () => false,
+        threadDeletions: new Map(),
+      },
+      "features/sidebar/filters.js": {
+        projectTypeVisible: () => true,
+        renderSessionFilter() {},
+        sessionTypeVisible: item => !enabledFilter || enabledFilter.has(item.instanceId),
+      },
+      "features/sidebar/selected-thread-reconcile.js": { createSelectedThreadReconciler: () => () => {} },
+      "features/sidebar/thread-deletion.js": {
+        checkThreadDeletion: async () => {},
+        deleteSidebarThread: async () => {},
+        threadDeletionConflict: () => false,
+      },
+      "session-id-copy.js": { copySessionId: async () => {}, formatSessionIdForCopy: id => id },
+    },
   });
-  if (typeof localStorageGetter === "function") {
-    Object.defineProperty(context, "localStorage", { get: localStorageGetter, configurable: true });
-  }
-  vm.runInContext([
-    sourceSection("function restoreSidebarPreferences()", "async function changeSidebar(payload)"),
-    sourceSection("function forEachSidebarThread(", "function applySidebarThreadOwnership("),
-    sourceSection("function sidebarActiveQueueFromSnapshot(", "function sidebarThreadActive("),
-    "const sidebarSideActiveQueues = new Map();",
-    sourceSection("function sidebarThreadActive(", "function clientUnreadThreadCount("),
-    sourceSection("function sidebarTimestamp(", "function markSidebarThreadReadLocally("),
-    sourceSection("function sidebarAttentionState("),
-    sourceSection("function captureSidebarPopup(", "function renderSidebar("),
-    sourceSection("function renderSidebar("),
-  ].join("\n"), context);
+  let disposed = false;
+  const handle = {
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const id of env.realTimers) realClearTimeout(id);
+      env.realTimers.clear();
+      loader.dispose();
+      activeHarnesses.delete(handle);
+      maybeRestoreScopedGlobals();
+    },
+  };
+  activeHarnesses.add(handle);
+
+  [stateMod, sharedStateMod, listStateMod, actionsMod, listMod, popupMod, relatedStateMod] = await runInTabEnv(env, () =>
+    Promise.all([
+      loader.importModule("core/state.js"),
+      loader.importModule("features/settings/shared-state.js"),
+      loader.importModule("features/sidebar/list-state.js"),
+      loader.importModule("features/sidebar/actions.js"),
+      loader.importModule("features/sidebar/list.js"),
+      loader.importModule("ui/popup.js"),
+      loader.importModule("features/session/related-state.js"),
+    ])
+  );
+
+  // 初始化真实模块状态（与原 VM 初始值 100% 对齐）
+  stateMod.setSession(initialSession);
+  stateMod.setConnected(connected);
+  stateMod.setPageLeaving(false);
+  listStateMod.setSidebarFilterDeviceId(initialSession.device.id);
+  stateMod.setSidebar(sidebar || {
+    recent: defaultThreads,
+    pinnedThreads: [],
+    projects: [],
+    recentPriorityIds: recentPriorityIds ?? defaultThreads.map(t => t.id),
+    recentPriorityClearableIds,
+    preferences: { mode: "list", chats: "updated_at", pinned: "manual", projects: "manual" },
+  });
+  sharedStateMod.sharedSettingsState.scope = scopeFor(initialSession);
+  sharedStateMod.sharedSettingsState.ready = sharedReady;
+  sharedStateMod.sharedSettingsState.error = "";
+  sharedStateMod.sharedSettingsState.epoch = "";
+  Object.assign(sharedStateMod.sharedSettingsState.settings.sidebar, {
+    mode: null, chats: null, projects: null, pinned: null, showPinned, prioritySort,
+  });
+  actionsMod.setSidebarPreferenceScope(null);
+  runInTabEnv(env, () => actionsMod.restoreSidebarPreferences());
+
+  // 每次 renderSidebar 后将 #recent-priority-options 菜单动作绑定到当前 tab 上下文，保证多标签页并发互不串味
+  const renderInTab = () => runInTabEnv(env, () => {
+    listMod.renderSidebar();
+    const optsBtn = document.getElementById("recent-priority-options");
+    if (optsBtn && Array.isArray(optsBtn.menuOptions)) {
+      for (const opt of optsBtn.menuOptions) {
+        if (typeof opt?.action === "function" && !opt._tabEnvWrapped) {
+          const orig = opt.action;
+          opt.action = (...args) => runInTabEnv(env, () => orig(...args));
+          opt._tabEnvWrapped = true;
+        }
+      }
+    }
+  });
+
+  const context = {
+    get sidebar() { return stateMod.sidebar; },
+    set sidebar(v) { stateMod.setSidebar(v); },
+    get session() { return stateMod.session; },
+    set session(v) { stateMod.setSession(v); },
+    get connected() { return stateMod.connected; },
+    set connected(v) { stateMod.setConnected(v); },
+    get selectedId() { return mainSessionState.selectedId; },
+    set selectedId(v) { mainSessionState.selectedId = v; },
+    get creating() { return mainSessionState.creating; },
+    set creating(v) { mainSessionState.creating = v; },
+    get thread() { return mainSessionState.thread; },
+    set thread(v) { mainSessionState.thread = v; },
+    get relatedSessionView() { return relatedStateMod.relatedSessionView; },
+    set relatedSessionView(v) { relatedStateMod.setRelatedSessionView(v); },
+    get search() { return listStateMod.search; },
+    set search(v) { listStateMod.setSearch(v); },
+    get enabled() { return enabledFilter; },
+    set enabled(v) { enabledFilter = v; },
+    get sharedSettingsState() { return sharedStateMod.sharedSettingsState; },
+    get sidebarFilters() { return actionsMod.sidebarFilters; },
+    get sidebarPreferenceScope() { return actionsMod.sidebarPreferenceScope; },
+    set sidebarPreferenceScope(v) { actionsMod.setSidebarPreferenceScope(v); },
+    get saveSharedSettings() { return hooks.saveSharedSettings; },
+    set saveSharedSettings(fn) { hooks.saveSharedSettings = fn; },
+    get activePopup() { return popupMod.activePopup; },
+    openPopup: trigger => runInTabEnv(env, () => popupMod.openPopup(trigger)),
+    closePopup: () => runInTabEnv(env, () => popupMod.closePopup()),
+    renderSidebar: renderInTab,
+    restoreSidebarPreferences: () => runInTabEnv(env, () => actionsMod.restoreSidebarPreferences()),
+    setRecentPrioritySort: value => runInTabEnv(env, () => actionsMod.setRecentPrioritySort(value)),
+    hasPendingRecentPrioritySort: () => runInTabEnv(env, () => actionsMod.hasPendingRecentPrioritySort()),
+    installSidebarPrioritySortSync: () => runInTabEnv(env, () => listMod.installSidebarPrioritySortSync()),
+    sidebarActiveQueueFromSnapshot: snapshot => listStateMod.sidebarActiveQueueFromSnapshot(snapshot),
+    applySidebarThreadQueue: (id, snapshot) => runInTabEnv(env, () => listStateMod.applySidebarThreadQueue(id, snapshot)),
+    mergeIncompleteSidebar: (prev, cur) => listStateMod.mergeIncompleteSidebar(prev, cur),
+  };
+
   const priorityIdsRendered = () => {
     const body = document.getElementById("sidebar-section-list%3Apriority");
     return body ? body.querySelectorAll(".thread-row").map(n => n.dataset.threadId) : [];
@@ -433,26 +786,32 @@ function createPrioritySidebarHarness({
     const body = document.getElementById("sidebar-section-list%3Apriority");
     const row = body ? body.querySelectorAll(".thread-row").find(n => n.dataset.threadId === id) : null;
     const btn = row?.querySelector(".row-menu-button");
-    return btn?.menuOptions?.find(opt => opt.value === "removeFromPriority") || null;
+    const opt = btn?.menuOptions?.find(item => item.value === "removeFromPriority") || null;
+    if (!opt) return null;
+    const reasonPrefix = "移出分组：";
+    const disabledReason = typeof opt.accessibleLabel === "string" && opt.accessibleLabel.startsWith(reasonPrefix)
+      ? opt.accessibleLabel.slice(reasonPrefix.length)
+      : undefined;
+    return { ...opt, ...(disabledReason ? { disabledReason } : {}) };
   };
-  const threadById = id => context.sidebar.recent.find(t => t.id === id);
-  const emitWindowEvent = (type, event) => {
+  const threadById = id => stateMod.sidebar.recent.find(t => t.id === id);
+  const emitWindowEvent = (type, event) => runInTabEnv(env, () => {
     for (const fn of windowListeners.get(type) || []) fn(event);
-  };
+  });
   const advanceTime = ms => {
     if (!clock) throw new Error("advanceTime 仅在 useFakeClock=true 时可用");
-    clock.advance(ms);
+    runInTabEnv(env, () => clock.advance(ms));
   };
-  context.renderSidebar();
+  renderInTab();
   return {
     context, workspace, root, document, localStorage, savedPatches, selectedCalls, notices,
-    loadSidebarCalls, unsentDraftIds, sidebarDeferredReadRefreshIds, priorityIdsRendered,
-    priorityRemoveOption, threadById, emitWindowEvent, advanceTime
+    loadSidebarCalls, unsentDraftIds, sidebarDeferredReadRefreshIds: listStateMod.sidebarDeferredReadRefreshIds,
+    priorityIdsRendered, priorityRemoveOption, threadById, emitWindowEvent, advanceTime, dispose: handle.dispose,
   };
 }
 
 test("方案 B 优先事项更多功能菜单结构：分组显示(置顶) + 分隔线 + 排序规则(加入顺序/状态优先互斥单选)", async () => {
-  const h = createPopupHarness();
+  const h = await createPopupHarness();
   let showPinned = false;
   let sortMode = "default";
   const sortChanges = [];
@@ -517,7 +876,7 @@ test("方案 B 优先事项更多功能菜单结构：分组显示(置顶) + 分
 });
 
 test("需求原例与核心防挤压规则：第 3 项未读变执行中不挤压前置未读，前置消除后才前移补位", async () => {
-  const h = createPrioritySidebarHarness({ prioritySort: "default" });
+  const h = await createPrioritySidebarHarness({ prioritySort: "default" });
   // 默认「加入顺序」保持原始 recentPriorityIds 顺序
   assert.deepEqual(h.priorityIdsRendered(), ["t1", "t2", "t3", "t4", "t5", "t6"]);
 
@@ -597,7 +956,7 @@ test("需求原例与核心防挤压规则：第 3 项未读变执行中不挤�
   assert.deepEqual(h.priorityIdsRendered(), ["t8", "t7", "t1", "t2", "t3", "t4", "t5", "t6"]);
 });
 
-test("九态分层边界：后台任务/待定时发送属已消除层，外部占用穿透底层状态，当前会话实时请求即时触发待处理层", () => {
+test("九态分层边界：后台任务/待定时发送属已消除层，外部占用穿透底层状态，当前会话实时请求即时触发待处理层", async () => {
   const now = Date.now();
   const threads = [
     { id: "bg", title: "仅后台任务", backend: "codex", instanceId: "codex:local", cwd: "/w",
@@ -620,7 +979,7 @@ test("九态分层边界：后台任务/待定时发送属已消除层，外部�
       createdAt: now, updatedAt: now, hasUnreadTurn: false, status: { type: "idle" },
       priority: { attentionState: "idle", active: false } },
   ];
-  const h = createPrioritySidebarHarness({ prioritySort: "status", threads });
+  const h = await createPrioritySidebarHarness({ prioritySort: "status", threads });
   assert.deepEqual(h.priorityIdsRendered(), ["occ-unread", "side-err", "bg", "sched", "occ-idle", "current"]);
 
   // 当前选中会话收到实时审批请求 -> 重新激活升入待处理层最前面
@@ -653,9 +1012,9 @@ test("九态分层边界：后台任务/待定时发送属已消除层，外部�
     "current 切离结算后须位于已消除层，新激活的 bg 应排在待处理层最前面");
 });
 
-test("搜索与实例筛选只过滤视图不破坏完整演进序，且刷新冷启动保留已持久化的状态优先序", () => {
+test("搜索与实例筛选只过滤视图不破坏完整演进序，且刷新冷启动保留已持久化的状态优先序", async () => {
   const storage = memoryStorage();
-  const h1 = createPrioritySidebarHarness({ prioritySort: "status", localStorage: storage });
+  const h1 = await createPrioritySidebarHarness({ prioritySort: "status", localStorage: storage });
   assert.deepEqual(h1.priorityIdsRendered(), ["t2", "t3", "t4", "t6", "t1", "t5"]);
 
   // t2 消除（度过 3 秒防抖宽限），t5 重新激活 -> [t5, t3, t4, t6, t2, t1]
@@ -678,7 +1037,7 @@ test("搜索与实例筛选只过滤视图不破坏完整演进序，且刷新�
 
   // 模拟页面刷新冷启动：第 1 帧共享设置尚未就绪（默认回落 default），不得擦除 localStorage 中的状态优先序！
   const clonedThreads = structuredClone(h1.context.sidebar.recent);
-  const h2 = createPrioritySidebarHarness({
+  const h2 = await createPrioritySidebarHarness({
     prioritySort: "default",
     sharedReady: false,
     localStorage: storage,
@@ -705,7 +1064,7 @@ test("只读与离线禁用排序菜单项并拒绝改写，recovery-store 正�
   assert.equal(store.read("dev-1").prioritySort, "status", "非法值不得覆盖已保存的有效排序偏好");
 
   // 2) 只读态菜单项置灰并带明确说明
-  const ro = createPrioritySidebarHarness({ prioritySort: "default", readOnly: true });
+  const ro = await createPrioritySidebarHarness({ prioritySort: "default", readOnly: true });
   const roOpts = ro.document.getElementById("recent-priority-options").menuOptions;
   assert.equal(roOpts.every(o => o.disabled === true), true);
   assert.match(roOpts[2].accessibleLabel, /只读模式下不可修改/);
@@ -714,7 +1073,7 @@ test("只读与离线禁用排序菜单项并拒绝改写，recovery-store 正�
   assert.equal(ro.context.sidebarFilters.prioritySort, "default");
 
   // 3) 离线态菜单项置灰并带明确说明
-  const off = createPrioritySidebarHarness({ prioritySort: "default", connected: false });
+  const off = await createPrioritySidebarHarness({ prioritySort: "default", connected: false });
   const offOpts = off.document.getElementById("recent-priority-options").menuOptions;
   assert.equal(offOpts.every(o => o.disabled === true), true);
   assert.match(offOpts[2].accessibleLabel, /当前离线，暂不可修改/);
@@ -722,7 +1081,7 @@ test("只读与离线禁用排序菜单项并拒绝改写，recovery-store 正�
   assert.equal(off.savedPatches.length, 0);
 
   // 4) 共享设置尚未就绪或旧服务不支持时禁用菜单项并说明原因
-  const unready = createPrioritySidebarHarness({ prioritySort: "default", sharedReady: false });
+  const unready = await createPrioritySidebarHarness({ prioritySort: "default", sharedReady: false });
   unready.context.sharedSettingsState.error = "当前服务不支持共享设置，请更新服务后修改。";
   unready.context.renderSidebar();
   const unreadyOpts = unready.document.getElementById("recent-priority-options").menuOptions;
@@ -730,7 +1089,7 @@ test("只读与离线禁用排序菜单项并拒绝改写，recovery-store 正�
   assert.match(unreadyOpts[2].accessibleLabel, /当前服务不支持共享设置/);
 });
 
-test("第 1 轮审查回归（P0）：冷启动 sidebarSnapshot 剥离状态后首读前到达实时事件/请求不得覆写 localStorage 或挤压前置未消除会话", () => {
+test("第 1 轮审查回归（P0）：冷启动 sidebarSnapshot 剥离状态后首读前到达实时事件/请求不得覆写 localStorage 或挤压前置未消除会话", async () => {
   const storage = memoryStorage();
   const now = Date.now();
   const fullThreads = [
@@ -745,15 +1104,13 @@ test("第 1 轮审查回归（P0）：冷启动 sidebarSnapshot 剥离状态后�
       priority: { attentionState: "unread", active: false } },
   ];
   // 刷新前已处于状态优先并落盘 ["t1","t2","t3"] 且均为 pending
-  const before = createPrioritySidebarHarness({ prioritySort: "status", localStorage: storage, threads: structuredClone(fullThreads) });
+  const before = await createPrioritySidebarHarness({ prioritySort: "status", localStorage: storage, threads: structuredClone(fullThreads) });
   assert.deepEqual(before.priorityIdsRendered(), ["t1", "t2", "t3"]);
   const persistedBefore = [...storage.data.values()][0];
   assert.ok(persistedBefore);
 
   // 通过真实 sidebarSnapshot 生成冷启动剥离缓存（statusAuthoritative: false, statusUnverified: true）
-  const snapCtx = vm.createContext({});
-  vm.runInContext(sourceSection("function sidebarSnapshot(", "function clearReadViews("), snapCtx);
-  const coldSnapshot = snapCtx.sidebarSnapshot({
+  const coldSnapshot = realSidebarSnapshot({
     nativeBridge: "harness",
     recent: structuredClone(fullThreads).map(item => ({ ...item, hasActiveQueue: true })),
     pinnedThreads: [],
@@ -767,7 +1124,7 @@ test("第 1 轮审查回归（P0）：冷启动 sidebarSnapshot 剥离状态后�
   assert.equal(coldSnapshot.recent[0].hasActiveQueue, undefined, "冷启动剥离缓存必须同步剥离 hasActiveQueue");
 
   // 冷启动：sharedSettings 已就绪为 status，先渲染 coldSnapshot，随后在 loadSidebar 返回前 t3 收到 SSE 执行中
-  const cold = createPrioritySidebarHarness({
+  const cold = await createPrioritySidebarHarness({
     prioritySort: "status",
     sharedReady: true,
     localStorage: storage,
@@ -784,7 +1141,6 @@ test("第 1 轮审查回归（P0）：冷启动 sidebarSnapshot 剥离状态后�
   assert.equal([...storage.data.values()][0], persistedBefore, "statusAuthoritative=false 期间不得改写 localStorage");
 
   // 首读返回部分快照（complete=false），mergeIncompleteSidebar 仅刷新了 t3，t1/t2 仍带 statusUnverified
-  vm.runInContext(sourceSection("function mergeIncompleteSidebar(", "function forEachSidebarThread("), cold.context);
   const partialFresh = {
     nativeBridge: "harness",
     complete: false,
@@ -820,7 +1176,7 @@ test("第 1 轮审查回归（P0）：冷启动 sidebarSnapshot 剥离状态后�
 test("第 1 轮审查回归（P1）：共享设置瞬时失联不擦除持久化顺序、多标签页 storage 同步、以及在途快速连点/反向切换不丢序", async () => {
   // 1) 共享设置瞬时 ready=false（非权威回落 default）不得清空 localStorage 中已有演进顺序
   const storage = memoryStorage();
-  const h = createPrioritySidebarHarness({ prioritySort: "status", localStorage: storage });
+  const h = await createPrioritySidebarHarness({ prioritySort: "status", localStorage: storage });
   h.threadById("t2").hasUnreadTurn = false;
   h.threadById("t2").priority = { attentionState: "idle", active: false };
   h.threadById("t5").status = { type: "active" };
@@ -843,7 +1199,7 @@ test("第 1 轮审查回归（P1）：共享设置瞬时失联不擦除持久化
   assert.deepEqual(h.priorityIdsRendered(), ["t5", "t3", "t4", "t6", "t2", "t1"]);
 
   // 2) 多标签页同步：外部标签页改写或清空 localStorage 后，本页再次渲染能感知新序而不覆写旧内存态
-  const tabB = createPrioritySidebarHarness({
+  const tabB = await createPrioritySidebarHarness({
     prioritySort: "status",
     localStorage: storage,
     threads: structuredClone(h.context.sidebar.recent),
@@ -862,7 +1218,7 @@ test("第 1 轮审查回归（P1）：共享设置瞬时失联不擦除持久化
 
   // 3) 在途快速连点与反向切换竞态：双击同项去重，反向切换不丢单，置顶连点连续反转
   const pendingWrites = [];
-  const race = createPrioritySidebarHarness({ prioritySort: "default" });
+  const race = await createPrioritySidebarHarness({ prioritySort: "default" });
   race.context.saveSharedSettings = patch => new Promise(resolve => {
     pendingWrites.push({ patch: structuredClone(patch), resolve });
   });
@@ -925,8 +1281,8 @@ test("第 2 轮审查回归（P0）：多标签页双向 storage 事件严格只
     };
   }
 
-  const tabA = createPrioritySidebarHarness({ prioritySort: "status", localStorage: createBroadcastingStorage(0) });
-  const tabB = createPrioritySidebarHarness({
+  const tabA = await createPrioritySidebarHarness({ prioritySort: "status", localStorage: createBroadcastingStorage(0) });
+  const tabB = await createPrioritySidebarHarness({
     prioritySort: "status",
     localStorage: createBroadcastingStorage(1),
     threads: structuredClone(tabA.context.sidebar.recent),
@@ -971,7 +1327,7 @@ test("第 2 轮审查回归（P0）：多标签页双向 storage 事件严格只
 test("第 2 轮审查回归（P1/P2）：跨 epoch token 不碰撞、空缓存冷启动部分快照不误落盘、新增图标几何不重叠", async () => {
   // 1) pendingSidebarTargets 跨 epoch 迟到请求不得误清当前周期在途目标
   const writes = [];
-  const h = createPrioritySidebarHarness({ prioritySort: "default" });
+  const h = await createPrioritySidebarHarness({ prioritySort: "default" });
   h.context.sharedSettingsState.epoch = "epoch-1";
   h.context.saveSharedSettings = patch => new Promise(resolve => {
     writes.push({ patch: structuredClone(patch), resolve });
@@ -1014,9 +1370,7 @@ test("第 2 轮审查回归（P1/P2）：跨 epoch token 不碰撞、空缓存�
       createdAt: now - 1000, updatedAt: now - 1000, hasUnreadTurn: false, status: { type: "active" },
       priority: { attentionState: "active", active: true } },
   ];
-  const snapCtx = vm.createContext({});
-  vm.runInContext(sourceSection("function sidebarSnapshot(", "function clearReadViews("), snapCtx);
-  const coldSnap = snapCtx.sidebarSnapshot({
+  const coldSnap = realSidebarSnapshot({
     nativeBridge: "harness",
     recent: structuredClone(full),
     pinnedThreads: [],
@@ -1025,13 +1379,12 @@ test("第 2 轮审查回归（P1/P2）：跨 epoch token 不碰撞、空缓存�
     recentPriorityClearableIds: [],
     preferences: { mode: "list", chats: "updated_at", pinned: "manual", projects: "manual" },
   });
-  const cold = createPrioritySidebarHarness({
+  const cold = await createPrioritySidebarHarness({
     prioritySort: "status",
     sharedReady: true,
     localStorage: emptyStorage,
     sidebar: structuredClone(coldSnap),
   });
-  vm.runInContext(sourceSection("function mergeIncompleteSidebar(", "function forEachSidebarThread("), cold.context);
   assert.equal(emptyStorage.data.size, 0, "冷启动剥离缓存期间不得写入空本地缓存");
   // 部分首读仅核验了 t3，t1/t2 仍带 statusUnverified
   const partial = {
@@ -1072,7 +1425,7 @@ test("第 3 轮审查回归（P1/P2）：隐私模式 localStorage getter 抛错
     err.name = "SecurityError";
     throw err;
   };
-  const privDefault = createPrioritySidebarHarness({ prioritySort: "default", localStorageGetter: secErr });
+  const privDefault = await createPrioritySidebarHarness({ prioritySort: "default", localStorageGetter: secErr });
   assert.deepEqual(privDefault.priorityIdsRendered(), ["t1", "t2", "t3", "t4", "t5", "t6"]);
   await privDefault.document.getElementById("recent-priority-options")
     .menuOptions.find(o => o.value === "prioritySort:status").action();
@@ -1105,7 +1458,7 @@ test("第 3 轮审查回归（P1/P2）：隐私模式 localStorage getter 抛错
     },
     removeItem: key => quotaData.delete(key),
   };
-  const qh = createPrioritySidebarHarness({ prioritySort: "status", localStorage: quotaStorage });
+  const qh = await createPrioritySidebarHarness({ prioritySort: "status", localStorage: quotaStorage });
   assert.deepEqual(qh.priorityIdsRendered(), ["t2", "t3", "t4", "t6", "t1", "t5"]);
   const staleDiskValue = [...quotaData.values()][0];
   assert.ok(staleDiskValue);
@@ -1150,7 +1503,7 @@ test("第 3 轮审查回归（P1/P2）：隐私模式 localStorage getter 抛错
     createdAt: now - 2000, updatedAt: now - 2000, hasUnreadTurn: true, status: { type: "idle" },
     priority: { attentionState: "unread", active: false },
   };
-  const ph = createPrioritySidebarHarness({
+  const ph = await createPrioritySidebarHarness({
     prioritySort: "status",
     localStorage: partialStorage,
     sidebar: {
@@ -1198,7 +1551,7 @@ test("第 3 轮审查回归（P1/P2）：隐私模式 localStorage getter 抛错
     setItem: (key, value) => { pgWrites++; pgData.set(key, String(value)); },
     removeItem: key => { pgWrites++; pgData.delete(key); },
   };
-  const pg = createPrioritySidebarHarness({ prioritySort: "status", localStorage: pgStorage, useFakeClock: false });
+  const pg = await createPrioritySidebarHarness({ prioritySort: "status", localStorage: pgStorage, useFakeClock: false });
   pg.context.installSidebarPrioritySortSync();
   // 本地构造与磁盘不同的选中实时请求（如果误走权威写路径会立刻产生写盘）
   pg.context.selectedId = "t1";
@@ -1237,9 +1590,9 @@ test("第 3 轮审查回归（P1/P2）：隐私模式 localStorage getter 抛错
   assert.equal(pgWrites, writesBeforeMixed + 1, "混合本页权威刷新后松手应落盘最新权威状态");
 });
 
-test("焦点会话保位与切离缓冲：点进未读原地不掉位，续聊无缝衔接；切离无草稿 4 秒、有草稿 10 秒、切回或离开会话页准确切换", () => {
+test("焦点会话保位与切离缓冲：点进未读原地不掉位，续聊无缝衔接；切离无草稿 4 秒、有草稿 10 秒、切回或离开会话页准确切换", async () => {
   const storage = memoryStorage();
-  const h = createPrioritySidebarHarness({
+  const h = await createPrioritySidebarHarness({
     prioritySort: "status",
     localStorage: storage,
     recentPriorityClearableIds: ["t1", "t2", "t3", "t5"],
@@ -1331,8 +1684,8 @@ test("焦点会话保位与切离缓冲：点进未读原地不掉位，续聊�
     "离开主会话页后当前聚焦的已读空闲会话应在 4 秒后下沉");
 });
 
-test("排队消息处理保位：三端活跃队列 hasActiveQueue + 实时同步 + 3 秒毛刺防抖，且暂停/未知不保位", () => {
-  const h = createPrioritySidebarHarness({ prioritySort: "status" });
+test("排队消息处理保位：三端活跃队列 hasActiveQueue + 实时同步 + 3 秒毛刺防抖，且暂停/未知不保位", async () => {
+  const h = await createPrioritySidebarHarness({ prioritySort: "status" });
   h.context.sidebar.sideThreadParents = { "side-1": "t3" };
   assert.deepEqual(h.priorityIdsRendered(), ["t2", "t3", "t4", "t6", "t1", "t5"]);
 
@@ -1403,8 +1756,8 @@ test("排队消息处理保位：三端活跃队列 hasActiveQueue + 实时同�
   assert.deepEqual(h.priorityIdsRendered(), ["t2", "t4", "t6", "t3", "t1", "t5"]);
 });
 
-test("交互防误触：鼠标悬停优先事项区或侧栏弹层展开期间延后到期沉降，移出或关闭后立刻结算，且 touch 不卡死", () => {
-  const h = createPrioritySidebarHarness({ prioritySort: "status" });
+test("交互防误触：鼠标悬停优先事项区或侧栏弹层展开期间延后到期沉降，移出或关闭后立刻结算，且 touch 不卡死", async () => {
+  const h = await createPrioritySidebarHarness({ prioritySort: "status" });
   assert.deepEqual(h.priorityIdsRendered(), ["t2", "t3", "t4", "t6", "t1", "t5"]);
 
   const priorityBody = h.document.getElementById("sidebar-section-list%3Apriority");
@@ -1448,8 +1801,8 @@ test("交互防误触：鼠标悬停优先事项区或侧栏弹层展开期间�
     "侧栏菜单关闭后须自动结算已到期沉降项");
 });
 
-test("保护期同步锁定移出分组，正式下沉时若缺服务端清除资格则自动后台补拉解锁并去重 5 秒定时器", () => {
-  const h = createPrioritySidebarHarness({
+test("保护期同步锁定移出分组，正式下沉时若缺服务端清除资格则自动后台补拉解锁并去重 5 秒定时器", async () => {
+  const h = await createPrioritySidebarHarness({
     prioritySort: "status",
     recentPriorityClearableIds: [],
   });
@@ -1529,8 +1882,6 @@ test("三端统一 5 秒防重复刷新抑制与到期补拉（含 Codex readSta
   const clock = createFakeClock();
   const loadSidebarCalls = [];
   const sidebarRefreshes = [];
-  const sidebarReadRefreshSuppressions = new Set();
-  const sidebarDeferredReadRefreshIds = new Set();
   const mutateCalls = [];
   const makeThread = id => ({
     id, title: id, hasUnreadTurn: true, status: { type: "idle" },
@@ -1544,16 +1895,7 @@ test("三端统一 5 秒防重复刷新抑制与到期补拉（含 Codex readSta
     recentPriorityIds: ["codex-1", "claude-1", "agy-1"],
     recentPriorityClearableIds: [],
   };
-  const context = vm.createContext({
-    Set, Map, Array, Object, Number, String, JSON, Promise, Math,
-    Date: clock.Date,
-    setTimeout: clock.setTimeout,
-    clearTimeout: clock.clearTimeout,
-    document: { hidden: false },
-    session: { device: { id: "device-a", createdAtMs: 1 }, readOnly: false },
-    connected: true,
-    busy: false,
-    sending: false,
+  const mainState = {
     selectedId: "codex-1",
     thread: { id: "codex-1", hasUnreadTurn: true, requests: [] },
     historyInitialized: true,
@@ -1561,176 +1903,212 @@ test("三端统一 5 秒防重复刷新抑制与到期补拉（含 Codex readSta
     transcriptChecking: false,
     followMessages: true,
     messageVersion: 1,
-    sidebar,
-    readMarkRequests: new Map(),
-    sidebarReadRefreshSuppressions,
-    sidebarDeferredReadRefreshIds,
-    sidebarPriorityRefreshSuppressions: new Map(),
-    threadActionReadOnly: () => false,
-    threadDeletionLocked: () => false,
-    threadDeleted: () => false,
-    sessionMenu: { markSideThreadRead() {}, invalidate: () => false },
-    syncSideThreadUnread() {},
-    renderSidebar() {},
+  };
+  const hooks = {
     mutate: async (action, payload) => { mutateCalls.push({ action, payload }); return { ok: true }; },
     loadSidebar: async (cursor, opts) => { loadSidebarCalls.push({ cursor, opts }); },
-    scheduleSidebarRefresh: () => { sidebarRefreshes.push(clock.now()); },
-    scheduleRelatedMenuRefresh() {},
-    handleRemoteChannelEvent: () => false,
-    dispatchBusEvent() {},
-    ingestForThread: () => null,
-    receiveConversationNaming() {},
-    receiveCompactionLifecycle() {},
-    applySidebarThreadReadState: () => false,
-    applySidebarThreadStatus: () => false,
-    applySidebarThreadTitle: () => false,
-    applySidebarThreadStarted: () => false,
-    applySidebarThreadOutcome: () => false,
-    applySidebarThreadQueue: () => false,
-    normalizeDisplayedUserMessage: item => item,
-    normalizeDisplayedTurnItems: items => items,
-    privateInputScope: () => "scope-a",
-    nativeConnectionVersion: 1,
-    setNativeConnectionVersion() {},
-    receiveDiagnosticRequest() {},
-    retireScheduledMessageRead() {},
-    applyBlockingRequestsSnapshot() {},
-    invalidateBlockingRequests() {},
-    syncAsyncQuestionsInBlockingState() {},
-    blockingRequestState: { requests: [] },
-    rememberRemoteFastPreference() {},
-    rememberPermissionSelection() {},
-    refreshSkillCatalog: async () => {},
-    clearThreadInlineError() {},
-    applyAnchoredCompactionsToLiveStore() {},
-    ingestBackgroundThreadEvent() {},
-    pruneLiveStoreBranch() {},
-    markLiveThreadStale() {},
-    removeLiveThreadStore() {},
-    flushStreamPacer() {},
-    acceptedSendItem: () => null,
-    receiptActivityForThread: () => null,
-    receiptForPayload: () => null,
-    cancelPendingTranscriptPersist() {},
-    abortIdleMessageEdit() {},
-    applyMessageEditProgress() {},
-    clearCompletedLocalEditReverts() {},
-    consumeLocalEditRevertEcho: () => false,
-    editingMessage: null,
-    isLocalMessageEditInFlight: () => false,
-    markMessageEditApplied() {},
-    noteLocalEditReverted() {},
-    setEditingMessage() {},
-    settleLocalEditRevertAfterApply() {},
-    isSubagentItem: () => false,
-    clearSentMessageDisplays() {},
-    retiredSendPayloads: new Set(),
-    backendAvailable: () => true,
-    stream: { readyState: 1 },
-    EventSource: { OPEN: 1 },
-    withRecoveryErrorSilence: fn => fn(),
-    refreshConnectedSession: async () => {},
-    setConnection() {},
-    relatedMenuTimer: null,
-    relatedSessionView: null,
-    setRelatedMenuTimer() {},
-    retireNativeSideThreads: async () => {},
-    readScope: () => "scope-a",
-    threadDisplayKey: () => "k",
-    threadDisplays: new Map(),
-    rememberBackgroundThreadDisplay() {},
-    applyThreadDeletion() {},
-    requireAuthentication() {},
-    receiveSharedSettings() {},
-    resolvePending() {},
-    notice() {},
-    readCache: { invalidate() {} },
-    transcriptCache: { invalidate() {} },
-    sessionTools: null,
-  });
-  const eventsSource = moduleText("features/conversation/events.js");
-  const receiveStart = eventsSource.indexOf("function receive(event) {");
-  const receiveEnd = eventsSource.indexOf("function scheduleRelatedMenuRefresh(");
-  assert.ok(receiveStart >= 0 && receiveEnd > receiveStart, "无法定位 events.js 中的 receive 函数");
-  const receiveSource = eventsSource.slice(receiveStart, receiveEnd);
-  vm.runInContext([
-    sourceSection("function markSidebarThreadReadLocally(", "function sidebarAttentionState("),
-    sourceSection("async function markVisibleThreadRead("),
-    receiveSource,
-  ].join("\n"), context);
-
-  // 1) Codex / Claude / Antigravity 三端均在 5 秒窗口内抑制主会话已读刷新
-  for (const id of ["codex-1", "claude-1", "agy-1"]) {
-    context.selectedId = id;
-    context.thread = { id, hasUnreadTurn: true, requests: [] };
-    await context.markVisibleThreadRead(id, { opened: true });
-  }
-  assert.equal(mutateCalls.length, 3);
-
-  // 模拟三端后端广播：全部被 5 秒抑制，不触发 scheduleSidebarRefresh
-  context.receive({ method: "thread/readState/changed", params: { threadId: "codex-1", readState: { firstUnread: null } } });
-  context.receive({ method: "remote/sidebarChanged", params: { threadId: "codex-1", reason: "read" } });
-  context.receive({ method: "remote/sidebarChanged", params: { threadId: "claude-1", reason: "read" } });
-  context.receive({ method: "remote/sidebarChanged", params: { threadId: "agy-1", reason: "read" } });
-  assert.equal(sidebarRefreshes.length, 0, "三端主会话已读在 5 秒窗口内必须统一抑制 scheduleSidebarRefresh");
-  assert.deepEqual([...sidebarDeferredReadRefreshIds].sort(), ["agy-1", "claude-1", "codex-1"]);
-
-  // 侧边已读（reason: "sideRead"）及非纯已读的 readState 不被抑制
-  context.receive({ method: "remote/sidebarChanged", params: { threadId: "agy-1", reason: "sideRead" } });
-  assert.equal(sidebarRefreshes.length, 1, "侧边已读 reason=sideRead 必须照常触发侧栏刷新");
-  context.receive({ method: "thread/readState/changed", params: { threadId: "codex-1", readState: { firstUnread: "turn-2" } } });
-  assert.equal(sidebarRefreshes.length, 2, "新增未读的 readState 事件不得被误抑制");
-
-  // 2) 非优先事项会话满 5 秒后不触发冗余 loadSidebar
-  context.selectedId = "non-priority-1";
-  context.thread = { id: "non-priority-1", hasUnreadTurn: true, requests: [] };
-  await context.markVisibleThreadRead("non-priority-1", { opened: true });
-  context.receive({ method: "remote/sidebarChanged", params: { threadId: "non-priority-1", reason: "read" } });
-  assert.equal(sidebarRefreshes.length, 2);
-
-  // 3) 4999ms 仍未到期；满 5000ms 时优先事项会话自动后台补拉（模拟第一次补拉后服务端已返回三者清除资格，后续到期不再重复拉）
-  clock.advance(4_999);
-  assert.equal(loadSidebarCalls.length, 0);
-  context.loadSidebar = async (cursor, opts) => {
-    loadSidebarCalls.push({ cursor, opts });
-    sidebar.recentPriorityClearableIds = ["codex-1", "claude-1", "agy-1"];
   };
-  clock.advance(1);
-  assert.equal(loadSidebarCalls.length, 1, "5 秒防重复刷新到期后应自动后台补拉一次侧栏同步清除资格");
-  assert.deepEqual(JSON.parse(JSON.stringify(loadSidebarCalls[0])), { cursor: null, opts: { fresh: true, resourcePriority: "background" } });
-  assert.equal(sidebarReadRefreshSuppressions.size, 0);
-  assert.equal(sidebarDeferredReadRefreshIds.size, 0);
 
-  // 4) 在途 markRead 期间到达 turn/started：立即清除抑制与 _tokens，后续回执返回不得把已执行会话写回待补拉或触发 5 秒补拉
-  let resolveSlowRead;
-  context.mutate = () => new Promise(resolve => { resolveSlowRead = resolve; });
-  sidebar.recent[0].hasUnreadTurn = true;
-  sidebar.recent[0].priority = { attentionState: "unread", active: false };
-  sidebar.recentPriorityClearableIds = [];
-  context.selectedId = "codex-1";
-  context.thread = { id: "codex-1", hasUnreadTurn: true, requests: [] };
-  const slowReadPromise = context.markVisibleThreadRead("codex-1", { opened: true });
-  context.receive({ method: "turn/started", params: { threadId: "codex-1", turn: { id: "turn-new" } } });
-  assert.equal(sidebarReadRefreshSuppressions.has("codex-1"), false);
-  assert.equal(sidebarReadRefreshSuppressions._tokens?.has("codex-1"), false,
-    "turn/started 必须同时清除 _tokens，防止在途 markRead 回执误写回待补拉集合");
-  resolveSlowRead({ ok: true });
-  await slowReadPromise;
-  assert.equal(sidebarDeferredReadRefreshIds.has("codex-1"), false,
-    "已被 turn/started 取消抑制的在途 markRead 回执不得再写入 sidebarDeferredReadRefreshIds");
-  clock.advance(5_000);
-  assert.equal(loadSidebarCalls.length, 1, "已被取消的 5 秒定时器不得触发多余 loadSidebar");
+  await withHarnessMocks(
+    {
+      "ui/dom.js": { $: () => null },
+      "ui/notice.js": { notice() {} },
+      "channels.js": { handleRemoteChannelEvent: () => false },
+      "diagnostics.js": { receiveDiagnosticRequest() {} },
+      "markdown.js": { stripGoalSentinelForDisplay: t => String(t || "") },
+      "skill-path.js": { COMMAND_SKILL_NAME_RE: /^$/, canonicalSkillPathKey: p => p, resolveMessageSkillPath: () => "" },
+      "core/actions.js": {
+        loadPaneSkillChoices: async () => {},
+        loadSidebar: (cursor, opts) => hooks.loadSidebar(cursor, opts),
+        loadSkillChoices: async () => {},
+        mutate: (action, payload) => hooks.mutate(action, payload),
+        receiveSharedSettings() {},
+        renderSidebar() {},
+        requireAuthentication() {},
+        resolvePending() {},
+      },
+      "core/pane-registry.js": {
+        dispatchToSubscribedPanes() {},
+        getMainConversationPane: () => null,
+        getSubscribedConversationPanes: () => [],
+        readMainSessionState: () => mainState,
+      },
+      "core/stores.js": {
+        readCache: { invalidate() {} },
+        transcriptCache: { invalidate() {} },
+      },
+      "features/approval-requests.js": {
+        applyBlockingRequestsSnapshot() {},
+        invalidateBlockingRequests() {},
+        syncAsyncQuestionsInBlockingState() {},
+      },
+      "features/approval-state.js": { blockingRequestState: { requests: [] } },
+      "features/composer/composer-rules.js": { resolveSessionSkillList: () => [] },
+      "features/composer/model-catalog.js": { rememberRemoteFastPreference() {} },
+      "features/composer/options-state.js": { rememberPermissionSelection() {} },
+      "features/composer/prompt-editor.js": { skillVisibleName: s => s?.name || "" },
+      "features/composer/scheduled-message.js": { retireScheduledMessageRead() {} },
+      "features/composer/send-state.js": { sending: false },
+      "features/composer/skill-catalog.js": {
+        globalSkillChoices: [], messageSkillLoadScope: null, setMessageSkillLoadScope() {},
+        skillCatalogUsable: () => false, skillCatalogs: new Map(), skillChoices: [],
+        skillScope: () => "scope-a", skillScopeKey: () => "scope-a",
+      },
+      "features/composer/skill-context.js": { resolveSkillTargetContext: () => ({}) },
+      "features/composer/skills.js": { refreshSkillCatalog: async () => {} },
+      "features/conversation/compaction.js": { receiveCompactionLifecycle() {} },
+      "features/conversation/event-sync.js": { scheduleSidebarRefresh: () => { sidebarRefreshes.push(clock.now()); } },
+      "features/conversation/history-state.js": {
+        clearThreadInlineError() {},
+        normalizeDisplayedTurnItems: items => items,
+        normalizeDisplayedUserMessage: item => item,
+        setRecentHistoryPage() {},
+      },
+      "features/conversation/live-ingest.js": {
+        applyAnchoredCompactionsToLiveStore() {},
+        ingestBackgroundThreadEvent() {},
+        pruneLiveStoreBranch() {},
+      },
+      "features/conversation/live-store.js": { markLiveThreadStale() {}, removeLiveThreadStore() {} },
+      "features/conversation/pending-state.js": { acceptedSendItem: () => null },
+      "features/conversation/receipt-context.js": { receiptActivityForThread: () => null },
+      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
+      "features/conversation/stream-pacer.js": { flushStreamPacer() {} },
+      "features/conversation/transcript.js": { cancelPendingTranscriptPersist() {} },
+      "features/messages/message-edit.js": {
+        abortIdleMessageEdit() {}, applyMessageEditProgress() {}, clearCompletedLocalEditReverts() {},
+        consumeLocalEditRevertEcho: () => false, editingMessage: null, isLocalMessageEditInFlight: () => false,
+        markMessageEditApplied() {}, noteLocalEditReverted() {}, setEditingMessage() {},
+        settleLocalEditRevertAfterApply() {},
+      },
+      "features/messages/subagents.js": { isSubagentItem: () => false },
+      "features/queue/sent-display.js": { clearSentMessageDisplays() {}, retiredSendPayloads: new Set() },
+      "features/quotes/model.js": { extractEditableQuotesFromItem: () => [], formatQuotesForCopy: () => "" },
+      "features/session/capabilities.js": {
+        antigravityThreadId: id => String(id || "").startsWith("agy-"),
+        backendAvailable: () => true,
+        backendConnected: () => true,
+        claudeThreadId: id => String(id || "").startsWith("claude-"),
+        isAntigravity: () => false,
+        isClaude: () => false,
+        privateInputScope: () => "scope-a",
+        threadActionReadOnly: () => false,
+      },
+      "features/session/connection-state.js": { stream: { readyState: 1 }, withRecoveryErrorSilence: fn => fn() },
+      "features/session/connection.js": { refreshConnectedSession: async () => {}, setConnection() {} },
+      "features/session/related-state.js": {
+        relatedMenuTimer: null, relatedSessionView: null, setRelatedMenuTimer() {}, syncSideThreadUnread() {},
+      },
+      "features/session/related.js": { retireNativeSideThreads: async () => {} },
+      "features/session/thread-cache.js": {
+        readScope: () => "scope-a", threadDisplayKey: () => "k", threadDisplays: new Map(),
+      },
+      "features/session/thread-display.js": { rememberBackgroundThreadDisplay() {} },
+      "features/settings/conversation-naming.js": { receiveConversationNaming() {} },
+      "features/shell-state.js": {
+        sessionMenu: { markSideThreadRead() {}, invalidate: () => false },
+        sessionTools: null,
+      },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
+      "features/sidebar/thread-deletion.js": { applyThreadDeletion() {} },
+    },
+    async loader => {
+      const [stateMod, listStateMod, userContentMod, eventsMod] = await Promise.all([
+        loader.importModule("core/state.js"),
+        loader.importModule("features/sidebar/list-state.js"),
+        loader.importModule("features/messages/user-content.js"),
+        loader.importModule("features/conversation/events.js"),
+      ]);
+      stateMod.setSession({ device: { id: "device-a", createdAtMs: 1 }, readOnly: false });
+      stateMod.setConnected(true);
+      stateMod.setBusy(false);
+      stateMod.setNativeConnectionVersion(1);
+      stateMod.setSidebar(sidebar);
+      const { sidebarReadRefreshSuppressions, sidebarDeferredReadRefreshIds } = listStateMod;
 
-  // 5) 侧边会话 markVisibleThreadRead 保留 sidebarReadRefreshSuppressions（护 related.js 防蓝点闪回），但不登记主会话待补拉
-  context.mutate = async () => ({ ok: true });
-  sidebar.unreadSideThreads = [{ id: "side-1", parentThreadId: "codex-1" }];
-  context.selectedId = "side-1";
-  context.thread = { id: "side-1", viewKind: "side", hasUnreadTurn: true, requests: [] };
-  await context.markVisibleThreadRead("side-1", { opened: true });
-  assert.equal(sidebarReadRefreshSuppressions.has("side-1"), true);
-  assert.equal(sidebarDeferredReadRefreshIds.has("side-1"), false, "侧边会话不得登记进主会话待补拉集合");
-  clock.advance(5_000);
-  assert.equal(loadSidebarCalls.length, 1);
+      // 1) Codex / Claude / Antigravity 三端均在 5 秒窗口内抑制主会话已读刷新
+      for (const id of ["codex-1", "claude-1", "agy-1"]) {
+        mainState.selectedId = id;
+        mainState.thread = { id, hasUnreadTurn: true, requests: [] };
+        await userContentMod.markVisibleThreadRead(id, { opened: true });
+      }
+      assert.equal(mutateCalls.length, 3);
+
+      // 模拟三端后端广播：全部被 5 秒抑制，不触发 scheduleSidebarRefresh
+      eventsMod.receive({ method: "thread/readState/changed", params: { threadId: "codex-1", readState: { firstUnread: null } } });
+      eventsMod.receive({ method: "remote/sidebarChanged", params: { threadId: "codex-1", reason: "read" } });
+      eventsMod.receive({ method: "remote/sidebarChanged", params: { threadId: "claude-1", reason: "read" } });
+      eventsMod.receive({ method: "remote/sidebarChanged", params: { threadId: "agy-1", reason: "read" } });
+      assert.equal(sidebarRefreshes.length, 0, "三端主会话已读在 5 秒窗口内必须统一抑制 scheduleSidebarRefresh");
+      assert.deepEqual([...sidebarDeferredReadRefreshIds].sort(), ["agy-1", "claude-1", "codex-1"]);
+
+      // 侧边已读（reason: "sideRead"）及非纯已读的 readState 不被抑制
+      eventsMod.receive({ method: "remote/sidebarChanged", params: { threadId: "agy-1", reason: "sideRead" } });
+      assert.equal(sidebarRefreshes.length, 1, "侧边已读 reason=sideRead 必须照常触发侧栏刷新");
+      eventsMod.receive({ method: "thread/readState/changed", params: { threadId: "codex-1", readState: { firstUnread: "turn-2" } } });
+      assert.equal(sidebarRefreshes.length, 2, "新增未读的 readState 事件不得被误抑制");
+
+      // 2) 非优先事项会话满 5 秒后不触发冗余 loadSidebar
+      mainState.selectedId = "non-priority-1";
+      mainState.thread = { id: "non-priority-1", hasUnreadTurn: true, requests: [] };
+      await userContentMod.markVisibleThreadRead("non-priority-1", { opened: true });
+      eventsMod.receive({ method: "remote/sidebarChanged", params: { threadId: "non-priority-1", reason: "read" } });
+      assert.equal(sidebarRefreshes.length, 2);
+
+      // 3) 4999ms 仍未到期；满 5000ms 时优先事项会话自动后台补拉（模拟第一次补拉后服务端已返回三者清除资格，后续到期不再重复拉）
+      clock.advance(4_999);
+      assert.equal(loadSidebarCalls.length, 0);
+      hooks.loadSidebar = async (cursor, opts) => {
+        loadSidebarCalls.push({ cursor, opts });
+        sidebar.recentPriorityClearableIds = ["codex-1", "claude-1", "agy-1"];
+      };
+      clock.advance(1);
+      assert.equal(loadSidebarCalls.length, 1, "5 秒防重复刷新到期后应自动后台补拉一次侧栏同步清除资格");
+      assert.deepEqual(JSON.parse(JSON.stringify(loadSidebarCalls[0])), { cursor: null, opts: { fresh: true, resourcePriority: "background" } });
+      assert.equal(sidebarReadRefreshSuppressions.size, 0);
+      assert.equal(sidebarDeferredReadRefreshIds.size, 0);
+
+      // 4) 在途 markRead 期间到达 turn/started：立即清除抑制与 _tokens，后续回执返回不得把已执行会话写回待补拉或触发 5 秒补拉
+      let resolveSlowRead;
+      hooks.mutate = () => new Promise(resolve => { resolveSlowRead = resolve; });
+      sidebar.recent[0].hasUnreadTurn = true;
+      sidebar.recent[0].priority = { attentionState: "unread", active: false };
+      sidebar.recentPriorityClearableIds = [];
+      mainState.selectedId = "codex-1";
+      mainState.thread = { id: "codex-1", hasUnreadTurn: true, requests: [] };
+      const slowReadPromise = userContentMod.markVisibleThreadRead("codex-1", { opened: true });
+      eventsMod.receive({ method: "turn/started", params: { threadId: "codex-1", turn: { id: "turn-new" } } });
+      assert.equal(sidebarReadRefreshSuppressions.has("codex-1"), false);
+      assert.equal(sidebarReadRefreshSuppressions._tokens?.has("codex-1"), false,
+        "turn/started 必须同时清除 _tokens，防止在途 markRead 回执误写回待补拉集合");
+      resolveSlowRead({ ok: true });
+      await slowReadPromise;
+      assert.equal(sidebarDeferredReadRefreshIds.has("codex-1"), false,
+        "已被 turn/started 取消抑制的在途 markRead 回执不得再写入 sidebarDeferredReadRefreshIds");
+      clock.advance(5_000);
+      assert.equal(loadSidebarCalls.length, 1, "已被取消的 5 秒定时器不得触发多余 loadSidebar");
+
+      // 5) 侧边会话 markVisibleThreadRead 保留 sidebarReadRefreshSuppressions（护 related.js 防蓝点闪回），但不登记主会话待补拉
+      hooks.mutate = async () => ({ ok: true });
+      sidebar.unreadSideThreads = [{ id: "side-1", parentThreadId: "codex-1" }];
+      mainState.selectedId = "side-1";
+      mainState.thread = { id: "side-1", viewKind: "side", hasUnreadTurn: true, requests: [] };
+      await userContentMod.markVisibleThreadRead("side-1", { opened: true });
+      assert.equal(sidebarReadRefreshSuppressions.has("side-1"), true);
+      assert.equal(sidebarDeferredReadRefreshIds.has("side-1"), false, "侧边会话不得登记进主会话待补拉集合");
+      clock.advance(5_000);
+      assert.equal(loadSidebarCalls.length, 1);
+    },
+    {
+      globals: {
+        Date: clock.Date,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout,
+        document: { hidden: false },
+        EventSource: { OPEN: 1 },
+      },
+    }
+  );
 });
 
 test("loadSidebar 在并发 recentPriorityClearableComplete=false 时保留同代次已确认资格并执行有界延迟重试", async () => {
@@ -1768,168 +2146,190 @@ test("loadSidebar 在并发 recentPriorityClearableComplete=false 时保留同�
     },
   ];
   let apiCalls = 0;
-  let sidebarState = {
-    recent: [
-      { id: "t1", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
-      { id: "t2", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
-    ],
-    pinnedThreads: [], projects: [], unreadSideThreads: [],
-    recentPriorityIds: ["t1", "t2"], recentPriorityClearableIds: ["t1", "t2"],
-    recentPriorityClearableComplete: true, priorityEpoch: "ep-1", priorityRevision: 9,
-  };
-  const sidebarClearableRetryState = { timer: null, attempts: 0 };
-  const sidebarDeferredReadRefreshIds = new Set(["t1", "t2"]);
-  const context = vm.createContext({
-    Set, Map, Array, Object, Number, String, JSON, Promise, Math, AbortController,
-    Date: clock.Date,
-    setTimeout: clock.setTimeout,
-    clearTimeout: clock.clearTimeout,
-    clearTimeoutFn: clock.clearTimeout,
-    pageLeaving: false,
-    document: { hidden: false },
-    foregroundReadGeneration: 1,
-    session: { device: { id: "dev-1" } },
-    sidebar: sidebarState,
-    setSidebar: next => { sidebarState = next; context.sidebar = next; },
-    sidebarRequest: null,
-    setSidebarRequest: req => { context.sidebarRequest = req; },
-    sidebarVersion: 1,
-    setSidebarVersion: v => (context.sidebarVersion = v),
-    sidebarFilterDeviceId: "dev-1",
-    setSidebarFilterDeviceId: v => (context.sidebarFilterDeviceId = v),
-    sidebarReadRefreshSuppressions: new Set(),
-    sidebarDeferredReadRefreshIds,
-    sidebarClearableRetryState,
-    cancelSidebarClearableRetry: () => {
-      if (sidebarClearableRetryState.timer != null) {
-        clock.clearTimeout(sidebarClearableRetryState.timer);
-        sidebarClearableRetryState.timer = null;
-      }
-      sidebarClearableRetryState.attempts = 0;
-    },
-    sidebarPriorityRefreshSuppressions: new Map(),
-    sidebarSideActiveQueues: new Map(),
-    projectVisibleThreadCounts: new Map(),
-    collapsedSidebarSections: new Set(),
-    restoreSidebarPreferences() {},
-    promoteReadPriority() {},
-    enabledInstanceIds: () => ["codex:local", "claude:local", "antigravity:local"],
+  const hooks = {
     api: async () => apiResponses[Math.min(apiCalls++, apiResponses.length - 1)],
-    markSidebarThreadReadLocally: () => false,
-    filterDeletedSidebar() {},
-    filterSideThreadSidebar() {},
-    mergeIncompleteSidebar: (_prev, cur) => cur,
-    cacheDisplayData() {},
-    sidebarSnapshot: v => v,
-    renderSidebar() {},
-    readMainSessionState: () => ({ selectedId: null, thread: null }),
-    reconcileSelectedThread() {},
-    isActiveThread: () => false,
-    markVisibleThreadRead: async () => {},
-    notice() {},
-    refreshClientUnreadBadge: async () => {},
-  });
-  const listSource = moduleText("features/sidebar/list.js");
-  const loadStart = listSource.includes("function sameSidebarValue(")
-    ? "function sameSidebarValue("
-    : "async function loadSidebar(";
-  vm.runInContext([
-    sourceSection("function sidebarAttentionState("),
-    sourceSection("function isRecentPriorityPendingState(", "function reconcileRecentPriorityStatusState("),
-    sourceSection(loadStart, "function captureSidebarPopup("),
-  ].join("\n"), context);
-
-  await context.loadSidebar(null, { fresh: true });
-  assert.equal(apiCalls, 2, "首次撞车后应立即执行 1 次重试");
-  assert.deepEqual(Array.from(sidebarState.recentPriorityClearableIds), ["t1"],
-    "不完整响应期间应保留同代次仍空闲的 t1 旧资格，并剔除已重入执行中的 t2");
-  assert.equal(sidebarState.recentPriorityClearableComplete, false);
-  assert.equal(sidebarClearableRetryState.attempts, 1, "立即重试仍不完整后应排程第 1 档 600ms 延迟重试");
-
-  const flushMicrotasks = async () => {
-    for (let i = 0; i < 8; i++) await Promise.resolve();
   };
-  clock.advance(599);
-  assert.equal(apiCalls, 2);
-  clock.advance(1);
-  await flushMicrotasks();
-  assert.equal(apiCalls, 3, "满 600ms 后延迟退避重试应触发并拉回完整可清除名单");
-  assert.equal(sidebarState.recentPriorityClearableComplete, true);
-  assert.deepEqual(Array.from(sidebarState.recentPriorityClearableIds), ["t1", "t2"]);
-  assert.equal(sidebarClearableRetryState.attempts, 0, "拿到完整名单后应归零重试计数");
-  assert.equal(sidebarDeferredReadRefreshIds.size, 0, "拿到完整清除资格后应同步清理待补拉集合");
 
-  // 2) 未核验状态（statusUnverified / requestsKnown=false / Codex sideThreadsComplete=false）不得误保留旧清除资格，
-  //    且 3 档退避 [600, 1500, 3000]ms 耗尽后停止重试；后续外部新调用 loadSidebar 须重置计数重新获得自愈能力。
-  sidebarState = {
-    recent: [
-      { id: "codex-ok", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
-      { id: "codex-unverified", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
-      { id: "codex-req-unknown", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
-      { id: "claude-ok", backend: "claude", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
-    ],
-    pinnedThreads: [], projects: [], unreadSideThreads: [],
-    recentPriorityIds: ["codex-ok", "codex-unverified", "codex-req-unknown", "claude-ok"],
-    recentPriorityClearableIds: ["codex-ok", "codex-unverified", "codex-req-unknown", "claude-ok"],
-    recentPriorityClearableComplete: true, priorityEpoch: "ep-2", priorityRevision: 1,
-  };
-  context.sidebar = sidebarState;
-  let alwaysIncomplete = true;
-  let rev = 2;
-  context.api = async () => {
-    apiCalls++;
-    return {
-      recent: [
-        { id: "codex-ok", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
-        { id: "codex-unverified", backend: "codex", statusUnverified: true, hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
-        { id: "codex-req-unknown", backend: "codex", requestsKnown: false, hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
-        { id: "claude-ok", backend: "claude", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
-      ],
-      pinnedThreads: [], projects: [], unreadSideThreads: [],
-      sideThreadsComplete: false,
-      recentPriorityIds: ["codex-ok", "codex-unverified", "codex-req-unknown", "claude-ok"],
-      recentPriorityClearableIds: alwaysIncomplete ? [] : ["codex-ok", "claude-ok"],
-      recentPriorityClearableComplete: !alwaysIncomplete,
-      priorityEpoch: "ep-2", priorityRevision: rev++,
-    };
-  };
-  const baseCalls = apiCalls;
-  await context.loadSidebar(null, { fresh: true });
-  assert.equal(apiCalls, baseCalls + 2, "首次 + 立即单次重试共 2 次");
-  assert.deepEqual(Array.from(sidebarState.recentPriorityClearableIds), ["claude-ok"],
-    "sideThreadsComplete=false 时仅保留不受 Codex 侧边影响的 claude-ok，排除 codex-ok、statusUnverified 与 requestsKnown=false");
-  assert.equal(sidebarClearableRetryState.attempts, 1);
+  await withHarnessMocks(
+    {
+      "ui/dom.js": { $: () => null, button: () => ({}), element: () => ({}) },
+      "ui/clipboard.js": { copyText: async () => {} },
+      "ui/icons.js": { icon: () => ({}) },
+      "ui/notice.js": { notice() {} },
+      "ui/popup.js": { activePopup: null, closePopup() {}, fitPopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
+      "ui/select.js": { setSelectOptions() {} },
+      "core/actions.js": { mutate: async () => {}, reloadThread: async () => {}, selectThread: async () => {} },
+      "core/pane-registry.js": {
+        getMainConversationPane: () => null,
+        getMainPaneRef: () => null,
+        readMainSessionState: () => ({ selectedId: null, thread: null }),
+      },
+      "core/util.js": { randomId: () => "id-1" },
+      "features/api.js": { api: (...args) => hooks.api(...args), promoteReadPriority() {} },
+      "features/appearance/theme.js": { appearance: { projectThreadLimit: 5 } },
+      "features/composer/creation-state.js": { newChatProjectOptions: () => [] },
+      "features/composer/drafts.js": { threadHasUnsentDraft: () => false },
+      "features/composer/new-chat.js": { changeCreationProject() {} },
+      "features/conversation/selection-state.js": { selectionController: { isCurrent: () => true } },
+      "features/conversation/selection.js": { startNewChat() {} },
+      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
+      "features/session/capabilities.js": {
+        antigravityThreadId: id => String(id || "").startsWith("agy-"),
+        anyBackendConnected: () => true,
+        claudeThreadId: id => String(id || "").startsWith("claude-"),
+        isActiveThread: () => false,
+        privateInputScope: () => "dev-1",
+      },
+      "features/session/connection-state.js": {
+        foregroundReadGeneration: 1,
+        initialAuthenticationRequired: false,
+        recordRuntimeDiagnostic() {},
+      },
+      "features/session/instances.js": { enabledInstanceIds: () => ["codex:local", "claude:local", "antigravity:local"] },
+      "features/session/open-in.js": { applicationIcon: () => ({}), projectOpenInExplorer: () => null, threadOpenInMenu: () => [] },
+      "features/session/related-state.js": { relatedSessionView: null, syncSideThreadUnread() {} },
+      "features/session/thread-cache.js": { cacheDisplayData() {}, sidebarSnapshot: v => v },
+      "features/settings/shared-state.js": { sharedSettingsState: { ready: false, settings: { sidebar: {} } } },
+      "features/sidebar/actions.js": {
+        bindSidebarRowMenu() {}, changeSidebar: async () => {}, filterSideThreadSidebar() {},
+        hasPendingRecentPrioritySort: () => false, independentThreadWindowAvailable: () => false,
+        openIndependentThreadWindow() {}, renameSidebarThread: async () => {}, restoreSidebarPreferences() {},
+        rowMenu: () => ({}), setLazyRowMenuOptions() {}, setRecentPrioritySort: async () => {},
+        sidebarBusy: false, sidebarFilters: {}, toggleRecentPinnedVisible: async () => {},
+      },
+      "features/sidebar/deletion-state.js": {
+        filterDeletedSidebar() {}, threadDeletionChecks: new Set(), threadDeletionKey: id => id, threadDeletions: new Map(),
+      },
+      "features/sidebar/filters.js": { projectTypeVisible: () => true, renderSessionFilter() {}, sessionTypeVisible: () => true },
+      "features/sidebar/selected-thread-reconcile.js": { createSelectedThreadReconciler: () => () => {} },
+      "features/sidebar/thread-deletion.js": {
+        checkThreadDeletion: async () => {}, deleteSidebarThread: async () => {}, threadDeletionConflict: () => false,
+      },
+      "session-id-copy.js": { copySessionId: async () => {}, formatSessionIdForCopy: id => id },
+    },
+    async loader => {
+      const [stateMod, listStateMod, listMod] = await Promise.all([
+        loader.importModule("core/state.js"),
+        loader.importModule("features/sidebar/list-state.js"),
+        loader.importModule("features/sidebar/list.js"),
+      ]);
+      stateMod.setSession({ device: { id: "dev-1" } });
+      stateMod.setPageLeaving(false);
+      stateMod.setSidebar({
+        recent: [
+          { id: "t1", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+          { id: "t2", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+        ],
+        pinnedThreads: [], projects: [], unreadSideThreads: [],
+        recentPriorityIds: ["t1", "t2"], recentPriorityClearableIds: ["t1", "t2"],
+        recentPriorityClearableComplete: true, priorityEpoch: "ep-1", priorityRevision: 9,
+      });
+      listStateMod.setSidebarVersion(1);
+      listStateMod.setSidebarFilterDeviceId("dev-1");
+      listStateMod.sidebarDeferredReadRefreshIds.add("t1");
+      listStateMod.sidebarDeferredReadRefreshIds.add("t2");
+      const { sidebarClearableRetryState, sidebarDeferredReadRefreshIds } = listStateMod;
 
-  // 走完 600ms / 1500ms / 3000ms 三档退避并耗尽停止（每档含首读 + 立即单次重试 = 2 次请求）
-  clock.advance(600); await flushMicrotasks();
-  assert.equal(sidebarClearableRetryState.attempts, 2);
-  clock.advance(1_500); await flushMicrotasks();
-  assert.equal(sidebarClearableRetryState.attempts, 3);
-  clock.advance(3_000); await flushMicrotasks();
-  const exhaustedCalls = apiCalls;
-  clock.advance(10_000); await flushMicrotasks();
-  assert.equal(apiCalls, exhaustedCalls, "3 档退避耗尽后必须停止，不得无限循环请求");
+      await listMod.loadSidebar(null, { fresh: true });
+      assert.equal(apiCalls, 2, "首次撞车后应立即执行 1 次重试");
+      assert.deepEqual(Array.from(stateMod.sidebar.recentPriorityClearableIds), ["t1"],
+        "不完整响应期间应保留同代次仍空闲的 t1 旧资格，并剔除已重入执行中的 t2");
+      assert.equal(stateMod.sidebar.recentPriorityClearableComplete, false);
+      assert.equal(sidebarClearableRetryState.attempts, 1, "立即重试仍不完整后应排程第 1 档 600ms 延迟重试");
 
-  // 随后外部发起一次新 loadSidebar（先仍不完整 2 次，再在第 1 档 600ms 退避时恢复完整）
-  let externalRound = 0;
-  context.api = async () => {
-    apiCalls++;
-    externalRound++;
-    const complete = externalRound >= 3;
-    return {
-      recent: [{ id: "claude-ok", backend: "claude", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } }],
-      pinnedThreads: [], projects: [], unreadSideThreads: [],
-      recentPriorityIds: ["claude-ok"],
-      recentPriorityClearableIds: complete ? ["claude-ok"] : [],
-      recentPriorityClearableComplete: complete,
-      priorityEpoch: "ep-2", priorityRevision: rev++,
-    };
-  };
-  await context.loadSidebar(null, { fresh: true });
-  assert.equal(sidebarClearableRetryState.attempts, 1, "外部新发起 loadSidebar 须重置已耗尽的退避计数并重新排程 600ms 自愈");
-  clock.advance(600); await flushMicrotasks();
-  assert.equal(sidebarState.recentPriorityClearableComplete, true);
-  assert.equal(sidebarClearableRetryState.attempts, 0);
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+      };
+      clock.advance(599);
+      assert.equal(apiCalls, 2);
+      clock.advance(1);
+      await flushMicrotasks();
+      assert.equal(apiCalls, 3, "满 600ms 后延迟退避重试应触发并拉回完整可清除名单");
+      assert.equal(stateMod.sidebar.recentPriorityClearableComplete, true);
+      assert.deepEqual(Array.from(stateMod.sidebar.recentPriorityClearableIds), ["t1", "t2"]);
+      assert.equal(sidebarClearableRetryState.attempts, 0, "拿到完整名单后应归零重试计数");
+      assert.equal(sidebarDeferredReadRefreshIds.size, 0, "拿到完整清除资格后应同步清理待补拉集合");
+
+      // 2) 未核验状态（statusUnverified / requestsKnown=false / Codex sideThreadsComplete=false）不得误保留旧清除资格，
+      //    且 3 档退避 [600, 1500, 3000]ms 耗尽后停止重试；后续外部新调用 loadSidebar 须重置计数重新获得自愈能力。
+      stateMod.setSidebar({
+        recent: [
+          { id: "codex-ok", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+          { id: "codex-unverified", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+          { id: "codex-req-unknown", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+          { id: "claude-ok", backend: "claude", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+        ],
+        pinnedThreads: [], projects: [], unreadSideThreads: [],
+        recentPriorityIds: ["codex-ok", "codex-unverified", "codex-req-unknown", "claude-ok"],
+        recentPriorityClearableIds: ["codex-ok", "codex-unverified", "codex-req-unknown", "claude-ok"],
+        recentPriorityClearableComplete: true, priorityEpoch: "ep-2", priorityRevision: 1,
+      });
+      let alwaysIncomplete = true;
+      let rev = 2;
+      hooks.api = async () => {
+        apiCalls++;
+        return {
+          recent: [
+            { id: "codex-ok", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+            { id: "codex-unverified", backend: "codex", statusUnverified: true, hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+            { id: "codex-req-unknown", backend: "codex", requestsKnown: false, hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+            { id: "claude-ok", backend: "claude", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+          ],
+          pinnedThreads: [], projects: [], unreadSideThreads: [],
+          sideThreadsComplete: false,
+          recentPriorityIds: ["codex-ok", "codex-unverified", "codex-req-unknown", "claude-ok"],
+          recentPriorityClearableIds: alwaysIncomplete ? [] : ["codex-ok", "claude-ok"],
+          recentPriorityClearableComplete: !alwaysIncomplete,
+          priorityEpoch: "ep-2", priorityRevision: rev++,
+        };
+      };
+      const baseCalls = apiCalls;
+      await listMod.loadSidebar(null, { fresh: true });
+      assert.equal(apiCalls, baseCalls + 2, "首次 + 立即单次重试共 2 次");
+      assert.deepEqual(Array.from(stateMod.sidebar.recentPriorityClearableIds), ["claude-ok"],
+        "sideThreadsComplete=false 时仅保留不受 Codex 侧边影响的 claude-ok，排除 codex-ok、statusUnverified 与 requestsKnown=false");
+      assert.equal(sidebarClearableRetryState.attempts, 1);
+
+      // 走完 600ms / 1500ms / 3000ms 三档退避并耗尽停止（每档含首读 + 立即单次重试 = 2 次请求）
+      clock.advance(600); await flushMicrotasks();
+      assert.equal(sidebarClearableRetryState.attempts, 2);
+      clock.advance(1_500); await flushMicrotasks();
+      assert.equal(sidebarClearableRetryState.attempts, 3);
+      clock.advance(3_000); await flushMicrotasks();
+      const exhaustedCalls = apiCalls;
+      clock.advance(10_000); await flushMicrotasks();
+      assert.equal(apiCalls, exhaustedCalls, "3 档退避耗尽后必须停止，不得无限循环请求");
+
+      // 随后外部发起一次新 loadSidebar（先仍不完整 2 次，再在第 1 档 600ms 退避时恢复完整）
+      let externalRound = 0;
+      hooks.api = async () => {
+        apiCalls++;
+        externalRound++;
+        const complete = externalRound >= 3;
+        return {
+          recent: [{ id: "claude-ok", backend: "claude", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } }],
+          pinnedThreads: [], projects: [], unreadSideThreads: [],
+          recentPriorityIds: ["claude-ok"],
+          recentPriorityClearableIds: complete ? ["claude-ok"] : [],
+          recentPriorityClearableComplete: complete,
+          priorityEpoch: "ep-2", priorityRevision: rev++,
+        };
+      };
+      await listMod.loadSidebar(null, { fresh: true });
+      assert.equal(sidebarClearableRetryState.attempts, 1, "外部新发起 loadSidebar 须重置已耗尽的退避计数并重新排程 600ms 自愈");
+      clock.advance(600); await flushMicrotasks();
+      assert.equal(stateMod.sidebar.recentPriorityClearableComplete, true);
+      assert.equal(sidebarClearableRetryState.attempts, 0);
+    },
+    {
+      globals: {
+        Date: clock.Date,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout,
+        document: { hidden: false },
+      },
+    }
+  );
 });
 
 test("三端 Rust 后端 markRead 事件口径一致：主会话统一 reason=read，侧边会话统一 reason=sideRead 且推进修订号", async () => {

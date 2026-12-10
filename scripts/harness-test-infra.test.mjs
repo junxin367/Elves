@@ -458,11 +458,11 @@ test("harness-css-helper：真实解析 assets/harness/style.css（5000+ 行）�
 // 3. harness-test-hygiene.mjs 防回归门禁测试
 // ---------------------------------------------------------------------------
 
-test("harness-test-hygiene：当前仓库基线零错误，且基线记录数量合理", () => {
+test("harness-test-hygiene：当前仓库基线零错误，CSS 源码直接读取基线已清零", () => {
   const errors = checkTestHygiene(REPO_ROOT);
   assert.deepEqual(errors, [], `当前仓库应当通过测试卫生门禁，实得错误：\n${errors.join("\n")}`);
   assert.ok(Object.keys(LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS).length > 0);
-  assert.ok(Object.keys(LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS).length > 0);
+  assert.equal(Object.keys(LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS).length, 0, "全仓 style.css 直接读取棘轮基线必须保持清零");
 });
 
 test("harness-test-hygiene：拦截新增 harness-source.mjs / vm.runInContext / vm.createContext 与直接读取 style.css，放行合法夹具与渐进清零", () => {

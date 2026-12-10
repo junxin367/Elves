@@ -14,15 +14,15 @@ export const HYGIENE_INFRA_WHITELIST = new Set([
   "scripts/harness-test-hygiene.mjs",
   "scripts/harness-test-infra.test.mjs",
   "scripts/check-harness-assets.mjs",
+  "scripts/check-harness-core-types.mjs",
   "scripts/harness-resources.mjs",
   "scripts/harness-undeclared-names.mjs",
 ]);
 
-// 既有 harness-source.mjs 导入与 vm.runInContext / vm.createContext 调用上限基线（P0-B 分批清零，不得新增或上涨）
+// 既有 harness-source.mjs 导入与 vm.runInContext / vm.createContext 调用上限基线（P0-B 分批清零，不得新增或上涨；
+// 首批 8 个独立前端测试文件已在 Wave 3 清零移除）
 export const LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS = Object.freeze({
-  "scripts/antigravity-pending-steering.test.mjs": 3,
   "scripts/cross-device-recovery-audit.test.mjs": 18,
-  "scripts/file-mentions.test.mjs": 9,
   "scripts/harness-ui-state/01-navigation-settings.case.mjs": 59,
   "scripts/harness-ui-state/02-attachments-fast-usage.case.mjs": 74,
   "scripts/harness-ui-state/03-files-subagents-filters.case.mjs": 93,
@@ -46,23 +46,14 @@ export const LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS = Object.freeze({
   "scripts/harness-ui-state/shared-core.mjs": 16,
   "scripts/harness-ui-state/shared-harnesses.mjs": 68,
   "scripts/network-probe.test.mjs": 60,
-  "scripts/priority-sort.test.mjs": 15,
   "scripts/quote-references.test.mjs": 22,
-  "scripts/remote-access-primary-order.test.mjs": 2,
-  "scripts/send-timing.test.mjs": 2,
-  "scripts/session-active-sync.test.mjs": 3,
-  "scripts/windows-remote-cache.test.mjs": 6,
-  "scripts/windows-remote-titlebar.test.mjs": 14,
   "scripts/workspace-tabs.test.mjs": 34,
 });
 
 // 既有直接读取 style.css 源码上限基线：
-// 全部 25 个 CSS 源码正则测试文件已在 ARCH-006 P0-A（Wave 2）清零并迁移至 scripts/harness-css-helper.mjs；
-// 仅保留 conversation-pane-dom.test.mjs 2 处真实无头浏览器夹具读取（用于 HTTP 伺服 /manager-shared.css，0 条 CSS 正则断言），
-// 待 ARCH-007 拆出独立 tokens.css / shared-ui.css 并废除 @harness-shared-ui 注释切片后一并清零。
-export const LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS = Object.freeze({
-  "scripts/conversation-pane-dom.test.mjs": 2,
-});
+// 全仓 26 个文件（96 处直接读取）已在 ARCH-006 P0-A + ARCH-007 彻底清零；
+// 永久锁死为空对象，严禁任何测试脚本重新直接读取 assets/harness/style.css 源码。
+export const LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS = Object.freeze({});
 
 const REGEX_PREV_KEYWORDS = new Set([
   "return", "case", "throw", "in", "instanceof", "of", "typeof", "void",

@@ -1,13 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import vm from "node:vm";
-
-function stripModule(code) {
-  return code
-    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
-    .replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, "");
-}
+import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
 
 function createFakeDom() {
   class DomNode {
@@ -187,128 +181,140 @@ function createFakeDom() {
   return { doc, el, btn };
 }
 
-const [buttonSrc, inputSrc, switchSrc, remoteAccessSrc, primaryControlsTsx] = await Promise.all([
-  readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
-  readFile(new URL("../assets/harness/ui/input.js", import.meta.url), "utf8"),
-  readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
-  readFile(new URL("../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
-  readFile(new URL("../apps/elves-management/src/components/PrimaryRouteControls.tsx", import.meta.url), "utf8"),
-]);
+const primaryControlsTsx = await readFile(
+  new URL("../apps/elves-management/src/components/PrimaryRouteControls.tsx", import.meta.url),
+  "utf8",
+);
 
-const combinedRuntime = [buttonSrc, inputSrc, switchSrc, remoteAccessSrc].map(stripModule).join("\n");
-
-function mountWithStatus(statusResponder) {
+async function mountWithStatus(statusResponder) {
   const { doc, el, btn } = createFakeDom();
-  const ctx = vm.createContext({
-    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Promise, Error, AbortController,
-    setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
-    document: doc,
-    window: { innerWidth: 1200, innerHeight: 800, setInterval: () => 1, clearInterval() {}, addEventListener() {}, removeEventListener() {} },
-    element: el,
-    button: btn,
-    icon: name => el("span", "ui-icon", name),
-    confirmAction: async () => true,
-    copyText: async () => {},
-    notice() {},
-    formatDateTime: () => "2026-12-08",
-    formatTimeOnly: () => "12:00",
-    api: path => {
-      if (path.endsWith("/credentials")) {
-        return Promise.resolve({ status: "ok", accessKeyConfigured: true, key: "12345678" });
-      }
-      if (path.endsWith("/status")) {
-        return statusResponder();
-      }
-      return Promise.resolve({ status: "ok" });
+  // 通过原生 ESM Loader 真实加载 remote-access.js 及其依赖的 button/input/switch 模块，仅 Mock 边界服务与 DOM 工具
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": { element: el, button: btn },
+      "ui/icons.js": { icon: name => el("span", "ui-icon", name) },
+      "ui/dialog.js": { confirmAction: async () => true },
+      "ui/clipboard.js": { copyText: async () => {} },
+      "ui/notice.js": { notice() {} },
+      "format.js": { formatDateTime: () => "2026-12-08", formatTimeOnly: () => "12:00" },
+      "features/api.js": {
+        api: path => {
+          if (path.endsWith("/credentials")) {
+            return Promise.resolve({ status: "ok", accessKeyConfigured: true, key: "12345678" });
+          }
+          if (path.endsWith("/status")) {
+            return statusResponder();
+          }
+          return Promise.resolve({ status: "ok" });
+        },
+      },
+    },
+    globals: {
+      document: doc,
+      window: { innerWidth: 1200, innerHeight: 800, setInterval: () => 1, clearInterval() {}, addEventListener() {}, removeEventListener() {} },
+      setInterval: () => 1,
+      clearInterval() {},
     },
   });
-  vm.runInContext(combinedRuntime, ctx);
-  const root = el("div");
-  doc.body.append(root);
-  const dispose = ctx.mountRemoteAccessPage(root);
-  return { doc, root, dispose };
+  try {
+    const { mountRemoteAccessPage } = await loader.importModule("features/remote-access.js");
+    const root = el("div");
+    doc.body.append(root);
+    const disposePage = mountRemoteAccessPage(root);
+    return {
+      doc,
+      root,
+      dispose() {
+        try { disposePage(); } finally { loader.dispose(); }
+      },
+    };
+  } catch (error) {
+    loader.dispose();
+    throw error;
+  }
 }
 
 test("远程会话公网入口按 frp / zrok 顺序渲染，且键盘 Home/End 与面板 DOM 顺序一致", async () => {
   let resolveStatus;
-  const { doc, root, dispose } = mountWithStatus(() => new Promise(resolve => { resolveStatus = resolve; }));
+  const { doc, root, dispose } = await mountWithStatus(() => new Promise(resolve => { resolveStatus = resolve; }));
+  try {
+    // 1) 状态尚未到达前：面包屑按 frp / zrok 排列，且首个标签 frp 默认选中
+    const crumbs = root.querySelectorAll(".remote-primary-crumb");
+    assert.equal(crumbs.length, 2);
+    assert.equal(crumbs[0].querySelector(".remote-primary-tab")?.id, "remote-primary-frp");
+    assert.equal(crumbs[0].textContent, "frp⚡️推荐", "frp 应在最前面且前无斜杠分隔符");
+    assert.equal(crumbs[1].querySelector(".remote-primary-tab")?.id, "remote-primary-zrok");
+    assert.equal(crumbs[1].textContent, "/zrok免费", "zrok 应在 frp 之后并以 / 分隔");
 
-  // 1) 状态尚未到达前：面包屑按 frp / zrok 排列，且首个标签 frp 默认选中
-  const crumbs = root.querySelectorAll(".remote-primary-crumb");
-  assert.equal(crumbs.length, 2);
-  assert.equal(crumbs[0].querySelector(".remote-primary-tab")?.id, "remote-primary-frp");
-  assert.equal(crumbs[0].textContent, "frp⚡️推荐", "frp 应在最前面且前无斜杠分隔符");
-  assert.equal(crumbs[1].querySelector(".remote-primary-tab")?.id, "remote-primary-zrok");
-  assert.equal(crumbs[1].textContent, "/zrok免费", "zrok 应在 frp 之后并以 / 分隔");
+    const panels = root.querySelectorAll(".remote-primary-panel");
+    assert.deepEqual(
+      panels.map(p => p.id),
+      ["remote-primary-panel-frp", "remote-primary-panel-zrok"],
+      "面板 DOM 顺序必须与 frp / zrok 面包屑一致",
+    );
 
-  const panels = root.querySelectorAll(".remote-primary-panel");
-  assert.deepEqual(
-    panels.map(p => p.id),
-    ["remote-primary-panel-frp", "remote-primary-panel-zrok"],
-    "面板 DOM 顺序必须与 frp / zrok 面包屑一致",
-  );
+    const frpTab = root.querySelector("#remote-primary-frp");
+    const zrokTab = root.querySelector("#remote-primary-zrok");
+    const frpPanel = root.querySelector("#remote-primary-panel-frp");
+    const zrokPanel = root.querySelector("#remote-primary-panel-zrok");
+    assert.equal(frpTab.getAttribute("aria-selected"), "true");
+    assert.equal(zrokTab.getAttribute("aria-selected"), "false");
+    assert.equal(frpPanel.hidden, false);
+    assert.equal(zrokPanel.hidden, true);
 
-  const frpTab = root.querySelector("#remote-primary-frp");
-  const zrokTab = root.querySelector("#remote-primary-zrok");
-  const frpPanel = root.querySelector("#remote-primary-panel-frp");
-  const zrokPanel = root.querySelector("#remote-primary-panel-zrok");
-  assert.equal(frpTab.getAttribute("aria-selected"), "true");
-  assert.equal(zrokTab.getAttribute("aria-selected"), "false");
-  assert.equal(frpPanel.hidden, false);
-  assert.equal(zrokPanel.hidden, true);
+    // 等待 credentials 请求完成后进入 /status 请求
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(typeof resolveStatus, "function", "应已发出 /status 请求");
 
-  // 等待 credentials 请求完成后进入 /status 请求
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(typeof resolveStatus, "function", "应已发出 /status 请求");
+    // 2) 后端返回当前运行主链路为 frp 时保持 frp 选中
+    resolveStatus({
+      status: "ok",
+      running: true,
+      enabled: true,
+      serviceConnected: true,
+      settings: { enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0, ngrokEnabled: false, zrokSetupValue: "" },
+      zrok: { installed: true, bound: false, running: false, state: "stopped" },
+      primary: { provider: "frp", switching: false, frp: { state: "ready", config: { serverAddr: "example.com", serverPort: 7000, remotePort: 45222, publicOrigin: "https://example.com" } } },
+      devices: [],
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(frpTab.getAttribute("aria-selected"), "true");
+    assert.equal(frpPanel.hidden, false);
 
-  // 2) 后端返回当前运行主链路为 frp 时保持 frp 选中
-  resolveStatus({
-    status: "ok",
-    running: true,
-    enabled: true,
-    serviceConnected: true,
-    settings: { enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0, ngrokEnabled: false, zrokSetupValue: "" },
-    zrok: { installed: true, bound: false, running: false, state: "stopped" },
-    primary: { provider: "frp", switching: false, frp: { state: "ready", config: { serverAddr: "example.com", serverPort: 7000, remotePort: 45222, publicOrigin: "https://example.com" } } },
-    devices: [],
-  });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(frpTab.getAttribute("aria-selected"), "true");
-  assert.equal(frpPanel.hidden, false);
+    // 3) 键盘导航：ArrowRight -> zrok，Home -> frp，End -> zrok，ArrowLeft -> frp
+    const sendKey = (target, key) => {
+      let prevented = false;
+      target.dispatchEvent({ type: "keydown", key, preventDefault() { prevented = true; } });
+      assert.equal(prevented, true);
+    };
 
-  // 3) 键盘导航：ArrowRight -> zrok，Home -> frp，End -> zrok，ArrowLeft -> frp
-  const sendKey = (target, key) => {
-    let prevented = false;
-    target.dispatchEvent({ type: "keydown", key, preventDefault() { prevented = true; } });
-    assert.equal(prevented, true);
-  };
+    sendKey(frpTab, "ArrowRight");
+    assert.equal(zrokTab.getAttribute("aria-selected"), "true");
+    assert.equal(doc.activeElement, zrokTab);
+    assert.equal(zrokPanel.hidden, false);
 
-  sendKey(frpTab, "ArrowRight");
-  assert.equal(zrokTab.getAttribute("aria-selected"), "true");
-  assert.equal(doc.activeElement, zrokTab);
-  assert.equal(zrokPanel.hidden, false);
+    sendKey(zrokTab, "Home");
+    assert.equal(frpTab.getAttribute("aria-selected"), "true", "Home 应回到首个标签 frp");
+    assert.equal(doc.activeElement, frpTab);
+    assert.equal(frpPanel.hidden, false);
 
-  sendKey(zrokTab, "Home");
-  assert.equal(frpTab.getAttribute("aria-selected"), "true", "Home 应回到首个标签 frp");
-  assert.equal(doc.activeElement, frpTab);
-  assert.equal(frpPanel.hidden, false);
+    sendKey(frpTab, "End");
+    assert.equal(zrokTab.getAttribute("aria-selected"), "true", "End 应跳到末个标签 zrok");
+    assert.equal(doc.activeElement, zrokTab);
+    assert.equal(zrokPanel.hidden, false);
 
-  sendKey(frpTab, "End");
-  assert.equal(zrokTab.getAttribute("aria-selected"), "true", "End 应跳到末个标签 zrok");
-  assert.equal(doc.activeElement, zrokTab);
-  assert.equal(zrokPanel.hidden, false);
-
-  sendKey(zrokTab, "ArrowLeft");
-  assert.equal(frpTab.getAttribute("aria-selected"), "true");
-  assert.equal(doc.activeElement, frpTab);
-
-  dispose();
+    sendKey(zrokTab, "ArrowLeft");
+    assert.equal(frpTab.getAttribute("aria-selected"), "true");
+    assert.equal(doc.activeElement, frpTab);
+  } finally {
+    dispose();
+  }
 });
 
 test("远程会话状态同步：运行中主链路为 zrok 或旧后台无 primary 时仍正确对齐 zrok，不改变后端主链路", async () => {
   // 运行中主链路为 zrok
   {
-    const { root, dispose } = mountWithStatus(() => Promise.resolve({
+    const { root, dispose } = await mountWithStatus(() => Promise.resolve({
       status: "ok",
       running: true,
       enabled: true,
@@ -318,16 +324,19 @@ test("远程会话状态同步：运行中主链路为 zrok 或旧后台无 prim
       primary: { provider: "zrok", switching: false, frp: { state: "stopped" } },
       devices: [],
     }));
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(root.querySelector("#remote-primary-zrok").getAttribute("aria-selected"), "true");
-    assert.equal(root.querySelector("#remote-primary-panel-zrok").hidden, false);
-    assert.equal(root.querySelector("#remote-primary-panel-frp").hidden, true);
-    dispose();
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(root.querySelector("#remote-primary-zrok").getAttribute("aria-selected"), "true");
+      assert.equal(root.querySelector("#remote-primary-panel-zrok").hidden, false);
+      assert.equal(root.querySelector("#remote-primary-panel-frp").hidden, true);
+    } finally {
+      dispose();
+    }
   }
 
   // 旧后台缺失 primary 字段时回退展示 zrok
   {
-    const { root, dispose } = mountWithStatus(() => Promise.resolve({
+    const { root, dispose } = await mountWithStatus(() => Promise.resolve({
       status: "ok",
       running: true,
       enabled: true,
@@ -336,10 +345,13 @@ test("远程会话状态同步：运行中主链路为 zrok 或旧后台无 prim
       zrok: { installed: true, bound: true, fixedName: "demo", running: true, state: "ready", publicUrl: "https://demo.zrok.io" },
       devices: [],
     }));
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(root.querySelector("#remote-primary-zrok").getAttribute("aria-selected"), "true");
-    assert.equal(root.querySelector("#remote-primary-panel-zrok").hidden, false);
-    dispose();
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(root.querySelector("#remote-primary-zrok").getAttribute("aria-selected"), "true");
+      assert.equal(root.querySelector("#remote-primary-panel-zrok").hidden, false);
+    } finally {
+      dispose();
+    }
   }
 });
 

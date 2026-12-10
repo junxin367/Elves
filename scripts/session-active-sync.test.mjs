@@ -5,10 +5,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import vm from "node:vm";
 import { installSessionActiveAnimationSync, syncSessionActiveAnimations } from "../assets/harness/ui/icons.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
-import { loadHarnessAppSource } from "./harness-source.mjs";
+import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { spawnHidden } from "./hidden-process.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
@@ -157,96 +156,294 @@ test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画�
 });
 
 test("隐藏态 renderSidebar 仅更新过滤与托盘未读角标、跳过 DOM 重排，回前台经 flushDeferredSidebarRender 补绘", async () => {
-  const { section } = await loadHarnessAppSource();
-  const root = {
-    children: [],
-    scrollTop: 0,
-    contains: () => false,
-    querySelector: () => null,
-    querySelectorAll: () => [],
+  class MiniNode {
+    constructor(tag, className = "", text = "") {
+      Object.assign(this, {
+        tag, className, ownText: text ?? "", children: [], attributes: new Map(), dataset: {},
+        style: {}, hidden: false, disabled: false, isConnected: true, nodeType: 1, scrollTop: 0,
+        listeners: new Map(), parentElement: null, id: "", title: "", onclick: null,
+      });
+      this.classList = {
+        contains: n => this.className.split(/\s+/).includes(n),
+        add: (...names) => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
+        remove: (...names) => { const d = new Set(names); this.className = this.className.split(/\s+/).filter(n => n && !d.has(n)).join(" "); },
+        toggle: (n, f) => { const on = f === undefined ? !this.classList.contains(n) : !!f; on ? this.classList.add(n) : this.classList.remove(n); return on; },
+      };
+    }
+    get textContent() { return this.ownText + this.children.map(c => c.textContent).join(""); }
+    set textContent(v) { this.ownText = v ?? ""; this.children = []; }
+    append(...items) {
+      for (const c of items) {
+        if (!c) continue;
+        if (c.parentElement) c.parentElement.removeChild(c);
+        c.parentElement = this;
+        this.children.push(c);
+      }
+    }
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) { this.children.splice(i, 1); c.parentElement = null; } }
+    replaceChildren(...items) { for (const c of this.children) c.parentElement = null; this.children = []; this.ownText = ""; this.append(...items); }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    hasAttribute(k) { return this.attributes.has(k); }
+    removeAttribute(k) { this.attributes.delete(k); }
+    contains(n) { return this === n || this.children.some(c => c.contains(n)); }
+    matches(sel) {
+      return sel.split(",").map(s => s.trim()).filter(Boolean).some(part => {
+        if (part.startsWith(".")) return part.slice(1).split(".").every(n => this.classList.contains(n));
+        if (part.startsWith("#")) return this.id === part.slice(1);
+        return this.tag === part;
+      });
+    }
+    closest(sel) { return this.matches(sel) ? this : this.parentElement?.closest(sel) || null; }
+    querySelectorAll(sel) {
+      const out = [];
+      for (const c of this.children) { if (c.matches(sel)) out.push(c); out.push(...c.querySelectorAll(sel)); }
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, []); this.listeners.get(t).push(fn); }
+    dispatchEvent(t, ev = {}) { for (const fn of this.listeners.get(t) || []) fn({ type: t, target: this, currentTarget: this, ...ev }); }
+    focus() {}
+  }
+
+  const el = (tag, cls = "", txt = "") => new MiniNode(tag, cls, txt);
+  const btn = (txt, label, action, cls = "") => Object.assign(el("button", cls, txt), { title: label, onclick: action });
+  const workspace = el("div", "workspace");
+  const root = el("div", "sidebar-content");
+  root.id = "sidebar-content";
+  workspace.append(root);
+  const viewToggle = el("button");
+  const projectSelect = el("select");
+
+  const storageData = new Map();
+  let storageWrites = 0;
+  const fakeStorage = {
+    getItem: key => (storageData.has(key) ? storageData.get(key) : null),
+    setItem: (key, value) => { storageWrites += 1; storageData.set(key, String(value)); },
+    removeItem: key => { storageData.delete(key); },
   };
+  const windowListeners = new Map();
+  const badgeCounts = [];
+  const fakeWindow = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    __ELVES_UNREAD_BADGE__: { setCount: count => { badgeCounts.push(count); } },
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    removeEventListener() {},
+  };
+  const emitWindow = (type, ev) => { for (const fn of windowListeners.get(type) || []) fn(ev); };
+  const body = el("body");
+  body.append(workspace);
+  const fakeDoc = { hidden: true, body, activeElement: body };
+
   let sessionFilterCalls = 0;
   let sideUnreadCalls = 0;
   let filterDeletedCalls = 0;
   let filterSideCalls = 0;
-  let badgeSyncCalls = 0;
   let domRenderPassCount = 0;
+  let rootVisible = true;
+  let throwOnRestore = "STOP_AFTER_DOM_ENTER";
+  const sidebarFilters = { mode: "list", chats: "updated_at", projects: "manual", pinned: "manual", showPinned: false, prioritySort: "status" };
+  const scope = JSON.stringify(["dev-1", 1]);
 
-  const ctx = {
-    document: { hidden: true, activeElement: null },
-    sidebar: { recent: [{ id: "t1", hasUnreadTurn: true }], pinnedThreads: [], projects: [], preferences: { mode: "recent" } },
-    priorityStatusStorageProjectionOnly: false,
-    $: sel => (sel === "#sidebar-content" ? root : null),
-    renderSessionFilter() { sessionFilterCalls += 1; },
-    syncSideThreadUnread() { sideUnreadCalls += 1; },
-    filterDeletedSidebar() { filterDeletedCalls += 1; },
-    filterSideThreadSidebar() { filterSideCalls += 1; },
-    syncClientUnreadBadge() { badgeSyncCalls += 1; },
-    restoreSidebarPreferences() { domRenderPassCount += 1; throw new Error("STOP_AFTER_DOM_ENTER"); },
-  };
-  vm.createContext(ctx);
-  vm.runInContext(section("function renderSidebar("), ctx);
+  // 真实加载 core/state.js、features/sidebar/list-state.js 与 features/sidebar/list.js，覆盖完整隐藏态与只读投影链路
+  await withHarnessMocks(
+    {
+      "ui/dom.js": {
+        $: sel => {
+          if (sel === "#sidebar-content") return rootVisible ? root : null;
+          if (sel === "#sidebar-view-toggle") return viewToggle;
+          if (sel === "#project-select") return projectSelect;
+          return null;
+        },
+        element: el,
+        button: btn,
+      },
+      "ui/clipboard.js": { copyText: async () => {} },
+      "ui/icons.js": { icon: name => el("span", "ui-icon", name) },
+      "ui/notice.js": { notice() {} },
+      "ui/popup.js": { activePopup: null, closePopup() {}, fitPopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
+      "ui/select.js": { setSelectOptions() {} },
+      "core/actions.js": { mutate: async () => ({ ok: true }), reloadThread: async () => {}, selectThread: async () => {} },
+      "core/pane-registry.js": {
+        getMainConversationPane: () => null,
+        getMainPaneRef: () => null,
+        readMainSessionState: () => ({ selectedId: null, creating: false, thread: null }),
+      },
+      "core/util.js": { randomId: () => "id-1" },
+      "features/api.js": { api: async () => ({}), promoteReadPriority() {} },
+      "features/appearance/theme.js": { appearance: { projectThreadLimit: 5 } },
+      "features/composer/creation-state.js": { newChatProjectOptions: () => [] },
+      "features/composer/drafts.js": { threadHasUnsentDraft: () => false },
+      "features/composer/new-chat.js": { changeCreationProject() {} },
+      "features/conversation/selection-state.js": { selectionController: { isCurrent: () => true } },
+      "features/conversation/selection.js": { startNewChat() {} },
+      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
+      "features/session/capabilities.js": {
+        antigravityThreadId: id => String(id || "").startsWith("agy-"),
+        anyBackendConnected: () => true,
+        claudeThreadId: id => String(id || "").startsWith("claude-"),
+        isActiveThread: () => false,
+        privateInputScope: () => scope,
+      },
+      "features/session/connection-state.js": {
+        foregroundReadGeneration: 1,
+        initialAuthenticationRequired: false,
+        recordRuntimeDiagnostic() {},
+      },
+      "features/session/instances.js": { enabledInstanceIds: () => ["codex:local"] },
+      "features/session/open-in.js": {
+        applicationIcon: name => el("span", "ui-icon", name),
+        projectOpenInExplorer: () => null,
+        threadOpenInMenu: () => [],
+      },
+      "features/session/related-state.js": {
+        relatedSessionView: null,
+        syncSideThreadUnread() { sideUnreadCalls += 1; },
+      },
+      "features/session/thread-cache.js": { cacheDisplayData() {}, sidebarSnapshot: v => v },
+      "features/settings/shared-state.js": {
+        sharedSettingsState: {
+          scope,
+          ready: true,
+          settings: { sidebar: sidebarFilters },
+        },
+      },
+      "features/sidebar/actions.js": {
+        bindSidebarRowMenu() {},
+        changeSidebar: async () => {},
+        filterSideThreadSidebar() { filterSideCalls += 1; },
+        hasPendingRecentPrioritySort: () => false,
+        independentThreadWindowAvailable: () => false,
+        openIndependentThreadWindow() {},
+        renameSidebarThread: async () => {},
+        restoreSidebarPreferences() {
+          domRenderPassCount += 1;
+          if (throwOnRestore) throw new Error(throwOnRestore);
+        },
+        rowMenu: (id, _label, options) => Object.assign(el("button", "row-menu-button"), { id, menuOptions: options }),
+        setLazyRowMenuOptions() {},
+        setRecentPrioritySort: async () => {},
+        sidebarBusy: false,
+        sidebarFilters,
+        toggleRecentPinnedVisible: async () => {},
+      },
+      "features/sidebar/deletion-state.js": {
+        filterDeletedSidebar() { filterDeletedCalls += 1; },
+        threadDeletionChecks: new Set(),
+        threadDeletionKey: id => JSON.stringify(["dev-1", id]),
+        threadDeletions: new Map(),
+      },
+      "features/sidebar/filters.js": {
+        projectTypeVisible: () => true,
+        renderSessionFilter() { sessionFilterCalls += 1; },
+        sessionTypeVisible: () => true,
+      },
+      "features/sidebar/selected-thread-reconcile.js": { createSelectedThreadReconciler: () => () => {} },
+      "features/sidebar/thread-deletion.js": {
+        checkThreadDeletion: async () => {},
+        deleteSidebarThread: async () => {},
+        threadDeletionConflict: () => false,
+      },
+      "session-id-copy.js": { copySessionId: async () => {}, formatSessionIdForCopy: id => id },
+    },
+    async loader => {
+      const stateMod = await loader.importModule("core/state.js");
+      const listMod = await loader.importModule("features/sidebar/list.js");
+      stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, readOnly: false });
+      stateMod.setConnected(true);
+      const sampleSidebar = {
+        recent: [
+          { id: "t1", title: "会话1", backend: "codex", instanceId: "codex:local", cwd: "/w", updatedAt: 2000, createdAt: 1000, hasUnreadTurn: true, status: { type: "idle" }, priority: { attentionState: "unread", active: false } },
+          { id: "t2", title: "会话2", backend: "codex", instanceId: "codex:local", cwd: "/w", updatedAt: 1000, createdAt: 500, hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+        ],
+        pinnedThreads: [],
+        projects: [],
+        recentPriorityIds: ["t1", "t2"],
+        recentPriorityClearableIds: [],
+        preferences: { mode: "list", chats: "updated_at", pinned: "manual", projects: "manual" },
+      };
+      stateMod.setSidebar(sampleSidebar);
+      listMod.installSidebarPrioritySortSync();
 
-  // 1) 隐藏态多次触发 renderSidebar：仅做过滤与托盘未读同步，绝不触碰侧栏 DOM
-  ctx.renderSidebar();
-  ctx.renderSidebar();
-  assert.equal(filterDeletedCalls, 2);
-  assert.equal(filterSideCalls, 2);
-  assert.equal(badgeSyncCalls, 2, "隐藏态仍须实时更新桌面托盘未读角标");
-  assert.equal(sessionFilterCalls, 0, "隐藏态不得执行筛选器 DOM 渲染");
-  assert.equal(sideUnreadCalls, 0, "隐藏态不得执行侧边按钮 DOM 更新");
-  assert.equal(domRenderPassCount, 0, "隐藏态不得进入侧栏 DOM 渲染流程");
-  assert.equal(root._sidebarHiddenDeferred, true);
-  assert.equal(ctx.flushDeferredSidebarRender(), false, "仍处于隐藏态时 flush 不应提前渲染");
+      // 1) 隐藏态多次触发 renderSidebar：仅做过滤与托盘未读同步，绝不触碰侧栏 DOM
+      listMod.renderSidebar();
+      listMod.renderSidebar();
+      assert.equal(filterDeletedCalls, 2);
+      assert.equal(filterSideCalls, 2);
+      assert.deepEqual(badgeCounts, [1, 1], "隐藏态仍须实时更新桌面托盘未读角标");
+      assert.equal(sessionFilterCalls, 0, "隐藏态不得执行筛选器 DOM 渲染");
+      assert.equal(sideUnreadCalls, 0, "隐藏态不得执行侧边按钮 DOM 更新");
+      assert.equal(domRenderPassCount, 0, "隐藏态不得进入侧栏 DOM 渲染流程");
+      assert.equal(root._sidebarHiddenDeferred, true);
+      assert.equal(listMod.flushDeferredSidebarRender(), false, "仍处于隐藏态时 flush 不应提前渲染");
 
-  // 2) 切回可见态：flushDeferredSidebarRender 立即消费脏标记并同步执行一次 renderSidebar
-  ctx.document.hidden = false;
-  assert.throws(() => ctx.flushDeferredSidebarRender(), /STOP_AFTER_DOM_ENTER/);
-  assert.equal(sessionFilterCalls, 1);
-  assert.equal(sideUnreadCalls, 1);
-  assert.equal(domRenderPassCount, 1);
-  assert.equal(root._sidebarHiddenDeferred, false);
-  assert.equal(ctx.flushDeferredSidebarRender(), false, "无挂起更新时再次 flush 应为空操作");
+      // 2) 切回可见态：flushDeferredSidebarRender 立即消费脏标记并同步执行一次 renderSidebar
+      fakeDoc.hidden = false;
+      assert.throws(() => listMod.flushDeferredSidebarRender(), /STOP_AFTER_DOM_ENTER/);
+      assert.equal(sessionFilterCalls, 1);
+      assert.equal(sideUnreadCalls, 1);
+      assert.equal(domRenderPassCount, 1);
+      assert.equal(root._sidebarHiddenDeferred, false);
+      assert.equal(listMod.flushDeferredSidebarRender(), false, "无挂起更新时再次 flush 应为空操作");
 
-  // 3) 仅包含只读 storage 投影的隐藏态更新，恢复补绘时应保持 priorityStatusStorageProjectionOnly=true
-  let observedProjectionFlag = null;
-  ctx.restoreSidebarPreferences = () => {
-    observedProjectionFlag = ctx.priorityStatusStorageProjectionOnly;
-    throw new Error("STOP_PROJECTION_CHECK");
-  };
-  ctx.document.hidden = true;
-  ctx.priorityStatusStorageProjectionOnly = true;
-  ctx.renderSidebar();
-  ctx.priorityStatusStorageProjectionOnly = false;
-  ctx.document.hidden = false;
-  assert.throws(() => ctx.flushDeferredSidebarRender(), /STOP_PROJECTION_CHECK/);
-  assert.equal(observedProjectionFlag, true, "隐藏期纯只读投影延后补绘须保持只读标记防止回写 localStorage");
-  assert.equal(ctx.priorityStatusStorageProjectionOnly, false, "补绘结束后必须恢复只读标记");
+      // 3) 仅包含只读 storage 投影的隐藏态更新，恢复补绘时应保持只读投影防止回写 localStorage
+      throwOnRestore = null;
+      listMod.renderSidebar(); // 首次完整渲染安装 pressGuard 并落盘初始顺序
+      const firstRow = root.querySelector(".thread-row");
+      assert.ok(firstRow, "完整渲染后应产出 .thread-row 并挂载 pressGuard");
+      const storageKey = [...storageData.keys()][0];
+      assert.ok(storageKey, "完整渲染后应落盘优先事项状态优先序键");
+      const writesAfterInit = storageWrites;
+      // 模拟跨页写入不同顺序：在按压期间收到 storage 事件（标记 deferredProjectionOnly=true），随后页面切后台并松手
+      const externalPayload = JSON.stringify({ version: 1, order: ["t2", "t1"], pending: ["t1"] });
+      storageData.set(storageKey, externalPayload);
+      root.dispatchEvent("pointerdown", { target: firstRow, isPrimary: true, button: 0, pointerId: 1 });
+      emitWindow("storage", { key: storageKey, oldValue: null, newValue: externalPayload });
+      fakeDoc.hidden = true;
+      emitWindow("pointercancel", { target: firstRow, pointerId: 1 });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(root._sidebarHiddenDeferred, true);
+      assert.equal(root._sidebarHiddenDeferredProjectionOnly, true, "隐藏期纯只读投影须保留只读延后标记");
 
-  // 4) 隐藏期先有纯只读投影、后夹杂本页权威更新时，恢复补绘须降级为权威模式（false）
-  observedProjectionFlag = null;
-  ctx.document.hidden = true;
-  ctx.priorityStatusStorageProjectionOnly = true;
-  ctx.renderSidebar();
-  ctx.priorityStatusStorageProjectionOnly = false;
-  ctx.renderSidebar();
-  ctx.document.hidden = false;
-  assert.throws(() => ctx.flushDeferredSidebarRender(), /STOP_PROJECTION_CHECK/);
-  assert.equal(observedProjectionFlag, false, "混合权威更新后恢复补绘须取消只读标记");
+      fakeDoc.hidden = false;
+      assert.equal(listMod.flushDeferredSidebarRender(), true);
+      assert.equal(storageWrites, writesAfterInit, "隐藏期纯只读投影延后补绘须保持只读模式防止回写 localStorage");
+      assert.equal(root._sidebarHiddenDeferredProjectionOnly, false, "补绘结束后必须复位只读标记");
 
-  // 5) 冷启动隐藏态（#sidebar-content 尚不存在或 sidebar 为 null）不得抛错
-  const savedSidebar = ctx.sidebar;
-  const savedDollar = ctx.$;
-  ctx.document.hidden = true;
-  ctx.$ = () => null;
-  assert.doesNotThrow(() => ctx.renderSidebar());
-  ctx.sidebar = null;
-  ctx.$ = savedDollar;
-  assert.doesNotThrow(() => ctx.renderSidebar());
-  ctx.document.hidden = false;
-  assert.equal(ctx.flushDeferredSidebarRender(), true, "sidebar 曾置空后回到可见态仍应正常消费挂起标记并在 !sidebar 时安全早退");
-  assert.equal(root._sidebarHiddenDeferred, false);
-  ctx.sidebar = savedSidebar;
+      // 4) 隐藏期先有纯只读投影、后夹杂本页权威更新时，恢复补绘须降级为权威模式（正常写盘）
+      const writesBeforeMixed = storageWrites;
+      const row2 = root.querySelector(".thread-row");
+      root.dispatchEvent("pointerdown", { target: row2, isPrimary: true, button: 0, pointerId: 2 });
+      emitWindow("storage", { key: storageKey, oldValue: null, newValue: externalPayload });
+      fakeDoc.hidden = true;
+      emitWindow("pointercancel", { target: row2, pointerId: 2 });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(root._sidebarHiddenDeferredProjectionOnly, true);
+      // 夹杂一次本页权威 renderSidebar（此时 t1 未读、t2 空闲，与 externalPayload 的顺序不同，权威渲染会纠正并写盘）
+      listMod.renderSidebar();
+      assert.equal(root._sidebarHiddenDeferredProjectionOnly, false, "混合权威更新后隐藏态延后标记须降级为非只读");
+      fakeDoc.hidden = false;
+      assert.equal(listMod.flushDeferredSidebarRender(), true);
+      assert.equal(storageWrites, writesBeforeMixed + 1, "混合权威更新后恢复补绘须走权威模式写盘");
+
+      // 5) 冷启动隐藏态（#sidebar-content 尚不存在或 sidebar 为 null）不得抛错
+      fakeDoc.hidden = true;
+      rootVisible = false;
+      assert.doesNotThrow(() => listMod.renderSidebar());
+      stateMod.setSidebar(null);
+      rootVisible = true;
+      assert.doesNotThrow(() => listMod.renderSidebar());
+      fakeDoc.hidden = false;
+      assert.equal(listMod.flushDeferredSidebarRender(), true, "sidebar 曾置空后回到可见态仍应正常消费挂起标记并在 !sidebar 时安全早退");
+      assert.equal(root._sidebarHiddenDeferred, false);
+      stateMod.setSidebar(sampleSidebar);
+    },
+    { globals: { document: fakeDoc, window: fakeWindow, localStorage: fakeStorage } }
+  );
 });
 
 async function findChromiumExecutable() {

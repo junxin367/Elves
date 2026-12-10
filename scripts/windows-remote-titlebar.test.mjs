@@ -1,11 +1,47 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import vm from "node:vm";
+import { registerHooks } from "node:module";
+import { resolve } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
 const base = new URL("../apps/elves/", import.meta.url);
-const bridge = await readFile(new URL("web/theme-bridge.js", base), "utf8");
+const WEB_ROOT = resolve(import.meta.dirname, "../apps/elves/web");
+
+// apps/elves/web/*.js 是无 import/export 的浏览器传统脚本；按 harnessLoader 查询串强制以 ESM 格式加载，
+// 使每次测试实例按 URL 隔离执行而不落入 CJS require.cache，零 vm / 源码切片依赖。
+async function withWebScript(relPath, globals, fn) {
+  const hook = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.startsWith("file:") && url.includes("harnessLoader=")) {
+        const clean = new URL(url);
+        clean.search = "";
+        const filePath = resolve(fileURLToPath(clean));
+        const normalizedRoot = process.platform === "win32" ? WEB_ROOT.toLowerCase() : WEB_ROOT;
+        const normalizedFile = process.platform === "win32" ? filePath.toLowerCase() : filePath;
+        if (normalizedFile.startsWith(normalizedRoot)) {
+          return { format: "module", source: readFileSync(filePath, "utf8"), shortCircuit: true };
+        }
+      }
+      return nextLoad(url, context);
+    },
+  });
+  try {
+    return await withHarnessMocks(
+      {},
+      async loader => {
+        await loader.importModule(relPath);
+        return fn(loader);
+      },
+      { assetRoot: WEB_ROOT, globals }
+    );
+  } finally {
+    hook.deregister();
+  }
+}
 
 test("独立窗口复用主 WebView2 环境且不重复清理共享 profile，且主窗口等原生缓存防 SW 初始化完成后再加载工作区", async () => {
   const desktop = await readFile(new URL("src-tauri/src/desktop.rs", base), "utf8");
@@ -52,12 +88,7 @@ test("独立窗口的原生标题跟随页面标题，主窗口保持程序标�
 });
 
 test("会话窗口页面标题同步顶部会话标题，重命名、切换和重建界面后继续有效", async () => {
-  const pageSource = await readFile(new URL("../assets/harness/features/session/side-panel.js", import.meta.url), "utf8");
-  // 标题同步的安装状态属于模块；截取真实声明，避免只运行函数时遗漏依赖。
-  const start = pageSource.indexOf("let sessionWindowTitleSyncInstalled = false;");
-  const body = pageSource.slice(start, pageSource.indexOf("function sideComposerEditor(", start)).replace(/^export /m, "");
-  assert.ok(start > 0 && body.includes("function installSessionWindowTitleSync"));
-  const run = ({ sessionWindow, heading }) => {
+  const withTitleSync = async ({ sessionWindow, heading }, fn) => {
     const observers = [];
     class FakeObserver {
       constructor(callback) { this.callback = callback; this.target = null; observers.push(this); }
@@ -69,36 +100,62 @@ test("会话窗口页面标题同步顶部会话标题，重命名、切换和�
     const document = {
       title: "Elves · 远程会话",
       documentElement: { dataset: sessionWindow ? { sessionWindow: "true" } : {} },
-      getElementById: id => id === "app" ? host : id === "thread-title" ? current : null,
+      getElementById: id => (id === "app" ? host : id === "thread-title" ? current : null),
     };
-    vm.runInContext(`${body}; installSessionWindowTitleSync()`, vm.createContext({ document, MutationObserver: FakeObserver }));
-    const fire = target => observers.filter(observer => observer.target === target).forEach(observer => observer.callback());
-    return { document, host, fire, replace: next => { current = next; fire(host); } };
+    return withHarnessMocks(
+      {
+        "core/state.js": { connected: true, pageLeaving: false, session: null },
+        "core/pane-registry.js": {
+          canMainPaneTakeFocus: () => false,
+          getMainPaneRef: () => null,
+          syncAllSidePanePresences() {},
+          readMainSessionState: () => ({}),
+        },
+        "core/util.js": { randomId: () => "id-1" },
+        "platform.js": { desktopWindowBridge: () => null },
+        "features/api.js": { api: async () => ({}) },
+        "features/session/capabilities.js": {
+          backendConnected: () => true,
+          privateInputScope: () => "scope",
+          threadReadOnly: () => false,
+        },
+        "features/composer/prompt-editor.js": { focusPromptEditor() {}, focusPromptEnd() {} },
+      },
+      async loader => {
+        const { installSessionWindowTitleSync } = await loader.importModule("features/session/side-panel.js");
+        installSessionWindowTitleSync();
+        const fire = target => observers.filter(observer => observer.target === target).forEach(observer => observer.callback());
+        return fn({ document, host, fire, replace: next => { current = next; fire(host); } });
+      },
+      { globals: { document, MutationObserver: FakeObserver } }
+    );
   };
 
   // 普通网页或 PC 主页面不是独立会话窗口，不改页面标题。
-  const normal = run({ sessionWindow: false, heading: { textContent: "不应显示" } });
-  assert.equal(normal.document.title, "Elves · 远程会话");
+  await withTitleSync({ sessionWindow: false, heading: { textContent: "不应显示" } }, normal => {
+    assert.equal(normal.document.title, "Elves · 远程会话");
+  });
 
   const heading = { textContent: "远程会话" };
-  const page = run({ sessionWindow: true, heading });
-  assert.equal(page.document.title, "Elves · 远程会话", "默认标题保留页面原标题");
-  heading.textContent = "  修复登录 ";
-  page.fire(heading);
-  assert.equal(page.document.title, "修复登录 · Elves");
-  heading.textContent = "重命名后的会话";
-  page.fire(heading);
-  assert.equal(page.document.title, "重命名后的会话 · Elves");
-  // shell() 重建 #app 后重新绑定新的标题元素，旧元素的变化不再影响页面标题。
-  const rebuilt = { textContent: "另一会话" };
-  page.replace(rebuilt);
-  assert.equal(page.document.title, "另一会话 · Elves");
-  heading.textContent = "旧元素";
-  page.fire(heading);
-  assert.equal(page.document.title, "另一会话 · Elves");
-  // 退出登录或标题元素消失时回到页面原标题。
-  page.replace(null);
-  assert.equal(page.document.title, "Elves · 远程会话");
+  await withTitleSync({ sessionWindow: true, heading }, page => {
+    assert.equal(page.document.title, "Elves · 远程会话", "默认标题保留页面原标题");
+    heading.textContent = "  修复登录 ";
+    page.fire(heading);
+    assert.equal(page.document.title, "修复登录 · Elves");
+    heading.textContent = "重命名后的会话";
+    page.fire(heading);
+    assert.equal(page.document.title, "重命名后的会话 · Elves");
+    // shell() 重建 #app 后重新绑定新的标题元素，旧元素的变化不再影响页面标题。
+    const rebuilt = { textContent: "另一会话" };
+    page.replace(rebuilt);
+    assert.equal(page.document.title, "另一会话 · Elves");
+    heading.textContent = "旧元素";
+    page.fire(heading);
+    assert.equal(page.document.title, "另一会话 · Elves");
+    // 退出登录或标题元素消失时回到页面原标题。
+    page.replace(null);
+    assert.equal(page.document.title, "Elves · 远程会话");
+  });
 });
 
 test("外观连续变化合并为最新颜色并串行同步，模式来自实际页面", async () => {
@@ -115,33 +172,38 @@ test("外观连续变化合并为最新颜色并串行同步，模式来自实�
     addEventListener() {},
   };
   host.top = host;
-  const context = vm.createContext({
-    window: host, document: { readyState: "complete", documentElement: root, addEventListener() {} },
-    MutationObserver: class { constructor(callback) { changed = callback; } observe() {} },
-    getComputedStyle: () => ({ getPropertyValue: name => variables.get(name), colorScheme: "light" }),
-    matchMedia: () => ({ matches: false, addEventListener() {} }),
-    requestAnimationFrame: action => frames.push(action),
-  });
-  vm.runInContext(bridge, context);
-  frames.shift()();
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0].command, "client_titlebar_theme");
-  assert.equal(requests[0].payload.theme.dark, true, "页面深色优先于系统浅色偏好");
-  assert.deepEqual(Array.from(requests[0].payload.theme.background), [24, 24, 24]);
-  variables.set("--bg", "#cde"); root.dataset.theme = "light";
-  changed(); frames.shift()();
-  variables.set("--bg", "#e6f2ff");
-  changed(); frames.shift()();
-  assert.equal(requests.length, 1, "旧同步完成前只保留待同步的最新颜色");
-  completions.shift()();
-  await nextTurn();
-  assert.equal(requests.length, 2);
-  assert.deepEqual(Array.from(requests[1].payload.theme.background), [230, 242, 255]);
-  assert.equal(requests[1].payload.theme.dark, false);
-  completions.shift()();
-  await nextTurn();
-  changed(); frames.shift()();
-  assert.equal(requests.length, 2, "相同颜色不重复发起本机命令");
+  await withWebScript(
+    "theme-bridge.js",
+    {
+      window: host,
+      document: { readyState: "complete", documentElement: root, addEventListener() {} },
+      MutationObserver: class { constructor(callback) { changed = callback; } observe() {} },
+      getComputedStyle: () => ({ getPropertyValue: name => variables.get(name), colorScheme: "light" }),
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      requestAnimationFrame: action => frames.push(action),
+    },
+    async () => {
+      frames.shift()();
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].command, "client_titlebar_theme");
+      assert.equal(requests[0].payload.theme.dark, true, "页面深色优先于系统浅色偏好");
+      assert.deepEqual(Array.from(requests[0].payload.theme.background), [24, 24, 24]);
+      variables.set("--bg", "#cde"); root.dataset.theme = "light";
+      changed(); frames.shift()();
+      variables.set("--bg", "#e6f2ff");
+      changed(); frames.shift()();
+      assert.equal(requests.length, 1, "旧同步完成前只保留待同步的最新颜色");
+      completions.shift()();
+      await nextTurn();
+      assert.equal(requests.length, 2);
+      assert.deepEqual(Array.from(requests[1].payload.theme.background), [230, 242, 255]);
+      assert.equal(requests[1].payload.theme.dark, false);
+      completions.shift()();
+      await nextTurn();
+      changed(); frames.shift()();
+      assert.equal(requests.length, 2, "相同颜色不重复发起本机命令");
+    }
+  );
 });
 
 test("原生顶栏不授予网页窗口控制权限，项目跳转仅接收原生已选项目", async () => {
@@ -173,131 +235,166 @@ test("原生顶栏不授予网页窗口控制权限，项目跳转仅接收原�
   assert.doesNotMatch(command, /choose_project_folder|add_local_folder|service_admin_request/);
 });
 
-function simulatedBridge() {
+async function withSimulatedBridge(fn) {
   const frames = [], requests = [], rootEvents = new Map(), documentEvents = new Map();
   const variables = new Map([["--bg", "#181818"], ["--text", "#ededed"], ["--line", "#343434"]]);
-  const root = { dataset: { theme: "dark" },
-    addEventListener: (name, handler) => rootEvents.set(name, handler) };
-  const document = { readyState: "complete", documentElement: root, visibilityState: "visible",
-    addEventListener: (name, handler) => documentEvents.set(name, handler) };
+  const root = {
+    dataset: { theme: "dark" },
+    addEventListener: (name, handler) => rootEvents.set(name, handler),
+  };
+  const document = {
+    readyState: "complete",
+    documentElement: root,
+    visibilityState: "visible",
+    addEventListener: (name, handler) => documentEvents.set(name, handler),
+  };
   let changed;
-  const host = { __TAURI__: { core: { invoke: async (command, payload) => requests.push({ command, payload }) } },
-    addEventListener() {} };
+  const host = {
+    __TAURI__: { core: { invoke: async (command, payload) => requests.push({ command, payload }) } },
+    addEventListener() {},
+  };
   host.top = host;
-  vm.runInContext(bridge, vm.createContext({
-    window: host, document,
-    MutationObserver: class { constructor(callback) { changed = callback; } observe() {} },
-    getComputedStyle: () => ({ getPropertyValue: name => variables.get(name), colorScheme: "dark" }),
-    matchMedia: () => ({ matches: false, addEventListener() {} }),
-    requestAnimationFrame: callback => frames.push(callback),
-  }));
-  return { frames, requests, variables, document, documentEvents, changed: () => changed(),
-    event: (name, propertyName = "--bg", target = root) => rootEvents.get(name)({ target, propertyName }),
-    async step() {
-      assert.ok(frames.length, "应有待执行的颜色采样帧");
-      frames.shift()(); await nextTurn();
-    } };
+  return withWebScript(
+    "theme-bridge.js",
+    {
+      window: host,
+      document,
+      MutationObserver: class { constructor(callback) { changed = callback; } observe() {} },
+      getComputedStyle: () => ({ getPropertyValue: name => variables.get(name), colorScheme: "dark" }),
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      requestAnimationFrame: callback => frames.push(callback),
+    },
+    () => fn({
+      frames,
+      requests,
+      variables,
+      document,
+      documentEvents,
+      changed: () => changed(),
+      event: (name, propertyName = "--bg", target = root) => rootEvents.get(name)({ target, propertyName }),
+      async step() {
+        assert.ok(frames.length, "应有待执行的颜色采样帧");
+        frames.shift()();
+        await nextTurn();
+      },
+    })
+  );
 }
 
 test("原生顶栏逐帧接收 CSS 渐变的当前颜色，结束时补齐最后一帧并停止采样", async () => {
-  const page = simulatedBridge();
-  await page.step();
-  page.event("transitionrun");
-  page.variables.set("--bg", "rgb(64.5, 80.4, 96.5)");
-  await page.step();
-  assert.deepEqual(Array.from(page.requests.at(-1).payload.theme.background), [65, 80, 97]);
-  const count = page.requests.length;
-  await page.step();
-  assert.equal(page.requests.length, count, "同色帧不重复通信，但过渡期间仍继续采样");
-  assert.equal(page.frames.length, 1);
-  page.variables.set("--bg", "#fafafa");
-  page.event("transitionend");
-  await page.step();
-  assert.deepEqual(Array.from(page.requests.at(-1).payload.theme.background), [250, 250, 250]);
-  assert.equal(page.frames.length, 0, "渐变结束不遗留永久逐帧轮询");
+  await withSimulatedBridge(async page => {
+    await page.step();
+    page.event("transitionrun");
+    page.variables.set("--bg", "rgb(64.5, 80.4, 96.5)");
+    await page.step();
+    assert.deepEqual(Array.from(page.requests.at(-1).payload.theme.background), [65, 80, 97]);
+    const count = page.requests.length;
+    await page.step();
+    assert.equal(page.requests.length, count, "同色帧不重复通信，但过渡期间仍继续采样");
+    assert.equal(page.frames.length, 1);
+    page.variables.set("--bg", "#fafafa");
+    page.event("transitionend");
+    await page.step();
+    assert.deepEqual(Array.from(page.requests.at(-1).payload.theme.background), [250, 250, 250]);
+    assert.equal(page.frames.length, 0, "渐变结束不遗留永久逐帧轮询");
+  });
 });
 
 test("连续改色取消旧过渡后继续新过渡，不相关动画和减少动画模式不启动持续采样", async () => {
-  const page = simulatedBridge();
-  await page.step();
-  page.event("transitionrun", "--bg", {});
-  page.event("transitionrun", "opacity");
-  assert.equal(page.frames.length, 0);
-  page.event("transitionrun");
-  page.event("transitioncancel");
-  page.event("transitionrun");
-  await page.step();
-  assert.equal(page.frames.length, 1);
-  page.event("transitioncancel");
-  await page.step();
-  assert.equal(page.frames.length, 0);
-  page.variables.set("--bg", "#ffffff");
-  page.changed();
-  await page.step();
-  assert.deepEqual(Array.from(page.requests.at(-1).payload.theme.background), [255, 255, 255]);
-  assert.equal(page.frames.length, 0, "没有 CSS 过渡时直接同步当前颜色，不伪造额外动画");
+  await withSimulatedBridge(async page => {
+    await page.step();
+    page.event("transitionrun", "--bg", {});
+    page.event("transitionrun", "opacity");
+    assert.equal(page.frames.length, 0);
+    page.event("transitionrun");
+    page.event("transitioncancel");
+    page.event("transitionrun");
+    await page.step();
+    assert.equal(page.frames.length, 1);
+    page.event("transitioncancel");
+    await page.step();
+    assert.equal(page.frames.length, 0);
+    page.variables.set("--bg", "#ffffff");
+    page.changed();
+    await page.step();
+    assert.deepEqual(Array.from(page.requests.at(-1).payload.theme.background), [255, 255, 255]);
+    assert.equal(page.frames.length, 0, "没有 CSS 过渡时直接同步当前颜色，不伪造额外动画");
+  });
 });
 
 test("隐藏窗口停止过渡采样，恢复时重新同步实际颜色", async () => {
-  const page = simulatedBridge();
-  await page.step();
-  page.event("transitionrun");
-  page.document.visibilityState = "hidden";
-  page.documentEvents.get("visibilitychange")();
-  await page.step();
-  assert.equal(page.frames.length, 0);
-  page.variables.set("--bg", "#eeeeee");
-  page.document.visibilityState = "visible";
-  page.documentEvents.get("visibilitychange")();
-  await page.step();
-  assert.deepEqual(Array.from(page.requests.at(-1).payload.theme.background), [238, 238, 238]);
-  assert.equal(page.frames.length, 0);
+  await withSimulatedBridge(async page => {
+    await page.step();
+    page.event("transitionrun");
+    page.document.visibilityState = "hidden";
+    page.documentEvents.get("visibilitychange")();
+    await page.step();
+    assert.equal(page.frames.length, 0);
+    page.variables.set("--bg", "#eeeeee");
+    page.document.visibilityState = "visible";
+    page.documentEvents.get("visibilitychange")();
+    await page.step();
+    assert.deepEqual(Array.from(page.requests.at(-1).payload.theme.background), [238, 238, 238]);
+    assert.equal(page.frames.length, 0);
+  });
 });
 
 test("任务栏角标桥串行同步并合并连续数字，读完后能清零且拒绝非法计数", async () => {
-  const script = await readFile(new URL("web/unread-bridge.js", base), "utf8");
   const requests = [], completions = [];
-  const host = { __TAURI__: { core: { invoke: (command, payload) => {
-    requests.push({ command, payload });
-    return new Promise(resolve => completions.push(resolve));
-  } } } };
+  const host = {
+    __TAURI__: {
+      core: {
+        invoke: (command, payload) => {
+          requests.push({ command, payload });
+          return new Promise(resolve => completions.push(resolve));
+        },
+      },
+    },
+  };
   host.top = host;
-  vm.runInContext(script, vm.createContext({ window: host }));
-  const badge = host.__ELVES_UNREAD_BADGE__;
-  badge.setCount(1); badge.setCount(2); badge.setCount(3);
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0].command, "client_unread_badge");
-  completions.shift()(); await nextTurn();
-  assert.equal(requests[1].payload.count, 3, "不积压过期的中间计数");
-  badge.setCount(0);
-  completions.shift()(); await nextTurn();
-  assert.equal(requests[2].payload.count, 0);
-  completions.shift()(); await nextTurn();
-  for (const count of [0, -1, NaN, Infinity, 1.5, 0x100000000]) badge.setCount(count);
-  assert.equal(requests.length, 3);
+  await withWebScript("unread-bridge.js", { window: host }, async () => {
+    const badge = host.__ELVES_UNREAD_BADGE__;
+    badge.setCount(1); badge.setCount(2); badge.setCount(3);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].command, "client_unread_badge");
+    completions.shift()(); await nextTurn();
+    assert.equal(requests[1].payload.count, 3, "不积压过期的中间计数");
+    badge.setCount(0);
+    completions.shift()(); await nextTurn();
+    assert.equal(requests[2].payload.count, 0);
+    completions.shift()(); await nextTurn();
+    for (const count of [0, -1, NaN, Infinity, 1.5, 0x100000000]) badge.setCount(count);
+    assert.equal(requests.length, 3);
+  });
 });
 
 test("任务栏桥在一次失败后允许相同计数重试，子框架不能上报应用数字", async () => {
-  const script = await readFile(new URL("web/unread-bridge.js", base), "utf8");
   let requests = 0;
-  const host = { __TAURI__: { core: { invoke: async () => {
-    if (++requests === 1) throw new Error("暂时不可用");
-  } } } };
+  const host = {
+    __TAURI__: {
+      core: {
+        invoke: async () => {
+          if (++requests === 1) throw new Error("暂时不可用");
+        },
+      },
+    },
+  };
   host.top = host;
-  vm.runInContext(script, vm.createContext({ window: host }));
-  host.__ELVES_UNREAD_BADGE__.setCount(2); await nextTurn();
-  host.__ELVES_UNREAD_BADGE__.setCount(2); await nextTurn();
-  assert.equal(requests, 2);
+  await withWebScript("unread-bridge.js", { window: host }, async () => {
+    host.__ELVES_UNREAD_BADGE__.setCount(2); await nextTurn();
+    host.__ELVES_UNREAD_BADGE__.setCount(2); await nextTurn();
+    assert.equal(requests, 2);
+  });
   const child = { top: host };
-  vm.runInContext(script, vm.createContext({ window: child }));
-  assert.equal(child.__ELVES_UNREAD_BADGE__, undefined);
+  await withWebScript("unread-bridge.js", { window: child }, () => {
+    assert.equal(child.__ELVES_UNREAD_BADGE__, undefined);
+  });
 });
 
 test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无复制入口且支持确认与 Esc 关闭", async () => {
-  const [html, css, js, desktop] = await Promise.all([
+  const [html, css, desktop] = await Promise.all([
     readFile(new URL("web/about.html", base), "utf8"),
     readFile(new URL("web/about.css", base), "utf8"),
-    readFile(new URL("web/about.js", base), "utf8"),
     readFile(new URL("src-tauri/src/desktop.rs", base), "utf8"),
   ]);
   assert.match(desktop, /\.inner_size\(512\.0,\s*288\.0\)/);
@@ -343,42 +440,46 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
       },
     },
   };
-  vm.runInContext(js, vm.createContext({
-    URL,
-    window: host,
-    location: { href: "http://tauri.localhost/about.html?version=1.0.0&resourceRevision=2026120329&theme=dark" },
-    document: {
-      documentElement: root,
-      getElementById: id => elements.get(id) || null,
-      addEventListener: (name, fn) => { if (name === "keydown") listeners.keydown = fn; },
+  await withWebScript(
+    "about.js",
+    {
+      window: host,
+      location: { href: "http://tauri.localhost/about.html?version=1.0.0&resourceRevision=2026120329&theme=dark" },
+      document: {
+        documentElement: root,
+        getElementById: id => elements.get(id) || null,
+        addEventListener: (name, fn) => { if (name === "keydown") listeners.keydown = fn; },
+      },
     },
-  }));
-  assert.equal(root.dataset.theme, "dark");
-  assert.equal(elements.get("about-version").textContent, "1.0.0");
-  assert.equal(elements.get("about-resource-revision").textContent, "2026120329");
-  host.__elvesApplyAboutTheme("light");
-  assert.equal(root.dataset.theme, "light", "主窗口切换浅色时应支持原地热切换关于页主题");
+    async () => {
+      assert.equal(root.dataset.theme, "dark");
+      assert.equal(elements.get("about-version").textContent, "1.0.0");
+      assert.equal(elements.get("about-resource-revision").textContent, "2026120329");
+      host.__elvesApplyAboutTheme("light");
+      assert.equal(root.dataset.theme, "light", "主窗口切换浅色时应支持原地热切换关于页主题");
 
-  let prevented = false;
-  listeners.keydown({ key: "Escape", isComposing: false, preventDefault: () => { prevented = true; } });
-  await nextTurn();
-  assert.equal(prevented, true);
-  assert.deepEqual(invokes, ["client_close_about"]);
-  assert.equal(elements.get("about-error").hidden, false);
-  assert.match(elements.get("about-error").textContent, /关闭失败：Error: 窗口正忙/);
-  assert.equal(elements.get("about-confirm").disabled, false, "关闭失败后恢复确认按钮");
+      let prevented = false;
+      listeners.keydown({ key: "Escape", isComposing: false, preventDefault: () => { prevented = true; } });
+      await nextTurn();
+      assert.equal(prevented, true);
+      assert.deepEqual(invokes, ["client_close_about"]);
+      assert.equal(elements.get("about-error").hidden, false);
+      assert.match(elements.get("about-error").textContent, /关闭失败：Error: 窗口正忙/);
+      assert.equal(elements.get("about-confirm").disabled, false, "关闭失败后恢复确认按钮");
 
-  listeners.click();
-  await nextTurn();
-  assert.deepEqual(invokes, ["client_close_about", "client_close_about"]);
-  assert.equal(elements.get("about-error").hidden, true);
-  assert.equal(elements.get("about-confirm").disabled, false, "隐藏复用成功后应立即复位确认按钮");
+      listeners.click();
+      await nextTurn();
+      assert.deepEqual(invokes, ["client_close_about", "client_close_about"]);
+      assert.equal(elements.get("about-error").hidden, true);
+      assert.equal(elements.get("about-confirm").disabled, false, "隐藏复用成功后应立即复位确认按钮");
 
-  host.__elvesPrepareAbout("dark");
-  assert.equal(root.dataset.theme, "dark");
-  listeners.keydown({ key: "Escape", isComposing: false, preventDefault() {} });
-  await nextTurn();
-  assert.deepEqual(invokes, ["client_close_about", "client_close_about", "client_close_about"], "二次打开后 Esc 仍可正常关闭");
+      host.__elvesPrepareAbout("dark");
+      assert.equal(root.dataset.theme, "dark");
+      listeners.keydown({ key: "Escape", isComposing: false, preventDefault() {} });
+      await nextTurn();
+      assert.deepEqual(invokes, ["client_close_about", "client_close_about", "client_close_about"], "二次打开后 Esc 仍可正常关闭");
+    }
+  );
 });
 
 test("系统托盘移除最小化/最大化/刷新三项，顶栏帮助菜单补充检查更新入口", async () => {
