@@ -6,6 +6,32 @@
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
+import { loadTypeScript } from "./harness-undeclared-names.mjs";
+
+const DEFAULT_TS_PACKAGE_JSON = resolve(import.meta.dirname, "..", "apps/elves-management/package.json");
+const tsModuleCache = new Map();
+
+// 复用 scripts/check-harness-assets.mjs 的 TypeScript 解析路径与兜底策略：
+// 1. 优先读取显式传入的 tsPackageJson 或环境变量 HARNESS_TS_PACKAGE_JSON（显式指定时不做静默回退，便于缺失依赖门禁稳定报错）；
+// 2. 默认解析仓库内 apps/elves-management/package.json，失败时兜底尝试当前脚本依赖树；
+// 3. 环境中缺少 typescript 时明确抛错，严禁静默放行直接 CSS 读取检查。
+function requireTypeScript(explicitPackageJson = "") {
+  const configured = explicitPackageJson || process.env.HARNESS_TS_PACKAGE_JSON || "";
+  const cacheKey = configured || DEFAULT_TS_PACKAGE_JSON;
+  if (tsModuleCache.has(cacheKey)) return tsModuleCache.get(cacheKey);
+
+  let ts = loadTypeScript(cacheKey);
+  if (!ts && !configured) {
+    ts = loadTypeScript(import.meta.url);
+  }
+  if (!ts) {
+    throw new Error(
+      `未找到 TypeScript（解析路径：${cacheKey}），无法执行前端测试卫生 CSS 直接读取 AST 检查（请先在 apps/elves-management 执行 npm ci）。`
+    );
+  }
+  tsModuleCache.set(cacheKey, ts);
+  return ts;
+}
 
 // 基础设施与门禁脚本白名单（相对于仓库根目录的 POSIX 路径）
 export const HYGIENE_INFRA_WHITELIST = new Set([
@@ -290,116 +316,243 @@ export function stripJsComments(source) {
 const HARNESS_SOURCE_IMPORT_RE = /(?:\b(?:from|import)\s*|\b(?:import|require)\s*\(\s*)["'`][^"'`]*harness-source\.mjs["'`]/g;
 // 匹配 vm.runInContext / vm.createContext（含别名如 rawVm.runInContext 与解构调用）
 const VM_CONTEXT_CALL_RE = /\b(?:[A-Za-z_$][\w$]*\.)?(?:runInContext|createContext)\s*\(/g;
+const VM_DEBT_HINT_RE = /harness-source\.mjs|runInContext|createContext/;
 // 直接读取或构造 assets/harness/style.css 与 styles/*.css 磁盘路径的目标路径正则（含多参数 join/resolve 拼接结果）
 const DIRECT_STYLE_CSS_TARGET_RE = /(?:^|\/)(?:style\.css|styles\/(?:[^"'`\s/]+\/)*[^"'`\s/]+\.css)$/;
 const SHARED_UI_CSS_TARGET_RE = /(?:^|\/)styles\/shared-ui\.css$/;
-const QUICK_DEBT_HINT_RE = /harness-source\.mjs|runInContext|createContext|\.css\b/;
-const STYLE_CSS_CALL_HEAD_RE = /(?:readFile|readFileSync|new\s+URL|(?:[A-Za-z_$][\w$]*\.)?(?:join|resolve))\s*\(/y;
 
-function skipQuotedLiteral(src, start) {
-  const n = src.length;
-  const quote = src[start];
-  let i = start + 1;
-  while (i < n) {
-    if (src[i] === "\\" && i + 1 < n) { i += 2; continue; }
-    i++;
-    if (src[i - 1] === quote) break;
+const FILE_READ_CALL_NAMES = new Set(["readFile", "readFileSync"]);
+const PATH_JOIN_CALL_NAMES = new Set(["join", "resolve"]);
+// 路径模块接收者白名单规则：仅放行 path / posix / win32 / *Path（大小写不敏感，如 nodePath / filePath），
+// 明确排除 Promise / deferred / deferredLists[1] / arr / filePaths 等非路径对象，消除 .resolve/.join 误报。
+const PATH_RECEIVER_RE = /(?:^posix$|^win32$|path$)/i;
+
+function unwrapParens(ts, expr) {
+  let current = expr;
+  while (current && ts.isParenthesizedExpression(current)) {
+    current = current.expression;
   }
-  return i;
+  return current;
 }
 
-function skipTemplateLiteral(src, start) {
-  const n = src.length;
-  let i = start + 1;
-  while (i < n) {
-    const ch = src[i];
-    if (ch === "\\" && i + 1 < n) { i += 2; continue; }
-    if (ch === "`") return i + 1;
-    if (ch === "$" && src[i + 1] === "{") {
-      i += 2;
-      let depth = 1;
-      while (i < n && depth > 0) {
-        const c = src[i];
-        if (c === "\"" || c === "'") { i = skipQuotedLiteral(src, i); continue; }
-        if (c === "`") { i = skipTemplateLiteral(src, i); continue; }
-        if (c === "{") depth++;
-        else if (c === "}") depth--;
-        i++;
+function getMemberAccess(ts, expr) {
+  const node = unwrapParens(ts, expr);
+  if (!node) return null;
+  if (ts.isPropertyAccessExpression(node)) {
+    return { receiver: unwrapParens(ts, node.expression), name: node.name.text };
+  }
+  if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+    const arg = unwrapParens(ts, node.argumentExpression);
+    if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+      return { receiver: unwrapParens(ts, node.expression), name: arg.text };
+    }
+  }
+  return null;
+}
+
+function isPathLikeReceiver(ts, expr) {
+  const node = unwrapParens(ts, expr);
+  if (!node) return false;
+  if (ts.isIdentifier(node)) {
+    return PATH_RECEIVER_RE.test(node.text);
+  }
+  const member = getMemberAccess(ts, node);
+  if (!member) return false;
+  if (member.name === "posix" || member.name === "win32") {
+    return isPathLikeReceiver(ts, member.receiver);
+  }
+  return /path$/i.test(member.name);
+}
+
+// 仅识别两类直接 CSS 源码读取/路径构造调用：
+// 1. 文件读取调用：裸调用 readFile / readFileSync，或属性调用 *.readFile / *.readFileSync；
+// 2. 路径拼接调用：裸调用 join / resolve，或路径相关接收者（path / posix / win32 / path.posix / *Path）的 .join / .resolve。
+function classifyStyleCssCall(ts, callExpr) {
+  const callee = unwrapParens(ts, callExpr.expression);
+  if (!callee) return null;
+
+  if (ts.isIdentifier(callee)) {
+    if (FILE_READ_CALL_NAMES.has(callee.text)) return { kind: "readFile", bare: true };
+    if (PATH_JOIN_CALL_NAMES.has(callee.text)) return { kind: "pathJoin", bare: true };
+    return null;
+  }
+
+  const member = getMemberAccess(ts, callee);
+  if (!member) return null;
+  if (FILE_READ_CALL_NAMES.has(member.name)) return { kind: "readFile", bare: false };
+  if (PATH_JOIN_CALL_NAMES.has(member.name) && isPathLikeReceiver(ts, member.receiver)) {
+    return { kind: "pathJoin", bare: false };
+  }
+  return null;
+}
+
+function isFileUrlToPathCall(ts, callExpr) {
+  const callee = unwrapParens(ts, callExpr.expression);
+  if (!callee) return false;
+  if (ts.isIdentifier(callee)) return callee.text === "fileURLToPath";
+  const member = getMemberAccess(ts, callee);
+  return Boolean(member && member.name === "fileURLToPath");
+}
+
+function isUrlNewExpression(ts, expr) {
+  const node = unwrapParens(ts, expr);
+  if (!node || !ts.isNewExpression(node)) return false;
+  const ctor = unwrapParens(ts, node.expression);
+  if (!ctor) return false;
+  if (ts.isIdentifier(ctor)) return ctor.text === "URL";
+  const member = getMemberAccess(ts, ctor);
+  return Boolean(member && member.name === "URL");
+}
+
+function isImportMetaUrlExpr(ts, expr) {
+  const member = getMemberAccess(ts, expr);
+  if (!member || member.name !== "url") return false;
+  const recv = unwrapParens(ts, member.receiver);
+  return Boolean(
+    recv
+    && ts.isMetaProperty(recv)
+    && recv.keywordToken === ts.SyntaxKind.ImportKeyword
+    && recv.name.text === "meta"
+  );
+}
+
+// 判断节点是否属于明显非路径字面量（对象/数组/函数/类/布尔/数字/正则等），
+// 用于排除裸 resolve({...}) / resolve([...]) 等非 node:path 调用，并防止穿透对象字面量字段。
+function isNonPathLiteralExpr(ts, expr) {
+  const node = unwrapParens(ts, expr);
+  if (!node) return true;
+  return ts.isObjectLiteralExpression(node)
+    || ts.isArrayLiteralExpression(node)
+    || ts.isFunctionExpression(node)
+    || ts.isArrowFunction(node)
+    || ts.isClassExpression(node)
+    || ts.isNumericLiteral(node)
+    || ts.isBigIntLiteral(node)
+    || ts.isRegularExpressionLiteral(node)
+    || node.kind === ts.SyntaxKind.TrueKeyword
+    || node.kind === ts.SyntaxKind.FalseKeyword
+    || node.kind === ts.SyntaxKind.NullKeyword;
+}
+
+function hasDisallowedBarePathArg(ts, args) {
+  for (const arg of args) {
+    const unwrapped = unwrapParens(ts, arg);
+    if (
+      unwrapped
+      && (ts.isObjectLiteralExpression(unwrapped) || ts.isArrayLiteralExpression(unwrapped))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 归约字符串字面量、模板字面量（插值用 __expr__ 占位）与 `+` 二元拼接表达式；
+// 仅当至少含有一处字面量或内嵌路径表达式时返回字符串，不穿透对象字面量或不相关函数调用。
+function evaluateStringishExpr(ts, expr, consumedNodes) {
+  const node = unwrapParens(ts, expr);
+  if (!node) return null;
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return node.text;
+  }
+  if (ts.isTemplateExpression(node)) {
+    let text = node.head.text;
+    for (const span of node.templateSpans) {
+      const inner = evaluateStringishExpr(ts, span.expression, consumedNodes);
+      if (inner !== null) {
+        text += inner;
+      } else {
+        const nested = extractPathSegmentsFromExpr(ts, span.expression, consumedNodes);
+        text += nested.length > 0 ? nested.join("/") : "__expr__";
       }
-      continue;
+      text += span.literal.text;
     }
-    i++;
+    return text;
   }
-  return n;
-}
-
-// 查找从 openIdx（指向 '('）开始的配对 ')'，跳过引号与模板字符串内部括号，确保绝不跨出当前调用参数区间。
-function findMatchingParen(src, openIdx) {
-  const n = src.length;
-  let depth = 0;
-  let i = openIdx;
-  while (i < n) {
-    const ch = src[i];
-    if (ch === "\"" || ch === "'") { i = skipQuotedLiteral(src, i); continue; }
-    if (ch === "`") { i = skipTemplateLiteral(src, i); continue; }
-    if (ch === "(") depth++;
-    else if (ch === ")") {
-      depth--;
-      if (depth === 0) return i;
-    }
-    i++;
-  }
-  return -1;
-}
-
-function decodeSimpleStringBody(raw) {
-  return raw.replace(/\\(.)/g, "$1");
-}
-
-// 提取指定调用参数区间内的全部字符串与模板字面量（模板插值替换为 __expr__ 占位，用于拦截多参数路径拼接与模板绕过）。
-function extractStringLiteralsInRange(src, start, end) {
-  const literals = [];
-  let i = start;
-  while (i < end) {
-    const ch = src[i];
-    if (ch === "\"" || ch === "'") {
-      const nextIdx = Math.min(end, skipQuotedLiteral(src, i));
-      const raw = src.slice(i + 1, nextIdx - (src[nextIdx - 1] === ch ? 1 : 0));
-      literals.push(decodeSimpleStringBody(raw));
-      i = nextIdx;
-      continue;
-    }
-    if (ch === "`") {
-      let j = i + 1;
-      let text = "";
-      while (j < end) {
-        const c = src[j];
-        if (c === "\\" && j + 1 < end) { text += src[j + 1]; j += 2; continue; }
-        if (c === "`") { j++; break; }
-        if (c === "$" && src[j + 1] === "{") {
-          text += "__expr__";
-          j += 2;
-          let depth = 1;
-          while (j < end && depth > 0) {
-            const inner = src[j];
-            if (inner === "\"" || inner === "'") { j = Math.min(end, skipQuotedLiteral(src, j)); continue; }
-            if (inner === "`") { j = Math.min(end, skipTemplateLiteral(src, j)); continue; }
-            if (inner === "{") depth++;
-            else if (inner === "}") depth--;
-            j++;
-          }
-          continue;
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const parts = [];
+    let hasLiteral = false;
+    const collectPlus = current => {
+      const unwrapped = unwrapParens(ts, current);
+      if (!unwrapped) return;
+      if (ts.isBinaryExpression(unwrapped) && unwrapped.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        collectPlus(unwrapped.left);
+        collectPlus(unwrapped.right);
+        return;
+      }
+      const lit = evaluateStringishExpr(ts, unwrapped, consumedNodes);
+      if (lit !== null) {
+        hasLiteral = true;
+        parts.push(lit);
+      } else {
+        const nested = extractPathSegmentsFromExpr(ts, unwrapped, consumedNodes);
+        if (nested.length > 0) {
+          hasLiteral = true;
+          parts.push(nested.join("/"));
+        } else {
+          parts.push("__expr__");
         }
-        text += c;
-        j++;
       }
-      literals.push(text);
-      i = j;
-      continue;
-    }
-    i++;
+    };
+    collectPlus(node);
+    return hasLiteral ? parts.join("") : null;
   }
-  return literals;
+  return null;
+}
+
+// 从单个直接路径参数提取路径片段：支持字符串/模板/`+` 拼接、内嵌 path.join/path.resolve、fileURLToPath 与 new URL；
+// 严禁穿透对象字面量 { path: "..." }、数组字面量或不相关调用（如 p.replace(...) / Promise.resolve(...) / readFile(...)）。
+function extractPathSegmentsFromExpr(ts, expr, consumedNodes) {
+  const node = unwrapParens(ts, expr);
+  if (!node || isNonPathLiteralExpr(ts, node)) return [];
+
+  const str = evaluateStringishExpr(ts, node, consumedNodes);
+  if (str !== null) return [str];
+
+  if (ts.isCallExpression(node)) {
+    const callInfo = classifyStyleCssCall(ts, node);
+    if (callInfo && callInfo.kind === "pathJoin") {
+      if (callInfo.bare && hasDisallowedBarePathArg(ts, node.arguments)) {
+        return [];
+      }
+      consumedNodes.push(node);
+      return extractPathSegmentsFromArgs(ts, node.arguments, consumedNodes);
+    }
+    if (isFileUrlToPathCall(ts, node) && node.arguments.length >= 1) {
+      return extractPathSegmentsFromExpr(ts, node.arguments[0], consumedNodes);
+    }
+    return [];
+  }
+
+  if (isUrlNewExpression(ts, node)) {
+    if (node.arguments && node.arguments.length >= 1) {
+      consumedNodes.push(node);
+      return extractPathSegmentsFromExpr(ts, node.arguments[0], consumedNodes);
+    }
+    return [];
+  }
+
+  const member = getMemberAccess(ts, node);
+  if (member && (member.name === "pathname" || member.name === "href") && isUrlNewExpression(ts, member.receiver)) {
+    return extractPathSegmentsFromExpr(ts, member.receiver, consumedNodes);
+  }
+
+  return [];
+}
+
+function extractPathSegmentsFromArgs(ts, args, consumedNodes) {
+  const segments = [];
+  let hasRealSegment = false;
+  for (const arg of args) {
+    const extracted = extractPathSegmentsFromExpr(ts, arg, consumedNodes);
+    if (extracted.length > 0) {
+      hasRealSegment = true;
+      for (const seg of extracted) segments.push(seg);
+    } else {
+      segments.push("__expr__");
+    }
+  }
+  return hasRealSegment ? segments : [];
 }
 
 function matchDirectStyleCssTarget(literals) {
@@ -433,107 +586,100 @@ function matchDirectStyleCssTarget(literals) {
   return null;
 }
 
-// 在已剥离注释的源码上按括号平衡参数区间扫描直接读取或构造 style.css / styles/*.css 的调用：
-// - 外层 readFile/readFileSync 命中时直接跳过其参数区间，避免嵌套 path.join/new URL 重复计数；
-// - 严格限定在当前调用的 (...) 内，杜绝跨过 `)` 吞掉后续 HTML `<link rel="stylesheet" href="/styles/features.css">` 夹具产生误报；
-// - 跳过普通字符串与模板静态文本，但正常扫描模板插值 `${...}` 内的调用表达式。
-function scanDirectStyleCssReads(stripped) {
+// 使用 TypeScript JS AST 精确遍历识别直接读取/构造 style.css 与 styles/*.css 磁盘路径的调用：
+// - 天然 immune 于正则字面量（如 /closeOthers:\s*'<path /、/[\s"'=<>`]/）、注释、字符串与模板插值嵌套，彻底消除手写扫描器失明；
+// - 外层 readFile/readFileSync 或外层 path.join/resolve 命中时仅抑制其直接包裹的内层路径构造节点（避免一次读取重复记 2 次），
+//   但仍继续递归遍历全部子节点，确保绝不吞掉 Promise.resolve([readFile(...), readFile(...)]) 等外层调用内部嵌套的 readFile 调用。
+function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
   let directStyleCssReads = 0;
   let directSharedUiFixtureReads = 0;
-  const n = stripped.length;
-  const templateBraceStack = [];
-  let i = 0;
+  if (!raw) {
+    return { directStyleCssReads, directSharedUiFixtureReads };
+  }
 
-  function skipTemplateText() {
-    while (i < n) {
-      const c = stripped[i];
-      if (c === "\\" && i + 1 < n) { i += 2; continue; }
-      if (c === "`") { i++; return; }
-      if (c === "$" && stripped[i + 1] === "{") {
-        i += 2;
-        templateBraceStack.push(1);
-        return;
-      }
-      i++;
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    raw,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.JS
+  );
+  const suppressedPathNodes = new Set();
+
+  function recordHit(target, consumedNodes) {
+    directStyleCssReads++;
+    if (SHARED_UI_CSS_TARGET_RE.test(target)) {
+      directSharedUiFixtureReads++;
+    }
+    for (const inner of consumedNodes) {
+      suppressedPathNodes.add(inner);
     }
   }
 
-  while (i < n) {
-    const ch = stripped[i];
-    if (ch === "\"" || ch === "'") {
-      i = skipQuotedLiteral(stripped, i);
-      continue;
-    }
-    if (ch === "`") {
-      i++;
-      skipTemplateText();
-      continue;
-    }
-    if (ch === "{") {
-      if (templateBraceStack.length) templateBraceStack[templateBraceStack.length - 1]++;
-      i++;
-      continue;
-    }
-    if (ch === "}") {
-      if (templateBraceStack.length) {
-        templateBraceStack[templateBraceStack.length - 1]--;
-        if (templateBraceStack[templateBraceStack.length - 1] === 0) {
-          templateBraceStack.pop();
-          i++;
-          skipTemplateText();
-          continue;
-        }
-      }
-      i++;
-      continue;
-    }
-    if (/[A-Za-z_$]/.test(ch)) {
-      const prevCh = i > 0 ? stripped[i - 1] : "";
-      if (!/[A-Za-z0-9_$]/.test(prevCh)) {
-        STYLE_CSS_CALL_HEAD_RE.lastIndex = i;
-        const match = STYLE_CSS_CALL_HEAD_RE.exec(stripped);
-        if (match) {
-          const openIdx = i + match[0].length - 1;
-          const closeIdx = findMatchingParen(stripped, openIdx);
-          if (closeIdx > openIdx) {
-            const literals = extractStringLiteralsInRange(stripped, openIdx + 1, closeIdx);
-            const target = matchDirectStyleCssTarget(literals);
+  function visit(node) {
+    if (ts.isCallExpression(node) && !suppressedPathNodes.has(node)) {
+      const callInfo = classifyStyleCssCall(ts, node);
+      if (callInfo) {
+        if (callInfo.kind === "readFile") {
+          for (const arg of node.arguments) {
+            const consumed = [];
+            const segments = extractPathSegmentsFromExpr(ts, arg, consumed);
+            const target = matchDirectStyleCssTarget(segments);
             if (target) {
-              directStyleCssReads++;
-              if (SHARED_UI_CSS_TARGET_RE.test(target)) {
-                directSharedUiFixtureReads++;
-              }
+              recordHit(target, consumed);
+              break;
             }
-            i = closeIdx + 1;
-            continue;
+          }
+        } else if (callInfo.kind === "pathJoin") {
+          if (!callInfo.bare || !hasDisallowedBarePathArg(ts, node.arguments)) {
+            const consumed = [];
+            const segments = extractPathSegmentsFromArgs(ts, node.arguments, consumed);
+            const target = matchDirectStyleCssTarget(segments);
+            if (target) {
+              recordHit(target, consumed);
+            }
           }
         }
       }
-      while (i < n && /[A-Za-z0-9_$]/.test(stripped[i])) i++;
-      continue;
+    } else if (
+      ts.isNewExpression(node)
+      && !suppressedPathNodes.has(node)
+      && isUrlNewExpression(ts, node)
+      && node.arguments
+      && node.arguments.length >= 2
+      && isImportMetaUrlExpr(ts, node.arguments[1])
+    ) {
+      // 独立构造基于 import.meta.url 的本地 CSS 文件 URL（排除浏览器 HTTP 夹具 new URL("/style.css", baseUrl)）
+      const consumed = [];
+      const segments = extractPathSegmentsFromExpr(ts, node.arguments[0], consumed);
+      const target = matchDirectStyleCssTarget(segments);
+      if (target) {
+        recordHit(target, consumed);
+      }
     }
-    i++;
+
+    ts.forEachChild(node, visit);
   }
 
+  visit(sourceFile);
   return { directStyleCssReads, directSharedUiFixtureReads };
 }
 
-export function countTestHygieneDebt(source) {
+export function countTestHygieneDebt(source, options = {}) {
   const raw = String(source || "");
-  if (!QUICK_DEBT_HINT_RE.test(raw)) {
-    return {
-      harnessSourceImports: 0,
-      vmContextCalls: 0,
-      vmAndHarnessSourceCount: 0,
-      directStyleCssReadCount: 0,
-      directSharedUiFixtureReadCount: 0,
-      directNonSharedStyleCssReadCount: 0,
-    };
+  const filePath = typeof options === "string" ? options : (options.filePath || "inline.mjs");
+  const tsPackageJson = typeof options === "object" && options ? (options.tsPackageJson || "") : "";
+  const ts = requireTypeScript(tsPackageJson);
+
+  let harnessSourceImports = 0;
+  let vmContextCalls = 0;
+  if (VM_DEBT_HINT_RE.test(raw)) {
+    const stripped = stripJsComments(raw);
+    harnessSourceImports = (stripped.match(HARNESS_SOURCE_IMPORT_RE) || []).length;
+    vmContextCalls = (stripped.match(VM_CONTEXT_CALL_RE) || []).length;
   }
-  const stripped = stripJsComments(raw);
-  const harnessSourceImports = (stripped.match(HARNESS_SOURCE_IMPORT_RE) || []).length;
-  const vmContextCalls = (stripped.match(VM_CONTEXT_CALL_RE) || []).length;
-  const { directStyleCssReads, directSharedUiFixtureReads } = scanDirectStyleCssReads(stripped);
+
+  const { directStyleCssReads, directSharedUiFixtureReads } = scanDirectStyleCssReadsAst(ts, raw, filePath);
   return {
     harnessSourceImports,
     vmContextCalls,
@@ -570,7 +716,9 @@ export function checkTestHygieneEntries(entries, {
   vmCeilings = LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS,
   cssReadCeilings = LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS,
   sharedUiFixtureCeilings = BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS,
+  tsPackageJson = "",
 } = {}) {
+  requireTypeScript(tsPackageJson);
   const errors = [];
 
   for (const [rawRel, source] of entries) {
@@ -582,7 +730,7 @@ export function checkTestHygieneEntries(entries, {
       directStyleCssReadCount,
       directSharedUiFixtureReadCount,
       directNonSharedStyleCssReadCount,
-    } = countTestHygieneDebt(source);
+    } = countTestHygieneDebt(source, { filePath: relPath, tsPackageJson });
 
     if (vmAndHarnessSourceCount > 0) {
       const ceiling = Object.prototype.hasOwnProperty.call(vmCeilings, relPath) ? vmCeilings[relPath] : 0;

@@ -617,6 +617,112 @@ test("harness-test-hygiene：拦截多参数 join/resolve 拆段绕过，按括�
   assert.deepEqual(checkTestHygieneEntries([["scripts/clean-cross-paren.test.mjs", crossParenClean]]), []);
 });
 
+test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号失明、排除非路径 resolve/join 误报且不吞嵌套 readFile", () => {
+  // 1) 单引号/双引号/反引号正则字面量后紧跟 readFile 必须精准检出 1（修复手写扫描器末尾失明根因）
+  const afterSingleQuoteRegex = [
+    "const re1 = /closeOthers:\\s*'<path /;",
+    'const css = await readFile("assets/harness/styles/features.css", "utf8");',
+  ].join("\n");
+  assert.equal(
+    countTestHygieneDebt(afterSingleQuoteRegex).directStyleCssReadCount,
+    1,
+    "单引号正则字面量 /closeOthers:\\s*'<path / 之后的 readFile 必须精准检出 1"
+  );
+
+  const afterMultiQuoteAndBacktickRegex = [
+    "const re1 = /closeOthers:\\s*'<path /;",
+    "const re2 = /[\\s\"'=<>`]/;",
+    'const css = await readFile("assets/harness/styles/features.css", "utf8");',
+  ].join("\n");
+  assert.equal(
+    countTestHygieneDebt(afterMultiQuoteAndBacktickRegex).directStyleCssReadCount,
+    1,
+    "含单引号/双引号/反引号正则字面量（/closeOthers:\\s*'<path /、/[\\s\"'=<>`]/）后的 readFile 必须精准检出 1"
+  );
+
+  // 2) 单引号正则后紧跟普通字符串提及 readFile 必须为 0（不反相误报）
+  const stringAfterSingleQuoteRegex = [
+    "const re = /closeOthers:\\s*'<path /;",
+    "const hint = 'do not call readFile(\"assets/harness/style.css\") here';",
+  ].join("\n");
+  assert.equal(
+    countTestHygieneDebt(stringAfterSingleQuoteRegex).directStyleCssReadCount,
+    0,
+    "单引号正则后的普通字符串字面量不得反相误报"
+  );
+
+  // 3) 参数内伴随含引号正则字面量的调用必须精准检出 1
+  const regexInsideReadFileArgs = [
+    'const css = await readFile(p.replace(/["\']/g, ""), "assets/harness/style.css");',
+  ].join("\n");
+  assert.equal(
+    countTestHygieneDebt(regexInsideReadFileArgs).directStyleCssReadCount,
+    1,
+    '参数内含正则 await readFile(p.replace(/["\']/g, ""), "assets/harness/style.css") 必须精准检出 1'
+  );
+
+  // 4) Promise.resolve / deferred.resolve / deferredLists[1].resolve / arr.join / 裸 resolve({...}) 必须为 0
+  const nonPathResolveAndJoin = [
+    'const a = Promise.resolve({ path: "assets/harness/styles/features.css", status: "M" });',
+    'const b = deferredLists[1].resolve([{ path: "assets/harness/styles/features.css", section: "unstaged" }]);',
+    'const c = deferred.resolve("assets/harness/styles/features.css");',
+    'const d = arr.join("assets/harness/styles/features.css");',
+    'const e = new Promise(resolve => resolve({ path: "assets/harness/styles/features.css" }));',
+    'const f = new Promise(resolve => resolve(["assets/harness/styles/features.css"]));',
+  ].join("\n");
+  assert.equal(
+    countTestHygieneDebt(nonPathResolveAndJoin).directStyleCssReadCount,
+    0,
+    "Promise.resolve / deferredLists[1].resolve / deferred.resolve / arr.join / 裸对象或数组 resolve 不得误报"
+  );
+  assert.deepEqual(
+    checkTestHygieneEntries([["scripts/clean-non-path-resolve.test.mjs", nonPathResolveAndJoin]]),
+    []
+  );
+
+  // 5) 非路径外层调用包裹多个嵌套 readFile 时必须正常递归并精准计为 2（绝不吞掉子节点）
+  const nestedReadFilesInPromiseResolve = [
+    'const [a, b] = await Promise.resolve([',
+    '  readFile("assets/harness/style.css", "utf8"),',
+    '  readFile("assets/harness/styles/tokens.css", "utf8"),',
+    "]);",
+  ].join("\n");
+  assert.equal(
+    countTestHygieneDebt(nestedReadFilesInPromiseResolve).directStyleCssReadCount,
+    2,
+    "Promise.resolve([...]) 内嵌两个 readFile 必须精准计为 2"
+  );
+
+  // 6) 路径模块变体、文件读取属性调用、模板字面量与 `+` 拼接均须精准识别且不重复计数
+  const pathVariantsAndConcat = [
+    'const p1 = path.posix.join(root, "assets", "harness", "styles", "features.css");',
+    'const p2 = path.win32.resolve(root, "assets/harness/style.css");',
+    'const p3 = nodePath.join(root, "assets", "harness", "styles", "layout.css");',
+    'const p4 = filePath.resolve(root, "assets/harness/styles/tokens.css");',
+    'const c1 = await fsPromises.readFile(`${root}/assets/harness/styles/conversation.css`, "utf8");',
+    'const c2 = await promises.readFile(root + "/assets/harness/" + "style.css", "utf8");',
+    'const c3 = await fs.readFileSync(path.posix.join(root, "assets/harness/styles/features.css"), "utf8");',
+  ].join("\n");
+  assert.equal(
+    countTestHygieneDebt(pathVariantsAndConcat).directStyleCssReadCount,
+    7,
+    "7 处不同路径模块接收者/读取调用/模板与拼接形式应精准计 7 处（外层 readFile 包裹 path.posix.join 不重复计数）"
+  );
+
+  // 7) 环境中缺少 TypeScript 时必须明确抛错，严禁静默返回 0 放行
+  const missingPkg = resolve(import.meta.dirname, "__missing_ts_hygiene__/package.json");
+  assert.throws(
+    () => countTestHygieneDebt("const ok = 1;", { tsPackageJson: missingPkg }),
+    /未找到 TypeScript/,
+    "缺少 TypeScript 时 countTestHygieneDebt 必须显式抛错"
+  );
+  assert.throws(
+    () => checkTestHygieneEntries([], { tsPackageJson: missingPkg }),
+    /未找到 TypeScript/,
+    "缺少 TypeScript 时 checkTestHygieneEntries 必须显式抛错"
+  );
+});
+
 test("stripJsComments：正确处理 ++/--、成员属性 .return、换行 ASI 与条件 ) 后正则上下文", () => {
   // 1) ++ / -- 后紧跟除法与行尾注释，不得把 `/ 2; //` 误判为正则导致注释残留
   const incDecSample = `
