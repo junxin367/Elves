@@ -466,6 +466,7 @@ pub(super) async fn changes_value(
             let root = resolve_workspace_root(cwd.clone(), &authorization).await?;
             return state
                 .controller
+                .workspace
                 .workspace_changes
                 .read(
                     root.clone(),
@@ -476,6 +477,7 @@ pub(super) async fn changes_value(
                         if all_repositories {
                             state
                                 .controller
+                                .workspace
                                 .workspace_changes
                                 .repositories(root)
                                 .await?
@@ -617,6 +619,7 @@ pub(super) async fn change_value(
         if let Some(root) = live_root {
             state
                 .controller
+                .workspace
                 .workspace_changes
                 .read(
                     root,
@@ -1322,6 +1325,7 @@ pub(super) async fn paths_exist_value(
         // 避免返回 429 触发前端 WS->HTTP->次通道 3 倍重试及全站线路 15-60s 熔断。
         let permit = state
             .controller
+            .workspace
             .workspace_paths_exist_slots
             .clone()
             .acquire_owned()

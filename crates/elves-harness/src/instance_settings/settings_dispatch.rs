@@ -252,6 +252,7 @@ async fn execute_codex_claude_settings(
         // 通过独立 Codex CLI app-server 的 memory/reset 清空本地记忆，不桥接 Codex App。
         state
             .controller
+            .engines
             .harness
             .reset_memories(authorization)
             .await
@@ -384,6 +385,7 @@ async fn handle_install_operation(
         *environment = resolve_environment_for_instance(environments, instance)?;
         state
             .controller
+            .engines
             .shared_settings
             .instance_changed(&state.controller, instance);
     }
@@ -425,7 +427,8 @@ async fn build_uninstalled_settings_response(
         .check()
         .await
         .map_err(crate::authorization_error)?;
-    let (settings_epoch, instance_revision) = state.controller.shared_settings.instance_version();
+    let (settings_epoch, instance_revision) =
+        state.controller.engines.shared_settings.instance_version();
     let runtime_view = runtime::build_runtime_view(
         state,
         target,
@@ -561,6 +564,7 @@ async fn handle_antigravity_operation(
                 force_reload = true;
                 state
                     .controller
+                    .engines
                     .shared_settings
                     .instance_changed(&state.controller, instance);
             }
@@ -646,6 +650,7 @@ async fn handle_codex_claude_update_operation(
             *force_reload = true;
             state
                 .controller
+                .engines
                 .shared_settings
                 .instance_changed(&state.controller, instance);
         }
@@ -844,11 +849,11 @@ async fn apply_codex_claude_save(
         || changes.contains_key("compactionModelMode")
         || changes.contains_key("hiddenModelIds")
     {
-        state.controller.shared_settings.instance_settings_changed(
-            &state.controller,
-            instance,
-            &payload["settings"],
-        );
+        state
+            .controller
+            .engines
+            .shared_settings
+            .instance_settings_changed(&state.controller, instance, &payload["settings"]);
     }
     Ok(())
 }
@@ -954,6 +959,7 @@ async fn save_codex_claude_special_change(
         if changes["persistentSideThreads"] == true {
             state
                 .controller
+                .engines
                 .harness
                 .require_persistent_sides()
                 .await
@@ -1164,11 +1170,11 @@ async fn save_instance_skill_change(
             authorization,
         )
         .await?;
-        state.controller.shared_settings.instance_settings_changed(
-            &state.controller,
-            instance,
-            &payload["settings"],
-        );
+        state
+            .controller
+            .engines
+            .shared_settings
+            .instance_settings_changed(&state.controller, instance, &payload["settings"]);
         return Ok(());
     }
     if section != "skills"
@@ -1183,15 +1189,16 @@ async fn save_instance_skill_change(
     }
     state
         .controller
+        .engines
         .harness
         .settings_skills(&target.home, Some(&changes["skill"]), authorization)
         .await
         .map_err(crate::authorization_error)?;
-    state.controller.shared_settings.instance_settings_changed(
-        &state.controller,
-        instance,
-        &payload["settings"],
-    );
+    state
+        .controller
+        .engines
+        .shared_settings
+        .instance_settings_changed(&state.controller, instance, &payload["settings"]);
     Ok(())
 }
 
@@ -1361,7 +1368,8 @@ async fn build_codex_claude_response_locked(
         .check()
         .await
         .map_err(crate::authorization_error)?;
-    let (settings_epoch, instance_revision) = state.controller.shared_settings.instance_version();
+    let (settings_epoch, instance_revision) =
+        state.controller.engines.shared_settings.instance_version();
     let mut response = json!({
         "ok":true,"instanceId":instance,"backend":target.backend,
         "settingsEpoch":settings_epoch,"instanceRevision":instance_revision,
@@ -1417,11 +1425,17 @@ async fn load_codex_claude_extension_inventory(
         let native = if section == "skills" {
             state
                 .controller
+                .engines
                 .harness
                 .settings_skills(&target.home, None, authorization)
                 .await
         } else {
-            state.controller.harness.settings_hooks(&target.home).await
+            state
+                .controller
+                .engines
+                .harness
+                .settings_hooks(&target.home)
+                .await
         }
         .map_err(crate::authorization_error)?;
         inventory["data"] = native["data"].clone();

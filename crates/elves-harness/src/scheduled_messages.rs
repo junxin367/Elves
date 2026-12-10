@@ -340,9 +340,9 @@ impl ScheduledMessages {
     }
 
     pub(crate) async fn tick(self: &Arc<Self>, controller: &Arc<HarnessController>) {
-        if controller.closing.load(Ordering::Acquire)
-            || !controller.desktop_running.load(Ordering::Acquire)
-                && !controller.running.load(Ordering::SeqCst)
+        if controller.tunnel.closing.load(Ordering::Acquire)
+            || !controller.auth.desktop_running.load(Ordering::Acquire)
+                && !controller.tunnel.running.load(Ordering::SeqCst)
         {
             return;
         }
@@ -396,7 +396,7 @@ impl ScheduledMessages {
             if !matches!(&result, Ok(value) if value["state"] == "pending") {
                 break result;
             }
-            if controller.closing.load(Ordering::Acquire) {
+            if controller.tunnel.closing.load(Ordering::Acquire) {
                 return;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -504,7 +504,7 @@ impl ScheduledMessages {
         // 临时侧边同时前置拦截 `/goal <目标>`，与实时发送边界一致。
         if thread_id.starts_with("antigravity-") {
             super::antigravity::validate_goal_control_payload(payload)?;
-            if controller.antigravity.is_ephemeral_side(&thread_id) {
+            if controller.engines.antigravity.is_ephemeral_side(&thread_id) {
                 super::antigravity::validate_ephemeral_side_goal_payload(payload)?;
             }
         }
@@ -515,7 +515,10 @@ impl ScheduledMessages {
         )?;
         // 只核对会话仍然存在：完整详情要读历史（Claude 还要经 WSL 检查占用进程），不能为设置定时消息而加载。
         // 进行中的临时侧边会话没有可单独读取的原生记录，沿用详情接口（也能拒绝已关闭的侧边会话）。
-        let agy_side_summary = controller.antigravity.known_side_summary(&thread_id);
+        let agy_side_summary = controller
+            .engines
+            .antigravity
+            .known_side_summary(&thread_id);
         if agy_side_summary
             .as_ref()
             .is_some_and(|summary| summary["readOnly"] == true)
@@ -524,7 +527,8 @@ impl ScheduledMessages {
                 ApiError::new(409, "此侧边会话已结束或仅支持只读查看，无法创建定时消息").into(),
             );
         }
-        let detail = controller.harness.known_side(&thread_id).await || agy_side_summary.is_some();
+        let detail =
+            controller.engines.harness.known_side(&thread_id).await || agy_side_summary.is_some();
         let response = controller
             .call_backend(
                 if detail { "thread" } else { "workspaceContext" },
@@ -677,7 +681,7 @@ impl ScheduledMessages {
         // 临时侧边同时拦截 `/goal <目标>`，避免先建合法定时消息再通过 update 绕过前置校验。
         if thread_id.starts_with("antigravity-") {
             super::antigravity::validate_goal_control_payload(&next.payload)?;
-            if controller.is_some_and(|c| c.antigravity.is_ephemeral_side(&thread_id)) {
+            if controller.is_some_and(|c| c.engines.antigravity.is_ephemeral_side(&thread_id)) {
                 super::antigravity::validate_ephemeral_side_goal_payload(&next.payload)?;
             }
         }
@@ -1588,9 +1592,9 @@ mod tests {
             enabled: true,
             ..Default::default()
         });
-        controller.running.store(true, Ordering::SeqCst);
+        controller.tunnel.running.store(true, Ordering::SeqCst);
         let device = {
-            let mut auth = controller.auth.lock().await;
+            let mut auth = controller.auth.state.lock().await;
             let device = crate::Device {
                 id: "scheduled-device".into(),
                 name: "定时发送测试".into(),
@@ -1606,7 +1610,7 @@ mod tests {
             device
         };
         let thread_id = "01234567-89ab-4cde-8123-456789abcdef";
-        let store = controller.scheduled_messages.clone();
+        let store = controller.engines.scheduled_messages.clone();
         let schedule = |request: &str, prompt: &str| {
             controller.execute(
                 device.clone(),
@@ -1854,7 +1858,7 @@ mod tests {
         });
         let controller =
             HarnessController::with_test_backend(bridge, directory.path().to_path_buf()).unwrap();
-        let store = controller.scheduled_messages.clone();
+        let store = controller.engines.scheduled_messages.clone();
         let device = crate::Device {
             id: "desktop-dev".into(),
             name: "Desktop".into(),
@@ -1919,7 +1923,7 @@ mod tests {
         let (_dir, auth_a) = crate::tests::service_dispatch_fixture().await;
         let controller = auth_a.controller.clone();
         let other_device = {
-            let mut auth = controller.auth.lock().await;
+            let mut auth = controller.auth.state.lock().await;
             let key_id = auth.access_key.as_ref().unwrap().id.clone();
             let device = crate::Device {
                 id: "other-scheduled-device".into(),
@@ -1936,7 +1940,7 @@ mod tests {
             device
         };
         let auth_b = controller.authorization(other_device, Some("send"));
-        let store = controller.scheduled_messages.clone();
+        let store = controller.engines.scheduled_messages.clone();
         let now = crate::now_ms();
         let thread_id = "01234567-89ab-4cde-8123-456789abcdef";
         let mut msg = message(1, thread_id, now + 60_000, now, 1);

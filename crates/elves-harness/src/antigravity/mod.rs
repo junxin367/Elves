@@ -1330,6 +1330,7 @@ impl Antigravity {
         };
         // 只更新用户在「设置 → 会话实例」里显式启用的实例，默认关闭的不替用户更新。
         let enabled = controller
+            .engines
             .shared_settings
             .enabled_antigravity_instance_ids()
             .await;
@@ -1496,6 +1497,7 @@ impl Antigravity {
                 return;
             };
             let enabled = controller
+                .engines
                 .shared_settings
                 .enabled_antigravity_instance_ids()
                 .await;
@@ -1757,7 +1759,7 @@ impl Antigravity {
                 .controller
                 .get()
                 .and_then(Weak::upgrade)
-                .is_some_and(|c| c.closing.load(Ordering::Acquire))
+                .is_some_and(|c| c.tunnel.closing.load(Ordering::Acquire))
     }
 
     pub(crate) async fn release(self: &Arc<Self>) {

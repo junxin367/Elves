@@ -357,9 +357,11 @@ impl ScheduledTasks {
 
     pub(crate) async fn tick(self: &Arc<Self>, controller: &Arc<HarnessController>) {
         if controller
+            .tunnel
             .closing
             .load(std::sync::atomic::Ordering::Acquire)
             || !controller
+                .auth
                 .desktop_running
                 .load(std::sync::atomic::Ordering::Acquire)
         {
@@ -378,7 +380,7 @@ impl ScheduledTasks {
             let service = Arc::clone(self);
             let controller = Arc::clone(controller);
             tokio::spawn(async move {
-                let device = controller.desktop_device.lock().await.clone();
+                let device = controller.auth.desktop_device.lock().await.clone();
                 let Some(device) = device else {
                     service
                         .finish_error_with_thread(

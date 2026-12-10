@@ -1389,7 +1389,10 @@ impl Claude {
             })
             .await?;
             if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
-                controller.send_timing_tracker.register_current(id, None);
+                controller
+                    .tunnel
+                    .send_timing_tracker
+                    .register_current(id, None);
             }
             let _send_stage = crate::send_timing::stage("claudeSharedSendMs");
             let content = input_content_async(&message.payload).await?;
@@ -1592,7 +1595,7 @@ impl Claude {
             && message.native_edit.is_none()
             && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
         {
-            controller.conversation_naming.accepted(
+            controller.engines.conversation_naming.accepted(
                 "send",
                 &message.payload,
                 &response,

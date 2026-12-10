@@ -1141,11 +1141,13 @@ pub(super) async fn environments_value(
     let mut instances = super::instances::catalog(&values);
     state
         .controller
+        .engines
         .claude
         .add_known_instances(&values, &mut instances)
         .await;
     state
         .controller
+        .engines
         .antigravity
         .add_known_instances(&values, &mut instances)
         .await;
@@ -1509,17 +1511,22 @@ async fn instructions_inner(
             .map_err(super::authorization_error)?;
         (text, exists, revision) = read_instruction(&path)?;
         // 指令保存不改变模型或 Skills 目录；用明确影响标记和回执版本避免设置页重复加载。
-        state.controller.shared_settings.instance_settings_changed(
-            &state.controller,
-            payload["instanceId"].as_str().unwrap_or(""),
-            &json!({"instructions":true}),
-        );
+        state
+            .controller
+            .engines
+            .shared_settings
+            .instance_settings_changed(
+                &state.controller,
+                payload["instanceId"].as_str().unwrap_or(""),
+                &json!({"instructions":true}),
+            );
     }
     authorization
         .check()
         .await
         .map_err(super::authorization_error)?;
-    let (settings_epoch, instance_revision) = state.controller.shared_settings.instance_version();
+    let (settings_epoch, instance_revision) =
+        state.controller.engines.shared_settings.instance_version();
     Ok(
         json!({"ok":true,"instanceId":payload["instanceId"],"path":display,
         "content":text,"exists":exists,"revision":revision,

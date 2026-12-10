@@ -1177,7 +1177,7 @@ impl CodexHarness {
                     && let Some(controller) =
                         self.controller.get().and_then(std::sync::Weak::upgrade)
                 {
-                    controller.conversation_naming.accepted(
+                    controller.engines.conversation_naming.accepted(
                         "send",
                         &message.payload,
                         &result,
@@ -1296,7 +1296,7 @@ impl CodexHarness {
                                 && !message_owned.compact
                                 && let Some(controller) = harness.controller.get().and_then(std::sync::Weak::upgrade)
                             {
-                                controller.conversation_naming.accepted(
+                                controller.engines.conversation_naming.accepted(
                                     "send",
                                     &message_owned.payload,
                                     &result_owned,

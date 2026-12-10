@@ -352,8 +352,11 @@ pub(super) async fn start(
     match start_once(controller, settings, saved.clone(), https).await {
         Ok(running) => Ok(running),
         Err(error) if error.downcast_ref::<StartFailure>() == Some(&StartFailure::PortInUse) => {
-            let program =
-                ensure_program(&controller.state_dir, &controller.primary.frp_download).await?;
+            let program = ensure_program(
+                &controller.state_dir,
+                &controller.tunnel.primary.frp_download,
+            )
+            .await?;
             super::frp_recovery::release_local_mapping(&controller.state_dir, &program, &saved)
                 .await?;
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -409,7 +412,11 @@ async fn start_once(
 ) -> anyhow::Result<Running> {
     saved.config.validate()?;
     anyhow::ensure!(!saved.token.is_empty(), "请先保存 FRP Token");
-    let program = ensure_program(&controller.state_dir, &controller.primary.frp_download).await?;
+    let program = ensure_program(
+        &controller.state_dir,
+        &controller.tunnel.primary.frp_download,
+    )
+    .await?;
     let tls = if https && saved.config.https_mode == HttpsMode::LocalCertificate {
         Some(saved.tls_config()?)
     } else {

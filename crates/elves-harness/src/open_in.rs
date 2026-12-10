@@ -456,18 +456,21 @@ async fn cli_session(
     let session = match backend {
         "claude" => state
             .controller
+            .engines
             .claude
             .open_in_session(thread_id)
             .await
             .map_err(|error| ApiError::new(409, &format!("无法确认 Claude 会话：{error}")))?,
         "antigravity" => state
             .controller
+            .engines
             .antigravity
             .open_in_session(thread_id)
             .await
             .map_err(|error| ApiError::new(409, &format!("无法确认 Antigravity 会话：{error}")))?,
         "codex" => state
             .controller
+            .engines
             .harness
             .open_in_session(thread_id)
             .await
@@ -695,6 +698,7 @@ pub(super) async fn open_agy_onboarding(
     let thread_id = validate_open_agy_onboarding(&payload)?;
     let config = state
         .controller
+        .engines
         .antigravity
         .onboarding_config(thread_id)
         .await
@@ -707,7 +711,7 @@ pub(super) async fn open_agy_onboarding(
         let (foreground, instance_label) = windows::launch_agy_onboarding(
             &config,
             &state.controller.state_dir,
-            state.controller.antigravity.clone(),
+            state.controller.engines.antigravity.clone(),
         )
         .await?;
         Ok(response(json!({
@@ -843,6 +847,7 @@ pub(super) async fn dispatch(
                 "claude" => {
                     state
                         .controller
+                        .engines
                         .claude
                         .release_for_terminal(thread_id)
                         .await
@@ -850,6 +855,7 @@ pub(super) async fn dispatch(
                 "antigravity" => {
                     state
                         .controller
+                        .engines
                         .antigravity
                         .release_for_terminal(thread_id)
                         .await
@@ -857,6 +863,7 @@ pub(super) async fn dispatch(
                 "codex" => {
                     state
                         .controller
+                        .engines
                         .harness
                         .release_for_terminal(thread_id)
                         .await

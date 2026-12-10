@@ -131,8 +131,9 @@ impl HarnessController {
         digest: &str,
         protected_deletions: &HashSet<String>,
     ) -> Result<ReceiptReservation, ApiError> {
-        let desktop = self.desktop_device.lock().await;
-        let mut auth = self.auth.lock().await;
+        // 遵循 AuthRuntime 锁序：先取 desktop_device，再取 state（AuthState），严禁反向获取。
+        let desktop = self.auth.desktop_device.lock().await;
+        let mut auth = self.auth.state.lock().await;
         if !auth
             .resolve_device(desktop.as_ref(), &device.id, Some(&device.key_id))
             .is_some_and(|current| constant_time_eq(&current.token_hash, &device.token_hash))
@@ -188,8 +189,8 @@ impl HarnessController {
                 compacted: false,
             },
         );
-        let written = self.receipt_log.append(key, auth.receipts.get(key));
-        self.receipt_log.compact_if_needed(&auth.receipts);
+        let written = self.auth.receipt_log.append(key, auth.receipts.get(key));
+        self.auth.receipt_log.compact_if_needed(&auth.receipts);
         drop(auth);
         Ok(ReceiptReservation::Reserved(written))
     }
@@ -216,14 +217,14 @@ impl HarnessController {
             t.add_stage_duration("receiptFlushMs", flush_started.elapsed());
         }
         if let Err(error) = flushed {
-            let mut auth = self.auth.lock().await;
+            let mut auth = self.auth.state.lock().await;
             if auth
                 .receipts
                 .get(&key)
                 .is_some_and(|receipt| receipt.state == "pending" && receipt.payload_hash == digest)
             {
                 auth.receipts.remove(&key);
-                drop(self.receipt_log.append(&key, None));
+                drop(self.auth.receipt_log.append(&key, None));
             }
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "remote_access.receipt_save_failed",
@@ -252,7 +253,7 @@ impl HarnessController {
         };
         let finalize_started = Instant::now();
         let mut timing_error_code = None;
-        let mut auth = self.auth.lock().await;
+        let mut auth = self.auth.state.lock().await;
         let receipt = auth.receipts.get_mut(&key).unwrap();
         match result {
             Ok(mut value) => {
@@ -287,8 +288,8 @@ impl HarnessController {
         let receipt_state_snapshot = receipt.state.clone();
         let receipt_result_snapshot = receipt.result.clone();
         let response = receipt_value(receipt);
-        let written = self.receipt_log.append(&key, auth.receipts.get(&key));
-        self.receipt_log.compact_if_needed(&auth.receipts);
+        let written = self.auth.receipt_log.append(&key, auth.receipts.get(&key));
+        self.auth.receipt_log.compact_if_needed(&auth.receipts);
         drop(auth);
         let finalize_ok = written.finished().await.is_ok();
         if let Some(t) = &task_timing {
@@ -342,10 +343,11 @@ impl HarnessController {
                 })
                 .unwrap_or("");
             let turn_id = receipt_result_snapshot.and_then(|v| v["turnId"].as_str());
-            self.send_timing_tracker
+            self.tunnel
+                .send_timing_tracker
                 .bind_turn_and_accepted(tid, operation_id, turn_id);
         } else {
-            self.send_timing_tracker.cancel_request(operation_id);
+            self.tunnel.send_timing_tracker.cancel_request(operation_id);
         }
         timing.emit();
     }

@@ -128,6 +128,7 @@ mod quote_refs;
 mod receipts;
 mod recent_priority;
 mod request_metrics;
+mod runtime_contexts;
 mod scheduled_messages;
 mod scheduled_tasks;
 mod send_timing;
@@ -186,7 +187,7 @@ static WEB_ASSETS: OnceLock<HashMap<&'static str, StaticWebAsset>> = OnceLock::n
 
 #[cfg(test)]
 #[async_trait]
-trait TestRemoteBackend: Send + Sync {
+pub(crate) trait TestRemoteBackend: Send + Sync {
     async fn call(&self, action: &str, payload: Value) -> anyhow::Result<Value>;
 
     async fn call_authorized(
@@ -202,7 +203,7 @@ trait TestRemoteBackend: Send + Sync {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Device {
+pub(crate) struct Device {
     id: String,
     name: String,
     token_hash: String,
@@ -243,7 +244,7 @@ struct Receipt {
 }
 
 #[derive(Default)]
-struct AuthState {
+pub(crate) struct AuthState {
     devices: Vec<Device>,
     access_key: Option<AccessKey>,
     login_locked: bool,
@@ -279,7 +280,7 @@ impl AuthState {
 }
 
 #[derive(Clone, Copy)]
-struct AccessPolicy {
+pub(crate) struct AccessPolicy {
     enabled: bool,
     read_only: bool,
     allow_approvals: bool,
@@ -310,7 +311,13 @@ impl HarnessAuthorization {
 
     async fn prepare_dispatch(&self) -> anyhow::Result<HarnessDispatchPermit> {
         if self.device.key_id == desktop::DEVICE_KEY_ID {
-            let guard = self.controller.desktop_device.clone().lock_owned().await;
+            let guard = self
+                .controller
+                .auth
+                .desktop_device
+                .clone()
+                .lock_owned()
+                .await;
             if !guard.as_ref().is_some_and(|device| {
                 device.id == self.device.id
                     && constant_time_eq(&device.token_hash, &self.device.token_hash)
@@ -326,7 +333,7 @@ impl HarnessAuthorization {
             });
         }
 
-        let mut auth = self.controller.auth.clone().lock_owned().await;
+        let mut auth = self.controller.auth.state.clone().lock_owned().await;
         let (store, key, locked) = self
             .controller
             .access_key_snapshot()
@@ -387,8 +394,8 @@ impl HarnessDispatchPermit {
     fn commit<T>(self, send: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
         let controller = &self.authorization.controller;
         if self.authorization.device.key_id == desktop::DEVICE_KEY_ID {
-            if controller.closing.load(Ordering::Acquire)
-                || !controller.desktop_running.load(Ordering::Acquire)
+            if controller.tunnel.closing.load(Ordering::Acquire)
+                || !controller.auth.desktop_running.load(Ordering::Acquire)
             {
                 return Err(ApiError::new(503, "Harness 本机入口已停止").into());
             }
@@ -396,12 +403,13 @@ impl HarnessDispatchPermit {
         }
 
         let policy = controller
+            .auth
             .access_policy
             .read()
             .unwrap_or_else(|error| error.into_inner());
-        if controller.closing.load(Ordering::Acquire)
+        if controller.tunnel.closing.load(Ordering::Acquire)
             || !policy.enabled
-            || !controller.running.load(Ordering::SeqCst)
+            || !controller.tunnel.running.load(Ordering::SeqCst)
         {
             return Err(ApiError::new(503, "远程访问服务已停止").into());
         }
@@ -441,7 +449,7 @@ struct LoadedImage {
 }
 
 #[derive(Default)]
-struct ImageRegistry {
+pub(crate) struct ImageRegistry {
     images: HashMap<String, RegisteredImage>,
     paths: HashMap<PathBuf, String>,
     order: VecDeque<String>,
@@ -530,7 +538,7 @@ impl ImageRegistry {
     }
 }
 
-struct LiveService {
+pub(crate) struct LiveService {
     settings: Option<RemoteAccessSettings>,
     handle: Option<axum_server::Handle<std::net::SocketAddr>>,
     server: Option<tokio::task::JoinHandle<()>>,
@@ -547,53 +555,11 @@ struct LiveService {
 pub struct HarnessController {
     // 用户要求同一 Harness 统一存储；持有目录使用锁，安装迁移必须等全部使用者退出。
     _storage: storage::Database,
-    #[cfg(test)]
-    test_backend: OnceLock<Arc<dyn TestRemoteBackend>>,
-    harness: Arc<codex::CodexHarness>,
-    claude: Arc<claude::Claude>,
-    antigravity: Arc<antigravity::Antigravity>,
-    permissions: permissions::SessionPermissions,
-    shared_settings: shared_settings::SharedSettings,
-    scheduled_tasks: Arc<scheduled_tasks::ScheduledTasks>,
-    scheduled_messages: Arc<scheduled_messages::ScheduledMessages>,
-    quote_refs: Arc<quote_refs::QuoteStore>,
-    conversation_naming: Arc<conversation_naming::ConversationNaming>,
-    harness_connected: AtomicBool,
-    prompt_optimization: Arc<prompt_optimization::RemotePromptOptimization>,
     state_dir: PathBuf,
-    desktop_running: AtomicBool,
-    desktop_port: AtomicU16,
-    desktop_runtime: Mutex<Option<desktop::DesktopRuntime>>,
-    desktop_device: Arc<Mutex<Option<Device>>>,
-    auth: Arc<Mutex<AuthState>>,
-    /// 回执落盘通道：改动在持有 `auth` 时提交、释放锁后等待刷盘，见 receipts.rs。
-    receipt_log: receipts::ReceiptLog,
-    /// 最近一次与内存授权状态同步时访问密钥文件与登录标记的长度和修改时间，见 `device_active`。
-    access_key_stamp: std::sync::Mutex<Option<AccessKeyStamp>>,
-    access_policy: RwLock<AccessPolicy>,
-    live: Mutex<LiveService>,
-    running: AtomicBool,
-    closing: AtomicBool,
-    shutdown_complete: AtomicBool,
-    shutdown_serial: Mutex<()>,
-    events: broadcast::Sender<Value>,
-    key_checks: Arc<tokio::sync::Semaphore>,
-    public_origin: Arc<RwLock<Option<String>>>,
-    primary: primary_route::Primary,
-    channels: channels::Channels,
-    diagnostics: diagnostics::Diagnostics,
-    send_timing_tracker: send_timing::FirstOutputTracker,
-    images: RwLock<ImageRegistry>,
-    videos: RwLock<video::Registry>,
-    workspace_previews: workspace::preview::media::Registry,
-    workspace_changes: workspace::live::Registry,
-    workspace_preview_slots: Arc<tokio::sync::Semaphore>,
-    workspace_paths_exist_slots: Arc<tokio::sync::Semaphore>,
-    workspace_mention_search_slots: Arc<tokio::sync::Semaphore>,
-    workspace_mention_index: workspace::MentionIndexCache,
-    image_previews: std::sync::Mutex<image_preview::PreviewCache>,
-    image_preview_slots: Arc<tokio::sync::Semaphore>,
-    browser_tunnels: browser::Registry,
+    pub(crate) engines: runtime_contexts::EngineRegistry,
+    pub(crate) auth: runtime_contexts::AuthRuntime,
+    pub(crate) tunnel: runtime_contexts::TunnelRuntime,
+    pub(crate) workspace: runtime_contexts::WorkspaceRuntime,
 }
 
 /// 统一配置本机工作区、远程网页、FRP 隧道与后台管理服务的 HTTP/1.1 与 HTTP/2 参数：
@@ -623,17 +589,26 @@ impl HarnessController {
     /// 各实例的永久删除保护回执。新增实例时只在此处与 `recover_delete_receipt` 登记，
     /// 不要在回执淘汰或回执读取处再各写一遍后端列表。
     async fn protected_delete_receipts(&self) -> std::collections::HashSet<String> {
-        let mut protected = self.harness.protected_delete_receipts().await;
-        protected.extend(self.claude.deletions.protected_receipts());
-        protected.extend(self.antigravity.deletions.protected_receipts());
+        let mut protected = self.engines.harness.protected_delete_receipts().await;
+        protected.extend(self.engines.claude.deletions.protected_receipts());
+        protected.extend(self.engines.antigravity.deletions.protected_receipts());
         protected
     }
 
     /// 用各实例保存的删除记录恢复被淘汰或结果未知的删除回执；与该回执无关的实例原样返回。
     async fn recover_delete_receipt(&self, receipt: &Receipt, value: Value) -> Value {
-        let value = self.harness.recover_delete_receipt(receipt, value).await;
-        let value = self.claude.recover_delete_receipt(receipt, value).await;
-        self.antigravity
+        let value = self
+            .engines
+            .harness
+            .recover_delete_receipt(receipt, value)
+            .await;
+        let value = self
+            .engines
+            .claude
+            .recover_delete_receipt(receipt, value)
+            .await;
+        self.engines
+            .antigravity
             .recover_delete_receipt(receipt, value)
             .await
     }
@@ -692,82 +667,83 @@ impl HarnessController {
         let quote_refs = Arc::new(quote_refs::QuoteStore::new(storage.clone()));
         let controller = Arc::new(Self {
             _storage: storage,
-            #[cfg(test)]
-            test_backend: OnceLock::new(),
-            harness: harness.clone(),
-            claude: claude.clone(),
-            antigravity: antigravity.clone(),
-            permissions,
-            shared_settings: shared_settings::SharedSettings::new(&state_dir),
-            scheduled_tasks: Arc::new(scheduled_tasks::ScheduledTasks::new(&state_dir)?),
-            scheduled_messages: Arc::new(scheduled_messages::ScheduledMessages::new(&state_dir)?),
-            quote_refs,
-            conversation_naming: conversation_naming::ConversationNaming::new(&state_dir)?,
-            harness_connected: AtomicBool::new(false),
-            prompt_optimization: Arc::new(prompt_optimization::RemotePromptOptimization::default()),
-            desktop_device: Arc::new(Mutex::new(read_json_or_default(
-                &state_dir.join("harness-desktop-device.json"),
-            )?)),
+            engines: runtime_contexts::EngineRegistry {
+                #[cfg(test)]
+                test_backend: OnceLock::new(),
+                harness: harness.clone(),
+                claude: claude.clone(),
+                antigravity: antigravity.clone(),
+                permissions,
+                shared_settings: shared_settings::SharedSettings::new(&state_dir),
+                scheduled_tasks: Arc::new(scheduled_tasks::ScheduledTasks::new(&state_dir)?),
+                scheduled_messages: Arc::new(scheduled_messages::ScheduledMessages::new(
+                    &state_dir,
+                )?),
+                quote_refs,
+                conversation_naming: conversation_naming::ConversationNaming::new(&state_dir)?,
+                prompt_optimization: Arc::new(
+                    prompt_optimization::RemotePromptOptimization::default(),
+                ),
+                harness_connected: AtomicBool::new(false),
+            },
+            auth: runtime_contexts::AuthRuntime {
+                desktop_running: AtomicBool::new(false),
+                desktop_port: AtomicU16::new(0),
+                desktop_runtime: Mutex::new(None),
+                desktop_device: Arc::new(Mutex::new(read_json_or_default(
+                    &state_dir.join("harness-desktop-device.json"),
+                )?)),
+                state: Arc::new(Mutex::new(AuthState {
+                    devices,
+                    access_key,
+                    login_locked,
+                    receipts,
+                    ..AuthState::default()
+                })),
+                receipt_log,
+                access_key_stamp: std::sync::Mutex::new(None),
+                access_policy: RwLock::new(AccessPolicy::default()),
+                key_checks: Arc::new(tokio::sync::Semaphore::new(4)),
+            },
             state_dir,
-            desktop_running: AtomicBool::new(false),
-            desktop_port: AtomicU16::new(0),
-            desktop_runtime: Mutex::new(None),
-            auth: Arc::new(Mutex::new(AuthState {
-                devices,
-                access_key,
-                login_locked,
-                receipts,
-                ..AuthState::default()
-            })),
-            receipt_log,
-            access_key_stamp: std::sync::Mutex::new(None),
-            access_policy: RwLock::new(AccessPolicy::default()),
-            live: Mutex::new(LiveService {
-                settings: None,
-                handle: None,
-                server: None,
-                pump: None,
-                error: None,
-                zrok,
-                ngrok,
-                frp: None,
-                frp_start: None,
-                frp_error: None,
-                frp_retry_at: 0,
-            }),
-            running: AtomicBool::new(false),
-            closing: AtomicBool::new(false),
-            shutdown_complete: AtomicBool::new(false),
-            shutdown_serial: Mutex::new(()),
-            events,
-            key_checks: Arc::new(tokio::sync::Semaphore::new(4)),
-            public_origin,
-            primary,
-            channels,
-            diagnostics: diagnostics::Diagnostics::default(),
-            send_timing_tracker: send_timing::FirstOutputTracker::default(),
-            images: RwLock::new(ImageRegistry::default()),
-            videos: RwLock::new(video::Registry::default()),
-            workspace_previews: Default::default(),
-            workspace_changes: Default::default(),
-            workspace_preview_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-            workspace_paths_exist_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-            workspace_mention_search_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-            workspace_mention_index: Default::default(),
-            image_previews: std::sync::Mutex::new(image_preview::PreviewCache::default()),
-            image_preview_slots: Arc::new(tokio::sync::Semaphore::new(2)),
-            browser_tunnels: browser::Registry::new(),
+            tunnel: runtime_contexts::TunnelRuntime {
+                live: Mutex::new(LiveService {
+                    settings: None,
+                    handle: None,
+                    server: None,
+                    pump: None,
+                    error: None,
+                    zrok,
+                    ngrok,
+                    frp: None,
+                    frp_start: None,
+                    frp_error: None,
+                    frp_retry_at: 0,
+                }),
+                running: AtomicBool::new(false),
+                closing: AtomicBool::new(false),
+                shutdown_complete: AtomicBool::new(false),
+                shutdown_serial: Mutex::new(()),
+                events,
+                public_origin,
+                primary,
+                channels,
+                diagnostics: diagnostics::Diagnostics::default(),
+                send_timing_tracker: send_timing::FirstOutputTracker::default(),
+            },
+            workspace: runtime_contexts::WorkspaceRuntime::new(),
         });
         harness.attach(Arc::downgrade(&controller));
         claude.attach(Arc::downgrade(&controller));
         antigravity.attach(Arc::downgrade(&controller));
         controller
+            .engines
             .conversation_naming
             .attach(Arc::downgrade(&controller));
         // 启动后异步预热最近活跃会话的引用旁路索引（纯后台 blocking，不阻塞启动与 Tokio worker），
         // 避免重启后未打开历史即自动派发持久化队列项时首次事件漏投影。
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let quote_refs_warm = controller.quote_refs.clone();
+            let quote_refs_warm = controller.engines.quote_refs.clone();
             handle.spawn_blocking(move || {
                 quote_refs_warm.warmup_recent();
             });
@@ -782,20 +758,22 @@ impl HarnessController {
     ) -> anyhow::Result<Arc<Self>> {
         let controller = Self::new(state_dir)?;
         // 仅隔离接口测试可替换服务结果；正式程序没有可注入的桌面执行后端。
-        let _ = controller.test_backend.set(native);
+        let _ = controller.engines.test_backend.set(native);
         Ok(controller)
     }
 
     fn public_origin(&self) -> Option<String> {
-        if self.primary.provider() == primary_route::Provider::Frp {
-            return self.primary.frp_origin();
+        if self.tunnel.primary.provider() == primary_route::Provider::Frp {
+            return self.tunnel.primary.frp_origin();
         }
-        self.public_origin
+        self.tunnel
+            .public_origin
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
             .or_else(|| {
-                self.channels
+                self.tunnel
+                    .channels
                     .primary
                     .read()
                     .unwrap_or_else(|error| error.into_inner())
@@ -808,7 +786,7 @@ impl HarnessController {
         self.attach_item_files(item);
         // OPT-011：在内存 LRU 缓存中按 (threadId, 规范化正文 sha256) 投影轻量引用元数据，
         // 绝不阻塞热路径查 SQLite，且严禁覆写旧前端消费的 `displayText`。
-        self.quote_refs.attach_item(thread_id, item);
+        self.engines.quote_refs.attach_item(thread_id, item);
         let sources = canonical_item_image_sources(item);
         if let Some(object) = item.as_object_mut() {
             object.remove("remoteImages");
@@ -817,6 +795,7 @@ impl HarnessController {
             return;
         }
         let mut registry = self
+            .workspace
             .images
             .write()
             .unwrap_or_else(|error| error.into_inner());
@@ -884,6 +863,7 @@ impl HarnessController {
             return;
         }
         let mut registry = self
+            .workspace
             .images
             .write()
             .unwrap_or_else(|error| error.into_inner());
@@ -971,7 +951,7 @@ impl HarnessController {
             .map(str::to_owned);
         if let Some(tid) = resolved.as_deref() {
             // 仅在 blocking 历史读取路径按需将目标会话的旁路引用索引懒加载到内存 LRU 缓存。
-            self.quote_refs.ensure_thread_loaded(tid);
+            self.engines.quote_refs.ensure_thread_loaded(tid);
         }
         if value.get("scope").and_then(Value::as_str) == Some("items") {
             for item in value["data"].as_array_mut().into_iter().flatten() {
@@ -1053,7 +1033,8 @@ impl HarnessController {
     }
 
     fn registered_image(&self, id: &str) -> Option<RegisteredImage> {
-        self.images
+        self.workspace
+            .images
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .images
@@ -1071,7 +1052,7 @@ impl HarnessController {
     }
 
     async fn reload_access_key(&self) -> anyhow::Result<bool> {
-        let mut auth = self.auth.lock().await;
+        let mut auth = self.auth.state.lock().await;
         let (_store, key, locked) = self.access_key_snapshot().await?;
         self.sync_access_key(&mut auth, key, locked);
         Ok(auth.access_key.is_some())
@@ -1079,6 +1060,7 @@ impl HarnessController {
 
     fn publish_access_policy(&self, settings: &RemoteAccessSettings) {
         *self
+            .auth
             .access_policy
             .write()
             .unwrap_or_else(|error| error.into_inner()) = AccessPolicy {
@@ -1089,10 +1071,11 @@ impl HarnessController {
     }
 
     fn accepting_requests(&self) -> bool {
-        !self.closing.load(Ordering::Acquire)
-            && (self.desktop_running.load(Ordering::Acquire)
-                || self.running.load(Ordering::SeqCst)
+        !self.tunnel.closing.load(Ordering::Acquire)
+            && (self.auth.desktop_running.load(Ordering::Acquire)
+                || self.tunnel.running.load(Ordering::SeqCst)
                     && self
+                        .auth
                         .access_policy
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1113,7 +1096,7 @@ impl HarnessController {
     }
 
     async fn resolve_device(&self, id: &str, key_id: Option<&str>) -> Option<Device> {
-        let desktop = self.desktop_device.lock().await;
+        let desktop = self.auth.desktop_device.lock().await;
         // 恢复本机队列与命名时不等待远程密钥文件或设备授权锁。
         if let Some(device) = desktop.as_ref().filter(|device| {
             device.key_id == desktop::DEVICE_KEY_ID
@@ -1124,6 +1107,7 @@ impl HarnessController {
         }
         drop(desktop);
         self.auth
+            .state
             .lock()
             .await
             .resolve_device(None, id, key_id)
@@ -1160,18 +1144,20 @@ impl HarnessController {
     }
 
     async fn device_active(&self, id: &str) -> bool {
-        if self.desktop_running.load(Ordering::Acquire)
+        if self.auth.desktop_running.load(Ordering::Acquire)
             && self
+                .auth
                 .desktop_device
                 .lock()
                 .await
                 .as_ref()
                 .is_some_and(|device| device.id == id)
         {
-            return !self.closing.load(Ordering::Acquire);
+            return !self.tunnel.closing.load(Ordering::Acquire);
         }
-        if !self.running.load(Ordering::SeqCst)
+        if !self.tunnel.running.load(Ordering::SeqCst)
             || !self
+                .auth
                 .access_policy
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1187,6 +1173,7 @@ impl HarnessController {
         // 同一时钟刻度内同长度的改写理论上可能漏判，监控循环每 2 秒的 reconcile 仍会完整重读兜底。
         let stamp = access_key_stamp(&self.state_dir);
         let synced = self
+            .auth
             .access_key_stamp
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1197,11 +1184,12 @@ impl HarnessController {
                 return false;
             }
             *self
+                .auth
                 .access_key_stamp
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = Some(stamp);
         }
-        let auth = self.auth.lock().await;
+        let auth = self.auth.state.lock().await;
         auth.devices.iter().any(|device| {
             device.id == id
                 && device.expires_at_ms > now_ms()
@@ -1216,7 +1204,7 @@ impl HarnessController {
         let Some(current_origin) = self.public_origin() else {
             return;
         };
-        let mut auth = self.auth.lock().await;
+        let mut auth = self.auth.state.lock().await;
         let before = auth.devices.len();
         auth.devices.retain(|device| {
             device.public_origin.is_none()
@@ -1233,7 +1221,7 @@ impl HarnessController {
     /// 也不同时持有两把锁；只记录数量和大小，不写会话内容、回执结果或设备信息。
     async fn report_memory_usage(&self) {
         let (devices, receipts) = {
-            let auth = self.auth.lock().await;
+            let auth = self.auth.state.lock().await;
             let mut states = std::collections::BTreeMap::<String, usize>::new();
             let mut compacted = 0usize;
             for receipt in auth.receipts.values() {
@@ -1246,11 +1234,13 @@ impl HarnessController {
             )
         };
         let images = self
+            .workspace
             .images
             .read()
             .map(|images| json!({"count":images.images.len(),"inlineBytes":images.inline_bytes}))
             .unwrap_or(Value::Null);
         let image_previews = self
+            .workspace
             .image_previews
             .lock()
             .map(|cache| {
@@ -1262,8 +1252,8 @@ impl HarnessController {
             "process":memory_report::process_memory(),
             "devices":devices,
             "receipts":receipts,
-            "claude":self.claude.memory_stats().await,
-            "codex":self.harness.memory_stats().await,
+            "claude":self.engines.claude.memory_stats().await,
+            "codex":self.engines.harness.memory_stats().await,
             "images":images,
             "imagePreviews":image_previews,
             "stateFiles":memory_report::state_file_sizes(&self.state_dir),
@@ -1274,21 +1264,23 @@ impl HarnessController {
     }
 
     pub async fn reconcile(self: &Arc<Self>, mut settings: RemoteAccessSettings) {
-        if self.shutdown_complete.load(Ordering::Acquire) {
+        if self.tunnel.shutdown_complete.load(Ordering::Acquire) {
             return;
         }
-        if self.closing.load(Ordering::Acquire) {
+        if self.tunnel.closing.load(Ordering::Acquire) {
             // 用户要求计划退出先停止派发和重连；后台配置监视不能在回收途中重新开启服务。
             settings.enabled = false;
         }
-        let desktop_active = self.desktop_running.load(Ordering::Acquire);
+        let desktop_active = self.auth.desktop_running.load(Ordering::Acquire);
         // Publish restrictions before any file lock, native call, or tunnel await.
         self.publish_access_policy(&settings);
         // 用户要求远程开关只影响网页和 Android；本机入口运行时继续队列派发与原生连接。
-        self.harness
+        self.engines
+            .harness
             .enabled
             .store(desktop_active || settings.enabled, Ordering::Release);
-        self.claude
+        self.engines
+            .claude
             .set_reconnect_enabled(desktop_active || settings.enabled);
         let zrok_target = zrok_target(&settings);
         let key_error = self
@@ -1296,8 +1288,8 @@ impl HarnessController {
             .await
             .err()
             .map(|error| error.to_string());
-        let mut live = self.live.lock().await;
-        if self.shutdown_complete.load(Ordering::Acquire) {
+        let mut live = self.tunnel.live.lock().await;
+        if self.tunnel.shutdown_complete.load(Ordering::Acquire) {
             return;
         }
         self.configure_secondary_channel(settings.enabled && settings.ngrok_enabled);
@@ -1320,21 +1312,26 @@ impl HarnessController {
             self.reconcile_primary(&mut live, &settings).await;
             drop(live);
             if !settings.enabled && !desktop_active {
-                self.harness.stop_preparation().await;
-                self.claude.release().await;
-                self.antigravity.release().await;
+                self.engines.harness.stop_preparation().await;
+                self.engines.claude.release().await;
+                self.engines.antigravity.release().await;
             }
             self.prune_stale_public_devices().await;
             return;
         }
-        self.running.store(false, Ordering::SeqCst);
+        self.tunnel.running.store(false, Ordering::SeqCst);
         if !desktop_active {
-            self.prompt_optimization.cancel_all();
+            self.engines.prompt_optimization.cancel_all();
         }
-        self.primary.generation.fetch_add(1, Ordering::SeqCst);
+        self.tunnel
+            .primary
+            .generation
+            .fetch_add(1, Ordering::SeqCst);
         self.stop_frp(&mut live).await;
         if !desktop_active {
-            self.harness_connected.store(false, Ordering::SeqCst);
+            self.engines
+                .harness_connected
+                .store(false, Ordering::SeqCst);
             self.publish_event(json!({"method":"remote/disconnected"}));
         }
         if let Some(handle) = live.handle.take() {
@@ -1357,16 +1354,16 @@ impl HarnessController {
             drop(live);
             // 用户要求关闭即撤下公网入口；Claude 回收可等待，不能持有监听锁让隧道继续运行。
             if !desktop_active {
-                self.harness.stop_preparation().await;
-                self.claude.release().await;
-                self.antigravity.release().await;
+                self.engines.harness.stop_preparation().await;
+                self.engines.claude.release().await;
+                self.engines.antigravity.release().await;
             }
             self.prune_stale_public_devices().await;
             return;
         }
         if let Some(error) = key_error {
             if !desktop_active {
-                self.harness.stop_preparation().await;
+                self.engines.harness.stop_preparation().await;
             }
             live.ngrok.stop().await;
             live.error = Some(error);
@@ -1380,14 +1377,14 @@ impl HarnessController {
                 live.handle = Some(handle);
                 live.server = Some(server);
                 live.pump = Some(pump);
-                self.running.store(true, Ordering::SeqCst);
+                self.tunnel.running.store(true, Ordering::SeqCst);
             }
             Err(error) => live.error = Some(error.to_string()),
         }
         self.reconcile_primary(&mut live, &settings).await;
         if settings.enabled && (!was_enabled || finished) {
             // 服务重新启用或监听器重建后，恢复 Claude 连接端以接收仍在运行的原生会话事件。
-            self.claude.reconnect();
+            self.engines.claude.reconnect();
         }
         drop(live);
         self.prune_stale_public_devices().await;
@@ -1416,7 +1413,7 @@ impl HarnessController {
         if desktop {
             settings.validate_endpoint()?;
         } else {
-            settings.validate_for_desktop_port(self.desktop_port.load(Ordering::Acquire))?;
+            settings.validate_for_desktop_port(self.auth.desktop_port.load(Ordering::Acquire))?;
         }
         let listener = std::net::TcpListener::bind((settings.bind_host.as_str(), settings.port))
             .context("远程访问端口无法监听，请检查端口是否占用")?;
@@ -1433,20 +1430,23 @@ impl HarnessController {
                 .serve(router.into_make_service_with_connect_info::<SocketAddr>())
                 .await;
             if desktop {
-                controller.desktop_running.store(false, Ordering::SeqCst);
+                controller
+                    .auth
+                    .desktop_running
+                    .store(false, Ordering::SeqCst);
             } else {
-                controller.running.store(false, Ordering::SeqCst);
+                controller.tunnel.running.store(false, Ordering::SeqCst);
             }
         });
         let controller = self.clone();
         let pump = tokio::spawn(async move {
-            if !desktop && controller.desktop_running.load(Ordering::Acquire) {
+            if !desktop && controller.auth.desktop_running.load(Ordering::Acquire) {
                 return;
             }
             let prewarm = async {
                 if prewarm_enabled {
                     // 用户要求 Codex 仅使用服务模式；目录预热与服务事件循环并行，不阻塞网页监听。
-                    if let Err(error) = controller.harness.prewarm_for_listener().await {
+                    if let Err(error) = controller.engines.harness.prewarm_for_listener().await {
                         let _ = crate::diagnostic_log::append_diagnostic_log(
                             "remote_access.harness_prewarm_failed",
                             json!({"message":format!("{error:#}")}),
@@ -1457,7 +1457,7 @@ impl HarnessController {
             // 用户要求（2026-12-02）：对齐 Claude 只读发现思路，Antigravity 会话发现改为纯本地只读逻辑，
             // Harness 启动时独立异步预热一次（不挂在会被 reconcile/shutdown 强行 abort 的 pump 内，
             // 防止取消中断 persist_locked 导致存档写锁与落盘状态分叉）。
-            if prewarm_enabled && !controller.closing.load(Ordering::Acquire) {
+            if prewarm_enabled && !controller.tunnel.closing.load(Ordering::Acquire) {
                 let startup = controller.clone();
                 tokio::spawn(async move {
                     startup.discover_enabled_antigravity_instances().await;
@@ -1468,7 +1468,7 @@ impl HarnessController {
             // 2. event_push_pump 仅在 harness_connected 为 true 时排空推送，既保证 remote/reconnected 严格先于 remote/resync 和业务事件，
             //    又通过 Projection::push 的 Notify 实现新 delta 微秒级直推，彻底摆脱 650ms 轮询与健康检查阻塞。
             let event_push_pump = async {
-                let notify = controller.harness.event_notify();
+                let notify = controller.engines.harness.event_notify();
                 let mut cursor = 0;
                 let mut epoch = String::new();
                 loop {
@@ -1476,10 +1476,14 @@ impl HarnessController {
                     tokio::pin!(notified);
                     // 先登记唤醒再排空队列，防止排空与 await 之间丢失并发 push 或连通唤醒信号。
                     notified.as_mut().enable();
-                    if controller.harness.enabled.load(Ordering::Acquire)
-                        && controller.harness_connected.load(Ordering::Acquire)
+                    if controller.engines.harness.enabled.load(Ordering::Acquire)
+                        && controller.engines.harness_connected.load(Ordering::Acquire)
                     {
-                        let response = controller.harness.drain_events(cursor, &epoch).await;
+                        let response = controller
+                            .engines
+                            .harness
+                            .drain_events(cursor, &epoch)
+                            .await;
                         if response["ok"] == true {
                             epoch = response["epoch"].as_str().unwrap_or("").to_owned();
                             cursor = response["cursor"].as_u64().unwrap_or(0);
@@ -1498,12 +1502,16 @@ impl HarnessController {
                 }
             };
             let health_heartbeat = async {
-                let notify = controller.harness.event_notify();
+                let notify = controller.engines.harness.event_notify();
                 loop {
-                    if controller.harness.enabled.load(Ordering::Acquire) {
-                        match controller.harness.poll_health().await {
+                    if controller.engines.harness.enabled.load(Ordering::Acquire) {
+                        match controller.engines.harness.poll_health().await {
                             Ok(()) => {
-                                if !controller.harness_connected.swap(true, Ordering::SeqCst) {
+                                if !controller
+                                    .engines
+                                    .harness_connected
+                                    .swap(true, Ordering::SeqCst)
+                                {
                                     controller.publish_backend_event(
                                         "harness",
                                         json!({"method":"remote/reconnected","params":{"serviceConnected":true}}),
@@ -1513,7 +1521,11 @@ impl HarnessController {
                                 }
                             }
                             Err(_) => {
-                                if controller.harness_connected.swap(false, Ordering::SeqCst) {
+                                if controller
+                                    .engines
+                                    .harness_connected
+                                    .swap(false, Ordering::SeqCst)
+                                {
                                     controller.publish_backend_event(
                                         "harness",
                                         json!({"method":"remote/disconnected"}),
@@ -1535,19 +1547,19 @@ impl HarnessController {
     }
 
     async fn admin_status(&self, settings: &RemoteAccessSettings) -> Value {
-        let live = self.live.lock().await;
+        let live = self.tunnel.live.lock().await;
         let error = live.error.clone();
         let zrok = live.zrok.status();
         let ngrok = live.ngrok.status();
         let primary = self.primary_status(&live);
         drop(live);
-        let cleanup = self.claude.cleanup_report();
-        let auth = self.auth.lock().await;
+        let cleanup = self.engines.claude.cleanup_report();
+        let auth = self.auth.state.lock().await;
         json!({
             "status":"ok", "enabled":settings.enabled,
-            "running":self.running.load(Ordering::SeqCst),
-            "serviceConnected":self.harness_connected.load(Ordering::SeqCst),
-            "closing":self.closing.load(Ordering::Acquire),"claudeCleanup":cleanup,
+            "running":self.tunnel.running.load(Ordering::SeqCst),
+            "serviceConnected":self.engines.harness_connected.load(Ordering::SeqCst),
+            "closing":self.tunnel.closing.load(Ordering::Acquire),"claudeCleanup":cleanup,
             "error":error, "addresses":access_addresses(settings),
             "devices":auth.devices.iter().filter(|device|device.expires_at_ms>now_ms())
                 .filter(|device|auth.access_key.as_ref().is_some_and(|key|device.key_id==key.id))
@@ -1559,7 +1571,7 @@ impl HarnessController {
     }
 
     pub async fn admin(self: &Arc<Self>, action: &str, payload: Value) -> anyhow::Result<Value> {
-        if self.closing.load(Ordering::Acquire) {
+        if self.tunnel.closing.load(Ordering::Acquire) {
             anyhow::ensure!(action == "status", "远程后台正在关闭，管理操作尚未执行");
             let settings = self.settings_store().load()?.remote_access;
             return Ok(self.admin_status(&settings).await);
@@ -1569,7 +1581,7 @@ impl HarnessController {
             "addProjectFolder" => {
                 // 仅供带本机私有管理令牌的原生菜单调用；不开放接受任意路径的远程写入口。
                 let path = payload["path"].as_str().context("缺少所选文件夹")?;
-                let project = self.harness.add_local_folder(path).await?;
+                let project = self.engines.harness.add_local_folder(path).await?;
                 self.publish_event(json!({"method":"remote/sidebarChanged"}));
                 Ok(json!({"ok":true,"project":project}))
             }
@@ -1584,30 +1596,30 @@ impl HarnessController {
             "downloadZrok" => {
                 let settings = self.settings_store().load()?.remote_access;
                 self.reconcile(settings.clone()).await;
-                self.live.lock().await.zrok.begin_download().await?;
+                self.tunnel.live.lock().await.zrok.begin_download().await?;
                 Ok(self.admin_status(&settings).await)
             }
             "registerZrok" => {
                 let email = payload["email"].as_str().context("缺少注册邮箱")?;
                 let settings = self.settings_store().load()?.remote_access;
                 self.reconcile(settings).await;
-                self.live.lock().await.zrok.register(email).await
+                self.tunnel.live.lock().await.zrok.register(email).await
             }
             "startZrok" => {
-                let _operation = self.primary.try_operation()?;
+                let _operation = self.tunnel.primary.try_operation()?;
                 let settings = self.settings_store().load()?.remote_access;
                 self.reconcile(settings.clone()).await;
                 anyhow::ensure!(
-                    settings.enabled && self.running.load(Ordering::SeqCst),
+                    settings.enabled && self.tunnel.running.load(Ordering::SeqCst),
                     "请先启用远程会话网页"
                 );
                 let token = payload["token"].as_str();
                 let fixed_name = payload["fixedName"].as_str().context("缺少固定公网名称")?;
-                let mut live = self.live.lock().await;
+                let mut live = self.tunnel.live.lock().await;
                 live.zrok
                     .start_public(token, fixed_name, true, &zrok_target(&settings))
                     .await?;
-                if self.primary.provider() == primary_route::Provider::Zrok {
+                if self.tunnel.primary.provider() == primary_route::Provider::Zrok {
                     live.ngrok
                         .reconcile(settings.ngrok_enabled, &zrok_target(&settings))
                         .await;
@@ -1621,9 +1633,13 @@ impl HarnessController {
                 let settings = self.settings_store().load()?.remote_access;
                 self.reconcile(settings.clone()).await;
                 anyhow::ensure!(settings.ngrok_enabled, "请先启用 ngrok 第二线路");
-                anyhow::ensure!(self.running.load(Ordering::SeqCst), "请先启用远程会话网页");
+                anyhow::ensure!(
+                    self.tunnel.running.load(Ordering::SeqCst),
+                    "请先启用远程会话网页"
+                );
                 let token = payload["token"].as_str().context("缺少 ngrok Token")?;
-                self.live
+                self.tunnel
+                    .live
                     .lock()
                     .await
                     .ngrok
@@ -1633,11 +1649,11 @@ impl HarnessController {
             "testZrok" => {
                 let settings = self.settings_store().load()?.remote_access;
                 self.reconcile(settings).await;
-                self.live.lock().await.zrok.check().await
+                self.tunnel.live.lock().await.zrok.check().await
             }
             "revoke" => {
                 let id = payload["deviceId"].as_str().context("缺少设备 ID")?;
-                let mut auth = self.auth.lock().await;
+                let mut auth = self.auth.state.lock().await;
                 auth.devices.retain(|device| device.id != id);
                 self.save_devices(&auth).await?;
                 drop(auth);
@@ -1650,8 +1666,9 @@ impl HarnessController {
     }
 
     async fn authorize(&self, headers: &HeaderMap) -> Option<Device> {
-        if !self.running.load(Ordering::SeqCst)
+        if !self.tunnel.running.load(Ordering::SeqCst)
             || !self
+                .auth
                 .access_policy
                 .read()
                 .unwrap_or_else(|error| error.into_inner())
@@ -1660,12 +1677,13 @@ impl HarnessController {
             return None;
         }
         if channels::bearer(headers).is_some() {
-            let id = self.channels.device_id(headers)?;
+            let id = self.tunnel.channels.device_id(headers)?;
             if !self.device_active(&id).await {
                 return None;
             }
             return self
                 .auth
+                .state
                 .lock()
                 .await
                 .devices
@@ -1680,7 +1698,7 @@ impl HarnessController {
         let digest = hash(token);
         // Anonymous and random-cookie requests must not reach key-file/KDF work.
         {
-            let auth = self.auth.lock().await;
+            let auth = self.auth.state.lock().await;
             if !auth.devices.iter().any(|device| {
                 device.expires_at_ms > now_ms() && constant_time_eq(&device.token_hash, &digest)
             }) {
@@ -1690,7 +1708,7 @@ impl HarnessController {
         if !self.reload_access_key().await.ok()? {
             return None;
         }
-        let mut auth = self.auth.lock().await;
+        let mut auth = self.auth.state.lock().await;
         let key_id = auth.access_key.as_ref()?.id.clone();
         let device = auth.devices.iter_mut().find(|device| {
             device.key_id == key_id
@@ -1768,7 +1786,7 @@ pub fn start_monitor() -> anyhow::Result<HarnessRuntime> {
             tokio::time::Instant::now() + memory_report::FIRST_REPORT_DELAY;
         let mut reported_settings_error = None::<String>;
         loop {
-            if !controller.closing.load(Ordering::Acquire) {
+            if !controller.tunnel.closing.load(Ordering::Acquire) {
                 // 用户要求（2026-11-29）设置文件读取失败时不能退回默认配置：原先读坏的文件会得到默认设置，
                 // 随即按“远程会话关闭”收掉远程入口。现在沿用本进程最后一次成功读取的设置；从未读取成功时
                 // 不调整远程会话状态，同一错误只记录一次诊断。
@@ -1789,8 +1807,12 @@ pub fn start_monitor() -> anyhow::Result<HarnessRuntime> {
                     }
                 }
             }
-            controller.scheduled_tasks.tick(&controller).await;
-            controller.scheduled_messages.tick(&controller).await;
+            controller.engines.scheduled_tasks.tick(&controller).await;
+            controller
+                .engines
+                .scheduled_messages
+                .tick(&controller)
+                .await;
             // 执行记录的分钟汇总（见 execution.rs）：空闲时也按时写出已满一分钟的窗口。
             execution::flush_summary(false);
             if tokio::time::Instant::now() >= next_memory_report {
@@ -1826,16 +1848,20 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
     let Some(controller) = CONTROLLER.get() else {
         return json!({"status":"stopped","cleanup":{"complete":true}});
     };
-    let _serial = controller.shutdown_serial.lock().await;
-    if controller.shutdown_complete.load(Ordering::Acquire) {
-        return json!({"status":"stopped","cleanup":controller.claude.cleanup_report()});
+    let _serial = controller.tunnel.shutdown_serial.lock().await;
+    if controller.tunnel.shutdown_complete.load(Ordering::Acquire) {
+        return json!({"status":"stopped","cleanup":controller.engines.claude.cleanup_report()});
     }
 
     // 卸载只影响提示文字：任务同样留在私有服务里继续，但卸载后不会再有 Elves 接上它们。
     let uninstall_requested = reason == "uninstall";
     // 先停止派发和重连，再核对 Codex 状态。
-    controller.closing.store(true, Ordering::Release);
-    controller.harness.enabled.store(false, Ordering::Release);
+    controller.tunnel.closing.store(true, Ordering::Release);
+    controller
+        .engines
+        .harness
+        .enabled
+        .store(false, Ordering::Release);
     // 用户要求（2026-11-21，第二次确认）：托盘退出和安装升级一律放行，不能因 Codex 状态拦住；Codex 在
     // 执行就留在 Elves 私有服务里继续，下次启动自动接上。release_blockers 最多等 RELEASE_DRAIN_WAIT
     // 让在途请求返回，之后每条原因只决定处理方式和提示，分类见 codex::ShutdownPlan；修改口径时同步核对
@@ -1843,6 +1869,7 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
     // 用户要求（2026-11-21）：没有执行中的会话时退出要连同 Codex 一起关闭。统一经
     // `inspect_maintenance_blockers` 核对当前连接及任何未连上/脱离的私有服务（关停与手动升级共用同一口径）。
     let maintenance = controller
+        .engines
         .harness
         .inspect_maintenance_blockers(
             codex::RELEASE_DRAIN_WAIT,
@@ -1871,6 +1898,7 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
         && let Some(server) = runtime_server.as_ref().or(unconnected.as_ref())
     {
         controller
+            .engines
             .harness
             .hand_over_background_commands(&server.generation)
             .await;
@@ -1896,8 +1924,9 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
 
     controller.stop_desktop().await;
     controller.publish_access_policy(&RemoteAccessSettings::default());
-    controller.claude.set_reconnect_enabled(false);
+    controller.engines.claude.set_reconnect_enabled(false);
     let settings = controller
+        .tunnel
         .live
         .lock()
         .await
@@ -1908,7 +1937,7 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
     if !plan.keeps_server() {
         // 私有服务里没有要继续的任务：释放引擎并停止私有服务（reconcile 内的 stop_preparation 还会因
         // 打开中的临时侧边保留引擎，退出时不需要保留）。stdio 兜底时执行中的任务在这里随引擎结束。
-        controller.harness.release().await;
+        controller.engines.harness.release().await;
         // 上次留下、本次没连上的服务不在引擎连接里，release 停不到它，核对确认空闲后在这里单独停止。
         if let Some(server) = unconnected.filter(crate::codex_server::alive)
             && let Err(error) = crate::codex_server::stop(&server)
@@ -1921,8 +1950,8 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
     }
     // 正常退出前把回执日志合并进主存档：回退到不读日志的旧版本时仍能看到全部回执，避免重复执行。
     let merged = {
-        let auth = controller.auth.lock().await;
-        controller.receipt_log.compact(&auth.receipts)
+        let auth = controller.auth.state.lock().await;
+        controller.auth.receipt_log.compact(&auth.receipts)
     };
     if let Err(error) = merged.finished().await {
         let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1932,8 +1961,12 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
     }
     // 退出前写出未满一分钟的执行汇总，最后一段时间的读取次数不丢。
     execution::flush_summary(true);
-    controller.shutdown_complete.store(true, Ordering::Release);
-    let mut response = json!({"status":"stopped","cleanup":controller.claude.cleanup_report()});
+    controller
+        .tunnel
+        .shutdown_complete
+        .store(true, Ordering::Release);
+    let mut response =
+        json!({"status":"stopped","cleanup":controller.engines.claude.cleanup_report()});
     if plan.keeps_server() {
         response["codex"] = json!("continuing");
     }
@@ -2015,7 +2048,7 @@ struct RejectReason(String);
 
 /// 访问密钥文件与登录锁定标记的长度和修改时间。两者都没变时，内存里的授权状态就是磁盘上的状态。
 #[derive(Clone, PartialEq, Eq)]
-struct AccessKeyStamp {
+pub(crate) struct AccessKeyStamp {
     key: Option<(u64, Option<std::time::SystemTime>)>,
     lock: Option<(u64, Option<std::time::SystemTime>)>,
 }

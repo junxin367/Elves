@@ -112,7 +112,12 @@ pub(super) async fn tunnel(
         .controller
         .authorization(device.clone(), Some("browserTunnel"));
     authorization.check().await.map_err(authorization_error)?;
-    let slots = state.controller.browser_tunnels.acquire(&device.id).await?;
+    let slots = state
+        .controller
+        .workspace
+        .browser_tunnels
+        .acquire(&device.id)
+        .await?;
     Ok(upgrade
         .max_message_size(65536)
         .max_frame_size(65536)
@@ -145,7 +150,7 @@ pub(super) async fn tunnel(
 }
 
 async fn authorization_lost(authorization: &HarnessAuthorization) -> ApiError {
-    let mut events = authorization.controller.events.subscribe();
+    let mut events = authorization.controller.tunnel.events.subscribe();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -343,9 +348,9 @@ mod tests {
             read_only: false,
             ..RemoteAccessSettings::default()
         });
-        controller.running.store(true, Ordering::SeqCst);
+        controller.tunnel.running.store(true, Ordering::SeqCst);
         {
-            let mut auth = controller.auth.lock().await;
+            let mut auth = controller.auth.state.lock().await;
             let key_id = auth.access_key.as_ref().unwrap().id.clone();
             auth.devices.push(Device {
                 id: "browser-device".into(),
@@ -632,13 +637,13 @@ mod tests {
                 r#"{"ok":true}"#
             );
             match change {
-                "revoke" => controller.auth.lock().await.devices.clear(),
+                "revoke" => controller.auth.state.lock().await.devices.clear(),
                 "readonly" => controller.publish_access_policy(&RemoteAccessSettings {
                     enabled: true,
                     read_only: true,
                     ..RemoteAccessSettings::default()
                 }),
-                _ => controller.running.store(false, Ordering::SeqCst),
+                _ => controller.tunnel.running.store(false, Ordering::SeqCst),
             }
             controller.publish_event(json!({"method":"remote/authorizationChanged"}));
             let frame = tokio::time::timeout(Duration::from_secs(3), socket.next())

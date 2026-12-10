@@ -124,6 +124,7 @@ pub(super) fn attach_item(controller: &HarnessController, item: &mut Value) {
     let mut seen = std::collections::HashSet::new();
     sources.retain(|source| seen.insert(source.clone()));
     let mut registry = controller
+        .workspace
         .videos
         .write()
         .unwrap_or_else(|error| error.into_inner());
@@ -151,6 +152,7 @@ fn registered(state: &WebState, id: &str) -> Result<Video, ApiError> {
     }
     state
         .controller
+        .workspace
         .videos
         .read()
         .unwrap_or_else(|error| error.into_inner())
@@ -363,6 +365,7 @@ pub(super) async fn poster_response_for_path(
     let key: [u8; 32] = Sha256::digest(metadata_etag(etag_id, metadata).as_bytes()).into();
     let permit = state
         .controller
+        .workspace
         .image_preview_slots
         .clone()
         .acquire_owned()
@@ -372,6 +375,7 @@ pub(super) async fn poster_response_for_path(
     let image = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         if let Some(Some(cached)) = controller
+            .workspace
             .image_previews
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -384,6 +388,7 @@ pub(super) async fn poster_response_for_path(
             mime: "image/svg+xml",
         });
         controller
+            .workspace
             .image_previews
             .lock()
             .unwrap_or_else(|error| error.into_inner())

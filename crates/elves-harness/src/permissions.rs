@@ -464,6 +464,7 @@ pub(super) async fn save_settings_file(
             .map_err(super::authorization_error)?;
         authorization
             .controller
+            .engines
             .shared_settings
             .instance_settings_changed(&authorization.controller, &target.instance_id, changes);
         return Ok(());
@@ -542,6 +543,7 @@ pub(super) async fn save_settings_file(
     }
     authorization
         .controller
+        .engines
         .shared_settings
         .instance_settings_changed(&authorization.controller, &target.instance_id, changes);
     Ok(())
@@ -729,11 +731,11 @@ async fn settings_inner(
                 &authorization,
             )
             .await?;
-            state.controller.shared_settings.instance_settings_changed(
-                &state.controller,
-                instance,
-                &payload["settings"],
-            );
+            state
+                .controller
+                .engines
+                .shared_settings
+                .instance_settings_changed(&state.controller, instance, &payload["settings"]);
         }
         let (mode, revision) = super::instance_settings::antigravity_permission_view(
             &state.controller.state_dir,
@@ -744,7 +746,7 @@ async fn settings_inner(
             .await
             .map_err(super::authorization_error)?;
         let (settings_epoch, instance_revision) =
-            state.controller.shared_settings.instance_version();
+            state.controller.engines.shared_settings.instance_version();
         return Ok(json!({
             "ok": true,
             "instanceId": instance,
@@ -797,7 +799,8 @@ async fn settings_inner(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    let (settings_epoch, instance_revision) = state.controller.shared_settings.instance_version();
+    let (settings_epoch, instance_revision) =
+        state.controller.engines.shared_settings.instance_version();
     Ok(json!({
         "ok":true, "instanceId":instance, "backend":target.backend,
         "settingsEpoch":settings_epoch,"instanceRevision":instance_revision,

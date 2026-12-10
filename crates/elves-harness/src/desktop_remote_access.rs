@@ -97,7 +97,7 @@ async fn save_settings(state: &WebState, payload: Value) -> anyhow::Result<Value
     let next: RemoteAccessSettings =
         serde_json::from_value(settings_value).context("远程会话设置格式无效")?;
     // 保存前同时校验默认保留端口（45221/45223）及当前运行的本机桌面入口端口。
-    let desktop_port = state.controller.desktop_port.load(Ordering::Acquire);
+    let desktop_port = state.controller.auth.desktop_port.load(Ordering::Acquire);
     let effective_desktop_port = if desktop_port == 0 {
         crate::settings::DEFAULT_DESKTOP_PORT
     } else {

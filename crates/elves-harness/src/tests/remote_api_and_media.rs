@@ -100,9 +100,9 @@ async fn related_threads_routes_preserve_auth_read_only_and_idempotency() {
         enabled: true,
         ..RemoteAccessSettings::default()
     });
-    controller.running.store(true, Ordering::SeqCst);
+    controller.tunnel.running.store(true, Ordering::SeqCst);
     {
-        let mut auth = controller.auth.lock().await;
+        let mut auth = controller.auth.state.lock().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         auth.devices.push(Device {
             id: "related-device".into(),
@@ -211,7 +211,7 @@ async fn related_threads_routes_preserve_auth_read_only_and_idempotency() {
         StatusCode::OK
     );
     assert_eq!(native.calls.lock().await.len(), 3);
-    controller.auth.lock().await.devices.clear();
+    controller.auth.state.lock().await.devices.clear();
     assert_eq!(
         invoke(
             "createSideThread",
@@ -435,9 +435,9 @@ async fn context_usage_route_keeps_authorization_and_works_in_read_only_mode() {
         read_only: true,
         ..Default::default()
     });
-    controller.running.store(true, Ordering::SeqCst);
+    controller.tunnel.running.store(true, Ordering::SeqCst);
     {
-        let mut auth = controller.auth.lock().await;
+        let mut auth = controller.auth.state.lock().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         auth.devices.push(Device {
             id: "context-device".into(),
@@ -483,7 +483,7 @@ async fn context_usage_route_keeps_authorization_and_works_in_read_only_mode() {
         value["thread"]["tokenUsage"]["last"]["totalTokens"],
         175_828
     );
-    controller.auth.lock().await.devices.clear();
+    controller.auth.state.lock().await.devices.clear();
     assert_eq!(invoke(headers).await.unwrap_err().status_code(), 401);
     assert_eq!(native.calls.lock().await.len(), 1);
 }
@@ -635,9 +635,9 @@ async fn remote_fast_routes_preserve_authorization_read_only_and_idempotency() {
         enabled: true,
         ..RemoteAccessSettings::default()
     });
-    controller.running.store(true, Ordering::SeqCst);
+    controller.tunnel.running.store(true, Ordering::SeqCst);
     {
-        let mut auth = controller.auth.lock().await;
+        let mut auth = controller.auth.state.lock().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         auth.devices.push(Device {
             id: "fast-device".into(),
@@ -784,7 +784,7 @@ async fn remote_fast_routes_preserve_authorization_read_only_and_idempotency() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].0, "fast");
     assert_eq!(calls[1], ("setFast".into(), payload.clone()));
-    controller.auth.lock().await.devices.clear();
+    controller.auth.state.lock().await.devices.clear();
     assert_eq!(
         invoke(state, headers, payload)
             .await
@@ -849,9 +849,9 @@ async fn image_http_cache_revalidates_content_and_authorization() {
         enabled: true,
         ..RemoteAccessSettings::default()
     });
-    controller.running.store(true, Ordering::SeqCst);
+    controller.tunnel.running.store(true, Ordering::SeqCst);
     {
-        let mut auth = controller.auth.lock().await;
+        let mut auth = controller.auth.state.lock().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         auth.devices.push(Device {
             id: "image-cache-device".into(),
@@ -880,6 +880,7 @@ async fn image_http_cache_revalidates_content_and_authorization() {
     };
     write_source(0);
     let image_id = controller
+        .workspace
         .images
         .write()
         .unwrap()
@@ -953,7 +954,7 @@ async fn image_http_cache_revalidates_content_and_authorization() {
         assert_ne!(changed.headers()[reqwest::header::ETAG], etags[index]);
     }
     // 服务重启会丢失内存媒体 ID；原图存在时，旧 URL 的重试也不能代替按消息重新注册。
-    *controller.images.write().unwrap() = ImageRegistry::default();
+    *controller.workspace.images.write().unwrap() = ImageRegistry::default();
     assert!(source_path.is_file());
     for url in [base.clone(), format!("{base}/thumbnail")] {
         let expired = request(url).send().await.unwrap();
@@ -982,7 +983,7 @@ async fn image_http_cache_revalidates_content_and_authorization() {
         missing.headers()[reqwest::header::CACHE_CONTROL],
         "no-store"
     );
-    controller.auth.lock().await.devices.clear();
+    controller.auth.state.lock().await.devices.clear();
     for (index, url) in [
         base,
         format!("http://127.0.0.1:{port}/api/images/{image_id}/thumbnail"),
@@ -1002,7 +1003,10 @@ async fn image_http_cache_revalidates_content_and_authorization() {
         );
         assert!(!revoked.headers().contains_key(reqwest::header::ETAG));
     }
-    assert_eq!(controller.image_preview_slots.available_permits(), 2);
+    assert_eq!(
+        controller.workspace.image_preview_slots.available_permits(),
+        2
+    );
     server.abort();
     let _ = server.await;
 }
@@ -1034,9 +1038,9 @@ async fn read_response_compression_preserves_auth_and_private_payloads() {
         enabled: true,
         ..RemoteAccessSettings::default()
     });
-    controller.running.store(true, Ordering::SeqCst);
+    controller.tunnel.running.store(true, Ordering::SeqCst);
     {
-        let mut auth = controller.auth.lock().await;
+        let mut auth = controller.auth.state.lock().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         auth.devices.push(Device {
             id: "compression-device".into(),
@@ -1163,9 +1167,9 @@ async fn delete_thread_action_preserves_auth_read_only_and_idempotency() {
         enabled: true,
         ..RemoteAccessSettings::default()
     });
-    controller.running.store(true, Ordering::SeqCst);
+    controller.tunnel.running.store(true, Ordering::SeqCst);
     {
-        let mut auth = controller.auth.lock().await;
+        let mut auth = controller.auth.state.lock().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         auth.devices.push(Device {
             id: "test-device".into(),
@@ -1301,7 +1305,7 @@ async fn delete_thread_action_preserves_auth_read_only_and_idempotency() {
         .0;
     assert_eq!(partial["state"], "completed");
     assert_eq!(partial["result"]["status"], "partial");
-    controller.auth.lock().await.devices.clear();
+    controller.auth.state.lock().await.devices.clear();
     assert_eq!(
         invoke(state, headers, payload)
             .await
@@ -1452,10 +1456,13 @@ async fn goal_composer_actions_preserve_auth_read_only_and_idempotent_phase_rece
         enabled: true,
         ..RemoteAccessSettings::default()
     });
-    controller.running.store(true, Ordering::SeqCst);
-    controller.harness_connected.store(true, Ordering::SeqCst);
+    controller.tunnel.running.store(true, Ordering::SeqCst);
+    controller
+        .engines
+        .harness_connected
+        .store(true, Ordering::SeqCst);
     {
-        let mut auth = controller.auth.lock().await;
+        let mut auth = controller.auth.state.lock().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         auth.devices.push(Device {
             id: "goal-test-device".into(),

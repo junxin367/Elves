@@ -964,6 +964,7 @@ async fn upload_inner(
         if state.settings.read_only
             || state
                 .controller
+                .auth
                 .access_policy
                 .read()
                 .unwrap_or_else(|error| error.into_inner())
@@ -2149,7 +2150,7 @@ mod tests {
         let controller = authorization.controller.clone();
         // 添加第二个独立授权的远程设备，用于验证跨设备严格隔离。
         {
-            let mut auth = controller.auth.lock().await;
+            let mut auth = controller.auth.state.lock().await;
             let key_id = auth.access_key.as_ref().unwrap().id.clone();
             auth.devices.push(super::super::Device {
                 id: "other-remote-device".into(),
@@ -2258,7 +2259,7 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .expect("缩略图必须返回强 ETag")
             .to_owned();
-        let (cache_entries, _) = controller.image_previews.lock().unwrap().stats();
+        let (cache_entries, _) = controller.workspace.image_previews.lock().unwrap().stats();
         assert!(cache_entries >= 1, "缩略图必须写入 PreviewCache");
         let thumb_304 = client
             .get(&thumb_url)
@@ -2373,7 +2374,7 @@ mod tests {
         assert_eq!(oversized_resp.status(), 413);
 
         // 7) 远程只读模式下拒绝上传暂存附件（403）
-        controller.access_policy.write().unwrap().read_only = true;
+        controller.auth.access_policy.write().unwrap().read_only = true;
         let ro_resp = client
             .post(format!("{origin}/api/input-files"))
             .header("Origin", &origin)
@@ -2387,7 +2388,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ro_resp.status(), 403);
-        controller.access_policy.write().unwrap().read_only = false;
+        controller.auth.access_policy.write().unwrap().read_only = false;
 
         // 8) 同一份远程暂存图片经 desktop_images::resolve 解析后，同时无缝出站到 Claude 与 Antigravity，且不改磁盘原图
         let mut payload = json!({
@@ -2452,6 +2453,7 @@ mod tests {
         let (huge_path, _) =
             staged_image_file(temporary.path(), &authorization.device.id, huge_batch, 0).unwrap();
         let registered_id = controller
+            .workspace
             .images
             .write()
             .unwrap()

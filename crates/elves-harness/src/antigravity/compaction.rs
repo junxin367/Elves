@@ -762,6 +762,7 @@ impl Antigravity {
             && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
         {
             controller
+                .engines
                 .conversation_naming
                 .on_standalone_compaction(thread_id, &compaction_id);
         }

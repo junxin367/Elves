@@ -796,6 +796,7 @@ impl HarnessController {
         self: &Arc<Self>,
     ) -> anyhow::Result<HarnessAuthorization> {
         let device = self
+            .auth
             .desktop_device
             .lock()
             .await
@@ -817,8 +818,8 @@ impl HarnessController {
         if mode == "audit" {
             return Ok(json!({
                 "status":"ok","processId":std::process::id(),"buildId":crate::assets::DIAGNOSTIC_BUILD_ID,
-                "serviceConnected":self.harness_connected.load(Ordering::SeqCst),
-                "execution":self.harness.audit.snapshot()
+                "serviceConnected":self.engines.harness_connected.load(Ordering::SeqCst),
+                "execution":self.engines.harness.audit.snapshot()
             }));
         }
         if mode == "harnessSnapshot" {
@@ -846,7 +847,11 @@ impl HarnessController {
                 .into());
             }
             if crate::antigravity::Antigravity::owns_id(thread_id) {
-                let inspection = self.antigravity.admin_inspect_thread(thread_id).await?;
+                let inspection = self
+                    .engines
+                    .antigravity
+                    .admin_inspect_thread(thread_id)
+                    .await?;
                 return Ok(json!({
                     "status": "ok",
                     "backend": "antigravity",
@@ -876,6 +881,7 @@ impl HarnessController {
                 return Err(ApiError::new(400, "在线磁盘重载目前仅支持 Antigravity 会话").into());
             }
             let result = self
+                .engines
                 .antigravity
                 .admin_reload_thread_from_disk(thread_id)
                 .await?;
@@ -901,6 +907,7 @@ impl HarnessController {
                 .ok_or_else(|| ApiError::new(400, "缺少目标 newNativeId"))?;
             let reason = payload["reason"].as_str();
             let result = self
+                .engines
                 .antigravity
                 .admin_rebind_native_id(thread_id, new_native_id, reason)
                 .await?;
@@ -910,7 +917,7 @@ impl HarnessController {
             }));
         }
         self.reload_access_key().await?;
-        let auth = self.auth.lock().await;
+        let auth = self.auth.state.lock().await;
         let active = auth
             .devices
             .iter()
@@ -925,7 +932,7 @@ impl HarnessController {
             .map(|device| (device.id.clone(), device.name.clone()))
             .collect::<Vec<_>>();
         let active_ids = active.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-        let mut diagnostics = self.diagnostics.state.lock().await;
+        let mut diagnostics = self.tunnel.diagnostics.state.lock().await;
         diagnostics
             .pending
             .retain(|id, pending| active_ids.contains(id) && pending.expires_at_ms > now_ms());
@@ -1038,7 +1045,7 @@ pub(super) async fn upload(
         .take(MAX_DEVICES)
         .map(|device| device.id.clone())
         .collect::<Vec<_>>();
-    let mut diagnostics = state.controller.diagnostics.state.lock().await;
+    let mut diagnostics = state.controller.tunnel.diagnostics.state.lock().await;
     diagnostics
         .pending
         .retain(|id, pending| active.contains(id) && pending.expires_at_ms > now_ms());
@@ -1171,8 +1178,8 @@ mod tests {
             enabled: true,
             ..Default::default()
         });
-        controller.running.store(true, Ordering::SeqCst);
-        let mut auth = controller.auth.try_lock().unwrap();
+        controller.tunnel.running.store(true, Ordering::SeqCst);
+        let mut auth = controller.auth.state.try_lock().unwrap();
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         let mut headers = Vec::new();
         for (id, token) in [
@@ -1652,7 +1659,7 @@ mod tests {
     async fn diagnostics_request_upload_read_rate_limit_expiry_and_revocation() {
         let (directory, state, headers_a, headers_b) = test_state();
         let controller = &state.controller;
-        let mut events = controller.events.subscribe();
+        let mut events = controller.tunnel.events.subscribe();
         let first = controller
             .admin(
                 "diagnostics",
@@ -1671,6 +1678,7 @@ mod tests {
         assert_eq!(repeated["reused"], true);
         assert_eq!(
             controller
+                .tunnel
                 .diagnostics
                 .pending_for("device-b")
                 .await
@@ -1679,6 +1687,7 @@ mod tests {
         );
         assert!(
             controller
+                .tunnel
                 .diagnostics
                 .pending_for("device-a")
                 .await
@@ -1749,6 +1758,7 @@ mod tests {
         assert!(read_a["pending"].is_null());
         assert!(
             controller
+                .tunnel
                 .diagnostics
                 .pending_for("device-a")
                 .await
@@ -1764,6 +1774,7 @@ mod tests {
             theme_bundle()["events"][2]
         );
         controller
+            .tunnel
             .diagnostics
             .state
             .lock()
@@ -1846,9 +1857,9 @@ mod tests {
     async fn diagnostics_http_preserves_auth_origin_body_and_media_ticket_boundaries() {
         let (_directory, state, headers, _) = test_state();
         let controller = state.controller.clone();
-        *controller.public_origin.write().unwrap() =
+        *controller.tunnel.public_origin.write().unwrap() =
             Some("https://diagnostics.shares.zrok.io".into());
-        *controller.channels.secondary.write().unwrap() =
+        *controller.tunnel.channels.secondary.write().unwrap() =
             Some("https://diagnostics.ngrok-free.app".into());
         let discovery = channels::discover(State(state.clone()), headers.clone())
             .await

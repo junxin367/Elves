@@ -34,6 +34,7 @@ impl HarnessController {
         }
         if action == "nameConversation" {
             return self
+                .engines
                 .conversation_naming
                 .request(&payload, authorization)
                 .await;
@@ -41,12 +42,12 @@ impl HarnessController {
         // 手动命名与自动标题写回共用锁；用户开始手动改名即停止该会话的后续自动更新。
         let _naming_serial = if action == "rename" {
             let id = payload["threadId"].as_str().unwrap_or("");
-            let lock = self.conversation_naming.rename_lock(id).await;
+            let lock = self.engines.conversation_naming.rename_lock(id).await;
             let guard = lock.lock_owned().await;
             authorization
                 .prepare_dispatch()
                 .await?
-                .commit(|| self.conversation_naming.manual(id))?;
+                .commit(|| self.engines.conversation_naming.manual(id))?;
             Some(guard)
         } else {
             None
@@ -62,6 +63,7 @@ impl HarnessController {
         }
         if action.ends_with("ScheduledTask") {
             return self
+                .engines
                 .scheduled_tasks
                 .action(self, action, &payload, authorization)
                 .await;
@@ -74,6 +76,7 @@ impl HarnessController {
                 | "withdrawScheduledMessage"
         ) {
             return self
+                .engines
                 .scheduled_messages
                 .action(self, action, &payload, authorization)
                 .await;
@@ -92,13 +95,14 @@ impl HarnessController {
         ) {
             // 提示词优化按设置中选定的 Codex / Claude 实例独立执行，不进入当前会话执行引擎准入。
             return execution::Scope::new(
-                self.harness.audit.clone(),
+                self.engines.harness.audit.clone(),
                 action,
                 &payload,
                 Some(authorization),
             )
             .recorded(async {
-                self.prompt_optimization
+                self.engines
+                    .prompt_optimization
                     .call(action, payload, &self.state_dir, authorization)
                     .await
             })

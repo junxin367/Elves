@@ -942,6 +942,7 @@ pub(crate) async fn sync_codex_api_mode(
 
     if changed && let Some(controller) = controller {
         controller
+            .engines
             .shared_settings
             .instance_settings_changed(controller, instance_id, &json!({}));
     }
@@ -1123,6 +1124,7 @@ pub(crate) async fn codex_profile_for_settings(
 
     if changed && let Some(controller) = controller {
         controller
+            .engines
             .shared_settings
             .instance_settings_changed(controller, instance_id, &json!({}));
     }
@@ -1133,6 +1135,7 @@ pub(crate) async fn codex_profile_for_settings(
     {
         // 已登录但缺失邮箱/版本时主动后台触发 account/read 补齐；已有完整展示仅超 24 小时复核时仅在引擎已运行状态下顺带复核。
         controller
+            .engines
             .harness
             .spawn_account_profile_probe(!missing_field)
             .await;
@@ -1253,6 +1256,7 @@ pub(crate) async fn observe_codex_account_read(
 
     if changed && let Some(controller) = controller {
         controller
+            .engines
             .shared_settings
             .instance_settings_changed(controller, instance_id, &json!({}));
     }

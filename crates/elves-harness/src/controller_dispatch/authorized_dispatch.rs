@@ -93,7 +93,8 @@ impl HarnessController {
         if naming_input.is_some()
             && let Some(id) = payload["threadId"].as_str().filter(|s| !s.is_empty())
         {
-            self.conversation_naming
+            self.engines
+                .conversation_naming
                 .remember_owner(id, &authorization.device.id);
         }
         if naming_input.is_some()
@@ -109,7 +110,7 @@ impl HarnessController {
             payload["_namingInput"] = json!(true);
         }
         let observed_priority =
-            (action == "sidebar").then(|| self.harness.recent_priority.revision());
+            (action == "sidebar").then(|| self.engines.harness.recent_priority.revision());
         // 临时侧边关闭即释放内容，和删除会话一样要清掉它的定时消息。
         let closing_side = (action == "closeSideThread")
             .then(|| payload["threadId"].as_str().map(str::to_owned))
@@ -148,7 +149,7 @@ impl HarnessController {
             .map(|id| notification_thread_id(id).ok_or_else(invalid))
             .collect::<Result<std::collections::HashSet<_>, _>>()?;
         let enabled_instances = parse_enabled_instance_ids(payload)?;
-        let priority = &self.harness.recent_priority;
+        let priority = &self.engines.harness.recent_priority;
         let observed = priority.revision();
         // 各端传的是点击时看到的候选会话；服务仍以自身状态为准，不信任页面报告的已读、空闲或归属。
         // 仅核对 recent_priority::clearable 所需的空闲/已读/异常/等待与侧边状态，跳过无关的外部占用探测
@@ -192,9 +193,11 @@ impl HarnessController {
             0
         };
         let (claude_rows, antigravity_rows) = tokio::join!(
-            self.claude
+            self.engines
+                .claude
                 .priority_clear_rows(enabled_instances.as_deref(), &ids),
-            self.antigravity
+            self.engines
+                .antigravity
                 .priority_clear_rows(enabled_instances.as_deref(), &ids),
         );
         if let Some(recent) = sidebar["recent"].as_array_mut() {
@@ -294,15 +297,22 @@ impl HarnessController {
         let is_claude = claude::Claude::owns_id(id);
         let is_antigravity = antigravity::Antigravity::owns_id(id);
         let _codex_serial = if !is_claude && !is_antigravity {
-            Some(self.harness.thread_lock(id).await.lock_owned().await)
+            Some(
+                self.engines
+                    .harness
+                    .thread_lock(id)
+                    .await
+                    .lock_owned()
+                    .await,
+            )
         } else {
             None
         };
         if !is_claude && !is_antigravity {
-            self.harness.check_deletion_barrier(id).await?;
+            self.engines.harness.check_deletion_barrier(id).await?;
         }
         // 用户要求侧边继承主会话权限且没有独立切换入口；接口同样禁止保存侧边权限覆盖。
-        if self.harness.any_side(id).await || self.antigravity.is_side(id) {
+        if self.engines.harness.any_side(id).await || self.engines.antigravity.is_side(id) {
             return Err(ApiError::new(409, "侧边会话沿用创建时继承的主会话权限").into());
         }
         // 只确认原会话身份，不恢复执行；实例来自服务端会话，不能由客户端改投环境。
@@ -320,6 +330,7 @@ impl HarnessController {
         let mode = permissions::validate_mode(backend, &payload["permissionMode"])?;
         if backend == "claude" {
             return self
+                .engines
                 .claude
                 .set_permissions(id, mode, authorization)
                 .await
@@ -327,6 +338,7 @@ impl HarnessController {
         }
         if backend == "antigravity" {
             return self
+                .engines
                 .antigravity
                 .command_action(
                     action::CommandAction::SetPermissions,
@@ -337,6 +349,7 @@ impl HarnessController {
                 .map_err(antigravity::api_error);
         }
         let revision = self
+            .engines
             .permissions
             .save(id, instance, mode, authorization)
             .await?;
@@ -365,10 +378,10 @@ impl HarnessController {
             let _perm_stage = send_timing::stage("permissionLookupMs");
             if let Some(selection) = match payload["threadId"].as_str() {
                 Some(id) if claude::Claude::owns_id(id) => {
-                    self.claude.permission_selection(id).await?
+                    self.engines.claude.permission_selection(id).await?
                 }
                 Some(id) if antigravity::Antigravity::owns_id(id) => None,
-                Some(id) => self.permissions.get(id).await,
+                Some(id) => self.engines.permissions.get(id).await,
                 None => None,
             } {
                 if payload.get("instanceId").is_some_and(|instance| {
@@ -414,7 +427,7 @@ impl HarnessController {
                 && !matches!(action, "create" | "createSideThread")
                 && payload["permissionMode"] == "configured"
             {
-                payload["permissionConfig"] = self.harness.configured_permissions().await?;
+                payload["permissionConfig"] = self.engines.harness.configured_permissions().await?;
             }
         }
         Ok(())
@@ -492,13 +505,13 @@ impl HarnessController {
             .downcast_ref::<ApiError>()
             .is_some_and(|api_err| !api_err.outcome_unknown);
         if !definite_reject && let Some(tid) = target_tid {
-            let quote_refs_commit = self.quote_refs.clone();
+            let quote_refs_commit = self.engines.quote_refs.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 quote_refs_commit.commit_pending(&pending_key, &tid, entry);
             })
             .await;
         } else {
-            self.quote_refs.discard_pending(&pending_key);
+            self.engines.quote_refs.discard_pending(&pending_key);
         }
     }
 
@@ -518,13 +531,13 @@ impl HarnessController {
         if (value["ok"] == true || value["outcomeUnknown"] == true)
             && let Some(tid) = committed_tid
         {
-            let quote_refs_commit = self.quote_refs.clone();
+            let quote_refs_commit = self.engines.quote_refs.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 quote_refs_commit.commit_pending(&pending_key, &tid, entry);
             })
             .await;
         } else {
-            self.quote_refs.discard_pending(&pending_key);
+            self.engines.quote_refs.discard_pending(&pending_key);
         }
     }
 
@@ -562,15 +575,15 @@ impl HarnessController {
                 .filter(|_| value["ok"] == true && value["historyRetained"] != true)
         };
         if let Some(id) = removed_thread {
-            self.scheduled_messages.remove_thread(&id).await;
-            let quote_refs_rm = self.quote_refs.clone();
+            self.engines.scheduled_messages.remove_thread(&id).await;
+            let quote_refs_rm = self.engines.quote_refs.clone();
             let id_rm = id.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 quote_refs_rm.remove_thread(&id_rm);
             })
             .await;
         }
-        let priority = &self.harness.recent_priority;
+        let priority = &self.engines.harness.recent_priority;
         if let Some(observed) = ctx.observed_priority
             && value["ok"] == true
             && priority.annotate(&mut value, observed)
@@ -581,10 +594,14 @@ impl HarnessController {
         }
         // 定时消息属于 Harness 自有存储；在三类实例目录合并后统一补摘要，不改变原优先事项名单。
         if action == "sidebar" && value["ok"] == true {
-            self.scheduled_messages.annotate_sidebar(&mut value).await;
+            self.engines
+                .scheduled_messages
+                .annotate_sidebar(&mut value)
+                .await;
         }
         if matches!(action, "thread" | "history" | "relatedThreads") && value["ok"] == true {
-            self.scheduled_messages
+            self.engines
+                .scheduled_messages
                 .annotate_response(action, &mut value)
                 .await;
         }
@@ -601,8 +618,12 @@ impl HarnessController {
             );
         }
         if let Some(input) = ctx.naming_input {
-            self.conversation_naming
-                .accepted(action, &input, &value, &authorization.device.id);
+            self.engines.conversation_naming.accepted(
+                action,
+                &input,
+                &value,
+                &authorization.device.id,
+            );
         }
         if ctx.codex_request && action == "models" {
             instance_settings::filter_models(
@@ -625,6 +646,7 @@ impl HarnessController {
                 .or_else(|| value["threadId"].as_str())
             {
                 if let Err(error) = self
+                    .engines
                     .permissions
                     .save(id, &ctx.creation_instance, &mode, authorization)
                     .await
@@ -640,7 +662,7 @@ impl HarnessController {
             }
         }
         if let Some(id) = ctx.detail_id
-            && let Some(selection) = self.permissions.get(&id).await
+            && let Some(selection) = self.engines.permissions.get(&id).await
             && value["thread"].is_object()
             && value["thread"]["serviceSide"] != true
         {

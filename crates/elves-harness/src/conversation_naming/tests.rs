@@ -550,7 +550,7 @@ fn storage_handoff_failed_manual_protection_does_not_modify_memory_or_future_sav
 #[tokio::test]
 async fn storage_handoff_failed_naming_resume_does_not_queue_later_generation() {
     let (directory, authorization, id, generation) = naming_fixture(false, false).await;
-    let service = &authorization.controller.conversation_naming;
+    let service = &authorization.controller.engines.conversation_naming;
     wait_idle(service).await;
     service.manual(&id).unwrap();
     let before = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
@@ -640,6 +640,7 @@ async fn naming_fixture(
     };
     let controller = &authorization.controller;
     *controller
+        .engines
         .conversation_naming
         .test_generation
         .lock()
@@ -687,10 +688,11 @@ async fn native_title(authorization: &super::super::HarnessAuthorization, id: &s
 async fn release_engine(authorization: &super::super::HarnessAuthorization) {
     authorization
         .controller
+        .engines
         .harness
         .enabled
         .store(false, std::sync::atomic::Ordering::Release);
-    authorization.controller.harness.release().await;
+    authorization.controller.engines.harness.release().await;
 }
 
 async fn accepted_for_test(
@@ -700,7 +702,7 @@ async fn accepted_for_test(
     text: &str,
 ) {
     accepted_without_wait(authorization, id, client, text).await;
-    wait_idle(&authorization.controller.conversation_naming).await;
+    wait_idle(&authorization.controller.engines.conversation_naming).await;
 }
 
 async fn accepted_without_wait(
@@ -709,7 +711,7 @@ async fn accepted_without_wait(
     client: &str,
     text: &str,
 ) {
-    let service = &authorization.controller.conversation_naming;
+    let service = &authorization.controller.engines.conversation_naming;
     let identity = crate::hash(&format!("client:{client}"));
     service.accepted(
         "send",
@@ -754,7 +756,7 @@ async fn conversation_naming_first_failure_does_not_consume_initial_generation()
         release: None,
         inputs: Arc::default(),
     };
-    let service = &auth.controller.conversation_naming;
+    let service = &auth.controller.engines.conversation_naming;
     *service.test_generation.lock().unwrap() = Some(generation.clone());
     let created = auth
         .controller
@@ -800,7 +802,7 @@ async fn conversation_naming_first_failure_does_not_consume_initial_generation()
 #[tokio::test]
 async fn conversation_naming_keeps_messages_arriving_during_generation() {
     let (_directory, auth, id, generation) = naming_fixture(false, false).await;
-    let service = &auth.controller.conversation_naming;
+    let service = &auth.controller.engines.conversation_naming;
     wait_idle(service).await;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -844,7 +846,7 @@ async fn conversation_naming_keeps_messages_arriving_during_generation() {
 #[tokio::test]
 async fn conversation_naming_unknown_write_reconciles_without_repeating_inference() {
     let (_directory, auth, id, generation) = naming_fixture(false, false).await;
-    let service = &auth.controller.conversation_naming;
+    let service = &auth.controller.engines.conversation_naming;
     wait_idle(service).await;
     let interrupted = {
         let mut state = service.runtime.lock().unwrap();
@@ -902,7 +904,7 @@ async fn conversation_naming_unknown_write_reconciles_without_repeating_inferenc
 #[tokio::test]
 async fn conversation_naming_rechecks_after_each_threshold_without_compaction() {
     let (_directory, auth, id, generation) = naming_fixture(false, false).await;
-    let service = &auth.controller.conversation_naming;
+    let service = &auth.controller.engines.conversation_naming;
     wait_idle(service).await;
     assert_eq!(generation.inputs.lock().unwrap().len(), 1);
     // 1) 同任务内多次流程词/强追问与审查模板，即使超过 10 条或 200 字，也不应误触发刷新
@@ -1009,7 +1011,7 @@ async fn conversation_naming_rechecks_after_each_threshold_without_compaction() 
 #[tokio::test]
 async fn conversation_naming_confirmed_failure_keeps_progress_and_retries() {
     let (_directory, auth, id, generation) = naming_fixture(false, false).await;
-    let service = &auth.controller.conversation_naming;
+    let service = &auth.controller.engines.conversation_naming;
     wait_idle(service).await;
     let before = service.runtime.lock().unwrap().saved.records[&id].checked_messages;
     *service.test_generation.lock().unwrap() = Some(TestGeneration {
@@ -1057,7 +1059,7 @@ async fn conversation_naming_confirmed_failure_keeps_progress_and_retries() {
 #[tokio::test]
 async fn conversation_naming_explicit_regeneration_preserves_manual_protection_until_resume() {
     let (_directory, auth, id, generation) = naming_fixture(false, false).await;
-    let service = &auth.controller.conversation_naming;
+    let service = &auth.controller.engines.conversation_naming;
     wait_idle(service).await;
     auth.controller
         .call_authorized("rename", json!({"threadId":id,"title":"手动标题"}), &auth)
@@ -1108,7 +1110,7 @@ async fn conversation_naming_explicit_regeneration_preserves_manual_protection_u
 async fn conversation_naming_names_side_once_without_compaction_refresh() {
     let (directory, authorization, parent, _generation) = naming_fixture(false, false).await;
     let controller = &authorization.controller;
-    let service = &controller.conversation_naming;
+    let service = &controller.engines.conversation_naming;
     wait_idle(service).await;
     std::fs::write(
         directory.path().join("side-policy.json"),
@@ -1169,6 +1171,7 @@ async fn conversation_naming_names_side_once_without_compaction_refresh() {
         assert_eq!(state.saved.records[&side_id].title_source, "auto");
     }
     controller
+        .engines
         .harness
         .seed_test_history(json!({"threadId":side_id,"events":[{
             "method":"item/completed","params":{"threadId":side_id,"turnId":sent["turnId"],
@@ -1193,7 +1196,7 @@ async fn conversation_naming_names_side_once_without_compaction_refresh() {
 async fn conversation_naming_side_manual_and_legacy_protection_require_explicit_resume() {
     let (directory, authorization, parent, _) = naming_fixture(false, false).await;
     let controller = &authorization.controller;
-    let service = &controller.conversation_naming;
+    let service = &controller.engines.conversation_naming;
     wait_idle(service).await;
     let generation = TestGeneration {
         text: r#"{"title":"恢复侧边自动命名","description":"侧边命名恢复"}"#.into(),
@@ -1283,7 +1286,7 @@ async fn conversation_naming_side_manual_and_legacy_protection_require_explicit_
 async fn conversation_naming_persistent_side_waits_for_first_text_without_protection() {
     let (directory, authorization, parent, _) = naming_fixture(false, false).await;
     let controller = &authorization.controller;
-    let service = &controller.conversation_naming;
+    let service = &controller.engines.conversation_naming;
     wait_idle(service).await;
     crate::storage::test_write(
         directory.path(),
@@ -1333,6 +1336,7 @@ async fn conversation_naming_persistent_side_waits_for_first_text_without_protec
     std::fs::write(&policy, "{}").unwrap();
     // 正文同步会产生原生事件并使只读缓存失效；仅改夹具文件会在 200ms 缓存内再次读到旧空正文。
     controller
+        .engines
         .harness
         .seed_test_history(json!({"threadId":id,"events":[{
             "method":"item/completed","params":{"threadId":id,"turnId":sent["turnId"],
@@ -1341,7 +1345,12 @@ async fn conversation_naming_persistent_side_waits_for_first_text_without_protec
         .await
         .unwrap();
     assert_eq!(
-        controller.harness.naming_context(id, true).await.unwrap()["firstUserMessage"],
+        controller
+            .engines
+            .harness
+            .naming_context(id, true)
+            .await
+            .unwrap()["firstUserMessage"],
         prompt
     );
     service
@@ -1374,12 +1383,13 @@ async fn conversation_naming_persistent_side_waits_for_first_text_without_protec
 #[tokio::test]
 async fn conversation_naming_uses_desktop_owner_without_remote_devices() {
     let (_directory, authorization, id, _) = naming_fixture(false, true).await;
-    wait_idle(&authorization.controller.conversation_naming).await;
+    wait_idle(&authorization.controller.engines.conversation_naming).await;
     assert_eq!(native_title(&authorization, &id).await, "首条自动标题");
     assert!(
         authorization
             .controller
             .auth
+            .state
             .lock()
             .await
             .devices
@@ -1401,10 +1411,11 @@ async fn conversation_naming_late_result_keeps_manual_title_and_stops_updates() 
         .await
         .unwrap();
     generation.release.unwrap().notify_one();
-    wait_idle(&controller.conversation_naming).await;
+    wait_idle(&controller.engines.conversation_naming).await;
     assert_eq!(native_title(&authorization, &id).await, "用户手动标题");
     assert!(
         controller
+            .engines
             .conversation_naming
             .runtime
             .lock()
@@ -1433,7 +1444,12 @@ async fn conversation_naming_disabled_during_generation_discards_late_result() {
     let (directory, authorization, id, generation) = naming_fixture(true, false).await;
     let controller = &authorization.controller;
     {
-        let _configuration = controller.conversation_naming.configuration.write().await;
+        let _configuration = controller
+            .engines
+            .conversation_naming
+            .configuration
+            .write()
+            .await;
         let settings = Settings {
             enabled: false,
             model: "fixture-model".into(),
@@ -1448,10 +1464,11 @@ async fn conversation_naming_disabled_during_generation_discards_late_result() {
         .unwrap();
     }
     generation.release.unwrap().notify_one();
-    wait_idle(&controller.conversation_naming).await;
+    wait_idle(&controller.engines.conversation_naming).await;
     assert_ne!(native_title(&authorization, &id).await, "首条自动标题");
     assert!(
         controller
+            .engines
             .conversation_naming
             .runtime
             .lock()
@@ -1467,9 +1484,9 @@ async fn conversation_naming_disabled_during_generation_discards_late_result() {
 #[tokio::test]
 async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifies_once() {
     let (_directory, auth, id, generation) = naming_fixture(false, false).await;
-    let service = &auth.controller.conversation_naming;
+    let service = &auth.controller.engines.conversation_naming;
     wait_idle(service).await;
-    let mut events = auth.controller.events.subscribe();
+    let mut events = auth.controller.tunnel.events.subscribe();
 
     // 1) 后台自动命名失败：只记盘/进入静默重试，不得广播 remote/conversationNaming 失败提醒事件
     *service.test_generation.lock().unwrap() = Some(TestGeneration {
@@ -2652,7 +2669,7 @@ async fn conversation_naming_r3_and_architecture_regression() {
     // 5) R3 Bug #1 + R4 Bug #3: 关开关与存量升级残留（enabled=true, refreshEnabled=true, pendingRefresh=false, phase=retry）
     //    经 run() 均必须收敛回 idle 且清零 retry_at，彻底消除 5 秒空转
     let (directory, auth, id, generation) = naming_fixture(false, false).await;
-    let naming = &auth.controller.conversation_naming;
+    let naming = &auth.controller.engines.conversation_naming;
     wait_idle(naming).await;
     // 模拟升级存量记录：enabled/refresh_enabled 均为 true，但 pending_refresh=false 且 phase="retry"
     {

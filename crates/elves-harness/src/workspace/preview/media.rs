@@ -562,6 +562,7 @@ pub(super) fn register(
     };
     let mut reg = state
         .controller
+        .workspace
         .workspace_previews
         .0
         .lock()
@@ -592,6 +593,7 @@ fn lookup(state: &WebState, auth: &HarnessAuthorization, id: &str) -> Result<Lea
     let key = owner(auth);
     state
         .controller
+        .workspace
         .workspace_previews
         .0
         .lock()
@@ -608,6 +610,7 @@ fn slot(state: &WebState, lease: &Lease) -> Result<Option<OwnedSemaphorePermit>,
     }
     let mut reg = state
         .controller
+        .workspace
         .workspace_previews
         .0
         .lock()
@@ -627,14 +630,15 @@ fn slot(state: &WebState, lease: &Lease) -> Result<Option<OwnedSemaphorePermit>,
 async fn stream_authorized(a: &HarnessAuthorization, last: &mut Instant) -> bool {
     use std::sync::atomic::Ordering;
     let c = &a.controller;
-    if c.closing.load(Ordering::Acquire) {
+    if c.tunnel.closing.load(Ordering::Acquire) {
         return false;
     }
     if a.device.key_id == crate::desktop::DEVICE_KEY_ID {
         return a.check().await.is_ok();
     }
-    if !c.running.load(Ordering::Acquire)
+    if !c.tunnel.running.load(Ordering::Acquire)
         || !c
+            .auth
             .access_policy
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -643,7 +647,7 @@ async fn stream_authorized(a: &HarnessAuthorization, last: &mut Instant) -> bool
         return false;
     }
     {
-        let auth = c.auth.lock().await;
+        let auth = c.auth.state.lock().await;
         if !auth.devices.iter().any(|d| {
             d.id == a.device.id
                 && d.key_id == a.device.key_id
@@ -854,7 +858,12 @@ pub(crate) async fn poster(
         Sha256::digest(format!("workspace-video-poster:{}", lease.version).as_bytes()).into();
     let permit = match tokio::time::timeout(
         POSTER_SLOT_TIMEOUT,
-        state.controller.image_preview_slots.clone().acquire_owned(),
+        state
+            .controller
+            .workspace
+            .image_preview_slots
+            .clone()
+            .acquire_owned(),
     )
     .await
     {
@@ -872,6 +881,7 @@ pub(crate) async fn poster(
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             if let Some(Some(cached)) = controller
+                .workspace
                 .image_previews
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -888,6 +898,7 @@ pub(crate) async fn poster(
             // 仅缓存成功提取的封面，瞬时提取失败返回 None 时不写入长期缓存，以便后续重试恢复。
             if let Some(ref preview) = generated {
                 controller
+                    .workspace
                     .image_previews
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

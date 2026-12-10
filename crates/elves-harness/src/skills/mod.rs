@@ -129,7 +129,13 @@ pub(super) fn desktop_management_allowed(
 }
 
 async fn enabled_sidebar_ids(state: &WebState) -> Option<HashSet<String>> {
-    let snapshot = state.controller.shared_settings.snapshot().await.ok()?;
+    let snapshot = state
+        .controller
+        .engines
+        .shared_settings
+        .snapshot()
+        .await
+        .ok()?;
     let instances = snapshot["settings"]["sessionInstances"].as_object()?;
     Some(
         instances
@@ -325,11 +331,27 @@ async fn notify_skills_mutated(state: &WebState, invalidate_cache: bool) {
     }
     // 失效 Codex、Claude 与 Antigravity 服务端技能目录缓存（AGY 同步温和 Draining 旧宿主），
     // 再广播独立 skillsRevision 触发输入区 `/` 目录刷新。
-    state.controller.harness.invalidate_skills_cache().await;
-    state.controller.claude.invalidate_skills_cache().await;
-    state.controller.antigravity.notify_skills_changed().await;
     state
         .controller
+        .engines
+        .harness
+        .invalidate_skills_cache()
+        .await;
+    state
+        .controller
+        .engines
+        .claude
+        .invalidate_skills_cache()
+        .await;
+    state
+        .controller
+        .engines
+        .antigravity
+        .notify_skills_changed()
+        .await;
+    state
+        .controller
+        .engines
         .shared_settings
         .skills_settings_changed(&state.controller);
 }
@@ -388,6 +410,7 @@ async fn endpoint_inner(
     let device = authorized(&state, &headers).await?;
     let policy = *state
         .controller
+        .auth
         .access_policy
         .read()
         .unwrap_or_else(|e| e.into_inner());

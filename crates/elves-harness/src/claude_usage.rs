@@ -282,11 +282,10 @@ impl Claude {
         if (removed_mem || switched)
             && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade)
         {
-            controller.shared_settings.instance_settings_changed(
-                &controller,
-                instance_id,
-                &json!({}),
-            );
+            controller
+                .engines
+                .shared_settings
+                .instance_settings_changed(&controller, instance_id, &json!({}));
         }
     }
 
@@ -471,11 +470,10 @@ impl Claude {
         if previous_display != Some(next_display)
             && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade)
         {
-            controller.shared_settings.instance_settings_changed(
-                &controller,
-                &instance,
-                &json!({}),
-            );
+            controller
+                .engines
+                .shared_settings
+                .instance_settings_changed(&controller, &instance, &json!({}));
         }
         next
     }

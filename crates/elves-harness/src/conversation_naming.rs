@@ -1132,6 +1132,7 @@ pub(super) async fn status_value(
     let authorization = state.controller.authorization(device, None);
     let status = state
         .controller
+        .engines
         .conversation_naming
         .runtime
         .lock()

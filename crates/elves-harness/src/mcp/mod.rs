@@ -98,6 +98,7 @@ fn notify_mcp_mutated(state: &WebState, invalidate_cache: bool) {
     }
     state
         .controller
+        .engines
         .shared_settings
         .mcp_settings_changed(&state.controller);
 }
@@ -139,7 +140,13 @@ pub(super) fn desktop_management_allowed(
 }
 
 async fn enabled_sidebar_ids(state: &WebState) -> Option<HashSet<String>> {
-    let snapshot = state.controller.shared_settings.snapshot().await.ok()?;
+    let snapshot = state
+        .controller
+        .engines
+        .shared_settings
+        .snapshot()
+        .await
+        .ok()?;
     let instances = snapshot["settings"]["sessionInstances"].as_object()?;
     Some(
         instances
@@ -396,6 +403,7 @@ async fn endpoint_inner(
     let device = authorized(&state, &headers).await?;
     let policy = *state
         .controller
+        .auth
         .access_policy
         .read()
         .unwrap_or_else(|e| e.into_inner());

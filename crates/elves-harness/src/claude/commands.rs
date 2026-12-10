@@ -172,6 +172,7 @@ impl Claude {
         // 派发首轮前先登记 owner，避免极速快回合先于外层 accepted("create") 结束而丢弃首轮终态标记。
         authorization
             .controller
+            .engines
             .conversation_naming
             .remember_owner(&c.id, &authorization.device.id);
         let started = if goal {

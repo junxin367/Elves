@@ -24,8 +24,12 @@ async fn harness_history_running_turn_restores_all_messages() {
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[1]["params"]["cursor"], "items:40");
     assert_eq!(requests[2]["params"]["cursor"], "items:80");
-    controller.harness.enabled.store(false, Ordering::Release);
-    controller.harness.release().await;
+    controller
+        .engines
+        .harness
+        .enabled
+        .store(false, Ordering::Release);
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -79,8 +83,12 @@ async fn harness_history_finished_turn_keeps_input_and_advances_item_cursor() {
         assert_eq!(requests[1]["params"]["sortDirection"], "asc");
         assert_eq!(requests[2]["params"]["cursor"], "items:40");
         assert_eq!(requests[3]["params"]["cursor"], "items:80");
-        controller.harness.enabled.store(false, Ordering::Release);
-        controller.harness.release().await;
+        controller
+            .engines
+            .harness
+            .enabled
+            .store(false, Ordering::Release);
+        controller.engines.harness.release().await;
     }
 }
 
@@ -104,8 +112,12 @@ async fn harness_history_rejects_cursor_cycles_and_invalid_client_cursor() {
         .unwrap_err();
     assert_eq!(error.downcast_ref::<ApiError>().unwrap().status_code(), 400);
     assert_eq!(harness_history_requests(directory.path()).len(), 3);
-    controller.harness.enabled.store(false, Ordering::Release);
-    controller.harness.release().await;
+    controller
+        .engines
+        .harness
+        .enabled
+        .store(false, Ordering::Release);
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -117,8 +129,12 @@ async fn harness_history_rejects_items_from_another_turn() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("归属"));
-    controller.harness.enabled.store(false, Ordering::Release);
-    controller.harness.release().await;
+    controller
+        .engines
+        .harness
+        .enabled
+        .store(false, Ordering::Release);
+    controller.engines.harness.release().await;
 }
 
 async fn harness_history_fixture(
@@ -148,7 +164,7 @@ async fn harness_history_fixture(
             json!({"id":item_id,"type":"commandExecution","command":"echo check","status":"completed"})
         }
     }).collect();
-    controller.harness.seed_test_history(
+    controller.engines.harness.seed_test_history(
         json!({"threadId":id,"turns":[{"id":"history-turn","status":status,"startedAt":1000,"items":items}],
             "cursorLoop":cursor_loop,"foreignTurn":foreign_turn})).await.unwrap();
     (directory, authorization, id)
@@ -313,8 +329,8 @@ async fn background_task_api_confirms_native_receipts_and_excludes_foreground_te
             .any(|q| q["method"] == "thread/backgroundTerminals/terminate"
                 || q["method"] == "turn/interrupt")
     );
-    ctrl.harness.enabled.store(false, Ordering::Release);
-    ctrl.harness.release().await;
+    ctrl.engines.harness.enabled.store(false, Ordering::Release);
+    ctrl.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -344,7 +360,8 @@ async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_reco
         (other):[{"itemId":"A","processId":"333","command":"separate"}]})).unwrap()).unwrap();
     let legacy = json!({"id":"A","status":"completed","elapsedMs":522,"exitCode":0,
         "command":"git status --short --branch","nativeProcessId":"111"});
-    ctrl.harness
+    ctrl.engines
+        .harness
         .seed_test_background_records(
             t,
             vec![
@@ -354,7 +371,8 @@ async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_reco
         )
         .await
         .unwrap();
-    ctrl.harness
+    ctrl.engines
+        .harness
         .seed_test_background_records(
             other,
             vec![json!({
@@ -401,13 +419,13 @@ async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_reco
         )
         .is_err()
     );
-    ctrl.access_policy.write().unwrap().read_only = true;
+    ctrl.auth.access_policy.write().unwrap().read_only = true;
     assert!(
         ctrl.call_authorized("stopBackgroundTask", payload.clone(), &auth)
             .await
             .is_err()
     );
-    ctrl.access_policy.write().unwrap().read_only = false;
+    ctrl.auth.access_policy.write().unwrap().read_only = false;
     let stopped = ctrl
         .call_authorized("stopBackgroundTask", payload, &auth)
         .await
@@ -447,8 +465,8 @@ async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_reco
                 || m == "turn/interrupt")),
         "后台任务入口不得查询并误收终端，也不能补查旧记录或停止普通命令"
     );
-    ctrl.harness.enabled.store(false, Ordering::Release);
-    ctrl.harness.release().await;
+    ctrl.engines.harness.enabled.store(false, Ordering::Release);
+    ctrl.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -457,6 +475,7 @@ async fn harness_external_writer_read_preserves_history_and_recovers_without_res
     let controller = &authorization.controller;
     let id = uuid::Uuid::new_v4().to_string();
     controller
+        .engines
         .harness
         .seed_test_subagents(json!({"rows":[{
             "id":id,"name":"外部持有的会话","cwd":directory.path(),"ephemeral":false,
@@ -531,8 +550,12 @@ async fn harness_external_writer_read_preserves_history_and_recovers_without_res
     assert_eq!(own["thread"]["readOnly"], false);
     owner.unlock().unwrap();
     drop(owner);
-    controller.harness.enabled.store(false, Ordering::Release);
-    controller.harness.release().await;
+    controller
+        .engines
+        .harness
+        .enabled
+        .store(false, Ordering::Release);
+    controller.engines.harness.release().await;
 }
 
 fn harness_history_requests(directory: &FsPath) -> Vec<Value> {
@@ -553,6 +576,7 @@ async fn harness_fork_history_is_persistent_inclusive_paginated_and_idempotent()
             {"id":format!("fork-agent-{index}"),"type":"agentMessage","text":format!("回复 {index}")}]
     })).collect();
     controller
+        .engines
         .harness
         .seed_test_history(json!({"threadId":id,"turns":turns}))
         .await
@@ -683,7 +707,7 @@ async fn harness_fork_history_is_persistent_inclusive_paginated_and_idempotent()
             .any(|frame| frame["method"] == "thread/turns/list"
                 && frame["params"]["cursor"] == "turns:100")
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -693,6 +717,7 @@ async fn harness_fork_guards_side_running_foreign_turn_and_destination() {
     // 侧边会话从主会话最近轮次的原生 turn_context 继承协作模式（5936c9c8），夹具补写这条记录，
     // 否则下面的 createSideThread 会因缺少模式记录返回 503。
     controller
+        .engines
         .harness
         .seed_test_history(json!({"threadId":id,"contexts":[{"turn_id":"history-turn",
             "collaboration_mode":{"mode":"default","settings":{"developer_instructions":null}}}]}))
@@ -756,7 +781,7 @@ async fn harness_fork_guards_side_running_foreign_turn_and_destination() {
             .iter()
             .any(|frame| frame["method"] == "turn/interrupt")
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -809,7 +834,7 @@ async fn harness_fork_name_failure_keeps_created_thread_and_inherits_permissions
             .count(),
         1
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -825,6 +850,7 @@ async fn harness_history_edit_reverts_paginated_suffix_and_preserves_original_in
         ]}]
     })).collect();
     controller
+        .engines
         .harness
         .seed_test_history(json!({"threadId":id,"turns":turns}))
         .await
@@ -914,7 +940,7 @@ async fn harness_history_edit_reverts_paginated_suffix_and_preserves_original_in
             .await
             .is_err()
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -943,7 +969,7 @@ async fn harness_history_edit_rejects_stale_foreign_and_running_targets_before_r
             .await
             .is_err()
     );
-    controller.harness.seed_test_history(json!({"threadId":id,"turns":[{
+    controller.engines.harness.seed_test_history(json!({"threadId":id,"turns":[{
         "id":"history-turn","status":"inProgress","items":[{"id":"item-000","type":"userMessage",
             "content":[{"type":"text","text":"继续"}]}]
     }]})).await.unwrap();
@@ -958,7 +984,7 @@ async fn harness_history_edit_rejects_stale_foreign_and_running_targets_before_r
             .iter()
             .any(|frame| frame["method"] == "thread/revert")
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -1005,7 +1031,7 @@ async fn harness_history_edit_unknown_send_confirms_only_the_same_new_message_wi
             .count(),
         1
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -1229,7 +1255,7 @@ async fn harness_history_edit_allows_paused_queue_and_blocks_unconfirmed_message
         blocked_err.to_string().contains("未确认消息"),
         "存在未确认消息时必须返回拒绝提示: {blocked_err:#}"
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -1333,7 +1359,7 @@ async fn harness_session_permissions_persist_and_override_only_the_selected_thre
         .await
         .unwrap();
     assert_eq!(detail["thread"]["permissionMode"], "auto");
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -1417,7 +1443,7 @@ async fn harness_new_session_defaults_use_independent_config_and_ignore_app_pref
         .await
         .unwrap();
     assert_eq!(detail["thread"]["permissionMode"], "auto");
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -1426,6 +1452,7 @@ async fn harness_external_writer_rejection_never_delegates_or_reports_a_false_st
     let controller = &authorization.controller;
     let id = uuid::Uuid::new_v4().to_string();
     controller
+        .engines
         .harness
         .seed_test_subagents(json!({"rows":[{
             "id":id,"name":"external-writer","cwd":directory.path(),"ephemeral":false,
@@ -1470,7 +1497,7 @@ async fn harness_external_writer_rejection_never_delegates_or_reports_a_false_st
         .await
         .unwrap();
     assert_eq!(queue["queuedMessages"], json!([]));
-    let audit = controller.harness.audit.snapshot();
+    let audit = controller.engines.harness.audit.snapshot();
     for record in audit["records"]
         .as_array()
         .unwrap()
@@ -1479,7 +1506,7 @@ async fn harness_external_writer_rejection_never_delegates_or_reports_a_false_st
     {
         assert_eq!(record["transports"], json!(["app-server-stdio"]));
     }
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -1505,7 +1532,7 @@ async fn harness_configured_permissions_are_resolved_on_server_and_preserve_appr
         turn["params"]["approvalPolicy"], "on-request",
         "不能接受客户端伪造的免审批配置"
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -1755,7 +1782,7 @@ async fn harness_fast_respects_account_admin_model_and_readonly_boundaries() {
         .await
         .unwrap();
     assert!(!saved_fast());
-    controller.access_policy.write().unwrap().read_only = true;
+    controller.auth.access_policy.write().unwrap().read_only = true;
     let result = controller
         .call_authorized(
             "setFast",
@@ -1913,6 +1940,7 @@ async fn subagent_fixture() -> (tempfile::TempDir, HarnessAuthorization, String,
             "turn":{"id":"live-turn","status":"inProgress","startedAt":3}}}]});
     authorization
         .controller
+        .engines
         .harness
         .seed_test_subagents(seed.clone())
         .await
@@ -1971,6 +1999,7 @@ async fn harness_related_subagents_reuse_the_cached_summary_until_a_related_even
     );
     assert_eq!(summary(&second), summary(&first));
     controller
+        .engines
         .harness
         .push_test_event(
             json!({"method":"remote/relatedThreadsChanged","params":{"threadId":root}}),
@@ -1983,7 +2012,7 @@ async fn harness_related_subagents_reuse_the_cached_summary_until_a_related_even
         "关联事件后按最新状态重建"
     );
     assert_eq!(summary(&third), summary(&first));
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -2028,7 +2057,7 @@ async fn harness_subagents_restore_nested_archived_and_ephemeral_children_read_o
             .count()
             >= 2
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -2121,7 +2150,7 @@ async fn harness_subagent_history_pages_and_all_write_guards_remain_separate() {
         })
         .collect();
     assert!(child_writes.is_empty(), "{child_writes:?}");
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -2134,6 +2163,7 @@ async fn harness_subagent_snapshot_unavailable_does_not_expire_an_active_child()
     ] {
         seed["snapshotError"] = json!({"code":code,"message":message});
         controller
+            .engines
             .harness
             .seed_test_subagents(seed.clone())
             .await
@@ -2153,7 +2183,7 @@ async fn harness_subagent_snapshot_unavailable_does_not_expire_an_active_child()
         assert_eq!(detail["thread"]["readOnly"], true);
         assert_eq!(detail["thread"]["status"]["type"], "active");
     }
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -2171,6 +2201,7 @@ async fn harness_subagents_expiry_and_lookup_failures_do_not_restart_or_fake_emp
     seed["loaded"] = json!([]);
     seed["events"] = json!([{"method":"thread/closed","params":{"threadId":"agent-live"}}]);
     controller
+        .engines
         .harness
         .seed_test_subagents(seed.clone())
         .await
@@ -2184,7 +2215,12 @@ async fn harness_subagents_expiry_and_lookup_failures_do_not_restart_or_fake_emp
         410
     );
     seed["listFailure"] = json!(true);
-    controller.harness.seed_test_subagents(seed).await.unwrap();
+    controller
+        .engines
+        .harness
+        .seed_test_subagents(seed)
+        .await
+        .unwrap();
     let partial = controller
         .call_authorized("relatedThreads", json!({"threadId":root}), &authorization)
         .await
@@ -2198,5 +2234,5 @@ async fn harness_subagents_expiry_and_lookup_failures_do_not_restart_or_fake_emp
             .await
             .is_ok()
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }

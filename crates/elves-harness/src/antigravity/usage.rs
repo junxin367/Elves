@@ -630,11 +630,10 @@ impl Antigravity {
             if still_missing
                 && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade)
             {
-                controller.shared_settings.instance_settings_changed(
-                    &controller,
-                    &instance,
-                    &serde_json::json!({}),
-                );
+                controller
+                    .engines
+                    .shared_settings
+                    .instance_settings_changed(&controller, &instance, &serde_json::json!({}));
             }
         }
         last
@@ -842,11 +841,10 @@ impl Antigravity {
         }
         self.catalog_store.soft_invalidate(&instance, || {}).await;
         if let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
-            controller.shared_settings.instance_settings_changed(
-                &controller,
-                &instance,
-                &json!({}),
-            );
+            controller
+                .engines
+                .shared_settings
+                .instance_settings_changed(&controller, &instance, &json!({}));
         }
         Ok(())
     }

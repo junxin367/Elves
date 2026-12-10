@@ -1097,7 +1097,7 @@ impl Antigravity {
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(instance.to_owned());
                     if should_spawn {
-                        let service = controller.antigravity.clone();
+                        let service = controller.engines.antigravity.clone();
                         let inst_owned = instance.to_owned();
                         let cfg_owned = config.clone();
                         let ids_owned = ids.to_vec();

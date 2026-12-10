@@ -2535,7 +2535,7 @@ async fn mark_read_short_circuits_when_already_read_and_shared_turns_cow() {
         ag.persist_locked(&mut saved, None).await.unwrap();
     }
     let before_changes = crate::storage::test_changes(dir.path());
-    let mut events = auth.controller.events.subscribe();
+    let mut events = auth.controller.tunnel.events.subscribe();
 
     let resp = ag
         .command("markRead", &json!({ "threadId": id }), &auth)

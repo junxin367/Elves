@@ -70,6 +70,7 @@ mod timing_tests {
             );
             if side {
                 controller
+                    .engines
                     .harness
                     .projection
                     .write()
@@ -83,6 +84,7 @@ mod timing_tests {
                     .insert(thread.clone(), vec![sibling, selected]);
             } else {
                 controller
+                    .engines
                     .harness
                     .store
                     .lock()
@@ -105,7 +107,7 @@ mod timing_tests {
             );
             crate::send_timing::scope(
                 timing.clone(),
-                controller.harness.command(
+                controller.engines.harness.command(
                     "steerQueued",
                     json!({"threadId":thread,"messageId":message_id}),
                     &authorization,
@@ -129,7 +131,7 @@ mod timing_tests {
             assert_eq!(row["detail"]["messageId"], message_id);
             assert_eq!(row["detail"]["clientUserMessageId"], "selected-client");
             assert!(!raw.contains("引导🙂A"));
-            controller.harness.release().await;
+            controller.engines.harness.release().await;
         }
     }
 
@@ -140,8 +142,9 @@ mod timing_tests {
             let (_directory, authorization) = crate::tests::harness_fixture().await;
             let controller = &authorization.controller;
             // 将共享设置切换为 steer，同时验证定时消息内部无 sendMode 的 send 仍安全入队
-            let initial_shared = controller.shared_settings.snapshot().await.unwrap();
+            let initial_shared = controller.engines.shared_settings.snapshot().await.unwrap();
             controller
+                .engines
                 .shared_settings
                 .update(
                     &json!({
@@ -213,6 +216,7 @@ mod timing_tests {
             assert_eq!(steered["deliveryState"], "accepted", "side={side}");
             assert_eq!(steered["steered"], true, "side={side}");
             let queue_after = controller
+                .engines
                 .harness
                 .thread(&json!({"threadId": thread}))
                 .await
@@ -230,7 +234,7 @@ mod timing_tests {
 
             // 3) 命中待处理审批/问答请求时静默降级入队并附 steeringFallback
             {
-                let mut proj = controller.harness.projection.write().await;
+                let mut proj = controller.engines.harness.projection.write().await;
                 proj.requests.insert(
                     "req-opt003".to_owned(),
                     json!({
@@ -262,6 +266,7 @@ mod timing_tests {
                     .contains("审批")
             );
             controller
+                .engines
                 .harness
                 .projection
                 .write()
@@ -271,7 +276,7 @@ mod timing_tests {
 
             // 4) 命中压缩态时降级入队并附 steeringFallback；主会话 steerQueued 压缩中返回 409
             {
-                let mut proj = controller.harness.projection.write().await;
+                let mut proj = controller.engines.harness.projection.write().await;
                 proj.compactions
                     .insert(thread.clone(), json!({"id": "cmp-opt003"}));
             }
@@ -300,6 +305,7 @@ mod timing_tests {
             if !side {
                 let first_id = queued_list[0]["id"].as_str().unwrap();
                 let steer_err = controller
+                    .engines
                     .harness
                     .command(
                         "steerQueued",
@@ -314,7 +320,7 @@ mod timing_tests {
                 );
             }
 
-            controller.harness.release().await;
+            controller.engines.harness.release().await;
         }
     }
 }
@@ -1420,7 +1426,10 @@ impl CodexHarness {
             payload["permissionMode"].as_str(),
         );
         if let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
-            controller.send_timing_tracker.register_current(id, None);
+            controller
+                .tunnel
+                .send_timing_tracker
+                .register_current(id, None);
         }
         let response = {
             let _stage = crate::send_timing::stage("codexTurnStartMs");
@@ -1590,6 +1599,7 @@ impl CodexHarness {
         // 派发首轮前先登记 owner，避免极速快回合先于外层 accepted("create") 结束而丢弃首轮终态标记。
         authorization
             .controller
+            .engines
             .conversation_naming
             .remember_owner(&id, &authorization.device.id);
         let mut first = payload.clone();

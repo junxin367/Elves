@@ -106,13 +106,21 @@ pub(super) async fn antigravity_settings(
         .check()
         .await
         .map_err(crate::authorization_error)?;
-    let (settings_epoch, instance_revision) = state.controller.shared_settings.instance_version();
+    let (settings_epoch, instance_revision) =
+        state.controller.engines.shared_settings.instance_version();
     let side_supported = probe
         .catalog
         .as_ref()
         .and_then(|c| c["nativeCapabilities"]["side"].as_bool())
         .or(match target.antigravity_config.as_ref() {
-            Some(cfg) => state.controller.antigravity.cached_side_support(cfg).await,
+            Some(cfg) => {
+                state
+                    .controller
+                    .engines
+                    .antigravity
+                    .cached_side_support(cfg)
+                    .await
+            }
             None => None,
         });
     let mut response = json!({
@@ -289,15 +297,16 @@ async fn apply_antigravity_write(
         // 并关闭该实例空闲中的 agy acp 进程，使下一轮直接以新的 AGY_CLI_AUTO_COMPACT_OVERRIDE 启动。
         state
             .controller
+            .engines
             .antigravity
             .on_context_settings_changed(instance)
             .await;
     }
-    state.controller.shared_settings.instance_settings_changed(
-        &state.controller,
-        instance,
-        &payload["settings"],
-    );
+    state
+        .controller
+        .engines
+        .shared_settings
+        .instance_settings_changed(&state.controller, instance, &payload["settings"]);
     Ok(())
 }
 
@@ -463,7 +472,14 @@ async fn save_antigravity_general_or_models_change(
             let side_supported = catalog
                 .and_then(|c| c["nativeCapabilities"]["side"].as_bool())
                 .or(match target.antigravity_config.as_ref() {
-                    Some(cfg) => state.controller.antigravity.cached_side_support(cfg).await,
+                    Some(cfg) => {
+                        state
+                            .controller
+                            .engines
+                            .antigravity
+                            .cached_side_support(cfg)
+                            .await
+                    }
                     None => None,
                 });
             if side_supported == Some(false) {
@@ -670,6 +686,7 @@ async fn populate_antigravity_general_runtime(
     let active_sessions = if target.installed {
         state
             .controller
+            .engines
             .antigravity
             .active_session_count(instance)
             .await

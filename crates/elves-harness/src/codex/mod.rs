@@ -2115,9 +2115,12 @@ impl CodexHarness {
         let Some(controller) = self.controller.get().and_then(Weak::upgrade) else {
             return;
         };
-        controller
-            .conversation_naming
-            .accepted("send", payload, result, &authorization.device.id);
+        controller.engines.conversation_naming.accepted(
+            "send",
+            payload,
+            result,
+            &authorization.device.id,
+        );
     }
 }
 
@@ -3174,7 +3177,7 @@ input.on('line', line => {
         .unwrap();
 
         {
-            let mut projection = controller.harness.projection.write().await;
+            let mut projection = controller.engines.harness.projection.write().await;
             projection
                 .active
                 .insert(side_id.clone(), "blocking-turn".into());
@@ -3201,13 +3204,14 @@ input.on('line', line => {
         assert_eq!(queued["deliveryState"], "queued");
 
         let message = {
-            let mut projection = controller.harness.projection.write().await;
+            let mut projection = controller.engines.harness.projection.write().await;
             projection.active.remove(&side_id);
             let side = projection.sides.threads.get_mut(&side_id).unwrap();
             side.queue.queue_gates.get_mut(&side_id).unwrap().phase = "ready".into();
             side.queue.queues[&side_id][0].clone()
         };
         controller
+            .engines
             .harness
             .dispatch_side_queued(&side_id, &message, &authorization, false)
             .await
@@ -3232,8 +3236,12 @@ input.on('line', line => {
         )
         .unwrap();
         assert_eq!(saved["records"][&side_id]["side"], true);
-        controller.harness.enabled.store(false, Ordering::Release);
-        controller.harness.release().await;
+        controller
+            .engines
+            .harness
+            .enabled
+            .store(false, Ordering::Release);
+        controller.engines.harness.release().await;
     }
 
     #[test]

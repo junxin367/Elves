@@ -190,6 +190,7 @@ impl Antigravity {
 
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller
+                .engines
                 .conversation_naming
                 .remember_owner(&id, &authorization.device.id);
         }
@@ -487,6 +488,7 @@ impl Antigravity {
 
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller
+                .tunnel
                 .send_timing_tracker
                 .register_current(thread_id, Some(&turn_id));
         }
@@ -1023,7 +1025,7 @@ impl Antigravity {
         if let Some(prompt) = item["_namingPrompt"].as_str()
             && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
         {
-            controller.conversation_naming.accepted_existing(thread_id,
+            controller.engines.conversation_naming.accepted_existing(thread_id,
                 &json!({"threadId":thread_id,"clientUserMessageId":item["clientId"],"prompt":prompt}),
                 &json!({"ok":true,"threadId":thread_id,"clientUserMessageId":item["clientId"],
                     "confirmed":true,"deliveryState":"accepted"}));
@@ -1089,7 +1091,7 @@ impl Antigravity {
             } => (final_turn, token_usage_event),
         };
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
-            controller.conversation_naming.on_turn_settled(
+            controller.engines.conversation_naming.on_turn_settled(
                 thread_id,
                 crate::conversation_naming::SettledTurn::from_turn(&final_turn, Some(turn_id)),
             );
@@ -1606,6 +1608,7 @@ impl Antigravity {
         response["deliveryState"] = json!("accepted");
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller
+                .engines
                 .conversation_naming
                 .accepted_existing(id, &msg.payload, &response);
         }

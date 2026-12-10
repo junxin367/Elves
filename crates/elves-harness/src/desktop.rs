@@ -33,45 +33,49 @@ impl HarnessController {
         };
         // 固定独立 Origin 保留客户端外观和草稿，不借用可关闭、可改端口的远程会话监听。
         let (handle, server, pump) = self.start_server_scoped(settings, true).await?;
-        self.desktop_running.store(true, Ordering::Release);
-        *self.desktop_runtime.lock().await = Some(DesktopRuntime {
+        self.auth.desktop_running.store(true, Ordering::Release);
+        *self.auth.desktop_runtime.lock().await = Some(DesktopRuntime {
             handle,
             server,
             pump,
         });
-        self.desktop_port.store(port, Ordering::Release);
-        self.harness.enabled.store(true, Ordering::Release);
+        self.auth.desktop_port.store(port, Ordering::Release);
+        self.engines.harness.enabled.store(true, Ordering::Release);
         // claude.attach 已在服务启动时发起首次重连；仅当此前被禁用后重新启用时才再次触发，避免启动双重重连。
-        if !self.claude.set_reconnect_enabled(true) {
-            self.claude.reconnect();
+        if !self.engines.claude.set_reconnect_enabled(true) {
+            self.engines.claude.reconnect();
         }
         Ok(())
     }
 
     pub(super) fn desktop_bootstrap(&self) -> anyhow::Result<Value> {
         anyhow::ensure!(
-            self.desktop_running.load(Ordering::Acquire),
+            self.auth.desktop_running.load(Ordering::Acquire),
             "Harness 本机入口尚未就绪"
         );
         let mut value = local_proof::issue_local_proof(&self.state_dir);
         value["url"] = json!(format!(
             "http://127.0.0.1:{}/",
-            self.desktop_port.load(Ordering::Acquire)
+            self.auth.desktop_port.load(Ordering::Acquire)
         ));
         Ok(value)
     }
 
     pub(super) async fn stop_desktop(&self) {
-        self.desktop_running.store(false, Ordering::Release);
-        if let Some(runtime) = self.desktop_runtime.lock().await.take() {
+        self.auth.desktop_running.store(false, Ordering::Release);
+        if let Some(runtime) = self.auth.desktop_runtime.lock().await.take() {
             runtime.shutdown().await;
         }
     }
 }
 
 pub(super) async fn authorize(state: &WebState, headers: &HeaderMap) -> Result<Device, ApiError> {
-    if !state.controller.desktop_running.load(Ordering::Acquire)
-        || state.controller.closing.load(Ordering::Acquire)
+    if !state
+        .controller
+        .auth
+        .desktop_running
+        .load(Ordering::Acquire)
+        || state.controller.tunnel.closing.load(Ordering::Acquire)
     {
         return Err(ApiError::new(503, "Harness 正在关闭"));
     }
@@ -87,6 +91,7 @@ pub(super) async fn authorize(state: &WebState, headers: &HeaderMap) -> Result<D
         .ok_or_else(|| ApiError::device_unauthorized("Elves 本机授权尚未就绪"))?;
     state
         .controller
+        .auth
         .desktop_device
         .lock()
         .await
@@ -98,7 +103,7 @@ pub(super) async fn authorize(state: &WebState, headers: &HeaderMap) -> Result<D
 
 pub(super) async fn connect(state: WebState) -> Result<Response, ApiError> {
     let token = random_token();
-    let mut device = state.controller.desktop_device.lock().await;
+    let mut device = state.controller.auth.desktop_device.lock().await;
     let mut current = device.clone().unwrap_or_else(|| Device {
         id: uuid::Uuid::new_v4().to_string(),
         name: "Elves".into(),
@@ -159,11 +164,19 @@ mod tests {
             .tempdir_in(root)
             .unwrap();
         let controller = HarnessController::new(directory.path().to_owned()).unwrap();
-        controller.desktop_running.store(true, Ordering::Release);
         controller
+            .auth
+            .desktop_running
+            .store(true, Ordering::Release);
+        controller
+            .auth
             .desktop_port
             .store(DEFAULT_PORT, Ordering::Release);
-        controller.harness.enabled.store(true, Ordering::Release);
+        controller
+            .engines
+            .harness
+            .enabled
+            .store(true, Ordering::Release);
         let state = WebState {
             desktop: true,
             controller,
@@ -199,17 +212,26 @@ mod tests {
         let (_directory, state) = fixture();
         let headers = login(&state).await;
         assert!(!state.settings.enabled);
-        assert!(state.controller.auth.lock().await.access_key.is_none());
+        assert!(
+            state
+                .controller
+                .auth
+                .state
+                .lock()
+                .await
+                .access_key
+                .is_none()
+        );
         let device = authorized(&state, &headers).await.unwrap();
         assert_eq!(device.key_id, DEVICE_KEY_ID);
-        assert!(state.controller.auth.lock().await.devices.is_empty());
+        assert!(state.controller.auth.state.lock().await.devices.is_empty());
         state
             .controller
             .authorization(device.clone(), Some("send"))
             .check()
             .await
             .unwrap();
-        let remote_lock = state.controller.auth.lock().await;
+        let remote_lock = state.controller.auth.state.lock().await;
         let recovered = tokio::time::timeout(
             Duration::from_secs(1),
             state
@@ -236,7 +258,14 @@ mod tests {
     async fn desktop_actions_accept_local_identity_and_keep_idempotent_receipts() {
         let (_directory, state) = fixture();
         let backend = Arc::new(DesktopActionsBackend::default());
-        assert!(state.controller.test_backend.set(backend.clone()).is_ok());
+        assert!(
+            state
+                .controller
+                .engines
+                .test_backend
+                .set(backend.clone())
+                .is_ok()
+        );
         let mut headers = login(&state).await;
         let payload = json!({
             "threadId":"e56d7c7d-645e-43d5-ae5b-e097fe1f9bdc",
@@ -255,7 +284,7 @@ mod tests {
             assert_eq!(receipt["state"], "completed");
         }
         assert_eq!(backend.sends.load(Ordering::SeqCst), 2);
-        assert!(state.controller.auth.lock().await.devices.is_empty());
+        assert!(state.controller.auth.state.lock().await.devices.is_empty());
         let Json(saved) = receipt(
             State(state.clone()),
             Path("desktop-send-a".into()),
@@ -285,7 +314,14 @@ mod tests {
     async fn desktop_receipts_survive_reconnect_and_restart_without_remote_credentials() {
         let (directory, state) = fixture();
         let backend = Arc::new(DesktopActionsBackend::default());
-        assert!(state.controller.test_backend.set(backend.clone()).is_ok());
+        assert!(
+            state
+                .controller
+                .engines
+                .test_backend
+                .set(backend.clone())
+                .is_ok()
+        );
         let headers = login(&state).await;
         let device = authorized(&state, &headers).await.unwrap();
         let payload = json!({"threadId":"desktop-thread","prompt":"persisted request"});
@@ -300,8 +336,11 @@ mod tests {
             .await
             .unwrap();
         let controller = HarnessController::new(directory.path().to_owned()).unwrap();
-        controller.desktop_running.store(true, Ordering::Release);
-        assert!(controller.test_backend.set(backend.clone()).is_ok());
+        controller
+            .auth
+            .desktop_running
+            .store(true, Ordering::Release);
+        assert!(controller.engines.test_backend.set(backend.clone()).is_ok());
         let restarted = WebState {
             controller,
             ..state
@@ -330,7 +369,16 @@ mod tests {
             .unwrap();
         assert_eq!(repeated["state"], "completed");
         assert_eq!(backend.sends.load(Ordering::SeqCst), 1);
-        assert!(restarted.controller.auth.lock().await.access_key.is_none());
+        assert!(
+            restarted
+                .controller
+                .auth
+                .state
+                .lock()
+                .await
+                .access_key
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -350,8 +398,15 @@ mod tests {
             })
             .await;
         // 远程开关的真实生命周期不能停止本机执行调度。
-        assert!(state.controller.harness.enabled.load(Ordering::Acquire));
-        state.controller.auth.lock().await.devices.clear();
+        assert!(
+            state
+                .controller
+                .engines
+                .harness
+                .enabled
+                .load(Ordering::Acquire)
+        );
+        state.controller.auth.state.lock().await.devices.clear();
         for action in ["send", "approve", "answer", "management"] {
             state
                 .controller
@@ -413,8 +468,9 @@ mod tests {
     async fn desktop_channels_never_publish_public_or_secondary_origins() {
         let (_directory, state) = fixture();
         let headers = login(&state).await;
-        *state.controller.public_origin.write().unwrap() = Some("https://public.example".into());
-        *state.controller.channels.secondary.write().unwrap() =
+        *state.controller.tunnel.public_origin.write().unwrap() =
+            Some("https://public.example".into());
+        *state.controller.tunnel.channels.secondary.write().unwrap() =
             Some("https://secondary.example".into());
         state.controller.configure_secondary_channel(true);
         let Json(value) = channels::discover(State(state), headers).await.unwrap();
@@ -449,8 +505,14 @@ mod tests {
         let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_port = local.local_addr().unwrap().port();
         let remote_port = remote.local_addr().unwrap().port();
-        controller.desktop_running.store(true, Ordering::Release);
-        controller.desktop_port.store(local_port, Ordering::Release);
+        controller
+            .auth
+            .desktop_running
+            .store(true, Ordering::Release);
+        controller
+            .auth
+            .desktop_port
+            .store(local_port, Ordering::Release);
         let local_router = scoped_router(
             controller.clone(),
             RemoteAccessSettings {

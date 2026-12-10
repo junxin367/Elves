@@ -331,9 +331,9 @@ async fn fixture_repo_in(
         read_only: true,
         ..RemoteAccessSettings::default()
     });
-    controller.running.store(true, Ordering::SeqCst);
+    controller.tunnel.running.store(true, Ordering::SeqCst);
     let device = {
-        let mut auth = controller.auth.lock().await;
+        let mut auth = controller.auth.state.lock().await;
         let device = Device {
             id: "workspace-detail-device".into(),
             name: "工作区详情回归".into(),
@@ -542,14 +542,14 @@ async fn workspace_preview_expiry_rotation_and_in_place_change_stop_existing_str
     let mut stream = get().await.unwrap().into_body().into_data_stream();
     assert!(stream.next().await.unwrap().is_ok());
     {
-        let mut a = s.controller.auth.lock().await;
+        let mut a = s.controller.auth.state.lock().await;
         a.devices[0].expires_at_ms = crate::now_ms() - 1;
     }
     assert!(stream.next().await.unwrap().is_err());
     assert_eq!(get().await.unwrap_err().status_code(), 401);
     drop(stream);
     {
-        let mut a = s.controller.auth.lock().await;
+        let mut a = s.controller.auth.state.lock().await;
         a.devices[0].expires_at_ms = crate::now_ms() + 120000;
     }
     let mut stream = get().await.unwrap().into_body().into_data_stream();
@@ -693,7 +693,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
     let mut b = repo.authorization.device.clone();
     b.id = "second-device".into();
     b.token_hash = crate::hash("test-second-cookie");
-    state.controller.auth.lock().await.devices.push(b);
+    state.controller.auth.state.lock().await.devices.push(b);
     let mut bh = HeaderMap::new();
     bh.insert(
         header::COOKIE,
@@ -768,6 +768,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
     local.desktop = true;
     state
         .controller
+        .auth
         .desktop_running
         .store(true, Ordering::SeqCst);
     let connected = crate::desktop::connect(local.clone()).await.unwrap();
@@ -816,6 +817,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
     state
         .controller
         .auth
+        .state
         .lock()
         .await
         .devices
@@ -850,7 +852,11 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
             .status(),
         200
     );
-    state.controller.running.store(false, Ordering::SeqCst);
+    state
+        .controller
+        .tunnel
+        .running
+        .store(false, Ordering::SeqCst);
     lh.insert(header::RANGE, "bytes=-4".parse().unwrap());
     let lr = preview::media::content(
         State(local.clone()),
@@ -1149,7 +1155,7 @@ async fn workspace_multirepo_routes_include_ignored_children_and_scope_same_name
     .await;
     assert!(legacy.get("repositories").is_none());
     assert_eq!(legacy["files"].as_array().unwrap().len(), 2);
-    state.controller.auth.lock().await.devices.clear();
+    state.controller.auth.state.lock().await.devices.clear();
     assert_eq!(
         changes(State(state), headers, Json(request))
             .await
@@ -1980,7 +1986,7 @@ async fn project_files_reject_outside_paths_and_revoked_devices() {
         .status_code(),
         404
     );
-    state.controller.auth.lock().await.devices.clear();
+    state.controller.auth.state.lock().await.devices.clear();
     assert_eq!(
         file(
             State(state),
@@ -4287,7 +4293,7 @@ async fn workspace_live_reads_keep_content_versions_and_recheck_authorization() 
     )
     .await;
     assert_eq!(moved["files"][0]["section"], "staged");
-    state.controller.auth.lock().await.devices.clear();
+    state.controller.auth.state.lock().await.devices.clear();
     assert_eq!(
         change(State(state), headers, Json(detail_query))
             .await
@@ -4305,8 +4311,8 @@ async fn workspace_live_native_notifications_invalidate_shared_reads() {
     };
     let (_fixture, _state_dir, repo) = fixture_repo().await;
     let controller = &repo.authorization.controller;
-    let registry = &controller.workspace_changes;
-    let mut events = controller.events.subscribe();
+    let registry = &controller.workspace.workspace_changes;
+    let mut events = controller.tunnel.events.subscribe();
     let file = repo.root.join("live.txt");
     std::fs::write(&file, b"first\n").unwrap();
     let calls = AtomicUsize::new(0);
@@ -4611,7 +4617,7 @@ async fn workspace_conditional_handlers_still_validate_resource_and_authorizatio
         .status_code(),
         404
     );
-    state.controller.auth.lock().await.devices.clear();
+    state.controller.auth.state.lock().await.devices.clear();
     assert_eq!(
         changes(
             State(state.clone()),
@@ -6393,6 +6399,7 @@ async fn mention_search_does_not_cache_timed_out_or_cancelled_partial_index() {
     assert!(
         web_state
             .controller
+            .workspace
             .workspace_mention_index
             .get(&root, Some(1))
             .is_none(),
@@ -6418,6 +6425,7 @@ async fn mention_search_does_not_cache_timed_out_or_cancelled_partial_index() {
     assert!(
         web_state
             .controller
+            .workspace
             .workspace_mention_index
             .get(&root, Some(1))
             .is_none(),
@@ -6442,6 +6450,7 @@ async fn mention_search_does_not_cache_timed_out_or_cancelled_partial_index() {
     assert!(
         web_state
             .controller
+            .workspace
             .workspace_mention_index
             .get(&root, Some(1))
             .is_some(),

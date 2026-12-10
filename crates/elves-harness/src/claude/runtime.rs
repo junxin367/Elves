@@ -1021,6 +1021,7 @@ impl Claude {
         crate::send_timing::set_turn_id(&turn_id);
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller
+                .tunnel
                 .send_timing_tracker
                 .register_current(id, Some(&turn_id));
         }
@@ -1581,17 +1582,21 @@ impl Claude {
         }
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             for (payload, owner) in naming_accepted {
-                controller.conversation_naming.accepted("send", &payload, &json!({
+                controller.engines.conversation_naming.accepted("send", &payload, &json!({
                     "ok":true,"threadId":id,"clientUserMessageId":payload["clientUserMessageId"],
                     "deliveryState":"accepted","confirmed":true
                 }), &owner);
             }
             // 按时间正序发射权威回合终态与独立手动 `/compact` 领域事件，消除跨轮队列串消费与倒序快照猜测。
             for settled in naming_settled {
-                controller.conversation_naming.on_turn_settled(id, settled);
+                controller
+                    .engines
+                    .conversation_naming
+                    .on_turn_settled(id, settled);
             }
             for compaction_id in naming_compactions {
                 controller
+                    .engines
                     .conversation_naming
                     .on_standalone_compaction(id, &compaction_id);
             }
@@ -1776,7 +1781,7 @@ impl Claude {
         self.requests_changed(id).await;
         if let Some((raw_turn, displayed_turn)) = settled {
             if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
-                controller.conversation_naming.on_turn_settled(
+                controller.engines.conversation_naming.on_turn_settled(
                     id,
                     crate::conversation_naming::SettledTurn::from_turn(&raw_turn, None),
                 );

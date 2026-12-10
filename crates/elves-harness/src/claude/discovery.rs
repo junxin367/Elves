@@ -548,7 +548,7 @@ impl Claude {
                 return Ok(());
             }
         } else if let Some(controller) = self.controller.get().and_then(Weak::upgrade)
-            && controller.access_policy.read().unwrap().read_only
+            && controller.auth.access_policy.read().unwrap().read_only
         {
             return Ok(());
         }

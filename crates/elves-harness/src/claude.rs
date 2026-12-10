@@ -1060,6 +1060,7 @@ impl Claude {
                 return;
             };
             let enabled = controller
+                .engines
                 .shared_settings
                 .enabled_claude_instance_ids()
                 .await;
@@ -1303,7 +1304,7 @@ impl Claude {
                 .controller
                 .get()
                 .and_then(Weak::upgrade)
-                .is_some_and(|controller| controller.closing.load(Ordering::Acquire))
+                .is_some_and(|controller| controller.tunnel.closing.load(Ordering::Acquire))
     }
 
     pub async fn release(self: &Arc<Self>) -> Value {

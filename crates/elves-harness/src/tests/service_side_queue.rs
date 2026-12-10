@@ -58,6 +58,7 @@ async fn harness_service_side_queue_waits_for_completion_and_dispatches_fifo_wit
     assert_eq!(starts().len(), 1);
     for expected in 2..=3 {
         controller
+            .engines
             .harness
             .seed_test_history(json!({"threadId":id,"finish":true}))
             .await
@@ -89,7 +90,7 @@ async fn harness_service_side_queue_waits_for_completion_and_dispatches_fifo_wit
             .unwrap()
             .contains(&id)
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -194,7 +195,7 @@ async fn harness_service_side_queue_supports_edit_reorder_remove_and_manual_retr
         !queue["queuedMessages"][0]["pausedReason"].is_null(),
         "手动重试一条不能恢复其它暂停消息"
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -209,12 +210,14 @@ async fn harness_service_side_compaction_allows_queue_changes_and_resumes_fifo()
         let turn = history["data"][0]["id"].as_str().unwrap();
         if !active {
             controller
+                .engines
                 .harness
                 .seed_test_history(json!({"threadId":id,"finish":true}))
                 .await
                 .unwrap();
         }
         controller
+            .engines
             .harness
             .seed_test_history(json!({"threadId":id,"events":[{
             "method":"item/started","params":{"threadId":id,"turnId":turn,
@@ -327,6 +330,7 @@ async fn harness_service_side_compaction_allows_queue_changes_and_resumes_fifo()
         };
         assert_eq!(starts().len(), 1, "压缩期间不能派发排队消息");
         controller
+            .engines
             .harness
             .seed_test_history(json!({"threadId":id,"events":[{
             "method":"item/completed","params":{"threadId":id,"turnId":turn,
@@ -335,6 +339,7 @@ async fn harness_service_side_compaction_allows_queue_changes_and_resumes_fifo()
             .unwrap();
         if active {
             controller
+                .engines
                 .harness
                 .seed_test_history(json!({"threadId":id,"finish":true}))
                 .await
@@ -350,6 +355,7 @@ async fn harness_service_side_compaction_allows_queue_changes_and_resumes_fifo()
             "wait edited during compaction"
         );
         controller
+            .engines
             .harness
             .seed_test_history(json!({"threadId":id,"finish":true}))
             .await
@@ -371,7 +377,7 @@ async fn harness_service_side_compaction_allows_queue_changes_and_resumes_fifo()
                 .contains(&id),
             "侧边压缩队列仍只保留在内存"
         );
-        controller.harness.release().await;
+        controller.engines.harness.release().await;
     }
 }
 
@@ -394,6 +400,7 @@ async fn harness_service_side_queue_unknown_delivery_pauses_followers_without_re
             .unwrap();
     }
     controller
+        .engines
         .harness
         .seed_test_history(json!({"threadId":id,"finish":true}))
         .await
@@ -439,7 +446,7 @@ async fn harness_service_side_queue_unknown_delivery_pauses_followers_without_re
         .unwrap();
     assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 1);
     assert!(!queue["queuedMessages"][0]["pausedReason"].is_null());
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -508,7 +515,7 @@ async fn harness_service_side_concurrent_queue_and_fast_operations_keep_sessions
         assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 1);
         assert_eq!(queue["queuedMessages"][0]["clientUserMessageId"], client);
     }
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -530,6 +537,7 @@ async fn harness_service_side_async_answer_steers_waiting_turn_without_consuming
         .unwrap();
     let turn = &history["data"][0]["id"];
     controller
+        .engines
         .harness
         .seed_test_history(json!({"threadId":id,"events":[
             {"method":"item/completed","params":{"threadId":id,"turnId":turn,
@@ -584,7 +592,7 @@ async fn harness_service_side_async_answer_steers_waiting_turn_without_consuming
         .unwrap();
     assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 1);
     assert_eq!(queue["queuedMessages"][0]["clientUserMessageId"], "queued");
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -602,9 +610,10 @@ async fn harness_service_side_queue_failed_turn_and_revoked_device_do_not_dispat
             .await
             .unwrap();
         if revoke {
-            controller.auth.lock().await.devices.clear();
+            controller.auth.state.lock().await.devices.clear();
         }
         controller
+            .engines
             .harness
             .seed_test_history(json!({"threadId":id,"finish":true,
             "status":if revoke {"completed"} else {"failed"}}))
@@ -624,7 +633,7 @@ async fn harness_service_side_queue_failed_turn_and_revoked_device_do_not_dispat
                 .unwrap();
             assert!(!queue["queuedMessages"][0]["pausedReason"].is_null());
         }
-        controller.harness.release().await;
+        controller.engines.harness.release().await;
     }
 }
 
@@ -674,7 +683,7 @@ async fn harness_service_side_expiry_keeps_final_history_and_allows_read_ack_and
         .await
         .unwrap();
     let turn = history["data"][0]["id"].as_str().unwrap();
-    controller.harness.seed_test_history(json!({"threadId":id,"events":[
+    controller.engines.harness.seed_test_history(json!({"threadId":id,"events":[
         {"method":"item/completed","params":{"threadId":id,"turnId":turn,
             "item":{"id":"final-answer","type":"agentMessage","text":"过期前的最终回复"}}},
         {"method":"turn/completed","params":{"threadId":id,"turn":{"id":turn,"status":"completed","items":[]}}},
@@ -738,7 +747,7 @@ async fn harness_service_side_expiry_keeps_final_history_and_allows_read_ack_and
         .unwrap();
     assert_eq!(sidebar["unreadSideThreads"], json!([]));
     // 引擎已退出时仍须读回同一份最终正文，已读与主动关闭都不能等待或重启引擎。
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
     let offline_history = controller
         .call_authorized("history", json!({"threadId":id}), &authorization)
         .await
@@ -785,7 +794,7 @@ async fn harness_service_side_expiry_keeps_final_history_and_allows_read_ack_and
             call["method"].as_str(),
             Some("thread/resume" | "thread/unsubscribe")
         )));
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -851,7 +860,7 @@ async fn harness_service_side_unknown_send_is_not_replayed_and_approval_is_bound
             .count(),
         1
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[test]
@@ -876,7 +885,7 @@ async fn check_service_side_real_app_server_lifecycle() {
     // 原生验收直接安装指定引擎，不先创建随后被覆盖且未消费输出的模拟子进程。
     let (directory, authorization) = harness_authorization_fixture(None).await;
     let controller = &authorization.controller;
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
     eprintln!("原生侧边验收：准备隔离配置");
     let home = directory.path().join("side-codex-home");
     std::fs::create_dir_all(&home).unwrap();
@@ -936,12 +945,13 @@ async fn check_service_side_real_app_server_lifecycle() {
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     controller
+        .engines
         .harness
         .install_test_process(
             crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap(),
         )
         .await;
-    controller.harness.prepare().await.unwrap();
+    controller.engines.harness.prepare().await.unwrap();
     eprintln!("原生侧边验收：开始主会话和侧边轮次");
     async fn completed(auth: &HarnessAuthorization, id: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -973,6 +983,7 @@ async fn check_service_side_real_app_server_lifecycle() {
     let parent = main["threadId"].as_str().unwrap();
     completed(&authorization, parent).await;
     controller
+        .engines
         .harness
         .start_test_turn(
             json!({"threadId":parent,"input":[{"type":"text","text":"PARENT_PLAN_MODE"}],
@@ -1104,7 +1115,13 @@ async fn check_service_side_real_app_server_lifecycle() {
         r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#,
     )
     .unwrap();
-    if controller.harness.require_persistent_sides().await.is_err() {
+    if controller
+        .engines
+        .harness
+        .require_persistent_sides()
+        .await
+        .is_err()
+    {
         let failure = controller
             .call_authorized(
                 "createSideThread",
@@ -1114,8 +1131,12 @@ async fn check_service_side_real_app_server_lifecycle() {
             .await
             .unwrap_err();
         assert!(failure.to_string().contains("升级"), "{failure}");
-        controller.harness.enabled.store(false, Ordering::Release);
-        controller.harness.release().await;
+        controller
+            .engines
+            .harness
+            .enabled
+            .store(false, Ordering::Release);
+        controller.engines.harness.release().await;
         server.abort();
         let _ = server.await;
         eprintln!("原生侧边验收：旧引擎临时侧边通过，持久侧边在创建前提示升级");
@@ -1169,17 +1190,22 @@ async fn check_service_side_real_app_server_lifecycle() {
         .await
         .unwrap();
     assert_eq!(closed["historyRetained"], true);
-    controller.harness.enabled.store(false, Ordering::Release);
-    controller.harness.release().await;
+    controller
+        .engines
+        .harness
+        .enabled
+        .store(false, Ordering::Release);
+    controller.engines.harness.release().await;
     eprintln!("原生侧边验收：重启独立服务，恢复已发送和未发送的持久侧边");
     let recovered = HarnessController::new(directory.path().to_owned()).unwrap();
     recovered.publish_access_policy(&RemoteAccessSettings {
         enabled: true,
         ..Default::default()
     });
-    recovered.running.store(true, Ordering::SeqCst);
+    recovered.tunnel.running.store(true, Ordering::SeqCst);
     recovered
         .auth
+        .state
         .lock()
         .await
         .devices
@@ -1187,6 +1213,7 @@ async fn check_service_side_real_app_server_lifecycle() {
     let recovered_auth =
         recovered.authorization(authorization.device.clone(), Some("persistent-restart"));
     recovered
+        .engines
         .harness
         .install_test_process(
             crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap(),
@@ -1297,10 +1324,15 @@ async fn check_service_side_real_app_server_lifecycle() {
         .unwrap();
     assert_eq!(before_idle["thread"]["status"]["type"], "idle");
     recovered
+        .engines
         .harness
         .age_side_for_test(persistent_id, 10801)
         .await;
-    recovered.harness.release_idle_sides_for_test().await;
+    recovered
+        .engines
+        .harness
+        .release_idle_sides_for_test()
+        .await;
     let unloaded = recovered
         .call_authorized("thread", json!({"threadId":persistent_id}), &recovered_auth)
         .await
@@ -1323,8 +1355,12 @@ async fn check_service_side_real_app_server_lifecycle() {
         .call_authorized("deleteThread", json!({"threadId":parent}), &recovered_auth)
         .await
         .unwrap();
-    recovered.harness.enabled.store(false, Ordering::Release);
-    recovered.harness.release().await;
+    recovered
+        .engines
+        .harness
+        .enabled
+        .store(false, Ordering::Release);
+    recovered.engines.harness.release().await;
     server.abort();
     let _ = server.await;
     eprintln!("原生侧边验收：临时及持久侧边、重启恢复和删除均已通过");

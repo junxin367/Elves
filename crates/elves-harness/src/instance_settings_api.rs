@@ -274,6 +274,7 @@ pub(super) async fn connection_view(
                 if !state.settings.read_only {
                     state
                         .controller
+                        .engines
                         .claude
                         .deactivate_for_api_mode(instance, target.claude_config.as_ref())
                         .await;
@@ -309,6 +310,7 @@ pub(super) async fn connection_view(
                 if !state.settings.read_only {
                     state
                         .controller
+                        .engines
                         .claude
                         .deactivate_for_api_mode(instance, target.claude_config.as_ref())
                         .await;
@@ -343,6 +345,7 @@ pub(super) async fn connection_view(
                 Some(config) => {
                     state
                         .controller
+                        .engines
                         .claude
                         .account_profile_for_settings_with_options(
                             config,
@@ -372,6 +375,7 @@ pub(super) async fn connection_view(
                 Some(config) => {
                     state
                         .controller
+                        .engines
                         .antigravity
                         .account_profile_for_settings_with_options(
                             config,
@@ -387,6 +391,7 @@ pub(super) async fn connection_view(
                 && email.is_none()
                 && state
                     .controller
+                    .engines
                     .antigravity
                     .is_email_probing(instance)
                     .await;
@@ -1496,6 +1501,7 @@ async fn api_settings_inner(
             // 原生配置落盘后立即失效运行时缓存，并将唯一 API 方案同步写入 api_profiles（保留原活跃账号为 inactive 不丢失）。
             state
                 .controller
+                .engines
                 .harness
                 .invalidate_api_config_caches()
                 .await;
@@ -1550,11 +1556,13 @@ async fn api_settings_inner(
             // 原生 Claude 配置落盘后立即失效模型缓存，并将原活跃账号降为 inactive 保留、同步保存唯一 API 方案。
             state
                 .controller
+                .engines
                 .claude
                 .invalidate_models_cache(instance)
                 .await;
             state
                 .controller
+                .engines
                 .claude
                 .deactivate_for_api_mode(instance, target.claude_config.as_ref())
                 .await;
@@ -1596,11 +1604,15 @@ async fn api_settings_inner(
                 ))
             })?;
         }
-        state.controller.shared_settings.instance_settings_changed(
-            &state.controller,
-            instance,
-            &json!({"instanceApiSettings": true}),
-        );
+        state
+            .controller
+            .engines
+            .shared_settings
+            .instance_settings_changed(
+                &state.controller,
+                instance,
+                &json!({"instanceApiSettings": true}),
+            );
     }
 
     let (text, revision) = permissions::read_file(&target.path)?;
@@ -2749,6 +2761,7 @@ pub(super) async fn launch_instance_login(
         // （内置无头/WSL 粘贴授权码兜底），低版本或版本未知时安全回落 `agy acp --login`。
         let supports_top_level = match state
             .controller
+            .engines
             .antigravity
             .cached_cli_supports_1_5_28(instance)
             .await
@@ -2887,6 +2900,7 @@ pub(super) async fn launch_instance_login(
             "claude" => {
                 state
                     .controller
+                    .engines
                     .claude
                     .clear_account_profile_probe_cooldown(instance)
                     .await;
@@ -2895,6 +2909,7 @@ pub(super) async fn launch_instance_login(
                 agy_watch_token = Some(
                     state
                         .controller
+                        .engines
                         .antigravity
                         .begin_login_watch(instance)
                         .await,
@@ -2922,6 +2937,7 @@ pub(super) async fn launch_instance_login(
                 if let Some(watch_token) = agy_watch_token {
                     state
                         .controller
+                        .engines
                         .antigravity
                         .clear_login_watch_if_token(instance, watch_token);
                 }
@@ -2935,7 +2951,7 @@ pub(super) async fn launch_instance_login(
             }
         };
         if let (Some(agy_cfg), Some(watch_token)) = (agy_cfg, agy_watch_token) {
-            let antigravity = state.controller.antigravity.clone();
+            let antigravity = state.controller.engines.antigravity.clone();
             let instance_id = instance.to_owned();
             let wait_for_terminal_exit = spec.interactive_agy_onboarding;
             tokio::spawn(async move {
@@ -3041,6 +3057,7 @@ pub(super) async fn logout_instance_account(
     };
     state
         .controller
+        .engines
         .antigravity
         .logout_cli_account(agy_cfg)
         .await?;

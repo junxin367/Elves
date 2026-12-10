@@ -229,6 +229,7 @@ async fn compaction_boundary_deferred_retry_uses_the_current_device_authorizatio
     device.id = "new-compaction-device".into();
     auth.controller
         .auth
+        .state
         .lock()
         .await
         .devices
@@ -265,6 +266,7 @@ async fn compaction_boundary_deferred_retry_uses_the_current_device_authorizatio
     assert_eq!(rebound.device_id, device.id);
     auth.controller
         .auth
+        .state
         .lock()
         .await
         .devices
@@ -1941,6 +1943,7 @@ async fn remote_queue_auto_sends_one_in_order_and_respects_stop_and_revocation()
         .unwrap();
     auth.controller
         .auth
+        .state
         .lock()
         .await
         .devices
@@ -1995,6 +1998,7 @@ async fn desktop_queue_auto_sends_without_remote_access_and_stops_with_desktop()
         .await
         .unwrap();
     auth.controller
+        .auth
         .desktop_running
         .store(false, Ordering::Release);
     service.drain_remote_queues().await;

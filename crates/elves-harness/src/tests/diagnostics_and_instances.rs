@@ -52,8 +52,11 @@ async fn recent_priority_is_shared_across_authorized_clients_and_preserved_when_
         key_id: desktop::DEVICE_KEY_ID.into(),
         ..remote.device.clone()
     };
-    *controller.desktop_device.lock().await = Some(desktop.clone());
-    controller.desktop_running.store(true, Ordering::Release);
+    *controller.auth.desktop_device.lock().await = Some(desktop.clone());
+    controller
+        .auth
+        .desktop_running
+        .store(true, Ordering::Release);
     let local = controller.authorization(desktop, None);
     let catalog = Arc::new(PriorityCatalog(std::sync::Mutex::new(json!({"ok":true,
     "nativeBridge":"harness","complete":true,"sideThreadsComplete":true,"projects":[],"pinnedThreads":[],
@@ -64,7 +67,7 @@ async fn recent_priority_is_shared_across_authorized_clients_and_preserved_when_
         {"id":"side-child","status":{"type":"active"},"parentThreadId":"side-owner"},
         {"id":"old","status":{"type":"idle"},"hasUnreadTurn":false}
     ]}))));
-    assert!(controller.test_backend.set(catalog.clone()).is_ok());
+    assert!(controller.engines.test_backend.set(catalog.clone()).is_ok());
     let query = json!({"enabledInstanceIds":["codex:local"]});
     let local_list = controller
         .call_authorized("sidebar", query.clone(), &local)
@@ -87,7 +90,7 @@ async fn recent_priority_is_shared_across_authorized_clients_and_preserved_when_
         local_list["recentPriorityIds"]
     );
     assert_eq!(reopened["recentPriorityClearableIds"], json!(["unread"]));
-    let mut events = controller.events.subscribe();
+    let mut events = controller.tunnel.events.subscribe();
     let clear = json!({"threadIds":["side-owner","unread","running","side-child","old"],
         "enabledInstanceIds":["codex:local"]});
     controller.publish_access_policy(&RemoteAccessSettings {
@@ -209,8 +212,8 @@ async fn recent_priority_hydrates_unknown_codex_unread_state_before_clear() {
             "threadSource":"user"
         }]
     }))));
-    assert!(controller.test_backend.set(catalog).is_ok());
-    controller.harness.recent_priority.promote(id);
+    assert!(controller.engines.test_backend.set(catalog).is_ok());
+    controller.engines.harness.recent_priority.promote(id);
 
     let receipt = controller
         .execute(
@@ -250,6 +253,7 @@ async fn clear_recent_priority_skips_codex_sidebar_for_non_codex_candidates() {
     let controller = &remote.controller;
     assert!(
         controller
+            .engines
             .test_backend
             .set(Arc::new(ForbidCodexSidebar))
             .is_ok()
@@ -258,9 +262,14 @@ async fn clear_recent_priority_skips_codex_sidebar_for_non_codex_candidates() {
     let agy_id = "antigravity-11111111-1111-1111-1111-111111111111";
     let claude_id = "claude-22222222-2222-2222-2222-222222222222";
     let disabled_codex_id = "01a24e26-6658-7820-a1f5-e186c40d290e";
-    controller.harness.recent_priority.promote(agy_id);
-    controller.harness.recent_priority.promote(claude_id);
+    controller.engines.harness.recent_priority.promote(agy_id);
     controller
+        .engines
+        .harness
+        .recent_priority
+        .promote(claude_id);
+    controller
+        .engines
         .harness
         .recent_priority
         .promote(disabled_codex_id);
@@ -348,6 +357,7 @@ async fn harness_diagnostics_collects_local_runtime_priority_and_side_relationsh
     let controller = &authorization.controller;
     assert!(
         controller
+            .engines
             .test_backend
             .set(Arc::new(DiagnosticsCatalog))
             .is_ok()
@@ -605,9 +615,10 @@ async fn claude_wsl_api_end_to_end() {
     async fn idle(controller: &HarnessController, id: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(150), async {
             loop {
-                let detail = controller.claude.detail(id).await.unwrap();
+                let detail = controller.engines.claude.detail(id).await.unwrap();
                 if detail["thread"]["status"]["type"] == "idle" {
                     return controller
+                        .engines
                         .claude
                         .history(&json!({"threadId":id}))
                         .await
@@ -622,7 +633,7 @@ async fn claude_wsl_api_end_to_end() {
     async fn pending(controller: &HarnessController, id: &str, method: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(100), async {
             loop {
-                let detail = controller.claude.detail(id).await.unwrap();
+                let detail = controller.engines.claude.detail(id).await.unwrap();
                 if let Some(request) = detail["thread"]["requests"]
                     .as_array()
                     .unwrap()
@@ -636,6 +647,7 @@ async fn claude_wsl_api_end_to_end() {
                     "idle",
                     "Claude 没有发出预期请求 {method}：{}",
                     controller
+                        .engines
                         .claude
                         .history(&json!({"threadId":id}))
                         .await
@@ -667,9 +679,9 @@ async fn claude_wsl_api_end_to_end() {
         ..RemoteAccessSettings::default()
     };
     controller.publish_access_policy(&settings);
-    controller.running.store(true, Ordering::SeqCst);
+    controller.tunnel.running.store(true, Ordering::SeqCst);
     let device = {
-        let mut auth = controller.auth.lock().await;
+        let mut auth = controller.auth.state.lock().await;
         let device = Device {
             id: "claude-fixture-device".into(),
             name: "Claude 隔离联调".into(),
@@ -833,6 +845,7 @@ async fn claude_wsl_api_end_to_end() {
     tokio::time::timeout(Duration::from_secs(100), async {
         loop {
             let history = controller
+                .engines
                 .claude
                 .history(&json!({"threadId":id}))
                 .await
@@ -870,7 +883,7 @@ async fn claude_wsl_api_end_to_end() {
     println!("真实流式生成被远程停止通过");
 
     // 关闭本后端启动的进程，重新加载持久记录；下一轮必须由 Claude --resume 恢复上下文。
-    controller.claude.release().await;
+    controller.engines.claude.release().await;
     let restored = claude::Claude::new(directory.path()).unwrap();
     let sent = restored
         .command(
@@ -927,7 +940,7 @@ async fn claude_wsl_api_end_to_end() {
         }
         service.abort();
     }
-    controller.claude.release().await;
+    controller.engines.claude.release().await;
 }
 
 #[test]
@@ -983,7 +996,7 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
     let log_path = directory.path().join("connection-diagnostics.jsonl");
     let mut log_guard = crate::diagnostic_log::test_log_guard(log_path.clone());
     {
-        let mut auth = state.controller.auth.lock().await;
+        let mut auth = state.controller.auth.state.lock().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         auth.devices.push(Device {
             id: "diagnostic-fixture".into(),
@@ -1184,7 +1197,14 @@ async fn storage_handoff_cancelled_admission_still_finishes_or_cleans_up_its_rec
         };
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if controller.auth.lock().await.receipts.contains_key(&key) {
+                if controller
+                    .auth
+                    .state
+                    .lock()
+                    .await
+                    .receipts
+                    .contains_key(&key)
+                {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1197,7 +1217,7 @@ async fn storage_handoff_cancelled_admission_still_finishes_or_cleans_up_its_rec
         drop(paused);
         let finished = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                let receipts = controller.auth.lock().await;
+                let receipts = controller.auth.state.lock().await;
                 let settled = if write_fails {
                     !receipts.receipts.contains_key(&key)
                 } else {
@@ -1287,7 +1307,7 @@ async fn sidebar_requires_explicit_claude_opt_in_before_wsl_detection() {
         .await
         .unwrap();
     assert!(sidebar["claudeDiscoveryError"].is_string());
-    authorization.controller.harness.release().await;
+    authorization.controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -1337,7 +1357,7 @@ async fn session_instances_route_rejects_cross_instance_writes_and_filters_disab
             .iter()
             .all(|row| row["instanceId"] == "codex:local")
     );
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -1434,7 +1454,7 @@ async fn harness_native_pins_restore_all_pages_and_share_desktop_mutations() {
     assert_eq!(initial_moves(), 2);
     let requests = std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap();
     assert!(!requests.contains("\"thread/resume\"") && !requests.contains("\"turn/start\""));
-    controller.harness.release().await;
+    controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -1456,7 +1476,7 @@ async fn harness_native_pins_never_hide_lookup_errors_or_invalid_pages() {
                 .is_err(),
             "原生异常不能退回私有置顶或伪造空列表：{options}"
         );
-        authorization.controller.harness.release().await;
+        authorization.controller.engines.harness.release().await;
     }
 }
 
@@ -1480,7 +1500,7 @@ async fn harness_native_pin_confirmation_failure_preserves_unknown_outcome() {
         json!(["old-a"]),
         "失败发生在写入后的确认，不能重放操作"
     );
-    authorization.controller.harness.release().await;
+    authorization.controller.engines.harness.release().await;
 }
 
 #[tokio::test]
@@ -1598,6 +1618,7 @@ async fn prompt_optimization_uses_selected_instance_requires_model_and_is_device
     {
         let captured = captured.clone();
         controller
+            .engines
             .prompt_optimization
             .set_test_runner(Arc::new(move |req| {
                 let captured = captured.clone();
@@ -1621,7 +1642,7 @@ async fn prompt_optimization_uses_selected_instance_requires_model_and_is_device
             }));
     }
     {
-        let mut auth = controller.auth.lock().await;
+        let mut auth = controller.auth.state.lock().await;
         let key_id = auth.access_key.as_ref().unwrap().id.clone();
         for (id, token) in [
             ("optimizer-a", "optimizer-cookie-a"),
@@ -1990,7 +2011,7 @@ async fn prompt_optimization_uses_selected_instance_requires_model_and_is_device
         .await
         .unwrap();
     assert_eq!(cancelled["state"], "cancelled");
-    controller.auth.lock().await.devices.clear();
+    controller.auth.state.lock().await.devices.clear();
     assert_eq!(
         post(status, "read", json!({"requestId": "request-1"}), cookie)
             .send()
@@ -2055,7 +2076,7 @@ async fn claude_recap_settings_reject_unauthorized_read_only_and_invalid_writes(
             400
         );
     }
-    state.controller.auth.lock().await.devices.clear();
+    state.controller.auth.state.lock().await.devices.clear();
     assert_eq!(
         permissions::claude_recap_settings(State(state), headers, Json(payload))
             .await
@@ -2161,7 +2182,7 @@ async fn claude_recap_detected_defaults_preserve_choices_and_require_write_autho
     let denied = permissions::initialize_claude_recaps(&missing, &authorization, false).await;
     assert_eq!(denied[0]["code"], 403);
     assert!(!settings(4).exists());
-    state.controller.auth.lock().await.devices.clear();
+    state.controller.auth.state.lock().await.devices.clear();
     let revoked = permissions::initialize_claude_recaps(&missing, &authorization, false).await;
     assert_eq!(revoked[0]["code"], 401);
     assert!(!settings(4).exists());
@@ -2323,7 +2344,7 @@ async fn claude_recap_http_detection_toggle_conflict_and_revocation_roundtrip() 
         std::fs::read_to_string(&config_path).unwrap(),
         r#"{"model":"gpt-6.1-sol"}"#
     );
-    state.controller.auth.lock().await.devices.clear();
+    state.controller.auth.state.lock().await.devices.clear();
     assert_eq!(
         request(endpoint, json!({"instanceId":instance}), &cookie)
             .send()

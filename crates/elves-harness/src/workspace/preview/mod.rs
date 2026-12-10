@@ -706,6 +706,7 @@ pub(crate) async fn read_value(
         // 取消等待不会杀掉已进入阻塞线程的解析；将许可随解析任务持有，避免远程反复取消堆积解码。
         let permit = state
             .controller
+            .workspace
             .workspace_preview_slots
             .clone()
             .try_acquire_owned()

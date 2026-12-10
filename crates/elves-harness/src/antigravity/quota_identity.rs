@@ -956,11 +956,10 @@ impl Antigravity {
             && previous_profile.as_ref() != Some(&current_profile)
             && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade)
         {
-            controller.shared_settings.instance_settings_changed(
-                &controller,
-                &id,
-                &serde_json::json!({}),
-            );
+            controller
+                .engines
+                .shared_settings
+                .instance_settings_changed(&controller, &id, &serde_json::json!({}));
         }
         ObserveOutcome {
             account,

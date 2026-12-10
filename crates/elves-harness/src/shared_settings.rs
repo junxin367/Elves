@@ -398,7 +398,7 @@ impl SharedSettings {
     /// 避免后续 /api/session 轮询误触发模型与 Skills 目录全量重探。
     pub fn mcp_settings_changed(&self, controller: &HarnessController) {
         // 同步温和 Draining AGY 旧共享宿主（不打断运行中会话），使新会话/分叉加载最新 MCP。
-        controller.antigravity.notify_mcp_changed();
+        controller.engines.antigravity.notify_mcp_changed();
         let revision = self.mcp_revision.fetch_add(1, Ordering::AcqRel) + 1;
         controller.publish_event(json!({
             "method": "remote/settingsChanged",
@@ -544,6 +544,7 @@ impl SharedSettings {
             Some(
                 authorization
                     .controller
+                    .engines
                     .conversation_naming
                     .configuration
                     .write()
@@ -692,7 +693,7 @@ impl SharedSettings {
 
 pub(super) async fn read_value(state: &WebState, device: crate::Device) -> Result<Value, ApiError> {
     let authorization = state.controller.authorization(device, None);
-    let snapshot = state.controller.shared_settings.snapshot().await?;
+    let snapshot = state.controller.engines.shared_settings.snapshot().await?;
     authorization
         .check()
         .await
@@ -723,6 +724,7 @@ pub(super) async fn write(
         .authorization(device, Some("setSharedSettings"));
     let snapshot = state
         .controller
+        .engines
         .shared_settings
         .update(&payload, &authorization)
         .await?;
@@ -781,7 +783,7 @@ mod shared_settings_development {
     #[tokio::test]
     async fn shared_settings_development_merge_independent_client_fields_and_persist() {
         let (directory, auth) = fixture().await;
-        let settings = &auth.controller.shared_settings;
+        let settings = &auth.controller.engines.shared_settings;
         let a = settings.snapshot().await.unwrap();
         let first = settings
             .update(
@@ -813,7 +815,7 @@ mod shared_settings_development {
     #[tokio::test]
     async fn shared_settings_development_conflicting_field_does_not_overwrite() {
         let (_directory, auth) = fixture().await;
-        let settings = &auth.controller.shared_settings;
+        let settings = &auth.controller.engines.shared_settings;
         let a = settings.snapshot().await.unwrap();
         settings
             .update(
@@ -841,7 +843,7 @@ mod shared_settings_development {
     #[tokio::test]
     async fn shared_settings_development_naming_is_global_and_keeps_field_conflicts() {
         let (directory, auth) = fixture().await;
-        let settings = &auth.controller.shared_settings;
+        let settings = &auth.controller.engines.shared_settings;
         let initial = settings.snapshot().await.unwrap();
         let first = settings.update(&json!({"operation":"save","expectedRevision":0,"base":initial["settings"],
             "patch":{"conversationNaming":{"enabled":true,"instanceId":"claude:wsl:fixture","model":"fixture-model"}}}),&auth).await.unwrap();
@@ -908,7 +910,7 @@ mod shared_settings_development {
     #[tokio::test]
     async fn shared_settings_development_initialization_only_fills_missing_fields() {
         let (_directory, auth) = fixture().await;
-        let settings = &auth.controller.shared_settings;
+        let settings = &auth.controller.engines.shared_settings;
         settings
             .update(
                 &json!({"operation":"initialize","expectedRevision":0,
@@ -933,7 +935,7 @@ mod shared_settings_development {
     #[tokio::test]
     async fn shared_settings_development_migration_preserves_empty_instances_and_model_pair() {
         let (_directory, auth) = fixture().await;
-        let settings = &auth.controller.shared_settings;
+        let settings = &auth.controller.engines.shared_settings;
         settings
             .update(
                 &json!({"operation":"save","expectedRevision":0,"patch":{
@@ -962,7 +964,7 @@ mod shared_settings_development {
     #[tokio::test]
     async fn shared_settings_development_reject_appearance_unknown_fields_and_invalid_choices() {
         let (_directory, auth) = fixture().await;
-        let settings = &auth.controller.shared_settings;
+        let settings = &auth.controller.engines.shared_settings;
         for patch in [
             json!({"fontSize":18}),
             json!({"conversationWidth":10}),
@@ -994,6 +996,7 @@ mod shared_settings_development {
             });
         let failure = auth
             .controller
+            .engines
             .shared_settings
             .update(
                 &json!({"operation":"save",
@@ -1004,7 +1007,12 @@ mod shared_settings_development {
             .unwrap_err();
         assert_eq!(failure.status_code(), 403);
         assert_eq!(
-            auth.controller.shared_settings.snapshot().await.unwrap()["revision"],
+            auth.controller
+                .engines
+                .shared_settings
+                .snapshot()
+                .await
+                .unwrap()["revision"],
             0
         );
     }
@@ -1012,16 +1020,15 @@ mod shared_settings_development {
     #[tokio::test]
     async fn instance_api_settings_change_marks_model_catalog_without_leaking_credentials() {
         let (_directory, auth) = fixture().await;
-        let mut events = auth.controller.events.subscribe();
+        let mut events = auth.controller.tunnel.events.subscribe();
         for payload in [
             json!({"apiSettings": {"url": "https://gateway.example.com", "key": "sk-secret-must-not-leak"}}),
             json!({"instanceApiSettings": true}),
         ] {
-            auth.controller.shared_settings.instance_settings_changed(
-                &auth.controller,
-                "claude:wsl:test",
-                &payload,
-            );
+            auth.controller
+                .engines
+                .shared_settings
+                .instance_settings_changed(&auth.controller, "claude:wsl:test", &payload);
             let event = events.recv().await.unwrap();
             assert_eq!(event["method"], "remote/settingsChanged");
             assert_eq!(event["params"]["kind"], "instance");
@@ -1035,7 +1042,7 @@ mod shared_settings_development {
     #[tokio::test]
     async fn enabled_antigravity_instance_ids_filters_only_explicitly_enabled_antigravity() {
         let (_directory, auth) = fixture().await;
-        let settings = &auth.controller.shared_settings;
+        let settings = &auth.controller.engines.shared_settings;
         assert!(
             settings.enabled_antigravity_instance_ids().await.is_empty(),
             "默认 sessionInstances=null 时不得把任何 Antigravity 实例视为已启用"
@@ -1071,7 +1078,7 @@ mod shared_settings_development {
     #[tokio::test]
     async fn prompt_optimization_shares_settings_enforces_target_conflicts_and_supports_256kib() {
         let (_directory, auth) = fixture().await;
-        let settings = &auth.controller.shared_settings;
+        let settings = &auth.controller.engines.shared_settings;
         let initial = settings.snapshot().await.unwrap();
         assert_eq!(
             initial["settings"]["promptOptimization"]["instanceId"],
@@ -1259,7 +1266,7 @@ mod shared_settings_development {
     #[tokio::test]
     async fn shared_settings_sidebar_priority_sort_defaults_persists_and_validates() {
         let (directory, auth) = fixture().await;
-        let settings = &auth.controller.shared_settings;
+        let settings = &auth.controller.engines.shared_settings;
 
         // 1) 默认值为加入顺序（default），且兼容无 prioritySort 的历史存档
         let initial = settings.snapshot().await.unwrap();
@@ -1338,7 +1345,7 @@ mod shared_settings_development {
     #[tokio::test]
     async fn send_shortcut_and_session_send_mode_defaults_save_and_validate() {
         let (directory, auth) = fixture().await;
-        let settings = &auth.controller.shared_settings;
+        let settings = &auth.controller.engines.shared_settings;
 
         // 1) 默认值保持现行习惯：Ctrl+Enter 发送（ctrl_enter）与排队方式（queue）
         let initial = settings.snapshot().await.unwrap();

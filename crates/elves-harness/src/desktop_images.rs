@@ -346,6 +346,7 @@ async fn response_for_owner_hash(
         Some(
             state
                 .controller
+                .workspace
                 .image_preview_slots
                 .clone()
                 .acquire_owned()
@@ -370,6 +371,7 @@ async fn response_for_owner_hash(
         let preview = if thumbnail {
             let key = thumb_cache_key(&path, size, &metadata);
             let cached = controller
+                .workspace
                 .image_previews
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -379,6 +381,7 @@ async fn response_for_owner_hash(
             } else {
                 let generated = super::image_preview::file_thumbnail(&file, format, size);
                 controller
+                    .workspace
                     .image_previews
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())

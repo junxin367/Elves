@@ -1018,7 +1018,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 
     impl Drop for TestController {
         fn drop(&mut self) {
-            if let Ok(mut live) = self.0.live.try_lock() {
+            if let Ok(mut live) = self.0.tunnel.live.try_lock() {
                 if let Some(handle) = live.handle.take() {
                     handle.shutdown();
                 }
@@ -1034,7 +1034,11 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         process: crate::codex_service::RunningService,
     ) -> (TestController, u16) {
         let controller = crate::HarnessController::new(directory.to_owned()).unwrap();
-        controller.harness.install_test_process(process).await;
+        controller
+            .engines
+            .harness
+            .install_test_process(process)
+            .await;
         let reservation = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = reservation.local_addr().unwrap().port();
         drop(reservation);
@@ -1051,7 +1055,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         .unwrap()
         .unwrap();
         {
-            let mut live = controller.live.lock().await;
+            let mut live = controller.tunnel.live.lock().await;
             live.settings = Some(settings.clone());
             live.handle = Some(handle);
             live.server = Some(server);
@@ -1059,6 +1063,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         }
         controller.publish_access_policy(&settings);
         controller
+            .tunnel
             .running
             .store(true, std::sync::atomic::Ordering::SeqCst);
         (TestController(controller), port)
@@ -1078,6 +1083,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         .await;
         assert!(
             controller
+                .engines
                 .harness
                 .enabled
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -1095,12 +1101,23 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             response.status().is_success(),
             "目录尚未就绪时网页仍须正常返回"
         );
-        assert!(!controller.harness.catalog.state.lock().await.loaded);
+        assert!(!controller.engines.harness.catalog.state.lock().await.loaded);
         std::fs::write(directory.path().join("continue-first"), "").unwrap();
         std::fs::write(directory.path().join("continue"), "").unwrap();
-        wait_until(async || controller.harness.catalog.state.lock().await.complete).await;
+        wait_until(async || {
+            controller
+                .engines
+                .harness
+                .catalog
+                .state
+                .lock()
+                .await
+                .complete
+        })
+        .await;
         let before = requests(directory.path()).len();
         let sidebar = controller
+            .engines
             .harness
             .call("sidebar", json!({}), None)
             .await
@@ -1121,8 +1138,13 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         controller
             .reconcile(crate::settings::RemoteAccessSettings::default())
             .await;
-        assert!(!controller.running.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!controller.harness.catalog.state.lock().await.loaded);
+        assert!(
+            !controller
+                .tunnel
+                .running
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(!controller.engines.harness.catalog.state.lock().await.loaded);
     }
 
     #[tokio::test]
@@ -1144,17 +1166,33 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             if fail_models {
                 std::fs::write(directory.path().join("continue-first"), "").unwrap();
                 std::fs::write(directory.path().join("continue"), "").unwrap();
-                wait_until(async || controller.harness.catalog.state.lock().await.complete).await;
+                wait_until(async || {
+                    controller
+                        .engines
+                        .harness
+                        .catalog
+                        .state
+                        .lock()
+                        .await
+                        .complete
+                })
+                .await;
             }
-            assert!(controller.live.lock().await.error.is_none());
+            assert!(controller.tunnel.live.lock().await.error.is_none());
             controller
                 .reconcile(crate::settings::RemoteAccessSettings::default())
                 .await;
-            assert!(!controller.running.load(std::sync::atomic::Ordering::SeqCst));
-            assert!(!controller.harness.catalog.state.lock().await.loaded);
+            assert!(
+                !controller
+                    .tunnel
+                    .running
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            );
+            assert!(!controller.engines.harness.catalog.state.lock().await.loaded);
             // 关闭远程监听撤销派发；Harness 可保留安全读取引擎，不能以读取失败代替调度关闭验证。
             assert!(
                 !controller
+                    .engines
                     .harness
                     .enabled
                     .load(std::sync::atomic::Ordering::Acquire)

@@ -39,7 +39,7 @@ impl HarnessController {
                         .as_ref()
                         .is_some_and(|ids| !ids.iter().any(|id| id == "codex:local")) =>
             {
-                let mut value = self.harness.folder_sidebar().await;
+                let mut value = self.engines.harness.folder_sidebar().await;
                 value["projectPreferencesWarning"] = json!(format!(
                     "Codex 项目目录暂不可用：{failure}。已保留 Harness 登记及本机已保存的项目。"
                 ));
@@ -50,7 +50,7 @@ impl HarnessController {
         instances::annotate_codex(&mut result);
         if is_sidebar {
             let projects = result["projects"].as_array().cloned().unwrap_or_default();
-            result["projects"] = json!(self.harness.merge_local_projects(projects).await);
+            result["projects"] = json!(self.engines.harness.merge_local_projects(projects).await);
         }
         if is_sidebar && let Some(ids) = &enabled_instances {
             self.merge_enabled_instances_sidebar(
@@ -64,14 +64,17 @@ impl HarnessController {
             // 用户要求默认仅启用 Codex；网页明确关闭 Claude 时不触发 WSL 原生会话发现。
             // 用户要求在正常列表刷新中只读发现指定 WSL 原生会话；不能复制其他服务登记文件或启动/恢复模型来“发现”。
             if lightweight_sidebar {
-                self.claude.merge_sidebar_lightweight(&mut result).await;
+                self.engines
+                    .claude
+                    .merge_sidebar_lightweight(&mut result)
+                    .await;
             } else {
-                if let Err(failure) = self.claude.discover(&result).await {
+                if let Err(failure) = self.engines.claude.discover(&result).await {
                     result["claudeDiscoveryError"] =
                         json!(format!("Claude 原生会话发现暂不可用：{failure}"));
                 }
                 // 两种后端共用同一项目目录；在同一服务目录中合并 Claude 会话。
-                self.claude.merge_sidebar(&mut result).await;
+                self.engines.claude.merge_sidebar(&mut result).await;
             }
         }
         Ok(result)
@@ -87,20 +90,26 @@ impl HarnessController {
         // 按实例筛选只改变返回列表；关闭实例不停止原生任务，也不删除会话。
         instances::filter_sidebar(result, ids);
         if lightweight_sidebar {
-            self.claude
+            self.engines
+                .claude
                 .merge_sidebar_instances_lightweight(result, Some(ids))
                 .await;
-            self.antigravity
+            self.engines
+                .antigravity
                 .merge_sidebar_instances_lightweight(result, Some(ids))
                 .await;
             return;
         }
         self.schedule_claude_sidebar_discovery(result, ids, authorization)
             .await;
-        self.claude.merge_sidebar_instances(result, Some(ids)).await;
+        self.engines
+            .claude
+            .merge_sidebar_instances(result, Some(ids))
+            .await;
         self.schedule_antigravity_sidebar_discovery(result, ids, authorization)
             .await;
-        self.antigravity
+        self.engines
+            .antigravity
             .merge_sidebar_instances(result, Some(ids))
             .await;
     }
@@ -122,7 +131,7 @@ impl HarnessController {
             for id in ids.iter().filter(|id| id.starts_with("claude:")) {
                 let outcome = async {
                     let config = self.claude_instance_config(id).await?;
-                    self.claude.discover_in(&config, result).await
+                    self.engines.claude.discover_in(&config, result).await
                 }
                 .await;
                 if let Err(failure) = outcome {
@@ -194,7 +203,7 @@ impl HarnessController {
                 let sidebar_snapshot = result.clone();
                 tokio::spawn(async move {
                     let _inflight_guard = inflight_guard;
-                    let before_fp = controller.claude.sidebar_revision_fingerprint();
+                    let before_fp = controller.engines.claude.sidebar_revision_fingerprint();
                     let outcomes =
                         futures_util::future::join_all(due_claude.into_iter().map(|id| {
                             let controller = controller.clone();
@@ -203,6 +212,7 @@ impl HarnessController {
                                 let outcome = async {
                                     let config = controller.claude_instance_config(&id).await?;
                                     controller
+                                        .engines
                                         .claude
                                         .discover_in_checked(&config, &sidebar_snapshot)
                                         .await
@@ -238,7 +248,7 @@ impl HarnessController {
                         }
                     }
                     if errors_changed
-                        || controller.claude.sidebar_revision_fingerprint() != before_fp
+                        || controller.engines.claude.sidebar_revision_fingerprint() != before_fp
                     {
                         controller.publish_event(json!({
                             "method": "remote/sidebarChanged",
@@ -261,12 +271,12 @@ impl HarnessController {
         // 再将环境配置解析与只读扫描一并下沉至后台批量任务，彻底消除冷启动阻塞与 TOCTOU 并发重入。
         let mut due_antigravity = Vec::new();
         for id in ids.iter().filter(|id| id.starts_with("antigravity:")) {
-            if self.antigravity.should_schedule_discovery(id).await
-                && let Some(guard) = self.antigravity.try_acquire_discovery_inflight(id)
+            if self.engines.antigravity.should_schedule_discovery(id).await
+                && let Some(guard) = self.engines.antigravity.try_acquire_discovery_inflight(id)
             {
                 due_antigravity.push((id.clone(), guard));
             }
-            if let Some(failure) = self.antigravity.last_discovery_error(id).await {
+            if let Some(failure) = self.engines.antigravity.last_discovery_error(id).await {
                 result["antigravityDiscoveryError"] =
                     json!(format!("Antigravity 实例发现暂不可用：{failure}"));
             }
@@ -286,7 +296,7 @@ impl HarnessController {
         &self,
         id: &str,
     ) -> anyhow::Result<claude::WslConfig> {
-        if let Ok(default) = self.claude.config()
+        if let Ok(default) = self.engines.claude.config()
             && id == default.instance_id()
         {
             return Ok(default);
@@ -306,10 +316,11 @@ impl HarnessController {
 
     /// 按共享设置中已启用的 Antigravity 实例执行一次启动期纯只读会话发现预热。
     pub(crate) async fn discover_enabled_antigravity_instances(&self) {
-        if self.closing.load(Ordering::Acquire) {
+        if self.tunnel.closing.load(Ordering::Acquire) {
             return;
         }
         let ids = self
+            .engines
             .shared_settings
             .enabled_antigravity_instance_ids()
             .await;
@@ -318,8 +329,12 @@ impl HarnessController {
         }
         let mut due = Vec::new();
         for id in ids {
-            if self.antigravity.should_schedule_discovery(&id).await
-                && let Some(guard) = self.antigravity.try_acquire_discovery_inflight(&id)
+            if self
+                .engines
+                .antigravity
+                .should_schedule_discovery(&id)
+                .await
+                && let Some(guard) = self.engines.antigravity.try_acquire_discovery_inflight(&id)
             {
                 due.push((id, guard));
             }
@@ -327,9 +342,9 @@ impl HarnessController {
         if due.is_empty() {
             return;
         }
-        let mut sidebar = self.harness.folder_sidebar().await;
+        let mut sidebar = self.engines.harness.folder_sidebar().await;
         let projects = sidebar["projects"].as_array().cloned().unwrap_or_default();
-        sidebar["projects"] = json!(self.harness.merge_local_projects(projects).await);
+        sidebar["projects"] = json!(self.engines.harness.merge_local_projects(projects).await);
         self.run_antigravity_discovery_batch(due, sidebar).await;
     }
 
@@ -340,13 +355,13 @@ impl HarnessController {
         items: Vec<(String, antigravity::DiscoveryInflightGuard)>,
         sidebar: Value,
     ) {
-        if items.is_empty() || self.closing.load(Ordering::Acquire) {
+        if items.is_empty() || self.tunnel.closing.load(Ordering::Acquire) {
             return;
         }
         let environments = preferences::detect(&self.state_dir, false).await;
         let catalog = instances::catalog(&environments);
         for (id, _inflight) in items {
-            if self.closing.load(Ordering::Acquire) {
+            if self.tunnel.closing.load(Ordering::Acquire) {
                 break;
             }
             let config = catalog
@@ -360,7 +375,8 @@ impl HarnessController {
                     executable: instance.executable.clone(),
                 });
             let Some(config) = config else {
-                self.antigravity
+                self.engines
+                    .antigravity
                     .record_discovery_error(
                         &id,
                         "所选 Antigravity 实例暂不可用或未检测到 agy CLI".into(),
@@ -369,6 +385,7 @@ impl HarnessController {
                 continue;
             };
             if let Err(error) = self
+                .engines
                 .antigravity
                 .discover_in_and_notify(&config, &sidebar)
                 .await
@@ -432,22 +449,26 @@ impl HarnessController {
         if action == "workspaceContext"
             && payload["threadId"].is_null()
             && let Some(id) = payload["projectId"].as_str()
-            && let Some(context) = self.harness.local_project_context(id).await
+            && let Some(context) = self.engines.harness.local_project_context(id).await
         {
             return Ok(context);
         }
         // 用户要求移除远程桌面注入路由：所有 Codex 读写都由服务管理，失败只保留原错误与回执，不换通道重发。
         #[cfg(test)]
-        if let Some(bridge) = self.test_backend.get() {
+        if let Some(bridge) = self.engines.test_backend.get() {
             return bridge.call_authorized(action, payload, authorization).await;
         }
         execution::Scope::service(
-            self.harness.audit.clone(),
+            self.engines.harness.audit.clone(),
             action,
             &payload,
             Some(authorization),
         )
-        .recorded(self.harness.call(action, payload, Some(authorization)))
+        .recorded(
+            self.engines
+                .harness
+                .call(action, payload, Some(authorization)),
+        )
         .await
     }
 }

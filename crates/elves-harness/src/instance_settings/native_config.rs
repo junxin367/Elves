@@ -830,6 +830,7 @@ pub(super) async fn settings_capabilities(
     {
         match state
             .controller
+            .engines
             .harness
             .settings_features(force_reload)
             .await

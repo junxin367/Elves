@@ -231,6 +231,7 @@ impl CodexHarness {
             {
                 let confirmed = controller
                     .auth
+                    .state
                     .lock()
                     .await
                     .receipts
