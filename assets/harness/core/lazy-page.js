@@ -16,8 +16,10 @@ const reachableDepPaths = new Set();
 // 通过 GET 预热校验整棵依赖子图全部可达后再 import()，防止离线/弱网下子模块污染浏览器 Module Map。
 export const SETTINGS_PAGE_PRELOAD_DEPS = Object.freeze([
   "/features/appearance/dialog.js",
+  "/features/settings/conversation-naming.js",
   "/features/settings/remote-settings.js",
   "/features/settings/instance-api-settings.js",
+  "/features/settings/instance-settings-cache.js",
   "/features/settings/instance-settings.js",
   "/features/settings/extension-matrix-model.js",
   "/features/settings/mcp-header-model.js",

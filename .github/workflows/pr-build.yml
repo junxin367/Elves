@@ -127,7 +127,7 @@ jobs:
       - name: Harness 回归与证据校验测试
         # 用户要求拆分后的前端测试并行执行：子文件命名 *.case.mjs 避免递归 *.test.mjs 默认发现双跑；
         # CI 使用带引号的 glob 交由 Node 22 原生展开 20 个子文件，确保 Windows pwsh 下多进程并行（不可与总入口 harness-ui-state.test.mjs 同传）；与 main-tests.yml 同步维护。
-        run: node --test scripts/harness-e2e-evidence.test.mjs scripts/harness-e2e-environment.test.mjs scripts/harness-e2e-receipt-driver.test.mjs "scripts/harness-ui-state/*.case.mjs" scripts/workspace-tabs.test.mjs scripts/harness-undeclared-names.test.mjs scripts/harness-test-infra.test.mjs scripts/windows-remote-titlebar.test.mjs scripts/windows-remote-cache.test.mjs scripts/session-model.test.mjs scripts/selected-thread-reconcile.test.mjs scripts/conversation-pane.test.mjs scripts/conversation-pane-dom.test.mjs scripts/conversation-pane-parity.test.mjs scripts/hidden-process.test.mjs
+        run: node --test scripts/harness-e2e-evidence.test.mjs scripts/harness-e2e-environment.test.mjs scripts/harness-e2e-receipt-driver.test.mjs "scripts/harness-ui-state/*.case.mjs" scripts/workspace-tabs.test.mjs scripts/harness-undeclared-names.test.mjs scripts/harness-test-infra.test.mjs scripts/harness-core-primitives.test.mjs scripts/sync-harness-preloads.test.mjs scripts/windows-remote-titlebar.test.mjs scripts/windows-remote-cache.test.mjs scripts/session-model.test.mjs scripts/selected-thread-reconcile.test.mjs scripts/conversation-pane.test.mjs scripts/conversation-pane-dom.test.mjs scripts/conversation-pane-parity.test.mjs scripts/hidden-process.test.mjs
 
       - name: Build release binaries
         # Harness 与独立代理管理器分别构建，elves-unpack 仅用于安装阶段解压载荷；不再生成或上传便携版。

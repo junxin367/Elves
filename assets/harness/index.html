@@ -11,12 +11,32 @@
   <link id="app-favicon" rel="icon" type="image/svg+xml" href="/icons/elves-logo.svg">
   <link rel="apple-touch-icon" href="/icons/elves-apple-touch-icon.png">
   <link rel="stylesheet" href="/style.css">
-  <link rel="modulepreload" href="/app.js">
-  <link rel="modulepreload" href="/attachments.js">
-  <link rel="modulepreload" href="/background-tasks.js">
-  <link rel="modulepreload" href="/subagent-views.js">
-  <link rel="modulepreload" href="/task-views.js">
-  <link rel="modulepreload" href="/channels.js">
+  <!-- @harness-modulepreload:start -->
+  <link rel="modulepreload" href="/ui/badge.js">
+  <link rel="modulepreload" href="/ui/button.js">
+  <link rel="modulepreload" href="/ui/clipboard.js">
+  <link rel="modulepreload" href="/ui/datetime.js">
+  <link rel="modulepreload" href="/ui/dialog.js">
+  <link rel="modulepreload" href="/ui/dom.js">
+  <link rel="modulepreload" href="/ui/file-icons.js">
+  <link rel="modulepreload" href="/ui/icons.js">
+  <link rel="modulepreload" href="/ui/image-zoom.js">
+  <link rel="modulepreload" href="/ui/input.js">
+  <link rel="modulepreload" href="/ui/media-menu.js">
+  <link rel="modulepreload" href="/ui/menu-parts.js">
+  <link rel="modulepreload" href="/ui/mobile-screen.js">
+  <link rel="modulepreload" href="/ui/motion.js">
+  <link rel="modulepreload" href="/ui/notice.js">
+  <link rel="modulepreload" href="/ui/popup.js">
+  <link rel="modulepreload" href="/ui/position.js">
+  <link rel="modulepreload" href="/ui/scroll-follow.js">
+  <link rel="modulepreload" href="/ui/segmented.js">
+  <link rel="modulepreload" href="/ui/select.js">
+  <link rel="modulepreload" href="/ui/state-block.js">
+  <link rel="modulepreload" href="/ui/switch.js">
+  <link rel="modulepreload" href="/ui/text-context-menu.js">
+  <link rel="modulepreload" href="/ui/tooltip.js">
+  <link rel="modulepreload" href="/core/action-guards.js">
   <link rel="modulepreload" href="/core/actions.js">
   <link rel="modulepreload" href="/core/lazy-page.js">
   <link rel="modulepreload" href="/core/overlay-coordinator.js">
@@ -25,10 +45,33 @@
   <link rel="modulepreload" href="/core/state.js">
   <link rel="modulepreload" href="/core/stores.js">
   <link rel="modulepreload" href="/core/util.js">
+  <link rel="modulepreload" href="/vendor/prosemirror.esm.js">
+  <link rel="modulepreload" href="/attachments.js">
+  <link rel="modulepreload" href="/background-tasks.js">
+  <link rel="modulepreload" href="/channels.js">
   <link rel="modulepreload" href="/diagnostics.js">
   <link rel="modulepreload" href="/display-labels.js">
   <link rel="modulepreload" href="/events-client.js">
+  <link rel="modulepreload" href="/file-preview.js">
+  <link rel="modulepreload" href="/file-reference.js">
   <link rel="modulepreload" href="/format.js">
+  <link rel="modulepreload" href="/local-inputs.js">
+  <link rel="modulepreload" href="/markdown.js">
+  <link rel="modulepreload" href="/message-actions.js">
+  <link rel="modulepreload" href="/permissions.js">
+  <link rel="modulepreload" href="/platform.js">
+  <link rel="modulepreload" href="/recovery-store.js">
+  <link rel="modulepreload" href="/session-files.js">
+  <link rel="modulepreload" href="/session-id-copy.js">
+  <link rel="modulepreload" href="/session-menu.js">
+  <link rel="modulepreload" href="/session-status.js">
+  <link rel="modulepreload" href="/session-tools.js">
+  <link rel="modulepreload" href="/sha256.js">
+  <link rel="modulepreload" href="/skill-path.js">
+  <link rel="modulepreload" href="/subagent-views.js">
+  <link rel="modulepreload" href="/task-views.js">
+  <link rel="modulepreload" href="/transfer-inputs.js">
+  <link rel="modulepreload" href="/workspace-preview.js">
   <link rel="modulepreload" href="/features/api.js">
   <link rel="modulepreload" href="/features/appearance/apply.js">
   <link rel="modulepreload" href="/features/appearance/theme-files.js">
@@ -37,7 +80,6 @@
   <link rel="modulepreload" href="/features/approval-requests.js">
   <link rel="modulepreload" href="/features/approval-state.js">
   <link rel="modulepreload" href="/features/approvals.js">
-  <link rel="modulepreload" href="/features/elicitation-form.js">
   <link rel="modulepreload" href="/features/claude-notices.js">
   <link rel="modulepreload" href="/features/composer/catalog-resource.js">
   <link rel="modulepreload" href="/features/composer/claude-usage.js">
@@ -52,6 +94,7 @@
   <link rel="modulepreload" href="/features/composer/metrics.js">
   <link rel="modulepreload" href="/features/composer/model-catalog.js">
   <link rel="modulepreload" href="/features/composer/model-choice.js">
+  <link rel="modulepreload" href="/features/composer/model-identity.js">
   <link rel="modulepreload" href="/features/composer/models.js">
   <link rel="modulepreload" href="/features/composer/new-chat-settings.js">
   <link rel="modulepreload" href="/features/composer/new-chat.js">
@@ -59,11 +102,11 @@
   <link rel="modulepreload" href="/features/composer/permissions.js">
   <link rel="modulepreload" href="/features/composer/prompt-edit-history.js">
   <link rel="modulepreload" href="/features/composer/prompt-editor.js">
-  <link rel="modulepreload" href="/features/composer/prosemirror-prompt.js">
   <link rel="modulepreload" href="/features/composer/prompt-optimization-state.js">
-  <link rel="modulepreload" href="/features/composer/selected-skills.js">
+  <link rel="modulepreload" href="/features/composer/prosemirror-prompt.js">
   <link rel="modulepreload" href="/features/composer/scheduled-message.js">
   <link rel="modulepreload" href="/features/composer/scheduled-state.js">
+  <link rel="modulepreload" href="/features/composer/selected-skills.js">
   <link rel="modulepreload" href="/features/composer/send-state.js">
   <link rel="modulepreload" href="/features/composer/send-timing.js">
   <link rel="modulepreload" href="/features/composer/session-aux-controller.js">
@@ -80,31 +123,32 @@
   <link rel="modulepreload" href="/features/conversation/events.js">
   <link rel="modulepreload" href="/features/conversation/fork.js">
   <link rel="modulepreload" href="/features/conversation/history-state.js">
-  <link rel="modulepreload" href="/features/conversation/task-plan-scroll.js">
   <link rel="modulepreload" href="/features/conversation/history-view.js">
   <link rel="modulepreload" href="/features/conversation/history.js">
   <link rel="modulepreload" href="/features/conversation/live-ingest.js">
   <link rel="modulepreload" href="/features/conversation/live-store.js">
   <link rel="modulepreload" href="/features/conversation/pending-state.js">
   <link rel="modulepreload" href="/features/conversation/pending-store.js">
+  <link rel="modulepreload" href="/features/conversation/pending.js">
   <link rel="modulepreload" href="/features/conversation/receipt-context.js">
   <link rel="modulepreload" href="/features/conversation/receipt-registry.js">
-  <link rel="modulepreload" href="/features/conversation/pending.js">
   <link rel="modulepreload" href="/features/conversation/selection-state.js">
   <link rel="modulepreload" href="/features/conversation/selection.js">
   <link rel="modulepreload" href="/features/conversation/session-model.js">
   <link rel="modulepreload" href="/features/conversation/session-reader.js">
   <link rel="modulepreload" href="/features/conversation/stream-pacer.js">
+  <link rel="modulepreload" href="/features/conversation/task-plan-scroll.js">
   <link rel="modulepreload" href="/features/conversation/transcript-events.js">
   <link rel="modulepreload" href="/features/conversation/transcript.js">
   <link rel="modulepreload" href="/features/conversation/turn-error.js">
+  <link rel="modulepreload" href="/features/elicitation-form.js">
   <link rel="modulepreload" href="/features/global-input.js">
   <link rel="modulepreload" href="/features/goal/composer-submission.js">
   <link rel="modulepreload" href="/features/goal/composer.js">
   <link rel="modulepreload" href="/features/goal/state.js">
   <link rel="modulepreload" href="/features/goal/status.js">
-  <link rel="modulepreload" href="/file-reference.js">
   <link rel="modulepreload" href="/features/local-files.js">
+  <link rel="modulepreload" href="/features/main-navigation.js">
   <link rel="modulepreload" href="/features/messages/activity-state.js">
   <link rel="modulepreload" href="/features/messages/activity.js">
   <link rel="modulepreload" href="/features/messages/edited-files.js">
@@ -130,7 +174,6 @@
   <link rel="modulepreload" href="/features/quotes/toolbar.js">
   <link rel="modulepreload" href="/features/session/action-capabilities.js">
   <link rel="modulepreload" href="/features/session/capabilities.js">
-  <link rel="modulepreload" href="/features/session/open-in.js">
   <link rel="modulepreload" href="/features/session/connection-state.js">
   <link rel="modulepreload" href="/features/session/connection.js">
   <link rel="modulepreload" href="/features/session/instance-catalog.js">
@@ -138,22 +181,17 @@
   <link rel="modulepreload" href="/features/session/lifecycle.js">
   <link rel="modulepreload" href="/features/session/login.js">
   <link rel="modulepreload" href="/features/session/native-projects.js">
+  <link rel="modulepreload" href="/features/session/open-in.js">
   <link rel="modulepreload" href="/features/session/page-lifecycle.js">
   <link rel="modulepreload" href="/features/session/related-state.js">
   <link rel="modulepreload" href="/features/session/related.js">
   <link rel="modulepreload" href="/features/session/side-panel.js">
   <link rel="modulepreload" href="/features/session/thread-cache.js">
   <link rel="modulepreload" href="/features/session/thread-display.js">
-  <link rel="modulepreload" href="/features/settings/instance-settings-cache.js">
   <link rel="modulepreload" href="/features/settings/shared-state.js">
   <link rel="modulepreload" href="/features/settings/shared.js">
-  <link rel="modulepreload" href="/features/settings/conversation-naming.js">
-  <link rel="modulepreload" href="/features/composer/model-identity.js">
-  <link rel="modulepreload" href="/local-inputs.js">
-  <link rel="modulepreload" href="/transfer-inputs.js">
   <link rel="modulepreload" href="/features/shell-state.js">
   <link rel="modulepreload" href="/features/shell.js">
-  <link rel="modulepreload" href="/features/main-navigation.js">
   <link rel="modulepreload" href="/features/sidebar/actions.js">
   <link rel="modulepreload" href="/features/sidebar/deletion-state.js">
   <link rel="modulepreload" href="/features/sidebar/filters.js">
@@ -162,45 +200,7 @@
   <link rel="modulepreload" href="/features/sidebar/search-auto-close.js">
   <link rel="modulepreload" href="/features/sidebar/selected-thread-reconcile.js">
   <link rel="modulepreload" href="/features/sidebar/thread-deletion.js">
-  <link rel="modulepreload" href="/markdown.js">
-  <link rel="modulepreload" href="/message-actions.js">
-  <link rel="modulepreload" href="/permissions.js">
-  <link rel="modulepreload" href="/platform.js">
-  <link rel="modulepreload" href="/recovery-store.js">
-  <link rel="modulepreload" href="/session-files.js">
-  <link rel="modulepreload" href="/file-preview.js">
-  <link rel="modulepreload" href="/session-id-copy.js">
-  <link rel="modulepreload" href="/session-menu.js">
-  <link rel="modulepreload" href="/session-status.js">
-  <link rel="modulepreload" href="/session-tools.js">
-  <link rel="modulepreload" href="/sha256.js">
-  <link rel="modulepreload" href="/skill-path.js">
-  <link rel="modulepreload" href="/vendor/prosemirror.esm.js">
-  <link rel="modulepreload" href="/ui/badge.js">
-  <link rel="modulepreload" href="/ui/button.js">
-  <link rel="modulepreload" href="/ui/clipboard.js">
-  <link rel="modulepreload" href="/ui/datetime.js">
-  <link rel="modulepreload" href="/ui/dialog.js">
-  <link rel="modulepreload" href="/ui/dom.js">
-  <link rel="modulepreload" href="/ui/file-icons.js">
-  <link rel="modulepreload" href="/ui/icons.js">
-  <link rel="modulepreload" href="/ui/input.js">
-  <link rel="modulepreload" href="/ui/media-menu.js">
-  <link rel="modulepreload" href="/ui/image-zoom.js">
-  <link rel="modulepreload" href="/ui/menu-parts.js">
-  <link rel="modulepreload" href="/ui/motion.js">
-  <link rel="modulepreload" href="/ui/mobile-screen.js">
-  <link rel="modulepreload" href="/ui/notice.js">
-  <link rel="modulepreload" href="/ui/popup.js">
-  <link rel="modulepreload" href="/ui/position.js">
-  <link rel="modulepreload" href="/ui/scroll-follow.js">
-  <link rel="modulepreload" href="/ui/segmented.js">
-  <link rel="modulepreload" href="/ui/select.js">
-  <link rel="modulepreload" href="/ui/state-block.js">
-  <link rel="modulepreload" href="/ui/switch.js">
-  <link rel="modulepreload" href="/ui/text-context-menu.js">
-  <link rel="modulepreload" href="/ui/tooltip.js">
-  <link rel="modulepreload" href="/workspace-preview.js">
+  <!-- @harness-modulepreload:end -->
   <script type="module" src="/pwa.js"></script>
   <script type="module" src="/app.js"></script>
 </head>

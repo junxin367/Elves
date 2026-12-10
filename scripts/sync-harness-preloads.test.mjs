@@ -1,0 +1,187 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { spawnHiddenSync } from "./hidden-process.mjs";
+import {
+  MODULEPRELOAD_END_MARKER,
+  MODULEPRELOAD_START_MARKER,
+  computeFirstScreenPreloads,
+  syncHarnessPreloads,
+} from "./sync-harness-preloads.mjs";
+
+const repoRoot = resolve(import.meta.dirname, "..");
+const syncScriptPath = resolve(import.meta.dirname, "sync-harness-preloads.mjs");
+
+async function writeFixtureFile(root, relPath, content) {
+  const fullPath = join(root, relPath);
+  await mkdir(resolve(fullPath, ".."), { recursive: true });
+  await writeFile(fullPath, content, "utf8");
+}
+
+test("当前仓库执行 sync-harness-preloads --check 返回 0 差异且排除入口与延迟模块", async () => {
+  const result = await syncHarnessPreloads(repoRoot, { write: false });
+  assert.equal(result.ok, true, `当前仓库 modulepreload 应完全同步，实际错误：${result.errors.join("; ")}`);
+  assert.deepEqual(result.missing, []);
+  assert.deepEqual(result.extra, []);
+  assert.deepEqual(result.duplicates, []);
+  assert.deepEqual(result.stray, []);
+  assert.equal(result.orderOrFormatMismatch, false);
+  assert.ok(result.closureCount > 100);
+  assert.equal(result.preloadCount, result.closureCount - result.scripts.length);
+  assert.ok(result.closureBytes > result.preloadBytes && result.preloadBytes > 0);
+  assert.equal(result.preloads.includes("app.js"), false, "入口 app.js 自身不应出现在 modulepreload 中");
+  assert.equal(result.preloads.includes("pwa.js"), false, "已由 <script type=\"module\"> 加载的 pwa.js 不应重复预加载");
+  assert.equal(
+    result.preloads.includes("features/appearance/dialog.js"),
+    false,
+    "动态导入的设置页入口不应进入首屏 modulepreload"
+  );
+  assert.equal(
+    result.preloads.includes("features/settings/conversation-naming.js"),
+    false,
+    "解耦后的会话命名设置模块不应进入首屏 modulepreload"
+  );
+  assert.equal(
+    result.preloads.includes("features/settings/instance-settings-cache.js"),
+    false,
+    "解耦后的实例设置缓存模块不应进入首屏 modulepreload"
+  );
+
+  const cli = spawnHiddenSync(process.execPath, [syncScriptPath, "--check"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  assert.equal(cli.status, 0, `CLI --check 应返回 0，stderr=${cli.stderr}`);
+  assert.match(cli.stdout, /Harness modulepreload 检查通过/);
+  assert.match(cli.stdout, /KiB/);
+});
+
+test("临时目录迷你项目：--check 捕获缺失/陈旧/游离 preload，--write 幂等重写且不误预加载动态 import() 模块", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-sync-preloads-"));
+  try {
+    const assetRoot = join(tempRoot, "assets/harness");
+    await writeFixtureFile(assetRoot, "pwa.js", "export const pwaReady = true;\n");
+    await writeFixtureFile(assetRoot, "ui/btn.js", "export const makeBtn = () => 'btn';\n");
+    await writeFixtureFile(
+      assetRoot,
+      "core/state.js",
+      'import { makeBtn } from "../ui/btn.js";\nexport const state = { btn: makeBtn() };\n'
+    );
+    await writeFixtureFile(
+      assetRoot,
+      "features/lazy-only-dep.js",
+      "export const lazyHelper = () => 'lazy';\n"
+    );
+    await writeFixtureFile(
+      assetRoot,
+      "features/lazy-dialog.js",
+      'import { lazyHelper } from "./lazy-only-dep.js";\nexport const openDialog = () => lazyHelper();\n'
+    );
+    await writeFixtureFile(
+      assetRoot,
+      "features/main.js",
+      'import { state } from "../core/state.js";\nexport function boot() { return [state, () => import("./lazy-dialog.js")]; }\n'
+    );
+    await writeFixtureFile(
+      assetRoot,
+      "app.js",
+      'import { pwaReady } from "./pwa.js";\nimport { boot } from "./features/main.js";\nexport const started = [pwaReady, boot()];\n'
+    );
+    await writeFixtureFile(assetRoot, "stale.js", "export const unused = 1;\n");
+
+    const dirtyHtml = [
+      "<!doctype html>",
+      "<html>",
+      "<head>",
+      '  <link rel="modulepreload" href="/ui/btn.js">',
+      `  ${MODULEPRELOAD_START_MARKER}`,
+      '  <link rel="modulepreload" href="/app.js">',
+      '  <link rel="modulepreload" href="/stale.js">',
+      '  <link rel="modulepreload" href="/features/lazy-dialog.js">',
+      `  ${MODULEPRELOAD_END_MARKER}`,
+      '  <script type="module" src="/pwa.js"></script>',
+      '  <script type="module" src="/app.js"></script>',
+      "</head>",
+      "<body></body>",
+      "</html>",
+      "",
+    ].join("\n");
+    await writeFixtureFile(assetRoot, "index.html", dirtyHtml);
+
+    // 1. computeFirstScreenPreloads 统计校验：排除 app.js、pwa.js 及动态 import() 闭包
+    const computed = await computeFirstScreenPreloads(assetRoot);
+    assert.deepEqual(computed.preloads, ["ui/btn.js", "core/state.js", "features/main.js"]);
+    assert.equal(computed.closureCount, 5);
+    assert.equal(computed.preloadCount, 3);
+    assert.ok(computed.closureBytes > computed.preloadBytes);
+
+    // 2. --check 精确捕获缺失、多余、游离条目
+    const checkBefore = await syncHarnessPreloads(tempRoot, { write: false });
+    assert.equal(checkBefore.ok, false);
+    assert.deepEqual(checkBefore.missing, ["ui/btn.js", "core/state.js", "features/main.js"]);
+    assert.deepEqual(checkBefore.extra, ["app.js", "stale.js", "features/lazy-dialog.js"]);
+    assert.deepEqual(checkBefore.stray, ["ui/btn.js"]);
+
+    const cliCheckFail = spawnHiddenSync(process.execPath, [syncScriptPath, "--check", "--root", tempRoot], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    assert.equal(cliCheckFail.status, 1, "存在失配时 CLI --check 应返回非零退出码");
+    assert.match(cliCheckFail.stderr, /\/core\/state\.js/);
+    assert.match(cliCheckFail.stderr, /\/stale\.js/);
+    assert.match(cliCheckFail.stderr, /sync-harness-preloads\.mjs --write/);
+
+    // 3. --write 重写后内容规范且不包含入口/陈旧/动态模块
+    const writeFirst = await syncHarnessPreloads(tempRoot, { write: true });
+    assert.equal(writeFirst.ok, true);
+    assert.equal(writeFirst.changed, true);
+
+    const htmlAfterFirstWrite = await readFile(join(assetRoot, "index.html"), "utf8");
+    assert.match(htmlAfterFirstWrite, /<!-- @harness-modulepreload:start -->\n  <link rel="modulepreload" href="\/ui\/btn\.js">\n  <link rel="modulepreload" href="\/core\/state\.js">\n  <link rel="modulepreload" href="\/features\/main\.js">\n  <!-- @harness-modulepreload:end -->/);
+    assert.doesNotMatch(htmlAfterFirstWrite, /href="\/app\.js"/);
+    assert.doesNotMatch(htmlAfterFirstWrite, /href="\/pwa\.js"/);
+    assert.doesNotMatch(htmlAfterFirstWrite, /href="\/stale\.js"/);
+    assert.doesNotMatch(htmlAfterFirstWrite, /href="\/features\/lazy-dialog\.js"/);
+    assert.doesNotMatch(htmlAfterFirstWrite, /href="\/features\/lazy-only-dep\.js"/);
+
+    // 4. 再次 --write 严格幂等（无改写），且 --check（API 与 CLI）均通过
+    const writeSecond = await syncHarnessPreloads(tempRoot, { write: true });
+    assert.equal(writeSecond.ok, true);
+    assert.equal(writeSecond.changed, false);
+    assert.equal(await readFile(join(assetRoot, "index.html"), "utf8"), htmlAfterFirstWrite);
+
+    const checkAfter = await syncHarnessPreloads(tempRoot, { write: false });
+    assert.equal(checkAfter.ok, true);
+    assert.deepEqual(checkAfter.errors, []);
+
+    const cliCheckPass = spawnHiddenSync(process.execPath, [syncScriptPath, "--check", "--root", tempRoot], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    assert.equal(cliCheckPass.status, 0, `重写后 CLI --check 应通过，stderr=${cliCheckPass.stderr}`);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("缺少起止注释标记时 --check 与 --write 均安全报错且不改写 index.html", async () => {
+  const tempAssetRoot = await mkdtemp(join(tmpdir(), "elves-sync-preloads-nomarker-"));
+  try {
+    const rawHtml = '<!doctype html><html><head><script type="module" src="/app.js"></script></head></html>\n';
+    await writeFixtureFile(tempAssetRoot, "app.js", "export const ok = true;\n");
+    await writeFixtureFile(tempAssetRoot, "index.html", rawHtml);
+
+    const checkResult = await syncHarnessPreloads(tempAssetRoot, { write: false });
+    assert.equal(checkResult.ok, false);
+    assert.match(checkResult.errors[0], /@harness-modulepreload:start/);
+
+    const writeResult = await syncHarnessPreloads(tempAssetRoot, { write: true });
+    assert.equal(writeResult.ok, false);
+    assert.equal(writeResult.changed, false);
+    assert.equal(await readFile(join(tempAssetRoot, "index.html"), "utf8"), rawHtml);
+  } finally {
+    await rm(tempAssetRoot, { recursive: true, force: true });
+  }
+});

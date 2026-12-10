@@ -8,24 +8,12 @@ import { listHarnessUiResources, harnessResourceContentTypes, separatelyServedRe
 import { checkTestHygiene } from "./harness-test-hygiene.mjs";
 import { analyzeHarnessModules, loadTypeScript } from "./harness-undeclared-names.mjs";
 import { spawnHiddenSync } from "./hidden-process.mjs";
+import { extractLocalImports, syncHarnessPreloads } from "./sync-harness-preloads.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const assetRoot = resolve(root, "assets/harness");
 
-function localImports(source, { dynamic = true } = {}) {
-  const imports = new Set();
-  const patterns = [
-    /\bfrom\s*["']([^"']+)["']/g,
-    /\bimport\s*["']([^"']+)["']/g,
-    ...(dynamic ? [/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g] : [])
-  ];
-  for (const pattern of patterns) {
-    for (const match of source.matchAll(pattern)) {
-      if (match[1].startsWith(".")) imports.add(match[1]);
-    }
-  }
-  return imports;
-}
+const localImports = extractLocalImports;
 
 // 模块分层：ui 为通用组件，不依赖会话业务；core 为跨领域状态与基础设施，不依赖功能模块；
 // features 为业务功能模块；app.js 为入口。根目录的既有独立模块不得反向依赖上述分层。
@@ -258,22 +246,14 @@ if (linkCheck.status !== 0) {
   }
 }
 
-// 入口的静态依赖须全部在 index.html 中预加载，避免首屏逐层发现模块；动态导入的可选模块不预加载。
-const html = await readFile(resolve(assetRoot, "index.html"), "utf8");
-const scripts = new Set([...html.matchAll(/<script type="module" src="\/([^"]+)"><\/script>/g)].map(match => match[1]));
-const preloads = new Set([...html.matchAll(/<link rel="modulepreload" href="\/([^"]+)">/g)].map(match => match[1]));
-const closure = new Set();
-(function visit(file) {
-  if (closure.has(file) || !sources.has(file)) return;
-  closure.add(file);
-  for (const specifier of localImports(sources.get(file), { dynamic: false }))
-    visit(posix.normalize(posix.join(posix.dirname(file), specifier)));
-})("app.js");
-for (const file of [...closure].sort()) {
-  if (!scripts.has(file) && !preloads.has(file)) errors.push(`index.html 缺少入口静态依赖的预加载：/${file}`);
-}
-for (const file of preloads) {
-  if (!closure.has(file)) errors.push(`index.html 预加载了入口不再静态依赖的模块：/${file}`);
+// 入口的静态依赖须全部在 index.html 中预加载，避免首屏逐层发现模块；动态导入的可选模块与入口脚本自身不预加载。
+// 与 scripts/sync-harness-preloads.mjs 共用同一静态闭包与标记区校验逻辑，失配时直接提示一键同步命令（ARCH-007）。
+const preloadSync = await syncHarnessPreloads(root, { write: false });
+const closure = new Set(preloadSync.closure);
+if (!preloadSync.ok) {
+  for (const msg of preloadSync.errors) {
+    errors.push(`${msg}（请运行 node scripts/sync-harness-preloads.mjs --write 一键修复）`);
+  }
 }
 
 // 校验延迟按需模块依赖闭包：

@@ -4,7 +4,6 @@
 import { handleRemoteChannelEvent } from "../../channels.js";
 import { receiveDiagnosticRequest } from "../../diagnostics.js";
 import { notice } from "../../ui/notice.js";
-import { receiveConversationNaming } from "../settings/conversation-naming.js";
 import {
   loadSidebar, receiveSharedSettings, renderSidebar, requireAuthentication, resolvePending
 } from "../../core/actions.js";
@@ -284,7 +283,11 @@ export function receive(event) {
     return;
   }
   if (event.method === "remote/conversationNaming") {
-    receiveConversationNaming(rawParams);
+    // 用户要求自动命名静默更新，仅当用户从重命名弹窗主动触发（manual: true）立即失败时提示一次；
+    // 此 3 行逻辑直接内联，避免为了这句 Toast 把设置页独占模块 conversation-naming.js 与 instance-settings-cache.js 拉入首屏静态闭包（ARCH-007）。
+    if (rawParams?.manual === true && ["failed", "unknown"].includes(rawParams?.state)) {
+      notice(rawParams.message || "重新生成标题未完成，请检查会话命名设置。", true);
+    }
     if (rawParams.state === "completed") {
       scheduleSidebarRefresh();
       if (typeof rawParams.threadId === "string") {
