@@ -23,6 +23,7 @@ import {
   validateMcpDraft,
 } from "../assets/harness/features/settings/mcp-header-model.js";
 import { openMcpEditModal, openMcpImportModal, openMcpPreviewModal } from "../assets/harness/features/settings/mcp-modals.js";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
 
 const LOCAL_3 = [
   { id: "codex:local", backend: "codex", name: "Codex", distribution: "", isWsl: false, available: true },
@@ -356,13 +357,26 @@ test("MCP 环境分组 WSL 企鹅图标统一复用原生 wslIcon 且不染成�
   assert.match(mcpSource, /nativePngIconData\(session\?\.wslIcon\)/);
   assert.equal((mcpSource.match(/\.append\(renderEnvGroupIcon\(group\)\)/g) || []).length, 2, "桌面表头与移动端分组应同时复用原生 WSL 图标渲染");
 
-  const css = fs.readFileSync(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  const desktopWslRule = css.match(/\.mcp-group-pill\[data-env=wsl\]\{[^}]*\}/)?.[0] || "";
-  const mobileWslRule = css.match(/\.mcp-mobile-env-glyph\[data-env=wsl\]\{[^}]*\}/)?.[0] || "";
-  assert.ok(desktopWslRule && !desktopWslRule.includes("--info"), "桌面 WSL 分组条不得使用蓝色 var(--info)");
-  assert.ok(mobileWslRule && !mobileWslRule.includes("--info"), "移动端 WSL 分组图标不得使用蓝色 var(--info)");
-  assert.match(css, /\.mcp-group-pill>\.ui-icon,\.mcp-group-pill>\.mcp-env-native-icon\{width:12px;height:12px/);
-  assert.match(css, /\.mcp-mobile-env-glyph>\.ui-icon,\.mcp-mobile-env-glyph>\.mcp-env-native-icon\{width:12px;height:12px/);
+  const css = loadHarnessCss();
+  const desktopWslDecls = css.getDeclarationEntries(".mcp-group-pill[data-env=wsl]");
+  const mobileWslDecls = css.getDeclarationEntries(".mcp-mobile-env-glyph[data-env=wsl]");
+  assert.ok(
+    desktopWslDecls.length > 0 && desktopWslDecls.every(d => !d.value.includes("--info")),
+    "桌面 WSL 分组条不得使用蓝色 var(--info)"
+  );
+  assert.ok(
+    mobileWslDecls.length > 0 && mobileWslDecls.every(d => !d.value.includes("--info")),
+    "移动端 WSL 分组图标不得使用蓝色 var(--info)"
+  );
+  for (const sel of [
+    ".mcp-group-pill > .ui-icon",
+    ".mcp-group-pill > .mcp-env-native-icon",
+    ".mcp-mobile-env-glyph > .ui-icon",
+    ".mcp-mobile-env-glyph > .mcp-env-native-icon",
+  ]) {
+    assert.equal(css.getDeclarationValue(sel, "width"), "12px", `${sel} 宽度应为 12px`);
+    assert.equal(css.getDeclarationValue(sel, "height"), "12px", `${sel} 高度应为 12px`);
+  }
 });
 
 test("Claude 实例图标采用官方满幅 12 瓣星芒实心填充，与 Codex、Antigravity 视觉体量对齐", async () => {

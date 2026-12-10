@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { installSessionActiveAnimationSync, syncSessionActiveAnimations } from "../assets/harness/ui/icons.js";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { loadHarnessAppSource } from "./harness-source.mjs";
 import { spawnHidden } from "./hidden-process.mjs";
 
@@ -128,11 +129,11 @@ test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画�
   assert.equal(docGetAnimationsCalls, 0, "精准节点同步不得触发全文档 doc.getAnimations()");
 
   // 5) 入口与生命周期显式联动契约
-  const [appJs, styleCss, pageLifecycleJs] = await Promise.all([
+  const [appJs, pageLifecycleJs] = await Promise.all([
     readFile(path.join(HARNESS_ROOT, "app.js"), "utf8"),
-    readFile(path.join(HARNESS_ROOT, "style.css"), "utf8"),
     readFile(path.join(HARNESS_ROOT, "features", "session", "page-lifecycle.js"), "utf8"),
   ]);
+  const css = loadHarnessCss();
   assert.match(appJs, /import\s*\{\s*installSessionActiveAnimationSync\s*\}\s*from\s*"\.\/ui\/icons\.js"/);
   assert.match(appJs, /installSessionActiveAnimationSync\(\);/);
   assert.match(pageLifecycleJs, /import\s*\{\s*syncSessionActiveAnimations\s*\}\s*from\s*"\.\.\/\.\.\/ui\/icons\.js"/);
@@ -142,9 +143,17 @@ test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画�
     /const syncPageHiddenAttribute[\s\S]*?flushDeferredSidebarRender\(\)[\s\S]*?syncSessionActiveAnimations\(\)/,
     "syncPageHiddenAttribute 解除隐藏态后须先补齐延后的侧栏 DOM 渲染，再同步重对齐星轨彗星"
   );
-  assert.match(styleCss, /@keyframes session-active-orbit\{/);
-  assert.match(styleCss, /@keyframes session-active-halo\{/);
-  assert.match(styleCss, /:root\[data-page-hidden="true"\][^{]*\{animation-play-state:paused!important\}/);
+  assert.ok(css.getKeyframes("session-active-orbit").length > 0, "须定义 @keyframes session-active-orbit");
+  assert.ok(css.getKeyframes("session-active-halo").length > 0, "须定义 @keyframes session-active-halo");
+  assert.ok(
+    css.hasDeclaration(
+      sel => sel.startsWith(':root[data-page-hidden="true"]'),
+      "animation-play-state",
+      "paused",
+      { important: true }
+    ),
+    ':root[data-page-hidden="true"] 须声明 animation-play-state: paused !important'
+  );
 });
 
 test("隐藏态 renderSidebar 仅更新过滤与托盘未读角标、跳过 DOM 重排，回前台经 flushDeferredSidebarRender 补绘", async () => {

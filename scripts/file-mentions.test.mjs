@@ -30,6 +30,7 @@ import {
 } from "../assets/harness/features/composer/composer-rules.js";
 import { createMarkdownRenderer } from "../assets/harness/markdown-renderer.js";
 import { appearanceContrastRatio, appearanceThemeColors, mixColor } from "../assets/harness/features/appearance/theme.js";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const assetRoot = path.join(rootDir, "assets/harness");
@@ -215,13 +216,12 @@ test("[行内 @文件提及] 主题对比度：--file-mention-text 浅/深色对
 });
 
 test("[行内 @文件提及] 6 处 /api/workspace/mention-search 端点与样式同款契约校验", async () => {
-  const [httpApiRs, channelsRs, channelsJs, devHarness, androidOrigin, styleCss] = await Promise.all([
+  const [httpApiRs, channelsRs, channelsJs, devHarness, androidOrigin] = await Promise.all([
     readFile(path.join(rootDir, "crates/elves-harness/src/http_api.rs"), "utf8"),
     readFile(path.join(rootDir, "crates/elves-harness/src/channels.rs"), "utf8"),
     readFile(path.join(assetRoot, "channels.js"), "utf8"),
     readFile(path.join(rootDir, "scripts/dev-harness.mjs"), "utf8"),
-    readFile(path.join(rootDir, "apps/elves-android/app/src/main/java/com/junxin367/elves/ServiceOrigin.java"), "utf8"),
-    readFile(path.join(assetRoot, "style.css"), "utf8")
+    readFile(path.join(rootDir, "apps/elves-android/app/src/main/java/com/junxin367/elves/ServiceOrigin.java"), "utf8")
   ]);
   for (const [name, content] of [
     ["http_api.rs", httpApiRs],
@@ -232,8 +232,14 @@ test("[行内 @文件提及] 6 处 /api/workspace/mention-search 端点与样式
   ]) {
     assert.match(content, /\/api\/workspace\/mention-search/, `${name} 必须同步登记 /api/workspace/mention-search`);
   }
-  assert.match(styleCss, /@property --file-mention-text/, "style.css 须声明 --file-mention-text @property");
-  assert.match(styleCss, /\.inline-file,[\s\S]*\.message-file-mention/, "编辑区与气泡文件芯片须共享同款方案 A 青绿无底框样式");
+  const css = loadHarnessCss();
+  assert.ok(css.getProperties("--file-mention-text").length > 0, "样式表须声明 --file-mention-text @property");
+  const sharedMentionRules = css.findRules(
+    (_sel, rule) => rule.normalizedSelectors.includes(".inline-file")
+      && rule.normalizedSelectors.includes(".message-file-mention"),
+    { media: null }
+  );
+  assert.ok(sharedMentionRules.length > 0, "编辑区与气泡文件芯片须共享同款方案 A 青绿无底框样式");
 });
 
 test("[行内 @文件提及] 第 1 轮审查回归：停顿字符、未闭合引号、4空格缩进、转义引号/星号、目录类型校正与 _order 保序", async () => {

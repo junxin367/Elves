@@ -17,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { spawnHidden } from "./hidden-process.mjs";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { marked, Marked, Renderer } from "../assets/harness/vendor/marked.esm.js";
 import { createMarkdownRenderer } from "../assets/harness/markdown-renderer.js";
 import {
@@ -328,13 +329,14 @@ test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & anti
 });
 
 test("[OPT-011 布局契约] 方案 B：图片/文件附件在引用胶囊上方，去除内部分隔线", async () => {
-  const [composerSrc, styleCss] = await Promise.all([
-    readFile(path.join(assetRoot, "features/composer/session-composer.js"), "utf8"),
-    readFile(path.join(assetRoot, "style.css"), "utf8")
-  ]);
+  const composerSrc = await readFile(path.join(assetRoot, "features/composer/session-composer.js"), "utf8");
+  const css = loadHarnessCss();
   assert.match(composerSrc, /if\s*\(attachments\.root\)\s*quotesBar\.before\(attachments\.root\);/, "图片/文件附件容器必须位于引用胶囊栏上方");
   assert.match(composerSrc, /quotesBar\.after\(attachmentNote\);/, "附件提示行应位于引用胶囊栏下方与正文上方");
-  assert.match(styleCss, /\.composer-context-bar\{[^}]*padding:0;margin:0 0 8px;border-bottom:0;/, "引用胶囊栏应按方案 B 去除底分隔线并保持 8px 下留白");
+  const barDecls = css.getDeclarations(".composer-context-bar", { media: null });
+  assert.equal(barDecls.get("padding"), "0", "引用胶囊栏应按方案 B 设为 padding:0");
+  assert.equal(barDecls.get("margin"), "0 0 8px", "引用胶囊栏应按方案 B 保持 8px 下留白");
+  assert.equal(barDecls.get("border-bottom"), "0", "引用胶囊栏应按方案 B 去除底分隔线");
 });
 
 test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /gooal 口径、引用冲突优先展示与 handlePromptKeydown 快捷键分工", async () => {
@@ -1917,20 +1919,67 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
 });
 
 test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致、桌面 200px/220px 且手机 140px、不展示来源角色描述", async () => {
-  const css = await readFile(path.join(repoRoot, "assets/harness/style.css"), "utf8");
+  const css = loadHarnessCss();
   const renderSrc = await readFile(path.join(repoRoot, "assets/harness/features/quotes/render.js"), "utf8");
-  assert.match(css, /\.composer-context-bar\{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;min-width:0;max-width:100%;overflow-x:auto;overflow-y:hidden;/);
-  assert.match(css, /\.quote-pill\{display:inline-flex;align-items:center;flex:0 0 auto;max-width:min\(100%,220px\)/);
-  assert.match(css, /\.quote-clear-all\{[^}]*white-space:nowrap;/);
-  assert.match(css, /\.message-quotes-bar\.is-single\{max-width:min\(100%,200px\)\}/);
-  assert.match(css, /\.message-quote-line,\.message-quote-chip\{[^}]*max-width:min\(100%,200px\)[^}]*min-height:28px;padding:4px 8px;border:1px solid var\(--line\);border-radius:8px;background:color-mix\(in srgb,var\(--text\) 4%,var\(--composer-bg\)\)/);
-  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*?\.quote-pill,\.message-quotes-bar\.is-single,\.message-quote-line,\.message-quote-chip\{max-width:min\(100%,140px\)\}/);
-  assert.match(css, /\.message-quote-icon\{width:14px;height:14px;flex:0 0 14px;color:var\(--muted\)\}/);
-  assert.match(css, /\.message-quote-line\[data-kind="workspaceFile"\] \.message-quote-icon/);
-  assert.doesNotMatch(css, /\.quote-pill-sub\{/);
-  assert.doesNotMatch(css, /\.message-quote-preview\{/);
-  assert.doesNotMatch(css, /@media\(pointer:coarse\),\(max-width:760px\)\{[\s\S]*?\.quote-pill\{[^}]*max-width:100%/);
-  assert.doesNotMatch(css, /@media\(pointer:coarse\),\(max-width:760px\)\{[\s\S]*?\.message-quotes-bar\{max-width:100%\}/);
+  const barDecls = css.getDeclarations(".composer-context-bar", { media: null });
+  assert.equal(barDecls.get("display"), "flex");
+  assert.equal(barDecls.get("flex-wrap"), "nowrap");
+  assert.equal(barDecls.get("align-items"), "center");
+  assert.equal(barDecls.get("gap"), "6px");
+  assert.equal(barDecls.get("min-width"), "0");
+  assert.equal(barDecls.get("max-width"), "100%");
+  assert.equal(barDecls.get("overflow-x"), "auto");
+  assert.equal(barDecls.get("overflow-y"), "hidden");
+
+  const pillDecls = css.getDeclarations(".quote-pill", { media: null });
+  assert.equal(pillDecls.get("display"), "inline-flex");
+  assert.equal(pillDecls.get("align-items"), "center");
+  assert.equal(pillDecls.get("flex"), "0 0 auto");
+  assert.equal(pillDecls.get("max-width"), "min(100%,220px)");
+
+  assert.equal(css.getDeclarationValue(".quote-clear-all", "white-space", { media: null }), "nowrap");
+  assert.equal(css.getDeclarationValue(".message-quotes-bar.is-single", "max-width", { media: null }), "min(100%,200px)");
+
+  for (const sel of [".message-quote-line", ".message-quote-chip"]) {
+    const decls = css.getDeclarations(sel, { media: null });
+    assert.equal(decls.get("max-width"), "min(100%,200px)", `${sel} 桌面最大宽度须为 200px`);
+    assert.equal(decls.get("min-height"), "28px", `${sel} 最小高度须为 28px`);
+    assert.equal(decls.get("padding"), "4px 8px", `${sel} 内边距须为 4px 8px`);
+    assert.equal(decls.get("border"), "1px solid var(--line)", `${sel} 边框须与编辑区一致`);
+    assert.equal(decls.get("border-radius"), "8px", `${sel} 圆角须为 8px`);
+    assert.equal(decls.get("background"), "color-mix(in srgb,var(--text) 4%,var(--composer-bg))", `${sel} 背景须与编辑区一致`);
+  }
+
+  for (const sel of [".quote-pill", ".message-quotes-bar.is-single", ".message-quote-line", ".message-quote-chip"]) {
+    assert.equal(
+      css.getDeclarationValue(sel, "max-width", { media: "(max-width: 760px)" }),
+      "min(100%,140px)",
+      `手机端 <=760px 下 ${sel} 最大宽度须为 140px`
+    );
+  }
+
+  const iconDecls = css.getDeclarations(".message-quote-icon", { media: null });
+  assert.equal(iconDecls.get("width"), "14px");
+  assert.equal(iconDecls.get("height"), "14px");
+  assert.equal(iconDecls.get("flex"), "0 0 14px");
+  assert.equal(iconDecls.get("color"), "var(--muted)");
+
+  assert.ok(
+    css.findRules('.message-quote-line[data-kind="workspaceFile"] .message-quote-icon').length > 0,
+    '须保留 .message-quote-line[data-kind="workspaceFile"] .message-quote-icon 规则'
+  );
+  assert.equal(css.findRules(".quote-pill-sub").length, 0, "不得残留 .quote-pill-sub 规则");
+  assert.equal(css.findRules(".message-quote-preview").length, 0, "不得残留 .message-quote-preview 规则");
+  assert.equal(
+    css.hasAnyDeclaration(".quote-pill", "max-width", "100%", { media: "max-width: 760px" }),
+    false,
+    "粗指针/移动端不得将 .quote-pill max-width 覆写为 100%"
+  );
+  assert.equal(
+    css.hasAnyDeclaration(".message-quotes-bar", "max-width", "100%", { media: "max-width: 760px" }),
+    false,
+    "粗指针/移动端不得将 .message-quotes-bar max-width 覆写为 100%"
+  );
   assert.match(renderSrc, /function quoteDisplayLabel\(quote\)/);
   assert.doesNotMatch(renderSrc, /quote-pill-sub/);
   assert.doesNotMatch(renderSrc, /message-quote-preview/);

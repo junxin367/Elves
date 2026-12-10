@@ -3,6 +3,7 @@ import { dirname, posix, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseThemeDocument, parseThemeManifest } from "../assets/harness/features/appearance/theme-files.js";
 import { listHarnessUiResources, harnessResourceContentTypes, separatelyServedResources } from "./harness-resources.mjs";
+import { checkTestHygiene } from "./harness-test-hygiene.mjs";
 import { analyzeHarnessModules, loadTypeScript } from "./harness-undeclared-names.mjs";
 import { spawnHiddenSync } from "./hidden-process.mjs";
 
@@ -400,6 +401,11 @@ for (const implementation of ruleImplementations) {
     if (!text.includes(name)) errors.push(`${implementation}: 未排除独立提供的 ${name}`);
   for (const extension of Object.keys(harnessResourceContentTypes))
     if (!text.includes(`"${extension.slice(1)}"`)) errors.push(`${implementation}: 未按统一规则处理 .${extension.slice(1)} 资源`);
+}
+
+// 前端测试卫生防回归门禁（ARCH-006）：禁止新增 harness-source.mjs / vm.runInContext / vm.createContext 与直接读取 style.css 债务。
+for (const finding of checkTestHygiene(root)) {
+  errors.push(finding);
 }
 
 if (errors.length) {

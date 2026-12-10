@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createSidebarPreferenceStore } from "../../assets/harness/recovery-store.js";
 import { sessionStatusPresentation } from "../../assets/harness/session-status.js";
 import {
@@ -284,10 +285,14 @@ test("异常会话使用 warning 图标并保持危险红色，不被通用 mute
   assert.equal(state.classList.contains("error"), true);
   assert.equal(state.dataset.icon, "warning");
   assert.equal(state.title, "执行失败");
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  const mutedRule = css.indexOf(".thread-row>.ui-icon,.project-header>.ui-icon");
-  const errorRule = css.indexOf(".thread-row>.thread-state.error{color:var(--danger)}");
-  assert.ok(errorRule > mutedRule, "错误色覆盖必须位于通用 muted 规则之后");
+  // 通过结构化 rule.order 校验级联顺序，免疫多文件拆分与 @layer 包裹。
+  const sheet = loadHarnessCss();
+  const mutedRules = sheet.findRules(".thread-row > .ui-icon", { media: null });
+  const errorRules = sheet
+    .findRules(".thread-row > .thread-state.error", { media: null })
+    .filter(rule => rule.declarations.some(decl => decl.prop === "color" && decl.value === "var(--danger)"));
+  assert.ok(mutedRules.length > 0 && errorRules.length > 0);
+  assert.ok(errorRules.at(-1).order > mutedRules.at(-1).order, "错误色覆盖必须位于通用 muted 规则之后");
 });
 
 
@@ -311,41 +316,77 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
     label: "正在运行",
     icon: "sessionActive",
   });
-  const [iconsJs, styleCss, sessionMenuJs, composerJs] = await Promise.all([
+  const [iconsJs, sessionMenuJs, composerJs] = await Promise.all([
     readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/session-menu.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
   ]);
+  const sheet = loadHarnessCss();
   assert.match(iconsJs, /sessionActive:\s*'[^']*session-active-track[^']*session-active-rotor[^']*pathLength="100"[^']*session-active-halo/);
-  assert.match(styleCss, /@property --session-status-active\{syntax:"<color>";inherits:true;initial-value:#0078d4\}/);
-  assert.match(styleCss, /--session-status-active,--session-status-scheduled,--session-status-background;/);
-  const mutedRule = styleCss.indexOf(".thread-row>.ui-icon,.project-header>.ui-icon");
-  const activeRule = styleCss.indexOf(".thread-row>.thread-state.active{color:var(--session-status-active)}");
-  assert.ok(activeRule > mutedRule, "执行中星轨彗星主色覆盖必须位于通用 muted 规则之后");
-  assert.match(styleCss, /\.workspace-reader-tab-icon\.active\{color:var\(--session-status-active\)\}/);
-  assert.match(styleCss, /\.workspace-reader-tab-icon\.spinner\{display:inline-flex;width:14px;height:14px;border:0;border-radius:0;animation:none\}/);
-  assert.doesNotMatch(styleCss, /\.workspace-reader-tab-icon\.spinner>svg\{display:none\}/);
-  assert.match(styleCss, /\.session-related-menu-state\.active\{color:var\(--session-status-active\)\}/);
-  assert.match(styleCss, /\.thread-state\.active \.session-active-rotor,\.workspace-reader-tab-icon\.active \.session-active-rotor\{animation:session-active-orbit 1\.4s linear infinite!important\}/);
+  const activeStatusProperty = sheet.getProperties("--session-status-active")[0];
+  assert.ok(activeStatusProperty);
+  assert.equal(activeStatusProperty.declarations.get("syntax"), '"<color>"');
+  assert.equal(activeStatusProperty.declarations.get("inherits"), "true");
+  assert.equal(activeStatusProperty.declarations.get("initial-value"), "#0078d4");
+  const themeTransitionProps = (sheet.getDeclarationValue("html.theme-transition", "transition-property", { media: null }) || "")
+    .split(",")
+    .map(item => item.trim());
+  for (const token of ["--session-status-active", "--session-status-scheduled", "--session-status-background"]) {
+    assert.ok(themeTransitionProps.includes(token), `html.theme-transition 应包含 ${token}`);
+  }
+  const mutedRules = sheet.findRules(".thread-row > .ui-icon", { media: null });
+  const activeRules = sheet
+    .findRules(".thread-row > .thread-state.active", { media: null })
+    .filter(rule => rule.declarations.some(decl => decl.prop === "color" && decl.value === "var(--session-status-active)"));
+  assert.ok(mutedRules.length > 0 && activeRules.length > 0);
+  assert.ok(activeRules.at(-1).order > mutedRules.at(-1).order, "执行中星轨彗星主色覆盖必须位于通用 muted 规则之后");
+  assert.ok(sheet.hasDeclaration(".workspace-reader-tab-icon.active", "color", "var(--session-status-active)", { media: null }));
+  assert.ok(
+    sheet.hasDeclaration(".workspace-reader-tab-icon.spinner", "display", "inline-flex", { media: null })
+      && sheet.hasDeclaration(".workspace-reader-tab-icon.spinner", "width", "14px", { media: null })
+      && sheet.hasDeclaration(".workspace-reader-tab-icon.spinner", "height", "14px", { media: null })
+      && sheet.hasDeclaration(".workspace-reader-tab-icon.spinner", "border", "0", { media: null })
+      && sheet.hasDeclaration(".workspace-reader-tab-icon.spinner", "border-radius", "0", { media: null })
+      && sheet.hasDeclaration(".workspace-reader-tab-icon.spinner", "animation", "none", { media: null }),
+  );
+  assert.equal(sheet.hasAnyDeclaration(".workspace-reader-tab-icon.spinner > svg", "display", "none"), false);
+  assert.ok(sheet.hasDeclaration(".session-related-menu-state.active", "color", "var(--session-status-active)", { media: null }));
+  for (const selector of [
+    ".thread-state.active .session-active-rotor",
+    ".workspace-reader-tab-icon.active .session-active-rotor",
+  ]) {
+    assert.ok(
+      sheet.hasDeclaration(selector, "animation", "session-active-orbit 1.4s linear infinite", {
+        media: "(prefers-reduced-motion: reduce)",
+        important: true,
+      }),
+    );
+  }
   assert.doesNotMatch(sessionMenuJs, /mark\.classList\.add\("spinner",\s*"session-related-menu-running"\)/);
   assert.match(composerJs, /const indicator = sendLoading \? icon\("sessionActive"\) : icon\(sendIconKind\);/);
   assert.match(composerJs, /if \(sendLoading\) indicator\.classList\.add\("send-sending-icon"\);/);
-  assert.match(styleCss, /\.send-button>\.send-sending-icon\{width:16px;height:16px;color:var\(--primary-text\)\}/);
-  assert.match(styleCss, /\.send-button>\.send-sending-icon \.session-active-track\{stroke:var\(--primary-text\);stroke-opacity:\.24\}/);
+  assert.ok(
+    sheet.hasDeclaration(".send-button > .send-sending-icon", "width", "16px", { media: null })
+      && sheet.hasDeclaration(".send-button > .send-sending-icon", "height", "16px", { media: null })
+      && sheet.hasDeclaration(".send-button > .send-sending-icon", "color", "var(--primary-text)", { media: null }),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".send-button > .send-sending-icon .session-active-track", "stroke", "var(--primary-text)", { media: null })
+      && sheet.hasDeclaration(".send-button > .send-sending-icon .session-active-track", "stroke-opacity", /^(?:0)?\.24$/, { media: null }),
+  );
 });
 
 
 test("会话内容过程图标升级（星轨进行中、方案 A 无框终态微符、运行态微动效与回底流体三点）契约", async () => {
-  const [iconsJs, styleCss, itemsJs, toolInfoJs, mediaJs, activityStateJs, itemPresJs] = await Promise.all([
+  const [iconsJs, itemsJs, toolInfoJs, mediaJs, activityStateJs, itemPresJs] = await Promise.all([
     readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/messages/items.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/messages/tool-info.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/messages/media.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/messages/activity-state.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/messages/item-presentation.js", import.meta.url), "utf8"),
   ]);
+  const sheet = loadHarnessCss();
 
   // 1. icons.js 注册全部新增与升级 SVG 图标
   for (const name of ["toolModules", "skillCard", "toolDone", "toolFailed", "toolInterrupted", "toolUnknown"]) {
@@ -367,19 +408,44 @@ test("会话内容过程图标升级（星轨进行中、方案 A 无框终态�
   assert.match(activityStateJs, /tools\.length \? "toolModules"/);
   assert.match(itemPresJs, /icon:\s*"toolModules"/);
 
-  // 3. style.css 动效与静态收敛契约（含回底优化 A 流体弹性波浪三点与方案 J 双层技能卡 J1 星辉柔呼吸）
-  assert.match(styleCss, /\.scroll-working-dots\{display:flex;align-items:center;gap:3\.5px;color:var\(--text-secondary,var\(--muted\)\)\}/);
-  assert.match(styleCss, /\.scroll-working-dots>span\{width:3\.5px;height:3\.5px;border-radius:50%;background:currentColor;animation:scroll-working-dot 1\.32s cubic-bezier\(\.36,\.07,\.19,\.97\) infinite\}/);
-  assert.match(styleCss, /\.tool-state\.is-active\{color:var\(--session-status-active\)\}/);
-  assert.match(styleCss, /\.tool-state\.is-failed\{color:var\(--danger-text,var\(--danger\)\)\}/);
-  assert.match(styleCss, /\.thinking-bulb-core,\.thinking-bulb-spark,\.search-lens-glint,\.skill-card-glow\{opacity:0\}/);
-  assert.match(styleCss, /:is\(\.command-group\.running,\.tool-item\.running,\.skill-read-item\.running\) \.skill-card-glow\{[^}]*animation:skill-card-glow 1\.75s ease-in-out infinite\}/);
-  assert.match(styleCss, /:is\(\.command-group\.running,\.tool-item\.running,\.skill-read-item\.running\) \.skill-card-star\{[^}]*animation:skill-card-star 1\.75s ease-in-out infinite\}/);
-  assert.match(styleCss, /@media\(prefers-reduced-motion:reduce\)\{:is\(\.command-group\.running,\.tool-item\.running,\.skill-read-item\.running\) \.skill-card-glow\{animation:none;opacity:\.28\}/);
-  assert.match(styleCss, /\.context-compaction\[role=status\] \.compaction-arrow-top\{animation:compaction-converge-top/);
-  assert.match(styleCss, /\.subagent-item\.running>\.subagent-icon>svg\{animation:thread-spin 6s linear infinite\}/);
-  assert.doesNotMatch(styleCss, /\.subagent-item\.running>\.subagent-icon::after/);
-  assert.doesNotMatch(styleCss, /subagent-live-ping/);
+  // 3. 样式表动效与静态收敛契约（含回底优化 A 流体弹性波浪三点与方案 J 双层技能卡 J1 星辉柔呼吸）
+  assert.ok(
+    sheet.hasDeclaration(".scroll-working-dots", "display", "flex", { media: null })
+      && sheet.hasDeclaration(".scroll-working-dots", "align-items", "center", { media: null })
+      && sheet.hasDeclaration(".scroll-working-dots", "gap", "3.5px", { media: null })
+      && sheet.hasDeclaration(".scroll-working-dots", "color", /^var\(--text-secondary,\s*var\(--muted\)\)$/, { media: null }),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".scroll-working-dots > span", "width", "3.5px", { media: null })
+      && sheet.hasDeclaration(".scroll-working-dots > span", "height", "3.5px", { media: null })
+      && sheet.hasDeclaration(".scroll-working-dots > span", "border-radius", "50%", { media: null })
+      && sheet.hasDeclaration(".scroll-working-dots > span", "background", "currentColor", { media: null })
+      && sheet.hasDeclaration(
+        ".scroll-working-dots > span",
+        "animation",
+        /^scroll-working-dot 1\.32s cubic-bezier\((?:0)?\.36,\s*(?:0)?\.07,\s*(?:0)?\.19,\s*(?:0)?\.97\) infinite$/,
+        { media: null },
+      ),
+  );
+  assert.ok(sheet.hasDeclaration(".tool-state.is-active", "color", "var(--session-status-active)", { media: null }));
+  assert.ok(sheet.hasDeclaration(".tool-state.is-failed", "color", /^var\(--danger-text,\s*var\(--danger\)\)$/, { media: null }));
+  for (const selector of [".thinking-bulb-core", ".thinking-bulb-spark", ".search-lens-glint", ".skill-card-glow"]) {
+    assert.ok(sheet.hasDeclaration(selector, "opacity", "0", { media: null }));
+  }
+  const skillGlowSel = ":is(.command-group.running, .tool-item.running, .skill-read-item.running) .skill-card-glow";
+  const skillStarSel = ":is(.command-group.running, .tool-item.running, .skill-read-item.running) .skill-card-star";
+  assert.ok(sheet.hasDeclaration(skillGlowSel, "animation", "skill-card-glow 1.75s ease-in-out infinite", { media: null }));
+  assert.ok(sheet.hasDeclaration(skillStarSel, "animation", "skill-card-star 1.75s ease-in-out infinite", { media: null }));
+  assert.ok(
+    sheet.hasDeclaration(skillGlowSel, "animation", "none", { media: "(prefers-reduced-motion: reduce)" })
+      && sheet.hasDeclaration(skillGlowSel, "opacity", /^(?:0)?\.28$/, { media: "(prefers-reduced-motion: reduce)" }),
+  );
+  assert.ok(sheet.hasDeclaration(".context-compaction[role=status] .compaction-arrow-top", "animation", /^compaction-converge-top\b/, { media: null }));
+  assert.ok(sheet.hasDeclaration(".subagent-item.running > .subagent-icon > svg", "animation", "thread-spin 6s linear infinite", { media: null }));
+  assert.equal(sheet.findRules(".subagent-item.running > .subagent-icon::after").length, 0);
+  assert.equal(sheet.getKeyframes(/subagent-live-ping/).length, 0);
+  assert.equal(sheet.hasAnyDeclaration(null, "animation", /subagent-live-ping/), false);
+  assert.equal(sheet.hasAnyDeclaration(null, "animation-name", /subagent-live-ping/), false);
 });
 
 
@@ -460,22 +526,31 @@ test("技能读取行（renderSkillReadItem）读取中与终态共用 skillCard
 });
 
 
-test("主壳与工作区在 overflow:clip 下必须锁定单行网格高度与 min-height:0，防止撑破视口顶出输入框与设置按钮", async () => {
-  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(
-    styleCss,
-    /\.remote-shell\{[^}]*display:grid;[^}]*grid-template-rows:minmax\(0,1fr\);[^}]*height:100dvh;/,
-    ".remote-shell 必须声明 grid-template-rows:minmax(0,1fr) 约束主导航与工作区行高"
+test("主壳与工作区在 overflow:clip 下必须锁定单行网格高度与 min-height:0，防止撑破视口顶出输入框与设置按钮", () => {
+  const sheet = loadHarnessCss();
+  assert.ok(
+    sheet.hasDeclaration(".remote-shell", "display", "grid", { media: null })
+      && sheet.hasDeclaration(".remote-shell", "grid-template-rows", /^minmax\(0,\s*1fr\)$/, { media: null })
+      && sheet.hasDeclaration(".remote-shell", "height", "100dvh", { media: null }),
+    ".remote-shell 必须声明 grid-template-rows:minmax(0,1fr) 约束主导航与工作区行高",
   );
-  assert.match(
-    styleCss,
-    /\.remote-shell>\.workspace\{[^}]*height:100%;[^}]*min-height:0/,
-    ".remote-shell>.workspace 必须声明 min-height:0 防止 overflow:clip 退化为内容最小高度"
+  assert.ok(
+    sheet.hasDeclaration(".remote-shell > .workspace", "height", "100%", { media: null })
+      && sheet.hasDeclaration(".remote-shell > .workspace", "min-height", "0", { media: null }),
+    ".remote-shell>.workspace 必须声明 min-height:0 防止 overflow:clip 退化为内容最小高度",
   );
-  assert.match(
-    styleCss,
-    /\.workspace\{[^}]*display:grid;[^}]*grid-template-rows:minmax\(0,1fr\);[^}]*height:100dvh;[^}]*min-height:0;[^}]*overflow:hidden;overflow:clip/,
-    ".workspace 在启用 overflow:clip 时必须同时锁定 grid-template-rows:minmax(0,1fr) 与 min-height:0"
+  // 使用 getDeclarationValues 保留同名属性回退链（overflow: hidden -> overflow: clip）并校验生效顺序。
+  const workspaceOverflows = sheet.getDeclarationValues(".workspace", "overflow", { media: null });
+  const hiddenIndex = workspaceOverflows.indexOf("hidden");
+  const clipIndex = workspaceOverflows.lastIndexOf("clip");
+  assert.ok(
+    sheet.hasDeclaration(".workspace", "display", "grid", { media: null })
+      && sheet.hasDeclaration(".workspace", "grid-template-rows", /^minmax\(0,\s*1fr\)$/, { media: null })
+      && sheet.hasDeclaration(".workspace", "height", "100dvh", { media: null })
+      && sheet.hasDeclaration(".workspace", "min-height", "0", { media: null })
+      && hiddenIndex >= 0
+      && clipIndex > hiddenIndex,
+    ".workspace 在启用 overflow:clip 时必须同时锁定 grid-template-rows:minmax(0,1fr) 与 min-height:0",
   );
 });
 
@@ -594,8 +669,11 @@ test("最近会话更名优先事项，双滑杆固定为最后一个操作，�
     "recent-priority-options");
   assert.equal(h.context.selectedId, "running");
   assert.deepEqual(h.selected, []);
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.priority-section-actions\{[^}]*flex:0 0 auto[^}]*margin-left:auto/);
+  const sheet = loadHarnessCss();
+  assert.ok(
+    sheet.hasDeclaration(".priority-section-actions", "flex", "0 0 auto", { media: null })
+      && sheet.hasDeclaration(".priority-section-actions", "margin-left", "auto", { media: null }),
+  );
 });
 
 

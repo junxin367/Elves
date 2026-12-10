@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import {
   app,
   nodeVm,
@@ -960,9 +961,20 @@ test("会话底栏统计重复输入不增加读取，后台优先级且与发�
   assert.equal(h.node.dataset.overflow, "true");
   h.quota.hidden = true; c.fitComposerMetrics();
   assert.equal(h.properties.get("--composer-quota-width"), "0px");
-  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(styleCss, /\.composer-anchor>\.composer-metrics\{[^}]*padding:0 0 0 2px/, "方案 1 仅保留左侧 2px 内边距以多释放右侧空间");
-  assert.match(styleCss, /\.composer-anchor>\.composer-metrics\[data-overflow=true\]\{[^}]*mask-image:linear-gradient\(to right,#000 calc\(100% - 10px\),transparent\)/, "仅溢出时启用 10px 透明 mask-image 渐隐以兼容背景图");
+  const styleCss = loadHarnessCss();
+  assert.ok(
+    styleCss.hasDeclaration(".composer-anchor > .composer-metrics", "padding", "0 0 0 2px", { media: null }),
+    "方案 1 仅保留左侧 2px 内边距以多释放右侧空间",
+  );
+  assert.ok(
+    styleCss.hasDeclaration(
+      ".composer-anchor > .composer-metrics[data-overflow=true]",
+      "mask-image",
+      /^linear-gradient\(to right,\s*#000 calc\(100% - 10px\),\s*transparent\)$/,
+      { media: null },
+    ),
+    "仅溢出时启用 10px 透明 mask-image 渐隐以兼容背景图",
+  );
   assert.equal(h.timers.size, 1);
   h.advance(2001); c.syncComposerMetrics();
   assert.equal(h.requests.length, 2);
@@ -1812,14 +1824,24 @@ test("会话编辑区 ProseMirror 单源文档模型：剪切、清空、跨原�
 
 
 test("编辑区加号保持正常前景色和交互背景，提示词优化始终使用同一个彩色图标", async () => {
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.composer-add-button\{[^}]*color:var\(--text\)/);
-  assert.match(css, /\.prompt-optimize-button\{[^}]*color:var\(--text\)/);
-  assert.match(css, /\.slash-command-option \.slash-command-icon\{[^}]*color:var\(--text\)/,
-    "未选中的 / 命令图标应使用正文前景色");
-  assert.ok(css.includes(".composer-toolbar .composer-add-button:is(:focus-visible,:active,[aria-expanded=true]){background:var(--composer-hover,var(--hover))}"));
-  assert.ok(css.includes(".composer-toolbar .composer-add-button:hover:not(:disabled){background:var(--composer-hover,var(--hover))}"));
-  assert.match(css, /\.composer-add-button:active:not\(:disabled\)\{opacity:1\}/);
+  const css = loadHarnessCss();
+  assert.ok(css.hasDeclaration(".composer-add-button", "color", "var(--text)", { media: null }));
+  assert.ok(css.hasDeclaration(".prompt-optimize-button", "color", "var(--text)", { media: null }));
+  assert.ok(
+    css.hasDeclaration(".slash-command-option .slash-command-icon", "color", "var(--text)", { media: null }),
+    "未选中的 / 命令图标应使用正文前景色",
+  );
+  assert.ok(css.hasDeclaration(
+    ".composer-toolbar .composer-add-button:is(:focus-visible, :active, [aria-expanded=true])",
+    "background",
+    /^var\(--composer-hover,\s*var\(--hover\)\)$/,
+  ));
+  assert.ok(css.hasDeclaration(
+    ".composer-toolbar .composer-add-button:hover:not(:disabled)",
+    "background",
+    /^var\(--composer-hover,\s*var\(--hover\)\)$/,
+  ));
+  assert.ok(css.hasDeclaration(".composer-add-button:active:not(:disabled)", "opacity", "1"));
   const control = { children: [], append(...children) { this.children.push(...children); } };
   const context = rawVm.createContext({
     optimizeBtn: control,
@@ -1830,8 +1852,16 @@ test("编辑区加号保持正常前景色和交互背景，提示词优化始�
   assert.equal(control.children.length, 1, "工具栏只创建彩色图标，不保留完成态单色替代图标");
   assert.equal(control.children[0].className, "prompt-optimize-emoji");
   assert.equal(control.children[0].textContent, "\u2728\uFE0F");
-  assert.doesNotMatch(css, /\.prompt-optimize-button\[data-state=optimized\][^{]*\{[^}]*display\s*:\s*none/);
-  assert.match(css, /\.prompt-optimize-emoji\{[^}]*font-family:"Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji"/);
+  assert.equal(
+    css.findRules(/\.prompt-optimize-button\[data-state=optimized\]/)
+      .some(rule => rule.declarations.some(d => d.prop === "display" && d.value === "none")),
+    false,
+  );
+  assert.ok(css.hasDeclaration(
+    ".prompt-optimize-emoji",
+    "font-family",
+    /"Segoe UI Emoji",\s*"Apple Color Emoji",\s*"Noto Color Emoji"/,
+  ));
 });
 
 
@@ -1873,10 +1903,13 @@ test("Claude 斜杠菜单复用 Skill 列表与压缩目标底栏，支持搜索
   c.renderSkillMenu("Skill 暂不可用");
   assert.equal(h.menu.children[1].children.length, 3, "Skill 读取失败不能隐藏压缩、目标和提示词优化");
   // 校验 / 菜单样式：底部功能区不压缩、不出独立滚动条，Skill 描述最多单行省略，空 Skill 区不留顶部分隔线。
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.skill-menu-footer\{[^}]*flex:0 0 auto;overflow:visible/);
-  assert.match(css, /\.skill-options \.skill-option \.menu-description\{[^}]*overflow:hidden;text-overflow:ellipsis;white-space:nowrap/);
-  assert.match(css, /\.skill-options:empty\+\.skill-menu-footer\{[^}]*border-top:0/);
+  const css = loadHarnessCss();
+  assert.ok(css.hasDeclaration(".skill-menu-footer", "flex", "0 0 auto"));
+  assert.ok(css.hasDeclaration(".skill-menu-footer", "overflow", "visible"));
+  assert.ok(css.hasDeclaration(".skill-options .skill-option .menu-description", "overflow", "hidden"));
+  assert.ok(css.hasDeclaration(".skill-options .skill-option .menu-description", "text-overflow", "ellipsis"));
+  assert.ok(css.hasDeclaration(".skill-options .skill-option .menu-description", "white-space", "nowrap"));
+  assert.ok(css.hasDeclaration(".skill-options:empty + .skill-menu-footer", "border-top", "0"));
 });
 
 

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { permissionLabel, permissionModeKnown, permissionOptions } from "../../assets/harness/permissions.js";
 import {
   channels,
@@ -808,9 +809,19 @@ test("设置页默认权限模式菜单复用会话区权限菜单配置，公�
   assert.equal(h.get("permission-global-approvalPolicy").popupWidth, undefined);
   assert.equal(h.get("permission-global-sandboxMode").popupWidth, undefined);
 
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.menu-item-label>\.menu-description\{display:block;max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\}/);
-  assert.doesNotMatch(css, /\.composer-permissions-popup \.popup-option-label small\{text-wrap:pretty\}/);
+  const sheet = loadHarnessCss();
+  assert.ok(
+    sheet.hasDeclaration(".menu-item-label > .menu-description", "display", "block", { media: null })
+      && sheet.hasDeclaration(".menu-item-label > .menu-description", "max-width", "100%", { media: null })
+      && sheet.hasDeclaration(".menu-item-label > .menu-description", "min-width", "0", { media: null })
+      && sheet.hasDeclaration(".menu-item-label > .menu-description", "overflow", "hidden", { media: null })
+      && sheet.hasDeclaration(".menu-item-label > .menu-description", "text-overflow", "ellipsis", { media: null })
+      && sheet.hasDeclaration(".menu-item-label > .menu-description", "white-space", "nowrap", { media: null }),
+  );
+  assert.equal(
+    sheet.hasAnyDeclaration(".composer-permissions-popup .popup-option-label small", "text-wrap", "pretty"),
+    false,
+  );
 });
 
 
@@ -1172,135 +1183,266 @@ test("控件与菜单字号从界面设置统一取整，外观变化后重新�
 
 
 test("权限菜单复用公共字号和选中规则，保留顶部说明边界与外部入口", async () => {
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.permission-button>\.ui-icon:last-child\{display:none\}/);
-  const start = css.indexOf(".composer-permissions-popup .popup-title"), end = css.indexOf(".composer-add-popup", start);
-  const block = css.slice(start, end);
-  assert.ok(start >= 0 && end > start);
-  assert.doesNotMatch(block, /font-size:|width:20px|aria-selected=true/);
-  assert.match(css, /\.menu-item\{[^}]*font-size:var\(--menu-font-size\)/);
-  assert.match(css, /\.menu-description\{[^}]*font-size:var\(--menu-description-font-size\)/);
-  assert.match(css, /\.menu-search\{[^}]*font-size:var\(--menu-search-font-size\)/);
-  assert.match(css, /\.ui-menu \.menu-icon\{[^}]*width:1em;height:1em/);
-  // 同一条样式规则可能由多个后端的选择器共用，选择器后面接“{”或“,”都算命中。
-  const rule = selector => {
-    const from = [block.indexOf(`${selector}{`), block.indexOf(`${selector},`)].find(index => index >= 0) ?? -1;
-    assert.ok(from >= 0, `缺少 ${selector}`);
-    return block.slice(from, block.indexOf("}", from));
-  };
-  assert.match(css, /\.popup-header\{[^}]*border-bottom:1px solid/);
+  const sheet = loadHarnessCss();
+  assert.ok(sheet.hasDeclaration(".permission-button > .ui-icon:last-child", "display", "none", { media: null }));
+  // 按权限菜单选择器前缀筛选规则集合（替代原源码物理位置切片），解除对文件排布顺序的依赖并免疫多文件拆分与 @layer 包裹。
+  const permissionPopupRules = sheet.findRules(/\.composer-(?:[a-z-]+-)?permissions-popup\b/);
+  assert.ok(permissionPopupRules.length > 0);
+  for (const rule of permissionPopupRules) {
+    assert.equal(
+      rule.declarations.some(decl => decl.prop === "font-size"),
+      false,
+      `权限菜单规则不得覆写公共字号：${rule.selectorText}`,
+    );
+    assert.equal(
+      rule.declarations.some(decl => decl.prop === "width" && decl.value === "20px"),
+      false,
+      `权限菜单规则不得写死 20px 图标宽度：${rule.selectorText}`,
+    );
+    assert.equal(
+      /aria-selected\s*=\s*["']?true["']?/.test(rule.selectorText),
+      false,
+      `权限菜单规则不得另写 aria-selected=true 选中态：${rule.selectorText}`,
+    );
+  }
+  assert.ok(sheet.hasDeclaration(".menu-item", "font-size", "var(--menu-font-size)", { media: null }));
+  assert.ok(sheet.hasDeclaration(".menu-description", "font-size", "var(--menu-description-font-size)", { media: null }));
+  assert.ok(sheet.hasDeclaration(".menu-search", "font-size", "var(--menu-search-font-size)", { media: null }));
+  assert.ok(
+    sheet.hasDeclaration(".ui-menu .menu-icon", "width", "1em", { media: null })
+      && sheet.hasDeclaration(".ui-menu .menu-icon", "height", "1em", { media: null }),
+  );
+  assert.ok(sheet.hasDeclaration(".popup-header", "border-bottom", /^1px solid\b/, { media: null }));
+  // 结构化查询按单个选择器匹配，无论多个后端共享逗号规则或拆分为独立规则均稳定生效。
   for (const backend of ["claude", "antigravity"]) {
-    assert.match(rule(`.composer-${backend}-permissions-popup .popup-note`), /border-top:0/);
-    assert.match(rule(`.composer-${backend}-permissions-popup .popup-note`), /border-bottom:1px solid/);
+    const selector = `.composer-${backend}-permissions-popup .popup-note`;
+    assert.ok(sheet.hasDeclaration(selector, "border-top", "0", { media: null }), `缺少 ${selector} border-top:0`);
+    assert.ok(sheet.hasDeclaration(selector, "border-bottom", /^1px solid\b/, { media: null }), `缺少 ${selector} border-bottom`);
   }
 });
 
 
-test("公共菜单全端统一采用 32px 行高与 5px 10px 内边距，且不影响菜单外页面控件变量", async () => {
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /:root\{[^}]*--control-menu-height:36px/);
-  assert.match(css, /@media\(hover:none\),\(pointer:coarse\),\(max-width:760px\)\{:root\{[^}]*--control-menu-height:44px/);
-  assert.match(css, /:root\{[^}]*--menu-padding:4px;--menu-item-height:32px;--menu-item-padding-block:5px;--menu-item-padding-inline:10px/);
-  assert.doesNotMatch(css, /--menu-item-height:36px/, "窄屏与触屏不再将公共菜单行高撑高到 36px");
-  assert.match(css, /\.menu-item\{[^}]*min-height:var\(--menu-item-height\);padding:var\(--menu-item-padding-block\) var\(--menu-item-padding-inline\)/);
-  assert.match(css, /\.menu-button\{[^}]*min-height:var\(--menu-item-height\)/);
-  assert.match(css, /\.popup-header>\.popup-help\{[^}]*min-height:var\(--menu-item-height\)/);
-  assert.match(css, /\.menu-search-wrap\{[^}]*--ui-input-height:32px;--ui-input-pad-x:8px;[^}]*min-height:32px/);
+test("公共菜单全端统一采用 32px 行高与 5px 10px 内边距，且不影响菜单外页面控件变量", () => {
+  const sheet = loadHarnessCss();
+  assert.ok(sheet.hasDeclaration(":root", "--control-menu-height", "36px", { media: null }));
+  assert.ok(
+    sheet.hasDeclaration(":root", "--control-menu-height", "44px", {
+      media: "(hover: none), (pointer: coarse), (max-width: 760px)",
+    }),
+  );
+  assert.ok(sheet.hasDeclaration(":root", "--menu-padding", "4px", { media: null }));
+  assert.ok(sheet.hasDeclaration(":root", "--menu-item-height", "32px", { media: null }));
+  assert.ok(sheet.hasDeclaration(":root", "--menu-item-padding-block", "5px", { media: null }));
+  assert.ok(sheet.hasDeclaration(":root", "--menu-item-padding-inline", "10px", { media: null }));
+  assert.equal(
+    sheet.hasAnyDeclaration(null, "--menu-item-height", "36px"),
+    false,
+    "窄屏与触屏不再将公共菜单行高撑高到 36px",
+  );
+  assert.ok(
+    sheet.hasDeclaration(".menu-item", "min-height", "var(--menu-item-height)", { media: null })
+      && sheet.hasDeclaration(
+        ".menu-item",
+        "padding",
+        "var(--menu-item-padding-block) var(--menu-item-padding-inline)",
+        { media: null },
+      ),
+  );
+  assert.ok(sheet.hasDeclaration(".menu-button", "min-height", "var(--menu-item-height)", { media: null }));
+  assert.ok(sheet.hasDeclaration(".popup-header > .popup-help", "min-height", "var(--menu-item-height)", { media: null }));
+  assert.ok(
+    sheet.hasDeclaration(".menu-search-wrap", "--ui-input-height", "32px", { media: null })
+      && sheet.hasDeclaration(".menu-search-wrap", "--ui-input-pad-x", "8px", { media: null })
+      && sheet.hasDeclaration(".menu-search-wrap", "min-height", "32px", { media: null }),
+  );
 });
 
 
-test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 视觉层级且保留正文与代码字号边界", async () => {
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /:root\{--control-font-size-lg:14px;--control-font-size-md:13px;--control-font-size-sm:12px;--menu-font-size:13px;--menu-description-font-size:11px;--menu-search-font-size:12px/);
+test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 视觉层级且保留正文与代码字号边界", () => {
+  const sheet = loadHarnessCss();
+  for (const [token, value] of [
+    ["--control-font-size-lg", "14px"],
+    ["--control-font-size-md", "13px"],
+    ["--control-font-size-sm", "12px"],
+    ["--menu-font-size", "13px"],
+    ["--menu-description-font-size", "11px"],
+    ["--menu-search-font-size", "12px"],
+  ]) {
+    assert.ok(sheet.hasDeclaration(":root", token, value, { media: null }), `:root 应声明 ${token}: ${value}`);
+  }
   // 标准控件与触发器：92.86% 取整，与下拉菜单主文字同档
-  for (const pattern of [
-    /\.select-trigger\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.appearance-screen :is\(input:not\(\[type=range\],\[type=checkbox\],\[type=radio\],\[type=file\],\[type=color\],\[type=hidden\],\.popup-search,\.ui-datetime-input\),\.select-trigger\)\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /:is\(\.appearance-screen,\.settings-prompt-dialog\) button:not\([^)]+\)\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.composer-toolbar \.model-button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.composer-toolbar \.permission-button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /#project-select\.new-chat-project-select\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.new-chat-project>\.new-chat-backend\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.remote-action-button,\.remote-secondary-button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.ui-input\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.ui-input-action-wrap\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.scheduled-primary-button,\.scheduled-editor-actions \.primary-button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.ui-textarea\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.scheduled-select\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.scheduled-editor-actions button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.confirmation-actions button,\.goal-edit-actions button,\.approval-actions button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.prompt-optimization-settings-footer button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.new-chat\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.thread-link\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.message-editor-actions>button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.ui-datetime-trigger\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.scheduled-send-actions button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.goal-edit-input\{[^}]*font-size:var\(--control-font-size-md\)/,
-  ]) assert.match(css, pattern);
+  for (const selector of [
+    ".select-trigger",
+    ".appearance-screen :is(input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search,.ui-datetime-input),.select-trigger)",
+    /^:is\(\.appearance-screen,\s*\.settings-prompt-dialog\) button:not\([^)]+\)$/,
+    ".composer-toolbar .model-button",
+    ".composer-toolbar .permission-button",
+    "#project-select.new-chat-project-select",
+    ".new-chat-project > .new-chat-backend",
+    ".remote-action-button",
+    ".remote-secondary-button",
+    ".ui-input",
+    ".ui-input-action-wrap",
+    ".scheduled-primary-button",
+    ".scheduled-editor-actions .primary-button",
+    ".ui-textarea",
+    ".scheduled-select",
+    ".scheduled-editor-actions button",
+    ".confirmation-actions button",
+    ".goal-edit-actions button",
+    ".approval-actions button",
+    ".prompt-optimization-settings-footer button",
+    ".new-chat",
+    ".thread-link",
+    ".message-editor-actions > button",
+    ".ui-datetime-trigger",
+    ".scheduled-send-actions button",
+    ".goal-edit-input",
+  ]) {
+    assert.ok(
+      sheet.hasDeclaration(selector, "font-size", "var(--control-font-size-md)", { media: null }),
+      `${selector} 应采用标准控件字号 var(--control-font-size-md)`,
+    );
+  }
   // 紧凑控件与搜索框：85.71% 取整，与菜单搜索框同档
-  for (const pattern of [
-    /\.search\{[^}]*font-size:var\(--control-font-size-sm\)/,
-    /\.sidebar-search-control\{[^}]*font-size:var\(--control-font-size-sm\)/,
-    /\.session-tools-file-search-control\{[^}]*font-size:var\(--control-font-size-sm\)/,
-    /\.session-tools-file-search\{[^}]*font-size:var\(--control-font-size-sm\)/,
-    /#related-session-back\{[^}]*font-size:var\(--control-font-size-sm\)/,
-    /\.session-tools-back\{[^}]*font-size:var\(--control-font-size-sm\)/,
-    /\.workspace-reader-tab-select\{[^}]*font-size:var\(--control-font-size-sm\)/,
-    /\.queued-steer-button\{[^}]*font-size:var\(--control-font-size-sm\)/,
-    /\.question-card \.question-options button,\.question-card \.approval-actions button\{[^}]*font-size:var\(--control-font-size-sm\)/,
-    /\.composer-tooltip\{[^}]*font-size:var\(--control-font-size-sm\)/,
-  ]) assert.match(css, pattern);
+  for (const selector of [
+    ".search",
+    ".sidebar-search-control",
+    ".session-tools-file-search-control",
+    ".session-tools-file-search",
+    "#related-session-back",
+    ".session-tools-back",
+    ".workspace-reader-tab-select",
+    ".queued-steer-button",
+    ".question-card .question-options button",
+    ".question-card .approval-actions button",
+    ".composer-tooltip",
+  ]) {
+    assert.ok(
+      sheet.hasDeclaration(selector, "font-size", "var(--control-font-size-sm)", { media: null }),
+      `${selector} 应采用紧凑控件字号 var(--control-font-size-sm)`,
+    );
+  }
   // 大号登录控件保留 100%，正文、代码与设置控件高度边界不变
-  assert.match(css, /\.pair-key-field\{[^}]*font-size:var\(--control-font-size-lg\)/);
-  assert.match(css, /\.pair-key-field>\.ui-input-action-field\{[^}]*font-size:var\(--control-font-size-lg\)/);
-  assert.match(css, /\.pair-submit\{[^}]*font-size:var\(--control-font-size-lg\)/);
-  assert.match(css, /\.composer \.prompt-editor\{font-size:var\(--font-size\)/);
-  assert.match(css, /\.instruction-content\{[^}]*font-size:var\(--code-font-size,12px\)/);
+  assert.ok(sheet.hasDeclaration(".pair-key-field", "font-size", "var(--control-font-size-lg)", { media: null }));
+  assert.ok(sheet.hasDeclaration(".pair-key-field > .ui-input-action-field", "font-size", "var(--control-font-size-lg)", { media: null }));
+  assert.ok(sheet.hasDeclaration(".pair-submit", "font-size", "var(--control-font-size-lg)", { media: null }));
+  assert.ok(sheet.hasDeclaration(".composer .prompt-editor", "font-size", "var(--font-size)", { media: null }));
+  assert.ok(sheet.hasDeclaration(".instruction-content", "font-size", /^var\(--code-font-size,\s*12px\)$/, { media: null }));
   // 会话 Markdown 表格字号对齐 Codex App：max(代码字号, 正文 × 0.875)；文件查看器 .session-files-markdown 全部相对 --file-reading-font-size（默认 13px）独立缩放并对齐比例
-  const baseMarkdownTableIndex = css.indexOf(".markdown table{border-collapse:collapse;");
-  const markdownTableFallbackRule = /\.markdown table\{font-size:max\(var\(--code-font-size,12px\),\.875em\)\}/;
-  const sessionFilesTableRule = /\.session-files-markdown table\{font-size:\.875em\}/;
-  const globalMarkdownCodeRule = /\.markdown code,\.code-block pre,\.tool-output,\.approval-command-code,\.appearance-code-preview\{font-size:var\(--code-font-size,12px\)\}/;
-  const sessionFilesCodeRule = /\.markdown\.session-files-markdown code,\.markdown\.session-files-markdown \.code-block pre,\.markdown\.session-files-markdown a\.message-file-reference\.message-file-reference--code\{font-size:\.92em\}/;
-  assert.ok(baseMarkdownTableIndex >= 0, "须存在基础 .markdown table 规则以验证层叠顺序");
-  assert.match(css, markdownTableFallbackRule);
-  assert.match(css, sessionFilesTableRule);
-  assert.match(css, globalMarkdownCodeRule);
-  assert.match(css, /\.session-files-markdown\{[^}]*font-size:var\(--file-reading-font-size,13px\)/);
-  assert.doesNotMatch(css, /\.session-files-markdown h[1-6]\{/, "文件 Markdown 标题应直接继承 .markdown 的 1.5/1.25/1.125/1em 比例，不再使用旧版覆写");
-  assert.match(css, sessionFilesCodeRule);
-  assert.match(css, /\.markdown\.session-files-markdown \.code-block pre code\{font-size:inherit\}/);
-  assert.match(css, /\.markdown\.session-files-markdown \.code-header\{font-size:\.85em\}/);
-  assert.match(css, /\.markdown\.session-files-markdown \.copy-code\{font-size:inherit\}/);
-  assert.match(css, /\.markdown\.session-files-markdown \.attachment-placeholder,\.markdown\.session-files-markdown \.markdown-deferred\{font-size:\.85714em\}/);
+  // 通过结构化 rule.order 校验级联顺序，避免依赖单文件字节偏移。
+  const markdownTableRules = sheet.findRules(".markdown table", { media: null });
+  const baseMarkdownTableRule = markdownTableRules.find(rule =>
+    rule.declarations.some(decl => decl.prop === "border-collapse" && decl.value === "collapse"),
+  );
+  const markdownTableFallbackRule = markdownTableRules.find(rule =>
+    rule.declarations.some(decl => decl.prop === "font-size" && /^max\(var\(--code-font-size,\s*12px\),\s*(?:0)?\.875em\)$/.test(decl.value)),
+  );
+  const sessionFilesTableRule = sheet
+    .findRules(".session-files-markdown table", { media: null })
+    .find(rule => rule.declarations.some(decl => decl.prop === "font-size" && /^(?:0)?\.875em$/.test(decl.value)));
+  assert.ok(baseMarkdownTableRule, "须存在基础 .markdown table 规则以验证层叠顺序");
+  assert.ok(markdownTableFallbackRule);
+  assert.ok(sessionFilesTableRule);
+  const globalMarkdownCodeSelectors = [
+    ".markdown code",
+    ".code-block pre",
+    ".tool-output",
+    ".approval-command-code",
+    ".appearance-code-preview",
+  ];
+  const globalMarkdownCodeRules = globalMarkdownCodeSelectors.map(selector => {
+    const matched = sheet
+      .findRules(selector, { media: null })
+      .filter(rule => rule.declarations.some(decl => decl.prop === "font-size" && /^var\(--code-font-size,\s*12px\)$/.test(decl.value)));
+    assert.ok(matched.length > 0, `缺少全局代码字号规则：${selector}`);
+    return matched.at(-1);
+  });
+  const sessionFilesCodeSelectors = [
+    ".markdown.session-files-markdown code",
+    ".markdown.session-files-markdown .code-block pre",
+    ".markdown.session-files-markdown a.message-file-reference.message-file-reference--code",
+  ];
+  const sessionFilesCodeRules = sessionFilesCodeSelectors.map(selector => {
+    const matched = sheet
+      .findRules(selector, { media: null })
+      .filter(rule => rule.declarations.some(decl => decl.prop === "font-size" && /^(?:0)?\.92em$/.test(decl.value)));
+    assert.ok(matched.length > 0, `缺少文件查看器代码相对字号规则：${selector}`);
+    return matched.at(-1);
+  });
+  assert.ok(sheet.hasDeclaration(".session-files-markdown", "font-size", /^var\(--file-reading-font-size,\s*13px\)$/, { media: null }));
+  assert.equal(
+    sheet.findRules(/\.session-files-markdown\s+h[1-6]\b/).length,
+    0,
+    "文件 Markdown 标题应直接继承 .markdown 的 1.5/1.25/1.125/1em 比例，不再使用旧版覆写",
+  );
+  assert.ok(sheet.hasDeclaration(".markdown.session-files-markdown .code-block pre code", "font-size", "inherit", { media: null }));
+  assert.ok(sheet.hasDeclaration(".markdown.session-files-markdown .code-header", "font-size", /^(?:0)?\.85em$/, { media: null }));
+  assert.ok(sheet.hasDeclaration(".markdown.session-files-markdown .copy-code", "font-size", "inherit", { media: null }));
+  assert.ok(sheet.hasDeclaration(".markdown.session-files-markdown .attachment-placeholder", "font-size", /^(?:0)?\.85714em$/, { media: null }));
+  assert.ok(sheet.hasDeclaration(".markdown.session-files-markdown .markdown-deferred", "font-size", /^(?:0)?\.85714em$/, { media: null }));
   assert.ok(
-    css.search(markdownTableFallbackRule) > baseMarkdownTableIndex,
+    markdownTableFallbackRule.order > baseMarkdownTableRule.order,
     "会话 Markdown 表格兜底规则须覆写基础 0.85714rem 规则",
   );
   assert.ok(
-    css.search(markdownTableFallbackRule) < css.search(sessionFilesTableRule),
+    markdownTableFallbackRule.order < sessionFilesTableRule.order,
     "会话 Markdown 表格规则须位于文件查看器 .session-files-markdown table 之前",
   );
+  const globalMarkdownCodeMaxOrder = Math.max(...globalMarkdownCodeRules.map(rule => rule.order));
+  const sessionFilesCodeMinOrder = Math.min(...sessionFilesCodeRules.map(rule => rule.order));
   assert.ok(
-    css.search(sessionFilesCodeRule) > css.search(globalMarkdownCodeRule),
+    sessionFilesCodeMinOrder > globalMarkdownCodeMaxOrder,
     "文件 Markdown 代码相对字号规则须位于全局 .markdown code 规则之后，确保完全跟随 --file-reading-font-size",
   );
-  assert.match(css, /\.appearance-screen \.appearance-reading-font-hint>\.text-button\{font-size:inherit\}/);
-  assert.match(css, /--settings-control-height:36px/);
+  assert.ok(sheet.hasDeclaration(".appearance-screen .appearance-reading-font-hint > .text-button", "font-size", "inherit", { media: null }));
+  assert.ok(sheet.hasAnyDeclaration(null, "--settings-control-height", "36px", { media: null }));
   // 右上角常驻会话菜单同样按统一比例取整缩放：条目用 --menu-font-size，分组名称与标题动作按最小比例 --menu-description-font-size
-  assert.match(css, /\.session-related-menu\{[^}]*font-size:var\(--menu-font-size\)/);
-  assert.match(css, /\.session-related-menu-heading\{[^}]*font-size:var\(--menu-description-font-size\)/);
-  assert.match(css, /\.session-related-menu-item\.session-related-menu-heading-action\{[^}]*font-size:var\(--menu-description-font-size\)/);
-  assert.doesNotMatch(css, /\.session-related-menu-item\.session-related-menu-thread[^{]*\{font-size:calc\(var\(--font-size\) - 1px\)\}/);
+  assert.ok(sheet.hasDeclaration(".session-related-menu", "font-size", "var(--menu-font-size)", { media: null }));
+  assert.ok(sheet.hasDeclaration(".session-related-menu-heading", "font-size", "var(--menu-description-font-size)", { media: null }));
+  assert.ok(
+    sheet.hasDeclaration(
+      ".session-related-menu-item.session-related-menu-heading-action",
+      "font-size",
+      "var(--menu-description-font-size)",
+      { media: null },
+    ),
+  );
+  assert.equal(
+    sheet.hasAnyDeclaration(
+      /\.session-related-menu-item\.session-related-menu-thread/,
+      "font-size",
+      /^calc\(var\(--font-size\)\s*-\s*1px\)$/,
+    ),
+    false,
+  );
   // 手机端变更/文件等全屏工具页顶栏采用方案 A 紧凑等高布局：gap 6px、左 12px 右 8px、返回按钮 48×32px 与 32×32px 刷新按钮同行等高
-  assert.match(
-    css,
-    /@media\(max-width:760px\)\{[^@]*\.session-tools-heading\{gap:6px;padding-inline:12px 8px\}[^@]*\.session-tools-heading-copy\{gap:3px\}[^@]*\.session-tools-heading-location\{gap:6px\}[^@]*\.session-tools-back\{--ui-button-height:32px;--ui-button-pad-x:5px;min-width:48px;height:32px;min-height:32px;padding:0 5px\}/,
+  const mobileMedia = { media: "(max-width: 760px)" };
+  assert.ok(
+    sheet.hasDeclaration(".session-tools-heading", "gap", "6px", mobileMedia)
+      && sheet.hasDeclaration(".session-tools-heading", "padding-inline", "12px 8px", mobileMedia)
+      && sheet.hasDeclaration(".session-tools-heading-copy", "gap", "3px", mobileMedia)
+      && sheet.hasDeclaration(".session-tools-heading-location", "gap", "6px", mobileMedia)
+      && sheet.hasDeclaration(".session-tools-back", "--ui-button-height", "32px", mobileMedia)
+      && sheet.hasDeclaration(".session-tools-back", "--ui-button-pad-x", "5px", mobileMedia)
+      && sheet.hasDeclaration(".session-tools-back", "min-width", "48px", mobileMedia)
+      && sheet.hasDeclaration(".session-tools-back", "height", "32px", mobileMedia)
+      && sheet.hasDeclaration(".session-tools-back", "min-height", "32px", mobileMedia)
+      && sheet.hasDeclaration(".session-tools-back", "padding", "0 5px", mobileMedia),
   );
   // 三实例统一问答卡片：选项卡片自然换行杜绝长文案爆框，底部按钮统一 32px 等高，同时保留 .is-checked Android 兼容类
-  assert.match(css, /\.question-card \.approval-actions button\{height:32px;min-height:32px\}/);
-  assert.match(css, /\.question-card \.question-options \.question-option,\.question-option\{[^}]*height:auto;min-height:34px;[^}]*white-space:normal/);
-  assert.match(css, /\.async-question-option\.is-checked/);
+  assert.ok(
+    sheet.hasDeclaration(".question-card .approval-actions button", "height", "32px", { media: null })
+      && sheet.hasDeclaration(".question-card .approval-actions button", "min-height", "32px", { media: null }),
+  );
+  for (const selector of [".question-card .question-options .question-option", ".question-option"]) {
+    assert.ok(
+      sheet.hasDeclaration(selector, "height", "auto", { media: null })
+        && sheet.hasDeclaration(selector, "min-height", "34px", { media: null })
+        && sheet.hasDeclaration(selector, "white-space", "normal", { media: null }),
+    );
+  }
+  assert.ok(sheet.findRules(/\.async-question-option\.is-checked/).length > 0);
 });
 
 
@@ -1780,11 +1922,25 @@ test("权限入口紧邻加号，手机固定图标宽度且底栏强制单行",
     /controls\.append\(addBtn,\s*\.\.\.\(permissionsBtn \? \[permissionsBtn\] : \[\]\),/);
   assert.match(remoteSource.moduleText("features/shell.js"), /mountComposer:\s*createSessionComposer/);
   assert.match(devServerSource, /"\/api\/settings\/permissions"/);
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.composer-toolbar\{gap:6px;flex-wrap:nowrap\}/);
-  assert.match(css, /\.composer-toolbar>\.composer-controls\{gap:0;flex-wrap:nowrap\}/);
-  assert.match(css, /\.permission-button\{flex:0 0 28px;width:28px;max-width:28px/);
-  assert.match(css, /\.composer-toolbar>\.composer-send\{flex:0 0 auto;flex-wrap:nowrap\}/);
+  const sheet = loadHarnessCss();
+  const mobileMedia = { media: "(max-width: 760px)" };
+  assert.ok(
+    sheet.hasDeclaration(".composer-toolbar", "gap", "6px", mobileMedia)
+      && sheet.hasDeclaration(".composer-toolbar", "flex-wrap", "nowrap", mobileMedia),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".composer-toolbar > .composer-controls", "gap", "0", mobileMedia)
+      && sheet.hasDeclaration(".composer-toolbar > .composer-controls", "flex-wrap", "nowrap", mobileMedia),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".composer-toolbar .permission-button", "flex", "0 0 28px", mobileMedia)
+      && sheet.hasDeclaration(".composer-toolbar .permission-button", "width", "28px", mobileMedia)
+      && sheet.hasDeclaration(".composer-toolbar .permission-button", "max-width", "28px", mobileMedia),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".composer-toolbar > .composer-send", "flex", "0 0 auto", mobileMedia)
+      && sheet.hasDeclaration(".composer-toolbar > .composer-send", "flex-wrap", "nowrap", mobileMedia),
+  );
 });
 
 
@@ -2850,10 +3006,20 @@ test("光照滑块仅在自动主题下显示，5至40可保存并在切换模�
 
   const appearanceDialogSource = remoteSource.moduleText("features/appearance/dialog.js");
   assert.match(appearanceDialogSource, /<span id="appearance-theme-label">主题模式<\/span>/);
-  const styleSource = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(
-    styleSource,
-    /\.appearance-card>\.appearance-field:has\(\+#appearance-auto-light-setting\[hidden\]\)\{border-bottom:0;min-height:calc\(var\(--settings-control-height,36px\) \+ 24px\)\}/
+  const sheet = loadHarnessCss();
+  assert.ok(
+    sheet.hasDeclaration(
+      ".appearance-card > .appearance-field:has(+#appearance-auto-light-setting[hidden])",
+      "border-bottom",
+      "0",
+      { media: null },
+    )
+      && sheet.hasDeclaration(
+        ".appearance-card > .appearance-field:has(+#appearance-auto-light-setting[hidden])",
+        "min-height",
+        /^calc\(var\(--settings-control-height,\s*36px\)\s*\+\s*24px\)$/,
+        { media: null },
+      ),
   );
 });
 

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss, parseCss } from "../harness-css-helper.mjs";
 import { loadHarnessAppSource } from "../harness-source.mjs";
 import { backgroundTaskCount, normalizeBackgroundTasks, updateSessionMenuAria } from "../../assets/harness/background-tasks.js";
 import { renderActivityErrorItem } from "../../assets/harness/features/conversation/turn-error.js";
@@ -1268,39 +1269,79 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   errView.dispose();
 
   // 5. 样式规范防线：无横向滚动条、鉴权不撑高标题行、不被设置页后置通用规则覆写、按钮配色与层级符合 DESIGN.md。
-  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(styleCss, /\.instance-api-field-label-row\{[^}]*min-height:22px;/);
-  assert.match(styleCss, /\.instance-api-auth-seg\{[^}]*box-sizing:border-box;height:22px;padding:1px;/);
-  assert.match(styleCss, /\.instance-api-auth-btn\{[^}]*height:18px;/);
-  assert.match(styleCss, /\.instance-api-model-scroll\{width:100%;overflow:visible\}/);
-  assert.match(styleCss, /\.instance-api-map-table\{width:100%;min-width:0;/);
-  assert.match(styleCss, /\.instance-api-map-table col\.ctx1m\{width:68px\}/);
-  assert.match(styleCss, /\.instance-api-model-table\{width:100%;min-width:0;/);
-  assert.doesNotMatch(styleCss, /\.instance-api-map-table col\.(?:alias|request)\{width:/);
-  assert.match(styleCss, /\.appearance-screen \.instance-api-settings-page \.instance-api-input\{width:100%;min-width:0\}/);
-  assert.match(styleCss, /\.instance-api-context-input\{text-align:left;font-variant-numeric:tabular-nums\}/, "API 设置模型列表上下文窗口数字框应统一左对齐并保留等宽数字");
-  assert.doesNotMatch(styleCss, /\.instance-api-context-input\{[^}]*text-align:right/);
+  const styleCss = loadHarnessCss();
+  assert.ok(styleCss.hasDeclaration(".instance-api-field-label-row", "min-height", "22px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-auth-seg", "box-sizing", "border-box"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-auth-seg", "height", "22px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-auth-seg", "padding", "1px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-auth-btn", "height", "18px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-scroll", "width", "100%", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-scroll", "overflow", "visible", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-map-table", "width", "100%", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-map-table", "min-width", "0", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-map-table col.ctx1m", "width", "68px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-table", "width", "100%", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-table", "min-width", "0", { media: null }));
+  assert.equal(styleCss.hasAnyDeclaration(/^\.instance-api-map-table col\.(?:alias|request)$/, "width"), false);
+  assert.ok(styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "width", "100%"));
+  assert.ok(styleCss.hasDeclaration(".appearance-screen .instance-api-settings-page .instance-api-input", "min-width", "0"));
+  assert.ok(
+    styleCss.hasDeclaration(".instance-api-context-input", "text-align", "left")
+      && styleCss.hasDeclaration(".instance-api-context-input", "font-variant-numeric", "tabular-nums"),
+    "API 设置模型列表上下文窗口数字框应统一左对齐并保留等宽数字",
+  );
+  assert.equal(styleCss.hasAnyDeclaration(".instance-api-context-input", "text-align", "right"), false);
   assert.match(apiPageCode, /createActionInput\(/, "API Key 显隐框应复用 ui/input.js createActionInput");
   assert.match(apiPageCode, /createTextInput\(/, "API 设置页单行输入框应复用 ui/input.js createTextInput");
-  assert.match(styleCss, /\.ui-input-action-wrap\{--ui-input-height:36px;--ui-input-pad-x:var\(--ui-control-pad-x,10px\);display:flex;align-items:center;/);
-  assert.match(styleCss, /\.ui-input-action-btn\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;/);
-  assert.match(styleCss, /:is\(\.appearance-screen,\.settings-prompt-dialog\) button:not\([^)]*\.ui-input-action-btn[^)]*\.instance-api-auth-btn[^)]*\.instance-api-back-btn[^)]*\.instance-api-drag-handle[^)]*\)/);
-  assert.match(styleCss, /\.instance-api-btn\.primary\{background:var\(--surface-button-bg,var\(--button-bg\)\);/);
-  assert.doesNotMatch(styleCss, /--accent-fg/);
-  assert.match(styleCss, /\.instance-api-model-menu\{position:fixed;z-index:var\(--layer-menu\);/);
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-height", "36px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "display", "flex", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "align-items", "center", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "display", "inline-flex", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "align-items", "center", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "justify-content", "center", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "flex", "0 0 auto", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "width", "auto", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "min-width", "32px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".ui-input-action-btn", "height", "100%", { media: null }));
+  assert.ok(
+    styleCss.findRules(sel =>
+      /^:is\(\.appearance-screen,\s*\.settings-prompt-dialog\)\s+button:not\(([^)]+)\)$/.test(sel)
+      && sel.includes(".ui-input-action-btn")
+      && sel.includes(".instance-api-auth-btn")
+      && sel.includes(".instance-api-back-btn")
+      && sel.includes(".instance-api-drag-handle"),
+    ).length > 0,
+  );
+  assert.ok(styleCss.hasDeclaration(".instance-api-btn.primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/));
+  assert.equal(
+    styleCss.allRules.some(rule => rule.declarations.some(d => d.prop === "--accent-fg" || d.value.includes("--accent-fg"))),
+    false,
+  );
+  assert.doesNotMatch(styleCss.strippedCss, /--accent-fg/);
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-menu", "position", "fixed", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-model-menu", "z-index", "var(--layer-menu)", { media: null }));
   assert.match(apiPageCode, /createCheckbox\(/, "Claude 1M 勾选框应复用 ui/checkbox.js createCheckbox");
-  assert.match(styleCss, /\.ui-checkbox:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent\}/);
-  assert.match(styleCss, /@media\(max-width:520px\)\{\.instance-api-connection-grid\{grid-template-columns:1fr\}\}/);
-  assert.match(styleCss, /\.appearance-panel-title\{margin:0 0 36px;font-size:1\.65rem;line-height:1\.35\}/);
-  assert.match(styleCss, /\.appearance-panel-title:has\(\+\.appearance-hint:not\(\[hidden\]\)\),\s*\.appearance-panel-heading:has\(\+\.appearance-hint:not\(\[hidden\]\)\)\{margin-bottom:0\}/);
-  assert.match(styleCss, /:is\(\.appearance-panel-title,\.appearance-panel-heading\)\+\.appearance-hint\{margin:4px 0 14px;line-height:1\.5\}/);
-  assert.match(styleCss, /\.appearance-section>h4\{margin:0 0 10px;/);
-  assert.match(styleCss, /\.instance-settings-target\{margin-bottom:26px\}/);
-  assert.match(styleCss, /\.instance-settings-panel-heading\{margin:0 0 36px\}/);
-  assert.match(styleCss, /\.instance-settings-panel-heading\.is-api-subpage\{margin:0 0 12px\}/);
-  assert.match(styleCss, /\.appearance-hint\[hidden\],\.instance-api-instance-tag\[hidden\]\{display:none\}/);
-  assert.match(styleCss, /\.instance-api-breadcrumb\{[^}]*padding-bottom:12px;border-bottom:1px solid var\(--line\);/);
-  assert.doesNotMatch(styleCss, /\.instance-api-heading\{/);
+  assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline", "1px solid var(--focus-ring)", { media: null }));
+  assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "outline-offset", "-1px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(/(?:^|\s)\.ui-checkbox:focus-visible$/, "border-color", "transparent", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-api-connection-grid", "grid-template-columns", "1fr", { media: "(max-width: 520px)" }));
+  assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "margin", "0 0 36px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "font-size", "1.65rem", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".appearance-panel-title", "line-height", "1.35", { media: null }));
+  assert.ok(styleCss.hasDeclaration(/^\.appearance-panel-title:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/, "margin-bottom", "0", { media: null }));
+  assert.ok(styleCss.hasDeclaration(/^\.appearance-panel-heading:has\(\s*\+\s*\.appearance-hint:not\(\[hidden\]\)\)$/, "margin-bottom", "0", { media: null }));
+  assert.ok(styleCss.hasDeclaration(":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint", "margin", "4px 0 14px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(":is(.appearance-panel-title, .appearance-panel-heading) + .appearance-hint", "line-height", "1.5", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".appearance-section > h4", "margin", "0 0 10px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-settings-target", "margin-bottom", "26px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-settings-panel-heading", "margin", "0 0 36px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".instance-settings-panel-heading.is-api-subpage", "margin", "0 0 12px", { media: null }));
+  assert.ok(styleCss.hasDeclaration(".appearance-hint[hidden]", "display", "none"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-instance-tag[hidden]", "display", "none"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-breadcrumb", "padding-bottom", "12px"));
+  assert.ok(styleCss.hasDeclaration(".instance-api-breadcrumb", "border-bottom", "1px solid var(--line)"));
+  assert.equal(styleCss.findRules(".instance-api-heading").length, 0);
   const dialogCode = await readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8");
   assert.match(dialogCode, /id="appearance-types-heading"/);
   assert.match(dialogCode, /id="appearance-types-description"/);
@@ -1643,14 +1684,16 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
   const shellSource = await readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8");
   assert.match(shellSource, /watchTaskList\([\s\S]*?hasBackgroundTasks\?\.\(\)[\s\S]*?sessionMenu\?\.updateContext\(\)[\s\S]*?updateComposer\(\)/,
     "Codex 后台任务轮询结果改变状态时必须联动刷新输入区");
-  const styleSource = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  const glowMatch = styleSource.match(/\.composer\.has-background-tasks\{([^}]+)\}/);
-  assert.ok(glowMatch, "style.css 应定义 .composer.has-background-tasks 发光描边规则");
-  assert.match(glowMatch[1], /border-color:[^;]*var\(--accent-indicator\)/, "发光描边应使用当前主题强调色 --accent-indicator");
-  assert.match(glowMatch[1], /box-shadow:[^;]*var\(--accent-indicator\)/, "发光效果应通过外/内发光 box-shadow 呈现");
-  assert.doesNotMatch(glowMatch[1], /border-width\s*:/, "发光描边不得改变边框宽度以免引起布局抖动");
-  assert.match(styleSource, /@media\(prefers-reduced-motion:reduce\)\{\.composer\{transition:none\}\}/,
-    "减少动画模式下应关闭编辑框过渡动画");
+  const styleSheet = loadHarnessCss();
+  const glowDecls = styleSheet.getDeclarations(".composer.has-background-tasks", { media: null });
+  assert.ok(glowDecls.size > 0, "style.css 应定义 .composer.has-background-tasks 发光描边规则");
+  assert.match(glowDecls.get("border-color") || "", /var\(--accent-indicator\)/, "发光描边应使用当前主题强调色 --accent-indicator");
+  assert.match(glowDecls.get("box-shadow") || "", /var\(--accent-indicator\)/, "发光效果应通过外/内发光 box-shadow 呈现");
+  assert.equal(styleSheet.hasAnyDeclaration(".composer.has-background-tasks", "border-width"), false, "发光描边不得改变边框宽度以免引起布局抖动");
+  assert.ok(
+    styleSheet.hasDeclaration(".composer", "transition", "none", { media: "(prefers-reduced-motion: reduce)" }),
+    "减少动画模式下应关闭编辑框过渡动画",
+  );
 });
 
 
@@ -1978,8 +2021,8 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
 
 
 test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规范且核心页面已统一接入", async () => {
-  const [css, indexHtml, dialogJs, remoteJs, scheduledJs, apiSettingsJs, instanceJs, approvalsJs, loginJs, shellJs, taskViewsJs, messageEditJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
+  const css = loadHarnessCss();
+  const [indexHtml, dialogJs, remoteJs, scheduledJs, apiSettingsJs, instanceJs, approvalsJs, loginJs, shellJs, taskViewsJs, messageEditJs] = await Promise.all([
     readFile(new URL("../../assets/harness/index.html", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
@@ -1998,26 +2041,44 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   assert.match(indexHtml, /id="initial-cache-retry"[^>]*ui-button/);
 
   // 2. style.css .ui-button 严格满足 DESIGN.md 普通 Button 尺寸、最小宽（1.5×高）、图标与文字等大（1em）、连续线性窄屏内边距、图标间距、1px 内描边与锁宽 Loading
-  assert.match(css, /\.ui-button\{[^}]*--ui-button-height:36px;[^}]*--ui-button-pad-x:var\(--ui-control-pad-x,10px\);[^}]*gap:5px;[^}]*width:max-content;min-width:calc\(var\(--ui-button-height\) \* 1\.5\);[^}]*line-height:1\.2;/);
-  assert.match(css, /\.ui-button>\.ui-icon,\.ui-button-content>\.ui-icon(?:,\.ui-button>svg,\.ui-button-content>svg)?\{[^}]*flex:0 0 1em;width:1em;height:1em\}/);
-  assert.match(css, /\.ui-button--sm\{--ui-button-height:32px;font-size:var\(--control-font-size-sm\)\}/);
-  assert.match(css, /\.ui-button--md\{--ui-button-height:36px;font-size:var\(--control-font-size-md\)\}/);
-  assert.match(css, /\.ui-button--lg\{--ui-button-height:40px;font-size:var\(--control-font-size-lg\)\}/);
-  assert.match(css, /\.ui-button--compact\{--ui-button-pad-x:5px\}/);
-  assert.match(css, /--ui-control-pad-x:calc\(5px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 80\)/);
-  assert.match(css, /\.ui-button:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
-  assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-content\{visibility:hidden\}/);
-  assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-spinner\{display:inline-flex\}/);
-  assert.match(css, /\.ui-button\[aria-busy=true\]\{opacity:1;cursor:wait\}/);
-  assert.match(css, /:is\(\.ui-button-spinner,[^)]*\)\s*\.session-active-track\{stroke:currentColor;stroke-opacity:\.24\}/);
-  assert.doesNotMatch(css, /\.ui-button-spinner\{[^}]*border-radius:50%/, "全站按钮加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
-  assert.doesNotMatch(css, /\.ui-spinner\{[^}]*border-radius:50%/, "全站状态块加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
-  assert.doesNotMatch(css, /\.ui-mini-spinner\{[^}]*border-radius:50%/, "轻量加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
-  assert.doesNotMatch(css, /\.mcp-cell-spinner\{[^}]*border-radius:50%/, "MCP/Skills 加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
-  assert.match(css, /\.message-editor-send\[aria-busy=true\]\{opacity:1;cursor:wait\}/);
+  assert.ok(css.hasDeclaration(".ui-button", "--ui-button-height", "36px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-button", "--ui-button-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
+  assert.ok(css.hasDeclaration(".ui-button", "gap", "5px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-button", "width", "max-content", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-button", "min-width", "calc(var(--ui-button-height) * 1.5)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-button", "line-height", "1.2", { media: null }));
+  for (const iconSel of [".ui-button > .ui-icon", ".ui-button-content > .ui-icon"]) {
+    assert.ok(css.hasDeclaration(iconSel, "flex", "0 0 1em", { media: null }));
+    assert.ok(css.hasDeclaration(iconSel, "width", "1em", { media: null }));
+    assert.ok(css.hasDeclaration(iconSel, "height", "1em", { media: null }));
+  }
+  assert.ok(css.hasDeclaration(".ui-button--sm", "--ui-button-height", "32px"));
+  assert.ok(css.hasDeclaration(".ui-button--sm", "font-size", "var(--control-font-size-sm)"));
+  assert.ok(css.hasDeclaration(".ui-button--md", "--ui-button-height", "36px"));
+  assert.ok(css.hasDeclaration(".ui-button--md", "font-size", "var(--control-font-size-md)"));
+  assert.ok(css.hasDeclaration(".ui-button--lg", "--ui-button-height", "40px"));
+  assert.ok(css.hasDeclaration(".ui-button--lg", "font-size", "var(--control-font-size-lg)"));
+  assert.ok(css.hasDeclaration(".ui-button--compact", "--ui-button-pad-x", "5px"));
+  assert.ok(css.hasDeclaration(":root", "--ui-control-pad-x", /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/, { media: null }));
+  assert.ok(css.hasDeclaration(/(?:^|\s)\.ui-button:focus-visible$/, "outline", "1px solid var(--focus-ring)", { media: null }));
+  assert.ok(css.hasDeclaration(/(?:^|\s)\.ui-button:focus-visible$/, "outline-offset", "-1px", { media: null }));
+  assert.ok(css.hasDeclaration(/(?:^|\s)\.ui-button:focus-visible$/, "border-color", "transparent", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-button[aria-busy=true] > .ui-button-content", "visibility", "hidden"));
+  assert.ok(css.hasDeclaration(".ui-button[aria-busy=true] > .ui-button-spinner", "display", "inline-flex"));
+  assert.ok(css.hasDeclaration(".ui-button[aria-busy=true]", "opacity", "1"));
+  assert.ok(css.hasDeclaration(".ui-button[aria-busy=true]", "cursor", "wait"));
+  const spinnerTrackSel = sel => /(?::is\([^)]*\.ui-button-spinner[^)]*\)|\.ui-button-spinner)\s+\.session-active-track$/.test(sel);
+  assert.ok(css.hasDeclaration(spinnerTrackSel, "stroke", "currentColor"));
+  assert.ok(css.hasDeclaration(spinnerTrackSel, "stroke-opacity", /^(?:0)?\.24$/));
+  assert.equal(css.hasAnyDeclaration(".ui-button-spinner", "border-radius", "50%"), false, "全站按钮加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
+  assert.equal(css.hasAnyDeclaration(".ui-spinner", "border-radius", "50%"), false, "全站状态块加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
+  assert.equal(css.hasAnyDeclaration(".ui-mini-spinner", "border-radius", "50%"), false, "轻量加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
+  assert.equal(css.hasAnyDeclaration(".mcp-cell-spinner", "border-radius", "50%"), false, "MCP/Skills 加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
+  assert.ok(css.hasDeclaration(".message-editor-send[aria-busy=true]", "opacity", "1"));
+  assert.ok(css.hasDeclaration(".message-editor-send[aria-busy=true]", "cursor", "wait"));
   assert.match(messageEditJs, /className:\s*"message-editor-send",\s*loadingIcon:\s*"sessionActive"/);
   assert.match(messageEditJs, /setButtonLoading\(edit\.send,\s*submitting,\s*\{[\s\S]*?loadingIcon:\s*"sessionActive"/);
-  assert.match(css, /\.ui-button--primary\{background:var\(--surface-button-bg,var\(--button-bg\)\);/);
+  assert.ok(css.hasDeclaration(".ui-button--primary", "background", /^var\(--surface-button-bg,\s*var\(--button-bg\)\)$/));
 
   // 3. 关键页面均已统一接入 ui/button.js / .ui-button
   for (const [name, content] of [
@@ -2033,8 +2094,8 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
     assert.match(content, /from\s+["'][^"']*button\.js["']/, `${name} 应通过 ui/button.js 统一创建普通按钮`);
   }
   assert.match(taskViewsJs, /createButton\(\{[^}]*variant:"danger-soft"[^}]*className:"task-stop"/);
-  assert.doesNotMatch(css, /\.task-stop\{[^}]*border-radius:6px/);
-  assert.doesNotMatch(css, /\.task-stop:focus-visible/);
+  assert.equal(css.hasAnyDeclaration(".task-stop", "border-radius", "6px"), false);
+  assert.equal(css.findRules(/\.task-stop:focus-visible/).length, 0);
   const sessionComposerJs = await readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
   assert.match(shellJs, /id="related-session-back" class="ui-button ui-button--text/);
   assert.match(shellJs, /mountComposer:\s*createSessionComposer/);
@@ -2046,24 +2107,64 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
 
 
 test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度、连续线性 10px/5px 边距、1px 内描边与等高防跳动", async () => {
-  const [css, shellJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
-  ]);
+  const css = loadHarnessCss();
+  const shellJs = await readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8");
   assert.match(shellJs, /applySearchInput\(searchControl,/);
-  assert.match(css, /\.ui-input-action-wrap\{--ui-input-height:36px;--ui-input-pad-x:var\(--ui-control-pad-x,10px\);display:flex;align-items:center;[^}]*min-width:60px;[^}]*height:var\(--ui-input-height\);min-height:var\(--ui-input-height\);border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);/);
-  assert.match(css, /\.ui-input-action-wrap:focus-within\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
-  assert.match(css, /\.ui-input-search>\.ui-input-search-field\{padding-right:var\(--ui-input-pad-x\)\}/);
-  assert.match(css, /\.ui-input-search:has\(>\.ui-input-search-clear:not\(\[hidden\]\)\)>\.ui-input-search-field\{padding-right:0\}/);
-  assert.match(css, /\.ui-input-action-btn\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;/);
-  assert.match(css, /\.sidebar-search-control\{font-size:var\(--control-font-size-sm\)\}/);
-  assert.match(css, /--ui-control-pad-x:calc\(5px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 80\)/);
-  assert.match(css, /\.new-chat\{[^}]*height:36px;min-height:36px;[^}]*font-size:var\(--control-font-size-md\)\}/);
-  assert.match(css, /\.ui-datetime-trigger\{[^}]*--ui-datetime-height:36px;--ui-datetime-pad-x:var\(--ui-control-pad-x,10px\);[^}]*min-width:60px;[^}]*height:var\(--ui-datetime-height\);min-height:var\(--ui-datetime-height\);padding:0 var\(--ui-datetime-pad-x\);border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);color:var\(--text\);font-size:var\(--control-font-size-md\);/);
-  assert.match(css, /\.ui-datetime-trigger:focus-visible,:root:not\(\[data-input-modality=pointer\]\) \.ui-datetime-trigger--mode-icon:focus-within,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger--mode-icon\[data-input-focused=true\]:focus-within,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger\[aria-expanded=true\]\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
-  assert.match(css, /:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-input-action-wrap\[data-input-focused=true\]:focus-within,:root:not\(\[data-input-modality=pointer\]\) \.ui-input-action-wrap:focus-within\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
-  assert.match(css, /\.ui-datetime-trigger\[aria-invalid=true\]\{border-color:var\(--danger\)\}/);
-  assert.match(css, /\.ui-datetime-trigger--compact\{--ui-datetime-pad-x:5px\}/);
+  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "--ui-input-height", "36px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "display", "flex", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "align-items", "center", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "min-width", "60px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "height", "var(--ui-input-height)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "min-height", "var(--ui-input-height)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "border", "1px solid var(--line)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "border-radius", "var(--radius-control)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-wrap", "background", /^var\(--composer-bg,\s*var\(--bg\)\)$/, { media: null }));
+  for (const focusSel of [
+    ":is(:root, :root[data-input-modality=pointer]) .ui-input-action-wrap[data-input-focused=true]:focus-within",
+    ":root:not([data-input-modality=pointer]) .ui-input-action-wrap:focus-within",
+  ]) {
+    assert.ok(css.hasDeclaration(focusSel, "outline", "1px solid var(--focus-ring)", { media: null }));
+    assert.ok(css.hasDeclaration(focusSel, "outline-offset", "-1px", { media: null }));
+    assert.ok(css.hasDeclaration(focusSel, "border-color", "transparent", { media: null }));
+  }
+  assert.ok(css.hasDeclaration(".ui-input-search > .ui-input-search-field", "padding-right", "var(--ui-input-pad-x)"));
+  assert.ok(css.hasDeclaration(/^\.ui-input-search:has\(\s*>\s*\.ui-input-search-clear:not\(\[hidden\]\)\)\s*>\s*\.ui-input-search-field$/, "padding-right", "0"));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "display", "inline-flex", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "align-items", "center", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "justify-content", "center", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "flex", "0 0 auto", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "width", "auto", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "min-width", "32px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "height", "100%", { media: null }));
+  assert.ok(css.hasDeclaration(".sidebar-search-control", "font-size", "var(--control-font-size-sm)"));
+  assert.ok(css.hasDeclaration(":root", "--ui-control-pad-x", /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/, { media: null }));
+  assert.ok(css.hasDeclaration(".new-chat", "height", "36px", { media: null }));
+  assert.ok(css.hasDeclaration(".new-chat", "min-height", "36px", { media: null }));
+  assert.ok(css.hasDeclaration(".new-chat", "font-size", "var(--control-font-size-md)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "--ui-datetime-height", "36px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "--ui-datetime-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "min-width", "60px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "height", "var(--ui-datetime-height)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "min-height", "var(--ui-datetime-height)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "padding", "0 var(--ui-datetime-pad-x)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "border", "1px solid var(--line)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "border-radius", "var(--radius-control)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "background", /^var\(--composer-bg,\s*var\(--bg\)\)$/, { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "color", "var(--text)", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger", "font-size", "var(--control-font-size-md)", { media: null }));
+  for (const dtFocusSel of [
+    ":root:not([data-input-modality=pointer]) .ui-datetime-trigger:focus-visible",
+    ":root:not([data-input-modality=pointer]) .ui-datetime-trigger--mode-icon:focus-within",
+    ":is(:root, :root[data-input-modality=pointer]) .ui-datetime-trigger--mode-icon[data-input-focused=true]:focus-within",
+    ":is(:root, :root[data-input-modality=pointer]) .ui-datetime-trigger[aria-expanded=true]",
+  ]) {
+    assert.ok(css.hasDeclaration(dtFocusSel, "outline", "1px solid var(--focus-ring)", { media: null }));
+    assert.ok(css.hasDeclaration(dtFocusSel, "outline-offset", "-1px", { media: null }));
+    assert.ok(css.hasDeclaration(dtFocusSel, "border-color", "transparent", { media: null }));
+  }
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger[aria-invalid=true]", "border-color", "var(--danger)"));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger--compact", "--ui-datetime-pad-x", "5px"));
 });
 
 
@@ -2672,8 +2773,8 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
 
 
 test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定时任务统一接入 ui/datetime.js、无原生 datetime-local、满足第 55 条比例与分层关闭", async () => {
-  const [css, scheduledMessageJs, scheduledTasksJs, globalInputJs, datetimeJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
+  const css = loadHarnessCss();
+  const [scheduledMessageJs, scheduledTasksJs, globalInputJs, datetimeJs] = await Promise.all([
     readFile(new URL("../../assets/harness/features/composer/scheduled-message.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/global-input.js", import.meta.url), "utf8"),
@@ -2696,22 +2797,45 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   assert.match(overlayCoordinatorJs, /id:\s*"global-datetime"[\s\S]*?escPriority:\s*30[\s\S]*?isDateTimeOwnedPopup\(activePopup\)[\s\S]*?closeDateTimePicker\(\{\s*restoreFocus:\s*true,\s*revert:\s*true\s*\}\)/);
 
   // CSS 几何契约：宽大于高日期格（38×28px）、列距 6px > 行距 3px、左快捷栏 118px、右日历列 326px、时间双 Select 80×32px、双触发模式与顶层 popover 显隐
-  assert.match(css, /\.ui-datetime-trigger--mode-icon\{gap:0;padding:0;cursor:text\}/);
-  assert.match(css, /\.ui-datetime-trigger>\.ui-datetime-input\{flex:1 1 auto;min-width:0;width:100%;height:100%;padding:0 0 0 var\(--ui-datetime-pad-x\);border:0;/);
-  assert.match(css, /\.ui-datetime-trigger>\.ui-datetime-icon-btn\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;height:100%;padding:0 var\(--ui-datetime-pad-x\) 0 8px;/);
-  assert.match(css, /\.ui-datetime-popover\{[^}]*--dt-cell-w:38px;--dt-cell-h:28px;--dt-col-gap:6px;--dt-row-gap:3px;[^}]*position:fixed;inset:auto;margin:0;/);
-  assert.match(css, /\.ui-datetime-popover\[popover\]:not\(:popover-open\)\{display:none\}/);
-  assert.match(css, /\.ui-datetime-presets\{width:118px;/);
-  assert.match(css, /\.ui-datetime-content\{width:326px;/);
-  assert.match(css, /\.ui-datetime-time-select\{width:calc\(80 \* var\(--ui-narrow-unit,1px\)\);min-width:60px;height:32px;min-height:32px;/);
-  assert.match(css, /\.ui-datetime-footer\{display:flex;align-items:center;justify-content:space-between;/);
-  assert.match(css, /@media\(max-width:760px\)\{\.ui-datetime-body\{flex-direction:column\}/);
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger--mode-icon", "gap", "0"));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger--mode-icon", "padding", "0"));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger--mode-icon", "cursor", "text"));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "flex", "1 1 auto"));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "min-width", "0"));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "width", "100%"));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "height", "100%"));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "padding", "0 0 0 var(--ui-datetime-pad-x)"));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-input", "border", "0"));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "display", "inline-flex", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "align-items", "center", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "justify-content", "center", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "flex", "0 0 auto", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "height", "100%", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "padding", "0 var(--ui-datetime-pad-x) 0 8px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-popover", "--dt-cell-w", "38px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-popover", "--dt-cell-h", "28px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-popover", "--dt-col-gap", "6px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-popover", "--dt-row-gap", "3px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-popover", "position", "fixed", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-popover", "inset", "auto", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-popover", "margin", "0", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-popover[popover]:not(:popover-open)", "display", "none"));
+  assert.ok(css.hasDeclaration(".ui-datetime-presets", "width", "118px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-content", "width", "326px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-time-select", "width", /^calc\(80 \* var\(--ui-narrow-unit,\s*1px\)\)$/, { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-time-select", "min-width", "60px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-time-select", "height", "32px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-time-select", "min-height", "32px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-datetime-footer", "display", "flex"));
+  assert.ok(css.hasDeclaration(".ui-datetime-footer", "align-items", "center"));
+  assert.ok(css.hasDeclaration(".ui-datetime-footer", "justify-content", "space-between"));
+  assert.ok(css.hasDeclaration(".ui-datetime-body", "flex-direction", "column", { media: "(max-width: 760px)" }));
 });
 
 
 test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形规格设置，不承担布局、边距、底框或热区职责", async () => {
-  const [css, editedFilesJs, taskViewsJs, dialogJs, apiSettingsJs, historyViewJs, turnErrorJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
+  const css = loadHarnessCss();
+  const [editedFilesJs, taskViewsJs, dialogJs, apiSettingsJs, historyViewJs, turnErrorJs] = await Promise.all([
     readFile(new URL("../../assets/harness/features/messages/edited-files.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/task-views.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
@@ -2721,7 +2845,7 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   ]);
 
   // 1. 全量校验 .ui-icon 及所有附加在 icon() 节点上的扩展图标类不得通过非零 padding / margin（含逻辑属性）承担布局职责；
-  //    去注释后按完整规则块扫描，覆盖单行、多行及媒体查询内规则，防止改用别名类或换行写法绕过门禁。
+  //    经 harness-css-helper 遍历结构化规则，天然覆盖多文件拆分、@layer、多行及媒体查询内规则，防止改用别名类或换行写法绕过门禁。
   const iconClasses = new Set(["ui-icon"]);
   async function collectIconClasses(dirUrl) {
     const entries = await readdir(dirUrl, { withFileTypes: true });
@@ -2747,23 +2871,33 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   await collectIconClasses(new URL("../../assets/harness/", import.meta.url));
   assert.ok(iconClasses.has("reconnecting-chevron"), "门禁应自动覆盖附加在 icon() 上的扩展图标类");
 
-  const spacingRe = /(?:^|[\s;])(?:padding(?:-(?:top|right|bottom|left|inline(?:-(?:start|end))?|block(?:-(?:start|end))?))?|margin(?:-(?:top|right|bottom|left|inline(?:-(?:start|end))?|block(?:-(?:start|end))?))?)\s*:\s*(?!0(?:[;\s}]|$))/i;
-  const findIconSpacingViolations = (sourceCss) => {
-    const stripped = sourceCss.replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\n]/g, ""));
+  const spacingPropRe = /^(?:padding|margin)(?:-(?:top|right|bottom|left|inline(?:-(?:start|end))?|block(?:-(?:start|end))?))?$/i;
+  const zeroSpacingValRe = /^0(?:[a-z%]+)?(?:\s+0(?:[a-z%]+)?)*$/i;
+  const extractSelectorSubject = sel => {
+    // 仅按顶层组合器切取复合选择器末段（目标元素自身），并剥离 :has(...) / :not(...) 条件参数，避免把外层容器误判为图标本体。
+    let depth = 0;
+    let lastCut = -1;
+    for (let i = 0; i < sel.length; i++) {
+      const ch = sel[i];
+      if (ch === "(" || ch === "[") depth++;
+      else if ((ch === ")" || ch === "]") && depth > 0) depth--;
+      else if (depth === 0 && /[\s>+~]/.test(ch)) lastCut = i;
+    }
+    return sel.slice(lastCut + 1).replace(/:(?:has|not)\([^)]*\)/g, "");
+  };
+  const findIconSpacingViolations = (sheetOrCss) => {
+    const sheet = typeof sheetOrCss === "string" ? parseCss(sheetOrCss) : sheetOrCss;
     const found = [];
-    for (const match of stripped.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-      const rawSelector = match[1].trim();
-      const body = match[2].trim();
-      if (!rawSelector || rawSelector.startsWith("@") || !spacingRe.test(body)) continue;
-      const targetsIcon = rawSelector.split(",").some(part => {
-        // 仅检查复合选择器末段（目标元素自身），避免把外层容器选择器误判为图标本体。
-        const subject = part.trim().split(/[\s>+~]+/).pop() || "";
+    for (const rule of sheet.allRules) {
+      const badDecls = rule.declarations.filter(d => spacingPropRe.test(d.prop) && !zeroSpacingValRe.test(d.value.trim()));
+      if (badDecls.length === 0) continue;
+      const targetsIcon = rule.normalizedSelectors.some(sel => {
+        const subject = extractSelectorSubject(sel);
         const classTokens = [...subject.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(m => m[1]);
         return classTokens.some(cls => iconClasses.has(cls));
       });
       if (targetsIcon) {
-        const lineNo = stripped.slice(0, match.index).split("\n").length;
-        found.push(`L${lineNo}: ${rawSelector}{${body}}`);
+        found.push(`${rule.source}#${rule.order}: ${rule.selectorText}{${badDecls.map(d => `${d.prop}:${d.value}`).join(";")}}`);
       }
     }
     return found;
@@ -2783,21 +2917,54 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   assert.match(apiSettingsJs, /createStateBlock\(/);
   assert.match(historyViewJs, /element\("span",\s*"fork-source-icon"\)/);
   assert.match(turnErrorJs, /element\("span",\s*"activity-error-chevron"\)/);
-  assert.match(css, /\.edited-files-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:40px;height:40px;/);
-  assert.match(css, /\.edited-files-icon>\.ui-icon\{width:20px;height:20px\}/);
-  assert.match(css, /\.task-detail-state-check\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:12px;height:12px;/);
-  assert.match(css, /\.confirmation-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:36px;height:36px;/);
-  assert.match(css, /\.confirmation-icon>\.ui-icon\{width:18px;height:18px\}/);
-  assert.match(css, /\.confirmation-close\{[^}]*width:28px;height:28px;/);
-  assert.match(css, /\.confirmation-close>\.ui-icon\{width:15px;height:15px\}/);
-  assert.match(css, /\.ui-button--danger\{background:var\(--danger-solid,var\(--danger\)\)/);
+  assert.ok(css.hasDeclaration(".edited-files-icon", "display", "inline-flex"));
+  assert.ok(css.hasDeclaration(".edited-files-icon", "align-items", "center"));
+  assert.ok(css.hasDeclaration(".edited-files-icon", "justify-content", "center"));
+  assert.ok(css.hasDeclaration(".edited-files-icon", "width", "40px"));
+  assert.ok(css.hasDeclaration(".edited-files-icon", "height", "40px"));
+  assert.ok(css.hasDeclaration(".edited-files-icon > .ui-icon", "width", "20px"));
+  assert.ok(css.hasDeclaration(".edited-files-icon > .ui-icon", "height", "20px"));
+  assert.ok(css.hasDeclaration(".task-detail-state-check", "display", "inline-flex"));
+  assert.ok(css.hasDeclaration(".task-detail-state-check", "align-items", "center"));
+  assert.ok(css.hasDeclaration(".task-detail-state-check", "justify-content", "center"));
+  assert.ok(css.hasDeclaration(".task-detail-state-check", "width", "12px"));
+  assert.ok(css.hasDeclaration(".task-detail-state-check", "height", "12px"));
+  assert.ok(css.hasDeclaration(".confirmation-icon", "display", "inline-flex"));
+  assert.ok(css.hasDeclaration(".confirmation-icon", "align-items", "center"));
+  assert.ok(css.hasDeclaration(".confirmation-icon", "justify-content", "center"));
+  assert.ok(css.hasDeclaration(".confirmation-icon", "width", "36px"));
+  assert.ok(css.hasDeclaration(".confirmation-icon", "height", "36px"));
+  assert.ok(css.hasDeclaration(".confirmation-icon > .ui-icon", "width", "18px"));
+  assert.ok(css.hasDeclaration(".confirmation-icon > .ui-icon", "height", "18px"));
+  assert.ok(css.hasDeclaration(".confirmation-close", "width", "28px"));
+  assert.ok(css.hasDeclaration(".confirmation-close", "height", "28px"));
+  assert.ok(css.hasDeclaration(".confirmation-close > .ui-icon", "width", "15px"));
+  assert.ok(css.hasDeclaration(".confirmation-close > .ui-icon", "height", "15px"));
+  assert.ok(css.hasDeclaration(".ui-button--danger", "background", /^var\(--danger-solid,\s*var\(--danger\)\)$/));
   assert.match(dialogJs, /confirmation-dialog--danger/);
   assert.match(dialogJs, /confirmation-close/);
-  assert.match(css, /\.ui-state-icon\{display:inline-grid;place-items:center;width:40px;height:40px;/);
-  assert.match(css, /\.ui-state-icon>\.ui-icon,\.ui-state-icon>svg\{width:18px;height:18px\}/);
-  assert.match(css, /\.fork-source-icon\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 16px;width:16px;height:1\.5em;height:1lh\}/);
-  assert.match(css, /\.fork-source-icon>\.ui-icon\{width:16px;height:16px\}/);
-  assert.match(css, /\.activity-error-chevron\{flex:0 0 12px;width:12px;height:1\.55em;height:1lh;display:inline-flex;align-items:center;justify-content:center\}/);
+  assert.ok(css.hasDeclaration(".ui-state-icon", "display", "inline-grid"));
+  assert.ok(css.hasDeclaration(".ui-state-icon", "place-items", "center"));
+  assert.ok(css.hasDeclaration(".ui-state-icon", "width", "40px"));
+  assert.ok(css.hasDeclaration(".ui-state-icon", "height", "40px"));
+  assert.ok(css.hasDeclaration(".ui-state-icon > .ui-icon", "width", "18px"));
+  assert.ok(css.hasDeclaration(".ui-state-icon > .ui-icon", "height", "18px"));
+  assert.ok(css.hasDeclaration(".ui-state-icon > svg", "width", "18px"));
+  assert.ok(css.hasDeclaration(".ui-state-icon > svg", "height", "18px"));
+  assert.ok(css.hasDeclaration(".fork-source-icon", "display", "inline-flex"));
+  assert.ok(css.hasDeclaration(".fork-source-icon", "align-items", "center"));
+  assert.ok(css.hasDeclaration(".fork-source-icon", "justify-content", "center"));
+  assert.ok(css.hasDeclaration(".fork-source-icon", "flex", "0 0 16px"));
+  assert.ok(css.hasDeclaration(".fork-source-icon", "width", "16px"));
+  assert.deepEqual(css.getDeclarationValues(".fork-source-icon", "height", { media: null }), ["1.5em", "1lh"]);
+  assert.ok(css.hasDeclaration(".fork-source-icon > .ui-icon", "width", "16px"));
+  assert.ok(css.hasDeclaration(".fork-source-icon > .ui-icon", "height", "16px"));
+  assert.ok(css.hasDeclaration(".activity-error-chevron", "flex", "0 0 12px"));
+  assert.ok(css.hasDeclaration(".activity-error-chevron", "width", "12px"));
+  assert.deepEqual(css.getDeclarationValues(".activity-error-chevron", "height", { media: null }), ["1.55em", "1lh"]);
+  assert.ok(css.hasDeclaration(".activity-error-chevron", "display", "inline-flex"));
+  assert.ok(css.hasDeclaration(".activity-error-chevron", "align-items", "center"));
+  assert.ok(css.hasDeclaration(".activity-error-chevron", "justify-content", "center"));
 
   // 2.1 运行时 DOM 校验：可展开过程错误箭头通过独立 .activity-error-chevron 槽位包裹 .reconnecting-chevron
   withMockDom(() => {
@@ -2899,30 +3066,48 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
     readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
   ]);
-  for (const selector of [
-    /\.ui-input-action-btn\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;min-height:0;padding:0 8px;/,
-    /\.ui-input-action-btn:last-child\{padding-right:var\(--ui-input-pad-x\);/,
-    /\.ui-input-action-btn>\.ui-icon,\.ui-input-action-btn>svg\{width:16px;height:16px;flex:0 0 16px\}/,
-  ]) {
-    assert.match(css, selector);
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "display", "inline-flex", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "align-items", "center", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "justify-content", "center", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "flex", "0 0 auto", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "width", "auto", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "min-width", "32px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "height", "100%", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "min-height", "0", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn", "padding", "0 8px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-action-btn:last-child", "padding-right", "var(--ui-input-pad-x)"));
+  for (const iconSel of [".ui-input-action-btn > .ui-icon", ".ui-input-action-btn > svg"]) {
+    assert.ok(css.hasDeclaration(iconSel, "width", "16px", { media: null }));
+    assert.ok(css.hasDeclaration(iconSel, "height", "16px", { media: null }));
+    assert.ok(css.hasDeclaration(iconSel, "flex", "0 0 16px", { media: null }));
   }
   assert.match(shellCode, /applySearchInput\(searchControl,/);
   assert.match(instanceSettingsCode, /createSearchInput\(/);
   assert.match(apiSettingsJs, /createActionInput\(/);
   assert.match(remoteAccessCode, /createActionInput\(/);
-  assert.doesNotMatch(css, /\.instruction-selector-field \.select-trigger\{[^}]*padding:8px/);
+  assert.equal(css.hasAnyDeclaration(".instruction-selector-field .select-trigger", "padding", /^8px\b/), false);
 
   // 4. 公共菜单项统一高度与防压缩契约（DESIGN.md 第 54.1 条）：无描述项在含描述分组内留空但不缩高，且菜单项禁止被弹性容器压扁
-  assert.match(css, /:root\{--menu-item-described-height:calc\(var\(--menu-font-size\) \* 1\.4 \+ var\(--menu-label-gap\) \+ var\(--menu-description-font-size\) \* 1\.5 \+ var\(--menu-item-padding-block\) \* 2\)\}/);
-  assert.match(css, /\.menu-item\{[^}]*flex-shrink:0;[^}]*min-height:var\(--menu-item-height\);/);
-  assert.match(css, /:is\(\.popup-list,\.popup-options,\.menu-group\):has\(>\.menu-item:not\(\.popup-option-footer\)>\.menu-item-label:not\(\.menu-item-label-inline\)>\.menu-description\)>\.menu-item:not\(\.popup-option-footer\)\{min-height:var\(--menu-item-described-height\)\}/);
+  assert.ok(css.hasDeclaration(
+    ":root",
+    "--menu-item-described-height",
+    "calc(var(--menu-font-size) * 1.4 + var(--menu-label-gap) + var(--menu-description-font-size) * 1.5 + var(--menu-item-padding-block) * 2)",
+    { media: null },
+  ));
+  assert.ok(css.hasDeclaration(".menu-item", "flex-shrink", "0", { media: null }));
+  assert.ok(css.hasDeclaration(".menu-item", "min-height", "var(--menu-item-height)", { media: null }));
+  assert.ok(css.hasDeclaration(
+    /^:is\(\.popup-list,\s*\.popup-options,\s*\.menu-group\):has\(\s*>\s*\.menu-item:not\(\.popup-option-footer\)\s*>\s*\.menu-item-label:not\(\.menu-item-label-inline\)\s*>\s*\.menu-description\)\s*>\s*\.menu-item:not\(\.popup-option-footer\)$/,
+    "min-height",
+    "var(--menu-item-described-height)",
+  ));
 });
 
 
 test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地（常规、外观、会话命名、会话实例）", async () => {
   const inputModule = await import(new URL("../../assets/harness/ui/input.js", import.meta.url));
-  const [css, dialogJs, namingJs, instanceJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
+  const css = loadHarnessCss();
+  const [dialogJs, namingJs, instanceJs] = await Promise.all([
     readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
@@ -3008,28 +3193,37 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   assert.match(instanceJs, /createUnitInput\(/, "会话实例设置带单位数字框统一调用 createUnitInput");
 
   // 4. CSS 契约：单圈 1px 内描边、隐藏原生数字微调箭头、公共默认 100px 与设置页统一 120px 连续线性收缩联动
-  assert.match(css, /\.ui-input-unit\{--ui-input-height:36px;--ui-input-width:100px;--ui-input-responsive-width:calc\(100 \* var\(--ui-narrow-unit,1px\)\);--ui-input-pad-x:var\(--ui-control-pad-x,10px\);/);
-  assert.match(css, /\.ui-input-unit:focus-within\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
-  assert.match(css, /\.ui-input-unit:has\(>\.ui-input-unit-field\[aria-invalid=true\]\):focus-within\{outline-color:var\(--danger\);border-color:transparent\}/);
-  assert.match(css, /\.ui-input-unit>\.ui-input-unit-field::-webkit-inner-spin-button,/);
-  assert.match(css, /\.appearance-screen \.ui-input-unit\{[^}]*--ui-input-width:120px;--ui-input-responsive-width:var\(--settings-input-width\);/);
+  assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-height", "36px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-width", "100px", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-responsive-width", /^calc\(100 \* var\(--ui-narrow-unit,\s*1px\)\)$/, { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-unit", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, { media: null }));
+  const unitFocusSel = sel => !sel.includes(".appearance-screen") && /(?:^|\s)\.ui-input-unit:focus-within$/.test(sel);
+  assert.ok(css.hasDeclaration(unitFocusSel, "outline", "1px solid var(--focus-ring)", { media: null }));
+  assert.ok(css.hasDeclaration(unitFocusSel, "outline-offset", "-1px", { media: null }));
+  assert.ok(css.hasDeclaration(unitFocusSel, "border-color", "transparent", { media: null }));
+  const unitInvalidFocusSel = sel => !sel.includes(".appearance-screen")
+    && /(?:^|\s)\.ui-input-unit:has\(\s*>\s*\.ui-input-unit-field\[aria-invalid=true\]\):focus-within$/.test(sel);
+  assert.ok(css.hasDeclaration(unitInvalidFocusSel, "outline-color", "var(--danger)", { media: null }));
+  assert.ok(css.hasDeclaration(unitInvalidFocusSel, "border-color", "transparent", { media: null }));
+  assert.ok(css.hasDeclaration(".ui-input-unit > .ui-input-unit-field::-webkit-inner-spin-button", "appearance", "none"));
+  assert.ok(css.hasDeclaration(".appearance-screen .ui-input-unit", "--ui-input-width", "120px", { media: null }));
+  assert.ok(css.hasDeclaration(".appearance-screen .ui-input-unit", "--ui-input-responsive-width", "var(--settings-input-width)", { media: null }));
 });
 
 
 test("Harness 公共组件扩展（date-range / 普通单行与动作输入框）行为与共享样式标记契约", async () => {
+  const styleCss = loadHarnessCss();
   const [
     inputModule,
     buttonSource,
     selectSource,
     datetimeSource,
-    styleCss,
     viteConfig,
   ] = await Promise.all([
     import("../../assets/harness/ui/input.js"),
     readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/select.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/datetime.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-management/vite.config.ts", import.meta.url), "utf8"),
   ]);
 
@@ -3204,11 +3398,10 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   assert.equal(rangePicker.startMs, null);
   assert.equal(rangePicker.endMs, null);
 
-  // 3. style.css 的 @harness-shared-ui 标记完整配对并覆盖核心公共组件
-  const starts = [...styleCss.matchAll(/@harness-shared-ui:start\s+([a-z0-9-]+)/g)].map(m => m[1]);
-  const ends = [...styleCss.matchAll(/@harness-shared-ui:end\s+([a-z0-9-]+)/g)].map(m => m[1]);
-  assert.ok(starts.length >= 6, "style.css 应标记全部公共组件共享样式块");
-  assert.deepEqual(starts, ends, "@harness-shared-ui 起止标记名称和顺序必须一一配对");
+  // 3. 共享样式的 @harness-shared-ui 标记完整配对并覆盖核心公共组件
+  const { blocks, errors } = styleCss.listSharedUiBlocks();
+  assert.deepEqual(errors, [], `@harness-shared-ui 起止标记名称和顺序必须一一配对: ${errors.join("; ")}`);
+  assert.ok(blocks.length >= 6, "style.css 应标记全部公共组件共享样式块");
   assert.match(viteConfig, /virtual:harness-ui-components\.css/, "vite.config.ts 应直接提取共享公共组件样式");
   assert.match(viteConfig, /"@harness-ui"/, "vite.config.ts 应声明 @harness-ui 别名指向 assets/harness/ui");
 });
@@ -3395,12 +3588,12 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
     const content = await readFile(new URL(relPath, SCRIPTS_BASE_URL), "utf8");
     assert.match(content, pattern, `${relPath} 应已迁入公共 ui/input.js`);
   }
-  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.doesNotMatch(styleCss, /(?:^|\n)\.instance-api-secret-wrap\{/, "API Key 密文框私有外框样式应已收口至 .ui-input-action-wrap");
-  assert.doesNotMatch(styleCss, /(?:^|\n)\.instance-api-input\{/, "API 设置页普通输入框私有样式应已收口至 .ui-input");
-  assert.doesNotMatch(styleCss, /(?:^|\n)\.remote-input\{/, "远程页输入框私有样式应已收口至 .ui-input");
-  assert.doesNotMatch(styleCss, /(?:^|\n)\.sidebar-search-clear\{/, "侧栏搜索清除按钮私有样式应已收口至 .ui-input-action-btn");
-  assert.doesNotMatch(styleCss, /(?:^|\n)\.instance-settings-search-clear\{/, "设置搜索清除按钮私有样式应已收口至 .ui-input-action-btn");
+  const styleCss = loadHarnessCss();
+  assert.equal(styleCss.findRules(".instance-api-secret-wrap").length, 0, "API Key 密文框私有外框样式应已收口至 .ui-input-action-wrap");
+  assert.equal(styleCss.findRules(".instance-api-input").length, 0, "API 设置页普通输入框私有样式应已收口至 .ui-input");
+  assert.equal(styleCss.findRules(".remote-input").length, 0, "远程页输入框私有样式应已收口至 .ui-input");
+  assert.equal(styleCss.findRules(".sidebar-search-clear").length, 0, "侧栏搜索清除按钮私有样式应已收口至 .ui-input-action-btn");
+  assert.equal(styleCss.findRules(".instance-settings-search-clear").length, 0, "设置搜索清除按钮私有样式应已收口至 .ui-input-action-btn");
 });
 
 

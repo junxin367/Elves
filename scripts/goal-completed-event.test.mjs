@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
 
 class FakeElement {
   constructor(tag) {
@@ -322,11 +323,29 @@ test("AGY 运行态目标支持精确动态计时（兼容 startedAtMs 与旧版
 });
 
 test("style.css 全局为全部 .transcript-event 应用双侧渐变淡出横线并定义目标完成语义色与旧版兜底", async () => {
-  const css = await readFile(path.join(rootDir, "assets/harness/style.css"), "utf8");
-  assert.match(css, /\.transcript-event::before\{background:linear-gradient\(90deg,transparent,/);
-  assert.match(css, /\.transcript-event::after\{background:linear-gradient\(90deg,var\(--transcript-event-line-end/);
-  assert.match(css, /@supports \(color:color-mix\(in srgb,red,blue\)\)\{\.transcript-event\.goal-event\.goal-event--completed\{--transcript-event-line-end:/);
-  assert.match(css, /\.transcript-event-tooltip\[data-pinned=true\]\{pointer-events:auto;/);
+  const css = loadHarnessCss();
+  assert.ok(
+    css.hasDeclaration(".transcript-event::before", "background", /^linear-gradient\(90deg,\s*transparent,/),
+    ".transcript-event::before 须应用由透明起笔的渐变横线"
+  );
+  assert.ok(
+    css.hasDeclaration(".transcript-event::after", "background", /^linear-gradient\(90deg,\s*var\(--transcript-event-line-end/),
+    ".transcript-event::after 须应用由 --transcript-event-line-end 起笔的渐变横线"
+  );
+  assert.ok(
+    css.hasDeclaration(".transcript-event.goal-event.goal-event--completed", "--transcript-event-line-end", { supports: null }),
+    ".transcript-event.goal-event.goal-event--completed 须提供无 color-mix 时的旧版兜底变量"
+  );
+  assert.ok(
+    css.hasDeclaration(
+      ".transcript-event.goal-event.goal-event--completed",
+      "--transcript-event-line-end",
+      undefined,
+      { supports: "color: color-mix(in srgb, red, blue)" }
+    ),
+    "@supports (color: color-mix(in srgb, red, blue)) 内须覆盖 --transcript-event-line-end 语义色"
+  );
+  assert.equal(css.getDeclarationValue(".composer-tooltip.transcript-event-tooltip[data-pinned=true]", "pointer-events"), "auto");
   assert.equal(storedTranscriptEventTypes.has("goalCompleted"), true);
   assert.equal(storedTranscriptEventTypes.has("claudeTaskNotification"), false);
   assert.equal(isFingerprintItemCompleted({ id: "codex-goal-1", type: "goalCompleted", backend: "codex" }, false), true);

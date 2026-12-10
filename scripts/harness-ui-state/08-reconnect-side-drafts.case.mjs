@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { sessionStatusPresentation } from "../../assets/harness/session-status.js";
 import {
   channels,
@@ -2427,13 +2427,14 @@ test("服务连接变化后，旧模型读取晚到不能覆盖新目录", async
 });
 
 
-test("Claude 会话图标使用品牌色，间距仅由列表 gap 提供", async () => {
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
-    .filter(([, selectors]) => selectors.split(",").some(selector => selector.trim() === ".thread-link>.claude-session-icon"))
-    .map(([, , declarations]) => declarations).join(";");
-  assert.match(rules, /(?:^|;)\s*color\s*:\s*#d97757\s*(?:;|$)/);
-  assert.doesNotMatch(rules, /\bmargin(?:-right)?\s*:/);
+test("Claude 会话图标使用品牌色，间距仅由列表 gap 提供", () => {
+  const sheet = loadHarnessCss();
+  const entries = sheet.getDeclarationEntries(".thread-link > .claude-session-icon");
+  assert.ok(sheet.hasDeclaration(".thread-link > .claude-session-icon", "color", "#d97757"));
+  assert.equal(
+    entries.some(entry => entry.prop === "margin" || entry.prop === "margin-right"),
+    false,
+  );
 });
 
 

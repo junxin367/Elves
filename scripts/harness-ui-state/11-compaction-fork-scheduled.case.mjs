@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { loadHarnessAppSource } from "../harness-source.mjs";
 import { messageActionState, renderMessageActions } from "../../assets/harness/message-actions.js";
 import { formatDateTime, formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount } from "../../assets/harness/format.js";
@@ -1890,10 +1891,14 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
   token.onpointerdown({ isPrimary: true, button: 2, preventDefault: () => prevented++ });
   token.onpointerdown({ isPrimary: false, button: 0, preventDefault: () => prevented++ });
   assert.equal(prevented, 1, "只处理主指针的普通点击");
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.inline-scheduled\{cursor:pointer\}/, "可用态鼠标悬停显示手型光标");
-  assert.match(css, /\.prompt-editor:not\(\[aria-disabled=true\]\)\s+\.inline-scheduled:hover>\.inline-skill-name\{text-decoration:underline;text-underline-offset:3px\}/, "悬停显示文字下划线反馈且不改变行内尺寸");
-  assert.match(css, /\.prompt-editor\[aria-disabled=true\]\s+\.inline-scheduled\{cursor:not-allowed\}/, "禁用态编辑框显示禁止光标");
+  const css = loadHarnessCss();
+  assert.ok(css.hasDeclaration(".inline-scheduled", "cursor", "pointer"), "可用态鼠标悬停显示手型光标");
+  assert.ok(
+    css.hasDeclaration(".prompt-editor:not([aria-disabled=true]) .inline-scheduled:hover > .inline-skill-name", "text-decoration", "underline")
+      && css.hasDeclaration(".prompt-editor:not([aria-disabled=true]) .inline-scheduled:hover > .inline-skill-name", "text-underline-offset", "3px"),
+    "悬停显示文字下划线反馈且不改变行内尺寸",
+  );
+  assert.ok(css.hasDeclaration(".prompt-editor[aria-disabled=true] .inline-scheduled", "cursor", "not-allowed"), "禁用态编辑框显示禁止光标");
   const composerJs = await readFile(new URL("../../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
   assert.match(composerJs, /closest\?\.\("\.inline-scheduled"\)\s*&&\s*prompt\.getAttribute\("aria-disabled"\)\s*!==\s*"true"/, "禁用态点击定时标签不打开选择器");
 });
@@ -1914,10 +1919,10 @@ test("Antigravity 权限模式、无限制警示色、会话身份与图标品�
   assert.equal(permissionLabel("antigravity", "bypassPermissions"), "无限制");
   assert.equal(permissionLabel("antigravity", ""), "询问确认");
 
-  const cssSource = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(cssSource, /\.permission-button\[data-permission-backend=antigravity\]\[data-permission-mode=bypassPermissions\]/);
-  assert.match(cssSource, /\.composer-antigravity-permissions-popup \.popup-option\[data-value=bypassPermissions\]/);
-  assert.match(cssSource, /\.composer-antigravity-permissions-popup \.popup-note/);
+  const css = loadHarnessCss();
+  assert.ok(css.findRules(".permission-button[data-permission-backend=antigravity][data-permission-mode=bypassPermissions]").length > 0);
+  assert.ok(css.findRules(/\.composer-antigravity-permissions-popup \.popup-option\[data-value=bypassPermissions\]/).length > 0);
+  assert.ok(css.findRules(".composer-antigravity-permissions-popup .popup-note").length > 0);
 
   const capabilitiesSource = await readFile(new URL("../../assets/harness/features/session/capabilities.js", import.meta.url), "utf8");
   const iconsSource = await readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8");
@@ -2587,13 +2592,28 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   const visibilityRows = page.querySelectorAll(".instance-model-visibility-row");
   assert.equal(visibilityRows.length, 1, "显示模型行应带专用类名以便手机端纵向排列");
   assert.ok(visibilityRows[0].children.includes(trigger), "显示模型多选触发器应位于该行内");
-  const cssText = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  const baseVisibilityIdx = cssText.indexOf(".appearance-screen .select-trigger.instance-model-visibility-trigger{");
-  const mobileVisibilityIdx = cssText.indexOf(".appearance-screen .instance-settings-content .select-trigger.instance-model-visibility-trigger{");
-  assert.ok(baseVisibilityIdx > 0 && mobileVisibilityIdx > baseVisibilityIdx,
-    "手机端显示模型 100% 宽度规则必须位于基础 240px 规则之后，防止窄屏将左侧文案挤成单字竖排");
-  assert.ok(cssText.indexOf(".appearance-screen .instance-settings-content .appearance-card .instance-model-visibility-row{") > baseVisibilityIdx,
-    "手机端显示模型纵向排列规则必须位于后置媒体查询内");
+  // 使用结构化规则级联序号与媒体查询上下文校验先后顺序，兼容样式拆文件与 @layer 包裹。
+  const css = loadHarnessCss();
+  const baseVisibilityRule = css.findRules(
+    ".appearance-screen .select-trigger.instance-model-visibility-trigger",
+    { media: null },
+  ).at(-1);
+  const mobileVisibilityRule = css.findRules(
+    ".appearance-screen .instance-settings-content .select-trigger.instance-model-visibility-trigger",
+    { media: /max-width:\s*760px/ },
+  ).at(-1);
+  assert.ok(
+    baseVisibilityRule && mobileVisibilityRule && mobileVisibilityRule.order > baseVisibilityRule.order,
+    "手机端显示模型 100% 宽度规则必须位于基础 240px 规则之后，防止窄屏将左侧文案挤成单字竖排",
+  );
+  const mobileRowRule = css.findRules(
+    ".appearance-screen .instance-settings-content .appearance-card .instance-model-visibility-row",
+    { media: /max-width:\s*760px/ },
+  ).at(-1);
+  assert.ok(
+    mobileRowRule && mobileRowRule.order > baseVisibilityRule.order,
+    "手机端显示模型纵向排列规则必须位于后置媒体查询内",
+  );
   assert.equal(findById("settings-general-model"), null, "实例默认值（默认模型）已移除");
   assert.equal(findById("settings-general-reasoningEffort"), null, "实例默认值（默认思考深度）已移除");
   const sectionHeadings = page.querySelectorAll(".instance-settings-section-heading")
@@ -2936,18 +2956,41 @@ test("Token 明细按双列显示整串数量与金额，汇总行同排显示�
     .render(multiModelRoot);
   assert.equal(multiModelRoot.children[0].children[0].textContent, "model-a / model-b");
   // 校验两列等宽网格布局、方案 A 双列汇总行（左本轮/右累计）与单侧汇总跨列回退。
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.composer-metrics-detail-body\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
-  assert.match(css, /\.composer-metrics-detail-usage,\.composer-metrics-detail-timings\{[^}]*grid-template-columns:subgrid/);
-  assert.match(css, /\.composer-metrics-detail-totals\{[^}]*grid-column:1\/-1;display:grid;grid-template-columns:subgrid/);
-  assert.match(css, /\.composer-metrics-detail-totals:first-child\{[^}]*border-top:0/);
-  assert.match(css, /\.composer-metrics-detail-totals>\.composer-metrics-detail-field :is\(\.composer-metrics-detail-label,\.composer-metrics-detail-fee\)\{color:inherit\}/);
-  assert.match(css, /\.composer-metrics-detail-totals>\.composer-metrics-detail-field \.composer-metrics-detail-value::before,\.composer-metrics-detail-totals>\.composer-metrics-detail-field \.composer-metrics-detail-value::after\{font-weight:400\}/);
-  assert.match(css, /\.composer-metrics-detail-totals\.is-single>\.composer-metrics-detail-field\{[^}]*grid-column:1\/-1/);
-  assert.match(css, /@media\(max-width:340px\)\{\.composer-tooltip\.composer-metrics-detail\{--detail-pad:7px;--detail-gutter:8px;--detail-gap:5px\}\}/);
-  assert.doesNotMatch(css, /\.composer-metrics-detail-(?:field:nth-child|timing-item:last-child)[^{]*\{[^}]*grid-column:1\/-1/);
-  assert.match(css, /\.composer-metrics-detail-value\{[^}]*min-width:0;max-width:100%/);
-  assert.match(css, /\.composer-anchor>\.composer-metrics\{[^}]*cursor:pointer/);
+  const css = loadHarnessCss();
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-body", "grid-template-columns", /^repeat\(2,\s*minmax\(0,\s*1fr\)\)$/));
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-usage", "grid-template-columns", "subgrid"));
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-timings", "grid-template-columns", "subgrid"));
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-totals", "grid-column", /^1\s*\/\s*-1$/));
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-totals", "display", "grid"));
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-totals", "grid-template-columns", "subgrid"));
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-totals:first-child", "border-top", "0"));
+  assert.ok(css.hasDeclaration(
+    ".composer-metrics-detail-totals > .composer-metrics-detail-field :is(.composer-metrics-detail-label, .composer-metrics-detail-fee)",
+    "color",
+    "inherit",
+  ));
+  assert.ok(css.hasDeclaration(
+    ".composer-metrics-detail-totals > .composer-metrics-detail-field .composer-metrics-detail-value::before",
+    "font-weight",
+    "400",
+  ));
+  assert.ok(css.hasDeclaration(
+    ".composer-metrics-detail-totals > .composer-metrics-detail-field .composer-metrics-detail-value::after",
+    "font-weight",
+    "400",
+  ));
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-totals.is-single > .composer-metrics-detail-field", "grid-column", /^1\s*\/\s*-1$/));
+  assert.ok(css.hasDeclaration(".composer-tooltip.composer-metrics-detail", "--detail-pad", "7px", { media: "(max-width: 340px)" }));
+  assert.ok(css.hasDeclaration(".composer-tooltip.composer-metrics-detail", "--detail-gutter", "8px", { media: "(max-width: 340px)" }));
+  assert.ok(css.hasDeclaration(".composer-tooltip.composer-metrics-detail", "--detail-gap", "5px", { media: "(max-width: 340px)" }));
+  assert.equal(
+    css.findRules(/\.composer-metrics-detail-(?:field:nth-child|timing-item:last-child)/)
+      .some(rule => rule.declarations.some(d => d.prop === "grid-column" && /^1\s*\/\s*-1$/.test(d.value))),
+    false,
+  );
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-value", "min-width", "0"));
+  assert.ok(css.hasDeclaration(".composer-metrics-detail-value", "max-width", "100%"));
+  assert.ok(css.hasDeclaration(".composer-anchor > .composer-metrics", "cursor", "pointer", { media: null }));
 });
 
 

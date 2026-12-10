@@ -18,6 +18,15 @@ import {
 } from "../assets/harness/ui/mobile-screen.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "../assets/harness/session-status.js";
 import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "../assets/harness/format.js";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
+
+function keyframeStepMap(sheet, name, key) {
+  const kf = sheet.getKeyframes(name)[0];
+  assert.ok(kf, `须定义 @keyframes ${name}`);
+  const step = kf.steps.find(s => s.keys.includes(key));
+  assert.ok(step, `@keyframes ${name} 须包含 ${key} 关键帧`);
+  return new Map(step.declarations.map(d => [d.prop, d.value]));
+}
 
 const source = await readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8");
 const wrapper = source.slice(source.indexOf("export function mountSessionTools("),
@@ -936,9 +945,12 @@ test("侧边执行优先于未读，隐藏标签和切换主会话保持独立�
   assert.equal(symbol.classList.contains("unread"), false);
   assert.equal(symbol.classList.contains("spinner"), false);
   assert.equal(button.getAttribute("aria-label"), "侧边 A");
-  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.workspace-reader-tab-icon\.unread>svg\{display:none\}/);
-  assert.match(css, /\.workspace-reader-tab-icon\.unread::before\{[^}]*width:6px;[^}]*height:6px;[^}]*background:#3076df/);
+  const css = loadHarnessCss();
+  assert.equal(css.getDeclarationValue(".workspace-reader-tab-icon.unread > svg", "display"), "none");
+  const unreadDot = css.getDeclarations(".workspace-reader-tab-icon.unread::before", { media: null });
+  assert.equal(unreadDot.get("width"), "6px");
+  assert.equal(unreadDot.get("height"), "6px");
+  assert.equal(unreadDot.get("background"), "#3076df");
   h.api.dispose();
 });
 
@@ -1797,22 +1809,62 @@ test("新标签页功能入口包在居中内容区中，样式限制卡片最�
   launcher.dispose();
   assert.equal(host.children.length, 0);
 
-  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.task-launcher\{[^}]*--task-launcher-card-min-w:120px;[^}]*--task-launcher-card-max-w:168px;[^}]*--task-launcher-card-min-h:68px;[^}]*--task-launcher-card-max-h:108px;/);
-  assert.match(css, /\.task-launcher\{[^}]*grid-template-rows:minmax\(20px,4fr\) auto minmax\(20px,6fr\);justify-items:center;/);
-  assert.match(css, /\.task-launcher-content\{grid-row:2;width:100%;max-width:calc\(var\(--task-launcher-card-max-w\) \* 2 \+ var\(--task-launcher-gap\)\);min-width:0\}/);
-  assert.match(css, /@container \(min-width:384px\)\{\.task-launcher-content\{max-width:calc\(var\(--task-launcher-card-max-w\) \* 3 \+ var\(--task-launcher-gap\) \* 2\)\}\.task-launcher-grid\{grid-template-columns:repeat\(3,minmax\(var\(--task-launcher-card-min-w\),var\(--task-launcher-card-max-w\)\)\)\}\s*\}/);
-  assert.match(css, /\.task-launcher-action\{[^}]*max-width:var\(--task-launcher-card-max-w\);min-height:var\(--task-launcher-card-min-h\);max-height:var\(--task-launcher-card-max-h\);[^}]*align-items:flex-start;[^}]*text-align:left;/);
+  const css = loadHarnessCss();
+  const launcherDecls = css.getDeclarations(".task-launcher", { media: null, container: null });
+  assert.equal(launcherDecls.get("--task-launcher-card-min-w"), "120px");
+  assert.equal(launcherDecls.get("--task-launcher-card-max-w"), "168px");
+  assert.equal(launcherDecls.get("--task-launcher-card-min-h"), "68px");
+  assert.equal(launcherDecls.get("--task-launcher-card-max-h"), "108px");
+  assert.equal(launcherDecls.get("grid-template-rows"), "minmax(20px,4fr) auto minmax(20px,6fr)");
+  assert.equal(launcherDecls.get("justify-items"), "center");
+
+  const contentDecls = css.getDeclarations(".task-launcher-content", { media: null, container: null });
+  assert.equal(contentDecls.get("grid-row"), "2");
+  assert.equal(contentDecls.get("width"), "100%");
+  assert.equal(contentDecls.get("max-width"), "calc(var(--task-launcher-card-max-w) * 2 + var(--task-launcher-gap))");
+  assert.equal(contentDecls.get("min-width"), "0");
+
+  assert.equal(
+    css.getDeclarationValue(".task-launcher-content", "max-width", { container: "min-width: 384px" }),
+    "calc(var(--task-launcher-card-max-w) * 3 + var(--task-launcher-gap) * 2)"
+  );
+  assert.equal(
+    css.getDeclarationValue(".task-launcher-grid", "grid-template-columns", { container: "min-width: 384px" }),
+    "repeat(3,minmax(var(--task-launcher-card-min-w),var(--task-launcher-card-max-w)))"
+  );
+
+  const actionDecls = css.getDeclarations(".task-launcher-action", { media: null, container: null });
+  assert.equal(actionDecls.get("max-width"), "var(--task-launcher-card-max-w)");
+  assert.equal(actionDecls.get("min-height"), "var(--task-launcher-card-min-h)");
+  assert.equal(actionDecls.get("max-height"), "var(--task-launcher-card-max-h)");
+  assert.equal(actionDecls.get("align-items"), "flex-start");
+  assert.equal(actionDecls.get("text-align"), "left");
 });
 
 test("标签页去除 hover 底色高亮，并支持右键菜单关闭其他、左侧、右侧和全部标签页", async () => {
-  const [css, iconsSource] = await Promise.all([
-    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8"),
-  ]);
-  assert.doesNotMatch(css, /\.workspace-reader-tab:hover\{[^}]*background:/, "标签页本身不再渲染 hover 底色高亮");
-  assert.match(css, /:where\(button:not\(:disabled\):not\([^)]*\.workspace-reader-tab-select,\.workspace-reader-tab-close[^)]*\)\):hover\{background:var\(--hover\)\}/);
-  assert.match(css, /\.workspace-reader-tab:hover>\.workspace-reader-tab-close\{visibility:visible\}/);
+  const iconsSource = await readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8");
+  const css = loadHarnessCss();
+  assert.equal(
+    css.hasAnyDeclaration(".workspace-reader-tab:hover", "background"),
+    false,
+    "标签页本身不再渲染 hover 底色高亮"
+  );
+  assert.equal(
+    css.hasAnyDeclaration(".workspace-reader-tab:hover", "background-color"),
+    false,
+    "标签页本身不再渲染 hover background-color"
+  );
+  const buttonHoverRule = css.findRules(
+    (_sel, _rule, normSel) => normSel.startsWith(":where(button:not(:disabled):not(")
+      && normSel.endsWith(")):hover")
+      && normSel.includes(".workspace-reader-tab-select")
+      && normSel.includes(".workspace-reader-tab-close")
+  );
+  assert.ok(
+    buttonHoverRule.some(r => r.declarations.some(d => d.prop === "background" && d.value === "var(--hover)")),
+    "通用按钮 hover 底色规则须排除 .workspace-reader-tab-select 与 .workspace-reader-tab-close"
+  );
+  assert.equal(css.getDeclarationValue(".workspace-reader-tab:hover > .workspace-reader-tab-close", "visibility"), "visible");
   assert.match(iconsSource, /closeOthers:\s*'<path /, "icons.js 应提供关闭其他标签页线性图标");
 
   const h = harness();
@@ -1996,27 +2048,39 @@ test("任务记录列表项保持固定高度，超长或多行标题单行省�
   assert.equal(recordBtn.getAttribute("aria-label"), multiLineCommand);
   h.page.dispose();
 
-  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(
-    css,
-    /\.task-record\{--task-record-height:calc\(var\(--menu-font-size\) \* 1\.4 \+ var\(--menu-description-font-size\) \* 1\.5 \+ 26px\);[^}]*height:var\(--task-record-height\);min-height:var\(--task-record-height\);max-height:var\(--task-record-height\);[^}]*overflow:hidden\}/,
-    "任务记录项应使用固定高度并裁切溢出，避免被多行命令撑高"
+  const css = loadHarnessCss();
+  const recordDecls = css.getDeclarations(".task-record", { media: null });
+  assert.equal(
+    recordDecls.get("--task-record-height"),
+    "calc(var(--menu-font-size) * 1.4 + var(--menu-description-font-size) * 1.5 + 26px)",
+    "任务记录项应计算固定高度变量 --task-record-height"
   );
-  assert.match(
-    css,
-    /\.task-record-title\{width:100%;min-width:0;line-height:1\.4\}/,
-    "标题行应受父容器宽度约束并允许 flex 子项收缩"
-  );
-  assert.match(
-    css,
-    /\.task-record-name\{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\}/,
-    "超长或多行标题应单行省略截断"
-  );
-  assert.match(
-    css,
-    /\.task-record \.task-facts\{min-width:0;margin:0;margin-inline-start:22px;flex-wrap:nowrap;line-height:1\.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis\}/,
-    "元信息行应保持单行不折行，避免窄屏换行撑破固定高度"
-  );
+  assert.equal(recordDecls.get("height"), "var(--task-record-height)", "任务记录项应使用固定高度");
+  assert.equal(recordDecls.get("min-height"), "var(--task-record-height)", "任务记录项 min-height 应绑定固定高度");
+  assert.equal(recordDecls.get("max-height"), "var(--task-record-height)", "任务记录项 max-height 应绑定固定高度");
+  assert.equal(recordDecls.get("overflow"), "hidden", "任务记录项应裁切溢出，避免被多行命令撑高");
+
+  const titleDecls = css.getDeclarations(".task-record-title", { media: null });
+  assert.equal(titleDecls.get("width"), "100%", "标题行应受父容器宽度约束");
+  assert.equal(titleDecls.get("min-width"), "0", "标题行应允许 flex 子项收缩");
+  assert.equal(titleDecls.get("line-height"), "1.4");
+
+  const nameDecls = css.getDeclarations(".task-record-name", { media: null });
+  assert.equal(nameDecls.get("flex"), "1 1 auto");
+  assert.equal(nameDecls.get("min-width"), "0");
+  assert.equal(nameDecls.get("overflow"), "hidden");
+  assert.equal(nameDecls.get("text-overflow"), "ellipsis");
+  assert.equal(nameDecls.get("white-space"), "nowrap", "超长或多行标题应单行省略截断");
+
+  const factsDecls = css.getDeclarations(".task-record .task-facts", { media: null });
+  assert.equal(factsDecls.get("min-width"), "0");
+  assert.equal(factsDecls.get("margin"), "0");
+  assert.equal(factsDecls.get("margin-inline-start"), "22px");
+  assert.equal(factsDecls.get("flex-wrap"), "nowrap");
+  assert.equal(factsDecls.get("line-height"), "1.5");
+  assert.equal(factsDecls.get("white-space"), "nowrap", "元信息行应保持单行不折行，避免窄屏换行撑破固定高度");
+  assert.equal(factsDecls.get("overflow"), "hidden");
+  assert.equal(factsDecls.get("text-overflow"), "ellipsis");
 });
 
 test("文件页图片仅静态完整展示且禁止滚动，点击复用现有弹窗并在 PC 整屏展示，来源标签切换或关闭同步收起弹窗", async () => {
@@ -2027,7 +2091,6 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
     mediaStateSrc,
     workspacePreviewSrc,
     imageZoomSrc,
-    styleCss,
   ] = await Promise.all([
     readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
@@ -2035,7 +2098,6 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
     readFile(new URL("../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/image-zoom.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
 
   // 1) mountPicture 行为验证：静态容器无滚轮缩放，支持 picture（/api/workspace/media/）与 image（安全 SVG），
@@ -2155,11 +2217,28 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
   assert.match(sessionToolsSrc, /setVisible\(value\)\s*\{[\s\S]*closeImagePreview\(\);[\s\S]*\}/);
   assert.match(mediaStateSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(source\)/);
   assert.match(workspacePreviewSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(raw\)/);
-  assert.match(styleCss, /\.session-files-content\.session-files-media-content\{display:flex;overflow:hidden\}/);
-  assert.match(styleCss, /\.file-image-viewport\{[^}]*overflow:hidden[^}]*container-type:size/);
-  assert.match(styleCss, /\.file-image-preview\{[^}]*100cqw[^}]*100cqh/);
-  assert.match(styleCss, /\.image-preview-dialog\{[^}]*width:90vw;max-width:90vw;max-height:var\(--popup-max-height\)/);
-  assert.match(styleCss, /#image-preview-dialog,#video-preview-dialog\{position:fixed;inset:0\}/);
+  const css = loadHarnessCss();
+  const mediaContentDecls = css.getDeclarations(".session-files-content.session-files-media-content", { media: null });
+  assert.equal(mediaContentDecls.get("display"), "flex");
+  assert.equal(mediaContentDecls.get("overflow"), "hidden");
+
+  const viewportDecls = css.getDeclarations(".file-image-viewport", { media: null });
+  assert.equal(viewportDecls.get("overflow"), "hidden");
+  assert.equal(viewportDecls.get("container-type"), "size");
+
+  const previewEntries = css.getDeclarationEntries(".file-image-preview", { media: null });
+  assert.ok(previewEntries.some(d => d.value.includes("100cqw")), ".file-image-preview 须绑定 100cqw 容器宽度单位");
+  assert.ok(previewEntries.some(d => d.value.includes("100cqh")), ".file-image-preview 须绑定 100cqh 容器高度单位");
+
+  const dialogDecls = css.getDeclarations(".image-preview-dialog", { media: null });
+  assert.equal(dialogDecls.get("width"), "90vw");
+  assert.equal(dialogDecls.get("max-width"), "90vw");
+  assert.equal(dialogDecls.get("max-height"), "var(--popup-max-height)");
+
+  for (const sel of ["#image-preview-dialog", "#video-preview-dialog"]) {
+    assert.equal(css.getDeclarationValue(sel, "position", { media: null }), "fixed", `${sel} 须 position:fixed`);
+    assert.equal(css.getDeclarationValue(sel, "inset", { media: null }), "0", `${sel} 须 inset:0`);
+  }
 });
 
 test("文件页视频保留页内直接播放，禁用原生全屏并在点击全屏时复用视频弹窗组件同步进度", async () => {
@@ -2171,7 +2250,6 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
     shellSrc,
     workspacePreviewSrc,
     iconsSrc,
-    styleCss,
   ] = await Promise.all([
     readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8"),
@@ -2180,7 +2258,6 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
     readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
 
   const docListeners = new Map();
@@ -2420,18 +2497,40 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   assert.match(sessionFilesSrc, /mountFileMedia\(value,\s*body,\s*richView,\s*invalidatePreview,\s*openVideoPreview\)/);
   assert.match(sessionToolsSrc, /openImagePreview,\s*openVideoPreview,\s*copyText/);
   assert.match(workspacePreviewSrc, /openVideoPreview:\s*\(trigger,\s*source,\s*poster,\s*name,\s*fileAccess\s*=\s*null\)/);
-  assert.match(styleCss, /\.file-video-box\{position:relative;/);
-  assert.match(styleCss, /\.file-video-poster\{position:absolute;inset:0;/);
-  assert.match(styleCss, /\.file-video-overlay-play\[hidden\]\{display:none\}/);
-  assert.match(styleCss, /\.file-video-controls\{position:absolute;inset:auto 0 0 0;/);
-  assert.match(styleCss, /\.file-video-loading\{position:absolute;[^}]*pointer-events:none/);
-  assert.match(styleCss, /\.file-video-loading-spinner\{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;flex:0 0 15px;color:#fff\}/);
-  assert.match(styleCss, /\.file-video-error\{position:absolute;inset:0;[^}]*padding:12px 12px 44px/);
-  assert.match(styleCss, /\.file-video-error-card\{[^}]*min-width:0;/);
-  assert.match(styleCss, /\.file-video-retry\{[^}]*max-width:100%;/);
-  assert.match(styleCss, /\.file-video-retry:focus-visible\{outline:1px solid #7b9eff;outline-offset:-1px\}/);
-  assert.match(styleCss, /\.file-preview-status\.file-media-floating-status\{position:absolute;/);
-  assert.match(styleCss, /@media\(prefers-reduced-motion:reduce\)\{[^\r\n]*\.file-video-loading-spinner\{animation:none\}/);
+  const css = loadHarnessCss();
+  assert.equal(css.getDeclarationValue(".file-video-box", "position", { media: null }), "relative");
+  const posterDecls = css.getDeclarations(".file-video-poster", { media: null });
+  assert.equal(posterDecls.get("position"), "absolute");
+  assert.equal(posterDecls.get("inset"), "0");
+  assert.equal(css.getDeclarationValue(".file-video-overlay-play[hidden]", "display", { media: null }), "none");
+  const controlsDecls = css.getDeclarations(".file-video-controls", { media: null });
+  assert.equal(controlsDecls.get("position"), "absolute");
+  assert.equal(controlsDecls.get("inset"), "auto 0 0 0");
+  const loadingDecls = css.getDeclarations(".file-video-loading", { media: null });
+  assert.equal(loadingDecls.get("position"), "absolute");
+  assert.equal(loadingDecls.get("pointer-events"), "none");
+  const spinnerDecls = css.getDeclarations(".file-video-loading-spinner", { media: null });
+  assert.equal(spinnerDecls.get("display"), "inline-flex");
+  assert.equal(spinnerDecls.get("align-items"), "center");
+  assert.equal(spinnerDecls.get("justify-content"), "center");
+  assert.equal(spinnerDecls.get("width"), "15px");
+  assert.equal(spinnerDecls.get("height"), "15px");
+  assert.equal(spinnerDecls.get("flex"), "0 0 15px");
+  assert.equal(spinnerDecls.get("color"), "#fff");
+  const errorDecls = css.getDeclarations(".file-video-error", { media: null });
+  assert.equal(errorDecls.get("position"), "absolute");
+  assert.equal(errorDecls.get("inset"), "0");
+  assert.equal(errorDecls.get("padding"), "12px 12px 44px");
+  assert.equal(css.getDeclarationValue(".file-video-error-card", "min-width", { media: null }), "0");
+  assert.equal(css.getDeclarationValue(".file-video-retry", "max-width", { media: null }), "100%");
+  const retryFocusDecls = css.getDeclarations(".file-video-retry:focus-visible", { media: null });
+  assert.equal(retryFocusDecls.get("outline"), "1px solid #7b9eff");
+  assert.equal(retryFocusDecls.get("outline-offset"), "-1px");
+  assert.equal(css.getDeclarationValue(".file-preview-status.file-media-floating-status", "position", { media: null }), "absolute");
+  assert.equal(
+    css.getDeclarationValue(".file-video-loading-spinner", "animation", { media: "prefers-reduced-motion: reduce" }),
+    "none"
+  );
 });
 
 test("文件音视频播放加载与失败提示采用脱离文档流浮层（方案 A），防本地秒开闪烁、暂停清理残留且不挤压画面", async () => {
@@ -2679,10 +2778,7 @@ test("文件音视频播放加载与失败提示采用脱离文档流浮层（�
 });
 
 test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮层提示，防闪烁、切线文案保留、旧失败不覆写且不误关", async () => {
-  const [attachmentsSrc, styleCss] = await Promise.all([
-    readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
-  ]);
+  const attachmentsSrc = await readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8");
   let nextTimerId = 1, now = 0;
   const timers = new Map();
   const fakeSetTimeout = (fn, delay = 0) => {
@@ -2997,10 +3093,12 @@ test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮�
   assert.equal(noPosterStage.classList.contains("is-no-poster"), false, "解码出真实视频帧后应撤除斜纹暗底恢复透明底板");
   noPosterHandle.close();
 
-  assert.match(styleCss, /\.video-preview-stage\{position:relative;/);
-  assert.match(styleCss, /\.video-preview-stage>\.file-video-error\{padding:12px\}/);
-  assert.match(styleCss, /\.video-preview-stage\.is-no-poster,\.file-video-box\.is-no-poster\{/);
-  assert.doesNotMatch(styleCss, /\.video-preview-status\{/);
+  const css = loadHarnessCss();
+  assert.equal(css.getDeclarationValue(".video-preview-stage", "position", { media: null }), "relative");
+  assert.equal(css.getDeclarationValue(".video-preview-stage > .file-video-error", "padding", { media: null }), "12px");
+  assert.ok(css.findRules(".video-preview-stage.is-no-poster").length > 0, "须定义 .video-preview-stage.is-no-poster 样式");
+  assert.ok(css.findRules(".file-video-box.is-no-poster").length > 0, "须定义 .file-video-box.is-no-poster 样式");
+  assert.equal(css.findRules(".video-preview-status").length, 0, "不得残留旧 .video-preview-status 规则");
 });
 
 test("任务记录与详情首次读取渲染等高纯骨架且不显示重复提示，已有记录静默刷新仅亮标题微旋转环", async () => {
@@ -3946,22 +4044,41 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
 });
 
 test("方案 B 样式契约：主会话未开标签保留整窗 50vw 居中，开右侧标签改为主会话列内对称居中且支持拖宽收窄", async () => {
-  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(
-    css,
-    /\.workspace-reader-open>\.conversation\{\s*--content-padding-start:max\(var\(--layout-content-gutter,24px\),calc\(50% - var\(--content-half-width\)\)\);\s*--content-padding-end:max\(var\(--layout-content-gutter,24px\),calc\(50% - var\(--content-half-width\)\)\)\s*\}/,
-    "展开右侧标签页后主会话须按自身列宽 50% - --content-half-width 左右对称居中并受 24px 最小边距约束"
+  const css = loadHarnessCss();
+  const openConvDecls = css.getDeclarations(".workspace-reader-open > .conversation", { media: "min-width: 761px" });
+  assert.equal(
+    openConvDecls.get("--content-padding-start"),
+    "max(var(--layout-content-gutter,24px),calc(50% - var(--content-half-width)))",
+    "展开右侧标签页后主会话须按自身列宽 50% - --content-half-width 左侧对称居中并受 24px 最小边距约束"
+  );
+  assert.equal(
+    openConvDecls.get("--content-padding-end"),
+    "max(var(--layout-content-gutter,24px),calc(50% - var(--content-half-width)))",
+    "展开右侧标签页后主会话须按自身列宽 50% - --content-half-width 右侧对称居中并受 24px 最小边距约束"
   );
   assert.doesNotMatch(
-    css,
-    /100vw - var\(--workspace-reader-width/,
+    css.strippedCss,
+    /100vw\s*-\s*var\(--workspace-reader-width/,
     "禁止回退到未扣左导航与侧栏宽度的 (100vw - --workspace-reader-width)/2 偏移公式"
   );
-  assert.match(
-    css,
-    /\.workspace,\.appearance-panels\{\s*--layout-content-limit:var\(--conversation-max-width,950px\);\s*--layout-content-gutter:24px;\s*--content-half-width:min\(calc\(var\(--layout-content-limit\)\/2\),max\(0px,calc\(\(100% - 2 \* var\(--layout-content-gutter\)\)\/2\)\)\);\s*--content-padding-start:max\(var\(--layout-content-gutter\),calc\(100% - 50vw - var\(--content-half-width\)\)\);/,
-    "未开右侧标签页时主会话须保留整窗 50vw 居中及空间不足自动收窄的 --content-half-width 规则"
-  );
+  const wsDesktopDecls = css.getDeclarations(".workspace", { media: "min-width: 761px" });
+  assert.equal(wsDesktopDecls.get("--layout-content-limit"), "var(--conversation-max-width,950px)");
+  assert.equal(wsDesktopDecls.get("--layout-content-gutter"), "24px");
+  const expectedHalfWidth = "min(calc(var(--layout-content-limit)/2),max(0px,calc((100% - 2 * var(--layout-content-gutter))/2)))";
+  const expectedPaddingStart = "max(var(--layout-content-gutter),calc(100% - 50vw - var(--content-half-width)))";
+  for (const sel of [".workspace", ".appearance-panels"]) {
+    const decls = css.getDeclarations(sel, { media: "min-width: 761px" });
+    assert.equal(
+      decls.get("--content-half-width"),
+      expectedHalfWidth,
+      `未开右侧标签页时 ${sel} 须保留空间不足自动收窄的 --content-half-width 规则`
+    );
+    assert.equal(
+      decls.get("--content-padding-start"),
+      expectedPaddingStart,
+      `未开右侧标签页时 ${sel} 须保留整窗 50vw 居中规则`
+    );
+  }
 });
 
 test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔离、跨后端能力判定、菜单 pending 防空覆写与弱网退避", async () => {
@@ -4348,10 +4465,8 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
 });
 
 test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出动画、子代理列表退出动画、弹入 220ms / 弹出 165ms（75%+150ms 下限）与工作区 inert 持有者锁防互踩", async () => {
-  const [subagentViewsSrc, styleSrc] = await Promise.all([
-    readFile(new URL("../assets/harness/subagent-views.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
-  ]);
+  const subagentViewsSrc = await readFile(new URL("../assets/harness/subagent-views.js", import.meta.url), "utf8");
+  const css = loadHarnessCss();
 
   // 0) 统一弹出时长公式：round(弹入 * 75%) 且不低于 150ms 兜底最小值
   assert.equal(PANEL_EXIT_RATIO, 0.75);
@@ -4365,28 +4480,92 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   assert.equal(computePanelExitDurationMs(0), 150, "极小值须受 150ms 兜底最小值保护");
 
   // 1) 样式契约：全站统一引用 @harness-shared-ui:start motion-tokens 中的 --motion-* 单一真源，reduced-motion 覆盖高特异性规则，PC 嵌入容器保持不透明且关闭位移动画
-  assert.match(styleSrc, /\/\* @harness-shared-ui:start motion-tokens \*\/[\s\S]*?:root\{--motion-enter-ms:220ms;--motion-exit-ms:165ms;--motion-ease-enter:cubic-bezier\(0\.22,1,0\.36,1\);--motion-ease-exit:cubic-bezier\(0\.4,0,1,1\);--motion-scale-from:\.96;--motion-shift-panel:14px\}[\s\S]*?\/\* @harness-shared-ui:end motion-tokens \*\//,
-    "须在 @harness-shared-ui:start motion-tokens 中声明全站动效 Token 单一真源");
-  assert.match(styleSrc, /\.workspace\.related-session-view>\.conversation\{[^}]*transform-origin:right center;animation:related-session-enter var\(--motion-enter-ms\) var\(--motion-ease-enter\)/,
-    "手机端关联会话入场动效须引用 --motion-enter-ms / --motion-ease-enter 并设置右侧缩放锚点");
-  assert.match(styleSrc, /\.workspace\.related-session-view\.related-session-exiting>\.conversation\{[^}]*transform-origin:right center;animation:related-session-exit var\(--motion-exit-ms\) var\(--motion-ease-exit\) forwards/,
-    "手机端关联会话退场动效须引用 --motion-exit-ms / --motion-ease-exit");
-  assert.match(styleSrc, /@keyframes related-session-enter\{from\{transform:translate3d\(100%,0,0\) scale\(var\(--motion-scale-from\)\);opacity:0\}to\{transform:translate3d\(0,0,0\) scale\(1\);opacity:1\}\}/,
-    "关联会话/设置页入场关键帧须同步微缩放 0.96->1 与透明度 0->1");
-  assert.match(styleSrc, /@keyframes related-session-exit\{from\{transform:var\(--related-session-exit-from,translate3d\(0,0,0\) scale\(1\)\);opacity:var\(--related-session-exit-opacity-from,1\)\}to\{transform:translate3d\(100%,0,0\) scale\(var\(--motion-scale-from\)\);opacity:0\}\}/,
-    "关联会话/设置页退场关键帧须同步微缩放 1->0.96 与透明度 1->0");
-  assert.match(styleSrc, /\.appearance-screen\[data-settings-mobile=true\]\{transform-origin:right center;animation:related-session-enter var\(--motion-enter-ms\) var\(--motion-ease-enter\)/,
-    "手机端设置页入场动效须引用 --motion-enter-ms / --motion-ease-enter");
-  assert.match(styleSrc, /\.appearance-screen\[data-settings-mobile=true\]\[data-settings-leaving=true\]\{transform-origin:right center;animation:related-session-exit var\(--motion-exit-ms\) var\(--motion-ease-exit\) forwards/,
-    "手机端设置页退场动效须引用 --motion-exit-ms / --motion-ease-exit");
-  assert.match(styleSrc, /\.session-tools-screen\{[^}]*transform:translate3d\(100%,0,0\) scale\(var\(--motion-scale-from\)\);transform-origin:right center;opacity:0;transition:transform var\(--motion-exit-ms\) var\(--motion-ease-exit\),opacity var\(--motion-exit-ms\) var\(--motion-ease-exit\)/,
-    "手机端工具整页退场过渡须引用 --motion-exit-ms / --motion-ease-exit 并同步微缩放与透明度");
-  assert.match(styleSrc, /\.session-tools-screen\.session-tools-visible\{transform:translate3d\(0,0,0\) scale\(1\);opacity:1;transition:transform var\(--motion-enter-ms\) var\(--motion-ease-enter\),opacity var\(--motion-enter-ms\) var\(--motion-ease-enter\)\}/,
-    "手机端工具整页入场过渡须引用 --motion-enter-ms / --motion-ease-enter 并同步微缩放与透明度");
-  assert.match(styleSrc, /@media\(prefers-reduced-motion:reduce\)\{\.session-tools-screen,\.session-tools-screen\.session-tools-visible\{transition-duration:1ms\}\}/,
-    "reduced-motion 须同时覆盖 .session-tools-screen 与 .session-tools-visible");
-  assert.match(styleSrc, /\.workspace-reader-view>\.session-tools-screen\{[^}]*transform:none;transform-origin:initial;opacity:1;transition:none/,
-    "PC 右侧标签页嵌入容器必须重置 opacity:1 并关闭手机整页滑入滑出动效");
+  const motionTokensSheet = css.getSharedUiBlock("motion-tokens");
+  assert.ok(motionTokensSheet, "须存在 @harness-shared-ui:start motion-tokens 共享动效区块");
+  const motionTokens = motionTokensSheet.getCustomProperties(":root");
+  assert.equal(motionTokens.get("--motion-enter-ms"), "220ms", "须在 motion-tokens 中声明全站动效 Token 单一真源");
+  assert.equal(motionTokens.get("--motion-exit-ms"), "165ms");
+  assert.equal(motionTokens.get("--motion-ease-enter"), "cubic-bezier(0.22,1,0.36,1)");
+  assert.equal(motionTokens.get("--motion-ease-exit"), "cubic-bezier(0.4,0,1,1)");
+  assert.equal(motionTokens.get("--motion-scale-from"), ".96");
+  assert.equal(motionTokens.get("--motion-shift-panel"), "14px");
+
+  const relatedEnterDecls = css.getDeclarations(".workspace.related-session-view > .conversation", { media: null });
+  assert.equal(relatedEnterDecls.get("transform-origin"), "right center", "手机端关联会话入场动效须设置右侧缩放锚点");
+  assert.equal(
+    relatedEnterDecls.get("animation"),
+    "related-session-enter var(--motion-enter-ms) var(--motion-ease-enter)",
+    "手机端关联会话入场动效须引用 --motion-enter-ms / --motion-ease-enter"
+  );
+  const relatedExitDecls = css.getDeclarations(".workspace.related-session-view.related-session-exiting > .conversation", { media: null });
+  assert.equal(relatedExitDecls.get("transform-origin"), "right center");
+  assert.equal(
+    relatedExitDecls.get("animation"),
+    "related-session-exit var(--motion-exit-ms) var(--motion-ease-exit) forwards",
+    "手机端关联会话退场动效须引用 --motion-exit-ms / --motion-ease-exit"
+  );
+
+  const relatedEnterFrom = keyframeStepMap(css, "related-session-enter", "from");
+  const relatedEnterTo = keyframeStepMap(css, "related-session-enter", "to");
+  assert.equal(relatedEnterFrom.get("transform"), "translate3d(100%,0,0) scale(var(--motion-scale-from))", "关联会话/设置页入场关键帧须同步微缩放 0.96->1 与透明度 0->1");
+  assert.equal(relatedEnterFrom.get("opacity"), "0");
+  assert.equal(relatedEnterTo.get("transform"), "translate3d(0,0,0) scale(1)");
+  assert.equal(relatedEnterTo.get("opacity"), "1");
+
+  const relatedExitFrom = keyframeStepMap(css, "related-session-exit", "from");
+  const relatedExitTo = keyframeStepMap(css, "related-session-exit", "to");
+  assert.equal(relatedExitFrom.get("transform"), "var(--related-session-exit-from,translate3d(0,0,0) scale(1))", "关联会话/设置页退场关键帧须同步微缩放 1->0.96 与透明度 1->0");
+  assert.equal(relatedExitFrom.get("opacity"), "var(--related-session-exit-opacity-from,1)");
+  assert.equal(relatedExitTo.get("transform"), "translate3d(100%,0,0) scale(var(--motion-scale-from))");
+  assert.equal(relatedExitTo.get("opacity"), "0");
+
+  const settingsEnterDecls = css.getDeclarations(".appearance-screen[data-settings-mobile=true]", { media: "prefers-reduced-motion: no-preference" });
+  assert.equal(settingsEnterDecls.get("transform-origin"), "right center");
+  assert.equal(
+    settingsEnterDecls.get("animation"),
+    "related-session-enter var(--motion-enter-ms) var(--motion-ease-enter)",
+    "手机端设置页入场动效须引用 --motion-enter-ms / --motion-ease-enter"
+  );
+  const settingsExitDecls = css.getDeclarations(".appearance-screen[data-settings-mobile=true][data-settings-leaving=true]", { media: "prefers-reduced-motion: no-preference" });
+  assert.equal(settingsExitDecls.get("transform-origin"), "right center");
+  assert.equal(
+    settingsExitDecls.get("animation"),
+    "related-session-exit var(--motion-exit-ms) var(--motion-ease-exit) forwards",
+    "手机端设置页退场动效须引用 --motion-exit-ms / --motion-ease-exit"
+  );
+
+  const toolsScreenDecls = css.getDeclarations(".session-tools-screen", { media: null });
+  assert.equal(toolsScreenDecls.get("transform"), "translate3d(100%,0,0) scale(var(--motion-scale-from))");
+  assert.equal(toolsScreenDecls.get("transform-origin"), "right center");
+  assert.equal(toolsScreenDecls.get("opacity"), "0");
+  assert.equal(
+    toolsScreenDecls.get("transition"),
+    "transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)",
+    "手机端工具整页退场过渡须引用 --motion-exit-ms / --motion-ease-exit 并同步微缩放与透明度"
+  );
+
+  const toolsVisibleDecls = css.getDeclarations(".session-tools-screen.session-tools-visible", { media: null });
+  assert.equal(toolsVisibleDecls.get("transform"), "translate3d(0,0,0) scale(1)");
+  assert.equal(toolsVisibleDecls.get("opacity"), "1");
+  assert.equal(
+    toolsVisibleDecls.get("transition"),
+    "transform var(--motion-enter-ms) var(--motion-ease-enter),opacity var(--motion-enter-ms) var(--motion-ease-enter)",
+    "手机端工具整页入场过渡须引用 --motion-enter-ms / --motion-ease-enter 并同步微缩放与透明度"
+  );
+
+  for (const sel of [".session-tools-screen", ".session-tools-screen.session-tools-visible"]) {
+    assert.equal(
+      css.getDeclarationValue(sel, "transition-duration", { media: "prefers-reduced-motion: reduce" }),
+      "1ms",
+      `reduced-motion 须同时覆盖 ${sel}`
+    );
+  }
+
+  const embeddedToolsDecls = css.getDeclarations(".workspace-reader-view > .session-tools-screen", { media: null });
+  assert.equal(embeddedToolsDecls.get("transform"), "none", "PC 右侧标签页嵌入容器必须关闭手机整页滑入滑出动效");
+  assert.equal(embeddedToolsDecls.get("transform-origin"), "initial");
+  assert.equal(embeddedToolsDecls.get("opacity"), "1", "PC 右侧标签页嵌入容器必须重置 opacity:1");
+  assert.equal(embeddedToolsDecls.get("transition"), "none");
 
   // 2) 构建共享 DOM 沙箱，验证工作区 inert 引用计数锁、后台任务双层滑入/滑出、子代理列表退出动画与中途被动冲刷
   const makeNode = (tag, className = "", text = "") => {
@@ -4722,26 +4901,76 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
 });
 
 test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165ms 关闭（75%+150ms 下限）+ 微缩放与透明度同步、开关固定不跳、退场刷新不打断、反向打断衔接、切会话瞬收与 reduced-motion", async () => {
-  const styleSrc = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(styleSrc, /@property --workspace-reader-track\{syntax:"<length>";inherits:true;initial-value:0px\}/,
-    "须声明 @property --workspace-reader-track 支持第三列平滑过渡");
-  assert.match(styleSrc, /\.workspace\.workspace-reader-entering\{\s*transition:--workspace-reader-track var\(--motion-enter-ms\) var\(--motion-ease-enter\)\s*\}/,
-    "方案 A 展开推栏过渡须仅挂载于 .workspace.workspace-reader-entering 且引用统一 --motion-* Token");
-  assert.match(styleSrc, /\.workspace\.workspace-reader-closing\{[\s\S]*?transition:--workspace-reader-track var\(--motion-exit-ms\) var\(--motion-ease-exit\)/,
-    "方案 A 关闭推栏须引用 --motion-exit-ms / --motion-ease-exit");
-  assert.match(styleSrc, /\.workspace\.workspace-reader-closing>\.conversation>:is\(\.messages,\.composer-area,\.approval-area\)\{\s*transition:padding-left var\(--motion-exit-ms\) var\(--motion-ease-exit\),padding-right var\(--motion-exit-ms\) var\(--motion-ease-exit\)\s*\}/,
-    "方案 A 关闭推栏主会话 padding 过渡须同步引用 --motion-exit-ms");
-  assert.match(styleSrc, /opacity:0;transform:scale\(var\(--motion-scale-from\)\) translate3d\(var\(--motion-shift-panel\),0,0\);transform-origin:right center/,
-    "方案 A 推栏面板内层须通过 --motion-* Token 同步叠加微缩放与透明度过渡");
-  assert.match(styleSrc, /\.workspace\.workspace-reader-entering>\.workspace-reader>:is\(\.workspace-reader-toolbar,\.workspace-reader-views,\.workspace-reader-empty\)/,
-    "推栏动画期间 toolbar 与 views/empty 须共同定宽防止标签压窄与 + 按钮折返");
-  assert.match(styleSrc, /\.workspace\.related-session-view,\s*html\[data-session-window=true\] \.workspace\.related-session-view\{--workspace-reader-track:0px;grid-template-columns:minmax\(0,1fr\)\}/,
-    "关联会话单列布局须位于桌面规则之后防止级联被覆盖");
-  assert.match(styleSrc, /\.workspace-reader-toggle\.workspace-reader-toggle-pinned\{position:fixed;z-index:30;margin:0\}/,
-    "推栏动画期间右上角开关须通过 pinned 固定在视口右上角不跳动");
-  assert.match(styleSrc, /\.workspace-reader-toolbar\.workspace-reader-toolbar-toggle-detached\{padding-right:59px\}/,
-    "toggle 移出 toolbar 期间须补足 59px 右内边距占位，防止多标签时 + 按钮与开关重叠并在归位时左跳");
-  assert.match(styleSrc, /@keyframes workspace-reader-tab-in/, "单标签新增应包含轻量入场关键帧");
+  const css = loadHarnessCss();
+  const trackProp = css.getProperties("--workspace-reader-track")[0];
+  assert.ok(trackProp, "须声明 @property --workspace-reader-track 支持第三列平滑过渡");
+  assert.equal(trackProp.declarations.get("syntax"), '"<length>"');
+  assert.equal(trackProp.declarations.get("inherits"), "true");
+  assert.equal(trackProp.declarations.get("initial-value"), "0px");
+
+  assert.equal(
+    css.getDeclarationValue(".workspace.workspace-reader-entering", "transition", { media: "min-width: 761px" }),
+    "--workspace-reader-track var(--motion-enter-ms) var(--motion-ease-enter)",
+    "方案 A 展开推栏过渡须仅挂载于 .workspace.workspace-reader-entering 且引用统一 --motion-* Token"
+  );
+  assert.equal(
+    css.getDeclarationValue(".workspace.workspace-reader-closing", "transition", { media: "min-width: 761px" }),
+    "--workspace-reader-track var(--motion-exit-ms) var(--motion-ease-exit)",
+    "方案 A 关闭推栏须引用 --motion-exit-ms / --motion-ease-exit"
+  );
+  assert.equal(
+    css.getDeclarationValue(
+      ".workspace.workspace-reader-closing > .conversation > :is(.messages, .composer-area, .approval-area)",
+      "transition",
+      { media: "min-width: 761px" }
+    ),
+    "padding-left var(--motion-exit-ms) var(--motion-ease-exit),padding-right var(--motion-exit-ms) var(--motion-ease-exit)",
+    "方案 A 关闭推栏主会话 padding 过渡须同步引用 --motion-exit-ms"
+  );
+  const readerPanelStartDecls = css.getDeclarations(
+    ".workspace.workspace-reader-entering:not(.workspace-reader-open) > .workspace-reader > :is(.workspace-reader-views, .workspace-reader-empty)",
+    { media: "min-width: 761px" }
+  );
+  assert.equal(readerPanelStartDecls.get("opacity"), "0", "方案 A 推栏面板内层须通过 --motion-* Token 同步叠加透明度过渡");
+  assert.equal(
+    readerPanelStartDecls.get("transform"),
+    "scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0)",
+    "方案 A 推栏面板内层须通过 --motion-* Token 同步叠加微缩放与位移"
+  );
+  assert.equal(readerPanelStartDecls.get("transform-origin"), "right center");
+  assert.ok(
+    css.findRules(
+      ".workspace.workspace-reader-entering > .workspace-reader > :is(.workspace-reader-toolbar, .workspace-reader-views, .workspace-reader-empty)",
+      { media: "min-width: 761px" }
+    ).length > 0,
+    "推栏动画期间 toolbar 与 views/empty 须共同定宽防止标签压窄与 + 按钮折返"
+  );
+
+  const desktopWsTrackRules = css.findRules(".workspace", { media: "min-width: 761px" })
+    .filter(r => r.declarations.some(d => d.prop === "--workspace-reader-track"));
+  const relatedDesktopRules = css.findRules(".workspace.related-session-view", { media: "min-width: 761px" });
+  const relatedWindowRules = css.findRules("html[data-session-window=true] .workspace.related-session-view", { media: "min-width: 761px" });
+  assert.ok(desktopWsTrackRules.length > 0 && relatedDesktopRules.length > 0 && relatedWindowRules.length > 0,
+    "关联会话与独立会话窗在桌面端须声明单列覆盖规则");
+  for (const sel of [".workspace.related-session-view", "html[data-session-window=true] .workspace.related-session-view"]) {
+    assert.equal(css.getDeclarationValue(sel, "--workspace-reader-track", { media: "min-width: 761px" }), "0px");
+    assert.equal(css.getDeclarationValue(sel, "grid-template-columns", { media: "min-width: 761px" }), "minmax(0,1fr)");
+  }
+  assert.ok(
+    relatedDesktopRules.at(-1).order > desktopWsTrackRules.at(-1).order,
+    "关联会话单列布局须位于桌面规则之后防止级联被覆盖"
+  );
+
+  const pinnedToggleDecls = css.getDeclarations(".workspace-reader-toggle.workspace-reader-toggle-pinned", { media: "min-width: 761px" });
+  assert.equal(pinnedToggleDecls.get("position"), "fixed", "推栏动画期间右上角开关须通过 pinned 固定在视口右上角不跳动");
+  assert.equal(pinnedToggleDecls.get("z-index"), "30");
+  assert.equal(pinnedToggleDecls.get("margin"), "0");
+  assert.equal(
+    css.getDeclarationValue(".workspace-reader-toolbar.workspace-reader-toolbar-toggle-detached", "padding-right", { media: "min-width: 761px" }),
+    "59px",
+    "toggle 移出 toolbar 期间须补足 59px 右内边距占位，防止多标签时 + 按钮与开关重叠并在归位时左跳"
+  );
+  assert.ok(css.getKeyframes("workspace-reader-tab-in").length > 0, "单标签新增应包含轻量入场关键帧");
 
   // 构建带动画能力（requestAnimationFrame / setTimeout / 区分 reduced-motion 的 matchMedia）的 PC 端沙箱
   const pendingCloseEvents = [];
@@ -4956,30 +5185,90 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165
 });
 
 test("弹窗、遮罩层与顶部 Toast 统一 220ms 弹入 / 165ms 弹出（75%+150ms 下限）、微缩放与透明度过渡及退场编排", async () => {
-  const styleSrc = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  const css = loadHarnessCss();
   // 1) 样式契约：弹窗、遮罩层、移动端侧栏遮罩与顶部 Toast 统一引用 --motion-* 单一真源 Token
-  assert.match(styleSrc, /@keyframes ui-modal-in\{from\{opacity:0;translate:0 8px;scale:var\(--motion-scale-from,\.96\)\}to\{opacity:1;translate:0 0;scale:1\}\}/,
-    "弹窗入场须同步微缩放 0.96->1 与透明度 0->1 且不覆写 transform");
-  assert.match(styleSrc, /@keyframes ui-modal-out\{from\{opacity:1;translate:0 0;scale:1\}to\{opacity:0;translate:0 6px;scale:var\(--motion-scale-from,\.96\)\}\}/,
-    "弹窗退场须同步微缩放 1->0.96 与透明度 1->0");
-  assert.match(styleSrc, /@keyframes ui-backdrop-in\{from\{opacity:0\}to\{opacity:1\}\}/,
-    "遮罩入场须使用纯透明度 0->1");
-  assert.match(styleSrc, /@keyframes ui-backdrop-out\{from\{opacity:1\}to\{opacity:0\}\}/,
-    "遮罩退场须使用纯透明度 1->0");
-  assert.match(styleSrc, /\.confirmation-dialog\[open\]\{animation:ui-modal-in var\(--motion-enter-ms,220ms\) var\(--motion-ease-enter,cubic-bezier\(0\.22,1,0\.36,1\)\)\}/);
-  assert.match(styleSrc, /\.confirmation-dialog\[open\]\.ui-modal-closing\{animation:ui-modal-out var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\) forwards;pointer-events:none\}/);
-  assert.match(styleSrc, /\.confirmation-dialog\[open\]::backdrop\{animation:ui-backdrop-in var\(--motion-enter-ms,220ms\) var\(--motion-ease-enter,cubic-bezier\(0\.22,1,0\.36,1\)\)\}/);
-  assert.match(styleSrc, /\.confirmation-dialog\[open\]\.ui-modal-closing::backdrop\{animation:ui-backdrop-out var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\) forwards\}/);
-  assert.match(styleSrc, /:where\(dialog\.ui-modal\[open\]\.ui-modal-closing\)\{animation:ui-modal-out var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\) forwards;pointer-events:none\}/);
-  assert.match(styleSrc, /\.ui-modal-backdrop\.ui-modal-closing\{animation:ui-backdrop-out var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\) forwards;pointer-events:none\}/);
-  assert.match(styleSrc, /#notice\{[\s\S]*?opacity:0;translate:0 -6px;scale:var\(--motion-scale-from,\.96\);transform-origin:center top;pointer-events:none;\s*transition:opacity var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),translate var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),scale var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\)/,
-    "Toast 退场须通过 --motion-* Token 播放 165ms 微缩放 + 透明度，且保留水平居中 transform");
-  assert.match(styleSrc, /\/\* @harness-shared-ui:start notice \*\/[\s\S]*?#notice\{[\s\S]*?padding:12px 16px;[\s\S]*?@media\(max-width:760px\)\{#notice\{top:max\(16px,calc\(10px \+ var\(--safe-area-top\)\)\);padding:8px 10px\}\}\s*\/\* @harness-shared-ui:end notice \*\//,
-    "Toast 内间距须按左右:上下约 1.3:1 设置：桌面端 12px 16px，手机端（<=760px）紧凑 8px 10px");
-  assert.match(styleSrc, /#notice\.visible\{\s*opacity:1;translate:0 0;scale:1;\s*transition:opacity var\(--motion-enter-ms,220ms\) var\(--motion-ease-enter,cubic-bezier\(0\.22,1,0\.36,1\)\),translate var\(--motion-enter-ms,220ms\) var\(--motion-ease-enter,cubic-bezier\(0\.22,1,0\.36,1\)\),scale var\(--motion-enter-ms,220ms\) var\(--motion-ease-enter,cubic-bezier\(0\.22,1,0\.36,1\)\)/,
-    "Toast 入场须通过 --motion-* Token 播放 220ms 微缩放 + 透明度");
-  assert.match(styleSrc, /\.sidebar-backdrop\{display:block;position:fixed;inset:0;background:#0007;z-index:19;opacity:0;visibility:hidden;pointer-events:none;transition:opacity var\(--motion-exit-ms\) var\(--motion-ease-exit\),visibility 0s linear var\(--motion-exit-ms\)\}/,
-    "移动端侧栏遮罩须引用 --motion-exit-ms 淡出且隐藏态不拦截指针");
+  const modalInFrom = keyframeStepMap(css, "ui-modal-in", "from");
+  const modalInTo = keyframeStepMap(css, "ui-modal-in", "to");
+  assert.equal(modalInFrom.get("opacity"), "0", "弹窗入场须同步微缩放 0.96->1 与透明度 0->1 且不覆写 transform");
+  assert.equal(modalInFrom.get("translate"), "0 8px");
+  assert.equal(modalInFrom.get("scale"), "var(--motion-scale-from,.96)");
+  assert.equal(modalInTo.get("opacity"), "1");
+  assert.equal(modalInTo.get("translate"), "0 0");
+  assert.equal(modalInTo.get("scale"), "1");
+
+  const modalOutFrom = keyframeStepMap(css, "ui-modal-out", "from");
+  const modalOutTo = keyframeStepMap(css, "ui-modal-out", "to");
+  assert.equal(modalOutFrom.get("opacity"), "1", "弹窗退场须同步微缩放 1->0.96 与透明度 1->0");
+  assert.equal(modalOutFrom.get("translate"), "0 0");
+  assert.equal(modalOutFrom.get("scale"), "1");
+  assert.equal(modalOutTo.get("opacity"), "0");
+  assert.equal(modalOutTo.get("translate"), "0 6px");
+  assert.equal(modalOutTo.get("scale"), "var(--motion-scale-from,.96)");
+
+  assert.equal(keyframeStepMap(css, "ui-backdrop-in", "from").get("opacity"), "0", "遮罩入场须使用纯透明度 0->1");
+  assert.equal(keyframeStepMap(css, "ui-backdrop-in", "to").get("opacity"), "1");
+  assert.equal(keyframeStepMap(css, "ui-backdrop-out", "from").get("opacity"), "1", "遮罩退场须使用纯透明度 1->0");
+  assert.equal(keyframeStepMap(css, "ui-backdrop-out", "to").get("opacity"), "0");
+
+  const enterAnim = "var(--motion-enter-ms,220ms) var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1))";
+  const exitAnim = "var(--motion-exit-ms,165ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1))";
+  assert.equal(css.getDeclarationValue(".confirmation-dialog[open]", "animation", { media: null }), `ui-modal-in ${enterAnim}`);
+  const confirmCloseDecls = css.getDeclarations(".confirmation-dialog[open].ui-modal-closing", { media: null });
+  assert.equal(confirmCloseDecls.get("animation"), `ui-modal-out ${exitAnim} forwards`);
+  assert.equal(confirmCloseDecls.get("pointer-events"), "none");
+  assert.equal(css.getDeclarationValue(".confirmation-dialog[open]::backdrop", "animation", { media: null }), `ui-backdrop-in ${enterAnim}`);
+  assert.equal(css.getDeclarationValue(".confirmation-dialog[open].ui-modal-closing::backdrop", "animation", { media: null }), `ui-backdrop-out ${exitAnim} forwards`);
+
+  const uiModalCloseDecls = css.getDeclarations(":where(dialog.ui-modal[open].ui-modal-closing)", { media: null });
+  assert.equal(uiModalCloseDecls.get("animation"), `ui-modal-out ${exitAnim} forwards`);
+  assert.equal(uiModalCloseDecls.get("pointer-events"), "none");
+  const uiBackdropCloseDecls = css.getDeclarations(".ui-modal-backdrop.ui-modal-closing", { media: null });
+  assert.equal(uiBackdropCloseDecls.get("animation"), `ui-backdrop-out ${exitAnim} forwards`);
+  assert.equal(uiBackdropCloseDecls.get("pointer-events"), "none");
+
+  const noticeSheet = css.getSharedUiBlock("notice");
+  assert.ok(noticeSheet, "须存在 @harness-shared-ui:start notice 共享 Toast 区块");
+  const noticeDecls = noticeSheet.getDeclarations("#notice", { media: null });
+  assert.equal(noticeDecls.get("opacity"), "0");
+  assert.equal(noticeDecls.get("translate"), "0 -6px");
+  assert.equal(noticeDecls.get("scale"), "var(--motion-scale-from,.96)");
+  assert.equal(noticeDecls.get("transform-origin"), "center top");
+  assert.equal(noticeDecls.get("pointer-events"), "none");
+  assert.equal(
+    noticeDecls.get("transition"),
+    `opacity ${exitAnim},translate ${exitAnim},scale ${exitAnim}`,
+    "Toast 退场须通过 --motion-* Token 播放 165ms 微缩放 + 透明度，且保留水平居中 transform"
+  );
+  assert.equal(noticeDecls.get("padding"), "12px 16px", "Toast 内间距须按左右:上下约 1.3:1 设置：桌面端 12px 16px");
+
+  const noticeMobileDecls = noticeSheet.getDeclarations("#notice", { media: "(max-width: 760px)" });
+  assert.equal(noticeMobileDecls.get("top"), "max(16px,calc(10px + var(--safe-area-top)))");
+  assert.equal(noticeMobileDecls.get("padding"), "8px 10px", "Toast 手机端（<=760px）内间距须为紧凑 8px 10px");
+
+  const noticeVisibleDecls = noticeSheet.getDeclarations("#notice.visible", { media: null });
+  assert.equal(noticeVisibleDecls.get("opacity"), "1");
+  assert.equal(noticeVisibleDecls.get("translate"), "0 0");
+  assert.equal(noticeVisibleDecls.get("scale"), "1");
+  assert.equal(
+    noticeVisibleDecls.get("transition"),
+    `opacity ${enterAnim},translate ${enterAnim},scale ${enterAnim}`,
+    "Toast 入场须通过 --motion-* Token 播放 220ms 微缩放 + 透明度"
+  );
+
+  const sidebarBackdropDecls = css.getDeclarations(".sidebar-backdrop", { media: "max-width: 760px" });
+  assert.equal(sidebarBackdropDecls.get("display"), "block");
+  assert.equal(sidebarBackdropDecls.get("position"), "fixed");
+  assert.equal(sidebarBackdropDecls.get("inset"), "0");
+  assert.equal(sidebarBackdropDecls.get("background"), "#0007");
+  assert.equal(sidebarBackdropDecls.get("z-index"), "19");
+  assert.equal(sidebarBackdropDecls.get("opacity"), "0");
+  assert.equal(sidebarBackdropDecls.get("visibility"), "hidden");
+  assert.equal(sidebarBackdropDecls.get("pointer-events"), "none");
+  assert.equal(
+    sidebarBackdropDecls.get("transition"),
+    "opacity var(--motion-exit-ms) var(--motion-ease-exit),visibility 0s linear var(--motion-exit-ms)",
+    "移动端侧栏遮罩须引用 --motion-exit-ms 淡出且隐藏态不拦截指针"
+  );
 
   // 2) 运行时动画环境验证：ui/dialog.js 退场播放 165ms 动画后才 close()，连续 confirmAction 冲刷前一个退场框，reduced-motion 同步直关
   const { createModalDialog, confirmAction } = await import("../assets/harness/ui/dialog.js");
@@ -5189,28 +5478,76 @@ test("弹窗、遮罩层与顶部 Toast 统一 220ms 弹入 / 165ms 弹出（75%
 });
 
 test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、左侧微缩放与透明度、阅读锚点联动及反向打断衔接", async () => {
-  const [styleSrc, shellSrc] = await Promise.all([
-    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
-  ]);
+  const shellSrc = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
+  const css = loadHarnessCss();
 
   // 1) CSS 契约：@property --sidebar-layout-width、统一引用 --motion-*、并发组合、内层定宽与左侧锚点微缩放 + 透明度、侧栏搜索框同格 36px 叠放动效
-  assert.match(styleSrc, /@property --sidebar-layout-width\{syntax:"<length>";inherits:true;initial-value:280px\}/,
-    "须注册 @property --sidebar-layout-width 支持桌面侧栏网格平滑伸缩");
-  assert.match(styleSrc, /\.workspace\.sidebar-entering\{transition:--sidebar-layout-width var\(--motion-enter-ms\) var\(--motion-ease-enter\)\}/,
-    "桌面侧栏展开推栏过渡须引用 --motion-enter-ms / --motion-ease-enter");
-  assert.match(styleSrc, /\.workspace\.sidebar-closing\{transition:--sidebar-layout-width var\(--motion-exit-ms\) var\(--motion-ease-exit\)\}/,
-    "桌面侧栏收起推栏过渡须引用 --motion-exit-ms / --motion-ease-exit");
-  assert.match(styleSrc, /\.workspace\.sidebar-entering\.sidebar-collapsed>\.sidebar>:is\(\.sidebar-header,\.sidebar-action,\.sidebar-content\)\{\s*opacity:0;transform:scale\(var\(--motion-scale-from\)\) translate3d\(calc\(var\(--motion-shift-panel\) \* -1\),0,0\)\s*\}/,
-    "桌面侧栏展开起始态须通过 --motion-* 绑定左侧微缩放与透明度");
-  assert.match(styleSrc, /\.workspace\.sidebar-closing>\.sidebar>:is\(\.sidebar-header,\.sidebar-action,\.sidebar-content\)\{\s*opacity:0;transform:scale\(var\(--motion-scale-from\)\) translate3d\(calc\(var\(--motion-shift-panel\) \* -1\),0,0\);\s*transition:transform var\(--motion-exit-ms\) var\(--motion-ease-exit\),opacity var\(--motion-exit-ms\) var\(--motion-ease-exit\)\s*\}/,
-    "桌面侧栏收起态须引用 --motion-exit-ms / --motion-ease-exit 同步微缩放与淡出");
-  assert.match(styleSrc, /\.sidebar-action\{display:grid;grid-template-columns:minmax\(0,1fr\);align-items:center;flex-shrink:0;margin-bottom:0\}/,
-    "侧栏新建/搜索槽须使用单格 Grid 保证交叉过渡期间 36px 恒高不跳动");
-  assert.match(styleSrc, /\.sidebar-search-control\.sidebar-search-entering\{transform-origin:right center;animation:sidebar-search-in var\(--motion-enter-ms\) var\(--motion-ease-enter\) both/,
-    "侧栏搜索框弹入须引用 --motion-enter-ms / --motion-ease-enter");
-  assert.match(styleSrc, /\.sidebar-search-control\.sidebar-search-closing\{transform-origin:right center;animation:sidebar-search-out var\(--motion-exit-ms\) var\(--motion-ease-exit\) forwards;pointer-events:none/,
-    "侧栏搜索框弹出须引用 --motion-exit-ms / --motion-ease-exit");
+  const sidebarWidthProp = css.getProperties("--sidebar-layout-width")[0];
+  assert.ok(sidebarWidthProp, "须注册 @property --sidebar-layout-width 支持桌面侧栏网格平滑伸缩");
+  assert.equal(sidebarWidthProp.declarations.get("syntax"), '"<length>"');
+  assert.equal(sidebarWidthProp.declarations.get("inherits"), "true");
+  assert.equal(sidebarWidthProp.declarations.get("initial-value"), "280px");
+
+  assert.equal(
+    css.getDeclarationValue(".workspace.sidebar-entering", "transition", { media: "min-width: 761px" }),
+    "--sidebar-layout-width var(--motion-enter-ms) var(--motion-ease-enter)",
+    "桌面侧栏展开推栏过渡须引用 --motion-enter-ms / --motion-ease-enter"
+  );
+  assert.equal(
+    css.getDeclarationValue(".workspace.sidebar-closing", "transition", { media: "min-width: 761px" }),
+    "--sidebar-layout-width var(--motion-exit-ms) var(--motion-ease-exit)",
+    "桌面侧栏收起推栏过渡须引用 --motion-exit-ms / --motion-ease-exit"
+  );
+
+  const sidebarEnterStartDecls = css.getDeclarations(
+    ".workspace.sidebar-entering.sidebar-collapsed > .sidebar > :is(.sidebar-header, .sidebar-action, .sidebar-content)",
+    { media: "min-width: 761px" }
+  );
+  assert.equal(sidebarEnterStartDecls.get("opacity"), "0", "桌面侧栏展开起始态须通过 --motion-* 绑定透明度");
+  assert.equal(
+    sidebarEnterStartDecls.get("transform"),
+    "scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0)",
+    "桌面侧栏展开起始态须通过 --motion-* 绑定左侧微缩放"
+  );
+
+  const sidebarClosingDecls = css.getDeclarations(
+    ".workspace.sidebar-closing > .sidebar > :is(.sidebar-header, .sidebar-action, .sidebar-content)",
+    { media: "min-width: 761px" }
+  );
+  assert.equal(sidebarClosingDecls.get("opacity"), "0");
+  assert.equal(
+    sidebarClosingDecls.get("transform"),
+    "scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0)"
+  );
+  assert.equal(
+    sidebarClosingDecls.get("transition"),
+    "transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)",
+    "桌面侧栏收起态须引用 --motion-exit-ms / --motion-ease-exit 同步微缩放与淡出"
+  );
+
+  const sidebarActionDecls = css.getDeclarations(".sidebar-action", { media: null });
+  assert.equal(sidebarActionDecls.get("display"), "grid", "侧栏新建/搜索槽须使用单格 Grid 保证交叉过渡期间 36px 恒高不跳动");
+  assert.equal(sidebarActionDecls.get("grid-template-columns"), "minmax(0,1fr)");
+  assert.equal(sidebarActionDecls.get("align-items"), "center");
+  assert.equal(sidebarActionDecls.get("flex-shrink"), "0");
+  assert.equal(sidebarActionDecls.get("margin-bottom"), "0");
+
+  const searchEnterDecls = css.getDeclarations(".sidebar-search-control.sidebar-search-entering", { media: null });
+  assert.equal(searchEnterDecls.get("transform-origin"), "right center");
+  assert.equal(
+    searchEnterDecls.get("animation"),
+    "sidebar-search-in var(--motion-enter-ms) var(--motion-ease-enter) both",
+    "侧栏搜索框弹入须引用 --motion-enter-ms / --motion-ease-enter"
+  );
+
+  const searchCloseDecls = css.getDeclarations(".sidebar-search-control.sidebar-search-closing", { media: null });
+  assert.equal(searchCloseDecls.get("transform-origin"), "right center");
+  assert.equal(
+    searchCloseDecls.get("animation"),
+    "sidebar-search-out var(--motion-exit-ms) var(--motion-ease-exit) forwards",
+    "侧栏搜索框弹出须引用 --motion-exit-ms / --motion-ease-exit"
+  );
+  assert.equal(searchCloseDecls.get("pointer-events"), "none");
 
   // 2) 运行时状态机验证（截取 shell.js 桌面侧栏 + 搜索框动效管理区块）
   const startMarker = '  const workspace = $(".workspace"), sidebarPanel = $("#session-sidebar");';

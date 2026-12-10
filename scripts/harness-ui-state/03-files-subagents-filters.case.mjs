@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { menuHorizontalLeft } from "../../assets/harness/ui/position.js";
 import { localFileReference } from "../../assets/harness/file-reference.js";
 import {
@@ -2879,13 +2880,26 @@ test("未注册专用定位的普通菜单继续使用 65% 分界和原有垂直
 
 
 test("顶部 Open in 下拉菜单图标走公共 renderIcon 附加 menu-icon 按 1em 缩放，顶部主按钮保留 14px", async () => {
-  const styleText = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
+  const sheet = loadHarnessCss();
   assert.doesNotMatch(workspaceOpenInSource, /function decorateMenu\(/, "顶部 Open in 不得绕过公共菜单手工 prepend 图标");
-  assert.match(styleText, /\.workspace-open-in-primary>\.workspace-open-in-app-icon\{width:14px;height:14px;font-size:14px\}/);
-  assert.match(styleText, /\.workspace-open-in-app-icon\{[^}]*width:1em;height:1em/);
-  assert.doesNotMatch(styleText, /\.workspace-open-in-app-icon\{[^}]*18px/);
-  assert.match(styleText, /\.workspace-open-in-sublimeText\{[^}]*font-size:1em/);
-  assert.doesNotMatch(styleText, /\.workspace-open-in-sublimeText\{[^}]*19px/);
+  assert.ok(
+    sheet.hasDeclaration(".workspace-open-in-primary > .workspace-open-in-app-icon", "width", "14px", { media: null })
+      && sheet.hasDeclaration(".workspace-open-in-primary > .workspace-open-in-app-icon", "height", "14px", { media: null })
+      && sheet.hasDeclaration(".workspace-open-in-primary > .workspace-open-in-app-icon", "font-size", "14px", { media: null }),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".workspace-open-in-app-icon", "width", "1em", { media: null })
+      && sheet.hasDeclaration(".workspace-open-in-app-icon", "height", "1em", { media: null }),
+  );
+  assert.equal(
+    sheet.getDeclarationEntries(".workspace-open-in-app-icon").some(entry => /\b18px\b/.test(entry.value)),
+    false,
+  );
+  assert.ok(sheet.hasDeclaration(".workspace-open-in-sublimeText", "font-size", "1em", { media: null }));
+  assert.equal(
+    sheet.getDeclarationEntries(".workspace-open-in-sublimeText").some(entry => /\b19px\b/.test(entry.value)),
+    false,
+  );
 
   const makeNode = (tag, className = "", textContent = "") => {
     const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));

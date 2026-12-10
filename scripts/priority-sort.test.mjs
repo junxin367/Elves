@@ -4,6 +4,7 @@ import test from "node:test";
 import nodeVm from "node:vm";
 
 import { createSidebarPreferenceStore } from "../assets/harness/recovery-store.js";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { loadHarnessAppSource } from "./harness-source.mjs";
 
 const { section: sourceSection, moduleText, wireVm } = await loadHarnessAppSource();
@@ -506,13 +507,13 @@ test("方案 B 优先事项更多功能菜单结构：分组显示(置顶) + 分
   assert.deepEqual(afterPin.map(b => b.getAttribute("aria-checked")), ["true", "false", "true"]);
   assert.equal(afterPin[0].querySelector(".choice-check").textContent, "✓");
 
-  // 确认图标均已在 ui/icons.js 注册，且 style.css 配置了分组标签与 priority-options-popup
+  // 确认图标均已在 ui/icons.js 注册，且样式表配置了分组标签与 priority-options-popup
   const iconsSource = await readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8");
   assert.match(iconsSource, /sortOrder:\s*'/);
   assert.match(iconsSource, /sortStatus:\s*'/);
-  const cssSource = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(cssSource, /\.menu-group-label\{/);
-  assert.match(cssSource, /\.priority-options-popup \.popup-option>\.ui-icon\{color:var\(--muted\)\}/);
+  const css = loadHarnessCss();
+  assert.ok(css.findRules(".menu-group-label", { exact: true }).length > 0, "须定义 .menu-group-label 分组标签规则");
+  assert.equal(css.getDeclarationValue(".priority-options-popup .popup-option > .ui-icon", "color"), "var(--muted)");
 });
 
 test("需求原例与核心防挤压规则：第 3 项未读变执行中不挤压前置未读，前置消除后才前移补位", async () => {

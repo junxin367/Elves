@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
 
 if (typeof globalThis.document === "undefined") {
   globalThis.document = {
@@ -469,7 +470,6 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
     pageLifecycleSrc,
     lifecycleSrc,
     sendCtrlSrc,
-    styleCss,
   ] = await Promise.all([
     readFile(path.join(repoRoot, "assets/harness/features/conversation/conversation-pane.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/conversation/session-reader.js"), "utf8"),
@@ -498,7 +498,6 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
     readFile(path.join(repoRoot, "assets/harness/features/session/page-lifecycle.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/session/lifecycle.js"), "utf8"),
     readFile(path.join(repoRoot, "assets/harness/features/composer/session-send-controller.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/style.css"), "utf8"),
   ]);
 
   // 1) OverlayCoordinator 统一浮层与 Esc/pointerdown 边界（阶段 B4 彻底收口为单一路径）
@@ -589,11 +588,23 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
 
   // 5) 关键样式与队列单源不变量
   const auxSrc = await readFile(path.join(repoRoot, "assets/harness/features/composer/session-aux-controller.js"), "utf8");
+  const css = loadHarnessCss();
   assert.match(auxSrc, /renderFullQueueArea\(queuedArea,\s*pane\)/, "侧边会话排队区必须直接复用主会话 renderQueueArea(queuedArea, pane)");
   assert.doesNotMatch(auxSrc, /"queued-header"|"queued-title|runSessionQueueAction|queued-delete|立即发送/, "侧边会话排队区不得保留旧简化渲染器或顶部计数提示栏");
-  assert.doesNotMatch(styleCss, /\.conversation-pane--side\s+\.(?:queued-header|queued-message-body|queued-message-actions|queued-delete)\b/);
-  assert.match(styleCss, /\.conversation-pane-skeleton-line\{display:block;height:13px;border-radius:6px\}/);
-  assert.doesNotMatch(styleCss, /\.conversation-pane--side\s+\.approval-area\{padding:/);
+  assert.equal(
+    css.findRules(/\.conversation-pane--side\s+\.(?:queued-header|queued-message-body|queued-message-actions|queued-delete)\b/).length,
+    0,
+    "侧边会话排队区不得残留旧简化排队样式选择器"
+  );
+  const skeletonLineDecls = css.getDeclarations(".conversation-pane-skeleton-line", { media: null });
+  assert.equal(skeletonLineDecls.get("display"), "block");
+  assert.equal(skeletonLineDecls.get("height"), "13px");
+  assert.equal(skeletonLineDecls.get("border-radius"), "6px");
+  assert.equal(
+    css.hasAnyDeclaration(".conversation-pane--side .approval-area", "padding"),
+    false,
+    "侧边会话审批区不得单独覆盖 padding"
+  );
 });
 
 test("[B1] 生产入口与主会话单向写边界：shell.js 挂载主面板且 features/ 零直调 core/state.js 写接口", async () => {

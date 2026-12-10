@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { loadHarnessAppSource } from "../harness-source.mjs";
 import { defaultSharedSettings } from "../../assets/harness/features/settings/shared-state.js";
 import { renderMessageActions } from "../../assets/harness/message-actions.js";
@@ -651,14 +652,13 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
   const { closeActiveMediaPreviews, safeInlineImageSource } = await import("../../assets/harness/attachments.js");
   const { createMarkdownRenderer } = await import("../../assets/harness/markdown-renderer.js");
   const [
-    attachmentsSrc, mediaStateSrc, sessionToolsSrc, sessionFilesSrc, workspacePreviewSrc, styleCss
+    attachmentsSrc, mediaStateSrc, sessionToolsSrc, sessionFilesSrc, workspacePreviewSrc
   ] = await Promise.all([
     readFile(new URL("../../assets/harness/attachments.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/session-tools.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
 
   // 1) safeInlineImageSource({ allowSvg: true }) 支持 Mermaid 的 data:image/svg+xml;charset=utf-8,... 并拦住不安全 SVG
@@ -962,18 +962,29 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     "独立文件预览窗打开图片/流程图时应按 [open] 互斥关闭在途弹窗");
   assert.match(workspacePreviewSrc, /image-preview-diagram/,
     "独立文件预览窗应为流程图添加 .image-preview-diagram");
-  assert.match(styleCss, /\.mermaid-diagram-trigger\{[^}]*cursor:zoom-in[^}]*var\(--duration-control-color,var\(--duration-control\)\)/,
+  const sheet = loadHarnessCss();
+  assert.equal(sheet.hasDeclaration(".mermaid-diagram-trigger", "cursor", "zoom-in", { media: null }), true,
     "流程图触发器应提供 zoom-in 光标与统一主题过渡令牌");
-  assert.match(styleCss, /\.image-preview-panel\{[^}]*padding:8px 12px 10px/,
+  assert.equal(
+    sheet.hasDeclaration(".mermaid-diagram-trigger", "transition", /var\(--duration-control-color,\s*var\(--duration-control\)\)/, { media: null }),
+    true,
+    "流程图触发器应提供 zoom-in 光标与统一主题过渡令牌"
+  );
+  assert.equal(sheet.hasDeclaration(".image-preview-panel", "padding", "8px 12px 10px", { media: null }), true,
     "图片预览容器顶部不再为关闭按钮单独占用 44px 行高");
-  assert.match(styleCss, /\.video-preview-panel\{[^}]*padding:8px 12px 10px/,
+  assert.equal(sheet.hasDeclaration(".video-preview-panel", "padding", "8px 12px 10px", { media: null }), true,
     "视频预览容器顶部不再为关闭按钮单独占用 44px 行高");
-  assert.match(styleCss, /\.image-preview-close\{[^}]*position:absolute;top:12px;right:16px;[^}]*z-index:3\}/,
+  assert.equal(sheet.hasDeclaration(".image-preview-close", "position", "absolute", { media: null }), true,
     "关闭按钮应以 z-index:3 叠放在预览区域右上角");
-  assert.match(styleCss, /\.image-preview-image\.image-preview-diagram\{[^}]*background:var\(--bg\)/,
+  assert.equal(sheet.hasDeclaration(".image-preview-close", "top", "12px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".image-preview-close", "right", "16px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".image-preview-close", "z-index", "3", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".image-preview-image.image-preview-diagram", "background", "var(--bg)"), true,
     "深色遮罩弹窗内的流程图应叠加主题背景底色保证浅色模式下黑线可读");
-  assert.match(styleCss, /#image-preview-dialog,#video-preview-dialog\{position:fixed;inset:0\}/,
-    "共享预览弹窗居中定位规则不得破坏");
+  for (const sel of ["#image-preview-dialog", "#video-preview-dialog"]) {
+    assert.equal(sheet.hasDeclaration(sel, "position", "fixed"), true, "共享预览弹窗居中定位规则不得破坏");
+    assert.equal(sheet.hasDeclaration(sel, "inset", "0"), true, "共享预览弹窗居中定位规则不得破坏");
+  }
 });
 
 
@@ -1410,14 +1421,25 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   assert.equal(boundVideoBtn.hasAttribute("title"), false, "bindMessageVideos 应确保无原生 title");
   assert.equal(boundVideoBtn.getAttribute("aria-label"), "预览视频：demo.mp4");
   assert.equal(boundVideoBtn.getAttribute("aria-haspopup"), "dialog");
-  const videoStyleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(videoStyleCss, /\.message-video-preview\{--video-preview-max:150px;display:inline-flex;flex-direction:column;width:fit-content;max-width:min\(100%,var\(--video-preview-max\)\)/,
+  const sheet = loadHarnessCss();
+  assert.equal(sheet.hasDeclaration(".message-video-preview", "--video-preview-max", "150px", { media: null }), true,
     "正文视频卡片桌面端应按原比例收缩且封面宽高上限对齐正文图片 150px");
-  assert.match(videoStyleCss, /\.message-video-poster\{display:block;width:auto;height:auto;max-width:min\(100%,var\(--video-preview-max\)\);max-height:var\(--video-preview-max\);object-fit:contain\}/,
+  assert.equal(sheet.hasDeclaration(".message-video-preview", "display", "inline-flex", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-video-preview", "flex-direction", "column", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-video-preview", "width", "fit-content", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-video-preview", "max-width", /^min\(100%,\s*var\(--video-preview-max\)\)$/, { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-video-poster", "display", "block"), true,
     "正文视频封面图应保留原比例（含 9:16 竖屏）并在最大宽高盒内等比缩放");
-  assert.match(videoStyleCss, /\.message-video-name\{display:block;width:0;min-width:100%;/,
+  assert.equal(sheet.hasDeclaration(".message-video-poster", "width", "auto"), true);
+  assert.equal(sheet.hasDeclaration(".message-video-poster", "height", "auto"), true);
+  assert.equal(sheet.hasDeclaration(".message-video-poster", "max-width", /^min\(100%,\s*var\(--video-preview-max\)\)$/), true);
+  assert.equal(sheet.hasDeclaration(".message-video-poster", "max-height", "var(--video-preview-max)"), true);
+  assert.equal(sheet.hasDeclaration(".message-video-poster", "object-fit", "contain"), true);
+  assert.equal(sheet.hasDeclaration(".message-video-name", "display", "block"), true,
     "正文视频文件名栏应严格跟随封面宽度省略，不得撑宽竖屏卡片");
-  assert.match(videoStyleCss, /@media\(max-width:760px\)\{\.message-video-preview\{--video-preview-max:120px\}/,
+  assert.equal(sheet.hasDeclaration(".message-video-name", "width", "0"), true);
+  assert.equal(sheet.hasDeclaration(".message-video-name", "min-width", "100%"), true);
+  assert.equal(sheet.hasDeclaration(".message-video-preview", "--video-preview-max", "120px", { media: "max-width: 760px" }), true,
     "手机端正文视频卡片封面宽高上限应与正文图片一致收紧至 120px");
 
   globalThis.document = document;
@@ -1514,42 +1536,23 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
 
 
 test("消息操作栏图标间与图标到日期可见净距视觉对齐、断点一致且跨日重绘与异常时间戳守卫有效", async () => {
-  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  const ruleBlock = selector => {
-    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const match = styleCss.match(new RegExp(`(?:^|\\n)${escaped}\\{([^}]*)\\}`));
-    assert.ok(match, `未找到 CSS 规则块: ${selector}`);
-    return match[1];
-  };
-  const spaceRule = ruleBlock(".message-action-space");
-  assert.match(spaceRule, /min-height:\s*var\(--control-inline-size\)/);
-  const actionsRule = ruleBlock(".message-actions");
-  assert.match(actionsRule, /--message-action-button-width:\s*26px/);
-  assert.match(actionsRule, /gap:\s*0\b/);
-  assert.match(actionsRule, /min-height:\s*var\(--control-inline-size\)/);
-  const buttonRule = ruleBlock(".message-action-button");
-  assert.match(buttonRule, /width:\s*var\(--message-action-button-width\)/);
-  assert.match(buttonRule, /height:\s*var\(--control-inline-size\)/);
-  const iconRule = ruleBlock(".message-action-button .ui-icon");
-  assert.match(iconRule, /width:\s*16px/);
-  assert.match(iconRule, /height:\s*16px/);
-  assert.match(ruleBlock(".message-action-button+.message-time"), /margin-left:\s*calc\(\(var\(--message-action-button-width\) - 16px\)\/2 \+ 2px\)/);
-  assert.match(ruleBlock(".user-message-action>.message-time:not(:last-child)"), /margin-right:\s*calc\(\(var\(--message-action-button-width\) - 16px\)\/2 \+ 2px\)/);
-  const coarseMediaBlocks = [];
-  const mediaPrefix = "@media(hover:none),(pointer:coarse),(max-width:760px){";
-  for (let pos = styleCss.indexOf(mediaPrefix); pos !== -1; pos = styleCss.indexOf(mediaPrefix, pos + mediaPrefix.length)) {
-    let depth = 1, end = pos + mediaPrefix.length;
-    while (end < styleCss.length && depth > 0) {
-      if (styleCss[end] === "{") depth += 1;
-      else if (styleCss[end] === "}") depth -= 1;
-      end += 1;
-    }
-    coarseMediaBlocks.push(styleCss.slice(pos + mediaPrefix.length, end - 1));
-  }
-  const coarseMediaBody = coarseMediaBlocks.join("\n");
-  assert.match(coarseMediaBody, /\.message-more-button\{opacity:1\}/);
-  assert.match(coarseMediaBody, /\.message-actions\{--message-action-button-width:28px\}/);
-  assert.match(coarseMediaBody, /\.user-message-action,\.agent-message>\.message-action-space \.message-time\{opacity:1\}/);
+  const sheet = loadHarnessCss();
+  assert.equal(sheet.hasDeclaration(".message-action-space", "min-height", "var(--control-inline-size)", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-actions", "--message-action-button-width", "26px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-actions", "gap", "0", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-actions", "min-height", "var(--control-inline-size)", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-action-button", "width", "var(--message-action-button-width)", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-action-button", "height", "var(--control-inline-size)", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-action-button .ui-icon", "width", "16px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-action-button .ui-icon", "height", "16px", { media: null }), true);
+  const gapCalcRe = /^calc\(\(var\(--message-action-button-width\) - 16px\)\s*\/\s*2 \+ 2px\)$/;
+  assert.equal(sheet.hasDeclaration(".message-action-button + .message-time", "margin-left", gapCalcRe, { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".user-message-action > .message-time:not(:last-child)", "margin-right", gapCalcRe, { media: null }), true);
+  const coarseOrNarrow = { media: "(hover: none), (pointer: coarse), (max-width: 760px)" };
+  assert.equal(sheet.hasDeclaration(".message-more-button", "opacity", "1", coarseOrNarrow), true);
+  assert.equal(sheet.hasDeclaration(".message-actions", "--message-action-button-width", "28px", coarseOrNarrow), true);
+  assert.equal(sheet.hasDeclaration(".user-message-action", "opacity", "1", coarseOrNarrow), true);
+  assert.equal(sheet.hasDeclaration(".agent-message > .message-action-space .message-time", "opacity", "1", coarseOrNarrow), true);
 
   // DOM 行为与边界：验证助手/用户子节点顺序、仅时间态、超大异常时间戳不渲染空壳、以及跨 0 点/7 天重绘刷新
   const createStubNode = (tag, className = "") => {
@@ -1637,20 +1640,40 @@ test("消息操作栏图标间与图标到日期可见净距视觉对齐、断�
 
 test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、同项思考直通、终态零延迟与柔和淡换", async () => {
   const source = await loadHarnessAppSource();
-  const [styleCss, iconsJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8"),
-  ]);
+  const sheet = loadHarnessCss();
+  const iconsJs = await readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8");
 
   // 1) CSS 与图标静态门禁：方案 A 淡入淡出、运行中思考态保留柔化图标槽、减少动态效果关闭过渡、通用 tools 图标隐藏左下角未读圆点
   assert.match(iconsJs, /\bthinking:\s*'<circle class="thinking-bulb-core"[^>]*><path /);
-  assert.match(styleCss, /\.command-group-title-stage\{position:relative;display:grid;align-items:center;min-width:0\}/);
-  assert.match(styleCss, /\.command-group-title\.working-label\.is-entering\{animation:working-shimmer 2\.5s linear infinite,command-group-fade-in 180ms ease-out both\}/);
-  assert.match(styleCss, /\.command-group-title\.is-exiting\{[^}]*animation:command-group-fade-out 140ms ease-out forwards\}/);
-  assert.match(styleCss, /\.command-group\.running\.thinking-group>\.command-group-summary>\{\s*|^\.command-group\.running\.thinking-group>\.command-group-summary\{display:grid;width:fit-content\}/m);
-  assert.match(styleCss, /@keyframes command-group-fade-in\{from\{opacity:0\}to\{opacity:1\}\}/);
-  assert.match(styleCss, /\.ui-icon \.session-tools-unread-dot\{display:none\}/);
-  assert.match(styleCss, /@media\(prefers-reduced-motion:reduce\)\{\.command-group-title\.is-entering,\.command-group-title\.is-exiting,/);
+  assert.equal(sheet.hasDeclaration(".command-group-title-stage", "position", "relative", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".command-group-title-stage", "display", "grid", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".command-group-title-stage", "align-items", "center", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".command-group-title-stage", "min-width", "0", { media: null }), true);
+  assert.equal(
+    sheet.hasDeclaration(
+      ".command-group-title.working-label.is-entering",
+      "animation",
+      /^working-shimmer 2\.5s linear infinite,\s*command-group-fade-in 180ms ease-out both$/,
+      { media: null }
+    ),
+    true
+  );
+  assert.equal(
+    sheet.hasDeclaration(".command-group-title.is-exiting", "animation", "command-group-fade-out 140ms ease-out forwards", { media: null }),
+    true
+  );
+  assert.equal(sheet.hasDeclaration(".command-group.running.thinking-group > .command-group-summary", "display", "grid"), true);
+  assert.equal(sheet.hasDeclaration(".command-group.running.thinking-group > .command-group-summary", "width", "fit-content"), true);
+  const fadeInKf = sheet.getKeyframes("command-group-fade-in")[0];
+  assert.ok(fadeInKf, "必须定义 @keyframes command-group-fade-in");
+  const fadeInFrom = fadeInKf.steps.find(step => step.keys.includes("from") || step.keys.includes("0%"));
+  const fadeInTo = fadeInKf.steps.find(step => step.keys.includes("to") || step.keys.includes("100%"));
+  assert.ok(fadeInFrom?.declarations.some(d => d.prop === "opacity" && d.value === "0"));
+  assert.ok(fadeInTo?.declarations.some(d => d.prop === "opacity" && d.value === "1"));
+  assert.equal(sheet.hasDeclaration(".ui-icon .session-tools-unread-dot", "display", "none"), true);
+  const reducedMotionMedia = { media: "prefers-reduced-motion: reduce" };
+  assert.equal(sheet.hasDeclaration(".command-group-title.is-entering", "animation", "none", reducedMotionMedia), true);
+  assert.equal(sheet.hasDeclaration(".command-group-title.is-exiting", "animation", "none", reducedMotionMedia), true);
 
   // 2) 运行时虚拟时钟测试：验证渐缓状态机全部边界
   let now = 1000;
@@ -1892,15 +1915,13 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
 
 test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回退、未展开锁收敛、迁移保护与 reduced-motion 特指度", async () => {
   const source = await loadHarnessAppSource();
-  const [styleCss, historyViewJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8"),
-  ]);
+  const sheet = loadHarnessCss();
+  const historyViewJs = await readFile(new URL("../../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8");
 
   // 1) CSS 特指度门禁：reduced-motion 必须覆盖 .command-group-title.working-label.is-entering (0,3,0)
-  assert.match(
-    styleCss,
-    /@media\(prefers-reduced-motion:reduce\)\{[^}]*\.command-group-title\.working-label\.is-entering[^}]*animation:none/,
+  assert.equal(
+    sheet.hasDeclaration(".command-group-title.working-label.is-entering", "animation", "none", { media: "prefers-reduced-motion: reduce" }),
+    true,
     "reduced-motion 须包含 .command-group-title.working-label.is-entering 以避免 (0,3,0) 特指度失效",
   );
 
@@ -2161,9 +2182,14 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
   assert.equal(iconGroup.commandGroupState.visual.children.some(c => c.classList.contains("is-exiting")), false, "降级直出时同图标也须清理未完成的图标退场层");
 
   // 2f) 第 2 轮回归：退场字体继承一致性、groupWidth - 40 精确宽度锁定、无 id 思考项直通流式、以及外层收起且 working=true 时冲刷挂起定时器
-  assert.match(
-    styleCss,
-    /\.command-group-title\.markdown-inline code,\.command-group-title\.is-exiting code,[\s\S]*?font-family:var\(--code-font-family/,
+  assert.equal(
+    sheet.hasDeclaration(".command-group-title.markdown-inline code", "font-family", /^var\(--code-font-family\b/),
+    true,
+    "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
+  );
+  assert.equal(
+    sheet.hasDeclaration(".command-group-title.is-exiting code", "font-family", /^var\(--code-font-family\b/),
+    true,
     "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
   );
   reducedMotion = false;
@@ -2206,16 +2232,18 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
 
 test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文位置（前置/后置）、header 标签、说明拆层与多选逗号防误拆", async () => {
   const source = await loadHarnessAppSource();
-  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
+  const sheet = loadHarnessCss();
 
   // 1) CSS 静态门禁：前置推荐徽标、题干自然折行、header/补充标签、说明拆层与多题轻分隔线
-  assert.match(styleCss, /\.question-rec-badge--prefix\{margin-left:0;margin-right:5px\}/);
-  const qRule = styleCss.match(/\.user-reply-question\{([^}]+)\}/)?.[1] || "";
-  assert.ok(qRule, "缺少 .user-reply-question 样式");
-  assert.doesNotMatch(qRule, /white-space:nowrap/, "方案 A 长题干须自然折行，不再单行强制省略");
-  assert.match(styleCss, /\.user-question-reply\+\.user-question-reply\{[^}]*border-top:1px solid/);
-  assert.match(styleCss, /\.user-reply-header-tag,\.user-reply-note-tag\{/);
-  assert.match(styleCss, /\.user-reply-desc\{/);
+  assert.equal(sheet.hasDeclaration(".question-rec-badge--prefix", "margin-left", "0"), true);
+  assert.equal(sheet.hasDeclaration(".question-rec-badge--prefix", "margin-right", "5px"), true);
+  const qDecls = sheet.getDeclarations(".user-reply-question");
+  assert.ok(qDecls.size > 0, "缺少 .user-reply-question 样式");
+  assert.equal(sheet.hasAnyDeclaration(".user-reply-question", "white-space", "nowrap"), false, "方案 A 长题干须自然折行，不再单行强制省略");
+  assert.equal(sheet.hasDeclaration(".user-question-reply + .user-question-reply", "border-top", /^1px solid\b/), true);
+  assert.ok(sheet.findRules(".user-reply-header-tag").length > 0);
+  assert.ok(sheet.findRules(".user-reply-note-tag").length > 0);
+  assert.ok(sheet.findRules(".user-reply-desc").length > 0);
 
   // 2) 提问卡片：AGY 表单前置 `(Recommended) ` 显示在文案前，后缀 `(Recommended)` / `（推荐）` 显示在文案后
   const formH = elicitationFormHarness([

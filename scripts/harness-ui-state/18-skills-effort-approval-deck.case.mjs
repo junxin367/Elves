@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { loadHarnessAppSource } from "../harness-source.mjs";
 import { localFileReference } from "../../assets/harness/file-reference.js";
 import { isLocalSkillReferenceHref } from "../../assets/harness/skill-path.js";
@@ -250,17 +251,40 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
   assert.match(composerSrc, /pane\.bindingEpoch !== cutEpoch[\s\S]*?getOwnerScope\(\) !== cutOwner/, "右键剪切跨 await 须校验 bindingEpoch 与 ownerScope");
   assert.match(composerSrc, /pane\.bindingEpoch !== pasteEpoch[\s\S]*?activePaneBackend\(\) !== pasteBackend/, "右键粘贴跨 await 须校验 bindingEpoch 与后端一致性并阻止泄漏 result.text");
 
-  // 5) style.css 视觉与交互契约（含静态暗色主题兜底、无假间距、手型光标、禁用态禁止光标、悬停虚线下划线、--skill-text 与 --skill-mention-text）
-  const cssText = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(cssText, /@property --skill-text\{syntax:"<color>";inherits:true;initial-value:#2563a6\}/);
-  assert.match(cssText, /@property --skill-mention-text\{syntax:"<color>";inherits:true;initial-value:#2563a6\}/);
-  assert.match(cssText, /:root:not\(\[data-theme=light\]\)\{[^}]*--skill-text:#75b7ef[;}]/, "系统暗色静态兜底须包含 --skill-text");
-  assert.match(cssText, /:root\[data-theme=dark\]\{[^}]*--skill-text:#75b7ef[;}]/, "手动暗色静态兜底须包含 --skill-text");
-  assert.match(cssText, /\.inline-skill,\.inline-goal,\.inline-scheduled\{[^}]*color:var\(--skill-mention-text,var\(--skill-text,var\(--skill\)\)\)/);
-  assert.match(cssText, /\.inline-skill\{margin-right:0\}/, ".inline-skill 应去掉固定 0.3em 假间距改由真实尾空格承担间距");
-  assert.match(cssText, /\.prompt-editor:not\(\[aria-disabled=true\]\)\s+\.inline-skill\[data-skill-openable=true\],\.message-skill\[data-skill-interactive=true\]\{cursor:pointer\}/);
-  assert.match(cssText, /\.prompt-editor\[aria-disabled=true\]\s+\.inline-skill\[data-skill-openable=true\]\{cursor:not-allowed\}/);
-  assert.match(cssText, /text-decoration:underline dashed \.5px currentColor;text-underline-offset:2px/);
+  // 5) 样式表视觉与交互契约（含静态暗色主题兜底、无假间距、手型光标、禁用态禁止光标、悬停虚线下划线、--skill-text 与 --skill-mention-text）
+  const sheet = loadHarnessCss();
+  for (const propName of ["--skill-text", "--skill-mention-text"]) {
+    const propDef = sheet.getProperties(propName)[0];
+    assert.ok(propDef, `必须声明 @property ${propName}`);
+    assert.equal(propDef.declarations.get("syntax"), '"<color>"');
+    assert.equal(propDef.declarations.get("inherits"), "true");
+    assert.equal(propDef.declarations.get("initial-value"), "#2563a6");
+  }
+  assert.equal(
+    sheet.hasDeclaration(":root:not([data-theme=light])", "--skill-text", "#75b7ef", { media: "prefers-color-scheme: dark" }),
+    true,
+    "系统暗色静态兜底须包含 --skill-text"
+  );
+  assert.equal(
+    sheet.hasDeclaration(":root[data-theme=dark]", "--skill-text", "#75b7ef", { media: null }),
+    true,
+    "手动暗色静态兜底须包含 --skill-text"
+  );
+  const skillColorRe = /^var\(--skill-mention-text,\s*var\(--skill-text,\s*var\(--skill\)\)\)$/;
+  for (const sel of [".inline-skill", ".inline-goal", ".inline-scheduled"]) {
+    assert.equal(sheet.hasDeclaration(sel, "color", skillColorRe), true);
+  }
+  assert.equal(sheet.hasDeclaration(".inline-skill", "margin-right", "0"), true, ".inline-skill 应去掉固定 0.3em 假间距改由真实尾空格承担间距");
+  assert.equal(sheet.hasDeclaration(".prompt-editor:not([aria-disabled=true]) .inline-skill[data-skill-openable=true]", "cursor", "pointer"), true);
+  assert.equal(sheet.hasDeclaration(".message-skill[data-skill-interactive=true]", "cursor", "pointer"), true);
+  assert.equal(sheet.hasDeclaration(".prompt-editor[aria-disabled=true] .inline-skill[data-skill-openable=true]", "cursor", "not-allowed"), true);
+  for (const sel of [
+    ".prompt-editor:not([aria-disabled=true]) .inline-skill[data-skill-openable=true]:hover > .inline-skill-name",
+    ".message-skill[data-skill-interactive=true]:hover > .inline-skill-name",
+  ]) {
+    assert.equal(sheet.hasDeclaration(sel, "text-decoration", /^underline dashed 0?\.5px currentColor$/), true);
+    assert.equal(sheet.hasDeclaration(sel, "text-underline-offset", "2px"), true);
+  }
 
   // 6) --skill-text 与 --skill-mention-text 在内置亮/暗及典型自定义主题下的编辑框底色与用户气泡实底色均满足 WCAG AA 4.5:1；
   // 且 --skill-mention-text 对齐 Codex App：有彩 accent 跟随主题变色，黑白中性主题（ChatGPT）回退经典蓝。
@@ -1800,7 +1824,7 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
 
 
 test("问答与审核重构：文档流停靠、问答展开/收起均叠在排队上、两行紧凑输入区与三态联动、多题步进与双端拆分按钮", async () => {
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
+  const sheet = loadHarnessCss();
   const composerSrc = remoteSource.moduleText("features/composer/session-composer.js");
   const sendCtrlSrc = remoteSource.moduleText("features/composer/session-send-controller.js");
   const auxCtrlSrc = remoteSource.moduleText("features/composer/session-aux-controller.js");
@@ -1819,26 +1843,74 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
 
   // 1) CSS 静态契约：文档流停靠、问答展开与收起均叠压在队列上并裁剪溢出、两行紧凑态 max(24px,1.7em) 适配大字号、
   //    PC 顶层 fixed 拆分菜单与手机 body 底部操作表、手机单行 34px 拆分底栏，且降级类名零 :has() 依赖
-  assert.match(css, /\.composer-dock-stage\.is-qa-overlap\{display:grid;grid-template-columns:minmax\(0,1fr\);align-items:end\}/);
-  assert.match(css, /\.composer-dock-stage\.is-qa-overlap>\.composer-context\{z-index:2;max-height:36px!important;overflow:hidden!important;/);
-  assert.match(css, /\.composer-dock-stage\.is-qa-overlap\.is-approval-collapsed>\.composer-context\{max-height:24px!important;margin-inline:18px!important\}/);
-  assert.match(css, /\.composer\.is-compact-for-approval \.prompt-editor\{height:max\(24px,1\.7em\);min-height:max\(24px,1\.7em\);max-height:max\(24px,1\.7em\);overflow:hidden\}/);
-  assert.match(css, /\.approval-collapsed-pill\{[^}]*height:38px/);
-  assert.match(css, /\.approval-split-menu\{position:fixed;z-index:var\(--layer-overlay,400\)/);
-  assert.match(css, /\.approval-mobile-sheet-backdrop\{position:fixed;inset:0;z-index:var\(--layer-modal,500\)/);
-  assert.match(css, /\.composer-dock-stage \.approval-card\{[^}]*max-height:min\(360px,46vh,var\(--approval-available-height,46vh\)\);max-height:min\(360px,46dvh,var\(--approval-available-height,46dvh\)\)/);
-  assert.match(css, /\.question-option\.is-checked[^}]*background:var\(--hover\);background:color-mix/);
-  assert.match(css, /\.composer \.prompt-editor\{transition:height 240ms cubic-bezier\(\.22,1,\.36,1\),min-height 240ms cubic-bezier\(\.22,1,\.36,1\),max-height 240ms cubic-bezier\(\.22,1,\.36,1\)\}/);
-  assert.match(css, /\.composer-draft-badge\{position:absolute;bottom:2px;right:4px;/);
-  assert.match(css, /@media\(max-width:760px\),\(hover:none\) and \(pointer:coarse\)\{[^@]*\.approval-actions\.approval-actions--split \.approval-mobile-more-btn\{display:inline-grid/);
-  // 确保新增的降级类名行未混写 :has(
-  for (const token of [
-    ".composer-dock-stage.is-qa-overlap{",
-    ".composer-dock-stage.is-qa-overlap>.composer-context{",
-    ".composer.is-compact-for-approval .prompt-editor{",
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap", "display", "grid"), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap", "grid-template-columns", /^minmax\(0,\s*1fr\)$/), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap", "align-items", "end"), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap > .composer-context", "z-index", "2"), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap > .composer-context", "max-height", "36px", { important: true }), true);
+  assert.equal(sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap > .composer-context", "overflow", "hidden", { important: true }), true);
+  assert.equal(
+    sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap.is-approval-collapsed > .composer-context", "max-height", "24px", { important: true }),
+    true
+  );
+  assert.equal(
+    sheet.hasDeclaration(".composer-dock-stage.is-qa-overlap.is-approval-collapsed > .composer-context", "margin-inline", "18px", { important: true }),
+    true
+  );
+  const compactHeightRe = /^max\(24px,\s*1\.7em\)$/;
+  assert.equal(sheet.hasDeclaration(".composer.is-compact-for-approval .prompt-editor", "height", compactHeightRe), true);
+  assert.equal(sheet.hasDeclaration(".composer.is-compact-for-approval .prompt-editor", "min-height", compactHeightRe), true);
+  assert.equal(sheet.hasDeclaration(".composer.is-compact-for-approval .prompt-editor", "max-height", compactHeightRe), true);
+  assert.equal(sheet.hasDeclaration(".composer.is-compact-for-approval .prompt-editor", "overflow", "hidden"), true);
+  assert.equal(sheet.hasDeclaration(".approval-collapsed-pill", "height", "38px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".approval-split-menu", "position", "fixed"), true);
+  assert.equal(sheet.hasDeclaration(".approval-split-menu", "z-index", /^var\(--layer-overlay,\s*400\)$/), true);
+  assert.equal(sheet.hasDeclaration(".approval-mobile-sheet-backdrop", "position", "fixed"), true);
+  assert.equal(sheet.hasDeclaration(".approval-mobile-sheet-backdrop", "inset", "0"), true);
+  assert.equal(sheet.hasDeclaration(".approval-mobile-sheet-backdrop", "z-index", /^var\(--layer-modal,\s*500\)$/), true);
+  // 同名属性回退链：46vh 在前、46dvh 在后
+  const cardMaxHeights = sheet.getDeclarationValues(".composer-dock-stage .approval-card", "max-height", { media: null });
+  assert.ok(
+    cardMaxHeights.length >= 2
+      && /^min\(360px,\s*46vh,\s*var\(--approval-available-height,\s*46vh\)\)$/.test(cardMaxHeights[0])
+      && /^min\(360px,\s*46dvh,\s*var\(--approval-available-height,\s*46dvh\)\)$/.test(cardMaxHeights.at(-1))
+  );
+  // 同名属性回退链：var(--hover) 在前、color-mix 在后
+  const checkedOptionBgs = sheet.getDeclarationValues(".composer-dock-stage .question-option.is-checked", "background");
+  assert.ok(checkedOptionBgs.length >= 2 && checkedOptionBgs[0] === "var(--hover)" && /^color-mix\(/.test(checkedOptionBgs.at(-1)));
+  assert.equal(
+    sheet.hasDeclaration(
+      ".composer .prompt-editor",
+      "transition",
+      /^height 240ms cubic-bezier\(0?\.22,\s*1,\s*0?\.36,\s*1\),\s*min-height 240ms cubic-bezier\(0?\.22,\s*1,\s*0?\.36,\s*1\),\s*max-height 240ms cubic-bezier\(0?\.22,\s*1,\s*0?\.36,\s*1\)$/,
+      { media: null }
+    ),
+    true
+  );
+  assert.equal(sheet.hasDeclaration(".composer-draft-badge", "position", "absolute"), true);
+  assert.equal(sheet.hasDeclaration(".composer-draft-badge", "bottom", "2px"), true);
+  assert.equal(sheet.hasDeclaration(".composer-draft-badge", "right", "4px"), true);
+  assert.equal(
+    sheet.hasDeclaration(
+      ".approval-actions.approval-actions--split .approval-mobile-more-btn",
+      "display",
+      "inline-grid",
+      { media: "(max-width: 760px), (hover: none) and (pointer: coarse)" }
+    ),
+    true
+  );
+  // 确保新增的降级类名规则未与 :has() 混在同一顶层选择器列表中（兼容旧版 Android WebView）
+  for (const selector of [
+    ".composer-dock-stage.is-qa-overlap",
+    ".composer-dock-stage.is-qa-overlap > .composer-context",
+    ".composer.is-compact-for-approval .prompt-editor",
   ]) {
-    const line = css.split(/\r?\n/).find(l => l.includes(token));
-    assert.ok(line && !line.includes(":has("), `旧 WebView 兼容规则不得混写 :has()：${token}`);
+    const matching = sheet.findRules(selector);
+    assert.ok(matching.length > 0, `缺少旧 WebView 兼容规则：${selector}`);
+    assert.ok(
+      matching.every(rule => !rule.selectors.some(sel => sel.includes(":has("))),
+      `旧 WebView 兼容规则不得混写 :has()：${selector}`
+    );
   }
 
   // 2) session-composer.js / send-controller / side-panel 联动契约：

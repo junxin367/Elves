@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { loadHarnessAppSource } from "../harness-source.mjs";
 import {
   deferred,
@@ -322,12 +323,13 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
   };
   assert.equal(context.liveThreadMatchesFingerprint(store, fpCompleted), false, "服务端已核对 completed 时指纹必须判不匹配");
 
-  // 7) 校验 style.css 含可点击卡片指针、hover、active 与 focus-visible 规范态
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\)\{cursor:pointer;/);
-  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):not\(\.failed\):hover\{color:var\(--text\)\}/);
-  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):active\{opacity:\.75\}/);
-  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/);
+  // 7) 校验样式表含可点击卡片指针、hover、active 与 focus-visible 规范态
+  const sheet = loadHarnessCss();
+  assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled)", "cursor", "pointer"), true);
+  assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):not(.failed):hover", "color", "var(--text)"), true);
+  assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):active", "opacity", /^0?\.75$/), true);
+  assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):focus-visible", "outline", "1px solid var(--focus-ring)"), true);
+  assert.equal(sheet.hasDeclaration(".subagent-item[role=button]:not(.subagent-item-disabled):focus-visible", "outline-offset", "-1px"), true);
 });
 
 
@@ -629,12 +631,12 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
   assert.equal(saveBtn.getAttribute("aria-busy"), "false");
 
   // 2) 全站加载防挤压源码与样式契约核对
+  const sheet = loadHarnessCss();
   const [
-    recoverySrc, styleCss, apiSettingsSrc, scheduledSrc, dialogSrc, remoteSettingsSrc,
+    recoverySrc, apiSettingsSrc, scheduledSrc, dialogSrc, remoteSettingsSrc,
     namingSrc, sessionFilesSrc, sessionToolsSrc, remoteAccessSrc, promptOptSrc,
   ] = await Promise.all([
     readFile(new URL("../../assets/harness/recovery-store.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
@@ -647,11 +649,12 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
   ]);
 
   assert.match(recoverySrc, /"instance-settings"/, "readCacheKinds 须登记 instance-settings 持久缓存类型");
-  assert.match(styleCss, /@keyframes ui-shimmer\{/);
-  assert.match(styleCss, /@keyframes ui-scanbar\{/);
-  assert.match(styleCss, /\.ui-revalidating-host\.is-revalidating>\.ui-revalidating-bar\{opacity:1\}/);
-  assert.match(styleCss, /\.session-files-meta-bar\{display:flex;align-items:center;/);
-  assert.match(styleCss, /\.instruction-skeleton-overlay\{position:absolute;/);
+  assert.ok(sheet.getKeyframes("ui-shimmer").length > 0);
+  assert.ok(sheet.getKeyframes("ui-scanbar").length > 0);
+  assert.equal(sheet.hasDeclaration(".ui-revalidating-host.is-revalidating > .ui-revalidating-bar", "opacity", "1"), true);
+  assert.equal(sheet.hasDeclaration(".session-files-meta-bar", "display", "flex"), true);
+  assert.equal(sheet.hasDeclaration(".session-files-meta-bar", "align-items", "center"), true);
+  assert.equal(sheet.hasDeclaration(".instruction-skeleton-overlay", "position", "absolute"), true);
   assert.match(apiSettingsSrc, /instance-api-skeleton-form/);
   assert.match(apiSettingsSrc, /const modelError = element\("p", "instance-api-field-error is-reserved"\);/);
   assert.match(apiSettingsSrc, /const skelModelErr = element\("p", "instance-api-field-error is-reserved"\);/);
@@ -1692,7 +1695,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
     n.setAttribute("aria-label", label); n.title = label; n.onclick = action;
     return n;
   };
-  const [displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, motionSrc, mobileScreenSrc, scheduledSrc, remoteAccessSrc, sessionFilesSrc, sessionToolsSrc, styleCss] = await Promise.all([
+  const [displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, motionSrc, mobileScreenSrc, scheduledSrc, remoteAccessSrc, sessionFilesSrc, sessionToolsSrc] = await Promise.all([
     readFile(new URL("../../assets/harness/display-labels.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/input.js", import.meta.url), "utf8"),
@@ -1710,7 +1713,6 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
     readFile(new URL("../../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/session-tools.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
 
   // 1) scheduled-tasks.js 真实运行时：首读 4 按钮骨架、空列表后台刷新不闪回骨架、模型切实例忽略旧报错
@@ -1928,15 +1930,34 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
   sf.dispose();
 
   // 4) 核对本次修复的全部关键样式与源码防回退契约
-  assert.match(styleCss, /\.appearance-background-status\.is-reserved\[hidden\]\{display:block!important;visibility:hidden\}/);
-  assert.match(styleCss, /\.instance-api-field-error\.is-reserved\[hidden\]\{display:block!important;visibility:hidden\}/);
-  assert.match(styleCss, /\.instance-identity-copy\{gap:2px\}/);
-  assert.match(styleCss, /\.instance-identity-hint\{line-height:16px;max-width:100%\}/);
-  assert.match(styleCss, /\.instance-api-skeleton-row\{display:grid;grid-template-columns:minmax\(0,36fr\) minmax\(0,40fr\) minmax\(0,24fr\);/);
-  assert.match(styleCss, /@keyframes ui-scanbar\{0%\{transform:translateX\(-100%\)\}100%\{transform:translateX\(300%\)\}\}/);
-  assert.match(styleCss, /\.ui-revalidating-bar::after\{width:100%!important;transform:none!important;opacity:\.45\}/);
-  assert.match(styleCss, /\.prompt-optimization-settings-footer\{display:flex;align-items:flex-start;justify-content:space-between;/);
-  assert.match(styleCss, /\.session-tools-file-skeleton::before,\.session-tools-file-skeleton::after\{display:none!important\}/);
+  const sheet = loadHarnessCss();
+  assert.equal(sheet.hasDeclaration(".appearance-background-status.is-reserved[hidden]", "display", "block", { important: true }), true);
+  assert.equal(sheet.hasDeclaration(".appearance-background-status.is-reserved[hidden]", "visibility", "hidden"), true);
+  assert.equal(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "display", "block", { important: true }), true);
+  assert.equal(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "visibility", "hidden"), true);
+  assert.equal(sheet.hasDeclaration(".instance-identity-copy", "gap", "2px"), true);
+  assert.equal(sheet.hasDeclaration(".instance-identity-hint", "line-height", "16px"), true);
+  assert.equal(sheet.hasDeclaration(".instance-identity-hint", "max-width", "100%"), true);
+  assert.equal(sheet.hasDeclaration(".instance-api-skeleton-row", "display", "grid"), true);
+  assert.equal(
+    sheet.hasDeclaration(".instance-api-skeleton-row", "grid-template-columns", /^minmax\(0,\s*36fr\) minmax\(0,\s*40fr\) minmax\(0,\s*24fr\)$/),
+    true
+  );
+  const scanbarKf = sheet.getKeyframes("ui-scanbar")[0];
+  assert.ok(scanbarKf, "必须定义 @keyframes ui-scanbar");
+  const scanbarStart = scanbarKf.steps.find(step => step.keys.includes("0%") || step.keys.includes("from"));
+  const scanbarEnd = scanbarKf.steps.find(step => step.keys.includes("100%") || step.keys.includes("to"));
+  assert.ok(scanbarStart?.declarations.some(d => d.prop === "transform" && d.value === "translateX(-100%)"));
+  assert.ok(scanbarEnd?.declarations.some(d => d.prop === "transform" && d.value === "translateX(300%)"));
+  const reducedMotion = { media: "prefers-reduced-motion: reduce" };
+  assert.equal(sheet.hasDeclaration(".ui-revalidating-bar::after", "width", "100%", { ...reducedMotion, important: true }), true);
+  assert.equal(sheet.hasDeclaration(".ui-revalidating-bar::after", "transform", "none", { ...reducedMotion, important: true }), true);
+  assert.equal(sheet.hasDeclaration(".ui-revalidating-bar::after", "opacity", /^0?\.45$/, reducedMotion), true);
+  assert.equal(sheet.hasDeclaration(".prompt-optimization-settings-footer", "display", "flex"), true);
+  assert.equal(sheet.hasDeclaration(".prompt-optimization-settings-footer", "align-items", "flex-start"), true);
+  assert.equal(sheet.hasDeclaration(".prompt-optimization-settings-footer", "justify-content", "space-between"), true);
+  assert.equal(sheet.hasDeclaration(".session-tools-file-skeleton::before", "display", "none", { important: true }), true);
+  assert.equal(sheet.hasDeclaration(".session-tools-file-skeleton::after", "display", "none", { important: true }), true);
   assert.match(sessionToolsSrc, /function clearDetailControls\(\)/);
   assert.match(sessionToolsSrc, /detailRecord = null; detail\.replaceChildren\(\); clearDetailControls\(\);/);
 });
@@ -2283,7 +2304,7 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
     n.setAttribute("aria-label", label); n.title = label; n.onclick = action;
     return n;
   };
-  const [displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, styleCss] = await Promise.all([
+  const [displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc] = await Promise.all([
     readFile(new URL("../../assets/harness/display-labels.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/input.js", import.meta.url), "utf8"),
@@ -2296,7 +2317,6 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
     readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/select.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
 
   const now = Date.now();
@@ -2541,12 +2561,13 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
   assert.equal(updateCall.payload.task.schedule.startAtMs, initialTasks[1].schedule.startAtMs, "未改首次执行时间时应保留原历史锚点");
 
   // 6) CSS 契约：不再使用 order:-1 或 #scheduled-model 240px，且使用复合选择器避免被后置 .ui-* 覆盖
-  assert.doesNotMatch(styleCss, /\.scheduled-editor\{[^}]*order\s*:\s*-1/, "二级表单页不再使用 order:-1 列表上方挤压布局");
-  assert.doesNotMatch(styleCss, /#scheduled-model\{[^}]*240/, "执行目标 2×2 网格不再保留割裂的 240px 模型定宽");
-  assert.match(styleCss, /\.ui-segmented\.scheduled-mode-segmented\{[^}]*display:grid/, "6 模式分段须提升特指度覆盖后置 .ui-segmented");
-  assert.match(styleCss, /\.ui-input\.scheduled-cron-input\{[^}]*font-family:ui-monospace/, "Cron 输入框须提升特指度保留等宽字体");
-  assert.match(styleCss, /\.text-button\.scheduled-prompt-toggle\{[^}]*padding:0/, "展开提示按钮须提升特指度对齐左侧正文");
-  assert.match(styleCss, /\.ui-button\.scheduled-retry-btn\{[^}]*color:var\(--danger\)/, "错误重试按钮须保留危险语义色");
+  const sheet = loadHarnessCss();
+  assert.equal(sheet.hasAnyDeclaration(".scheduled-editor", "order", "-1"), false, "二级表单页不再使用 order:-1 列表上方挤压布局");
+  assert.equal(sheet.getDeclarationEntries("#scheduled-model").some(d => /240/.test(d.value)), false, "执行目标 2×2 网格不再保留割裂的 240px 模型定宽");
+  assert.equal(sheet.hasDeclaration(".ui-segmented.scheduled-mode-segmented", "display", "grid"), true, "6 模式分段须提升特指度覆盖后置 .ui-segmented");
+  assert.equal(sheet.hasDeclaration(".ui-input.scheduled-cron-input", "font-family", /^ui-monospace\b/), true, "Cron 输入框须提升特指度保留等宽字体");
+  assert.equal(sheet.hasDeclaration(".text-button.scheduled-prompt-toggle", "padding", "0"), true, "展开提示按钮须提升特指度对齐左侧正文");
+  assert.equal(sheet.hasDeclaration(".ui-button.scheduled-retry-btn", "color", "var(--danger)"), true, "错误重试按钮须保留危险语义色");
   dispose();
 
   // 7) main-navigation.js 确认弹窗重入：挂起确认期间再次切页仅更新目标且不破坏原弹窗确认
@@ -2602,47 +2623,65 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
 test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最小间隔），且通用工具项原地复用节点不打断动画", async () => {
   // 1) CSS 单波束流光语义契约：@property 进度驱动双层 no-repeat 固定宽度 11em 钟形波束 +
   //    40em 最小周期（短行留白防频闪，长行按 max(100% + 11em, 40em) 首尾呼应）+ 轻主题微光 + WebKit 省略号/选区与暗色/reduced-motion 清理
-  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(styleCss, /@property --working-shimmer-progress\{syntax:"<number>";inherits:false;initial-value:0\}/,
-    "必须声明可插值的 @property --working-shimmer-progress");
-  const workingLabelRule = styleCss.match(/(?:^|\n)\.working-label\{([^}]+)\}/)?.[1] || "";
-  assert.ok(workingLabelRule, "应存在基础 .working-label 规则");
-  assert.match(workingLabelRule, /--working-shimmer-beam:11em/, "固定流光波束宽应为 11em");
-  assert.match(workingLabelRule, /--working-shimmer-min-cycle:40em/, "短行最小周期应为 40em 以保证休止间隔");
-  assert.match(workingLabelRule, /--working-shimmer-peak:[^;]*var\(--accent-text,var\(--accent\)\)/, "波峰微光必须混入经明暗校正的 --accent-text");
-  assert.match(workingLabelRule, /--working-shimmer-soft:[^;]*var\(--accent-text,var\(--accent\)\)/, "边缘柔光必须混入经明暗校正的 --accent-text 以免暗晕");
-  assert.match(workingLabelRule, /background-color:var\(--muted\)/);
-  assert.match(workingLabelRule, /--working-shimmer-wave:linear-gradient\(102deg,transparent 0%,[^;]*var\(--working-shimmer-peak\)[^;]*,transparent 100%\)/);
-  assert.match(workingLabelRule, /background-image:var\(--working-shimmer-wave\),var\(--working-shimmer-wave\)/);
-  assert.match(workingLabelRule, /background-size:var\(--working-shimmer-beam\) 100%,var\(--working-shimmer-beam\) 100%/);
-  assert.match(workingLabelRule, /background-repeat:no-repeat,no-repeat/, "禁止 repeat-x 以杜绝长行同行出现多个流光");
-  assert.match(workingLabelRule, /background-position:calc\(var\(--working-shimmer-progress\) \* max\(100% \+ var\(--working-shimmer-beam\),var\(--working-shimmer-min-cycle\)\) - var\(--working-shimmer-beam\)\) 0,calc\(\(var\(--working-shimmer-progress\) \+ 1\) \* max\(100% \+ var\(--working-shimmer-beam\),var\(--working-shimmer-min-cycle\)\) - var\(--working-shimmer-beam\)\) 0/);
-  assert.match(workingLabelRule, /background-clip:text/);
-  assert.match(workingLabelRule, /-webkit-background-clip:text/);
-  assert.match(workingLabelRule, /color:var\(--muted\)/, "保持可读 color 以防 WebKit 下 text-overflow:ellipsis 省略号隐形");
-  assert.match(workingLabelRule, /-webkit-text-fill-color:transparent/);
-  assert.match(workingLabelRule, /animation:working-shimmer 2\.5s linear infinite/);
+  const sheet = loadHarnessCss();
+  const shimmerProp = sheet.getProperties("--working-shimmer-progress")[0];
+  assert.ok(shimmerProp, "必须声明可插值的 @property --working-shimmer-progress");
+  assert.equal(shimmerProp.declarations.get("syntax"), '"<number>"');
+  assert.equal(shimmerProp.declarations.get("inherits"), "false");
+  assert.equal(shimmerProp.declarations.get("initial-value"), "0");
 
-  assert.match(styleCss, /\.working-label::selection,\.working-label \*::selection\{-webkit-text-fill-color:var\(--selection-text\)\}/);
-  assert.match(styleCss, /@keyframes working-shimmer\{from\{--working-shimmer-progress:0\}to\{--working-shimmer-progress:1\}\}/);
-  const systemDarkRule = styleCss.match(/@media\(prefers-color-scheme:dark\)\{:root:not\(\[data-theme=light\]\) \.working-label\{([^}]+)\}\}/)?.[1] || "";
-  const explicitDarkRule = styleCss.match(/:root\[data-theme=dark\] \.working-label\{([^}]+)\}/)?.[1] || "";
-  for (const [label, rule] of [["系统暗色媒体查询", systemDarkRule], ["显式暗色主题", explicitDarkRule]]) {
-    assert.ok(rule, `${label} 必须定义暗色 .working-label 色标`);
-    assert.match(rule, /--working-shimmer-peak:[^;]*#fff[^;]*var\(--accent-text,var\(--accent\)\)/, `${label} 波峰须混入 #fff 与 --accent-text`);
-    assert.match(rule, /--working-shimmer-soft:[^;]*var\(--accent-text,var\(--accent\)\)/, `${label} 边缘柔光须使用 --accent-text`);
+  const workingLabelDecls = sheet.getDeclarations(".working-label", { media: null });
+  assert.ok(workingLabelDecls.size > 0, "应存在基础 .working-label 规则");
+  assert.equal(workingLabelDecls.get("--working-shimmer-beam"), "11em", "固定流光波束宽应为 11em");
+  assert.equal(workingLabelDecls.get("--working-shimmer-min-cycle"), "40em", "短行最小周期应为 40em 以保证休止间隔");
+  assert.match(workingLabelDecls.get("--working-shimmer-peak") || "", /var\(--accent-text,\s*var\(--accent\)\)/, "波峰微光必须混入经明暗校正的 --accent-text");
+  assert.match(workingLabelDecls.get("--working-shimmer-soft") || "", /var\(--accent-text,\s*var\(--accent\)\)/, "边缘柔光必须混入经明暗校正的 --accent-text 以免暗晕");
+  assert.equal(workingLabelDecls.get("background-color"), "var(--muted)");
+  assert.match(workingLabelDecls.get("--working-shimmer-wave") || "", /^linear-gradient\(102deg,\s*transparent 0%,.*var\(--working-shimmer-peak\).*,\s*transparent 100%\)$/);
+  assert.match(workingLabelDecls.get("background-image") || "", /^var\(--working-shimmer-wave\),\s*var\(--working-shimmer-wave\)$/);
+  assert.match(workingLabelDecls.get("background-size") || "", /^var\(--working-shimmer-beam\) 100%,\s*var\(--working-shimmer-beam\) 100%$/);
+  assert.match(workingLabelDecls.get("background-repeat") || "", /^no-repeat,\s*no-repeat$/, "禁止 repeat-x 以杜绝长行同行出现多个流光");
+  assert.match(
+    workingLabelDecls.get("background-position") || "",
+    /^calc\(var\(--working-shimmer-progress\) \* max\(100% \+ var\(--working-shimmer-beam\),\s*var\(--working-shimmer-min-cycle\)\) - var\(--working-shimmer-beam\)\) 0,\s*calc\(\(var\(--working-shimmer-progress\) \+ 1\) \* max\(100% \+ var\(--working-shimmer-beam\),\s*var\(--working-shimmer-min-cycle\)\) - var\(--working-shimmer-beam\)\) 0$/
+  );
+  assert.equal(workingLabelDecls.get("background-clip"), "text");
+  assert.equal(workingLabelDecls.get("-webkit-background-clip"), "text");
+  assert.equal(workingLabelDecls.get("color"), "var(--muted)", "保持可读 color 以防 WebKit 下 text-overflow:ellipsis 省略号隐形");
+  assert.equal(workingLabelDecls.get("-webkit-text-fill-color"), "transparent");
+  assert.equal(workingLabelDecls.get("animation"), "working-shimmer 2.5s linear infinite");
+
+  assert.equal(sheet.hasDeclaration(".working-label::selection", "-webkit-text-fill-color", "var(--selection-text)"), true);
+  assert.equal(sheet.hasDeclaration(".working-label *::selection", "-webkit-text-fill-color", "var(--selection-text)"), true);
+
+  const workingShimmerKf = sheet.getKeyframes("working-shimmer")[0];
+  assert.ok(workingShimmerKf, "必须定义 @keyframes working-shimmer");
+  const shimmerFrom = workingShimmerKf.steps.find(step => step.keys.includes("from") || step.keys.includes("0%"));
+  const shimmerTo = workingShimmerKf.steps.find(step => step.keys.includes("to") || step.keys.includes("100%"));
+  assert.ok(shimmerFrom?.declarations.some(d => d.prop === "--working-shimmer-progress" && d.value === "0"));
+  assert.ok(shimmerTo?.declarations.some(d => d.prop === "--working-shimmer-progress" && d.value === "1"));
+
+  const systemDarkDecls = sheet.getDeclarations(":root:not([data-theme=light]) .working-label", { media: "prefers-color-scheme: dark" });
+  const explicitDarkDecls = sheet.getDeclarations(":root[data-theme=dark] .working-label", { media: null });
+  for (const [label, decls] of [["系统暗色媒体查询", systemDarkDecls], ["显式暗色主题", explicitDarkDecls]]) {
+    assert.ok(decls.size > 0, `${label} 必须定义暗色 .working-label 色标`);
+    assert.match(decls.get("--working-shimmer-peak") || "", /#fff.*var\(--accent-text,\s*var\(--accent\)\)/, `${label} 波峰须混入 #fff 与 --accent-text`);
+    assert.match(decls.get("--working-shimmer-soft") || "", /var\(--accent-text,\s*var\(--accent\)\)/, `${label} 边缘柔光须使用 --accent-text`);
   }
-  const reducedBaseRule = styleCss.match(/@media\(prefers-reduced-motion:reduce\)\{\.working-label\{([^}]+)\}\}/)?.[1] || "";
-  assert.match(reducedBaseRule, /background:none/);
-  assert.match(reducedBaseRule, /background-clip:border-box/);
-  assert.match(reducedBaseRule, /-webkit-background-clip:border-box/);
-  assert.match(reducedBaseRule, /color:var\(--muted\)/);
-  assert.match(reducedBaseRule, /-webkit-text-fill-color:currentColor/);
-  assert.match(reducedBaseRule, /animation:none/);
-  assert.match(styleCss, /\.command-group-title\.working-label\{color:var\(--muted\);-webkit-text-fill-color:transparent\}/);
-  const reducedTitleRule = styleCss.match(/@media\(prefers-reduced-motion:reduce\)\{\.command-group-title\.working-label\{([^}]+)\}/)?.[1] || "";
-  assert.match(reducedTitleRule, /color:inherit/, "减少动态效果下命令组标题应恢复 color:inherit 保留 hover 反馈");
-  assert.match(reducedTitleRule, /-webkit-text-fill-color:currentColor/);
+
+  const reducedMotion = { media: "prefers-reduced-motion: reduce" };
+  const reducedBaseDecls = sheet.getDeclarations(".working-label", reducedMotion);
+  assert.equal(reducedBaseDecls.get("background"), "none");
+  assert.equal(reducedBaseDecls.get("background-clip"), "border-box");
+  assert.equal(reducedBaseDecls.get("-webkit-background-clip"), "border-box");
+  assert.equal(reducedBaseDecls.get("color"), "var(--muted)");
+  assert.equal(reducedBaseDecls.get("-webkit-text-fill-color"), "currentColor");
+  assert.equal(reducedBaseDecls.get("animation"), "none");
+  assert.equal(sheet.hasDeclaration(".command-group-title.working-label", "color", "var(--muted)", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".command-group-title.working-label", "-webkit-text-fill-color", "transparent", { media: null }), true);
+  const reducedTitleDecls = sheet.getDeclarations(".command-group-title.working-label", reducedMotion);
+  assert.equal(reducedTitleDecls.get("color"), "inherit", "减少动态效果下命令组标题应恢复 color:inherit 保留 hover 反馈");
+  assert.equal(reducedTitleDecls.get("-webkit-text-fill-color"), "currentColor");
 
   // 2) 运行时验证 items.js 通用工具项原地复用、图标切换兜底、展开态 .tool-body 顺序及跨类型清理
   const loaded = await loadHarnessAppSource();

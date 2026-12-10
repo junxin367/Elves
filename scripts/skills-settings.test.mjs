@@ -21,6 +21,7 @@ import {
   validateSkillDraft,
 } from "../assets/harness/features/settings/skills-header-model.js";
 import { openSkillEditModal, openSkillImportModal } from "../assets/harness/features/settings/skills-modals.js";
+import { loadHarnessCss } from "./harness-css-helper.mjs";
 
 const LOCAL_3 = [
   { id: "codex:local", backend: "codex", name: "Codex", distribution: "", isWsl: false, available: true },
@@ -445,12 +446,21 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", () => {
 });
 
 test("Skill 与 MCP 管理名称右侧标签与名称等高（18px）并保持紧凑均衡内边距", () => {
-  const css = fs.readFileSync(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.mcp-name-main\{--mcp-name-line-height:18px;/);
-  assert.match(css, /\.mcp-server-name\{[^}]*line-height:var\(--mcp-name-line-height,18px\)/);
-  assert.match(css, /\.mcp-name-main>\.ui-badge,\.mcp-import-item-top>\.ui-badge\{[^}]*height:var\(--mcp-name-line-height,18px\);padding:0 5px 1px;border-radius:5px\}/);
-  assert.match(css, /\.mcp-name-main>\.ui-badge\.mcp-badge-mono,\.mcp-import-item-top>\.ui-badge\.mcp-badge-mono\{padding:0 5px\}/);
-  assert.match(css, /\.mcp-name-main>\.ui-badge\.skill-id-badge\{[^}]*line-height:calc\(var\(--mcp-name-line-height,18px\) - 2px\)\}/);
+  const css = loadHarnessCss();
+  assert.equal(css.getDeclarationValue(".mcp-name-main", "--mcp-name-line-height"), "18px");
+  assert.equal(css.getDeclarationValue(".mcp-server-name", "line-height"), "var(--mcp-name-line-height,18px)");
+  for (const sel of [".mcp-name-main > .ui-badge", ".mcp-import-item-top > .ui-badge"]) {
+    assert.equal(css.getDeclarationValue(sel, "height"), "var(--mcp-name-line-height,18px)", `${sel} 高度应复用 --mcp-name-line-height`);
+    assert.equal(css.getDeclarationValue(sel, "padding"), "0 5px 1px", `${sel} 内边距应为 0 5px 1px`);
+    assert.equal(css.getDeclarationValue(sel, "border-radius"), "5px", `${sel} 圆角应为 5px`);
+  }
+  for (const sel of [".mcp-name-main > .ui-badge.mcp-badge-mono", ".mcp-import-item-top > .ui-badge.mcp-badge-mono"]) {
+    assert.equal(css.getDeclarationValue(sel, "padding"), "0 5px", `${sel} 等宽标签内边距应为 0 5px`);
+  }
+  assert.equal(
+    css.getDeclarationValue(".mcp-name-main > .ui-badge.skill-id-badge", "line-height"),
+    "calc(var(--mcp-name-line-height,18px) - 2px)"
+  );
 });
 
 test("Skills 并发调度器支持跨实例并发、同实例串行、批量按目标汇合与源目录独占互斥，并校验 snapshotSeq 防回滚", async () => {

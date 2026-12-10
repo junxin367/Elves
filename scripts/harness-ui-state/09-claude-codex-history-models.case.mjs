@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { loadHarnessAppSource } from "../harness-source.mjs";
 import { taskNoticeText, visibleTaskTurn } from "../../assets/harness/background-tasks.js";
 import { sessionStatusPresentation } from "../../assets/harness/session-status.js";
@@ -584,41 +584,138 @@ test("最终助手回复后的尾部报错独占主会话流一行以红字呈�
     assert.deepEqual(notices, [[errMsg]]);
   });
 
-  const cssText = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(cssText, /\.turn>\.activity-error-row\.tone-danger\{color:var\(--danger-text,var\(--danger\)\)\}/);
-  assert.match(cssText, /\.turn>\.activity-error-row\.tone-warning\{color:var\(--warning-text,var\(--warning\)\)\}/);
+  const sheet = loadHarnessCss();
+  assert.equal(sheet.hasDeclaration(".turn > .activity-error-row.tone-danger", "color", /^var\(--danger-text,\s*var\(--danger\)\)$/), true);
+  assert.equal(sheet.hasDeclaration(".turn > .activity-error-row.tone-warning", "color", /^var\(--warning-text,\s*var\(--warning\)\)$/), true);
 });
 
 
 test("会话报错双级语义直染（方案 A）：样式与正文区分，且 --danger-text 与 --warning-text 满足 4.5:1 对比度", async () => {
-  const cssText = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(cssText, /@property --danger-text\{syntax:"<color>";inherits:true;initial-value:#b42318\}/);
-  assert.match(cssText, /\.turn-error-text\{color:var\(--danger-text,var\(--danger\)\);/);
-  assert.match(cssText, /\.turn-error-notice\.tone-warning,[^}]*\.turn-error-notice\.tone-warning \.turn-error-text\{color:var\(--warning-text,var\(--warning\)\)\}/);
-  assert.match(cssText, /\.turn-error-notice\.tone-danger,[^}]*\.turn-error-notice\.tone-danger \.turn-error-text\{color:var\(--danger-text,var\(--danger\)\)\}/);
-  assert.match(cssText, /\.turn-error-notice\.tone-warning \.turn-error-subdetail\{color:var\(--warning-text,var\(--warning\)\);color:color-mix\(in srgb,var\(--warning-text,var\(--warning\)\) 76%,var\(--muted\)\)\}/);
-  assert.match(cssText, /\.activity-error-row\.tone-warning,\.activity-error-details\.tone-warning\{color:var\(--warning-text,var\(--warning\)\);color:color-mix\(in srgb,var\(--warning-text,var\(--warning\)\) 86%,var\(--muted\)\)\}/);
-  assert.match(cssText, /\.activity-error-row\.tone-danger,\.activity-error-details\.tone-danger\{color:var\(--danger-text,var\(--danger\)\);color:color-mix\(in srgb,var\(--danger-text,var\(--danger\)\) 86%,var\(--muted\)\)\}/);
-  assert.doesNotMatch(cssText, /\.reconnecting-status>summary:hover,\.activity-error-summary:hover\{color:var\(--text\)\}/, "过程错误悬停不得退回正常正文颜色");
-  assert.match(cssText, /\.turn-error-icon\{flex:0 0 16px;width:16px;height:1\.65em;height:1lh;display:inline-flex;align-items:center;justify-content:center;/, "终态错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中，不得硬编码 margin-top");
-  assert.match(cssText, /\.activity-error-icon\{flex:0 0 14px;width:14px;height:1\.55em;height:1lh;display:inline-flex;align-items:center;justify-content:center;/, "过程错误图标容器须按首行行高 1lh（回退 1.55em）垂直居中，不得硬编码 margin-top");
-  assert.match(cssText, /\.turn>\.activity-error-row>\.activity-error-icon,\.turn>\.activity-error-details>\.activity-error-summary>\.activity-error-icon\{flex:0 0 16px;width:16px;height:1\.65em;height:1lh\}/, "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中");
-  assert.match(cssText, /\.activity-error-chevron\{flex:0 0 12px;width:12px;height:1\.55em;height:1lh;display:inline-flex;align-items:center;justify-content:center\}/, "过程错误折叠箭头槽位容器须按首行行高 1lh（回退 1.55em）垂直居中，不得在图标本体设 margin-top");
-  assert.match(cssText, /\.turn>\.activity-error-details>\.activity-error-summary>\.activity-error-chevron\{height:1\.65em;height:1lh\}/, "主会话流顶层可展开过程错误折叠箭头槽位须按 1.65 行高居中");
-  assert.match(cssText, /\.activity-error-summary:hover>\.activity-error-chevron>\.reconnecting-chevron\{opacity:1\}/, "过程错误折叠箭头悬停须作用于槽位内图标");
-  assert.match(cssText, /\.activity-error-details\[open\]>summary>\.activity-error-chevron>\.reconnecting-chevron\{transform:rotate\(0deg\)\}/, "过程错误折叠箭头展开旋转须作用于槽位内图标");
-  assert.match(cssText, /\.turn-error-retry-inline\{[^}]*vertical-align:middle;/, "终态错误内联重试按钮须使用 vertical-align:middle 避免基线撑高首行导致左侧图标错位");
-  assert.doesNotMatch(cssText, /\.(?:turn-error-icon|activity-error-icon|activity-error-chevron|fork-source-icon)\{[^}]*margin-top:/, "错误与继续自聊天图标槽位容器不得使用固定 margin-top 硬编码偏移");
-  assert.match(cssText, /\.tool-state\{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:0 0 14px;line-height:1;text-align:center\}/, "过程明细状态符须在 14px 槽位内水平垂直居中");
-  assert.match(cssText, /\.command-group-panel>\.tool-item>summary\{[^}]*line-height:1\.45\}/, "展开过程明细行须使用无单位行高 1.45 适配全字号");
-  assert.match(cssText, /\.command-group-panel>\.tool-item>summary>\.ui-icon:not\(\.tool-chevron\):not\(\.command-chevron\)\{width:14px;height:14px;flex:0 0 14px\}/, "展开过程明细前置图标须限定排除折叠箭头并固定 14px 正方形槽位");
-  assert.match(cssText, /\.tool-state\.is-active>svg\{width:12px;height:12px;overflow:visible\}/, "展开过程明细进行中采用 12px 同源微缩星轨彗星并在 14px 左槽中居中");
-  assert.match(cssText, /\.command-item>summary>\.command-chevron\{width:12px;height:12px;flex:0 0 12px;/, "命令折叠箭头须锁定 12px 正方形尺寸");
-  assert.match(cssText, /\.fork-source\{display:flex;align-items:flex-start;gap:6px;[^}]*line-height:1\.5;text-align:left;/, "继续自聊天入口折行时须顶对齐首行");
-  assert.match(cssText, /\.fork-source-icon\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 16px;width:16px;height:1\.5em;height:1lh\}/, "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中");
-  assert.match(cssText, /\.fork-source-icon>\.ui-icon\{width:16px;height:16px\}/, "继续自聊天左侧 .ui-icon 仅保留 16px 图形尺寸");
-  assert.match(cssText, /\.fork-source-label\{min-width:0\}/, "继续自聊天标题容器须设 min-width:0 避免长无空格标题溢出");
-  assert.doesNotMatch(cssText, /(?:\.fork-source>\.ui-icon|\.reconnecting-chevron)\{[^}]*margin-top:/, "继续自聊天与过程错误折叠图标本体均不得使用 margin-top 承担布局职责");
+  const sheet = loadHarnessCss();
+  const dangerVar = /^var\(--danger-text,\s*var\(--danger\)\)$/;
+  const warningVar = /^var\(--warning-text,\s*var\(--warning\)\)$/;
+  const dangerTextProp = sheet.getProperties("--danger-text")[0];
+  assert.ok(dangerTextProp, "必须声明 @property --danger-text");
+  assert.equal(dangerTextProp.declarations.get("syntax"), '"<color>"');
+  assert.equal(dangerTextProp.declarations.get("inherits"), "true");
+  assert.equal(dangerTextProp.declarations.get("initial-value"), "#b42318");
+
+  assert.equal(sheet.hasDeclaration(".turn-error-text", "color", dangerVar), true);
+  assert.equal(sheet.hasDeclaration(".turn-error-notice.tone-warning", "color", warningVar), true);
+  assert.equal(sheet.hasDeclaration(".turn-error-notice.tone-warning .turn-error-text", "color", warningVar), true);
+  assert.equal(sheet.hasDeclaration(".turn-error-notice.tone-danger", "color", dangerVar), true);
+  assert.equal(sheet.hasDeclaration(".turn-error-notice.tone-danger .turn-error-text", "color", dangerVar), true);
+
+  // 同名 color 属性回退链：纯色语义变量在前，color-mix 降阶色在后
+  const subdetailColors = sheet.getDeclarationValues(".turn-error-notice.tone-warning .turn-error-subdetail", "color");
+  assert.ok(
+    subdetailColors.length >= 2
+      && warningVar.test(subdetailColors[0])
+      && /^color-mix\(in srgb,\s*var\(--warning-text,\s*var\(--warning\)\) 76%,\s*var\(--muted\)\)$/.test(subdetailColors.at(-1))
+  );
+  for (const sel of [".activity-error-row.tone-warning", ".activity-error-details.tone-warning"]) {
+    const colors = sheet.getDeclarationValues(sel, "color");
+    assert.ok(
+      colors.length >= 2
+        && warningVar.test(colors[0])
+        && /^color-mix\(in srgb,\s*var\(--warning-text,\s*var\(--warning\)\) 86%,\s*var\(--muted\)\)$/.test(colors.at(-1))
+    );
+  }
+  for (const sel of [".activity-error-row.tone-danger", ".activity-error-details.tone-danger"]) {
+    const colors = sheet.getDeclarationValues(sel, "color");
+    assert.ok(
+      colors.length >= 2
+        && dangerVar.test(colors[0])
+        && /^color-mix\(in srgb,\s*var\(--danger-text,\s*var\(--danger\)\) 86%,\s*var\(--muted\)\)$/.test(colors.at(-1))
+    );
+  }
+  assert.equal(sheet.hasAnyDeclaration(".activity-error-summary:hover", "color", "var(--text)"), false, "过程错误悬停不得退回正常正文颜色");
+
+  // 图标与折叠箭头槽位须按首行行高 1lh（回退 1.65em / 1.55em / 1.5em）垂直居中，不得硬编码 margin-top
+  assert.equal(sheet.hasDeclaration(".turn-error-icon", "flex", "0 0 16px"), true, "终态错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中，不得硬编码 margin-top");
+  assert.equal(sheet.hasDeclaration(".turn-error-icon", "width", "16px"), true);
+  assert.deepEqual(sheet.getDeclarationValues(".turn-error-icon", "height"), ["1.65em", "1lh"], "终态错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中，不得硬编码 margin-top");
+  assert.equal(sheet.hasDeclaration(".turn-error-icon", "display", "inline-flex"), true);
+  assert.equal(sheet.hasDeclaration(".turn-error-icon", "align-items", "center"), true);
+  assert.equal(sheet.hasDeclaration(".turn-error-icon", "justify-content", "center"), true);
+
+  assert.equal(sheet.hasDeclaration(".activity-error-icon", "flex", "0 0 14px"), true, "过程错误图标容器须按首行行高 1lh（回退 1.55em）垂直居中，不得硬编码 margin-top");
+  assert.equal(sheet.hasDeclaration(".activity-error-icon", "width", "14px"), true);
+  assert.deepEqual(sheet.getDeclarationValues(".activity-error-icon", "height"), ["1.55em", "1lh"], "过程错误图标容器须按首行行高 1lh（回退 1.55em）垂直居中，不得硬编码 margin-top");
+  assert.equal(sheet.hasDeclaration(".activity-error-icon", "display", "inline-flex"), true);
+  assert.equal(sheet.hasDeclaration(".activity-error-icon", "align-items", "center"), true);
+  assert.equal(sheet.hasDeclaration(".activity-error-icon", "justify-content", "center"), true);
+
+  for (const sel of [
+    ".turn > .activity-error-row > .activity-error-icon",
+    ".turn > .activity-error-details > .activity-error-summary > .activity-error-icon",
+  ]) {
+    assert.equal(sheet.hasDeclaration(sel, "flex", "0 0 16px"), true, "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中");
+    assert.equal(sheet.hasDeclaration(sel, "width", "16px"), true);
+    assert.deepEqual(sheet.getDeclarationValues(sel, "height"), ["1.65em", "1lh"], "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中");
+  }
+
+  assert.equal(sheet.hasDeclaration(".activity-error-chevron", "flex", "0 0 12px"), true, "过程错误折叠箭头槽位容器须按首行行高 1lh（回退 1.55em）垂直居中，不得在图标本体设 margin-top");
+  assert.equal(sheet.hasDeclaration(".activity-error-chevron", "width", "12px"), true);
+  assert.deepEqual(sheet.getDeclarationValues(".activity-error-chevron", "height"), ["1.55em", "1lh"], "过程错误折叠箭头槽位容器须按首行行高 1lh（回退 1.55em）垂直居中，不得在图标本体设 margin-top");
+  assert.equal(sheet.hasDeclaration(".activity-error-chevron", "display", "inline-flex"), true);
+  assert.equal(sheet.hasDeclaration(".activity-error-chevron", "align-items", "center"), true);
+  assert.equal(sheet.hasDeclaration(".activity-error-chevron", "justify-content", "center"), true);
+
+  assert.deepEqual(
+    sheet.getDeclarationValues(".turn > .activity-error-details > .activity-error-summary > .activity-error-chevron", "height"),
+    ["1.65em", "1lh"],
+    "主会话流顶层可展开过程错误折叠箭头槽位须按 1.65 行高居中"
+  );
+  assert.equal(sheet.hasDeclaration(".activity-error-summary:hover > .activity-error-chevron > .reconnecting-chevron", "opacity", "1"), true, "过程错误折叠箭头悬停须作用于槽位内图标");
+  assert.equal(sheet.hasDeclaration(".activity-error-details[open] > summary > .activity-error-chevron > .reconnecting-chevron", "transform", "rotate(0deg)"), true, "过程错误折叠箭头展开旋转须作用于槽位内图标");
+  assert.equal(sheet.hasDeclaration(".turn-error-retry-inline", "vertical-align", "middle"), true, "终态错误内联重试按钮须使用 vertical-align:middle 避免基线撑高首行导致左侧图标错位");
+  for (const sel of [".turn-error-icon", ".activity-error-icon", ".activity-error-chevron", ".fork-source-icon"]) {
+    assert.equal(sheet.hasAnyDeclaration(sel, "margin-top"), false, "错误与继续自聊天图标槽位容器不得使用固定 margin-top 硬编码偏移");
+  }
+
+  assert.equal(sheet.hasDeclaration(".tool-state", "display", "inline-flex"), true, "过程明细状态符须在 14px 槽位内水平垂直居中");
+  assert.equal(sheet.hasDeclaration(".tool-state", "align-items", "center"), true);
+  assert.equal(sheet.hasDeclaration(".tool-state", "justify-content", "center"), true);
+  assert.equal(sheet.hasDeclaration(".tool-state", "width", "14px"), true);
+  assert.equal(sheet.hasDeclaration(".tool-state", "height", "14px"), true);
+  assert.equal(sheet.hasDeclaration(".tool-state", "flex", "0 0 14px"), true);
+  assert.equal(sheet.hasDeclaration(".tool-state", "line-height", "1"), true);
+  assert.equal(sheet.hasDeclaration(".tool-state", "text-align", "center"), true);
+
+  assert.equal(sheet.hasDeclaration(".command-group-panel > .tool-item > summary", "line-height", "1.45"), true, "展开过程明细行须使用无单位行高 1.45 适配全字号");
+  const detailLeadIconSel = ".command-group-panel > .tool-item > summary > .ui-icon:not(.tool-chevron):not(.command-chevron)";
+  assert.equal(sheet.hasDeclaration(detailLeadIconSel, "width", "14px"), true, "展开过程明细前置图标须限定排除折叠箭头并固定 14px 正方形槽位");
+  assert.equal(sheet.hasDeclaration(detailLeadIconSel, "height", "14px"), true);
+  assert.equal(sheet.hasDeclaration(detailLeadIconSel, "flex", "0 0 14px"), true);
+
+  assert.equal(sheet.hasDeclaration(".tool-state.is-active > svg", "width", "12px"), true, "展开过程明细进行中采用 12px 同源微缩星轨彗星并在 14px 左槽中居中");
+  assert.equal(sheet.hasDeclaration(".tool-state.is-active > svg", "height", "12px"), true);
+  assert.equal(sheet.hasDeclaration(".tool-state.is-active > svg", "overflow", "visible"), true);
+
+  assert.equal(sheet.hasDeclaration(".command-item > summary > .command-chevron", "width", "12px"), true, "命令折叠箭头须锁定 12px 正方形尺寸");
+  assert.equal(sheet.hasDeclaration(".command-item > summary > .command-chevron", "height", "12px"), true);
+  assert.equal(sheet.hasDeclaration(".command-item > summary > .command-chevron", "flex", "0 0 12px"), true);
+
+  assert.equal(sheet.hasDeclaration(".fork-source", "display", "flex"), true, "继续自聊天入口折行时须顶对齐首行");
+  assert.equal(sheet.hasDeclaration(".fork-source", "align-items", "flex-start"), true);
+  assert.equal(sheet.hasDeclaration(".fork-source", "gap", "6px"), true);
+  assert.equal(sheet.hasDeclaration(".fork-source", "line-height", "1.5"), true);
+  assert.equal(sheet.hasDeclaration(".fork-source", "text-align", "left"), true);
+
+  assert.equal(sheet.hasDeclaration(".fork-source-icon", "display", "inline-flex"), true, "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中");
+  assert.equal(sheet.hasDeclaration(".fork-source-icon", "align-items", "center"), true);
+  assert.equal(sheet.hasDeclaration(".fork-source-icon", "justify-content", "center"), true);
+  assert.equal(sheet.hasDeclaration(".fork-source-icon", "flex", "0 0 16px"), true);
+  assert.equal(sheet.hasDeclaration(".fork-source-icon", "width", "16px"), true);
+  assert.deepEqual(sheet.getDeclarationValues(".fork-source-icon", "height"), ["1.5em", "1lh"], "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中");
+
+  assert.equal(sheet.hasDeclaration(".fork-source-icon > .ui-icon", "width", "16px"), true, "继续自聊天左侧 .ui-icon 仅保留 16px 图形尺寸");
+  assert.equal(sheet.hasDeclaration(".fork-source-icon > .ui-icon", "height", "16px"), true);
+  assert.equal(sheet.hasDeclaration(".fork-source-label", "min-width", "0"), true, "继续自聊天标题容器须设 min-width:0 避免长无空格标题溢出");
+  for (const sel of [".fork-source > .ui-icon", ".reconnecting-chevron"]) {
+    assert.equal(sheet.hasAnyDeclaration(sel, "margin-top"), false, "继续自聊天与过程错误折叠图标本体均不得使用 margin-top 承担布局职责");
+  }
 
   const loadedThemeSource = await loadHarnessAppSource();
   const themeApi = nodeVm.runInNewContext(
@@ -990,17 +1087,33 @@ test("任务列表所有实例默认收起，用户展开/收起状态按轮次�
   assert.equal(context.renderTurnPlan(plan, "turn-b", "turn-b").open, true, "已展开轮次保持展开");
   assert.equal(context.renderTurnPlan(plan, "turn-c", "turn-c").open, false, "其他轮次仍默认收起");
   // CSS 契约：按自身内容宽度占位（fit-content + max-width:100%），PC 端展开态最小 350px 且右侧增加 50px 空白并显示细滚动条
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.turn-plan-block\{[^}]*width:fit-content[^}]*max-width:100%/, "任务列表块按内容宽度占位");
-  assert.match(css, /\.turn-plan-block>summary\{[^}]*width:fit-content[^}]*max-width:100%/, "任务列表标题行按内容宽度占位");
-  assert.match(css, /\.turn-plan-block>\.turn-plan\{[^}]*width:fit-content[^}]*max-width:100%[^}]*max-height:120px[^}]*overflow-y:auto/,
-    "任务列表明细按内容宽度占位并保留 120px 内部滚动");
-  assert.match(css, /@media\(hover:hover\) and \(pointer:fine\)\{[\s\S]*?\.turn-plan-block\[open\]\{min-width:min\(350px,100%\)\}[\s\S]*?\.turn-plan-block>\.turn-plan\{[^}]*min-width:100%[^}]*padding-inline-end:50px[^}]*scrollbar-width:thin[^}]*scrollbar-gutter:stable/,
+  const sheet = loadHarnessCss();
+  assert.equal(sheet.hasDeclaration(".turn-plan-block", "width", "fit-content", { media: null }), true, "任务列表块按内容宽度占位");
+  assert.equal(sheet.hasDeclaration(".turn-plan-block", "max-width", "100%", { media: null }), true, "任务列表块按内容宽度占位");
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > summary", "width", "fit-content", { media: null }), true, "任务列表标题行按内容宽度占位");
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > summary", "max-width", "100%", { media: null }), true, "任务列表标题行按内容宽度占位");
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "width", "fit-content", { media: null }), true, "任务列表明细按内容宽度占位并保留 120px 内部滚动");
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "max-width", "100%", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "max-height", "120px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "overflow-y", "auto", { media: null }), true);
+
+  const finePointer = { media: "(hover: hover) and (pointer: fine)" };
+  assert.equal(sheet.hasDeclaration(".turn-plan-block[open]", "min-width", /^min\(350px,\s*100%\)$/, finePointer), true,
     "PC 端展开态最小宽 350px（不超会话区 100%），明细右侧预留 50px 空白并显示细滚动条与稳定滚动槽");
-  assert.doesNotMatch(css, /^\.turn-plan-block>\.turn-plan::-webkit-scrollbar\{display:none\}/m,
-    "不能在全局隐藏 webkit 滚动条导致 PC 端无滚动条");
-  assert.match(css, /@media\(hover:none\),\(pointer:coarse\)\{\.turn-plan-block>\.turn-plan::-webkit-scrollbar\{display:none\}\}/,
-    "移动端/触屏保持隐藏滚动条");
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "min-width", "100%", finePointer), true);
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "padding-inline-end", "50px", finePointer), true);
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "scrollbar-width", "thin", finePointer), true);
+  assert.equal(sheet.hasDeclaration(".turn-plan-block > .turn-plan", "scrollbar-gutter", "stable", finePointer), true);
+  assert.equal(
+    sheet.hasAnyDeclaration(".turn-plan-block > .turn-plan::-webkit-scrollbar", "display", "none", { media: null }),
+    false,
+    "不能在全局隐藏 webkit 滚动条导致 PC 端无滚动条"
+  );
+  assert.equal(
+    sheet.hasDeclaration(".turn-plan-block > .turn-plan::-webkit-scrollbar", "display", "none", { media: "(hover: none), (pointer: coarse)" }),
+    true,
+    "移动端/触屏保持隐藏滚动条"
+  );
 });
 
 
@@ -1374,13 +1487,20 @@ test("Claude 多选含逗号选项重绘不串态、不污染自由输入框，�
     response: { answers: { stack: { answers: ["React, Vue, 保留尾空格"] } } },
   });
 
-  // 校验 style.css 兼容旧版 Android WebView：顶层 .is-checked / .is-disabled / .has-question-card 规则不得混写 :has(。
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  const lines = css.split(/\r?\n/);
-  for (const token of [".has-question-card{", ".question-option.is-checked", ".question-option.is-disabled", ".question-option.is-checked .question-option-indicator"]) {
-    const matching = lines.filter(line => line.includes(token));
-    assert.ok(matching.length > 0, `缺少降级规则：${token}`);
-    assert.ok(matching.every(line => !line.includes(":has(")), `旧 WebView 降级规则不得与 :has() 混在同一顶层选择器：${matching.join(" | ")}`);
+  // 校验兼容旧版 Android WebView（<105）：顶层 .is-checked / .is-disabled / .has-question-card 降级规则不得与 :has() 混在同一规则选择器列表中。
+  const sheet = loadHarnessCss();
+  for (const selectorFragment of [
+    ".has-question-card",
+    ".question-option.is-checked",
+    ".question-option.is-disabled",
+    ".question-option.is-checked .question-option-indicator",
+  ]) {
+    const matching = sheet.findRules((_raw, _rule, norm) => norm.includes(selectorFragment));
+    assert.ok(matching.length > 0, `缺少降级规则：${selectorFragment}`);
+    assert.ok(
+      matching.every(rule => !rule.selectors.some(sel => sel.includes(":has("))),
+      `旧 WebView 降级规则不得与 :has() 混在同一顶层选择器：${matching.map(rule => rule.selectorText).join(" | ")}`
+    );
   }
 
   // 校验 question-reply.js 对空白回答归一化为 null 及 header 两端去空白匹配。

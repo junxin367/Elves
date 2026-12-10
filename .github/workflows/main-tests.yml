@@ -72,7 +72,7 @@ jobs:
         if: ${{ !cancelled() }}
         # 用户要求拆分后的前端测试并行执行：子文件命名 *.case.mjs 避免递归 *.test.mjs 默认发现双跑；
         # CI 使用带引号的 glob 交由 Node 22 原生展开 20 个子文件，确保 Windows pwsh 下多进程并行（不可与总入口 harness-ui-state.test.mjs 同传）；与 pr-build.yml 同步维护。
-        run: node --test scripts/harness-e2e-evidence.test.mjs scripts/harness-e2e-environment.test.mjs scripts/harness-e2e-receipt-driver.test.mjs "scripts/harness-ui-state/*.case.mjs" scripts/workspace-tabs.test.mjs scripts/harness-undeclared-names.test.mjs scripts/windows-remote-titlebar.test.mjs scripts/windows-remote-cache.test.mjs scripts/session-model.test.mjs scripts/selected-thread-reconcile.test.mjs scripts/conversation-pane.test.mjs scripts/conversation-pane-dom.test.mjs scripts/conversation-pane-parity.test.mjs scripts/hidden-process.test.mjs
+        run: node --test scripts/harness-e2e-evidence.test.mjs scripts/harness-e2e-environment.test.mjs scripts/harness-e2e-receipt-driver.test.mjs "scripts/harness-ui-state/*.case.mjs" scripts/workspace-tabs.test.mjs scripts/harness-undeclared-names.test.mjs scripts/harness-test-infra.test.mjs scripts/windows-remote-titlebar.test.mjs scripts/windows-remote-cache.test.mjs scripts/session-model.test.mjs scripts/selected-thread-reconcile.test.mjs scripts/conversation-pane.test.mjs scripts/conversation-pane-dom.test.mjs scripts/conversation-pane-parity.test.mjs scripts/hidden-process.test.mjs
 
   # 用户要求本机（Rust）与 WSL（Python）两套永久删除实现对同一目录给出相同的计划：
   # WSL 删除器依赖 fcntl 与 /proc，只能在 Linux 运行，所以与 Windows 的 Rust 测试分开成独立任务；

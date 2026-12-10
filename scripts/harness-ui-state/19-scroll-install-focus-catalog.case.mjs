@@ -16,6 +16,16 @@ import {
   instructionSettingsHarness,
   selectComponentHarness,
 } from "./shared-harnesses.mjs";
+import { loadHarnessCss, parseCss } from "../harness-css-helper.mjs";
+
+// 折叠 CSS 声明值中的格式化空白与前导零差异（如逗号/括号周边空格与 .96 / 0.96），保持值语义严格比对且免疫源码格式化/多文件拆分
+const compactCssValue = value => String(value || "")
+  .replace(/\s*,\s*/g, ",")
+  .replace(/\(\s+/g, "(")
+  .replace(/\s+\)/g, ")")
+  .replace(/\s+/g, " ")
+  .replace(/(^|[^\d.])\.(\d)/g, "$10.$2")
+  .trim();
 
 test("自动跟底滚动原语（ui/scroll-follow.js）：手势顺序、横滑过滤、RTL 滚动条、弹性越界、嵌套消费与隐藏态守护", async () => {
   const {
@@ -192,7 +202,7 @@ test("自动跟底滚动原语（ui/scroll-follow.js）：手势顺序、横滑�
 
 
 test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操作标签、三端策略与失败详情弹窗", async () => {
-  const [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode, styleCss, apiCode] = await Promise.all([
+  const [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode, apiCode] = await Promise.all([
     readFile(new URL("../../assets/harness/ui/badge.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/switch.js", import.meta.url), "utf8"),
@@ -203,16 +213,34 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
     readFile(new URL("../../assets/harness/ui/select.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/instance-settings-cache.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/api.js", import.meta.url), "utf8"),
   ]);
+  const styleSheet = loadHarnessCss();
 
   assert.match(apiCode, /path === "\/api\/settings\/instance" && body\?\.operation === "upgrade"/,
     "api.js 必须为手动升级放宽超时，避免长下载被 45 秒设置超时误断");
-  assert.match(styleCss, /\.instance-version-tag,\.instance-version-inline-link/,
-    "28px 合并操作标签与行内详情链接必须豁免设置页 36px 通用按钮规则");
-  assert.match(styleCss, /\.instance-version-tag::before\{content:"";position:absolute;inset:-2px 0\}/,
-    "手机端 28px 操作标签必须通过透明伪元素满足 >=32px 触控热区");
+  const settingsBtnRules = styleSheet.findRules((_raw, _rule, sel) =>
+    sel.includes(".appearance-screen")
+    && sel.includes("button:not(")
+    && sel.includes(".instance-version-tag")
+    && sel.includes(".instance-version-inline-link")
+  );
+  assert.ok(
+    settingsBtnRules.some(rule => rule.declarations.some(d => d.prop === "height" && d.value === "var(--settings-control-height)")),
+    "28px 合并操作标签与行内详情链接必须豁免设置页 36px 通用按钮规则"
+  );
+  const versionTagTouchBefore = styleSheet.findRules(
+    (_raw, _rule, sel) => sel.endsWith(".instance-version-tag::before"),
+    { media: "max-width: 760px" }
+  );
+  assert.ok(
+    versionTagTouchBefore.some(rule =>
+      rule.declarations.some(d => d.prop === "content" && d.value === "\"\"")
+      && rule.declarations.some(d => d.prop === "position" && d.value === "absolute")
+      && rule.declarations.some(d => d.prop === "inset" && d.value === "-2px 0")
+    ),
+    "手机端 28px 操作标签必须通过透明伪元素满足 >=32px 触控热区"
+  );
 
   const stripModule = source => source
     .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
@@ -794,7 +822,7 @@ test("会话实例默认提供本机三实例：未安装实例显示安装按�
 
 test("会话实例多轮排查回归：冷启动未安装不持久化误启、安装中切实例不误报错、远程 updating 不锁死重读、命名/优化隐藏未安装槽位及 CSS 优先级", async () => {
   const [instancesCode, catalogCode, badgeCode, buttonCode, switchCode, stateBlockCode,
-    menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode, styleCss] = await Promise.all([
+    menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
     readFile(new URL("../../assets/harness/features/session/instances.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/session/instance-catalog.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/badge.js", import.meta.url), "utf8"),
@@ -807,21 +835,34 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
     readFile(new URL("../../assets/harness/ui/select.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/instance-settings-cache.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
+  const styleSheet = loadHarnessCss();
   const stripModule = code => code
     .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
     .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
 
   // 1) CSS 优先级与交互状态核对（F10 / F11）
-  assert.match(styleCss, /\.instance-version-tag--busy,\.instance-version-tag\.instance-version-tag--busy:disabled\{[^}]*opacity:1;cursor:default\}/,
+  assert.equal(styleSheet.hasDeclaration(".instance-version-tag--busy", "opacity", "1"), true,
+    "busy 标签必须保持 opacity:1");
+  assert.equal(styleSheet.hasDeclaration(".instance-version-tag--busy", "cursor", "default"), true,
+    "busy 标签必须保持 cursor:default");
+  assert.equal(styleSheet.hasDeclaration(".instance-version-tag.instance-version-tag--busy:disabled", "opacity", "1"), true,
     "busy 标签必须以更高优先级覆盖全局 button:disabled 的 opacity:.45");
-  assert.match(styleCss, /:root\[data-theme=light\] \.instance-version-tag--upgrade:active:not\(:disabled\)\{/,
-    "浅色主题绿色升级/安装标签必须具备独立 :active 规则，不被 :hover 覆盖");
-  assert.match(styleCss, /\.instance-path-copy:hover:not\(:disabled\)\{/,
-    "程序路径复制按钮必须提供 :hover 反馈");
-  assert.match(styleCss, /\.appearance-card \.appearance-field\.instance-path-row>\.appearance-field-copy\{flex:1 1 180px\}/,
-    "程序路径左侧说明列 flex-basis 优先级必须高于通用 .appearance-field-copy");
+  assert.equal(styleSheet.hasDeclaration(".instance-version-tag.instance-version-tag--busy:disabled", "cursor", "default"), true,
+    "busy 标签禁用态必须以更高优先级覆盖全局 button:disabled 的 cursor");
+  assert.ok(
+    styleSheet.findRules(":root[data-theme=light] .instance-version-tag--upgrade:active:not(:disabled)").length > 0,
+    "浅色主题绿色升级/安装标签必须具备独立 :active 规则，不被 :hover 覆盖"
+  );
+  assert.ok(
+    styleSheet.findRules(".instance-path-copy:hover:not(:disabled)").length > 0,
+    "程序路径复制按钮必须提供 :hover 反馈"
+  );
+  assert.equal(
+    styleSheet.hasDeclaration(".appearance-card .appearance-field.instance-path-row > .appearance-field-copy", "flex", "1 1 180px"),
+    true,
+    "程序路径左侧说明列 flex-basis 优先级必须高于通用 .appearance-field-copy"
+  );
 
   // 2) 冷启动未安装 Codex 迁移与 sessionInstanceEnabled 隔离（F1）
   const savedPatches = [];
@@ -1121,10 +1162,23 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   instrPage.settings.dispose();
 
   // 5) 架构收口回归：:where() 禁用悬停降权、select 全禁用空选不回落禁用项、abortInstanceSettingsRead 与 syncInstanceCatalogAndStore
-  assert.match(styleCss, /:where\(button:disabled:hover[^\n{]*:not\(\.instance-version-tag\)\):not\(\.ui-segmented-item\)\{background:transparent\}/,
-    "全局禁用悬停透明规则应经 :where() 降权并排除 .instance-version-tag，避免悬停 busy 标签时背景透明");
-  assert.match(styleCss, /\nbutton:disabled\{opacity:\.45;cursor:not-allowed\}/,
-    "全局 button:disabled 应保持 (0,1,1) 覆盖 button,select{cursor:pointer}，同时由 .instance-version-tag.instance-version-tag--busy:disabled 覆盖");
+  const disabledHoverRules = styleSheet.findRules((_raw, _rule, sel) =>
+    sel.startsWith(":where(button:disabled:hover")
+    && sel.includes(":not(.instance-version-tag))")
+    && sel.endsWith(":not(.ui-segmented-item)")
+  );
+  assert.ok(
+    disabledHoverRules.some(rule => rule.declarations.some(d => d.prop === "background" && d.value === "transparent")),
+    "全局禁用悬停透明规则应经 :where() 降权并排除 .instance-version-tag，避免悬停 busy 标签时背景透明"
+  );
+  const bareBtnDisabled = styleSheet.findRules("button:disabled", { exact: true });
+  assert.ok(
+    bareBtnDisabled.some(rule =>
+      rule.declarations.some(d => d.prop === "opacity" && /^0?\.45$/.test(d.value))
+      && rule.declarations.some(d => d.prop === "cursor" && d.value === "not-allowed")
+    ),
+    "全局 button:disabled 应保持 (0,1,1) 覆盖 button,select{cursor:pointer}，同时由 .instance-version-tag.instance-version-tag--busy:disabled 覆盖"
+  );
   assert.deepEqual(
     coldCtx.installedSessionInstances([
       { id: "codex:local", installed: false },
@@ -1151,7 +1205,7 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
 
 
 test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回焦边界与 1px 内描边样式统一）", async () => {
-  const [popupSource, actionsSource, globalInputSource, sessionMenuSrc, workspacePreviewSrc, markdownSrc, appearanceDialogSrc, styleCss, bridgeCss, managementCss] = await Promise.all([
+  const [popupSource, actionsSource, globalInputSource, sessionMenuSrc, workspacePreviewSrc, markdownSrc, appearanceDialogSrc, bridgeCssText, managementCssText] = await Promise.all([
     readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/sidebar/actions.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/global-input.js", import.meta.url), "utf8"),
@@ -1159,26 +1213,90 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/markdown.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-management/src/styles.css", import.meta.url), "utf8"),
   ]);
+  const styleSheet = loadHarnessCss();
+  const bridgeSheet = parseCss(bridgeCssText, { source: "apps/elves-management/src/components/harness/harness-bridge.css" });
+  const managementSheet = parseCss(managementCssText, { source: "apps/elves-management/src/styles.css" });
   const { shouldShowMenuSearch } = await import("../../assets/harness/ui/menu-parts.js");
 
   // 1) 核对 Harness 与代理管理器样式：1px 内描边统一、悬停操作栏单独拆分 :has() 防旧 WebView 丢弃、特指度不反压 PC 侧栏、指针模态屏蔽误触 :focus-visible
-  assert.match(styleCss, /\.row-menu-button:focus-visible[^{]*\{outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/,
+  assert.equal(styleSheet.hasDeclaration(".row-menu-button:focus-visible", "outline", "1px solid var(--focus-ring)"), true,
     "会话/项目行菜单按钮必须使用 1px 内描边，避免 2px 外描边被侧栏滚动条裁切");
-  assert.match(styleCss, /:where\(:root:not\(\[data-input-modality=pointer\]\) \.thread-row:has\(>:focus-visible\)\) \.row-menu-button:not\(:disabled\)\{opacity:1\}/,
-    "侧栏行菜单 :has() 规则须以 :where() 降权且独立成块，避免压过 :disabled 与 PC :not(:hover) 互斥规则");
-  assert.match(styleCss, /\.workspace-reader-tab-select:focus-visible,\.workspace-reader-tab-close:focus-visible,\.workspace-reader-toggle:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/);
-  assert.match(styleCss, /\.session-files-list \.session-tools-file:focus-visible\{position:relative;z-index:1;outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/);
-  assert.match(styleCss, /\.user-message:hover>\.message-action-space \.user-message-action\{opacity:1\}\s*\n:root:not\(\[data-input-modality=pointer\]\) \.user-message:has\(:focus-visible\)>\.message-action-space \.user-message-action\{opacity:1\}/);
-  assert.match(styleCss, /:root:not\(\[data-input-modality=pointer\]\) \.composer-toolbar \.permission-button:focus-visible,\.composer-toolbar \.permission-button\[aria-expanded=true\]\{background:var\(--composer-hover,var\(--hover\)\)\}/);
-  assert.match(styleCss, /:root:not\(\[data-input-modality=pointer\]\) \.appearance-screen \.select-trigger:focus-visible,\.appearance-screen \.select-trigger\[aria-expanded=true\]\{background:var\(--composer-hover,var\(--hover\)\)\}/);
-  assert.match(styleCss, /:root\[data-input-modality=pointer\][^{]*:focus-visible\{outline:none\}/);
-  assert.match(bridgeCss, /:root\[data-input-modality="pointer"\][\s\S]*?:focus-visible\s*\{\s*outline:\s*none;/);
-  assert.match(managementCss, /\.proxy-status-address-copy:focus-visible\s*\{\s*outline:\s*1px solid hsl\(var\(--ring\)\);\s*outline-offset:\s*-1px;/);
-  assert.match(managementCss, /\.json-viewer button:focus-visible\s*\{\s*outline:\s*1px solid hsl\(var\(--ring\)\);\s*outline-offset:\s*-1px;/);
+  assert.equal(styleSheet.hasDeclaration(".row-menu-button:focus-visible", "outline-offset", "-1px"), true,
+    "会话/项目行菜单按钮必须使用 -1px 内偏移");
+  const threadRowHasFocusRules = styleSheet.findRules(
+    ":where(:root:not([data-input-modality=pointer]) .thread-row:has(>:focus-visible)) .row-menu-button:not(:disabled)",
+    { exact: true }
+  );
+  assert.ok(
+    threadRowHasFocusRules.some(rule => rule.declarations.some(d => d.prop === "opacity" && d.value === "1")),
+    "侧栏行菜单 :has() 规则须以 :where() 降权且独立成块，避免压过 :disabled 与 PC :not(:hover) 互斥规则"
+  );
+  for (const sel of [
+    ".workspace-reader-tab-select:focus-visible",
+    ".workspace-reader-tab-close:focus-visible",
+    ".workspace-reader-toggle:focus-visible",
+  ]) {
+    assert.equal(styleSheet.hasDeclaration(sel, "outline", "1px solid var(--focus-ring)"), true);
+    assert.equal(styleSheet.hasDeclaration(sel, "outline-offset", "-1px"), true);
+  }
+  assert.equal(styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "position", "relative"), true);
+  assert.equal(styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "z-index", "1"), true);
+  assert.equal(styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "outline", "1px solid var(--focus-ring)"), true);
+  assert.equal(styleSheet.hasDeclaration(".session-files-list .session-tools-file:focus-visible", "outline-offset", "-1px"), true);
+  // 悬停操作栏与 :has(:focus-visible) 必须拆分为独立规则，防止旧 WebView 整条丢弃悬停显示
+  const userMsgHoverRules = styleSheet.findRules(".user-message:hover > .message-action-space .user-message-action");
+  assert.ok(
+    userMsgHoverRules.some(rule =>
+      rule.declarations.some(d => d.prop === "opacity" && d.value === "1")
+      && rule.selectors.every(sel => !sel.includes(":has("))
+    ),
+    ".user-message:hover 操作栏规则须声明 opacity:1 且不得与 :has() 混写在同一规则块"
+  );
+  const userMsgFocusHasRules = styleSheet.findRules(
+    ":root:not([data-input-modality=pointer]) .user-message:has(:focus-visible) > .message-action-space .user-message-action",
+    { exact: true }
+  );
+  assert.ok(
+    userMsgFocusHasRules.some(rule => rule.declarations.some(d => d.prop === "opacity" && d.value === "1")),
+    ".user-message:has(:focus-visible) 操作栏规则须独立成块且声明 opacity:1"
+  );
+  assert.equal(
+    compactCssValue(styleSheet.getDeclarationValue(":root:not([data-input-modality=pointer]) .composer-toolbar .permission-button:focus-visible", "background")),
+    "var(--composer-hover,var(--hover))"
+  );
+  assert.equal(
+    compactCssValue(styleSheet.getDeclarationValue(".composer-toolbar .permission-button[aria-expanded=true]", "background")),
+    "var(--composer-hover,var(--hover))"
+  );
+  assert.equal(
+    compactCssValue(styleSheet.getDeclarationValue(":root:not([data-input-modality=pointer]) .appearance-screen .select-trigger:focus-visible", "background")),
+    "var(--composer-hover,var(--hover))"
+  );
+  assert.equal(
+    compactCssValue(styleSheet.getDeclarationValue(".appearance-screen .select-trigger[aria-expanded=true]", "background")),
+    "var(--composer-hover,var(--hover))"
+  );
+  const harnessPointerSuppress = styleSheet.findRules((_raw, _rule, sel) =>
+    sel.startsWith(":root[data-input-modality=pointer]") && sel.endsWith(":focus-visible")
+  );
+  assert.ok(
+    harnessPointerSuppress.some(rule => rule.declarations.some(d => d.prop === "outline" && d.value === "none")),
+    "Harness 指针模态必须屏蔽误触 :focus-visible 轮廓"
+  );
+  const bridgePointerSuppress = bridgeSheet.findRules((_raw, _rule, sel) =>
+    sel.startsWith(':root[data-input-modality="pointer"]') && sel.endsWith(":focus-visible")
+  );
+  assert.ok(
+    bridgePointerSuppress.some(rule => rule.declarations.some(d => d.prop === "outline" && d.value === "none")),
+    "代理管理器桥接样式指针模态必须屏蔽误触 :focus-visible 轮廓"
+  );
+  for (const sel of [".proxy-status-address-copy:focus-visible", ".json-viewer button:focus-visible"]) {
+    assert.equal(managementSheet.hasDeclaration(sel, "outline", "1px solid hsl(var(--ring))"), true);
+    assert.equal(managementSheet.hasDeclaration(sel, "outline-offset", "-1px"), true);
+  }
   // 1a) 核对第 1 轮审查修复点：session-menu 捕获阶段同步 keyboard、独立预览页初始化 inputModality、markdown 键盘传 position=null、取色器传 managesAria: true
   assert.match(sessionMenuSrc, /document\.documentElement\.dataset\.inputModality = "keyboard";/);
   assert.match(workspacePreviewSrc, /document\.documentElement\.dataset\.inputModality = "pointer";[\s\S]*window\.addEventListener\("keydown", syncKeyboardModality, true\);/);
@@ -1456,13 +1574,11 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   assert.deepEqual(JSON.parse(JSON.stringify(openedCalls.at(-1).opts)), { position: null });
 
   // 4) 第 2/3 轮对抗排查修复回归：管理器 Tooltip 模态守卫与状态解耦、侧边会话关闭前收起右键菜单、统一上下文菜单参数归一化与通用焦点兜底
-  const [r2TooltipLayerTsx, r2SessionMenuJs, r2MediaMenuJs, r2TextMenuJs, r2BridgeCss, r2HarnessCss] = await Promise.all([
+  const [r2TooltipLayerTsx, r2SessionMenuJs, r2MediaMenuJs, r2TextMenuJs] = await Promise.all([
     readFile(new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/session-menu.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/media-menu.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/text-context-menu.js", import.meta.url), "utf8"),
-    readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
   assert.deepEqual(
     JSON.parse(JSON.stringify(ctx.resolveContextMenuPopupOptions({ clientX: 120, clientY: 80 }, { host: "H" }))),
@@ -1498,10 +1614,23 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     "TooltipLayer handleMouseOut 必须校验 event.target 归属当前锚点，防无关元素 mouseout 误杀键盘 Tooltip");
   assert.match(r2TooltipLayerTsx, /new MutationObserver\(syncAnchor\)/,
     "TooltipLayer 可见期间须经 MutationObserver 监测锚点卸载/禁用/隐藏并自动收起");
-  assert.match(r2HarnessCss, /\.instance-permission-fields>\.appearance-field:last-child\{border-bottom:0;/,
-    ".instance-permission-fields 末行去底边规则须与 :has() 拆分为独立规则");
-  assert.match(r2HarnessCss, /\.ui-input-action-field,\.ui-datetime-input\)/,
-    "设置页通用输入框规则须同步豁免 .ui-datetime-input");
+  const permLastChildRules = styleSheet.findRules(".instance-permission-fields > .appearance-field:last-child");
+  assert.ok(
+    permLastChildRules.some(rule =>
+      rule.declarations.some(d => d.prop === "border-bottom" && d.value === "0")
+      && rule.selectors.every(sel => !sel.includes(":has("))
+    ),
+    ".instance-permission-fields 末行去底边规则须与 :has() 拆分为独立规则"
+  );
+  const settingsInputRules = styleSheet.findRules((_raw, _rule, sel) =>
+    sel.startsWith(".appearance-screen input:not(")
+    && sel.includes(".ui-input-action-field")
+    && sel.includes(".ui-datetime-input")
+  );
+  assert.ok(
+    settingsInputRules.length > 0,
+    "设置页通用输入框规则须同步豁免 .ui-datetime-input"
+  );
   assert.match(r2TooltipLayerTsx, /document\.documentElement\.dataset\.inputModality !== "keyboard"/,
     "代理管理器 TooltipLayer 的 focusin 必须守卫 keyboard 模态，杜绝指针回焦滞留提示");
   assert.match(r2TooltipLayerTsx, /addEventListener\("pointerdown", handlePointerDown, true\)/,
@@ -1520,34 +1649,92 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     "文本上下文菜单不得硬编码 restoreFocus: false，键盘触发 Esc 须回焦原编辑框");
   assert.match(r2TextMenuJs, /restoreFocus:\s*keyboardTrigger/,
     "文本上下文菜单须按 keyboardTrigger 对称控制关闭回焦");
-  assert.match(r2BridgeCss, /:where\(\s*:root:not\(\[data-input-modality="pointer"\]\)[\s\S]*?\[tabindex\]:not\(\[tabindex="-1"\]\)/,
-    "代理管理器桥接样式须提供排除 tabindex=-1 的零权重键盘 1px 内描边兜底");
-  assert.match(r2BridgeCss, /:where\(\s*\[tabindex="-1"\]:not\([\s\S]*?:is\(:focus,\s*:focus-visible\)\s*\)\s*\{\s*outline:\s*none;/,
-    "代理管理器桥接样式须为非交互 tabindex=-1 语义容器提供零权重去框规则");
-  assert.match(r2BridgeCss, /\.select-trigger\[aria-expanded="true"\],\s*\.ui-datetime-trigger\[aria-expanded="true"\]/,
-    "代理管理器指针抑制豁免须收窄到下拉与日期触发器，不得放行普通折叠按钮");
-  assert.match(r2HarnessCss, /a:focus-visible,summary:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/,
-    "Harness 全局基础焦点规则须覆盖 a 与 summary");
-  assert.match(r2HarnessCss, /:where\(\[tabindex\]:not\(\[tabindex="-1"\],/,
-    "Harness 全局 tabindex 兜底须排除 tabindex=-1");
-  assert.match(r2HarnessCss, /:where\(\[tabindex="-1"\]:not\(button,a,summary,/,
-    "Harness 须为非交互 tabindex=-1 语义标题/容器提供零权重去框规则");
-  assert.match(r2HarnessCss, /:root:not\(\[data-input-modality=pointer\]\) :is\(\.appearance-screen,\.settings-prompt-dialog\) button:not\(\.popup-option,\.ui-input-action-btn,\.ui-datetime-icon-btn\):focus-visible/,
-    "设置页通用按钮焦点规则须豁免 .ui-input-action-btn 与 .ui-datetime-icon-btn 防止覆写再现双层套框");
-  assert.match(r2HarnessCss, /\.thread-row\.selected\{background:var\(--sidebar-row-highlight\)\}/,
-    ".thread-row.selected 须与 :has() 拆分为独立规则兼容旧版 WebView");
-  assert.match(r2HarnessCss, /:root:not\(\[data-input-modality=pointer\]\) \.ui-input-action-btn:focus-visible\{outline:none;background:transparent;color:var\(--text\)\}/,
+  const bridgeTabindexFocusRules = bridgeSheet.findRules((_raw, _rule, sel) =>
+    sel.startsWith(":where(")
+    && sel.includes(':root:not([data-input-modality="pointer"])')
+    && sel.includes('[tabindex]:not([tabindex="-1"])')
+    && sel.includes(":focus-visible")
+  );
+  assert.ok(
+    bridgeTabindexFocusRules.some(rule =>
+      rule.declarations.some(d => d.prop === "outline" && d.value === "1px solid var(--focus-ring)")
+      && rule.declarations.some(d => d.prop === "outline-offset" && d.value === "-1px")
+    ),
+    "代理管理器桥接样式须提供排除 tabindex=-1 的零权重键盘 1px 内描边兜底"
+  );
+  const bridgeNegativeTabindexRules = bridgeSheet.findRules((_raw, _rule, sel) =>
+    sel.startsWith(':where([tabindex="-1"]:not(')
+    && sel.includes(":is(:focus, :focus-visible)")
+  );
+  assert.ok(
+    bridgeNegativeTabindexRules.some(rule => rule.declarations.some(d => d.prop === "outline" && d.value === "none")),
+    "代理管理器桥接样式须为非交互 tabindex=-1 语义容器提供零权重去框规则"
+  );
+  assert.ok(
+    bridgePointerSuppress.some(rule => rule.normalizedSelectors.some(sel =>
+      sel.includes('.select-trigger[aria-expanded="true"]')
+      && sel.includes('.ui-datetime-trigger[aria-expanded="true"]')
+      && !sel.includes(', [aria-expanded="true"]')
+    )),
+    "代理管理器指针抑制豁免须收窄到下拉与日期触发器，不得放行普通折叠按钮"
+  );
+  for (const sel of ["a:focus-visible", "summary:focus-visible"]) {
+    assert.equal(styleSheet.hasDeclaration(sel, "outline", "1px solid var(--focus-ring)"), true,
+      "Harness 全局基础焦点规则须覆盖 a 与 summary");
+    assert.equal(styleSheet.hasDeclaration(sel, "outline-offset", "-1px"), true,
+      "Harness 全局基础焦点规则须覆盖 a 与 summary 内偏移");
+  }
+  const harnessTabindexRules = styleSheet.findRules((_raw, _rule, sel) =>
+    sel.startsWith(':where([tabindex]:not([tabindex="-1"]')
+    && sel.includes(":focus-visible")
+  );
+  assert.ok(
+    harnessTabindexRules.some(rule => rule.declarations.some(d => d.prop === "outline" && d.value === "1px solid var(--focus-ring)")),
+    "Harness 全局 tabindex 兜底须排除 tabindex=-1"
+  );
+  const harnessNegTabindexRules = styleSheet.findRules((_raw, _rule, sel) =>
+    sel.startsWith(':where([tabindex="-1"]:not(button, a, summary,')
+    && sel.includes(":is(:focus, :focus-visible)")
+  );
+  assert.ok(
+    harnessNegTabindexRules.some(rule => rule.declarations.some(d => d.prop === "outline" && d.value === "none")),
+    "Harness 须为非交互 tabindex=-1 语义标题/容器提供零权重去框规则"
+  );
+  assert.ok(
+    styleSheet.findRules(
+      ":root:not([data-input-modality=pointer]) :is(.appearance-screen, .settings-prompt-dialog) button:not(.popup-option, .ui-input-action-btn, .ui-datetime-icon-btn):focus-visible"
+    ).length > 0,
+    "设置页通用按钮焦点规则须豁免 .ui-input-action-btn 与 .ui-datetime-icon-btn 防止覆写再现双层套框"
+  );
+  const threadSelectedRules = styleSheet.findRules(".thread-row.selected");
+  assert.ok(
+    threadSelectedRules.some(rule =>
+      rule.declarations.some(d => d.prop === "background" && d.value === "var(--sidebar-row-highlight)")
+      && rule.selectors.every(sel => !sel.includes(":has("))
+    ),
+    ".thread-row.selected 须与 :has() 拆分为独立规则兼容旧版 WebView"
+  );
+  const actionBtnFocusSel = ":root:not([data-input-modality=pointer]) .ui-input-action-btn:focus-visible";
+  assert.equal(styleSheet.hasDeclaration(actionBtnFocusSel, "outline", "none"), true,
     "复合输入框后置按钮采用方案 C 纯净透明无底框，在键盘态由外框承接单一 1px 内描边并仅以 ::before 圆环标示按钮落点");
-  assert.match(r2HarnessCss, /:root:not\(\[data-input-modality=pointer\]\) \.ui-input-action-btn:focus-visible::before\{[^}]*border-radius:50%;border:1px solid var\(--focus-ring\)/,
+  assert.equal(styleSheet.hasDeclaration(actionBtnFocusSel, "background", "transparent"), true);
+  assert.equal(styleSheet.hasDeclaration(actionBtnFocusSel, "color", "var(--text)"), true);
+  const actionBtnFocusBeforeSel = ":root:not([data-input-modality=pointer]) .ui-input-action-btn:focus-visible::before";
+  assert.equal(styleSheet.hasDeclaration(actionBtnFocusBeforeSel, "border-radius", "50%"), true,
     "方案 C 键盘聚焦态须为输入框内后置按钮提供居中圆形焦点环提示");
-  assert.match(r2HarnessCss, /\.ui-input-action-btn:hover:not\(:disabled\)\{background:transparent;color:var\(--text\)\}/,
+  assert.equal(styleSheet.hasDeclaration(actionBtnFocusBeforeSel, "border", "1px solid var(--focus-ring)"), true);
+  assert.equal(styleSheet.hasDeclaration(".ui-input-action-btn:hover:not(:disabled)", "background", "transparent"), true,
     "方案 C 悬停态不得再铺全高贴边灰块，仅提亮图标");
-  assert.match(r2HarnessCss, /\.ui-datetime-trigger>\.ui-datetime-icon-btn:hover:not\(:disabled\)\{background:transparent;color:var\(--text\)\}/,
+  assert.equal(styleSheet.hasDeclaration(".ui-input-action-btn:hover:not(:disabled)", "color", "var(--text)"), true);
+  assert.equal(styleSheet.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn:hover:not(:disabled)", "background", "transparent"), true,
     "日期时间输入框内日历按钮同步对齐方案 C 纯净透明无底框");
-  assert.match(r2HarnessCss, /\.ui-datetime-trigger>\.ui-datetime-icon-btn\{[^}]*min-width:32px/,
+  assert.equal(styleSheet.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn:hover:not(:disabled)", "color", "var(--text)"), true);
+  assert.equal(styleSheet.hasDeclaration(".ui-datetime-trigger > .ui-datetime-icon-btn", "min-width", "32px"), true,
     "日期时间输入框内日历按钮须保证 >=32px 最小点击热区宽度");
-  assert.match(r2HarnessCss, /\.appearance-screen \.ui-input-action-wrap:not\(\.menu-search-wrap\)\{/,
-    "设置页作为弹层宿主时须排除 .menu-search-wrap，防止覆写菜单搜索框 32px 高度与 8px 内边距");
+  assert.ok(
+    styleSheet.findRules(".appearance-screen .ui-input-action-wrap:not(.menu-search-wrap)").length > 0,
+    "设置页作为弹层宿主时须排除 .menu-search-wrap，防止覆写菜单搜索框 32px 高度与 8px 内边距"
+  );
 });
 
 
@@ -1678,31 +1865,82 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
     assert.equal(host.children.some(c => c.classList.contains("remote-background-layer")), false);
   }
 
-  // 3) style.css 契约：仅 data-has-background=true 放开透明画布、--side-tint、半透明卡片、MCP 横向滚动实底保护与移动端抽屉对齐
-  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(styleCss, /@property --side-tint\{syntax:"<color>";inherits:true;/);
-  assert.match(styleCss, /@property --appearance-card-translucent\{syntax:"<color>";inherits:true;/);
-  assert.match(styleCss, /:root\[data-has-background=true\] \.appearance-screen,\s*:root\[data-has-background=true\] \.appearance-panels,\s*:root\[data-has-background=true\] \.scheduled-workspace,\s*:root\[data-has-background=true\] \.remote-access-workspace\{background:transparent\}/);
-  assert.match(styleCss, /:root\[data-has-background=true\] \.main-navigation,\s*:root\[data-has-background=true\] \.sidebar,\s*:root\[data-has-background=true\] \.appearance-nav,\s*:root\[data-has-background=true\] \.workspace-reader-toolbar\{background:var\(--side-tint\)\}/);
-  assert.match(styleCss, /:root\[data-has-background=true\] \.appearance-card,[\s\S]*?\.scheduled-row,[\s\S]*?\.scheduled-card,[\s\S]*?\.remote-access-panel,[\s\S]*?\.ui-state-block\{background:var\(--appearance-card-translucent\)\}/);
-  assert.match(styleCss, /:root\[data-has-background=true\] \.mcp-table-scroll\.is-scrolled-left \.mcp-table tbody \.is-sticky-left,[\s\S]*?\{background:var\(--appearance-card-bg\)\}/);
-  assert.match(styleCss, /@media\(max-width:760px\)\{[\s\S]*?:root\[data-has-background=true\] \.sidebar\{background:var\(--bg\);overflow:hidden\}[\s\S]*?:root\[data-has-background=true\] \.sidebar>\.remote-background-layer\{display:block;top:0;left:calc\(0px - var\(--main-nav-width,0px\)\);right:auto;width:100vw;height:100%;z-index:-2\}/);
-  assert.match(styleCss, /:root\[data-has-background=true\] \.workspace-reader-view>\.session-tools-screen>\.remote-background-layer\{display:none\}/);
+  // 3) Harness 样式契约：仅 data-has-background=true 放开透明画布、--side-tint、半透明卡片、MCP 横向滚动实底保护与移动端抽屉对齐
+  const styleSheet = loadHarnessCss();
+  for (const propName of ["--side-tint", "--appearance-card-translucent"]) {
+    assert.ok(
+      styleSheet.getProperties(propName).some(p =>
+        p.declarations.get("syntax") === "\"<color>\"" && p.declarations.get("inherits") === "true"
+      ),
+      `应注册 @property ${propName}`
+    );
+  }
+  for (const sel of [
+    ":root[data-has-background=true] .appearance-screen",
+    ":root[data-has-background=true] .appearance-panels",
+    ":root[data-has-background=true] .scheduled-workspace",
+    ":root[data-has-background=true] .remote-access-workspace",
+  ]) {
+    assert.equal(styleSheet.hasDeclaration(sel, "background", "transparent", { media: null }), true, `${sel} 须透明`);
+  }
+  for (const sel of [
+    ":root[data-has-background=true] .main-navigation",
+    ":root[data-has-background=true] .sidebar",
+    ":root[data-has-background=true] .appearance-nav",
+    ":root[data-has-background=true] .workspace-reader-toolbar",
+  ]) {
+    assert.equal(styleSheet.hasDeclaration(sel, "background", "var(--side-tint)", { media: null }), true, `${sel} 须采用 --side-tint`);
+  }
+  for (const sel of [
+    ":root[data-has-background=true] .appearance-card",
+    ":root[data-has-background=true] .scheduled-row",
+    ":root[data-has-background=true] .scheduled-card",
+    ":root[data-has-background=true] .remote-access-panel",
+    ":root[data-has-background=true] .ui-state-block",
+  ]) {
+    assert.equal(styleSheet.hasDeclaration(sel, "background", "var(--appearance-card-translucent)", { media: null }), true, `${sel} 须采用 --appearance-card-translucent`);
+  }
+  assert.equal(
+    styleSheet.hasDeclaration(":root[data-has-background=true] .mcp-table-scroll.is-scrolled-left .mcp-table tbody .is-sticky-left", "background", "var(--appearance-card-bg)"),
+    true
+  );
+  assert.equal(
+    styleSheet.hasDeclaration(":root[data-has-background=true] .mcp-table-scroll.is-scrolled-right .mcp-table tbody .is-sticky-right", "background", "var(--appearance-card-bg)"),
+    true
+  );
+  assert.equal(styleSheet.hasDeclaration(":root[data-has-background=true] .sidebar", "background", "var(--bg)", { media: "max-width: 760px" }), true);
+  assert.equal(styleSheet.hasDeclaration(":root[data-has-background=true] .sidebar", "overflow", "hidden", { media: "max-width: 760px" }), true);
+  const mobileBgLayerDecls = styleSheet.getDeclarations(":root[data-has-background=true] .sidebar > .remote-background-layer", { media: "max-width: 760px" });
+  assert.equal(mobileBgLayerDecls.get("display"), "block");
+  assert.equal(mobileBgLayerDecls.get("top"), "0");
+  assert.equal(compactCssValue(mobileBgLayerDecls.get("left")), "calc(0px - var(--main-nav-width,0px))");
+  assert.equal(mobileBgLayerDecls.get("right"), "auto");
+  assert.equal(mobileBgLayerDecls.get("width"), "100vw");
+  assert.equal(mobileBgLayerDecls.get("height"), "100%");
+  assert.equal(mobileBgLayerDecls.get("z-index"), "-2");
+  assert.equal(
+    styleSheet.hasDeclaration(":root[data-has-background=true] .workspace-reader-view > .session-tools-screen > .remote-background-layer", "display", "none"),
+    true
+  );
 });
 
 
 test("session-files directory preview renders entries, supports drilldown, and matches style contract", async () => {
-  const [sessionFilesSrc, styleCss, buttonSrc, inputSrc, stateBlockSrc, motionSrc, mobileScreenSrc] = await Promise.all([
+  const [sessionFilesSrc, buttonSrc, inputSrc, stateBlockSrc, motionSrc, mobileScreenSrc] = await Promise.all([
     readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/input.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/motion.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8"),
   ]);
-  assert.match(styleCss, /\.session-files-directory-preview\{display:flex;flex-direction:column;/);
-  assert.match(styleCss, /\.session-files-directory-entry:focus-visible\{position:relative;z-index:1;outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/);
+  const styleSheet = loadHarnessCss();
+  assert.equal(styleSheet.hasDeclaration(".session-files-directory-preview", "display", "flex"), true);
+  assert.equal(styleSheet.hasDeclaration(".session-files-directory-preview", "flex-direction", "column"), true);
+  assert.equal(styleSheet.hasDeclaration(".session-files-directory-entry:focus-visible", "position", "relative"), true);
+  assert.equal(styleSheet.hasDeclaration(".session-files-directory-entry:focus-visible", "z-index", "1"), true);
+  assert.equal(styleSheet.hasDeclaration(".session-files-directory-entry:focus-visible", "outline", "1px solid var(--focus-ring)"), true);
+  assert.equal(styleSheet.hasDeclaration(".session-files-directory-entry:focus-visible", "outline-offset", "-1px"), true);
 
   const vmMod = await import("node:vm");
   const strip = src => src
@@ -1904,32 +2142,87 @@ test("session-files directory preview renders entries, supports drilldown, and m
 
 
 test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动条位于右侧边距内不占用内容区", async () => {
-  const [styleCss, shellSource, previewSource, bridgeCss] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
+  const [shellSource, previewSource, bridgeCssText] = await Promise.all([
     readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8"),
   ]);
+  const styleSheet = loadHarnessCss();
+  const bridgeSheet = parseCss(bridgeCssText, { source: "apps/elves-management/src/components/harness/harness-bridge.css" });
 
-  assert.doesNotMatch(styleCss, /html\{scrollbar-color:var\(--muted\)/,
-    "不能继续用高对比 --muted 直接着色全局滚动条");
-  assert.match(styleCss, /@property --line-heavy\{syntax:"<color>";inherits:true;/,
-    "style.css 应注册 --line-heavy 以支持主题切换同帧过渡");
-  assert.match(styleCss, /--scrollbar-thumb:var\(--line\);--scrollbar-thumb-hover:var\(--line-heavy\)/,
-    ":root 应定义基于 --line / --line-heavy 的统一滚动条语义变量");
-  assert.match(styleCss, /\/\* @harness-shared-ui:start scrollbar \*\/[\s\S]*?:where\(\*\)\{scrollbar-color:var\(--scrollbar-thumb,var\(--line\)\) transparent\}[\s\S]*?:where\(\*:hover,\*:active\)\{scrollbar-color:var\(--scrollbar-thumb-hover,var\(--line-heavy,var\(--line\)\)\) transparent\}[\s\S]*?@media\(prefers-contrast:more\)\{[\s\S]*?scrollbar-color:CanvasText Canvas[\s\S]*?\/\* @harness-shared-ui:end scrollbar \*\//,
-    "全系统滚动条配色规则须纳入 @harness-shared-ui:start scrollbar 单一真源并覆盖默认/悬停/激活/高对比度");
+  assert.equal(
+    styleSheet.hasAnyDeclaration("html", "scrollbar-color", /var\(--muted\)/, { exact: true }),
+    false,
+    "不能继续用高对比 --muted 直接着色全局滚动条"
+  );
+  assert.ok(
+    styleSheet.getProperties("--line-heavy").some(p =>
+      p.declarations.get("syntax") === "\"<color>\"" && p.declarations.get("inherits") === "true"
+    ),
+    "样式表应注册 --line-heavy 以支持主题切换同帧过渡"
+  );
+  assert.equal(styleSheet.getDeclarationValue(":root", "--scrollbar-thumb", { media: null }), "var(--line)",
+    ":root 应定义基于 --line 的统一滚动条语义变量");
+  assert.equal(styleSheet.getDeclarationValue(":root", "--scrollbar-thumb-hover", { media: null }), "var(--line-heavy)",
+    ":root 应定义基于 --line-heavy 的统一滚动条悬停语义变量");
 
-  assert.match(styleCss, /\.sidebar\{--sidebar-padding-inline:12px;z-index:var\(--layer-sidebar\);padding:calc\(16px \+ var\(--safe-area-top\)\) var\(--sidebar-padding-inline\) 12px calc\(var\(--sidebar-padding-inline\) \+ var\(--safe-area-left\)\)\}/,
-    ".sidebar 应以 --sidebar-padding-inline 统一维护左右 12px 边距并保留安全区补偿");
-  assert.match(styleCss, /\.sidebar-content\{overflow-x:hidden;overflow-y:auto;scrollbar-gutter:stable;margin-right:calc\(-1 \* var\(--sidebar-padding-inline,12px\)\);padding-right:max\(0px,calc\(var\(--sidebar-padding-inline,12px\) - var\(--sidebar-scrollbar-width,0px\)\)\)\}/,
-    ".sidebar-content 应延伸至侧栏右边界并按实测滚动条宽度精确补偿右侧内边距");
-  assert.match(styleCss, /@media\(prefers-color-scheme:dark\)\{[^\n]*:root:not\(\[data-theme=light\]\)\{[^}]*--line-heavy:rgba\(237,237,237,\.156\)/,
-    "深色系统媒体查询的 --line-heavy 必须限定在 :root:not([data-theme=light])，避免覆盖手动浅色");
-  assert.doesNotMatch(styleCss, /@media\(prefers-color-scheme:dark\)\{:root\{[^}]*--line-heavy:/,
-    "深色系统媒体查询不得在无 :not([data-theme=light]) 守卫的裸 :root 上写入 --line-heavy");
-  assert.match(styleCss, /:root\[data-theme=dark\]\{[^}]*--line-heavy:rgba\(237,237,237,\.156\)/,
-    ":root[data-theme=dark] 应提供深色 --line-heavy 回退");
+  const scrollbarBlock = styleSheet.getSharedUiBlock("scrollbar");
+  assert.ok(scrollbarBlock, "全系统滚动条配色规则须纳入 @harness-shared-ui scrollbar 区块");
+  assert.equal(
+    compactCssValue(scrollbarBlock.getDeclarationValue(":where(*)", "scrollbar-color", { media: null })),
+    "var(--scrollbar-thumb,var(--line)) transparent",
+    "全系统滚动条默认配色须纳入 @harness-shared-ui:start scrollbar 单一真源"
+  );
+  assert.equal(
+    compactCssValue(scrollbarBlock.getDeclarationValue(":where(*:hover, *:active)", "scrollbar-color", { media: null })),
+    "var(--scrollbar-thumb-hover,var(--line-heavy,var(--line))) transparent",
+    "全系统滚动条悬停/激活配色须纳入 @harness-shared-ui:start scrollbar 单一真源"
+  );
+  assert.equal(
+    scrollbarBlock.hasDeclaration(":where(*)", "scrollbar-color", "CanvasText Canvas", { media: "prefers-contrast: more" }),
+    true,
+    "全系统滚动条高对比度默认配色须纳入 @harness-shared-ui:start scrollbar 单一真源"
+  );
+  assert.equal(
+    scrollbarBlock.hasDeclaration(":where(*:hover, *:active)", "scrollbar-color", "CanvasText Canvas", { media: "prefers-contrast: more" }),
+    true,
+    "全系统滚动条高对比度悬停/激活配色须纳入 @harness-shared-ui:start scrollbar 单一真源"
+  );
+
+  const sidebarDecls = styleSheet.getDeclarations(".sidebar", { media: null });
+  assert.equal(sidebarDecls.get("--sidebar-padding-inline"), "12px",
+    ".sidebar 应以 --sidebar-padding-inline 统一维护左右 12px 边距");
+  assert.equal(sidebarDecls.get("z-index"), "var(--layer-sidebar)");
+  assert.equal(
+    compactCssValue(sidebarDecls.get("padding")),
+    "calc(16px + var(--safe-area-top)) var(--sidebar-padding-inline) 12px calc(var(--sidebar-padding-inline) + var(--safe-area-left))",
+    ".sidebar 应以 --sidebar-padding-inline 统一维护左右 12px 边距并保留安全区补偿"
+  );
+  const sidebarContentDecls = styleSheet.getDeclarations(".sidebar-content", { media: null });
+  assert.equal(sidebarContentDecls.get("overflow-x"), "hidden");
+  assert.equal(sidebarContentDecls.get("overflow-y"), "auto");
+  assert.equal(sidebarContentDecls.get("scrollbar-gutter"), "stable");
+  assert.equal(compactCssValue(sidebarContentDecls.get("margin-right")), "calc(-1 * var(--sidebar-padding-inline,12px))");
+  assert.equal(
+    compactCssValue(sidebarContentDecls.get("padding-right")),
+    "max(0px,calc(var(--sidebar-padding-inline,12px) - var(--sidebar-scrollbar-width,0px)))",
+    ".sidebar-content 应延伸至侧栏右边界并按实测滚动条宽度精确补偿右侧内边距"
+  );
+  assert.equal(
+    compactCssValue(styleSheet.getDeclarationValue(":root:not([data-theme=light])", "--line-heavy", { media: "prefers-color-scheme: dark" })),
+    "rgba(237,237,237,0.156)",
+    "深色系统媒体查询的 --line-heavy 必须限定在 :root:not([data-theme=light])，避免覆盖手动浅色"
+  );
+  assert.equal(
+    styleSheet.hasAnyDeclaration(":root", "--line-heavy", { exact: true, media: "prefers-color-scheme: dark" }),
+    false,
+    "深色系统媒体查询不得在无 :not([data-theme=light]) 守卫的裸 :root 上写入 --line-heavy"
+  );
+  assert.equal(
+    compactCssValue(styleSheet.getDeclarationValue(":root[data-theme=dark]", "--line-heavy", { media: null })),
+    "rgba(237,237,237,0.156)",
+    ":root[data-theme=dark] 应提供深色 --line-heavy 回退"
+  );
   assert.match(shellSource, /sidebarPanel\?\.offsetWidth > 0/,
     "shell.js 应同时校验外层 sidebarPanel.offsetWidth > 0，防止桌面折叠态误写 --sidebar-scrollbar-width");
   assert.match(shellSource, /--sidebar-scrollbar-width/,
@@ -1938,23 +2231,35 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
     "shell.js 应以 offsetWidth - clientWidth 计算真实滚动条占位宽度");
   assert.match(previewSource, /"line-heavy"/,
     "独立文件预览窗应同步 --line-heavy 以复用同一套悬停滚动条颜色");
-  assert.match(bridgeCss, /--scrollbar-thumb:\s*hsl\(var\(--foreground\)\s*\/\s*0\.084\)/,
-    "代理管理器深色主题应桥接与 Codex App 默认深色对比度一致的滚动条滑块色");
-  assert.match(bridgeCss, /--scrollbar-thumb-hover:\s*hsl\(var\(--foreground\)\s*\/\s*0\.156\)/,
-    "代理管理器深色主题应桥接与 Codex App 默认深色对比度一致的悬停滚动条色");
-  assert.match(bridgeCss, /--scrollbar-thumb:\s*hsl\(var\(--foreground\)\s*\/\s*0\.078\)/,
-    "代理管理器浅色主题应桥接与 Codex App 默认浅色对比度一致的滚动条滑块色");
-  assert.match(bridgeCss, /--scrollbar-thumb-hover:\s*hsl\(var\(--foreground\)\s*\/\s*0\.117\)/,
-    "代理管理器浅色主题应桥接与 Codex App 默认浅色对比度一致的悬停滚动条色");
+  assert.equal(
+    compactCssValue(bridgeSheet.getDeclarationValue(":root", "--scrollbar-thumb")),
+    "hsl(var(--foreground) / 0.084)",
+    "代理管理器深色主题应桥接与 Codex App 默认深色对比度一致的滚动条滑块色"
+  );
+  assert.equal(
+    compactCssValue(bridgeSheet.getDeclarationValue(":root", "--scrollbar-thumb-hover")),
+    "hsl(var(--foreground) / 0.156)",
+    "代理管理器深色主题应桥接与 Codex App 默认深色对比度一致的悬停滚动条色"
+  );
+  assert.equal(
+    compactCssValue(bridgeSheet.getDeclarationValue(".light", "--scrollbar-thumb")),
+    "hsl(var(--foreground) / 0.078)",
+    "代理管理器浅色主题应桥接与 Codex App 默认浅色对比度一致的滚动条滑块色"
+  );
+  assert.equal(
+    compactCssValue(bridgeSheet.getDeclarationValue(".light", "--scrollbar-thumb-hover")),
+    "hsl(var(--foreground) / 0.117)",
+    "代理管理器浅色主题应桥接与 Codex App 默认浅色对比度一致的悬停滚动条色"
+  );
 });
 
 
 test("文件与变更页非主要文字对比度（方案 B）与三道架构门禁：表面分层、语义文字防误用、四端令牌单一真源", async () => {
-  const [{ appearanceThemeColors, appearanceSurfaceColors, appearanceContrastRatio, mixColor }, styleCss, previewSource] = await Promise.all([
+  const [{ appearanceThemeColors, appearanceSurfaceColors, appearanceContrastRatio, mixColor }, previewSource] = await Promise.all([
     import("../../assets/harness/features/appearance/theme.js"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
   ]);
+  const styleSheet = loadHarnessCss();
   const parseRgba = value => {
     const match = String(value || "").match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/);
     assert.ok(match, `应返回合法 rgb/rgba 色值: ${value}`);
@@ -2064,18 +2369,33 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     });
   }
 
-  // 门禁 2：语义文字防误用门禁（扫描工作区阅读页全区及区外文件预览/不可预览区块，禁止文字 color 裸用或复合引用未校验的 --green/--warning/--danger/--skill）
-  const stripComments = text => text.replace(/\/\*[\s\S]*?\*\//g, "");
-  const readerStart = styleCss.indexOf(".workspace-reader{");
-  const readerEnd = styleCss.indexOf(".composer-anchor>.side-thread-expired-banner");
-  const filePreviewStart = styleCss.indexOf(".file-preview-paging:not([hidden])");
-  const filePreviewEnd = styleCss.indexOf("@keyframes stream-token-fade-in");
-  const metaBarSlice = (styleCss.match(/\.session-files-meta-bar[^{]*\{[^}]*\}/g) || []).join("\n");
-  assert.ok(readerStart >= 0 && readerEnd > readerStart, "应能在 style.css 中定位工作区阅读页样式区块");
-  assert.ok(filePreviewStart >= 0 && filePreviewEnd > filePreviewStart, "应能在 style.css 中定位文件预览与不可预览样式区块");
-  const workspaceAuditCss = stripComments(
-    styleCss.slice(readerStart, readerEnd) + "\n" + metaBarSlice + "\n" + styleCss.slice(filePreviewStart, filePreviewEnd)
-  );
+  // 门禁 2：语义文字防误用门禁（按结构化规则集合扫描工作区阅读页与文件预览全区，免疫样式多文件拆分与 @layer 包裹，禁止文字 color 裸用或复合引用未校验的 --green/--warning/--danger/--skill）
+  assert.ok(styleSheet.findRules(".workspace-reader").length > 0, "应能定位工作区阅读页样式规则");
+  assert.ok(styleSheet.findRules(".file-preview-paging:not([hidden])").length > 0, "应能定位文件预览与不可预览样式规则");
+  const workspaceAuditPrefixes = [
+    ".workspace-",
+    ".session-tools-",
+    ".session-files-",
+    ".session-preview-",
+    ".session-related-menu",
+    ".related-session-",
+    ".file-preview-",
+    ".file-unavailable-",
+    ".file-archive-",
+    ".file-audio-",
+    ".file-image-",
+    ".file-media-",
+    ".file-page-",
+    ".file-video-",
+    ".video-no-poster",
+    ".conversation-pane--side",
+    ".conversation-pane--subagent",
+    ".side-creation-",
+    ".task-",
+    ".subagent-list-",
+    ".subagents-",
+  ];
+  const matchesWorkspaceAuditScope = sel => workspaceAuditPrefixes.some(prefix => sel.includes(prefix));
   const iconOnlyBareSemanticAllowlist = new Set([
     ".workspace-reader-tab-icon.approval",
     ".workspace-reader-tab-icon.error",
@@ -2083,14 +2403,20 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     ".session-related-menu-state.error",
     ".conversation-pane--side .queued-delete:hover:not(:disabled)",
   ]);
+  const auditedWorkspaceRules = styleSheet.allRules.filter(rule => rule.normalizedSelectors.some(matchesWorkspaceAuditScope));
+  assert.ok(auditedWorkspaceRules.length > 0, "工作区阅读页与文件预览待审计规则集不能为空");
   const bareSemanticViolations = [];
-  for (const match of workspaceAuditCss.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
-    const selector = match[1].trim().replace(/\s+/g, " ");
-    const body = match[2];
-    for (const decl of body.matchAll(/(?:^|;)\s*color\s*:\s*([^;]+)/g)) {
-      const normalizedValue = decl[1].replace(/var\(--(green|warning|danger|skill)-text\s*,\s*var\(--\1(?:\s*,[^)]+)?\)\)/g, "var(--$1-text)");
-      if (/var\(--(?:green|warning|danger|skill)(?!-text)(?:\s*[,)])/.test(normalizedValue) && !iconOnlyBareSemanticAllowlist.has(selector)) {
-        bareSemanticViolations.push(`${selector} -> color:${decl[1].trim()}`);
+  for (const rule of auditedWorkspaceRules) {
+    for (const decl of rule.declarations) {
+      if (decl.prop !== "color") continue;
+      const normalizedValue = decl.value.replace(/var\(--(green|warning|danger|skill)-text\s*,\s*var\(--\1(?:\s*,[^)]+)?\)\)/g, "var(--$1-text)");
+      if (/var\(--(?:green|warning|danger|skill)(?!-text)(?:\s*[,)])/.test(normalizedValue)) {
+        const offendingSelectors = rule.normalizedSelectors.filter(sel =>
+          matchesWorkspaceAuditScope(sel) && !iconOnlyBareSemanticAllowlist.has(sel)
+        );
+        if (offendingSelectors.length > 0) {
+          bareSemanticViolations.push(`${offendingSelectors.join(", ")} -> color:${decl.value.trim()}`);
+        }
       }
     }
   }
@@ -2100,48 +2426,34 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     `工作区阅读页与文件预览文字规则禁止裸用或复合引用未校验的 --green/--warning/--danger/--skill，发现违规：\n${bareSemanticViolations.join("\n")}`
   );
 
-  // 门禁 3：四端语义令牌单一真源对齐（精确 token 集合 + 完整暗色 @media 括号解析 + 浅色/深色静态回退 + workspace-preview.js colorTokens 精确切片）
-  const extractDarkMediaBlocks = css => {
-    const blocks = [];
-    const header = /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{/g;
-    let m;
-    while ((m = header.exec(css))) {
-      let depth = 1, i = m.index + m[0].length;
-      while (i < css.length && depth > 0) {
-        if (css[i] === "{") depth += 1;
-        else if (css[i] === "}") depth -= 1;
-        i += 1;
-      }
-      blocks.push({ start: m.index, end: i, inner: css.slice(m.index + m[0].length, i - 1) });
-    }
-    return blocks;
-  };
-  const parseDefinedTokens = cssFragment => new Set([...cssFragment.matchAll(/(--[a-z0-9-]+)\s*:/g)].map(m => m[1]));
-  const cssNoComments = stripComments(styleCss);
-  const darkMediaBlocks = extractDarkMediaBlocks(cssNoComments);
-  assert.ok(darkMediaBlocks.length >= 2, "style.css 应包含系统暗色媒体查询块");
-  let cssOutsideDarkMedia = cssNoComments;
-  for (let i = darkMediaBlocks.length - 1; i >= 0; i -= 1) {
-    cssOutsideDarkMedia = cssOutsideDarkMedia.slice(0, darkMediaBlocks[i].start) + cssOutsideDarkMedia.slice(darkMediaBlocks[i].end);
-  }
-  const lightRootTokens = parseDefinedTokens([...cssOutsideDarkMedia.matchAll(/(?:^|[}\s]):root\s*\{([^}]*)\}/g)].map(m => m[1]).join(";"));
-  const systemDarkGuardedTokens = parseDefinedTokens(
-    darkMediaBlocks.flatMap(b => [...b.inner.matchAll(/:root:not\(\[data-theme=light\]\)\s*\{([^}]*)\}/g)].map(m => m[1])).join(";")
+  // 门禁 3：四端语义令牌单一真源对齐（结构化校验顶层亮色令牌、暗色 @media 守卫与裸 :root 禁令、手动暗色令牌、@property、theme-transition 与 workspace-preview.js colorTokens）
+  const darkMediaAtRules = styleSheet.getAtRules("media").filter(rule => rule.normalizedPrelude.includes("prefers-color-scheme: dark"));
+  assert.ok(darkMediaAtRules.length >= 2, "样式表应包含系统暗色媒体查询块");
+  const lightRootTokens = new Set(styleSheet.getCustomProperties(":root", { media: null }).keys());
+  const systemDarkGuardedTokens = new Set(
+    styleSheet.findRules(":root:not([data-theme=light])", { media: "prefers-color-scheme: dark" })
+      .flatMap(rule => rule.declarations.filter(d => d.prop.startsWith("--")).map(d => d.prop))
   );
-  const systemDarkUnguardedTokens = parseDefinedTokens(
-    darkMediaBlocks.flatMap(b => [...b.inner.matchAll(/(?:^|[}\s]):root\s*\{([^}]*)\}/g)].map(m => m[1])).join(";")
+  const systemDarkUnguardedTokens = new Set(
+    styleSheet.findRules(":root", { exact: true, media: "prefers-color-scheme: dark" })
+      .flatMap(rule => rule.declarations.filter(d => d.prop.startsWith("--")).map(d => d.prop))
   );
-  const manualDarkTokens = parseDefinedTokens([...cssNoComments.matchAll(/:root\[data-theme=dark\]\s*\{([^}]*)\}/g)].map(m => m[1]).join(";"));
-  const transitionBlock = cssNoComments.match(/html\.theme-transition\s*\{([\s\S]*?)\}/)?.[1] || "";
-  const transitionTokens = new Set([...transitionBlock.matchAll(/--[a-z0-9-]+/g)].map(m => m[0]));
+  const manualDarkTokens = new Set(styleSheet.getCustomProperties(":root[data-theme=dark]", { exact: true, media: null }).keys());
+  const transitionPropValue = styleSheet.getDeclarationValue("html.theme-transition", "transition-property", { media: null }) || "";
+  const transitionTokens = new Set([...transitionPropValue.matchAll(/--[a-z0-9-]+/g)].map(m => m[0]));
   const previewTokensSlice = previewSource.match(/const colorTokens = new Set\(\[([\s\S]*?)\]\);/)?.[1] || "";
   const previewColorTokenSet = new Set([...previewTokensSlice.matchAll(/"([a-z0-9-]+)"/g)].map(m => m[1]));
+  const hasRegisteredColorProperty = propName => styleSheet.getProperties(propName).some(p =>
+    p.declarations.get("syntax") === "\"<color>\""
+    && p.declarations.get("inherits") === "true"
+    && /^#[0-9a-f]{6}$/i.test(p.declarations.get("initial-value") || "")
+  );
   const semanticPairs = ["warning", "danger", "green", "skill"];
   const allSemanticTokens = semanticPairs.flatMap(name => [name, `${name}-text`]);
   const sampleThemeColors = appearanceThemeColors("dark", { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", contrast: 60 });
   for (const token of allSemanticTokens) {
     assert.ok(typeof sampleThemeColors[token] === "string" && sampleThemeColors[token].startsWith("#"), `theme.js 应输出 --${token}`);
-    assert.match(cssNoComments, new RegExp(`@property --${token}\\{syntax:"<color>";inherits:true;initial-value:#[0-9a-f]{6}\\}`), `style.css 应注册 @property --${token}`);
+    assert.equal(hasRegisteredColorProperty(`--${token}`), true, `应注册 @property --${token}`);
     assert.ok(transitionTokens.has(`--${token}`), `html.theme-transition 应精确包含 --${token}`);
     assert.ok(lightRootTokens.has(`--${token}`), `浅色 :root 静态回退应包含 --${token}`);
     assert.ok(systemDarkGuardedTokens.has(`--${token}`), `系统暗色 :root:not([data-theme=light]) 静态回退应包含 --${token}`);
@@ -2150,110 +2462,170 @@ test("文件与变更页非主要文字对比度（方案 B）与三道架构门
     assert.ok(previewColorTokenSet.has(token), `workspace-preview.js colorTokens 集合应精确包含 "${token}"`);
   }
   assert.ok(typeof sampleThemeColors["text-secondary"] === "string", "theme.js 应输出 --text-secondary");
-  assert.match(cssNoComments, /@property --text-secondary\{syntax:"<color>";inherits:true;initial-value:#[0-9a-f]{6}\}/, "style.css 应注册 @property --text-secondary");
+  assert.equal(hasRegisteredColorProperty("--text-secondary"), true, "应注册 @property --text-secondary");
   assert.ok(transitionTokens.has("--text-secondary"), "html.theme-transition 应精确包含 --text-secondary");
   assert.ok(lightRootTokens.has("--text-secondary"), "浅色 :root 静态回退应包含 --text-secondary");
   assert.ok(previewColorTokenSet.has("text-secondary"), 'workspace-preview.js colorTokens 集合应精确包含 "text-secondary"');
 
   // CSS 关键规则契约校验（含悬停/展开抬升控件占位符与描述、菜单危险项及工作区阅读页/后台任务/子智能体状态文字）
-  assert.match(styleCss, /\.ui-input:hover:not\(:disabled,:focus\)::placeholder\{color:var\(--text-secondary,var\(--muted\)\)\}/);
-  assert.match(styleCss, /\.ui-input-action-wrap:hover:not\(:has\(>\.ui-input-action-field:disabled\),:focus-within\)>\.ui-input-action-field::placeholder\{color:var\(--text-secondary,var\(--muted\)\)\}/);
-  assert.match(styleCss, /\.ui-input-unit:hover:not\(:has\(>\.ui-input-unit-field:disabled\),:focus-within\)>\.ui-input-unit-field::placeholder,\.ui-input-unit:hover:not\(:has\(>\.ui-input-unit-field:disabled\),:focus-within\)>\.ui-input-unit-suffix\{color:var\(--text-secondary,var\(--muted\)\)\}/);
-  assert.match(styleCss, /\.ui-textarea:hover:not\(:disabled,:focus\)::placeholder\{color:var\(--text-secondary,var\(--muted\)\)\}/);
-  assert.match(styleCss, /\.ui-datetime-trigger--mode-trigger\[data-empty=true\]:hover:not\(:disabled\)>\.ui-datetime-value,\.ui-datetime-trigger--mode-icon:hover:not\(\[data-disabled=true\],:focus-within\)>\.ui-datetime-input::placeholder\{color:var\(--text-secondary,var\(--muted\)\)\}/);
-  assert.match(styleCss, /\.ui-datetime-trigger--mode-trigger\[aria-expanded=true\]\[data-empty=true\]>\.ui-datetime-value\{color:var\(--text-secondary,var\(--muted\)\)\}/);
-  assert.match(styleCss, /\.menu-item:not\(:disabled\):hover :is\(\.menu-description,\.menu-shortcut\)\{color:var\(--text-secondary,var\(--muted\)\)\}/);
-  assert.match(styleCss, /\.thread-row-popup \.popup-option-danger,\.thread-row-popup \.popup-option-danger>\.ui-icon\{color:var\(--danger-text,var\(--danger\)\)\}/);
-  assert.match(styleCss, /\.session-related-menu-item:hover \.session-related-menu-time,:root:not\(\[data-input-modality=pointer\]\) \.session-related-menu-item:focus-visible \.session-related-menu-time\{color:var\(--text-secondary,var\(--muted\)\)\}/);
-  assert.match(styleCss, /\.appearance-screen input:not\(\[type=range\],\[type=checkbox\],\[type=radio\],\[type=file\],\[type=color\],\[type=hidden\]\):hover:not\(:disabled,:active\)::placeholder\{\s*color:var\(--text-secondary,var\(--muted\)\)\s*\}/);
-  assert.match(styleCss, /\.approval-split-item:hover:not\(:disabled\) \.approval-split-item-desc\{color:var\(--text-secondary,var\(--muted\)\)\}/);
-  assert.match(styleCss, /\.task-running,\.task-completed\{color:var\(--green-text,var\(--green\)\)\}\.task-failed\{color:var\(--danger-text,var\(--danger\)\)\}/);
-  assert.match(styleCss, /\.subagent-list-row-status\.is-active\{color:var\(--green-text,var\(--green\)\)\}/);
-  assert.match(styleCss, /\.subagent-list-row-status\.is-waiting\{color:var\(--warning-text,var\(--warning\)\)\}/);
-  assert.match(styleCss, /\.subagent-list-row-status\.is-failed\{color:var\(--danger-text,var\(--danger\)\)\}/);
-  assert.match(styleCss, /\.session-related-menu-danger\{color:var\(--danger-text,var\(--danger\)\)\}/);
-  assert.match(styleCss, /\.workspace-reader-tab\{[^}]*color:var\(--text-secondary\)\}/);
-  assert.match(styleCss, /\.session-tools-heading-path\{color:var\(--text-secondary\);/);
-  assert.match(styleCss, /\.session-tools-file-group h3\{[^}]*color:var\(--text-secondary\)\}/);
-  assert.match(styleCss, /\.session-tools-file-directory\{[^}]*color:var\(--text-secondary\)\}/);
-  assert.match(styleCss, /\.session-files-meta-bar\{[^}]*color:var\(--text-secondary\);/);
-  assert.match(styleCss, /\.session-files-tree-status\.error-text\{color:var\(--danger-text,var\(--danger\)\)\}/);
-  assert.match(styleCss, /\.session-tools-diff-line\.meta\{color:var\(--text-secondary\)\}/);
-  assert.match(styleCss, /\.session-files-list \.session-tools-file\.session-files-selected \.session-files-metadata\{color:var\(--text-secondary\)\}/);
-  assert.match(styleCss, /\.session-files-selected-line>\.session-tools-line-number,\.session-files-selected-line \.session-files-token-comment\{color:var\(--text-secondary\)\}/);
-  assert.match(styleCss, /\.session-files-sheet-tabs>button\[aria-selected=true\]\{background:color-mix\(in srgb,var\(--skill\) 12%,var\(--bg\)\);color:var\(--skill-text,var\(--skill\)\);border-color:var\(--skill\)\}/);
-  assert.match(styleCss, /\.file-unavailable-copy p\{[^}]*color:var\(--text-secondary\);/);
-  assert.match(styleCss, /\.session-tools-file-status\[data-status=A\],\.session-tools-file-status\[data-status="\?"\]\{color:var\(--green-text,var\(--green\)\);background:color-mix\(in srgb,var\(--green\) 10%,var\(--bg\)\)\}/);
-  assert.match(styleCss, /\.session-tools-file-status\[data-status=M\],\.session-tools-file-status\[data-status=R\]\{color:var\(--skill-text,var\(--skill\)\);background:color-mix\(in srgb,var\(--skill\) 10%,var\(--bg\)\)\}/);
-  assert.match(styleCss, /\.session-tools-file-status\[data-status=D\],\.session-tools-file-status\[data-status=U\]\{color:var\(--danger-text,var\(--danger\)\);background:color-mix\(in srgb,var\(--danger\) 10%,var\(--bg\)\)\}/);
-  assert.match(styleCss, /\.session-tools-additions\{color:var\(--green-text,var\(--green\)\)\}/);
-  assert.match(styleCss, /\.session-tools-deletions\{color:var\(--danger-text,var\(--danger\)\)\}/);
+  for (const sel of [
+    ".ui-input:hover:not(:disabled, :focus)::placeholder",
+    ".ui-input-action-wrap:hover:not(:has(>.ui-input-action-field:disabled), :focus-within) > .ui-input-action-field::placeholder",
+    ".ui-input-unit:hover:not(:has(>.ui-input-unit-field:disabled), :focus-within) > .ui-input-unit-field::placeholder",
+    ".ui-input-unit:hover:not(:has(>.ui-input-unit-field:disabled), :focus-within) > .ui-input-unit-suffix",
+    ".ui-textarea:hover:not(:disabled, :focus)::placeholder",
+    ".ui-datetime-trigger--mode-trigger[data-empty=true]:hover:not(:disabled) > .ui-datetime-value",
+    ".ui-datetime-trigger--mode-icon:hover:not([data-disabled=true], :focus-within) > .ui-datetime-input::placeholder",
+    ".ui-datetime-trigger--mode-trigger[aria-expanded=true][data-empty=true] > .ui-datetime-value",
+    ".menu-item:not(:disabled):hover :is(.menu-description, .menu-shortcut)",
+    ".session-related-menu-item:hover .session-related-menu-time",
+    ":root:not([data-input-modality=pointer]) .session-related-menu-item:focus-visible .session-related-menu-time",
+    ".appearance-screen input:not([type=range], [type=checkbox], [type=radio], [type=file], [type=color], [type=hidden]):hover:not(:disabled, :active)::placeholder",
+    ".approval-split-item:hover:not(:disabled) .approval-split-item-desc",
+  ]) {
+    assert.equal(compactCssValue(styleSheet.getDeclarationValue(sel, "color")), "var(--text-secondary,var(--muted))", `${sel} 须采用 --text-secondary 回退 --muted`);
+  }
+  for (const sel of [
+    ".workspace-reader-tab",
+    ".session-tools-heading-path",
+    ".session-tools-file-group h3",
+    ".session-tools-file-directory",
+    ".session-files-meta-bar",
+    ".session-tools-diff-line.meta",
+    ".session-files-list .session-tools-file.session-files-selected .session-files-metadata",
+    ".session-files-selected-line > .session-tools-line-number",
+    ".session-files-selected-line .session-files-token-comment",
+    ".file-unavailable-copy p",
+  ]) {
+    assert.equal(compactCssValue(styleSheet.getDeclarationValue(sel, "color")), "var(--text-secondary)", `${sel} 须采用 --text-secondary`);
+  }
+  for (const [sel, expectedColor] of [
+    [".thread-row-popup .popup-option-danger", "var(--danger-text,var(--danger))"],
+    [".thread-row-popup .popup-option-danger > .ui-icon", "var(--danger-text,var(--danger))"],
+    [".task-running", "var(--green-text,var(--green))"],
+    [".task-completed", "var(--green-text,var(--green))"],
+    [".task-failed", "var(--danger-text,var(--danger))"],
+    [".subagent-list-row-status.is-active", "var(--green-text,var(--green))"],
+    [".subagent-list-row-status.is-waiting", "var(--warning-text,var(--warning))"],
+    [".subagent-list-row-status.is-failed", "var(--danger-text,var(--danger))"],
+    [".session-related-menu-danger", "var(--danger-text,var(--danger))"],
+    [".session-files-tree-status.error-text", "var(--danger-text,var(--danger))"],
+    [".session-tools-additions", "var(--green-text,var(--green))"],
+    [".session-tools-deletions", "var(--danger-text,var(--danger))"],
+  ]) {
+    assert.equal(compactCssValue(styleSheet.getDeclarationValue(sel, "color")), expectedColor, `${sel} color 须符合语义文字色契约`);
+  }
+  const activeSheetTabDecls = styleSheet.getDeclarations(".session-files-sheet-tabs > button[aria-selected=true]");
+  assert.equal(compactCssValue(activeSheetTabDecls.get("background")), "color-mix(in srgb,var(--skill) 12%,var(--bg))");
+  assert.equal(compactCssValue(activeSheetTabDecls.get("color")), "var(--skill-text,var(--skill))");
+  assert.equal(compactCssValue(activeSheetTabDecls.get("border-color")), "var(--skill)");
+  for (const [sel, expectedColor, expectedBg] of [
+    [".session-tools-file-status[data-status=A]", "var(--green-text,var(--green))", "color-mix(in srgb,var(--green) 10%,var(--bg))"],
+    ['.session-tools-file-status[data-status="?"]', "var(--green-text,var(--green))", "color-mix(in srgb,var(--green) 10%,var(--bg))"],
+    [".session-tools-file-status[data-status=M]", "var(--skill-text,var(--skill))", "color-mix(in srgb,var(--skill) 10%,var(--bg))"],
+    [".session-tools-file-status[data-status=R]", "var(--skill-text,var(--skill))", "color-mix(in srgb,var(--skill) 10%,var(--bg))"],
+    [".session-tools-file-status[data-status=D]", "var(--danger-text,var(--danger))", "color-mix(in srgb,var(--danger) 10%,var(--bg))"],
+    [".session-tools-file-status[data-status=U]", "var(--danger-text,var(--danger))", "color-mix(in srgb,var(--danger) 10%,var(--bg))"],
+  ]) {
+    const decls = styleSheet.getDeclarations(sel);
+    assert.equal(compactCssValue(decls.get("color")), expectedColor, `${sel} color 须符合语义文字色契约`);
+    assert.equal(compactCssValue(decls.get("background")), expectedBg, `${sel} background 须符合 10% 语义轻底契约`);
+  }
 });
 
 
 test("会话菜单与弹出菜单统一使用方案 A 双层阴影 --menu-shadow 且按深浅主题四象限生效", async () => {
-  const [styleCss, bridgeCss] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
-    readFile(new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8"),
-  ]);
+  const bridgeCssText = await readFile(
+    new URL("../../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url),
+    "utf8"
+  );
+  const styleSheet = loadHarnessCss();
+  const bridgeSheet = parseCss(bridgeCssText, { source: "apps/elves-management/src/components/harness/harness-bridge.css" });
 
-  assert.match(styleCss, /\.session-related-menu\{[^}]*box-shadow:var\(--menu-shadow\)/,
+  assert.equal(styleSheet.hasDeclaration(".session-related-menu", "box-shadow", "var(--menu-shadow)"), true,
     ".session-related-menu 应复用统一 --menu-shadow 变量");
-  assert.match(styleCss, /\.ui-popup\{[^}]*box-shadow:var\(--menu-shadow\)/,
+  assert.equal(styleSheet.hasDeclaration(".ui-popup", "box-shadow", "var(--menu-shadow)"), true,
     ".ui-popup 应复用统一 --menu-shadow 变量");
-  assert.match(styleCss, /--menu-shadow:0 10px 28px rgba\(15,23,42,\.12\),0 2px 6px rgba\(15,23,42,\.06\)/,
-    "浅色默认 --menu-shadow 应采用方案 A 双层阴影");
-  assert.match(styleCss, /@media\(prefers-color-scheme:dark\)\{[^\n]*:root:not\(\[data-theme=light\]\)\{[^}]*--menu-shadow:0 12px 32px rgba\(0,0,0,\.44\),0 2px 8px rgba\(0,0,0,\.28\)/,
-    "系统深色媒体查询的 --menu-shadow 必须限定在 :root:not([data-theme=light])");
-  assert.match(styleCss, /:root\[data-theme=dark\]\{[^}]*--menu-shadow:0 12px 32px rgba\(0,0,0,\.44\),0 2px 8px rgba\(0,0,0,\.28\)/,
-    ":root[data-theme=dark] 应提供方案 A 深色 --menu-shadow");
-  assert.match(bridgeCss, /--menu-shadow:\s*0 12px 32px rgb\(0 0 0 \/ 0\.44\),\s*0 2px 8px rgb\(0 0 0 \/ 0\.28\);/,
-    "代理管理器深色主题应同步方案 A 双层菜单阴影");
-  assert.match(bridgeCss, /--menu-shadow:\s*0 10px 28px rgb\(15 23 42 \/ 0\.12\),\s*0 2px 6px rgb\(15 23 42 \/ 0\.06\);/,
-    "代理管理器浅色主题应同步方案 A 双层菜单阴影");
+  assert.equal(
+    compactCssValue(styleSheet.getDeclarationValue(":root", "--menu-shadow", { media: null })),
+    "0 10px 28px rgba(15,23,42,0.12),0 2px 6px rgba(15,23,42,0.06)",
+    "浅色默认 --menu-shadow 应采用方案 A 双层阴影"
+  );
+  assert.equal(
+    compactCssValue(styleSheet.getDeclarationValue(":root:not([data-theme=light])", "--menu-shadow", { media: "prefers-color-scheme: dark" })),
+    "0 12px 32px rgba(0,0,0,0.44),0 2px 8px rgba(0,0,0,0.28)",
+    "系统深色媒体查询的 --menu-shadow 必须限定在 :root:not([data-theme=light])"
+  );
+  assert.equal(
+    compactCssValue(styleSheet.getDeclarationValue(":root[data-theme=dark]", "--menu-shadow", { media: null })),
+    "0 12px 32px rgba(0,0,0,0.44),0 2px 8px rgba(0,0,0,0.28)",
+    ":root[data-theme=dark] 应提供方案 A 深色 --menu-shadow"
+  );
+  assert.equal(
+    compactCssValue(bridgeSheet.getDeclarationValue(":root", "--menu-shadow")),
+    "0 12px 32px rgb(0 0 0 / 0.44),0 2px 8px rgb(0 0 0 / 0.28)",
+    "代理管理器深色主题应同步方案 A 双层菜单阴影"
+  );
+  assert.equal(
+    compactCssValue(bridgeSheet.getDeclarationValue(".light", "--menu-shadow")),
+    "0 10px 28px rgb(15 23 42 / 0.12),0 2px 6px rgb(15 23 42 / 0.06)",
+    "代理管理器浅色主题应同步方案 A 双层菜单阴影"
+  );
 });
 
 
 test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式类名切换不依赖 :has()", async () => {
-  const [styleCss, historyViewJs, shellJs, selectionJs, scheduledTasksJs, managementAppTsx] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
+  const [historyViewJs, shellJs, selectionJs, scheduledTasksJs, managementAppTsx] = await Promise.all([
     readFile(new URL("../../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/shell.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/conversation/selection.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-management/src/ManagementApp.tsx", import.meta.url), "utf8"),
   ]);
+  const styleSheet = loadHarnessCss();
 
-  const sharedBlockMatch = styleCss.match(
-    /\/\*\s*@harness-shared-ui:start\s+button-input-datetime\s*\*\/([\s\S]*?)\/\*\s*@harness-shared-ui:end\s+button-input-datetime\s*\*\//
-  );
-  assert.ok(sharedBlockMatch, "style.css 必须包含 @harness-shared-ui button-input-datetime 区块");
-  const sharedCss = sharedBlockMatch[1];
+  const sharedSheet = styleSheet.getSharedUiBlock("button-input-datetime");
+  assert.ok(sharedSheet, "必须包含 @harness-shared-ui button-input-datetime 区块");
 
-  assert.match(sharedCss, /\.ui-state-stage\{display:flex;flex-direction:column;gap:0\}/,
-    ".ui-state-stage 应定义在 @harness-shared-ui 中供 Harness 与代理管理器共用");
-  assert.match(sharedCss, /\.ui-state-stage::before\{content:"";display:block;flex:4 0 0\}/,
-    ".ui-state-stage 上方留白伪元素比例应为 4");
-  assert.match(sharedCss, /\.ui-state-stage::after\{content:"";display:block;flex:6 0 0\}/,
-    ".ui-state-stage 下方留白伪元素比例应为 6");
-  assert.match(sharedCss, /\.ui-state-stage>\*\{flex-shrink:0\}/,
+  const stageDecls = sharedSheet.getDeclarations(".ui-state-stage");
+  assert.equal(stageDecls.get("display"), "flex", ".ui-state-stage 应定义在 @harness-shared-ui 中供 Harness 与代理管理器共用");
+  assert.equal(stageDecls.get("flex-direction"), "column");
+  assert.equal(stageDecls.get("gap"), "0");
+  const stageBeforeDecls = sharedSheet.getDeclarations(".ui-state-stage::before");
+  assert.equal(stageBeforeDecls.get("content"), "\"\"", ".ui-state-stage 上方留白伪元素比例应为 4");
+  assert.equal(stageBeforeDecls.get("display"), "block");
+  assert.equal(stageBeforeDecls.get("flex"), "4 0 0");
+  const stageAfterDecls = sharedSheet.getDeclarations(".ui-state-stage::after");
+  assert.equal(stageAfterDecls.get("content"), "\"\"", ".ui-state-stage 下方留白伪元素比例应为 6");
+  assert.equal(stageAfterDecls.get("display"), "block");
+  assert.equal(stageAfterDecls.get("flex"), "6 0 0");
+  assert.equal(sharedSheet.hasDeclaration(".ui-state-stage > *", "flex-shrink", "0"), true,
     ".ui-state-stage 直接子项在矮视口不得被压扁");
-  assert.doesNotMatch(styleCss, /\.ui-state-stage:has\(/,
+  assert.equal(styleSheet.findRules((_raw, _rule, sel) => sel.includes(".ui-state-stage:has(")).length, 0,
     "主区缺省态定位不得依赖 :has() 以兼容旧版 Android WebView");
 
-  assert.match(styleCss, /\.scheduled-list-view\{flex:1 0 auto\}/);
-  assert.match(styleCss, /\.scheduled-list-host\{display:flex;flex-direction:column;flex:1 0 auto\}/);
-  assert.match(styleCss, /\.scheduled-list\.ui-state-stage\{flex:1 0 auto\}/);
-  assert.match(styleCss, /\.messages\.ui-state-stage>\.welcome\{margin:0 auto\}/);
-  assert.match(styleCss, /\.messages\.ui-state-stage>\.empty-conversation\{padding:16px\}/);
-  assert.match(styleCss, /\.initial-loading::before\{content:"";display:block;flex:4 0 0\}/);
-  assert.match(styleCss, /\.initial-loading::after\{content:"";display:block;flex:6 0 0\}/);
-  assert.match(styleCss, /\.workspace-reader-empty::before\{content:"";display:block;flex:4 0 0\}/);
-  assert.match(styleCss, /\.workspace-reader-empty::after\{content:"";display:block;flex:6 0 0\}/);
-  assert.match(styleCss, /\.file-unavailable-preview::before\{content:"";display:block;flex:4 0 0\}/);
-  assert.match(styleCss, /\.file-unavailable-preview::after\{content:"";display:block;flex:6 0 0\}/);
-  assert.doesNotMatch(styleCss, /\.file-unavailable-preview\{[^}]*justify-content:center/,
-    "不可预览缺省态应改为 4:6 伪元素弹簧，不再使用 50/50 justify-content:center");
+  assert.equal(styleSheet.hasDeclaration(".scheduled-list-view", "flex", "1 0 auto"), true);
+  assert.equal(styleSheet.hasDeclaration(".scheduled-list-host", "display", "flex"), true);
+  assert.equal(styleSheet.hasDeclaration(".scheduled-list-host", "flex-direction", "column"), true);
+  assert.equal(styleSheet.hasDeclaration(".scheduled-list-host", "flex", "1 0 auto"), true);
+  assert.equal(styleSheet.hasDeclaration(".scheduled-list.ui-state-stage", "flex", "1 0 auto"), true);
+  assert.equal(styleSheet.hasDeclaration(".messages.ui-state-stage > .welcome", "margin", "0 auto"), true);
+  assert.equal(styleSheet.hasDeclaration(".messages.ui-state-stage > .empty-conversation", "padding", "16px"), true);
+  for (const baseSel of [".initial-loading", ".workspace-reader-empty", ".file-unavailable-preview"]) {
+    const before = styleSheet.getDeclarations(`${baseSel}::before`);
+    assert.equal(before.get("content"), "\"\"");
+    assert.equal(before.get("display"), "block");
+    assert.equal(before.get("flex"), "4 0 0");
+    const after = styleSheet.getDeclarations(`${baseSel}::after`);
+    assert.equal(after.get("content"), "\"\"");
+    assert.equal(after.get("display"), "block");
+    assert.equal(after.get("flex"), "6 0 0");
+  }
+  assert.equal(
+    styleSheet.hasAnyDeclaration(".file-unavailable-preview", "justify-content", "center"),
+    false,
+    "不可预览缺省态应改为 4:6 伪元素弹簧，不再使用 50/50 justify-content:center"
+  );
 
   assert.match(historyViewJs, /export function syncMessagesEmptyState\(root\)/);
   assert.match(historyViewJs, /reconcileChildren\(root, children\);\s*if \(typeof syncMessagesEmptyState === "function"\) syncMessagesEmptyState\(root\);/);
@@ -2266,8 +2638,7 @@ test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式
 
 
 test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms 关闭淡出且逻辑立即关闭", async () => {
-  const [styleCss, menuPartsJs, popupJs, datetimeJs, approvalDeckJs, instanceApiJs, sessionMenuJs, sessionComposerJs, sessionMenuControllerJs, modalDialogTsx, dialogJs, attachmentsJs, scheduledJs, mobileScreenJs] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
+  const [menuPartsJs, popupJs, datetimeJs, approvalDeckJs, instanceApiJs, sessionMenuJs, sessionComposerJs, sessionMenuControllerJs, modalDialogTsx, dialogJs, attachmentsJs, scheduledJs, mobileScreenJs] = await Promise.all([
     readFile(new URL("../../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/datetime.js", import.meta.url), "utf8"),
@@ -2282,29 +2653,101 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
     readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8"),
   ]);
+  const styleSheet = loadHarnessCss();
 
-  const popupBlock = styleCss.match(
-    /\/\*\s*@harness-shared-ui:start\s+popup-menu\s*\*\/([\s\S]*?)\/\*\s*@harness-shared-ui:end\s+popup-menu\s*\*\//
-  );
-  const keyframesBlock = styleCss.match(
-    /\/\*\s*@harness-shared-ui:start\s+keyframes\s*\*\/([\s\S]*?)\/\*\s*@harness-shared-ui:end\s+keyframes\s*\*\//
-  );
-  assert.ok(popupBlock, "style.css 必须包含 @harness-shared-ui popup-menu 区块");
-  assert.ok(keyframesBlock, "style.css 必须包含 @harness-shared-ui keyframes 区块");
+  const popupBlock = styleSheet.getSharedUiBlock("popup-menu");
+  const keyframesBlock = styleSheet.getSharedUiBlock("keyframes");
+  assert.ok(popupBlock, "必须包含 @harness-shared-ui popup-menu 区块");
+  assert.ok(keyframesBlock, "必须包含 @harness-shared-ui keyframes 区块");
 
-  assert.match(popupBlock[1], /--duration-menu-exit:120ms/, "共享弹窗变量必须定义 --duration-menu-exit:120ms");
-  assert.match(popupBlock[1], /\.ui-menu-closing\.ui-menu-closing\[data-menu-closing=true\]\{animation:menu-fade-out var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\) forwards;pointer-events:none\}/);
-  assert.doesNotMatch(styleCss, /popup-appear/, "所有菜单与日期时间浮层打开须立即显示，不得保留 popup-appear 渐显动画");
-  assert.match(keyframesBlock[1], /@keyframes menu-fade-out\{from\{opacity:1;scale:1;translate:0 0\}to\{opacity:0;scale:var\(--motion-scale-from,\.96\);translate:0 var\(--menu-exit-shift,-4px\)\}\}/);
-  assert.match(styleCss, /\.composer-popover\.ui-menu,\.session-related-menu-context,\.instance-api-model-menu\{opacity:1;scale:1;translate:0 0;transition:none\}/,
-    "复用类菜单打开态必须禁用 transition，避免关闭中途快速重开反向淡入");
-  assert.match(styleCss, /\.session-related-menu-layer\{opacity:1;transition:none\}/);
-  assert.match(styleCss, /\.composer-popover\.ui-menu\[hidden\],\.session-related-menu-context\[hidden\],\.instance-api-model-menu\[hidden\]\{opacity:0;scale:var\(--motion-scale-from,\.96\);translate:0 var\(--menu-exit-shift,-4px\);pointer-events:none;transition:opacity var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),scale var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),translate var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),display var\(--duration-menu-exit,120ms\) allow-discrete,overlay var\(--duration-menu-exit,120ms\) allow-discrete\}/);
-  assert.match(styleCss, /\.session-related-menu-layer\[hidden\]\{opacity:0;pointer-events:none;transition:opacity var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),display var\(--duration-menu-exit,120ms\) allow-discrete,overlay var\(--duration-menu-exit,120ms\) allow-discrete\}/);
-  assert.match(styleCss, /\.session-related-menu-layer\[hidden\]>\.session-related-menu:not\(\.session-related-menu-context\)\{scale:var\(--motion-scale-from,\.96\);translate:0 var\(--menu-exit-shift,-4px\);transition:scale var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),translate var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\)\}/);
-  assert.match(styleCss, /\.session-related-menu-suspended,\.ui-menu-no-exit,\.session-related-menu-suspended>\.session-related-menu,\.ui-menu-no-exit>\.session-related-menu\{transition:none!important\}/);
-  assert.match(styleCss, /\.session-related-menu-layer\.session-menu-pinned:not\(\[hidden\]\)>\.session-related-menu:not\(\[hidden\]\)\{pointer-events:auto\}/,
-    "固定会话菜单的 pointer-events:auto 必须限定在 :not([hidden])，防止关闭 120ms 淡出期间拦截点击");
+  assert.equal(popupBlock.getDeclarationValue(":root", "--duration-menu-exit"), "120ms",
+    "共享弹窗变量必须定义 --duration-menu-exit:120ms");
+  const closingDecls = popupBlock.getDeclarations(".ui-menu-closing.ui-menu-closing[data-menu-closing=true]");
+  assert.equal(
+    compactCssValue(closingDecls.get("animation")),
+    "menu-fade-out var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)) forwards"
+  );
+  assert.equal(closingDecls.get("pointer-events"), "none");
+  assert.equal(
+    styleSheet.getKeyframes(/popup-appear/).length,
+    0,
+    "所有菜单与日期时间浮层打开须立即显示，不得保留 popup-appear 渐显动画"
+  );
+  assert.equal(
+    styleSheet.allRules.some(rule => rule.declarations.some(d => d.value.includes("popup-appear"))),
+    false,
+    "任何样式规则均不得引用 popup-appear 动画"
+  );
+
+  const menuFadeOutKfs = keyframesBlock.getKeyframes("menu-fade-out");
+  assert.ok(menuFadeOutKfs.length > 0, "@harness-shared-ui keyframes 区块应定义 @keyframes menu-fade-out");
+  const fromStep = menuFadeOutKfs[0].steps.find(step => step.keys.includes("from"));
+  const toStep = menuFadeOutKfs[0].steps.find(step => step.keys.includes("to"));
+  assert.ok(fromStep && toStep, "@keyframes menu-fade-out 应包含 from/to 关键帧");
+  const stepToMap = step => new Map(step.declarations.map(d => [d.prop, compactCssValue(d.value)]));
+  const fromMap = stepToMap(fromStep);
+  const toMap = stepToMap(toStep);
+  assert.equal(fromMap.get("opacity"), "1");
+  assert.equal(fromMap.get("scale"), "1");
+  assert.equal(fromMap.get("translate"), "0 0");
+  assert.equal(toMap.get("opacity"), "0");
+  assert.equal(toMap.get("scale"), "var(--motion-scale-from,0.96)");
+  assert.equal(toMap.get("translate"), "0 var(--menu-exit-shift,-4px)");
+
+  for (const sel of [".composer-popover.ui-menu", ".session-related-menu-context", ".instance-api-model-menu"]) {
+    const decls = styleSheet.getDeclarations(sel, { media: null });
+    assert.equal(decls.get("opacity"), "1");
+    assert.equal(decls.get("scale"), "1");
+    assert.equal(decls.get("translate"), "0 0");
+    assert.equal(decls.get("transition"), "none", "复用类菜单打开态必须禁用 transition，避免关闭中途快速重开反向淡入");
+  }
+  assert.equal(styleSheet.hasDeclaration(".session-related-menu-layer", "opacity", "1", { media: null }), true);
+  assert.equal(styleSheet.hasDeclaration(".session-related-menu-layer", "transition", "none", { media: null }), true);
+
+  const expectedHiddenPopoverTransition =
+    "opacity var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),scale var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),translate var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),display var(--duration-menu-exit,120ms) allow-discrete,overlay var(--duration-menu-exit,120ms) allow-discrete";
+  for (const sel of [".composer-popover.ui-menu[hidden]", ".session-related-menu-context[hidden]", ".instance-api-model-menu[hidden]"]) {
+    const decls = styleSheet.getDeclarations(sel, { media: null });
+    assert.equal(decls.get("opacity"), "0");
+    assert.equal(compactCssValue(decls.get("scale")), "var(--motion-scale-from,0.96)");
+    assert.equal(compactCssValue(decls.get("translate")), "0 var(--menu-exit-shift,-4px)");
+    assert.equal(decls.get("pointer-events"), "none");
+    assert.equal(compactCssValue(decls.get("transition")), expectedHiddenPopoverTransition);
+  }
+  const hiddenLayerDecls = styleSheet.getDeclarations(".session-related-menu-layer[hidden]", { media: null });
+  assert.equal(hiddenLayerDecls.get("opacity"), "0");
+  assert.equal(hiddenLayerDecls.get("pointer-events"), "none");
+  assert.equal(
+    compactCssValue(hiddenLayerDecls.get("transition")),
+    "opacity var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),display var(--duration-menu-exit,120ms) allow-discrete,overlay var(--duration-menu-exit,120ms) allow-discrete"
+  );
+  const hiddenLayerMenuDecls = styleSheet.getDeclarations(
+    ".session-related-menu-layer[hidden] > .session-related-menu:not(.session-related-menu-context)",
+    { media: null }
+  );
+  assert.equal(compactCssValue(hiddenLayerMenuDecls.get("scale")), "var(--motion-scale-from,0.96)");
+  assert.equal(compactCssValue(hiddenLayerMenuDecls.get("translate")), "0 var(--menu-exit-shift,-4px)");
+  assert.equal(
+    compactCssValue(hiddenLayerMenuDecls.get("transition")),
+    "scale var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),translate var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1))"
+  );
+  for (const sel of [
+    ".session-related-menu-suspended",
+    ".ui-menu-no-exit",
+    ".session-related-menu-suspended > .session-related-menu",
+    ".ui-menu-no-exit > .session-related-menu",
+  ]) {
+    assert.equal(
+      styleSheet.hasDeclaration(sel, "transition", "none", { important: true }),
+      true,
+      `${sel} 须通过 transition:none !important 跳过退场动画`
+    );
+  }
+  assert.equal(
+    styleSheet.hasDeclaration(".session-related-menu-layer.session-menu-pinned:not([hidden]) > .session-related-menu:not([hidden])", "pointer-events", "auto"),
+    true,
+    "固定会话菜单的 pointer-events:auto 必须限定在 :not([hidden])，防止关闭 120ms 淡出期间拦截点击"
+  );
 
   assert.match(menuPartsJs, /export const MENU_EXIT_DURATION_MS = 120;/);
   assert.match(menuPartsJs, /export function dismissMenuNode\(/);
@@ -2339,11 +2782,11 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
 
 
 test("子智能体内置图标扩展为 12 套独立几何 SVG 与 12 色变体，同名映射稳定且新增色在浅深背景满足非文本 3:1", async () => {
-  const [{ appearanceContrastRatio }, subagentSource, styleCss] = await Promise.all([
+  const [{ appearanceContrastRatio }, subagentSource] = await Promise.all([
     import("../../assets/harness/features/appearance/theme.js"),
     readFile(new URL("../../assets/harness/features/messages/subagents.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
+  const styleSheet = loadHarnessCss();
   const makeIconNode = (tag, className = "") => ({
     tagName: tag.toUpperCase(),
     className,
@@ -2375,10 +2818,9 @@ test("子智能体内置图标扩展为 12 套独立几何 SVG 与 12 色变体�
   assert.equal(repeatA.innerHTML, repeatB.innerHTML, "同名子智能体渲染的 SVG 应完全一致");
 
   for (let variant = 0; variant < 12; variant += 1) {
-    const match = styleCss.match(new RegExp(`\\.subagent-icon\\[data-variant="${variant}"\\]\\{color:(#[0-9a-f]{6})\\}`, "i"));
-    assert.ok(match, `style.css 应定义 .subagent-icon[data-variant="${variant}"] 配色`);
+    const hex = styleSheet.getDeclarationValue(`.subagent-icon[data-variant="${variant}"]`, "color");
+    assert.ok(typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex), `应定义 .subagent-icon[data-variant="${variant}"] 六位十六进制配色`);
     if (variant >= 6) {
-      const hex = match[1];
       assert.ok(appearanceContrastRatio(hex, "#f5f5f5") >= 3, `新增子智能体色 variant=${variant} (${hex}) 在浅色侧栏上应 >= 3:1`);
       assert.ok(appearanceContrastRatio(hex, "#222222") >= 3, `新增子智能体色 variant=${variant} (${hex}) 在深色背景上应 >= 3:1`);
     }

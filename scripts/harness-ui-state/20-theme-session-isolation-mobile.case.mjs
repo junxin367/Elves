@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { loadHarnessAppSource } from "../harness-source.mjs";
 import {
   currentModelCatalogCacheVersion,
@@ -510,7 +511,6 @@ test("browserAppearance 传入 Android 内置浏览器时按背景色预乘合�
 
 test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定“不在项目中工作”、不计入搜索门槛、搜索回车选中首个命中项且单行省略不换行", async () => {
   const scheduledSrc = remoteSource.moduleText("features/scheduled-tasks.js");
-  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
 
   // 1) scheduledProjectOptions 与触发器契约
   const projects = [
@@ -779,13 +779,26 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
   );
 
   // 3) 样式契约：顶部固定分隔线 + 单行超出隐藏不换行
-  assert.match(styleCss, /\.ui-popup \.popup-list\.has-header,\.ui-popup \.popup-list\.has-footer\{display:flex;flex-direction:column;overflow:hidden\}/);
-  assert.match(styleCss, /\.ui-popup \.popup-option-header,\.ui-popup \.popup-option-footer\{flex-shrink:0\}/);
-  assert.match(styleCss, /\.project-picker-popup \.popup-option-header\{margin-bottom:4px;border-bottom:1px solid var\(--line\)\}/);
-  assert.match(
-    styleCss,
-    /\.project-picker-popup \.popup-option-label>\.menu-item-name,\.project-picker-popup \.popup-option-label>\.menu-description\{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\}/
-  );
+  const sheet = loadHarnessCss();
+  for (const sel of [".ui-popup .popup-list.has-header", ".ui-popup .popup-list.has-footer"]) {
+    assert.equal(sheet.hasDeclaration(sel, "display", "flex"), true);
+    assert.equal(sheet.hasDeclaration(sel, "flex-direction", "column"), true);
+    assert.equal(sheet.hasDeclaration(sel, "overflow", "hidden"), true);
+  }
+  assert.equal(sheet.hasDeclaration(".ui-popup .popup-option-header", "flex-shrink", "0"), true);
+  assert.equal(sheet.hasDeclaration(".ui-popup .popup-option-footer", "flex-shrink", "0"), true);
+  assert.equal(sheet.hasDeclaration(".project-picker-popup .popup-option-header", "margin-bottom", "4px"), true);
+  assert.equal(sheet.hasDeclaration(".project-picker-popup .popup-option-header", "border-bottom", "1px solid var(--line)"), true);
+  for (const sel of [
+    ".project-picker-popup .popup-option-label > .menu-item-name",
+    ".project-picker-popup .popup-option-label > .menu-description",
+  ]) {
+    assert.equal(sheet.hasDeclaration(sel, "display", "block"), true);
+    assert.equal(sheet.hasDeclaration(sel, "min-width", "0"), true);
+    assert.equal(sheet.hasDeclaration(sel, "overflow", "hidden"), true);
+    assert.equal(sheet.hasDeclaration(sel, "text-overflow", "ellipsis"), true);
+    assert.equal(sheet.hasDeclaration(sel, "white-space", "nowrap"), true);
+  }
 });
 
 
@@ -1294,7 +1307,7 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
     "contain 模式上下留边区显示深色底色时，顶/底必须按真实底色保持浅色图标");
 
   // 4. CSS 与 MainActivity 原生静态契约：主程序全屏透明沉浸，内置浏览器保持原有实色
-  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
+  const sheet = loadHarnessCss();
   const mainActivity = await readFile(
     new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url),
     "utf8"
@@ -1303,29 +1316,49 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
     new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserActivity.java", import.meta.url),
     "utf8"
   );
-  assert.match(styleCss, /--safe-area-top:var\(--android-safe-top,env\(safe-area-inset-top,0px\)\)/);
-  assert.match(styleCss, /\.conversation-header\{[^}]*var\(--safe-area-top\)/);
-  assert.match(styleCss, /\.sidebar\{[^}]*var\(--safe-area-top\)/);
+  assert.equal(
+    sheet.hasDeclaration(":root", "--safe-area-top", /^var\(--android-safe-top,\s*env\(safe-area-inset-top,\s*0px\)\)$/),
+    true
+  );
+  assert.ok(sheet.getDeclarationEntries(".conversation-header").some(d => d.value.includes("var(--safe-area-top)")));
+  assert.ok(sheet.getDeclarationEntries(".sidebar").some(d => d.value.includes("var(--safe-area-top)")));
   // 防级联覆盖回归：后续所有会重写 .conversation-header / .sidebar 顶部内边距或最小高度的规则均必须保留 --safe-area-top，
   // 且顶部栏须配置半透明背景色与背景模糊。
-  const headerMatches = [...styleCss.matchAll(/\.conversation-header\{([^}]*)\}/g)].map(m => m[1]);
-  assert.ok(headerMatches.length >= 2);
-  const lastHeaderPaddingRule = headerMatches.filter(body => /(?:^|;)padding(?:-top|-block)?:/.test(body)).at(-1);
-  const lastHeaderMinHeightRule = headerMatches.filter(body => /(?:^|;)min-height:/.test(body)).at(-1);
-  assert.match(lastHeaderPaddingRule || "", /var\(--safe-area-top\)/,
-    "最终生效的 .conversation-header 顶部内边距必须保留 var(--safe-area-top)，不得被后续 padding-block 覆盖");
-  assert.match(lastHeaderMinHeightRule || "", /var\(--safe-area-top\)/,
-    "最终生效的 .conversation-header min-height 必须保留 var(--safe-area-top)");
-  assert.doesNotMatch(styleCss, /\.conversation-header,\.session-tools-heading\{[^}]*padding-block:/,
-    ".conversation-header 不得与 .session-tools-heading 共享不含 --safe-area-top 的 padding-block 规则");
-  assert.match(styleCss, /\.conversation-header\{[^}]*background:color-mix\(in srgb,var\(--bg\) 72%,transparent\)/,
-    "顶部栏背景色须增加透明度");
-  const sidebarPaddingRules = [...styleCss.matchAll(/\.sidebar\{([^}]*)\}/g)]
-    .map(m => m[1])
-    .filter(body => /(?:^|;)padding(?:-top|-block)?:/.test(body));
-  assert.match(sidebarPaddingRules.at(-1) || "", /var\(--safe-area-top\)/,
-    "最终生效的 .sidebar 顶部内边距必须保留 var(--safe-area-top)");
-  assert.match(styleCss, /\.composer-area\{padding-top:4px;padding-bottom:calc\(20px \+ var\(--safe-area-bottom\)\)\}/);
+  const isTopPaddingProp = prop => prop === "padding" || prop === "padding-top" || prop === "padding-block" || prop === "padding-block-start";
+  const headerRules = sheet.findRules(".conversation-header");
+  assert.ok(headerRules.length >= 2);
+  const lastHeaderPaddingRule = headerRules.filter(r => r.declarations.some(d => isTopPaddingProp(d.prop))).at(-1);
+  const lastHeaderMinHeightRule = headerRules.filter(r => r.declarations.some(d => d.prop === "min-height")).at(-1);
+  assert.ok(
+    lastHeaderPaddingRule?.declarations.filter(d => isTopPaddingProp(d.prop)).at(-1)?.value.includes("var(--safe-area-top)"),
+    "最终生效的 .conversation-header 顶部内边距必须保留 var(--safe-area-top)，不得被后续 padding-block 覆盖"
+  );
+  assert.ok(
+    lastHeaderMinHeightRule?.declarations.filter(d => d.prop === "min-height").at(-1)?.value.includes("var(--safe-area-top)"),
+    "最终生效的 .conversation-header min-height 必须保留 var(--safe-area-top)"
+  );
+  const sharedHeaderPaddingBlock = sheet.findRules(".conversation-header").some(
+    rule => rule.normalizedSelectors.includes(".session-tools-heading")
+      && rule.declarations.some(d => d.prop === "padding-block")
+  );
+  assert.equal(
+    sharedHeaderPaddingBlock,
+    false,
+    ".conversation-header 不得与 .session-tools-heading 共享不含 --safe-area-top 的 padding-block 规则"
+  );
+  assert.equal(
+    sheet.hasDeclaration(".conversation-header", "background", /^color-mix\(in srgb,\s*var\(--bg\) 72%,\s*transparent\)$/),
+    true,
+    "顶部栏背景色须增加透明度"
+  );
+  const sidebarPaddingRules = sheet.findRules(".sidebar")
+    .filter(r => r.declarations.some(d => isTopPaddingProp(d.prop)));
+  assert.ok(
+    sidebarPaddingRules.at(-1)?.declarations.filter(d => isTopPaddingProp(d.prop)).at(-1)?.value.includes("var(--safe-area-top)"),
+    "最终生效的 .sidebar 顶部内边距必须保留 var(--safe-area-top)"
+  );
+  assert.equal(sheet.hasDeclaration(".composer-area", "padding-top", "4px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".composer-area", "padding-bottom", "calc(20px + var(--safe-area-bottom))", { media: null }), true);
   assert.match(mainActivity, /setDecorFitsSystemWindows\(false\)/);
   assert.match(mainActivity, /edgeToEdge \? Color\.TRANSPARENT : background/);
   assert.match(mainActivity, /"systemBarsVersion", 2/);
@@ -3130,13 +3163,27 @@ test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四�
   );
 
   // 3) CSS 契约：.user-file-attachments 独立单行横向滚动，.message-file-attachment 桌面 200px / 手机 168px 允许窄屏省略收缩，且不覆写彩色格式图标
-  const styleCss = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(styleCss, /\.user-attachments\{display:flex;justify-content:flex-start;align-items:flex-start;/);
-  assert.match(styleCss, /\.user-file-attachments\{display:flex;justify-content:flex-start;align-items:center;flex-wrap:nowrap;gap:6px;max-width:100%;min-width:0;overflow-x:auto;overflow-y:hidden;/);
-  assert.match(styleCss, /\.user-file-attachments>\.message-file-attachment\{flex:0 0 auto\}/);
-  assert.match(styleCss, /\.message-file-attachment\{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:min\(100%,200px\);/);
-  assert.match(styleCss, /\.message-file-attachment>\.ui-icon:not\(\.workspace-file-icon\)\{color:var\(--muted\)\}/);
-  assert.match(styleCss, /@media\(max-width:760px\)\{[\s\S]*?\.message-file-attachment\{max-width:min\(100%,168px\)\}/);
+  const sheet = loadHarnessCss();
+  assert.equal(sheet.hasDeclaration(".user-attachments", "display", "flex"), true);
+  assert.equal(sheet.hasDeclaration(".user-attachments", "justify-content", "flex-start"), true);
+  assert.equal(sheet.hasDeclaration(".user-attachments", "align-items", "flex-start"), true);
+  assert.equal(sheet.hasDeclaration(".user-file-attachments", "display", "flex"), true);
+  assert.equal(sheet.hasDeclaration(".user-file-attachments", "justify-content", "flex-start"), true);
+  assert.equal(sheet.hasDeclaration(".user-file-attachments", "align-items", "center"), true);
+  assert.equal(sheet.hasDeclaration(".user-file-attachments", "flex-wrap", "nowrap"), true);
+  assert.equal(sheet.hasDeclaration(".user-file-attachments", "gap", "6px"), true);
+  assert.equal(sheet.hasDeclaration(".user-file-attachments", "max-width", "100%"), true);
+  assert.equal(sheet.hasDeclaration(".user-file-attachments", "min-width", "0"), true);
+  assert.equal(sheet.hasDeclaration(".user-file-attachments", "overflow-x", "auto"), true);
+  assert.equal(sheet.hasDeclaration(".user-file-attachments", "overflow-y", "hidden"), true);
+  assert.equal(sheet.hasDeclaration(".user-file-attachments > .message-file-attachment", "flex", "0 0 auto"), true);
+  assert.equal(sheet.hasDeclaration(".message-file-attachment", "display", "inline-flex", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-file-attachment", "align-items", "center", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-file-attachment", "gap", "6px", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-file-attachment", "min-width", "0", { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-file-attachment", "max-width", /^min\(100%,\s*200px\)$/, { media: null }), true);
+  assert.equal(sheet.hasDeclaration(".message-file-attachment > .ui-icon:not(.workspace-file-icon)", "color", "var(--muted)"), true);
+  assert.equal(sheet.hasDeclaration(".message-file-attachment", "max-width", /^min\(100%,\s*168px\)$/, { media: "max-width: 760px" }), true);
 
   // 4) 文件与文件夹附件图标按格式对齐 ui/file-icons.js（.mp4 / .wav / .xlsx / 文件夹）
   const attachmentsMod = await import("../../assets/harness/attachments.js");
@@ -3174,8 +3221,8 @@ test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四�
 
 
 test("手机端进入设置页与返回过渡期间底层原页面保持可见、叠层顺序正确且背景图不透字", async () => {
-  const [styleCss, applySrc, dialogSrc, loginSrc, source] = await Promise.all([
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
+  const sheet = loadHarnessCss();
+  const [applySrc, dialogSrc, loginSrc, source] = await Promise.all([
     readFile(new URL("../../assets/harness/features/appearance/apply.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/session/login.js", import.meta.url), "utf8"),
@@ -3183,12 +3230,20 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
   ]);
 
   // 1) CSS 网格叠放、层级高于侧栏且低于浮层菜单、背景图不透明阻隔与镜像层契约
-  assert.match(styleCss, /\.remote-shell\[data-mobile-navigation=true\]>\.workspace\{grid-column:1;grid-row:1\}/);
-  assert.match(styleCss, /\.remote-shell\[data-mobile-navigation=true\]>:is\(\.scheduled-workspace,\.remote-access-workspace,\.appearance-screen\)\{grid-column:1;grid-row:1\}/);
-  assert.match(styleCss, /\.appearance-screen\[data-settings-mobile=true\]\{position:relative;z-index:calc\(var\(--layer-sidebar,20\) \+ 10\);isolation:isolate\}/);
-  assert.match(styleCss, /\.appearance-login-screen\[data-settings-mobile=true\]\{position:fixed;inset:0;width:100%;height:100dvh\}/);
-  assert.match(styleCss, /:root\[data-has-background=true\] \.appearance-screen\[data-settings-mobile=true\]\{background:var\(--bg\)\}/);
-  assert.match(styleCss, /:root\[data-has-background=true\] \.appearance-screen\[data-settings-mobile=true\]>\.remote-background-layer\{display:block\}/);
+  assert.equal(sheet.hasDeclaration(".remote-shell[data-mobile-navigation=true] > .workspace", "grid-column", "1"), true);
+  assert.equal(sheet.hasDeclaration(".remote-shell[data-mobile-navigation=true] > .workspace", "grid-row", "1"), true);
+  const mobileWorkspaceSel = ".remote-shell[data-mobile-navigation=true] > :is(.scheduled-workspace, .remote-access-workspace, .appearance-screen)";
+  assert.equal(sheet.hasDeclaration(mobileWorkspaceSel, "grid-column", "1"), true);
+  assert.equal(sheet.hasDeclaration(mobileWorkspaceSel, "grid-row", "1"), true);
+  assert.equal(sheet.hasDeclaration(".appearance-screen[data-settings-mobile=true]", "position", "relative"), true);
+  assert.equal(sheet.hasDeclaration(".appearance-screen[data-settings-mobile=true]", "z-index", /^calc\(var\(--layer-sidebar,\s*20\) \+ 10\)$/), true);
+  assert.equal(sheet.hasDeclaration(".appearance-screen[data-settings-mobile=true]", "isolation", "isolate"), true);
+  assert.equal(sheet.hasDeclaration(".appearance-login-screen[data-settings-mobile=true]", "position", "fixed"), true);
+  assert.equal(sheet.hasDeclaration(".appearance-login-screen[data-settings-mobile=true]", "inset", "0"), true);
+  assert.equal(sheet.hasDeclaration(".appearance-login-screen[data-settings-mobile=true]", "width", "100%"), true);
+  assert.equal(sheet.hasDeclaration(".appearance-login-screen[data-settings-mobile=true]", "height", "100dvh"), true);
+  assert.equal(sheet.hasDeclaration(":root[data-has-background=true] .appearance-screen[data-settings-mobile=true]", "background", "var(--bg)"), true);
+  assert.equal(sheet.hasDeclaration(":root[data-has-background=true] .appearance-screen[data-settings-mobile=true] > .remote-background-layer", "display", "block"), true);
   assert.match(applySrc, /\.appearance-screen/);
   assert.match(dialogSrc, /onBeforeBack\?\.\(\);[\s\S]*?screen\.dataset\.settingsLeaving = "true";/);
   assert.match(dialogSrc, /renderPwaCacheState\(\);\s*\n\s*\/\/[^\n]*\n\s*syncRemoteBackground\(\);/);

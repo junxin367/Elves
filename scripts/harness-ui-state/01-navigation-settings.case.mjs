@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { loadHarnessAppSource } from "../harness-source.mjs";
 import { createSidebarPreferenceStore } from "../../assets/harness/recovery-store.js";
 import { localFileReference } from "../../assets/harness/file-reference.js";
@@ -128,8 +129,8 @@ test("会话命名设置方案 A 仅保留自动更新命名开关与精简说�
   assert.match(allText, /命名更新/);
   assert.match(allText, /主任务切换后自动更新，手动命名保持原名/);
   assert.doesNotMatch(allText, /后续标题更新|自动更新标题|检查条件|触发阈值|满足任一条件时检查|新增用户消息|新增用户文字|主题未变|压缩后|保留原标题/);
-  const styleCss = await readFile("assets/harness/style.css", "utf8");
-  assert.doesNotMatch(styleCss, /\.conversation-naming-thresholds-row/, "旧触发阈值样式应已清理");
+  const sheet = loadHarnessCss();
+  assert.equal(sheet.findRules(/\.conversation-naming-thresholds-row/).length, 0, "旧触发阈值样式应已清理");
   mounted.dispose();
 });
 
@@ -907,21 +908,45 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），不展示
   assert.equal(agyUnsupportedFixture.context.controls.size, 0);
 
   // 设置卡片单行基线与只读值样式：与 36px Select/Button 严格等高（含底边 61px / 无底边 60px），切换实例不跳动。
-  const style = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(
-    style,
-    /\.appearance-card \.appearance-field\{min-height:calc\(var\(--settings-control-height,36px\) \+ 25px\);/,
-    "设置卡片普通行最小高度应与 36px 控件高度及 1px 底边联动（61px）"
+  const sheet = loadHarnessCss();
+  assert.ok(
+    sheet.hasDeclaration(
+      ".appearance-card .appearance-field",
+      "min-height",
+      /^calc\(var\(--settings-control-height,\s*36px\)\s*\+\s*25px\)$/,
+      { media: null },
+    ),
+    "设置卡片普通行最小高度应与 36px 控件高度及 1px 底边联动（61px）",
   );
-  assert.match(
-    style,
-    /\.appearance-card>\.appearance-field:last-child,\.appearance-card #appearance-auto-light-setting \.appearance-field\{border-bottom:0;min-height:calc\(var\(--settings-control-height,36px\) \+ 24px\)\}/,
-    "设置卡片无底边末行最小高度应减去 1px 底边（60px），与带 36px 控件末行完全等高"
-  );
-  assert.match(
-    style,
-    /\.instance-setting-readonly-value\{[^}]*min-height:var\(--settings-control-height,36px\);[^}]*font-size:var\(--control-font-size-md\);/,
-    "只读描述项右侧文本应对齐 36px 控件高度与标准控件字号"
+  for (const selector of [
+    ".appearance-card > .appearance-field:last-child",
+    ".appearance-card #appearance-auto-light-setting .appearance-field",
+  ]) {
+    assert.ok(
+      sheet.hasDeclaration(selector, "border-bottom", "0", { media: null })
+        && sheet.hasDeclaration(
+          selector,
+          "min-height",
+          /^calc\(var\(--settings-control-height,\s*36px\)\s*\+\s*24px\)$/,
+          { media: null },
+        ),
+      "设置卡片无底边末行最小高度应减去 1px 底边（60px），与带 36px 控件末行完全等高",
+    );
+  }
+  assert.ok(
+    sheet.hasDeclaration(
+      ".instance-setting-readonly-value",
+      "min-height",
+      /^var\(--settings-control-height,\s*36px\)$/,
+      { media: null },
+    )
+      && sheet.hasDeclaration(
+        ".instance-setting-readonly-value",
+        "font-size",
+        "var(--control-font-size-md)",
+        { media: null },
+      ),
+    "只读描述项右侧文本应对齐 36px 控件高度与标准控件字号",
   );
 
   // 三端（Codex / Claude / Antigravity）未设置上下文大小时，输入框一律保持留空并显示「原生默认」占位符，左侧显示「原生默认（随模型）」。
@@ -961,12 +986,12 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
   assert.match(permFooter.children[1].children[1].className, /\bui-button--primary\b/);
 
   // 2) 自定义指令、会话命名、会话实例与样式契约：全部采用卡片外 .settings-page-footer，重读统一 secondary，API 底栏间距 12px。
-  const [dialogJs, namingJs, instanceJs, styleCss] = await Promise.all([
+  const [dialogJs, namingJs, instanceJs] = await Promise.all([
     readFile(new URL("../../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
+  const sheet = loadHarnessCss();
   assert.match(
     dialogJs,
     /<\/textarea>\s*<\/div>[\s\S]*?<div class="settings-page-footer instruction-footer">[\s\S]*?id="instruction-reload" class="ui-button ui-button--secondary ui-button--md"[^>]*>重新读取<\/button><button id="instruction-save"[^>]*>保存<\/button>/,
@@ -982,41 +1007,58 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
     /const reload = createButton\(\{[^}]*label: "重新读取"[^}]*variant: "secondary"[\s\S]*?const footer = element\("div", "settings-page-footer instance-settings-footer"\);/,
     "会话实例/扩展页重读按钮应统一为 secondary 并置于卡片外 .settings-page-footer"
   );
-  const textareaHoverIdx = styleCss.indexOf(".ui-textarea:hover:not(:disabled,:focus){");
-  const instructionHoverRule = /#appearance-instructions-page \.instruction-content:hover:not\(:disabled,:focus\)\{\s*background:var\(--composer-bg,var\(--bg\)\)\s*\}/;
-  assert.match(styleCss, instructionHoverRule, "自定义指令编辑区 hover 时应保持原背景色不高亮");
+  // 通过结构化 rule.order 校验级联顺序，免疫多文件拆分与 @layer 包裹。
+  const textareaHoverRules = sheet.findRules(".ui-textarea:hover:not(:disabled,:focus)");
+  const instructionHoverBgRule = sheet
+    .findRules("#appearance-instructions-page .instruction-content:hover:not(:disabled,:focus)")
+    .find(rule =>
+      rule.declarations.some(decl => decl.prop === "background" && /^var\(--composer-bg,\s*var\(--bg\)\)$/.test(decl.value)),
+    );
+  assert.ok(instructionHoverBgRule, "自定义指令编辑区 hover 时应保持原背景色不高亮");
   assert.ok(
-    textareaHoverIdx >= 0 && styleCss.search(instructionHoverRule) > textareaHoverIdx,
-    "自定义指令编辑区去 hover 规则须位于 .ui-textarea:hover 之后并以 ID 特指度稳定覆盖"
+    textareaHoverRules.length > 0 && instructionHoverBgRule.order > textareaHoverRules.at(-1).order,
+    "自定义指令编辑区去 hover 规则须位于 .ui-textarea:hover 之后并以 ID 特指度稳定覆盖",
   );
-  assert.doesNotMatch(
-    styleCss,
-    /\.settings-prompt-dialog\s+\.instruction-content:hover/,
-    "自定义指令去 hover 规则不得误伤独立提示词弹窗编辑器"
+  assert.equal(
+    sheet.findRules(/\.settings-prompt-dialog\s+\.instruction-content:hover/).length,
+    0,
+    "自定义指令去 hover 规则不得误伤独立提示词弹窗编辑器",
   );
-  assert.match(
-    styleCss,
-    /\.settings-page-footer\{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;/,
-    "统一底栏应采用左状态右按钮同行顶对齐排布与 12px 间距，多行报错不漂移右侧按钮"
+  assert.ok(
+    sheet.hasDeclaration(".settings-page-footer", "display", "flex", { media: null })
+      && sheet.hasDeclaration(".settings-page-footer", "align-items", "flex-start", { media: null })
+      && sheet.hasDeclaration(".settings-page-footer", "justify-content", "space-between", { media: null })
+      && sheet.hasDeclaration(".settings-page-footer", "gap", "12px", { media: null }),
+    "统一底栏应采用左状态右按钮同行顶对齐排布与 12px 间距，多行报错不漂移右侧按钮",
   );
-  assert.match(
-    styleCss,
-    /\.instance-api-footer-actions\{display:flex;align-items:center;gap:12px;margin-left:auto\}/,
-    "API 设置底栏按钮间距应与全站操作栏统一为 12px"
+  assert.ok(
+    sheet.hasDeclaration(".instance-api-footer-actions", "display", "flex", { media: null })
+      && sheet.hasDeclaration(".instance-api-footer-actions", "align-items", "center", { media: null })
+      && sheet.hasDeclaration(".instance-api-footer-actions", "gap", "12px", { media: null })
+      && sheet.hasDeclaration(".instance-api-footer-actions", "margin-left", "auto", { media: null }),
+    "API 设置底栏按钮间距应与全站操作栏统一为 12px",
   );
 
   // 3) DESIGN.md 31.1 防挤压/0增高契约与会话命名设置页移除上次命名失败提示条。
   const apiJs = await readFile(new URL("../../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8");
   assert.doesNotMatch(namingJs, /conversation-naming-failure/, "会话命名设置页不再展示上次自动命名失败提示条");
-  assert.doesNotMatch(styleCss, /\.conversation-naming-failure\{/, "样式表同步移除废弃的命名失败条样式");
+  assert.equal(sheet.findRules(/\.conversation-naming-failure\b/).length, 0, "样式表同步移除废弃的命名失败条样式");
   assert.match(dialogJs, /appearance-field-copy--compact/, "外观页无副标题数值与颜色行应接入 36px 紧凑错误容器");
   assert.match(dialogJs, /<\/div>\s*<!--[^>]*离线缓存[^>]*-->\s*<div id="appearance-cache-state" class="appearance-cache-banner"/, "离线缓存提示应位于常规页卡片外页末");
   assert.match(dialogJs, /<\/div>\s*<!--[^>]*背景状态[^>]*-->\s*<p id="appearance-background-status" class="appearance-background-status is-reserved"/, "背景状态提示应位于卡片外并使用固定预留槽");
   assert.match(dialogJs, /appearance-reading-font-field[\s\S]*?appearance-reading-font-control/, "文件阅读字号说明应并入行内且恢复默认按钮与输入框等高同行");
   assert.match(apiJs, /instance-api-field-error is-reserved/, "API 设置字段校验错误应使用固定预留槽");
-  assert.match(styleCss, /\.instance-api-field-error\.is-reserved\[hidden\]\{display:block!important;visibility:hidden\}/);
-  assert.match(styleCss, /\.instruction-selector-field\{display:flex;flex:0 0 200px;max-width:100%;/);
-  assert.match(styleCss, /\.permission-instance-field>span:first-child\{flex-shrink:0;white-space:nowrap\}/);
+  assert.ok(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "display", "block", { media: null, important: true }));
+  assert.ok(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "visibility", "hidden", { media: null }));
+  assert.ok(
+    sheet.hasDeclaration(".instruction-selector-field", "display", "flex", { media: null })
+      && sheet.hasDeclaration(".instruction-selector-field", "flex", "0 0 200px", { media: null })
+      && sheet.hasDeclaration(".instruction-selector-field", "max-width", "100%", { media: null }),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".permission-instance-field > span:first-child", "flex-shrink", "0", { media: null })
+      && sheet.hasDeclaration(".permission-instance-field > span:first-child", "white-space", "nowrap", { media: null }),
+  );
 });
 
 

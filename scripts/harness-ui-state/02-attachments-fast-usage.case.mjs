@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { loadHarnessAppSource } from "../harness-source.mjs";
 import { localFileReference } from "../../assets/harness/file-reference.js";
 import { copyLocalInput, desktopImagePattern, imageAttachmentPayload, isLocalInput, localInputBridge, stagedImageUrl, stagedVideoPosterUrl, stagedVideoUrl, validateLocalInputs } from "../../assets/harness/local-inputs.js";
@@ -412,12 +413,24 @@ test("Antigravity 会话仅开放最后一条消息编辑，且在编辑框按�
 
   // 8. 视觉与排版契约：始终单行不折行、--warning-text 满足 4.5:1、图标首行等高槽位与 status/hint 字号行高统一。
   assert.equal(actions.children[0].children[0].className, "message-editor-hint-icon");
-  const cssText = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  const actionsCss = cssText.match(/\.message-editor-actions\{[^}]*\}/)?.[0] || "";
-  assert.doesNotMatch(actionsCss, /flex-wrap\s*:\s*wrap/, "用户要求编辑框按钮行始终保持单行不折行");
-  assert.match(cssText, /\.message-editor-status\{[^}]*font-size:var\(--control-font-size-sm,\.85714rem\);line-height:1\.45/);
-  assert.match(cssText, /\.message-editor-hint\{[^}]*align-items:flex-start;[^}]*color:var\(--warning-text,var\(--warning\)\);font-size:var\(--control-font-size-sm,\.85714rem\);line-height:1\.45/);
-  assert.match(cssText, /\.message-editor-hint-icon\{[^}]*height:1\.45em/);
+  const sheet = loadHarnessCss();
+  assert.ok(sheet.findRules(".message-editor-actions").length > 0);
+  assert.equal(
+    sheet.hasAnyDeclaration(".message-editor-actions", "flex-wrap", /^wrap\b/),
+    false,
+    "用户要求编辑框按钮行始终保持单行不折行",
+  );
+  assert.ok(
+    sheet.hasDeclaration(".message-editor-status", "font-size", /^var\(--control-font-size-sm,\s*(?:0)?\.85714rem\)$/, { media: null })
+      && sheet.hasDeclaration(".message-editor-status", "line-height", "1.45", { media: null }),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".message-editor-hint", "align-items", "flex-start", { media: null })
+      && sheet.hasDeclaration(".message-editor-hint", "color", /^var\(--warning-text,\s*var\(--warning\)\)$/, { media: null })
+      && sheet.hasDeclaration(".message-editor-hint", "font-size", /^var\(--control-font-size-sm,\s*(?:0)?\.85714rem\)$/, { media: null })
+      && sheet.hasDeclaration(".message-editor-hint", "line-height", "1.45", { media: null }),
+  );
+  assert.ok(sheet.hasDeclaration(".message-editor-hint-icon", "height", "1.45em", { media: null }));
   const themeCtx = nodeVm.createContext({
     matchMedia: () => ({ matches: false }),
     localStorage: { getItem: () => null, setItem() {} },
@@ -1502,17 +1515,62 @@ test("本机文件及文件夹预览显示两种图标和下方名称，移除�
   file.children[2].onclick();
   assert.equal(c.root.children.length, 2);
   assert.equal(h.changes, changes + 1);
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.composer-attachments\{[^}]*--composer-attachment-size:80px/);
-  assert.match(css, /@media\(max-width:760px\),\(hover:none\) and \(pointer:coarse\)\{\.composer-attachments\{[^}]*--composer-attachment-size:40px/);
-  assert.match(css, /\.remote-shell\[data-mobile-navigation=false\] \.composer-attachments\{[^}]*--composer-attachment-size:80px/);
-  assert.match(css, /\.remote-shell\[data-mobile-navigation=true\] \.composer-attachments\{[^}]*--composer-attachment-size:40px/);
-  assert.match(css, /\.composer-attachment\{[^}]*flex:0 0 var\(--composer-attachment-size\);width:var\(--composer-attachment-size\);height:var\(--composer-attachment-size\)/);
-  assert.match(css, /\.composer-attachment-preview\{[^}]*width:var\(--composer-attachment-size\);height:var\(--composer-attachment-size\)/);
-  assert.match(css, /\.composer-attachment-image\{[^}]*width:var\(--composer-attachment-size\);height:var\(--composer-attachment-size\)/);
-  assert.match(css, /\.composer-attachment\.composer-local-attachment\{height:auto;min-height:calc\(var\(--composer-attachment-size\) \+ 20px\)\}/);
-  assert.match(css, /\.composer-local-attachment>figcaption\{[^}]*display:block;width:var\(--composer-attachment-size\)[^}]*text-overflow:ellipsis/);
-  assert.match(css, /\.composer-video-preview-trigger>\.composer-video-poster\{width:100%;height:100%;border:0;border-radius:inherit\}/);
+  const sheet = loadHarnessCss();
+  assert.ok(sheet.hasDeclaration(".composer-attachments", "--composer-attachment-size", "80px", { media: null }));
+  assert.ok(
+    sheet.hasDeclaration(".composer-attachments", "--composer-attachment-size", "40px", {
+      media: "(max-width: 760px), (hover: none) and (pointer: coarse)",
+    }),
+  );
+  assert.ok(
+    sheet.hasDeclaration(
+      ".remote-shell[data-mobile-navigation=false] .composer-attachments",
+      "--composer-attachment-size",
+      "80px",
+      { media: null },
+    ),
+  );
+  assert.ok(
+    sheet.hasDeclaration(
+      ".remote-shell[data-mobile-navigation=true] .composer-attachments",
+      "--composer-attachment-size",
+      "40px",
+      { media: null },
+    ),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".composer-attachment", "flex", "0 0 var(--composer-attachment-size)", { media: null })
+      && sheet.hasDeclaration(".composer-attachment", "width", "var(--composer-attachment-size)", { media: null })
+      && sheet.hasDeclaration(".composer-attachment", "height", "var(--composer-attachment-size)", { media: null }),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".composer-attachment-preview", "width", "var(--composer-attachment-size)", { media: null })
+      && sheet.hasDeclaration(".composer-attachment-preview", "height", "var(--composer-attachment-size)", { media: null }),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".composer-attachment-image", "width", "var(--composer-attachment-size)", { media: null })
+      && sheet.hasDeclaration(".composer-attachment-image", "height", "var(--composer-attachment-size)", { media: null }),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".composer-attachment.composer-local-attachment", "height", "auto", { media: null })
+      && sheet.hasDeclaration(
+        ".composer-attachment.composer-local-attachment",
+        "min-height",
+        "calc(var(--composer-attachment-size) + 20px)",
+        { media: null },
+      ),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".composer-local-attachment > figcaption", "display", "block", { media: null })
+      && sheet.hasDeclaration(".composer-local-attachment > figcaption", "width", "var(--composer-attachment-size)", { media: null })
+      && sheet.hasDeclaration(".composer-local-attachment > figcaption", "text-overflow", "ellipsis", { media: null }),
+  );
+  assert.ok(
+    sheet.hasDeclaration(".composer-video-preview-trigger > .composer-video-poster", "width", "100%", { media: null })
+      && sheet.hasDeclaration(".composer-video-preview-trigger > .composer-video-poster", "height", "100%", { media: null })
+      && sheet.hasDeclaration(".composer-video-preview-trigger > .composer-video-poster", "border", "0", { media: null })
+      && sheet.hasDeclaration(".composer-video-preview-trigger > .composer-video-poster", "border-radius", "inherit", { media: null }),
+  );
 });
 
 
@@ -3003,9 +3061,9 @@ test("Claude 额度弹窗顶部显示当前实例的登录邮箱", async () => {
   assert.doesNotMatch(h.trigger.attributes["aria-label"], /sarahconnor/);
   assert.equal(h.context.claudeUsageMaskAccount("ab@example.com"), "ab***@example.com");
   const reveal = header.children[1];
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.claude-usage-title-text\{[^}]*flex:0 1 auto/);
-  assert.match(css, /\.claude-usage-subscription\{[^}]*margin-left:auto/);
+  const sheet = loadHarnessCss();
+  assert.ok(sheet.hasDeclaration(".claude-usage-title-text", "flex", "0 1 auto", { media: null }));
+  assert.ok(sheet.hasDeclaration(".claude-usage-subscription", "margin-left", "auto", { media: null }));
   assert.equal(reveal.className, "claude-usage-account-toggle");
   assert.equal(reveal.children[0].className, "ui-icon eye");
   assert.equal(reveal.attributes["aria-label"], "显示完整邮箱");
@@ -3150,11 +3208,16 @@ test("Claude 额度迟到的较旧详情不回退新数字，部分缓存不阻�
 
 
 test("额度弹层重置时间常驻右对齐，预测严格只有空态和完整两态，重置后先沿用上一周期预估", async () => {
-  const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.claude-usage-metrics\{[^}]*display:flex[^}]*justify-content:space-between/,
-    "底部行使用 flex 两端布局，避免单元素时被网格放到第一列");
-  assert.match(css, /\.claude-usage-reset\{[^}]*margin:0 0 0 auto/,
-    "重置时间始终通过自动左边距固定在右侧，无预测数据时也不左移");
+  const sheet = loadHarnessCss();
+  assert.ok(
+    sheet.hasDeclaration(".claude-usage-metrics", "display", "flex", { media: null })
+      && sheet.hasDeclaration(".claude-usage-metrics", "justify-content", "space-between", { media: null }),
+    "底部行使用 flex 两端布局，避免单元素时被网格放到第一列",
+  );
+  assert.ok(
+    sheet.hasDeclaration(".claude-usage-reset", "margin", "0 0 0 auto", { media: null }),
+    "重置时间始终通过自动左边距固定在右侧，无预测数据时也不左移",
+  );
 
   const h = claudeUsageHarness(), c = h.context, flush = () => new Promise(resolve => setImmediate(resolve));
   c.mountClaudeUsage(); c.syncClaudeUsage();

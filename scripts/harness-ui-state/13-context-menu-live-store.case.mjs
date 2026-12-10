@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
+import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { loadHarnessAppSource } from "../harness-source.mjs";
 import { createReadCache, createSidebarPreferenceStore } from "../../assets/harness/recovery-store.js";
 import { defaultSharedSettings } from "../../assets/harness/features/settings/shared-state.js";
@@ -1099,17 +1100,20 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
   ].join("\n"), ctx);
 
   // 1) PC 右侧同文档只读子代理面板（AGY / Codex / Claude 统一）：检查 conversation-pane.js 与 style.css 方案 B 结构与样式契约
-  const [paneSrc, styleSrc] = await Promise.all([
-    readFile(new URL("../../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
-  ]);
+  const paneSrc = await readFile(new URL("../../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8");
+  const styleSheet = loadHarnessCss();
   const stripComments = src => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
   assert.match(paneSrc, /related-session-readonly-badge[^"]*",\s*"只读子智能体"/);
   assert.match(paneSrc, /conversation-pane-meta/);
   assert.doesNotMatch(stripComments(paneSrc), /thread-state-header|outcomeSlot/, "只读子智能体顶部元信息条按 UI-001 不渲染状态图标");
-  assert.match(styleSrc, /\.conversation-pane-meta\{display:flex;align-items:center;gap:8px;min-height:36px/);
-  assert.doesNotMatch(stripComments(styleSrc), /\.thread-state-header\b/, "标题区与元信息条状态图标样式已按 UI-001 移除");
-  assert.doesNotMatch(styleSrc, /html\[data-workspace-side-panel=true\]/, "旧 iframe data-workspace-side-panel 样式已彻底移除");
+  assert.ok(styleSheet.hasDeclaration(".conversation-pane-meta", "display", "flex"));
+  assert.ok(styleSheet.hasDeclaration(".conversation-pane-meta", "align-items", "center"));
+  assert.ok(styleSheet.hasDeclaration(".conversation-pane-meta", "gap", "8px"));
+  assert.ok(styleSheet.hasDeclaration(".conversation-pane-meta", "min-height", "36px"));
+  assert.equal(styleSheet.findRules(/\.thread-state-header\b/).length, 0, "标题区与元信息条状态图标样式已按 UI-001 移除");
+  assert.doesNotMatch(styleSheet.strippedCss, /\.thread-state-header\b/, "标题区与元信息条状态图标样式已按 UI-001 移除");
+  assert.equal(styleSheet.findRules(/html\[data-workspace-side-panel=true\]/).length, 0, "旧 iframe data-workspace-side-panel 样式已彻底移除");
+  assert.doesNotMatch(styleSheet.strippedCss, /html\[data-workspace-side-panel=true\]/, "旧 iframe data-workspace-side-panel 样式已彻底移除");
 
   // 2) 主页面/手机整页侧边会话：不加 related-session-readonly，不显示只读标识与顶栏模型
   ctx.selectedId = "side-1";
@@ -1298,13 +1302,13 @@ test("图片复制剪贴板：内联 data: PNG/SVG 绕过 fetch 避免 CSP 阻�
 
 
 test("文件图片内容区仅静态完整展示且不可滚动，点击后调用现有图片预览弹窗并按标签生命周期收口", async () => {
-  const [filePreviewSrc, sessionFilesSrc, mediaStateSrc, workspacePreviewSrc, imageZoomSrc, styleCss] = await Promise.all([
+  const styleCss = loadHarnessCss();
+  const [filePreviewSrc, sessionFilesSrc, mediaStateSrc, workspacePreviewSrc, imageZoomSrc] = await Promise.all([
     readFile(new URL("../../assets/harness/file-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/image-zoom.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
 
   // 1) file-preview.js mountPicture：不绑定页内缩放，未加载完成前点击不弹窗，加载后写入尺寸变量、支持右键复制与点击弹窗，支持仅关弹窗与彻底释放。
@@ -1431,18 +1435,28 @@ test("文件图片内容区仅静态完整展示且不可滚动，点击后调�
   assert.match(mediaStateSrc, /preview\.src\s*=\s*desktopSource\s*\|\|\s*workspaceSource\s*\?\s*source/);
   assert.match(workspacePreviewSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(raw\)/);
   assert.match(workspacePreviewSrc, /enableImagePreviewZoom\(viewport,\s*picture,\s*mediaPreviewContainsPoint\)/);
-  assert.match(styleCss, /\.session-files-content\.session-files-media-content\{display:flex;overflow:hidden\}/);
-  assert.match(styleCss, /\.file-image-viewport\{[^}]*overflow:hidden[^}]*container-type:size/);
-  assert.match(styleCss, /\.file-image-preview\{[^}]*100cqw[^}]*100cqh/);
-  assert.match(styleCss, /#image-preview-dialog,#video-preview-dialog\{position:fixed;inset:0\}/);
+  assert.ok(styleCss.hasDeclaration(".session-files-content.session-files-media-content", "display", "flex"));
+  assert.ok(styleCss.hasDeclaration(".session-files-content.session-files-media-content", "overflow", "hidden"));
+  assert.ok(styleCss.hasDeclaration(".file-image-viewport", "overflow", "hidden"));
+  assert.ok(styleCss.hasDeclaration(".file-image-viewport", "container-type", "size"));
+  assert.ok(
+    styleCss.hasAnyDeclaration(".file-image-preview", "max-width", "100cqw")
+      && styleCss.hasAnyDeclaration(".file-image-preview", "max-height", "100cqh")
+      && styleCss.hasDeclaration(".file-image-preview", "width", /100cqw[\s\S]*100cqh/),
+  );
+  assert.ok(styleCss.hasDeclaration("#image-preview-dialog", "position", "fixed"));
+  assert.ok(styleCss.hasDeclaration("#image-preview-dialog", "inset", "0"));
+  assert.ok(styleCss.hasDeclaration("#video-preview-dialog", "position", "fixed"));
+  assert.ok(styleCss.hasDeclaration("#video-preview-dialog", "inset", "0"));
 });
 
 
 test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输入框接管、二级自适应子菜单与全站收口契约", async () => {
+  const styleCss = loadHarnessCss();
   const [
     menuPartsSrc, popupSrc, textMenuSrc, mediaMenuSrc, actionsSrc,
     sessionToolsSrc, markdownSrc, listSrc, queueSrc, scheduledSrc,
-    sessionMenuSrc, appSrc, previewSrc, desktopRs, styleCss
+    sessionMenuSrc, appSrc, previewSrc, desktopRs
   ] = await Promise.all([
     readFile(new URL("../../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
@@ -1458,7 +1472,6 @@ test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输�
     readFile(new URL("../../assets/harness/app.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves/src-tauri/src/desktop.rs", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
 
   // 1) createMenuItem 支持方案 B 右侧快捷键提示与 COMPACT_CONTEXT_MENU_MIN_WIDTH = 112
@@ -1739,7 +1752,10 @@ test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输�
   assert.match(previewSrc, /installTextContextMenu\(\)/, "独立文件预览窗挂载统一文本右键菜单");
   assert.doesNotMatch(desktopRs, /retain_context_menu_copy/, "桌面端 WebView2 彻底屏蔽原生系统右键菜单，不再放行原生 copy");
   assert.match(desktopRs, /COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ[\s\S]*?allows_service_url/, "桌面端仅对受信任本机来源用户主动操作放行剪贴板读取");
-  assert.match(styleCss, /\.menu-shortcut\{[^}]*font-size:var\(--menu-description-font-size\)/, "公共样式包含方案 B 快捷键提示规则");
+  assert.ok(
+    styleCss.hasDeclaration(".menu-shortcut", "font-size", "var(--menu-description-font-size)"),
+    "公共样式包含方案 B 快捷键提示规则",
+  );
   assert.match(popupSrc, /option\.shortcut \|\| ""/, "弹层签名包含快捷键字段防止原位复用漏更新");
 });
 
@@ -2752,14 +2768,27 @@ test("侧栏点击防丢与去重：复用按钮真实 DOM 事件仅触发一次
     );
 
     // 5) CSS 契约：.thread-link 横跨整行两列并按右侧列宽预留内边距，消除右侧 34px/42px 点击死区。
-    const css = await readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8");
-    assert.match(css, /\.thread-row\{--thread-row-action-width:34px;display:grid;grid-template-columns:minmax\(0,1fr\) var\(--thread-row-action-width\)/);
-    assert.match(css, /\.thread-row>\.thread-link\{grid-area:1\/1\/2\/-1;align-self:stretch;position:relative;z-index:0\}/);
-    assert.match(css, /\.thread-row>\.thread-state\{z-index:1;pointer-events:none\}/);
-    assert.match(css, /\.thread-row>\.row-menu-button\{z-index:2\}/);
-    assert.match(css, /\.thread-link\{min-height:32px;padding:4px calc\(var\(--thread-row-action-width,34px\) \+ 8px\) 4px 8px;/);
-    assert.match(css, /\.thread-row-recent>\.thread-link\{min-height:48px;padding:6px calc\(var\(--thread-row-action-width,34px\) \+ 8px\) 6px 8px;/);
-    assert.match(css, /@media\(hover:none\),\(pointer:coarse\),\(max-width:760px\)\{[\s\S]*?\.thread-row\{--thread-row-action-width:42px;/);
+    const css = loadHarnessCss();
+    assert.ok(css.hasDeclaration(".thread-row", "--thread-row-action-width", "34px", { media: null }));
+    assert.ok(css.hasDeclaration(".thread-row", "display", "grid", { media: null }));
+    assert.ok(css.hasDeclaration(".thread-row", "grid-template-columns", /^minmax\(0,\s*1fr\) var\(--thread-row-action-width\)$/, { media: null }));
+    assert.ok(css.hasDeclaration(".thread-row > .thread-link", "grid-area", /^1\s*\/\s*1\s*\/\s*2\s*\/\s*-1$/, { media: null }));
+    assert.ok(css.hasDeclaration(".thread-row > .thread-link", "align-self", "stretch", { media: null }));
+    assert.ok(css.hasDeclaration(".thread-row > .thread-link", "position", "relative", { media: null }));
+    assert.ok(css.hasDeclaration(".thread-row > .thread-link", "z-index", "0", { media: null }));
+    assert.ok(css.hasDeclaration(".thread-row > .thread-state", "z-index", "1", { media: null }));
+    assert.ok(css.hasDeclaration(".thread-row > .thread-state", "pointer-events", "none", { media: null }));
+    assert.ok(css.hasDeclaration(".thread-row > .row-menu-button", "z-index", "2", { media: null }));
+    assert.ok(css.hasDeclaration(".thread-link", "min-height", "32px", { media: null }));
+    assert.ok(css.hasDeclaration(".thread-link", "padding", /^4px calc\(var\(--thread-row-action-width,\s*34px\) \+ 8px\) 4px 8px$/, { media: null }));
+    assert.ok(css.hasDeclaration(".thread-row-recent > .thread-link", "min-height", "48px", { media: null }));
+    assert.ok(css.hasDeclaration(".thread-row-recent > .thread-link", "padding", /^6px calc\(var\(--thread-row-action-width,\s*34px\) \+ 8px\) 6px 8px$/, { media: null }));
+    assert.ok(css.hasDeclaration(
+      ".thread-row",
+      "--thread-row-action-width",
+      "42px",
+      { media: "(hover: none), (pointer: coarse), (max-width: 760px)" },
+    ));
   } finally {
     globalThis.document = prevDoc;
   }
