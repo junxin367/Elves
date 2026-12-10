@@ -1797,6 +1797,20 @@ impl Projection {
         ))
     }
 
+    pub fn side_session_timing_filters(
+        &self,
+        thread_id: &str,
+    ) -> Option<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )> {
+        self.sides
+            .threads
+            .get(thread_id)
+            .map(|side| side.timing_turn_filters())
+    }
+
     pub fn resolve(&mut self, key: &str) {
         let request = self.requests.remove(key);
         if request.is_some() {

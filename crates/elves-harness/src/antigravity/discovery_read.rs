@@ -1680,7 +1680,8 @@ impl Antigravity {
             None
         };
         if let Some(snapshot) = &snapshot {
-            if c.turns.is_empty() {
+            // 新建空侧边或尚未完成历史回放的分支会话绝不直接回填原生父历史轮次，防止父会话速度污染侧边统计。
+            if c.turns.is_empty() && !c.is_side() && c.forked_from.is_none() {
                 c.turns = snapshot.turns.clone().into();
             } else {
                 sync_turn_usage_from_transcript(&mut c.turns, &snapshot.turns);
@@ -1747,17 +1748,31 @@ impl Antigravity {
             // 本轮第一个已完成请求即可结算，不等待 ACP prompt 结束；只复用已有轮次归属，不扫描其他实例。
             // Windows 下对 WSL 活跃 WAL 会话库经目标 WSL 内无窗口 python3 只读查询，避免跨 9P 无法取 SQLite 锁。
             if let (Some(root), Some(s)) = (root, snapshot.as_ref()) {
-                let witnesses = super::request_timing::witnesses(&c.turns, s);
-                if !witnesses.is_empty()
-                    && let Some(totals) = super::request_timing::read_for_config(
+                let side_fork_guard = c
+                    .side
+                    .as_ref()
+                    .map(|side| (side.fork_parent_latest_turn_ms, side.forked_at_ms));
+                let session = super::request_timing::session_witnesses_with_guard(
+                    &c.turns,
+                    s,
+                    side_fork_guard,
+                );
+                if !session.turns.is_empty()
+                    && let Some(timing) = super::request_timing::read_session_for_config(
                         &c.config,
                         &root,
                         &c.native_id,
-                        &witnesses,
+                        &session,
                     )
                     .await
                 {
-                    totals.apply(&mut metrics);
+                    // 大转录首次补扫尚未完整覆盖有效分支（!s.complete）时，只应用本轮速度，
+                    // 避免将局部尾部 8 MiB 轮次冒充全会话平均速度。
+                    if s.complete {
+                        timing.apply(&mut metrics);
+                    } else {
+                        timing.apply_current_only(&mut metrics);
+                    }
                 }
             }
             let usage = snapshot.as_ref().filter(|s| s.complete)
@@ -1772,7 +1787,7 @@ impl Antigravity {
                     "cachedInputTokens":usage["cachedReadTokens"],"reasoningTokens":usage["thoughtTokens"],
                 });
                 transcript_metrics::attach_usage_bill(&mut metrics, &usage);
-            } else {
+            } else if !c.turns.is_empty() {
                 metrics["totalTokens"] = Value::Null;
                 metrics["totalIncomplete"] = json!(true);
                 metrics.as_object_mut().unwrap().remove("sessionTokens");

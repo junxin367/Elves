@@ -1707,16 +1707,53 @@ impl HarnessController {
             } else if antigravity_thread {
                 self.antigravity.session_metrics(id).await?
             } else if let Some(mut side) = self.harness.side_session_metrics(&id).await {
-                let live = self.harness.session_live_turn(id).await.map(|(turn,_)| turn);
-                if let Some(turn) = live.or_else(||side["turnId"].as_str().map(str::to_owned))
-                    && let Some(home) = self.harness.live_codex_home_dir().await {
+                let live = self.harness.session_live_turn(id).await.map(|(turn, _)| turn);
+                let side_turn = side["turnId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let primary_turn = live.clone().or_else(|| side_turn.clone());
+                let fallback_turn = side_turn.filter(|prev| primary_turn.as_deref() != Some(prev.as_str()));
+                if let Some(turn) = primary_turn
+                    && let Some(home) = self.harness.live_codex_home_dir().await
+                {
+                    let filters = self.harness.side_session_timing_filters(&id).await;
                     let directory = self.state_dir.clone();
                     let thread = id.to_owned();
                     let owner = turn.clone();
-                    if let Ok(Some(timing)) = tokio::task::spawn_blocking(move ||
-                        crate::codex_request_timing::read(&directory,&home,&thread,&owner,None)).await {
-                        if side["turnId"]!=turn {side=json!({"source":"codex-side","turnId":turn});}
-                        timing.apply(&mut side);
+                    if let Ok(session_timing) = tokio::task::spawn_blocking(move || {
+                        let (allowed, excluded, excluded_from_avg) = match &filters {
+                            Some((a, e, ea)) => (Some(a), Some(e), Some(ea)),
+                            None => (None, None, None),
+                        };
+                        crate::codex_request_timing::read_session(
+                            &directory,
+                            &home,
+                            &thread,
+                            &owner,
+                            fallback_turn.as_deref(),
+                            None,
+                            allowed,
+                            excluded,
+                            excluded_from_avg,
+                        )
+                    })
+                    .await
+                    {
+                        if let Some(timing) = session_timing.current {
+                            if side["turnId"] != turn {
+                                side = json!({"source": "codex-side", "turnId": turn});
+                            }
+                            timing.apply(&mut side);
+                            session_timing.session_avg.apply(&mut side);
+                        } else if side.is_object() {
+                            // 新轮尚未产出首笔完成请求时，补齐上一轮快照自身的速度与模型耗时，
+                            // 避免前端误将无速度的上一轮覆写进来导致底栏速度闪失与弹窗分裂。
+                            if let Some(prev_timing) = session_timing.fallback {
+                                prev_timing.apply(&mut side);
+                            }
+                            session_timing.session_avg.apply(&mut side);
+                        }
                     }
                 }
                 side

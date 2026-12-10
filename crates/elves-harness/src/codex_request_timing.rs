@@ -1,5 +1,5 @@
 //! 只用 Elves 所属 Codex 原生请求前后回调或精确匹配的代理记录，不用界面通知到达时间。
-use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::request_metrics::RequestTotals;
+use crate::request_metrics::{RequestTotals, SessionSpeedAverage};
 
 pub const CODEX_TIMING_HOOK_ARG: &str = "--codex-request-timing-server";
 const MARKER: &str = "Elves request timing";
@@ -423,6 +423,15 @@ impl CodexTotals {
         }
     }
 }
+pub(crate) struct CodexSessionTiming {
+    pub(crate) current: Option<CodexTotals>,
+    /// 当 `current_turn` 尚无请求计时（例如临时侧边发起新轮尚未产出首笔完成请求）时，
+    /// 同步返回 `fallback_turn`（上一轮）的计时，避免覆盖上一轮快照导致底栏速度闪失。
+    pub(crate) fallback: Option<CodexTotals>,
+    pub(crate) session_avg: SessionSpeedAverage,
+}
+
+#[cfg(test)]
 fn client_rows(
     dir: &Path,
     home: &Path,
@@ -436,6 +445,39 @@ fn client_rows(
         db.prepare("SELECT response,output,micros FROM completions WHERE thread=?1 AND turn=?2")?;
     stmt.query_map([thread, turn], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
         .collect()
+}
+fn client_thread_rows(
+    dir: &Path,
+    home: &Path,
+    thread: &str,
+) -> rusqlite::Result<BTreeMap<String, BTreeMap<String, (u64, u64)>>> {
+    let db =
+        Connection::open_with_flags(db_file(dir, &scope(home)), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::ZERO)?;
+    let mut stmt =
+        db.prepare("SELECT turn,response,output,micros FROM completions WHERE thread=?1")?;
+    let mut by_turn: BTreeMap<String, BTreeMap<String, (u64, u64)>> = BTreeMap::new();
+    let rows = stmt.query_map([thread], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    for row in rows {
+        // 按行容错：跳过字段异常的脏行，避免单行损坏导致整线程历史计时全部失效。
+        let Ok((turn, response, output, micros)) = row else {
+            continue;
+        };
+        if let (Ok(output), Ok(micros)) = (u64::try_from(output), u64::try_from(micros)) {
+            by_turn
+                .entry(turn)
+                .or_default()
+                .insert(response, (output, micros));
+        }
+    }
+    Ok(by_turn)
 }
 fn combine(
     mut client: BTreeMap<String, (u64, u64)>,
@@ -459,6 +501,7 @@ fn combine(
     }
     Some(CodexTotals { totals, source })
 }
+#[cfg(test)]
 pub(crate) fn read(
     dir: &Path,
     home: &Path,
@@ -485,6 +528,98 @@ pub(crate) fn read(
     )
     .unwrap_or_default();
     combine(client, proxy)
+}
+
+/// 读取同一会话当前轮（及可选回退轮）与所有有效历史轮次的请求计时，按用户要求（2026-12-10）计算多轮输出速度算术平均：
+/// - `allowed_turns`：存在完整轮次白名单时用于过滤已回退旧轮（始终放行 `current_turn` 与 `fallback_turn`）；
+/// - `excluded_turns`：明确无效轮次（如响应归属歧义、纯压缩轮），既不产出单轮也不计入均值；
+/// - `excluded_from_avg`：失败/中断/取消轮次，与 Claude/Antigravity 统一口径不计入多轮平均速度。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_session(
+    dir: &Path,
+    home: &Path,
+    thread: &str,
+    current_turn: &str,
+    fallback_turn: Option<&str>,
+    turn_witnesses: Option<&BTreeMap<String, BTreeMap<String, Option<u64>>>>,
+    allowed_turns: Option<&HashSet<String>>,
+    excluded_turns: Option<&HashSet<String>>,
+    excluded_from_avg: Option<&HashSet<String>>,
+) -> CodexSessionTiming {
+    let fallback_turn = fallback_turn.filter(|t| !t.is_empty() && *t != current_turn);
+    let mut client_by_turn = client_thread_rows(dir, home, thread).unwrap_or_default();
+    let mut candidates: BTreeSet<String> = client_by_turn.keys().cloned().collect();
+    if let Some(witnesses) = turn_witnesses {
+        candidates.extend(witnesses.keys().cloned());
+    }
+    if !current_turn.is_empty() {
+        candidates.insert(current_turn.to_owned());
+    }
+    if let Some(fb) = fallback_turn {
+        candidates.insert(fb.to_owned());
+    }
+    if let Some(allowed) = allowed_turns {
+        candidates.retain(|turn| {
+            turn == current_turn
+                || fallback_turn == Some(turn.as_str())
+                || allowed.contains(turn)
+        });
+    }
+    if let Some(excluded) = excluded_turns {
+        candidates.retain(|turn| !excluded.contains(turn));
+    }
+    let mut per_turn_client: BTreeMap<String, BTreeMap<String, (u64, u64)>> = BTreeMap::new();
+    let mut per_turn_expected: BTreeMap<String, BTreeMap<String, Option<u64>>> = BTreeMap::new();
+    for turn in &candidates {
+        let mut expected = turn_witnesses
+            .and_then(|map| map.get(turn))
+            .cloned()
+            .unwrap_or_default();
+        let mut client = client_by_turn.remove(turn).unwrap_or_default();
+        client.retain(|id, (out, _)| {
+            let known = expected.entry(id.clone()).or_insert(Some(*out));
+            if *known == Some(*out) {
+                true
+            } else {
+                *known = None;
+                false
+            }
+        });
+        if !expected.is_empty() {
+            per_turn_expected.insert(turn.clone(), expected);
+        }
+        if !client.is_empty() {
+            per_turn_client.insert(turn.clone(), client);
+        }
+    }
+    let mut proxy_by_turn = crate::proxy_log::matched_thread_request_timing_rows(
+        &crate::paths::proxy_log_path_in(dir),
+        thread,
+        &per_turn_expected,
+    )
+    .unwrap_or_default();
+    let mut current = None;
+    let mut fallback = None;
+    let mut session_avg = SessionSpeedAverage::default();
+    for turn in candidates {
+        let client = per_turn_client.remove(&turn).unwrap_or_default();
+        let proxy = proxy_by_turn.remove(&turn).unwrap_or_default();
+        if let Some(totals) = combine(client, proxy) {
+            if !excluded_from_avg.is_some_and(|set| set.contains(&turn)) {
+                session_avg.add_turn(totals.totals);
+            }
+            if !current_turn.is_empty() && turn == current_turn {
+                current = Some(totals);
+            } else if fallback_turn == Some(turn.as_str()) {
+                fallback = Some(totals);
+            }
+        }
+    }
+    CodexSessionTiming {
+        current,
+        fallback,
+        session_avg,
+    }
 }
 
 #[cfg(test)]
@@ -615,6 +750,100 @@ mod tests {
         assert_eq!(m["requestTimingSource"], "proxy");
         assert_eq!(m["requestDurationMs"], 3990.0);
         assert_eq!(m["avgFirstTokenMs"], 400);
+    }
+    #[test]
+    fn session_average_speed_computes_arithmetic_mean_across_allowed_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(db_file(dir.path(), &scope(dir.path()))).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        // turn-1：两步合计 300tk / 3s = 100 tk/s
+        db.execute(
+            "INSERT INTO completions(thread,turn,request,response,output,micros) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![T, "turn-1", "req-1", "resp-1", 100i64, 1_000_000i64],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO completions(thread,turn,request,response,output,micros) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![T, "turn-1", "req-2", "resp-2", 200i64, 2_000_000i64],
+        ).unwrap();
+        // 单轮有效时同样输出平均速度
+        let single = read_session(dir.path(), dir.path(), T, "turn-1", None, None, None, None, None);
+        let mut single_val = json!({});
+        single.current.as_ref().unwrap().apply(&mut single_val);
+        single.session_avg.apply(&mut single_val);
+        assert_eq!(single_val["tokensPerSecond"], 100.0);
+        assert_eq!(single_val["avgTokensPerSecond"], 100.0);
+        assert_eq!(single_val["avgSpeedTurns"], 1);
+
+        // turn-2：40tk / 1s = 40 tk/s；算术平均 = (100 + 40) / 2 = 70 tk/s（加权则是 340/4 = 85 tk/s）
+        db.execute(
+            "INSERT INTO completions(thread,turn,request,response,output,micros) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![T, "turn-2", "req-3", "resp-3", 40i64, 1_000_000i64],
+        ).unwrap();
+        // 0 输出轮次不参与平均速度
+        db.execute(
+            "INSERT INTO completions(thread,turn,request,response,output,micros) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![T, "turn-zero", "req-z", "resp-z", 0i64, 1_000_000i64],
+        ).unwrap();
+        // 已中止轮次 turn-aborted 不进平均速度；冲突/压缩轮 turn-excluded 彻底排除
+        db.execute(
+            "INSERT INTO completions(thread,turn,request,response,output,micros) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![T, "turn-aborted", "req-a", "resp-a", 500i64, 1_000_000i64],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO completions(thread,turn,request,response,output,micros) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![T, "turn-excluded", "req-e", "resp-e", 600i64, 1_000_000i64],
+        ).unwrap();
+        // 已回退的旧轮 turn-stale：900tk / 1s = 900 tk/s，经 allowed_turns 过滤后不得计入
+        db.execute(
+            "INSERT INTO completions(thread,turn,request,response,output,micros) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![T, "turn-stale", "req-4", "resp-4", 900i64, 1_000_000i64],
+        ).unwrap();
+        let allowed = HashSet::from([
+            "turn-1".to_owned(),
+            "turn-2".to_owned(),
+            "turn-zero".to_owned(),
+            "turn-aborted".to_owned(),
+            "turn-excluded".to_owned(),
+        ]);
+        let excluded = HashSet::from(["turn-excluded".to_owned()]);
+        let excluded_avg = HashSet::from(["turn-aborted".to_owned()]);
+        let multi = read_session(
+            dir.path(),
+            dir.path(),
+            T,
+            "turn-2",
+            None,
+            None,
+            Some(&allowed),
+            Some(&excluded),
+            Some(&excluded_avg),
+        );
+        let mut multi_val = json!({});
+        multi.current.as_ref().unwrap().apply(&mut multi_val);
+        multi.session_avg.apply(&mut multi_val);
+        assert_eq!(multi_val["tokensPerSecond"], 40.0);
+        assert_eq!(multi_val["avgTokensPerSecond"], 70.0);
+        assert_eq!(multi_val["avgSpeedTurns"], 2);
+
+        // 新轮 turn-new 尚无请求计时时，通过 fallback_turn 同步取回上一轮 turn-2 的速度，防止底栏速度闪失。
+        let pending_new = read_session(
+            dir.path(),
+            dir.path(),
+            T,
+            "turn-new",
+            Some("turn-2"),
+            None,
+            Some(&allowed),
+            Some(&excluded),
+            Some(&excluded_avg),
+        );
+        assert!(pending_new.current.is_none());
+        let mut fb_val = json!({});
+        pending_new.fallback.as_ref().unwrap().apply(&mut fb_val);
+        pending_new.session_avg.apply(&mut fb_val);
+        assert_eq!(fb_val["tokensPerSecond"], 40.0);
+        assert_eq!(fb_val["avgTokensPerSecond"], 70.0);
+        assert_eq!(fb_val["avgSpeedTurns"], 2);
     }
     fn wire_frames(events: &[&str]) -> String {
         let args =

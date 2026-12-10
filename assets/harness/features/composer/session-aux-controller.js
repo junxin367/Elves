@@ -10,7 +10,6 @@ import {
 import { connected, nativeConnectionVersion, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
-import { formatDuration, formatDurationMs } from "../../format.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { createButton } from "../../ui/button.js";
 import {
@@ -54,10 +53,9 @@ import {
 } from "./drafts.js";
 import {
   composerMetricNumber, composerMetricsCacheCountdown, composerMetricsCompact,
-  composerMetricsDetail, composerMetricsDuration, composerMetricsHasTurn,
-  composerMetricsNumber, composerMetricsTurnDuration, composerMetricsTurnTimings,
-  composerRequestDuration, composerRequestDurationDetail,
-  normalizeComposerMetrics
+  composerMetricsDetail, composerMetricsHasTurn,
+  composerMetricsNumber, composerMetricsTimingSummary, composerMetricsTurnDuration,
+  composerMetricsTurnTimings, normalizeComposerMetrics
 } from "./metrics.js";
 import {
   ensureScheduledPromptSpacing, focusPromptEditor, promptPlainText, promptSelection,
@@ -831,7 +829,6 @@ export function createSessionAuxController({
     // 弹窗继续可正常打开并展示上一轮已有数据（冻结上一轮耗时），待新轮数据更新后再自动刷新。
     const hasMetricsSnapshot = Boolean(metricsState?.value);
     const showSnapshot = sameTurn || hasMetricsSnapshot;
-    const details = [], timingData = [];
     const currentThread = activeThread();
     const sourceTurn = value.turnId ? pane.state.turns.get(value.turnId) ?? null : null;
     const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId)
@@ -850,36 +847,11 @@ export function createSessionAuxController({
         passiveActive,
         passiveStartedAtMs
       }) : null;
-    const detailSpeed = showSnapshot ? value.tokensPerSecond : null;
-    // 与主面板 metrics.js 一致（2026-12-09）：7 项顺序为输出速度、平均首字、缓存命中、本轮耗时、模型耗时、工具耗时、压缩耗时；
-    // 平均首字优先取多步均值（avgFirstTokenMs）并在缺失时回退首字耗时（firstTokenMs），模型耗时即含首字完整请求耗时。
-    const avgFirstTokenMs = showSnapshot
-      ? (composerMetricsNumber(value.avgFirstTokenMs) ? value.avgFirstTokenMs : value.firstTokenMs)
-      : null;
-    if (composerMetricsNumber(avgFirstTokenMs)) timingData.push(["平均首字", formatDurationMs(avgFirstTokenMs)]);
-    if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
-    if (showSnapshot && composerMetricsNumber(value.cacheHitRate)) timingData.push(["缓存命中", `${Number((value.cacheHitRate * 100).toFixed(1))}%`]);
-    if (composerMetricsNumber(detailSpeed)) timingData.push(["输出速度", `${Math.round(detailSpeed)}tk/s`]);
-    const modelDuration = composerMetricsNumber(detailSpeed) && composerRequestDuration(value);
-    const modelDurationDetail = composerMetricsNumber(detailSpeed) ? composerRequestDurationDetail(value) : null;
-    if (modelDuration) timingData.push(["模型耗时", modelDuration]);
-    if (composerMetricsNumber(avgFirstTokenMs)) details.push(`平均首字 ${composerMetricsDuration(avgFirstTokenMs)}`);
-    if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
-    if (showSnapshot && composerMetricsNumber(value.cacheHitRate)) details.push(`缓存命中率 ${Number((value.cacheHitRate * 100).toFixed(1))}%`);
-    if (metricsState?.value && sourceTurn) {
-      const timings = composerMetricsTurnTimings(sourceTurn, value.source);
-      if (timings.tool != null) {
-        const basis = value.source === "claude-native" ? "（调用至结果）" : timings.toolObserved ? "（按事件计时）" : "";
-        const formatted = formatDurationMs(timings.tool);
-        details.push(`工具耗时 ${formatted}${basis}`);
-        timingData.push(["工具耗时", formatted]);
-      }
-      if (timings.compaction != null) {
-        const formatted = formatDurationMs(timings.compaction);
-        details.push(`上下文压缩耗时 ${formatted}${timings.compactionObserved ? "（按事件计时）" : ""}`);
-        timingData.push(["压缩耗时", formatted]);
-      }
-    }
+    // 与主面板 metrics.js 共用弹窗下半区指标拼接（8 项：输出速度、平均速度、平均首字、缓存命中、本轮耗时、模型耗时、工具耗时、压缩耗时）。
+    const turnTimings = metricsState?.value && sourceTurn ? composerMetricsTurnTimings(sourceTurn, value.source) : null;
+    const { timingData, details, modelDurationDetail } = composerMetricsTimingSummary(value, {
+      showSnapshot, turnDuration, timings: turnTimings
+    });
     const description = details.join(" · ");
     const content = showSnapshot ? composerMetricsDetail(value, timingData) : null;
     metricsNode.setAttribute("role", "button");

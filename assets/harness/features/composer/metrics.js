@@ -84,6 +84,12 @@ export function normalizeComposerMetrics(value, previous = null) {
   if (result.tokensPerSecond == null) {
     result.requestDurationMs = result.timedRequests = result.timedOutputTokens = result.avgFirstTokenMs = null;
   }
+  // 用户要求（2026-12-10）：保留后端按会话内各有效轮次输出速度算术平均计算出的平均速度与参与轮数（单轮有效时同样显示；排除 0 速度）。
+  const avgSpeedTurns = Number.isSafeInteger(value.avgSpeedTurns) && value.avgSpeedTurns > 0
+    ? value.avgSpeedTurns : null;
+  result.avgTokensPerSecond = avgSpeedTurns != null && composerMetricsNumber(value.avgTokensPerSecond)
+    && value.avgTokensPerSecond > 0 ? value.avgTokensPerSecond : null;
+  result.avgSpeedTurns = result.avgTokensPerSecond != null ? avgSpeedTurns : null;
   result.cacheHitRate = composerMetricsNumber(value.cacheHitRate) && value.cacheHitRate <= 1 ? value.cacheHitRate : null;
   result.billing = normalizeComposerBilling(value.billing);
   // 整会话累计 Token 未知或不完整时，禁止保留孤立的整会话累计费用。
@@ -429,9 +435,10 @@ export function composerMetricsDetail(metrics, timings) {
     totals.push(["累计", { tokens: metrics.totalTokens, costUsd: billing.sessionTotalCostUsd ?? null }, "session-total"]);
   }
   const timingValues = new Map(timings);
-  // 用户确认（2026-12-09）：下半区恢复 7 项等宽双列排序（常规 6 项 3 行满排对称）：
-  // 输出速度 = 输出 Token ÷ 模型耗时（均含首字），平均首字优先展示多步均值，移除旧「生成耗时」与冗余「模型请求耗时」。
-  const timingFields = ["输出速度", "平均首字", "缓存命中", "本轮耗时", "模型耗时", "工具耗时", "压缩耗时"]
+  // 用户确认（2026-12-10）：下半区按 8 项等宽双列排序（常规无压缩 7 项，含压缩 8 项 4 行满排对称）：
+  // 输出速度 = 本轮输出 Token ÷ 本轮模型耗时（均含首字），平均速度 = 会话各有效轮次输出速度算术均值（单轮有效时亦显示），
+  // 平均首字优先展示多步均值，其余耗时依次顺延，不改输入框底栏。
+  const timingFields = ["输出速度", "平均速度", "平均首字", "缓存命中", "本轮耗时", "模型耗时", "工具耗时", "压缩耗时"]
     .map(label => [label, timingValues.get(label)])
     .filter(([, value]) => typeof value === "string" ? value.trim().length > 0
       : typeof value === "number" && Number.isFinite(value));
@@ -504,6 +511,47 @@ export function composerMetricsDetail(metrics, timings) {
     }
   };
 }
+// 主面板与侧边面板共用弹窗下半区指标与无障碍摘要拼接（用户要求 2026-12-10）：
+// 8 项顺序由 composerMetricsDetail 统一排布，平均速度仅进入弹窗与无障碍说明，不改输入框底栏。
+export function composerMetricsTimingSummary(value, { showSnapshot = false, turnDuration = null, timings = null } = {}) {
+  const timingData = [], details = [];
+  const detailSpeed = showSnapshot ? value?.tokensPerSecond : null;
+  const avgSpeed = showSnapshot ? value?.avgTokensPerSecond : null;
+  const avgSpeedText = composerMetricsNumber(avgSpeed) && avgSpeed > 0 ? `${Math.round(avgSpeed)}tk/s` : null;
+  // 平均首字优先采用同批已结算多步请求的均值（avgFirstTokenMs），缺失逐笔拆分时回退本轮首字耗时（firstTokenMs）。
+  const avgFirstTokenMs = showSnapshot
+    ? (composerMetricsNumber(value?.avgFirstTokenMs) ? value.avgFirstTokenMs : value?.firstTokenMs)
+    : null;
+  if (composerMetricsNumber(avgFirstTokenMs)) timingData.push(["平均首字", formatDurationMs(avgFirstTokenMs)]);
+  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
+  if (showSnapshot && composerMetricsNumber(value?.cacheHitRate)) timingData.push(["缓存命中", `${Number((value.cacheHitRate * 100).toFixed(1))}%`]);
+  if (composerMetricsNumber(detailSpeed)) timingData.push(["输出速度", `${Math.round(detailSpeed)}tk/s`]);
+  if (avgSpeedText) timingData.push(["平均速度", avgSpeedText]);
+  // 模型耗时为本轮已配对模型请求的完整耗时总和（含首字，直接作为输出速度分母）；卡片只显示纯耗时数值。
+  const modelDuration = composerMetricsNumber(detailSpeed) && composerRequestDuration(value);
+  const modelDurationDetail = composerMetricsNumber(detailSpeed) ? composerRequestDurationDetail(value) : null;
+  if (modelDuration) timingData.push(["模型耗时", modelDuration]);
+  if (avgSpeedText) {
+    details.push(Number.isSafeInteger(value?.avgSpeedTurns) && value.avgSpeedTurns > 0
+      ? `平均速度 ${avgSpeedText}（${value.avgSpeedTurns}轮均值）`
+      : `平均速度 ${avgSpeedText}`);
+  }
+  if (composerMetricsNumber(avgFirstTokenMs)) details.push(`平均首字 ${composerMetricsDuration(avgFirstTokenMs)}`);
+  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
+  if (showSnapshot && composerMetricsNumber(value?.cacheHitRate)) details.push(`缓存命中率 ${Number((value.cacheHitRate * 100).toFixed(1))}%`);
+  if (timings?.tool != null) {
+    const basis = value?.source === "claude-native" ? "（调用至结果）" : timings.toolObserved ? "（按事件计时）" : "";
+    const formatted = formatDurationMs(timings.tool);
+    details.push(`工具耗时 ${formatted}${basis}`);
+    timingData.push(["工具耗时", formatted]);
+  }
+  if (timings?.compaction != null) {
+    const formatted = formatDurationMs(timings.compaction);
+    details.push(`上下文压缩耗时 ${formatted}${timings.compactionObserved ? "（按事件计时）" : ""}`);
+    timingData.push(["压缩耗时", formatted]);
+  }
+  return { timingData, details, modelDurationDetail };
+}
 export function renderComposerMetrics() {
   const node = getMainPaneRef("metricsNode"), state = composerMetricsState;
   if (state) {
@@ -573,7 +621,6 @@ export function renderComposerMetrics() {
   // 弹窗与纯文本摘要共用 formatDurationMs / formatDuration 紧凑英文耗时格式，避免中英混杂。
   const hasMetricsSnapshot = Boolean(state?.value);
   const showSnapshot = sameTurn || hasMetricsSnapshot;
-  const details = [], timingData = [];
   const activeThreadDisplay = currentThreadDisplay();
   const sourceTurn = value.turnId ? readMainSessionState().turns.get(value.turnId) ?? null : null;
   const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId)
@@ -598,40 +645,18 @@ export function renderComposerMetrics() {
       passiveActive,
       passiveStartedAtMs
     }) : null;
-  const detailSpeed = showSnapshot ? value.tokensPerSecond : null;
-  // 平均首字优先采用同批已结算多步请求的均值（avgFirstTokenMs），缺失逐笔拆分时回退本轮首字耗时（firstTokenMs）。
-  const avgFirstTokenMs = showSnapshot
-    ? (composerMetricsNumber(metrics?.avgFirstTokenMs) ? metrics.avgFirstTokenMs : metrics?.firstTokenMs)
-    : null;
-  if (composerMetricsNumber(avgFirstTokenMs)) timingData.push(["平均首字", formatDurationMs(avgFirstTokenMs)]);
-  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
-  if (showSnapshot && composerMetricsNumber(metrics?.cacheHitRate)) timingData.push(["缓存命中", `${Number((metrics.cacheHitRate * 100).toFixed(1))}%`]);
-  if (composerMetricsNumber(detailSpeed)) timingData.push(["输出速度", `${Math.round(detailSpeed)}tk/s`]);
-  // 模型耗时为本轮已配对模型请求的完整耗时总和（含首字，直接作为输出速度分母）；卡片只显示纯耗时数值。
-  const modelDuration = composerMetricsNumber(detailSpeed) && composerRequestDuration(metrics);
-  const modelDurationDetail = composerMetricsNumber(detailSpeed) ? composerRequestDurationDetail(metrics) : null;
-  if (modelDuration) timingData.push(["模型耗时", modelDuration]);
-  if (composerMetricsNumber(avgFirstTokenMs)) details.push(`平均首字 ${composerMetricsDuration(avgFirstTokenMs)}`);
-  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
-  if (showSnapshot && composerMetricsNumber(metrics?.cacheHitRate)) details.push(`缓存命中率 ${Number((metrics.cacheHitRate * 100).toFixed(1))}%`);
+  let turnTimings = null;
   if (state?.value && sourceTurn) {
     if (state.timingTurn !== sourceTurn || state.timingMessageVersion !== readMainSessionState().messageVersion) {
       state.timingTurn = sourceTurn;
       state.timingMessageVersion = readMainSessionState().messageVersion;
       state.timings = composerMetricsTurnTimings(sourceTurn, value.source);
     }
-    if (state.timings?.tool != null) {
-      const basis = value.source === "claude-native" ? "（调用至结果）" : state.timings.toolObserved ? "（按事件计时）" : "";
-      const formatted = formatDurationMs(state.timings.tool);
-      details.push(`工具耗时 ${formatted}${basis}`);
-      timingData.push(["工具耗时", formatted]);
-    }
-    if (state.timings?.compaction != null) {
-      const formatted = formatDurationMs(state.timings.compaction);
-      details.push(`上下文压缩耗时 ${formatted}${state.timings.compactionObserved ? "（按事件计时）" : ""}`);
-      timingData.push(["压缩耗时", formatted]);
-    }
+    turnTimings = state.timings;
   }
+  const { timingData, details, modelDurationDetail } = composerMetricsTimingSummary(value, {
+    showSnapshot, turnDuration, timings: turnTimings
+  });
   const description = details.join(" · ");
   // 复用编辑区现有主题弹层组件，不再创建一套配色或监听器；
   // 用户要求 Token 统计弹窗改为点击出现、去除 hover 出现逻辑，不再写入 DOM 原生 title，由 composerTooltips.update 与 aria-label 承载摘要。

@@ -2813,7 +2813,7 @@ test("Token 明细按双列显示整串数量与金额，汇总行同排显示�
   const value = c.normalizeComposerMetrics(h.value({ billing, totalTokens: 20_000_000 }));
   const content = c.composerMetricsDetail(value, [
     ["平均首字", "420ms"], ["本轮耗时", "32s"], ["缓存命中", "77.5%"],
-    ["输出速度", "150tk/s"], ["模型耗时", "28.4s"], ["工具耗时", "31.2s"],
+    ["输出速度", "150tk/s"], ["平均速度", "128tk/s"], ["模型耗时", "28.4s"], ["工具耗时", "31.2s"],
   ]);
   const root = c.element("div", "");
   content.render(root, false, () => {});
@@ -2825,7 +2825,7 @@ test("Token 明细按双列显示整串数量与金额，汇总行同排显示�
   assert.ok(nodes.every(node => !["table", "thead", "tbody", "tfoot", "tr", "td", "th"].includes(node.tag)));
   assert.equal(nodes.filter(node => node.attributes.role === "listitem").length, 5);
   assert.deepEqual(nodes.filter(node => node.className === "composer-metrics-detail-timing-item")
-    .map(node => node.textContent), ["输出速度150tk/s", "平均首字420ms", "缓存命中77.5%", "本轮耗时32s", "模型耗时28.4s", "工具耗时31.2s"]);
+    .map(node => node.textContent), ["输出速度150tk/s", "平均速度128tk/s", "平均首字420ms", "缓存命中77.5%", "本轮耗时32s", "模型耗时28.4s", "工具耗时31.2s"]);
   assert.deepEqual(nodes.filter(node => node.dataset.slot).map(node => node.dataset.slot),
     ["input", "output", "read", "turn-total", "session-total"]);
   const totalsRow = nodes.find(node => node.className === "composer-metrics-detail-totals");
@@ -2954,7 +2954,7 @@ test("Token 详情各类指标缺项后保持既有顺序，空指标不产生�
   const c = composerMetricsHarness().context;
   const metrics = { source: "codex-rollout", turnId: "turn", cachedInputTokens: null,
     billing: { models: [], rows: [], totalTokens: null, totalCostUsd: null } };
-  const order = ["输出速度", "平均首字", "缓存命中", "本轮耗时", "模型耗时", "工具耗时", "压缩耗时"];
+  const order = ["输出速度", "平均速度", "平均首字", "缓存命中", "本轮耗时", "模型耗时", "工具耗时", "压缩耗时"];
   for (let mask = 0; mask < 1 << order.length; mask++) {
     const entries = order.map((label, index) => [label, mask & 1 << index ? "0ms" : index % 2 ? null : " "]);
     const detail = c.composerMetricsDetail(metrics, [...entries].reverse().concat([["未知指标", "不展示"]]));
@@ -3017,38 +3017,41 @@ test("缓存写入的三种计价档只显示一格，先合计原始费用再�
 });
 
 
-test("模型耗时与平均首字遵循 7 项定稿口径：模型耗时含首字且与输出速度同分母，平均首字优先多步均值，不显示旧生成耗时", async () => {
+test("模型耗时、平均速度与平均首字遵循 8 项定稿口径：模型耗时含首字且与输出速度同分母，平均速度展示多轮均值且单轮也显示", async () => {
   const h = composerMetricsHarness(), c = h.context; let detail;
   c.composerTooltips = {update: (_node,_title,content) => {detail=content}};
   const shown = () => { const root=c.element("div"); detail?.render(root); return root.textContent };
   c.syncComposerMetrics();
-  h.complete(0, { outputTokens: 4800, timedOutputTokens: 4800, timedRequests: 4, steps: 4, requestDurationMs: 82_360, avgFirstTokenMs: 7741, firstTokenMs: 12_580, generationDurationMs: 38_690, llmDurationMs: 9999 });
+  h.complete(0, { outputTokens: 4800, timedOutputTokens: 4800, timedRequests: 4, steps: 4, requestDurationMs: 82_360, avgTokensPerSecond: 72.4, avgSpeedTurns: 3, avgFirstTokenMs: 7741, firstTokenMs: 12_580, generationDurationMs: 38_690, llmDurationMs: 9999 });
   await h.flush();
-  assert.match(shown(), /输出速度58tk\/s.*平均首字7\.74s.*模型耗时1m22s/);
-  assert.doesNotMatch(shown(), /生成耗时|模型请求耗时|推理|LLM 耗时|9999/);
-  assert.doesNotMatch(h.text(), /模型耗时|7\.74s/);
-  // 无 avgFirstTokenMs 时自动回退本轮首字耗时 firstTokenMs。
+  assert.match(shown(), /输出速度58tk\/s平均速度72tk\/s.*平均首字7\.74s.*模型耗时1m22s/);
+  assert.match(h.node.attributes["aria-label"], /平均速度 72tk\/s（3轮均值）/);
+  assert.doesNotMatch(shown(), /生成耗时|模型请求耗时|推理|LLM 耗时|9999|3轮均值/);
+  assert.doesNotMatch(h.text(), /模型耗时|平均速度|7\.74s/);
+  // 单轮有效（avgSpeedTurns === 1）时同样显示平均速度；无 avgFirstTokenMs 时自动回退本轮首字耗时 firstTokenMs。
   h.advance(2001); c.syncComposerMetrics();
-  h.complete(1, { outputTokens: 1000, timedOutputTokens: 1000, timedRequests: 2, steps: 2, requestDurationMs: 20_000, avgFirstTokenMs: null, firstTokenMs: 1240, generationDurationMs: 137 });
+  h.complete(1, { outputTokens: 1000, timedOutputTokens: 1000, timedRequests: 2, steps: 2, requestDurationMs: 20_000, avgTokensPerSecond: 50, avgSpeedTurns: 1, avgFirstTokenMs: null, firstTokenMs: 1240, generationDurationMs: 137 });
   await h.flush();
-  assert.match(shown(), /输出速度50tk\/s.*平均首字1\.24s.*模型耗时20s/);
+  assert.match(shown(), /输出速度50tk\/s平均速度50tk\/s.*平均首字1\.24s.*模型耗时20s/);
   assert.doesNotMatch(shown(), /生成耗时|模型请求耗时/);
-  // 有效请求计时缺失时隐藏输出速度、模型耗时与无效 avgFirstTokenMs，仍保留已观测 firstTokenMs。
+  // 有效请求计时缺失时隐藏输出速度、模型耗时与无效 avgFirstTokenMs；缺少有效 avgSpeedTurns 或 0 速度时忽略平均速度。
   h.advance(2001); c.syncComposerMetrics();
-  h.complete(2, { requestDurationMs: null, timedRequests: null, timedOutputTokens: null, tokensPerSecond: null, avgFirstTokenMs: 999, firstTokenMs: 850, llmDurationMs: 9999 });
+  h.complete(2, { requestDurationMs: null, timedRequests: null, timedOutputTokens: null, tokensPerSecond: null, avgTokensPerSecond: 88, avgSpeedTurns: 0, avgFirstTokenMs: 999, firstTokenMs: 850, llmDurationMs: 9999 });
   await h.flush();
   assert.match(shown(), /平均首字850ms/);
-  assert.doesNotMatch(shown(), /输出速度|模型耗时|生成耗时|999ms/);
-  // 新一轮发起但数据未更新前继续保留上一轮模型耗时与平均首字，新轮数据到达后立即切换。
+  assert.doesNotMatch(shown(), /输出速度|平均速度|模型耗时|生成耗时|999ms/);
+  assert.equal(c.normalizeComposerMetrics(h.value({ avgTokensPerSecond: 0, avgSpeedTurns: 1 })).avgTokensPerSecond, null, "0 输出平均速度应被忽略");
+  // 新一轮发起但数据未更新前继续保留上一轮输出速度、平均速度、模型耗时与平均首字，新轮数据到达后立即切换。
   h.advance(2001); c.syncComposerMetrics();
-  h.complete(3, { outputTokens: 480, timedOutputTokens: 480, timedRequests: 2, steps: 2, requestDurationMs: 10_000, avgFirstTokenMs: 973, firstTokenMs: 1180 });
+  h.complete(3, { outputTokens: 480, timedOutputTokens: 480, timedRequests: 2, steps: 2, requestDurationMs: 10_000, avgTokensPerSecond: 64, avgSpeedTurns: 2, avgFirstTokenMs: 973, firstTokenMs: 1180 });
   await h.flush();
-  assert.match(shown(), /输出速度48tk\/s.*平均首字973ms.*模型耗时10s/);
+  assert.match(shown(), /输出速度48tk\/s平均速度64tk\/s.*平均首字973ms.*模型耗时10s/);
   c.turns.set("next", {id:"next",items:[]}); c.renderComposerMetrics();
   assert.ok(detail, "新一轮数据尚未到达时仍保留上一轮弹窗详情");
-  assert.match(shown(), /输出速度48tk\/s.*平均首字973ms.*模型耗时10s/, "新一轮数据尚未到达时弹窗继续显示上一轮已有数据");
+  assert.match(shown(), /输出速度48tk\/s平均速度64tk\/s.*平均首字973ms.*模型耗时10s/, "新一轮数据尚未到达时弹窗继续显示上一轮已有数据");
   h.advance(2001); c.syncComposerMetrics();
-  h.complete(4, { turnId:"next", steps:1, turnTokens:100, tokensPerSecond:null, requestDurationMs:null, timedRequests:null, timedOutputTokens:null, avgFirstTokenMs:null, firstTokenMs:null });
+  h.complete(4, { turnId:"next", steps:1, turnTokens:100, tokensPerSecond:null, requestDurationMs:null, timedRequests:null, timedOutputTokens:null, avgTokensPerSecond:64, avgSpeedTurns:2, avgFirstTokenMs:null, firstTokenMs:null });
   await h.flush();
   assert.doesNotMatch(shown(), /输出速度|模型耗时|平均首字|生成耗时/, "新一轮数据到达后即切为新轮结果，不沿用上一轮模型耗时");
 });
+  assert.match(shown(), /平均速度64tk\/s/, "新轮尚无本轮速度时仍可展示历史有效轮次的平均速度");

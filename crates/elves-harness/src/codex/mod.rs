@@ -833,6 +833,20 @@ impl CodexHarness {
     pub async fn idle(&self) -> bool {
         self.release_blockers(Duration::ZERO).await.is_empty()
             && self
+    pub async fn side_session_timing_filters(
+        &self,
+        thread_id: &str,
+    ) -> Option<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )> {
+        self.projection
+            .read()
+            .await
+            .side_session_timing_filters(thread_id)
+    }
+
                 .projection
                 .read()
                 .await

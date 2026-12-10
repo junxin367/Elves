@@ -111,7 +111,20 @@ test("Token 弹窗在新轮发起但数据未更新前仍可打开并展示上�
   assert.doesNotMatch(auxSrc, /["'`]—tk\/s["'`]/);
   assert.match(auxSrc, /const hasMetricsSnapshot = Boolean\(metricsState\?\.value\);/);
   assert.match(auxSrc, /const showSnapshot = sameTurn \|\| hasMetricsSnapshot;/);
+  assert.match(auxSrc, /composerMetricsTimingSummary\(value,\s*\{/);
   assert.match(auxSrc, /const content = showSnapshot \? composerMetricsDetail\(value, timingData\) : null;/);
+  // 运行时校验主/侧共享的 composerMetricsTimingSummary 产出平均速度与轮数无障碍说明（并排除 0 速度）。
+  const sideSummary = c.composerMetricsTimingSummary(
+    c.normalizeComposerMetrics(h.value({ source: "codex-side", tokensPerSecond: null, requestDurationMs: null, timedRequests: null, timedOutputTokens: null, avgTokensPerSecond: 91.6, avgSpeedTurns: 3 })),
+    { showSnapshot: true, turnDuration: { durationMs: 4000 } }
+  );
+  assert.ok(sideSummary.timingData.some(([k, v]) => k === "平均速度" && v === "92tk/s"));
+  assert.ok(sideSummary.details.some(line => line.includes("平均速度 92tk/s（3轮均值）")));
+  const zeroSummary = c.composerMetricsTimingSummary(
+    c.normalizeComposerMetrics(h.value({ source: "codex-side", avgTokensPerSecond: 0, avgSpeedTurns: 1 })),
+    { showSnapshot: true }
+  );
+  assert.ok(!zeroSummary.timingData.some(([k]) => k === "平均速度"), "0 速度不进入侧边或主面板弹窗");
 });
 
 

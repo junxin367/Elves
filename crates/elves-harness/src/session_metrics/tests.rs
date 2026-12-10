@@ -217,6 +217,64 @@ fn claude_speed_requires_native_result_even_after_all_visible_output_is_settled(
     let finished = claude_at(&turns, Some(20_000));
     assert_eq!(finished["generationDurationMs"], 10_000);
     assert_eq!(finished["tokensPerSecond"], 65.0);
+    assert_eq!(finished["avgTokensPerSecond"], 65.0, "单轮有效时同样输出平均速度");
+    assert_eq!(finished["avgSpeedTurns"], 1);
+}
+
+#[test]
+fn claude_session_average_speed_uses_arithmetic_mean_of_valid_active_turns() {
+    let mut t1 = json!({"id":"t1","status":"completed","turnStartedAtMs":1_000,
+        "_nativeUserId":"u1","items":[{"type":"userMessage"}]});
+    observe_claude(&mut t1, &request("req-1", 100, 1_000));
+    t1["_metricsLlmDurationMs"] = json!(10_000); // 100 tk/s
+
+    let mut t2 = json!({"id":"t2","status":"completed","turnStartedAtMs":20_000,
+        "_nativeUserId":"u2","items":[{"type":"userMessage"}]});
+    observe_claude(&mut t2, &request("req-2", 100, 50));
+    t2["_metricsLlmDurationMs"] = json!(2_500); // 20 tk/s
+
+    let mut zero_out = json!({"id":"t-zero","status":"completed","turnStartedAtMs":25_000,
+        "_nativeUserId":"uz","items":[{"type":"userMessage"}]});
+    observe_claude(&mut zero_out, &request("req-z", 100, 0));
+    zero_out["_metricsLlmDurationMs"] = json!(1_000);
+
+    let mut failed = json!({"id":"t3","status":"failed","turnStartedAtMs":30_000,
+        "_nativeUserId":"u3","items":[{"type":"userMessage"}]});
+    observe_claude(&mut failed, &request("req-3", 100, 500));
+    failed["_metricsLlmDurationMs"] = json!(1_000);
+
+    let mut retired = json!({"id":"t-old","status":"completed","_metricsRetired":true,
+        "_nativeUserId":"u0","items":[{"type":"userMessage"}]});
+    observe_claude(&mut retired, &request("req-0", 100, 9_000));
+    retired["_metricsLlmDurationMs"] = json!(1_000);
+
+    // 算术平均 = (100 + 20) / 2 = 60 tk/s（若按加权则为 1050 / 12.5 = 84 tk/s），排除 0 输出、失败与已退役轮。
+    let metrics = claude_at(&[retired, t1, t2, zero_out, failed], None);
+    assert!(metrics["tokensPerSecond"].is_null(), "最新轮失败不输出本轮输出速度");
+    assert_eq!(metrics["avgTokensPerSecond"], 60.0);
+    assert_eq!(metrics["avgSpeedTurns"], 2);
+}
+
+#[test]
+fn codex_rollout_timing_context_handles_pagination_aborted_and_ambiguous_turns() {
+    let mut parser = CodexMetrics::default();
+    parser.consume(br#"{"type":"session_meta","payload":{"id":"th-1","history_base":{"thread_id":"00000000-0000-4000-8000-000000000001","end_byte_offset":100,"end_ordinal_exclusive":5}}}"#);
+    parser.consume(br#"{"type":"event_msg","timestamp":"2026-12-10T00:00:01Z","payload":{"type":"task_started","turn_id":"t1"}}"#);
+    parser.consume(br#"{"type":"token_usage_record","payload":{"thread_id":"th-1","turn_id":"t1","response_id":"r1","usage":{"output_tokens":100}}}"#);
+    parser.consume(br#"{"type":"event_msg","timestamp":"2026-12-10T00:00:02Z","payload":{"type":"task_complete","turn_id":"t1"}}"#);
+    parser.consume(br#"{"type":"event_msg","timestamp":"2026-12-10T00:00:03Z","payload":{"type":"task_started","turn_id":"t2"}}"#);
+    parser.consume(br#"{"type":"token_usage_record","payload":{"thread_id":"th-1","turn_id":"t2","response_id":"r2","usage":{"output_tokens":200}}}"#);
+    parser.consume(br#"{"type":"event_msg","timestamp":"2026-12-10T00:00:04Z","payload":{"type":"turn_aborted","turn_id":"t2"}}"#);
+    parser.consume(br#"{"type":"event_msg","timestamp":"2026-12-10T00:00:05Z","payload":{"type":"task_started","turn_id":"t3"}}"#);
+    parser.consume(br#"{"type":"token_usage_record","payload":{"thread_id":"th-1","turn_id":"t3","response_id":"r3","usage":{"output_tokens":300}}}"#);
+    parser.consume(br#"{"type":"token_usage_record","payload":{"thread_id":"th-other","turn_id":"t3","response_id":"r4","usage":{"output_tokens":400}}}"#);
+    let ctx = parser.timing_context("th-1");
+    assert!(ctx.allowed_turns.is_none(), "含 history_base 跨分页 rollout 不以末页 seen_turns 截断前段历史轮");
+    assert!(ctx.witnesses_by_turn.contains_key("t1"));
+    assert!(ctx.witnesses_by_turn.contains_key("t2"));
+    assert!(!ctx.witnesses_by_turn.contains_key("t3"), "跨线程冲突轮不保留 witness");
+    assert!(ctx.excluded_turns.contains("t3"), "响应归属歧义轮必须进入 excluded_turns 防止绕过");
+    assert!(ctx.excluded_from_avg.contains("t2"), "turn_aborted 轮不计入平均速度");
 }
 
 #[test]

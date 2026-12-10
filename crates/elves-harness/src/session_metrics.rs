@@ -1,5 +1,5 @@
 //! 编辑框底行只读原生用量；与发送、审批及正文投影互不等待。
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -405,6 +405,36 @@ pub(super) fn restore_claude_request_fee(req: &mut Value, orig: &Value) {
     }
 }
 
+fn claude_turn_request_totals(turn: &Value) -> Option<crate::request_metrics::RequestTotals> {
+    if turn["_metricsRetired"] == true
+        || matches!(
+            turn["status"].as_str(),
+            Some("failed" | "interrupted" | "cancelled")
+        )
+    {
+        return None;
+    }
+    let ms = count(&turn["_metricsLlmDurationMs"])?;
+    let us = ms.checked_mul(1000)?;
+    let requests = turn["_metricsRequests"].as_object()?;
+    if requests.is_empty() {
+        return None;
+    }
+    let mut output = 0_u64;
+    let mut steps = 0_u64;
+    for r in requests.values() {
+        if r["apiTimingIneligible"] == true {
+            return None;
+        }
+        let req_out = count(&r["outputTokens"])?;
+        output = output.saturating_add(req_out);
+        steps = steps.saturating_add(count(&r["steps"]).unwrap_or(0));
+    }
+    let mut totals = crate::request_metrics::RequestTotals::default();
+    totals.add(output, us, steps)?;
+    Some(totals)
+}
+
 pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
     let latest = turns.iter().rev().find(|turn| {
         turn["items"]
@@ -545,19 +575,30 @@ pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
     if let Some(ms) = live_duration {
         metrics["durationMs"] = json!(ms);
     }
-    if let Some(ms) = latest.and_then(|turn| count(&turn["_metricsLlmDurationMs"])) {
+    if let Some(turn) = latest
+        && let Some(ms) = count(&turn["_metricsLlmDurationMs"])
+    {
         metrics["llmDurationMs"] = json!(ms);
         // 宿主已按同一 CLI 进程的连续结果差分，并核对本轮全部消息身份。不能拆成逐请求速度。
-        if let Some(turn) = latest
-            && !matches!(turn["status"].as_str(), Some("failed" | "interrupted" | "cancelled"))
-            && let Some(requests) = turn["_metricsRequests"].as_object()
-            && requests.values().all(|r| r["apiTimingIneligible"] != true && count(&r["outputTokens"]).is_some())
-            && let Some(us) = ms.checked_mul(1000)
-        {
-            let mut totals = crate::request_metrics::RequestTotals::default();
-            if totals.add(output, us, steps).is_some() { totals.apply(&mut metrics); }
+        if let Some(totals) = claude_turn_request_totals(turn) {
+            totals.apply(&mut metrics);
         }
     }
+    // 用户要求（2026-12-10）：按有效分支内各轮输出速度的算术平均值汇总会话平均速度（单轮有效时同样输出）。
+    let mut session_speed = crate::request_metrics::SessionSpeedAverage::default();
+    for turn in turns {
+        if turn["_metricsRetired"] == true
+            || !turn["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["type"] == "userMessage"))
+        {
+            continue;
+        }
+        if let Some(totals) = claude_turn_request_totals(turn) {
+            session_speed.add_turn(totals);
+        }
+    }
+    session_speed.apply(&mut metrics);
     // 用户要求汇总本轮各次模型生成区间；缺任一次首尾输出证据就隐藏，不用旧 API 总耗时替代。
     if let Some(turn) = latest
         && let Some(requests) = turn["_metricsRequests"].as_object().filter(|requests| !requests.is_empty())
@@ -846,6 +887,14 @@ struct CodexMetrics {
     response_outputs: BTreeMap<String, Option<u64>>,
     response_thread: Option<String>,
     response_ambiguous: bool,
+    /// 按 FIFO 保留同会话最近 1024 个有效历史轮次的响应输出证据，供多轮平均速度与代理日志逐笔对账。
+    turn_witnesses: BTreeMap<String, (String, BTreeMap<String, Option<u64>>)>,
+    turn_witness_order: VecDeque<String>,
+    ambiguous_turns: HashSet<String>,
+    aborted_turns: HashSet<String>,
+    seen_turns: HashSet<String>,
+    seen_turns_capped: bool,
+    has_history_base: bool,
     model: String,
     service_tier: Value,
     billing_parts: Vec<Value>,
@@ -875,7 +924,8 @@ impl CodexMetrics {
     fn consume(&mut self, line: &[u8]) {
         // 正文和图片不参与统计，不解析它们的大 JSON。
         if ![
-            b"\"token_count\"".as_slice(),
+            b"\"session_meta\"".as_slice(),
+            b"\"token_count\"",
             b"\"token_usage_record\"",
             b"\"task_started\"",
             b"\"task_complete\"",
@@ -893,6 +943,13 @@ impl CodexMetrics {
             return;
         };
         let payload = &row["payload"];
+        if row["type"] == "session_meta" {
+            // 跨分页 rollout（含 history_base）只覆盖最新分页；标记后不以当前分页 seen_turns 截断前段有效历史轮。
+            if !payload["history_base"].is_null() {
+                self.has_history_base = true;
+            }
+            return;
+        }
         if row["type"] == "token_usage_record" {
             // 只有完全一致的原生响应身份可与代理摘要对账；用量仍只由 token_count 路径累计。
             if self.turn_id.is_empty() || payload["turn_id"] != self.turn_id || self.response_ambiguous { return; }
@@ -903,6 +960,8 @@ impl CodexMetrics {
                     || self.response_outputs.len()>=billing::MAX_PARTS && !self.response_outputs.contains_key(id) {
                     self.response_ambiguous=true;
                     self.response_outputs.clear();
+                    self.ambiguous_turns.insert(self.turn_id.clone());
+                    self.turn_witnesses.remove(&self.turn_id);
                 } else {
                     self.response_thread.get_or_insert_with(||thread.into());
                     self.response_outputs.entry(id.into()).and_modify(|n|{if *n!=Some(out){*n=None;}}).or_insert(Some(out));
@@ -939,6 +998,43 @@ impl CodexMetrics {
                     return;
                 };
                 if self.turn_id != id {
+                    if !self.turn_id.is_empty() {
+                        if !self.response_ambiguous
+                            && let Some(thread) = self.response_thread.clone()
+                            && !self.response_outputs.is_empty()
+                        {
+                            // FIFO 保留最新 1024 轮 witness，避免长会话丢弃近期轮次。
+                            if !self.turn_witnesses.contains_key(&self.turn_id) {
+                                while self.turn_witnesses.len() >= 1024 {
+                                    let Some(oldest) = self.turn_witness_order.pop_front() else {
+                                        break;
+                                    };
+                                    self.turn_witnesses.remove(&oldest);
+                                }
+                                self.turn_witness_order.push_back(self.turn_id.clone());
+                            }
+                            self.turn_witnesses.insert(
+                                self.turn_id.clone(),
+                                (thread, std::mem::take(&mut self.response_outputs)),
+                            );
+                        } else {
+                            // 响应归属歧义或重入切出时无输出证据，均清理该轮旧存档防止复活。
+                            if self.turn_witnesses.remove(&self.turn_id).is_some() {
+                                self.turn_witness_order.retain(|t| t != &self.turn_id);
+                            }
+                            if self.response_ambiguous {
+                                self.ambiguous_turns.insert(self.turn_id.clone());
+                            }
+                        }
+                    }
+                    if !self.seen_turns_capped {
+                        if self.seen_turns.len() < 4096 || self.seen_turns.contains(id) {
+                            self.seen_turns.insert(id.to_owned());
+                        } else {
+                            self.seen_turns_capped = true;
+                            self.seen_turns.clear();
+                        }
+                    }
                     self.turn_id = id.to_owned();
                     self.started = at;
                     self.ended = None;
@@ -955,7 +1051,18 @@ impl CodexMetrics {
                     self.billing_complete = true;
                 }
             }
-            Some("task_complete" | "task_completed" | "task_aborted" | "turn_aborted") => {
+            Some(kind @ ("task_complete" | "task_completed" | "task_aborted" | "turn_aborted")) => {
+                let target_turn = payload["turn_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(self.turn_id.as_str());
+                if !target_turn.is_empty() {
+                    if matches!(kind, "task_aborted" | "turn_aborted") {
+                        self.aborted_turns.insert(target_turn.to_owned());
+                    } else {
+                        self.aborted_turns.remove(target_turn);
+                    }
+                }
                 if let Some(at) = at
                     && payload["turn_id"]
                         .as_str()
@@ -1122,6 +1229,45 @@ impl CodexMetrics {
         }
         value
     }
+
+    fn timing_context(&self, thread: &str) -> CodexRolloutTimingContext {
+        let mut witnesses_by_turn: BTreeMap<String, BTreeMap<String, Option<u64>>> =
+            BTreeMap::new();
+        for (turn, (witness_thread, outputs)) in &self.turn_witnesses {
+            if witness_thread == thread {
+                witnesses_by_turn.insert(turn.clone(), outputs.clone());
+            }
+        }
+        if !self.turn_id.is_empty()
+            && !self.response_ambiguous
+            && self.response_thread.as_deref() == Some(thread)
+            && !self.response_outputs.is_empty()
+        {
+            witnesses_by_turn.insert(self.turn_id.clone(), self.response_outputs.clone());
+        } else if !self.turn_id.is_empty() {
+            witnesses_by_turn.remove(&self.turn_id);
+        }
+        let mut excluded_turns = self.ambiguous_turns.clone();
+        if self.response_ambiguous && !self.turn_id.is_empty() {
+            excluded_turns.insert(self.turn_id.clone());
+        }
+        let allowed_turns =
+            (!self.tail_skipped && !self.has_history_base && !self.seen_turns_capped)
+                .then(|| self.seen_turns.clone());
+        CodexRolloutTimingContext {
+            witnesses_by_turn,
+            allowed_turns,
+            excluded_turns,
+            excluded_from_avg: self.aborted_turns.clone(),
+        }
+    }
+}
+
+struct CodexRolloutTimingContext {
+    witnesses_by_turn: BTreeMap<String, BTreeMap<String, Option<u64>>>,
+    allowed_turns: Option<HashSet<String>>,
+    excluded_turns: HashSet<String>,
+    excluded_from_avg: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -1156,19 +1302,40 @@ pub(super) fn codex_thread_live(
 
 pub(super) fn codex_thread_live_at(dir: &Path, home: &Path, id: &str, first_token: Option<(String,u64)>,
     attached: bool, live_turn: Option<(String,u64)>) -> Value {
-    let mut value = super::context_usage::rollout_path(home,id).and_then(|path|
-        read_codex_kind(&path, first_token, attached, live_turn.as_ref(), Some((dir,home,id))).ok()).unwrap_or(Value::Null);
-    if let Some((turn,_)) = live_turn
+    let (mut value, timing_ctx) = super::context_usage::rollout_path(home, id)
+        .and_then(|path| {
+            read_codex_kind_with_context(&path, first_token, attached, live_turn.as_ref(), Some((dir, home, id))).ok()
+        })
+        .unwrap_or((Value::Null, None));
+    if let Some((turn, _)) = live_turn
         && value["turnId"] != turn
     {
         // 钩子可能比首个 rollout 用量更早；只创建当前轮的速度，不把之前的本轮用量改名搬过来。
-        let mut fresh=json!({"source":if attached {"codex-side"} else {"codex-rollout"},"turnId":turn});
-        if let Some(totals)=crate::codex_request_timing::read(dir,home,id,&turn,None) {
+        // 复用 rollout 已解析的 witnesses、有效轮白名单与中止/冲突排除集，避免窗口期内复活已回退旧轮或丢失纯代理历史轮。
+        let mut fresh = json!({"source": if attached { "codex-side" } else { "codex-rollout" }, "turnId": turn});
+        let session_timing = match &timing_ctx {
+            Some(ctx) => crate::codex_request_timing::read_session(
+                dir,
+                home,
+                id,
+                &turn,
+                None,
+                Some(&ctx.witnesses_by_turn),
+                ctx.allowed_turns.as_ref(),
+                (!ctx.excluded_turns.is_empty()).then_some(&ctx.excluded_turns),
+                (!ctx.excluded_from_avg.is_empty()).then_some(&ctx.excluded_from_avg),
+            ),
+            None => crate::codex_request_timing::read_session(
+                dir, home, id, &turn, None, None, None, None, None,
+            ),
+        };
+        if let Some(totals) = session_timing.current {
             totals.apply(&mut fresh);
-            value=fresh;
+            session_timing.session_avg.apply(&mut fresh);
+            value = fresh;
         }
     }
-    with_cache_expiry(value,id)
+    with_cache_expiry(value, id)
 }
 
 #[cfg(test)]
@@ -1184,13 +1351,24 @@ fn read_codex_with_first_token(
     read_codex_kind(path, first_token, false, None, None)
 }
 
+#[cfg(test)]
 fn read_codex_kind(
     path: &Path,
     first_token: Option<(String, u64)>,
     attached: bool,
     live_turn: Option<&(String, u64)>,
-    source: Option<(&Path,&Path,&str)>,
+    source: Option<(&Path, &Path, &str)>,
 ) -> std::io::Result<Value> {
+    read_codex_kind_with_context(path, first_token, attached, live_turn, source).map(|(v, _)| v)
+}
+
+fn read_codex_kind_with_context(
+    path: &Path,
+    first_token: Option<(String, u64)>,
+    attached: bool,
+    live_turn: Option<&(String, u64)>,
+    source: Option<(&Path, &Path, &str)>,
+) -> std::io::Result<(Value, Option<CodexRolloutTimingContext>)> {
     let project = |parser: &CodexMetrics| {
         let mut metrics = parser.value_for_thread_at(first_token.clone(), attached, live_turn);
         // 同一主会话可由多个原生分页文件组成；临时/持久侧边绝不能借父会话的消费。
@@ -1203,13 +1381,27 @@ fn read_codex_kind(
                 book.attach(&mut metrics, true);
             }
         }
-        if let Some((dir,home,thread))=source && !parser.turn_id.is_empty() {
-            let witnesses=(!parser.response_ambiguous && parser.response_thread.as_deref()==Some(thread)).then_some(&parser.response_outputs);
-            if let Some(totals)=crate::codex_request_timing::read(dir,home,thread,&parser.turn_id,witnesses) {
+        let timing_ctx = source.map(|(_, _, thread)| parser.timing_context(thread));
+        if let (Some((dir, home, thread)), Some(ctx)) = (source, timing_ctx.as_ref())
+            && !parser.turn_id.is_empty()
+        {
+            let session_timing = crate::codex_request_timing::read_session(
+                dir,
+                home,
+                thread,
+                &parser.turn_id,
+                None,
+                Some(&ctx.witnesses_by_turn),
+                ctx.allowed_turns.as_ref(),
+                (!ctx.excluded_turns.is_empty()).then_some(&ctx.excluded_turns),
+                (!ctx.excluded_from_avg.is_empty()).then_some(&ctx.excluded_from_avg),
+            );
+            if let Some(totals) = session_timing.current {
                 totals.apply(&mut metrics);
             }
+            session_timing.session_avg.apply(&mut metrics);
         }
-        metrics
+        (metrics, timing_ctx)
     };
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));

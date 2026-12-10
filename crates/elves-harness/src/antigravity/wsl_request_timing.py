@@ -6,12 +6,13 @@
   仅解码 `steps` / `gen_metadata` 中用于计速与平均首字的计时与核对字段，不读取或输出任何正文、提示词、工具参数或凭据。
 
 输入（stdin JSON）：
-  {"dir": "antigravity-cli", "id": "<native_id>", "witnesses": [[step, output, at_ms], ...], "hints": [gen_idx, ...]}
+  {"dir": "antigravity-cli", "id": "<native_id>", "witnesses": [[step, output, at_ms], ...], "hints": [gen_idx, ...], "cached_fps": {"<step>": "<fp>", ...}}
 
 输出（stdout JSON）：
-  {"paired": [[step, output, total_us, first_us, gen_idx], ...]} 或 null（不可读/一致性不满足）
+  {"paired": [[step, output, total_us, first_us, gen_idx], ...], "ineligible": [[step, gen_idx], ...], "reused": [step, ...], "fingerprints": {"<step>": "<fp>", ...}, "truncated": false}
+  或 null（不可读/一致性不满足）
 """
-import json, os, pathlib, re, sqlite3, stat, sys
+import hashlib, json, os, pathlib, re, sqlite3, stat, sys
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 PRODUCTS = ("antigravity-cli", "antigravity", "antigravity-ide")
@@ -246,12 +247,15 @@ def decode_generation(buf):
     return chat, indices, execution, error, injected
 
 
+def step_fingerprint(execution, msg, resp, out, c_us, f_us):
+    raw = f"{execution}\0{msg}\0{resp}\0{out}\0{c_us}\0{f_us}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def paired_generation(data, keys):
     try:
         chat, indices, execution, error, injected = decode_generation(data)
     except Exception:
-        return None
-    if error or injected or chat is None:
         return None
     matched = None
     for idx in indices:
@@ -262,28 +266,28 @@ def paired_generation(data, keys):
     if matched is None:
         return None
     k_exec, k_msg, k_resp, k_out = keys[matched]
+    if execution != k_exec:
+        return None
+    if error or injected:
+        return ("ineligible", matched)
+    if chat is None:
+        return None
     usage, first, stream, retries, attempts = chat
     if usage is None:
         return None
     u_out, u_msg, u_resp = usage
-    if (
-        execution != k_exec
-        or u_resp != k_resp
-        or u_msg != k_msg
-        or u_out != k_out
-        or retries != 0
-        or len(attempts) > 1
-        or any(a_err or a_reason != 0 for a_err, a_reason in attempts)
-    ):
+    if u_resp != k_resp or u_msg != k_msg or u_out != k_out:
         return None
+    if retries != 0 or len(attempts) > 1 or any(a_err or a_reason != 0 for a_err, a_reason in attempts):
+        return ("ineligible", matched)
     first_us = time_micros(first)
     stream_us = time_micros(stream)
     if first_us is None or stream_us is None:
-        return None
+        return ("ineligible", matched)
     total_us = first_us + stream_us
     if total_us <= 0 or total_us > MAX_U64:
-        return None
-    return matched, k_out, total_us, first_us, k_resp
+        return ("ineligible", matched)
+    return ("paired", matched, k_out, total_us, first_us, k_resp)
 
 
 def main():
@@ -323,6 +327,13 @@ def main():
             if isinstance(h, int) and not isinstance(h, bool):
                 hints.append(h)
 
+    raw_cached_fps = req.get("cached_fps")
+    cached_fps = {}
+    if isinstance(raw_cached_fps, dict) and len(raw_cached_fps) <= 4096:
+        for k, v in raw_cached_fps.items():
+            if isinstance(k, str) and k.isdigit() and isinstance(v, str) and len(v) == 16:
+                cached_fps[int(k)] = v
+
     home = os.path.expanduser("~")
     gemini_root = os.path.realpath(os.path.join(home, ".gemini"))
     state = inspect_db(gemini_root, product, cid)
@@ -347,6 +358,9 @@ def main():
             fail()
 
         keys = {}
+        reused_steps = []
+        seen_resp = set()
+        fingerprints = {}
         for idx, (w_out, w_at) in sorted(wanted.items()):
             row = con.execute(
                 "SELECT metadata FROM steps WHERE idx=? AND step_type=15 AND status=3 AND length(metadata)<=65536",
@@ -373,11 +387,24 @@ def main():
                 continue
             if any((not v or len(v.encode("utf-8")) > 512) for v in (u_resp, u_msg, execution)):
                 continue
+            fp = step_fingerprint(execution, u_msg, u_resp, w_out, c_us, f_us)
+            fingerprints[str(idx)] = fp
+            # 历史已解析步的 steps 元数据指纹未变化时直接复用上次 gen_metadata 结论，
+            # 避免每 2 秒用 Python 重解码全部历史大 BLOB 引发 4 秒超时。
+            if cached_fps.get(idx) == fp:
+                if u_resp in seen_resp:
+                    fail()
+                seen_resp.add(u_resp)
+                reused_steps.append(idx)
+                continue
             keys[idx] = (execution, u_msg, u_resp, w_out)
 
         paired = {}
+        ineligible = {}
         checked = set()
         for gidx in hints:
+            if not keys or len(paired) + len(ineligible) == len(keys):
+                break
             if gidx in checked:
                 continue
             checked.add(gidx)
@@ -388,10 +415,15 @@ def main():
             if row and isinstance(row[0], (bytes, bytearray)):
                 hit = paired_generation(bytes(row[0]), keys)
                 if hit is not None:
-                    matched, out, total_us, first_us, resp = hit
-                    paired[matched] = (out, total_us, first_us, gidx, resp)
+                    if hit[0] == "paired":
+                        _, matched, out, total_us, first_us, resp = hit
+                        ineligible.pop(matched, None)
+                        paired[matched] = (out, total_us, first_us, gidx, resp)
+                    elif hit[1] not in paired:
+                        ineligible[hit[1]] = gidx
 
-        if len(paired) < len(keys):
+        truncated = False
+        if len(paired) + len(ineligible) < len(keys):
             rows = con.execute(
                 "SELECT idx FROM gen_metadata WHERE length(data)<=8388608 ORDER BY idx DESC LIMIT 8192"
             ).fetchall()
@@ -408,12 +440,17 @@ def main():
                 blob = bytes(row[0])
                 total_bytes += len(blob)
                 if total_bytes > MAX_GEN_BYTES:
+                    truncated = True
                     break
                 hit = paired_generation(blob, keys)
                 if hit is not None:
-                    matched, out, total_us, first_us, resp = hit
-                    paired[matched] = (out, total_us, first_us, gidx, resp)
-                if len(paired) == len(keys):
+                    if hit[0] == "paired":
+                        _, matched, out, total_us, first_us, resp = hit
+                        ineligible.pop(matched, None)
+                        paired[matched] = (out, total_us, first_us, gidx, resp)
+                    elif hit[1] not in paired:
+                        ineligible[hit[1]] = gidx
+                if len(paired) + len(ineligible) == len(keys):
                     break
 
         if not wal:
@@ -422,7 +459,6 @@ def main():
             if not after_row or after_row[0] != before_ver or after_state != state:
                 fail()
 
-        seen_resp = set()
         out_list = []
         for idx in sorted(paired):
             out, total_us, first_us, gidx, resp = paired[idx]
@@ -431,7 +467,15 @@ def main():
             seen_resp.add(resp)
             out_list.append([idx, out, total_us, first_us, gidx])
 
-        print(json.dumps({"paired": out_list}, separators=(",", ":")))
+        ineligible_list = [[idx, ineligible[idx]] for idx in sorted(ineligible)]
+
+        print(json.dumps({
+            "paired": out_list,
+            "ineligible": ineligible_list,
+            "reused": reused_steps,
+            "fingerprints": fingerprints,
+            "truncated": truncated,
+        }, separators=(",", ":")))
     except Exception:
         fail()
     finally:

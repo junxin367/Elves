@@ -855,6 +855,41 @@ impl SideThread {
             .all(|item| item["type"] == "contextCompaction")
     }
 
+    /// 返回临时侧边的 `(allowed_turns, excluded_turns, excluded_from_avg)`，供多轮平均速度过滤纯压缩轮与失败/中断/取消轮。
+    pub(super) fn timing_turn_filters(
+        &self,
+    ) -> (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ) {
+        let mut allowed = std::collections::HashSet::new();
+        let mut excluded = std::collections::HashSet::new();
+        let mut excluded_from_avg = std::collections::HashSet::new();
+        for turn in &self.turns {
+            let Some(id) = turn["id"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if self.is_turn_compaction_only(turn) {
+                excluded.insert(id.to_owned());
+                continue;
+            }
+            allowed.insert(id.to_owned());
+            if matches!(
+                turn["status"].as_str(),
+                Some("failed" | "interrupted" | "cancelled")
+            ) {
+                excluded_from_avg.insert(id.to_owned());
+            }
+        }
+        for id in &self.standalone_compaction_turns {
+            if !allowed.contains(id) {
+                excluded.insert(id.clone());
+            }
+        }
+        (allowed, excluded, excluded_from_avg)
+    }
+
     fn observe(&mut self, frame: &Value) {
         let params = &frame["params"];
         if frame["method"] == "thread/tokenUsage/updated" {
