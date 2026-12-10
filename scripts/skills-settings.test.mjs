@@ -401,3 +401,12 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", () => {
     assert.match(args, /,\s*true\s*,?\s*$/, `Skills 设置页 notice 调用必须为异常通知（第二参数为 true），实际参数：${args}`);
   }
 });
+
+test("Skill 与 MCP 管理名称右侧标签与名称等高（18px）并保持紧凑均衡内边距", () => {
+  const css = fs.readFileSync(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.mcp-name-main\{--mcp-name-line-height:18px;/);
+  assert.match(css, /\.mcp-server-name\{[^}]*line-height:var\(--mcp-name-line-height,18px\)/);
+  assert.match(css, /\.mcp-name-main>\.ui-badge,\.mcp-import-item-top>\.ui-badge\{[^}]*height:var\(--mcp-name-line-height,18px\);padding:0 5px 1px;border-radius:5px\}/);
+  assert.match(css, /\.mcp-name-main>\.ui-badge\.mcp-badge-mono,\.mcp-import-item-top>\.ui-badge\.mcp-badge-mono\{padding:0 5px\}/);
+  assert.match(css, /\.mcp-name-main>\.ui-badge\.skill-id-badge\{[^}]*line-height:calc\(var\(--mcp-name-line-height,18px\) - 2px\)\}/);
+});

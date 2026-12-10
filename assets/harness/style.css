@@ -4516,15 +4516,19 @@ body{font-weight:var(--ui-font-weight,400)}
 .mcp-table tbody tr.is-inactive .mcp-server-name{color:var(--text-secondary)}
 /* 不在 td 上设 overflow:hidden，确保 .is-sticky-left::after 右侧滚动阴影贯穿整张表格高度；文本省略由内部容器负责 */
 .mcp-table tbody td.mcp-cell-name{padding:11px 16px}
-.mcp-name-main{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:nowrap;overflow:hidden}
-.mcp-name-main>.ui-badge{flex-shrink:0}
+/* 用户要求（2026-12-10）：Skill / MCP 管理列表（桌面表格、移动端卡片及导入弹窗）名称右侧标签需：
+ * 1) 与名称占用高度严格一致（共用 --mcp-name-line-height:18px，与骨架屏 sTag 18px 同步，避免带标签行被撑高）；
+ * 2) 减少上下留白并使上下间距视觉一致（18px 外高含 2px 边框、16px 内容区，非等宽中文标签采用 padding:0 5px 1px 抵消 Windows 微软雅黑字形偏下，实测上下均为 3px；等宽 .mcp-badge-mono 无偏下保持 padding:0 5px，.skill-id-badge 联动 line-height:16px）。 */
+.mcp-name-main{--mcp-name-line-height:18px;display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:nowrap;overflow:hidden}
+.mcp-name-main>.ui-badge,.mcp-import-item-top>.ui-badge{flex-shrink:0;height:var(--mcp-name-line-height,18px);padding:0 5px 1px;border-radius:5px}
+.mcp-name-main>.ui-badge.mcp-badge-mono,.mcp-import-item-top>.ui-badge.mcp-badge-mono{padding:0 5px}
 /* 仅针对 Skills 长目录标识（.skill-id-badge）启用截断，避免影响 MCP 传输协议徽章（stdio/http/sse），同时遵循 DESIGN.md #65 不越过列边界。 */
-.mcp-name-main>.ui-badge.skill-id-badge{display:block;flex:0 2 auto;min-width:0;max-width:140px;overflow:hidden;text-overflow:ellipsis;line-height:18px}
-.mcp-import-item-top>.ui-badge.skill-id-badge{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;line-height:18px}
+.mcp-name-main>.ui-badge.skill-id-badge{display:block;flex:0 2 auto;min-width:0;max-width:140px;overflow:hidden;text-overflow:ellipsis;padding:0 5px;line-height:calc(var(--mcp-name-line-height,18px) - 2px)}
+.mcp-import-item-top>.ui-badge.skill-id-badge{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;padding:0 5px;line-height:calc(var(--mcp-name-line-height,18px) - 2px)}
 .mcp-status-dot{width:6px;height:6px;border-radius:50%;flex:0 0 6px;background:var(--muted);opacity:.55}
 .mcp-status-dot.is-active{background:var(--green);opacity:1}
 .mcp-status-dot.is-conflict{background:var(--warning);opacity:1}
-.mcp-server-name{font-size:var(--control-font-size-md,13px);font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.mcp-server-name{font-size:var(--control-font-size-md,13px);line-height:var(--mcp-name-line-height,18px);font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .mcp-badge-mono{font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace)}
 .mcp-target-sub{margin-top:3px;padding-left:14px;font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:var(--control-font-size-sm,12px);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;user-select:text}
 
@@ -4606,7 +4610,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .mcp-import-item.is-conflict{border-color:color-mix(in srgb,var(--warning) 45%,var(--line))}
 .mcp-import-item.is-multi-source{cursor:default;border-color:color-mix(in srgb,var(--warning) 45%,var(--line))}
 .mcp-import-item-copy{flex:1 1 auto;min-width:0}
-.mcp-import-item-top{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.mcp-import-item-top{--mcp-name-line-height:18px;display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .mcp-import-preview{margin-top:4px;font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:var(--control-font-size-sm,12px);color:var(--muted);word-break:break-all}
 .mcp-import-conflict-note{margin-top:4px;font-size:var(--menu-description-font-size,11px);color:var(--warning-text,var(--warning))}
 .mcp-import-sources{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
