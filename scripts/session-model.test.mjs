@@ -2069,7 +2069,7 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
   const { sessionInstances, setSessionInstances } = await import("../assets/harness/features/session/instances.js");
   const optionsState = await import("../assets/harness/features/composer/options-state.js");
   const {
-    skillCatalogs, skillScopeKey, setSkillScope, setAppliedSkillCatalog
+    skillCatalogs, skillScopeKey, setSkillScope, setAppliedSkillCatalog, stopCatalogRefresh
   } = await import("../assets/harness/features/composer/skill-catalog.js");
   const { registerActions } = await import("../assets/harness/core/actions.js");
 
@@ -2079,7 +2079,11 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
   const prevInstancesList = sessionInstances;
   const prevModels = optionsState.models;
   const prevModelsLoadedAt = optionsState.modelsLoadedAt;
+  const prevModelsNeedsRevalidate = optionsState.modelsNeedsRevalidate;
+  const prevModelsRetryAt = optionsState.modelsRetryAt;
+  const prevModelsScope = optionsState.modelsScope;
   const prevModelDefaults = optionsState.modelDefaults;
+  const prevFetch = globalThis.fetch;
   const threadId = "antigravity-r1-sync-1";
   appearance.sessionInstances = { ...(prevSessionInstancesPref || {}), "antigravity:local": true };
   setSessionInstances([{ id: "antigravity:local", backend: "antigravity", installed: true }]);
@@ -2195,19 +2199,37 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
       nativeCapabilities: { goal: false, compact: true, fork: null }
     };
     liveStoreMod.getLiveThreadStore(scope, threadId).thread = { ...state.thread };
+    // 回归防护（W5-4）：对齐 modelsScope 并清除旧槽位确保 ownsMainMirror() 为真，同时拦截 globalThis.fetch
+    // 防止在宿主机启动 Elves 服务（127.0.0.1:45223）时穿透发出真实 /api/read/models 请求导致 403 并挂起 60s 重试定时器。
+    optionsState.removeModelCatalogEntry("antigravity:local");
+    optionsState.setModelsScope("antigravity:local");
     optionsState.setModels([{ id: "gemini-4-neon" }]);
     optionsState.setModelsLoadedAt(Date.now());
+    optionsState.setModelsNeedsRevalidate(false);
+    optionsState.setModelsRetryAt(0);
     optionsState.setModelDefaults({ nativeCapabilities: { goal: false, compact: true, fork: true } });
+    let fetchCalls = 0;
+    globalThis.fetch = async url => {
+      fetchCalls += 1;
+      throw new Error(`canReuseLoaded 早退测试不应穿透发出真实网络请求: ${url}`);
+    };
     const beforeModelUpdates = composerUpdates;
     const beforeModelSchedules = messageSchedules;
     await loadModels(false);
+    assert.equal(fetchCalls, 0, "loadModels 命中 canReuseLoaded 早退时不得穿透请求 /api/read/models");
     assert.equal(state.thread.capabilities.forkThread, true, "loadModels canReuseLoaded 早退时仍须补同步 AGY fork 能力");
     assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId).thread.capabilities.forkThread, true);
     assert.ok(composerUpdates > beforeModelUpdates, "loadModels 补同步后必须刷新 composer");
     assert.ok(messageSchedules > beforeModelSchedules, "loadModels 补同步后必须调度正文重绘");
   } finally {
+    stopCatalogRefresh();
+    globalThis.fetch = prevFetch;
+    optionsState.removeModelCatalogEntry("antigravity:local");
+    optionsState.setModelsScope(prevModelsScope);
     optionsState.setModels(prevModels);
     optionsState.setModelsLoadedAt(prevModelsLoadedAt);
+    optionsState.setModelsNeedsRevalidate(prevModelsNeedsRevalidate);
+    optionsState.setModelsRetryAt(prevModelsRetryAt);
     optionsState.setModelDefaults(prevModelDefaults);
     appearance.sessionInstances = prevSessionInstancesPref;
     setSessionInstances(prevInstancesList);

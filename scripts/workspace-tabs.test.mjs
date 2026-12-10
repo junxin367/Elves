@@ -112,6 +112,11 @@ async function harness({ desktop = true, android = false, createSideThread, open
       for (const child of children) {
         if (child == null) continue;
         if (typeof child === "string") { this._text += child; continue; }
+        if (child.nodeType === 11) {
+          this.append(...child.children);
+          child.children = [];
+          continue;
+        }
         if (child.parent) child.parent.children = child.parent.children.filter(value => value !== child);
         child.parent = this; this.children.push(child);
       }
@@ -208,6 +213,11 @@ async function harness({ desktop = true, android = false, createSideThread, open
     body: node("body"),
     documentElement: { dataset: {} },
     createElement: tag => node(tag),
+    createDocumentFragment: () => {
+      const frag = node("fragment");
+      frag.nodeType = 11;
+      return frag;
+    },
     createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
     querySelector: () => null,
     querySelectorAll: () => [],
@@ -6335,4 +6345,203 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
   assert.equal(searchControl.hidden, true, "减少动效时搜索框关闭须同步隐藏");
   assert.equal(searchControl.classList.contains("sidebar-search-closing"), false);
   assert.deepEqual(autoCloseState.slice(0, 2), [true, false]);
+});
+
+test("[W5-4 回归] api.openChange 列表新对象引用直接命中、跨分区回退（含旧缓存清理）及异步切换中止竞态", async () => {
+  const revA = "1".repeat(64);
+  const revB = "2".repeat(64);
+  const desktopChangeRequests = [];
+  const h = await harness({
+    desktop: true,
+    requestRemote: async (reqPath, init) => {
+      const reqBody = init?.body ? JSON.parse(init.body) : {};
+      if (String(reqPath).includes("/api/workspace/changes")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            root: "/repo",
+            revision: revA,
+            truncated: false,
+            files: [
+              { path: "src/app.js", section: "unstaged", status: "M" },
+              { path: "src/staged-only.js", section: "staged", status: "M" },
+            ],
+          }),
+        };
+      }
+      desktopChangeRequests.push(reqBody);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          root: "/repo",
+          revision: revA,
+          path: reqBody.path,
+          section: reqBody.section,
+          kind: "text",
+          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const opened = "${reqBody.section}:${reqBody.path}";\n`,
+          truncated: false,
+        }),
+      };
+    },
+  });
+
+  // 1) 列表同 key 新对象引用直接命中：acceptList 用 listResponse 新对象替换 selectedFile 后，openChange 必须按 detailKey 比对返回 true 并渲染详情。
+  const directOk = await h.api.openChange("src/app.js", { section: "unstaged" });
+  assert.equal(directOk, true, "同 key 列表新对象引用命中时 api.openChange 须返回 true");
+  assert.equal(h.tablist.children.length, 1, "命中变更后标签应保留，不得误判失败并关闭");
+  assert.equal(desktopChangeRequests.length, 1);
+  assert.equal(desktopChangeRequests[0].path, "src/app.js");
+  assert.equal(desktopChangeRequests[0].section, "unstaged");
+  const directDiff = h.views.children[0].querySelector(".session-tools-diff");
+  assert.ok(directDiff, "直接命中后必须真正渲染 .session-tools-diff 差异视图");
+  assert.equal(directDiff.dataset.quoteFilePath, "src/app.js");
+  assert.equal(directDiff.dataset.quoteDiffSection, "unstaged");
+  assert.match(directDiff.textContent, /const opened = "unstaged:src\/app\.js"/);
+
+  // 2) 跨分区回退命中：请求默认 unstaged 分区但变更实际在 staged 时，acceptList 不得提前递增 detailEpoch 误杀跨分区匹配。
+  const fallbackOk = await h.api.openChange("src/staged-only.js", { section: "unstaged" });
+  assert.equal(fallbackOk, true, "跨分区回退命中 staged 变更时 api.openChange 须返回 true");
+  assert.equal(h.tablist.children.length, 2, "跨分区命中后应保留新打开的变更标签");
+  assert.equal(desktopChangeRequests.length, 2);
+  assert.equal(desktopChangeRequests[1].path, "src/staged-only.js");
+  assert.equal(desktopChangeRequests[1].section, "staged");
+  const fallbackDiff = h.views.children[1].querySelector(".session-tools-diff");
+  assert.ok(fallbackDiff, "跨分区回退命中后必须渲染实际分区 diff");
+  assert.equal(fallbackDiff.dataset.quoteFilePath, "src/staged-only.js");
+  assert.equal(fallbackDiff.dataset.quoteDiffSection, "staged");
+  assert.match(fallbackDiff.textContent, /const opened = "staged:src\/staged-only\.js"/);
+
+  // 3) 所有分区均无差异的文件：仍须返回 false，不请求详情且自动关闭临时空标签。
+  const missingOk = await h.api.openChange("src/no-diff.js", { section: "unstaged" });
+  assert.equal(missingOk, false, "全部分区均无差异时 api.openChange 须返回 false 供降级打开文件");
+  assert.equal(h.tablist.children.length, 2, "无差异文件的临时空标签应自动关闭");
+  assert.equal(desktopChangeRequests.length, 2, "无差异文件不得发起 /api/workspace/change 请求");
+  h.api.dispose();
+
+  // 4) 移动端共享单实例：验证「旧分区缓存存在时的跨分区回退」以及「异步刷新期间用户真正切换到另一文件 / 关闭页面时中止返回 false」。
+  const deferredListCalls = [];
+  const mobileChangeRequests = [];
+  let mobileFiles = [{ path: "src/moved.js", section: "unstaged", status: "M" }];
+  let mobileRev = revA;
+  let holdList = false;
+  let ignoreListAbort = false;
+  const waitForListCalls = async count => {
+    for (let i = 0; i < 20 && deferredListCalls.length < count; i++) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    assert.equal(deferredListCalls.length, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
+  };
+
+  const m = await harness({
+    desktop: false,
+    requestRemote: async (reqPath, init) => {
+      const reqBody = init?.body ? JSON.parse(init.body) : {};
+      if (String(reqPath).includes("/api/workspace/changes")) {
+        const makeResp = () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            root: "/repo",
+            revision: mobileRev,
+            truncated: false,
+            files: mobileFiles.map(item => ({ ...item })),
+          }),
+        });
+        if (!holdList) return makeResp();
+        return await new Promise((resolve, reject) => {
+          const entry = {
+            signal: init?.signal || null,
+            resolve: () => resolve(makeResp()),
+          };
+          deferredListCalls.push(entry);
+          if (!ignoreListAbort) {
+            init?.signal?.addEventListener("abort", () => {
+              reject(new DOMException("aborted", "AbortError"));
+            }, { once: true });
+          }
+        });
+      }
+      mobileChangeRequests.push(reqBody);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          root: "/repo",
+          revision: mobileRev,
+          path: reqBody.path,
+          section: reqBody.section,
+          kind: "text",
+          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.section}:${reqBody.path}";\n`,
+          truncated: false,
+        }),
+      };
+    },
+  });
+
+  // 4a) 先打开 src/moved.js（unstaged）使其写入详情缓存，随后该文件移至 staged，再以 unstaged 打开须成功跨分区回退返回 true。
+  assert.equal(await m.api.openChange("src/moved.js", { section: "unstaged" }), true);
+  mobileFiles = [{ path: "src/moved.js", section: "staged", status: "M" }];
+  mobileRev = revB;
+  const movedFallbackOk = await m.api.openChange("src/moved.js", { section: "unstaged" });
+  assert.equal(movedFallbackOk, true, "旧分区缓存失效但目标仍在另一分区时，清理旧缓存不得递增 detailEpoch 误杀跨分区回退");
+  assert.equal(mobileChangeRequests.at(-1).section, "staged");
+  assert.match(m.workspace.querySelector(".session-tools-diff")?.textContent || "", /mobile = "staged:src\/moved\.js"/);
+
+  // 4b) 异步刷新期间用户真正切换到另一文件：旧 openChange 必须中止返回 false、不请求旧文件 diff、且不误关新目标详情。
+  mobileFiles = [
+    { path: "src/first.js", section: "unstaged", status: "M" },
+    { path: "src/second.js", section: "unstaged", status: "M" },
+  ];
+  mobileRev = "3".repeat(64);
+  holdList = true;
+  const beforeRaceRequests = mobileChangeRequests.length;
+  const firstPromise = m.api.openChange("src/first.js", { section: "unstaged" });
+  await waitForListCalls(1);
+  const secondPromise = m.api.openChange("src/second.js", { section: "unstaged" });
+  await waitForListCalls(2);
+  assert.equal(deferredListCalls[0].signal?.aborted, true, "切换到新文件时应中止前一次挂起的列表请求");
+  const firstResult = await firstPromise;
+  assert.equal(firstResult, false, "异步刷新期间用户切换到另一文件时，旧 openChange 必须中止并返回 false");
+  deferredListCalls[1].resolve();
+  const secondResult = await secondPromise;
+  assert.equal(secondResult, true, "新目标 openChange 不得被旧请求返 false 误关，须成功返回 true");
+  const raceDiffRequests = mobileChangeRequests.slice(beforeRaceRequests);
+  assert.deepEqual(raceDiffRequests.map(item => item.path), ["src/second.js"], "竞态中止的旧目标绝不能再发 /api/workspace/change 请求");
+  const mobileDiff = m.workspace.querySelector(".session-tools-diff");
+  assert.ok(mobileDiff, "新目标详情容器必须保持渲染");
+  assert.equal(mobileDiff.dataset.quoteFilePath, "src/second.js");
+  assert.match(mobileDiff.textContent, /mobile = "unstaged:src\/second\.js"/);
+
+  // 4c) 即使挂起的旧列表响应未抛 AbortError 而强行返回，目标语义主键与 detailEpoch 守卫仍须拦截旧调用返回 false。
+  ignoreListAbort = true;
+  const beforeLateResolveRequests = mobileChangeRequests.length;
+  const lateFirstPromise = m.api.openChange("src/first.js", { section: "unstaged" });
+  await waitForListCalls(3);
+  const lateSecondPromise = m.api.openChange("src/second.js", { section: "unstaged" });
+  await waitForListCalls(4);
+  deferredListCalls[2].resolve();
+  assert.equal(await lateFirstPromise, false, "切走目标后旧列表迟到回包仍须由语义主键与代次守卫拦截返回 false");
+  deferredListCalls[3].resolve();
+  assert.equal(await lateSecondPromise, true);
+  assert.deepEqual(
+    mobileChangeRequests.slice(beforeLateResolveRequests).map(item => item.path),
+    ["src/second.js"],
+    "迟到回包的旧目标绝不能发起 /api/workspace/change"
+  );
+
+  // 4d) 异步刷新期间用户关闭页面：须中止返回 false 且不再请求详情。
+  ignoreListAbort = false;
+  const beforeCloseRequests = mobileChangeRequests.length;
+  const closingPromise = m.api.openChange("src/first.js", { section: "unstaged" });
+  await waitForListCalls(5);
+  m.api.closeAllMobileScreens();
+  assert.equal(await closingPromise, false, "异步刷新期间退出全屏页时 openChange 须中止返回 false");
+  assert.equal(mobileChangeRequests.length, beforeCloseRequests, "退出页面后不得继续拉取差异详情");
+  m.api.dispose();
 });

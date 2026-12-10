@@ -153,7 +153,7 @@ export function mountSessionTools(options) {
   // 用户要求（2026-12-09）：PC 右侧标签面板展开 220ms / 收起 165ms（75%+150ms 下限），统一复用 ui/motion.js 兜底常量。
   const READER_ENTER_FALLBACK_MS = MOTION_ENTER_FALLBACK_MS;
   const READER_EXIT_FALLBACK_MS = MOTION_EXIT_FALLBACK_MS;
-  let disposed = false, mobile = null, sequence = 0, activeSequence = 0, contextKey = "", authorizationKey = "", drag = null;
+  let disposed = false, mobile = null, sequence = 0, activeSequence = 0, mobileOpenChangeEpoch = 0, contextKey = "", authorizationKey = "", drag = null;
   let readerMotion = null;
   const transientClassCleanups = typeof WeakMap === "function" ? new WeakMap() : null;
   let currentContext = null, displayedContext = null, mobileTasks = null, mobileSubagents = null;
@@ -1068,6 +1068,7 @@ export function mountSessionTools(options) {
     if (desktop()) {
       openTab({ kind: name, ...(crossProjectId ? { sourceProjectId: crossProjectId } : {}) });
     } else {
+      ++mobileOpenChangeEpoch;
       disposeActiveMobileSubagents();
       mobileTasks?.dispose();
       mobileTasks = null;
@@ -1171,6 +1172,7 @@ export function mountSessionTools(options) {
         ...(crossProjectId ? { sourceProjectId: crossProjectId } : {})
       });
     } else {
+      ++mobileOpenChangeEpoch;
       disposeActiveMobileSubagents();
       mobileTasks?.dispose();
       mobileTasks = null;
@@ -1218,6 +1220,7 @@ export function mountSessionTools(options) {
       }
       return true;
     }
+    const openEpoch = ++mobileOpenChangeEpoch;
     disposeActiveMobileSubagents();
     mobileTasks?.dispose();
     mobileTasks = null;
@@ -1230,10 +1233,14 @@ export function mountSessionTools(options) {
       mobileSwitchDepth--;
     }
     if (!loaded) {
-      mobile?.hide?.();
-      if (mobileOverride) {
-        mobileOverride = null;
-        mobile?.updateContext?.();
+      // 回归防护（W5-4）：仅当本次仍为移动端最新打开意图时才隐藏变更页并清理覆盖上下文，
+      // 防止异步刷新期间用户已切换到另一变更/文件后被旧请求的 false 返回反杀关闭新页面。
+      if (openEpoch === mobileOpenChangeEpoch) {
+        mobile?.hide?.();
+        if (mobileOverride) {
+          mobileOverride = null;
+          mobile?.updateContext?.();
+        }
       }
       return false;
     }
@@ -1242,6 +1249,7 @@ export function mountSessionTools(options) {
   // OPT-011：手机端吸底「返回会话」按钮一键同步关闭全屏文件/变更/后台任务整页，立即解除主会话 inert 并同步浮层回调。
   function closeAllMobileScreens() {
     if (disposed) return;
+    ++mobileOpenChangeEpoch;
     disposeActiveMobileSubagents();
     mobileTasks?.dispose();
     mobileTasks = null;
@@ -1640,7 +1648,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     onOverlayChange?.(next);
   };
   let changesEpoch = 0, detailEpoch = 0, changesController = null, detailController = null;
-  let files = [], selectedFile = null, changesLoaded = false;
+  let files = [], selectedFile = null, changesLoaded = false, openingChange = null;
   let returnView = null, wrapDiff = false, pageExitHandle = null, detailExitHandle = null, restoreFocusOnPageExit = true;
   let inertLocked = false, backPending = false, directDetail = false;
   const lockOwner = Symbol("mobile-changes-view");
@@ -2164,9 +2172,9 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     wrapButton.disabled = false;
     wrapButtonSkel.hidden = true;
   }
-  function forgetDetail(p, id, message = "") {
+  function forgetDetail(p, id, message = "", { keepSelectedEpoch = false } = {}) {
     const record = p.details.get(id);
-    if (project === p && selectedFile && detailKey(selectedFile) === id) {
+    if (project === p && selectedFile && detailKey(selectedFile) === id && !keepSelectedEpoch) {
       ++detailEpoch; detailController?.abort(); detailController = null;
       detailRecord = null; detail.replaceChildren(); clearDetailControls();
       deferredDetail = null;
@@ -2318,11 +2326,26 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
       forgetDetails(p, "工作目录已变化，请返回列表后重新打开文件。");
     }
     const ids = new Set(response.files.map(detailKey));
+    // 回归防护（W5-4）：openChange 刷新列表期间若原分区未命中但新列表中存在同 (path, repository) 的跨分区变更，
+    // 须暂缓因旧分区缺席而提前递增 detailEpoch，避免误杀 openChange 后续跨分区回退匹配；
+    // 确认所有分区均无匹配时再正常走 forgetDetail 递增代次并清空详情。
+    const deferSelectedMissing = Boolean(
+      openingChange
+      && openingChange.project === p
+      && project === p
+      && selectedFile
+      && detailKey(selectedFile) === openingChange.key
+      && detailEpoch === openingChange.epoch
+      && response.files.some(entry =>
+        entry.path === openingChange.path && (entry.repository || "") === openingChange.repository)
+    );
     for (const id of new Set([...p.detailIds, ...p.details.keys()])) if (!ids.has(id)) {
       const file = previous?.files.find(file => detailKey(file) === id) || selectedFile || {};
-      forgetDetail(p, id, missingChangeMessage(response, file));
+      forgetDetail(p, id, missingChangeMessage(response, file), {
+        keepSelectedEpoch: deferSelectedMissing && id === openingChange.key
+      });
     }
-    if (project === p && selectedFile && !ids.has(detailKey(selectedFile)))
+    if (project === p && selectedFile && !ids.has(detailKey(selectedFile)) && !deferSelectedMissing)
       forgetDetail(p, detailKey(selectedFile), missingChangeMessage(response, selectedFile));
     const unchanged = previous?.revision === response.revision && previous.root === response.root;
     p.list = response; p.listBytes = responseBytes(response); p.allowRestore = true;
@@ -3280,22 +3303,40 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
       showPage("changes", { recordHistory: false, refresh: false });
       if (!embedded) directDetail = true;
       selectedFile = file;
+      const targetKey = detailKey(file);
       const targetEpoch = detailEpoch;
+      const openToken = {
+        project,
+        key: targetKey,
+        path: file.path,
+        repository: file.repository || "",
+        epoch: targetEpoch
+      };
+      openingChange = openToken;
       detailTitle.textContent = fileParts(file).name;
       showDetail({ recordHistory: false });
       if (!detailRecord) {
         if (project) showDetailSkeleton();
         else setDetailNotice(unavailableChanges(), true);
       }
-      const list = listResponse(snapshot);
-      if (list && project) acceptList(project, list);
-      else await refreshChanges({ fresh: true });
-      // 异步拉取期间若用户已点返回退出、关闭详情或切到其他差异目标，立即中止且不得写历史或强行重开详情。
-      if (!liveActive() || !detailVisible || targetEpoch !== detailEpoch || selectedFile !== file) {
-        if (!detailRecord) { detail.replaceChildren(); clearDetailControls(); }
+      try {
+        const list = listResponse(snapshot);
+        if (list && project) acceptList(project, list);
+        else await refreshChanges({ fresh: true });
+      } finally {
+        if (openingChange === openToken) openingChange = null;
+      }
+      // 回归防护（W5-4）：acceptList 刷新后会用 listResponse 新构造的对象引用替换 selectedFile，
+      // 必须按 detailKey 语义主键比对而非严格引用相等（selectedFile !== file），否则只要文件在列表中就会误判切换并恒返回 false。
+      // 异步拉取期间若用户已点返回退出、关闭详情、切到其他差异目标或触发新的详情代次，立即中止且不得写历史或清空后继目标骨架。
+      const sameTarget = Boolean(selectedFile && detailKey(selectedFile) === targetKey);
+      if (!liveActive() || !detailVisible || targetEpoch !== detailEpoch || !sameTarget) {
+        if (!detailRecord && (!detailVisible || sameTarget || !selectedFile)) {
+          detail.replaceChildren(); clearDetailControls();
+        }
         return false;
       }
-      const matched = files.find(entry => detailKey(entry) === detailKey(file))
+      const matched = files.find(entry => detailKey(entry) === targetKey)
         || files.find(entry => entry.path === file.path && (entry.repository || "") === (file.repository || ""));
       if (matched) {
         if (!embedded) {
@@ -3311,7 +3352,8 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
         scheduleLive(liveInterval);
         return true;
       }
-      // 变更列表刷新失败或该文件已无差异时，彻底清理骨架与工具栏占位并返回 false 供上层降级打开文件。
+      // 变更列表刷新失败或该文件在所有分区均已无差异时，递增代次并彻底清理骨架与工具栏占位，返回 false 供上层降级打开文件。
+      ++detailEpoch;
       detailRecord = null; detail.replaceChildren(); clearDetailControls();
       const message = missingChangeMessage(project?.list, file);
       setDetailNotice(message || "当前范围已无差异。", !!message);
@@ -3333,7 +3375,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
       detailControlsScroll.dispose();
       projectFiles?.dispose();
       saveCurrentView(true);
-      disposed = true; opened = false; detailVisible = false; ++changesEpoch; ++detailEpoch;
+      disposed = true; opened = false; detailVisible = false; openingChange = null; ++changesEpoch; ++detailEpoch;
       clearActiveLongPresses();
       clearOfflineStopTimer();
       changesController?.abort(); detailController?.abort();
