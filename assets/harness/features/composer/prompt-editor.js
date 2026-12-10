@@ -778,12 +778,21 @@ export function serializeComposerPromptParts(
   return { prompt, inlineQuotesWithRanges, fileMentionsWithRanges };
 }
 
+let editorHeightCacheEpoch = 0;
+
+/** 字号或字体配置变化后递增缓存代次，让下一次空输入框重算 minHeight。 */
+export function invalidateEditorHeightCache() {
+  editorHeightCacheEpoch += 1;
+}
+
 export function resizeEditorInput(input, { followEnd = false } = {}) {
   if (!input?.isConnected) return;
   // 用户要求问答/审核弹窗展开时输入区收紧为两行紧凑态（编辑区固定单行 24px + 下方原有按钮行）；
   // 处于紧凑态时不写死内联高度，交由 CSS 精准控制并在展开恢复 80px 时保留 240ms 平滑高度过渡，同时归零滚动位置露出第一行草稿。
   if (input.closest?.(".composer.is-compact-for-approval")) {
     input._approvalTransitioning = false;
+    input._emptyHeightEpoch = -1;
+    input._emptyMinHeight = 0;
     input.style.height = "";
     input.style.overflowY = "hidden";
     input.scrollTop = 0;
@@ -795,15 +804,32 @@ export function resizeEditorInput(input, { followEnd = false } = {}) {
     if (!followEnd) return;
     input._approvalTransitioning = false;
   }
+  const rawValue = String(input.value ?? "");
+  const hasInlineChip = Boolean(
+    input.querySelector?.(".inline-skill,.inline-file,.inline-quote,.inline-goal,.inline-scheduled")
+  );
+  // 真正空输入框（无正文且无行内原子芯片）且命中同代次缓存时早退，避免冷启动期间 6-8 次 updateComposer() 连续触发强制同步回流。
+  if (!rawValue && !hasInlineChip && !followEnd && input._emptyHeightEpoch === editorHeightCacheEpoch
+      && Number.isFinite(input._emptyMinHeight) && input._emptyMinHeight > 0
+      && input.style.height === `${input._emptyMinHeight}px`
+      && input.style.overflowY === "hidden") {
+    return;
+  }
   const scrollTop = input.scrollTop;
   const followCaret = followEnd && document.activeElement === input && input.selectionStart === input.selectionEnd
-    && input.selectionEnd === String(input.value ?? "").length;
+    && input.selectionEnd === rawValue.length;
   input.style.height = "auto";
   const style = getComputedStyle(input);
-  const contentHeight = Math.max(parseFloat(style.minHeight), input.scrollHeight);
+  const minHeight = parseFloat(style.minHeight);
+  const contentHeight = Math.max(minHeight, input.scrollHeight);
   const maxHeight = parseFloat(style.maxHeight);
-  input.style.height = `${Math.min(maxHeight, contentHeight)}px`;
+  const targetHeight = Math.min(maxHeight, contentHeight);
+  input.style.height = `${targetHeight}px`;
   input.style.overflowY = contentHeight > maxHeight ? "auto" : "hidden";
+  if (!rawValue && !hasInlineChip && Number.isFinite(minHeight) && targetHeight === minHeight) {
+    input._emptyHeightEpoch = editorHeightCacheEpoch;
+    input._emptyMinHeight = minHeight;
+  }
   if (contentHeight <= maxHeight) input.scrollTop = 0;
   // 用户要求手动滚动不被末尾光标拉回；仅实际输入或切换会话后的一次末尾定位请求跟随，普通刷新、撤销及其他草稿恢复保留阅读位置。
   // height=auto 的测量可能重置滚动位置，主输入框与历史消息编辑框都须在重算后恢复。

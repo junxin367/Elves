@@ -688,6 +688,34 @@ impl Default for SettingsStore {
     }
 }
 
+/// 单次原子读盘或写盘产出的设置与字节级修订号同源快照，用于跨进程乐观并发控制。
+#[derive(Debug, Clone)]
+pub struct SettingsSnapshot {
+    pub settings: BackendSettings,
+    pub revision: String,
+}
+
+/// 跨进程乐观锁冲突错误：在单次读-校验-改-写原子窗口内发现磁盘配置已被其他进程修改。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsRevisionConflict;
+
+impl std::fmt::Display for SettingsRevisionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("配置已由其他客户端修改，请刷新后合并本次草稿。")
+    }
+}
+
+impl std::error::Error for SettingsRevisionConflict {}
+
+/// 基于配置文件原始字节计算 SHA-256 修订号（前置 8 字节小端长度，与独立代理管理器乐观锁一致）。
+pub fn compute_settings_revision(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+    format!("{:x}", hash.finalize())
+}
+
 impl SettingsStore {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
@@ -700,23 +728,33 @@ impl SettingsStore {
     /// 严格读取设置。文件不存在时返回默认配置；读取失败、不是有效 JSON、或含当前版本无法识别的内容时返回错误。
     /// 同一文件内容只解析一次：按字节比对进程内快照缓存。
     pub fn load(&self) -> anyhow::Result<BackendSettings> {
+        self.load_with_revision().map(|snapshot| snapshot.settings)
+    }
+
+    /// 原子单次读盘并基于同一份字节同时产出解析后的 `BackendSettings` 与 SHA-256 `revision`，
+    /// 彻底消除“配置读取”与“修订号计算”两次读盘之间的跨进程双向 TOCTOU 竞态。
+    pub fn load_with_revision(&self) -> anyhow::Result<SettingsSnapshot> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 forget_cached_settings(&self.path);
-                return Ok(BackendSettings::default());
+                return Ok(SettingsSnapshot {
+                    settings: BackendSettings::default(),
+                    revision: compute_settings_revision(&[]),
+                });
             }
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("读取设置文件 {} 失败", self.path.display()));
             }
         };
+        let revision = compute_settings_revision(&bytes);
         if let Some(settings) = cached_settings(&self.path, &bytes) {
-            return Ok(settings);
+            return Ok(SettingsSnapshot { settings, revision });
         }
         let settings = parse_settings_bytes(&self.path, &bytes)?;
         remember_settings(&self.path, bytes, &settings);
-        Ok(settings)
+        Ok(SettingsSnapshot { settings, revision })
     }
 
     /// 供协议代理、监控循环等不能因一次读取失败就中断的读取方使用：
@@ -769,11 +807,79 @@ impl SettingsStore {
     }
 
     pub fn update(&self, payload: Value) -> anyhow::Result<BackendSettings> {
+        self.update_with_revision(payload)
+            .map(|snapshot| snapshot.settings)
+    }
+
+    /// 合并写回指定配置字段，并在原子落盘成功后基于实际写入的同一份字节直接返回同源 `SettingsSnapshot`，
+    /// 避免写后二次读盘或后续异步代理同步等待期间受外部写入干扰而返回错配的 `(settings, revision)`。
+    pub fn update_with_revision(&self, payload: Value) -> anyhow::Result<SettingsSnapshot> {
         let Value::Object(payload) = payload else {
-            return self.load();
+            return self.load_with_revision();
+        };
+        self.transform_with_expected_revision(None, |_| Ok(Some(Value::Object(payload))))
+    }
+
+    /// 单次读盘原子执行「读取原始字节 -> 校验 `expected_revision` -> 生成补丁 -> 合并规范化 -> 原子写盘」，
+    /// 消除乐观锁校验与实际读-改-写分离产生的跨进程 TOCTOU 窗口；`build_patch` 返回 `None` 时跳过写盘直接返回同源快照。
+    pub fn transform_with_expected_revision<F>(
+        &self,
+        expected_revision: Option<&str>,
+        build_patch: F,
+    ) -> anyhow::Result<SettingsSnapshot>
+    where
+        F: FnOnce(&BackendSettings) -> anyhow::Result<Option<Value>>,
+    {
+        let (raw_bytes, mut raw, current_settings) = match fs::read(&self.path) {
+            Ok(bytes) => {
+                let current_revision = compute_settings_revision(&bytes);
+                if let Some(expected) = expected_revision
+                    && expected != current_revision
+                {
+                    return Err(anyhow::Error::new(SettingsRevisionConflict));
+                }
+                let raw = match serde_json::from_slice::<Value>(&bytes).with_context(|| {
+                    format!("设置文件 {} 解析失败，未写入配置文件", self.path.display())
+                })? {
+                    Value::Object(map) => map,
+                    _ => anyhow::bail!(
+                        "设置文件 {} 必须是 JSON 对象，未写入配置文件",
+                        self.path.display()
+                    ),
+                };
+                let parsed = parse_settings_bytes(&self.path, &bytes)?;
+                (bytes, raw, parsed)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let current_revision = compute_settings_revision(&[]);
+                if let Some(expected) = expected_revision
+                    && expected != current_revision
+                {
+                    return Err(anyhow::Error::new(SettingsRevisionConflict));
+                }
+                let defaults = BackendSettings::default();
+                let raw = settings_to_object(&defaults);
+                (Vec::new(), raw, defaults)
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read settings {}", self.path.display()));
+            }
+        };
+        let current_revision = compute_settings_revision(&raw_bytes);
+        let Some(patch_value) = build_patch(&current_settings)? else {
+            return Ok(SettingsSnapshot {
+                settings: current_settings,
+                revision: current_revision,
+            });
+        };
+        let Value::Object(payload) = patch_value else {
+            return Ok(SettingsSnapshot {
+                settings: current_settings,
+                revision: current_revision,
+            });
         };
 
-        let mut raw = self.load_raw_object()?;
         ensure_settings_version_writable(&self.path, &raw)?;
         for legacy_key in LEGACY_REMOVED_TOP_LEVEL_KEYS {
             raw.remove(*legacy_key);
@@ -832,33 +938,14 @@ impl SettingsStore {
             json!(SETTINGS_FORMAT_VERSION),
         );
         let bytes = serde_json::to_vec_pretty(&Value::Object(raw))?;
+        let revision = compute_settings_revision(&bytes);
         let result = atomic_write(&self.path, &bytes);
-        forget_cached_settings(&self.path);
-        result?;
-        Ok(settings)
-    }
-
-    fn load_raw_object(&self) -> anyhow::Result<Map<String, Value>> {
-        let contents = match fs::read_to_string(&self.path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(settings_to_object(&BackendSettings::default()));
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("failed to read settings {}", self.path.display()));
-            }
-        };
-
-        match serde_json::from_str::<Value>(&contents)
-            .with_context(|| format!("设置文件 {} 解析失败，未写入配置文件", self.path.display()))?
-        {
-            Value::Object(map) => Ok(map),
-            _ => anyhow::bail!(
-                "设置文件 {} 必须是 JSON 对象，未写入配置文件",
-                self.path.display()
-            ),
+        if let Err(error) = result {
+            forget_cached_settings(&self.path);
+            return Err(error);
         }
+        remember_settings(&self.path, bytes, &settings);
+        Ok(SettingsSnapshot { settings, revision })
     }
 }
 

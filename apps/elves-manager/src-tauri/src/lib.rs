@@ -5,30 +5,106 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use tauri::Manager;
 
 static COMMAND_SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static REVISION_CACHE: OnceLock<Mutex<Option<CachedRevision>>> = OnceLock::new();
 const WINDOW_LOCK_FILE: &str = "manager-window.lock";
+
+#[derive(Clone, PartialEq, Eq)]
+struct RevisionFingerprint {
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone)]
+struct CachedRevision {
+    fingerprint: RevisionFingerprint,
+    revision: String,
+}
 
 fn command_serial() -> &'static tokio::sync::Mutex<()> {
     COMMAND_SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+fn revision_cache() -> &'static Mutex<Option<CachedRevision>> {
+    REVISION_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn read_revision_fingerprint(path: &Path) -> anyhow::Result<RevisionFingerprint> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(RevisionFingerprint {
+            exists: true,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(RevisionFingerprint {
+            exists: false,
+            len: 0,
+            modified: None,
+        }),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// 独立代理管理器已与 CLI 配置文件解耦，修订号仅基于 Elves `settings.json` 计算，
 /// 用于发现外部写入冲突，不再读取或改动 `~/.codex/config.toml` 或 `auth.json`。
-fn revision() -> anyhow::Result<String> {
+/// 经同一打开文件句柄采集元数据指纹并读出全部字节计算 SHA-256，确保缓存指纹与哈希来自同一快照。
+fn revision_fresh() -> anyhow::Result<String> {
+    use std::io::Read;
     let path = elves_core::paths::default_settings_path();
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let (fingerprint, bytes) = match fs::File::open(&path) {
+        Ok(mut file) => {
+            let meta = file.metadata()?;
+            let mut bytes = Vec::with_capacity(meta.len().min(4 * 1024 * 1024) as usize);
+            file.read_to_end(&mut bytes)?;
+            let fingerprint = RevisionFingerprint {
+                exists: true,
+                len: bytes.len() as u64,
+                modified: meta.modified().ok(),
+            };
+            (fingerprint, bytes)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+            RevisionFingerprint {
+                exists: false,
+                len: 0,
+                modified: None,
+            },
+            Vec::new(),
+        ),
         Err(error) => return Err(error.into()),
     };
-    let mut hash = sha2::Sha256::new();
-    use sha2::Digest;
-    hash.update((bytes.len() as u64).to_le_bytes());
-    hash.update(bytes);
-    Ok(format!("{:x}", hash.finalize()))
+    let computed = elves_core::settings::compute_settings_revision(&bytes);
+    if let Ok(mut guard) = revision_cache().lock() {
+        *guard = Some(CachedRevision {
+            fingerprint,
+            revision: computed.clone(),
+        });
+    }
+    Ok(computed)
+}
+
+fn invalidate_revision_cache() {
+    if let Ok(mut guard) = revision_cache().lock() {
+        *guard = None;
+    }
+}
+
+/// 只读路径按文件 `(exists, len, modified)` 复用修订号，避免高频轮询和首屏并发命令重复读盘计算 SHA-256。
+fn revision_cached() -> anyhow::Result<String> {
+    let path = elves_core::paths::default_settings_path();
+    let fingerprint = read_revision_fingerprint(&path)?;
+    if let Ok(guard) = revision_cache().lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.fingerprint == fingerprint
+    {
+        return Ok(cached.revision.clone());
+    }
+    revision_fresh()
 }
 
 fn argument<T: DeserializeOwned>(args: &Value, key: &str) -> anyhow::Result<T> {
@@ -46,58 +122,113 @@ fn is_write(command: &str) -> bool {
 
 #[tauri::command]
 async fn manager_command(command: String, payload: Value) -> Result<Value, String> {
-    let _serial = if is_write(&command) || command == "load_settings" {
+    let write = is_write(&command);
+    let load_settings = command == "load_settings";
+    let snapshot_command = write || load_settings;
+    let _serial = if snapshot_command {
         Some(command_serial().lock().await)
     } else {
         None
     };
-    let before = revision().map_err(|error| format!("读取配置版本失败：{error:#}"))?;
-    if is_write(&command) && payload["revision"].as_str() != Some(before.as_str()) {
-        return Err("配置已由其他客户端修改，请刷新后合并本次草稿。".to_string());
-    }
+    // 写命令必须携带字符串 revision，缺失/null/非字符串直接按乐观锁冲突拒绝，绝不免校验写盘。
+    let expected_revision = if write {
+        Some(
+            payload["revision"]
+                .as_str()
+                .ok_or_else(|| elves_core::settings::SettingsRevisionConflict.to_string())?,
+        )
+    } else {
+        None
+    };
+    // 写命令将 expected_revision 透传至 SettingsStore::transform_with_expected_revision 在单次读盘上原子校验并落盘；
+    // 15 秒冲突轮询（settings_revision）实时读盘校验；其他高频只读命令复用元数据缓存避免并发重复读盘。
+    let before = if snapshot_command {
+        None
+    } else if command == "settings_revision" {
+        Some(revision_fresh().map_err(|error| format!("读取配置版本失败：{error:#}"))?)
+    } else {
+        Some(revision_cached().map_err(|error| format!("读取配置版本失败：{error:#}"))?)
+    };
     let args = &payload["args"];
     let result = match command.as_str() {
-        "load_settings" => serde_json::to_value(commands::load_settings()),
+        "load_settings" => serde_json::to_value(commands::load_settings()).map_err(|e| e.to_string()),
         "settings_revision" => Ok(json!({"status": "ok"})),
         "save_settings" => {
             let settings = argument(args, "settings").map_err(|error| error.to_string())?;
-            serde_json::to_value(commands::save_settings(settings).await)
+            let revision = expected_revision
+                .ok_or_else(|| elves_core::settings::SettingsRevisionConflict.to_string())?;
+            let outcome = commands::save_settings(settings, revision).await?;
+            serde_json::to_value(outcome).map_err(|e| e.to_string())
         }
         "probe_relay_protocols" => {
             let profile = argument(args, "profile").map_err(|error| error.to_string())?;
             let model = args.get("model").and_then(Value::as_str).map(str::to_owned);
             serde_json::to_value(commands::probe_relay_protocols(profile, model).await)
+                .map_err(|e| e.to_string())
         }
-        "load_ccs_providers" => serde_json::to_value(commands::load_ccs_providers()),
-        "import_ccs_providers" => serde_json::to_value(commands::import_ccs_providers()),
+        "load_ccs_providers" => {
+            serde_json::to_value(commands::load_ccs_providers()).map_err(|e| e.to_string())
+        }
+        "import_ccs_providers" => {
+            let revision = expected_revision
+                .ok_or_else(|| elves_core::settings::SettingsRevisionConflict.to_string())?;
+            let outcome = commands::import_ccs_providers(revision)?;
+            serde_json::to_value(outcome).map_err(|e| e.to_string())
+        }
         "list_active_relay_models" => {
             let force_refresh = args
                 .get("forceRefresh")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             serde_json::to_value(commands::list_active_relay_models(force_refresh).await)
+                .map_err(|e| e.to_string())
         }
-        "local_proxy_status" => serde_json::to_value(commands::local_proxy_status().await),
+        "local_proxy_status" => {
+            let include_summary = args
+                .get("includeSummary")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            serde_json::to_value(commands::local_proxy_status(include_summary).await)
+                .map_err(|e| e.to_string())
+        }
         "read_local_proxy_logs" => {
             let request = argument(args, "request").map_err(|error| error.to_string())?;
             serde_json::to_value(commands::read_local_proxy_logs(request).await)
+                .map_err(|e| e.to_string())
         }
         "read_local_proxy_log_detail" => {
             let request = argument(args, "request").map_err(|error| error.to_string())?;
             serde_json::to_value(commands::read_local_proxy_log_detail(request).await)
+                .map_err(|e| e.to_string())
         }
-        "clear_local_proxy_logs" => serde_json::to_value(commands::clear_local_proxy_logs().await),
-        _ => Err(serde_json::Error::io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("不支持的管理命令：{command}"),
-        ))),
-    }
-    .map_err(|error| error.to_string())?;
+        "clear_local_proxy_logs" => {
+            serde_json::to_value(commands::clear_local_proxy_logs().await).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("不支持的管理命令：{command}")),
+    }?;
     let mut result = result;
     if result.is_object() {
-        result["revision"] = json!(
-            revision().map_err(|error| format!("读取配置版本失败：{error:#}"))?
-        );
+        // load_settings / save_settings / import_ccs_providers 遵守同源快照契约：
+        // 成功或带权威回读时已附带同源 revision；若磁盘损坏/不可读导致 status="failed" 且无权威 revision，
+        // 绝不兜底调用 revision_fresh() 把损坏文件哈希嫁接到空响应上。
+        let has_authoritative_revision = result
+            .get("revision")
+            .and_then(Value::as_str)
+            .is_some_and(|rev| !rev.is_empty());
+        if snapshot_command {
+            if write {
+                invalidate_revision_cache();
+            }
+            if !has_authoritative_revision
+                && result.get("status").and_then(Value::as_str) != Some("failed")
+            {
+                let after =
+                    revision_fresh().map_err(|error| format!("读取配置版本失败：{error:#}"))?;
+                result["revision"] = json!(after);
+            }
+        } else {
+            result["revision"] = json!(before.unwrap_or_default());
+        }
     }
     Ok(result)
 }

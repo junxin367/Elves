@@ -190,6 +190,25 @@ export function startClientUnreadBadgePolling() {
   void refreshClientUnreadBadge();
   setClientUnreadBadgeTimer(setInterval(() => void refreshClientUnreadBadge(), 60000));
 }
+/** 短路结构相等比较，替代对整棵侧栏对象做两遍大字符串 JSON.stringify 分配。 */
+function sameSidebarValue(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameSidebarValue(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const keysA = Object.keys(a), keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(b, key) || !sameSidebarValue(a[key], b[key])) return false;
+  }
+  return true;
+}
+
 export async function loadSidebar(cursor = null, { fresh = false, resourcePriority = "foreground", _clearableBackoff = false } = {}) {
   if (pageLeaving) return;
   if (document.hidden) {
@@ -317,7 +336,7 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
           }
         }
       }
-      if (JSON.stringify(sidebar) !== JSON.stringify(result)) {
+      if (!sameSidebarValue(sidebar, result)) {
         setSidebar(result);
         cacheDisplayData("sidebar", "main", sidebarSnapshot(result));
         renderSidebar();

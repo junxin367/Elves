@@ -220,6 +220,9 @@ impl Message {
 }
 
 impl RemoteQueue {
+    pub(super) fn has_messages(&self) -> bool {
+        !self.messages.is_empty()
+    }
     pub(super) fn delivery_pending(&self) -> bool {
         self.messages.iter().any(|m| matches!(m.state.as_str(), "sending" | "unknown"))
     }

@@ -534,7 +534,8 @@ impl Antigravity {
                             .is_some_and(|rewound_len| large_len > rewound_len)
                         {
                             conv.rewound_transcript_len = None;
-                            let _ = self.persist_locked(&mut saved, Some(id)).await;
+                            // 仅清除元数据水位，未改动正文，不重写侧文件。
+                            let _ = self.persist_locked(&mut saved, None).await;
                         }
                     }
                 }
@@ -632,7 +633,8 @@ impl Antigravity {
                         .is_some_and(|rewound_len| canonical_len > rewound_len)
                     {
                         conv.rewound_transcript_len = None;
-                        let _ = self.persist_locked(&mut saved, Some(id)).await;
+                        // 仅清除元数据水位，未改动正文，不重写侧文件。
+                        let _ = self.persist_locked(&mut saved, None).await;
                     }
                 }
             }

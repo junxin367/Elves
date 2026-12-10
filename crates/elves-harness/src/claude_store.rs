@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use anyhow::Context;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -27,6 +28,86 @@ const TURNS_DIRECTORY: &str = "claude-session-turns";
 /// 单个文件的大小上限；主存档与每个正文文件各自计算。
 pub(super) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 
+/// 共享会话正文按需懒加载单元：启动期不反序列化已完结冷会话的 `claude-session-turns/<id>.json`，
+/// 首次通过 `Deref`/`DerefMut` 访问该会话正文时再单次读盘加载；
+/// 仅在成功解析、明确 `NotFound` 或明确 JSON 损坏时落入 `OnceLock`，遇到瞬时 IO 占锁错误绝不缓存，
+/// 既允许后续读重试，又在写盘前阻止以空数组覆盖未确认的非空侧文件。
+pub(super) struct LazyTurnsCell {
+    path: PathBuf,
+    conversation_id: String,
+    /// 串行化未命中 `OnceLock` 时的冷读盘与状态写入，消除并发读者/写者之间的 TOCTOU 竞态。
+    load_lock: StdMutex<()>,
+    loaded: OnceLock<Arc<Vec<Value>>>,
+    corrupt: AtomicBool,
+    /// 独立追踪“损坏侧文件尚未回写修复”，写盘确认后清零；与 `corrupt` 解耦以免破坏重连首帧 `baseline_rebuild`。
+    corrupt_flush_pending: AtomicBool,
+    transient_io_error: AtomicBool,
+    empty_fallback: Arc<Vec<Value>>,
+}
+
+impl LazyTurnsCell {
+    fn new(path: PathBuf, conversation_id: String) -> Self {
+        Self {
+            path,
+            conversation_id,
+            load_lock: StdMutex::new(()),
+            loaded: OnceLock::new(),
+            corrupt: AtomicBool::new(false),
+            corrupt_flush_pending: AtomicBool::new(false),
+            transient_io_error: AtomicBool::new(false),
+            empty_fallback: Arc::new(Vec::new()),
+        }
+    }
+
+    fn try_get_or_load(&self) -> Result<&Arc<Vec<Value>>, ()> {
+        if let Some(arc) = self.loaded.get() {
+            return Ok(arc);
+        }
+        let _guard = self.load_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(arc) = self.loaded.get() {
+            return Ok(arc);
+        }
+        match std::fs::read(&self.path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
+                Ok(items) => {
+                    let _ = self.loaded.set(Arc::new(items));
+                    self.transient_io_error.store(false, Ordering::Release);
+                    Ok(self.loaded.get().unwrap())
+                }
+                Err(failure) => {
+                    self.corrupt.store(true, Ordering::Release);
+                    self.corrupt_flush_pending.store(true, Ordering::Release);
+                    report(
+                        "claude.store.turns-corrupt",
+                        json!({"conversation": self.conversation_id, "error": failure.to_string()}),
+                    );
+                    let _ = self.loaded.set(Arc::new(Vec::new()));
+                    self.transient_io_error.store(false, Ordering::Release);
+                    Ok(self.loaded.get().unwrap())
+                }
+            },
+            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => {
+                let _ = self.loaded.set(Arc::new(Vec::new()));
+                self.transient_io_error.store(false, Ordering::Release);
+                Ok(self.loaded.get().unwrap())
+            }
+            Err(failure) => {
+                // 瞬时 IO 占锁错误不写入 OnceLock，允许后续访问重试；同时标记瞬时失败防止写盘覆写历史。
+                self.transient_io_error.store(true, Ordering::Release);
+                report(
+                    "claude.store.turns-unreadable",
+                    json!({"conversation": self.conversation_id, "error": failure.to_string()}),
+                );
+                Err(())
+            }
+        }
+    }
+
+    fn get_or_load(&self) -> &Arc<Vec<Value>> {
+        self.try_get_or_load().unwrap_or(&self.empty_fallback)
+    }
+}
+
 /// 会话正文。可变访问（`DerefMut`、`&mut` 迭代）都会递增 `rev`，`flushed` 记录已写入侧文件的版本，
 /// 两者不同即表示侧文件落后。`apart` 为真时主存档只写空数组，正文由侧文件保存。
 ///
@@ -37,22 +118,133 @@ pub(super) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Default, Clone)]
 pub(super) struct Turns {
     items: Arc<Vec<Value>>,
+    lazy: Option<Arc<LazyTurnsCell>>,
     rev: u64,
     flushed: Option<u64>,
     finished_serial: u64,
     apart: bool,
+    /// 记录是否因损坏侧文件解析失败而落回空正文（供共享重连识别 baseline_rebuild，直至 `set()` 重建完成）。
+    corrupt_loaded: bool,
+    /// 记录损坏侧文件是否仍需回写修复，写入确认后在 `Saved::finish` 清零，避免后续每次保存无限重写。
+    corrupt_flush_pending: bool,
+    /// 记录是否在 materialize 时遭遇瞬时 IO 读取失败，落盘前拒绝覆盖非空侧文件以保护历史。
+    io_load_failed: bool,
 }
 
 impl Turns {
     /// 以新内容整体替换并记入改动；调用方已确认内容有变化时使用，省去再比较一遍整份正文。
     pub(super) fn set(&mut self, items: Vec<Value>) {
         self.items = Arc::new(items);
+        self.lazy = None;
+        self.corrupt_loaded = false;
+        self.corrupt_flush_pending = false;
+        self.io_load_failed = false;
         self.rev += 1;
+    }
+
+    /// 固有清空方法：优先于 `DerefMut` 拦截 `turns.clear()`，避免删除/重绑冷会话时触发无意义冷读盘
+    /// 或在瞬时 IO 读锁错误释放后从保留的 `lazy` 单元格复活已清空历史。
+    pub(super) fn clear(&mut self) {
+        self.set(Vec::new());
+    }
+
+    /// 可失败的物化入口：将懒加载态安全提升到 `self.items` 并返回权威切片；
+    /// 遇瞬时 IO 读锁错误时保留 `self.lazy` 允许锁释放后自愈，若内存已在空兜底上发生写入分叉则拒绝写盘。
+    pub(super) fn try_materialize(&mut self) -> Result<&[Value], ()> {
+        if self.io_load_failed && !self.items.is_empty() {
+            return Err(());
+        }
+        if let Some(cell) = self.lazy.as_ref() {
+            match cell.try_get_or_load() {
+                Ok(arc) => {
+                    self.items = arc.clone();
+                    if cell.corrupt.load(Ordering::Acquire) {
+                        self.corrupt_loaded = true;
+                        if cell.corrupt_flush_pending.load(Ordering::Acquire) {
+                            self.corrupt_flush_pending = true;
+                            self.flushed = None;
+                        }
+                    }
+                    self.io_load_failed = false;
+                    self.lazy = None;
+                    Ok(self.items.as_slice())
+                }
+                Err(()) => {
+                    self.io_load_failed = true;
+                    Err(())
+                }
+            }
+        } else if self.io_load_failed {
+            Err(())
+        } else {
+            Ok(self.items.as_slice())
+        }
+    }
+
+    /// 内部将懒加载态提升到已加载的 `self.items`，供不可失败的 `DerefMut` / `untracked` 使用。
+    fn materialize(&mut self) {
+        let _ = self.try_materialize();
+    }
+
+    pub(super) fn was_corrupt(&self) -> bool {
+        self.corrupt_loaded
+            || self
+                .lazy
+                .as_ref()
+                .is_some_and(|cell| cell.corrupt.load(Ordering::Acquire))
+    }
+
+    pub(super) fn needs_corrupt_flush(&self) -> bool {
+        self.corrupt_flush_pending
+            || self
+                .lazy
+                .as_ref()
+                .is_some_and(|cell| cell.corrupt_flush_pending.load(Ordering::Acquire))
+    }
+
+    pub(super) fn clear_corrupt_flush_pending(&mut self) {
+        self.corrupt_flush_pending = false;
+        if let Some(cell) = self.lazy.as_ref() {
+            cell.corrupt_flush_pending.store(false, Ordering::Release);
+        }
+    }
+
+    fn current_arc(&self) -> &Arc<Vec<Value>> {
+        match &self.lazy {
+            Some(cell) if !(self.io_load_failed && !self.items.is_empty()) => cell.get_or_load(),
+            _ => &self.items,
+        }
+    }
+
+    /// 当前会话正文是否已加载到内存（供侧栏、保存元数据与内存统计判断，不唤醒冷会话读盘）。
+    pub(super) fn is_loaded(&self) -> bool {
+        self.lazy
+            .as_ref()
+            .is_none_or(|cell| cell.loaded.get().is_some())
+    }
+
+    /// 仅当正文已在内存时返回切片，绝不触发磁盘懒加载。
+    pub(super) fn loaded_slice(&self) -> Option<&[Value]> {
+        match &self.lazy {
+            None => Some(self.items.as_slice()),
+            Some(cell) => cell.loaded.get().map(|arc| arc.as_slice()),
+        }
+    }
+
+    /// 轻量判断会话是否已有正文内容：已加载看内存切片，未加载仅检查侧文件长度是否大于空数组 `[]`（2 字节），不读盘解析 JSON。
+    pub(super) fn has_any_content(&self) -> bool {
+        if let Some(slice) = self.loaded_slice() {
+            return !slice.is_empty();
+        }
+        self.lazy
+            .as_ref()
+            .is_some_and(|cell| std::fs::metadata(&cell.path).is_ok_and(|meta| meta.len() > 2))
     }
 
     /// 不记入改动的可变访问：启动归一化（每次加载都会重复且幂等）和只补内存数字的统计回填使用，
     /// 它们自己不应触发写盘，改动会随后续任意一次落盘一并写出。
     pub(super) fn untracked(&mut self) -> &mut Vec<Value> {
+        self.materialize();
         Arc::make_mut(&mut self.items)
     }
 }
@@ -61,6 +253,7 @@ impl From<Vec<Value>> for Turns {
     fn from(items: Vec<Value>) -> Self {
         Self {
             items: Arc::new(items),
+            lazy: None,
             ..Self::default()
         }
     }
@@ -70,12 +263,13 @@ impl Deref for Turns {
     type Target = Vec<Value>;
 
     fn deref(&self) -> &Vec<Value> {
-        &self.items
+        self.current_arc().as_ref()
     }
 }
 
 impl DerefMut for Turns {
     fn deref_mut(&mut self) -> &mut Vec<Value> {
+        self.materialize();
         self.rev += 1;
         Arc::make_mut(&mut self.items)
     }
@@ -86,7 +280,7 @@ impl<'a> IntoIterator for &'a Turns {
     type IntoIter = std::slice::Iter<'a, Value>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.items.iter()
+        self.current_arc().iter()
     }
 }
 
@@ -95,6 +289,7 @@ impl<'a> IntoIterator for &'a mut Turns {
     type IntoIter = std::slice::IterMut<'a, Value>;
 
     fn into_iter(self) -> Self::IntoIter {
+        self.materialize();
         self.rev += 1;
         Arc::make_mut(&mut self.items).iter_mut()
     }
@@ -102,25 +297,25 @@ impl<'a> IntoIterator for &'a mut Turns {
 
 impl PartialEq for Turns {
     fn eq(&self, other: &Self) -> bool {
-        self.items == other.items
+        self.current_arc().as_slice() == other.current_arc().as_slice()
     }
 }
 
 impl PartialEq<Vec<Value>> for Turns {
     fn eq(&self, other: &Vec<Value>) -> bool {
-        self.items.as_slice() == other.as_slice()
+        self.current_arc().as_slice() == other.as_slice()
     }
 }
 
 impl PartialEq<Turns> for Vec<Value> {
     fn eq(&self, other: &Turns) -> bool {
-        self.as_slice() == other.items.as_slice()
+        self.as_slice() == other.current_arc().as_slice()
     }
 }
 
 impl std::fmt::Debug for Turns {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.items.fmt(formatter)
+        self.current_arc().fmt(formatter)
     }
 }
 
@@ -130,7 +325,7 @@ impl Serialize for Turns {
             // 当前会话结构保留 `turns` 数组；分离正文只存侧文件，不把正文重复写入元数据记录。
             serializer.collect_seq(std::iter::empty::<&Value>())
         } else {
-            self.items.as_slice().serialize(serializer)
+            self.current_arc().as_slice().serialize(serializer)
         }
     }
 }
@@ -286,8 +481,9 @@ impl Conversations {
         }
     }
 
-    /// 读取共享会话的正文侧文件，并把刚从主存档读出的内容标记为已落盘。
-    /// 当前结构中可生成规范侧文件路径的共享正文必须独立保存；不在业务启动时拆分旧内联布局。
+    /// 绑定共享会话的正文侧文件，并把刚从主存档读出的内容标记为已落盘。
+    /// 启动优化：仅对重启前处于活跃/排队状态的极少数会话立即读盘收尾，其余已完结历史会话挂载 `LazyTurnsCell` 按需懒加载，
+    /// 避免 45223 监听前同步反序列化全部历史正文。
     pub(super) fn load_turns(&mut self, directory: &Path) -> anyhow::Result<()> {
         self.rev = 0;
         self.flushed = Some(0);
@@ -302,9 +498,22 @@ impl Conversations {
             };
             anyhow::ensure!(conversation.turns.items.is_empty(), "Claude 存档包含旧内联正文，请运行升级安装程序");
             conversation.turns.apart = true;
+            let eager = conversation.native_status["tempo"] == "active"
+                || conversation.last_turn_status == "inProgress"
+                || conversation.remote_queue.has_messages();
+            if !eager {
+                conversation.turns.lazy = Some(Arc::new(LazyTurnsCell::new(
+                    path,
+                    conversation.id.clone(),
+                )));
+                continue;
+            }
             match std::fs::read(&path) {
                 Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
-                    Ok(items) => conversation.turns.items = Arc::new(items),
+                    Ok(items) => {
+                        conversation.turns.items = Arc::new(items);
+                        conversation.turns.lazy = None;
+                    }
                     Err(failure) => {
                         // 侧文件只是缓存：损坏时按空正文处理，等原生历史重新投影后覆盖。
                         conversation.turns.flushed = None;
@@ -373,28 +582,52 @@ impl Saved {
                 conversation.turns.apart = apart;
                 main_dirty = true;
             }
-            // 供独立服务判断安装前是否仍有执行中的会话：正文不在主存档时只能读这个字段。
-            let last = conversation
-                .turns
-                .items
-                .last()
-                .and_then(|turn| turn["status"].as_str())
-                .unwrap_or("");
-            if conversation.last_turn_status != last {
-                conversation.last_turn_status = last.to_owned();
-                main_dirty = true;
+            // 供独立服务判断安装前是否仍有执行中的会话与侧栏红三角展示：
+            // 仅当正文已在内存时重算并同步回元数据；未加载的冷会话沿用已持久化的字段，绝不因保存其他会话而读盘唤醒全部历史。
+            if let Some(loaded) = conversation.turns.loaded_slice() {
+                let last = loaded
+                    .last()
+                    .and_then(|turn| turn["status"].as_str())
+                    .unwrap_or("");
+                if conversation.last_turn_status != last {
+                    conversation.last_turn_status = last.to_owned();
+                    main_dirty = true;
+                }
+                let outcome = crate::service_history::latest_turn_outcome(loaded, false);
+                if conversation.last_turn_outcome != outcome {
+                    conversation.last_turn_outcome = outcome;
+                    main_dirty = true;
+                }
             }
             let Some(path) = path else {
                 continue;
             };
-            // 刚改为侧文件存放的会话，以及落盘状态未知（从未确认、上次写入失败）的会话，必须随任何一次主存档写入
-            // 一起写出，否则主存档已清空正文而侧文件缺失或过期；只有已确认落盘且仅本次未触碰的会话才能留给合并落盘。
-            let unconfirmed = conversation.turns.flushed.is_none();
+            // 刚改为侧文件存放的会话，以及落盘状态未知（从未确认、上次写入失败、或损坏待回写修复）的会话，
+            // 必须随任何一次主存档写入一起写出，否则主存档已清空正文而侧文件缺失或过期。
+            let unconfirmed =
+                conversation.turns.flushed.is_none() || conversation.turns.needs_corrupt_flush();
             let dirty = conversation.turns.flushed != Some(conversation.turns.rev);
-            if !(moved || unconfirmed || dirty && only.is_none_or(|ids| ids.contains(key))) {
+            let targeted = only.is_some_and(|ids| ids.contains(key));
+            if !(moved || unconfirmed || dirty && (only.is_none() || targeted)) {
                 continue;
             }
-            let bytes = serde_json::to_vec(conversation.turns.items.as_slice())?;
+            // 先执行可失败物化再序列化，彻底消除 Check-Before-Load 漏洞：
+            // 针对当前显式修改的目标会话或内联迁移，读失败必须整体中止并回滚；
+            // 全局合并落盘（only == None）或顺带修复其他会话时遇单会话瞬时读锁错误，仅跳过该会话等待锁释放重试，不阻塞其他健康会话。
+            let Ok(slice) = conversation.turns.try_materialize() else {
+                if moved || targeted {
+                    anyhow::bail!(
+                        "Claude 会话 {} 正文侧文件读取失败，已阻止覆盖写入以保护历史记录",
+                        conversation.id
+                    );
+                }
+                report(
+                    "claude.store.turns-flush-skipped",
+                    json!({"conversation": conversation.id}),
+                );
+                continue;
+            };
+            let bytes = serde_json::to_vec(slice)?;
             anyhow::ensure!(
                 bytes.len() <= MAX_FILE_BYTES,
                 "Claude 会话正文已达 64 MiB，未截断历史"
@@ -441,6 +674,9 @@ impl Saved {
                 && marks.serial > conversation.turns.finished_serial
             {
                 conversation.turns.flushed = written.then_some(*rev);
+                if written {
+                    conversation.turns.clear_corrupt_flush_pending();
+                }
                 conversation.turns.finished_serial = marks.serial;
             }
         }

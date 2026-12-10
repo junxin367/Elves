@@ -41,8 +41,10 @@ impl HarnessController {
         });
         self.desktop_port.store(port, Ordering::Release);
         self.harness.enabled.store(true, Ordering::Release);
-        self.claude.set_reconnect_enabled(true);
-        self.claude.reconnect();
+        // claude.attach 已在服务启动时发起首次重连；仅当此前被禁用后重新启用时才再次触发，避免启动双重重连。
+        if !self.claude.set_reconnect_enabled(true) {
+            self.claude.reconnect();
+        }
         Ok(())
     }
 

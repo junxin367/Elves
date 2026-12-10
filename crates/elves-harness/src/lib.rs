@@ -653,20 +653,24 @@ impl HarnessController {
             (None, true)
         });
         let (mut receipts, journal_dirty) = receipts::load(&state_dir)?;
-        let mut recovered = false;
-        for receipt in receipts
-            .values_mut()
-            .filter(|receipt| receipt.state == "pending")
+        let mut recovered_keys = Vec::new();
+        for (key, receipt) in receipts
+            .iter_mut()
+            .filter(|(_, receipt)| receipt.state == "pending")
         {
             receipt.state = "unknown".into();
             receipt.result = Some(
                 json!({"message":"服务曾重启，消息送达状态未知，请查看原生会话，不要重复发送"}),
             );
-            recovered = true;
+            recovered_keys.push(key.clone());
         }
-        // pending → unknown 在接收请求前持久化；旧 JSON/journal 只由安装迁移读取。
-        let receipt_log =
-            receipts::ReceiptLog::start(&state_dir, &receipts, recovered || journal_dirty)?;
+        // pending → unknown 在接收请求前增量提交；避免因一两条恢复回执而整域重写最多 20,000 条历史回执。
+        let receipt_log = receipts::ReceiptLog::start_with_recovered(
+            &state_dir,
+            &receipts,
+            &recovered_keys,
+            journal_dirty,
+        )?;
         // 扩容实时事件广播缓冲（512 → 2048），避免多会话并行流式输出时触发 Lagged 全量重同步。
         let (events, _) = broadcast::channel(2048);
         let public_origin = Arc::new(RwLock::new(None));

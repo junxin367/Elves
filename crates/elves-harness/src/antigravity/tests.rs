@@ -3809,6 +3809,7 @@ async fn set_permissions_response_includes_instance_id_and_applies_to() {
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
                 turns: Vec::new().into(),
             },
         );
@@ -3931,6 +3932,7 @@ async fn naming_context_and_rename_expected_name_support_antigravity() {
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
                 turns: vec![json!({
                     "id": "t1",
                     "status": "completed",
@@ -4030,6 +4032,7 @@ async fn handle_session_update_delivers_streaming_reply_to_final_thread_id() {
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
                 turns: vec![json!({
                     "id": "agy-turn-1",
                     "status": "inProgress",
@@ -4453,6 +4456,7 @@ fn sync_local_turns_handles_manual_compact_unflushed_failure_and_inherited_histo
         compaction_model_restore: None,
         superseded_native_ids: Vec::new(),
         rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
         turns: turns.into(),
     };
 
@@ -4564,6 +4568,7 @@ fn rewind_sync_conversation(turns: Vec<Value>, discovered: bool) -> Conversation
         compaction_model_restore: None,
         superseded_native_ids: Vec::new(),
         rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
         turns: turns.into(),
     }
 }
@@ -5010,6 +5015,7 @@ async fn finish_turn_preserves_last_context_usage_instead_of_overwriting_with_tu
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
                 turns: vec![json!({
                     "id": turn_id,
                     "status": "inProgress",
@@ -5131,6 +5137,7 @@ async fn session_metrics_syncs_context_usage_when_idle_and_skips_when_active_or_
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
                 turns: vec![json!({
                     "id": "agy-turn-active",
                     "status": "inProgress",
@@ -5246,6 +5253,7 @@ async fn agy_displayed_turn_projects_real_timestamps_and_skips_streaming_or_repl
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
                 turns: vec![].into(),
             },
         );
@@ -5364,6 +5372,7 @@ async fn agy_sidebar_projects_persistent_error_rate_limit_and_exact_waiting_flag
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
                 turns: vec![json!({
                     "id": "agy-turn-failed",
                     "status": "failed",
@@ -5502,6 +5511,7 @@ async fn antigravity_detail_history_fingerprint_and_page_limit() {
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
                 turns: turns.into(),
             },
         );
@@ -5748,6 +5758,7 @@ async fn mark_read_short_circuits_when_already_read_and_shared_turns_cow() {
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
+            last_turn_outcome: Value::Null,
                 turns: shared_a,
             },
         );

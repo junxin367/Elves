@@ -73,7 +73,7 @@ import { stopRelatedSessionTimers } from "./related-state.js";
 import { resetRelatedSessions } from "./related.js";
 import { applyWorkspaceWindowMode, installSessionWindowTitleSync, syncSideThreadPresence } from "./side-panel.js";
 import { rememberReadingPosition, warmCachedModelCatalogs } from "./thread-cache.js";
-import { restoreReadViews } from "./thread-display.js";
+import { prefetchReadViews, restoreReadViews } from "./thread-display.js";
 import { sessionMenu, sessionTools, setSessionTools } from "../shell-state.js";
 import { cancelPendingFileContextMenu, invalidateFileMenuCapabilities } from "../local-files.js";
 import { setSidebarPreferenceScope } from "../sidebar/actions.js";
@@ -83,7 +83,11 @@ import {
 } from "../sidebar/list-state.js";
 import { stopClientUnreadBadgePolling } from "../sidebar/list.js";
 
+// 记录本次冷启动首连已拿到的 /api/session 快照，用于消除几毫秒后首次 ws.onopen 触发的重复 /api/session 与双重 refreshAll 风暴。
+let initialBootstrapSession = null;
+
 export function disconnect() {
+  initialBootstrapSession = null;
   retireScheduledMessageRead();
   stopClientUnreadBadgePolling(true);
   cancelPendingFileContextMenu();
@@ -157,9 +161,31 @@ function openStream({ suppressErrors = false } = {}) {
     recordRuntimeDiagnostic("stream.open", { phase: "open" });
     setStreamBackoff(1000);
     const wasSoftReconnecting = connected && typeof connectionReconnecting === "boolean" && connectionReconnecting;
+    const currentScope = privateInputScope(session);
+    // 冷启动首连的首次 WS OPEN：仅当后端本来已可用、未经历流错误、且 connectPage 首轮 refreshAll() 仍在并发执行中
+    // （WS 早于 HTTP refreshAll 完成，确保后续实时事件无缝衔接不漏空窗），才复用刚取得的 /api/session 跳过重复双发。
+    const canReuseInitialBootstrap = !wasSoftReconnecting
+      && !connected
+      && !(typeof foregroundReadsRetired === "boolean" && foregroundReadsRetired)
+      && backendAvailable(session)
+      && initialBootstrapSession
+      && !initialBootstrapSession.consumed
+      && !initialBootstrapSession.hadStreamError
+      && initialBootstrapSession.refreshPending
+      && !initialBootstrapSession.refreshFailed
+      && initialBootstrapSession.deviceId === deviceId
+      && initialBootstrapSession.scope === currentScope
+      && (Date.now() - initialBootstrapSession.settledAt) < 5000;
+    if (canReuseInitialBootstrap) {
+      initialBootstrapSession.consumed = true;
+      setConnection(backendAvailable(session), { transport: true });
+      renderApprovals();
+      for (const record of allReceipts()) void resolvePending(record);
+      return;
+    }
     // 软重连宽限期内若保留了 ChannelEventMerger 连续游标，优先由增量 journal 无缝补齐，
     // 仅在真正硬离线/冷启动、无连续游标或当前会话不完整时才触发全量标脏与重读，避免短波动引发整页闪烁。
-    if (!wasSoftReconnecting && typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session));
+    if (!wasSoftReconnecting && typeof markLiveThreadStale === "function") markLiveThreadStale(currentScope);
     try {
       const refresh = async () => {
         if (!await syncConnectionState(current, { preserveGrace: wasSoftReconnecting, reason: "stream-open" })) return;
@@ -214,6 +240,9 @@ function openStream({ suppressErrors = false } = {}) {
   };
   current.onerror = event => {
     if (!isCurrent()) return;
+    if (initialBootstrapSession && initialBootstrapSession.deviceId === deviceId) {
+      initialBootstrapSession.hadStreamError = true;
+    }
     recordRuntimeDiagnostic("stream.error", { phase: "failure", reason: event?.reason, errorType: event?.name });
     const reason = event?.reason || "stream-error";
     const graceMs = reason === "offline"
@@ -433,6 +462,7 @@ export async function connect(signal) {
 async function connectPage(signal) {
   const previousSession = session;
   let latest, storageError = null;
+  let readViewsPromise = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     const requestGeneration = recoveryGeneration;
     let expected = null;
@@ -443,8 +473,19 @@ async function connectPage(signal) {
     if (observation.requestGeneration !== recoveryGeneration)
       throw new Error("会话读取已取消，当前授权状态已改变。");
     setSession(latest);
+    readViewsPromise = null;
+    if (typeof warmMarkdownRenderer === "function") void warmMarkdownRenderer();
     try {
-      await restorePrivateInputs(latest, observation);
+      // 仅在 recoveryStore.activate() 授权核对与旧 scope 清理完成后才并行启动只读预取 prefetchReadViews(latest)：
+      // 预取阶段不修改任何 sidebar / location.hash / 模型 / 技能状态，确保 listMany 遇 RecoveryAuthorizationError 重试或取消时绝无跨授权串台。
+      await restorePrivateInputs(latest, {
+        ...observation,
+        onAuthorizedScopeReady: () => {
+          if (session === latest && !signal?.aborted && typeof prefetchReadViews === "function") {
+            readViewsPromise = prefetchReadViews(latest).catch(() => null);
+          }
+        }
+      });
       break;
     } catch (error) {
       if (error.name === "RecoveryAuthorizationError") {
@@ -463,9 +504,23 @@ async function connectPage(signal) {
   }
   if (session !== latest) return;
   if (signal?.aborted) throw new Error("连接已取消，请重试。");
-  await restoreReadViews(session);
+  const prefetchedReadViews = readViewsPromise ? await readViewsPromise : null;
   if (session !== latest) return;
   if (signal?.aborted) throw new Error("连接已取消，请重试。");
+  await (prefetchedReadViews
+    ? restoreReadViews(session, { prefetched: prefetchedReadViews })
+    : restoreReadViews(session));
+  if (session !== latest) return;
+  if (signal?.aborted) throw new Error("连接已取消，请重试。");
+  initialBootstrapSession = {
+    deviceId: session.device.id,
+    scope: privateInputScope(session),
+    settledAt: Date.now(),
+    consumed: false,
+    hadStreamError: false,
+    refreshPending: true,
+    refreshFailed: false
+  };
   setAuthenticationRequired(false);
   restoreSmallInputRecoveries();
   postPlatformMessage("authenticated");
@@ -479,9 +534,22 @@ async function connectPage(signal) {
   applyWorkspaceWindowMode();
   installSessionWindowTitleSync();
   setConnected(false); if (typeof setTransportConnected === "function") setTransportConnected(false); shell(); restoreGoalComposerDrafts();
-  // 鉴权完成进入工作区后立即与侧栏/首屏历史请求并行预热 Markdown 渲染器，消除首屏纯文本占位二次重绘闪烁。
+  // 鉴权完成进入工作区后确保 Markdown 渲染器已处于预热状态（上方已在鉴权确认后并行启动，此处幂等兜底）。
   if (typeof warmMarkdownRenderer === "function") void warmMarkdownRenderer();
-  void loadSessionInstances().then(() => loadSidebar(null, { fresh: true })).catch(() => {});
+  // 记录首轮 refreshAll 使用的启用实例集合：仅当 /api/settings/environments 返回了不同的启用实例列表时才补刷侧栏，
+  // 消除冷启动固定连发两次 /api/read/sidebar。
+  const currentEnabledInstanceKey = () => JSON.stringify(
+    availableSessionInstances().filter(instance => sessionInstanceEnabled(instance.id)).map(instance => instance.id)
+  );
+  const initialInstanceKey = currentEnabledInstanceKey();
+  const bootstrapRef = initialBootstrapSession;
+  void loadSessionInstances().then(() => {
+    // 必须校验 session 与 bootstrapRef 均有效且未切换，防止 disconnect() 置空后 `undefined !== undefined` 误放行未授权侧栏请求。
+    if (!session || !bootstrapRef || initialBootstrapSession !== bootstrapRef || session.device.id !== bootstrapRef.deviceId) return;
+    if (currentEnabledInstanceKey() !== initialInstanceKey) {
+      void loadSidebar(null, { fresh: true }).catch(() => {});
+    }
+  }).catch(() => {});
   if (sidebar) renderSidebar();
   if (storageError) notice(recoveryStorageMessage(storageError), true);
   setConnection(false);
@@ -497,7 +565,12 @@ async function connectPage(signal) {
     showWelcome({ startNew });
   }
   try { await refreshAll(); }
-  catch (error) { if (session?.device.id === deviceId) notice(error.message, true); }
+  catch (error) {
+    if (bootstrapRef) bootstrapRef.refreshFailed = true;
+    if (session?.device.id === deviceId) notice(error.message, true);
+  } finally {
+    if (bootstrapRef) bootstrapRef.refreshPending = false;
+  }
   updateComposer();
   for (const record of allReceipts()) void resolvePending(record);
   drainPendingNotificationOpen();

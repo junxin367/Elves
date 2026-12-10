@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct StaticWebAsset {
     pub(super) content_type: &'static str,
     pub(super) identity: &'static [u8],
+    pub(super) precomputed_sha256: Option<&'static str>,
     pub(super) identity_etag: OnceLock<HeaderValue>,
     pub(super) gzip: OnceLock<CompressedWebAsset>,
 }
@@ -16,22 +17,50 @@ pub(super) struct CompressedWebAsset {
 
 impl StaticWebAsset {
     pub(super) fn new(content_type: &'static str, identity: &'static [u8]) -> Self {
+        Self::with_sha256(content_type, identity, None)
+    }
+
+    pub(super) fn with_sha256(
+        content_type: &'static str,
+        identity: &'static [u8],
+        precomputed_sha256: Option<&'static str>,
+    ) -> Self {
         Self {
             content_type,
             identity,
+            precomputed_sha256,
             identity_etag: OnceLock::new(),
             gzip: OnceLock::new(),
         }
     }
 
+    pub(super) fn sha256_hex(&self) -> String {
+        match self.precomputed_sha256 {
+            Some(digest) => digest.to_owned(),
+            None => format!("{:x}", Sha256::digest(self.identity)),
+        }
+    }
+
+    pub(super) fn is_ready(&self, gzip: bool) -> bool {
+        if gzip {
+            self.gzip.get().is_some()
+        } else {
+            self.precomputed_sha256.is_some() || self.identity_etag.get().is_some()
+        }
+    }
+
     pub(super) fn identity_etag(&self) -> &HeaderValue {
-        self.identity_etag
-            .get_or_init(|| strong_etag(self.identity))
+        self.identity_etag.get_or_init(|| match self.precomputed_sha256 {
+            Some(digest) => HeaderValue::from_str(&format!("\"{digest}\""))
+                .expect("precomputed SHA-256 ETag should be valid"),
+            None => strong_etag(self.identity),
+        })
     }
 
     pub(super) fn compressed(&self) -> &CompressedWebAsset {
         self.gzip.get_or_init(|| {
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            // 静态资源采用 fast 级 gzip：首次冷访问压缩速度提升 3–5 倍，体积差异极小。
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
             encoder
                 .write_all(self.identity)
                 .expect("in-memory gzip compression should not fail");
@@ -48,9 +77,18 @@ impl StaticWebAsset {
 
 pub(super) fn web_assets() -> &'static HashMap<&'static str, StaticWebAsset> {
     WEB_ASSETS.get_or_init(|| {
-        elves_assets::web_assets()
+        elves_assets::web_asset_entries()
             .iter()
-            .map(|&(path, content_type, bytes)| (path, StaticWebAsset::new(content_type, bytes)))
+            .map(|entry| {
+                (
+                    entry.path,
+                    StaticWebAsset::with_sha256(
+                        entry.content_type,
+                        entry.bytes,
+                        Some(entry.sha256),
+                    ),
+                )
+            })
             .collect()
     })
 }
@@ -85,7 +123,7 @@ pub(super) fn build_app_resources_manifest(
             path: (*path).to_string(),
             content_type: asset.content_type.to_string(),
             size: asset.identity.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(asset.identity)),
+            sha256: asset.sha256_hex(),
         })
         .collect();
     files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -234,8 +272,15 @@ pub(super) fn apply_static_asset_headers(response: &mut Response, asset: &Static
 }
 
 pub(super) async fn static_web_asset(State(state): State<WebState>, uri: Uri, headers: HeaderMap) -> Response {
-    // 摘要和压缩按资源首次访问生成，不让 Mermaid 等非首屏资源阻塞入口。
-    // 首次计算或同资源并发等待均在阻塞线程池中完成，避免占住事件/API 工作线程。
+    // 已缓存的静态资源直接同步响应，避免 200+ 个资源命中内存后仍反复调度 spawn_blocking 线程池；
+    // 仅在首次需要现算 gzip 或清单序列化时才切到阻塞线程池。
+    let gzip = accepts_gzip(&headers);
+    if uri.path() != "/app-resources.json"
+        && let Some(asset) = web_assets().get(uri.path())
+        && asset.is_ready(gzip)
+    {
+        return web_asset_response(asset, &headers, true);
+    }
     tokio::task::spawn_blocking(move || {
         let asset = if uri.path() == "/app-resources.json" {
             app_resources_asset(state.desktop)
@@ -785,6 +830,17 @@ pub(super) async fn access_boundary_response(
     let origin = origin_header.as_ref().and_then(|value| value.to_str().ok());
     let cors_origin = origin.map(str::to_owned);
     let path = request.uri().path().to_owned();
+    let versioned_static_asset = is_static_web_asset_path(&path)
+        && !matches!(
+            path.as_str(),
+            "/" | "/app-resources.json" | "/sw.js" | "/manifest.webmanifest"
+        )
+        && request.uri().query().is_some_and(|query| {
+            let expected = web_resource_revision().to_string();
+            query
+                .split('&')
+                .any(|pair| pair.strip_prefix("v=").is_some_and(|value| value == expected))
+        });
     if channels::media_path(request.method(), &path)
         && !request.headers().contains_key(header::AUTHORIZATION)
         && let Some(token) = channels::media_token(request.uri())
@@ -931,31 +987,30 @@ pub(super) async fn access_boundary_response(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if revalidated_image {
             "private, no-cache"
+        } else if versioned_static_asset {
+            "public, max-age=31536000, immutable"
         } else if static_web_asset {
             "no-cache"
         } else {
             "no-store"
         }),
     );
-    headers.insert(
-        "x-content-type-options",
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     // 侧边会话与子智能体已迁移至同文档多实例 ConversationPane，不再需要 iframe 嵌入例外；全站页面与 API 严格禁止被嵌入。
-    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
-    let policy = concat!(
-        "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; ",
-        "img-src 'self' data: https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
-        "media-src 'self' https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
-        "connect-src 'self' https://*.ngrok-free.app wss://*.ngrok-free.app https://*.ngrok-free.dev wss://*.ngrok-free.dev https://*.ngrok.app wss://*.ngrok.app https://*.ngrok.dev wss://*.ngrok.dev https://*.ngrok.io wss://*.ngrok.io https://*.shares.zrok.io wss://*.shares.zrok.io; object-src 'none'; base-uri 'none'; ",
-        "frame-ancestors 'none'; form-action 'self'"
-    );
-    // 用户要求安卓浏览 HTML 保留内联样式和脚本；文件路由已设置隔离 CSP 时只能保留，
-    // 不能覆盖或追加全局策略（多个 CSP 同时生效仍会禁止内联内容）。其他响应沿用严格默认值。
-    headers
-        .entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert_with(|| HeaderValue::from_static(policy));
+    // 安全响应头统一引用 elves_assets::DEFAULT_SECURITY_HEADERS 单一真相源，与桌面原生缓存严格保持一致。
+    for &(name, value) in elves_assets::DEFAULT_SECURITY_HEADERS {
+        if name == "content-security-policy" {
+            // 用户要求安卓浏览 HTML 保留内联样式和脚本；文件路由已设置隔离 CSP 时只能保留，
+            // 不能覆盖或追加全局策略（多个 CSP 同时生效仍会禁止内联内容）。其他响应沿用严格默认值。
+            headers
+                .entry(header::CONTENT_SECURITY_POLICY)
+                .or_insert_with(|| HeaderValue::from_static(value));
+        } else {
+            headers.insert(
+                axum::http::header::HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+    }
     if external_https {
         headers.insert(
             "strict-transport-security",

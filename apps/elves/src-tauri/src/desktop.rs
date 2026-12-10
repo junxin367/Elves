@@ -194,6 +194,9 @@ struct ClientState {
     cache: Arc<ResourceCache>,
     // 标记主窗口原生缓存接管与旧 Service Worker 清理完成，阻止 open_workspace 抢跑导航导致桌面端误注册 sw.js。
     cache_ready: tokio::sync::watch::Receiver<bool>,
+    // 主窗口首次导航认领标志：open_workspace、show_startup_page 与 native_cache 220ms 延迟任务
+    // 统一在主 UI 线程事件循环串行检查/置位并调用 navigate()，无互斥锁、零 AB-BA 死锁与 COM STA 重入风险。
+    initial_navigation_claimed: Arc<AtomicBool>,
     adding_folder: AtomicBool,
     project_navigation: Mutex<Option<ProjectNavigation>>,
     // 本机凭据仅留在原生内存，串行恢复并复用仍有效的令牌，避免多个窗口互相撤销授权。
@@ -437,15 +440,33 @@ async fn open_workspace(app: tauri::AppHandle) -> Result<(), String> {
                 }
             }
         }
+        // 本机入口与当前客户端为同一可执行文件，且刚经 localProof 与 /api/connect 强验证，
+        // 首启直接使用内嵌 builtin 快照免去同步请求 /app-resources.json，后台延迟 8s 静默核对。
         state
             .cache
-            .prepare(&url, false)
+            .prepare(&url, true)
             .await
             .map_err(|error| error.to_string())?;
-        let view = app
-            .get_webview(CONTENT_LABEL)
-            .ok_or("Elves 工作区窗口尚未就绪")?;
-        view.navigate(url).map_err(|error| error.to_string())?;
+        // 经主 UI 线程事件循环串行置位 initial_navigation_claimed 并调用 navigate()，
+        // 与 native_cache 220ms 延迟任务及 show_startup_page 绝对串行且绝不持锁阻塞主线程。
+        let (nav_tx, nav_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let nav_app = app.clone();
+        let nav_url = url.clone();
+        app.run_on_main_thread(move || {
+            let nav_state = nav_app.state::<ClientState>();
+            nav_state
+                .initial_navigation_claimed
+                .store(true, Ordering::Release);
+            let outcome = nav_app
+                .get_webview(CONTENT_LABEL)
+                .ok_or_else(|| "Elves 工作区窗口尚未就绪".to_string())
+                .and_then(|view| view.navigate(nav_url).map_err(|error| error.to_string()));
+            let _ = nav_tx.send(outcome);
+        })
+        .map_err(|error| error.to_string())?;
+        nav_rx
+            .await
+            .map_err(|_| "主窗口导航线程未返回结果".to_string())??;
         Ok(())
     }
     .await;
@@ -457,6 +478,22 @@ async fn open_workspace(app: tauri::AppHandle) -> Result<(), String> {
     result
 }
 
+/// 复用本机工作区鉴权 HTTP 客户端，避免每次启动/恢复授权重复构建 reqwest::Client 连接池。
+fn local_auth_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let created = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let _ = CLIENT.set(created);
+    Ok(CLIENT.get().expect("local auth http client initialized"))
+}
+
 async fn authorize_workspace(app: &tauri::AppHandle) -> Result<Url, String> {
     let state = app.state::<ClientState>();
     let mut identity = state.desktop_identity.lock().await;
@@ -464,9 +501,7 @@ async fn authorize_workspace(app: &tauri::AppHandle) -> Result<Url, String> {
         return Err("Elves 正在退出。".into());
     }
     // 用户要求直接进入 Elves：只启动本机 Harness，不读取远程地址、不打开远程开关、不要求访问密钥。
-    elves_harness::ensure_service_running()
-        .await
-        .map_err(|error| format!("{error:#}"))?;
+    // service_admin_request 内部已统一完成 ensure_running_endpoint 与直连发包，省去前置重复 /health。
     let value =
         elves_harness::service_admin_request("desktopBootstrap", serde_json::json!({})).await;
     let url = Url::parse(value["url"].as_str().ok_or_else(|| {
@@ -480,12 +515,7 @@ async fn authorize_workspace(app: &tauri::AppHandle) -> Result<Url, String> {
         return Err("Harness 返回了无效的本机入口。".into());
     }
     let proof = value["proof"].as_str().ok_or("Harness 启动证明缺失")?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|error| error.to_string())?;
+    let client = local_auth_http_client()?;
     let device_id_from = |response: &serde_json::Value| {
         response["device"]["id"]
             .as_str()
@@ -975,14 +1005,28 @@ fn show_window(app: &tauri::AppHandle) {
 }
 
 fn show_startup_page(app: &tauri::AppHandle) {
-    if app.state::<ClientState>().lifecycle.is_exiting() {
+    let state = app.state::<ClientState>();
+    if state.lifecycle.is_exiting() {
         return;
     }
-    if let Some(view) = app.get_webview(CONTENT_LABEL) {
-        if let Ok(url) = Url::parse("http://tauri.localhost/index.html") {
+    state
+        .initial_navigation_claimed
+        .store(true, Ordering::Release);
+    let nav_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let nav_state = nav_app.state::<ClientState>();
+        if nav_state.lifecycle.is_exiting() {
+            return;
+        }
+        nav_state
+            .initial_navigation_claimed
+            .store(true, Ordering::Release);
+        if let Some(view) = nav_app.get_webview(CONTENT_LABEL)
+            && let Ok(url) = Url::parse("http://tauri.localhost/index.html")
+        {
             let _ = view.navigate(url);
         }
-    }
+    });
 }
 fn install_navigation_recovery(
     content: &tauri::Webview,
@@ -1789,9 +1833,9 @@ fn ensure_about_window(
 fn schedule_about_window_prewarm(app: &tauri::AppHandle) {
     let prewarm_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        // 避让主窗口首屏渲染，待主界面稳定后在主线程静默预热隐藏的关于窗口，
-        // 让用户首次点击「关于 Elves」即可毫秒级瞬开。
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        // 避让主窗口冷启动渲染与首屏交互高峰，延后 8 秒再在主线程静默预热隐藏的关于窗口，
+        // 避免 1.5s 时恰好撞上工作区 DOM 构建；若用户此前点击「关于 Elves」仍由 ensure_about_window 兜底创建。
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
         if prewarm_app.state::<ClientState>().lifecycle.is_exiting() {
             return;
         }
@@ -2829,7 +2873,10 @@ fn create_client_window(
             WebviewUrl::External(Url::parse("about:blank").expect("valid blank URL")),
         )
         // 用户要求新程序窗口沿用同一登录状态；内容共用用户目录，窗口、原生应用顶栏与资源快照分别管理。
+        // 全 frame 前置注入 CACHE_BOOTSTRAP 屏蔽 Service Worker 并暴露原生缓存标记，
+        // 既免去异步 AddScriptToExecuteOnDocumentCreated 往返，又确保未来升级 wry 后子 frame 仍保持防 SW。
         .data_directory(webview_dir.clone())
+        .initialization_script_for_all_frames(crate::native_cache::CACHE_BOOTSTRAP)
         .initialization_script(&initial_system_theme_script)
         .initialization_script(include_str!("../../web/theme-bridge.js"))
         .initialization_script(include_str!("../../web/local-inputs-bridge.js"))
@@ -2918,9 +2965,18 @@ fn create_client_window(
     // 主窗口、独立会话窗口、文件预览窗口及其中 iframe 彻底屏蔽原生系统右键菜单，改由前端统一 HTML 菜单承接；
     // 禁用普通 F5 刷新、仅开放纯 Ctrl+F5 强制刷新；
     // 同步对受信任本机来源的用户主动剪贴板读取放行，避免点击 HTML“粘贴”弹出系统权限对话框。
+    // 与主窗口 SharedWebviewEnvironment 保存合并为单次 with_webview 回调，减少建窗期 COM 派发。
     let permission_app = app.clone();
     let permission_window = label.to_owned();
     content.with_webview(move |webview| unsafe {
+        if main {
+            *permission_app
+                .state::<ClientState>()
+                .webview_environment
+                .lock()
+                .unwrap() = Some(SharedWebviewEnvironment(webview.environment()));
+            schedule_about_window_prewarm(&permission_app);
+        }
         let controller = webview.controller();
         if let Err(error) = register_accelerator_keys(&controller) {
             eprintln!("配置 WebView2 F5 快捷键策略失败：{error}");
@@ -2945,24 +3001,18 @@ fn create_client_window(
         }
     })?;
     install_navigation_recovery(&content, cache.clone())?;
+    // 一次性 SW 清理标记存入 webview_dir，与 WebView2 Profile 生命周期绑定；替换/恢复 webview/ 目录后会重新清理旧 SW。
+    let sw_clear_marker = clear_service_workers.then(|| webview_dir.join("sw-cleared-v1"));
+    let initial_navigation_claimed = main.then(|| state.initial_navigation_claimed.clone());
     crate::native_cache::install(
         &content,
         cache,
         initial_url,
         clear_service_workers,
+        sw_clear_marker,
         cache_ready,
+        initial_navigation_claimed,
     )?;
-    if main {
-        let environment_app = app.clone();
-        content.with_webview(move |webview| {
-            *environment_app
-                .state::<ClientState>()
-                .webview_environment
-                .lock()
-                .unwrap() = Some(SharedWebviewEnvironment(webview.environment()));
-            schedule_about_window_prewarm(&environment_app);
-        })?;
-    }
     let event_window = window.clone();
     window.on_window_event(move |event| match event {
         WindowEvent::Moved(_) if main => remember_window(&event_window, false),
@@ -3180,6 +3230,7 @@ pub fn run(
                 window_sequence: AtomicU64::new(1),
                 cache: cache.clone(),
                 cache_ready: cache_ready_rx,
+                initial_navigation_claimed: Arc::new(AtomicBool::new(false)),
                 adding_folder: AtomicBool::new(false),
                 project_navigation: Mutex::new(None),
                 desktop_identity: tokio::sync::Mutex::new(None),
@@ -3206,6 +3257,28 @@ pub fn run(
             let startup_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let _ = open_workspace(startup_app).await;
+            });
+            // 用户要求“随 Elves 启动”独立拉起本地代理并在客户端存活期间守护：
+            // 放在单实例门禁和主窗口展示之后异步执行，不阻塞建窗、不拖慢二次唤回，也避免在 T0 与主界面争抢冷启 I/O。
+            tauri::async_runtime::spawn(async move {
+                if let Ok(executable) = std::env::current_exe() {
+                    if let Err(error) =
+                        elves_core::local_proxy_service::ensure_service_process(&executable).await
+                    {
+                        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                            "elves.local_proxy_start_failed",
+                            serde_json::json!({"message":format!("{error:#}")}),
+                        );
+                    }
+                    if let Err(error) =
+                        elves_core::local_proxy_service::spawn_supervisor(executable)
+                    {
+                        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                            "elves.local_proxy_supervisor_failed",
+                            serde_json::json!({"message":format!("{error}")}),
+                        );
+                    }
+                }
             });
             let update_app = app.handle().clone();
             let exit_probe_app = app.handle().clone();

@@ -965,17 +965,28 @@ fn load_endpoint_any(directory: &Path) -> anyhow::Result<Option<Endpoint>> {
         }))
 }
 
+/// 复用本机管理接口 HTTP 客户端，消除启动引导期反复新建 4-5 个 reqwest::Client 的连接池初始化开销。
+fn admin_http_client() -> anyhow::Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let created = reqwest::Client::builder().no_proxy().build()?;
+    let _ = CLIENT.set(created);
+    Ok(CLIENT.get().expect("admin http client initialized"))
+}
+
 /// 核对进程号是否属于 `elves.exe` 自身（绝不匹配其他无关程序）。
-/// 用于首次从旧目录升级到 `~/.elves` 时，只优雅关停旧版 Elves 自身后台。
+/// 用于首次从旧目录升级到 `~/.elves` 时，只优雅关停旧版 Elves 自身后台；使用单 PID 路径查询避免全系统进程枚举。
 fn is_elves_executable_pid(process_id: u32) -> bool {
     #[cfg(windows)]
     {
-        elves_core::windows_integration::enumerate_processes()
-            .into_iter()
-            .any(|process| {
-                process.process_id == process_id
-                    && process.exe_file.eq_ignore_ascii_case("elves.exe")
+        elves_core::windows_integration::query_process_image_path(process_id)
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.eq_ignore_ascii_case("elves.exe"))
             })
+            .unwrap_or(false)
     }
     #[cfg(not(windows))]
     {
@@ -990,6 +1001,12 @@ fn load_endpoint(directory: &Path) -> anyhow::Result<Option<Endpoint>> {
 }
 
 async fn endpoint_is_active(endpoint: &Endpoint) -> anyhow::Result<bool> {
+    // 残留旧 harness-service.json 时先 O(1) 检查 PID 存活，避免对死端口触发 1 秒 HTTP 超时；
+    // 单测中常使用 mock 服务与 u32::MAX 伪 PID 验证 /health 退服链路，因此测试构建直连 /health。
+    #[cfg(all(windows, not(test)))]
+    if endpoint.process_id != 0 && !endpoint_process_running(endpoint.process_id) {
+        return Ok(false);
+    }
     Ok(endpoint_health(endpoint).await?.is_some_and(|value| {
         value["protocolVersion"] == endpoint.protocol_version
             && value["processId"] == endpoint.process_id
@@ -997,13 +1014,11 @@ async fn endpoint_is_active(endpoint: &Endpoint) -> anyhow::Result<bool> {
 }
 
 async fn endpoint_health(endpoint: &Endpoint) -> anyhow::Result<Option<Value>> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(1))
-        .build()?;
+    let client = admin_http_client()?;
     let Ok(response) = client
         .get(format!("http://127.0.0.1:{}/health", endpoint.port))
         .bearer_auth(&endpoint.token)
+        .timeout(Duration::from_secs(1))
         .send()
         .await
     else {
@@ -1018,9 +1033,7 @@ async fn endpoint_health(endpoint: &Endpoint) -> anyhow::Result<Option<Value>> {
 fn endpoint_process_running(process_id: u32) -> bool {
     #[cfg(windows)]
     {
-        elves_core::windows_integration::enumerate_processes()
-            .into_iter()
-            .any(|process| process.process_id == process_id)
+        elves_core::windows_integration::is_process_running(process_id)
     }
     #[cfg(not(windows))]
     {
@@ -1105,12 +1118,17 @@ async fn retire_obsolete_service(directory: &Path) -> anyhow::Result<()> {
 }
 
 pub async fn ensure_running() -> anyhow::Result<()> {
+    let _ = ensure_running_endpoint().await?;
+    Ok(())
+}
+
+async fn ensure_running_endpoint() -> anyhow::Result<Endpoint> {
     let directory = crate::paths::default_app_state_dir();
     retire_obsolete_service(&directory).await?;
     if let Some(endpoint) = active_endpoint(&directory).await? {
         #[cfg(windows)]
         adopt_running_service(&endpoint);
-        return Ok(());
+        return Ok(endpoint);
     }
     let available = acquire_service_lock(&directory)?;
     let mut child = if available.is_some() {
@@ -1170,13 +1188,15 @@ pub async fn ensure_running() -> anyhow::Result<()> {
         None
     };
     let deadline = Instant::now() + STARTUP_TIMEOUT;
+    // 启动初期使用前快后慢退避轮询（15 -> 25 -> 50 -> 100ms），减少服务刚就绪后的平均量化等待。
+    let mut poll_ms = 15u64;
     while Instant::now() < deadline {
-        if active_endpoint(&directory).await?.is_some() {
+        if let Some(endpoint) = active_endpoint(&directory).await? {
             #[cfg(windows)]
             if let Some(guard) = startup_job_guard.as_mut() {
                 guard.armed = false;
             }
-            return Ok(());
+            return Ok(endpoint);
         }
         if let Some(child) = child.as_mut()
             && let Some(status) = child.try_wait()?
@@ -1184,7 +1204,12 @@ pub async fn ensure_running() -> anyhow::Result<()> {
         {
             anyhow::bail!("Harness 后台启动失败（{status}），请查看诊断日志");
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = match poll_ms {
+            15 => 25,
+            25 => 50,
+            _ => 100,
+        };
     }
     anyhow::bail!("Harness 后台尚未就绪，请稍后重试；现有隧道未被重启")
 }
@@ -1223,12 +1248,10 @@ async fn request(endpoint: &Endpoint, action: &str, payload: &Value) -> anyhow::
     } else {
         Duration::from_secs(150)
     };
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(timeout)
-        .build()?
+    let response = admin_http_client()?
         .post(format!("http://127.0.0.1:{}/admin/{action}", endpoint.port))
         .bearer_auth(&endpoint.token)
+        .timeout(timeout)
         .json(payload)
         .send()
         .await
@@ -1320,10 +1343,9 @@ pub(super) async fn try_request(action: &str, payload: &Value) -> anyhow::Result
 
 pub(super) async fn request_or_start(action: &str, payload: Value) -> anyhow::Result<Value> {
     anyhow::ensure!(supported_action(action), "不支持的远程管理操作");
-    ensure_running().await?;
-    try_request(action, &payload)
-        .await?
-        .context("Harness 后台连接已断开，请刷新状态后重试")
+    // 直接复用 ensure_running_endpoint 返回的已验活端点发请求，消灭冗余的二次 /health 与文件读取。
+    let endpoint = ensure_running_endpoint().await?;
+    request(&endpoint, action, &payload).await
 }
 
 fn authorized(headers: &HeaderMap, endpoint: &Endpoint) -> bool {

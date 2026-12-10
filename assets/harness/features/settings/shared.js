@@ -180,7 +180,18 @@ function legacyChoices(scope) {
   } catch {}
   return result;
 }
+const LEGACY_MIGRATED_PREFIX = "elves-legacy-settings-migrated:";
+
 async function initializeLegacy(scope) {
+  let alreadyMigrated = false;
+  try { alreadyMigrated = localStorage.getItem(`${LEGACY_MIGRATED_PREFIX}${scope}`) === "1"; } catch {}
+  if (alreadyMigrated) {
+    if (scope === privateInputScope(session)) {
+      notificationsReady = true; state.notificationsReady = true; notifySharedSettings();
+      void synchronizeNativeNotifications(scope).catch(error => notice(`共享通知设置未能应用：${error.message}`, true));
+    }
+    return;
+  }
   const patch = legacySharedAppearance();
   try {
     const sidebar = createSidebarPreferenceStore().read(scope);
@@ -188,18 +199,29 @@ async function initializeLegacy(scope) {
   } catch {}
   const newChat = legacyChoices(scope);
   if (Object.keys(newChat).length) patch.newChat = newChat;
+  let migrationOk = true;
   if (isAndroidContainer()) {
     try {
       const legacy = await getAndroidNotificationSettings();
       if (legacy?.supported) patch.notifications = legacy.settings;
     } catch (error) {
+      migrationOk = false;
       if (scope === privateInputScope(session)) notice(`无法迁移当前设备的通知设置：${error.message}`, true);
     }
   }
   if (scope !== privateInputScope(session)) return;
-  if (Object.keys(patch).length && !session.readOnly) {
+  if (Object.keys(patch).length && !session?.readOnly) {
     try { await saveSharedSettings(patch, { initialize: true }); }
-    catch (error) { if (scope === privateInputScope(session)) notice(`旧设置迁移未完成：${error.message}`, true); }
+    catch (error) {
+      migrationOk = false;
+      if (scope === privateInputScope(session)) notice(`旧设置迁移未完成：${error.message}`, true);
+    }
+  }
+  // await saveSharedSettings 期间可能发生登出或切号，必须重检当前会话作用域后再写迁移完成标记。
+  if (scope !== privateInputScope(session)) return;
+  // 迁移成功或确认无旧设置后记入本机完成标记，避免每次冷启动重复扫描 localStorage 与发送冗余 POST /api/settings/shared。
+  if (migrationOk && !session?.readOnly) {
+    try { localStorage.setItem(`${LEGACY_MIGRATED_PREFIX}${scope}`, "1"); } catch {}
   }
   if (scope === privateInputScope(session)) {
     notificationsReady = true; state.notificationsReady = true; notifySharedSettings();

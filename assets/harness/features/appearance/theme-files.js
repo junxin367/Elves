@@ -242,6 +242,51 @@ async function fetchJsonWithTimeout(fetchImpl, url, timeoutMs) {
   }
 }
 
+const BUILTIN_THEMES_CACHE_KEY = "elves-builtin-themes-cache-v1";
+
+function readCachedBuiltinThemes() {
+  try {
+    const raw = globalThis.localStorage?.getItem(BUILTIN_THEMES_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.themes) || !parsed.themes.length) return null;
+    const validated = [];
+    for (const entry of parsed.themes) {
+      if (!entry || typeof entry.file !== "string") return null;
+      const doc = parseThemeDocument(entry, { expectedId: entry.id });
+      validated.push({ ...doc, source: "builtin", file: entry.file });
+    }
+    return {
+      themes: validated,
+      defaultTheme: typeof parsed.defaultTheme === "string" ? parsed.defaultTheme : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedBuiltinThemes(themes, defaultTheme) {
+  try {
+    globalThis.localStorage?.setItem(
+      BUILTIN_THEMES_CACHE_KEY,
+      JSON.stringify({ themes, defaultTheme })
+    );
+  } catch {}
+}
+
+/** 同步尝试从本机缓存预热内置主题，免除首屏 2-RTT 4 次主题 JSON 请求与首帧默认色闪切。 */
+export function hydrateCachedBuiltinThemes() {
+  if (builtinThemesLoaded) return true;
+  const cached = readCachedBuiltinThemes();
+  if (!cached) return false;
+  registerAppearanceThemes(cached.themes, {
+    defaultTheme: cached.defaultTheme,
+    replaceBuiltins: true,
+    source: "builtin",
+  });
+  return true;
+}
+
 export async function loadBuiltinThemes({
   fetchImpl = globalThis.fetch,
   manifestUrl = THEME_MANIFEST_PATH,
@@ -294,11 +339,21 @@ export async function loadBuiltinThemes({
           failed,
         };
       }
+      // 若内存中已有完整的内置主题（例如缓存预热或先前成功加载），后台刷新仅部分成功时绝不用残缺列表清空既有主题，
+      // 防止拉取失败的内置主题被删除进而强行重置用户当前选中的主题和自定义配色。
+      const replaceExistingBuiltins = !builtinThemesLoaded || failed.length === 0;
+      const nextDefaultTheme = (!failed.length || Object.hasOwn(appearanceThemes, manifest.defaultTheme)
+          || loaded.some(theme => theme.id === manifest.defaultTheme))
+        ? manifest.defaultTheme
+        : defaultThemePresetId;
       registerAppearanceThemes(loaded, {
-        defaultTheme: manifest.defaultTheme,
-        replaceBuiltins: true,
+        defaultTheme: nextDefaultTheme,
+        replaceBuiltins: replaceExistingBuiltins,
         source: "builtin",
       });
+      if (!failed.length) {
+        writeCachedBuiltinThemes(loaded, manifest.defaultTheme);
+      }
       return {
         ok: true,
         themes: loaded,

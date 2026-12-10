@@ -369,6 +369,8 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     syncLoginLayout();
     loginMobileMedia.addEventListener("change", syncLoginLayout);
   }
+  const onPwaStateChange = () => renderPwaCacheState();
+  window.addEventListener("elves-pwa-state", onPwaStateChange);
   screen.setAttribute("aria-labelledby", "appearance-title");
   screen.setAttribute("data-popup-host", "");
   screen.innerHTML = `<div class="appearance-layout">
@@ -1494,6 +1496,7 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     for (const page of instancePages.values()) page.dispose();
     if (syncAppearanceThemeControls === sync) setSyncAppearanceThemeControls(null);
     clearNotificationPage();
+    window.removeEventListener("elves-pwa-state", onPwaStateChange);
     window.removeEventListener("elves-native-back", onNativeBack, true);
     window.removeEventListener("keydown", onAppearanceEscape, true);
     screen.replaceChildren();

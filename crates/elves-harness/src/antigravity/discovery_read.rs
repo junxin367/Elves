@@ -324,6 +324,7 @@ impl Antigravity {
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
             rewound_transcript_len: None,
+            last_turn_outcome: encode_cached_outcome(Value::Null),
             turns: SharedTurns::default(),
         });
         true
@@ -548,10 +549,55 @@ impl Antigravity {
                         Vec::new();
                     if config.is_local() {
                         if let Some(root) = self.resolve_gemini_root(config).await {
-                            let ids = ids.clone();
+                            let mut ids = ids.clone();
+                            ids.sort();
                             let exempt_pids = self
                                 .acp_pool
                                 .local_pids_holding_idle_natives(instance, &ids);
+                            // 对齐 WSL 侧短 TTL 占用缓存：4 秒内同一 epoch/实例/免检集直接复用结果，
+                            // 避免热刷新侧栏高频独占打开全部会话 `.db` 与调用 Windows Restart Manager。
+                            const LOCAL_OCCUPANCY_TTL: Duration = Duration::from_secs(4);
+                            type LocalOccupancyCacheKey = (
+                                u64,
+                                String,
+                                Vec<String>,
+                                Vec<(String, Vec<u32>)>,
+                            );
+                            type LocalOccupancyCacheMap = HashMap<
+                                LocalOccupancyCacheKey,
+                                (Instant, Vec<((String, String), Option<(&'static str, Option<i32>)>)>),
+                            >;
+                            static LOCAL_OCCUPANCY_CACHE: OnceLock<
+                                std::sync::Mutex<LocalOccupancyCacheMap>,
+                            > = OnceLock::new();
+                            let cache = LOCAL_OCCUPANCY_CACHE
+                                .get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+                            let mut exempt_sorted: Vec<(String, Vec<u32>)> = exempt_pids
+                                .iter()
+                                .map(|(native_id, pids)| {
+                                    let mut sorted_pids = pids.clone();
+                                    sorted_pids.sort_unstable();
+                                    (native_id.clone(), sorted_pids)
+                                })
+                                .collect();
+                            exempt_sorted.sort_by(|left, right| left.0.cmp(&right.0));
+                            let cache_key = (
+                                probe_epoch_before,
+                                instance.clone(),
+                                ids.clone(),
+                                exempt_sorted,
+                            );
+                            #[cfg(not(test))]
+                            if let Some(cached) = cache
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .get(&cache_key)
+                                .filter(|(at, _)| at.elapsed() < LOCAL_OCCUPANCY_TTL)
+                                .map(|(_, rows)| rows.clone())
+                            {
+                                per_instance.extend(cached);
+                                return per_instance;
+                            }
                             let states = tokio::task::spawn_blocking(move || {
                                 local_store::local_session_occupancy_detailed_with_exempt(
                                     &root,
@@ -562,12 +608,29 @@ impl Antigravity {
                             })
                             .await
                             .unwrap_or_default();
-                            per_instance.extend(states.into_iter().map(|(id, hit)| {
-                                (
-                                    (instance.clone(), id),
-                                    hit.map(|h| (h.kind.as_str(), h.os_error)),
-                                )
-                            }));
+                            let mapped: Vec<_> = states
+                                .into_iter()
+                                .map(|(id, hit)| {
+                                    (
+                                        (instance.clone(), id),
+                                        hit.map(|h| (h.kind.as_str(), h.os_error)),
+                                    )
+                                })
+                                .collect();
+                            #[cfg(not(test))]
+                            {
+                                let mut guard = cache
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                if guard.len() >= 16 {
+                                    guard.retain(|(epoch, _, _, _), (at, _)| {
+                                        *epoch == probe_epoch_before
+                                            && at.elapsed() < LOCAL_OCCUPANCY_TTL
+                                    });
+                                }
+                                guard.insert(cache_key, (Instant::now(), mapped.clone()));
+                            }
+                            per_instance.extend(mapped);
                         }
                     } else {
                         let states = self
@@ -1683,7 +1746,7 @@ impl Antigravity {
             // 新建空侧边或尚未完成历史回放的分支会话绝不直接回填原生父历史轮次，防止父会话速度污染侧边统计。
             if c.turns.is_empty() && !c.is_side() && c.forked_from.is_none() {
                 c.turns = snapshot.turns.clone().into();
-            } else {
+            } else if !c.turns.is_empty() {
                 sync_turn_usage_from_transcript(&mut c.turns, &snapshot.turns);
             }
         }
@@ -1787,7 +1850,7 @@ impl Antigravity {
                     "cachedInputTokens":usage["cachedReadTokens"],"reasoningTokens":usage["thoughtTokens"],
                 });
                 transcript_metrics::attach_usage_bill(&mut metrics, &usage);
-            } else if !c.turns.is_empty() {
+            } else {
                 metrics["totalTokens"] = Value::Null;
                 metrics["totalIncomplete"] = json!(true);
                 metrics.as_object_mut().unwrap().remove("sessionTokens");

@@ -11,9 +11,9 @@ import { createActionInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
 import { disposeAllConversationPanes, getMainConversationPane } from "../../core/pane-registry.js";
+import { SETTINGS_PAGE_PRELOAD_DEPS, mountLazyPage } from "../../core/lazy-page.js";
 import { app, setSession, setSidebar } from "../../core/state.js";
 import { api } from "../api.js";
-import { mountSettingsPage } from "../appearance/dialog.js";
 import { disposeMainNavigation, isElvesClient } from "../main-navigation.js";
 import { setApprovalSignature } from "../approval-state.js";
 import { resetNewChatBranch, setCreationProject } from "../composer/creation-state.js";
@@ -367,20 +367,32 @@ export function showLogin() {
           enterHideListener = null;
         }
       };
-      const unmount = mountSettingsPage(screen, {
-        fromLogin: true,
-        onBeforeBack: () => {
-          cancelEnterHide();
-          page.hidden = false;
-          page.inert = true;
-        },
-        onBack: () => {
-          if (screen.contains(document.activeElement)) document.activeElement.blur();
-          disposeLoginSettings?.();
-          page.hidden = page.inert = false;
-          appearanceButton.focus({ preventScroll: true });
-        }
-      });
+      const closeLoginSettings = () => {
+        if (screen.contains(document.activeElement)) document.activeElement.blur();
+        disposeLoginSettings?.();
+        page.hidden = page.inert = false;
+        appearanceButton.focus({ preventScroll: true });
+      };
+      // 在动态加载 dialog.js 前即同步写入 settingsMobile，确保首次冷加载时手机端滑入底衬与缓存命中后一致。
+      const loginMobile = isAndroidContainer()
+        || (typeof globalThis.matchMedia === "function"
+          && globalThis.matchMedia("(max-width: 760px), (hover: none) and (pointer: coarse)")?.matches === true);
+      screen.dataset.settingsMobile = String(loginMobile);
+      const unmount = mountLazyPage(
+        screen,
+        "settings",
+        retry => (retry ? import(`../appearance/dialog.js?retry=${retry}`) : import("../appearance/dialog.js")),
+        (mod, target) => mod.mountSettingsPage(target, {
+          fromLogin: true,
+          onBeforeBack: () => {
+            cancelEnterHide();
+            page.hidden = false;
+            page.inert = true;
+          },
+          onBack: closeLoginSettings
+        }),
+        { loadingText: "正在加载设置…", onBack: closeLoginSettings, preloadDeps: SETTINGS_PAGE_PRELOAD_DEPS }
+      );
       const reducedMotion = typeof globalThis.matchMedia === "function"
         && globalThis.matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
       if (screen.dataset.settingsMobile === "true" && !reducedMotion && typeof screen.addEventListener === "function") {

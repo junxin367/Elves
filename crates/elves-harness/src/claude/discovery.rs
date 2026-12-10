@@ -83,6 +83,17 @@ impl Claude {
         config: &WslConfig,
         sidebar: &Value,
     ) -> anyhow::Result<()> {
+        let _ = self.discover_in_checked(config, sidebar).await?;
+        Ok(())
+    }
+
+    /// 执行原生 Claude 发现并返回是否实际完成了扫描（`Ok(false)` 表示命中 10 秒冷却跳过，
+    /// 供后台调度器区分真实恢复与冷却跳过，避免 3~10 秒内误擦前序发现报错）。
+    pub(crate) async fn discover_in_checked(
+        self: &Arc<Self>,
+        config: &WslConfig,
+        sidebar: &Value,
+    ) -> anyhow::Result<bool> {
         let lock = self
             .lock(&format!("native-discovery:{}", config.instance_id()))
             .await;
@@ -95,7 +106,7 @@ impl Claude {
                     .checked
                     .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
             {
-                return Ok(());
+                return Ok(false);
             }
         }
         // 用户要求（2026-12-09）：已停止的 WSL 发行版不可能产生新的原生 Claude 会话，
@@ -107,7 +118,7 @@ impl Claude {
                 state.config = Some(config.clone());
             }
             state.checked = Some(Instant::now());
-            return Ok(());
+            return Ok(true);
         }
         // 将 10s 冷却写入、WSL 发现读取器启动、discover 扫描、水位推进（register_native_sessions）与已打开会话补读
         // 统一放入持有发现串行锁的不可取消任务：既避免 rpcCancel 提前毒化 10s 冷却并腰斩冷启读取器，
@@ -149,7 +160,7 @@ impl Claude {
                     c.config.instance_id() == config_owned.instance_id()
                         && c.discovered
                         && !c.deleted
-                        && (!c.turns.is_empty() || busy_ids.contains(&c.id))
+                        && (c.turns.has_any_content() || busy_ids.contains(&c.id))
                         && rows.iter().any(|row| {
                             row["nativeId"] == c.native_id
                                 && (row["updatedAt"].as_u64().unwrap_or(0) > c.updated_at
@@ -171,7 +182,7 @@ impl Claude {
                             && c.discovered
                             && !c.deleted
                             && c.native_title.is_empty()
-                            && c.turns.is_empty()
+                            && !c.turns.has_any_content()
                     })
                     .map(|c| c.id.clone()),
             );
@@ -180,7 +191,7 @@ impl Claude {
                 // 彻底消除锁外 remove 与并发旧读回写 discovered_synced_at 之间的 TOCTOU。
                 let _ = service.sync_discovered_inner(&id, None, true, true).await;
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<bool, anyhow::Error>(true)
         })
         .await
         .context("Claude 原生发现提交任务异常")?
@@ -330,6 +341,7 @@ impl Claude {
                 native_history_head: String::new(),
                 spent_requests: BTreeMap::new(),
             compaction_model_restore: None,
+            last_turn_outcome: Value::Null,
             };
             saved.conversations.insert(c.id.clone(), c);
             changed = true;
@@ -696,16 +708,70 @@ impl Claude {
             .map(|(id, requests)| (id.clone(), requests.values()
                 .map(|request| json!({"method":request["method"]})).collect())).collect();
         let mut rows = rows;
-        // 用户要求列表无需先打开正文即可显示占用；每实例批量只读核对，不持有会话存储锁等待 WSL。
+        // 用户要求列表无需先打开正文即可显示占用；每实例并发只读核对，不持有会话存储锁等待 WSL。
+        // 引入 4 秒进程内短 TTL 缓存（按实例 + ID 列表签名），避免热刷新反复枚举 Windows 全系统进程或高频打 WSL holders。
         // 托盘未读角标等轻量读取（include_occupancy=false）直接跳过外部占用核对。
         let mut ownership = HashMap::new();
-        if include_occupancy {
-            for (instance, (config, ids)) in instances {
-                for chunk in ids.chunks(4096) {
-                    if let Ok(states) = self.external_writers_for_sidebar(&config, chunk).await {
-                        ownership.extend(states.into_iter().map(|(id, held)| ((instance.clone(), id), held)));
+        if include_occupancy && !instances.is_empty() {
+            const CLAUDE_OCCUPANCY_CACHE_TTL: Duration = Duration::from_secs(4);
+            type ClaudeOccupancyCacheMap =
+                HashMap<(u64, String, Vec<String>), (Instant, HashMap<String, bool>)>;
+            static CLAUDE_OCCUPANCY_CACHE: OnceLock<std::sync::Mutex<ClaudeOccupancyCacheMap>> =
+                OnceLock::new();
+            let cache = CLAUDE_OCCUPANCY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+            let probe_epoch_before = self.occupancy_cache_epoch.load(Ordering::Acquire);
+            let probe_results = futures_util::future::join_all(instances.into_iter().map(
+                |(instance, (config, mut ids))| {
+                    let service = self.clone();
+                    async move {
+                        ids.sort();
+                        let cache_key = (probe_epoch_before, instance.clone(), ids.clone());
+                        #[cfg(not(test))]
+                        if let Some(hit) = cache
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .get(&cache_key)
+                            .filter(|(at, _)| at.elapsed() < CLAUDE_OCCUPANCY_CACHE_TTL)
+                            .map(|(_, states)| states.clone())
+                        {
+                            return (instance, hit);
+                        }
+                        let mut merged = HashMap::new();
+                        let mut all_chunks_ok = true;
+                        for chunk in ids.chunks(4096) {
+                            match service.external_writers_for_sidebar(&config, chunk).await {
+                                Ok(states) => merged.extend(states),
+                                Err(_) => {
+                                    all_chunks_ok = false;
+                                }
+                            }
+                        }
+                        // 仅当全部分片探测成功且期间未发生释放/失效（epoch 未变化）时才写入缓存，避免把探测异常误缓存为空占用。
+                        #[cfg(not(test))]
+                        if all_chunks_ok
+                            && service.occupancy_cache_epoch.load(Ordering::Acquire)
+                                == probe_epoch_before
+                        {
+                            let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+                            if guard.len() >= 32 {
+                                guard.retain(|(epoch, _, _), (at, _)| {
+                                    *epoch == probe_epoch_before
+                                        && at.elapsed() < CLAUDE_OCCUPANCY_CACHE_TTL
+                                });
+                            }
+                            guard.insert(cache_key, (Instant::now(), merged.clone()));
+                        }
+                        (instance, merged)
                     }
-                }
+                },
+            ))
+            .await;
+            for (instance, states) in probe_results {
+                ownership.extend(
+                    states
+                        .into_iter()
+                        .map(|(id, held)| ((instance.clone(), id), held)),
+                );
             }
         }
         rows.sort_by_key(|row| std::cmp::Reverse(row["updatedAt"].as_u64().unwrap_or(0)));
@@ -819,6 +885,16 @@ impl Claude {
         }
         self.sync_discovered(id, authorization).await?;
         let c = self.conversation(id).await?;
+        // 本请求必生成 historyFingerprint（需读取 c.turns.last() 与 len()），
+        // 提前在 c.view() 前解引用触发冷会话懒加载，零额外 I/O 且保证首次打开返回完整 lastTurnOutcome 与 active 状态。
+        let turns_len = c.turns.len();
+        let latest_projected = c.turns.last().map(|turn| {
+            let mut filtered = turn.clone();
+            if let Some(items) = filtered["items"].as_array_mut() {
+                items.retain(is_displayed_claude_item);
+            }
+            filtered
+        });
         let mut thread = c.view();
         for (key, value) in c.queue_snapshot(&self.epoch).as_object().unwrap() {
             if key != "ok" && key != "threadId" {
@@ -839,15 +915,8 @@ impl Claude {
         thread["requestsRevision"] = json!(self.request_revision.load(Ordering::Acquire));
         // 按与 displayed_turn() 一致的可见条目谓词过滤（不含瞬态 live_preview）构造历史校验指纹，
         // 避免隐藏控制类 claudeTaskNotification 引发假阴性误重拉。
-        let latest_projected = c.turns.last().map(|turn| {
-            let mut filtered = turn.clone();
-            if let Some(items) = filtered["items"].as_array_mut() {
-                items.retain(is_displayed_claude_item);
-            }
-            filtered
-        });
         thread["historyFingerprint"] = crate::service_history::build_history_fingerprint(
-            Some(c.turns.len()),
+            Some(turns_len),
             latest_projected.as_ref(),
             false,
         );

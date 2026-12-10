@@ -24,6 +24,10 @@ const APPEARANCE_HEX_PATTERN = /^#[0-9a-f]{6}$/i;
 let pendingThemeHydration = null;
 let appearancePalettesHydrated = false;
 let repairedFallbackPollutedPalette = false;
+let pendingLegacyPaletteOverrideMigration = false;
+// 记录最近一次水合所用的纯内置主题默认色板基准，用于与内存 appearance.palettes 求差量，
+// 在缓存预热 + 后台 SWR 拉新时严格分离“用户自定义配色差量”与“旧版缓存内置默认色”。
+let lastHydratedBuiltinPalettes = null;
 
 function emptyPendingThemeHydration() {
   return { savedPreset: null, overrides: {}, hasSavedPalette: false };
@@ -78,6 +82,28 @@ export function consumeRepairedThemeFallback() {
   return repaired;
 }
 
+// 旧版存档在全部内置主题完整加载后，仅向已有 localStorage["elves-web-appearance"] 原位补写精准 customPaletteOverrides：
+// - 不经由 applyAppearance(true) 整条覆写，保留尚未迁移至共享设置的 conversationWidth/projectThreadLimit/sessionTypes/sessionInstances/sessionFilter 等旧字段；
+// - 仅在无 partial failure（全部内置主题就绪）时执行，防止弱网单文件失败永久抹除用户原选中主题与配色。
+export function persistLegacyPaletteOverrideMigration() {
+  if (!builtinThemesLoaded || !pendingLegacyPaletteOverrideMigration || !lastHydratedBuiltinPalettes) return false;
+  pendingLegacyPaletteOverrideMigration = false;
+  try {
+    const raw = localStorage.getItem("elves-web-appearance");
+    if (!raw) return false;
+    const saved = JSON.parse(raw);
+    if (!isPlainRecord(saved) || isPlainRecord(saved.customPaletteOverrides)) return false;
+    const overrides = diffPaletteOverrides(appearance.palettes, lastHydratedBuiltinPalettes);
+    localStorage.setItem("elves-web-appearance", JSON.stringify({
+      ...saved,
+      customPaletteOverrides: overrides,
+    }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isPlainRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -96,6 +122,40 @@ function readModeColorOverrides(primary, fallback) {
   return result;
 }
 
+function diffPaletteOverrides(palettes, basePalettes) {
+  const overrides = {};
+  if (!isPlainRecord(palettes)) return overrides;
+  for (const [preset, modes] of Object.entries(palettes)) {
+    if (!THEME_ID_PATTERN.test(preset) || !isPlainRecord(modes)) continue;
+    // 若 basePalettes 中尚未记录新建/导入的自定义主题，以当前注册表默认色板为基准，避免把自定义主题默认色全量固化进覆盖。
+    const baseModes = basePalettes?.[preset]
+      || (Object.hasOwn(appearanceThemes, preset) ? appearanceThemes[preset]?.colors : null);
+    const presetDiff = {};
+    for (const mode of ["light", "dark"]) {
+      const current = modes[mode];
+      if (!isPlainRecord(current)) continue;
+      const base = baseModes?.[mode];
+      const modeDiff = {};
+      for (const name of APPEARANCE_COLOR_FIELDS) {
+        const color = current[name];
+        if (typeof color === "string" && APPEARANCE_HEX_PATTERN.test(color)) {
+          const baseColor = base?.[name];
+          if (typeof baseColor !== "string" || !sameHex(color, baseColor)) {
+            modeDiff[name] = color;
+          }
+        }
+      }
+      if (Number.isInteger(current.contrast)) {
+        const clamped = Math.min(appearanceContrastMax, Math.max(appearanceContrastMin, current.contrast));
+        if (!base || clamped !== base.contrast) modeDiff.contrast = clamped;
+      }
+      if (Object.keys(modeDiff).length) presetDiff[mode] = modeDiff;
+    }
+    if (Object.keys(presetDiff).length) overrides[preset] = presetDiff;
+  }
+  return overrides;
+}
+
 function extractSavedPaletteOverrides(saved) {
   const overrides = {};
   if (!isPlainRecord(saved)) return { savedPreset: null, overrides, hasSavedPalette: false };
@@ -103,6 +163,20 @@ function extractSavedPaletteOverrides(saved) {
     ? saved.themePreset : null;
   // 主题预设出现前的 colors 属于 ChatGPT；升级默认主题不能把旧配色迁入 Elver。
   if (!savedPreset && isPlainRecord(saved.colors)) savedPreset = "chatgpt";
+  // 新版存档显式记录了用户自定义差量 customPaletteOverrides 时，优先按差量还原，
+  // 避免保存字号等其他外观项时把旧版缓存内置主题全量固化并屏蔽后续内置主题升级。
+  if (isPlainRecord(saved.customPaletteOverrides)) {
+    for (const [preset, modes] of Object.entries(saved.customPaletteOverrides)) {
+      if (!THEME_ID_PATTERN.test(preset) || !isPlainRecord(modes)) continue;
+      const presetOverride = {};
+      for (const mode of ["light", "dark"]) {
+        const modeOverride = readModeColorOverrides(modes[mode], null);
+        if (Object.keys(modeOverride).length) presetOverride[mode] = modeOverride;
+      }
+      if (Object.keys(presetOverride).length) overrides[preset] = presetOverride;
+    }
+    return { savedPreset, overrides, hasSavedPalette: Boolean(savedPreset || Object.keys(overrides).length) };
+  }
   const candidatePresets = new Set();
   if (isPlainRecord(saved.palettes)) {
     for (const preset of Object.keys(saved.palettes)) {
@@ -165,6 +239,7 @@ export function clearPendingThemeOverrides() {
   // 内置主题 JSON 尚未加载完成时保留空覆盖哨兵，防止后续 reconcile 把临时 fallbackThemePalette 误当用户自定义合并进默认主题。
   pendingThemeHydration = builtinThemesLoaded ? null : emptyPendingThemeHydration();
   appearancePalettesHydrated = builtinThemesLoaded;
+  lastHydratedBuiltinPalettes = builtinThemesLoaded ? buildRegisteredPalettes() : null;
 }
 
 export function recordAppearanceColorOverride(presetId, mode, field, fieldValue) {
@@ -180,6 +255,10 @@ export function selectAppearanceThemePreset(presetId) {
   if (!THEME_ID_PATTERN.test(String(presetId || ""))) return false;
   if (builtinThemesLoaded && !Object.hasOwn(appearanceThemes, presetId)) return false;
   if (!appearance.palettes[presetId]) appearance.palettes[presetId] = resolveThemePalette(presetId);
+  if (builtinThemesLoaded && lastHydratedBuiltinPalettes && !lastHydratedBuiltinPalettes[presetId]
+      && Object.hasOwn(appearanceThemes, presetId)) {
+    lastHydratedBuiltinPalettes[presetId] = cloneThemeColors(appearanceThemes[presetId].colors);
+  }
   appearance.themePreset = presetId;
   appearance.colors = appearance.palettes[presetId];
   if (!builtinThemesLoaded) {
@@ -197,19 +276,25 @@ export function selectAppearanceThemePreset(presetId) {
 export function reconcileAppearanceWithThemes() {
   const registeredIds = Object.keys(appearanceThemes);
   if (!registeredIds.length) return false;
+  const basePalettes = buildRegisteredPalettes();
   const palettes = buildRegisteredPalettes();
   if (pendingThemeHydration) {
     const overrides = sanitizeFallbackPollutedOverrides(pendingThemeHydration.overrides);
     applyPaletteOverrides(palettes, overrides, { allowUnregistered: false });
   } else if (appearancePalettesHydrated && isPlainRecord(appearance.palettes)) {
-    // 仅对已经从真实主题文件水合过的内存色板保留热更新合并；冷启动未水合前的临时 fallbackThemePalette 绝不能覆盖 Elver 等真实预设。
-    applyPaletteOverrides(palettes, appearance.palettes, { allowUnregistered: false });
+    // 仅抽取与上一版内置主题基准不同的真实用户自定义差量，叠加到新版内置默认色板上，
+    // 确保后台 SWR 拉取到新版内置主题时未自定义字段自动生效，且用户已修改配色完整保留。
+    const customDelta = lastHydratedBuiltinPalettes
+      ? diffPaletteOverrides(appearance.palettes, lastHydratedBuiltinPalettes)
+      : appearance.palettes;
+    applyPaletteOverrides(palettes, customDelta, { allowUnregistered: false });
   }
   const desiredPreset = pendingThemeHydration?.savedPreset || appearance.themePreset;
   const nextPreset = Object.hasOwn(appearanceThemes, desiredPreset) ? desiredPreset : activeDefaultThemeId();
   appearance.themePreset = nextPreset;
   appearance.palettes = palettes;
   appearance.colors = palettes[nextPreset];
+  lastHydratedBuiltinPalettes = basePalettes;
   pendingThemeHydration = null;
   appearancePalettesHydrated = true;
   return true;
@@ -265,10 +350,16 @@ export function readAppearance() {
   // 首次启动无本地存档时也必须显式记录空覆盖哨兵，避免主题 JSON 就绪后把临时 fallbackThemePalette 合并覆盖掉 Elver 真实配色。
   pendingThemeHydration = builtinThemesLoaded ? null : emptyPendingThemeHydration();
   appearancePalettesHydrated = builtinThemesLoaded;
+  lastHydratedBuiltinPalettes = builtinThemesLoaded ? buildRegisteredPalettes() : null;
   repairedFallbackPollutedPalette = false;
+  pendingLegacyPaletteOverrideMigration = false;
   try {
     const saved = JSON.parse(localStorage.getItem("elves-web-appearance") || "null");
     if (!saved || typeof saved !== "object") return value;
+    if (!isPlainRecord(saved.customPaletteOverrides)
+        && (isPlainRecord(saved.palettes) || isPlainRecord(saved.colors))) {
+      pendingLegacyPaletteOverrideMigration = true;
+    }
     if (["light", "dark"].includes(saved.theme)) value.theme = saved.theme;
     if (["auto", "manual"].includes(saved.themeMode)) value.themeMode = saved.themeMode;
     const extracted = extractSavedPaletteOverrides(saved);
@@ -308,6 +399,16 @@ export function localAppearance(value = appearance) {
   if (!builtinThemesLoaded && value === appearance) {
     record.palettes = pendingThemeHydration?.overrides || {};
     record.colors = pendingThemeHydration?.overrides?.[value.themePreset] || {};
+    // 旧版存档在内置主题尚未加载前（pendingLegacyPaletteOverrideMigration === true）不写入未求差的全量色板到 customPaletteOverrides，
+    // 防止提前短路 persistLegacyPaletteOverrideMigration() 导致永久固化旧版内置主题颜色。
+    if (typeof pendingLegacyPaletteOverrideMigration === "undefined" || !pendingLegacyPaletteOverrideMigration) {
+      record.customPaletteOverrides = pendingThemeHydration?.overrides || {};
+    }
+  } else if (builtinThemesLoaded && value === appearance
+      && typeof lastHydratedBuiltinPalettes !== "undefined" && lastHydratedBuiltinPalettes
+      && typeof diffPaletteOverrides === "function") {
+    // 同步落盘精准用户配色差量：兼容旧结构的同时，确保未改色的用户后续自动继承新版内置主题。
+    record.customPaletteOverrides = diffPaletteOverrides(value.palettes, lastHydratedBuiltinPalettes);
   }
   return record;
 }
@@ -380,14 +481,31 @@ async function remoteBackgroundStore(mode, operation) {
     });
   } finally { database.close(); }
 }
+const REMOTE_BACKGROUND_PRESENCE_KEY = "elves-has-remote-background-v1";
+export function hasKnownCustomRemoteBackground() {
+  try {
+    return localStorage.getItem(REMOTE_BACKGROUND_PRESENCE_KEY);
+  } catch {
+    return null;
+  }
+}
+export function rememberCustomRemoteBackgroundPresence(present) {
+  try {
+    localStorage.setItem(REMOTE_BACKGROUND_PRESENCE_KEY, present ? "1" : "0");
+  } catch {}
+}
 export function readRemoteBackground() {
   return remoteBackgroundStore("readonly", store => store.get(remoteBackgroundKey));
 }
-export function writeRemoteBackground(record) {
-  return remoteBackgroundStore("readwrite", store => store.put(record, remoteBackgroundKey));
+export async function writeRemoteBackground(record) {
+  const result = await remoteBackgroundStore("readwrite", store => store.put(record, remoteBackgroundKey));
+  rememberCustomRemoteBackgroundPresence(true);
+  return result;
 }
-export function deleteRemoteBackground() {
-  return remoteBackgroundStore("readwrite", store => store.delete(remoteBackgroundKey));
+export async function deleteRemoteBackground() {
+  const result = await remoteBackgroundStore("readwrite", store => store.delete(remoteBackgroundKey));
+  rememberCustomRemoteBackgroundPresence(false);
+  return result;
 }
 export function readRemoteBackgroundFile(file) {
   if (!remoteBackgroundMimes.has(file.type)) return Promise.reject(new Error("请选择 PNG、JPG、WebP 或 GIF 图片。"));

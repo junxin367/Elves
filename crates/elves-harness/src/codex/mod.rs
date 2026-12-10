@@ -118,7 +118,13 @@ pub(super) struct CodexHarness {
     /// 当前连接代次与对应的私有服务代次；只跟踪当前连接上的命令事件。
     connection_identity: Mutex<(String, Option<String>)>,
     pin_capability: Mutex<Option<(String, bool)>>,
-    project_preferences: Mutex<Option<(std::path::PathBuf, projects::ProjectPreferences)>>,
+    project_preferences: Mutex<
+        Option<(
+            std::path::PathBuf,
+            Option<(std::time::SystemTime, u64)>,
+            projects::ProjectPreferences,
+        )>,
+    >,
     state_dir: std::path::PathBuf,
     #[cfg(test)]
     project_codex_home: std::path::PathBuf,
@@ -827,12 +833,6 @@ impl CodexHarness {
         self.projection.read().await.side_session_metrics(thread_id)
     }
 
-    /// 引擎内部释放（stop_preparation）沿用比退出更保守的口径：除退出阻塞原因外，
-    /// 仍由当前引擎承载的临时侧边即使空闲也保留引擎，避免远程开关变化时丢掉正在查看的侧边上下文。
-    /// 引擎重连后侧边只标记 expired（closed 仍为 false），它已不在当前引擎内，不能继续阻止释放。
-    pub async fn idle(&self) -> bool {
-        self.release_blockers(Duration::ZERO).await.is_empty()
-            && self
     pub async fn side_session_timing_filters(
         &self,
         thread_id: &str,
@@ -847,6 +847,12 @@ impl CodexHarness {
             .side_session_timing_filters(thread_id)
     }
 
+    /// 引擎内部释放（stop_preparation）沿用比退出更保守的口径：除退出阻塞原因外，
+    /// 仍由当前引擎承载的临时侧边即使空闲也保留引擎，避免远程开关变化时丢掉正在查看的侧边上下文。
+    /// 引擎重连后侧边只标记 expired（closed 仍为 false），它已不在当前引擎内，不能继续阻止释放。
+    pub async fn idle(&self) -> bool {
+        self.release_blockers(Duration::ZERO).await.is_empty()
+            && self
                 .projection
                 .read()
                 .await

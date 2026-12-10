@@ -133,6 +133,7 @@ impl Claude {
             native_history_head: String::new(),
             spent_requests: BTreeMap::new(),
             compaction_model_restore: None,
+            last_turn_outcome: Value::Null,
         };
         let process = {
             let _stage = crate::send_timing::stage("claudeSpawnMs");

@@ -624,6 +624,42 @@ impl Database {
         })
     }
 
+    /// 单事务同步批量更新指定记录键（用于启动恢复少量回执），兼顾增量写入速度与落盘错误即时阻断。
+    pub(crate) fn write_records(
+        &self,
+        domain: Domain,
+        records: Vec<(String, Option<Value>)>,
+    ) -> anyhow::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.call(move |connection| {
+            ensure!(domain.direct_map(), "该记录类型不支持单条更新");
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            read_shape(&tx, domain)?;
+            for (key, value) in records {
+                if let Some(value) = value {
+                    put_row(&tx, domain, "", &key, 0, &value)?;
+                } else {
+                    tx.execute(
+                        &format!(
+                            "DELETE FROM {} WHERE domain=?1 AND section='' AND record_key=?2",
+                            domain.table("")
+                        ),
+                        params![domain.name(), key],
+                    )?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO document_shapes(domain,shape) VALUES (?1,'{\"root\":\"map\"}')
+                ON CONFLICT(domain) DO NOTHING",
+                [domain.name()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn submit(&self, domain: Domain, value: Value) -> Write {
         self.submit_job(domain, move |connection| {
             replace_document(connection, domain, &value, None)
@@ -919,6 +955,8 @@ fn open_connection_with_wal(
     let mut connection = Connection::open_with_flags(path, flags)
         .with_context(|| format!("无法打开 Harness 数据库 {}", path.display()))?;
     connection.busy_timeout(Duration::from_secs(5))?;
+    // 既有库（!initialize）必须在任何写属性 PRAGMA（如切换 WAL 模式）之前校验 schema，
+    // 防止打开不匹配或未来版本库时提前改写文件头或生成 -wal/-shm；新建库则在建表后校验一次。
     if !initialize {
         validate_schema(&connection)?;
     }
@@ -935,8 +973,8 @@ fn open_connection_with_wal(
     }
     if initialize {
         initialize_schema(&mut connection)?;
+        validate_schema(&connection)?;
     }
-    validate_schema(&connection)?;
     Ok(connection)
 }
 
@@ -972,18 +1010,19 @@ pub(crate) fn validate_schema(connection: &Connection) -> anyhow::Result<()> {
         app == APPLICATION && format == FORMAT,
         "Harness 数据库格式不匹配（版本 {format}），请运行匹配的升级安装程序；未覆盖数据"
     );
+    // 单条 SQL 一次拉回全部表名在内存比对，替代 19 次逐表 SELECT EXISTS 查询。
+    let mut statement =
+        connection.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+    let present: std::collections::HashSet<String> = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
     for table in TABLES
         .iter()
         .copied()
         .chain(["document_shapes", "storage_metadata"])
     {
-        let present: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [table],
-            |r| r.get(0),
-        )?;
         ensure!(
-            present,
+            present.contains(table),
             "Harness 数据库缺少必要表 {table}，未重建或覆盖数据"
         );
     }

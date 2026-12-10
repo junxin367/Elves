@@ -1554,7 +1554,8 @@ impl Antigravity {
                     conv.goal = Value::Null;
                     cleared_idle_goal = true;
                 }
-                if let Err(failure) = self.persist_locked(&mut saved, Some(id)).await {
+                // cmd_stop 仅暂停队列与清空空闲 goal，不改动正文，无需重写侧文件。
+                if let Err(failure) = self.persist_locked(&mut saved, None).await {
                     // 存储故障已全局阻止自动派发，仍允许请求原生停止；不把未保存的暂停或 goal 清理报告为成功。
                     // persist_locked 已将业务字段恢复为干净基线（或早退回滚）：这里先还原未落盘的 goal，
                     // 再保留本进程的暂停意图并显式发布到 published，保证 queue_changed 与空闲/断连早退路径一致。

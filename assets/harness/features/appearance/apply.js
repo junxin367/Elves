@@ -11,16 +11,17 @@ import {
   automaticThemeLuxShift, automaticThemeShiftProbe, automaticThemeStableMs,
   beginThemeDiagnosticTransition, builtinThemesLoaded, clearThemeDiagnosticTimers,
   consumeRepairedThemeFallback, currentAutomaticThemeLightLux, currentFileReadingFontSize, defaultCodeFont, defaultUiFont,
-  finishThemeDiagnosticTransition, fontStack, hasSavedAppearancePalette, loadBuiltinThemes,
-  localAppearance, observeAutomaticThemeShift, observeThemeLight,
-  readRemoteBackground, reconcileAppearanceWithThemes, recordThemeDiagnostic, remoteBackground,
+  finishThemeDiagnosticTransition, fontStack, hasKnownCustomRemoteBackground, hasSavedAppearancePalette, loadBuiltinThemes,
+  localAppearance, observeAutomaticThemeShift, observeThemeLight, persistLegacyPaletteOverrideMigration,
+  readRemoteBackground, reconcileAppearanceWithThemes, recordThemeDiagnostic, rememberCustomRemoteBackgroundPresence, remoteBackground,
   remoteBackgroundDataPattern, remoteBackgroundOperation, resetAutomaticThemeCompensation,
   setAmbientLightStatus, setAutomaticThemeCandidate, setAutomaticThemeLightDrop,
   setAutomaticThemeLuxShift, setAutomaticThemeShiftProbe, setRemoteBackground, setRemoteBackgroundError,
   setRemoteBackgroundOperation, syncAppearanceThemeControls
 } from "./theme.js";
+import { hydrateCachedBuiltinThemes } from "./theme-files.js";
 import { refitComposerMenus } from "../composer/composer-menus.js";
-import { resizeComposerInput, resizeEditorInput } from "../composer/prompt-editor.js";
+import { invalidateEditorHeightCache, resizeComposerInput, resizeEditorInput } from "../composer/prompt-editor.js";
 import { scheduleMermaidBlocks } from "../messages/media-state.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { notifySidePanesThemeOrLayoutChanged } from "../../core/pane-registry.js";
@@ -330,14 +331,9 @@ export function mountAutomaticThemeLightSetting(host) {
 }
 export function applyAppearance(save = false) {
   const root = document.documentElement;
-  const themeChanged = root.dataset.theme && root.dataset.theme !== appearance.theme;
-  if (themeChanged) root.classList.add("theme-transition");
   const palette = appearance.colors[appearance.theme];
   const { background } = palette;
-  root.dataset.theme = appearance.theme;
-  // 管理页在当前调色提供独立按钮色时同步覆盖普通按钮，包括 Elver 预设；其他主题保留原有默认和悬停色。
-  root.dataset.customButtonColor = String(appearanceButtonColor(palette) !== null);
-  root.style.colorScheme = appearance.theme;
+  const customButtonColor = String(appearanceButtonColor(palette) !== null);
   const values = {
     // 所有入口、侧边页面及管理页继承同一套派生色；每次完整写入，不能残留上一主题的强调色或主按钮色。
     ...appearanceThemeColors(appearance.theme, palette),
@@ -357,7 +353,25 @@ export function applyAppearance(save = false) {
     "conversation-max-width": `${appearance.conversationWidth}px`,
     "file-reading-font-size": `${currentFileReadingFontSize()}px`,
   };
-  for (const [name, value] of Object.entries(values)) root.style.setProperty(`--${name}`, value);
+  const signature = JSON.stringify([appearance.theme, customButtonColor, values]);
+  const unchanged = signature === root.__elvesLastAppearanceSignature
+    && root.dataset.theme === appearance.theme
+    && root.dataset.customButtonColor === customButtonColor;
+  if (unchanged && !save) {
+    syncRemoteBackground();
+    return;
+  }
+  const themeChanged = root.dataset.theme && root.dataset.theme !== appearance.theme;
+  if (themeChanged) root.classList.add("theme-transition");
+  root.dataset.theme = appearance.theme;
+  // 管理页在当前调色提供独立按钮色时同步覆盖普通按钮，包括 Elver 预设；其他主题保留原有默认和悬停色。
+  root.dataset.customButtonColor = customButtonColor;
+  root.style.colorScheme = appearance.theme;
+  if (!unchanged) {
+    for (const [name, value] of Object.entries(values)) root.style.setProperty(`--${name}`, value);
+    root.__elvesLastAppearanceSignature = signature;
+    if (typeof invalidateEditorHeightCache === "function") invalidateEditorHeightCache();
+  }
   if (themeChanged || appearanceTransition) settleAppearanceTransition(root);
   $('meta[name="theme-color"]')?.setAttribute("content", background);
   syncProductLogos(appearance.theme);
@@ -367,11 +381,13 @@ export function applyAppearance(save = false) {
     try { localStorage.setItem("elves-web-appearance", JSON.stringify(localAppearance())); }
     catch { notice("外观已应用，但浏览器不允许保存；重新打开页面后将恢复默认。", true); }
   }
-  resizeComposerInput();
-  resizeEditorInput(editingMessage?.input);
-  refitComposerMenus();
-  if (typeof notifySidePanesThemeOrLayoutChanged === "function") notifySidePanesThemeOrLayoutChanged();
-  if ($("#messages")) scheduleMermaidBlocks();
+  if (!unchanged) {
+    resizeComposerInput();
+    resizeEditorInput(editingMessage?.input);
+    refitComposerMenus();
+    if (typeof notifySidePanesThemeOrLayoutChanged === "function") notifySidePanesThemeOrLayoutChanged();
+    if ($("#messages")) scheduleMermaidBlocks();
+  }
 }
 
 function settleAppearanceTransition(root) {
@@ -388,8 +404,11 @@ function settleAppearanceTransition(root) {
   });
 }
 
-// 启动时加载内置主题 JSON、应用外观、读取远程背景，并开始自动主题、主题诊断与环境光订阅。
+// 启动时优先复用本机缓存的内置主题（免首屏 2-RTT 4 次主题请求，空闲时后台静默核对更新）、
+// 应用外观，仅在存在自定义背景图或首次未建档时打开背景图 IDB，并开始自动主题与环境光订阅。
 export function startAppearance() {
+  const hydratedFromCache = hydrateCachedBuiltinThemes();
+  if (hydratedFromCache) reconcileAppearanceWithThemes();
   applyAutomaticAppearance(false, { immediate: true, reason: "startup" });
   const waitingFirstLoad = !builtinThemesLoaded && !hasSavedAppearancePalette();
   if (waitingFirstLoad) {
@@ -401,27 +420,47 @@ export function startAppearance() {
     syncCurrentAndroidSystemBars(appearance.colors[appearance.theme]?.background);
   } else {
     applyAppearance(consumeRepairedThemeFallback());
+    if (hydratedFromCache) persistLegacyPaletteOverrideMigration();
   }
   if (!builtinThemesLoaded) {
-    void loadBuiltinThemes().then(() => {
+    void loadBuiltinThemes().then(result => {
+      if (!result?.ok) return;
       reconcileAppearanceWithThemes();
       applyAppearance(consumeRepairedThemeFallback());
+      if (!result.failed?.length) persistLegacyPaletteOverrideMigration();
+      syncAppearanceThemeControls?.();
+    });
+  } else if (hydratedFromCache) {
+    // 命中本地主题缓存后延后 4s 后台静默核对内置主题更新，避免与首屏 API 抢占带宽和连接槽。
+    setTimeout(() => {
+      void loadBuiltinThemes({ force: true }).then(result => {
+        if (!result?.ok) return;
+        reconcileAppearanceWithThemes();
+        applyAppearance(consumeRepairedThemeFallback());
+        if (!result.failed?.length) persistLegacyPaletteOverrideMigration();
+        syncAppearanceThemeControls?.();
+      });
+    }, 4000);
+  }
+  recordThemeDiagnostic("theme.snapshot", { reason: "startup" });
+  if (hasKnownCustomRemoteBackground() !== "0") {
+    const initialRemoteBackgroundOperation = setRemoteBackgroundOperation(remoteBackgroundOperation + 1);
+    void readRemoteBackground().then(record => {
+      if (initialRemoteBackgroundOperation !== remoteBackgroundOperation) return;
+      if (record && typeof record.dataUrl === "string" && remoteBackgroundDataPattern.test(record.dataUrl)) {
+        rememberCustomRemoteBackgroundPresence(true);
+        setRemoteBackground({ dataUrl: record.dataUrl, name: String(record.name || "背景图片") });
+      } else {
+        rememberCustomRemoteBackgroundPresence(false);
+      }
+      syncRemoteBackground();
+      syncAppearanceThemeControls?.();
+    }).catch(() => {
+      if (initialRemoteBackgroundOperation !== remoteBackgroundOperation) return;
+      setRemoteBackgroundError("无法读取已保存的背景图片。");
       syncAppearanceThemeControls?.();
     });
   }
-  recordThemeDiagnostic("theme.snapshot", { reason: "startup" });
-  const initialRemoteBackgroundOperation = setRemoteBackgroundOperation(remoteBackgroundOperation + 1);
-  void readRemoteBackground().then(record => {
-    if (initialRemoteBackgroundOperation !== remoteBackgroundOperation) return;
-    if (record && typeof record.dataUrl === "string" && remoteBackgroundDataPattern.test(record.dataUrl))
-      setRemoteBackground({ dataUrl: record.dataUrl, name: String(record.name || "背景图片") });
-    syncRemoteBackground();
-    syncAppearanceThemeControls?.();
-  }).catch(() => {
-    if (initialRemoteBackgroundOperation !== remoteBackgroundOperation) return;
-    setRemoteBackgroundError("无法读取已保存的背景图片。");
-    syncAppearanceThemeControls?.();
-  });
   setInterval(() => {
     applyAutomaticAppearance(true);
     recordThemeDiagnostic("theme.snapshot", { reason: "timer" });

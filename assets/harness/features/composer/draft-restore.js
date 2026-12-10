@@ -34,9 +34,9 @@ import {
   setSelectedEffort, setSelectedModel
 } from "./options-state.js";
 import { resizeComposerInput, resizeEditorInput, writePromptContent } from "./prompt-editor.js";
-import { promptOptimizationSettingsDialog } from "./prompt-optimization.js";
 import {
-  cancelPromptOptimizationForScope, clearPromptOptimizations, promptOptimizationScopeKey
+  cancelPromptOptimizationForScope, clearPromptOptimizations,
+  getPromptOptimizationSettingsDialog, promptOptimizationScopeKey
 } from "./prompt-optimization-state.js";
 import { renderSelectedSkills } from "./selected-skills.js";
 import { clearPendingFeedbackTimer } from "./send-state.js";
@@ -65,7 +65,7 @@ import {
 } from "../sidebar/deletion-state.js";
 
 export function clearPrivateInputs({ persisted = true } = {}) {
-  promptOptimizationSettingsDialog?.close();
+  if (typeof getPromptOptimizationSettingsDialog === "function") getPromptOptimizationSettingsDialog()?.close();
   // 切换授权或登出时仅本地丢弃所有待完成与已完成的提示词优化记录，不得携带新凭据取消旧设备请求。
   if (typeof clearPromptOptimizations === "function") clearPromptOptimizations({ notifyServer: false });
   resetComposerMetrics();
@@ -121,7 +121,10 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   }
   return persisted ? recoveryStore.clear(previousScope) : Promise.resolve();
 }
-export async function restorePrivateInputs(value, { expected = null, requestGeneration = recoveryGeneration } = {}) {
+export async function restorePrivateInputs(
+  value,
+  { expected = null, requestGeneration = recoveryGeneration, onAuthorizedScopeReady = null } = {}
+) {
   const scope = privateInputScope(value);
   if (requestGeneration !== recoveryGeneration)
     throw Object.assign(new Error("会话读取已取消，当前授权状态已改变。"), { name: "RecoveryAuthorizationError" });
@@ -137,11 +140,14 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
   const currentGeneration = recoveryGeneration;
   setRecoveryScope(scope);
   try { sessionStorage.setItem("elves-input-owner", scope); } catch {}
+  // 授权校验与旧 scope 清理完成后即可与耗时草稿扫描并行启动独立读缓存恢复，避免竞态误清新建的读缓存。
+  if (typeof onAuthorizedScopeReady === "function") onAuthorizedScopeReady();
   const knownBeforeRead = new Set(allReceipts().map(record => record.id));
-  const [savedDrafts, savedPending, savedFailures, activeReceipts, savedQueueEdits] = await Promise.all([
-    recoveryStore.list(scope, "draft"), recoveryStore.list(scope, "pending"), recoveryStore.list(scope, "failed"),
-    recoveryStore.list(scope, "active"), recoveryStore.list(scope, "queue-edit")
-  ]);
+  const kinds = ["draft", "pending", "failed", "active", "queue-edit"];
+  const [savedDrafts, savedPending, savedFailures, activeReceipts, savedQueueEdits] =
+    typeof recoveryStore.listMany === "function"
+      ? await recoveryStore.listMany(scope, kinds)
+      : await Promise.all(kinds.map(kind => recoveryStore.list(scope, kind)));
   if (currentGeneration !== recoveryGeneration || privateInputScope(session) !== scope) return;
   const hydrate = record => {
     if (!record?.recoveryRef) return record;

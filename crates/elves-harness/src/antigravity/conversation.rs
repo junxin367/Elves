@@ -197,37 +197,224 @@ pub(super) struct Conversation {
     /// 在新一轮实际追加写入（文件增长）前忽略该旧尾部的增量同步，避免重发失败窗口期把已回退轮次补回。
     #[serde(default)]
     pub(super) rewound_transcript_len: Option<u64>,
+    /// 持久化末轮状态摘要：正文按需懒加载后，侧栏展示直接读取该轻量字段，避免为了渲染列表而读盘唤醒全部历史会话。
+    #[serde(default)]
+    pub(super) last_turn_outcome: Value,
     #[serde(default, skip_serializing)]
     pub(super) turns: SharedTurns,
 }
 
-/// 写时复制（COW）的轮次列表包装：允许 `Conversation::clone()` 在全局 `saved` 锁内仅执行 O(1) `Arc::clone`，
-/// 避免切会话并发调用 `self.conversation(id)` 时反复深拷贝数 MiB 的历史 `Vec<Value>`；写入时按需 `Arc::make_mut`。
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub(super) struct SharedTurns(pub(super) Arc<Vec<Value>>);
+/// 编码持久化 `last_turn_outcome`：`Value::Null` 保留给“旧版存档尚未建索引”，
+/// 已确认无异常/空会话编码为 `Value::Bool(false)`，实际结果对象原样存为 `Value::Object`。
+pub(super) fn encode_cached_outcome(outcome: Value) -> Value {
+    if outcome.is_null() {
+        Value::Bool(false)
+    } else {
+        outcome
+    }
+}
+
+/// 解码持久化 `last_turn_outcome`：`None` 表示旧版升级前未建索引（需按需/后台回填），
+/// `Some(Value::Null)` 表示已确认无失败，`Some(Object)` 表示已确认的失败/结果摘要。
+pub(super) fn decode_cached_outcome(cached: &Value) -> Option<Value> {
+    match cached {
+        Value::Null => None,
+        Value::Bool(false) => Some(Value::Null),
+        other => Some(other.clone()),
+    }
+}
+
+/// Antigravity 历史正文按需懒加载单元：首次访问某会话正文时单次读盘并执行幂等重启归一化；
+/// 仅在成功解析、明确 `NotFound` 或明确 JSON 损坏时落入 `OnceLock`，遇瞬时 IO 占锁错误绝不缓存，
+/// 允许后续重试并在写盘前阻止覆盖磁盘上的非空侧文件。
+pub(super) struct LazyAntigravityTurnsCell {
+    path: PathBuf,
+    native_id: String,
+    /// 串行化未命中 `OnceLock` 时的冷读盘与状态更新，消除并发读者/写者之间的 TOCTOU 竞态。
+    load_lock: std::sync::Mutex<()>,
+    loaded: OnceLock<Arc<Vec<Value>>>,
+    transient_io_error: AtomicBool,
+    empty_fallback: Arc<Vec<Value>>,
+}
+
+impl LazyAntigravityTurnsCell {
+    fn new(path: PathBuf, native_id: String) -> Self {
+        Self {
+            path,
+            native_id,
+            load_lock: std::sync::Mutex::new(()),
+            loaded: OnceLock::new(),
+            transient_io_error: AtomicBool::new(false),
+            empty_fallback: Arc::new(Vec::new()),
+        }
+    }
+
+    fn try_get_or_load(&self) -> Result<&Arc<Vec<Value>>, ()> {
+        if let Some(arc) = self.loaded.get() {
+            return Ok(arc);
+        }
+        let _guard = self.load_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(arc) = self.loaded.get() {
+            return Ok(arc);
+        }
+        match std::fs::read(&self.path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
+                Ok(mut turns) => {
+                    let _ = normalize_loaded_turns(&mut turns, &self.native_id);
+                    let _ = self.loaded.set(Arc::new(turns));
+                    self.transient_io_error.store(false, Ordering::Release);
+                    Ok(self.loaded.get().unwrap())
+                }
+                Err(failure) => {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "antigravity.turns.corrupt",
+                        json!({"path": self.path.file_name().and_then(|n| n.to_str()).unwrap_or(""), "error": failure.to_string()}),
+                    );
+                    let _ = self.loaded.set(Arc::new(Vec::new()));
+                    self.transient_io_error.store(false, Ordering::Release);
+                    Ok(self.loaded.get().unwrap())
+                }
+            },
+            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => {
+                let _ = self.loaded.set(Arc::new(Vec::new()));
+                self.transient_io_error.store(false, Ordering::Release);
+                Ok(self.loaded.get().unwrap())
+            }
+            Err(failure) => {
+                self.transient_io_error.store(true, Ordering::Release);
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.turns.unreadable",
+                    json!({"path": self.path.file_name().and_then(|n| n.to_str()).unwrap_or(""), "error": failure.to_string()}),
+                );
+                Err(())
+            }
+        }
+    }
+
+    fn get_or_load(&self) -> &Arc<Vec<Value>> {
+        self.try_get_or_load().unwrap_or(&self.empty_fallback)
+    }
+}
+
+/// 写时复制（COW）+ 按需懒加载的轮次列表包装：
+/// - 启动期对已完结历史会话仅持有几十字节的 `LazyAntigravityTurnsCell`，0 字节读盘、0 字节 JSON 解析；
+/// - 切会话/读历史/写操作首次经 `Deref`/`DerefMut` 访问时自动加载并完成幂等归一化，且 `Conversation::clone()` 仍为 O(1) `Arc::clone`。
+#[derive(Clone, Default)]
+pub(super) struct SharedTurns {
+    items: Arc<Vec<Value>>,
+    lazy: Option<Arc<LazyAntigravityTurnsCell>>,
+    io_load_failed: bool,
+}
+
+impl SharedTurns {
+    pub(super) fn unloaded(path: PathBuf, native_id: String) -> Self {
+        Self {
+            items: Arc::new(Vec::new()),
+            lazy: Some(Arc::new(LazyAntigravityTurnsCell::new(path, native_id))),
+            io_load_failed: false,
+        }
+    }
+
+    /// 固有清空方法：优先于 `DerefMut` 拦截 `turns.clear()`，避免删除/换绑 `native_id` 时触发冷读盘
+    /// 或在瞬时 IO 读锁错误释放后从保留的 `lazy` 单元格复活旧历史。
+    pub(super) fn clear(&mut self) {
+        self.items = Arc::new(Vec::new());
+        self.lazy = None;
+        self.io_load_failed = false;
+    }
+
+    pub(super) fn is_loaded(&self) -> bool {
+        self.lazy
+            .as_ref()
+            .is_none_or(|cell| cell.loaded.get().is_some())
+    }
+
+    pub(super) fn loaded_slice(&self) -> Option<&[Value]> {
+        match &self.lazy {
+            None => Some(self.items.as_slice()),
+            Some(cell) => cell.loaded.get().map(|arc| arc.as_slice()),
+        }
+    }
+
+    /// 可失败的物化入口：遇瞬时 IO 读锁错误时保留 `self.lazy` 以便锁释放后自愈；
+    /// 若此前已在空兜底上写入过新数据（`io_load_failed && !items.is_empty()`），则始终拒绝返回，防止静默覆写磁盘历史。
+    pub(super) fn try_materialize(&mut self) -> Result<&[Value], ()> {
+        if self.io_load_failed && !self.items.is_empty() {
+            return Err(());
+        }
+        if let Some(cell) = self.lazy.as_ref() {
+            match cell.try_get_or_load() {
+                Ok(arc) => {
+                    self.items = arc.clone();
+                    self.io_load_failed = false;
+                    self.lazy = None;
+                    Ok(self.items.as_slice())
+                }
+                Err(()) => {
+                    self.io_load_failed = true;
+                    Err(())
+                }
+            }
+        } else if self.io_load_failed {
+            Err(())
+        } else {
+            Ok(self.items.as_slice())
+        }
+    }
+
+    fn current_arc(&self) -> &Arc<Vec<Value>> {
+        match &self.lazy {
+            Some(cell) if !(self.io_load_failed && !self.items.is_empty()) => cell.get_or_load(),
+            _ => &self.items,
+        }
+    }
+
+    fn materialize(&mut self) {
+        let _ = self.try_materialize();
+    }
+}
+
+impl std::fmt::Debug for SharedTurns {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.current_arc().fmt(formatter)
+    }
+}
+
+impl PartialEq for SharedTurns {
+    fn eq(&self, other: &Self) -> bool {
+        self.current_arc().as_slice() == other.current_arc().as_slice()
+    }
+}
+
+impl Eq for SharedTurns {}
 
 impl std::ops::Deref for SharedTurns {
     type Target = Vec<Value>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.current_arc().as_ref()
     }
 }
 
 impl std::ops::DerefMut for SharedTurns {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.0)
+        self.materialize();
+        Arc::make_mut(&mut self.items)
     }
 }
 
 impl From<Vec<Value>> for SharedTurns {
     fn from(value: Vec<Value>) -> Self {
-        Self(Arc::new(value))
+        Self {
+            items: Arc::new(value),
+            lazy: None,
+            io_load_failed: false,
+        }
     }
 }
 
 impl PartialEq<Vec<Value>> for SharedTurns {
     fn eq(&self, other: &Vec<Value>) -> bool {
-        self.0.as_ref() == other
+        self.current_arc().as_slice() == other.as_slice()
     }
 }
 
@@ -235,7 +422,7 @@ impl<'a> IntoIterator for &'a SharedTurns {
     type Item = &'a Value;
     type IntoIter = std::slice::Iter<'a, Value>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
+        self.current_arc().iter()
     }
 }
 
@@ -243,13 +430,14 @@ impl<'a> IntoIterator for &'a mut SharedTurns {
     type Item = &'a mut Value;
     type IntoIter = std::slice::IterMut<'a, Value>;
     fn into_iter(self) -> Self::IntoIter {
-        Arc::make_mut(&mut self.0).iter_mut()
+        self.materialize();
+        Arc::make_mut(&mut self.items).iter_mut()
     }
 }
 
 impl Serialize for SharedTurns {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
+        self.current_arc().serialize(serializer)
     }
 }
 
@@ -637,13 +825,19 @@ impl Conversation {
             || self.passive_wakeup.is_active()
             || self
                 .turns
-                .last()
+                .loaded_slice()
+                .and_then(|turns| turns.last())
                 .is_some_and(|t| t["status"] == "inProgress")
     }
 
     pub(super) fn has_pending_native_wait(&self) -> bool {
+        let Some(turns) = self.turns.loaded_slice() else {
+            return false;
+        };
         let now = now_ms();
-        self.turns.iter().any(|turn| task_notices::has_pending_wait(turn, &self.native_id, now))
+        turns
+            .iter()
+            .any(|turn| task_notices::has_pending_wait(turn, &self.native_id, now))
     }
 
     /// 原子收尾已关闭的临时侧边会话状态：将所有残留 `inProgress` 轮次及条目收敛为 `interrupted`，
@@ -1161,7 +1355,7 @@ impl Conversation {
         let known_side_support = catalog_supports_side.or(self.supports_native_side);
         let supports_native_side =
             known_side_support.unwrap_or(false) && !self.native_id.is_empty() && !self.is_side();
-        let editable_target = if has_waiting_request || self.is_side() {
+        let editable_target = if has_waiting_request || self.is_side() || !self.turns.is_loaded() {
             None
         } else {
             self.editable_last_message()
@@ -1203,7 +1397,17 @@ impl Conversation {
         };
         // 用户要求三端会话列表状态图标一致（标题区已按 UI-001 去除状态图标）：从持久化末轮投影 lastTurnOutcome 与 priority.attentionState，
         // 使执行失败/触发流量限制在刷新侧栏或重启服务后仍持续显示红三角，新轮次开始后自动清除。
-        let last_turn_outcome = crate::service_history::latest_turn_outcome(&self.turns, active);
+        // 已加载正文的会话实时计算；未加载的冷会话优先复用已建索引的持久化摘要（0 读盘）；
+        // 仅当旧存档尚未建索引（decode_cached_outcome 为 None）时按需解引用正文，防止红三角消失或误清优先事项。
+        let last_turn_outcome = if let Some(loaded) = self.turns.loaded_slice() {
+            crate::service_history::latest_turn_outcome(loaded, active)
+        } else if active {
+            Value::Null
+        } else if let Some(cached) = decode_cached_outcome(&self.last_turn_outcome) {
+            cached
+        } else {
+            crate::service_history::latest_turn_outcome(&self.turns, active)
+        };
         let failed = crate::service_history::turn_outcome_is_failed(&last_turn_outcome);
         let priority = json!({
             "status": status,

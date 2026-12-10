@@ -334,32 +334,8 @@ fn main() {
                 std::process::exit(1);
             }
         };
-    #[cfg(windows)]
-    {
-        // 用户要求增加“随 Elves 启动”策略：代理先作为独立子进程启动，
-        // 不嵌入 Harness，也不依赖管理器窗口存活；关闭策略时由共享设置直接禁止拉起。
-        if let Ok(executable) = std::env::current_exe()
-            && let Ok(runtime) = tokio::runtime::Runtime::new()
-            && let Err(error) = runtime.block_on(
-                elves_core::local_proxy_service::ensure_service_process(&executable),
-            )
-        {
-            let _ = elves_core::diagnostic_log::append_diagnostic_log(
-                "elves.local_proxy_start_failed",
-                serde_json::json!({"message":format!("{error:#}")}),
-            );
-        }
-    }
-    // 用户要求（2026-11-29）：代理进程中途退出后自动拉起，只在客户端进程存活期间守护。
-    #[cfg(windows)]
-    if let Ok(executable) = std::env::current_exe()
-        && let Err(error) = elves_core::local_proxy_service::spawn_supervisor(executable)
-    {
-        let _ = elves_core::diagnostic_log::append_diagnostic_log(
-            "elves.local_proxy_supervisor_failed",
-            serde_json::json!({"message":format!("{error}")}),
-        );
-    }
+    // 本地代理拉起与守护已移入 desktop::run() 单实例门禁与建窗之后的异步任务，
+    // 避免单实例唤回白跑端口探测，也避免启动主线程被临时 Tokio Runtime 与代理检查同步阻塞。
     #[cfg(windows)]
     if let Err(error) = elves::desktop::run(remote_debugging_port_spec) {
         elves::desktop::show_startup_error(&error.to_string());

@@ -1,12 +1,14 @@
+use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use tauri::Manager;
 
 use url::Url;
 use webview2_com::{
-    AddScriptToExecuteOnDocumentCreatedCompletedHandler, ClearBrowsingDataCompletedHandler,
-    Microsoft::Web::WebView2::Win32::*, WebResourceRequestedEventHandler, take_pwstr,
+    ClearBrowsingDataCompletedHandler, Microsoft::Web::WebView2::Win32::*,
+    WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::core::{HSTRING, Interface, PWSTR};
 
@@ -16,7 +18,8 @@ use crate::resource_cache::ResourceCache;
 // 所有 frame（含同源子 frame）统一移除 Service Worker API，防止子 frame 绕过并注册面向远程 PWA 的 /sw.js
 // 导致本机独立预览页 /file-preview.html 被 SW 拦截为 403；顶层窗口额外暴露原生缓存标记。
 // Cookie、localStorage、IndexedDB 及已登录设备保持原状。
-const CACHE_BOOTSTRAP: &str = r#"(() => {
+// 由 WebviewBuilder::initialization_script 在建窗阶段前置注入，免去额外一次异步 AddScriptToExecuteOnDocumentCreated 往返。
+pub const CACHE_BOOTSTRAP: &str = r#"(() => {
   try { delete Navigator.prototype.serviceWorker; } catch {}
   if ("serviceWorker" in navigator) {
     try {
@@ -46,10 +49,13 @@ pub fn install(
     cache: Arc<ResourceCache>,
     home: Url,
     clear_service_workers: bool,
+    sw_clear_marker: Option<PathBuf>,
     ready: Option<tokio::sync::watch::Sender<bool>>,
+    initial_navigation_claimed: Option<Arc<AtomicBool>>,
 ) -> tauri::Result<()> {
     let content_ready = content.clone();
     let interception_cache = cache.clone();
+    let defer_startup_page = clear_service_workers && crate::settings::is_startup_page(&home);
     let once = Arc::new(AtomicBool::new(false));
     let finish: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |enabled| {
         if once.swap(true, Ordering::SeqCst) {
@@ -64,31 +70,53 @@ pub fn install(
         } else {
             "cache-disabled"
         });
+        // 先立即唤醒 open_workspace，让已就绪/快就绪的本机 Harness 可以一步直达 http://127.0.0.1:45223/；
+        // 主窗口启动页延迟 220ms 再检查，若仍停留在 about:blank 才显示启动页，避免热启/快启白跑一次启动页导航。
+        if let Some(ready) = ready.as_ref() {
+            let _ = ready.send(true);
+        }
         let content = content_ready.clone();
         let home = home.clone();
-        let ready = ready.clone();
-        // 仅当 WebView 仍停留在初始空白页时才导航到 home（避免极端延迟回调覆盖启动错误页或已打开工作区），
-        // 随后发出 ready 信号唤醒 open_workspace，保证清 SW、注入 CACHE_BOOTSTRAP、启用 ResourceCache
-        // 与启动页导航均严格早于本机工作区导航。
+        let claimed = initial_navigation_claimed.clone();
         tauri::async_runtime::spawn(async move {
-            let should_navigate_home = content
-                .url()
-                .map(|current| current.as_str() == "about:blank")
-                .unwrap_or(true);
-            if should_navigate_home {
-                let _ = content.navigate(home);
+            if defer_startup_page {
+                tokio::time::sleep(std::time::Duration::from_millis(220)).await;
             }
-            if let Some(ready) = ready {
-                let _ = ready.send(true);
-            }
+            // 投递至主 UI 线程单线程事件循环串行执行「认领 + 读取当前地址 + navigate()」，
+            // 彻底杜绝非主线程持锁调 content.url() 阻塞主线程造成的 AB-BA 死锁及主线程 COM STA 重入自锁。
+            let nav_content = content.clone();
+            let _ = content.app_handle().run_on_main_thread(move || {
+                if claimed
+                    .as_ref()
+                    .is_some_and(|flag| flag.swap(true, Ordering::AcqRel))
+                {
+                    return;
+                }
+                let should_navigate_home = nav_content
+                    .url()
+                    .map(|current| current.as_str() == "about:blank")
+                    .unwrap_or(true);
+                if should_navigate_home {
+                    let _ = nav_content.navigate(home);
+                }
+            });
         });
     });
     let callback = finish.clone();
+    let needs_sw_clear = clear_service_workers
+        && sw_clear_marker
+            .as_ref()
+            .is_none_or(|marker| !marker.is_file());
     content.with_webview(move |platform| {
         let result = unsafe {
             platform.controller().CoreWebView2().and_then(|core| {
                 register(&core, &platform.environment(), interception_cache)?;
-                initialize(core, callback.clone(), clear_service_workers)
+                initialize(
+                    core,
+                    callback.clone(),
+                    needs_sw_clear,
+                    sw_clear_marker.clone(),
+                )
             })
         };
         if result.is_err() {
@@ -97,35 +125,16 @@ pub fn install(
     })
 }
 
-unsafe fn register_bootstrap_script(
-    core: &ICoreWebView2,
-    finish: Arc<dyn Fn(bool) + Send + Sync>,
-) {
-    let complete = finish.clone();
-    let result = unsafe {
-        core.AddScriptToExecuteOnDocumentCreated(
-            &HSTRING::from(CACHE_BOOTSTRAP),
-            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
-                move |result, _| {
-                    complete(result.is_ok());
-                    Ok(())
-                },
-            )),
-        )
-    };
-    if result.is_err() {
-        finish(false);
-    }
-}
-
 unsafe fn initialize(
     core: ICoreWebView2,
     finish: Arc<dyn Fn(bool) + Send + Sync>,
-    clear_service_workers: bool,
+    needs_sw_clear: bool,
+    sw_clear_marker: Option<PathBuf>,
 ) -> windows::core::Result<()> {
-    // 独立窗口沿用主窗口已接管的共享 profile；与 desktop::create_client_window 同步，不能重复清理主窗口的 Service Worker。
-    if !clear_service_workers {
-        unsafe { register_bootstrap_script(&core, finish) };
+    // 独立窗口或当前用户数据目录已完成一次性旧 SW 清理时，跳过异步 ClearBrowsingData 磁盘清理；
+    // CACHE_BOOTSTRAP 已由 WebviewBuilder::initialization_script 在建窗前注入，保证新 SW 永不被注册。
+    if !needs_sw_clear {
+        finish(true);
         return Ok(());
     }
     let profile = unsafe {
@@ -134,24 +143,26 @@ unsafe fn initialize(
             .and_then(|p| p.cast::<ICoreWebView2Profile2>())
     };
     let Ok(profile) = profile else {
-        // 即便旧版 WebView2 无法取得 Profile2，仍继续注入 CACHE_BOOTSTRAP 屏蔽 Service Worker 注册。
-        unsafe { register_bootstrap_script(&core, finish) };
+        finish(true);
         return Ok(());
     };
-    let core_for_script = core.clone();
-    let finish_for_script = finish.clone();
+    let finish_after_clear = finish.clone();
     let clear_result = unsafe {
         profile.ClearBrowsingData(
             COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS,
-            &ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
-                // 无论 ClearBrowsingData 成功与否都继续注册防 SW 注入脚本，避免偶发清理失败导致桌面端裸奔注册 sw.js。
-                register_bootstrap_script(&core_for_script, finish_for_script.clone());
+            &ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
+                if result.is_ok()
+                    && let Some(marker) = sw_clear_marker.as_ref()
+                {
+                    let _ = std::fs::write(marker, b"1");
+                }
+                finish_after_clear(true);
                 Ok(())
             })),
         )
     };
     if clear_result.is_err() {
-        unsafe { register_bootstrap_script(&core, finish) };
+        finish(true);
     }
     Ok(())
 }
@@ -183,6 +194,9 @@ unsafe fn register(
                 let mut address = PWSTR::null();
                 request.Uri(&mut address)?;
                 let address = take_pwstr(address);
+                if !cache.may_intercept_uri(&address) {
+                    return Ok(());
+                }
                 let Ok(url) = Url::parse(&address) else {
                     return Ok(());
                 };

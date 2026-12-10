@@ -129,6 +129,7 @@ impl Antigravity {
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
             rewound_transcript_len: None,
+            last_turn_outcome: encode_cached_outcome(Value::Null),
             turns: SharedTurns::default(),
         };
 
@@ -2367,6 +2368,9 @@ impl Antigravity {
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
             rewound_transcript_len: None,
+            last_turn_outcome: encode_cached_outcome(
+                crate::service_history::latest_turn_outcome(&inherited_turns, false),
+            ),
             turns: inherited_turns.into(),
         };
 

@@ -147,11 +147,11 @@ export function rememberBackgroundThreadDisplay(event, params) {
       && (params.tokenUsage === null || typeof params.tokenUsage === "object"))
     rememberThreadDisplay({ id, tokenUsage: params.tokenUsage });
 }
-export async function restoreReadViews(value) {
+// 只读预取阶段：仅从独立 readCache IDB 拉取原始快照，不修改 sidebar / history / 模型 / 技能等全局内存状态，
+// 供 connectPage 在草稿 listMany 重试循环内安全并行预热，避免中途 RecoveryAuthorizationError 或取消引发跨授权串台。
+export async function prefetchReadViews(value) {
   const scope = privateInputScope(value);
-  if (readScope === scope && sidebar) return;
-  setReadScope(scope);
-  const revision = setReadGeneration(readGeneration + 1);
+  if (!scope) return null;
   // 读盘前采样 L1 驱逐代次与软失效水印，防止异步读盘窗口内发生硬驱逐/软失效后旧磁盘记录复活或吞掉待核对标记。
   const modelRestoreState = typeof captureModelCatalogRestoreState === "function"
     ? captureModelCatalogRestoreState(scope) : null;
@@ -163,7 +163,7 @@ export async function restoreReadViews(value) {
       // 消除重启后首帧切入非 Codex 实例因异步预热尚未完成或 50ms 读盘竞态导致的“正在读取模型…”。
       typeof readCache.list === "function"
         ? readCache.list(scope, "models")
-        : readCache.get(scope, "models", "global").then(value => (value ? [{ id: "global", value }] : [])),
+        : readCache.get(scope, "models", "global").then(entry => (entry ? [{ id: "global", value: entry }] : [])),
       readCache.get(scope, "skills", "global")
     ]);
     const requested = new URLSearchParams(location.hash.slice(1)).get("thread");
@@ -176,6 +176,18 @@ export async function restoreReadViews(value) {
   })().catch(() => null);
   // 缓存损坏、空间不足或旧标签页锁住数据库时，首屏直接走网络，不等待缓存修复。
   const saved = await optionalCachedRead(load);
+  return saved ? { scope, modelRestoreState, saved } : null;
+}
+export async function restoreReadViews(value, { prefetched = null } = {}) {
+  const scope = privateInputScope(value);
+  if (readScope === scope && sidebar) return;
+  setReadScope(scope);
+  const revision = setReadGeneration(readGeneration + 1);
+  const fetched = prefetched && prefetched.scope === scope
+    ? prefetched
+    : await prefetchReadViews(value);
+  const saved = fetched?.saved || null;
+  const modelRestoreState = fetched?.modelRestoreState || null;
   if (!saved || revision !== readGeneration || scope !== readScope || scope !== privateInputScope(session)) return;
   const validSummary = item => item && typeof item.id === "string";
   if (saved.savedSidebar?.preferences && Array.isArray(saved.savedSidebar.recent)
@@ -221,7 +233,9 @@ export async function restoreReadViews(value) {
       return;
     }
     if (saved.display?.id === saved.id) rememberThreadDisplay(saved.display, { persist: false });
-    if (!saved.requested) {
+    // 提交前重读实时 hash：避免并行预取窗口内 URL 已切到新 #thread=... 时仍被旧缓存 view.last 覆盖。
+    const currentRequested = new URLSearchParams(location.hash.slice(1)).get("thread");
+    if (!saved.requested && !currentRequested) {
       const state = { ...(history.state || {}) };
       const view = normalizeRelatedView(saved.view?.relatedView, saved.id);
       if (view) state[relatedHistoryKey] = view;

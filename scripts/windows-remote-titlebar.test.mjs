@@ -11,12 +11,14 @@ test("独立窗口复用主 WebView2 环境且不重复清理共享 profile，�
   const desktop = await readFile(new URL("src-tauri/src/desktop.rs", base), "utf8");
   const nativeCache = await readFile(new URL("src-tauri/src/native_cache.rs", base), "utf8");
   assert.match(desktop, /content_builder = content_builder\.with_environment\(environment\)/);
+  assert.match(desktop, /let sw_clear_marker = clear_service_workers\.then\(\|\| webview_dir\.join\("sw-cleared-v1"\)\);/);
   assert.match(
     desktop,
-    /native_cache::install\(\s*&content,\s*cache,\s*initial_url,\s*clear_service_workers,\s*cache_ready,?\s*\)/
+    /native_cache::install\(\s*&content,\s*cache,\s*initial_url,\s*clear_service_workers,\s*sw_clear_marker,\s*cache_ready,\s*initial_navigation_claimed,?\s*\)/
   );
   assert.match(desktop, /let mut ready = state\.cache_ready\.clone\(\);[\s\S]*?wait_for\(\|done\| \*done\)[\s\S]*?Err\(_\)\s*=>\s*\{[\s\S]*?return Err\(/);
-  assert.match(nativeCache, /if !clear_service_workers \{/);
+  assert.match(nativeCache, /let needs_sw_clear = clear_service_workers[\s\S]*?&& sw_clear_marker/);
+  assert.match(nativeCache, /if !needs_sw_clear \{/);
   assert.match(nativeCache, /ClearBrowsingData\(/);
   // 防 SW 脚本必须先于 window.top 判断执行，覆盖顶层与全部子 frame。
   assert.match(nativeCache, /delete Navigator\.prototype\.serviceWorker;[\s\S]*?if \(window\.top !== window\) return;/);

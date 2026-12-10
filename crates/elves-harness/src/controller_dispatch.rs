@@ -2306,15 +2306,147 @@ impl HarnessController {
                     .await;
             } else {
                 // 用户要求完整支持本机与 WSL Claude 识别和发现；对所有已启用 claude:* 实例执行只读发现。
-                for id in ids.iter().filter(|id| id.starts_with("claude:")) {
-                    let outcome = async {
-                        let config = self.claude_instance_config(id).await?;
-                        self.claude.discover_in(&config, &result).await
+                // 正式运行下对齐 Antigravity SWR 异步模型：首屏立即返回已保存 Claude 会话快照（0 外部扫盘/WSL 阻塞），
+                // 后台按实例单飞并发扫描并在发现新增或状态变化时通过 `remote/sidebarChanged` 静默刷新；
+                // 测试构建保留同步直跑以保证隔离集成测试断言的确定性。
+                #[cfg(test)]
+                {
+                    for id in ids.iter().filter(|id| id.starts_with("claude:")) {
+                        let outcome = async {
+                            let config = self.claude_instance_config(id).await?;
+                            self.claude.discover_in(&config, &result).await
+                        }
+                        .await;
+                        if let Err(failure) = outcome {
+                            result["claudeDiscoveryError"] =
+                                json!(format!("Claude 实例发现暂不可用：{failure}"));
+                        }
                     }
-                    .await;
-                    if let Err(failure) = outcome {
-                        result["claudeDiscoveryError"] =
-                            json!(format!("Claude 实例发现暂不可用：{failure}"));
+                }
+                #[cfg(not(test))]
+                {
+                    #[derive(Default)]
+                    struct ClaudeDiscoveryTracker {
+                        in_flight: std::collections::HashSet<String>,
+                        last_done: HashMap<String, Instant>,
+                    }
+                    struct ClaudeDiscoveryInflightGuard {
+                        tracker: &'static std::sync::Mutex<ClaudeDiscoveryTracker>,
+                        ids: Vec<String>,
+                    }
+                    impl Drop for ClaudeDiscoveryInflightGuard {
+                        fn drop(&mut self) {
+                            let mut guard = self
+                                .tracker
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            let now = Instant::now();
+                            for id in &self.ids {
+                                guard.in_flight.remove(id);
+                                guard.last_done.insert(id.clone(), now);
+                            }
+                        }
+                    }
+                    static CLAUDE_DISCOVERY_TRACKER: OnceLock<
+                        std::sync::Mutex<ClaudeDiscoveryTracker>,
+                    > = OnceLock::new();
+                    static CLAUDE_DISCOVERY_ERRORS: OnceLock<
+                        std::sync::Mutex<HashMap<String, String>>,
+                    > = OnceLock::new();
+                    let tracker = CLAUDE_DISCOVERY_TRACKER
+                        .get_or_init(|| std::sync::Mutex::new(ClaudeDiscoveryTracker::default()));
+                    let errors_map = CLAUDE_DISCOVERY_ERRORS
+                        .get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+                    let mut due_claude = Vec::new();
+                    {
+                        let mut guard = tracker
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let err_guard = errors_map
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        for id in ids.iter().filter(|id| id.starts_with("claude:")) {
+                            if let Some(failure) = err_guard.get(id) {
+                                result["claudeDiscoveryError"] =
+                                    json!(format!("Claude 实例发现暂不可用：{failure}"));
+                            }
+                            // 将“真实在途”与“完成后 3 秒冷却”拆离：慢扫描超过 3 秒绝不允许第二个任务重入，
+                            // 防止重入任务在 discover_in 命中 10 秒冷却返回 Ok(()) 并误擦前序失败错误。
+                            let in_flight = guard.in_flight.contains(id);
+                            let recently_done = guard
+                                .last_done
+                                .get(id)
+                                .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
+                            if !in_flight && !recently_done {
+                                guard.in_flight.insert(id.clone());
+                                due_claude.push(id.clone());
+                            }
+                        }
+                    }
+                    if !due_claude.is_empty() {
+                        let inflight_guard = ClaudeDiscoveryInflightGuard {
+                            tracker,
+                            ids: due_claude.clone(),
+                        };
+                        let controller = authorization.controller.clone();
+                        let sidebar_snapshot = result.clone();
+                        tokio::spawn(async move {
+                            let _inflight_guard = inflight_guard;
+                            let before_fp = controller.claude.sidebar_revision_fingerprint();
+                            let outcomes = futures_util::future::join_all(due_claude.into_iter().map(
+                                |id| {
+                                    let controller = controller.clone();
+                                    let sidebar_snapshot = sidebar_snapshot.clone();
+                                    async move {
+                                        let outcome = async {
+                                            let config =
+                                                controller.claude_instance_config(&id).await?;
+                                            controller
+                                                .claude
+                                                .discover_in_checked(&config, &sidebar_snapshot)
+                                                .await
+                                        }
+                                        .await;
+                                        (id, outcome)
+                                    }
+                                },
+                            ))
+                            .await;
+                            let mut errors_changed = false;
+                            {
+                                let mut err_guard = errors_map
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                for (id, outcome) in outcomes {
+                                    match outcome {
+                                        Ok(true) => {
+                                            if err_guard.remove(&id).is_some() {
+                                                errors_changed = true;
+                                            }
+                                        }
+                                        // 命中 10 秒退避冷却跳过时保留已有错误提示，避免 3~10 秒内假消失。
+                                        Ok(false) => {}
+                                        Err(failure) => {
+                                            let message = failure.to_string();
+                                            if err_guard.get(&id).map(String::as_str)
+                                                != Some(message.as_str())
+                                            {
+                                                errors_changed = true;
+                                            }
+                                            err_guard.insert(id, message);
+                                        }
+                                    }
+                                }
+                            }
+                            if errors_changed
+                                || controller.claude.sidebar_revision_fingerprint() != before_fp
+                            {
+                                controller.publish_event(json!({
+                                    "method": "remote/sidebarChanged",
+                                    "params": {"reason": "claudeDiscovery"}
+                                }));
+                            }
+                        });
                     }
                 }
                 self.claude

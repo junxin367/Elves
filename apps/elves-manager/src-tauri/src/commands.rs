@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::OnceLock;
 
 use elves_core::settings::{
-    BackendSettings, DetectedProtocolEndpoint, RelayProfile, SettingsStore,
+    BackendSettings, DetectedProtocolEndpoint, RelayProfile, SettingsRevisionConflict,
+    SettingsSnapshot, SettingsStore,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -23,12 +24,17 @@ where
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPayload {
-    pub settings: BackendSettings,
+    /// 仅当成功读取/落盘到权威持久化快照时返回；磁盘损坏或不可读时省略，绝不以空默认配置冒充已落盘状态。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<BackendSettings>,
     pub settings_path: String,
     pub codex_home: String,
     pub proxy_port: u16,
     /// 内置默认上下文压缩提示词（用户留空覆盖时实际生效的提示词）。
     pub layered_compaction_default_prompt: &'static str,
+    /// 与 `settings` 来自同一份原子文件字节的权威修订号，消除跨进程双向 TOCTOU。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,41 +128,44 @@ fn failed<T: Serialize>(message: &str, payload: T) -> CommandResult<T> {
     }
 }
 
-fn settings_payload_value() -> Result<SettingsPayload, (String, SettingsPayload)> {
-    let store = SettingsStore::default();
+fn payload_from_snapshot(store: &SettingsStore, snapshot: SettingsSnapshot) -> SettingsPayload {
     let settings_path = store.path().to_string_lossy().to_string();
     let proxy_port = elves_core::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT;
-    match store.load() {
-        Ok(settings) => {
-            let codex_home = elves_core::codex_home::codex_home_dir_for_settings(&settings)
-                .to_string_lossy()
-                .to_string();
-            Ok(SettingsPayload {
-                settings,
-                settings_path,
-                codex_home,
-                proxy_port,
-                layered_compaction_default_prompt:
-                    elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT,
-            })
-        }
-        Err(error) => {
-            let fallback = BackendSettings::default();
-            let codex_home = elves_core::codex_home::codex_home_dir_for_settings(&fallback)
-                .to_string_lossy()
-                .to_string();
-            Err((
-                format!("{error:#}"),
-                SettingsPayload {
-                    settings: fallback,
-                    settings_path,
-                    codex_home,
-                    proxy_port,
-                    layered_compaction_default_prompt:
-                        elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT,
-                },
-            ))
-        }
+    let codex_home = elves_core::codex_home::codex_home_dir_for_settings(&snapshot.settings)
+        .to_string_lossy()
+        .to_string();
+    SettingsPayload {
+        settings: Some(snapshot.settings),
+        settings_path,
+        codex_home,
+        proxy_port,
+        layered_compaction_default_prompt: elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT,
+        revision: Some(snapshot.revision),
+    }
+}
+
+fn unavailable_settings_payload(store: &SettingsStore) -> SettingsPayload {
+    let settings_path = store.path().to_string_lossy().to_string();
+    let proxy_port = elves_core::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT;
+    let fallback = BackendSettings::default();
+    let codex_home = elves_core::codex_home::codex_home_dir_for_settings(&fallback)
+        .to_string_lossy()
+        .to_string();
+    SettingsPayload {
+        settings: None,
+        settings_path,
+        codex_home,
+        proxy_port,
+        layered_compaction_default_prompt: elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT,
+        revision: None,
+    }
+}
+
+fn settings_payload_value() -> Result<SettingsPayload, (String, SettingsPayload)> {
+    let store = SettingsStore::default();
+    match store.load_with_revision() {
+        Ok(snapshot) => Ok(payload_from_snapshot(&store, snapshot)),
+        Err(error) => Err((format!("{error:#}"), unavailable_settings_payload(&store))),
     }
 }
 
@@ -170,10 +179,11 @@ pub fn load_settings() -> CommandResult<SettingsPayload> {
 /// 仅将独立代理管理器托管的字段合并写回 `settings.json`，保留磁盘上既有的
 /// `harness`（含自定义 `desktopPort`）、`remoteAccess`、`codexHomePath` 及未知顶层扩展字段，
 /// 避免管理器全量覆写抹除宿主机工作区或外部保留配置。
-fn persist_manager_settings(
+fn persist_manager_settings_with_expected_revision(
     store: &SettingsStore,
     settings: &BackendSettings,
-) -> anyhow::Result<BackendSettings> {
+    expected_revision: Option<&str>,
+) -> anyhow::Result<SettingsSnapshot> {
     let payload = json!({
         "relayProfilesEnabled": settings.relay_profiles_enabled,
         "localProxyStartupEnabled": settings.local_proxy_startup_enabled,
@@ -191,22 +201,44 @@ fn persist_manager_settings(
         "aggregateRelayProfiles": settings.aggregate_relay_profiles,
         "activeAggregateRelayId": settings.active_aggregate_relay_id,
     });
-    store.update(payload)
+    store.transform_with_expected_revision(expected_revision, |_| Ok(Some(payload)))
 }
 
-pub async fn save_settings(settings: BackendSettings) -> CommandResult<SettingsPayload> {
-    let store = SettingsStore::default();
-    if let Err(error) = persist_manager_settings(&store, &settings) {
-        let fallback = settings_payload_value().unwrap_or_else(|(_, payload)| payload);
-        return failed(&format!("保存设置失败：{error:#}"), fallback);
-    }
+#[cfg(test)]
+fn persist_manager_settings(
+    store: &SettingsStore,
+    settings: &BackendSettings,
+) -> anyhow::Result<BackendSettings> {
+    persist_manager_settings_with_expected_revision(store, settings, None)
+        .map(|snapshot| snapshot.settings)
+}
 
-    let reloaded = match settings_payload_value() {
-        Ok(payload) => payload,
-        Err((error, payload)) => {
-            return failed(&format!("保存后重新读取设置失败：{error}"), payload);
+pub async fn save_settings(
+    settings: BackendSettings,
+    expected_revision: &str,
+) -> Result<CommandResult<SettingsPayload>, String> {
+    let store = SettingsStore::default();
+    let saved_snapshot = match persist_manager_settings_with_expected_revision(
+        &store,
+        &settings,
+        Some(expected_revision),
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) if error.is::<SettingsRevisionConflict>() => {
+            return Err(error.to_string());
+        }
+        Err(error) => {
+            // 写盘未落盘的失败分支绝不回读磁盘最新 (settings, revision)，避免将外部新 revision 静默回填到前端破坏乐观锁。
+            return Ok(failed(
+                &format!("保存设置失败：{error:#}"),
+                unavailable_settings_payload(&store),
+            ));
         }
     };
+    // 直接复用本次原子落盘返回的同源 `(settings, revision)`，避免随后异步代理同步（最长 2.5s）
+    // 期间发生外部进程写盘导致把旧配置错配新 revision 进而静默覆盖外部写入。
+    let synced_settings = saved_snapshot.settings.clone();
+    let reloaded = payload_from_snapshot(&store, saved_snapshot);
 
     // 同步收敛独立本地代理监听状态（拉起/切换局域网绑定/停止），不改写任何 CLI 配置文件。
     let mut sync_note = String::new();
@@ -214,7 +246,7 @@ pub async fn save_settings(settings: BackendSettings) -> CommandResult<SettingsP
         if let elves_core::local_proxy_service::SyncServiceOutcome::Failed(reason) =
             elves_core::local_proxy_service::sync_after_settings_change(
                 &executable,
-                &reloaded.settings,
+                &synced_settings,
             )
             .await
         {
@@ -223,9 +255,9 @@ pub async fn save_settings(settings: BackendSettings) -> CommandResult<SettingsP
     }
 
     if sync_note.is_empty() {
-        ok("配置已保存。", reloaded)
+        Ok(ok("配置已保存。", reloaded))
     } else {
-        failed(&format!("配置已保存，但{sync_note}"), reloaded)
+        Ok(failed(&format!("配置已保存，但{sync_note}"), reloaded))
     }
 }
 
@@ -285,64 +317,67 @@ pub fn load_ccs_providers() -> CommandResult<CcsProvidersPayload> {
     }
 }
 
-pub fn import_ccs_providers() -> CommandResult<SettingsPayload> {
+pub fn import_ccs_providers(
+    expected_revision: &str,
+) -> Result<CommandResult<SettingsPayload>, String> {
     let store = SettingsStore::default();
-    let mut settings = match store.load() {
-        Ok(settings) => settings,
-        Err(error) => {
-            let fallback = settings_payload_value().unwrap_or_else(|(_, payload)| payload);
-            return failed(&format!("读取当前设置失败：{error:#}"), fallback);
-        }
-    };
+    // 先只读查询 cc-switch 外部 SQLite，避免将慢速数据库查询夹在配置读取与写盘之间拉长 TOCTOU 窗口。
     let providers = match elves_core::ccs_import::list_codex_providers_from_default_db() {
         Ok(items) => items,
         Err(error) => {
-            let fallback = settings_payload_value().unwrap_or_else(|(_, payload)| payload);
-            return failed(&format!("读取 cc-switch 数据失败：{error:#}"), fallback);
+            // 此时尚未校验 expected_revision 也未落盘，绝不回读磁盘最新快照，防止静默推进前端 revision 绕过乐观锁。
+            return Ok(failed(
+                &format!("读取 cc-switch 数据失败：{error:#}"),
+                unavailable_settings_payload(&store),
+            ));
         }
     };
 
-    let mut existing_identities = settings
-        .relay_profiles
-        .iter()
-        .map(elves_core::ccs_import::imported_provider_identity)
-        .collect::<HashSet<_>>();
-    let mut existing_ids = settings
-        .relay_profiles
-        .iter()
-        .map(|profile| profile.id.clone())
-        .collect::<Vec<_>>();
-
     let mut imported = 0usize;
-    for provider in &providers {
-        let identity = elves_core::ccs_import::provider_identity_from_ccs(provider);
-        if existing_identities.contains(&identity) {
-            continue;
-        }
-        let profile = elves_core::ccs_import::relay_profile_from_ccs(provider, &existing_ids);
-        existing_ids.push(profile.id.clone());
-        existing_identities.insert(identity);
-        settings.relay_profiles.push(profile);
-        imported += 1;
-    }
+    let outcome = store.transform_with_expected_revision(Some(expected_revision), |current| {
+        let mut relay_profiles = current.relay_profiles.clone();
+        let mut existing_identities = relay_profiles
+            .iter()
+            .map(elves_core::ccs_import::imported_provider_identity)
+            .collect::<HashSet<_>>();
+        let mut existing_ids = relay_profiles
+            .iter()
+            .map(|profile| profile.id.clone())
+            .collect::<Vec<_>>();
 
-    if imported == 0 {
-        let payload = settings_payload_value().unwrap_or_else(|(_, payload)| payload);
-        return ok("没有需要新增的 cc-switch 渠道。", payload);
-    }
-
-    // 仅合并更新渠道列表，保留磁盘既有的 harness 配置与未知顶层字段。
-    match store.update(json!({ "relayProfiles": settings.relay_profiles })) {
-        Ok(_) => match settings_payload_value() {
-            Ok(payload) => ok(&format!("已导入 {imported} 个 cc-switch 渠道。"), payload),
-            Err((error, payload)) => {
-                failed(&format!("导入后重新读取设置失败：{error}"), payload)
+        for provider in &providers {
+            let identity = elves_core::ccs_import::provider_identity_from_ccs(provider);
+            if existing_identities.contains(&identity) {
+                continue;
             }
-        },
-        Err(error) => {
-            let fallback = settings_payload_value().unwrap_or_else(|(_, payload)| payload);
-            failed(&format!("保存导入的渠道失败：{error:#}"), fallback)
+            let profile = elves_core::ccs_import::relay_profile_from_ccs(provider, &existing_ids);
+            existing_ids.push(profile.id.clone());
+            existing_identities.insert(identity);
+            relay_profiles.push(profile);
+            imported += 1;
         }
+
+        if imported == 0 {
+            return Ok(None);
+        }
+        // 仅合并更新渠道列表，保留磁盘既有的 harness 配置与未知顶层字段。
+        Ok(Some(json!({ "relayProfiles": relay_profiles })))
+    });
+
+    match outcome {
+        Ok(snapshot) => {
+            let message = if imported == 0 {
+                "没有需要新增的 cc-switch 渠道。".to_string()
+            } else {
+                format!("已导入 {imported} 个 cc-switch 渠道。")
+            };
+            Ok(ok(&message, payload_from_snapshot(&store, snapshot)))
+        }
+        Err(error) if error.is::<SettingsRevisionConflict>() => Err(error.to_string()),
+        Err(error) => Ok(failed(
+            &format!("保存导入的渠道失败：{error:#}"),
+            unavailable_settings_payload(&store),
+        )),
     }
 }
 
@@ -474,7 +509,7 @@ fn log_local_proxy_status_change(event: &str, detail: Value) {
     }
 }
 
-pub async fn local_proxy_status() -> CommandResult<LocalProxyStatusPayload> {
+pub async fn local_proxy_status(include_summary: bool) -> CommandResult<LocalProxyStatusPayload> {
     let (settings, settings_load_error) = match SettingsStore::default().load() {
         Ok(settings) => (settings, None),
         Err(error) => {
@@ -491,7 +526,8 @@ pub async fn local_proxy_status() -> CommandResult<LocalProxyStatusPayload> {
     let active_single = settings.active_single_relay_profile();
     let enabled = settings.active_relay_uses_protocol_proxy();
     let port = elves_core::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT;
-    let listening = elves_core::ports::loopback_listener_is_running(port).await;
+    // 状态查询走单次端口探测，避免代理未监听时固定空等 200ms 重试窗口。
+    let listening = elves_core::ports::loopback_listener_is_running_once(port).await;
     let startup_enabled = settings.local_proxy_startup_enabled;
     let lan_listening = listening && elves_core::local_proxy_service::lan_listening();
     let lan_addresses = if lan_listening {
@@ -503,13 +539,20 @@ pub async fn local_proxy_status() -> CommandResult<LocalProxyStatusPayload> {
         Vec::new()
     };
 
-    let summaries = tokio::task::spawn_blocking(|| elves_core::proxy_log::read_summaries(200))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    let latest_request_at_ms = summaries.first().map(|entry| entry.timestamp_ms);
-    let recent_count = summaries.len();
+    // 仅在本地代理页（需要展示最近请求时间）时扫描摘要；默认渠道管理页首屏跳过 200 条日志读盘。
+    let (latest_request_at_ms, recent_count) = if include_summary {
+        let summaries = tokio::task::spawn_blocking(|| elves_core::proxy_log::read_summaries(200))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        (
+            summaries.first().map(|entry| entry.timestamp_ms),
+            summaries.len(),
+        )
+    } else {
+        (None, 0)
+    };
 
     let (active_target_type, active_relay_id, active_relay_name, upstream_base_url) =
         if let Some(ref agg) = active_aggregate {

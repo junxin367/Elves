@@ -5,6 +5,8 @@ import { button, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { MOTION_ENTER_FALLBACK_MS, waitForMotionEnd } from "../ui/motion.js";
 import { closePopup, openPopup, togglePopup } from "../ui/popup.js";
+import { recordDiagnostic } from "../diagnostics.js";
+import { loadDeferredModule } from "../core/lazy-page.js";
 import { session } from "../core/state.js";
 import { isAndroidContainer } from "../platform.js";
 import {
@@ -12,7 +14,6 @@ import {
   closeAllApprovalDeckOverlays,
   restoreAllComposerFocusApprovalDecks,
 } from "./approval-deck.js";
-import { mountDesktopUpdateControl } from "./desktop-update.js";
 
 export const mainNavigationItems = Object.freeze([
   { id: "conversation", label: "会话", icon: "chat" },
@@ -297,10 +298,63 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   mobileMedia.addEventListener("change", syncMobileNavigation);
   syncMobileNavigation();
   // 用户要求（2026-12-07）：仅 PC 独立客户端主工作区（排除独立会话窗口）在左侧主导航「设置」按钮正上方提供无弹窗直触自动更新入口。
+  // 按需动态加载 desktop-update.js，网页端、手机端与独立会话窗口不加载此模块。
   const isSessionWindow = typeof document !== "undefined" && document.documentElement?.dataset?.sessionWindow === "true";
-  const disposeDesktopUpdate = desktopHost && !isSessionWindow
-    ? mountDesktopUpdateControl({ container: settingsArea, beforeNode: settings })
-    : () => {};
+  let desktopUpdateDisposed = false;
+  let desktopUpdateUnmount = null;
+  let desktopUpdateRetryTimer = null;
+  let desktopUpdateRetryIndex = 0;
+  const desktopUpdateRetryDelays = [3000, 8000];
+  let onDesktopUpdateFallback = null;
+  const loadDesktopUpdateControl = () => {
+    if (desktopUpdateDisposed || desktopUpdateUnmount) return;
+    void loadDeferredModule(
+      "desktop-update",
+      retry => (retry ? import(`./desktop-update.js?retry=${retry}`) : import("./desktop-update.js")),
+      { preloadDeps: ["/features/desktop-update.js"] }
+    ).then(mod => {
+      if (desktopUpdateDisposed || desktopUpdateUnmount) return;
+      if (desktopUpdateRetryTimer !== null) {
+        clearTimeout(desktopUpdateRetryTimer);
+        desktopUpdateRetryTimer = null;
+      }
+      if (onDesktopUpdateFallback && typeof window !== "undefined") {
+        window.removeEventListener("elves:desktop-update", onDesktopUpdateFallback);
+        onDesktopUpdateFallback = null;
+      }
+      desktopUpdateUnmount = mod.mountDesktopUpdateControl({ container: settingsArea, beforeNode: settings });
+    }).catch(error => {
+      if (desktopUpdateDisposed || desktopUpdateUnmount) return;
+      recordDiagnostic("desktop-update.load-failed", { error: error?.message || "load_failed" });
+      if (desktopUpdateRetryIndex < desktopUpdateRetryDelays.length && desktopUpdateRetryTimer === null) {
+        const delay = desktopUpdateRetryDelays[desktopUpdateRetryIndex++];
+        desktopUpdateRetryTimer = setTimeout(() => {
+          desktopUpdateRetryTimer = null;
+          loadDesktopUpdateControl();
+        }, delay);
+      }
+    });
+  };
+  if (desktopHost && !isSessionWindow) {
+    if (typeof window !== "undefined") {
+      onDesktopUpdateFallback = () => loadDesktopUpdateControl();
+      window.addEventListener("elves:desktop-update", onDesktopUpdateFallback);
+    }
+    loadDesktopUpdateControl();
+  }
+  const disposeDesktopUpdate = () => {
+    desktopUpdateDisposed = true;
+    if (desktopUpdateRetryTimer !== null) {
+      clearTimeout(desktopUpdateRetryTimer);
+      desktopUpdateRetryTimer = null;
+    }
+    if (onDesktopUpdateFallback && typeof window !== "undefined") {
+      window.removeEventListener("elves:desktop-update", onDesktopUpdateFallback);
+      onDesktopUpdateFallback = null;
+    }
+    desktopUpdateUnmount?.();
+    desktopUpdateUnmount = null;
+  };
   chooseNavigation = choose;
   navigation.append(pages, settingsArea);
   workspace.before(shell);

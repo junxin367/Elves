@@ -204,9 +204,11 @@ struct Conversation {
     turns: Turns,
     #[serde(default)]
     shared: bool,
-    // 最后一轮的状态；共享会话的正文移到侧文件后，独立服务判断“是否仍有执行中会话”只能读主存档里的这个字段。
+    // 最后一轮的状态与结果摘要；正文移到侧文件并按需懒加载后，侧栏展示和启动判断直接读取这两个轻量字段，不唤醒冷会话读盘。
     #[serde(default)]
     last_turn_status: String,
+    #[serde(default)]
+    last_turn_outcome: Value,
     #[serde(default)]
     native_status: Value,
     // 用户要求重连与首次读取仍显示原生最后请求用量；旧存档缺字段时保持未知，不填固定容量。
@@ -428,11 +430,13 @@ impl Conversation {
                 || self.native_status["tempo"] == "blocked"
                     && self
                         .turns
-                        .last()
+                        .loaded_slice()
+                        .and_then(|turns| turns.last())
                         .is_some_and(|t| t["status"] == "inProgress");
         }
         self.turns
-            .last()
+            .loaded_slice()
+            .and_then(|turns| turns.last())
             .is_some_and(|t| t["status"] == "inProgress")
     }
 
@@ -488,7 +492,18 @@ impl Conversation {
         };
         // 用户要求三端会话列表状态图标一致（标题区已按 UI-001 去除状态图标）：从持久化末轮投影 lastTurnOutcome 与 priority.attentionState，
         // 使执行失败/触发流量限制在刷新侧栏或重启服务后仍持续显示红三角，新轮次开始后自动清除。
-        let last_turn_outcome = crate::service_history::latest_turn_outcome(&self.turns, active);
+        // 已加载正文的会话实时计算；未加载的冷会话直接复用持久化摘要，不因侧栏渲染触发全量侧文件读盘。
+        let last_turn_outcome = if let Some(loaded) = self.turns.loaded_slice() {
+            crate::service_history::latest_turn_outcome(loaded, active)
+        } else if active {
+            Value::Null
+        } else if !self.last_turn_outcome.is_null() {
+            self.last_turn_outcome.clone()
+        } else if self.last_turn_status == "failed" {
+            json!({"status": "failed", "kind": "failed", "error": Value::Null})
+        } else {
+            Value::Null
+        };
         let failed = crate::service_history::turn_outcome_is_failed(&last_turn_outcome);
         let priority = json!({
             "status": status,
@@ -848,6 +863,8 @@ pub(super) struct Claude {
     flush_scheduled: AtomicBool,
     // 最近一次合并落盘的耗时（毫秒），用来按存档体量放宽下一次的间隔。
     flush_cost_ms: AtomicU64,
+    // 侧栏外部占用短 TTL 缓存代次：释放占用后递增令旧占用快照立即失效。
+    occupancy_cache_epoch: AtomicU64,
 }
 
 // 用户要求缩短操作等待：来自原生快照的内容（正文、状态、用量）可由原生日志重建，不必每次快照都写盘；
@@ -900,7 +917,7 @@ impl Claude {
                 conversation.backend == "claude" && Self::owns_id(&conversation.id),
                 "Claude 会话类型或身份无效，未改写记录"
             );
-            if conversation.resumed && conversation.turns.is_empty() {
+            if conversation.resumed && !conversation.turns.has_any_content() {
                 history_baseline_pending.insert(conversation.id.clone());
             }
             conversation.remote_queue.recover();
@@ -910,6 +927,7 @@ impl Claude {
                     .unwrap_or_default(),
             );
             if !conversation.shared
+                && conversation.turns.is_loaded()
                 && let Some(turn) = conversation.turns.untracked().last_mut()
                 && turn["status"] == "inProgress"
             {
@@ -929,6 +947,7 @@ impl Claude {
             writer: store::Writer::default(),
             flush_scheduled: AtomicBool::new(false),
             flush_cost_ms: AtomicU64::new(0),
+            occupancy_cache_epoch: AtomicU64::new(0),
             directory: directory.to_owned(),
             deletions,
             discovery: Mutex::new(HashMap::new()),
@@ -1214,8 +1233,45 @@ impl Claude {
         });
     }
 
-    pub fn set_reconnect_enabled(&self, enabled: bool) {
-        self.reconnect_enabled.store(enabled, Ordering::Release);
+    pub(super) fn invalidate_occupancy_cache(&self) {
+        self.occupancy_cache_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 返回当前 Claude 侧栏轻量版本指纹（对影响侧栏展示的全部轻量元数据字段求 FNV-1a 64 位哈希），
+    /// 供后台异步发现准确检测任意会话（含非最新会话及标题/模型/状态/项目变化）是否需要广播 `remote/sidebarChanged`。
+    pub(crate) fn sidebar_revision_fingerprint(&self) -> u64 {
+        fn mix_bytes(state: &mut u64, bytes: &[u8]) {
+            for &b in bytes {
+                *state ^= b as u64;
+                *state = state.wrapping_mul(0x1000_0000_01b3);
+            }
+            *state ^= 0xff;
+            *state = state.wrapping_mul(0x1000_0000_01b3);
+        }
+        let snapshot = self.saved.read_snapshot();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        mix_bytes(&mut hash, &(snapshot.len() as u64).to_le_bytes());
+        for c in snapshot.values() {
+            mix_bytes(&mut hash, c.id.as_bytes());
+            mix_bytes(&mut hash, &c.updated_at.to_le_bytes());
+            mix_bytes(&mut hash, c.title.as_bytes());
+            mix_bytes(&mut hash, c.native_title.as_bytes());
+            mix_bytes(&mut hash, c.cwd.as_bytes());
+            mix_bytes(&mut hash, c.model.as_bytes());
+            mix_bytes(&mut hash, c.effort.as_bytes());
+            mix_bytes(&mut hash, c.last_turn_status.as_bytes());
+            mix_bytes(
+                &mut hash,
+                &[c.shared as u8, c.deleted as u8, c.pinned as u8, c.unread as u8],
+            );
+            mix_bytes(&mut hash, c.project_id.to_string().as_bytes());
+            mix_bytes(&mut hash, c.native_status.to_string().as_bytes());
+        }
+        hash
+    }
+
+    pub fn set_reconnect_enabled(&self, enabled: bool) -> bool {
+        self.reconnect_enabled.swap(enabled, Ordering::AcqRel)
     }
 
     fn accepting(&self) -> bool {
@@ -1264,22 +1320,26 @@ impl Claude {
         json!({"complete":true,"pending":[],"lastReport":Value::Null})
     }
 
-    /// 内存观测用的规模统计（见 memory_report.rs）：只读已提交快照，不阻塞写入、不复制正文。
+    /// 内存观测用的规模统计（见 memory_report.rs）：只读已提交快照且仅统计已驻留内存的正文，
+    /// 绝不唤醒未加载的冷会话读盘。
     pub(crate) async fn memory_stats(&self) -> Value {
         let conversations = self.saved.read_snapshot();
-        let (mut shared, mut deleted, mut turns, mut items) = (0usize, 0usize, 0usize, 0usize);
+        let (mut shared, mut deleted, mut loaded_conversations, mut turns, mut items) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
         for conversation in conversations.values() {
             shared += usize::from(conversation.shared);
             deleted += usize::from(conversation.deleted);
-            turns += conversation.turns.len();
-            items += conversation
-                .turns
-                .iter()
-                .map(|turn| turn["items"].as_array().map_or(0, Vec::len))
-                .sum::<usize>();
+            if let Some(loaded) = conversation.turns.loaded_slice() {
+                loaded_conversations += 1;
+                turns += loaded.len();
+                items += loaded
+                    .iter()
+                    .map(|turn| turn["items"].as_array().map_or(0, Vec::len))
+                    .sum::<usize>();
+            }
         }
-        json!({"conversations":conversations.len(),"shared":shared,"deleted":deleted,
-            "turns":turns,"turnItems":items})
+        json!({"conversations":conversations.len(),"loadedTurnsConversations":loaded_conversations,
+            "shared":shared,"deleted":deleted,"turns":turns,"turnItems":items})
     }
 
     async fn shutdown_process(&self, process: &Arc<Process>) -> anyhow::Result<Value> {
@@ -1911,6 +1971,7 @@ impl Claude {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if self.holders(&c, false).await?.is_empty() {
+                self.invalidate_occupancy_cache();
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -1980,6 +2041,7 @@ impl Claude {
             native_history_head: String::new(),
             spent_requests: BTreeMap::new(),
             compaction_model_restore: None,
+            last_turn_outcome: Value::Null,
         };
         if config.is_local() {
             // 本机 Windows Claude 不依赖 WSL / Python：使用进程内 Rust 原生发现与历史读取器复用同一控制信道。

@@ -26,7 +26,15 @@ const deferredResourcePaths = new Set([
   "/markdown-renderer.js", "/vendor/marked.esm.js", "/vendor/dompurify.esm.js",
   "/vendor/mermaid.esm.js", "/manifest.webmanifest",
   "/icons/elves-pwa-192.png", "/icons/elves-pwa-512.png", "/icons/elves-apple-touch-icon.png",
-  "/icons/elves-login-logo.png"
+  "/icons/elves-login-logo.png",
+  "/features/appearance/dialog.js", "/features/scheduled-tasks.js", "/features/remote-access.js",
+  "/features/desktop-update.js", "/features/composer/prompt-optimization.js",
+  "/features/settings/remote-settings.js", "/features/settings/instance-api-settings.js",
+  "/features/settings/instance-settings.js", "/features/settings/extension-matrix-model.js",
+  "/features/settings/mcp-header-model.js", "/features/settings/mcp-modals.js",
+  "/features/settings/mcp-settings.js", "/features/settings/skills-header-model.js",
+  "/features/settings/skills-modals.js", "/features/settings/skills-settings.js",
+  "/ui/checkbox.js"
 ]);
 const criticalResourceOrder = [
   "/", "/style.css", "/platform.js", "/pwa.js", "/markdown.js", "/app.js",

@@ -176,7 +176,7 @@ pub async fn ensure_service_process_for_settings(
     }
     let state_dir = crate::paths::default_app_state_dir();
     if service_lock_is_held(&state_dir)
-        || crate::ports::loopback_listener_is_running(
+        || crate::ports::loopback_listener_is_running_once(
             crate::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT,
         )
         .await

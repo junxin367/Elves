@@ -23,6 +23,7 @@ import { setSelectOptions } from "../ui/select.js";
 import {
   closeComposerMenus, loadModels, mutate, renderSidebar, requireAuthentication, updateComposer
 } from "../core/actions.js";
+import { SETTINGS_PAGE_PRELOAD_DEPS, mountLazyPage } from "../core/lazy-page.js";
 import { handleOverlayEscape } from "../core/overlay-coordinator.js";
 import {
   disposeAllConversationPanes, getMainConversationPane, notifyAllPanesWorkspaceVisibility
@@ -31,9 +32,6 @@ import { app, connected, nativeConnectionVersion, session, setSession, sidebar }
 import { api } from "./api.js";
 import { disposeMainNavigation, mountMainNavigation } from "./main-navigation.js";
 import { appearance } from "./appearance/theme.js";
-import { mountSettingsPage } from "./appearance/dialog.js";
-import { mountRemoteAccessPage } from "./remote-access.js";
-import { mountScheduledTasksPage } from "./scheduled-tasks.js";
 import { cancelAllQuestionAutoAdvance } from "./approval-deck.js";
 import { setApprovalSignature } from "./approval-state.js";
 import { fitClaudeUsageTip, resetClaudeUsage, syncClaudeUsage } from "./composer/claude-usage.js";
@@ -294,6 +292,18 @@ export function shell() {
       sidebarContent.style.setProperty("--sidebar-scrollbar-width", next);
     }
   };
+  let sidebarScrollbarFrame = null;
+  const scheduleSidebarScrollbarWidth = () => {
+    if (typeof requestAnimationFrame !== "function") {
+      syncSidebarScrollbarWidth();
+      return;
+    }
+    if (sidebarScrollbarFrame !== null) return;
+    sidebarScrollbarFrame = requestAnimationFrame(() => {
+      sidebarScrollbarFrame = null;
+      syncSidebarScrollbarWidth();
+    });
+  };
   const syncSidebarLayout = () => {
     const compact = compactSidebarMedia.matches;
     const mobileOverlay = typeof sessionTools !== "undefined" && sessionTools?.hasMobileOverlay?.() === true;
@@ -318,7 +328,8 @@ export function shell() {
     toggle.setAttribute("aria-expanded", String(open));
     toggle.setAttribute("aria-label", label);
     toggle.title = label;
-    syncSidebarScrollbarWidth();
+    // 延后到下一动画帧测量滚动条宽度，避免写完 sidebar-collapsed 立刻读 offsetWidth 触发同步强制回流。
+    scheduleSidebarScrollbarWidth();
   };
   const focusSidebarControl = () => (compactSidebarMedia.matches && sidebarIsOpen()
     ? sidebarPanel.querySelector("button:not(:disabled)") : $("#open-sidebar"))?.focus({ preventScroll: true });
@@ -581,9 +592,27 @@ export function shell() {
       // 切离或切回主会话页时同步刷新侧栏状态优先焦点保位与切离缓冲计时。
       if (sidebar) renderSidebar();
     },
-    openSettings: mountSettingsPage,
-    openScheduledTasks: mountScheduledTasksPage,
-    openRemoteAccess: mountRemoteAccessPage,
+    openSettings: (screen, options) => mountLazyPage(
+      screen,
+      "settings",
+      retry => (retry ? import(`./appearance/dialog.js?retry=${retry}`) : import("./appearance/dialog.js")),
+      (mod, target) => mod.mountSettingsPage(target, options),
+      { loadingText: "正在加载设置…", onBack: options?.onBack, preloadDeps: SETTINGS_PAGE_PRELOAD_DEPS }
+    ),
+    openScheduledTasks: (screen, options) => mountLazyPage(
+      screen,
+      "scheduled-tasks",
+      retry => (retry ? import(`./scheduled-tasks.js?retry=${retry}`) : import("./scheduled-tasks.js")),
+      (mod, target) => mod.mountScheduledTasksPage(target, options),
+      { loadingText: "正在加载定时任务…", onBack: options?.onBack, preloadDeps: ["/features/scheduled-tasks.js"] }
+    ),
+    openRemoteAccess: (screen, options) => mountLazyPage(
+      screen,
+      "remote-access",
+      retry => (retry ? import(`./remote-access.js?retry=${retry}`) : import("./remote-access.js")),
+      (mod, target) => mod.mountRemoteAccessPage(target, options),
+      { loadingText: "正在加载远程会话…", onBack: options?.onBack, preloadDeps: ["/features/remote-access.js"] }
+    ),
     logout
   });
   $("#connection-state").onclick = refreshConnectionFromIndicator;

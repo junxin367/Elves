@@ -86,10 +86,10 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB,
     }).catch(error => { opening = null; throw error; });
     return opening;
   }
-  async function transaction(work) {
+  async function transaction(work, mode = "readwrite") {
     const db = await open();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(["records", "images", "meta"], "readwrite");
+      const tx = db.transaction(["records", "images", "meta"], mode);
       let result, failure;
       tx.oncomplete = () => resolve(result);
       tx.onerror = () => reject(failure || tx.error || new Error("本地恢复存储写入失败。"));
@@ -102,7 +102,7 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB,
     if (!scope || owner !== scope) throw Object.assign(
       new Error("授权已更换，不能保存到旧授权的恢复存储。"), { name: "RecoveryAuthorizationError" });
   }
-  function ownedTransaction(scope, work) {
+  function ownedTransaction(scope, work, mode = "readwrite") {
     return transaction((tx, done, fail) => {
       const read = tx.objectStore("meta").get("owner");
       read.onsuccess = () => {
@@ -113,7 +113,7 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB,
           work(tx, done, fail);
         } catch (error) { fail(error); }
       };
-    });
+    }, mode);
   }
   function pack(value, images, added) {
     if (typeof value === "string" && /^data:image\/(?:png|jpeg|webp|gif);base64,/iu.test(value)) {
@@ -180,10 +180,11 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB,
   }
   return {
     observe() {
+      // 只读检查当前 owner 与代次，使用 readonly 事务避免与其他页面写锁竞争。
       return enqueue(() => transaction((tx, done) => {
         const meta = tx.objectStore("meta"), currentOwner = meta.get("owner"), generation = meta.get("generation");
         generation.onsuccess = () => done({ owner: currentOwner.result ?? null, generation: generation.result ?? null });
-      }));
+      }, "readonly"));
     },
     activate(scope, { replace = true, expected = null } = {}) {
       return enqueue(() => transaction((tx, done, fail) => {
@@ -225,9 +226,32 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB,
             }
             done({ records: matches, images });
           };
-        });
+        }, "readonly");
         return Promise.all(snapshot.records.map(async record =>
           ({ id: record.id, value: await unpack(record.value, snapshot.images) })));
+      });
+    },
+    // 单次 readonly 事务一次性扫描 records 表并按 kind 批量分组，消除冷启动 5 次串行 readwrite 全表扫描。
+    listMany(scope, kinds) {
+      const targetKinds = new Set(kinds);
+      return enqueue(async () => {
+        assertOwner(scope);
+        const snapshot = await ownedTransaction(scope, (tx, done) => {
+          const records = tx.objectStore("records").getAll(), images = new Map();
+          records.onsuccess = () => {
+            const matches = records.result.filter(record => targetKinds.has(record.kind));
+            for (const id of new Set(matches.flatMap(record => record.images.map(([id]) => id)))) {
+              const read = tx.objectStore("images").get(id);
+              read.onsuccess = () => images.set(id, read.result);
+            }
+            done({ records: matches, images });
+          };
+        }, "readonly");
+        const grouped = Object.fromEntries(kinds.map(kind => [kind, []]));
+        await Promise.all(snapshot.records.map(async record => {
+          grouped[record.kind]?.push({ id: record.id, value: await unpack(record.value, snapshot.images) });
+        }));
+        return kinds.map(kind => grouped[kind]);
       });
     },
     clear(expectedScope = owner) {

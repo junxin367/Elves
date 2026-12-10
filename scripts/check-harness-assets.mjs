@@ -273,6 +273,94 @@ for (const file of preloads) {
   if (!closure.has(file)) errors.push(`index.html 预加载了入口不再静态依赖的模块：/${file}`);
 }
 
+// 校验延迟按需模块依赖闭包：
+// 1. 设置页等 5 个动态入口的“非首屏静态依赖闭包”必须与 core/lazy-page.js 的 preloadDeps 及 sw.js deferredResourcePaths 严格对齐；
+// 2. 防止后续向延迟子模块新增静态 import 后漏配预检或 SW 列表，导致离线/弱网下首次进入污染 ES Module Map。
+{
+  const deferredEntries = [
+    { entry: "features/appearance/dialog.js", preloadConst: "SETTINGS_PAGE_PRELOAD_DEPS" },
+    { entry: "features/scheduled-tasks.js", preloadConst: null },
+    { entry: "features/remote-access.js", preloadConst: null },
+    { entry: "features/composer/prompt-optimization.js", preloadConst: null },
+    { entry: "features/desktop-update.js", preloadConst: null },
+  ];
+  const deferredClosureOf = entry => {
+    const visited = new Set();
+    (function walk(file) {
+      if (visited.has(file) || closure.has(file) || !sources.has(file)) return;
+      visited.add(file);
+      for (const specifier of localImports(sources.get(file), { dynamic: false })) {
+        walk(posix.normalize(posix.join(posix.dirname(file), specifier)));
+      }
+    })(entry);
+    return new Set([...visited].map(file => `/${file}`));
+  };
+  const lazyPageSource = sources.get("core/lazy-page.js") || "";
+  const settingsDepsMatch = lazyPageSource.match(
+    /export const SETTINGS_PAGE_PRELOAD_DEPS = Object\.freeze\(\[([\s\S]*?)\]\);/
+  );
+  if (!settingsDepsMatch) {
+    errors.push("assets/harness/core/lazy-page.js: 未找到 SETTINGS_PAGE_PRELOAD_DEPS 声明，无法校验设置页延迟依赖闭包");
+  }
+  const declaredSettingsDeps = settingsDepsMatch
+    ? new Set([...settingsDepsMatch[1].matchAll(/"(\/[^"]+)"/g)].map(m => m[1]))
+    : new Set();
+
+  const swSource = sources.get("sw.js") || "";
+  const swDeferredMatch = swSource.match(/const deferredResourcePaths = new Set\(\[([\s\S]*?)\]\);/);
+  if (!swDeferredMatch) {
+    errors.push("assets/harness/sw.js: 未找到 deferredResourcePaths 声明，无法校验延迟资源集合");
+  }
+  const swDeferredPaths = swDeferredMatch
+    ? new Set([...swDeferredMatch[1].matchAll(/"(\/[^"]+)"/g)].map(m => m[1]))
+    : new Set();
+
+  const allDeferredModulePaths = new Set();
+  for (const { entry, preloadConst } of deferredEntries) {
+    if (closure.has(entry)) {
+      errors.push(`assets/harness/${entry}: 延迟入口被 app.js 静态导入，破坏首屏按需拆分`);
+      continue;
+    }
+    const deps = deferredClosureOf(entry);
+    for (const path of deps) allDeferredModulePaths.add(path);
+    if (preloadConst === "SETTINGS_PAGE_PRELOAD_DEPS" && settingsDepsMatch) {
+      for (const path of [...deps].sort()) {
+        if (!declaredSettingsDeps.has(path)) {
+          errors.push(`assets/harness/core/lazy-page.js: SETTINGS_PAGE_PRELOAD_DEPS 缺少设置页延迟依赖 ${path}`);
+        }
+      }
+      for (const path of [...declaredSettingsDeps].sort()) {
+        if (!deps.has(path)) {
+          errors.push(`assets/harness/core/lazy-page.js: SETTINGS_PAGE_PRELOAD_DEPS 包含设置页不再独占依赖的陈旧条目 ${path}`);
+        }
+      }
+    } else if (!preloadConst) {
+      // 其余 4 个延迟入口当前无额外独占子模块；若未来新增独占静态依赖，须同步补充 preloadDeps 并在门禁登记。
+      const extra = [...deps].filter(path => path !== `/${entry}`).sort();
+      if (extra.length) {
+        errors.push(`assets/harness/${entry}: 新增独占延迟依赖 ${extra.join("、")}，请为其 loadDeferredModule/mountLazyPage 调用补充 preloadDeps 并在 check-harness-assets.mjs 登记`);
+      }
+    }
+  }
+  if (swDeferredMatch) {
+    for (const path of [...allDeferredModulePaths].sort()) {
+      if (!swDeferredPaths.has(path)) {
+        errors.push(`assets/harness/sw.js: deferredResourcePaths 缺少延迟模块 ${path}`);
+      }
+    }
+    for (const path of [...swDeferredPaths].sort()) {
+      const rel = path.slice(1);
+      if (closure.has(rel)) {
+        errors.push(`assets/harness/sw.js: deferredResourcePaths 包含已被 app.js 静态导入的模块 ${path}`);
+      }
+      if ((path.startsWith("/features/") || path.startsWith("/ui/") || path.startsWith("/core/"))
+          && !allDeferredModulePaths.has(path)) {
+        errors.push(`assets/harness/sw.js: deferredResourcePaths 包含不再由延迟入口独占的陈旧模块 ${path}`);
+      }
+    }
+  }
+}
+
 // 校验内置主题目录 assets/harness/themes/：清单与各主题 JSON 必须符合统一主题文件协议，且无缺失或未登记的孤立文件。
 {
   const themeDir = resolve(assetRoot, "themes");

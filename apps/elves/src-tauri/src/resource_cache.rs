@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, RwLock,
@@ -17,15 +18,9 @@ const MAX_FILE: usize = 12 * 1024 * 1024;
 const MAX_TOTAL: u64 = 32 * 1024 * 1024;
 const MAX_MANIFEST: usize = 1024 * 1024;
 const BUILTIN: &str = "builtin";
-// 内置回退沿用服务端公开页面的 CSP，保留双线路媒体与请求白名单；须与 crates/elves-harness/src/lib.rs 的安全响应头同步核对。
-const DEFAULT_HEADERS: &str = concat!(
-    "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n",
-    "Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; ",
-    "img-src 'self' data: https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
-    "media-src 'self' https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
-    "connect-src 'self' https://*.ngrok-free.app wss://*.ngrok-free.app https://*.ngrok-free.dev wss://*.ngrok-free.dev https://*.ngrok.app wss://*.ngrok.app https://*.ngrok.dev wss://*.ngrok.dev https://*.ngrok.io wss://*.ngrok.io https://*.shares.zrok.io wss://*.shares.zrok.io; ",
-    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n"
-);
+// 内置回退直接引用 elves_assets 单一真相源，与 crates/elves-harness/src/http_api.rs 严格同源，
+// 避免首启 builtin 快照在后台核对时因 header 字符串格式漂移误触发无意义落盘。
+const DEFAULT_HEADERS: &str = elves_assets::DEFAULT_SECURITY_HEADERS_RAW;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,33 +133,108 @@ impl Manifest {
     }
 }
 
+/// 零拷贝静态内嵌资源或磁盘/网络下载的堆拥有字节，避免桌面端启动时把 11+ MiB 内嵌网页全量拷贝到堆上。
+#[derive(Clone, Debug)]
+pub enum CachedBytes {
+    Static(&'static [u8]),
+    Owned(Arc<[u8]>),
+}
+
+impl CachedBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(slice) => slice,
+            Self::Owned(arc) => arc.as_ref(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+impl Deref for CachedBytes {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for CachedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl From<&'static [u8]> for CachedBytes {
+    fn from(value: &'static [u8]) -> Self {
+        Self::Static(value)
+    }
+}
+
+impl From<Arc<[u8]>> for CachedBytes {
+    fn from(value: Arc<[u8]>) -> Self {
+        Self::Owned(value)
+    }
+}
+
+impl From<Vec<u8>> for CachedBytes {
+    fn from(value: Vec<u8>) -> Self {
+        Self::Owned(Arc::from(value))
+    }
+}
+
+fn build_entry_index(files: &[Resource]) -> HashMap<String, usize> {
+    files
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.path.clone(), index))
+        .collect()
+}
+
 #[derive(Clone)]
 struct Snapshot {
     manifest: Arc<Manifest>,
-    files: BTreeMap<String, Arc<[u8]>>,
+    files: HashMap<String, CachedBytes>,
+    entry_index: Arc<HashMap<String, usize>>,
     headers: String,
 }
 
 impl Snapshot {
-    fn matches(&self, resource: &Resource) -> Option<Arc<[u8]>> {
-        self.manifest
-            .files
-            .iter()
-            .find(|entry| *entry == resource)?;
+    fn new(manifest: Manifest, files: HashMap<String, CachedBytes>, headers: String) -> Self {
+        let entry_index = Arc::new(build_entry_index(&manifest.files));
+        Self {
+            manifest: Arc::new(manifest),
+            files,
+            entry_index,
+            headers,
+        }
+    }
+    fn matches(&self, resource: &Resource) -> Option<CachedBytes> {
+        let &index = self.entry_index.get(&resource.path)?;
+        if self.manifest.files.get(index) != Some(resource) {
+            return None;
+        }
         self.files.get(&resource.path).cloned()
     }
     fn bundled() -> Self {
-        let mut files = BTreeMap::new();
-        // 与 Harness 共用同一内嵌资源表，避免网页改动在两个大型 crate 中重复编译。
-        let entries: Vec<_> = elves_assets::web_assets()
+        // 与 Harness 共用同一内嵌资源表，直接复用 elves-assets 编译期预计算的 SHA-256 与清单摘要，
+        // 零堆拷贝、零启动期全量 SHA-256 计算。
+        let mut files = HashMap::with_capacity(elves_assets::web_asset_entries().len());
+        let mut entry_index = HashMap::with_capacity(elves_assets::web_asset_entries().len());
+        let entries: Vec<_> = elves_assets::web_asset_entries()
             .iter()
-            .map(|&(path, mime, bytes)| {
-                files.insert(path.to_owned(), Arc::from(bytes));
+            .enumerate()
+            .map(|(idx, entry)| {
+                files.insert(entry.path.to_owned(), CachedBytes::Static(entry.bytes));
+                entry_index.insert(entry.path.to_owned(), idx);
                 Resource {
-                    path: path.into(),
-                    content_type: mime.into(),
-                    size: bytes.len() as u64,
-                    sha256: hex(bytes),
+                    path: entry.path.into(),
+                    content_type: entry.content_type.into(),
+                    size: entry.bytes.len() as u64,
+                    sha256: entry.sha256.into(),
                 }
             })
             .collect();
@@ -172,13 +242,15 @@ impl Snapshot {
             schema_version: 1,
             min_shell_version: 1,
             revision: elves_assets::resource_revision(),
-            version: manifest_version(&entries),
+            version: elves_assets::web_assets_manifest_version().into(),
             files: entries,
         };
+        #[cfg(debug_assertions)]
         manifest.validate().expect("invalid built-in web resources");
         Self {
             manifest: Arc::new(manifest),
             files,
+            entry_index: Arc::new(entry_index),
             headers: DEFAULT_HEADERS.into(),
         }
     }
@@ -186,6 +258,7 @@ impl Snapshot {
         Arc::new(Self {
             manifest: self.manifest.clone(),
             files: self.files.clone(),
+            entry_index: self.entry_index.clone(),
             headers: headers.into(),
         })
     }
@@ -209,7 +282,7 @@ struct Session {
 }
 
 pub struct CachedResponse {
-    pub bytes: Arc<[u8]>,
+    pub bytes: CachedBytes,
     pub headers: String,
 }
 
@@ -295,12 +368,7 @@ fn desktop_workspace_headers(headers: &str) -> String {
 
 fn response_headers(response: &reqwest::Response) -> String {
     let mut headers = String::new();
-    for name in [
-        "content-security-policy",
-        "x-frame-options",
-        "x-content-type-options",
-        "referrer-policy",
-    ] {
+    for &(name, _) in elves_assets::DEFAULT_SECURITY_HEADERS {
         if let Some(value) = response
             .headers()
             .get(name)
@@ -322,7 +390,7 @@ async fn request(
     url: Url,
     limit: usize,
 ) -> anyhow::Result<(Vec<u8>, String)> {
-    let mut request = client
+    let request = client
         .get(url)
         .header("skip_zrok_interstitial", "1")
         .header("ngrok-skip-browser-warning", "true")
@@ -506,15 +574,29 @@ impl ResourceCache {
                 .is_none_or(|id| id == BUILTIN || valid_hash(id)))
         .then_some(value)
     }
+    #[cfg(test)]
     fn load(&self, origin: &str, version: &str, headers: &str) -> anyhow::Result<Arc<Snapshot>> {
-        if version == BUILTIN {
+        self.load_with_min_revision(origin, version, headers, None)
+    }
+    fn load_with_min_revision(
+        &self,
+        origin: &str,
+        version: &str,
+        headers: &str,
+        min_revision: Option<u64>,
+    ) -> anyhow::Result<Arc<Snapshot>> {
+        if version == BUILTIN || version == self.builtin.manifest.version {
             return Ok(self.builtin.with_headers(headers));
         }
         ensure!(valid_hash(version), "网页缓存版本无效");
         let root = self.origin_root(origin).join(version);
         let manifest = Manifest::parse(&read_limited(&root.join("manifest.json"), MAX_MANIFEST)?)?;
         ensure!(manifest.version == version, "网页缓存清单身份不匹配");
-        let mut files = BTreeMap::new();
+        // 版本升级后内置资源 revision 已高于磁盘旧缓存时直接跳过读盘与逐文件 SHA-256 校验。
+        if min_revision.is_some_and(|min| manifest.revision < min) {
+            anyhow::bail!("磁盘网页缓存早于当前内置版本");
+        }
+        let mut files = HashMap::with_capacity(manifest.files.len());
         for (position, entry) in manifest.files.iter().enumerate() {
             // 文件使用短序号名，完整 SHA-256 留在清单中校验，避免 Windows 用户目录叠加三层摘要后超长。
             let bytes = read_limited(
@@ -525,13 +607,9 @@ impl ResourceCache {
                 bytes.len() as u64 == entry.size && hex(&bytes) == entry.sha256,
                 "网页缓存内容损坏"
             );
-            files.insert(entry.path.clone(), Arc::from(bytes));
+            files.insert(entry.path.clone(), CachedBytes::from(bytes));
         }
-        Ok(Arc::new(Snapshot {
-            manifest: Arc::new(manifest),
-            files,
-            headers: headers.into(),
-        }))
+        Ok(Arc::new(Snapshot::new(manifest, files, headers.into())))
     }
     pub async fn prepare(
         self: &Arc<Self>,
@@ -546,20 +624,31 @@ impl ResourceCache {
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.busy.store(false, Ordering::SeqCst);
         let mut fresh = None;
-        let (index, snapshot) = if let Some(index) = self.index(&origin) {
-            let cached = self
-                .load(&origin, &index.active, &index.headers)
+        let cache_for_index = self.clone();
+        let origin_for_index = origin.clone();
+        let loaded_from_disk = tokio::task::spawn_blocking(move || {
+            let index = cache_for_index.index(&origin_for_index)?;
+            let min_rev = Some(cache_for_index.builtin.manifest.revision);
+            let cached = cache_for_index
+                .load_with_min_revision(&origin_for_index, &index.active, &index.headers, min_rev)
                 .ok()
                 .or_else(|| {
-                    index
-                        .previous
-                        .as_deref()
-                        .and_then(|id| self.load(&origin, id, &index.headers).ok())
+                    index.previous.as_deref().and_then(|id| {
+                        cache_for_index
+                            .load_with_min_revision(&origin_for_index, id, &index.headers, min_rev)
+                            .ok()
+                    })
                 });
             let snapshot = cached
-                .filter(|value| value.manifest.revision >= self.builtin.manifest.revision)
-                .unwrap_or_else(|| self.builtin.with_headers(&index.headers));
-            (index, snapshot)
+                .filter(|value| value.manifest.revision >= cache_for_index.builtin.manifest.revision)
+                .unwrap_or_else(|| cache_for_index.builtin.with_headers(&index.headers));
+            Some((index, snapshot))
+        })
+        .await
+        .ok()
+        .flatten();
+        let (index, snapshot) = if let Some(pair) = loaded_from_disk {
+            pair
         } else {
             // 首次地址必须经过公开清单验证，不能把输错地址或其他网站伪装成已连接；之后优先本地打开，不重复点连接。
             let fetched = if previously_connected {
@@ -597,8 +686,16 @@ impl ResourceCache {
         });
         let cache = self.clone();
         let url = url.clone();
+        // 本机回环入口已有匹配内置快照且非首次握手获取新清单时，错峰 8 秒再做后台更新检查，避免与冷启动首屏抢 CPU。
+        let defer_initial_update = fresh.is_none() && loopback(&url);
         tokio::spawn(async move {
             let mut first = fresh;
+            if defer_initial_update {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                if cache.epoch.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+            }
             loop {
                 let _ = cache.update(&url, epoch, first.take()).await;
                 tokio::time::sleep(Duration::from_secs(5 * 60)).await;
@@ -656,12 +753,15 @@ impl ResourceCache {
             return Ok(());
         }
         if manifest.version == old.manifest.version {
-            if old.headers != headers || old.manifest.revision < manifest.revision {
-                let snapshot = Arc::new(Snapshot {
-                    manifest: Arc::new(manifest),
-                    files: old.files.clone(),
-                    headers,
-                });
+            let disk_index_needs_builtin_cleanup = manifest.version == self.builtin.manifest.version
+                && self
+                    .index(&origin)
+                    .is_some_and(|index| index.active != BUILTIN);
+            if old.headers != headers
+                || old.manifest.revision < manifest.revision
+                || disk_index_needs_builtin_cleanup
+            {
+                let snapshot = Arc::new(Snapshot::new(manifest, old.files.clone(), headers));
                 self.persist(&origin, &snapshot)?;
                 if let Some(session) = self
                     .session
@@ -675,7 +775,7 @@ impl ResourceCache {
             }
             return Ok(());
         }
-        let mut files = BTreeMap::new();
+        let mut files = HashMap::with_capacity(manifest.files.len());
         for entry in &manifest.files {
             self.idle(epoch).await?;
             let bytes =
@@ -688,16 +788,12 @@ impl ResourceCache {
                         bytes.len() as u64 == entry.size && hex(&bytes) == entry.sha256,
                         "网页资源摘要不匹配"
                     );
-                    Arc::from(bytes)
+                    CachedBytes::from(bytes)
                 };
             files.insert(entry.path.clone(), bytes);
         }
         self.idle(epoch).await?;
-        let snapshot = Arc::new(Snapshot {
-            manifest: Arc::new(manifest),
-            files,
-            headers,
-        });
+        let snapshot = Arc::new(Snapshot::new(manifest, files, headers));
         self.persist(&origin, &snapshot)?;
         if let Some(session) = self
             .session
@@ -714,39 +810,49 @@ impl ResourceCache {
     fn persist(&self, origin: &str, snapshot: &Snapshot) -> anyhow::Result<()> {
         let root = self.origin_root(origin);
         std::fs::create_dir_all(&root)?;
-        let staging = tempfile::Builder::new()
-            .prefix(".candidate-")
-            .tempdir_in(&root)?;
-        for (position, entry) in snapshot.manifest.files.iter().enumerate() {
-            std::fs::write(
-                staging.path().join(format!("{position:03}.bin")),
-                &snapshot.files[&entry.path],
+        let is_builtin = snapshot.manifest.version == self.builtin.manifest.version;
+        let active_id = if is_builtin {
+            BUILTIN.to_string()
+        } else {
+            let staging = tempfile::Builder::new()
+                .prefix(".candidate-")
+                .tempdir_in(&root)?;
+            for (position, entry) in snapshot.manifest.files.iter().enumerate() {
+                std::fs::write(
+                    staging.path().join(format!("{position:03}.bin")),
+                    &snapshot.files[&entry.path],
+                )?;
+            }
+            write_json(
+                &staging.path().join("manifest.json"),
+                snapshot.manifest.as_ref(),
             )?;
-        }
-        write_json(
-            &staging.path().join("manifest.json"),
-            snapshot.manifest.as_ref(),
-        )?;
-        let version = &snapshot.manifest.version;
-        if root.join(version).exists() {
-            remove_version(&root, version)?;
-        }
-        std::fs::rename(staging.path(), root.join(version))?;
+            let version = &snapshot.manifest.version;
+            if root.join(version).exists() {
+                remove_version(&root, version)?;
+            }
+            std::fs::rename(staging.path(), root.join(version))?;
+            version.clone()
+        };
         let old = self.index(origin);
-        let previous = old
-            .as_ref()
-            .and_then(|index| {
-                if index.active == *version {
-                    index.previous.clone()
-                } else {
-                    Some(index.active.clone())
-                }
-            })
-            .filter(|id| id != version);
+        let previous = if is_builtin {
+            // 与内嵌包完全一致时无需保留旧磁盘副本目录，释放升级残留磁盘空间。
+            None
+        } else {
+            old.as_ref()
+                .and_then(|index| {
+                    if index.active == active_id {
+                        index.previous.clone()
+                    } else {
+                        Some(index.active.clone())
+                    }
+                })
+                .filter(|id| id != &active_id)
+        };
         let index = Index {
             schema: 1,
             origin: origin.into(),
-            active: version.clone(),
+            active: active_id,
             previous,
             headers: snapshot.headers.clone(),
         };
@@ -773,6 +879,130 @@ impl ResourceCache {
             self.busy.store(false, Ordering::SeqCst);
         }
     }
+    /// 大小写不敏感匹配主机隧道域名后缀，与 `tunnel_header` 完全对齐，确保快筛相对 `Url::parse` 无假阴性。
+    fn host_matches_tunnel(host: &str) -> bool {
+        [
+            ".ngrok-free.app",
+            ".ngrok-free.dev",
+            ".ngrok.app",
+            ".ngrok.dev",
+            ".ngrok.io",
+            ".shares.zrok.io",
+        ]
+        .iter()
+        .any(|suffix| {
+            host.len() > suffix.len()
+                && host.as_bytes()[host.len() - suffix.len()..]
+                    .eq_ignore_ascii_case(suffix.as_bytes())
+        })
+    }
+    /// 零分配拆出 scheme、剥离默认端口（:80/:443）后的 authority、纯 host、path-and-rest 及非规范形态标记。
+    /// 返回的 `non_canonical == true` 时由调用方保守交 `Url::parse` 慢路径精确判定，确保零假阴性。
+    fn split_http_uri(uri: &str) -> Option<(&str, &str, &str, &str, bool)> {
+        let trimmed = uri.trim_matches(|c: char| c <= ' ');
+        let Some(sep) = trimmed.find("://") else {
+            // WHATWG 特殊协议允许 `http:/host` / `http:\host` 等省略 `//` 的非规范写法，仅对 http:/https: 保守转慢路径。
+            let is_nonstandard_http = trimmed
+                .as_bytes()
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http:"))
+                || trimmed
+                    .as_bytes()
+                    .get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https:"));
+            return is_nonstandard_http.then_some(("", "", "", "", true));
+        };
+        let scheme = &trimmed[..sep];
+        let default_port = if scheme.eq_ignore_ascii_case("http") {
+            ":80"
+        } else if scheme.eq_ignore_ascii_case("https") {
+            ":443"
+        } else {
+            return None;
+        };
+        let after_scheme = &trimmed[sep + 3..];
+        let auth_end = after_scheme
+            .find(['/', '\\', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let raw_authority = &after_scheme[..auth_end];
+        if raw_authority.is_empty() {
+            return None;
+        }
+        let rest = &after_scheme[auth_end..];
+        // 先剥离 userinfo（`@` 之前），避免 `user:pass@host` 的冒号被误当成端口分隔符。
+        let (has_userinfo, host_port) = match raw_authority.rsplit_once('@') {
+            Some((_, hp)) => (true, hp),
+            None => (false, raw_authority),
+        };
+        if host_port.is_empty() {
+            return None;
+        }
+        let (host, port_opt) = if host_port.starts_with('[') {
+            match host_port.find(']') {
+                Some(end) => {
+                    let h = &host_port[..=end];
+                    let after = &host_port[end + 1..];
+                    (h, after.strip_prefix(':'))
+                }
+                None => return Some((scheme, host_port, host_port, rest, true)),
+            }
+        } else {
+            match host_port.rsplit_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (host_port, None),
+            }
+        };
+        let non_canonical_port = matches!(
+            port_opt,
+            Some(p) if p.is_empty() || (p.len() > 1 && p.starts_with('0'))
+        );
+        // 含 userinfo、IPv6 缩写、非 ASCII 主机、空/前导零端口或反斜杠分隔符等非规范形态时交慢路径精确判定。
+        let non_canonical = has_userinfo
+            || host.starts_with('[')
+            || !host.is_ascii()
+            || non_canonical_port
+            || rest.as_bytes().contains(&b'\\')
+            || trimmed.as_bytes().iter().any(|&b| b < 0x20);
+        let authority = host_port
+            .strip_suffix(default_port)
+            .unwrap_or(host_port);
+        Some((scheme, authority, host, rest, non_canonical))
+    }
+    /// 在 UI 线程 COM 回调中提前快筛无关 URI（如非 http/https、data:/blob:、tauri.localhost 或非目标 Origin 且非隧道域名），
+    /// 兼容大小写、默认端口（:80/:443）、`#` 片段及非规范 URL 形态，确保相对 `Url::parse` 慢路径无任何假阴性。
+    pub fn may_intercept_uri(&self, uri: &str) -> bool {
+        let Some((scheme, authority, host, rest, non_canonical)) = Self::split_http_uri(uri) else {
+            return false;
+        };
+        if non_canonical {
+            return true;
+        }
+        let session = self.session.read().unwrap();
+        let Some(session) = session.as_ref() else {
+            return false;
+        };
+        if let Some((origin_scheme, origin_authority, _, _, origin_non_canonical)) =
+            Self::split_http_uri(&session.origin)
+        {
+            if origin_non_canonical {
+                return true;
+            }
+            if scheme.eq_ignore_ascii_case(origin_scheme)
+                && authority.eq_ignore_ascii_case(origin_authority)
+            {
+                // 本机工作区纯 /api/* 走直连服务，不命中静态缓存；含 `/.` 或 `%` 时可能经路径折叠离开 /api/，保守交慢路径。
+                let path = rest.split(['?', '#']).next().unwrap_or("");
+                if (path.starts_with("/api/") || path == "/api")
+                    && !path.contains("/.")
+                    && !path.contains('%')
+                {
+                    return Self::host_matches_tunnel(host);
+                }
+                return true;
+            }
+        }
+        Self::host_matches_tunnel(host)
+    }
     pub fn response(&self, url: &Url, method: &str) -> Option<CachedResponse> {
         if !matches!(method, "GET" | "HEAD") || !valid_path(url.path()) {
             return None;
@@ -781,12 +1011,8 @@ impl ResourceCache {
         let session = session
             .as_ref()
             .filter(|value| value.origin == url.origin().ascii_serialization())?;
-        let entry = session
-            .current
-            .manifest
-            .files
-            .iter()
-            .find(|entry| entry.path == url.path())?;
+        let &index = session.current.entry_index.get(url.path())?;
+        let entry = session.current.manifest.files.get(index)?;
         let bytes = session.current.files.get(url.path())?.clone();
         // 用户要求最小修复原生缓存 IPC 的 CSP 报错：仅本机工作区首页补齐与 tauri.conf.json 一致的 IPC 来源。
         // 在响应时处理，覆盖内置资源及既有磁盘缓存；不改服务端策略、远程来源、其他资源或原生命令授权。
@@ -795,15 +1021,22 @@ impl ResourceCache {
         } else {
             session.current.headers.clone()
         };
+        // 为非首页已校验静态资源附加强 ETag，帮助 WebView2 复用本地解析与 V8 字节码缓存；保持 Cache-Control: no-cache 与既有策略一致。
+        let etag_line = if url.path() != "/" {
+            format!("ETag: \"{}\"\r\n", entry.sha256)
+        } else {
+            String::new()
+        };
         Some(CachedResponse {
             headers: format!(
-                "Content-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n{}",
+                "Content-Type: {}\r\nContent-Length: {}\r\n{}Cache-Control: no-cache\r\n{}",
                 entry.content_type,
                 bytes.len(),
+                etag_line,
                 headers
             ),
             bytes: if method == "HEAD" {
-                Arc::from([])
+                CachedBytes::Static(&[])
             } else {
                 bytes
             },
@@ -877,24 +1110,24 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     fn sample(revision: u64, text: &str) -> Snapshot {
-        let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
+        let bytes = CachedBytes::from(text.as_bytes().to_vec());
         let files = vec![Resource {
             path: "/".into(),
             content_type: "text/html; charset=utf-8".into(),
             size: bytes.len() as u64,
             sha256: hex(&bytes),
         }];
-        Snapshot {
-            manifest: Arc::new(Manifest {
+        Snapshot::new(
+            Manifest {
                 schema_version: 1,
                 min_shell_version: 1,
                 revision,
                 version: manifest_version(&files),
                 files,
-            }),
-            files: BTreeMap::from([("/".into(), bytes)]),
-            headers: DEFAULT_HEADERS.into(),
-        }
+            },
+            HashMap::from([("/".into(), bytes)]),
+            DEFAULT_HEADERS.into(),
+        )
     }
 
     #[tokio::test]
@@ -913,10 +1146,11 @@ mod tests {
             sha256: hex(&management),
         });
         updated_manifest.version = manifest_version(&updated_manifest.files);
+        updated.entry_index = Arc::new(build_entry_index(&updated_manifest.files));
         updated.manifest = Arc::new(updated_manifest);
         updated
             .files
-            .insert("/management/index.html".into(), management.clone());
+            .insert("/management/index.html".into(), CachedBytes::from(management.clone()));
         let manifest = serde_json::to_vec(updated.manifest.as_ref()).unwrap();
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&manifest).unwrap();
@@ -1206,5 +1440,39 @@ mod tests {
         assert!(!valid_headers("Set-Cookie: session=not-allowed\r\n"));
         assert!(!valid_headers("X-Frame-Options: DENY\nSet-Cookie: x\r\n"));
         assert!(valid_headers(DEFAULT_HEADERS));
+    }
+    #[test]
+    fn may_intercept_uri_has_no_false_negatives_on_non_canonical_or_userinfo_urls() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = ResourceCache::new(directory.path().into()).unwrap();
+        let set_origin = |origin: &str| {
+            *cache.session.write().unwrap() = Some(Session {
+                origin: origin.to_owned(),
+                epoch: 1,
+                current: Arc::new(sample(1, "old")),
+                next: Arc::new(RwLock::new(Arc::new(sample(2, "next")))),
+            });
+        };
+        set_origin("http://127.0.0.1:45223");
+        // 常见无关 URI 快速跳过
+        assert!(!cache.may_intercept_uri("about:blank"));
+        assert!(!cache.may_intercept_uri("data:text/plain,hello"));
+        assert!(!cache.may_intercept_uri("blob:http://127.0.0.1:45223/abc"));
+        assert!(!cache.may_intercept_uri("https://tauri.localhost/index.html"));
+        assert!(!cache.may_intercept_uri("https://example.com/app.js"));
+        assert!(!cache.may_intercept_uri("http://127.0.0.1:45223/api/read/sidebar"));
+        // 正常同源、大小写、片段与隧道请求必须命中
+        assert!(cache.may_intercept_uri("HTTP://127.0.0.1:45223/app.js#v1"));
+        assert!(cache.may_intercept_uri("https://demo.ngrok-free.app/api/images/1"));
+        assert!(cache.may_intercept_uri("HTTPS://DEMO.SHARES.ZROK.IO:443/app.js"));
+        // 含 userinfo、前导零端口、空端口、反斜杠与未折叠 /api/.. 路径均不得假阴性漏拦
+        assert!(cache.may_intercept_uri("https://user:pass@demo.ngrok-free.app/media/1"));
+        assert!(cache.may_intercept_uri("http://user@127.0.0.1:45223/app.js"));
+        assert!(cache.may_intercept_uri("http://127.0.0.1:045223/app.js"));
+        assert!(cache.may_intercept_uri("http://127.0.0.1:45223\\app.js"));
+        assert!(cache.may_intercept_uri("http://127.0.0.1:45223/api/../app.js"));
+        assert!(cache.may_intercept_uri("http://127.0.0.1:45223/api/%2e%2e/app.js"));
+        set_origin("http://[::1]:45223");
+        assert!(cache.may_intercept_uri("http://[0:0:0:0:0:0:0:1]:45223/app.js"));
     }
 }

@@ -208,6 +208,8 @@ async function navigationFixture(native = false, transport = native ? "desktop" 
     },
     logout: () => callbacks.logout++,
     mountDesktopUpdateControl: () => () => {},
+    loadDeferredModule: async () => ({ mountDesktopUpdateControl: () => () => {} }),
+    recordDiagnostic() {},
     matchMedia: () => media, isAndroidContainer: () => android,
     ...(native ? { __ELVES_CLIENT__: { open() {} } } : {}),
   };

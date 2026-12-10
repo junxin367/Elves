@@ -1036,6 +1036,65 @@ pub(super) async fn detect(directory: &Path, force: bool) -> Vec<Environment> {
         }
         return snap.values.clone();
     }
+    // 冷启动磁盘缓存先行（SWR）：服务刚启动且内存快照为空时，优先读取磁盘已建档的 wsl-environments-cache.json
+    // 组合本机环境立即返回首屏，同时在后台异步执行真实 wsl.exe 探针刷新，消除首屏 /api/settings/environments 0.5-2s 同步等待。
+    // 严格核验每条缓存的 persisted_entry_matches_configured：只要检测到用户切换了 WSL 目标用户，立即放弃冷启快返走真实探测。
+    #[cfg(not(test))]
+    if !force && cached.is_none() {
+        let dir_for_cold = directory.to_path_buf();
+        let cold_values = tokio::task::spawn_blocking(move || {
+            let persisted = load_persisted_wsl_environments(&dir_for_cold);
+            if persisted.is_empty() {
+                return None;
+            }
+            let local = native_environment();
+            let configured = std::fs::read(dir_for_cold.join("remote-claude-wsl.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or_else(|| json!(super::claude::WslConfig::default()));
+            let mut entries = Vec::with_capacity(persisted.len());
+            for entry in persisted.into_values() {
+                let dist = entry.env.distribution.clone();
+                if !persisted_entry_matches_configured(&entry, &dist, &configured) {
+                    // 目标用户配置已变化，绝不能返回旧用户环境缓存导致跨用户串用。
+                    return None;
+                }
+                entries.push(normalize_reused_wsl_environment(entry.env, &dist, &configured));
+            }
+            entries.sort_by(|a, b| {
+                a.distribution
+                    .to_ascii_lowercase()
+                    .cmp(&b.distribution.to_ascii_lowercase())
+            });
+            let mut values = Vec::with_capacity(1 + entries.len());
+            values.push(local);
+            values.extend(entries);
+            Some(values)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(values) = cold_values {
+            // 仅当 ENVIRONMENTS 仍为空时写入 seq=0 且已过期的种子快照，
+            // 让后台探测完成前的并发调用者与 cached_user_home() 立即共享快照，避免重复 spawn_blocking。
+            let expired_at = Instant::now()
+                .checked_sub(ENV_CACHE_FRESH_TTL + Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+            let seed = Arc::new(EnvSnapshot {
+                seq: 0,
+                detected_at: expired_at,
+                degraded: false,
+                values: values.clone(),
+            });
+            {
+                let cache = ENVIRONMENTS.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+                let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+                guard.entry(directory.to_path_buf()).or_insert(seed);
+            }
+            let _ = start_or_join_env_refresh(directory, None, false);
+            return values;
+        }
+    }
     // force=true 要求拿到不早于本次点击启动的探测结果，避免直接复用点击前已开始的陈旧后台 SWR 任务。
     let min_started_at = force.then(Instant::now);
     for _ in 0..2 {
@@ -1062,16 +1121,18 @@ pub(super) async fn environments_value(
     payload: Value,
 ) -> Result<Value, ApiError> {
     let authorization = state.controller.authorization(device.clone(), None);
-    let values = detect(&state.controller.state_dir, payload["force"] == true).await;
+    let force = payload["force"] == true;
+    let values = detect(&state.controller.state_dir, force).await;
     // 用户要求已检测到的 Claude 实例在未配置回顾时默认关闭；检测函数本身仍只读，
     // 默认值写入在设备授权下单独执行，并保留用户已显式选择的值及只读访问边界。
     let recap_authorization = state
         .controller
         .authorization(device, Some("initializeClaudeRecap"));
-    let recap_defaults = super::permissions::initialize_claude_recaps(
+    let recap_defaults = super::permissions::initialize_claude_recaps_with_force(
         &values,
         &recap_authorization,
         state.settings.read_only,
+        force,
     )
     .await;
     let mut instances = super::instances::catalog(&values);

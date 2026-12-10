@@ -48,6 +48,9 @@ struct Entry {
     watch_starting: AtomicBool,
     watcher: StdMutex<Option<RecommendedWatcher>>,
     cache: Mutex<HashMap<String, Cached>>,
+    /// 按 `(root, key)` 细粒度单飞锁：让 `list:*` 慢速 Git 变更扫描与单文件 `diff:*` 查询互不阻塞，
+    /// 同时仅在读写内存表瞬间持有 `cache` 短锁，避免 `hot_change_statuses` 撞锁回退。
+    inflight: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     discovery: Mutex<Option<(u64, u64, WorkspaceRepositories)>>,
     controller: std::sync::Weak<crate::HarnessController>,
 }
@@ -183,6 +186,7 @@ impl Registry {
                         watch_starting: AtomicBool::new(false),
                         watcher: StdMutex::new(None),
                         cache: Mutex::new(HashMap::new()),
+                        inflight: StdMutex::new(HashMap::new()),
                         discovery: Mutex::new(None),
                         controller,
                     })
@@ -191,28 +195,48 @@ impl Registry {
         };
         entry.last_used.store(now(), Ordering::Relaxed);
         entry.start_watch();
-        // 同目录请求串行合并；持锁等待者复用已完成快照，其他目录互不阻塞。
+        // 同目录同 key 细粒度单飞合并；不同 key（如 list 与单文件 diff）并行不互斥，且不跨 load().await 持有 cache 锁。
         let requested_at = Instant::now();
-        let mut cache = entry.cache.lock().await;
+        let key_lock = {
+            let mut inflight = entry
+                .inflight
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if inflight.len() >= 64 {
+                inflight.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
+            inflight
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _key_guard = key_lock.lock().await;
         let generation = entry.generation.load(Ordering::Acquire);
         let interval = if entry.watch_ready.load(Ordering::Acquire) {
             CHECK_MS
         } else {
             FALLBACK_MS
         };
-        let reusable = cache.get(&key).filter(|value| {
-            value.generation == generation
-                && value.at.elapsed() < Duration::from_millis(value.max_age_ms)
-                && (!fresh || value.at >= requested_at)
-        });
+        let reusable = {
+            let cache = entry.cache.lock().await;
+            cache
+                .get(&key)
+                .filter(|value| {
+                    value.generation == generation
+                        && value.at.elapsed() < Duration::from_millis(value.max_age_ms)
+                        && (!fresh || value.at >= requested_at)
+                })
+                .map(|value| value.value.clone())
+        };
         let mut value = if let Some(value) = reusable {
-            value.value.clone()
+            value
         } else {
             // 主动核对失败后不能再次把上一份服务缓存作为新鲜成功回执；页面自行保留带说明的旧内容。
-            cache.remove(&key);
+            entry.cache.lock().await.remove(&key);
             let value = load().await?;
             let bytes = serde_json::to_vec(&value).map_or(CACHE_BYTES + 1, |value| value.len());
             if bytes <= CACHE_BYTES {
+                let mut cache = entry.cache.lock().await;
                 while cache.values().map(|value| value.bytes).sum::<usize>() + bytes > CACHE_BYTES {
                     let Some(oldest) = cache
                         .iter()

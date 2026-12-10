@@ -53,46 +53,52 @@ pub fn can_connect_loopback_port(port: u16) -> bool {
         .is_some()
 }
 
+async fn probe_loopback_listener_once(port: u16) -> bool {
+    #[cfg(windows)]
+    let listener_state = tokio::task::spawn_blocking(move || {
+        let listeners = crate::windows_integration::loopback_tcp_listeners().ok()?;
+        let owners = listeners
+            .iter()
+            .filter(|listener| listener.port == port)
+            .map(|listener| listener.process_id)
+            .collect::<Vec<_>>();
+        if owners.is_empty() {
+            return Some(false);
+        }
+        Some(
+            owners
+                .into_iter()
+                .any(crate::windows_integration::is_process_running),
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+    #[cfg(not(windows))]
+    let listener_state: Option<bool> = None;
+
+    match listener_state {
+        Some(running) => running,
+        None => matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                tokio::net::TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await,
+            Ok(Ok(_))
+        ),
+    }
+}
+
+/// 单次快检端口是否已有存活进程监听：供冷启动拉起本地代理和代理管理器状态查询使用，避免 3 轮×100ms 固定休眠。
+pub async fn loopback_listener_is_running_once(port: u16) -> bool {
+    probe_loopback_listener_once(port).await
+}
+
 pub async fn loopback_listener_is_running(port: u16) -> bool {
     for attempt in 0..3 {
-        #[cfg(windows)]
-        let listener_state = tokio::task::spawn_blocking(move || {
-            let listeners = crate::windows_integration::loopback_tcp_listeners().ok()?;
-            let owners = listeners
-                .iter()
-                .filter(|listener| listener.port == port)
-                .map(|listener| listener.process_id)
-                .collect::<Vec<_>>();
-            if owners.is_empty() {
-                return Some(false);
-            }
-            let processes = crate::windows_integration::enumerate_processes()
-                .into_iter()
-                .map(|process| process.process_id)
-                .collect::<Vec<_>>();
-            listener_owner_state(&owners, &processes)
-        })
-        .await
-        .ok()
-        .flatten();
-        #[cfg(not(windows))]
-        let listener_state: Option<bool> = None;
-
-        match listener_state {
-            Some(true) => return true,
-            Some(false) => {}
-            None => {
-                if matches!(
-                    tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        tokio::net::TcpStream::connect(("127.0.0.1", port)),
-                    )
-                    .await,
-                    Ok(Ok(_))
-                ) {
-                    return true;
-                }
-            }
+        if probe_loopback_listener_once(port).await {
+            return true;
         }
         if attempt < 2 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -101,7 +107,7 @@ pub async fn loopback_listener_is_running(port: u16) -> bool {
     false
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn listener_owner_state(owners: &[u32], processes: &[u32]) -> Option<bool> {
     if owners.is_empty() {
         Some(false)

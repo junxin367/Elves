@@ -182,9 +182,16 @@ export function App() {
   const generation = useRef(0);
   const detailGeneration = useRef(0);
   const relayModelsGeneration = useRef(0);
+  const statusGeneration = useRef(0);
+  const statusLoadedRef = useRef(false);
+  const ensureReportedRunningRef = useRef(false);
+  const initialLocalProxyBootstrapped = useRef(false);
   const uncertain = useRef(false);
   const alive = useRef(true);
   const visible = useRef(true);
+  const pageRef = useRef<Page>(page);
+  pageRef.current = page;
+  const proxyListeningRef = useRef(false);
   const draft = useRef(form);
   draft.current = form;
   const localEdits = useRef(false);
@@ -400,9 +407,21 @@ export function App() {
       }
     }
   };
-  const refreshStatus = async () => {
-    const result = await call<LocalProxyStatusResult>("local_proxy_status");
-    if (alive.current) setProxyStatus(result);
+  const refreshStatus = async (includeSummary = pageRef.current === "localProxy") => {
+    const version = ++statusGeneration.current;
+    const result = await call<LocalProxyStatusResult>("local_proxy_status", { includeSummary });
+    if (alive.current && statusGeneration.current === version) {
+      statusLoadedRef.current = true;
+      proxyListeningRef.current = Boolean(result.listening);
+      setProxyStatus(result);
+      // 消费一次性启动协调标记：若并行 ensure_proxy_service 先于首屏返回 "running" 但本次结果是陈旧的 listening=false，补刷一次对齐真实监听态；
+      // 无论首屏返回 true 还是 false 都必须清零，避免后续代理真实停止时残留误触发。
+      const shouldRecheckListening = ensureReportedRunningRef.current;
+      ensureReportedRunningRef.current = false;
+      if (!result.listening && shouldRecheckListening) {
+        void refreshStatus(pageRef.current === "localProxy").catch(() => {});
+      }
+    }
     return result;
   };
   const refreshLogs = async () => {
@@ -529,6 +548,7 @@ export function App() {
       return;
     }
     subpageDirty.current = false;
+    if (nextPage !== "localProxy") initialLocalProxyBootstrapped.current = false;
     setPage(nextPage);
   }
 
@@ -585,13 +605,15 @@ export function App() {
     generation.current++;
     if (!(await enqueue(refreshSettings))) return;
     setReloadEpoch((value) => value + 1);
-    if (page === "relay") await Promise.all([refreshProviders(), refreshStatus()]);
-    if (page === "localProxy") await Promise.all([refreshStatus(), refreshLogs()]);
+    // await refreshSettings 期间用户可能已切页，必须读取最新 pageRef.current 避免用旧页参数冲刷新页状态。
+    const activePage = pageRef.current;
+    if (activePage === "relay") await Promise.all([refreshProviders(), refreshStatus(false)]);
+    if (activePage === "localProxy") await Promise.all([refreshStatus(true), refreshLogs()]);
     let relayModelsFailed = false;
-    if (page === "compaction") {
+    if (activePage === "compaction") {
       const [modelsResult] = await Promise.all([
         run(() => refreshActiveRelayModels(true), "读取渠道模型列表失败"),
-        refreshStatus(),
+        refreshStatus(false),
       ]);
       relayModelsFailed = modelsResult === null;
     }
@@ -627,9 +649,18 @@ export function App() {
       await run(
         () =>
           enqueue(async () => {
-            const result = await call<SettingsResult>("import_ccs_providers", {}, true);
-            acceptSettings(result, editVersion);
-            showNotice("导入渠道", result.message, false);
+            try {
+              const result = await call<SettingsResult>("import_ccs_providers", {}, true);
+              acceptSettings(result, editVersion);
+              showNotice("导入渠道", result.message, false);
+            } catch (failure) {
+              const payload = (failure as ManagerCommandError)?.payload;
+              if (alive.current && hasPersistedSettingsPayload(payload)) {
+                // 失败分支若带回权威落盘快照与新 revision，必须同步更新 persisted/form，防止 revision 脱离基线单独前进。
+                acceptSettings(payload, editVersion);
+              }
+              throw failure;
+            }
           }),
         "导入渠道失败",
       );
@@ -711,11 +742,43 @@ export function App() {
 
   useEffect(() => {
     alive.current = true;
-    void run(async () => {
-      if (standaloneInvoke()) await standaloneInvoke()!("ensure_proxy_service");
-      await refreshSettings();
-      await Promise.all([refreshProviders(), refreshStatus(), refreshLogs()]);
-    }, "初始化失败");
+    // 首屏并行读取配置、渠道来源与顶栏代理状态，不等待 ensure_proxy_service 进程拉起阻塞渲染；
+    // 仅首屏直接进入 localProxy 页时并发拉取日志并标记已首启，避免随后 [page, initialized] 重复双拉。
+    const startOnLocalProxy = pageRef.current === "localProxy";
+    if (startOnLocalProxy) initialLocalProxyBootstrapped.current = true;
+    const initialTasks: Array<Promise<unknown>> = [
+      run(refreshSettings, "初始化失败"),
+      run(refreshProviders, "读取 cc-switch 渠道失败"),
+      run(() => refreshStatus(startOnLocalProxy), "读取代理状态失败"),
+    ];
+    if (startOnLocalProxy) {
+      initialTasks.push(run(refreshLogs, "读取代理日志失败"));
+    }
+    void Promise.all(initialTasks);
+    const invoke = standaloneInvoke();
+    if (invoke) {
+      void invoke("ensure_proxy_service")
+        .then((result) => {
+          if (!alive.current) return;
+          const status =
+            result && typeof result === "object"
+              ? (result as { status?: unknown }).status
+              : undefined;
+          if (
+            status === "started" ||
+            (status === "running" && statusLoadedRef.current && !proxyListeningRef.current)
+          ) {
+            ensureReportedRunningRef.current = false;
+            void refreshStatus(pageRef.current === "localProxy").catch(() => {});
+          } else if (status === "running" && !statusLoadedRef.current) {
+            ensureReportedRunningRef.current = true;
+          }
+        })
+        .catch((failure) => {
+          if (!alive.current) return;
+          showNotice("本地代理", failure, true);
+        });
+    }
     const settingsTimer = window.setInterval(() => void checkConfiguration(), 15000);
     return () => {
       clearInterval(settingsTimer);
@@ -726,24 +789,38 @@ export function App() {
   useEffect(() => {
     if (!initialized) return;
     if (page === "compaction") {
+      initialLocalProxyBootstrapped.current = false;
       void run(() => refreshActiveRelayModels(false), "读取渠道模型列表失败");
       return;
     }
-    if (page !== "localProxy") return;
+    if (page !== "localProxy") {
+      initialLocalProxyBootstrapped.current = false;
+      return;
+    }
+    let cancelled = false;
     let polling = false;
-    const poll = async () => {
-      if (!visible.current || document.hidden || polling) return;
+    const poll = async (force = false) => {
+      if (cancelled || polling) return;
+      if (!force && (!visible.current || document.hidden)) return;
       polling = true;
       try {
-        await Promise.all([refreshStatus(), refreshLogs()]);
+        await Promise.all([refreshStatus(true), refreshLogs()]);
       } catch (failure) {
-        showNotice("代理状态刷新失败", failure, true);
+        if (!cancelled) showNotice("代理状态刷新失败", failure, true);
       } finally {
         polling = false;
       }
     };
-    const timer = window.setInterval(() => void poll(), 10000);
-    return () => window.clearInterval(timer);
+    if (initialLocalProxyBootstrapped.current) {
+      initialLocalProxyBootstrapped.current = false;
+    } else {
+      void poll(true);
+    }
+    const timer = window.setInterval(() => void poll(false), 10000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [page, initialized]);
 
   const proxyActionBusy = savingProxyConfig || launchingProxy;

@@ -203,6 +203,8 @@ impl Claude {
         let released = result["released"].as_array().map_or(0, Vec::len);
         let remaining = result["remaining"].as_array().map_or(0, Vec::len);
         let stop_failed = result["stopFailed"].as_array().map_or(0, Vec::len);
+        // 释放尝试后立即令侧栏外部占用短缓存失效，避免随后 4 秒内继续显示旧 externalWriter 状态。
+        self.invalidate_occupancy_cache();
         diagnose_event(
             "claude.holders.release",
             json!({"native_id":c.native_id.chars().take(8).collect::<String>(),
@@ -701,6 +703,7 @@ impl Claude {
             native_history_head: String::new(),
             spent_requests: BTreeMap::new(),
             compaction_model_restore: None,
+            last_turn_outcome: Value::Null,
         };
         // 模型与 Skill 目录共用原生初始化方式；探测不恢复已有会话，不发送模型消息。
         self.spawn_stdio(&c).await
@@ -1248,14 +1251,15 @@ impl Claude {
                     "原生会话 UUID 不匹配，未替换原历史"
                 );
                 let initial_import = c.discovered && c.turns.is_empty();
-                // 仅当磁盘加载阶段标记了正文侧文件待重建（history_baseline_pending）或原生发现导入时跳过首帧全量 diff，
-                // 避免新建共享会话首帧空快照提前把 c.resumed 置 true 后误吞首轮单帧快回合。
+                // 仅当磁盘加载阶段标记了正文侧文件待重建（history_baseline_pending）、懒加载发现侧文件损坏
+                // 或原生发现导入时跳过首帧全量 diff，避免新建共享会话首帧空快照提前把 c.resumed 置 true 后误吞首轮单帧快回合。
                 let needs_baseline = self
                     .history_baseline_pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .contains(id);
-                let baseline_rebuild = c.turns.is_empty() && (c.discovered || needs_baseline);
+                let baseline_rebuild =
+                    c.turns.is_empty() && (c.discovered || needs_baseline || c.turns.was_corrupt());
                 c.compaction_anchor = anchor;
                 // 同一次快照前后使用同一计时基准，不能仅因后台任务多运行了几毫秒就重发整段历史。
                 let view_time = now_ms();
@@ -1302,7 +1306,14 @@ impl Claude {
                     projected[index]["_metricsLlmDurationMs"] = json!(ms);
                 }
                 let generation_receipt = &frame["generation_timings"];
-                crate::session_metrics::observe_claude_generation_timings(&mut c.turns, generation_receipt, native_id);
+                // 仅当正文已成功加载且非空时才可变更新生成耗时，避免冷会话遇瞬时读锁错误时在无回滚的 change_lazy 中盲目触发 DerefMut 污染 rev。
+                if c.turns.loaded_slice().is_some_and(|slice| !slice.is_empty()) {
+                    crate::session_metrics::observe_claude_generation_timings(
+                        &mut c.turns,
+                        generation_receipt,
+                        native_id,
+                    );
+                }
                 crate::session_metrics::retain_claude_generation_timings(&mut projected, &c.turns);
                 crate::session_metrics::observe_claude_generation_timings(&mut projected, generation_receipt, native_id);
                 tools::retain_command_receipts(&c.turns, &mut projected);

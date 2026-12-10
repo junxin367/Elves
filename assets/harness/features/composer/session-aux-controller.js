@@ -12,10 +12,7 @@ import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { createButton } from "../../ui/button.js";
-import {
-  closeDateTimePicker, createDateTimePicker, setDateTimeBounds, setDateTimeInvalid,
-  setDateTimeValue
-} from "../../ui/datetime.js";
+import { closeDateTimePicker } from "../../ui/datetime.js";
 import { confirmAction, createModalDialog } from "../../ui/dialog.js";
 import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
@@ -119,8 +116,15 @@ export function createSessionAuxController({
     if (scheduleDialog?.open) scheduleDialog.close();
   }
 
-  function ensureSessionScheduleDialog() {
+  let sessionDateTimeModulePromise = null;
+  function loadSessionDateTimeModule() {
+    if (!sessionDateTimeModulePromise) sessionDateTimeModulePromise = import("../../ui/datetime.js");
+    return sessionDateTimeModulePromise;
+  }
+
+  function ensureSessionScheduleDialog(dt) {
     if (scheduleDialog?.isConnected) return scheduleDialog;
+    const { createDateTimePicker, setDateTimeInvalid } = dt;
     let pickerInput = null;
     const errorEl = element("p", "scheduled-send-error");
     errorEl.setAttribute("role", "status");
@@ -216,9 +220,9 @@ export function createSessionAuxController({
     return dialog;
   }
 
-  function openSchedulePicker() {
+  async function openSchedulePicker() {
     if (capabilities.fullScheduledControls === true) {
-      openFullSchedulePicker();
+      await openFullSchedulePicker();
       return;
     }
     if (isReadOnly() || session?.capabilities?.scheduledMessages !== true) return;
@@ -230,7 +234,10 @@ export function createSessionAuxController({
     closeComposerMenus();
     closePopup();
     closeDateTimePicker({ restoreFocus: false, revert: false });
-    const dialog = ensureSessionScheduleDialog();
+    const dt = await loadSessionDateTimeModule();
+    if (!isScopeValid() || isReadOnly()) return;
+    const { setDateTimeBounds, setDateTimeInvalid, setDateTimeValue } = dt;
+    const dialog = ensureSessionScheduleDialog(dt);
     scheduleDialogPromptSelection = selection;
     scheduleDialogRestorePrompt = false;
     const { pickerInput, errorEl, open } = dialog._sessionScheduleFields;

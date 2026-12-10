@@ -7,6 +7,7 @@ import { isCommandSkillPath } from "../../skill-path.js";
 import { recordDiagnostic } from "../../diagnostics.js";
 import { permissionModeKnown } from "../../permissions.js";
 import { applyQueuedSendResult, loadModels, loadSidebar, mutate, resolvePending, selectThread } from "../../core/actions.js";
+import { loadDeferredModule } from "../../core/lazy-page.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { connected, nativeConnectionVersion, pageLeaving, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
@@ -85,7 +86,6 @@ import {
   composerPrompt, focusPromptEditor, promptPlainText, resizeEditorInput, sameSkills,
   syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
-import { openPromptOptimizationSettings } from "./prompt-optimization.js";
 import {
   cancelPromptOptimizationForScope, clampPromptOptimizationFileMentions,
   clampPromptOptimizationInlineQuotes, clampPromptOptimizationSkills,
@@ -917,9 +917,15 @@ export function createSessionSendController({
           }
           syncOptimizationHosts(record.scopeKey);
           if (canOpenPromptOptimizationSettingsNow()) {
-            void openPromptOptimizationSettings({
-              initialStatus: "请先选择提示词优化的会话实例和模型，保存后即可使用。"
-            });
+            void loadDeferredModule(
+              "prompt-optimization",
+              retry => (retry ? import(`./prompt-optimization.js?retry=${retry}`) : import("./prompt-optimization.js")),
+              { preloadDeps: ["/features/composer/prompt-optimization.js"] }
+            )
+              .then(mod => mod.openPromptOptimizationSettings({
+                initialStatus: "请先选择提示词优化的会话实例和模型，保存后即可使用。"
+              }))
+              .catch(error => notice(error?.message || "提示词优化设置模块加载失败，请稍后重试。", true));
           } else {
             notice(receipt?.result?.message || "请先在 PC 端打开提示词优化设置选择会话实例和模型", true);
           }
@@ -968,7 +974,15 @@ export function createSessionSendController({
   optimizeBtn.oncontextmenu = event => {
     event.preventDefault();
     // 触摸长按不触发 PC 右键设置，避免手机横屏时因视口变宽而改变原交互。
-    if (event.pointerType !== "touch") void openPromptOptimizationSettings();
+    if (event.pointerType !== "touch") {
+      void loadDeferredModule(
+        "prompt-optimization",
+        retry => (retry ? import(`./prompt-optimization.js?retry=${retry}`) : import("./prompt-optimization.js")),
+        { preloadDeps: ["/features/composer/prompt-optimization.js"] }
+      )
+        .then(mod => mod.openPromptOptimizationSettings())
+        .catch(error => notice(error?.message || "提示词优化设置模块加载失败，请稍后重试。", true));
+    }
   };
   optimizeBtn.onpointerdown = event => {
     if (event.isPrimary && event.button === 0 && document.activeElement === prompt) event.preventDefault();

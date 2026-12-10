@@ -2,12 +2,32 @@
 
 pub type WebAsset = (&'static str, &'static str, &'static [u8]);
 
+#[derive(Clone, Copy)]
+pub struct WebAssetEntry {
+    pub path: &'static str,
+    pub content_type: &'static str,
+    pub bytes: &'static [u8],
+    pub sha256: &'static str,
+}
+
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
 // 资源字节只由本 crate 持有；跨 crate 保留函数边界，避免网页内容改动传播为大型业务 crate 的常量变更。
 #[inline(never)]
 pub fn web_assets() -> &'static [WebAsset] {
     WEB_ASSETS
+}
+
+/// 附带编译期预计算 SHA-256 的静态资源表，供桌面缓存与 Harness 清单直接零拷贝引用。
+#[inline(never)]
+pub fn web_asset_entries() -> &'static [WebAssetEntry] {
+    WEB_ASSET_ENTRIES
+}
+
+/// 与 `resource_cache::manifest_version`、`http_api::manifest_version` 及 `sw.js` 同口径的编译期清单摘要。
+#[inline(never)]
+pub fn web_assets_manifest_version() -> &'static str {
+    WEB_ASSETS_MANIFEST_VERSION
 }
 
 #[inline(never)]
@@ -22,6 +42,40 @@ pub fn resource_revision() -> u64 {
 pub fn cache_recovery_html() -> &'static [u8] {
     include_bytes!("../../../assets/harness/cache-recovery.html")
 }
+
+macro_rules! default_csp_str {
+    () => {
+        concat!(
+            "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; ",
+            "img-src 'self' data: https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
+            "media-src 'self' https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
+            "connect-src 'self' https://*.ngrok-free.app wss://*.ngrok-free.app https://*.ngrok-free.dev wss://*.ngrok-free.dev https://*.ngrok.app wss://*.ngrok.app https://*.ngrok.dev wss://*.ngrok.dev https://*.ngrok.io wss://*.ngrok.io https://*.shares.zrok.io wss://*.shares.zrok.io; object-src 'none'; base-uri 'none'; ",
+            "frame-ancestors 'none'; form-action 'self'"
+        )
+    };
+}
+
+/// 全站公开网页与 API 的统一严格 CSP 策略（保留 ngrok/zrok 双线路媒体与请求白名单）。
+/// 由 `elves-harness` 与桌面端 `ResourceCache` 共同引用，保持单一真相源，杜绝两处各自维护导致响应头格式漂移。
+pub const DEFAULT_CONTENT_SECURITY_POLICY: &str = default_csp_str!();
+
+/// 公开网页资源的标准安全响应头（小写头名与固定顺序，供服务端写入与桌面缓存提取共同复用）。
+pub const DEFAULT_SECURITY_HEADERS: &[(&str, &str)] = &[
+    ("content-security-policy", DEFAULT_CONTENT_SECURITY_POLICY),
+    ("x-frame-options", "DENY"),
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "no-referrer"),
+];
+
+/// CRLF 格式化的公开网页默认安全响应头文本（与 `DEFAULT_SECURITY_HEADERS` 同源生成，供 `ResourceCache` 直接复用）。
+pub const DEFAULT_SECURITY_HEADERS_RAW: &str = concat!(
+    "content-security-policy: ",
+    default_csp_str!(),
+    "\r\n",
+    "x-frame-options: DENY\r\n",
+    "x-content-type-options: nosniff\r\n",
+    "referrer-policy: no-referrer\r\n"
+);
 
 #[inline(never)]
 pub fn cache_recovery_js() -> &'static [u8] {

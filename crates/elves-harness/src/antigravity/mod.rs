@@ -963,84 +963,118 @@ impl Antigravity {
     pub(crate) fn is_subagent_id(id: &str) -> bool {
         subagents::parse_id(id).is_some()
     }
+}
 
+/// Antigravity 轮次启动/懒加载幂等归一化：清理临时运行态标记、断开计时器并收尾残留 `inProgress` 或被动续跑项。
+/// 返回 `Some((pause_key, is_main_turn_interrupted))` 供有排队消息的活跃会话暂停队列。
+pub(super) fn normalize_loaded_turns(
+    turns: &mut Vec<Value>,
+    native_id: &str,
+) -> Option<(String, bool)> {
+    for turn in turns.iter_mut() {
+        if let Some(obj) = turn.as_object_mut() {
+            obj.remove("_sessionMissing");
+        }
+        if let Some(items) = turn["items"].as_array_mut() {
+            for item in items.iter_mut() {
+                if item["pendingSteering"] == true
+                    && let Some(obj) = item.as_object_mut()
+                {
+                    obj.remove("pendingSteering");
+                }
+            }
+        }
+        crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
+    }
+    let turns_len = turns.len();
+    let last = turns.last_mut()?;
+    if last["status"] == "inProgress" {
+        last["status"] = json!("interrupted");
+        last["error"] = json!({
+            "source": "antigravity",
+            "statusCodeSource": "localFallback",
+            "message": "服务曾重启，请核对上下文后继续；未自动重发消息"
+        });
+        projection::finalize_turn_items(last, false, true, now_ms());
+        let interrupted_id = last["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("turn-index-{}", turns_len.saturating_sub(1)));
+        Some((interrupted_id, true))
+    } else {
+        // 被动唤醒期间若有写操作触发落盘且服务随后重启，末轮虽保持原终态但可能残留进行中非子代理条目；
+        // 启动/懒加载恢复时统一收尾，若确有工具被强制中断且存在排队消息则暂停队列等待人工核对。
+        let finalized = finalize_lingering_passive_items(last, now_ms(), native_id);
+        finalized
+            .iter()
+            .find(|it| it["status"] == "interrupted")
+            .map(|interrupted_item| {
+                let turn_key = last["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("passive");
+                let item_key = interrupted_item["id"].as_str().unwrap_or("tool");
+                (
+                    format!("{turn_key}:passive-restart-interrupted:{item_key}"),
+                    false,
+                )
+            })
+    }
+}
+
+impl Antigravity {
     pub(crate) fn new(directory: &Path) -> anyhow::Result<Arc<Self>> {
         let storage = crate::storage::Database::open(directory)?;
         let mut saved: SavedStore = storage.load(crate::storage::Domain::Antigravity)?;
         let turns_dir = directory.join(TURNS_DIR);
         let deletions = crate::session_deletion::Store::new(directory, "antigravity")?;
+        // 启动优化：仅对重启前活跃或含排队消息的极少数会话立即读盘完成中断收尾；
+        // 其余已完结历史会话仅挂载懒加载侧文件单元，避免 45223 监听前同步反序列化数百 MiB 历史 JSON。
         for conversation in saved.conversations.values_mut() {
+            conversation.remote_queue.recover();
+            let eager = conversation.active_turn_id.is_some()
+                || !conversation.remote_queue.messages.is_empty();
             if conversation.turns.is_empty() {
                 let turn_file = turns_dir.join(format!("{}.json", conversation.id));
-                if let Ok(bytes) = std::fs::read(&turn_file)
-                    && let Ok(turns) = serde_json::from_slice::<Vec<Value>>(&bytes)
-                {
-                    conversation.turns = turns.into();
+                if eager {
+                    if let Ok(bytes) = std::fs::read(&turn_file)
+                        && let Ok(turns) = serde_json::from_slice::<Vec<Value>>(&bytes)
+                    {
+                        conversation.turns = turns.into();
+                    }
+                } else if turn_file.is_file() {
+                    conversation.turns =
+                        SharedTurns::unloaded(turn_file, conversation.native_id.clone());
                 }
             }
-            conversation.remote_queue.recover();
-            for turn in &mut conversation.turns {
-                if let Some(obj) = turn.as_object_mut() {
-                    obj.remove("_sessionMissing");
+            if conversation.turns.is_loaded() {
+                let native_id = conversation.native_id.clone();
+                if let Some((pause_key, main_interrupted)) =
+                    normalize_loaded_turns(&mut conversation.turns, &native_id)
+                    && !conversation.remote_queue.messages.is_empty()
+                {
+                    let reason = if main_interrupted {
+                        "服务曾重启，上一轮已中断，队列已暂停；请核对后手动重试"
+                    } else {
+                        "服务曾重启，被动续跑中的工具未确认完成，队列已暂停；请核对后手动重试"
+                    };
+                    conversation.remote_queue.pause_for_error(&pause_key, reason);
                 }
-                if let Some(items) = turn["items"].as_array_mut() {
-                    for item in items.iter_mut() {
-                        if item["pendingSteering"] == true
-                            && let Some(obj) = item.as_object_mut()
-                        {
-                            obj.remove("pendingSteering");
-                        }
-                    }
+                if conversation.edit_history_head.is_empty() {
+                    conversation.edit_history_head =
+                        format!("agy-head-{}", conversation.turns.len());
                 }
-                crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
+                // 对已加载会话同步补齐持久化末轮摘要索引，确保失败会话红三角与异常保护立即可用。
+                if let Some(loaded) = conversation.turns.loaded_slice() {
+                    conversation.last_turn_outcome = encode_cached_outcome(
+                        crate::service_history::latest_turn_outcome(loaded, false),
+                    );
+                }
             }
             conversation.active_turn_id = None;
             conversation.passive_wakeup.clear_active();
             conversation.compaction = json!({ "state": "idle" });
-            if let Some(last) = conversation.turns.last_mut() {
-                if last["status"] == "inProgress" {
-                    last["status"] = json!("interrupted");
-                    last["error"] = json!({
-                        "source": "antigravity",
-                        "statusCodeSource": "localFallback",
-                        "message": "服务曾重启，请核对上下文后继续；未自动重发消息"
-                    });
-                    projection::finalize_turn_items(last, false, true, now_ms());
-                    let interrupted_id = last["id"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("turn-index-{}", conversation.turns.len().saturating_sub(1)));
-                    if !conversation.remote_queue.messages.is_empty() {
-                        conversation.remote_queue.pause_for_error(
-                            &interrupted_id,
-                            "服务曾重启，上一轮已中断，队列已暂停；请核对后手动重试",
-                        );
-                    }
-                } else {
-                    // 被动唤醒期间若有写操作触发落盘且服务随后重启，末轮虽保持原终态但可能残留进行中非子代理条目；
-                    // 启动恢复时统一收尾，若确有工具被强制中断且存在排队消息则暂停队列等待人工核对。
-                    let finalized = finalize_lingering_passive_items(last, now_ms(), &conversation.native_id);
-                    if let Some(interrupted_item) =
-                        finalized.iter().find(|it| it["status"] == "interrupted")
-                        && !conversation.remote_queue.messages.is_empty()
-                    {
-                        let turn_key = last["id"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("passive");
-                        let item_key = interrupted_item["id"].as_str().unwrap_or("tool");
-                        let pause_key = format!("{turn_key}:passive-restart-interrupted:{item_key}");
-                        conversation.remote_queue.pause_for_error(
-                            &pause_key,
-                            "服务曾重启，被动续跑中的工具未确认完成，队列已暂停；请核对后手动重试",
-                        );
-                    }
-                }
-            }
-            if conversation.edit_history_head.is_empty() {
-                conversation.edit_history_head = format!("agy-head-{}", conversation.turns.len());
-            }
             // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 仅在当轮执行期有效；服务重启时已中断该轮，
             // 直接清空单轮运行态目标，不再恢复或伪造为 paused 状态。
             conversation.goal = Value::Null;
@@ -1166,6 +1200,8 @@ impl Antigravity {
         self.spawn_deferred_deletion_worker(&runtime);
         #[cfg(not(test))]
         self.spawn_catalog_warmup(&runtime);
+        #[cfg(not(test))]
+        self.spawn_outcome_backfill(&runtime);
         // 用户要求（2026-12-05）：启动程序时自动更新一次 agy，之后在实例空闲时再更新（详见 `agy_update`）。
         // 单元测试里不启动，避免在开发机上真的执行 `agy update`；运维可设 `ELVES_AGY_UPDATE=off` 整体关闭。
         #[cfg(not(test))]
@@ -1307,6 +1343,98 @@ impl Antigravity {
     /// 仅对本机或当前已运行的 WSL 实例执行（循环内逐项实时核对，绝不唤醒已停止的 WSL 发行版），
     /// 纳入 `catalog_refreshing` 单飞去重，已有新鲜内存/磁盘缓存时直接跳过。
     #[cfg(not(test))]
+    /// 一次性低优先级后台回填旧版存档缺失的 `last_turn_outcome` 摘要：
+    /// 仅在存在 `decode_cached_outcome == None` 的旧存档冷会话时触发；只读扫描侧文件计算摘要并丢弃正文（不常驻内存），
+    /// 一次性写回 SQLite 后以后所有重启保持 0 读盘且永不丢失红三角与异常保护。
+    #[cfg(not(test))]
+    fn spawn_outcome_backfill(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
+        let missing: Vec<(String, String, PathBuf)> = {
+            let snapshot = self.saved.read_snapshot();
+            let turns_dir = self.directory.join(TURNS_DIR);
+            snapshot
+                .conversations
+                .values()
+                .filter(|c| !c.deleted && decode_cached_outcome(&c.last_turn_outcome).is_none())
+                .map(|c| {
+                    (
+                        c.id.clone(),
+                        c.native_id.clone(),
+                        turns_dir.join(format!("{}.json", c.id)),
+                    )
+                })
+                .collect()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let Some(service) = weak.upgrade() else {
+                return;
+            };
+            if !service.is_accepting() {
+                return;
+            }
+            let computed = tokio::task::spawn_blocking(move || {
+                let mut outcomes = Vec::with_capacity(missing.len());
+                for (id, native_id, path) in missing {
+                    let encoded = match std::fs::read(&path) {
+                        Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
+                            Ok(mut turns) => {
+                                let _ = normalize_loaded_turns(&mut turns, &native_id);
+                                Some(encode_cached_outcome(
+                                    crate::service_history::latest_turn_outcome(&turns, false),
+                                ))
+                            }
+                            Err(_) => Some(encode_cached_outcome(Value::Null)),
+                        },
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            Some(encode_cached_outcome(Value::Null))
+                        }
+                        // 瞬时 IO 占锁错误跳过本次回填，留待下次重启或按需访问处理。
+                        Err(_) => None,
+                    };
+                    if let Some(value) = encoded {
+                        outcomes.push((id, value));
+                    }
+                }
+                outcomes
+            })
+            .await
+            .unwrap_or_default();
+            if computed.is_empty() || !service.is_accepting() {
+                return;
+            }
+            let mut changed = false;
+            let mut found_failed = false;
+            let mut saved = service.saved.lock().await;
+            for (id, encoded) in computed {
+                if let Some(c) = saved.conversations.get_mut(&id)
+                    && decode_cached_outcome(&c.last_turn_outcome).is_none()
+                {
+                    if crate::service_history::turn_outcome_is_failed(&encoded) {
+                        found_failed = true;
+                    }
+                    c.last_turn_outcome = encoded;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = service.persist_locked(&mut saved, None).await;
+            }
+            drop(saved);
+            if found_failed
+                && let Some(controller) = service.controller.get().and_then(Weak::upgrade)
+            {
+                controller.publish_event(json!({
+                    "method": "remote/sidebarChanged",
+                    "params": { "reason": "antigravityOutcomeBackfill" }
+                }));
+            }
+        });
+    }
+
     fn spawn_catalog_warmup(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
         let weak = Arc::downgrade(self);
         runtime.spawn(async move {
@@ -1791,10 +1919,39 @@ impl Antigravity {
             self.saved.publish(saved);
             anyhow::bail!("Antigravity 业务存储曾写入失败，已暂停新的派发；请检查磁盘后退出并重新启动 Elves");
         }
+        // 写盘前对目标会话执行可失败物化并序列化：彻底消除 Check-Before-Load 漏洞；
+        // 若遇单会话瞬时读锁错误（尚未触碰磁盘/SQLite 写入），仅回滚本次未提交改动到已发布基线并返回错误，
+        // 绝不置位全局 `storage_failed` 熔断其他健康会话。
+        let body = if let Some(id) = touched_turn_id
+            && let Some(c) = saved.conversations.get_mut(id)
+        {
+            let Ok(slice) = c.turns.try_materialize() else {
+                *saved = (*self.saved.read_snapshot()).clone();
+                self.saved.publish(saved);
+                anyhow::bail!(
+                    "Antigravity 会话 {} 正文侧文件读取失败，已阻止覆盖写入以保护历史记录",
+                    id
+                );
+            };
+            Some((
+                self.directory.join(TURNS_DIR).join(format!("{id}.json")),
+                serde_json::to_vec(slice)?,
+            ))
+        } else {
+            None
+        };
         let result = async {
-            let body = touched_turn_id.and_then(|id| saved.conversations.get(id).map(|c| (id,c)))
-                .map(|(id,c)| Ok::<_,anyhow::Error>((self.directory.join(TURNS_DIR).join(format!("{id}.json")),serde_json::to_vec(&c.turns)?)))
-                .transpose()?;
+            // 更新本次触碰会话的末轮结果摘要，同时顺带补齐任意已加载但尚未建索引的旧存档会话。
+            for (id, c) in saved.conversations.iter_mut() {
+                let is_touched = touched_turn_id == Some(id.as_str());
+                if (is_touched || decode_cached_outcome(&c.last_turn_outcome).is_none())
+                    && let Some(loaded) = c.turns.loaded_slice()
+                {
+                    c.last_turn_outcome = encode_cached_outcome(
+                        crate::service_history::latest_turn_outcome(loaded, false),
+                    );
+                }
+            }
             let metadata = serde_json::to_value(&*saved)?;
             if let Some((path, bytes)) = body {
                 tokio::task::spawn_blocking(move || crate::settings::atomic_write(&path, &bytes))
@@ -2168,7 +2325,8 @@ impl Antigravity {
                     .map(str::to_owned)
                     .collect();
             }
-            if conv.turns.is_empty() && !replay_turns.is_empty() {
+            let mut turns_replaced = false;
+            if !replay_turns.is_empty() && conv.turns.try_materialize().is_ok_and(|s| s.is_empty()) {
                 // 分叉自未加载历史的外部会话在后续补回放时，必须将分支前历史标为 `_agyInheritedHistory`，
                 // 防止外部 CLI 在新分支续聊后 `merge_local_turns` 用新转录覆盖丢失分支前历史。
                 let next_turns = if conv.forked_from.is_some() {
@@ -2179,8 +2337,11 @@ impl Antigravity {
                 conv.turns = next_turns.into();
                 conv.edit_history_head = format!("agy-head-{}", conv.turns.len());
                 updated_any = true;
+                turns_replaced = true;
             }
-            let _ = self.persist_locked(&mut saved, Some(id)).await;
+            let _ = self
+                .persist_locked(&mut saved, turns_replaced.then_some(id))
+                .await;
         }
         Ok(updated_any)
     }

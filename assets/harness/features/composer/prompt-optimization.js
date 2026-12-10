@@ -26,6 +26,8 @@ import { availableSessionInstances, installedSessionInstances } from "../session
 import { readCachedInstanceModels } from "../session/thread-cache.js";
 import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
 
+import { setPromptOptimizationSettingsDialog } from "./prompt-optimization-state.js";
+
 export let promptOptimizationSettingsDialog = null;
 
 // 用户要求提示词优化仅开放支持独立替换系统提示词的 Codex 与 Claude 实例（不开放 Antigravity），默认选中 codex:local。
@@ -151,7 +153,10 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
       modelEpoch++;
       unsubscribeShared?.();
       unsubscribeShared = null;
-      if (promptOptimizationSettingsDialog === modal.dialog) promptOptimizationSettingsDialog = null;
+      if (promptOptimizationSettingsDialog === modal.dialog) {
+        promptOptimizationSettingsDialog = null;
+        setPromptOptimizationSettingsDialog(null);
+      }
     },
   });
   const { dialog, closeButton: close, body, foot: footer } = modal;
@@ -285,6 +290,7 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
   };
 
   promptOptimizationSettingsDialog = dialog;
+  setPromptOptimizationSettingsDialog(dialog);
   modal.open();
 
   function syncEffort(preferred) {

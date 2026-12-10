@@ -922,7 +922,16 @@ impl Antigravity {
                 } else {
                     json!({ "type": "idle" })
                 };
-                let last_turn_outcome = crate::service_history::latest_turn_outcome(&c.turns, active);
+                // 冷侧边会话正文未加载时优先复用已建索引的持久化摘要；旧存档未建索引（None）时按需计算防止丢红三角。
+                let last_turn_outcome = if let Some(turns) = c.turns.loaded_slice() {
+                    crate::service_history::latest_turn_outcome(turns, active)
+                } else if active {
+                    Value::Null
+                } else if let Some(cached) = decode_cached_outcome(&c.last_turn_outcome) {
+                    cached
+                } else {
+                    crate::service_history::latest_turn_outcome(&c.turns, active)
+                };
                 let failed = crate::service_history::turn_outcome_is_failed(&last_turn_outcome);
                 let priority = json!({
                     "status": status,
@@ -1070,7 +1079,16 @@ impl Antigravity {
             let waiting_reply = flags.iter().any(|f| *f == "waitingOnUserInput");
             let waiting_unknown = has_waiting && !waiting_approval && !waiting_reply;
             let active = c.active();
-            let outcome = crate::service_history::latest_turn_outcome(&c.turns, active);
+            // 冷侧边会话正文未加载时优先复用已建索引的持久化摘要；旧存档未建索引（None）时按需计算防止丢红三角。
+            let outcome = if let Some(turns) = c.turns.loaded_slice() {
+                crate::service_history::latest_turn_outcome(turns, active)
+            } else if active {
+                Value::Null
+            } else if let Some(cached) = decode_cached_outcome(&c.last_turn_outcome) {
+                cached
+            } else {
+                crate::service_history::latest_turn_outcome(&c.turns, active)
+            };
             let error = crate::service_history::turn_outcome_is_failed(&outcome);
             let active_queue = c.remote_queue.has_active_queue();
 
@@ -1387,6 +1405,7 @@ impl Antigravity {
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
             rewound_transcript_len: None,
+            last_turn_outcome: encode_cached_outcome(Value::Null),
             turns: SharedTurns::default(),
         };
 

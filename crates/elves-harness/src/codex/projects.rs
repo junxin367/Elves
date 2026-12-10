@@ -420,10 +420,26 @@ impl CodexHarness {
 
     pub(super) async fn project_preferences(&self) -> anyhow::Result<ProjectPreferences> {
         let home = self.project_home();
+        let meta_home = home.clone();
+        // 按 `.codex-global-state.json` 的 (mtime, len) 缓存解析结果，文件未改动时直接复用内存快照，避免每次 sidebar 读盘解析。
+        let stamp = tokio::task::spawn_blocking(move || {
+            let meta = std::fs::metadata(meta_home.join(".codex-global-state.json")).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((cached_home, cached_stamp, cached_prefs)) =
+            self.project_preferences.lock().await.as_ref()
+            && *cached_home == home
+            && *cached_stamp == stamp
+        {
+            return Ok(cached_prefs.clone());
+        }
         let read_home = home.clone();
         let preferences =
             tokio::task::spawn_blocking(move || ProjectPreferences::load(&read_home)).await??;
-        *self.project_preferences.lock().await = Some((home, preferences.clone()));
+        *self.project_preferences.lock().await = Some((home, stamp, preferences.clone()));
         Ok(preferences)
     }
 
@@ -435,8 +451,8 @@ impl CodexHarness {
                     .lock()
                     .await
                     .as_ref()
-                    .filter(|(home, _)| *home == self.project_home())
-                    .map(|(_, preferences)| preferences.clone())
+                    .filter(|(home, _, _)| *home == self.project_home())
+                    .map(|(_, _, preferences)| preferences.clone())
                     .unwrap_or_default(),
                 Some(format!(
                     "Codex App 项目和置顶排序同步失败，暂保留已有项目记录：{failure:#}"

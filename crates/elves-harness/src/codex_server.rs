@@ -282,6 +282,8 @@ async fn start_once(
     };
     let process_id = child.id().context("无法读取 Elves 私有 Codex 服务进程号")?;
     let deadline = Instant::now() + START_TIMEOUT;
+    // 启动初期前快后慢退避探活（30 -> 60 -> 120 -> 200ms），缩短 Codex 私有服务冷启动就绪后的量化空等。
+    let mut poll_ms = 30u64;
     let ready = loop {
         if let Ok(Some(status)) = child.try_wait() {
             break Err(anyhow::anyhow!(
@@ -300,7 +302,12 @@ async fn start_once(
                 stderr_tail(codex_home)
             ));
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = match poll_ms {
+            30 => 60,
+            60 => 120,
+            _ => 200,
+        };
     };
     let identity = ready.and_then(|()| {
         process_identity(process_id).context("无法核对 Elves 私有 Codex 服务进程身份")

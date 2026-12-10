@@ -2268,7 +2268,12 @@ test("模型目录恢复保留 Fast 元数据，缺失 Fast 或 Ultra 过滤的�
     };
     vm.createContext(context);
   context.nativeConnectionVersion ??= 1;
-    vm.runInContext(sourceSection("async function restoreReadViews("), context);
+    vm.runInContext(
+      sourceSection("async function prefetchReadViews(", "async function restoreReadViews(")
+      + "\n"
+      + sourceSection("async function restoreReadViews("),
+      context
+    );
     await context.restoreReadViews(context.session);
     assert.equal(context.models.length, version === currentModelCatalogCacheVersion ? 1 : 0);
     if (version === currentModelCatalogCacheVersion) {

@@ -742,6 +742,7 @@ export const vm = {
       resetComposerMetrics() {}, syncComposerMetrics() {}, fitComposerMetrics() {}, normalizeComposerMetrics: () => null,
       syncClientUnreadBadge() {}, startClientUnreadBadgePolling() {}, stopClientUnreadBadgePolling() {},
       promptOptimizationSettingsDialog: null,
+      getPromptOptimizationSettingsDialog: () => null,
       syncWorkspaceSidePanelState() {},
       workspaceSidePanel: false,
       appearance: { sessionTypes: { codex: true, claude: false }, sessionFilter: "all" },

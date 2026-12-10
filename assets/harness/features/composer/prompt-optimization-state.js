@@ -7,6 +7,15 @@ const MAX_RETAINED_OPTIMIZED_RECORDS = 64;
 
 export const promptOptimizations = new Map();
 export const promptOptimizationHosts = new Set();
+let activeSettingsDialog = null;
+
+export function getPromptOptimizationSettingsDialog() {
+  return activeSettingsDialog;
+}
+
+export function setPromptOptimizationSettingsDialog(dialog) {
+  activeSettingsDialog = dialog || null;
+}
 
 export function normalizePromptOptimizationText(text) {
   return String(text ?? "").replace(/\r\n?/g, "\n");

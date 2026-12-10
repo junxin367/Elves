@@ -1,5 +1,5 @@
 //! 实例的原生全局配置与远程会话覆盖分开保存；会话菜单不得改写用户配置文件。
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -861,26 +861,109 @@ fn missing_claude_recap_default(text: &str) -> Result<Option<String>, ApiError> 
     updated_claude_recap(text, false).map(Some)
 }
 
+/// 已确认无需自动写入回顾默认值的 Claude 实例短缓存（TTL 120s），避免每次 `/api/settings/environments` 重复同步读盘或触碰 UNC 路径。
+fn recap_init_cache() -> &'static std::sync::Mutex<HashMap<(String, PathBuf), Instant>> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<(String, PathBuf), Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+const RECAP_INIT_CACHE_TTL: Duration = Duration::from_secs(120);
+
+#[cfg(test)]
 pub(super) async fn initialize_claude_recaps(
     environments: &[super::preferences::Environment],
     authorization: &HarnessAuthorization,
     read_only: bool,
 ) -> Vec<Value> {
-    let mut results = Vec::new();
-    for instance in super::instances::catalog(environments)
+    initialize_claude_recaps_with_force(environments, authorization, read_only, true).await
+}
+
+pub(super) async fn initialize_claude_recaps_with_force(
+    environments: &[super::preferences::Environment],
+    authorization: &HarnessAuthorization,
+    read_only: bool,
+    force: bool,
+) -> Vec<Value> {
+    let candidates: Vec<_> = super::instances::catalog(environments)
         .into_iter()
         .filter(|instance| instance.backend == "claude" && instance.ready)
-    {
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // 严格遵守“绝不唤醒已停止 WSL 发行版”约束：正式运行下仅对本机或当前已处于 Running 态的 WSL 实例检查配置，
+    // 彻底避免经 `\\wsl.localhost\<distro>\...` UNC 路径冷拉起已停止的 WSL 虚拟机（隔离测试夹具保留原有直测路径）。
+    #[cfg(not(test))]
+    let running_wsl: Vec<String> = if candidates.iter().any(|instance| !instance.distribution.is_empty()) {
+        super::preferences::running_wsl_distributions().await
+    } else {
+        Vec::new()
+    };
+    let mut results = Vec::new();
+    for instance in candidates {
+        #[cfg(not(test))]
+        if !instance.distribution.is_empty()
+            && !running_wsl
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&instance.distribution))
+        {
+            results.push(json!({"instanceId": instance.id, "initialized": false, "skippedStoppedWsl": true}));
+            continue;
+        }
+        let target = match config_target(environments, &instance.id) {
+            Ok(target) => target,
+            Err(failure) => {
+                results.push(json!({
+                    "instanceId": instance.id,
+                    "initialized": false,
+                    "error": failure.message,
+                    "code": failure.status_code()
+                }));
+                continue;
+            }
+        };
+        let cache_key = (instance.id.clone(), target.path.clone());
+        if !force
+            && recap_init_cache()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&cache_key)
+                .is_some_and(|at| at.elapsed() < RECAP_INIT_CACHE_TTL)
+        {
+            results.push(json!({"instanceId": instance.id, "initialized": false}));
+            continue;
+        }
         let result = async {
-            let target = config_target(environments, &instance.id)?;
-            let _serial = config_write_lock().await;
-            let (text, revision) = read_file(&target.path)?;
-            let Some(updated) = missing_claude_recap_default(&text)? else {
+            // 先在阻塞线程池无锁只读检查；99% 场景已有明确配置，直接缓存并跳过全局 CONFIG_WRITE 写锁。
+            let read_path = target.path.clone();
+            let (text, _revision) =
+                tokio::task::spawn_blocking(move || read_file(&read_path))
+                    .await
+                    .map_err(|_| ApiError::new(500, "读取 Claude 配置任务异常"))??;
+            if missing_claude_recap_default(&text)?.is_none() {
+                recap_init_cache()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(cache_key.clone(), Instant::now());
                 return Ok(false);
-            };
+            }
             if read_only {
                 return Err(ApiError::new(403, "当前为只读访问，未自动关闭回顾"));
             }
+            // 确需写入默认值时再持全局写锁并复读防并发竞态。
+            let _serial = config_write_lock().await;
+            let write_read_path = target.path.clone();
+            let (fresh_text, revision) =
+                tokio::task::spawn_blocking(move || read_file(&write_read_path))
+                    .await
+                    .map_err(|_| ApiError::new(500, "读取 Claude 配置任务异常"))??;
+            let Some(updated) = missing_claude_recap_default(&fresh_text)? else {
+                recap_init_cache()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(cache_key.clone(), Instant::now());
+                return Ok(false);
+            };
             save_settings_file(
                 &target,
                 &updated,
@@ -889,6 +972,10 @@ pub(super) async fn initialize_claude_recaps(
                 authorization,
             )
             .await?;
+            recap_init_cache()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(cache_key.clone(), Instant::now());
             Ok(true)
         }
         .await;

@@ -135,10 +135,38 @@ impl ReceiptWrite {
 }
 
 impl ReceiptLog {
+    #[cfg(test)]
     pub(crate) fn start(state_dir: &Path, receipts: &HashMap<String, Receipt>, rewrite: bool) -> anyhow::Result<Self> {
         let database = crate::storage::Database::open(state_dir)?;
         if rewrite { database.write(crate::storage::Domain::Receipts, receipts)?; }
         Ok(Self { database, pending_lines: AtomicUsize::new(0), pending_bytes: AtomicU64::new(0) })
+    }
+
+    /// 增量持久化启动期恢复的少量 `pending -> unknown` 回执，避免整域重写全部 20,000 条回执表，
+    /// 并经单事务同步提交确认落盘，防止启动阶段数据库写入错误被静默吞掉。
+    pub(crate) fn start_with_recovered(
+        state_dir: &Path,
+        receipts: &HashMap<String, Receipt>,
+        recovered_keys: &[String],
+        rewrite_all: bool,
+    ) -> anyhow::Result<Self> {
+        let database = crate::storage::Database::open(state_dir)?;
+        if rewrite_all {
+            database.write(crate::storage::Domain::Receipts, receipts)?;
+        } else if !recovered_keys.is_empty() {
+            let mut updates = Vec::with_capacity(recovered_keys.len());
+            for key in recovered_keys {
+                if let Some(receipt) = receipts.get(key) {
+                    updates.push((key.clone(), Some(serde_json::to_value(receipt)?)));
+                }
+            }
+            database.write_records(crate::storage::Domain::Receipts, updates)?;
+        }
+        Ok(Self {
+            database,
+            pending_lines: AtomicUsize::new(0),
+            pending_bytes: AtomicU64::new(0),
+        })
     }
 
     // 必须在持有授权锁时提交，释放锁后才 await；同一存储线程保证受理和完成不会乱序覆盖。

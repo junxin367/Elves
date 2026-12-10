@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, ERROR_ACCESS_DENIED, ERROR_TIMEOUT, GetLastError, HANDLE, HWND, LPARAM,
-    MAX_PATH, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WPARAM,
+    MAX_PATH, RPC_E_CHANGED_MODE, STILL_ACTIVE, WAIT_OBJECT_0, WPARAM,
 };
 #[cfg(windows)]
 use windows::Win32::Security::{
@@ -42,7 +42,7 @@ use windows::Win32::System::Registry::{
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
     CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW,
-    LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    GetExitCodeProcess, LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
     PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTUPINFOW, TerminateProcess,
     WaitForSingleObject,
@@ -1408,8 +1408,29 @@ pub fn activate_process_window(process_id: u32) -> bool {
     }
 }
 
+/// O(1) 检查单个 PID 当前是否仍存活，避免仅查单个进程时调用全系统 `enumerate_processes()`。
 #[cfg(windows)]
-fn query_process_image_path(process_id: u32) -> Option<PathBuf> {
+pub fn is_process_running(process_id: u32) -> bool {
+    if process_id == 0 {
+        return false;
+    }
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) })
+    else {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    };
+    if handle.is_invalid() {
+        return false;
+    }
+    let _guard = HandleGuard(handle);
+    let mut exit_code = 0u32;
+    if unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_err() {
+        return true;
+    }
+    exit_code == STILL_ACTIVE.0 as u32
+}
+
+#[cfg(windows)]
+pub fn query_process_image_path(process_id: u32) -> Option<PathBuf> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()? };
     if handle.is_invalid() {
         return None;
