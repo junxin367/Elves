@@ -387,14 +387,13 @@
  * 菜单行使用独立变量 --menu-item-height（桌面、窄窗与触屏统一 32px，满足 32×32px 触摸底线）与 5px 10px 内边距，
  * 避免改动 --control-menu-height 影响菜单外按钮；大字号与多行说明仍允许自然撑高。 */
 /* 用户确认采用方案 A 克制双层浮影（近距压边 + 中距柔扩散），统一通过 --menu-shadow 覆盖会话菜单与弹出菜单：
- * 浅色默认 0 10px 28px rgba(15,23,42,.12), 0 2px 6px rgba(15,23,42,.06)，
- * 深色由上方 :root:not([data-theme=light]) 与 :root[data-theme=dark] 覆写为 0 12px 32px rgba(0,0,0,.44), 0 2px 8px rgba(0,0,0,.28)，
- * 独立代理管理器 harness-bridge.css 保持同值同步核对。 */
-:root{--control-font-size-lg:14px;--control-font-size-md:13px;--control-font-size-sm:12px;--menu-font-size:13px;--menu-description-font-size:11px;--menu-search-font-size:12px;--menu-padding:4px;--menu-item-height:32px;--menu-item-padding-block:5px;--menu-item-padding-inline:10px;--menu-item-gap:8px;--menu-label-gap:4px;--duration-menu-exit:120ms;--menu-shadow:0 10px 28px rgba(15,23,42,.12),0 2px 6px rgba(15,23,42,.06)}
+ * 浅色默认（0 10px 28px rgba(15,23,42,.12), 0 2px 6px rgba(15,23,42,.06)）与深色覆写统一定义在 tokens.css 的 @layer tokens 中，
+ * 避免本文件经 layer(components) 引入后压制深色主题变量；独立代理管理器 harness-bridge.css 保持同值同步核对，.ui-menu 同步保留浅色回退值兜底。 */
+:root{--control-font-size-lg:14px;--control-font-size-md:13px;--control-font-size-sm:12px;--menu-font-size:13px;--menu-description-font-size:11px;--menu-search-font-size:12px;--menu-padding:4px;--menu-item-height:32px;--menu-item-padding-block:5px;--menu-item-padding-inline:10px;--menu-item-gap:8px;--menu-label-gap:4px;--duration-menu-exit:120ms}
 /* 用户要求同一菜单组内菜单项高度保持统一：无描述项可留空但不得缩小高度；
  * --menu-item-described-height 按当前菜单主字号（1.4 行高）、主副间距（4px）、说明字号（1.5 行高）与上下内边距（各 5px）动态同步。 */
 :root{--menu-item-described-height:calc(var(--menu-font-size) * 1.4 + var(--menu-label-gap) + var(--menu-description-font-size) * 1.5 + var(--menu-item-padding-block) * 2)}
-.ui-menu{padding:var(--menu-padding);background:var(--control-bg,var(--side));color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup);box-shadow:var(--menu-shadow);font-family:var(--ui-font-family);font-size:var(--menu-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;z-index:var(--layer-menu)}
+.ui-menu{padding:var(--menu-padding);background:var(--control-bg,var(--side));color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup);box-shadow:var(--menu-shadow,0 10px 28px rgba(15,23,42,.12),0 2px 6px rgba(15,23,42,.06));font-family:var(--ui-font-family);font-size:var(--menu-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;z-index:var(--layer-menu)}
 /* 用户要求模型、权限、右键、＋及 Slash 菜单的操作项和分组标题禁选；仅作用于控件本身，
  * 不对 .ui-menu / .ui-popup 禁选，菜单搜索框、独立说明和错误原因仍能选中复制。 */
 .menu-item,.menu-button,.menu-title,.menu-group-label,.menu-help{-webkit-user-select:none;user-select:none}

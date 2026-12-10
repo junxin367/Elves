@@ -25,7 +25,8 @@
 .ui-segmented.scheduled-status-tabs>.ui-segmented-item{height:30px;padding:0 10px;gap:5px;flex-shrink:0}
 .scheduled-tab-count{display:inline-flex;align-items:center;justify-content:center;min-width:16px;padding:0 4px;border-radius:999px;background:color-mix(in srgb,var(--text) 8%,transparent);font-size:.7rem;line-height:1.4;font-variant-numeric:tabular-nums;color:inherit;opacity:.85}
 .scheduled-toolbar-filters{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
-.scheduled-filter-select{min-width:136px;max-width:220px;height:36px;min-height:36px;border:1px solid var(--line);background:var(--composer-bg,var(--bg));padding:0 var(--ui-control-pad-x,10px);font-size:var(--control-font-size-md)}
+/* 边框、底色与 hover/focus/expanded 态交由 shared-ui.css 的 .select-trigger--md 统一承接，避免 @layer features 常态压死组件交互态。 */
+.scheduled-filter-select{min-width:136px;max-width:220px;height:36px;min-height:36px;padding:0 var(--ui-control-pad-x,10px);font-size:var(--control-font-size-md)}
 .scheduled-filter-select>.select-label,.scheduled-select>.select-label{flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scheduled-list-host,.scheduled-list{width:100%}
 .scheduled-list-host{display:flex;flex-direction:column;flex:1 0 auto}
@@ -98,10 +99,11 @@
 .scheduled-field-hint[hidden]{display:none}
 .scheduled-field-error{font-size:.78rem;color:var(--danger);line-height:1.45;overflow-wrap:anywhere}
 .scheduled-field-error[hidden]{display:none}
-.ui-textarea.scheduled-textarea{min-height:220px;resize:vertical;line-height:1.55}
+.ui-textarea.scheduled-textarea{min-height:220px;line-height:1.55}
+.ui-textarea.scheduled-textarea:not(:disabled){resize:vertical}
 .scheduled-input{width:100%}
 .ui-input.scheduled-cron-input{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.scheduled-select{width:100%;height:36px;min-height:36px;border:1px solid var(--line);background:var(--composer-bg,var(--bg));padding:0 var(--ui-control-pad-x,10px);font-size:var(--control-font-size-md)}
+.scheduled-select{width:100%;height:36px;min-height:36px;padding:0 var(--ui-control-pad-x,10px);font-size:var(--control-font-size-md)}
 .scheduled-select:disabled{opacity:.55;cursor:not-allowed}
 .ui-segmented.scheduled-mode-segmented{display:grid;width:100%;grid-template-columns:repeat(6,minmax(0,1fr))}
 .ui-segmented.scheduled-mode-segmented>.ui-segmented-item{padding:0 4px;width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis}
@@ -434,7 +436,8 @@
 .settings-prompt-heading h2{font-size:1.14286rem;overflow-wrap:anywhere}
 .settings-prompt-heading>button{flex-shrink:0}
 .settings-prompt-body{min-height:0;overflow:auto;overscroll-behavior:contain;padding:12px 16px}
-.settings-prompt-dialog .instruction-content{height:clamp(140px,40dvh,360px);min-height:0;resize:none;background:var(--composer-bg,var(--side));overscroll-behavior:contain}
+.settings-prompt-dialog .instruction-content{height:clamp(140px,40dvh,360px);min-height:0;resize:none;overscroll-behavior:contain}
+.settings-prompt-dialog .instruction-content:not(:hover),.settings-prompt-dialog .instruction-content:disabled,.settings-prompt-dialog .instruction-content:focus{background:var(--composer-bg,var(--side))}
 .settings-prompt-default{margin-top:8px;font-size:.85714rem}
 .settings-prompt-default summary{cursor:pointer}
 .settings-prompt-default pre{max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--code-font-family,monospace);line-height:1.6}
@@ -445,7 +448,7 @@
 .confirmation-dialog.thread-rename-dialog{padding:0}
 .thread-rename-dialog form{display:grid;gap:16px}
 .thread-rename-field{display:flex;flex-direction:column;gap:8px;font-size:.92857rem}
-.thread-rename-field .ui-input{background:var(--composer-bg,var(--side))}
+.thread-rename-field .ui-input:not(:hover),.thread-rename-field .ui-input:disabled,.thread-rename-field .ui-input:focus{background:var(--composer-bg,var(--side))}
 .thread-rename-dialog .thread-rename-error{margin:0;color:var(--danger);font-size:.85714rem}
 @media(max-width:760px){.appearance-font input{width:100%;max-width:120px;min-width:48px}.appearance-font{flex:1;justify-content:flex-end}.appearance-field{gap:12px}.appearance-field>span:first-child{flex-shrink:0}.appearance-thread-limit-field>span:first-child{min-width:0;flex-shrink:1;line-height:1.4}}
 @media(max-width:760px){
@@ -473,8 +476,10 @@
 .appearance-color-footer{display:flex;align-items:center;gap:10px;min-width:0}
 .appearance-color-footer>.color-hex{flex:1;width:auto;min-width:0}
 .color-hex{font-family:Consolas,monospace;font-size:.85714rem}
-/* 用户要求模型搜索及设置输入框复用会话输入框表面色；排除滑条、开关和文件选择器，避免破坏各自轨道及选中状态。 */
-.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.ui-datetime-input),.appearance-screen textarea,.appearance-color-picker .color-hex{background:var(--composer-bg,var(--side))}
+/* 用户要求模型搜索及设置输入框复用会话输入框表面色；排除滑条、开关和文件选择器，避免破坏各自轨道及选中状态；
+ * textarea 与取色器 HEX 框限定非 hover/disabled/focus 态，避免 @layer features 压死 shared-ui.css 的组件 hover 高亮。 */
+.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.ui-datetime-input){background:var(--composer-bg,var(--side))}
+.appearance-screen textarea:not(:hover),.appearance-screen textarea:disabled,.appearance-screen textarea:focus,.appearance-color-picker .color-hex:not(:hover),.appearance-color-picker .color-hex:disabled,.appearance-color-picker .color-hex:focus{background:var(--composer-bg,var(--side))}
 .appearance-screen .select-trigger{background:var(--composer-bg,var(--side))}
 :root:not([data-input-modality=pointer]) .appearance-screen .select-trigger:focus-visible,.appearance-screen .select-trigger[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
 @media(hover:hover) and (pointer:fine){.appearance-screen .select-trigger:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
@@ -562,8 +567,10 @@
 .workspace-open-in-antigravityCli{color:#3186ff}
 .workspace-open-in-codexCli{color:var(--text);color:light-dark(var(--text),#fff)}
 .workspace-open-in-rider>span,.workspace-open-in-intellij>span{display:block;width:100%;height:100%;border-radius:2px;background:linear-gradient(135deg,#f2673e,#d94583 55%,#8771e5);color:#fff;font:700 8px/1 "Segoe UI",sans-serif;text-align:center;align-content:center}
-/* 用户确认 Open in 只放应用项、保留 178px 宽与专用定位；行高、字号、图标、内边距改用公共规范，效果图不作为依据。 */
-.workspace-open-in-menu.ui-popup{width:178px;animation:none}
+/* 用户确认 Open in 只放应用项、保留 178px 宽与专用定位；行高、字号、图标、内边距改用公共规范，效果图不作为依据。
+ * 打开态禁用动画限定 :not(.ui-menu-closing)，避免 @layer features 压掉 shared-ui.css 的 120ms 退场淡出。 */
+.workspace-open-in-menu.ui-popup{width:178px}
+.workspace-open-in-menu.ui-popup:not(.ui-menu-closing){animation:none}
 .ui-menu .workspace-open-in-rider>span,.ui-menu .workspace-open-in-intellij>span{font-size:.5em}
 .workspace-open-in-menu .popup-option-label{overflow:hidden;white-space:nowrap}
 .workspace-open-in-menu .popup-option-label>span{overflow:hidden;text-overflow:ellipsis}
@@ -710,27 +717,6 @@
 @container task-detail (max-width:499px){.task-detail-meta,.task-detail-skeleton-meta{gap:8px}.task-detail-facts,.task-detail-skeleton-facts{gap:6px}}
 @container task-detail (max-width:383px){.task-detail-meta,.task-detail-skeleton-meta{gap:8px}.task-detail-facts,.task-detail-skeleton-facts{gap:4px}.task-detail-summary,.task-detail-content,.task-detail-skeleton-summary,.task-detail-skeleton-pre{padding-inline:12px}.task-detail-toolbar,.task-detail-skeleton-toolbar{padding-inline:12px}.task-detail-tabs,.task-detail-skeleton-tabs{gap:12px}}
 .workspace-reader-view{position:absolute;inset:0;min-width:0;min-height:0;overflow:hidden}
-/* 用户要求同文档统一架构承载 PC 右侧侧边会话与只读子智能体标签：不再使用 iframe 冷启动，
-   直接复用主文档状态池、样式变量与原生桥；容器内按自身可用宽度设置对称留白，避免继承主栏 50vw 居中计算。 */
-.conversation-pane{position:relative;display:flex;flex-direction:column;width:100%;height:100%;min-width:0;min-height:0;overflow:hidden;background:transparent;container-type:inline-size;container-name:conversation-pane}
-.conversation-pane--side,.conversation-pane--subagent{--content-padding-start:18px;--content-padding-end:18px;--content-half-width:max(0px,calc((100% - 36px)/2))}
-.conversation-pane--side>.messages-shell>.messages,.conversation-pane--subagent>.messages-shell>.messages{padding:22px var(--content-padding-end) calc(22px + var(--messages-shrink-buffer,0px)) var(--content-padding-start)}
-.conversation-pane--side>.composer-area{padding:4px 12px calc(20px + var(--safe-area-bottom))}
-.conversation-pane--side .composer-context:has(>.queued-area:not([hidden]),>.scheduled-area:not([hidden]),>.goal-area:not([hidden])){margin-inline:8px}
-.conversation-pane--side .scheduled-messages{display:flex;flex-direction:column;min-height:0}
-.conversation-pane--side .scheduled-message-row{display:flex;align-items:center;gap:8px;min-width:0;min-height:var(--composer-context-row-height);padding:4px 7px 4px 10px;flex-shrink:0}
-.conversation-pane--side .scheduled-message-row+.scheduled-message-row{box-shadow:inset 0 1px var(--line)}
-.conversation-pane--side .scheduled-message-info{display:flex;align-items:center;gap:8px;flex:1 1 auto;min-width:0;overflow:hidden}
-.conversation-pane--side .scheduled-message-time{flex:0 0 auto;font-size:.78571rem;font-weight:500;color:var(--text);white-space:nowrap;font-variant-numeric:tabular-nums}
-.conversation-pane--side .scheduled-message-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
-.conversation-pane--side .goal-status{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;min-height:var(--composer-context-row-height);padding:6px 10px}
-.conversation-pane--side .goal-status-copy{display:flex;flex-direction:column;gap:2px;flex:1 1 auto;min-width:0}
-.conversation-pane--side .goal-status-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
-.conversation-pane--side .goal-status-head>strong,.conversation-pane--side .goal-status-copy>strong{font-size:.85714rem;font-weight:600;line-height:1.3}
-.conversation-pane--side .goal-status-copy>.muted{font-size:.78571rem;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.conversation-pane--side .composer-toolbar>.composer-controls{gap:4px}
-.conversation-pane--side .composer-toolbar .model-button{max-width:100%;min-width:0}
-.conversation-pane--side .user-bubble,.conversation-pane--subagent .user-bubble{max-width:95%}
 /* 独立文件预览沿用标签里的完整文件/差异组件，铺满内容窗口，不创建聊天或额外的右侧面板。 */
 .standalone-file-preview{background:var(--bg);font-family:var(--ui-font-family,inherit)}
 .standalone-file-preview>.session-tools-status{padding:20px}
@@ -753,11 +739,10 @@
 /* 顶栏位于独立 flex 槽中（不浮于滚动正文上方），仅在开启自定义背景图（data-has-background="true"）时
    启用全宽 backdrop-filter 高斯模糊；无背景图时省去默认 blur(10px)，视觉一致且消除每帧 3D 模糊 Shader 开销。 */
 .session-tools-heading{min-height:52px;padding-block:6px;background:color-mix(in srgb,var(--bg) 72%,transparent)}
-.conversation-header{min-height:calc(52px + var(--safe-area-top));padding-top:calc(6px + var(--safe-area-top));padding-bottom:6px;background:color-mix(in srgb,var(--bg) 72%,transparent)}
-:root[data-has-background="true"] .session-tools-heading,:root[data-has-background="true"] .conversation-header{backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
-.thread-heading,.session-tools-heading-copy{gap:5px}
-.thread-title-line,.thread-heading strong,.session-tools-heading h1{font-size:1rem;line-height:normal}
-.thread-heading>span,.session-tools-heading-path,.session-tools-heading-location{font-size:.71429rem}
+:root[data-has-background="true"] .session-tools-heading{backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+.session-tools-heading-copy{gap:5px}
+.session-tools-heading h1{font-size:1rem;line-height:normal}
+.session-tools-heading-path,.session-tools-heading-location{font-size:.71429rem}
 /* 路径与分支保留 8px 间距、Git 图标和边框，分支最多占 45%，各自省略长文本；取消原先固定 22px 行高以对齐会话副标题。 */
 .session-tools-heading-location{display:flex;align-items:center;gap:8px;min-width:0;min-height:0}
 .session-tools-heading-location>.session-tools-heading-path{min-width:0;flex:0 1 auto}
@@ -849,6 +834,11 @@
   .session-tools-heading-path,.session-tools-heading-location{font-size:.64286rem}
 }
 @media(prefers-reduced-motion:reduce){.session-tools-screen,.session-tools-screen.session-tools-visible{transition-duration:1ms}}
+/* PC 右侧标签面板嵌入态须与 .session-tools-screen 同在 @layer features 且位于其全部全屏/移动端/减少动态规则之后，
+ * 防止 @layer features 全屏 fixed/inset:0/z-index:300 反压导致右侧打开文件/变更标签遮盖主聊天窗与输入区（Fix-1 P0-1）。 */
+.workspace-reader-view>.session-tools-screen{position:absolute;inset:0;z-index:1;width:100%;height:100%;padding:0;background:transparent;transform:none;transform-origin:initial;opacity:1;transition:none;will-change:auto}
+.workspace-reader-view .session-tools-back{display:none}
+.workspace-reader-view .session-tools-heading{gap:8px;padding-inline:12px}
 @media(max-width:760px){
   /* 用户要求手机导航从效果稿首版 124px 收窄到默认 104px，并保留 44px 触摸行高；
      7.42857rem = 104 / 默认 14px，放大程序字号时同步放宽，避免“自定义指令”等五字标题被截断。 */
@@ -1096,7 +1086,7 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 }
 .appearance-hint{margin:8px 0 16px;color:var(--text-secondary);font-size:.85714rem;line-height:1.6;overflow-wrap:anywhere}
 .appearance-number{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
-.appearance-number>input[aria-invalid=true]{border-color:var(--danger)}
+.appearance-number>input[aria-invalid=true]:not(:focus){border-color:var(--danger)}
 /* 用户要求缓存与压缩数值项（上下文大小、自动压缩阈值）右侧并排展示“对应 CLI 实际数值 + 输入框”；PC 单行靠右对齐，手机折行避免挤压说明；输入框内部数值保持公共组件默认左对齐，不右贴单位。 */
 .instance-setting-number-control{gap:10px;max-width:65%;min-width:0;justify-content:flex-end}
 .instance-setting-cli-value{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:.85714rem;font-variant-numeric:tabular-nums}
@@ -1132,7 +1122,8 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .instruction-selector-field .select-trigger{width:100%;max-width:100%}
 .instruction-selectors>.instruction-path{flex:1 1 auto;min-width:0;margin:0 0 4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .instruction-path{user-select:text}
-.instruction-content{display:block;width:100%;height:45dvh;min-height:180px;resize:vertical;font-size:var(--code-font-size,12px);line-height:1.7;tab-size:2}
+.instruction-content{display:block;width:100%;height:45dvh;min-height:180px;font-size:var(--code-font-size,12px);line-height:1.7;tab-size:2}
+.instruction-content:not(:disabled){resize:vertical}
 /* 用户要求自定义指令编辑区尽量填满当前设置页的剩余高度；标题、编辑卡片和卡片外底部操作栏在纵向 Flex 列中协作，
  * 文本区只占卡片剩余空间并在自身内部滚动，避免编辑区过大把底栏“重新读取”“保存”挤出可视范围。
  * 卡片最小高度 310px（含 32px 上下内边距 + 选择栏 + 220px 编辑区下限），过矮窗口仍保留可用编辑区。 */
@@ -1433,7 +1424,8 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .instance-api-btn:not(.ui-button--sm){height:36px}
 .instance-api-btn .ui-icon{width:1em;height:1em}
 .instance-api-btn:hover:not(:disabled){background:var(--composer-hover)}
-.instance-api-btn.primary{background:var(--surface-button-bg,var(--button-bg));border-color:var(--surface-button-outline,var(--button-outline,transparent));color:var(--surface-button-text,var(--button-text));font-weight:500}
+.instance-api-btn.primary{background:var(--surface-button-bg,var(--button-bg));color:var(--surface-button-text,var(--button-text));font-weight:500}
+.instance-api-btn.primary:not(:focus-visible){border-color:var(--surface-button-outline,var(--button-outline,transparent))}
 .instance-api-btn.primary:hover:not(:disabled){background:var(--surface-button-hover,var(--button-hover))}
 .instance-api-btn.primary:active:not(:disabled){background:var(--surface-button-active,var(--button-active))}
 .instance-api-btn:disabled{opacity:.45;cursor:not-allowed}
@@ -1607,6 +1599,8 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .appearance-screen .select-trigger>.select-label{
   flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap
 }
+/* 独立成块兼容旧版 WebView：还原 shared-ui.css 对带品牌图标实例 Select 的 flex:1 弹性收缩，不被上方同层 flex:1 1 auto 覆盖。 */
+.appearance-screen .select-trigger:has(>.ui-icon[data-backend])>.select-label{flex:1}
 .appearance-screen .select-trigger>.ui-icon{flex-shrink:0}
 .appearance-screen .select-trigger[aria-expanded=true]:not(:disabled){--settings-control-bg:var(--composer-hover)}
 .appearance-screen .select-trigger:active:not(:disabled){--settings-control-bg:var(--settings-control-active)}
@@ -2092,10 +2086,17 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
   .mcp-inst-head,.mcp-check-hit,.mcp-inst-pill{transition:none}
 }
 
+/* 通用错误提示文本置于 @layer features 末尾：压过 .appearance-hint / .popover-empty 等单类 (0,1,0) 提示色，
+ * 同时保留同层更高特异度 (0,2,0) 的 .session-tools-status.error-text 等专属 --danger-text 语义。 */
+.error-text{color:var(--danger);white-space:pre-wrap}
+
 }
 
 @layer overrides {
 [hidden]{display:none!important}
+/* 未展开 popover 与菜单关闭 120ms 退场态在 @layer overrides 同步兜底，防止 @layer features 的 display / animation:none 规则反压（shared-ui.css 保留同款供代理管理器直连）。 */
+.ui-popup[popover]:not(:popover-open),.ui-datetime-popover[popover]:not(:popover-open){display:none}
+.ui-menu-closing.ui-menu-closing[data-menu-closing=true]{animation:menu-fade-out var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)) forwards;pointer-events:none}
 :root[data-input-modality=pointer] :where(:is(button,input,textarea,select,.prompt-editor,.subagent-item[role=button]):not(.ui-input,.ui-textarea,.ui-segmented-item,.select-trigger[aria-expanded=true],.ui-datetime-trigger[aria-expanded=true]):focus:not(:focus-visible)){outline:none;box-shadow:none}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}

@@ -1,6 +1,7 @@
-// Harness 前端测试卫生与防回归静态门禁（ARCH-006 棘轮基线）：
+// Harness 前端测试卫生与防回归静态门禁（ARCH-006 棘轮基线 + ARCH-007 分层样式防回归）：
 // 1. 严禁新增 scripts/harness-source.mjs 导入或 vm.runInContext / vm.createContext 调用，既有文件不得突破历史上限；
-// 2. 严禁新增直接读取 assets/harness/style.css 源码做文本/正则断言（真实浏览器夹具中的 <link rel="stylesheet" href="/style.css"> 不受限制），
+// 2. 严禁新增直接读取 assets/harness/style.css 或 assets/harness/styles/*.css 源码做文本/正则断言
+//    （真实浏览器夹具中的 <link rel="stylesheet" href="/style.css"> 与 .style.cssText 不受限制），
 //    既有文件不得突破历史上限。后续分批迁移清零时逐步调低并删除对应基线条目。
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -46,10 +47,17 @@ export const LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS = Object.freeze({
   "scripts/harness-ui-state/shared-harnesses.mjs": 68,
 });
 
-// 既有直接读取 style.css 源码上限基线：
+// 既有直接读取 style.css / styles/*.css 源码做文本/正则断言的上限基线：
 // 全仓 26 个文件（96 处直接读取）已在 ARCH-006 P0-A + ARCH-007 彻底清零；
-// 永久锁死为空对象，严禁任何测试脚本重新直接读取 assets/harness/style.css 源码。
+// 永久锁死为空对象，严禁任何测试脚本重新直接读取 assets/harness/style.css 或 styles/*.css 做文本/正则断言。
 export const LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS = Object.freeze({});
+
+// 真实无头浏览器代理管理器夹具伺服精准白名单（0 条文本/正则断言）：
+// 仅放行真实 Chromium 夹具直接读取 styles/shared-ui.css 作为 HTTP `/manager-shared.css` 响应体
+// （与 apps/elves-management/vite.config.ts 的直连伺服等价）；禁止借此放行 style.css 或其他 styles/*.css，也不得超额新增。
+export const BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS = Object.freeze({
+  "scripts/conversation-pane-dom.test.mjs": 2,
+});
 
 const REGEX_PREV_KEYWORDS = new Set([
   "return", "case", "throw", "in", "instanceof", "of", "typeof", "void",
@@ -205,9 +213,10 @@ export function stripJsComments(source) {
 const HARNESS_SOURCE_IMPORT_RE = /(?:\b(?:from|import)\s*|\b(?:import|require)\s*\(\s*)["'`][^"'`]*harness-source\.mjs["'`]/g;
 // 匹配 vm.runInContext / vm.createContext（含别名如 rawVm.runInContext 与解构调用）
 const VM_CONTEXT_CALL_RE = /\b(?:[A-Za-z_$][\w$]*\.)?(?:runInContext|createContext)\s*\(/g;
-// 匹配直接读取 style.css 文件或构造 style.css 磁盘路径（放行 HTML 夹具 <link rel="stylesheet" href="/style.css"> 与 .style.cssText）
-const DIRECT_STYLE_CSS_READ_RE = /\b(?:readFile|readFileSync)\s*\([^;{}]{0,240}?["'`][^"'`]*style\.css["'`]|\b(?:new\s+URL|(?:path\.)?join|(?:path\.)?resolve)\s*\([^;{}]{0,160}?["'`][^"'`]*style\.css["'`]/g;
-const QUICK_DEBT_HINT_RE = /harness-source\.mjs|runInContext|createContext|style\.css/;
+// 匹配直接读取 style.css / styles/*.css 文件或构造对应磁盘路径（放行 HTML 夹具 <link rel="stylesheet" href="/..."> 与 .style.cssText）
+const DIRECT_STYLE_CSS_READ_RE = /\b(?:readFile|readFileSync)\s*\([^;{}]{0,240}?["'`]([^"'`]*(?:style\.css|styles(?:\/|\\\\)[^"'`]+\.css))["'`]|\b(?:new\s+URL|(?:path\.)?join|(?:path\.)?resolve)\s*\([^;{}]{0,160}?["'`]([^"'`]*(?:style\.css|styles(?:\/|\\\\)[^"'`]+\.css))["'`]/g;
+const SHARED_UI_CSS_TARGET_RE = /(?:^|[\\/])styles(?:\/|\\\\)shared-ui\.css$/;
+const QUICK_DEBT_HINT_RE = /harness-source\.mjs|runInContext|createContext|style\.css|styles(?:\/|\\)[^"'`\s]+\.css/;
 
 export function countTestHygieneDebt(source) {
   const raw = String(source || "");
@@ -217,17 +226,29 @@ export function countTestHygieneDebt(source) {
       vmContextCalls: 0,
       vmAndHarnessSourceCount: 0,
       directStyleCssReadCount: 0,
+      directSharedUiFixtureReadCount: 0,
+      directNonSharedStyleCssReadCount: 0,
     };
   }
   const stripped = stripJsComments(raw);
   const harnessSourceImports = (stripped.match(HARNESS_SOURCE_IMPORT_RE) || []).length;
   const vmContextCalls = (stripped.match(VM_CONTEXT_CALL_RE) || []).length;
-  const directStyleCssReads = (stripped.match(DIRECT_STYLE_CSS_READ_RE) || []).length;
+  let directStyleCssReads = 0;
+  let directSharedUiFixtureReads = 0;
+  for (const match of stripped.matchAll(DIRECT_STYLE_CSS_READ_RE)) {
+    directStyleCssReads++;
+    const target = match[1] || match[2] || "";
+    if (SHARED_UI_CSS_TARGET_RE.test(target)) {
+      directSharedUiFixtureReads++;
+    }
+  }
   return {
     harnessSourceImports,
     vmContextCalls,
     vmAndHarnessSourceCount: harnessSourceImports + vmContextCalls,
     directStyleCssReadCount: directStyleCssReads,
+    directSharedUiFixtureReadCount: directSharedUiFixtureReads,
+    directNonSharedStyleCssReadCount: directStyleCssReads - directSharedUiFixtureReads,
   };
 }
 
@@ -256,6 +277,7 @@ export function checkTestHygieneEntries(entries, {
   whitelist = HYGIENE_INFRA_WHITELIST,
   vmCeilings = LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS,
   cssReadCeilings = LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS,
+  sharedUiFixtureCeilings = BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS,
 } = {}) {
   const errors = [];
 
@@ -263,7 +285,12 @@ export function checkTestHygieneEntries(entries, {
     const relPath = normalizeRelPath(rawRel);
     if (whitelist.has(relPath)) continue;
 
-    const { vmAndHarnessSourceCount, directStyleCssReadCount } = countTestHygieneDebt(source);
+    const {
+      vmAndHarnessSourceCount,
+      directStyleCssReadCount,
+      directSharedUiFixtureReadCount,
+      directNonSharedStyleCssReadCount,
+    } = countTestHygieneDebt(source);
 
     if (vmAndHarnessSourceCount > 0) {
       const ceiling = Object.prototype.hasOwnProperty.call(vmCeilings, relPath) ? vmCeilings[relPath] : 0;
@@ -279,15 +306,23 @@ export function checkTestHygieneEntries(entries, {
     }
 
     if (directStyleCssReadCount > 0) {
-      const ceiling = Object.prototype.hasOwnProperty.call(cssReadCeilings, relPath) ? cssReadCeilings[relPath] : 0;
-      if (ceiling === 0) {
-        errors.push(
-          `${relPath}: 禁止新增直接读取 style.css 源码做文本/正则断言（检测到 ${directStyleCssReadCount} 处），请改用 scripts/harness-css-helper.mjs`
-        );
-      } else if (directStyleCssReadCount > ceiling) {
-        errors.push(
-          `${relPath}: 直接读取 style.css 源码计数超过棘轮上限（当前 ${directStyleCssReadCount} > 上限 ${ceiling}），禁止扩张历史债务，请改用 scripts/harness-css-helper.mjs`
-        );
+      const sharedUiAllowed = Object.prototype.hasOwnProperty.call(sharedUiFixtureCeilings, relPath)
+        ? sharedUiFixtureCeilings[relPath]
+        : 0;
+      const effectiveDirectCount = sharedUiAllowed > 0
+        ? directNonSharedStyleCssReadCount + Math.max(0, directSharedUiFixtureReadCount - sharedUiAllowed)
+        : directStyleCssReadCount;
+      if (effectiveDirectCount > 0) {
+        const ceiling = Object.prototype.hasOwnProperty.call(cssReadCeilings, relPath) ? cssReadCeilings[relPath] : 0;
+        if (ceiling === 0) {
+          errors.push(
+            `${relPath}: 禁止新增直接读取 style.css 或 styles/*.css 源码做文本/正则断言（检测到 ${effectiveDirectCount} 处），请改用 scripts/harness-css-helper.mjs`
+          );
+        } else if (effectiveDirectCount > ceiling) {
+          errors.push(
+            `${relPath}: 直接读取 style.css 或 styles/*.css 源码计数超过棘轮上限（当前 ${effectiveDirectCount} > 上限 ${ceiling}），禁止扩张历史债务，请改用 scripts/harness-css-helper.mjs`
+          );
+        }
       }
     }
   }

@@ -9,16 +9,74 @@ import { readFile, writeFile } from "node:fs/promises";
 import { posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { listHarnessUiResources } from "./harness-resources.mjs";
+import { stripJsComments } from "./harness-test-hygiene.mjs";
 
 export const MODULEPRELOAD_START_MARKER = "<!-- @harness-modulepreload:start -->";
 export const MODULEPRELOAD_END_MARKER = "<!-- @harness-modulepreload:end -->";
 
-const MODULE_SCRIPT_PATTERN = /<script\s+type=["']module["']\s+src=["']\/([^"']+)["']\s*><\/script>/g;
-const MODULEPRELOAD_LINK_PATTERN = /<link\s+rel=["']modulepreload["']\s+href=["']\/([^"']+)["']\s*>/g;
-const STRAY_MODULEPRELOAD_LINE_PATTERN = /^[ \t]*<link\s+rel=["']modulepreload["']\s+href=["']\/[^"']+["']\s*>[ \t]*(?:\r?\n)?/gm;
+function stripHtmlComments(html) {
+  return String(html || "").replace(/<!--[\s\S]*?-->/g, "");
+}
 
-// 与 check-harness-assets.mjs 共享同一静态/动态本地导入提取规则，确保校验与生成单一事实来源。
+function readHtmlAttr(attrs, name) {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, "i");
+  const match = String(attrs || "").match(re);
+  return match ? (match[1] ?? match[2] ?? match[3] ?? "").trim() : null;
+}
+
+// 解析 <script ...> 属性（忽略 HTML 注释、支持 type/src 任意属性顺序）
+function extractModuleScriptsFromHtml(html) {
+  const found = [];
+  const cleaned = stripHtmlComments(html);
+  for (const match of cleaned.matchAll(/<script\b([^>]*?)>/gi)) {
+    const attrs = match[1];
+    const type = readHtmlAttr(attrs, "type");
+    if (!type || type.toLowerCase() !== "module") continue;
+    const src = readHtmlAttr(attrs, "src");
+    if (src && src.startsWith("/")) found.push(src.slice(1));
+  }
+  return found;
+}
+
+function parseModulepreloadHref(attrs) {
+  const rel = readHtmlAttr(attrs, "rel");
+  if (!rel) return null;
+  const relTokens = rel.toLowerCase().split(/\s+/);
+  if (!relTokens.includes("modulepreload")) return null;
+  const href = readHtmlAttr(attrs, "href");
+  if (!href || !href.startsWith("/")) return null;
+  return href.slice(1);
+}
+
+// 解析 <link ...> 中的 modulepreload 条目（忽略 HTML 注释、支持 rel/href 任意属性顺序）
+function extractModulepreloadsFromHtml(html) {
+  const found = [];
+  const cleaned = stripHtmlComments(html);
+  for (const match of cleaned.matchAll(/<link\b([^>]*?)>/gi)) {
+    const file = parseModulepreloadHref(match[1]);
+    if (file) found.push(file);
+  }
+  return found;
+}
+
+// 清理标记区块外的真实游离 <link rel="modulepreload">：保留 HTML 注释不误删，并支持任意属性顺序
+function stripStrayModulepreloads(htmlFragment) {
+  const src = String(htmlFragment || "");
+  return src.replace(
+    /<!--[\s\S]*?-->|([ \t]*)<link\b([^>]*?)>([ \t]*(?:\r?\n)?)/gi,
+    (match, leading, attrs, trailing, offset) => {
+      if (match.startsWith("<!--")) return match;
+      if (!parseModulepreloadHref(attrs)) return match;
+      const atLineStart = offset === 0 || src[offset - 1] === "\n";
+      if (atLineStart && (!trailing || /\r?\n$/.test(trailing))) return "";
+      return `${leading || ""}${trailing || ""}`;
+    }
+  );
+}
+
+// 与 check-harness-assets.mjs 共享同一静态/动态本地导入提取规则，先剥离 JS 注释避免注释内伪 import/from 误报。
 export function extractLocalImports(source, { dynamic = true } = {}) {
+  const stripped = stripJsComments(source);
   const imports = new Set();
   const patterns = [
     /\bfrom\s*["']([^"']+)["']/g,
@@ -26,7 +84,7 @@ export function extractLocalImports(source, { dynamic = true } = {}) {
     ...(dynamic ? [/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g] : []),
   ];
   for (const pattern of patterns) {
-    for (const match of source.matchAll(pattern)) {
+    for (const match of stripped.matchAll(pattern)) {
       if (match[1].startsWith(".")) imports.add(match[1]);
     }
   }
@@ -79,8 +137,8 @@ export async function computeFirstScreenPreloads(assetRoot, { entry = "app.js", 
   const htmlPath = resolve(resolvedRoot, htmlFile);
   if (existsSync(htmlPath)) {
     const html = await readFile(htmlPath, "utf8");
-    for (const match of html.matchAll(MODULE_SCRIPT_PATTERN)) {
-      scripts.add(match[1]);
+    for (const scriptFile of extractModuleScriptsFromHtml(html)) {
+      scripts.add(scriptFile);
     }
   }
 
@@ -206,10 +264,10 @@ export async function syncHarnessPreloads(root, { write = false, entry = "app.js
   const currentBlock = html.slice(blockStart, blockEnd);
   const afterBlock = html.slice(blockEnd);
 
-  const blockPreloads = [...currentBlock.matchAll(MODULEPRELOAD_LINK_PATTERN)].map(match => match[1]);
+  const blockPreloads = extractModulepreloadsFromHtml(currentBlock);
   const stray = [
-    ...[...beforeBlock.matchAll(MODULEPRELOAD_LINK_PATTERN)].map(match => match[1]),
-    ...[...afterBlock.matchAll(MODULEPRELOAD_LINK_PATTERN)].map(match => match[1]),
+    ...extractModulepreloadsFromHtml(beforeBlock),
+    ...extractModulepreloadsFromHtml(afterBlock),
   ];
 
   const expectedSet = new Set(stats.preloads);
@@ -229,12 +287,8 @@ export async function syncHarnessPreloads(root, { write = false, entry = "app.js
     && currentBlock !== renderedBlock;
 
   if (write) {
-    const cleanBefore = beforeBlock
-      .replace(STRAY_MODULEPRELOAD_LINE_PATTERN, "")
-      .replace(MODULEPRELOAD_LINK_PATTERN, "");
-    const cleanAfter = afterBlock
-      .replace(STRAY_MODULEPRELOAD_LINE_PATTERN, "")
-      .replace(MODULEPRELOAD_LINK_PATTERN, "");
+    const cleanBefore = stripStrayModulepreloads(beforeBlock);
+    const cleanAfter = stripStrayModulepreloads(afterBlock);
     const nextHtml = `${cleanBefore}${renderedBlock}${cleanAfter}`;
     const changed = nextHtml !== html;
     if (changed) {

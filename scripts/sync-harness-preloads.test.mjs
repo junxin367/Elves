@@ -8,6 +8,7 @@ import {
   MODULEPRELOAD_END_MARKER,
   MODULEPRELOAD_START_MARKER,
   computeFirstScreenPreloads,
+  extractLocalImports,
   syncHarnessPreloads,
 } from "./sync-harness-preloads.mjs";
 
@@ -183,5 +184,99 @@ test("缺少起止注释标记时 --check 与 --write 均安全报错且不改�
     assert.equal(await readFile(join(tempAssetRoot, "index.html"), "utf8"), rawHtml);
   } finally {
     await rm(tempAssetRoot, { recursive: true, force: true });
+  }
+});
+
+test("extractLocalImports 忽略 JS 单行与块级注释中的伪 from/import，且保留真实静态与动态导入", () => {
+  const sample = `
+    // 注释里的伪导入：import { fake1 } from "./comment-line.js";
+    // import "./comment-bare.js";
+    /* 块注释里的伪导入：
+       import { fake2 } from "./comment-block.js";
+       const x = () => import("./comment-dynamic.js");
+    */
+    import { realA } from "./real-a.js";
+    import "./real-side-effect.js";
+    const url = "https://example.com/not-a-comment"; // 紧随字符串后的单行注释 from "./after-string.js"
+    export const loadLazy = () => import("./real-lazy.js");
+    export { realA, url };
+  `;
+
+  const staticOnly = [...extractLocalImports(sample, { dynamic: false })].sort();
+  assert.deepEqual(staticOnly, ["./real-a.js", "./real-side-effect.js"]);
+
+  const withDynamic = [...extractLocalImports(sample, { dynamic: true })].sort();
+  assert.deepEqual(withDynamic, ["./real-a.js", "./real-lazy.js", "./real-side-effect.js"]);
+});
+
+test("HTML 扫描忽略注释中的 modulepreload，支持反转属性顺序并在 --write 时保留注释、收拢游离标签", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-sync-preloads-html-"));
+  try {
+    const assetRoot = join(tempRoot, "assets/harness");
+    await writeFixtureFile(assetRoot, "ui/btn.js", "export const btn = 1;\n");
+    await writeFixtureFile(assetRoot, "ui/ghost.js", "export const ghost = 0;\n");
+    await writeFixtureFile(
+      assetRoot,
+      "app.js",
+      [
+        '// import { ghost } from "./ui/ghost.js";',
+        '/* export * from "./ui/ghost.js"; */',
+        'import { btn } from "./ui/btn.js";',
+        "export const ready = btn;",
+        "",
+      ].join("\n")
+    );
+
+    const htmlWithCommentAndReversedAttrs = [
+      "<!doctype html>",
+      "<html>",
+      "<head>",
+      '  <!-- 历史保留注释不应触发游离报警：<link rel="modulepreload" href="/ui/ghost.js"> -->',
+      '  <link href="/ui/btn.js" rel="modulepreload">',
+      `  ${MODULEPRELOAD_START_MARKER}`,
+      '  <!-- 区块内注释：<link rel="modulepreload" href="/ui/ghost.js"> -->',
+      '  <link href="/ui/btn.js" rel="modulepreload">',
+      `  ${MODULEPRELOAD_END_MARKER}`,
+      '  <script src="/app.js" type="module"></script>',
+      "</head>",
+      "<body></body>",
+      "</html>",
+      "",
+    ].join("\n");
+    await writeFixtureFile(assetRoot, "index.html", htmlWithCommentAndReversedAttrs);
+
+    // 1. JS 注释中的 ui/ghost.js 不进入静态闭包；反转属性的 <script src="/app.js" type="module"> 正确识别为入口脚本
+    const computed = await computeFirstScreenPreloads(assetRoot);
+    assert.deepEqual(computed.preloads, ["ui/btn.js"]);
+    assert.deepEqual(computed.scripts, ["app.js"]);
+
+    // 2. --check 必须忽略注释中的 /ui/ghost.js，同时捕获标记块外反转属性顺序的游离 /ui/btn.js
+    const checked = await syncHarnessPreloads(tempRoot, { write: false });
+    assert.equal(checked.ok, false);
+    assert.deepEqual(checked.missing, []);
+    assert.deepEqual(checked.extra, []);
+    assert.deepEqual(checked.stray, ["ui/btn.js"], "应捕获块外反转属性顺序的游离 modulepreload，且忽略 HTML 注释");
+
+    // 3. --write 清理块外反转属性顺序的游离标签、规范化块内格式，且完整保留 HTML 注释
+    const written = await syncHarnessPreloads(tempRoot, { write: true });
+    assert.equal(written.ok, true);
+    assert.equal(written.changed, true);
+
+    const nextHtml = await readFile(join(assetRoot, "index.html"), "utf8");
+    assert.ok(
+      nextHtml.includes('<!-- 历史保留注释不应触发游离报警：<link rel="modulepreload" href="/ui/ghost.js"> -->'),
+      "--write 不得误删 HTML 注释内的历史记录"
+    );
+    assert.doesNotMatch(nextHtml, /<link\s+href="\/ui\/btn\.js"\s+rel="modulepreload">/);
+    assert.match(
+      nextHtml,
+      /<!-- @harness-modulepreload:start -->\n  <link rel="modulepreload" href="\/ui\/btn\.js">\n  <!-- @harness-modulepreload:end -->/
+    );
+
+    const rechecked = await syncHarnessPreloads(tempRoot, { write: false });
+    assert.equal(rechecked.ok, true, `重写后应完全通过校验，实际错误：${rechecked.errors.join("; ")}`);
+    assert.deepEqual(rechecked.stray, []);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
   }
 });

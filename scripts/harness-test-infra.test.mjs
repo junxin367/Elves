@@ -10,6 +10,7 @@ import { join, resolve } from "node:path";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 import { loadHarnessCss, normalizePrelude, normalizeSelector, parseCss, stripCssComments } from "./harness-css-helper.mjs";
 import {
+  BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS,
   checkTestHygiene,
   checkTestHygieneEntries,
   countTestHygieneDebt,
@@ -524,4 +525,50 @@ test("harness-test-hygiene：拦截新增 harness-source.mjs / vm.runInContext /
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }
+});
+
+test("harness-test-hygiene：同样拦截直接读取 assets/harness/styles/*.css（如 features.css），精准校验真实浏览器 shared-ui.css 伺服白名单", () => {
+  const violations = checkTestHygieneEntries([
+    ["scripts/bad-layered-css-read.test.mjs", `
+      const featuresCss = await readFile(new URL("../assets/harness/styles/features.css", import.meta.url), "utf8");
+      const layoutCss = fs.readFileSync(path.join(root, "assets/harness/styles/layout.css"), "utf8");
+      const tokenPath = path.resolve(root, "assets/harness/styles/tokens.css");
+    `],
+    // 合法夹具：HTML <link rel="stylesheet" href="/styles/features.css">、DOM .style.cssText、纯注释提及必须放行
+    ["scripts/clean-layered-browser.test.mjs", `
+      // 注释说明：禁止直接 readFile("assets/harness/styles/features.css")
+      /* 块注释：readFileSync(path.join(root, "assets/harness/styles/layout.css")) */
+      const html = '<link rel="stylesheet" href="/styles/features.css"><link href="/styles/tokens.css" rel="stylesheet">';
+      el.style.cssText = "display:block";
+    `],
+    // 真实无头浏览器代理管理器夹具仅允许在白名单上限内伺服 styles/shared-ui.css
+    ["scripts/conversation-pane-dom.test.mjs", `
+      const sharedA = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
+      const sharedB = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
+    `],
+  ]);
+
+  assert.equal(violations.length, 1, `应仅拦截 bad-layered-css-read.test.mjs，实得：${violations.join(" | ")}`);
+  assert.match(violations[0], /scripts\/bad-layered-css-read\.test\.mjs.*检测到 3 处.*harness-css-helper\.mjs/);
+
+  // 即便在 shared-ui 白名单文件中，读取 styles/features.css 或超出 shared-ui 上限也必须立即拦截
+  assert.equal(BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS["scripts/conversation-pane-dom.test.mjs"], 2);
+  const bypassErrors = checkTestHygieneEntries([
+    ["scripts/conversation-pane-dom.test.mjs", `
+      const sharedA = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
+      const features = await readFile(path.join(repoRoot, "assets/harness/styles/features.css"), "utf8");
+    `],
+  ]);
+  assert.equal(bypassErrors.length, 1, "shared-ui 白名单不得放行 styles/features.css 直接读取");
+  assert.match(bypassErrors[0], /检测到 1 处.*harness-css-helper\.mjs/);
+
+  const overflowErrors = checkTestHygieneEntries([
+    ["scripts/conversation-pane-dom.test.mjs", `
+      const a = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
+      const b = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
+      const c = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
+    `],
+  ]);
+  assert.equal(overflowErrors.length, 1, "shared-ui 白名单超出上限时必须拦截");
+  assert.match(overflowErrors[0], /检测到 1 处.*harness-css-helper\.mjs/);
 });

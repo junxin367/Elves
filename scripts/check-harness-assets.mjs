@@ -387,9 +387,9 @@ for (const implementation of ruleImplementations) {
 
 // 样式分层静态架构门禁（ARCH-007）：
 // 1. 校验 5 份物理分层 CSS（tokens / shared-ui / layout / conversation / features）均在网页资源清单中；
-// 2. 校验 style.css 顶层显式声明固定 7 层 @layer 顺序（reset < tokens < base < components < layout < features < overrides）；
-// 3. 校验 style.css 及其递归 @import 零悬空、零越界、零循环，且 styles/*.css 零孤立未引用文件；
-// 4. 校验 @property 全部置于顶层（不包在 @layer 内），styles/shared-ui.css 自身不含外层 @layer（由 style.css 经 layer(components) 引入，保持代理管理器直连零回归）。
+// 2. 校验 style.css 顶层显式声明固定 7 层 @layer 顺序（reset < tokens < base < components < layout < features < overrides），且必须出现在全部 @import 之前；
+// 3. 校验 style.css 导入 styles/shared-ui.css 必须显式带 layer(components)，且递归 @import 零悬空、零越界、零循环，styles/*.css 零孤立未引用文件；
+// 4. 校验 @property 全部置于顶层（不包在 @layer 内），styles/shared-ui.css 自身不含外层 @layer，且全量 fullSheet.allRules 零未分层普通样式规则。
 {
   const expectedStyleLayers = ["reset", "tokens", "base", "components", "layout", "features", "overrides"];
   const expectedLayeredCssFiles = [
@@ -417,15 +417,48 @@ for (const implementation of ruleImplementations) {
 
   if (entryStyleText) {
     const entryParsed = parseCss(entryStyleText, { source: "style.css" });
-    const layerStatements = entryParsed.getAtRules("layer").filter(rule => rule.statement && Array.isArray(rule.layers));
-    const hasValidLayerOrder = layerStatements.some(rule =>
-      rule.layers.length === expectedStyleLayers.length
-      && rule.layers.every((name, idx) => name === expectedStyleLayers[idx])
-    );
-    if (!hasValidLayerOrder) {
+    const entryAtRules = entryParsed.getAtRules();
+    const isExpectedLayerOrderRule = rule => rule.name === "layer"
+      && rule.statement
+      && Array.isArray(rule.layers)
+      && rule.layers.length === expectedStyleLayers.length
+      && rule.layers.every((name, idx) => name === expectedStyleLayers[idx]);
+    const layerOrderIdx = entryAtRules.findIndex(isExpectedLayerOrderRule);
+    const firstImportIdx = entryAtRules.findIndex(rule => rule.name === "import");
+    if (layerOrderIdx < 0) {
       errors.push(
         `assets/harness/style.css: 顶层缺少有效的 @layer 顺序声明（期望：@layer ${expectedStyleLayers.join(", ")};）`
       );
+    } else if (firstImportIdx >= 0 && layerOrderIdx > firstImportIdx) {
+      errors.push(
+        `assets/harness/style.css: @layer ${expectedStyleLayers.join(", ")}; 顺序声明必须出现在全部 @import 之前，避免先导入的样式表提前确定错误层序`
+      );
+    }
+
+    // 校验 style.css 导入 styles/shared-ui.css 必须显式带 layer(components)，防止退化为未分层样式反压全部 @layer
+    const entryImports = entryParsed.getAtRules("import");
+    let foundSharedUiImport = false;
+    for (const atRule of entryImports) {
+      const href = String(atRule.href || "").trim().split(/[?#]/)[0];
+      if (!href) continue;
+      const targetPath = href.startsWith("/")
+        ? resolve(assetRoot, href.replace(/^\/+/, ""))
+        : resolve(assetRoot, href);
+      const targetRel = relative(assetRoot, targetPath).split(sep).join("/");
+      if (targetRel === "styles/shared-ui.css") {
+        foundSharedUiImport = true;
+        // 剥离开头 URL 字面量后再匹配 layer(components)，避免文件名误匹配
+        const conditionsText = String(atRule.prelude || "")
+          .replace(/^(?:url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|"[^"]*"|'[^']*')\s*/i, "");
+        if (!/\blayer\s*\(\s*components\s*\)/i.test(conditionsText)) {
+          errors.push(
+            `assets/harness/style.css: @import "${atRule.href}" 必须显式携带 layer(components)（当前：@import ${atRule.prelude};）`
+          );
+        }
+      }
+    }
+    if (!foundSharedUiImport) {
+      errors.push("assets/harness/style.css: 缺少对 styles/shared-ui.css 的显式 @import ... layer(components); 导入");
     }
 
     // 递归校验 @import 闭包：零悬空、零越界、零循环
@@ -520,6 +553,17 @@ for (const implementation of ruleImplementations) {
     if (layeredProperties.length > 0) {
       errors.push(
         `assets/harness/styles/: @property 规则必须置于文件顶层而不能包裹在 @layer 内（违规：${layeredProperties.map(p => p.name).slice(0, 5).join("、")}）`
+      );
+    }
+    // 全量普通样式规则必须全部显式归属某个 @layer，禁止出现未分层（layer.length === 0）规则反压全部已分层规则。
+    const unlayeredRules = fullSheet.allRules.filter(rule => !Array.isArray(rule.layer) || rule.layer.length === 0);
+    if (unlayeredRules.length > 0) {
+      const sample = unlayeredRules
+        .slice(0, 5)
+        .map(rule => `${rule.source} -> ${rule.normalizedSelectorText}`)
+        .join("；");
+      errors.push(
+        `assets/harness/styles/: 禁止存在未分层（layer.length === 0）普通样式规则（共 ${unlayeredRules.length} 条，示例：${sample}）`
       );
     }
   }
