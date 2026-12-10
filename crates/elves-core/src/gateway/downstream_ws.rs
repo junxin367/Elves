@@ -30,197 +30,149 @@ struct HeldTurn {
     items: Vec<Value>,
 }
 
+enum ResolveInputOutcome {
+    Resolved(Vec<Value>),
+    MissingKeepOpen,
+    Disconnected,
+}
+
+enum WaitGatewayOutcome {
+    Response(GatewayResponse),
+    Interrupted(Option<String>),
+    Disconnected,
+}
+
+/// 单条下游 Responses WebSocket 连接的运行态，封装会话轮次缓存、预到达帧队列与连接句柄。
+struct DownstreamWsState {
+    socket: WebSocket,
+    gateway: Arc<Gateway>,
+    path: String,
+    upgrade_headers: HeaderMap,
+    remote_addr: Option<String>,
+    held_turns: VecDeque<HeldTurn>,
+    pending_frames: VecDeque<String>,
+}
+
 /// 处理已升级成功的下游 `GET /v1/responses` WebSocket 连接。
 pub async fn handle_downstream_websocket(
-    mut socket: WebSocket,
+    socket: WebSocket,
     gateway: Arc<Gateway>,
     path: String,
     upgrade_headers: HeaderMap,
     remote_addr: Option<String>,
 ) {
-    let mut held_turns: VecDeque<HeldTurn> = VecDeque::with_capacity(SOCKET_KEEP + 1);
-    let mut pending_frames: VecDeque<String> = VecDeque::new();
+    let mut state = DownstreamWsState {
+        socket,
+        gateway,
+        path,
+        upgrade_headers,
+        remote_addr,
+        held_turns: VecDeque::with_capacity(SOCKET_KEEP + 1),
+        pending_frames: VecDeque::new(),
+    };
+    state.run().await;
+}
 
-    loop {
-        let text = if let Some(queued) = pending_frames.pop_front() {
-            queued
-        } else {
-            let Some(incoming) = socket.recv().await else {
-                break;
-            };
-            match incoming {
-                Ok(Message::Text(text)) => text.to_string(),
-                Ok(Message::Ping(payload)) => {
-                    let _ = socket.send(Message::Pong(payload)).await;
+impl DownstreamWsState {
+    async fn run(&mut self) {
+        while let Some(text) = self.recv_next_text_frame().await {
+            let payload = match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(map)) => map,
+                _ => {
+                    let _ = send_ws_error(
+                        &mut self.socket,
+                        400,
+                        "invalid_json",
+                        "WebSocket message must be a JSON object.",
+                        None,
+                    )
+                    .await;
                     continue;
                 }
-                Ok(Message::Pong(_)) => continue,
-                Ok(Message::Close(_)) => break,
+            };
+
+            let frame_type = payload
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+
+            match frame_type {
+                "response.interrupt" => {
+                    // 空闲时没有正在进行的轮次：对齐 Magpie 返回 `response.interrupt.failed`。
+                    let req_resp_id = payload
+                        .get("response_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let _ = self
+                        .socket
+                        .send(Message::Text(
+                            json!({
+                                "type": "response.interrupt.failed",
+                                "response_id": req_resp_id
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                }
+                "response.create" => {
+                    if !self.handle_response_create(payload).await {
+                        break;
+                    }
+                }
+                _ => {
+                    let _ = send_ws_error(
+                        &mut self.socket,
+                        400,
+                        "invalid_request",
+                        &format!("Unsupported WebSocket event type: {frame_type}"),
+                        None,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    async fn recv_next_text_frame(&mut self) -> Option<String> {
+        if let Some(queued) = self.pending_frames.pop_front() {
+            return Some(queued);
+        }
+        loop {
+            let incoming = self.socket.recv().await?;
+            match incoming {
+                Ok(Message::Text(text)) => return Some(text.to_string()),
+                Ok(Message::Ping(payload)) => {
+                    let _ = self.socket.send(Message::Pong(payload)).await;
+                }
+                Ok(Message::Pong(_)) => {}
+                Ok(Message::Close(_)) | Err(_) => return None,
                 Ok(Message::Binary(_)) => {
                     let _ = send_ws_error(
-                        &mut socket,
+                        &mut self.socket,
                         400,
                         "invalid_request",
                         "WebSocket endpoint only accepts JSON text frames.",
                         None,
                     )
                     .await;
-                    continue;
                 }
-                Err(_) => break,
-            }
-        };
-
-        let mut payload = match serde_json::from_str::<Value>(&text) {
-            Ok(Value::Object(map)) => map,
-            _ => {
-                let _ = send_ws_error(
-                    &mut socket,
-                    400,
-                    "invalid_json",
-                    "WebSocket message must be a JSON object.",
-                    None,
-                )
-                .await;
-                continue;
-            }
-        };
-
-        let frame_type = payload
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-
-        match frame_type.as_str() {
-            "response.interrupt" => {
-                // 空闲时没有正在进行的轮次：对齐 Magpie 返回 `response.interrupt.failed`。
-                let req_resp_id = payload
-                    .get("response_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let _ = socket
-                    .send(Message::Text(
-                        json!({
-                            "type": "response.interrupt.failed",
-                            "response_id": req_resp_id
-                        })
-                        .to_string()
-                        .into(),
-                    ))
-                    .await;
-                continue;
-            }
-            "response.create" => {}
-            _ => {
-                let _ = send_ws_error(
-                    &mut socket,
-                    400,
-                    "invalid_request",
-                    &format!("Unsupported WebSocket event type: {frame_type}"),
-                    None,
-                )
-                .await;
-                continue;
             }
         }
+    }
 
-        // 先解析并拼接 `previous_response_id`（即使后续是 `generate: false` 预热帧也保持校验一致）。
-        let incoming_items = normalize_input_items(payload.get("input"));
-        let full_input_items = if let Some(prev_id) = payload
-            .get("previous_response_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            match held_turns.iter().rev().find(|turn| turn.id == prev_id) {
-                Some(held) => {
-                    let mut combined = held.items.clone();
-                    combined.extend(incoming_items);
-                    combined
-                }
-                None => {
-                    if send_ws_error(
-                        &mut socket,
-                        400,
-                        "previous_response_not_found",
-                        &format!(
-                            "Previous response '{prev_id}' was not found on this WebSocket connection."
-                        ),
-                        Some("previous_response_id"),
-                    )
-                    .await
-                    .is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                }
-            }
-        } else {
-            incoming_items
+    /// 调度单轮 `response.create`：完成上下文补全、预热拦截、等待期中断与响应回写。
+    /// 返回 `false` 表示连接已断开或需关闭退出主循环。
+    async fn handle_response_create(&mut self, mut payload: Map<String, Value>) -> bool {
+        let full_input_items = match self.resolve_full_input_items(&payload).await {
+            ResolveInputOutcome::Resolved(items) => items,
+            ResolveInputOutcome::MissingKeepOpen => return true,
+            ResolveInputOutcome::Disconnected => return false,
         };
 
         // 处理 Codex 连接预热帧：`generate: false` 本地直接应答并登记轮次，不发往上游。
         if payload.get("generate").and_then(Value::as_bool) == Some(false) {
-            let warmup_id = generate_id("resp");
-            let model = payload
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let created_at = unix_now_seconds();
-            push_held_turn(
-                &mut held_turns,
-                HeldTurn {
-                    id: warmup_id.clone(),
-                    items: full_input_items,
-                },
-            );
-            let created_obj = json!({
-                "id": warmup_id,
-                "object": "response",
-                "created_at": created_at,
-                "status": "in_progress",
-                "model": model,
-                "output": [],
-            });
-            let completed_obj = json!({
-                "id": warmup_id,
-                "object": "response",
-                "created_at": created_at,
-                "status": "completed",
-                "model": model,
-                "output": [],
-                "usage": {
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "total_tokens": 0
-                }
-            });
-            if socket
-                .send(Message::Text(
-                    json!({"type": "response.created", "response": created_obj})
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            if socket
-                .send(Message::Text(
-                    json!({"type": "response.completed", "response": completed_obj})
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            continue;
+            return self.handle_warmup_frame(&payload, full_input_items).await;
         }
 
         payload.remove("type");
@@ -232,81 +184,33 @@ pub async fn handle_downstream_websocket(
         let body_bytes = match serde_json::to_vec(&Value::Object(payload)) {
             Ok(bytes) => Bytes::from(bytes),
             Err(err) => {
-                let _ = send_ws_error(&mut socket, 400, "invalid_request", &err.to_string(), None)
-                    .await;
-                continue;
+                let _ = send_ws_error(
+                    &mut self.socket,
+                    400,
+                    "invalid_request",
+                    &err.to_string(),
+                    None,
+                )
+                .await;
+                return true;
             }
         };
 
-        // 首字节等待阶段同样监听下游 `response.interrupt` 与断连，避免推理模型思考期无法中止。
-        let gw_fut = gateway.handle_model_request(InboundGatewayRequest {
-            inbound_protocol: RelayProtocol::Responses,
-            responses_operation: ResponsesRequestOperation::Create,
-            is_count_tokens: false,
-            method: "POST".to_string(),
-            path: path.clone(),
-            headers: upgrade_headers.clone(),
-            body: body_bytes,
-            remote_addr: remote_addr.clone(),
-            transport: ProxyRequestTransport::Ws,
-        });
-        tokio::pin!(gw_fut);
-
-        let mut pre_interrupted = false;
-        let mut disconnected = false;
-        let mut pre_interrupt_id: Option<String> = None;
-
-        let response = loop {
-            tokio::select! {
-                biased;
-                ws_in = socket.recv() => {
-                    match ws_in {
-                        Some(Ok(Message::Text(txt))) => {
-                            if let Some(req_id) = parse_interrupt_request_id(&txt) {
-                                pre_interrupted = true;
-                                let resp_id = req_id
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| generate_id("resp"));
-                                pre_interrupt_id = Some(resp_id.clone());
-                                let _ = send_interrupt_outcome(&mut socket, &resp_id).await;
-                                break None;
-                            } else {
-                                pending_frames.push_back(txt.to_string());
-                            }
-                        }
-                        Some(Ok(Message::Ping(p))) => {
-                            let _ = socket.send(Message::Pong(p)).await;
-                        }
-                        Some(Ok(Message::Pong(_))) => {}
-                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                            disconnected = true;
-                            break None;
-                        }
-                        _ => {}
-                    }
+        let response = match self.await_gateway_response_with_interrupt(body_bytes).await {
+            WaitGatewayOutcome::Response(resp) => resp,
+            WaitGatewayOutcome::Interrupted(pre_interrupt_id) => {
+                if let Some(id) = pre_interrupt_id {
+                    push_held_turn(
+                        &mut self.held_turns,
+                        HeldTurn {
+                            id,
+                            items: full_input_items,
+                        },
+                    );
                 }
-                resp = &mut gw_fut => break Some(resp),
+                return true;
             }
-        };
-
-        if disconnected {
-            break;
-        }
-        if pre_interrupted {
-            if let Some(id) = pre_interrupt_id {
-                push_held_turn(
-                    &mut held_turns,
-                    HeldTurn {
-                        id,
-                        items: full_input_items,
-                    },
-                );
-            }
-            continue;
-        }
-
-        let Some(response) = response else {
-            continue;
+            WaitGatewayOutcome::Disconnected => return false,
         };
 
         match response {
@@ -316,304 +220,489 @@ pub async fn handle_downstream_websocket(
                 headers,
                 body,
             } => {
-                if (200..300).contains(&status) {
-                    if content_type
-                        .to_ascii_lowercase()
-                        .contains("text/event-stream")
-                    {
-                        // 兼容 2xx Buffered SSE 响应（例如本地压缩或 Claude wait-for-user），
-                        // 按 SSE 逐帧转发为 WS 事件并同步更新 held_turns，避免误按单 JSON 解析报 502。
-                        if forward_buffered_sse_to_ws(
-                            &mut socket,
-                            &body,
-                            full_input_items,
-                            &mut held_turns,
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                    let Ok(val) = serde_json::from_slice::<Value>(&body) else {
-                        let _ = send_ws_error(
-                            &mut socket,
-                            502,
-                            "invalid_upstream_response",
-                            "Upstream returned non-JSON 2xx response.",
-                            None,
-                        )
-                        .await;
-                        continue;
-                    };
-                    let id = val
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    let Some(id) = id else {
-                        let _ = send_ws_error(
-                            &mut socket,
-                            502,
-                            "invalid_upstream_response",
-                            "Upstream response JSON is missing a valid id.",
-                            None,
-                        )
-                        .await;
-                        continue;
-                    };
-
-                    // 上游无视 stream: true 返回单 JSON 时，按 Codex WS 期望顺序合成 created -> output_item.done -> 终态事件。
-                    let mut created_resp = val.clone();
-                    if let Some(map) = created_resp.as_object_mut() {
-                        map.insert("status".into(), json!("in_progress"));
-                        map.insert("output".into(), json!([]));
-                    }
-                    if socket
-                        .send(Message::Text(
-                            json!({"type": "response.created", "response": created_resp})
-                                .to_string()
-                                .into(),
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    if let Some(outputs) = val.get("output").and_then(Value::as_array) {
-                        for (idx, item) in outputs.iter().enumerate() {
-                            if socket
-                                .send(Message::Text(
-                                    json!({
-                                        "type": "response.output_item.done",
-                                        "output_index": idx,
-                                        "item": item
-                                    })
-                                    .to_string()
-                                    .into(),
-                                ))
-                                .await
-                                .is_err()
-                            {
-                                disconnected = true;
-                                break;
-                            }
-                        }
-                    }
-                    if disconnected {
-                        break;
-                    }
-
-                    let resp_status = val
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("completed");
-                    let terminal_type = match resp_status {
-                        "failed" => "response.failed",
-                        "incomplete" => "response.incomplete",
-                        "cancelled" => "response.cancelled",
-                        _ => "response.completed",
-                    };
-                    if resp_status == "completed" {
-                        let mut combined = full_input_items;
-                        if let Some(out) = val.get("output").and_then(Value::as_array) {
-                            combined.extend(out.iter().cloned());
-                        }
-                        push_held_turn(
-                            &mut held_turns,
-                            HeldTurn {
-                                id,
-                                items: combined,
-                            },
-                        );
-                    }
-                    if socket
-                        .send(Message::Text(
-                            json!({"type": terminal_type, "response": val})
-                                .to_string()
-                                .into(),
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                } else {
-                    let error_payload = build_ws_error_from_http(status, &headers, &body);
-                    if socket
-                        .send(Message::Text(error_payload.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                self.handle_buffered_gateway_response(
+                    status,
+                    &content_type,
+                    &headers,
+                    &body,
+                    full_input_items,
+                )
+                .await
             }
-            GatewayResponse::Stream { mut stream, .. } => {
-                let mut sse = SseParser::default();
-                let mut turn_output_items: Vec<Value> = Vec::new();
-                let mut current_response_id: Option<String> = None;
-                let mut completed_id: Option<String> = None;
-                let mut turn_ended = false;
-                let mut interrupted = false;
+            GatewayResponse::Stream { stream, .. } => {
+                self.handle_streaming_gateway_response(stream, full_input_items)
+                    .await
+            }
+        }
+    }
 
-                loop {
-                    tokio::select! {
-                        biased;
-                        ws_in = socket.recv() => {
-                            match ws_in {
-                                Some(Ok(Message::Text(txt))) => {
-                                    if let Some(req_id) = parse_interrupt_request_id(&txt) {
-                                        let active_id = current_response_id.as_deref();
-                                        let matches_active = match (req_id.as_deref(), active_id) {
-                                            (None, _) | (Some(""), _) => true,
-                                            (Some(r), Some(a)) => r == a,
-                                            (Some(_), None) => true,
-                                        };
-                                        if matches_active {
-                                            interrupted = true;
-                                            turn_ended = true;
-                                            let target_id = current_response_id
-                                                .clone()
-                                                .or(req_id.filter(|s| !s.is_empty()))
-                                                .unwrap_or_else(|| generate_id("resp"));
-                                            current_response_id = Some(target_id.clone());
-                                            let _ = send_interrupt_outcome(&mut socket, &target_id).await;
-                                            break;
-                                        } else {
-                                            let _ = socket.send(Message::Text(
-                                                json!({
-                                                    "type": "response.interrupt.failed",
-                                                    "response_id": req_id.unwrap_or_default()
-                                                })
-                                                .to_string()
-                                                .into(),
-                                            )).await;
-                                        }
-                                    } else {
-                                        // 保护在终态前后毫秒级到达的下一轮 `response.create`：入队留给外层循环消费，绝不丢弃。
-                                        pending_frames.push_back(txt.to_string());
-                                    }
-                                }
-                                Some(Ok(Message::Ping(p))) => {
-                                    let _ = socket.send(Message::Pong(p)).await;
-                                }
-                                Some(Ok(Message::Pong(_))) => {}
-                                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                                    disconnected = true;
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                        chunk = stream.next() => {
-                            match chunk {
-                                Some(Ok(bytes)) => {
-                                    for frame in sse.push(&bytes) {
-                                        match forward_sse_frame_to_ws(
-                                            &mut socket,
-                                            frame.event.as_deref(),
-                                            &frame.data,
-                                            &mut turn_output_items,
-                                            &mut current_response_id,
-                                            &mut completed_id,
-                                        ).await {
-                                            ForwardResult::Continue => {}
-                                            ForwardResult::Terminal => {
-                                                turn_ended = true;
-                                                break;
-                                            }
-                                            ForwardResult::Disconnected => {
-                                                disconnected = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if disconnected || turn_ended {
-                                        break;
-                                    }
-                                }
-                                Some(Err(err)) => {
-                                    let _ = send_ws_error(
-                                        &mut socket,
-                                        502,
-                                        "upstream_stream_error",
-                                        &err.to_string(),
-                                        None,
-                                    ).await;
-                                    close_failed_stream(&mut socket).await;
-                                    disconnected = true;
-                                    break;
-                                }
-                                None => {
-                                    for frame in sse.finish() {
-                                        match forward_sse_frame_to_ws(
-                                            &mut socket,
-                                            frame.event.as_deref(),
-                                            &frame.data,
-                                            &mut turn_output_items,
-                                            &mut current_response_id,
-                                            &mut completed_id,
-                                        ).await {
-                                            ForwardResult::Continue => {}
-                                            ForwardResult::Terminal => {
-                                                turn_ended = true;
-                                                break;
-                                            }
-                                            ForwardResult::Disconnected => {
-                                                disconnected = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+    /// 解析并拼接 `previous_response_id` 对应的历史轮次上下文（即使后续是 `generate: false` 预热帧也保持校验一致）。
+    async fn resolve_full_input_items(
+        &mut self,
+        payload: &Map<String, Value>,
+    ) -> ResolveInputOutcome {
+        let incoming_items = normalize_input_items(payload.get("input"));
+        let Some(prev_id) = payload
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return ResolveInputOutcome::Resolved(incoming_items);
+        };
 
-                if disconnected {
-                    break;
-                }
-
-                // 上游未下发任何终态事件即关闭流：发送 1011 关闭连接触发客户端重连重试，绝不静默挂死。
-                if !interrupted && !turn_ended {
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: 1011,
-                            reason: "the reply ended before response.completed".into(),
-                        })))
-                        .await;
-                    break;
-                }
-
-                if interrupted {
-                    // 对齐 Magpie：中断轮次保留 `(id, full_input_items)`（不保留被丢弃的 partial output）以支持 Codex 中断后续聊。
-                    if let Some(id) = current_response_id.filter(|s| !s.is_empty()) {
-                        push_held_turn(
-                            &mut held_turns,
-                            HeldTurn {
-                                id,
-                                items: full_input_items,
-                            },
-                        );
-                    }
-                } else if let Some(id) = completed_id.filter(|s| !s.is_empty()) {
-                    let mut combined = full_input_items;
-                    combined.extend(turn_output_items);
-                    push_held_turn(
-                        &mut held_turns,
-                        HeldTurn {
-                            id,
-                            items: combined,
-                        },
-                    );
+        match self.held_turns.iter().rev().find(|turn| turn.id == prev_id) {
+            Some(held) => {
+                let mut combined = held.items.clone();
+                combined.extend(incoming_items);
+                ResolveInputOutcome::Resolved(combined)
+            }
+            None => {
+                if send_ws_error(
+                    &mut self.socket,
+                    400,
+                    "previous_response_not_found",
+                    &format!(
+                        "Previous response '{prev_id}' was not found on this WebSocket connection."
+                    ),
+                    Some("previous_response_id"),
+                )
+                .await
+                .is_err()
+                {
+                    ResolveInputOutcome::Disconnected
+                } else {
+                    ResolveInputOutcome::MissingKeepOpen
                 }
             }
         }
     }
+
+    async fn handle_warmup_frame(
+        &mut self,
+        payload: &Map<String, Value>,
+        full_input_items: Vec<Value>,
+    ) -> bool {
+        let warmup_id = generate_id("resp");
+        let model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let created_at = unix_now_seconds();
+        push_held_turn(
+            &mut self.held_turns,
+            HeldTurn {
+                id: warmup_id.clone(),
+                items: full_input_items,
+            },
+        );
+        let created_obj = json!({
+            "id": warmup_id,
+            "object": "response",
+            "created_at": created_at,
+            "status": "in_progress",
+            "model": model,
+            "output": [],
+        });
+        let completed_obj = json!({
+            "id": warmup_id,
+            "object": "response",
+            "created_at": created_at,
+            "status": "completed",
+            "model": model,
+            "output": [],
+            "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0
+            }
+        });
+        if self
+            .socket
+            .send(Message::Text(
+                json!({"type": "response.created", "response": created_obj})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        self.socket
+            .send(Message::Text(
+                json!({"type": "response.completed", "response": completed_obj})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .is_ok()
+    }
+
+    /// 首字节等待阶段同时监听下游 `response.interrupt` 与断连，避免推理模型思考期无法中止。
+    async fn await_gateway_response_with_interrupt(
+        &mut self,
+        body_bytes: Bytes,
+    ) -> WaitGatewayOutcome {
+        let gw_fut = self.gateway.handle_model_request(InboundGatewayRequest {
+            inbound_protocol: RelayProtocol::Responses,
+            responses_operation: ResponsesRequestOperation::Create,
+            is_count_tokens: false,
+            method: "POST".to_string(),
+            path: self.path.clone(),
+            headers: self.upgrade_headers.clone(),
+            body: body_bytes,
+            remote_addr: self.remote_addr.clone(),
+            transport: ProxyRequestTransport::Ws,
+        });
+        tokio::pin!(gw_fut);
+
+        loop {
+            tokio::select! {
+                biased;
+                ws_in = self.socket.recv() => {
+                    match ws_in {
+                        Some(Ok(Message::Text(txt))) => {
+                            if let Some(req_id) = parse_interrupt_request_id(&txt) {
+                                let resp_id = req_id
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| generate_id("resp"));
+                                let _ = send_interrupt_outcome(&mut self.socket, &resp_id).await;
+                                return WaitGatewayOutcome::Interrupted(Some(resp_id));
+                            }
+                            self.pending_frames.push_back(txt.to_string());
+                        }
+                        Some(Ok(Message::Ping(p))) => {
+                            let _ = self.socket.send(Message::Pong(p)).await;
+                        }
+                        Some(Ok(Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                            return WaitGatewayOutcome::Disconnected;
+                        }
+                        _ => {}
+                    }
+                }
+                resp = &mut gw_fut => return WaitGatewayOutcome::Response(resp),
+            }
+        }
+    }
+
+    /// 处理网关返回的非流式（或 Buffered SSE）响应并转换为下游 WS 帧。
+    async fn handle_buffered_gateway_response(
+        &mut self,
+        status: u16,
+        content_type: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        full_input_items: Vec<Value>,
+    ) -> bool {
+        if !(200..300).contains(&status) {
+            let error_payload = build_ws_error_from_http(status, headers, body);
+            return self
+                .socket
+                .send(Message::Text(error_payload.to_string().into()))
+                .await
+                .is_ok();
+        }
+
+        if content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream")
+        {
+            // 兼容 2xx Buffered SSE 响应（例如本地压缩或 Claude wait-for-user），
+            // 按 SSE 逐帧转发为 WS 事件并同步更新 held_turns，避免误按单 JSON 解析报 502。
+            return !forward_buffered_sse_to_ws(
+                &mut self.socket,
+                body,
+                full_input_items,
+                &mut self.held_turns,
+            )
+            .await;
+        }
+
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            let _ = send_ws_error(
+                &mut self.socket,
+                502,
+                "invalid_upstream_response",
+                "Upstream returned non-JSON 2xx response.",
+                None,
+            )
+            .await;
+            return true;
+        };
+        let Some(id) = val
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            let _ = send_ws_error(
+                &mut self.socket,
+                502,
+                "invalid_upstream_response",
+                "Upstream response JSON is missing a valid id.",
+                None,
+            )
+            .await;
+            return true;
+        };
+
+        // 上游无视 stream: true 返回单 JSON 时，按 Codex WS 期望顺序合成 created -> output_item.done -> 终态事件。
+        let mut created_resp = val.clone();
+        if let Some(map) = created_resp.as_object_mut() {
+            map.insert("status".into(), json!("in_progress"));
+            map.insert("output".into(), json!([]));
+        }
+        if self
+            .socket
+            .send(Message::Text(
+                json!({"type": "response.created", "response": created_resp})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(outputs) = val.get("output").and_then(Value::as_array) {
+            for (idx, item) in outputs.iter().enumerate() {
+                if self
+                    .socket
+                    .send(Message::Text(
+                        json!({
+                            "type": "response.output_item.done",
+                            "output_index": idx,
+                            "item": item
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+
+        let resp_status = val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("completed");
+        let terminal_type = match resp_status {
+            "failed" => "response.failed",
+            "incomplete" => "response.incomplete",
+            "cancelled" => "response.cancelled",
+            _ => "response.completed",
+        };
+        if resp_status == "completed" {
+            let mut combined = full_input_items;
+            if let Some(out) = val.get("output").and_then(Value::as_array) {
+                combined.extend(out.iter().cloned());
+            }
+            push_held_turn(
+                &mut self.held_turns,
+                HeldTurn {
+                    id,
+                    items: combined,
+                },
+            );
+        }
+        self.socket
+            .send(Message::Text(
+                json!({"type": terminal_type, "response": val})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .is_ok()
+    }
+
+    /// 将网关 SSE 流逐帧转发至下游 WS，同时处理运行期中断、预到达帧排队与终态收尾。
+    async fn handle_streaming_gateway_response(
+        &mut self,
+        mut stream: std::pin::Pin<
+            Box<dyn futures_util::Stream<Item = Result<Bytes, anyhow::Error>> + Send>,
+        >,
+        full_input_items: Vec<Value>,
+    ) -> bool {
+        let mut sse = SseParser::default();
+        let mut turn_output_items: Vec<Value> = Vec::new();
+        let mut current_response_id: Option<String> = None;
+        let mut completed_id: Option<String> = None;
+        let mut turn_ended = false;
+        let mut interrupted = false;
+        let mut disconnected = false;
+
+        loop {
+            tokio::select! {
+                biased;
+                ws_in = self.socket.recv() => {
+                    match ws_in {
+                        Some(Ok(Message::Text(txt))) => {
+                            if let Some(req_id) = parse_interrupt_request_id(&txt) {
+                                let active_id = current_response_id.as_deref();
+                                let matches_active = match (req_id.as_deref(), active_id) {
+                                    (None, _) | (Some(""), _) => true,
+                                    (Some(r), Some(a)) => r == a,
+                                    (Some(_), None) => true,
+                                };
+                                if matches_active {
+                                    interrupted = true;
+                                    turn_ended = true;
+                                    let target_id = current_response_id
+                                        .clone()
+                                        .or(req_id.filter(|s| !s.is_empty()))
+                                        .unwrap_or_else(|| generate_id("resp"));
+                                    current_response_id = Some(target_id.clone());
+                                    let _ = send_interrupt_outcome(&mut self.socket, &target_id).await;
+                                    break;
+                                }
+                                let _ = self.socket.send(Message::Text(
+                                    json!({
+                                        "type": "response.interrupt.failed",
+                                        "response_id": req_id.unwrap_or_default()
+                                    })
+                                    .to_string()
+                                    .into(),
+                                )).await;
+                            } else {
+                                // 保护在终态前后毫秒级到达的下一轮 `response.create`：入队留给外层循环消费，绝不丢弃。
+                                self.pending_frames.push_back(txt.to_string());
+                            }
+                        }
+                        Some(Ok(Message::Ping(p))) => {
+                            let _ = self.socket.send(Message::Pong(p)).await;
+                        }
+                        Some(Ok(Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                            disconnected = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                chunk = stream.next() => {
+                    match chunk {
+                        Some(Ok(bytes)) => {
+                            match drain_sse_frames_to_ws(
+                                &mut self.socket,
+                                sse.push(&bytes),
+                                &mut turn_output_items,
+                                &mut current_response_id,
+                                &mut completed_id,
+                            ).await {
+                                ForwardResult::Continue => {}
+                                ForwardResult::Terminal => {
+                                    turn_ended = true;
+                                    break;
+                                }
+                                ForwardResult::Disconnected => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Some(Err(err)) => {
+                            let _ = send_ws_error(
+                                &mut self.socket,
+                                502,
+                                "upstream_stream_error",
+                                &err.to_string(),
+                                None,
+                            ).await;
+                            close_failed_stream(&mut self.socket).await;
+                            disconnected = true;
+                            break;
+                        }
+                        None => {
+                            match drain_sse_frames_to_ws(
+                                &mut self.socket,
+                                sse.finish(),
+                                &mut turn_output_items,
+                                &mut current_response_id,
+                                &mut completed_id,
+                            ).await {
+                                ForwardResult::Continue => {}
+                                ForwardResult::Terminal => turn_ended = true,
+                                ForwardResult::Disconnected => disconnected = true,
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if disconnected {
+            return false;
+        }
+
+        // 上游未下发任何终态事件即关闭流：发送 1011 关闭连接触发客户端重连重试，绝不静默挂死。
+        if !interrupted && !turn_ended {
+            let _ = self
+                .socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1011,
+                    reason: "the reply ended before response.completed".into(),
+                })))
+                .await;
+            return false;
+        }
+
+        if interrupted {
+            // 对齐 Magpie：中断轮次保留 `(id, full_input_items)`（不保留被丢弃的 partial output）以支持 Codex 中断后续聊。
+            if let Some(id) = current_response_id.filter(|s| !s.is_empty()) {
+                push_held_turn(
+                    &mut self.held_turns,
+                    HeldTurn {
+                        id,
+                        items: full_input_items,
+                    },
+                );
+            }
+        } else if let Some(id) = completed_id.filter(|s| !s.is_empty()) {
+            let mut combined = full_input_items;
+            combined.extend(turn_output_items);
+            push_held_turn(
+                &mut self.held_turns,
+                HeldTurn {
+                    id,
+                    items: combined,
+                },
+            );
+        }
+        true
+    }
+}
+
+async fn drain_sse_frames_to_ws(
+    socket: &mut WebSocket,
+    frames: Vec<crate::gateway::ir::SseFrame>,
+    turn_output_items: &mut Vec<Value>,
+    current_response_id: &mut Option<String>,
+    completed_id: &mut Option<String>,
+) -> ForwardResult {
+    for frame in frames {
+        match forward_sse_frame_to_ws(
+            socket,
+            frame.event.as_deref(),
+            &frame.data,
+            turn_output_items,
+            current_response_id,
+            completed_id,
+        )
+        .await
+        {
+            ForwardResult::Continue => {}
+            terminal_or_disconnected => return terminal_or_disconnected,
+        }
+    }
+    ForwardResult::Continue
 }
 
 enum ForwardResult {

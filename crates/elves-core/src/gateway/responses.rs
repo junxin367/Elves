@@ -683,341 +683,338 @@ fn decode_input_items(
                         },
                     );
                 }
-                continue;
             }
             "web_search_call" | "web_search_output" | "additional_tools" => {
                 // 原生 server-side web_search 空壳与已合并提取的 additional_tools 不透传为消息。
-                continue;
             }
             "reasoning" => {
                 has_assistant_turn = true;
-                let mut text = String::new();
-                if let Some(summary) = item.get("summary").and_then(Value::as_array) {
-                    for s in summary {
-                        if let Some(t) = s.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                text.push('\n');
-                            }
-                            text.push_str(t);
-                        }
-                    }
-                }
-                if text.is_empty() {
-                    if let Some(rc) = item.get("reasoning_content").and_then(Value::as_str) {
-                        text = rc.to_string();
-                    }
-                }
-                let mut signature = None;
-                let mut redacted_data = None;
-                let mut sealed_responses_content = None;
+                decode_reasoning_input_item(item, messages);
+            }
+            "function_call" | "custom_tool_call" | "tool_search_call" => {
+                has_assistant_turn = true;
+                decode_tool_call_input_item(
+                    item_type,
+                    item,
+                    catalog,
+                    messages,
+                    &mut call_names,
+                    custom_call_item_ids,
+                );
+            }
+            "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
+                has_assistant_turn = true;
+                decode_tool_output_input_item(item_type, item, &call_names, messages)?;
+            }
+            _ => {
+                decode_message_input_item(item, &mut has_assistant_turn, system_blocks, messages)?;
+            }
+        }
+    }
+    Ok(())
+}
 
-                if let Some(enc) = item
-                    .get("encrypted_content")
+fn decode_reasoning_input_item(item: &Value, messages: &mut Vec<IrMessage>) {
+    let mut text = String::new();
+    if let Some(summary) = item.get("summary").and_then(Value::as_array) {
+        for s in summary {
+            if let Some(t) = s.get("text").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(t);
+            }
+        }
+    }
+    if text.is_empty() {
+        if let Some(rc) = item.get("reasoning_content").and_then(Value::as_str) {
+            text = rc.to_string();
+        }
+    }
+    let mut signature = None;
+    let mut redacted_data = None;
+    let mut sealed_responses_content = None;
+
+    if let Some(enc) = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(server_raw) = decode_server_content_envelope(enc) {
+            push_part(
+                messages,
+                IrRole::Assistant,
+                IrPart::ServerContent { raw: server_raw },
+            );
+            return;
+        }
+        if let Some(rest) = enc.strip_prefix(ELVES_SIG_PREFIX) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(rest) {
+                if let Some(t) = parsed.get("text").and_then(Value::as_str) {
+                    if text.is_empty() {
+                        text = t.to_string();
+                    }
+                }
+                let sig_issuer = parsed.get("issuer").and_then(Value::as_str);
+                let sig_model = parsed.get("model").and_then(Value::as_str);
+                if let Some(raw_sig) = parsed
+                    .get("signature")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    if let Some(server_raw) = decode_server_content_envelope(enc) {
-                        push_part(
-                            messages,
-                            IrRole::Assistant,
-                            IrPart::ServerContent { raw: server_raw },
-                        );
-                        continue;
-                    }
-                    if let Some(rest) = enc.strip_prefix(ELVES_SIG_PREFIX) {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(rest) {
-                            if let Some(t) = parsed.get("text").and_then(Value::as_str) {
-                                if text.is_empty() {
-                                    text = t.to_string();
-                                }
-                            }
-                            let sig_issuer = parsed.get("issuer").and_then(Value::as_str);
-                            let sig_model = parsed.get("model").and_then(Value::as_str);
-                            if let Some(raw_sig) = parsed
-                                .get("signature")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
-                                // 保留签发源与模型绑定信息供 Anthropic 编码侧严格核验。
-                                signature = Some(encode_thinking_signature_envelope(
-                                    raw_sig, sig_issuer, sig_model,
-                                ));
-                            }
-                            redacted_data = parsed
-                                .get("redacted_data")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned);
-                        } else if !rest.trim().is_empty() {
-                            signature = Some(enc.to_string());
-                        }
-                    } else if is_local_encrypted_content(enc) {
-                        if let Some(decoded) = decode_thinking_signature_envelope(enc) {
-                            signature = Some(encode_thinking_signature_envelope(
-                                &decoded.signature,
-                                decoded.issuer.as_deref(),
-                                decoded.model.as_deref(),
-                            ));
-                        } else {
-                            signature = Some(enc.to_string());
-                        }
-                    } else {
-                        // 原生 OpenAI Responses 加密思考密文，记录在独立字段中供上游 Responses 原样回放。
-                        sealed_responses_content = Some(enc.to_string());
-                    }
+                    // 保留签发源与模型绑定信息供 Anthropic 编码侧严格核验。
+                    signature = Some(encode_thinking_signature_envelope(
+                        raw_sig, sig_issuer, sig_model,
+                    ));
                 }
-                if !text.is_empty()
-                    || signature.is_some()
-                    || redacted_data.is_some()
-                    || sealed_responses_content.is_some()
-                {
-                    push_part(
-                        messages,
-                        IrRole::Assistant,
-                        IrPart::Thinking {
-                            text,
-                            signature,
-                            redacted_data,
-                            sealed_responses_content,
-                        },
-                    );
-                }
-            }
-            "function_call" => {
-                has_assistant_turn = true;
-                let id = item
-                    .get("call_id")
-                    .or_else(|| item.get("id"))
+                redacted_data = parsed
+                    .get("redacted_data")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
-                let ns = item.get("namespace").and_then(Value::as_str);
-                let name = catalog
-                    .resolve_alias(ns, raw_name)
-                    .unwrap_or(raw_name)
-                    .to_string();
-                let arguments = match item.get("arguments") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(other) => other.to_string(),
-                    None => "{}".to_string(),
-                };
-                if !id.is_empty() && !name.is_empty() {
-                    call_names.insert(id.clone(), name.clone());
-                    if let Some(raw_item_id) = item
-                        .get("id")
+                    .map(ToOwned::to_owned);
+            } else if !rest.trim().is_empty() {
+                signature = Some(enc.to_string());
+            }
+        } else if is_local_encrypted_content(enc) {
+            if let Some(decoded) = decode_thinking_signature_envelope(enc) {
+                signature = Some(encode_thinking_signature_envelope(
+                    &decoded.signature,
+                    decoded.issuer.as_deref(),
+                    decoded.model.as_deref(),
+                ));
+            } else {
+                signature = Some(enc.to_string());
+            }
+        } else {
+            // 原生 OpenAI Responses 加密思考密文，记录在独立字段中供上游 Responses 原样回放。
+            sealed_responses_content = Some(enc.to_string());
+        }
+    }
+    if !text.is_empty()
+        || signature.is_some()
+        || redacted_data.is_some()
+        || sealed_responses_content.is_some()
+    {
+        push_part(
+            messages,
+            IrRole::Assistant,
+            IrPart::Thinking {
+                text,
+                signature,
+                redacted_data,
+                sealed_responses_content,
+            },
+        );
+    }
+}
+
+fn decode_tool_call_input_item(
+    item_type: &str,
+    item: &Value,
+    catalog: &ToolCatalog,
+    messages: &mut Vec<IrMessage>,
+    call_names: &mut HashMap<String, String>,
+    custom_call_item_ids: &mut HashMap<String, String>,
+) {
+    let id = item
+        .get("call_id")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let (name, arguments, track_raw_item_id) = match item_type {
+        "custom_tool_call" => {
+            // Codex 自定义工具调用（如 `apply_patch`）：包装为 `{"input": "..."}` JSON 参数送入跨协议管线，兼容旧版 `arguments`。
+            let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+            let ns = item.get("namespace").and_then(Value::as_str);
+            let name = catalog
+                .resolve_alias(ns, raw_name)
+                .unwrap_or(raw_name)
+                .to_string();
+            let raw_input = match item.get("input").or_else(|| item.get("arguments")) {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            };
+            (name, json!({"input": raw_input}).to_string(), true)
+        }
+        "tool_search_call" => {
+            let name = catalog
+                .resolve_alias(None, "tool_search")
+                .unwrap_or("tool_search")
+                .to_string();
+            let arguments = match item.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => "{}".to_string(),
+            };
+            (name, arguments, false)
+        }
+        _ => {
+            let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+            let ns = item.get("namespace").and_then(Value::as_str);
+            let name = catalog
+                .resolve_alias(ns, raw_name)
+                .unwrap_or(raw_name)
+                .to_string();
+            let arguments = match item.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => "{}".to_string(),
+            };
+            (name, arguments, true)
+        }
+    };
+
+    if !id.is_empty() && !name.is_empty() {
+        call_names.insert(id.clone(), name.clone());
+        if track_raw_item_id {
+            if let Some(raw_item_id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                custom_call_item_ids.insert(id.clone(), raw_item_id.to_string());
+            }
+        }
+    }
+    let thought_sig = lookup_gemini_thought_signature(&id);
+    push_part(
+        messages,
+        IrRole::Assistant,
+        IrPart::ToolCall {
+            id,
+            name,
+            arguments,
+            thought_signature: thought_sig,
+        },
+    );
+}
+
+fn decode_tool_output_input_item(
+    item_type: &str,
+    item: &Value,
+    call_names: &HashMap<String, String>,
+    messages: &mut Vec<IrMessage>,
+) -> anyhow::Result<()> {
+    let call_id = item
+        .get("call_id")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if item_type == "tool_search_output" {
+        let name = call_names
+            .get(&call_id)
+            .cloned()
+            .or_else(|| Some("tool_search".to_string()));
+        let summary = if let Some(loaded) = item.get("tools").and_then(Value::as_array) {
+            let loaded_names: Vec<String> = loaded
+                .iter()
+                .filter_map(|t| {
+                    t.get("name")
+                        .or_else(|| t.pointer("/function/name"))
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        custom_call_item_ids.insert(id.clone(), raw_item_id.to_string());
-                    }
-                }
-                let thought_sig = lookup_gemini_thought_signature(&id);
-                push_part(
-                    messages,
-                    IrRole::Assistant,
-                    IrPart::ToolCall {
-                        id,
-                        name,
-                        arguments,
-                        thought_signature: thought_sig,
-                    },
-                );
+                        .map(ToOwned::to_owned)
+                })
+                .collect();
+            if loaded_names.is_empty() {
+                "No additional tools matched.".to_string()
+            } else {
+                format!("Loaded tools: {}", loaded_names.join(", "))
             }
-            "custom_tool_call" => {
-                // Codex 自定义工具调用（如 `apply_patch`）：包装为 `{"input": "..."}` JSON 参数送入跨协议管线，兼容旧版 `arguments`。
-                has_assistant_turn = true;
-                let id = item
-                    .get("call_id")
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
-                let ns = item.get("namespace").and_then(Value::as_str);
-                let name = catalog
-                    .resolve_alias(ns, raw_name)
-                    .unwrap_or(raw_name)
-                    .to_string();
-                let raw_input = match item.get("input").or_else(|| item.get("arguments")) {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(other) => other.to_string(),
-                    None => String::new(),
-                };
-                if !id.is_empty() && !name.is_empty() {
-                    call_names.insert(id.clone(), name.clone());
-                    if let Some(raw_item_id) = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        custom_call_item_ids.insert(id.clone(), raw_item_id.to_string());
-                    }
-                }
-                let thought_sig = lookup_gemini_thought_signature(&id);
+        } else {
+            item.get("output")
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default()
+        };
+        push_part(
+            messages,
+            IrRole::Tool,
+            IrPart::ToolResult {
+                tool_call_id: call_id,
+                name,
+                content: vec![IrToolResultContent::Text(summary)],
+                is_error: item.get("status").and_then(Value::as_str) == Some("failed"),
+                cache_control: None,
+            },
+        );
+        return Ok(());
+    }
+
+    let name = call_names.get(&call_id).cloned();
+    let content = decode_tool_output_content(item.get("output"))?;
+    push_part(
+        messages,
+        IrRole::Tool,
+        IrPart::ToolResult {
+            tool_call_id: call_id,
+            name,
+            content,
+            is_error: item
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            cache_control: None,
+        },
+    );
+    Ok(())
+}
+
+fn decode_message_input_item(
+    item: &Value,
+    has_assistant_turn: &mut bool,
+    system_blocks: &mut Vec<IrSystemBlock>,
+    messages: &mut Vec<IrMessage>,
+) -> anyhow::Result<()> {
+    let role_str = item.get("role").and_then(Value::as_str).unwrap_or("user");
+    let role = match role_str {
+        "system" => IrRole::System,
+        "developer" => IrRole::Developer,
+        "assistant" => {
+            *has_assistant_turn = true;
+            IrRole::Assistant
+        }
+        "tool" => {
+            *has_assistant_turn = true;
+            IrRole::Tool
+        }
+        _ => IrRole::User,
+    };
+    let parts = decode_message_content(item.get("content"))?;
+    if matches!(role, IrRole::System | IrRole::Developer) {
+        let text = parts
+            .iter()
+            .filter_map(|p| match p {
+                IrPart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.trim().is_empty() {
+            if !*has_assistant_turn {
+                system_blocks.push(IrSystemBlock {
+                    text,
+                    cache_control: None,
+                });
+            } else {
+                // 对话中途出现的 developer/system 原位留在 messages，不改写顶层 system 以保住 Anthropic 缓存前缀。
                 push_part(
                     messages,
-                    IrRole::Assistant,
-                    IrPart::ToolCall {
-                        id,
-                        name,
-                        arguments: json!({"input": raw_input}).to_string(),
-                        thought_signature: thought_sig,
-                    },
-                );
-            }
-            "tool_search_call" => {
-                has_assistant_turn = true;
-                let id = item
-                    .get("call_id")
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let name = catalog
-                    .resolve_alias(None, "tool_search")
-                    .unwrap_or("tool_search")
-                    .to_string();
-                let arguments = match item.get("arguments") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(other) => other.to_string(),
-                    None => "{}".to_string(),
-                };
-                if !id.is_empty() {
-                    call_names.insert(id.clone(), name.clone());
-                }
-                let thought_sig = lookup_gemini_thought_signature(&id);
-                push_part(
-                    messages,
-                    IrRole::Assistant,
-                    IrPart::ToolCall {
-                        id,
-                        name,
-                        arguments,
-                        thought_signature: thought_sig,
-                    },
-                );
-            }
-            "function_call_output" | "custom_tool_call_output" => {
-                has_assistant_turn = true;
-                let call_id = item
-                    .get("call_id")
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let name = call_names.get(&call_id).cloned();
-                let content = decode_tool_output_content(item.get("output"))?;
-                push_part(
-                    messages,
-                    IrRole::Tool,
-                    IrPart::ToolResult {
-                        tool_call_id: call_id,
-                        name,
-                        content,
-                        is_error: item
-                            .get("is_error")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                    role,
+                    IrPart::Text {
+                        text,
                         cache_control: None,
                     },
                 );
             }
-            "tool_search_output" => {
-                has_assistant_turn = true;
-                let call_id = item
-                    .get("call_id")
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let name = call_names
-                    .get(&call_id)
-                    .cloned()
-                    .or_else(|| Some("tool_search".to_string()));
-                let summary = if let Some(loaded) = item.get("tools").and_then(Value::as_array) {
-                    let loaded_names: Vec<String> = loaded
-                        .iter()
-                        .filter_map(|t| {
-                            t.get("name")
-                                .or_else(|| t.pointer("/function/name"))
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned)
-                        })
-                        .collect();
-                    if loaded_names.is_empty() {
-                        "No additional tools matched.".to_string()
-                    } else {
-                        format!("Loaded tools: {}", loaded_names.join(", "))
-                    }
-                } else {
-                    item.get("output")
-                        .map(|v| match v {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        })
-                        .unwrap_or_default()
-                };
-                push_part(
-                    messages,
-                    IrRole::Tool,
-                    IrPart::ToolResult {
-                        tool_call_id: call_id,
-                        name,
-                        content: vec![IrToolResultContent::Text(summary)],
-                        is_error: item.get("status").and_then(Value::as_str) == Some("failed"),
-                        cache_control: None,
-                    },
-                );
-            }
-            _ => {
-                let role_str = item.get("role").and_then(Value::as_str).unwrap_or("user");
-                let role = match role_str {
-                    "system" => IrRole::System,
-                    "developer" => IrRole::Developer,
-                    "assistant" => {
-                        has_assistant_turn = true;
-                        IrRole::Assistant
-                    }
-                    "tool" => {
-                        has_assistant_turn = true;
-                        IrRole::Tool
-                    }
-                    _ => IrRole::User,
-                };
-                let parts = decode_message_content(item.get("content"))?;
-                if matches!(role, IrRole::System | IrRole::Developer) {
-                    let text = parts
-                        .iter()
-                        .filter_map(|p| match p {
-                            IrPart::Text { text, .. } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if !text.trim().is_empty() {
-                        if !has_assistant_turn {
-                            system_blocks.push(IrSystemBlock {
-                                text,
-                                cache_control: None,
-                            });
-                        } else {
-                            // 对话中途出现的 developer/system 原位留在 messages，不改写顶层 system 以保住 Anthropic 缓存前缀。
-                            push_part(
-                                messages,
-                                role,
-                                IrPart::Text {
-                                    text,
-                                    cache_control: None,
-                                },
-                            );
-                        }
-                    }
-                } else if !parts.is_empty() {
-                    for part in parts {
-                        push_part(messages, role, part);
-                    }
-                }
-            }
+        }
+    } else if !parts.is_empty() {
+        for part in parts {
+            push_part(messages, role, part);
         }
     }
     Ok(())
@@ -2192,66 +2189,7 @@ impl ResponsesStreamDecoder {
                 .map(|s| vec![IrEvent::ThinkingDelta(s.to_string())])
                 .unwrap_or_default(),
             "response.reasoning_summary_part.done" => vec![IrEvent::ThinkingDone],
-            "response.output_item.added" => {
-                let Some(item) = value.get("item") else {
-                    return Vec::new();
-                };
-                let item_type = item.get("type").and_then(Value::as_str);
-                if matches!(item_type, Some("function_call" | "custom_tool_call")) {
-                    let out_idx = value
-                        .get("output_index")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(self.next_tool_index as u64)
-                        as usize;
-                    let tool_idx = self.next_tool_index;
-                    self.next_tool_index += 1;
-                    self.output_index_to_tool.insert(out_idx, tool_idx);
-                    self.has_tool_calls = true;
-                    let id = item
-                        .get("call_id")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| generate_id("call"));
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let mut events = vec![IrEvent::ToolCallStart {
-                        index: tool_idx,
-                        id,
-                        name,
-                        thought_signature: None,
-                    }];
-                    if item_type == Some("function_call") {
-                        if let Some(args) = item
-                            .get("arguments")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            self.tool_sent_delta.insert(tool_idx);
-                            events.push(IrEvent::ToolCallArgsDelta {
-                                index: tool_idx,
-                                delta: args.to_string(),
-                            });
-                        }
-                    } else if let Some(raw_in) = item
-                        .get("input")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        self.tool_sent_delta.insert(tool_idx);
-                        events.push(IrEvent::ToolCallArgsDelta {
-                            index: tool_idx,
-                            delta: json!({"input": raw_in}).to_string(),
-                        });
-                    }
-                    return events;
-                }
-                Vec::new()
-            }
+            "response.output_item.added" => self.decode_output_item_added(&value),
             "response.function_call_arguments.delta" => {
                 let out_idx = value
                     .get("output_index")
@@ -2273,159 +2211,11 @@ impl ResponsesStreamDecoder {
                     })
                     .unwrap_or_default()
             }
-            "response.function_call_arguments.done" => {
-                let out_idx = value
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
-                let Some(&tool_idx) = self.output_index_to_tool.get(&out_idx) else {
-                    return Vec::new();
-                };
-                let mut events = Vec::new();
-                if !self.tool_sent_delta.contains(&tool_idx) {
-                    if let Some(args) = value
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        self.tool_sent_delta.insert(tool_idx);
-                        events.push(IrEvent::ToolCallArgsDelta {
-                            index: tool_idx,
-                            delta: args.to_string(),
-                        });
-                    }
-                }
-                if self.tool_closed.insert(tool_idx) {
-                    events.push(IrEvent::ToolCallDone { index: tool_idx });
-                }
-                events
-            }
-            "response.custom_tool_call_input.done" => {
-                let out_idx = value
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
-                let Some(&tool_idx) = self.output_index_to_tool.get(&out_idx) else {
-                    return Vec::new();
-                };
-                let mut events = Vec::new();
-                if !self.tool_sent_delta.contains(&tool_idx) {
-                    if let Some(raw_in) = value.get("input").and_then(Value::as_str) {
-                        self.tool_sent_delta.insert(tool_idx);
-                        events.push(IrEvent::ToolCallArgsDelta {
-                            index: tool_idx,
-                            delta: json!({"input": raw_in}).to_string(),
-                        });
-                    }
-                }
-                if self.tool_closed.insert(tool_idx) {
-                    events.push(IrEvent::ToolCallDone { index: tool_idx });
-                }
-                events
-            }
-            "response.output_item.done" => {
-                let out_idx = value
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
-                let Some(item) = value.get("item") else {
-                    return Vec::new();
-                };
-                let item_type = item.get("type").and_then(Value::as_str);
-                if matches!(item_type, Some("function_call" | "custom_tool_call")) {
-                    let mut events = Vec::new();
-                    let tool_idx = if let Some(&existing) = self.output_index_to_tool.get(&out_idx)
-                    {
-                        existing
-                    } else {
-                        let idx = self.next_tool_index;
-                        self.next_tool_index += 1;
-                        self.output_index_to_tool.insert(out_idx, idx);
-                        self.has_tool_calls = true;
-                        let id = item
-                            .get("call_id")
-                            .or_else(|| item.get("id"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| generate_id("call"));
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        events.push(IrEvent::ToolCallStart {
-                            index: idx,
-                            id,
-                            name,
-                            thought_signature: None,
-                        });
-                        idx
-                    };
-                    if !self.tool_sent_delta.contains(&tool_idx) {
-                        let full_args = if item_type == Some("custom_tool_call") {
-                            item.get("input")
-                                .and_then(Value::as_str)
-                                .map(|s| json!({"input": s}).to_string())
-                        } else {
-                            item.get("arguments")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(ToOwned::to_owned)
-                        };
-                        if let Some(args) = full_args {
-                            self.tool_sent_delta.insert(tool_idx);
-                            events.push(IrEvent::ToolCallArgsDelta {
-                                index: tool_idx,
-                                delta: args,
-                            });
-                        }
-                    }
-                    if self.tool_closed.insert(tool_idx) {
-                        events.push(IrEvent::ToolCallDone { index: tool_idx });
-                    }
-                    return events;
-                }
-                Vec::new()
-            }
+            "response.function_call_arguments.done" => self.decode_tool_args_done(&value, false),
+            "response.custom_tool_call_input.done" => self.decode_tool_args_done(&value, true),
+            "response.output_item.done" => self.decode_output_item_done(&value),
             "response.completed" | "response.done" | "response.incomplete" => {
-                self.saw_terminal = true;
-                self.emitted_done = true;
-                let resp_status = value
-                    .pointer("/response/status")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let embedded_err = value.pointer("/response/error").filter(|v| !v.is_null());
-                if resp_status == "failed" || embedded_err.is_some() {
-                    let code = embedded_err
-                        .and_then(|e| e.get("code").and_then(Value::as_str))
-                        .map(ToOwned::to_owned);
-                    let message = embedded_err
-                        .and_then(|e| e.get("message").and_then(Value::as_str))
-                        .unwrap_or("upstream responses failed")
-                        .to_string();
-                    return vec![IrEvent::Error { code, message }];
-                }
-
-                let usage = decode_responses_usage(value.pointer("/response/usage"));
-                let incomplete_reason = value
-                    .pointer("/response/incomplete_details/reason")
-                    .and_then(Value::as_str);
-                let stop_reason = if kind == "response.incomplete" || resp_status == "incomplete" {
-                    if incomplete_reason == Some("content_filter") {
-                        IrStopReason::ContentFilter
-                    } else {
-                        IrStopReason::MaxTokens
-                    }
-                } else if self.has_tool_calls {
-                    IrStopReason::ToolUse
-                } else {
-                    IrStopReason::EndTurn
-                };
-                vec![IrEvent::Done {
-                    stop_reason,
-                    usage: (!usage.is_empty()).then_some(usage),
-                }]
+                self.decode_terminal_response_frame(kind, &value)
             }
             "response.failed" | "error" => {
                 self.saw_terminal = true;
@@ -2445,6 +2235,207 @@ impl ResponsesStreamDecoder {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn decode_output_item_added(&mut self, value: &Value) -> Vec<IrEvent> {
+        let Some(item) = value.get("item") else {
+            return Vec::new();
+        };
+        let item_type = item.get("type").and_then(Value::as_str);
+        if !matches!(item_type, Some("function_call" | "custom_tool_call")) {
+            return Vec::new();
+        }
+        let out_idx = value
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(self.next_tool_index as u64) as usize;
+        let tool_idx = self.next_tool_index;
+        self.next_tool_index += 1;
+        self.output_index_to_tool.insert(out_idx, tool_idx);
+        self.has_tool_calls = true;
+        let id = item
+            .get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| generate_id("call"));
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let mut events = vec![IrEvent::ToolCallStart {
+            index: tool_idx,
+            id,
+            name,
+            thought_signature: None,
+        }];
+        if item_type == Some("function_call") {
+            if let Some(args) = item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.tool_sent_delta.insert(tool_idx);
+                events.push(IrEvent::ToolCallArgsDelta {
+                    index: tool_idx,
+                    delta: args.to_string(),
+                });
+            }
+        } else if let Some(raw_in) = item
+            .get("input")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.tool_sent_delta.insert(tool_idx);
+            events.push(IrEvent::ToolCallArgsDelta {
+                index: tool_idx,
+                delta: json!({"input": raw_in}).to_string(),
+            });
+        }
+        events
+    }
+
+    fn decode_tool_args_done(&mut self, value: &Value, is_custom: bool) -> Vec<IrEvent> {
+        let out_idx = value
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let Some(&tool_idx) = self.output_index_to_tool.get(&out_idx) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        if !self.tool_sent_delta.contains(&tool_idx) {
+            let delta = if is_custom {
+                value
+                    .get("input")
+                    .and_then(Value::as_str)
+                    .map(|raw_in| json!({"input": raw_in}).to_string())
+            } else {
+                value
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            };
+            if let Some(delta) = delta {
+                self.tool_sent_delta.insert(tool_idx);
+                events.push(IrEvent::ToolCallArgsDelta {
+                    index: tool_idx,
+                    delta,
+                });
+            }
+        }
+        if self.tool_closed.insert(tool_idx) {
+            events.push(IrEvent::ToolCallDone { index: tool_idx });
+        }
+        events
+    }
+
+    fn decode_output_item_done(&mut self, value: &Value) -> Vec<IrEvent> {
+        let out_idx = value
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let Some(item) = value.get("item") else {
+            return Vec::new();
+        };
+        let item_type = item.get("type").and_then(Value::as_str);
+        if !matches!(item_type, Some("function_call" | "custom_tool_call")) {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        let tool_idx = if let Some(&existing) = self.output_index_to_tool.get(&out_idx) {
+            existing
+        } else {
+            let idx = self.next_tool_index;
+            self.next_tool_index += 1;
+            self.output_index_to_tool.insert(out_idx, idx);
+            self.has_tool_calls = true;
+            let id = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| generate_id("call"));
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            events.push(IrEvent::ToolCallStart {
+                index: idx,
+                id,
+                name,
+                thought_signature: None,
+            });
+            idx
+        };
+        if !self.tool_sent_delta.contains(&tool_idx) {
+            let full_args = if item_type == Some("custom_tool_call") {
+                item.get("input")
+                    .and_then(Value::as_str)
+                    .map(|s| json!({"input": s}).to_string())
+            } else {
+                item.get("arguments")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            };
+            if let Some(args) = full_args {
+                self.tool_sent_delta.insert(tool_idx);
+                events.push(IrEvent::ToolCallArgsDelta {
+                    index: tool_idx,
+                    delta: args,
+                });
+            }
+        }
+        if self.tool_closed.insert(tool_idx) {
+            events.push(IrEvent::ToolCallDone { index: tool_idx });
+        }
+        events
+    }
+
+    fn decode_terminal_response_frame(&mut self, kind: &str, value: &Value) -> Vec<IrEvent> {
+        self.saw_terminal = true;
+        self.emitted_done = true;
+        let resp_status = value
+            .pointer("/response/status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let embedded_err = value.pointer("/response/error").filter(|v| !v.is_null());
+        if resp_status == "failed" || embedded_err.is_some() {
+            let code = embedded_err
+                .and_then(|e| e.get("code").and_then(Value::as_str))
+                .map(ToOwned::to_owned);
+            let message = embedded_err
+                .and_then(|e| e.get("message").and_then(Value::as_str))
+                .unwrap_or("upstream responses failed")
+                .to_string();
+            return vec![IrEvent::Error { code, message }];
+        }
+
+        let usage = decode_responses_usage(value.pointer("/response/usage"));
+        let incomplete_reason = value
+            .pointer("/response/incomplete_details/reason")
+            .and_then(Value::as_str);
+        let stop_reason = if kind == "response.incomplete" || resp_status == "incomplete" {
+            if incomplete_reason == Some("content_filter") {
+                IrStopReason::ContentFilter
+            } else {
+                IrStopReason::MaxTokens
+            }
+        } else if self.has_tool_calls {
+            IrStopReason::ToolUse
+        } else {
+            IrStopReason::EndTurn
+        };
+        vec![IrEvent::Done {
+            stop_reason,
+            usage: (!usage.is_empty()).then_some(usage),
+        }]
     }
 
     pub fn finish(&mut self) -> Vec<IrEvent> {
@@ -2953,12 +2944,6 @@ impl ResponsesStreamEncoder {
                 self.close_reasoning(&mut out);
             }
             IrEvent::RedactedThinking(data) => {
-                self.ensure_started(&mut out);
-                self.close_reasoning(&mut out);
-                self.close_message("completed", &mut out);
-                let output_index = self.next_output_index;
-                self.next_output_index += 1;
-                let item_id = generate_id("rs");
                 let payload = build_thinking_envelope_json(
                     "",
                     None,
@@ -2966,249 +2951,21 @@ impl ResponsesStreamEncoder {
                     self.ctx.issuer.as_deref(),
                     &self.model,
                 );
-                let item_val = json!({
-                    "id": item_id,
-                    "type": "reasoning",
-                    "status": "completed",
-                    "summary": [],
-                    "encrypted_content": format!("{ELVES_SIG_PREFIX}{payload}")
-                });
-                out.push(self.emit(
-                    "response.output_item.added",
-                    json!({
-                        "output_index": output_index,
-                        "item": {
-                            "id": item_id,
-                            "type": "reasoning",
-                            "status": "in_progress",
-                            "summary": []
-                        }
-                    }),
-                ));
-                self.output_items.push(item_val.clone());
-                out.push(self.emit(
-                    "response.output_item.done",
-                    json!({"output_index": output_index, "item": item_val}),
-                ));
+                self.emit_sealed_reasoning_item(format!("{ELVES_SIG_PREFIX}{payload}"), &mut out);
             }
             IrEvent::ServerContent(raw) => {
-                self.ensure_started(&mut out);
-                self.close_reasoning(&mut out);
-                self.close_message("completed", &mut out);
-                let output_index = self.next_output_index;
-                self.next_output_index += 1;
-                let item_id = generate_id("rs");
-                let item_val = json!({
-                    "id": item_id,
-                    "type": "reasoning",
-                    "status": "completed",
-                    "summary": [],
-                    "encrypted_content": encode_server_content_envelope(&raw)
-                });
-                out.push(self.emit(
-                    "response.output_item.added",
-                    json!({
-                        "output_index": output_index,
-                        "item": {
-                            "id": item_id,
-                            "type": "reasoning",
-                            "status": "in_progress",
-                            "summary": []
-                        }
-                    }),
-                ));
-                self.output_items.push(item_val.clone());
-                out.push(self.emit(
-                    "response.output_item.done",
-                    json!({"output_index": output_index, "item": item_val}),
-                ));
+                self.emit_sealed_reasoning_item(encode_server_content_envelope(&raw), &mut out);
             }
             IrEvent::Citation(cit) => {
                 self.message_annotations.push(encode_url_citation(&cit));
             }
             IrEvent::TextDelta(delta) => {
-                self.ensure_started(&mut out);
-                self.close_reasoning(&mut out);
-                if self.message_index.is_none() {
-                    let output_index = self.next_output_index;
-                    self.next_output_index += 1;
-                    let item_id = generate_id("msg");
-                    self.message_index = Some(output_index);
-                    self.message_item_id = Some(item_id.clone());
-                    out.push(self.emit(
-                        "response.output_item.added",
-                        json!({
-                            "output_index": output_index,
-                            "item": {
-                                "id": item_id,
-                                "type": "message",
-                                "status": "in_progress",
-                                "role": "assistant",
-                                "content": []
-                            }
-                        }),
-                    ));
-                    out.push(self.emit(
-                        "response.content_part.added",
-                        json!({
-                            "item_id": item_id,
-                            "output_index": output_index,
-                            "content_index": 0,
-                            "part": {"type": "output_text", "text": "", "annotations": []}
-                        }),
-                    ));
-                }
-                self.message_text.push_str(&delta);
-                let output_index = self.message_index.unwrap();
-                let item_id = self.message_item_id.clone().unwrap();
-                out.push(self.emit(
-                    "response.output_text.delta",
-                    json!({
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "content_index": 0,
-                        "delta": delta
-                    }),
-                ));
+                self.encode_text_delta(delta, &mut out);
             }
             IrEvent::ToolCallStart {
                 index, id, name, ..
             } => {
-                self.ensure_started(&mut out);
-                self.close_reasoning(&mut out);
-                self.close_message("completed", &mut out);
-
-                if self.ctx.tool_catalog.is_web_search_alias(&name)
-                    && !self.ctx.tool_catalog.can_execute_client_web_search()
-                {
-                    self.finished = true;
-                    out.push(self.emit(
-                        "response.failed",
-                        json!({
-                            "response": {
-                                "id": self.response_id,
-                                "object": "response",
-                                "created_at": self.created_at,
-                                "status": "failed",
-                                "model": self.model,
-                                "error": {
-                                    "code": "web_search_unavailable",
-                                    "message": WEB_SEARCH_UNAVAILABLE_ERROR
-                                }
-                            }
-                        }),
-                    ));
-                    return out;
-                }
-
-                let output_index = self.next_output_index;
-                self.next_output_index += 1;
-
-                let (kind, display_name, namespace, is_collaboration) =
-                    if self.ctx.tool_catalog.is_web_search_alias(&name) {
-                        if let Some(fb) = &self.ctx.tool_catalog.web_search_fallback {
-                            (
-                                ActiveToolKind::WebSearchFallback,
-                                fb.name.clone(),
-                                fb.namespace.clone(),
-                                false,
-                            )
-                        } else {
-                            (
-                                ActiveToolKind::ToolSearch,
-                                "tool_search".to_string(),
-                                None,
-                                false,
-                            )
-                        }
-                    } else if self.ctx.tool_catalog.is_tool_search_alias(&name) {
-                        (
-                            ActiveToolKind::ToolSearch,
-                            "tool_search".to_string(),
-                            None,
-                            false,
-                        )
-                    } else if let Some(entry) = self.ctx.tool_catalog.entry(&name) {
-                        (
-                            if entry.is_custom {
-                                ActiveToolKind::Custom
-                            } else {
-                                ActiveToolKind::Function
-                            },
-                            entry.original_name.clone(),
-                            entry.namespace.clone(),
-                            entry.is_collaboration,
-                        )
-                    } else {
-                        (ActiveToolKind::Function, name.clone(), None, false)
-                    };
-
-                let call_id = safe_openai_call_id(&id);
-                let item_id = match kind {
-                    ActiveToolKind::Custom => {
-                        self.ctx.tool_catalog.custom_tool_item_id(&name, &call_id)
-                    }
-                    ActiveToolKind::ToolSearch => format!("tsc_{call_id}"),
-                    ActiveToolKind::Function | ActiveToolKind::WebSearchFallback => {
-                        generate_id("fc")
-                    }
-                };
-
-                let mut added_item = match kind {
-                    ActiveToolKind::Custom => json!({
-                        "id": item_id,
-                        "type": "custom_tool_call",
-                        "status": "in_progress",
-                        "call_id": call_id,
-                        "name": display_name,
-                        "input": ""
-                    }),
-                    ActiveToolKind::ToolSearch => json!({
-                        "id": item_id,
-                        "type": "tool_search_call",
-                        "status": "in_progress",
-                        "call_id": call_id,
-                        "execution": "client",
-                        "arguments": {}
-                    }),
-                    ActiveToolKind::Function | ActiveToolKind::WebSearchFallback => json!({
-                        "id": item_id,
-                        "type": "function_call",
-                        "status": "in_progress",
-                        "call_id": call_id,
-                        "name": display_name,
-                        "arguments": ""
-                    }),
-                };
-                if let Some(ns) = namespace.as_deref().filter(|s| !s.is_empty()) {
-                    added_item["namespace"] = json!(ns);
-                }
-                if is_collaboration {
-                    added_item["encrypted_function_args"] = json!([]);
-                }
-
-                self.tool_calls.insert(
-                    index,
-                    ActiveToolCall {
-                        output_index,
-                        item_id: item_id.clone(),
-                        call_id,
-                        alias: name,
-                        display_name,
-                        namespace,
-                        kind,
-                        is_collaboration,
-                        arguments: String::new(),
-                        closed: false,
-                    },
-                );
-                out.push(self.emit(
-                    "response.output_item.added",
-                    json!({
-                        "output_index": output_index,
-                        "item": added_item
-                    }),
-                ));
+                self.encode_tool_call_start(index, id, name, &mut out);
             }
             IrEvent::ToolCallArgsDelta { index, delta } => {
                 self.ensure_started(&mut out);
@@ -3235,123 +2992,335 @@ impl ResponsesStreamEncoder {
                 self.usage.merge(&u);
             }
             IrEvent::Done { stop_reason, usage } => {
-                self.ensure_started(&mut out);
-                if let Some(u) = usage {
-                    self.usage.merge(&u);
-                }
-                if matches!(&stop_reason, IrStopReason::Other(s) if s == "pause_turn") {
-                    self.finished = true;
-                    out.push(self.emit(
-                        "response.failed",
-                        json!({
-                            "response": {
-                                "id": self.response_id,
-                                "object": "response",
-                                "created_at": self.created_at,
-                                "status": "failed",
-                                "model": self.model,
-                                "error": {
-                                    "code": "pause_turn",
-                                    "message": "Anthropic pause_turn requires upstream continuation."
-                                }
-                            }
-                        }),
-                    ));
-                    return out;
-                }
-
-                let is_truncated = matches!(
-                    stop_reason,
-                    IrStopReason::MaxTokens | IrStopReason::ContentFilter
-                );
-                self.close_reasoning(&mut out);
-                self.close_message(
-                    if is_truncated {
-                        "incomplete"
-                    } else {
-                        "completed"
-                    },
-                    &mut out,
-                );
-
-                if is_truncated {
-                    // 截断响应绝不发布半截工具调用，并清理尚未确认的残留工具项。
-                    self.output_items.retain(|item| {
-                        matches!(
-                            item.get("type").and_then(Value::as_str),
-                            Some("message" | "reasoning")
-                        )
-                    });
-                    for item in &mut self.output_items {
-                        if item.get("type").and_then(Value::as_str) == Some("message") {
-                            item["status"] = json!("incomplete");
-                        }
-                    }
-                } else {
-                    // 按 `output_index` 升序关闭剩余工具，确保 `output_items` 顺序稳定确定。
-                    let mut open_indices = self
-                        .tool_calls
-                        .iter()
-                        .filter(|(_, tc)| !tc.closed)
-                        .map(|(&idx, tc)| (tc.output_index, idx))
-                        .collect::<Vec<_>>();
-                    open_indices.sort_unstable_by_key(|(out_idx, _)| *out_idx);
-                    for (_, idx) in open_indices {
-                        self.close_tool_call(idx, &mut out);
-                    }
-                }
-
-                self.finished = true;
-                let (event_type, status, incomplete_details) = match stop_reason {
-                    IrStopReason::MaxTokens => (
-                        "response.incomplete",
-                        "incomplete",
-                        json!({"reason": "max_output_tokens"}),
-                    ),
-                    IrStopReason::ContentFilter => (
-                        "response.incomplete",
-                        "incomplete",
-                        json!({"reason": "content_filter"}),
-                    ),
-                    _ => ("response.completed", "completed", Value::Null),
-                };
-                let resp = json!({
-                    "id": self.response_id,
-                    "object": "response",
-                    "created_at": self.created_at,
-                    "status": status,
-                    "incomplete_details": incomplete_details,
-                    "model": self.model,
-                    "parallel_tool_calls": true,
-                    "tools": [],
-                    "tool_choice": "auto",
-                    "output": self.output_items,
-                    "usage": encode_responses_usage(&self.usage)
-                });
-                out.push(self.emit(event_type, json!({"response": resp})));
+                self.encode_done_event(stop_reason, usage, &mut out);
             }
             IrEvent::Error { code, message } => {
                 self.ensure_started(&mut out);
-                self.finished = true;
-                out.push(self.emit(
-                    "response.failed",
-                    json!({
-                        "response": {
-                            "id": self.response_id,
-                            "object": "response",
-                            "created_at": self.created_at,
-                            "status": "failed",
-                            "model": self.model,
-                            "error": {
-                                "code": code.unwrap_or_else(|| "upstream_error".to_string()),
-                                "message": message
-                            }
-                        }
-                    }),
-                ));
+                self.emit_failed_response(
+                    code.unwrap_or_else(|| "upstream_error".to_string()),
+                    message,
+                    &mut out,
+                );
             }
         }
         out
+    }
+
+    fn emit_sealed_reasoning_item(&mut self, encrypted_content: String, out: &mut Vec<Vec<u8>>) {
+        self.ensure_started(out);
+        self.close_reasoning(out);
+        self.close_message("completed", out);
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+        let item_id = generate_id("rs");
+        let item_val = json!({
+            "id": item_id,
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [],
+            "encrypted_content": encrypted_content
+        });
+        out.push(self.emit(
+            "response.output_item.added",
+            json!({
+                "output_index": output_index,
+                "item": {
+                    "id": item_id,
+                    "type": "reasoning",
+                    "status": "in_progress",
+                    "summary": []
+                }
+            }),
+        ));
+        self.output_items.push(item_val.clone());
+        out.push(self.emit(
+            "response.output_item.done",
+            json!({"output_index": output_index, "item": item_val}),
+        ));
+    }
+
+    fn encode_text_delta(&mut self, delta: String, out: &mut Vec<Vec<u8>>) {
+        self.ensure_started(out);
+        self.close_reasoning(out);
+        if self.message_index.is_none() {
+            let output_index = self.next_output_index;
+            self.next_output_index += 1;
+            let item_id = generate_id("msg");
+            self.message_index = Some(output_index);
+            self.message_item_id = Some(item_id.clone());
+            out.push(self.emit(
+                "response.output_item.added",
+                json!({
+                    "output_index": output_index,
+                    "item": {
+                        "id": item_id,
+                        "type": "message",
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": []
+                    }
+                }),
+            ));
+            out.push(self.emit(
+                "response.content_part.added",
+                json!({
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []}
+                }),
+            ));
+        }
+        self.message_text.push_str(&delta);
+        let output_index = self.message_index.unwrap();
+        let item_id = self.message_item_id.clone().unwrap();
+        out.push(self.emit(
+            "response.output_text.delta",
+            json!({
+                "item_id": item_id,
+                "output_index": output_index,
+                "content_index": 0,
+                "delta": delta
+            }),
+        ));
+    }
+
+    fn encode_tool_call_start(
+        &mut self,
+        index: usize,
+        id: String,
+        name: String,
+        out: &mut Vec<Vec<u8>>,
+    ) {
+        self.ensure_started(out);
+        self.close_reasoning(out);
+        self.close_message("completed", out);
+
+        if self.ctx.tool_catalog.is_web_search_alias(&name)
+            && !self.ctx.tool_catalog.can_execute_client_web_search()
+        {
+            self.emit_failed_response(
+                "web_search_unavailable".to_string(),
+                WEB_SEARCH_UNAVAILABLE_ERROR.to_string(),
+                out,
+            );
+            return;
+        }
+
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+
+        let (kind, display_name, namespace, is_collaboration) =
+            if self.ctx.tool_catalog.is_web_search_alias(&name) {
+                if let Some(fb) = &self.ctx.tool_catalog.web_search_fallback {
+                    (
+                        ActiveToolKind::WebSearchFallback,
+                        fb.name.clone(),
+                        fb.namespace.clone(),
+                        false,
+                    )
+                } else {
+                    (
+                        ActiveToolKind::ToolSearch,
+                        "tool_search".to_string(),
+                        None,
+                        false,
+                    )
+                }
+            } else if self.ctx.tool_catalog.is_tool_search_alias(&name) {
+                (
+                    ActiveToolKind::ToolSearch,
+                    "tool_search".to_string(),
+                    None,
+                    false,
+                )
+            } else if let Some(entry) = self.ctx.tool_catalog.entry(&name) {
+                (
+                    if entry.is_custom {
+                        ActiveToolKind::Custom
+                    } else {
+                        ActiveToolKind::Function
+                    },
+                    entry.original_name.clone(),
+                    entry.namespace.clone(),
+                    entry.is_collaboration,
+                )
+            } else {
+                (ActiveToolKind::Function, name.clone(), None, false)
+            };
+
+        let call_id = safe_openai_call_id(&id);
+        let item_id = match kind {
+            ActiveToolKind::Custom => self.ctx.tool_catalog.custom_tool_item_id(&name, &call_id),
+            ActiveToolKind::ToolSearch => format!("tsc_{call_id}"),
+            ActiveToolKind::Function | ActiveToolKind::WebSearchFallback => generate_id("fc"),
+        };
+
+        let mut added_item = match kind {
+            ActiveToolKind::Custom => json!({
+                "id": item_id,
+                "type": "custom_tool_call",
+                "status": "in_progress",
+                "call_id": call_id,
+                "name": display_name,
+                "input": ""
+            }),
+            ActiveToolKind::ToolSearch => json!({
+                "id": item_id,
+                "type": "tool_search_call",
+                "status": "in_progress",
+                "call_id": call_id,
+                "execution": "client",
+                "arguments": {}
+            }),
+            ActiveToolKind::Function | ActiveToolKind::WebSearchFallback => json!({
+                "id": item_id,
+                "type": "function_call",
+                "status": "in_progress",
+                "call_id": call_id,
+                "name": display_name,
+                "arguments": ""
+            }),
+        };
+        if let Some(ns) = namespace.as_deref().filter(|s| !s.is_empty()) {
+            added_item["namespace"] = json!(ns);
+        }
+        if is_collaboration {
+            added_item["encrypted_function_args"] = json!([]);
+        }
+
+        self.tool_calls.insert(
+            index,
+            ActiveToolCall {
+                output_index,
+                item_id,
+                call_id,
+                alias: name,
+                display_name,
+                namespace,
+                kind,
+                is_collaboration,
+                arguments: String::new(),
+                closed: false,
+            },
+        );
+        out.push(self.emit(
+            "response.output_item.added",
+            json!({
+                "output_index": output_index,
+                "item": added_item
+            }),
+        ));
+    }
+
+    fn encode_done_event(
+        &mut self,
+        stop_reason: IrStopReason,
+        usage: Option<IrUsage>,
+        out: &mut Vec<Vec<u8>>,
+    ) {
+        self.ensure_started(out);
+        if let Some(u) = usage {
+            self.usage.merge(&u);
+        }
+        if matches!(&stop_reason, IrStopReason::Other(s) if s == "pause_turn") {
+            self.emit_failed_response(
+                "pause_turn".to_string(),
+                "Anthropic pause_turn requires upstream continuation.".to_string(),
+                out,
+            );
+            return;
+        }
+
+        let is_truncated = matches!(
+            stop_reason,
+            IrStopReason::MaxTokens | IrStopReason::ContentFilter
+        );
+        self.close_reasoning(out);
+        self.close_message(
+            if is_truncated {
+                "incomplete"
+            } else {
+                "completed"
+            },
+            out,
+        );
+
+        if is_truncated {
+            // 截断响应绝不发布半截工具调用，并清理尚未确认的残留工具项。
+            self.output_items.retain(|item| {
+                matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("message" | "reasoning")
+                )
+            });
+            for item in &mut self.output_items {
+                if item.get("type").and_then(Value::as_str) == Some("message") {
+                    item["status"] = json!("incomplete");
+                }
+            }
+        } else {
+            // 按 `output_index` 升序关闭剩余工具，确保 `output_items` 顺序稳定确定。
+            let mut open_indices = self
+                .tool_calls
+                .iter()
+                .filter(|(_, tc)| !tc.closed)
+                .map(|(&idx, tc)| (tc.output_index, idx))
+                .collect::<Vec<_>>();
+            open_indices.sort_unstable_by_key(|(out_idx, _)| *out_idx);
+            for (_, idx) in open_indices {
+                self.close_tool_call(idx, out);
+            }
+        }
+
+        self.finished = true;
+        let (event_type, status, incomplete_details) = match stop_reason {
+            IrStopReason::MaxTokens => (
+                "response.incomplete",
+                "incomplete",
+                json!({"reason": "max_output_tokens"}),
+            ),
+            IrStopReason::ContentFilter => (
+                "response.incomplete",
+                "incomplete",
+                json!({"reason": "content_filter"}),
+            ),
+            _ => ("response.completed", "completed", Value::Null),
+        };
+        let resp = json!({
+            "id": self.response_id,
+            "object": "response",
+            "created_at": self.created_at,
+            "status": status,
+            "incomplete_details": incomplete_details,
+            "model": self.model,
+            "parallel_tool_calls": true,
+            "tools": [],
+            "tool_choice": "auto",
+            "output": self.output_items,
+            "usage": encode_responses_usage(&self.usage)
+        });
+        out.push(self.emit(event_type, json!({"response": resp})));
+    }
+
+    fn emit_failed_response(&mut self, code: String, message: String, out: &mut Vec<Vec<u8>>) {
+        self.finished = true;
+        out.push(self.emit(
+            "response.failed",
+            json!({
+                "response": {
+                    "id": self.response_id,
+                    "object": "response",
+                    "created_at": self.created_at,
+                    "status": "failed",
+                    "model": self.model,
+                    "error": {
+                        "code": code,
+                        "message": message
+                    }
+                }
+            }),
+        ));
     }
 }
 

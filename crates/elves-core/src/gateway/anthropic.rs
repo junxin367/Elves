@@ -531,8 +531,44 @@ pub fn encode_request_with_context(
     obj.insert("model".into(), json!(req.model));
     obj.insert("stream".into(), json!(req.stream));
 
-    let mut system_blocks: Vec<Value> = req
-        .system_blocks
+    let mut system_blocks = encode_anthropic_system_blocks(req);
+    let (mut encoded_messages, history_tool_names) = encode_anthropic_messages(req, ctx)?;
+    let mut encoded_tools = encode_anthropic_tools(req, history_tool_names)?;
+
+    // 统一管理全请求 `cache_control` 断点（tools + system + messages），总数严格 ≤ 4。
+    apply_and_cap_cache_control(
+        &mut encoded_tools.fn_tools,
+        &mut system_blocks,
+        &mut encoded_messages,
+    );
+
+    if !system_blocks.is_empty() {
+        obj.insert("system".into(), Value::Array(system_blocks));
+    }
+
+    let messages_json = encoded_messages
+        .into_iter()
+        .map(|(role, content)| json!({"role": role, "content": content}))
+        .collect::<Vec<_>>();
+    obj.insert("messages".into(), Value::Array(messages_json));
+
+    if !encoded_tools.fn_tools.is_empty() {
+        let tool_choice = encode_anthropic_tool_choice(req, &encoded_tools);
+        obj.insert("tools".into(), Value::Array(encoded_tools.fn_tools));
+        if let Some(tc) = tool_choice {
+            obj.insert("tool_choice".into(), tc);
+        }
+    }
+
+    apply_anthropic_thinking_and_sampling(&mut obj, req);
+
+    let mut request_val = Value::Object(obj);
+    crate::anthropic_images::enforce_image_limits(&mut request_val, None)?;
+    Ok(request_val)
+}
+
+fn encode_anthropic_system_blocks(req: &IrRequest) -> Vec<Value> {
+    req.system_blocks
         .iter()
         .filter(|b| !b.text.trim().is_empty())
         .map(|b| {
@@ -544,8 +580,14 @@ pub fn encode_request_with_context(
             }
             Value::Object(m)
         })
-        .collect();
+        .collect()
+}
 
+/// 编码消息内容块、合并相邻同角色消息、规范块序与 tool_use/tool_result 配对并保障首尾角色合法。
+fn encode_anthropic_messages(
+    req: &IrRequest,
+    ctx: &ProtocolCodecContext,
+) -> anyhow::Result<(Vec<(String, Vec<Value>)>, HashSet<String>)> {
     // Anthropic 要求 messages 严格按 user / assistant 交替；中途 system/developer 转为 `<system-reminder>` 的 user 块。
     let mut encoded_messages: Vec<(String, Vec<Value>)> = Vec::new();
     let mut history_tool_names: HashSet<String> = HashSet::new();
@@ -579,141 +621,15 @@ pub fn encode_request_with_context(
             }
         } else {
             for part in &msg.parts {
-                match part {
-                    IrPart::Text {
-                        text,
-                        cache_control,
-                    } => {
-                        if text.trim().is_empty() {
-                            continue;
-                        }
-                        let mut b = Map::new();
-                        b.insert("type".into(), json!("text"));
-                        b.insert("text".into(), json!(text));
-                        if let Some(cc) = cache_control {
-                            b.insert("cache_control".into(), cc.clone());
-                        }
-                        blocks.push(Value::Object(b));
-                    }
-                    IrPart::Image {
-                        source,
-                        cache_control,
-                    } => {
-                        let mut b = Map::new();
-                        b.insert("type".into(), json!("image"));
-                        b.insert("source".into(), encode_image_source(source));
-                        if let Some(cc) = cache_control {
-                            b.insert("cache_control".into(), cc.clone());
-                        }
-                        blocks.push(Value::Object(b));
-                    }
-                    IrPart::Document {
-                        source,
-                        filename,
-                        cache_control,
-                    } => {
-                        blocks.push(encode_anthropic_document(
-                            source,
-                            filename.as_deref(),
-                            cache_control.as_ref(),
-                        )?);
-                    }
-                    IrPart::Thinking {
-                        text,
-                        signature,
-                        redacted_data,
-                        ..
-                    } => {
-                        // 思考回放规则（对齐旧版 protocol_proxy.rs）：
-                        // - Claude 目标：严格校验签发源 `(issuer, model)`，不匹配或无签名绝不回放；
-                        // - 非 Claude 兼容目标（Kimi / DeepSeek / GLM / SWE 等）：同源签名正常回放，
-                        //   且在当前工具轮次内保留必要的无签名 thinking 块，避免多轮工具调用被上游拒收。
-                        if let Some(data) = redacted_data.as_deref().filter(|s| !s.is_empty()) {
-                            let sig_ok = signature.as_deref().is_none_or(|raw_sig| {
-                                resolve_replayable_anthropic_signature(
-                                    raw_sig,
-                                    ctx.issuer.as_deref(),
-                                    &req.model,
-                                )
-                                .is_some()
-                            });
-                            if sig_ok {
-                                blocks.push(json!({"type": "redacted_thinking", "data": data}));
-                            }
-                        } else if let Some(bare_sig) = signature
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .and_then(|raw_sig| {
-                                resolve_replayable_anthropic_signature(
-                                    raw_sig,
-                                    ctx.issuer.as_deref(),
-                                    &req.model,
-                                )
-                            })
-                        {
-                            blocks.push(json!({
-                                "type": "thinking",
-                                "thinking": text,
-                                "signature": bare_sig
-                            }));
-                        } else if !is_claude_target && in_current_tool_turn && !text.is_empty() {
-                            blocks.push(json!({
-                                "type": "thinking",
-                                "thinking": text
-                            }));
-                        }
-                    }
-                    IrPart::ServerContent { raw } => {
-                        blocks.push(raw.clone());
-                    }
-                    IrPart::ToolCall {
-                        id,
-                        name,
-                        arguments,
-                        ..
-                    } => {
-                        let (rewritten_name, rewritten_args) = req
-                            .tool_catalog
-                            .rewrite_history_tool_call_for_function_protocol(
-                                id,
-                                name,
-                                arguments,
-                                req.custom_call_item_ids.get(id).map(String::as_str),
-                            );
-                        if !rewritten_name.is_empty() {
-                            history_tool_names.insert(rewritten_name.clone());
-                        }
-                        let input = parse_tool_args_object(&rewritten_args);
-                        blocks.push(json!({
-                            "type": "tool_use",
-                            "id": safe_anthropic_call_id(id),
-                            "name": rewritten_name,
-                            "input": input
-                        }));
-                    }
-                    IrPart::ToolResult {
-                        tool_call_id,
-                        content,
-                        is_error,
-                        cache_control,
-                        ..
-                    } => {
-                        let mut b = Map::new();
-                        b.insert("type".into(), json!("tool_result"));
-                        b.insert(
-                            "tool_use_id".into(),
-                            json!(safe_anthropic_call_id(tool_call_id)),
-                        );
-                        if *is_error {
-                            b.insert("is_error".into(), json!(true));
-                        }
-                        b.insert("content".into(), encode_tool_result_content(content)?);
-                        if let Some(cc) = cache_control {
-                            b.insert("cache_control".into(), cc.clone());
-                        }
-                        blocks.push(Value::Object(b));
-                    }
-                    IrPart::Citation(_) => {}
+                if let Some(block) = encode_anthropic_message_part(
+                    req,
+                    ctx,
+                    part,
+                    is_claude_target,
+                    in_current_tool_turn,
+                    &mut history_tool_names,
+                )? {
+                    blocks.push(block);
                 }
             }
         }
@@ -729,6 +645,159 @@ pub fn encode_request_with_context(
         encoded_messages.push((role.to_string(), blocks));
     }
 
+    Ok((
+        normalize_anthropic_messages(encoded_messages),
+        history_tool_names,
+    ))
+}
+
+fn encode_anthropic_message_part(
+    req: &IrRequest,
+    ctx: &ProtocolCodecContext,
+    part: &IrPart,
+    is_claude_target: bool,
+    in_current_tool_turn: bool,
+    history_tool_names: &mut HashSet<String>,
+) -> anyhow::Result<Option<Value>> {
+    match part {
+        IrPart::Text {
+            text,
+            cache_control,
+        } => {
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            let mut b = Map::new();
+            b.insert("type".into(), json!("text"));
+            b.insert("text".into(), json!(text));
+            if let Some(cc) = cache_control {
+                b.insert("cache_control".into(), cc.clone());
+            }
+            Ok(Some(Value::Object(b)))
+        }
+        IrPart::Image {
+            source,
+            cache_control,
+        } => {
+            let mut b = Map::new();
+            b.insert("type".into(), json!("image"));
+            b.insert("source".into(), encode_image_source(source));
+            if let Some(cc) = cache_control {
+                b.insert("cache_control".into(), cc.clone());
+            }
+            Ok(Some(Value::Object(b)))
+        }
+        IrPart::Document {
+            source,
+            filename,
+            cache_control,
+        } => Ok(Some(encode_anthropic_document(
+            source,
+            filename.as_deref(),
+            cache_control.as_ref(),
+        )?)),
+        IrPart::Thinking {
+            text,
+            signature,
+            redacted_data,
+            ..
+        } => {
+            // 思考回放规则（对齐旧版 protocol_proxy.rs）：
+            // - Claude 目标：严格校验签发源 `(issuer, model)`，不匹配或无签名绝不回放；
+            // - 非 Claude 兼容目标（Kimi / DeepSeek / GLM / SWE 等）：同源签名正常回放，
+            //   且在当前工具轮次内保留必要的无签名 thinking 块，避免多轮工具调用被上游拒收。
+            if let Some(data) = redacted_data.as_deref().filter(|s| !s.is_empty()) {
+                let sig_ok = signature.as_deref().is_none_or(|raw_sig| {
+                    resolve_replayable_anthropic_signature(
+                        raw_sig,
+                        ctx.issuer.as_deref(),
+                        &req.model,
+                    )
+                    .is_some()
+                });
+                if sig_ok {
+                    return Ok(Some(json!({"type": "redacted_thinking", "data": data})));
+                }
+            } else if let Some(bare_sig) =
+                signature
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|raw_sig| {
+                        resolve_replayable_anthropic_signature(
+                            raw_sig,
+                            ctx.issuer.as_deref(),
+                            &req.model,
+                        )
+                    })
+            {
+                return Ok(Some(json!({
+                    "type": "thinking",
+                    "thinking": text,
+                    "signature": bare_sig
+                })));
+            } else if !is_claude_target && in_current_tool_turn && !text.is_empty() {
+                return Ok(Some(json!({
+                    "type": "thinking",
+                    "thinking": text
+                })));
+            }
+            Ok(None)
+        }
+        IrPart::ServerContent { raw } => Ok(Some(raw.clone())),
+        IrPart::ToolCall {
+            id,
+            name,
+            arguments,
+            ..
+        } => {
+            let (rewritten_name, rewritten_args) = req
+                .tool_catalog
+                .rewrite_history_tool_call_for_function_protocol(
+                    id,
+                    name,
+                    arguments,
+                    req.custom_call_item_ids.get(id).map(String::as_str),
+                );
+            if !rewritten_name.is_empty() {
+                history_tool_names.insert(rewritten_name.clone());
+            }
+            let input = parse_tool_args_object(&rewritten_args);
+            Ok(Some(json!({
+                "type": "tool_use",
+                "id": safe_anthropic_call_id(id),
+                "name": rewritten_name,
+                "input": input
+            })))
+        }
+        IrPart::ToolResult {
+            tool_call_id,
+            content,
+            is_error,
+            cache_control,
+            ..
+        } => {
+            let mut b = Map::new();
+            b.insert("type".into(), json!("tool_result"));
+            b.insert(
+                "tool_use_id".into(),
+                json!(safe_anthropic_call_id(tool_call_id)),
+            );
+            if *is_error {
+                b.insert("is_error".into(), json!(true));
+            }
+            b.insert("content".into(), encode_tool_result_content(content)?);
+            if let Some(cc) = cache_control {
+                b.insert("cache_control".into(), cc.clone());
+            }
+            Ok(Some(Value::Object(b)))
+        }
+        IrPart::Citation(_) => Ok(None),
+    }
+}
+
+fn normalize_anthropic_messages(
+    mut encoded_messages: Vec<(String, Vec<Value>)>,
+) -> Vec<(String, Vec<Value>)> {
     // 规范每条消息内部块顺序：user 内 `tool_result` 必须置顶；assistant 内 `thinking` 置顶、`tool_use` 置底。
     for (role, blocks) in &mut encoded_messages {
         if role == "user" {
@@ -777,7 +846,21 @@ pub fn encode_request_with_context(
             ));
         }
     }
+    encoded_messages
+}
 
+struct EncodedAnthropicTools {
+    fn_tools: Vec<Value>,
+    emitted_tool_names: HashSet<String>,
+    emitted_server_web_search: bool,
+    forced_tool_choice_none: bool,
+}
+
+/// 编码 Anthropic 工具声明：分层处理 `web_search`、展开 `apply_patch`/custom 工具、过滤 `allowed_tools` 及历史占位补齐。
+fn encode_anthropic_tools(
+    req: &IrRequest,
+    history_tool_names: HashSet<String>,
+) -> anyhow::Result<EncodedAnthropicTools> {
     // 分层处理 `web_search`：无 MCP 搜索兜底且非 Kimi/SWE 时映射为 Anthropic 原生 `web_search_20250305`；
     // Kimi / SWE 或存在 MCP 搜索兜底时保留客户端函数声明（避免 Kimi/CPA 在日常对话中误吐空搜索标记）。
     let has_web_search = req.tools.iter().any(IrTool::is_web_search);
@@ -880,64 +963,59 @@ pub fn encode_request_with_context(
         }
     }
 
-    // 统一管理全请求 `cache_control` 断点（tools + system + messages），总数严格 ≤ 4。
-    apply_and_cap_cache_control(&mut fn_tools, &mut system_blocks, &mut encoded_messages);
+    Ok(EncodedAnthropicTools {
+        fn_tools,
+        emitted_tool_names,
+        emitted_server_web_search,
+        forced_tool_choice_none,
+    })
+}
 
-    if !system_blocks.is_empty() {
-        obj.insert("system".into(), Value::Array(system_blocks));
+fn encode_anthropic_tool_choice(req: &IrRequest, tools: &EncodedAnthropicTools) -> Option<Value> {
+    if tools.forced_tool_choice_none {
+        return Some(json!({"type": "none"}));
     }
-
-    let messages_json = encoded_messages
-        .into_iter()
-        .map(|(role, content)| json!({"role": role, "content": content}))
-        .collect::<Vec<_>>();
-    obj.insert("messages".into(), Value::Array(messages_json));
-
-    if !fn_tools.is_empty() {
-        obj.insert("tools".into(), Value::Array(fn_tools));
-        if forced_tool_choice_none {
-            obj.insert("tool_choice".into(), json!({"type": "none"}));
-        } else if let Some(choice) = &req.tool_choice {
-            let maybe_tc = match choice {
-                IrToolChoice::Auto => Some(json!({"type": "auto"})),
-                IrToolChoice::Required => Some(json!({"type": "any"})),
-                IrToolChoice::None => Some(json!({"type": "none"})),
-                IrToolChoice::AllowedTools { required, .. } => {
-                    Some(json!({"type": if *required { "any" } else { "auto" }}))
-                }
-                IrToolChoice::Tool(name) => {
-                    let target_name = req
-                        .tool_catalog
-                        .resolve_tool_choice_name_for_function_protocol(name);
-                    // Anthropic 禁止用 `tool_choice: tool` 强制服务端工具（`web_search_20250305`），命中时降级为 `auto`；
-                    // 若目标工具已被剥离则不发悬空 tool_choice 避免 400。
-                    if emitted_server_web_search && req.tool_catalog.is_web_search_alias(name) {
-                        Some(json!({"type": "auto"}))
-                    } else if emitted_tool_names.contains(&target_name) {
-                        Some(json!({"type": "tool", "name": target_name}))
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some(mut tc) = maybe_tc {
-                if let Some(parallel) = req.parallel_tool_calls {
-                    if !matches!(choice, IrToolChoice::None) {
-                        if let Some(map) = tc.as_object_mut() {
-                            map.insert("disable_parallel_tool_use".into(), json!(!parallel));
-                        }
-                    }
-                }
-                obj.insert("tool_choice".into(), tc);
+    if let Some(choice) = &req.tool_choice {
+        let maybe_tc = match choice {
+            IrToolChoice::Auto => Some(json!({"type": "auto"})),
+            IrToolChoice::Required => Some(json!({"type": "any"})),
+            IrToolChoice::None => Some(json!({"type": "none"})),
+            IrToolChoice::AllowedTools { required, .. } => {
+                Some(json!({"type": if *required { "any" } else { "auto" }}))
             }
-        } else if let Some(parallel) = req.parallel_tool_calls {
-            obj.insert(
-                "tool_choice".into(),
-                json!({"type": "auto", "disable_parallel_tool_use": !parallel}),
-            );
+            IrToolChoice::Tool(name) => {
+                let target_name = req
+                    .tool_catalog
+                    .resolve_tool_choice_name_for_function_protocol(name);
+                // Anthropic 禁止用 `tool_choice: tool` 强制服务端工具（`web_search_20250305`），命中时降级为 `auto`；
+                // 若目标工具已被剥离则不发悬空 tool_choice 避免 400。
+                if tools.emitted_server_web_search && req.tool_catalog.is_web_search_alias(name) {
+                    Some(json!({"type": "auto"}))
+                } else if tools.emitted_tool_names.contains(&target_name) {
+                    Some(json!({"type": "tool", "name": target_name}))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(mut tc) = maybe_tc {
+            if let Some(parallel) = req.parallel_tool_calls {
+                if !matches!(choice, IrToolChoice::None) {
+                    if let Some(map) = tc.as_object_mut() {
+                        map.insert("disable_parallel_tool_use".into(), json!(!parallel));
+                    }
+                }
+            }
+            return Some(tc);
         }
+        return None;
     }
+    req.parallel_tool_calls
+        .map(|parallel| json!({"type": "auto", "disable_parallel_tool_use": !parallel}))
+}
 
+/// 编码 `max_tokens`、`thinking`（adaptive / budget_tokens）、`output_config` 及采样与停止词参数。
+fn apply_anthropic_thinking_and_sampling(obj: &mut Map<String, Value>, req: &IrRequest) {
     let model_cap = anthropic_model_max_tokens_cap(&req.model);
     let explicit_disabled = req.reasoning_effort.as_deref().is_some_and(|e| {
         let lower = e.trim().to_ascii_lowercase();
@@ -1063,10 +1141,6 @@ pub fn encode_request_with_context(
     if !req.stop_sequences.is_empty() {
         obj.insert("stop_sequences".into(), json!(req.stop_sequences));
     }
-
-    let mut request_val = Value::Object(obj);
-    crate::anthropic_images::enforce_image_limits(&mut request_val, None)?;
-    Ok(request_val)
 }
 
 fn encode_anthropic_document(

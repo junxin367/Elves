@@ -722,18 +722,72 @@ impl UpstreamWsPool {
             }
         }
 
-        // 读取前导帧直至确认首条有效事件（或错误），避免在向调用方发送首字节前泄露中间态。
-        let mut prelude_frames: Vec<(Option<String>, String)> = Vec::new();
-        let mut output_digests: Vec<String> = Vec::new();
-        let mut output_digests_valid = true;
-        let mut completed_id: Option<String> = None;
-        let mut delta_verified = expected_prev_id.is_none();
+        let prelude = match self
+            .read_turn_prelude(
+                &mut socket,
+                host_key,
+                payload_len,
+                expected_prev_id,
+                is_kept,
+                is_official_openai,
+                initial_ping_in_flight,
+            )
+            .await
+        {
+            Ok(prelude) => prelude,
+            Err(attempt) => return attempt,
+        };
 
+        let (tx, rx) = mpsc::channel::<Result<Bytes, anyhow::Error>>(64);
+        let pool = Arc::clone(self);
+        let session_key_owned = session_key.to_string();
+        let host_owned = host_key.to_string();
+
+        tokio::spawn(async move {
+            pump_ws_turn_stream(
+                pool,
+                socket,
+                opened,
+                host_owned,
+                session_key_owned,
+                payload_len,
+                full_fields,
+                full_input_digests,
+                prelude,
+                tx,
+            )
+            .await;
+        });
+
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        TurnAttempt::Ready(UpstreamWsOutcome::Stream {
+            transport,
+            stream: Box::pin(stream),
+        })
+    }
+
+    /// 读取前导帧直至确认首条有效事件（或错误），避免在向调用方发送首字节前泄露中间态。
+    #[allow(clippy::too_many_arguments)]
+    async fn read_turn_prelude(
+        &self,
+        socket: &mut UpstreamSocket,
+        host_key: &str,
+        payload_len: usize,
+        expected_prev_id: Option<&str>,
+        is_kept: bool,
+        is_official_openai: bool,
+        mut initial_ping_in_flight: bool,
+    ) -> Result<TurnPrelude, TurnAttempt> {
+        let mut prelude = TurnPrelude::new();
+        let mut delta_verified = expected_prev_id.is_none();
         let initial_pong_wait = self.config.pong_wait
             + Duration::from_secs(((payload_len / (8 * 1024)) as u64).min(60));
+
         loop {
             let outcome = read_next_ws_text(
-                &mut socket,
+                socket,
                 self.config.ping_quiet,
                 if initial_ping_in_flight {
                     initial_pong_wait
@@ -760,58 +814,15 @@ impl UpstreamWsPool {
                     }
 
                     // 错误帧处理。
-                    if event_type.as_deref() == Some("error")
-                        || event_type.as_deref() == Some("response.failed")
-                    {
-                        let raw_status = parsed.as_ref().and_then(extract_ws_error_status);
-                        let status = raw_status.unwrap_or(502);
-                        let code = parsed
-                            .as_ref()
-                            .and_then(|v| {
-                                v.pointer("/error/code")
-                                    .or_else(|| v.pointer("/response/error/code"))
-                                    .and_then(Value::as_str)
-                            })
-                            .unwrap_or_default();
+                    if matches!(event_type.as_deref(), Some("error" | "response.failed")) {
                         let _ = socket.close(None).await;
-
-                        // 复用连接首字节前收到任意错误帧，直接放弃旧连接并整包新建重发（对齐 Magpie `codex_socket.go`）。
-                        if is_kept {
-                            return TurnAttempt::RetryFresh(format!(
-                                "kept socket pre-first-byte error (status={status}, code={code})"
-                            ));
-                        }
-
-                        // 连接上限错误无论新旧连接均静默回退 HTTP POST。
-                        if matches!(
-                            code,
-                            "websocket_connection_limit_reached" | "connection_limit_exceeded"
-                        ) {
-                            return TurnAttempt::FallbackHttp {
-                                reason: format!("upstream websocket limit reached: {code}"),
-                                shun_relay_host: None,
-                            };
-                        }
-
-                        // 第三方中转站新建 WS 后首帧报错（或无合法 4xx/5xx 状态码）：
-                        // 除 429 严格透传外，优先回退 HTTP POST 验证；若 HTTP 成功则标记该宿主 6h 冷却。
-                        if status != 429 && (!is_official_openai || raw_status.is_none()) {
-                            return TurnAttempt::FallbackHttp {
-                                reason: format!("relay websocket first-frame error {status}"),
-                                shun_relay_host: Some(host_key.to_string()),
-                            };
-                        }
-
-                        let headers = parsed
-                            .as_ref()
-                            .map(extract_ws_error_headers)
-                            .unwrap_or_default();
-                        let body = unwrap_ws_error_body(parsed.as_ref(), &text);
-                        return TurnAttempt::Ready(UpstreamWsOutcome::UpstreamError {
-                            status,
-                            body,
-                            headers,
-                        });
+                        return Err(classify_ws_prelude_error(
+                            parsed.as_ref(),
+                            &text,
+                            host_key,
+                            is_kept,
+                            is_official_openai,
+                        ));
                     }
 
                     // 元数据帧（不参与首帧 delta 校验，原样留待放行）。
@@ -835,42 +846,12 @@ impl UpstreamWsPool {
                         };
                         if echoed != expected_prev_id {
                             let _ = socket.close(None).await;
-                            return TurnAttempt::DeltaIgnored;
+                            return Err(TurnAttempt::DeltaIgnored);
                         }
                         delta_verified = true;
                     }
 
-                    if event_type.as_deref() == Some("response.output_item.done") {
-                        match parsed.as_ref().and_then(|v| v.get("item")) {
-                            Some(item) if item.is_object() => {
-                                output_digests.push(canonical_item_digest(item));
-                            }
-                            _ => {
-                                output_digests_valid = false;
-                            }
-                        }
-                    }
-                    if matches!(
-                        event_type.as_deref(),
-                        Some("response.completed" | "response.done")
-                    ) {
-                        completed_id = parsed
-                            .as_ref()
-                            .and_then(|v| v.pointer("/response/id").and_then(Value::as_str))
-                            .map(ToOwned::to_owned);
-                        if output_digests.is_empty() {
-                            if let Some(arr) = parsed.as_ref().and_then(|v| {
-                                v.pointer("/response/output").and_then(Value::as_array)
-                            }) {
-                                for item in arr {
-                                    output_digests.push(canonical_item_digest(item));
-                                }
-                            }
-                        }
-                    }
-
-                    prelude_frames.push((event_type.clone(), text));
-
+                    prelude.track_event(event_type.as_deref(), parsed.as_ref());
                     let ready = delta_verified
                         && matches!(
                             event_type.as_deref(),
@@ -884,172 +865,246 @@ impl UpstreamWsPool {
                                     | "response.cancelled"
                             )
                         );
+                    prelude.frames.push((event_type, text));
                     if ready {
+                        return Ok(prelude);
+                    }
+                }
+                WsReadOutcome::Closed(Some(CloseCode::Size)) => {
+                    return Err(TurnAttempt::TooBig(payload_len));
+                }
+                WsReadOutcome::Closed(_) => {
+                    return Err(TurnAttempt::RetryFresh(
+                        "socket closed before first frame".to_string(),
+                    ));
+                }
+                WsReadOutcome::Error(err) => {
+                    return Err(classify_ws_err(err, payload_len));
+                }
+                WsReadOutcome::Dead(reason) => {
+                    let _ = socket.close(None).await;
+                    return Err(TurnAttempt::RetryFresh(reason));
+                }
+            }
+        }
+    }
+}
+
+struct TurnPrelude {
+    frames: Vec<(Option<String>, String)>,
+    output_digests: Vec<String>,
+    output_digests_valid: bool,
+    completed_id: Option<String>,
+}
+
+impl TurnPrelude {
+    fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            output_digests: Vec::new(),
+            output_digests_valid: true,
+            completed_id: None,
+        }
+    }
+
+    fn track_event(&mut self, event_type: Option<&str>, parsed: Option<&Value>) {
+        if event_type == Some("response.output_item.done") {
+            match parsed.and_then(|v| v.get("item")) {
+                Some(item) if item.is_object() => {
+                    self.output_digests.push(canonical_item_digest(item));
+                }
+                _ => {
+                    self.output_digests_valid = false;
+                }
+            }
+        }
+        if matches!(event_type, Some("response.completed" | "response.done")) {
+            self.completed_id = parsed
+                .and_then(|v| v.pointer("/response/id").and_then(Value::as_str))
+                .map(ToOwned::to_owned);
+            if self.output_digests.is_empty() {
+                if let Some(arr) =
+                    parsed.and_then(|v| v.pointer("/response/output").and_then(Value::as_array))
+                {
+                    for item in arr {
+                        self.output_digests.push(canonical_item_digest(item));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn classify_ws_prelude_error(
+    parsed: Option<&Value>,
+    raw_text: &str,
+    host_key: &str,
+    is_kept: bool,
+    is_official_openai: bool,
+) -> TurnAttempt {
+    let raw_status = parsed.and_then(extract_ws_error_status);
+    let status = raw_status.unwrap_or(502);
+    let code = parsed
+        .and_then(|v| {
+            v.pointer("/error/code")
+                .or_else(|| v.pointer("/response/error/code"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_default();
+
+    // 复用连接首字节前收到任意错误帧，直接放弃旧连接并整包新建重发（对齐 Magpie `codex_socket.go`）。
+    if is_kept {
+        return TurnAttempt::RetryFresh(format!(
+            "kept socket pre-first-byte error (status={status}, code={code})"
+        ));
+    }
+
+    // 连接上限错误无论新旧连接均静默回退 HTTP POST。
+    if matches!(
+        code,
+        "websocket_connection_limit_reached" | "connection_limit_exceeded"
+    ) {
+        return TurnAttempt::FallbackHttp {
+            reason: format!("upstream websocket limit reached: {code}"),
+            shun_relay_host: None,
+        };
+    }
+
+    // 第三方中转站新建 WS 后首帧报错（或无合法 4xx/5xx 状态码）：
+    // 除 429 严格透传外，优先回退 HTTP POST 验证；若 HTTP 成功则标记该宿主 6h 冷却。
+    if status != 429 && (!is_official_openai || raw_status.is_none()) {
+        return TurnAttempt::FallbackHttp {
+            reason: format!("relay websocket first-frame error {status}"),
+            shun_relay_host: Some(host_key.to_string()),
+        };
+    }
+
+    let headers = parsed.map(extract_ws_error_headers).unwrap_or_default();
+    let body = unwrap_ws_error_body(parsed, raw_text);
+    TurnAttempt::Ready(UpstreamWsOutcome::UpstreamError {
+        status,
+        body,
+        headers,
+    })
+}
+
+/// 后台流式泵送任务：冲刷前导帧、持续转发上游 WS 事件为 SSE，并在健康完成时将连接放回粘性池。
+#[allow(clippy::too_many_arguments)]
+async fn pump_ws_turn_stream(
+    pool: Arc<UpstreamWsPool>,
+    mut socket: UpstreamSocket,
+    opened: Instant,
+    host_owned: String,
+    session_key_owned: String,
+    payload_len: usize,
+    full_fields: BTreeMap<String, String>,
+    full_input_digests: Vec<String>,
+    mut prelude: TurnPrelude,
+    tx: mpsc::Sender<Result<Bytes, anyhow::Error>>,
+) {
+    let ping_quiet = pool.config.ping_quiet;
+    let pong_wait = pool.config.pong_wait;
+    let mut already_terminal = false;
+
+    for (ev, data) in std::mem::take(&mut prelude.frames) {
+        if is_terminal_ws_event(ev.as_deref()) {
+            already_terminal = true;
+        }
+        let sse = format_sse_frame(ev.as_deref(), &data);
+        if tx.send(Ok(Bytes::from(sse))).await.is_err() {
+            let _ = socket.close(None).await;
+            return;
+        }
+    }
+
+    if !already_terminal {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    let _ = socket.close(None).await;
+                    return;
+                }
+                res = read_next_ws_text(&mut socket, ping_quiet, pong_wait, false) => res,
+            };
+
+            match next {
+                WsReadOutcome::Text(text) => {
+                    let parsed = serde_json::from_str::<Value>(&text).ok();
+                    let event_type = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("type"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+
+                    if event_type.as_deref() == Some("responsesapi.websocket_timing") {
+                        continue;
+                    }
+
+                    prelude.track_event(event_type.as_deref(), parsed.as_ref());
+                    let is_end = is_terminal_ws_event(event_type.as_deref());
+                    let sse = format_sse_frame(event_type.as_deref(), &text);
+                    if tx.send(Ok(Bytes::from(sse))).await.is_err() {
+                        let _ = socket.close(None).await;
+                        return;
+                    }
+                    if is_end {
                         break;
                     }
                 }
                 WsReadOutcome::Closed(Some(CloseCode::Size)) => {
-                    return TurnAttempt::TooBig(payload_len);
+                    pool.mark_too_big(&host_owned, payload_len);
+                    let _ = tx
+                        .send(Err(anyhow::anyhow!("upstream websocket closed 1009")))
+                        .await;
+                    return;
                 }
-                WsReadOutcome::Closed(_) => {
-                    return TurnAttempt::RetryFresh("socket closed before first frame".to_string());
+                WsReadOutcome::Closed(code) => {
+                    // 未收到终态事件即断链必须显式报错，避免下游永久挂起或误判正常结束。
+                    let _ = tx
+                        .send(Err(anyhow::anyhow!(
+                            "upstream websocket closed before terminal event ({code:?})"
+                        )))
+                        .await;
+                    return;
                 }
                 WsReadOutcome::Error(err) => {
-                    return classify_ws_err(err, payload_len);
+                    let _ = tx
+                        .send(Err(anyhow::anyhow!("upstream websocket read error: {err}")))
+                        .await;
+                    return;
                 }
                 WsReadOutcome::Dead(reason) => {
                     let _ = socket.close(None).await;
-                    return TurnAttempt::RetryFresh(reason);
+                    let _ = tx
+                        .send(Err(anyhow::anyhow!(
+                            "upstream websocket dead socket: {reason}"
+                        )))
+                        .await;
+                    return;
                 }
             }
         }
-
-        let (tx, rx) = mpsc::channel::<Result<Bytes, anyhow::Error>>(64);
-        let pool = Arc::clone(self);
-        let session_key_owned = session_key.to_string();
-        let host_owned = host_key.to_string();
-        let ping_quiet = self.config.ping_quiet;
-        let pong_wait = self.config.pong_wait;
-
-        tokio::spawn(async move {
-            let mut already_terminal = false;
-            for (ev, data) in prelude_frames {
-                if is_terminal_ws_event(ev.as_deref()) {
-                    already_terminal = true;
-                }
-                let sse = format_sse_frame(ev.as_deref(), &data);
-                if tx.send(Ok(Bytes::from(sse))).await.is_err() {
-                    let _ = socket.close(None).await;
-                    return;
-                }
-            }
-
-            if !already_terminal {
-                loop {
-                    let next = tokio::select! {
-                        biased;
-                        _ = tx.closed() => {
-                            let _ = socket.close(None).await;
-                            return;
-                        }
-                        res = read_next_ws_text(&mut socket, ping_quiet, pong_wait, false) => res,
-                    };
-
-                    match next {
-                        WsReadOutcome::Text(text) => {
-                            let parsed = serde_json::from_str::<Value>(&text).ok();
-                            let event_type = parsed
-                                .as_ref()
-                                .and_then(|v| v.get("type"))
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned);
-
-                            if event_type.as_deref() == Some("responsesapi.websocket_timing") {
-                                continue;
-                            }
-
-                            if event_type.as_deref() == Some("response.output_item.done") {
-                                match parsed.as_ref().and_then(|v| v.get("item")) {
-                                    Some(item) if item.is_object() => {
-                                        output_digests.push(canonical_item_digest(item));
-                                    }
-                                    _ => {
-                                        output_digests_valid = false;
-                                    }
-                                }
-                            }
-                            if matches!(
-                                event_type.as_deref(),
-                                Some("response.completed" | "response.done")
-                            ) {
-                                completed_id = parsed
-                                    .as_ref()
-                                    .and_then(|v| v.pointer("/response/id").and_then(Value::as_str))
-                                    .map(ToOwned::to_owned);
-                                if output_digests.is_empty() {
-                                    if let Some(arr) = parsed.as_ref().and_then(|v| {
-                                        v.pointer("/response/output").and_then(Value::as_array)
-                                    }) {
-                                        for item in arr {
-                                            output_digests.push(canonical_item_digest(item));
-                                        }
-                                    }
-                                }
-                            }
-
-                            let is_end = is_terminal_ws_event(event_type.as_deref());
-                            let sse = format_sse_frame(event_type.as_deref(), &text);
-                            if tx.send(Ok(Bytes::from(sse))).await.is_err() {
-                                let _ = socket.close(None).await;
-                                return;
-                            }
-                            if is_end {
-                                break;
-                            }
-                        }
-                        WsReadOutcome::Closed(Some(CloseCode::Size)) => {
-                            pool.mark_too_big(&host_owned, payload_len);
-                            let _ = tx
-                                .send(Err(anyhow::anyhow!("upstream websocket closed 1009")))
-                                .await;
-                            return;
-                        }
-                        WsReadOutcome::Closed(code) => {
-                            // 未收到终态事件即断链必须显式报错，避免下游永久挂起或误判正常结束。
-                            let _ = tx
-                                .send(Err(anyhow::anyhow!(
-                                    "upstream websocket closed before terminal event ({code:?})"
-                                )))
-                                .await;
-                            return;
-                        }
-                        WsReadOutcome::Error(err) => {
-                            let _ = tx
-                                .send(Err(anyhow::anyhow!("upstream websocket read error: {err}")))
-                                .await;
-                            return;
-                        }
-                        WsReadOutcome::Dead(reason) => {
-                            let _ = socket.close(None).await;
-                            let _ = tx
-                                .send(Err(anyhow::anyhow!(
-                                    "upstream websocket dead socket: {reason}"
-                                )))
-                                .await;
-                            return;
-                        }
-                    }
-                }
-            }
-
-            // 仅当收到完整的 response.completed 与合法 output_digests 时将健康长连接放回会话粘性池。
-            if output_digests_valid {
-                if let Some(reply_id) = completed_id.filter(|id| !id.is_empty()) {
-                    pool.put_kept(
-                        session_key_owned,
-                        KeptSocket {
-                            socket,
-                            opened,
-                            reply_id,
-                            non_input_fields: full_fields,
-                            input_digests: full_input_digests,
-                            output_digests,
-                        },
-                    );
-                    return;
-                }
-            }
-            let _ = socket.close(None).await;
-        });
-
-        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-        TurnAttempt::Ready(UpstreamWsOutcome::Stream {
-            transport,
-            stream: Box::pin(stream),
-        })
     }
+
+    // 仅当收到完整的 response.completed 与合法 output_digests 时将健康长连接放回会话粘性池。
+    if prelude.output_digests_valid {
+        if let Some(reply_id) = prelude.completed_id.filter(|id| !id.is_empty()) {
+            pool.put_kept(
+                session_key_owned,
+                KeptSocket {
+                    socket,
+                    opened,
+                    reply_id,
+                    non_input_fields: full_fields,
+                    input_digests: full_input_digests,
+                    output_digests: prelude.output_digests,
+                },
+            );
+            return;
+        }
+    }
+    let _ = socket.close(None).await;
 }
 
 fn is_terminal_ws_event(event: Option<&str>) -> bool {

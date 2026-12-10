@@ -37,6 +37,25 @@ pub fn encode_request(req: &IrRequest) -> Value {
         );
     }
 
+    obj.insert("contents".into(), Value::Array(encode_gemini_contents(req)));
+
+    let (tools, tool_config) = encode_gemini_tools_and_config(req);
+    if let Some(tools_val) = tools {
+        obj.insert("tools".into(), tools_val);
+        if let Some(cfg) = tool_config {
+            obj.insert("toolConfig".into(), cfg);
+        }
+    }
+
+    let gen_cfg = build_gemini_generation_config(req);
+    if !gen_cfg.is_empty() {
+        obj.insert("generationConfig".into(), Value::Object(gen_cfg));
+    }
+
+    Value::Object(obj)
+}
+
+fn collect_gemini_call_names(req: &IrRequest) -> HashMap<String, String> {
     // 记录 tool_call_id -> function name（使用 apply_patch 重写后的实际动作函数名，使 functionResponse 与 functionCall 精确对齐）。
     let mut call_names: HashMap<String, String> = HashMap::new();
     for msg in &req.messages {
@@ -62,7 +81,11 @@ pub fn encode_request(req: &IrRequest) -> Value {
             }
         }
     }
+    call_names
+}
 
+fn encode_gemini_contents(req: &IrRequest) -> Vec<Value> {
+    let call_names = collect_gemini_call_names(req);
     // 严格分离普通用户文本/图片与 functionResponse 轮次（Gemini/Vertex 禁止两者混在同一 user content 中）。
     let mut raw_turns: Vec<(GeminiTurnKind, Vec<Value>)> = Vec::new();
     for msg in &req.messages {
@@ -87,174 +110,178 @@ pub fn encode_request(req: &IrRequest) -> Value {
                     );
                 }
             }
-            IrRole::Assistant => {
-                let mut parts = Vec::new();
-                let mut fc_indices = Vec::new();
-                let mut turn_has_signature = false;
-
-                for part in &msg.parts {
-                    match part {
-                        IrPart::Text { text, .. } => {
-                            if !text.is_empty() {
-                                parts.push(json!({"text": text}));
-                            }
-                        }
-                        IrPart::ToolCall {
-                            id,
-                            name,
-                            arguments,
-                            thought_signature,
-                        } => {
-                            let call_id = if id.trim().is_empty() {
-                                generate_id("call")
-                            } else {
-                                id.clone()
-                            };
-                            let (rewritten_name, rewritten_args) = req
-                                .tool_catalog
-                                .rewrite_history_tool_call_for_function_protocol(
-                                    &call_id,
-                                    name,
-                                    arguments,
-                                    req.custom_call_item_ids.get(&call_id).map(String::as_str),
-                                );
-                            let args = parse_tool_args_object(&rewritten_args);
-                            let mut p = Map::new();
-                            p.insert(
-                                "functionCall".into(),
-                                json!({"id": call_id, "name": rewritten_name, "args": args}),
-                            );
-                            let resolved_sig = thought_signature
-                                .clone()
-                                .filter(|s| !s.trim().is_empty())
-                                .or_else(|| lookup_gemini_thought_signature(&call_id));
-                            if let Some(sig) = resolved_sig {
-                                p.insert("thoughtSignature".into(), json!(sig));
-                                turn_has_signature = true;
-                            }
-                            fc_indices.push(parts.len());
-                            parts.push(Value::Object(p));
-                        }
-                        IrPart::Thinking { .. }
-                        | IrPart::Image { .. }
-                        | IrPart::Document { .. }
-                        | IrPart::ToolResult { .. }
-                        | IrPart::ServerContent { .. }
-                        | IrPart::Citation(_) => {}
-                    }
-                }
-
-                // Gemini 3/4 要求含 functionCall 的 model turn 至少在首个 functionCall 携带 thoughtSignature；
-                // 若签名缓存未命中（如进程重启或跨模型历史），补官方兜底哨兵避免 HTTP 400。
-                if !turn_has_signature {
-                    if let Some(&first_fc_idx) = fc_indices.first() {
-                        if let Some(map) = parts[first_fc_idx].as_object_mut() {
-                            map.insert(
-                                "thoughtSignature".into(),
-                                json!(SKIP_THOUGHT_SIG_VALIDATOR),
-                            );
-                        }
-                    }
-                }
-
-                if !parts.is_empty() {
-                    push_gemini_turn(&mut raw_turns, GeminiTurnKind::Model, parts);
-                }
-            }
+            IrRole::Assistant => encode_gemini_model_turn(req, &msg.parts, &mut raw_turns),
             IrRole::User | IrRole::Tool => {
-                let mut fn_parts = Vec::new();
-                let mut text_or_img_parts = Vec::new();
-
-                for part in &msg.parts {
-                    match part {
-                        IrPart::ToolResult {
-                            tool_call_id,
-                            name,
-                            content,
-                            ..
-                        } => {
-                            let fn_name = name
-                                .clone()
-                                .filter(|n| !n.is_empty())
-                                .or_else(|| call_names.get(tool_call_id).cloned())
-                                .unwrap_or_else(|| "tool".to_string());
-                            let text = content
-                                .iter()
-                                .filter_map(|c| match c {
-                                    IrToolResultContent::Text(t) => Some(t.as_str()),
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            let response_obj = match serde_json::from_str::<Value>(&text) {
-                                Ok(Value::Object(m)) => Value::Object(m),
-                                _ => json!({"result": text}),
-                            };
-                            fn_parts.push(json!({
-                                "functionResponse": {
-                                    "id": tool_call_id,
-                                    "name": fn_name,
-                                    "response": response_obj
-                                }
-                            }));
-                            for c in content {
-                                match c {
-                                    IrToolResultContent::Image(src) => {
-                                        text_or_img_parts.push(encode_gemini_image(src));
-                                    }
-                                    IrToolResultContent::Document { source, .. } => {
-                                        text_or_img_parts.push(encode_gemini_document(source));
-                                    }
-                                    IrToolResultContent::Text(_) => {}
-                                }
-                            }
-                        }
-                        IrPart::Text { text, .. } => {
-                            if !text.is_empty() {
-                                text_or_img_parts.push(json!({"text": text}));
-                            }
-                        }
-                        IrPart::Image { source, .. } => {
-                            text_or_img_parts.push(encode_gemini_image(source));
-                        }
-                        IrPart::Document { source, .. } => {
-                            text_or_img_parts.push(encode_gemini_document(source));
-                        }
-                        _ => {}
-                    }
-                }
-
-                if !fn_parts.is_empty() {
-                    push_gemini_turn(
-                        &mut raw_turns,
-                        GeminiTurnKind::UserFunctionResponse,
-                        fn_parts,
-                    );
-                }
-                if !text_or_img_parts.is_empty() {
-                    push_gemini_turn(&mut raw_turns, GeminiTurnKind::UserText, text_or_img_parts);
-                }
+                encode_gemini_user_or_tool_turn(&msg.parts, &call_names, &mut raw_turns);
             }
         }
     }
 
     let repaired = repair_gemini_turns(raw_turns);
-    obj.insert(
-        "contents".into(),
-        Value::Array(
-            repaired
-                .into_iter()
-                .map(|(kind, parts)| {
-                    let role = match kind {
-                        GeminiTurnKind::Model => "model",
-                        GeminiTurnKind::UserText | GeminiTurnKind::UserFunctionResponse => "user",
-                    };
-                    json!({"role": role, "parts": parts})
-                })
-                .collect(),
-        ),
-    );
+    repaired
+        .into_iter()
+        .map(|(kind, parts)| {
+            let role = match kind {
+                GeminiTurnKind::Model => "model",
+                GeminiTurnKind::UserText | GeminiTurnKind::UserFunctionResponse => "user",
+            };
+            json!({"role": role, "parts": parts})
+        })
+        .collect()
+}
 
+fn encode_gemini_model_turn(
+    req: &IrRequest,
+    msg_parts: &[IrPart],
+    raw_turns: &mut Vec<(GeminiTurnKind, Vec<Value>)>,
+) {
+    let mut parts = Vec::new();
+    let mut fc_indices = Vec::new();
+    let mut turn_has_signature = false;
+
+    for part in msg_parts {
+        match part {
+            IrPart::Text { text, .. } => {
+                if !text.is_empty() {
+                    parts.push(json!({"text": text}));
+                }
+            }
+            IrPart::ToolCall {
+                id,
+                name,
+                arguments,
+                thought_signature,
+            } => {
+                let call_id = if id.trim().is_empty() {
+                    generate_id("call")
+                } else {
+                    id.clone()
+                };
+                let (rewritten_name, rewritten_args) = req
+                    .tool_catalog
+                    .rewrite_history_tool_call_for_function_protocol(
+                        &call_id,
+                        name,
+                        arguments,
+                        req.custom_call_item_ids.get(&call_id).map(String::as_str),
+                    );
+                let args = parse_tool_args_object(&rewritten_args);
+                let mut p = Map::new();
+                p.insert(
+                    "functionCall".into(),
+                    json!({"id": call_id, "name": rewritten_name, "args": args}),
+                );
+                let resolved_sig = thought_signature
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| lookup_gemini_thought_signature(&call_id));
+                if let Some(sig) = resolved_sig {
+                    p.insert("thoughtSignature".into(), json!(sig));
+                    turn_has_signature = true;
+                }
+                fc_indices.push(parts.len());
+                parts.push(Value::Object(p));
+            }
+            IrPart::Thinking { .. }
+            | IrPart::Image { .. }
+            | IrPart::Document { .. }
+            | IrPart::ToolResult { .. }
+            | IrPart::ServerContent { .. }
+            | IrPart::Citation(_) => {}
+        }
+    }
+
+    // Gemini 3/4 要求含 functionCall 的 model turn 至少在首个 functionCall 携带 thoughtSignature；
+    // 若签名缓存未命中（如进程重启或跨模型历史），补官方兜底哨兵避免 HTTP 400。
+    if !turn_has_signature {
+        if let Some(&first_fc_idx) = fc_indices.first() {
+            if let Some(map) = parts[first_fc_idx].as_object_mut() {
+                map.insert("thoughtSignature".into(), json!(SKIP_THOUGHT_SIG_VALIDATOR));
+            }
+        }
+    }
+
+    if !parts.is_empty() {
+        push_gemini_turn(raw_turns, GeminiTurnKind::Model, parts);
+    }
+}
+
+fn encode_gemini_user_or_tool_turn(
+    msg_parts: &[IrPart],
+    call_names: &HashMap<String, String>,
+    raw_turns: &mut Vec<(GeminiTurnKind, Vec<Value>)>,
+) {
+    let mut fn_parts = Vec::new();
+    let mut text_or_img_parts = Vec::new();
+
+    for part in msg_parts {
+        match part {
+            IrPart::ToolResult {
+                tool_call_id,
+                name,
+                content,
+                ..
+            } => {
+                let fn_name = name
+                    .clone()
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| call_names.get(tool_call_id).cloned())
+                    .unwrap_or_else(|| "tool".to_string());
+                let text = content
+                    .iter()
+                    .filter_map(|c| match c {
+                        IrToolResultContent::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let response_obj = match serde_json::from_str::<Value>(&text) {
+                    Ok(Value::Object(m)) => Value::Object(m),
+                    _ => json!({"result": text}),
+                };
+                fn_parts.push(json!({
+                    "functionResponse": {
+                        "id": tool_call_id,
+                        "name": fn_name,
+                        "response": response_obj
+                    }
+                }));
+                for c in content {
+                    match c {
+                        IrToolResultContent::Image(src) => {
+                            text_or_img_parts.push(encode_gemini_image(src));
+                        }
+                        IrToolResultContent::Document { source, .. } => {
+                            text_or_img_parts.push(encode_gemini_document(source));
+                        }
+                        IrToolResultContent::Text(_) => {}
+                    }
+                }
+            }
+            IrPart::Text { text, .. } => {
+                if !text.is_empty() {
+                    text_or_img_parts.push(json!({"text": text}));
+                }
+            }
+            IrPart::Image { source, .. } => {
+                text_or_img_parts.push(encode_gemini_image(source));
+            }
+            IrPart::Document { source, .. } => {
+                text_or_img_parts.push(encode_gemini_document(source));
+            }
+            _ => {}
+        }
+    }
+
+    if !fn_parts.is_empty() {
+        push_gemini_turn(raw_turns, GeminiTurnKind::UserFunctionResponse, fn_parts);
+    }
+    if !text_or_img_parts.is_empty() {
+        push_gemini_turn(raw_turns, GeminiTurnKind::UserText, text_or_img_parts);
+    }
+}
+
+fn encode_gemini_tools_and_config(req: &IrRequest) -> (Option<Value>, Option<Value>) {
     let include_client_web_search = req.tool_catalog.can_execute_client_web_search();
     let mut emitted_names: HashSet<String> = HashSet::new();
     let mut declarations = Vec::new();
@@ -291,50 +318,46 @@ pub fn encode_request(req: &IrRequest) -> Value {
             declarations.push(Value::Object(decl));
         }
     }
-    if !declarations.is_empty() {
-        obj.insert(
-            "tools".into(),
-            json!([{"functionDeclarations": declarations}]),
-        );
-        // 仅当 tools 非空时才输出 toolConfig，避免无工具或悬空名称触发 Gemini 400。
-        if let Some(choice) = &req.tool_choice {
-            let maybe_cfg = match choice {
-                IrToolChoice::Auto => Some(json!({"mode": "AUTO"})),
-                IrToolChoice::None => Some(json!({"mode": "NONE"})),
-                IrToolChoice::Required => Some(json!({"mode": "ANY"})),
-                IrToolChoice::Tool(name) => {
-                    let target = req
-                        .tool_catalog
-                        .resolve_tool_choice_name_for_function_protocol(name);
-                    emitted_names
-                        .contains(&target)
-                        .then(|| json!({"mode": "ANY", "allowedFunctionNames": [target]}))
-                }
-                IrToolChoice::AllowedTools { required, tools } => {
-                    let expanded = req
-                        .tool_catalog
-                        .expand_allowed_tools_for_function_protocol(tools);
-                    let allowed: Vec<String> = expanded
-                        .into_iter()
-                        .filter(|n| emitted_names.contains(n))
-                        .collect();
-                    (!allowed.is_empty()).then(|| {
-                        json!({
-                            "mode": if *required { "ANY" } else { "AUTO" },
-                            "allowedFunctionNames": allowed
-                        })
-                    })
-                }
-            };
-            if let Some(config) = maybe_cfg {
-                obj.insert(
-                    "toolConfig".into(),
-                    json!({"functionCallingConfig": config}),
-                );
-            }
-        }
+    if declarations.is_empty() {
+        return (None, None);
     }
+    let tools = json!([{"functionDeclarations": declarations}]);
+    // 仅当 tools 非空时才输出 toolConfig，避免无工具或悬空名称触发 Gemini 400。
+    let tool_config = req.tool_choice.as_ref().and_then(|choice| {
+        let maybe_cfg = match choice {
+            IrToolChoice::Auto => Some(json!({"mode": "AUTO"})),
+            IrToolChoice::None => Some(json!({"mode": "NONE"})),
+            IrToolChoice::Required => Some(json!({"mode": "ANY"})),
+            IrToolChoice::Tool(name) => {
+                let target = req
+                    .tool_catalog
+                    .resolve_tool_choice_name_for_function_protocol(name);
+                emitted_names
+                    .contains(&target)
+                    .then(|| json!({"mode": "ANY", "allowedFunctionNames": [target]}))
+            }
+            IrToolChoice::AllowedTools { required, tools } => {
+                let expanded = req
+                    .tool_catalog
+                    .expand_allowed_tools_for_function_protocol(tools);
+                let allowed: Vec<String> = expanded
+                    .into_iter()
+                    .filter(|n| emitted_names.contains(n))
+                    .collect();
+                (!allowed.is_empty()).then(|| {
+                    json!({
+                        "mode": if *required { "ANY" } else { "AUTO" },
+                        "allowedFunctionNames": allowed
+                    })
+                })
+            }
+        };
+        maybe_cfg.map(|config| json!({"functionCallingConfig": config}))
+    });
+    (Some(tools), tool_config)
+}
 
+fn build_gemini_generation_config(req: &IrRequest) -> Map<String, Value> {
     let mut gen_cfg = Map::new();
     if let Some(max_tokens) = req.max_output_tokens {
         gen_cfg.insert("maxOutputTokens".into(), json!(max_tokens));
@@ -367,11 +390,7 @@ pub fn encode_request(req: &IrRequest) -> Value {
     ) {
         gen_cfg.insert("thinkingConfig".into(), thinking_cfg);
     }
-    if !gen_cfg.is_empty() {
-        obj.insert("generationConfig".into(), Value::Object(gen_cfg));
-    }
-
-    Value::Object(obj)
+    gen_cfg
 }
 
 fn push_gemini_turn(

@@ -11,7 +11,9 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::gateway::ir::{SseParser, is_claude_model, is_gemini_model, is_openai_responses_family};
+use crate::gateway::ir::{
+    SseParser, is_claude_model, is_deepseek_model, is_gemini_model, is_openai_responses_family,
+};
 use crate::request_headers::ResponsesRequestOperation;
 use crate::settings::{DetectedProtocolEndpoint, RelayProfile, RelayProtocol};
 
@@ -359,6 +361,138 @@ pub fn detect_chat_token_field_swap(status: u16, body: &[u8]) -> Option<ChatToke
         return Some(ChatTokenFieldSwap::UseMaxCompletionTokens);
     }
     None
+}
+
+/// Anthropic `output_config.effort` 档位从低到高排序（供降级与上限钳位共用）。
+const ANTHROPIC_EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+
+/// 检测 Anthropic 400 是否因思考签名无效、不可修改或 `redacted_thinking` 无效被拒绝。
+pub fn is_invalid_thinking_signature_error(status: u16, body: &[u8]) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    (text.contains("signature") && (text.contains("thinking") || text.contains("invalid")))
+        || (text.contains("thinking") && text.contains("cannot be modified"))
+        || (text.contains("redacted_thinking") && text.contains("invalid"))
+}
+
+/// 检测 Anthropic 兼容网关是否因 DeepSeek 带工具历史缺失 `reasoning_content` 而返回 400 拒绝。
+pub fn is_deepseek_thinking_tool_history_rejection(
+    status: u16,
+    anthropic_request: &Value,
+    err_bytes: &[u8],
+) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let is_deepseek = anthropic_request
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(is_deepseek_model);
+    let thinking_on = matches!(
+        anthropic_request
+            .pointer("/thinking/type")
+            .and_then(Value::as_str),
+        Some("adaptive" | "enabled")
+    );
+    let has_tools = anthropic_request
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    let has_assistant = anthropic_request
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|msgs| {
+            msgs.iter()
+                .any(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        });
+    if !is_deepseek || !thinking_on || !has_tools || !has_assistant {
+        return false;
+    }
+    let normalized = String::from_utf8_lossy(err_bytes)
+        .replace('`', "")
+        .to_ascii_lowercase();
+    normalized.contains("reasoning_content")
+        && normalized.contains("thinking mode")
+        && normalized.contains("must be passed back")
+}
+
+/// 检测 Anthropic 400 是否因拒绝高档 `output_config.effort` 触发参数错误。
+pub fn is_anthropic_effort_rejected_error(status: u16, body: &[u8]) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    text.contains("effort")
+        && (text.contains("output_config")
+            || text.contains("invalid")
+            || text.contains("unsupported")
+            || text.contains("not supported")
+            || text.contains("must be")
+            || text.contains("expected"))
+}
+
+/// 将 Anthropic 请求体中的 `output_config.effort` 降档：若错误文案列出了有效档位则按完整词边界直降到最高有效档，否则逐档下调。
+pub fn step_down_anthropic_body_effort(body: &mut Value, err_bytes: &[u8]) -> Option<String> {
+    let cur = body
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    let cur_idx = ANTHROPIC_EFFORT_ORDER.iter().position(|&e| e == cur)?;
+    if cur_idx == 0 {
+        return None;
+    }
+    // 若上游错误文案直接列出了有效档位列表，按完整词边界取低于当前档位的最高有效档位（避免 `"xhigh"` 误命中子串 `"high"`）。
+    let msg = String::from_utf8_lossy(err_bytes).to_ascii_lowercase();
+    let next = if msg.contains("valid level")
+        || msg.contains("valid values")
+        || msg.contains("must be one of")
+    {
+        let tokens: Vec<&str> = msg
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        ANTHROPIC_EFFORT_ORDER[..cur_idx]
+            .iter()
+            .rev()
+            .copied()
+            .find(|cand| tokens.contains(cand))
+            .unwrap_or(ANTHROPIC_EFFORT_ORDER[cur_idx - 1])
+    } else {
+        ANTHROPIC_EFFORT_ORDER[cur_idx - 1]
+    };
+    if let Some(cfg) = body.get_mut("output_config").and_then(Value::as_object_mut) {
+        cfg.insert("effort".to_string(), Value::String(next.to_string()));
+        return Some(next.to_string());
+    }
+    None
+}
+
+/// 按已记住的渠道最高可用档位预先钳位 Anthropic 请求体中的 `output_config.effort`。
+pub fn clamp_anthropic_body_effort(body: &mut Value, max_effort: &str) {
+    let Some(cur) = body
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+    else {
+        return;
+    };
+    let cur_rank = ANTHROPIC_EFFORT_ORDER.iter().position(|&e| e == cur);
+    let max_rank = ANTHROPIC_EFFORT_ORDER
+        .iter()
+        .position(|&e| e.eq_ignore_ascii_case(max_effort));
+    if let (Some(c), Some(m)) = (cur_rank, max_rank) {
+        if c > m {
+            if let Some(cfg) = body.get_mut("output_config").and_then(Value::as_object_mut) {
+                cfg.insert(
+                    "effort".to_string(),
+                    Value::String(ANTHROPIC_EFFORT_ORDER[m].to_string()),
+                );
+            }
+        }
+    }
 }
 
 /// 参考 Magpie `catalog.go` 的上游失败分类，决定在发首字节前是切协议、切聚合渠道还是原样返回。
@@ -1611,5 +1745,177 @@ mod tests {
         assert!(is_non_chat_model("gpt-image-1-mini"));
         assert!(is_non_chat_model("gpt-4o-mini-tts"));
         assert!(!is_non_chat_model("gpt-5.4-mini"));
+    }
+
+    #[test]
+    fn classifies_invalid_thinking_signature_errors() {
+        assert!(is_invalid_thinking_signature_error(
+            400,
+            br#"{"error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#
+        ));
+        assert!(is_invalid_thinking_signature_error(
+            400,
+            br#"{"error":{"message":"thinking blocks cannot be modified once emitted"}}"#
+        ));
+        assert!(is_invalid_thinking_signature_error(
+            400,
+            br#"{"error":{"message":"messages.2.content.0: redacted_thinking block is invalid"}}"#
+        ));
+
+        // 反例：非 400 状态码、普通参数错误、仅提 signature 但无 invalid/thinking 语义
+        assert!(!is_invalid_thinking_signature_error(
+            500,
+            br#"{"error":{"message":"Invalid signature in thinking block"}}"#
+        ));
+        assert!(!is_invalid_thinking_signature_error(
+            400,
+            br#"{"error":{"message":"max_tokens must be greater than 0"}}"#
+        ));
+        assert!(!is_invalid_thinking_signature_error(
+            400,
+            br#"{"error":{"message":"missing webhook signature header"}}"#
+        ));
+    }
+
+    #[test]
+    fn classifies_anthropic_effort_rejected_and_steps_down_effort() {
+        assert!(is_anthropic_effort_rejected_error(
+            400,
+            br#"{"error":{"message":"output_config.effort: invalid value 'xhigh'"}}"#
+        ));
+        assert!(is_anthropic_effort_rejected_error(
+            400,
+            br#"{"error":{"message":"effort level 'ultra' is not supported for this model; valid values: low, medium, high"}}"#
+        ));
+        assert!(is_anthropic_effort_rejected_error(
+            400,
+            br#"{"error":{"message":"effort must be one of low, medium, high"}}"#
+        ));
+
+        // 反例：非 400、无关文案、仅含 effort 单词但无拒绝语境
+        assert!(!is_anthropic_effort_rejected_error(
+            401,
+            br#"{"error":{"message":"output_config.effort invalid"}}"#
+        ));
+        assert!(!is_anthropic_effort_rejected_error(
+            400,
+            br#"{"error":{"message":"invalid model name"}}"#
+        ));
+        assert!(!is_anthropic_effort_rejected_error(
+            400,
+            br#"{"error":{"message":"best effort delivery failed"}}"#
+        ));
+
+        // 含有效档位列表时直降到低于当前档位的最高有效档，且 `"xhigh"` 不误命中 `"high"`
+        let mut body = json!({ "output_config": { "effort": "max" } });
+        let stepped = step_down_anthropic_body_effort(
+            &mut body,
+            br#"{"error":{"message":"effort invalid; valid values: low, medium, xhigh"}}"#,
+        );
+        assert_eq!(stepped.as_deref(), Some("xhigh"));
+        assert_eq!(body["output_config"]["effort"], "xhigh");
+
+        let mut body_jump = json!({ "output_config": { "effort": "ultra" } });
+        let jumped = step_down_anthropic_body_effort(
+            &mut body_jump,
+            br#"{"error":{"message":"effort must be one of: low, medium, high"}}"#,
+        );
+        assert_eq!(jumped.as_deref(), Some("high"));
+        assert_eq!(body_jump["output_config"]["effort"], "high");
+
+        // 无有效档位列表时逐档递减
+        let mut body_step = json!({ "output_config": { "effort": "high" } });
+        assert_eq!(
+            step_down_anthropic_body_effort(
+                &mut body_step,
+                br#"{"error":{"message":"output_config.effort unsupported"}}"#
+            )
+            .as_deref(),
+            Some("medium")
+        );
+        assert_eq!(body_step["output_config"]["effort"], "medium");
+
+        // 最低档、缺失 effort 或未知档位返回 None
+        let mut body_low = json!({ "output_config": { "effort": "low" } });
+        assert_eq!(step_down_anthropic_body_effort(&mut body_low, b""), None);
+        let mut body_missing = json!({ "model": "claude-opus-4-6" });
+        assert_eq!(
+            step_down_anthropic_body_effort(&mut body_missing, b""),
+            None
+        );
+
+        // clamp_anthropic_body_effort：超上限时钳位，未超上限不变
+        let mut body_clamp = json!({ "output_config": { "effort": "max" } });
+        clamp_anthropic_body_effort(&mut body_clamp, "high");
+        assert_eq!(body_clamp["output_config"]["effort"], "high");
+        clamp_anthropic_body_effort(&mut body_clamp, "xhigh");
+        assert_eq!(body_clamp["output_config"]["effort"], "high");
+    }
+
+    #[test]
+    fn classifies_deepseek_thinking_tool_history_rejection() {
+        let valid_req = json!({
+            "model": "deepseek-reasoner",
+            "thinking": { "type": "enabled", "budget_tokens": 4096 },
+            "tools": [{ "name": "read_file", "input_schema": { "type": "object" } }],
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "read_file", "input": {} }] }
+            ]
+        });
+        let err_body = br#"{"error":{"message":"Missing `reasoning_content` field in the assistant message while thinking mode is enabled; reasoning_content must be passed back."}}"#;
+        assert!(is_deepseek_thinking_tool_history_rejection(
+            400, &valid_req, err_body
+        ));
+
+        // adaptive thinking 同样命中
+        let mut adaptive_req = valid_req.clone();
+        adaptive_req["thinking"] = json!({ "type": "adaptive" });
+        assert!(is_deepseek_thinking_tool_history_rejection(
+            400,
+            &adaptive_req,
+            err_body
+        ));
+
+        // 反例：非 400
+        assert!(!is_deepseek_thinking_tool_history_rejection(
+            500, &valid_req, err_body
+        ));
+        // 反例：非 DeepSeek 模型
+        let mut claude_req = valid_req.clone();
+        claude_req["model"] = json!("claude-sonnet-4-6");
+        assert!(!is_deepseek_thinking_tool_history_rejection(
+            400,
+            &claude_req,
+            err_body
+        ));
+        // 反例：thinking 关闭
+        let mut no_thinking = valid_req.clone();
+        no_thinking["thinking"] = json!({ "type": "disabled" });
+        assert!(!is_deepseek_thinking_tool_history_rejection(
+            400,
+            &no_thinking,
+            err_body
+        ));
+        // 反例：无 tools
+        let mut no_tools = valid_req.clone();
+        no_tools["tools"] = json!([]);
+        assert!(!is_deepseek_thinking_tool_history_rejection(
+            400, &no_tools, err_body
+        ));
+        // 反例：无 assistant 历史消息
+        let mut no_assistant = valid_req.clone();
+        no_assistant["messages"] = json!([{ "role": "user", "content": "hi" }]);
+        assert!(!is_deepseek_thinking_tool_history_rejection(
+            400,
+            &no_assistant,
+            err_body
+        ));
+        // 反例：错误信息不匹配
+        assert!(!is_deepseek_thinking_tool_history_rejection(
+            400,
+            &valid_req,
+            br#"{"error":{"message":"invalid tool schema"}}"#
+        ));
     }
 }
