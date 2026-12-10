@@ -222,6 +222,11 @@ export function mountSessionTools(options) {
     mobileOverride = override && (override.threadId || override.projectId) ? override : null;
     mobilePages().updateContext();
   }
+  function clearStaleMobileOverride() {
+    if (!mobileOverride) return;
+    mobileOverride = null;
+    mobile?.updateContext?.();
+  }
   function mobilePages() {
     mobile ||= mountSessionToolPages({
       ...options,
@@ -243,16 +248,33 @@ export function mountSessionTools(options) {
         mobileTasks?.dispose();
         mobileTasks = null;
       },
+      onOverlayExitStart: () => {
+        if (!mobileSwitchDepth) {
+          // 回归防护（StructFix-3）：逻辑关闭（hidePage 置 opened=false）与 165ms 视觉退场结束（onOverlayChange(false)）解耦；
+          // 在 abort() 与 exitMobileScreen() 之前同步推进打开代次，避免 AbortError 微任务进入 openEpoch === mobileOpenChangeEpoch
+          // 误调 mobile.hide() 强刷砍断 165ms 退场动画与主会话回焦，同时阻断 165ms 动画期内 popstate 重进后被旧请求反杀。
+          ++mobileOpenChangeEpoch;
+        }
+      },
+      onOverlayReenter: matchBaseContext => {
+        if (!mobileOverride || mobileSwitchDepth) return "none";
+        const base = options.getContext?.() || {};
+        // 165ms 退场动画尚未完成时经 popstate 重进：仅当目标历史路由匹配基础主会话上下文时清零过期跨项目覆写并放行；
+        // 若指向已过期的跨项目路由则拒绝复活，保持退场动画自然结束再清理，防止旧跨项目上下文泄漏或退场画面闪白。
+        if (typeof matchBaseContext === "function" && !matchBaseContext(base)) {
+          return "rejected";
+        }
+        mobileOverride = null;
+        ++mobileOpenChangeEpoch;
+        return "cleared";
+      },
       onOverlayChange: active => {
         mobileToolsOverlayActive = active === true;
         if (!active && !mobileSwitchDepth) {
-          // 回归防护（P2-7）：移动端页面内返回（requestBack / Esc / Android 返回）退出覆盖层时递增代次，
-          // 防止随即经 popstate 重进变更页后，前一次迟到的 openChange 返回 false 反杀新页面或残留 mobileOverride。
+          // 回归防护（P2-7 / StructFix-3）：视觉退场彻底完成后再清零 mobileOverride 并兜底推进代次（兼顾文件页退出路径），
+          // 确保 165ms 退场播放期间不提前改写页面标题/内容，动画收尾后上下文完全恢复主会话。
           ++mobileOpenChangeEpoch;
-          if (mobileOverride) {
-            mobileOverride = null;
-            mobile?.updateContext?.();
-          }
+          clearStaleMobileOverride();
         }
         options.onMobileOverlayChange?.(hasActiveMobileOverlay());
       }
@@ -693,7 +715,8 @@ export function mountSessionTools(options) {
       ++mobileOpenChangeEpoch;
       mobileTasks?.dispose();mobileTasks=null;
       mobileSubagents?.dispose();mobileSubagents=null;
-      // 授权变更时同步收起移动端变更/文件整页并推进代次，确保 inertState 恢复、内部 lastOverlayActive 归零且迟到 openChange 不误关新页。
+      // 授权变更时同步清空覆写、收起移动端变更/文件整页并推进代次，确保 inertState 恢复、内部 lastOverlayActive 归零且迟到 openChange 不误关新页。
+      mobileOverride = null;
       mobile?.hide?.();
       mobileSubagentsOverlayActive=false;mobileTasksOverlayActive=false;mobileToolsOverlayActive=false;
       stopRequests.clear();
@@ -1260,10 +1283,7 @@ export function mountSessionTools(options) {
       openPromise = mobilePages().openChange(target);
     } finally {
       mobileSwitchDepth--;
-      if (!mobileToolsOverlayActive && !mobileSwitchDepth && mobileOverride) {
-        mobileOverride = null;
-        mobile?.updateContext?.();
-      }
+      if (!mobileToolsOverlayActive && !mobileSwitchDepth) clearStaleMobileOverride();
     }
     const loaded = await openPromise;
     if (!loaded) {
@@ -1271,10 +1291,7 @@ export function mountSessionTools(options) {
       // 防止异步刷新期间用户已切换到另一变更/文件后被旧请求的 false 返回反杀关闭新页面。
       if (openEpoch === mobileOpenChangeEpoch) {
         mobile?.hide?.();
-        if (mobileOverride) {
-          mobileOverride = null;
-          mobile?.updateContext?.();
-        }
+        clearStaleMobileOverride();
       }
       return false;
     }
@@ -1288,6 +1305,7 @@ export function mountSessionTools(options) {
     mobileTasks?.dispose();
     mobileTasks = null;
     mobile?.hide?.();
+    clearStaleMobileOverride();
     options.onMobileOverlayChange?.(hasActiveMobileOverlay());
   }
   // OPT-011：定位隐藏中的右侧侧边/子智能体标签页并展开面板，便于跨面板引用跳转。
@@ -1511,6 +1529,7 @@ export function mountSessionTools(options) {
       mobileTasks?.dispose();
       mobileTasks = null;
       mobile?.hide?.();
+      clearStaleMobileOverride();
     },
     preparePopState(event) {
       if (!disposed) mobileSubagents?.handlePopState?.(event);
@@ -1597,6 +1616,7 @@ export function mountSessionTools(options) {
         mobileTasks?.dispose();
         mobileTasks = null;
         mobile?.hide?.();
+        clearStaleMobileOverride();
         syncLayout();
       }
       for (const record of closed) record.item.onClose?.();
@@ -1671,7 +1691,7 @@ export function mountWorkspacePreview(options, target) {
   return { dispose: () => renderer.dispose(), refresh: open };
 }
 
-function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, beforeOverlayOpen = null, onUnauthorized, openImagePreview, openVideoPreview, copyText, cache, onFileContextMenu, onOverlayChange = null, embedded = null, isAvailable = () => true, request: transport = requestRemote }) {
+function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, beforeOverlayOpen = null, onUnauthorized, openImagePreview, openVideoPreview, copyText, cache, onFileContextMenu, onOverlayExitStart = null, onOverlayReenter = null, onOverlayChange = null, embedded = null, isAvailable = () => true, request: transport = requestRemote }) {
   let projectFiles = null, activeImagePreview = null;
   const closeImagePreview = () => { activeImagePreview?.close?.(); activeImagePreview = null; };
   let disposed = false, opened = false, activePage = "changes", detailVisible = false, contextKey = "";
@@ -1904,13 +1924,17 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     }
     if (livePending) scheduleLive();
   }
-  function currentContext() {
-    const value = getContext() || {};
+  function currentContext(source = getContext()) {
+    const value = source || {};
     return {
       deviceId: value.deviceId || "", threadId: value.threadId || "",
       projectId: value.creating ? value.projectId || "" : "", readOnly: !!value.readOnly,
       cacheScope: typeof value.cacheScope === "string" ? value.cacheScope : ""
     };
+  }
+  function contextKeyFor(source = getContext()) {
+    const value = currentContext(source);
+    return JSON.stringify([value.deviceId, value.cacheScope, targetIdentity(value)]);
   }
   function changeTarget() {
     const value = currentContext();
@@ -2252,7 +2276,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     fileList.replaceChildren(); detail.replaceChildren(); clearDetailControls();
     setDetailNotice("登录已失效，请重新登录。", true);
   }
-  function updateContext() {
+  function updateContext({ preserveExit = false } = {}) {
     if (disposed) return;
     const nextOnline = getContext()?.connected !== false;
     if (nextOnline !== online) {
@@ -2265,7 +2289,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     if (key === contextKey) return;
     stopLive(); closeImagePreview(); clearActiveLongPresses(); watchId = ""; liveInterval = 5000;
     saveCurrentView(true);
-    if (!embedded && contextKey && (opened || pageExitHandle?.active || !panel.hidden || !detailPanel.hidden)) {
+    if (!preserveExit && !embedded && contextKey && (opened || pageExitHandle?.active || !panel.hidden || !detailPanel.hidden)) {
       // 移动端切会话或退回欢迎页时同步收起变更页，防止旧变更页滞留遮挡并维持 inert/covered。
       hideChangesImmediate({ restoreFocus: false });
     } else if (detailVisible) {
@@ -3067,11 +3091,22 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     restoreFocusOnPageExit = true;
     const wasOpened = opened;
     const enteringChanges = name === "changes" && (!wasOpened || activePage !== "changes");
-    if (!wasOpened && !returnView) {
-      const messages = workspace.querySelector("#messages");
-      returnView = { messages, scrollTop: messages?.scrollTop || 0, context: contextKey };
+    if (!wasOpened) {
+      if (!returnView) {
+        const messages = workspace.querySelector("#messages");
+        returnView = { messages, scrollTop: messages?.scrollTop || 0, context: contextKey };
+      } else {
+        // 165ms 退场期内取消退场并从过期跨项目覆写切回主会话重进时，对齐 returnView.context 以保留主会话滚动恢复。
+        returnView.context = contextKey;
+      }
     }
     pageExitHandle?.cancel?.(); pageExitHandle = null;
+    if (!detailVisible && detailExitHandle) {
+      // 165ms 退场期内取消重进列表页时同步终止残留详情页退场并隐藏，避免旧详情残影或滞后 finishDetailExit 回调。
+      detailExitHandle.cancel?.();
+      detailExitHandle = null;
+      detailPanel.hidden = true;
+    }
     resetBackPending();
     directDetail = false;
     opened = true; activePage = name;
@@ -3126,6 +3161,9 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     opened = false;
     stopLive();
     clearActiveLongPresses();
+    // 回归防护（StructFix-3）：逻辑关闭事件须在 abort() 与 exitMobileScreen() 之前同步触发，
+    // 保证外层先于 AbortError 微任务递增打开代次，不与 165ms 视觉退场结束回调耦合。
+    if (!embedded) onOverlayExitStart?.();
     if (detailVisible) hideDetail({ focus: false, animate });
     ++changesEpoch;
     changesController?.abort(); detailController?.abort();
@@ -3213,7 +3251,21 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     if (disposed || embedded || !isAvailable()) return;
     resetBackPending();
     const route = event.state?.[historyKey];
-    if (route?.owner !== navigationOwner || route.context !== contextKey) {
+    if (route?.owner !== navigationOwner) {
+      if (opened) hidePage();
+      return;
+    }
+    const validRoute = route.route === "detail" || Boolean(pageTitles[route.route]);
+    if (!opened && validRoute && typeof onOverlayReenter === "function") {
+      const reenterState = onOverlayReenter(base => route.context === contextKeyFor(base));
+      if (reenterState === "rejected") return;
+      if (reenterState === "cleared") {
+        // 165ms 退场尚未完成时经 popstate 重进主会话路由：静默把内部上下文与文件页切回主会话，
+        // 保留在途 pageExitHandle 交由下方 showPage 执行 cancel()，避免 updateContext 内 hideChangesImmediate 强刷 flush() 与假退场抖动。
+        updateContext({ preserveExit: true });
+      }
+    }
+    if (route.context !== contextKey) {
       if (opened) hidePage();
       return;
     }
@@ -3281,7 +3333,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
   updateContext();
 
   return {
-    updateContext,
+    updateContext: () => updateContext(),
     getCachedChanges(target = null) {
       if (disposed) return [];
       const targetThreadId = typeof target?.threadId === "string" ? target.threadId : "";
