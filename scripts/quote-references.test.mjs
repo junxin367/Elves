@@ -15,9 +15,9 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import vm from "node:vm";
 import { spawnHidden } from "./hidden-process.mjs";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
+import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { marked, Marked, Renderer } from "../assets/harness/vendor/marked.esm.js";
 import { createMarkdownRenderer } from "../assets/harness/markdown-renderer.js";
 import {
@@ -233,99 +233,700 @@ test("[OPT-011 单元测试] markdown-renderer：斜杠技能（/app、/span、/
   assert.ok(!html.includes("</<span"), "禁止破坏 </a> 或 </span> 闭合标签");
 });
 
+function createMiniDomElement(tag = "div", className = "", text = "") {
+  const listeners = new Map();
+  const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+  const attrs = new Map();
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    nodeType: 1,
+    value: "",
+    type: "",
+    name: "",
+    title: "",
+    placeholder: "",
+    disabled: false,
+    hidden: false,
+    readOnly: false,
+    isConnected: true,
+    dataset: {},
+    style: {
+      setProperty() {},
+      removeProperty() {},
+    },
+    children: [],
+    parentNode: null,
+    editHistory: { composing: false, commit() {}, reset() {} },
+    get className() { return [...classes].join(" "); },
+    set className(val) {
+      classes.clear();
+      for (const token of String(val || "").split(/\s+/).filter(Boolean)) classes.add(token);
+    },
+    classList: {
+      add(...names) { for (const n of names) if (n) classes.add(n); },
+      remove(...names) { for (const n of names) classes.delete(n); },
+      toggle(name, force) {
+        if (force === undefined) {
+          if (classes.has(name)) { classes.delete(name); return false; }
+          classes.add(name); return true;
+        }
+        if (force) classes.add(name);
+        else classes.delete(name);
+        return Boolean(force);
+      },
+      contains(name) { return classes.has(name); },
+    },
+    get textContent() {
+      return this._text + this.children.map(c => (typeof c === "string" ? c : c?.textContent || "")).join("");
+    },
+    set textContent(val) {
+      this._text = String(val ?? "");
+      this.children = [];
+    },
+    _text: String(text ?? ""),
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    dispatchEvent(event) {
+      for (const fn of [...(listeners.get(event?.type) || [])]) fn(event);
+      return true;
+    },
+    append(...items) {
+      for (const item of items) {
+        if (item && typeof item === "object") item.parentNode = this;
+        this.children.push(item);
+      }
+    },
+    prepend(...items) {
+      for (const item of items) if (item && typeof item === "object") item.parentNode = this;
+      this.children.unshift(...items);
+    },
+    before() {},
+    after() {},
+    replaceChildren(...items) {
+      this._text = "";
+      this.children = [];
+      this.append(...items);
+    },
+    remove() { this.isConnected = false; },
+    focus() {},
+    blur() {},
+    closest() { return null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    contains(target) { return target === this || this.children.includes(target); },
+    getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; },
+    setRangeText(replacement, start = 0, end = this.value.length) {
+      this.value = this.value.slice(0, start) + replacement + this.value.slice(end);
+    },
+  };
+  return node;
+}
+
+const MOCK_PROSEMIRROR_PROMPT = {
+  buildDocFromParts: () => null,
+  buildPlainTextSlice: () => null,
+  clampInlinePos: pos => pos,
+  createFileMentionChipElement: () => createMiniDomElement("span"),
+  createInlineQuoteChipElement: () => createMiniDomElement("span"),
+  createSkillChipElement: () => createMiniDomElement("span"),
+  destroyProseMirrorPrompt: () => {},
+  docToPlainText: () => "",
+  docTokenPlacements: () => [],
+  extractStateFromDoc: () => ({ skills: [], fileMentions: [], inlineQuotes: [], hasGoal: false, scheduledAtMs: null }),
+  getPromptPmView: () => null,
+  insertPmFileMentionAtCaret: () => false,
+  insertPmFileMentionAtRange: () => false,
+  insertPmGoalAtSlash: () => false,
+  insertPmInlineQuoteAtCaret: () => false,
+  insertPmInlineQuoteAtRange: () => false,
+  insertPmSkillAtSlash: () => false,
+  mountProseMirrorPrompt: () => null,
+  pastePmCodexSkills: () => false,
+  pastePmInlineMentions: () => false,
+  plainOffsetToPmPos: offset => offset,
+  pmFileMentionNodeKey: () => "",
+  pmInlineQuoteNodeKey: () => "",
+  pmPosToPlainOffset: pos => pos,
+  pmSkillNodeKey: () => "",
+  pmTokensBeforePos: () => [],
+  readPmSlashSnapshot: () => null,
+  removePmInlineQuoteById: () => false,
+  resolvePmDocRange: () => null,
+  serializePmRangeForClipboard: () => "",
+  syncDomSelectionToView: () => {},
+  syncPmSkillMentions: () => {},
+  syncPromptEmptyClasses: () => {},
+};
+
+// 构造真实 ESM 会话输入区（createSessionComposer）测试夹具，完整运行 updateComposer 与 handlePromptKeydown。
+async function withSessionComposerHarness({
+  backend = "codex",
+  goalAllowed = true,
+  editingQueued = null,
+  selectedGoal = null,
+  selectedSkills = [],
+  quotedReferences = [],
+  text = "",
+  queueHasOriginalImages = false,
+  queueImageEditingSupported = false,
+  goalReasonValue = "",
+  fastWriting = false,
+  sendMessage = null,
+} = {}, fn) {
+  const notices = [];
+  let capturedOnKeydown = null;
+  const miniDoc = {
+    hidden: false,
+    body: createMiniDomElement("body"),
+    documentElement: createMiniDomElement("html"),
+    activeElement: null,
+    createElement: tag => createMiniDomElement(tag),
+    createTextNode: txt => ({ nodeType: 3, textContent: String(txt ?? "") }),
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const miniWin = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  };
+
+  let currentBackend = backend;
+  let currentGoalAllowed = goalAllowed;
+  let currentEditingQueued = editingQueued;
+  let currentQueueHasOriginalImages = queueHasOriginalImages;
+  let currentQueueImageEditingSupported = queueImageEditingSupported;
+  let currentGoalReasonValue = goalReasonValue;
+  let currentFastWriting = fastWriting;
+
+  return withHarnessMocks(
+    {
+      "attachments.js": {
+        LONG_PASTE_TEXT_THRESHOLD: 10000,
+        createComposerAttachmentsController: () => ({
+          root: createMiniDomElement("div", "composer-attachments"),
+          hasAttachments: () => false,
+          isLoading: () => false,
+          snapshot: () => [],
+          imagesPayload: () => [],
+          localInputsPayload: () => [],
+          isConvertingStagedImages: () => false,
+          stagedImageConversionNote: () => "",
+          canInlineStagedImages: () => false,
+          inlineStagedImages: async () => {},
+          setDisabled() {},
+          clear() {},
+          dispose() {},
+          handleLocalPasteShortcut() {},
+          handleLocalPaste: () => false,
+          handleImagePaste: () => false,
+          shouldFoldPastedText: () => false,
+          foldPastedTextToAttachment: async () => false,
+        }),
+      },
+      "background-tasks.js": { normalizeBackgroundTasks: () => [] },
+      "channels.js": { prepareRemoteTunnelAccess: async () => {} },
+      "display-labels.js": { formatReasoningEffortLabel: v => String(v || ""), effortLabels: {} },
+      "permissions.js": { permissionOptions: () => [] },
+      "platform.js": { isAndroidContainer: () => false },
+      "session-files.js": { createWorkspaceBranch: async () => {} },
+      "core/actions.js": { loadModels: async () => {} },
+      "core/overlay-coordinator.js": { registerOverlay: () => () => {} },
+      "core/pane-registry.js": {
+        canMainPaneTakeFocus: () => false,
+        canPaneTakeFocus: () => false,
+        conversationPaneFromNode: () => null,
+        getFocusedConversationPane: () => null,
+        getMainPaneComposer: () => null,
+        getMainPaneRef: () => null,
+        readMainComposerState: () => ({}),
+        readMainSessionState: () => ({ selectedId: "t-1", thread: { id: "t-1", backend: currentBackend }, creating: false }),
+        setFocusedConversationPane: () => {},
+      },
+      "core/state.js": {
+        connected: true,
+        pageLeaving: false,
+        session: { device: { id: "dev-1" }, capabilities: { quotedReferences: true } },
+        sidebar: { projects: [] },
+      },
+      "core/util.js": { randomId: () => "rand-comp" },
+      "ui/button.js": {
+        createButton: (opts = {}) => {
+          const btn = createMiniDomElement("button", opts.className || "", opts.label || "");
+          btn.disabled = Boolean(opts.disabled);
+          btn.title = opts.title || "";
+          return btn;
+        },
+      },
+      "ui/clipboard.js": {
+        copyRichContent: async () => {},
+        copyText: async () => {},
+        serializeRichSkillSelection: () => "",
+      },
+      "ui/dom.js": {
+        button: (cls = "", text = "") => createMiniDomElement("button", cls, text),
+        element: (tag, cls = "", text = "") => createMiniDomElement(tag, cls, text),
+      },
+      "ui/icons.js": {
+        icon: () => createMiniDomElement("span"),
+        promptOptimizationIcon: () => createMiniDomElement("span"),
+      },
+      "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err }) },
+      "ui/popup.js": { activePopup: null, closePopup: () => {} },
+      "ui/select.js": {
+        selectControl: () => ({ root: createMiniDomElement("div"), select: createMiniDomElement("select") }),
+        setSelectValue: () => {},
+      },
+      "ui/tooltip.js": {
+        composerTooltips: { update() {}, reposition() {} },
+        installComposerTooltips: () => ({ update() {}, reposition() {} }),
+        setComposerTooltips: () => {},
+      },
+      "features/approval-deck.js": {
+        cancelQuestionAutoAdvance: () => {},
+        closeApprovalDeckOverlays: () => {},
+        expandComposerForApprovalEditing: () => {},
+        getApprovalPanelMode: () => "card",
+        hasActiveApprovalRequests: () => false,
+        resetApprovalPanelState: () => {},
+        setApprovalPanelMode: () => {},
+      },
+      "features/conversation/compaction.js": {
+        compactionInProgress: () => false,
+        compactionLocked: () => false,
+        compactionQueueSendReason: () => "",
+        currentCompaction: () => null,
+      },
+      "features/conversation/receipt-context.js": {
+        receiptActivityForPayload: () => null,
+        receiptActivityForThread: () => null,
+      },
+      "features/conversation/session-model.js": {
+        isSessionMissing: () => false,
+        resolveSessionComposerMode: () => "idle",
+      },
+      "features/goal/state.js": {
+        antigravityUnsupportedGoalControl: () => "",
+        goalComposerPlaceholder: "描述目标…",
+        setSelectedGoal: () => {},
+      },
+      "features/main-navigation.js": { isElvesClient: () => false },
+      "features/messages/media-state.js": { openImagePreview: () => {} },
+      "features/messages/message-edit.js": {
+        editingMessage: null,
+        queuedEditSubmittingAction: () => "",
+      },
+      "features/queue/queued-edit.js": {
+        maybeEditLastQueuedMessageFromKeydown: () => false,
+        undoQueuedMessageEdit: async () => {},
+      },
+      "features/queue/state.js": {
+        editingQueuedMessage: null,
+        getPaneEditingQueuedMessage: () => currentEditingQueued,
+        setPaneEditingQueuedMessage: () => {},
+      },
+      "features/session/action-capabilities.js": {
+        antigravityCommandSupported: () => currentGoalAllowed,
+        claudeCommandSupported: () => currentGoalAllowed,
+      },
+      "features/session/capabilities.js": {
+        activeBackend: () => currentBackend,
+        backendCapability: () => true,
+        backendConnected: () => true,
+        claudeNativeQueue: () => true,
+        conversationBackend: () => currentBackend,
+        privateInputScope: () => "scope-1",
+        queueCapability: name => (name === "queuedImageEditing" ? currentQueueImageEditingSupported : true),
+        threadReadOnly: () => false,
+        threadReadOnlyMessage: () => "",
+      },
+      "features/session/connection-state.js": {
+        recordRuntimeDiagnostic: () => {},
+        stream: { readyState: 1 },
+      },
+      "features/session/instances.js": {
+        activeInstanceId: () => `${currentBackend}:local`,
+        conversationInstanceId: () => `${currentBackend}:local`,
+        newChatBackendOptions: () => [],
+        sessionInstanceEnabled: () => true,
+        threadInstanceConfirmed: () => true,
+      },
+      "features/session/related-state.js": { relatedSessionView: null },
+      "features/session/related.js": { sideThreadExpired: () => false },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
+      "features/shell-state.js": { sessionMenu: null, sessionTools: null },
+      "features/sidebar/deletion-state.js": { threadDeletionLocked: () => false },
+      "features/composer/claude-usage.js": { mountClaudeUsage: () => ({ update() {}, dispose() {} }) },
+      "features/composer/composer.js": {
+        mountComposerScroll: () => ({ dispose() {} }),
+        syncComposerMetrics: () => {},
+      },
+      "features/settings/shared-state.js": {
+        sharedSettingsState: { settings: { sendShortcut: "enter", sessionSendMode: "queue" } },
+        subscribeSharedSettings: () => () => {},
+      },
+      "features/composer/creation-state.js": {
+        creationInstanceId: "codex:local",
+        creationProject: "",
+      },
+      "features/composer/drafts.js": { newDraftKey: () => "$new" },
+      "features/composer/metrics.js": {
+        mountContextUsageFor: () => {},
+        resetComposerMetrics: () => {},
+        updateContextUsageFor: () => {},
+      },
+      "features/composer/model-catalog.js": {
+        claudePendingSetting: () => null,
+        modelForId: () => null,
+        readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: 1, retryAt: 0, error: null, promise: null }),
+      },
+      "features/composer/model-choice.js": {
+        currentEffort: () => "",
+        currentModelId: () => "gpt-5",
+      },
+      "features/composer/new-chat.js": {
+        changeCreationBackend: () => {},
+        changeCreationProject: () => {},
+      },
+      "features/composer/options-state.js": {
+        defaultModelEffort: () => "",
+        modelDefaults: {},
+        modelLoadError: null,
+        models: [],
+        modelsLoadedAt: 1,
+        modelsPromise: null,
+      },
+      "features/composer/permissions.js": {
+        changeComposerPermissions: async () => {},
+        loadInstancePermissionCatalog: async () => {},
+      },
+      "features/composer/prompt-edit-history.js": {
+        configurePromptEditor: (_prompt, opts) => {
+          capturedOnKeydown = opts?.pmHooks?.onKeydown || null;
+        },
+      },
+      "features/composer/prosemirror-prompt.js": MOCK_PROSEMIRROR_PROMPT,
+      "features/composer/scheduled-state.js": {
+        scheduledTimeLabel: () => "",
+        setSelectedScheduledAt: () => {},
+      },
+      "features/composer/send-state.js": {
+        composerDiagnosticState: "",
+        queuedEditHasOriginalImages: () => currentQueueHasOriginalImages,
+        sendSyncSatisfied: () => true,
+        setComposerDiagnosticState: () => {},
+      },
+      "features/composer/skill-catalog.js": {
+        catalogNeedsRefresh: () => false,
+        globalSkillChoices: () => [],
+        setSelectedSkills: () => {},
+        skillCatalogs: new Map(),
+        skillChoices: () => [],
+      },
+      "features/composer/warm.js": { warmSessionOnInput: () => {} },
+      "features/quotes/render.js": {
+        openQuotePreviewPopover: () => {},
+        renderComposerQuotesBar: () => {},
+      },
+      "features/quotes/toolbar.js": { syncMobileQuoteDock: () => {} },
+      "features/composer/session-aux-controller.js": {
+        createSessionAuxController: () => ({
+          getScheduleDialog: () => null,
+          openSchedulePicker: () => {},
+          isScheduledLoaded: () => true,
+          loadScheduledMessages: async () => {},
+          renderQueueArea: () => {},
+          onQueueSnapshotApplied: () => null,
+          renderScheduledArea: () => {},
+          renderGoalStatus: () => {},
+          stopGoalLiveTimer: () => {},
+          renderPendingArea: () => {},
+          renderApprovals: () => {},
+          fitApprovalArea: () => {},
+          syncMetricsPolling: () => {},
+          resetMetrics: () => {},
+          cancelOwnedQueueDrag: () => {},
+          invalidateApprovalSignature: () => {},
+          onRebind: () => {},
+          dispose: () => {},
+        }),
+      },
+      "features/composer/session-menu-controller.js": {
+        createSessionMenuController: () => ({
+          handleSlashKeydown: () => false,
+          handleAtKeydown: () => false,
+          closeSkillMenu: () => {},
+          closeFileMentionMenu: () => {},
+          closeModelMenu: () => {},
+          closeMenus: () => {},
+          closeOwnedOverlays: () => {},
+          refitMenus: () => {},
+          syncAddMenuOptions: () => {},
+          syncSkillMentionsFromCatalog: () => {},
+          updateSkillMenu: () => {},
+          updateFileMentionMenu: () => {},
+          onModelsUpdated: () => {},
+          onSkillsUpdated: () => {},
+          resetSlashSuppression: () => {},
+          resetAtSuppression: () => {},
+          cancelComposedSlashSelection: () => {},
+          cancelComposedAtSelection: () => {},
+          finishComposedSlashSelection: () => false,
+          finishComposedAtSelection: () => false,
+          dispose: () => {},
+        }),
+      },
+      "features/composer/session-send-controller.js": {
+        createSessionSendController: () => ({
+          goalComposerReason: () => currentGoalReasonValue,
+          isFastWriting: () => currentFastWriting,
+          hasPendingReceipt: () => false,
+          currentPendingReceipt: () => null,
+          isReceiptSending: () => false,
+          syncOwnershipButtons: () => {},
+          updateFastButton: () => {},
+          updateOptimizationButton: () => {},
+          retryOwnership: async () => {},
+          releaseOwnership: async () => {},
+          triggerCompaction: async () => {},
+          draftSnapshot: () => ({}),
+          rememberDraft: () => {},
+          restoreDraft: () => {},
+          clearSubmittedInput: () => {},
+          restoreDraftFromRecovery: () => {},
+          cancelPendingOptimization: () => {},
+          activateOptimization: () => {},
+          canRetryFailedTurn: () => false,
+          isRetryingTurn: () => false,
+          retryFailedTurn: async () => {},
+          sendMessage: async () => {},
+          stopGeneration: async () => {},
+          onRebind: () => {},
+          dispose: () => {},
+        }),
+      },
+    },
+    async loader => {
+      // 真实加载 composer-rules.js、prompt-editor.js 与 session-composer.js，完整覆盖真实逻辑与跨模块协作。
+      const { createSessionComposer } = await loader.importModule("features/composer/session-composer.js");
+      let sendCalls = 0;
+      const pane = {
+        primaryMain: true,
+        paneId: "main-pane",
+        threadId: "t-1",
+        bindingEpoch: 1,
+        visible: true,
+        root: createMiniDomElement("div"),
+        capabilities: { queuedEdit: true, allowEdit: true, fixedThread: !currentGoalAllowed },
+        state: {
+          creating: false,
+          thread: { id: "t-1", backend: currentBackend, status: { type: "idle" } },
+          turns: new Map(),
+        },
+        getOwnerScope: () => "scope-1",
+        isActiveThread: () => false,
+        syncTabState: () => {},
+        sendMessage: () => {
+          sendCalls += 1;
+          return sendMessage?.();
+        },
+      };
+      const composer = createSessionComposer(
+        pane,
+        { queuedEdit: true, allowEdit: true, fixedThread: !currentGoalAllowed },
+        { deferInitialUpdate: true }
+      );
+      composer.refs.prompt.value = text;
+      composer.state.selectedGoal = selectedGoal;
+      composer.state.selectedSkills = selectedSkills;
+      composer.state.quotedReferences = quotedReferences;
+      composer.updateComposer();
+      try {
+        return await fn({
+          composer,
+          pane,
+          notices,
+          get sendCalls() { return sendCalls; },
+          resetSendCalls() { sendCalls = 0; },
+          triggerKeydown(event) {
+            assert.equal(typeof capturedOnKeydown, "function", "createSessionComposer 必须经 configurePromptEditor 注册 onKeydown");
+            return capturedOnKeydown(null, event);
+          },
+          setConfig(next) {
+            if ("backend" in next) { currentBackend = next.backend; pane.state.thread.backend = next.backend; }
+            if ("goalAllowed" in next) currentGoalAllowed = next.goalAllowed;
+            if ("editingQueued" in next) currentEditingQueued = next.editingQueued;
+            if ("queueHasOriginalImages" in next) currentQueueHasOriginalImages = next.queueHasOriginalImages;
+            if ("queueImageEditingSupported" in next) currentQueueImageEditingSupported = next.queueImageEditingSupported;
+            if ("goalReasonValue" in next) currentGoalReasonValue = next.goalReasonValue;
+            if ("fastWriting" in next) currentFastWriting = next.fastWriting;
+          },
+        });
+      } finally {
+        composer.dispose();
+      }
+    },
+    {
+      globals: {
+        document: miniDoc,
+        window: miniWin,
+        matchMedia: miniWin.matchMedia,
+        getComputedStyle: () => ({
+          lineHeight: "20px",
+          paddingTop: "0px",
+          paddingBottom: "0px",
+          borderTopWidth: "0px",
+          borderBottomWidth: "0px",
+          minHeight: "20px",
+          maxHeight: "200px",
+        }),
+        requestAnimationFrame: fnCb => { fnCb(); return 1; },
+        cancelAnimationFrame: () => {},
+      },
+    }
+  );
+}
+
 test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & antigravityUnsupportedGoalControl 显式 backend 隔离", async () => {
-  // 1) queueMessageDisplayPrompt：在纯 Node 沙箱复用真实源码函数，验证 Codex `$skill` + 引用与 Claude/AGY `/skill` + 引用均保留技能名
-  const [promptEditorSrc, queueStateSrc, goalStateSrc] = await Promise.all([
-    readFile(path.join(assetRoot, "features/composer/prompt-editor.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/queue/state.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/goal/state.js"), "utf8")
-  ]);
-  const extractFn = (src, startMarker, endMarker) => {
-    const start = src.indexOf(startMarker);
-    assert.ok(start >= 0, `未找到源码片段起点: ${startMarker}`);
-    const end = src.indexOf(endMarker, start);
-    assert.ok(end > start, `未找到源码片段终点: ${endMarker}`);
-    return src.slice(start, end).replace(/\bexport\s+/g, "");
-  };
+  // 1) queueMessageDisplayPrompt：经原生 ESM 加载真实 prompt-editor.js 与 queue/state.js，验证 Codex `$skill` + 引用与 Claude/AGY `/skill` + 引用均保留技能名
+  await withHarnessMocks(
+    {
+      "platform.js": { performAndroidHapticFeedback: () => {}, isAndroidContainer: () => false },
+      "sha256.js": { sha256Hex: async () => "0" },
+      "ui/clipboard.js": { serializeRichSkillSelection: () => "" },
+      "core/pane-registry.js": {
+        canMainPaneTakeFocus: () => false,
+        conversationPaneFromNode: () => null,
+        getFocusedConversationPane: () => null,
+        getMainConversationPane: () => null,
+        getMainPaneComposer: () => null,
+        getMainPaneRef: () => null,
+        readMainComposerState: () => ({}),
+        readMainSessionState: () => ({}),
+      },
+      "core/state.js": { pageLeaving: false, session: null },
+      "features/main-navigation.js": { isElvesClient: () => false },
+      "features/approval-deck.js": { expandComposerForApprovalEditing: () => {} },
+      "features/composer/prosemirror-prompt.js": MOCK_PROSEMIRROR_PROMPT,
+      "features/composer/skill-catalog.js": { setSelectedSkills: () => {} },
+      "features/goal/state.js": { setSelectedGoal: () => {} },
+      "features/composer/scheduled-state.js": { setSelectedScheduledAt: () => {} },
+      "features/session/capabilities.js": { privateInputScope: () => "scope-1" },
+      "features/conversation/pending-state.js": {
+        validQueuedImageSources: () => true,
+        validSkillSelection: () => true,
+      },
+    },
+    async loader => {
+      const { queueMessageDisplayPrompt } = await loader.importModule("features/queue/state.js");
 
-  const queueCtx = vm.createContext({
-    commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
-      : String(p).startsWith("antigravity-skill:") ? "antigravity" : "")
-  });
-  vm.runInContext(
-    extractFn(promptEditorSrc, "export function composerPrompt(", "\nexport function resizeEditorInput(")
-    + "\n"
-    + extractFn(queueStateSrc, "export function queueMessageText(", "\n// 参考 Codex App 支持连续切换编辑多条排队消息"),
-    queueCtx
-  );
+      const codexQueued = {
+        text: "> [AI] 日志\n\n$fai-ops 排查报错",
+        context: {
+          quotes: [{ id: "q1", kind: "message", text: "日志" }],
+          composerDraft: {
+            text: "排查报错",
+            skills: [{ name: "fai-ops", path: "/home/u/.codex/skills/fai-ops/SKILL.md", _offset: 0 }]
+          }
+        }
+      };
+      assert.equal(
+        queueMessageDisplayPrompt(codexQueued),
+        "$fai-ops 排查报错",
+        "Codex 队列项带引用展示必须经 composerPrompt 保留 $skill 名称"
+      );
 
-  const codexQueued = {
-    text: "> [AI] 日志\n\n$fai-ops 排查报错",
-    context: {
-      quotes: [{ id: "q1", kind: "message", text: "日志" }],
-      composerDraft: {
-        text: "排查报错",
-        skills: [{ name: "fai-ops", path: "/home/u/.codex/skills/fai-ops/SKILL.md", _offset: 0 }]
-      }
+      const claudeQueued = {
+        text: "/fai-ops 排查报错\n\n> [AI] 日志",
+        context: {
+          quotes: [{ id: "q1", kind: "message", text: "日志" }],
+          composerDraft: {
+            text: "排查报错",
+            skills: [{ name: "fai-ops", command: "fai-ops", backend: "claude", path: "claude-skill:fai-ops", _offset: 0 }]
+          }
+        }
+      };
+      assert.equal(
+        queueMessageDisplayPrompt(claudeQueued),
+        "/fai-ops 排查报错",
+        "Claude 队列项带引用展示必须保留 /skill 名称"
+      );
+
+      const agyQueued = {
+        text: "/root-cause-analysis 定位超时\n\n> [AI] 超时栈",
+        context: {
+          quotes: [{ id: "q1", kind: "message", text: "超时栈" }],
+          composerDraft: {
+            text: "定位超时",
+            skills: [{ name: "root-cause-analysis", command: "root-cause-analysis", backend: "antigravity", path: "antigravity-skill:root-cause-analysis", _offset: 0 }]
+          }
+        }
+      };
+      assert.equal(
+        queueMessageDisplayPrompt(agyQueued),
+        "/root-cause-analysis 定位超时",
+        "Antigravity 队列项带引用展示必须保留 /skill 名称"
+      );
     }
-  };
-  assert.equal(
-    queueCtx.queueMessageDisplayPrompt(codexQueued),
-    "$fai-ops 排查报错",
-    "Codex 队列项带引用展示必须经 composerPrompt 保留 $skill 名称"
   );
 
-  const claudeQueued = {
-    text: "/fai-ops 排查报错\n\n> [AI] 日志",
-    context: {
-      quotes: [{ id: "q1", kind: "message", text: "日志" }],
-      composerDraft: {
-        text: "排查报错",
-        skills: [{ name: "fai-ops", command: "fai-ops", backend: "claude", path: "claude-skill:fai-ops", _offset: 0 }]
-      }
-    }
-  };
-  assert.equal(
-    queueCtx.queueMessageDisplayPrompt(claudeQueued),
-    "/fai-ops 排查报错",
-    "Claude 队列项带引用展示必须保留 /skill 名称"
-  );
-
-  const agyQueued = {
-    text: "/root-cause-analysis 定位超时\n\n> [AI] 超时栈",
-    context: {
-      quotes: [{ id: "q1", kind: "message", text: "超时栈" }],
-      composerDraft: {
-        text: "定位超时",
-        skills: [{ name: "root-cause-analysis", command: "root-cause-analysis", backend: "antigravity", path: "antigravity-skill:root-cause-analysis", _offset: 0 }]
-      }
-    }
-  };
-  assert.equal(
-    queueCtx.queueMessageDisplayPrompt(agyQueued),
-    "/root-cause-analysis 定位超时",
-    "Antigravity 队列项带引用展示必须保留 /skill 名称"
-  );
-
-  // 2) antigravityUnsupportedGoalControl：显式传入 backend 时严格隔离主面板 isAntigravity()
+  // 2) antigravityUnsupportedGoalControl：经原生 ESM 加载真实 features/goal/state.js，验证显式传入 backend 时严格隔离主面板 isAntigravity()
   let mainPanelIsAgy = true;
-  const goalCtx = vm.createContext({
-    isAntigravity: () => mainPanelIsAgy
-  });
-  vm.runInContext(
-    extractFn(goalStateSrc, "const antigravityGoalControlHint =", "\nlet goalEditorBaseViewport ="),
-    goalCtx
+  await withHarnessMocks(
+    {
+      "ui/dom.js": { $: () => null },
+      "ui/notice.js": { notice: () => {} },
+      "format.js": {
+        formatDuration: () => "",
+        formatExactTokenCount: () => "",
+        formatTokenCount: () => "",
+      },
+      "core/pane-registry.js": {
+        getMainPaneComposer: () => null,
+        isWorkspaceVisible: () => true,
+        readMainSessionState: () => ({}),
+      },
+      "core/state.js": { connected: true, pageLeaving: false, session: null },
+      "features/composer/composer-rules.js": {
+        SLASH_COMMAND_ALIASES: new Map(),
+        scoreSlashCandidate: () => 0,
+      },
+      "features/session/capabilities.js": {
+        backendConnected: () => true,
+        isAntigravity: () => mainPanelIsAgy,
+      },
+    },
+    async loader => {
+      const { antigravityUnsupportedGoalControl } = await loader.importModule("features/goal/state.js");
+      // 主面板是 Antigravity 时，侧边 Codex/Claude 会话传入显式 backend 不得被误拦
+      assert.equal(antigravityUnsupportedGoalControl("/goal clear", { backend: "codex" }), "", "主面板为 AGY 时显式 backend=codex 不得误拦 /goal clear");
+      assert.equal(antigravityUnsupportedGoalControl("/goal pause", { backend: "claude" }), "", "主面板为 AGY 时显式 backend=claude 不得误拦 /goal pause");
+      assert.ok(antigravityUnsupportedGoalControl("/goal clear", { backend: "antigravity" }), "显式 backend=antigravity 必须拦截 /goal clear");
+      // 主面板是 Codex 时，侧边 Antigravity 会话传入显式 backend 必须照常拦截
+      mainPanelIsAgy = false;
+      assert.equal(antigravityUnsupportedGoalControl("/goal clear"), "", "未传 backend 且主面板非 AGY 时不拦截");
+      assert.ok(antigravityUnsupportedGoalControl("/goal clear", { backend: "antigravity" }), "主面板为 Codex 时显式 backend=antigravity 仍必须拦截 /goal clear");
+      assert.ok(antigravityUnsupportedGoalControl("pause", { goalMode: true, backend: "antigravity" }), "主面板为 Codex 时显式 backend=antigravity + goalMode 必须拦截 pause");
+      assert.equal(antigravityUnsupportedGoalControl("/goal 修好测试", { backend: "antigravity" }), "", "合法 AGY /goal 目标正文应放行");
+    },
+    {
+      globals: {
+        window: { visualViewport: null, addEventListener() {}, removeEventListener() {} },
+        document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+      },
+    }
   );
-  // 主面板是 Antigravity 时，侧边 Codex/Claude 会话传入显式 backend 不得被误拦
-  assert.equal(goalCtx.antigravityUnsupportedGoalControl("/goal clear", { backend: "codex" }), "", "主面板为 AGY 时显式 backend=codex 不得误拦 /goal clear");
-  assert.equal(goalCtx.antigravityUnsupportedGoalControl("/goal pause", { backend: "claude" }), "", "主面板为 AGY 时显式 backend=claude 不得误拦 /goal pause");
-  assert.ok(goalCtx.antigravityUnsupportedGoalControl("/goal clear", { backend: "antigravity" }), "显式 backend=antigravity 必须拦截 /goal clear");
-  // 主面板是 Codex 时，侧边 Antigravity 会话传入显式 backend 必须照常拦截
-  mainPanelIsAgy = false;
-  assert.equal(goalCtx.antigravityUnsupportedGoalControl("/goal clear"), "", "未传 backend 且主面板非 AGY 时不拦截");
-  assert.ok(goalCtx.antigravityUnsupportedGoalControl("/goal clear", { backend: "antigravity" }), "主面板为 Codex 时显式 backend=antigravity 仍必须拦截 /goal clear");
-  assert.ok(goalCtx.antigravityUnsupportedGoalControl("pause", { goalMode: true, backend: "antigravity" }), "主面板为 Codex 时显式 backend=antigravity + goalMode 必须拦截 pause");
-  assert.equal(goalCtx.antigravityUnsupportedGoalControl("/goal 修好测试", { backend: "antigravity" }), "", "合法 AGY /goal 目标正文应放行");
 });
 
 test("[OPT-011 布局契约] 方案 B：图片/文件附件在引用胶囊上方，去除内部分隔线", async () => {
@@ -340,81 +941,124 @@ test("[OPT-011 布局契约] 方案 B：图片/文件附件在引用胶囊上方
 });
 
 test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /gooal 口径、引用冲突优先展示与 handlePromptKeydown 快捷键分工", async () => {
-  const [composerSrc, sendCtrlSrc, queuedEditSrc, rulesSrc, promptEditorSrc] = await Promise.all([
-    readFile(path.join(assetRoot, "features/composer/session-composer.js"), "utf8"),
+  const [sendCtrlSrc, queuedEditSrc] = await Promise.all([
     readFile(path.join(assetRoot, "features/composer/session-send-controller.js"), "utf8"),
     readFile(path.join(assetRoot, "features/queue/queued-edit.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/composer/composer-rules.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/composer/prompt-editor.js"), "utf8")
   ]);
-  const extractRange = (src, startMarker, endMarker) => {
-    const start = src.indexOf(startMarker);
-    assert.ok(start >= 0, `未找到源码起点: ${startMarker}`);
-    const end = src.indexOf(endMarker, start);
-    assert.ok(end > start, `未找到源码终点: ${endMarker}`);
-    return src.slice(start, end);
-  };
-
-  // 1) 用户要求（2026-12-09）：排队消息取回后即为普通草稿，发送统一走普通发送路径；
-  //    合并前若当前草稿已开启目标模式且待取回排队消息含引用，须提前拦截并保留原排队项，不静默丢弃引用也不误删队列。
-  const composerPromptFn = extractRange(
-    promptEditorSrc,
-    "export function composerPrompt(",
-    "\nexport function resizeEditorInput("
-  ).replace(/\bexport\s+/g, "");
-  const queuedEditHelpers = [
-    extractRange(queuedEditSrc, "const MAX_ORDINARY_IMAGES =", "\nfunction applyRemovedQueueSnapshot("),
-    extractRange(queuedEditSrc, "export function restoreUnfinishedQueuedMessageEdit(", "\n// 用户要求（2026-12-09）：点击"),
-    extractRange(queuedEditSrc, "export async function submitQueuedMessageEdit(", "\n// 空输入框按上方向键")
-  ].join("\n").replace(/\bexport\s+/g, "");
-  const qeCtx = vm.createContext({
-    Set, Array, Object, Number, String, Math, JSON, Promise,
-    MAX_FILE_MENTIONS: 32, MAX_INLINE_QUOTES: 10, MAX_QUOTES: 5,
-    isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder",
-    inputDraftEmpty: draft => !draft?.text && !(draft?.skills?.length) && !(draft?.attachments?.length) && !(draft?.quotes?.length),
-    commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
-      : String(p).startsWith("antigravity-skill:") ? "antigravity" : "")
-  });
-  vm.runInContext(`${composerPromptFn}\n${queuedEditHelpers}`, qeCtx);
-  assert.equal(await qeCtx.submitQueuedMessageEdit(), false, "已取消受限排队编辑态，发送统一走普通发送路径");
-  assert.equal(qeCtx.restoreUnfinishedQueuedMessageEdit(), false, "不再跨端自动拉回服务端未提交排队编辑事务");
 
   const sampleQuote = [{ id: "q1", kind: "message", text: "参考上下文" }];
-  const mergedWithLeadingSpace = qeCtx.mergeOrdinaryDrafts(
-    { text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null },
+
+  // 1) 用户要求（2026-12-09）：排队消息取回后即为普通草稿，发送统一走普通发送路径；
+  //    经原生 ESM 加载真实 queued-edit.js 与 prompt-editor.js 验证 mergeOrdinaryDrafts、submitQueuedMessageEdit 与 restoreUnfinishedQueuedMessageEdit。
+  await withHarnessMocks(
     {
-      text: "  /goal 说明",
-      skills: [{ name: "fai-ops", path: "/repo/skills/fai-ops/SKILL.md", _offset: 2 }],
-      quotes: sampleQuote
+      "attachments.js": { attachmentsFromQueuedMessage: () => [] },
+      "local-inputs.js": { isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder" },
+      "platform.js": { isAndroidContainer: () => false },
+      "ui/clipboard.js": { serializeRichSkillSelection: () => "" },
+      "ui/notice.js": { notice: () => {} },
+      "ui/popup.js": { closePopup: () => {} },
+      "core/actions.js": { closeComposerMenus: () => {}, mutate: async fn => fn(), updateComposer: () => {} },
+      "core/pane-registry.js": {
+        canMainPaneTakeFocus: () => false,
+        conversationPaneFromNode: () => null,
+        getFocusedConversationPane: () => null,
+        getConversationPanesForThread: () => [],
+        getMainConversationPane: () => null,
+        getMainPaneAttachments: () => null,
+        getMainPaneComposer: () => null,
+        getMainPaneRef: () => null,
+        readMainComposerState: () => ({}),
+        readMainSessionState: () => ({}),
+      },
+      "core/state.js": { busy: false, connected: true, pageLeaving: false, session: null, stopping: false },
+      "features/main-navigation.js": { isElvesClient: () => false },
+      "features/approval-deck.js": { expandComposerForApprovalEditing: () => {} },
+      "features/composer/prosemirror-prompt.js": MOCK_PROSEMIRROR_PROMPT,
+      "features/composer/skill-catalog.js": { setSelectedSkills: () => {} },
+      "features/goal/state.js": { setSelectedGoal: () => {} },
+      "features/composer/scheduled-state.js": { setSelectedScheduledAt: () => {} },
+      "features/conversation/receipt-context.js": {
+        beginReceiptActivity: () => {},
+        captureReceiptOwner: () => null,
+        receiptActivityForThread: () => null,
+      },
+      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
+      "features/composer/draft-restore.js": { restoreDraft: () => {} },
+      "features/composer/input-content.js": { queuedMessageInputDraft: () => ({}) },
+      "features/composer/drafts.js": {
+        inputDraftEmpty: draft => !draft?.text && !(draft?.skills?.length) && !(draft?.attachments?.length) && !(draft?.quotes?.length),
+        normalizeQueueInsertBeforeIds: x => x,
+        persistQueuedEditDraft: async () => {},
+        persistQueuedEdits: () => {},
+        recoveryGeneration: 1,
+        snapshotDraft: () => ({}),
+        storeDraft: () => {},
+        storedDraft: () => ({}),
+      },
+      "features/composer/options-state.js": { setSelectedEffort: () => {}, setSelectedModel: () => {} },
+      "features/composer/prompt-optimization-state.js": {
+        cancelPromptOptimizationForScope: () => {},
+        promptOptimizationScopeKey: () => "",
+      },
+      "features/conversation/pending-state.js": { pending: null, reportMutationError: () => {} },
+      "features/messages/message-edit.js": { editingMessage: null },
+      "features/queue/sent-display.js": { confirmedSendDisplayFor: () => null },
+      "features/queue/state.js": {
+        editingQueuedMessage: null,
+        editingQueuedPanesForEdit: () => [],
+        getPaneEditingQueuedMessage: () => null,
+        hasQueuedActionBusyForThread: () => false,
+        queuedActionBusy: () => false,
+        queuedEditById: () => null,
+        queuedEdits: new Map(),
+        setEditingQueuedMessage: () => {},
+        setPaneEditingQueuedMessage: () => {},
+        validQueuedMessageEdit: () => false,
+      },
+      "features/session/capabilities.js": {
+        backendConnected: () => true,
+        privateInputScope: () => "scope-1",
+        threadReadOnly: () => false,
+      },
+      "features/session/instances.js": {
+        activeInstanceId: () => "codex:local",
+        conversationInstanceId: () => "codex:local",
+        sessionInstanceEnabled: () => true,
+      },
+      "features/sidebar/deletion-state.js": { threadDeletionLocked: () => false },
+    },
+    async loader => {
+      const queuedEdit = await loader.importModule("features/queue/queued-edit.js");
+      const promptEditor = await loader.importModule("features/composer/prompt-editor.js");
+
+      assert.equal(await queuedEdit.submitQueuedMessageEdit(), false, "已取消受限排队编辑态，发送统一走普通发送路径");
+      assert.equal(queuedEdit.restoreUnfinishedQueuedMessageEdit(), false, "不再跨端自动拉回服务端未提交排队编辑事务");
+
+      const mergedWithLeadingSpace = queuedEdit.mergeOrdinaryDrafts(
+        { text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null },
+        {
+          text: "  /goal 说明",
+          skills: [{ name: "fai-ops", path: "/repo/skills/fai-ops/SKILL.md", _offset: 2 }],
+          quotes: sampleQuote
+        }
+      );
+      assert.equal(
+        promptEditor.composerPrompt(mergedWithLeadingSpace.text, mergedWithLeadingSpace.skills, false),
+        "$fai-ops /goal 说明",
+        "取回为普通草稿后「前导空白 + Skill 芯片 + /goal + 引用」序列化结果保持一致"
+      );
+      assert.equal(mergedWithLeadingSpace.quotes.length, 1);
+      assert.match(
+        queuedEditSrc,
+        /base\.goalMode && \(mergedQuotes\.length > 0 \|\| incomingMeta\.inlineQuoteCount > 0\)/,
+        "目标模式普通草稿合并含引用的排队消息前必须预检拦截"
+      );
     }
   );
-  assert.equal(
-    qeCtx.composerPrompt(mergedWithLeadingSpace.text, mergedWithLeadingSpace.skills, false),
-    "$fai-ops /goal 说明",
-    "取回为普通草稿后「前导空白 + Skill 芯片 + /goal + 引用」序列化结果保持一致"
-  );
-  assert.equal(mergedWithLeadingSpace.quotes.length, 1);
-  assert.match(queuedEditSrc, /base\.goalMode && \(mergedQuotes\.length > 0 \|\| incomingMeta\.inlineQuoteCount > 0\)/,
-    "目标模式普通草稿合并含引用的排队消息前必须预检拦截");
 
-  // 2) session-composer.js 统一 /gooal 口径与 quoteConflictReason || queueImageNote 优先级
-  const goalRulesSnippet = extractRange(
-    rulesSrc,
-    "export function parseGoalPrefix(",
-    "\nexport function resolveSessionSkillContext("
-  ).replace(/\bexport\s+/g, "");
-  const composerConflictSnippet = extractRange(
-    composerSrc,
-    "    const typedGoal = resolveTypedGoalPrefix(text, {",
-    "\n    const goalReason ="
-  );
-  const attachmentNoteSnippet = extractRange(
-    composerSrc,
-    "    attachmentNote.textContent = unsupportedFiles",
-    "\n    const hasPendingReceipt ="
-  );
-
-  const evalComposerState = ({
+  // 2) 真实加载 session-composer.js，校验统一 /gooal 口径与 quoteConflictReason || queueImageNote 优先级
+  const evalComposerState = async ({
     text = "",
     backend = "codex",
     goalAllowed = true,
@@ -422,103 +1066,88 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
     selectedGoal = null,
     selectedSkills = [],
     quotedReferences = [],
-    queueImageNote = ""
-  }) => {
-    const attachmentNote = { textContent: "", hidden: true };
-    const ctx = vm.createContext({
+    queueHasOriginalImages = false,
+  }) => withSessionComposerHarness(
+    {
       text,
       backend,
       goalAllowed,
       editingQueued,
-      state: { selectedGoal, selectedSkills, quotedReferences },
-      attachments: { hasAttachments: () => false },
-      antigravityUnsupportedGoalControl: () => "",
-      isGoalSlashPrompt,
-      commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
-        : String(p).startsWith("antigravity-skill:") ? "antigravity" : ""),
-      unsupportedFiles: false,
-      adaptingStagedImages: false,
-      unsupportedStagedImages: false,
-      stagedConversionNote: "",
-      unsupportedImages: false,
-      queueImageNote,
-      attachmentNote
-    });
-    return vm.runInContext(
-      `${composerPromptFn}
-       ${goalRulesSnippet}
-       (() => {
-         ${composerConflictSnippet}
-         ${attachmentNoteSnippet}
-         return { typedGoal, goalMode, effectivePrompt, hasGoalSlashConflict, quoteConflictReason, noteText: attachmentNote.textContent, noteHidden: attachmentNote.hidden };
-       })()`,
-      ctx
-    );
-  };
+      selectedGoal,
+      selectedSkills,
+      quotedReferences,
+      queueHasOriginalImages,
+      queueImageEditingSupported: false,
+    },
+    ({ composer }) => ({
+      goalMode: composer.refs.sendBtn.getAttribute("aria-label") === "创建目标",
+      quoteConflictReason: composer.state.quoteConflictReason,
+      blockedBy: composer.state.blockedBy,
+      noteText: composer.refs.attachmentNote.textContent,
+      noteHidden: composer.refs.attachmentNote.hidden,
+    })
+  );
 
   // Codex / Claude 正常允许目标模式：/gooal 触发真实 goalMode -> 拦截
   for (const b of ["codex", "claude"]) {
-    const res = evalComposerState({ text: "/gooal 修好单测", backend: b, goalAllowed: true, quotedReferences: sampleQuote });
+    const res = await evalComposerState({ text: "/gooal 修好单测", backend: b, goalAllowed: true, quotedReferences: sampleQuote });
     assert.equal(res.goalMode, true, `${b} 允许目标模式时 /gooal 应进入 goalMode`);
     assert.match(res.quoteConflictReason, /目标模式暂不支持附带引用/, `${b} 真实 goalMode 必须拦截 /gooal + 引用`);
   }
   // 不支持目标模式的临时侧边（!goalAllowed）：/gooal 不进 typedGoal/goalMode -> 放行；精确 /goal -> 拦截
-  const sideGooal = evalComposerState({ text: "/gooal 修好单测", backend: "codex", goalAllowed: false, quotedReferences: sampleQuote });
-  assert.equal(sideGooal.typedGoal, null, "!goalAllowed 时 resolveTypedGoalPrefix 须收到 backendGoalReady: goalAllowed 返回 null");
-  assert.equal(sideGooal.goalMode, false);
+  const sideGooal = await evalComposerState({ text: "/gooal 修好单测", backend: "codex", goalAllowed: false, quotedReferences: sampleQuote });
+  assert.equal(sideGooal.goalMode, false, "!goalAllowed 时 resolveTypedGoalPrefix 须收到 backendGoalReady: goalAllowed 返回 null");
   assert.equal(sideGooal.quoteConflictReason, "", "非目标模式侧边输入 /gooal + 引用应与后端一致放行");
 
-  const sideExactGoal = evalComposerState({ text: "/goal 修好单测", backend: "codex", goalAllowed: false, quotedReferences: sampleQuote });
+  const sideExactGoal = await evalComposerState({ text: "/goal 修好单测", backend: "codex", goalAllowed: false, quotedReferences: sampleQuote });
   assert.equal(sideExactGoal.goalMode, false);
   assert.match(sideExactGoal.quoteConflictReason, /目标模式暂不支持附带引用/, "非目标模式侧边输入精确 /goal + 引用必须拦截");
 
   // 队列编辑：/gooal 放行；仅 /goal（无后续文本）不得被 typedGoal.end 错切为空导致漏拦；前导空白 + Skill + /goal 放行；阻塞提示优先于 queueImageNote
-  const queuedGooal = evalComposerState({ text: "/gooal 修好单测", backend: "codex", goalAllowed: true, editingQueued: { state: "editing" }, quotedReferences: sampleQuote });
+  const queuedGooal = await evalComposerState({ text: "/gooal 修好单测", backend: "codex", goalAllowed: true, editingQueued: { state: "editing" }, quotedReferences: sampleQuote });
   assert.equal(queuedGooal.goalMode, false);
   assert.equal(queuedGooal.quoteConflictReason, "", "队列编辑态 /gooal + 引用不触发 goalMode 也不拦截");
 
-  const queuedBareGoal = evalComposerState({
+  const queuedBareGoal = await evalComposerState({
     text: "/goal",
     backend: "codex",
     goalAllowed: true,
     editingQueued: { state: "editing" },
     quotedReferences: sampleQuote,
-    queueImageNote: "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。"
+    queueHasOriginalImages: true,
   });
-  assert.equal(queuedBareGoal.effectivePrompt, "/goal", "队列编辑态不得剥离 /goal 前缀");
   assert.match(queuedBareGoal.quoteConflictReason, /目标模式暂不支持附带引用/, "队列编辑态裸 /goal + 引用必须拦截");
   assert.equal(queuedBareGoal.noteText, queuedBareGoal.quoteConflictReason, "阻塞错误 quoteConflictReason 必须优先于非阻塞说明 queueImageNote 展示");
   assert.equal(queuedBareGoal.noteHidden, false);
 
-  const queuedNoConflictNote = evalComposerState({
+  const queuedNoConflictNote = await evalComposerState({
     text: "普通修改",
     backend: "codex",
     goalAllowed: true,
     editingQueued: { state: "editing" },
     quotedReferences: sampleQuote,
-    queueImageNote: "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。"
+    queueHasOriginalImages: true,
   });
   assert.equal(queuedNoConflictNote.noteText, "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。", "无引用冲突时应正常展示 queueImageNote");
 
-  const queuedSpaceSkill = evalComposerState({
+  const queuedSpaceSkill = await evalComposerState({
     text: "  /goal 说明",
     backend: "codex",
     goalAllowed: true,
     editingQueued: { state: "editing" },
     selectedSkills: [{ name: "fai-ops", path: "/repo/skills/fai-ops/SKILL.md", _offset: 2 }],
-    quotedReferences: sampleQuote
+    quotedReferences: sampleQuote,
   });
   assert.equal(queuedSpaceSkill.quoteConflictReason, "", "队列编辑前导空白 + Skill + /goal + 引用在按钮态同样不误拦");
 
   // 失效 Skill（path === ""）：序列化剥离后暴露 /goal -> 按钮态与提交态一致拦截
-  const brokenSkillComposer = evalComposerState({
+  const brokenSkillComposer = await evalComposerState({
     text: "/goal 说明",
     backend: "codex",
     goalAllowed: true,
     selectedSkills: [{ name: "broken", path: "", _offset: 0 }],
-    quotedReferences: sampleQuote
+    quotedReferences: sampleQuote,
   });
-  assert.equal(brokenSkillComposer.effectivePrompt, "/goal 说明");
   assert.match(brokenSkillComposer.quoteConflictReason, /目标模式暂不支持附带引用/, "失效 Skill 剥离后暴露 /goal 时按钮态必须同步拦截，杜绝按钮启用但提交拒发");
 
   // 校验 session-send-controller.js 单源口径源码契约
@@ -527,335 +1156,503 @@ test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /g
   assert.doesNotMatch(sendCtrlSrc, /parseGoalPrefix/, "session-send-controller.js 不再保留与后端分裂的二次 parseGoalPrefix 校验");
   assert.doesNotMatch(queuedEditSrc, /hasLeadingSkillBeforeGoal/, "queued-edit.js 不再保留脆弱的 _offset === 0 判定");
 
-  // 3) handlePromptKeydown：精确区分引用冲突、纯锁定态与前置校验提示态
-  const silentSetSrc = extractRange(
-    composerSrc,
-    "const SILENT_KEY_BLOCKED_STATES = new Set([",
-    "\nexport function createSessionComposer("
-  );
-  const keydownFnSrc = extractRange(
-    composerSrc,
-    "  function handlePromptKeydown(event) {",
-    "\n  function handlePromptDrop("
-  );
+  // 3) 真实 handlePromptKeydown（通过 createSessionComposer 注册的 pmHooks.onKeydown）：精确区分引用冲突、纯锁定态与前置校验提示态
+  await withSessionComposerHarness({}, h => {
+    const runKeydown = ({ blockedBy, quoteConflictReason = "", disabled = true, editingQueued = null, text = "你好" }) => {
+      h.notices.length = 0;
+      h.resetSendCalls();
+      h.setConfig({ editingQueued });
+      h.composer.refs.prompt.value = text;
+      h.composer.state.blockedBy = blockedBy;
+      h.composer.state.quoteConflictReason = quoteConflictReason;
+      h.composer.refs.sendBtn.disabled = disabled;
+      h.composer.refs.sendBtn.dataset.action = "send";
+      let prevented = false;
+      const handled = h.triggerKeydown({
+        key: "Enter",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        repeat: false,
+        preventDefault: () => { prevented = true; },
+      });
+      return { handled, prevented, notices: [...h.notices], sendCalls: h.sendCalls };
+    };
 
-  const runKeydown = ({ blockedBy, quoteConflictReason = "", disabled = true, editingQueued = null, text = "你好" }) => {
-    const notices = [];
-    let sendCalls = 0;
-    let prevented = false;
-    const ctx = vm.createContext({
-      plainTextPasteUntil: 0,
-      attachments: { handleLocalPasteShortcut: () => {}, hasAttachments: () => false },
-      menuController: { handleSlashKeydown: () => false, closeSkillMenu: () => {} },
-      capabilities: { queuedEdit: true },
-      activePopup: null,
-      skillMenu: { hidden: true },
-      modelMenu: { hidden: true },
-      maybeEditLastQueuedMessageFromKeydown: () => false,
-      pane: { sendMessage: () => { sendCalls += 1; } },
-      prompt: { value: text, editHistory: { composing: false } },
-      state: { selectedSkills: [], quotedReferences: [], selectedGoal: null, blockedBy, quoteConflictReason },
-      sendBtn: { disabled, dataset: { action: "send" } },
-      currentSendShortcutMode: () => "enter",
-      isAndroidContainer: () => false,
-      isTouchOnlyShortcutEnvironment: () => false,
-      isAppleTouchShortcutPlatform: () => false,
-      resolveSendShortcutAction: () => "send",
-      promptPlainText: el => el.value,
-      composerPrompt: value => String(value || "").trim(),
-      activeEditingQueued: () => editingQueued,
-      notice: (msg, err) => notices.push({ msg, err })
-    });
-    vm.runInContext(`${silentSetSrc}\n${keydownFnSrc}`, ctx);
-    const handled = ctx.handlePromptKeydown({
-      key: "Enter",
-      ctrlKey: false,
-      metaKey: false,
-      altKey: false,
-      shiftKey: false,
-      repeat: false,
-      preventDefault: () => { prevented = true; }
-    });
-    return { handled, prevented, notices, sendCalls };
-  };
+    // 纯锁定态：静默拦截，不弹 notice 也不调用 sendMessage
+    for (const lockedState of [
+      "offline", "read-only", "busy", "stopping", "delete",
+      "backend-disabled", "message-edit", "queue-edit-loading", "thread-not-loaded", "claude-models"
+    ]) {
+      const res = runKeydown({ blockedBy: lockedState });
+      assert.equal(res.handled, true);
+      assert.equal(res.prevented, true);
+      assert.equal(res.sendCalls, 0, `纯锁定态 ${lockedState} 不得调用 sendMessage`);
+      assert.equal(res.notices.length, 0, `纯锁定态 ${lockedState} 应保持静默不弹 notice`);
+    }
 
-  // 纯锁定态：静默拦截，不弹 notice 也不调用 sendMessage
-  for (const lockedState of [
-    "offline", "read-only", "busy", "stopping", "delete",
-    "backend-disabled", "message-edit", "queue-edit-loading", "thread-not-loaded", "claude-models"
-  ]) {
-    const res = runKeydown({ blockedBy: lockedState });
-    assert.equal(res.handled, true);
-    assert.equal(res.prevented, true);
-    assert.equal(res.sendCalls, 0, `纯锁定态 ${lockedState} 不得调用 sendMessage`);
-    assert.equal(res.notices.length, 0, `纯锁定态 ${lockedState} 应保持静默不弹 notice`);
-  }
+    // 非队列编辑下的 empty 静默拦截；队列编辑下的 empty 放行交由 submitQueuedMessageEdit 弹提示
+    const normalEmpty = runKeydown({ blockedBy: "empty", editingQueued: null, text: "x" });
+    assert.equal(normalEmpty.sendCalls, 0, "非队列编辑 empty 态保持静默阻断");
+    assert.equal(normalEmpty.notices.length, 0);
 
-  // 非队列编辑下的 empty 静默拦截；队列编辑下的 empty 放行交由 submitQueuedMessageEdit 弹提示
-  const normalEmpty = runKeydown({ blockedBy: "empty", editingQueued: null, text: "x" });
-  assert.equal(normalEmpty.sendCalls, 0, "非队列编辑 empty 态保持静默阻断");
-  assert.equal(normalEmpty.notices.length, 0);
+    const queuedEmpty = runKeydown({ blockedBy: "empty", editingQueued: { state: "editing" }, text: "" });
+    assert.equal(queuedEmpty.sendCalls, 1, "队列编辑 empty 态应放行调用 sendMessage 以弹出空内容提示");
 
-  const queuedEmpty = runKeydown({ blockedBy: "empty", editingQueued: { state: "editing" }, text: "" });
-  assert.equal(queuedEmpty.sendCalls, 1, "队列编辑 empty 态应放行调用 sendMessage 以弹出空内容提示");
+    // 引用冲突态（quotes-conflict 以及 goal + quoteConflictReason）：直接弹 notice 且绝不穿透调用 sendMessage
+    const quoteConflictMsg = "目标模式暂不支持附带引用，请先清空引用或取消目标模式。";
+    for (const conflictState of ["quotes-conflict", "goal"]) {
+      const res = runKeydown({ blockedBy: conflictState, quoteConflictReason: quoteConflictMsg });
+      assert.equal(res.sendCalls, 0, `${conflictState} 含引用冲突时绝不得穿透调用 sendMessage`);
+      assert.deepEqual(res.notices, [{ msg: quoteConflictMsg, err: true }]);
+    }
 
-  // 引用冲突态（quotes-conflict 以及 goal + quoteConflictReason）：直接弹 notice 且绝不穿透调用 sendMessage
-  const quoteConflictMsg = "目标模式暂不支持附带引用，请先清空引用或取消目标模式。";
-  for (const conflictState of ["quotes-conflict", "goal"]) {
-    const res = runKeydown({ blockedBy: conflictState, quoteConflictReason: quoteConflictMsg });
-    assert.equal(res.sendCalls, 0, `${conflictState} 含引用冲突时绝不得穿透调用 sendMessage`);
-    assert.deepEqual(res.notices, [{ msg: quoteConflictMsg, err: true }]);
-  }
-
-  // 前置校验提示态：放行调用 sendMessage，由 sendSessionMessage / submitQueuedMessageEdit 内部前置校验弹 notice 且不穿透后端
-  for (const feedbackState of [
-    "goal", "project-required", "images-loading", "fast-saving", "permissions-saving",
-    "pending-receipt", "compaction-pending", "compaction-scope", "compaction-unknown",
-    "compaction-unsupported", "images-unsupported", "files-unsupported", "claude-running"
-  ]) {
-    const res = runKeydown({ blockedBy: feedbackState, quoteConflictReason: "" });
-    assert.equal(res.sendCalls, 1, `提示态 ${feedbackState} 应放行调用 sendMessage 恢复快捷键提示反馈`);
-    assert.equal(res.notices.length, 0, `提示态 ${feedbackState} 交由提交控制器统一弹 notice，不重复弹窗`);
-  }
+    // 前置校验提示态：放行调用 sendMessage，由 sendSessionMessage / submitQueuedMessageEdit 内部前置校验弹 notice 且不穿透后端
+    for (const feedbackState of [
+      "goal", "project-required", "images-loading", "fast-saving", "permissions-saving",
+      "pending-receipt", "compaction-pending", "compaction-scope", "compaction-unknown",
+      "compaction-unsupported", "images-unsupported", "files-unsupported", "claude-running"
+    ]) {
+      const res = runKeydown({ blockedBy: feedbackState, quoteConflictReason: "" });
+      assert.equal(res.sendCalls, 1, `提示态 ${feedbackState} 应放行调用 sendMessage 恢复快捷键提示反馈`);
+      assert.equal(res.notices.length, 0, `提示态 ${feedbackState} 交由提交控制器统一弹 notice，不重复弹窗`);
+    }
+  });
 });
 
 test("[OPT-011 第 3 轮回归] 队列编辑 fast/permissions-saving 拦截、selectedGoal && !goalAllowed 对齐与 Antigravity Skill+/goal 序列化校验", async () => {
-  const [composerSrc, sendCtrlSrc, queuedEditSrc, rulesSrc, promptEditorSrc, goalStateSrc] = await Promise.all([
-    readFile(path.join(assetRoot, "features/composer/session-composer.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/composer/session-send-controller.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/queue/queued-edit.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/composer/composer-rules.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/composer/prompt-editor.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/goal/state.js"), "utf8")
-  ]);
-  const extractRange = (src, startMarker, endMarker) => {
-    const start = src.indexOf(startMarker);
-    assert.ok(start >= 0, `未找到源码起点: ${startMarker}`);
-    const end = src.indexOf(endMarker, start);
-    assert.ok(end > start, `未找到源码终点: ${endMarker}`);
-    return src.slice(start, end);
-  };
-
-  const composerPromptFn = extractRange(
-    promptEditorSrc,
-    "export function composerPrompt(",
-    "\nexport function resizeEditorInput("
-  ).replace(/\bexport\s+/g, "");
-  const agyGoalControlFn = extractRange(
-    goalStateSrc,
-    "const antigravityGoalControlHint =",
-    "\nlet goalEditorBaseViewport ="
-  ).replace(/\bexport\s+/g, "");
-  const goalRulesSnippet = extractRange(
-    rulesSrc,
-    "export function parseGoalPrefix(",
-    "\nexport function resolveSessionSkillContext("
-  ).replace(/\bexport\s+/g, "");
-
-  // 1) Bug 1：队列编辑态 fast-saving / permissions-saving 按快捷键或调用 sendSessionMessage 必须弹 notice 且不穿透 submitQueuedMessageEdit / editQueued
-  const sendHeadSrc = extractRange(
-    sendCtrlSrc,
-    "  async function sendSessionMessage() {",
-    "\n    const timingNow = () =>"
-  ) + "\n    return 'continued-normal-send';\n  }";
-  const silentSetSrc = extractRange(
-    composerSrc,
-    "const SILENT_KEY_BLOCKED_STATES = new Set([",
-    "\nexport function createSessionComposer("
-  );
-  const keydownFnSrc = extractRange(
-    composerSrc,
-    "  function handlePromptKeydown(event) {",
-    "\n  function handlePromptDrop("
-  );
-
-  const runQueuedSavingGuard = async ({ fastWriting = false, permissionsSaving = false, triggerViaKeydown = false }) => {
+  // 构造真实 ESM session-send-controller 测试夹具，覆盖队列编辑保存守卫与 Antigravity Skill+/goal 序列化校验。
+  const runSendController = async ({
+    backend = "codex",
+    text = "修改排队内容",
+    skills = [],
+    goalMode = null,
+    fastWriting = false,
+    permissionsSaving = false,
+    editingQueued = null,
+    triggerViaKeydown = false,
+  }) => {
     const notices = [];
     let submitQueuedCalls = 0;
-    let editQueuedApiCalls = 0;
-    const editingQueued = { state: "editing", threadId: "t-1", editId: "e-1", hydrating: false };
-    const blockedBy = permissionsSaving ? "permissions-saving" : (fastWriting ? "fast-saving" : "ready");
-    const sendCtx = vm.createContext({
-      creatingNow: () => false,
-      currentThreadId: () => "t-1",
-      activeThread: () => ({ id: "t-1", backend: "codex" }),
-      activePaneBackend: () => "codex",
-      activePaneInstanceId: () => "codex:local",
-      sessionInstanceEnabled: () => true,
-      threadDeletionLocked: () => false,
-      threadDeleted: () => false,
-      isFastWritingNow: () => fastWriting,
-      permissionsBtn: { dataset: { saving: permissionsSaving ? "true" : "false" } },
-      capabilities: { queuedEdit: true, allowEdit: true },
-      pane: { bindingEpoch: 1 },
-      getPaneEditingQueuedMessage: () => editingQueued,
-      editingQueuedMessage: editingQueued,
-      submitQueuedMessageEdit: async () => {
-        submitQueuedCalls += 1;
-        editQueuedApiCalls += 1;
-        return true;
-      },
-      isDisposed: () => false,
-      onSubmittedCleared: () => {},
-      editingMessage: null,
-      receiptActivityForThread: () => null,
-      isReadOnly: () => false,
-      state: { sending: false, stopping: false },
-      connected: true,
-      hasPendingReceipt: () => false,
-      attachments: { isLoading: () => false },
-      notice: (msg, err) => notices.push({ msg, err })
-    });
-    vm.runInContext(sendHeadSrc, sendCtx);
-
-    if (triggerViaKeydown) {
-      let pendingSendPromise = null;
-      const kdCtx = vm.createContext({
-        plainTextPasteUntil: 0,
-        attachments: { handleLocalPasteShortcut: () => {}, hasAttachments: () => false },
-        menuController: { handleSlashKeydown: () => false, closeSkillMenu: () => {} },
-        capabilities: { queuedEdit: true },
-        activePopup: null,
-        skillMenu: { hidden: true },
-        modelMenu: { hidden: true },
-        maybeEditLastQueuedMessageFromKeydown: () => false,
-        pane: { sendMessage: () => { pendingSendPromise = sendCtx.sendSessionMessage(); } },
-        prompt: { value: "修改排队内容", editHistory: { composing: false } },
-        state: { selectedSkills: [], quotedReferences: [], selectedGoal: null, blockedBy, quoteConflictReason: "" },
-        sendBtn: { disabled: blockedBy !== "ready", dataset: { action: "send" } },
-        currentSendShortcutMode: () => "enter",
-        isAndroidContainer: () => false,
-        isTouchOnlyShortcutEnvironment: () => false,
-        isAppleTouchShortcutPlatform: () => false,
-        resolveSendShortcutAction: () => "send",
-        promptPlainText: el => el.value,
-        composerPrompt: value => String(value || "").trim(),
-        activeEditingQueued: () => editingQueued,
-        notice: (msg, err) => notices.push({ msg, err })
-      });
-      vm.runInContext(`${silentSetSrc}\n${keydownFnSrc}`, kdCtx);
-      kdCtx.handlePromptKeydown({
-        key: "Enter", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false,
-        preventDefault() {}
-      });
-      if (pendingSendPromise) await pendingSendPromise;
-    } else {
-      await sendCtx.sendSessionMessage();
+    let reachedMutate = false;
+    let realAgyGoalControl = null;
+    let activeQueuedEdit = editingQueued;
+    const remoteFastWrites = new Map();
+    if (fastWriting) {
+      const fastOwner = JSON.stringify(["scope-1", `${backend}:local`, 1]);
+      remoteFastWrites.set(JSON.stringify([fastOwner, "t-1"]), { pending: true });
     }
-    return { notices, submitQueuedCalls, editQueuedApiCalls };
+
+    const miniDoc = {
+      hidden: false,
+      body: createMiniDomElement("body"),
+      documentElement: createMiniDomElement("html"),
+      activeElement: null,
+      createElement: tag => createMiniDomElement(tag),
+      createTextNode: txt => ({ nodeType: 3, textContent: String(txt ?? "") }),
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const miniWin = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      addEventListener() {},
+      removeEventListener() {},
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    };
+
+    const goalMocks = {
+      "ui/dom.js": {
+        $: () => null,
+        button: (cls = "", text = "") => createMiniDomElement("button", cls, text),
+        element: (tag, cls = "", text = "") => createMiniDomElement(tag, cls, text),
+      },
+      "format.js": { formatDuration: () => "", formatExactTokenCount: () => "", formatTokenCount: () => "" },
+    };
+
+    await withHarnessMocks(
+      {
+        ...goalMocks,
+        "channels.js": { validateRemoteReceipt: () => true },
+        "diagnostics.js": { recordDiagnostic: () => {} },
+        "permissions.js": { permissionModeKnown: () => false },
+        "platform.js": { isAndroidContainer: () => false },
+        "ui/clipboard.js": { serializeRichSkillSelection: () => "" },
+        "ui/dialog.js": { confirmAction: async () => true },
+        "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err }) },
+        "ui/tooltip.js": { composerTooltips: { update() {} } },
+        "core/actions.js": {
+          applyQueuedSendResult: () => {},
+          loadModels: async () => [],
+          loadSidebar: async () => {},
+          mutate: async () => { reachedMutate = true; },
+          resolvePending: async () => {},
+          selectThread: async () => {},
+        },
+        "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
+        "core/pane-registry.js": {
+          canMainPaneTakeFocus: () => false,
+          conversationPaneFromNode: () => null,
+          getFocusedConversationPane: () => null,
+          getMainPaneAttachments: () => null,
+          getMainPaneComposer: () => null,
+          getMainPaneRef: () => null,
+          isWorkspaceVisible: () => true,
+          readMainComposerState: () => ({}),
+          readMainSessionState: () => ({ selectedId: "t-1", thread: { id: "t-1", backend }, creating: false }),
+        },
+        "core/state.js": {
+          connected: true,
+          nativeConnectionVersion: 1,
+          pageLeaving: false,
+          session: {
+            device: { id: "dev-1" },
+            capabilities: { quotedReferences: true, goalComposer: true, fastMode: true, serviceFastMode: true },
+          },
+        },
+        "core/stores.js": { recoveryStore: {} },
+        "core/util.js": { randomId: () => "rand-send" },
+        "features/api.js": { api: async () => ({}) },
+        "features/approval-deck.js": { expandComposerForApprovalEditing: () => {} },
+        "features/main-navigation.js": { isElvesClient: () => false },
+        "features/conversation/compaction.js": {
+          compactContextForThread: async () => {},
+          compactionInProgress: () => false,
+          compactionLocked: () => false,
+          compactionModelChoice: () => null,
+          compactionQueueSendReason: () => "",
+          currentCompaction: () => null,
+        },
+        "features/conversation/history-state.js": {
+          clearThreadInlineError: () => {},
+          setThreadInlineError: () => {},
+        },
+        "features/conversation/receipt-context.js": {
+          beginReceiptActivity: () => () => {},
+          captureReceiptOwner: () => null,
+          receiptActivityForPayload: () => null,
+          receiptActivityForThread: () => null,
+          receiptInView: () => true,
+          receiptNotice: () => {},
+          receiptOwnerKey: () => "",
+        },
+        "features/conversation/pending-state.js": { pending: null },
+        "features/conversation/receipt-registry.js": {
+          receiptById: () => null,
+          receiptForPayload: () => null,
+          retryReceipt: () => {},
+        },
+        "features/conversation/session-model.js": { isVersionedQueueSnapshot: () => false },
+        "features/conversation/stream-pacer.js": { flushStreamPacer: () => {} },
+        "features/conversation/turn-error.js": { isRetryableTurnError: () => false },
+        "features/goal/composer-submission.js": { applyGoalComposerReceipt: async () => {} },
+        "features/messages/message-edit.js": { editingMessage: null },
+        "features/messages/user-content.js": { messageCopyText: () => "" },
+        "features/queue/queue.js": { isQueuedSendResult: () => false },
+        "features/queue/queued-edit.js": {
+          submitQueuedMessageEdit: async () => {
+            submitQueuedCalls += 1;
+            return true;
+          },
+        },
+        "features/queue/sent-display.js": {
+          confirmSendDisplay: () => {},
+          finishSendDisplay: () => {},
+          rememberSendDisplay: () => {},
+        },
+        "features/queue/state.js": {
+          editingQueuedMessage: activeQueuedEdit,
+          getPaneEditingQueuedMessage: () => activeQueuedEdit,
+          queuedEdits: new Map(),
+        },
+        "features/session/action-capabilities.js": {
+          antigravityCommandSupported: () => true,
+          claudeCommandSupported: () => true,
+        },
+        "features/session/capabilities.js": {
+          backendCapability: () => true,
+          backendConnected: () => true,
+          claudeNativeQueue: () => true,
+          isAntigravity: () => backend === "antigravity",
+          privateInputScope: () => "scope-1",
+          threadReadOnly: () => false,
+        },
+        "features/session/instances.js": {
+          conversationInstanceId: () => `${backend}:local`,
+          sessionInstanceEnabled: () => true,
+        },
+        "features/session/thread-cache.js": { currentThreadDisplay: () => null },
+        "features/session/thread-display.js": { rememberThreadDisplay: () => {} },
+        "features/settings/shared-state.js": { sharedSettingsState: { settings: {} } },
+        "features/sidebar/deletion-state.js": {
+          threadDeleted: () => false,
+          threadDeletionLocked: () => false,
+        },
+        "features/composer/creation-state.js": {
+          codexCreationDefaultsState: null,
+          creationProject: "",
+        },
+        "features/composer/drafts.js": {
+          deleteDraft: () => {},
+          failedInputRecoveries: new Map(),
+          inputDraftEmpty: () => false,
+          isNewDraftKey: () => false,
+          matchingDraft: () => false,
+          newDraftKey: () => "$new",
+          persistQueuedEditDraft: async () => {},
+          persistQueuedEdits: () => {},
+          persistSmallInputRecoveries: () => {},
+          queueAnchorDrafts: new Map(),
+          recoveryGeneration: 1,
+          rememberQueuedMessageEdit: () => {},
+          sameQueueInsertBeforeIds: () => true,
+          scheduledMessageDrafts: new Map(),
+          storeDraft: () => {},
+          storedDraft: () => ({}),
+          submittedDrafts: new Map(),
+        },
+        "features/composer/metrics.js": { tokenCount: () => 0 },
+        "features/composer/model-catalog.js": {
+          modelContext: () => 0,
+          modelForId: () => null,
+          readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: 1 }),
+          rememberRemoteFastPreference: () => {},
+        },
+        "features/composer/new-chat-settings.js": {
+          codexCreationDefaultsKey: () => "",
+          loadCodexCreationDefaults: async () => null,
+          newAntigravityPermissionMode: () => "",
+          newChatPreferenceScope: () => "",
+          newClaudePermissionMode: () => "",
+          newCodexPermissionMode: () => "",
+          rememberedNewChatModel: () => null,
+          rememberedNewChatSettings: () => null,
+          selectCreatedThread: async () => {},
+        },
+        "features/composer/options-state.js": {
+          draftPermissionBackends: new Map(),
+          draftPermissionChoices: new Map(),
+          getModelSettingsVersion: () => 1,
+          instancePermissionCatalogs: new Map(),
+          modelDefaults: {},
+          modelLoadError: null,
+          modelSettingsVersion: 1,
+          models: [],
+          modelsLoadedAt: 1,
+          remoteFastWrites,
+          remoteFastWriting: fastWriting,
+          selectedDraftFast: false,
+          setRemoteFastState: () => {},
+          setRemoteFastWriting: () => {},
+          setSelectedDraftFast: () => {},
+        },
+        "features/composer/skill-catalog.js": {
+          catalogUsable: () => true,
+          setSelectedSkills: () => {},
+        },
+        "features/composer/permissions.js": { loadInstancePermissionCatalog: async () => {} },
+        "features/composer/prosemirror-prompt.js": MOCK_PROSEMIRROR_PROMPT,
+        "features/composer/prompt-optimization-state.js": {
+          cancelPromptOptimizationForScope: () => {},
+          clampPromptOptimizationFileMentions: x => x,
+          clampPromptOptimizationInlineQuotes: x => x,
+          clampPromptOptimizationSkills: x => x,
+          normalizePromptOptimizationText: x => x,
+          promptOptimizationHosts: new Map(),
+          promptOptimizationScopeKey: () => "",
+          promptOptimizationSignature: () => "",
+          promptOptimizations: new Map(),
+          prunePromptOptimizations: () => {},
+          registerPromptOptimizationHost: () => () => {},
+        },
+        "features/composer/scheduled-message.js": {
+          reloadScheduledMessages: async () => {},
+          submitScheduledMessage: async () => {},
+        },
+        "features/composer/scheduled-state.js": {
+          scheduledTimeLabel: () => "",
+          setSelectedScheduledAt: () => {},
+        },
+        "features/composer/send-state.js": {
+          prepareClaudeProjectCreation: () => {},
+          sendSyncSatisfied: () => true,
+        },
+        "features/composer/send-timing.js": { beginSendTiming: () => null },
+        "features/goal/composer.js": {
+          // 透传真实 features/goal/state.js 的 antigravityUnsupportedGoalControl，确保校验逻辑零 mock。
+          antigravityUnsupportedGoalControl: (...args) => realAgyGoalControl(...args),
+          goalComposerReason: () => "",
+        },
+      },
+      async loader => {
+        const goalState = await loader.importModule("features/goal/state.js");
+        realAgyGoalControl = goalState.antigravityUnsupportedGoalControl;
+        const { createSessionSendController } = await loader.importModule("features/composer/session-send-controller.js");
+
+        const prompt = createMiniDomElement("textarea");
+        prompt.value = text;
+        const permissionsBtn = createMiniDomElement("button");
+        permissionsBtn.dataset.saving = permissionsSaving ? "true" : "false";
+        const pane = {
+          primaryMain: true,
+          bindingEpoch: 1,
+          threadId: "t-1",
+          root: createMiniDomElement("div"),
+          state: { thread: { id: "t-1", backend, status: { type: "idle" } } },
+          isActiveThread: () => false,
+          scheduleMessages: () => {},
+          renderMessages: () => {},
+          reloadThread: async () => {},
+        };
+        const controller = createSessionSendController({
+          pane,
+          capabilities: { queuedEdit: true, allowEdit: true, allowCreating: false, fixedThread: false },
+          getThreadId: () => "t-1",
+          isCreating: () => false,
+          getOwnerScope: () => "scope-1",
+          getDraftKey: () => "t-1",
+          dom: {
+            prompt,
+            optimizeBtn: createMiniDomElement("button"),
+            fastBtn: createMiniDomElement("button"),
+            ownershipRetryBtn: createMiniDomElement("button"),
+            ownershipReleaseBtn: createMiniDomElement("button"),
+            permissionsBtn,
+            projectSelect: null,
+          },
+          state: {
+            sending: false,
+            stopping: false,
+            selectedSkills: skills.map(s => ({ ...s })),
+            selectedFileMentions: [],
+            selectedInlineQuotes: [],
+            quotedReferences: [],
+            selectedGoal: goalMode,
+            selectedScheduledAt: null,
+            selectedModel: "",
+            selectedEffort: "",
+          },
+          attachments: {
+            isLoading: () => false,
+            snapshot: () => [],
+            imagesPayload: () => [],
+            localInputsPayload: () => [],
+            stagedImageConversionNote: () => "",
+          },
+          isDisposed: () => false,
+          isScopeValid: () => true,
+          isReadOnly: () => false,
+          activeThread: () => pane.state.thread,
+          activePaneBackend: () => backend,
+          activePaneInstanceId: () => `${backend}:local`,
+          effectiveModelId: () => "gpt-5",
+          effectiveEffort: () => "",
+          canTakeFocus: () => false,
+          updateComposer: () => {},
+          renderPendingArea: () => {},
+          loadScheduledMessages: async () => {},
+        });
+
+        if (triggerViaKeydown) {
+          let pendingSend = null;
+          const blockedBy = permissionsSaving ? "permissions-saving" : (fastWriting ? "fast-saving" : "ready");
+          await withSessionComposerHarness(
+            {
+              editingQueued: activeQueuedEdit,
+              text,
+              sendMessage: () => { pendingSend = controller.sendMessage(); },
+            },
+            async h => {
+              h.composer.state.blockedBy = blockedBy;
+              h.composer.state.quoteConflictReason = "";
+              h.composer.refs.sendBtn.disabled = blockedBy !== "ready";
+              h.composer.refs.sendBtn.dataset.action = "send";
+              h.triggerKeydown({
+                key: "Enter", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false,
+                preventDefault() {},
+              });
+              if (pendingSend) await pendingSend;
+            }
+          );
+        } else {
+          await controller.sendMessage();
+        }
+        controller.dispose();
+      },
+      {
+        globals: {
+          document: miniDoc,
+          window: miniWin,
+          matchMedia: miniWin.matchMedia,
+        },
+      }
+    );
+    return { notices, submitQueuedCalls, passed: reachedMutate };
   };
 
+  // 1) Bug 1：队列编辑态 fast-saving / permissions-saving 按快捷键或调用 sendSessionMessage 必须弹 notice 且不穿透 submitQueuedMessageEdit / editQueued
+  const editingQueuedSample = { state: "editing", threadId: "t-1", editId: "e-1", hydrating: false };
   for (const triggerViaKeydown of [false, true]) {
-    const fastBlocked = await runQueuedSavingGuard({ fastWriting: true, triggerViaKeydown });
+    const fastBlocked = await runSendController({ fastWriting: true, editingQueued: editingQueuedSample, triggerViaKeydown });
     assert.equal(fastBlocked.submitQueuedCalls, 0, `队列编辑 fast-saving (keydown=${triggerViaKeydown}) 绝不得调用 submitQueuedMessageEdit`);
-    assert.equal(fastBlocked.editQueuedApiCalls, 0);
     assert.equal(fastBlocked.notices.length, 1);
     assert.match(fastBlocked.notices[0].msg, /正在保存 Fast 设置/);
 
-    const permBlocked = await runQueuedSavingGuard({ permissionsSaving: true, triggerViaKeydown });
+    const permBlocked = await runSendController({ permissionsSaving: true, editingQueued: editingQueuedSample, triggerViaKeydown });
     assert.equal(permBlocked.submitQueuedCalls, 0, `队列编辑 permissions-saving (keydown=${triggerViaKeydown}) 绝不得调用 submitQueuedMessageEdit`);
-    assert.equal(permBlocked.editQueuedApiCalls, 0);
     assert.equal(permBlocked.notices.length, 1);
     assert.match(permBlocked.notices[0].msg, /正在保存权限/);
   }
-  const queuedReady = await runQueuedSavingGuard({ fastWriting: false, permissionsSaving: false, triggerViaKeydown: true });
+  const queuedReady = await runSendController({ fastWriting: false, permissionsSaving: false, editingQueued: editingQueuedSample, triggerViaKeydown: true });
   assert.equal(queuedReady.submitQueuedCalls, 1, "非保存中队列编辑态应正常进入 submitQueuedMessageEdit");
   assert.equal(queuedReady.notices.length, 0);
 
   // 2) Bug 2：state.selectedGoal 非空但 !goalAllowed 时，session-composer.js 保持 goalMode === true、禁用按钮并提示 goalReason / quoteConflictReason
-  const composerGoalSnippet = extractRange(
-    composerSrc,
-    "    const typedGoal = resolveTypedGoalPrefix(text, {",
-    "\n    const unsupportedProjectless ="
-  );
-  const composerBlockedSnippet = extractRange(
-    composerSrc,
-    "    const blockedBy = !sessionTypeEnabled",
-    "\n    if (typeof composerTooltips !== \"undefined\")"
-  );
-  const evalSelectedGoalDisallowed = ({
+  const evalSelectedGoalDisallowed = async ({
     text = "继续优化",
     selectedGoal = "goal-draft-1",
     goalAllowed = false,
     editingQueued = null,
     quotedReferences = [],
-    goalReasonValue = "当前会话不支持目标模式"
-  }) => {
-    const sendBtn = { disabled: false, title: "" };
-    const ctx = vm.createContext({
+    goalReasonValue = "当前会话不支持目标模式",
+  }) => withSessionComposerHarness(
+    {
       text,
       backend: "codex",
       goalAllowed,
       editingQueued,
-      state: { selectedGoal, selectedSkills: [], quotedReferences },
-      attachments: { hasAttachments: () => false, isLoading: () => false },
-      antigravityUnsupportedGoalControl: () => "",
-      isGoalSlashPrompt,
-      commandSkillBackendFromPath: () => "",
-      sendController: {
-        goalComposerReason: () => goalReasonValue,
-        isFastWriting: () => false
-      },
-      sessionTypeEnabled: true,
-      action: "send",
-      editingMsg: null,
-      deleting: false,
-      busySending: false,
-      busyStopping: false,
-      permissionsBtn: null,
-      compactionSendReason: "",
-      compaction: null,
-      session: { device: { id: "dev-1" } },
-      connected: true,
-      scheduling: false,
-      claudeNativeQ: false,
-      active: false,
-      modelsLoadedAt: 1,
-      t: { id: "t-1" },
-      fixedThread: true,
-      currentThreadDisplay: () => null,
-      readOnly: false,
-      closed: false,
-      unsupportedImages: false,
-      unsupportedFiles: false,
-      unsupportedProjectless: false,
-      hasPendingReceipt: false,
-      hasSendableInput: true,
-      creating: false,
-      id: "t-1",
-      sendBtn
-    });
-    return vm.runInContext(
-      `${composerPromptFn}
-       ${goalRulesSnippet}
-       (() => {
-         ${composerGoalSnippet}
-         const activeQuoteConflict = quoteConflictReason;
-         sendBtn.title = goalMode ? (goalReason || "创建目标") : "发送消息";
-         ${composerBlockedSnippet}
-         return { typedGoal, goalMode, goalReason, quoteConflictReason, blockedBy, disabled: sendBtn.disabled, title: sendBtn.title };
-       })()`,
-      ctx
-    );
-  };
+      selectedGoal,
+      quotedReferences,
+      goalReasonValue,
+    },
+    ({ composer }) => ({
+      goalMode: composer.refs.sendBtn.getAttribute("aria-label") === "创建目标",
+      quoteConflictReason: composer.state.quoteConflictReason,
+      blockedBy: composer.state.blockedBy,
+      disabled: composer.refs.sendBtn.disabled,
+      title: composer.refs.sendBtn.title,
+    })
+  );
 
-  const restoredGoalNoQuotes = evalSelectedGoalDisallowed({
+  const restoredGoalNoQuotes = await evalSelectedGoalDisallowed({
     selectedGoal: "goal-draft-1",
     goalAllowed: false,
     quotedReferences: [],
-    goalReasonValue: "临时侧边会话不创建持续目标，请返回主会话设置"
+    goalReasonValue: "临时侧边会话不创建持续目标，请返回主会话设置",
   });
   assert.equal(restoredGoalNoQuotes.goalMode, true, "草稿恢复 state.selectedGoal 但 !goalAllowed 时必须保持 goalMode === true");
-  assert.equal(restoredGoalNoQuotes.goalReason, "临时侧边会话不创建持续目标，请返回主会话设置");
   assert.equal(restoredGoalNoQuotes.blockedBy, "goal");
   assert.equal(restoredGoalNoQuotes.disabled, true, "此时必须同步禁用发送按钮");
   assert.equal(restoredGoalNoQuotes.title, "临时侧边会话不创建持续目标，请返回主会话设置");
 
-  const restoredGoalWithQuotes = evalSelectedGoalDisallowed({
+  const restoredGoalWithQuotes = await evalSelectedGoalDisallowed({
     selectedGoal: "goal-draft-1",
     goalAllowed: false,
     quotedReferences: [{ id: "q1", kind: "message", text: "引用内容" }],
-    goalReasonValue: ""
+    goalReasonValue: "",
   });
   assert.equal(restoredGoalWithQuotes.goalMode, true);
   assert.match(restoredGoalWithQuotes.quoteConflictReason, /目标模式暂不支持附带引用/);
@@ -863,82 +1660,127 @@ test("[OPT-011 第 3 轮回归] 队列编辑 fast/permissions-saving 拦截、se
   assert.equal(restoredGoalWithQuotes.disabled, true);
   assert.equal(restoredGoalWithQuotes.title, restoredGoalWithQuotes.quoteConflictReason);
 
-  const typedGoalDisallowed = evalSelectedGoalDisallowed({
+  const typedGoalDisallowed = await evalSelectedGoalDisallowed({
     text: "/goal 手打目标",
     selectedGoal: null,
     goalAllowed: false,
-    quotedReferences: []
+    quotedReferences: [],
   });
-  assert.equal(typedGoalDisallowed.typedGoal, null, "!goalAllowed 且无 selectedGoal 时 typedGoal 仍受 backendGoalReady 守卫为 null");
-  assert.equal(typedGoalDisallowed.goalMode, false);
+  assert.equal(typedGoalDisallowed.goalMode, false, "!goalAllowed 且无 selectedGoal 时 typedGoal 仍受 backendGoalReady 守卫为 null");
 
   // 3) Bug 3：Antigravity [Skill 芯片] + /goal 及 /goal clear 在普通发送与队列编辑均不被误拦；失效 path === "" Skill + /goal clear 仍正确拦截
   const agySkill = { name: "fai-ops", command: "fai-ops", backend: "antigravity", path: "antigravity-skill:fai-ops", _offset: 0 };
   const brokenSkill = { name: "broken", path: "", _offset: 0 };
 
-  // 3a) 普通发送路径（session-send-controller.js）
-  const normalSendAgySnippet = extractRange(
-    sendCtrlSrc,
-    "    syncSelectedSkillsFromPrompt(prompt);\n    let draft = draftSnapshot();",
-    "\n    const cmdCtx ="
-  );
-  const runNormalAgyGoalCheck = ({ text, skills = [], goalMode = null }) => {
-    const notices = [];
-    const ctx = vm.createContext({
-      prompt: {},
-      backend: "antigravity",
-      isAntigravity: () => true,
-      syncSelectedSkillsFromPrompt: () => {},
-      draftSnapshot: () => ({ text, skills, goalMode }),
-      commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
-        : String(p).startsWith("antigravity-skill:") ? "antigravity" : ""),
-      notice: (msg, err) => notices.push({ msg, err })
-    });
-    const passed = vm.runInContext(
-      `${composerPromptFn}
-       ${agyGoalControlFn}
-       (() => {
-         ${normalSendAgySnippet}
-         return true;
-       })()`,
-      ctx
-    );
-    return { passed: passed === true, notices };
+  const runNormalAgyGoalCheck = async ({ text, skills = [], goalMode = null }) => {
+    const res = await runSendController({ backend: "antigravity", text, skills, goalMode });
+    return { passed: res.passed, notices: res.notices };
   };
 
-  assert.deepEqual(runNormalAgyGoalCheck({ text: "/goal", skills: [agySkill] }), { passed: true, notices: [] }, "AGY 普通发送 [Skill] + /goal 不得被误拦");
-  assert.deepEqual(runNormalAgyGoalCheck({ text: "/goal clear", skills: [agySkill] }), { passed: true, notices: [] }, "AGY 普通发送 [Skill] + /goal clear 不得被误拦");
-  assert.deepEqual(runNormalAgyGoalCheck({ text: "clear", skills: [agySkill], goalMode: "g-1" }), { passed: true, notices: [] }, "AGY 目标模式 [Skill] + clear 序列化为 /fai-ops clear 不得被误拦");
-  const normalBrokenGoalClear = runNormalAgyGoalCheck({ text: "/goal clear", skills: [brokenSkill] });
+  assert.deepEqual(await runNormalAgyGoalCheck({ text: "/goal", skills: [agySkill] }), { passed: true, notices: [] }, "AGY 普通发送 [Skill] + /goal 不得被误拦");
+  assert.deepEqual(await runNormalAgyGoalCheck({ text: "/goal clear", skills: [agySkill] }), { passed: true, notices: [] }, "AGY 普通发送 [Skill] + /goal clear 不得被误拦");
+  assert.deepEqual(await runNormalAgyGoalCheck({ text: "clear", skills: [agySkill], goalMode: "g-1" }), { passed: true, notices: [] }, "AGY 目标模式 [Skill] + clear 序列化为 /fai-ops clear 不得被误拦");
+  const normalBrokenGoalClear = await runNormalAgyGoalCheck({ text: "/goal clear", skills: [brokenSkill] });
   assert.equal(normalBrokenGoalClear.passed, false, "AGY 普通发送失效 Skill (path === '') + /goal clear 剥离后必须拦截");
   assert.match(normalBrokenGoalClear.notices[0]?.msg || "", /Antigravity 仅支持 \/goal/);
-  const normalBrokenGoalModeClear = runNormalAgyGoalCheck({ text: "/goal clear", skills: [brokenSkill], goalMode: "g-1" });
+  const normalBrokenGoalModeClear = await runNormalAgyGoalCheck({ text: "/goal clear", skills: [brokenSkill], goalMode: "g-1" });
   assert.equal(normalBrokenGoalModeClear.passed, false, "AGY 目标模式失效 Skill + /goal clear 剥离后必须拦截");
   assert.match(normalBrokenGoalModeClear.notices[0]?.msg || "", /Antigravity 仅支持 \/goal/);
 
   // 3b) 排队取回为普通草稿后同样走上述普通发送 AGY Skill + /goal 校验路径，不再存在独立受限 submitQueuedMessageEdit 路径
-  const ordinaryFn = extractRange(
-    queuedEditSrc,
-    "export function buildDraftFromQueuedPayload(",
-    "\n// 兼容连接旧版后端"
-  ).replace(/\bexport\s+/g, "");
-  const agyDraftCtx = vm.createContext({
-    Array, Object,
-    isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder",
-    queuedMessageInputDraft: msg => ({
-      text: msg.context?.composerDraft?.text ?? msg.text ?? "",
-      skills: msg.context?.composerDraft?.skills || [],
-      fileMentions: [], inlineQuotes: [], quotes: []
-    })
-  });
-  vm.runInContext(ordinaryFn, agyDraftCtx);
-  const restoredAgyDraft = agyDraftCtx.buildDraftFromQueuedPayload({
-    prompt: "/fai-ops /goal clear",
-    skills: [],
-    composerDraft: { text: "/goal clear", skills: [agySkill] }
-  });
-  assert.deepEqual(runNormalAgyGoalCheck({ text: restoredAgyDraft.text, skills: restoredAgyDraft.skills }), { passed: true, notices: [] },
-    "AGY 取回排队消息为普通草稿后，[Skill] + /goal clear 走普通发送不得被误拦");
+  let restoredAgyDraft = null;
+  await withHarnessMocks(
+    {
+      "attachments.js": { attachmentsFromQueuedMessage: () => [] },
+      "local-inputs.js": { isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder" },
+      "ui/notice.js": { notice: () => {} },
+      "ui/popup.js": { closePopup: () => {} },
+      "core/actions.js": { closeComposerMenus: () => {}, mutate: async fn => fn(), updateComposer: () => {} },
+      "core/pane-registry.js": {
+        getConversationPanesForThread: () => [],
+        getMainConversationPane: () => null,
+        getMainPaneAttachments: () => null,
+        getMainPaneRef: () => null,
+        readMainComposerState: () => ({}),
+        readMainSessionState: () => ({}),
+      },
+      "core/state.js": { busy: false, connected: true, session: null, stopping: false },
+      "features/conversation/receipt-context.js": {
+        beginReceiptActivity: () => {},
+        captureReceiptOwner: () => null,
+        receiptActivityForThread: () => null,
+      },
+      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
+      "features/composer/draft-restore.js": { restoreDraft: () => {} },
+      "features/composer/file-mentions.js": { MAX_FILE_MENTIONS: 32 },
+      "features/composer/input-content.js": {
+        queuedMessageInputDraft: msg => ({
+          text: msg.context?.composerDraft?.text ?? msg.text ?? "",
+          skills: msg.context?.composerDraft?.skills || [],
+          fileMentions: [], inlineQuotes: [], quotes: [],
+        }),
+      },
+      "features/composer/drafts.js": {
+        inputDraftEmpty: () => false,
+        normalizeQueueInsertBeforeIds: x => x,
+        persistQueuedEditDraft: async () => {},
+        persistQueuedEdits: () => {},
+        recoveryGeneration: 1,
+        snapshotDraft: () => ({}),
+        storeDraft: () => {},
+        storedDraft: () => ({}),
+      },
+      "features/composer/options-state.js": { setSelectedEffort: () => {}, setSelectedModel: () => {} },
+      "features/composer/prompt-optimization-state.js": {
+        cancelPromptOptimizationForScope: () => {},
+        promptOptimizationScopeKey: () => "",
+      },
+      "features/composer/prompt-editor.js": {
+        focusPromptEditor: () => {},
+        resizeComposerInput: () => {},
+        resizeEditorInput: () => {},
+      },
+      "features/conversation/pending-state.js": { pending: null, reportMutationError: () => {} },
+      "features/messages/message-edit.js": { editingMessage: null },
+      "features/queue/sent-display.js": { confirmedSendDisplayFor: () => null },
+      "features/queue/state.js": {
+        editingQueuedMessage: null,
+        editingQueuedPanesForEdit: () => [],
+        getPaneEditingQueuedMessage: () => null,
+        hasQueuedActionBusyForThread: () => false,
+        queuedActionBusy: () => false,
+        queuedEditById: () => null,
+        queuedEdits: new Map(),
+        setEditingQueuedMessage: () => {},
+        setPaneEditingQueuedMessage: () => {},
+        validQueuedMessageEdit: () => false,
+      },
+      "features/session/capabilities.js": {
+        backendConnected: () => true,
+        privateInputScope: () => "scope-1",
+        threadReadOnly: () => false,
+      },
+      "features/session/instances.js": {
+        activeInstanceId: () => "antigravity:local",
+        conversationInstanceId: () => "antigravity:local",
+        sessionInstanceEnabled: () => true,
+      },
+      "features/sidebar/deletion-state.js": { threadDeletionLocked: () => false },
+    },
+    async loader => {
+      const { buildDraftFromQueuedPayload } = await loader.importModule("features/queue/queued-edit.js");
+      restoredAgyDraft = buildDraftFromQueuedPayload({
+        prompt: "/fai-ops /goal clear",
+        skills: [],
+        composerDraft: { text: "/goal clear", skills: [agySkill] },
+      });
+    }
+  );
+  assert.deepEqual(
+    await runNormalAgyGoalCheck({ text: restoredAgyDraft.text, skills: restoredAgyDraft.skills }),
+    { passed: true, notices: [] },
+    "AGY 取回排队消息为普通草稿后，[Skill] + /goal clear 走普通发送不得被误拦"
+  );
 });
 
 async function findChromiumExecutable() {
@@ -2216,47 +3058,44 @@ test("[OPT-011 行内短引用单元测试] 单源路由阈值、纯 Markdown �
   assert.equal(formatInlineQuoteToken({ kind: "code", text: "a`b" }), "``a`b``");
   assert.equal(formatInlineQuoteToken({ kind: "code", text: "`foo`" }), "`` `foo` ``");
 
-  // 3) serializeComposerPromptParts：混合文本 + @file + $skill + 多个行内短引用 + Emoji 的精确 Unicode 码点 promptRange
-  const [promptEditorSrc, fileMentionsSrc] = await Promise.all([
-    readFile(path.join(assetRoot, "features/composer/prompt-editor.js"), "utf8"),
-    readFile(path.join(assetRoot, "features/composer/file-mentions.js"), "utf8")
-  ]);
-  const extractRange = (src, startMarker, endMarker) => {
-    const start = src.indexOf(startMarker);
-    assert.ok(start >= 0, `未找到源码起点: ${startMarker}`);
-    const end = src.indexOf(endMarker, start);
-    assert.ok(end > start, `未找到源码终点: ${endMarker}`);
-    return src.slice(start, end);
-  };
-  const serializerSnippet = extractRange(
-    promptEditorSrc,
-    "export function composerPrompt(",
-    "\nexport function resizeEditorInput("
-  ).replace(/\bexport\s+/g, "");
-  const fileMentionSnippet = extractRange(
-    fileMentionsSrc,
-    "export function normalizeFileMentionPath(",
-    "\nexport function serializeFileMentionDraftEntry("
-  ).replace(/\bexport\s+/g, "");
-  const ctx = vm.createContext({
-    isInlineQuoteCandidate,
-    formatInlineQuoteToken,
-    normalizeWorkspaceRelativePath,
-    skillToken: skill => (skill?.name ? `$${skill.name}` : "")
-  });
-  vm.runInContext(`${fileMentionSnippet}\n${serializerSnippet}`, ctx);
-
-  // 中文紧贴「暗色 2」，英文代码 token 自动补齐空格避免粘连，且紧跟 @file 时强制补空格防路径吞入
-  // 注：UTF-16 索引中 "  "(0..2) + "🚀"(2..4) + "请把"(4..6) + "改为"(6..8) + "然后检查"(8..12)
-  const mixed = ctx.serializeComposerPromptParts(
-    "  🚀请把改为然后检查",
-    [],
-    false,
-    [{ path: "src/app.js", _offset: 6, _order: 0 }],
-    [
-      { id: "iq-1", kind: "message", role: "assistant", text: "暗色 2", placement: "inline", _offset: 6, _order: 1 },
-      { id: "iq-2", kind: "code", text: "darkThemeV2", placement: "inline", _offset: 8, _order: 2 }
-    ]
+  // 3) serializeComposerPromptParts：经原生 ESM 加载真实 prompt-editor.js 与 file-mentions.js，验证混合文本 + @file + $skill + 多个行内短引用 + Emoji 的精确 Unicode 码点 promptRange
+  const mixed = await withHarnessMocks(
+    {
+      "platform.js": { isAndroidContainer: () => false },
+      "ui/clipboard.js": { serializeRichSkillSelection: () => "" },
+      "core/pane-registry.js": {
+        canMainPaneTakeFocus: () => false,
+        conversationPaneFromNode: () => null,
+        getFocusedConversationPane: () => null,
+        getMainPaneComposer: () => null,
+        getMainPaneRef: () => null,
+        readMainComposerState: () => ({}),
+        readMainSessionState: () => ({}),
+      },
+      "core/state.js": { pageLeaving: false, session: null },
+      "features/main-navigation.js": { isElvesClient: () => false },
+      "features/approval-deck.js": { expandComposerForApprovalEditing: () => {} },
+      "features/composer/prosemirror-prompt.js": MOCK_PROSEMIRROR_PROMPT,
+      "features/composer/skill-catalog.js": { setSelectedSkills: () => {} },
+      "features/goal/state.js": { setSelectedGoal: () => {} },
+      "features/composer/scheduled-state.js": { setSelectedScheduledAt: () => {} },
+      "features/session/capabilities.js": { privateInputScope: () => "scope-1" },
+    },
+    async loader => {
+      const { serializeComposerPromptParts } = await loader.importModule("features/composer/prompt-editor.js");
+      // 中文紧贴「暗色 2」，英文代码 token 自动补齐空格避免粘连，且紧跟 @file 时强制补空格防路径吞入
+      // 注：UTF-16 索引中 "  "(0..2) + "🚀"(2..4) + "请把"(4..6) + "改为"(6..8) + "然后检查"(8..12)
+      return serializeComposerPromptParts(
+        "  🚀请把改为然后检查",
+        [],
+        false,
+        [{ path: "src/app.js", _offset: 6, _order: 0 }],
+        [
+          { id: "iq-1", kind: "message", role: "assistant", text: "暗色 2", placement: "inline", _offset: 6, _order: 1 },
+          { id: "iq-2", kind: "code", text: "darkThemeV2", placement: "inline", _offset: 8, _order: 2 }
+        ]
+      );
+    }
   );
   assert.equal(mixed.prompt, "🚀请把 @src/app.js 「暗色 2」改为 `darkThemeV2` 然后检查");
   assert.equal(mixed.inlineQuotesWithRanges.length, 2);

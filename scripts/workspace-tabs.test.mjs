@@ -1,7 +1,6 @@
-import test from "node:test";
+import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import vm from "node:vm";
 import { desktopImagePattern } from "../assets/harness/local-inputs.js";
 import { applyWorkspaceFileIcon } from "../assets/harness/ui/file-icons.js";
 import {
@@ -19,6 +18,26 @@ import {
 import { normalizeSessionStatus, sessionStatusPresentation } from "../assets/harness/session-status.js";
 import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "../assets/harness/format.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
+import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
+
+// 统一追踪每个测试创建的隔离 ESM loader 与清理函数，afterEach 按 LIFO 先释放实例再还原 globalThis，防止异步微任务或钩子泄漏。
+const activeCleanups = [];
+function trackCleanup(fn) {
+  activeCleanups.push(fn);
+  return () => {
+    const idx = activeCleanups.indexOf(fn);
+    if (idx >= 0) activeCleanups.splice(idx, 1);
+    fn();
+  };
+}
+function trackLoader(loader) {
+  return trackCleanup(() => loader.dispose());
+}
+afterEach(() => {
+  while (activeCleanups.length) {
+    try { activeCleanups.pop()(); } catch {}
+  }
+});
 
 function keyframeStepMap(sheet, name, key) {
   const kf = sheet.getKeyframes(name)[0];
@@ -28,30 +47,32 @@ function keyframeStepMap(sheet, name, key) {
   return new Map(step.declarations.map(d => [d.prop, d.value]));
 }
 
+// 保留供后续静态源码正则契约断言读取，不用于 vm 执行。
 const source = await readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8");
-const wrapper = source.slice(source.indexOf("export function mountSessionTools("),
-  source.indexOf("function mountSessionToolPages(")).replace(/^export /gm, "");
 
-function harness({ desktop = true, android = false, createSideThread, openImagePreview, openVideoPreview,
-  onSideThreadRead, onSideThreadState } = {}) {
+async function harness({ desktop = true, android = false, createSideThread, openImagePreview, openVideoPreview,
+  onSideThreadRead, onSideThreadState, requestRemote: customRequestRemote } = {}) {
   const renderers = [], panes = [], disk = new Map(), observers = [], messageListeners = new Set();
   const documentListeners = new Map();
-  const document = { activeElement: null, hidden: false, querySelector: () => null,
-    documentElement: { dataset: {} },
-    addEventListener(name, action) {
-      if (!documentListeners.has(name)) documentListeners.set(name, new Set());
-      documentListeners.get(name).add(action);
-    },
-    removeEventListener(name, action) { documentListeners.get(name)?.delete(action); }
+  const windowListeners = new Map();
+  const mutationObservers = new Set();
+  const notifyMutations = target => {
+    for (const obs of [...mutationObservers]) {
+      if (obs.targets.has(target)) obs.cb([{ target }]);
+    }
   };
   class Element {
     constructor(tag, className = "", text = "") {
-      this.tag = tag; this.className = className; this.textContent = text;
+      this.tag = tag; this.tagName = String(tag || "div").toUpperCase();
+      this.nodeType = 1;
+      this.className = className; this._text = String(text ?? "");
       this.children = []; this.attributes = new Map(); this.events = new Map();
-      this.hidden = false; this.inert = false; this.isConnected = true; this.tabIndex = 0;
-      this.scrollLeft = 0;
+      this.dataset = {};
+      this._hidden = false; this._inert = false; this.disabled = false; this.isConnected = true; this.tabIndex = 0;
+      this.scrollLeft = 0; this.scrollTop = 0;
       const values = new Map();
       this.style = { values, setProperty: (key, value) => values.set(key, value),
+        getPropertyValue: key => values.get(key) || "",
         removeProperty: key => values.delete(key) };
       this.classList = {
         toggle: (name, force) => {
@@ -65,16 +86,55 @@ function harness({ desktop = true, android = false, createSideThread, openImageP
         contains: name => this.className.split(" ").includes(name),
       };
     }
+    get hidden() { return this._hidden; }
+    set hidden(value) {
+      const next = Boolean(value);
+      if (this._hidden === next) return;
+      this._hidden = next;
+      notifyMutations(this);
+    }
+    get inert() { return this._inert; }
+    set inert(value) {
+      const next = Boolean(value);
+      if (this._inert === next) return;
+      this._inert = next;
+      notifyMutations(this);
+    }
+    get textContent() {
+      return this._text + this.children.map(child => (typeof child === "string" ? child : child?.textContent || "")).join("");
+    }
+    set textContent(value) {
+      this._text = String(value ?? "");
+      this.children = [];
+    }
     get parentElement() { return this.parent || null; }
     append(...children) {
       for (const child of children) {
+        if (child == null) continue;
+        if (typeof child === "string") { this._text += child; continue; }
         if (child.parent) child.parent.children = child.parent.children.filter(value => value !== child);
         child.parent = this; this.children.push(child);
       }
     }
+    prepend(...children) {
+      for (const child of [...children].reverse()) {
+        if (child == null) continue;
+        if (child.parent) child.parent.children = child.parent.children.filter(value => value !== child);
+        child.parent = this; this.children.unshift(child);
+      }
+    }
+    replaceChildren(...children) {
+      this._text = "";
+      for (const child of this.children) if (child && typeof child === "object") child.parent = null;
+      this.children = [];
+      this.append(...children);
+    }
     insertBefore(child, anchor) {
-      if(child.parent)child.parent.children=child.parent.children.filter(x=>x!==child);
-      child.parent=this;this.children.splice(this.children.indexOf(anchor),0,child);
+      if (child.parent) child.parent.children = child.parent.children.filter(x => x !== child);
+      child.parent = this;
+      const idx = anchor ? this.children.indexOf(anchor) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
     }
     after(child) {
       if (child.parent) child.parent.children = child.parent.children.filter(value => value !== child);
@@ -84,13 +144,53 @@ function harness({ desktop = true, android = false, createSideThread, openImageP
     remove() { this.isConnected = false; if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); }
     setAttribute(key, value) { this.attributes.set(key, String(value)); }
     getAttribute(key) { return this.attributes.get(key) ?? null; }
+    removeAttribute(key) { this.attributes.delete(key); }
+    hasAttribute(key) { return this.attributes.has(key); }
     addEventListener(name, action) { this.events.set(name, action); }
-    removeEventListener(name) { this.events.delete(name); }
-    querySelector(selector) {
-      const name = selector.replace(":scope > ", "").slice(1);
-      return this.children.find(child => child.classList.contains(name)) || null;
+    removeEventListener(name, action) { if (!action || this.events.get(name) === action) this.events.delete(name); }
+    contains(target) {
+      if (!target) return false;
+      if (target === this) return true;
+      return this.children.some(child => child && typeof child.contains === "function" && child.contains(target));
     }
-    getBoundingClientRect() { return { width: this.width || 0 }; }
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (selector === "[hidden],[inert]" && (cur.hidden || cur.inert)) return cur;
+        if (selector.startsWith(".") && cur.classList?.contains(selector.slice(1))) return cur;
+        cur = cur.parent || null;
+      }
+      return null;
+    }
+    querySelector(selector) {
+      if (selector.startsWith(":scope > .")) {
+        const name = selector.slice(":scope > .".length);
+        return this.children.find(child => child.classList?.contains(name)) || null;
+      }
+      const cls = selector.startsWith(".") ? selector.slice(1) : null;
+      const walk = node => {
+        for (const child of node.children || []) {
+          if (cls && child.classList?.contains(cls)) return child;
+          const found = walk(child);
+          if (found) return found;
+        }
+        return null;
+      };
+      return walk(this);
+    }
+    querySelectorAll(selector) {
+      const cls = selector.startsWith(".") ? selector.slice(1) : null;
+      const result = [];
+      const walk = node => {
+        for (const child of node.children || []) {
+          if (cls && child.classList?.contains(cls)) result.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return result;
+    }
+    getBoundingClientRect() { return { width: this.width || 0, height: 0, left: 0, top: 0, right: this.width || 0, bottom: 0 }; }
     scrollIntoView() {}
     focus() { document.activeElement = this; }
     setPointerCapture(pointer) { this.pointer = pointer; }
@@ -101,10 +201,21 @@ function harness({ desktop = true, android = false, createSideThread, openImageP
       this.events.get(name)?.(event); return event;
     }
   }
-  const node = (tag, className, text) => new Element(tag, className, text);
-  const control = (text, label, action, className) => {
-    const button = node("button", className, text);
-    button.setAttribute("aria-label", label); button.addEventListener("click", action); return button;
+  const node = (tag, className = "", text = "") => new Element(tag, className, text);
+  const document = {
+    activeElement: null,
+    hidden: false,
+    body: node("body"),
+    documentElement: { dataset: {} },
+    createElement: tag => node(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener(name, action) {
+      if (!documentListeners.has(name)) documentListeners.set(name, new Set());
+      documentListeners.get(name).add(action);
+    },
+    removeEventListener(name, action) { documentListeners.get(name)?.delete(action); }
   };
   function renderer(options, kind) {
     const value = { options, kind, calls: [], disposed: false,
@@ -131,56 +242,149 @@ function harness({ desktop = true, android = false, createSideThread, openImageP
     disconnect() { this.disconnected = true; }
   }
   let currentPopup = null;
+  // 通过可变 trigger 属性对象使 ESM 静态绑定 activePopup 在 openPopup/closePopup 后实时可见。
+  const activePopupRef = { trigger: null };
   const popupHistory = [];
   const openPopup = (popupTrigger, options = {}) => {
     currentPopup = { trigger: popupTrigger, options, menuOptions: popupTrigger.menuOptions };
+    activePopupRef.trigger = popupTrigger;
     popupHistory.push(currentPopup);
   };
   const closePopup = (restoreFocus = false) => {
     if (!currentPopup) return;
     const prev = currentPopup;
     currentPopup = null;
+    activePopupRef.trigger = null;
     if (restoreFocus && prev.trigger?.isConnected && !prev.trigger?.disabled) prev.trigger.focus?.();
   };
-  const context = vm.createContext({
-    node, control, document, URL, URLSearchParams,
-    icon: name => Object.assign(node("span", "ui-icon"), { innerHTML: `<svg data-icon="${name || ""}"></svg>` }),
-    applyWorkspaceFileIcon,
-    MOTION_ENTER_FALLBACK_MS,
-    MOTION_EXIT_FALLBACK_MS,
-    openPopup, closePopup,
-    get activePopup() { return currentPopup; },
-    normalizeSessionStatus, sessionStatusPresentation,
-    window: { matchMedia: () => media, location: { href: "http://127.0.0.1:45222/" },
-      addEventListener: (name, callback) => { if (name === "message") messageListeners.add(callback); },
-      removeEventListener: (name, callback) => { if (name === "message") messageListeners.delete(callback); } },
-    ResizeObserver: Observer,
-    localStorage: { getItem: key => disk.get(key), setItem: (key, value) => disk.set(key, value) },
-    isAndroidContainer: () => android, displayWorkspaceName: value => value,
-    displayWorkspacePath: value => value,
-    detailKey: file => JSON.stringify([file.repository || "", file.section, file.path]),
-    displayedPath: file => `${file.repository ? `${file.repository}/` : ""}${file.path}`,
-    sections: [["staged", "已暂存"], ["unstaged", "未暂存"], ["untracked", "未跟踪"]],
-    mountSessionToolPages: options => renderer(options, "changes"),
-    mountSessionFiles: options => renderer(options, "files"),
-    mountTaskLauncher: (host, getContext, choose) => Object.assign(renderer({workspace:host,getContext}, "launcher"),{choose}),
-    mountTaskView: (host, options) => renderer({...options,workspace:host}, options.item.kind),
-    mountSubagentsView: (host, options) => Object.assign(renderer({...options,workspace:host}, "subagents"), {
-      applySnapshot: (data, stamp) => { renderers.at(-1)?.calls.push(["snapshot", data, stamp]); }
-    }),
-    mountMobileSubagentsView: (host, options) => {
-      let suspended = false;
-      const base = renderer({ ...options, workspace: host }, "mobile-subagents");
-      return Object.assign(base, {
-        parentThreadId: options.getContext?.()?.threadId || "",
-        isSuspended: () => suspended,
-        setSuspended: v => { suspended = v; },
-        applySnapshot: (data, stamp) => base.calls.push(["snapshot", data, stamp]),
-        back: () => base.calls.push(["back"]),
-        dispose: () => { base.disposed = true; options.onClose?.(); }
-      });
+  const historyObj = { state: null, pushState(s) { this.state = s; }, replaceState(s) { this.state = s; }, back() {} };
+  const loc = { href: "http://127.0.0.1:45222/", origin: "http://127.0.0.1:45222" };
+  const win = {
+    matchMedia: () => media,
+    location: loc,
+    history: historyObj,
+    addEventListener: (name, callback) => {
+      if (name === "message") messageListeners.add(callback);
+      if (!windowListeners.has(name)) windowListeners.set(name, new Set());
+      windowListeners.get(name).add(callback);
+    },
+    removeEventListener: (name, callback) => {
+      if (name === "message") messageListeners.delete(callback);
+      windowListeners.get(name)?.delete(callback);
+    },
+  };
+  win.parent = win;
+  const defaultRequestRemote = async (reqPath, init, parse) => {
+    if (init?.signal?.aborted) throw new DOMException("aborted", "AbortError");
+    const resp = customRequestRemote
+      ? await customRequestRemote(reqPath, init)
+      : {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            root: "/repo",
+            revision: "a".repeat(64),
+            truncated: false,
+            files: [],
+          }),
+        };
+    return typeof parse === "function" ? await parse(resp) : resp;
+  };
+
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "channels.js": {
+        measurementsExcludingOrigin: () => [],
+        requestReadOverWs: async () => null,
+        requestRemote: defaultRequestRemote,
+      },
+      "session-files.js": {
+        createWorkspaceBranch: () => node("span", "workspace-branch"),
+        createWorkspaceLocation: () => ({ element: node("div"), branch: node("span"), set() {}, clear() {} }),
+        displayWorkspaceName: value => value,
+        displayWorkspacePath: value => value,
+        mountPreviewControlsScroll: () => ({ sync() {}, reset() {}, dispose() {} }),
+        mountSessionFiles: options => renderer(options, "files"),
+        setWorkspaceBranch: () => {},
+      },
+      "attachments.js": { safeInlineImageSource: value => value },
+      "platform.js": { isAndroidContainer: () => android },
+      "ui/button.js": {
+        createButton: (opts = {}) => {
+          const btn = node("button", opts.className || "", opts.label || "");
+          if (opts.ariaLabel) btn.setAttribute("aria-label", opts.ariaLabel);
+          if (typeof opts.onClick === "function") btn.addEventListener("click", opts.onClick);
+          return btn;
+        },
+      },
+      "ui/icons.js": {
+        icon: name => Object.assign(node("span", "ui-icon"), { innerHTML: `<svg data-icon="${name || ""}"></svg>` }),
+      },
+      "ui/input.js": {
+        createSearchInput: () => ({ wrap: node("div"), root: node("div"), input: node("input"), clear: node("button"), sync() {}, dispose() {} }),
+      },
+      "ui/datetime.js": { activeDateTimePicker: null },
+      "ui/popup.js": {
+        activePopup: activePopupRef,
+        cancelPendingPopup: () => {},
+        closePopup,
+        openPopup,
+        pendingPopup: null,
+      },
+      "ui/mobile-screen.js": {
+        acquireWorkspaceInertLock: () => {},
+        cancelMobileScreenExit: () => {},
+        clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+        enterMobileScreen: el => { if (el) { el.hidden = false; el.inert = false; } },
+        exitMobileScreen: (_el, _opts, onDone) => { onDone?.(); return { cancel() {} }; },
+        hasTopModalOrPopup: () => false,
+        releaseWorkspaceInertLock: () => {},
+        restoreMobileScreenFocus: () => {},
+        stripRelatedReturnToParent: s => ({ ...(s || {}) }),
+        trapMobileScreenTabFocus: () => false,
+      },
+      "task-views.js": {
+        mountTaskLauncher: (host, getContext, choose) => Object.assign(renderer({ workspace: host, getContext }, "launcher"), { choose }),
+        mountTaskView: (host, options) => renderer({ ...options, workspace: host }, options.item.kind),
+        mountMobileTaskView: (host, options) => renderer({ ...options, workspace: host }, "mobile-task"),
+      },
+      "subagent-views.js": {
+        mountSubagentsView: (host, options) => Object.assign(renderer({ ...options, workspace: host }, "subagents"), {
+          applySnapshot: (data, stamp) => { renderers.at(-1)?.calls.push(["snapshot", data, stamp]); }
+        }),
+        mountMobileSubagentsView: (host, options) => {
+          let suspended = false;
+          const base = renderer({ ...options, workspace: host }, "mobile-subagents");
+          return Object.assign(base, {
+            parentThreadId: options.getContext?.()?.threadId || "",
+            isSuspended: () => suspended,
+            setSuspended: v => { suspended = v; },
+            applySnapshot: (data, stamp) => base.calls.push(["snapshot", data, stamp]),
+            back: () => base.calls.push(["back"]),
+            dispose: () => { base.disposed = true; options.onClose?.(); }
+          });
+        },
+      },
+    },
+    globals: {
+      document,
+      window: win,
+      location: loc,
+      history: historyObj,
+      ResizeObserver: Observer,
+      MutationObserver: class {
+        constructor(cb) { this.cb = cb; this.targets = new Set(); mutationObservers.add(this); }
+        observe(target) { this.targets.add(target); }
+        disconnect() { this.targets.clear(); mutationObservers.delete(this); }
+      },
+      localStorage: { getItem: key => disk.get(key) ?? null, setItem: (key, value) => disk.set(key, value) },
+      requestAnimationFrame: fn => { fn(); return 1; },
+      cancelAnimationFrame: () => {},
     },
   });
+  const releaseLoader = trackLoader(loader);
+
   function mountConversationPane(paneOptions) {
     const root = node("div", `conversation-pane conversation-pane--${paneOptions.mode}`);
     root.dataset = { mode: paneOptions.mode, threadId: paneOptions.threadId };
@@ -212,11 +416,24 @@ function harness({ desktop = true, android = false, createSideThread, openImageP
     panes.push(pane);
     return pane;
   }
-  context.window.parent = context.window;
-  vm.runInContext(wrapper, context);
-  const api = context.mountSessionTools({ workspace, trigger, getContext: () => state,
+
+  const { mountSessionTools } = await loader.importModule("session-tools.js");
+  const rawApi = mountSessionTools({
+    workspace, trigger, getContext: () => state,
     createSideThread, openImagePreview, openVideoPreview, onSideThreadRead, onSideThreadState,
-    mountConversationPane });
+    mountConversationPane
+  });
+  let disposedAll = false;
+  const disposeAll = (...args) => {
+    if (disposedAll) return;
+    disposedAll = true;
+    try { rawApi.dispose(...args); } finally { releaseLoader(); }
+  };
+  trackCleanup(() => disposeAll());
+  const api = {
+    ...rawApi,
+    dispose: disposeAll,
+  };
   const dock = workspace.children.at(-1), [separator, toolbar, views, empty] = dock.children;
   const tablist = toolbar.children[0], toggle = header.children[1];
   const visibleTabs = () => tablist.children.filter(tab => !tab.hidden);
@@ -224,12 +441,12 @@ function harness({ desktop = true, android = false, createSideThread, openImageP
   const selected = () => visibleTabs().find(tab => tab.children[0].getAttribute("aria-selected") === "true");
   return { api, state, workspace, sidebar, conversation, trigger, dock, separator, views,
     tablist, header, toolbar, toggle, empty, renderers, panes, document, media, disk, observers, selected, visibleTabs, visibleViews, messageListeners,
-    popup: () => currentPopup, popupHistory, openPopup, closePopup,
+    popup: () => currentPopup, popupHistory, openPopup, closePopup, dispose: releaseLoader,
     message: event => { for (const callback of [...messageListeners]) callback(event); } };
 }
 
-test("文件标签按类型显示共用图标，专用文件名优先且不改变工具入口图标", () => {
-  const h = harness();
+test("文件标签按类型显示共用图标，专用文件名优先且不改变工具入口图标", async () => {
+  const h = await harness();
   for (const [path, kind] of [
     ["assets/PHOTO.PNG", "image"], ["assets/demo.mp4", "video"], ["sounds/record.wav", "audio"],
     ["docs/guide.pdf", "pdf"], ["src/app.ts", "typescript"], ["config/settings.json", "config"],
@@ -248,10 +465,51 @@ test("文件标签按类型显示共用图标，专用文件名优先且不改�
   assert.equal(h.selected().children[0].children[0].getAttribute("data-file-icon"), null);
   h.api.open("changes");
   assert.equal(h.selected().children[0].children[0].getAttribute("data-file-icon"), null);
+  h.api.dispose();
 });
 
-test("桌面文件、变更与详情保留多个标签，重复路径复用，切换保留原视图", () => {
-  const h = harness();
+test("桌面文件、变更与详情保留多个标签，重复路径复用，切换保留原视图", async () => {
+  const h = await harness({
+    requestRemote: async (reqPath, init) => {
+      if (String(reqPath).includes("/api/workspace/changes")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            root: "/repo",
+            revision: "b".repeat(64),
+            truncated: false,
+            repositories: [
+              { path: "api", root: "/repo/api", fileCount: 1, truncated: false },
+              { path: "web", root: "/repo/web", fileCount: 2, truncated: false },
+            ],
+            files: [
+              { repository: "api", path: "src/app.js", section: "unstaged", status: "M" },
+              { repository: "web", path: "src/app.js", section: "unstaged", status: "M" },
+              { repository: "web", path: "src/app.js", section: "staged", status: "M" },
+            ],
+          }),
+        };
+      }
+      const reqBody = init?.body ? JSON.parse(init.body) : {};
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          root: "/repo",
+          revision: "b".repeat(64),
+          path: reqBody.path || "src/app.js",
+          section: reqBody.section || "unstaged",
+          ...(reqBody.repository != null ? { repository: reqBody.repository } : {}),
+          kind: "text",
+          diff: "+line",
+          truncated: false,
+        }),
+      };
+    },
+  });
   h.api.open("files");
   const list = h.renderers[0], originalView = list.options.workspace;
   originalView.readingPosition = 125;
@@ -270,10 +528,12 @@ test("桌面文件、变更与详情保留多个标签，重复路径复用，�
   assert.equal(originalView.readingPosition, 125);
   assert.equal(originalView.hidden, false);
   h.api.open("changes");
-  const changes = h.renderers.at(-1);
-  changes.options.embedded.onOpenChange({ repository: "api", path: "src/app.js", section: "unstaged" }, {});
-  changes.options.embedded.onOpenChange({ repository: "web", path: "src/app.js", section: "unstaged" }, {});
-  changes.options.embedded.onOpenChange({ repository: "web", path: "src/app.js", section: "staged" }, {});
+  // 等待真实 mountSessionToolPages 通过 scheduleLive(0) 拉取变更列表并渲染文件入口。
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const changesView = h.views.children.at(-1);
+  const changeButtons = changesView.querySelectorAll(".session-tools-file");
+  assert.equal(changeButtons.length, 3, "变更列表应渲染三个按仓库与分区分隔的文件入口");
+  for (const button of changeButtons) button.emit("click");
   assert.equal(h.tablist.children.length, 7, "仓库、分区和文件内容各自独立");
   const calls = h.renderers.map(value => value.calls.length);
   h.toggle.emit("click");
@@ -290,8 +550,8 @@ test("桌面文件、变更与详情保留多个标签，重复路径复用，�
   assert.ok(h.renderers.every(value => value.disposed));
 });
 
-test("关闭当前标签选择相邻项，键盘与中键关闭不触发聊天导航", () => {
-  const h = harness();
+test("关闭当前标签选择相邻项，键盘与中键关闭不触发聊天导航", async () => {
+  const h = await harness();
   h.api.openFile("one.md"); h.api.openFile("two.md"); h.api.openFile("three.md");
   const middle = h.tablist.children[1].children[0];
   h.tablist.emit("keydown", { target: middle, key: "Home" });
@@ -325,8 +585,8 @@ test("关闭当前标签选择相邻项，键盘与中键关闭不触发聊天�
   h.api.dispose();
 });
 
-test("标签栏将鼠标竖向滚轮和触控板横向滚动映射到标签，保留浏览器缩放", () => {
-  const h = harness(), bar = h.tablist;
+test("标签栏将鼠标竖向滚轮和触控板横向滚动映射到标签，保留浏览器缩放", async () => {
+  const h = await harness(), bar = h.tablist;
   h.api.openFile("one.md");
   bar.clientWidth = 300; bar.scrollWidth = 1000;
   const wheel = values => bar.emit("wheel", { deltaX: 0, deltaY: 0, deltaMode: 0, ...values });
@@ -350,8 +610,8 @@ test("标签栏将鼠标竖向滚轮和触控板横向滚动映射到标签，�
   h.api.dispose();
 });
 
-test("拖动及键盘调宽遵守窗口边界，取消恢复，临时窄窗不覆盖已选宽度", () => {
-  const h = harness();
+test("拖动及键盘调宽遵守窗口边界，取消恢复，临时窄窗不覆盖已选宽度", async () => {
+  const h = await harness();
   h.api.open("files");
   const width = () => Number(h.separator.getAttribute("aria-valuenow"));
   assert.equal(width(), 480);
@@ -391,8 +651,8 @@ test("拖动及键盘调宽遵守窗口边界，取消恢复，临时窄窗不�
   assert.equal(h.observers[0].disconnected, true);
 });
 
-test("切换会话保留各自标签与内容，后台回调不跨目标，授权变化释放全部页面", () => {
-  const h = harness();
+test("切换会话保留各自标签与内容，后台回调不跨目标，授权变化释放全部页面", async () => {
+  const h = await harness();
   h.api.open("files"); h.api.openFile("old.md");
   const original = h.renderers[1], stale = h.renderers[0].options.embedded;
   const oldTab = h.selected();
@@ -436,8 +696,8 @@ test("切换会话保留各自标签与内容，后台回调不跨目标，授�
   h.api.dispose();
 });
 
-test("各会话分别恢复面板显隐、选中项、调整宽度及标签滚动，新建项目也彼此独立", () => {
-  const h = harness(), width = () => Number(h.separator.getAttribute("aria-valuenow"));
+test("各会话分别恢复面板显隐、选中项、调整宽度及标签滚动，新建项目也彼此独立", async () => {
+  const h = await harness(), width = () => Number(h.separator.getAttribute("aria-valuenow"));
   h.api.openFile("one.md"); h.api.openFile("two.md");
   const first = h.tablist.children[0];
   first.children[0].emit("click");
@@ -476,8 +736,8 @@ test("各会话分别恢复面板显隐、选中项、调整宽度及标签滚�
   assert.ok(h.renderers.every(value => value.disposed));
 });
 
-test("窄屏和 Android 沿用原工具页，桌面标签缩窄后仍可恢复", () => {
-  const h = harness();
+test("窄屏和 Android 沿用原工具页，桌面标签缩窄后仍可恢复", async () => {
+  const h = await harness();
   h.api.openFile("keep.md");
   h.media.matches = false; h.media.change();
   assert.equal(h.dock.hidden, true);
@@ -487,9 +747,10 @@ test("窄屏和 Android 沿用原工具页，桌面标签缩窄后仍可恢复",
   h.media.matches = true; h.media.change();
   assert.equal(h.dock.hidden, false);
   assert.equal(h.tablist.children.length, 1);
-  assert.equal(h.renderers.at(-1).calls.at(-1)[0], "hide");
+  // 真实 session-tools.js 移动端 mobile.hide() 通过 projectFiles.close() 关闭文件整页。
+  assert.equal(h.renderers.at(-1).calls.at(-1)[0], "close");
   h.api.dispose();
-  const android = harness({ android: true });
+  const android = await harness({ android: true });
   android.api.open("changes");
   assert.equal(android.dock.hidden, true);
   assert.equal(android.toggle.hidden, true);
@@ -497,8 +758,8 @@ test("窄屏和 Android 沿用原工具页，桌面标签缩窄后仍可恢复",
   android.api.dispose();
 });
 
-test("PC 侧边会话与文件共用标签，使用同文档面板重复打开不重载，主聊天和滚动状态独立", () => {
-  const h = harness();
+test("PC 侧边会话与文件共用标签，使用同文档面板重复打开不重载，主聊天和滚动状态独立", async () => {
+  const h = await harness();
   h.api.openFile("notes.md");
   assert.equal(h.api.openSideThread({ id: "side-a", title: "侧边 A" }), true);
   const sideView = h.views.children[1], paneRoot = sideView.children[0], pane = h.panes[0];
@@ -544,8 +805,8 @@ test("PC 侧边会话与文件共用标签，使用同文档面板重复打开�
   assert.equal(paneRoot.isConnected, false);
 });
 
-test("PC 子智能体与侧边会话共用标签，重复打开和切换主会话保留原同文档面板及阅读位置", () => {
-  const h = harness();
+test("PC 子智能体与侧边会话共用标签，重复打开和切换主会话保留原同文档面板及阅读位置", async () => {
+  const h = await harness();
   h.api.openFile("notes.md");
   h.api.openSideThread({ id: "side-a", title: "侧边 A" });
   assert.equal(h.api.openSubagent({ id: "agent-a", name: "子智能体 A", status: "active" }), true);
@@ -584,17 +845,17 @@ test("PC 子智能体与侧边会话共用标签，重复打开和切换主会�
   h.api.dispose();
 });
 
-test("手机和 Android 拒绝打开子智能体标签，保留关联会话整页入口", () => {
+test("手机和 Android 拒绝打开子智能体标签，保留关联会话整页入口", async () => {
   for (const options of [{ desktop: false }, { android: true }]) {
-    const h = harness(options);
+    const h = await harness(options);
     assert.equal(h.api.openSubagent({ id: "agent-a" }), false);
     assert.equal(h.tablist.children.length, 0);
     h.api.dispose();
   }
 });
 
-test("侧边名称变化原位同步标签、提示与面板标题，后台标签不重载或抢焦点", () => {
-  const h = harness();
+test("侧边名称变化原位同步标签、提示与面板标题，后台标签不重载或抢焦点", async () => {
+  const h = await harness();
   h.api.openSideThread({ id: "side-a", title: "旧名称", unread: true });
   const tab = h.tablist.children[0], view = h.views.children[0], pane = h.panes[0], paneRoot = pane.root;
   paneRoot.savedDraft = "未发送草稿"; paneRoot.savedScrollTop = 321;
@@ -617,8 +878,8 @@ test("侧边名称变化原位同步标签、提示与面板标题，后台标�
   h.api.dispose();
 });
 
-test("侧边名称事件能更新其他主会话下的标签，旧授权与子智能体不受影响", () => {
-  const h = harness();
+test("侧边名称事件能更新其他主会话下的标签，旧授权与子智能体不受影响", async () => {
+  const h = await harness();
   h.api.openSideThread({ id: "side-a", title: "原名称" });
   const tab = h.tablist.children[0], pane = h.panes[0], paneRoot = pane.root;
   pane.callbacks.onStateChange({ threadId: "side-a", running: false, title: "原名称" });
@@ -650,8 +911,8 @@ test("侧边名称事件能更新其他主会话下的标签，旧授权与子�
   h.api.dispose();
 });
 
-test("确认关闭的侧边只移除所属标签与面板，背景关闭不影响当前主会话", () => {
-  const h = harness();
+test("确认关闭的侧边只移除所属标签与面板，背景关闭不影响当前主会话", async () => {
+  const h = await harness();
   h.api.openSideThread({ id: "side-a", title: "侧边 A" });
   const pane = h.panes[0], paneRoot = pane.root;
   h.api.openSubagent({ id: "agent-a", name: "子智能体" });
@@ -671,8 +932,8 @@ test("确认关闭的侧边只移除所属标签与面板，背景关闭不影�
   h.api.dispose();
 });
 
-test("原生关闭事件按会话身份清理保留标签，不依赖当前选中的主会话", () => {
-  const h = harness();
+test("原生关闭事件按会话身份清理保留标签，不依赖当前选中的主会话", async () => {
+  const h = await harness();
   h.api.openSideThread({ id: "side-a", title: "侧边 A" });
   const paneRoot = h.panes[0].root;
   h.state.threadId = "thread-b"; h.api.updateContext(); h.api.openSideThread({ id: "side-b", title: "侧边 B" });
@@ -686,8 +947,8 @@ test("原生关闭事件按会话身份清理保留标签，不依赖当前选�
   h.api.dispose();
 });
 
-test("侧边标签向同文档面板同步显示状态，隐藏标签不会继续作为可见面板", () => {
-  const h = harness();
+test("侧边标签向同文档面板同步显示状态，隐藏标签不会继续作为可见面板", async () => {
+  const h = await harness();
   h.api.openSideThread({ id: "side-a" });
   const pane = h.panes[0];
   assert.equal(pane.visible, true);
@@ -705,8 +966,8 @@ test("侧边标签向同文档面板同步显示状态，隐藏标签不会继�
   assert.equal(pane.disposed, true);
 });
 
-test("会话标签栏和面板内按 Escape 保持展开，文件标签仍沿用原快捷键", () => {
-  const h = harness();
+test("会话标签栏和面板内按 Escape 保持展开，文件标签仍沿用原快捷键", async () => {
+  const h = await harness();
   for (const open of [
     () => h.api.openSideThread({ id: "side-a", title: "侧边 A" }),
     () => h.api.openSubagent({ id: "agent-a", name: "子智能体 A" })
@@ -730,16 +991,47 @@ test("会话标签栏和面板内按 Escape 保持展开，文件标签仍沿用
   h.api.dispose();
 });
 
+// 缓存纯逻辑图片安全校验与命中辅助函数（来自真实 attachments.js ESM），避免在多次预览用例间重复解析大模块。
+let attachmentsPreviewHelpersPromise = null;
+function loadAttachmentsPreviewHelpers() {
+  if (!attachmentsPreviewHelpersPromise) {
+    attachmentsPreviewHelpersPromise = withHarnessMocks({
+      "channels.js": { remoteMediaCandidates: () => [], remoteMediaUrl: value => value },
+      "local-inputs.js": {
+        copyLocalInput() {},
+        desktopImagePattern,
+        imageAttachmentPayload() {},
+        isLocalInput: () => false,
+        localInputBridge: () => null,
+        stagedImageUrl: () => "",
+        stagedVideoPosterUrl: () => "",
+        stagedVideoUrl: () => "",
+        validStagedSingleSlot: () => false,
+        validateLocalInputs: () => ({}),
+      },
+      "transfer-inputs.js": {
+        captureTransferInputs: () => null,
+        hasTransferFiles: () => false,
+        readTransferInputs: async () => [],
+        stageTransferredInputs: async () => [],
+      },
+      "ui/clipboard.js": { readClipboardContent: async () => null },
+      "ui/icons.js": { icon: () => null },
+      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+      "ui/media-menu.js": { bindImageContextMenu() {} },
+    }, async loader => {
+      const mod = await loader.importModule("attachments.js");
+      return {
+        safeInlineImageSource: mod.safeInlineImageSource,
+        mediaPreviewContainsPoint: mod.mediaPreviewContainsPoint,
+      };
+    });
+  }
+  return attachmentsPreviewHelpersPromise;
+}
+
 async function imagePreviewHarness({ onPaneNote } = {}) {
-  const [attachments, media] = await Promise.all([
-    readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
-  ]);
-  const slice = (source, begin, end) => {
-    const start = source.indexOf(begin), finish = source.indexOf(end, start + begin.length);
-    assert.ok(start >= 0 && finish > start);
-    return source.slice(start, finish).replace(/^export /gm, "");
-  };
+  const { safeInlineImageSource, mediaPreviewContainsPoint } = await loadAttachmentsPreviewHelpers();
   const timers = new Map();
   let nextTimerId = 1;
   const makeClassList = initial => {
@@ -783,42 +1075,65 @@ async function imagePreviewHarness({ onPaneNote } = {}) {
     };
     return el;
   };
-  const body = node("body"), window = {};
-  window.parent = window;
-  const context = vm.createContext({
-    window, location: { origin: "http://127.0.0.1:45222" },
-    document: { body, activeElement: null, documentElement: { dataset: {} }, querySelector: () => null },
-    desktopImagePattern, atob, TextDecoder,
-    $: () => null, element: node, button: (text = "", aria = "", onClick = null, className = "") => {
-      const b = node("button", className, text);
-      if (aria) b.setAttribute("aria-label", aria);
-      if (typeof onClick === "function") b.onclick = onClick;
-      return b;
+  const body = node("body"), win = {};
+  win.parent = win;
+  const doc = { body, activeElement: null, documentElement: { dataset: {} }, querySelector: () => null };
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "attachments.js": {
+        bindMediaPreviewDismiss: () => () => {},
+        closeActiveMediaPreviews() {
+          for (const dialog of body.children) if (dialog.open) dialog.close();
+        },
+        fitMediaPreview: () => ({ resize() {}, dispose() {} }),
+        mediaPreviewContainsPoint,
+        safeInlineImageSource,
+        setVideoPreviewObserver() {},
+      },
+      "channels.js": { remoteMediaUrl: value => value },
+      "local-inputs.js": { desktopImagePattern },
+      "markdown.js": { renderMermaidBlocks() {}, withStableMessageLayout: (_a, fn) => fn?.() },
+      "ui/dom.js": {
+        $: () => null,
+        element: node,
+        button: (text = "", aria = "", onClick = null, className = "") => {
+          const b = node("button", className, text);
+          if (aria) b.setAttribute("aria-label", aria);
+          if (typeof onClick === "function") b.onclick = onClick;
+          return b;
+        },
+      },
+      "ui/icons.js": { icon: () => node("icon") },
+      "ui/media-menu.js": { bindImageContextMenu() {} },
+      "ui/popup.js": { activePopup: null, closePopup() {} },
+      "ui/image-zoom.js": { enableImagePreviewZoom: () => () => {} },
+      "core/state.js": { pageLeaving: false, session: {} },
+      "core/pane-registry.js": {
+        conversationPaneFromNode: onPaneNote ? () => ({ noteOpenedMediaPreview: onPaneNote }) : () => null,
+        getMainConversationPane: () => null,
+        getSideConversationPanes: () => [],
+        readMainSessionState: () => ({}),
+      },
+      "features/session/capabilities.js": { privateInputScope: () => "" },
+      "features/session/related.js": { rememberTransientHistory() {} },
+      "features/shell-state.js": { composerScroll: null, messagesWidthAnchor: null },
     },
-    activePopup: null, closePopup() {},
-    closeActiveMediaPreviews() {
-      for (const dialog of body.children) if (dialog.open) dialog.close();
+    globals: {
+      window: win,
+      location: { origin: "http://127.0.0.1:45222" },
+      document: doc,
+      setTimeout(fn, delay) {
+        const id = nextTimerId++;
+        timers.set(id, { fn, delay: Number(delay) || 0 });
+        return id;
+      },
+      clearTimeout(id) { timers.delete(id); },
     },
-    conversationPaneFromNode: onPaneNote ? () => ({ noteOpenedMediaPreview: onPaneNote }) : () => null,
-    icon: () => node("icon"),
-    rememberTransientHistory() {}, remoteMediaUrl: value => value,
-    fitMediaPreview: () => ({ resize() {}, dispose() {} }),
-    bindImageContextMenu() {}, bindMediaPreviewDismiss: () => () => {},
-    enableImagePreviewZoom: () => () => {},
-    mediaPreviewContainsPoint: () => false,
-    setTimeout(fn, delay) {
-      const id = nextTimerId++;
-      timers.set(id, { fn, delay: Number(delay) || 0 });
-      return id;
-    },
-    clearTimeout(id) { timers.delete(id); },
   });
-  vm.runInContext([
-    slice(attachments, "function detectImageMime(", "function dataUrl("),
-    slice(attachments, "export function mediaPreviewContainsPoint(", "export function bindMediaPreviewDismiss("),
-    slice(media, "export function openImagePreview(", "export function messageImageOwner("),
-  ].join("\n"), context);
-  return { body, timers, show: context.openImagePreview, mediaPreviewContainsPoint: context.mediaPreviewContainsPoint,
+  trackLoader(loader);
+  const { openImagePreview } = await loader.importModule("features/messages/media-state.js");
+  return {
+    body, timers, show: openImagePreview, mediaPreviewContainsPoint,
     runTimersUpTo(maxDelay) {
       for (const [id, entry] of [...timers.entries()]) {
         if (entry.delay <= maxDelay) {
@@ -827,8 +1142,9 @@ async function imagePreviewHarness({ onPaneNote } = {}) {
         }
       }
     },
-    open: source => context.openImagePreview({ getAttribute: () => null, isConnected: true, focus() {} },
-      { originalImageSource: source, alt: "图片.png" }) };
+    open: source => openImagePreview({ getAttribute: () => null, isConnected: true, focus() {} },
+      { originalImageSource: source, alt: "图片.png" }),
+  };
 }
 
 const stagedPreviewImage = "/api/desktop/input-files/00000000-0000-4000-8000-000000000001/0/image";
@@ -894,8 +1210,8 @@ test("图片预览加载态不再渲染取消按钮，超时读取不到图片�
   assert.equal(page2.timers.size, 0, "关闭弹窗必须清理全部加载与超时定时器");
 });
 
-test("侧边标签只接受自身原生执行状态，隐藏后仍同步旋转图标并在结束时恢复", () => {
-  const h = harness();
+test("侧边标签只接受自身原生执行状态，隐藏后仍同步旋转图标并在结束时恢复", async () => {
+  const h = await harness();
   h.api.openSideThread({ id: "side-a", title: "侧边 A", running: true });
   const button = h.tablist.children[0].children[0], symbol = button.children[0];
   const paneA = h.panes[0];
@@ -919,7 +1235,7 @@ test("侧边标签只接受自身原生执行状态，隐藏后仍同步旋转�
 });
 
 test("侧边执行优先于未读，隐藏标签和切换主会话保持独立并只接受自身已读确认", async () => {
-  const h = harness();
+  const h = await harness();
   h.api.openSideThread({ id: "side-a", title: "侧边 A", running: true, hasUnreadTurn: true });
   const button = h.tablist.children[0].children[0], symbol = button.children[0];
   const original = symbol.innerHTML, paneA = h.panes[0];
@@ -954,9 +1270,9 @@ test("侧边执行优先于未读，隐藏标签和切换主会话保持独立�
   h.api.dispose();
 });
 
-test("侧边同文档面板的已读确认同步外层菜单，隐藏与切换主会话保留同步，释放后停止", () => {
+test("侧边同文档面板的已读确认同步外层菜单，隐藏与切换主会话保留同步，释放后停止", async () => {
   const read = [];
-  const h = harness({ onSideThreadRead: threadId => read.push(threadId) });
+  const h = await harness({ onSideThreadRead: threadId => read.push(threadId) });
   h.api.openSideThread({ id: "side-a", title: "侧边 A", hasUnreadTurn: true });
   h.api.openSideThread({ id: "side-b", title: "侧边 B" });
   h.api.openSubagent({ id: "agent-a", name: "子智能体 A" });
@@ -973,11 +1289,11 @@ test("侧边同文档面板的已读确认同步外层菜单，隐藏与切换�
   assert.deepEqual(read, ["side-a", "side-a"], "释放后不再触发外层已读回调");
 });
 
-test("侧边初次打开区分审批、回复及类型未知的等待，普通文件标签保持图标", () => {
+test("侧边初次打开区分审批、回复及类型未知的等待，普通文件标签保持图标", async () => {
   for (const [state, extra] of [["waiting", { priority: { attentionState: "waiting" } }],
     ["approval", { requests: [{ method: "item/permissions/requestApproval" }] }],
     ["reply", { requests: [{ id: "question", method: "remote/requestUserInputAsync" }] }]]) {
-    const h = harness();
+    const h = await harness();
     h.api.openSideThread({ id: "side-a", title: "待处理", ...extra });
     assert.equal(h.tablist.children[0].children[0].children[0].classList.contains(state), true);
     assert.equal(h.tablist.children[0].children[0].children[0].classList.contains("unread"), false);
@@ -987,8 +1303,8 @@ test("侧边初次打开区分审批、回复及类型未知的等待，普通�
   }
 });
 
-test("侧边标签按统一九状态显示，后台异常与定时更新保留原面板和选中项", () => {
-  const updates = [], h = harness({ onSideThreadState: (id, value) => updates.push({ id, value }) });
+test("侧边标签按统一九状态显示，后台异常与定时更新保留原面板和选中项", async () => {
+  const updates = [], h = await harness({ onSideThreadState: (id, value) => updates.push({ id, value }) });
   const schedule = { count: 2, nextSendAtMs: Date.now() + 60_000 };
   const cases = [
     ["approval", { running: true, hasUnreadTurn: true, requests: [{ method: "item/permissions/requestApproval" }] }],
@@ -1033,7 +1349,7 @@ test("侧边标签按统一九状态显示，后台异常与定时更新保留�
   h.api.dispose();
 });
 
-test("占用锁只认明确外部持有，解除后恢复剩余状态且隐藏标签同步菜单", () => {
+test("占用锁只认明确外部持有，解除后恢复剩余状态且隐藏标签同步菜单", async () => {
   for (const detail of [{ readOnly: true }, { externalWriter: "true" }, { externalWriter: null },
     { sideThreadAttention: { externalWriter: true } }])
     assert.equal(sessionStatusPresentation(detail).state, "idle");
@@ -1046,7 +1362,7 @@ test("占用锁只认明确外部持有，解除后恢复剩余状态且隐藏�
     assert.equal(sessionStatusPresentation({ ...detail, externalWriter: true }).state, "occupied");
     assert.equal(sessionStatusPresentation({ ...detail, externalWriter: false }).state, expected);
   }
-  const updates = [], h = harness({ onSideThreadState: (id, value) => updates.push([id, value]) });
+  const updates = [], h = await harness({ onSideThreadState: (id, value) => updates.push([id, value]) });
   h.api.openSideThread({ id: "held-side", title: "占用的侧边", externalWriter: true, hasUnreadTurn: true });
   const tab = h.tablist.children[0], symbol = tab.children[0].children[0], pane = h.panes[0];
   assert.equal(symbol.getAttribute("data-state"), "occupied");
@@ -1065,8 +1381,8 @@ test("占用锁只认明确外部持有，解除后恢复剩余状态且隐藏�
   h.api.dispose();
 });
 
-test("侧边定时摘要按版本更新，取消后的旧面板状态和旧目录不能恢复时钟", () => {
-  const h = harness(), summary = { count: 1, nextSendAtMs: Date.now() + 60_000 };
+test("侧边定时摘要按版本更新，取消后的旧面板状态和旧目录不能恢复时钟", async () => {
+  const h = await harness(), summary = { count: 1, nextSendAtMs: Date.now() + 60_000 };
   h.api.openSideThread({ id: "side-clock", title: "定时侧边",
     scheduledMessageSummary: summary, scheduledMessageRevision: 10 });
   const symbol = h.tablist.children[0].children[0].children[0], pane = h.panes[0];
@@ -1118,7 +1434,7 @@ test("九状态逐级回落：审批优先回复，未读优先后台，隐藏�
   item.scheduledMessageSummary = null; state("idle");
 });
 
-test("后台图标只接受原生任务明细或摘要，空明细撤下旧摘要且不会覆盖未读", () => {
+test("后台图标只接受原生任务明细或摘要，空明细撤下旧摘要且不会覆盖未读", async () => {
   for (const item of [
     { queuedMessages: [{ id: "queued" }], turns: [{ status: "completed" }] },
     { backgroundTaskItems: [], backgroundTasks: "3 shells" },
@@ -1128,7 +1444,7 @@ test("后台图标只接受原生任务明细或摘要，空明细撤下旧摘�
   ]) assert.equal(sessionStatusPresentation(item).state, "idle");
   assert.equal(sessionStatusPresentation({ backgroundTasks: "2 shells, 1 monitor" }).label, "后台任务运行中 · 3 项");
   assert.equal(sessionStatusPresentation({ hasUnreadTurn: true, backgroundTasks: "1 shell" }).state, "unread");
-  const h = harness(), snapshot = { backgroundTaskItems: [{ id: "task", status: "running" }] };
+  const h = await harness(), snapshot = { backgroundTaskItems: [{ id: "task", status: "running" }] };
   h.api.openSideThread({ id: "background-side", title: "后台侧边", ...snapshot, hasUnreadTurn: true });
   const symbol = h.tablist.children[0].children[0].children[0];
   assert.equal(symbol.getAttribute("data-state"), "unread");
@@ -1154,24 +1470,24 @@ test("父会话的回复不会盖住侧边审批，未知等待保留综合提�
     assert.equal(normalizeSessionStatus({ state, label: "说明", icon: "<script>" }).icon, icon);
 });
 
-test("手机和 Android 不打开右侧会话标签，非法目标不创建面板", () => {
+test("手机和 Android 不打开右侧会话标签，非法目标不创建面板", async () => {
   for (const options of [{ desktop: false }, { android: true }]) {
-    const h = harness(options);
+    const h = await harness(options);
     assert.equal(h.api.openSideThread({ id: "side-a" }), false);
     assert.equal(h.api.openSideCreation({ requestId: "request-a" }), null);
     assert.equal(h.tablist.children.length, 0);
     assert.equal(h.toggle.hidden, true);
     h.api.dispose();
   }
-  const h = harness();
+  const h = await harness();
   assert.equal(h.api.openSideThread({ id: "thread-a" }), false);
   assert.equal(h.api.openSideThread({ id: "../outside" }), false);
   assert.equal(h.tablist.children.length, 0);
   h.api.dispose();
 });
 
-test("PC 标签开关位于会话菜单右侧，展开空面板默认打开新标签页且不发读取，隐藏复开不重复新建", () => {
-  const h = harness();
+test("PC 标签开关位于会话菜单右侧，展开空面板默认打开新标签页且不发读取，隐藏复开不重复新建", async () => {
+  const h = await harness();
   assert.equal(h.header.children[1], h.toggle);
   assert.equal(h.toggle.getAttribute("aria-expanded"), "false");
   h.toggle.emit("click");
@@ -1212,16 +1528,8 @@ test("PC 标签开关位于会话菜单右侧，展开空面板默认打开新�
   assert.equal(h.toggle.isConnected, false);
 });
 
-const taskViewSource = await readFile(new URL("../assets/harness/task-views.js", import.meta.url), "utf8");
-const buttonSource = await readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8");
-const motionSource = await readFile(new URL("../assets/harness/ui/motion.js", import.meta.url), "utf8");
-const mobileScreenRawSource = await readFile(new URL("../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8");
-const mobileScreenSource = `${motionSource}\n${mobileScreenRawSource}`;
-const stripModuleSyntax = src => src
-  .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
-  .replace(/^export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, "");
 const settleTask = () => new Promise(resolve => setImmediate(resolve));
-function taskHarness({ detail = true, mobile = false } = {}) {
+async function taskHarness({ detail = true, mobile = false } = {}) {
   const timers = new Map(), listeners = new Map(), windowListeners = new Map(), copies = [], reads = [], stops = [];
   let serial = 0;
   const document = { hidden: false, activeElement: null,
@@ -1265,18 +1573,31 @@ function taskHarness({ detail = true, mobile = false } = {}) {
   const node = (tag, className, text) => new Node(tag, className, text);
   const historyStack = [null], history = { state: null, pushState(state) { historyStack.push(state); this.state = state; },
     back() { historyStack.pop(); this.state = historyStack.at(-1); windowListeners.get("popstate")?.({ state: this.state }); } };
-  const context = vm.createContext({ AbortController, element: node, icon: () => node("svg"), document, history,
-    formatDateTime, formatDurationMs, formatResponsiveDateTimeParts,
-    crypto: { randomUUID: () => "task-test-view" }, copyText: async text => copies.push(text),
-    window: { addEventListener: (name, action) => windowListeners.set(name, action), removeEventListener: name => windowListeners.delete(name) },
-    button: (text, label, action, className) => { const b = node("button", className, text);
-      b.title = label; b.setAttribute("aria-label", label); b.addEventListener("click", action); return b; },
-    setTimeout: (action, delay) => { const id = ++serial; timers.set(id, { action, delay }); return id; },
-    clearTimeout: id => timers.delete(id)
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": {
+        element: node,
+        button: (text, label, action, className) => {
+          const b = node("button", className, text);
+          b.title = label; b.setAttribute("aria-label", label); b.addEventListener("click", action); return b;
+        },
+      },
+      "ui/icons.js": { icon: () => node("svg") },
+      "ui/clipboard.js": { copyText: async text => copies.push(text) },
+    },
+    globals: {
+      document,
+      history,
+      window: {
+        addEventListener: (name, action) => windowListeners.set(name, action),
+        removeEventListener: name => windowListeners.delete(name),
+      },
+      setTimeout: (action, delay) => { const id = ++serial; timers.set(id, { action, delay }); return id; },
+      clearTimeout: id => timers.delete(id),
+    },
   });
-  vm.runInContext([buttonSource, mobileScreenSource, taskViewSource]
-    .map(stripModuleSyntax)
-    .join("\n"), context);
+  const releaseLoader = trackLoader(loader);
+  const { mountMobileTaskView, mountTaskView } = await loader.importModule("task-views.js");
   const host = node("main"), pending = new Map(), opened = [];
   const h = { host, timers, listeners, windowListeners, copies, reads, stops, opened, pending, document,
     identity: { deviceId: "device", cacheScope: "scope-a", connectionVersion: 1, threadId: "thread-a", connected: true },
@@ -1289,7 +1610,15 @@ function taskHarness({ detail = true, mobile = false } = {}) {
   const options = { item: detail ? { kind: "task", taskId: "task-a", title: h.row.name } : { kind: "records" },
     getContext: () => h.identity, read: async (...args) => { reads.push(args); return h.reader(...args); },
     stop: async args => { stops.push(args); return h.stopper(args); }, pending, openTask: task => opened.push(task) };
-  h.page = mobile ? context.mountMobileTaskView(host, options) : context.mountTaskView(host, options);
+  const rawPage = mobile ? mountMobileTaskView(host, options) : mountTaskView(host, options);
+  let pageDisposed = false;
+  const disposePage = (...args) => {
+    if (pageDisposed) return;
+    pageDisposed = true;
+    try { rawPage.dispose(...args); } finally { releaseLoader(); }
+  };
+  trackCleanup(() => disposePage());
+  h.page = { ...rawPage, dispose: disposePage };
   const flatten = root => [root, ...root.children.flatMap(flatten)];
   h.all = className => flatten(host).filter(node => node.classList.contains(className));
   h.find = className => h.all(className)[0];
@@ -1302,7 +1631,7 @@ function taskHarness({ detail = true, mobile = false } = {}) {
 
 test("后台任务能力失效时清除旧记录、名称与详情内容，不再展示停止按钮或轮询", async () => {
   for (const detail of [false, true]) {
-    const h = taskHarness({ detail }); await h.start();
+    const h = await taskHarness({ detail }); await h.start();
     assert.equal(h.timers.size, 1);
     if (detail) { assert.equal(h.find("task-stop").hidden, false); assert.ok(h.find("task-detail-content").textContent); }
     else assert.equal(h.all("task-record").length, 1);
@@ -1322,7 +1651,7 @@ test("后台任务能力失效时清除旧记录、名称与详情内容，不�
 });
 
 test("任务详情保留完整原名，元数据按状态、耗时、开始时间排列，结束后原位显示真实退出码", async () => {
-  const h = taskHarness(); h.row.name = "<script>原生命令</script>\n" + "很长的任务名称".repeat(40); await h.start();
+  const h = await taskHarness(); h.row.name = "<script>原生命令</script>\n" + "很长的任务名称".repeat(40); await h.start();
   assert.equal(h.find("task-detail-name").textContent, h.row.name);
   assert.equal(h.find("task-detail-name").title, h.row.name);
   assert.equal(h.all("task-view-heading").length, 0, "PC 内容不重复提供任务详情页头");
@@ -1347,7 +1676,7 @@ test("任务详情保留完整原名，元数据按状态、耗时、开始时�
 });
 
 test("任务详情停止在途与已受理保持原生执行状态，重复点击不重发，原生终态接替右侧按钮", async () => {
-  const h = taskHarness(); let finish; h.stopper = () => new Promise(resolve => { finish = resolve; }); await h.start();
+  const h = await taskHarness(); let finish; h.stopper = () => new Promise(resolve => { finish = resolve; }); await h.start();
   const action = h.find("task-stop"); action.emit("click");
   // 停止请求在途使用锁宽 Loading：保留“停止任务”原宽度并通过 aria-busy / aria-label 表达“正在请求停止”，不再切换为“请求中…”引起横向抖动。
   assert.equal(action.textContent, "停止任务"); assert.equal(action.disabled, true);
@@ -1365,7 +1694,7 @@ test("任务详情停止在途与已受理保持原生执行状态，重复点�
 
 test("任务详情自然完成先于停止回执时保留完成结果，迟到失败也不重建停止状态", async () => {
   for (const failure of [false, true]) {
-    const h = taskHarness(); let resolve, reject;
+    const h = await taskHarness(); let resolve, reject;
     h.stopper = () => new Promise((ok, fail) => { resolve = ok; reject = fail; }); await h.start();
     h.find("task-stop").emit("click"); h.row = { ...h.row, status: "completed", exitCode: 0 }; await h.refresh();
     if (failure) reject(new Error("迟到传输失败")); else resolve({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" });
@@ -1377,7 +1706,7 @@ test("任务详情自然完成先于停止回执时保留完成结果，迟到�
 
 test("任务详情明确停止失败保留错误并允许主动重试，未知回执禁用按钮且不重发", async () => {
   for (const outcomeUnknown of [false, true]) {
-    const h = taskHarness(); h.stopper = () => { throw Object.assign(new Error("原生停止失败详情"), { code: 409, outcomeUnknown }); }; await h.start();
+    const h = await taskHarness(); h.stopper = () => { throw Object.assign(new Error("原生停止失败详情"), { code: 409, outcomeUnknown }); }; await h.start();
     h.find("task-stop").emit("click"); await settleTask(); await h.refresh();
     assert.match(h.find("task-view-note").textContent, /原生停止失败详情/);
     assert.equal(h.find("task-state").textContent, "执行中");
@@ -1392,17 +1721,17 @@ test("任务详情明确停止失败保留错误并允许主动重试，未知�
 });
 
 test("任务详情停止响应身份不匹配保留未知回执，原生已请求停止不会再派发", async () => {
-  const h = taskHarness(); h.stopper = () => ({ ok: true, threadId: "another", taskId: "task-a", status: "requested" }); await h.start();
+  const h = await taskHarness(); h.stopper = () => ({ ok: true, threadId: "another", taskId: "task-a", status: "requested" }); await h.start();
   h.find("task-stop").emit("click"); await settleTask();
   assert.equal(h.find("task-stop").textContent, "结果待确认"); assert.equal(h.pending.size, 1); h.page.dispose();
-  const native = taskHarness(); native.row.stopRequested = true; await native.start();
+  const native = await taskHarness(); native.row.stopRequested = true; await native.start();
   assert.equal(native.find("task-stop").textContent, "已请求停止"); assert.equal(native.find("task-stop").disabled, true);
   native.find("task-stop").emit("click"); assert.equal(native.stops.length, 0); native.page.dispose();
 });
 
 test("任务详情只读、断线、缺少停止能力和状态不可靠时不能停止，最近输出不冒充实时输出", async () => {
   for (const kind of ["readonly", "disconnected", "no-capability", "no-token", "unknown", "reason"]) {
-    const h = taskHarness(); await h.start();
+    const h = await taskHarness(); await h.start();
     if (kind === "readonly") h.identity.readOnly = true;
     if (kind === "disconnected") h.identity.connected = false;
     if (kind === "no-capability") h.row.canStop = false;
@@ -1420,7 +1749,7 @@ test("任务详情只读、断线、缺少停止能力和状态不可靠时不�
 });
 
 test("任务详情标签、换行和复制保留原文，刷新不抢选中标签与阅读位置", async () => {
-  const h = taskHarness(); h.row.summary = "原生执行摘要"; await h.start();
+  const h = await taskHarness(); h.row.summary = "原生执行摘要"; await h.start();
   const content = h.find("task-detail-content"), output = h.tab("output"), command = h.tab("command");
   assert.equal(output.getAttribute("aria-selected"), "true"); assert.equal(h.find("task-detail-truncated").hidden, false);
   assert.equal(output.getAttribute("aria-label"), "实时输出（已截取）");
@@ -1444,7 +1773,7 @@ test("任务详情标签、换行和复制保留原文，刷新不抢选中标�
 });
 
 test("任务详情保留原生摘要和输出错误，结束输出未补齐时保留最近输出及真实截取标记", async () => {
-  const h = taskHarness(); await h.start();
+  const h = await taskHarness(); await h.start();
   const original = h.row.output;
   h.row.outputError = "实时读取失败"; await h.refresh();
   assert.equal(h.tab("output").title, "最近输出");
@@ -1460,7 +1789,7 @@ test("任务详情保留原生摘要和输出错误，结束输出未补齐时�
 });
 
 test("任务详情空输出不伪造退出码或复制占位，原生运行代次变化清掉旧输出", async () => {
-  const h = taskHarness(); await h.start();
+  const h = await taskHarness(); await h.start();
   h.row = { ...h.row, token: "run-b", output: undefined, command: "", outputKind: undefined, elapsedMs: undefined, startedAtMs: undefined };
   await h.refresh();
   assert.equal(h.find("task-detail-content").textContent, "暂无输出"); assert.equal(h.find("task-detail-exit").hidden, true);
@@ -1470,7 +1799,7 @@ test("任务详情空输出不伪造退出码或复制占位，原生运行代�
 });
 
 test("任务详情隐藏和关闭只取消读取，迟到读取或停止回执不能污染新授权", async () => {
-  const h = taskHarness(); await h.start(); let readDone, stopDone;
+  const h = await taskHarness(); await h.start(); let readDone, stopDone;
   h.find("task-detail-content").scrollTop = 80;
   h.stopper = () => new Promise(resolve => { stopDone = resolve; }); h.find("task-stop").emit("click");
   h.reader = () => new Promise(resolve => { readDone = resolve; }); h.page.open();
@@ -1484,7 +1813,7 @@ test("任务详情隐藏和关闭只取消读取，迟到读取或停止回执�
 });
 
 test("任务详情读取身份错配时禁用停止，未通知刷新前更换会话身份也不能派发", async () => {
-  const h = taskHarness(); await h.start(); h.reader = () => ({ ...h.response(), taskId: "wrong-task" }); await h.refresh();
+  const h = await taskHarness(); await h.start(); h.reader = () => ({ ...h.response(), taskId: "wrong-task" }); await h.refresh();
   assert.equal(h.find("task-stop").hidden, true); assert.match(h.find("task-view-note").textContent, /身份/);
   h.reader = () => h.response(); await h.refresh(); h.identity.cacheScope = "scope-other";
   h.find("task-stop").emit("click"); assert.equal(h.stops.length, 0); h.page.dispose();
@@ -1496,7 +1825,7 @@ test("手机任务详情页头固定显示任务详情与返回，不带原生�
       if (entry.delay === MOBILE_SCREEN_FALLBACK_MS) { h.timers.delete(id); entry.action(); }
     }
   };
-  const h = taskHarness({ mobile: true }); h.row.name = "很长的原生命令".repeat(40); await h.start();
+  const h = await taskHarness({ mobile: true }); h.row.name = "很长的原生命令".repeat(40); await h.start();
   const head = h.find("session-tools-heading"); assert.equal(head.children[0].textContent, "任务详情");
   assert.equal(head.children[1].textContent, "返回"); assert.equal(h.find("task-detail-name").textContent, h.row.name);
   h.page.back();
@@ -1504,7 +1833,7 @@ test("手机任务详情页头固定显示任务详情与返回，不带原生�
   flushExitTimers(h);
   assert.equal(h.host.children.length, 0); assert.equal(h.stops.length, 0);
   assert.equal(h.listeners.size, 0); assert.equal(h.windowListeners.size, 0);
-  const listH = taskHarness({ mobile: true, detail: false }); await listH.start();
+  const listH = await taskHarness({ mobile: true, detail: false }); await listH.start();
   assert.equal(listH.find("session-tools-heading").children[0].textContent, "后台任务");
   listH.page.back();
   assert.equal(listH.host.children[0]?.classList.contains("session-tools-visible"), false, "列表返回时应先移除 session-tools-visible 播放 165ms 退场动画");
@@ -1513,7 +1842,7 @@ test("手机任务详情页头固定显示任务详情与返回，不带原生�
 });
 
 test("任务记录切回可见、只读态变化、失败恢复及增量轮询均原位复用按钮节点，避免 hover 高亮重复闪烁", async () => {
-  const h = taskHarness({ detail: false });
+  const h = await taskHarness({ detail: false });
   const rowA = { id: "task-a", name: "node --test a.mjs", status: "completed", elapsedMs: 12000, completedAtMs: Date.UTC(2026, 11, 1, 5, 50, 0), exitCode: 0 };
   const rowB = { id: "task-b", name: "node --test b.mjs", status: "failed", elapsedMs: 33000, completedAtMs: Date.UTC(2026, 11, 1, 5, 54, 0), exitCode: 1 };
   let rows = [rowB, rowA];
@@ -1588,8 +1917,8 @@ test("任务记录切回可见、只读态变化、失败恢复及增量轮询�
   h.page.dispose();
 });
 
-test("新标签入口原位替换、记录按会话复用，失效标签不能借用当前身份",()=>{
-  const h=harness();
+test("新标签入口原位替换、记录按会话复用，失效标签不能借用当前身份", async () => {
+  const h = await harness();
   h.api.openFile("README.md");const file=h.visibleTabs()[0],view=h.visibleViews()[0];view.readingPosition=47;
   const plus=h.toolbar.children.find(n=>n.getAttribute("aria-label")==="新建标签页");
   plus.emit("click"); const first=h.renderers.at(-1);
@@ -1610,8 +1939,8 @@ test("新标签入口原位替换、记录按会话复用，失效标签不能�
   assert.equal(h.visibleTabs().length,3);h.api.dispose();
 });
 
-test("隐藏创建等待面板保留原操作，迟到会话标签可在隐藏状态接替", () => {
-  const h = harness(), closed = [];
+test("隐藏创建等待面板保留原操作，迟到会话标签可在隐藏状态接替", async () => {
+  const h = await harness(), closed = [];
   const pending = h.api.openSideCreation({ requestId: "request-a", onClose: () => closed.push(true) });
   h.toggle.emit("click");
   assert.equal(pending.isVisible(), false);
@@ -1627,8 +1956,8 @@ test("隐藏创建等待面板保留原操作，迟到会话标签可在隐藏�
   h.api.dispose();
 });
 
-test("PC 新建等待在右侧标签显示，重复操作复用标签，关闭只结束展示", () => {
-  const h = harness(), closed = [];
+test("PC 新建等待在右侧标签显示，重复操作复用标签，关闭只结束展示", async () => {
+  const h = await harness(), closed = [];
   h.api.openFile("keep.md");
   const pending = h.api.openSideCreation({ requestId: "request-a", onClose: () => closed.push("a") });
   assert.equal(h.dock.hidden, false);
@@ -1652,8 +1981,8 @@ test("PC 新建等待在右侧标签显示，重复操作复用标签，关闭�
   h.api.dispose();
 });
 
-test("后台创建等待句柄只更新或关闭所属会话，不操作当前会话的同名等待标签", () => {
-  const h = harness();
+test("后台创建等待句柄只更新或关闭所属会话，不操作当前会话的同名等待标签", async () => {
+  const h = await harness();
   const first = h.api.openSideCreation({ requestId: "request-a" });
   h.state.threadId = "thread-b"; h.api.updateContext();
   const second = h.api.openSideCreation({ requestId: "request-a" });
@@ -1675,8 +2004,8 @@ test("后台创建等待句柄只更新或关闭所属会话，不操作当前�
   h.api.dispose();
 });
 
-test("侧边正文打开文件交给外层同级标签，保留侧边面板、行号和读取身份", () => {
-  const h = harness();
+test("侧边正文打开文件交给外层同级标签，保留侧边面板、行号和读取身份", async () => {
+  const h = await harness();
   h.api.openSideThread({ id: "side-a", title: "侧边 A" });
   const pane = h.panes[0], paneRoot = pane.root, paneView = h.views.children[0];
   const draft = { text: "侧边原草稿", scroll: 120 };
@@ -1699,8 +2028,8 @@ test("侧边正文打开文件交给外层同级标签，保留侧边面板、�
   h.api.dispose();
 });
 
-test("侧边文件回调拒绝非激活标签、后台主会话及授权失效后的请求", () => {
-  const h = harness(); h.api.openSideThread({ id: "side-a" });
+test("侧边文件回调拒绝非激活标签、后台主会话及授权失效后的请求", async () => {
+  const h = await harness(); h.api.openSideThread({ id: "side-a" });
   const pane = h.panes[0];
   h.api.openSideThread({ id: "side-b" });
   pane.callbacks.onOpenFile("src/app.js", 8);
@@ -1718,8 +2047,8 @@ test("侧边文件回调拒绝非激活标签、后台主会话及授权失效�
   h.api.dispose();
 });
 
-test("侧边与主会话及不同侧边的同名文件分别读取，切换后保留来源标签", () => {
-  const h = harness(), path = "/repo/readme.md";
+test("侧边与主会话及不同侧边的同名文件分别读取，切换后保留来源标签", async () => {
+  const h = await harness(), path = "/repo/readme.md";
   h.api.openFile(path); const mainFile = h.renderers[0];
   const sendFrom = (id, kind = "side") => {
     h.api[kind === "side" ? "openSideThread" : "openSubagent"]({ id });
@@ -1744,10 +2073,12 @@ test("侧边与主会话及不同侧边的同名文件分别读取，切换后�
   assert.equal(h.visibleTabs().length, 0); h.api.dispose();
 });
 
-test("普通手机和 Android 保留原页文件预览，销毁后不再响应打开文件", () => {
+test("普通手机和 Android 保留原页文件预览，销毁后不再响应打开文件", async () => {
   for (const options of [{ desktop: false }, { android: true }]) {
-    const mobile = harness(options); mobile.api.openFile("src/app.js", 7);
-    assert.equal(mobile.renderers.length, 1); assert.deepEqual(mobile.renderers[0].calls, [["file", "src/app.js", 7]]);
+    const mobile = await harness(options); mobile.api.openFile("src/app.js", 7);
+    assert.equal(mobile.renderers.length, 1);
+    // 移动端首次创建原页预览（mountSessionToolPages 内部 updateContext）+ applyMobileOverride 同步上下文 + openFile("src/app.js", 7)。
+    assert.deepEqual(mobile.renderers[0].calls, [["context"], ["context"], ["file", "src/app.js", 7]]);
     mobile.api.dispose();
     mobile.api.openFile("src/other.js", 1);
     assert.equal(mobile.renderers.length, 1);
@@ -1755,59 +2086,69 @@ test("普通手机和 Android 保留原页文件预览，销毁后不再响应�
 });
 
 test("新标签页功能入口包在居中内容区中，样式限制卡片最小/最大尺寸并按 4/6 线居中", async () => {
-  const h = taskHarness({ detail: false });
   const chosen = [];
-  const host = h.host;
-  host.replaceChildren();
-  const context = vm.createContext({
-    element: (tag, className = "", text = "") => {
-      const node = { tag, className, text, children: [], attributes: new Map(), disabled: false, title: "",
-        append(...items) { for (const item of items) { item.parent = this; this.children.push(item); } },
-        remove() { if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this); },
-        setAttribute(k, v) { this.attributes.set(k, String(v)); },
+  const makeNode = (tag, className = "", text = "") => {
+    const node = {
+      tag, className, text, children: [], attributes: new Map(), disabled: false, title: "",
+      append(...items) { for (const item of items) { item.parent = this; this.children.push(item); } },
+      remove() { if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this); },
+      replaceChildren(...items) { this.text = ""; this.children = []; this.append(...items); },
+      setAttribute(k, v) { this.attributes.set(k, String(v)); },
+      get textContent() { return this.text + this.children.map(c => c.textContent).join(""); },
+      set textContent(v) { this.text = String(v); this.children = []; },
+    };
+    return node;
+  };
+  const host = makeNode("main");
+  await withHarnessMocks({
+    "ui/dom.js": {
+      element: makeNode,
+      button: (text, label, action, className) => ({
+        tag: "button", className, text, label, action, disabled: false,
+        children: [], attributes: new Map(),
+        append(...items) { this.children.push(...items); },
         get textContent() { return this.text + this.children.map(c => c.textContent).join(""); },
-        set textContent(v) { this.text = String(v); this.children = []; } };
-      return node;
+      }),
     },
-    icon: name => ({ tag: "svg", className: `icon-${name}`, text: "", children: [], get textContent() { return ""; } }),
-    button: (text, label, action, className) => ({ tag: "button", className, text, label, action, disabled: false,
-      children: [], attributes: new Map(), append(...items) { this.children.push(...items); },
-      get textContent() { return this.text + this.children.map(c => c.textContent).join(""); } }),
-    formatDateTime, formatDurationMs, formatResponsiveDateTimeParts,
+    "ui/icons.js": {
+      icon: name => ({ tag: "svg", className: `icon-${name}`, text: "", children: [], get textContent() { return ""; } }),
+    },
+    "ui/clipboard.js": { copyText: async () => {} },
+  }, async loader => {
+    const { mountTaskLauncher } = await loader.importModule("task-views.js");
+    const launcher = mountTaskLauncher(host, () => ({ threadId: "t1", canCreateSide: true, taskScopeSupported: true, subagentsEnabled: true }), id => chosen.push(id));
+    launcher.open();
+    const section = host.children[0];
+    assert.equal(section.className, "task-launcher");
+    assert.equal(section.children.length, 1);
+    const content = section.children[0];
+    assert.equal(content.className, "task-launcher-content");
+    assert.equal(content.children[0].tag, "h2");
+    assert.equal(content.children[0].textContent, "打开");
+    const grid = content.children[1];
+    assert.equal(grid.className, "task-launcher-grid");
+    assert.deepEqual(grid.children.map(card => card.label), ["查看变更", "浏览文件", "创建侧边会话", "子智能体", "后台任务", "终端"]);
+    assert.equal(grid.children[3].disabled, false);
+    assert.equal(grid.children.at(-1).disabled, true);
+    grid.children[0].action();
+    grid.children[3].action();
+    assert.deepEqual(chosen, ["changes", "subagents"]);
+    const disabledLauncher = mountTaskLauncher(host, () => ({ threadId: "t1", canCreateSide: true, taskScopeSupported: true, subagentsEnabled: false }), () => {});
+    disabledLauncher.open();
+    assert.equal(host.children[1].children[0].children[1].children[3].disabled, true, "当前会话不支持子智能体时禁用该入口");
+    disabledLauncher.dispose();
+    let dynCtx = { threadId: "t1", canCreateSide: true, taskScopeSupported: true, subagentsEnabled: true, relatedViewKind: "subagent" };
+    const dynLauncher = mountTaskLauncher(host, () => dynCtx, () => {});
+    dynLauncher.open();
+    const dynSubCard = host.children[1].children[0].children[1].children[3];
+    assert.equal(dynSubCard.disabled, true, "主视图处于关联会话时新标签页应禁用子智能体卡片");
+    dynCtx = { ...dynCtx, relatedViewKind: "" };
+    dynLauncher.setVisible(true);
+    assert.equal(dynSubCard.disabled, false, "隐藏切回可见时应即时刷新新标签页禁用态");
+    dynLauncher.dispose();
+    launcher.dispose();
+    assert.equal(host.children.length, 0);
   });
-  vm.runInContext(stripModuleSyntax(taskViewSource), context);
-  const launcher = context.mountTaskLauncher(host, () => ({ threadId: "t1", canCreateSide: true, taskScopeSupported: true, subagentsEnabled: true }), id => chosen.push(id));
-  launcher.open();
-  const section = host.children[0];
-  assert.equal(section.className, "task-launcher");
-  assert.equal(section.children.length, 1);
-  const content = section.children[0];
-  assert.equal(content.className, "task-launcher-content");
-  assert.equal(content.children[0].tag, "h2");
-  assert.equal(content.children[0].textContent, "打开");
-  const grid = content.children[1];
-  assert.equal(grid.className, "task-launcher-grid");
-  assert.deepEqual(grid.children.map(card => card.label), ["查看变更", "浏览文件", "创建侧边会话", "子智能体", "后台任务", "终端"]);
-  assert.equal(grid.children[3].disabled, false);
-  assert.equal(grid.children.at(-1).disabled, true);
-  grid.children[0].action();
-  grid.children[3].action();
-  assert.deepEqual(chosen, ["changes", "subagents"]);
-  const disabledLauncher = context.mountTaskLauncher(host, () => ({ threadId: "t1", canCreateSide: true, taskScopeSupported: true, subagentsEnabled: false }), () => {});
-  disabledLauncher.open();
-  assert.equal(host.children[1].children[0].children[1].children[3].disabled, true, "当前会话不支持子智能体时禁用该入口");
-  disabledLauncher.dispose();
-  let dynCtx = { threadId: "t1", canCreateSide: true, taskScopeSupported: true, subagentsEnabled: true, relatedViewKind: "subagent" };
-  const dynLauncher = context.mountTaskLauncher(host, () => dynCtx, () => {});
-  dynLauncher.open();
-  const dynSubCard = host.children[1].children[0].children[1].children[3];
-  assert.equal(dynSubCard.disabled, true, "主视图处于关联会话时新标签页应禁用子智能体卡片");
-  dynCtx = { ...dynCtx, relatedViewKind: "" };
-  dynLauncher.setVisible(true);
-  assert.equal(dynSubCard.disabled, false, "隐藏切回可见时应即时刷新新标签页禁用态");
-  dynLauncher.dispose();
-  launcher.dispose();
-  assert.equal(host.children.length, 0);
 
   const css = loadHarnessCss();
   const launcherDecls = css.getDeclarations(".task-launcher", { media: null, container: null });
@@ -1867,7 +2208,7 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭其他、�
   assert.equal(css.getDeclarationValue(".workspace-reader-tab:hover > .workspace-reader-tab-close", "visibility"), "visible");
   assert.match(iconsSource, /closeOthers:\s*'<path /, "icons.js 应提供关闭其他标签页线性图标");
 
-  const h = harness();
+  const h = await harness();
   // 在另一个会话中也放一个标签，确认批量关闭只影响当前会话
   h.state.threadId = "thread-other";
   h.api.openFile("other.md");
@@ -2026,7 +2367,7 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭其他、�
 });
 
 test("任务记录列表项保持固定高度，超长或多行标题单行省略且完整命令保留在提示中", async () => {
-  const h = taskHarness({ detail: false });
+  const h = await taskHarness({ detail: false });
   const multiLineCommand = "Write-Output 'line1'\nGet-ChildItem -Path 'E:\\\\code\\\\very-long-path'\nFormat-Table -AutoSize";
   h.row = {
     id: "task-long",
@@ -2090,14 +2431,12 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
     sessionToolsSrc,
     mediaStateSrc,
     workspacePreviewSrc,
-    imageZoomSrc,
   ] = await Promise.all([
     readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/ui/image-zoom.js", import.meta.url), "utf8"),
   ]);
 
   // 1) mountPicture 行为验证：静态容器无滚轮缩放，支持 picture（/api/workspace/media/）与 image（安全 SVG），
@@ -2132,17 +2471,23 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
       listeners,
     };
   };
-  const ctx = vm.createContext({
-    AbortController,
-    document: { createElement: makeNode, createTextNode: text => ({ text }) },
-    createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
-    bindImageContextMenu: (trigger, image) => contextMenus.push({ trigger, image }),
-    fetch: async () => ({ status: 200 }),
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "ui/button.js": {
+        createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
+      },
+      "ui/icons.js": { icon: () => makeNode("span") },
+      "ui/media-menu.js": {
+        bindImageContextMenu: (trigger, image) => contextMenus.push({ trigger, image }),
+      },
+    },
+    globals: {
+      document: { createElement: makeNode, createTextNode: text => ({ text }) },
+      fetch: async () => ({ status: 200 }),
+    },
   });
-  vm.runInContext(
-    filePreviewSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""),
-    ctx
-  );
+  trackLoader(loader);
+  const ctx = await loader.importModule("file-preview.js");
 
   for (const sample of [
     { kind: "picture", path: "docs/wide.png", resource: `/api/workspace/media/${"c".repeat(64)}`, w: 2400, h: 1200 },
@@ -2182,11 +2527,13 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
   assert.equal(contextMenus.length, 2, "两类文件图片均保留右键复制菜单");
 
   // 2) enableImagePreviewZoom：PC 端弹窗可视区内按实际布局盒尺寸完整等比适配（含大图、小图不放大与无显式宽高 SVG）。
-  const zoomCtx = vm.createContext({
-    Map, Math,
-    ResizeObserver: class { observe() {} disconnect() {} },
+  const zoomLoader = createHarnessModuleLoader({
+    globals: {
+      ResizeObserver: class { observe() {} disconnect() {} },
+    },
   });
-  vm.runInContext(imageZoomSrc.replace(/^export /gm, ""), zoomCtx);
+  trackLoader(zoomLoader);
+  const zoomCtx = await zoomLoader.importModule("ui/image-zoom.js");
   const makeViewport = (w, h) => ({
     clientWidth: w, clientHeight: h,
     classList: { toggle() {} },
@@ -2325,20 +2672,25 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
     },
     removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
   };
-  const ctx = vm.createContext({
-    AbortController, setTimeout, clearTimeout,
-    document,
-    ResizeObserver: class { observe() {} disconnect() {} },
-    MutationObserver: class { observe() {} disconnect() {} },
-    createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
-    icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
-    bindImageContextMenu() {},
-    fetch: async () => ({ status: 200 }),
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "ui/button.js": {
+        createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
+      },
+      "ui/icons.js": {
+        icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
+      },
+      "ui/media-menu.js": { bindImageContextMenu() {} },
+    },
+    globals: {
+      document,
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      fetch: async () => ({ status: 200 }),
+    },
   });
-  vm.runInContext(
-    filePreviewSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""),
-    ctx
-  );
+  trackLoader(loader);
+  const ctx = await loader.importModule("file-preview.js");
 
   // 1) 竖屏视频（带真实尺寸/时长/封面）：打开即按 9:16 竖屏显示，展示封面和居中播放按钮，不默认横屏，点击全屏复用弹窗并传递封面与尺寸
   const body = makeNode("div");
@@ -2636,20 +2988,27 @@ test("文件音视频播放加载与失败提示采用脱离文档流浮层（�
     addEventListener() {},
     removeEventListener() {},
   };
-  const ctx = vm.createContext({
-    AbortController, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
-    document,
-    ResizeObserver: class { observe() {} disconnect() {} },
-    MutationObserver: class { observe() {} disconnect() {} },
-    createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
-    icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
-    bindImageContextMenu() {},
-    fetch: async () => ({ status: 200 }),
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "ui/button.js": {
+        createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
+      },
+      "ui/icons.js": {
+        icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
+      },
+      "ui/media-menu.js": { bindImageContextMenu() {} },
+    },
+    globals: {
+      setTimeout: fakeSetTimeout,
+      clearTimeout: fakeClearTimeout,
+      document,
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      fetch: async () => ({ status: 200 }),
+    },
   });
-  vm.runInContext(
-    filePreviewSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""),
-    ctx
-  );
+  trackLoader(loader);
+  const ctx = await loader.importModule("file-preview.js");
 
   // 1) 视频：stage 下不再挂载流式 .file-preview-status，加载胶囊与错误浮层均位于 .file-video-box 内部
   const body = makeNode("div");
@@ -2902,36 +3261,63 @@ test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮�
   };
   const window = { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
   window.parent = window;
-  const ctx = vm.createContext({
-    URL, Set, Math, Object, Number, Array, Promise, String,
-    setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
-    document, window,
-    location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223" },
-    Image: class { removeAttribute() {} },
-    ResizeObserver: class { observe() {} disconnect() {} },
-    getComputedStyle: () => ({
-      objectFit: "contain",
-      position: "static",
-      display: "block",
-      getPropertyValue(prop) {
-        if (prop === "max-width") return "1152";
-        if (prop === "max-height") return "640";
-        if (prop === "--preview-margin") return "16";
-        if (prop === "padding-top") return "44";
-        if (prop === "padding-bottom") return "12";
-        if (prop === "padding-left" || prop === "padding-right") return "16";
-        return "0";
-      }
-    }),
-    remoteMediaCandidates: url => candidateList.length ? candidateList : [url],
-    icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "channels.js": {
+        remoteMediaCandidates: url => candidateList.length ? candidateList : [url],
+        remoteMediaUrl: url => url,
+      },
+      "local-inputs.js": {
+        copyLocalInput() {},
+        desktopImagePattern,
+        imageAttachmentPayload() {},
+        isLocalInput: () => false,
+        localInputBridge: () => null,
+        stagedImageUrl: () => "",
+        stagedVideoPosterUrl: () => "",
+        stagedVideoUrl: () => "",
+        validStagedSingleSlot: () => false,
+        validateLocalInputs: () => ({}),
+      },
+      "transfer-inputs.js": {
+        captureTransferInputs: () => null,
+        hasTransferFiles: () => false,
+        readTransferInputs: async () => [],
+        stageTransferredInputs: async () => [],
+      },
+      "ui/clipboard.js": { readClipboardContent: async () => null },
+      "ui/icons.js": {
+        icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
+      },
+      "ui/file-icons.js": { applyWorkspaceFileIcon() {} },
+      "ui/media-menu.js": { bindImageContextMenu() {} },
+    },
+    globals: {
+      setTimeout: fakeSetTimeout,
+      clearTimeout: fakeClearTimeout,
+      document,
+      window,
+      location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223" },
+      Image: class { removeAttribute() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      getComputedStyle: () => ({
+        objectFit: "contain",
+        position: "static",
+        display: "block",
+        getPropertyValue(prop) {
+          if (prop === "max-width") return "1152";
+          if (prop === "max-height") return "640";
+          if (prop === "--preview-margin") return "16";
+          if (prop === "padding-top") return "44";
+          if (prop === "padding-bottom") return "12";
+          if (prop === "padding-left" || prop === "padding-right") return "16";
+          return "0";
+        },
+      }),
+    },
   });
-  vm.runInContext(
-    attachmentsSrc
-      .slice(attachmentsSrc.indexOf("const remoteVideoPattern ="), attachmentsSrc.indexOf("export function bindMessageVideos("))
-      .replace(/^export /gm, ""),
-    ctx
-  );
+  trackLoader(loader);
+  const ctx = await loader.importModule("attachments.js");
 
   // 1) 文件静帧打开（autoplay: false）：不触发加载胶囊或超时失败
   const resource = `/api/workspace/media/${"f".repeat(64)}`;
@@ -3105,7 +3491,7 @@ test("任务记录与详情首次读取渲染等高纯骨架且不显示重复�
   // 1) 任务记录列表：首读渲染 4 张独立类名纯骨架卡，.task-view-note 为空且隐藏；二次静默刷新保留既有按钮节点并点亮标题微旋转环
   let resolveList1, resolveList2;
   let listCalls = 0;
-  const listH = taskHarness({ detail: false });
+  const listH = await taskHarness({ detail: false });
   listH.reader = () => {
     listCalls += 1;
     if (listCalls === 1) return new Promise(resolve => { resolveList1 = resolve; });
@@ -3148,7 +3534,7 @@ test("任务记录与详情首次读取渲染等高纯骨架且不显示重复�
 
   // 2) 任务详情：首读显示独立类名 .task-detail-skeleton，隐藏真实 summary/viewer 且不写“正在读取…”
   let resolveDetail;
-  const detailH = taskHarness({ detail: true });
+  const detailH = await taskHarness({ detail: true });
   detailH.reader = () => new Promise(resolve => { resolveDetail = resolve; });
   detailH.page.setVisible(true);
   await settleTask();
@@ -3166,7 +3552,7 @@ test("任务记录与详情首次读取渲染等高纯骨架且不显示重复�
 
 test("PC 与手机端“子智能体”标签页入口、复用、会话隔离、快照同步及移动端挂起返回", async () => {
   // 1) PC 端：从新标签页选择“子智能体”原位替换；重复 openSubagents 复用；updateSubagents 按会话精准同步
-  const h = harness({ desktop: true });
+  const h = await harness({ desktop: true });
   h.toggle.emit("click");
   assert.equal(h.selected().children[0].children.at(-1).textContent, "新标签页");
   const launcher = h.renderers.find(r => r.kind === "launcher");
@@ -3189,7 +3575,7 @@ test("PC 与手机端“子智能体”标签页入口、复用、会话隔离�
   h.api.dispose();
 
   // 2) 手机端：openSubagents 打开独立列表整页；拉宽到 PC 不锁死 dock.inert；关联会话态拒绝嵌套；挂起进详情不销毁
-  const mh = harness({ desktop: true });
+  const mh = await harness({ desktop: true });
   mh.api.open("files");
   assert.equal(mh.dock.inert, false);
   // 缩窄到手机端，dock 变 hidden + inert=true；打开手机子智能体列表后再拉宽，dock 不得被锁死为 inert=true
@@ -3269,7 +3655,7 @@ test("PC 与手机端“子智能体”标签页入口、复用、会话隔离�
 });
 
 test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同显、原位防闪烁复用、1 秒计时与手机挂起恢复", async () => {
-  const subagentViewSource = await readFile(new URL("../assets/harness/subagent-views.js", import.meta.url), "utf8");
+  let sandbox = null;
   const windowListeners = new Map();
   const docListeners = new Map();
   const intervals = [];
@@ -3401,65 +3787,75 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   const timeouts = [];
   let reducedMotionMatches = false;
   const ctxState = { deviceId: "d1", cacheScope: "s1", threadId: "thread-a", connectionVersion: 1, connected: true, subagentsEnabled: true, relatedViewKind: "" };
-  const sandbox = vm.createContext({
-    Date: class extends Date { static now() { return fakeNow; } },
-    MutationObserver: FakeMutationObserver,
-    crypto: { randomUUID: () => "uuid-subagents-1" },
-    AbortController,
-    matchMedia: q => ({ matches: q === "(prefers-reduced-motion: reduce)" ? reducedMotionMatches : false }),
-    setTimeout: (fn, ms) => { const item = { fn, ms, cleared: false }; timeouts.push(item); return item; },
-    clearTimeout: item => { if (item) item.cleared = true; },
-    setInterval: (fn, ms) => { const item = { fn, ms, cleared: false }; intervals.push(item); return item; },
-    clearInterval: item => { if (item) item.cleared = true; },
-    location: { href: "http://127.0.0.1:45222/#thread=thread-a", hash: "#thread=thread-a" },
-    URL, URLSearchParams, queueMicrotask,
-    history: {
-      get state() { return historyStack[historyIdx].state; },
-      pushState(state, _title, url) {
-        historyStack.splice(historyIdx + 1);
-        historyStack.push({ state, url });
-        historyIdx = historyStack.length - 1;
-      },
-      replaceState(state, _title, url) {
-        historyStack[historyIdx] = { state, url };
-      },
-      back() {
-        if (historyIdx > 0) {
-          historyIdx -= 1;
-          const ev = { state: historyStack[historyIdx].state };
-          (windowListeners.get("popstate") || []).forEach(({ fn }) => fn(ev));
-        }
+  const RealDate = Date;
+  class FakeDate extends RealDate { static now() { return fakeNow; } }
+  const loc = { href: "http://127.0.0.1:45222/#thread=thread-a", hash: "#thread=thread-a" };
+  const hist = {
+    get state() { return historyStack[historyIdx].state; },
+    pushState(state, _title, url) {
+      historyStack.splice(historyIdx + 1);
+      historyStack.push({ state, url });
+      historyIdx = historyStack.length - 1;
+    },
+    replaceState(state, _title, url) {
+      historyStack[historyIdx] = { state, url };
+    },
+    back() {
+      if (historyIdx > 0) {
+        historyIdx -= 1;
+        const ev = { state: historyStack[historyIdx].state };
+        (windowListeners.get("popstate") || []).forEach(({ fn }) => fn(ev));
+      }
+    },
+  };
+  const win = {
+    addEventListener(name, fn, capture = false) {
+      if (!windowListeners.has(name)) windowListeners.set(name, []);
+      windowListeners.get(name).push({ fn, capture });
+    },
+    removeEventListener(name, fn, capture = false) {
+      windowListeners.set(name, (windowListeners.get(name) || []).filter(item => item.fn !== fn || item.capture !== capture));
+    },
+  };
+  const doc = {
+    hidden: false,
+    addEventListener(name, fn, capture = false) {
+      if (!docListeners.has(name)) docListeners.set(name, []);
+      docListeners.get(name).push({ fn, capture });
+    },
+    removeEventListener(name, fn, capture = false) {
+      docListeners.set(name, (docListeners.get(name) || []).filter(item => item.fn !== fn || item.capture !== capture));
+    },
+  };
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": { element: (tag, cls, text) => new VNode(tag, cls, text) },
+      "ui/icons.js": { icon: name => Object.assign(new VNode("span", "ui-icon"), { iconName: name }) },
+      "ui/button.js": {
+        createButton: ({ label, className, onClick }) => {
+          const btn = new VNode("button", className, label);
+          if (onClick) btn.addEventListener("click", onClick);
+          return btn;
+        },
       },
     },
-    window: {
-      addEventListener(name, fn, capture = false) {
-        if (!windowListeners.has(name)) windowListeners.set(name, []);
-        windowListeners.get(name).push({ fn, capture });
-      },
-      removeEventListener(name, fn, capture = false) {
-        windowListeners.set(name, (windowListeners.get(name) || []).filter(item => item.fn !== fn || item.capture !== capture));
-      },
+    globals: {
+      Date: FakeDate,
+      MutationObserver: FakeMutationObserver,
+      matchMedia: q => ({ matches: q === "(prefers-reduced-motion: reduce)" ? reducedMotionMatches : false }),
+      setTimeout: (fn, ms) => { const item = { fn, ms, cleared: false }; timeouts.push(item); return item; },
+      clearTimeout: item => { if (item) item.cleared = true; },
+      setInterval: (fn, ms) => { const item = { fn, ms, cleared: false }; intervals.push(item); return item; },
+      clearInterval: item => { if (item) item.cleared = true; },
+      location: loc,
+      history: hist,
+      window: win,
+      document: doc,
     },
-    document: {
-      hidden: false,
-      addEventListener(name, fn, capture = false) {
-        if (!docListeners.has(name)) docListeners.set(name, []);
-        docListeners.get(name).push({ fn, capture });
-      },
-      removeEventListener(name, fn, capture = false) {
-        docListeners.set(name, (docListeners.get(name) || []).filter(item => item.fn !== fn || item.capture !== capture));
-      },
-    },
-    element: (tag, cls, text) => new VNode(tag, cls, text),
-    icon: name => Object.assign(new VNode("span", "ui-icon"), { iconName: name }),
-    createButton: ({ label, className, onClick }) => {
-      const btn = new VNode("button", className, label);
-      if (onClick) btn.addEventListener("click", onClick);
-      return btn;
-    },
-    formatDurationMs,
   });
-  vm.runInContext([mobileScreenSource, subagentViewSource].map(stripModuleSyntax).join("\n"), sandbox);
+  trackLoader(loader);
+  const subagentMod = await loader.importModule("subagent-views.js");
+  sandbox = { ...subagentMod, document: doc, history: hist, location: loc };
 
   // 1) 桌面列表：首读骨架 → 同时展示执行中与已完成 → 原位复用防闪烁 → 1 秒计时更新
   const host = new VNode("div", "host");
@@ -4187,25 +4583,42 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   workspace.append(conv, reader);
   shell.append(mainNav, workspace);
   const overlays = [], closeEvents = [];
-  const taskCtx = vm.createContext({
-    crypto: { randomUUID: () => "task-owner-1" },
-    setTimeout, clearTimeout,
-    document: { createElement: tag => makeNode(tag), addEventListener() {}, removeEventListener() {} },
-    window: { addEventListener() {}, removeEventListener() {} },
-    history: { state: {}, pushState(s) { this.state = s; }, back() {} },
-    element: (tag, cls, text = "") => Object.assign(makeNode(tag, cls), { textContent: text }),
-    createButton: ({ label, className, onClick }) => {
-      const btn = Object.assign(makeNode("button", className), { textContent: label });
-      if (onClick) btn.addEventListener("click", onClick);
-      return btn;
+  const taskLoader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": {
+        element: (tag, cls, text = "") => Object.assign(makeNode(tag, cls), { textContent: text }),
+        button: (text, label, onClick, className) => {
+          const btn = Object.assign(makeNode("button", className), { textContent: text });
+          if (label) btn.setAttribute("aria-label", label);
+          if (onClick) btn.addEventListener("click", onClick);
+          return btn;
+        },
+      },
+      "ui/button.js": {
+        createButton: ({ label, className, onClick }) => {
+          const btn = Object.assign(makeNode("button", className), { textContent: label });
+          if (onClick) btn.addEventListener("click", onClick);
+          return btn;
+        },
+        setButtonLabel: (btn, label) => { if (btn) btn.textContent = label; },
+        setButtonLoading() {},
+      },
+      "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
+      "ui/clipboard.js": { copyText: async () => {} },
+      "format.js": {
+        formatDateTime: () => "",
+        formatDurationMs: () => "0s",
+        formatResponsiveDateTimeParts: () => ({ full: "", short: "" }),
+      },
     },
-    icon: () => makeNode("span", "ui-icon"),
-    formatDurationMs: () => "0s",
-    taskLabel: () => "任务",
-    normalizeTaskRecord: x => x,
-    notice() {},
+    globals: {
+      document: { createElement: tag => makeNode(tag), addEventListener() {}, removeEventListener() {} },
+      window: { addEventListener() {}, removeEventListener() {} },
+      history: { state: {}, pushState(s) { this.state = s; }, back() {} },
+    },
   });
-  vm.runInContext([mobileScreenSource, taskViewSource].map(stripModuleSyntax).join("\n"), taskCtx);
+  const releaseTaskLoader = trackLoader(taskLoader);
+  const taskCtx = await taskLoader.importModule("task-views.js");
   const mobileTask = taskCtx.mountMobileTaskView(workspace, {
     getContext: () => ({ threadId: "t-1", connected: true }),
     read: async () => ({ items: [] }),
@@ -4230,12 +4643,11 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   });
   mobileTask2.back();
   assert.equal(closeEvents[1]?.restoreFocus, true, "用户主动返回关闭后台任务页应允许恢复焦点");
+  releaseTaskLoader();
 
   // 2) capabilities.js subagentsEnabled(id)：显式传跨后端 id 时严格按目标后端与同授权能力缓存判定
-  const [capabilitiesSrc, sessionMenuSrc, subagentViewsSrc, selectionSrc, pageLifecycleSrc, relatedSrc, shellSrc, historySrc, threadDisplaySrc, globalInputSrc, quotesToolbarSrc] = await Promise.all([
-    readFile(new URL("../assets/harness/features/session/capabilities.js", import.meta.url), "utf8"),
+  const [sessionMenuSrc, selectionSrc, pageLifecycleSrc, relatedSrc, shellSrc, historySrc, threadDisplaySrc, globalInputSrc, quotesToolbarSrc] = await Promise.all([
     readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/subagent-views.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/conversation/selection.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/session/page-lifecycle.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/session/related.js", import.meta.url), "utf8"),
@@ -4247,17 +4659,32 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   ]);
   const capState = { selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } };
   const capCache = new Map();
-  const capCtx = vm.createContext({
-    readMainSessionState: () => capState,
-    getConversationPanesForThread: () => [],
-    session: { device: { id: "dev-1", createdAtMs: 100 }, capabilities: { serviceSubagents: true, serviceSideThreads: true } },
-    creationBackend: "codex",
-    relatedNavigationOwner: "own-1",
-    relatedSessionView: null,
-    relatedThreadViews: new Map(),
-    threadSubagentCapabilities: capCache,
+  const capSession = { device: { id: "dev-1", createdAtMs: 100 }, capabilities: { serviceSubagents: true, serviceSideThreads: true } };
+  const capLoader = createHarnessModuleLoader({
+    mocks: {
+      "core/pane-registry.js": {
+        getConversationPanesForThread: () => [],
+        getSubscribedConversationPanes: () => [],
+        readMainSessionState: () => capState,
+      },
+      "core/state.js": {
+        connected: true,
+        session: capSession,
+        transportConnected: true,
+      },
+      "features/composer/creation-state.js": { creationBackend: "codex" },
+      "features/session/related-state.js": {
+        relatedNavigationOwner: "own-1",
+        relatedSessionView: null,
+        relatedThreadViews: new Map(),
+        syncRelatedMenuCapabilities() {},
+        threadSideCapabilities: new Map(),
+        threadSubagentCapabilities: capCache,
+      },
+    },
   });
-  vm.runInContext(capabilitiesSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), capCtx);
+  const releaseCapLoader = trackLoader(capLoader);
+  const capCtx = { ...(await capLoader.importModule("features/session/capabilities.js")), session: capSession };
   const agyId = "antigravity-11111111-2222-3333-4444-555555555555";
   const claudeId = "claude-11111111-2222-3333-4444-555555555555";
   const scopeKey = JSON.stringify([capCtx.privateInputScope(capCtx.session), agyId]);
@@ -4304,24 +4731,36 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     addEventListener(type, fn) { if (!winListeners.has(type)) winListeners.set(type, new Set()); winListeners.get(type).add(fn); },
     removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); },
   };
-  const menuVm = vm.createContext({
-    document: menuDocument, window: menuWindow, globalThis: {},
-    setTimeout, clearTimeout,
-    setInterval: fn => { intervalCb = fn; return 1; },
-    clearInterval: () => { intervalCb = null; },
-    performance: { now: () => 1000 },
-    isAndroidContainer: () => false,
-    menuHorizontalLeft: () => 12,
-    icon: () => makeNode("span", "ui-icon"),
-    formatDurationMs: () => "1s",
-    normalizeSessionStatus: () => null,
-    sessionStatusPresentation: () => ({ state: "idle", label: "" }),
-    backgroundTaskCount: () => 0,
-    normalizeBackgroundTasks: () => [],
-    updateSessionMenuAria() {},
+  const menuLoader = createHarnessModuleLoader({
+    mocks: {
+      "platform.js": { isAndroidContainer: () => false },
+      "ui/position.js": { menuHorizontalLeft: () => 12 },
+      "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
+      "format.js": { formatDurationMs: () => "1s" },
+      "session-status.js": {
+        normalizeSessionStatus: () => null,
+        sessionStatusPresentation: () => ({ state: "idle", label: "" }),
+      },
+      "background-tasks.js": {
+        backgroundTaskCount: () => 0,
+        normalizeBackgroundTasks: () => [],
+        updateSessionMenuAria() {},
+      },
+    },
+    globals: {
+      document: menuDocument,
+      window: menuWindow,
+      matchMedia: menuWindow.matchMedia,
+      requestAnimationFrame: menuWindow.requestAnimationFrame,
+      cancelAnimationFrame: menuWindow.cancelAnimationFrame,
+      setInterval: fn => { intervalCb = fn; return 1; },
+      clearInterval: () => { intervalCb = null; },
+      performance: { now: () => 1000 },
+    },
   });
-  menuVm.globalThis = menuVm;
-  vm.runInContext(sessionMenuSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), menuVm);
+  releaseCapLoader();
+  const releaseMenuLoader = trackLoader(menuLoader);
+  const menuVm = await menuLoader.importModule("session-menu.js");
   const menuApi = menuVm.mountSessionMenu({
     trigger: menuTrigger,
     getContext: () => ({ ...menuCtxState }),
@@ -4369,6 +4808,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   menuApi.updateContext();
   assert.equal(layerNode.querySelectorAll("button:not(:disabled)").some(b => b.dataset.menuKey === "subagent:sub-run-1"), false, "确认 subagentsEnabled=false 后应退出保留态");
   menuApi.dispose();
+  releaseMenuLoader();
 
   // 4) subagent-views.js：handlePopState 同事件去重 + canResume()===false 桌面隔离行为测试
   const subWinListeners = new Map();
@@ -4378,26 +4818,33 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   const subConv = makeNode("main", "conversation");
   subWorkspace.append(subConv);
   const subHistory = { state: {}, pushState(s) { this.state = s; }, replaceState(s) { this.state = s; }, back() {} };
-  const subVm = vm.createContext({
-    crypto: { randomUUID: () => "sub-owner-1" },
-    setTimeout, clearTimeout, queueMicrotask, WeakSet,
-    location: { hash: "#thread=parent-1", href: "http://127.0.0.1/#thread=parent-1" },
-    history: subHistory,
-    document: { createElement: tag => makeNode(tag), activeElement: null, hidden: false, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
-    window: {
-      addEventListener(type, fn, cap) { if (!subWinListeners.has(type)) subWinListeners.set(type, []); subWinListeners.get(type).push({ fn, cap: !!cap }); },
-      removeEventListener(type, fn) { if (subWinListeners.has(type)) subWinListeners.set(type, subWinListeners.get(type).filter(x => x.fn !== fn)); },
+  const subLoader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": {
+        element: (tag, cls, text = "") => Object.assign(makeNode(tag, cls), { textContent: text }),
+      },
+      "ui/button.js": {
+        createButton: ({ label, className, onClick }) => {
+          const btn = Object.assign(makeNode("button", className), { textContent: label });
+          if (onClick) btn.addEventListener("click", onClick);
+          return btn;
+        },
+      },
+      "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
+      "format.js": { formatDurationMs: () => "0s" },
     },
-    element: (tag, cls, text = "") => Object.assign(makeNode(tag, cls), { textContent: text }),
-    createButton: ({ label, className, onClick }) => {
-      const btn = Object.assign(makeNode("button", className), { textContent: label });
-      if (onClick) btn.addEventListener("click", onClick);
-      return btn;
+    globals: {
+      location: { hash: "#thread=parent-1", href: "http://127.0.0.1/#thread=parent-1" },
+      history: subHistory,
+      document: { createElement: tag => makeNode(tag), activeElement: null, hidden: false, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+      window: {
+        addEventListener(type, fn, cap) { if (!subWinListeners.has(type)) subWinListeners.set(type, []); subWinListeners.get(type).push({ fn, cap: !!cap }); },
+        removeEventListener(type, fn) { if (subWinListeners.has(type)) subWinListeners.set(type, subWinListeners.get(type).filter(x => x.fn !== fn)); },
+      },
     },
-    icon: () => makeNode("span", "ui-icon"),
-    formatDurationMs: () => "0s",
   });
-  vm.runInContext([mobileScreenSource, subagentViewsSrc].map(stripModuleSyntax).join("\n"), subVm);
+  trackLoader(subLoader);
+  const subVm = await subLoader.importModule("subagent-views.js");
   let subCtx = { threadId: "parent-1", connected: true, subagentsEnabled: true };
   let openPromiseResolve = null;
   const subMobile = subVm.mountMobileSubagentsView(subWorkspace, {
@@ -4689,40 +5136,53 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
       for (const { fn } of [...(winListeners.get("popstate") || [])]) fn(ev);
     },
   };
-  const sandbox = vm.createContext({
-    AbortController,
-    WeakMap, WeakSet, Set, Map, Symbol, Promise, queueMicrotask,
-    crypto: { randomUUID: (() => { let n = 0; return () => `mobile-owner-${++n}`; })() },
-    location: { hash: "#thread=thread-a", href: "http://127.0.0.1/#thread=thread-a" },
-    history,
-    document: doc,
-    window: win,
-    matchMedia: () => ({ matches: reducedMotion }),
-    setTimeout(fn, ms) { const entry = { fn, ms, cleared: false }; timers.push(entry); return entry; },
-    clearTimeout(entry) { if (entry) entry.cleared = true; },
-    setInterval: () => 0,
-    clearInterval() {},
-    element: (tag, cls, text = "") => makeNode(tag, cls, text),
-    button: (text, label, onClick, cls) => {
-      const btn = makeNode("button", cls, text);
-      if (onClick) btn.addEventListener("click", onClick);
-      return btn;
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "ui/dom.js": {
+        element: (tag, cls, text = "") => makeNode(tag, cls, text),
+        button: (text, label, onClick, cls) => {
+          const btn = makeNode("button", cls, text);
+          if (onClick) btn.addEventListener("click", onClick);
+          return btn;
+        },
+      },
+      "ui/button.js": {
+        createButton: ({ label, className, onClick }) => {
+          const btn = makeNode("button", className, label);
+          if (onClick) btn.addEventListener("click", onClick);
+          return btn;
+        },
+        setButtonLabel: (btn, label) => { if (btn) btn.textContent = label; },
+        setButtonLoading: () => {},
+      },
+      "ui/icons.js": { icon: () => makeNode("span", "ui-icon") },
+      "ui/clipboard.js": { copyText: async () => {} },
+      "format.js": {
+        formatDateTime: () => "2026-12-09 18:00",
+        formatDurationMs: () => "2s",
+        formatResponsiveDateTimeParts: () => ({ full: "2026-12-09 18:00", short: "18:00" }),
+      },
     },
-    createButton: ({ label, className, onClick }) => {
-      const btn = makeNode("button", className, label);
-      if (onClick) btn.addEventListener("click", onClick);
-      return btn;
+    globals: {
+      location: { hash: "#thread=thread-a", href: "http://127.0.0.1/#thread=thread-a" },
+      history,
+      document: doc,
+      window: win,
+      matchMedia: () => ({ matches: reducedMotion }),
+      setTimeout(fn, ms) { const entry = { fn, ms, cleared: false }; timers.push(entry); return entry; },
+      clearTimeout(entry) { if (entry) entry.cleared = true; },
+      setInterval: () => 0,
+      clearInterval() {},
     },
-    setButtonLabel: (btn, label) => { if (btn) btn.textContent = label; },
-    setButtonLoading: () => {},
-    icon: () => makeNode("span", "ui-icon"),
-    copyText: async () => {},
-    formatDateTime: () => "2026-12-09 18:00",
-    formatDurationMs: () => "2s",
-    formatResponsiveDateTimeParts: () => ({ full: "2026-12-09 18:00", short: "18:00" }),
-    notice() {},
   });
-  vm.runInContext([mobileScreenSource, taskViewSource, subagentViewsSrc].map(stripModuleSyntax).join("\n"), sandbox);
+  trackLoader(loader);
+  // 在同一 loader 实例中加载三个真实 ESM 模块，保证共享同一个 ui/mobile-screen.js inert 引用计数锁。
+  const [mobileScreenMod, taskViewsMod, subagentViewsMod] = await Promise.all([
+    loader.importModule("ui/mobile-screen.js"),
+    loader.importModule("task-views.js"),
+    loader.importModule("subagent-views.js"),
+  ]);
+  const sandbox = { ...mobileScreenMod, ...taskViewsMod, ...subagentViewsMod };
 
   const shell = makeNode("div", "remote-shell");
   const mainNav = makeNode("nav", "main-navigation");
@@ -5068,45 +5528,79 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165
 
   const state = { deviceId: "dev", cacheScope: "scope-1", threadId: "thread-a" };
   const renderer = () => ({ open() {}, updateContext() {}, hide() {}, close() {}, dispose() {}, setVisible() {} });
-  const ctx = vm.createContext({
-    node, control, URL, URLSearchParams,
-    document: { activeElement: null, hidden: false, querySelector: () => null, addEventListener() {}, removeEventListener() {} },
-    window: {
-      innerWidth: 1400,
-      matchMedia: q => ({
-        matches: q.includes("prefers-reduced-motion") ? reducedMotion : desktopMatches,
-        addEventListener() {}, removeEventListener() {},
-      }),
-      location: { href: "http://127.0.0.1:45222/" },
+  const pushDoc = {
+    activeElement: null,
+    hidden: false,
+    body: node("body"),
+    documentElement: { dataset: {} },
+    createElement: tag => node(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text ?? "") }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const pushWin = {
+    innerWidth: 1400,
+    matchMedia: q => ({
+      matches: q.includes("prefers-reduced-motion") ? reducedMotion : desktopMatches,
       addEventListener() {}, removeEventListener() {},
+    }),
+    location: { href: "http://127.0.0.1:45222/" },
+    addEventListener() {}, removeEventListener() {},
+  };
+  pushWin.parent = pushWin;
+  const pushLoader = createHarnessModuleLoader({
+    mocks: {
+      "channels.js": { measurementsExcludingOrigin: () => [], requestReadOverWs: async () => null, requestRemote: async () => ({}) },
+      "session-files.js": {
+        createWorkspaceBranch: () => node("span", "workspace-branch"),
+        createWorkspaceLocation: () => ({ element: node("div"), set() {}, clear() {} }),
+        displayWorkspaceName: v => v,
+        displayWorkspacePath: v => v,
+        mountPreviewControlsScroll: () => ({ sync() {}, dispose() {} }),
+        mountSessionFiles: renderer,
+        setWorkspaceBranch: () => {},
+      },
+      "attachments.js": { safeInlineImageSource: v => v },
+      "platform.js": { isAndroidContainer: () => false },
+      "ui/button.js": { createButton: (opts = {}) => node("button", opts.className || "", opts.label || "") },
+      "ui/icons.js": { icon: () => node("span", "ui-icon") },
+      "ui/input.js": { createSearchInput: () => ({ root: node("div"), input: node("input"), clear: node("button"), sync() {}, dispose() {} }) },
+      "ui/datetime.js": { activeDateTimePicker: null },
+      "ui/popup.js": { activePopup: null, cancelPendingPopup: () => {}, closePopup: () => {}, openPopup: () => {}, pendingPopup: null },
+      "ui/mobile-screen.js": {
+        acquireWorkspaceInertLock: () => {},
+        cancelMobileScreenExit: () => {},
+        clearMobileScreenRoutes: s => ({ ...(s || {}) }),
+        enterMobileScreen: () => {},
+        exitMobileScreen: (_el, _opts, onDone) => { onDone?.(); return { cancel() {} }; },
+        hasTopModalOrPopup: () => false,
+        releaseWorkspaceInertLock: () => {},
+        restoreMobileScreenFocus: () => {},
+        stripRelatedReturnToParent: s => ({ ...(s || {}) }),
+        trapMobileScreenTabFocus: () => false,
+      },
+      "task-views.js": { mountTaskLauncher: renderer, mountTaskView: renderer, mountMobileTaskView: renderer },
+      "subagent-views.js": { mountSubagentsView: renderer, mountMobileSubagentsView: renderer },
     },
-    requestAnimationFrame: fn => { fn(); return 1; },
-    setTimeout(fn, ms) { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
-    clearTimeout(t) { if (t) t.cleared = true; },
-    ResizeObserver: class { observe() {} disconnect() {} },
-    localStorage: { getItem: () => null, setItem() {} },
-    icon: () => node("span", "ui-icon"),
-    applyWorkspaceFileIcon,
-    MOTION_ENTER_FALLBACK_MS,
-    MOTION_EXIT_FALLBACK_MS,
-    openPopup() {}, closePopup() {},
-    activePopup: null,
-    normalizeSessionStatus, sessionStatusPresentation,
-    isAndroidContainer: () => false,
-    displayWorkspaceName: v => v, displayWorkspacePath: v => v,
-    detailKey: f => JSON.stringify([f.repository || "", f.section, f.path]),
-    displayedPath: f => f.path,
-    sections: [["unstaged", "未暂存"]],
-    mountSessionToolPages: renderer,
-    mountSessionFiles: renderer,
-    mountTaskLauncher: renderer,
-    mountTaskView: renderer,
-    mountSubagentsView: renderer,
-    mountMobileTaskView: renderer,
-    mountMobileSubagentsView: renderer,
+    globals: {
+      document: pushDoc,
+      window: pushWin,
+      location: pushWin.location,
+      history: { state: null, pushState() {}, replaceState() {}, back() {} },
+      requestAnimationFrame: fn => { fn(); return 1; },
+      cancelAnimationFrame: () => {},
+      setTimeout(fn, ms) { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
+      clearTimeout(t) { if (t) t.cleared = true; },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      localStorage: { getItem: () => null, setItem() {} },
+    },
   });
-  vm.runInContext(wrapper, ctx);
-  const api = ctx.mountSessionTools({
+  trackLoader(pushLoader);
+  const { mountSessionTools } = await pushLoader.importModule("session-tools.js");
+  const api = mountSessionTools({
     workspace, trigger, getContext: () => state,
     beginHostWidthDrag: () => dragCalls.push("begin"),
     endHostWidthDrag: () => dragCalls.push("end"),
@@ -5478,7 +5972,6 @@ test("弹窗、遮罩层与顶部 Toast 统一 220ms 弹入 / 165ms 弹出（75%
 });
 
 test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、左侧微缩放与透明度、阅读锚点联动及反向打断衔接", async () => {
-  const shellSrc = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
   const css = loadHarnessCss();
 
   // 1) CSS 契约：@property --sidebar-layout-width、统一引用 --motion-*、并发组合、内层定宽与左侧锚点微缩放 + 透明度、侧栏搜索框同格 36px 叠放动效
@@ -5549,16 +6042,8 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
   );
   assert.equal(searchCloseDecls.get("pointer-events"), "none");
 
-  // 2) 运行时状态机验证（截取 shell.js 桌面侧栏 + 搜索框动效管理区块）
-  const startMarker = '  const workspace = $(".workspace"), sidebarPanel = $("#session-sidebar");';
-  const endMarker = '  $("#new-chat").onclick = () => startNewChat();';
-  const snippet = shellSrc.slice(shellSrc.indexOf(startMarker), shellSrc.indexOf(endMarker));
+  // 2) 运行时状态机验证（加载真实 features/shell.js + features/shell-state.js + ui/motion.js 执行 shell()）
   const dragCalls = [];
-  let desktopOpen = true;
-  const pendingCloseEvents = [];
-  const flushAsyncCloseEvents = () => {
-    for (const run of pendingCloseEvents.splice(0)) run();
-  };
   let reducedMotion = false;
   let compactMatches = false;
   let mediaListener = null;
@@ -5573,13 +6058,17 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
     return {
       hidden: false,
       inert: false,
+      disabled: false,
       value: "",
+      dataset: {},
       offsetWidth: 280,
       clientWidth: 280,
       focused: 0,
-      style: { getPropertyValue: () => "", setProperty() {} },
+      style: { getPropertyValue: () => "", setProperty() {}, removeProperty() {} },
       setAttribute(k, v) { attrs.set(k, String(v)); },
       getAttribute(k) { return attrs.get(k) ?? null; },
+      append() {},
+      remove() {},
       focus() { this.focused += 1; },
       querySelector() { return this; },
       getBoundingClientRect() { reflows += 1; return { width: 280 }; },
@@ -5613,48 +6102,153 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
     ["#sidebar-view-toggle", makeNode()],
     ["#new-chat", makeNode()],
   ]);
-  const ctx = vm.createContext({
-    $: sel => nodes.get(sel),
-    performance: { now: () => 1000 },
-    window: { getComputedStyle: () => ({}) },
-    matchMedia: q => ({
-      get matches() { return q.includes("prefers-reduced-motion") ? reducedMotion : compactMatches; },
-      addEventListener(_t, fn) { if (!q.includes("prefers-reduced-motion")) mediaListener = fn; },
-      removeEventListener() {},
-    }),
-    get desktopSidebarOpen() { return desktopOpen; },
-    setDesktopSidebarOpen: v => { desktopOpen = v; },
-    relatedSessionView: null,
-    syncRelatedSidebarLayout: null,
-    setSyncRelatedSidebarLayout() {},
-    setSidebarLayoutCleanup() {},
-    setCloseMobileSidebar() {},
-    MOTION_ENTER_FALLBACK_MS,
-    MOTION_EXIT_FALLBACK_MS,
-    widthAnchor: {
-      preserve: fn => { dragCalls.push("preserve"); fn(); },
-      beginDrag: () => dragCalls.push("begin"),
-      endDrag: () => dragCalls.push("end"),
+  const $ = sel => {
+    if (!nodes.has(sel)) nodes.set(sel, makeNode());
+    return nodes.get(sel);
+  };
+  const loader = createHarnessModuleLoader({
+    mocks: {
+      "attachments.js": { openVideoPreview() {} },
+      "channels.js": { measurementsExcludingOrigin: () => [], prepareRemoteTunnelAccess() {}, remoteChannelRoutes: () => [], requestRemote: async () => ({}) },
+      "platform.js": { openAndroidBrowser() {}, postPlatformMessage() {} },
+      "session-menu.js": { mountSessionMenu: () => ({ dispose() {}, updateContext() {}, close() {}, hasBackgroundTasks: () => false, getSubagentsSnapshot: () => null }) },
+      "background-tasks.js": { watchTaskList: () => ({ value: () => ({ items: [] }), dispose() {}, refresh() {} }) },
+      "session-tools.js": { mountSessionTools: () => ({ dispose() {}, updateContext() {}, open() {}, openSubagents() {} }) },
+      "ui/clipboard.js": { copyText: async () => {} },
+      "ui/dialog.js": { confirmAction: async () => false },
+      "ui/dom.js": { $ },
+      "ui/icons.js": { icon: () => makeNode(), productLogoSrc: () => "" },
+      "ui/input.js": { applySearchInput: () => ({ sync() {} }) },
+      "ui/notice.js": { notice() {} },
+      "ui/popup.js": { activePopup: null, closePopup() {}, fitPopup() {}, openPopup() {}, togglePopup() {} },
+      "ui/select.js": { setSelectOptions() {} },
+      "core/actions.js": { closeComposerMenus() {}, loadModels: async () => {}, mutate: async () => ({}), renderSidebar() {}, requireAuthentication() {}, updateComposer() {} },
+      "core/lazy-page.js": { SETTINGS_PAGE_PRELOAD_DEPS: [], mountLazyPage() {} },
+      "core/overlay-coordinator.js": { handleOverlayEscape() {} },
+      "core/pane-registry.js": { disposeAllConversationPanes() {}, getMainConversationPane: () => null, notifyAllPanesWorkspaceVisibility() {} },
+      "core/state.js": { app: makeNode(), connected: true, nativeConnectionVersion: 1, session: { device: { id: "dev-1" }, capabilities: {} }, setSession() {}, sidebar: { preferences: { mode: "project" } } },
+      "features/api.js": { api: async () => ({}) },
+      "features/main-navigation.js": { disposeMainNavigation() {}, mountMainNavigation() {} },
+      "features/appearance/theme.js": { appearance: { theme: "dark" } },
+      "features/approval-deck.js": { cancelAllQuestionAutoAdvance() {} },
+      "features/approval-state.js": { setApprovalSignature() {} },
+      "features/composer/claude-usage.js": { fitClaudeUsageTip() {}, resetClaudeUsage() {}, syncClaudeUsage() {} },
+      "features/composer/composer-menus.js": { fitApprovalArea() {} },
+      "features/composer/composer.js": { syncPendingFeedbackTimer() {} },
+      "features/composer/creation-state.js": { creationInstanceId: "", creationProject: null, syncNewChatProjectPicker() {} },
+      "features/composer/draft-restore.js": { clearPrivateInputs: async () => {} },
+      "features/composer/metrics.js": { closeContextUsageTip() {}, fitComposerMetrics() {}, fitContextUsageTip() {}, resetComposerMetrics() {} },
+      "features/composer/model-catalog.js": { syncBackendModels() {} },
+      "features/composer/permissions.js": { updateComposerPermissions() {} },
+      "features/composer/prompt-editor.js": { resizeEditorInput() {}, syncRequestedPromptEndFocus() {} },
+      "features/composer/skills.js": { ensureAntigravityCommandCatalog() {}, syncBackendSkills() {} },
+      "features/composer/session-composer.js": { createSessionComposer() {} },
+      "features/conversation/conversation-pane.js": {
+        createSessionPanel: () => ({
+          setVisible() {},
+          updateComposer() {},
+          widthAnchor: {
+            preserve: fn => { dragCalls.push("preserve"); fn(); },
+            beginDrag: () => dragCalls.push("begin"),
+            endDrag: () => dragCalls.push("end"),
+            dispose() {},
+          },
+          composerScroll: null,
+          taskPlanScroll: null,
+          refs: { messages: makeNode() },
+          state: { thread: null },
+          threadId: "",
+          creating: false,
+        }),
+      },
+      "features/conversation/history.js": { createMainSessionPanelCallbacks: () => ({}) },
+      "features/conversation/history-view.js": { syncMessagesEmptyState() {} },
+      "features/conversation/pending-store.js": { savePending() {} },
+      "features/conversation/receipt-context.js": { syncReceiptNotices() {} },
+      "features/quotes/render.js": { closeQuotePreviewPopover() {} },
+      "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays() {}, syncMobileQuoteDock() {} },
+      "features/conversation/receipt-registry.js": { syncReceiptSelection() {} },
+      "features/conversation/selection-state.js": { welcomeNode: () => makeNode() },
+      "features/conversation/selection.js": { startNewChat() {} },
+      "features/messages/media-state.js": { openImagePreview() {} },
+      "features/messages/message-edit.js": { editingMessage: null, updateMessageEditor() {} },
+      "features/messages/subagents.js": { createSubagentIcon: () => makeNode(), subagentName: () => "" },
+      "features/messages/user-content.js": { markVisibleThreadRead: async () => {} },
+      "features/notifications.js": { setPendingNotificationOpen() {} },
+      "features/session/capabilities.js": {
+        activeBackend: () => "codex",
+        anyBackendConnected: () => true,
+        isAntigravity: () => false,
+        isClaude: () => false,
+        isTransportConnected: () => true,
+        privateInputScope: () => "scope",
+        sideThreadsEnabled: () => false,
+        subagentsEnabled: () => false,
+        threadReadOnly: () => false,
+      },
+      "features/session/connection-state.js": {
+        connectionRttDescription: "",
+        currentChannelMeasurements: () => [],
+        loginPageCleanup: null,
+        markMessageChannelUnavailable() {},
+        setAuthenticationRequired() {},
+        stream: null,
+      },
+      "features/session/instances.js": { availableSessionInstances: () => [], creationLocationText: () => "", newChatBackendOptions: () => [] },
+      "features/session/open-in.js": { mountWorkspaceOpenIn: () => ({ dispose() {} }) },
+      "features/session/lifecycle.js": { disconnect() {}, refreshConnectionFromIndicator() {} },
+      "features/session/login.js": { showLogin() {} },
+      "features/session/related-state.js": { relatedSessionView: null, relatedThreadOperations: new Map(), stopRelatedSessionTimers() {}, syncSideThreadUnread() {} },
+      "features/session/related.js": {
+        adoptRelatedMenu() {},
+        createDesktopSideThread() {},
+        loadRelatedThreads: async () => ({}),
+        openRelatedThread: async () => {},
+        ownsRelatedOperation: () => false,
+        rememberTransientHistory() {},
+        restoreRelatedOperations() {},
+        returnToParentSession: async () => {},
+        runRelatedOperation() {},
+        syncRelatedSessionLayout() {},
+      },
+      "features/session/side-panel.js": { syncRequestedSideInput() {} },
+      "features/session/thread-cache.js": { relatedMenuCache: new Map(), scheduleReadingPosition() {}, workspaceViewCache: null },
+      "features/session/thread-display.js": { syncRelatedModelDisplay() {} },
+      "features/sidebar/actions.js": { changeSidebar: async () => {}, openWorkspaceFileContextMenu() {}, renameSidebarThread() {}, sidebarBusy: false, sidebarFilters: {} },
+      "features/sidebar/filters.js": { renderSessionFilter() {} },
+      "features/sidebar/list-state.js": {
+        applySidebarThreadBackgroundTasks: () => false,
+        markSidebarThreadReadLocally() {},
+        search: "",
+        setSearch: v => { searchValue = v; },
+      },
+      "features/sidebar/search-auto-close.js": {
+        createSidebarSearchAutoClose: () => ({
+          onOpenStateChange: v => autoCloseState.push(v),
+          closeNowIfEmpty() {},
+          dispose() {},
+        }),
+      },
     },
-    setTimeout: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
-    clearTimeout: t => { if (t) t.cleared = true; },
-    applySearchInput: () => ({ sync() {} }),
-    createSidebarSearchAutoClose: () => ({
-      onOpenStateChange: v => autoCloseState.push(v),
-      closeNowIfEmpty() {},
-      dispose() {},
-    }),
-    renderSessionFilter() {},
-    togglePopup() {},
-    openPopup() {},
-    activePopup: null,
-    get search() { return searchValue; },
-    setSearch: v => { searchValue = v; },
-    closePopup() {},
-    closeComposerMenus() {},
-    renderSidebar() {},
+    globals: {
+      performance: { now: () => 1000 },
+      window: { getComputedStyle: () => ({}), dispatchEvent() {}, addEventListener() {}, removeEventListener() {} },
+      document: { querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+      matchMedia: q => ({
+        get matches() { return q.includes("prefers-reduced-motion") ? reducedMotion : compactMatches; },
+        addEventListener(_t, fn) { if (!q.includes("prefers-reduced-motion")) mediaListener = fn; },
+        removeEventListener() {},
+      }),
+      setTimeout: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
+      clearTimeout: t => { if (t) t.cleared = true; },
+    },
   });
-  vm.runInContext(`${stripModuleSyntax(motionSource)}\n${snippet}`, ctx);
+  trackLoader(loader);
+  const [shellState, { shell }] = await Promise.all([
+    loader.importModule("features/shell-state.js"),
+    loader.importModule("features/shell.js"),
+  ]);
+  shell();
   const ws = nodes.get(".workspace");
   const toggleBtn = nodes.get("#open-sidebar");
   const searchToggle = nodes.get("#sidebar-search-toggle");
@@ -5664,7 +6258,7 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
 
   // 2a) 点击收起：挂 sidebar-closing + sidebar-collapsed，锁定阅读锚点，transitionend 后清类释放锚点
   toggleBtn.onclick();
-  assert.equal(desktopOpen, false);
+  assert.equal(shellState.desktopSidebarOpen, false);
   assert.equal(ws.classList.contains("sidebar-closing"), true, "桌面收起应挂载 sidebar-closing 播放 165ms 退场");
   assert.equal(ws.classList.contains("sidebar-collapsed"), true);
   assert.deepEqual(dragCalls, ["begin"], "桌面侧栏动画开始须锁定主会话阅读锚点");
@@ -5675,7 +6269,7 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
 
   // 2b) 点击展开：挂 sidebar-entering 并移除 sidebar-collapsed，统一对齐 MOTION_ENTER_FALLBACK_MS (280ms)
   toggleBtn.onclick();
-  assert.equal(desktopOpen, true);
+  assert.equal(shellState.desktopSidebarOpen, true);
   assert.equal(ws.classList.contains("sidebar-entering"), true, "桌面展开应挂载 sidebar-entering 播放 220ms 入场");
   assert.equal(ws.classList.contains("sidebar-collapsed"), false);
   assert.equal(timers.at(-1).ms, MOTION_ENTER_FALLBACK_MS, "展开兜底定时器须统一对齐 MOTION_ENTER_FALLBACK_MS (280ms)");
@@ -5683,7 +6277,7 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
   // 2c) 展开中途反向打断立刻点收起：复用现有阅读锚点不重复 beginDrag，且无缝切到 sidebar-closing
   const reflowsBeforeReverse = ws.reflowCount;
   toggleBtn.onclick();
-  assert.equal(desktopOpen, false);
+  assert.equal(shellState.desktopSidebarOpen, false);
   assert.equal(ws.classList.contains("sidebar-entering"), false);
   assert.equal(ws.classList.contains("sidebar-closing"), true);
   assert.equal(ws.reflowCount, reflowsBeforeReverse, "反向打断不得插入中间态强制回流防止位置闪跳");
@@ -5731,7 +6325,7 @@ test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、�
   // 2f) prefers-reduced-motion 下桌面侧栏与搜索框均跳过过渡直接同步完成
   reducedMotion = true;
   toggleBtn.onclick();
-  assert.equal(desktopOpen, true);
+  assert.equal(shellState.desktopSidebarOpen, true);
   assert.equal(ws.classList.contains("sidebar-entering"), false, "减少动效时桌面侧栏展开须跳过过渡动画");
   assert.equal(dragCalls.at(-1), "preserve");
   searchToggle.onclick();
