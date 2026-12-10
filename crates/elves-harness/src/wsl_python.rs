@@ -476,6 +476,49 @@ mod tests {
         via_stdin_transport: bool,
     }
 
+    /// 判断去掉空白后的同语句前文是否处于 `wsl_python` `stdin` 传输调用的未闭合参数列表内。
+    fn has_enclosing_stdin_transport_call(stmt_compact: &str) -> bool {
+        for marker in [
+            "CachedScript::new(",
+            "encode_script_and_stdin_payload(",
+            "encode_script_header(",
+        ] {
+            if let Some(pos) = stmt_compact.rfind(marker) {
+                let after_open = &stmt_compact[pos + marker.len()..];
+                let mut depth: isize = 1;
+                let mut in_str = false;
+                let mut escaped = false;
+                for ch in after_open.chars() {
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match ch {
+                        '"' => in_str = true,
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if depth > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn scan_include_str_py_sites(src_root: &Path) -> Vec<IncludePySite> {
         let mut rs_files = Vec::new();
         collect_rs_files(src_root, &mut rs_files);
@@ -520,18 +563,22 @@ mod tests {
                 if !literal.ends_with(".py") {
                     continue;
                 }
-                // 提取 `include_str!` 之前最多 160 字节的上下文，识别是否已通过 `wsl_python` `stdin` 原语封装。
+                // 提取 `include_str!` 之前最多 160 字节的同语句上下文，识别是否已通过 `wsl_python` `stdin` 原语封装；
+                // 遇到语句/块边界 `;`、`{`、`}` 立即截断回溯窗口，杜绝前一条 `CachedScript::new(...)` 误豁免后一条裸 `include_str!`。
                 let mut prefix_start = macro_start.saturating_sub(160);
                 while prefix_start < macro_start && !stripped.is_char_boundary(prefix_start) {
                     prefix_start += 1;
                 }
-                let prefix_compact: String = stripped[prefix_start..macro_start]
+                let prefix_window = &stripped[prefix_start..macro_start];
+                let stmt_prefix = match prefix_window.rfind([';', '{', '}']) {
+                    Some(boundary) => &prefix_window[boundary + 1..],
+                    None => prefix_window,
+                };
+                let prefix_compact: String = stmt_prefix
                     .chars()
                     .filter(|ch| !ch.is_whitespace())
                     .collect();
-                let via_stdin_transport = prefix_compact.contains("CachedScript::new(")
-                    || prefix_compact.contains("encode_script_and_stdin_payload(")
-                    || prefix_compact.contains("encode_script_header(");
+                let via_stdin_transport = has_enclosing_stdin_transport_call(&prefix_compact);
                 let py_path = rs_file
                     .parent()
                     .expect("Rust source file should have a parent directory")
@@ -747,6 +794,80 @@ mod tests {
                 site.rs_file.display()
             );
         }
+    }
+
+    #[test]
+    fn static_gate_does_not_leak_cached_script_exemption_across_statements() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sample_rs = dir.path().join("sample.rs");
+        fs::write(
+            &sample_rs,
+            r#"
+static OK: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new("ok.py", include_str!("ok.py"));
+const B: &str = include_str!("huge.py");
+fn block_boundary() {
+    let _ = crate::wsl_python::CachedScript::new("blk.py", include_str!("blk.py"));
+    {
+        let _bare = include_str!("block_huge.py");
+    }
+}
+fn closed_block_boundary() {
+    { crate::wsl_python::CachedScript::new("inner.py", include_str!("inner.py")) }
+    let _after_brace = include_str!("after_brace_huge.py");
+}
+fn tuple_closed_call() {
+    let _pair = (
+        crate::wsl_python::CachedScript::new("tup.py", include_str!("tup.py")),
+        include_str!("tuple_huge.py"),
+    );
+}
+"#,
+        )
+        .expect("write sample.rs");
+
+        let sites = scan_include_str_py_sites(dir.path());
+        let flag = |name: &str| {
+            sites
+                .iter()
+                .find(|s| s.py_file_name == name)
+                .unwrap_or_else(|| panic!("未扫描到 {name}"))
+                .via_stdin_transport
+        };
+
+        assert!(
+            flag("ok.py"),
+            "CachedScript::new 内的 ok.py 应识别为经 stdin 传输"
+        );
+        assert!(
+            flag("blk.py"),
+            "CachedScript::new 内的 blk.py 应识别为经 stdin 传输"
+        );
+        assert!(
+            flag("inner.py"),
+            "CachedScript::new 内的 inner.py 应识别为经 stdin 传输"
+        );
+        assert!(
+            flag("tup.py"),
+            "CachedScript::new 内的 tup.py 应识别为经 stdin 传输"
+        );
+
+        assert!(
+            !flag("huge.py"),
+            "相邻前一条 CachedScript::new 语句不得跨 `;` 误豁免后一条裸 include_str!(\"huge.py\")"
+        );
+        assert!(
+            !flag("block_huge.py"),
+            "不得跨 `{{` 块边界误豁免裸 include_str!(\"block_huge.py\")"
+        );
+        assert!(
+            !flag("after_brace_huge.py"),
+            "不得跨 `}}` 块边界误豁免裸 include_str!(\"after_brace_huge.py\")"
+        );
+        assert!(
+            !flag("tuple_huge.py"),
+            "已闭合的 CachedScript::new(...) 不得误豁免同语句后续裸 include_str!(\"tuple_huge.py\")"
+        );
     }
 
     #[tokio::test]

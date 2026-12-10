@@ -2211,7 +2211,7 @@ pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
     // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
     let _lease = super::agy_update::lease_helper(config);
     let (mut cmd, wsl_token) = build_graceful_isolated_cli_command(config, &["models"]).ok()?;
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2219,7 +2219,12 @@ pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
         .spawn()
         .ok()?;
     let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
+    // 用 WslCommandDropGuard 托管 child + job：即便外层异步 Future 被取消提前 drop，
+    // WSL 实例也会移交后台任务走 Linux 侧优雅收敛后再释放 job（AGY-012）。
+    let mut guard =
+        super::wsl_lifecycle::WslCommandDropGuard::new(config.clone(), wsl_token, child, job);
     let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        let child = guard.child_mut();
         let stdout = child.stdout.take().context("stdout 不可用")?;
         let stderr = child.stderr.take().context("stderr 不可用")?;
         let (out_res, err_res) = tokio::join!(
@@ -2234,18 +2239,11 @@ pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
     .await;
     let (status, stdout_bytes, stderr_bytes) = match outcome {
         Ok(Ok(res)) => {
-            drop(job);
+            guard.finish_normal();
             res
         }
         _ => {
-            super::wsl_lifecycle::finalize_child_and_job(
-                config,
-                wsl_token.as_deref(),
-                &mut child,
-                job,
-                true,
-            )
-            .await;
+            guard.finalize(true).await;
             return None;
         }
     };
@@ -2986,17 +2984,21 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
     // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
     let _lease = super::agy_update::lease_helper(config);
     let (mut cmd, wsl_token) = build_graceful_isolated_cli_command(config, &["usage", "--json"])?;
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("无法启动 Antigravity usage 兜底进程")?;
-    // 绑定 Windows Job Object 仅作为最后兜底：正常路径由 Linux 包装器先收敛全部子进程并待 wsl.exe 退出后再释放；
-    // 超时/异常路径先向 Linux 侧精准发 SIGTERM -> SIGKILL，绝不先硬杀 Windows 端制造 VMBus 通道泄漏（AGY-012）。
+    // 绑定 Windows Job Object 仅作为最后兜底，并由 WslCommandDropGuard 提供 Future 取消保护：
+    // 正常路径由 Linux 包装器先收敛全部子进程并待 wsl.exe 退出后再释放；
+    // 超时/取消/异常路径先向 Linux 侧精准发 POSIX TERM -> KILL，绝不先硬杀 Windows 端制造 VMBus 通道泄漏（AGY-012）。
     let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
+    let mut guard =
+        super::wsl_lifecycle::WslCommandDropGuard::new(config.clone(), wsl_token, child, job);
     let outcome = tokio::time::timeout(CLI_USAGE_FALLBACK_TIMEOUT, async {
+        let child = guard.child_mut();
         let stdout = child
             .stdout
             .take()
@@ -3017,29 +3019,15 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
     .await;
     let (status, stdout_bytes, stderr_bytes, stdout_overflow) = match outcome {
         Ok(Ok(tuple)) => {
-            drop(job);
+            guard.finish_normal();
             tuple
         }
         Ok(Err(err)) => {
-            super::wsl_lifecycle::finalize_child_and_job(
-                config,
-                wsl_token.as_deref(),
-                &mut child,
-                job,
-                true,
-            )
-            .await;
+            guard.finalize(true).await;
             return Err(err);
         }
         Err(_) => {
-            super::wsl_lifecycle::finalize_child_and_job(
-                config,
-                wsl_token.as_deref(),
-                &mut child,
-                job,
-                true,
-            )
-            .await;
+            guard.finalize(true).await;
             anyhow::bail!("Antigravity usage 兜底读取超时");
         }
     };
@@ -3210,7 +3198,7 @@ async fn native_cli_login_status(config: &EnvConfig) -> CliLoginStatus {
                 ));
             }
         };
-    let mut child = match cmd
+    let child = match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3221,7 +3209,10 @@ async fn native_cli_login_status(config: &EnvConfig) -> CliLoginStatus {
         Err(err) => return CliLoginStatus::Failed(format!("无法启动 agy login --status：{err}")),
     };
     let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
+    let mut guard =
+        super::wsl_lifecycle::WslCommandDropGuard::new(config.clone(), wsl_token, child, job);
     let outcome = tokio::time::timeout(CLI_LOGIN_STATUS_TIMEOUT, async {
+        let child = guard.child_mut();
         let stdout = child.stdout.take().context("stdout 不可用")?;
         let stderr = child.stderr.take().context("stderr 不可用")?;
         let (out_res, err_res) = tokio::join!(
@@ -3236,29 +3227,15 @@ async fn native_cli_login_status(config: &EnvConfig) -> CliLoginStatus {
     .await;
     let (status, stdout_bytes, stderr_bytes) = match outcome {
         Ok(Ok(tuple)) => {
-            drop(job);
+            guard.finish_normal();
             tuple
         }
         Ok(Err(err)) => {
-            super::wsl_lifecycle::finalize_child_and_job(
-                config,
-                wsl_token.as_deref(),
-                &mut child,
-                job,
-                true,
-            )
-            .await;
+            guard.finalize(true).await;
             return CliLoginStatus::Failed(format!("读取 agy login --status 输出失败：{err:#}"));
         }
         Err(_) => {
-            super::wsl_lifecycle::finalize_child_and_job(
-                config,
-                wsl_token.as_deref(),
-                &mut child,
-                job,
-                true,
-            )
-            .await;
+            guard.finalize(true).await;
             return CliLoginStatus::Failed("Antigravity login --status 读取超时".to_owned());
         }
     };
@@ -3296,7 +3273,7 @@ async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
     let _lease = super::agy_update::lease_helper(config);
     let (mut cmd, wsl_token) = build_graceful_isolated_cli_command(config, &["logout"])
         .map_err(|err| crate::ApiError::new(500, format!("无法构造 agy logout 命令：{err:#}")))?;
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3304,7 +3281,10 @@ async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
         .spawn()
         .map_err(|err| crate::ApiError::new(500, format!("无法启动 agy logout：{err}")))?;
     let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
+    let mut guard =
+        super::wsl_lifecycle::WslCommandDropGuard::new(config.clone(), wsl_token, child, job);
     let outcome = tokio::time::timeout(CLI_LOGIN_STATUS_TIMEOUT, async {
+        let child = guard.child_mut();
         let stdout = child.stdout.take().context("stdout 不可用")?;
         let stderr = child.stderr.take().context("stderr 不可用")?;
         let (out_res, err_res) = tokio::join!(
@@ -3319,32 +3299,18 @@ async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
     .await;
     let (status, stdout_bytes, stderr_bytes) = match outcome {
         Ok(Ok(tuple)) => {
-            drop(job);
+            guard.finish_normal();
             tuple
         }
         Ok(Err(err)) => {
-            super::wsl_lifecycle::finalize_child_and_job(
-                config,
-                wsl_token.as_deref(),
-                &mut child,
-                job,
-                true,
-            )
-            .await;
+            guard.finalize(true).await;
             return Err(crate::ApiError::new(
                 500,
                 format!("执行 agy logout 失败：{err:#}"),
             ));
         }
         Err(_) => {
-            super::wsl_lifecycle::finalize_child_and_job(
-                config,
-                wsl_token.as_deref(),
-                &mut child,
-                job,
-                true,
-            )
-            .await;
+            guard.finalize(true).await;
             return Err(crate::ApiError::new(504, "执行 agy logout 超时"));
         }
     };

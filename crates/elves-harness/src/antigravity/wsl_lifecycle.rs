@@ -28,8 +28,9 @@ pub(crate) const WSL_CMD_TOKEN_ENV: &str = "ELVES_AGY_CMD_TOKEN";
 /// - 注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true` 与本次唯一的 `ELVES_AGY_CMD_TOKEN`；
 /// - 使用 `setsid` 让目标命令运行在独立进程组，原样继承 `stdout`/`stderr` 不混入任何杂音；
 /// - 等待主进程结束并记录真实退出码；若无残留活进程立即返回（不额外 sleep）；
-/// - 若存在残留同组/同标记活进程，先发 `SIGTERM` 最多等待 2.5s（每 50ms 检查，清空即刻退出），
-///   仍顽固存活再发 `SIGKILL` 并最多等待 0.5s 确认收敛，最终以主进程真实退出码退出 Linux。
+/// - 若存在残留同组/同标记活进程，先发 `TERM` 最多等待 2.5s（每 50ms 检查，清空即刻退出），
+///   仍顽固存活再发 `KILL` 并最多等待 0.5s 确认收敛，最终以主进程真实退出码退出 Linux；
+/// - 统一使用 POSIX 无 `SIG` 前缀信号名（`TERM` / `KILL`），避免在 `/bin/sh` (`dash`) 环境下 `kill -s SIGTERM` 报 `rc=2` 静默失效。
 const WSL_GRACEFUL_WRAPPER_SCRIPT: &str = concat!(
     r#"export AGY_CLI_DISABLE_AUTO_UPDATE=true ELVES_AGY_CMD_TOKEN="$1"; shift; g=0; "#,
     r#"c(){ local s="$1" q st f a=0; "#,
@@ -39,16 +40,16 @@ const WSL_GRACEFUL_WRAPPER_SCRIPT: &str = concat!(
     r#"read -r st < "/proc/$q/stat" 2>/dev/null || continue; st="${st##*) }"; case "$st" in Z*|X*) continue;; esac; "#,
     r#"a=1; [ "$s" != 0 ] && kill -s "$s" "$q" 2>/dev/null || true; done; return $((1-a)); }; "#,
     r#"if command -v setsid >/dev/null 2>&1; then setsid "$@" & p=$!; g=$p; else "$@" & p=$!; fi; "#,
-    r#"trap 'c SIGTERM' TERM INT; wait "$p"; rc=$?; "#,
-    r#"if c SIGTERM; then i=0; while [ "$i" -lt 50 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; i=$((i+1)); done; "#,
-    r#"if c 0; then c SIGKILL || true; i=0; while [ "$i" -lt 10 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; i=$((i+1)); done; fi; fi; "#,
+    r#"trap 'c TERM' TERM INT; wait "$p"; rc=$?; "#,
+    r#"if c TERM; then i=0; while [ "$i" -lt 50 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; i=$((i+1)); done; "#,
+    r#"if c 0; then c KILL || true; i=0; while [ "$i" -lt 10 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; i=$((i+1)); done; fi; fi; "#,
     r#"exit "$rc""#
 );
 
 /// WSL 按专属环境变量精准清理单行脚本（`/bin/sh -c`，不依赖 Python，绝不误杀无关进程）：
 /// - 参数 `$1` 为环境变量名（如 `ELVES_AGY_CMD_TOKEN` 或 `ELVES_ACP_CONN_ID`），`$2` 为唯一值；
-/// - 先对匹配到的非僵尸活进程（及其作为组长的进程组）发 `SIGTERM`，最多等 1.5s；
-/// - 仍存活则发 `SIGKILL` 并最多等 0.5s 确认离开活态。
+/// - 先对匹配到的非僵尸活进程（及其作为组长的进程组）发 POSIX `TERM`（严禁使用 `SIGTERM`，Ubuntu/Debian `dash` 下 `kill -s SIGTERM` 会报 `rc=2` 静默失效），最多等 1.5s；
+/// - 仍存活则发 POSIX `KILL` 并最多等 0.5s 确认离开活态。
 const WSL_ENV_CLEANUP_SCRIPT: &str = concat!(
     r#"_k="$1"; _v="$2"; "#,
     r#"c(){ _s="$1"; _a=0; "#,
@@ -57,8 +58,8 @@ const WSL_ENV_CLEANUP_SCRIPT: &str = concat!(
     r#"read -r _st < "/proc/$_q/stat" 2>/dev/null || continue; set -- ${_st##*) }; case "$1" in Z|X) continue;; esac; "#,
     r#"_a=1; if [ "$_s" != 0 ]; then [ "$3" = "$_q" ] && kill -s "$_s" -- -"$_q" 2>/dev/null || true; kill -s "$_s" "$_q" 2>/dev/null || true; fi; "#,
     r#"done; return $((1-_a)); }; "#,
-    r#"if c SIGTERM; then _i=0; while [ "$_i" -lt 30 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; _i=$((_i+1)); done; "#,
-    r#"if c 0; then c SIGKILL || true; _i=0; while [ "$_i" -lt 10 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; _i=$((_i+1)); done; fi; fi"#
+    r#"if c TERM; then _i=0; while [ "$_i" -lt 30 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; _i=$((_i+1)); done; "#,
+    r#"if c 0; then c KILL || true; _i=0; while [ "$_i" -lt 10 ] && c 0; do sleep 0.05 2>/dev/null || sleep 1; _i=$((_i+1)); done; fi; fi"#
 );
 
 const WSL_CLEANUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(4);
@@ -103,22 +104,22 @@ impl OptionalProcessJob {
     }
 }
 
-/// 判断字节序列是否为 UTF-16LE（带 BOM 或无 BOM 的 null-interleaved `wsl.exe` 系统报错）。
-fn looks_like_utf16le(bytes: &[u8]) -> bool {
-    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+/// 判断从偏移 0 开始的切片是否为 2 字节对齐的 UTF-16LE（带 BOM 或无 BOM null-interleaved）。
+fn is_aligned_utf16le(slice: &[u8]) -> bool {
+    if slice.len() >= 2 && slice[0] == 0xFF && slice[1] == 0xFE {
         return true;
     }
-    if bytes.len() < 2 || !bytes.contains(&0) {
+    if slice.len() < 2 || !slice.contains(&0) {
         return false;
     }
-    let sample_pairs = (bytes.len() / 2).min(256);
+    let sample_pairs = (slice.len() / 2).min(256);
     if sample_pairs == 0 {
         return false;
     }
     let mut odd_zero = 0usize;
     let mut even_zero = 0usize;
     let mut has_utf16le_newline = false;
-    for pair in bytes.chunks_exact(2).take(sample_pairs) {
+    for pair in slice.chunks_exact(2).take(sample_pairs) {
         if pair[0] != 0 && pair[1] == 0 {
             odd_zero += 1;
         } else if pair[0] == 0 && pair[1] != 0 {
@@ -128,36 +129,109 @@ fn looks_like_utf16le(bytes: &[u8]) -> bool {
             has_utf16le_newline = true;
         }
     }
-    let has_wsl_utf16le_sig = bytes
-        .windows(8)
-        .any(|w| w.eq_ignore_ascii_case(b"W\0s\0l\0/\0"));
-    if has_wsl_utf16le_sig {
-        return true;
-    }
     odd_zero > 0
         && odd_zero >= even_zero.saturating_mul(2)
         && (odd_zero.saturating_mul(4) >= sample_pairs || has_utf16le_newline)
 }
 
+fn is_utf16le_ascii_pair(pair: [u8; 2]) -> bool {
+    pair[1] == 0 && (pair[0].is_ascii_graphic() || matches!(pair[0], b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+/// 定位 `bytes` 中 UTF-16LE 主体的 2 字节对齐起始偏移：
+/// - `Some(0)` 表示整段从索引 0 开始按 UTF-16LE 解码；
+/// - `Some(offset)`（`offset > 0`）表示前 `offset` 字节为残留前导 `\0`（例如 `read_until(b'\n')` 截断 `\n\0` 留下的高字节）
+///   或奇数/偶数长度的 UTF-8 噪声前缀，从 `offset` 起按 2 字节对齐解码，避免奇偏移下 `chunks_exact(2)` 拼出 `0x5700/0x7300` 乱码。
+fn find_utf16le_start(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        return Some(0);
+    }
+    if bytes.len() < 2 || !bytes.contains(&0) {
+        return None;
+    }
+    if let Some(bom_pos) = bytes.windows(2).position(|w| w == [0xFF, 0xFE]) {
+        let after = &bytes[bom_pos + 2..];
+        if is_aligned_utf16le(after)
+            || after
+                .windows(8)
+                .enumerate()
+                .any(|(i, w)| i % 2 == 0 && w.eq_ignore_ascii_case(b"W\0s\0l\0/\0"))
+        {
+            return Some(bom_pos);
+        }
+    }
+    if let Some(sig_pos) = bytes
+        .windows(8)
+        .position(|w| w.eq_ignore_ascii_case(b"W\0s\0l\0/\0"))
+    {
+        let parity = sig_pos % 2;
+        if parity == 1 && bytes[0] == 0 && is_aligned_utf16le(&bytes[1..]) {
+            return Some(1);
+        }
+        // 从 `W\0s\0l\0/\0` 按同奇偶性向前回退，覆盖紧邻的 UTF-16LE ASCII 前文（如 `Error code: `），
+        // 同时保留更前面的纯 UTF-8 前缀（无论奇偶长度）给 UTF-8 解码路径。
+        let mut start = sig_pos;
+        while start >= 2 && is_utf16le_ascii_pair([bytes[start - 2], bytes[start - 1]]) {
+            start -= 2;
+        }
+        if start > parity {
+            let prefix = &bytes[..start];
+            let utf8_valid = !prefix.contains(&0) && std::str::from_utf8(prefix).is_ok();
+            if !utf8_valid {
+                if let Some(nl_pos) = prefix.iter().rposition(|&b| b == b'\n').filter(|&pos| {
+                    let cand = pos + 1;
+                    cand % 2 == parity
+                        && !prefix[..cand].contains(&0)
+                        && std::str::from_utf8(&prefix[..cand]).is_ok()
+                }) {
+                    start = nl_pos + 1;
+                } else {
+                    start = parity;
+                }
+            }
+        }
+        return Some(start);
+    }
+    if is_aligned_utf16le(bytes) {
+        return Some(0);
+    }
+    if bytes[0] == 0 && is_aligned_utf16le(&bytes[1..]) {
+        return Some(1);
+    }
+    None
+}
+
+fn decode_utf16le_bytes(body: &[u8]) -> String {
+    let body = if body.len() >= 2 && body[0] == 0xFF && body[1] == 0xFE {
+        &body[2..]
+    } else {
+        body
+    };
+    let units: Vec<u16> = body
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+        .trim_start_matches('\u{feff}')
+        .to_owned()
+}
+
 /// 解码 `wsl.exe` 的 `stdout`/`stderr` 原始字节：
-/// - 准确识别带 BOM (`0xFF 0xFE`) 及无 BOM 的 UTF-16LE（如 `W\0s\0l\0/\0S\0e\0r\0v\0i\0c\0e\0/...`）；
+/// - 准确识别带 BOM (`0xFF 0xFE`)、无 BOM 及奇偏移/UTF-8 混合前缀后的 UTF-16LE（如 `\0W\0s\0l\0/\0S\0e\0r\0v\0i\0c\0e\0/...`）；
 /// - 其余内容安全回退 UTF-8 lossy；
 /// - 统一清理前导 BOM、残留 `\0`、`\r\n` 换行及首尾空白。
 pub(crate) fn decode_wsl_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    let raw = if looks_like_utf16le(bytes) {
-        let body = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-            &bytes[2..]
+    let raw = if let Some(offset) = find_utf16le_start(bytes) {
+        let utf16_part = decode_utf16le_bytes(&bytes[offset..]);
+        if offset == 0 {
+            utf16_part
         } else {
-            bytes
-        };
-        let units: Vec<u16> = body
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
+            let prefix = String::from_utf8_lossy(&bytes[..offset]);
+            format!("{prefix}{utf16_part}")
+        }
     } else {
         String::from_utf8_lossy(bytes).into_owned()
     };
@@ -192,20 +266,58 @@ fn contains_ascii_token_case_insensitive(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// 识别 `Wsl/<Code>` 前缀（排除路径形态如 `/wsl/foo` 或 `\\wsl.localhost\...`）。
+/// 严格识别真实 `wsl.exe` 错误码形态（如 `Wsl/Service/...`、`Wsl/CallVm/...`、`Wsl/E_...`、`Wsl/0x<hex>`
+/// 或 `Wsl/` 后跟大写开头错误分类码），绝不误判小写普通路径或日志文本（如 `"wsl/config"`、`"/wsl/tmp/file"`、`"Wsl/config"`）。
 fn contains_wsl_error_code_prefix(text: &str) -> bool {
     let bytes = text.as_bytes();
-    if bytes.len() < 5 {
+    if bytes.len() < 6 {
         return false;
     }
-    for i in 0..=(bytes.len() - 5) {
-        if !bytes[i..i + 4].eq_ignore_ascii_case(b"wsl/") {
+    for i in 0..=(bytes.len() - 6) {
+        if &bytes[i..i + 4] != b"Wsl/" {
             continue;
         }
         let left_ok = i == 0
-            || !matches!(bytes[i - 1], b'/' | b'\\' | b'.' | b'-' | b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9');
-        let next = bytes[i + 4];
-        if left_ok && next.is_ascii_alphabetic() {
+            || !matches!(
+                bytes[i - 1],
+                b'/' | b'\\' | b'.' | b'-' | b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9'
+            );
+        if !left_ok {
+            continue;
+        }
+        let rest = &bytes[i + 4..];
+        if (rest.starts_with(b"Service/") && rest.get(8).is_some_and(u8::is_ascii_alphanumeric))
+            || (rest.starts_with(b"CallVm/") && rest.get(7).is_some_and(u8::is_ascii_alphanumeric))
+            || (rest.starts_with(b"E_")
+                && rest
+                    .get(2)
+                    .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+            || ((rest.starts_with(b"0x") || rest.starts_with(b"0X"))
+                && rest.get(2).is_some_and(u8::is_ascii_hexdigit))
+        {
+            return true;
+        }
+        // 其余微软官方错误码分类形态：`Wsl/<UpperCategory>/<UpperOrHexCode>` 或 `Wsl/<ALL_CAPS_CODE>`。
+        if !rest[0].is_ascii_uppercase() {
+            continue;
+        }
+        let seg_len = rest.iter().take_while(|&&b| is_ascii_word_byte(b)).count();
+        let seg = &rest[..seg_len];
+        let after = &rest[seg_len..];
+        if after.first() == Some(&b'/') {
+            let sub = &after[1..];
+            if sub.first().is_some_and(u8::is_ascii_uppercase)
+                || ((sub.starts_with(b"0x") || sub.starts_with(b"0X"))
+                    && sub.get(2).is_some_and(u8::is_ascii_hexdigit))
+            {
+                return true;
+            }
+        } else if seg_len >= 2
+            && seg
+                .iter()
+                .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && !matches!(after.first(), Some(b'.' | b'-' | b'\\'))
+        {
             return true;
         }
     }
@@ -217,10 +329,7 @@ fn looks_like_wsl_system_error_text(text: &str) -> bool {
         return false;
     }
     let lower = text.to_ascii_lowercase();
-    lower.contains("wsl/service/")
-        || lower.contains("wsl/callvm/")
-        || lower.contains("wsl/e_")
-        || contains_wsl_error_code_prefix(text)
+    contains_wsl_error_code_prefix(text)
         || lower.contains("wsaenobufs")
         || contains_ascii_token_case_insensitive(text, "E_ABORT")
         || lower.contains("hcs_e_")
@@ -283,9 +392,7 @@ pub(crate) fn is_wsl_service_resource_error(text: &str, exit_code: Option<i32>) 
         return true;
     }
     let lower = text.to_ascii_lowercase();
-    lower.contains("wsl/service/")
-        || lower.contains("wsl/callvm/")
-        || lower.contains("wsl/e_")
+    contains_wsl_error_code_prefix(text)
         || lower.contains("wsaenobufs")
         || lower.contains("os error 1450")
         || lower.contains("0x800705aa")
@@ -588,6 +695,108 @@ pub(crate) async fn finalize_child_and_job(
     }
 }
 
+/// 为带 `OptionalProcessJob` 的短命令提供异步 Future 取消安全保护（AGY-012）：
+/// - 正常退出或超时/失败路径通过 `finish_normal()` / `finalize(true).await` 显式接管并撤防；
+/// - 若外层异步 Future 在 `await` 期间被取消提前 `Drop`：
+///   - WSL 实例且当前处于 Tokio 运行时内时，将 `child` + `job` + `(distribution, user, token)`
+///     移交 `handle.spawn` 执行 `finalize_child_and_job(..., true)` 先 Linux 侧优雅收敛再释放 `job`，
+///     绝不在同步 `Drop` 中直接触发 Windows `KILL_ON_JOB_CLOSE` 硬杀 `wslhost.exe` / Windows Interop；
+///   - 本机实例或无 Tokio 运行时兜底则直接终止 `job` 与 `child`。
+pub(crate) struct WslCommandDropGuard {
+    config: EnvConfig,
+    token: Option<String>,
+    child: Option<Child>,
+    job: Option<OptionalProcessJob>,
+}
+
+impl WslCommandDropGuard {
+    pub(crate) fn new(
+        config: EnvConfig,
+        token: Option<String>,
+        child: Child,
+        job: OptionalProcessJob,
+    ) -> Self {
+        Self {
+            config,
+            token,
+            child: Some(child),
+            job: Some(job),
+        }
+    }
+
+    pub(crate) fn child_mut(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("WslCommandDropGuard child 仅在终结收尾时移出")
+    }
+
+    /// 正常退出路径：撤防并立即释放 `OptionalProcessJob`。
+    pub(crate) fn finish_normal(mut self) {
+        self.child.take();
+        if let Some(job) = self.job.take() {
+            drop(job);
+        }
+    }
+
+    /// 显式异常/超时收尾路径：WSL 实例放入独立 Tokio 任务执行后再等待完成，
+    /// 即使等待收尾期间外层 Future 再次被取消，Linux 侧优雅清理仍会执行完毕再释放 `job`。
+    pub(crate) async fn finalize(mut self, force_cleanup: bool) {
+        let Some(mut child) = self.child.take() else {
+            if let Some(job) = self.job.take() {
+                drop(job);
+            }
+            return;
+        };
+        let job = self.job.take().unwrap_or_default();
+        if !self.config.is_local()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let config = self.config.clone();
+            let token = self.token.take();
+            let cleanup_task = handle.spawn(async move {
+                finalize_child_and_job(&config, token.as_deref(), &mut child, job, force_cleanup)
+                    .await;
+            });
+            let _ = cleanup_task.await;
+            return;
+        }
+        finalize_child_and_job(
+            &self.config,
+            self.token.as_deref(),
+            &mut child,
+            job,
+            force_cleanup,
+        )
+        .await;
+    }
+}
+
+impl Drop for WslCommandDropGuard {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let job = self.job.take().unwrap_or_default();
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            drop(job);
+            return;
+        }
+        if !self.config.is_local()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let config = self.config.clone();
+            let token = self.token.take();
+            handle.spawn(async move {
+                finalize_child_and_job(&config, token.as_deref(), &mut child, job, true).await;
+            });
+            return;
+        }
+        job.terminate();
+        let _ = child.start_kill();
+        drop(job);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,11 +936,17 @@ mod tests {
         assert!(wrapper.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"));
         assert!(wrapper.contains(WSL_CMD_TOKEN_ENV));
         let setsid_pos = wrapper.find("setsid").expect("应包含 setsid");
-        let term_pos = wrapper.find("SIGTERM").expect("应包含 SIGTERM");
-        let kill_pos = wrapper.find("SIGKILL").expect("应包含 SIGKILL");
+        let term_pos = wrapper.find("c TERM").expect("应包含 POSIX c TERM");
+        let kill_pos = wrapper.find("c KILL").expect("应包含 POSIX c KILL");
         assert!(
             setsid_pos < term_pos && term_pos < kill_pos,
-            "包装脚本应按 setsid -> SIGTERM -> SIGKILL 顺序执行"
+            "包装脚本应按 setsid -> c TERM -> c KILL 顺序执行"
+        );
+        assert!(
+            !wrapper.contains("kill -s SIG")
+                && !wrapper.contains("c SIGTERM")
+                && !wrapper.contains("c SIGKILL"),
+            "包装脚本不得使用带 SIG 前缀的信号名：{wrapper}"
         );
         assert_eq!(
             &args[10..],
@@ -748,13 +963,166 @@ mod tests {
         let cleanup_script = &cleanup_args[9];
         assert!(cleanup_script.len() < 1024 && !cleanup_script.contains('\n'));
         let c_term = cleanup_script
-            .find("SIGTERM")
-            .expect("清理脚本应含 SIGTERM");
+            .find("c TERM")
+            .expect("清理脚本应含 POSIX c TERM");
         let c_kill = cleanup_script
-            .find("SIGKILL")
-            .expect("清理脚本应含 SIGKILL");
-        assert!(c_term < c_kill, "清理脚本须先 SIGTERM 后 SIGKILL");
+            .find("c KILL")
+            .expect("清理脚本应含 POSIX c KILL");
+        assert!(c_term < c_kill, "清理脚本须先 c TERM 后 c KILL");
+        assert!(
+            !cleanup_script.contains("kill -s SIG")
+                && !cleanup_script.contains("c SIGTERM")
+                && !cleanup_script.contains("c SIGKILL"),
+            "清理脚本不得使用带 SIG 前缀的信号名：{cleanup_script}"
+        );
         assert_eq!(&cleanup_args[10..], ["--", WSL_CMD_TOKEN_ENV, token]);
+    }
+
+    #[test]
+    fn posix_sh_signal_names_are_enforced_in_wrapper_and_cleanup_scripts() {
+        for (name, script) in [
+            ("WSL_GRACEFUL_WRAPPER_SCRIPT", WSL_GRACEFUL_WRAPPER_SCRIPT),
+            ("WSL_ENV_CLEANUP_SCRIPT", WSL_ENV_CLEANUP_SCRIPT),
+        ] {
+            assert!(
+                !script.contains("kill -s SIG")
+                    && !script.contains("c SIGTERM")
+                    && !script.contains("c SIGKILL")
+                    && !script.contains("SIGTERM")
+                    && !script.contains("SIGKILL"),
+                "{name} 在 /bin/sh (dash) 下禁止使用 SIG 前缀信号名：{script}"
+            );
+            assert!(
+                script.contains("c TERM") && script.contains("c KILL"),
+                "{name} 必须使用 POSIX 信号名 TERM / KILL：{script}"
+            );
+            assert!(
+                script.contains("kill -s "),
+                "{name} 必须通过 kill -s 投递信号：{script}"
+            );
+        }
+        // 清理脚本直接跑在 /bin/sh -c (Ubuntu/Debian 为 dash)，禁止 bash 专属语法如 `local ` 或 `[[`。
+        assert!(
+            !WSL_ENV_CLEANUP_SCRIPT.contains("local ")
+                && !WSL_ENV_CLEANUP_SCRIPT.contains("[[")
+                && !WSL_ENV_CLEANUP_SCRIPT.contains("function "),
+            "WSL_ENV_CLEANUP_SCRIPT 必须保持 POSIX /bin/sh 兼容：{WSL_ENV_CLEANUP_SCRIPT}"
+        );
+    }
+
+    #[test]
+    fn decode_wsl_output_handles_unaligned_utf16le_and_odd_utf8_prefix_streams() {
+        // 1) 前一块被 read_until(b'\n') 截断后残留前导 0x00，导致 W\0s\0l\0/\0 位于奇偏移 1。
+        let leading_nul = b"\0W\0s\0l\0/\0S\0e\0r\0v\0i\0c\0e\0/\0W\0S\0A\0E\0N\0O\0B\0U\0F\0S\0";
+        assert_eq!(decode_wsl_output(leading_nul), "Wsl/Service/WSAENOBUFS");
+        assert_eq!(
+            extract_wsl_system_error(leading_nul, b"").as_deref(),
+            Some("Wsl/Service/WSAENOBUFS")
+        );
+
+        // 2) 奇长度 UTF-8 前缀紧接 UTF-16LE 的 Wsl/Service/WSAENOBUFS（索引 5 为奇偏移）。
+        let mut odd_utf8_mixed = b"err:\n".to_vec();
+        odd_utf8_mixed.extend_from_slice(&encode_utf16le("Wsl/Service/WSAENOBUFS\r\n", false));
+        assert_eq!(
+            decode_wsl_output(&odd_utf8_mixed),
+            "err:\nWsl/Service/WSAENOBUFS"
+        );
+        let extracted = extract_wsl_system_error(&odd_utf8_mixed, b"")
+            .expect("奇长度 UTF-8 前缀混合流应精准提取 Wsl/Service/WSAENOBUFS");
+        assert!(
+            extracted.contains("Wsl/Service/WSAENOBUFS"),
+            "实际: {extracted}"
+        );
+
+        // 3) 奇长度 UTF-8 前缀后接含中文与英文前缀的无 BOM UTF-16LE 系统报错。
+        let mut odd_utf8_cn_mixed = b"log: init\n".to_vec();
+        assert_eq!(odd_utf8_cn_mixed.len() % 2, 0);
+        odd_utf8_cn_mixed.insert(0, b'['); // 长度 11（奇数）
+        odd_utf8_cn_mixed.extend_from_slice(&encode_utf16le(
+            "错误代码: Wsl/Service/WSAENOBUFS\r\n",
+            false,
+        ));
+        let decoded_cn = decode_wsl_output(&odd_utf8_cn_mixed);
+        assert!(
+            decoded_cn.contains("[log: init")
+                && decoded_cn.contains("错误代码: Wsl/Service/WSAENOBUFS"),
+            "实际: {decoded_cn}"
+        );
+
+        // 4) 偶长度 UTF-8 前缀紧接无 BOM UTF-16LE，前缀不应被错当成 UTF-16LE 乱码。
+        let mut even_utf8_mixed = b"warn\n".to_vec();
+        even_utf8_mixed.pop(); // "warn" (4 bytes)
+        even_utf8_mixed.extend_from_slice(&encode_utf16le(
+            "Error code: Wsl/Service/WSAENOBUFS\r\n",
+            false,
+        ));
+        let decoded_even = decode_wsl_output(&even_utf8_mixed);
+        assert_eq!(decoded_even, "warnError code: Wsl/Service/WSAENOBUFS");
+
+        // 5) 奇偏移前导 0x00 且不含 Wsl/ 特征的纯 UTF-16LE 续行。
+        let mut unaligned_plain = vec![0u8];
+        unaligned_plain.extend_from_slice(&encode_utf16le("An error occurred.\r\n", false));
+        assert_eq!(decode_wsl_output(&unaligned_plain), "An error occurred.");
+    }
+
+    #[test]
+    fn contains_wsl_error_code_prefix_rejects_lowercase_paths_and_ordinary_logs() {
+        for benign in [
+            "wsl/config",
+            "failed to read wsl/config.json",
+            "path /wsl/tmp/file not found",
+            r#"{"cwd":"\\wsl.localhost\wsl-cc-us\home\junes"}"#,
+            "Wsl/config",
+            "Wsl/docs/readme.md",
+            "see Wsl/Guide for details",
+            "Wsl/Config/settings.toml",
+            "/home/junes/wsl/service/main.rs",
+            "/home/junes/Wsl/Service/main.rs",
+            "my-Wsl/Service/test",
+            "Wsl/0x",
+            "Wsl/A",
+        ] {
+            assert!(
+                !contains_wsl_error_code_prefix(benign),
+                "普通路径/日志不应误判为 WSL 错误码：{benign}"
+            );
+            assert_eq!(
+                extract_wsl_system_error(benign.as_bytes(), b""),
+                None,
+                "普通路径/日志不应触发 WSL 系统错误提取：{benign}"
+            );
+            assert!(
+                !is_wsl_service_resource_error(benign, Some(1)),
+                "普通路径/日志不应误判为 WSL 服务资源错误：{benign}"
+            );
+        }
+
+        for real_err in [
+            "Error code: Wsl/Service/WSAENOBUFS",
+            "错误代码: Wsl/Service/CreateInstance/E_UNEXPECTED",
+            "Wsl/CallVm/E_ABORT",
+            "Wsl/E_ABORT",
+            "Wsl/0x800705aa",
+            "Error code: Wsl/CreateInstance/CreateVm/HCS_E_HYPERV_NOT_INSTALLED",
+            "Wsl/InstallDistro/0x80070005",
+            "Wsl/WSL_E_DISTRO_NOT_FOUND",
+            "(Wsl/Service/E_UNEXPECTED)",
+        ] {
+            assert!(
+                contains_wsl_error_code_prefix(real_err),
+                "真实 wsl.exe 错误码必须被识别：{real_err}"
+            );
+            assert!(
+                extract_wsl_system_error(real_err.as_bytes(), b"").is_some(),
+                "真实 wsl.exe 错误码必须被提取：{real_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wsl_command_drop_guard_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<WslCommandDropGuard>();
     }
 
     #[test]
