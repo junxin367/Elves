@@ -161,10 +161,141 @@ fn extract_error_http_status(error: &Value) -> Option<u16> {
     extract_error_http_status_inner(error, 0)
 }
 
+const MAX_ERROR_TEXT_DEPTH: u8 = 8;
+
+/// 计费/余额/磁盘配额排除短语（规范化形式：小写、`-`/`_`/连续空白已折叠为单空格）。
+/// 即便错误携带 429 或 quota/limit 字样，命中以下短语时仍须归类为普通失败 `failed`，不得误标为 `rateLimit`。
+/// 与前端 `assets/harness/features/sidebar/list-state.js::BILLING_EXCLUSION_PHRASES` 保持 1:1 镜像，
+/// 由 `scripts/harness-core-primitives.test.mjs` 跨语言契约单测强制防漂移。
+pub(crate) const BILLING_EXCLUSION_PHRASES: &[&str] = &[
+    "insufficient quota",
+    "insufficientquota",
+    "insufficient balance",
+    "insufficientbalance",
+    "insufficient credits",
+    "insufficientcredits",
+    "credit balance",
+    "billing not active",
+    "billing error",
+    "disk quota",
+    "account balance",
+    "account credit",
+    "account has zero balance",
+    "account has insufficient balance",
+    "account out of credits",
+    "account is out of credits",
+    "account credit depleted",
+    "余额不足",
+];
+
+/// 限流信号短语（规范化形式：小写、`-`/`_`/连续空白已折叠为单空格）。
+/// 在排除鉴权/4xx 非限流码及计费余额错误后，HTTP 429 或命中任一短语即归类为 `rateLimit`。
+/// 与前端 `assets/harness/features/sidebar/list-state.js::RATE_LIMIT_SIGNAL_PHRASES` 保持 1:1 镜像，
+/// 由 `scripts/harness-core-primitives.test.mjs` 跨语言契约单测强制防漂移。
+pub(crate) const RATE_LIMIT_SIGNAL_PHRASES: &[&str] = &[
+    "rate limit",
+    "ratelimit",
+    "too many requests",
+    "usage limit",
+    "usagelimitexceeded",
+    "quota exceeded",
+    "quota exhausted",
+    "resource exhausted",
+    "retry after",
+    "throttl",
+    "限流",
+    "频率限制",
+    "请求过于频繁",
+    "额度已满",
+    "额度用尽",
+];
+
+/// 将限流/账单分类文本归一化：统一小写，并将 `-`、`_` 与任意连续空白折叠为单个空格。
+/// 与前端 `assets/harness/features/sidebar/list-state.js::normalizeRateLimitText` 保持 1:1 等价。
+fn normalize_rate_limit_text(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch == '-' || ch == '_' || ch.is_whitespace() {
+            if !normalized.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            normalized.push(' ');
+            pending_space = false;
+        }
+        for lower in ch.to_lowercase() {
+            normalized.push(lower);
+        }
+    }
+    normalized
+}
+
+/// 按 JSON 字段边界逐段提取可分类文本（仅收集字符串值及 Codex 变体键，不将无关对象键名或相邻字段拼成一整串），
+/// 避免如 `{"account_id":"1","code":"rate_limit_exceeded","hint":"see credits page"}` 跨字段误命中账户余额排除词。
+fn collect_error_text_segments(value: &Value, depth: u8, out: &mut Vec<String>) {
+    if depth >= MAX_ERROR_TEXT_DEPTH {
+        return;
+    }
+    match value {
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            // 若字符串内嵌 JSON 对象（如 `API Error: 429 {"error":{...}}`），拆分前缀与结构化值，保持字段隔离。
+            if depth + 1 < MAX_ERROR_TEXT_DEPTH
+                && let Some(start) = trimmed.find('{')
+                && let Ok(parsed) = serde_json::from_str::<Value>(&trimmed[start..])
+                && parsed.is_object()
+            {
+                let prefix = trimmed[..start].trim();
+                if !prefix.is_empty() {
+                    let normalized = normalize_rate_limit_text(prefix);
+                    if !normalized.is_empty() {
+                        out.push(normalized);
+                    }
+                }
+                collect_error_text_segments(&parsed, depth + 1, out);
+                return;
+            }
+            let normalized = normalize_rate_limit_text(trimmed);
+            if !normalized.is_empty() {
+                out.push(normalized);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_error_text_segments(item, depth + 1, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, val) in map {
+                // Codex `codexErrorInfo` / `codex_error_info` 可能以单键对象携带枚举变体名（如 `{"usageLimitExceeded": {}}`）。
+                if matches!(key.as_str(), "codexErrorInfo" | "codex_error_info")
+                    && let Some(variant_map) = val.as_object()
+                {
+                    for variant_key in variant_map.keys() {
+                        let normalized = normalize_rate_limit_text(variant_key);
+                        if !normalized.is_empty() {
+                            out.push(normalized);
+                        }
+                    }
+                }
+                collect_error_text_segments(val, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn is_rate_limit_error(error: &Value) -> bool {
     if error["backendAuthRequired"] == true
-        || error["statusCode"].as_u64() == Some(crate::BACKEND_AUTH_REQUIRED_STATUS as u64)
-        || error["code"].as_u64() == Some(crate::BACKEND_AUTH_REQUIRED_STATUS as u64)
+        || parse_http_status_value(&error["statusCode"])
+            == Some(crate::BACKEND_AUTH_REQUIRED_STATUS)
+        || parse_http_status_value(&error["code"]) == Some(crate::BACKEND_AUTH_REQUIRED_STATUS)
     {
         return false;
     }
@@ -172,36 +303,23 @@ pub(crate) fn is_rate_limit_error(error: &Value) -> bool {
     if matches!(status, Some(400 | 401 | 402 | 403)) {
         return false;
     }
-    let text = error.to_string().to_ascii_lowercase();
-    // 计费余额不足/鉴权受限即使带 429 或 quota 字样，也不得误标为“触发流量限制”；
-    // 下划线与空格三对余额排除词须与 `codex/projection.rs` 及 `turn-error.js` 保持一致。
-    if text.contains("insufficient_quota")
-        || text.contains("insufficient quota")
-        || text.contains("insufficient_balance")
-        || text.contains("insufficient balance")
-        || text.contains("insufficient_credits")
-        || text.contains("insufficient credits")
-        || text.contains("credit balance")
-        || text.contains("billing_not_active")
-        || text.contains("billing_error")
-        || text.contains("disk quota")
-    {
+    let mut segments = Vec::new();
+    collect_error_text_segments(error, 0, &mut segments);
+    // 计费余额不足/鉴权受限即使带 429 或 quota/limit 字样，也不得误标为“触发流量限制”；
+    // 逐片段匹配规范化词表，前后端 1:1 镜像，避免不同分隔符遗漏或跨 JSON 字段误排。
+    if segments.iter().any(|segment| {
+        BILLING_EXCLUSION_PHRASES
+            .iter()
+            .any(|phrase| segment.contains(phrase))
+    }) {
         return false;
     }
     status == Some(429)
-        || text.contains("rate limit")
-        || text.contains("ratelimit")
-        || text.contains("rate_limit")
-        || text.contains("rate-limit")
-        || text.contains("too many requests")
-        || text.contains("usage limit")
-        || text.contains("usage_limit")
-        || text.contains("usage-limit")
-        || text.contains("usagelimitexceeded")
-        || text.contains("quota exceeded")
-        || text.contains("quota_exceeded")
-        || text.contains("quota exhausted")
-        || text.contains("resource_exhausted")
+        || segments.iter().any(|segment| {
+            RATE_LIMIT_SIGNAL_PHRASES
+                .iter()
+                .any(|phrase| segment.contains(phrase))
+        })
 }
 
 fn compact_outcome_error(error: &Value) -> Value {
@@ -1288,6 +1406,199 @@ mod tests {
                     false,
                 )["kind"],
                 "failed"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_limit_classifier_normalization_canonical_phrases_and_cross_field_isolation() {
+        // 1) 规范词典自检：所有词条必须非空、无重复，且自身即已处于归一化形式（防止手误写入未归一化的 `_`/`-`/大写词条）。
+        for (name, list) in [
+            ("BILLING_EXCLUSION_PHRASES", BILLING_EXCLUSION_PHRASES),
+            ("RATE_LIMIT_SIGNAL_PHRASES", RATE_LIMIT_SIGNAL_PHRASES),
+        ] {
+            assert!(!list.is_empty(), "{name} 不得为空");
+            let mut seen = std::collections::HashSet::new();
+            for phrase in list {
+                assert!(!phrase.is_empty(), "{name} 不得含空词条");
+                assert_eq!(
+                    normalize_rate_limit_text(phrase),
+                    *phrase,
+                    "{name} 词条必须已是归一化规范形式: {phrase:?}"
+                );
+                assert!(seen.insert(*phrase), "{name} 不得含重复词条: {phrase:?}");
+            }
+        }
+
+        // 2) 分隔符归一化（空格/下划线/连字符/多空白）、中文限流词、throttl、retry-after 及跨字段 JSON 防误排正例。
+        for (label, payload) in [
+            (
+                "quota_exhausted 下划线",
+                json!({ "code": "quota_exhausted", "message": "temporary limit" }),
+            ),
+            (
+                "quota-exhausted 连字符",
+                json!({ "message": "upstream quota-exhausted, try again" }),
+            ),
+            (
+                "quota-exceeded 连字符",
+                json!({ "message": "daily quota-exceeded" }),
+            ),
+            (
+                "usage_limit 下划线",
+                json!({ "message": "workspace usage_limit hit" }),
+            ),
+            (
+                "codexErrorInfo 对象变体 usageLimitExceeded",
+                json!({ "codexErrorInfo": { "usageLimitExceeded": { "resetsAt": 1700000000 } }, "message": "cap" }),
+            ),
+            (
+                "resource-exhausted 连字符",
+                json!({ "message": "RESOURCE-EXHAUSTED: slow down" }),
+            ),
+            (
+                "retry-after / retry_after / retry after",
+                json!({ "message": "Please retry-after 30s" }),
+            ),
+            (
+                "retry_after 下划线",
+                json!({ "message": "backoff retry_after=15" }),
+            ),
+            (
+                "throttl 词根",
+                json!({ "code": "ThrottlingException", "message": "request throttled" }),
+            ),
+            ("中文：限流", json!({ "message": "当前请求已触发限流" })),
+            (
+                "中文：频率限制",
+                json!({ "message": "超出接口频率限制，请稍后" }),
+            ),
+            (
+                "中文：请求过于频繁",
+                json!({ "message": "请求过于频繁，请稍后再试" }),
+            ),
+            ("中文：额度已满", json!({ "message": "当前窗口额度已满" })),
+            ("中文：额度用尽", json!({ "message": "临时额度用尽" })),
+            (
+                "跨字段 account_id + credits 防误排（对象）",
+                json!({
+                    "account_id": "1",
+                    "code": "rate_limit_exceeded",
+                    "hint": "see credits page"
+                }),
+            ),
+            (
+                "跨字段 account_id + 429 + credit faq 防误排（对象）",
+                json!({
+                    "account_id": "acct_1",
+                    "statusCode": 429,
+                    "message": "Too many requests; see credit faq"
+                }),
+            ),
+            (
+                "跨字段 account_id + 429 + credit faq 防误排（内嵌 JSON 字符串）",
+                json!({
+                    "message": "{\"account_id\":\"acct_1\",\"statusCode\":429,\"message\":\"Too many requests; see credit faq\"}"
+                }),
+            ),
+            (
+                "对象键 account_balance 不得误排真实 429",
+                json!({
+                    "account_balance": 42.5,
+                    "statusCode": 429,
+                    "message": "Too many requests"
+                }),
+            ),
+        ] {
+            assert!(is_rate_limit_error(&payload), "{label} 应判为 rateLimit");
+            assert_eq!(
+                latest_turn_outcome(
+                    &[json!({ "id": "t-rl-sym", "status": "failed", "error": payload })],
+                    false,
+                )["kind"],
+                "rateLimit",
+                "{label} 的 latest_turn_outcome 应判为 rateLimit"
+            );
+        }
+
+        // 3) 账单/余额/账户额度排除词全分隔符变体与明确账户短语（即便带 429/限流词也必须归类为 failed）。
+        for (label, payload) in [
+            (
+                "insufficient-quota 连字符",
+                json!({ "statusCode": 429, "message": "insufficient-quota for workspace" }),
+            ),
+            (
+                "insufficientQuota 驼峰连写",
+                json!({ "statusCode": 429, "code": "insufficientQuota", "message": "too many requests" }),
+            ),
+            (
+                "insufficient-balance 连字符",
+                json!({ "statusCode": 429, "message": "insufficient-balance" }),
+            ),
+            (
+                "insufficient-credits 连字符",
+                json!({ "statusCode": 429, "message": "insufficient-credits" }),
+            ),
+            (
+                "billing-error 连字符",
+                json!({ "statusCode": 429, "code": "billing-error", "message": "rate limit" }),
+            ),
+            (
+                "billing-not-active 连字符",
+                json!({ "statusCode": 429, "code": "billing-not-active", "message": "quota exceeded" }),
+            ),
+            (
+                "disk-quota / disk_quota",
+                json!({ "statusCode": 429, "message": "write failed: disk-quota exceeded" }),
+            ),
+            (
+                "Your account has zero balance",
+                json!({ "statusCode": 429, "message": "Your account has zero balance" }),
+            ),
+            (
+                "Your account has insufficient balance",
+                json!({ "statusCode": 429, "message": "Your account has insufficient balance" }),
+            ),
+            (
+                "Account credit depleted",
+                json!({ "statusCode": 429, "message": "Account credit depleted" }),
+            ),
+            (
+                "Account balance is low",
+                json!({ "statusCode": 429, "message": "Account balance is low" }),
+            ),
+            (
+                "Account out of credits",
+                json!({ "statusCode": 429, "message": "Account out of credits" }),
+            ),
+            (
+                "Your account is out of credits",
+                json!({ "statusCode": 429, "message": "Your account is out of credits" }),
+            ),
+            (
+                "中文账户余额不足叠加额度用尽",
+                json!({ "statusCode": 429, "message": "账户余额不足，额度用尽请充值" }),
+            ),
+            (
+                "424 字符串状态码 + rate limit",
+                json!({ "statusCode": "424", "message": "rate limit exceeded" }),
+            ),
+            (
+                "402 Payment Required + quota exceeded",
+                json!({ "statusCode": 402, "message": "quota exceeded" }),
+            ),
+        ] {
+            assert!(
+                !is_rate_limit_error(&payload),
+                "{label} 必须被排除，不得误判为 rateLimit"
+            );
+            assert_eq!(
+                latest_turn_outcome(
+                    &[json!({ "id": "t-bill-sym", "status": "failed", "error": payload })],
+                    false,
+                )["kind"],
+                "failed",
+                "{label} 的 latest_turn_outcome 必须判为 failed"
             );
         }
     }

@@ -3766,3 +3766,177 @@ test("[R2-Rust P2-3] features/sidebar/list-state.js：normalizeTurnOutcome 限�
     }
   );
 });
+
+/**
+ * 解析 Rust 源码中 `pub(crate) const <NAME>: &[&str] = &[ ... ];` 常量字符串数组，
+ * 用于跨语言防漂移契约测试（只读解析，不依赖外部工具）。
+ */
+function extractRustStringArrayConst(rustSrc, constName) {
+  const declRe = new RegExp(
+    `(?:pub(?:\\([^)]*\\))?\\s+)?const\\s+${constName}\\s*:\\s*&\\[&str\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`,
+    "u"
+  );
+  const match = rustSrc.match(declRe);
+  assert.ok(match, `service_history.rs 必须定义常量数组 ${constName}`);
+  const body = match[1].replace(/\/\/[^\n]*/gu, "");
+  const items = [];
+  const strRe = /"((?:\\.|[^"\\])*)"/gu;
+  let rest = body;
+  for (const m of body.matchAll(strRe)) {
+    items.push(JSON.parse(`"${m[1]}"`));
+  }
+  rest = body.replace(strRe, "").replace(/[\s,]+/gu, "");
+  assert.equal(rest, "", `${constName} 包含无法识别的字面量片段: ${rest}`);
+  return items;
+}
+
+test("[Fix Wave 3 · StructFix-2] 跨语言防漂移契约：list-state.js 与 service_history.rs 限流/账单规范词典及分类结果 1:1 严格一致", async () => {
+  const rustPath = resolve(import.meta.dirname, "../crates/elves-harness/src/service_history.rs");
+  const rustSrc = await readFile(rustPath, "utf8");
+  const rustBillingPhrases = extractRustStringArrayConst(rustSrc, "BILLING_EXCLUSION_PHRASES");
+  const rustRateLimitPhrases = extractRustStringArrayConst(rustSrc, "RATE_LIMIT_SIGNAL_PHRASES");
+
+  await withHarnessMocks(
+    {
+      "core/state.js": { sidebar: null, session: null, connected: true, transportConnected: true },
+      "features/session/capabilities.js": { antigravityThreadId: () => false, claudeThreadId: () => false },
+      "session-status.js": { sessionAttentionState: () => "idle", sessionScheduledLabel: () => "", sessionWaitingLabel: () => "" }
+    },
+    async loader => {
+      const {
+        BILLING_EXCLUSION_PHRASES,
+        RATE_LIMIT_SIGNAL_PHRASES,
+        normalizeRateLimitText,
+        normalizeTurnOutcome
+      } = await loader.importModule("features/sidebar/list-state.js");
+
+      // 1) 词表 1:1 严格镜像校验（顺序与元素完全一致，杜绝前后端再次漂移）
+      assert.ok(rustBillingPhrases.length > 0, "后端 BILLING_EXCLUSION_PHRASES 不能为空");
+      assert.ok(rustRateLimitPhrases.length > 0, "后端 RATE_LIMIT_SIGNAL_PHRASES 不能为空");
+      assert.deepEqual(
+        [...BILLING_EXCLUSION_PHRASES],
+        rustBillingPhrases,
+        "前端 BILLING_EXCLUSION_PHRASES 必须与 service_history.rs 完全一致"
+      );
+      assert.deepEqual(
+        [...RATE_LIMIT_SIGNAL_PHRASES],
+        rustRateLimitPhrases,
+        "前端 RATE_LIMIT_SIGNAL_PHRASES 必须与 service_history.rs 完全一致"
+      );
+
+      // 2) 词表规范化不变式校验：所有词条均须无重复且处于已归一化形式
+      for (const [name, list] of [
+        ["BILLING_EXCLUSION_PHRASES", BILLING_EXCLUSION_PHRASES],
+        ["RATE_LIMIT_SIGNAL_PHRASES", RATE_LIMIT_SIGNAL_PHRASES]
+      ]) {
+        const seen = new Set();
+        for (const phrase of list) {
+          assert.ok(phrase.length > 0, `${name} 不得包含空词条`);
+          assert.equal(
+            normalizeRateLimitText(phrase),
+            phrase,
+            `${name} 词条必须已是归一化形式（小写、单空格、无 -/_）: ${phrase}`
+          );
+          assert.equal(seen.has(phrase), false, `${name} 不得包含重复词条: ${phrase}`);
+          seen.add(phrase);
+        }
+      }
+
+      // 3) 全套共享限流正例（含全分隔符变体、中文词、throttl、retry-after、API Error 文本码、codexErrorInfo 与跨字段防误排）
+      const rateLimitCases = [
+        ["quota_exhausted 下划线", { code: "quota_exhausted", message: "temporary limit" }],
+        ["quota-exhausted 连字符", { message: "upstream quota-exhausted, try again" }],
+        ["quota exhausted 空格", { message: "Hourly quota exhausted" }],
+        ["quota_exceeded 下划线", { code: "quota_exceeded", message: "wait" }],
+        ["quota-exceeded 连字符", { message: "daily quota-exceeded" }],
+        ["quota exceeded 空格", { message: "quota exceeded" }],
+        ["usage_limit 下划线", { message: "workspace usage_limit hit" }],
+        ["usage-limit 连字符", { message: "workspace usage-limit hit" }],
+        ["usage limit 空格", { message: "usage limit reached" }],
+        ["usageLimitExceeded 驼峰字符串", { codexErrorInfo: "usageLimitExceeded", message: "reached plan cap" }],
+        ["codexErrorInfo 对象变体 usageLimitExceeded", { codexErrorInfo: { usageLimitExceeded: { resetsAt: 1700000000 } }, message: "cap" }],
+        ["codexErrorInfo httpStatusCode 429", { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } }, message: "connection failed" }],
+        ["rate_limit 下划线", { code: "rate_limit", message: "slow down" }],
+        ["rate-limit 连字符", { message: "API rate-limit hit" }],
+        ["rate limit 空格", { message: "Rate   limit hit" }],
+        ["ratelimit 无分隔符", { code: "RateLimitError" }],
+        ["resource_exhausted 下划线", { nativeMessage: "RESOURCE_EXHAUSTED" }],
+        ["resource-exhausted 连字符", { message: "RESOURCE-EXHAUSTED: slow down" }],
+        ["resource exhausted 空格", { message: "resource exhausted" }],
+        ["retry-after 连字符", { message: "Please retry-after 30s" }],
+        ["retry_after 下划线", { message: "backoff retry_after=15" }],
+        ["retry after 空格", { message: "Please retry after 10 seconds" }],
+        ["throttl 词根", { code: "ThrottlingException", message: "request throttled" }],
+        ["too many requests", { message: "Too many requests" }],
+        ["中文：限流", { message: "当前请求已触发限流" }],
+        ["中文：频率限制", { message: "超出接口频率限制，请稍后" }],
+        ["中文：请求过于频繁", { message: "请求过于频繁，请稍后再试" }],
+        ["中文：额度已满", { message: "当前窗口额度已满" }],
+        ["中文：额度用尽", { message: "临时额度用尽" }],
+        ["API error: 429 混合大小写文本", { message: "aPi ErRoR: 429 temporarily overloaded" }],
+        ["纯字符串 API error: 429", "API error: 429 overloaded"],
+        ["内嵌 JSON 429", { message: "{\"error\":{\"status\":429,\"message\":\"slow down\"}}" }],
+        ["跨字段 account_id + credits 防误排（对象）", { account_id: "1", code: "rate_limit_exceeded", hint: "see credits page" }],
+        ["跨字段 account_id + 429 + credit faq 防误排（对象）", { account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" }],
+        ["跨字段 account_id + 429 + credit faq 防误排（内嵌 JSON 字符串）", { message: JSON.stringify({ account_id: "acct_1", statusCode: 429, message: "Too many requests; see credit faq" }) }],
+        ["无关对象键 account_balance 不得误排真实 429", { account_balance: 42.5, statusCode: 429, message: "Too many requests" }]
+      ];
+      for (const [label, error] of rateLimitCases) {
+        assert.equal(
+          normalizeTurnOutcome({ id: "rl-contract", status: "failed", error }).kind,
+          "rateLimit",
+          `${label} 必须判为 rateLimit（与后端一致）`
+        );
+      }
+
+      // 4) 全套共享账单/余额/鉴权排除负例（含全分隔符变体、明确账户余额/信用短语与 4xx 文本前缀）
+      const billingAndAuthCases = [
+        ["insufficient-quota 连字符", { statusCode: 429, message: "insufficient-quota for workspace" }],
+        ["insufficient_quota 下划线", { statusCode: 429, message: "You exceeded your current quota: insufficient_quota" }],
+        ["insufficient quota 空格", { statusCode: 429, message: "Insufficient quota for current plan" }],
+        ["insufficientQuota 驼峰连写", { statusCode: 429, code: "insufficientQuota", message: "too many requests" }],
+        ["insufficient-balance 连字符", { statusCode: 429, message: "insufficient-balance" }],
+        ["insufficient_balance 下划线", { statusCode: 429, error: { code: "insufficient_balance", message: "rate limit" } }],
+        ["insufficient balance 空格", { statusCode: 429, message: "Insufficient balance, please recharge" }],
+        ["insufficientBalance 驼峰连写", { statusCode: 429, code: "insufficientBalance" }],
+        ["insufficient-credits 连字符", { statusCode: 429, message: "insufficient-credits" }],
+        ["insufficient_credits 下划线", { statusCode: 429, message: "request rejected: insufficient_credits" }],
+        ["insufficient credits 空格", { statusCode: 429, message: "Insufficient credits" }],
+        ["insufficientCredits 驼峰连写", { statusCode: 429, code: "insufficientCredits" }],
+        ["credit balance is too low", { statusCode: 429, message: "Your credit balance is too low" }],
+        ["credit_balance 下划线", { statusCode: 429, code: "credit_balance_low" }],
+        ["billing-error 连字符", { statusCode: 429, code: "billing-error", message: "rate limit" }],
+        ["billing_error 下划线", { statusCode: 429, code: "billing_error", message: "quota exceeded" }],
+        ["billing error 空格", { statusCode: 429, message: "Billing error on subscription" }],
+        ["billing-not-active 连字符", { statusCode: 429, code: "billing-not-active", message: "quota exceeded" }],
+        ["billing_not_active 下划线", { statusCode: 429, code: "billing_not_active", message: "quota disabled" }],
+        ["billing not active 空格", { statusCode: 429, message: "Billing not active" }],
+        ["disk-quota 连字符", { statusCode: 429, message: "write failed: disk-quota exceeded" }],
+        ["disk_quota 下划线", { statusCode: 429, message: "write failed: disk_quota exceeded" }],
+        ["disk quota 空格", { statusCode: 429, message: "write failed: disk quota exceeded" }],
+        ["Your account has zero balance", { statusCode: 429, message: "Your account has zero balance" }],
+        ["Your account has insufficient balance", { statusCode: 429, message: "Your account has insufficient balance" }],
+        ["Account credit depleted", { statusCode: 429, message: "Account credit depleted" }],
+        ["Account balance is low", { statusCode: 429, message: "Account balance is low" }],
+        ["Account out of credits", { statusCode: 429, message: "Account out of credits" }],
+        ["Your account is out of credits", { statusCode: 429, message: "Your account is out of credits" }],
+        ["中文账户余额不足叠加额度用尽", { statusCode: 429, message: "账户余额不足，额度用尽请充值" }],
+        ["API error: 401 rate limit header invalid", { message: "API error: 401 rate limit header invalid" }],
+        ["API Error: 403 rate limit policy blocked", { message: "API Error: 403 rate limit policy blocked" }],
+        ["api Error: 400 too many requests parameter invalid", { message: "api Error: 400 too many requests parameter invalid" }],
+        ["402 Payment Required + quota exceeded", { statusCode: 402, message: "quota exceeded" }],
+        ["424 字符串状态码 + rate limit", { statusCode: "424", message: "rate limit exceeded" }],
+        ["backendAuthRequired + rate limit", { backendAuthRequired: true, statusCode: 429, message: "rate limit" }],
+        ["localFallback 429", { statusCode: 429, statusCodeSource: "localFallback", message: "internal error" }],
+        ["内嵌 JSON 含 insufficient_quota 与 429", { message: JSON.stringify({ error: { status: 429, code: "insufficient_quota", message: "rate limit" } }) }]
+      ];
+      for (const [label, error] of billingAndAuthCases) {
+        assert.equal(
+          normalizeTurnOutcome({ id: "bl-contract", status: "failed", error }).kind,
+          "failed",
+          `${label} 必须判为 failed（与后端一致）`
+        );
+      }
+    }
+  );
+});

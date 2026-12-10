@@ -87,24 +87,212 @@ export function applySidebarThreadOwnership(detail) {
   if (changed) ++sidebarVersion;
   return changed;
 }
-function parseOutcomeHttpCode(error) {
-  if (!error || typeof error !== "object") return null;
-  const parseCode = value => {
-    const num = typeof value === "number" ? value : typeof value === "string" && /^\s*\d{3}\s*$/u.test(value) ? Number(value.trim()) : NaN;
-    return Number.isInteger(num) && num >= 400 && num <= 599 ? num : null;
-  };
+const BACKEND_AUTH_REQUIRED_STATUS = 424;
+const MAX_ERROR_TEXT_DEPTH = 8;
+
+// 计费/余额/磁盘配额排除短语（规范化形式：小写、`-`/`_`/连续空白已折叠为单空格）。
+// 与后端 `crates/elves-harness/src/service_history.rs::BILLING_EXCLUSION_PHRASES` 保持 1:1 严格镜像，
+// 由 `scripts/harness-core-primitives.test.mjs` 跨语言防漂移契约单测校验。
+export const BILLING_EXCLUSION_PHRASES = Object.freeze([
+  "insufficient quota",
+  "insufficientquota",
+  "insufficient balance",
+  "insufficientbalance",
+  "insufficient credits",
+  "insufficientcredits",
+  "credit balance",
+  "billing not active",
+  "billing error",
+  "disk quota",
+  "account balance",
+  "account credit",
+  "account has zero balance",
+  "account has insufficient balance",
+  "account out of credits",
+  "account is out of credits",
+  "account credit depleted",
+  "余额不足"
+]);
+
+// 限流信号短语（规范化形式：小写、`-`/`_`/连续空白已折叠为单空格）。
+// 与后端 `crates/elves-harness/src/service_history.rs::RATE_LIMIT_SIGNAL_PHRASES` 保持 1:1 严格镜像，
+// 由 `scripts/harness-core-primitives.test.mjs` 跨语言防漂移契约单测校验。
+export const RATE_LIMIT_SIGNAL_PHRASES = Object.freeze([
+  "rate limit",
+  "ratelimit",
+  "too many requests",
+  "usage limit",
+  "usagelimitexceeded",
+  "quota exceeded",
+  "quota exhausted",
+  "resource exhausted",
+  "retry after",
+  "throttl",
+  "限流",
+  "频率限制",
+  "请求过于频繁",
+  "额度已满",
+  "额度用尽"
+]);
+
+// 将限流/账单分类文本归一化：统一小写，并将 `-`、`_` 与任意连续空白折叠为单个空格。
+// 与后端 `crates/elves-harness/src/service_history.rs::normalize_rate_limit_text` 保持 1:1 等价。
+export function normalizeRateLimitText(raw) {
+  return String(raw ?? "")
+    .toLowerCase()
+    .replace(/[-_\s]+/gu, " ")
+    .trim();
+}
+
+function parseOutcomeHttpCodeValue(value) {
+  const num = typeof value === "number"
+    ? value
+    : typeof value === "string" && /^\s*\d{3}\s*$/u.test(value)
+      ? Number(value.trim())
+      : NaN;
+  return Number.isInteger(num) && num >= 400 && num <= 599 ? num : null;
+}
+
+function parseOutcomeHttpCodeFromText(raw, depth = 0) {
+  if (depth >= 3 || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const apiPrefixMatch = /^api error:\s*(\d+)/i.exec(trimmed);
+  if (apiPrefixMatch) {
+    const code = parseOutcomeHttpCodeValue(apiPrefixMatch[1]);
+    if (code != null) return code;
+  }
+  const start = trimmed.indexOf("{");
+  if (start >= 0) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(start));
+      const code = extractOutcomeHttpCodeInner(parsed, depth + 1);
+      if (code != null) return code;
+    } catch {
+      // 非 JSON 片段忽略，按普通文本处理。
+    }
+  }
+  return null;
+}
+
+function extractOutcomeHttpCodeInner(error, depth = 0) {
+  if (depth >= 3 || error == null) return null;
+  if (typeof error === "string") return parseOutcomeHttpCodeFromText(error, depth);
+  if (typeof error !== "object") return null;
   const localFallback = error.statusCodeSource === "localFallback";
+  // 与后端 `service_history::extract_error_http_status_inner` 保持同构：
+  // 本地兜底状态码不得当作真实上游 HTTP 码，仅允许读取显式 upstreamStatusCode 或继续解包内层原文。
   const candidates = localFallback
-    ? [error.upstreamStatusCode]
-    : [error.upstreamStatusCode, error.statusCode, error.status_code, error.httpStatusCode,
-      error.http_status_code, error.status, error.error?.statusCode, error.error?.status_code,
-      error.error?.status, error.error?.code, error.code];
-  for (const candidate of candidates) {
-    const code = parseCode(candidate);
+    ? [["upstreamStatusCode", error.upstreamStatusCode]]
+    : [
+      ["upstreamStatusCode", error.upstreamStatusCode],
+      ["statusCode", error.statusCode],
+      ["status_code", error.status_code],
+      ["httpStatusCode", error.httpStatusCode],
+      ["http_status_code", error.http_status_code],
+      ["status", error.status],
+      ["error.statusCode", error.error?.statusCode],
+      ["error.status_code", error.error?.status_code],
+      ["error.status", error.error?.status],
+      ["error.code", error.error?.code],
+      ["codexErrorInfo.httpConnectionFailed.httpStatusCode", error.codexErrorInfo?.httpConnectionFailed?.httpStatusCode],
+      ["codexErrorInfo.responseStreamConnectionFailed.httpStatusCode", error.codexErrorInfo?.responseStreamConnectionFailed?.httpStatusCode],
+      ["codexErrorInfo.responseStreamDisconnected.httpStatusCode", error.codexErrorInfo?.responseStreamDisconnected?.httpStatusCode],
+      ["codexErrorInfo.responseTooManyFailedAttempts.httpStatusCode", error.codexErrorInfo?.responseTooManyFailedAttempts?.httpStatusCode],
+      ["codex_error_info.http_connection_failed.http_status_code", error.codex_error_info?.http_connection_failed?.http_status_code],
+      ["codex_error_info.response_stream_connection_failed.http_status_code", error.codex_error_info?.response_stream_connection_failed?.http_status_code],
+      ["codex_error_info.response_stream_disconnected.http_status_code", error.codex_error_info?.response_stream_disconnected?.http_status_code],
+      ["codex_error_info.response_too_many_failed_attempts.http_status_code", error.codex_error_info?.response_too_many_failed_attempts?.http_status_code],
+      ["code", error.code]
+    ];
+  for (const [field, candidate] of candidates) {
+    const code = parseOutcomeHttpCodeValue(candidate);
+    if (code == null) continue;
+    // 424（BACKEND_AUTH_REQUIRED_STATUS）是 Elves 本地隔离码，不是真实上游 HTTP 状态码。
+    if (field !== "upstreamStatusCode" && code === BACKEND_AUTH_REQUIRED_STATUS) continue;
+    return code;
+  }
+  for (const text of [error.nativeMessage, error.message, error.error?.message]) {
+    if (typeof text !== "string") continue;
+    const code = parseOutcomeHttpCodeFromText(text, depth);
     if (code != null) return code;
   }
   return null;
 }
+
+function parseOutcomeHttpCode(error) {
+  return extractOutcomeHttpCodeInner(error, 0);
+}
+
+// 按 JSON 字段边界逐段提取可分类文本（仅收集字符串值及 Codex 变体键，不将无关对象键名或相邻字段拼成一整串），
+// 避免如 `{"account_id":"1","code":"rate_limit_exceeded","hint":"see credits page"}` 跨字段误命中账户余额排除词。
+function collectErrorTextSegments(value, depth, out, seen) {
+  if (depth >= MAX_ERROR_TEXT_DEPTH || value == null) return;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (depth + 1 < MAX_ERROR_TEXT_DEPTH) {
+      const start = trimmed.indexOf("{");
+      if (start >= 0) {
+        try {
+          const parsed = JSON.parse(trimmed.slice(start));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const prefix = trimmed.slice(0, start).trim();
+            if (prefix) {
+              const normalizedPrefix = normalizeRateLimitText(prefix);
+              if (normalizedPrefix) out.push(normalizedPrefix);
+            }
+            collectErrorTextSegments(parsed, depth + 1, out, seen);
+            return;
+          }
+        } catch {
+          // 非 JSON 片段忽略，回退到原始字符串归一化。
+        }
+      }
+    }
+    const normalized = normalizeRateLimitText(trimmed);
+    if (normalized) out.push(normalized);
+    return;
+  }
+  if (typeof value !== "object") return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) collectErrorTextSegments(item, depth + 1, out, seen);
+    return;
+  }
+  for (const [key, val] of Object.entries(value)) {
+    // Codex `codexErrorInfo` / `codex_error_info` 可能以单键对象携带枚举变体名（如 `{"usageLimitExceeded": {}}`）。
+    if ((key === "codexErrorInfo" || key === "codex_error_info")
+        && val && typeof val === "object" && !Array.isArray(val)) {
+      for (const variantKey of Object.keys(val)) {
+        const normalized = normalizeRateLimitText(variantKey);
+        if (normalized) out.push(normalized);
+      }
+    }
+    collectErrorTextSegments(val, depth + 1, out, seen);
+  }
+}
+
+function isOutcomeRateLimitError(error) {
+  if (error?.backendAuthRequired === true
+      || parseOutcomeHttpCodeValue(error?.statusCode) === BACKEND_AUTH_REQUIRED_STATUS
+      || parseOutcomeHttpCodeValue(error?.code) === BACKEND_AUTH_REQUIRED_STATUS) {
+    return false;
+  }
+  const httpCode = parseOutcomeHttpCode(error);
+  if ([400, 401, 402, 403].includes(httpCode)) {
+    return false;
+  }
+  const segments = [];
+  collectErrorTextSegments(error, 0, segments, new WeakSet());
+  if (segments.some(segment => BILLING_EXCLUSION_PHRASES.some(phrase => segment.includes(phrase)))) {
+    return false;
+  }
+  return httpCode === 429
+    || segments.some(segment => RATE_LIMIT_SIGNAL_PHRASES.some(phrase => segment.includes(phrase)));
+}
+
 export function normalizeTurnOutcome(turn) {
   const rawStatus = typeof turn?.status === "string" ? turn.status : "completed";
   const interrupted = ["interrupted", "cancelled", "canceled"].includes(rawStatus);
@@ -112,19 +300,12 @@ export function normalizeTurnOutcome(turn) {
     && (typeof turn.error !== "string" || turn.error.trim().length > 0)
     && (typeof turn.error !== "object" || Object.keys(turn.error).length > 0);
   const status = interrupted ? "interrupted" : hasError ? "failed" : rawStatus;
-  const errorText = JSON.stringify(turn?.error ?? "").toLowerCase();
-  const httpCode = parseOutcomeHttpCode(turn?.error);
-  const blockedBillingOrAuth = turn?.error?.backendAuthRequired === true
-    || Number(turn?.error?.statusCode) === 424 || Number(turn?.error?.code) === 424
-    || [400, 401, 402, 403].includes(httpCode)
-    || /insufficient[\s_-]*(?:quota|balance|credits)|credit balance(?: is too low)?|billing_not_active|billing_error|disk quota|account.*(?:balance|credit)/u.test(errorText);
-  // 与后端 service_history::latest_turn_outcome / is_rate_limit_error 对齐：
-  // 中断轮保持 interrupted，避免重启提示误挂红三角；限流识别排除计费/余额/鉴权错与本地兜底码，避免实时与刷新文案跳变。
+  // 与后端 service_history::latest_turn_outcome / is_rate_limit_error 保持 1:1 镜像：
+  // 中断轮保持 interrupted，避免重启提示误挂红三角；限流识别采用统一规范词典与逐字段文本提取，
+  // 排除计费/余额/鉴权错与本地兜底码，避免跨 JSON 字段误排及实时/刷新文案跳变。
   const kind = interrupted ? "interrupted"
     : status === "failed"
-      ? (!blockedBillingOrAuth && (httpCode === 429
-        || /rate\s*limit|ratelimit|rate_limit|rate-limit|too many requests|usage[\s_-]limit|usagelimitexceeded|quota[\s_-](?:exceeded|exhausted)|resource_exhausted/u.test(errorText))
-        ? "rateLimit" : "failed")
+      ? (hasError && isOutcomeRateLimitError(turn.error) ? "rateLimit" : "failed")
       : "completed";
   return {
     turnId: typeof turn?.id === "string" ? turn.id : null,
