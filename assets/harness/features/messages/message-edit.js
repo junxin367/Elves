@@ -2,9 +2,11 @@
 
 import { isAndroidContainer } from "../../platform.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
+import { copyText } from "../../ui/clipboard.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
+import { api } from "../api.js";
 import {
   closeComposerMenus, loadSidebar, mutate, reloadThread, renderMessages, scheduleMessages, selectThread,
   updateComposer
@@ -777,7 +779,11 @@ export function updateMessageEditor({ followEnd = false } = {}) {
         )
     )
   );
-  const sendDisabled = locked || unavailable || unsupportedModelSettings || goalQuoteConflict || (!edit.text.trim() && !hasQuotes && !hasPreservedAttachments);
+  const inProgress = submitting || !!pending;
+  const onboarding = !inProgress && edit.onboarding ? edit.onboarding : null;
+  const sendDisabled = locked || unavailable || unsupportedModelSettings || goalQuoteConflict
+    || Boolean(onboarding?.launching)
+    || (!edit.text.trim() && !hasQuotes && !hasPreservedAttachments);
   edit.form.setAttribute("aria-busy", String(locked));
   edit.input.readOnly = locked || unavailable;
   // 遵循 DESIGN.md 第 30/49 条：提交期间对编辑区发送按钮启用锁宽 loading 态，避免按钮尺寸跳动与重复提交；
@@ -792,23 +798,125 @@ export function updateMessageEditor({ followEnd = false } = {}) {
     edit.send.disabled = sendDisabled;
   }
   edit.cancel.disabled = locked;
-  const inProgress = submitting || !!pending;
+  // 用户确认方案 1（2026-12-10）：当 Antigravity 末条消息编辑因实例未完成首次 CLI 引导而失败时，
+  // 独立折行渲染引导提示区（不挤压底部取消/发送按钮行，遵循 DESIGN.md 第 31.1 条）；
+  // Windows 本机桌面端提供「打开终端完成引导」直启纯 agy 终端（不锁当前会话）+ 备选「复制命令」，
+  // 远程 PC 网页、手机网页、PWA 与 Android 屏蔽本机终端入口，改为展示引导命令与「复制命令」。
+  const canLaunchOnboardingTerminal = Boolean(
+    session?.transport === "desktop" && session?.capabilities?.agyOnboardingTerminal === true
+  );
+  if (onboarding && edit.actions) {
+    if (!edit.onboardingBox) {
+      const box = element("div", "message-editor-onboarding");
+      box.id = `message-editor-onboarding-${randomId()}`;
+      box.setAttribute("role", "alert");
+      const head = element("div", "message-editor-onboarding-head");
+      const warnIcon = element("span", "message-editor-onboarding-icon");
+      warnIcon.append(icon("warning"));
+      const text = element("span", "message-editor-onboarding-text");
+      head.append(warnIcon, text);
+      const cmd = element("code", "message-editor-onboarding-cmd");
+      const bar = element("div", "message-editor-onboarding-actions");
+      const openBtn = createButton({
+        label: "打开终端完成引导",
+        accessibleLabel: "在本机终端打开 Antigravity CLI 完成首次引导",
+        title: false,
+        variant: "secondary",
+        size: "sm",
+        compact: true,
+        icon: "terminal",
+        loadingIcon: "sessionActive",
+        className: "message-editor-onboarding-open",
+        onClick: () => void launchAgyOnboardingTerminal(edit),
+      });
+      const copyBtn = createButton({
+        label: "复制命令",
+        accessibleLabel: "复制 Antigravity 首次引导命令",
+        title: false,
+        variant: "secondary",
+        size: "sm",
+        compact: true,
+        icon: "copy",
+        className: "message-editor-onboarding-copy",
+        onClick: async () => {
+          const targetOnboarding = edit.onboarding;
+          const command = targetOnboarding?.command || "";
+          if (!command) return;
+          const copied = await copyText(command);
+          if (!copied && editingMessage === edit && edit.onboarding === targetOnboarding) {
+            targetOnboarding.revealCommand = true;
+            updateMessageEditor();
+          }
+        },
+      });
+      bar.append(openBtn, copyBtn);
+      box.append(head, cmd, bar);
+      edit.onboardingBox = box;
+      edit.onboardingText = text;
+      edit.onboardingCmd = cmd;
+      edit.onboardingOpenBtn = openBtn;
+      edit.onboardingCopyBtn = copyBtn;
+      edit.onboardingActions = bar;
+    }
+    if (edit.onboardingBox.parentNode !== edit.form && typeof edit.form.insertBefore === "function") {
+      edit.form.insertBefore(edit.onboardingBox, edit.actions);
+    }
+    const labelText = onboarding.instanceLabel ? `（${onboarding.instanceLabel}）` : "";
+    const hasCommand = Boolean(onboarding.command);
+    if (canLaunchOnboardingTerminal) {
+      edit.onboardingText.textContent = onboarding.launchError
+        ? (hasCommand
+          ? `${onboarding.launchError}；也可复制下方命令在终端手动完成引导。`
+          : `${onboarding.launchError}；请在对应终端手动运行一次 agy 完成首次引导后重试。`)
+        : onboarding.launched
+          ? `已在终端启动 Antigravity CLI${labelText}，请完成首次引导并关闭终端后，再点击发送重试。`
+          : `当前 Antigravity 实例${labelText}尚未完成首次 CLI 引导，无法执行编辑。请先打开终端完成引导并关闭终端后重试。`;
+    } else {
+      edit.onboardingText.textContent = hasCommand
+        ? `当前 Antigravity 实例${labelText}尚未完成首次 CLI 引导，无法执行编辑。请在宿主机终端运行以下命令完成引导并退出后重试：`
+        : (onboarding.message || `当前 Antigravity 实例${labelText}尚未完成首次 CLI 引导，请在宿主机终端运行一次 agy 完成引导并退出后重试。`);
+    }
+    const showCmd = hasCommand
+      && (!canLaunchOnboardingTerminal || Boolean(onboarding.launchError) || Boolean(onboarding.revealCommand));
+    edit.onboardingCmd.textContent = showCmd ? onboarding.command : "";
+    edit.onboardingCmd.hidden = !showCmd;
+    edit.onboardingOpenBtn.hidden = !canLaunchOnboardingTerminal;
+    if (typeof setButtonLoading === "function") {
+      setButtonLoading(edit.onboardingOpenBtn, Boolean(onboarding.launching), {
+        busyLabel: "正在打开引导终端",
+        disabled: Boolean(onboarding.launching) || locked || unavailable,
+        loadingIcon: "sessionActive",
+      });
+    } else {
+      edit.onboardingOpenBtn.disabled = Boolean(onboarding.launching) || locked || unavailable;
+    }
+    edit.onboardingCopyBtn.hidden = !hasCommand;
+    edit.onboardingCopyBtn.classList?.toggle?.("ui-button--text", canLaunchOnboardingTerminal);
+    edit.onboardingCopyBtn.classList?.toggle?.("text-button", canLaunchOnboardingTerminal);
+    edit.onboardingCopyBtn.classList?.toggle?.("ui-button--secondary", !canLaunchOnboardingTerminal);
+    edit.onboardingActions.hidden = edit.onboardingOpenBtn.hidden && edit.onboardingCopyBtn.hidden;
+    edit.onboardingBox.hidden = false;
+  } else if (edit.onboardingBox?.parentNode) {
+    edit.onboardingBox.remove?.();
+  }
   edit.status.classList?.toggle?.("error-text", !inProgress);
-  edit.status.textContent = inProgress ? editProgressText(edit.progressStage) : edit.error
+  edit.status.textContent = inProgress ? editProgressText(edit.progressStage) : (edit.error
     || (goalQuoteConflict ? "目标模式暂不支持附带引用，请先移除引用或取消目标前缀。"
       : unsupportedModelSettings ? "当前服务版本不支持编辑消息时切换模型或思考深度，请更新程序后再发送。"
-      : unavailable ? "会话状态已变化，暂不能重新发送。可取消后重新编辑。" : "");
+      : unavailable ? "会话状态已变化，暂不能重新发送。可取消后重新编辑。" : ""));
   edit.status.hidden = !edit.status.textContent;
   // 用户要求（2026-12-02）：优先不回退工作区文件，但若对接引擎回退会连带回滚文件（如 Antigravity /rewind，
   // 服务端声明 messageEditRevertsFiles: true），须在编辑框按钮行左侧明确提示；存在状态/错误提示时让位于状态文本。
   if (edit.hint) {
-    edit.hint.hidden = thread?.capabilities?.messageEditRevertsFiles !== true || !!edit.status.textContent;
+    edit.hint.hidden = thread?.capabilities?.messageEditRevertsFiles !== true
+      || !!edit.status.textContent || Boolean(onboarding);
   }
-  // 无障碍关联：仅在提示或状态可见时通过 aria-describedby 指向当前可见节点，确保键盘/读屏提交前可感知文件回退风险。
-  const describedBy = !edit.status.hidden && edit.status.id
-    ? edit.status.id
-    : edit.hint && !edit.hint.hidden && edit.hint.id
-      ? edit.hint.id : "";
+  // 无障碍关联：拼接全部当前可见描述节点（引导区、状态/校验错误文本、文件回退提示），避免状态并存时漏读原因。
+  const describedBy = [
+    onboarding && edit.onboardingBox?.id ? edit.onboardingBox.id : "",
+    !edit.status.hidden && edit.status.id ? edit.status.id : "",
+    edit.hint && !edit.hint.hidden && edit.hint.id ? edit.hint.id : "",
+  ].filter(Boolean).join(" ");
   for (const control of [edit.input, edit.send]) {
     if (describedBy) control.setAttribute("aria-describedby", describedBy);
     else control.removeAttribute("aria-describedby");
@@ -889,10 +997,58 @@ export function messageEditor() {
         event.preventDefault();
       }
     };
-    Object.assign(edit, { form, input, send, cancel, status, hint });
+    Object.assign(edit, { form, input, actions, send, cancel, status, hint });
   }
   updateMessageEditor();
   return edit.form;
+}
+export function applyAgyOnboardingFailure(threadId, detail) {
+  if (!editingMessage || editingMessage.threadId !== threadId) return false;
+  editingMessage.error = "";
+  editingMessage.onboarding = {
+    message: String(detail?.message || "").trim(),
+    command: String(detail?.onboardingCommand || "").trim(),
+    instanceLabel: String(detail?.instanceLabel || "").trim(),
+    launching: false,
+    launched: false,
+    launchError: "",
+    revealCommand: false,
+  };
+  updateMessageEditor();
+  return true;
+}
+async function launchAgyOnboardingTerminal(edit) {
+  const targetOnboarding = edit?.onboarding || null;
+  if (!edit || editingMessage !== edit || !targetOnboarding || targetOnboarding.launching) return;
+  if (!(session?.transport === "desktop" && session?.capabilities?.agyOnboardingTerminal === true)) return;
+  if (busy || stopping || pending || edit.submitting || !connected
+      || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId)
+      || compactionLocked() || isActiveThread() || messageEditStale(edit)) {
+    updateMessageEditor();
+    return;
+  }
+  targetOnboarding.launching = true;
+  targetOnboarding.launchError = "";
+  updateMessageEditor();
+  try {
+    const result = await api("/api/workspace/open-agy-onboarding", { threadId: edit.threadId });
+    if (editingMessage === edit && edit.onboarding === targetOnboarding) {
+      targetOnboarding.launched = true;
+      targetOnboarding.launchError = "";
+    }
+    notice(result?.message || "已在终端启动 Antigravity CLI，请完成首次引导并关闭终端后点击发送重试。");
+  } catch (error) {
+    if (editingMessage === edit && edit.onboarding === targetOnboarding) {
+      targetOnboarding.launchError = error?.message || "无法打开引导终端";
+    } else {
+      notice(error?.message || "无法打开引导终端", true);
+    }
+  } finally {
+    if (editingMessage === edit && edit.onboarding === targetOnboarding) {
+      targetOnboarding.launching = false;
+      updateMessageEditor();
+    }
+  }
 }
 export function queuedEditSubmittingAction(pane = null) {
   const isSidePane = Boolean(pane && !pane.primaryMain);
@@ -912,7 +1068,8 @@ async function submitMessageEdit() {
   const edit = editingMessage;
   const mainState = readMainSessionState();
   const thread = mainState.thread;
-  if (!edit || busy || stopping || pending || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId) || !connected
+  if (!edit || busy || stopping || pending || edit.submitting || edit.onboarding?.launching
+      || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId) || !connected
       || edit.threadId !== mainState.selectedId || thread?.id !== mainState.selectedId || compactionLocked() || isActiveThread()) return;
   if (messageEditStale(edit)) {
     edit.error = thread.capabilities?.messageEditHistory === true
@@ -968,6 +1125,7 @@ async function submitMessageEdit() {
     updateMessageEditor(); return;
   }
   edit.error = "";
+  edit.onboarding = null;
   edit.submitting = true;
   edit.progressStage = "";
   edit.reverted = false;
@@ -1079,7 +1237,17 @@ async function submitMessageEdit() {
       if (sameScopeOnError && mainState.selectedId === edit.threadId)
         void Promise.resolve(selectThread(edit.threadId, { closeSidebar: false, force: true })).catch(() => {});
     } else if (!editCommitted && editingMessage === edit && !error.pendingFeedback) {
-      edit.error = error.message;
+      const errorCode = error?.errorCode || error?.result?.errorCode || "";
+      if (errorCode === "agyOnboardingRequired") {
+        applyAgyOnboardingFailure(edit.threadId, {
+          message: error.message || "",
+          onboardingCommand: error?.onboardingCommand || error?.result?.onboardingCommand || "",
+          instanceLabel: error?.instanceLabel || error?.result?.instanceLabel || "",
+        });
+      } else {
+        edit.onboarding = null;
+        edit.error = error.message;
+      }
     } else {
       reportMutationError(error, owner);
       // 切走再迅速切回同一会话（editingMessage 已为空）且在途拦截过回退、随后发送失败时，同步重刷清理失效旧分支。

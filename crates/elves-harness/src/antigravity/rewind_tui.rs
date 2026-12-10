@@ -68,6 +68,7 @@ const MAX_OUTPUT: usize = 256 * 1024;
 const SINK_DIR_ENV: &str = "ELVES_AGY_REWIND_DIR";
 const QUOTA_STATUS_ENV: &str = "ELVES_AGY_QUOTA_STATUS";
 pub const AGY_STATUSLINE_SINK_ARG: &str = "--agy-statusline-sink";
+pub(crate) const ONBOARDING_REQUIRED_ERROR_CODE: &str = "agyOnboardingRequired";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RewindOutcome {
@@ -1023,12 +1024,18 @@ impl RewindTerminal {
     }
 
     fn inspect_screen(&self) -> (PickerInspection, (u16, u16)) {
+        let (_, inspection, cursor) = self.inspect_screen_with_contents();
+        (inspection, cursor)
+    }
+
+    fn inspect_screen_with_contents(&self) -> (String, PickerInspection, (u16, u16)) {
         let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
         let screen = output.screen.screen();
         let cursor = screen.cursor_position();
         let contents = screen.contents();
         drop(output);
-        (Candidate::inspect(&contents), cursor)
+        let inspection = Candidate::inspect(&contents);
+        (contents, inspection, cursor)
     }
 
     fn candidate(&self) -> Option<Candidate> {
@@ -1817,6 +1824,35 @@ impl RewindTerminal {
             } else {
                 RewindPollDiag::default()
             };
+            // 用户确认方案 1（2026-12-10）：仅通过 `agy acp --login` 登录后从未运行过交互式 TUI 的实例，
+            // 启动 `agy` 会停在首次引导向导（配色选择 / 安全提示）且 `agent_state` 长期停在 `"initializing"`。
+            // 仅扫描当前终端可见屏（而非追加式 `recent` 缓冲，防止 `--resume` 历史对话文本污染），
+            // 并以 `agent_state == "initializing"` + `!has_bottom_prompt_bar` + 首次引导特征三重约束合围，
+            // 命中后立即快速失败并返回结构化引导信息，避免空等 25s 报模糊超时。
+            if init_diag.has_snapshot && init_diag.agent_state == Some("initializing") {
+                let (screen_text, inspection, cursor) = self.inspect_screen_with_contents();
+                if !inspection.diag.has_bottom_prompt_bar && is_onboarding_prompt(&screen_text) {
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("usesNativeSink".into(), json!(self.uses_native_sink));
+                    extra.insert("trustConfirmed".into(), json!(trust_confirmed));
+                    extra.insert("snapshotChanges".into(), json!(init_snapshot_changes));
+                    extra.insert(
+                        "pty".into(),
+                        pty_delta_json(init_pty_start, self.output_stats(), Instant::now()),
+                    );
+                    extra.insert("screen".into(), screen_diag_json(&inspection.diag, cursor));
+                    self.log_phase_detail(
+                        "init",
+                        Some("onboarding_required"),
+                        Some(init_started.elapsed()),
+                        None,
+                        Some("Antigravity CLI 尚未完成首次引导"),
+                        Some(&init_diag),
+                        Some(extra),
+                    );
+                    return Err(onboarding_required_error(&self.config).into());
+                }
+            }
             if Instant::now() >= init_deadline {
                 let (inspection, cursor) = self.inspect_screen();
                 let mut extra = serde_json::Map::new();
@@ -2291,6 +2327,135 @@ fn is_workspace_trust_prompt(plain: &str) -> bool {
         && compact.contains("yes,itrustthisfolder")
 }
 
+/// 识别官方 `agy` 首次交互启动的 Onboarding 引导向导画面（配色方案选择 / 安全提示）：
+/// - 实测 `agy 1.5.27` 首次引导输出 `"Welcome to Antigravity CLI!"` + `"Choose your color scheme:"` + `"[Next]"` / `"enter Confirm"`；
+/// - 刻意区分未登录欢迎页（`"Welcome to the Antigravity CLI. You are currently not signed in."`，compact 含 `welcometotheantigravitycli`
+///   且不含配色/确认栏），防止将未登录误报为未完成引导。
+pub(super) fn is_onboarding_prompt(plain: &str) -> bool {
+    let compact = compact_text(plain);
+    compact.contains("welcometoantigravitycli")
+        && (compact.contains("chooseyourcolorscheme")
+            || (compact.contains("enterconfirm") && compact.contains("navigate")))
+}
+
+fn has_unsafe_host_shell_meta(raw: &str) -> bool {
+    raw.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '"' | '\'' | '$' | '`' | '%' | ';' | '&' | '|' | '<' | '>' | '^' | '!'
+            )
+    })
+}
+
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        return format!(r"\\{}", &raw[8..]);
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let bytes = stripped.as_bytes();
+        if bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(1) == Some(&b':')
+            && matches!(bytes.get(2), Some(b'\\') | Some(b'/') | None)
+        {
+            return stripped.to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+/// 生成供用户直接粘贴到宿主机终端运行、不绑定任何会话锁的纯 `agy` 引导命令（用于远程端复制及桌面端备选复制）。
+/// 安全约束：剥离 Windows `\\?\` 前缀、严禁拼出含宿主 Shell 展开/注入元字符的命令串，不可安全表达时回落为通用 `agy`。
+pub(super) fn onboarding_display_command(config: &EnvConfig) -> String {
+    let exe = config.executable.trim();
+    if config.is_local() {
+        let normalized = strip_windows_verbatim_prefix(
+            &normalize_trusted_workspace_path(Path::new(exe)).to_string_lossy(),
+        );
+        let raw = normalized.trim();
+        if raw.is_empty() || raw.chars().any(char::is_control) {
+            return "agy".to_owned();
+        }
+        if is_unquoted_cmd_token_safe(raw) && !raw.contains(['$', '?']) {
+            return raw.to_owned();
+        }
+        if let Some(short) = windows_short_path(Path::new(raw)) {
+            let short_norm = strip_windows_verbatim_prefix(
+                &normalize_trusted_workspace_path(&short).to_string_lossy(),
+            );
+            let short_str = short_norm.trim();
+            if is_unquoted_cmd_token_safe(short_str) && !short_str.contains(['$', '?']) {
+                return short_str.to_owned();
+            }
+        }
+        if has_unsafe_host_shell_meta(raw) || raw.contains('?') {
+            return "agy".to_owned();
+        }
+        return format!("\"{raw}\"");
+    }
+    let dist = config.distribution.trim();
+    let user = config.user.trim();
+    if dist.is_empty() || !is_unquoted_cmd_token_safe(dist) || dist.contains('$') {
+        return "agy".to_owned();
+    }
+    let mut parts = vec!["wsl.exe".to_owned(), "-d".to_owned(), dist.to_owned()];
+    if !user.is_empty() {
+        if !is_unquoted_cmd_token_safe(user) || user.contains('$') {
+            return "agy".to_owned();
+        }
+        parts.push("-u".to_owned());
+        parts.push(user.to_owned());
+    }
+    parts.push("--cd".to_owned());
+    parts.push("~".to_owned());
+    parts.push("--exec".to_owned());
+    parts.push("/bin/bash".to_owned());
+    parts.push("-lc".to_owned());
+    let target_exe = if exe.is_empty() || exe.chars().any(char::is_control) {
+        "agy"
+    } else {
+        exe
+    };
+    let linux_safe = !target_exe.is_empty()
+        && target_exe.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+')
+        });
+    if linux_safe {
+        parts.push(target_exe.to_owned());
+    } else if !has_unsafe_host_shell_meta(target_exe) && !target_exe.contains('\\') {
+        // 已严格排除引号与 CMD/PowerShell/Bash 展开与分隔元字符，双端粘贴均无注入与变量展开风险。
+        parts.push(format!("\"exec '{target_exe}'\""));
+    } else {
+        parts.push("agy".to_owned());
+    }
+    parts.join(" ")
+}
+
+pub(super) fn instance_display_label(config: &EnvConfig) -> String {
+    if config.is_local() {
+        "本机".to_owned()
+    } else {
+        format!("WSL {}", config.distribution.trim())
+    }
+}
+
+fn onboarding_required_error(config: &EnvConfig) -> crate::ApiError {
+    let label = instance_display_label(config);
+    let command = onboarding_display_command(config);
+    crate::ApiError::new(
+        409,
+        format!(
+            "当前 Antigravity 实例（{label}）尚未完成首次 CLI 引导，无法执行编辑。请先在终端运行一次 agy 完成引导并关闭终端后重试。"
+        ),
+    )
+    .with_error_code(ONBOARDING_REQUIRED_ERROR_CODE)
+    .with_extra_field("onboardingCommand", json!(command))
+    .with_extra_field("instanceLabel", json!(label))
+}
+
 fn is_no_rewindable_messages(plain: &str) -> bool {
     let compact = compact_text(plain);
     compact.contains("nomessagestorewind") || compact.contains("nothingtorewind")
@@ -2322,6 +2487,7 @@ fn sanitized_agent_state(value: &Value) -> &'static str {
         Some("reviewing") => "reviewing",
         Some("working") => "working",
         Some("authenticating") => "authenticating",
+        Some("initializing") => "initializing",
         Some("") | None => "missing",
         Some(_) => "other",
     }
@@ -2375,9 +2541,71 @@ mod tests {
         assert_eq!(sanitized_agent_state(&json!({ "agent_state": "reviewing" })), "reviewing");
         assert_eq!(sanitized_agent_state(&json!({ "agent_state": "working" })), "working");
         assert_eq!(sanitized_agent_state(&json!({ "agent_state": "authenticating" })), "authenticating");
+        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "initializing" })), "initializing");
         assert_eq!(sanitized_agent_state(&json!({ "agent_state": "" })), "missing");
         assert_eq!(sanitized_agent_state(&json!({})), "missing");
         assert_eq!(sanitized_agent_state(&json!({ "agent_state": "unexpected_custom" })), "other");
+    }
+
+    #[test]
+    fn detects_onboarding_wizard_and_builds_onboarding_commands() {
+        let onboarding = "Welcome to Antigravity CLI!\n\nChoose your color scheme:\n  > terminal\n[Next]\n  ↑/↓ Navigate · enter Confirm\nelves-rewind";
+        assert!(is_onboarding_prompt(onboarding));
+        let not_signed_in = "Welcome to the Antigravity CLI. You are currently not signed in.\nSigning in...\nelves-rewind";
+        assert!(!is_onboarding_prompt(not_signed_in));
+        let normal = "────────────\n> hello\n────────────\nelves-rewind";
+        assert!(!is_onboarding_prompt(normal));
+
+        let wsl_cfg = EnvConfig {
+            distribution: "wsl-elves-us".into(),
+            user: "elves-test".into(),
+            executable: "/home/elves-test/.local/bin/agy".into(),
+            ..EnvConfig::default()
+        };
+        assert_eq!(
+            onboarding_display_command(&wsl_cfg),
+            "wsl.exe -d wsl-elves-us -u elves-test --cd ~ --exec /bin/bash -lc /home/elves-test/.local/bin/agy"
+        );
+        let err = onboarding_required_error(&wsl_cfg);
+        let payload = err.error_payload(true);
+        assert_eq!(payload["code"], 409);
+        assert_eq!(payload["errorCode"], ONBOARDING_REQUIRED_ERROR_CODE);
+        assert_eq!(payload["notSent"], true);
+        assert_eq!(
+            payload["onboardingCommand"],
+            "wsl.exe -d wsl-elves-us -u elves-test --cd ~ --exec /bin/bash -lc /home/elves-test/.local/bin/agy"
+        );
+        assert_eq!(payload["instanceLabel"], "WSL wsl-elves-us");
+
+        // 剥离 Windows \\?\ 前缀并拦截含宿主元字符的恶意路径（防止命令注入/环境变量展开）
+        let local_verbatim = EnvConfig {
+            executable: r"\\?\C:\Users\dev\.local\bin\agy.exe".into(),
+            ..EnvConfig::default()
+        };
+        assert_eq!(
+            onboarding_display_command(&local_verbatim),
+            r"C:\Users\dev\.local\bin\agy.exe"
+        );
+        let wsl_injection = EnvConfig {
+            distribution: "wsl-elves-us".into(),
+            user: "elves-test".into(),
+            executable: r#"/tmp/a"&calc/agy"#.into(),
+            ..EnvConfig::default()
+        };
+        assert_eq!(
+            onboarding_display_command(&wsl_injection),
+            "wsl.exe -d wsl-elves-us -u elves-test --cd ~ --exec /bin/bash -lc agy"
+        );
+        let wsl_space_safe = EnvConfig {
+            distribution: "wsl-elves-us".into(),
+            user: "elves-test".into(),
+            executable: "/opt/my agy/bin/agy".into(),
+            ..EnvConfig::default()
+        };
+        assert_eq!(
+            onboarding_display_command(&wsl_space_safe),
+            "wsl.exe -d wsl-elves-us -u elves-test --cd ~ --exec /bin/bash -lc \"exec '/opt/my agy/bin/agy'\""
+        );
     }
 
     #[test]

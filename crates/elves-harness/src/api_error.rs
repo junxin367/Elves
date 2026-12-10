@@ -34,6 +34,8 @@ pub(crate) struct ApiError {
     kind: ApiErrorKind,
     pub(crate) message: String,
     pub(crate) outcome_unknown: bool,
+    error_code: Option<&'static str>,
+    extra: Option<serde_json::Map<String, Value>>,
 }
 
 impl std::fmt::Display for ApiError {
@@ -56,6 +58,8 @@ impl ApiError {
             kind: ApiErrorKind::General,
             message: message.into(),
             outcome_unknown: false,
+            error_code: None,
+            extra: None,
         }
     }
 
@@ -66,6 +70,8 @@ impl ApiError {
             kind: ApiErrorKind::DeviceAuth,
             message: message.into(),
             outcome_unknown: false,
+            error_code: None,
+            extra: None,
         }
     }
 
@@ -76,11 +82,27 @@ impl ApiError {
             kind: ApiErrorKind::BackendAuth,
             message: message.into(),
             outcome_unknown: false,
+            error_code: None,
+            extra: None,
         }
     }
 
     pub(crate) fn with_outcome_unknown(mut self, unknown: bool) -> Self {
         self.outcome_unknown = unknown;
+        self
+    }
+
+    /// 附加固定业务错误码（输出为对外载荷中的 `errorCode` 字段），便于前端按明确类型呈现针对性恢复入口。
+    pub(crate) fn with_error_code(mut self, error_code: &'static str) -> Self {
+        self.error_code = Some(error_code);
+        self
+    }
+
+    /// 附加结构化错误扩展字段（绝不覆盖核心协议键），使 HTTP / WS / 回执单源透传恢复上下文。
+    pub(crate) fn with_extra_field(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.extra
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(key.into(), value);
         self
     }
 
@@ -92,6 +114,8 @@ impl ApiError {
             kind: self.kind,
             message: message.into(),
             outcome_unknown: self.outcome_unknown,
+            error_code: self.error_code,
+            extra: self.extra.clone(),
         }
     }
 
@@ -136,6 +160,27 @@ impl ApiError {
             // 503 等服务拒绝也携带未派发证据，不能让前端仅凭 HTTP 码误判为结果未知。
             payload["notSent"] = json!(true);
         }
+        if let Some(error_code) = self.error_code {
+            payload["errorCode"] = json!(error_code);
+        }
+        if let Some(extra) = &self.extra
+            && let Some(obj) = payload.as_object_mut()
+        {
+            for (key, value) in extra {
+                if matches!(
+                    key.as_str(),
+                    "ok" | "message"
+                        | "code"
+                        | "backendAuthRequired"
+                        | "outcomeUnknown"
+                        | "notSent"
+                        | "errorCode"
+                ) {
+                    continue;
+                }
+                obj.insert(key.clone(), value.clone());
+            }
+        }
         payload
     }
 
@@ -154,9 +199,11 @@ pub(crate) fn sanitize_backend_api_error(failure: anyhow::Error) -> anyhow::Erro
         && !existing.is_device_auth()
         && existing.status_code() == 401
     {
-        return ApiError::backend_auth_required(existing.message.clone())
-            .with_outcome_unknown(existing.outcome_unknown)
-            .into();
+        let mut sanitized = ApiError::backend_auth_required(existing.message.clone())
+            .with_outcome_unknown(existing.outcome_unknown);
+        sanitized.error_code = existing.error_code;
+        sanitized.extra = existing.extra.clone();
+        return sanitized.into();
     }
     failure
 }

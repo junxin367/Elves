@@ -869,6 +869,337 @@ pub(super) fn start_default_file(
     })
 }
 
+fn safe_windows_onboarding_path(path: &Path) -> Option<String> {
+    let raw = display_path(path);
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+        || trimmed.chars().any(|ch| {
+            matches!(
+                ch,
+                '"' | '\'' | '&' | '|' | '<' | '>' | '^' | '%' | '$' | '`' | ';' | '\r' | '\n'
+            ) || ch.is_control()
+        })
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn windows_path_to_wsl_mnt(path: &Path) -> Option<String> {
+    let raw = safe_windows_onboarding_path(path)?;
+    let drive = (raw.as_bytes()[0] as char).to_ascii_lowercase();
+    let rest = raw[3..].replace('\\', "/");
+    Some(format!("/mnt/{drive}/{rest}"))
+}
+
+fn cleanup_stale_onboarding_signals(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let max_age = Duration::from_secs(6 * 60 * 60);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age)
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn render_windows_agy_onboarding_batch(
+    executable: &str,
+    signal_file: Option<&Path>,
+) -> Result<String, ApiError> {
+    if executable
+        .chars()
+        .any(|ch| matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\r' | '\n') || ch.is_control())
+    {
+        return Err(ApiError::new(400, "Antigravity 可执行文件路径包含不支持的字符"));
+    }
+    let mut lines = vec![
+        "@echo off".to_owned(),
+        "chcp 65001 >nul".to_owned(),
+        // 显式关闭延迟环境变量扩展，防止全局开启 DelayedExpansion 的系统将路径中的 `!` 误作变量展开。
+        "setlocal DisableDelayedExpansion".to_owned(),
+        format!(
+            "set \"{}={}\"",
+            crate::antigravity::agy_update::AGY_DISABLE_AUTO_UPDATE_ENV,
+            crate::antigravity::agy_update::AGY_DISABLE_AUTO_UPDATE_VALUE
+        ),
+        "echo 正在启动 Antigravity CLI，请按界面提示完成首次引导；完成后输入 /exit 或按 Ctrl+C 退出并关闭窗口，再回到 Elves 点击发送重试。".to_owned(),
+        "echo.".to_owned(),
+        format!("call \"{executable}\""),
+        "set \"ELVES_EXIT=%ERRORLEVEL%\"".to_owned(),
+    ];
+    if let Some(sig) = signal_file.and_then(safe_windows_onboarding_path) {
+        let tmp = format!("{sig}.tmp");
+        lines.push(format!(">\"{tmp}\" echo done"));
+        lines.push(format!("move /y \"{tmp}\" \"{sig}\" >nul 2>nul"));
+    }
+    lines.push("echo.".to_owned());
+    lines.push("echo Antigravity CLI 已退出，可按回车键关闭窗口并回到 Elves 重试。".to_owned());
+    lines.push("pause".to_owned());
+    lines.push("exit /b %ELVES_EXIT%".to_owned());
+    Ok(lines.join("\r\n") + "\r\n")
+}
+
+fn render_wsl_agy_onboarding_shell(signal_file: Option<&Path>) -> String {
+    let signal_mnt = signal_file.and_then(windows_path_to_wsl_mnt);
+    let mut lines = vec![format!(
+        "export {}={}",
+        crate::antigravity::agy_update::AGY_DISABLE_AUTO_UPDATE_ENV,
+        crate::antigravity::agy_update::AGY_DISABLE_AUTO_UPDATE_VALUE
+    )];
+    if let Some(ref mnt) = signal_mnt {
+        lines.push("signaled=0".to_owned());
+        lines.push("on_exit() {".to_owned());
+        lines.push("  if [ \"$signaled\" -eq 0 ]; then".to_owned());
+        lines.push("    signaled=1".to_owned());
+        lines.push(format!(
+            "    (printf 'done\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
+        ));
+        lines.push("  fi".to_owned());
+        lines.push("}".to_owned());
+        // 同时捕获 EXIT / HUP / INT / TERM，避免用户直接关闭终端窗口或 Ctrl+C 中断时漏写 .done 导致 helper 租约悬空满 5 分钟。
+        lines.push("trap on_exit EXIT HUP INT TERM".to_owned());
+    }
+    lines.push("echo \"正在启动 Antigravity CLI，请按界面提示完成首次引导；完成后输入 /exit 或按 Ctrl+C 退出并关闭窗口，再回到 Elves 点击发送重试。\"".to_owned());
+    lines.push("echo \"\"".to_owned());
+    lines.push("\"$@\"".to_owned());
+    lines.push("code=$?".to_owned());
+    if let Some(ref mnt) = signal_mnt {
+        lines.push("signaled=1".to_owned());
+        lines.push(format!(
+            "(printf 'done\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
+        ));
+    }
+    lines.push("echo \"\"".to_owned());
+    lines.push("echo \"Antigravity CLI 已退出，可按回车键关闭窗口并回到 Elves 重试。\"".to_owned());
+    lines.push("read -r _".to_owned());
+    lines.push("exit \"$code\"".to_owned());
+    lines.join("\n") + "\n"
+}
+
+/// 启动可见终端运行对应本机或 WSL 实例的纯 `agy` 以完成首次 CLI 引导（不带 `--resume`，不锁定当前会话）：
+/// - 遵守用户确认方案 1（2026-12-10）及 Antigravity 约束：强制注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，
+///   固定在目标用户 Home 目录启动避免额外项目信任弹窗，并持有 `agy_update::lease_helper` 防止与后台自动更新冲突。
+pub(super) async fn launch_agy_onboarding(
+    config: &crate::antigravity::acp::EnvConfig,
+    state_dir: &Path,
+    antigravity: std::sync::Arc<crate::antigravity::Antigravity>,
+) -> Result<(bool, String), ApiError> {
+    use crate::antigravity::agy_update::{AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE};
+    use crate::terminal_launch::{
+        BASH_RUN_ARGS_ZERO_DQ, WslBashInvocation, build_wsl_login_exec_args, find_windows_terminal,
+        terminal_foreground_policy, terminal_owner_exe_names, windows_cmd_exe, windows_wsl_exe,
+        wt_new_tab_prefix,
+    };
+
+    let is_local = config.is_local();
+    // 本机 Windows 分支先经 display_path 剥离 `\\?\` / `\\?\UNC\` 扩展路径前缀，避免 `cmd.exe` 的 `call "\\?\C:\..."` 报错。
+    let normalized_local_exe = is_local.then(|| display_path(Path::new(config.executable.trim())));
+    let exe = normalized_local_exe
+        .as_deref()
+        .unwrap_or(config.executable.trim())
+        .trim();
+    if exe.is_empty() || exe.chars().any(|ch| ch == '"' || ch.is_control()) {
+        return Err(ApiError::new(
+            409,
+            "未检测到当前 Antigravity 实例的有效可执行文件",
+        ));
+    }
+    let instance_label = if is_local {
+        "本机".to_owned()
+    } else {
+        format!("WSL {}", config.distribution.trim())
+    };
+    let window_title = format!("Antigravity 首次引导 · {instance_label}");
+    let local_home = directories::BaseDirs::new()
+        .map(|dirs| dirs.home_dir().to_path_buf())
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let terminal = find_windows_terminal();
+    let pick_signal_dir = |candidate: PathBuf| -> Option<PathBuf> {
+        let normalized = PathBuf::from(display_path(&candidate));
+        let probe = normalized.join(format!(".write-probe-{}.tmp", uuid::Uuid::new_v4()));
+        let usable = if is_local {
+            safe_windows_onboarding_path(&probe).is_some()
+        } else {
+            windows_path_to_wsl_mnt(&probe).is_some()
+        };
+        if !usable {
+            return None;
+        }
+        std::fs::create_dir_all(&normalized).ok()?;
+        std::fs::write(&probe, b"").ok()?;
+        let _ = std::fs::remove_file(&probe);
+        Some(normalized)
+    };
+    let signal_dir = pick_signal_dir(state_dir.join("onboarding-signals"))
+        .or_else(|| pick_signal_dir(std::env::temp_dir().join("elves-onboarding-signals")));
+    if let Some(ref dir) = signal_dir {
+        cleanup_stale_onboarding_signals(dir);
+    }
+    let signal_path = signal_dir
+        .as_ref()
+        .map(|dir| dir.join(format!("agy-onboarding-{}.done", uuid::Uuid::new_v4())));
+    let script_path = if let Some(ref dir) = signal_dir {
+        if is_local {
+            let batch_path = dir.join(format!("onboarding-{}.cmd", uuid::Uuid::new_v4()));
+            let script_text =
+                render_windows_agy_onboarding_batch(exe, signal_path.as_deref())?;
+            std::fs::write(&batch_path, script_text)
+                .map_err(|err| ApiError::new(500, format!("无法准备引导终端脚本：{err}")))?;
+            Some(batch_path)
+        } else {
+            let shell_path = dir.join(format!("onboarding-{}.sh", uuid::Uuid::new_v4()));
+            let script_text = render_wsl_agy_onboarding_shell(signal_path.as_deref());
+            std::fs::write(&shell_path, script_text)
+                .map_err(|err| ApiError::new(500, format!("无法准备引导终端脚本：{err}")))?;
+            Some(shell_path)
+        }
+    } else {
+        None
+    };
+
+    let mut args: Vec<OsString> = Vec::new();
+    let (direct_program, current_dir) = if is_local {
+        let Some(ref batch) = script_path else {
+            return Err(ApiError::new(
+                500,
+                "无法准备 Antigravity 引导终端脚本，已取消启动以避免触发自更新弹窗",
+            ));
+        };
+        if terminal.is_some() {
+            args.push(OsString::from("/c"));
+            args.push(batch.as_os_str().to_os_string());
+            (windows_cmd_exe(), local_home.clone())
+        } else {
+            (batch.clone(), local_home.clone())
+        }
+    } else {
+        let dist = config.distribution.trim();
+        let wsl_user = config.user.trim();
+        if dist.is_empty() || dist.chars().any(|ch| matches!(ch, '"' | ';') || ch.is_control()) {
+            if let Some(ref script) = script_path {
+                let _ = std::fs::remove_file(script);
+            }
+            return Err(ApiError::new(400, "WSL 发行版名称包含不支持的字符"));
+        }
+        if wsl_user.chars().any(|ch| matches!(ch, '"' | ';') || ch.is_control()) {
+            if let Some(ref script) = script_path {
+                let _ = std::fs::remove_file(script);
+            }
+            return Err(ApiError::new(400, "WSL 用户名包含不支持的字符"));
+        }
+        let empty_extra: &[&str] = &[];
+        args = if let Some(script_mnt) = script_path.as_deref().and_then(windows_path_to_wsl_mnt) {
+            build_wsl_login_exec_args(
+                dist,
+                wsl_user,
+                "~",
+                WslBashInvocation::ScriptFile(&script_mnt),
+                exe,
+                empty_extra,
+            )
+        } else {
+            let inline = format!(
+                "export {AGY_DISABLE_AUTO_UPDATE_ENV}={AGY_DISABLE_AUTO_UPDATE_VALUE}; {BASH_RUN_ARGS_ZERO_DQ}; echo ''; echo 'Antigravity CLI 已退出，可按回车键关闭窗口并回到 Elves 重试。'; read -r _"
+            );
+            build_wsl_login_exec_args(
+                dist,
+                wsl_user,
+                "~",
+                WslBashInvocation::InlineCommand(&inline),
+                exe,
+                empty_extra,
+            )
+        };
+        (windows_wsl_exe(), local_home.clone())
+    };
+
+    let (program, final_args) = if let Some(ref wt) = terminal {
+        let mut wt_args = wt_new_tab_prefix(&current_dir, &window_title, &direct_program);
+        wt_args.extend(args);
+        (wt.clone(), wt_args)
+    } else {
+        (direct_program.clone(), args)
+    };
+    let request = LaunchRequest {
+        action: LaunchAction::Executable {
+            program,
+            args: final_args,
+            current_dir: Some(current_dir),
+            target_executable: Some(direct_program),
+            additional_owner_exe_names: terminal_owner_exe_names(terminal.as_deref()),
+            escape_wt_semicolon: terminal.is_some(),
+            preserve_electron_isolation: true,
+        },
+        foreground_policy: terminal_foreground_policy(terminal.as_deref()),
+        title_hint: Some(window_title),
+    };
+
+    let lease = crate::antigravity::agy_update::lease_helper(config);
+    let pending = match tokio::task::spawn_blocking(move || start_visible_app(&request))
+        .await
+        .map_err(|err| ApiError::new(503, format!("无法打开引导终端：{err}")))
+        .and_then(|res| res.map_err(|err| ApiError::new(422, format!("无法打开引导终端：{err}"))))
+    {
+        Ok(pending) => pending,
+        Err(err) => {
+            drop(lease);
+            if let Some(ref script) = script_path {
+                let _ = std::fs::remove_file(script);
+            }
+            return Err(err);
+        }
+    };
+
+    // 后台等待引导终端退出写入信号文件（最长 5 分钟）后释放 helper 租约并仅清理信号文件：
+    // 严禁在此处删除 `.cmd`/`.sh` 临时脚本，因为 Windows `cmd.exe` 按偏移逐行重读批处理，
+    // 收到 `.done` 时终端仍停在 `pause`（或 5 分钟超时时 `agy` 仍在运行），提前删脚本会导致批处理报“找不到批处理文件”；
+    // 临时脚本统一由 `cleanup_stale_onboarding_signals` 的 6 小时过期策略回收（与登录终端一致）。
+    tokio::spawn(async move {
+        let _lease = lease;
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            interval.tick().await;
+            if !antigravity.is_accepting() || Instant::now() >= deadline {
+                break;
+            }
+            if let Some(ref sig) = signal_path
+                && sig.is_file()
+            {
+                break;
+            }
+        }
+        if let Some(ref sig) = signal_path {
+            let _ = std::fs::remove_file(sig);
+            let _ = std::fs::remove_file(format!("{}.tmp", sig.display()));
+        }
+    });
+
+    let outcome = tokio::task::spawn_blocking(move || pending.wait_foreground())
+        .await
+        .unwrap_or(crate::desktop_launch::LaunchOutcome { foreground: false });
+    Ok((outcome.foreground, instance_label))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

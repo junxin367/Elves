@@ -1891,6 +1891,18 @@ impl Antigravity {
         }))
     }
 
+    /// 返回 Antigravity 会话所属实例的运行环境配置，供本机桌面客户端启动纯 `agy` 首次引导终端（不绑定会话、不抢占锁）。
+    pub(crate) async fn onboarding_config(&self, id: &str) -> anyhow::Result<acp::EnvConfig> {
+        let c = self.conversation(id).await?;
+        if c.deleted {
+            return Err(error(404, "Antigravity 会话不存在或已删除"));
+        }
+        c.config
+            .validate()
+            .map_err(|err| error(409, format!("Antigravity 实例配置无效：{err}")))?;
+        Ok(c.config)
+    }
+
     /// “在终端 / WSL 打开”所需的 Antigravity 启动参数与实时占用状态；只读核对，不关闭任何进程。
     pub(crate) async fn open_in_session(
         self: &Arc<Self>,

@@ -2530,6 +2530,18 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .message-editor-hint[hidden]{display:none}
 .message-editor-hint-icon{display:inline-flex;align-items:center;justify-content:center;height:1.45em;flex-shrink:0}
 .message-editor-hint-icon>.ui-icon{width:1em;height:1em;flex-shrink:0}
+/* 用户确认方案 1（2026-12-10）：Antigravity 首次 CLI 引导独立提示区置于输入区与按钮行之间，
+   避免挤压底部「取消 / 发送」按钮行（遵循 DESIGN.md 第 31.1 / 39.4 / 47 条）；图标由 1.45em 首行槽位承载。 */
+.message-editor-onboarding{display:flex;flex-direction:column;gap:8px;margin-top:8px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--warning-text,var(--warning)) 30%,var(--line));border-radius:var(--radius-control,8px);background:color-mix(in srgb,var(--warning-text,var(--warning)) 8%,var(--bg));color:var(--text)}
+.message-editor-onboarding[hidden]{display:none}
+.message-editor-onboarding-head{display:flex;align-items:flex-start;gap:6px;font-size:var(--control-font-size-sm,.85714rem);line-height:1.45;color:var(--warning-text,var(--warning))}
+.message-editor-onboarding-icon{display:inline-flex;align-items:center;justify-content:center;height:1.45em;flex-shrink:0}
+.message-editor-onboarding-icon>.ui-icon{width:1em;height:1em;flex-shrink:0}
+.message-editor-onboarding-text{flex:1;min-width:0;overflow-wrap:anywhere}
+.message-editor-onboarding-cmd{display:block;min-width:0;margin:0;padding:6px 8px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:var(--bg);color:var(--text);font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:var(--control-font-size-sm,.85714rem);line-height:1.45;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
+.message-editor-onboarding-cmd[hidden]{display:none}
+.message-editor-onboarding-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.message-editor-onboarding-actions[hidden]{display:none}
 .message-editor:focus-within{outline:1px solid var(--line)}
 @media(max-width:760px){.message-editor-actions>button{min-height:32px}}
 .message-time{white-space:nowrap}

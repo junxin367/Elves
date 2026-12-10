@@ -482,6 +482,10 @@ pub(super) fn scoped_router(
         .route("/api/workspace/open-in-targets", post(open_in::targets))
         .route("/api/workspace/open-in", post(open_in::open))
         .route(
+            "/api/workspace/open-agy-onboarding",
+            post(open_in::open_agy_onboarding),
+        )
+        .route(
             "/api/workspace/view/{thread_id}/{*path}",
             get(workspace::view),
         )
@@ -1375,6 +1379,10 @@ pub(super) async fn session(
     // 用户要求各端都提供“关闭其他占用”，不再区分设备；仍声明为能力，是为了让内置旧网页包（如 Android 先于服务端升级）
     // 连到不认识该动作的旧后台时不显示按钮。单独赋值：上面的 json! 已接近宏递归上限，再加一项无法编译。
     response["capabilities"]["releaseExternalHolders"] = json!(true);
+    // 用户确认方案 1（2026-12-10）：仅 Windows 本机桌面端声明 Antigravity 一键打开引导终端能力，
+    // 远程 PC、手机网页、PWA 与 Android 保持屏蔽并改为展示引导命令与复制按钮。
+    response["capabilities"]["agyOnboardingTerminal"] =
+        json!(cfg!(windows) && open_in::available(&state, &device));
     // 用户要求仅在支持原生空输入续跑的 Codex 实例显示重试按钮；显式声明能力供前端按实例判断。
     response["capabilities"]["codexTurnRetry"] = json!(native_write_available);
     // 新网页只对支持独立压缩条目事件的服务短暂等待；连接旧服务仍立即读取权威历史。

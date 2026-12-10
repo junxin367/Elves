@@ -188,6 +188,8 @@ pub(super) fn request_path(method: &Method, path: &str) -> bool {
                     | "/api/workspace/open-browser"
                     // 打开工作区同样只提交一次；不能因超时或换线路再次启动应用。
                     | "/api/workspace/open-in"
+                    // 用户主动触发的本机 Antigravity 首次引导终端启动有副作用，只走提交通道且禁止自动重试。
+                    | "/api/workspace/open-agy-onboarding"
             ) || path.strip_prefix("/api/action/").is_some_and(|action| {
                 !action.is_empty()
                     && action.len() <= 64

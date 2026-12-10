@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const TRUST_PROMPT_GRACE: Duration = Duration::from_secs(2);
+const ONBOARDING_PROMPT_GRACE: Duration = Duration::from_millis(500);
 // 用户要求自动查询且复用 TUI：前台每 60 秒读取，连续 3 分钟无读取则释放该实例的终端和进程。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 // PTY 读线程收尾时限（rewind_tui 与 quota_tui 共用）：
@@ -1611,6 +1612,7 @@ impl Terminal {
             let mut last_agent_state = String::new();
             let mut saw_snapshot = false;
             let mut trust_prompt_at: Option<Instant> = None;
+            let mut onboarding_prompt_at: Option<Instant> = None;
             loop {
                 if Instant::now() >= deadline {
                     let output_bytes = self.output.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -1644,10 +1646,38 @@ impl Terminal {
                         break;
                     }
                 }
-                let blocked_by_trust_prompt = {
+                let (blocked_by_trust_prompt, blocked_by_onboarding) = {
                     let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
-                    contains_workspace_trust_prompt(&output)
+                    let trust = contains_workspace_trust_prompt(&output);
+                    let plain = super::rewind_tui::strip_ansi(&output);
+                    let onboarding = saw_snapshot
+                        && last_agent_state != "authenticating"
+                        && super::rewind_tui::is_onboarding_prompt(&plain);
+                    (trust, onboarding)
                 };
+                if blocked_by_onboarding {
+                    let first_seen = *onboarding_prompt_at.get_or_insert_with(Instant::now);
+                    if first_seen.elapsed() >= ONBOARDING_PROMPT_GRACE {
+                        let output_bytes =
+                            self.output.lock().unwrap_or_else(|e| e.into_inner()).len();
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "antigravity.quota_tui_timeout",
+                            json!({
+                                "instanceId": self.config.instance_id(),
+                                "phase": "init",
+                                "reason": "onboarding_prompt",
+                                "snapshotPresent": saw_snapshot,
+                                "agentState": last_agent_state,
+                                "outputBytes": output_bytes,
+                            }),
+                        );
+                        bail!(
+                            "AGY 后台 TUI 被首次引导向导阻塞，尚未完成 CLI 初始化；请在所属实例终端运行一次 agy 完成引导"
+                        );
+                    }
+                } else {
+                    onboarding_prompt_at = None;
+                }
                 if blocked_by_trust_prompt {
                     let first_seen = *trust_prompt_at.get_or_insert_with(Instant::now);
                     if first_seen.elapsed() >= TRUST_PROMPT_GRACE {

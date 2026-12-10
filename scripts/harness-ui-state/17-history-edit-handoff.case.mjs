@@ -20,6 +20,7 @@ function createEditHandoffHarness({
   historyCursor = null,
   historyInitialized = true,
   capabilities = { messageEdit: true, messageEditHistory: true, messageEditModelSettings: true },
+  sessionConfig = null,
   apiHandler = null,
 } = {}) {
   let ridSeq = 0;
@@ -28,6 +29,9 @@ function createEditHandoffHarness({
   const renderSnapshots = [];
   const sidebarCalls = [];
   const notices = [];
+  const copiedTexts = [];
+  const recoveredInputs = [];
+  let copySucceeds = true;
   const removedLiveStores = [];
   const removedCaches = [];
   const domSections = new Map();
@@ -36,9 +40,10 @@ function createEditHandoffHarness({
 
   const makeEl = (tag, className = "", text = "") => {
     const tokens = new Set(String(className || "").split(/\s+/).filter(Boolean));
-    return {
+    const el = {
       tagName: tag.toUpperCase(), className, textContent: text, value: "", rows: 0, id: "",
       hidden: false, disabled: false, readOnly: false, children: [], attrs: {}, dataset: {},
+      parentNode: null,
       style: { height: "" },
       classList: {
         toggle(name, force) {
@@ -48,11 +53,32 @@ function createEditHandoffHarness({
         },
         contains(name) { return tokens.has(name); },
       },
-      append(...nodes) { this.children.push(...nodes); },
-      setAttribute(k, v) { this.attrs[k] = String(v); },
-      removeAttribute(k) { delete this.attrs[k]; },
+      append(...nodes) {
+        for (const node of nodes) {
+          if (node && typeof node === "object") node.parentNode = el;
+          el.children.push(node);
+        }
+      },
+      insertBefore(node, ref) {
+        if (!node) return node;
+        if (node.parentNode) node.remove?.();
+        const idx = ref ? el.children.indexOf(ref) : -1;
+        if (idx >= 0) el.children.splice(idx, 0, node);
+        else el.children.push(node);
+        if (typeof node === "object") node.parentNode = el;
+        return node;
+      },
+      remove() {
+        if (!el.parentNode) return;
+        const idx = el.parentNode.children.indexOf(el);
+        if (idx >= 0) el.parentNode.children.splice(idx, 1);
+        el.parentNode = null;
+      },
+      setAttribute(k, v) { el.attrs[k] = String(v); },
+      removeAttribute(k) { delete el.attrs[k]; },
       focus() {},
     };
+    return el;
   };
 
   const threadObj = {
@@ -82,7 +108,7 @@ function createEditHandoffHarness({
     foregroundReadGeneration: 0,
     thread: threadObj,
     turns: new Map(turns.map(turn => [turn.id, structuredClone(turn)])),
-    session: { device: { id: "dev-1", createdAtMs: 1 }, capabilities: { queueSendRecovery: true, messageEditModelSettings: true } },
+    session: sessionConfig || { device: { id: "dev-1", createdAtMs: 1 }, capabilities: { queueSendRecovery: true, messageEditModelSettings: true } },
     sidebar: null,
     sending: null,
     editingQueuedMessage: null,
@@ -209,7 +235,7 @@ function createEditHandoffHarness({
     validSkillSelection: () => false,
     smallInputStorageRecord: () => null,
     restorePrivateInputs: async () => {},
-    recoverFailedInput: async () => {},
+    recoverFailedInput: async record => { recoveredInputs.push(record); },
     recoveryStorageMessage: e => String(e?.message || e),
     recoveryStore: {
       activate: async () => {},
@@ -325,7 +351,8 @@ function createEditHandoffHarness({
     replaceTranscriptEvents() {},
     mergeItemProjection: (prev, next) => ({ ...(prev || {}), ...(next || {}) }),
     mergeRemoteImageProjection: (_prev, _snap, item) => item,
-    createButton: ({ label, className }) => makeEl("button", className, label),
+    createButton: ({ label, className, onClick }) => { const el = makeEl("button", className, label); el.onclick = onClick || null; return el; },
+    copyText: async text => { copiedTexts.push(text); return copySucceeds; },
     setButtonLoading: (node, loading, opts = {}) => { node.disabled = Boolean(loading || opts.disabled); },
     element: makeEl,
     button: (text, label, onclick, className) => { const el = makeEl("button", className, text); el.onclick = onclick; return el; },
@@ -477,6 +504,9 @@ function createEditHandoffHarness({
     renderSnapshots,
     sidebarCalls,
     notices,
+    copiedTexts,
+    recoveredInputs,
+    setCopySucceeds: value => { copySucceeds = Boolean(value); },
     removedLiveStores,
     removedCaches,
     domSections,
@@ -2135,4 +2165,241 @@ test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令�
   assert.doesNotMatch(editorSrc, /afterSkills instanceof Set/, "promptPoint 必须使用 duck-typing 替代 instanceof Set 以兼容跨 realm");
   const menuSrc = await readFile(new URL("../../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8");
   assert.match(menuSrc, /privateInputScope\(session\)\s*!==\s*ownerAtLoad[\s\S]*?bindingEpoch[\s\S]*?epochAtLoad[\s\S]*?skillCatalogUsable\(scopeAtLoad\)/, "异步目录加载失败回调须校验 owner、bindingEpoch 与最新可用性");
+});
+
+test("Antigravity 首次 CLI 引导失败提示：桌面端提供一键打开终端与备选复制，远程端屏蔽终端按钮并展示命令块与复制", async () => {
+  const id = "antigravity-9916ee52-53fc-4d77-b009-2cc9dc198ef4";
+  const onboardingCmd = "wsl.exe -d wsl-elves-us -u elves-test --cd ~ --exec /bin/bash -lc /home/elves-test/.local/bin/agy";
+  const makeTurns = () => [
+    {
+      id: "agy-t1",
+      status: "completed",
+      items: [
+        {
+          id: "agy-u1",
+          type: "userMessage",
+          content: [{ type: "text", text: "旧问题" }],
+          messageMetadata: { turnId: "agy-t1", messageId: "agy-u1", editable: true },
+        },
+        { id: "agy-a1", type: "agentMessage", status: "completed", text: "旧回复" },
+      ],
+    },
+  ];
+
+  // 1) Windows 本机桌面端：覆盖直接 HTTP 409 notSubmitted 路径、无冗余失败恢复横幅、在途发送禁用、剪贴板失败展开命令、状态并存、断线回执恢复与重试清理
+  const launchCalls = [];
+  let failLaunch = false;
+  let resolveSlowLaunch = null;
+  let editMode = "http409";
+  const desktop = createEditHandoffHarness({
+    threadId: id,
+    backend: "antigravity",
+    turns: makeTurns(),
+    capabilities: { messageEdit: true, messageEditHistory: false, messageEditRevertsFiles: true, messageEditModelSettings: true },
+    sessionConfig: {
+      transport: "desktop",
+      device: { id: "dev-desktop", createdAtMs: 1 },
+      capabilities: {
+        queueSendRecovery: true,
+        messageEditModelSettings: true,
+        workspaceOpenIn: true,
+        agyOnboardingTerminal: true,
+      },
+    },
+    apiHandler: async (path, payload) => {
+      if (path === "/api/action/editMessage") {
+        if (editMode === "http409") {
+          throw Object.assign(new Error("当前 Antigravity 实例（WSL wsl-elves-us）尚未完成首次 CLI 引导，无法执行编辑。"), {
+            code: 409,
+            notSubmitted: true,
+            errorCode: "agyOnboardingRequired",
+            onboardingCommand: onboardingCmd,
+            instanceLabel: "WSL wsl-elves-us",
+          });
+        }
+        if (editMode === "receiptFailed") {
+          return {
+            state: "failed",
+            result: {
+              ok: false,
+              code: 409,
+              notSent: true,
+              errorCode: "agyOnboardingRequired",
+              onboardingCommand: onboardingCmd,
+              instanceLabel: "WSL wsl-elves-us",
+              message: "当前 Antigravity 实例（WSL wsl-elves-us）尚未完成首次 CLI 引导，无法执行编辑。",
+            },
+          };
+        }
+        return {
+          state: "completed",
+          result: { ok: true, edited: true, threadId: id, turnId: "agy-t1-v2", messageId: "agy-u1-v2", clientUserMessageId: payload.clientUserMessageId },
+        };
+      }
+      if (path.startsWith("/api/receipts/")) {
+        return {
+          requestId: path.slice("/api/receipts/".length),
+          state: "failed",
+          result: {
+            ok: false,
+            code: 409,
+            notSent: true,
+            errorCode: "agyOnboardingRequired",
+            onboardingCommand: onboardingCmd,
+            instanceLabel: "WSL wsl-elves-us",
+            message: "异步回执确认未完成首次引导",
+          },
+        };
+      }
+      if (path === "/api/workspace/open-agy-onboarding") {
+        launchCalls.push(payload);
+        if (resolveSlowLaunch === "wait") {
+          return await new Promise(resolve => { resolveSlowLaunch = resolve; });
+        }
+        if (failLaunch) throw new Error("无法启动可见终端");
+        return { ok: true, launched: true, foreground: true, message: "已在终端启动 Antigravity CLI（WSL wsl-elves-us）" };
+      }
+      return { ok: true };
+    },
+  });
+  desktop.context.beginMessageEdit(id, desktop.context.turns.get("agy-t1").items[0]);
+  const desktopForm = desktop.context.messageEditor();
+  assert.equal(desktopForm.children.length, 2, "未发生引导错误时保持原有 [input, actions] DOM 结构");
+  desktop.getEditing().text = "修改后的问题";
+  await desktop.context.submitMessageEdit();
+  const edit = desktop.getEditing();
+  assert.ok(edit && edit.onboarding, "收到直接 HTTP 409 agyOnboardingRequired 后须保持行内编辑态并进入引导提示态");
+  assert.equal(desktop.recoveredInputs.length, 0, "保留行内引导态时不得写入冗余失败恢复记录");
+  assert.equal(edit.onboardingBox.parentNode, desktopForm, "引导提示区须独立挂载在编辑器内而不挤压底部按钮行");
+  assert.equal(edit.status.hidden, true, "正常引导态下底部状态文本为空隐藏");
+  assert.equal(edit.hint.hidden, true, "引导提示区可见时文件回退提示须让位隐藏");
+  assert.equal(edit.onboardingOpenBtn.hidden, false, "桌面端须展示打开终端完成引导按钮");
+  assert.equal(edit.onboardingCopyBtn.hidden, false, "桌面端须提供备选复制命令按钮");
+  assert.equal(edit.onboardingCopyBtn.classList.contains("ui-button--text"), true, "桌面端备选复制按钮须切为 text 样式");
+  assert.equal(edit.onboardingCmd.hidden, true, "桌面端正常态默认隐藏冗长命令块");
+
+  // 桌面端剪贴板写入失败时自动展开命令块，供用户手动选字复制
+  desktop.setCopySucceeds(false);
+  await edit.onboardingCopyBtn.onclick();
+  assert.equal(edit.onboardingCmd.hidden, false, "剪贴板写入失败时桌面端须自动展开命令块");
+  assert.equal(edit.onboardingCmd.textContent, onboardingCmd);
+  desktop.setCopySucceeds(true);
+  edit.onboarding.revealCommand = false;
+  desktop.context.updateMessageEditor();
+  assert.equal(edit.onboardingCmd.hidden, true);
+
+  // 引导区可见时叠加断线/不可用态，底部状态文本仍须正常展示且 aria-describedby 并联两个可见节点
+  desktop.context.connected = false;
+  desktop.context.updateMessageEditor();
+  assert.equal(edit.status.hidden, false, "引导区可见时断线等不可用原因不得被静默吞掉");
+  assert.match(edit.status.textContent, /会话状态已变化/);
+  assert.ok(edit.input.attrs["aria-describedby"].includes(edit.onboardingBox.id));
+  assert.ok(edit.input.attrs["aria-describedby"].includes(edit.status.id));
+  desktop.context.connected = true;
+  desktop.context.updateMessageEditor();
+
+  // 打开终端请求在途期间必须禁用行内发送按钮并阻止并发提交
+  resolveSlowLaunch = "wait";
+  edit.onboardingOpenBtn.onclick();
+  for (let i = 0; i < 4; i += 1) await Promise.resolve();
+  assert.equal(edit.onboarding.launching, true);
+  assert.equal(edit.send.disabled, true, "打开终端请求在途期间必须禁用行内发送按钮");
+  resolveSlowLaunch({ ok: true, launched: true, foreground: true, message: "已在终端启动 Antigravity CLI（WSL wsl-elves-us）" });
+  resolveSlowLaunch = null;
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  assert.deepEqual(structuredClone(launchCalls), [{ threadId: id }], "点击打开终端按钮须仅传 threadId 调用 /api/workspace/open-agy-onboarding");
+  assert.match(edit.onboardingText.textContent, /已在终端启动 Antigravity CLI/, "启动成功后须更新引导提示文案");
+  assert.equal(edit.send.disabled, false, "终端启动请求完成后恢复发送按钮可用");
+
+  // 打开终端失败时自动展开命令块兜底
+  failLaunch = true;
+  edit.onboardingOpenBtn.onclick();
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  assert.equal(edit.onboardingCmd.hidden, false, "打开终端失败时须自动展开命令块作为兜底");
+  assert.equal(edit.onboardingCmd.textContent, onboardingCmd);
+  await edit.onboardingCopyBtn.onclick();
+  assert.deepEqual(desktop.copiedTexts, [onboardingCmd, onboardingCmd], "点击复制命令须复制精确引导命令");
+
+  // 断线转 pendingFeedback 异步 resolvePending 收到 agyOnboardingRequired 回执时，先清 pending 再立即挂载引导区并解锁编辑器
+  edit.onboarding = null;
+  desktop.context.updateMessageEditor();
+  assert.equal(edit.onboardingBox.parentNode, null);
+  const pendingRec = {
+    id: "req-agy-onboard-1",
+    action: "editMessage",
+    deviceId: "dev-desktop",
+    recoveryScope: "dev-desktop",
+    selectionToken: desktop.context.selectionToken,
+    payload: {
+      threadId: id,
+      turnId: "agy-t1",
+      messageId: "agy-u1",
+      clientUserMessageId: edit.clientUserMessageId,
+      prompt: "修改后的问题",
+    },
+    receiptState: "checking",
+  };
+  desktop.context.savePending(pendingRec);
+  await desktop.context.resolvePending(pendingRec);
+  assert.equal(desktop.getEditing(), edit, "异步回执确认未完成首次引导时不得关闭原行内编辑器");
+  assert.ok(edit.onboarding, "异步回执收敛后须恢复行内引导状态");
+  assert.equal(edit.onboardingBox.parentNode, desktopForm, "异步回执清除 pending 后须当场把引导区挂载回编辑框 DOM");
+  assert.equal(edit.onboardingBox.hidden, false, "异步回执恢复后的引导区须可见");
+  assert.equal(edit.onboardingOpenBtn.hidden, false, "异步回执恢复后的桌面端打开终端按钮须可见");
+  assert.equal(edit.input.readOnly, false, "异步回执恢复后输入框须立即解除只读锁定");
+  assert.equal(edit.send.disabled, false, "异步回执恢复后发送按钮须立即恢复可用");
+  assert.equal(desktop.recoveredInputs.length, 0, "异步回执原地展示引导区时不得写入冗余失败恢复记录");
+
+  // 引导完成后重新点发送：立即清空引导态并卸载引导区节点
+  editMode = "ok";
+  await desktop.context.submitMessageEdit();
+  assert.equal(edit.onboardingBox.parentNode, null, "重试提交后须卸载引导提示区 DOM");
+
+  // 2) 远程网页 / 手机端：屏蔽打开终端按钮，直接展示命令块与复制按钮，且同样不产生冗余失败恢复横幅
+  const remote = createEditHandoffHarness({
+    threadId: id,
+    backend: "antigravity",
+    turns: makeTurns(),
+    capabilities: { messageEdit: true, messageEditHistory: false, messageEditRevertsFiles: true, messageEditModelSettings: true },
+    sessionConfig: {
+      transport: "remote",
+      device: { id: "dev-mobile", createdAtMs: 1 },
+      capabilities: {
+        queueSendRecovery: true,
+        messageEditModelSettings: true,
+        workspaceOpenIn: false,
+        agyOnboardingTerminal: false,
+      },
+    },
+    apiHandler: async path => {
+      if (path === "/api/action/editMessage") {
+        return {
+          state: "failed",
+          result: {
+            ok: false,
+            code: 409,
+            notSent: true,
+            errorCode: "agyOnboardingRequired",
+            onboardingCommand: onboardingCmd,
+            instanceLabel: "WSL wsl-elves-us",
+            message: "当前 Antigravity 实例尚未完成首次 CLI 引导",
+          },
+        };
+      }
+      return { ok: true };
+    },
+  });
+  remote.context.beginMessageEdit(id, remote.context.turns.get("agy-t1").items[0]);
+  remote.context.messageEditor();
+  remote.getEditing().text = "远程修改后的问题";
+  await remote.context.submitMessageEdit();
+  const remoteEdit = remote.getEditing();
+  assert.equal(remote.recoveredInputs.length, 0, "远程端回执失败留在行内引导态时也不得写冗余失败恢复横幅");
+  assert.equal(remoteEdit.onboardingOpenBtn.hidden, true, "远程/手机端严禁展示打开本机终端按钮");
+  assert.equal(remoteEdit.onboardingCopyBtn.classList.contains("ui-button--secondary"), true, "远程端复制命令按钮须保持 secondary 样式");
+  assert.equal(remoteEdit.onboardingCmd.hidden, false, "远程/手机端须直接展示宿主机引导命令块");
+  assert.equal(remoteEdit.onboardingCmd.textContent, onboardingCmd);
+  assert.equal(remoteEdit.onboardingCopyBtn.hidden, false, "远程/手机端须展示复制命令按钮");
+  await remoteEdit.onboardingCopyBtn.onclick();
+  assert.deepEqual(remote.copiedTexts, [onboardingCmd]);
 });

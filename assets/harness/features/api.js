@@ -125,6 +125,8 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
         ...(path.startsWith("/api/action/") && payloadResult?.notSent === true && payloadResult?.outcomeUnknown !== true
           ? { notSubmitted: true } : {}),
         ...(typeof payloadResult?.errorCode === "string" ? { errorCode: payloadResult.errorCode } : {}),
+        ...(typeof payloadResult?.onboardingCommand === "string" ? { onboardingCommand: payloadResult.onboardingCommand } : {}),
+        ...(typeof payloadResult?.instanceLabel === "string" ? { instanceLabel: payloadResult.instanceLabel } : {}),
         ...(typeof payloadResult?.conflictInstanceId === "string" ? { conflictInstanceId: payloadResult.conflictInstanceId } : {}),
         ...(payloadResult?.backendAuthRequired === true ? { backendAuthRequired: true } : {}),
         ...(payloadResult?.outcomeUnknown === true ? { outcomeUnknown: true } : {})

@@ -26,7 +26,7 @@ import { savePending } from "./pending-store.js";
 import { applyGoalComposerReceipt, updateGoalComposerPending } from "../goal/composer-submission.js";
 import { goalComposerAction, goalReceiptOutcome, goalSubmissionState } from "../goal/state.js";
 import {
-  applyAcceptedMessageEdit, cancelMessageEdit, editingMessage, noteLocalMessageEditFailed
+  applyAcceptedMessageEdit, applyAgyOnboardingFailure, cancelMessageEdit, editingMessage, noteLocalMessageEditFailed
 } from "../messages/message-edit.js";
 import { applyQueueReorderResult, confirmQueuedSteerDisplay, reloadQueue } from "../queue/queue.js";
 import { checkQueuedMessageEdit } from "../queue/queued-edit-recovery.js";
@@ -36,6 +36,17 @@ import {
   pendingSteer, queuedEditActions, queuedEditById, queuedEdits, setPendingSteer
 } from "../queue/state.js";
 import { antigravityThreadId, claudeThreadId, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
+
+function retainsInlineAgyOnboardingEdit(action, payload, errorCode) {
+  return action === "editMessage"
+    && errorCode === "agyOnboardingRequired"
+    && Boolean(payload?.threadId)
+    && editingMessage?.threadId === payload.threadId
+    && (!payload.turnId || editingMessage.turnId === payload.turnId)
+    && (!payload.messageId || editingMessage.messageId === payload.messageId)
+    && (!payload.clientUserMessageId || !editingMessage.clientUserMessageId
+      || editingMessage.clientUserMessageId === payload.clientUserMessageId);
+}
 
 async function dispatchReceiptEvent(threadId, receiptEvent) {
   const targetId = typeof threadId === "string" && threadId ? threadId : null;
@@ -172,7 +183,9 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
           ok: false, notSent: true, message: error.message, code: error.code, ...backendAuth(error)
         });
         try {
-          await recoverFailedInput(unsent);
+          if (!retainsInlineAgyOnboardingEdit(action, payload, error?.errorCode)) {
+            await recoverFailedInput(unsent);
+          }
           if (own() === unsent) savePending(null, unsent);
         } catch (restoreError) {
           receiptNotice(unsent, restoreError.message, true);
@@ -198,7 +211,9 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
           ok: false, message: error.message, code: error.code, ...backendAuth(error)
         });
         try {
-          await recoverFailedInput(rejected);
+          if (!retainsInlineAgyOnboardingEdit(action, payload, error?.errorCode)) {
+            await recoverFailedInput(rejected);
+          }
           if (own() === rejected) savePending(null, rejected);
         } catch (restoreError) {
           receiptNotice(rejected, restoreError.message, true);
@@ -296,11 +311,13 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
   if (ownsPending() && result.state === "failed") {
     const rejected = own();
     markReceiptFeedback(rejected, "failed", result.result);
-    try { await recoverFailedInput(rejected); }
-    catch (restoreError) {
-      recovered = false;
-      receiptNotice(rejected, restoreError.message, true);
-      retryReceipt(rejected, 5000, resolvePending);
+    if (!retainsInlineAgyOnboardingEdit(action, payload, result.result?.errorCode)) {
+      try { await recoverFailedInput(rejected); }
+      catch (restoreError) {
+        recovered = false;
+        receiptNotice(rejected, restoreError.message, true);
+        retryReceipt(rejected, 5000, resolvePending);
+      }
     }
   }
   if (ownsPending() && recovered) savePending(null, own());
@@ -316,6 +333,9 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
     throw Object.assign(new Error(result.result?.message || "原生操作未完成"), {
       result: result.result, goalSubmission: result.result?.goalSubmission, code: result.result?.code,
       receiptId: id, operationState: "failed",
+      ...(typeof result.result?.errorCode === "string" ? { errorCode: result.result.errorCode } : {}),
+      ...(typeof result.result?.onboardingCommand === "string" ? { onboardingCommand: result.result.onboardingCommand } : {}),
+      ...(typeof result.result?.instanceLabel === "string" ? { instanceLabel: result.result.instanceLabel } : {}),
       ...(result.result?.notSent === true ? { notSent: true } : {}),
       ...(result.result?.backendAuthRequired === true || result.result?.code === 424 ? { backendAuthRequired: true } : {}),
       ...(["approve", "answer"].includes(action) ? { approvalState: "failed" } : {})
@@ -428,6 +448,7 @@ async function checkOriginalReceipt(current) {
       updateComposer(); return;
     }
     let editFailedAfterRevert = false;
+    let handledAgyOnboardingInline = false;
     if (receipt.state === "failed") {
       markReceiptFeedback(current, "failed", receipt.result);
       if (current.action === "editMessage") {
@@ -439,12 +460,23 @@ async function checkOriginalReceipt(current) {
           current._editRevertedBeforeFail = true;
         }
         editFailedAfterRevert = current._editRevertedBeforeFail === true;
-        if (editingMessage?.threadId === current.payload?.threadId) cancelMessageEdit({ focus: false });
+        if (!editFailedAfterRevert
+            && retainsInlineAgyOnboardingEdit(current.action, current.payload, receipt.result?.errorCode)
+            && typeof applyAgyOnboardingFailure === "function") {
+          // 断线转入待核对回执后确认因首次 CLI 引导失败且原行内编辑器仍在：
+          // 先保留原编辑框且不写入冗余失败恢复横幅，待下方 `savePending(null, current)` 清除 `pending` 后
+          // 再调用 `applyAgyOnboardingFailure` 当场挂载引导区并解锁编辑器。
+          handledAgyOnboardingInline = true;
+        } else if (editingMessage?.threadId === current.payload?.threadId) {
+          cancelMessageEdit({ focus: false });
+        }
       }
-      try { await recoverFailedInput(current); }
-      catch (error) {
-        notice(error.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true);
-        retry(5000); updateComposer(); return;
+      if (!handledAgyOnboardingInline) {
+        try { await recoverFailedInput(current); }
+        catch (error) {
+          notice(error.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true);
+          retry(5000); updateComposer(); return;
+        }
       }
     }
     if (!stillCurrent()) return;
@@ -482,6 +514,9 @@ async function checkOriginalReceipt(current) {
       updateComposer(); return;
     }
     savePending(null, current);
+    if (handledAgyOnboardingInline) {
+      applyAgyOnboardingFailure(current.payload.threadId, receipt.result);
+    }
     if (queueAction) {
       const id = current.payload.threadId;
       if (receipt.state === "completed") {
@@ -586,7 +621,9 @@ async function checkOriginalReceipt(current) {
             && current.selectionToken === readMainSessionState().selectionToken);
         clearSubmittedDraft(current.payload, ownsCurrentView);
       }
-    } else notice(receipt.result?.message || "上一条消息未发送", true);
+    } else if (!handledAgyOnboardingInline) {
+      notice(receipt.result?.message || "上一条消息未发送", true);
+    }
     const createdThreadId = receipt.result?.threadId || receipt.result?.conversationId || null;
     // 在途查询回执期间若用户切走又切回原新建页，bindingEpoch/selectionVersion 已自增；
     // 只要 receiptInView(current) 确认当前仍处于原新建目标，即应照常自动切入已创建会话，避免清完草稿后滞留空白新建页。

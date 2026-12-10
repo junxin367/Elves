@@ -644,6 +644,84 @@ pub(super) async fn open(
     Ok(response(result))
 }
 
+fn validate_open_agy_onboarding(payload: &Value) -> Result<&str, ApiError> {
+    let Some(object) = payload.as_object() else {
+        return Err(ApiError::new(400, "打开引导终端参数无效"));
+    };
+    if object.keys().any(|key| key != "threadId") {
+        return Err(ApiError::new(400, "打开引导终端仅接受会话标识"));
+    }
+    let Some(thread_id) = object
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(ApiError::new(400, "缺少 Antigravity 会话标识"));
+    };
+    if !crate::antigravity::Antigravity::owns_id(thread_id) {
+        return Err(ApiError::new(400, "仅 Antigravity 会话支持打开首次引导终端"));
+    }
+    if crate::antigravity::Antigravity::is_subagent_id(thread_id) {
+        return Err(ApiError::new(400, "子智能体会话不支持打开首次引导终端"));
+    }
+    Ok(thread_id)
+}
+
+/// 用户主动点击编辑框“打开终端完成引导”时，在本机打开可见终端启动对应实例的纯 `agy` 完成首次引导。
+/// 安全边界：仅允许 Windows 本机桌面端且非只读授权调用，且仅按 `threadId` 由服务端解析实例，不接收路径或命令参数。
+pub(super) async fn open_agy_onboarding(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    if !available(&state, &device) {
+        return Err(ApiError::new(403, "仅 Elves 本机客户端支持打开 Antigravity 引导终端"));
+    }
+    let authorization = state
+        .controller
+        .authorization(device, Some("openAgyOnboarding"));
+    authorization
+        .check()
+        .await
+        .map_err(super::authorization_error)?;
+    let thread_id = validate_open_agy_onboarding(&payload)?;
+    let config = state
+        .controller
+        .antigravity
+        .onboarding_config(thread_id)
+        .await
+        .map_err(|err| match err.downcast::<ApiError>() {
+            Ok(api_err) => api_err,
+            Err(other) => ApiError::new(409, format!("无法确认 Antigravity 实例：{other}")),
+        })?;
+    #[cfg(windows)]
+    {
+        let (foreground, instance_label) = windows::launch_agy_onboarding(
+            &config,
+            &state.controller.state_dir,
+            state.controller.antigravity.clone(),
+        )
+        .await?;
+        Ok(response(json!({
+            "ok": true,
+            "launched": true,
+            "foreground": foreground,
+            "instanceLabel": instance_label,
+            "message": format!("已在终端启动 Antigravity CLI（{instance_label}），请完成首次引导并关闭终端后点击发送重试。")
+        })))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config;
+        Err(ApiError::new(
+            400,
+            "当前平台暂不支持自动打开引导终端，请复制命令手动运行",
+        ))
+    }
+}
+
 fn validate_open(payload: &Value) -> Result<Value, ApiError> {
     let identity = identity(payload, true)?;
     let is_file = requested_file(payload)?.is_some();
@@ -951,6 +1029,25 @@ mod tests {
             json!({"projectId":"fixture","path":"","target":DEFAULT_FILE_APP}),
         ] {
             assert!(validate_open(&payload).is_err(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn open_agy_onboarding_only_accepts_antigravity_thread_id() {
+        assert_eq!(
+            validate_open_agy_onboarding(&json!({"threadId":"antigravity-1234"})).unwrap(),
+            "antigravity-1234"
+        );
+        for payload in [
+            json!({}),
+            json!({"threadId":""}),
+            json!({"threadId":"claude-1234"}),
+            json!({"threadId":"codex-1234"}),
+            json!({"threadId":"antigravity-agent-00000000-0000-4000-8000-000000000001__00000000-0000-4000-8000-000000000002"}),
+            json!({"threadId":"antigravity-1234","executable":"cmd.exe"}),
+            json!({"threadId":"antigravity-1234","cwd":"C:/"}),
+        ] {
+            assert!(validate_open_agy_onboarding(&payload).is_err(), "{payload}");
         }
     }
 
