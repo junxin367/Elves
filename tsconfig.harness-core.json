@@ -28,6 +28,7 @@
     "assets/harness/core/actions.js",
     "assets/harness/core/store.js",
     "assets/harness/core/action-guards.js",
+    "assets/harness/core/object-capabilities.js",
     "assets/harness/features/composer/composer-rules.js"
   ]
 }

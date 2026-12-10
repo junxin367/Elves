@@ -6,6 +6,7 @@ import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { initTrackedScroll, restoreTrackedScrollPosition, withTrackedScrollUpdate } from "../../ui/scroll-follow.js";
 import { dropStreamPacerKey, syncStreamText } from "../conversation/stream-pacer.js";
+import { describeToolOutputPipeline } from "../../core/object-capabilities.js";
 import { messageImage, setMarkdown } from "./media.js";
 import { commandText, toolResultParts } from "./tool-info.js";
 
@@ -83,13 +84,80 @@ export function restoreOutputScrollPosition(output, { streaming = false } = {}) 
   });
 }
 
-export function renderToolOutput(details, item, { streaming = false, streamKey = "", markdownOptions = null } = {}) {
+export function renderToolOutput(details, item, { streaming = false, streamKey = "", markdownOptions = null, onHydrate = null } = {}) {
   if (!details.open) {
     details.querySelector(":scope > .tool-body")?.remove();
     if (streamKey && typeof dropStreamPacerKey === "function") dropStreamPacerKey(streamKey);
     return;
   }
   const existingBody = details.querySelector(":scope > .tool-body");
+  // ARCH-005 首批生产接入：统一经 core/object-capabilities.js::describeToolOutputPipeline 解析
+  // Phase 3 deferOutput 存根（{ deferred: true, blobId, byteLen, preview }）与常规工具输出；
+  // 下方回退分支仅保留给剥离 import 的历史 harness-ui-state VM 源码切片测试，待 Phase 4 迁出至原生 ESM 后退役。
+  const pipeline = typeof describeToolOutputPipeline === "function"
+    ? describeToolOutputPipeline(item, { streaming })
+    : null;
+
+  if (pipeline?.mode === "deferred") {
+    const prev = existingBody?._toolOutputState;
+    const cmd = item.type === "commandExecution" ? commandText(item) : "";
+    if (prev?.type === "deferred" && prev.blobId === pipeline.blobId
+        && prev.previewText === pipeline.previewText && prev.summaryText === pipeline.summaryText
+        && prev.cmd === cmd) {
+      return;
+    }
+    existingBody?.remove();
+    const isCommand = item.type === "commandExecution";
+    const body = element("div", isCommand ? "tool-body command-shell" : "tool-body");
+    if (body.dataset) {
+      body.dataset.outputMode = "deferred";
+      if (pipeline.blobId) body.dataset.blobId = pipeline.blobId;
+    }
+    if (isCommand) {
+      const title = element("div", "command-shell-title");
+      const titleLabel = element("span", "", "Shell · 输出已截取");
+      const copy = button("", "复制已显示的命令输出",
+        () => void copyText(`$ ${cmd}\n${pipeline.previewText}`), "command-shell-copy");
+      copy.append(icon("copy"));
+      title.append(titleLabel, copy);
+      body.append(title);
+    }
+    const output = element("pre", isCommand ? "tool-output command-output" : "tool-output");
+    if (isCommand) {
+      output.append(element("span", "command-prompt", `$ ${cmd}\n`), element("span", "command-result", pipeline.previewText));
+      body.append(output);
+    } else if (pipeline.previewText) {
+      output.textContent = pipeline.previewText;
+      body.append(output);
+    }
+    if (pipeline.summaryText) {
+      body.append(element("p", "tool-result-empty muted", pipeline.summaryText));
+    }
+    if (pipeline.needsHydration && typeof onHydrate === "function") {
+      const hydrateBtn = createButton({
+        label: pipeline.hydrationActionLabel,
+        accessibleLabel: pipeline.hydrationActionLabel,
+        title: false,
+        variant: "text",
+        size: "sm",
+        onClick: () => void onHydrate({ blobId: pipeline.blobId, byteLen: pipeline.byteLen, item })
+      });
+      body.append(hydrateBtn);
+    }
+    body._toolOutputState = {
+      type: "deferred",
+      blobId: pipeline.blobId,
+      previewText: pipeline.previewText,
+      summaryText: pipeline.summaryText,
+      cmd
+    };
+    details.append(body);
+    if ((isCommand || pipeline.previewText) && typeof initTrackedScroll === "function") {
+      initTrackedScroll(output, { initialFollow: false, reengageThresholdPx: 8 });
+    }
+    return;
+  }
+
   // Claude 与 Antigravity 网页搜索带原生结果正文，展开时按通用结果显示，不输出条目 JSON。
   if (["mcpToolCall", "dynamicToolCall"].includes(item.type)
       || item.type === "webSearch" && ["claude", "antigravity"].includes(item.source)) {
@@ -105,12 +173,19 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     return;
   }
   // 原命令卡与任务详情共用已确认的最终输出；初次转后台的启动回执不冒充最终 stdout。
-  const finalBackground = item.type === "commandExecution" && typeof item.backgroundOutput === "string";
-  const content = item.type === "commandExecution" ? (finalBackground ? item.backgroundOutput : item.aggregatedOutput || item.output || "")
-    : item.type === "reasoning" ? [item.summary, item.content].flatMap(value => Array.isArray(value) ? value.map(entry => entry.text || entry) : [value || ""]).join("\n\n")
-    : item.type === "fileChange" ? (item.changes || []).map(change => `${change.path || ""}\n${change.diff || ""}`).join("\n\n")
-    : item.type === "error" ? item.message : JSON.stringify(item, null, 2);
-  const text = typeof content === "string" ? content : JSON.stringify(content ?? "");
+  const finalBackground = pipeline
+    ? pipeline.isFinalBackground
+    : (item.type === "commandExecution" && typeof item.backgroundOutput === "string");
+  let text;
+  if (pipeline) {
+    text = pipeline.fullText;
+  } else {
+    const content = item.type === "commandExecution" ? (finalBackground ? item.backgroundOutput : item.aggregatedOutput || item.output || "")
+      : item.type === "reasoning" ? [item.summary, item.content].flatMap(value => Array.isArray(value) ? value.map(entry => entry.text || entry) : [value || ""]).join("\n\n")
+      : item.type === "fileChange" ? (item.changes || []).map(change => `${change.path || ""}\n${change.diff || ""}`).join("\n\n")
+      : item.type === "error" ? item.message : JSON.stringify(item, null, 2);
+    text = typeof content === "string" ? content : JSON.stringify(content ?? "");
+  }
 
   // 思考过程展开态（3A 零 UI 变化）：原位复用 .tool-body 与 .reasoning-output，
   // 保留已展开的 shown 分页量、划词选区与滚动条位置，并接入平滑吐字与增量分块渐显。

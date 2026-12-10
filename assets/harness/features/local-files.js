@@ -12,6 +12,10 @@ import { copyText } from "../ui/clipboard.js";
 import { activePopup, cancelPendingPopup, openDeferredPopup, openPopup } from "../ui/popup.js";
 import { readMainSessionState } from "../core/pane-registry.js";
 import { pageLeaving, session } from "../core/state.js";
+import {
+  buildWorkspaceTargetMenuDescriptors,
+  inferWorkspaceTargetFallbackCapabilities
+} from "../core/object-capabilities.js";
 import { api } from "./api.js";
 import { privateInputScope } from "./session/capabilities.js";
 import { applicationIcon, fileOpenInMenu } from "./session/open-in.js";
@@ -222,6 +226,20 @@ function extractFileMenuExtension(path) {
 }
 
 export function inferFallbackFileMenuCapabilities({ path = "", kind = "file", status = "", size = null } = {}) {
+  // ARCH-005 单源委托：生产与原生 ESM 环境统一由 core/object-capabilities.js 推算文件/目录/变更兜底能力；
+  // 下列回退分支仅保留给剥离 import 的历史 harness-ui-state VM 源码切片测试，待 Phase 4 全部迁出至原生 ESM 后退役。
+  if (typeof inferWorkspaceTargetFallbackCapabilities === "function") {
+    const inferred = inferWorkspaceTargetFallbackCapabilities({ path, kind, status, size });
+    return {
+      exists: inferred.exists,
+      canPreview: inferred.canPreview,
+      canOpenBrowserDesktop: inferred.canOpenBrowserDesktop,
+      canOpenBrowserAndroid: inferred.canOpenBrowserAndroid,
+      canReveal: inferred.canReveal,
+      canOpenIn: inferred.canOpenIn,
+      openInCategory: inferred.openInCategory
+    };
+  }
   if (kind === "directory") {
     return {
       exists: true,
@@ -797,6 +815,48 @@ export function buildFileContextMenuOptions({
   onCopyFullPath = null,
   onCopyRelativePath = null
 } = {}) {
+  // ARCH-005 首批生产接入：正文链接、文件树与变更列表右键菜单统一经 core/object-capabilities.js
+  // 的对象能力描述器生成声明式菜单项，100% 保持 UI-005 既有顺序、图标、文案、分隔线与跨端裁剪；
+  // 下方分支仅作为剥离 import 的历史 harness-ui-state VM 源码切片测试兼容兜底，待 Phase 4 迁出至原生 ESM 后退役。
+  if (typeof buildWorkspaceTargetMenuDescriptors === "function") {
+    return buildWorkspaceTargetMenuDescriptors(
+      {
+        path: path || relativePath || fullPath,
+        fullPath,
+        relativePath,
+        kind,
+        status,
+        size,
+        capabilities
+      },
+      {
+        valid,
+        readOnly,
+        android,
+        canOpenFile,
+        showIndependentWindow,
+        canOpenIndependentWindow,
+        canOpenBrowser,
+        supportsOpenIn: Boolean(opening),
+        supportsRevealInExplorer: Boolean(opening),
+        openInDisabled: Boolean(opening?.disabled),
+        opening,
+        canQuote: Boolean(canQuoteFile),
+        normalizeRelativePath: typeof normalizeWorkspaceRelativePath === "function"
+          ? normalizeWorkspaceRelativePath : null
+      },
+      {
+        onOpenFile,
+        onOpenIndependentWindow,
+        onOpenBrowser,
+        renderRevealIcon: () => applicationIcon("fileManager"),
+        onQuote: onQuoteFile,
+        onCopyPath: value => (onCopyFullPath ? onCopyFullPath(value) : void copyText(value)),
+        onCopyRelativePath: value => (onCopyRelativePath ? onCopyRelativePath(value) : void copyText(value)),
+        preserveInvalidItems: true
+      }
+    );
+  }
   const resolved = capabilities || inferFallbackFileMenuCapabilities({
     path: path || relativePath || fullPath,
     kind,
