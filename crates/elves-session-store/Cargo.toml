@@ -1,0 +1,23 @@
+[package]
+name = "elves-session-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# 叶级会话存储 crate：仅依赖基础数据与协议原语，严禁反向引入 elves-harness / elves-core / elves-data / tokio / axum，
+# 通过 Cargo 依赖图在编译期锁死底层存储边界，并保障独立单测秒级编译链接。
+anyhow.workspace = true
+elves-protocol-types = { path = "../elves-protocol-types" }
+flate2.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

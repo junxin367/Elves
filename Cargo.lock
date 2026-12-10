@@ -1422,6 +1422,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "elves-session-store"
+version = "0.1.3"
+dependencies = [
+ "anyhow",
+ "elves-protocol-types",
+ "flate2",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "elves-unpack"
 version = "0.1.3"
 dependencies = [
