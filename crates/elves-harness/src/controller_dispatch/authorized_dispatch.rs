@@ -1,0 +1,659 @@
+use super::super::*;
+use super::cross_project::rewrite_cross_project_mentions_in_prompt;
+
+/// `call_authorized_inner` 跨越后端调用所携带的后处理上下文，避免主分发函数堆积过多局部变量。
+pub(super) struct AuthorizedPostContext {
+    pub(super) context_thread_id: Option<String>,
+    pub(super) codex_creation: bool,
+    pub(super) creation_mode: Option<Value>,
+    pub(super) creation_instance: String,
+    pub(super) codex_request: bool,
+    pub(super) detail_id: Option<String>,
+    pub(super) fork_source_thread: Option<String>,
+    pub(super) fork_turn_id: Option<String>,
+    pub(super) naming_input: Option<Value>,
+    pub(super) observed_priority: Option<u64>,
+    pub(super) closing_side: Option<String>,
+}
+
+pub(super) type PendingQuoteCommit = (String, Option<String>, quote_refs::MessageQuoteEntry);
+
+impl HarnessController {
+    /// 校验 Ultra 边界、组装引用与跨项目 `@path` 提及，并捕获跨越后端调用所需的命名/权限/优先事项上下文。
+    pub(super) async fn prepare_authorized_dispatch_context(
+        &self,
+        action: &str,
+        payload: &mut Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<(AuthorizedPostContext, Option<PendingQuoteCommit>)> {
+        let context_thread_id = payload["threadId"]
+            .as_str()
+            .filter(|id| {
+                action == "thread"
+                    && !claude::Claude::owns_id(id)
+                    && !antigravity::Antigravity::owns_id(id)
+            })
+            .map(str::to_owned);
+        let codex_creation = matches!(action, "create" | "forkThread")
+            && payload["backend"] != "claude"
+            && payload["backend"] != "antigravity"
+            && !payload["instanceId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("claude:") || id.starts_with("antigravity:"))
+            && !payload["threadId"].as_str().is_some_and(|id| {
+                claude::Claude::owns_id(id) || antigravity::Antigravity::owns_id(id)
+            });
+        let creation_mode = codex_creation
+            .then(|| payload.get("permissionMode").cloned())
+            .flatten();
+        let creation_instance = payload["instanceId"]
+            .as_str()
+            .unwrap_or("codex:local")
+            .to_owned();
+        let codex_request = payload["backend"] != "claude"
+            && payload["backend"] != "antigravity"
+            && !creation_instance.starts_with("claude:")
+            && !creation_instance.starts_with("antigravity:")
+            && !payload["threadId"].as_str().is_some_and(|id| {
+                claude::Claude::owns_id(id) || antigravity::Antigravity::owns_id(id)
+            });
+        if codex_request
+            && payload["reasoningEffort"] == "ultra"
+            && !instance_settings::ultra_enabled(&self.state_dir, &creation_instance)?
+        {
+            return Err(
+                ApiError::new(409, "当前实例未开放 Ultra 思考深度，请先在设置中开启").into(),
+            );
+        }
+        let detail_id = (action == "thread")
+            .then(|| payload["threadId"].as_str().map(str::to_owned))
+            .flatten();
+        let pending_quote_commit = Box::pin(self.prepare_authorized_quotes_and_mentions(
+            action,
+            payload,
+            codex_request,
+            authorization,
+        ))
+        .await?;
+        let fork_source_thread = (action == "forkThread")
+            .then(|| payload["threadId"].as_str().map(str::to_owned))
+            .flatten();
+        let fork_turn_id = (action == "forkThread")
+            .then(|| {
+                payload["turnId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let naming_input = matches!(action, "create" | "send").then(|| {
+            json!({"threadId":payload["threadId"],"prompt":queue_input::naming_prompt(payload),
+                "clientUserMessageId":payload["clientUserMessageId"]})
+        });
+        if naming_input.is_some()
+            && let Some(id) = payload["threadId"].as_str().filter(|s| !s.is_empty())
+        {
+            self.conversation_naming
+                .remember_owner(id, &authorization.device.id);
+        }
+        if naming_input.is_some()
+            && (payload["backend"] == "antigravity"
+                || payload["instanceId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("antigravity:"))
+                || payload["threadId"]
+                    .as_str()
+                    .is_some_and(antigravity::Antigravity::owns_id))
+        {
+            // 只标记用户的普通输入；ACP 后续确认不能把自主目标续跑或历史编辑重放计入命名。
+            payload["_namingInput"] = json!(true);
+        }
+        let observed_priority =
+            (action == "sidebar").then(|| self.harness.recent_priority.revision());
+        // 临时侧边关闭即释放内容，和删除会话一样要清掉它的定时消息。
+        let closing_side = (action == "closeSideThread")
+            .then(|| payload["threadId"].as_str().map(str::to_owned))
+            .flatten();
+        Ok((
+            AuthorizedPostContext {
+                context_thread_id,
+                codex_creation,
+                creation_mode,
+                creation_instance,
+                codex_request,
+                detail_id,
+                fork_source_thread,
+                fork_turn_id,
+                naming_input,
+                observed_priority,
+                closing_side,
+            },
+            pending_quote_commit,
+        ))
+    }
+
+    /// 处理 `clearRecentPriority`：以服务端自身状态核对空闲/已读/异常/等待与侧边状态后再清除优先事项。
+    pub(super) async fn clear_recent_priority(
+        &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let clear_started = Instant::now();
+        let invalid = || ApiError::new(400, "待清除的优先事项标识无效");
+        let ids = payload["threadIds"]
+            .as_array()
+            .filter(|ids| !ids.is_empty() && ids.len() <= recent_priority::MAX_CLEAR_IDS)
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|id| notification_thread_id(id).ok_or_else(invalid))
+            .collect::<Result<std::collections::HashSet<_>, _>>()?;
+        let enabled_instances = parse_enabled_instance_ids(payload)?;
+        let priority = &self.harness.recent_priority;
+        let observed = priority.revision();
+        // 各端传的是点击时看到的候选会话；服务仍以自身状态为准，不信任页面报告的已读、空闲或归属。
+        // 仅核对 recent_priority::clearable 所需的空闲/已读/异常/等待与侧边状态，跳过无关的外部占用探测
+        // （如 WSL `wsl.exe python3` 与 Claude `holders`/`discover_in`），并在无 Codex 候选时跳过 Codex 侧栏查询。
+        let codex_enabled = enabled_instances
+            .as_ref()
+            .is_none_or(|enabled| enabled.iter().any(|id| id == "codex:local"));
+        let needs_codex = codex_enabled
+            && ids
+                .iter()
+                .any(|id| !claude::Claude::owns_id(id) && !antigravity::Antigravity::owns_id(id));
+        let codex_started = Instant::now();
+        let mut sidebar = if needs_codex {
+            let mut value = self
+                .call_codex_backend("sidebar", json!({}), authorization)
+                .await
+                .and_then(|value| native_result(value).map_err(Into::into))
+                .map_err(|error| {
+                    error
+                        .downcast_ref::<ApiError>()
+                        .cloned()
+                        .unwrap_or_else(|| ApiError::new(503, "无法核对会话状态，优先事项未清除"))
+                })?;
+            instances::annotate_codex(&mut value);
+            if let Some(enabled) = &enabled_instances {
+                instances::filter_sidebar(&mut value, enabled);
+            }
+            value
+        } else {
+            json!({
+                "ok": true,
+                "recent": [],
+                "pinnedThreads": [],
+                "sideThreadsComplete": true,
+                "sideThreadsError": null
+            })
+        };
+        let codex_check_ms = if needs_codex {
+            codex_started.elapsed().as_millis() as u64
+        } else {
+            0
+        };
+        let (claude_rows, antigravity_rows) = tokio::join!(
+            self.claude
+                .priority_clear_rows(enabled_instances.as_deref(), &ids),
+            self.antigravity
+                .priority_clear_rows(enabled_instances.as_deref(), &ids),
+        );
+        if let Some(recent) = sidebar["recent"].as_array_mut() {
+            recent.extend(claude_rows);
+            recent.extend(antigravity_rows);
+        }
+        if needs_codex {
+            self.hydrate_priority_unread_state(&mut sidebar, &ids, authorization)
+                .await;
+        }
+        let clear_result = authorization
+            .prepare_dispatch()
+            .await?
+            .commit(|| priority.clear_with_snapshot(&sidebar, &ids, observed));
+        let mut requested_sample = ids.iter().copied().take(32).collect::<Vec<_>>();
+        requested_sample.sort_unstable();
+        let duration_ms = clear_started.elapsed().as_millis() as u64;
+        match &clear_result {
+            Ok(outcome) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "remote_access.priority_clear",
+                    json!({
+                        "requestId":authorization.request_id,
+                        "deviceId":authorization.device.id,
+                        "requestedCount":ids.len(),
+                        "requestedIdsSample":requested_sample,
+                        "removed":outcome.removed,
+                        "observedRevision":observed,
+                        "currentRevision":outcome.revision,
+                        "usedCodexSidebar":needs_codex,
+                        "codexCheckMs":codex_check_ms,
+                        "durationMs":duration_ms,
+                        "sideThreadsComplete":sidebar["sideThreadsComplete"],
+                        "sideThreadsError":sidebar["sideThreadsError"],
+                        "outcome":"completed",
+                    }),
+                );
+            }
+            Err(error) => {
+                let message = error.to_string().chars().take(512).collect::<String>();
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "remote_access.priority_clear",
+                    json!({
+                        "requestId":authorization.request_id,
+                        "deviceId":authorization.device.id,
+                        "requestedCount":ids.len(),
+                        "requestedIdsSample":requested_sample,
+                        "observedRevision":observed,
+                        "currentRevision":priority.revision(),
+                        "usedCodexSidebar":needs_codex,
+                        "codexCheckMs":codex_check_ms,
+                        "durationMs":duration_ms,
+                        "sideThreadsComplete":sidebar["sideThreadsComplete"],
+                        "sideThreadsError":sidebar["sideThreadsError"],
+                        "outcome":"failed",
+                        "error":message,
+                    }),
+                );
+            }
+        }
+        let outcome = clear_result?;
+        if outcome.removed != 0 {
+            self.publish_event(json!({
+                "method": "remote/sidebarChanged",
+                "params": {
+                    "reason": "priority",
+                    "priorityRevision": outcome.revision,
+                    "priorityEpoch": outcome.epoch,
+                    "originDeviceId": authorization.device.id,
+                    "originRequestId": authorization.request_id,
+                }
+            }));
+        }
+        Ok(json!({
+            "ok": true,
+            "removed": outcome.removed,
+            "removedIds": outcome.removed_ids,
+            "recentPriorityIds": outcome.recent_priority_ids,
+            "priorityRevision": outcome.revision,
+            "priorityEpoch": outcome.epoch,
+        }))
+    }
+
+    /// 处理 `setPermissions`：校验子智能体/侧边边界、核对原会话身份后持久化会话级权限覆盖。
+    pub(super) async fn set_thread_permissions(
+        &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let id = payload["threadId"]
+            .as_str()
+            .filter(|id| notification_thread_id(&json!(id)).is_some())
+            .ok_or_else(|| ApiError::new(400, "会话 ID 无效"))?;
+        if claude::Claude::is_subagent_id(id) || antigravity::Antigravity::is_subagent_id(id) {
+            return Err(ApiError::new(403, "子智能体仅支持只读查看").into());
+        }
+        let is_claude = claude::Claude::owns_id(id);
+        let is_antigravity = antigravity::Antigravity::owns_id(id);
+        let _codex_serial = if !is_claude && !is_antigravity {
+            Some(self.harness.thread_lock(id).await.lock_owned().await)
+        } else {
+            None
+        };
+        if !is_claude && !is_antigravity {
+            self.harness.check_deletion_barrier(id).await?;
+        }
+        // 用户要求侧边继承主会话权限且没有独立切换入口；接口同样禁止保存侧边权限覆盖。
+        if self.harness.any_side(id).await || self.antigravity.is_side(id) {
+            return Err(ApiError::new(409, "侧边会话沿用创建时继承的主会话权限").into());
+        }
+        // 只确认原会话身份，不恢复执行；实例来自服务端会话，不能由客户端改投环境。
+        let context = self
+            .call_backend("workspaceContext", payload.clone(), authorization)
+            .await?;
+        let backend = if is_claude {
+            "claude"
+        } else if is_antigravity {
+            "antigravity"
+        } else {
+            "codex"
+        };
+        let instance = context["instanceId"].as_str().unwrap_or("codex:local");
+        let mode = permissions::validate_mode(backend, &payload["permissionMode"])?;
+        if backend == "claude" {
+            return self
+                .claude
+                .set_permissions(id, mode, authorization)
+                .await
+                .map_err(claude::api_error);
+        }
+        if backend == "antigravity" {
+            return self
+                .antigravity
+                .command_action(
+                    action::CommandAction::SetPermissions,
+                    &json!({"threadId":id,"permissionMode":mode}),
+                    authorization,
+                )
+                .await
+                .map_err(antigravity::api_error);
+        }
+        let revision = self
+            .permissions
+            .save(id, instance, mode, authorization)
+            .await?;
+        let result = json!({"ok":true,"threadId":id,"instanceId":instance,
+            "permissionMode":mode,"permissionRevision":revision,"appliesTo":"nextTurn"});
+        self.publish_event(json!({"method":"thread/settings/updated","params":result}));
+        Ok(result)
+    }
+
+    /// 注入会话级权限覆盖、校验 `sendMode` 与队列插入锚点，并按服务端规则重新解析 `permissionConfig`。
+    pub(super) async fn prepare_authorized_permissions_and_mode(
+        &self,
+        action: &str,
+        payload: &mut Value,
+    ) -> anyhow::Result<()> {
+        if matches!(
+            action,
+            "send"
+                | "retryTurn"
+                | "setGoal"
+                | "editMessage"
+                | "steerQueued"
+                | "createSideThread"
+                | "forkThread"
+        ) {
+            let _perm_stage = send_timing::stage("permissionLookupMs");
+            if let Some(selection) = match payload["threadId"].as_str() {
+                Some(id) if claude::Claude::owns_id(id) => {
+                    self.claude.permission_selection(id).await?
+                }
+                Some(id) if antigravity::Antigravity::owns_id(id) => None,
+                Some(id) => self.permissions.get(id).await,
+                None => None,
+            } {
+                if payload.get("instanceId").is_some_and(|instance| {
+                    instance.as_str() != Some(selection.instance_id.as_str())
+                }) {
+                    return Err(ApiError::new(409, "会话权限所属实例已变化").into());
+                }
+                // 用户要求会话选择只影响该会话；发送前带入覆盖，不改写实例全局配置。
+                payload["permissionMode"] = json!(selection.mode);
+            }
+        }
+        // OPT-003：在统一执行入口校验 sendMode 枚举与动作/互斥边界，确保内部调用与 HTTP 入口口径一致；
+        // 定时消息到期内部调用 send 不携带 sendMode，天然保持安全入队、绝不在执行中插队引导。
+        validate_send_mode_payload(action, payload)?;
+        validate_queue_insert_anchor_payload(action, payload)?;
+        if let Some(mode) = payload.get("permissionMode") {
+            let _perm_stage = send_timing::stage("permissionLookupMs");
+            let backend = if payload["backend"] == "claude"
+                || payload["instanceId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("claude:"))
+                || payload["threadId"]
+                    .as_str()
+                    .is_some_and(claude::Claude::owns_id)
+            {
+                "claude"
+            } else if payload["backend"] == "antigravity"
+                || payload["instanceId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("antigravity:"))
+                || payload["threadId"]
+                    .as_str()
+                    .is_some_and(antigravity::Antigravity::owns_id)
+            {
+                "antigravity"
+            } else {
+                "codex"
+            };
+            permissions::validate_mode(backend, mode)?;
+            // 覆盖值由服务器重新解析，不能信任客户端提供的任意批准策略或文件目录。
+            payload.as_object_mut().unwrap().remove("permissionConfig");
+            if backend == "codex"
+                && !matches!(action, "create" | "createSideThread")
+                && payload["permissionMode"] == "configured"
+            {
+                payload["permissionConfig"] = self.harness.configured_permissions().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 预处理引用组装、跨项目 `@path` 路径改写与 Codex 工作区行内 mention 提取。
+    pub(super) async fn prepare_authorized_quotes_and_mentions(
+        &self,
+        action: &str,
+        payload: &mut Value,
+        codex_request: bool,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Option<PendingQuoteCommit>> {
+        // OPT-011：前端分传纯提问 `prompt` + 结构化 `quotes`，由后端单一真源完成校验与「引用在前、提问在后」纯净 Markdown 组装，
+        // 同步生成隔离的默认标题与自动命名源文本；写前仅纯内存暂存旁路索引，确认接受后再经 blocking 池落盘。
+        // 全部辅助异步分支均通过 `Box::pin(...)` 在堆帧执行，避免内联叠加进 `call_authorized` 状态机撑爆 Windows 栈帧。
+        if codex_request
+            && action == "editMessage"
+            && let Some(tid) = payload["threadId"].as_str().filter(|s| !s.is_empty())
+            && let Some(prev_targets) =
+                Box::pin(self.prepare_edit_previous_quote_paths(tid, authorization)).await
+        {
+            payload["_previousQuoteWorkspacePaths"] = prev_targets;
+        }
+        let pending_quote_commit =
+            Box::pin(self.prepare_quote_submission(action, payload, codex_request, authorization))
+                .await?;
+        // 用户选择方案 A + 对齐 Codex App 跨项目单草稿：覆盖全部写入动作（create / send / editMessage / editQueued，排除 goalMode），
+        // 即使未携带 quotes 也要处理跨项目 `@path` 解析为受信任原项目真实绝对路径（三端通用），
+        // 并为 Codex 提取本机与跨项目行内 `@path` 写入 `_workspaceMentions`。
+        if pending_quote_commit.is_none()
+            && matches!(action, "create" | "send" | "editMessage" | "editQueued")
+            && payload["goalMode"] != true
+        {
+            let cross =
+                Box::pin(self.resolve_cross_project_paths(payload, &[], authorization)).await?;
+            if cross.has_display_paths() {
+                if let Some(raw_prompt) = payload["prompt"].as_str() {
+                    let rewritten = rewrite_cross_project_mentions_in_prompt(
+                        raw_prompt,
+                        payload,
+                        &cross,
+                        &mut [],
+                    )?;
+                    if rewritten != raw_prompt {
+                        payload["prompt"] = json!(rewritten);
+                    }
+                }
+            }
+            if codex_request {
+                Box::pin(self.resolve_codex_workspace_mentions(
+                    payload,
+                    None,
+                    Some(&cross),
+                    action == "editMessage",
+                    authorization,
+                ))
+                .await;
+            }
+        }
+        Ok(pending_quote_commit)
+    }
+
+    /// 后端返回错误时收敛旁路引用暂存：明确拒绝丢弃，已有会话结果未知时保守落盘。
+    pub(super) async fn finalize_quote_commit_on_error(
+        &self,
+        pending: PendingQuoteCommit,
+        error: &anyhow::Error,
+    ) {
+        let (pending_key, target_tid, entry) = pending;
+        // 仅明确拒绝（!outcome_unknown）或新建会话无已知 threadId 时丢弃暂存；
+        // 已有会话在“结果未知”（如传输断连/确认通道关闭）时须同 Ok(outcomeUnknown) 一样落盘，
+        // 防止实际已写入原生历史的消息永久丢失旁路引用索引。
+        let definite_reject = error
+            .downcast_ref::<ApiError>()
+            .is_some_and(|api_err| !api_err.outcome_unknown);
+        if !definite_reject && let Some(tid) = target_tid {
+            let quote_refs_commit = self.quote_refs.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                quote_refs_commit.commit_pending(&pending_key, &tid, entry);
+            })
+            .await;
+        } else {
+            self.quote_refs.discard_pending(&pending_key);
+        }
+    }
+
+    /// 后端返回 `Ok` 后收敛旁路引用暂存：确认接受或 `outcomeUnknown` 时落盘，否则丢弃。
+    pub(super) async fn finalize_quote_commit_on_ok(
+        &self,
+        pending: PendingQuoteCommit,
+        value: &Value,
+    ) {
+        let (pending_key, target_tid, entry) = pending;
+        let committed_tid = value["conversationId"]
+            .as_str()
+            .or_else(|| value["threadId"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(target_tid);
+        if (value["ok"] == true || value["outcomeUnknown"] == true)
+            && let Some(tid) = committed_tid
+        {
+            let quote_refs_commit = self.quote_refs.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                quote_refs_commit.commit_pending(&pending_key, &tid, entry);
+            })
+            .await;
+        } else {
+            self.quote_refs.discard_pending(&pending_key);
+        }
+    }
+
+    /// 后端调用成功后的统一后处理：分叉拷贝引用、清理定时消息、优先事项/定时消息标注、命名回调、模型过滤、权限落盘与上下文回填。
+    pub(super) async fn post_process_authorized_response(
+        &self,
+        action: &str,
+        ctx: AuthorizedPostContext,
+        mut value: Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        if action == "forkThread"
+            && value["ok"] == true
+            && let Some(source_id) = ctx.fork_source_thread.as_deref()
+            && let Some(new_id) = value["conversationId"]
+                .as_str()
+                .or_else(|| value["threadId"].as_str())
+                .filter(|s| !s.is_empty())
+        {
+            Box::pin(self.copy_forked_thread_quotes(
+                source_id,
+                new_id,
+                ctx.fork_turn_id.as_deref(),
+                &value,
+                authorization,
+            ))
+            .await;
+        }
+        let _post_accept_stage = send_timing::stage("postAcceptMs");
+        let removed_thread = if action == "deleteThread" && value["deleted"] == true {
+            value["threadId"].as_str().map(str::to_owned)
+        } else {
+            // 仅临时侧边关闭释放时清理定时消息；持久侧边仅关闭标签（historyRetained: true）时保留原定时消息。
+            ctx.closing_side
+                .filter(|_| value["ok"] == true && value["historyRetained"] != true)
+        };
+        if let Some(id) = removed_thread {
+            self.scheduled_messages.remove_thread(&id).await;
+            let quote_refs_rm = self.quote_refs.clone();
+            let id_rm = id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                quote_refs_rm.remove_thread(&id_rm);
+            })
+            .await;
+        }
+        let priority = &self.harness.recent_priority;
+        if let Some(observed) = ctx.observed_priority
+            && value["ok"] == true
+            && priority.annotate(&mut value, observed)
+        {
+            self.publish_event(
+                json!({"method":"remote/sidebarChanged","params":{"reason":"priority"}}),
+            );
+        }
+        // 定时消息属于 Harness 自有存储；在三类实例目录合并后统一补摘要，不改变原优先事项名单。
+        if action == "sidebar" && value["ok"] == true {
+            self.scheduled_messages.annotate_sidebar(&mut value).await;
+        }
+        if matches!(action, "thread" | "history" | "relatedThreads") && value["ok"] == true {
+            self.scheduled_messages
+                .annotate_response(action, &mut value)
+                .await;
+        }
+        // 没有首轮的主会话分支也应出现在所有端；仅浏览和恢复旧会话不产生创建回执。
+        if value["ok"] == true
+            && matches!(action, "create" | "forkThread")
+            && let Some(id) = value["conversationId"]
+                .as_str()
+                .or_else(|| value["threadId"].as_str())
+        {
+            priority.promote(id);
+            self.publish_event(
+                json!({"method":"remote/sidebarChanged","params":{"reason":"priority"}}),
+            );
+        }
+        if let Some(input) = ctx.naming_input {
+            self.conversation_naming
+                .accepted(action, &input, &value, &authorization.device.id);
+        }
+        if ctx.codex_request && action == "models" {
+            instance_settings::filter_models(
+                &mut value,
+                instance_settings::ultra_enabled(&self.state_dir, &ctx.creation_instance)?,
+            );
+            value = instance_settings::decorate_codex_model_visibility(
+                &self.state_dir,
+                &ctx.creation_instance,
+                value,
+            )?;
+        }
+        if let Some(mode) = ctx
+            .creation_mode
+            .or_else(|| ctx.codex_creation.then(|| value["permissionMode"].clone()))
+            .and_then(|mode| mode.as_str().map(str::to_owned))
+        {
+            if let Some(id) = value["conversationId"]
+                .as_str()
+                .or_else(|| value["threadId"].as_str())
+            {
+                if let Err(error) = self
+                    .permissions
+                    .save(id, &ctx.creation_instance, &mode, authorization)
+                    .await
+                {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "remote_access.permissions.persist_failed",
+                        json!({"threadId":id,"error":error.to_string()}),
+                    );
+                    value["permissionWarning"] = json!(
+                        "本轮已使用所选权限，但会话权限保存失败，请重新选择；不要重复发送消息"
+                    );
+                }
+            }
+        }
+        if let Some(id) = ctx.detail_id
+            && let Some(selection) = self.permissions.get(&id).await
+            && value["thread"].is_object()
+            && value["thread"]["serviceSide"] != true
+        {
+            value["thread"]["permissionMode"] = json!(selection.mode);
+            value["thread"]["permissionRevision"] = json!(selection.revision);
+        }
+        if let Some(thread_id) = ctx.context_thread_id
+            && context_usage::needs_usage(&value, &thread_id)
+        {
+            let value = Box::pin(self.fill_context_usage_missing(thread_id, value)).await;
+            authorization.check().await?;
+            return Ok(value);
+        }
+        Ok(value)
+    }
+}
