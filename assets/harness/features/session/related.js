@@ -4,6 +4,15 @@ import { isAndroidContainer } from "../../platform.js";
 import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $, element } from "../../ui/dom.js";
+import {
+  acquireWorkspaceInertLock,
+  clearMobileScreenRoutes,
+  enterMobileScreen,
+  exitMobileScreen,
+  hasTopModalOrPopup,
+  releaseWorkspaceInertLock,
+  trapMobileScreenTabFocus,
+} from "../../ui/mobile-screen.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
 import {
@@ -53,8 +62,13 @@ function finishSideCreationExit({ sync = true } = {}) {
   const exiting = sideCreationExitHandle;
   if (!exiting) return;
   sideCreationExitHandle = null;
-  clearTimeout(exiting.timer);
-  exiting.panel.remove();
+  if (typeof exiting.flush === "function") {
+    exiting.flush();
+  } else {
+    clearTimeout(exiting.timer);
+    exiting.panel?.remove?.();
+  }
+  if (exiting.lockOwner) releaseWorkspaceInertLock(exiting.lockOwner);
   if (sync) syncRelatedSessionLayout();
 }
 
@@ -633,15 +647,26 @@ export function showSideCreation(record, { recordHistory = true } = {}) {
   // 挂载等待页前先冲刷在途的关联退出动画与旧等待页退出句柄，防止与 relatedExitTransition 交叉锁死 workspace.inert。
   finishRelatedSessionExit();
   finishSideCreationExit({ sync: false });
-  setSideCreationView({ record, workspace, panel, status });
+  const lockOwner = Symbol("mobile-side-creation");
+  acquireWorkspaceInertLock(workspace, lockOwner, { exclude: [panel] });
+  const onKeyDown = event => {
+    if (event.key !== "Tab" || event.defaultPrevented || hasTopModalOrPopup()) return;
+    trapMobileScreenTabFocus(panel, event);
+  };
+  document.addEventListener?.("keydown", onKeyDown, true);
+  const detachKeyHandler = () => document.removeEventListener?.("keydown", onKeyDown, true);
+  setSideCreationView({ record, workspace, panel, status, lockOwner, detachKeyHandler });
   workspace.inert = true;
   document.body.append(panel);
-  panel.getBoundingClientRect();
-  panel.classList.add("session-tools-visible");
+  enterMobileScreen(panel, { animate: true });
   syncRelatedSessionLayout();
-  if (recordHistory) history.pushState({ ...(history.state || {}), [sideCreationHistoryKey]: {
+  if (recordHistory) {
+    const nextState = clearMobileScreenRoutes(history.state);
+    nextState[sideCreationHistoryKey] = {
       owner: relatedNavigationOwner, requestId: record.id
-    } }, "", location.href);
+    };
+    history.pushState(nextState, "", location.href);
+  }
   back.focus({ preventScroll: true });
 }
 function clearTerminalUnknownRelatedOperation(record) {
@@ -695,26 +720,35 @@ export function dismissSideCreation({ canceled = false, animate = false } = {}) 
     if (ownsRelatedOperation(view.record)) persistRelatedOperations();
   }
   if (view.dock) { view.dock.close(); updateComposer(); return; }
-  // 按工作区当前真实状态计算 inert，避免与退出动画或主导航切页交叉时回写过期快照把可见工作区永久锁死。
+  view.detachKeyHandler?.();
+  // 按工作区当前真实状态计算 inert，避免与退出动画或主导航切页交叉时回写过期快照把可见工作区永久锁死；
+  // 底层节点（含 .main-navigation 与 .conversation/.sidebar）在 220ms 退场结束前由引用计数锁继续保护。
   view.workspace.inert = view.workspace.hidden === true || Boolean(relatedExitTransition);
   finishSideCreationExit({ sync: false });
-  if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    view.panel.remove();
+  if (!animate) {
+    exitMobileScreen(view.panel, { animate: false, remove: true });
+    if (view.lockOwner) releaseWorkspaceInertLock(view.lockOwner);
     syncRelatedSessionLayout();
     updateComposer();
     return;
   }
-  view.panel.inert = true;
-  view.panel.classList.remove("session-tools-visible");
-  const handle = { panel: view.panel, timer: null };
-  sideCreationExitHandle = handle;
+  let handle = null;
+  let exitRecord = null;
   const finish = () => {
-    if (sideCreationExitHandle === handle) finishSideCreationExit({ sync: true });
+    if (sideCreationExitHandle === exitRecord) finishSideCreationExit({ sync: true });
   };
-  handle.timer = setTimeout(finish, 250);
-  view.panel.addEventListener("transitionend", event => {
-    if (event.target === view.panel && event.propertyName === "transform") finish();
+  handle = exitMobileScreen(view.panel, {
+    animate: true,
+    remove: true,
+    onFinish: finish,
   });
+  if (handle.active) {
+    exitRecord = { ...handle, lockOwner: view.lockOwner };
+    sideCreationExitHandle = exitRecord;
+  } else {
+    if (view.lockOwner) releaseWorkspaceInertLock(view.lockOwner);
+    syncRelatedSessionLayout();
+  }
   // 须在 sideCreationExitHandle 注册后再调用 updateComposer()，确保同步触发的 syncRelatedSessionLayout()
   // 在退场动画完成移除 panel 前继续维持 sessionMenu.setCovered(true) 冻结不变量。
   updateComposer();

@@ -1185,6 +1185,10 @@ test("PC 标签开关位于会话菜单右侧，展开空面板默认打开新�
 
 const taskViewSource = await readFile(new URL("../assets/harness/task-views.js", import.meta.url), "utf8");
 const buttonSource = await readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8");
+const mobileScreenSource = await readFile(new URL("../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8");
+const stripModuleSyntax = src => src
+  .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+  .replace(/^export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, "");
 const settleTask = () => new Promise(resolve => setImmediate(resolve));
 function taskHarness({ detail = true, mobile = false } = {}) {
   const timers = new Map(), listeners = new Map(), windowListeners = new Map(), copies = [], reads = [], stops = [];
@@ -1199,6 +1203,8 @@ function taskHarness({ detail = true, mobile = false } = {}) {
       this.clientHeight = 200; this.scrollHeight = 1000; this.scrollTop = this.scrollLeft = 0;
       this.classList = {
         contains: name => this.className.split(" ").includes(name),
+        add: (...names) => names.forEach(name => this.classList.toggle(name, true)),
+        remove: (...names) => names.forEach(name => this.classList.toggle(name, false)),
         toggle: (name, force) => { const names = new Set(this.className.split(" ").filter(Boolean));
           const active = force ?? !names.has(name); if (active) names.add(name); else names.delete(name);
           this.className = [...names].join(" "); return active; }
@@ -1219,6 +1225,8 @@ function taskHarness({ detail = true, mobile = false } = {}) {
     getAttribute(key) { return this.attributes.get(key) ?? null; }
     removeAttribute(key) { this.attributes.delete(key); }
     addEventListener(name, action) { this.events.set(name, action); }
+    removeEventListener(name, action) { if (this.events.get(name) === action) this.events.delete(name); }
+    getBoundingClientRect() { return { top: 0, left: 0, width: 390, height: 844 }; }
     focus() { document.activeElement = this; }
     emit(name, input = {}) { const event = { preventDefault() {}, ...input };
       if (name !== "click" || !this.disabled) this.events.get(name)?.(event); return event; }
@@ -1235,8 +1243,8 @@ function taskHarness({ detail = true, mobile = false } = {}) {
     setTimeout: (action, delay) => { const id = ++serial; timers.set(id, { action, delay }); return id; },
     clearTimeout: id => timers.delete(id)
   });
-  vm.runInContext([buttonSource, taskViewSource]
-    .map(src => src.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""))
+  vm.runInContext([buttonSource, mobileScreenSource, taskViewSource]
+    .map(stripModuleSyntax)
     .join("\n"), context);
   const host = node("main"), pending = new Map(), opened = [];
   const h = { host, timers, listeners, windowListeners, copies, reads, stops, opened, pending, document,
@@ -1452,14 +1460,25 @@ test("任务详情读取身份错配时禁用停止，未通知刷新前更换�
 });
 
 test("手机任务详情页头固定显示任务详情与返回，不带原生长名称，返回仅释放视图", async () => {
+  const flushExitTimers = h => {
+    for (const [id, entry] of [...h.timers.entries()]) {
+      if (entry.delay === 250) { h.timers.delete(id); entry.action(); }
+    }
+  };
   const h = taskHarness({ mobile: true }); h.row.name = "很长的原生命令".repeat(40); await h.start();
   const head = h.find("session-tools-heading"); assert.equal(head.children[0].textContent, "任务详情");
   assert.equal(head.children[1].textContent, "返回"); assert.equal(h.find("task-detail-name").textContent, h.row.name);
-  h.page.back(); assert.equal(h.host.children.length, 0); assert.equal(h.stops.length, 0);
+  h.page.back();
+  assert.equal(h.host.children[0]?.classList.contains("session-tools-visible"), false, "返回时应先移除 session-tools-visible 播放 220ms 退场动画");
+  flushExitTimers(h);
+  assert.equal(h.host.children.length, 0); assert.equal(h.stops.length, 0);
   assert.equal(h.listeners.size, 0); assert.equal(h.windowListeners.size, 0);
   const listH = taskHarness({ mobile: true, detail: false }); await listH.start();
   assert.equal(listH.find("session-tools-heading").children[0].textContent, "后台任务");
-  listH.page.back(); assert.equal(listH.host.children.length, 0);
+  listH.page.back();
+  assert.equal(listH.host.children[0]?.classList.contains("session-tools-visible"), false, "列表返回时应先移除 session-tools-visible 播放 220ms 退场动画");
+  flushExitTimers(listH);
+  assert.equal(listH.host.children.length, 0);
 });
 
 test("任务记录切回可见、只读态变化、失败恢复及增量轮询均原位复用按钮节点，避免 hover 高亮重复闪烁", async () => {
@@ -1725,7 +1744,7 @@ test("新标签页功能入口包在居中内容区中，样式限制卡片最�
       get textContent() { return this.text + this.children.map(c => c.textContent).join(""); } }),
     formatDateTime, formatDurationMs, formatResponsiveDateTimeParts,
   });
-  vm.runInContext(taskViewSource.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""), context);
+  vm.runInContext(stripModuleSyntax(taskViewSource), context);
   const launcher = context.mountTaskLauncher(host, () => ({ threadId: "t1", canCreateSide: true, taskScopeSupported: true, subagentsEnabled: true }), id => chosen.push(id));
   launcher.open();
   const section = host.children[0];
@@ -3320,7 +3339,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     },
     formatDurationMs,
   });
-  vm.runInContext(subagentViewSource.replace(/^import[\s\S]*?;\r?\n/gm, "").replace(/^export /gm, ""), sandbox);
+  vm.runInContext([mobileScreenSource, subagentViewSource].map(stripModuleSyntax).join("\n"), sandbox);
 
   // 1) 桌面列表：首读骨架 → 同时展示执行中与已完成 → 原位复用防闪烁 → 1 秒计时更新
   const host = new VNode("div", "host");
@@ -3719,13 +3738,13 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   sandbox.history.back = origBackForOverlayCheck;
   dockEl.hidden = false;
 
-  // 点击某子智能体进入详情：挂起时保留 z-index:200 列表页作为 170ms 入场底衬（置 inert + aria-hidden + 过渡类），
+  // 点击某子智能体进入详情：挂起时保留 z-index:200 列表页作为 220ms 入场底衬（置 inert + aria-hidden + 过渡类），
   // 待详情页 related-session-enter 动画结束后再真正隐藏，避免切换瞬间暴露主会话背景与常驻会话菜单；
   // 同时仅置覆盖标记为 false（notify: false），不抖动唤醒下层会话菜单。
   panel.findAll("subagent-list-row")[0].click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(mobile.isSuspended(), true);
-  assert.equal(panel.hidden, false, "详情页 170ms 滑入动画完成前，子代理列表须保持可见垫底，不得先隐藏露出下层主会话");
+  assert.equal(panel.hidden, false, "详情页 220ms 滑入动画完成前，子代理列表须保持可见垫底，不得先隐藏露出下层主会话");
   assert.equal(panel.inert, true, "挂起垫底期间子代理列表须立即置 inert 禁用交互");
   assert.equal(panel.getAttribute("aria-hidden"), "true");
   assert.equal(panel.classList.contains("subagents-mobile-suspended"), true);
@@ -3789,15 +3808,15 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   assert.equal(panel.hidden, false, "浏览器前进 H1 -> H2 在详情滑入完成前同样保留列表底衬");
   assert.equal(panel.inert, true);
   assert.equal(closedEvents.length, 0);
-  const forwardHideTimer = timeouts.filter(item => item.ms === 220).at(-1);
-  assert.ok(forwardHideTimer && !forwardHideTimer.cleared, "前进进入详情应注册 220ms 兜底隐藏定时器");
-  // 在 170ms 动画结束前快速返回 H1：应取消待隐藏定时器且后续超时不得误隐藏已恢复的列表
+  const forwardHideTimer = timeouts.filter(item => item.ms === 280).at(-1);
+  assert.ok(forwardHideTimer && !forwardHideTimer.cleared, "前进进入详情应注册 280ms 兜底隐藏定时器（对齐 220ms 入场）");
+  // 在 220ms 动画结束前快速返回 H1：应取消待隐藏定时器且后续超时不得误隐藏已恢复的列表
   sandbox.location.hash = "#thread=thread-a";
   ctxState.threadId = "thread-a";
   ctxState.relatedViewKind = "";
   (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({ state: historyStack[historyIdx].state }));
   assert.equal(mobile.isSuspended(), false);
-  assert.equal(forwardHideTimer.cleared, true, "快速返回列表时必须取消未触发的 220ms 隐藏定时器");
+  assert.equal(forwardHideTimer.cleared, true, "快速返回列表时必须取消未触发的 280ms 隐藏定时器");
   assert.equal(panel.hidden, false);
   assert.equal(panel.inert, false);
   assert.equal(panel.classList.contains("subagents-mobile-suspended"), false);
@@ -3894,8 +3913,13 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   );
   assert.match(
     source,
-    /hide\(\)\s*\{\s*projectFiles\?\.close\(\);[\s\S]*?else if \(pageExitTimer \|\| !panel\.hidden \|\| !detailPanel\.hidden\) finishPageExit\(\);/,
-    "mobile.hide() 须同步冲刷进行中的 250ms 变更页退出定时器"
+    /hide\(\)\s*\{\s*projectFiles\?\.close\(\);[\s\S]*?hideChangesImmediate\(\{\s*restoreFocus:\s*false\s*\}\);/,
+    "mobile.hide() 须同步冲刷进行中的变更页退出动画"
+  );
+  assert.match(
+    source,
+    /function hideChangesImmediate\([\s\S]*?detailExitHandle\?\.flush\?\.\(\);\s*pageExitHandle\?\.flush\?\.\(\);\s*finishPageExit\(\);/,
+    "hideChangesImmediate() 须同步冲刷进行中的变更页与详情页退出句柄"
   );
 });
 
@@ -4042,7 +4066,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     normalizeTaskRecord: x => x,
     notice() {},
   });
-  vm.runInContext(taskViewSource.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), taskCtx);
+  vm.runInContext([mobileScreenSource, taskViewSource].map(stripModuleSyntax).join("\n"), taskCtx);
   const mobileTask = taskCtx.mountMobileTaskView(workspace, {
     getContext: () => ({ threadId: "t-1", connected: true }),
     read: async () => ({ items: [] }),
@@ -4234,7 +4258,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     icon: () => makeNode("span", "ui-icon"),
     formatDurationMs: () => "0s",
   });
-  vm.runInContext(subagentViewsSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), subVm);
+  vm.runInContext([mobileScreenSource, subagentViewsSrc].map(stripModuleSyntax).join("\n"), subVm);
   let subCtx = { threadId: "parent-1", connected: true, subagentsEnabled: true };
   let openPromiseResolve = null;
   const subMobile = subVm.mountMobileSubagentsView(subWorkspace, {
@@ -4299,4 +4323,349 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     "缺失主会话退回欢迎页须定点清理、释放 sessionTools 上下文，且在 showWelcome 之后再 removeThread 避免复活");
   assert.match(relatedSrc, /const hasNestedToolRoute = Boolean\([\s\S]*?elvesFiles[\s\S]*?elvesTools[\s\S]*?elvesTaskView[\s\S]*?\);[\s\S]*?if \(!hasNestedToolRoute && historyView\?\.owner === relatedNavigationOwner/,
     "returnToParentSession 检测到 H3 工具覆盖路由时必须直返父会话，防止 relatedBackPending 永久死锁");
+});
+
+test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出动画、子代理列表退出动画、220ms 统一与工作区 inert 持有者锁防互踩", async () => {
+  const [subagentViewsSrc, styleSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/subagent-views.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+
+  // 1) 样式契约：关联会话、工具整页与手机设置页统一 220ms 滑入/滑出，PC 标签页容器继续关闭位移动画
+  assert.match(styleSrc, /\.workspace\.related-session-view>\.conversation\{[^}]*animation:related-session-enter \.22s ease-out/,
+    "手机端关联会话入场动效须统一为 220ms");
+  assert.match(styleSrc, /\.workspace\.related-session-view\.related-session-exiting>\.conversation\{[^}]*animation:related-session-exit \.22s ease-out forwards/,
+    "手机端关联会话退场动效须为 220ms");
+  assert.match(styleSrc, /\.session-tools-screen\{[^}]*transition:transform \.22s ease-out/,
+    "手机端工具整页过渡须为 220ms");
+  assert.match(styleSrc, /\.workspace-reader-view>\.session-tools-screen\{[^}]*transform:none;transition:none/,
+    "PC 右侧标签页容器不得受手机整页滑入滑出动效影响");
+
+  // 2) 构建共享 DOM 沙箱，验证工作区 inert 引用计数锁、后台任务双层滑入/滑出、子代理列表退出动画与中途被动冲刷
+  const makeNode = (tag, className = "", text = "") => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    let reflows = 0;
+    const el = {
+      tagName: tag.toUpperCase(),
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach(c => classes.add(c)); },
+      textContent: text,
+      dataset: {},
+      style: {},
+      children: [],
+      parent: null,
+      get parentElement() { return this.parent; },
+      hidden: false,
+      inert: false,
+      disabled: false,
+      tabIndex: 0,
+      get reflowCount() { return reflows; },
+      classList: {
+        add: (...names) => names.forEach(n => classes.add(n)),
+        remove: (...names) => names.forEach(n => classes.delete(n)),
+        toggle: (n, f) => { const on = f ?? !classes.has(n); if (on) classes.add(n); else classes.delete(n); return on; },
+        contains: n => classes.has(n),
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (!n) continue;
+          n.remove?.();
+          n.parent = this;
+          this.children.push(n);
+        }
+      },
+      replaceChildren(...nodes) {
+        for (const c of this.children) if (c.parent === this) c.parent = null;
+        this.children = [];
+        this.append(...nodes);
+      },
+      remove() {
+        if (!this.parent) return;
+        this.parent.children = this.parent.children.filter(c => c !== this);
+        this.parent = null;
+      },
+      getBoundingClientRect() { reflows += 1; return { top: 0, left: 0, width: 390, height: 844 }; },
+      getClientRects() { return this.hidden ? [] : [{ width: 40, height: 32 }]; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      focus() { doc.activeElement = this; },
+      contains(target) { for (let n = target; n; n = n.parent) if (n === this) return true; return false; },
+      closest(sel) {
+        const parts = String(sel || "").split(",").map(s => s.trim()).filter(Boolean);
+        for (let n = this; n; n = n.parent) {
+          for (const p of parts) {
+            if (p === "[hidden]" && n.hidden) return n;
+            if (p === "[inert]" && n.inert) return n;
+            if (p.startsWith(".") && n.classList.contains(p.slice(1))) return n;
+          }
+        }
+        return null;
+      },
+      querySelector(sel) {
+        if (sel === ":scope > .main-navigation") return this.children.find(c => c.classList.contains("main-navigation")) || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        const found = [];
+        const walk = cur => {
+          for (const c of cur.children) {
+            if (sel.includes("button") && c.tagName === "BUTTON" && !c.disabled) found.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return found;
+      },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      dispatch(type, event = { target: null }) {
+        const ev = { target: this, preventDefault() {}, stopPropagation() {}, ...event };
+        for (const fn of [...(listeners.get(type) || [])]) fn(ev);
+      },
+    };
+    return el;
+  };
+
+  const timers = [];
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const historyStack = [{ state: {} }];
+  let historyIdx = 0;
+  let reducedMotion = false;
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    createElement: tag => makeNode(tag),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener(type, fn, cap) { if (!docListeners.has(type)) docListeners.set(type, []); docListeners.get(type).push({ fn, cap: !!cap }); },
+    removeEventListener(type, fn) { if (docListeners.has(type)) docListeners.set(type, docListeners.get(type).filter(x => x.fn !== fn)); },
+  };
+  const win = {
+    addEventListener(type, fn, cap) { if (!winListeners.has(type)) winListeners.set(type, []); winListeners.get(type).push({ fn, cap: !!cap }); },
+    removeEventListener(type, fn) { if (winListeners.has(type)) winListeners.set(type, winListeners.get(type).filter(x => x.fn !== fn)); },
+  };
+  const history = {
+    get state() { return historyStack[historyIdx]?.state; },
+    pushState(state) { historyStack.splice(historyIdx + 1); historyStack.push({ state }); historyIdx = historyStack.length - 1; },
+    replaceState(state) { historyStack[historyIdx] = { state }; },
+    back() {
+      if (historyIdx <= 0) return;
+      historyIdx -= 1;
+      const ev = { state: historyStack[historyIdx].state };
+      for (const { fn } of [...(winListeners.get("popstate") || [])]) fn(ev);
+    },
+  };
+  const sandbox = vm.createContext({
+    AbortController,
+    WeakMap, WeakSet, Set, Map, Symbol, Promise, queueMicrotask,
+    crypto: { randomUUID: (() => { let n = 0; return () => `mobile-owner-${++n}`; })() },
+    location: { hash: "#thread=thread-a", href: "http://127.0.0.1/#thread=thread-a" },
+    history,
+    document: doc,
+    window: win,
+    matchMedia: () => ({ matches: reducedMotion }),
+    setTimeout(fn, ms) { const entry = { fn, ms, cleared: false }; timers.push(entry); return entry; },
+    clearTimeout(entry) { if (entry) entry.cleared = true; },
+    setInterval: () => 0,
+    clearInterval() {},
+    element: (tag, cls, text = "") => makeNode(tag, cls, text),
+    button: (text, label, onClick, cls) => {
+      const btn = makeNode("button", cls, text);
+      if (onClick) btn.addEventListener("click", onClick);
+      return btn;
+    },
+    createButton: ({ label, className, onClick }) => {
+      const btn = makeNode("button", className, label);
+      if (onClick) btn.addEventListener("click", onClick);
+      return btn;
+    },
+    setButtonLabel: (btn, label) => { if (btn) btn.textContent = label; },
+    setButtonLoading: () => {},
+    icon: () => makeNode("span", "ui-icon"),
+    copyText: async () => {},
+    formatDateTime: () => "2026-12-09 18:00",
+    formatDurationMs: () => "2s",
+    formatResponsiveDateTimeParts: () => ({ full: "2026-12-09 18:00", short: "18:00" }),
+    notice() {},
+  });
+  vm.runInContext([mobileScreenSource, taskViewSource, subagentViewsSrc].map(stripModuleSyntax).join("\n"), sandbox);
+
+  const shell = makeNode("div", "remote-shell");
+  const mainNav = makeNode("nav", "main-navigation");
+  const workspace = makeNode("div", "workspace");
+  const conv = makeNode("main", "conversation");
+  const reader = makeNode("aside", "workspace-reader");
+  reader.inert = true;
+  workspace.append(conv, reader);
+  shell.append(mainNav, workspace);
+
+  // 2a) 工作区 inert 引用计数锁：A/B 交错持有期间，A 释放不得解锁底层工作区，直到最后一个持有者 B 释放
+  const lockA = Symbol("A"), lockB = Symbol("B");
+  sandbox.acquireWorkspaceInertLock(workspace, lockA);
+  assert.equal(conv.inert, true);
+  assert.equal(mainNav.inert, true);
+  reader.inert = false;
+  sandbox.acquireWorkspaceInertLock(workspace, lockB);
+  sandbox.releaseWorkspaceInertLock(lockA);
+  assert.equal(conv.inert, true, "尚有其他手机整页持有锁时，前一个整页释放不得解锁底层主会话");
+  assert.equal(mainNav.inert, true);
+  sandbox.releaseWorkspaceInertLock(lockB);
+  assert.equal(conv.inert, false);
+  assert.equal(mainNav.inert, false);
+  assert.equal(reader.inert, false, "统一 inert 锁绝不得改动或回写 .workspace-reader");
+
+  // 2b) 后台任务手机端：列表进入动画（先回流再加 session-tools-visible）→ 详情二级独立整页滑入 → 详情滑出露出原列表 → 列表滑出退出主会话
+  const taskOverlays = [];
+  const taskCloses = [];
+  const mobileTasks = sandbox.mountMobileTaskView(workspace, {
+    getContext: () => ({ threadId: "thread-a", connected: true }),
+    read: async ({ taskId } = {}) => taskId
+      ? { ok: true, threadId: "thread-a", taskId, task: { id: taskId, name: "任务一", status: "completed" } }
+      : { ok: true, threadId: "thread-a", records: [{ id: "task-1", name: "任务一", status: "completed" }] },
+    onOverlayChange: active => taskOverlays.push(active),
+    onClose: detail => taskCloses.push(detail),
+  });
+  mobileTasks.open({ kind: "records" });
+  const listPanel = workspace.children.find(n => n.classList.contains("task-mobile"));
+  assert.ok(listPanel, "打开后台任务列表应挂载独立 .task-mobile 整页");
+  assert.equal(listPanel.reflowCount >= 1, true, "后台任务进入前必须强制回流以触发 220ms 滑入动画");
+  assert.equal(listPanel.classList.contains("session-tools-visible"), true);
+  assert.equal(conv.inert, true);
+
+  // 打开任务详情（二级独立屏滑入，底层列表保留且 inert=true）
+  mobileTasks.open({ kind: "task", taskId: "task-1", title: "任务一" });
+  const detailPanel = workspace.children.find(n => n.classList.contains("task-mobile-detail"));
+  assert.ok(detailPanel, "进入任务详情应挂载第二层独立 .task-mobile-detail 整页");
+  assert.notStrictEqual(detailPanel, listPanel);
+  assert.equal(detailPanel.reflowCount >= 1, true, "二级任务详情进入前须回流触发 220ms 滑入动画");
+  assert.equal(detailPanel.classList.contains("session-tools-visible"), true);
+  assert.equal(listPanel.inert, true, "二级任务详情覆盖期间底层列表应保持挂起不可交互并保留 DOM");
+
+  // 从任务详情返回列表：详情屏先播退场动画（去 session-tools-visible、尚未移除），底层列表立刻恢复可交互
+  mobileTasks.back();
+  assert.equal(detailPanel.classList.contains("session-tools-visible"), false, "详情返回列表时应移除 session-tools-visible 触发 220ms 滑出动画");
+  assert.equal(detailPanel.parent, workspace, "详情退场动画未结束前面板应留在 DOM 播放滑出");
+  assert.equal(listPanel.inert, false, "返回列表时底层列表应恢复可交互且不重建节点");
+  detailPanel.dispatch("transitionend", { target: detailPanel, propertyName: "transform" });
+  assert.equal(detailPanel.parent, null, "详情退场动画结束后应移除详情 DOM");
+
+  // 从后台任务列表返回主会话：列表屏先播退场动画，结束后才移除 DOM、解锁底层工作区并触发 onClose(restoreFocus: true)
+  mobileTasks.back();
+  assert.equal(mobileTasks.isClosing(), true, "后台任务列表退回主会话期间应标记 closing");
+  assert.equal(listPanel.classList.contains("session-tools-visible"), false, "后台任务列表退出时须移除 session-tools-visible 播放 220ms 滑出动画");
+  assert.equal(listPanel.inert, true);
+  assert.equal(listPanel.parent, workspace, "退场动画结束前列表面板不得瞬时移除");
+  assert.equal(conv.inert, true, "退场动画结束前底层主会话应保持锁态");
+  assert.equal(taskCloses.length, 0);
+  listPanel.dispatch("transitionend", { target: listPanel, propertyName: "transform" });
+  assert.equal(listPanel.parent, null, "后台任务退场动画结束后应移除 DOM");
+  assert.equal(conv.inert, false, "后台任务退场动画结束后应释放底层工作区 inert");
+  assert.deepEqual(taskOverlays, [true, false]);
+  assert.equal(taskCloses[0]?.restoreFocus, true);
+
+  // 2c) 子代理列表手机端：退回主会话播放 220ms 退出动画，动画完成后再移除 DOM 与释放 inert；退场中途被动 dispose() 立即同步冲刷
+  const subOverlays = [];
+  const subCloses = [];
+  const subPayload = { ok: true, threadId: "thread-a", subagents: [], completedSubagents: [], completedSubagentCount: 0, subagentsComplete: true };
+  const mobileSub = sandbox.mountMobileSubagentsView(workspace, {
+    getContext: () => ({ threadId: "thread-a", connected: true, subagentsEnabled: true }),
+    read: async () => subPayload,
+    getCachedSnapshot: () => ({ data: subPayload, loadedAtMs: Date.now() }),
+    renderSubagentIcon: () => makeNode("span", "subagent-icon"),
+    onOverlayChange: active => subOverlays.push(active),
+    onClose: detail => subCloses.push(detail),
+  });
+  const subPanel = workspace.children.find(n => n.classList.contains("subagents-mobile"));
+  assert.ok(subPanel);
+  assert.equal(subPanel.reflowCount >= 1, true);
+  assert.equal(subPanel.classList.contains("session-tools-visible"), true);
+  assert.equal(conv.inert, true);
+
+  // 主动返回主会话：触发 220ms 滑出动画而非瞬间消失
+  mobileSub.back();
+  assert.equal(mobileSub.isClosing(), true);
+  assert.equal(subPanel.classList.contains("session-tools-visible"), false, "子代理列表退出主会话时须移除 session-tools-visible 播放 220ms 滑出动画");
+  assert.equal(subPanel.inert, true);
+  assert.equal(subPanel.parent, workspace, "子代理列表退场动画完成前不得瞬时移除 DOM");
+  assert.equal(conv.inert, true, "子代理列表退场动画完成前应保持底层锁定防止闪烁或误点");
+  assert.equal(subCloses.length, 0);
+  subPanel.dispatch("transitionend", { target: subPanel, propertyName: "transform" });
+  assert.equal(subPanel.parent, null, "子代理列表退场动画结束后应移除 DOM");
+  assert.equal(conv.inert, false);
+  assert.deepEqual(subOverlays, [true, false]);
+  assert.equal(subCloses[0]?.restoreFocus, true);
+
+  // 子代理列表退场中途被被动 dispose()（如切会话/打开其他整页/拉宽桌面）：必须同步冲刷退场、不恢复旧按钮焦点
+  const subCloses2 = [];
+  const mobileSub2 = sandbox.mountMobileSubagentsView(workspace, {
+    getContext: () => ({ threadId: "thread-a", connected: true, subagentsEnabled: true }),
+    read: async () => subPayload,
+    getCachedSnapshot: () => ({ data: subPayload, loadedAtMs: Date.now() }),
+    renderSubagentIcon: () => makeNode("span", "subagent-icon"),
+    onClose: detail => subCloses2.push(detail),
+  });
+  const subPanel2 = workspace.children.find(n => n.classList.contains("subagents-mobile"));
+  mobileSub2.back();
+  assert.equal(mobileSub2.isClosing(), true);
+  assert.equal(subPanel2.parent, workspace);
+  mobileSub2.dispose();
+  assert.equal(subPanel2.parent, null, "退场中途被动 dispose 必须立即同步冲刷并移除 DOM");
+  assert.equal(conv.inert, false);
+  assert.equal(subCloses2.length, 1);
+  assert.equal(subCloses2[0]?.restoreFocus, false, "退场中途被动打断不得把焦点抢回旧按钮");
+
+  // 2d) R1 回归：transitioncancel 不得掐断刚启动的退场动画；afterFinish 可安全挂载在途退场；后台任务 backPending 防连点与前进重建详情
+  const cancelScreen = makeNode("section", "session-tools-screen session-tools-visible");
+  workspace.append(cancelScreen);
+  let cancelFinished = 0;
+  let afterFinishCalled = 0;
+  const cancelHandle = sandbox.exitMobileScreen(cancelScreen, {
+    animate: true,
+    remove: false,
+    onFinish: () => { cancelFinished += 1; },
+  });
+  cancelHandle.afterFinish(() => { afterFinishCalled += 1; });
+  cancelScreen.dispatch("transitioncancel", { target: cancelScreen, propertyName: "transform" });
+  assert.equal(cancelFinished, 0, "旧入场过渡被反向打断派发的 transitioncancel 不得提前掐断退场动画");
+  assert.equal(cancelScreen.hidden, false);
+  cancelScreen.dispatch("transitionend", { target: cancelScreen, propertyName: "transform" });
+  assert.equal(cancelFinished, 1);
+  assert.equal(afterFinishCalled, 1, "afterFinish 应在退场真正结束时触发");
+  assert.equal(cancelScreen.hidden, true);
+  cancelScreen.remove();
+
+  // 后台任务异步 history.back() 期间连点返回/Esc 不得二次触发 history.back()，且浏览器前进回已关闭详情可重建详情层
+  let asyncTaskBackCalls = 0;
+  const origHistoryBack = history.back;
+  history.back = () => { asyncTaskBackCalls += 1; };
+  const mobileTasks2 = sandbox.mountMobileTaskView(workspace, {
+    getContext: () => ({ threadId: "thread-a", connected: true }),
+    read: async ({ taskId } = {}) => taskId
+      ? { ok: true, threadId: "thread-a", taskId, task: { id: taskId, name: "任务二", status: "completed" } }
+      : { ok: true, threadId: "thread-a", records: [{ id: "task-2", name: "任务二", status: "completed" }] },
+  });
+  mobileTasks2.open({ kind: "records" });
+  mobileTasks2.open({ kind: "task", taskId: "task-2", title: "任务二" });
+  const detailRouteState = { ...history.state };
+  mobileTasks2.back();
+  mobileTasks2.back();
+  for (const { fn } of docListeners.get("keydown") || []) {
+    fn({ key: "Escape", defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+  }
+  assert.equal(asyncTaskBackCalls, 1, "异步 popstate 到达前连点返回/Esc 不得触发多次 history.back()");
+  history.back = origHistoryBack;
+  // 模拟返回到列表（depth: 1）后再浏览器前进回详情（depth: 2）
+  historyIdx -= 1;
+  for (const { fn } of [...(winListeners.get("popstate") || [])]) fn({ state: historyStack[historyIdx].state });
+  assert.equal(workspace.children.filter(n => n.classList.contains("task-mobile-detail")).length, 1);
+  workspace.children.find(n => n.classList.contains("task-mobile-detail")).dispatch("transitionend", { propertyName: "transform" });
+  assert.equal(workspace.children.filter(n => n.classList.contains("task-mobile-detail")).length, 0);
+  historyIdx += 1;
+  for (const { fn } of [...(winListeners.get("popstate") || [])]) fn({ state: detailRouteState });
+  assert.equal(workspace.children.filter(n => n.classList.contains("task-mobile-detail")).length, 1, "浏览器前进回到任务详情路由时应重建详情层");
+  mobileTasks2.dispose();
 });

@@ -1363,6 +1363,21 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     if (!Object.hasOwn(context, "activePaneBackend") && !declaredInCode("activePaneBackend") && /\bactivePaneBackend\b/.test(code)) {
       context.activePaneBackend = () => (typeof context.activeBackend === "function" ? context.activeBackend() : "codex");
     }
+    if (
+      !declaredInCode("MOBILE_SCREEN_DURATION_MS")
+      && /\b(?:MOBILE_SCREEN_DURATION_MS|MOBILE_SCREEN_FALLBACK_MS|MOBILE_SCREEN_ENTER_FALLBACK_MS|MOBILE_SCREEN_VISIBLE_CLASS|MOBILE_SCREEN_ROUTE_KEYS|prefersReducedMotion|clearMobileScreenRoutes|stripRelatedReturnToParent|acquireWorkspaceInertLock|releaseWorkspaceInertLock|enterMobileScreen|exitMobileScreen|cancelMobileScreenExit|hasTopModalOrPopup|restoreMobileScreenFocus|trapMobileScreenTabFocus)\b/.test(code)
+    ) {
+      const mobileScreenBody = moduleText("ui/mobile-screen.js")
+        .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+        .replace(/^export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, "");
+      const exported = runInContext(
+        `(() => {\n${mobileScreenBody}\nreturn { MOBILE_SCREEN_DURATION_MS, MOBILE_SCREEN_FALLBACK_MS, MOBILE_SCREEN_ENTER_FALLBACK_MS, MOBILE_SCREEN_VISIBLE_CLASS, MOBILE_SCREEN_ROUTE_KEYS, prefersReducedMotion, clearMobileScreenRoutes, stripRelatedReturnToParent, acquireWorkspaceInertLock, releaseWorkspaceInertLock, enterMobileScreen, exitMobileScreen, cancelMobileScreenExit, hasTopModalOrPopup, restoreMobileScreenFocus, trapMobileScreenTabFocus };\n})()`,
+        context
+      );
+      for (const [key, value] of Object.entries(exported)) {
+        if (!Object.hasOwn(context, key) && !declaredInCode(key)) context[key] = value;
+      }
+    }
     if (!Object.hasOwn(context, "finishSideCreationExit") && !declaredInCode("finishSideCreationExit") && /\bfinishSideCreationExit\b/.test(code)) {
       if (!Object.hasOwn(context, "sideCreationExitHandle") && !declaredInCode("sideCreationExitHandle")) context.sideCreationExitHandle = null;
       context.finishSideCreationExit = runInContext(

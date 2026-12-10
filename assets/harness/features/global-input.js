@@ -171,7 +171,7 @@ export function installBackNavigationHandlers() {
     if (sideCreationView && !document.querySelector("dialog[open]")) {
       event.preventDefault(); requestSideCreationBack(); return;
     }
-    // 挂起垫底中的移动端子智能体列表（inert / .subagents-mobile-suspended）仅作 170ms 入场底衬，不得拦截子代理详情原生返回键。
+    // 挂起垫底中的移动端子智能体列表（inert / .subagents-mobile-suspended）仅作 220ms 入场底衬，不得拦截子代理详情原生返回键。
     if (relatedSessionView && !document.querySelector("dialog[open], .session-tools-screen.session-tools-visible:not([inert]):not(.subagents-mobile-suspended)")) {
       event.preventDefault();
       void returnToParentSession().catch(error => notice(error.message, true));

@@ -5,6 +5,18 @@ import { createButton } from "./ui/button.js";
 import { createSearchInput } from "./ui/input.js";
 import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { activePopup, cancelPendingPopup, closePopup, pendingPopup } from "./ui/popup.js";
+import {
+  acquireWorkspaceInertLock,
+  cancelMobileScreenExit,
+  clearMobileScreenRoutes,
+  enterMobileScreen,
+  exitMobileScreen,
+  hasTopModalOrPopup,
+  releaseWorkspaceInertLock,
+  restoreMobileScreenFocus,
+  stripRelatedReturnToParent,
+  trapMobileScreenTabFocus,
+} from "./ui/mobile-screen.js";
 import { validFileWindow, renderTextWindow, virtualSource, validResource, mountFileMedia,
   validFormat, formatNav, mountPicture, renderArchive, renderUnavailableFile } from "./file-preview.js";
 
@@ -685,8 +697,18 @@ export function mountSessionFiles({
   embedded = null, isAvailable = () => true, request = requestRemote
 }) {
   const historyKey = "elvesFiles";
+  const lockOwner = Symbol("mobile-files-view");
   let navigationOwner = Math.random().toString(36).slice(2);
-  const screens = [], controllers = new Set(), inertState = new Map();
+  const screens = [], controllers = new Set();
+  const screenExitHandles = new Map();
+  let inertLocked = false, backPending = false;
+  const resetBackPending = () => {
+    backPending = false;
+    for (const screen of screens) {
+      const btn = screen.querySelector?.(".session-tools-back");
+      if (btn) btn.disabled = false;
+    }
+  };
   const responses = new Map(), views = new Map();
   const pendingDirectories = new Map();
   let disposed = false, contextKey = "", authorizationKey = "", target = null, route = null, overlayActive = false;
@@ -703,7 +725,7 @@ export function mountSessionFiles({
     activePressCleanups.clear();
   };
   let expanded = new Set(), searchMatches = null, searchEpoch = 0, searchController = null, searchTimer = null;
-  let sourceMode = false, wrap = false, richView = {}, returnView = null, exitTimer = null, pendingRestoreFocus = true;
+  let sourceMode = false, wrap = false, richView = {}, returnView = null, pendingRestoreFocus = true;
   let releasePreview = null;
   const createScreen = (id, title) => {
     const screen = node("section", "session-tools-screen session-files-screen");
@@ -979,42 +1001,53 @@ export function mountSessionFiles({
       throw error;
     } finally { clearTimeout(timer); controllers.delete(controller); }
   }
+  function cancelAllScreenExits() {
+    for (const handle of screenExitHandles.values()) handle.cancel();
+    screenExitHandles.clear();
+  }
   function prepare(next, recordHistory) {
     // 切换列表或另一文件前先关闭当前预览弹窗，确保非嵌入式模式切页/后退时先回写最新播放进度再保存视图。
-    updateContext(); beforeOpen?.(); if (!embedded) beforeShow?.(); releasePreview?.closePreview?.(); saveView(); clearTimeout(exitTimer);
+    updateContext(); beforeOpen?.(); if (!embedded) beforeShow?.(); releasePreview?.closePreview?.(); saveView();
+    resetBackPending();
+    cancelAllScreenExits();
     if (!route) {
       const messages = workspace.querySelector("#messages");
       returnView = { messages, scroll: messages?.scrollTop || 0, key: contextKey };
     }
     route = next;
     if (!embedded) {
-      const lockTargets = [...workspace.querySelectorAll(":scope > .conversation, :scope > .sidebar")];
-      const mainNav = workspace.parentElement?.querySelector?.(":scope > .main-navigation");
-      if (mainNav) lockTargets.push(mainNav);
-      for (const element of lockTargets) {
-        if (!inertState.has(element)) inertState.set(element, element.inert);
-        element.inert = true;
-      }
+      inertLocked = true;
+      acquireWorkspaceInertLock(workspace, lockOwner, { exclude: screens });
     }
     pendingRestoreFocus = true;
     setOverlay(true);
     if (recordHistory && !embedded) {
-      const state = { ...(history.state || {}) };
-      delete state.elvesTools;
-      delete state.elvesTaskView;
-      delete state.elvesSubagentsView;
+      const state = clearMobileScreenRoutes(history.state);
       state[historyKey] = { owner: navigationOwner, context: contextKey, ...next };
       history.pushState(state, "", location.href);
     }
   }
   function show(screen) {
-    screen.hidden = false; screen.inert = false;
-    screen.getBoundingClientRect(); screen.classList.add("session-tools-visible");
+    screenExitHandles.get(screen)?.cancel?.();
+    screenExitHandles.delete(screen);
+    enterMobileScreen(screen, { animate: !embedded });
     if (!embedded) screen.querySelector(".session-tools-back").focus({ preventScroll: true });
   }
-  function hide(screen) {
+  function hide(screen, { animate = !embedded, onFinish = null } = {}) {
     if (screen === content.screen) { releasePreview?.(); releasePreview=null; releaseMermaidBlocks(body); }
-    screen.inert = true; screen.classList.remove("session-tools-visible");
+    screenExitHandles.get(screen)?.cancel?.();
+    let handle = null;
+    handle = exitMobileScreen(screen, {
+      animate: !embedded && animate,
+      remove: false,
+      onFinish: finishedHandle => {
+        if (screenExitHandles.get(screen) === finishedHandle) screenExitHandles.delete(screen);
+        onFinish?.(finishedHandle);
+      },
+    });
+    if (handle.active) screenExitHandles.set(screen, handle);
+    else screenExitHandles.delete(screen);
+    return handle;
   }
   async function openDirectory(path = "", { recordHistory = true } = {}) {
     if (disposed) return;
@@ -1650,55 +1683,96 @@ export function mountSessionFiles({
   function finishExit({ restoreFocus = pendingRestoreFocus } = {}) {
     if (route || disposed) return;
     const returning = !!returnView;
+    cancelAllScreenExits();
     for (const { screen } of [listing, content]) screen.hidden = true;
-    for (const [element, previous] of inertState) element.inert = previous;
-    inertState.clear();
+    if (inertLocked) {
+      inertLocked = false;
+      releaseWorkspaceInertLock(lockOwner);
+    }
     setOverlay(false);
+    resetBackPending();
     if (returnView?.key === contextKey && returnView.messages?.isConnected) returnView.messages.scrollTop = returnView.scroll;
     returnView = null;
-    if (!embedded && returning && restoreFocus && isAvailable() && trigger?.isConnected) trigger.focus({ preventScroll: true });
+    if (!embedded && returning && restoreFocus && isAvailable()) restoreMobileScreenFocus(trigger, workspace);
   }
   function clearCurrentFileRoute() {
     if (embedded || history.state?.[historyKey]?.owner !== navigationOwner) return;
-    const state = { ...history.state };
+    const state = stripRelatedReturnToParent({ ...history.state });
     delete state[historyKey];
-    if (state.elvesRelatedSession && typeof state.elvesRelatedSession === "object") {
-      const { returnToParent: _drop, ...rest } = state.elvesRelatedSession;
-      state.elvesRelatedSession = rest;
-    }
     try { history.replaceState(state, "", location.href); } catch {}
   }
   function hideAll(immediate = false, { restoreFocus = !immediate } = {}) {
     // 先关闭预览弹窗触发 onStop 回写最新媒体进度，再保存视图状态，避免丢失弹窗内观看进度。
     closeOwnedFilePopup();
+    resetBackPending();
     releasePreview?.closePreview?.(); saveView(); cancelSearch(); clearActiveLongPresses(); route = null; ++fileEpoch; ++listEpoch;
     fileController?.abort(); listController?.abort();
-    for (const screen of screens) hide(screen);
-    clearTimeout(exitTimer);
     pendingRestoreFocus = restoreFocus;
-    if (immediate) {
+    if (immediate || embedded) {
+      cancelAllScreenExits();
+      for (const screen of screens) hide(screen, { animate: false });
       clearCurrentFileRoute();
       finishExit({ restoreFocus });
-    } else exitTimer = setTimeout(() => finishExit({ restoreFocus }), 250);
+      return;
+    }
+    let remaining = 0;
+    const onScreenExited = () => {
+      remaining -= 1;
+      if (remaining <= 0) finishExit({ restoreFocus });
+    };
+    const activeHandles = [];
+    for (const screen of screens) {
+      // 若子屏（如刚从文件详情返回列表的 content.screen）已在 220ms 滑出退场中，不中断其动画以免闪烁消失，
+      // 直接挂载完成回调等待全部在途退场收尾后再释放底层 inert。
+      const existing = screenExitHandles.get(screen);
+      if (existing?.active) {
+        remaining += 1;
+        activeHandles.push(existing);
+        existing.afterFinish(onScreenExited);
+        continue;
+      }
+      const handle = hide(screen, {
+        animate: true,
+        onFinish: finishedHandle => {
+          if (finishedHandle?.active) onScreenExited();
+        },
+      });
+      if (handle.active) {
+        remaining += 1;
+        activeHandles.push(handle);
+      }
+    }
+    if (activeHandles.length === 0) finishExit({ restoreFocus });
   }
   function back() {
-    if (!route || disposed) return;
+    if (!route || disposed || backPending) return;
     if (embedded) { embedded.onClose(); return; }
     const preview = document.querySelector("#image-preview-dialog[open], #video-preview-dialog[open]");
     if (preview) { preview.close(); return; }
     saveView();
-    if (history.state?.[historyKey]?.owner === navigationOwner) history.back();
-    else hideAll();
+    if (history.state?.[historyKey]?.owner === navigationOwner) {
+      // 同步防重入锁：异步 popstate 未到达前阻止快速连点返回/连按 Esc 多次 history.back() 穿透主会话。
+      backPending = true;
+      const activeScreen = route.kind === "file" ? content.screen : listing.screen;
+      const btn = activeScreen.querySelector?.(".session-tools-back");
+      if (btn) btn.disabled = true;
+      try {
+        history.back();
+      } catch {
+        resetBackPending();
+      }
+    } else hideAll();
   }
   function pop(event) {
     if (embedded || !isAvailable()) return;
+    resetBackPending();
     const next = event.state?.[historyKey];
     if (next?.owner !== navigationOwner || next.context !== contextKey) { if (route) hideAll(); return; }
     if (next.kind === "file") void openFile(next.path, next.line, { recordHistory: false });
     else if (next.kind === "list") void openDirectory(next.path, { recordHistory: false });
   }
   function key(event) {
-    if (!route || disposed || embedded || !isAvailable() || event.isComposing || document.querySelector("dialog[open]")) return;
+    if (!route || disposed || embedded || !isAvailable() || backPending || event.isComposing || document.querySelector("dialog[open]")) return;
     if (event.key === "Escape") {
       if (typeof activePopup !== "undefined" && activePopup) return;
       // OPT-011：划词浮动条、移动端选区条或活跃引用预览浮层打开时，礼让全局 Esc 仲裁先关闭浮层，不直接退出文件全屏页（均排除 120ms .is-closing 淡出态防吞键）。
@@ -1709,19 +1783,13 @@ export function mountSessionFiles({
       event.preventDefault(); event.stopImmediatePropagation(); back();
     }
     if (event.key === "Tab") {
+      if ((typeof activePopup !== "undefined" && activePopup) || hasTopModalOrPopup()) return;
       const screen = route.kind === "file" ? content.screen : listing.screen;
-      const controls = [...screen.querySelectorAll("button:not(:disabled),input,[tabindex='0'],a[href]")]
-        .filter(element => element.getClientRects().length && !element.closest("[hidden],[inert]"));
-      const first = controls[0], last = controls.at(-1);
-      if (event.shiftKey && (document.activeElement === first || !screen.contains(document.activeElement))) {
-        event.preventDefault(); last?.focus();
-      } else if (!event.shiftKey && (document.activeElement === last || !screen.contains(document.activeElement))) {
-        event.preventDefault(); first?.focus();
-      }
+      trapMobileScreenTabFocus(screen, event);
     }
   }
   function nativeBack(event) {
-    if (!route || disposed || embedded || !isAvailable() || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+    if (!route || disposed || embedded || !isAvailable() || backPending || event.defaultPrevented || hasTopModalOrPopup()) return;
     event.preventDefault(); back();
   }
   function markdownReady() {
@@ -1773,6 +1841,11 @@ export function mountSessionFiles({
       searchControl.dispose();
       releasePreview?.(); releasePreview = null;
       hideAll(true); setOverlay(false); disposed = true;
+      for (const screen of screens) cancelMobileScreenExit(screen);
+      if (inertLocked) {
+        inertLocked = false;
+        releaseWorkspaceInertLock(lockOwner);
+      }
       clearActiveLongPresses();
       for (const controller of controllers) controller.abort();
       document.removeEventListener("keydown", key, true);

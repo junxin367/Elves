@@ -1,6 +1,7 @@
 // 会话选择状态：读取版本与失败标记、关联会话返回、自动新建抑制，以及地址栏同步与欢迎页节点。
 
 import { element } from "../../ui/dom.js";
+import { clearMobileScreenRoutes } from "../../ui/mobile-screen.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { sidebar } from "../../core/state.js";
 import { isAntigravity, isClaude, normalizeRelatedView } from "../session/capabilities.js";
@@ -32,7 +33,7 @@ export function syncThreadHash(id, { replace = false } = {}) {
   const hash = new URLSearchParams(location.hash.slice(1));
   const previousId = hash.get("thread");
   hash.set("thread", id);
-  const state = { ...(history.state || {}) };
+  const state = previousId !== id ? clearMobileScreenRoutes(history.state) : { ...(history.state || {}) };
   state[conversationHistoryKey] = conversationHistoryPosition(state) + (previousId !== id && !replace ? 1 : 0);
   if (relatedSessionView?.threadId === id) {
     const nextView = normalizeRelatedView(relatedSessionView, id);
@@ -44,13 +45,6 @@ export function syncThreadHash(id, { replace = false } = {}) {
     }
     state[relatedHistoryKey] = nextView;
   } else delete state[relatedHistoryKey];
-  // 只在新会话条目中清除旧工具与子智能体列表路由，保留此前工具页的历史条目。
-  if (previousId !== id) {
-    delete state.elvesTools;
-    delete state.elvesFiles;
-    delete state.elvesTaskView;
-    delete state.elvesSubagentsView;
-  }
   const url = `${location.pathname}${location.search}#${hash}`;
   if (!replace && previousId !== id) history.pushState(state, "", url);
   else history.replaceState(state, "", url);
@@ -59,9 +53,9 @@ export function syncNewChatHash() {
   const hash = new URLSearchParams(location.hash.slice(1));
   if (!hash.has("thread")) return;
   hash.delete("thread");
-  const state = { ...(history.state || {}) };
+  const state = clearMobileScreenRoutes(history.state);
   state[conversationHistoryKey] = conversationHistoryPosition(state) + 1;
-  delete state[relatedHistoryKey]; delete state.elvesTools; delete state.elvesSubagentsView;
+  delete state[relatedHistoryKey];
   // 新建会话是独立历史条目，工具页返回时不能再命中上一条会话。
   history.pushState(state, "", `${location.pathname}${location.search}${hash.size ? `#${hash}` : ""}`);
 }

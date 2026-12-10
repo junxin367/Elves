@@ -3,6 +3,17 @@
 import { createButton } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
 import { element } from "./ui/dom.js";
+import {
+  MOBILE_SCREEN_ENTER_FALLBACK_MS,
+  acquireWorkspaceInertLock,
+  clearMobileScreenRoutes,
+  enterMobileScreen,
+  exitMobileScreen,
+  hasTopModalOrPopup,
+  prefersReducedMotion,
+  releaseWorkspaceInertLock,
+  trapMobileScreenTabFocus,
+} from "./ui/mobile-screen.js";
 import { formatDurationMs } from "./format.js";
 
 const nonempty = value => typeof value === "string" && value.trim().length > 0;
@@ -701,6 +712,7 @@ export function mountMobileSubagentsView(workspace, options) {
   const parentThreadId = options.getContext?.()?.threadId || "";
   const owner = globalThis.crypto?.randomUUID?.() || `subagents-${Math.random()}`;
   const route = "elvesSubagentsView";
+  const lockOwner = Symbol("mobile-subagents-view");
 
   const panel = element("section", "session-tools-screen subagents-mobile");
   panel.setAttribute("aria-label", "子智能体");
@@ -722,15 +734,17 @@ export function mountMobileSubagentsView(workspace, options) {
   const body = element("div", "task-mobile-body");
   panel.append(head, body);
 
-  let inertBackup = [];
   let suspended = false;
+  let closing = false;
   let gone = false;
   let backPending = false;
   let pendingFocusRestore = false;
+  let pendingCloseRestoreFocus = false;
   let ignoringFocusIn = false;
   let suspendHideTimer = null;
   let suspendEnterNode = null;
   let suspendEnterListener = null;
+  let exitHandle = null;
   const handledPopEvents = typeof WeakSet === "function" ? new WeakSet() : null;
 
   const findConversationNode = () =>
@@ -759,15 +773,7 @@ export function mountMobileSubagentsView(workspace, options) {
     }
   };
   const hasTopOverlay = () => {
-    try {
-      if (document.querySelector?.(
-        "dialog[open], .ui-popup[popover]:popover-open:not(.ui-menu-closing), .ui-datetime-popover[popover]:popover-open:not(.ui-menu-closing)"
-      )) {
-        return true;
-      }
-    } catch {
-      if (document.querySelector?.("dialog[open]")) return true;
-    }
+    if (hasTopModalOrPopup()) return true;
     // 排除挂载在 .workspace-reader-view 或 [hidden]/[inert] 祖先内的桌面标签页（缩窄窗口后外层 dock 隐藏，内部 screen 仍保留原状）。
     const screens = document.querySelectorAll?.(".session-tools-screen:not(.subagents-mobile):not([hidden])") || [];
     for (const screen of screens) {
@@ -777,25 +783,18 @@ export function mountMobileSubagentsView(workspace, options) {
   };
 
   function lockWorkspace() {
-    // 排除 .workspace-reader（PC 右侧标签面板由 syncLayout 独立管理 hidden/inert），
-    // 避免窄屏打开列表后再拉宽窗口时，unlockWorkspace 把旧 inert=true 回写锁死桌面标签面板。
-    // 同时锁定同级 .main-navigation（窄窗口 Windows 独立客户端下主导航位于 .workspace 外且被 z-index:200 覆盖）。
-    const targets = [...workspace.children]
-      .filter(node => node !== panel && !node.classList?.contains("workspace-reader"));
-    const mainNav = workspace.parentElement?.querySelector?.(":scope > .main-navigation");
-    if (mainNav && mainNav !== panel) targets.push(mainNav);
-    inertBackup = targets.map(node => [node, node.inert]);
-    for (const [node] of inertBackup) node.inert = true;
+    // 统一通过 ui/mobile-screen.js 的引用计数锁排除 .workspace-reader 并锁定同级 .main-navigation，
+    // 避免窄屏打开列表后再拉宽窗口或与其他手机整页 220ms 退场交叉时回写脏 inert。
+    acquireWorkspaceInertLock(workspace, lockOwner, { exclude: [panel] });
   }
 
   function unlockWorkspace() {
-    for (const [node, previous] of inertBackup) node.inert = previous;
-    inertBackup = [];
+    releaseWorkspaceInertLock(lockOwner);
   }
 
   function restoreBackFocus() {
-    if (gone || suspended || isInertBlocked()) {
-      if (!gone && !suspended) pendingFocusRestore = true;
+    if (gone || closing || suspended || isInertBlocked()) {
+      if (!gone && !closing && !suspended) pendingFocusRestore = true;
       return;
     }
     pendingFocusRestore = false;
@@ -817,20 +816,19 @@ export function mountMobileSubagentsView(workspace, options) {
 
   function finishSuspendHide() {
     cancelPendingSuspendHide();
-    if (gone || !suspended) return;
+    if (gone || closing || !suspended) return;
     panel.classList.remove("session-tools-visible", "subagents-mobile-suspended");
     panel.hidden = true;
   }
 
   function scheduleSuspendHide() {
     cancelPendingSuspendHide();
-    const reducedMotion = typeof globalThis.matchMedia === "function"
-      && globalThis.matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
+    const reducedMotion = prefersReducedMotion();
     const conversation = findConversationNode();
-    // 用户要求手机端从子代理列表进入子代理详情时不得先隐藏列表露出下层主会话：
+    // 用户要求手机端从子代理列表进入子代理详情时不得先隐藏列表露出下层主会话，且全手机端整页动效统一为 220ms：
     // 保留 z-index:200 的列表页作入场底衬（置 inert + aria-hidden 禁用交互），等待详情页（z-index:201）
-    // 170ms related-session-enter 滑入结束后再隐藏（220ms 兜底覆盖首帧调度抖动，减少动效时立即隐藏）。
-    // 需同步核对 style.css（.subagents-mobile-suspended 与 .workspace.related-session-view>.conversation 170ms）、
+    // 220ms related-session-enter 滑入结束后再隐藏（280ms 兜底覆盖首帧调度抖动，减少动效时立即隐藏）。
+    // 需同步核对 style.css（.subagents-mobile-suspended 与 .workspace.related-session-view>.conversation 220ms）、
     // global-input.js、quotes/toolbar.js 与 session-menu.js 对挂起态覆盖层的排除逻辑。
     if (reducedMotion || !conversation || typeof conversation.addEventListener !== "function") {
       finishSuspendHide();
@@ -845,11 +843,11 @@ export function mountMobileSubagentsView(workspace, options) {
     suspendEnterListener = onAnimationDone;
     conversation.addEventListener("animationend", onAnimationDone);
     conversation.addEventListener("animationcancel", onAnimationDone);
-    suspendHideTimer = setTimeout(finishSuspendHide, 220);
+    suspendHideTimer = setTimeout(finishSuspendHide, MOBILE_SCREEN_ENTER_FALLBACK_MS);
   }
 
   function suspendForDetail({ notifyOverlay = false } = {}) {
-    if (gone || suspended) return;
+    if (gone || closing || suspended) return;
     suspended = true;
     pendingFocusRestore = false;
     view.setVisible(false);
@@ -863,10 +861,10 @@ export function mountMobileSubagentsView(workspace, options) {
   }
 
   function resumeFromDetail() {
-    if (gone || !suspended) return;
+    if (gone || closing || !suspended) return;
     cancelPendingSuspendHide();
     suspended = false;
-    // 在备份并锁定工作区前先冲刷可能仍在 250ms 退出动画中的文件/变更/后台任务整页，避免 inertBackup 互锁与焦点被抢。
+    // 在锁定工作区前先冲刷可能仍在 220ms 退出动画中的文件/变更/后台任务整页，避免残留层遮挡与焦点被抢。
     options.beforeResume?.();
     lockWorkspace();
     panel.classList.remove("subagents-mobile-suspended");
@@ -884,11 +882,11 @@ export function mountMobileSubagentsView(workspace, options) {
   }
 
   function handleOpenSubagent(item, sourceThreadId) {
-    if (gone || suspended || backPending || isInertBlocked() || typeof options.openSubagent !== "function") return;
+    if (gone || closing || suspended || backPending || isInertBlocked() || typeof options.openSubagent !== "function") return;
     suspendForDetail({ notifyOverlay: false });
     const restoreIfUnchanged = () => {
       const ctx = options.getContext?.() || {};
-      if (!gone && suspended && ctx.threadId === parentThreadId && !ctx.relatedViewKind) {
+      if (!gone && !closing && suspended && ctx.threadId === parentThreadId && !ctx.relatedViewKind) {
         resumeFromDetail();
       }
     };
@@ -917,12 +915,8 @@ export function mountMobileSubagentsView(workspace, options) {
 
   lockWorkspace();
   workspace.append(panel);
-  panel.getBoundingClientRect?.();
-  panel.classList.add("session-tools-visible");
-  const nextRouteState = { ...(history.state || {}) };
-  delete nextRouteState.elvesTools;
-  delete nextRouteState.elvesFiles;
-  delete nextRouteState.elvesTaskView;
+  enterMobileScreen(panel, { animate: true });
+  const nextRouteState = clearMobileScreenRoutes(history.state);
   nextRouteState[route] = { owner, parentThreadId };
   history.pushState(nextRouteState, "", location.href);
   options.onOverlayChange?.(true, { notify: true });
@@ -930,7 +924,7 @@ export function mountMobileSubagentsView(workspace, options) {
   backButton.focus?.({ preventScroll: true });
 
   function back() {
-    if (gone || suspended || backPending || isInertBlocked() || hasTopOverlay()) return;
+    if (gone || closing || suspended || backPending || isInertBlocked() || hasTopOverlay()) return;
     if (history.state?.[route]?.owner === owner) {
       // 同步加锁防重入：避免异步 popstate 尚未派发前快速连点返回或连按 Escape 触发多次 history.back() 穿透退出主会话。
       backPending = true;
@@ -938,12 +932,12 @@ export function mountMobileSubagentsView(workspace, options) {
       backButton.disabled = true;
       history.back();
     } else {
-      dispose({ restoreFocus: true });
+      close({ restoreFocus: true, animate: true });
     }
   }
 
   function onPopState(event) {
-    if (gone) return;
+    if (gone || closing) return;
     const target = event.state?.[route];
     if (target?.owner === owner && target?.parentThreadId === parentThreadId) {
       if (backPending) {
@@ -971,7 +965,7 @@ export function mountMobileSubagentsView(workspace, options) {
         && (related.openedFromThreadId === parentThreadId || related.parentThreadId === parentThreadId)) {
       suspendForDetail({ notifyOverlay: false });
       queueMicrotask(() => {
-        if (gone || !suspended) return;
+        if (gone || closing || !suspended) return;
         const ctx = options.getContext?.() || {};
         if (ctx.relatedViewKind === "subagent" && ctx.threadId === related.threadId) return;
         if (history.state?.[route]?.owner === owner) resumeFromDetail();
@@ -979,17 +973,19 @@ export function mountMobileSubagentsView(workspace, options) {
       });
       return;
     }
-    dispose({ restoreFocus: !suspended });
+    // 用户要求（2026-12-09）：从子代理列表退回主会话时统一播放 220ms 右滑退出动画；
+    // 若当前处于挂起不可见态则直接同步销毁，不播多余退场动画。
+    close({ restoreFocus: !suspended, animate: !suspended });
   }
 
   function onNativeBack(event) {
-    if (gone || suspended || backPending || isInertBlocked() || hasTopOverlay() || event.defaultPrevented) return;
+    if (gone || closing || suspended || backPending || isInertBlocked() || hasTopOverlay() || event.defaultPrevented) return;
     event.preventDefault();
     back();
   }
 
   function onKeyDown(event) {
-    if (gone || suspended || backPending || isInertBlocked() || hasTopOverlay() || event.defaultPrevented) return;
+    if (gone || closing || suspended || backPending || isInertBlocked() || hasTopOverlay() || event.defaultPrevented) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -998,24 +994,12 @@ export function mountMobileSubagentsView(workspace, options) {
     }
     if (event.key === "Tab") {
       // 约束键盘 Tab 焦点环留在当前全屏列表页内，防止穿透到底层工作区或窄窗口独立客户端左侧主导航。
-      const focusable = [...(panel.querySelectorAll?.(
-        "button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex='0']"
-      ) || [])].filter(node => (node.tabIndex ?? 0) >= 0 && !node.closest?.("[hidden],[inert]")
-        && (!node.getClientRects || node.getClientRects().length > 0));
-      if (!focusable.length) return;
-      const first = focusable[0], last = focusable.at(-1), active = document.activeElement;
-      if (event.shiftKey && (active === first || !panel.contains?.(active))) {
-        event.preventDefault();
-        last?.focus?.({ preventScroll: true });
-      } else if (!event.shiftKey && (active === last || !panel.contains?.(active))) {
-        event.preventDefault();
-        first?.focus?.({ preventScroll: true });
-      }
+      trapMobileScreenTabFocus(panel, event);
     }
   }
 
   function handlePopState(event) {
-    if (gone) return;
+    if (gone || closing) return;
     if (event && typeof event === "object" && handledPopEvents) {
       if (handledPopEvents.has(event)) return;
       handledPopEvents.add(event);
@@ -1023,20 +1007,26 @@ export function mountMobileSubagentsView(workspace, options) {
     onPopState(event);
   }
 
-  function dispose({ restoreFocus = false } = {}) {
+  function detachListeners() {
+    panel.removeEventListener?.("focusin", onPanelFocusIn);
+    window.removeEventListener("popstate", handlePopState, true);
+    window.removeEventListener("elves-native-back", onNativeBack);
+    document.removeEventListener("keydown", onKeyDown, true);
+  }
+
+  function finalizeDispose() {
     if (gone) return;
     gone = true;
+    closing = false;
+    exitHandle = null;
     cancelPendingSuspendHide();
     suspended = false;
     backPending = false;
     pendingFocusRestore = false;
+    detachListeners();
     view.dispose();
-    panel.removeEventListener?.("focusin", onPanelFocusIn);
     panel.remove();
     unlockWorkspace();
-    window.removeEventListener("popstate", handlePopState, true);
-    window.removeEventListener("elves-native-back", onNativeBack);
-    document.removeEventListener("keydown", onKeyDown, true);
     // 非 popstate 被动销毁（切换会话、授权变化、拉宽等）同步清除当前历史路由键，防止残留无效路由项。
     if (history.state?.[route]?.owner === owner) {
       const nextState = { ...history.state };
@@ -1044,7 +1034,39 @@ export function mountMobileSubagentsView(workspace, options) {
       try { history.replaceState(nextState, "", location.href); } catch {}
     }
     options.onOverlayChange?.(false, { notify: true });
-    options.onClose?.({ restoreFocus });
+    options.onClose?.({ restoreFocus: pendingCloseRestoreFocus });
+  }
+
+  function close({ restoreFocus = false, animate = false } = {}) {
+    if (gone) return;
+    if (closing) {
+      if (!animate) {
+        pendingCloseRestoreFocus = Boolean(restoreFocus);
+        exitHandle?.flush?.();
+      }
+      return;
+    }
+    closing = true;
+    pendingCloseRestoreFocus = Boolean(restoreFocus);
+    cancelPendingSuspendHide();
+    suspended = false;
+    backPending = false;
+    pendingFocusRestore = false;
+    detachListeners();
+    view.setVisible(false);
+    if (!animate) {
+      finalizeDispose();
+      return;
+    }
+    exitHandle = exitMobileScreen(panel, {
+      animate: true,
+      remove: true,
+      onFinish: finalizeDispose,
+    });
+  }
+
+  function dispose({ restoreFocus = false } = {}) {
+    close({ restoreFocus, animate: false });
   }
 
   // popstate 的事件目标即为 window（AT_TARGET 阶段按注册顺序执行，capture:true 无法反超启动时已注册的 page-lifecycle.js）；
@@ -1057,15 +1079,16 @@ export function mountMobileSubagentsView(workspace, options) {
   return {
     parentThreadId,
     isSuspended: () => suspended,
+    isClosing: () => closing,
     handlePopState,
     onExitTransitionFinished() {
-      if (!gone && !suspended && pendingFocusRestore) restoreBackFocus();
+      if (!gone && !closing && !suspended && pendingFocusRestore) restoreBackFocus();
     },
     updateContext() {
-      if (!gone && !suspended) view.updateContext();
+      if (!gone && !closing && !suspended) view.updateContext();
     },
     applySnapshot(data, stampMs) {
-      if (!gone) view.applySnapshot(data, stampMs);
+      if (!gone && !closing) view.applySnapshot(data, stampMs);
     },
     back,
     dispose,

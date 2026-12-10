@@ -1688,7 +1688,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
     n.setAttribute("aria-label", label); n.title = label; n.onclick = action;
     return n;
   };
-  const [displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, remoteAccessSrc, sessionFilesSrc, sessionToolsSrc, styleCss] = await Promise.all([
+  const [displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, mobileScreenSrc, scheduledSrc, remoteAccessSrc, sessionFilesSrc, sessionToolsSrc, styleCss] = await Promise.all([
     readFile(new URL("../../assets/harness/display-labels.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/input.js", import.meta.url), "utf8"),
@@ -1700,6 +1700,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
     readFile(new URL("../../assets/harness/ui/position.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
@@ -1874,7 +1875,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
     renderArchive() {}, renderUnavailableFile() {},
     icon: n => el("span", "ui-icon", n),
   });
-  rawVm.runInContext([buttonSrc, inputSrc, stateBlockSrc, sessionFilesSrc].map(stripModule).join("\n"), sfCtx);
+  rawVm.runInContext([buttonSrc, inputSrc, stateBlockSrc, mobileScreenSrc, sessionFilesSrc].map(stripModule).join("\n"), sfCtx);
   const sfHost = el("div");
   sfDoc.body.append(sfHost);
   const sf = sfCtx.mountSessionFiles({

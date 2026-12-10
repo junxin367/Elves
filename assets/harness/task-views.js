@@ -3,6 +3,16 @@ import { createButton, setButtonLabel, setButtonLoading } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
 import { element, button } from "./ui/dom.js";
 import { copyText } from "./ui/clipboard.js";
+import {
+  acquireWorkspaceInertLock,
+  clearMobileScreenRoutes,
+  enterMobileScreen,
+  exitMobileScreen,
+  hasTopModalOrPopup,
+  releaseWorkspaceInertLock,
+  stripRelatedReturnToParent,
+  trapMobileScreenTabFocus,
+} from "./ui/mobile-screen.js";
 import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "./format.js";
 
 const states = { running:"执行中",completed:"已完成",failed:"失败",stopped:"已停止",cancelled:"已取消",unknown:"状态待核对" };
@@ -432,44 +442,238 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
 
 export function mountMobileTaskView(workspace,options) {
   // 手机沿用整页与系统返回；返回记录列表或关闭页面不发送任何任务控制。
+  // 用户要求（2026-12-09）：手机端后台任务与文件/变更等整页统一 220ms 右滑进入/退出动效，
+  // 列表进入任务详情采用双层独立 .session-tools-screen 滑入/滑出并保留底层列表滚动位置；仅针对手机端，不影响 PC 多标签页。
   const owner=crypto.randomUUID?.() || `task-${Math.random()}`, route="elvesTaskView";
-  const panel=element("section","session-tools-screen session-tools-visible task-mobile");
-  const head=element("header","session-tools-heading"), label=element("h1","");
-  const backButton=createButton({label:"返回",ariaLabel:"返回",variant:"text",size:"md",className:"session-tools-back",onClick:back});
-  head.append(label,backButton);const body=element("div","task-mobile-body");panel.append(head,body);
-  // 排除 .workspace-reader（桌面标签栏由 syncLayout 独立管理）并锁定同级 .main-navigation，避免拉宽窗口回写锁死或焦点穿透。
-  const inertTargets=[...workspace.children].filter(n=>n!==panel && !n.classList?.contains("workspace-reader"));
-  const mainNav=workspace.parentElement?.querySelector?.(":scope > .main-navigation");
-  if(mainNav && mainNav!==panel) inertTargets.push(mainNav);
-  const inert=inertTargets.map(n=>[n,n.inert]);inert.forEach(([n])=>{n.inert=true;});workspace.append(panel);
+  const lockOwner=Symbol("mobile-task-view");
+  const entries=[];
+  const exitingEntries=new Set();
+  let closing=false, gone=false, backPending=false, closeExitHandle=null, pendingRestoreFocus=false;
+
+  acquireWorkspaceInertLock(workspace, lockOwner);
   options.onOverlayChange?.(true);
-  let stack=[],view=null,gone=false;
-  function paint(){const item=stack.at(-1);if(!item){dispose({restoreFocus:true});return;}
+
+  function resetBackPending() {
+    if (!backPending) return;
+    backPending = false;
+    const top = entries.at(-1);
+    if (top) {
+      top.panel.inert = false;
+      top.backButton.disabled = false;
+    }
+  }
+
+  function flushExitingEntries() {
+    for (const handle of [...exitingEntries]) handle.flush();
+    exitingEntries.clear();
+  }
+
+  function createLayer(item, nested) {
+    const panel=element("section", nested ? "session-tools-screen task-mobile task-mobile-detail" : "session-tools-screen task-mobile");
+    const head=element("header","session-tools-heading");
     // 手机只保留“任务详情”或“后台任务”和返回；原生名称在内容区，不能挤压外层返回按钮。
-    view?.dispose();body.replaceChildren();label.textContent=item.taskId?"任务详情":"后台任务";
-    view=mountTaskView(body,{...options,item,openTask:t=>open({kind:"task",taskId:t.id,title:t.name})});
-    view.setVisible(true);backButton.focus({preventScroll:true});
+    const label=element("h1","",item.taskId?"任务详情":"后台任务");
+    const backButton=createButton({label:"返回",ariaLabel:"返回",variant:"text",size:"md",className:"session-tools-back",onClick:back});
+    head.append(label,backButton);
+    const body=element("div","task-mobile-body");
+    panel.append(head,body);
+    const view=mountTaskView(body,{...options,item,openTask:t=>open({kind:"task",taskId:t.id,title:t.name})});
+    return {item,panel,label,backButton,body,view};
   }
-  function open(item){if(gone)return; stack.push(item);const state={...(history.state||{})};delete state.elvesTools;delete state.elvesFiles;delete state.elvesSubagentsView;state[route]={owner,depth:stack.length};history.pushState(state,"");paint();}
-  function back(){if(history.state?.[route]?.owner===owner)history.back();else dispose({restoreFocus:true});}
-  function pop(e){if(gone)return;
-    const target=e.state?.[route];if(target?.owner!==owner)stack=[];else stack=stack.slice(0,target.depth);
-    paint();
+
+  function detachListeners() {
+    window.removeEventListener("popstate",pop);
+    window.removeEventListener("elves-native-back",native);
+    document.removeEventListener("keydown",onKeyDown,true);
   }
-  function native(e){if(!gone){e.preventDefault();back();}}
-  function escape(e){if(!gone&&e.key==="Escape"&&!e.defaultPrevented){e.preventDefault();e.stopPropagation();back();}}
-  function dispose({restoreFocus=false}={}){if(gone)return;gone=true;view?.dispose();panel.remove();inert.forEach(([n,old])=>{n.inert=old;});
-    window.removeEventListener("popstate",pop);window.removeEventListener("elves-native-back",native);document.removeEventListener("keydown",escape,true);
+
+  function clearHistoryRoute() {
     if(history.state?.[route]?.owner===owner){
-      const nextState={...history.state};delete nextState[route];
-      if(nextState.elvesRelatedSession && typeof nextState.elvesRelatedSession==="object"){
-        const {returnToParent:_drop,...rest}=nextState.elvesRelatedSession;
-        nextState.elvesRelatedSession=rest;
-      }
+      const nextState=stripRelatedReturnToParent({...history.state});
+      delete nextState[route];
       try{history.replaceState(nextState,"",location.href);}catch{}
     }
+  }
+
+  function finalize() {
+    if(gone)return;
+    gone=true;
+    closing=false;
+    closeExitHandle=null;
+    detachListeners();
+    flushExitingEntries();
+    while(entries.length){
+      const entry=entries.pop();
+      entry.view?.dispose?.();
+      entry.panel.remove?.();
+    }
+    releaseWorkspaceInertLock(lockOwner);
+    clearHistoryRoute();
     options.onOverlayChange?.(false);
-    options.onClose?.({restoreFocus});}
-  window.addEventListener("popstate",pop);window.addEventListener("elves-native-back",native);document.addEventListener("keydown",escape,true);
-  return {open,back,dispose,updateContext(){view?.updateContext();}};
+    options.onClose?.({restoreFocus:pendingRestoreFocus});
+  }
+
+  function close({restoreFocus=false,animate=false}={}) {
+    if(gone)return;
+    if(closing){
+      if(!animate){
+        pendingRestoreFocus=Boolean(restoreFocus);
+        closeExitHandle?.flush?.();
+      }
+      return;
+    }
+    closing=true;
+    pendingRestoreFocus=Boolean(restoreFocus);
+    detachListeners();
+    flushExitingEntries();
+    const topEntry=entries.pop();
+    while(entries.length){
+      const lower=entries.pop();
+      lower.view?.dispose?.();
+      lower.panel.remove?.();
+    }
+    if(!topEntry || !animate){
+      topEntry?.view?.dispose?.();
+      topEntry?.panel?.remove?.();
+      finalize();
+      return;
+    }
+    topEntry.view?.setVisible?.(false);
+    closeExitHandle=exitMobileScreen(topEntry.panel,{
+      animate:true,
+      remove:true,
+      onFinish:()=>{
+        topEntry.view?.dispose?.();
+        finalize();
+      },
+    });
+  }
+
+  function popToDepth(targetDepth,{animate=true}={}) {
+    if(gone || closing)return;
+    if(targetDepth<=0){
+      close({restoreFocus:true,animate});
+      return;
+    }
+    if(targetDepth>=entries.length)return;
+    flushExitingEntries();
+    const removed=[];
+    while(entries.length>targetDepth) removed.push(entries.pop());
+    const topRemoved=removed[0];
+    for(let i=1;i<removed.length;i++){
+      removed[i].view?.dispose?.();
+      removed[i].panel.remove?.();
+    }
+    const nextTop=entries.at(-1);
+    if(nextTop){
+      nextTop.panel.inert=false;
+      nextTop.view?.setVisible?.(true);
+      nextTop.backButton.focus?.({preventScroll:true});
+    }
+    if(topRemoved){
+      topRemoved.view?.setVisible?.(false);
+      let handle=null;
+      handle=exitMobileScreen(topRemoved.panel,{
+        animate,
+        remove:true,
+        onFinish:()=>{
+          if(handle) exitingEntries.delete(handle);
+          topRemoved.view?.dispose?.();
+        },
+      });
+      if(handle.active) exitingEntries.add(handle);
+    }
+  }
+
+  function open(item, { recordHistory = true } = {}){
+    if(gone || closing)return;
+    resetBackPending();
+    flushExitingEntries();
+    const prev=entries.at(-1);
+    if(prev){
+      prev.panel.inert=true;
+      prev.view?.setVisible?.(false);
+    }
+    const entry=createLayer(item, entries.length>0);
+    entries.push(entry);
+    if (recordHistory) {
+      const state=clearMobileScreenRoutes(history.state);
+      const routeItem = item && typeof item === "object"
+        ? { kind: item.kind || (item.taskId ? "task" : "records"), ...(item.taskId ? { taskId: item.taskId } : {}), ...(item.title ? { title: item.title } : {}) }
+        : null;
+      state[route]={owner,depth:entries.length,...(routeItem ? { item: routeItem } : {})};
+      history.pushState(state,"");
+    }
+    workspace.append(entry.panel);
+    entry.view.setVisible(true);
+    enterMobileScreen(entry.panel,{animate:true});
+    entry.backButton.focus?.({preventScroll:true});
+  }
+
+  function back(){
+    if(gone || closing || backPending)return;
+    if(history.state?.[route]?.owner===owner){
+      // 同步防重入锁：异步 popstate 未到达前阻止快速连点返回/连按 Esc 多次 history.back() 穿透主会话。
+      backPending=true;
+      const top=entries.at(-1);
+      if(top){
+        top.panel.inert=true;
+        top.backButton.disabled=true;
+      }
+      try {
+        history.back();
+      } catch {
+        resetBackPending();
+      }
+    }
+    else if(entries.length>1) popToDepth(entries.length-1,{animate:true});
+    else close({restoreFocus:true,animate:true});
+  }
+
+  function pop(e){
+    if(gone || closing)return;
+    resetBackPending();
+    const target=e.state?.[route];
+    const targetDepth=target?.owner===owner ? Math.max(0, Number(target.depth) || 0) : 0;
+    if(targetDepth>entries.length){
+      if(target?.item){
+        open(target.item, { recordHistory: false });
+      } else {
+        const nextState={...(history.state||{})};
+        nextState[route]={...target,depth:entries.length};
+        try{history.replaceState(nextState,"",location.href);}catch{}
+      }
+      return;
+    }
+    popToDepth(targetDepth,{animate:true});
+  }
+
+  function native(e){
+    if(gone || closing || backPending || e.defaultPrevented || hasTopModalOrPopup())return;
+    e.preventDefault();back();
+  }
+
+  function onKeyDown(e){
+    if(gone || closing || backPending || e.defaultPrevented || hasTopModalOrPopup())return;
+    if(e.key==="Escape"){e.preventDefault();e.stopPropagation();back();return;}
+    if(e.key==="Tab"){
+      const top=entries.at(-1);
+      if(top) trapMobileScreenTabFocus(top.panel, e);
+    }
+  }
+
+  function dispose({restoreFocus=false}={}) {
+    close({restoreFocus,animate:false});
+  }
+
+  window.addEventListener("popstate",pop);
+  window.addEventListener("elves-native-back",native);
+  document.addEventListener("keydown",onKeyDown,true);
+  return {
+    open,
+    back,
+    dispose,
+    isClosing:()=>closing,
+    updateContext(){ if(!gone && !closing) entries.at(-1)?.view?.updateContext?.(); },
+  };
 }

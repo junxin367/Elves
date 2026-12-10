@@ -1994,6 +1994,10 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     relatedSource.indexOf("export function dismissSideCreation("),
     relatedSource.indexOf("export function requestSideCreationBack(")
   ).replace(/^export /, "");
+  const mobileScreenSource = await readFile(new URL("../../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8");
+  const mobileScreenStrip = mobileScreenSource
+    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, "");
   for (const animate of [false, true]) {
     let composerUpdated = 0;
     let exitHandleSeenInComposerUpdate = false;
@@ -2005,6 +2009,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
       classList: { removed: [], remove(name) { this.removed.push(name); } },
       remove() { panelRemoved = true; },
       addEventListener() {},
+      removeEventListener() {},
     };
     const workspace = { hidden: false, inert: true };
     const dismissCtx = {
@@ -2022,9 +2027,10 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
       },
       matchMedia: () => ({ matches: false }),
       setTimeout: fn => ({ fn }),
+      clearTimeout() {},
     };
     rawVm.createContext(dismissCtx);
-    rawVm.runInContext(dismissFn, dismissCtx);
+    rawVm.runInContext(`${mobileScreenStrip}\n${dismissFn}`, dismissCtx);
     dismissCtx.dismissSideCreation({ canceled: true, animate });
     assert.equal(clearedView, true);
     assert.equal(workspace.inert, false);
