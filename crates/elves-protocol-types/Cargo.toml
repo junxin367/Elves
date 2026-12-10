@@ -1,0 +1,14 @@
+[package]
+name = "elves-protocol-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# 叶级协议 crate 仅允许依赖 serde 与 serde_json，严禁反向引入 tokio / axum / rusqlite / elves-core。
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -9,6 +9,7 @@ repository.workspace = true
 elves-assets = { path = "../elves-assets" }
 elves-core = { path = "../elves-core" }
 elves-data = { path = "../elves-data" }
+elves-protocol-types = { path = "../elves-protocol-types" }
 aes-gcm.workspace = true
 anyhow.workspace = true
 async-trait = "0.1"

@@ -1,0 +1,22 @@
+//! Elves 对外协议强类型与零拷贝只读视图叶级 crate（ARCH-001）。
+//!
+//! 架构边界约束：
+//! - 仅依赖 `serde` 与 `serde_json`，零反向依赖（不引入 `tokio`、`axum`、`rusqlite` 或 `elves-core`），
+//!   在编译期锁死对外协议契约层与运行时/存储层的单向依赖关系；
+//! - 收敛三组纯协议原语，供 `elves-harness` 及后续 workspace crate 统一复用：
+//!   - [`action`]：Harness 后端动作强类型枚举（55 个已知读写动作及未知动作透传）；
+//!   - [`item_ref`]：会话条目与轮次的零拷贝只读视图；
+//!   - [`public_sanitize`]：对外 HTTP / WS / SSE / 回放缓存出口的统一内部 `_` 字段剥离与红线白名单守门。
+
+pub mod action;
+pub mod item_ref;
+pub mod public_sanitize;
+
+pub use action::{CommandAction, HarnessAction, QueueAction, ReadAction};
+pub use item_ref::{ItemRef, TurnRef, value_status_str};
+pub use public_sanitize::{
+    CLAUDE_PUBLIC_UNDERSCORE_ITEM_KEYS, CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS,
+    PROTOCOL_PUBLIC_UNDERSCORE_KEYS, SanitizeProfile, assert_no_leaked_internal_keys,
+    sanitize_public_frame, sanitize_public_item, sanitize_public_request, sanitize_public_turn,
+    strip_object_internal_keys,
+};

@@ -5,6 +5,7 @@ members = [
   "crates/elves-core",
   "crates/elves-data",
   "crates/elves-harness",
+  "crates/elves-protocol-types",
   "crates/elves-unpack",
   "apps/elves/src-tauri",
   "apps/elves-manager/src-tauri",
@@ -71,6 +72,9 @@ opt-level = 2
 [profile.release.package.elves-harness]
 opt-level = 2
 
+[profile.release.package.elves-protocol-types]
+opt-level = 2
+
 [profile.release.package.elves]
 opt-level = 2
 
@@ -94,6 +98,9 @@ opt-level = 1
 opt-level = 1
 
 [profile.release-fast.package.elves-harness]
+opt-level = 1
+
+[profile.release-fast.package.elves-protocol-types]
 opt-level = 1
 
 [profile.release-fast.package.elves]
