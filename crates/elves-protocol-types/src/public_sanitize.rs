@@ -23,7 +23,7 @@ pub const CLAUDE_PUBLIC_UNDERSCORE_TURN_KEYS: &[&str] = &[
 pub const CLAUDE_PUBLIC_UNDERSCORE_ITEM_KEYS: &[&str] = &["_nativePreview"];
 
 /// 红线白名单：第三方官方协议保留键（MCP / ACP / Codex `item._meta`、`result._meta`、`params._meta`）。
-/// 另注：前端入参草稿键 `composerDraft.skills[*]._offset` 属于入参契约，不在出站轮次/条目剥离路径中，不得误伤。
+/// 另注：前端入参草稿键 `composerDraft.skills[*]._offset`、`composerDraft.*._order` 属于入参契约，不在出站轮次/条目剥离路径中，不得误伤。
 pub const PROTOCOL_PUBLIC_UNDERSCORE_KEYS: &[&str] = &["_meta"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,8 +116,8 @@ fn key_allowed_at_pointer(pointer: &str, key: &str, profile: SanitizeProfile) ->
     if PROTOCOL_PUBLIC_UNDERSCORE_KEYS.contains(&key) {
         return true;
     }
-    // 入参草稿技能偏移键 `composerDraft.skills[*]._offset` 为已发布前端契约键。
-    if key == "_offset" && pointer.contains("/composerDraft/") {
+    // 入参草稿技能偏移与顺序键 `composerDraft.*._offset` / `composerDraft.*._order` 为已发布前端契约键。
+    if matches!(key, "_offset" | "_order") && pointer.contains("/composerDraft/") {
         return true;
     }
     if profile == SanitizeProfile::ClaudeCompat {
@@ -395,13 +395,23 @@ mod tests {
     }
 
     #[test]
-    fn assert_guard_allows_composer_draft_offset() {
+    fn assert_guard_allows_composer_draft_offset_and_order() {
         let draft_envelope = json!({
             "composerDraft": {
-                "skills": [{ "name": "demo", "_offset": 4 }]
+                "skills": [{ "name": "demo", "_offset": 4, "_order": 1 }],
+                "attachments": [{ "id": "a-1", "_order": 2 }]
             }
         });
         assert_no_leaked_internal_keys(&draft_envelope, SanitizeProfile::Strict);
+    }
+
+    #[test]
+    #[should_panic(expected = "/items/0/_order")]
+    fn assert_guard_still_rejects_order_outside_composer_draft() {
+        let leaked = json!({
+            "items": [{ "id": "u-1", "_order": 1 }]
+        });
+        assert_no_leaked_internal_keys(&leaked, SanitizeProfile::Strict);
     }
 
     #[test]

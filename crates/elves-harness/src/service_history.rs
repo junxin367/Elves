@@ -79,9 +79,10 @@ fn parse_http_status_from_text(raw: &str, depth: u8) -> Option<u16> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("API Error:")
-        .or_else(|| trimmed.strip_prefix("api error:"))
+    if trimmed
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("api error:"))
+        && let Some(rest) = trimmed.get(10..)
     {
         let token = rest
             .trim_start()
@@ -174,8 +175,12 @@ pub(crate) fn is_rate_limit_error(error: &Value) -> bool {
     let text = error.to_string().to_ascii_lowercase();
     // 计费余额不足/鉴权受限即使带 429 或 quota 字样，也不得误标为“触发流量限制”。
     if text.contains("insufficient_quota")
+        || text.contains("insufficient quota")
+        || text.contains("insufficient_balance")
+        || text.contains("insufficient_credits")
         || text.contains("credit balance")
         || text.contains("billing_not_active")
+        || text.contains("billing_error")
         || text.contains("disk quota")
     {
         return false;
@@ -188,6 +193,8 @@ pub(crate) fn is_rate_limit_error(error: &Value) -> bool {
         || text.contains("too many requests")
         || text.contains("usage limit")
         || text.contains("usage_limit")
+        || text.contains("usage-limit")
+        || text.contains("usagelimitexceeded")
         || text.contains("quota exceeded")
         || text.contains("quota_exceeded")
         || text.contains("quota exhausted")
@@ -1207,5 +1214,76 @@ mod tests {
             json!([["B-agent", "completed"], ["a-agent", "active"]]),
             "子代理映射必须按确定性字节序排序且兼容裸字符串状态"
         );
+    }
+
+    #[test]
+    fn rate_limit_classifier_handles_case_insensitive_api_error_codex_usage_limit_and_billing_exclusions()
+     {
+        // 1) ASCII 大小写混合的 "API error: 429 ..." 必须识别为限流（修复漏判）。
+        for raw in [
+            "API error: 429 overloaded",
+            "aPi ErRoR: 429 temporarily throttled",
+            "API ERROR:   429 upstream busy",
+        ] {
+            assert_eq!(
+                parse_http_status_from_text(raw, 0),
+                Some(429),
+                "应解析 429 状态码: {raw}"
+            );
+            assert!(
+                is_rate_limit_error(&json!({ "message": raw })),
+                "应识别为限流: {raw}"
+            );
+        }
+
+        // 2) ASCII 大小写混合的 "API error: 401/403 rate limit ..." 必须识别 4xx 鉴权失败并拒绝限流（修复误判），
+        //    同时多字节前缀与短文本不得触发 UTF-8 切片 panic。
+        for raw in [
+            "API error: 401 rate limit header invalid",
+            "API Error: 403 rate limit policy blocked",
+            "api Error: 400 too many requests parameter invalid",
+        ] {
+            assert!(
+                !is_rate_limit_error(&json!({ "message": raw })),
+                "4xx 非限流状态码不得被文案误判为限流: {raw}"
+            );
+        }
+        assert_eq!(parse_http_status_from_text("中API error: 429", 0), None);
+        assert_eq!(parse_http_status_from_text("API", 0), None);
+
+        // 3) Codex 原生 `codexErrorInfo: "usageLimitExceeded"` 与 `"usage-limit"` 必须识别为限流。
+        for payload in [
+            json!({ "codexErrorInfo": "usageLimitExceeded", "message": "reached plan cap" }),
+            json!({ "message": "upstream usage-limit reached, retry later" }),
+        ] {
+            assert!(is_rate_limit_error(&payload), "应识别为限流: {payload}");
+            assert_eq!(
+                latest_turn_outcome(
+                    &[json!({ "id": "t-rl", "status": "failed", "error": payload })],
+                    false,
+                )["kind"],
+                "rateLimit"
+            );
+        }
+
+        // 4) 计费/余额不足排除词即使携带 429 或 quota exceeded 字样也不得误判为限流。
+        for payload in [
+            json!({ "statusCode": 429, "code": "billing_error", "message": "quota exceeded" }),
+            json!({ "statusCode": 429, "message": "Insufficient quota for current plan" }),
+            json!({ "statusCode": 429, "error": { "code": "insufficient_balance", "message": "rate limit" } }),
+            json!({ "statusCode": 429, "message": "request rejected: insufficient_credits" }),
+        ] {
+            assert!(
+                !is_rate_limit_error(&payload),
+                "计费/余额错误不得误判为限流: {payload}"
+            );
+            assert_eq!(
+                latest_turn_outcome(
+                    &[json!({ "id": "t-bill", "status": "failed", "error": payload })],
+                    false,
+                )["kind"],
+                "failed"
+            );
+        }
     }
 }

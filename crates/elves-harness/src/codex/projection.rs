@@ -1129,6 +1129,8 @@ impl Projection {
         match method.as_str() {
             "thread/started" => {
                 if is_side {
+                    // 早退推送侧边事件前同样剥离顶层内部控制键（_generation 等），避免泄漏至对外事件流（P1-3）。
+                    crate::public_sanitize::sanitize_public_frame(&mut frame);
                     self.push(frame);
                     return;
                 }
@@ -1427,8 +1429,10 @@ impl Projection {
             );
         }
         if subagent {
-            // 子智能体事件只用于只读展示，不加入主会话队列、审批或通知集合。
+            // 子智能体事件只用于只读展示，不加入主会话队列、审批或通知集合；
+            // 早退推送前须剥离顶层内部路由键（_generation 等），避免泄漏至对外事件流（P1-3）。
             if frame.get("id").is_none() {
+                crate::public_sanitize::sanitize_public_frame(frame);
                 self.push(std::mem::take(frame));
             }
             return IngestFlow::Stop;
@@ -3378,5 +3382,108 @@ mod tests {
                 crate::public_sanitize::SanitizeProfile::Strict,
             );
         }
+    }
+
+    #[tokio::test]
+    async fn early_return_side_thread_started_and_subagent_frames_strip_internal_keys() {
+        // 1) 通过真实侧边创建流程登记 `sides.threads`，验证 `is_side` 的 `thread/started` 早退分支清洗内部键。
+        let (_directory, authorization) = crate::tests::harness_fixture().await;
+        let controller = &authorization.controller;
+        let parent = controller
+            .call_authorized(
+                "create",
+                json!({"projectId":"project-a","prompt":"侧边清洗回归父会话"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let parent_id = parent["threadId"].as_str().unwrap().to_owned();
+        let side = controller
+            .call_authorized(
+                "createSideThread",
+                json!({"threadId":parent_id}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let side_id = side["threadId"].as_str().unwrap().to_owned();
+
+        let (epoch, cursor) = {
+            let mut projection = controller.engines.harness.projection.write().await;
+            let cursor = projection.sequence;
+            let epoch = projection.epoch.clone();
+            let generation = projection.generation.clone();
+            assert!(projection.sides.threads.contains_key(&side_id));
+            projection.ingest(json!({
+                "method": "thread/started",
+                "_generation": generation,
+                "_generationIndex": 9,
+                "_generationObservedAtMs": 123456,
+                "params": {
+                    "thread": {
+                        "id": side_id,
+                        "cwd": "E:/work",
+                        "ephemeral": true
+                    }
+                }
+            }));
+            projection.ingest(json!({
+                "method": "thread/started",
+                "_generation": generation,
+                "_generationIndex": 10,
+                "_generationObservedAtMs": 123457,
+                "params": {
+                    "thread": {
+                        "id": "sub-sanitize-child",
+                        "cwd": "E:/work",
+                        "parentThreadId": parent_id,
+                        "ephemeral": true,
+                        "status": { "type": "active" }
+                    }
+                }
+            }));
+            projection.ingest(json!({
+                "method": "item/started",
+                "_generation": generation,
+                "_generationIndex": 11,
+                "_generationObservedAtMs": 123458,
+                "params": {
+                    "threadId": "sub-sanitize-child",
+                    "turnId": "turn-sub-1",
+                    "item": { "id": "msg-sub-1", "type": "agentMessage", "text": "hello" }
+                }
+            }));
+            (epoch, cursor)
+        };
+
+        let events_payload = controller
+            .engines
+            .harness
+            .projection
+            .read()
+            .await
+            .events(&json!({ "epoch": epoch, "cursor": cursor }));
+        let events = events_payload["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|ev| ev["method"] == "thread/started"
+                    && ev["params"]["thread"]["id"] == side_id),
+            "侧边 thread/started 早退帧应正常推送"
+        );
+        assert!(
+            events.iter().any(|ev| ev["method"] == "thread/started"
+                && ev["params"]["thread"]["id"] == "sub-sanitize-child"),
+            "子智能体 thread/started 早退帧应正常推送"
+        );
+        assert!(
+            events.iter().any(|ev| ev["method"] == "item/started"
+                && ev["params"]["threadId"] == "sub-sanitize-child"),
+            "子智能体 item/started 早退帧应正常推送"
+        );
+        crate::public_sanitize::assert_no_leaked_internal_keys(
+            &events_payload,
+            crate::public_sanitize::SanitizeProfile::Strict,
+        );
     }
 }

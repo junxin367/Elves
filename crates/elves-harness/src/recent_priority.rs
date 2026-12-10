@@ -43,8 +43,11 @@ struct State {
 
 #[derive(Default)]
 struct PersistGate {
-    /// 已通过 `persist_lock` 路径落盘（或已由同步清除接管）的最大持久化序号。
+    /// 已通过 `persist_lock` 路径成功落盘（或已由同步清除确认提交）的最大持久化序号。
     last_persisted_seq: u64,
+    /// 已通过 `persist_lock` 路径尝试落盘（含写盘失败，用于防旧快照反超覆盖）的最大已提交序号（P2-1）。
+    /// 注意：阶段 3 同步清除失败返回 503 时绝不推进此水位，避免吞掉同 `observed_seq` 的滞后异步写。
+    max_attempted_seq: u64,
 }
 
 enum ClearCommitConflict {
@@ -205,6 +208,23 @@ impl RecentPriority {
         }
     }
 
+    #[cfg(test)]
+    fn new_with_db_and_test_writer(
+        directory: &Path,
+        database: crate::storage::Database,
+        writer: TestWriter,
+    ) -> Self {
+        Self {
+            directory: directory.into(),
+            database: Some(database),
+            epoch: uuid::Uuid::new_v4().to_string(),
+            state: Mutex::new(State::default()),
+            persist_lock: Arc::new(Mutex::new(PersistGate::default())),
+            submit_lock: Mutex::new(0),
+            test_writer: Some(writer),
+        }
+    }
+
     fn log_failure(error: &anyhow::Error) {
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "harness.recent_priority_storage_failed",
@@ -293,9 +313,12 @@ impl RecentPriority {
         let mut gate = persist_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if seq <= gate.last_persisted_seq {
+        if seq <= gate.last_persisted_seq || seq <= gate.max_attempted_seq {
             return;
         }
+        // 已提交到内存的更高序号一旦开始尝试落盘即抬高 `max_attempted_seq`，
+        // 避免写盘失败后被滞后的更小 `seq` 旧快照反超覆盖（P2-1）。
+        gate.max_attempted_seq = gate.max_attempted_seq.max(seq);
         let result = {
             #[cfg(test)]
             {
@@ -312,7 +335,7 @@ impl RecentPriority {
         };
         match result {
             Ok(()) => {
-                gate.last_persisted_seq = seq;
+                gate.last_persisted_seq = gate.last_persisted_seq.max(seq);
             }
             Err(error) => {
                 drop(gate);
@@ -505,26 +528,56 @@ impl RecentPriority {
             (retained, removed_ids, state.persist_seq)
         };
 
-        // 阶段 2：在释放 `self.state` 锁后推进写盘水位，防止滞后的旧异步快照在本轮同步落盘之后乱序覆盖。
-        if self.database.is_some() {
+        // 阶段 2（仅 `Some(db)` 路径）：
+        // - `None` 路径由 `persist_lock` 全程串行保护，阶段 3 期间绝无并发滞后写盘，禁止提前推高水位；
+        // - `Some(db)` 路径下 `db.write` 与 `db.submit` 共用 `storage.rs` 单写者 FIFO 通道，需在 `db.write`
+        //   入队前将 `submit_lock` 水位推进至 `observed_seq` 以阻断滞后 `seq <= observed_seq` 在阶段 3 后反超覆盖，
+        //   同时记录是否实际抬高水位以便阶段 3 失败返回 503 时精确回补（P1-1）。
+        let advanced_submit_watermark = if self.database.is_some() {
             let mut last_submitted = self
                 .submit_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *last_submitted = (*last_submitted).max(observed_seq);
+            if observed_seq > *last_submitted {
+                *last_submitted = observed_seq;
+                true
+            } else {
+                false
+            }
         } else {
-            persist_gate.last_persisted_seq = persist_gate.last_persisted_seq.max(observed_seq);
-        }
+            false
+        };
 
         // 阶段 3：锁外同步持久化；若失败，因内存尚未改动，天然保持原名单与版本号不变。
         if let Err(error) = self.write_sync_payload(&retained) {
+            if self.database.is_some() && advanced_submit_watermark {
+                // 阶段 2 为防并发滞后反超推进了 `submit_lock` 水位，但阶段 3 同步写盘失败回滚：
+                // 在仍持有 `persist_gate` 期间检查是否已有更新写操作接管（`state.persist_seq == observed_seq`），
+                // 若无接管则递增 `persist_seq` 并经 `persist_async` 补齐当前内存快照，确保滞后写不被 503 吞掉（P1-1）。
+                let recovery = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if !state.load_failed && state.persist_seq == observed_seq {
+                        state.persist_seq += 1;
+                        Some((state.persist_seq, state.ids.clone()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((recovery_seq, current_ids)) = recovery {
+                    self.persist_async(recovery_seq, current_ids);
+                }
+            }
             drop(persist_gate);
             Self::log_failure(&error);
             return Err(ApiError::new(503, "无法保存优先事项，未移出会话").into());
         }
 
         // 阶段 4：落盘成功后重新短时获取 `self.state` 提交内存；若落盘期间状态被并发修改，
-        // 则放弃本次移出并返回 409，同时补写当前最新内存快照，避免磁盘残留已放弃的清除结果。
+        // 则放弃本次移出并返回 409，同时在 `persist_gate` 保护下补写当前最新内存快照，
+        // 避免磁盘残留已放弃的清除结果。
         let commit_result = {
             let mut state = self
                 .state
@@ -567,6 +620,8 @@ impl RecentPriority {
                 } else {
                     persist_gate.last_persisted_seq =
                         persist_gate.last_persisted_seq.max(committed_seq);
+                    persist_gate.max_attempted_seq =
+                        persist_gate.max_attempted_seq.max(committed_seq);
                 }
                 Ok(outcome)
             }
@@ -577,12 +632,21 @@ impl RecentPriority {
                 repair_seq,
                 current_ids,
             }) => {
-                if self.database.is_some() {
-                    drop(persist_gate);
+                if let Some(db) = &self.database {
+                    // 严禁提前释放 `persist_gate`（P1-2）：
+                    // 1. 在 `persist_gate -> submit_lock` 保护下按单调序号向单写者 FIFO 通道入队修复写
+                    //    （若期间已有更高 `seq` 入队则自动跳过，避免旧 `repair_seq` 反向覆盖最新写）；
+                    // 2. 仍持 `persist_gate` 借 `db.read(Domain::Priority)` 的同域写队列 FIFO 栅栏等待落盘收敛，
+                    //    确保释放 `persist_gate` 与返回 409 前 SQLite 不残留任何被放弃的清除结果。
                     self.persist_async(repair_seq, current_ids);
+                    if let Err(error) = db.read(crate::storage::Domain::Priority) {
+                        drop(persist_gate);
+                        Self::log_failure(&error);
+                    }
                 } else {
                     // 无长驻 Database 时直接复用当前 `persist_lock` 同步补写最新快照，
                     // 避免已放弃的清除结果停留在磁盘或与后台回退任务乱序覆盖。
+                    persist_gate.max_attempted_seq = persist_gate.max_attempted_seq.max(repair_seq);
                     match self.write_sync_payload(&current_ids) {
                         Ok(()) => {
                             persist_gate.last_persisted_seq =
@@ -859,5 +923,339 @@ mod tests {
         });
         restored.annotate(&mut restored_sidebar, restored.revision());
         assert_eq!(restored_sidebar["recentPriorityIds"], json!(["db-latest"]));
+    }
+
+    #[test]
+    fn p1_1_clear_503_does_not_swallow_lagging_promote_on_fallback_and_sqlite_paths() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let sidebar = json!({
+            "sideThreadsComplete": true,
+            "pinnedThreads": [],
+            "recent": [
+                { "id": "A", "backend": "antigravity", "status": { "type": "idle" }, "hasUnreadTurn": false },
+                { "id": "B", "backend": "claude", "status": { "type": "idle" }, "hasUnreadTurn": true }
+            ]
+        });
+
+        // 1) `None`（fallback）路径：promote("B") 拿完 seq 后挂起在写盘前 -> clear 阶段 3 返回 503
+        //    -> 放行 promote("B") 后磁盘最终必须包含 "B"，绝不被阶段 2 提前抬高的水位吞掉。
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let writes = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+            let fail_next = Arc::new(Mutex::new(false));
+            let writes_hook = Arc::clone(&writes);
+            let fail_hook = Arc::clone(&fail_next);
+            let writer: TestWriter = Arc::new(move |ids: &[String]| {
+                let mut fail = fail_hook.lock().unwrap();
+                if *fail {
+                    *fail = false;
+                    return Err(anyhow::anyhow!("simulated fallback disk full"));
+                }
+                writes_hook.lock().unwrap().push(ids.to_vec());
+                Ok(())
+            });
+            let priority = Arc::new(RecentPriority::new_with_test_writer(dir.path(), writer));
+            priority.promote("A");
+            assert_eq!(writes.lock().unwrap().last(), Some(&vec!["A".to_owned()]));
+
+            // 模拟 `promote("B")` 已完成 `state` 提交并拿到 seq，但在调用 `persist_async` 写盘前挂起。
+            let (lagging_seq, lagging_ids, observed) = {
+                let mut state = priority.state.lock().unwrap();
+                state.ids.insert(0, "B".to_owned());
+                state.revision += 2;
+                state.persist_seq += 1;
+                (state.persist_seq, state.ids.clone(), state.revision)
+            };
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let priority_lagging = Arc::clone(&priority);
+            let lagging_thread = std::thread::spawn(move || {
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                priority_lagging.persist_async(lagging_seq, lagging_ids);
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            *fail_next.lock().unwrap() = true;
+            let err = priority
+                .clear_with_snapshot(&sidebar, &HashSet::from(["A"]), observed)
+                .unwrap_err();
+            assert_eq!(err.downcast_ref::<ApiError>().unwrap().status_code(), 503);
+
+            release_tx.send(()).unwrap();
+            lagging_thread.join().unwrap();
+            assert_eq!(
+                writes.lock().unwrap().last(),
+                Some(&vec!["B".to_owned(), "A".to_owned()]),
+                "None 路径 503 失败后放行滞后 promote(\"B\")，磁盘最终必须包含 B"
+            );
+        }
+
+        // 2) `Some(db)`（真实 SQLite）路径：promote("B") 拿完 seq 后挂起在写盘前 -> clear 阶段 3 返回 503
+        //    -> 放行 promote("B") 后 SQLite 最终必须包含 "B"，绝不被水位静默吞掉。
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::storage::Database::open(dir.path()).unwrap();
+            let db_hook = db.clone();
+            let fail_next = Arc::new(Mutex::new(false));
+            let fail_hook = Arc::clone(&fail_next);
+            let writer: TestWriter = Arc::new(move |ids: &[String]| {
+                let mut fail = fail_hook.lock().unwrap();
+                if *fail {
+                    *fail = false;
+                    return Err(anyhow::anyhow!("simulated sqlite write failure"));
+                }
+                db_hook.write(crate::storage::Domain::Priority, &ids)
+            });
+            let priority = Arc::new(RecentPriority::new_with_db_and_test_writer(
+                dir.path(),
+                db.clone(),
+                writer,
+            ));
+            priority.promote("A");
+            assert_eq!(
+                db.load::<Vec<String>>(crate::storage::Domain::Priority)
+                    .unwrap(),
+                vec!["A".to_owned()]
+            );
+
+            let (lagging_seq, lagging_ids, observed) = {
+                let mut state = priority.state.lock().unwrap();
+                state.ids.insert(0, "B".to_owned());
+                state.revision += 2;
+                state.persist_seq += 1;
+                (state.persist_seq, state.ids.clone(), state.revision)
+            };
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let priority_lagging = Arc::clone(&priority);
+            let lagging_thread = std::thread::spawn(move || {
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                priority_lagging.persist_async(lagging_seq, lagging_ids);
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            *fail_next.lock().unwrap() = true;
+            let err = priority
+                .clear_with_snapshot(&sidebar, &HashSet::from(["A"]), observed)
+                .unwrap_err();
+            assert_eq!(err.downcast_ref::<ApiError>().unwrap().status_code(), 503);
+
+            release_tx.send(()).unwrap();
+            lagging_thread.join().unwrap();
+            assert_eq!(
+                db.load::<Vec<String>>(crate::storage::Domain::Priority)
+                    .unwrap(),
+                vec!["B".to_owned(), "A".to_owned()],
+                "Some(db) 路径 503 失败后 SQLite 必须包含 B，不得被阶段 2 水位吞掉"
+            );
+            let restored = RecentPriority::new(dir.path());
+            let mut restored_sidebar = json!({
+                "sideThreadsComplete": true,
+                "pinnedThreads": [],
+                "recent": []
+            });
+            restored.annotate(&mut restored_sidebar, restored.revision());
+            assert_eq!(restored_sidebar["recentPriorityIds"], json!(["B", "A"]));
+        }
+    }
+
+    #[test]
+    fn p1_2_sqlite_409_compensation_keeps_persist_gate_and_leaves_no_abandoned_clear() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        enum SyncAction {
+            GateAndWrite {
+                entered: mpsc::Sender<Vec<String>>,
+                proceed: mpsc::Receiver<()>,
+                written: mpsc::Sender<()>,
+            },
+            Fail(String),
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Database::open(dir.path()).unwrap();
+        let actions = Arc::new(Mutex::new(std::collections::VecDeque::<SyncAction>::new()));
+        let actions_hook = Arc::clone(&actions);
+        let db_hook = db.clone();
+        let writer: TestWriter = Arc::new(move |ids: &[String]| {
+            let next = actions_hook.lock().unwrap().pop_front();
+            match next {
+                Some(SyncAction::GateAndWrite {
+                    entered,
+                    proceed,
+                    written,
+                }) => {
+                    entered.send(ids.to_vec()).unwrap();
+                    proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let res = db_hook.write(crate::storage::Domain::Priority, &ids);
+                    let _ = written.send(());
+                    res
+                }
+                Some(SyncAction::Fail(msg)) => Err(anyhow::anyhow!(msg)),
+                None => db_hook.write(crate::storage::Domain::Priority, &ids),
+            }
+        });
+
+        let priority = Arc::new(RecentPriority::new_with_db_and_test_writer(
+            dir.path(),
+            db.clone(),
+            writer,
+        ));
+        priority.promote("db-keep");
+        priority.promote("db-clear");
+        let observed = priority.revision();
+        let sidebar = json!({
+            "sideThreadsComplete": true,
+            "pinnedThreads": [],
+            "recent": [
+                { "id": "db-clear", "backend": "claude", "status": { "type": "idle" }, "hasUnreadTurn": false },
+                { "id": "db-concurrent", "backend": "antigravity", "status": { "type": "idle" }, "hasUnreadTurn": false },
+                { "id": "db-keep", "backend": "codex", "status": { "type": "idle" }, "hasUnreadTurn": true }
+            ]
+        });
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        let (written_tx, written_rx) = mpsc::channel();
+        {
+            let mut q = actions.lock().unwrap();
+            q.push_back(SyncAction::GateAndWrite {
+                entered: entered_tx,
+                proceed: proceed_rx,
+                written: written_tx,
+            });
+            q.push_back(SyncAction::Fail("retry 503".into()));
+        }
+
+        let priority_c1 = Arc::clone(&priority);
+        let sidebar_c1 = sidebar.clone();
+        let c1 = std::thread::spawn(move || {
+            priority_c1.clear_with_snapshot(&sidebar_c1, &HashSet::from(["db-clear"]), observed)
+        });
+
+        // C1 进入阶段 3（仍持 persist_gate）但尚未把 ["db-keep"] 写入 SQLite。
+        let attempted = entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(attempted, vec!["db-keep"]);
+
+        // 并发 promote("db-concurrent") 先落盘，使 C1 随后的阶段 3 写盘真实将 SQLite 覆写为被放弃的 ["db-keep"]。
+        priority.promote("db-concurrent");
+        let next_observed = priority.revision();
+        assert_eq!(
+            db.load::<Vec<String>>(crate::storage::Domain::Priority)
+                .unwrap(),
+            vec!["db-concurrent", "db-clear", "db-keep"]
+        );
+
+        // 放行 C1 写入 ["db-keep"]；紧接着拉起并发重试 C2 争抢 persist_gate（且 C2 阶段 3 失败返回 503）。
+        proceed_tx.send(()).unwrap();
+        written_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let priority_c2 = Arc::clone(&priority);
+        let sidebar_c2 = sidebar.clone();
+        let c2 = std::thread::spawn(move || {
+            priority_c2.clear_with_snapshot(
+                &sidebar_c2,
+                &HashSet::from(["db-concurrent"]),
+                next_observed,
+            )
+        });
+
+        let err_c1 = c1.join().unwrap().unwrap_err();
+        assert_eq!(
+            err_c1.downcast_ref::<ApiError>().unwrap().status_code(),
+            409
+        );
+        let err_c2 = c2.join().unwrap().unwrap_err();
+        assert_eq!(
+            err_c2.downcast_ref::<ApiError>().unwrap().status_code(),
+            503
+        );
+
+        let expected = vec![
+            "db-concurrent".to_owned(),
+            "db-clear".to_owned(),
+            "db-keep".to_owned(),
+        ];
+        assert_eq!(
+            db.load::<Vec<String>>(crate::storage::Domain::Priority)
+                .unwrap(),
+            expected,
+            "409 补偿在 persist_gate 保护下完成后，SQLite 绝不得残留被放弃的清除结果 [\"db-keep\"]"
+        );
+        let restored = RecentPriority::new(dir.path());
+        let mut restored_sidebar = json!({
+            "sideThreadsComplete": true,
+            "pinnedThreads": [],
+            "recent": []
+        });
+        restored.annotate(&mut restored_sidebar, restored.revision());
+        assert_eq!(restored_sidebar["recentPriorityIds"], json!(expected));
+    }
+
+    #[test]
+    fn p2_1_fallback_write_failure_blocks_older_seq_overwrite_and_allows_newer_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let writes = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let fail_next = Arc::new(Mutex::new(false));
+        let writes_hook = Arc::clone(&writes);
+        let fail_hook = Arc::clone(&fail_next);
+        let writer: TestWriter = Arc::new(move |ids: &[String]| {
+            let mut fail = fail_hook.lock().unwrap();
+            if *fail {
+                *fail = false;
+                return Err(anyhow::anyhow!("simulated transient disk failure"));
+            }
+            writes_hook.lock().unwrap().push(ids.to_vec());
+            Ok(())
+        });
+
+        let priority = RecentPriority::new_with_test_writer(dir.path(), writer);
+        priority.promote("A");
+        assert_eq!(writes.lock().unwrap().len(), 1);
+        assert_eq!(writes.lock().unwrap().last(), Some(&vec!["A".to_owned()]));
+
+        // T2(seq=3) 尝试写盘失败 -> max_attempted_seq 推进到 3。
+        *fail_next.lock().unwrap() = true;
+        RecentPriority::persist_fallback_serialized(
+            dir.path(),
+            &priority.persist_lock,
+            3,
+            &["A".to_owned()],
+            priority.test_writer.as_ref(),
+        );
+        assert_eq!(writes.lock().unwrap().len(), 1);
+
+        // 滞后的 T1(seq=2) 不得在 T2(seq=3) 写盘失败后反超覆盖旧快照 ["B", "A"]。
+        RecentPriority::persist_fallback_serialized(
+            dir.path(),
+            &priority.persist_lock,
+            2,
+            &["B".to_owned(), "A".to_owned()],
+            priority.test_writer.as_ref(),
+        );
+        assert_eq!(
+            writes.lock().unwrap().len(),
+            1,
+            "滞后更小 seq 快照不得在更高 seq 写盘失败后反超覆盖"
+        );
+        assert_eq!(writes.lock().unwrap().last(), Some(&vec!["A".to_owned()]));
+
+        // 更新的 T3(seq=4) 仍可正常落盘恢复最新状态。
+        RecentPriority::persist_fallback_serialized(
+            dir.path(),
+            &priority.persist_lock,
+            4,
+            &["C".to_owned(), "A".to_owned()],
+            priority.test_writer.as_ref(),
+        );
+        assert_eq!(writes.lock().unwrap().len(), 2);
+        assert_eq!(
+            writes.lock().unwrap().last(),
+            Some(&vec!["C".to_owned(), "A".to_owned()])
+        );
     }
 }

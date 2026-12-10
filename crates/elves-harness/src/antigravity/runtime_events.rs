@@ -2044,7 +2044,15 @@ impl Antigravity {
             .lock()
             .await
             .get(thread_id)
-            .map(|map| map.values().map(|p| p.view().clone()).collect())
+            .map(|map| {
+                map.values()
+                    .map(|p| {
+                        let mut req = p.view().clone();
+                        crate::public_sanitize::sanitize_public_request(&mut req);
+                        req
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         self.publish(json!({
             "method": "remote/requestsChanged",

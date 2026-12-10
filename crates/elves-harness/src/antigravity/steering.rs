@@ -1153,7 +1153,8 @@ impl Antigravity {
             self.publish(json!({"method":"item/updated","params":{"threadId":id,"turnId":turn_id,"item":clean}}));
         }
         if inserted {
-            self.publish(json!({"method":"item/updated","params":{"threadId":id,"turnId":turn_id,"item":item}}));
+            let clean = super::turn_sync::sanitize_emitted_item(item);
+            self.publish(json!({"method":"item/updated","params":{"threadId":id,"turnId":turn_id,"item":clean}}));
             if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
                 controller.engines.conversation_naming.accepted_existing(id, &message.payload,
                     &json!({"ok":true,"threadId":id,"clientUserMessageId":message.id,"confirmed":true,"deliveryState":"accepted"}));
