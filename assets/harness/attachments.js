@@ -279,6 +279,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   const loadingSpinner = document.createElement("span");
   loadingSpinner.className = "file-video-loading-spinner";
   loadingSpinner.setAttribute("aria-hidden", "true");
+  if (typeof icon === "function") loadingSpinner.append(icon("sessionActive"));
   const loadingText = document.createElement("span");
   loadingText.className = "file-video-loading-text";
   loadingText.textContent = "正在加载…";

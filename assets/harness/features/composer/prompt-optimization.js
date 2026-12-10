@@ -9,6 +9,7 @@ import {
 import { createButton, setButtonLoading } from "../../ui/button.js";
 import { confirmAction, createModalDialog } from "../../ui/dialog.js";
 import { element } from "../../ui/dom.js";
+import { icon } from "../../ui/icons.js";
 import { createTextarea } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
@@ -262,7 +263,9 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
     if (instanceControl) instanceControl.disabled = busy || readOnly;
     if (modelControl) {
       modelControl.disabled = busy || readOnly || loadingModels || !ready;
+      const wasLoading = Boolean(modelControl.classList?.contains?.("is-loading"));
       modelControl.classList?.toggle("is-loading", loadingModels);
+      if (wasLoading !== loadingModels) setSelectValue(modelControl, modelControl.value);
     }
     if (effortControl) effortControl.disabled = busy || readOnly || loadingModels || !ready;
     if (styleControl) styleControl.disabled = busy || readOnly;
@@ -664,7 +667,20 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
       };
 
       instanceControl = selectControl("prompt-optimization-instance", "会话实例", instanceChoices, draft.instanceId);
-      modelControl = selectControl("prompt-optimization-model", "优化模型", [{ value: "", label: "正在读取模型…" }], "");
+      const renderModelSelectValue = selected => {
+        const label = selected?.label || "正在读取模型…";
+        const items = [];
+        if (loadingModels) {
+          const loadingSpinner = element("span", "ui-mini-spinner");
+          loadingSpinner.setAttribute("aria-hidden", "true");
+          if (typeof icon === "function") loadingSpinner.append(icon("sessionActive"));
+          items.push(loadingSpinner);
+        }
+        items.push(element("span", "select-label", label));
+        if (typeof icon === "function") items.push(icon("chevron"));
+        return items;
+      };
+      modelControl = selectControl("prompt-optimization-model", "优化模型", [{ value: "", label: "正在读取模型…" }], "", "", renderModelSelectValue);
       // 用户要求模型输入同时支持搜索与手填名称，不能在目录很少或为空时隐藏搜索框。
       modelControl.searchMode = "on";
       configureModelMenuWidth(modelControl);

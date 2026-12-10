@@ -159,6 +159,7 @@ export function showLogin() {
   });
   submit.id = "pair-submit";
   const spinner = element("span", "spinner"); spinner.hidden = true; spinner.setAttribute("aria-hidden", "true");
+  if (typeof icon === "function") spinner.append(icon("sessionActive"));
   const submitText = element("span", "", "连接");
   submit.append(spinner, submitText);
   const status = element("p", "pair-status muted");

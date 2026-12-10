@@ -837,6 +837,7 @@ export function mountMcpSettings(host) {
         if (busy) {
           const spin = element("span", "mcp-cell-spinner");
           spin.setAttribute("aria-label", "正在同步");
+          if (typeof icon === "function") spin.append(icon("sessionActive"));
           hit.append(spin);
         } else {
           const focusKey = `cell:${server.id}::${inst.id}`;
@@ -973,7 +974,10 @@ export function mountMcpSettings(host) {
           pill.setAttribute("aria-pressed", String(checked));
           pill.disabled = disabled;
           if (busy) {
-            pill.append(element("span", "mcp-cell-spinner mcp-cell-spinner--sm"));
+            const pillSpin = element("span", "mcp-cell-spinner mcp-cell-spinner--sm");
+            pillSpin.setAttribute("aria-hidden", "true");
+            if (typeof icon === "function") pillSpin.append(icon("sessionActive"));
+            pill.append(pillSpin);
           } else {
             pill.append(element("span", "mcp-pill-box"));
           }

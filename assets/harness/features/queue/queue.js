@@ -561,7 +561,14 @@ function renderQueuedMessages(messages, previous = null, pane = null) {
       : retryable ? "重试此队列消息" : "引导此队列消息",
       () => void (manualPaused ? resumeQueuedMessage(threadId, messageId, pane) : steerQueuedMessage(threadId, messageId, pane)),
       "queued-steer-button");
-    steer.append(pendingInFlight ? element("span", "spinner") : icon(retryable ? "retry" : compact ? "compactContext" : "steer"),
+    const steerIndicator = (() => {
+      if (!pendingInFlight) return icon(retryable ? "retry" : compact ? "compactContext" : "steer");
+      const spin = element("span", "spinner");
+      spin.setAttribute("aria-hidden", "true");
+      if (typeof icon === "function") spin.append(icon("sessionActive"));
+      return spin;
+    })();
+    steer.append(steerIndicator,
       element("span", "", accepted ? "已发送"
         : steering ? compact ? "执行中" : "引导中"
         : pausing ? "暂停中"

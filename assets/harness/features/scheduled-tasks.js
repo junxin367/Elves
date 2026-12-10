@@ -687,9 +687,15 @@ export function mountScheduledTasksPage(root) {
   projectSelect.selectAllowEmpty = true;
 
   const modelSelect = selectControl("scheduled-model", "选择请求模型", [], "",
-    "scheduled-select select-trigger--md", selected => loadingModels
-      ? [element("span", "select-label", "等待目录…"), element("span", "ui-mini-spinner")]
-      : [element("span", "select-label", selected?.label || "先选择实例"), icon("chevron")]);
+    "scheduled-select select-trigger--md", selected => {
+      if (!loadingModels) {
+        return [element("span", "select-label", selected?.label || "先选择实例"), icon("chevron")];
+      }
+      const loadingSpinner = element("span", "ui-mini-spinner");
+      loadingSpinner.setAttribute("aria-hidden", "true");
+      if (typeof icon === "function") loadingSpinner.append(icon("sessionActive"));
+      return [element("span", "select-label", "等待目录…"), loadingSpinner];
+    });
   // 任务模型与聊天、设置模型使用同一自动搜索门槛及统一菜单宽度，实例与思考深度仍默认关闭。
   modelSelect.searchMode = "auto";
   configureModelMenuWidth(modelSelect);

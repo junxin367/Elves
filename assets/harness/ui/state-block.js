@@ -89,8 +89,10 @@ function resolveStateBlockActions(actions) {
 function renderStateBlockVisual(iconWrap, kind, iconName) {
   if (!iconWrap) return;
   if (kind === "loading") {
+    // 用户要求全站加载指示统一采用方案 B 星轨彗星（sessionActive），替代旧 CSS 边框圆环。
     const spinner = createStateBlockNode("span", "ui-spinner");
     setStateBlockAttr(spinner, "aria-hidden", "true");
+    if (typeof icon === "function") spinner.append(icon("sessionActive"));
     iconWrap.className = "ui-state-spinner-slot";
     iconWrap.replaceChildren(spinner);
     return;

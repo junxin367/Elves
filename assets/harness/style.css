@@ -546,18 +546,20 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-button>.ui-icon,.ui-button-content>.ui-icon,.ui-button>svg,.ui-button-content>svg{display:inline-flex;align-items:center;justify-content:center;flex:0 0 1em;width:1em;height:1em}
 .ui-button-content{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-width:0}
 .ui-button-label{display:inline-block;min-width:0;line-height:1.2;overflow:hidden;text-overflow:ellipsis}
-.ui-button-spinner{display:none;position:absolute;width:1em;height:1em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%}
+/* 用户要求全站加载与发送中指示统一采用方案 B 星轨彗星（sessionActive），彻底移除旧版 CSS 边框圆环转圈；
+ * 统一在 @harness-shared-ui 块内维护星轨基础动画与容器规则，使工作区与独立代理管理器自动共享同一星轨图形与相位动画。 */
+.session-active-track{stroke:var(--line);stroke:color-mix(in srgb,var(--text) 16%,transparent)}
+.session-active-rotor{transform-origin:8px 8px;animation:session-active-orbit 1.15s cubic-bezier(.42,.08,.58,.92) infinite}
+.session-active-halo{transform-box:fill-box;transform-origin:center;animation:session-active-halo 1.15s ease-in-out infinite}
+@keyframes session-active-orbit{to{transform:rotate(360deg)}}
+@keyframes session-active-halo{0%,100%{opacity:.2;transform:scale(.92)}50%{opacity:.36;transform:scale(1.12)}}
+:is(.ui-button-spinner,.ui-spinner,.ui-mini-spinner,.spinner,.instance-version-tag-spinner,.file-video-loading-spinner,.mcp-cell-spinner)>:is(.ui-icon,svg){width:100%;height:100%;color:inherit}
+:is(.ui-button-spinner,.ui-spinner,.ui-mini-spinner,.spinner,.instance-version-tag-spinner,.file-video-loading-spinner,.mcp-cell-spinner) svg{overflow:visible}
+:is(.ui-button-spinner,.instance-version-tag-spinner,.file-video-loading-spinner,.media-preview-loading-label>.spinner,.pair-submit>.spinner) .session-active-track{stroke:currentColor;stroke-opacity:.24}
+.ui-button-spinner{display:none;position:absolute;width:16px;height:16px;align-items:center;justify-content:center;color:currentColor}
 .ui-button[aria-busy=true]>.ui-button-content{visibility:hidden}
-.ui-button[aria-busy=true]>.ui-button-spinner{display:inline-block;animation:thread-spin .75s linear infinite}
-@media(prefers-reduced-motion:reduce){.ui-button[aria-busy=true]>.ui-button-spinner{animation:none}}
-/* 用户要求编辑会话消息发送按钮等接入方案 B 星轨彗星（sessionActive）的按钮加载态：
- * 复用 .ui-button 锁宽占位容器，关闭外层 CSS 边框转圈（border/thread-spin）防止双重旋转，
- * 内层 16px 星轨彗星 SVG 沿用按钮文字色（currentColor），底轨按 24% 透明度派生以适配实心主按钮，overflow:visible 保留柔光晕。 */
-.ui-button-spinner.ui-button-spinner--icon{width:16px;height:16px;border:0;border-radius:0;align-items:center;justify-content:center}
-.ui-button[aria-busy=true]>.ui-button-spinner.ui-button-spinner--icon{display:inline-flex;animation:none}
-.ui-button-spinner.ui-button-spinner--icon>.ui-icon{width:16px;height:16px;color:currentColor}
-.ui-button-spinner.ui-button-spinner--icon>.ui-icon>svg{overflow:visible}
-.ui-button-spinner.ui-button-spinner--icon .session-active-track{stroke:currentColor;stroke-opacity:.24}
+.ui-button[aria-busy=true]>.ui-button-spinner{display:inline-flex}
+.ui-button[aria-busy=true]{opacity:1;cursor:wait}
 .ui-button--secondary{border-color:var(--line);background:var(--control-bg,var(--bg));color:var(--text)}
 @media(hover:hover) and (pointer:fine){.ui-button--secondary:hover:not(:disabled){background:var(--control-hover,var(--hover))}}
 .ui-button--secondary:active:not(:disabled){background:var(--hover)}
@@ -715,8 +717,8 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 /* 用户审定的 State Block D+E 融合定稿（ui/state-block.js 与代理管理器 HarnessStateBlock 共用）：
  * 方案 D：细腻径向点阵底纹 + 微投影独立图标盒（40/30px）+ 错误/受限态仅图标后局部柔和光晕（不整块铺红）；
  * 方案 E：default（独立主区纵向居中）与 compact（卡片/表格/侧栏横向紧凑）双密度，避免小容器出现大空块；
- * 加载态保留认可的虚线轻底色 + 16px 线性旋转环，同样适配双密度。 */
-.ui-spinner{display:inline-block;width:16px;height:16px;border:2px solid color-mix(in srgb,var(--line) 82%,var(--muted));border-top-color:var(--accent-solid,var(--primary-bg));border-radius:50%;animation:thread-spin .7s linear infinite;flex:0 0 16px}
+ * 加载态保留认可的虚线轻底色 + 16px 星轨彗星（sessionActive），同样适配双密度。 */
+.ui-spinner{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;color:var(--accent-solid,var(--primary-bg));flex:0 0 16px}
 .ui-state-block{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:10px;padding:24px 18px 20px;border:1px solid var(--line);border-radius:var(--radius-popup,12px);background:var(--bg);overflow:hidden;isolation:isolate}
 .ui-state-block[hidden]{display:none}
 .ui-state-block::before{content:"";position:absolute;inset:0;z-index:-2;pointer-events:none;background-image:radial-gradient(color-mix(in srgb,var(--text) 11%,transparent) 1px,transparent 1px);background-size:14px 14px;mask-image:radial-gradient(ellipse 75% 75% at 50% 42%,#000 30%,transparent 100%);-webkit-mask-image:radial-gradient(ellipse 75% 75% at 50% 42%,#000 30%,transparent 100%)}
@@ -838,7 +840,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-datetime-confirm{flex-shrink:0}
 .ui-datetime-select-popup{font-variant-numeric:tabular-nums}
 @media(max-width:760px){.ui-datetime-body{flex-direction:column}.ui-datetime-presets{width:100%;flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 12px;border-right:0;border-bottom:1px solid var(--line)}.ui-datetime-preset{width:auto;min-height:26px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);font-size:var(--control-font-size-sm)}.ui-datetime-content,.ui-datetime-calendar{width:min(326px,calc(100vw - 16px))}.ui-datetime-time-select{height:32px;min-height:32px}}
-@media(prefers-reduced-motion:reduce){.ui-datetime-popover,.ui-menu-closing,.ui-spinner,.ui-switch[aria-busy=true]::after{animation:none!important}.ui-switch,.ui-switch::after,.ui-checkbox,.ui-segmented-item{transition:none}}
+@media(prefers-reduced-motion:reduce){.ui-datetime-popover,.ui-menu-closing,.ui-switch[aria-busy=true]::after,.session-active-rotor,.session-active-halo{animation:none!important}.ui-switch,.ui-switch::after,.ui-checkbox,.ui-segmented-item{transition:none}}
 /* @harness-shared-ui:end button-input-datetime */
 /* 用户要求全站加载与读取态遵循 DESIGN.md 第 26～31.1 / 49 / 101～102 条：
  * 1) 待加载区域使用与最终结构 1:1 等高的整行纯骨架（绝不在同一行混搭实字/实控件与骨架）；
@@ -854,7 +856,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-skel--pill{border-radius:999px}
 .ui-skel--ctrl{height:var(--settings-control-height,36px);border-radius:var(--radius-control,8px);border:1px solid color-mix(in srgb,var(--line) 68%,transparent)}
 .ui-skel--switch{width:34px;height:20px;border-radius:999px;flex:0 0 auto}
-.ui-mini-spinner{display:inline-block;width:13px;height:13px;flex:0 0 13px;border:2px solid color-mix(in srgb,var(--text-secondary) 35%,transparent);border-top-color:var(--accent-solid,var(--primary-bg));border-radius:50%;animation:thread-spin .75s linear infinite}
+.ui-mini-spinner{display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;flex:0 0 13px;color:var(--accent-solid,var(--primary-bg))}
 .ui-icon-spinning>.ui-icon,.ui-icon-spinning>svg{animation:thread-spin .85s linear infinite;color:var(--accent-solid,var(--primary-bg))}
 .ui-revalidating-host{position:relative}
 .ui-revalidating-bar{position:absolute;top:0;left:0;right:0;height:2px;overflow:hidden;border-radius:2px;pointer-events:none;opacity:0;transition:opacity var(--duration-control);z-index:5}
@@ -1284,7 +1286,6 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .prompt-optimization-settings-field>span,.prompt-optimization-prompt-heading{font-size:.857143rem;color:var(--muted)}
 .prompt-optimization-settings .select-trigger{width:100%;min-width:0;min-height:36px;background:var(--composer-bg,var(--side))}
 .prompt-optimization-settings .select-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.prompt-optimization-settings .select-trigger.is-loading::before{content:"";width:13px;height:13px;border:1.6px solid color-mix(in srgb,var(--muted) 32%,transparent);border-top-color:var(--muted);border-radius:50%;animation:thread-spin .7s linear infinite;flex-shrink:0}
 :root:not([data-input-modality=pointer]) .prompt-optimization-settings .select-trigger:focus-visible,.prompt-optimization-settings .select-trigger[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
 @media(hover:hover) and (pointer:fine){.prompt-optimization-settings .select-trigger:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
 .prompt-optimization-context-row{grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:36px;margin-top:2px;padding:6px 0 0;border-top:1px solid color-mix(in srgb,var(--line) 70%,transparent)}
@@ -1578,15 +1579,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .thread-row>.thread-state.active{color:var(--session-status-active)}
 .thread-row>.thread-state.scheduled{color:var(--session-status-scheduled)}
 .thread-row>.thread-state.background{color:var(--session-status-background)}
-/* 用户确认方案 B（星轨彗星）：统一侧栏列表、右侧侧边标签、相关会话菜单、发送中与正文进行中动效；
+/* 用户确认方案 B（星轨彗星）：统一侧栏列表、右侧侧边标签、相关会话菜单、发送中与正文进行中动效（基础星轨动画已收口至上方 @harness-shared-ui）；
    overflow:visible 保护 16px 画布边缘的领航柔光晕，仅驱动 transform/opacity 避免布局重排。
    用户要求全站彗星保持一致相位：session-active-orbit / session-active-halo 关键帧名与 ui/icons.js 的 installSessionActiveAnimationSync 联动，改名须同步核对。 */
 .thread-state.active>svg,.workspace-reader-tab-icon.active>svg,.session-related-menu-state.active>svg{overflow:visible}
-.session-active-track{stroke:var(--line);stroke:color-mix(in srgb,var(--text) 16%,transparent)}
-.session-active-rotor{transform-origin:8px 8px;animation:session-active-orbit 1.15s cubic-bezier(.42,.08,.58,.92) infinite}
-.session-active-halo{transform-box:fill-box;transform-origin:center;animation:session-active-halo 1.15s ease-in-out infinite}
-@keyframes session-active-orbit{to{transform:rotate(360deg)}}
-@keyframes session-active-halo{0%,100%{opacity:.2;transform:scale(.92)}50%{opacity:.36;transform:scale(1.12)}}
 .project-header{margin-top:0;border-radius:var(--radius-control)}
 .project-title{display:flex;gap:8px;align-items:center;min-height:32px;padding:6px 8px;font-weight:400;line-height:20px}
 .project-title>.ui-icon{width:16px;height:16px;color:var(--muted)}
@@ -2057,7 +2053,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .tool-state.is-interrupted{color:var(--muted);opacity:.78}
 .tool-state.is-unknown{color:var(--warning-text,var(--warning))}
 .tool-state:is(.is-done,.is-failed,.is-interrupted,.is-unknown)>svg{width:14px;height:14px}
-.spinner{display:inline-block;width:12px;height:12px;border:1.5px solid var(--line);border-top-color:var(--muted);border-right-color:var(--muted);border-radius:50%;animation:thread-spin 1s linear infinite;flex-shrink:0}
+.spinner{display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;color:var(--accent-solid,var(--primary-bg));flex-shrink:0}
+.media-preview-loading-label>.spinner,.pair-submit>.spinner{color:currentColor}
 /* 用户要求会话内容流光每行统一只显示单个流光，长行首尾呼应、短行避免过于频繁：
  * 1. 保留底色 var(--muted) + 经明暗可读性校正的 var(--accent-text, var(--accent)) 轻主题微光 9 色标钟形波束；
  * 2. 以 @property --working-shimmer-progress (0 -> 1, 2.5s linear) 驱动双层 no-repeat 固定宽度光束（--working-shimmer-beam: 11em），
@@ -3940,7 +3937,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-version-tag--retry:active:not(:disabled){background:color-mix(in srgb,var(--danger) 28%,transparent)}
 .instance-version-tag--busy,.instance-version-tag.instance-version-tag--busy:disabled{background:color-mix(in srgb,var(--info) 12%,transparent);border-color:color-mix(in srgb,var(--info) 34%,transparent);color:var(--info);opacity:1;cursor:default}
 .instance-version-tag:disabled:not(.instance-version-tag--busy){opacity:.45;cursor:not-allowed}
-.instance-version-tag-spinner{display:inline-block;width:11px;height:11px;flex:0 0 11px;border:1.7px solid currentColor;border-right-color:transparent;border-radius:50%;animation:thread-spin .75s linear infinite}
+.instance-version-tag-spinner{display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;flex:0 0 12px;color:currentColor}
 .instance-version-inline-link{display:inline;height:auto;min-height:0;padding:0 2px;margin-left:4px;border:0;border-radius:4px;background:transparent;color:var(--accent-text);font:inherit;font-size:inherit;line-height:inherit;text-decoration:underline;text-underline-offset:2px;vertical-align:baseline;cursor:pointer}
 .appearance-card .appearance-field.instance-path-row>.appearance-field-copy{flex:1 1 180px}
 .instance-path-control{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex:0 1 62%;min-width:0}
@@ -3952,7 +3949,7 @@ body{font-weight:var(--ui-font-weight,400)}
 @media(hover:hover) and (pointer:fine){.instance-path-copy:hover:not(:disabled){background:var(--hover);color:var(--text)}.instance-path-copy.is-copied:hover:not(:disabled){color:var(--green)}}
 .instance-path-copy.is-copied{color:var(--green)}
 .instance-upgrade-log-pre{margin:0;padding:12px;max-height:50vh;max-height:50dvh;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--code);color:var(--text);font-family:var(--code-font-family,"Cascadia Code",Consolas,monospace);font-size:var(--code-font-size,.85714rem);line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;scrollbar-width:thin}
-@media(prefers-reduced-motion:reduce){.instance-version-tag-spinner{animation:none}}
+@media(prefers-reduced-motion:reduce){.instance-version-tag-spinner .session-active-rotor,.instance-version-tag-spinner .session-active-halo{animation:none}}
 /* 用户要求 Codex 记忆卡片「删除 Codex 记忆」提供危险红按钮，与普通按钮形成明确视觉区分。 */
 .instance-danger-btn{height:32px;min-height:32px;min-width:48px;padding:0 var(--ui-button-pad-x,10px);border:1px solid color-mix(in srgb,var(--danger) 45%,transparent);border-radius:var(--radius-control);background:color-mix(in srgb,var(--danger) 12%,transparent);color:var(--danger);font:inherit;font-size:var(--control-font-size-sm);font-weight:500;line-height:1.2;white-space:nowrap;cursor:pointer}
 .instance-danger-btn:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 20%,transparent)}
@@ -4054,7 +4051,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-model-option{display:block;width:100%;min-height:var(--menu-item-height);padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border:0;border-radius:var(--radius-control);background:transparent;color:var(--text);font:inherit;font-size:var(--menu-font-size);line-height:1.4;text-align:left;overflow-wrap:anywhere;cursor:pointer}
 .instance-api-model-option:hover,.instance-api-model-option[aria-selected=true],.instance-api-model-option.is-highlighted{background:var(--control-hover,var(--hover))}
 .instance-api-model-menu-empty{padding:8px var(--menu-item-padding-inline);color:var(--muted);font-size:var(--control-font-size-sm)}
-@media(prefers-reduced-motion:reduce){.instance-api-btn[aria-busy=true]>.instance-api-btn-spinner,.instance-api-model-menu{animation:none}}
+@media(prefers-reduced-motion:reduce){.instance-api-model-menu{animation:none}}
 @media(max-width:640px){.instance-api-model-scroll{overflow-x:auto}.instance-api-map-table,.instance-api-model-table{min-width:560px}}
 @media(max-width:520px){.instance-api-connection-grid{grid-template-columns:1fr}}
 /* 用户要求命名实例与模型保持同排，左侧实例、右侧关联模型；长名称省略，不把模型挤到下一行。
@@ -4377,10 +4374,10 @@ body{font-weight:var(--ui-font-weight,400)}
 .file-video-overlay-play:hover{background:rgba(0,0,0,.56)}
 @media(hover:hover) and (pointer:fine){.file-video-overlay-play:hover:not(:disabled){background:rgba(0,0,0,.74);border-color:#fffa;transform:scale(1.05)}}
 .file-video-overlay-play:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
-/* 用户确认方案 A：缓冲态使用画面内居中毛玻璃胶囊（旋转环 + 文案），pointer-events:none 不阻挡点击暂停，仅动画 opacity/transform。 */
+/* 用户确认方案 A：缓冲态使用画面内居中毛玻璃胶囊（星轨彗星 + 文案），pointer-events:none 不阻挡点击暂停，仅动画 opacity/transform。 */
 .file-video-loading{position:absolute;left:50%;top:50%;z-index:2;display:inline-flex;align-items:center;justify-content:center;gap:8px;max-width:calc(100% - 24px);padding:8px 14px;border:1px solid rgba(255,255,255,.18);border-radius:999px;background:rgba(17,19,24,.72);color:#f3f4f6;font-size:.75rem;font-weight:500;line-height:1.2;white-space:nowrap;box-shadow:0 6px 20px rgba(0,0,0,.36);backdrop-filter:blur(8px);pointer-events:none;opacity:0;visibility:hidden;transform:translate(-50%,-50%) scale(.96);transition:opacity 120ms ease-in,transform 120ms ease-in,visibility 0s linear 120ms}
 .file-video-loading.is-visible{opacity:1;visibility:visible;transform:translate(-50%,-50%) scale(1);transition:opacity 150ms ease-out,transform 150ms ease-out,visibility 0s linear 0s}
-.file-video-loading-spinner{display:inline-block;width:14px;height:14px;flex:0 0 14px;border:2px solid rgba(255,255,255,.28);border-top-color:#fff;border-radius:50%;animation:thread-spin .75s linear infinite}
+.file-video-loading-spinner{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;flex:0 0 15px;color:#fff}
 .file-video-loading-text{overflow:hidden;text-overflow:ellipsis}
 /* 失败浮层位于控制栏上方（底部留白 44px 避让 .file-video-controls），遵循 DESIGN.md 第 9.1 节与 32px 按钮比例。 */
 .file-video-error{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:center;padding:12px 12px 44px;background:rgba(17,19,24,.68);backdrop-filter:blur(4px);opacity:0;visibility:hidden;pointer-events:none;transition:opacity 120ms ease-in,visibility 0s linear 120ms}
@@ -4684,7 +4681,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .mcp-check-hit{position:relative;display:inline-grid;place-items:center;width:32px;height:32px;border-radius:var(--radius-control,8px);cursor:pointer;transition:background-color var(--duration-control,150ms)}
 @media(hover:hover) and (pointer:fine){.mcp-check-hit:hover:not(.is-disabled){background:var(--hover)}}
 .mcp-check-hit.is-disabled{cursor:not-allowed}
-.mcp-cell-spinner{display:inline-block;width:16px;height:16px;border:2px solid color-mix(in srgb,var(--accent-solid) 25%,transparent);border-top-color:var(--accent-solid);border-radius:50%;animation:mcp-spin .7s linear infinite}
+.mcp-cell-spinner{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;color:var(--accent-solid)}
 .mcp-cell-spinner--sm{width:14px;height:14px}
 .mcp-tip-wrap{display:inline-flex;align-items:center}
 
@@ -4821,7 +4818,6 @@ body{font-weight:var(--ui-font-weight,400)}
 .skill-detail-file-size{color:var(--muted);font-variant-numeric:tabular-nums}
 
 @keyframes mcp-scan{0%{transform:translateX(-120%)}100%{transform:translateX(360%)}}
-@keyframes mcp-spin{to{transform:rotate(360deg)}}
 
 @media(max-width:760px){
   .mcp-page-header{flex-direction:column;gap:12px;margin-bottom:10px}

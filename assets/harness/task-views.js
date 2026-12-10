@@ -242,7 +242,9 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
     const heading=element("div","task-view-heading");
     headingStatus=element("span","task-heading-status");
     headingStatus.setAttribute("aria-hidden","true");
-    headingStatus.append(element("span","ui-mini-spinner"));
+    const headingComet=element("span","ui-mini-spinner");
+    if(typeof icon==="function")headingComet.append(icon("sessionActive"));
+    headingStatus.append(headingComet);
     heading.append(element("h2","","后台任务"),headingStatus);
     section.append(heading,note,body);
   }

@@ -3,6 +3,7 @@
 
 import { AlertTriangle, FolderOpen, Lock, Search } from "lucide-react";
 import * as React from "react";
+import { CometSpinnerSvg } from "./CometSpinnerSvg";
 import type { HarnessStateBlockDensity, HarnessStateBlockKind } from "@harness-ui/state-block.js";
 
 export type { HarnessStateBlockDensity, HarnessStateBlockKind };
@@ -58,7 +59,9 @@ export function HarnessStateBlock({
       <div className="ui-state-main">
         {kind === "loading" ? (
           <span className="ui-state-spinner-slot" aria-hidden="true">
-            <span className="ui-spinner" />
+            <span className="ui-spinner">
+              <CometSpinnerSvg />
+            </span>
           </span>
         ) : (
           <span className="ui-state-icon" aria-hidden="true">

@@ -336,7 +336,7 @@ async function startFixtureServer() {
 <body>
   <div id="stage"></div>
   <div id="hidden-box" style="display:none"></div>
-  <div id="unrelated" class="ui-spinner" style="margin-top:24px"></div>
+  <div id="unrelated" style="margin-top:24px;width:16px;height:16px;animation:thread-spin .7s linear infinite"></div>
 </body>
 </html>`;
   const server = http.createServer(async (req, res) => {
@@ -441,7 +441,7 @@ test("真实无头 Chromium 验收：分时挂载与隐藏重显的星轨彗星�
       stage.append(makeItem("comet-b"));
       const lateSpinner = document.createElement("span");
       lateSpinner.id = "late-spinner";
-      lateSpinner.className = "ui-spinner";
+      lateSpinner.style.cssText = "display:inline-block;width:16px;height:16px;animation:thread-spin .7s linear infinite";
       stage.append(lateSpinner);
       await sleep(320);
 

@@ -4,6 +4,7 @@
 import { preserveBackgroundTaskSnapshot } from "../../background-tasks.js";
 import { createButton } from "../../ui/button.js";
 import { $, element } from "../../ui/dom.js";
+import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import {
   renderApprovals, renderMessages, renderSidebar, resolvePending, scheduleMessages,
@@ -622,7 +623,10 @@ export function historyPlaceholder() {
       createButton({ label: "重试", accessibleLabel: "重试加载最新消息", title: false, variant: "text", onClick: () => void loadHistory() }));
   } else {
     node.setAttribute("role", "status");
-    node.append(element("span", "spinner"), document.createTextNode(" 正在加载最新消息…"));
+    const spin = element("span", "spinner");
+    spin.setAttribute("aria-hidden", "true");
+    if (typeof icon === "function") spin.append(icon("sessionActive"));
+    node.append(spin, document.createTextNode(" 正在加载最新消息…"));
   }
   return node;
 }

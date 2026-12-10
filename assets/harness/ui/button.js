@@ -73,34 +73,44 @@ function resolveIconNode(iconInput) {
   return iconInput;
 }
 
-function normalizeLoadingIcon(loadingIcon) {
-  return typeof loadingIcon === "string" ? loadingIcon.trim() : "";
+function resolveLoadingIcon(loadingIcon) {
+  if (loadingIcon === false) return "";
+  if (typeof loadingIcon === "string") {
+    const trimmed = loadingIcon.trim();
+    return trimmed || "sessionActive";
+  }
+  return "sessionActive";
 }
 
-function createSpinnerNode(makeNode, loadingIcon = "") {
-  const iconName = normalizeLoadingIcon(loadingIcon);
-  const glyph = iconName && typeof icon === "function" ? icon(iconName) : null;
-  const spinner = makeNode("span", glyph ? "ui-button-spinner ui-button-spinner--icon" : "ui-button-spinner");
+function tryCreateLoadingGlyph(iconName) {
+  if (!iconName || typeof icon !== "function") return null;
+  try {
+    return icon(iconName);
+  } catch {
+    return null;
+  }
+}
+
+function createSpinnerNode(makeNode, loadingIcon = "sessionActive") {
+  const spinner = makeNode("span", "ui-button-spinner");
   setAttr(spinner, "aria-hidden", "true");
+  const iconName = resolveLoadingIcon(loadingIcon);
+  const glyph = tryCreateLoadingGlyph(iconName);
   if (glyph) {
     setAttr(glyph, "aria-hidden", "true");
+    if (spinner.dataset) spinner.dataset.loadingIcon = iconName;
     spinner.append(glyph);
   }
   return spinner;
 }
 
-function syncSpinnerIcon(spinner, loadingIcon = "") {
+function syncSpinnerIcon(spinner, loadingIcon = "sessionActive") {
   if (!spinner) return;
-  const iconName = normalizeLoadingIcon(loadingIcon);
-  if (!iconName || typeof icon !== "function") return;
-  if (spinner.dataset?.loadingIcon === iconName) return;
-  const glyph = icon(iconName);
+  const iconName = resolveLoadingIcon(loadingIcon);
+  if (!iconName || spinner.dataset?.loadingIcon === iconName) return;
+  const glyph = tryCreateLoadingGlyph(iconName);
   if (!glyph) return;
   setAttr(glyph, "aria-hidden", "true");
-  if (spinner.classList?.add) spinner.classList.add("ui-button-spinner--icon");
-  else if (!String(spinner.className || "").split(/\s+/).includes("ui-button-spinner--icon")) {
-    spinner.className = `${spinner.className || "ui-button-spinner"} ui-button-spinner--icon`.trim();
-  }
   if (spinner.dataset) spinner.dataset.loadingIcon = iconName;
   if (typeof spinner.replaceChildren === "function") spinner.replaceChildren(glyph);
   else {
@@ -143,7 +153,7 @@ export function applyButton(node, {
       labelNode: null,
       contentNode: null,
       spinnerNode: null,
-      loadingIcon: "",
+      loadingIcon: "sessionActive",
       baseAccessible,
       preLoadingAria: "",
       baseTitle: node.title || "",
@@ -175,7 +185,7 @@ export function createButton({
   iconPosition = "start",
   loading = false,
   supportLoading = false,
-  loadingIcon = "",
+  loadingIcon = "sessionActive",
   busyLabel = "",
   disabled = false,
   id = "",
@@ -234,9 +244,6 @@ export function createButton({
       contentNode = createNode("span", "ui-button-content");
       contentNode.append(...items);
       spinnerNode = createSpinnerNode(createNode, loadingIcon);
-      if (spinnerNode && normalizeLoadingIcon(loadingIcon) && spinnerNode.dataset) {
-        spinnerNode.dataset.loadingIcon = normalizeLoadingIcon(loadingIcon);
-      }
       node.append(contentNode, spinnerNode);
     } else if (items.length) {
       node.append(...items);
@@ -247,7 +254,7 @@ export function createButton({
     labelNode,
     contentNode,
     spinnerNode,
-    loadingIcon: normalizeLoadingIcon(loadingIcon),
+    loadingIcon: resolveLoadingIcon(loadingIcon),
     baseAccessible: resolvedAria || "",
     baseTitle: effectiveTitle || "",
     loading: false,
@@ -299,14 +306,15 @@ export function setButtonLabel(node, label) {
 export function setButtonLoading(node, loading, { busyLabel = "", disabled = null, loadingIcon = "" } = {}) {
   if (!node) return;
   const active = Boolean(loading);
-  const requestedIcon = normalizeLoadingIcon(loadingIcon);
+  const hasExplicitIcon = typeof loadingIcon === "string" && loadingIcon.trim().length > 0;
+  const requestedIcon = hasExplicitIcon ? loadingIcon.trim() : "";
   let state = buttonStates.get(node);
   if (!state && (active || typeof disabled === "boolean")) {
     state = {
       labelNode: null,
       contentNode: null,
       spinnerNode: null,
-      loadingIcon: requestedIcon,
+      loadingIcon: requestedIcon || "sessionActive",
       baseAccessible: node.getAttribute?.("aria-label") || node.title || node.textContent || "",
       preLoadingAria: "",
       baseTitle: node.title || "",
@@ -318,6 +326,7 @@ export function setButtonLoading(node, loading, { busyLabel = "", disabled = nul
   }
   if (state) {
     if (requestedIcon) state.loadingIcon = requestedIcon;
+    else if (!state.loadingIcon) state.loadingIcon = "sessionActive";
     const wasLoading = Boolean(state.loading);
     // 尚未构建占位结构时按需包装当前内容（优先遍历 childNodes 以保留静态图文按钮中的纯文本节点），确保进入 Loading 不改变宽度。
     const makeNode = state.createNode || (typeof document !== "undefined" ? createNode : null);
@@ -350,7 +359,6 @@ export function setButtonLoading(node, loading, { busyLabel = "", disabled = nul
         content.append(state.labelNode);
       }
       const spinner = createSpinnerNode(makeNode, state.loadingIcon);
-      if (spinner && state.loadingIcon && spinner.dataset) spinner.dataset.loadingIcon = state.loadingIcon;
       state.contentNode = content;
       state.spinnerNode = spinner;
       if (typeof node.replaceChildren === "function") node.replaceChildren(content, spinner);

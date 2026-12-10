@@ -111,7 +111,9 @@ export function mountSubagentsView(host, {
     const titleWrap = element("div", "subagents-view-title-wrap");
     headingStatus = element("span", "task-heading-status");
     headingStatus.setAttribute("aria-hidden", "true");
-    headingStatus.append(element("span", "ui-mini-spinner"));
+    const headingComet = element("span", "ui-mini-spinner");
+    if (typeof icon === "function") headingComet.append(icon("sessionActive"));
+    headingStatus.append(headingComet);
     titleWrap.append(element("h2", "", "子智能体"), headingStatus);
     headingSummary = element("span", "subagents-view-summary");
     heading.append(titleWrap, headingSummary);

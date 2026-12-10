@@ -1577,6 +1577,8 @@ function mountWorkspaceSideCreation(workspace) {
   const status = node("div", "side-creation-status");
   status.setAttribute("role", "status");
   const spinner = node("span", "spinner"), message = node("p", "", "正在创建侧边会话…");
+  spinner.setAttribute("aria-hidden", "true");
+  if (typeof icon === "function") spinner.append(icon("sessionActive"));
   let clearAction = null;
   const clearBtn = typeof createButton === "function"
     ? createButton({

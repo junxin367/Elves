@@ -4,6 +4,7 @@ import { isAndroidContainer } from "../../platform.js";
 import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $, element } from "../../ui/dom.js";
+import { icon } from "../../ui/icons.js";
 import { MOTION_EXIT_FALLBACK_MS } from "../../ui/motion.js";
 import {
   acquireWorkspaceInertLock,
@@ -646,7 +647,10 @@ export function showSideCreation(record, { recordHistory = true } = {}) {
   header.append(element("h1", "", "新建侧边会话"), back);
   const status = element("div", "side-creation-status");
   status.setAttribute("role", "status");
-  status.append(element("span", "spinner"), element("p", "", "正在创建侧边会话…"));
+  const statusSpinner = element("span", "spinner");
+  statusSpinner.setAttribute("aria-hidden", "true");
+  if (typeof icon === "function") statusSpinner.append(icon("sessionActive"));
+  status.append(statusSpinner, element("p", "", "正在创建侧边会话…"));
   panel.append(header, status);
   // 挂载等待页前先冲刷在途的关联退出动画与旧等待页退出句柄，防止与 relatedExitTransition 交叉锁死 workspace.inert。
   finishRelatedSessionExit();

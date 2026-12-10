@@ -3665,21 +3665,6 @@ body {
   background: hsl(var(--brand-accent) / 0.08);
 }
 
-.speed-test-spinner {
-  width: 12px;
-  height: 12px;
-  border: 2px solid hsl(var(--brand-accent) / 0.22);
-  border-top-color: hsl(var(--brand-accent));
-  border-radius: 50%;
-  animation: speed-test-spin 820ms linear infinite;
-}
-
-@keyframes speed-test-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 .speed-test-result-panel {
   display: grid;
   gap: 10px;

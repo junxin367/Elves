@@ -76,7 +76,10 @@ export function openImagePreview(link, image) {
   loading.hidden = true;
   const loadingStatus = element("span", "media-preview-loading-label", "正在加载图片…");
   loadingStatus.setAttribute("role", "status");
-  loadingStatus.prepend(element("span", "spinner"));
+  const loadingSpinner = element("span", "spinner");
+  loadingSpinner.setAttribute("aria-hidden", "true");
+  if (typeof icon === "function") loadingSpinner.append(icon("sessionActive"));
+  loadingStatus.prepend(loadingSpinner);
   // 用户要求图片预览加载态不再渲染「取消」按钮（已有点击遮罩/Esc 关闭弹窗能力）；
   // 若长时间读取不到图片，由下方 15 秒超时计时器切入超时说明，避免无限转圈。
   loading.append(loadingStatus);

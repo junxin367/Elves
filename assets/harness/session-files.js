@@ -3,6 +3,7 @@ import { bindLocalFileReferences, markdown, releaseMermaidBlocks, renderMermaidB
 import { safeInlineImageSource } from "./attachments.js";
 import { createButton } from "./ui/button.js";
 import { createSearchInput } from "./ui/input.js";
+import { icon } from "./ui/icons.js";
 import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { activePopup, cancelPendingPopup, closePopup, pendingPopup } from "./ui/popup.js";
 import {
@@ -761,7 +762,9 @@ export function mountSessionFiles({
   const searchSpinner = node("span", "session-files-search-spinner");
   searchSpinner.setAttribute("aria-hidden", "true");
   searchSpinner.hidden = true;
-  searchSpinner.append(node("span", "ui-mini-spinner"));
+  const searchComet = node("span", "ui-mini-spinner");
+  if (typeof icon === "function") searchComet.append(icon("sessionActive"));
+  searchSpinner.append(searchComet);
   // 插在清除按钮之前作为 Flex 槽位：既保留清除按钮 :last-child 右侧圆角，又避免长搜索词穿过旋转环重叠。
   if (typeof searchControl.clearButton?.before === "function") searchControl.clearButton.before(searchSpinner);
   else if (typeof searchControl.wrap.insertBefore === "function" && searchControl.clearButton)

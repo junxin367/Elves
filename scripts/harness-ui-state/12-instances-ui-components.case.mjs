@@ -1637,6 +1637,7 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
   assert.equal(saveBtn.children.length, 2);
   assert.equal(saveBtn.children[0].className, "ui-button-content");
   assert.equal(saveBtn.children[1].className, "ui-button-spinner");
+  assert.ok(saveBtn.children[1].children[0].className.includes("icon-sessionActive"), "默认按钮加载态应挂载星轨彗星 sessionActive 图标");
   assert.equal(saveBtn.children[0].children[0].textContent, "保存");
   context.setButtonLabel(saveBtn, "确认保存");
   assert.equal(saveBtn.children[0].children[0].textContent, "确认保存");
@@ -1667,7 +1668,7 @@ test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内�
   assert.equal(editSendBtn.getAttribute("aria-busy"), "true");
   assert.equal(editSendBtn.children.length, 2);
   assert.equal(editSendBtn.children[0].className, "ui-button-content");
-  assert.equal(editSendBtn.children[1].className, "ui-button-spinner ui-button-spinner--icon");
+  assert.equal(editSendBtn.children[1].className, "ui-button-spinner");
   assert.ok(editSendBtn.children[1].children[0].className.includes("icon-sessionActive"), "星轨彗星加载态应挂载 sessionActive 图标");
   context.setButtonLoading(editSendBtn, false);
   assert.equal(editSendBtn.getAttribute("aria-busy"), "false");
@@ -1719,9 +1720,13 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   assert.match(css, /--ui-control-pad-x:calc\(5px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 80\)/);
   assert.match(css, /\.ui-button:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
   assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-content\{visibility:hidden\}/);
-  assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-spinner\{display:inline-block;/);
-  assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-spinner\.ui-button-spinner--icon\{display:inline-flex;animation:none\}/);
-  assert.match(css, /\.ui-button-spinner\.ui-button-spinner--icon \.session-active-track\{stroke:currentColor;stroke-opacity:\.24\}/);
+  assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-spinner\{display:inline-flex\}/);
+  assert.match(css, /\.ui-button\[aria-busy=true\]\{opacity:1;cursor:wait\}/);
+  assert.match(css, /:is\(\.ui-button-spinner,[^)]*\)\s*\.session-active-track\{stroke:currentColor;stroke-opacity:\.24\}/);
+  assert.doesNotMatch(css, /\.ui-button-spinner\{[^}]*border-radius:50%/, "全站按钮加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
+  assert.doesNotMatch(css, /\.ui-spinner\{[^}]*border-radius:50%/, "全站状态块加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
+  assert.doesNotMatch(css, /\.ui-mini-spinner\{[^}]*border-radius:50%/, "轻量加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
+  assert.doesNotMatch(css, /\.mcp-cell-spinner\{[^}]*border-radius:50%/, "MCP/Skills 加载态已切为星轨彗星，不得保留旧 CSS 边框圆环");
   assert.match(css, /\.message-editor-send\[aria-busy=true\]\{opacity:1;cursor:wait\}/);
   assert.match(messageEditJs, /className:\s*"message-editor-send",\s*loadingIcon:\s*"sessionActive"/);
   assert.match(messageEditJs, /setButtonLoading\(edit\.send,\s*submitting,\s*\{[\s\S]*?loadingIcon:\s*"sessionActive"/);

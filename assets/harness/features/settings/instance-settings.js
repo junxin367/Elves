@@ -683,7 +683,10 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         loginButton.id = `settings-${name}-login-entry`;
         if (isLaunching) {
           loginButton.setAttribute("aria-busy", "true");
-          loginButton.append(element("span", "instance-version-tag-spinner"), element("span", "", "正在打开…"));
+          const loginSpinner = element("span", "instance-version-tag-spinner");
+          loginSpinner.setAttribute("aria-hidden", "true");
+          if (typeof icon === "function") loginSpinner.append(icon("sessionActive"));
+          loginButton.append(loginSpinner, element("span", "", "正在打开…"));
           loginButton.settingsUnsupported = true;
         } else {
           loginButton.append(icon("login"), element("span", "", loginLabel));
@@ -1592,6 +1595,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       busyTag.setAttribute("aria-busy", "true");
       const spinner = element("span", "instance-version-tag-spinner");
       spinner.setAttribute("aria-hidden", "true");
+      if (typeof icon === "function") spinner.append(icon("sessionActive"));
       busyTag.append(spinner, document.createTextNode(busyText));
       versionControl.append(busyTag);
     } else if (isUninstalled) {

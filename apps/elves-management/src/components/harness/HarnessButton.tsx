@@ -1,6 +1,7 @@
 // 代理管理器公共按钮适配层：直接复用 Harness ui/button.js 的类名契约、变体、高度档位与锁宽 Loading 行为。
 
 import * as React from "react";
+import { CometSpinnerSvg } from "./CometSpinnerSvg";
 import {
   applyButton,
   BUTTON_SIZES,
@@ -99,7 +100,9 @@ export const HarnessButton = React.forwardRef<HTMLButtonElement, HarnessButtonPr
         type={type}
       >
         <span className="ui-button-content">{children}</span>
-        <span className="ui-button-spinner" aria-hidden="true" />
+        <span className="ui-button-spinner" aria-hidden="true">
+          {loading ? <CometSpinnerSvg /> : null}
+        </span>
       </button>
     );
   },

@@ -2425,7 +2425,7 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   assert.match(styleCss, /\.file-video-overlay-play\[hidden\]\{display:none\}/);
   assert.match(styleCss, /\.file-video-controls\{position:absolute;inset:auto 0 0 0;/);
   assert.match(styleCss, /\.file-video-loading\{position:absolute;[^}]*pointer-events:none/);
-  assert.match(styleCss, /\.file-video-loading-spinner\{[^}]*animation:thread-spin/);
+  assert.match(styleCss, /\.file-video-loading-spinner\{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;flex:0 0 15px;color:#fff\}/);
   assert.match(styleCss, /\.file-video-error\{position:absolute;inset:0;[^}]*padding:12px 12px 44px/);
   assert.match(styleCss, /\.file-video-error-card\{[^}]*min-width:0;/);
   assert.match(styleCss, /\.file-video-retry\{[^}]*max-width:100%;/);

@@ -296,6 +296,7 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     const loadingSpinner = tag("span");
     loadingSpinner.className = "file-video-loading-spinner";
     loadingSpinner.setAttribute("aria-hidden", "true");
+    if (typeof icon === "function") loadingSpinner.append(icon("sessionActive"));
     const loadingText = tag("span", "正在加载…");
     loadingText.className = "file-video-loading-text";
     loadingOverlay.append(loadingSpinner, loadingText);
