@@ -11,7 +11,8 @@ pub(crate) use http_api::{
     notification_thread_id, origin_matches_host, parse_enabled_instance_ids, read_json_or_default,
     register_remote_image, replace_item_inline_image_sources, replace_queue_inline_image_sources,
     request_host, scoped_router, strong_etag, validate_delete_thread_payload,
-    validate_input_images, validate_merged_input_images, validate_send_mode_payload,
+    validate_input_images, validate_merged_input_images, validate_queue_insert_anchor_payload,
+    validate_send_mode_payload,
     workspace_context, workspace_file_context, workspace_identity, zrok_target,
 };
 #[cfg(test)]

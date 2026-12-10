@@ -287,6 +287,7 @@ impl HarnessController {
         // OPT-003：在统一执行入口校验 sendMode 枚举与动作/互斥边界，确保内部调用与 HTTP 入口口径一致；
         // 定时消息到期内部调用 send 不携带 sendMode，天然保持安全入队、绝不在执行中插队引导。
         validate_send_mode_payload(action, &payload)?;
+        validate_queue_insert_anchor_payload(action, &payload)?;
         if let Some(mode) = payload.get("permissionMode") {
             let _perm_stage = send_timing::stage("permissionLookupMs");
             let backend = if payload["backend"] == "claude"

@@ -1104,7 +1104,7 @@ impl Claude {
                 {
                     return Err(error(409, "请先核对尚未确认的消息"));
                 }
-                c.remote_queue.messages.push(Message {
+                let new_message = Message {
                     compact: false,
                     id: client_id.clone(),
                     payload: payload.clone(),
@@ -1120,7 +1120,19 @@ impl Claude {
                     native_edit: native_edit.clone(),
                     native_command_id: None,
                     since: 0,
-                });
+                };
+                if direct {
+                    c.remote_queue.messages.push(new_message);
+                } else {
+                    // 用户要求（2026-12-10）：编辑排队消息取回的普通草稿重新入队时插回原队列位置锚点。
+                    let insert_idx = crate::queue_input::insert_index_for_anchors(
+                        &c.remote_queue.messages,
+                        &new_message.payload,
+                        |m| !m.direct && !matches!(m.state.as_str(), "sending" | "unknown"),
+                        |m| m.id.as_str(),
+                    );
+                    c.remote_queue.messages.insert(insert_idx, new_message);
+                }
                 if direct && !direct_steer {
                     if c.remote_queue.paused && !c.active() && c.queued_messages.is_empty() {
                         c.remote_queue.awaiting_turn = None;
@@ -1432,9 +1444,11 @@ impl Claude {
                     } else {
                         "queued".into()
                     };
+                    let mut promoted_from_direct = false;
                     if m.direct {
                         m.direct = false;
                         m.steer = false;
+                        promoted_from_direct = true;
                     }
                     m.manual_paused = false;
                     m.reason = match manual_version_recovery {
@@ -1447,6 +1461,15 @@ impl Claude {
                         true => "无法确认 Claude 原生输入状态，请在原生终端核对后重试".into(),
                         false => String::new(),
                     };
+                    if promoted_from_direct {
+                        crate::queue_input::reposition_for_anchors(
+                            &mut c.remote_queue.messages,
+                            &message.id,
+                            |item| !item.direct && !matches!(item.state.as_str(), "sending" | "unknown"),
+                            |item| item.id.as_str(),
+                            |item| &item.payload,
+                        );
+                    }
                 }
                 if manual_version_recovery {
                     let version_reason = result
@@ -2033,6 +2056,16 @@ impl RemoteQueue {
             return Err(error(409, "消息正在编辑、发送或等待核对"));
         }
         if action == "removeQueued" {
+            if payload["returnDraft"] == true {
+                // 用户要求（2026-12-10）：取回为普通草稿时原子记录后续可见排队项 ID，供重新入队插回原位；
+                // 队尾同样显式返回空数组，避免前端误穿透本地陈旧兜底锚点。
+                let after_ids: Vec<String> = self.messages[index + 1..]
+                    .iter()
+                    .filter(|m| !m.direct)
+                    .map(|m| m.id.clone())
+                    .collect();
+                response["queueInsertBeforeIds"] = json!(after_ids);
+            }
             self.messages.remove(index);
             response["messageId"] = json!(message_id);
             return Ok((response, true));

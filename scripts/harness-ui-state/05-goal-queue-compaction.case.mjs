@@ -798,6 +798,170 @@ test("排队消息取回即普通草稿：经 removeQueued(returnDraft: true) �
   }, { interactive: false }), false, "同一 messageId 不得重复合并两次");
 });
 
+test("排队消息取回位置锚定：真实 drafts+queued-edit 链路、队尾不穿透旧兜底、延迟回执不倒排最新队列与清空清零", async () => {
+  const prompt = { value: "", focus() {} };
+  let liveQueue = [
+    { id: "q-1", text: "第一条", createdAt: 100 },
+    { id: "q-2", text: "第二条", createdAt: 200 },
+    { id: "q-3", text: "第三条", createdAt: 300 }
+  ];
+  const composerState = {
+    selectedSkills: [],
+    selectedFileMentions: [],
+    selectedInlineQuotes: [],
+    quotedReferences: [],
+    selectedGoal: null,
+    selectedScheduledAt: null,
+    selectedModel: "",
+    selectedEffort: ""
+  };
+  const context = nodeVm.createContext({
+    Set, Map, WeakSet, WeakMap, Array, Number, JSON, Promise, Object, Error, Math, String, RegExp,
+    session: { device: { id: "dev-anchor" }, capabilities: { queuedWithdrawDraft: true, queueInsertAnchor: true } },
+    connected: true, busy: false, stopping: false, pending: null,
+    editingMessage: null, editingQueuedMessage: null,
+    queuedEdits: new Map(), queuedActionBusy: new Set(), recoveryGeneration: 1,
+    MAX_FILE_MENTIONS: 32, MAX_INLINE_QUOTES: 10, MAX_QUOTES: 5,
+    creationProject: "", creationBackend: "codex", creationInstanceId: "codex:local",
+    draftPermissionChoices: new Map(), draftPermissionBackends: new Map(),
+    recoveryStore: { put: async () => {}, remove: async () => {} },
+    isLocalInput: entry => entry?.kind === "file" || entry?.kind === "folder",
+    isCommandSkillPath: () => false,
+    permissionModeKnown: () => true,
+    privateInputScope: s => s?.device?.id || "",
+    normalizeFileMentionEntry: item => (item ? { ...item } : null),
+    normalizeInlineQuoteEntry: item => (item ? { ...item } : null),
+    sameSkills: (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []),
+    sameFileMentionsList: (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []),
+    sameInlineQuotesList: (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []),
+    sameQuotesList: (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []),
+    serializeQuotesPayload: list => Array.isArray(list) ? list : [],
+    serializeComposerPromptParts: text => ({ prompt: String(text || ""), inlineQuotesWithRanges: [] }),
+    syncSelectedSkillsFromPrompt() {},
+    readMainSessionState: () => ({
+      selectedId: "t-anchor", creating: false, selectionVersion: 1, queueVersion: 1,
+      thread: { id: "t-anchor", backend: "codex", queuedMessages: liveQueue, queuedEdits: [] }
+    }),
+    readMainComposerState: () => composerState,
+    getMainPaneComposer: () => null,
+    getMainPaneRef: key => (key === "prompt" ? prompt : null),
+    getMainPaneAttachments: () => ({ isLoading: () => false, snapshot: () => [] }),
+    getMainConversationPane: () => ({
+      threadId: "t-anchor",
+      applyQueueSnapshot: (messages, _edits, snap) => {
+        // 模拟版本仲裁：过期回执（queueRevision <= 2 且当前已有更新快照）不覆盖存活队列。
+        if (snap?.staleIgnored) return;
+        liveQueue = messages;
+      },
+      reloadQueue: async () => {}
+    }),
+    getConversationPanesForThread: () => [],
+    threadReadOnly: () => false, confirmedSendDisplayFor: () => false,
+    threadDeletionLocked: () => false, activeInstanceId: () => "codex:local", sessionInstanceEnabled: () => true,
+    queuedMessageInputDraft: m => ({ text: m.text || "", skills: [], fileMentions: [], inlineQuotes: [], quotes: [] }),
+    queueMessageQuotes: () => [],
+    restoreDraft: tid => { prompt.value = context.storedDraft(tid).text || ""; },
+    focusPromptEditor() {}, resizeComposerInput() {}, closePopup() {}, closeComposerMenus() {}, updateComposer() {},
+    captureReceiptOwner: payload => ({ payload }),
+    ...createLinkedReceiptActivity(() => context),
+    receiptForPayload: () => null,
+    reportMutationError: err => { throw err; },
+    notice() {},
+    mutate: async (action, payload) => {
+      assert.equal(action, "removeQueued");
+      const idx = liveQueue.findIndex(item => item.id === payload.messageId);
+      const removed = liveQueue[idx];
+      const afterIds = liveQueue.slice(idx + 1).map(item => item.id);
+      const nextQueue = liveQueue.filter(item => item.id !== payload.messageId);
+      return {
+        ok: true,
+        messageId: payload.messageId,
+        queueEpoch: "ep-a",
+        queueRevision: 2,
+        queuedMessages: nextQueue,
+        queuedEdits: [],
+        queueInsertBeforeIds: afterIds,
+        draft: { prompt: removed.text }
+      };
+    }
+  });
+  // 加载真实 drafts.js（含 queueAnchorDrafts/storeDraft/snapshotDraft/deleteDraft/inputDraftEmpty/threadHasUnsentDraft/matchingDraft）与 queued-edit.js
+  nodeVm.runInContext([
+    remoteSource.moduleText("features/composer/drafts.js"),
+    sourceSection("const MAX_ORDINARY_IMAGES =", "function finishQueuedMessageEdit("),
+  ].join("\n"), context);
+
+  // 1) 取回第 1 条 q-1：真实 storeDraft 写入 queueAnchorDrafts = ["q-2", "q-3"]
+  assert.equal(await context.beginQueuedMessageEdit("t-anchor", liveQueue[0]), true);
+  assert.equal(prompt.value, "第一条");
+  assert.deepEqual([...context.storedDraft("t-anchor").queueInsertBeforeIds], ["q-2", "q-3"]);
+  assert.deepEqual([...context.snapshotDraft().queueInsertBeforeIds], ["q-2", "q-3"]);
+  assert.equal(context.threadHasUnsentDraft("t-anchor"), true);
+
+  // 2) 继续取回队尾 q-3：合并后仍保留最靠前锚点 ["q-2"]，剔除已取回的 q-3
+  assert.equal(await context.beginQueuedMessageEdit("t-anchor", liveQueue[1]), true);
+  assert.equal(prompt.value, "第一条\n第三条");
+  assert.deepEqual([...context.storedDraft("t-anchor").queueInsertBeforeIds], ["q-2"]);
+
+  // 3) 真实 matchingDraft：含 submittedDrafts 精确比对锚点；无 submittedDrafts（刷新后）切定时/目标/旧服务不卡空框清理
+  const payloadWithAnchor = { prompt: "第一条\n第三条", queueInsertBeforeIds: ["q-2"] };
+  nodeVm.runInContext("submittedDrafts", context).set(payloadWithAnchor, context.snapshotDraft());
+  assert.equal(context.matchingDraft(context.snapshotDraft(), payloadWithAnchor), true);
+  const payloadNoAnchor = { prompt: "第一条\n第三条" };
+  assert.equal(context.matchingDraft(context.snapshotDraft(), payloadNoAnchor), true, "刷新后无 submittedDrafts 且转为定时/目标/旧后端时不得误判失配");
+
+  // 4) 清空可见内容：真实 inputDraftEmpty 忽略残留锚点，真实 storeDraft 自动清除 queueAnchorDrafts
+  assert.equal(context.inputDraftEmpty({
+    text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [],
+    goalMode: null, scheduledAtMs: null, queueInsertBeforeIds: ["q-2"]
+  }), true, "位置锚点不得让空草稿被误判为非空草稿");
+  prompt.value = "";
+  context.storeDraft("t-anchor", { ...context.storedDraft("t-anchor"), text: "" });
+  assert.equal(context.storedDraft("t-anchor").queueInsertBeforeIds, undefined, "清空可见草稿后必须自动清除队列位置锚点");
+  assert.equal(context.threadHasUnsentDraft("t-anchor"), false);
+
+  // 5) P1-1 回归：服务端权威返回队尾（省略或空数组 queueInsertBeforeIds）时，绝不穿透继承本地陈旧 fallbackDraft 锚点
+  liveQueue = [{ id: "q-other", text: "其他消息", createdAt: 400 }];
+  assert.equal(context.applyWithdrawnQueuedMessageDraft("t-anchor", {
+    ok: true,
+    messageId: "q-tail-authoritative",
+    queuedMessages: liveQueue,
+    draft: { prompt: "权威队尾消息" }
+  }, {
+    fallbackDraft: { text: "权威队尾消息", queueInsertBeforeIds: ["q-other"] },
+    interactive: false
+  }), true);
+  assert.equal(context.storedDraft("t-anchor").queueInsertBeforeIds, undefined, "权威队尾取回不得误继承陈旧 fallbackDraft 锚点");
+
+  // 6) P1-2 回归：断网延迟回执携带过期 queuedMessages 顺序 [q-a, q-b] 时，应优先采纳存活面板最新队列顺序 [q-b, q-a]
+  prompt.value = "";
+  context.deleteDraft("t-anchor");
+  liveQueue = [
+    { id: "q-b", text: "B", createdAt: 500 },
+    { id: "q-a", text: "A", createdAt: 501 }
+  ];
+  context.storeDraft("t-anchor", {
+    text: "已取回草稿", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [],
+    goalMode: null, scheduledAtMs: null, queueInsertBeforeIds: ["q-b", "q-a"]
+  });
+  prompt.value = "已取回草稿";
+  assert.equal(context.applyWithdrawnQueuedMessageDraft("t-anchor", {
+    ok: true,
+    messageId: "q-delayed",
+    staleIgnored: true,
+    queuedMessages: [{ id: "q-a" }, { id: "q-b" }],
+    queueInsertBeforeIds: ["q-a", "q-b"],
+    draft: { prompt: "延迟到达取回" }
+  }, { interactive: false }), true);
+  assert.deepEqual([...context.storedDraft("t-anchor").queueInsertBeforeIds], ["q-b", "q-a"], "过期回执不得将存活队列的最新锚点顺序倒排回旧顺序");
+
+  // 7) 核验前端发送控制器能力门控、非普通发送隔离与 login.js 同步清理
+  const sendCtrlSrc = remoteSource.moduleText("features/composer/session-send-controller.js");
+  assert.match(sendCtrlSrc, /!wasCreating && !goalMode && !scheduledAt[\s\S]*queueInsertAnchor === true[\s\S]*queueInsertBeforeIds/);
+  const loginSrc = remoteSource.moduleText("features/session/login.js");
+  assert.match(loginSrc, /queueAnchorDrafts\.clear\(\)/);
+});
+
 
 test("排队消息取回接入真实 receipt-context 活动锁：主/侧面板不得因自身 busy 自锁，异步准备期外部并发写仍能拦截", async () => {
   const mainPrompt = { value: "", focus() {} };

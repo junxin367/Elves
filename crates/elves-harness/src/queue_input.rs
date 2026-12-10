@@ -6,6 +6,58 @@ use super::ApiError;
 /// 用户选择方案 A：草稿中行内 `@` 工作区文件/目录提及上限，与后端行内提取上限保持一致。
 pub(crate) const MAX_FILE_MENTIONS: usize = 32;
 
+/// 用户要求（2026-12-10）：排队消息取回为普通草稿时记录原队列位置锚点（后续消息 ID 列表），上限与单会话队列容量 100 对齐。
+pub(crate) const MAX_QUEUE_INSERT_BEFORE_IDS: usize = 100;
+
+/// 按 `payload["queueInsertBeforeIds"]` 计算重新入队的插入位置：
+/// 依次匹配第一个仍在当前队列中且允许插在其前面的非在途消息，命中则插到其前方，否则回退队尾。
+/// 仅影响排队顺序，不改变消息校验、执行或直发语义。
+pub(crate) fn insert_index_for_anchors<T>(
+    items: &[T],
+    payload: &Value,
+    is_eligible: impl Fn(&T) -> bool,
+    item_id: impl Fn(&T) -> &str,
+) -> usize {
+    let Some(anchors) = payload.get("queueInsertBeforeIds").and_then(Value::as_array) else {
+        return items.len();
+    };
+    for anchor in anchors.iter().take(MAX_QUEUE_INSERT_BEFORE_IDS) {
+        let Some(anchor_id) = anchor.as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(pos) = items
+            .iter()
+            .position(|item| is_eligible(item) && item_id(item) == anchor_id)
+        {
+            return pos;
+        }
+    }
+    items.len()
+}
+
+/// 当直发引导保护项降级翻转为可见排队项时，若携带 `queueInsertBeforeIds`，将其从队尾移回对应锚点位置。
+pub(crate) fn reposition_for_anchors<T>(
+    items: &mut Vec<T>,
+    target_id: &str,
+    is_eligible: impl Fn(&T) -> bool,
+    item_id: impl Fn(&T) -> &str,
+    item_payload: impl Fn(&T) -> &Value,
+) {
+    let Some(current_pos) = items.iter().position(|item| item_id(item) == target_id) else {
+        return;
+    };
+    let has_anchors = item_payload(&items[current_pos])
+        .get("queueInsertBeforeIds")
+        .and_then(Value::as_array)
+        .is_some_and(|list| !list.is_empty());
+    if !has_anchors {
+        return;
+    }
+    let item = items.remove(current_pos);
+    let insert_idx = insert_index_for_anchors(items, item_payload(&item), is_eligible, item_id);
+    items.insert(insert_idx, item);
+}
+
 pub(crate) fn prompt(payload: &Value) -> &Value {
     payload.get("inputPrompt").unwrap_or(&payload["prompt"])
 }

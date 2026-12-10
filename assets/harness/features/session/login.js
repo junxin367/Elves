@@ -19,7 +19,7 @@ import { setApprovalSignature } from "../approval-state.js";
 import { resetNewChatBranch, setCreationProject } from "../composer/creation-state.js";
 import { clearPrivateInputs } from "../composer/draft-restore.js";
 import {
-  attachmentDrafts, drafts, goalDrafts, quoteDrafts, scheduledAtDrafts, scheduledMessageDrafts, skillDrafts
+  attachmentDrafts, drafts, goalDrafts, queueAnchorDrafts, quoteDrafts, scheduledAtDrafts, scheduledMessageDrafts, skillDrafts
 } from "../composer/drafts.js";
 import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
@@ -104,6 +104,7 @@ export function showLogin() {
   drafts.clear(); skillDrafts.clear(); attachmentDrafts.clear(); goalDrafts.clear();
   if (typeof quoteDrafts !== "undefined") quoteDrafts.clear();
   scheduledAtDrafts.clear(); scheduledMessageDrafts.clear();
+  if (typeof queueAnchorDrafts !== "undefined") queueAnchorDrafts.clear();
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); setSelectedModel(setSelectedEffort(""));
   setModels([]); setModelsPromise(null); setModelsLoadedAt(0); setSkillScope(""); setSkillChoices([]); setSkillLoading(null); setSkillLoadVersion(skillLoadVersion + 1);
   setMessageSkillLoadScope(""); setSkillRenderVersion(skillRenderVersion + 1);

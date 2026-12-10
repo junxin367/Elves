@@ -17,7 +17,7 @@ import { restoreDraft } from "../composer/draft-restore.js";
 import { MAX_FILE_MENTIONS } from "../composer/file-mentions.js";
 import { queuedMessageInputDraft } from "../composer/input-content.js";
 import {
-  inputDraftEmpty, persistQueuedEditDraft, persistQueuedEdits, recoveryGeneration, snapshotDraft,
+  inputDraftEmpty, normalizeQueueInsertBeforeIds, persistQueuedEditDraft, persistQueuedEdits, recoveryGeneration, snapshotDraft,
   storeDraft, storedDraft
 } from "../composer/drafts.js";
 import { setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
@@ -86,8 +86,56 @@ function dataUrlByteSize(dataUrl) {
   return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
 }
 
+// 提取目标排队项之后的可见消息 ID 列表（作为旧服务或断网恢复的兜底锚点）。
+function collectQueueInsertBeforeIds(thread, messageId) {
+  const messages = Array.isArray(thread?.queuedMessages) ? thread.queuedMessages : [];
+  const index = messages.findIndex(item => item?.id === messageId);
+  if (index < 0) return null;
+  const after = messages.slice(index + 1)
+    .filter(item => item && typeof item.id === "string" && item.id)
+    .map(item => item.id);
+  const normalized = typeof normalizeQueueInsertBeforeIds === "function"
+    ? normalizeQueueInsertBeforeIds(after)
+    : (after.length ? after : null);
+  return normalized;
+}
+
+// 合并普通草稿与新取回排队项的位置锚点：
+// 过滤已取回的 removedId 与重复项；若具备本次最新队列快照，按当前队列靠前顺序排列，
+// 确保连续取回多条或与已有普通草稿合并后，重发入队仍回到最靠前的原位。
+function mergeQueueInsertBeforeIds(baseIds, incomingIds, { removedId = "", currentQueueIds = null } = {}) {
+  const normalize = list => (typeof normalizeQueueInsertBeforeIds === "function"
+    ? normalizeQueueInsertBeforeIds(list)
+    : (Array.isArray(list) && list.length ? list.filter(id => typeof id === "string" && id) : null));
+  const base = normalize(baseIds) || [];
+  const incoming = normalize(incomingIds) || [];
+  const combined = [];
+  const seen = new Set();
+  for (const id of [...base, ...incoming]) {
+    if (!id || id === removedId || seen.has(id)) continue;
+    seen.add(id);
+    combined.push(id);
+  }
+  if (!combined.length) return null;
+  if (Array.isArray(currentQueueIds) && currentQueueIds.length) {
+    const rank = new Map();
+    currentQueueIds.forEach((id, idx) => {
+      if (typeof id === "string" && id && !rank.has(id)) rank.set(id, idx);
+    });
+    const inQueue = [];
+    const remaining = [];
+    for (const id of combined) {
+      if (rank.has(id)) inQueue.push(id);
+      else remaining.push(id);
+    }
+    inQueue.sort((a, b) => rank.get(a) - rank.get(b));
+    return normalize([...inQueue, ...remaining]);
+  }
+  return normalize(combined);
+}
+
 // 优先从服务端 removeQueued(returnDraft: true) 返回的权威 draft 还原普通草稿（支持跨端重暂存大图/大文件/文件夹）。
-export function buildDraftFromQueuedPayload(source) {
+export function buildDraftFromQueuedPayload(source, queueInsertBeforeIds = null) {
   if (!source || typeof source !== "object" || typeof source.prompt !== "string") return null;
   const input = queuedMessageInputDraft({ text: source.prompt, context: source });
   const images = (Array.isArray(source.images) ? source.images : [])
@@ -99,13 +147,19 @@ export function buildDraftFromQueuedPayload(source) {
   const files = (Array.isArray(source.files) ? source.files : [])
     .filter(file => isLocalInput(file))
     .map(file => ({ ...file }));
+  const normalizedAnchors = typeof normalizeQueueInsertBeforeIds === "function"
+    ? normalizeQueueInsertBeforeIds(queueInsertBeforeIds ?? source.queueInsertBeforeIds)
+    : (Array.isArray(queueInsertBeforeIds ?? source.queueInsertBeforeIds)
+      ? (queueInsertBeforeIds ?? source.queueInsertBeforeIds)
+      : null);
   return {
     text: input.text || "",
     skills: Array.isArray(input.skills) ? input.skills.map(skill => ({ ...skill })) : [],
     fileMentions: Array.isArray(input.fileMentions) ? input.fileMentions.map(item => ({ ...item })) : [],
     inlineQuotes: Array.isArray(input.inlineQuotes) ? input.inlineQuotes.map(item => ({ ...item })) : [],
     quotes: Array.isArray(input.quotes) ? input.quotes.map(entry => ({ ...entry })) : [],
-    attachments: [...images, ...files]
+    attachments: [...images, ...files],
+    ...(normalizedAnchors ? { queueInsertBeforeIds: normalizedAnchors } : {})
   };
 }
 
@@ -279,14 +333,19 @@ function reindexedInlineGroups({ skills = [], fileMentions = [], inlineQuotes = 
 }
 
 // 将取回的排队内容合并进当前会话普通草稿：空草稿直接填入；已有普通草稿时安全换行拼接并保留原草稿设置，绝不覆盖丢稿。
-export function mergeOrdinaryDrafts(base, incoming) {
+export function mergeOrdinaryDrafts(base, incoming, { removedId = "", currentQueueIds = null } = {}) {
+  const incomingAnchors = mergeQueueInsertBeforeIds(null, incoming?.queueInsertBeforeIds, {
+    removedId,
+    currentQueueIds
+  });
   const safeIncoming = {
     text: String(incoming?.text || ""),
     skills: Array.isArray(incoming?.skills) ? incoming.skills.map(s => ({ ...s })) : [],
     fileMentions: Array.isArray(incoming?.fileMentions) ? incoming.fileMentions.map(f => ({ ...f })) : [],
     inlineQuotes: Array.isArray(incoming?.inlineQuotes) ? incoming.inlineQuotes.map(q => ({ ...q })) : [],
     quotes: Array.isArray(incoming?.quotes) ? incoming.quotes.map(q => ({ ...q })) : [],
-    attachments: Array.isArray(incoming?.attachments) ? incoming.attachments.map(a => ({ ...a })) : []
+    attachments: Array.isArray(incoming?.attachments) ? incoming.attachments.map(a => ({ ...a })) : [],
+    ...(incomingAnchors ? { queueInsertBeforeIds: incomingAnchors } : {})
   };
   if (!base || inputDraftEmpty(base)) {
     return {
@@ -297,7 +356,8 @@ export function mergeOrdinaryDrafts(base, incoming) {
       attachments: safeIncoming.attachments,
       quotes: safeIncoming.quotes,
       goalMode: null,
-      scheduledAtMs: null
+      scheduledAtMs: null,
+      ...(safeIncoming.queueInsertBeforeIds ? { queueInsertBeforeIds: safeIncoming.queueInsertBeforeIds } : {})
     };
   }
   const baseText = String(base.text || "");
@@ -333,6 +393,11 @@ export function mergeOrdinaryDrafts(base, incoming) {
     inlineQuotes: baseInlineQuotes
   }, 0, text.length, 0);
   const incGroups = reindexedInlineGroups(safeIncoming, shift, text.length, baseGroups.nextOrder);
+  const mergedQueueInsertBeforeIds = mergeQueueInsertBeforeIds(
+    base.queueInsertBeforeIds,
+    safeIncoming.queueInsertBeforeIds,
+    { removedId, currentQueueIds }
+  );
   return {
     text,
     skills: [...baseGroups.skills, ...incGroups.skills].slice(0, MAX_ORDINARY_SKILLS),
@@ -343,6 +408,7 @@ export function mergeOrdinaryDrafts(base, incoming) {
     goalMode: base.goalMode || null,
     scheduledAtMs: Number.isSafeInteger(base.scheduledAtMs) && base.scheduledAtMs > 0 ? base.scheduledAtMs : null,
     ...(base.scheduledMessage ? { scheduledMessage: { ...base.scheduledMessage } } : {}),
+    ...(mergedQueueInsertBeforeIds ? { queueInsertBeforeIds: mergedQueueInsertBeforeIds } : {}),
     ...(base.permissionMode ? { permissionMode: base.permissionMode } : {})
   };
 }
@@ -380,8 +446,16 @@ export function applyWithdrawnQueuedMessageDraft(threadId, result, {
   const messageId = typeof result?.messageId === "string" ? result.messageId : "";
   const dedupKey = messageId ? `${scope}|${threadId}|${messageId}` : "";
   if (dedupKey && appliedWithdrawnKeys.has(dedupKey)) return false;
-  const incoming = buildDraftFromQueuedPayload(result?.draft) || fallbackDraft;
-  if (!incoming) return false;
+  const hasAuthoritativeAnchors = Boolean(
+    result?.draft && (
+      session?.capabilities?.queueInsertAnchor === true
+      || Object.hasOwn(result, "queueInsertBeforeIds")
+      || Object.hasOwn(result.draft, "queueInsertBeforeIds")
+    )
+  );
+  const authoritativeAnchors = result?.queueInsertBeforeIds ?? result?.draft?.queueInsertBeforeIds ?? null;
+  const incomingBase = buildDraftFromQueuedPayload(result?.draft, authoritativeAnchors) || fallbackDraft;
+  if (!incomingBase) return false;
   if (dedupKey) rememberAppliedWithdrawnKey(dedupKey);
 
   applyRemovedQueueSnapshot(threadId, result, { pane, readVersion });
@@ -404,7 +478,33 @@ export function applyWithdrawnQueuedMessageDraft(threadId, result, {
       : liveSidePane
         ? liveSidePane.composer.draftSnapshot?.()
         : storedDraft(threadId);
-  const merged = mergeOrdinaryDrafts(base, incoming);
+  // 优先读取经 applyRemovedQueueSnapshot 版本仲裁后的存活面板队列顺序，
+  // 避免断网延迟回执中的过期 queuedMessages 倒排本地最新队列锚点。
+  const liveThreadForQueue = sideShowsThread && pane.state?.thread?.id === threadId
+    ? pane.state.thread
+    : mainState.thread?.id === threadId
+      ? mainState.thread
+      : liveSidePane?.state?.thread?.id === threadId
+        ? liveSidePane.state.thread
+        : null;
+  const currentQueueIds = Array.isArray(liveThreadForQueue?.queuedMessages)
+    ? liveThreadForQueue.queuedMessages.map(item => item?.id).filter(Boolean)
+    : (Array.isArray(result?.queuedMessages)
+      ? result.queuedMessages.map(item => item?.id).filter(Boolean)
+      : null);
+  // 服务端已权威返回 draft 且具备/显式声明锚点时，严格仅采纳服务端结果（队尾为空即无锚点），绝不穿透旧 fallbackDraft。
+  const rawIncomingAnchors = hasAuthoritativeAnchors
+    ? authoritativeAnchors
+    : (authoritativeAnchors ?? incomingBase.queueInsertBeforeIds ?? fallbackDraft?.queueInsertBeforeIds ?? null);
+  const resolvedAnchors = mergeQueueInsertBeforeIds(null, rawIncomingAnchors, {
+    removedId: messageId,
+    currentQueueIds
+  });
+  const { queueInsertBeforeIds: _discardedAnchor, ...incomingWithoutAnchor } = incomingBase;
+  const incoming = resolvedAnchors
+    ? { ...incomingWithoutAnchor, queueInsertBeforeIds: resolvedAnchors }
+    : incomingWithoutAnchor;
+  const merged = mergeOrdinaryDrafts(base, incoming, { removedId: messageId, currentQueueIds });
   storeDraft(threadId, merged);
 
   if (mainShowsThread) {
@@ -553,14 +653,21 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
         || (typeof sessionInstanceEnabled === "function" && instanceId && !sessionInstanceEnabled(instanceId))
         || !paneOnline() || threadReadOnly(threadId)) return false;
 
-    const recoveryFallback = fallbackDraft || {
-      text: previewInput.text || "",
-      skills: previewInput.skills || [],
-      fileMentions: previewInput.fileMentions || [],
-      inlineQuotes: previewInput.inlineQuotes || [],
-      quotes: previewInput.quotes || [],
-      attachments: []
-    };
+    const fallbackQueueInsertBeforeIds = collectQueueInsertBeforeIds(activeThread(), messageId);
+    const recoveryFallback = fallbackDraft
+      ? {
+          ...fallbackDraft,
+          ...(fallbackQueueInsertBeforeIds ? { queueInsertBeforeIds: fallbackQueueInsertBeforeIds } : {})
+        }
+      : {
+          text: previewInput.text || "",
+          skills: previewInput.skills || [],
+          fileMentions: previewInput.fileMentions || [],
+          inlineQuotes: previewInput.inlineQuotes || [],
+          quotes: previewInput.quotes || [],
+          attachments: [],
+          ...(fallbackQueueInsertBeforeIds ? { queueInsertBeforeIds: fallbackQueueInsertBeforeIds } : {})
+        };
     const result = await mutate("removeQueued", payload, { reliable: true, recoveryDraft: recoveryFallback });
     if (session?.device?.id !== deviceId
         || (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation)) return false;

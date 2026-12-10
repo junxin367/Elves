@@ -520,12 +520,13 @@ impl Antigravity {
                 } else {
                     None
                 };
-                let commit_result: anyhow::Result<()> = async {
+                let commit_result: anyhow::Result<Vec<String>> = async {
                     let mut saved = self.saved.lock().await;
                     let conv = saved
                         .conversations
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                    let mut after_ids = Vec::new();
                     if let Some((_, expected_at, expected_payload)) = &prepared_draft {
                         let ready = conv.remote_queue.ready_by_id(message_id)?;
                         if ready.compact {
@@ -534,6 +535,8 @@ impl Antigravity {
                         if ready.created_at != *expected_at || ready.payload != *expected_payload {
                             return Err(error(409, "队列消息的内容或身份已变化"));
                         }
+                        // 用户要求（2026-12-10）：取回为普通草稿时原子记录后续可见排队项 ID，供重新入队插回原位。
+                        after_ids = conv.remote_queue.visible_ids_after(message_id);
                         conv.remote_queue.remove(message_id)?;
                     } else if confirmed {
                         conv.remote_queue.remove_confirmed_unknown(message_id)?;
@@ -541,20 +544,25 @@ impl Antigravity {
                         conv.remote_queue.remove(message_id)?;
                     }
                     self.persist_locked(&mut saved, None).await?;
-                    Ok(())
+                    Ok(after_ids)
                 }
                 .await;
-                if let Err(err) = commit_result {
-                    if let Some((restaged, _, _)) = &prepared_draft {
-                        restaged.cleanup_orphans();
+                let after_ids = match commit_result {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        if let Some((restaged, _, _)) = &prepared_draft {
+                            restaged.cleanup_orphans();
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
-                }
+                };
                 self.queue_changed(id).await;
                 let mut view = self.queue(id).await?;
                 view["messageId"] = json!(message_id);
                 if let Some((restaged, _, _)) = prepared_draft {
                     view["draft"] = restaged.draft;
+                    // 队尾同样显式返回空数组，确保前端能明确区分服务端权威空锚点与旧服务缺省。
+                    view["queueInsertBeforeIds"] = json!(after_ids);
                 }
                 Ok(view)
             }

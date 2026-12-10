@@ -791,7 +791,24 @@ impl CodexHarness {
                 if queue.len() >= 100 {
                     return Err(error(429, "此会话的待发送消息已达上限"));
                 }
-                queue.push(message.clone());
+                if direct || direct_steer {
+                    queue.push(message.clone());
+                } else {
+                    // 用户要求（2026-12-10）：编辑排队消息取回的普通草稿携带原队列位置锚点，
+                    // 重新发送进入队列时插回首个仍存且非在途的后续锚点前方，不影响其他行为。
+                    let insert_idx = crate::queue_input::insert_index_for_anchors(
+                        queue,
+                        &message.payload,
+                        |q| {
+                            !matches!(
+                                q.state.as_str(),
+                                "sending" | "unknown" | "direct-sending" | "direct-unknown"
+                            )
+                        },
+                        |q| q.id.as_str(),
+                    );
+                    queue.insert(insert_idx, message.clone());
+                }
                 if let Some((turn, compacting)) = anchor {
                     data.wait_queue(id, turn, compacting);
                 }
@@ -909,12 +926,22 @@ impl CodexHarness {
                     }
                 }
                 Ok(None) => {
-                    if let Some(queued) = data
-                        .queues
-                        .get_mut(id)
-                        .and_then(|q| q.iter_mut().find(|q| q.id == message.id))
-                    {
-                        queued.state = "queued".into();
+                    if let Some(queue) = data.queues.get_mut(id) {
+                        if let Some(queued) = queue.iter_mut().find(|q| q.id == message.id) {
+                            queued.state = "queued".into();
+                        }
+                        crate::queue_input::reposition_for_anchors(
+                            queue,
+                            &message.id,
+                            |q| {
+                                !matches!(
+                                    q.state.as_str(),
+                                    "sending" | "unknown" | "direct-sending" | "direct-unknown"
+                                )
+                            },
+                            |q| q.id.as_str(),
+                            |q| &q.payload,
+                        );
                     }
                     if let Some((turn, compacting)) = deferred_anchor {
                         data.wait_queue(id, turn, compacting);
@@ -1003,12 +1030,22 @@ impl CodexHarness {
                     }
                 }
                 Ok(None) => {
-                    if let Some(queued) = data
-                        .queues
-                        .get_mut(id)
-                        .and_then(|q| q.iter_mut().find(|q| q.id == message.id))
-                    {
-                        queued.state = "queued".into();
+                    if let Some(queue) = data.queues.get_mut(id) {
+                        if let Some(queued) = queue.iter_mut().find(|q| q.id == message.id) {
+                            queued.state = "queued".into();
+                        }
+                        crate::queue_input::reposition_for_anchors(
+                            queue,
+                            &message.id,
+                            |q| {
+                                !matches!(
+                                    q.state.as_str(),
+                                    "sending" | "unknown" | "direct-sending" | "direct-unknown"
+                                )
+                            },
+                            |q| q.id.as_str(),
+                            |q| &q.payload,
+                        );
                     }
                     if let Some((turn, compacting)) = deferred_anchor {
                         data.wait_queue(id, turn, compacting);
@@ -1888,6 +1925,14 @@ impl CodexHarness {
                             return Err(error(409, "队列消息的内容或身份已变化"));
                         }
                         response["draft"] = restaged.draft.clone();
+                        // 用户要求（2026-12-10）：取回为普通草稿时原子记录其后续可见排队项 ID，供重新入队插回原位；
+                        // 即使目标位于队尾也显式返回空数组，使前端能明确区分权威“队尾无锚点”与旧服务缺省字段。
+                        let after_ids: Vec<String> = queue[index + 1..]
+                            .iter()
+                            .filter(|q| !q.state.starts_with("direct-"))
+                            .map(|q| q.id.clone())
+                            .collect();
+                        response["queueInsertBeforeIds"] = json!(after_ids);
                     }
                     let removed = queue.remove(index);
                     response["messageId"] = json!(removed.id);

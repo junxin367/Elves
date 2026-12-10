@@ -59,7 +59,7 @@ import { codexCreationDefaultsState, creationProject } from "./creation-state.js
 import {
   deleteDraft, failedInputRecoveries, inputDraftEmpty, isNewDraftKey, matchingDraft, newDraftKey,
   persistQueuedEditDraft, persistQueuedEdits, persistSmallInputRecoveries,
-  recoveryGeneration, rememberQueuedMessageEdit,
+  queueAnchorDrafts, recoveryGeneration, rememberQueuedMessageEdit, sameQueueInsertBeforeIds,
   scheduledMessageDrafts, storeDraft, storedDraft, submittedDrafts
 } from "./drafts.js";
 import {
@@ -195,6 +195,9 @@ export function createSessionSendController({
           reasoningEffort: state.selectedEffort
         }
       } : {}),
+      ...(hasVisibleContent && key && typeof queueAnchorDrafts !== "undefined" && queueAnchorDrafts.has(key) ? {
+        queueInsertBeforeIds: [...queueAnchorDrafts.get(key)]
+      } : {}),
       ...(key && draftPermissionChoices.has(key) ? {
         permissionMode: draftPermissionChoices.get(key),
         ...(draftPermissionBackends.has(key) ? { permissionBackend: draftPermissionBackends.get(key) } : {})
@@ -241,6 +244,9 @@ export function createSessionSendController({
       || (draft.goalMode || null) !== (previous.goalMode || null)
       || (draft.scheduledAtMs || null) !== (previous.scheduledAtMs || null)
       || JSON.stringify(draft.scheduledMessage || null) !== JSON.stringify(previous.scheduledMessage || null)
+      || !(typeof sameQueueInsertBeforeIds === "function"
+        ? sameQueueInsertBeforeIds(draft.queueInsertBeforeIds, previous.queueInsertBeforeIds)
+        : JSON.stringify(draft.queueInsertBeforeIds || null) === JSON.stringify(previous.queueInsertBeforeIds || null))
       || (draft.permissionMode || null) !== (previous.permissionMode || null);
     // 切换或卸载时，未编辑的本页旧稿不能覆盖其他页面已经保存的新稿。
     if (!changed) return;
@@ -1581,6 +1587,13 @@ export function createSessionSendController({
       ...(scheduledAt ? { sendAtMs: scheduledAt, scheduledAtMs: scheduledAt } : {}),
       ...(queueOnly ? { queueOnly: true } : {}),
       ...(requestedSendMode ? { sendMode: requestedSendMode } : {}),
+      // 用户要求（2026-12-10）：排队取回的普通草稿在普通发送重新进入队列时按锚点插回原队列位置，
+      // 仅对普通 send 生效，不影响空闲直发、目标模式、定时发送或新建会话。
+      ...(!wasCreating && !goalMode && !scheduledAt
+        && session?.capabilities?.queueInsertAnchor === true
+        && Array.isArray(draft.queueInsertBeforeIds) && draft.queueInsertBeforeIds.length
+        ? { queueInsertBeforeIds: [...draft.queueInsertBeforeIds] }
+        : {}),
       ...(modelApplies && model ? { model } : {}),
       // OPT-003：执行中直发引导（activeSteerSubmission）同样不附带撤回定时消息残留的 permissionMode，避免改写当前轮次权限或在降级入队后误套旧权限。
       ...(!wasCreating && !activeSteerSubmission && draft.scheduledMessage?.permissionMode ? { permissionMode: draft.scheduledMessage.permissionMode } : {}),

@@ -712,6 +712,37 @@ pub(crate) fn validate_send_mode_payload(action: &str, payload: &Value) -> Resul
     Ok(())
 }
 
+/// 用户要求（2026-12-10）：校验队列位置锚点 `queueInsertBeforeIds` 仅允许用于普通 `send`（非目标模式），
+/// 为长度不超过 100 的非空消息 ID 字符串数组；缺省或为 `null` 时按队尾普通入队处理。
+pub(crate) fn validate_queue_insert_anchor_payload(
+    action: &str,
+    payload: &Value,
+) -> Result<(), ApiError> {
+    let Some(raw) = payload.get("queueInsertBeforeIds") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    if action != "send" || payload["goalMode"] == true {
+        return Err(ApiError::new(400, "仅普通发送操作支持指定队列位置锚点"));
+    }
+    let Some(ids) = raw.as_array() else {
+        return Err(ApiError::new(400, "队列位置锚点 queueInsertBeforeIds 无效"));
+    };
+    if ids.len() > crate::queue_input::MAX_QUEUE_INSERT_BEFORE_IDS {
+        return Err(ApiError::new(400, "队列位置锚点数量超出上限"));
+    }
+    if ids.iter().any(|entry| {
+        entry
+            .as_str()
+            .is_none_or(|id| id.is_empty() || id.len() > 128 || id.chars().any(char::is_control))
+    }) {
+        return Err(ApiError::new(400, "队列位置锚点包含无效消息标识"));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_queued_action_payload(action: &str, payload: &Value) -> Result<(), ApiError> {
     let object = payload
         .as_object()

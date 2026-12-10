@@ -1314,6 +1314,8 @@ pub(super) async fn session(
     response["capabilities"]["stagedVideoPreview"] = json!(true);
     // 用户要求（2026-12-09）：排队消息取回直接作为普通草稿，支持 removeQueued(returnDraft: true) 原子取出并重暂存附件。
     response["capabilities"]["queuedWithdrawDraft"] = json!(native_write_available);
+    // 用户要求（2026-12-10）：排队消息取回为普通草稿时记录原队列位置锚点，重新发送若进入队列则插回对应锚点位置。
+    response["capabilities"]["queueInsertAnchor"] = json!(native_write_available);
     response["capabilities"]["sideIdleRelease"] = json!(true);
     // 用户要求各端都提供“关闭其他占用”，不再区分设备；仍声明为能力，是为了让内置旧网页包（如 Android 先于服务端升级）
     // 连到不认识该动作的旧后台时不显示按钮。单独赋值：上面的 json! 已接近宏递归上限，再加一项无法编译。
@@ -2089,6 +2091,7 @@ pub(super) async fn action(
         validate_queued_action_payload(&action, &payload)?;
     }
     validate_send_mode_payload(&action, &payload)?;
+    validate_queue_insert_anchor_payload(&action, &payload)?;
     if payload.get("quotes").is_some() {
         if !matches!(
             action.as_str(),

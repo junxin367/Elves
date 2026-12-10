@@ -288,7 +288,14 @@ impl AntigravityQueue {
             manual_paused: false,
             direct: false,
         };
-        self.messages.push(msg.clone());
+        // 用户要求（2026-12-10）：编辑排队消息取回的普通草稿重新入队时按锚点插回原队列位置。
+        let insert_idx = crate::queue_input::insert_index_for_anchors(
+            &self.messages,
+            &msg.payload,
+            |m| !m.direct && !matches!(m.state.as_str(), "sending" | "unknown"),
+            |m| m.id.as_str(),
+        );
+        self.messages.insert(insert_idx, msg.clone());
         self.revision += 1;
         msg
     }
@@ -367,19 +374,34 @@ impl AntigravityQueue {
     /// OPT-003：当直发引导在异步准备阶段命中受限态时，在持锁期将隐藏直发保护项原子翻转为正常可见排队项；
     /// 同步按普通入队规则冻结原暂停项并清零整队 paused，避免晋升项卡在暂停队列中与返回视图矛盾。
     pub(crate) fn promote_direct_to_queued(&mut self, id: &str) -> Option<QueuedMessage> {
-        if !self.messages.iter().any(|m| m.id == id && m.direct) {
-            return None;
-        }
+        let pos = self.messages.iter().position(|m| m.id == id && m.direct)?;
         self.freeze_pending_if_paused();
         self.paused = false;
-        let msg = self.messages.iter_mut().find(|m| m.id == id && m.direct)?;
+        let mut msg = self.messages.remove(pos);
         msg.direct = false;
         msg.state = "queued".into();
         msg.manual_paused = false;
         msg.reason.clear();
-        let cloned = msg.clone();
+        let insert_idx = crate::queue_input::insert_index_for_anchors(
+            &self.messages,
+            &msg.payload,
+            |m| !m.direct && !matches!(m.state.as_str(), "sending" | "unknown"),
+            |m| m.id.as_str(),
+        );
+        self.messages.insert(insert_idx, msg.clone());
         self.revision += 1;
-        Some(cloned)
+        Some(msg)
+    }
+
+    pub(crate) fn visible_ids_after(&self, id: &str) -> Vec<String> {
+        let Some(pos) = self.messages.iter().position(|m| !m.direct && m.id == id) else {
+            return Vec::new();
+        };
+        self.messages[pos + 1..]
+            .iter()
+            .filter(|m| !m.direct)
+            .map(|m| m.id.clone())
+            .collect()
     }
 
     pub(crate) fn enqueue_compact(&mut self, payload: Value, now_ms: u64) -> QueuedMessage {

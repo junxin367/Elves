@@ -2144,11 +2144,19 @@ impl CodexHarness {
                 ));
             }
             let response = permit.commit(|| {
-                side.queue
-                    .queues
-                    .entry(id.to_owned())
-                    .or_default()
-                    .push(message.clone());
+                let queue = side.queue.queues.entry(id.to_owned()).or_default();
+                let insert_idx = crate::queue_input::insert_index_for_anchors(
+                    queue,
+                    &message.payload,
+                    |q| {
+                        !matches!(
+                            q.state.as_str(),
+                            "sending" | "unknown" | "direct-sending" | "direct-unknown"
+                        )
+                    },
+                    |q| q.id.as_str(),
+                );
+                queue.insert(insert_idx, message.clone());
                 side.queue.wait_queue(id, anchor, compaction.is_some());
                 side.queue_revision += 1;
                 let mut receipt = json!({"ok":true,"threadId":id,"messageId":message.id,
@@ -2268,11 +2276,19 @@ impl CodexHarness {
                 ));
             }
             let response = permit.commit(|| {
-                side.queue
-                    .queues
-                    .entry(id.to_owned())
-                    .or_default()
-                    .push(message.clone());
+                let queue = side.queue.queues.entry(id.to_owned()).or_default();
+                let insert_idx = crate::queue_input::insert_index_for_anchors(
+                    queue,
+                    &message.payload,
+                    |q| {
+                        !matches!(
+                            q.state.as_str(),
+                            "sending" | "unknown" | "direct-sending" | "direct-unknown"
+                        )
+                    },
+                    |q| q.id.as_str(),
+                );
+                queue.insert(insert_idx, message.clone());
                 if live_active.is_some() || live_compaction.is_some() {
                     side.queue.wait_queue(id, anchor, live_compaction.is_some());
                 } else {

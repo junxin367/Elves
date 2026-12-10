@@ -37,6 +37,30 @@ export const quoteDrafts = new Map();
 export const goalDrafts = new Map();
 export const scheduledAtDrafts = new Map();
 export const scheduledMessageDrafts = new Map();
+// 用户要求（2026-12-10）：排队消息取回为普通草稿时记录原队列位置锚点（后续消息 ID 列表），
+// 仅在草稿保持可见内容且发送重新入队时用于插回原位，清空草稿后自动清除，不影响其他功能。
+export const queueAnchorDrafts = new Map();
+const MAX_QUEUE_INSERT_BEFORE_IDS = 100;
+export function normalizeQueueInsertBeforeIds(value) {
+  if (!Array.isArray(value) || !value.length) return null;
+  const out = [];
+  const seen = new Set();
+  for (const entry of value) {
+    if (typeof entry !== "string" || !entry || entry.length > 128 || /[\u0000-\u001f\u007f]/.test(entry)) continue;
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    out.push(entry);
+    if (out.length >= MAX_QUEUE_INSERT_BEFORE_IDS) break;
+  }
+  return out.length ? out : null;
+}
+export function sameQueueInsertBeforeIds(left, right) {
+  const a = normalizeQueueInsertBeforeIds(left);
+  const b = normalizeQueueInsertBeforeIds(right);
+  if (!a && !b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((id, index) => id === b[index]);
+}
 export const draftWrites = new Map(), failedInputRecoveries = new Map();
 export let recoveryScope = null, recoveryGeneration = 0, draftStorageError = "";
 export function setRecoveryGeneration(value) { return recoveryGeneration = value; }
@@ -93,6 +117,9 @@ export function snapshotDraft() {
     ...(hasVisibleContent && scheduledMessageDrafts.has(draftKey()) ? { scheduledMessage: {
       ...scheduledMessageDrafts.get(draftKey()), model: composerState.selectedModel, reasoningEffort: composerState.selectedEffort
     } } : {}),
+    ...(hasVisibleContent && typeof queueAnchorDrafts !== "undefined" && queueAnchorDrafts.has(draftKey()) ? {
+      queueInsertBeforeIds: [...queueAnchorDrafts.get(draftKey())]
+    } : {}),
     ...(draftPermissionChoices.has(draftKey()) ? {
       permissionMode: draftPermissionChoices.get(draftKey()),
       ...(typeof draftPermissionBackends !== "undefined" && draftPermissionBackends.has(draftKey())
@@ -112,6 +139,7 @@ export function storedDraft(key) {
     goalMode: goalDrafts.get(key) || null,
     scheduledAtMs: scheduledAtDrafts.get(key) || null,
     ...(scheduledMessageDrafts.has(key) ? { scheduledMessage: scheduledMessageDrafts.get(key) } : {}),
+    ...(typeof queueAnchorDrafts !== "undefined" && queueAnchorDrafts.has(key) ? { queueInsertBeforeIds: [...queueAnchorDrafts.get(key)] } : {}),
     ...(draftPermissionChoices.has(key) ? {
       permissionMode: draftPermissionChoices.get(key),
       ...(typeof draftPermissionBackends !== "undefined" && draftPermissionBackends.has(key)
@@ -174,6 +202,13 @@ export function storeDraft(key, draft) {
   );
   if (draft.scheduledMessage && hasVisibleContent) scheduledMessageDrafts.set(key, { ...draft.scheduledMessage });
   else scheduledMessageDrafts.delete(key);
+  if (typeof queueAnchorDrafts !== "undefined") {
+    const nextQueueInsertBeforeIds = typeof normalizeQueueInsertBeforeIds === "function"
+      ? normalizeQueueInsertBeforeIds(draft.queueInsertBeforeIds)
+      : (Array.isArray(draft.queueInsertBeforeIds) && draft.queueInsertBeforeIds.length ? [...draft.queueInsertBeforeIds] : null);
+    if (nextQueueInsertBeforeIds && hasVisibleContent) queueAnchorDrafts.set(key, nextQueueInsertBeforeIds);
+    else queueAnchorDrafts.delete(key);
+  }
   const permissionBackend = isNewDraftKey(key)
     ? (typeof draft.permissionBackend === "string" && ["codex", "claude", "antigravity"].includes(draft.permissionBackend)
       ? draft.permissionBackend
@@ -194,6 +229,7 @@ export function deleteDraft(key) {
   if (typeof quoteDrafts !== "undefined") quoteDrafts.delete(key);
   goalDrafts.delete(key); scheduledAtDrafts.delete(key);
   scheduledMessageDrafts.delete(key);
+  if (typeof queueAnchorDrafts !== "undefined") queueAnchorDrafts.delete(key);
   draftPermissionChoices.delete(key);
   if (typeof draftPermissionBackends !== "undefined") draftPermissionBackends.delete(key);
   void persistInputDraft(key, true).catch(() => {});
@@ -308,6 +344,9 @@ export function rememberDraft() {
     || (draft.goalMode || null) !== (previous.goalMode || null)
     || (draft.scheduledAtMs || null) !== (previous.scheduledAtMs || null)
     || JSON.stringify(draft.scheduledMessage || null) !== JSON.stringify(previous.scheduledMessage || null)
+    || !(typeof sameQueueInsertBeforeIds === "function"
+      ? sameQueueInsertBeforeIds(draft.queueInsertBeforeIds, previous.queueInsertBeforeIds)
+      : JSON.stringify(draft.queueInsertBeforeIds || null) === JSON.stringify(previous.queueInsertBeforeIds || null))
     || (draft.permissionMode || null) !== (previous.permissionMode || null);
   // 切换或卸载时，未编辑的本页旧稿不能覆盖其他页面已经保存的新稿。
   if (!changed) return;
@@ -439,6 +478,13 @@ export function matchingDraft(draft, payload) {
       && quotesMatch(draft.quotes, submitted.quotes)
       && (draft.goalMode || null) === (submitted.goalMode || null))
     && (!submitted || draft.scheduledMessage?.withdrawalId === submitted.scheduledMessage?.withdrawalId)
+    && (!submitted || (typeof sameQueueInsertBeforeIds === "function"
+      ? sameQueueInsertBeforeIds(draft.queueInsertBeforeIds, submitted.queueInsertBeforeIds)
+      : JSON.stringify(draft.queueInsertBeforeIds || null) === JSON.stringify(submitted.queueInsertBeforeIds || null)))
+    && (submitted || payload.queueInsertBeforeIds === undefined
+      || (typeof sameQueueInsertBeforeIds === "function"
+        ? sameQueueInsertBeforeIds(draft.queueInsertBeforeIds, payload.queueInsertBeforeIds)
+        : JSON.stringify(draft.queueInsertBeforeIds || null) === JSON.stringify(payload.queueInsertBeforeIds || null)))
     && !!draft.goalMode === (payload.goalMode === true)
     && (draft.scheduledAtMs || null) === (payload.scheduledAtMs || null)
     // 默认或记住的权限由发送阶段补齐；回执仍比较提交时的原草稿，避免误判未修改或清除后来显式选择。

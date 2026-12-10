@@ -16,8 +16,8 @@ import {
 import {
   NEW_DRAFT_KEY, attachmentDrafts, deleteDraft, draftKey, draftKeyBackend, draftWrites, drafts, failedInputRecoveries,
   fileMentionDrafts, goalDrafts, inlineQuoteDrafts,
-  inputDraftEmpty, isNewDraftKey, matchingDraft, newDraftKey, ordinaryInputRecord, persistInputDraft,
-  persistSmallInputRecoveries, quoteDrafts, recoveryGeneration, recoveryScope, scheduledAtDrafts, scheduledMessageDrafts, setRecoveryGeneration,
+  inputDraftEmpty, isNewDraftKey, matchingDraft, newDraftKey, normalizeQueueInsertBeforeIds, ordinaryInputRecord, persistInputDraft,
+  persistSmallInputRecoveries, queueAnchorDrafts, quoteDrafts, recoveryGeneration, recoveryScope, scheduledAtDrafts, scheduledMessageDrafts, setRecoveryGeneration,
   setRecoveryScope, skillDrafts, smallInputStorageRecord, snapshotDraft, storeDraft, storedDraft,
   submittedDrafts, validFileMentionSelection, validInlineQuoteSelection
 } from "./drafts.js";
@@ -91,6 +91,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   if (typeof quoteDrafts !== "undefined") quoteDrafts.clear();
   goalDrafts.clear(); scheduledAtDrafts.clear();
   scheduledMessageDrafts.clear();
+  if (typeof queueAnchorDrafts !== "undefined") queueAnchorDrafts.clear();
   draftWrites.clear(); failedInputRecoveries.clear(); goalComposerRecoveries.clear();
   queuedEdits.clear(); questionDrafts.clear(); questionReplyReceipts.clear(); questionReceiptChecks.clear(); compactions.clear();
   sentMessageDisplays.clear();
@@ -255,6 +256,12 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
     if (hasVisibleDraftContent && typeof persistedDraft.scheduledMessage?.withdrawalId === "string") {
       scheduledMessageDrafts.set(id, persistedDraft.scheduledMessage);
     }
+    if (hasVisibleDraftContent && typeof queueAnchorDrafts !== "undefined") {
+      const normalizedAnchors = typeof normalizeQueueInsertBeforeIds === "function"
+        ? normalizeQueueInsertBeforeIds(persistedDraft.queueInsertBeforeIds)
+        : null;
+      if (normalizedAnchors) queueAnchorDrafts.set(id, normalizedAnchors);
+    }
     if (isNewDraftKey(id) && normalizedPermissionBackend && typeof persistedDraft.permissionMode === "string"
         && permissionModeKnown(normalizedPermissionBackend, persistedDraft.permissionMode)) {
       draftPermissionChoices.set(id, persistedDraft.permissionMode);
@@ -309,6 +316,9 @@ export async function recoverFailedInput(record) {
   const fallbackTopQuotes = Array.isArray(record.payload?.composerDraft?.quotes)
     ? record.payload.composerDraft.quotes.map(entry => ({ ...entry }))
     : splitQuotesByPlacement(Array.isArray(record.payload?.quotes) ? record.payload.quotes : []).topQuotes.map(entry => ({ ...entry }));
+  const fallbackQueueInsertBeforeIds = typeof normalizeQueueInsertBeforeIds === "function"
+    ? normalizeQueueInsertBeforeIds(record.payload?.queueInsertBeforeIds)
+    : null;
   const draft = record.draft || {
     text: fallbackText,
     skills: (record.payload.skills || []).map(skill => ({ ...skill })),
@@ -317,7 +327,8 @@ export async function recoverFailedInput(record) {
     attachments: [...(record.payload.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
       ...(record.payload.files || [])],
     quotes: fallbackTopQuotes,
-    goalMode: null };
+    goalMode: null,
+    ...(fallbackQueueInsertBeforeIds ? { queueInsertBeforeIds: fallbackQueueInsertBeforeIds } : {}) };
   const recovery = { ...record, draft, recoveryScope: scope };
   try { await recoveryStore.put(scope, [{ kind: "failed", id: record.id, value: recovery }]); }
   catch (error) {
