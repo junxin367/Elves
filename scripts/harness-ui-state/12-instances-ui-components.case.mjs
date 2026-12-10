@@ -1004,7 +1004,12 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.match(apiPageCode, /createCheckbox\(/, "Claude 1M 勾选框应复用 ui/checkbox.js createCheckbox");
   assert.match(styleCss, /\.ui-checkbox:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent\}/);
   assert.match(styleCss, /@media\(max-width:520px\)\{\.instance-api-connection-grid\{grid-template-columns:1fr\}\}/);
-  assert.match(styleCss, /\.instance-settings-panel-heading\{margin:0 0 30px\}/);
+  assert.match(styleCss, /\.appearance-panel-title\{margin:0 0 36px;font-size:1\.65rem;line-height:1\.35\}/);
+  assert.match(styleCss, /\.appearance-panel-title:has\(\+\.appearance-hint:not\(\[hidden\]\)\),\s*\.appearance-panel-heading:has\(\+\.appearance-hint:not\(\[hidden\]\)\)\{margin-bottom:0\}/);
+  assert.match(styleCss, /:is\(\.appearance-panel-title,\.appearance-panel-heading\)\+\.appearance-hint\{margin:4px 0 14px;line-height:1\.5\}/);
+  assert.match(styleCss, /\.appearance-section>h4\{margin:0 0 10px;/);
+  assert.match(styleCss, /\.instance-settings-target\{margin-bottom:26px\}/);
+  assert.match(styleCss, /\.instance-settings-panel-heading\{margin:0 0 36px\}/);
   assert.match(styleCss, /\.instance-settings-panel-heading\.is-api-subpage\{margin:0 0 12px\}/);
   assert.match(styleCss, /\.appearance-hint\[hidden\],\.instance-api-instance-tag\[hidden\]\{display:none\}/);
   assert.match(styleCss, /\.instance-api-breadcrumb\{[^}]*padding-bottom:12px;border-bottom:1px solid var\(--line\);/);

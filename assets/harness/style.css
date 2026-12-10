@@ -3614,10 +3614,19 @@ body{font-weight:var(--ui-font-weight,400)}
 .ui-popup,.composer-popover,.session-related-menu{background:var(--control-bg,var(--side))}
 .ui-popup,.composer-popover,.session-related-menu,.composer-context{--hover:var(--control-hover)}
 
-/* 用户要求设置按 Codex 的内容分组卡片呈现；外观仅保留一层导航，字体使用统一 Select，颜色浮层沿用控件实色背景。 */
-.appearance-panel-title{margin:0 0 30px;font-size:1.65rem;line-height:1.35}
+/* 用户要求设置按 Codex 的内容分组卡片呈现；外观仅保留一层导航，字体使用统一 Select，颜色浮层沿用控件实色背景。
+ * 用户要求设置页标题行、页级描述与分组名称遵循统一垂直层级：
+ * 1) 页级描述占用标题行下方间距槽，不额外占用页内内容高度：无描述标题行下边距 36px（<=760px 为 32px），
+ *    紧跟可见页级描述时标题行 margin-bottom 清零，描述按 4px 上距 + 18px 单行（12px×1.5）+ 14px 下距 = 36px（<=760px 为 4+18+10=32px）填入同一槽位；
+ * 2) 分组名称 h4 距本组卡片 10px（小于页头下距 14px 及相邻分组/顶部卡片下距 26px～30px），明确归属下方卡片。
+ * 同步核对 .instance-settings-panel-heading、.instance-settings-target、.mcp-page-header 与 @media(max-width:760px)。 */
+.appearance-panel-title{margin:0 0 36px;font-size:1.65rem;line-height:1.35}
+.appearance-panel-heading{margin:0 0 36px}
+.appearance-panel-title:has(+.appearance-hint:not([hidden])),
+.appearance-panel-heading:has(+.appearance-hint:not([hidden])){margin-bottom:0}
+:is(.appearance-panel-title,.appearance-panel-heading)+.appearance-hint{margin:4px 0 14px;line-height:1.5}
 .appearance-section{margin:0 0 30px;min-width:0}
-.appearance-section>h4{margin:0 0 14px;color:var(--muted);font-size:.92857rem;line-height:1.5;font-weight:600}
+.appearance-section>h4{margin:0 0 10px;color:var(--muted);font-size:.92857rem;line-height:1.5;font-weight:600}
 .appearance-card{min-width:0;border:1px solid var(--line);border-radius:16px;background:var(--appearance-card-bg,color-mix(in srgb,var(--composer-bg) 68%,var(--bg)));overflow:hidden}
 /* 用户要求设置明暗切换时文字不随底色一起变成灰色：仅过渡期间按各处实际表面选字色，结束后恢复用户调色及文字层级。 */
 @supports (color:contrast-color(#fff)){
@@ -3728,7 +3737,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .permission-settings-status{white-space:pre-wrap}
 /* 用户确认的实例设置沿用 222px 单层导航、分组卡片和原有品牌 SVG；设备显示与原生配置分开，
  * 761px 起选择器最长 360px，手机仍限制在行宽内；与设置页 760px 断点和现有卡片边距同步。 */
-.instance-settings-target{margin-bottom:10px}
+/* 顶部实例卡片下距对齐下方分组间 26px 间距，避免首个分组名称（如「版本与升级」）紧贴上方卡片。 */
+.instance-settings-target{margin-bottom:26px}
 .instance-settings-target .select-trigger,.instance-settings-content .select-trigger{display:flex;align-items:center;gap:8px;max-width:min(360px,65%);min-width:0}
 .instance-settings-target .select-label,.instance-settings-content .select-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .instance-settings-brand{flex:0 0 1.15em;width:1.15em;height:1.15em;color:var(--text)}
@@ -3823,9 +3833,9 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-danger-btn:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 20%,transparent)}
 .instance-danger-btn:disabled{opacity:.45;cursor:not-allowed}
 /* 用户要求本机端「API 设置」以独立子视图呈现，仅保留名称、API 请求地址、API Key、模型列表/模型映射四项，控件统一 36px 外框。 */
-/* 用户确认方案 B：会话实例主页顶部标题保留与原 .appearance-panel-title 一致的下边距（桌面 30px / 窄屏 24px），
+/* 用户确认方案 B：会话实例主页顶部标题与全站标题行共用 36px 下距槽（有可见描述时由 :has() 清零让描述占槽，窄屏 32px）；
  * 进入 API 设置子页时原地切为「API 设置」（右侧展示当前实例标识）并隐藏原说明块，下边距收紧至 12px 紧接面包屑与分割线，不再重复展示子页标题与副标题。 */
-.instance-settings-panel-heading{margin:0 0 30px}
+.instance-settings-panel-heading{margin:0 0 36px}
 .instance-settings-panel-heading.is-api-subpage{margin:0 0 12px}
 .appearance-hint[hidden],.instance-api-instance-tag[hidden]{display:none}
 .instance-settings-main-view[hidden],.instance-settings-api-view[hidden]{display:none}
@@ -3962,9 +3972,12 @@ body{font-weight:var(--ui-font-weight,400)}
   .composer-toolbar>.composer-send{flex:0 0 auto;flex-wrap:nowrap}
 }
 @media(max-width:760px){
- .appearance-panel-title{font-size:1.4rem;margin-bottom:24px}
- .instance-settings-panel-heading{margin-bottom:24px}
+ .appearance-panel-title{font-size:1.4rem;margin-bottom:32px}
+ .appearance-panel-heading{margin-bottom:32px}
+ .instance-settings-panel-heading{margin-bottom:32px}
  .instance-settings-panel-heading.is-api-subpage{margin-bottom:12px}
+ :is(.appearance-panel-title,.appearance-panel-heading)+.appearance-hint{margin:4px 0 10px}
+ .instance-settings-target{margin-bottom:24px}
  .appearance-section{margin-bottom:24px}
  .appearance-card .appearance-field{gap:10px;padding:12px;flex-wrap:wrap}
  .appearance-mode-card .appearance-field{align-items:flex-start;flex-direction:column}
@@ -4429,7 +4442,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .ui-rich-tooltip-text{margin-top:2px;font-size:var(--menu-description-font-size,11px);color:color-mix(in srgb,var(--tooltip-text) 80%,var(--tooltip-bg))}
 
 .mcp-settings-root{display:flex;flex-direction:column;min-width:0}
-.mcp-page-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:16px}
+.mcp-page-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:14px}
 .mcp-page-heading{flex:1 1 auto;min-width:0}
 .mcp-title-row{display:flex;align-items:center;gap:8px;min-height:32px}
 .mcp-title-row>.appearance-panel-title{margin:0}
@@ -4438,7 +4451,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .mcp-title-info:hover{color:var(--text);background:var(--hover)}
 .mcp-title-info:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .mcp-title-badge[hidden]{display:none}
-.mcp-page-subtitle{margin:6px 0 0}
+.mcp-page-subtitle{margin:4px 0 0;line-height:1.5}
 .mcp-header-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
 .mcp-import-btn{position:relative;overflow:visible}
 /* 遵循 DESIGN.md #30：发现未导入角标绝对定位悬浮于按钮右上角，切态不改变按钮宽度。 */
@@ -4676,7 +4689,7 @@ body{font-weight:var(--ui-font-weight,400)}
 @keyframes mcp-spin{to{transform:rotate(360deg)}}
 
 @media(max-width:760px){
-  .mcp-page-header{flex-direction:column;gap:12px}
+  .mcp-page-header{flex-direction:column;gap:12px;margin-bottom:10px}
   .mcp-header-actions{width:100%}
   .mcp-header-actions>.ui-button{flex:1 1 0}
   .mcp-toolbar>.ui-input-search.mcp-search-box{width:100%}
