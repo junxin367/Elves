@@ -381,7 +381,7 @@ pub(crate) async fn read_all_snapshots_with_hint(
         .collect()
 }
 
-/// 在已持有 `SKILLS_WRITE` 锁且写入 `~/.agents/skills/` 后，快速刷新单个实例的最新快照修订号，
+/// 在已持有 `SKILLS_REGISTRY_LOCK` 写锁且写入 `~/.agents/skills/` 后，快速刷新单个实例的最新快照修订号，
 /// 供紧随其后的直读型实例配置写入（如新建未勾选写入禁用、导入收敛清理副本）复用。
 pub(crate) async fn refresh_instance_revision(
     target: &SkillTarget,
@@ -1233,6 +1233,13 @@ pub(crate) async fn export_instance_skill(
         .unwrap_or_else(|_| Err(SkillError::new(503, "导出本机 Skill 目录失败")))
 }
 
+/// 单实例 Skill 写入完成后的回执（含最新修订号及顺带产出的该实例完整快照，
+/// 供 `toggle` / `toggleBatch` 在读缓存命中时原地增量更新，避免为单个实例启停重扫全部 WSL 实例）。
+pub(crate) struct WrittenInstanceSnapshot {
+    pub revision: String,
+    pub snapshot: Option<NativeSkillsSnapshot>,
+}
+
 /// 为目标实例启用或关闭指定 Skill（直读 `~/.agents/skills/` 的实例经原生配置文件启停，其余实例经软链接/Junction 启停）。
 pub(crate) async fn write_instance_skill(
     target: &SkillTarget,
@@ -1241,7 +1248,7 @@ pub(crate) async fn write_instance_skill(
     expected_revision: &str,
     authorization: &HarnessAuthorization,
     canonical_hint: Option<&CanonicalScanHint>,
-) -> Result<String, SkillError> {
+) -> Result<WrittenInstanceSnapshot, SkillError> {
     validate_skill_id(id)?;
     if use_wsl_subprocess(target) {
         return write_wsl_skill(
@@ -1313,7 +1320,7 @@ pub(crate) async fn write_instance_skill(
         .prepare_dispatch()
         .await
         .map_err(super::super::authorization_error)?;
-    let committed = permit.commit(move || -> anyhow::Result<Result<String, SkillError>> {
+    let committed = permit.commit(move || -> anyhow::Result<Result<WrittenInstanceSnapshot, SkillError>> {
         let (recheck_rev, _) =
             match scan_local_instance_with_hint(&target_owned, hint_owned.as_ref()) {
                 Ok(pair) => pair,
@@ -1494,10 +1501,24 @@ pub(crate) async fn write_instance_skill(
                 }
             }
         }
-        let new_rev = scan_local_instance_with_hint(&target_owned, hint_owned.as_ref())
-            .map(|(rev, _)| rev)
-            .unwrap_or_default();
-        Ok(Ok(new_rev))
+        let written = match scan_local_instance_with_hint(&target_owned, hint_owned.as_ref()) {
+            Ok((new_rev, entries)) => WrittenInstanceSnapshot {
+                revision: new_rev.clone(),
+                snapshot: Some(NativeSkillsSnapshot {
+                    reads_agents_skills: target_owned.reads_agents_skills,
+                    target: target_owned,
+                    available: true,
+                    error: None,
+                    revision: new_rev,
+                    entries,
+                }),
+            },
+            Err(_) => WrittenInstanceSnapshot {
+                revision: String::new(),
+                snapshot: None,
+            },
+        };
+        Ok(Ok(written))
     });
     match committed {
         Ok(inner) => inner,
@@ -1738,6 +1759,30 @@ fn parse_wsl_scan_entries(
     (revision, entries, reads_agents_skills)
 }
 
+/// 将 `stdin` 写入与子进程等待一并纳入超时保护：
+/// `wsl_skill_store.py` 经 Base64 编码后超过 Windows 64 KiB 管道缓冲上限，若 WSL 冷启卡死且先同步 `write_all`
+/// 会绕过外部超时永久挂起并锁死调用方持有的写锁。
+async fn run_wsl_helper_with_timeout(
+    mut child: tokio::process::Child,
+    payload: Vec<u8>,
+    timeout: Duration,
+) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    let stdin = child.stdin.take();
+    tokio::time::timeout(timeout, async move {
+        let write_fut = async move {
+            if let Some(mut stream) = stdin {
+                use tokio::io::AsyncWriteExt;
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.shutdown().await;
+                drop(stream);
+            }
+        };
+        let (_, output) = tokio::join!(write_fut, child.wait_with_output());
+        output
+    })
+    .await
+}
+
 async fn read_wsl_batch(
     group: Vec<(usize, SkillTarget)>,
     canonical_meta_by_path: Option<&serde_json::Map<String, Value>>,
@@ -1765,7 +1810,7 @@ async fn read_wsl_batch(
             .collect()
     };
 
-    let mut child = match spawn_wsl_skill_helper(first) {
+    let child = match spawn_wsl_skill_helper(first) {
         Ok(c) => c,
         Err(err) => return fail_all(err),
     };
@@ -1793,13 +1838,8 @@ async fn read_wsl_batch(
     {
         req["canonicalMetaByPath"] = Value::Object(meta.clone());
     }
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let payload = build_wsl_skill_stdin_payload(&serde_json::to_vec(&req).unwrap_or_default());
-        let _ = stdin.write_all(&payload).await;
-        drop(stdin);
-    }
-    let output = match tokio::time::timeout(WSL_READ_TIMEOUT, child.wait_with_output()).await {
+    let payload = build_wsl_skill_stdin_payload(&serde_json::to_vec(&req).unwrap_or_default());
+    let output = match run_wsl_helper_with_timeout(child, payload, WSL_READ_TIMEOUT).await {
         Ok(Ok(out)) => out,
         Ok(Err(_)) => {
             return fail_all(SkillError::new(
@@ -1868,7 +1908,7 @@ async fn read_wsl_batch(
 }
 
 async fn export_wsl_skill(target: &SkillTarget, id: &str) -> Result<SkillBundle, SkillError> {
-    let mut child = spawn_wsl_skill_helper(target)?;
+    let child = spawn_wsl_skill_helper(target)?;
     let mut req = json!({
         "op": "export",
         "target": target.backend,
@@ -1878,13 +1918,8 @@ async fn export_wsl_skill(target: &SkillTarget, id: &str) -> Result<SkillBundle,
     if target.backend == "claude" {
         req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
     }
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let payload = build_wsl_skill_stdin_payload(&serde_json::to_vec(&req).unwrap_or_default());
-        let _ = stdin.write_all(&payload).await;
-        drop(stdin);
-    }
-    let output = tokio::time::timeout(WSL_WRITE_TIMEOUT, child.wait_with_output())
+    let payload = build_wsl_skill_stdin_payload(&serde_json::to_vec(&req).unwrap_or_default());
+    let output = run_wsl_helper_with_timeout(child, payload, WSL_WRITE_TIMEOUT)
         .await
         .map_err(|_| SkillError::new(504, format!("从 WSL {} 导出 Skill 超时", target.distribution)))?
         .map_err(|_| SkillError::new(503, format!("无法从 WSL {} 导出 Skill", target.distribution)))?;
@@ -1928,7 +1963,7 @@ async fn write_wsl_skill(
     expected_revision: &str,
     authorization: &HarnessAuthorization,
     canonical_hint: Option<&CanonicalScanHint>,
-) -> Result<String, SkillError> {
+) -> Result<WrittenInstanceSnapshot, SkillError> {
     let canonical_wsl_root = target_canonical_wsl_root(target)
         .ok_or_else(|| SkillError::new(500, "无法将宿主机 ~/.agents/skills 转换为 WSL 挂载路径"))?;
 
@@ -2006,7 +2041,7 @@ async fn write_wsl_skill(
         .await
         .map_err(|_| unknown())?
         .map_err(|_| unknown())?;
-    if !output.status.success() || output.stdout.len() > 16 * 1024 {
+    if !output.status.success() || output.stdout.len() > WSL_MAX_SCAN_STDOUT_BYTES {
         return Err(unknown());
     }
     let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| unknown())?;
@@ -2027,8 +2062,24 @@ async fn write_wsl_skill(
             msg,
         ));
     }
-    Ok(response["revision"]
+    let revision = response["revision"]
         .as_str()
         .unwrap_or_default()
-        .to_owned())
+        .to_owned();
+    let snapshot = response.get("skills").and_then(Value::as_object).map(|_| {
+        let (parsed_rev, entries, reads_agents_skills) = parse_wsl_scan_entries(&response);
+        NativeSkillsSnapshot {
+            target: target.clone(),
+            available: true,
+            error: None,
+            revision: if parsed_rev.is_empty() {
+                revision.clone()
+            } else {
+                parsed_rev
+            },
+            reads_agents_skills,
+            entries,
+        }
+    });
+    Ok(WrittenInstanceSnapshot { revision, snapshot })
 }

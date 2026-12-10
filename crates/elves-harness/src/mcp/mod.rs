@@ -5,17 +5,21 @@
 //! - 各已安装且 `ready` 实例的原生配置文件作为启停状态、修订号与未纳管发现的活态真源；
 //! - 严格区分本机可写管理、远程脱敏切换与只读访问，写操作完成后广播 `remote/settingsChanged(kind:"mcp")`。
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::future::join_all;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, watch};
 
+use super::extension_store::{
+    ExtensionStoreCoordinator, batch_failure_item, dedup_toggle_batch_targets, sorted_sidebar_key,
+    with_snapshot_seq,
+};
 use super::{RejectReason, WebState, authorized, preferences};
 
 pub(crate) mod driver;
@@ -31,75 +35,64 @@ use model::{McpError, McpServer, parse_server_input, validate_server_id};
 use reconcile::{build_matrix_response, entry_drifted_from_registry};
 use transport::{read_all_snapshots, resolve_targets, write_instance_entry};
 
-static MCP_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
-
 #[cfg(not(test))]
 const MCP_SNAPSHOT_FRESH_TTL: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const MCP_SNAPSHOT_FRESH_TTL: Duration = Duration::ZERO;
 
+#[derive(Clone)]
 struct LiveMcpState {
     doc: model::RegistryDocument,
     rev: String,
     snapshots: Vec<model::NativeInstanceSnapshot>,
 }
 
-struct CachedMcpSnapshot {
-    loaded_at: Instant,
-    sidebar_key: Option<Vec<String>>,
-    live: Arc<LiveMcpState>,
+// 与 Skills 共用 ExtensionStoreCoordinator：统一提供仓库读写锁、实例级互斥锁、
+// 单飞读缓存与写锁临界区内原子递增的 snapshotSeq，杜绝重复维护与锁外分配序号竞态。
+static MCP_STORE: OnceLock<ExtensionStoreCoordinator<LiveMcpState, McpError>> = OnceLock::new();
+
+fn mcp_store() -> &'static ExtensionStoreCoordinator<LiveMcpState, McpError> {
+    MCP_STORE.get_or_init(|| ExtensionStoreCoordinator::new(MCP_SNAPSHOT_FRESH_TTL))
 }
 
-struct InflightMcpRead {
-    started_at: Instant,
-    rx: watch::Receiver<Option<Result<Arc<LiveMcpState>, McpError>>>,
-}
-
-static MCP_READ_CACHE: OnceLock<std::sync::RwLock<HashMap<PathBuf, CachedMcpSnapshot>>> =
-    OnceLock::new();
-static MCP_READ_INFLIGHT: OnceLock<std::sync::Mutex<HashMap<PathBuf, InflightMcpRead>>> =
-    OnceLock::new();
-
-fn mcp_read_cache() -> &'static std::sync::RwLock<HashMap<PathBuf, CachedMcpSnapshot>> {
-    MCP_READ_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
-}
-
-fn mcp_read_inflight() -> &'static std::sync::Mutex<HashMap<PathBuf, InflightMcpRead>> {
-    MCP_READ_INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn invalidate_read_cache(state_dir: &Path) {
-    if let Ok(mut guard) = mcp_read_cache().write() {
-        guard.remove(state_dir);
-    }
-}
-
-fn store_read_cache(
+fn patch_read_cache_instances(
     state_dir: &Path,
-    sidebar_key: Option<Vec<String>>,
-    live: &Arc<LiveMcpState>,
-) {
-    if MCP_SNAPSHOT_FRESH_TTL.is_zero() {
-        return;
+    sidebar_key: Option<&Vec<String>>,
+    expected_registry_rev: &str,
+    updated_snapshots: Vec<model::NativeInstanceSnapshot>,
+) -> Option<(Arc<LiveMcpState>, u64)> {
+    if updated_snapshots.is_empty() {
+        mcp_store().invalidate(state_dir);
+        return None;
     }
-    if let Ok(mut guard) = mcp_read_cache().write() {
-        guard.insert(
-            state_dir.to_path_buf(),
-            CachedMcpSnapshot {
-                loaded_at: Instant::now(),
-                sidebar_key,
-                live: live.clone(),
-            },
-        );
-    }
+    let mut by_id: HashMap<String, model::NativeInstanceSnapshot> = updated_snapshots
+        .into_iter()
+        .map(|snap| (snap.target.id.clone(), snap))
+        .collect();
+    mcp_store().patch_instances(
+        state_dir,
+        sidebar_key,
+        expected_registry_rev,
+        |live| live.rev.as_str(),
+        |next_live| {
+            for slot in &mut next_live.snapshots {
+                if let Some(updated) = by_id.remove(&slot.target.id) {
+                    *slot = updated;
+                }
+            }
+            by_id.is_empty()
+        },
+    )
 }
 
-fn sorted_sidebar_key(ids: Option<&HashSet<String>>) -> Option<Vec<String>> {
-    ids.map(|set| {
-        let mut v: Vec<String> = set.iter().cloned().collect();
-        v.sort();
-        v
-    })
+fn notify_mcp_mutated(state: &WebState, invalidate_cache: bool) {
+    if invalidate_cache {
+        mcp_store().invalidate(&state.controller.state_dir);
+    }
+    state
+        .controller
+        .shared_settings
+        .mcp_settings_changed(&state.controller);
 }
 
 impl IntoResponse for McpError {
@@ -152,7 +145,9 @@ async fn enabled_sidebar_ids(state: &WebState) -> Option<HashSet<String>> {
 async fn load_live_state_uncached(
     state: &WebState,
     force_env: bool,
-) -> Result<(Arc<LiveMcpState>, Option<Vec<String>>), McpError> {
+    store_cache: bool,
+) -> Result<(Arc<LiveMcpState>, Option<Vec<String>>, u64), McpError> {
+    let started_seq = mcp_store().current_seq();
     let state_dir = state.controller.state_dir.clone();
     let (reg_res, environments, sidebar_ids) = tokio::join!(
         tokio::task::spawn_blocking(move || registry::read(&state_dir)),
@@ -169,15 +164,30 @@ async fn load_live_state_uncached(
         rev,
         snapshots,
     });
-    store_read_cache(&state.controller.state_dir, sidebar_key.clone(), &live);
-    Ok((live, sidebar_key))
+    if store_cache {
+        mcp_store().store_loaded(
+            &state.controller.state_dir,
+            sidebar_key.clone(),
+            started_seq,
+            &live,
+        );
+    }
+    Ok((live, sidebar_key, started_seq))
 }
 
 async fn load_live_state(
     state: &WebState,
     force_env: bool,
+) -> Result<(model::RegistryDocument, String, Vec<model::NativeInstanceSnapshot>, u64), McpError> {
+    let (live, _, seq) = load_live_state_uncached(state, force_env, true).await?;
+    Ok((live.doc.clone(), live.rev.clone(), live.snapshots.clone(), seq))
+}
+
+/// 写操作前置基线读取：绝不回写读缓存，防止并发只读在多步写盘窗口期内命中变更前快照。
+async fn load_live_state_for_write(
+    state: &WebState,
 ) -> Result<(model::RegistryDocument, String, Vec<model::NativeInstanceSnapshot>), McpError> {
-    let (live, _) = load_live_state_uncached(state, force_env).await?;
+    let (live, _, _) = load_live_state_uncached(state, false, false).await?;
     Ok((live.doc.clone(), live.rev.clone(), live.snapshots.clone()))
 }
 
@@ -186,67 +196,23 @@ async fn load_live_state(
 async fn load_live_state_cached(
     state: &WebState,
     force: bool,
-) -> Result<Arc<LiveMcpState>, McpError> {
-    let state_dir = state.controller.state_dir.clone();
-    if !force && !MCP_SNAPSHOT_FRESH_TTL.is_zero() {
+) -> Result<(Arc<LiveMcpState>, u64), McpError> {
+    let sidebar_key = if !force && !MCP_SNAPSHOT_FRESH_TTL.is_zero() {
         let sidebar_ids = enabled_sidebar_ids(state).await;
-        let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
-        if let Ok(guard) = mcp_read_cache().read()
-            && let Some(cached) = guard.get(&state_dir)
-            && cached.loaded_at.elapsed() < MCP_SNAPSHOT_FRESH_TTL
-            && cached.sidebar_key == sidebar_key
-        {
-            return Ok(cached.live.clone());
-        }
-    }
-
-    let min_started_at = force.then(Instant::now);
-    let rx = {
-        let mut inflight = mcp_read_inflight()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = inflight.get(&state_dir)
-            && min_started_at.is_none_or(|min_at| existing.started_at >= min_at)
-        {
-            existing.rx.clone()
-        } else {
-            let (tx, rx) = watch::channel(None);
-            let started_at = Instant::now();
-            inflight.insert(
-                state_dir.clone(),
-                InflightMcpRead {
-                    started_at,
-                    rx: rx.clone(),
-                },
-            );
-            let state_owned = state.clone();
-            let dir_owned = state_dir.clone();
-            tokio::spawn(async move {
-                let res = load_live_state_uncached(&state_owned, force)
-                    .await
-                    .map(|(live, _)| live);
-                let _ = tx.send(Some(res));
-                if let Ok(mut guard) = mcp_read_inflight().lock()
-                    && guard
-                        .get(&dir_owned)
-                        .is_some_and(|entry| entry.started_at == started_at)
-                {
-                    guard.remove(&dir_owned);
-                }
-            });
-            rx
-        }
+        sorted_sidebar_key(sidebar_ids.as_ref())
+    } else {
+        None
     };
-    let mut rx = rx;
-    loop {
-        if let Some(res) = rx.borrow().clone() {
-            return res;
-        }
-        if rx.changed().await.is_err() {
-            let (live, _) = load_live_state_uncached(state, force).await?;
-            return Ok(live);
-        }
-    }
+    let state_owned = state.clone();
+    mcp_store()
+        .load_cached(&state.controller.state_dir, force, sidebar_key, move || {
+            let st = state_owned.clone();
+            async move {
+                let (live, _, seq) = load_live_state_uncached(&st, force, true).await?;
+                Ok((live, seq))
+            }
+        })
+        .await
 }
 
 fn post_commit_read_error(_: McpError) -> McpError {
@@ -267,6 +233,23 @@ pub(super) async fn endpoint(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Response, McpError> {
+    let state_dir = state.controller.state_dir.clone();
+    let res = endpoint_inner(state, headers, payload).await;
+    // 任意前置/后置路径检出外部版本冲突（revisionConflict）或结果未知（outcomeUnknown）时，
+    // 统一失效读缓存，确保后续 15s 内的非强制读取不再命中陈旧快照。
+    if let Err(ref err) = res
+        && (err.error_code == Some("revisionConflict") || err.outcome_unknown)
+    {
+        mcp_store().invalidate(&state_dir);
+    }
+    res
+}
+
+async fn endpoint_inner(
+    state: WebState,
+    headers: HeaderMap,
+    payload: Value,
+) -> Result<Response, McpError> {
     let device = authorized(&state, &headers).await?;
     let policy = *state
         .controller
@@ -280,7 +263,7 @@ pub(super) async fn endpoint(
     match action {
         "read" => {
             let force = payload["force"].as_bool().unwrap_or(false);
-            let live = load_live_state_cached(&state, force).await?;
+            let (live, seq) = load_live_state_cached(&state, force).await?;
             // 慢速环境探测完成后返回前再次校验设备授权，防止已吊销设备拿到活态快照。
             state
                 .controller
@@ -288,12 +271,15 @@ pub(super) async fn endpoint(
                 .check()
                 .await
                 .map_err(super::authorization_error)?;
-            Ok(no_store(build_matrix_response(
-                &live.doc,
-                &live.rev,
-                &live.snapshots,
-                is_desktop,
-                read_only,
+            Ok(no_store(with_snapshot_seq(
+                build_matrix_response(
+                    &live.doc,
+                    &live.rev,
+                    &live.snapshots,
+                    is_desktop,
+                    read_only,
+                ),
+                seq,
             )))
         }
         "preview" => {
@@ -349,7 +335,10 @@ pub(super) async fn endpoint(
                 .as_str()
                 .ok_or_else(|| McpError::new(400, "缺少目标实例配置文件版本号"))?;
 
-            let _write_guard = MCP_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            // 只读统一仓库、仅写入目标单个实例：持读锁 + 目标实例级互斥锁，不同实例完全并发。
+            let _registry_guard = mcp_store().read_registry().await;
+            let inst_lock = mcp_store().instance_lock(instance_id);
+            let _inst_guard = inst_lock.lock().await;
             let authorization = state
                 .controller
                 .authorization(device, Some("mcpSettings"));
@@ -372,37 +361,228 @@ pub(super) async fn endpoint(
 
             let environments = preferences::detect(&state.controller.state_dir, false).await;
             let sidebar_ids = enabled_sidebar_ids(&state).await;
+            let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
             let targets = resolve_targets(&environments, sidebar_ids.as_ref());
             let target = targets
                 .iter()
                 .find(|t| t.id == instance_id)
                 .ok_or_else(|| McpError::new(404, "目标会话实例当前不可用，请重新读取"))?;
 
-            write_instance_entry(
+            let written = match write_instance_entry(
                 target,
                 id,
                 enabled.then_some(server),
                 expected_instance_rev,
                 &authorization,
             )
-            .await?;
+            .await
+            {
+                Ok(w) => w,
+                Err(err) => {
+                    if err.error_code == Some("revisionConflict") || err.outcome_unknown {
+                        mcp_store().invalidate(&state.controller.state_dir);
+                    }
+                    return Err(err);
+                }
+            };
 
-            invalidate_read_cache(&state.controller.state_dir);
-            state
+            let patched = written.snapshot.and_then(|snap| {
+                patch_read_cache_instances(
+                    &state.controller.state_dir,
+                    sidebar_key.as_ref(),
+                    &current_registry_rev,
+                    vec![snap],
+                )
+            });
+
+            if let Some((patched_live, seq)) = patched {
+                notify_mcp_mutated(&state, false);
+                Ok(no_store(with_snapshot_seq(
+                    build_matrix_response(
+                        &patched_live.doc,
+                        &patched_live.rev,
+                        &patched_live.snapshots,
+                        is_desktop,
+                        read_only,
+                    ),
+                    seq,
+                )))
+            } else {
+                notify_mcp_mutated(&state, true);
+                let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false)
+                    .await
+                    .map_err(post_commit_read_error)?;
+                Ok(no_store(with_snapshot_seq(
+                    build_matrix_response(
+                        &doc_after,
+                        &rev_after,
+                        &snapshots_after,
+                        is_desktop,
+                        read_only,
+                    ),
+                    seq,
+                )))
+            }
+        }
+        "toggleBatch" => {
+            if read_only {
+                return Err(McpError::new(403, "当前为只读访问，无法修改 MCP 开关"));
+            }
+            let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
+            validate_server_id(id)?;
+            let enabled = payload["enabled"]
+                .as_bool()
+                .ok_or_else(|| McpError::new(400, "开关状态必须为布尔值"))?;
+            let expected_registry_rev = require_registry_revision(&payload)?;
+            let dedup_targets = dedup_toggle_batch_targets(
+                &payload,
+                "批量开关项缺少目标实例配置文件版本号",
+            )
+            .map_err(|(code, msg)| McpError::new(code, msg))?;
+
+            // 批量跨实例并发切换：持统一仓库读锁，各实例独立加单实例锁后经 join_all 并发执行。
+            let _registry_guard = mcp_store().read_registry().await;
+            let authorization = state
                 .controller
-                .shared_settings
-                .mcp_settings_changed(&state.controller);
-
-            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+                .authorization(device, Some("mcpSettings"));
+            authorization
+                .check()
                 .await
-                .map_err(post_commit_read_error)?;
-            Ok(no_store(build_matrix_response(
-                &doc_after,
-                &rev_after,
-                &snapshots_after,
-                is_desktop,
-                read_only,
-            )))
+                .map_err(super::authorization_error)?;
+
+            let (doc, current_registry_rev) = registry::read(&state.controller.state_dir)?;
+            if current_registry_rev != expected_registry_rev {
+                return Err(McpError::revision_conflict(
+                    None,
+                    "统一 MCP 仓库已被其他窗口更新，请重新读取核对",
+                ));
+            }
+            let server = doc
+                .servers
+                .get(id)
+                .ok_or_else(|| McpError::new(404, "该 MCP 服务已不在统一列表中，请重新读取"))?;
+
+            let environments = preferences::detect(&state.controller.state_dir, false).await;
+            let sidebar_ids = enabled_sidebar_ids(&state).await;
+            let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
+            let resolved_targets = resolve_targets(&environments, sidebar_ids.as_ref());
+            let target_by_id: HashMap<&str, &model::InstanceTarget> = resolved_targets
+                .iter()
+                .map(|t| (t.id.as_str(), t))
+                .collect();
+
+            let outcomes = join_all(dedup_targets.into_iter().map(|(inst_id, expected_rev)| {
+                let target_opt = target_by_id.get(inst_id.as_str()).copied();
+                let auth_ref = &authorization;
+                let server_opt = enabled.then_some(server);
+                async move {
+                    let Some(target) = target_opt else {
+                        return (
+                            inst_id.clone(),
+                            inst_id,
+                            Err(McpError::new(404, "目标会话实例当前不可用，请重新读取")),
+                        );
+                    };
+                    let inst_lock = mcp_store().instance_lock(&target.id);
+                    let _inst_guard = inst_lock.lock().await;
+                    let res =
+                        write_instance_entry(target, id, server_opt, &expected_rev, auth_ref).await;
+                    (target.id.clone(), target.label.clone(), res)
+                }
+            }))
+            .await;
+
+            let mut succeeded = Vec::new();
+            let mut failed = Vec::new();
+            let mut updated_snapshots = Vec::new();
+            let mut all_succeeded_have_snapshots = true;
+            for (inst_id, label, res) in outcomes {
+                match res {
+                    Ok(written) => {
+                        succeeded.push(inst_id);
+                        if let Some(snap) = written.snapshot {
+                            updated_snapshots.push(snap);
+                        } else {
+                            all_succeeded_have_snapshots = false;
+                        }
+                    }
+                    Err(err) => failed.push(batch_failure_item(
+                        inst_id,
+                        label,
+                        err.status_code(),
+                        err.message.clone(),
+                        err.error_code,
+                        err.outcome_unknown,
+                        err.conflict_instance_id,
+                    )),
+                }
+            }
+
+            let mut body_json = if !succeeded.is_empty() {
+                // 仅当全部目标实例均成功且返回完整实例快照时才原地补丁缓存；
+                // 存在任何失败项时强制失效缓存并全量重扫，杜绝把过期失败实例带入新 snapshotSeq。
+                let patched = if failed.is_empty() && all_succeeded_have_snapshots {
+                    patch_read_cache_instances(
+                        &state.controller.state_dir,
+                        sidebar_key.as_ref(),
+                        &current_registry_rev,
+                        updated_snapshots,
+                    )
+                } else {
+                    None
+                };
+                if let Some((patched_live, seq)) = patched {
+                    notify_mcp_mutated(&state, false);
+                    with_snapshot_seq(
+                        build_matrix_response(
+                            &patched_live.doc,
+                            &patched_live.rev,
+                            &patched_live.snapshots,
+                            is_desktop,
+                            read_only,
+                        ),
+                        seq,
+                    )
+                } else {
+                    notify_mcp_mutated(&state, true);
+                    let (doc_after, rev_after, snapshots_after, seq) =
+                        load_live_state(&state, false)
+                            .await
+                            .map_err(post_commit_read_error)?;
+                    with_snapshot_seq(
+                        build_matrix_response(
+                            &doc_after,
+                            &rev_after,
+                            &snapshots_after,
+                            is_desktop,
+                            read_only,
+                        ),
+                        seq,
+                    )
+                }
+            } else {
+                // 全部失败时先失效缓存并实时重扫，避免 revisionConflict / outcomeUnknown 返回陈旧缓存。
+                mcp_store().invalidate(&state.controller.state_dir);
+                let (doc_after, rev_after, snapshots_after, seq) =
+                    load_live_state(&state, false)
+                        .await
+                        .map_err(post_commit_read_error)?;
+                with_snapshot_seq(
+                    build_matrix_response(
+                        &doc_after,
+                        &rev_after,
+                        &snapshots_after,
+                        is_desktop,
+                        read_only,
+                    ),
+                    seq,
+                )
+            };
+            body_json["batchReport"] = json!({
+                "succeeded": succeeded,
+                "failed": failed,
+            });
+            Ok(no_store(body_json))
         }
         "upsert" => {
             if !desktop_management_allowed(&state, &device, read_only) {
@@ -436,7 +616,7 @@ pub(super) async fn endpoint(
                         .collect()
                 });
 
-            let _write_guard = MCP_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let _write_guard = mcp_store().write_registry().await;
             let authorization = state
                 .controller
                 .authorization(device, Some("mcpSettings"));
@@ -445,7 +625,7 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
 
-            let (existing_doc, existing_rev, snapshots) = load_live_state(&state, false).await?;
+            let (existing_doc, existing_rev, snapshots) = load_live_state_for_write(&state).await?;
             if existing_rev != expected_registry_rev {
                 return Err(McpError::revision_conflict(
                     None,
@@ -555,6 +735,8 @@ pub(super) async fn endpoint(
                 }
             }
 
+            // 开始提交统一仓库与并发同步前先失效热缓存，防止窗口期内并发只读命中旧快照。
+            mcp_store().invalidate(&state.controller.state_dir);
             let server_clone = server.clone();
             registry::mutate_checked(
                 &state.controller.state_dir,
@@ -567,42 +749,50 @@ pub(super) async fn endpoint(
             )
             .await?;
 
+            // 并发同步更新全部在线目标实例，避免多实例/WSL 逐个串行等待。
+            let sync_results = join_all(online_targets.iter().map(|snap| {
+                let auth_ref = &authorization;
+                let server_ref = &server;
+                async move {
+                    let res = write_instance_entry(
+                        &snap.target,
+                        &server_ref.id,
+                        Some(server_ref),
+                        &snap.revision,
+                        auth_ref,
+                    )
+                    .await;
+                    (snap.target.id.clone(), snap.target.label.clone(), res)
+                }
+            }))
+            .await;
             let mut synced_instances = Vec::new();
             let mut failed_instances = Vec::new();
-            for snap in &online_targets {
-                match write_instance_entry(
-                    &snap.target,
-                    &server.id,
-                    Some(&server),
-                    &snap.revision,
-                    &authorization,
-                )
-                .await
-                {
-                    Ok(_) => synced_instances.push(snap.target.id.clone()),
+            for (inst_id, label, res) in sync_results {
+                match res {
+                    Ok(_) => synced_instances.push(inst_id),
                     Err(err) => failed_instances.push(json!({
-                        "instanceId": snap.target.id,
-                        "label": snap.target.label,
+                        "instanceId": inst_id,
+                        "label": label,
                         "message": err.message,
                     })),
                 }
             }
 
-            invalidate_read_cache(&state.controller.state_dir);
-            state
-                .controller
-                .shared_settings
-                .mcp_settings_changed(&state.controller);
+            notify_mcp_mutated(&state, true);
 
-            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+            let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false)
                 .await
                 .map_err(post_commit_read_error)?;
-            let mut body = build_matrix_response(
-                &doc_after,
-                &rev_after,
-                &snapshots_after,
-                is_desktop,
-                read_only,
+            let mut body = with_snapshot_seq(
+                build_matrix_response(
+                    &doc_after,
+                    &rev_after,
+                    &snapshots_after,
+                    is_desktop,
+                    read_only,
+                ),
+                seq,
             );
             body["syncReport"] = json!({
                 "synced": synced_instances,
@@ -631,7 +821,7 @@ pub(super) async fn endpoint(
                 })
                 .unwrap_or_default();
 
-            let _write_guard = MCP_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let _write_guard = mcp_store().write_registry().await;
             let authorization = state
                 .controller
                 .authorization(device, Some("mcpSettings"));
@@ -640,7 +830,7 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
 
-            let (existing_doc, existing_rev, snapshots) = load_live_state(&state, false).await?;
+            let (existing_doc, existing_rev, snapshots) = load_live_state_for_write(&state).await?;
             if existing_rev != expected_registry_rev {
                 return Err(McpError::revision_conflict(
                     None,
@@ -679,6 +869,8 @@ pub(super) async fn endpoint(
                 to_clean.push(snap);
             }
 
+            // 开始删除统一仓库条目与清理实例前先失效热缓存。
+            mcp_store().invalidate(&state.controller.state_dir);
             let id_owned = id.to_owned();
             registry::mutate_checked(
                 &state.controller.state_dir,
@@ -691,36 +883,44 @@ pub(super) async fn endpoint(
             )
             .await?;
 
+            // 并发清理各在线目标实例原生配置。
+            let clean_results = join_all(to_clean.into_iter().map(|snap| {
+                let auth_ref = &authorization;
+                async move {
+                    let res =
+                        write_instance_entry(&snap.target, id, None, &snap.revision, auth_ref)
+                            .await;
+                    (snap.target.id.clone(), snap.target.label.clone(), res)
+                }
+            }))
+            .await;
             let mut cleaned = Vec::new();
             let mut failed = Vec::new();
-            for snap in to_clean {
-                match write_instance_entry(&snap.target, id, None, &snap.revision, &authorization)
-                    .await
-                {
-                    Ok(_) => cleaned.push(snap.target.id.clone()),
+            for (inst_id, label, res) in clean_results {
+                match res {
+                    Ok(_) => cleaned.push(inst_id),
                     Err(err) => failed.push(json!({
-                        "instanceId": snap.target.id,
-                        "label": snap.target.label,
+                        "instanceId": inst_id,
+                        "label": label,
                         "message": err.message,
                     })),
                 }
             }
 
-            invalidate_read_cache(&state.controller.state_dir);
-            state
-                .controller
-                .shared_settings
-                .mcp_settings_changed(&state.controller);
+            notify_mcp_mutated(&state, true);
 
-            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+            let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false)
                 .await
                 .map_err(post_commit_read_error)?;
-            let mut body = build_matrix_response(
-                &doc_after,
-                &rev_after,
-                &snapshots_after,
-                is_desktop,
-                read_only,
+            let mut body = with_snapshot_seq(
+                build_matrix_response(
+                    &doc_after,
+                    &rev_after,
+                    &snapshots_after,
+                    is_desktop,
+                    read_only,
+                ),
+                seq,
             );
             body["syncReport"] = json!({
                 "synced": cleaned,
@@ -751,7 +951,7 @@ pub(super) async fn endpoint(
                 })
                 .unwrap_or_default();
 
-            let _write_guard = MCP_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let _write_guard = mcp_store().write_registry().await;
             let authorization = state
                 .controller
                 .authorization(device, Some("mcpSettings"));
@@ -760,7 +960,7 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
 
-            let (existing_doc, existing_rev, snapshots) = load_live_state(&state, false).await?;
+            let (existing_doc, existing_rev, snapshots) = load_live_state_for_write(&state).await?;
             if existing_rev != expected_registry_rev {
                 return Err(McpError::revision_conflict(
                     None,
@@ -900,6 +1100,8 @@ pub(super) async fn endpoint(
                 }
             }
 
+            // 开始提交导入与并发同步覆盖前先失效热缓存。
+            mcp_store().invalidate(&state.controller.state_dir);
             let imported_count = imported.len();
             let imported_for_registry = imported.clone();
             registry::mutate_checked(
@@ -915,71 +1117,79 @@ pub(super) async fn endpoint(
             )
             .await?;
 
-            // 同一批导入多条服务且需同步至同一实例时，链式传递最新 revision 防止连续写入自撞 409。
-            let mut live_revs: HashMap<String, String> = snapshots
-                .iter()
-                .filter(|s| s.available)
-                .map(|s| (s.target.id.clone(), s.revision.clone()))
-                .collect();
+            // 按目标实例维度分组并发同步覆盖（跨实例完全并发，同一实例内按任务顺序链式传递最新 revision 避免自撞 409）。
+            let mut tasks_by_snap: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for (srv_idx, snap_idx) in sync_tasks {
+                tasks_by_snap.entry(snap_idx).or_default().push(srv_idx);
+            }
+            let per_instance_outcomes = join_all(tasks_by_snap.into_iter().map(|(snap_idx, srv_indices)| {
+                let snap = &snapshots[snap_idx];
+                let imported_ref = &imported;
+                let auth_ref = &authorization;
+                async move {
+                    let mut live_rev = snap.revision.clone();
+                    let mut any_synced = false;
+                    let mut first_err: Option<McpError> = None;
+                    for srv_idx in srv_indices {
+                        let srv = &imported_ref[srv_idx];
+                        match write_instance_entry(
+                            &snap.target,
+                            &srv.id,
+                            Some(srv),
+                            &live_rev,
+                            auth_ref,
+                        )
+                        .await
+                        {
+                            Ok(written) => {
+                                live_rev = written.revision;
+                                any_synced = true;
+                            }
+                            Err(err) => {
+                                let abort_inst = err.outcome_unknown
+                                    || err.error_code == Some("revisionConflict");
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                                if abort_inst {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    (snap.target.id.clone(), snap.target.label.clone(), any_synced, first_err)
+                }
+            }))
+            .await;
             let mut synced_instances: Vec<String> = Vec::new();
             let mut failed_instances: Vec<Value> = Vec::new();
-            let mut aborted_instances: HashSet<String> = HashSet::new();
-            let mut seen_failed: HashSet<String> = HashSet::new();
-            for (srv_idx, snap_idx) in sync_tasks {
-                let srv = &imported[srv_idx];
-                let snap = &snapshots[snap_idx];
-                if aborted_instances.contains(&snap.target.id) {
-                    continue;
+            for (inst_id, label, any_synced, err_opt) in per_instance_outcomes {
+                if any_synced {
+                    synced_instances.push(inst_id.clone());
                 }
-                let expected_rev = live_revs
-                    .get(&snap.target.id)
-                    .cloned()
-                    .unwrap_or_else(|| snap.revision.clone());
-                match write_instance_entry(
-                    &snap.target,
-                    &srv.id,
-                    Some(srv),
-                    &expected_rev,
-                    &authorization,
-                )
-                .await
-                {
-                    Ok(new_rev) => {
-                        live_revs.insert(snap.target.id.clone(), new_rev);
-                        if !synced_instances.contains(&snap.target.id) {
-                            synced_instances.push(snap.target.id.clone());
-                        }
-                    }
-                    Err(err) => {
-                        if err.outcome_unknown || err.error_code == Some("revisionConflict") {
-                            aborted_instances.insert(snap.target.id.clone());
-                        }
-                        if seen_failed.insert(snap.target.id.clone()) {
-                            failed_instances.push(json!({
-                                "instanceId": snap.target.id,
-                                "label": snap.target.label,
-                                "message": err.message,
-                            }));
-                        }
-                    }
+                if let Some(err) = err_opt {
+                    failed_instances.push(json!({
+                        "instanceId": inst_id,
+                        "label": label,
+                        "message": err.message,
+                    }));
                 }
             }
 
-            invalidate_read_cache(&state.controller.state_dir);
-            state
-                .controller
-                .shared_settings
-                .mcp_settings_changed(&state.controller);
+            notify_mcp_mutated(&state, true);
 
-            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+            let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false)
                 .await
                 .map_err(post_commit_read_error)?;
-            let mut body = build_matrix_response(
-                &doc_after,
-                &rev_after,
-                &snapshots_after,
-                is_desktop,
-                read_only,
+            let mut body = with_snapshot_seq(
+                build_matrix_response(
+                    &doc_after,
+                    &rev_after,
+                    &snapshots_after,
+                    is_desktop,
+                    read_only,
+                ),
+                seq,
             );
             body["importedCount"] = json!(imported_count);
             body["syncReport"] = json!({
@@ -1011,7 +1221,8 @@ pub(super) async fn endpoint(
                 })
                 .unwrap_or_default();
 
-            let _write_guard = MCP_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            // sync 只读统一仓库并并发写入存在差异的目标实例：持读锁 + 各实例独立互斥锁。
+            let _registry_guard = mcp_store().read_registry().await;
             let authorization = state
                 .controller
                 .authorization(device, Some("mcpSettings"));
@@ -1020,7 +1231,7 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
 
-            let (existing_doc, existing_rev, snapshots) = load_live_state(&state, false).await?;
+            let (existing_doc, existing_rev, snapshots) = load_live_state_for_write(&state).await?;
             if existing_rev != expected_registry_rev {
                 return Err(McpError::revision_conflict(
                     None,
@@ -1074,20 +1285,41 @@ pub(super) async fn endpoint(
                 online_targets.push(snap.clone());
             }
 
+            // 并发覆盖写入全部存在差异的在线目标实例（各实例独立加单实例锁）。
+            let sync_outcomes = join_all(online_targets.iter().map(|snap| {
+                let auth_ref = &authorization;
+                let server_ref = &server;
+                async move {
+                    let inst_lock = mcp_store().instance_lock(&snap.target.id);
+                    let _inst_guard = inst_lock.lock().await;
+                    let res = write_instance_entry(
+                        &snap.target,
+                        &server_ref.id,
+                        Some(server_ref),
+                        &snap.revision,
+                        auth_ref,
+                    )
+                    .await;
+                    (snap.target.id.clone(), snap.target.label.clone(), res)
+                }
+            }))
+            .await;
+
             let mut synced_instances = Vec::new();
             let mut failed_instances = Vec::new();
+            let mut updated_snapshots = Vec::new();
+            let mut all_synced_have_snapshots = true;
             let mut first_fatal_err: Option<McpError> = None;
-            for snap in &online_targets {
-                match write_instance_entry(
-                    &snap.target,
-                    &server.id,
-                    Some(&server),
-                    &snap.revision,
-                    &authorization,
-                )
-                .await
-                {
-                    Ok(_) => synced_instances.push(snap.target.id.clone()),
+            for (inst_id, label, res) in sync_outcomes {
+                match res {
+                    Ok(written) => {
+                        synced_instances.push(inst_id);
+                        if let Some(snap) = written.snapshot {
+                            updated_snapshots.push(snap);
+                        } else {
+                            all_synced_have_snapshots = false;
+                        }
+                    }
                     Err(err) => {
                         let should_replace = match &first_fatal_err {
                             None => true,
@@ -1102,8 +1334,8 @@ pub(super) async fn endpoint(
                             first_fatal_err = Some(err.clone());
                         }
                         failed_instances.push(json!({
-                            "instanceId": snap.target.id,
-                            "label": snap.target.label,
+                            "instanceId": inst_id,
+                            "label": label,
                             "message": err.message,
                         }));
                     }
@@ -1113,27 +1345,68 @@ pub(super) async fn endpoint(
             if synced_instances.is_empty()
                 && let Some(err) = first_fatal_err
             {
+                mcp_store().invalidate(&state.controller.state_dir);
                 return Err(err);
             }
 
-            if !synced_instances.is_empty() {
-                invalidate_read_cache(&state.controller.state_dir);
-                state
-                    .controller
-                    .shared_settings
-                    .mcp_settings_changed(&state.controller);
-            }
-
-            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
-                .await
-                .map_err(post_commit_read_error)?;
-            let mut body = build_matrix_response(
-                &doc_after,
-                &rev_after,
-                &snapshots_after,
-                is_desktop,
-                read_only,
-            );
+            let sidebar_ids = enabled_sidebar_ids(&state).await;
+            let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
+            let mut body = if !synced_instances.is_empty() {
+                let patched = if failed_instances.is_empty() && all_synced_have_snapshots {
+                    patch_read_cache_instances(
+                        &state.controller.state_dir,
+                        sidebar_key.as_ref(),
+                        &existing_rev,
+                        updated_snapshots,
+                    )
+                } else {
+                    None
+                };
+                if let Some((patched_live, seq)) = patched {
+                    notify_mcp_mutated(&state, false);
+                    with_snapshot_seq(
+                        build_matrix_response(
+                            &patched_live.doc,
+                            &patched_live.rev,
+                            &patched_live.snapshots,
+                            is_desktop,
+                            read_only,
+                        ),
+                        seq,
+                    )
+                } else {
+                    notify_mcp_mutated(&state, true);
+                    let (doc_after, rev_after, snapshots_after, seq) =
+                        load_live_state(&state, false)
+                            .await
+                            .map_err(post_commit_read_error)?;
+                    with_snapshot_seq(
+                        build_matrix_response(
+                            &doc_after,
+                            &rev_after,
+                            &snapshots_after,
+                            is_desktop,
+                            read_only,
+                        ),
+                        seq,
+                    )
+                }
+            } else {
+                let (doc_after, rev_after, snapshots_after, seq) =
+                    load_live_state(&state, false)
+                        .await
+                        .map_err(post_commit_read_error)?;
+                with_snapshot_seq(
+                    build_matrix_response(
+                        &doc_after,
+                        &rev_after,
+                        &snapshots_after,
+                        is_desktop,
+                        read_only,
+                    ),
+                    seq,
+                )
+            };
             body["syncReport"] = json!({
                 "synced": synced_instances,
                 "skippedOffline": skipped_offline,

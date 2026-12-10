@@ -3,29 +3,37 @@
 import {
   MATRIX_ICON_ONLY_THRESHOLD,
   MATRIX_NARROW_CONTAINER_PX,
+  bulkToggleTargetInstances,
+  createInstanceMutationScheduler,
   distroIconName,
   distroKey,
   enabledCountForInstance,
   enabledCountForItem,
+  executeBatchToggle,
   groupInstancesByEnv,
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
   nativePngIconData,
+  shouldApplySnapshotSeq,
 } from "./extension-matrix-model.js";
 
 export {
   MATRIX_ICON_ONLY_THRESHOLD as MCP_ICON_ONLY_THRESHOLD,
   MATRIX_NARROW_CONTAINER_PX as MCP_NARROW_CONTAINER_PX,
+  bulkToggleTargetInstances,
+  createInstanceMutationScheduler,
   distroIconName,
   distroKey,
   enabledCountForInstance,
   enabledCountForItem as enabledCountForServer,
+  executeBatchToggle,
   groupInstancesByEnv,
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
   nativePngIconData,
+  shouldApplySnapshotSeq,
 };
 
 export const MCP_ID_PATTERN = /^[a-zA-Z0-9._@-]{1,128}$/;

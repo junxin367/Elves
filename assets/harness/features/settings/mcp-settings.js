@@ -7,7 +7,9 @@
 //    所有状态（未导入发现 / 外部冲突 / 远程脱敏 / 只读）统一承载于既有固定槽位（标题旁静态徽章、
 //    按钮绝对定位悬浮角标、单行副标题与底部 .settings-page-footer），切态 0px 挤压；
 // 3. 远程网页端严格脱敏（不显示命令/URL/env/headers/导入/新增/操作列），仅允许切换已纳管开关；
-// 4. 统一 MCP 数据包含凭据，仅保留按授权 scope 隔离的内存热缓存，严禁写入浏览器 IndexedDB/localStorage。
+// 4. 统一 MCP 数据包含凭据，仅保留按授权 scope 隔离的内存热缓存，严禁写入浏览器 IndexedDB/localStorage；
+// 5. 用户要求（2026-12-10）：MCP 开关与行级「在全部实例开启 / 从全部实例关闭」按实例并发调度
+//    （createInstanceMutationScheduler + 后端 toggleBatch 并发执行），单实例内按序衔接最新 revision 防假 409。
 
 import { createBadge, setBadgeVariant } from "../../ui/badge.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
@@ -25,9 +27,10 @@ import { connected, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import {
-  MCP_NARROW_CONTAINER_PX, distroIconName, distroKey, enabledCountForInstance, enabledCountForServer,
+  MCP_NARROW_CONTAINER_PX, bulkToggleTargetInstances, createInstanceMutationScheduler,
+  distroIconName, distroKey, enabledCountForInstance, enabledCountForServer, executeBatchToggle,
   filterMcpServers, formatServerTargetPreview, groupInstancesByEnv, instanceColumnWidth,
-  instanceDisplayLabel, isIconOnlyHeader, nativePngIconData,
+  instanceDisplayLabel, isIconOnlyHeader, nativePngIconData, shouldApplySnapshotSeq,
 } from "./mcp-header-model.js";
 import { openMcpEditModal, openMcpImportModal, openMcpPreviewModal } from "./mcp-modals.js";
 import { subscribeSharedSettings } from "./shared-state.js";
@@ -300,9 +303,11 @@ export function mountMcpSettings(host) {
     revalidating: false,
     error: "",
     snapshot: null,
+    snapshotSeq: 0,
     query: "",
     filter: "all",
-    busyCells: new Set(),
+    // 引用计数 Map（key -> count）：防止同格单点与批量并发操作重叠时误提前清除 spinner。
+    busyCells: new Map(),
     conflictPending: false,
     conflictInstanceId: "",
     conflictMessage: "",
@@ -313,9 +318,30 @@ export function mountMcpSettings(host) {
 
   let syncTableShadows = null;
   let activeModal = null;
-  let writeQueue = Promise.resolve();
   let pendingMutations = 0;
   let pendingFocusKey = "";
+
+  const mutationScheduler = createInstanceMutationScheduler({
+    onStart: () => {
+      pendingMutations += 1;
+      activePendingMutations += 1;
+      clearAbortedReadState();
+    },
+    onFinish: () => {
+      pendingMutations = Math.max(0, pendingMutations - 1);
+      activePendingMutations = Math.max(0, activePendingMutations - 1);
+    },
+  });
+
+  function markBusyCell(cellKey) {
+    localState.busyCells.set(cellKey, (localState.busyCells.get(cellKey) || 0) + 1);
+  }
+
+  function unmarkBusyCell(cellKey) {
+    const prev = localState.busyCells.get(cellKey) || 0;
+    if (prev <= 1) localState.busyCells.delete(cellKey);
+    else localState.busyCells.set(cellKey, prev - 1);
+  }
 
   function trackModal(modal) {
     activeModal = modal;
@@ -343,23 +369,25 @@ export function mountMcpSettings(host) {
   }
 
   function enqueueMutation(task) {
-    // 串行化全部 MCP 写操作，杜绝同实例连点因共享旧 expectedInstanceRevision 误触发 409 锁死；
-    // 写入开始时立即取消在途只读快照、恢复页脚按钮状态并递增热缓存纪元，防止迟到只读响应覆盖更新后的写回执。
-    pendingMutations += 1;
-    activePendingMutations += 1;
-    clearAbortedReadState();
-    const run = writeQueue
-      .catch(() => {})
-      .then(() => {
-        clearAbortedReadState();
-        return task();
-      })
-      .finally(() => {
-        pendingMutations = Math.max(0, pendingMutations - 1);
-        activePendingMutations = Math.max(0, activePendingMutations - 1);
-      });
-    writeQueue = run.catch(() => {});
-    return run;
+    // upsert / import / delete / sync 涉及仓库或多实例结构性同步，独占等待全部在途开关完成再执行。
+    return mutationScheduler.enqueueExclusive(() => {
+      clearAbortedReadState();
+      return task();
+    });
+  }
+
+  function enqueueInstanceToggle(instanceId, task) {
+    return mutationScheduler.enqueueInstance(instanceId, () => {
+      clearAbortedReadState();
+      return task();
+    });
+  }
+
+  function enqueueBatchToggle(instanceIds, task) {
+    return mutationScheduler.enqueueBatch(instanceIds, () => {
+      clearAbortedReadState();
+      return task();
+    });
   }
 
   const syncCompactHeader = () => {
@@ -1100,7 +1128,10 @@ export function mountMcpSettings(host) {
     const readOnly = isReadOnlyMode();
     const conflict = localState.conflictPending;
     const instances = currentInstances();
-    const activeInstances = instances.filter(i => i.available && server.enabled?.[i.id]);
+    // 用户要求（2026-12-10）：MCP 行级更多操作菜单与 Skills 保持一致，同时提供「在全部实例开启」与「从全部实例关闭」，
+    // 仅作用于当前在线且未处于目标状态的实例，无待切换在线实例时置灰。
+    const inactiveInstances = bulkToggleTargetInstances(server, instances, true);
+    const activeInstances = bulkToggleTargetInstances(server, instances, false);
     const hasWsl = instances.some(i => i.isWsl);
 
     trigger.popupAutoWidth = true;
@@ -1131,10 +1162,16 @@ export function mountMcpSettings(host) {
         },
       },
       {
+        label: "在全部实例开启",
+        icon: "check",
+        disabled: readOnly || conflict || inactiveInstances.length === 0,
+        action: () => void setServerEverywhere(server, inactiveInstances, true),
+      },
+      {
         label: "从全部实例关闭",
         icon: "close",
         disabled: readOnly || conflict || activeInstances.length === 0,
-        action: () => void disableServerEverywhere(server, activeInstances),
+        action: () => void setServerEverywhere(server, activeInstances, false),
       },
       {
         label: "删除 MCP",
@@ -1330,21 +1367,23 @@ export function mountMcpSettings(host) {
     if (focusKey && typeof document !== "undefined" && document.activeElement === triggerEl) {
       pendingFocusKey = focusKey;
     }
-    localState.busyCells.add(cellKey);
+    markBusyCell(cellKey);
     renderBody();
     const expectedScope = currentScopeKey();
 
-    await enqueueMutation(async () => {
+    // 用户要求（2026-12-10）：不同实例的开关切换并发处理，同一实例内按序衔接最新 expectedInstanceRevision。
+    await enqueueInstanceToggle(inst.id, async () => {
       try {
         if (localState.disposed || currentScopeKey() !== expectedScope || localState.conflictPending) return;
         const latestInst = currentInstances().find(i => i.id === inst.id) || inst;
-        const latestServer = currentServers().find(s => s.id === server.id) || server;
-        if (!latestInst.available) return;
+        const latestServer = currentServers().find(s => s.id === server.id);
+        if (!latestInst.available || !latestServer) return;
+        if (Boolean(latestServer.enabled?.[latestInst.id]) === Boolean(nextChecked)) return;
         const res = await api("/api/settings/mcp", {
           action: "toggle",
           id: latestServer.id,
           instanceId: latestInst.id,
-          enabled: nextChecked,
+          enabled: Boolean(nextChecked),
           expectedRegistryRevision: localState.snapshot?.registryRevision || "",
           expectedInstanceRevision: latestInst.revision || "",
         });
@@ -1368,53 +1407,68 @@ export function mountMcpSettings(host) {
           notice(error?.message || "切换 MCP 开关失败，请重试", true);
         }
       } finally {
-        localState.busyCells.delete(cellKey);
+        unmarkBusyCell(cellKey);
         if (!localState.disposed) renderBody();
       }
     });
   }
 
-  async function disableServerEverywhere(server, activeInstances) {
-    if (!activeInstances.length || isReadOnlyMode() || localState.conflictPending) return;
+  async function setServerEverywhere(server, targetInstances, enabled) {
+    if (!targetInstances.length || isReadOnlyMode() || localState.conflictPending) return;
     const expectedScope = currentScopeKey();
-    await enqueueMutation(async () => {
-      let closed = 0;
-      let failed = false;
-      for (const inst of activeInstances) {
-        if (localState.disposed || currentScopeKey() !== expectedScope || localState.conflictPending) break;
-        const latestInst = currentInstances().find(i => i.id === inst.id) || inst;
-        if (!latestInst.available) continue;
-        const cellKey = `${server.id}::${latestInst.id}`;
-        localState.busyCells.add(cellKey);
-        renderBody();
-        try {
-          const res = await api("/api/settings/mcp", {
-            action: "toggle",
-            id: server.id,
-            instanceId: latestInst.id,
-            enabled: false,
-            expectedRegistryRevision: localState.snapshot?.registryRevision || "",
-            expectedInstanceRevision: latestInst.revision || "",
-          });
-          if (localState.disposed || currentScopeKey() !== expectedScope) return;
-          applyServerSnapshot(res);
-          closed += 1;
-        } catch (error) {
-          failed = true;
-          if (localState.disposed || currentScopeKey() !== expectedScope) return;
-          if (isPauseWriteError(error, { allowPlain409: true })) {
-            markConflictFromError(error, latestInst.id);
+    const targetState = Boolean(enabled);
+    const verb = targetState ? "开启" : "关闭";
+    const targetIds = [...new Set(targetInstances.map(i => i.id).filter(Boolean))];
+    if (!targetIds.length) return;
+
+    // 立即点亮整行待切换实例 spinner，用户点击后即刻可见并发切换状态。
+    const markedCellKeys = targetIds.map(id => `${server.id}::${id}`);
+    for (const key of markedCellKeys) markBusyCell(key);
+    renderBody();
+
+    // 用户要求（2026-12-10）：「在全部实例开启 / 从全部实例关闭」走单次 toggleBatch 并发写入全部目标实例，
+    // 队列仅汇合所涉实例、不阻塞无关实例操作；统一复用 extension-matrix-model.js 的 executeBatchToggle。
+    await enqueueBatchToggle(targetIds, async () => {
+      try {
+        if (localState.disposed || currentScopeKey() !== expectedScope || localState.conflictPending) return;
+        const latestServer = currentServers().find(s => s.id === server.id);
+        const outcome = await executeBatchToggle({
+          request: body => api("/api/settings/mcp", body),
+          id: latestServer?.id || server.id,
+          itemLabel: latestServer?.id || server.id,
+          enabled: targetState,
+          targetIds,
+          latestItem: latestServer,
+          latestInstances: currentInstances(),
+          registryRevision: localState.snapshot?.registryRevision || "",
+          unsupportedPattern: /不支持的 MCP 操作类型/,
+          isPauseWriteError,
+          applySnapshot: res => applyServerSnapshot(res),
+          isStale: () => localState.disposed || currentScopeKey() !== expectedScope,
+        });
+        if (outcome.skipped || outcome.stale) return;
+        if (outcome.failed.length > 0) {
+          if (outcome.conflictItem) {
+            markConflictFromError(
+              outcome.conflictItem,
+              outcome.conflictItem.conflictInstanceId || outcome.conflictItem.instanceId,
+            );
           }
-          const prefix = closed > 0 ? `已关闭 ${closed} 个实例，` : "";
-          notice(`${prefix}${error?.message || `关闭 ${instanceDisplayLabel(latestInst)} 的「${server.id}」失败`}`, true);
-          break;
-        } finally {
-          localState.busyCells.delete(cellKey);
+          notice(outcome.errorMessage, true);
+        } else if (outcome.succeeded.length > 0) {
+          notice(targetState
+            ? `已在 ${outcome.succeeded.length} 个实例开启「${latestServer.id}」`
+            : `已从 ${outcome.succeeded.length} 个实例关闭「${latestServer.id}」`);
         }
-      }
-      if (!localState.disposed && currentScopeKey() === expectedScope) {
-        if (!failed && closed > 0) notice(`已从 ${closed} 个实例关闭「${server.id}」`);
-        renderBody();
+      } catch (error) {
+        if (localState.disposed || currentScopeKey() !== expectedScope) return;
+        if (isPauseWriteError(error, { allowPlain409: true })) {
+          markConflictFromError(error);
+        }
+        notice(error?.message || `批量${verb}「${server.id}」失败，请重试`, true);
+      } finally {
+        for (const key of markedCellKeys) unmarkBusyCell(key);
+        if (!localState.disposed) renderBody();
       }
     });
   }
@@ -1453,16 +1507,29 @@ export function mountMcpSettings(host) {
     });
   }
 
-  function applyServerSnapshot(snapshot) {
+  function applyServerSnapshot(snapshot, { clearConflict = false, forceSeq = false } = {}) {
     bumpHotCacheEpoch();
     localState.loading = false;
     localState.revalidating = false;
+    const incomingSeq = Number(snapshot?.snapshotSeq) || 0;
+    if (!forceSeq && !shouldApplySnapshotSeq(localState.snapshotSeq, incomingSeq)) {
+      return;
+    }
     localState.snapshot = snapshot;
+    if (forceSeq) {
+      localState.snapshotSeq = incomingSeq;
+    } else if (incomingSeq > 0) {
+      localState.snapshotSeq = incomingSeq;
+    }
     localState.error = "";
-    localState.conflictPending = false;
-    localState.conflictInstanceId = "";
-    localState.conflictMessage = "";
-    writeHotCache(snapshot);
+    if (clearConflict) {
+      localState.conflictPending = false;
+      localState.conflictInstanceId = "";
+      localState.conflictMessage = "";
+    }
+    if (!localState.conflictPending) {
+      writeHotCache(snapshot);
+    }
   }
 
   async function loadSnapshot({ force = false, silent = false } = {}) {
@@ -1487,6 +1554,7 @@ export function mountMcpSettings(host) {
     const cached = !force ? readHotCache() : null;
     if (cached?.snapshot) {
       localState.snapshot = cached.snapshot;
+      localState.snapshotSeq = Number(cached.snapshot?.snapshotSeq) || 0;
       localState.error = "";
       if (cached.fresh && !silent) {
         localState.loading = false;
@@ -1526,7 +1594,7 @@ export function mountMcpSettings(host) {
           );
       if (localState.disposed || token !== localState.requestToken || startEpoch !== hotCacheEpoch || currentScopeKey() !== scopeKey) return;
       if (res?.ok !== true) throw new Error(res?.message || "读取统一 MCP 配置失败");
-      applyServerSnapshot(res);
+      applyServerSnapshot(res, { clearConflict: true, forceSeq: true });
     } catch (error) {
       if (error?.name === "AbortError" || localState.disposed || token !== localState.requestToken || startEpoch !== hotCacheEpoch) return;
       if (!localState.snapshot) {
@@ -1552,7 +1620,7 @@ export function mountMcpSettings(host) {
       return;
     }
     if (change?.mcpChanged) {
-      if (pendingMutations > 0 || localState.busyCells.size > 0) return;
+      if (pendingMutations > 0 || localState.busyCells.size > 0 || localState.conflictPending) return;
       clearHotCache();
       if (localState.visible) {
         void loadSnapshot({ force: false, silent: true });
@@ -1572,6 +1640,7 @@ export function mountMcpSettings(host) {
       const cached = readHotCache();
       if (cached?.snapshot) {
         localState.snapshot = cached.snapshot;
+        localState.snapshotSeq = Number(cached.snapshot?.snapshotSeq) || 0;
         localState.error = "";
         renderBody();
         if (!cached.fresh) void loadSnapshot({ force: false, silent: true });

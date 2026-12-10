@@ -1,0 +1,332 @@
+//! 跨实例扩展矩阵（Skills 与 MCP 共用）的并发锁、单飞读缓存、增量补丁与批量开关公共协调层。
+//!
+//! 关键并发不变式：
+//! - 源目录/仓库读写锁（`read_registry` / `write_registry`）：结构性变更持写锁，开关与同步持读锁；
+//! - 实例级互斥锁（`instance_lock`）：同一 `instanceId` 内串行保护原生配置与 CAS 修订号，跨实例完全并发，单锁无死锁；
+//! - 写缓存与序号原子绑定：`patch_instances` / `invalidate` 均在 `read_cache` 写锁临界区内递增 `mutation_seq`，
+//!   保证 `snapshotSeq` 与缓存快照包含集合严格单调一致，彻底杜绝并发补丁乱序导致前端丢弃最新状态。
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, watch};
+
+struct CachedSnapshot<Live> {
+    loaded_at: Instant,
+    sidebar_key: Option<Vec<String>>,
+    mutation_seq: u64,
+    live: Arc<Live>,
+}
+
+struct InflightRead<Live, Err> {
+    id: u64,
+    started_at: Instant,
+    force: bool,
+    sidebar_key: Option<Vec<String>>,
+    rx: watch::Receiver<Option<Result<(Arc<Live>, u64), Err>>>,
+}
+
+pub(crate) struct ExtensionStoreCoordinator<Live, Err> {
+    ttl: Duration,
+    registry_lock: RwLock<()>,
+    instance_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    mutation_seq: AtomicU64,
+    inflight_seq: AtomicU64,
+    read_cache: std::sync::RwLock<HashMap<PathBuf, CachedSnapshot<Live>>>,
+    read_inflight: std::sync::Mutex<HashMap<PathBuf, InflightRead<Live, Err>>>,
+}
+
+impl<Live, Err> ExtensionStoreCoordinator<Live, Err>
+where
+    Live: Clone + Send + Sync + 'static,
+    Err: Clone + Send + Sync + 'static,
+{
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            registry_lock: RwLock::new(()),
+            instance_locks: std::sync::Mutex::new(HashMap::new()),
+            mutation_seq: AtomicU64::new(1),
+            inflight_seq: AtomicU64::new(1),
+            read_cache: std::sync::RwLock::new(HashMap::new()),
+            read_inflight: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) async fn read_registry(&self) -> RwLockReadGuard<'_, ()> {
+        self.registry_lock.read().await
+    }
+
+    pub(crate) async fn write_registry(&self) -> RwLockWriteGuard<'_, ()> {
+        self.registry_lock.write().await
+    }
+
+    pub(crate) fn instance_lock(&self, instance_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .instance_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(instance_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub(crate) fn current_seq(&self) -> u64 {
+        self.mutation_seq.load(Ordering::SeqCst)
+    }
+
+    /// 必须在持有 `read_cache` 写锁时调用，保证序号分配顺序与缓存写入顺序严格一致。
+    fn bump_seq_locked(&self, state_dir: &Path) -> u64 {
+        let next = self.mutation_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = self.read_inflight.lock() {
+            guard.remove(state_dir);
+        }
+        next
+    }
+
+    /// 失效指定 `state_dir` 的读缓存与在途只读请求，并单调递增代次序号。
+    pub(crate) fn invalidate(&self, state_dir: &Path) -> u64 {
+        let mut guard = self
+            .read_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(state_dir);
+        self.bump_seq_locked(state_dir)
+    }
+
+    /// 仅当全量扫描期间未发生任何写入/失效（`started_seq == current_seq()`）时回写读缓存。
+    pub(crate) fn store_loaded(
+        &self,
+        state_dir: &Path,
+        sidebar_key: Option<Vec<String>>,
+        started_seq: u64,
+        live: &Arc<Live>,
+    ) {
+        if self.ttl.is_zero() || self.current_seq() != started_seq {
+            return;
+        }
+        if let Ok(mut guard) = self.read_cache.write() {
+            if self.current_seq() != started_seq {
+                return;
+            }
+            guard.insert(
+                state_dir.to_path_buf(),
+                CachedSnapshot {
+                    loaded_at: Instant::now(),
+                    sidebar_key,
+                    mutation_seq: started_seq,
+                    live: live.clone(),
+                },
+            );
+        }
+    }
+
+    /// 在 `read_cache` 写锁临界区内原子递增 `mutation_seq` 并原地补丁已修改实例快照（不延长原 `loaded_at` TTL）。
+    /// 若缓存未命中、已过期、版本不匹配或补丁回调返回 `false`，则移除旧缓存并返回 `None`（由调用方全量重扫）。
+    pub(crate) fn patch_instances<RevFn, PatchFn>(
+        &self,
+        state_dir: &Path,
+        sidebar_key: Option<&Vec<String>>,
+        expected_rev: &str,
+        rev_of: RevFn,
+        patch_fn: PatchFn,
+    ) -> Option<(Arc<Live>, u64)>
+    where
+        RevFn: Fn(&Live) -> &str,
+        PatchFn: FnOnce(&mut Live) -> bool,
+    {
+        let mut guard = self
+            .read_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let seq = self.bump_seq_locked(state_dir);
+        if self.ttl.is_zero() {
+            guard.remove(state_dir);
+            return None;
+        }
+        let valid_base = guard.get(state_dir).is_some_and(|cached| {
+            cached.loaded_at.elapsed() < self.ttl
+                && cached.sidebar_key.as_ref() == sidebar_key
+                && rev_of(&cached.live) == expected_rev
+        });
+        if !valid_base {
+            guard.remove(state_dir);
+            return None;
+        }
+        let existing = guard.get_mut(state_dir)?;
+        let mut next_live = (*existing.live).clone();
+        if !patch_fn(&mut next_live) {
+            guard.remove(state_dir);
+            return None;
+        }
+        let patched = Arc::new(next_live);
+        existing.live = patched.clone();
+        existing.mutation_seq = seq;
+        Some((patched, seq))
+    }
+
+    /// 面向 `OnceLock` 静态协调器的短期热缓存 + 单飞合并读取（纯安全 Rust，零 `unsafe`）。
+    pub(crate) async fn load_cached<Fut, MakeLoader>(
+        &'static self,
+        state_dir: &Path,
+        force: bool,
+        sidebar_key: Option<Vec<String>>,
+        make_loader: MakeLoader,
+    ) -> Result<(Arc<Live>, u64), Err>
+    where
+        Fut: Future<Output = Result<(Arc<Live>, u64), Err>> + Send + 'static,
+        MakeLoader: Fn() -> Fut,
+    {
+        if !force && !self.ttl.is_zero() {
+            if let Ok(guard) = self.read_cache.read()
+                && let Some(cached) = guard.get(state_dir)
+                && cached.loaded_at.elapsed() < self.ttl
+                && cached.sidebar_key == sidebar_key
+            {
+                return Ok((cached.live.clone(), cached.mutation_seq));
+            }
+        }
+
+        let min_started_at = force.then(Instant::now);
+        let dir_buf = state_dir.to_path_buf();
+        let rx = {
+            let mut inflight = self
+                .read_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = inflight.get(&dir_buf)
+                && (!force || existing.force)
+                && (force || existing.sidebar_key == sidebar_key)
+                && min_started_at.is_none_or(|min_at| existing.started_at >= min_at)
+            {
+                existing.rx.clone()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                let id = self.inflight_seq.fetch_add(1, Ordering::Relaxed);
+                let started_at = Instant::now();
+                inflight.insert(
+                    dir_buf.clone(),
+                    InflightRead {
+                        id,
+                        started_at,
+                        force,
+                        sidebar_key,
+                        rx: rx.clone(),
+                    },
+                );
+                let fut = make_loader();
+                let dir_owned = dir_buf.clone();
+                struct InflightCleanupGuard<Live: Clone + Send + Sync + 'static, Err: Clone + Send + Sync + 'static> {
+                    coordinator: &'static ExtensionStoreCoordinator<Live, Err>,
+                    dir: PathBuf,
+                    id: u64,
+                }
+                impl<Live: Clone + Send + Sync + 'static, Err: Clone + Send + Sync + 'static> Drop
+                    for InflightCleanupGuard<Live, Err>
+                {
+                    fn drop(&mut self) {
+                        if let Ok(mut guard) = self.coordinator.read_inflight.lock()
+                            && guard.get(&self.dir).is_some_and(|entry| entry.id == self.id)
+                        {
+                            guard.remove(&self.dir);
+                        }
+                    }
+                }
+                tokio::spawn(async move {
+                    let _cleanup = InflightCleanupGuard {
+                        coordinator: self,
+                        dir: dir_owned,
+                        id,
+                    };
+                    let res = fut.await;
+                    let _ = tx.send(Some(res));
+                });
+                rx
+            }
+        };
+        let mut rx = rx;
+        loop {
+            if let Some(res) = rx.borrow().clone() {
+                return res;
+            }
+            if rx.changed().await.is_err() {
+                return make_loader().await;
+            }
+        }
+    }
+}
+
+pub(crate) fn sorted_sidebar_key(ids: Option<&HashSet<String>>) -> Option<Vec<String>> {
+    ids.map(|set| {
+        let mut v: Vec<String> = set.iter().cloned().collect();
+        v.sort();
+        v
+    })
+}
+
+pub(crate) fn with_snapshot_seq(mut body: Value, seq: u64) -> Value {
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("snapshotSeq".into(), json!(seq));
+    }
+    body
+}
+
+/// 校验并按 `instanceId` 去重保序解析 `toggleBatch` 的 `targets` 列表（单次上限 64 个实例）。
+pub(crate) fn dedup_toggle_batch_targets(
+    payload: &Value,
+    missing_rev_message: &'static str,
+) -> Result<Vec<(String, String)>, (u16, &'static str)> {
+    let raw_targets = payload["targets"]
+        .as_array()
+        .filter(|arr| !arr.is_empty() && arr.len() <= 64)
+        .ok_or((400, "请指定至少 1 个目标会话实例"))?;
+    let mut dedup = Vec::with_capacity(raw_targets.len());
+    let mut seen = HashSet::new();
+    for item in raw_targets {
+        let inst_id = item["instanceId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or((400, "批量开关项缺少目标会话实例 ID"))?;
+        let expected_rev = item["expectedInstanceRevision"]
+            .as_str()
+            .ok_or((400, missing_rev_message))?;
+        if seen.insert(inst_id.to_owned()) {
+            dedup.push((inst_id.to_owned(), expected_rev.to_owned()));
+        }
+    }
+    Ok(dedup)
+}
+
+/// 统一构造 `toggleBatch` 中单个实例失败项 JSON（供前端识别冲突/未知结果并提示）。
+pub(crate) fn batch_failure_item(
+    instance_id: String,
+    label: String,
+    code: u16,
+    message: String,
+    error_code: Option<&'static str>,
+    outcome_unknown: bool,
+    conflict_instance_id: Option<String>,
+) -> Value {
+    let mut item = json!({
+        "instanceId": instance_id,
+        "label": label,
+        "code": code,
+        "message": message,
+    });
+    if let Some(ec) = error_code {
+        item["errorCode"] = json!(ec);
+    }
+    if outcome_unknown {
+        item["outcomeUnknown"] = json!(true);
+    }
+    if let Some(cid) = conflict_instance_id {
+        item["conflictInstanceId"] = json!(cid);
+    }
+    item
+}

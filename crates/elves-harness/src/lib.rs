@@ -109,6 +109,7 @@ mod queue_input;
 mod instance_settings;
 mod instances;
 mod local_proof;
+mod extension_store;
 mod mcp;
 mod memory_report;
 mod ngrok_tunnel;

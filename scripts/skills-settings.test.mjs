@@ -4,16 +4,20 @@ import test from "node:test";
 
 import {
   SKILL_ICON_ONLY_THRESHOLD,
+  bulkToggleTargetInstances,
+  createInstanceMutationScheduler,
   distroIconName,
   distroKey,
   enabledCountForInstance,
   enabledCountForSkill,
+  executeBatchToggle,
   filterSkills,
   formatSkillBytes,
   groupInstancesByEnv,
   instanceColumnWidth,
   isIconOnlyHeader,
   nativePngIconData,
+  shouldApplySnapshotSeq,
   validateSkillDraft,
 } from "../assets/harness/features/settings/skills-header-model.js";
 import { openSkillEditModal, openSkillImportModal } from "../assets/harness/features/settings/skills-modals.js";
@@ -384,6 +388,44 @@ test("直读 ~/.agents/skills 的实例（Codex / Antigravity）在矩阵与新�
   }
 });
 
+test("Skills 行级更多菜单同时提供「在全部实例开启」与「从全部实例关闭」，按在线实例状态筛选与置灰", () => {
+  const partialSkill = {
+    id: "root-cause",
+    name: "Root Cause",
+    enabled: { "codex:local": true, "claude:local": false, "antigravity:local": false, "claude:wsl:u": true, "antigravity:wsl:d": false },
+  };
+  const allEnabledSkill = {
+    id: "all-on",
+    enabled: { "codex:local": true, "claude:local": true, "antigravity:local": true, "claude:wsl:u": true, "antigravity:wsl:d": false },
+  };
+  const allDisabledSkill = {
+    id: "all-off",
+    enabled: { "codex:local": false, "claude:local": false, "antigravity:local": false, "claude:wsl:u": false, "antigravity:wsl:d": true },
+  };
+
+  // 离线实例（antigravity:wsl:d, available: false）既不进入批量开启列表，也不进入批量关闭列表
+  assert.deepEqual(
+    bulkToggleTargetInstances(partialSkill, MULTI_5, true).map(i => i.id),
+    ["claude:local", "antigravity:local"],
+  );
+  assert.deepEqual(
+    bulkToggleTargetInstances(partialSkill, MULTI_5, false).map(i => i.id),
+    ["codex:local", "claude:wsl:u"],
+  );
+  assert.deepEqual(bulkToggleTargetInstances(allEnabledSkill, MULTI_5, true), [], "全部在线实例已开启时无可开启项");
+  assert.equal(bulkToggleTargetInstances(allEnabledSkill, MULTI_5, false).length, 4);
+  assert.equal(bulkToggleTargetInstances(allDisabledSkill, MULTI_5, true).length, 4);
+  assert.deepEqual(bulkToggleTargetInstances(allDisabledSkill, MULTI_5, false), [], "全部在线实例已关闭时无可关闭项");
+
+  const skillsSource = fs.readFileSync(new URL("../assets/harness/features/settings/skills-settings.js", import.meta.url), "utf8");
+  assert.match(skillsSource, /label:\s*"在全部实例开启"[\s\S]*?icon:\s*"check"[\s\S]*?disabled:\s*readOnly \|\| conflict \|\| inactiveInstances\.length === 0[\s\S]*?setSkillEverywhere\(skill, inactiveInstances, true\)/);
+  assert.match(skillsSource, /label:\s*"从全部实例关闭"[\s\S]*?icon:\s*"close"[\s\S]*?disabled:\s*readOnly \|\| conflict \|\| activeInstances\.length === 0[\s\S]*?setSkillEverywhere\(skill, activeInstances, false\)/);
+  assert.ok(
+    skillsSource.indexOf('label: "在全部实例开启"') < skillsSource.indexOf('label: "从全部实例关闭"'),
+    "「在全部实例开启」应排在「从全部实例关闭」上方",
+  );
+});
+
 test("Skills 设置页关闭正常信息通知，仅保留异常通知", () => {
   const skillsSource = fs.readFileSync(new URL("../assets/harness/features/settings/skills-settings.js", import.meta.url), "utf8");
   const codeOnly = skillsSource
@@ -391,12 +433,12 @@ test("Skills 设置页关闭正常信息通知，仅保留异常通知", () => {
     .replace(/(^|\s)\/\/.*$/gm, "$1");
   // 不再包含正常完成的信息提示文案
   assert.doesNotMatch(codeOnly, /已为 \$\{instanceDisplayLabel\(latestInst\)\} (开启|关闭)「/);
-  assert.doesNotMatch(codeOnly, /已(在|从) \$\{(closed|changed)\} 个实例(开启|关闭)「/);
+  assert.doesNotMatch(codeOnly, /已(在|从) \$\{changed\} 个实例(开启|关闭)「/);
   assert.doesNotMatch(codeOnly, /notice\(`已导入 /);
 
   // 确认 skills-settings.js 中每一处 notice(...) 调用均为异常通知（第二个参数显式为 true）
   const calls = [...codeOnly.matchAll(/\bnotice\s*\(([\s\S]*?)\);/g)];
-  assert.equal(calls.length, 7, `应保留保存同步失败、目录冲突、切换失败、批量失败、删除清理失败、删除失败与重新读取失败共 7 处异常通知，实际 ${calls.length} 处`);
+  assert.equal(calls.length, 8, `应保留保存同步失败、目录冲突、切换失败、批量部分失败、批量请求失败、删除清理失败、删除失败与重新读取失败共 8 处异常通知，实际 ${calls.length} 处`);
   for (const [, args] of calls) {
     assert.match(args, /,\s*true\s*,?\s*$/, `Skills 设置页 notice 调用必须为异常通知（第二参数为 true），实际参数：${args}`);
   }
@@ -409,4 +451,175 @@ test("Skill 与 MCP 管理名称右侧标签与名称等高（18px）并保持�
   assert.match(css, /\.mcp-name-main>\.ui-badge,\.mcp-import-item-top>\.ui-badge\{[^}]*height:var\(--mcp-name-line-height,18px\);padding:0 5px 1px;border-radius:5px\}/);
   assert.match(css, /\.mcp-name-main>\.ui-badge\.mcp-badge-mono,\.mcp-import-item-top>\.ui-badge\.mcp-badge-mono\{padding:0 5px\}/);
   assert.match(css, /\.mcp-name-main>\.ui-badge\.skill-id-badge\{[^}]*line-height:calc\(var\(--mcp-name-line-height,18px\) - 2px\)\}/);
+});
+
+test("Skills 并发调度器支持跨实例并发、同实例串行、批量按目标汇合与源目录独占互斥，并校验 snapshotSeq 防回滚", async () => {
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise(r => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  let starts = 0;
+  let finishes = 0;
+  const scheduler = createInstanceMutationScheduler({
+    onStart: () => { starts += 1; },
+    onFinish: () => { finishes += 1; },
+  });
+
+  // 1. 跨实例并发：codex:local 尚未完成时，claude:local 立即并发启动并完成
+  const dCodex = deferred();
+  const dClaude = deferred();
+  const events = [];
+  const pCodex = scheduler.enqueueInstance("codex:local", async () => {
+    events.push("codex:start");
+    await dCodex.promise;
+    events.push("codex:end");
+  });
+  const pClaude = scheduler.enqueueInstance("claude:local", async () => {
+    events.push("claude:start");
+    await dClaude.promise;
+    events.push("claude:end");
+  });
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(events, ["codex:start", "claude:start"], "不同实例应立即并发执行，不互相阻塞");
+  assert.equal(scheduler.pendingCount(), 2);
+
+  // 2. 同实例串行：再提交同一 codex:local 任务，必须等待前一个 codex:local 完成
+  const pCodex2 = scheduler.enqueueInstance("codex:local", async () => {
+    events.push("codex2:start");
+  });
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(events, ["codex:start", "claude:start"], "同一实例第二个任务须等待前序完成");
+
+  dClaude.resolve();
+  await pClaude;
+  assert.deepEqual(events, ["codex:start", "claude:start", "claude:end"]);
+
+  // 3. 批量任务仅汇合所涉实例，不阻塞无关实例 antigravity:local
+  const dBatch = deferred();
+  const pBatch = scheduler.enqueueBatch(["codex:local", "claude:local"], async () => {
+    events.push("batch:start");
+    await dBatch.promise;
+    events.push("batch:end");
+  });
+  const pAgy = scheduler.enqueueInstance("antigravity:local", async () => {
+    events.push("agy:start");
+  });
+  await pAgy;
+  assert.ok(events.includes("agy:start"), "无关实例不应被目标不包含它的批量任务阻塞");
+  assert.ok(!events.includes("batch:start"), "批量任务须等待所涉 codex:local 队列完成");
+
+  dCodex.resolve();
+  await pCodex;
+  await pCodex2;
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(events.includes("batch:start"), "所涉实例全部排空后批量任务应立即执行");
+
+  // 4. 独占任务（upsert/delete/import）等待全部在途任务完成，且阻塞后续新开关任务
+  const dExclusive = deferred();
+  const pExclusive = scheduler.enqueueExclusive(async () => {
+    events.push("exclusive:start");
+    await dExclusive.promise;
+    events.push("exclusive:end");
+  });
+  const pAfterExclusive = scheduler.enqueueInstance("claude:local", async () => {
+    events.push("after-exclusive:start");
+  });
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(!events.includes("exclusive:start"), "独占任务须等待批量任务结束");
+
+  dBatch.resolve();
+  await pBatch;
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(events.includes("exclusive:start"), "在途批量结束后独占任务开始执行");
+  assert.ok(!events.includes("after-exclusive:start"), "独占任务执行期间后续开关须等待");
+
+  dExclusive.resolve();
+  await Promise.all([pExclusive, pAfterExclusive]);
+  assert.equal(scheduler.pendingCount(), 0);
+  assert.equal(starts, finishes);
+  assert.ok(events.indexOf("exclusive:end") < events.indexOf("after-exclusive:start"));
+
+  // 5. snapshotSeq 防旧快照回滚
+  assert.equal(shouldApplySnapshotSeq(5, 6), true);
+  assert.equal(shouldApplySnapshotSeq(5, 5), true);
+  assert.equal(shouldApplySnapshotSeq(5, 4), false, "迟到的旧 snapshotSeq 必须被丢弃");
+  assert.equal(shouldApplySnapshotSeq(5, 0), true, "旧服务端未携带 snapshotSeq 时兼容放行");
+  assert.equal(shouldApplySnapshotSeq(0, 1), true);
+
+  // 6. 公共 executeBatchToggle 行为校验：单次 toggleBatch 正常归并与部分冲突提取 + 旧服务端并发回退逐个应用快照
+  const appliedSeqs = [];
+  const batchRes = await executeBatchToggle({
+    request: async body => {
+      assert.equal(body.action, "toggleBatch");
+      assert.equal(body.targets.length, 2);
+      return {
+        snapshotSeq: 12,
+        batchReport: {
+          succeeded: ["codex:local"],
+          failed: [{ instanceId: "claude:local", errorCode: "revisionConflict", conflictInstanceId: "claude:local", message: "目录已变化" }],
+        },
+      };
+    },
+    id: "root-cause",
+    itemLabel: "Root Cause",
+    enabled: true,
+    targetIds: ["codex:local", "claude:local", "antigravity:local"],
+    latestItem: { id: "root-cause", enabled: { "codex:local": false, "claude:local": false, "antigravity:local": true } },
+    latestInstances: LOCAL_3.map(i => ({ ...i, revision: `rev-${i.id}` })),
+    registryRevision: "reg-1",
+    unsupportedPattern: /不支持的 Skills 操作类型/,
+    isPauseWriteError: err => err?.errorCode === "revisionConflict",
+    applySnapshot: res => appliedSeqs.push(res.snapshotSeq),
+    isStale: () => false,
+  });
+  assert.deepEqual(batchRes.succeeded, ["codex:local"]);
+  assert.equal(batchRes.conflictItem?.conflictInstanceId, "claude:local");
+  assert.match(batchRes.errorMessage, /已开启 1 个实例，1 个失败：目录已变化/);
+  assert.deepEqual(appliedSeqs, [12]);
+
+  // 旧服务端返回 400 不支持 toggleBatch（且无 snapshotSeq）：按序串行回退逐个 toggle，防快照反序覆盖，遇冲突立即中止
+  const fallbackApplied = [];
+  const fallbackActions = [];
+  const fallbackRes = await executeBatchToggle({
+    request: async body => {
+      fallbackActions.push(`${body.action}:${body.instanceId || ""}`);
+      if (body.action === "toggleBatch") {
+        throw Object.assign(new Error("不支持的 Skills 操作类型"), { code: 400 });
+      }
+      if (body.instanceId === "claude:local") {
+        throw Object.assign(new Error("目录已在外部变化"), { code: 409, errorCode: "revisionConflict" });
+      }
+      return { revFor: body.instanceId };
+    },
+    id: "root-cause",
+    itemLabel: "Root Cause",
+    enabled: false,
+    targetIds: ["codex:local", "claude:local", "antigravity:local"],
+    latestItem: { id: "root-cause", enabled: { "codex:local": true, "claude:local": true, "antigravity:local": true } },
+    latestInstances: LOCAL_3.map(i => ({ ...i, revision: `rev-${i.id}` })),
+    registryRevision: "reg-1",
+    unsupportedPattern: /不支持的 Skills 操作类型/,
+    isPauseWriteError: err => err?.errorCode === "revisionConflict",
+    applySnapshot: res => fallbackApplied.push(res.revFor),
+    isStale: () => false,
+  });
+  assert.deepEqual(
+    fallbackActions,
+    ["toggleBatch:", "toggle:codex:local", "toggle:claude:local"],
+    "旧服务端串行回退在 claude:local 冲突后应立即中止，不再提交 antigravity:local",
+  );
+  assert.deepEqual(fallbackRes.succeeded, ["codex:local"]);
+  assert.deepEqual(fallbackApplied, ["codex:local"]);
+  assert.equal(fallbackRes.conflictItem?.instanceId, "claude:local");
+
+  // 7. 前端实现契约校验：单格按实例并发、批量复用 executeBatchToggle、写响应不清除并发冲突标记、广播不绕过冲突锁定
+  const skillsSource = fs.readFileSync(new URL("../assets/harness/features/settings/skills-settings.js", import.meta.url), "utf8");
+  assert.match(skillsSource, /enqueueInstanceToggle\(inst\.id,/);
+  assert.match(skillsSource, /enqueueBatchToggle\(targetIds,/);
+  assert.match(skillsSource, /executeBatchToggle\(/);
+  assert.match(skillsSource, /shouldApplySnapshotSeq\(localState\.snapshotSeq,/);
+  assert.match(skillsSource, /applyServerSnapshot\(res,\s*\{\s*clearConflict:\s*true,\s*forceSeq:\s*true\s*\}\)/);
+  assert.match(skillsSource, /if \(pendingMutations > 0 \|\| localState\.busyCells\.size > 0 \|\| localState\.conflictPending\) return;/);
 });

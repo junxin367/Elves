@@ -4,6 +4,8 @@ import test from "node:test";
 
 import {
   MCP_ICON_ONLY_THRESHOLD,
+  bulkToggleTargetInstances,
+  createInstanceMutationScheduler,
   distroIconName,
   distroKey,
   enabledCountForInstance,
@@ -17,6 +19,7 @@ import {
   maskUrlQuery,
   nativePngIconData,
   parseArgsText,
+  shouldApplySnapshotSeq,
   validateMcpDraft,
 } from "../assets/harness/features/settings/mcp-header-model.js";
 import { openMcpEditModal, openMcpImportModal, openMcpPreviewModal } from "../assets/harness/features/settings/mcp-modals.js";
@@ -486,4 +489,66 @@ test("MCP 导入弹窗在多实例凭据存在差异时支持单选来源，编�
   } finally {
     restore();
   }
+});
+
+test("MCP 行级更多菜单同时提供「在全部实例开启」与「从全部实例关闭」，并复用公共并发调度与 toggleBatch", async () => {
+  const partialServer = {
+    id: "context7",
+    enabled: { "codex:local": true, "claude:local": false, "antigravity:local": false, "claude:wsl:u": true, "antigravity:wsl:d": false },
+  };
+  const allOnServer = {
+    id: "all-on",
+    enabled: { "codex:local": true, "claude:local": true, "antigravity:local": true, "claude:wsl:u": true, "antigravity:wsl:d": false },
+  };
+  const allOffServer = {
+    id: "all-off",
+    enabled: { "codex:local": false, "claude:local": false, "antigravity:local": false, "claude:wsl:u": false, "antigravity:wsl:d": true },
+  };
+
+  assert.deepEqual(
+    bulkToggleTargetInstances(partialServer, MULTI_5, true).map(i => i.id),
+    ["claude:local", "antigravity:local"],
+  );
+  assert.deepEqual(
+    bulkToggleTargetInstances(partialServer, MULTI_5, false).map(i => i.id),
+    ["codex:local", "claude:wsl:u"],
+  );
+  assert.deepEqual(bulkToggleTargetInstances(allOnServer, MULTI_5, true), []);
+  assert.equal(bulkToggleTargetInstances(allOnServer, MULTI_5, false).length, 4);
+  assert.equal(bulkToggleTargetInstances(allOffServer, MULTI_5, true).length, 4);
+  assert.deepEqual(bulkToggleTargetInstances(allOffServer, MULTI_5, false), []);
+
+  // 确认 MCP 复用公共调度器支持跨实例并发与 snapshotSeq 防回滚
+  const scheduler = createInstanceMutationScheduler();
+  let releaseFirst;
+  const firstDone = new Promise(r => { releaseFirst = r; });
+  const order = [];
+  const p1 = scheduler.enqueueInstance("codex:local", async () => {
+    order.push("codex:start");
+    await firstDone;
+    order.push("codex:end");
+  });
+  const p2 = scheduler.enqueueInstance("claude:wsl:u", async () => {
+    order.push("wsl:done");
+  });
+  await p2;
+  assert.deepEqual(order, ["codex:start", "wsl:done"], "不同实例的 MCP 开关应并发完成");
+  releaseFirst();
+  await p1;
+  assert.equal(shouldApplySnapshotSeq(10, 9), false);
+  assert.equal(shouldApplySnapshotSeq(10, 10), true);
+
+  const mcpSettingsSrc = fs.readFileSync(new URL("../assets/harness/features/settings/mcp-settings.js", import.meta.url), "utf8");
+  assert.match(mcpSettingsSrc, /label:\s*"在全部实例开启"[\s\S]*?icon:\s*"check"[\s\S]*?disabled:\s*readOnly \|\| conflict \|\| inactiveInstances\.length === 0[\s\S]*?setServerEverywhere\(server, inactiveInstances, true\)/);
+  assert.match(mcpSettingsSrc, /label:\s*"从全部实例关闭"[\s\S]*?icon:\s*"close"[\s\S]*?disabled:\s*readOnly \|\| conflict \|\| activeInstances\.length === 0[\s\S]*?setServerEverywhere\(server, activeInstances, false\)/);
+  assert.ok(
+    mcpSettingsSrc.indexOf('label: "在全部实例开启"') < mcpSettingsSrc.indexOf('label: "从全部实例关闭"'),
+    "「在全部实例开启」应排在「从全部实例关闭」上方",
+  );
+  assert.match(mcpSettingsSrc, /enqueueInstanceToggle\(inst\.id,/);
+  assert.match(mcpSettingsSrc, /enqueueBatchToggle\(targetIds,/);
+  assert.match(mcpSettingsSrc, /executeBatchToggle\(/);
+  assert.match(mcpSettingsSrc, /shouldApplySnapshotSeq\(localState\.snapshotSeq,/);
+  assert.match(mcpSettingsSrc, /applyServerSnapshot\(res,\s*\{\s*clearConflict:\s*true,\s*forceSeq:\s*true\s*\}\)/);
+  assert.match(mcpSettingsSrc, /if \(pendingMutations > 0 \|\| localState\.busyCells\.size > 0 \|\| localState\.conflictPending\) return;/);
 });

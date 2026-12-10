@@ -9,7 +9,10 @@
 //    - 原生直读 ~/.agents/skills/ 的实例（本机 Codex、本机 Antigravity 及共享宿主机 .agents 的 WSL Antigravity）
 //      均支持独立启停（分别通过 config.toml [[skills.config]] 与 skills.json 顶层 exclude），绝不锁定开关；
 //    - 其余实例（本机/WSL Claude、独立 WSL Antigravity）通过目录链接接入（Windows Junction / WSL 软链），关闭仅移链不删源；
-// 4. 写操作全部串行化（enqueueMutation），写入完成后自动失效并刷新输入区 `/` Skill 目录；
+// 4. 写操作支持按实例并发调度（createInstanceMutationScheduler）：
+//    - 不同实例的单格开关立即并发执行，同实例内按序衔接最新 expectedInstanceRevision 防假冲突；
+//    - 「在全部实例开启 / 从全部实例关闭」走单次 toggleBatch 请求，后端按实例并发执行；
+//    - upsert / import / delete 修改 ~/.agents/skills 源目录时独占互斥，写后自动失效并刷新输入区 `/` Skill 目录；
 // 5. 用户要求（2026-12-10）：设置 → Skills 页按钮/勾选/保存/导入/删除操作完成后界面已有即时状态显示，
 //    不再弹出正常信息通知（notice(..., false)），仅在写入/同步/读取失败或目录冲突时保留异常通知（notice(..., true)）。
 
@@ -31,10 +34,13 @@ import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import {
   SKILL_NARROW_CONTAINER_PX,
+  bulkToggleTargetInstances,
+  createInstanceMutationScheduler,
   distroIconName,
   distroKey,
   enabledCountForInstance,
   enabledCountForSkill,
+  executeBatchToggle,
   filterSkills,
   formatSkillBytes,
   groupInstancesByEnv,
@@ -42,6 +48,7 @@ import {
   instanceDisplayLabel,
   isIconOnlyHeader,
   nativePngIconData,
+  shouldApplySnapshotSeq,
 } from "./skills-header-model.js";
 import { openSkillDetailModal, openSkillEditModal, openSkillImportModal } from "./skills-modals.js";
 import { subscribeSharedSettings } from "./shared-state.js";
@@ -312,9 +319,11 @@ export function mountSkillsSettings(host) {
     revalidating: false,
     error: "",
     snapshot: null,
+    snapshotSeq: 0,
     query: "",
     filter: "all",
-    busyCells: new Set(),
+    // 引用计数 Map（key -> count）：防止同格单点与批量并发操作重叠时误提前清除 spinner。
+    busyCells: new Map(),
     conflictPending: false,
     conflictInstanceId: "",
     conflictMessage: "",
@@ -325,9 +334,30 @@ export function mountSkillsSettings(host) {
 
   let syncTableShadows = null;
   let activeModal = null;
-  let writeQueue = Promise.resolve();
   let pendingMutations = 0;
   let pendingFocusKey = "";
+
+  const mutationScheduler = createInstanceMutationScheduler({
+    onStart: () => {
+      pendingMutations += 1;
+      activePendingMutations += 1;
+      clearAbortedReadState();
+    },
+    onFinish: () => {
+      pendingMutations = Math.max(0, pendingMutations - 1);
+      activePendingMutations = Math.max(0, activePendingMutations - 1);
+    },
+  });
+
+  function markBusyCell(cellKey) {
+    localState.busyCells.set(cellKey, (localState.busyCells.get(cellKey) || 0) + 1);
+  }
+
+  function unmarkBusyCell(cellKey) {
+    const prev = localState.busyCells.get(cellKey) || 0;
+    if (prev <= 1) localState.busyCells.delete(cellKey);
+    else localState.busyCells.set(cellKey, prev - 1);
+  }
 
   function trackModal(modal) {
     activeModal = modal;
@@ -355,21 +385,24 @@ export function mountSkillsSettings(host) {
   }
 
   function enqueueMutation(task) {
-    pendingMutations += 1;
-    activePendingMutations += 1;
-    clearAbortedReadState();
-    const run = writeQueue
-      .catch(() => {})
-      .then(() => {
-        clearAbortedReadState();
-        return task();
-      })
-      .finally(() => {
-        pendingMutations = Math.max(0, pendingMutations - 1);
-        activePendingMutations = Math.max(0, activePendingMutations - 1);
-      });
-    writeQueue = run.catch(() => {});
-    return run;
+    return mutationScheduler.enqueueExclusive(() => {
+      clearAbortedReadState();
+      return task();
+    });
+  }
+
+  function enqueueInstanceToggle(instanceId, task) {
+    return mutationScheduler.enqueueInstance(instanceId, () => {
+      clearAbortedReadState();
+      return task();
+    });
+  }
+
+  function enqueueBatchToggle(instanceIds, task) {
+    return mutationScheduler.enqueueBatch(instanceIds, () => {
+      clearAbortedReadState();
+      return task();
+    });
   }
 
   const syncCompactHeader = () => {
@@ -1151,8 +1184,10 @@ export function mountSkillsSettings(host) {
     const readOnly = isReadOnlyMode();
     const conflict = localState.conflictPending;
     const instances = currentInstances();
-    // 全部已开启且在线的实例（含直读 ~/.agents/skills/ 的 Codex 与 Antigravity）均支持一键关闭。
-    const activeInstances = instances.filter(i => i.available && skill.enabled?.[i.id]);
+    // 用户要求（2026-12-10）：Skill 行级更多操作菜单同时提供「在全部实例开启」与「从全部实例关闭」，
+    // 覆盖全部在线实例（含直读 ~/.agents/skills/ 的 Codex 与 Antigravity）；无待切换在线实例时置灰。
+    const inactiveInstances = bulkToggleTargetInstances(skill, instances, true);
+    const activeInstances = bulkToggleTargetInstances(skill, instances, false);
 
     trigger.popupAutoWidth = true;
     trigger.popupLabel = `${skill.name || skill.id} 操作菜单`;
@@ -1177,10 +1212,16 @@ export function mountSkillsSettings(host) {
         },
       },
       {
+        label: "在全部实例开启",
+        icon: "check",
+        disabled: readOnly || conflict || inactiveInstances.length === 0,
+        action: () => void setSkillEverywhere(skill, inactiveInstances, true),
+      },
+      {
         label: "从全部实例关闭",
         icon: "close",
         disabled: readOnly || conflict || activeInstances.length === 0,
-        action: () => void disableSkillEverywhere(skill, activeInstances),
+        action: () => void setSkillEverywhere(skill, activeInstances, false),
       },
       {
         label: "删除 Skill",
@@ -1325,21 +1366,23 @@ export function mountSkillsSettings(host) {
     if (focusKey && typeof document !== "undefined" && document.activeElement === triggerEl) {
       pendingFocusKey = focusKey;
     }
-    localState.busyCells.add(cellKey);
+    markBusyCell(cellKey);
     renderBody();
     const expectedScope = currentScopeKey();
 
-    await enqueueMutation(async () => {
+    // 用户要求（2026-12-10）：不同实例的开关切换并发处理，同一实例内按序衔接最新 expectedInstanceRevision。
+    await enqueueInstanceToggle(inst.id, async () => {
       try {
         if (localState.disposed || currentScopeKey() !== expectedScope || localState.conflictPending) return;
         const latestInst = currentInstances().find(i => i.id === inst.id) || inst;
-        const latestSkill = currentSkills().find(s => s.id === skill.id) || skill;
-        if (!latestInst.available) return;
+        const latestSkill = currentSkills().find(s => s.id === skill.id);
+        if (!latestInst.available || !latestSkill) return;
+        if (Boolean(latestSkill.enabled?.[latestInst.id]) === Boolean(nextChecked)) return;
         const res = await api("/api/settings/skills", {
           action: "toggle",
           id: latestSkill.id,
           instanceId: latestInst.id,
-          enabled: nextChecked,
+          enabled: Boolean(nextChecked),
           expectedRegistryRevision: localState.snapshot?.registryRevision || "",
           expectedInstanceRevision: latestInst.revision || "",
         });
@@ -1361,52 +1404,67 @@ export function mountSkillsSettings(host) {
           notice(error?.message || "切换 Skill 开关失败，请重试", true);
         }
       } finally {
-        localState.busyCells.delete(cellKey);
+        unmarkBusyCell(cellKey);
         if (!localState.disposed) renderBody();
       }
     });
   }
 
-  async function disableSkillEverywhere(skill, activeInstances) {
-    if (!activeInstances.length || isReadOnlyMode() || localState.conflictPending) return;
+  async function setSkillEverywhere(skill, targetInstances, enabled) {
+    if (!targetInstances.length || isReadOnlyMode() || localState.conflictPending) return;
     const expectedScope = currentScopeKey();
-    await enqueueMutation(async () => {
-      let closed = 0;
-      for (const inst of activeInstances) {
-        if (localState.disposed || currentScopeKey() !== expectedScope || localState.conflictPending) break;
-        const latestInst = currentInstances().find(i => i.id === inst.id) || inst;
-        if (!latestInst.available) continue;
-        const cellKey = `${skill.id}::${latestInst.id}`;
-        localState.busyCells.add(cellKey);
-        renderBody();
-        try {
-          const res = await api("/api/settings/skills", {
-            action: "toggle",
-            id: skill.id,
-            instanceId: latestInst.id,
-            enabled: false,
-            expectedRegistryRevision: localState.snapshot?.registryRevision || "",
-            expectedInstanceRevision: latestInst.revision || "",
-          });
-          if (localState.disposed || currentScopeKey() !== expectedScope) return;
-          applyServerSnapshot(res);
-          closed += 1;
-        } catch (error) {
-          if (localState.disposed || currentScopeKey() !== expectedScope) return;
-          if (isPauseWriteError(error, { allowPlain409: true })) {
-            markConflictFromError(error, latestInst.id);
+    const targetState = Boolean(enabled);
+    const verb = targetState ? "开启" : "关闭";
+    const targetIds = [...new Set(targetInstances.map(i => i.id).filter(Boolean))];
+    if (!targetIds.length) return;
+
+    // 立即将本行所有待切换实例置为处理中，用户点击后即刻可见整行并发切换状态。
+    const markedCellKeys = targetIds.map(id => `${skill.id}::${id}`);
+    for (const key of markedCellKeys) markBusyCell(key);
+    renderBody();
+
+    // 用户要求（2026-12-10）：「在全部实例开启 / 从全部实例关闭」走单次 toggleBatch 并发写入全部目标实例，
+    // 队列仅汇合所涉实例、不阻塞无关实例操作；统一复用 extension-matrix-model.js 的 executeBatchToggle。
+    await enqueueBatchToggle(targetIds, async () => {
+      try {
+        if (localState.disposed || currentScopeKey() !== expectedScope || localState.conflictPending) return;
+        const latestSkill = currentSkills().find(s => s.id === skill.id);
+        const outcome = await executeBatchToggle({
+          request: body => api("/api/settings/skills", body),
+          id: latestSkill?.id || skill.id,
+          itemLabel: latestSkill?.name || skill.name || skill.id,
+          enabled: targetState,
+          targetIds,
+          latestItem: latestSkill,
+          latestInstances: currentInstances(),
+          registryRevision: localState.snapshot?.registryRevision || "",
+          unsupportedPattern: /不支持的 Skills 操作类型/,
+          isPauseWriteError,
+          applySnapshot: res => applyServerSnapshot(res),
+          isStale: () => localState.disposed || currentScopeKey() !== expectedScope,
+        });
+        if (outcome.skipped || outcome.stale) return;
+        if (outcome.succeeded.length > 0) notifyComposerSkillsRefreshed();
+        if (outcome.failed.length > 0) {
+          if (outcome.conflictItem) {
+            markConflictFromError(
+              outcome.conflictItem,
+              outcome.conflictItem.conflictInstanceId || outcome.conflictItem.instanceId,
+            );
           }
-          const prefix = closed > 0 ? `已关闭 ${closed} 个实例，` : "";
-          notice(`${prefix}${error?.message || `关闭 ${instanceDisplayLabel(latestInst)} 的「${skill.name || skill.id}」失败`}`, true);
-          break;
-        } finally {
-          localState.busyCells.delete(cellKey);
+          notice(outcome.errorMessage, true);
         }
-      }
-      if (!localState.disposed && currentScopeKey() === expectedScope) {
-        if (closed > 0) notifyComposerSkillsRefreshed();
-        // 用户要求（2026-12-10）：批量关闭完成后矩阵勾选与计数已即时更新，不再弹出正常信息通知；中途失败仍保留上方异常通知。
-        renderBody();
+        // 用户要求（2026-12-10）：批量开启/关闭完成后矩阵勾选与计数已即时更新，不再弹出正常信息通知；中途失败仍保留上方异常通知。
+      } catch (error) {
+        if (localState.disposed || currentScopeKey() !== expectedScope) return;
+        if (isPauseWriteError(error, { allowPlain409: true })) {
+          markConflictFromError(error);
+        }
+        const label = skill.name || skill.id;
+        notice(error?.message || `批量${verb}「${label}」失败，请重试`, true);
+      } finally {
+        for (const key of markedCellKeys) unmarkBusyCell(key);
+        if (!localState.disposed) renderBody();
       }
     });
   }
@@ -1452,16 +1510,29 @@ export function mountSkillsSettings(host) {
     });
   }
 
-  function applyServerSnapshot(snapshot) {
+  function applyServerSnapshot(snapshot, { clearConflict = false, forceSeq = false } = {}) {
     bumpHotCacheEpoch();
     localState.loading = false;
     localState.revalidating = false;
+    const incomingSeq = Number(snapshot?.snapshotSeq) || 0;
+    if (!forceSeq && !shouldApplySnapshotSeq(localState.snapshotSeq, incomingSeq)) {
+      return;
+    }
     localState.snapshot = snapshot;
+    if (forceSeq) {
+      localState.snapshotSeq = incomingSeq;
+    } else if (incomingSeq > 0) {
+      localState.snapshotSeq = incomingSeq;
+    }
     localState.error = "";
-    localState.conflictPending = false;
-    localState.conflictInstanceId = "";
-    localState.conflictMessage = "";
-    writeHotCache(snapshot);
+    if (clearConflict) {
+      localState.conflictPending = false;
+      localState.conflictInstanceId = "";
+      localState.conflictMessage = "";
+    }
+    if (!localState.conflictPending) {
+      writeHotCache(snapshot);
+    }
   }
 
   async function loadSnapshot({ force = false, silent = false } = {}) {
@@ -1486,6 +1557,7 @@ export function mountSkillsSettings(host) {
     const cached = !force ? readHotCache() : null;
     if (cached?.snapshot) {
       localState.snapshot = cached.snapshot;
+      localState.snapshotSeq = Number(cached.snapshot?.snapshotSeq) || 0;
       localState.error = "";
       if (cached.fresh && !silent) {
         localState.loading = false;
@@ -1525,7 +1597,7 @@ export function mountSkillsSettings(host) {
           );
       if (localState.disposed || token !== localState.requestToken || startEpoch !== hotCacheEpoch || currentScopeKey() !== scopeKey) return;
       if (res?.ok !== true) throw new Error(res?.message || "读取统一 Skills 配置失败");
-      applyServerSnapshot(res);
+      applyServerSnapshot(res, { clearConflict: true, forceSeq: true });
     } catch (error) {
       if (error?.name === "AbortError" || localState.disposed || token !== localState.requestToken || startEpoch !== hotCacheEpoch) return;
       if (!localState.snapshot) {
@@ -1551,7 +1623,7 @@ export function mountSkillsSettings(host) {
       return;
     }
     if (change?.skillsChanged) {
-      if (pendingMutations > 0 || localState.busyCells.size > 0) return;
+      if (pendingMutations > 0 || localState.busyCells.size > 0 || localState.conflictPending) return;
       clearHotCache();
       if (localState.visible) {
         void loadSnapshot({ force: false, silent: true });
@@ -1571,6 +1643,7 @@ export function mountSkillsSettings(host) {
       const cached = readHotCache();
       if (cached?.snapshot) {
         localState.snapshot = cached.snapshot;
+        localState.snapshotSeq = Number(cached.snapshot?.snapshotSeq) || 0;
         localState.error = "";
         renderBody();
         if (!cached.fresh) void loadSnapshot({ force: false, silent: true });

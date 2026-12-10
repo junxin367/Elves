@@ -3,29 +3,37 @@
 import {
   MATRIX_ICON_ONLY_THRESHOLD,
   MATRIX_NARROW_CONTAINER_PX,
+  bulkToggleTargetInstances,
+  createInstanceMutationScheduler,
   distroIconName,
   distroKey,
   enabledCountForInstance,
   enabledCountForItem,
+  executeBatchToggle,
   groupInstancesByEnv,
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
   nativePngIconData,
+  shouldApplySnapshotSeq,
 } from "./extension-matrix-model.js";
 
 export {
   MATRIX_ICON_ONLY_THRESHOLD as SKILL_ICON_ONLY_THRESHOLD,
   MATRIX_NARROW_CONTAINER_PX as SKILL_NARROW_CONTAINER_PX,
+  bulkToggleTargetInstances,
+  createInstanceMutationScheduler,
   distroIconName,
   distroKey,
   enabledCountForInstance,
   enabledCountForItem as enabledCountForSkill,
+  executeBatchToggle,
   groupInstancesByEnv,
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
   nativePngIconData,
+  shouldApplySnapshotSeq,
 };
 
 export const SKILL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;

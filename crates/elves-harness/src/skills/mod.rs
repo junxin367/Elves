@@ -12,15 +12,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::future::join_all;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, watch};
 
+use super::extension_store::{
+    ExtensionStoreCoordinator, batch_failure_item, dedup_toggle_batch_targets, sorted_sidebar_key,
+    with_snapshot_seq,
+};
 use super::{RejectReason, WebState, authorized, preferences};
 
 pub(crate) mod frontmatter;
@@ -45,69 +49,48 @@ use transport::{
     refresh_instance_revision, resolve_targets, write_instance_skill,
 };
 
-static SKILLS_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
-
 #[cfg(not(test))]
 const SKILLS_SNAPSHOT_FRESH_TTL: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const SKILLS_SNAPSHOT_FRESH_TTL: Duration = Duration::ZERO;
 
-struct CachedSkillsSnapshot {
-    loaded_at: Instant,
-    sidebar_key: Option<Vec<String>>,
-    live: Arc<LiveSkillsState>,
-}
-
-struct InflightSkillsRead {
-    started_at: Instant,
-    rx: watch::Receiver<Option<Result<Arc<LiveSkillsState>, SkillError>>>,
-}
-
-static SKILLS_READ_CACHE: OnceLock<std::sync::RwLock<HashMap<PathBuf, CachedSkillsSnapshot>>> =
-    OnceLock::new();
-static SKILLS_READ_INFLIGHT: OnceLock<std::sync::Mutex<HashMap<PathBuf, InflightSkillsRead>>> =
+// 与 MCP 共用 ExtensionStoreCoordinator：统一提供源目录读写锁、实例级互斥锁、
+// 单飞读缓存与写锁临界区内原子递增的 snapshotSeq，避免重复维护两套并发协调逻辑。
+static SKILLS_STORE: OnceLock<ExtensionStoreCoordinator<LiveSkillsState, SkillError>> =
     OnceLock::new();
 
-fn skills_read_cache() -> &'static std::sync::RwLock<HashMap<PathBuf, CachedSkillsSnapshot>> {
-    SKILLS_READ_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+fn skills_store() -> &'static ExtensionStoreCoordinator<LiveSkillsState, SkillError> {
+    SKILLS_STORE.get_or_init(|| ExtensionStoreCoordinator::new(SKILLS_SNAPSHOT_FRESH_TTL))
 }
 
-fn skills_read_inflight() -> &'static std::sync::Mutex<HashMap<PathBuf, InflightSkillsRead>> {
-    SKILLS_READ_INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn invalidate_read_cache(state_dir: &Path) {
-    if let Ok(mut guard) = skills_read_cache().write() {
-        guard.remove(state_dir);
-    }
-}
-
-fn store_read_cache(
+fn patch_read_cache_instances(
     state_dir: &Path,
-    sidebar_key: Option<Vec<String>>,
-    live: &Arc<LiveSkillsState>,
-) {
-    if SKILLS_SNAPSHOT_FRESH_TTL.is_zero() {
-        return;
+    sidebar_key: Option<&Vec<String>>,
+    expected_registry_rev: &str,
+    updated_snapshots: Vec<model::NativeSkillsSnapshot>,
+) -> Option<(Arc<LiveSkillsState>, u64)> {
+    if updated_snapshots.is_empty() {
+        skills_store().invalidate(state_dir);
+        return None;
     }
-    if let Ok(mut guard) = skills_read_cache().write() {
-        guard.insert(
-            state_dir.to_path_buf(),
-            CachedSkillsSnapshot {
-                loaded_at: Instant::now(),
-                sidebar_key,
-                live: live.clone(),
-            },
-        );
-    }
-}
-
-fn sorted_sidebar_key(ids: Option<&HashSet<String>>) -> Option<Vec<String>> {
-    ids.map(|set| {
-        let mut v: Vec<String> = set.iter().cloned().collect();
-        v.sort();
-        v
-    })
+    let mut by_id: HashMap<String, model::NativeSkillsSnapshot> = updated_snapshots
+        .into_iter()
+        .map(|snap| (snap.target.id.clone(), snap))
+        .collect();
+    skills_store().patch_instances(
+        state_dir,
+        sidebar_key,
+        expected_registry_rev,
+        |live| live.rev.as_str(),
+        |next_live| {
+            for slot in &mut next_live.snapshots {
+                if let Some(updated) = by_id.remove(&slot.target.id) {
+                    *slot = updated;
+                }
+            }
+            by_id.is_empty()
+        },
+    )
 }
 
 impl IntoResponse for SkillError {
@@ -161,6 +144,7 @@ fn format_display_path(path: &Path) -> String {
     strip_windows_prefix(&path.to_string_lossy()).replace('\\', "/")
 }
 
+#[derive(Clone)]
 struct LiveSkillsState {
     canonical_root: PathBuf,
     canonical_display: String,
@@ -183,7 +167,9 @@ impl LiveSkillsState {
 async fn load_live_state_uncached(
     state: &WebState,
     force_env: bool,
-) -> Result<(Arc<LiveSkillsState>, Option<Vec<String>>), SkillError> {
+    store_cache: bool,
+) -> Result<(Arc<LiveSkillsState>, Option<Vec<String>>, u64), SkillError> {
+    let started_seq = skills_store().current_seq();
     let environments = preferences::detect(&state.controller.state_dir, force_env).await;
     let canonical_root = registry::canonical_skills_root(&environments)?;
     let state_dir = state.controller.state_dir.clone();
@@ -214,12 +200,28 @@ async fn load_live_state_uncached(
         resolved_paths,
         snapshots,
     });
-    store_read_cache(&state.controller.state_dir, sidebar_key.clone(), &live);
-    Ok((live, sidebar_key))
+    if store_cache {
+        skills_store().store_loaded(
+            &state.controller.state_dir,
+            sidebar_key.clone(),
+            started_seq,
+            &live,
+        );
+    }
+    Ok((live, sidebar_key, started_seq))
 }
 
-async fn load_live_state(state: &WebState, force_env: bool) -> Result<Arc<LiveSkillsState>, SkillError> {
-    let (live, _) = load_live_state_uncached(state, force_env).await?;
+async fn load_live_state(
+    state: &WebState,
+    force_env: bool,
+) -> Result<(Arc<LiveSkillsState>, u64), SkillError> {
+    let (live, _, seq) = load_live_state_uncached(state, force_env, true).await?;
+    Ok((live, seq))
+}
+
+/// 写操作前置基线读取：绝不回写读缓存，防止并发只读在多步写盘窗口期内命中变更前快照。
+async fn load_live_state_for_write(state: &WebState) -> Result<Arc<LiveSkillsState>, SkillError> {
+    let (live, _, _) = load_live_state_uncached(state, false, false).await?;
     Ok(live)
 }
 
@@ -228,67 +230,20 @@ async fn load_live_state(state: &WebState, force_env: bool) -> Result<Arc<LiveSk
 async fn load_live_state_cached(
     state: &WebState,
     force: bool,
-) -> Result<Arc<LiveSkillsState>, SkillError> {
-    let state_dir = state.controller.state_dir.clone();
-    if !force && !SKILLS_SNAPSHOT_FRESH_TTL.is_zero() {
+) -> Result<(Arc<LiveSkillsState>, u64), SkillError> {
+    let sidebar_key = if !force && !SKILLS_SNAPSHOT_FRESH_TTL.is_zero() {
         let sidebar_ids = enabled_sidebar_ids(state).await;
-        let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
-        if let Ok(guard) = skills_read_cache().read()
-            && let Some(cached) = guard.get(&state_dir)
-            && cached.loaded_at.elapsed() < SKILLS_SNAPSHOT_FRESH_TTL
-            && cached.sidebar_key == sidebar_key
-        {
-            return Ok(cached.live.clone());
-        }
-    }
-
-    let min_started_at = force.then(Instant::now);
-    let (rx, is_owner) = {
-        let mut inflight = skills_read_inflight()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = inflight.get(&state_dir)
-            && min_started_at.is_none_or(|min_at| existing.started_at >= min_at)
-        {
-            (existing.rx.clone(), false)
-        } else {
-            let (tx, rx) = watch::channel(None);
-            let started_at = Instant::now();
-            inflight.insert(
-                state_dir.clone(),
-                InflightSkillsRead {
-                    started_at,
-                    rx: rx.clone(),
-                },
-            );
-            let state_owned = state.clone();
-            let dir_owned = state_dir.clone();
-            tokio::spawn(async move {
-                let res = load_live_state_uncached(&state_owned, force)
-                    .await
-                    .map(|(live, _)| live);
-                let _ = tx.send(Some(res));
-                if let Ok(mut guard) = skills_read_inflight().lock()
-                    && guard
-                        .get(&dir_owned)
-                        .is_some_and(|entry| entry.started_at == started_at)
-                {
-                    guard.remove(&dir_owned);
-                }
-            });
-            (rx, true)
-        }
+        sorted_sidebar_key(sidebar_ids.as_ref())
+    } else {
+        None
     };
-    let _ = is_owner;
-    let mut rx = rx;
-    loop {
-        if let Some(res) = rx.borrow().clone() {
-            return res;
-        }
-        if rx.changed().await.is_err() {
-            return load_live_state(state, force).await;
-        }
-    }
+    let state_owned = state.clone();
+    skills_store()
+        .load_cached(&state.controller.state_dir, force, sidebar_key, move || {
+            let st = state_owned.clone();
+            async move { load_live_state(&st, force).await }
+        })
+        .await
 }
 
 fn post_commit_read_error(_: SkillError) -> SkillError {
@@ -303,8 +258,10 @@ fn require_registry_revision(payload: &Value) -> Result<&str, SkillError> {
         .ok_or_else(|| SkillError::new(400, "缺少 ~/.agents/skills 源目录版本号，请重新读取后重试"))
 }
 
-async fn notify_skills_mutated(state: &WebState) {
-    invalidate_read_cache(&state.controller.state_dir);
+async fn notify_skills_mutated(state: &WebState, invalidate_cache: bool) {
+    if invalidate_cache {
+        skills_store().invalidate(&state.controller.state_dir);
+    }
     // 失效 Codex、Claude 与 Antigravity 服务端技能目录缓存（AGY 同步温和 Draining 旧宿主），
     // 再广播独立 skillsRevision 触发输入区 `/` 目录刷新。
     state.controller.harness.invalidate_skills_cache().await;
@@ -322,6 +279,23 @@ pub(super) async fn endpoint(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Response, SkillError> {
+    let state_dir = state.controller.state_dir.clone();
+    let res = endpoint_inner(state, headers, payload).await;
+    // 任意前置/后置路径检出外部版本冲突（revisionConflict）或结果未知（outcomeUnknown）时，
+    // 统一失效读缓存，确保后续 15s 内的非强制读取（如 detail 或其他窗口 read）不再命中陈旧快照。
+    if let Err(ref err) = res
+        && (err.error_code == Some("revisionConflict") || err.outcome_unknown)
+    {
+        skills_store().invalidate(&state_dir);
+    }
+    res
+}
+
+async fn endpoint_inner(
+    state: WebState,
+    headers: HeaderMap,
+    payload: Value,
+) -> Result<Response, SkillError> {
     let device = authorized(&state, &headers).await?;
     let policy = *state
         .controller
@@ -335,20 +309,23 @@ pub(super) async fn endpoint(
     match action {
         "read" => {
             let force = payload["force"].as_bool().unwrap_or(false);
-            let live = load_live_state_cached(&state, force).await?;
+            let (live, seq) = load_live_state_cached(&state, force).await?;
             state
                 .controller
                 .authorization(device, None)
                 .check()
                 .await
                 .map_err(super::authorization_error)?;
-            Ok(no_store(build_matrix_response(
-                &live.doc,
-                &live.rev,
-                &live.canonical_display,
-                &live.snapshots,
-                is_desktop,
-                read_only,
+            Ok(no_store(with_snapshot_seq(
+                build_matrix_response(
+                    &live.doc,
+                    &live.rev,
+                    &live.canonical_display,
+                    &live.snapshots,
+                    is_desktop,
+                    read_only,
+                ),
+                seq,
             )))
         }
         "detail" => {
@@ -360,7 +337,7 @@ pub(super) async fn endpoint(
             }
             let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
             validate_skill_id(id)?;
-            let live = load_live_state_cached(&state, false).await?;
+            let (live, _) = load_live_state_cached(&state, false).await?;
             let entry = live
                 .doc
                 .skills
@@ -477,7 +454,10 @@ pub(super) async fn endpoint(
                 .as_str()
                 .ok_or_else(|| SkillError::new(400, "缺少目标实例 Skills 目录版本号"))?;
 
-            let _write_guard = SKILLS_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            // 只读源目录、仅写入目标单个实例：持读锁 + 目标实例级互斥锁，不同实例完全并发。
+            let _registry_guard = skills_store().read_registry().await;
+            let inst_lock = skills_store().instance_lock(instance_id);
+            let _inst_guard = inst_lock.lock().await;
             let authorization = state
                 .controller
                 .authorization(device, Some("skillsSettings"));
@@ -505,6 +485,7 @@ pub(super) async fn endpoint(
             };
 
             let sidebar_ids = enabled_sidebar_ids(&state).await;
+            let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
             let targets = resolve_targets(&environments, sidebar_ids.as_ref(), Some(&canonical_root));
             let target = targets
                 .iter()
@@ -531,7 +512,7 @@ pub(super) async fn endpoint(
                 resolved_paths,
             };
 
-            write_instance_skill(
+            let written = match write_instance_skill(
                 target,
                 id,
                 sync_action,
@@ -539,21 +520,222 @@ pub(super) async fn endpoint(
                 &authorization,
                 Some(&canonical_hint),
             )
-            .await?;
+            .await
+            {
+                Ok(w) => w,
+                Err(err) => {
+                    if err.error_code == Some("revisionConflict") || err.outcome_unknown {
+                        skills_store().invalidate(&state.controller.state_dir);
+                    }
+                    return Err(err);
+                }
+            };
 
-            notify_skills_mutated(&state).await;
+            let patched = written.snapshot.and_then(|snap| {
+                patch_read_cache_instances(
+                    &state.controller.state_dir,
+                    sidebar_key.as_ref(),
+                    &current_registry_rev,
+                    vec![snap],
+                )
+            });
 
-            let live_after = load_live_state(&state, false)
-                .await
-                .map_err(post_commit_read_error)?;
-            Ok(no_store(build_matrix_response(
-                &live_after.doc,
-                &live_after.rev,
-                &live_after.canonical_display,
-                &live_after.snapshots,
-                is_desktop,
-                read_only,
+            let (live_after, seq) = if let Some((patched_live, seq)) = patched {
+                notify_skills_mutated(&state, false).await;
+                (patched_live, seq)
+            } else {
+                notify_skills_mutated(&state, true).await;
+                load_live_state(&state, false)
+                    .await
+                    .map_err(post_commit_read_error)?
+            };
+            Ok(no_store(with_snapshot_seq(
+                build_matrix_response(
+                    &live_after.doc,
+                    &live_after.rev,
+                    &live_after.canonical_display,
+                    &live_after.snapshots,
+                    is_desktop,
+                    read_only,
+                ),
+                seq,
             )))
+        }
+        "toggleBatch" => {
+            if read_only {
+                return Err(SkillError::new(403, "当前为只读访问，无法修改 Skill 开关"));
+            }
+            let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
+            validate_skill_id(id)?;
+            let enabled = payload["enabled"]
+                .as_bool()
+                .ok_or_else(|| SkillError::new(400, "开关状态必须为布尔值"))?;
+            let expected_registry_rev = require_registry_revision(&payload)?;
+            let dedup_targets = dedup_toggle_batch_targets(
+                &payload,
+                "批量开关项缺少目标实例 Skills 目录版本号",
+            )
+            .map_err(|(code, msg)| SkillError::new(code, msg))?;
+
+            // 批量跨实例并发切换：持源目录读锁，各实例独立加单实例锁后经 join_all 并发执行，
+            // 全部完成后仅执行一次缓存补丁/刷新与技能目录失效通知。
+            let _registry_guard = skills_store().read_registry().await;
+            let authorization = state
+                .controller
+                .authorization(device, Some("skillsSettings"));
+            authorization
+                .check()
+                .await
+                .map_err(super::authorization_error)?;
+
+            let environments = preferences::detect(&state.controller.state_dir, false).await;
+            let canonical_root = registry::canonical_skills_root(&environments)?;
+            let canonical_for_scan = canonical_root.clone();
+            let (doc, current_registry_rev, resolved_paths) = tokio::task::spawn_blocking(move || {
+                registry::scan_canonical_store_with_paths(&canonical_for_scan)
+            })
+            .await
+            .unwrap_or_else(|_| Err(SkillError::new(503, "无法读取 ~/.agents/skills 源目录")))?;
+            if current_registry_rev != expected_registry_rev {
+                return Err(SkillError::revision_conflict(
+                    None,
+                    "~/.agents/skills 源目录已被其他操作更新，请重新读取核对",
+                ));
+            }
+            let Some(entry) = doc.skills.get(id) else {
+                return Err(SkillError::new(404, "该 Skill 已不在 ~/.agents/skills 中，请重新读取"));
+            };
+
+            let sidebar_ids = enabled_sidebar_ids(&state).await;
+            let sidebar_key = sorted_sidebar_key(sidebar_ids.as_ref());
+            let resolved_targets = resolve_targets(&environments, sidebar_ids.as_ref(), Some(&canonical_root));
+            let target_by_id: HashMap<&str, &model::SkillTarget> = resolved_targets
+                .iter()
+                .map(|t| (t.id.as_str(), t))
+                .collect();
+
+            let canonical_skill_dir = registry::skill_dir(&canonical_root, id);
+            let canonical_hint = CanonicalScanHint {
+                canonical_root: canonical_root.clone(),
+                doc: doc.clone(),
+                resolved_paths,
+            };
+
+            let outcomes = join_all(dedup_targets.into_iter().map(|(inst_id, expected_rev)| {
+                let target_opt = target_by_id.get(inst_id.as_str()).copied();
+                let auth_ref = &authorization;
+                let hint_ref = &canonical_hint;
+                let canonical_dir_ref = &canonical_skill_dir;
+                let skill_name = entry.name.as_str();
+                async move {
+                    let Some(target) = target_opt else {
+                        return (
+                            inst_id.clone(),
+                            inst_id,
+                            Err(SkillError::new(404, "目标会话实例当前不可用，请重新读取")),
+                        );
+                    };
+                    let inst_lock = skills_store().instance_lock(&target.id);
+                    let _inst_guard = inst_lock.lock().await;
+                    let sync_action = if enabled {
+                        SkillSyncAction::Link {
+                            canonical_dir: canonical_dir_ref,
+                            skill_name,
+                            converge_local_copy: false,
+                        }
+                    } else {
+                        SkillSyncAction::Disable {
+                            canonical_dir: Some(canonical_dir_ref),
+                            skill_name: Some(skill_name),
+                            write_disable_override: true,
+                        }
+                    };
+                    let res = write_instance_skill(
+                        target,
+                        id,
+                        sync_action,
+                        &expected_rev,
+                        auth_ref,
+                        Some(hint_ref),
+                    )
+                    .await;
+                    (target.id.clone(), target.label.clone(), res)
+                }
+            }))
+            .await;
+
+            let mut succeeded = Vec::new();
+            let mut failed = Vec::new();
+            let mut updated_snapshots = Vec::new();
+            let mut all_succeeded_have_snapshots = true;
+            for (inst_id, label, res) in outcomes {
+                match res {
+                    Ok(written) => {
+                        succeeded.push(inst_id);
+                        if let Some(snap) = written.snapshot {
+                            updated_snapshots.push(snap);
+                        } else {
+                            all_succeeded_have_snapshots = false;
+                        }
+                    }
+                    Err(err) => failed.push(batch_failure_item(
+                        inst_id,
+                        label,
+                        err.status_code(),
+                        err.message.clone(),
+                        err.error_code,
+                        err.outcome_unknown,
+                        err.conflict_instance_id,
+                    )),
+                }
+            }
+
+            let (live_after, seq) = if !succeeded.is_empty() {
+                // 仅当全部目标实例均成功且返回完整实例快照时才原地补丁缓存；
+                // 存在任何失败项（尤其外部冲突或结果未知）时强制失效缓存并全量重扫，杜绝把过期失败实例带入新 snapshotSeq。
+                let patched = if failed.is_empty() && all_succeeded_have_snapshots {
+                    patch_read_cache_instances(
+                        &state.controller.state_dir,
+                        sidebar_key.as_ref(),
+                        &current_registry_rev,
+                        updated_snapshots,
+                    )
+                } else {
+                    None
+                };
+                if let Some((patched_live, seq)) = patched {
+                    notify_skills_mutated(&state, false).await;
+                    (patched_live, seq)
+                } else {
+                    notify_skills_mutated(&state, true).await;
+                    load_live_state(&state, false)
+                        .await
+                        .map_err(post_commit_read_error)?
+                }
+            } else {
+                // 全部失败时先失效缓存并实时重扫，避免 revisionConflict / outcomeUnknown 返回写入前的陈旧缓存。
+                skills_store().invalidate(&state.controller.state_dir);
+                load_live_state(&state, false)
+                    .await
+                    .map_err(post_commit_read_error)?
+            };
+
+            let mut body_json = with_snapshot_seq(
+                build_matrix_response(
+                    &live_after.doc,
+                    &live_after.rev,
+                    &live_after.canonical_display,
+                    &live_after.snapshots,
+                    is_desktop,
+                    read_only,
+                ),
+                seq,
+            );
+            body_json["batchReport"] = json!({
+                "succeeded": succeeded,
+                "failed": failed,
+            });
+            Ok(no_store(body_json))
         }
         "upsert" => {
             if !desktop_management_allowed(&state, &device, read_only) {
@@ -625,7 +807,7 @@ pub(super) async fn endpoint(
                         .collect()
                 });
 
-            let _write_guard = SKILLS_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let _write_guard = skills_store().write_registry().await;
             let authorization = state
                 .controller
                 .authorization(device, Some("skillsSettings"));
@@ -634,7 +816,7 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
 
-            let live = load_live_state(&state, false).await?;
+            let live = load_live_state_for_write(&state).await?;
             if live.rev != expected_registry_rev {
                 return Err(SkillError::revision_conflict(
                     None,
@@ -775,6 +957,8 @@ pub(super) async fn endpoint(
                 }
             }
 
+            // 开始落盘前先失效热缓存，避免多步写入窗口期内并发只读命中变更前快照。
+            skills_store().invalidate(&state.controller.state_dir);
             // 原子写入唯一源目录 ~/.agents/skills/<id>
             let id_for_write = id.to_owned();
             let bundle_for_write = next_bundle.clone();
@@ -800,82 +984,103 @@ pub(super) async fn endpoint(
                 resolved_paths: updated_resolved,
             };
 
+            // 用户要求（2026-12-10）：编辑/新建后的多实例链接与禁用同步并发执行，避免逐实例串行等待。
             let mut synced_instances = already_linked_instances;
             let mut failed_instances = Vec::new();
-            for snap in &link_targets {
-                // 写入 ~/.agents/skills/<id> 会同步改变直读型实例的快照修订号；
-                // 此刻仍持有 SKILLS_WRITE 锁且已完成写入前外部 CAS 校验，刷新写入后基线修订号再写入。
-                let effective_rev = if snap.reads_agents_skills {
-                    refresh_instance_revision(&snap.target, Some(&post_write_hint))
-                        .await
-                        .unwrap_or_else(|_| snap.revision.clone())
-                } else {
-                    snap.revision.clone()
-                };
-                match write_instance_skill(
-                    &snap.target,
-                    id,
-                    SkillSyncAction::Link {
-                        canonical_dir: &canonical_skill_dir,
-                        skill_name: name,
-                        converge_local_copy: mode == "update",
-                    },
-                    &effective_rev,
-                    &authorization,
-                    Some(&post_write_hint),
-                )
-                .await
-                {
-                    Ok(_) => synced_instances.push(snap.target.id.clone()),
+            let link_outcomes = join_all(link_targets.iter().map(|snap| {
+                let auth_ref = &authorization;
+                let hint_ref = &post_write_hint;
+                let canonical_dir_ref = &canonical_skill_dir;
+                async move {
+                    // 写入 ~/.agents/skills/<id> 会同步改变直读型实例的快照修订号；
+                    // 此刻仍持有 SKILLS_REGISTRY_LOCK 写锁且已完成写入前外部 CAS 校验，刷新写入后基线修订号再写入。
+                    let effective_rev = if snap.reads_agents_skills {
+                        refresh_instance_revision(&snap.target, Some(hint_ref))
+                            .await
+                            .unwrap_or_else(|_| snap.revision.clone())
+                    } else {
+                        snap.revision.clone()
+                    };
+                    let res = write_instance_skill(
+                        &snap.target,
+                        id,
+                        SkillSyncAction::Link {
+                            canonical_dir: canonical_dir_ref,
+                            skill_name: name,
+                            converge_local_copy: mode == "update",
+                        },
+                        &effective_rev,
+                        auth_ref,
+                        Some(hint_ref),
+                    )
+                    .await;
+                    (snap.target.id.clone(), snap.target.label.clone(), res)
+                }
+            }));
+            let disable_outcomes = join_all(disable_targets.iter().map(|snap| {
+                let auth_ref = &authorization;
+                let hint_ref = &post_write_hint;
+                let canonical_dir_ref = &canonical_skill_dir;
+                async move {
+                    let effective_rev = if snap.reads_agents_skills {
+                        refresh_instance_revision(&snap.target, Some(hint_ref))
+                            .await
+                            .unwrap_or_else(|_| snap.revision.clone())
+                    } else {
+                        snap.revision.clone()
+                    };
+                    let res = write_instance_skill(
+                        &snap.target,
+                        id,
+                        SkillSyncAction::Disable {
+                            canonical_dir: Some(canonical_dir_ref),
+                            skill_name: Some(name),
+                            write_disable_override: true,
+                        },
+                        &effective_rev,
+                        auth_ref,
+                        Some(hint_ref),
+                    )
+                    .await;
+                    (snap.target.id.clone(), snap.target.label.clone(), res)
+                }
+            }));
+            let (link_results, disable_results) = tokio::join!(link_outcomes, disable_outcomes);
+            for (inst_id, label, res) in link_results {
+                match res {
+                    Ok(_) => synced_instances.push(inst_id),
                     Err(err) => failed_instances.push(json!({
-                        "instanceId": snap.target.id,
-                        "label": snap.target.label,
+                        "instanceId": inst_id,
+                        "label": label,
                         "message": err.message,
                     })),
                 }
             }
-            for snap in &disable_targets {
-                let effective_rev = if snap.reads_agents_skills {
-                    refresh_instance_revision(&snap.target, Some(&post_write_hint))
-                        .await
-                        .unwrap_or_else(|_| snap.revision.clone())
-                } else {
-                    snap.revision.clone()
-                };
-                if let Err(err) = write_instance_skill(
-                    &snap.target,
-                    id,
-                    SkillSyncAction::Disable {
-                        canonical_dir: Some(&canonical_skill_dir),
-                        skill_name: Some(name),
-                        write_disable_override: true,
-                    },
-                    &effective_rev,
-                    &authorization,
-                    Some(&post_write_hint),
-                )
-                .await
-                {
+            for (inst_id, label, res) in disable_results {
+                if let Err(err) = res {
                     failed_instances.push(json!({
-                        "instanceId": snap.target.id,
-                        "label": snap.target.label,
+                        "instanceId": inst_id,
+                        "label": label,
                         "message": err.message,
                     }));
                 }
             }
 
-            notify_skills_mutated(&state).await;
+            notify_skills_mutated(&state, true).await;
 
-            let live_after = load_live_state(&state, false)
+            let (live_after, seq) = load_live_state(&state, false)
                 .await
                 .map_err(post_commit_read_error)?;
-            let mut body_json = build_matrix_response(
-                &live_after.doc,
-                &live_after.rev,
-                &live_after.canonical_display,
-                &live_after.snapshots,
-                is_desktop,
-                read_only,
+            let mut body_json = with_snapshot_seq(
+                build_matrix_response(
+                    &live_after.doc,
+                    &live_after.rev,
+                    &live_after.canonical_display,
+                    &live_after.snapshots,
+                    is_desktop,
+                    read_only,
+                ),
+                seq,
             );
             body_json["syncReport"] = json!({
                 "synced": synced_instances,
@@ -904,7 +1109,7 @@ pub(super) async fn endpoint(
                 })
                 .unwrap_or_default();
 
-            let _write_guard = SKILLS_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let _write_guard = skills_store().write_registry().await;
             let authorization = state
                 .controller
                 .authorization(device, Some("skillsSettings"));
@@ -913,7 +1118,7 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
 
-            let live = load_live_state(&state, false).await?;
+            let live = load_live_state_for_write(&state).await?;
             if live.rev != expected_registry_rev {
                 return Err(SkillError::revision_conflict(
                     None,
@@ -956,58 +1161,82 @@ pub(super) async fn endpoint(
                 to_clean.push(snap);
             }
 
-            // 先清理各在线实例中的软链/Junction 与残留禁用项，避免留下悬空断链或孤立禁用配置。
+            // 开始清理实例与源目录前先失效热缓存，避免窗口期内并发只读命中删前快照。
+            skills_store().invalidate(&state.controller.state_dir);
+            // 先并发清理各在线实例中的软链/Junction 与残留禁用项，避免留下悬空断链或孤立禁用配置。
             let canonical_skill_dir = registry::skill_dir(&live.canonical_root, id);
             let delete_hint = live.canonical_hint();
+            let clean_results = join_all(to_clean.into_iter().map(|snap| {
+                let auth_ref = &authorization;
+                let hint_ref = &delete_hint;
+                let canonical_dir_ref = &canonical_skill_dir;
+                let skill_name_ref = delete_skill_name.as_str();
+                async move {
+                    let res = write_instance_skill(
+                        &snap.target,
+                        id,
+                        SkillSyncAction::Disable {
+                            canonical_dir: Some(canonical_dir_ref),
+                            skill_name: Some(skill_name_ref),
+                            write_disable_override: false,
+                        },
+                        &snap.revision,
+                        auth_ref,
+                        Some(hint_ref),
+                    )
+                    .await;
+                    (snap.target.id.clone(), snap.target.label.clone(), res)
+                }
+            }))
+            .await;
             let mut cleaned = Vec::new();
             let mut failed = Vec::new();
-            for snap in to_clean {
-                match write_instance_skill(
-                    &snap.target,
-                    id,
-                    SkillSyncAction::Disable {
-                        canonical_dir: Some(&canonical_skill_dir),
-                        skill_name: Some(&delete_skill_name),
-                        write_disable_override: false,
-                    },
-                    &snap.revision,
-                    &authorization,
-                    Some(&delete_hint),
-                )
-                .await
-                {
-                    Ok(_) => cleaned.push(snap.target.id.clone()),
+            for (inst_id, label, res) in clean_results {
+                match res {
+                    Ok(_) => cleaned.push(inst_id),
                     Err(err) => failed.push(json!({
-                        "instanceId": snap.target.id,
-                        "label": snap.target.label,
+                        "instanceId": inst_id,
+                        "label": label,
                         "message": err.message,
                     })),
                 }
             }
 
-            // 再 CAS 移除 ~/.agents/skills/<id> 源目录（若为外部链接则仅移除链接本身）。
+            // 开始修改源目录与实例前先失效热缓存，避免多步写入窗口期内并发只读命中变更前快照。
+            skills_store().invalidate(&state.controller.state_dir);
             let id_for_rm = id.to_owned();
-            registry::mutate_canonical_checked(
+            if let Err(err) = registry::mutate_canonical_checked(
                 &state.controller.state_dir,
                 &live.canonical_root,
                 &live.rev,
                 &authorization,
                 move |_, canonical_dir| registry::remove_canonical_bundle(canonical_dir, &id_for_rm),
             )
-            .await?;
+            .await
+            {
+                if !cleaned.is_empty() {
+                    notify_skills_mutated(&state, true).await;
+                } else {
+                    skills_store().invalidate(&state.controller.state_dir);
+                }
+                return Err(err);
+            }
 
-            notify_skills_mutated(&state).await;
+            notify_skills_mutated(&state, true).await;
 
-            let live_after = load_live_state(&state, false)
+            let (live_after, seq) = load_live_state(&state, false)
                 .await
                 .map_err(post_commit_read_error)?;
-            let mut body_json = build_matrix_response(
-                &live_after.doc,
-                &live_after.rev,
-                &live_after.canonical_display,
-                &live_after.snapshots,
-                is_desktop,
-                read_only,
+            let mut body_json = with_snapshot_seq(
+                build_matrix_response(
+                    &live_after.doc,
+                    &live_after.rev,
+                    &live_after.canonical_display,
+                    &live_after.snapshots,
+                    is_desktop,
+                    read_only,
+                ),
+                seq,
             );
             body_json["syncReport"] = json!({
                 "synced": cleaned,
@@ -1029,7 +1258,7 @@ pub(super) async fn endpoint(
                 .ok_or_else(|| SkillError::new(400, "请选择至少 1 个待导入的 Skill"))?;
             let expected_registry_rev = require_registry_revision(&payload)?;
 
-            let _write_guard = SKILLS_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let _write_guard = skills_store().write_registry().await;
             let authorization = state
                 .controller
                 .authorization(device, Some("skillsSettings"));
@@ -1038,7 +1267,7 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
 
-            let live = load_live_state(&state, false).await?;
+            let live = load_live_state_for_write(&state).await?;
             if live.rev != expected_registry_rev {
                 return Err(SkillError::revision_conflict(
                     None,
@@ -1046,7 +1275,7 @@ pub(super) async fn endpoint(
                 ));
             }
 
-            let mut prepared: Vec<(String, String, SkillBundle)> = Vec::new();
+            let mut export_jobs: Vec<(String, &model::SkillTarget)> = Vec::new();
             let mut seen_import_ids = HashSet::new();
             let mut seen_import_lower: BTreeMap<String, String> = BTreeMap::new();
             for item in items {
@@ -1096,16 +1325,26 @@ pub(super) async fn endpoint(
                         format!("源实例中已无法读取 Skill「{id}」，请重新读取核对"),
                     )
                 })?;
+                export_jobs.push((id.to_owned(), &source_snap.target));
+            }
 
-                let bundle = export_instance_skill(&source_snap.target, id).await?;
+            // 并发导出全部待导入 Skill 目录包（含跨实例与多条 WSL Skill）。
+            let exported = join_all(export_jobs.into_iter().map(|(id, target)| async move {
+                let res = export_instance_skill(target, &id).await;
+                (id, res)
+            }))
+            .await;
+            let mut prepared: Vec<(String, String, SkillBundle)> = Vec::with_capacity(exported.len());
+            for (id, res) in exported {
+                let bundle = res?;
                 let md_text = bundle.skill_md_text()?;
                 let (parsed_name, _) = frontmatter::parse_skill_frontmatter(&md_text);
                 let skill_name = if parsed_name.is_empty() {
-                    id.to_owned()
+                    id.clone()
                 } else {
                     parsed_name
                 };
-                prepared.push((id.to_owned(), skill_name, bundle));
+                prepared.push((id, skill_name, bundle));
             }
 
             let imported_count = prepared.len();
@@ -1114,6 +1353,8 @@ pub(super) async fn endpoint(
                 .map(|(id, _, b)| (id.clone(), b.clone()))
                 .collect();
 
+            // 开始落盘导入前先失效热缓存，避免多步写入窗口期内并发只读命中导入前快照。
+            skills_store().invalidate(&state.controller.state_dir);
             // 批量原子写入 ~/.agents/skills/<id>（中途失败自动回滚此前条目）
             let (_, doc_imported, _) = registry::mutate_canonical_checked(
                 &state.controller.state_dir,
@@ -1167,67 +1408,77 @@ pub(super) async fn endpoint(
                 doc: doc_imported,
                 resolved_paths: imported_resolved,
             };
-            let mut latest_revs: BTreeMap<String, String> = BTreeMap::new();
-            for snap in &live.snapshots {
-                if !snap.available {
-                    continue;
-                }
-                let rev = if snap.reads_agents_skills {
-                    refresh_instance_revision(&snap.target, Some(&import_hint))
-                        .await
-                        .unwrap_or_else(|_| snap.revision.clone())
-                } else {
-                    snap.revision.clone()
-                };
-                latest_revs.insert(snap.target.id.clone(), rev);
-            }
-            for (id, skill_name, _) in &prepared {
-                let canonical_skill_dir = registry::skill_dir(&live.canonical_root, id);
-                for snap in &live.snapshots {
-                    if !snap.available {
-                        continue;
-                    }
-                    let Some(native) = snap.entries.get(id) else {
-                        continue;
-                    };
-                    if native.points_to_canonical && !native.has_local_copy {
-                        continue;
-                    }
-                    let rev = latest_revs
-                        .get(&snap.target.id)
-                        .cloned()
-                        .unwrap_or_else(|| snap.revision.clone());
-                    if let Ok(new_rev) = write_instance_skill(
-                        &snap.target,
-                        id,
-                        SkillSyncAction::Link {
-                            canonical_dir: &canonical_skill_dir,
-                            skill_name,
-                            converge_local_copy: true,
-                        },
-                        &rev,
-                        &authorization,
-                        Some(&import_hint),
+            // 按实例维度并发收敛（跨实例并发，同一实例内按条目顺序链式传递最新 revision 避免自撞 409）。
+            let converge_items: Vec<(String, String, PathBuf)> = prepared
+                .iter()
+                .map(|(id, skill_name, _)| {
+                    (
+                        id.clone(),
+                        skill_name.clone(),
+                        registry::skill_dir(&live.canonical_root, id),
                     )
-                    .await
-                    {
-                        latest_revs.insert(snap.target.id.clone(), new_rev);
+                })
+                .collect();
+            let _ = join_all(live.snapshots.iter().filter(|s| s.available).map(|snap| {
+                let auth_ref = &authorization;
+                let hint_ref = &import_hint;
+                let items_ref = &converge_items;
+                async move {
+                    let pending_for_inst: Vec<&(String, String, PathBuf)> = items_ref
+                        .iter()
+                        .filter(|(id, _, _)| {
+                            snap.entries
+                                .get(id)
+                                .is_some_and(|native| !(native.points_to_canonical && !native.has_local_copy))
+                        })
+                        .collect();
+                    if pending_for_inst.is_empty() {
+                        return;
+                    }
+                    let mut rev = if snap.reads_agents_skills {
+                        refresh_instance_revision(&snap.target, Some(hint_ref))
+                            .await
+                            .unwrap_or_else(|_| snap.revision.clone())
+                    } else {
+                        snap.revision.clone()
+                    };
+                    for (id, skill_name, canonical_skill_dir) in pending_for_inst {
+                        if let Ok(written) = write_instance_skill(
+                            &snap.target,
+                            id,
+                            SkillSyncAction::Link {
+                                canonical_dir: canonical_skill_dir,
+                                skill_name,
+                                converge_local_copy: true,
+                            },
+                            &rev,
+                            auth_ref,
+                            Some(hint_ref),
+                        )
+                        .await
+                        {
+                            rev = written.revision;
+                        }
                     }
                 }
-            }
+            }))
+            .await;
 
-            notify_skills_mutated(&state).await;
+            notify_skills_mutated(&state, true).await;
 
-            let live_after = load_live_state(&state, false)
+            let (live_after, seq) = load_live_state(&state, false)
                 .await
                 .map_err(post_commit_read_error)?;
-            let mut body_json = build_matrix_response(
-                &live_after.doc,
-                &live_after.rev,
-                &live_after.canonical_display,
-                &live_after.snapshots,
-                is_desktop,
-                read_only,
+            let mut body_json = with_snapshot_seq(
+                build_matrix_response(
+                    &live_after.doc,
+                    &live_after.rev,
+                    &live_after.canonical_display,
+                    &live_after.snapshots,
+                    is_desktop,
+                    read_only,
+                ),
+                seq,
             );
             body_json["importedCount"] = json!(imported_count);
             Ok(no_store(body_json))

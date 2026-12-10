@@ -1008,7 +1008,7 @@ def handle_link(
                     if cur_st.st_uid != os.getuid():
                         raise SkillFileError(403, f"目标 Skill 目录 {skill_id} 必须归属当前 WSL 用户")
                     shutil.rmtree(link_path)
-            _, new_rev, _ = scan_dir(
+            entries_after, new_rev, reads_agents_after = scan_dir(
                 skills_dir,
                 settings_path,
                 label,
@@ -1017,7 +1017,12 @@ def handle_link(
                 canonical_meta_index=canonical_meta_index,
                 parent_realpath_cache=parent_cache,
             )
-            return {"ok": True, "revision": new_rev}
+            return {
+                "ok": True,
+                "revision": new_rev,
+                "readsAgentsSkills": reads_agents_after,
+                "skills": entries_after,
+            }
 
     skills_dir.mkdir(parents=True, exist_ok=True)
     root_st = skills_dir.lstat()
@@ -1050,7 +1055,7 @@ def handle_link(
     if target == "claude":
         parsed_name = str(skill_name or "").strip()
         clear_claude_skill_override(settings_path, {skill_id, parsed_name} - {""})
-    _, new_rev, _ = scan_dir(
+    entries_after, new_rev, reads_agents_after = scan_dir(
         skills_dir,
         settings_path,
         label,
@@ -1059,7 +1064,12 @@ def handle_link(
         canonical_meta_index=canonical_meta_index,
         parent_realpath_cache=parent_cache,
     )
-    return {"ok": True, "revision": new_rev}
+    return {
+        "ok": True,
+        "revision": new_rev,
+        "readsAgentsSkills": reads_agents_after,
+        "skills": entries_after,
+    }
 
 
 def handle_remove(
@@ -1140,7 +1150,7 @@ def handle_remove(
                 os.unlink(str(agents_dir / skill_id))
             clear_antigravity_skill_excluded(settings_path, skill_id)
 
-    _, new_rev, _ = scan_dir(
+    entries_after, new_rev, reads_agents_after = scan_dir(
         skills_dir,
         settings_path,
         label,
@@ -1149,7 +1159,12 @@ def handle_remove(
         canonical_meta_index=canonical_meta_index,
         parent_realpath_cache=parent_cache,
     )
-    return {"ok": True, "revision": new_rev}
+    return {
+        "ok": True,
+        "revision": new_rev,
+        "readsAgentsSkills": reads_agents_after,
+        "skills": entries_after,
+    }
 
 
 def main():

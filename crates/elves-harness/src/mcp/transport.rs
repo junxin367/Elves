@@ -349,14 +349,21 @@ async fn commit_permissions_save(
     }
 }
 
-/// 将单条 MCP 变更原子写入目标实例原生配置（`Some(server)` 启用/更新，`None` 取消勾选移除），返回新 revision。
+/// 单实例 MCP 写入完成后的回执（含最新修订号及顺带产出的该实例完整快照，
+/// 供 `toggle` / `toggleBatch` / `sync` 在读缓存命中时原地增量更新，避免重扫全部 WSL 实例）。
+pub(crate) struct WrittenMcpInstanceSnapshot {
+    pub revision: String,
+    pub snapshot: Option<NativeInstanceSnapshot>,
+}
+
+/// 将单条 MCP 变更原子写入目标实例原生配置（`Some(server)` 启用/更新，`None` 取消勾选移除），返回最新修订号与实例快照。
 pub(crate) async fn write_instance_entry(
     target: &InstanceTarget,
     id: &str,
     server: Option<&McpServer>,
     expected_revision: &str,
     authorization: &HarnessAuthorization,
-) -> Result<String, McpError> {
+) -> Result<WrittenMcpInstanceSnapshot, McpError> {
     if use_wsl_subprocess(target) {
         return write_wsl_instance(target, id, server, expected_revision, authorization).await;
     }
@@ -372,7 +379,7 @@ pub(crate) async fn write_instance_entry(
                 ));
             }
             let updated = apply_codex_toml(&text, id, server)?;
-            commit_permissions_save(
+            let new_rev = commit_permissions_save(
                 &target.local_path,
                 &target.id,
                 "Codex 配置文件（config.toml）",
@@ -380,15 +387,24 @@ pub(crate) async fn write_instance_entry(
                 expected_revision,
                 authorization,
             )
-            .await
+            .await?;
+            let snapshot = parse_codex_toml(&updated).ok().map(|entries| NativeInstanceSnapshot {
+                target: target.clone(),
+                available: true,
+                error: None,
+                revision: new_rev.clone(),
+                entries,
+            });
+            Ok(WrittenMcpInstanceSnapshot {
+                revision: new_rev,
+                snapshot,
+            })
         }
         "claude" => {
             save_local_claude_json_async(
-                &target.local_path,
-                &target.id,
+                target,
                 id,
                 server,
-                target.is_wsl,
                 expected_revision,
                 authorization,
             )
@@ -405,7 +421,7 @@ pub(crate) async fn write_instance_entry(
                 ));
             }
             let updated = apply_antigravity_json(&text, id, server, target.is_wsl)?;
-            commit_permissions_save(
+            let new_rev = commit_permissions_save(
                 &target.local_path,
                 &target.id,
                 "Antigravity 配置文件（mcp_config.json）",
@@ -413,7 +429,19 @@ pub(crate) async fn write_instance_entry(
                 expected_revision,
                 authorization,
             )
-            .await
+            .await?;
+            let snapshot =
+                parse_antigravity_json(&updated).ok().map(|entries| NativeInstanceSnapshot {
+                    target: target.clone(),
+                    available: true,
+                    error: None,
+                    revision: new_rev.clone(),
+                    entries,
+                });
+            Ok(WrittenMcpInstanceSnapshot {
+                revision: new_rev,
+                snapshot,
+            })
         }
         _ => Err(McpError::new(400, "不支持的实例类型")),
     }
@@ -475,14 +503,15 @@ async fn acquire_claude_dir_lock_async(
 }
 
 async fn save_local_claude_json_async(
-    path: &Path,
-    instance_id: &str,
+    target: &InstanceTarget,
     id: &str,
     server: Option<&McpServer>,
-    is_wsl: bool,
     expected_revision: &str,
     authorization: &HarnessAuthorization,
-) -> Result<String, McpError> {
+) -> Result<WrittenMcpInstanceSnapshot, McpError> {
+    let path = &target.local_path;
+    let instance_id = target.id.as_str();
+    let is_wsl = target.is_wsl;
     // 1. 先预校验投影，避免持锁后才发现参数不合法。
     if let Some(srv) = server {
         let _ = build_claude_entry(srv, is_wsl)?;
@@ -537,6 +566,7 @@ async fn save_local_claude_json_async(
     let temp_owned = temp.clone();
     let instance_id_owned = instance_id.to_owned();
     let expected_owned = expected_revision.to_owned();
+    let parsed_entries = parse_claude_json(&updated).ok();
     let updated_bytes = updated.into_bytes();
     let new_rev = compute_revision(true, &updated_bytes);
 
@@ -574,7 +604,17 @@ async fn save_local_claude_json_async(
     match committed {
         Ok(Ok(())) => {
             temp_guard.disarm();
-            Ok(new_rev)
+            let snapshot = parsed_entries.map(|entries| NativeInstanceSnapshot {
+                target: target.clone(),
+                available: true,
+                error: None,
+                revision: new_rev.clone(),
+                entries,
+            });
+            Ok(WrittenMcpInstanceSnapshot {
+                revision: new_rev,
+                snapshot,
+            })
         }
         Ok(Err(err)) => Err(err),
         Err(err) => Err(super::super::authorization_error(err).into()),
@@ -745,7 +785,7 @@ async fn write_wsl_instance(
     server: Option<&McpServer>,
     expected_revision: &str,
     authorization: &HarnessAuthorization,
-) -> Result<String, McpError> {
+) -> Result<WrittenMcpInstanceSnapshot, McpError> {
     if !preferences::valid_distribution_name(&target.distribution)
         || target.user.is_empty()
         || target.user.contains('\0')
@@ -821,7 +861,7 @@ async fn write_wsl_instance(
         .await
         .map_err(|_| unknown())?
         .map_err(|_| unknown())?;
-    if !output.status.success() || output.stdout.len() > 16 * 1024 {
+    if !output.status.success() || output.stdout.len() > WSL_MAX_STDOUT_BYTES {
         return Err(unknown());
     }
     let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| unknown())?;
@@ -842,8 +882,23 @@ async fn write_wsl_instance(
             msg,
         ));
     }
-    Ok(response["revision"]
+    let revision = response["revision"]
         .as_str()
         .unwrap_or_default()
-        .to_owned())
+        .to_owned();
+    let snapshot = response.get("mcpServers").and_then(Value::as_object).map(|map| {
+        let entries = match target.backend.as_str() {
+            "claude" => parse_claude_servers_map(map),
+            "antigravity" => parse_antigravity_servers_map(map),
+            _ => BTreeMap::new(),
+        };
+        NativeInstanceSnapshot {
+            target: target.clone(),
+            available: true,
+            error: None,
+            revision: revision.clone(),
+            entries,
+        }
+    });
+    Ok(WrittenMcpInstanceSnapshot { revision, snapshot })
 }

@@ -219,9 +219,11 @@ def handle_write(target, claude_config_dir, expected_revision, server_id, entry)
             )
         os.replace(temporary, path)
         temporary = None
+        servers_after = doc.get("mcpServers")
         return {
             "ok": True,
             "revision": compute_revision(True, out_bytes),
+            "mcpServers": servers_after if isinstance(servers_after, dict) else {},
         }
     finally:
         if temporary is not None:
