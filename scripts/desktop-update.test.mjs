@@ -4,8 +4,11 @@ import test from "node:test";
 import {
   UPDATE_RING_CIRCUMFERENCE,
   computeRingDashOffset,
+  formatDesktopUpdateBadge,
   formatDesktopUpdateTooltip,
+  formatDesktopUpdateVersionLabel,
   formatDownloadProgressDetail,
+  isSameVersionPatchUpdate,
   mountDesktopUpdateControl,
   shouldShowDesktopUpdateButton,
 } from "../assets/harness/features/desktop-update.js";
@@ -176,6 +179,34 @@ test("自动更新显隐策略、进度文案与圆环偏移纯函数准确", ()
   assert.match(
     formatDesktopUpdateTooltip({ status: "ready", latestVersion: "0.2.0" }),
     /点击直接安装/,
+  );
+
+  // 同版本热修（PC build > currentBuild）：微胶囊显示「补丁」，Tooltip 明确标出 build 编号
+  const patchSnap = {
+    status: "available",
+    currentVersion: "0.1.3",
+    currentBuild: 1,
+    latestVersion: "0.1.3",
+    latestBuild: 2,
+    totalBytes: 45 * 1024 * 1024,
+  };
+  assert.equal(isSameVersionPatchUpdate(patchSnap), true);
+  assert.equal(formatDesktopUpdateBadge(patchSnap), "补丁");
+  assert.equal(formatDesktopUpdateVersionLabel("0.1.3", 1), "v0.1.3");
+  assert.equal(formatDesktopUpdateVersionLabel("0.1.3", 2), "v0.1.3 (build 2)");
+  assert.match(formatDesktopUpdateTooltip(patchSnap), /发现补丁更新 v0\.1\.3 \(build 2\)/);
+  assert.match(
+    formatDesktopUpdateTooltip({ ...patchSnap, status: "ready" }),
+    /v0\.1\.3 \(build 2\) 补丁安装包已下载/,
+  );
+  assert.match(
+    formatDesktopUpdateTooltip({ status: "idle", currentVersion: "0.1.3", currentBuild: 2 }),
+    /Elves v0\.1\.3 \(build 2\)（已是最新）/,
+  );
+  // 跨更高版本（即使 build > 1）仍显示版本号角标
+  assert.equal(
+    formatDesktopUpdateBadge({ currentVersion: "0.1.2", currentBuild: 1, latestVersion: "0.1.3", latestBuild: 2 }),
+    "0.1.3",
   );
 });
 

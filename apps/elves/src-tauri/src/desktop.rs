@@ -1391,7 +1391,10 @@ fn build_help_menu_spec(
                 id: "help_about".into(),
                 icon: MenuIcon::Info,
                 label: "关于 Elves".into(),
-                tail: Some(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                tail: Some(crate::updates::format_short_version_with_build(
+                    env!("CARGO_PKG_VERSION"),
+                    crate::updates::current_build_number(),
+                )),
                 tail_monospace: true,
                 enabled: true,
             },
@@ -1751,7 +1754,13 @@ fn ensure_about_window(
     let mut address = Url::parse("http://tauri.localhost/about.html").unwrap();
     address
         .query_pairs_mut()
-        .append_pair("version", env!("CARGO_PKG_VERSION"))
+        .append_pair(
+            "version",
+            &crate::updates::format_version_with_build(
+                env!("CARGO_PKG_VERSION"),
+                crate::updates::current_build_number(),
+            ),
+        )
         // 用户要求独立程序可直接对比安装内容；程序版本不变时，用内嵌网页资源版本识别实际构建。
         .append_pair(
             "resourceRevision",

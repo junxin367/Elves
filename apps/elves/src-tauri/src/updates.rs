@@ -21,13 +21,55 @@ const RELEASE_API: &str = "https://api.github.com/repos/junxin367/Elves/releases
 const RELEASES_LIST_API: &str = "https://api.github.com/repos/junxin367/Elves/releases?per_page=20";
 const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const LATEST_MANIFEST_NAME: &str = "latest.json";
 const INSTALLER_PREFIX: &str = "Elves-";
 const INSTALLER_SUFFIX: &str = "-windows-x64-setup.exe";
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
+/// 当前桌面端程序编译期注入的同版本构建号（>= 1）；同 SemVer 热修递增此号，换新 SemVer 时归 1。
+pub fn current_build_number() -> u64 {
+    env!("ELVES_DESKTOP_BUILD_NUMBER")
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+}
+
+/// 格式化带构建号的完整展示版本：`build <= 1` 保持原样（如 `0.1.3`），`build > 1` 显示为 `0.1.3 (build 2)`。
+pub fn format_version_with_build(version: &str, build_number: u64) -> String {
+    if build_number > 1 {
+        format!("{version} (build {build_number})")
+    } else {
+        version.to_owned()
+    }
+}
+
+/// 格式化带构建号的紧凑菜单展示版本：`build <= 1` 为 `v0.1.3`，`build > 1` 为 `v0.1.3 (b2)`。
+pub fn format_short_version_with_build(version: &str, build_number: u64) -> String {
+    if build_number > 1 {
+        format!("v{version} (b{build_number})")
+    } else {
+        format!("v{version}")
+    }
+}
+
+/// 生成本地缓存目录 `~/.elves/desktop/updates/` 下的安装包文件名：
+/// - `build <= 1` 保持 `Elves-<version>-windows-x64-setup.exe`（兼容既有缓存与清理规则）；
+/// - `build > 1` 附 `-b<build>` 后缀，防止同版本热修与旧缓存包同名冲突或被误清理。
+pub fn installer_cache_name(version: &Version, build_number: u64) -> String {
+    if build_number > 1 {
+        format!("{INSTALLER_PREFIX}{version}-b{build_number}{INSTALLER_SUFFIX}")
+    } else {
+        format!("{INSTALLER_PREFIX}{version}{INSTALLER_SUFFIX}")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installer {
     pub name: String,
+    pub cache_name: String,
     pub url: Url,
     pub size: u64,
     pub sha256: Option<String>,
@@ -36,8 +78,10 @@ pub struct Installer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: Version,
+    pub build_number: u64,
     pub page: Url,
     pub installer: Option<Installer>,
+    pub manifest_url: Option<Url>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +164,7 @@ impl Release {
                     }
                 };
                 Ok(Installer {
+                    cache_name: name.clone(),
                     name,
                     url,
                     size,
@@ -127,15 +172,82 @@ impl Release {
                 })
             })
             .transpose()?;
+        let manifest_url = value["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|asset| asset["name"] == LATEST_MANIFEST_NAME)
+            .and_then(|asset| {
+                let size = asset["size"].as_u64()?;
+                if size == 0 || size > MAX_MANIFEST_BYTES as u64 {
+                    return None;
+                }
+                let url = project_url(asset["browser_download_url"].as_str()?, "download").ok()?;
+                let last = url.path_segments().and_then(|segments| segments.last())?;
+                (last == LATEST_MANIFEST_NAME).then_some(url)
+            });
         Ok(Self {
             version,
+            build_number: 1,
             page,
             installer,
+            manifest_url,
         })
     }
 
+    /// 合并同发行版 `latest.json` 中的同版本构建号 `buildNumber`：
+    /// 必须严格匹配版本号，且 `buildNumber > 1` 时强制要求 `installerSha256` 与当前 Release 安装包摘要一致，
+    /// 杜绝发布流水线先传 EXE 后传 `latest.json` 的瞬时窗口产生错配下载。
+    pub fn apply_manifest(&mut self, manifest: &Value) -> bool {
+        let Some(raw_ver) = manifest["version"].as_str() else {
+            return false;
+        };
+        let Ok(parsed_ver) = Version::parse(raw_ver.trim_start_matches(['v', 'V'])) else {
+            return false;
+        };
+        if parsed_ver != self.version {
+            return false;
+        }
+        let Some(build_number) = manifest["buildNumber"].as_u64().filter(|&n| n >= 1) else {
+            return false;
+        };
+        let manifest_sha = manifest["installerSha256"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let installer_sha = self
+            .installer
+            .as_ref()
+            .and_then(|installer| installer.sha256.as_deref());
+        if build_number > 1 {
+            let (Some(expected), Some(actual)) = (manifest_sha, installer_sha) else {
+                return false;
+            };
+            if !expected.eq_ignore_ascii_case(actual) {
+                return false;
+            }
+        } else if let Some(expected) = manifest_sha
+            && installer_sha.is_some_and(|actual| !expected.eq_ignore_ascii_case(actual))
+        {
+            return false;
+        }
+        self.build_number = build_number;
+        if let Some(installer) = self.installer.as_mut() {
+            installer.cache_name = installer_cache_name(&self.version, build_number);
+        }
+        true
+    }
+
+    /// 用户要求支持 PC 端同版本热修更新：按 `(version, build_number)` 单调递增判定是否存在更新，
+    /// 避免小 bug 必须升级 SemVer，同时杜绝同版本重装死循环或旧包回退误报。
+    pub fn newer_than_build(&self, current: &str, current_build: u64) -> anyhow::Result<bool> {
+        let parsed = Version::parse(current)?;
+        Ok(self.version > parsed
+            || (self.version == parsed && self.build_number > current_build.max(1)))
+    }
+
     pub fn newer_than(&self, current: &str) -> anyhow::Result<bool> {
-        Ok(self.version > Version::parse(current)?)
+        self.newer_than_build(current, 1)
     }
 
     /// 从 GitHub `/releases` 列表 JSON 中过滤草稿、预发布与 `android-*` 独立发行版，
@@ -165,12 +277,30 @@ impl Release {
     }
 }
 
-/// 从规范文件名 `Elves-<version>-windows-x64-setup.exe` 中解析版本号。
-pub fn parse_installer_version(file_name: &str) -> Option<Version> {
+/// 从规范本地缓存文件名中解析 `(version, build_number)`：
+/// - `Elves-<version>-windows-x64-setup.exe` → `(version, 1)`
+/// - `Elves-<version>-b<build>-windows-x64-setup.exe`（`build >= 2`）→ `(version, build)`
+pub fn parse_installer_version_and_build(file_name: &str) -> Option<(Version, u64)> {
     let raw = file_name
         .strip_prefix(INSTALLER_PREFIX)?
         .strip_suffix(INSTALLER_SUFFIX)?;
-    Version::parse(raw).ok()
+    if let Some((ver_part, build_part)) = raw.rsplit_once("-b")
+        && !build_part.is_empty()
+        && build_part.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(build) = build_part.parse::<u64>()
+        && build >= 2
+        && let Ok(version) = Version::parse(ver_part)
+        && version.pre.is_empty()
+        && version.build.is_empty()
+    {
+        return Some((version, build));
+    }
+    Version::parse(raw).ok().map(|version| (version, 1))
+}
+
+/// 从规范文件名 `Elves-<version>-windows-x64-setup.exe`（含 `-b<build>` 缓存名）中解析版本号。
+pub fn parse_installer_version(file_name: &str) -> Option<Version> {
+    parse_installer_version_and_build(file_name).map(|(version, _)| version)
 }
 
 fn check_client() -> anyhow::Result<reqwest::Client> {
@@ -192,14 +322,15 @@ fn download_client() -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
-async fn fetch_json_bounded(
+async fn fetch_json_with_accept_bounded(
     client: &reqwest::Client,
     url: &str,
+    accept: &str,
     max_bytes: usize,
 ) -> anyhow::Result<Option<Value>> {
     let response = client
         .get(url)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header(reqwest::header::ACCEPT, accept)
         .send()
         .await
         .context("无法连接项目发布服务")?;
@@ -226,30 +357,81 @@ async fn fetch_json_bounded(
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
-pub async fn check() -> anyhow::Result<Option<Release>> {
-    let client = check_client()?;
-    if let Some(latest_json) = fetch_json_bounded(&client, RELEASE_API, 1024 * 1024).await? {
-        let is_android_tag = latest_json["tag_name"]
-            .as_str()
-            .is_some_and(|tag| tag.to_ascii_lowercase().starts_with("android-"));
-        if !is_android_tag && latest_json["draft"] != true && latest_json["prerelease"] != true {
-            return Ok(Some(Release::parse(&latest_json)?));
-        }
-    }
-    // 若 /releases/latest 命中 Android 独立发行版或返回 404，回落查询发行版列表筛选最新桌面正式版。
-    let Some(list_json) =
-        fetch_json_bounded(&client, RELEASES_LIST_API, MAX_RELEASE_LIST_BYTES).await?
-    else {
-        return Ok(None);
-    };
-    Release::parse_latest_desktop_from_list(&list_json)
+async fn fetch_json_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> anyhow::Result<Option<Value>> {
+    fetch_json_with_accept_bounded(client, url, "application/vnd.github+json", max_bytes).await
 }
 
-/// 复验本地缓存目录中是否已存在指定版本的完整安装包（非符号链接 + 大小一致 + PE `MZ` 头 + SHA-256 一致）。
+pub async fn check_for(current_version: &str) -> anyhow::Result<Option<Release>> {
+    let client = check_client()?;
+    let mut release =
+        if let Some(latest_json) = fetch_json_bounded(&client, RELEASE_API, 1024 * 1024).await? {
+            let is_android_tag = latest_json["tag_name"]
+                .as_str()
+                .is_some_and(|tag| tag.to_ascii_lowercase().starts_with("android-"));
+            if !is_android_tag && latest_json["draft"] != true && latest_json["prerelease"] != true
+            {
+                Some(Release::parse(&latest_json)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    if release.is_none() {
+        // 若 /releases/latest 命中 Android 独立发行版或返回 404，回落查询发行版列表筛选最新桌面正式版。
+        if let Some(list_json) =
+            fetch_json_bounded(&client, RELEASES_LIST_API, MAX_RELEASE_LIST_BYTES).await?
+        {
+            release = Release::parse_latest_desktop_from_list(&list_json)?;
+        }
+    }
+    let Some(mut release) = release else {
+        return Ok(None);
+    };
+    // 仅在远端 SemVer >= 当前版本且 Release 附带 latest.json 时读取构建号元数据，
+    // 支持 PC 端同版本热修更新，同时不给本地超前开发版增加额外请求。
+    if let Some(manifest_url) = release.manifest_url.clone()
+        && let Ok(current) = Version::parse(current_version)
+        && release.version >= current
+    {
+        match fetch_json_with_accept_bounded(
+            &client,
+            manifest_url.as_str(),
+            "application/json",
+            MAX_MANIFEST_BYTES,
+        )
+        .await
+        {
+            Ok(Some(manifest)) => {
+                release.apply_manifest(&manifest);
+            }
+            Ok(None) => {}
+            Err(error) if release.version == current => {
+                // 同版本号依赖 latest.json 判定是否存在热修 build，拉取失败向上透传避免手动检查静默漏报。
+                return Err(error);
+            }
+            Err(_) => {
+                // 更高 SemVer 升级不因 latest.json 瞬时异常阻断正常更新。
+            }
+        }
+    }
+    Ok(Some(release))
+}
+
+#[allow(dead_code)]
+pub async fn check() -> anyhow::Result<Option<Release>> {
+    check_for(env!("CARGO_PKG_VERSION")).await
+}
+
+/// 复验本地缓存目录中是否已存在指定版本/构建号的完整安装包（非符号链接 + 大小一致 + PE `MZ` 头 + SHA-256 一致）。
 /// 若本地同名文件已损坏或被篡改则自动删除并返回 `None`，避免误启动失效文件。
 pub fn verify_cached_installer(installer: &Installer, directory: &Path) -> Option<PathBuf> {
     let expected = installer.sha256.as_deref()?;
-    let target = directory.join(&installer.name);
+    let target = directory.join(&installer.cache_name);
     let meta = std::fs::symlink_metadata(&target).ok()?;
     if !meta.file_type().is_file() {
         return None;
@@ -297,14 +479,15 @@ pub fn verify_cached_installer(installer: &Installer, directory: &Path) -> Optio
 }
 
 /// 清理 `~/.elves/desktop/updates/` 下的历史安装包与残留临时文件：
-/// - 删除所有 `version <= current_version` 的旧安装包（安装完成后新版启动自动清理）；
-/// - 若指定 `keep_version`，同时删除其他版本安装包，确保目录中最多只保留 1 份最新待装包；
+/// - 删除所有 `(version, build) <= (current_version, current_build)` 的旧安装包（安装完成后新版启动自动清理）；
+/// - 若指定 `keep_target`，同时删除其他版本或构建号的安装包，确保目录中最多只保留 1 份最新待装包；
 /// - 清理残留 `.tmp*` 临时文件（启动清理时直接清理，运行中仅清理超 5 分钟的陈旧临时文件）；
 /// - 若某文件正被退出中的安装向导短暂占用，静默跳过并在下次检查/启动补删。
 pub fn cleanup_obsolete_installers(
     directory: &Path,
     current_version: &Version,
-    keep_version: Option<&Version>,
+    current_build: u64,
+    keep_target: Option<(&Version, u64)>,
     clean_all_temp_files: bool,
 ) -> usize {
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -312,6 +495,7 @@ pub fn cleanup_obsolete_installers(
     };
     let mut removed = 0usize;
     let stale_cutoff = Duration::from_secs(5 * 60);
+    let current_key = (current_version, current_build.max(1));
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
@@ -323,9 +507,10 @@ pub fn cleanup_obsolete_installers(
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if let Some(version) = parse_installer_version(&name) {
-            let obsolete_by_current = version <= *current_version;
-            let obsolete_by_newer = keep_version.is_some_and(|keep| version != *keep);
+        if let Some((version, build)) = parse_installer_version_and_build(&name) {
+            let obsolete_by_current = (&version, build) <= current_key;
+            let obsolete_by_newer = keep_target
+                .is_some_and(|(keep_ver, keep_build)| (&version, build) != (keep_ver, keep_build.max(1)));
             if (obsolete_by_current || obsolete_by_newer) && std::fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
@@ -449,7 +634,7 @@ where
     output.as_file_mut().read_exact(&mut signature)?;
     ensure!(&signature == b"MZ", "下载文件不是 Windows 安装程序");
     output.as_file().sync_all()?;
-    let target = directory.join(&installer.name);
+    let target = directory.join(&installer.cache_name);
     output.persist(&target).map_err(|error| error.error)?;
     Ok(target)
 }
@@ -596,11 +781,12 @@ mod tests {
         let sha = format!("{:x}", Sha256::digest(&body));
         let asset = Installer {
             name: "Elves-0.2.0-windows-x64-setup.exe".into(),
+            cache_name: "Elves-0.2.0-windows-x64-setup.exe".into(),
             url: Url::parse("https://github.com/junxin367/Elves/releases/download/v0.2.0/Elves-0.2.0-windows-x64-setup.exe").unwrap(),
             size: body.len() as u64,
             sha256: Some(sha),
         };
-        let path = directory.path().join(&asset.name);
+        let path = directory.path().join(&asset.cache_name);
         std::fs::write(&path, &body).unwrap();
         assert_eq!(
             verify_cached_installer(&asset, directory.path()).as_deref(),
@@ -633,9 +819,9 @@ mod tests {
             std::fs::write(file, b"MZ-stub").unwrap();
         }
 
-        // 启动清理（当前版本已升级为 0.2.0）：删除 <= 0.2.0 与临时文件，保留 0.3.0 与无关文件
+        // 启动清理（当前版本已升级为 0.2.0 build 1）：删除 <= (0.2.0, 1) 与临时文件，保留 0.3.0 与无关文件
         let current = Version::parse("0.2.0").unwrap();
-        let removed = cleanup_obsolete_installers(directory.path(), &current, None, true);
+        let removed = cleanup_obsolete_installers(directory.path(), &current, 1, None, true);
         assert_eq!(removed, 3);
         assert!(!old_installed.exists());
         assert!(!same_installed.exists());
@@ -643,15 +829,72 @@ mod tests {
         assert!(newer_pending.exists());
         assert!(unrelated.exists());
 
-        // 下载更高版本 0.4.0 后指定 keep=0.4.0：同步删除 0.3.0，只留 0.4.0
+        // 下载更高版本 0.4.0 后指定 keep=(0.4.0, 1)：同步删除 0.3.0，只留 0.4.0
         let newest = directory.path().join("Elves-0.4.0-windows-x64-setup.exe");
         std::fs::write(&newest, b"MZ-stub").unwrap();
         let keep = Version::parse("0.4.0").unwrap();
         let removed_old_pending =
-            cleanup_obsolete_installers(directory.path(), &current, Some(&keep), false);
+            cleanup_obsolete_installers(directory.path(), &current, 1, Some((&keep, 1)), false);
         assert_eq!(removed_old_pending, 1);
         assert!(!newer_pending.exists());
         assert!(newest.exists());
+
+        // 同版本热修清理验证：当前 0.4.0 build 2 启动时清理 build 1 与 build 2，保留 build 3
+        let hotfix_b2 = directory.path().join("Elves-0.4.0-b2-windows-x64-setup.exe");
+        let hotfix_b3 = directory.path().join("Elves-0.4.0-b3-windows-x64-setup.exe");
+        std::fs::write(&hotfix_b2, b"MZ-stub").unwrap();
+        std::fs::write(&hotfix_b3, b"MZ-stub").unwrap();
+        let removed_hotfix =
+            cleanup_obsolete_installers(directory.path(), &keep, 2, None, false);
+        assert_eq!(removed_hotfix, 2);
+        assert!(!newest.exists());
+        assert!(!hotfix_b2.exists());
+        assert!(hotfix_b3.exists());
+    }
+
+    #[test]
+    fn same_version_hotfix_manifest_compares_build_and_enforces_installer_sha256_binding() {
+        let mut parsed = Release::parse(&release()).unwrap();
+        assert_eq!(parsed.build_number, 1);
+        assert!(!parsed.newer_than_build("1.2.0", 1).unwrap());
+
+        // 缺少 installerSha256 或摘要不匹配（发布中途窗口）时拒绝提升 build_number > 1
+        assert!(!parsed.apply_manifest(&json!({
+            "version": "v1.2.0",
+            "buildNumber": 2
+        })));
+        assert_eq!(parsed.build_number, 1);
+        assert!(!parsed.apply_manifest(&json!({
+            "version": "v1.2.0",
+            "buildNumber": 2,
+            "installerSha256": "b".repeat(64)
+        })));
+        assert_eq!(parsed.build_number, 1);
+
+        // 版本与 installerSha256 严格一致时启用 build 2，并切换本地缓存文件名防旧包冲突
+        assert!(parsed.apply_manifest(&json!({
+            "version": "v1.2.0",
+            "buildNumber": 2,
+            "installerSha256": "a".repeat(64)
+        })));
+        assert_eq!(parsed.build_number, 2);
+        assert_eq!(
+            parsed.installer.as_ref().unwrap().cache_name,
+            "Elves-1.2.0-b2-windows-x64-setup.exe"
+        );
+        assert!(parsed.newer_than_build("1.2.0", 1).unwrap());
+        assert!(!parsed.newer_than_build("1.2.0", 2).unwrap());
+        assert!(!parsed.newer_than_build("1.2.0", 3).unwrap());
+        assert!(parsed.newer_than_build("1.1.9", 5).unwrap());
+        assert!(!parsed.newer_than_build("1.2.1", 1).unwrap());
+        assert_eq!(
+            parse_installer_version_and_build("Elves-1.2.0-b2-windows-x64-setup.exe"),
+            Some((Version::parse("1.2.0").unwrap(), 2))
+        );
+        assert_eq!(
+            parse_installer_version_and_build("Elves-1.2.0-windows-x64-setup.exe"),
+            Some((Version::parse("1.2.0").unwrap(), 1))
+        );
     }
 
     #[tokio::test]
@@ -680,6 +923,7 @@ mod tests {
             });
             let asset = Installer {
                 name: "Elves-1.2.0-windows-x64-setup.exe".into(),
+                cache_name: "Elves-1.2.0-windows-x64-setup.exe".into(),
                 url,
                 size: body.len() as u64 + u64::from(failure == "size"),
                 sha256: Some(if failure == "checksum" {

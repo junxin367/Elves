@@ -12,8 +12,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build, for example 0.1.0-alpha.1 or v0.1.0"
+        description: "Release tag to build or update, for example v0.1.3"
         required: true
+      ref:
+        description: "Optional Git ref (branch/commit) for PC same-version hotfix; defaults to tag"
+        required: false
+        default: ""
+      update_notes:
+        description: "Refresh existing Release notes from .github/release-notes/<version>.md"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -28,14 +37,21 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.release-tag.outputs.tag }}
+      build_ref: ${{ steps.release-tag.outputs.build_ref }}
+      build_number: ${{ steps.release-tag.outputs.build_number }}
+      build_commit: ${{ steps.release-tag.outputs.build_commit }}
     steps:
-      - name: Checkout release history
+      - name: Checkout release source
         uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.ref || github.event.release.tag_name || inputs.tag || github.ref_name }}
           fetch-depth: 0
 
-      - name: Resolve release tag
+      - name: Resolve release metadata and validate build number
         id: release-tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
@@ -43,13 +59,50 @@ jobs:
             echo "Release tag is empty" >&2
             exit 1
           fi
-          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          VERSION="${RELEASE_TAG#v}"
+          VERSION="${VERSION#V}"
+          WORKSPACE_VERSION=$(node -e 'const fs=require("fs"); const m=fs.readFileSync("Cargo.toml","utf8").match(/^\s*version\s*=\s*"([^"]+)"/m); if(!m) process.exit(1); process.stdout.write(m[1]);')
+          if [ "$WORKSPACE_VERSION" != "$VERSION" ]; then
+            echo "Cargo.toml 版本 ($WORKSPACE_VERSION) 与目标 Release 标签 ($RELEASE_TAG) 不一致，拒绝发布" >&2
+            exit 1
+          fi
+          BUILD_NUMBER=1
+          if [ -f "apps/elves/build-number.txt" ]; then
+            BUILD_NUMBER=$(tr -d ' \t\r\n' < apps/elves/build-number.txt)
+          fi
+          if ! [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "apps/elves/build-number.txt 必须是正整数（>= 1），实际值：$BUILD_NUMBER" >&2
+            exit 1
+          fi
+          BUILD_COMMIT=$(git rev-parse HEAD)
+          INSTALLER_NAME="Elves-${VERSION}-windows-x64-setup.exe"
 
-      - name: Create release when missing
+          # 同版本热修校验：当目标 Release 已完整发布过 Windows 安装包与 latest.json 时，强制要求 buildNumber 严格递增，
+          # 避免忘记递增 apps/elves/build-number.txt 导致已安装同版本客户端无法自动检测更新；
+          # 若上一次首版构建中途失败尚未生成 latest.json，仍允许以原 buildNumber=1 重试补全。
+          if gh release view "$RELEASE_TAG" --repo "$REPO" --json assets > existing-release.json 2>/dev/null; then
+            HAS_EXISTING_INSTALLER=$(node -e 'const r=JSON.parse(require("fs").readFileSync("existing-release.json","utf8")); process.stdout.write((r.assets||[]).some(a=>a.name===process.argv[1])?"1":"0");' "$INSTALLER_NAME")
+            if [ "$HAS_EXISTING_INSTALLER" = "1" ] && gh release download "$RELEASE_TAG" --repo "$REPO" -p latest.json -O existing-latest.json 2>/dev/null; then
+              EXISTING_BUILD=$(node -e 'try{const m=JSON.parse(require("fs").readFileSync("existing-latest.json","utf8")); const n=Number(m.buildNumber); process.stdout.write(Number.isInteger(n)&&n>=1?String(n):"1");}catch{process.stdout.write("1");}')
+              if [ "$BUILD_NUMBER" -le "$EXISTING_BUILD" ]; then
+                echo "Release $RELEASE_TAG 已完整发布 Windows 安装包（buildNumber=$EXISTING_BUILD）；发布同版本热修请先将 apps/elves/build-number.txt 递增至 > $EXISTING_BUILD（当前 $BUILD_NUMBER）" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "build_ref=$BUILD_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "build_commit=$BUILD_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ steps.release-tag.outputs.tag }}
+          BUILD_COMMIT: ${{ steps.release-tag.outputs.build_commit }}
+          UPDATE_NOTES: ${{ inputs.update_notes }}
         shell: bash
         run: |
           set -euo pipefail
@@ -60,21 +113,26 @@ jobs:
           fi
 
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "Release already exists; preserving maintained notes: $TAG"
-            gh release edit "$TAG" --repo "$REPO" --title "$TAG" "${release_state_args[@]}"
+            if [ "$UPDATE_NOTES" = "true" ]; then
+              node scripts/generate-release-notes.mjs "$TAG" "$REPO" > release-notes.md
+              gh release edit "$TAG" --repo "$REPO" --title "$TAG" --notes-file release-notes.md "${release_state_args[@]}"
+            else
+              echo "Release already exists; preserving maintained notes: $TAG"
+              gh release edit "$TAG" --repo "$REPO" --title "$TAG" "${release_state_args[@]}"
+            fi
           else
             node scripts/generate-release-notes.mjs "$TAG" "$REPO" > release-notes.md
-            gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes-file release-notes.md --target "$GITHUB_SHA" "${release_state_args[@]}"
+            gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes-file release-notes.md --target "$BUILD_COMMIT" "${release_state_args[@]}"
           fi
 
   windows-installer:
     runs-on: windows-latest
     needs: ensure-release
     steps:
-      - name: Checkout release tag
+      - name: Checkout release source
         uses: actions/checkout@v5
         with:
-          ref: ${{ needs.ensure-release.outputs.tag }}
+          ref: ${{ needs.ensure-release.outputs.build_ref }}
 
       - name: Setup Node
         uses: actions/setup-node@v5
@@ -148,6 +206,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.ensure-release.outputs.tag }}
+          BUILD_NUMBER: ${{ needs.ensure-release.outputs.build_number }}
+          BUILD_COMMIT: ${{ needs.ensure-release.outputs.build_commit }}
         shell: bash
         run: |
           set -euo pipefail
@@ -158,6 +218,17 @@ jobs:
           const repo = process.env.REPO;
           const tag = release.tagName || process.env.TAG;
           const version = tag.replace(/^v/i, "");
+          const buildNumber = Number(process.env.BUILD_NUMBER || "1");
+          if (!Number.isInteger(buildNumber) || buildNumber < 1) {
+            throw new Error(`Invalid BUILD_NUMBER: ${process.env.BUILD_NUMBER}`);
+          }
+          const installerName = `Elves-${version}-windows-x64-setup.exe`;
+          const installerAsset = (release.assets || []).find((asset) => asset.name === installerName);
+          const digest = String(installerAsset?.digest || "");
+          const shaMatch = digest.match(/^sha256:([0-9a-fA-F]{64})$/);
+          if (!shaMatch) {
+            throw new Error(`Missing valid sha256 digest on uploaded asset ${installerName}: ${digest}`);
+          }
           const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
           const assets = (release.assets || [])
             .map((asset) => asset.name)
@@ -165,6 +236,9 @@ jobs:
             .map((name) => ({ name, url: `${baseUrl}/${encodeURIComponent(name)}` }));
           const payload = {
             version: `v${version}`,
+            buildNumber,
+            buildCommit: process.env.BUILD_COMMIT || "",
+            installerSha256: shaMatch[1].toLowerCase(),
             url: release.url || `https://github.com/${repo}/releases/tag/${tag}`,
             body: release.body || "",
             assets

@@ -32,7 +32,9 @@ pub struct DesktopUpdateSnapshot {
     pub state_seq: u64,
     pub status: String,
     pub current_version: String,
+    pub current_build: u64,
     pub latest_version: Option<String>,
+    pub latest_build: Option<u64>,
     pub installer_name: Option<String>,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
@@ -46,12 +48,14 @@ pub struct DesktopUpdateSnapshot {
 }
 
 impl DesktopUpdateSnapshot {
-    pub fn initial(current_version: &str) -> Self {
+    pub fn initial(current_version: &str, current_build: u64) -> Self {
         Self {
             state_seq: 0,
             status: "idle".into(),
             current_version: current_version.to_owned(),
+            current_build: current_build.max(1),
             latest_version: None,
+            latest_build: None,
             installer_name: None,
             downloaded_bytes: 0,
             total_bytes: 0,
@@ -80,6 +84,7 @@ impl DesktopUpdateSnapshot {
 struct CoordinatorInner {
     updates_dir: PathBuf,
     current_version: String,
+    current_build: u64,
     snapshot: DesktopUpdateSnapshot,
     release: Option<Release>,
     busy: bool,
@@ -111,15 +116,25 @@ enum ActionPlan {
 
 impl DesktopUpdateCoordinator {
     pub fn new(desktop_data_dir: PathBuf) -> Self {
-        Self::with_version(desktop_data_dir, env!("CARGO_PKG_VERSION"))
+        Self::with_version_and_build(
+            desktop_data_dir,
+            env!("CARGO_PKG_VERSION"),
+            updates::current_build_number(),
+        )
     }
 
-    pub fn with_version(desktop_data_dir: PathBuf, current_version: &str) -> Self {
+    pub fn with_version_and_build(
+        desktop_data_dir: PathBuf,
+        current_version: &str,
+        current_build: u64,
+    ) -> Self {
+        let normalized_build = current_build.max(1);
         Self {
             inner: Mutex::new(CoordinatorInner {
                 updates_dir: desktop_data_dir.join(UPDATES_SUBDIR),
                 current_version: current_version.to_owned(),
-                snapshot: DesktopUpdateSnapshot::initial(current_version),
+                current_build: normalized_build,
+                snapshot: DesktopUpdateSnapshot::initial(current_version, normalized_build),
                 release: None,
                 busy: false,
                 checking_in_flight: false,
@@ -127,6 +142,11 @@ impl DesktopUpdateCoordinator {
                 last_launch_at: None,
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_version(desktop_data_dir: PathBuf, current_version: &str) -> Self {
+        Self::with_version_and_build(desktop_data_dir, current_version, 1)
     }
 
     pub fn snapshot(&self) -> DesktopUpdateSnapshot {
@@ -137,21 +157,21 @@ impl DesktopUpdateCoordinator {
         self.inner.lock().unwrap().updates_dir.clone()
     }
 
-    pub fn current_semver(&self) -> Option<Version> {
-        let current = self.inner.lock().unwrap().current_version.clone();
-        Version::parse(&current).ok()
+    pub fn current_version_and_build(&self) -> Option<(Version, u64)> {
+        let inner = self.inner.lock().unwrap();
+        Some((Version::parse(&inner.current_version).ok()?, inner.current_build))
     }
 
     /// 清理前获取独占占位：若当前已有检查、下载、校验或拉起任务在途，立即返回 `None` 跳过本轮清理，
     /// 避免在 Windows 共享删除语义下误删正在写入的 `.tmp*` 下载临时文件导致 `persist` 失败。
-    fn try_begin_cleanup(&self) -> Option<(PathBuf, Version)> {
+    fn try_begin_cleanup(&self) -> Option<(PathBuf, Version, u64)> {
         let mut inner = self.inner.lock().unwrap();
         if inner.busy {
             return None;
         }
         let current = Version::parse(&inner.current_version).ok()?;
         inner.busy = true;
-        Some((inner.updates_dir.clone(), current))
+        Some((inner.updates_dir.clone(), current, inner.current_build))
     }
 
     fn finish_cleanup(&self) {
@@ -196,13 +216,15 @@ impl DesktopUpdateCoordinator {
         match outcome {
             Ok(Some((release, has_valid_cache))) => {
                 let version_str = release.version.to_string();
+                let release_build = release.build_number.max(1);
+                let version_label = updates::format_version_with_build(&version_str, release_build);
                 let Some(installer) = release.installer.clone() else {
                     if effective_manual {
                         if inner.snapshot.status == "checking" {
                             inner.snapshot.status = "idle".into();
                         }
                         inner.snapshot.set_error_notice(format!(
-                            "发现新版本 v{version_str}，但该发行版暂未提供 Windows 安装包"
+                            "发现新版本 v{version_label}，但该发行版暂未提供 Windows 安装包"
                         ));
                     } else if inner.snapshot.status == "checking" {
                         inner.snapshot.status = "idle".into();
@@ -216,7 +238,7 @@ impl DesktopUpdateCoordinator {
                             inner.snapshot.status = "idle".into();
                         }
                         inner.snapshot.set_error_notice(format!(
-                            "发现新版本 v{version_str}，但缺少可校验的 SHA-256 摘要，请前往 GitHub 手动下载"
+                            "发现新版本 v{version_label}，但缺少可校验的 SHA-256 摘要，请前往 GitHub 手动下载"
                         ));
                     } else if inner.snapshot.status == "checking" {
                         inner.snapshot.status = "idle".into();
@@ -227,6 +249,7 @@ impl DesktopUpdateCoordinator {
 
                 inner.release = Some(release);
                 inner.snapshot.latest_version = Some(version_str);
+                inner.snapshot.latest_build = Some(release_build);
                 inner.snapshot.installer_name = Some(installer.name.clone());
                 inner.snapshot.total_bytes = installer.size;
                 inner.snapshot.bytes_per_second = 0;
@@ -247,6 +270,7 @@ impl DesktopUpdateCoordinator {
                 inner.release = None;
                 inner.snapshot.status = "idle".into();
                 inner.snapshot.latest_version = None;
+                inner.snapshot.latest_build = None;
                 inner.snapshot.installer_name = None;
                 inner.snapshot.downloaded_bytes = 0;
                 inner.snapshot.total_bytes = 0;
@@ -440,9 +464,9 @@ pub fn spawn_background_tasks(
         if is_exiting() {
             return;
         }
-        if let Some((dir, current)) = coordinator.try_begin_cleanup() {
+        if let Some((dir, current, current_build)) = coordinator.try_begin_cleanup() {
             let _ = tokio::task::spawn_blocking(move || {
-                updates::cleanup_obsolete_installers(&dir, &current, None, true)
+                updates::cleanup_obsolete_installers(&dir, &current, current_build, None, true)
             })
             .await;
             coordinator.finish_cleanup();
@@ -466,9 +490,9 @@ pub fn spawn_background_tasks(
             if is_exiting() {
                 break;
             }
-            if let Some((dir, current)) = coordinator.try_begin_cleanup() {
+            if let Some((dir, current, current_build)) = coordinator.try_begin_cleanup() {
                 let _ = tokio::task::spawn_blocking(move || {
-                    updates::cleanup_obsolete_installers(&dir, &current, None, false)
+                    updates::cleanup_obsolete_installers(&dir, &current, current_build, None, false)
                 })
                 .await;
                 coordinator.finish_cleanup();
@@ -498,12 +522,13 @@ pub async fn run_check(
     }
 
     let current_str = before.current_version.clone();
+    let current_build = before.current_build;
     let updates_dir = coordinator.updates_dir();
     let outcome: anyhow::Result<Option<(Release, bool)>> = async {
-        let Some(release) = updates::check().await? else {
+        let Some(release) = updates::check_for(&current_str).await? else {
             return Ok(None);
         };
-        if !release.newer_than(&current_str)? {
+        if !release.newer_than_build(&current_str, current_build)? {
             return Ok(None);
         }
         let has_valid_cache = if let Some(installer) = release.installer.clone() {
@@ -631,12 +656,19 @@ async fn execute_download_and_launch(
         }
     };
 
-    // 下载更高版本校验落盘成功后，立即清理同目录中更旧的待装包，保证本地最多只保留最新 1 份。
-    if let Some(current) = coordinator.current_semver() {
+    // 下载更高版本或同版本热修校验落盘成功后，立即清理同目录中更旧的待装包，保证本地最多只保留最新 1 份。
+    if let Some((current, current_build)) = coordinator.current_version_and_build() {
         let dir = updates_dir.clone();
-        let keep = release.version.clone();
+        let keep_ver = release.version.clone();
+        let keep_build = release.build_number.max(1);
         let _ = tokio::task::spawn_blocking(move || {
-            updates::cleanup_obsolete_installers(&dir, &current, Some(&keep), false)
+            updates::cleanup_obsolete_installers(
+                &dir,
+                &current,
+                current_build,
+                Some((&keep_ver, keep_build)),
+                false,
+            )
         })
         .await;
     }
@@ -665,11 +697,13 @@ mod tests {
     use super::*;
     use url::Url;
 
-    fn sample_release(version: &str, with_sha: bool) -> Release {
+    fn sample_release_with_build(version: &str, build_number: u64, with_sha: bool) -> Release {
         let parsed = Version::parse(version).unwrap();
         let name = format!("Elves-{parsed}-windows-x64-setup.exe");
+        let cache_name = updates::installer_cache_name(&parsed, build_number);
         Release {
             version: parsed,
+            build_number: build_number.max(1),
             page: Url::parse(&format!(
                 "https://github.com/junxin367/Elves/releases/tag/v{version}"
             ))
@@ -680,10 +714,16 @@ mod tests {
                 ))
                 .unwrap(),
                 name,
+                cache_name,
                 size: 4096,
                 sha256: with_sha.then(|| "a".repeat(64)),
             }),
+            manifest_url: None,
         }
+    }
+
+    fn sample_release(version: &str, with_sha: bool) -> Release {
+        sample_release_with_build(version, 1, with_sha)
     }
 
     #[test]
@@ -775,5 +815,25 @@ mod tests {
         assert_eq!(failed.status, "idle");
         assert!(failed.notice_is_error);
         assert!(failed.notice_message.as_deref().unwrap().contains("检查更新失败"));
+    }
+
+    #[test]
+    fn coordinator_exposes_same_version_hotfix_build_numbers() {
+        let temp = tempfile::tempdir().unwrap();
+        let coord = DesktopUpdateCoordinator::with_version_and_build(
+            temp.path().to_path_buf(),
+            "0.1.3",
+            1,
+        );
+        assert!(coord.try_begin_check(false).is_ok());
+        let avail = coord.finish_check_result(
+            false,
+            Ok(Some((sample_release_with_build("0.1.3", 2, true), false))),
+        );
+        assert_eq!(avail.status, "available");
+        assert_eq!(avail.current_version, "0.1.3");
+        assert_eq!(avail.current_build, 1);
+        assert_eq!(avail.latest_version.as_deref(), Some("0.1.3"));
+        assert_eq!(avail.latest_build, Some(2));
     }
 }

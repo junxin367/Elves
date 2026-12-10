@@ -50,9 +50,38 @@ export function shouldShowDesktopUpdateButton(snapshot) {
   return status === "error" && Boolean(snapshot.visibleOnError);
 }
 
+function normalizeVersionNumber(version) {
+  return version ? String(version).trim().replace(/^v/i, "") : "";
+}
+
+export function isSameVersionPatchUpdate(snapshot) {
+  const currentVer = normalizeVersionNumber(snapshot?.currentVersion);
+  const latestVer = normalizeVersionNumber(snapshot?.latestVersion);
+  if (!currentVer || !latestVer || currentVer !== latestVer) return false;
+  const currentBuild = Math.max(1, Math.trunc(Number(snapshot?.currentBuild) || 1));
+  const latestBuild = Math.trunc(Number(snapshot?.latestBuild) || 1);
+  return latestBuild > currentBuild;
+}
+
+export function formatDesktopUpdateVersionLabel(version, build) {
+  const normalized = normalizeVersionNumber(version);
+  if (!normalized) return "新版本";
+  const buildNum = Math.trunc(Number(build) || 1);
+  return buildNum > 1 ? `v${normalized} (build ${buildNum})` : `v${normalized}`;
+}
+
+export function formatDesktopUpdateBadge(snapshot) {
+  // 用户要求支持 PC 端同版本热修更新：同版本号补丁在 36px 按钮顶部微胶囊（max-width: 46px）展示「补丁」，
+  // 既避免超宽截断，又避免用户看到与当前版本相同的版本号误以为更新死循环。
+  if (isSameVersionPatchUpdate(snapshot)) return "补丁";
+  return normalizeVersionNumber(snapshot?.latestVersion);
+}
+
 export function formatDownloadProgressDetail(snapshot) {
   const pct = Math.max(0, Math.min(99, Math.round(Number(snapshot?.progressPercent) || 0)));
-  const ver = snapshot?.latestVersion ? `v${snapshot.latestVersion}` : "新版本";
+  const ver = snapshot?.latestVersion
+    ? formatDesktopUpdateVersionLabel(snapshot.latestVersion, snapshot.latestBuild)
+    : "新版本";
   const parts = [];
   if (Number(snapshot?.totalBytes) > 0) {
     parts.push(`${formatBytesCompact(snapshot.downloadedBytes)} / ${formatBytesCompact(snapshot.totalBytes)}`);
@@ -66,17 +95,24 @@ export function formatDownloadProgressDetail(snapshot) {
 
 export function formatDesktopUpdateTooltip(snapshot) {
   const status = String(snapshot?.status || "idle");
-  const ver = snapshot?.latestVersion ? `v${snapshot.latestVersion}` : "新版本";
+  const ver = snapshot?.latestVersion
+    ? formatDesktopUpdateVersionLabel(snapshot.latestVersion, snapshot.latestBuild)
+    : "新版本";
+  const patch = isSameVersionPatchUpdate(snapshot);
   const size = Number(snapshot?.totalBytes) > 0 ? ` (${formatBytesCompact(snapshot.totalBytes)})` : "";
   switch (status) {
     case "available":
-      return `发现新版本 ${ver}${size} · 点击下载更新`;
+      return patch
+        ? `发现补丁更新 ${ver}${size} · 点击下载更新`
+        : `发现新版本 ${ver}${size} · 点击下载更新`;
     case "downloading":
       return formatDownloadProgressDetail(snapshot);
     case "verifying":
       return `正在校验 ${ver} 安装包完整性…`;
     case "ready":
-      return `${ver} 安装包已下载 · 点击直接安装`;
+      return patch
+        ? `${ver} 补丁安装包已下载 · 点击直接安装`
+        : `${ver} 安装包已下载 · 点击直接安装`;
     case "launching":
       return `正在打开 ${ver} 安装程序…`;
     case "error":
@@ -87,7 +123,7 @@ export function formatDesktopUpdateTooltip(snapshot) {
       return "正在检查新版本…";
     default:
       return snapshot?.currentVersion
-        ? `Elves v${snapshot.currentVersion}（已是最新）`
+        ? `Elves ${formatDesktopUpdateVersionLabel(snapshot.currentVersion, snapshot.currentBuild)}（已是最新）`
         : "检查更新";
   }
 }
@@ -261,7 +297,7 @@ export function mountDesktopUpdateControl({
     ringArc.style.strokeDashoffset = computeRingDashOffset(pct).toFixed(2);
     // 下载中在 20px 圆环中心显示 0~99 两位数字；100% 校验态由 CSS 平滑切为绿色满环 + 勾选避免三位数拥挤。
     pctNode.textContent = String(Math.min(99, pct));
-    badgeNode.textContent = snapshot.latestVersion ? String(snapshot.latestVersion).replace(/^v/i, "") : "";
+    badgeNode.textContent = formatDesktopUpdateBadge(snapshot);
 
     const tip = formatDesktopUpdateTooltip(snapshot);
     buttonNode.setAttribute("aria-label", tip);

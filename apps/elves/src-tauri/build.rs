@@ -1,4 +1,5 @@
 fn main() {
+    emit_desktop_build_number();
     #[cfg(windows)]
     {
         generate_bundled_tools_meta();
@@ -27,6 +28,23 @@ fn main() {
             ]));
         tauri_build::try_build(attributes).expect("failed to build Elves");
     }
+}
+
+/// 编译期读取桌面端同版本构建号（`apps/elves/build-number.txt`，正整数 >= 1），
+/// 通过 `ELVES_DESKTOP_BUILD_NUMBER` 注入程序供自动更新按 `(version, build)` 判定同版本热修及关于页展示。
+fn emit_desktop_build_number() {
+    use std::path::Path;
+
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let build_number_path = Path::new(&manifest_dir).join("../build-number.txt");
+    println!("cargo:rerun-if-changed=../build-number.txt");
+    let raw = std::fs::read_to_string(&build_number_path).expect("read apps/elves/build-number.txt");
+    let parsed: u64 = raw
+        .trim()
+        .parse()
+        .expect("apps/elves/build-number.txt 必须是正整数（>= 1）");
+    assert!(parsed >= 1, "apps/elves/build-number.txt 必须 >= 1");
+    println!("cargo:rustc-env=ELVES_DESKTOP_BUILD_NUMBER={parsed}");
 }
 
 /// 编译期预校验内嵌固定工具（rg.exe / node_repl.exe）与 `tool-manifest.json` 摘要并输出预计算清单哈希，
