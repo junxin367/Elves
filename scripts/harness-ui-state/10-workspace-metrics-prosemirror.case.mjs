@@ -701,6 +701,64 @@ test("累计金额暂时算不出时沿用上次金额，回退或本次已有�
     .billing.sessionTotalCostUsd, null, "整会话总量不完整时不沿用");
 });
 
+test("后端瞬态读库失败标记 requestTimingUnavailable 时保留同轮速度与平均速度，新轮/回退/确认空计时不沿用", async () => {
+  const h = composerMetricsHarness(), c = h.context;
+  const base = c.normalizeComposerMetrics(h.value({
+    source: "antigravity-acp",
+    turnId: "agy-t1",
+    steps: 4,
+    turnTokens: 200_000,
+    totalTokens: 5_000_000,
+    timedRequests: 4,
+    timedOutputTokens: 1_200,
+    requestDurationMs: 20_000,
+    avgFirstTokenMs: 1_500,
+    avgTokensPerSecond: 87.4,
+    avgSpeedTurns: 12,
+  }));
+  assert.equal(base.tokensPerSecond, 60);
+  assert.equal(base.avgTokensPerSecond, 87.4);
+
+  const unavailableRaw = h.value({
+    source: "antigravity-acp",
+    turnId: "agy-t1",
+    steps: 4,
+    turnTokens: 200_000,
+    totalTokens: 5_000_000,
+    timedRequests: null,
+    timedOutputTokens: null,
+    requestDurationMs: null,
+    tokensPerSecond: null,
+    avgFirstTokenMs: null,
+    avgTokensPerSecond: null,
+    avgSpeedTurns: null,
+    requestTimingUnavailable: true,
+  });
+  const kept = c.normalizeComposerMetrics(unavailableRaw, base);
+  assert.equal(kept.tokensPerSecond, 60, "同轮瞬态不可用保留上次确认速度");
+  assert.equal(kept.requestDurationMs, 20_000);
+  assert.equal(kept.avgFirstTokenMs, 1_500);
+  assert.equal(kept.avgTokensPerSecond, 87.4, "同轮完整快照保留平均速度");
+  assert.equal(kept.avgSpeedTurns, 12);
+  assert.equal("requestTimingUnavailable" in kept, false, "瞬态标记不写入持久化快照");
+
+  const nextTurn = c.normalizeComposerMetrics({ ...unavailableRaw, turnId: "agy-t2", totalTokens: 5_200_000 }, base);
+  assert.equal(nextTurn.tokensPerSecond, null, "新轮次绝不借用上一轮速度");
+  assert.equal(nextTurn.avgTokensPerSecond, null, "跨轮瞬态不可用不借用上一轮快照");
+
+  const rewound = c.normalizeComposerMetrics({ ...unavailableRaw, steps: 3 }, base);
+  assert.equal(rewound.tokensPerSecond, null, "步数下降说明发生回退，不沿用旧速度");
+  assert.equal(rewound.avgTokensPerSecond, null);
+
+  const incomplete = c.normalizeComposerMetrics({ ...unavailableRaw, totalIncomplete: true, totalTokens: null }, base);
+  assert.equal(incomplete.tokensPerSecond, 60, "本轮步数未退仍可保留当前轮速度");
+  assert.equal(incomplete.avgTokensPerSecond, null, "整会话不完整时不沿用平均速度");
+
+  const confirmedEmpty = c.normalizeComposerMetrics({ ...unavailableRaw, requestTimingUnavailable: false }, base);
+  assert.equal(confirmedEmpty.tokensPerSecond, null, "无瞬态标记说明已确认空计时，必须清空速度");
+  assert.equal(confirmedEmpty.avgTokensPerSecond, null);
+});
+
 
 test("Token hover 按当前轮次单行展示实测字段，未返回字段整项隐藏", async () => {
   const h = composerMetricsHarness(), c = h.context;

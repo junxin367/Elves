@@ -20,7 +20,6 @@ const MAX_SESSION_WITNESSES: usize = 4096;
 struct PairedSnapshot {
     paired: PairedStepMap,
     ineligible: HashSet<u64>,
-    truncated: bool,
 }
 
 pub(super) struct TurnWitnessGroup {
@@ -37,6 +36,13 @@ pub(super) struct SessionWitnesses {
 pub(super) struct SessionRequestTiming {
     pub current: RequestTotals,
     pub session_avg: SessionSpeedAverage,
+}
+
+/// 区分“成功读库并完成结算（含确认 0 步配对）”与“瞬态读库失败/一致性放弃/超时”，
+/// 使上层与前端仅在确认无计时时清零速度，遇到瞬态不可用时保留当前轮已有快照不闪隐。
+pub(super) enum TimingRead {
+    Ok(SessionRequestTiming),
+    Unavailable,
 }
 
 impl SessionRequestTiming {
@@ -473,8 +479,9 @@ fn aggregate_session_timing(
         if is_current {
             current = turn_totals;
         }
-        // 若冷扫描触发 32 MiB 截断，跳过非当前轮仍含未解决步的“半轮”，防止残缺轮污染均值。
-        if !group.exclude_from_avg && (is_current || !snapshot.truncated || !has_unresolved) {
+        // 跳过非当前轮仍含未解决步的“半轮”（如 32 MiB 冷扫描截断或原生记录缺失），防止残缺历史轮污染均值；
+        // 已确认不合资格的重试/错误步不计入 has_unresolved，当前轮允许按已结算步即时更新。
+        if !group.exclude_from_avg && (is_current || !has_unresolved) {
             session_avg.add_turn(turn_totals);
         }
     }
@@ -499,12 +506,15 @@ pub(super) async fn read_session_for_config(
     root: &Path,
     id: &str,
     session: &SessionWitnesses,
-) -> Option<SessionRequestTiming> {
+) -> TimingRead {
     #[cfg(not(windows))]
     let _ = config;
     let all_witnesses = flatten_session_witnesses(session);
     if all_witnesses.is_empty() {
-        return None;
+        return TimingRead::Ok(SessionRequestTiming {
+            current: RequestTotals::default(),
+            session_avg: SessionSpeedAverage::default(),
+        });
     }
     let root_owned = root.to_path_buf();
     let id_owned = id.to_owned();
@@ -514,7 +524,7 @@ pub(super) async fn read_session_for_config(
         #[cfg(windows)]
         WslActive(DbState),
     }
-    let dispatch = tokio::task::spawn_blocking(move || {
+    let Ok(dispatch) = tokio::task::spawn_blocking(move || {
         let Some(state) = db_path(&root_owned, &id_owned) else {
             return Dispatch::Done(None);
         };
@@ -531,23 +541,31 @@ pub(super) async fn read_session_for_config(
         ))
     })
     .await
-    .ok()?;
+    else {
+        return TimingRead::Unavailable;
+    };
     let snapshot = match dispatch {
-        Dispatch::Done(snapshot) => snapshot?,
+        Dispatch::Done(Some(snapshot)) => snapshot,
+        Dispatch::Done(None) => return TimingRead::Unavailable,
         #[cfg(windows)]
         Dispatch::WslActive(state) => {
             if config.is_local() {
-                return None;
+                return TimingRead::Unavailable;
             }
             let current_steps: HashSet<u64> = session
                 .current_turn_index
                 .and_then(|idx| session.turns.get(idx))
                 .map(|g| g.witnesses.iter().map(|w| w.step).collect())
                 .unwrap_or_default();
-            read_wsl_paired(config, state, id, &all_witnesses, &current_steps).await?
+            let Some(snapshot) =
+                read_wsl_paired(config, state, id, &all_witnesses, &current_steps).await
+            else {
+                return TimingRead::Unavailable;
+            };
+            snapshot
         }
     };
-    Some(aggregate_session_timing(session, &snapshot))
+    TimingRead::Ok(aggregate_session_timing(session, &snapshot))
 }
 
 #[cfg(any(windows, test))]
@@ -633,13 +651,8 @@ fn parse_wsl_timing_paired(
             }
         }
     }
-    let truncated = parsed.get("truncated").and_then(Value::as_bool).unwrap_or(false);
     Some((
-        PairedSnapshot {
-            paired,
-            ineligible,
-            truncated,
-        },
+        PairedSnapshot { paired, ineligible },
         step_hints,
         step_fps,
     ))
@@ -700,6 +713,7 @@ async fn read_wsl_paired(
     // 仅对已解析且不属于当前轮的历史步发送 steps 指纹做轻量核验，
     // 跳过重解码历史 gen_metadata 大 BLOB，避免长会话活跃轮询超过 4 秒超时。
     let mut cached_fps: BTreeMap<String, String> = BTreeMap::new();
+    let mut cached_ineligible: Vec<u64> = Vec::new();
     let mut hints: Vec<i64> = Vec::new();
     if let Some(entry) = &prev_entry {
         let prev_by_step: HashMap<u64, Witness> =
@@ -709,13 +723,16 @@ async fn read_wsl_paired(
             if current_turn_steps.contains(&w.step) {
                 continue;
             }
-            let resolved = entry.snapshot.paired.contains_key(&w.step)
-                || entry.snapshot.ineligible.contains(&w.step);
+            let is_ineligible = entry.snapshot.ineligible.contains(&w.step);
+            let resolved = entry.snapshot.paired.contains_key(&w.step) || is_ineligible;
             if resolved
                 && prev_by_step.get(&w.step) == Some(w)
                 && let Some(fp) = entry.step_fps.get(&w.step)
             {
                 cached_fps.insert(w.step.to_string(), fp.clone());
+                if is_ineligible {
+                    cached_ineligible.push(w.step);
+                }
                 reused_candidates.insert(w.step);
             }
         }
@@ -739,6 +756,7 @@ async fn read_wsl_paired(
             .collect::<Vec<_>>(),
         "hints": hints,
         "cached_fps": cached_fps,
+        "cached_ineligible": cached_ineligible,
     }))
     .ok()?;
 
@@ -873,7 +891,13 @@ fn read_paired_with_state(
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
-    db.busy_timeout(Duration::ZERO).ok()?;
+    // 本机活跃 WAL 只读快照允许短暂等待 100ms 跨过 agy 检查点表头锁；非 WAL 维持 0ms 避免阻塞写方。
+    db.busy_timeout(if state.wal {
+        Duration::from_millis(100)
+    } else {
+        Duration::ZERO
+    })
+    .ok()?;
     // WAL 快照不挡写方提交。回滚日志不持跨查询的事务：每次取出一块数据即释放语句，再解码或拿缓存锁。
     let tx = if state.wal {
         Some(db.unchecked_transaction().ok()?)
@@ -895,7 +919,10 @@ fn read_paired_with_state(
     let wanted: BTreeMap<_, _> = witnesses.iter().map(|w| (w.step, w)).collect();
     let mut keys = BTreeMap::new();
     {
-        let mut stmt = conn.prepare("SELECT metadata FROM steps WHERE idx=?1 AND step_type=15 AND status=3 AND length(metadata)<=65536").ok()?;
+        // agy 会对超出活跃窗口的早期步骤执行滑动归档，把 steps.status 从 3（DONE）改写为 5（CLEARED）
+        // 但仍保留完整 metadata 与 gen_metadata；witnesses 已在转录层按 status=="DONE" 过滤错误步，
+        // 纳入归档态 5 避免长会话早期有效轮次从平均速度持续漏算，同时继续排除取消（6）与错误（7）。
+        let mut stmt = conn.prepare("SELECT metadata FROM steps WHERE idx=?1 AND step_type=15 AND status IN (3, 5) AND length(metadata)<=65536").ok()?;
         for (&idx, w) in &wanted {
             use rusqlite::OptionalExtension;
             let Some(bytes) = stmt
@@ -982,7 +1009,6 @@ fn read_paired_with_state(
         }
     }
     // 其余只查实际 gen.step_indices；冷读有界，不能用数组位置或下一步的开始时间补缺。
-    let mut truncated = false;
     if paired.len() + ineligible.len() < keys.len() {
         let mut stmt = conn.prepare("SELECT idx FROM gen_metadata WHERE length(data)<=8388608 ORDER BY idx DESC LIMIT 8192").ok()?;
         let indexes = stmt
@@ -1005,7 +1031,6 @@ fn read_paired_with_state(
             };
             bytes += data.len();
             if bytes > 32 * 1024 * 1024 {
-                truncated = true;
                 break;
             }
             if let Some(hit) = paired_generation(&data, &keys) {
@@ -1056,7 +1081,6 @@ fn read_paired_with_state(
     Some(PairedSnapshot {
         paired: result,
         ineligible: ineligible_steps,
-        truncated,
     })
 }
 
@@ -1305,7 +1329,6 @@ mod tests {
                 (13, (500, 1_000_000, 100_000)),
             ]),
             ineligible: HashSet::new(),
-            truncated: false,
         };
         let mut metrics = json!({});
         aggregate_session_timing(&session, &paired_snap).apply(&mut metrics);
@@ -1313,20 +1336,33 @@ mod tests {
         assert_eq!(metrics["avgTokensPerSecond"], 70.0);
         assert_eq!(metrics["avgSpeedTurns"], 2);
 
-        // 冷扫描触发 32 MiB 截断且历史轮存在未解决步（半轮）时，跳过该残缺历史轮，仅纳入完整轮。
+        // 历史轮存在未解决步（既非 paired 也非 ineligible，例如截断或记录缺失）时，跳过该残缺半轮；
+        // 但若缺失步已被确认为 ineligible（重试/错误步），仍用该轮其余有效步参与均值。
         let half_turn_snap = PairedSnapshot {
             paired: BTreeMap::from([
                 (6, (100, 1_000_000, 200_000)),
                 (11, (40, 1_000_000, 300_000)),
             ]),
             ineligible: HashSet::new(),
-            truncated: true,
         };
         let mut trunc_metrics = json!({});
         aggregate_session_timing(&session, &half_turn_snap).apply(&mut trunc_metrics);
         assert_eq!(trunc_metrics["tokensPerSecond"], 40.0);
         assert_eq!(trunc_metrics["avgTokensPerSecond"], 40.0);
         assert_eq!(trunc_metrics["avgSpeedTurns"], 1);
+
+        let inelig_turn_snap = PairedSnapshot {
+            paired: BTreeMap::from([
+                (6, (100, 1_000_000, 200_000)),
+                (11, (40, 1_000_000, 300_000)),
+            ]),
+            ineligible: HashSet::from([7]),
+        };
+        let mut inelig_metrics = json!({});
+        aggregate_session_timing(&session, &inelig_turn_snap).apply(&mut inelig_metrics);
+        assert_eq!(inelig_metrics["tokensPerSecond"], 40.0);
+        assert_eq!(inelig_metrics["avgTokensPerSecond"], 70.0);
+        assert_eq!(inelig_metrics["avgSpeedTurns"], 2);
 
         // 单轮有效时同样输出平均速度
         let single_turns = vec![json!({"id": "agy-local-turn-10"})];
@@ -1368,6 +1404,116 @@ mod tests {
         assert_eq!(wsl_metrics["tokensPerSecond"], 40.0);
         assert_eq!(wsl_metrics["avgTokensPerSecond"], 70.0);
         assert_eq!(wsl_metrics["avgSpeedTurns"], 2);
+    }
+
+    #[test]
+    fn read_paired_accepts_cleared_status_5_and_rejects_canceled_and_error_statuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let product = dir.path().join("antigravity-cli");
+        let logs = product.join("brain/archived/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript_full.jsonl"), "{}\n").unwrap();
+        std::fs::create_dir_all(product.join("conversations")).unwrap();
+        let db = Connection::open(product.join("conversations/archived.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE trajectory_meta(cascade_id TEXT); INSERT INTO trajectory_meta VALUES('archived');
+             CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type,status,metadata BLOB);
+             CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);",
+        )
+        .unwrap();
+        let insert = |idx: u32, status: i64, out: u64, sec: i64| {
+            let usage = Usage {
+                output: Some(out),
+                message: format!("m-{idx}"),
+                response: format!("r-{idx}"),
+            };
+            let step = Step {
+                created: Some(Time { seconds: sec, nanos: 0 }),
+                finished: Some(Time { seconds: sec + 1, nanos: 0 }),
+                execution: "exec".into(),
+                usage: Some(usage.clone()),
+            };
+            let generation = Generation {
+                indices: vec![idx],
+                execution: "exec".into(),
+                chat: Some(Chat {
+                    usage: Some(usage),
+                    first: Some(Time { seconds: 0, nanos: 200_000_000 }),
+                    stream: Some(Time { seconds: 0, nanos: 800_000_000 }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            db.execute(
+                "INSERT INTO steps VALUES(?1,15,?2,?3)",
+                rusqlite::params![idx, status, step.encode_to_vec()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO gen_metadata VALUES(?1,?2)",
+                rusqlite::params![idx, generation.encode_to_vec()],
+            )
+            .unwrap();
+        };
+        // status=5（滑动归档 CLEARED）与 status=3（DONE）均应配对；status=6（取消）与 status=7（错误）保持排除。
+        insert(1, 5, 100, 100);
+        insert(2, 3, 200, 200);
+        insert(3, 6, 300, 300);
+        insert(4, 7, 400, 400);
+        let w = [
+            Witness { step: 1, output: 100, at: 100_000 },
+            Witness { step: 2, output: 200, at: 200_000 },
+            Witness { step: 3, output: 300, at: 300_000 },
+            Witness { step: 4, output: 400, at: 400_000 },
+        ];
+        let mut metrics = json!({});
+        read(dir.path(), "archived", &w).unwrap().apply(&mut metrics);
+        assert_eq!(metrics["timedRequests"], 2);
+        assert_eq!(metrics["timedOutputTokens"], 300);
+        assert_eq!(metrics["tokensPerSecond"], 150.0);
+    }
+
+    #[tokio::test]
+    async fn read_session_distinguishes_transient_unavailable_from_confirmed_empty_timing() {
+        let dir = tempfile::tempdir().unwrap();
+        let product = dir.path().join("antigravity-cli");
+        let logs = product.join("brain/empty-check/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript_full.jsonl"), "{}\n").unwrap();
+        std::fs::create_dir_all(product.join("conversations")).unwrap();
+        let db_file = product.join("conversations/empty-check.db");
+        {
+            let db = Connection::open(&db_file).unwrap();
+            db.execute_batch(
+                "CREATE TABLE trajectory_meta(cascade_id TEXT); INSERT INTO trajectory_meta VALUES('empty-check');
+                 CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type,status,metadata BLOB);
+                 CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);",
+            )
+            .unwrap();
+        }
+        let session = SessionWitnesses {
+            turns: vec![TurnWitnessGroup {
+                witnesses: vec![Witness {
+                    step: 1,
+                    output: 100,
+                    at: 100_000,
+                }],
+                exclude_from_avg: false,
+            }],
+            current_turn_index: Some(0),
+        };
+        let cfg = super::super::EnvConfig::default();
+        // 成功打开库但未匹配到任何有效计时 -> TimingRead::Ok(current.is_empty())
+        match read_session_for_config(&cfg, dir.path(), "empty-check", &session).await {
+            TimingRead::Ok(t) => assert!(t.current.is_empty() && t.session_avg.average().is_none()),
+            TimingRead::Unavailable => panic!("成功读库但 0 步配对应返回 Ok(empty)"),
+        }
+        // 仅存在残缺 -wal 无 -shm（切换瞬间）-> TimingRead::Unavailable
+        std::fs::write(db_file.with_extension("db-wal"), []).unwrap();
+        assert!(matches!(
+            read_session_for_config(&cfg, dir.path(), "empty-check", &session).await,
+            TimingRead::Unavailable
+        ));
     }
 
     #[test]

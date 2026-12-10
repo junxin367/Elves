@@ -277,10 +277,10 @@ pub(super) fn sqlite_discovery_uri(path: &Path, immutable: bool) -> anyhow::Resu
     };
     #[cfg(not(windows))]
     let normalized = raw.to_owned();
-    let mut encoded = String::with_capacity(normalized.len() + 36);
-    if normalized.starts_with("//") {
-        encoded.push_str("file:");
-    } else if normalized.starts_with('/') {
+    let mut encoded = String::with_capacity(normalized.len() + 38);
+    // SQLite URI 解析器仅接受空 authority 或 `localhost`：Windows UNC（`//host/share/...`）与 POSIX 绝对路径（`/...`）
+    // 均须前置 `file://`（使 UNC 生成四斜杠 `file:////host/share/...`），若对 UNC 只拼 `file:` 会触发 `invalid uri authority`。
+    if normalized.starts_with('/') {
         encoded.push_str("file://");
     } else {
         encoded.push_str("file:///");

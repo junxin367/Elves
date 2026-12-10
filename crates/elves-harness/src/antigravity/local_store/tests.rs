@@ -1632,6 +1632,67 @@ fn discover_local_sessions_parses_workspace_uris_timestamps_and_missing_table() 
     );
 }
 
+#[test]
+fn sqlite_discovery_uri_encodes_windows_unc_with_empty_authority() {
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            sqlite_discovery_uri(
+                Path::new(r"\\wsl.localhost\wsl-cc-us\home\junes\.gemini\antigravity-cli\conversations\a.db"),
+                true,
+            )
+            .unwrap(),
+            "file:////wsl.localhost/wsl-cc-us/home/junes/.gemini/antigravity-cli/conversations/a.db?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            sqlite_discovery_uri(
+                Path::new(r"\\?\UNC\wsl.localhost\wsl-cc-us\home\junes\.gemini\a.db"),
+                false,
+            )
+            .unwrap(),
+            "file:////wsl.localhost/wsl-cc-us/home/junes/.gemini/a.db?mode=ro"
+        );
+        assert_eq!(
+            sqlite_discovery_uri(Path::new(r"\\?\C:\Users\junes\.gemini\a.db"), true).unwrap(),
+            "file:///C:/Users/junes/.gemini/a.db?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            sqlite_discovery_uri(
+                Path::new(r"\\wsl.localhost\wsl-cc-us\home\junes\100% #1?a b\c.db"),
+                true,
+            )
+            .unwrap(),
+            "file:////wsl.localhost/wsl-cc-us/home/junes/100%25 %231%3Fa b/c.db?mode=ro&immutable=1"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            sqlite_discovery_uri(Path::new("/home/junes/.gemini/a.db"), true).unwrap(),
+            "file:///home/junes/.gemini/a.db?mode=ro&immutable=1"
+        );
+    }
+    // 实库打开含 %、# 与空格的本机临时路径，确认转义后的 URI 可被 rusqlite 正常只读打开。
+    let dir = tempfile::tempdir().unwrap();
+    let special = dir.path().join("100% #1 space");
+    std::fs::create_dir_all(&special).unwrap();
+    let db_path = special.join("test.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES(42);").unwrap();
+    }
+    let uri = sqlite_discovery_uri(&db_path, true).unwrap();
+    let ro = rusqlite::Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    let val: i64 = ro.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(val, 42);
+}
+
 fn write_summary_db(dir: &Path, rows: &[(&str, &str, i64, &str, &str)]) {
     // 行：(会话 ID, 标题, 步数, 最后修改时间, app_data_dir)
     std::fs::create_dir_all(dir).unwrap();

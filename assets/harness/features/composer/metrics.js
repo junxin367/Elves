@@ -90,6 +90,37 @@ export function normalizeComposerMetrics(value, previous = null) {
   result.avgTokensPerSecond = avgSpeedTurns != null && composerMetricsNumber(value.avgTokensPerSecond)
     && value.avgTokensPerSecond > 0 ? value.avgTokensPerSecond : null;
   result.avgSpeedTurns = result.avgTokensPerSecond != null ? avgSpeedTurns : null;
+  // 后端瞬态读库失败（如 WAL/SHM 切换瞬间、跨提交放弃或 WSL 探针超时）不等于“已确认无计时”：
+  // 仅当后端显式标记 requestTimingUnavailable、同来源同轮次且未发生步数/用量回退时，沿用上次已确认的速度与耗时，
+  // 避免速度在瞬态波动期闪隐；新轮次、回退或后端已确认空计时（无该标记）均不沿用。
+  if (value.requestTimingUnavailable === true && previous?.source === result.source
+      && result.turnId && previous.turnId === result.turnId) {
+    const noTurnRewind = (result.steps == null || previous.steps == null || result.steps >= previous.steps)
+      && (result.turnTokens == null || previous.turnTokens == null || result.turnTokens >= previous.turnTokens)
+      && (result.totalTokens == null || previous.totalTokens == null || result.totalTokens >= previous.totalTokens);
+    if (noTurnRewind) {
+      if (result.tokensPerSecond == null && composerMetricsNumber(previous.tokensPerSecond)
+          && previous.requestDurationMs > 0 && previous.timedRequests > 0 && previous.timedOutputTokens != null) {
+        result.tokensPerSecond = previous.tokensPerSecond;
+        result.requestDurationMs = previous.requestDurationMs;
+        result.timedRequests = previous.timedRequests;
+        result.timedOutputTokens = previous.timedOutputTokens;
+        if (composerMetricsNumber(previous.avgFirstTokenMs)) result.avgFirstTokenMs = previous.avgFirstTokenMs;
+        if (isCodex && previous.requestTimingSource) {
+          result.requestTimingSource = previous.requestTimingSource;
+          if (previous.requestTimingVersion === 3) result.requestTimingVersion = 3;
+        }
+      }
+      if (result.avgTokensPerSecond == null && result.totalIncomplete !== true
+          && composerMetricsNumber(previous.avgTokensPerSecond) && previous.avgTokensPerSecond > 0
+          && Number.isSafeInteger(previous.avgSpeedTurns) && previous.avgSpeedTurns > 0
+          && Number.isSafeInteger(result.totalTokens) && Number.isSafeInteger(previous.totalTokens)
+          && result.totalTokens >= previous.totalTokens) {
+        result.avgTokensPerSecond = previous.avgTokensPerSecond;
+        result.avgSpeedTurns = previous.avgSpeedTurns;
+      }
+    }
+  }
   result.cacheHitRate = composerMetricsNumber(value.cacheHitRate) && value.cacheHitRate <= 1 ? value.cacheHitRate : null;
   result.billing = normalizeComposerBilling(value.billing);
   // 整会话累计 Token 未知或不完整时，禁止保留孤立的整会话累计费用。

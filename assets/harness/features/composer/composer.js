@@ -240,10 +240,11 @@ export function syncComposerMetrics(metricsNode = null) {
       const advanced = !!value && (!previous || previous.turnId !== value.turnId
         || value.steps !== previous.steps || value.turnTokens !== previous.turnTokens
         || value.totalTokens !== previous.totalTokens);
-      // 原生用量可以先于请求计时入库。每个用量信号最多再补读一次，不按输出字符或轮询时钟更新速度。
+      // 原生用量可以先于请求计时入库，或单次读库因 WAL 切换瞬态不可用；每个用量信号最多再补读一次，不按输出字符或轮询时钟更新速度。
+      const timingUnavailable = result.metrics?.requestTimingUnavailable === true;
       if (active && context.source !== "claude-native" && state.usageSignalAt > 0
           && state.requestTimingRetry !== state.usageSignalAt && value?.turnId === latestTurnId
-          && value.steps > (value.timedRequests || 0)) {
+          && (value.steps > (value.timedRequests || 0) || timingUnavailable)) {
         state.requestTimingRetry = state.usageSignalAt;
         state.refreshAt = Date.now() + 300;
       }
@@ -252,6 +253,7 @@ export function syncComposerMetrics(metricsNode = null) {
         const waitingUsageFlush = state.usageSignalAt > 0 && Date.now() - state.usageSignalAt < 150 && !advanced;
         const settled = !!value && value.turnId === latestTurnId
           && typeof value.steps === "number" && composerMetricsHasTurn(value) && !waitingUsageFlush
+          && !timingUnavailable
           && (context.source === "claude-native" || value.steps <= (value.timedRequests || 0));
         if (settled) {
           state.settleTurnId = ""; state.settleDelays = [];

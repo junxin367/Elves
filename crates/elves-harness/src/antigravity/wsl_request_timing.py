@@ -334,6 +334,13 @@ def main():
             if isinstance(k, str) and k.isdigit() and isinstance(v, str) and len(v) == 16:
                 cached_fps[int(k)] = v
 
+    raw_cached_ineligible = req.get("cached_ineligible")
+    cached_ineligible = set()
+    if isinstance(raw_cached_ineligible, list):
+        for s in raw_cached_ineligible[:4096]:
+            if isinstance(s, int) and not isinstance(s, bool) and s >= 0:
+                cached_ineligible.add(s)
+
     home = os.path.expanduser("~")
     gemini_root = os.path.realpath(os.path.join(home, ".gemini"))
     state = inspect_db(gemini_root, product, cid)
@@ -345,8 +352,9 @@ def main():
     con = None
     try:
         con = sqlite3.connect(uri, uri=True, timeout=0.0, isolation_level=None)
+        # 活跃 WAL 只读快照允许短暂等待 100ms 跨过 agy 检查点表头锁，避免瞬时 SQLITE_BUSY 误闪隐速度；非 WAL 维持 0ms 不阻塞。
+        con.execute("PRAGMA busy_timeout = 100" if wal else "PRAGMA busy_timeout = 0")
         con.execute("PRAGMA query_only = ON")
-        con.execute("PRAGMA busy_timeout = 0")
         if wal:
             con.execute("BEGIN DEFERRED")
         ver_row = con.execute("PRAGMA data_version").fetchone()
@@ -362,8 +370,10 @@ def main():
         seen_resp = set()
         fingerprints = {}
         for idx, (w_out, w_at) in sorted(wanted.items()):
+            # agy 会对超出活跃窗口的早期步骤做滑动归档（status 3 -> 5），metadata 与 gen_metadata 均完整保留；
+            # witnesses 已在转录层过滤为 DONE，此处纳入 status IN (3, 5) 避免长会话历史轮持续漏算，仍排除取消(6)/错误(7)。
             row = con.execute(
-                "SELECT metadata FROM steps WHERE idx=? AND step_type=15 AND status=3 AND length(metadata)<=65536",
+                "SELECT metadata FROM steps WHERE idx=? AND step_type=15 AND status IN (3, 5) AND length(metadata)<=65536",
                 (idx,),
             ).fetchone()
             if not row or not isinstance(row[0], (bytes, bytearray)):
@@ -392,9 +402,12 @@ def main():
             # 历史已解析步的 steps 元数据指纹未变化时直接复用上次 gen_metadata 结论，
             # 避免每 2 秒用 Python 重解码全部历史大 BLOB 引发 4 秒超时。
             if cached_fps.get(idx) == fp:
-                if u_resp in seen_resp:
-                    fail()
-                seen_resp.add(u_resp)
+                # 与 Rust 侧 read_paired_with_state 保持一致：仅对已配对（paired）复用步检查 response 唯一性，
+                # 跳过历史已确认不合资格（ineligible）的重试/错误步，避免冷热轮询判重口径不一致。
+                if idx not in cached_ineligible:
+                    if u_resp in seen_resp:
+                        fail()
+                    seen_resp.add(u_resp)
                 reused_steps.append(idx)
                 continue
             keys[idx] = (execution, u_msg, u_resp, w_out)

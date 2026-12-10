@@ -1820,21 +1820,29 @@ impl Antigravity {
                     s,
                     side_fork_guard,
                 );
-                if !session.turns.is_empty()
-                    && let Some(timing) = super::request_timing::read_session_for_config(
+                if !session.turns.is_empty() {
+                    match super::request_timing::read_session_for_config(
                         &c.config,
                         &root,
                         &c.native_id,
                         &session,
                     )
                     .await
-                {
-                    // 大转录首次补扫尚未完整覆盖有效分支（!s.complete）时，只应用本轮速度，
-                    // 避免将局部尾部 8 MiB 轮次冒充全会话平均速度。
-                    if s.complete {
-                        timing.apply(&mut metrics);
-                    } else {
-                        timing.apply_current_only(&mut metrics);
+                    {
+                        super::request_timing::TimingRead::Ok(timing) => {
+                            // 大转录首次补扫尚未完整覆盖有效分支（!s.complete）时，只应用本轮速度，
+                            // 避免将局部尾部 8 MiB 轮次冒充全会话平均速度。
+                            if s.complete {
+                                timing.apply(&mut metrics);
+                            } else {
+                                timing.apply_current_only(&mut metrics);
+                            }
+                        }
+                        super::request_timing::TimingRead::Unavailable => {
+                            // 读库瞬态不可用（如 WAL/SHM 切换瞬间、跨提交重试或 WSL 探针超时）不等于“已确认无计时”，
+                            // 标记后交由前端在同轮未回退前提下保留上次已确认速度，避免速度瞬间闪隐。
+                            metrics["requestTimingUnavailable"] = json!(true);
+                        }
                     }
                 }
             }

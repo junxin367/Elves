@@ -963,8 +963,10 @@ export function createSessionAuxController({
             && ((sameTurnAsPrevious && normalized.totalIncomplete)
               || !composerMetricsHasTurn(stateRef.value) || composerMetricsHasTurn(normalized))) {
           stateRef.value = normalized;
-          const timingKey = `${normalized.turnId}:${normalized.steps}`;
-          if (ctx.source !== "claude-native" && normalized.turnId === latestId && normalized.steps > (normalized.timedRequests || 0)
+          const timingUnavailable = result.metrics?.requestTimingUnavailable === true;
+          const timingKey = `${normalized.turnId}:${normalized.steps}:${timingUnavailable ? "u" : "ok"}`;
+          if (ctx.source !== "claude-native" && normalized.turnId === latestId
+              && (normalized.steps > (normalized.timedRequests || 0) || timingUnavailable)
               && stateRef.timingRetryKey !== timingKey) {
             stateRef.timingRetryKey = timingKey;
             stateRef.timingRetry = true;
