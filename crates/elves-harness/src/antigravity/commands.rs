@@ -1331,6 +1331,7 @@ impl Antigravity {
             conv.goal = Value::Null;
             conv.supports_native_goal = None;
             conv.supports_native_fork = None;
+            conv.supports_native_fork_history = None;
             conv.supports_native_side = None;
             conv.compaction_model_restore = None;
             conv.history_loaded = true;

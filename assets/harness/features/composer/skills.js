@@ -169,7 +169,11 @@ function syncSkillRecordCapabilities(record, { syncFromComposer = false } = {}) 
     // Antigravity 原生能力按当前会话/项目工作区保留在 skillCatalogs 中，不写入同实例共享的 modelDefaults，避免跨项目串味；
     // 其中 `fork`/`side` 为实例级 ACP `initialize` 能力，`goal` 按当前 `(instanceId, cwd)` 同步到所有非临时 AGY 面板（含主会话与持久侧边）。
     const forkChanged = typeof syncAntigravityForkCapability === "function"
-      && syncAntigravityForkCapability(record.instanceId, record.nativeCapabilities.fork) === true;
+      && syncAntigravityForkCapability(
+        record.instanceId,
+        record.nativeCapabilities.fork,
+        record.nativeCapabilities.forkHistory
+      ) === true;
     const sideChanged = typeof syncAntigravitySideCapability === "function"
       && syncAntigravitySideCapability(record.instanceId, record.nativeCapabilities.side) === true;
     const goalChanged = typeof syncAntigravityGoalCapability === "function"

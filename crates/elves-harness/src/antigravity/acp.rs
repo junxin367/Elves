@@ -1658,10 +1658,38 @@ impl AcpClient {
         if let Some(append) = system_prompt_append.map(str::trim).filter(|s| !s.is_empty()) {
             // 官方 agy acp 1.5.25+ 仅在连接级 session/fork、session/resume、session/load 接受此扩展字段，
             // 且不落盘到 conversations/<id>.db；因此侧边会话每次创建与恢复都必须透传，维持任务边界约束。
-            params["_meta"] = json!({
-                "antigravity": {
-                    "systemPrompt": {
-                        "append": append,
+            let meta = params
+                .as_object_mut()
+                .expect("ACP params must be object")
+                .entry("_meta")
+                .or_insert_with(|| json!({}));
+            if !meta.is_object() {
+                *meta = json!({});
+            }
+            meta["antigravity"] = json!({
+                "systemPrompt": {
+                    "append": append,
+                }
+            });
+        }
+    }
+
+    fn attach_fork_point(params: &mut Value, fork_message_id: Option<&str>) {
+        if let Some(message_id) = fork_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+            // 官方 agy acp 1.5.28+ 在 session/fork 支持 `_meta.jetbrains.air.fork.messageId`（step-<N>），
+            // 在包含该消息的轮次之后截断并分叉出独立新会话（不回滚工作区文件）。
+            let meta = params
+                .as_object_mut()
+                .expect("ACP params must be object")
+                .entry("_meta")
+                .or_insert_with(|| json!({}));
+            if !meta.is_object() {
+                *meta = json!({});
+            }
+            meta["jetbrains"] = json!({
+                "air": {
+                    "fork": {
+                        "messageId": message_id,
                     }
                 }
             });
@@ -1700,7 +1728,7 @@ impl AcpClient {
             .await
     }
 
-    /// 标准 ACP `session/fork`：从源会话当前最新进度创建独立新会话（原会话与工作区文件不变）。
+    /// 标准 ACP `session/fork`：从源会话当前最新进度（或 `1.5.28+` 指定历史轮次 `fork_message_id`）创建独立新会话（原会话与工作区文件不变）。
     /// 该请求会实际创建原生会话并落盘：写入后发生超时（504）或断连（503）必须标记 `outcome_unknown = true`，
     /// 防止可靠回执误判为“未发送失败”并放行前端重复创建分支；明确的 JSON-RPC 拒绝与写前失败保持 `outcome_unknown = false`。
     pub(crate) async fn session_fork(
@@ -1708,6 +1736,7 @@ impl AcpClient {
         session_id: &str,
         cwd: &str,
         system_prompt_append: Option<&str>,
+        fork_message_id: Option<&str>,
     ) -> anyhow::Result<Value> {
         let mut params = json!({
             "sessionId": session_id,
@@ -1715,6 +1744,7 @@ impl AcpClient {
             "mcpServers": [],
         });
         Self::attach_system_prompt_append(&mut params, system_prompt_append);
+        Self::attach_fork_point(&mut params, fork_message_id);
         let result = self
             .request_with_timeout("session/fork", params, Some(RPC_TIMEOUT))
             .await;

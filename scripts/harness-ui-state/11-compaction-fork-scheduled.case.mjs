@@ -714,7 +714,7 @@ test("AGY 主会话按 ACP session/fork 能力开放分支，受运行/压缩/�
     sourceSection("function forkAvailable(", "function validForkResult(")
   ].join("\n"), c);
 
-  // 1) 未宣告 fork 能力时不开放；收到同实例探测结果后同步启用且保持 forkHistory=false
+  // 1) 未宣告 fork 能力时不开放；收到同实例探测结果后同步启用（1.5.27 保持 forkHistory=false，1.5.28 同步开放 forkHistory=true）
   assert.equal(c.threadForkAllowed(), false);
   assert.equal(c.threadForkHistoryAllowed(), false);
   assert.equal(c.syncAntigravityForkCapability("antigravity:wsl:other", true), false, "跨实例探测结果不得串改当前实例");
@@ -722,7 +722,11 @@ test("AGY 主会话按 ACP session/fork 能力开放分支，受运行/压缩/�
   assert.equal(c.syncAntigravityForkCapability("antigravity:local", true), true);
   assert.equal(c.threadForkAllowed(), true);
   assert.equal(c.forkAvailable(), true);
-  assert.equal(c.threadForkHistoryAllowed(), false, "AGY 始终禁止较早历史轮次分支");
+  assert.equal(c.threadForkHistoryAllowed(), false, "旧版未声明 forkHistory 时禁止较早历史轮次分支");
+  assert.equal(c.syncAntigravityForkCapability("antigravity:local", true, true), true);
+  assert.equal(c.threadForkHistoryAllowed(), true, "1.5.28+ 声明 forkHistory=true 后应同步开放历史轮次分支");
+  assert.equal(c.syncAntigravityForkCapability("antigravity:local", true, false), true);
+  assert.equal(c.threadForkHistoryAllowed(), false, "降级声明 forkHistory=false 后应收回历史轮次分支");
 
   // 2) AGY 运行中、被动唤醒、压缩中、存在审批或存在进行中轮次时，forkAvailable 必须返回 false
   mainPane.state.thread = { ...mainPane.state.thread, status: { type: "active" } };

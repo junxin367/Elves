@@ -2618,6 +2618,10 @@ async fn antigravity_settings(
             // （即使本机残留旧 app_storage.json 也不再白拉起后台 TUI）。
             let allow_post_catalog_probe = allow_account_probe && !catalog_unauthenticated;
             let force_account_reprobe = force_reload && !catalog_unauthenticated;
+            let agy_cli_supports_1_5_28 = matches!(
+                version_tuple,
+                Some(Ok(ver)) if ver >= crate::antigravity::AGY_1_5_28_MIN_VERSION
+            );
             response["connection"] = api_config::connection_view(
                 state,
                 instance,
@@ -2628,6 +2632,7 @@ async fn antigravity_settings(
                 false,
                 allow_post_catalog_probe,
                 force_account_reprobe,
+                agy_cli_supports_1_5_28,
             )
             .await;
         }
@@ -2836,14 +2841,32 @@ async fn settings_inner(
         if !can_configure_desktop_api {
             return Err(ApiError::new(403, "账号登录仅限 Elves 本机客户端使用"));
         }
+        let confirm_onboarding = match payload.get("confirmOnboarding") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(ApiError::new(400, "confirmOnboarding 参数无效")),
+        };
         return api_config::launch_instance_login(
             state,
             &target,
             &environment,
             instance,
+            confirm_onboarding,
             &authorization,
         )
         .await;
+    }
+    if operation == "logout" {
+        if section != "general" {
+            return Err(ApiError::new(400, "退出登录仅在会话实例常规页支持"));
+        }
+        if !can_configure_desktop_api {
+            return Err(ApiError::new(403, "退出登录仅限 Elves 本机客户端使用"));
+        }
+        if !target.installed {
+            return Err(ApiError::new(409, "当前实例尚未安装"));
+        }
+        return api_config::logout_instance_account(state, &target, &authorization).await;
     }
     if target.backend == "antigravity" {
         let upgrade_result = match operation {
@@ -3479,6 +3502,7 @@ async fn settings_inner(
                 adapter_read_only,
                 allow_account_probe,
                 force_reload,
+                false,
             )
             .await,
         )

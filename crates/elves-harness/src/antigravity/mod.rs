@@ -25,6 +25,8 @@ mod quota_tui;
 mod rewind_tui;
 mod runtime_reclaim;
 pub use rewind_tui::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
+pub(crate) use projection::AGY_1_5_28_MIN_VERSION;
+pub(crate) use rewind_tui::{instance_display_label, onboarding_display_command};
 mod sides;
 pub(crate) use sides::strip_side_boundary_prefix;
 mod steering;
@@ -61,7 +63,7 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 //  v9 补齐外部本地转录用户消息附带图片元数据的记录与编辑保留校验，
 //  v10 补齐托管轮次 collabAgentToolCall 子智能体身份与状态从本地转录回填）。
 // v12 重新投影原生后台计时器、进度与子代理唤醒，区分父轮收尾与后台等待。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 13;
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 14;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -342,6 +344,11 @@ struct CachedCatalog {
 }
 
 impl CachedCatalog {
+    fn supports_fork_history(&self) -> bool {
+        self.supports_session_fork
+            && projection::agent_info_supports_1_5_28(&self.agent_info).unwrap_or(false)
+    }
+
     fn to_persisted(&self, inst_id: &str) -> Option<crate::model_catalog_cache::PersistedModelCatalog> {
         self.models["data"]
             .as_array()
@@ -881,6 +888,8 @@ pub(crate) struct Antigravity {
     skills_refresh_inflight: std::sync::Mutex<HashSet<(String, String)>>,
     /// 按实例记录 `agy acp` `initialize` 实测是否宣告 `sessionCapabilities.fork`，用于会话视图快速回填。
     fork_support: Mutex<HashMap<String, bool>>,
+    /// 按实例记录 `agy acp` `initialize` 实测是否支持历史按轮分叉（`sessionCapabilities.fork` 且 `agy >= 1.5.28`）。
+    fork_history_support: Mutex<HashMap<String, bool>>,
     /// 按实例记录 `agy acp` `initialize` 实测是否同时宣告 `sessionCapabilities.fork` 与 `_meta.antigravity.systemPrompt.append`。
     side_support: Mutex<HashMap<String, bool>>,
     /// 侧边会话多端/多标签页面查看租约跟踪（90s 超时，防止用户查看期间被回收或退订）。
@@ -1128,6 +1137,7 @@ impl Antigravity {
             pending_local_quota_scans: std::sync::Mutex::new(HashSet::new()),
             skills_refresh_inflight: std::sync::Mutex::new(HashSet::new()),
             fork_support: Mutex::new(HashMap::new()),
+            fork_history_support: Mutex::new(HashMap::new()),
             side_support: Mutex::new(HashMap::new()),
             side_presence: std::sync::Mutex::new(sides::SidePresenceTracker::default()),
             discoveries: Mutex::new(HashMap::new()),
@@ -1509,12 +1519,14 @@ impl Antigravity {
             .retain(|(instance, _), _| instance != instance_id);
         self.auth_failure_cooldowns.lock().await.remove(instance_id);
         self.fork_support.lock().await.remove(instance_id);
+        self.fork_history_support.lock().await.remove(instance_id);
         self.side_support.lock().await.remove(instance_id);
         {
             let mut saved = self.saved.lock().await;
             for conv in saved.conversations.values_mut() {
                 if !conv.deleted && conv.config.instance_id() == instance_id {
                     conv.supports_native_fork = None;
+                    conv.supports_native_fork_history = None;
                     conv.supports_native_side = None;
                 }
             }
@@ -1523,6 +1535,7 @@ impl Antigravity {
             let mut cache = self.quota_usage_cache.lock().await;
             if let Some(entry) = cache.get_mut(instance_id) {
                 entry.cli_usage_unsupported = false;
+                entry.cli_login_status_unsupported = false;
             }
         }
     }
@@ -2384,6 +2397,7 @@ impl Antigravity {
         let has_waiting = !req_list.is_empty();
         let catalog_goal_support = self.cached_goal_support(&c.config, &c.cwd).await;
         let catalog_fork_support = self.cached_fork_support(&c.config).await;
+        let catalog_fork_history_support = self.cached_fork_history_support(&c.config).await;
         let catalog_side_support = self.cached_side_support(&c.config).await;
         let mut thread = c.view_with_capabilities(
             has_waiting,
@@ -2391,6 +2405,7 @@ impl Antigravity {
             self.configured_context_window(&c.config.instance_id()),
             catalog_goal_support,
             catalog_fork_support,
+            catalog_fork_history_support,
             catalog_side_support,
         );
         // OPT-003：仅当该会话存在存活且连接活跃（is_live）的 ACP 运行时时向前端透出已知的 supportsSteering 能力，

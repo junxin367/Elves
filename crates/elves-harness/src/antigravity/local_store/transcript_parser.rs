@@ -374,7 +374,7 @@ pub(super) fn parse_transcript_rows(
                 } else {
                     "completed"
                 };
-                turns.push(json!({
+                let mut turn = json!({
                     "id": format!("agy-local-turn-{step_index}"),
                     "status": initial_turn_status,
                     "createdAt": ts_ms,
@@ -383,7 +383,11 @@ pub(super) fn parse_transcript_rows(
                     "turnCompletedAtMs": ts_ms,
                     "_nativeRequestTimestamps": true,
                     "items": [user_item],
-                }));
+                });
+                if let Some(real_step) = entry["step_index"].as_u64() {
+                    turn["_agyForkMessageId"] = json!(format!("step-{real_step}"));
+                }
+                turns.push(turn);
             }
             "CHECKPOINT" => {
                 pending_tool_batch = None;
@@ -488,6 +492,11 @@ pub(super) fn parse_transcript_rows(
                     usage_complete = false;
                 }
                 let turn = turns.last_mut().unwrap();
+                // agy 1.5.28+ 按轮次 `session/fork` 使用 `step-<step_index>` 定位轮次终点，
+                // 仅写入真实原生 `step_index`（绝不拿物理行号伪造）。
+                if let Some(real_step) = entry["step_index"].as_u64() {
+                    turn["_agyForkMessageId"] = json!(format!("step-{real_step}"));
+                }
                 // agy 1.5.22 起被取消/中断的 PLANNER_RESPONSE 会直接写入转录；
                 // 还原为 `interrupted`，若后续同轮出现正常 `DONE` 的 PLANNER_RESPONSE 再恢复为 `completed`。
                 if planner_canceled {

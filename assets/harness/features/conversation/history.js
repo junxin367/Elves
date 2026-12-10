@@ -746,6 +746,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       if (initialSelection && latest.backend === "antigravity" && latest.viewKind !== "subagent"
           && (typeof latest.nativeCapabilities?.goal !== "boolean"
             || typeof latest.nativeCapabilities?.fork !== "boolean"
+            || typeof latest.nativeCapabilities?.forkHistory !== "boolean"
             || typeof latest.nativeCapabilities?.side !== "boolean")) {
         ensureAntigravityCommandCatalog?.();
       }

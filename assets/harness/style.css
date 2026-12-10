@@ -1817,8 +1817,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .confirmation-close>.ui-icon{width:15px;height:15px}
 .confirmation-dialog h2{font-size:1.07143rem;font-weight:600;line-height:1.35;margin:0;color:var(--text)}
 .confirmation-content p{line-height:1.55;font-size:var(--control-font-size-md,.92857rem);margin:6px 0 0;color:var(--muted);word-break:break-word}
-/* 用户要求在远程确认具体实例和完整项目目录；保留换行，长路径不能被截断或撑出弹窗。 */
-.project-trust-confirmation p{white-space:pre-line;overflow-wrap:anywhere}
+/* 用户要求在远程确认具体实例和完整项目目录，以及 Antigravity 登录前首次引导确认弹窗保留清晰分段换行，长路径不能被截断或撑出弹窗。 */
+.project-trust-confirmation p,.agy-onboarding-confirmation p{white-space:pre-line;overflow-wrap:anywhere}
 .confirmation-content{display:flex;align-items:flex-start;gap:14px;padding-right:26px}
 /* 遵循 DESIGN.md 第 12.1 / 56.1 条：语义图标柔底徽章与居中由独立 36×36px 槽位容器承载，内部 .ui-icon 仅设 18px 图形规格。 */
 .confirmation-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 36px;width:36px;height:36px;border-radius:10px;background:color-mix(in srgb,var(--info,var(--accent-solid,#2563eb)) 11%,transparent);border:1px solid color-mix(in srgb,var(--info,var(--accent-solid,#2563eb)) 22%,transparent);color:var(--info,var(--accent-text,var(--text)))}

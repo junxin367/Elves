@@ -153,7 +153,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
   const syncNativeCapabilities = nativeCaps => {
     if (context.backend !== "antigravity" || !nativeCaps) return false;
     const forkSynced = typeof syncAntigravityForkCapability === "function"
-      && syncAntigravityForkCapability(context.instanceId, nativeCaps.fork) === true;
+      && syncAntigravityForkCapability(context.instanceId, nativeCaps.fork, nativeCaps.forkHistory) === true;
     const sideSynced = typeof syncAntigravitySideCapability === "function"
       && syncAntigravitySideCapability(context.instanceId, nativeCaps.side) === true;
     return forkSynced || sideSynced;

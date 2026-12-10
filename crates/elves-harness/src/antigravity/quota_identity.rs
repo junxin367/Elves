@@ -57,8 +57,9 @@ fn strip_ansi_sequences(raw: &str) -> String {
     out
 }
 
-/// 用户要求（2026-12-10）：从 `agy acp --login` 终端登录输出中直接提取 `Logged in as <email>.` 邮箱
-/// （同时兼容官方 `OAuth: authenticated successfully as <email>` 日志行），避免登录成功后仍要额外拉起后台 TUI 补邮箱。
+/// 从 `agy acp --login`、`agy login` 或 `agy login --status` 输出中提取账号邮箱
+/// （支持 `Logged in as <email>.`、`Signed in as <email> (Google OAuth).` 及 `OAuth: authenticated successfully as <email>`），
+/// 避免登录后或 `agy >= 1.5.28` 邮箱核验时额外拉起后台 TUI。
 /// 约束：只解析匹配到的邮箱地址并复用 `email()` 严格校验，绝不接受或保存 URL / 授权码等敏感内容。
 pub(crate) fn extract_terminal_login_email(text: &str) -> Option<String> {
     const STRIP_PUNCT: &[char] = &[
@@ -76,13 +77,14 @@ pub(crate) fn extract_terminal_login_email(text: &str) -> Option<String> {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        let needle = "logged in as ";
-        if let Some(pos) = lower.rfind(needle) {
-            let rest = trimmed[pos + needle.len()..].trim_start();
-            if let Some(token) = rest.split_whitespace().next() {
-                let candidate = token.trim_matches(STRIP_PUNCT);
-                if let Some(hit) = email(candidate) {
-                    found = Some(hit);
+        for needle in ["logged in as ", "signed in as "] {
+            if let Some(pos) = lower.rfind(needle) {
+                let rest = trimmed[pos + needle.len()..].trim_start();
+                if let Some(token) = rest.split_whitespace().next() {
+                    let candidate = token.trim_matches(STRIP_PUNCT);
+                    if let Some(hit) = email(candidate) {
+                        found = Some(hit);
+                    }
                 }
             }
         }

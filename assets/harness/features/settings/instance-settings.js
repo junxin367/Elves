@@ -183,11 +183,11 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (loginWatchTimer != null) { clearTimeout(loginWatchTimer); loginWatchTimer = null; }
   };
   const getLoginOp = (id = selected) => loginOpByInstance.get(id)
-    || { phase: "idle", command: "", attempts: 0, emailWatchExhausted: false };
+    || { phase: "idle", command: "", onboarding: false, attempts: 0, emailWatchExhausted: false };
   const setLoginOp = (id, next) => {
     if (!id) return;
     if (!next || (next.phase === "idle" && !next.emailWatchExhausted)) loginOpByInstance.delete(id);
-    else loginOpByInstance.set(id, { emailWatchExhausted: false, ...next });
+    else loginOpByInstance.set(id, { onboarding: false, emailWatchExhausted: false, ...next });
   };
   const isConnectionConfigured = conn => Boolean(
     conn && (
@@ -219,6 +219,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (!id || !rec?.connection) return;
     const conn = rec.connection;
     const current = getLoginOp(id);
+    if (current.phase === "logging_out" || current.phase === "confirming_logout") return;
     const emailPending = isAntigravityEmailPending(rec);
     if (resetExhausted && current.emailWatchExhausted) {
       setLoginOp(id, { ...current, emailWatchExhausted: false });
@@ -511,17 +512,162 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     });
   }
 
-  async function startInstanceLogin() {
+  async function startInstanceLogin({ confirmOnboarding = false } = {}) {
     if (name !== "general" || !alive() || !record || !selected) return;
     const id = selected;
     const currentLogin = getLoginOp(id);
-    if (currentLogin.phase === "launching" || saving || resettingMemories || detecting) return;
+    if (currentLogin.phase === "launching" || currentLogin.phase === "confirming"
+      || currentLogin.phase === "logging_out" || currentLogin.phase === "confirming_logout"
+      || saving || resettingMemories || detecting) return;
     if (record.connection?.canLogin !== true || session?.capabilities?.desktopInstanceApiSettings !== true) return;
     const runtimeOp = getRuntimeOp(id);
     if (runtimeOp.phase === "checking" || runtimeOp.phase === "upgrading" || runtimeOp.phase === "installing") return;
     closePopup();
     clearLoginWatchTimer();
-    setLoginOp(id, { phase: "launching", command: "", attempts: 0 });
+    setLoginOp(id, { phase: "launching", command: "", onboarding: false, attempts: 0 });
+    message = "";
+    renderIdentity();
+    sync();
+    try {
+      const payload = {
+        instanceId: id,
+        section: "general",
+        operation: "login",
+      };
+      if (confirmOnboarding) payload.confirmOnboarding = true;
+      const result = await api("/api/settings/instance", payload);
+      if (!result || result.ok === false) {
+        throw new Error(result?.message || "无法打开终端登录窗口");
+      }
+      // 用户要求（2026-12-10）：会话实例触发登录时先判断是否需要首次引导；
+      // Antigravity 未完成 CLI 首次引导时由服务端返回 onboardingRequired: true，前端复用统一确认弹窗说明原因，
+      // 仅提供「打开终端完成登录与引导」与「取消」（不提供跳过引导的入口），用户确认后再拉起纯 agy 并开启自动刷新轮询。
+      if (!confirmOnboarding && result.onboardingRequired === true) {
+        const instanceLabel = typeof result.instanceLabel === "string" && result.instanceLabel.trim()
+          ? result.instanceLabel.trim()
+          : (currentInstance()?.label || id);
+        const manualCommand = typeof result.command === "string" ? result.command.trim() : "";
+        if (!alive() || selected !== id) {
+          setLoginOp(id, { phase: "idle" });
+          return;
+        }
+        setLoginOp(id, { phase: "confirming", command: manualCommand, onboarding: true, attempts: 0 });
+        renderIdentity();
+        sync();
+        const dialogMessage = [
+          `当前 Antigravity 实例（${instanceLabel}）尚未完成 CLI 首次引导，直接跳过引导会导致后续编辑消息等功能受阻。`,
+          "点击下方按钮将在终端启动 agy，请按界面提示依次完成登录与首次引导；完成后输入 /exit 或关闭窗口，Elves 将自动刷新登录状态。",
+        ].join("\n");
+        const confirmed = await confirmAction(
+          "需要先完成 Antigravity 首次引导",
+          dialogMessage,
+          "打开终端完成登录与引导",
+          false,
+          "agy-onboarding-confirmation"
+        );
+        if (getLoginOp(id).phase === "confirming") {
+          setLoginOp(id, { phase: "idle" });
+        }
+        if (!alive() || selected !== id) return;
+        const latestRuntimeOp = getRuntimeOp(id);
+        const canContinueOnboardingLogin = confirmed
+          && Boolean(record)
+          && record.connection?.canLogin === true
+          && session?.capabilities?.desktopInstanceApiSettings === true
+          && !saving && !resettingMemories && !detecting
+          && latestRuntimeOp.phase !== "checking"
+          && latestRuntimeOp.phase !== "upgrading"
+          && latestRuntimeOp.phase !== "installing";
+        if (!canContinueOnboardingLogin) {
+          reconcileLoginOp(id, record);
+          renderIdentity();
+          sync();
+          return;
+        }
+        await startInstanceLogin({ confirmOnboarding: true });
+        return;
+      }
+      if (result.launched === false) {
+        throw new Error(result.message || "无法打开终端登录窗口");
+      }
+      const command = typeof result.command === "string" ? result.command.trim() : "";
+      const isOnboardingLaunch = result.onboarding === true || confirmOnboarding;
+      // 无论用户中途是否切换了其他实例，都必须先结算原实例 id 的 launching 状态，避免切回后按钮永久锁死。
+      setLoginOp(id, {
+        phase: "waiting",
+        command,
+        onboarding: isOnboardingLaunch,
+        attempts: 0,
+        emailWatchExhausted: false,
+      });
+      if (!alive() || selected !== id) return;
+      notice(
+        result.message || (isOnboardingLaunch
+          ? "已在终端启动 agy，请依次完成登录与首次引导。"
+          : (command ? `已在终端启动 ${command}` : "已在终端打开登录流程"))
+      );
+      renderIdentity();
+      sync();
+    } catch (error) {
+      setLoginOp(id, { phase: "idle" });
+      if (alive() && selected === id) {
+        message = error.message || "打开终端登录失败。";
+        notice(message, true);
+        renderIdentity();
+        sync();
+      }
+    }
+  }
+
+  async function startInstanceLogout() {
+    if (name !== "general" || !alive() || !record || !selected) return;
+    const id = selected;
+    const currentLogin = getLoginOp(id);
+    if (currentLogin.phase === "launching" || currentLogin.phase === "confirming"
+      || currentLogin.phase === "logging_out" || currentLogin.phase === "confirming_logout"
+      || saving || resettingMemories || detecting) return;
+    if (record.backend !== "antigravity"
+      || record.connection?.canLogout !== true
+      || session?.capabilities?.desktopInstanceApiSettings !== true) return;
+    const runtimeOp = getRuntimeOp(id);
+    if (runtimeOp.phase === "checking" || runtimeOp.phase === "upgrading" || runtimeOp.phase === "installing") return;
+    closePopup();
+    clearLoginWatchTimer();
+    setLoginOp(id, { phase: "confirming_logout", command: "", onboarding: false, attempts: 0 });
+    renderIdentity();
+    sync();
+    const instanceLabel = currentInstance()?.label || id;
+    const confirmed = await confirmAction(
+      "退出 Antigravity 账号",
+      [
+        `确定退出当前 Antigravity 实例（${instanceLabel}）的登录状态吗？`,
+        "此操作将经官方 `agy logout` 清除该实例本地保存的 OAuth 凭据，不会删除历史会话；退出后可重新登录或切换其他账号。",
+      ].join("\n"),
+      "退出登录",
+      true,
+      "agy-onboarding-confirmation"
+    );
+    if (getLoginOp(id).phase === "confirming_logout") {
+      setLoginOp(id, { phase: "idle" });
+    }
+    if (!alive() || selected !== id) return;
+    const latestRuntimeOp = getRuntimeOp(id);
+    const canProceed = confirmed
+      && Boolean(record)
+      && record.backend === "antigravity"
+      && record.connection?.canLogout === true
+      && session?.capabilities?.desktopInstanceApiSettings === true
+      && !saving && !resettingMemories && !detecting
+      && latestRuntimeOp.phase !== "checking"
+      && latestRuntimeOp.phase !== "upgrading"
+      && latestRuntimeOp.phase !== "installing";
+    if (!canProceed) {
+      reconcileLoginOp(id, record);
+      renderIdentity();
+      sync();
+      return;
+    }
+    setLoginOp(id, { phase: "logging_out", command: "", onboarding: false, attempts: 0 });
     message = "";
     renderIdentity();
     sync();
@@ -529,22 +675,20 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       const result = await api("/api/settings/instance", {
         instanceId: id,
         section: "general",
-        operation: "login",
+        operation: "logout",
       });
       if (!result || result.ok === false) {
-        throw new Error(result?.message || "无法打开终端登录窗口");
+        throw new Error(result?.message || "退出登录失败");
       }
-      const command = typeof result.command === "string" ? result.command.trim() : "";
-      // 无论用户中途是否切换了其他实例，都必须先结算原实例 id 的 launching 状态，避免切回后按钮永久锁死。
-      setLoginOp(id, { phase: "waiting", command, attempts: 0, emailWatchExhausted: false });
+      setLoginOp(id, { phase: "idle" });
       if (!alive() || selected !== id) return;
-      notice(result.message || (command ? `已在终端启动 ${command}` : "已在终端打开登录流程"));
-      renderIdentity();
-      sync();
+      emailRevealed = false;
+      notice(result.message || "已退出 Antigravity 账号登录。");
+      await refresh(true);
     } catch (error) {
       setLoginOp(id, { phase: "idle" });
       if (alive() && selected === id) {
-        message = error.message || "打开终端登录失败。";
+        message = error.message || "退出登录失败。";
         notice(message, true);
         renderIdentity();
         sync();
@@ -604,16 +748,51 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       }
       return;
     }
+    const appendAntigravityLogoutButton = () => {
+      if (record.backend !== "antigravity"
+        || connection.canLogout !== true
+        || session?.capabilities?.desktopInstanceApiSettings !== true) return;
+      const op = getLoginOp(selected);
+      const isLoggingOut = op.phase === "logging_out";
+      const isConfirmingLogout = op.phase === "confirming_logout";
+      const logoutButton = button(
+        "",
+        isLoggingOut ? "正在退出 Antigravity 账号" : "退出登录",
+        null,
+        isLoggingOut
+          ? "instance-conn-btn instance-logout-entry-btn is-busy"
+          : "instance-conn-btn instance-logout-entry-btn"
+      );
+      logoutButton.id = `settings-${name}-logout-entry`;
+      if (isLoggingOut) {
+        logoutButton.setAttribute("aria-busy", "true");
+        const logoutSpinner = element("span", "instance-version-tag-spinner");
+        logoutSpinner.setAttribute("aria-hidden", "true");
+        if (typeof icon === "function") logoutSpinner.append(icon("sessionActive"));
+        logoutButton.append(logoutSpinner, element("span", "", "正在退出…"));
+        logoutButton.settingsUnsupported = true;
+      } else {
+        logoutButton.append(icon("logout"), element("span", "", "退出登录"));
+        logoutButton.onclick = () => void startInstanceLogout();
+        if (isConfirmingLogout) logoutButton.settingsUnsupported = true;
+      }
+      controls.add(logoutButton);
+      identityValue.append(logoutButton);
+    };
     const email = typeof connection.email === "string" ? connection.email.trim() : "";
     const plan = typeof connection.plan === "string" ? connection.plan.trim() : "";
     if (email || plan) {
       // 用户确认优化（2026-12-09）：Antigravity 登录后若先拿到订阅标签、邮箱仍在后台补齐，
       // 仅在 hydrating_email 过渡态（且未达轮询上限耗尽）展示左侧轻量「正在读取账号邮箱…」（不挤压右侧订阅标签）。
       const loginOpNow = getLoginOp(selected);
-      const waitingEmail = !email && record.backend === "antigravity"
+      const isLoggingOut = loginOpNow.phase === "logging_out";
+      const waitingEmail = !isLoggingOut && !email && record.backend === "antigravity"
         && loginOpNow.phase === "hydrating_email"
         && !loginOpNow.emailWatchExhausted;
-      setIdentityHint(waitingEmail ? "正在读取账号邮箱…" : "", waitingEmail ? "is-info" : "");
+      setIdentityHint(
+        isLoggingOut ? "正在退出账号…" : (waitingEmail ? "正在读取账号邮箱…" : ""),
+        (isLoggingOut || waitingEmail) ? "is-info" : ""
+      );
       identityRow.classList?.remove?.("is-unconfigured");
       if (email) {
         const emailNode = element("span", "instance-identity-email", emailRevealed ? email : maskAccountEmail(email));
@@ -629,12 +808,15 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       if (plan) {
         identityValue.append(createBadge({ label: plan, size: "sm", variant: "neutral", className: "instance-identity-plan" }));
       }
+      appendAntigravityLogoutButton();
       return;
     }
     if (connection.authenticated === true) {
-      setIdentityHint("");
+      const isLoggingOut = getLoginOp(selected).phase === "logging_out";
+      setIdentityHint(isLoggingOut ? "正在退出账号…" : "", isLoggingOut ? "is-info" : "");
       identityRow.classList?.remove?.("is-unconfigured");
       identityValue.append(element("span", "muted", "账号登录"));
+      appendAntigravityLogoutButton();
       return;
     }
     // 用户确认方案 B（2026-12-08）：未登录、未接入 API 时采用“左侧状态说明 + 右侧 28px 纯操作按钮组”，
@@ -646,12 +828,18 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       identityRow.classList?.add?.("is-unconfigured");
       const loginOp = getLoginOp(selected);
       const isLaunching = loginOp.phase === "launching";
+      const isConfirming = loginOp.phase === "confirming";
       const isWaiting = loginOp.phase === "waiting";
       if (isLaunching) {
         setIdentityHint("正在打开终端登录窗口…", "is-info");
       } else if (isWaiting) {
         const cmdText = loginOp.command ? ` ${loginOp.command}` : "";
-        setIdentityHint(`已在终端启动${cmdText}，完成登录后将自动刷新，也可点击重新读取。`, "is-info");
+        setIdentityHint(
+          loginOp.onboarding
+            ? `已在终端启动${cmdText}，完成登录与引导后将自动刷新，也可点击重新读取。`
+            : `已在终端启动${cmdText}，完成登录后将自动刷新，也可点击重新读取。`,
+          "is-info"
+        );
       } else {
         setIdentityHint(
           supportsApi
@@ -666,7 +854,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         apiButton.id = `settings-${name}-api-entry`;
         apiButton.append(icon("key"), element("span", "", "API 接入"));
         apiButton.onclick = () => openApiSettings(apiButton);
-        apiButton.settingsUnsupported = isLaunching;
+        apiButton.settingsUnsupported = isLaunching || isConfirming;
         controls.add(apiButton);
         actionsWrap.append(apiButton);
       }
@@ -691,6 +879,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         } else {
           loginButton.append(icon("login"), element("span", "", loginLabel));
           loginButton.onclick = () => void startInstanceLogin();
+          if (isConfirming) loginButton.settingsUnsupported = true;
         }
         controls.add(loginButton);
         actionsWrap.append(loginButton);

@@ -1242,7 +1242,7 @@ impl Antigravity {
         );
         host.record_loaded_native(&parent.native_id);
         let setup = match client
-            .session_fork(&parent.native_id, &effective_cwd, Some(&side_prompt))
+            .session_fork(&parent.native_id, &effective_cwd, Some(&side_prompt), None)
             .await
         {
             Ok(setup) => {
@@ -1380,6 +1380,7 @@ impl Antigravity {
             goal: Value::Null,
             supports_native_goal: confirmed_goal_support,
             supports_native_fork: Some(true),
+            supports_native_fork_history: Some(false),
             supports_native_side: Some(true),
             forked_from: None,
             side: Some(SideConversationState {
@@ -1555,6 +1556,7 @@ impl Antigravity {
             self.configured_context_window(&inst_id),
             catalog_goal_support,
             Some(true),
+            Some(false),
             Some(true),
         );
         thread_view["requests"] = json!([]);

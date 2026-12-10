@@ -503,8 +503,8 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       else if (item.type === "userMessage" || item.type === "agentMessage") {
         const threadId = activeThreadId;
         const paneReadOnly = pane.isReadOnly();
-        // 用户要求（2026-12-07）：Antigravity ACP `session/fork` 仅支持从最新进度分支（`forkHistory: false`），
-        // 因此仅在最后一条已结束回复下方提供 ⋯ → 分支到新聊天，较早历史回复不渲染该入口。
+        // Antigravity ACP 1.5.28+ 声明 `forkHistory: true` 开放任意已结束历史回复的 ⋯ → 分支到新聊天；
+        // 旧版 CLI 声明 `forkHistory: false`，仅在最后一条已结束回复下方渲染分支入口。
         const forkHistoryAllowed = typeof threadForkHistoryAllowed === "function"
           ? threadForkHistoryAllowed(threadId)
           : activeThread?.capabilities?.forkHistory !== false;

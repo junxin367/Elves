@@ -562,6 +562,15 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
         ...(typeof params.nativeCapabilities.fork === "boolean"
           ? { forkThread: params.nativeCapabilities.fork && hasNativeId && isMainThread }
           : {}),
+        ...(typeof params.nativeCapabilities.forkHistory === "boolean"
+          ? {
+              forkHistory: params.nativeCapabilities.forkHistory
+                && (typeof params.nativeCapabilities.fork === "boolean"
+                  ? params.nativeCapabilities.fork
+                  : next.capabilities?.forkThread === true)
+                && hasNativeId && isMainThread
+            }
+          : (params.nativeCapabilities.fork === false ? { forkHistory: false } : {})),
         ...(typeof params.nativeCapabilities.side === "boolean"
           ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread }
           : {})

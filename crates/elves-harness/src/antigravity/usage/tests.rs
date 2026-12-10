@@ -282,7 +282,7 @@ async fn settings_open_triggers_background_tier_and_email_fill_for_logged_in_ant
     let cli = root.join("fake-agy.cmd");
     std::fs::write(
         &cli,
-        "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acusage-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
+        "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acusage-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"login\" (\r\n  echo Error: unexpected argument \"login\". 1>&2\r\n  exit /b 0\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
     )
     .unwrap();
     std::fs::write(
@@ -385,7 +385,7 @@ async fn automatic_quota_reads_share_tui_and_isolate_accounts_and_failures() {
     // 与不可用的 usage 兜底（便于本用例专注验证 TUI 复用与失败退避；usage 兜底成功链路见专用回归测试）。
     std::fs::write(
         &cli,
-        "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acusage-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"usage\" (\r\n  exit /b 1\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
+        "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acusage-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"login\" (\r\n  echo Error: unexpected argument \"login\". 1>&2\r\n  exit /b 0\r\n)\r\nif /I \"%~1\"==\"usage\" (\r\n  exit /b 1\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
     )
     .unwrap();
     std::fs::write(
@@ -584,6 +584,7 @@ fn quota_cooldown_distinguishes_normal_transient_failure_manual_retry_and_unauth
         failure,
         tier_probe: None,
         cli_usage_unsupported: false,
+        cli_login_status_unsupported: false,
     };
     let healthy = entry(Duration::from_secs(20), Value::Null);
     assert!(cached_quota_usage(Some(&healthy), &cfg, "s1", false).0);
@@ -1066,6 +1067,7 @@ async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_af
             failure: Value::Null,
             tier_probe: None,
             cli_usage_unsupported: false,
+            cli_login_status_unsupported: false,
         },
     );
     drop(held);
@@ -1088,6 +1090,7 @@ async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_af
             failure: crate::cache::failure("query_failed", "tui timeout"),
             tier_probe: None,
             cli_usage_unsupported: false,
+            cli_login_status_unsupported: false,
         },
     );
     let async_retry = tokio::time::timeout(
@@ -1399,6 +1402,43 @@ fn old_agy_without_usage_subcommand_is_recognized() {
 }
 
 #[test]
+fn parse_cli_login_status_handles_1_5_28_signed_in_signed_out_and_legacy_1_5_27() {
+    assert_eq!(
+        parse_cli_login_status(
+            true,
+            Some(0),
+            "Signed in as user@example.test (Google OAuth).\n",
+            ""
+        ),
+        CliLoginStatus::Authenticated {
+            email: Some("user@example.test".to_owned())
+        }
+    );
+    // 1.5.27 实测退出码 0 但在 stderr 打印 unexpected argument "login"，绝不能误判为已登录。
+    assert_eq!(
+        parse_cli_login_status(
+            true,
+            Some(0),
+            "",
+            "Error: unexpected argument \"login\".\n"
+        ),
+        CliLoginStatus::Unsupported
+    );
+    assert!(matches!(
+        parse_cli_login_status(false, Some(1), "Not signed in.\n", ""),
+        CliLoginStatus::Unauthenticated(_)
+    ));
+    assert!(matches!(
+        parse_cli_login_status(false, Some(1), "", "dial tcp: i/o timeout"),
+        CliLoginStatus::Failed(_)
+    ));
+    assert!(matches!(
+        parse_cli_login_status(true, Some(0), "", ""),
+        CliLoginStatus::Failed(_)
+    ));
+}
+
+#[test]
 fn cli_usage_stderr_summary_prefers_errors_and_redacts_tokens() {
     let stderr = "I1206 10:00:00.123456 1234 boot.go:10] booting\nE1206 10:00:01.000000 1234 net.go:42] request failed Bearer ya29.secret-token token=abc123\n";
     let summary = cli_usage_stderr_summary(stderr).unwrap();
@@ -1423,7 +1463,7 @@ async fn quota_falls_back_to_print_usage_when_tui_fails_or_returns_incomplete() 
     let cli = root.join("fake-agy.cmd");
     std::fs::write(
         &cli,
-        "@echo off\r\nif /I \"%~1\"==\"acp\" goto :acp\r\nif /I \"%~1\"==\"usage\" goto :usage\r\n>>\"%~dp0tui-starts.txt\" echo %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:acp\r\n>>\"%~dp0acusage-calls.txt\" echo acp\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:usage\r\n>>\"%~dp0usage-calls.txt\" echo %~1 %~2 %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\"\r\nexit /b %ERRORLEVEL%\r\n",
+        "@echo off\r\nif /I \"%~1\"==\"acp\" goto :acp\r\nif /I \"%~1\"==\"usage\" goto :usage\r\nif /I \"%~1\"==\"login\" (echo Error: unexpected argument \"login\". 1>&2 & exit /b 0)\r\n>>\"%~dp0tui-starts.txt\" echo %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:acp\r\n>>\"%~dp0acusage-calls.txt\" echo acp\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:usage\r\n>>\"%~dp0usage-calls.txt\" echo %~1 %~2 %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\"\r\nexit /b %ERRORLEVEL%\r\n",
     )
     .unwrap();
     std::fs::write(
@@ -1686,7 +1726,7 @@ async fn quota_cli_unsupported_falls_back_to_tui_and_caches_until_version_invali
     let cli = root.join("fake-agy.cmd");
     std::fs::write(
         &cli,
-        "@echo off\r\nif /I \"%~1\"==\"acp\" goto :acp\r\nif /I \"%~1\"==\"usage\" goto :usage\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:acp\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:usage\r\n>>\"%~dp0usage-calls.txt\" echo usage\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\"\r\nexit /b %ERRORLEVEL%\r\n",
+        "@echo off\r\nif /I \"%~1\"==\"acp\" goto :acp\r\nif /I \"%~1\"==\"usage\" goto :usage\r\nif /I \"%~1\"==\"login\" (echo Error: unexpected argument \"login\". 1>&2 & exit /b 0)\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:acp\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:usage\r\n>>\"%~dp0usage-calls.txt\" echo usage\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\"\r\nexit /b %ERRORLEVEL%\r\n",
     )
     .unwrap();
     std::fs::write(
@@ -2597,6 +2637,7 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
             failure: Value::Null,
             tier_probe: None,
             cli_usage_unsupported: false,
+            cli_login_status_unsupported: false,
         },
     );
     drop(held);
@@ -2662,6 +2703,7 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
             failure: Value::Null,
             tier_probe: None,
             cli_usage_unsupported: false,
+            cli_login_status_unsupported: false,
         },
     );
     let synced_2 = service
@@ -2736,6 +2778,7 @@ async fn agy_006_local_scan_transient_failure_uses_short_backoff_instead_of_60s(
             failure: Value::Null,
             tier_probe: None,
             cli_usage_unsupported: false,
+            cli_login_status_unsupported: false,
         },
     );
 
@@ -3070,6 +3113,7 @@ async fn login_watch_clears_auth_and_usage_cooldowns_and_debounces_tier_reprobe(
             failure: json!({"kind": "query_failed"}),
             tier_probe: Some(("s1".to_owned(), Instant::now())),
             cli_usage_unsupported: true,
+            cli_login_status_unsupported: true,
         },
     );
     let token1 = service.begin_login_watch(&inst).await;
@@ -3409,6 +3453,7 @@ async fn fresh_official_snapshot_with_force_tui_email_allows_immediate_local_sca
             failure: Value::Null,
             tier_probe: None,
             cli_usage_unsupported: false,
+            cli_login_status_unsupported: false,
         },
     );
 

@@ -3799,6 +3799,7 @@ async fn set_permissions_response_includes_instance_id_and_applies_to() {
                 goal: Value::Null,
                 supports_native_goal: None,
                 supports_native_fork: None,
+                supports_native_fork_history: None,
                 supports_native_side: None,
                 forked_from: None,
                 side: None,
@@ -3922,6 +3923,7 @@ async fn naming_context_and_rename_expected_name_support_antigravity() {
                 goal: Value::Null,
                 supports_native_goal: None,
                 supports_native_fork: None,
+                supports_native_fork_history: None,
                 supports_native_side: None,
                 forked_from: None,
                 side: None,
@@ -4022,6 +4024,7 @@ async fn handle_session_update_delivers_streaming_reply_to_final_thread_id() {
                 goal: Value::Null,
                 supports_native_goal: None,
                 supports_native_fork: None,
+                supports_native_fork_history: None,
                 supports_native_side: None,
                 forked_from: None,
                 side: None,
@@ -4446,6 +4449,7 @@ fn sync_local_turns_handles_manual_compact_unflushed_failure_and_inherited_histo
         goal: Value::Null,
         supports_native_goal: None,
         supports_native_fork: None,
+        supports_native_fork_history: None,
         supports_native_side: None,
         forked_from: None,
         side: None,
@@ -4558,6 +4562,7 @@ fn rewind_sync_conversation(turns: Vec<Value>, discovered: bool) -> Conversation
         goal: Value::Null,
         supports_native_goal: None,
         supports_native_fork: None,
+        supports_native_fork_history: None,
         supports_native_side: None,
         forked_from: None,
         side: None,
@@ -5005,6 +5010,7 @@ async fn finish_turn_preserves_last_context_usage_instead_of_overwriting_with_tu
                 goal: Value::Null,
                 supports_native_goal: None,
                 supports_native_fork: None,
+                supports_native_fork_history: None,
                 supports_native_side: None,
                 forked_from: None,
                 side: None,
@@ -5127,6 +5133,7 @@ async fn session_metrics_syncs_context_usage_when_idle_and_skips_when_active_or_
                 goal: Value::Null,
                 supports_native_goal: None,
                 supports_native_fork: None,
+                supports_native_fork_history: None,
                 supports_native_side: None,
                 forked_from: None,
                 side: None,
@@ -5243,6 +5250,7 @@ async fn agy_displayed_turn_projects_real_timestamps_and_skips_streaming_or_repl
                 goal: Value::Null,
                 supports_native_goal: None,
                 supports_native_fork: None,
+                supports_native_fork_history: None,
                 supports_native_side: None,
                 forked_from: None,
                 side: None,
@@ -5362,6 +5370,7 @@ async fn agy_sidebar_projects_persistent_error_rate_limit_and_exact_waiting_flag
                 goal: Value::Null,
                 supports_native_goal: None,
                 supports_native_fork: None,
+                supports_native_fork_history: None,
                 supports_native_side: None,
                 forked_from: None,
                 side: None,
@@ -5501,6 +5510,7 @@ async fn antigravity_detail_history_fingerprint_and_page_limit() {
                 goal: Value::Null,
                 supports_native_goal: None,
                 supports_native_fork: None,
+                supports_native_fork_history: None,
                 supports_native_side: None,
                 forked_from: None,
                 side: None,
@@ -5748,6 +5758,7 @@ async fn mark_read_short_circuits_when_already_read_and_shared_turns_cow() {
                 goal: Value::Null,
                 supports_native_goal: None,
                 supports_native_fork: None,
+                supports_native_fork_history: None,
                 supports_native_side: None,
                 forked_from: None,
                 side: None,
@@ -9227,6 +9238,18 @@ async fn fork_thread_supports_acp_session_fork_and_enforces_latest_turn_and_inhe
     assert!(!projection::supports_session_fork(&json!({
         "agentCapabilities": { "sessionCapabilities": { "fork": false } }
     })));
+    assert!(projection::supports_session_fork_at_turn(&json!({
+        "agentInfo": { "version": "1.5.28" },
+        "agentCapabilities": { "sessionCapabilities": { "fork": {} } }
+    })));
+    assert!(!projection::supports_session_fork_at_turn(&json!({
+        "agentInfo": { "version": "1.5.27" },
+        "agentCapabilities": { "sessionCapabilities": { "fork": {} } }
+    })));
+    assert!(!projection::supports_session_fork_at_turn(&json!({
+        "agentInfo": { "version": "1.5.28" },
+        "agentCapabilities": { "sessionCapabilities": { "load": {} } }
+    })));
 
     let (_dir, ag, auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
     let tid = "antigravity-audit";
@@ -9446,7 +9469,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     assert_eq!(fork1_conv.turns.len(), 2);
     assert!(fork1_conv.turns.iter().all(is_inherited_turn), "分支继承历史必须全部标为 _agyInheritedHistory");
     assert!(fork1_conv.editable_last_message().is_none(), "刚分支未发新消息前，继承末轮不得开放 /rewind 编辑");
-    let fork1_view = fork1_conv.view_with_capabilities(false, "audit", None, None, None, None);
+    let fork1_view = fork1_conv.view_with_capabilities(false, "audit", None, None, None, None, None);
     assert_eq!(fork1_view["capabilities"]["forkThread"], true);
     assert_eq!(fork1_view["capabilities"]["forkHistory"], false);
     assert_eq!(fork1_view["forkedFrom"]["threadId"], tid);
@@ -9566,7 +9589,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     let downgraded = ag.conversation(tid).await.unwrap();
     assert_eq!(downgraded.supports_native_fork, Some(false));
     assert_eq!(
-        downgraded.view_with_capabilities(false, "audit", None, None, Some(true), None)["capabilities"]["forkThread"],
+        downgraded.view_with_capabilities(false, "audit", None, None, Some(true), None, None)["capabilities"]["forkThread"],
         true,
         "实时实例级 catalog_supports_fork=true 必须优先于会话历史落盘的 Some(false)"
     );

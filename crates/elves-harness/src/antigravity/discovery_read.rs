@@ -314,6 +314,7 @@ impl Antigravity {
             goal: Value::Null,
             supports_native_goal: None,
             supports_native_fork: None,
+            supports_native_fork_history: None,
             supports_native_side: None,
             forked_from: None,
             side: None,
@@ -376,6 +377,7 @@ impl Antigravity {
             let mut view = c.view_with_capabilities(
                 waiting.contains_key(&c.id),
                 &self.epoch,
+                None,
                 None,
                 None,
                 None,
@@ -454,6 +456,16 @@ impl Antigravity {
             }
             map
         };
+        let instance_fork_history_support: HashMap<String, bool> = {
+            let mut map = self
+                .catalog_store
+                .collect_fresh_map(|cat| cat.supports_fork_history())
+                .await;
+            for (inst, supported) in self.fork_history_support.lock().await.iter() {
+                map.entry(inst.clone()).or_insert(*supported);
+            }
+            map
+        };
         let instance_side_support: HashMap<String, bool> = {
             let mut map = self
                 .catalog_store
@@ -518,6 +530,7 @@ impl Antigravity {
                 configured_windows.get(&inst_id).copied(),
                 command_goal_support.get(&cmd_key).copied(),
                 instance_fork_support.get(&inst_id).copied(),
+                instance_fork_history_support.get(&inst_id).copied(),
                 instance_side_support.get(&inst_id).copied(),
             );
             apply_waiting_requests(&mut view, waiting.get(&c.id).cloned().unwrap_or_default());
@@ -1121,6 +1134,7 @@ impl Antigravity {
                 .await;
             spawn_cleanup(client, temp_session_id, service.clone(), config_owned);
             let probed_fork_support = catalog.supports_session_fork;
+            let probed_fork_history_support = catalog.supports_fork_history();
             let probed_side_support = catalog.supports_side_threads;
             // 通过统一 `catalog_store` 原子复核 `epoch` 并提交 L1+L2，随后在各派生能力锁内独立复核 `epoch` 防止覆盖软失效。
             service
@@ -1133,6 +1147,12 @@ impl Antigravity {
                 let mut fork_map = service.fork_support.lock().await;
                 if service.catalog_store.epoch() == catalog_epoch {
                     fork_map.insert(inst_id.clone(), probed_fork_support);
+                }
+            }
+            {
+                let mut fork_history_map = service.fork_history_support.lock().await;
+                if service.catalog_store.epoch() == catalog_epoch {
+                    fork_history_map.insert(inst_id.clone(), probed_fork_history_support);
                 }
             }
             {
@@ -1154,6 +1174,7 @@ impl Antigravity {
                     for conv in saved.conversations.values_mut() {
                         if !conv.deleted && conv.config.instance_id() == inst_id {
                             conv.supports_native_fork = Some(probed_fork_support);
+                            conv.supports_native_fork_history = Some(probed_fork_history_support);
                             conv.supports_native_side = Some(probed_side_support);
                         }
                     }
@@ -1184,6 +1205,14 @@ impl Antigravity {
             return Some(cat.supports_session_fork);
         }
         self.fork_support.lock().await.get(&inst_id).copied()
+    }
+
+    pub(super) async fn cached_fork_history_support(&self, config: &EnvConfig) -> Option<bool> {
+        let inst_id = config.instance_id();
+        if let Some(cat) = self.catalog_store.get_fresh(&inst_id).await {
+            return Some(cat.supports_fork_history());
+        }
+        self.fork_history_support.lock().await.get(&inst_id).copied()
     }
 
     pub(crate) async fn cached_side_support(&self, config: &EnvConfig) -> Option<bool> {
@@ -1224,6 +1253,45 @@ impl Antigravity {
                         "threadId": tid,
                         "nativeCapabilities": {
                             "fork": supported,
+                        }
+                    }
+                }));
+            }
+        }
+    }
+
+    pub(super) async fn record_fork_history_support(
+        &self,
+        instance_id: &str,
+        thread_id: Option<&str>,
+        supported: bool,
+    ) {
+        self.fork_history_support
+            .lock()
+            .await
+            .insert(instance_id.to_owned(), supported);
+        if let Some(tid) = thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-")) {
+            let changed = {
+                let mut saved = self.saved.lock().await;
+                if let Some(conv) = saved
+                    .conversations
+                    .get_mut(tid)
+                    .filter(|c| c.can_accept_runtime_write())
+                {
+                    let changed = conv.supports_native_fork_history != Some(supported);
+                    conv.supports_native_fork_history = Some(supported);
+                    changed
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.publish(json!({
+                    "method": "thread/settings/updated",
+                    "params": {
+                        "threadId": tid,
+                        "nativeCapabilities": {
+                            "forkHistory": supported,
                         }
                     }
                 }));
@@ -1360,6 +1428,7 @@ impl Antigravity {
             self.probe_catalog_with_options(&config, cwd, true, false)
                 .await?
         };
+        let supports_fork_history = catalog.supports_fork_history();
         let mut decorated = crate::instance_settings::decorate_antigravity_model_visibility(
             &self.directory,
             &inst_id,
@@ -1369,6 +1438,7 @@ impl Antigravity {
             "goal": cmds.supports_native_goal,
             "compact": true,
             "fork": catalog.supports_session_fork,
+            "forkHistory": supports_fork_history,
             "side": catalog.supports_side_threads,
         });
         Ok(decorated)
@@ -1516,6 +1586,7 @@ impl Antigravity {
                 "goal": supports_native_goal,
                 "compact": true,
                 "fork": catalog.supports_session_fork,
+                "forkHistory": catalog.supports_fork_history(),
                 "side": catalog.supports_side_threads,
             },
         }))

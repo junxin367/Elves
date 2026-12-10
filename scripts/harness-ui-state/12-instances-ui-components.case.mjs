@@ -407,6 +407,9 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     memories = true,
     backend = "codex",
     instanceId = "codex:local",
+    onConfirm = null,
+    onLoginApi = null,
+    onLogoutApi = null,
   }) {
     const body = makeNode("body");
     const document = {
@@ -424,13 +427,14 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       return b;
     };
     const instances = [{ id: instanceId, backend, label: backend === "antigravity" ? "Antigravity" : "Codex", error: "" }];
-    const apiCalls = [], confirms = [], mountedApiViews = [];
+    const apiCalls = [], confirms = [], mountedApiViews = [], notices = [];
     let currentWs = { ...websocket };
+    let currentConnection = { ...connection };
     const makeRecord = () => ({
       ok: true, instanceId, backend, path: "/home/codex/config.toml",
       revision: "rev-1", preferenceRevision: "pref-1", readOnly: false, readOnlyReason: "",
       updated: false, capabilities: {}, capabilityError: "",
-      connection: { ...connection },
+      connection: { ...currentConnection },
       websocket: { ...currentWs },
       extraSettings: [
         { id: "remoteCompactionV2", kind: "boolean", label: "Remote Compaction V2", group: "缓存与压缩",
@@ -452,9 +456,10 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       window: { innerWidth: 1200, innerHeight: 800, visualViewport: null },
       navigator: { platform: "Win32", userAgent: "" },
       document, element, button, icon: name => makeNode("span", "ui-icon", name),
-      confirmAction: async (title, msg, action, danger) => {
-        confirms.push({ title, msg, action, danger });
-        return true;
+      confirmAction: async (title, msg, action, danger, className) => {
+        const entry = { title, msg, action, danger, className };
+        confirms.push(entry);
+        return typeof onConfirm === "function" ? Boolean(await onConfirm(entry)) : true;
       },
       openSettingsPrompt: () => null,
       mountInstanceApiSettings: opts => {
@@ -469,14 +474,20 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       activeInstanceId: () => instanceId,
       availableSessionInstances: () => instances, sessionInstances: instances,
       sessionInstanceEnabled: () => true, loadSessionInstances: async () => instances,
-      setInstanceDisplay: async () => {}, invalidateModelSettings: () => {},
+      setInstanceDisplay: async () => {}, invalidateModelSettings: () => {}, invalidateModelCatalog: async () => {},
       selectedEffort: "", setSelectedEffort: () => {},
       sharedSettingsWritable: () => true,
       sharedSettingsState: { epoch: 1, instanceRevision: 1 },
       subscribeSharedSettings: () => () => {},
-      notice: () => {},
+      notice: (text, isError = false) => { notices.push({ text, isError: Boolean(isError) }); },
       api: async (path, payload) => {
         apiCalls.push({ path, payload: JSON.parse(JSON.stringify(payload)) });
+        if (payload.operation === "login" && typeof onLoginApi === "function") {
+          return await onLoginApi(payload);
+        }
+        if (payload.operation === "logout" && typeof onLogoutApi === "function") {
+          return await onLogoutApi(payload);
+        }
         if (payload.operation === "save" && typeof payload.settings?.responsesWebsocketEnabled === "boolean") {
           currentWs = { ...currentWs, enabled: payload.settings.responsesWebsocketEnabled };
         }
@@ -508,7 +519,10 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       }
       return null;
     };
-    return { page, mounted, apiCalls, confirms, mountedApiViews, apiHeaderEvents, apiTitleElement, findById };
+    return {
+      page, mounted, apiCalls, confirms, mountedApiViews, notices, apiHeaderEvents, apiTitleElement, findById,
+      setConnection(next) { currentConnection = { ...currentConnection, ...next }; },
+    };
   }
 
   // 1. 远程网页端 API 模式（有名称时优先显示名称），绝不显示「设置」入口；官方接入 WebSocket 开关只读。
@@ -633,6 +647,203 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-value")?.children?.[0]?.textContent, "未接入");
   assert.equal(remoteUnconfigured.page.querySelector(".instance-identity-hint")?.textContent, "请在本机桌面端完成账号登录或 API 接入。");
   remoteUnconfigured.mounted.dispose();
+
+  // 5. Antigravity 触发登录前检测需要首次引导：弹窗取消时不得拉起终端；弹窗确认后以 confirmOnboarding=true 启动纯 agy 并进入登录与引导等待态。
+  let confirmDuringDisabled = null;
+  const agyNeedOnboardingCancel = await mountScenario({
+    desktopCapability: true,
+    backend: "antigravity",
+    instanceId: "antigravity:wsl:wsl-elves-us",
+    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: true },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+    onLoginApi: async payload => {
+      assert.equal(payload.confirmOnboarding, undefined, "取消引导后不得二次发送 confirmOnboarding");
+      return {
+        ok: true,
+        launched: false,
+        onboardingRequired: true,
+        instanceLabel: "WSL wsl-elves-us",
+        command: "wsl.exe -d wsl-elves-us -u elves-test -- agy",
+        message: "当前 Antigravity 实例（WSL wsl-elves-us）尚未完成 CLI 首次引导。",
+      };
+    },
+    onConfirm: async () => {
+      confirmDuringDisabled = agyNeedOnboardingCancel.findById("settings-general-login-entry")?.disabled;
+      return false;
+    },
+  });
+  agyNeedOnboardingCancel.findById("settings-general-login-entry").click();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(confirmDuringDisabled, true, "引导确认弹窗打开期间登录按钮应保持禁用");
+  assert.equal(agyNeedOnboardingCancel.confirms.length, 1, "未完成引导时应弹出引导确认弹窗");
+  assert.equal(agyNeedOnboardingCancel.confirms[0].title, "需要先完成 Antigravity 首次引导");
+  assert.match(agyNeedOnboardingCancel.confirms[0].msg, /WSL wsl-elves-us/);
+  assert.equal(agyNeedOnboardingCancel.confirms[0].action, "打开终端完成登录与引导");
+  assert.equal(agyNeedOnboardingCancel.confirms[0].danger, false);
+  assert.equal(agyNeedOnboardingCancel.confirms[0].className, "agy-onboarding-confirmation");
+  assert.equal(
+    agyNeedOnboardingCancel.apiCalls.filter(call => call.payload.operation === "login").length,
+    1,
+    "取消弹窗后不得发起第二次登录启动请求"
+  );
+  assert.equal(agyNeedOnboardingCancel.findById("settings-general-login-entry")?.disabled, false, "取消后应恢复登录按钮可用");
+  assert.equal(
+    agyNeedOnboardingCancel.page.querySelector(".instance-identity-hint")?.textContent,
+    "尚未登录账号，登录后即可使用此实例。"
+  );
+  agyNeedOnboardingCancel.mounted.dispose();
+
+  const agyNeedOnboardingConfirm = await mountScenario({
+    desktopCapability: true,
+    backend: "antigravity",
+    instanceId: "antigravity:wsl:wsl-elves-us",
+    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: true },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+    onLoginApi: async payload => {
+      if (!payload.confirmOnboarding) {
+        return {
+          ok: true,
+          launched: false,
+          onboardingRequired: true,
+          instanceLabel: "WSL wsl-elves-us",
+          command: "wsl.exe -d wsl-elves-us -u elves-test -- agy",
+        };
+      }
+      return {
+        ok: true,
+        launched: true,
+        onboarding: true,
+        command: "agy",
+        message: "已在终端启动 agy，请依次完成登录与首次引导并退出关闭窗口，页面将自动刷新。",
+      };
+    },
+    onConfirm: async () => true,
+  });
+  agyNeedOnboardingConfirm.findById("settings-general-login-entry").click();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  const confirmLoginCalls = agyNeedOnboardingConfirm.apiCalls.filter(call => call.payload.operation === "login");
+  assert.equal(confirmLoginCalls.length, 2, "确认引导弹窗后应自动发起带 confirmOnboarding=true 的第二次登录请求");
+  assert.equal(confirmLoginCalls[0].payload.confirmOnboarding, undefined);
+  assert.equal(confirmLoginCalls[1].payload.confirmOnboarding, true);
+  assert.equal(agyNeedOnboardingConfirm.confirms.length, 1);
+  assert.equal(
+    agyNeedOnboardingConfirm.page.querySelector(".instance-identity-hint")?.textContent,
+    "已在终端启动 agy，完成登录与引导后将自动刷新，也可点击重新读取。"
+  );
+  assert.ok(
+    agyNeedOnboardingConfirm.notices.some(n => !n.isError && n.text.includes("请依次完成登录与首次引导")),
+    "拉起纯 agy 后应展示登录与引导提示"
+  );
+  // 模拟外部登录与引导完成后刷新设置页，接入方式应自动收敛为已登录状态。
+  agyNeedOnboardingConfirm.setConnection({ authenticated: true, canLogin: false, email: "tester@example.com", plan: "Pro" });
+  await agyNeedOnboardingConfirm.mounted.show(true);
+  assert.equal(agyNeedOnboardingConfirm.page.querySelector(".instance-identity-email")?.textContent, "tes***@example.com");
+  agyNeedOnboardingConfirm.mounted.dispose();
+
+  // 6. 已完成首次引导的 Antigravity 点击登录直接启动 agy acp --login，不弹出确认弹窗。
+  const agyOnboarded = await mountScenario({
+    desktopCapability: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: true },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+    onLoginApi: async () => ({
+      ok: true,
+      launched: true,
+      onboarding: false,
+      command: "agy acp --login",
+      message: "已在终端启动 agy acp --login，完成登录后页面将自动刷新。",
+    }),
+  });
+  agyOnboarded.findById("settings-general-login-entry").click();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(agyOnboarded.confirms.length, 0, "已完成引导的 Antigravity 不得弹出引导确认弹窗");
+  assert.equal(
+    agyOnboarded.page.querySelector(".instance-identity-hint")?.textContent,
+    "已在终端启动 agy acp --login，完成登录后将自动刷新，也可点击重新读取。"
+  );
+  agyOnboarded.mounted.dispose();
+
+  // 7. 弹窗等待期间外部刷新已变为已登录时，即便确认弹窗返回 true 也不得再拉起终端。
+  let resolveDeferredConfirm = null;
+  const agyExternalLoginWhileConfirming = await mountScenario({
+    desktopCapability: true,
+    backend: "antigravity",
+    instanceId: "antigravity:wsl:wsl-elves-us",
+    connection: { mode: "account", authenticated: false, apiName: "", apiUrl: "", email: null, plan: null, canConfigureApi: false, canLogin: true },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+    onLoginApi: async () => ({
+      ok: true,
+      launched: false,
+      onboardingRequired: true,
+      instanceLabel: "WSL wsl-elves-us",
+      command: "wsl.exe -d wsl-elves-us -u elves-test -- agy",
+    }),
+    onConfirm: () => new Promise(resolve => { resolveDeferredConfirm = resolve; }),
+  });
+  agyExternalLoginWhileConfirming.findById("settings-general-login-entry").click();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(typeof resolveDeferredConfirm, "function", "应进入确认弹窗等待态");
+  agyExternalLoginWhileConfirming.setConnection({ authenticated: true, canLogin: false, email: "done@example.com", plan: "Pro" });
+  await agyExternalLoginWhileConfirming.mounted.show(true);
+  resolveDeferredConfirm(true);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(
+    agyExternalLoginWhileConfirming.apiCalls.filter(call => call.payload.operation === "login").length,
+    1,
+    "弹窗期间已登录时不得再二次请求拉起终端"
+  );
+  assert.equal(agyExternalLoginWhileConfirming.page.querySelector(".instance-identity-email")?.textContent, "don***@example.com");
+  agyExternalLoginWhileConfirming.mounted.dispose();
+
+  // 8. Antigravity 1.5.28+ 本机桌面端退出登录（canLogout=true）：取消弹窗不调 logout；确认后调用 operation="logout" 并切回未登录；远程端/旧版严格隐藏按钮。
+  const agyLogoutCancel = await mountScenario({
+    desktopCapability: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connection: { mode: "account", authenticated: true, apiName: "", apiUrl: "", email: "user@example.com", plan: "Ultra", canConfigureApi: false, canLogin: false, canLogout: true },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+    onConfirm: async () => false,
+  });
+  const logoutBtnCancel = agyLogoutCancel.findById("settings-general-logout-entry");
+  assert.ok(logoutBtnCancel, "本机桌面端已登录且 canLogout=true 的 Antigravity 应显示退出登录按钮");
+  logoutBtnCancel.click();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(agyLogoutCancel.confirms.length, 1);
+  assert.equal(agyLogoutCancel.confirms[0].danger, true);
+  assert.equal(agyLogoutCancel.confirms[0].action, "退出登录");
+  assert.equal(agyLogoutCancel.apiCalls.filter(call => call.payload.operation === "logout").length, 0, "取消确认后不得调用 logout");
+  agyLogoutCancel.mounted.dispose();
+
+  const agyLogoutConfirm = await mountScenario({
+    desktopCapability: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connection: { mode: "account", authenticated: true, apiName: "", apiUrl: "", email: "user@example.com", plan: "Ultra", canConfigureApi: false, canLogin: false, canLogout: true },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+    onConfirm: async () => true,
+    onLogoutApi: async () => {
+      agyLogoutConfirm.setConnection({ authenticated: false, email: null, plan: null, canLogin: true, canLogout: false });
+      return { ok: true, loggedOut: true, message: "已退出 Antigravity 账号登录。" };
+    },
+  });
+  agyLogoutConfirm.findById("settings-general-logout-entry").click();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(agyLogoutConfirm.apiCalls.filter(call => call.payload.operation === "logout").length, 1);
+  assert.ok(agyLogoutConfirm.notices.some(n => !n.isError && n.text.includes("已退出 Antigravity 账号登录")));
+  assert.equal(agyLogoutConfirm.findById("settings-general-logout-entry"), null, "退出成功后不应再展示退出登录按钮");
+  assert.ok(agyLogoutConfirm.findById("settings-general-login-entry"), "退出成功后应原地切回登录按钮");
+  agyLogoutConfirm.mounted.dispose();
+
+  const agyRemoteNoLogout = await mountScenario({
+    desktopCapability: false,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connection: { mode: "account", authenticated: true, apiName: "", apiUrl: "", email: "user@example.com", plan: "Ultra", canConfigureApi: false, canLogin: false, canLogout: true },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  });
+  assert.equal(agyRemoteNoLogout.findById("settings-general-logout-entry"), null, "远程端即使收到 canLogout=true 也不得展示退出登录按钮");
+  agyRemoteNoLogout.mounted.dispose();
 });
 
 

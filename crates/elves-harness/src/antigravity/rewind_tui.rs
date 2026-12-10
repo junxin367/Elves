@@ -2369,7 +2369,7 @@ fn strip_windows_verbatim_prefix(raw: &str) -> String {
 
 /// 生成供用户直接粘贴到宿主机终端运行、不绑定任何会话锁的纯 `agy` 引导命令（用于远程端复制及桌面端备选复制）。
 /// 安全约束：剥离 Windows `\\?\` 前缀、严禁拼出含宿主 Shell 展开/注入元字符的命令串，不可安全表达时回落为通用 `agy`。
-pub(super) fn onboarding_display_command(config: &EnvConfig) -> String {
+pub(crate) fn onboarding_display_command(config: &EnvConfig) -> String {
     let exe = config.executable.trim();
     if config.is_local() {
         let normalized = strip_windows_verbatim_prefix(
@@ -2434,7 +2434,7 @@ pub(super) fn onboarding_display_command(config: &EnvConfig) -> String {
     parts.join(" ")
 }
 
-pub(super) fn instance_display_label(config: &EnvConfig) -> String {
+pub(crate) fn instance_display_label(config: &EnvConfig) -> String {
     if config.is_local() {
         "本机".to_owned()
     } else {

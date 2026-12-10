@@ -119,6 +119,7 @@ impl Antigravity {
             goal: Value::Null,
             supports_native_goal: None,
             supports_native_fork: None,
+            supports_native_fork_history: None,
             supports_native_side: None,
             forked_from: None,
             side: None,
@@ -242,9 +243,12 @@ impl Antigravity {
         }
             let confirmed_fork_support =
                 projection::supports_session_fork(&mount.runtime.initialize_result);
+            let confirmed_fork_history_support =
+                projection::supports_session_fork_at_turn(&mount.runtime.initialize_result);
             let confirmed_side_support =
                 projection::supports_side_threads(&mount.runtime.initialize_result);
             c.supports_native_fork = Some(confirmed_fork_support);
+            c.supports_native_fork_history = Some(confirmed_fork_history_support);
             c.supports_native_side = Some(confirmed_side_support);
 
         {
@@ -275,6 +279,7 @@ impl Antigravity {
             self.configured_context_window(&c.config.instance_id()),
             confirmed_goal_support,
             Some(confirmed_fork_support),
+            Some(confirmed_fork_history_support),
             Some(confirmed_side_support),
         );
         self.publish(json!({
@@ -2062,10 +2067,28 @@ impl Antigravity {
         Ok(Some(snap))
     }
 
-    /// 用户要求（2026-12-07）：通过官方 `agy acp` 标准 `session/fork` 在当前工作区从最新进度分支出新会话。
+    /// 提取某轮对应的 `agy acp 1.5.28+` 按轮分叉锚点 `messageId`（`step-<N>`）。
+    /// 优先使用流式 `agent_message_chunk`/`agent_thought_chunk` 或本地转录解析记录的 `_agyForkMessageId`，
+    /// 兼容兜底从 `agy-local-turn-<N>` 推导 `step-<N>`；绝不构造无依据的假 ID。
+    fn extract_turn_fork_message_id(turn: &Value) -> Option<String> {
+        if let Some(mid) = turn["_agyForkMessageId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+        {
+            return Some(mid.to_owned());
+        }
+        let id = turn["id"].as_str()?;
+        let rest = id.strip_prefix("agy-local-turn-")?;
+        let step = rest.parse::<u64>().ok()?;
+        Some(format!("step-{step}"))
+    }
+
+    /// 通过官方 `agy acp` 标准 `session/fork` 在当前工作区分支出新会话：
     /// - 只允许源会话当前工作区，拒绝客户端指定 cwd/worktree/destination/beforeTurnId 等字段；
-    /// - 官方 `agy acp` 仅支持从最新进度分支（不支持从较早历史回复截断），因此传入 `turnId` 时必须核对为当前最后一轮且已结束，
-    ///   较早历史轮次或运行中轮次明确返回 409；
+    /// - 从最新轮次分支时保持零扩展参数兼容所有支持 `sessionCapabilities.fork` 的 CLI；
+    /// - 从较早历史轮次分支时，需要 `agy >= 1.5.28` 并携带 `_meta.jetbrains.air.fork.messageId`（`step-<N>`），
+    ///   旧版 CLI 明确返回 409 提示升级；
     /// - 创建成功后的模型/权限同步失败仅记为 warning，绝不把已创建的分支报失败诱发重复创建。
     pub(super) async fn fork_thread(
         self: &Arc<Self>,
@@ -2143,6 +2166,7 @@ impl Antigravity {
         {
             return Err(error(409, "当前 Antigravity 会话存在待处理审批或问答，请先处理后再分支"));
         }
+        let mut target_turn_idx: Option<usize> = None;
         if let Some(target) = turn_id.as_deref() {
             let Some(idx) = c.turns.iter().position(|turn| turn["id"] == target) else {
                 return Err(error(409, "分支回复已不在源会话中，请重新读取后操作"));
@@ -2153,12 +2177,21 @@ impl Antigravity {
             ) {
                 return Err(error(409, "该回复所属轮次尚未结束，暂不能从此处分支"));
             }
-            if idx + 1 != c.turns.len() {
-                return Err(error(
-                    409,
-                    "当前 Antigravity ACP 仅支持从最新进度分支，暂不支持从较早历史回复分支",
-                ));
-            }
+            target_turn_idx = Some(idx);
+        }
+        let is_truncated_fork = target_turn_idx.is_some_and(|idx| idx + 1 < c.turns.len());
+        // 若已知当前实例或会话为 `< 1.5.28` 旧版，提前快速返回版本提示，避免不必要地冷启共享宿主。
+        if is_truncated_fork
+            && self
+                .cached_fork_history_support(&c.config)
+                .await
+                .or(c.supports_native_fork_history)
+                == Some(false)
+        {
+            return Err(error(
+                409,
+                "当前 Antigravity CLI 版本仅支持从最新进度分支，从较早历史回复分支需要 agy 1.5.28 及以上",
+            ));
         }
 
         // 复用同上下文共享 `agy acp` 宿主执行 `session/fork`，避免为新分支重复拉起整套 MCP 进程树（约 3.3s / 1.3 GB）；
@@ -2178,6 +2211,31 @@ impl Antigravity {
                 "当前 Antigravity CLI 版本不支持 ACP session/fork，请先升级 agy CLI 后再试",
             ));
         }
+        let confirmed_fork_history_support = projection::supports_session_fork_at_turn(&host.init);
+        let fork_message_id = if is_truncated_fork {
+            if !confirmed_fork_history_support {
+                self.record_fork_history_support(&c.config.instance_id(), Some(id), false)
+                    .await;
+                if host.active_session_count() == 0 {
+                    self.acp_pool
+                        .drain_host(&host, "unsupported_session_fork_history");
+                }
+                return Err(error(
+                    409,
+                    "当前 Antigravity CLI 版本仅支持从最新进度分支，从较早历史回复分支需要 agy 1.5.28 及以上",
+                ));
+            }
+            let idx = target_turn_idx.unwrap();
+            let Some(mid) = Self::extract_turn_fork_message_id(&c.turns[idx]) else {
+                return Err(error(
+                    409,
+                    "未能定位该历史回复的原生步骤编号，请重新读取会话后再尝试分支",
+                ));
+            };
+            Some(mid)
+        } else {
+            None
+        };
         let client = host.client.clone();
         let account = host.account.clone();
         // 与本实例后台发现互斥（沿用 deletion.rs 的 conv_lock -> discover:<inst_id> -> saved 锁序），
@@ -2195,7 +2253,10 @@ impl Antigravity {
             "fork_source",
         );
         host.record_loaded_native(&c.native_id);
-        let setup = match client.session_fork(&c.native_id, &effective_cwd, None).await {
+        let setup = match client
+            .session_fork(&c.native_id, &effective_cwd, None, fork_message_id.as_deref())
+            .await
+        {
             Ok(setup) => {
                 drop(source_fork_lease);
                 setup
@@ -2315,7 +2376,16 @@ impl Antigravity {
             })
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| c.available_modes.clone());
-        let inherited_turns = prepare_inherited_turns(&c.turns);
+        let inherited_slice = match target_turn_idx {
+            Some(idx) if idx + 1 < c.turns.len() => &c.turns[..=idx],
+            _ => &c.turns[..],
+        };
+        let inherited_turns = prepare_inherited_turns(inherited_slice);
+        let inherited_token_usage = if is_truncated_fork {
+            Value::Null
+        } else {
+            c.token_usage.clone()
+        };
         let needs_replay_sync = c.discovered && !c.history_loaded && inherited_turns.is_empty();
         let now = now_ms();
         let confirmed_goal_support = mount
@@ -2354,10 +2424,11 @@ impl Antigravity {
             observed_checkpoint_step: None,
             observed_usage_step: None,
             edit_history_head: format!("agy-head-{}", inherited_turns.len()),
-            token_usage: c.token_usage.clone(),
+            token_usage: inherited_token_usage,
             goal: Value::Null,
             supports_native_goal: confirmed_goal_support,
             supports_native_fork: Some(true),
+            supports_native_fork_history: Some(confirmed_fork_history_support),
             supports_native_side: Some(confirmed_side_support),
             forked_from: Some(origin.clone()),
             side: None,
@@ -2497,6 +2568,7 @@ impl Antigravity {
             self.configured_context_window(&new_conv.config.instance_id()),
             catalog_goal_support,
             Some(true),
+            Some(confirmed_fork_history_support),
             Some(confirmed_side_support),
         );
         self.publish(json!({

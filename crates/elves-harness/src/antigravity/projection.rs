@@ -243,17 +243,38 @@ pub(crate) fn extract_tier(value: &Value) -> Option<Value> {
     }))
 }
 
+/// 解析 `agy` 版本号三元组 `(major, minor, patch)`，兼容 `v1.5.28` / `1.5.28-beta.1` / `agy 1.5.28` 等常见格式。
+pub(crate) fn parse_cli_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    for token in raw.split(|ch: char| ch.is_whitespace() || matches!(ch, '(' | ')' | ',' | ';')) {
+        let trimmed = token.trim().trim_start_matches(['v', 'V']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let core = trimmed.split(['-', '+']).next().unwrap_or("");
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok();
+        let minor = parts.next().and_then(|p| p.parse::<u64>().ok());
+        let patch = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+        if let (Some(maj), Some(min)) = (major, minor) {
+            return Some((maj, min, patch));
+        }
+    }
+    None
+}
+
+/// 1.5.28 新增能力最低版本门槛：
+/// - `agy login` / `agy login --status` / `agy logout` 顶层认证子命令；
+/// - `agy acp` `session/fork` 按轮次分叉（`_meta.jetbrains.air.fork.messageId`）。
+pub(crate) const AGY_1_5_28_MIN_VERSION: (u64, u64, u64) = (1, 5, 28);
+
 /// 判断 `agy acp` 版本是否支持运行中直接以 `session/prompt` 引导（1.5.0+）。
 pub(crate) fn supports_prompt_steering(init: &Value) -> bool {
-    let Some(version) = init["agentInfo"]["version"].as_str() else {
+    let Some((major, minor, _)) = init["agentInfo"]["version"]
+        .as_str()
+        .and_then(parse_cli_semver)
+    else {
         return false;
     };
-    let mut parts = version
-        .trim()
-        .split('.')
-        .filter_map(|p| p.parse::<u64>().ok());
-    let major = parts.next().unwrap_or(0);
-    let minor = parts.next().unwrap_or(0);
     (major, minor) >= (1, 5)
 }
 
@@ -267,6 +288,25 @@ pub(crate) fn supports_session_fork(init: &Value) -> bool {
     session_caps
         .and_then(|value| value.get("fork"))
         .is_some_and(|value| value.is_object() || value == &Value::Bool(true))
+}
+
+/// 判断 `agy acp` 是否支持按早期历史轮次分叉（`sessionCapabilities.fork` 且 `agentInfo.version >= 1.5.28`）。
+/// 官方 1.5.28 在 `agent_message_chunk`/`agent_thought_chunk` 下发 `step-<N>` 格式的 `messageId`，
+/// 并在 `session/fork` 中接受 `_meta.jetbrains.air.fork.messageId`，但未在 `agentCapabilities` 新增独立能力开关。
+pub(crate) fn supports_session_fork_at_turn(init: &Value) -> bool {
+    supports_session_fork(init)
+        && init["agentInfo"]["version"]
+            .as_str()
+            .and_then(parse_cli_semver)
+            .is_some_and(|ver| ver >= AGY_1_5_28_MIN_VERSION)
+}
+
+/// 从持久化的 `CachedCatalog.agent_info` 判定该实例是否支持 `agy 1.5.28+` 历史轮次分叉。
+pub(crate) fn agent_info_supports_1_5_28(agent_info: &Value) -> Option<bool> {
+    agent_info["version"]
+        .as_str()
+        .and_then(parse_cli_semver)
+        .map(|ver| ver >= AGY_1_5_28_MIN_VERSION)
 }
 
 /// 判断 `agy acp` 在 `initialize` 握手中是否宣告了 `_meta.antigravity.systemPrompt.append` 能力。
@@ -826,6 +866,18 @@ pub(crate) fn apply_session_update(
 ) -> UpdateEffect {
     let mut effect = UpdateEffect::default();
     let kind = update["sessionUpdate"].as_str().unwrap_or("");
+    // 1.5.28+ `agy acp` 在 `agent_message_chunk` / `agent_thought_chunk` 上附带 step 级 `messageId`（如 `step-12`），
+    // 记录到所属轮次供 `_meta.jetbrains.air.fork.messageId` 历史按轮分叉直接复用。
+    if matches!(
+        kind,
+        "agent_message_chunk" | "agent_message" | "agent_thought_chunk" | "agent_thought"
+    ) && let Some(mid) = update["messageId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+    {
+        turn["_agyForkMessageId"] = json!(mid);
+    }
     match kind {
         "agent_message_chunk" | "agent_message" => {
             let text = extract_content_text(&update["content"]);
@@ -1094,6 +1146,18 @@ pub(crate) fn apply_session_update_in_cooldown(
 ) -> UpdateEffect {
     let mut effect = UpdateEffect::default();
     let kind = update["sessionUpdate"].as_str().unwrap_or("");
+    // 1.5.28+ `agy acp` 在 `agent_message_chunk` / `agent_thought_chunk` 上附带 step 级 `messageId`（如 `step-12`），
+    // 记录到所属轮次供 `_meta.jetbrains.air.fork.messageId` 历史按轮分叉直接复用。
+    if matches!(
+        kind,
+        "agent_message_chunk" | "agent_message" | "agent_thought_chunk" | "agent_thought"
+    ) && let Some(mid) = update["messageId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+    {
+        turn["_agyForkMessageId"] = json!(mid);
+    }
     match kind {
         "agent_message_chunk" | "agent_message" => {
             let text = extract_content_text(&update["content"]);

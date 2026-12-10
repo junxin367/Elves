@@ -190,10 +190,13 @@ impl Antigravity {
         match handshake {
             Ok((client, init, auth)) => {
                 let supports_fork = projection::supports_session_fork(&init);
+                let supports_fork_history = projection::supports_session_fork_at_turn(&init);
                 let supports_side = projection::supports_side_threads(&init);
                 let target_tid =
                     (!c.id.starts_with("antigravity-pending-")).then_some(c.id.as_str());
                 self.record_fork_support(&instance_id, target_tid, supports_fork)
+                    .await;
+                self.record_fork_history_support(&instance_id, target_tid, supports_fork_history)
                     .await;
                 self.record_side_support(&instance_id, target_tid, supports_side)
                     .await;
@@ -635,6 +638,7 @@ impl Antigravity {
                 let gate = self.lock(&format!("catalog:{inst_id}")).await;
                 if let Ok(_guard) = gate.try_lock() {
                     let supports_session_fork = projection::supports_session_fork(&init);
+                    let supports_fork_history = projection::supports_session_fork_at_turn(&init);
                     let supports_side_threads = projection::supports_side_threads(&init);
                     let cached = CachedCatalog {
                         models,
@@ -663,6 +667,16 @@ impl Antigravity {
                             == version_epoch_before
                         {
                             fork_map.insert(inst_id.clone(), supports_session_fork);
+                        }
+                    }
+                    {
+                        let mut fork_history_map = self.fork_history_support.lock().await;
+                        if self
+                            .quota_version_epoch
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == version_epoch_before
+                        {
+                            fork_history_map.insert(inst_id.clone(), supports_fork_history);
                         }
                     }
                     {

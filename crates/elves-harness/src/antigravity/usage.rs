@@ -75,6 +75,9 @@ pub(super) struct CachedQuotaUsage {
     /// 记录当前 CLI 版本实测不支持 `agy usage`（`< 1.5.22`），避免稳态刷新反复冷启失败子进程；
     /// CLI 配置变化或 `agy update` 成功后自动清零重新探测。
     pub(super) cli_usage_unsupported: bool,
+    /// 记录当前 CLI 版本实测不支持 `agy login --status`（`< 1.5.28`），避免反复冷启失败子进程；
+    /// CLI 配置变化或 `agy update` 成功后自动清零重新探测。
+    pub(super) cli_login_status_unsupported: bool,
 }
 
 pub(super) struct CachedLocalQuotaMetrics {
@@ -639,12 +642,43 @@ impl Antigravity {
         last
     }
 
-    /// 终端 `agy acp --login` 以退出码 0 结束后调用：
-    /// - 用户要求（2026-12-10）：优先直接采用终端登录输出中提取的 `Logged in as <email>.` 邮箱立即更新账号身份，
-    ///   使前端立刻显示登录邮箱并避免登录后再额外拉起后台 TUI 补邮箱；
+    /// 从目录缓存的 `agent_info.version` 检查当前实例是否已知为 `agy 1.5.28+`（未知时返回 `None`）。
+    pub(crate) async fn cached_cli_supports_1_5_28(&self, instance_id: &str) -> Option<bool> {
+        let cat = self.catalog_store.get_fresh(instance_id).await?;
+        super::projection::agent_info_supports_1_5_28(&cat.agent_info)
+    }
+
+    async fn is_cli_login_status_marked_unsupported(&self, config: &EnvConfig) -> bool {
+        let instance = config.instance_id();
+        self.quota_usage_cache
+            .lock()
+            .await
+            .get(&instance)
+            .filter(|entry| entry.config == *config)
+            .is_some_and(|entry| entry.cli_login_status_unsupported)
+    }
+
+    async fn mark_cli_login_status_unsupported(&self, config: &EnvConfig, version_epoch: u64) {
+        if self
+            .quota_version_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != version_epoch
+        {
+            return;
+        }
+        let instance = config.instance_id();
+        let mut cache = self.quota_usage_cache.lock().await;
+        if let Some(entry) = cache.get_mut(&instance).filter(|entry| entry.config == *config) {
+            entry.cli_login_status_unsupported = true;
+        }
+    }
+
+    /// 终端 `agy login` / `agy acp --login` 或交互式纯 `agy` 引导终端结束后调用：
+    /// - 优先直接采用终端输出提取的邮箱；若未提取到（例如交互式纯 `agy` 引导终端或无管道降级），
+    ///   且 CLI 支持 `agy login --status`（1.5.28+），优先经无窗口 `agy login --status`（~1.2s，无 TUI）
+    ///   获取精确登录态与邮箱；
     /// - 随后执行轻量 ACP 目录/订阅探测（约 2 秒，确定登录态与订阅等级 tier）；
-    /// - 若终端未能提取到邮箱（例如降级直启或 CLI 输出格式变化）且 ACP 未明确报未登录，
-    ///   则在稳定 scope 上经合并编排器兜底触发一次 TUI 邮箱补齐，彻底消除并行改 scope 竞态与 `try_lock` 丢弃。
+    /// - 仅在旧版 CLI 或仍缺邮箱且 ACP 未明确报未登录时，才回退到后台 TUI 邮箱补齐。
     pub async fn on_terminal_login_completed(
         self: &Arc<Self>,
         config: &EnvConfig,
@@ -657,10 +691,31 @@ impl Antigravity {
         let instance = config.instance_id();
         self.clear_login_watch_if_token(&instance, watch_token);
         self.clear_login_probe_cooldown(&instance).await;
-        if let Some(email) = terminal_email
+        let mut resolved_email = terminal_email
             .as_deref()
-            .and_then(super::quota_identity::email)
+            .and_then(super::quota_identity::email);
+        if resolved_email.is_none()
+            && !self.is_cli_login_status_marked_unsupported(config).await
+            && self.cached_cli_supports_1_5_28(&instance).await != Some(false)
         {
+            let version_epoch = self
+                .quota_version_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
+            match native_cli_login_status(config).await {
+                CliLoginStatus::Authenticated { email: Some(email) } => {
+                    resolved_email = Some(email);
+                }
+                CliLoginStatus::Unauthenticated(_) => {
+                    // 用户未完成登录即退出终端，直接收尾不再拉起 ACP/TUI 探测。
+                    return;
+                }
+                CliLoginStatus::Unsupported => {
+                    self.mark_cli_login_status_unsupported(config, version_epoch).await;
+                }
+                CliLoginStatus::Authenticated { email: None } | CliLoginStatus::Failed(_) => {}
+            }
+        }
+        if let Some(email) = resolved_email {
             for _ in 0..2 {
                 let current = self.quota_identity(config).await;
                 let (_, matched) = self
@@ -692,6 +747,43 @@ impl Antigravity {
             )
             .await;
         }
+    }
+
+    /// 通过 `agy 1.5.28+` 原生无窗口 `agy logout` 清除目标实例保存的 OAuth 凭据，
+    /// 并同步排空该实例的共享 ACP 宿主、关闭后台 `quota_tui`、清理认证缓存并将原账号降为 `inactive` 保留档案。
+    pub(crate) async fn logout_cli_account(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+    ) -> Result<(), crate::ApiError> {
+        config
+            .validate()
+            .map_err(|err| crate::ApiError::new(400, format!("Antigravity 实例配置无效：{err}")))?;
+        let instance = config.instance_id();
+        if self.active_session_count(&instance).await > 0 {
+            return Err(crate::ApiError::new(
+                409,
+                "当前实例存在运行中的会话，请先停止后再退出登录",
+            ));
+        }
+        native_cli_logout(config).await?;
+        self.clear_login_watch(&instance);
+        self.clear_login_probe_cooldown(&instance).await;
+        self.acp_pool
+            .drain_hosts_by_instance(&instance, None, "logout");
+        self.quota_tui.close_instance(&instance).await;
+        let current = self.quota_identity(config).await;
+        let _ = self
+            .update_quota_identity(config, Some((&current.scope, None, None, true)))
+            .await;
+        self.catalog_store.soft_invalidate(&instance, || {}).await;
+        if let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
+            controller.shared_settings.instance_settings_changed(
+                &controller,
+                &instance,
+                &json!({}),
+            );
+        }
+        Ok(())
     }
 
     /// 会话实例设置页入口：立即返回多端统一的持久化账号邮箱与订阅等级；
@@ -833,6 +925,7 @@ impl Antigravity {
                             failure: Value::Null,
                             tier_probe: Some((scope.clone(), now)),
                             cli_usage_unsupported: false,
+                            cli_login_status_unsupported: false,
                         },
                     );
                 }
@@ -944,7 +1037,7 @@ impl Antigravity {
         let mut retain_on_error = true;
         let mut failure = Value::Null;
         let mut tui_email_verified = false;
-        let (mut tier_probe, mut cli_usage_unsupported, version_epoch) = {
+        let (mut tier_probe, mut cli_usage_unsupported, mut cli_login_status_unsupported, version_epoch) = {
             let cache = self.quota_usage_cache.lock().await;
             let epoch = self
                 .quota_version_epoch
@@ -952,17 +1045,85 @@ impl Antigravity {
             let state = cache
                 .get(&instance)
                 .filter(|entry| entry.config == *config)
-                .map(|entry| (entry.tier_probe.clone(), entry.cli_usage_unsupported))
-                .unwrap_or((None, false));
-            (state.0, state.1, epoch)
+                .map(|entry| {
+                    (
+                        entry.tier_probe.clone(),
+                        entry.cli_usage_unsupported,
+                        entry.cli_login_status_unsupported,
+                    )
+                })
+                .unwrap_or((None, false, false));
+            (state.0, state.1, state.2, epoch)
         };
         crate::cache::load(crate::cache::Kind::AntigravityQuota);
+        // 1.5.28+ 优化（用户要求 2026-12-10）：当需要核验邮箱/登录态（首次、超 24h、强刷或已登出重探）
+        // 且 CLI 支持 `agy usage` 与 `agy login --status` 时，优先走无窗口秒级 `agy login --status`（~1.2s），
+        // 直接拿到精确邮箱或未登录态，彻底避开脆弱的后台 ConPTY/WSL PTY `quota_tui` 启动与未引导超时；
+        // `< 1.5.28` 旧版收到 `unexpected argument "login"` 后记入缓存并无缝回落原有 `QuotaChannel` 策略。
+        let needs_email_check = force_tui_email || owner.needs_email_revalidate() || owner.signed_out;
+        let mut cli_verified_email_now = false;
+        let mut cli_confirmed_signed_out = false;
+        if needs_email_check
+            && !cli_usage_unsupported
+            && !cli_login_status_unsupported
+            && self.cached_cli_supports_1_5_28(&instance).await != Some(false)
+        {
+            match native_cli_login_status(config).await {
+                CliLoginStatus::Authenticated { email: Some(email) } => {
+                    let (updated, matched) = self
+                        .observe_quota_identity(
+                            config,
+                            Some((&expected, Some(email), None, false)),
+                        )
+                        .await;
+                    if !matched {
+                        return Value::Null;
+                    }
+                    expected = updated.scope;
+                    cli_verified_email_now = true;
+                    tui_email_verified = true;
+                }
+                CliLoginStatus::Unauthenticated(err_msg) => {
+                    crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "antigravity.quota_query_failed",
+                        json!({
+                            "instanceId": instance,
+                            "unauthenticated": true,
+                            "source": "cli_login_status",
+                            "error": err_msg,
+                        }),
+                    );
+                    let Some(out_scope) = self
+                        .mark_quota_unauthenticated(
+                            config,
+                            &expected,
+                            err_msg,
+                            &mut failure,
+                            &mut retain_on_error,
+                        )
+                        .await
+                    else {
+                        return Value::Null;
+                    };
+                    expected = out_scope;
+                    cli_confirmed_signed_out = true;
+                }
+                CliLoginStatus::Unsupported => {
+                    cli_login_status_unsupported = true;
+                }
+                CliLoginStatus::Authenticated { email: None } | CliLoginStatus::Failed(_) => {}
+            }
+        }
         // 通道选择策略：
+        // - 若 `agy login --status` 已确认邮箱，直接走纯无 TUI 的 `QuotaChannel::Cli`（`agy usage --json` + ACP 等级）；
         // - 已登出态且 CLI 支持 `agy usage --json` 时，优先走秒级 CLI 探测是否仍未登录（1~2 秒识别 401，避免 30 秒 TUI 卡死）；
         // - 已登录且邮箱在 24 小时有效期内、无需强制核对邮箱且支持 `agy usage` 时，稳态走轻量 CLI；
-        // - 其余情况（需要首次/强核邮箱，或旧版 CLI 不支持 `agy usage`）走官方 TUI `statusLine`。
-        let signed_out_cli_probe = owner.signed_out && !cli_usage_unsupported;
-        let primary = if signed_out_cli_probe {
+        // - 其余情况（旧版 CLI 不支持 `agy login --status` 且需核验邮箱，或旧版不支持 `agy usage`）走官方 TUI `statusLine`。
+        let signed_out_cli_probe = !cli_verified_email_now && owner.signed_out && !cli_usage_unsupported;
+        let primary = if cli_verified_email_now {
+            QuotaChannel::Cli
+        } else if signed_out_cli_probe {
             QuotaChannel::Cli
         } else if !force_tui_email
             && !owner.needs_email_revalidate()
@@ -974,19 +1135,24 @@ impl Antigravity {
             QuotaChannel::Tui
         };
         let secondary = primary.fallback();
-        let usage = match self
-            .probe_quota_channel(
-                primary,
-                config,
-                &instance,
-                &expected,
-                owner.signed_out,
-                &mut tier_probe,
-                force_tier_refresh,
-                signed_out_cli_probe,
-            )
-            .await
-        {
+        let effective_signed_out = owner.signed_out && !cli_verified_email_now;
+        let effective_force_tier = force_tier_refresh || (cli_verified_email_now && owner.signed_out);
+        let usage = if cli_confirmed_signed_out {
+            Value::Null
+        } else {
+            match self
+                .probe_quota_channel(
+                    primary,
+                    config,
+                    &instance,
+                    &expected,
+                    effective_signed_out,
+                    &mut tier_probe,
+                    effective_force_tier,
+                    signed_out_cli_probe,
+                )
+                .await
+            {
             QuotaChannelOutcome::StaleIdentity => return Value::Null,
             QuotaChannelOutcome::Complete {
                 expected: next_expected,
@@ -1342,6 +1508,7 @@ impl Antigravity {
                     }
                 }
             }
+            }
         };
         if intent.tier_conflict_origin {
             // 仅在真正执行完等级冲突核对后落位防抖：TUI 核实成功记 5 分钟防抖，瞬时失败仅 30 秒短退避。
@@ -1380,14 +1547,19 @@ impl Antigravity {
             let mut cache = self.quota_usage_cache.lock().await;
             // 刷新在途期间若发生 `agy update -> invalidate_version_caches`，单调 epoch 会推进，
             // 此时丢弃本次基于旧 CLI 进程产生的 `cli_usage_unsupported`，避免升级后被永久锁回 TUI 路径。
-            let effective_cli_unsupported = if self
+            let epoch_changed = self
                 .quota_version_epoch
                 .load(std::sync::atomic::Ordering::Acquire)
-                != version_epoch
-            {
+                != version_epoch;
+            let effective_cli_unsupported = if epoch_changed {
                 false
             } else {
                 cli_usage_unsupported
+            };
+            let effective_login_status_unsupported = if epoch_changed {
+                false
+            } else {
+                cli_login_status_unsupported
             };
             cache.insert(
                 instance,
@@ -1399,6 +1571,7 @@ impl Antigravity {
                     failure,
                     tier_probe,
                     cli_usage_unsupported: effective_cli_unsupported,
+                    cli_login_status_unsupported: effective_login_status_unsupported,
                 },
             );
         }
@@ -2713,6 +2886,200 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
     outcome.context("Antigravity usage 兜底读取超时")?
+}
+
+const CLI_LOGIN_STATUS_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_CLI_AUTH_OUTPUT: usize = 64 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CliLoginStatus {
+    Authenticated { email: Option<String> },
+    Unauthenticated(String),
+    Unsupported,
+    Failed(String),
+}
+
+/// 解析 `agy login --status`（1.5.28+）的退出码与输出。
+/// 实测旧版 `1.5.27` 会返回退出码 `0` 并在 stderr 打印 `Error: unexpected argument "login".`，
+/// 因此必须优先识别不支持提示，绝不能仅凭退出码 `0` 误判已登录。
+pub(super) fn parse_cli_login_status(
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> CliLoginStatus {
+    let combined = if stderr.is_empty() {
+        stdout.to_owned()
+    } else if stdout.is_empty() {
+        stderr.to_owned()
+    } else {
+        format!("{stdout}\n{stderr}")
+    };
+    let lower_combined = combined.to_ascii_lowercase();
+    if lower_combined.contains("unexpected argument \"login\"")
+        || lower_combined.contains("unknown command \"login\"")
+        || lower_combined.contains("unknown flag: --status")
+        || lower_combined.contains("flag provided but not defined: -status")
+    {
+        return CliLoginStatus::Unsupported;
+    }
+    let found_email = super::quota_identity::extract_terminal_login_email(&combined);
+    let lower_stdout = stdout.to_ascii_lowercase();
+    if success {
+        if found_email.is_some()
+            || lower_stdout.contains("signed in")
+            || lower_stdout.contains("logged in")
+            || lower_stdout.contains("authenticated")
+        {
+            return CliLoginStatus::Authenticated { email: found_email };
+        }
+        return CliLoginStatus::Failed(
+            cli_usage_stderr_summary(stderr)
+                .unwrap_or_else(|| "Antigravity login --status 未返回有效认证信息".to_owned()),
+        );
+    }
+    if lower_combined.contains("not signed in")
+        || lower_combined.contains("not logged in")
+        || lower_combined.contains("not authenticated")
+        || lower_combined.contains("no saved credentials")
+        || lower_combined.contains("unauthenticated")
+    {
+        return CliLoginStatus::Unauthenticated("Antigravity 当前实例未登录".to_owned());
+    }
+    let looks_like_runtime_error = lower_combined.contains("timeout")
+        || lower_combined.contains("timed out")
+        || lower_combined.contains("connection refused")
+        || lower_combined.contains("dns")
+        || lower_combined.contains("dial tcp")
+        || lower_combined.contains("eof")
+        || lower_combined.contains("failed to")
+        || lower_combined.contains("error:");
+    if exit_code == Some(1) && !looks_like_runtime_error {
+        return CliLoginStatus::Unauthenticated("Antigravity 当前实例未登录".to_owned());
+    }
+    CliLoginStatus::Failed(
+        cli_usage_stderr_summary(&combined)
+            .unwrap_or_else(|| format!("Antigravity login --status 退出异常（{exit_code:?}）")),
+    )
+}
+
+/// 通过官方无窗口 `agy login --status`（1.5.28+）查询登录态与官方邮箱，耗时约 1.2s，
+/// 不受未完成首次引导（`onboardingComplete: false`）阻挡且无需启动后台 TUI。
+async fn native_cli_login_status(config: &EnvConfig) -> CliLoginStatus {
+    let _lease = super::agy_update::lease_helper(config);
+    let mut cmd = match build_isolated_cli_command(config) {
+        Ok(cmd) => cmd,
+        Err(err) => return CliLoginStatus::Failed(format!("无法构造 agy login --status 命令：{err:#}")),
+    };
+    cmd.args(["login", "--status"]);
+    let mut child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => return CliLoginStatus::Failed(format!("无法启动 agy login --status：{err}")),
+    };
+    #[cfg(windows)]
+    let job = super::quota_tui::ProcessJob::attach(child.raw_handle()).ok();
+    let outcome = tokio::time::timeout(CLI_LOGIN_STATUS_TIMEOUT, async {
+        let stdout = child.stdout.take().context("stdout 不可用")?;
+        let stderr = child.stderr.take().context("stderr 不可用")?;
+        let (out_res, err_res) = tokio::join!(
+            read_pipe_bounded(stdout, MAX_CLI_AUTH_OUTPUT),
+            read_pipe_bounded(stderr, MAX_CLI_AUTH_OUTPUT),
+        );
+        let (stdout_bytes, _) = out_res.unwrap_or_default();
+        let (stderr_bytes, _) = err_res.unwrap_or_default();
+        let status = child.wait().await?;
+        let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        Ok::<_, anyhow::Error>(parse_cli_login_status(
+            status.success(),
+            status.code(),
+            &stdout_text,
+            &stderr_text,
+        ))
+    })
+    .await;
+    match outcome {
+        Ok(Ok(parsed)) => parsed,
+        Ok(Err(err)) => CliLoginStatus::Failed(format!("读取 agy login --status 输出失败：{err:#}")),
+        Err(_) => {
+            #[cfg(windows)]
+            if let Some(ref job) = job {
+                job.terminate();
+            }
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            CliLoginStatus::Failed("Antigravity login --status 读取超时".to_owned())
+        }
+    }
+}
+
+/// 通过官方无窗口 `agy logout`（1.5.28+）清除当前实例保存的 OAuth 凭据。
+async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
+    let _lease = super::agy_update::lease_helper(config);
+    let mut cmd = build_isolated_cli_command(config)
+        .map_err(|err| crate::ApiError::new(500, format!("无法构造 agy logout 命令：{err:#}")))?;
+    cmd.arg("logout");
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| crate::ApiError::new(500, format!("无法启动 agy logout：{err}")))?;
+    #[cfg(windows)]
+    let job = super::quota_tui::ProcessJob::attach(child.raw_handle()).ok();
+    let outcome = tokio::time::timeout(CLI_LOGIN_STATUS_TIMEOUT, async {
+        let stdout = child.stdout.take().context("stdout 不可用")?;
+        let stderr = child.stderr.take().context("stderr 不可用")?;
+        let (out_res, err_res) = tokio::join!(
+            read_pipe_bounded(stdout, MAX_CLI_AUTH_OUTPUT),
+            read_pipe_bounded(stderr, MAX_CLI_AUTH_OUTPUT),
+        );
+        let (stdout_bytes, _) = out_res.unwrap_or_default();
+        let (stderr_bytes, _) = err_res.unwrap_or_default();
+        let status = child.wait().await?;
+        let stdout_text = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes).into_owned();
+        Ok::<_, anyhow::Error>((status, stdout_text, stderr_text))
+    })
+    .await;
+    let (status, stdout_text, stderr_text) = match outcome {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(err)) => {
+            return Err(crate::ApiError::new(500, format!("执行 agy logout 失败：{err:#}")));
+        }
+        Err(_) => {
+            #[cfg(windows)]
+            if let Some(ref job) = job {
+                job.terminate();
+            }
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err(crate::ApiError::new(504, "执行 agy logout 超时"));
+        }
+    };
+    let lower = format!("{stdout_text}\n{stderr_text}").to_ascii_lowercase();
+    if lower.contains("unexpected argument \"logout\"")
+        || lower.contains("unknown command \"logout\"")
+    {
+        return Err(crate::ApiError::new(
+            409,
+            "当前 Antigravity CLI 版本不支持命令行退出登录（需要 agy 1.5.28 及以上），请先升级后重试",
+        ));
+    }
+    if !status.success() {
+        let detail = cli_usage_stderr_summary(&stderr_text)
+            .or_else(|| cli_usage_stderr_summary(&stdout_text))
+            .unwrap_or_else(|| format!("退出码 {:?}", status.code()));
+        return Err(crate::ApiError::new(502, format!("退出登录失败：{detail}")));
+    }
+    Ok(())
 }
 
 fn normalize_tui_usage(raw: &Value, observed_at: u64, host_local: bool) -> Value {

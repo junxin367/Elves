@@ -169,6 +169,9 @@ pub(super) struct Conversation {
     /// 该会话 ACP `initialize` 实测是否宣告了标准 `sessionCapabilities.fork` 能力。
     #[serde(default)]
     pub(super) supports_native_fork: Option<bool>,
+    /// 该会话 ACP `initialize` 实测是否支持按历史轮次分叉（`sessionCapabilities.fork` 且 `agy >= 1.5.28`）。
+    #[serde(default)]
+    pub(super) supports_native_fork_history: Option<bool>,
     /// 该会话 ACP `initialize` 实测是否同时宣告了侧边会话所需的 `sessionCapabilities.fork` 与 `_meta.antigravity.systemPrompt.append`。
     #[serde(default)]
     pub(super) supports_native_side: Option<bool>,
@@ -1322,9 +1325,11 @@ impl Conversation {
             catalog_supports_goal,
             None,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn view_with_capabilities(
         &self,
         has_waiting_request: bool,
@@ -1332,6 +1337,7 @@ impl Conversation {
         configured_context_window: Option<u64>,
         catalog_supports_goal: Option<bool>,
         catalog_supports_fork: Option<bool>,
+        catalog_supports_fork_history: Option<bool>,
         catalog_supports_side: Option<bool>,
     ) -> Value {
         let instance_id = self.config.instance_id();
@@ -1344,12 +1350,15 @@ impl Conversation {
         // 且原生 agy acp 仅支持单轮 `/goal <objective>`，不支持暂停、恢复、编辑或清除，不能在宿主侧伪造。
         let known_goal_support = self.supports_native_goal.or(catalog_supports_goal);
         let supports_native_goal = known_goal_support.unwrap_or(false);
-        // 用户要求（2026-12-07）：Antigravity 接入标准 ACP `session/fork`，按 `initialize` 宣告的
-        // `sessionCapabilities.fork` 动态开放最后一条已结束回复的 `⋯ → 分支到新聊天`（输入区 `/fork` 已统一移除）；
-        // 实时实例级 `catalog_supports_fork` 优先于单会话历史落盘值，确保手动升级 CLI 后立即生效，
-        // 且官方 ACP 仅支持从最新进度分支（不支持早期历史轮次截断），因此 `forkHistory` 固定为 false。
+        // Antigravity 标准 ACP `session/fork`：按 `initialize` 宣告的 `sessionCapabilities.fork` 开放分支；
+        // `agy >= 1.5.28` 通过 `_meta.jetbrains.air.fork.messageId` 进一步解锁历史任意轮次分叉（`forkHistory: true`）；
+        // 实时实例级目录探测结果优先于单会话历史落盘值，确保升级 CLI 后立即生效。
         let known_fork_support = catalog_supports_fork.or(self.supports_native_fork);
         let supports_native_fork = known_fork_support.unwrap_or(false) && !self.native_id.is_empty();
+        let known_fork_history_support =
+            catalog_supports_fork_history.or(self.supports_native_fork_history);
+        let supports_native_fork_history =
+            supports_native_fork && known_fork_history_support.unwrap_or(false) && !self.is_side();
         // 用户要求（2026-12-07）：Antigravity 侧边会话须同时依赖 `sessionCapabilities.fork` 与
         // `_meta.antigravity.systemPrompt.append`，仅主会话开放创建入口，侧边会话禁止嵌套。
         let known_side_support = catalog_supports_side.or(self.supports_native_side);
@@ -1384,7 +1393,7 @@ impl Conversation {
             "compact": true,
             "sessionPermissions": true,
             "forkThread": supports_native_fork,
-            "forkHistory": false,
+            "forkHistory": supports_native_fork_history,
         });
         let active = self.active();
         let status = if has_waiting_request {
@@ -1500,6 +1509,7 @@ impl Conversation {
             "goal": known_goal_support,
             "compact": true,
             "fork": known_fork_support,
+            "forkHistory": known_fork_history_support,
             "side": known_side_support,
         });
         if let Some(side) = &self.side {

@@ -216,24 +216,43 @@ export function threadForkAllowed(id = readMainSessionState().selectedId) {
     && relatedSessionView?.threadId !== id;
 }
 export function threadForkHistoryAllowed(id = readMainSessionState().selectedId) {
-  // 用户要求（2026-12-07）：Antigravity ACP 仅支持从最新进度分支（服务端声明 `forkHistory: false`），
-  // 较早历史回复不提供分支入口；Codex 保持支持任意已结束历史轮次分支。
+  // Antigravity ACP 1.5.28+ 支持按轮次 `session/fork`（服务端声明 `forkHistory: true`），
+  // 旧版 CLI 仍声明 `forkHistory: false` 仅开放最新轮次分支；Codex 保持支持任意已结束历史轮次分支。
   const thread = readMainSessionState().thread;
   return thread?.id === id && thread.capabilities?.forkHistory !== false;
 }
-export function syncAntigravityForkCapability(instanceId, supported) {
-  if (typeof supported !== "boolean") return false;
+export function syncAntigravityForkCapability(instanceId, supported, forkHistorySupported = undefined) {
+  const hasFork = typeof supported === "boolean";
+  const hasForkHistory = typeof forkHistorySupported === "boolean";
+  if (!hasFork && !hasForkHistory) return false;
   const main = readMainSessionState();
   const thread = main.thread;
   if (!thread || main.creating || thread.backend !== "antigravity"
       || thread.viewKind === "subagent" || thread.viewKind === "side" || thread.serviceSide === true) return false;
   if (instanceId && thread.instanceId && thread.instanceId !== instanceId) return false;
   const hasNativeId = typeof thread.nativeId === "string" && thread.nativeId !== "";
-  const nextFork = supported && hasNativeId;
-  if (thread.nativeCapabilities?.fork === supported && thread.capabilities?.forkThread === nextFork) return false;
+  const effectiveForkRaw = hasFork ? supported : (thread.nativeCapabilities?.fork === true);
+  const nextFork = effectiveForkRaw && hasNativeId;
+  const nextForkHistory = hasForkHistory
+    ? (forkHistorySupported && nextFork)
+    : (nextFork && thread.capabilities?.forkHistory === true);
+  const sameFork = !hasFork
+    || (thread.nativeCapabilities?.fork === supported && thread.capabilities?.forkThread === nextFork);
+  const sameForkHistory = !hasForkHistory
+    ? (thread.capabilities?.forkHistory === nextForkHistory)
+    : (thread.nativeCapabilities?.forkHistory === forkHistorySupported && thread.capabilities?.forkHistory === nextForkHistory);
+  if (sameFork && sameForkHistory) return false;
   const patch = {
-    nativeCapabilities: { ...(thread.nativeCapabilities || {}), fork: supported },
-    capabilities: { ...(thread.capabilities || {}), forkThread: nextFork }
+    nativeCapabilities: {
+      ...(thread.nativeCapabilities || {}),
+      ...(hasFork ? { fork: supported } : {}),
+      ...(hasForkHistory ? { forkHistory: forkHistorySupported } : {})
+    },
+    capabilities: {
+      ...(thread.capabilities || {}),
+      ...(hasFork ? { forkThread: nextFork } : {}),
+      forkHistory: nextForkHistory
+    }
   };
   let updated = false;
   if (typeof getConversationPanesForThread === "function") {

@@ -156,6 +156,7 @@ pub(super) async fn connection_view(
     adapter_read_only: bool,
     allow_probe: bool,
     force_reprobe: bool,
+    agy_cli_supports_1_5_28: bool,
 ) -> Value {
     match target.backend.as_str() {
         "codex" => {
@@ -397,7 +398,8 @@ pub(super) async fn connection_view(
                 "plan": plan,
                 "emailProbing": email_probing,
                 "canConfigureApi": false,
-                "canLogin": !authenticated && can_configure_desktop_api
+                "canLogin": !authenticated && can_configure_desktop_api,
+                "canLogout": authenticated && can_configure_desktop_api && agy_cli_supports_1_5_28
             })
         }
         _ => json!({
@@ -1619,6 +1621,7 @@ async fn api_settings_inner(
         false,
         false,
         false,
+        false,
     )
     .await;
     authorization
@@ -1673,37 +1676,186 @@ struct LoginCliSpec {
     display_command: String,
     window_title: String,
     disable_agy_auto_update: bool,
+    /// 用户要求（2026-12-10）：Antigravity 未完成 CLI 首次引导时经确认弹窗直接拉起交互式纯 `agy` 终端
+    /// 一并完成登录与首次引导；交互式全屏 TUI 严禁管道捕获 stdout/stderr，退出时统一触发登录态核验。
+    interactive_agy_onboarding: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgyOnboardingCheck {
+    Completed,
+    Required,
+    Unreadable,
+}
+
+fn parse_antigravity_onboarding_json(text: &str) -> AgyOnboardingCheck {
+    let completed = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| value.get("onboardingComplete").and_then(Value::as_bool))
+        == Some(true);
+    if completed {
+        AgyOnboardingCheck::Completed
+    } else {
+        AgyOnboardingCheck::Required
+    }
+}
+
+/// 只读检查目标 Antigravity 实例 `~/.gemini/antigravity-cli/cache/onboarding.json` 是否已完成首次 CLI 引导。
+/// 仅读取本地非敏感引导布尔标记，绝不读取任何登录凭据或绕过官方 CLI 请求上游。
+fn check_antigravity_onboarding_local_paths(
+    gemini_root: &Path,
+    home_root: Option<&Path>,
+    is_wsl: bool,
+) -> AgyOnboardingCheck {
+    let onboarding_path = gemini_root
+        .join("antigravity-cli")
+        .join("cache")
+        .join("onboarding.json");
+    if let Ok(meta) = std::fs::metadata(&onboarding_path)
+        && meta.len() > 64 * 1024
+    {
+        return AgyOnboardingCheck::Unreadable;
+    }
+    match std::fs::read_to_string(&onboarding_path) {
+        Ok(text) => parse_antigravity_onboarding_json(&text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if is_wsl {
+                // WSL 经 \\wsl.localhost 访问时，仅当目标用户 Home 目录确认为可读目录，才直接判定未引导；
+                // 否则交给隐藏 wsl.exe 兜底复核，防止发行版未挂载或权限差异导致误判。
+                if home_root.is_some_and(Path::is_dir) {
+                    AgyOnboardingCheck::Required
+                } else {
+                    AgyOnboardingCheck::Unreadable
+                }
+            } else {
+                AgyOnboardingCheck::Required
+            }
+        }
+        Err(_) => AgyOnboardingCheck::Unreadable,
+    }
+}
+
+#[cfg(windows)]
+async fn check_wsl_antigravity_onboarding_via_cli(
+    distribution: &str,
+    user: &str,
+) -> AgyOnboardingCheck {
+    let dist = distribution.trim();
+    let wsl_user = user.trim();
+    if dist.is_empty()
+        || dist.chars().any(char::is_control)
+        || wsl_user.chars().any(char::is_control)
+    {
+        return AgyOnboardingCheck::Unreadable;
+    }
+    let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
+    cmd.kill_on_drop(true);
+    cmd.arg("--distribution").arg(dist);
+    if !wsl_user.is_empty() {
+        cmd.arg("--user").arg(wsl_user);
+    }
+    cmd.args([
+        "--cd",
+        "~",
+        "--exec",
+        "/bin/sh",
+        "-c",
+        "p=\"$HOME/.gemini/antigravity-cli/cache/onboarding.json\"; if [ -f \"$p\" ]; then head -c 65536 \"$p\"; else printf '__ELVES_ONBOARDING_MISSING__'; fi",
+    ]);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => out,
+        _ => return AgyOnboardingCheck::Unreadable,
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    if text.trim() == "__ELVES_ONBOARDING_MISSING__" {
+        return AgyOnboardingCheck::Required;
+    }
+    parse_antigravity_onboarding_json(&text)
+}
+
+async fn check_antigravity_onboarding(
+    target: &ConfigFile,
+    environment: &crate::preferences::Environment,
+) -> AgyOnboardingCheck {
+    let is_wsl = !environment.distribution.trim().is_empty();
+    let direct = if let Some(gemini_root) = target.antigravity_root.clone() {
+        let home_root = target.antigravity_home_root.clone();
+        tokio::task::spawn_blocking(move || {
+            check_antigravity_onboarding_local_paths(&gemini_root, home_root.as_deref(), is_wsl)
+        })
+        .await
+        .unwrap_or(AgyOnboardingCheck::Unreadable)
+    } else {
+        AgyOnboardingCheck::Unreadable
+    };
+    if direct != AgyOnboardingCheck::Unreadable {
+        return direct;
+    }
+    #[cfg(windows)]
+    if is_wsl {
+        return check_wsl_antigravity_onboarding_via_cli(
+            &environment.distribution,
+            &environment.user,
+        )
+        .await;
+    }
+    AgyOnboardingCheck::Unreadable
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgyLoginMode {
+    /// `< 1.5.28` 或版本未知时的兼容登录命令 `agy acp --login`。
+    AcpLogin,
+    /// `1.5.28+` 已引导实例的官方顶层登录命令 `agy login`（原生支持 SSH / 无头 Linux 自动粘贴授权码）。
+    TopLevelLogin,
+    /// 未完成首次 CLI 引导时，经确认弹窗直接拉起原生 TTY 纯 `agy` 一次完成登录与引导。
+    InteractiveOnboarding,
 }
 
 fn login_cli_spec(
     backend: &str,
     executable: &str,
     distribution: &str,
+    agy_mode: AgyLoginMode,
 ) -> Result<LoginCliSpec, ApiError> {
-    let exe = executable.trim();
-    if exe.is_empty() || exe.chars().any(char::is_control) {
+    let raw_exe = executable.trim();
+    if raw_exe.is_empty() || raw_exe.chars().any(char::is_control) {
         return Err(ApiError::new(
             409,
             "未检测到当前实例的可执行文件，请先确认安装状态",
         ));
     }
+    let exe = if distribution.trim().is_empty() {
+        raw_exe.strip_prefix(r"\\?\").unwrap_or(raw_exe)
+    } else {
+        raw_exe
+    };
     let env_label = if distribution.trim().is_empty() {
         "本机".to_owned()
     } else {
         format!("WSL {}", distribution.trim())
     };
-    let (args, display_command, brand_label, disable_agy_auto_update) = match backend {
-        "codex" => (vec!["login"], "codex login", "Codex", false),
-        "claude" => (vec!["auth", "login"], "claude auth login", "Claude", false),
-        "antigravity" => (vec!["acp", "--login"], "agy acp --login", "Antigravity", true),
+    let onboarding = backend == "antigravity" && agy_mode == AgyLoginMode::InteractiveOnboarding;
+    let (args, display_command, brand_label, disable_agy_auto_update, title_action) = match backend {
+        "codex" => (vec!["login"], "codex login", "Codex", false, "登录"),
+        "claude" => (vec!["auth", "login"], "claude auth login", "Claude", false, "登录"),
+        "antigravity" => match agy_mode {
+            AgyLoginMode::InteractiveOnboarding => (vec![], "agy", "Antigravity", true, "登录与引导"),
+            AgyLoginMode::TopLevelLogin => (vec!["login"], "agy login", "Antigravity", true, "登录"),
+            AgyLoginMode::AcpLogin => (vec!["acp", "--login"], "agy acp --login", "Antigravity", true, "登录"),
+        },
         _ => return Err(ApiError::new(400, "当前实例不支持终端账号登录")),
     };
     Ok(LoginCliSpec {
         executable: exe.to_owned(),
         args,
         display_command: display_command.to_owned(),
-        window_title: format!("{brand_label} 登录 · {env_label}"),
+        window_title: format!("{brand_label} {title_action} · {env_label}"),
         disable_agy_auto_update,
+        interactive_agy_onboarding: onboarding,
     })
 }
 
@@ -1862,7 +2014,7 @@ fn render_windows_login_capture_ps1(
         "$psi.StandardOutputEncoding = $utf8NoBom",
         "$psi.StandardErrorEncoding = $utf8NoBom",
         "$ansiRe = [regex]'\\x1b(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\))'",
-        "$loggedInRe = [regex]'(?i)(?:logged in as|oauth:\\s*authenticated successfully as)\\s+([^\\s]+)'",
+        "$loggedInRe = [regex]'(?i)(?:logged in as|signed in as|oauth:\\s*authenticated successfully as)\\s+([^\\s]+)'",
         "$emailRe = [regex]'^[^\\s@]+@[^\\s@]+$'",
         "$stripChars = [char[]]('.,;!:\"''`()<>[]'.ToCharArray())",
         "$script:foundEmail = $null",
@@ -1977,10 +2129,11 @@ fn render_windows_login_batch_script(
     }
     // 使用临时 .cmd 批处理承载复合命令，并使用 goto 标签代替 `if (...) else (...)` 括号块，
     // 彻底免疫路径中含空格、括号 `(` `)` 及 `desktop_launch::quoted()` 对 `cmd.exe /c` 参数引号转义的影响；
-    // 使用 `EQU 0` 精确比对退出码，避免 Ctrl+C 负退出码被误判为成功。
+    // 显式关闭延迟环境变量扩展防止路径中的 `!` 被误作变量展开；使用 `EQU 0` 精确比对退出码。
     let mut lines = vec![
         "@echo off".to_owned(),
         "chcp 65001 >nul".to_owned(),
+        "setlocal DisableDelayedExpansion".to_owned(),
     ];
     if spec.disable_agy_auto_update {
         lines.push(format!(
@@ -1990,6 +2143,27 @@ fn render_windows_login_batch_script(
         ));
     }
     let sig_safe = signal_file.and_then(safe_windows_signal_path);
+    if spec.interactive_agy_onboarding {
+        // 交互式纯 `agy` 首次引导+登录必须直连原生控制台 TTY（严禁经 PowerShell 管道捕获输出）；
+        // 用户通过 `/exit` 或 `Ctrl+C` 退出时均写入 `ok` 信号，由后台轻量 ACP 核验真实登录态并补齐邮箱。
+        lines.push(
+            "echo 正在启动 Antigravity CLI，请按界面提示依次完成登录与首次引导；完成后输入 /exit 或按 Ctrl+C 退出并关闭窗口，回到 Elves 将自动刷新状态。"
+                .to_owned(),
+        );
+        lines.push("echo.".to_owned());
+        lines.push(cmd_line);
+        lines.push("set \"ELVES_EXIT=%ERRORLEVEL%\"".to_owned());
+        if let Some(sig) = sig_safe {
+            let tmp = format!("{sig}.tmp");
+            lines.push(format!(">\"{tmp}\" echo ok"));
+            lines.push(format!("move /y \"{tmp}\" \"{sig}\" >nul 2>nul"));
+        }
+        lines.push("echo.".to_owned());
+        lines.push("echo Antigravity CLI 已退出，可按回车键关闭窗口。".to_owned());
+        lines.push("pause".to_owned());
+        lines.push("exit /b %ELVES_EXIT%".to_owned());
+        return Ok(lines.join("\r\n") + "\r\n");
+    }
     let ps1_safe = (spec.disable_agy_auto_update && sig_safe.is_some())
         .then(|| capture_ps1.and_then(safe_windows_signal_path))
         .flatten();
@@ -2057,7 +2231,8 @@ fn render_wsl_login_shell_script(
     // - 有状态信号文件时挂接 `EXIT` trap，确保 `Ctrl+C` 或提前关窗也能原子写入 `fail`，避免登录等待轮询空转至超时；
     // - 必须使用纯 LF（`\n`），禁止写入 `\r\n`，否则 Linux Bash 解析报错。
     let signal_mnt = signal_file.and_then(windows_path_to_wsl_mnt);
-    let capture_agy_email = spec.disable_agy_auto_update && signal_mnt.is_some();
+    let capture_agy_email =
+        spec.disable_agy_auto_update && !spec.interactive_agy_onboarding && signal_mnt.is_some();
     let mut lines = Vec::new();
     if spec.disable_agy_auto_update {
         lines.push(format!(
@@ -2066,6 +2241,37 @@ fn render_wsl_login_shell_script(
             crate::antigravity::agy_update::AGY_DISABLE_AUTO_UPDATE_VALUE
         ));
     }
+    if spec.interactive_agy_onboarding {
+        if let Some(ref mnt) = signal_mnt {
+            lines.push("signaled=0".to_owned());
+            lines.push("on_exit() {".to_owned());
+            lines.push("  if [ \"$signaled\" -eq 0 ]; then".to_owned());
+            lines.push("    signaled=1".to_owned());
+            lines.push(format!(
+                "    (printf 'ok\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
+            ));
+            lines.push("  fi".to_owned());
+            lines.push("}".to_owned());
+            lines.push("trap on_exit EXIT HUP INT TERM".to_owned());
+        }
+        lines.push(
+            "echo \"正在启动 Antigravity CLI，请按界面提示依次完成登录与首次引导；完成后输入 /exit 或按 Ctrl+C 退出并关闭窗口，回到 Elves 将自动刷新状态。\""
+                .to_owned(),
+        );
+        lines.push("echo \"\"".to_owned());
+        lines.push("\"$@\"".to_owned());
+        lines.push("code=$?".to_owned());
+        if let Some(ref mnt) = signal_mnt {
+            lines.push("signaled=1".to_owned());
+            lines.push(format!(
+                "(printf 'ok\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
+            ));
+        }
+        lines.push("echo \"\"".to_owned());
+        lines.push("echo \"Antigravity CLI 已退出，可按回车键关闭窗口。\"".to_owned());
+        lines.push("read -r _".to_owned());
+        return lines.join("\n") + "\n";
+    }
     if let Some(ref mnt) = signal_mnt {
         lines.push("signaled=0".to_owned());
         lines.push("on_exit() {".to_owned());
@@ -2073,6 +2279,7 @@ fn render_wsl_login_shell_script(
             lines.push(format!("  rm -f '{mnt}.email' 2>/dev/null || true"));
         }
         lines.push("  if [ \"$signaled\" -eq 0 ]; then".to_owned());
+        lines.push("    signaled=1".to_owned());
         lines.push(format!(
             "    (printf 'fail\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
         ));
@@ -2088,7 +2295,7 @@ fn render_wsl_login_shell_script(
             "import codecs, os, re, select, signal, subprocess, sys, time",
             "email_path, cmd = sys.argv[1], sys.argv[2:]",
             "ansi_re = re.compile(r\"\\x1b(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\))\")",
-            "logged_in_re = re.compile(r\"(?:logged in as|oauth:\\s*authenticated successfully as)\\s+([^\\s]+)\", re.IGNORECASE)",
+            "logged_in_re = re.compile(r\"(?:logged in as|signed in as|oauth:\\s*authenticated successfully as)\\s+([^\\s]+)\", re.IGNORECASE)",
             "email_re = re.compile(r\"^[^\\s@]+@[^\\s@]+$\")",
             "strip_chars = \".,;:\\x27\\\"`()<>[]!\"",
             "found_email = None",
@@ -2287,9 +2494,15 @@ fn build_windows_login_launch_request(
             } else {
                 String::new()
             };
-            let script = format!(
-                "{prefix}{BASH_RUN_ARGS_ZERO_DQ}; code=$?; echo ''; if [ $code -eq 0 ]; then {ok_signal_stmt}echo '登录流程已结束，可按回车键关闭窗口。'; else {fail_signal_stmt}echo '登录未完成（退出码 '$code'），请查看上方输出后按回车键关闭窗口。'; fi; read -r _"
-            );
+            let script = if spec.interactive_agy_onboarding {
+                format!(
+                    "{prefix}{BASH_RUN_ARGS_ZERO_DQ}; {ok_signal_stmt}echo ''; echo 'Antigravity CLI 已退出，可按回车键关闭窗口。'; read -r _"
+                )
+            } else {
+                format!(
+                    "{prefix}{BASH_RUN_ARGS_ZERO_DQ}; code=$?; echo ''; if [ $code -eq 0 ]; then {ok_signal_stmt}echo '登录流程已结束，可按回车键关闭窗口。'; else {fail_signal_stmt}echo '登录未完成（退出码 '$code'），请查看上方输出后按回车键关闭窗口。'; fi; read -r _"
+                )
+            };
             build_wsl_login_exec_args(
                 dist,
                 wsl_user,
@@ -2369,12 +2582,17 @@ fn build_windows_login_launch_request(
 }
 
 /// 用户主动在「设置 → 会话实例 → 接入方式」点击登录按钮时，在本机打开可见终端执行对应实例原生 CLI 登录命令。
+/// 前置优化（用户要求 2026-12-10）：Antigravity 触发登录且尚未显式确认引导时，先只读检查目标实例
+/// `~/.gemini/antigravity-cli/cache/onboarding.json` 的 `onboardingComplete` 状态；未完成引导时不直接跑
+/// `agy acp --login`，而是返回 `onboardingRequired: true` 由前端弹出确认弹窗，用户确认后直接拉起纯 `agy`
+/// 交互终端一并完成登录与首次引导并维持登录自动刷新轮询。
 /// 安全边界：仅允许本机桌面客户端且非只读会话调用，远程网页、PWA 与 Android 返回 403。
 pub(super) async fn launch_instance_login(
     state: &WebState,
     target: &ConfigFile,
     environment: &crate::preferences::Environment,
     instance: &str,
+    confirm_onboarding: bool,
     authorization: &HarnessAuthorization,
 ) -> Result<Value, ApiError> {
     authorization
@@ -2414,7 +2632,63 @@ pub(super) async fn launch_instance_login(
             .unwrap_or_default(),
         _ => String::new(),
     };
-    let spec = login_cli_spec(&target.backend, &executable, &environment.distribution)?;
+    let agy_mode = if target.backend != "antigravity" {
+        AgyLoginMode::AcpLogin
+    } else if confirm_onboarding {
+        AgyLoginMode::InteractiveOnboarding
+    } else {
+        if check_antigravity_onboarding(target, environment).await == AgyOnboardingCheck::Required {
+            // 先验证 executable 非空合法，避免未安装时先弹引导弹窗。
+            let validated = login_cli_spec(
+                &target.backend,
+                &executable,
+                &environment.distribution,
+                AgyLoginMode::InteractiveOnboarding,
+            )?;
+            let agy_cfg = target.antigravity_config.clone().unwrap_or_else(|| {
+                crate::antigravity::acp::EnvConfig {
+                    distribution: environment.distribution.clone(),
+                    user: environment.user.clone(),
+                    executable: validated.executable.clone(),
+                }
+            });
+            let label = crate::antigravity::instance_display_label(&agy_cfg);
+            let command = crate::antigravity::onboarding_display_command(&agy_cfg);
+            return Ok(json!({
+                "ok": true,
+                "launched": false,
+                "onboardingRequired": true,
+                "instanceLabel": label,
+                "command": command,
+                "message": format!(
+                    "当前 Antigravity 实例（{label}）尚未完成 CLI 首次引导，请先在终端启动 agy 依次完成登录与首次引导。"
+                )
+            }));
+        }
+        // 已引导的 Antigravity 实例在确认 CLI >= 1.5.28 时优先切到官方顶层 `agy login`
+        // （内置无头/WSL 粘贴授权码兜底），低版本或版本未知时安全回落 `agy acp --login`。
+        let supports_top_level = match state.controller.antigravity.cached_cli_supports_1_5_28(instance).await {
+            Some(flag) => flag,
+            None => match target.antigravity_config.as_ref() {
+                Some(cfg) => matches!(
+                    super::runtime::probe_antigravity_version(cfg, false).await,
+                    Ok((ver, _)) if ver >= crate::antigravity::AGY_1_5_28_MIN_VERSION
+                ),
+                None => false,
+            },
+        };
+        if supports_top_level {
+            AgyLoginMode::TopLevelLogin
+        } else {
+            AgyLoginMode::AcpLogin
+        }
+    };
+    let spec = login_cli_spec(
+        &target.backend,
+        &executable,
+        &environment.distribution,
+        agy_mode,
+    )?;
 
     #[cfg(windows)]
     {
@@ -2463,6 +2737,7 @@ pub(super) async fn launch_instance_login(
         let login_script = if let Some(ref dir) = signal_dir {
             if environment.distribution.trim().is_empty() {
                 if spec.disable_agy_auto_update
+                    && !spec.interactive_agy_onboarding
                     && let Some(ref sig_path) = agy_signal_path
                 {
                     let email_path = std::path::PathBuf::from(format!("{}.email", sig_path.display()));
@@ -2576,6 +2851,7 @@ pub(super) async fn launch_instance_login(
         if let (Some(agy_cfg), Some(watch_token)) = (agy_cfg, agy_watch_token) {
             let antigravity = state.controller.antigravity.clone();
             let instance_id = instance.to_owned();
+            let wait_for_terminal_exit = spec.interactive_agy_onboarding;
             tokio::spawn(async move {
                 let _login_lease = agy_login_lease;
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
@@ -2606,7 +2882,12 @@ pub(super) async fn launch_instance_login(
                         }
                         return;
                     }
-                    if !antigravity.is_login_watch_token_active(&instance_id, watch_token) {
+                    // 交互式引导+登录期间，用户完成 OAuth 后可能仍在走配色引导步骤：
+                    // 即使轮询已提前探测到登录并清除了 watch_token，也必须继续持有 helper 租约等待终端退出信号，
+                    // 以便在引导彻底落盘后再次触发 `on_terminal_login_completed` 补齐邮箱。
+                    if !wait_for_terminal_exit
+                        && !antigravity.is_login_watch_token_active(&instance_id, watch_token)
+                    {
                         break;
                     }
                 }
@@ -2619,12 +2900,24 @@ pub(super) async fn launch_instance_login(
         let outcome = tokio::task::spawn_blocking(move || pending.wait_foreground())
             .await
             .unwrap_or(crate::desktop_launch::LaunchOutcome { foreground: false });
+        let launch_message = if spec.interactive_agy_onboarding {
+            format!(
+                "已在终端启动 {}，请依次完成登录与首次引导并退出关闭窗口，页面将自动刷新。",
+                spec.display_command
+            )
+        } else {
+            format!(
+                "已在终端启动 {}，完成登录后页面将自动刷新。",
+                spec.display_command
+            )
+        };
         Ok(json!({
             "ok": true,
             "launched": true,
+            "onboarding": spec.interactive_agy_onboarding,
             "foreground": outcome.foreground,
             "command": spec.display_command,
-            "message": format!("已在终端启动 {}，完成登录后页面将自动刷新。", spec.display_command)
+            "message": launch_message
         }))
     }
     #[cfg(not(windows))]
@@ -2636,26 +2929,162 @@ pub(super) async fn launch_instance_login(
     }
 }
 
+/// 通过 `agy 1.5.28+` 官方无窗口 `agy logout` 清除目标 Antigravity 实例已保存的 OAuth 凭据。
+/// 安全边界：仅允许本机桌面客户端且非只读会话调用，远程网页、PWA 与 Android 返回 403；
+/// 仅限已安装的 Antigravity 实例且无运行中会话时执行。
+pub(super) async fn logout_instance_account(
+    state: &WebState,
+    target: &ConfigFile,
+    authorization: &HarnessAuthorization,
+) -> Result<Value, ApiError> {
+    authorization
+        .check()
+        .await
+        .map_err(crate::authorization_error)?;
+    if target.backend != "antigravity" {
+        return Err(ApiError::new(400, "当前仅支持 Antigravity 实例退出登录"));
+    }
+    let Some(agy_cfg) = target.antigravity_config.as_ref() else {
+        return Err(ApiError::new(409, "未检测到当前 Antigravity 实例的可执行配置"));
+    };
+    state
+        .controller
+        .antigravity
+        .logout_cli_account(agy_cfg)
+        .await?;
+    Ok(json!({
+        "ok": true,
+        "loggedOut": true,
+        "message": "已退出 Antigravity 账号登录。"
+    }))
+}
+
 #[cfg(test)]
 mod login_launch_tests {
     use super::*;
 
     #[test]
     fn login_cli_spec_maps_each_backend_to_official_command() {
-        let codex = login_cli_spec("codex", r"C:\npm\codex.cmd", "").unwrap();
+        let codex = login_cli_spec("codex", r"C:\npm\codex.cmd", "", AgyLoginMode::AcpLogin).unwrap();
         assert_eq!(codex.args, vec!["login"]);
         assert_eq!(codex.display_command, "codex login");
         assert!(!codex.disable_agy_auto_update);
+        assert!(!codex.interactive_agy_onboarding);
 
-        let claude = login_cli_spec("claude", "/home/u/.local/bin/claude", "wsl-elves-us").unwrap();
+        let claude = login_cli_spec(
+            "claude",
+            "/home/u/.local/bin/claude",
+            "wsl-elves-us",
+            AgyLoginMode::InteractiveOnboarding,
+        )
+        .unwrap();
         assert_eq!(claude.args, vec!["auth", "login"]);
         assert_eq!(claude.display_command, "claude auth login");
         assert!(!claude.disable_agy_auto_update);
+        assert!(!claude.interactive_agy_onboarding);
 
-        let agy = login_cli_spec("antigravity", "/home/u/.local/bin/agy", "wsl-elves-us").unwrap();
+        let agy = login_cli_spec(
+            "antigravity",
+            "/home/u/.local/bin/agy",
+            "wsl-elves-us",
+            AgyLoginMode::AcpLogin,
+        )
+        .unwrap();
         assert_eq!(agy.args, vec!["acp", "--login"]);
         assert_eq!(agy.display_command, "agy acp --login");
         assert!(agy.disable_agy_auto_update);
+        assert!(!agy.interactive_agy_onboarding);
+
+        let agy_top = login_cli_spec(
+            "antigravity",
+            "/home/u/.local/bin/agy",
+            "wsl-elves-us",
+            AgyLoginMode::TopLevelLogin,
+        )
+        .unwrap();
+        assert_eq!(agy_top.args, vec!["login"]);
+        assert_eq!(agy_top.display_command, "agy login");
+        assert!(agy_top.disable_agy_auto_update);
+        assert!(!agy_top.interactive_agy_onboarding);
+
+        let agy_onboard = login_cli_spec(
+            "antigravity",
+            r"\\?\C:\Users\dev\.local\bin\agy.exe",
+            "",
+            AgyLoginMode::InteractiveOnboarding,
+        )
+        .unwrap();
+        assert_eq!(agy_onboard.executable, r"C:\Users\dev\.local\bin\agy.exe");
+        assert!(agy_onboard.args.is_empty());
+        assert_eq!(agy_onboard.display_command, "agy");
+        assert!(agy_onboard.disable_agy_auto_update);
+        assert!(agy_onboard.interactive_agy_onboarding);
+        assert!(agy_onboard.window_title.contains("登录与引导"));
+    }
+
+    #[test]
+    fn antigravity_onboarding_check_inspects_onboarding_json_and_wsl_home_guard() {
+        assert_eq!(
+            parse_antigravity_onboarding_json(r#"{"onboardingComplete":true}"#),
+            AgyOnboardingCheck::Completed
+        );
+        assert_eq!(
+            parse_antigravity_onboarding_json(
+                r#"{"consumerOnboardingComplete":false,"onboardingComplete":false}"#
+            ),
+            AgyOnboardingCheck::Required
+        );
+        assert_eq!(
+            parse_antigravity_onboarding_json("{}"),
+            AgyOnboardingCheck::Required
+        );
+        assert_eq!(
+            parse_antigravity_onboarding_json("not-json"),
+            AgyOnboardingCheck::Required
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("home");
+        let gemini_root = home_dir.join(".gemini");
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        // 尚未生成 onboarding.json 时：本机与可访问 Home 的 WSL 均判定需要引导
+        assert_eq!(
+            check_antigravity_onboarding_local_paths(&gemini_root, Some(&home_dir), false),
+            AgyOnboardingCheck::Required
+        );
+        assert_eq!(
+            check_antigravity_onboarding_local_paths(&gemini_root, Some(&home_dir), true),
+            AgyOnboardingCheck::Required
+        );
+        // WSL Home 目录本身不可达时不得武断判为未引导，应转交 wsl.exe 兜底
+        let missing_home = tmp.path().join("missing-home");
+        assert_eq!(
+            check_antigravity_onboarding_local_paths(
+                &missing_home.join(".gemini"),
+                Some(&missing_home),
+                true
+            ),
+            AgyOnboardingCheck::Unreadable
+        );
+
+        let cache_dir = gemini_root.join("antigravity-cli").join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let onboarding_file = cache_dir.join("onboarding.json");
+        std::fs::write(&onboarding_file, r#"{"onboardingComplete":false}"#).unwrap();
+        assert_eq!(
+            check_antigravity_onboarding_local_paths(&gemini_root, Some(&home_dir), true),
+            AgyOnboardingCheck::Required
+        );
+        std::fs::write(
+            &onboarding_file,
+            r#"{"consumerOnboardingComplete":true,"onboardingComplete":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            check_antigravity_onboarding_local_paths(&gemini_root, Some(&home_dir), true),
+            AgyOnboardingCheck::Completed
+        );
     }
 
     #[test]
@@ -2707,7 +3136,13 @@ mod login_launch_tests {
     #[cfg(windows)]
     #[test]
     fn windows_login_launch_injects_agy_disable_auto_update_and_wsl_login_shell() {
-        let agy_wsl = login_cli_spec("antigravity", "/home/elves-test/.local/bin/agy", "wsl-elves-us").unwrap();
+        let agy_wsl = login_cli_spec(
+            "antigravity",
+            "/home/elves-test/.local/bin/agy",
+            "wsl-elves-us",
+            AgyLoginMode::AcpLogin,
+        )
+        .unwrap();
         let wsl_shell = render_wsl_login_shell_script(
             &agy_wsl,
             Some(Path::new(r"C:\Users\dev\.elves\login-signals\agy-1.done")),
@@ -2816,7 +3251,13 @@ mod login_launch_tests {
         assert!(fallback_joined.contains("/home/elves-test/.local/bin/agy acp --login"));
 
         // WSL 非法引号/分号输入应被拒绝
-        let bad_exec = login_cli_spec("antigravity", r#"/home/u/"agy""#, "wsl-elves-us").unwrap();
+        let bad_exec = login_cli_spec(
+            "antigravity",
+            r#"/home/u/"agy""#,
+            "wsl-elves-us",
+            AgyLoginMode::AcpLogin,
+        )
+        .unwrap();
         assert!(build_windows_login_launch_request(
             &bad_exec, "wsl-elves-us", "elves-test", Path::new(r"C:\Users\dev"), None, None, None
         ).is_err());
@@ -2827,11 +3268,19 @@ mod login_launch_tests {
             &agy_wsl, "wsl-elves-us", "bad\"user", Path::new(r"C:\Users\dev"), None, None, None
         ).is_err());
 
-        let codex_local = login_cli_spec("codex", r"C:\Users\dev\codex.cmd", "").unwrap();
+        let codex_local =
+            login_cli_spec("codex", r"C:\Users\dev\codex.cmd", "", AgyLoginMode::AcpLogin).unwrap();
         let batch_script = render_windows_login_batch_script(&codex_local, None, None).unwrap();
+        assert!(batch_script.contains("setlocal DisableDelayedExpansion"));
         assert!(batch_script.contains(r#"call "C:\Users\dev\codex.cmd" login"#));
         assert!(!batch_script.contains("AGY_CLI_DISABLE_AUTO_UPDATE"));
-        let agy_local = login_cli_spec("antigravity", r"C:\Users\dev\agy.exe", "").unwrap();
+        let agy_local = login_cli_spec(
+            "antigravity",
+            r"C:\Users\dev\agy.exe",
+            "",
+            AgyLoginMode::TopLevelLogin,
+        )
+        .unwrap();
         let ps1_path = Path::new(r"C:\Users\dev\.elves\login-signals\login-capture-2.ps1");
         let agy_ps1 = render_windows_login_capture_ps1(
             &agy_local,
@@ -2841,12 +3290,14 @@ mod login_launch_tests {
         assert!(agy_ps1.starts_with('\u{FEFF}'), "Windows PowerShell 5.1 临时脚本须带 UTF-8 BOM");
         assert!(agy_ps1.contains("$psi.RedirectStandardInput = $false"));
         assert!(agy_ps1.contains("logged in as"));
+        assert!(agy_ps1.contains("signed in as"));
         let agy_batch = render_windows_login_batch_script(
             &agy_local,
             Some(Path::new(r"C:\Users\dev\.elves\login-signals\agy-2.done")),
             Some(ps1_path),
         )
         .unwrap();
+        assert!(agy_batch.contains(r#"call "C:\Users\dev\agy.exe" login"#));
         assert!(agy_batch.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"));
         assert!(agy_batch.contains("where powershell.exe"));
         assert!(agy_batch.contains("goto :elves_direct"));
@@ -2894,7 +3345,13 @@ mod login_launch_tests {
         assert_eq!(local_prog, Path::new(r"C:\Users\First Last\.elves\login-signals\login-1.cmd"));
         assert!(local_args.is_empty());
         // 无 wt.exe 且无临时批处理脚本时，含空格可执行路径直启不经 cmd.exe /c，避免去引号缺陷
-        let codex_space = login_cli_spec("codex", r"C:\Program Files\Codex\codex.cmd", "").unwrap();
+        let codex_space = login_cli_spec(
+            "codex",
+            r"C:\Program Files\Codex\codex.cmd",
+            "",
+            AgyLoginMode::AcpLogin,
+        )
+        .unwrap();
         let req_local_fallback = build_windows_login_launch_request(
             &codex_space,
             "",
@@ -2921,5 +3378,44 @@ mod login_launch_tests {
                 .collect::<Vec<_>>(),
             vec!["login"]
         );
+
+        // Antigravity 交互式首次引导+登录：不经管道捕获输出，直连纯 agy TTY 并统一发 ok 信号
+        let agy_local_onboard = login_cli_spec(
+            "antigravity",
+            r"C:\Users\dev\agy.exe",
+            "",
+            AgyLoginMode::InteractiveOnboarding,
+        )
+        .unwrap();
+        let agy_local_onboard_batch = render_windows_login_batch_script(
+            &agy_local_onboard,
+            Some(Path::new(r"C:\Users\dev\.elves\login-signals\agy-onboard.done")),
+            Some(ps1_path),
+        )
+        .unwrap();
+        assert!(agy_local_onboard_batch.contains("setlocal DisableDelayedExpansion"));
+        assert!(agy_local_onboard_batch.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"));
+        assert!(agy_local_onboard_batch.contains(r#"call "C:\Users\dev\agy.exe""#));
+        assert!(!agy_local_onboard_batch.contains("acp --login"));
+        assert!(!agy_local_onboard_batch.contains("powershell.exe"));
+        assert!(agy_local_onboard_batch.contains("echo ok"));
+
+        let agy_wsl_onboard = login_cli_spec(
+            "antigravity",
+            "/home/elves-test/.local/bin/agy",
+            "wsl-elves-us",
+            AgyLoginMode::InteractiveOnboarding,
+        )
+        .unwrap();
+        let agy_wsl_onboard_shell = render_wsl_login_shell_script(
+            &agy_wsl_onboard,
+            Some(Path::new(r"C:\Users\dev\.elves\login-signals\agy-onboard.done")),
+        );
+        assert!(!agy_wsl_onboard_shell.contains('\r'));
+        assert!(agy_wsl_onboard_shell.contains("export AGY_CLI_DISABLE_AUTO_UPDATE=true"));
+        assert!(agy_wsl_onboard_shell.contains("trap on_exit EXIT HUP INT TERM"));
+        assert!(!agy_wsl_onboard_shell.contains("python3 -c"));
+        assert!(agy_wsl_onboard_shell.contains("printf 'ok\\n'"));
+        assert!(!agy_wsl_onboard_shell.contains("fail"));
     }
 }
