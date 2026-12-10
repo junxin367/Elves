@@ -670,6 +670,20 @@ impl Antigravity {
         let mut cache = self.quota_usage_cache.lock().await;
         if let Some(entry) = cache.get_mut(&instance).filter(|entry| entry.config == *config) {
             entry.cli_login_status_unsupported = true;
+        } else {
+            cache.insert(
+                instance,
+                CachedQuotaUsage {
+                    config: config.clone(),
+                    scope: String::new(),
+                    checked: None,
+                    retained: None,
+                    failure: Value::Null,
+                    tier_probe: None,
+                    cli_usage_unsupported: false,
+                    cli_login_status_unsupported: true,
+                },
+            );
         }
     }
 
@@ -706,7 +720,23 @@ impl Antigravity {
                     resolved_email = Some(email);
                 }
                 CliLoginStatus::Unauthenticated(_) => {
-                    // 用户未完成登录即退出终端，直接收尾不再拉起 ACP/TUI 探测。
+                    // 用户未完成登录即退出终端或原登录凭据已失效：若当前仍记录为已登录则收敛为登出态，
+                    // 再直接收尾不再拉起 ACP/TUI 探测。
+                    for _ in 0..2 {
+                        let current = self.quota_identity(config).await;
+                        if current.signed_out {
+                            break;
+                        }
+                        let (out, matched) = self
+                            .observe_quota_identity(
+                                config,
+                                Some((&current.scope, None, None, true)),
+                            )
+                            .await;
+                        if matched || out.signed_out {
+                            break;
+                        }
+                    }
                     return;
                 }
                 CliLoginStatus::Unsupported => {
@@ -759,7 +789,20 @@ impl Antigravity {
             .validate()
             .map_err(|err| crate::ApiError::new(400, format!("Antigravity 实例配置无效：{err}")))?;
         let instance = config.instance_id();
+        // 串行化同实例退出登录请求，避免并发登出与进程回收竞态。
+        let gate = self.lock(&format!("logout:{instance}")).await;
+        let _guard = gate.lock().await;
         if self.active_session_count(&instance).await > 0 {
+            return Err(crate::ApiError::new(
+                409,
+                "当前实例存在运行中的会话，请先停止后再退出登录",
+            ));
+        }
+        // 登出前先优雅分离空闲 ACP 运行时、关闭空共享宿主并关闭后台 quota_tui，
+        // 避免残留旧认证态的共享宿主或租约与 `agy logout` 竞争；若仍有活跃会话/租约立即返回 409。
+        if self.prepare_manual_upgrade(&instance).await.is_err()
+            || self.active_session_count(&instance).await > 0
+        {
             return Err(crate::ApiError::new(
                 409,
                 "当前实例存在运行中的会话，请先停止后再退出登录",
@@ -771,10 +814,28 @@ impl Antigravity {
         self.acp_pool
             .drain_hosts_by_instance(&instance, None, "logout");
         self.quota_tui.close_instance(&instance).await;
-        let current = self.quota_identity(config).await;
-        let _ = self
-            .update_quota_identity(config, Some((&current.scope, None, None, true)))
-            .await;
+        {
+            let mut cache = self.quota_usage_cache.lock().await;
+            if let Some(entry) = cache.get_mut(&instance) {
+                entry.checked = None;
+                entry.retained = None;
+                entry.failure = Value::Null;
+                entry.tier_probe = None;
+            }
+        }
+        self.local_quota_cache.lock().await.remove(&instance);
+        for _ in 0..2 {
+            let current = self.quota_identity(config).await;
+            if current.signed_out {
+                break;
+            }
+            let (out, matched) = self
+                .observe_quota_identity(config, Some((&current.scope, None, None, true)))
+                .await;
+            if matched || out.signed_out {
+                break;
+            }
+        }
         self.catalog_store.soft_invalidate(&instance, || {}).await;
         if let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
             controller.shared_settings.instance_settings_changed(
@@ -1150,6 +1211,7 @@ impl Antigravity {
                     &mut tier_probe,
                     effective_force_tier,
                     signed_out_cli_probe,
+                    cli_verified_email_now,
                 )
                 .await
             {
@@ -1182,6 +1244,7 @@ impl Antigravity {
                             false,
                             &mut tier_probe,
                             force_tier_refresh,
+                            false,
                             false,
                         )
                         .await
@@ -1370,7 +1433,7 @@ impl Antigravity {
                 // 任一通道明确返回 401 未登录时均立即标记登出并清空快照，不跨通道重试。
                 // TUI 失败回退到 Cli 时严禁透传 `force_tier_refresh`（避免未核对邮箱就用无邮箱 ACP 新等级覆写旧账号档案）。
                 let secondary_force_tier = if secondary == QuotaChannel::Tui {
-                    force_tier_refresh
+                    effective_force_tier
                 } else {
                     false
                 };
@@ -1383,6 +1446,7 @@ impl Antigravity {
                         next_signed_out,
                         &mut tier_probe,
                         secondary_force_tier,
+                        false,
                         false,
                     )
                     .await
@@ -1650,6 +1714,7 @@ impl Antigravity {
         tier_probe: &mut Option<(String, Instant)>,
         force_tier_refresh: bool,
         defer_cli_post_enrich: bool,
+        email_verified_now: bool,
     ) -> QuotaChannelOutcome {
         match channel {
             QuotaChannel::Cli => {
@@ -1665,6 +1730,7 @@ impl Antigravity {
                             tier_probe,
                             force_tier_refresh,
                             defer_cli_post_enrich,
+                            email_verified_now,
                         )
                         .await
                     {
@@ -1764,6 +1830,7 @@ impl Antigravity {
         tier_probe: &mut Option<(String, Instant)>,
         force_tier_refresh: bool,
         defer_post_enrich: bool,
+        email_verified_now: bool,
     ) -> Option<(String, Value)> {
         if self.quota_identity(config).await.scope != *scope {
             return None;
@@ -1798,8 +1865,8 @@ impl Antigravity {
         if defer_post_enrich {
             return Some((current.scope, normalized));
         }
-        // 未从 CLI stderr 拿到真实邮箱时严禁借 `force_tier_refresh` 强行覆写旧账号的订阅等级。
-        let cli_force_tier = force_tier_refresh && stderr_email.is_some();
+        // 未从 CLI stderr 或前置 `agy login --status` 核验真实邮箱时，严禁借 `force_tier_refresh` 强行覆写旧账号的订阅等级。
+        let cli_force_tier = force_tier_refresh && (stderr_email.is_some() || email_verified_now);
         let expected = self
             .ensure_quota_tier_synced(config, instance, &current, tier_probe, cli_force_tier)
             .await;
@@ -2908,12 +2975,14 @@ pub(super) fn parse_cli_login_status(
     stdout: &str,
     stderr: &str,
 ) -> CliLoginStatus {
-    let combined = if stderr.is_empty() {
-        stdout.to_owned()
-    } else if stdout.is_empty() {
-        stderr.to_owned()
+    let clean_stdout = super::quota_identity::strip_ansi_sequences(stdout);
+    let clean_stderr = super::quota_identity::strip_ansi_sequences(stderr);
+    let combined = if clean_stderr.is_empty() {
+        clean_stdout.clone()
+    } else if clean_stdout.is_empty() {
+        clean_stderr.clone()
     } else {
-        format!("{stdout}\n{stderr}")
+        format!("{clean_stdout}\n{clean_stderr}")
     };
     let lower_combined = combined.to_ascii_lowercase();
     if lower_combined.contains("unexpected argument \"login\"")
@@ -2923,8 +2992,18 @@ pub(super) fn parse_cli_login_status(
     {
         return CliLoginStatus::Unsupported;
     }
+    // 必须先判定否定语义再判定肯定子串，避免退出码 0 时 `"Not signed in"` 包含 `"signed in"` 被误判为已登录。
+    if lower_combined.contains("not signed in")
+        || lower_combined.contains("not logged in")
+        || lower_combined.contains("not authenticated")
+        || lower_combined.contains("no saved credentials")
+        || lower_combined.contains("unauthenticated")
+        || lower_combined.contains("please sign in")
+    {
+        return CliLoginStatus::Unauthenticated("Antigravity 当前实例未登录".to_owned());
+    }
     let found_email = super::quota_identity::extract_terminal_login_email(&combined);
-    let lower_stdout = stdout.to_ascii_lowercase();
+    let lower_stdout = clean_stdout.to_ascii_lowercase();
     if success {
         if found_email.is_some()
             || lower_stdout.contains("signed in")
@@ -2934,17 +3013,9 @@ pub(super) fn parse_cli_login_status(
             return CliLoginStatus::Authenticated { email: found_email };
         }
         return CliLoginStatus::Failed(
-            cli_usage_stderr_summary(stderr)
+            cli_usage_stderr_summary(&clean_stderr)
                 .unwrap_or_else(|| "Antigravity login --status 未返回有效认证信息".to_owned()),
         );
-    }
-    if lower_combined.contains("not signed in")
-        || lower_combined.contains("not logged in")
-        || lower_combined.contains("not authenticated")
-        || lower_combined.contains("no saved credentials")
-        || lower_combined.contains("unauthenticated")
-    {
-        return CliLoginStatus::Unauthenticated("Antigravity 当前实例未登录".to_owned());
     }
     let looks_like_runtime_error = lower_combined.contains("timeout")
         || lower_combined.contains("timed out")
@@ -3064,7 +3135,9 @@ async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
             return Err(crate::ApiError::new(504, "执行 agy logout 超时"));
         }
     };
-    let lower = format!("{stdout_text}\n{stderr_text}").to_ascii_lowercase();
+    let clean_stdout = super::quota_identity::strip_ansi_sequences(&stdout_text);
+    let clean_stderr = super::quota_identity::strip_ansi_sequences(&stderr_text);
+    let lower = format!("{clean_stdout}\n{clean_stderr}").to_ascii_lowercase();
     if lower.contains("unexpected argument \"logout\"")
         || lower.contains("unknown command \"logout\"")
     {
@@ -3074,8 +3147,8 @@ async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
         ));
     }
     if !status.success() {
-        let detail = cli_usage_stderr_summary(&stderr_text)
-            .or_else(|| cli_usage_stderr_summary(&stdout_text))
+        let detail = cli_usage_stderr_summary(&clean_stderr)
+            .or_else(|| cli_usage_stderr_summary(&clean_stdout))
             .unwrap_or_else(|| format!("退出码 {:?}", status.code()));
         return Err(crate::ApiError::new(502, format!("退出登录失败：{detail}")));
     }

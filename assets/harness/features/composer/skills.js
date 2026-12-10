@@ -423,7 +423,7 @@ async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = fa
       cwd: result.cwd, loadedAt, epoch: globalSkillEpoch,
       ...(isolated ? {
         backend: payload.backend, instanceId: result.instanceId, nativeCapabilities: result.nativeCapabilities,
-        ...(antigravity ? { forkProbed: true } : {})
+        ...(antigravity ? { forkProbed: true, forkHistoryProbed: true } : {})
       } : {}),
       globalPaths: globals.map(skill => skill.path),
       data: isolated ? data : data.filter(skill => !["user", "system", "admin"].includes(skill.scope))
@@ -670,6 +670,7 @@ export function ensureAntigravityCommandCatalog({ interactive = false } = {}) {
   if (!mainState.creating && mainState.thread?.id === mainState.selectedId
       && typeof mainState.thread?.nativeCapabilities?.goal === "boolean"
       && typeof mainState.thread?.nativeCapabilities?.fork === "boolean"
+      && typeof mainState.thread?.nativeCapabilities?.forkHistory === "boolean"
       && typeof mainState.thread?.nativeCapabilities?.side === "boolean") return;
   const context = activeSkillCatalogContext();
   if (!context) return;
@@ -678,10 +679,11 @@ export function ensureAntigravityCommandCatalog({ interactive = false } = {}) {
       paneScope: false,
       interactive,
       allowOfflineHydrate: false,
-      // 升级前落盘的旧缓存缺少布尔型 fork 能力时，先沿用旧目录，再在后台受退避保护强刷补齐一次；
-      // 若旧版服务端成功返回仍不携带 fork，记录 forkProbed:true 避免每次点击 + 或切会话反复拉起探测。
-      forceRefreshIf: cached => (typeof cached?.nativeCapabilities?.fork !== "boolean"
-        || typeof cached?.nativeCapabilities?.side !== "boolean") && cached?.forkProbed !== true
+      // 升级前落盘的旧缓存缺少布尔型 fork / forkHistory / side 能力时，先沿用旧目录，再在后台受退避保护强刷补齐一次；
+      // 若旧版服务端成功返回仍不携带对应字段，记录 forkProbed / forkHistoryProbed 避免每次点击 + 或切会话反复拉起探测。
+      forceRefreshIf: cached => ((typeof cached?.nativeCapabilities?.fork !== "boolean"
+        || typeof cached?.nativeCapabilities?.side !== "boolean") && cached?.forkProbed !== true)
+        || (typeof cached?.nativeCapabilities?.forkHistory !== "boolean" && cached?.forkHistoryProbed !== true)
     });
     return;
   }

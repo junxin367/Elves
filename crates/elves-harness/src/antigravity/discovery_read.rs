@@ -1046,6 +1046,7 @@ impl Antigravity {
                     models = fallback;
                 }
                 let supports_session_fork = projection::supports_session_fork(&init);
+                let supports_fork_history = projection::supports_session_fork_at_turn(&init);
                 let supports_side_threads = projection::supports_side_threads(&init);
                 let now = Instant::now();
                 Ok::<_, anyhow::Error>((
@@ -1054,6 +1055,7 @@ impl Antigravity {
                         tier,
                         agent_info: init["agentInfo"].clone(),
                         supports_session_fork,
+                        supports_fork_history,
                         supports_side_threads,
                     },
                     CachedCommands {
@@ -1270,6 +1272,9 @@ impl Antigravity {
             .lock()
             .await
             .insert(instance_id.to_owned(), supported);
+        self.catalog_store
+            .mutate_in_place(instance_id, |cat| cat.supports_fork_history = supported)
+            .await;
         if let Some(tid) = thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-")) {
             let changed = {
                 let mut saved = self.saved.lock().await;

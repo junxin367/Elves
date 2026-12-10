@@ -29,7 +29,7 @@ import { setSelectedEffort } from "../composer/options-state.js";
 import { sharedSettingsState, sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
 import {
   abortInstanceSettingsRead, cachedInstanceSettings, hydratePersistedInstanceSettings,
-  instanceSettingsIdentity, invalidateInstanceSettings, readInstanceSettings,
+  instanceSettingsIdentity, invalidateInstanceSettings, purgeInstanceSettings, readInstanceSettings,
   settingsEnvironments, storeInstanceSettings, syncInstanceCatalogAndStore
 } from "./instance-settings-cache.js";
 import { mountInstanceApiSettings } from "./instance-api-settings.js";
@@ -324,17 +324,32 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (!next || next.phase === "idle") runtimeOpByInstance.delete(id);
     else runtimeOpByInstance.set(id, next);
   };
+  const identityControls = new Set();
   const inventoryControls = new Set();
   const alive = () => !disposed && page.isConnected && scope === privateInputScope(session);
   // 过期缓存后台核对时可继续编辑；已知跨端变化或服务、CLI 身份变化后，旧记录只供查看。
   // 拆分身份权限校验与缓存阻断校验：显示模型连续勾选保存期间，本次 save() 自身会先将缓存标为 blocked，
   // 仅放行本次保存导致的缓存失效，身份、权限、只读与外部刷新阻断仍严格生效。
-  const identityWritable = () => alive() && connected && session && !session.readOnly && !record?.readOnly
-    && !detecting && !needsRead && !!record
+  const identityActionBase = () => alive() && connected && session && !session.readOnly && !record?.readOnly
+    && !detecting && !!record
     && recordIdentity === instanceSettingsIdentity(selected, name)
     && !!currentInstance() && !currentInstance().error && record.backend === currentInstance().backend;
+  const identityWritable = () => identityActionBase() && !needsRead;
+  const isLoginBusy = (id = selected) => {
+    const phase = getLoginOp(id).phase;
+    return phase === "launching" || phase === "confirming"
+      || phase === "logging_out" || phase === "confirming_logout";
+  };
+  const flushExternalRefreshIfIdle = () => {
+    if (!externalRefresh || !alive() || saving || resettingMemories || detecting || loading || isLoginBusy()) return;
+    const op = getRuntimeOp(selected);
+    if (op.phase === "checking" || op.phase === "upgrading" || op.phase === "installing") return;
+    externalRefresh = false;
+    pendingFocusRefresh = false;
+    void read();
+  };
   const baseWritable = () => identityWritable() && !cachedInstanceSettings(selected, name)?.blocked;
-  const writable = () => baseWritable() && !saving && !resettingMemories;
+  const writable = () => baseWritable() && !saving && !resettingMemories && !isLoginBusy();
   const currentInstance = () => availableSessionInstances().find(instance => instance.id === selected);
   const promptReadable = () => alive() && connected && !!record
     && recordIdentity === instanceSettingsIdentity(selected, name);
@@ -582,6 +597,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
           reconcileLoginOp(id, record);
           renderIdentity();
           sync();
+          flushExternalRefreshIfIdle();
           return;
         }
         await startInstanceLogin({ confirmOnboarding: true });
@@ -608,6 +624,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       );
       renderIdentity();
       sync();
+      flushExternalRefreshIfIdle();
     } catch (error) {
       setLoginOp(id, { phase: "idle" });
       if (alive() && selected === id) {
@@ -615,6 +632,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         notice(message, true);
         renderIdentity();
         sync();
+        flushExternalRefreshIfIdle();
       }
     }
   }
@@ -665,6 +683,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       reconcileLoginOp(id, record);
       renderIdentity();
       sync();
+      flushExternalRefreshIfIdle();
       return;
     }
     setLoginOp(id, { phase: "logging_out", command: "", onboarding: false, attempts: 0 });
@@ -681,10 +700,33 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         throw new Error(result?.message || "退出登录失败");
       }
       setLoginOp(id, { phase: "idle" });
+      // 无论用户中途是否已切换实例，先无条件清除内存热缓存、持久化快照与模型目录缓存，防止切回后闪现旧账号邮箱。
+      purgeInstanceSettings(id, "general");
+      invalidateInstanceSettings(id);
+      void invalidateModelCatalog(scope, { mode: "hard", instanceId: id, notifySidePanes: true }).catch(() => {});
       if (!alive() || selected !== id) return;
       emailRevealed = false;
+      const signedOutRecord = record && record.instanceId === id ? {
+        ...record,
+        connection: {
+          mode: "account",
+          authenticated: false,
+          apiName: "",
+          apiUrl: "",
+          email: null,
+          plan: null,
+          canConfigureApi: false,
+          canLogin: true,
+          canLogout: false,
+        },
+      } : null;
+      if (signedOutRecord) record = signedOutRecord;
+      renderIdentity();
+      sync();
       notice(result.message || "已退出 Antigravity 账号登录。");
-      await refresh(true);
+      try {
+        await refresh(true, { keepRecord: signedOutRecord });
+      } catch {}
     } catch (error) {
       setLoginOp(id, { phase: "idle" });
       if (alive() && selected === id) {
@@ -692,12 +734,14 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         notice(message, true);
         renderIdentity();
         sync();
+        flushExternalRefreshIfIdle();
       }
     }
   }
 
   function renderIdentity() {
     if (name !== "general") return;
+    identityControls.clear();
     const connection = record?.connection;
     const setIdentityHint = (text = "", tone = "") => {
       identityHint.textContent = text;
@@ -743,7 +787,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         const entryButton = button("设置", "打开 API 设置", null, "instance-api-entry-btn");
         entryButton.id = `settings-${name}-api-entry`;
         entryButton.onclick = () => openApiSettings(entryButton);
-        controls.add(entryButton);
+        identityControls.add(entryButton);
         identityValue.append(entryButton);
       }
       return;
@@ -776,7 +820,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         logoutButton.onclick = () => void startInstanceLogout();
         if (isConfirmingLogout) logoutButton.settingsUnsupported = true;
       }
-      controls.add(logoutButton);
+      identityControls.add(logoutButton);
       identityValue.append(logoutButton);
     };
     const email = typeof connection.email === "string" ? connection.email.trim() : "";
@@ -855,7 +899,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         apiButton.append(icon("key"), element("span", "", "API 接入"));
         apiButton.onclick = () => openApiSettings(apiButton);
         apiButton.settingsUnsupported = isLaunching || isConfirming;
-        controls.add(apiButton);
+        identityControls.add(apiButton);
         actionsWrap.append(apiButton);
       }
       if (supportsLogin) {
@@ -881,7 +925,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
           loginButton.onclick = () => void startInstanceLogin();
           if (isConfirming) loginButton.settingsUnsupported = true;
         }
-        controls.add(loginButton);
+        identityControls.add(loginButton);
         actionsWrap.append(loginButton);
       }
       identityValue.append(actionsWrap);
@@ -921,11 +965,12 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       clearLoginWatchTimer();
     }
     const isUninstalled = currentInstance()?.installed === false || record?.runtime?.installed === false;
-    instances.disabled = !alive() || detecting || saving || resettingMemories
+    const loginBusy = isLoginBusy();
+    instances.disabled = !alive() || detecting || saving || resettingMemories || loginBusy
       || !availableSessionInstances().length;
     // 跨标签页看到的远程 updating 状态不得锁定「重新读取」按钮，否则对方无变更结束时本页无法恢复。
     // 「会话实例」主设置页在当前目标失效时也允许点击「重新读取」以触发强制环境重扫，恢复新改名 WSL 实例。
-    const reloadDisabled = !alive() || detecting || saving || resettingMemories || loading || localRuntimeBusy
+    const reloadDisabled = !alive() || detecting || saving || resettingMemories || loading || localRuntimeBusy || loginBusy
       || !session || !connected
       || (name !== "general" && (!currentInstance() || !!currentInstance().error || currentInstance().installed === false));
     // 手动重新读取且已有内容时保留原卡片不清空，按钮原位锁宽转圈并展示顶部 2px 扫描进度线；
@@ -933,7 +978,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     const showManualReload = manualReloading && loading && !!record;
     setButtonLoading(reload, showManualReload, { busyLabel: "正在重新读取", disabled: reloadDisabled });
     contentHost.classList?.toggle?.("is-revalidating", showManualReload);
-    contentHost.setAttribute("aria-busy", String(Boolean(loading || detecting || runtimeBusy)));
+    contentHost.setAttribute("aria-busy", String(Boolean(loading || detecting || runtimeBusy || loginBusy)));
     // 显示开关来自服务端共享偏好，不等待原生配置读取；未安装实例禁用显示开关并提示先安装。
     // 统一经 setSwitchState 同步 checked / indeterminate / disabled 与 role / aria-checked。
     if (displayCopyHint) {
@@ -959,6 +1004,12 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     for (const control of controls) {
       control.disabled = (control === visibilityTrigger ? !canWriteVisibility : !canWrite)
         || control.settingsUnsupported === true;
+    }
+    // 接入方式行按钮（登录 / 退出登录 / API 设置）不携带 expectedRevision 保存配置，
+    // 不受 needsRead 或缓存 blocked 锁死（例如退出登录后 refresh(true) 瞬态失败时仍须允许重新登录）。
+    const canOperateIdentity = identityActionBase() && !saving && !resettingMemories && !loginBusy && !runtimeBusy;
+    for (const control of identityControls) {
+      control.disabled = !canOperateIdentity || control.settingsUnsupported === true;
     }
     if (activePopup?.trigger && (!activePopup.trigger.isConnected || activePopup.trigger.disabled)
         && (activePopup.trigger === visibilityTrigger || controls.has(activePopup.trigger)))
@@ -2130,7 +2181,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     ]);
   }
   function render() {
-    content.replaceChildren(); controls.clear(); inventoryControls.clear(); promptControls.clear();
+    content.replaceChildren(); controls.clear(); identityControls.clear(); inventoryControls.clear(); promptControls.clear();
     renderIdentity();
     if (record) {
       if (name === "general") {
@@ -2336,7 +2387,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   async function read() {
     return refresh();
   }
-  async function refresh(force = false, { bypassFresh = false } = {}) {
+  async function refresh(force = false, { bypassFresh = false, keepRecord = null } = {}) {
     if (!alive() || saving || resettingMemories || detecting) return;
     const id = selected, version = retireRead(), previous = record;
     needsRead = false;
@@ -2353,7 +2404,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       message = "连接远程服务后可读取实例设置。"; render(); return;
     }
     const cached = cachedInstanceSettings(id, name);
-    try { record = cached ? checkedResult(cached.value, id) : null; }
+    try { record = cached ? checkedResult(cached.value, id) : (keepRecord ? checkedResult(keepRecord, id) : null); }
     catch { invalidateInstanceSettings(id); record = null; }
     recordIdentity = instanceSettingsIdentity(id, name);
     const skipFreshCache = force || bypassFresh || record?.runtime?.updating === true
@@ -2614,7 +2665,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     render();
   }
   async function reloadCatalogAndSettings() {
-    if (!alive() || saving || resettingMemories || detecting || loading) return;
+    if (!alive() || saving || resettingMemories || detecting || loading || isLoginBusy()) return;
     if (!session || !connected) { await refresh(true); return; }
     const syncSeq = ++catalogSyncSeq;
     const version = retireRead();
@@ -2716,7 +2767,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     }
   }
   instances.onchange = () => {
-    if (!alive() || saving || resettingMemories || detecting) { sync(); return; }
+    if (!alive() || saving || resettingMemories || detecting || isLoginBusy()) { sync(); return; }
     closeApiSettings({ restoreFocus: false });
     if (activePopup?.trigger && (activePopup.trigger === visibilityTrigger || controls.has(activePopup.trigger))) closePopup();
     pendingHidden = null; queuedHidden = null;
@@ -2740,7 +2791,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         && !page.closest?.(".appearance-settings-page")?.hidden && !apiSettingsView) {
       const op = getRuntimeOp(selected);
       const opBusy = op.phase === "checking" || op.phase === "upgrading" || op.phase === "installing";
-      if (saving || resettingMemories || detecting || loading || opBusy) externalRefresh = true;
+      if (saving || resettingMemories || detecting || loading || opBusy || isLoginBusy()) externalRefresh = true;
       else if (name !== "general" && currentInstance()?.installed === false) {
         // 扩展页若当前停在未安装实例上，仅在收到该实例的明确变更事件（如另一标签页完成了安装）时重扫目录，
         // 全局重连事件（无 instanceId）不向未安装实例发起必然 409 的读取请求。

@@ -2699,7 +2699,7 @@ async fn settings_inner(
     let operation = payload["operation"].as_str().unwrap_or("read");
     let write = match operation {
         "read" => false,
-        "save" | "resetMemories" | "checkUpdate" | "upgrade" | "install" | "login" => true,
+        "save" | "resetMemories" | "checkUpdate" | "upgrade" | "install" | "login" | "logout" => true,
         _ => return Err(ApiError::new(400, "实例设置操作无效")),
     };
     if write && read_only_channel {
@@ -2775,7 +2775,7 @@ async fn settings_inner(
                 "该实例尚未安装，请先在「会话实例」页完成安装",
             ));
         }
-        if matches!(operation, "save" | "resetMemories" | "checkUpdate" | "upgrade" | "login") {
+        if matches!(operation, "save" | "resetMemories" | "checkUpdate" | "upgrade" | "login" | "logout") {
             return Err(ApiError::new(409, "该实例尚未安装，请先安装后再进行此操作"));
         }
         // 未安装实例仅返回运行时与安装视图，跳过读取/解析可能损坏或残留的原生配置文件，避免阻断一键安装。

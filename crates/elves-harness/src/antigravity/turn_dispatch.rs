@@ -2069,7 +2069,8 @@ impl Antigravity {
 
     /// 提取某轮对应的 `agy acp 1.5.28+` 按轮分叉锚点 `messageId`（`step-<N>`）。
     /// 优先使用流式 `agent_message_chunk`/`agent_thought_chunk` 或本地转录解析记录的 `_agyForkMessageId`，
-    /// 兼容兜底从 `agy-local-turn-<N>` 推导 `step-<N>`；绝不构造无依据的假 ID。
+    /// 其次对非继承轮次复用经本地转录核实的 `_acpUsage.lastStepIndex`（覆盖 >32 MiB 跳过全量重读或旧存档），
+    /// 最后兼容兜底从 `agy-local-turn-<N>` 推导 `step-<N>`；绝不构造无依据的假 ID。
     fn extract_turn_fork_message_id(turn: &Value) -> Option<String> {
         if let Some(mid) = turn["_agyForkMessageId"]
             .as_str()
@@ -2077,6 +2078,12 @@ impl Antigravity {
             .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
         {
             return Some(mid.to_owned());
+        }
+        if !is_inherited_turn(turn)
+            && turn["_acpUsage"]["source"] == "transcript"
+            && let Some(step) = turn["_acpUsage"]["lastStepIndex"].as_u64()
+        {
+            return Some(format!("step-{step}"));
         }
         let id = turn["id"].as_str()?;
         let rest = id.strip_prefix("agy-local-turn-")?;

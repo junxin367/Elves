@@ -1009,6 +1009,45 @@ pub(super) fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_
     }
 }
 
+/// 为托管受保护前缀中缺失 `_agyForkMessageId` 的轮次从本地转录回填原生 `step-<N>` 锚点：
+/// - 优先复用 `match_usage_turns(..., true)` 的指纹与时间窗保序归属（取每组最后一个带有效锚点的原生轮次）；
+/// - 其余仍缺锚点的非继承轮次再尝试无步号兜底的精确匹配；
+/// - 只补齐空缺，绝不覆写已由流式事件或先前回填写入的有效 `_agyForkMessageId`。
+pub(super) fn sync_turn_fork_message_ids_from_transcript(
+    saved_turns: &mut [Value],
+    parsed_turns: &[Value],
+) {
+    let valid_fork_id = |turn: &Value| -> Option<String> {
+        turn["_agyForkMessageId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
+    for (index, native_indices) in match_usage_turns(saved_turns, parsed_turns, true) {
+        if valid_fork_id(&saved_turns[index]).is_some() {
+            continue;
+        }
+        if let Some(mid) = native_indices
+            .iter()
+            .rev()
+            .find_map(|&native_idx| valid_fork_id(&parsed_turns[native_idx]))
+        {
+            saved_turns[index]["_agyForkMessageId"] = json!(mid);
+        }
+    }
+    for saved in saved_turns.iter_mut() {
+        if is_inherited_turn(saved) || valid_fork_id(saved).is_some() {
+            continue;
+        }
+        if let Some(native_idx) = match_saved_turn_by_content(saved, parsed_turns)
+            && let Some(mid) = valid_fork_id(&parsed_turns[native_idx])
+        {
+            saved["_agyForkMessageId"] = json!(mid);
+        }
+    }
+}
+
 /// 多轮会话原位 `/rewind` 截断末轮后，从剩余有效前缀恢复末步上下文占用与步号水位：
 /// - 保留既有同模型原生 `modelContextWindow` 与来源；
 /// - 若剩余前缀最后一步之后存在自动/手动压缩项（`contextCompaction`），保守返回空值避免展示压缩前旧上下文。

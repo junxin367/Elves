@@ -1428,6 +1428,20 @@ fn parse_cli_login_status_handles_1_5_28_signed_in_signed_out_and_legacy_1_5_27(
         parse_cli_login_status(false, Some(1), "Not signed in.\n", ""),
         CliLoginStatus::Unauthenticated(_)
     ));
+    // 即使 CLI 返回退出码 0，只要输出否定语义（含 ANSI 颜色转义）也必须判为未登录，绝不能因包含 "signed in" 误判为已登录。
+    assert!(matches!(
+        parse_cli_login_status(true, Some(0), "\x1b[33mNot signed in.\x1b[0m\n", ""),
+        CliLoginStatus::Unauthenticated(_)
+    ));
+    assert_eq!(
+        parse_cli_login_status(
+            true,
+            Some(0),
+            "",
+            "\x1b[31mError: unexpected argument \"login\".\x1b[0m\n"
+        ),
+        CliLoginStatus::Unsupported
+    );
     assert!(matches!(
         parse_cli_login_status(false, Some(1), "", "dial tcp: i/o timeout"),
         CliLoginStatus::Failed(_)

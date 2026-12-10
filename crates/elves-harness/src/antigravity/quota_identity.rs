@@ -18,7 +18,7 @@ pub(crate) fn email(raw: &str) -> Option<String> {
     .then(|| s.to_lowercase())
 }
 
-fn strip_ansi_sequences(raw: &str) -> String {
+pub(super) fn strip_ansi_sequences(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;

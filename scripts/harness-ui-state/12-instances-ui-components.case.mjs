@@ -410,6 +410,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     onConfirm = null,
     onLoginApi = null,
     onLogoutApi = null,
+    onReadApi = null,
   }) {
     const body = makeNode("body");
     const document = {
@@ -427,7 +428,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       return b;
     };
     const instances = [{ id: instanceId, backend, label: backend === "antigravity" ? "Antigravity" : "Codex", error: "" }];
-    const apiCalls = [], confirms = [], mountedApiViews = [], notices = [];
+    const apiCalls = [], confirms = [], mountedApiViews = [], notices = [], readCacheRemoved = [], modelCatalogInvalidations = [];
     let currentWs = { ...websocket };
     let currentConnection = { ...connection };
     const makeRecord = () => ({
@@ -468,13 +469,19 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       },
       connected: true, nativeConnectionVersion: 1,
       session: { scope: "local", readOnly: false, capabilities: { desktopInstanceApiSettings: desktopCapability } },
-      readCache: { remove: async () => {} },
+      readCache: { remove: async (...args) => { readCacheRemoved.push(args); } },
       loadModels: async () => [], refreshSkillCatalog: async () => {}, updateComposer: () => {},
       privateInputScope: s => s?.scope || "",
       activeInstanceId: () => instanceId,
       availableSessionInstances: () => instances, sessionInstances: instances,
       sessionInstanceEnabled: () => true, loadSessionInstances: async () => instances,
-      setInstanceDisplay: async () => {}, invalidateModelSettings: () => {}, invalidateModelCatalog: async () => {},
+      setInstanceDisplay: async () => {}, invalidateModelSettings: () => {},
+      invalidateModelCatalog: async (scopeArg, opts) => {
+        modelCatalogInvalidations.push({
+          scope: scopeArg,
+          opts: opts ? JSON.parse(JSON.stringify(opts)) : opts,
+        });
+      },
       selectedEffort: "", setSelectedEffort: () => {},
       sharedSettingsWritable: () => true,
       sharedSettingsState: { epoch: 1, instanceRevision: 1 },
@@ -487,6 +494,9 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
         }
         if (payload.operation === "logout" && typeof onLogoutApi === "function") {
           return await onLogoutApi(payload);
+        }
+        if ((!payload.operation || payload.operation === "read") && typeof onReadApi === "function") {
+          return await onReadApi(payload, makeRecord);
         }
         if (payload.operation === "save" && typeof payload.settings?.responsesWebsocketEnabled === "boolean") {
           currentWs = { ...currentWs, enabled: payload.settings.responsesWebsocketEnabled };
@@ -520,7 +530,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       return null;
     };
     return {
-      page, mounted, apiCalls, confirms, mountedApiViews, notices, apiHeaderEvents, apiTitleElement, findById,
+      page, mounted, apiCalls, confirms, mountedApiViews, notices, apiHeaderEvents, apiTitleElement, readCacheRemoved, modelCatalogInvalidations, findById,
       setConnection(next) { currentConnection = { ...currentConnection, ...next }; },
     };
   }
@@ -844,6 +854,59 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   });
   assert.equal(agyRemoteNoLogout.findById("settings-general-logout-entry"), null, "远程端即使收到 canLogout=true 也不得展示退出登录按钮");
   agyRemoteNoLogout.mounted.dispose();
+
+  // 9. Antigravity 退出登录进行中锁定实例切换与重新读取；退出成功但后续 refresh(true) 失败时，
+  //    必须已清除缓存并原地收敛为未登录按钮，绝不残留旧邮箱或误报退出失败。
+  let resolveDeferredLogout = null;
+  let failReadsAfterLogout = false;
+  const agyLogoutBusyAndRefreshFail = await mountScenario({
+    desktopCapability: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connection: { mode: "account", authenticated: true, apiName: "", apiUrl: "", email: "stale@example.com", plan: "Ultra", canConfigureApi: false, canLogin: false, canLogout: true },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+    onConfirm: async () => true,
+    onLogoutApi: () => new Promise(resolve => {
+      resolveDeferredLogout = () => {
+        failReadsAfterLogout = true;
+        resolve({ ok: true, loggedOut: true, message: "已退出 Antigravity 账号登录。" });
+      };
+    }),
+    onReadApi: async (_payload, makeRecord) => {
+      if (failReadsAfterLogout) throw new Error("模拟网络抖动");
+      return makeRecord();
+    },
+  });
+  agyLogoutBusyAndRefreshFail.findById("settings-general-logout-entry").click();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(typeof resolveDeferredLogout, "function", "应进入 logging_out 异步请求窗口");
+  const instanceSelect = agyLogoutBusyAndRefreshFail.findById("settings-general-instance");
+  const reloadBtn = agyLogoutBusyAndRefreshFail.page
+    .querySelectorAll("button")
+    .find(btn => btn.getAttribute("aria-label") === "重新读取当前实例设置");
+  assert.equal(instanceSelect?.disabled, true, "logging_out 期间必须锁定实例切换下拉");
+  assert.equal(reloadBtn?.disabled, true, "logging_out 期间必须锁定重新读取按钮");
+  resolveDeferredLogout();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(agyLogoutBusyAndRefreshFail.readCacheRemoved.length >= 1, "退出成功后必须清除持久化缓存");
+  assert.deepEqual(
+    agyLogoutBusyAndRefreshFail.modelCatalogInvalidations.at(-1),
+    { scope: "local", opts: { mode: "hard", instanceId: "antigravity:local", notifySidePanes: true } },
+    "退出成功后必须按授权 scope 与目标 instanceId 硬失效模型目录缓存"
+  );
+  assert.equal(agyLogoutBusyAndRefreshFail.findById("settings-general-logout-entry"), null, "refresh 失败也不得残留退出按钮");
+  assert.equal(agyLogoutBusyAndRefreshFail.page.querySelector(".instance-identity-email"), null, "refresh 失败也不得残留旧账号邮箱");
+  const loginAfterRefreshFail = agyLogoutBusyAndRefreshFail.findById("settings-general-login-entry");
+  assert.ok(loginAfterRefreshFail, "退出成功后即使 refresh 失败也应收敛展示登录按钮");
+  assert.equal(loginAfterRefreshFail.disabled, false, "logout 成功后即使 refresh(true) 失败，登录按钮也必须保持可点击");
+  assert.equal(
+    agyLogoutBusyAndRefreshFail.notices.some(n => n.isError && n.text.includes("退出登录失败")),
+    false,
+    "logout 已成功后 refresh 失败不得误弹退出登录失败提示"
+  );
+  assert.equal(instanceSelect?.disabled, false, "退出收尾后应恢复实例切换下拉");
+  assert.equal(reloadBtn?.disabled, false, "退出收尾后应恢复重新读取按钮");
+  agyLogoutBusyAndRefreshFail.mounted.dispose();
 });
 
 

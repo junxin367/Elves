@@ -4078,9 +4078,11 @@ body{font-weight:var(--ui-font-weight,400)}
 @media(max-width:760px){
  /* 手机沿用 104px 导航，说明文字收缩换行，保留 32px 开关和选择器；不能被后面的通用卡片换行规则覆盖。 */
  .instance-settings-target.appearance-card .appearance-field,.instance-settings-content .appearance-card .appearance-field{flex-wrap:nowrap}
- .instance-settings-target.appearance-card .appearance-field.instance-identity-row.is-unconfigured{flex-wrap:wrap;row-gap:10px}
- .instance-settings-target.appearance-card .instance-identity-row.is-unconfigured>.instance-identity-copy{flex:1 0 100%;max-width:100%}
- .instance-settings-target.appearance-card .instance-identity-row.is-unconfigured>.instance-identity-value{flex:1 0 100%;max-width:100%;justify-content:flex-end}
+ /* 窄屏（<=760px）含交互按钮的接入方式行（未登录操作组、API 设置或已登录 Antigravity 退出按钮）统一折成两行，
+  * 并允许值区内部折行防止超长邮箱+徽章+退出按钮横向溢出，遵循 DESIGN.md 第 31.1 条。 */
+ .instance-settings-target.appearance-card .appearance-field.instance-identity-row.is-unconfigured,.instance-settings-target.appearance-card .appearance-field.instance-identity-row:has(.instance-logout-entry-btn,.instance-api-entry-btn){flex-wrap:wrap;row-gap:10px}
+ .instance-settings-target.appearance-card .instance-identity-row.is-unconfigured>.instance-identity-copy,.instance-settings-target.appearance-card .instance-identity-row:has(.instance-logout-entry-btn,.instance-api-entry-btn)>.instance-identity-copy{flex:1 0 100%;max-width:100%}
+ .instance-settings-target.appearance-card .instance-identity-row.is-unconfigured>.instance-identity-value,.instance-settings-target.appearance-card .instance-identity-row:has(.instance-logout-entry-btn,.instance-api-entry-btn)>.instance-identity-value{flex:1 0 100%;max-width:100%;justify-content:flex-end;flex-wrap:wrap}
  .instance-conn-btn::before{content:"";position:absolute;inset:-4px -2px}
  .instance-settings-target .select-trigger,.instance-settings-content .select-trigger{max-width:58%;flex-shrink:0}
  .instance-settings-target .appearance-field>.appearance-field-copy,.instance-settings-content .appearance-field>.appearance-field-copy{flex:1 1 0;overflow-wrap:anywhere}

@@ -1262,6 +1262,7 @@ impl Conversation {
         if own_prefix_start < protected_len {
             let own_prefix = &mut self.turns[own_prefix_start..protected_len];
             sync_turn_usage_from_transcript(own_prefix, &turns);
+            sync_turn_fork_message_ids_from_transcript(own_prefix, &turns);
             sync_turn_question_answers_from_transcript(own_prefix, &turns);
             subagents::sync_managed_turns_from_transcript(
                 &self.native_id,

@@ -150,6 +150,28 @@ export function invalidateInstanceSettings(id) {
     entry.request?.controller.abort(); entry.request = null;
   }
 }
+export function purgeInstanceSettings(id, section = "") {
+  if (id) {
+    if (section) removePersistedInstanceSettings(id, section);
+    else {
+      for (const sec of persistedSettingsSections) removePersistedInstanceSettings(id, sec);
+    }
+  }
+  settingsEntryKey(id, section || "general");
+  for (const [key, entry] of [...settingsEntries.entries()]) {
+    if (entry.section === "page:naming-info" || entry.section === "page:prompt-opt-info") continue;
+    if (id && entry.id !== id) continue;
+    if (section && entry.section !== section) continue;
+    entry.request?.controller.abort();
+    entry.request = null;
+    entry.value = null;
+    entry.signature = "";
+    entry.loadedAt = 0;
+    entry.stale = true;
+    entry.blocked = true;
+    settingsEntries.delete(key);
+  }
+}
 export function abortInstanceSettingsRead(id, section) {
   const entry = settingsEntry(id, section);
   if (!entry?.request) return;

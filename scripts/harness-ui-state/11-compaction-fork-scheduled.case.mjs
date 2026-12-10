@@ -728,6 +728,23 @@ test("AGY 主会话按 ACP session/fork 能力开放分支，受运行/压缩/�
   assert.equal(c.syncAntigravityForkCapability("antigravity:local", true, false), true);
   assert.equal(c.threadForkHistoryAllowed(), false, "降级声明 forkHistory=false 后应收回历史轮次分支");
 
+  // 1b) 分批乱序到达：先收到 forkHistory=true、再收到 fork=true 时，不得把 forkHistory 永久锁死在 false
+  mainPane.state.thread = {
+    ...mainPane.state.thread,
+    capabilities: { forkThread: false, forkHistory: false },
+    nativeCapabilities: { goal: false, compact: true, fork: null }
+  };
+  assert.equal(c.syncAntigravityForkCapability("antigravity:local", undefined, true), true);
+  assert.equal(mainPane.state.thread.nativeCapabilities.forkHistory, true);
+  assert.equal(c.threadForkHistoryAllowed(), false, "fork 尚未就绪前保持关闭");
+  assert.equal(c.syncAntigravityForkCapability("antigravity:local", true), true);
+  assert.equal(c.threadForkAllowed(), true);
+  assert.equal(c.threadForkHistoryAllowed(), true, "随后收到 fork=true 后应根据已保存的 nativeCapabilities.forkHistory 开放历史轮次分支");
+  assert.equal(c.syncAntigravityForkCapability("antigravity:local", false), true);
+  assert.equal(c.threadForkHistoryAllowed(), false, "fork 变为 false 时必须同步收回 forkHistory");
+  assert.equal(c.syncAntigravityForkCapability("antigravity:local", true), true);
+  assert.equal(c.threadForkHistoryAllowed(), true, "fork 恢复 true 时应继续保持历史轮次分支可用");
+
   // 2) AGY 运行中、被动唤醒、压缩中、存在审批或存在进行中轮次时，forkAvailable 必须返回 false
   mainPane.state.thread = { ...mainPane.state.thread, status: { type: "active" } };
   assert.equal(c.forkAvailable(), false);
@@ -752,6 +769,73 @@ test("AGY 主会话按 ACP session/fork 能力开放分支，受运行/压缩/�
   assert.equal(mainPane.state.thread.capabilities.forkThread, false, "缺失 nativeId（undefined）时不得误开 forkThread");
   mainPane.state.thread = { ...mainPane.state.thread, nativeId: "native-1", viewKind: "subagent", capabilities: { forkThread: true, forkHistory: false } };
   assert.equal(c.threadForkAllowed(), false);
+});
+
+test("AGY 分批收到 thread/settings/updated（forkHistory 与 fork 乱序到达）时仍正确开放历史轮次分支", async () => {
+  const { mergeThreadMetaEvent } = await import("../../assets/harness/features/conversation/session-model.js");
+  const baseThread = {
+    id: "antigravity-main-split",
+    nativeId: "native-split-1",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    viewKind: "main",
+    capabilities: { forkThread: false, forkHistory: false },
+    nativeCapabilities: { goal: false, compact: true, fork: null }
+  };
+  // 1) session-model.js：先到 forkHistory=true，再到 fork=true，再撤回 fork=false
+  const step1 = mergeThreadMetaEvent(baseThread, "thread/settings/updated", {
+    threadId: baseThread.id,
+    nativeCapabilities: { forkHistory: true }
+  });
+  assert.equal(step1.nativeCapabilities.forkHistory, true);
+  assert.equal(step1.capabilities.forkHistory, false, "fork 尚未就绪前 forkHistory 保持 false");
+  const step2 = mergeThreadMetaEvent(step1, "thread/settings/updated", {
+    threadId: baseThread.id,
+    nativeCapabilities: { fork: true }
+  });
+  assert.equal(step2.capabilities.forkThread, true);
+  assert.equal(step2.capabilities.forkHistory, true, "session-model 收到后续 fork=true 时应结合已保存 forkHistory 开放历史分支");
+  const step3 = mergeThreadMetaEvent(step2, "thread/settings/updated", {
+    threadId: baseThread.id,
+    nativeCapabilities: { fork: false }
+  });
+  assert.equal(step3.capabilities.forkThread, false);
+  assert.equal(step3.capabilities.forkHistory, false, "fork 降级为 false 时必须收回 forkHistory");
+
+  // 2) live-ingest.js：同步验证后台 liveStore 接收分批 thread/settings/updated
+  const loaded = await loadHarnessAppSource();
+  const liveCtx = wiredVm.createContext({
+    Map, Set, Date, Array, Object, Number, String, Boolean, JSON, Math,
+    appearance: { liveThreadCacheLimit: 4 },
+    liveThreadCacheDefault: 4, liveThreadCacheMin: 1, liveThreadCacheMax: 20,
+    completedItem: i => i?.completed === true,
+    normalizeDisplayedTurnItems: items => Array.isArray(items) ? items : [],
+    mergeItemProjection: (prev, item) => prev?.completed ? prev : item,
+    normalizeDisplayedUserMessage: item => item,
+    enrichTurnTranscriptEvents: t => t,
+    receiveCompactionLifecycle: () => {}
+  });
+  const liveMod = wiredVm.runInContext(
+    `(() => {\n${loaded.moduleText("features/conversation/live-store.js")}\n${loaded.moduleText("features/conversation/live-ingest.js")}\nreturn { putLiveThreadStore, getLiveThreadStore, ingestBackgroundThreadEvent };\n})()`,
+    liveCtx
+  );
+  liveMod.putLiveThreadStore("scope-split", baseThread.id, {
+    thread: JSON.parse(JSON.stringify(baseThread)),
+    turns: [],
+    hydrated: true,
+    syncState: "live"
+  });
+  liveMod.ingestBackgroundThreadEvent("scope-split", { method: "thread/settings/updated" }, {
+    threadId: baseThread.id,
+    nativeCapabilities: { forkHistory: true }
+  });
+  assert.equal(liveMod.getLiveThreadStore("scope-split", baseThread.id).thread.capabilities.forkHistory, false);
+  liveMod.ingestBackgroundThreadEvent("scope-split", { method: "thread/settings/updated" }, {
+    threadId: baseThread.id,
+    nativeCapabilities: { fork: true }
+  });
+  assert.equal(liveMod.getLiveThreadStore("scope-split", baseThread.id).thread.capabilities.forkThread, true);
+  assert.equal(liveMod.getLiveThreadStore("scope-split", baseThread.id).thread.capabilities.forkHistory, true, "live-ingest 收到后续 fork=true 时必须开放 forkHistory");
 });
 
 

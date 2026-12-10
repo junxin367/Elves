@@ -63,7 +63,8 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 //  v9 补齐外部本地转录用户消息附带图片元数据的记录与编辑保留校验，
 //  v10 补齐托管轮次 collabAgentToolCall 子智能体身份与状态从本地转录回填）。
 // v12 重新投影原生后台计时器、进度与子代理唤醒，区分父轮收尾与后台等待。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 14;
+// v15 为本地/托管历史轮次回填 `_agyForkMessageId`（`step-<N>`）供 `agy 1.5.28+` 按轮分叉。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 15;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -340,13 +341,13 @@ struct CachedCatalog {
     tier: Option<Value>,
     agent_info: Value,
     supports_session_fork: bool,
+    supports_fork_history: bool,
     supports_side_threads: bool,
 }
 
 impl CachedCatalog {
     fn supports_fork_history(&self) -> bool {
-        self.supports_session_fork
-            && projection::agent_info_supports_1_5_28(&self.agent_info).unwrap_or(false)
+        self.supports_session_fork && self.supports_fork_history
     }
 
     fn to_persisted(&self, inst_id: &str) -> Option<crate::model_catalog_cache::PersistedModelCatalog> {
@@ -368,11 +369,15 @@ impl CachedCatalog {
     }
 
     fn from_persisted(record: crate::model_catalog_cache::PersistedModelCatalog) -> Self {
+        let supports_session_fork = record.supports_session_fork.unwrap_or(false);
+        let supports_fork_history = supports_session_fork
+            && projection::agent_info_supports_1_5_28(&record.agent_info).unwrap_or(false);
         Self {
             models: record.models,
             tier: record.tier,
             agent_info: record.agent_info,
-            supports_session_fork: record.supports_session_fork.unwrap_or(false),
+            supports_session_fork,
+            supports_fork_history,
             supports_side_threads: record.supports_side_threads.unwrap_or(false),
         }
     }

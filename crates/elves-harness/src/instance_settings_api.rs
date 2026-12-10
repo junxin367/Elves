@@ -1,6 +1,7 @@
 //! 会话实例的「接入方式」、Codex WebSocket / Remote Compaction V2 与本机端专属 API 设置实现。
 //! 安全边界：远程网页、PWA 和 Android 禁止访问 API 设置接口，也不得收到 API Key 或显示设置入口。
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::Path;
 
 use axum::Json;
@@ -1701,25 +1702,28 @@ fn parse_antigravity_onboarding_json(text: &str) -> AgyOnboardingCheck {
 }
 
 /// 只读检查目标 Antigravity 实例 `~/.gemini/antigravity-cli/cache/onboarding.json` 是否已完成首次 CLI 引导。
-/// 仅读取本地非敏感引导布尔标记，绝不读取任何登录凭据或绕过官方 CLI 请求上游。
+/// 仅读取本地非敏感引导布尔标记，拒绝符号链接并执行有界读取，绝不读取任何登录凭据或绕过官方 CLI 请求上游。
 fn check_antigravity_onboarding_local_paths(
     gemini_root: &Path,
     home_root: Option<&Path>,
     is_wsl: bool,
 ) -> AgyOnboardingCheck {
+    const MAX_ONBOARDING_BYTES: usize = 64 * 1024;
     let onboarding_path = gemini_root
         .join("antigravity-cli")
         .join("cache")
         .join("onboarding.json");
-    if let Ok(meta) = std::fs::metadata(&onboarding_path)
-        && meta.len() > 64 * 1024
-    {
-        return AgyOnboardingCheck::Unreadable;
-    }
-    match std::fs::read_to_string(&onboarding_path) {
-        Ok(text) => parse_antigravity_onboarding_json(&text),
+    match std::fs::symlink_metadata(&onboarding_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.len() > MAX_ONBOARDING_BYTES as u64
+            {
+                return AgyOnboardingCheck::Unreadable;
+            }
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if is_wsl {
+            return if is_wsl {
                 // WSL 经 \\wsl.localhost 访问时，仅当目标用户 Home 目录确认为可读目录，才直接判定未引导；
                 // 否则交给隐藏 wsl.exe 兜底复核，防止发行版未挂载或权限差异导致误判。
                 if home_root.is_some_and(Path::is_dir) {
@@ -1729,10 +1733,26 @@ fn check_antigravity_onboarding_local_paths(
                 }
             } else {
                 AgyOnboardingCheck::Required
-            }
+            };
         }
-        Err(_) => AgyOnboardingCheck::Unreadable,
+        Err(_) => return AgyOnboardingCheck::Unreadable,
     }
+    let file = match std::fs::File::open(&onboarding_path) {
+        Ok(file) => file,
+        Err(_) => return AgyOnboardingCheck::Unreadable,
+    };
+    let mut buf = Vec::new();
+    if std::io::Read::take(file, (MAX_ONBOARDING_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() > MAX_ONBOARDING_BYTES
+    {
+        return AgyOnboardingCheck::Unreadable;
+    }
+    let Ok(text) = String::from_utf8(buf) else {
+        return AgyOnboardingCheck::Unreadable;
+    };
+    parse_antigravity_onboarding_json(&text)
 }
 
 #[cfg(windows)]
@@ -1760,7 +1780,7 @@ async fn check_wsl_antigravity_onboarding_via_cli(
         "--exec",
         "/bin/sh",
         "-c",
-        "p=\"$HOME/.gemini/antigravity-cli/cache/onboarding.json\"; if [ -f \"$p\" ]; then head -c 65536 \"$p\"; else printf '__ELVES_ONBOARDING_MISSING__'; fi",
+        "p=\"$HOME/.gemini/antigravity-cli/cache/onboarding.json\"; if [ -L \"$p\" ]; then exit 2; elif [ -f \"$p\" ]; then head -c 65537 \"$p\"; else printf '__ELVES_ONBOARDING_MISSING__'; fi",
     ]);
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
@@ -1769,6 +1789,9 @@ async fn check_wsl_antigravity_onboarding_via_cli(
         Ok(Ok(out)) if out.status.success() => out,
         _ => return AgyOnboardingCheck::Unreadable,
     };
+    if output.stdout.len() > 64 * 1024 {
+        return AgyOnboardingCheck::Unreadable;
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     if text.trim() == "__ELVES_ONBOARDING_MISSING__" {
         return AgyOnboardingCheck::Required;

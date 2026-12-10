@@ -847,9 +847,12 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       if (method === "thread/settings/updated"
           && (typeof params?.model === "string" || typeof params?.reasoningEffort === "string"
             || typeof params?.nativeCapabilities?.fork === "boolean"
+            || typeof params?.nativeCapabilities?.forkHistory === "boolean"
             || typeof params?.nativeCapabilities?.side === "boolean")) {
         rememberThreadDisplay();
-        if (typeof params?.nativeCapabilities?.fork === "boolean" && pane.state?.historyInitialized) {
+        if ((typeof params?.nativeCapabilities?.fork === "boolean"
+            || typeof params?.nativeCapabilities?.forkHistory === "boolean")
+            && pane.state?.historyInitialized) {
           scheduleMessages();
         }
         if (typeof params?.nativeCapabilities?.side === "boolean") {

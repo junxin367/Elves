@@ -232,10 +232,13 @@ export function syncAntigravityForkCapability(instanceId, supported, forkHistory
   if (instanceId && thread.instanceId && thread.instanceId !== instanceId) return false;
   const hasNativeId = typeof thread.nativeId === "string" && thread.nativeId !== "";
   const effectiveForkRaw = hasFork ? supported : (thread.nativeCapabilities?.fork === true);
+  const effectiveForkHistoryRaw = hasForkHistory
+    ? forkHistorySupported
+    : (typeof thread.nativeCapabilities?.forkHistory === "boolean"
+      ? thread.nativeCapabilities.forkHistory
+      : thread.capabilities?.forkHistory === true);
   const nextFork = effectiveForkRaw && hasNativeId;
-  const nextForkHistory = hasForkHistory
-    ? (forkHistorySupported && nextFork)
-    : (nextFork && thread.capabilities?.forkHistory === true);
+  const nextForkHistory = effectiveForkHistoryRaw && nextFork;
   const sameFork = !hasFork
     || (thread.nativeCapabilities?.fork === supported && thread.capabilities?.forkThread === nextFork);
   const sameForkHistory = !hasForkHistory

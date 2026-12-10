@@ -553,24 +553,24 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
         ...params.nativeCapabilities,
         ...(isEphemeralSide && typeof params.nativeCapabilities.goal === "boolean" ? { goal: false } : {})
       };
+      const hasForkUpdate = typeof params.nativeCapabilities.fork === "boolean";
+      const hasForkHistoryUpdate = typeof params.nativeCapabilities.forkHistory === "boolean";
+      const nextForkThread = hasForkUpdate
+        ? (params.nativeCapabilities.fork && hasNativeId && isMainThread)
+        : (typeof next.nativeCapabilities.fork === "boolean"
+          ? (next.nativeCapabilities.fork && hasNativeId && isMainThread)
+          : next.capabilities?.forkThread === true);
+      const nextForkHistory = (typeof next.nativeCapabilities.forkHistory === "boolean"
+        ? next.nativeCapabilities.forkHistory
+        : next.capabilities?.forkHistory === true) && nextForkThread;
       next.capabilities = {
         ...(next.capabilities || {}),
         ...(typeof params.nativeCapabilities.goal === "boolean"
           ? { goalComposer: params.nativeCapabilities.goal && !isEphemeralSide }
           : {}),
         ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {}),
-        ...(typeof params.nativeCapabilities.fork === "boolean"
-          ? { forkThread: params.nativeCapabilities.fork && hasNativeId && isMainThread }
-          : {}),
-        ...(typeof params.nativeCapabilities.forkHistory === "boolean"
-          ? {
-              forkHistory: params.nativeCapabilities.forkHistory
-                && (typeof params.nativeCapabilities.fork === "boolean"
-                  ? params.nativeCapabilities.fork
-                  : next.capabilities?.forkThread === true)
-                && hasNativeId && isMainThread
-            }
-          : (params.nativeCapabilities.fork === false ? { forkHistory: false } : {})),
+        ...(hasForkUpdate ? { forkThread: nextForkThread } : {}),
+        ...((hasForkUpdate || hasForkHistoryUpdate) ? { forkHistory: nextForkHistory } : {}),
         ...(typeof params.nativeCapabilities.side === "boolean"
           ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread }
           : {})

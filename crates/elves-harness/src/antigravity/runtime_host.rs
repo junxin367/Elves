@@ -645,6 +645,7 @@ impl Antigravity {
                         tier: tier.clone(),
                         agent_info: init["agentInfo"].clone(),
                         supports_session_fork,
+                        supports_fork_history,
                         supports_side_threads,
                     };
                     self.catalog_store
