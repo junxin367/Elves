@@ -23,6 +23,35 @@ import {
   unfinishedQueueEditHarness,
 } from "./shared-harnesses.mjs";
 
+function createLinkedReceiptActivity(getContext) {
+  const active = new Set();
+  const sync = () => {
+    const ctx = getContext();
+    if (!ctx) return;
+    ctx.busy = [...active].some(item => item.kind !== "stop");
+    ctx.stopping = [...active].some(item => item.kind === "stop");
+  };
+  return {
+    beginReceiptActivity(payload, kind = "write") {
+      const token = { threadId: payload?.threadId || "", kind };
+      active.add(token);
+      sync();
+      const finish = () => { if (active.delete(token)) sync(); };
+      finish.hasOtherBusy = () => [...active].some(item =>
+        item !== token && item.kind !== "stop" && item.threadId === token.threadId);
+      return finish;
+    },
+    receiptActivityForThread(tid) {
+      const matched = [...active].filter(item => item.threadId === tid);
+      return {
+        busy: matched.some(item => item.kind !== "stop"),
+        stopping: matched.some(item => item.kind === "stop"),
+        sending: null
+      };
+    }
+  };
+}
+
 test("只读、预算受限和删除确认期间目标变化时不派发错误操作", async () => {
   const locked = goalControlHarness({ readOnly: true });
   await locked.context.changeGoalState("pause", locked.context.thread.goal);
@@ -713,7 +742,7 @@ test("排队消息取回即普通草稿：经 removeQueued(returnDraft: true) �
     restoreDraft: tid => { prompt.value = stored.get(tid)?.text || ""; },
     focusPromptEditor() {}, resizeComposerInput() {}, closePopup() {}, closeComposerMenus() {}, updateComposer() {},
     captureReceiptOwner: payload => ({ payload }),
-    beginReceiptActivity: () => () => {},
+    ...createLinkedReceiptActivity(() => context),
     receiptForPayload: () => null,
     reportMutationError: err => notices.push(err.message),
     notice: msgText => notices.push(msgText),
@@ -770,6 +799,115 @@ test("排队消息取回即普通草稿：经 removeQueued(returnDraft: true) �
 });
 
 
+test("排队消息取回接入真实 receipt-context 活动锁：主/侧面板不得因自身 busy 自锁，异步准备期外部并发写仍能拦截", async () => {
+  const mainPrompt = { value: "", focus() {} };
+  const sidePrompt = { value: "", focus() {} };
+  const calls = [], stored = new Map(), busyHistory = [];
+  let selectedId = "t-main";
+  const mainThread = { id: "t-main", backend: "antigravity", queuedMessages: [{ id: "q-main", text: "主面板排队消息", createdAt: 100 }], queuedEdits: [] };
+  const sideThread = { id: "t-side", backend: "antigravity", queuedMessages: [{ id: "q-side", text: "侧边排队消息", createdAt: 200 }], queuedEdits: [] };
+  const sidePane = {
+    primaryMain: false, threadId: "t-side", bindingEpoch: 1, disposed: false,
+    state: { thread: sideThread, queueVersion: 1 },
+    composer: {
+      state: { sending: false, stopping: false },
+      refs: { prompt: sidePrompt },
+      attachments: { isLoading: () => false },
+      draftSnapshot: () => ({ text: sidePrompt.value, skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null }),
+      closeMenus() {},
+      updateComposer() { busyHistory.push(["side", context.receiptActivityForThread("t-side").busy]); },
+      restoreDraft: tid => { sidePrompt.value = stored.get(tid)?.text || ""; }
+    },
+    isVisible: () => true,
+    applyQueueSnapshot() {}, reloadQueue: async () => {}
+  };
+  let fallbackGate = null;
+  const context = nodeVm.createContext({
+    Set, Map, Array, Object, Number, String, Boolean, Error, Math, JSON,
+    location: { pathname: "/" },
+    busy: false, stopping: false, sending: null, connected: true, pending: null, editingMessage: null,
+    recoveryGeneration: 0,
+    creationBackend: "codex", creationInstanceId: "codex:local", creationProject: "",
+    session: { device: { id: "dev-real" }, capabilities: { queuedWithdrawDraft: true } },
+    queuedActionBusy: new Set(), queuedEdits: new Map(), editingQueuedMessage: null,
+    setBusy: value => { context.busy = Boolean(value); },
+    setStopping: value => { context.stopping = Boolean(value); },
+    setSending: value => { context.sending = value; },
+    isLocalInput: () => false,
+    privateInputScope: () => "scope-real",
+    notice() {}, syncNoticeOwner() {},
+    notifySidePanesReceiptChanged() {},
+    readMainSessionState: () => ({
+      selectedId, selectionVersion: 1, queueVersion: 1, creating: false,
+      thread: selectedId === "t-main" ? mainThread : null
+    }),
+    readMainComposerState: () => ({ sending: false, stopping: false }),
+    getMainPaneRef: key => (key === "prompt" ? mainPrompt : null),
+    getMainPaneAttachments: () => ({ isLoading: () => false }),
+    getMainConversationPane: () => ({ threadId: selectedId, state: { historyInitialized: false, creating: false }, applyQueueSnapshot() {}, reloadQueue: async () => {} }),
+    getConversationPanesForThread: tid => (tid === "t-side" ? [sidePane] : []),
+    threadReadOnly: () => false, backendConnected: () => true, confirmedSendDisplayFor: () => false,
+    threadDeletionLocked: () => false, activeInstanceId: () => "antigravity:local",
+    conversationInstanceId: () => "antigravity:local", sessionInstanceEnabled: () => true,
+    attachmentsFromQueuedMessage: async () => {
+      if (fallbackGate) await fallbackGate.promise;
+      return [];
+    },
+    queuedMessageInputDraft: m => ({ text: m.text || "", skills: [], fileMentions: [], inlineQuotes: [], quotes: [] }),
+    snapshotDraft: () => ({ text: mainPrompt.value, skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null }),
+    storedDraft: tid => stored.get(tid) || { text: "", skills: [], fileMentions: [], inlineQuotes: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null },
+    storeDraft: (tid, draft) => stored.set(tid, structuredClone(draft)),
+    restoreDraft: tid => { mainPrompt.value = stored.get(tid)?.text || ""; },
+    focusPromptEditor() {}, resizeComposerInput() {}, resizeEditorInput() {}, closePopup() {}, closeComposerMenus() {},
+    updateComposer() { busyHistory.push(["main", context.busy]); },
+    receiptForPayload: () => null,
+    reportMutationError() {},
+    mutate: async (action, payload) => {
+      calls.push({ action, payload });
+      return {
+        ok: true, messageId: payload.messageId, queuedMessages: [], queuedEdits: [],
+        draft: { prompt: payload.threadId === "t-side" ? "侧边排队消息" : "主面板排队消息", images: [], files: [] }
+      };
+    }
+  });
+  nodeVm.runInContext([
+    remoteSource.moduleText("features/conversation/receipt-context.js"),
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("const MAX_ORDINARY_IMAGES =", "function finishQueuedMessageEdit("),
+  ].join("\n"), context);
+
+  // 1) 主面板：beginReceiptActivity 立即将 busy 置为 true，不得自锁，完成后释放 busy
+  assert.equal(await context.beginQueuedMessageEdit("t-main", mainThread.queuedMessages[0]), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, "removeQueued");
+  assert.equal(mainPrompt.value, "主面板排队消息");
+  assert.equal(context.busy, false, "取回结束后应释放主面板 busy");
+  assert.ok(busyHistory.some(([surface, isBusy]) => surface === "main" && isBusy === true), "取回期间应真实进入 busy 态");
+
+  // 2) 侧边面板：receiptActivityForThread("t-side").busy 为 true 时同样不得自锁
+  assert.equal(await context.beginQueuedMessageEdit("t-side", sideThread.queuedMessages[0], sidePane), true);
+  assert.equal(calls.length, 2);
+  assert.equal(sidePrompt.value, "侧边排队消息");
+  assert.equal(context.receiptActivityForThread("t-side").busy, false, "取回结束后应释放侧边面板活动锁");
+  assert.ok(busyHistory.some(([surface, isBusy]) => surface === "side" && isBusy === true), "侧边取回期间应真实进入 busy 态");
+
+  // 3) 老服务端异步兜底准备期间：无外部并发应放行，注入外部并发写活动时应拦截 removeQueued
+  context.session.capabilities.queuedWithdrawDraft = false;
+  fallbackGate = deferred();
+  const concurrentRun = context.beginQueuedMessageEdit("t-main", { id: "q-race", text: "并发项", createdAt: 300 });
+  const finishExternal = context.beginReceiptActivity({ threadId: "t-main" }, "write");
+  fallbackGate.resolve();
+  assert.equal(await concurrentRun, false, "异步准备期间同线程插入外部并发写活动必须被 hasOtherBusy 拦截");
+  assert.equal(calls.length, 2, "被并发拦截时不得继续发送 removeQueued");
+  finishExternal();
+  assert.equal(context.busy, false);
+
+  fallbackGate = null;
+  assert.equal(await context.beginQueuedMessageEdit("t-main", { id: "q-old-ok", text: "老服务兜底", createdAt: 400 }), true);
+  assert.equal(calls.length, 3);
+});
+
+
 test("排队消息取回前超限检查（图片/文件/引用/目标引用互斥）与老服务端兜底本地化保护", async () => {
   const prompt = { value: "原草稿", focus() {} };
   const calls = [], notices = [], stored = new Map();
@@ -817,7 +955,7 @@ test("排队消息取回前超限检查（图片/文件/引用/目标引用互�
     restoreDraft: tid => { prompt.value = stored.get(tid)?.text || ""; },
     focusPromptEditor() {}, resizeComposerInput() {}, closePopup() {}, closeComposerMenus() {}, updateComposer() {},
     captureReceiptOwner: payload => ({ payload }),
-    beginReceiptActivity: () => () => {},
+    ...createLinkedReceiptActivity(() => context),
     receiptForPayload: () => null,
     reportMutationError: err => notices.push(err.message),
     notice: msgText => notices.push(msgText),
@@ -1561,8 +1699,7 @@ test("排队消息取回失败（409/网络错误）时不改动普通草稿并�
     restoreDraft: tid => { mainPrompt.value = stored.get(tid)?.text || ""; },
     focusPromptEditor() {}, resizeComposerInput() {}, resizeEditorInput() {}, closePopup() {}, closeComposerMenus() {}, updateComposer() {},
     captureReceiptOwner: payload => ({ payload }),
-    beginReceiptActivity: () => () => {},
-    receiptActivityForThread: () => null,
+    ...createLinkedReceiptActivity(() => ctx),
     receiptForPayload: () => null,
     reportMutationError: err => notices.push(err.message),
     notice: text => notices.push(text),

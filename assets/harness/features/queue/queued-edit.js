@@ -536,11 +536,21 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     if (session?.capabilities?.queuedWithdrawDraft !== true) {
       fallbackDraft = await fallbackOrdinaryDraftFromMessage(message);
     }
+    // 此处已由上方 beginReceiptActivity(payload) 持有当前线程写活动锁，禁止再读聚合态 isPaneBusy()（会 100% 命中自身锁而静默返回）；
+    // 仅检查外部并发写活动（hasOtherBusy）与面板发送态、停止态、回执、删除锁及实例可用性。
+    const hasOtherBusy = Boolean(
+      (isSide
+        ? pane.composer?.state?.sending
+        : (typeof readMainComposerState === "function" && readMainComposerState()?.sending === true))
+      || finishActivity?.hasOtherBusy?.() === true
+    );
     const currentVersion = isSide ? pane.bindingEpoch : readMainSessionState().selectionVersion;
     if ((isSide && pane.disposed) || currentVersion !== version || activeThreadId() !== threadId || activeThread()?.id !== threadId
         || session?.device?.id !== deviceId
         || (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation)
-        || activeEditingMsg() || isPaneBusy() || isPaneStopping() || activeReceipt()
+        || activeEditingMsg() || hasOtherBusy || isPaneStopping() || activeReceipt()
+        || (typeof threadDeletionLocked === "function" && threadDeletionLocked(threadId))
+        || (typeof sessionInstanceEnabled === "function" && instanceId && !sessionInstanceEnabled(instanceId))
         || !paneOnline() || threadReadOnly(threadId)) return false;
 
     const recoveryFallback = fallbackDraft || {

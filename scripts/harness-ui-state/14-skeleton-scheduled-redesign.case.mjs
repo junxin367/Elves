@@ -752,6 +752,35 @@ test("参考 Codex App：编辑排队消息 A 期间其余排队项编辑按钮�
 });
 
 
+function createLinkedReceiptActivity(getContext) {
+  const active = new Set();
+  const sync = () => {
+    const ctx = getContext();
+    if (!ctx) return;
+    ctx.busy = [...active].some(item => item.kind !== "stop");
+    ctx.stopping = [...active].some(item => item.kind === "stop");
+  };
+  return {
+    beginReceiptActivity(payload, kind = "write") {
+      const token = { threadId: payload?.threadId || "", kind };
+      active.add(token);
+      sync();
+      const finish = () => { if (active.delete(token)) sync(); };
+      finish.hasOtherBusy = () => [...active].some(item =>
+        item !== token && item.kind !== "stop" && item.threadId === token.threadId);
+      return finish;
+    },
+    receiptActivityForThread(tid) {
+      const matched = [...active].filter(item => item.threadId === tid);
+      return {
+        busy: matched.some(item => item.kind !== "stop"),
+        stopping: matched.some(item => item.kind === "stop"),
+        sending: null
+      };
+    }
+  };
+}
+
 test("排队消息取回即普通草稿：连续取回 A→B 经 removeQueued(returnDraft: true) 换行合并且不丢原草稿，失败不破坏当前草稿", async () => {
   const prompt = { value: "原普通草稿", focus() {} };
   const calls = [], notices = [], stored = new Map();
@@ -797,7 +826,7 @@ test("排队消息取回即普通草稿：连续取回 A→B 经 removeQueued(re
     },
     focusPromptEditor() {}, resizeComposerInput() {}, closePopup() {}, closeComposerMenus() {}, updateComposer() {},
     captureReceiptOwner: payload => ({ payload }),
-    beginReceiptActivity: () => () => {},
+    ...createLinkedReceiptActivity(() => context),
     receiptForPayload: () => null,
     reportMutationError: error => notices.push({ text: error.message, error: true }),
     notice: (text, error) => notices.push({ text, error: !!error }),
@@ -2035,7 +2064,7 @@ test("排队取回即普通草稿（深度审查回归）：定时首空格保�
     restoreDraft: tid => { prompt.value = stored.get(tid)?.text || ""; },
     focusPromptEditor() {}, resizeComposerInput() {}, closePopup() {}, closeComposerMenus() {}, updateComposer() {},
     captureReceiptOwner: payload => ({ payload }),
-    beginReceiptActivity: () => () => {},
+    ...createLinkedReceiptActivity(() => context),
     receiptForPayload: () => null,
     reportMutationError: error => notices.push({ text: error.message, error: true }),
     notice: (text, error) => notices.push({ text, error: !!error }),
