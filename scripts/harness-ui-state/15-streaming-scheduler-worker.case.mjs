@@ -1,15 +1,47 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import rawVm from "node:vm";
-import { loadHarnessAppSource } from "../harness-source.mjs";
-import {
-  SCRIPTS_BASE_URL,
-  mountSingleSourceMainPane,
-  sourceSection,
-  vm,
-  wiredVm,
-} from "./shared-core.mjs";
+import { WORKSPACE_READ_ENDPOINT_BY_PATH as REAL_WORKSPACE_READ_ENDPOINT_BY_PATH } from "../../assets/harness/channels.js";
+import { withHarnessMocks } from "../harness-esm-loader.mjs";
+
+const noop = () => {};
+const asyncNoop = async () => {};
+
+// 复用型原生 ESM 夹具：真实加载 features/api.js，仅 Mock 边界通道与状态依赖，彻底替代 node:vm。
+function withMockedApi({
+  scheduler,
+  session = { device: { id: "dev-1", createdAtMs: 100 } },
+  currentChannelMeasurements = () => [],
+  markMessageChannelUnavailable = noop,
+  requireAuthentication = noop,
+  requestReadOverWs = async () => null,
+  requestRemote = async () => ({ ok: true }),
+  raceRemoteRead = async () => ({ ok: true }),
+  WORKSPACE_READ_ENDPOINT_BY_PATH = REAL_WORKSPACE_READ_ENDPOINT_BY_PATH,
+} = {}, fn) {
+  return withHarnessMocks(
+    {
+      "channels.js": {
+        WORKSPACE_READ_ENDPOINT_BY_PATH,
+        activateRemoteChannels: noop,
+        raceRemoteRead,
+        requestReadOverWs,
+        requestRemote,
+        validateRemoteReceipt: v => v,
+      },
+      "diagnostics.js": { receiveDiagnosticRequest: noop },
+      "pwa.js": { beginPwaForegroundWork: () => noop },
+      "core/actions.js": { requireAuthentication },
+      "core/request-scheduler.js": scheduler,
+      "core/state.js": { session },
+      "features/session/capabilities.js": { threadActionReadOnly: () => false },
+      "features/session/connection-state.js": { currentChannelMeasurements, markMessageChannelUnavailable },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
+    },
+    async loader => fn(await loader.importModule("features/api.js")),
+    { globals: { location: { origin: "http://127.0.0.1:45223", pathname: "/" } } }
+  );
+}
 
 test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原位增量更新，不销毁 .tool-body 且保护滚动条与分页", async () => {
   const makeNode = (tag, className = "", text = "") => {
@@ -88,96 +120,111 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
   const markdownCalls = [];
   const syncCalls = [];
   const droppedKeys = [];
-  const context = vm.createContext({
-    element: (tag, cls = "", txt = "") => makeNode(tag, cls, txt),
-    button: (txt, title, onclick, cls = "") => Object.assign(makeNode("button", cls, txt), { title, onclick }),
-    createButton: ({ label, onClick }) => Object.assign(makeNode("button", "text-button", label), { onclick: onClick }),
-    icon: name => makeNode("span", "ui-icon", name),
-    copyText: () => {},
-    commandText: item => item.command || "cmd",
-    toolResultParts: () => [],
-    messageImage: () => null,
-    dropStreamPacerKey: key => droppedKeys.push(key),
-    syncStreamText: (key, text, opts) => {
-      syncCalls.push({ key, text, ...opts });
-      return { text, streaming: opts?.running };
+  await withHarnessMocks(
+    {
+      "ui/dom.js": {
+        element: (tag, cls = "", txt = "") => makeNode(tag, cls, txt),
+        button: (txt, title, onclick, cls = "") => Object.assign(makeNode("button", cls, txt), { title, onclick }),
+      },
+      "ui/button.js": {
+        createButton: ({ label, onClick }) => Object.assign(makeNode("button", "text-button", label), { onclick: onClick }),
+      },
+      "ui/icons.js": { icon: name => makeNode("span", "ui-icon", name) },
+      "ui/clipboard.js": { copyText: noop },
+      "features/messages/tool-info.js": {
+        commandText: item => item.command || "cmd",
+        toolResultParts: () => [],
+      },
+      "features/conversation/stream-pacer.js": {
+        dropStreamPacerKey: key => droppedKeys.push(key),
+        syncStreamText: (key, text, opts) => {
+          syncCalls.push({ key, text, ...opts });
+          return { text, streaming: opts?.running };
+        },
+      },
+      "features/messages/media.js": {
+        messageImage: () => null,
+        setMarkdown: (node, text, _imgs, opts) => {
+          node.textContent = text;
+          markdownCalls.push({ node, text, streaming: opts?.streaming });
+        },
+      },
     },
-    setMarkdown: (node, text, _imgs, opts) => {
-      node.textContent = text;
-      markdownCalls.push({ node, text, streaming: opts?.streaming });
+    async loader => {
+      const [{ renderToolOutput }, { syncTrackedUserScroll }] = await Promise.all([
+        loader.importModule("features/messages/tool-output.js"),
+        loader.importModule("ui/scroll-follow.js"),
+      ]);
+
+      // 1) 思考过程展开态原位复用：首次展开 seedIfNew=true 不重播已累计思考，贴底跟随，上滑保持 scrollTop，收起时释放游标
+      const reasonDetails = makeNode("details", "tool-item reasoning-item running");
+      reasonDetails.open = true;
+      renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考"] }, { streaming: true, streamKey: "t1:r1" });
+      const firstBody = reasonDetails.querySelector(":scope > .tool-body");
+      const firstOutput = firstBody.querySelector(".reasoning-output");
+      assert.ok(firstBody && firstOutput);
+      assert.equal(syncCalls[0].seedIfNew, true, "首次展开运行中思考应直出已累计文本（seedIfNew=true）");
+      assert.equal(firstOutput.scrollTop, firstOutput.scrollHeight, "首次展开运行中思考应贴底");
+
+      // 模拟用户上滑阅读旧思考内容（经真实 ui/scroll-follow.js 同步脱附状态）
+      firstOutput.scrollHeight = 260;
+      firstOutput.scrollTop = 12;
+      syncTrackedUserScroll(firstOutput, -148, 12, 160);
+      renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考\n\n第二段增量思考"] }, { streaming: true, streamKey: "t1:r1" });
+      assert.equal(syncCalls[1].seedIfNew, false, "原位复用期间的新增量才启用平滑匀吐（seedIfNew=false）");
+      assert.strictEqual(reasonDetails.querySelector(":scope > .tool-body"), firstBody, "流式增量不得销毁重建 .tool-body");
+      assert.strictEqual(firstBody.querySelector(".reasoning-output"), firstOutput, "流式增量不得销毁重建 .reasoning-output");
+      assert.equal(firstOutput.scrollTop, 12, "用户上滑阅读时不得把滚动条弹回顶部或拉到底部");
+
+      // 收起详情后应释放对应的 StreamTextPacer key，防止残留游标导致再次展开重播
+      reasonDetails.open = false;
+      renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考\n\n第二段增量思考"] }, { streaming: true, streamKey: "t1:r1" });
+      assert.deepEqual(droppedKeys, ["t1:r1"]);
+
+      // 2) 命令输出展开态原位复用：保留用户点击「显示更多」后的 shown 阈值，并在完成态尾部追加输出时保持贴底
+      const cmdDetails = makeNode("details", "tool-item command-item running");
+      cmdDetails.open = true;
+      const longOut = "a".repeat(25_000);
+      renderToolOutput(cmdDetails, { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut }, { streaming: true });
+      const cmdBody = cmdDetails.querySelector(":scope > .tool-body");
+      const cmdPre = cmdBody.querySelector(".command-output");
+      const cmdMore = cmdBody.children.find(el => el.tagName === "BUTTON" && el.textContent === "显示更多输出");
+      assert.equal(cmdMore.hidden, false);
+      cmdMore.onclick(); // 展开至 40,000 字符
+      assert.equal(cmdMore.hidden, true);
+      renderToolOutput(cmdDetails, { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut + "\nmore line" }, { streaming: true });
+      assert.strictEqual(cmdDetails.querySelector(":scope > .tool-body"), cmdBody, "命令流式增量不得销毁 .command-shell");
+      assert.equal(cmdMore.hidden, true, "流式增量不得把用户已展开的 shown 阈值重置回 20,000");
+      // 完成态（streaming=false）且原位置贴底时收到收尾输出，仍应滚至最新底部
+      cmdPre.scrollTop = cmdPre.scrollHeight - cmdPre.clientHeight;
+      renderToolOutput(cmdDetails, { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut + "\nmore line\nfinal background output" }, { streaming: false });
+      assert.equal(cmdPre.scrollTop, cmdPre.scrollHeight, "贴底状态下完成态收尾输出应继续贴底");
+      // backgroundOutputTruncated 切换为 true 时原位更新标题与复制说明，不销毁 .command-shell 或重置 shown 分页
+      renderToolOutput(cmdDetails, {
+        id: "c1", type: "commandExecution", command: "cargo test",
+        backgroundOutput: longOut + "\nmore line\ntruncated tail", backgroundOutputTruncated: true
+      }, { streaming: false });
+      assert.strictEqual(cmdDetails.querySelector(":scope > .tool-body"), cmdBody, "截断态切换不得销毁重建 .command-shell");
+      assert.equal(cmdMore.hidden, true, "截断态切换不得重置已展开的 shown 阈值");
+      assert.equal(cmdBody.querySelector(".command-shell-title").firstChild.textContent, "Shell · 输出已截取");
+      assert.equal(cmdBody.querySelector(".command-shell-copy").getAttribute("aria-label"), "复制已显示的命令输出");
     }
-  });
-  const toolOutputSrc = (await readFile(new URL("../../assets/harness/features/messages/tool-output.js", import.meta.url), "utf8"))
-    .replace(/^import .*$/gm, "")
-    .replace(/export function /g, "function ");
-  vm.runInContext(`${toolOutputSrc}\nthis.renderToolOutput = renderToolOutput;`, context);
-
-  // 1) 思考过程展开态原位复用：首次展开 seedIfNew=true 不重播已累计思考，贴底跟随，上滑保持 scrollTop，收起时释放游标
-  const reasonDetails = makeNode("details", "tool-item reasoning-item running");
-  reasonDetails.open = true;
-  context.renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考"] }, { streaming: true, streamKey: "t1:r1" });
-  const firstBody = reasonDetails.querySelector(":scope > .tool-body");
-  const firstOutput = firstBody.querySelector(".reasoning-output");
-  assert.ok(firstBody && firstOutput);
-  assert.equal(syncCalls[0].seedIfNew, true, "首次展开运行中思考应直出已累计文本（seedIfNew=true）");
-  assert.equal(firstOutput.scrollTop, firstOutput.scrollHeight, "首次展开运行中思考应贴底");
-
-  // 模拟用户上滑阅读旧思考内容
-  firstOutput.scrollTop = 12;
-  firstOutput.scrollHeight = 260;
-  context.renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考\n\n第二段增量思考"] }, { streaming: true, streamKey: "t1:r1" });
-  assert.equal(syncCalls[1].seedIfNew, false, "原位复用期间的新增量才启用平滑匀吐（seedIfNew=false）");
-  assert.strictEqual(reasonDetails.querySelector(":scope > .tool-body"), firstBody, "流式增量不得销毁重建 .tool-body");
-  assert.strictEqual(firstBody.querySelector(".reasoning-output"), firstOutput, "流式增量不得销毁重建 .reasoning-output");
-  assert.equal(firstOutput.scrollTop, 12, "用户上滑阅读时不得把滚动条弹回顶部或拉到底部");
-
-  // 收起详情后应释放对应的 StreamTextPacer key，防止残留游标导致再次展开重播
-  reasonDetails.open = false;
-  context.renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考\n\n第二段增量思考"] }, { streaming: true, streamKey: "t1:r1" });
-  assert.deepEqual(droppedKeys, ["t1:r1"]);
-
-  // 2) 命令输出展开态原位复用：保留用户点击「显示更多」后的 shown 阈值，并在完成态尾部追加输出时保持贴底
-  const cmdDetails = makeNode("details", "tool-item command-item running");
-  cmdDetails.open = true;
-  const longOut = "a".repeat(25_000);
-  context.renderToolOutput(cmdDetails, { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut }, { streaming: true });
-  const cmdBody = cmdDetails.querySelector(":scope > .tool-body");
-  const cmdPre = cmdBody.querySelector(".command-output");
-  const cmdMore = cmdBody.children.find(el => el.tagName === "BUTTON" && el.textContent === "显示更多输出");
-  assert.equal(cmdMore.hidden, false);
-  cmdMore.onclick(); // 展开至 40,000 字符
-  assert.equal(cmdMore.hidden, true);
-  context.renderToolOutput(cmdDetails, { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut + "\nmore line" }, { streaming: true });
-  assert.strictEqual(cmdDetails.querySelector(":scope > .tool-body"), cmdBody, "命令流式增量不得销毁 .command-shell");
-  assert.equal(cmdMore.hidden, true, "流式增量不得把用户已展开的 shown 阈值重置回 20,000");
-  // 完成态（streaming=false）且原位置贴底时收到收尾输出，仍应滚至最新底部
-  cmdPre.scrollTop = cmdPre.scrollHeight - cmdPre.clientHeight;
-  context.renderToolOutput(cmdDetails, { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut + "\nmore line\nfinal background output" }, { streaming: false });
-  assert.equal(cmdPre.scrollTop, cmdPre.scrollHeight, "贴底状态下完成态收尾输出应继续贴底");
-  // backgroundOutputTruncated 切换为 true 时原位更新标题与复制说明，不销毁 .command-shell 或重置 shown 分页
-  context.renderToolOutput(cmdDetails, {
-    id: "c1", type: "commandExecution", command: "cargo test",
-    backgroundOutput: longOut + "\nmore line\ntruncated tail", backgroundOutputTruncated: true
-  }, { streaming: false });
-  assert.strictEqual(cmdDetails.querySelector(":scope > .tool-body"), cmdBody, "截断态切换不得销毁重建 .command-shell");
-  assert.equal(cmdMore.hidden, true, "截断态切换不得重置已展开的 shown 阈值");
-  assert.equal(cmdBody.querySelector(".command-shell-title").firstChild.textContent, "Shell · 输出已截取");
-  assert.equal(cmdBody.querySelector(".command-shell-copy").getAttribute("aria-label"), "复制已显示的命令输出");
+  );
 });
 
 
 test("设置页全部行容器统一使用非交互 div，点击标题与说明不通过 <label> 误触右侧开关或控件", async () => {
   const settingsFiles = [
-    "../assets/harness/features/settings/instance-settings.js",
-    "../assets/harness/features/settings/conversation-naming.js",
-    "../assets/harness/features/settings/remote-settings.js",
-    "../assets/harness/permissions.js",
-    "../assets/harness/features/session/instance-catalog.js",
-    "../assets/harness/features/appearance/dialog.js",
-    "../assets/harness/features/appearance/apply.js",
+    "../../assets/harness/features/settings/instance-settings.js",
+    "../../assets/harness/features/settings/conversation-naming.js",
+    "../../assets/harness/features/settings/remote-settings.js",
+    "../../assets/harness/permissions.js",
+    "../../assets/harness/features/session/instance-catalog.js",
+    "../../assets/harness/features/appearance/dialog.js",
+    "../../assets/harness/features/appearance/apply.js",
   ];
   for (const rel of settingsFiles) {
-    const src = await readFile(new URL(rel, SCRIPTS_BASE_URL), "utf8");
+    const src = await readFile(new URL(rel, import.meta.url), "utf8");
     assert.doesNotMatch(
       src,
       /<label\b[^>]*class="[^"]*(?:appearance-field|appearance-notification-row)/,
@@ -196,7 +243,6 @@ test("设置页全部行容器统一使用非交互 div，点击标题与说明�
 
 
 test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新不尾插空壳，旧缓存自动自愈，已翻页轮次照常原位更新", async () => {
-  const loaded = await loadHarnessAppSource();
   const agyId = "antigravity-5ca964f6-d965-4c83-ac71-e85ca7beac89";
   const allIds = Array.from({ length: 10 }, (_, i) => `agy-turn-${i}`);
   const makeTurn = (idx, extraItems = []) => ({
@@ -221,272 +267,475 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
     ...(childId ? { agentThreadId: childId } : {}),
   });
 
-  // 1) 前台 events.js + history-state.js：首屏仅加载最后 4 轮 [6..9]，收到旧轮 [2]/[4] 各类事件均不得尾插建壳
+  // 1) 前台 events.js + history-state.js + 单源主面板：首屏仅加载最后 4 轮 [6..9]，收到旧轮 [2]/[4] 各类事件均不得尾插建壳
   const fgTurns = new Map([6, 7, 8, 9].map(i => [
     `agy-turn-${i}`,
     makeTurn(i, i === 8 ? [subCard("card-8", "Recent Reviewer", null)] : []),
   ]));
   const fgTranscriptEvents = new Map();
-  const fgCtx = rawVm.createContext({
-    Map, Set, Array, Object, Number, String, JSON, Math, Date, Promise, Error, structuredClone,
-    selectedId: agyId,
-    selectionVersion: 1,
-    session: { device: { id: "dev-1" } },
-    thread: { id: agyId, backend: "antigravity", status: { type: "idle" } },
-    turns: fgTurns,
-    setTurns(next) {
+  let paneStateRef = null;
+
+  await withHarnessMocks(
+    {
+      "channels.js": { handleRemoteChannelEvent: () => false },
+      "diagnostics.js": { receiveDiagnosticRequest: noop, recordDiagnostic: noop },
+      "markdown.js": { isMarkdownRendererReady: () => true, waitForMarkdownRenderer: asyncNoop },
+      "background-tasks.js": { preserveBackgroundTaskSnapshot: v => v },
+      "ui/dom.js": { $: () => null, button: () => ({}), element: () => ({}) },
+      "ui/button.js": { createButton: () => ({}) },
+      "ui/icons.js": { icon: () => ({}) },
+      "ui/notice.js": { notice: noop },
+      "ui/scroll-follow.js": {
+        initTrackedScroll: noop, isElementLayoutVisible: () => true, markTrackedScrollHidden: noop,
+        restoreTrackedScrollPosition: noop, setTrackedScrollFollow: noop, setTrackedScrollRestoring: noop,
+      },
+      "core/actions.js": {
+        loadSidebar: asyncNoop, receiveSharedSettings: noop, renderApprovals: noop,
+        renderMessages: noop, renderSidebar: noop, requireAuthentication: noop,
+        resolvePending: asyncNoop, scheduleMessages: noop, selectThread: asyncNoop, updateComposer: noop,
+      },
+      "core/stores.js": {
+        readCache: { get: async () => null, put: asyncNoop, remove: asyncNoop },
+        transcriptCache: { get: () => null, put: noop, remove: noop, takeView: () => null },
+      },
+      "core/util.js": { randomId: () => "rnd" },
+      "features/api.js": { api: async () => ({ ok: true }) },
+      "features/appearance/theme.js": {
+        appearance: { liveThreadCacheLimit: 8 },
+        liveThreadCacheDefault: 4, liveThreadCacheMin: 1, liveThreadCacheMax: 20,
+      },
+      "features/approval-requests.js": {
+        applyBlockingRequestsSnapshot: noop, invalidateBlockingRequests: noop,
+        mergeBlockingRequestsRead: noop, syncAsyncQuestionsInBlockingState: noop,
+      },
+      "features/approval-state.js": {
+        blockingRequestState: () => ({ generation: 0 }),
+        replaceAsyncQuestions: noop, replaceBlockingRequests: noop,
+      },
+      "features/composer/draft-restore.js": { recoverFailedInput: asyncNoop },
+      "features/composer/metrics.js": { updateContextUsage: noop },
+      "features/composer/model-catalog.js": { reconcileRemoteFastPreference: v => v, rememberRemoteFastPreference: noop },
+      "features/composer/options-state.js": { rememberPermissionSelection: noop },
+      "features/composer/scheduled-message.js": { reloadScheduledMessages: asyncNoop, retireScheduledMessageRead: noop },
+      "features/composer/send-state.js": { sending: false },
+      "features/composer/skills.js": { refreshSkillCatalog: asyncNoop },
+      "features/conversation/compaction.js": {
+        checkPendingCompactionReceipt: asyncNoop, compactionVersion: 0,
+        currentCompaction: () => null, normalizeCompaction: v => v,
+        receiveCompactionLifecycle: noop, reconcileCompaction: noop,
+      },
+      "features/conversation/event-sync.js": {
+        pendingOpenReadVersion: null, pendingPassiveReadThreadId: null,
+        scheduleReload: noop, scheduleSidebarRefresh: noop,
+        setPendingOpenReadVersion: noop, setPendingPassiveReadThreadId: noop,
+      },
+      "features/conversation/pending-state.js": { acceptedSendItem: () => null },
+      "features/conversation/receipt-context.js": { receiptActivityForThread: () => null },
+      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
+      "features/conversation/selection-state.js": { syncThreadHash: noop },
+      "features/conversation/stream-pacer.js": { clearStreamPacer: noop, flushStreamPacer: noop, seedStreamPacerFromTurns: noop },
+      "features/conversation/transcript.js": { cancelPendingTranscriptPersist: noop, rememberTranscript: noop, resetMessages: noop },
+      "features/conversation/transcript-events.js": {
+        enrichTurnTranscriptEvents: v => v,
+        mergeItemProjection: (prev, incoming) => ({ ...prev, ...incoming }),
+        mergeRemoteImageProjection: (_p, _s, item) => item,
+        mergeTranscriptEventEntry: (targetMap, entry) => {
+          if (!targetMap || typeof entry?.turnId !== "string" || typeof entry?.item?.id !== "string") return false;
+          if (!["contextCompaction", "modelChanged", "modelRerouted"].includes(entry.item.type)) return false;
+          targetMap.set(`${entry.turnId}:${entry.item.id}`, { turnId: entry.turnId, item: entry.item, beforeItemId: entry.beforeItemId ?? null });
+          return true;
+        },
+        mergeTranscriptEvents: list => {
+          for (const e of list || []) if (e?.turnId && e?.item?.id) fgTranscriptEvents.set(`${e.turnId}:${e.item.id}`, e);
+        },
+        refreshTranscriptEvents: noop,
+        replaceTranscriptEvents: noop,
+      },
+      "features/messages/media-state.js": { messageImageReadSequence: 0, setMessageImageReadSequence: v => v },
+      "features/messages/message-edit.js": {
+        abortIdleMessageEdit: noop, applyAcceptedMessageEdit: () => ({ applied: false }),
+        applyMessageEditProgress: () => ({ applied: false }), clearCompletedLocalEditReverts: noop,
+        consumeLocalEditRevertEcho: () => false, editingMessage: null, isLocalMessageEditInFlight: () => false,
+        markMessageEditApplied: noop, noteLocalEditReverted: noop,
+        prepareHistoryPageEditHandoff: () => ({ applied: false }), setEditingMessage: noop,
+        settleLocalEditRevertAfterApply: noop,
+      },
+      "features/messages/subagents.js": { isSubagentItem: item => item?.type === "collabAgentToolCall" },
+      "features/messages/user-content.js": { markVisibleThreadRead: asyncNoop },
+      "features/queue/queue.js": { reconcileQueuedEditRecovery: noop },
+      "features/queue/sent-display.js": {
+        clearSentMessageDisplays: noop, confirmedSendDisplayFor: () => null,
+        reconcileConfirmedInputOrder: () => false, reconcileSentMessageDisplays: () => false,
+        retiredSendPayloads: new WeakSet(),
+      },
+      "features/queue/state.js": {
+        pendingSteer: null, queueSnapshotRemovedMessage: () => false,
+        setPendingSteer: noop, syncEditableMessageMetadata: noop,
+      },
+      "features/session/capabilities.js": {
+        antigravityThreadId: id => String(id || "").startsWith("antigravity-"),
+        backendAvailable: () => true, backendConnected: () => true,
+        claudeThreadId: id => String(id || "").startsWith("claude-"),
+        isActiveThread: () => false, normalizeRelatedView: v => v,
+        panePollingEnabled: () => false, privateInputScope: () => "scope-1",
+      },
+      "features/session/connection-state.js": {
+        foregroundReadGeneration: 0, recoveryErrorSilenceDepth: 0, refreshTimer: null,
+        setRefreshTimer: noop, stream: null, withRecoveryErrorSilence: fn => fn(),
+      },
+      "features/session/connection.js": { refreshConnectedSession: asyncNoop, setConnection: noop },
+      "features/session/instances.js": { threadLocation: () => "" },
+      "features/session/related-state.js": {
+        relatedMenuTimer: null, relatedSessionView: null, relatedThreadViews: new Map(),
+        setRelatedMenuTimer: noop, setRelatedSessionView: noop,
+      },
+      "features/session/related.js": {
+        applyRelatedThreadMetadata: noop, clearMissingThreadSelection: asyncNoop,
+        isMissingThreadError: () => false, retireNativeSideThreads: noop, sideThreadExpired: () => false,
+      },
+      "features/session/thread-cache.js": {
+        currentThreadDisplay: () => paneStateRef?.thread ?? null,
+        discardPersistentThreadDisplay: noop, readScope: null,
+        threadDisplayKey: id => id, threadDisplays: new Map(), threadEphemeralState: () => false,
+      },
+      "features/session/thread-display.js": { rememberBackgroundThreadDisplay: noop, rememberThreadDisplay: noop },
+      "features/shell-state.js": { sessionMenu: { invalidate: () => null }, sessionTools: null },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
+      "features/sidebar/list-state.js": {
+        applySidebarThreadOutcome: () => false, applySidebarThreadQueue: () => false,
+        applySidebarThreadReadState: () => false, applySidebarThreadStarted: () => false,
+        applySidebarThreadStatus: () => false, applySidebarThreadTitle: () => false,
+        sidebarDeferredReadRefreshIds: new Set(),
+        sidebarPriorityRefreshSuppressions: new Set(),
+        sidebarReadRefreshSuppressions: new Set(),
+      },
+      "features/sidebar/thread-deletion.js": { applyThreadDeletion: noop },
+    },
+    async loader => {
+      const [
+        stateMod, paneRegistry, sessionModel, historyStateMod,
+        historyMod, sessionReaderMod, eventsMod,
+      ] = await Promise.all([
+        loader.importModule("core/state.js"),
+        loader.importModule("core/pane-registry.js"),
+        loader.importModule("features/conversation/session-model.js"),
+        loader.importModule("features/conversation/history-state.js"),
+        loader.importModule("features/conversation/history.js"),
+        loader.importModule("features/conversation/session-reader.js"),
+        loader.importModule("features/conversation/events.js"),
+      ]);
+
+      stateMod.setSession({ device: { id: "dev-1" } });
+      stateMod.setConnected(true);
+      stateMod.setPageLeaving(false);
+
+      const lifecycle = {
+        ...sessionModel.createSessionLifecycleState(),
+        historyFetch: { ...sessionModel.createSessionLifecycleState().historyFetch, initialized: true },
+        freshness: "fresh",
+      };
+      const paneState = {
+        threadId: agyId,
+        bindingEpoch: 1,
+        bindingToken: "main-sel-1",
+        creating: false,
+        thread: { id: agyId, backend: "antigravity", status: { type: "idle" } },
+        get turns() { return fgTurns; },
+        set turns(next) {
+          if (next instanceof Map && next !== fgTurns) {
+            fgTurns.clear();
+            for (const [k, v] of next.entries()) fgTurns.set(k, v);
+          }
+        },
+        get transcriptEvents() { return fgTranscriptEvents; },
+        set transcriptEvents(next) {
+          if (next instanceof Map && next !== fgTranscriptEvents) {
+            fgTranscriptEvents.clear();
+            for (const [k, v] of next.entries()) fgTranscriptEvents.set(k, v);
+          }
+        },
+        turnVersions: new Map(),
+        itemVersions: new Map(),
+        turnFieldVersions: new Map(),
+        partialItems: new Set(),
+        sessionPlan: null,
+        claudeOrder: null,
+        claudeOrderVersion: 0,
+        historyCursor: "6",
+        lifecycle,
+        get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
+        get historyError() { return this.lifecycle.historyFetch.error; },
+        get transcriptChecking() { return this.lifecycle.freshness === "stale"; },
+        historyLoading: false,
+        historyLoadingOlder: false,
+        historyLoadingTurnId: null,
+        historyLoadingVersion: -1,
+        historyAutoFailed: false,
+        latestHistoryReadFailed: false,
+        followMessages: true,
+        historyScrollTop: 0,
+        messageVersion: 0,
+        threadReadVersion: 0,
+        threadReadFailed: false,
+        statusVersion: 0,
+        tokenUsageVersion: 0,
+        goalVersion: 0,
+        queueVersion: 0,
+        questionVersion: 0,
+        fastModeVersion: 0,
+        readMarkVersion: 0,
+        passiveReadPending: false,
+        knownTurnCount: null,
+        sideHistoryVersion: null,
+        notifiedStatus: null,
+        notifiedPassiveTurnId: null,
+        notifiedPassiveStartedAtMs: null,
+        notifiedTokenUsage: null,
+        notifiedGoal: null,
+        notifiedQueue: null,
+        notifiedQueueEdits: null,
+        notifiedQueueRevision: null,
+        queueSnapshotVersion: null,
+        retiredQueueEpochs: new Set(),
+        notifiedQuestions: null,
+        notifiedFastMode: null,
+      };
+      paneStateRef = paneState;
+
+      let dataController = null;
+      const callbacks = historyMod.createMainSessionPanelCallbacks();
+      const fgPane = {
+        id: "main-single-source-test",
+        mode: "main",
+        disposed: false,
+        streamKeyPrefix: "pane:main-single-source-test:",
+        state: paneState,
+        get threadId() { return paneState.threadId; },
+        get bindingEpoch() { return paneState.bindingEpoch; },
+        get bindingToken() { return paneState.bindingToken; },
+        isVisible: () => true,
+        setTurns(next) {
+          if (next instanceof Map && next !== fgTurns) {
+            fgTurns.clear();
+            for (const [k, v] of next.entries()) fgTurns.set(k, v);
+          }
+          return fgTurns;
+        },
+        setClaudeOrder(ids) { paneState.claudeOrder = Array.isArray(ids) ? [...ids] : null; },
+        setSessionPlan(v) { paneState.sessionPlan = v ?? null; },
+        setFollowMessages(v) { paneState.followMessages = v !== false; },
+        setHistoryScrollTop(v) { paneState.historyScrollTop = Number.isFinite(v) ? v : 0; },
+        bumpMessageVersion(v = null) {
+          paneState.messageVersion = Number.isFinite(v) ? v : paneState.messageVersion + 1;
+          return paneState.messageVersion;
+        },
+        setThread(next) { paneState.thread = next ?? null; return paneState.thread; },
+        syncLiveStore: opts => dataController.syncLiveStore(opts),
+        handleBusEvent(packet) {
+          if (!packet || typeof packet !== "object") return;
+          if (packet.kind === "event") {
+            dataController.handleEvent(packet.event, packet.params, {
+              nativeError: packet.nativeError ?? null,
+              ingestResult: packet.ingestResult ?? null,
+              editHandoff: packet.editHandoff ?? null,
+            });
+          } else if (packet.kind === "queueChanged") {
+            dataController.handleQueueChanged(packet.params);
+          }
+        },
+        dispose() { dataController.dispose(); },
+      };
+
+      dataController = sessionReaderMod.createSessionDataController({
+        paneId: fgPane.id,
+        paneMode: "main",
+        fixedThreadId: null,
+        getThreadId: () => paneState.threadId,
+        getBindingEpoch: () => paneState.bindingEpoch,
+        ownerScope: "scope-1",
+        getOwnerScope: () => "scope-1",
+        allowPoll: false,
+        recordDiagnostics: false,
+        streamKeyPrefix: fgPane.streamKeyPrefix,
+        state: paneState,
+        getMessagesEl: () => null,
+        isDisposed: () => fgPane.disposed,
+        isVisible: () => true,
+        isScopeValid: () => true,
+        isActiveThread: () => false,
+        onRenderMessages: noop,
+        onScheduleMessages: noop,
+        onStreamItemUpdate: noop,
+        onSyncHistoryButtons: noop,
+        onSyncTabState: noop,
+        onSyncPresence: noop,
+        onSyncSubagentMetaBar: noop,
+        onThreadLoaded: noop,
+        onUpdateComposer: noop,
+        onUpdateContextUsage: noop,
+        onRenderGoalStatus: noop,
+        onRenderQueueArea: noop,
+        onRequestsChanged: noop,
+        onAsyncQuestionsChanged: noop,
+        ...callbacks,
+        onEventApplied: callbacks.onEventApplied
+          ? (event, params, detail) => callbacks.onEventApplied(event, params, detail, fgPane)
+          : null,
+      });
+      paneRegistry.registerMainConversationPane(fgPane);
+
+      // 冷启动竞态：尚未写入 claudeHistoryOrder 时，纯修补事件 item/updated、turn/plan/updated、turn/diff/updated 也不得凭空建壳
+      eventsMod.receive({
+        method: "item/updated",
+        params: { threadId: agyId, turnId: "agy-turn-2", item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed") },
+      });
+      eventsMod.receive({
+        method: "turn/plan/updated",
+        params: { threadId: agyId, turnId: "agy-turn-4", plan: [{ step: "旧计划", status: "completed" }] },
+      });
+      eventsMod.receive({
+        method: "turn/diff/updated",
+        params: { threadId: agyId, turnId: "agy-turn-4", diff: "old diff" },
+      });
+      assert.deepEqual([...fgTurns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"],
+        "冷启动尚未收到 turnIds 时，未加载轮次的修补更新事件不得尾插空壳轮次");
+
+      // 写入权威全量 turnIds 后，即便收到旧轮次的 item/completed 或带 transcriptEvent 的更新也不得尾插建壳
+      historyStateMod.orderClaudeHistoryTurns(allIds, 1, { pruneNonContiguous: true });
+      assert.equal(historyStateMod.isKnownUnloadedHistoryTurn("agy-turn-2"), true);
+      assert.equal(historyStateMod.isKnownUnloadedHistoryTurn("agy-turn-8"), false);
+      eventsMod.receive({
+        method: "item/completed",
+        params: { threadId: agyId, turnId: "agy-turn-2", item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed") },
+      });
+      eventsMod.receive({
+        method: "item/updated",
+        params: { threadId: agyId, turnId: "agy-turn-4", item: { id: "cmp-4", type: "contextCompaction", completed: true } },
+      });
+      assert.deepEqual([...fgTurns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"],
+        "已知未加载历史轮次收到任何实时事件均不得追加到会话末尾");
+      assert.equal(fgTranscriptEvents.has("agy-turn-4:cmp-4"), false, "被忽略的未加载旧轮次不得污染 transcriptEvents");
+
+      // 已加载在首屏的 turn[8] 收到 item/updated 时照常原位更新 agentThreadId 与 completed 终态
+      eventsMod.receive({
+        method: "item/updated",
+        params: {
+          threadId: agyId,
+          turnId: "agy-turn-8",
+          item: subCard("card-8", "Recent Reviewer", "antigravity-agent-parent__child8", "completed", "completed"),
+        },
+      });
+      const updatedCard8 = fgTurns.get("agy-turn-8").items.find(it => it.id === "card-8");
+      assert.equal(updatedCard8.agentThreadId, "antigravity-agent-parent__child8");
+      assert.equal(updatedCard8.displayStatus, "completed");
+
+      // 用户上翻加载旧页（将 turn[2..5] 补入连续窗口）后，turn[2] 收到 item/updated 应立即原位更新
+      for (let i = 2; i <= 5; i++) {
+        fgTurns.set(`agy-turn-${i}`, makeTurn(i, i === 2 ? [subCard("card-2", "Old Reviewer", null)] : []));
+      }
+      historyStateMod.orderClaudeHistoryTurns(allIds, 2, { pruneNonContiguous: false });
+      fgPane.syncLiveStore();
+      assert.deepEqual([...fgTurns.keys()], allIds.slice(2));
+      assert.equal(historyStateMod.isKnownUnloadedHistoryTurn("agy-turn-2"), false);
+      eventsMod.receive({
+        method: "item/updated",
+        params: {
+          threadId: agyId,
+          turnId: "agy-turn-2",
+          item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed"),
+        },
+      });
+      const updatedCard2 = fgTurns.get("agy-turn-2").items.find(it => it.id === "card-2");
+      assert.equal(updatedCard2.agentThreadId, "antigravity-agent-parent__child2");
+      assert.equal(updatedCard2.displayStatus, "completed");
+
+      // 新发起的实时轮次（turn/started -> item/updated 确认用户消息）仍正常追加在末尾并生效
+      eventsMod.receive({ method: "turn/started", params: { threadId: agyId, turn: { id: "agy-turn-live", status: "inProgress", items: [] } } });
+      eventsMod.receive({
+        method: "item/updated",
+        params: { threadId: agyId, turnId: "agy-turn-live", item: { id: "u-live", type: "userMessage", content: [{ type: "text", text: "新提问" }] } },
+      });
+      assert.equal(fgTurns.get("agy-turn-live").items[0].id, "u-live");
+
+      // 2) 连续后缀裁剪自愈：模拟旧缓存沾染底部空壳 [agy-turn-1, agy-turn-3] 且同时存在尚未入库的本地新轮 agy-turn-live
       fgTurns.clear();
-      for (const [k, v] of next) fgTurns.set(k, v);
+      for (const idx of [6, 7, 8, 9]) fgTurns.set(`agy-turn-${idx}`, makeTurn(idx));
+      fgTurns.set("agy-turn-1", { id: "agy-turn-1", status: "inProgress", items: [subCard("c1", "Ghost 1", "antigravity-agent-parent__c1", "completed", "completed")] });
+      fgTurns.set("agy-turn-3", { id: "agy-turn-3", status: "inProgress", items: [subCard("c3", "Ghost 3", "antigravity-agent-parent__c3", "completed", "completed")] });
+      fgTurns.set("agy-turn-live", { id: "agy-turn-live", status: "inProgress", items: [{ id: "u-live", type: "userMessage" }] });
+      const ordered = historyStateMod.orderClaudeHistoryTurns(allIds, 3, { pruneNonContiguous: true });
+      assert.deepEqual([...fgTurns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9", "agy-turn-live"],
+        "最新页按连续后缀裁剪必须自动清掉空洞之前的孤立旧轮次，同时保留尚未进入权威列表的新实时轮次");
+      assert.equal(historyStateMod.claudeHistoryCursor(ordered), "6");
+
+      fgPane.dispose();
     },
-    claudeHistoryOrder: null,
-    historyCursor: "6",
-    setHistoryCursor(v) { fgCtx.historyCursor = v; },
-    messageVersion: 0,
-    setMessageVersion(v) { return fgCtx.messageVersion = v; },
-    statusVersion: 0,
-    setStatusVersion(v) { return fgCtx.statusVersion = v; },
-    goalVersion: 0,
-    setGoalVersion(v) { return fgCtx.goalVersion = v; },
-    tokenUsageVersion: 0,
-    setTokenUsageVersion(v) { return fgCtx.tokenUsageVersion = v; },
-    notifiedStatus: null,
-    setNotifiedStatus(v) { fgCtx.notifiedStatus = v; },
-    notifiedGoal: null,
-    setNotifiedGoal(v) { fgCtx.notifiedGoal = v; },
-    notifiedTokenUsage: null,
-    setNotifiedTokenUsage(v) { fgCtx.notifiedTokenUsage = v; },
-    sessionPlan: null,
-    setSessionPlan(v) { fgCtx.sessionPlan = v; },
-    itemVersions: new Map(),
-    turnVersions: new Map(),
-    turnFieldVersions: new Map(),
-    partialItems: new Set(),
-    transcriptEvents: fgTranscriptEvents,
-    transcriptEventTypes: new Set(["contextCompaction", "modelChanged", "modelRerouted"]),
-    sidebarReadRefreshSuppressions: new Set(),
-    recentPrioritySelectionSuppressions: new Set(),
-    connected: true,
-    pending: null,
-    sending: false,
-    relatedSessionView: null,
-    relatedMenuTimer: null,
-    sessionMenu: { invalidate: () => null },
-    privateInputScope: () => "scope-1",
-    isActiveThread: () => false,
-    claudeThreadId: id => typeof id === "string" && id.startsWith("claude-"),
-    threadDeleted: () => false,
-    handleRemoteChannelEvent: () => false,
-    scheduleRelatedMenuRefresh() {},
-    rememberBackgroundThreadDisplay() {},
-    receiveCompactionLifecycle() {},
-    reconcileCompaction() {},
-    mergeTranscriptEvents(list) {
-      for (const e of list || []) if (e?.turnId && e?.item?.id) fgTranscriptEvents.set(`${e.turnId}:${e.item.id}`, e);
-    },
-    reconcileConfirmedInputOrder() {},
-    mergeItemProjection: (prev, incoming) => ({ ...prev, ...incoming }),
-    enrichTurnTranscriptEvents: value => value,
-    updateComposer() {},
-    scheduleReload() {},
-    markVisibleThreadRead: async () => {},
-    scheduleMessages() {},
-    rememberTranscript() {},
-    scheduleSidebarRefresh() {},
-    applySidebarThreadStarted() {},
-    applySidebarThreadOutcome() {},
-    applySidebarThreadReadState() {},
-    applySidebarThreadTitle() {},
-    normalizeTurnOutcome: () => null,
-    syncEditableMessageMetadata() {},
-    reconcileSentMessageDisplays() {},
-    renderSidebar() {},
-    renderQueueArea() {},
-    clearThreadInlineError() {},
-    syncWorkspaceSidePanelState() {},
-    renderGoalStatus() {},
-    rememberThreadDisplay() {},
-    currentThreadDisplay: () => fgCtx.thread,
-    updateContextUsage() {},
-    refreshSkillCatalog: async () => {},
-    reloadScheduledMessages: async () => {},
-    retireScheduledMessageRead() {},
-    rememberPermissionSelection() {},
-    flushStreamPacer() {},
-    acceptedSendItem: () => null,
-    receiptForPayload: () => null,
-    resolvePending: async () => {},
-    reloadQueue: async () => {},
-    applyQueueSnapshot: () => true,
-    clearSentMessageDisplays() {},
-    transcriptCache: { remove() {} },
-    threadDisplays: new Map(),
-    threadDisplayKey: id => id,
-    readScope: null,
-    readCache: { remove: async () => {} },
-    editingMessage: null,
-    setEditingMessage() {},
-    recoverFailedInput: async () => {},
-    notice() {},
-    selectThread: async () => {},
-    retiredSendPayloads: new Set(),
-    busy: false,
-    randomId: () => "rnd",
-    nativeConnectionVersion: 1,
-    followMessages: true,
-    setRelatedMenuTimer() {},
-    isSubagentItem: item => item?.type === "collabAgentToolCall",
-    completedItem: item => item?.status === "completed" || item?.displayStatus === "completed",
-    $: () => null,
-    button: () => ({}),
-    element: () => ({}),
-    icon: () => ({}),
-    setTimeout,
-    clearTimeout,
-  });
-  const { pane: fgPane } = mountSingleSourceMainPane(fgCtx, { loadHistoryState: true, loadHistory: true, loadEvents: true });
-  const fgApi = {
-    orderClaudeHistoryTurns: fgCtx.orderClaudeHistoryTurns,
-    claudeHistoryCursor: fgCtx.claudeHistoryCursor,
-    isKnownUnloadedHistoryTurn: fgCtx.isKnownUnloadedHistoryTurn,
-    receive: fgCtx.receive,
-  };
-
-  // 冷启动竞态：尚未写入 claudeHistoryOrder 时，纯修补事件 item/updated、turn/plan/updated、turn/diff/updated 也不得凭空建壳
-  fgApi.receive({
-    method: "item/updated",
-    params: { threadId: agyId, turnId: "agy-turn-2", item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed") },
-  });
-  fgApi.receive({
-    method: "turn/plan/updated",
-    params: { threadId: agyId, turnId: "agy-turn-4", plan: [{ step: "旧计划", status: "completed" }] },
-  });
-  fgApi.receive({
-    method: "turn/diff/updated",
-    params: { threadId: agyId, turnId: "agy-turn-4", diff: "old diff" },
-  });
-  assert.deepEqual([...fgTurns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"],
-    "冷启动尚未收到 turnIds 时，未加载轮次的修补更新事件不得尾插空壳轮次");
-
-  // 写入权威全量 turnIds 后，即便收到旧轮次的 item/completed 或带 transcriptEvent 的更新也不得尾插建壳
-  fgApi.orderClaudeHistoryTurns(allIds, 1, { pruneNonContiguous: true });
-  assert.equal(fgApi.isKnownUnloadedHistoryTurn("agy-turn-2"), true);
-  assert.equal(fgApi.isKnownUnloadedHistoryTurn("agy-turn-8"), false);
-  fgApi.receive({
-    method: "item/completed",
-    params: { threadId: agyId, turnId: "agy-turn-2", item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed") },
-  });
-  fgApi.receive({
-    method: "item/updated",
-    params: { threadId: agyId, turnId: "agy-turn-4", item: { id: "cmp-4", type: "contextCompaction", completed: true } },
-  });
-  assert.deepEqual([...fgTurns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"],
-    "已知未加载历史轮次收到任何实时事件均不得追加到会话末尾");
-  assert.equal(fgTranscriptEvents.has("agy-turn-4:cmp-4"), false, "被忽略的未加载旧轮次不得污染 transcriptEvents");
-
-  // 已加载在首屏的 turn[8] 收到 item/updated 时照常原位更新 agentThreadId 与 completed 终态
-  fgApi.receive({
-    method: "item/updated",
-    params: {
-      threadId: agyId,
-      turnId: "agy-turn-8",
-      item: subCard("card-8", "Recent Reviewer", "antigravity-agent-parent__child8", "completed", "completed"),
-    },
-  });
-  const updatedCard8 = fgTurns.get("agy-turn-8").items.find(it => it.id === "card-8");
-  assert.equal(updatedCard8.agentThreadId, "antigravity-agent-parent__child8");
-  assert.equal(updatedCard8.displayStatus, "completed");
-
-  // 用户上翻加载旧页（将 turn[2..5] 补入连续窗口）后，turn[2] 收到 item/updated 应立即原位更新
-  for (let i = 2; i <= 5; i++) {
-    fgTurns.set(`agy-turn-${i}`, makeTurn(i, i === 2 ? [subCard("card-2", "Old Reviewer", null)] : []));
-  }
-  fgApi.orderClaudeHistoryTurns(allIds, 2, { pruneNonContiguous: false });
-  fgPane.syncLiveStore();
-  assert.deepEqual([...fgTurns.keys()], allIds.slice(2));
-  assert.equal(fgApi.isKnownUnloadedHistoryTurn("agy-turn-2"), false);
-  fgApi.receive({
-    method: "item/updated",
-    params: {
-      threadId: agyId,
-      turnId: "agy-turn-2",
-      item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed"),
-    },
-  });
-  const updatedCard2 = fgTurns.get("agy-turn-2").items.find(it => it.id === "card-2");
-  assert.equal(updatedCard2.agentThreadId, "antigravity-agent-parent__child2");
-  assert.equal(updatedCard2.displayStatus, "completed");
-
-  // 新发起的实时轮次（turn/started -> item/updated 确认用户消息）仍正常追加在末尾并生效
-  fgApi.receive({ method: "turn/started", params: { threadId: agyId, turn: { id: "agy-turn-live", status: "inProgress", items: [] } } });
-  fgApi.receive({
-    method: "item/updated",
-    params: { threadId: agyId, turnId: "agy-turn-live", item: { id: "u-live", type: "userMessage", content: [{ type: "text", text: "新提问" }] } },
-  });
-  assert.equal(fgTurns.get("agy-turn-live").items[0].id, "u-live");
-
-  // 2) 连续后缀裁剪自愈：模拟旧缓存沾染底部空壳 [agy-turn-1, agy-turn-3] 且同时存在尚未入库的本地新轮 agy-turn-live
-  fgTurns.clear();
-  for (const idx of [6, 7, 8, 9]) fgTurns.set(`agy-turn-${idx}`, makeTurn(idx));
-  fgTurns.set("agy-turn-1", { id: "agy-turn-1", status: "inProgress", items: [subCard("c1", "Ghost 1", "antigravity-agent-parent__c1", "completed", "completed")] });
-  fgTurns.set("agy-turn-3", { id: "agy-turn-3", status: "inProgress", items: [subCard("c3", "Ghost 3", "antigravity-agent-parent__c3", "completed", "completed")] });
-  fgTurns.set("agy-turn-live", { id: "agy-turn-live", status: "inProgress", items: [{ id: "u-live", type: "userMessage" }] });
-  const ordered = fgApi.orderClaudeHistoryTurns(allIds, 3, { pruneNonContiguous: true });
-  assert.deepEqual([...fgTurns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9", "agy-turn-live"],
-    "最新页按连续后缀裁剪必须自动清掉空洞之前的孤立旧轮次，同时保留尚未进入权威列表的新实时轮次");
-  assert.equal(fgApi.claudeHistoryCursor(ordered), "6");
+    { globals: { document: { hidden: false } } }
+  );
 
   // 3) 后台实时状态池（live-store + live-ingest）同构防线：未加载旧轮事件不建壳、不污染 knownTurnCount，已加载轮次正常原位更新
-  const bgCtx = rawVm.createContext({
-    Map, Set, Array, Object, Number, String, JSON, Math, Date, Promise, Error, structuredClone,
-    appearance: { liveThreadCacheLimit: 4 },
-    liveThreadCacheDefault: 4,
-    liveThreadCacheMin: 1,
-    liveThreadCacheMax: 20,
-    completedItem: item => item?.status === "completed" || item?.displayStatus === "completed",
-    normalizeDisplayedTurnItems: items => items,
-    normalizeDisplayedUserMessage: item => item,
-    enrichTurnTranscriptEvents: turn => turn,
-    mergeItemProjection: (prev, incoming) => ({ ...prev, ...incoming }),
-    mergeTranscriptEventEntry() {},
-  });
-  const bgApi = rawVm.runInContext(
-    `(() => {\n${sourceSection("function isVersionedQueueSnapshot(", "function reconcileThreadReadSnapshot(")}\n${loaded.moduleText("features/conversation/live-store.js")}\n${loaded.moduleText("features/conversation/live-ingest.js")}\nreturn { putLiveThreadStore, getLiveThreadStore, ingestBackgroundThreadEvent };\n})()`,
-    bgCtx,
-  );
-  bgApi.putLiveThreadStore("scope-bg", agyId, {
-    thread: { id: agyId, backend: "antigravity", status: { type: "idle" } },
-    turns: [6, 7, 8, 9].map(i => makeTurn(i, i === 8 ? [subCard("card-8", "Recent Reviewer", null)] : [])),
-    historyCursor: "6",
-    knownTurnCount: 10,
-    claudeOrder: allIds,
-    hydrated: true,
-    syncState: "live",
-  });
-  const ignoredBg = bgApi.ingestBackgroundThreadEvent("scope-bg", { method: "item/updated" }, {
-    threadId: agyId,
-    turnId: "agy-turn-2",
-    item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed"),
-  }, { selectedId: "other-thread" });
-  const ignoredBgCompleted = bgApi.ingestBackgroundThreadEvent("scope-bg", { method: "item/completed" }, {
-    threadId: agyId,
-    turnId: "agy-turn-4",
-    item: subCard("card-4", "Old Reviewer 4", "antigravity-agent-parent__child4", "completed", "completed"),
-  }, { selectedId: "other-thread" });
-  const bgStore = bgApi.getLiveThreadStore("scope-bg", agyId);
-  assert.equal(ignoredBg, false);
-  assert.equal(ignoredBgCompleted, false);
-  assert.deepEqual([...bgStore.turns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"],
-    "后台状态池不得把未加载历史轮次的事件尾插为新轮次");
-  assert.equal(bgStore.knownTurnCount, 10, "忽略未加载旧轮次不得误增 knownTurnCount");
+  await withHarnessMocks(
+    {
+      "features/appearance/theme.js": {
+        appearance: { liveThreadCacheLimit: 4 },
+        liveThreadCacheDefault: 4, liveThreadCacheMin: 1, liveThreadCacheMax: 20,
+      },
+      "core/pane-registry.js": { isProtectedLiveThread: () => false },
+      "features/approval-state.js": { blockingRequestState: () => ({ generation: 0 }) },
+      "features/conversation/history-state.js": {
+        completedItem: item => item?.status === "completed" || item?.displayStatus === "completed",
+        normalizeDisplayedTurnItems: items => items,
+        normalizeDisplayedUserMessage: item => item,
+        storedTranscriptEventTypes: new Set(["contextCompaction", "modelChanged", "modelRerouted"]),
+      },
+      "features/conversation/transcript-events.js": {
+        enrichTurnTranscriptEvents: turn => turn,
+        mergeItemProjection: (prev, incoming) => ({ ...prev, ...incoming }),
+        mergeTranscriptEventEntry: noop,
+      },
+      "features/queue/sent-display.js": { reconcileConfirmedInputOrder: () => false },
+    },
+    async loader => {
+      const [liveStore, liveIngest] = await Promise.all([
+        loader.importModule("features/conversation/live-store.js"),
+        loader.importModule("features/conversation/live-ingest.js"),
+      ]);
+      liveStore.putLiveThreadStore("scope-bg", agyId, {
+        thread: { id: agyId, backend: "antigravity", status: { type: "idle" } },
+        turns: [6, 7, 8, 9].map(i => makeTurn(i, i === 8 ? [subCard("card-8", "Recent Reviewer", null)] : [])),
+        historyCursor: "6",
+        knownTurnCount: 10,
+        claudeOrder: allIds,
+        hydrated: true,
+        syncState: "live",
+      });
+      const ignoredBg = liveIngest.ingestBackgroundThreadEvent("scope-bg", { method: "item/updated" }, {
+        threadId: agyId,
+        turnId: "agy-turn-2",
+        item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed"),
+      }, { selectedId: "other-thread" });
+      const ignoredBgCompleted = liveIngest.ingestBackgroundThreadEvent("scope-bg", { method: "item/completed" }, {
+        threadId: agyId,
+        turnId: "agy-turn-4",
+        item: subCard("card-4", "Old Reviewer 4", "antigravity-agent-parent__child4", "completed", "completed"),
+      }, { selectedId: "other-thread" });
+      const bgStore = liveStore.getLiveThreadStore("scope-bg", agyId);
+      assert.equal(ignoredBg, false);
+      assert.equal(ignoredBgCompleted, false);
+      assert.deepEqual([...bgStore.turns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"],
+        "后台状态池不得把未加载历史轮次的事件尾插为新轮次");
+      assert.equal(bgStore.knownTurnCount, 10, "忽略未加载旧轮次不得误增 knownTurnCount");
 
-  const updatedBg = bgApi.ingestBackgroundThreadEvent("scope-bg", { method: "item/updated" }, {
-    threadId: agyId,
-    turnId: "agy-turn-8",
-    item: subCard("card-8", "Recent Reviewer", "antigravity-agent-parent__child8", "completed", "completed"),
-  }, { selectedId: "other-thread" });
-  assert.equal(updatedBg?.ingested, true);
-  assert.equal(bgStore.turns.get("agy-turn-8").items.find(it => it.id === "card-8").displayStatus, "completed");
-  assert.equal(bgStore.knownTurnCount, 10);
+      const updatedBg = liveIngest.ingestBackgroundThreadEvent("scope-bg", { method: "item/updated" }, {
+        threadId: agyId,
+        turnId: "agy-turn-8",
+        item: subCard("card-8", "Recent Reviewer", "antigravity-agent-parent__child8", "completed", "completed"),
+      }, { selectedId: "other-thread" });
+      assert.equal(updatedBg?.ingested, true);
+      assert.equal(bgStore.turns.get("agy-turn-8").items.find(it => it.id === "card-8").displayStatus, "completed");
+      assert.equal(bgStore.knownTurnCount, 10);
+    }
+  );
 });
 
 
@@ -511,39 +760,99 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
     scheduleMessages() { pendingQueued.clear(); scheduleFullCount++; },
     schedulePendingStreamItem(key, item) { pendingQueued.set(key, item); },
   };
-  const hvCtx = rawVm.createContext({
-    feedStreamText: pacer.feedStreamText,
-    textContent: item => item.text || "",
-  });
-  wiredVm.runInContext(
-    sourceSection("function scheduleStreamItemUpdateFor(", "function flushStreamingTick("),
-    hvCtx,
-  );
-  const nextMsg = { id: "msg-1", type: "agentMessage", text: "你好世界，流式增量更新" };
-  hvCtx.scheduleStreamItemUpdateFor(pane, "turn-1", nextMsg);
-  assert.equal(scheduleFullCount, 0, "流式正文 delta 命中 feedStreamText 时绝不得触发全量重绘击穿局部快路径");
-  assert.strictEqual(renderedItems.get("turn-1:msg-1").item, nextMsg, "缓存项引用须同步更新为最新原文对象");
+  await withHarnessMocks(
+    {
+      "markdown.js": { clearScrollShrinkBuffer: noop, noteScrollShrinkBaseline: noop, settleScrollAfterContentChange: noop, stripGoalSentinelForDisplay: v => v },
+      "message-actions.js": { renderMessageActions: noop },
+      "background-tasks.js": { visibleTaskTurn: () => false },
+      "ui/clipboard.js": { copyText: asyncNoop },
+      "ui/dom.js": { $: () => null, element: () => ({}) },
+      "ui/icons.js": { icon: () => ({}) },
+      "ui/notice.js": { notice: noop },
+      "ui/scroll-follow.js": { restoreTrackedScrollersIn: noop },
+      "ui/state-block.js": { syncExclusiveEmptyStage: noop },
+      "core/actions.js": { renderItem: () => ({}), selectThread: asyncNoop },
+      "core/pane-registry.js": { getMainConversationPane: () => null, readMainSessionState: () => ({}) },
+      "core/state.js": { busy: false, connected: true, session: null, stopping: false },
+      "core/stores.js": { readCache: { get: async () => null }, transcriptCache: { get: () => null } },
+      "features/approval-state.js": { blockingRequestState: () => ({ generation: 0 }), replaceBlockingRequests: noop },
+      "features/composer/options-state.js": { setSelectedEffort: noop, setSelectedModel: noop },
+      "features/composer/prompt-editor.js": { resizeEditorInput: noop },
+      "features/composer/skill-catalog.js": { skillRenderVersion: 0 },
+      "features/composer/send-timing.js": { observeSendTimingMessages: noop },
+      "features/conversation/fork.js": { forkAvailable: () => false, forkThread: asyncNoop },
+      "features/conversation/history-state.js": {
+        historyLoadButton: () => ({}), legacySentDisplayTurn: () => false, renderTurnPlan: () => ({}),
+        setRecentHistoryPage: noop, threadInlineError: () => null, visibleMessageAnchor: () => null,
+      },
+      "features/conversation/live-store.js": {
+        cloneTurnsMap: m => new Map(m), getLiveThreadStore: () => null, removeLiveThreadStore: noop, takeLiveThreadView: () => null,
+      },
+      "features/conversation/stream-pacer.js": pacer,
+      "features/conversation/pending-state.js": { pending: null },
+      "features/conversation/selection-state.js": { relatedReturnTranscript: null, setRelatedReturnTranscript: noop, welcomeNode: () => ({}) },
+      "features/conversation/transcript-events.js": { compactionAfterTurn: () => [], replaceTranscriptEvents: noop, transcriptEventTypes: new Set() },
+      "features/conversation/turn-error.js": {
+        computeRetryChainState: () => ({}), nativeTurnErrorTexts: () => [],
+        renderTurnErrorNotice: () => ({}), turnErrorSignature: () => "",
+      },
+      "features/messages/activity-state.js": {
+        activityPresentation: () => ({}), claudeTurnAwaitingStart: () => false, finalMessageIndex: () => -1, syncActivityTimer: noop,
+      },
+      "features/messages/activity.js": { renderActivity: () => ({}) },
+      "features/messages/edited-files.js": { renderEditedFiles: () => null },
+      "features/messages/item-presentation.js": { reasoningPreviewText: () => "", reconcileChildren: noop },
+      "features/messages/media-state.js": { itemMediaReadVersion: () => 0, markdownRenderVersion: 0, scheduleMermaidBlocks: noop },
+      "features/messages/media.js": { resolvePendingFileReferencesInRoot: noop },
+      "features/messages/message-edit.js": {
+        abortIdleMessageEdit: noop, beginMessageEdit: noop, editingMessage: null,
+        isLocalMessageEditInFlight: () => false, updateMessageEditor: noop,
+      },
+      "features/messages/question-reply.js": { claudeQuestionReplies: () => [] },
+      "features/messages/subagents.js": { isSubagentItem: () => false, subagentTool: () => null },
+      "features/messages/user-content.js": {
+        loadMessageSkillChoices: asyncNoop, messageCopyText: () => "", textContent: item => item.text || "", userMessageHasSkills: () => false,
+      },
+      "features/queue/state.js": { editingQueuedMessage: null },
+      "features/session/action-capabilities.js": { threadSentMessageEditAllowed: () => false },
+      "features/session/capabilities.js": {
+        claudeThreadId: () => false, normalizeRelatedView: v => v, privateInputScope: () => "scope",
+        subagentsEnabled: () => false, threadForkAllowed: () => false, threadForkHistoryAllowed: () => false,
+      },
+      "features/session/related-state.js": { relatedSessionView: null, relatedThreadViews: new Map(), setRelatedSessionView: noop },
+      "features/session/related.js": { syncRelatedSessionLayout: noop },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null, readScope: null },
+      "features/shell-state.js": { messagesWidthAnchor: null },
+    },
+    async loader => {
+      const { scheduleStreamItemUpdateFor } = await loader.importModule("features/conversation/history-view.js");
+      const nextMsg = { id: "msg-1", type: "agentMessage", text: "你好世界，流式增量更新" };
+      scheduleStreamItemUpdateFor(pane, "turn-1", nextMsg);
+      assert.equal(scheduleFullCount, 0, "流式正文 delta 命中 feedStreamText 时绝不得触发全量重绘击穿局部快路径");
+      assert.strictEqual(renderedItems.get("turn-1:msg-1").item, nextMsg, "缓存项引用须同步更新为最新原文对象");
 
-  const nextReason = { id: "reason-1", type: "reasoning", content: ["初始", "更多思考"] };
-  hvCtx.scheduleStreamItemUpdateFor(pane, "turn-1", nextReason);
-  assert.equal(scheduleFullCount, 0, "折叠态思考收到 delta 不得触发全量重绘");
-  assert.strictEqual(foldReasonNode._toolOutputItem, nextReason, "折叠态须同步 _toolOutputItem 以便用户点开即看最新全文");
-  // 回退路径保护：当 feedStreamText 返回 false（如 prefers-reduced-motion）或展开态命令被同帧 scheduleMessages() 抢占时，
-  // 绝不能提前改写 cached.item，否则 renderMessages() 会误判未变化而吞掉增量。
-  const oldCmd = { id: "cmd-1", type: "commandExecution", aggregatedOutput: "line1\n" };
-  const openCmdNode = { isConnected: true, tagName: "DETAILS", open: true, _toolOutputItem: oldCmd };
-  renderedItems.set("turn-1:cmd-1", { item: oldCmd, node: openCmdNode });
-  const nextCmd = { id: "cmd-1", type: "commandExecution", aggregatedOutput: "line1\nline2\n" };
-  hvCtx.scheduleStreamItemUpdateFor(pane, "turn-1", nextCmd);
-  assert.equal(pendingQueued.get("turn-1:cmd-1"), nextCmd, "展开态命令应进入合帧队列");
-  assert.strictEqual(renderedItems.get("turn-1:cmd-1").item, oldCmd, "展开态命令在 RAF 实际渲染前不得提前覆盖 cached.item");
-  pane.scheduleMessages();
-  assert.strictEqual(renderedItems.get("turn-1:cmd-1").item, oldCmd, "同帧被 scheduleMessages() 抢占取消后 cached.item 仍须保留旧引用以便全量重绘");
-  const unseededMsg = { id: "msg-2", type: "agentMessage", text: "旧文本" };
-  renderedItems.set("turn-1:msg-2", { item: unseededMsg, node: { isConnected: true, tagName: "ARTICLE" } });
-  const updatedUnseeded = { id: "msg-2", type: "agentMessage", text: "新文本" };
-  hvCtx.scheduleStreamItemUpdateFor(pane, "turn-1", updatedUnseeded);
-  assert.strictEqual(renderedItems.get("turn-1:msg-2").item, unseededMsg, "feedStreamText 未接管回退全量渲染时不得提前覆写 cached.item");
+      const nextReason = { id: "reason-1", type: "reasoning", content: ["初始", "更多思考"] };
+      scheduleStreamItemUpdateFor(pane, "turn-1", nextReason);
+      assert.equal(scheduleFullCount, 0, "折叠态思考收到 delta 不得触发全量重绘");
+      assert.strictEqual(foldReasonNode._toolOutputItem, nextReason, "折叠态须同步 _toolOutputItem 以便用户点开即看最新全文");
+      // 回退路径保护：当 feedStreamText 返回 false（如 prefers-reduced-motion）或展开态命令被同帧 scheduleMessages() 抢占时，
+      // 绝不能提前改写 cached.item，否则 renderMessages() 会误判未变化而吞掉增量。
+      const oldCmd = { id: "cmd-1", type: "commandExecution", aggregatedOutput: "line1\n" };
+      const openCmdNode = { isConnected: true, tagName: "DETAILS", open: true, _toolOutputItem: oldCmd };
+      renderedItems.set("turn-1:cmd-1", { item: oldCmd, node: openCmdNode });
+      const nextCmd = { id: "cmd-1", type: "commandExecution", aggregatedOutput: "line1\nline2\n" };
+      scheduleStreamItemUpdateFor(pane, "turn-1", nextCmd);
+      assert.equal(pendingQueued.get("turn-1:cmd-1"), nextCmd, "展开态命令应进入合帧队列");
+      assert.strictEqual(renderedItems.get("turn-1:cmd-1").item, oldCmd, "展开态命令在 RAF 实际渲染前不得提前覆盖 cached.item");
+      pane.scheduleMessages();
+      assert.strictEqual(renderedItems.get("turn-1:cmd-1").item, oldCmd, "同帧被 scheduleMessages() 抢占取消后 cached.item 仍须保留旧引用以便全量重绘");
+      const unseededMsg = { id: "msg-2", type: "agentMessage", text: "旧文本" };
+      renderedItems.set("turn-1:msg-2", { item: unseededMsg, node: { isConnected: true, tagName: "ARTICLE" } });
+      const updatedUnseeded = { id: "msg-2", type: "agentMessage", text: "新文本" };
+      scheduleStreamItemUpdateFor(pane, "turn-1", updatedUnseeded);
+      assert.strictEqual(renderedItems.get("turn-1:msg-2").item, unseededMsg, "feedStreamText 未接管回退全量渲染时不得提前覆写 cached.item");
+    }
+  );
   pacer.clearStreamPacer();
 
   // 2) selectThread：点击未缓存会话时在 50ms 磁盘读解决前就同步高亮侧栏，且先于 updateComposer 发起核心 thread/history。
@@ -552,225 +861,424 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
   const diskPromise = new Promise(resolve => { releaseDiskRead = resolve; });
   const nodes = new Map([
     ["#project-select-slot", { hidden: false }],
-    ["#messages", { replaceChildren() {} }],
+    ["#messages", { replaceChildren: noop }],
     ["#thread-title", { textContent: "" }],
     ["#thread-path", { textContent: "" }],
     ["#model-settings", { hidden: true }],
   ]);
-  const selCtx = rawVm.createContext({
-    AbortController,
-    EventSource: { OPEN: 1, CONNECTING: 0 },
-    $: selector => nodes.get(selector),
-    notice() {},
-    closePopup() {},
-    closeMobileSidebar() {},
-    session: { device: { id: "dev-1" }, capabilities: {} },
-    sidebar: { recent: [{ id: "t-target", title: "目标会话", cwd: "/repo", backend: "codex", instanceId: "codex:local" }], pinnedThreads: [], projects: [] },
-    selectedId: "t-old",
-    setSelectedId(v) { selCtx.selectedId = v; },
-    creating: false,
-    setCreating(v) { selCtx.creating = v; },
-    setSuppressAutomaticNewChat() {},
-    thread: { id: "t-old", title: "旧会话" },
-    setThread(v) { selCtx.thread = v; },
-    turns: new Map(),
-    setTurns(v) { selCtx.turns = v; },
-    selectionToken: "tok-0",
-    transcriptEvents: new Map(),
-    connected: true,
-    pageLeaving: false,
-    document: { hidden: false },
-    selectionVersion: 1,
-    setSelectionVersion(v) { return selCtx.selectionVersion = v; },
-    setSelectionToken() {},
-    relatedSelectionVersion: 1,
-    setRelatedSelectionVersion(v) { return selCtx.relatedSelectionVersion = v; },
-    threadReadVersion: 1,
-    setThreadReadVersion(v) { return selCtx.threadReadVersion = v; },
-    selectionController: null,
-    setSelectionController(v) { selCtx.selectionController = v; },
-    historyInitialized: false,
-    setHistoryInitialized(v) { selCtx.historyInitialized = v; },
-    historyLoading: false,
-    setHistoryCursor() {},
-    setTranscriptChecking() {},
-    setRecentHistoryPage() {},
-    setThreadReadFailed() {},
-    tokenUsageVersion: 1, fastModeVersion: 1, statusVersion: 1, messageVersion: 1,
-    questionVersion: 1, goalVersion: 1, compactionVersion: 1, queueVersion: 1,
-    notifiedTokenUsage: null, setNotifiedTokenUsage() {},
-    notifiedGoal: null, setNotifiedGoal() {},
-    notifiedQuestions: null, setNotifiedQuestions() {},
-    notifiedQueue: null, notifiedQueueEdits: null, queueSnapshotVersion: null,
-    notifiedStatus: null,
-    relatedSessionView: null, setRelatedSessionView() {},
-    relatedReturnTranscript: null, setRelatedReturnTranscript() {},
-    sideCreationView: null,
-    relatedMenuTimer: null, setRelatedMenuTimer() {},
-    setRelatedBackPending() {},
-    sessionMenu: { close() {}, isSuspended: () => false, resume() {} },
-    sessionTools: { updateContext() {} },
-    stream: { readyState: 1 },
-    readScope: "scope-1",
-    readCache: { get: () => diskPromise },
-    transcriptCache: { put() {} },
-    validRelatedThreadId: () => true,
-    relatedViewForThread: () => null,
-    normalizeRelatedView: () => null,
-    threadDeleted: () => false,
-    finishRelatedSessionExit() {},
-    stopGoalLiveTimer() {},
-    cancelMessageEdit() {},
-    rememberDraft() {},
-    rememberTranscript(opts) { timeline.push(["rememberTranscript", opts?.deferPersist]); },
-    resetMessages() {},
-    setPendingSteer() {},
-    setEditingQueuedMessage() {},
-    randomId: () => "tok-1",
-    syncReceiptSelection() {},
-    settleSentMessageDisplays() {},
-    backendAvailable: () => true,
-    setConnection() {},
-    syncRelatedSessionLayout() {},
-    restoreDraft() {},
-    resetComposerOptions() {},
-    restoreQueuedMessageEdit() {},
-    reloadScheduledMessages() { timeline.push("scheduledMessages"); },
-    blockingRequestState: () => ({ generation: 1 }),
-    renderApprovals() {},
-    restoreTranscript: () => null,
-    historyPlaceholder: () => ({}),
-    currentThreadDisplay: () => null,
-    threadEphemeralState: () => false,
-    rememberThreadDisplay() {},
-    threadLocation: item => item?.cwd || "",
-    renderSidebar() { timeline.push("renderSidebar"); },
-    updateComposer() { timeline.push("updateComposer"); },
-    requestPromptEndFocus() {},
-    optionalCachedRead: task => task,
-    persistentThreadDisplayAllowed: () => true,
-    reconcileRemoteFastPreference: v => v,
-    rememberReadingPosition() {},
-    syncThreadHash() {},
-    syncRequestedPromptEndFocus() {},
-    privateInputScope: () => "scope-1",
-    loadHistory() { timeline.push("history"); return Promise.resolve(); },
-    api(path) {
-      timeline.push(path);
-      return Promise.resolve({ ok: true, thread: { id: "t-target", title: "目标会话", cwd: "/repo" } });
+  await withHarnessMocks(
+    {
+      "markdown.js": { warmMarkdownRenderer: asyncNoop },
+      "ui/dom.js": { $: selector => nodes.get(selector) || null },
+      "ui/notice.js": { notice: noop },
+      "ui/popup.js": { closePopup: noop },
+      "ui/select.js": { setSelectValue: noop },
+      "core/actions.js": {
+        loadSidebar: asyncNoop, reloadThread: asyncNoop, renderApprovals: noop, renderMessages: noop,
+        renderSidebar: () => { timeline.push("renderSidebar"); },
+        updateComposer: () => { timeline.push("updateComposer"); },
+      },
+      "core/state.js": {
+        connected: true,
+        pageLeaving: false,
+        session: { device: { id: "dev-1" }, capabilities: {} },
+        sidebar: { recent: [{ id: "t-target", title: "目标会话", cwd: "/repo", backend: "codex", instanceId: "codex:local" }], pinnedThreads: [], projects: [] },
+      },
+      "core/stores.js": {
+        readCache: { get: () => diskPromise },
+        transcriptCache: { put: noop },
+      },
+      "features/composer/creation-state.js": {
+        assignCreationBackend: noop, creationInstanceId: null, setCreationInstanceId: noop, setCreationProject: noop,
+      },
+      "features/composer/draft-restore.js": { restoreDraft: noop, restoreQueuedMessageEdit: noop },
+      "features/composer/drafts.js": { draftKey: () => "t-old", rememberDraft: noop },
+      "features/composer/model-catalog.js": { modelContextKey: () => "", reconcileRemoteFastPreference: v => v },
+      "features/composer/new-chat.js": { resetComposerOptions: noop },
+      "features/composer/options-state.js": {
+        modelCatalogByKey: new Map(), modelsLoadedAt: 0, modelsPromise: null, modelsScope: null,
+        setModelLoadError: noop, setModelsPromise: noop, setModelsRetryAt: noop,
+      },
+      "features/composer/prompt-editor.js": { focusPromptEnd: noop, requestPromptEndFocus: noop, syncRequestedPromptEndFocus: noop },
+      "features/composer/selected-skills.js": { renderSelectedSkills: noop },
+      "features/composer/skill-catalog.js": { setSelectedSkills: noop },
+      "features/composer/scheduled-state.js": { setSelectedScheduledAt: noop },
+      "features/composer/scheduled-message.js": { reloadScheduledMessages: () => { timeline.push("scheduledMessages"); } },
+      "features/quotes/render.js": { closeQuotePreviewPopover: noop },
+      "features/quotes/toolbar.js": { dismissQuoteSelectionOverlays: noop },
+      "features/conversation/compaction.js": { reconcileCompaction: noop },
+      "features/conversation/event-sync.js": { setPendingOpenReadVersion: noop },
+      "features/conversation/history-state.js": { clearThreadInlineError: noop, setRecentHistoryPage: noop },
+      "features/conversation/history-view.js": { restoreTranscript: () => null, syncMessagesEmptyState: noop },
+      "features/conversation/history.js": { historyPlaceholder: () => ({}) },
+      "features/conversation/live-store.js": { removeLiveThreadStore: noop },
+      "features/conversation/receipt-registry.js": { syncReceiptSelection: noop },
+      "features/conversation/selection-state.js": {
+        relatedReturnTranscript: null, relatedSelectionVersion: 1, selectedThreadProjectId: () => null,
+        selectionController: null, setRelatedReturnTranscript: noop,
+        setRelatedSelectionVersion: v => v, setSuppressAutomaticNewChat: noop,
+        syncNewChatHash: noop, syncThreadHash: noop, welcomeNode: () => ({}),
+      },
+      "features/conversation/transcript.js": {
+        rememberTranscript: opts => { timeline.push(["rememberTranscript", opts?.deferPersist]); },
+        resetMessages: noop,
+      },
+      "features/goal/state.js": { setSelectedGoal: noop, stopGoalLiveTimer: noop, stopGoalLiveTimerFor: noop },
+      "features/messages/message-edit.js": { cancelMessageEdit: noop },
+      "features/messages/user-content.js": { markVisibleThreadRead: asyncNoop },
+      "features/queue/queue.js": { applyQueueRead: noop },
+      "features/queue/sent-display.js": { settleSentMessageDisplays: noop },
+      "features/queue/state.js": { setEditingQueuedMessage: noop, setPendingSteer: noop },
+      "features/session/capabilities.js": {
+        antigravityThreadId: () => false, anyBackendConnected: () => true, backendAvailable: () => true,
+        claudeThreadId: () => false, isActiveThread: () => false, normalizeRelatedView: () => null,
+        privateInputScope: () => "scope-1", validRelatedThreadId: () => true,
+      },
+      "features/session/connection-state.js": { stream: { readyState: 1 }, streamBackoff: 0, streamRetry: null },
+      "features/session/connection.js": { setConnection: noop, syncConnectionForActiveBackend: noop },
+      "features/session/instances.js": { creationLocationText: () => "", newChatBackendOptions: () => [], threadLocation: item => item?.cwd || "" },
+      "features/session/related-state.js": {
+        relatedMenuTimer: null, relatedNavigationOwner: "nav", relatedSessionView: null,
+        setRelatedBackPending: noop, setRelatedMenuTimer: noop, setRelatedSessionView: noop,
+        sideCreationHistoryKey: "k", sideCreationView: null,
+      },
+      "features/session/related.js": {
+        animateRelatedSessionExit: asyncNoop, dismissSideCreation: noop, finishRelatedSessionExit: noop,
+        prepareRelatedSessionExit: () => null, relatedViewForThread: () => null,
+        sideThreadExpired: () => false, syncRelatedSessionLayout: noop,
+      },
+      "features/session/side-panel.js": { requestSideComposerFocus: noop, syncRequestedSideInput: noop },
+      "features/session/thread-cache.js": {
+        cachedReadingPosition: () => ({}), currentThreadDisplay: () => null,
+        discardPersistentThreadDisplay: noop, optionalCachedRead: task => task,
+        persistentThreadDisplayAllowed: () => true, readScope: "scope-1",
+        rememberReadingPosition: noop, threadEphemeralState: () => false,
+      },
+      "features/session/thread-display.js": { rememberThreadDisplay: noop },
+      "features/shell-state.js": {
+        closeMobileSidebar: noop, messagesWidthAnchor: null,
+        sessionMenu: { close: noop, isSuspended: () => false, resume: noop },
+        sessionTools: { updateContext: noop },
+      },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
+      "features/sidebar/thread-deletion.js": { applyThreadDeletion: noop },
+      "features/approval-requests.js": { mergeBlockingRequestsRead: noop },
+      "features/approval-state.js": { blockingRequestState: () => ({ generation: 1 }) },
     },
-    applyRelatedThreadMetadata() {},
-    mergeBlockingRequestsRead() {},
-    refreshTranscriptEvents() {},
-    applyQueueRead() {},
-    reconcileCompaction() {},
-    syncEditableMessageMetadata() {},
-    scheduleMessages() {},
-    isActiveThread: () => false,
-    markVisibleThreadRead: () => Promise.resolve(),
-    clearTimeout() {},
-  });
-  wiredVm.runInContext(sourceSection("async function selectThread(", "function showWelcome("), selCtx);
-  const switching = selCtx.selectThread("t-target");
-  // 此时 50ms IDB 尚未完成，但侧栏高亮、标题与核心读取必须已经同步发出！
-  assert.equal(nodes.get("#thread-title").textContent, "目标会话", "未等 50ms IDB 就应立即展示摘要标题");
-  assert.ok(timeline.includes("renderSidebar"), "未等 50ms IDB 就应立即高亮目标侧栏行");
-  assert.ok(timeline.indexOf("history") < timeline.indexOf("updateComposer"), "核心 history 须抢先于 updateComposer 辅助请求发出");
-  assert.ok(timeline.indexOf("/api/read/thread") < timeline.indexOf("updateComposer"), "核心 thread 须抢先于 updateComposer 辅助请求发出");
-  assert.deepEqual(timeline[0], ["rememberTranscript", true], "切会话须以 deferPersist: true 延后旧会话重型落盘");
-  releaseDiskRead(null);
-  await switching;
+    async loader => {
+      const [paneRegistry, selectionMod] = await Promise.all([
+        loader.importModule("core/pane-registry.js"),
+        loader.importModule("features/conversation/selection.js"),
+      ]);
+      const paneState = {
+        threadId: "t-old",
+        creating: false,
+        thread: { id: "t-old", title: "旧会话" },
+        turns: new Map(),
+        bindingEpoch: 1,
+        bindingToken: "tok-0",
+        historyInitialized: false,
+        historyLoading: false,
+        tokenUsageVersion: 1,
+        fastModeVersion: 1,
+        goalVersion: 1,
+        queueVersion: 1,
+        notifiedTokenUsage: null,
+        notifiedGoal: null,
+        notifiedQueue: null,
+        queueSnapshotVersion: null,
+      };
+      const mainPane = {
+        id: "main",
+        mode: "main",
+        disposed: false,
+        state: paneState,
+        refs: { projectSelectSlot: nodes.get("#project-select-slot") },
+        get threadId() { return paneState.threadId; },
+        get bindingEpoch() { return paneState.bindingEpoch; },
+        rebind({ threadId, creating, initialThread }) {
+          paneState.threadId = threadId;
+          paneState.creating = creating === true;
+          paneState.thread = initialThread || null;
+          paneState.bindingEpoch += 1;
+          paneState.bindingToken = `tok-${paneState.bindingEpoch}`;
+          return { bindingEpoch: paneState.bindingEpoch, bindingToken: paneState.bindingToken, threadId };
+        },
+        resetNotifiedSnapshots: noop,
+        abortReads: noop,
+        reloadThread() {
+          timeline.push("history");
+          timeline.push("/api/read/thread");
+          return Promise.resolve({ ok: true, thread: { id: "t-target", title: "目标会话", cwd: "/repo" } });
+        },
+      };
+      paneRegistry.registerMainConversationPane(mainPane);
+
+      const switching = selectionMod.selectThread("t-target");
+      // 此时 50ms IDB 尚未完成，但侧栏高亮、标题与核心读取必须已经同步发出！
+      assert.equal(nodes.get("#thread-title").textContent, "目标会话", "未等 50ms IDB 就应立即展示摘要标题");
+      assert.ok(timeline.includes("renderSidebar"), "未等 50ms IDB 就应立即高亮目标侧栏行");
+      assert.ok(timeline.indexOf("history") < timeline.indexOf("updateComposer"), "核心 history 须抢先于 updateComposer 辅助请求发出");
+      assert.ok(timeline.indexOf("/api/read/thread") < timeline.indexOf("updateComposer"), "核心 thread 须抢先于 updateComposer 辅助请求发出");
+      assert.deepEqual(timeline[0], ["rememberTranscript", true], "切会话须以 deferPersist: true 延后旧会话重型落盘");
+      releaseDiskRead(null);
+      await switching;
+    },
+    { globals: { document: { hidden: false }, EventSource: { OPEN: 1, CONNECTING: 0 } } }
+  );
 
   // 3) 页面离页/隐藏态保护：loadSidebar 在 pageLeaving 时短路，startConnectionPoll 在 document.hidden 时不发轮询。
   let sidebarApiCalls = 0, sessionPollCalls = 0;
-  const sideListCtx = rawVm.createContext({
-    pageLeaving: true,
-    document: { hidden: false },
-    api() { sidebarApiCalls++; return Promise.resolve({}); },
-  });
-  rawVm.runInContext(sourceSection("async function loadSidebar(", "function captureSidebarPopup("), sideListCtx);
-  await sideListCtx.loadSidebar();
-  assert.equal(sidebarApiCalls, 0, "页面离开时 loadSidebar 必须直接短路");
+  await withHarnessMocks(
+    {
+      "ui/dom.js": { $: () => null, button: () => ({}), element: () => ({}) },
+      "ui/clipboard.js": { copyText: asyncNoop },
+      "ui/icons.js": { icon: () => ({}) },
+      "ui/notice.js": { notice: noop },
+      "ui/popup.js": { activePopup: null, closePopup: noop, fitPopup: noop, openPopup: noop, renderPopup: noop, togglePopup: noop },
+      "ui/select.js": { setSelectOptions: noop },
+      "core/actions.js": { mutate: asyncNoop, reloadThread: asyncNoop, selectThread: asyncNoop },
+      "core/pane-registry.js": { getMainConversationPane: () => null, getMainPaneRef: () => null, readMainSessionState: () => ({}) },
+      "core/state.js": { connected: true, pageLeaving: true, session: { device: { id: "dev-1" } }, setSidebar: noop, sidebar: null },
+      "core/util.js": { randomId: () => "id-1" },
+      "features/api.js": { api: () => { sidebarApiCalls++; return Promise.resolve({}); }, promoteReadPriority: noop },
+      "features/appearance/theme.js": { appearance: { projectThreadLimit: 5 } },
+      "features/composer/creation-state.js": { newChatProjectOptions: () => [] },
+      "features/composer/drafts.js": { threadHasUnsentDraft: () => false },
+      "features/composer/new-chat.js": { changeCreationProject: noop },
+      "features/conversation/selection-state.js": { selectionController: null },
+      "features/conversation/selection.js": { startNewChat: noop },
+      "features/messages/user-content.js": { markVisibleThreadRead: asyncNoop },
+      "features/session/capabilities.js": {
+        antigravityThreadId: () => false, anyBackendConnected: () => true,
+        claudeThreadId: () => false, isActiveThread: () => false, privateInputScope: () => "scope",
+      },
+      "features/session/connection-state.js": { foregroundReadGeneration: 0, initialAuthenticationRequired: false, recordRuntimeDiagnostic: noop },
+      "features/session/instances.js": { enabledInstanceIds: () => [] },
+      "features/session/open-in.js": { applicationIcon: () => ({}), projectOpenInExplorer: () => null, threadOpenInMenu: () => [] },
+      "features/session/related-state.js": { relatedSessionView: null, syncSideThreadUnread: noop },
+      "features/session/thread-cache.js": { cacheDisplayData: noop, sidebarSnapshot: v => v },
+      "features/sidebar/actions.js": {
+        bindSidebarRowMenu: noop, changeSidebar: asyncNoop, filterSideThreadSidebar: noop,
+        hasPendingRecentPrioritySort: () => false, independentThreadWindowAvailable: () => false,
+        openIndependentThreadWindow: noop, renameSidebarThread: asyncNoop, restoreSidebarPreferences: noop,
+        rowMenu: () => ({}), setLazyRowMenuOptions: noop, setRecentPrioritySort: asyncNoop,
+        sidebarBusy: false, sidebarFilters: {}, toggleRecentPinnedVisible: asyncNoop,
+      },
+      "features/settings/shared-state.js": { sharedSettingsState: { ready: false, settings: { sidebar: {} } } },
+      "features/sidebar/deletion-state.js": {
+        filterDeletedSidebar: noop, threadDeletionChecks: new Set(),
+        threadDeletionKey: id => id, threadDeletions: new Map(),
+      },
+      "features/sidebar/filters.js": { projectTypeVisible: () => true, renderSessionFilter: noop, sessionTypeVisible: () => true },
+      "features/sidebar/list-state.js": {
+        cancelSidebarClearableRetry: noop, clientUnreadBadgeRequest: null, clientUnreadBadgeTimer: null,
+        clientUnreadThreadCount: () => 0, collapsed: new Set(), collapsedSidebarSections: new Set(),
+        markSidebarThreadReadLocally: noop, mergeIncompleteSidebar: (_p, c) => c,
+        projectVisibleThreadCounts: new Map(), recentLimit: 20, search: "",
+        setClientUnreadBadgeRequest: noop, setClientUnreadBadgeTimer: noop, setRecentLimit: noop,
+        setSidebarFilterDeviceId: noop, setSidebarRequest: noop, setSidebarVersion: noop,
+        sidebarAttentionState: () => "idle", sidebarClearableRetryState: { attempts: 0, timer: null },
+        sidebarDeferredReadRefreshIds: new Set(), sidebarFilterDeviceId: null,
+        sidebarPriorityRefreshSuppressions: new Set(), sidebarReadRefreshSuppressions: new Set(),
+        sidebarRecentDateGroups: () => [], sidebarRequest: null, sidebarSideActiveQueues: new Map(),
+        sidebarTimestamp: () => 0, sidebarUpdatedAt: () => 0, sidebarVersion: 0,
+      },
+      "features/sidebar/selected-thread-reconcile.js": { createSelectedThreadReconciler: () => noop },
+      "features/sidebar/thread-deletion.js": { checkThreadDeletion: asyncNoop, deleteSidebarThread: asyncNoop, threadDeletionConflict: () => false },
+      "session-id-copy.js": { copySessionId: asyncNoop, formatSessionIdForCopy: id => id },
+      "session-status.js": { sessionStatusPresentation: () => ({ state: "idle", label: "" }) },
+    },
+    async loader => {
+      const { loadSidebar } = await loader.importModule("features/sidebar/list.js");
+      await loadSidebar();
+      assert.equal(sidebarApiCalls, 0, "页面离开时 loadSidebar 必须直接短路");
+    },
+    { globals: { document: { hidden: false } } }
+  );
 
   const pollIntervals = [];
-  const sidePollCtx = rawVm.createContext({
-    pageLeaving: false,
-    document: { hidden: true, documentElement: { dataset: {} } },
-    session: { device: { id: "dev-1" } },
-    connectionPollVersion: 1,
-    setConnectionPollVersion(v) { return sidePollCtx.connectionPollVersion = v; },
-    connect: { poll: null },
-    connectionPollPending: null,
-    setConnectionPollPending(v) { sidePollCtx.connectionPollPending = v; },
-    stream: { readyState: 1 },
-    nativeConnectionVersion: 1,
-    connectionCycleVersion: 1,
-    clearInterval() {},
-    setInterval(fn) { pollIntervals.push(fn); return 1; },
-    ensureStream() {},
-    readConnectionSession() { sessionPollCalls++; return Promise.resolve({}); },
-  });
-  rawVm.runInContext(sourceSection("function stopConnectionPoll(", "function retireForegroundReads("), sidePollCtx);
-  sidePollCtx.startConnectionPoll("dev-1");
-  await pollIntervals[0]();
-  assert.equal(sessionPollCalls, 0, "页面后台时不得发起 15s /api/session 轮询");
+  let pollVer = 1;
+  let pollPending = null;
+  await withHarnessMocks(
+    {
+      "attachments.js": { closeActiveMediaPreviews: noop },
+      "channels.js": { clearRemoteChannels: noop },
+      "events-client.js": { createRemoteEventStream: () => ({}), sharedEventsAvailable: () => false },
+      "markdown.js": { warmMarkdownRenderer: asyncNoop },
+      "platform.js": { postPlatformMessage: noop },
+      "recovery-store.js": { recoveryStorageMessage: e => String(e) },
+      "ui/dom.js": { $: () => null },
+      "ui/notice.js": { notice: noop },
+      "core/actions.js": {
+        loadModels: asyncNoop, loadSidebar: asyncNoop, receive: noop, renderApprovals: noop,
+        renderSidebar: noop, resolvePending: asyncNoop, shell: noop, showWelcome: noop,
+        syncSharedSettings: asyncNoop, updateComposer: noop,
+      },
+      "core/pane-registry.js": {
+        abortAllPaneReads: noop, disposeAllConversationPanes: noop, getMainConversationPane: () => null,
+        getMainPaneRef: () => null, notifySidePanesConnectionChanged: noop,
+        notifySidePanesVisibilityChanged: noop, readMainSessionState: () => ({}),
+      },
+      "core/state.js": {
+        connected: true, nativeConnectionVersion: 1, pageLeaving: false,
+        session: { device: { id: "dev-1" } }, setConnected: noop, setPageLeaving: noop,
+        setSession: noop, setSidebar: noop, setTransportConnected: noop, sidebar: null,
+      },
+      "core/stores.js": { recoveryStore: {} },
+      "features/approval-deck.js": { cancelAllQuestionAutoAdvance: noop },
+      "features/approval-requests.js": { recoverQuestionReceipts: asyncNoop },
+      "features/approval-state.js": { disconnectApprovalResizeObserver: noop },
+      "features/composer/claude-usage.js": { resetClaudeUsage: noop },
+      "features/composer/draft-restore.js": { clearPrivateInputs: noop, restorePrivateInputs: asyncNoop },
+      "features/composer/drafts.js": { recoveryGeneration: 0, rememberDraft: noop, restoreSmallInputRecoveries: asyncNoop },
+      "features/composer/metrics.js": { closeContextUsageTip: noop, resetComposerMetrics: noop },
+      "features/composer/scheduled-message.js": { reloadScheduledMessages: asyncNoop, retireScheduledMessageRead: noop },
+      "features/composer/send-state.js": { clearPendingFeedbackTimer: noop },
+      "features/composer/skill-catalog.js": { stopCatalogRefresh: noop },
+      "features/composer/skills.js": { refreshCachedCatalogs: asyncNoop, refreshSkillCatalog: asyncNoop },
+      "features/conversation/history-state.js": { clearAllThreadInlineErrors: noop, syncHistoryButtons: noop },
+      "features/conversation/live-store.js": { markLiveThreadStale: noop },
+      "features/conversation/receipt-registry.js": { allReceipts: () => [], stopReceiptChecks: noop },
+      "features/conversation/selection-state.js": { selectionController: null, setSelectionController: noop, suppressAutomaticNewChat: false },
+      "features/conversation/selection.js": { selectedThreadReadIncomplete: () => false },
+      "features/conversation/transcript.js": { flushPendingTranscriptPersists: asyncNoop, rememberTranscript: noop, resetMessages: noop },
+      "features/goal/composer.js": { restoreGoalComposerDrafts: asyncNoop },
+      "features/goal/state.js": { stopGoalLiveTimer: noop },
+      "features/messages/activity-state.js": { stopActivityTimer: noop },
+      "features/messages/media-state.js": { abortMessageImageRefreshes: noop },
+      "features/notifications.js": { drainPendingNotificationOpen: asyncNoop, setPendingNotificationOpen: noop },
+      "features/queue/queue.js": { finishQueueDrag: noop },
+      "features/session/capabilities.js": { backendAvailable: () => true, privateInputScope: () => "scope" },
+      "features/session/connection-state.js": {
+        cancelConnectionProbe: noop, cancelPendingNetworkProbeTimer: noop, clearNetworkAuthority: noop,
+        connecting: null, connectionCycleVersion: 1, connectionErrorMessage: () => "",
+        connectionFastProbeStep: 0, connectionFastProbeTimer: null, connectionOfflinePending: false,
+        get connectionPollPending() { return pollPending; },
+        get connectionPollVersion() { return pollVer; },
+        connectionReconnecting: false, connectionRecoveryRequest: null,
+        foregroundReadGeneration: 0, foregroundReadsRetired: false, initialAuthenticationRequired: false,
+        isNetworkOnline: () => true, networkAuthority: { generation: 0 }, noteHttpNetworkReachable: noop,
+        recordRuntimeDiagnostic: noop, refreshAll: asyncNoop, refreshTimer: null,
+        renderConnectionIndicator: noop, sessionRecoveryReads: new Set(), sessionRequest: null,
+        setAuthenticationRequired: noop, setConnecting: noop, setConnectionFastProbeStep: noop,
+        setConnectionFastProbeTimer: noop,
+        setConnectionPollPending: v => (pollPending = v),
+        setConnectionPollVersion: v => (pollVer = v),
+        setConnectionRecoveryRequest: noop, setConnectionWasReconnectingBeforeHide: noop,
+        setForegroundReadGeneration: noop, setForegroundReadsRetired: noop,
+        setRefreshRequest: noop, setRefreshTimer: noop, setSidebarTimer: noop,
+        setStream: noop, setStreamBackoff: noop, setStreamRetry: noop,
+        sidebarTimer: null, stream: { readyState: 1 }, streamBackoff: 0, streamRetry: null,
+        withRecoveryErrorSilence: fn => fn(),
+      },
+      "features/session/connection.js": {
+        beginConnectionGrace: () => false, clearConnectionGrace: noop,
+        CONNECTION_FLUCTUATION_GRACE_MS: 6000, CONNECTION_OFFLINE_GRACE_MS: 6000,
+        readConnectionSession: () => { sessionPollCalls++; return Promise.resolve({}); },
+        setConnection: noop, syncConnectionState: noop,
+      },
+      "features/session/instance-catalog.js": { loadSessionInstances: asyncNoop },
+      "features/session/instances.js": { availableSessionInstances: () => [], sessionInstanceEnabled: () => true },
+      "features/session/related-state.js": { stopRelatedSessionTimers: noop },
+      "features/session/related.js": { resetRelatedSessions: noop },
+      "features/session/side-panel.js": { applyWorkspaceWindowMode: noop, installSessionWindowTitleSync: noop, syncSideThreadPresence: noop },
+      "features/session/thread-cache.js": { rememberReadingPosition: noop, warmCachedModelCatalogs: asyncNoop },
+      "features/session/thread-display.js": { prefetchReadViews: asyncNoop, restoreReadViews: asyncNoop },
+      "features/shell-state.js": { sessionMenu: null, sessionTools: null, setSessionTools: noop },
+      "features/local-files.js": { cancelPendingFileContextMenu: noop, invalidateFileMenuCapabilities: noop },
+      "features/sidebar/actions.js": { setSidebarPreferenceScope: noop },
+      "features/sidebar/list-state.js": {
+        cancelSidebarClearableRetry: noop, setSidebarRequest: noop, setSidebarVersion: noop,
+        sidebarDeferredReadRefreshIds: new Set(), sidebarReadRefreshSuppressions: new Set(),
+        sidebarRequest: null, sidebarVersion: 0,
+      },
+      "features/sidebar/list.js": { stopClientUnreadBadgePolling: noop },
+    },
+    async loader => {
+      const { startConnectionPoll, stopConnectionPoll } = await loader.importModule("features/session/lifecycle.js");
+      startConnectionPoll("dev-1");
+      assert.equal(pollIntervals.length, 1);
+      await pollIntervals[0]();
+      assert.equal(sessionPollCalls, 0, "页面后台时不得发起 15s /api/session 轮询");
+      stopConnectionPoll();
+    },
+    {
+      globals: {
+        document: { hidden: true, documentElement: { dataset: {} } },
+        EventSource: { OPEN: 1, CONNECTING: 0, CLOSED: 2 },
+        setInterval: fn => { pollIntervals.push(fn); return pollIntervals.length; },
+        clearInterval: noop,
+      },
+    }
+  );
 
   // 4) session-menu.js：切换主会话时立即 abort 旧主会话挂起的 loadRelatedThreads 请求。
   let activeThread = "main-a";
   const receivedSignals = [];
-  const sessionMenuSource = await readFile(new URL("../../assets/harness/session-menu.js", import.meta.url), "utf8");
   const makeMiniEl = (tag = "div") => ({
     tagName: tag.toUpperCase(), className: "", hidden: false, disabled: false, isConnected: true,
     dataset: {}, style: {}, children: [],
-    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
-    addEventListener() {}, removeEventListener() {},
+    classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+    setAttribute: noop, getAttribute: () => null, removeAttribute: noop,
+    addEventListener: noop, removeEventListener: noop,
     append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.children = [...items]; },
-    contains: () => false, closest: () => null, remove() {},
+    contains: () => false, closest: () => null, remove: noop,
     getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 }),
   });
-  const menuCtx = rawVm.createContext({
-    AbortController,
-    window: { addEventListener() {}, removeEventListener() {}, innerWidth: 1200, innerHeight: 800 },
-    document: { body: makeMiniEl("body"), hidden: false, activeElement: null, createElement: tag => makeMiniEl(tag), addEventListener() {}, removeEventListener() {}, querySelector: () => null, querySelectorAll: () => [] },
-    globalThis: { matchMedia: () => ({ matches: false }) },
-    setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
-    element: tag => makeMiniEl(tag), button: () => makeMiniEl("button"), icon: () => makeMiniEl("span"),
-    createMenuTitle: () => makeMiniEl("div"), createMenuItem: () => makeMiniEl("button"),
-    createMenuEmpty: () => makeMiniEl("div"), createMenuSeparator: () => makeMiniEl("div"),
-    createMenuDescription: () => makeMiniEl("div"), createMenuButton: () => makeMiniEl("button"),
-    normalizeSessionStatus: () => null, sessionStatusPresentation: () => ({ state: "idle", label: "" }),
-    backgroundTaskCount: () => null, normalizeBackgroundTasks: () => [], updateSessionMenuAria() {},
-  });
-  rawVm.runInContext(sessionMenuSource.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), menuCtx);
-  const menuApi = menuCtx.mountSessionMenu({
-    trigger: makeMiniEl("button"),
-    getContext: () => ({
-      deviceId: "dev", cacheScope: "scope", threadId: activeThread, connected: true,
-      subagentsEnabled: true, sideThreadsEnabled: true, relatedScope: "dev:1"
-    }),
-    load: (tid, signal) => new Promise(() => { receivedSignals.push({ tid, signal }); }),
-    openChanges() {}, openFiles() {}, openBrowser() {},
-  });
-  menuApi.updateContext();
-  await Promise.resolve();
-  assert.equal(receivedSignals.length, 1);
-  assert.equal(receivedSignals[0].tid, "main-a");
-  assert.equal(receivedSignals[0].signal.aborted, false);
-  activeThread = "main-b";
-  menuApi.updateContext();
-  await Promise.resolve();
-  assert.equal(receivedSignals[0].signal.aborted, true, "切换到 main-b 时必须中止 main-a 挂起的 relatedThreads 请求");
-  assert.equal(receivedSignals[1].tid, "main-b");
-  activeThread = "main-a";
-  menuApi.updateContext();
-  await Promise.resolve();
-  assert.equal(receivedSignals[1].signal.aborted, true, "切回 main-a 时必须中止 main-b 挂起的请求");
-  assert.equal(receivedSignals.length, 3, "被中止的 main-a 必须恢复 dirty，切回后立即重拉");
-  assert.equal(receivedSignals[2].tid, "main-a");
-  menuApi.dispose();
-  assert.equal(receivedSignals[2].signal.aborted, true, "dispose 时必须中止剩余在途 relatedThreads 请求");
+  await withHarnessMocks(
+    {
+      "platform.js": { isAndroidContainer: () => false },
+      "ui/position.js": { menuHorizontalLeft: () => 0 },
+      "ui/icons.js": { icon: () => makeMiniEl("span") },
+      "format.js": { formatDurationMs: () => "1s" },
+      "session-status.js": { normalizeSessionStatus: () => null, sessionStatusPresentation: () => ({ state: "idle", label: "" }) },
+      "background-tasks.js": { backgroundTaskCount: () => null, normalizeBackgroundTasks: () => [], updateSessionMenuAria: noop },
+    },
+    async loader => {
+      const { mountSessionMenu } = await loader.importModule("session-menu.js");
+      const menuApi = mountSessionMenu({
+        trigger: makeMiniEl("button"),
+        getContext: () => ({
+          deviceId: "dev", cacheScope: "scope", threadId: activeThread, connected: true,
+          subagentsEnabled: true, sideThreadsEnabled: true, relatedScope: "dev:1"
+        }),
+        load: (tid, signal) => new Promise(() => { receivedSignals.push({ tid, signal }); }),
+        openChanges: noop, openFiles: noop, openBrowser: noop,
+      });
+      menuApi.updateContext();
+      await Promise.resolve();
+      assert.equal(receivedSignals.length, 1);
+      assert.equal(receivedSignals[0].tid, "main-a");
+      assert.equal(receivedSignals[0].signal.aborted, false);
+      activeThread = "main-b";
+      menuApi.updateContext();
+      await Promise.resolve();
+      assert.equal(receivedSignals[0].signal.aborted, true, "切换到 main-b 时必须中止 main-a 挂起的 relatedThreads 请求");
+      assert.equal(receivedSignals[1].tid, "main-b");
+      activeThread = "main-a";
+      menuApi.updateContext();
+      await Promise.resolve();
+      assert.equal(receivedSignals[1].signal.aborted, true, "切回 main-a 时必须中止 main-b 挂起的请求");
+      assert.equal(receivedSignals.length, 3, "被中止的 main-a 必须恢复 dirty，切回后立即重拉");
+      assert.equal(receivedSignals[2].tid, "main-a");
+      menuApi.dispose();
+      assert.equal(receivedSignals[2].signal.aborted, true, "dispose 时必须中止剩余在途 relatedThreads 请求");
+    },
+    {
+      globals: {
+        window: { addEventListener: noop, removeEventListener: noop, innerWidth: 1200, innerHeight: 800 },
+        document: {
+          body: makeMiniEl("body"), hidden: false, activeElement: null,
+          createElement: tag => makeMiniEl(tag), addEventListener: noop, removeEventListener: noop,
+          querySelector: () => null, querySelectorAll: () => [],
+        },
+        matchMedia: () => ({ matches: false }),
+        setInterval: () => 1, clearInterval: noop, setTimeout: () => 1, clearTimeout: noop,
+      },
+    }
+  );
 });
 
 
@@ -982,134 +1490,123 @@ test("首轮加固：调度器优先级提升、多订阅方深拷贝隔离、Sh
   const unavailableOrigins = [];
   let authRequiredCount = 0;
   let nextWsReply = null;
-  const apiCtx = vm.createContext({
-    AbortController, AbortSignal, DOMException, TextEncoder, Headers, Promise, setTimeout, clearTimeout,
-    location: { origin: "http://127.0.0.1:45223", pathname: "/" },
-    session: { device: { id: "dev-1", createdAtMs: 100 } },
-    threadActionReadOnly: () => false,
-    threadDeletionLocked: () => false,
-    threadDeleted: () => false,
-    beginPwaForegroundWork: () => () => {},
-    currentChannelMeasurements: () => [
-      { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 20 },
-      { origin: "https://alt.shares.zrok.io", status: "ready", milliseconds: 5 },
-    ],
-    markMessageChannelUnavailable: origin => unavailableOrigins.push(origin),
-    requireAuthentication: () => { authRequiredCount += 1; },
-    activateRemoteChannels: () => {},
-    receiveDiagnosticRequest: () => {},
-    validateRemoteReceipt: v => v,
-    classifyApiPriority: scheduler.classifyApiPriority,
-    runScheduledRequest: scheduler.runScheduledRequest,
-    getReadMutationEpoch: scheduler.getReadMutationEpoch,
-    bumpReadMutationEpoch: scheduler.bumpReadMutationEpoch,
-    requestReadOverWs: async (action, payload) => {
-      wsCalls.push({ action, payload });
-      return typeof nextWsReply === "function" ? nextWsReply(action, payload) : nextWsReply;
+  await withMockedApi(
+    {
+      scheduler,
+      session: { device: { id: "dev-1", createdAtMs: 100 } },
+      currentChannelMeasurements: () => [
+        { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 20 },
+        { origin: "https://alt.shares.zrok.io", status: "ready", milliseconds: 5 },
+      ],
+      markMessageChannelUnavailable: origin => unavailableOrigins.push(origin),
+      requireAuthentication: () => { authRequiredCount += 1; },
+      requestReadOverWs: async (action, payload) => {
+        wsCalls.push({ action, payload });
+        return typeof nextWsReply === "function" ? nextWsReply(action, payload) : nextWsReply;
+      },
+      requestRemote: async (path, options, consume, measurementsArg) => {
+        httpCalls.push({ path, body: options.body, measurements: measurementsArg });
+        return consume({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          json: async () => path.startsWith("/api/receipts/")
+            ? { requestId: path.slice("/api/receipts/".length), state: "completed", result: { ok: true } }
+            : { ok: true, via: "http", path }
+        });
+      },
     },
-    raceRemoteRead: async () => ({ ok: true }),
-    requestRemote: async (path, options, consume, measurementsArg) => {
-      httpCalls.push({ path, body: options.body, measurements: measurementsArg });
-      return consume({
-        ok: true,
-        status: 200,
-        headers: new Headers({ "Content-Type": "application/json" }),
-        json: async () => path.startsWith("/api/receipts/")
-          ? { requestId: path.slice("/api/receipts/".length), state: "completed", result: { ok: true } }
-          : { ok: true, via: "http", path }
+    async ({ api }) => {
+      // 4a) 413 wsPayloadTooLarge 静默降级 HTTP，不抛错。
+      nextWsReply = { status: 413, body: { ok: false, wsPayloadTooLarge: true }, origin: "http://127.0.0.1:45223", secondaryChannel: false };
+      const largeRes = await api("/api/read/history", { threadId: "t-big" });
+      assert.equal(largeRes.via, "http", "413 wsPayloadTooLarge 必须无感回落 gzip HTTP");
+      assert.equal(unavailableOrigins.length, 0, "413 大包降级不得误判通道故障");
+
+      // 4b) 第二通道 WS 401 须标记该源不可用并带着标脏后的 measurements 回落 HTTP，绝不能误登出。
+      nextWsReply = { status: 401, body: { ok: false, message: "secondary expired" }, origin: "https://alt.shares.zrok.io", secondaryChannel: true };
+      const secRes = await api("/api/read/thread", { threadId: "t-sec" });
+      assert.equal(secRes.via, "http");
+      assert.deepEqual(unavailableOrigins, ["https://alt.shares.zrok.io"]);
+      assert.equal(authRequiredCount, 0, "第二通道 401 不得触发主页面登出");
+      const fallbackMeasurements = httpCalls.at(-1).measurements;
+      assert.equal(
+        fallbackMeasurements.find(m => m.origin === "https://alt.shares.zrok.io")?.status,
+        "unavailable",
+        "回落 HTTP 时须传入已显式标脏次通道的新测量快照，防止再选到刚 401 的次通道"
+      );
+
+      // 4b-2) 下游模型 CLI 未登录（424 / backendAuthRequired）绝不能触发 Elves 设备退出或标脏次通道。
+      unavailableOrigins.length = 0;
+      httpCalls.length = 0;
+      nextWsReply = {
+        status: 424,
+        body: { ok: false, message: "Authentication required", backendAuthRequired: true, notSent: true },
+        origin: "http://127.0.0.1:45223",
+        secondaryChannel: false
+      };
+      await assert.rejects(
+        () => api("/api/read/skills", { backend: "antigravity", instanceId: "antigravity:wsl:test" }),
+        err => err?.code === 424 && err?.backendAuthRequired === true
+      );
+      assert.equal(authRequiredCount, 0, "424 下游 CLI 未登录不得触发主页面登出");
+      assert.equal(unavailableOrigins.length, 0, "424 下游 CLI 未登录不得标脏通道");
+
+      nextWsReply = {
+        status: 401,
+        body: { ok: false, message: "Authentication required", backendAuthRequired: true, notSent: true },
+        origin: "http://127.0.0.1:45223",
+        secondaryChannel: false
+      };
+      await assert.rejects(
+        () => api("/api/read/models", { backend: "antigravity", instanceId: "antigravity:wsl:test" }),
+        err => err?.code === 401 && err?.backendAuthRequired === true
+      );
+      assert.equal(authRequiredCount, 0, "带 backendAuthRequired 标记的 401 纵深防线不得触发主页面登出");
+
+      nextWsReply = {
+        status: 401,
+        body: { ok: false, message: "设备授权已撤销或过期" },
+        origin: "http://127.0.0.1:45223",
+        secondaryChannel: false
+      };
+      await assert.rejects(
+        () => api("/api/read/models", { backend: "codex" }),
+        err => err?.code === 401 && !err?.backendAuthRequired
+      );
+      assert.equal(authRequiredCount, 1, "真正的 Elves 设备授权 401 仍必须触发主页面重新登录");
+
+      // 4c) harnessDiagnostics 不走 WS 直走 HTTP；只读 /api/settings/permissions 不推进 epoch，回执完成推进 epoch。
+      wsCalls.length = 0;
+      httpCalls.length = 0;
+      nextWsReply = { status: 200, body: { ok: true, via: "ws" } };
+      const diagRes = await api("/api/read/harnessDiagnostics", {});
+      assert.equal(diagRes.via, "http");
+      assert.equal(wsCalls.length, 0, "harnessDiagnostics 必须绕过 WS 直走 HTTP");
+      const epochBeforeSettings = scheduler.getReadMutationEpoch();
+      await api("/api/settings/permissions", { instanceId: "codex:local" });
+      assert.equal(scheduler.getReadMutationEpoch(), epochBeforeSettings, "只读 settings 查询不应无谓推进 mutationEpoch");
+      await api("/api/receipts/req-done-1");
+      assert.ok(scheduler.getReadMutationEpoch() > epochBeforeSettings, "异步回执进入终态后必须推进 mutationEpoch");
+
+      // 4d) 写操作推进 mutationEpoch：写前在途读不得被写后新读复用。
+      let releaseFirstRead;
+      let readExecs = 0;
+      nextWsReply = () => new Promise(resolve => {
+        readExecs += 1;
+        const seq = readExecs;
+        if (seq === 1) releaseFirstRead = () => resolve({ status: 200, body: { ok: true, version: 1 } });
+        else resolve({ status: 200, body: { ok: true, version: 2 } });
       });
-    },
-  });
-  vm.runInContext(sourceSection("async function api(", "function promoteReadPriority("), apiCtx);
-
-  // 4a) 413 wsPayloadTooLarge 静默降级 HTTP，不抛错。
-  nextWsReply = { status: 413, body: { ok: false, wsPayloadTooLarge: true }, origin: "http://127.0.0.1:45223", secondaryChannel: false };
-  const largeRes = await apiCtx.api("/api/read/history", { threadId: "t-big" });
-  assert.equal(largeRes.via, "http", "413 wsPayloadTooLarge 必须无感回落 gzip HTTP");
-  assert.equal(unavailableOrigins.length, 0, "413 大包降级不得误判通道故障");
-
-  // 4b) 第二通道 WS 401 须标记该源不可用并带着标脏后的 measurements 回落 HTTP，绝不能误登出。
-  nextWsReply = { status: 401, body: { ok: false, message: "secondary expired" }, origin: "https://alt.shares.zrok.io", secondaryChannel: true };
-  const secRes = await apiCtx.api("/api/read/thread", { threadId: "t-sec" });
-  assert.equal(secRes.via, "http");
-  assert.deepEqual(unavailableOrigins, ["https://alt.shares.zrok.io"]);
-  assert.equal(authRequiredCount, 0, "第二通道 401 不得触发主页面登出");
-  const fallbackMeasurements = httpCalls.at(-1).measurements;
-  assert.equal(
-    fallbackMeasurements.find(m => m.origin === "https://alt.shares.zrok.io")?.status,
-    "unavailable",
-    "回落 HTTP 时须传入已显式标脏次通道的新测量快照，防止再选到刚 401 的次通道"
+      const staleRead = api("/api/read/sidebar", { limit: 10 });
+      await Promise.resolve();
+      await api("/api/action/rename", { threadId: "t-1", title: "new" }, "req-rename-1");
+      const freshRead = api("/api/read/sidebar", { limit: 10 });
+      releaseFirstRead();
+      assert.equal((await staleRead).version, 1);
+      assert.equal((await freshRead).version, 2, "写操作后新发起的同参读不得复用到写前在途旧读");
+    }
   );
-
-  // 4b-2) 下游模型 CLI 未登录（424 / backendAuthRequired）绝不能触发 Elves 设备退出或标脏次通道。
-  unavailableOrigins.length = 0;
-  httpCalls.length = 0;
-  nextWsReply = {
-    status: 424,
-    body: { ok: false, message: "Authentication required", backendAuthRequired: true, notSent: true },
-    origin: "http://127.0.0.1:45223",
-    secondaryChannel: false
-  };
-  await assert.rejects(
-    () => apiCtx.api("/api/read/skills", { backend: "antigravity", instanceId: "antigravity:wsl:test" }),
-    err => err?.code === 424 && err?.backendAuthRequired === true
-  );
-  assert.equal(authRequiredCount, 0, "424 下游 CLI 未登录不得触发主页面登出");
-  assert.equal(unavailableOrigins.length, 0, "424 下游 CLI 未登录不得标脏通道");
-
-  nextWsReply = {
-    status: 401,
-    body: { ok: false, message: "Authentication required", backendAuthRequired: true, notSent: true },
-    origin: "http://127.0.0.1:45223",
-    secondaryChannel: false
-  };
-  await assert.rejects(
-    () => apiCtx.api("/api/read/models", { backend: "antigravity", instanceId: "antigravity:wsl:test" }),
-    err => err?.code === 401 && err?.backendAuthRequired === true
-  );
-  assert.equal(authRequiredCount, 0, "带 backendAuthRequired 标记的 401 纵深防线不得触发主页面登出");
-
-  nextWsReply = {
-    status: 401,
-    body: { ok: false, message: "设备授权已撤销或过期" },
-    origin: "http://127.0.0.1:45223",
-    secondaryChannel: false
-  };
-  await assert.rejects(
-    () => apiCtx.api("/api/read/models", { backend: "codex" }),
-    err => err?.code === 401 && !err?.backendAuthRequired
-  );
-  assert.equal(authRequiredCount, 1, "真正的 Elves 设备授权 401 仍必须触发主页面重新登录");
-
-  // 4c) harnessDiagnostics 不走 WS 直走 HTTP；只读 /api/settings/permissions 不推进 epoch，回执完成推进 epoch。
-  wsCalls.length = 0;
-  httpCalls.length = 0;
-  nextWsReply = { status: 200, body: { ok: true, via: "ws" } };
-  const diagRes = await apiCtx.api("/api/read/harnessDiagnostics", {});
-  assert.equal(diagRes.via, "http");
-  assert.equal(wsCalls.length, 0, "harnessDiagnostics 必须绕过 WS 直走 HTTP");
-  const epochBeforeSettings = scheduler.getReadMutationEpoch();
-  await apiCtx.api("/api/settings/permissions", { instanceId: "codex:local" });
-  assert.equal(scheduler.getReadMutationEpoch(), epochBeforeSettings, "只读 settings 查询不应无谓推进 mutationEpoch");
-  await apiCtx.api("/api/receipts/req-done-1");
-  assert.ok(scheduler.getReadMutationEpoch() > epochBeforeSettings, "异步回执进入终态后必须推进 mutationEpoch");
-
-  // 4d) 写操作推进 mutationEpoch：写前在途读不得被写后新读复用。
-  let releaseFirstRead;
-  let readExecs = 0;
-  nextWsReply = () => new Promise(resolve => {
-    readExecs += 1;
-    const seq = readExecs;
-    if (seq === 1) releaseFirstRead = () => resolve({ status: 200, body: { ok: true, version: 1 } });
-    else resolve({ status: 200, body: { ok: true, version: 2 } });
-  });
-  const staleRead = apiCtx.api("/api/read/sidebar", { limit: 10 });
-  await Promise.resolve();
-  await apiCtx.api("/api/action/rename", { threadId: "t-1", title: "new" }, "req-rename-1");
-  const freshRead = apiCtx.api("/api/read/sidebar", { limit: 10 });
-  releaseFirstRead();
-  assert.equal((await staleRead).version, 1);
-  assert.equal((await freshRead).version, 2, "写操作后新发起的同参读不得复用到写前在途旧读");
   scheduler.resetRequestSchedulerForTests();
 });
 
@@ -1124,116 +1621,97 @@ test("三轮深审回归：单通道 WS 应用层 504 不标脏主通道、只�
   const httpCalls = [];
   let nextWsReply = null;
   let nextHttpReject = null;
-  const apiCtx = vm.createContext({
-    AbortController, AbortSignal, DOMException, TextEncoder, Headers, Promise, setTimeout, clearTimeout,
-    location: { origin: "http://127.0.0.1:45223", pathname: "/" },
-    session: { device: { id: "dev-3", createdAtMs: 300 } },
-    threadActionReadOnly: () => false,
-    threadDeletionLocked: () => false,
-    threadDeleted: () => false,
-    beginPwaForegroundWork: () => () => {},
-    currentChannelMeasurements: () => [{ origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 8 }],
-    markMessageChannelUnavailable: origin => unavailableOrigins.push(origin),
-    requireAuthentication: () => {},
-    activateRemoteChannels: () => {},
-    receiveDiagnosticRequest: () => {},
-    validateRemoteReceipt: v => v,
-    classifyApiPriority: scheduler.classifyApiPriority,
-    runScheduledRequest: scheduler.runScheduledRequest,
-    getReadMutationEpoch: scheduler.getReadMutationEpoch,
-    bumpReadMutationEpoch: scheduler.bumpReadMutationEpoch,
-    promoteScheduledSignal: scheduler.promoteScheduledSignal,
-    REQUEST_PRIORITY: scheduler.REQUEST_PRIORITY,
-    requestReadOverWs: async () => nextWsReply,
-    raceRemoteRead: async () => ({ ok: true }),
-    requestRemote: async (path, options, consume) => {
-      httpCalls.push(path);
-      if (nextHttpReject) {
-        const err = nextHttpReject;
-        nextHttpReject = null;
-        throw err;
-      }
-      return consume({
-        ok: true,
-        status: 200,
-        headers: new Headers({ "Content-Type": "application/json" }),
-        json: async () => ({ ok: true, path })
-      });
+  await withMockedApi(
+    {
+      scheduler,
+      session: { device: { id: "dev-3", createdAtMs: 300 } },
+      currentChannelMeasurements: () => [{ origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 8 }],
+      markMessageChannelUnavailable: origin => unavailableOrigins.push(origin),
+      requestReadOverWs: async () => nextWsReply,
+      requestRemote: async (path, _options, consume) => {
+        httpCalls.push(path);
+        if (nextHttpReject) {
+          const err = nextHttpReject;
+          nextHttpReject = null;
+          throw err;
+        }
+        return consume({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          json: async () => ({ ok: true, path })
+        });
+      },
     },
-  });
-  vm.runInContext(
-    sourceSection("async function api(", "function promoteReadPriority(")
-      + "\n"
-      + sourceSection("function promoteReadPriority("),
-    apiCtx
+    async ({ api, promoteReadPriority }) => {
+      nextWsReply = {
+        status: 504,
+        body: { ok: false, message: "Antigravity ACP 请求超时", notSent: true },
+        origin: "http://127.0.0.1:45223",
+        secondaryChannel: false
+      };
+      await assert.rejects(
+        api("/api/read/thread", { threadId: "agy-1" }),
+        err => err?.code === 504 && /Antigravity ACP 请求超时/.test(err.message)
+      );
+      assert.deepEqual(unavailableOrigins, [], "单通道应用层 504 严禁标记唯一主通道为 unavailable");
+      assert.equal(httpCalls.length, 0, "应用层 504 不得回落 HTTP 重放");
+
+      // 2) 只读 POST（含 instance-api read、forceReload 与被 abort 的 workspace/context）均不得误推 mutationEpoch。
+      nextWsReply = null;
+      const epoch0 = scheduler.getReadMutationEpoch();
+      await api("/api/settings/instance-api", { instanceId: "codex:local", operation: "read" });
+      await api("/api/settings/instance", { instanceId: "codex:local", section: "extra", forceReload: true });
+      nextHttpReject = Object.assign(new Error("aborted"), { name: "AbortError" });
+      await assert.rejects(api("/api/workspace/context", { projectId: "p1" }), err => err?.name === "AbortError");
+      assert.equal(scheduler.getReadMutationEpoch(), epoch0, "只读 POST 成功或中止均不得误推进 mutationEpoch");
+
+      // 3) promoteReadPriority 必须同步提升调度器排队中的 P3 请求至 P2，使其领先同批其他 P3 优先获得槽位。
+      const blockers = [];
+      const holdAux = () => scheduler.runScheduledRequest({
+        priority: scheduler.REQUEST_PRIORITY.P1,
+        run: async (_sig, acquireSlot) => {
+          const release = await acquireSlot();
+          try { await new Promise(resolve => blockers.push(resolve)); }
+          finally { release(); }
+        }
+      });
+      const b1 = holdAux();
+      const b2 = holdAux();
+      await Promise.resolve(); await Promise.resolve();
+      const order = [];
+      const p3First = scheduler.runScheduledRequest({
+        priority: scheduler.REQUEST_PRIORITY.P3,
+        run: async (_sig, acquireSlot) => {
+          const release = await acquireSlot();
+          order.push("p3-first");
+          release();
+        }
+      });
+      const promotedReq = {
+        resourcePriority: "background",
+        apiStarted: true,
+        controller: new AbortController(),
+        releasePriority: null,
+      };
+      const p3Promoted = scheduler.runScheduledRequest({
+        priority: scheduler.REQUEST_PRIORITY.P3,
+        callerSignal: promotedReq.controller.signal,
+        run: async (_sig, acquireSlot) => {
+          const release = await acquireSlot();
+          order.push("p3-promoted-to-p2");
+          release();
+        }
+      });
+      await Promise.resolve(); await Promise.resolve();
+      promoteReadPriority(promotedReq, "foreground");
+      blockers.shift()();
+      await Promise.resolve(); await Promise.resolve();
+      blockers.shift()();
+      await Promise.all([b1, b2, p3First, p3Promoted]);
+      assert.deepEqual(order, ["p3-promoted-to-p2", "p3-first"], "promoteReadPriority 必须将排队中的 P3 升格至 P2 抢先执行");
+    }
   );
-
-  nextWsReply = {
-    status: 504,
-    body: { ok: false, message: "Antigravity ACP 请求超时", notSent: true },
-    origin: "http://127.0.0.1:45223",
-    secondaryChannel: false
-  };
-  await assert.rejects(
-    apiCtx.api("/api/read/thread", { threadId: "agy-1" }),
-    err => err?.code === 504 && /Antigravity ACP 请求超时/.test(err.message)
-  );
-  assert.deepEqual(unavailableOrigins, [], "单通道应用层 504 严禁标记唯一主通道为 unavailable");
-  assert.equal(httpCalls.length, 0, "应用层 504 不得回落 HTTP 重放");
-
-  // 2) 只读 POST（含 instance-api read、forceReload 与被 abort 的 workspace/context）均不得误推 mutationEpoch。
-  nextWsReply = null;
-  const epoch0 = scheduler.getReadMutationEpoch();
-  await apiCtx.api("/api/settings/instance-api", { instanceId: "codex:local", operation: "read" });
-  await apiCtx.api("/api/settings/instance", { instanceId: "codex:local", section: "extra", forceReload: true });
-  nextHttpReject = Object.assign(new Error("aborted"), { name: "AbortError" });
-  await assert.rejects(apiCtx.api("/api/workspace/context", { projectId: "p1" }), err => err?.name === "AbortError");
-  assert.equal(scheduler.getReadMutationEpoch(), epoch0, "只读 POST 成功或中止均不得误推进 mutationEpoch");
-
-  // 3) promoteReadPriority 必须同步提升调度器排队中的 P3 请求至 P2，使其领先同批其他 P3 优先获得槽位。
-  const blockers = [];
-  const holdAux = () => scheduler.runScheduledRequest({
-    priority: scheduler.REQUEST_PRIORITY.P1,
-    run: async (_sig, acquireSlot) => {
-      const release = await acquireSlot();
-      try { await new Promise(resolve => blockers.push(resolve)); }
-      finally { release(); }
-    }
-  });
-  const b1 = holdAux();
-  const b2 = holdAux();
-  await Promise.resolve(); await Promise.resolve();
-  const order = [];
-  const p3First = scheduler.runScheduledRequest({
-    priority: scheduler.REQUEST_PRIORITY.P3,
-    run: async (_sig, acquireSlot) => {
-      const release = await acquireSlot();
-      order.push("p3-first");
-      release();
-    }
-  });
-  const promotedReq = {
-    resourcePriority: "background",
-    apiStarted: true,
-    controller: new AbortController(),
-    releasePriority: null,
-  };
-  const p3Promoted = scheduler.runScheduledRequest({
-    priority: scheduler.REQUEST_PRIORITY.P3,
-    callerSignal: promotedReq.controller.signal,
-    run: async (_sig, acquireSlot) => {
-      const release = await acquireSlot();
-      order.push("p3-promoted-to-p2");
-      release();
-    }
-  });
-  await Promise.resolve(); await Promise.resolve();
-  apiCtx.promoteReadPriority(promotedReq, "foreground");
-  blockers.shift()();
-  await Promise.resolve(); await Promise.resolve();
-  blockers.shift()();
-  await Promise.all([b1, b2, p3First, p3Promoted]);
-  assert.deepEqual(order, ["p3-promoted-to-p2", "p3-first"], "promoteReadPriority 必须将排队中的 P3 升格至 P2 抢先执行");
 
   // 4) channels.js：observeChannelConfiguration 区分冷启动 null 与显式 clearRemoteChannels；
   //    applyChannelConfiguration 仅对新端口占位 unknown 保护已有 ready，允许已测速端口清除过期 unavailable。
@@ -1368,70 +1846,55 @@ test("四轮深审回归：trackRelease 幂等防双重扣减、共享 signal �
   ];
   const httpFallbackMeasurements = [];
   let wsBehavior = null;
-  const apiCtx = vm.createContext({
-    AbortController, AbortSignal, DOMException, TextEncoder, Headers, Promise, setTimeout, clearTimeout,
-    location: { origin: "http://127.0.0.1:45223", pathname: "/" },
-    session: { device: { id: "dev-4", createdAtMs: 400 } },
-    threadActionReadOnly: () => false,
-    threadDeletionLocked: () => false,
-    threadDeleted: () => false,
-    beginPwaForegroundWork: () => () => {},
-    currentChannelMeasurements: () => dynamicMeasurements,
-    markMessageChannelUnavailable: () => {},
-    requireAuthentication: () => {},
-    activateRemoteChannels: () => {},
-    receiveDiagnosticRequest: () => {},
-    validateRemoteReceipt: v => v,
-    classifyApiPriority: scheduler.classifyApiPriority,
-    runScheduledRequest: scheduler.runScheduledRequest,
-    getReadMutationEpoch: scheduler.getReadMutationEpoch,
-    bumpReadMutationEpoch: scheduler.bumpReadMutationEpoch,
-    promoteScheduledSignal: scheduler.promoteScheduledSignal,
-    REQUEST_PRIORITY: scheduler.REQUEST_PRIORITY,
-    requestReadOverWs: async () => wsBehavior(),
-    raceRemoteRead: async () => ({ ok: true }),
-    requestRemote: async (path, _options, consume, measurementsArg) => {
-      httpFallbackMeasurements.push({ path, measurements: measurementsArg });
-      return consume({
-        ok: true,
-        status: 200,
-        headers: new Headers({ "Content-Type": "application/json" }),
-        json: async () => ({ ok: true, path })
-      });
+  await withMockedApi(
+    {
+      scheduler,
+      session: { device: { id: "dev-4", createdAtMs: 400 } },
+      currentChannelMeasurements: () => dynamicMeasurements,
+      requestReadOverWs: async () => wsBehavior(),
+      requestRemote: async (path, _options, consume, measurementsArg) => {
+        httpFallbackMeasurements.push({ path, measurements: measurementsArg });
+        return consume({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          json: async () => ({ ok: true, path })
+        });
+      },
     },
-  });
-  vm.runInContext(sourceSection("async function api(", "function promoteReadPriority("), apiCtx);
+    async ({ api }) => {
+      // 2a) 次通道 WS 断连（wsTransportUnavailable + secondaryChannel + origin）须在回落 HTTP 时把该次通道标为 unavailable。
+      wsBehavior = async () => {
+        throw Object.assign(new Error("WS 读通道已断开"), {
+          wsTransportUnavailable: true,
+          origin: "https://alt.shares.zrok.io",
+          secondaryChannel: true,
+        });
+      };
+      await api("/api/read/thread", { threadId: "t-drop-sec" });
+      const secFallback = httpFallbackMeasurements.at(-1).measurements;
+      assert.equal(secFallback.find(m => m.origin === "https://alt.shares.zrok.io")?.status, "unavailable");
 
-  // 2a) 次通道 WS 断连（wsTransportUnavailable + secondaryChannel + origin）须在回落 HTTP 时把该次通道标为 unavailable。
-  wsBehavior = async () => {
-    throw Object.assign(new Error("WS 读通道已断开"), {
-      wsTransportUnavailable: true,
-      origin: "https://alt.shares.zrok.io",
-      secondaryChannel: true,
-    });
-  };
-  await apiCtx.api("/api/read/thread", { threadId: "t-drop-sec" });
-  const secFallback = httpFallbackMeasurements.at(-1).measurements;
-  assert.equal(secFallback.find(m => m.origin === "https://alt.shares.zrok.io")?.status, "unavailable");
+      // 2b) 主/未标源 WS 断连时，若期间连接状态已清空为 unknown，回落 HTTP 须读取最新快照而非调用前旧 5ms RTT。
+      wsBehavior = async () => {
+        dynamicMeasurements = [
+          { origin: "http://127.0.0.1:45223", status: "unknown" },
+          { origin: "https://alt.shares.zrok.io", status: "unknown" },
+        ];
+        throw Object.assign(new Error("WS 读通道已断开"), { wsTransportUnavailable: true });
+      };
+      await api("/api/read/history", { threadId: "t-drop-refresh" });
+      const refreshedFallback = httpFallbackMeasurements.at(-1).measurements;
+      assert.equal(refreshedFallback.find(m => m.origin === "https://alt.shares.zrok.io")?.status, "unknown");
 
-  // 2b) 主/未标源 WS 断连时，若期间连接状态已清空为 unknown，回落 HTTP 须读取最新快照而非调用前旧 5ms RTT。
-  wsBehavior = async () => {
-    dynamicMeasurements = [
-      { origin: "http://127.0.0.1:45223", status: "unknown" },
-      { origin: "https://alt.shares.zrok.io", status: "unknown" },
-    ];
-    throw Object.assign(new Error("WS 读通道已断开"), { wsTransportUnavailable: true });
-  };
-  await apiCtx.api("/api/read/history", { threadId: "t-drop-refresh" });
-  const refreshedFallback = httpFallbackMeasurements.at(-1).measurements;
-  assert.equal(refreshedFallback.find(m => m.origin === "https://alt.shares.zrok.io")?.status, "unknown");
-
-  // 2c) L4：本机桌面只读 status / credentials POST 不推进 mutationEpoch。
-  wsBehavior = async () => null;
-  const epochBeforeDesktopPoll = scheduler.getReadMutationEpoch();
-  await apiCtx.api("/api/desktop/remote-access/status", {});
-  await apiCtx.api("/api/desktop/remote-access/credentials", {});
-  assert.equal(scheduler.getReadMutationEpoch(), epochBeforeDesktopPoll);
+      // 2c) L4：本机桌面只读 status / credentials POST 不推进 mutationEpoch。
+      wsBehavior = async () => null;
+      const epochBeforeDesktopPoll = scheduler.getReadMutationEpoch();
+      await api("/api/desktop/remote-access/status", {});
+      await api("/api/desktop/remote-access/credentials", {});
+      assert.equal(scheduler.getReadMutationEpoch(), epochBeforeDesktopPoll);
+    }
+  );
   scheduler.resetRequestSchedulerForTests();
 });
 
@@ -2054,56 +2517,54 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
     "被唤醒续跑中的 interrupted 末轮不得同时展示“已停止”"
   );
 
-  // 1) finalMessageIndex 与 activityPresentation 行为验证
-  const activitySrc = await readFile(
-    new URL("../../assets/harness/features/messages/activity-state.js", import.meta.url),
-    "utf8"
-  );
-  const start = activitySrc.indexOf("export function finalMessageIndex(");
-  const end = activitySrc.indexOf("export function updateActivitySummary(", start);
-  assert.ok(start >= 0 && end > start);
-  const activityCtx = rawVm.createContext({
-    textContent: item => String(item?.text || ""),
-    currentThreadDisplay: () => null,
-    formatDurationMs: ms => `${Math.max(1, Math.round(ms / 1000))}秒`
-  });
-  rawVm.runInContext(
-    activitySrc.slice(start, end).replaceAll("export function ", "function "),
-    activityCtx
-  );
-  const passiveTurn = {
-    id: "agy-turn-passive",
-    status: "completed",
-    turnStartedAtMs: 1_000,
-    turnCompletedAtMs: 13_000,
-    items: [
-      { id: "m1", type: "agentMessage", status: "completed", phase: "final_answer", text: "中间汇报" },
-      { id: "c1", type: "commandExecution", status: "completed", command: "cargo test" }
-    ]
-  };
-  assert.equal(activityCtx.finalMessageIndex(passiveTurn, { running: true }), -1);
-  assert.equal(activityCtx.finalMessageIndex(passiveTurn, { running: false }), 0);
+  // 1) finalMessageIndex 与 activityPresentation 行为验证（原生 ESM 加载真实 activity-state.js）
+  await withHarnessMocks(
+    {
+      "core/state.js": { pageLeaving: false, session: null },
+      "format.js": { formatDurationMs: ms => `${Math.max(1, Math.round(ms / 1000))}秒` },
+      "markdown.js": { stripGoalSentinelForDisplay: v => v },
+      "features/messages/item-presentation.js": { genericToolPresentation: () => ({}), reasoningPreviewText: () => "" },
+      "features/messages/tool-info.js": { skillReadInfo: () => null },
+      "features/messages/user-content.js": { textContent: item => String(item?.text || "") },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
+    },
+    async loader => {
+      const { finalMessageIndex, activityPresentation } = await loader.importModule("features/messages/activity-state.js");
+      const passiveTurn = {
+        id: "agy-turn-passive",
+        status: "completed",
+        turnStartedAtMs: 1_000,
+        turnCompletedAtMs: 13_000,
+        items: [
+          { id: "m1", type: "agentMessage", status: "completed", phase: "final_answer", text: "中间汇报" },
+          { id: "c1", type: "commandExecution", status: "completed", command: "cargo test" }
+        ]
+      };
+      assert.equal(finalMessageIndex(passiveTurn, { running: true }), -1);
+      assert.equal(finalMessageIndex(passiveTurn, { running: false }), 0);
 
-  // 被动唤醒复用旧终态末轮时，仅按 passiveStartedAtMs 计时，绝不沿用数小时前的 turnStartedAtMs
-  const passiveOldTurn = {
-    id: "agy-turn-old",
-    status: "completed",
-    turnStartedAtMs: 1_000,
-    turnCompletedAtMs: 13_000,
-    items: [{ id: "m1", type: "agentMessage", status: "completed", text: "旧输出" }]
-  };
-  const now = 7_200_000; // 2 小时后
-  const withStart = activityCtx.activityPresentation(passiveOldTurn, true, now, { passiveStartedAtMs: now - 5_000 });
-  assert.equal(withStart.text, "已处理 5秒");
-  assert.equal(withStart.ticking, true);
-  assert.equal(withStart.live, true);
-  const withoutStart = activityCtx.activityPresentation(passiveOldTurn, true, now, { passiveStartedAtMs: null });
-  assert.equal(withoutStart.text, "活动");
-  assert.equal(withoutStart.ticking, false);
-  assert.equal(withoutStart.live, true);
-  const settledPres = activityCtx.activityPresentation(passiveOldTurn, false, now);
-  assert.equal(settledPres.text, "用时 12秒");
-  assert.equal(settledPres.live, false);
+      // 被动唤醒复用旧终态末轮时，仅按 passiveStartedAtMs 计时，绝不沿用数小时前的 turnStartedAtMs
+      const passiveOldTurn = {
+        id: "agy-turn-old",
+        status: "completed",
+        turnStartedAtMs: 1_000,
+        turnCompletedAtMs: 13_000,
+        items: [{ id: "m1", type: "agentMessage", status: "completed", text: "旧输出" }]
+      };
+      const now = 7_200_000; // 2 小时后
+      const withStart = activityPresentation(passiveOldTurn, true, now, { passiveStartedAtMs: now - 5_000 });
+      assert.equal(withStart.text, "已处理 5秒");
+      assert.equal(withStart.ticking, true);
+      assert.equal(withStart.live, true);
+      const withoutStart = activityPresentation(passiveOldTurn, true, now, { passiveStartedAtMs: null });
+      assert.equal(withoutStart.text, "活动");
+      assert.equal(withoutStart.ticking, false);
+      assert.equal(withoutStart.live, true);
+      const settledPres = activityPresentation(passiveOldTurn, false, now);
+      assert.equal(settledPres.text, "用时 12秒");
+      assert.equal(settledPres.live, false);
+    }
+  );
 
   // 2) seedStreamPacerFromTurns 对 completed 末轮内的 inProgress 流式消息同样打底，切回不从第 0 字重播。
   const {
@@ -2189,14 +2650,7 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
 
   // 4) Round-2 行为验证：applySidebarThreadStatus 绝不破坏 Codex activeFlags 等待态，
   //    且被动唤醒进入 active 隐藏列表红三角、回 idle 按 lastTurnOutcome 恢复；标题区状态图标已按 UI-001 去除。
-  const listStateSrc = await readFile(
-    new URL("../../assets/harness/features/sidebar/list-state.js", import.meta.url),
-    "utf8"
-  );
-  const { sessionAttentionState, sessionStatusPresentation } = await import("../../assets/harness/session-status.js");
-  const statusFnStart = listStateSrc.indexOf("export function applySidebarThreadStatus(");
-  const statusFnEnd = listStateSrc.indexOf("export function applySidebarThreadReadState(", statusFnStart);
-  assert.ok(statusFnStart >= 0 && statusFnEnd > statusFnStart);
+  const { sessionStatusPresentation } = await import("../../assets/harness/session-status.js");
   const mockRows = [
     {
       id: "codex-1",
@@ -2214,35 +2668,33 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       requests: []
     }
   ];
-  const statusCtx = rawVm.createContext({
-    sessionAttentionState,
-    updateSidebarThread(id, cb) {
-      const row = mockRows.find(item => item.id === id);
-      return row ? Boolean(cb(row)) : false;
+  await withHarnessMocks(
+    {
+      "core/state.js": { sidebar: { recent: mockRows, pinnedThreads: [], projects: [] } },
+      "features/session/capabilities.js": { antigravityThreadId: () => false, claudeThreadId: () => false },
+    },
+    async loader => {
+      const { applySidebarThreadStatus } = await loader.importModule("features/sidebar/list-state.js");
+      assert.equal(
+        applySidebarThreadStatus("codex-1", { type: "active", activeFlags: ["waitingOnApproval"] }),
+        true
+      );
+      assert.equal(
+        sessionStatusPresentation(mockRows[0]).state,
+        "approval",
+        "Codex activeFlags=waitingOnApproval 必须保持 approval 图标，绝不能被硬写成 active"
+      );
+      assert.equal(
+        applySidebarThreadStatus("codex-1", { type: "active", activeFlags: ["waitingOnUserInput"] }),
+        true
+      );
+      assert.equal(sessionStatusPresentation(mockRows[0]).state, "reply");
+      assert.equal(applySidebarThreadStatus("agy-1", { type: "active" }), true);
+      assert.equal(sessionStatusPresentation(mockRows[1]).state, "active");
+      assert.equal(applySidebarThreadStatus("agy-1", { type: "idle" }, { unread: true }), true);
+      assert.equal(sessionStatusPresentation(mockRows[1]).state, "error");
     }
-  });
-  rawVm.runInContext(
-    listStateSrc.slice(statusFnStart, statusFnEnd).replace("export function ", "function "),
-    statusCtx
   );
-  assert.equal(
-    statusCtx.applySidebarThreadStatus("codex-1", { type: "active", activeFlags: ["waitingOnApproval"] }),
-    true
-  );
-  assert.equal(
-    sessionStatusPresentation(mockRows[0]).state,
-    "approval",
-    "Codex activeFlags=waitingOnApproval 必须保持 approval 图标，绝不能被硬写成 active"
-  );
-  assert.equal(
-    statusCtx.applySidebarThreadStatus("codex-1", { type: "active", activeFlags: ["waitingOnUserInput"] }),
-    true
-  );
-  assert.equal(sessionStatusPresentation(mockRows[0]).state, "reply");
-  assert.equal(statusCtx.applySidebarThreadStatus("agy-1", { type: "active" }), true);
-  assert.equal(sessionStatusPresentation(mockRows[1]).state, "active");
-  assert.equal(statusCtx.applySidebarThreadStatus("agy-1", { type: "idle" }, { unread: true }), true);
-  assert.equal(sessionStatusPresentation(mockRows[1]).state, "error");
 
   const [threadDisplaySrc, shellSrc] = await Promise.all([
     readFile(new URL("../../assets/harness/features/session/thread-display.js", import.meta.url), "utf8"),
@@ -2257,9 +2709,6 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
     /mainPane\.state\.passiveReadPending === true[\s\S]*!\(next\.hasUnreadTurn === true \|\| snap\.runtimeChanged\)/,
     "被动结算与 /api/read/thread 并发时，旧快照（runtimeChanged）不得过早清掉 passiveReadPending"
   );
-  const mergeStart = historySrc.indexOf("function mergeHistoryTurn(");
-  const mergeEnd = historySrc.indexOf("export async function reloadThread(", mergeStart);
-  assert.ok(mergeStart >= 0 && mergeEnd > mergeStart);
   const currentCooldownTurn = {
     id: "t1",
     status: "completed",
@@ -2268,50 +2717,114 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
       { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残余" }
     ]
   };
-  const mergeCtx = rawVm.createContext({
-    Map, Set, Number, String, Array, Object, JSON, RegExp,
-    thread: { id: "agy-r3", backend: "antigravity", viewKind: "thread", passiveActiveTurnId: null },
-    turns: new Map([["t1", currentCooldownTurn]]),
-    itemVersions: new Map([["t1:agy-msg-1", 5], ["t1:agy-thought-1", 5]]),
-    turnVersions: new Map(),
-    turnFieldVersions: new Map(),
-    partialItems: new Set(),
-    normalizeDisplayedTurnItems: items => items,
-    completedItem: item => item?.status === "completed" || item?.status === "failed" || item?.status === "interrupted",
-    mergeItemProjection: (prev, next) => ({ ...prev, ...next }),
-    mergeLiveText: (snap, live) => (String(live || "").length >= String(snap || "").length ? live : snap),
-    mergeRemoteImageProjection: (_prev, _snap, item) => item,
-    enrichTurnTranscriptEvents: turn => turn,
-    preserveUnchangedHistoryItems: (_prev, items) => items,
-    reconcileConfirmedInputOrder: () => {},
-  });
-  wiredVm.runInContext(historySrc.slice(mergeStart, mergeEnd), mergeCtx);
-  const serverCooldownSnapshot = {
-    id: "t1",
-    status: "completed",
-    items: [
-      { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前段思考+完整补全"] },
-      { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残余分片合并" }
-    ]
-  };
-  // readVersion=6 > itemVersion=5 (!newer)：服务端快照严格更长时必须采纳更完整正文与思考
-  const mergedGrew = mergeCtx.mergeHistoryTurn(serverCooldownSnapshot, 6, { cached: false });
-  assert.equal(mergedGrew.items[0].content[0], "前段思考+完整补全", "重连快照更长时必须补全冷却期追加的 reasoning");
-  assert.equal(mergedGrew.items[1].text, "残余分片合并", "重连快照更长时必须补全冷却期追加的 agentMessage");
-  // readVersion=4 < itemVersion=5 (newer)：实时 SSE 领先于本次读取时仍必须保留本地更新
-  const mergedNewer = mergeCtx.mergeHistoryTurn(serverCooldownSnapshot, 4, { cached: false });
-  assert.equal(mergedNewer.items[1].text, "残余", "本地在本次读取后有更新（newer）时不得被旧快照覆盖");
-  // 服务端快照更短时（旧快照）不得截断本地已收到正文
-  const staleShorter = {
-    id: "t1",
-    status: "completed",
-    items: [
-      { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前"] },
-      { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残" }
-    ]
-  };
-  const mergedStale = mergeCtx.mergeHistoryTurn(staleShorter, 6, { cached: false });
-  assert.equal(mergedStale.items[1].text, "残余", "服务端快照更短时不得截断本地已完成正文");
+  await withHarnessMocks(
+    {
+      "background-tasks.js": { preserveBackgroundTaskSnapshot: v => v },
+      "ui/button.js": { createButton: () => ({}) },
+      "ui/dom.js": { $: () => null, element: () => ({}) },
+      "ui/icons.js": { icon: () => ({}) },
+      "ui/notice.js": { notice: noop },
+      "core/actions.js": {
+        renderApprovals: noop, renderMessages: noop, renderSidebar: noop,
+        resolvePending: asyncNoop, scheduleMessages: noop, selectThread: asyncNoop, updateComposer: noop,
+      },
+      "core/pane-registry.js": { getMainConversationPane: () => null, readMainSessionState: () => ({}) },
+      "core/state.js": { pageLeaving: false, session: null, sidebar: null },
+      "core/stores.js": { transcriptCache: { remove: noop } },
+      "core/util.js": { randomId: () => "id" },
+      "features/composer/draft-restore.js": { recoverFailedInput: asyncNoop },
+      "features/composer/metrics.js": { updateContextUsage: noop },
+      "features/composer/model-catalog.js": { reconcileRemoteFastPreference: v => v },
+      "features/composer/scheduled-message.js": { reloadScheduledMessages: asyncNoop },
+      "features/composer/send-state.js": { sending: false },
+      "features/conversation/event-sync.js": {
+        pendingOpenReadVersion: null, pendingPassiveReadThreadId: null, scheduleReload: noop,
+        setPendingOpenReadVersion: noop, setPendingPassiveReadThreadId: noop,
+      },
+      "features/conversation/history-state.js": {
+        claudeHistoryCursor: () => null,
+        completedItem: item => item?.status === "completed" || item?.status === "failed" || item?.status === "interrupted",
+        mergeLiveText: (snap, live) => (String(live || "").length >= String(snap || "").length ? live : snap),
+        normalizeDisplayedTurnItems: items => items,
+        orderClaudeHistoryTurns: ids => ids,
+        setRecentHistoryPage: noop,
+      },
+      "features/conversation/selection-state.js": { syncThreadHash: noop },
+      "features/conversation/live-store.js": { preserveUnchangedHistoryItems: (_prev, items) => items, removeLiveThreadStore: noop },
+      "features/conversation/transcript-events.js": {
+        enrichTurnTranscriptEvents: turn => turn,
+        mergeItemProjection: (prev, next) => ({ ...prev, ...next }),
+        mergeRemoteImageProjection: (_prev, _snap, item) => item,
+        mergeTranscriptEvents: noop,
+        refreshTranscriptEvents: noop,
+      },
+      "features/conversation/transcript.js": { cancelPendingTranscriptPersist: noop, rememberTranscript: noop, resetMessages: noop },
+      "features/conversation/pending-state.js": { acceptedSendItem: () => null },
+      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
+      "features/messages/message-edit.js": {
+        abortIdleMessageEdit: noop, applyAcceptedMessageEdit: () => ({ applied: false }),
+        editingMessage: null, isLocalMessageEditInFlight: () => false, noteLocalEditReverted: noop,
+        prepareHistoryPageEditHandoff: () => ({ applied: false }), setEditingMessage: noop,
+      },
+      "features/messages/user-content.js": { markVisibleThreadRead: asyncNoop },
+      "features/queue/queue.js": { reconcileQueuedEditRecovery: noop },
+      "features/queue/sent-display.js": { reconcileConfirmedInputOrder: noop, reconcileSentMessageDisplays: noop },
+      "features/queue/state.js": { pendingSteer: null, setPendingSteer: noop, syncEditableMessageMetadata: noop },
+      "features/session/capabilities.js": { claudeThreadId: () => false, isActiveThread: () => false, normalizeRelatedView: v => v, privateInputScope: () => "scope" },
+      "features/session/connection-state.js": { recoveryErrorSilenceDepth: 0, refreshTimer: null, setRefreshTimer: noop },
+      "features/session/instances.js": { threadLocation: () => "" },
+      "features/session/related-state.js": { relatedSessionView: null, relatedThreadViews: new Map(), setRelatedSessionView: noop },
+      "features/session/related.js": {
+        applyRelatedThreadMetadata: noop, clearMissingThreadSelection: asyncNoop,
+        isMissingThreadError: () => false, sideThreadExpired: () => false,
+      },
+      "features/session/thread-cache.js": {
+        currentThreadDisplay: () => null, discardPersistentThreadDisplay: noop,
+        threadDisplayKey: id => id, threadDisplays: new Map(), threadEphemeralState: () => false,
+      },
+      "features/session/thread-display.js": { rememberThreadDisplay: noop },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
+      "features/shell-state.js": { sessionMenu: null, sessionTools: null },
+    },
+    async loader => {
+      const { mergeHistoryTurn } = await loader.importModule("features/conversation/history.js");
+      const mergeState = {
+        thread: { id: "agy-r3", backend: "antigravity", viewKind: "thread", passiveActiveTurnId: null },
+        turns: new Map([["t1", currentCooldownTurn]]),
+        itemVersions: new Map([["t1:agy-msg-1", 5], ["t1:agy-thought-1", 5]]),
+        turnVersions: new Map(),
+        turnFieldVersions: new Map(),
+        partialItems: new Set(),
+        transcriptEvents: new Map(),
+      };
+      const serverCooldownSnapshot = {
+        id: "t1",
+        status: "completed",
+        items: [
+          { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前段思考+完整补全"] },
+          { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残余分片合并" }
+        ]
+      };
+      // readVersion=6 > itemVersion=5 (!newer)：服务端快照严格更长时必须采纳更完整正文与思考
+      const mergedGrew = mergeHistoryTurn(serverCooldownSnapshot, 6, { cached: false, state: mergeState });
+      assert.equal(mergedGrew.items[0].content[0], "前段思考+完整补全", "重连快照更长时必须补全冷却期追加的 reasoning");
+      assert.equal(mergedGrew.items[1].text, "残余分片合并", "重连快照更长时必须补全冷却期追加的 agentMessage");
+      // readVersion=4 < itemVersion=5 (newer)：实时 SSE 领先于本次读取时仍必须保留本地更新
+      const mergedNewer = mergeHistoryTurn(serverCooldownSnapshot, 4, { cached: false, state: mergeState });
+      assert.equal(mergedNewer.items[1].text, "残余", "本地在本次读取后有更新（newer）时不得被旧快照覆盖");
+      // 服务端快照更短时（旧快照）不得截断本地已收到正文
+      const staleShorter = {
+        id: "t1",
+        status: "completed",
+        items: [
+          { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前"] },
+          { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残" }
+        ]
+      };
+      const mergedStale = mergeHistoryTurn(staleShorter, 6, { cached: false, state: mergeState });
+      assert.equal(mergedStale.items[1].text, "残余", "服务端快照更短时不得截断本地已完成正文");
+    }
+  );
 
   // 6) Round-4 契约验证：passiveSettled=true 清除 5s 已读抑制窗防蓝点闪灭；进入被动唤醒撤下旧编辑入口
   assert.match(

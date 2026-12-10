@@ -1,20 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import rawVm from "node:vm";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
-import { loadHarnessAppSource } from "../harness-source.mjs";
+import { withHarnessMocks } from "../harness-esm-loader.mjs";
 import { defaultSharedSettings } from "../../assets/harness/features/settings/shared-state.js";
 import { renderMessageActions } from "../../assets/harness/message-actions.js";
 import { renderTurnErrorNotice } from "../../assets/harness/features/conversation/turn-error.js";
-import {
-  sourceSection,
-  storage,
-  wiredVm,
-} from "./shared-core.mjs";
-import {
-  elicitationFormHarness,
-} from "./shared-harnesses.mjs";
+
+const noop = () => {};
+const asyncNoop = async () => {};
+
+function createMemoryStorage() {
+  const records = new Map();
+  return {
+    records,
+    getItem: key => (records.has(key) ? records.get(key) : null),
+    setItem: (key, value) => records.set(key, String(value)),
+    removeItem: key => records.delete(key),
+  };
+}
 
 test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 严格保序、次通道边界、api.js 扩展路由与视频全屏源释放", async () => {
   const { gzipSync } = await import("node:zlib");
@@ -172,72 +176,72 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
   }
 
   // 5) api.js 路由契约：/api/workspace/* 与只读 /api/settings/* 走 WS，写操作严禁走 WS
-  const apiSrc = await readFile(new URL("../../assets/harness/features/api.js", import.meta.url), "utf8");
   const wsCalls = [], httpCalls = [];
-  const apiCtx = rawVm.createContext({
-    Promise, Error, Object, Array, Set, JSON, Math, String, Number, Boolean, DOMException, TextEncoder,
-    setTimeout, clearTimeout, AbortController,
-    globalThis: { location: { pathname: "/" } },
-    session: { device: { id: "dev-stage1", createdAtMs: 1 } },
-    WORKSPACE_READ_ENDPOINT_BY_PATH: channelsMod.WORKSPACE_READ_ENDPOINT_BY_PATH,
-    activateRemoteChannels() {},
-    raceRemoteRead: async (...a) => { httpCalls.push(a[0]); return { ok: true }; },
-    requestRemote: async (p, _opts, consume) => {
-      httpCalls.push(p);
-      return consume({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true, via: "http" }) });
+  await withHarnessMocks(
+    {
+      "channels.js": {
+        WORKSPACE_READ_ENDPOINT_BY_PATH: channelsMod.WORKSPACE_READ_ENDPOINT_BY_PATH,
+        activateRemoteChannels: noop,
+        raceRemoteRead: async (...a) => { httpCalls.push(a[0]); return { ok: true }; },
+        requestRemote: async (p, _opts, consume) => {
+          httpCalls.push(p);
+          return consume({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true, via: "http" }) });
+        },
+        requestReadOverWs: async (action, payload) => {
+          wsCalls.push({ action, payload });
+          return { status: 200, body: { ok: true, via: "ws", action } };
+        },
+        validateRemoteReceipt: v => v,
+      },
+      "diagnostics.js": { receiveDiagnosticRequest: noop },
+      "pwa.js": { beginPwaForegroundWork: () => noop },
+      "core/actions.js": { requireAuthentication: noop },
+      "core/request-scheduler.js": {
+        bumpReadMutationEpoch: noop,
+        classifyApiPriority: () => 1,
+        getReadMutationEpoch: () => 1,
+        promoteScheduledSignal: noop,
+        REQUEST_PRIORITY: { P0: 0, P1: 1, P2: 2, P3: 3 },
+        runScheduledRequest: ({ signal, run }) => run(signal, null),
+      },
+      "core/state.js": { session: { device: { id: "dev-stage1", createdAtMs: 1 } } },
+      "features/session/capabilities.js": { threadActionReadOnly: () => false },
+      "features/session/connection-state.js": { currentChannelMeasurements: () => [], markMessageChannelUnavailable: noop },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
     },
-    requestReadOverWs: async (action, payload) => {
-      wsCalls.push({ action, payload });
-      return { status: 200, body: { ok: true, via: "ws", action } };
+    async loader => {
+      const { api } = await loader.importModule("features/api.js");
+      const r1 = await api("/api/workspace/context", { projectId: "p1" });
+      const r2 = await api("/api/settings/shared");
+      const r3 = await api("/api/settings/conversation-naming");
+      const r3b = await api("/api/settings/prompt-optimization");
+      const r4 = await api("/api/settings/environments", {});
+      const r5 = await api("/api/settings/permissions", { instanceId: "codex:local" });
+      const r6 = await api("/api/settings/instance-api", { instanceId: "codex:local", operation: "read" });
+      assert.equal(r1.via, "ws");
+      assert.equal(r2.via, "ws");
+      assert.equal(r3.via, "ws");
+      assert.equal(r3b.via, "ws");
+      assert.equal(r4.via, "ws");
+      assert.equal(r5.via, "ws");
+      assert.equal(r6.via, "ws");
+      assert.deepEqual(
+        wsCalls.map(c => c.action),
+        ["workspace/context", "settings/shared", "settings/conversation-naming", "settings/prompt-optimization", "settings/environments", "settings/permissions", "settings/instance-api"]
+      );
+      // 写操作必须走 HTTP，不得走 WS
+      const w1 = await api("/api/settings/permissions", { instanceId: "codex:local", operation: "save", settings: {} });
+      const w2 = await api("/api/settings/instructions", { instanceId: "codex:local", content: "abc" });
+      const w3 = await api("/api/settings/shared", { operation: "save", patch: {} });
+      const w4 = await api("/api/workspace/open-in", { threadId: "t1", target: "vscode" });
+      assert.equal(w1.via, "http");
+      assert.equal(w2.via, "http");
+      assert.equal(w3.via, "http");
+      assert.equal(w4.via, "http");
+      assert.equal(wsCalls.length, 7, "任何写操作均不得路由至 Read-Over-WS");
     },
-    validateRemoteReceipt: v => v,
-    receiveDiagnosticRequest() {},
-    beginPwaForegroundWork: () => () => {},
-    requireAuthentication() {},
-    bumpReadMutationEpoch() {},
-    classifyApiPriority: () => 1,
-    getReadMutationEpoch: () => 1,
-    promoteScheduledSignal() {},
-    REQUEST_PRIORITY: { P0: 0, P1: 1, P2: 2, P3: 3 },
-    runScheduledRequest: ({ signal, run }) => run(signal, null),
-    threadActionReadOnly: () => false,
-    currentChannelMeasurements: () => [],
-    markMessageChannelUnavailable() {},
-    threadDeleted: () => false,
-    threadDeletionLocked: () => false,
-  });
-  const strippedApi = apiSrc
-    .replace(/^import[\s\S]*?;\s*$/gm, "")
-    .replace(/^export /gm, "");
-  rawVm.runInContext(strippedApi, apiCtx);
-  const r1 = await apiCtx.api("/api/workspace/context", { projectId: "p1" });
-  const r2 = await apiCtx.api("/api/settings/shared");
-  const r3 = await apiCtx.api("/api/settings/conversation-naming");
-  const r3b = await apiCtx.api("/api/settings/prompt-optimization");
-  const r4 = await apiCtx.api("/api/settings/environments", {});
-  const r5 = await apiCtx.api("/api/settings/permissions", { instanceId: "codex:local" });
-  const r6 = await apiCtx.api("/api/settings/instance-api", { instanceId: "codex:local", operation: "read" });
-  assert.equal(r1.via, "ws");
-  assert.equal(r2.via, "ws");
-  assert.equal(r3.via, "ws");
-  assert.equal(r3b.via, "ws");
-  assert.equal(r4.via, "ws");
-  assert.equal(r5.via, "ws");
-  assert.equal(r6.via, "ws");
-  assert.deepEqual(
-    wsCalls.map(c => c.action),
-    ["workspace/context", "settings/shared", "settings/conversation-naming", "settings/prompt-optimization", "settings/environments", "settings/permissions", "settings/instance-api"]
+    { globals: { location: { pathname: "/" } } }
   );
-  // 写操作必须走 HTTP，不得走 WS
-  const w1 = await apiCtx.api("/api/settings/permissions", { instanceId: "codex:local", operation: "save", settings: {} });
-  const w2 = await apiCtx.api("/api/settings/instructions", { instanceId: "codex:local", content: "abc" });
-  const w3 = await apiCtx.api("/api/settings/shared", { operation: "save", patch: {} });
-  const w4 = await apiCtx.api("/api/workspace/open-in", { threadId: "t1", target: "vscode" });
-  assert.equal(w1.via, "http");
-  assert.equal(w2.via, "http");
-  assert.equal(w3.via, "http");
-  assert.equal(w4.via, "http");
-  assert.equal(wsCalls.length, 7, "任何写操作均不得路由至 Read-Over-WS");
 
   // 6) file-preview.js 真实 mountMedia 状态机验证：
   //    (a) 点击全屏先卸载页内 src，且 document.body.classList.add("modal-open") 触发祖先 MutationObserver
@@ -1051,63 +1055,138 @@ test("Markdown 表格与正文中的无属性 <br>/<br/> 渲染为换行，保�
 
 
 test("自动命名后台失败与待核对静默处理不弹 Toast，完成静默刷新，仅显式手动重新生成失败提示一次", async () => {
-  const source = await loadHarnessAppSource();
   const notices = [];
   let sidebarRefreshes = 0, reloads = 0;
-  const noop = () => {};
-  const context = rawVm.createContext({
-    Set, Map, JSON, String, Number, Object, Array, Promise, Error, structuredClone,
-    createButton: noop, setButtonLoading: noop, element: noop, icon: noop,
-    createUnitInput: noop, configureModelMenuWidth: noop,
-    selectControl: noop, setSelectOptions: noop, createSwitch: noop, setSwitchState: noop,
-    notice(message, isError = false) { notices.push({ message, isError }); },
-    confirmAction: async () => true, openSettingsPrompt: noop, saveSharedSettings: async () => ({}),
-    connected: true, session: { readOnly: false, capabilities: { conversationNamingMessages: true } },
-    privateInputScope: () => "local", availableSessionInstances: () => [],
-    sharedSettingsState: { ready: true, revision: 1, epoch: "naming-silent", settings: defaultSharedSettings() },
-    sharedSettingsWritable: () => true, subscribeSharedSettings: () => noop,
-    settingsEnvironments: async () => {}, settingsPageCache: () => ({ identity: id => id, peek: () => null, read: async () => ({}) }),
-    handleRemoteChannelEvent: () => false,
-    selectedId: "thread-active",
-    scheduleSidebarRefresh() { sidebarRefreshes++; },
-    scheduleReload() { reloads++; },
-  });
-  wiredVm.runInContext(source.moduleText("features/settings/conversation-naming.js"), context);
-  const { receive } = wiredVm.runInContext(
-    `(() => {\n${source.moduleText("features/conversation/events.js")}\nreturn { receive };\n})()`,
-    context,
+  await withHarnessMocks(
+    {
+      "channels.js": { handleRemoteChannelEvent: () => false },
+      "diagnostics.js": { receiveDiagnosticRequest: noop, recordDiagnostic: noop },
+      "ui/button.js": { createButton: noop, setButtonLoading: noop },
+      "ui/dom.js": { element: noop },
+      "ui/icons.js": { icon: noop },
+      "ui/input.js": { createUnitInput: noop },
+      "ui/menu-parts.js": { configureModelMenuWidth: noop },
+      "ui/select.js": { selectControl: noop, setSelectOptions: noop },
+      "ui/switch.js": { createSwitch: noop, setSwitchState: noop },
+      "ui/notice.js": { notice(message, isError = false) { notices.push({ message, isError }); } },
+      "ui/dialog.js": { confirmAction: async () => true, openSettingsPrompt: noop },
+      "core/actions.js": {
+        loadSidebar: asyncNoop, receiveSharedSettings: noop, renderSidebar: noop,
+        requireAuthentication: noop, resolvePending: asyncNoop, saveSharedSettings: async () => ({}),
+      },
+      "core/state.js": {
+        busy: false, connected: true, nativeConnectionVersion: 1, setNativeConnectionVersion: noop,
+        session: { device: { id: "dev-naming" }, readOnly: false, capabilities: { conversationNamingMessages: true } },
+      },
+      "core/stores.js": { readCache: { remove: asyncNoop }, transcriptCache: { remove: noop } },
+      "features/approval-requests.js": {
+        applyBlockingRequestsSnapshot: noop, invalidateBlockingRequests: noop, syncAsyncQuestionsInBlockingState: noop,
+      },
+      "features/approval-state.js": { blockingRequestState: () => ({ generation: 0 }) },
+      "features/composer/model-catalog.js": { rememberRemoteFastPreference: noop },
+      "features/composer/options-state.js": { rememberPermissionSelection: noop },
+      "features/composer/send-state.js": { sending: false },
+      "features/composer/skills.js": { refreshSkillCatalog: asyncNoop },
+      "features/composer/scheduled-message.js": { retireScheduledMessageRead: noop },
+      "features/conversation/compaction.js": { receiveCompactionLifecycle: noop },
+      "features/conversation/event-sync.js": { scheduleSidebarRefresh() { sidebarRefreshes++; } },
+      "features/conversation/history-state.js": {
+        clearThreadInlineError: noop, normalizeDisplayedTurnItems: v => v,
+        normalizeDisplayedUserMessage: v => v, setRecentHistoryPage: noop,
+      },
+      "features/conversation/live-ingest.js": {
+        applyAnchoredCompactionsToLiveStore: noop, ingestBackgroundThreadEvent: () => false, pruneLiveStoreBranch: noop,
+      },
+      "features/conversation/live-store.js": { markLiveThreadStale: noop, removeLiveThreadStore: noop },
+      "features/conversation/stream-pacer.js": { flushStreamPacer: noop },
+      "features/conversation/pending-state.js": { acceptedSendItem: () => null },
+      "features/conversation/receipt-context.js": { receiptActivityForThread: () => null },
+      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
+      "features/conversation/transcript.js": { cancelPendingTranscriptPersist: noop },
+      "features/messages/message-edit.js": {
+        abortIdleMessageEdit: noop, applyMessageEditProgress: () => ({ applied: false }),
+        clearCompletedLocalEditReverts: noop, consumeLocalEditRevertEcho: () => null,
+        editingMessage: null, isLocalMessageEditInFlight: () => false, markMessageEditApplied: noop,
+        noteLocalEditReverted: noop, setEditingMessage: noop, settleLocalEditRevertAfterApply: noop,
+      },
+      "features/messages/subagents.js": { isSubagentItem: () => false },
+      "features/queue/sent-display.js": { clearSentMessageDisplays: noop, retiredSendPayloads: new WeakSet() },
+      "features/session/capabilities.js": { backendAvailable: () => true, privateInputScope: () => "local" },
+      "features/session/connection-state.js": { stream: null, withRecoveryErrorSilence: fn => fn() },
+      "features/session/connection.js": { refreshConnectedSession: asyncNoop, setConnection: noop },
+      "features/session/instances.js": { availableSessionInstances: () => [], installedSessionInstances: () => [] },
+      "features/session/related-state.js": { relatedMenuTimer: null, relatedSessionView: null, setRelatedMenuTimer: noop },
+      "features/session/related.js": { retireNativeSideThreads: noop },
+      "features/session/thread-cache.js": { readScope: null, threadDisplayKey: id => id, threadDisplays: new Map() },
+      "features/session/thread-display.js": { rememberBackgroundThreadDisplay: noop },
+      "features/settings/shared-state.js": {
+        sharedSettingsState: { ready: true, revision: 1, epoch: "naming-silent", settings: defaultSharedSettings() },
+        sharedSettingsWritable: () => true, subscribeSharedSettings: () => noop,
+      },
+      "features/settings/instance-settings-cache.js": {
+        settingsEnvironments: asyncNoop,
+        settingsPageCache: () => ({ identity: id => id, peek: () => null, read: async () => ({}) }),
+      },
+      "features/shell-state.js": { sessionMenu: null, sessionTools: null },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
+      "features/sidebar/list-state.js": {
+        applySidebarThreadOutcome: () => false, applySidebarThreadQueue: () => false,
+        applySidebarThreadReadState: () => false, applySidebarThreadStarted: () => false,
+        applySidebarThreadStatus: () => false, applySidebarThreadTitle: () => false,
+        sidebarDeferredReadRefreshIds: new Set(), sidebarPriorityRefreshSuppressions: new Set(),
+        sidebarReadRefreshSuppressions: new Set(),
+      },
+      "features/sidebar/thread-deletion.js": { applyThreadDeletion: noop },
+    },
+    async loader => {
+      const [paneRegistry, namingMod, eventsMod] = await Promise.all([
+        loader.importModule("core/pane-registry.js"),
+        loader.importModule("features/settings/conversation-naming.js"),
+        loader.importModule("features/conversation/events.js"),
+      ]);
+      paneRegistry.registerMainConversationPane({
+        id: "main",
+        mode: "main",
+        disposed: false,
+        threadId: "thread-active",
+        state: { threadId: "thread-active" },
+        handleBusEvent(packet) {
+          if (packet?.kind === "reload") reloads++;
+        },
+      });
+      const { receive } = eventsMod;
+
+      // 1) 后台自动命名失败、待核对与无 manual 字段（兼容旧服务）经 events.js 派发均必须静默且不误刷
+      receive({ method: "remote/conversationNaming", params: { state: "failed", threadId: "thread-active", message: "自动命名未完成：命名结果为空或包含换行、格式字符" } });
+      receive({ method: "remote/conversationNaming", params: { state: "failed", manual: false, threadId: "thread-active", message: "自动命名未完成：超时" } });
+      receive({ method: "remote/conversationNaming", params: { state: "unknown", manual: false, threadId: "thread-active", message: "自动命名未完成：断流" } });
+      namingMod.receiveConversationNaming(null);
+      assert.deepEqual(notices, [], "后台自动命名失败与待核对不得弹出全局 Toast 提醒用户");
+      assert.equal(sidebarRefreshes, 0);
+      assert.equal(reloads, 0);
+
+      // 2) 自动命名完成事件经 events.js 派发：静默刷新侧栏，仅命中当前会话时刷新标题且全程无 Toast
+      receive({ method: "remote/conversationNaming", params: { state: "completed", threadId: "thread-other", title: "其他会话标题" } });
+      assert.equal(sidebarRefreshes, 1, "其他会话完成命名应静默刷新侧栏");
+      assert.equal(reloads, 0, "非当前会话完成命名不应触发当前会话重载");
+      receive({ method: "remote/conversationNaming", params: { state: "completed", threadId: "thread-active", title: "修复 <br> 表格换行" } });
+      assert.equal(sidebarRefreshes, 2, "当前会话完成命名应静默刷新侧栏");
+      assert.equal(reloads, 1, "当前会话完成命名应静默刷新当前会话标题");
+      assert.deepEqual(notices, [], "自动命名完成静默更新不应弹出 Toast");
+
+      // 3) 仅当用户主动触发重命名弹窗中的重新生成/恢复自动命名（manual: true）立即失败时提示一次
+      receive({ method: "remote/conversationNaming", params: { state: "failed", manual: true, threadId: "thread-active", message: "重新生成标题未完成：命名模型不可用" } });
+      receive({ method: "remote/conversationNaming", params: { state: "unknown", manual: true, threadId: "thread-active" } });
+      assert.deepEqual(notices, [
+        { message: "重新生成标题未完成：命名模型不可用", isError: true },
+        { message: "重新生成标题未完成，请检查会话命名设置。", isError: true },
+      ]);
+    }
   );
-
-  // 1) 后台自动命名失败、待核对与无 manual 字段（兼容旧服务）经 events.js 派发均必须静默且不误刷
-  receive({ method: "remote/conversationNaming", params: { state: "failed", threadId: "thread-active", message: "自动命名未完成：命名结果为空或包含换行、格式字符" } });
-  receive({ method: "remote/conversationNaming", params: { state: "failed", manual: false, threadId: "thread-active", message: "自动命名未完成：超时" } });
-  receive({ method: "remote/conversationNaming", params: { state: "unknown", manual: false, threadId: "thread-active", message: "自动命名未完成：断流" } });
-  context.receiveConversationNaming(null);
-  assert.deepEqual(notices, [], "后台自动命名失败与待核对不得弹出全局 Toast 提醒用户");
-  assert.equal(sidebarRefreshes, 0);
-  assert.equal(reloads, 0);
-
-  // 2) 自动命名完成事件经 events.js 派发：静默刷新侧栏，仅命中当前会话时刷新标题且全程无 Toast
-  receive({ method: "remote/conversationNaming", params: { state: "completed", threadId: "thread-other", title: "其他会话标题" } });
-  assert.equal(sidebarRefreshes, 1, "其他会话完成命名应静默刷新侧栏");
-  assert.equal(reloads, 0, "非当前会话完成命名不应触发当前会话重载");
-  receive({ method: "remote/conversationNaming", params: { state: "completed", threadId: "thread-active", title: "修复 <br> 表格换行" } });
-  assert.equal(sidebarRefreshes, 2, "当前会话完成命名应静默刷新侧栏");
-  assert.equal(reloads, 1, "当前会话完成命名应静默刷新当前会话标题");
-  assert.deepEqual(notices, [], "自动命名完成静默更新不应弹出 Toast");
-
-  // 3) 仅当用户主动触发重命名弹窗中的重新生成/恢复自动命名（manual: true）立即失败时提示一次
-  receive({ method: "remote/conversationNaming", params: { state: "failed", manual: true, threadId: "thread-active", message: "重新生成标题未完成：命名模型不可用" } });
-  receive({ method: "remote/conversationNaming", params: { state: "unknown", manual: true, threadId: "thread-active" } });
-  assert.deepEqual(notices, [
-    { message: "重新生成标题未完成：命名模型不可用", isError: true },
-    { message: "重新生成标题未完成，请检查会话命名设置。", isError: true },
-  ]);
 });
 
 
 test("会话正文清理非必要浏览器默认 hover（title），保留 aria-label 与有信息增量的路径/图标提示", async () => {
-  const source = await loadHarnessAppSource();
   const makeNode = (tag, className = "", text = "") => {
     const attrs = new Map();
     const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
@@ -1119,6 +1198,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
         add(...names) { for (const n of names) classes.add(n); },
         remove(...names) { for (const n of names) classes.delete(n); },
         contains(n) { return classes.has(n); },
+        toggle(n, f) { const on = f === undefined ? !classes.has(n) : !!f; if (on) classes.add(n); else classes.delete(n); return on; },
       },
       children: [],
       dataset: {},
@@ -1136,7 +1216,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
       getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
       hasAttribute(k) { return attrs.has(k); },
       removeAttribute(k) { attrs.delete(k); },
-      addEventListener() {},
+      addEventListener: noop,
       closest(sel) {
         let cur = this;
         while (cur) {
@@ -1177,7 +1257,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
         const idx = before ? this.children.indexOf(before) : -1;
         if (idx >= 0) this.children.splice(idx, 0, child); else this.children.push(child);
       },
-      remove() {},
+      remove: noop,
     };
     return node;
   };
@@ -1186,218 +1266,309 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     const n = element("button", className, text);
     n.type = "button"; n.title = label; n.setAttribute("aria-label", label); n._clickAction = action; return n;
   };
-  const document = {
+  const fakeDoc = {
     createElement: tag => makeNode(tag),
     createTextNode: text => ({ textContent: String(text) }),
     hidden: false,
   };
-  const ctx = rawVm.createContext({
-    Set, Map, JSON, String, Number, Object, Array, Date, Math, document,
-    element, button, icon: name => makeNode("span", `ui-icon icon-${name}`),
-    HTMLDetailsElement: function HTMLDetailsElement() {},
-    selectedId: "t-hover", turnPlanNodes: new Map(), turnPlanExpansion: new Map(),
-    pageLeaving: false, session: { id: "s1" }, thread: { cwd: "/repo" },
-    formatDurationMs: () => "5秒",
-    currentThreadDisplay: () => null,
-    scheduleMessages() {}, scheduleHistoryLoad() {}, dropStreamPacerKey() {},
-    compactionLocked: () => false,
-    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
-    renderImageViewGroup: () => makeNode("details"),
-    setMarkdown(node, text) { node.textContent = text; },
-    skillReadInfo: () => null,
-    renderToolOutput() {},
-    textContent: item => item?.text || "",
-    claudeToolPresentation: item => ({ icon: "tools", description: item.tool || "工具" }),
-    genericToolPresentation: item => ({ icon: "tools", description: item.tool || "工具", explore: false }),
-    reasoningPreviewText: item => item?.summary?.[0] || "Zero P0/P1 issues flagged...",
-    commandText: item => item?.command || "git status",
-    editingMessage: null, $: () => null,
-    userDisplayContent: () => ({ text: "", questionReplies: [{ question: "是否继续？", answer: "继续" }] }),
-    userMessageSkillOptions: () => ({}),
-    renderMessageFileAttachment: () => null,
-    messageImage: () => null,
-    renderActivityErrorItem: () => makeNode("div"),
-    renderImageViewItem: () => makeNode("details"),
-    renderSkillReadItem: () => makeNode("div"),
-    isSubagentItem: () => false,
-    transcriptEventTypes: new Set(),
-    renderTranscriptEvent: () => makeNode("div"),
-    renderSubagentItem: () => makeNode("div"),
-    bindMessageVideos() {},
-    prepareRemoteTunnelAccess() {},
-    videoPreviewMarkup: () => "",
-    messageEditor: () => null,
-    syncStreamText() {},
-    appendLinkedText() {},
-  });
-  wiredVm.runInContext(
-    source.moduleText("features/elicitation-form.js") + "\n"
-    + source.moduleText("features/messages/activity-state.js") + "\n"
-    + source.moduleText("features/messages/activity.js") + "\n"
-    + source.moduleText("features/messages/items.js") + "\n"
-    + source.moduleText("features/conversation/history-state.js") + "\n"
-    + source.moduleText("features/messages/question-reply.js"),
-    ctx,
-  );
+  const icon = name => makeNode("span", `ui-icon icon-${name}`);
 
-  // 1) 折叠思考/过程汇总行（command-group-summary）不再设置原生 title，仅保留 aria-label
-  const cmdGroup = ctx.renderCommandGroup(
-    [{ id: "r1", type: "reasoning", summary: ["Zero P0/P1 issues flagged in the review"] }],
-    null, () => makeNode("details"), true, null,
-  );
-  assert.equal(cmdGroup.commandGroupState.summary.hasAttribute("title"), false, "过程/思考汇总行不得设置原生 title");
-  assert.match(cmdGroup.commandGroupState.summary.getAttribute("aria-label") || "", /Zero P0\/P1/);
-
-  // 2) 活动耗时摘要行（activity-summary）不再设置重复原生 title
-  const actSummary = makeNode("summary", "activity-summary");
-  const actLabel = makeNode("span");
-  ctx.updateActivitySummary({
-    turn: { id: "turn-1", durationMs: 5000, items: [] }, running: false, showSummary: true,
-    workCount: 2, summary: actSummary, label: actLabel,
-  });
-  assert.equal(actSummary.hasAttribute("title"), false, "活动摘要行不得设置重复原生 title");
-  assert.match(actSummary.getAttribute("aria-label") || "", /用时 5秒/);
-
-  // 3) 任务清单折叠行（turn-plan-title）与历史加载按钮（history-load）不再设置原生 title
-  const planNode = ctx.renderTurnPlan([{ status: "inProgress", step: "排查" }], "turn-1");
-  const planSummary = planNode.children[0];
-  assert.equal(planSummary.hasAttribute("title"), false, "任务清单折叠行不得设置原生 title");
-  assert.match(planSummary.getAttribute("aria-label") || "", /展开或收起任务清单/);
-  const historyBtn = ctx.historyLoadButton("加载更早消息", () => {});
-  assert.equal(historyBtn.hasAttribute("title"), false, "带文字历史加载按钮不得设置重复原生 title");
-  assert.equal(historyBtn.getAttribute("aria-label"), "加载更早消息");
-
-  // 4) 通用工具、思考条目、命令条目与问答重复标题均不再设置原生 title
-  const genericTool = ctx.renderItem({ id: "g1", type: "dynamicToolCall", tool: "read_file", status: "completed" }, null, true, false);
-  assert.equal(genericTool.genericToolView.summary.hasAttribute("title"), false, "通用工具行不得设置原生 title");
-  assert.equal(genericTool.genericToolView.summary.getAttribute("aria-label"), "read_file");
-  const reasoningItem = ctx.renderItem({ id: "r2", type: "reasoning", status: "completed" }, null, true, false);
-  assert.equal(reasoningItem.firstChild.hasAttribute("title"), false, "思考条目行不得设置原生 title");
-  const commandItem = ctx.renderItem({ id: "c1", type: "commandExecution", command: "git status", status: "completed" }, null, true, false);
-  assert.equal(commandItem.firstChild.hasAttribute("title"), false, "命令条目行不得设置原生 title");
-  const userQ = ctx.renderItem({ id: "u1", type: "userMessage" }, null, false, false);
-  assert.equal(userQ.querySelector(".user-reply-question").hasAttribute("title"), false, "用户问答问题标题不得设置重复原生 title");
-  const claudeQ = ctx.renderClaudeQuestionReply([{ header: "确认", question: "是否继续？", answer: "是", images: [] }], null, "claude");
-  assert.equal(claudeQ.querySelector(".user-reply-question").hasAttribute("title"), false, "问答回复问题标题不得设置重复原生 title");
-
-  // 5) 折叠区“显示更多输出”按钮、行内消息编辑器“取消/发送”、历史错误“重试”及终态错误“重试”带文字按钮均不设原生 title，
-  //    纯图标命令复制按钮与压缩 ⓘ 详情按钮及消息底栏图标按钮/时间戳仍保留 title
-  const toolCtx = rawVm.createContext({
-    Set, Map, JSON, String, Number, Object, Array, Date, Math, document,
-    element, button, icon: name => makeNode("span", `ui-icon icon-${name}`),
-    copyText: async () => {},
-    dropStreamPacerKey() {},
-    syncStreamText: (_k, text) => ({ text, streaming: false }),
-    setMarkdown(node, text) { node.textContent = text; },
-    messageImage: () => null,
-    commandText: item => item.command || "echo hi",
-    toolResultParts: () => [{ type: "text", text: "x".repeat(21_000) }],
-    thread: { id: "t-hover", cwd: "/repo", capabilities: { messageEditHistory: false } },
-    resizeEditorInput() {},
-    busy: false, pending: null, connected: true, stopping: false,
-    compactionLocked: () => false, isActiveThread: () => false,
-    threadReadOnly: () => false, threadSentMessageEditAllowed: () => true,
-    selectedModel: "", selectedEffort: "",
-    cancelMessageEdit() {},
-    randomId: () => "id1",
-    historyError: "加载失败",
-    loadHistory: async () => {},
-    selectedId: "t-hover",
-    turns: new Map(),
-    transcriptEvents: new Map(),
-    setRecentHistoryPage() {}, setHistoryCursor() {}, setHistoryInitialized() {},
-    setTranscriptChecking() {}, setHistoryError() {}, renderMessages() {},
-    cancelPendingTranscriptPersist() {},
-    transcriptCache: { remove() {} },
-    removeLiveThreadStore() {},
-    discardPersistentThreadDisplay() {},
-    privateInputScope: () => "local",
-    session: { device: { id: "d1" } },
-    historyLoadVisibleItems: false, setHistoryLoadVisibleItems() {},
-    historyLoadFrame: null, setHistoryLoadFrame() {},
-    requestAnimationFrame: fn => { fn(); return 1; },
-    $: () => null,
-    historyInitialized: true, transcriptChecking: false, historyLoading: false,
-    historyAutoFailed: false, pageLeaving: false,
-  });
-  wiredVm.runInContext(
-    source.moduleText("ui/button.js") + "\n"
-    + source.moduleText("features/messages/tool-output.js") + "\n"
-    + source.moduleText("features/messages/message-edit.js") + "\n"
-    + source.moduleText("features/messages/edited-files.js") + "\n"
-    + source.moduleText("features/conversation/history.js"),
-    toolCtx,
-  );
-  const longText = "a".repeat(21_000);
-  for (const [kind, item] of [
-    ["genericTool", { id: "t1", type: "dynamicToolCall", tool: "read", status: "completed" }],
-    ["reasoning", { id: "t2", type: "reasoning", content: [longText] }],
-    ["commandExecution", { id: "t3", type: "commandExecution", command: "cat big.log", output: longText }],
-    ["fileChange", { id: "t4", type: "fileChange", changes: [{ path: "a.js", diff: longText }] }],
-  ]) {
-    const details = makeNode("details");
-    details.open = true;
-    toolCtx.renderToolOutput(details, item);
-    const body = details.querySelector(".tool-body");
-    const moreBtn = body.children.find(n => n.tagName === "BUTTON" && n.textContent === "显示更多输出");
-    assert.ok(moreBtn, `${kind} 超长输出应渲染“显示更多输出”按钮`);
-    assert.equal(moreBtn.hasAttribute("title"), false, `${kind} “显示更多输出”按钮不得设置原生 title`);
-    assert.equal(moreBtn.getAttribute("aria-label"), "显示更多输出");
-    if (kind === "commandExecution") {
-      const copyBtn = body.querySelector(".command-shell-copy");
-      assert.equal(copyBtn.title, "复制完整命令输出", "命令纯图标复制按钮须保留 title");
-    }
-  }
-  toolCtx.setEditingMessage({ threadId: "t-hover", turnId: "turn1", messageId: "m1", text: "旧内容", form: null });
-  const editorForm = toolCtx.messageEditor();
-  const cancelBtn = editorForm.querySelector(".message-editor-cancel");
-  const sendBtn = editorForm.querySelector(".message-editor-send");
-  assert.equal(cancelBtn.hasAttribute("title"), false, "行内编辑器“取消”按钮不得设置原生 title");
-  assert.equal(cancelBtn.getAttribute("aria-label"), "取消编辑消息");
-  assert.equal(sendBtn.hasAttribute("title"), false, "行内编辑器“发送”按钮不得设置原生 title");
-  const placeholderNode = toolCtx.historyPlaceholder();
-  const historyRetryBtn = placeholderNode.children.find(n => n.tagName === "BUTTON");
-  assert.equal(historyRetryBtn.hasAttribute("title"), false, "历史错误区带文字“重试”按钮不得设置原生 title");
-  assert.equal(historyRetryBtn.getAttribute("aria-label"), "重试加载最新消息");
-
-  // 终态报错带文字“重试”按钮（turn-error.js）同样不设原生 title，仅保留 aria-label
-  const origDocument = globalThis.document;
-  globalThis.document = document;
-  try {
-    const turnErrNode = renderTurnErrorNotice(
-      { code: "rate_limit", message: "请求过于频繁", retryable: true },
-      { canRetry: true, retrying: false, onRetry() {} },
-    );
-    const retryBtn = turnErrNode.querySelector(".turn-error-retry-inline");
-    assert.equal(retryBtn.hasAttribute("title"), false, "终态报错带文字“重试”按钮不得设置原生 title");
-    assert.equal(retryBtn.getAttribute("aria-label"), "重试");
-  } finally {
-    globalThis.document = origDocument;
-  }
-
-  // 6) 已编辑文件卡片（edited-files.js）：文件行保留完整路径 summary.title，带文字“再显示/收起”按钮展开前后均无 title
-  const editedCard = toolCtx.renderEditedFiles(
+  // 1-4) 真实加载 activity-state / activity / items / history-state / question-reply / elicitation-form
+  await withHarnessMocks(
     {
-      items: [{
-        type: "fileChange",
-        changes: [
-          { path: "/repo/src/a.js", kind: "update", diff: "+1" },
-          { path: "/repo/src/b.js", kind: "update", diff: "+1" },
-          { path: "/repo/src/c.js", kind: "update", diff: "+1" },
-          { path: "/repo/src/d.js", kind: "update", diff: "+1" },
-        ],
-      }],
+      "attachments.js": { bindMessageVideos: noop, renderMessageFileAttachment: () => null, videoPreviewMarkup: () => "" },
+      "channels.js": { prepareRemoteTunnelAccess: noop },
+      "format.js": { formatDurationMs: () => "5秒" },
+      "markdown.js": { stripGoalSentinelForDisplay: v => v },
+      "ui/dom.js": { $: () => null, button, element },
+      "ui/icons.js": { icon },
+      "ui/notice.js": { notice: noop },
+      "ui/scroll-follow.js": {
+        initTrackedScroll: noop, isElementLayoutVisible: () => true, markTrackedScrollHidden: noop,
+        markTrackedScrollersHiddenIn: noop, restoreTrackedScrollPosition: noop, restoreTrackedScrollersIn: noop,
+        setTrackedScrollFollow: noop, setTrackedScrollRestoring: noop,
+      },
+      "core/actions.js": { messageEditor: () => null, scheduleMessages: noop },
+      "core/pane-registry.js": {
+        getMainConversationPane: () => null,
+        readMainSessionState: () => ({ selectedId: "t-hover", thread: { id: "t-hover", cwd: "/repo", requests: [] }, turns: new Map() }),
+      },
+      "core/state.js": { pageLeaving: false, session: { id: "s1" } },
+      "features/composer/file-mentions.js": { isMentionOwnedByInlineFileMentions: () => false },
+      "features/conversation/compaction.js": { compactionLocked: () => false },
+      "features/conversation/history.js": { scheduleHistoryLoad: noop },
+      "features/conversation/stream-pacer.js": { dropStreamPacerKey: noop, syncStreamText: noop },
+      "features/conversation/transcript-events.js": { transcriptEventTypes: new Set() },
+      "features/conversation/turn-error.js": { appendLinkedText: noop, renderActivityErrorItem: () => makeNode("div") },
+      "features/messages/item-presentation.js": {
+        genericToolPresentation: item => ({ icon: "tools", description: item.tool || "工具", explore: false }),
+        reasoningPreviewText: item => item?.summary?.[0] || "Zero P0/P1 issues flagged...",
+        reconcileChildren(parent, children) { parent.replaceChildren(...children); },
+        renderTranscriptEvent: () => makeNode("div"),
+      },
+      "features/messages/media.js": {
+        messageImage: () => null,
+        renderImageViewGroup: () => makeNode("details"),
+        renderImageViewItem: () => makeNode("details"),
+        setMarkdown(node, text) { node.textContent = text; },
+      },
+      "features/messages/message-edit.js": { editingMessage: null },
+      "features/messages/subagents.js": { isSubagentItem: () => false, renderSubagentItem: () => makeNode("div") },
+      "features/messages/tool-info.js": {
+        commandText: item => item?.command || "git status",
+        renderSkillReadItem: () => makeNode("div"),
+        skillReadInfo: () => null,
+      },
+      "features/messages/tool-output.js": { renderToolOutput: noop },
+      "features/messages/user-content.js": {
+        textContent: item => item?.text || "",
+        userDisplayContent: () => ({ text: "", questionReplies: [{ question: "是否继续？", answer: "继续" }] }),
+        userMessageSkillOptions: () => ({}),
+      },
+      "features/quotes/render.js": { renderMessageQuotesBar: () => null },
+      "features/session/capabilities.js": { isActiveThread: () => false, privateInputScope: () => "local" },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
     },
-    null,
+    async loader => {
+      const [activityStateMod, activityMod, itemsMod, historyStateMod, questionReplyMod] = await Promise.all([
+        loader.importModule("features/messages/activity-state.js"),
+        loader.importModule("features/messages/activity.js"),
+        loader.importModule("features/messages/items.js"),
+        loader.importModule("features/conversation/history-state.js"),
+        loader.importModule("features/messages/question-reply.js"),
+      ]);
+
+      // 1) 折叠思考/过程汇总行（command-group-summary）不再设置原生 title，仅保留 aria-label
+      const rItem = { id: "r1", type: "reasoning", summary: ["Zero P0/P1 issues flagged in the review"] };
+      const actNode = activityMod.renderActivity(
+        { id: "turn-cmd", items: [rItem] }, [rItem], true, false, () => makeNode("details"), false, null
+      );
+      const cmdGroup = actNode.querySelector(".activity-body").firstChild;
+      assert.equal(cmdGroup.commandGroupState.summary.hasAttribute("title"), false, "过程/思考汇总行不得设置原生 title");
+      assert.match(cmdGroup.commandGroupState.summary.getAttribute("aria-label") || "", /Zero P0\/P1/);
+
+      // 2) 活动耗时摘要行（activity-summary）不再设置重复原生 title
+      const actSummary = makeNode("summary", "activity-summary");
+      const actLabel = makeNode("span");
+      activityStateMod.updateActivitySummary({
+        turn: { id: "turn-1", durationMs: 5000, items: [] }, running: false, showSummary: true,
+        workCount: 2, summary: actSummary, label: actLabel,
+      });
+      assert.equal(actSummary.hasAttribute("title"), false, "活动摘要行不得设置重复原生 title");
+      assert.match(actSummary.getAttribute("aria-label") || "", /用时 5秒/);
+
+      // 3) 任务清单折叠行（turn-plan-title）与历史加载按钮（history-load）不再设置原生 title
+      const planNode = historyStateMod.renderTurnPlan([{ status: "inProgress", step: "排查" }], "turn-1");
+      const planSummary = planNode.children[0];
+      assert.equal(planSummary.hasAttribute("title"), false, "任务清单折叠行不得设置原生 title");
+      assert.match(planSummary.getAttribute("aria-label") || "", /展开或收起任务清单/);
+      const historyBtn = historyStateMod.historyLoadButton("加载更早消息", noop);
+      assert.equal(historyBtn.hasAttribute("title"), false, "带文字历史加载按钮不得设置重复原生 title");
+      assert.equal(historyBtn.getAttribute("aria-label"), "加载更早消息");
+
+      // 4) 通用工具、思考条目、命令条目与问答重复标题均不再设置原生 title
+      const genericTool = itemsMod.renderItem({ id: "g1", type: "dynamicToolCall", tool: "read_file", status: "completed" }, null, true, false);
+      assert.equal(genericTool.genericToolView.summary.hasAttribute("title"), false, "通用工具行不得设置原生 title");
+      assert.equal(genericTool.genericToolView.summary.getAttribute("aria-label"), "read_file");
+      const reasoningItem = itemsMod.renderItem({ id: "r2", type: "reasoning", status: "completed" }, null, true, false);
+      assert.equal(reasoningItem.firstChild.hasAttribute("title"), false, "思考条目行不得设置原生 title");
+      const commandItem = itemsMod.renderItem({ id: "c1", type: "commandExecution", command: "git status", status: "completed" }, null, true, false);
+      assert.equal(commandItem.firstChild.hasAttribute("title"), false, "命令条目行不得设置原生 title");
+      const userQ = itemsMod.renderItem({ id: "u1", type: "userMessage" }, null, false, false);
+      assert.equal(userQ.querySelector(".user-reply-question").hasAttribute("title"), false, "用户问答问题标题不得设置重复原生 title");
+      const claudeQ = questionReplyMod.renderClaudeQuestionReply([{ header: "确认", question: "是否继续？", answer: "是", images: [] }], null, "claude");
+      assert.equal(claudeQ.querySelector(".user-reply-question").hasAttribute("title"), false, "问答回复问题标题不得设置重复原生 title");
+    },
+    { globals: { document: fakeDoc, HTMLDetailsElement: function HTMLDetailsElement() {} } }
   );
-  const firstFileSummary = editedCard.querySelector(".edited-files-summary");
-  assert.equal(firstFileSummary.title, "src/a.js", "已编辑文件行须继续保留路径悬停提示");
-  const editedMore = editedCard.querySelector(".edited-files-more");
-  assert.equal(editedMore.hasAttribute("title"), false, "已编辑文件“再显示 N 个文件”按钮不得设置原生 title");
-  assert.equal(editedMore.getAttribute("aria-label"), "再显示 1 个文件");
-  // 切换展开 -> 收起态仍不得重新挂上 title
-  editedMore._clickAction?.();
-  assert.equal(editedMore.hasAttribute("title"), false, "切换展开态后按钮仍不得设置原生 title");
+
+  // 5-6) 折叠区“显示更多输出”、行内消息编辑器“取消/发送”、历史错误“重试”及已编辑文件卡片（原生 ESM 加载真实模块）
+  await withHarnessMocks(
+    {
+      "background-tasks.js": { preserveBackgroundTaskSnapshot: v => v },
+      "platform.js": { isAndroidContainer: () => false },
+      "ui/clipboard.js": { copyText: asyncNoop },
+      "ui/dom.js": { $: () => null, button, element },
+      "ui/icons.js": { icon },
+      "ui/notice.js": { notice: noop },
+      "ui/scroll-follow.js": { initTrackedScroll: noop, restoreTrackedScrollPosition: noop, withTrackedScrollUpdate: (_el, fn) => fn() },
+      "core/actions.js": {
+        closeComposerMenus: noop, loadSidebar: asyncNoop, mutate: asyncNoop, reloadThread: asyncNoop,
+        renderApprovals: noop, renderMessages: noop, renderSidebar: noop, resolvePending: asyncNoop,
+        scheduleMessages: noop, selectThread: asyncNoop, updateComposer: noop,
+      },
+      "core/pane-registry.js": {
+        getMainConversationPane: () => ({ loadHistory: asyncNoop }),
+        getMainPaneComposer: () => null,
+        getMainPaneRef: () => null,
+        readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
+        readMainSessionState: () => ({
+          selectedId: "t-hover",
+          thread: { id: "t-hover", cwd: "/repo", capabilities: { messageEditHistory: false } },
+          turns: new Map(),
+          historyError: "加载失败",
+          historyInitialized: true,
+          transcriptChecking: false,
+          historyLoading: false,
+          historyAutoFailed: false,
+        }),
+      },
+      "core/state.js": { busy: false, connected: true, pageLeaving: false, session: { device: { id: "d1" } }, sidebar: null, stopping: false },
+      "core/stores.js": { readCache: { remove: asyncNoop }, transcriptCache: { remove: noop } },
+      "core/util.js": { randomId: () => "id1" },
+      "features/api.js": { api: async () => ({}) },
+      "features/composer/composer-rules.js": {
+        isAppleTouchShortcutPlatform: () => false, isTouchOnlyShortcutEnvironment: () => false,
+        normalizeSendShortcut: v => v, resolveSendShortcutAction: () => null,
+      },
+      "features/composer/draft-restore.js": { recoverFailedInput: asyncNoop },
+      "features/composer/drafts.js": { rememberDraft: noop },
+      "features/composer/file-mentions.js": { isMentionOwnedByInlineFileMentions: () => false },
+      "features/composer/metrics.js": { updateContextUsage: noop },
+      "features/composer/model-catalog.js": { reconcileRemoteFastPreference: v => v },
+      "features/composer/model-choice.js": { currentModelId: () => "" },
+      "features/composer/prompt-editor.js": { focusPromptEditor: noop, promptPlainText: () => "", resizeEditorInput: noop, writePromptContent: noop },
+      "features/composer/scheduled-message.js": { reloadScheduledMessages: asyncNoop },
+      "features/composer/send-state.js": { sending: false },
+      "features/conversation/compaction.js": { compactionLocked: () => false },
+      "features/conversation/event-sync.js": {
+        pendingOpenReadVersion: null, pendingPassiveReadThreadId: null, scheduleReload: noop,
+        setPendingOpenReadVersion: noop, setPendingPassiveReadThreadId: noop,
+      },
+      "features/conversation/history-state.js": {
+        claudeHistoryCursor: () => null, clearThreadInlineError: noop, completedItem: () => false,
+        currentClaudeHistoryOrder: () => [], mergeLiveText: (_s, l) => l,
+        normalizeDisplayedTurnItems: v => v, orderClaudeHistoryTurns: v => v, setRecentHistoryPage: noop,
+      },
+      "features/conversation/live-store.js": { preserveUnchangedHistoryItems: (_p, items) => items, removeLiveThreadStore: noop },
+      "features/conversation/pending-state.js": { acceptedSendItem: () => null, pending: null, reportMutationError: noop },
+      "features/conversation/receipt-context.js": { beginReceiptActivity: () => noop, captureReceiptOwner: v => v, receiptActivityForThread: () => null },
+      "features/conversation/receipt-registry.js": { receiptForPayload: () => null },
+      "features/conversation/selection-state.js": { syncThreadHash: noop },
+      "features/conversation/stream-pacer.js": { dropStreamPacerKey: noop, syncStreamText: (_k, text) => ({ text, streaming: false }) },
+      "features/conversation/transcript-events.js": {
+        enrichTurnTranscriptEvents: v => v, mergeItemProjection: (p, n) => ({ ...p, ...n }),
+        mergeRemoteImageProjection: (_p, _s, i) => i, mergeTranscriptEvents: noop, refreshTranscriptEvents: noop,
+      },
+      "features/conversation/transcript.js": { cancelPendingTranscriptPersist: noop, rememberTranscript: noop, resetMessages: noop },
+      "features/goal/state.js": { antigravityUnsupportedGoalControl: () => "" },
+      "features/messages/media.js": { messageImage: () => null, setMarkdown(node, text) { node.textContent = text; } },
+      "features/messages/tool-info.js": {
+        commandText: item => item.command || "echo hi",
+        toolResultParts: () => [{ type: "text", text: "x".repeat(21_000) }],
+      },
+      "features/messages/user-content.js": { markVisibleThreadRead: asyncNoop, messageCopyText: () => "", messageEditText: () => "", textContent: () => "" },
+      "features/queue/queue.js": { reconcileQueuedEditRecovery: noop },
+      "features/queue/sent-display.js": {
+        clearSentMessageDisplays: noop, confirmSendDisplay: noop,
+        reconcileConfirmedInputOrder: noop, reconcileSentMessageDisplays: noop,
+      },
+      "features/queue/state.js": {
+        editingQueuedMessage: null, getPaneEditingQueuedMessage: () => null, pendingSteer: null,
+        queuedActionBusy: new Set(), setPendingSteer: noop, syncEditableMessageMetadata: noop,
+      },
+      "features/quotes/model.js": {
+        extractEditableQuotesFromItem: () => [], isGoalSlashPrompt: () => false,
+        isMentionOwnedByWorkspaceQuotes: () => false, reconcileInlineQuotesForPlainEdit: () => [],
+        serializeQuotesPayload: () => [], splitQuotesByPlacement: () => ({ inline: [], bar: [] }),
+      },
+      "features/quotes/render.js": { closeQuotePreviewPopover: noop, renderComposerQuotesBar: () => null },
+      "features/session/action-capabilities.js": { threadSentMessageEditAllowed: () => true },
+      "features/session/capabilities.js": {
+        antigravityThreadId: () => false, claudeThreadId: () => false, isActiveThread: () => false,
+        normalizeRelatedView: v => v, privateInputScope: () => "local", threadReadOnly: () => false,
+      },
+      "features/session/connection-state.js": { recoveryErrorSilenceDepth: 0, refreshTimer: null, setRefreshTimer: noop },
+      "features/session/instances.js": { threadLocation: () => "" },
+      "features/session/related-state.js": { relatedSessionView: null, relatedThreadViews: new Map(), setRelatedSessionView: noop },
+      "features/session/related.js": {
+        applyRelatedThreadMetadata: noop, clearMissingThreadSelection: asyncNoop,
+        isMissingThreadError: () => false, sideThreadExpired: () => false,
+      },
+      "features/session/thread-cache.js": {
+        currentThreadDisplay: () => null, discardPersistentThreadDisplay: noop, readScope: null,
+        threadDisplayKey: id => id, threadDisplays: new Map(), threadEphemeralState: () => false,
+      },
+      "features/session/thread-display.js": { rememberThreadDisplay: noop },
+      "features/settings/shared-state.js": { sharedSettingsState: { ready: false, settings: {} } },
+      "features/shell-state.js": { sessionMenu: null, sessionTools: null },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false },
+    },
+    async loader => {
+      const [toolOutputMod, messageEditMod, editedFilesMod, historyMod] = await Promise.all([
+        loader.importModule("features/messages/tool-output.js"),
+        loader.importModule("features/messages/message-edit.js"),
+        loader.importModule("features/messages/edited-files.js"),
+        loader.importModule("features/conversation/history.js"),
+      ]);
+
+      const longText = "a".repeat(21_000);
+      for (const [kind, item] of [
+        ["genericTool", { id: "t1", type: "dynamicToolCall", tool: "read", status: "completed" }],
+        ["reasoning", { id: "t2", type: "reasoning", content: [longText] }],
+        ["commandExecution", { id: "t3", type: "commandExecution", command: "cat big.log", output: longText }],
+        ["fileChange", { id: "t4", type: "fileChange", changes: [{ path: "a.js", diff: longText }] }],
+      ]) {
+        const details = makeNode("details");
+        details.open = true;
+        toolOutputMod.renderToolOutput(details, item);
+        const body = details.querySelector(".tool-body");
+        const moreBtn = body.children.find(n => n.tagName === "BUTTON" && n.textContent === "显示更多输出");
+        assert.ok(moreBtn, `${kind} 超长输出应渲染“显示更多输出”按钮`);
+        assert.equal(moreBtn.hasAttribute("title"), false, `${kind} “显示更多输出”按钮不得设置原生 title`);
+        assert.equal(moreBtn.getAttribute("aria-label"), "显示更多输出");
+        if (kind === "commandExecution") {
+          const copyBtn = body.querySelector(".command-shell-copy");
+          assert.equal(copyBtn.title, "复制完整命令输出", "命令纯图标复制按钮须保留 title");
+        }
+      }
+      messageEditMod.setEditingMessage({ threadId: "t-hover", turnId: "turn1", messageId: "m1", text: "旧内容", form: null });
+      const editorForm = messageEditMod.messageEditor();
+      const cancelBtn = editorForm.querySelector(".message-editor-cancel");
+      const sendBtn = editorForm.querySelector(".message-editor-send");
+      assert.equal(cancelBtn.hasAttribute("title"), false, "行内编辑器“取消”按钮不得设置原生 title");
+      assert.equal(cancelBtn.getAttribute("aria-label"), "取消编辑消息");
+      assert.equal(sendBtn.hasAttribute("title"), false, "行内编辑器“发送”按钮不得设置原生 title");
+      const placeholderNode = historyMod.historyPlaceholder();
+      const historyRetryBtn = placeholderNode.children.find(n => n.tagName === "BUTTON");
+      assert.equal(historyRetryBtn.hasAttribute("title"), false, "历史错误区带文字“重试”按钮不得设置原生 title");
+      assert.equal(historyRetryBtn.getAttribute("aria-label"), "重试加载最新消息");
+
+      // 终态报错带文字“重试”按钮（turn-error.js）同样不设原生 title，仅保留 aria-label
+      const turnErrNode = renderTurnErrorNotice(
+        { code: "rate_limit", message: "请求过于频繁", retryable: true },
+        { canRetry: true, retrying: false, onRetry: noop },
+      );
+      const retryBtn = turnErrNode.querySelector(".turn-error-retry-inline");
+      assert.equal(retryBtn.hasAttribute("title"), false, "终态报错带文字“重试”按钮不得设置原生 title");
+      assert.equal(retryBtn.getAttribute("aria-label"), "重试");
+
+      // 6) 已编辑文件卡片（edited-files.js）：文件行保留完整路径 summary.title，带文字“再显示/收起”按钮展开前后均无 title
+      const editedCard = editedFilesMod.renderEditedFiles(
+        {
+          items: [{
+            type: "fileChange",
+            changes: [
+              { path: "/repo/src/a.js", kind: "update", diff: "+1" },
+              { path: "/repo/src/b.js", kind: "update", diff: "+1" },
+              { path: "/repo/src/c.js", kind: "update", diff: "+1" },
+              { path: "/repo/src/d.js", kind: "update", diff: "+1" },
+            ],
+          }],
+        },
+        null,
+      );
+      const firstFileSummary = editedCard.querySelector(".edited-files-summary");
+      assert.equal(firstFileSummary.title, "src/a.js", "已编辑文件行须继续保留路径悬停提示");
+      const editedMore = editedCard.querySelector(".edited-files-more");
+      assert.equal(editedMore.hasAttribute("title"), false, "已编辑文件“再显示 N 个文件”按钮不得设置原生 title");
+      assert.equal(editedMore.getAttribute("aria-label"), "再显示 1 个文件");
+      // 切换展开 -> 收起态仍不得重新挂上 title
+      editedMore._clickAction?.();
+      assert.equal(editedMore.hasAttribute("title"), false, "切换展开态后按钮仍不得设置原生 title");
+    },
+    { globals: { document: fakeDoc, requestAnimationFrame: fn => { fn(); return 1; } } }
+  );
 
   // 7) 视频卡片（经 bindMessageVideos 注入 aria-label，不依赖被 DOMPurify 剥离的内联 aria-label）与正文文件附件胶囊
   const attachments = await import("../../assets/harness/attachments.js");
@@ -1412,6 +1583,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   const nameEl = makeNode("span", "message-video-name", "demo.mp4");
   boundVideoBtn.append(posterEl, nameEl);
   const origLocation = globalThis.location;
+  const origDocument = globalThis.document;
   globalThis.location = { origin: "http://127.0.0.1:45223", href: "http://127.0.0.1:45223/" };
   try {
     attachments.bindMessageVideos({ querySelectorAll: () => [boundVideoBtn] });
@@ -1442,7 +1614,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   assert.equal(sheet.hasDeclaration(".message-video-preview", "--video-preview-max", "120px", { media: "max-width: 760px" }), true,
     "手机端正文视频卡片封面宽高上限应与正文图片一致收紧至 120px");
 
-  globalThis.document = document;
+  globalThis.document = fakeDoc;
   try {
     const fileChip = attachments.renderMessageFileAttachment({ type: "mention", kind: "file", name: "README.md" });
     assert.equal(fileChip.hasAttribute("title"), false, "正文文件附件胶囊不得设置重复原生 title");
@@ -1454,56 +1626,90 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     globalThis.document = origDocument;
   }
 
-  // 8) 正文图片链接、正文 Skill 胶囊、已查看图像卡片与预览视口边界
-  const mediaCtx = rawVm.createContext({
-    Set, Map, JSON, String, Number, Object, Array, Date, Math, document,
-    element, button, icon: name => makeNode("span", `ui-icon icon-${name}`),
-    bindMessageVideos() {}, loadAttachmentThumbnail() {}, retryOriginalImage: () => false,
-    safeInlineImageSource: v => (typeof v === "string" && v.startsWith("data:image/")) ? v : null,
-    prepareRemoteTunnelAccess() {},
-    desktopImagePattern: /^\/api\/desktop\/input-files\/[A-Za-z0-9_-]+$/,
-    bindLocalFileReferences() {}, markdown: t => t, markdownBlocks: null,
-    prepareMessageImage() {}, settleMessageImage() {}, stabilizeStreamingMarkdown: t => t,
-    withStableMessageLayout: fn => fn(), copyText: async () => {},
-    $: (sel, root) => root?.querySelector?.(sel) || null,
-    bindImageContextMenu() {}, renderMessages() {}, turns: new Map(), api: async () => ({}),
-    skillToken(skill) {
-      const s = makeNode("span", "inline-skill", skill.displayName || skill.name);
-      s.title = skill.displayName || skill.name;
-      s.dataset.skillPath = skill.path;
-      s.setAttribute("aria-label", `Skill：${skill.displayName || skill.name}`);
-      return s;
+  // 8) 正文图片链接、正文 Skill 胶囊、已查看图像卡片与预览视口边界（原生 ESM 加载真实 features/messages/media.js）
+  await withHarnessMocks(
+    {
+      "attachments.js": {
+        bindMessageVideos: noop, loadAttachmentThumbnail: noop, retryOriginalImage: () => false,
+        safeInlineImageSource: v => (typeof v === "string" && v.startsWith("data:image/")) ? v : null,
+      },
+      "channels.js": { prepareRemoteTunnelAccess: noop },
+      "local-inputs.js": { desktopImagePattern: /^\/api\/desktop\/input-files\/[A-Za-z0-9_-]+$/ },
+      "markdown.js": {
+        bindLocalFileReferences: noop, isMarkdownRendererReady: () => true, markdown: t => t, markdownBlocks: null,
+        prepareMessageImage: noop, settleMessageImage: noop, settlePendingFileReference: noop,
+        stabilizeStreamingMarkdown: t => t, withStableMessageLayout: fn => fn(),
+      },
+      "ui/clipboard.js": { copyText: asyncNoop },
+      "ui/dom.js": { $: (sel, root) => root?.querySelector?.(sel) || null, element },
+      "ui/icons.js": { icon },
+      "ui/media-menu.js": { bindImageContextMenu: noop },
+      "ui/notice.js": { notice: noop },
+      "core/actions.js": { renderMessages: noop },
+      "core/pane-registry.js": {
+        conversationPaneFromNode: () => null, getMainConversationPane: () => null,
+        notifySidePanesMarkdownRefresh: noop,
+        readMainSessionState: () => ({ followMessages: true, renderedItems: new Map(), turns: new Map() }),
+      },
+      "features/api.js": { api: async () => ({}) },
+      "features/composer/composer-rules.js": { normalizeSkillFilePath: p => p },
+      "features/composer/file-mentions.js": { computeFileMentionDisplayMap: () => new Map() },
+      "features/composer/prompt-editor.js": {
+        skillToken(skill) {
+          const s = makeNode("span", "inline-skill", skill.displayName || skill.name);
+          s.title = skill.displayName || skill.name;
+          s.dataset.skillPath = skill.path;
+          s.setAttribute("aria-label", `Skill：${skill.displayName || skill.name}`);
+          return s;
+        },
+      },
+      "features/composer/skill-catalog.js": { skillRenderVersion: 0 },
+      "features/conversation/history-state.js": { updateScrollControl: noop },
+      "features/conversation/history.js": { scheduleHistoryLoad: noop },
+      "features/conversation/stream-pacer.js": { prefersReducedMotion: () => true },
+      "features/conversation/transcript-events.js": { mergeRemoteImageProjection: noop },
+      "features/conversation/transcript.js": { rememberTranscript: noop },
+      "features/local-files.js": { localFileReferenceActions: () => ({}) },
+      "features/quotes/model.js": { quoteIconName: () => "quote", quotePreviewText: () => "" },
+      "features/quotes/render.js": { locateQuoteTarget: asyncNoop },
+      "features/messages/item-presentation.js": { reconcileChildren(parent, children) { parent.replaceChildren(...children); } },
+      "features/messages/media-state.js": {
+        assetMediaReadVersion: () => 1, currentMessageImageOwner: () => true, itemMediaReadVersion: () => 1,
+        markdownRenderVersion: 1, messageImageOwner: () => null, messageImageReadSequence: 1,
+        messageImageRefreshes: new Map(), openImagePreview: noop, remoteImagesMediaVersion: () => 1,
+        scheduleMermaidBlocks: noop, setMarkdownRenderVersion: noop, setMessageImageReadSequence: noop,
+      },
+      "features/shell-state.js": { composerScroll: null, messagesWidthAnchor: null, sessionTools: null },
     },
-    followMessages: true, renderedItems: new Map(), setHistoryScrollTop() {}, updateScrollControl() {},
-    scheduleHistoryLoad() {}, prefersReducedMotion: () => true, mergeRemoteImageProjection() {},
-    localFileReferenceActions: () => ({}),
-    assetMediaReadVersion: () => 1, currentMessageImageOwner: () => true,
-    messageImageOwner: () => null, openImagePreview() {}, refreshMessageImageAsset: async () => null,
-    renderMermaidBlocks() {}, scheduleMermaidRenders() {}, sessionTools: null,
-    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
-  });
-  wiredVm.runInContext(source.moduleText("features/messages/media.js"), mediaCtx);
-  const remoteImgLink = mediaCtx.messageImage({ url: "/api/images/12345678901234567890" }, "架构图", undefined, null);
-  assert.equal(remoteImgLink.hasAttribute("title"), false, "远程图片链接不得设置原生 title");
-  assert.equal(remoteImgLink.getAttribute("aria-label"), "预览图片：架构图");
-  const desktopImgLink = mediaCtx.messageImage(null, "本地截图", "/api/desktop/input-files/abc123", null);
-  assert.equal(desktopImgLink.hasAttribute("title"), false, "本机暂存图片链接不得设置原生 title");
-  assert.equal(desktopImgLink.getAttribute("aria-label"), "预览图片：本地截图");
-  // bindMarkdownSubtree：先读取 reference.title 传给 skillToken，再清除正文 .message-skill 的原生 title
-  let replacedSkill = null;
-  const skillRef = makeNode("span", "message-skill-reference", "my-skill");
-  skillRef.title = "/home/user/.skills/my-skill";
-  skillRef.replaceWith = next => { replacedSkill = next; };
-  mediaCtx.bindMarkdownSubtree({
-    querySelectorAll: sel => sel === ".message-skill-reference" ? [skillRef] : [],
-  }, 1);
-  assert.equal(replacedSkill.dataset.skillPath, "/home/user/.skills/my-skill", "正文 Skill 须先读取原 reference.title 路径");
-  assert.equal(replacedSkill.hasAttribute("title"), false, "正文 .message-skill 胶囊不得保留原生 title");
-  assert.equal(replacedSkill.getAttribute("aria-label"), "Skill：my-skill");
-  // 已查看图像卡片行保留原路径 row.title
-  const imgViewNode = mediaCtx.renderImageViewGroup([{ id: "iv1", path: "docs/arch.png", status: "completed" }], null);
-  const imgViewRow = imgViewNode.querySelector(".image-view-entry");
-  assert.equal(imgViewRow.title, "docs/arch.png", "已查看图像卡片行须继续保留路径悬停提示");
+    async loader => {
+      const mediaMod = await loader.importModule("features/messages/media.js");
+      const remoteImgLink = mediaMod.messageImage({ url: "/api/images/12345678901234567890" }, "架构图", undefined, null);
+      assert.equal(remoteImgLink.hasAttribute("title"), false, "远程图片链接不得设置原生 title");
+      assert.equal(remoteImgLink.getAttribute("aria-label"), "预览图片：架构图");
+      const desktopImgLink = mediaMod.messageImage(null, "本地截图", "/api/desktop/input-files/abc123", null);
+      assert.equal(desktopImgLink.hasAttribute("title"), false, "本机暂存图片链接不得设置原生 title");
+      assert.equal(desktopImgLink.getAttribute("aria-label"), "预览图片：本地截图");
+      // 经真实 setMarkdown -> bindMarkdownSubtree：先读取 reference.title 传给 skillToken，再清除正文 .message-skill 的原生 title
+      let replacedSkill = null;
+      const skillRef = makeNode("span", "message-skill-reference", "my-skill");
+      skillRef.title = "/home/user/.skills/my-skill";
+      skillRef.replaceWith = next => { replacedSkill = next; };
+      const mdContainer = {
+        innerHTML: "",
+        querySelector: () => null,
+        querySelectorAll: sel => sel === ".message-skill-reference" ? [skillRef] : [],
+      };
+      mediaMod.setMarkdown(mdContainer, "my-skill", []);
+      assert.equal(replacedSkill.dataset.skillPath, "/home/user/.skills/my-skill", "正文 Skill 须先读取原 reference.title 路径");
+      assert.equal(replacedSkill.hasAttribute("title"), false, "正文 .message-skill 胶囊不得保留原生 title");
+      assert.equal(replacedSkill.getAttribute("aria-label"), "Skill：my-skill");
+      // 已查看图像卡片行保留原路径 row.title
+      const imgViewNode = mediaMod.renderImageViewGroup([{ id: "iv1", path: "docs/arch.png", status: "completed" }], null);
+      const imgViewRow = imgViewNode.querySelector(".image-view-entry");
+      assert.equal(imgViewRow.title, "docs/arch.png", "已查看图像卡片行须继续保留路径悬停提示");
+    },
+    { globals: { document: fakeDoc } }
+  );
   // 预览弹窗与独立文件预览窗视口不再设置 viewport.title（保留 aria-label）
   const [mediaStateJs, workspacePreviewJs, historyViewJs] = await Promise.all([
     readFile(new URL("../../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
@@ -1521,7 +1727,7 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   assert.match(mdRenderer.markdown("参见 [渲染器](assets/harness/markdown-renderer.js)"), /title="assets\/harness\/markdown-renderer\.js"/,
     "正文文件引用链接须继续保留原路径悬停提示");
   const actionRoot = makeNode("article", "message agent-message");
-  actionRoot.ownerDocument = document;
+  actionRoot.ownerDocument = fakeDoc;
   renderMessageActions(
     actionRoot,
     { id: "m1", type: "agentMessage", text: "ok", status: "completed", messageMetadata: { sentAtMs: 1700000000000 } },
@@ -1639,7 +1845,6 @@ test("消息操作栏图标间与图标到日期可见净距视觉对齐、断�
 
 
 test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、同项思考直通、终态零延迟与柔和淡换", async () => {
-  const source = await loadHarnessAppSource();
   const sheet = loadHarnessCss();
   const iconsJs = await readFile(new URL("../../assets/harness/ui/icons.js", import.meta.url), "utf8");
 
@@ -1675,11 +1880,16 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
   assert.equal(sheet.hasDeclaration(".command-group-title.is-entering", "animation", "none", reducedMotionMedia), true);
   assert.equal(sheet.hasDeclaration(".command-group-title.is-exiting", "animation", "none", reducedMotionMedia), true);
 
-  // 2) 运行时虚拟时钟测试：验证渐缓状态机全部边界
+  // 2) 运行时虚拟时钟测试：原生 ESM 真实加载 activity-state.js + activity.js，验证渐缓状态机全部边界
   let now = 1000;
   let nextTimerId = 1;
   const timers = new Map();
   let reducedMotion = false;
+  const RealDate = globalThis.Date;
+  class FakeDate extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  }
 
   const scheduleTimer = (fn, delay = 0) => {
     const id = nextTimerId++;
@@ -1761,6 +1971,7 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
         if (idx >= 0) this.parentElement.children.splice(idx, 1);
         this.parentElement = null;
       },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
       querySelectorAll(sel) {
         const clean = sel.replace(/^:scope\s*>\s*/, "");
         const match = n => clean.startsWith(".") ? n.classList.contains(clean.slice(1)) : n.tagName === clean.toUpperCase();
@@ -1770,153 +1981,168 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
     return node;
   };
 
-  const document = { hidden: false };
-  const ctx = rawVm.createContext({
-    Set, Map, JSON, String, Number, Object, Array, Boolean, Math, document,
-    Date: { now: () => now },
-    performance: { now: () => now },
-    setTimeout: scheduleTimer,
-    clearTimeout: cancelTimer,
-    setInterval: () => 1,
-    clearInterval: () => {},
-    matchMedia: query => ({ matches: query.includes("prefers-reduced-motion") ? reducedMotion : false }),
-    HTMLDetailsElement: function HTMLDetailsElement() {},
-    element: (tag, className = "", text = null) => makeNode(tag, className, text),
-    icon: name => {
-      const el = makeNode("span", `ui-icon icon-${name}`);
-      el.dataset.icon = name;
-      return el;
+  const fakeDoc = { hidden: false };
+  await withHarnessMocks(
+    {
+      "format.js": { formatDurationMs: () => "1秒" },
+      "markdown.js": { stripGoalSentinelForDisplay: v => v },
+      "ui/dom.js": { element: (tag, className = "", text = null) => makeNode(tag, className, text) },
+      "ui/icons.js": {
+        icon: name => {
+          const el = makeNode("span", `ui-icon icon-${name}`);
+          el.dataset.icon = name;
+          return el;
+        },
+      },
+      "ui/scroll-follow.js": { markTrackedScrollersHiddenIn: noop, restoreTrackedScrollersIn: noop },
+      "core/actions.js": { scheduleMessages: noop },
+      "core/pane-registry.js": {
+        readMainSessionState: () => ({ thread: { id: "t-pace", cwd: "/repo", requests: [], status: { activeFlags: [] } } }),
+      },
+      "core/state.js": { pageLeaving: false, session: { id: "s-pace" } },
+      "features/conversation/compaction.js": { compactionLocked: () => false },
+      "features/conversation/history.js": { scheduleHistoryLoad: noop },
+      "features/conversation/stream-pacer.js": { dropStreamPacerKey: noop },
+      "features/messages/item-presentation.js": {
+        genericToolPresentation: item => ({ icon: item.icon || "eye", description: item.desc || item.tool, explore: !!item.explore }),
+        reasoningPreviewText: item => item?.summary?.[0] || "",
+        reconcileChildren(parent, children) { parent.replaceChildren(...children); },
+      },
+      "features/messages/media.js": {
+        renderImageViewGroup: () => makeNode("details"),
+        setMarkdown(node, text) { node.textContent = text; },
+      },
+      "features/messages/tool-info.js": { skillReadInfo: () => null },
+      "features/messages/tool-output.js": { renderToolOutput: noop },
+      "features/messages/user-content.js": { textContent: item => item?.text || "" },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
     },
-    pageLeaving: false,
-    session: { id: "s-pace" },
-    thread: { id: "t-pace", cwd: "/repo" },
-    formatDurationMs: () => "1秒",
-    currentThreadDisplay: () => null,
-    scheduleMessages() {},
-    scheduleHistoryLoad() {},
-    dropStreamPacerKey() {},
-    compactionLocked: () => false,
-    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
-    renderImageViewGroup: () => makeNode("details"),
-    setMarkdown(node, text) { node.textContent = text; },
-    skillReadInfo: () => null,
-    renderToolOutput() {},
-    textContent: item => item?.text || "",
-    claudeToolPresentation: item => ({ icon: item.icon || "eye", description: item.desc || item.tool, explore: !!item.explore }),
-    genericToolPresentation: item => ({ icon: item.icon || "eye", description: item.desc || item.tool, explore: !!item.explore }),
-    reasoningPreviewText: item => item?.summary?.[0] || "",
-  });
-  wiredVm.runInContext(
-    source.moduleText("features/messages/activity-state.js") + "\n"
-    + source.moduleText("features/messages/activity.js"),
-    ctx,
+    async loader => {
+      const [activityStateMod, activityMod] = await Promise.all([
+        loader.importModule("features/messages/activity-state.js"),
+        loader.importModule("features/messages/activity.js"),
+      ]);
+      const renderDetail = item => makeNode("details", "tool-item", item.desc || item.command || item.id);
+      const renderGroup = (turnId, list, running) => {
+        const act = activityMod.renderActivity({ id: turnId, items: list }, list, running, false, renderDetail, false, null);
+        return act.querySelector(".activity-body").firstChild;
+      };
+      const tool = (id, desc, status = "running", icon = "eye") => ({
+        id, type: "dynamicToolCall", source: "antigravity", tool: "read_file", desc, icon, explore: true, status,
+      });
+
+      // 2a) 首帧零延迟显示，且展开明细始终实时
+      const items = [tool("t1", "读取文件 · a.js", "running", "eye")];
+      const group = renderGroup("turn-main", items, true);
+      group.open = true;
+      renderGroup("turn-main", items, true);
+      assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "首帧须零延迟显示");
+      assert.equal(group.commandGroupState.icon, "eye");
+      assert.equal(group.commandGroupState.panel.children.length, 1);
+
+      // 2b) 90ms 后 t1 完成进入空窗，不得立即闪回“正在思考”
+      advanceBy(90);
+      items[0].status = "completed";
+      renderGroup("turn-main", items, true);
+      assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "空窗 320ms 内不得闪切回正在思考");
+
+      // 2c) 50ms 后连续快工具 t2、t3 到达（仍在 420ms 停留期内）：标题不闪烁，明细面板实时增长，停留期满直接合并到最新 t3
+      advanceBy(50);
+      items.push(tool("t2", "读取文件 · b.js", "running", "eye"));
+      renderGroup("turn-main", items, true);
+      assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "420ms 停留期内不提前切到 t2");
+      assert.equal(group.commandGroupState.panel.children.length, 2, "展开明细须实时更新，不受摘要渐缓影响");
+
+      advanceBy(100);
+      items[1].status = "completed";
+      items.push({ id: "c1", type: "commandExecution", command: "cargo test", status: "running" });
+      renderGroup("turn-main", items, true);
+      assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "停留期内应仅暂存尾帧 c1");
+      assert.equal(group.commandGroupState.panel.children.length, 3);
+
+      // 到达首帧后 420ms（已推进 240ms，再推进 180ms）→ 一次性平滑切到最新命令 c1，且图标语义为 terminal（不回退 tools）
+      advanceBy(180);
+      assert.equal(group.commandGroupState.title.textContent, "正在运行命令", "停留期满应跳过过期中间态 t2 直接合并到最新 c1");
+      assert.equal(group.commandGroupState.icon, "terminal", "运行命令态图标须为 terminal 而非回退 tools");
+      assert.equal(group.commandGroupState.title.classList.contains("is-entering"), true, "跨步骤切换须触发柔和淡入");
+      assert.equal(group.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), true, "切换瞬间应存在锁定宽度的退场层");
+      advanceBy(200);
+      assert.equal(group.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false, "200ms 后退场层须清理干净");
+      assert.equal(group.commandGroupState.title.classList.contains("is-entering"), false);
+
+      // 2d) 停留足够后 c1 完成进入长空窗：未满 320ms 不切，满 320ms 后才平滑显现“正在思考”并切为 thinking 图标
+      advanceBy(300);
+      items[2].status = "completed";
+      renderGroup("turn-main", items, true);
+      assert.equal(group.commandGroupState.title.textContent, "正在运行命令", "刚进入空窗不得立刻显示正在思考");
+      advanceBy(280);
+      assert.equal(group.commandGroupState.title.textContent, "正在运行命令", "未满 320ms 空窗宽限仍保持原状态");
+      advanceBy(40);
+      assert.equal(group.commandGroupState.title.textContent, "正在思考", "空窗超过 320ms 后应平滑显现正在思考");
+      assert.equal(group.commandGroupState.icon, "thinking", "运行中思考态须使用 thinking 图标保持左对齐");
+
+      // 2e) 同条 reasoning 项流式追加：原地直通不重置标题节点、不触发退场动画
+      advanceBy(450);
+      items.push({ id: "r1", type: "reasoning", summary: ["正在排查"], status: "running" });
+      renderGroup("turn-main", items, true);
+      assert.equal(group.commandGroupState.title.textContent, "正在排查");
+      advanceBy(210);
+      const reasoningTitleNode = group.commandGroupState.title;
+      items[3].summary = ["正在排查折叠过程行渐缓逻辑"];
+      renderGroup("turn-main", items, true);
+      assert.equal(group.commandGroupState.title, reasoningTitleNode, "同条思考流式追加须原地复用节点以保护流光相位");
+      assert.equal(group.commandGroupState.title.textContent, "正在排查折叠过程行渐缓逻辑");
+      assert.equal(group.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false);
+
+      // 2f) 分组结束（running=false）：哪怕刚提交新状态仍在停留期，也必须 0ms 立即收敛为整组汇总并清空挂起定时器
+      items.push(tool("t4", "读取文件 · c.js", "running", "eye"));
+      renderGroup("turn-main", items, true);
+      items[4].status = "completed";
+      renderGroup("turn-main", items, false);
+      assert.equal(group.commandGroupState.title.textContent, "浏览了文件运行了命令", "分组结束须 0ms 立即收敛为整组汇总");
+      assert.equal(group.commandGroupState.pendingTimer, null, "收敛后不得残留挂起渐缓定时器");
+
+      // 2g) 切后台 stopActivityTimer 冲刷挂起尾帧并清零定时器；syncActivityTimer 仅停读秒不误取消过渡；prefers-reduced-motion 直出
+      const bgItems = [tool("b1", "读取文件 · x.js", "running")];
+      const bgGroup = renderGroup("turn-bg", bgItems, true);
+      advanceBy(50);
+      renderGroup("turn-bg", [tool("b1", "读取文件 · x.js", "completed"), tool("b2", "读取文件 · y.js", "running")], true);
+      assert.equal(bgGroup.commandGroupState.title.textContent, "读取文件 · x.js");
+      assert.ok(bgGroup.commandGroupState.pendingTimer != null);
+      activityStateMod.syncActivityTimer();
+      assert.ok(bgGroup.commandGroupState.pendingTimer != null, "syncActivityTimer 仅停耗时读秒时不得误取消活动组渐缓过渡");
+      fakeDoc.hidden = true;
+      activityStateMod.stopActivityTimer();
+      assert.equal(bgGroup.commandGroupState.title.textContent, "读取文件 · y.js", "切后台须立即冲刷挂起尾帧");
+      assert.equal(bgGroup.commandGroupState.pendingTimer, null, "切后台不得保留后台定时器");
+      fakeDoc.hidden = false;
+
+      reducedMotion = true;
+      const rmGroup = renderGroup("turn-rm", [tool("m1", "读取文件 · m1.js", "running")], true);
+      advanceBy(40);
+      renderGroup("turn-rm", [tool("m1", "读取文件 · m1.js", "completed"), tool("m2", "读取文件 · m2.js", "running")], true);
+      assert.equal(rmGroup.commandGroupState.title.textContent, "读取文件 · m2.js", "减少动态效果下应直出最新文案");
+      assert.equal(rmGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false, "减少动态效果下不得产生过渡退场层");
+    },
+    {
+      globals: {
+        Date: FakeDate,
+        performance: { now: () => now },
+        setTimeout: scheduleTimer,
+        clearTimeout: cancelTimer,
+        setInterval: () => 1,
+        clearInterval: noop,
+        matchMedia: query => ({ matches: query.includes("prefers-reduced-motion") ? reducedMotion : false }),
+        document: fakeDoc,
+        HTMLDetailsElement: function HTMLDetailsElement() {},
+      },
+    }
   );
-
-  const renderDetail = item => makeNode("details", "tool-item", item.desc || item.command || item.id);
-  const tool = (id, desc, status = "running", icon = "eye") => ({
-    id, type: "dynamicToolCall", source: "antigravity", tool: "read_file", desc, icon, explore: true, status,
-  });
-
-  // 2a) 首帧零延迟显示，且展开明细始终实时
-  const items = [tool("t1", "读取文件 · a.js", "running", "eye")];
-  const group = ctx.renderCommandGroup(items, null, renderDetail, true, null);
-  group.open = true;
-  ctx.renderCommandGroup(items, group, renderDetail, true, null);
-  assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "首帧须零延迟显示");
-  assert.equal(group.commandGroupState.icon, "eye");
-  assert.equal(group.commandGroupState.panel.children.length, 1);
-
-  // 2b) 90ms 后 t1 完成进入空窗，不得立即闪回“正在思考”
-  advanceBy(90);
-  items[0].status = "completed";
-  ctx.renderCommandGroup(items, group, renderDetail, true, null);
-  assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "空窗 320ms 内不得闪切回正在思考");
-
-  // 2c) 50ms 后连续快工具 t2、t3 到达（仍在 420ms 停留期内）：标题不闪烁，明细面板实时增长，停留期满直接合并到最新 t3
-  advanceBy(50);
-  items.push(tool("t2", "读取文件 · b.js", "running", "eye"));
-  ctx.renderCommandGroup(items, group, renderDetail, true, null);
-  assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "420ms 停留期内不提前切到 t2");
-  assert.equal(group.commandGroupState.panel.children.length, 2, "展开明细须实时更新，不受摘要渐缓影响");
-
-  advanceBy(100);
-  items[1].status = "completed";
-  items.push({ id: "c1", type: "commandExecution", command: "cargo test", status: "running" });
-  ctx.renderCommandGroup(items, group, renderDetail, true, null);
-  assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "停留期内应仅暂存尾帧 c1");
-  assert.equal(group.commandGroupState.panel.children.length, 3);
-
-  // 到达首帧后 420ms（已推进 240ms，再推进 180ms）→ 一次性平滑切到最新命令 c1，且图标语义为 terminal（不回退 tools）
-  advanceBy(180);
-  assert.equal(group.commandGroupState.title.textContent, "正在运行命令", "停留期满应跳过过期中间态 t2 直接合并到最新 c1");
-  assert.equal(group.commandGroupState.icon, "terminal", "运行命令态图标须为 terminal 而非回退 tools");
-  assert.equal(group.commandGroupState.title.classList.contains("is-entering"), true, "跨步骤切换须触发柔和淡入");
-  assert.equal(group.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), true, "切换瞬间应存在锁定宽度的退场层");
-  advanceBy(200);
-  assert.equal(group.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false, "200ms 后退场层须清理干净");
-  assert.equal(group.commandGroupState.title.classList.contains("is-entering"), false);
-
-  // 2d) 停留足够后 c1 完成进入长空窗：未满 320ms 不切，满 320ms 后才平滑显现“正在思考”并切为 thinking 图标
-  advanceBy(300);
-  items[2].status = "completed";
-  ctx.renderCommandGroup(items, group, renderDetail, true, null);
-  assert.equal(group.commandGroupState.title.textContent, "正在运行命令", "刚进入空窗不得立刻显示正在思考");
-  advanceBy(280);
-  assert.equal(group.commandGroupState.title.textContent, "正在运行命令", "未满 320ms 空窗宽限仍保持原状态");
-  advanceBy(40);
-  assert.equal(group.commandGroupState.title.textContent, "正在思考", "空窗超过 320ms 后应平滑显现正在思考");
-  assert.equal(group.commandGroupState.icon, "thinking", "运行中思考态须使用 thinking 图标保持左对齐");
-
-  // 2e) 同条 reasoning 项流式追加：原地直通不重置标题节点、不触发退场动画
-  advanceBy(450);
-  items.push({ id: "r1", type: "reasoning", summary: ["正在排查"], status: "running" });
-  ctx.renderCommandGroup(items, group, renderDetail, true, null);
-  assert.equal(group.commandGroupState.title.textContent, "正在排查");
-  advanceBy(210);
-  const reasoningTitleNode = group.commandGroupState.title;
-  items[3].summary = ["正在排查折叠过程行渐缓逻辑"];
-  ctx.renderCommandGroup(items, group, renderDetail, true, null);
-  assert.equal(group.commandGroupState.title, reasoningTitleNode, "同条思考流式追加须原地复用节点以保护流光相位");
-  assert.equal(group.commandGroupState.title.textContent, "正在排查折叠过程行渐缓逻辑");
-  assert.equal(group.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false);
-
-  // 2f) 分组结束（running=false）：哪怕刚提交新状态仍在停留期，也必须 0ms 立即收敛为整组汇总并清空挂起定时器
-  items.push(tool("t4", "读取文件 · c.js", "running", "eye"));
-  ctx.renderCommandGroup(items, group, renderDetail, true, null);
-  items[4].status = "completed";
-  ctx.renderCommandGroup(items, group, renderDetail, false, null);
-  assert.equal(group.commandGroupState.title.textContent, "浏览了文件运行了命令", "分组结束须 0ms 立即收敛为整组汇总");
-  assert.equal(group.commandGroupState.pendingTimer, null, "收敛后不得残留挂起渐缓定时器");
-
-  // 2g) 切后台 stopActivityTimer 冲刷挂起尾帧并清零定时器；syncActivityTimer 仅停读秒不误取消过渡；prefers-reduced-motion 直出
-  const bgGroup = ctx.renderCommandGroup([tool("b1", "读取文件 · x.js", "running")], null, renderDetail, true, null);
-  const renderedActivitiesMap = rawVm.runInContext("renderedActivities", ctx);
-  renderedActivitiesMap.set("act-bg", { node: makeNode("details"), showSummary: false, commandGroups: new Map([["b1", bgGroup]]) });
-  advanceBy(50);
-  ctx.renderCommandGroup([tool("b1", "读取文件 · x.js", "completed"), tool("b2", "读取文件 · y.js", "running")], bgGroup, renderDetail, true, null);
-  assert.equal(bgGroup.commandGroupState.title.textContent, "读取文件 · x.js");
-  assert.ok(bgGroup.commandGroupState.pendingTimer != null);
-  ctx.syncActivityTimer();
-  assert.ok(bgGroup.commandGroupState.pendingTimer != null, "syncActivityTimer 仅停耗时读秒时不得误取消活动组渐缓过渡");
-  document.hidden = true;
-  ctx.stopActivityTimer();
-  assert.equal(bgGroup.commandGroupState.title.textContent, "读取文件 · y.js", "切后台须立即冲刷挂起尾帧");
-  assert.equal(bgGroup.commandGroupState.pendingTimer, null, "切后台不得保留后台定时器");
-  document.hidden = false;
-
-  reducedMotion = true;
-  const rmGroup = ctx.renderCommandGroup([tool("m1", "读取文件 · m1.js", "running")], null, renderDetail, true, null);
-  advanceBy(40);
-  ctx.renderCommandGroup([tool("m1", "读取文件 · m1.js", "completed"), tool("m2", "读取文件 · m2.js", "running")], rmGroup, renderDetail, true, null);
-  assert.equal(rmGroup.commandGroupState.title.textContent, "读取文件 · m2.js", "减少动态效果下应直出最新文案");
-  assert.equal(rmGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false, "减少动态效果下不得产生过渡退场层");
 });
 
 
 test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回退、未展开锁收敛、迁移保护与 reduced-motion 特指度", async () => {
-  const source = await loadHarnessAppSource();
   const sheet = loadHarnessCss();
-  const historyViewJs = await readFile(new URL("../../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8");
 
   // 1) CSS 特指度门禁：reduced-motion 必须覆盖 .command-group-title.working-label.is-entering (0,3,0)
   assert.equal(
@@ -1925,12 +2151,17 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
     "reduced-motion 须包含 .command-group-title.working-label.is-entering 以避免 (0,3,0) 特指度失效",
   );
 
-  // 2) 运行时回归环境
+  // 2) 运行时回归环境（原生 ESM 真实加载 activity-state.js + activity.js + history-view.js）
   let now = 1000;
   let nextTimerId = 1;
   const timers = new Map();
   let reducedMotion = false;
   let locked = false;
+  const RealDate = globalThis.Date;
+  class FakeDate extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  }
 
   const scheduleTimer = (fn, delay = 0) => {
     const id = nextTimerId++;
@@ -1964,6 +2195,9 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
       parentElement: null,
       isConnected: true,
       open: false,
+      clientHeight: 200,
+      scrollHeight: 200,
+      scrollTop: 0,
       _text: text == null ? "" : String(text),
       get textContent() { return this._text; },
       set textContent(v) {
@@ -2025,213 +2259,309 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
     return node;
   };
 
-  const document = { hidden: false };
+  const fakeDoc = { hidden: false };
   const threadObj = { id: "t-reg", cwd: "/repo", requests: [], status: { activeFlags: [] } };
-  const ctx = rawVm.createContext({
-    Set, Map, JSON, String, Number, Object, Array, Boolean, Math, document,
-    Date: { now: () => now },
-    performance: { now: () => now },
-    setTimeout: scheduleTimer,
-    clearTimeout: cancelTimer,
-    setInterval: () => 1,
-    clearInterval: () => {},
-    matchMedia: query => ({ matches: query.includes("prefers-reduced-motion") ? reducedMotion : false }),
-    HTMLDetailsElement: function HTMLDetailsElement() {},
-    element: (tag, className = "", text = null) => makeNode(tag, className, text),
-    icon: name => {
-      const el = makeNode("span", `ui-icon icon-${name}`);
-      el.dataset.icon = name;
-      return el;
+  await withHarnessMocks(
+    {
+      "format.js": { formatDurationMs: () => "1秒" },
+      "markdown.js": {
+        clearScrollShrinkBuffer: noop, noteScrollShrinkBaseline: () => null,
+        settleScrollAfterContentChange: () => false, stripGoalSentinelForDisplay: v => v,
+      },
+      "message-actions.js": { renderMessageActions: noop },
+      "background-tasks.js": { visibleTaskTurn: t => t },
+      "ui/clipboard.js": { copyText: asyncNoop },
+      "ui/dom.js": { $: () => null, element: (tag, className = "", text = null) => makeNode(tag, className, text) },
+      "ui/icons.js": {
+        icon: name => {
+          const el = makeNode("span", `ui-icon icon-${name}`);
+          el.dataset.icon = name;
+          return el;
+        },
+      },
+      "ui/notice.js": { notice: noop },
+      "ui/scroll-follow.js": { markTrackedScrollersHiddenIn: noop, restoreTrackedScrollersIn: noop },
+      "ui/state-block.js": { syncExclusiveEmptyStage: noop },
+      "core/actions.js": {
+        renderItem: item => makeNode("details", "tool-item", item.desc || item.command || item.id),
+        scheduleMessages: noop,
+        selectThread: asyncNoop,
+      },
+      "core/pane-registry.js": {
+        getMainConversationPane: () => null,
+        readMainSessionState: () => ({ selectedId: "t-reg", thread: threadObj }),
+      },
+      "core/state.js": { busy: false, connected: true, pageLeaving: false, session: { id: "s-reg", device: { id: "d-reg" } }, stopping: false },
+      "core/stores.js": { readCache: { get: async () => null }, transcriptCache: { get: () => null } },
+      "features/approval-state.js": { blockingRequestState: () => ({ generation: 0 }), replaceBlockingRequests: noop },
+      "features/composer/options-state.js": { setSelectedEffort: noop, setSelectedModel: noop },
+      "features/composer/prompt-editor.js": { resizeEditorInput: noop },
+      "features/composer/skill-catalog.js": { skillRenderVersion: 0 },
+      "features/composer/send-timing.js": { observeSendTimingMessages: noop },
+      "features/conversation/compaction.js": { compactionLocked: () => locked },
+      "features/conversation/fork.js": { forkAvailable: () => false, forkThread: asyncNoop },
+      "features/conversation/history-state.js": {
+        historyLoadButton: () => makeNode("button"), legacySentDisplayTurn: () => false, renderTurnPlan: () => makeNode("div"),
+        setRecentHistoryPage: noop, threadInlineError: () => null, visibleMessageAnchor: () => null,
+      },
+      "features/conversation/history.js": { scheduleHistoryLoad: noop },
+      "features/conversation/live-store.js": {
+        cloneTurnsMap: m => new Map(m), getLiveThreadStore: () => null, removeLiveThreadStore: noop, takeLiveThreadView: () => null,
+      },
+      "features/conversation/pending-state.js": { pending: null },
+      "features/conversation/selection-state.js": { relatedReturnTranscript: null, setRelatedReturnTranscript: noop, welcomeNode: () => makeNode("div") },
+      "features/conversation/stream-pacer.js": {
+        dropStreamPacerKey: noop, feedStreamText: () => false, pruneStreamPacer: noop,
+        seedStreamPacerFromTurns: noop, streamPacerRenderState: () => ({ displayedLength: 0, active: false }),
+      },
+      "features/conversation/transcript-events.js": { compactionAfterTurn: () => [], replaceTranscriptEvents: noop, transcriptEventTypes: new Set() },
+      "features/conversation/turn-error.js": {
+        computeRetryChainState: () => ({ suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() }),
+        nativeTurnErrorTexts: () => [], renderTurnErrorNotice: () => makeNode("div"), turnErrorSignature: () => "",
+      },
+      "features/messages/edited-files.js": { renderEditedFiles: () => null },
+      "features/messages/item-presentation.js": {
+        genericToolPresentation: item => ({ icon: item.icon || "eye", description: item.desc || item.tool, explore: !!item.explore }),
+        reasoningPreviewText: item => item?.summary?.[0] || "",
+        reconcileChildren(parent, children) { parent.replaceChildren(...children); },
+      },
+      "features/messages/media-state.js": { itemMediaReadVersion: () => 0, markdownRenderVersion: 0, scheduleMermaidBlocks: noop },
+      "features/messages/media.js": {
+        renderImageViewGroup: () => makeNode("details"),
+        resolvePendingFileReferencesInRoot: noop,
+        setMarkdown(node, text) {
+          const codeMatch = String(text).match(/^`([^`]+)`$/);
+          if (codeMatch) {
+            const code = makeNode("code", "", codeMatch[1]);
+            node._text = codeMatch[1];
+            node.replaceChildren(code);
+          } else {
+            node.textContent = text;
+          }
+        },
+      },
+      "features/messages/message-edit.js": {
+        abortIdleMessageEdit: noop, beginMessageEdit: noop, editingMessage: null,
+        isLocalMessageEditInFlight: () => false, updateMessageEditor: noop,
+      },
+      "features/messages/question-reply.js": { claudeQuestionReplies: () => null },
+      "features/messages/subagents.js": { isSubagentItem: () => false, subagentTool: () => null },
+      "features/messages/tool-info.js": { skillReadInfo: () => null },
+      "features/messages/tool-output.js": { renderToolOutput: noop },
+      "features/messages/user-content.js": {
+        loadMessageSkillChoices: asyncNoop, messageCopyText: () => "", textContent: item => item?.text || "", userMessageHasSkills: () => false,
+      },
+      "features/queue/state.js": { editingQueuedMessage: null },
+      "features/session/action-capabilities.js": { threadSentMessageEditAllowed: () => false },
+      "features/session/capabilities.js": {
+        claudeThreadId: () => false, normalizeRelatedView: v => v, privateInputScope: () => "scope",
+        subagentsEnabled: () => false, threadForkAllowed: () => false, threadForkHistoryAllowed: () => false,
+      },
+      "features/session/related-state.js": { relatedSessionView: null, relatedThreadViews: new Map(), setRelatedSessionView: noop },
+      "features/session/related.js": { syncRelatedSessionLayout: noop },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null, readScope: null },
+      "features/shell-state.js": { messagesWidthAnchor: null },
     },
-    pageLeaving: false,
-    session: { id: "s-reg" },
-    thread: threadObj,
-    formatDurationMs: () => "1秒",
-    currentThreadDisplay: () => null,
-    scheduleMessages() {},
-    scheduleHistoryLoad() {},
-    dropStreamPacerKey() {},
-    compactionLocked: () => locked,
-    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
-    renderImageViewGroup: () => makeNode("details"),
-    setMarkdown(node, text) {
-      const codeMatch = String(text).match(/^`([^`]+)`$/);
-      if (codeMatch) {
-        const code = makeNode("code", "", codeMatch[1]);
-        node._text = codeMatch[1];
-        node.replaceChildren(code);
-      } else {
-        node.textContent = text;
+    async loader => {
+      const [activityMod, historyViewMod] = await Promise.all([
+        loader.importModule("features/messages/activity.js"),
+        loader.importModule("features/conversation/history-view.js"),
+      ]);
+      const renderDetail = item => makeNode("details", "tool-item", item.desc || item.command || item.id);
+      const renderGroup = (turnId, list, running) => {
+        const act = activityMod.renderActivity({ id: turnId, items: list }, list, running, false, renderDetail, false, null);
+        return act.querySelector(".activity-body").firstChild;
+      };
+      const tool = (id, desc, status = "running", icon = "eye") => ({
+        id, type: "dynamicToolCall", source: "antigravity", tool: "read_file", desc, icon, explore: true, status,
+      });
+
+      // 2a) idle-gap-thinking 挂起期间高频重复渲染不得推迟 320ms 定时器（防饿死）
+      const gapItems = [tool("g1", "读取文件 · gap.js", "running", "eye")];
+      const gapGroup = renderGroup("turn-gap", gapItems, true);
+      advanceBy(500);
+      gapItems[0].status = "completed";
+      renderGroup("turn-gap", gapItems, true);
+      assert.equal(gapGroup.commandGroupState.title.textContent, "读取文件 · gap.js");
+      for (const stepMs of [100, 100, 80]) {
+        advanceBy(stepMs);
+        renderGroup("turn-gap", gapItems, true);
+        assert.equal(gapGroup.commandGroupState.title.textContent, "读取文件 · gap.js", "320ms 宽限期满前不得提前切到正在思考");
       }
+      advanceBy(40);
+      assert.equal(gapGroup.commandGroupState.title.textContent, "正在思考", "重复重渲染下仍须在首次进入空窗满 320ms 时准时触发正在思考");
+
+      // 2b) step -> idle-gap -> 同视觉 step 回退时清除空窗定时器
+      advanceBy(500);
+      const cmdItems = [{ id: "c1", type: "commandExecution", command: "ls", status: "running" }];
+      const sameGroup = renderGroup("turn-same", cmdItems, true);
+      advanceBy(500);
+      cmdItems[0].status = "completed";
+      renderGroup("turn-same", cmdItems, true);
+      assert.ok(sameGroup.commandGroupState.pendingTimer != null);
+      advanceBy(100);
+      cmdItems.push({ id: "c2", type: "commandExecution", command: "pwd", status: "running" });
+      renderGroup("turn-same", cmdItems, true);
+      assert.equal(sameGroup.commandGroupState.pendingTimer, null, "同视觉步骤恢复后须清除挂起的空窗思考定时器");
+      assert.equal(sameGroup.commandGroupState.title.textContent, "正在运行命令");
+
+      // 2c) 压缩锁/审批锁时即使外层 node.open 为 false 也须收敛 .running 分组并清理 pendingTimer
+      const tLock = { id: "turn-lock", items: [tool("l1", "读取文件 · a.js", "running"), tool("l2", "读取文件 · b.js", "running")] };
+      tLock.items[1].status = "running";
+      const actLock = activityMod.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
+      const lockGroup = actLock.querySelector(".activity-body").firstChild;
+      assert.equal(lockGroup.classList.contains("running"), true);
+      advanceBy(50);
+      tLock.items[0].status = "completed";
+      tLock.items[1].desc = "读取文件 · b2.js";
+      activityMod.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
+      assert.ok(lockGroup.commandGroupState.pendingTimer != null);
+      actLock.open = false;
+      locked = true;
+      activityMod.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
+      assert.equal(lockGroup.classList.contains("running"), false, "压缩锁生效时即使外层折叠也须收敛运行态");
+      assert.equal(lockGroup.commandGroupState.pendingTimer, null, "收敛后须清理挂起定时器");
+      locked = false;
+
+      // 2d) activity key 迁移复用 commandGroups 后，真实 history-view.js renderMessages 淘汰旧 key 不得误取消新 activity 仍在使用的分组过渡
+      const paneActivities = new Map();
+      const migTurn = { id: "turn-mig", status: "inProgress", items: [tool("m-old", "读取文件 · old.js", "running")] };
+      const migTurns = new Map([["turn-mig", migTurn]]);
+      const paneCtx = {
+        mode: "main",
+        root: makeNode("div", "messages"),
+        threadId: "t-reg",
+        backend: "antigravity",
+        thread: threadObj,
+        turns: migTurns,
+        getSortedTurns: () => [migTurn],
+        renderedItems: new Map(),
+        renderedTurns: new Map(),
+        renderedActivities: paneActivities,
+        historyCursor: null,
+        historyError: "",
+        historyInitialized: true,
+        followMessages: false,
+        sessionPlan: null,
+        creating: false,
+        capabilities: { allowEdit: false, allowFork: false, allowCreating: false },
+        isActiveThread: () => true,
+        isReadOnly: () => false,
+        compactionLocked: () => false,
+        renderPlaceholder: () => makeNode("div"),
+        scheduleMessages: noop,
+        scheduleHistoryLoad: noop,
+        loadHistory: asyncNoop,
+      };
+      historyViewMod.renderMessages(false, paneCtx);
+      const migGroup = paneActivities.get("turn-mig:m-old").commandGroups.get("m-old");
+      assert.ok(migGroup, "首帧应通过真实 renderMessages 登记 turn-mig:m-old 活动分组");
+      advanceBy(50);
+      // 首项变化导致 activity key 从 turn-mig:m-old 迁移为 turn-mig:m-head，且分组仍处于 420ms 停留期
+      const newHead = tool("m-head", "读取文件 · head.js", "completed");
+      const nextTool = tool("m-next", "读取文件 · next.js", "running");
+      migTurn.items = [newHead, migTurn.items[0], nextTool];
+      migTurn.items[1].status = "completed";
+      historyViewMod.renderMessages(false, paneCtx);
+      assert.equal(paneActivities.has("turn-mig:m-old"), false, "旧 activity key 应已被 history-view.js 淘汰清理");
+      const migratedAct = paneActivities.get("turn-mig:m-head");
+      const migratedGroup = migratedAct?.node.querySelector(".activity-body").firstChild;
+      assert.equal(migratedGroup, migGroup, "同组应被迁移复用");
+      assert.ok(migratedGroup.commandGroupState.pendingTimer != null, "旧 activity key 淘汰时不得误取消已迁移到新 activity 的分组过渡");
+
+      // 2e) thinking(含行内 <code> 子节点) -> 同文本非 thinking 在 reducedMotion 下须清空子元素；离线节点不产生退场层；同图标退场在 reducedMotion 下被清理
+      const rtGroup = renderGroup("turn-rt", [{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "running" }], true);
+      assert.equal(rtGroup.commandGroupState.title.childElementCount, 1);
+      reducedMotion = true;
+      renderGroup(
+        "turn-rt",
+        [{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "completed" }, tool("plain", "cargo test", "running")],
+        true,
+      );
+      assert.equal(rtGroup.commandGroupState.title.childElementCount, 0, "同文本从 markdown 思考切到纯文本步骤时须清理残留 <code> 子节点");
+      assert.equal(rtGroup.commandGroupState.title.textContent, "cargo test");
+
+      reducedMotion = false;
+      const detachedGroup = renderGroup("turn-det", [tool("d1", "读取文件 · d1.js", "running")], true);
+      advanceBy(500);
+      detachedGroup.isConnected = false;
+      renderGroup("turn-det", [tool("d1", "读取文件 · d1.js", "completed"), tool("d2", "读取文件 · d2.js", "running")], true);
+      assert.equal(detachedGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false, "未挂载节点的切换不得生成退场层");
+
+      const iconGroup = renderGroup("turn-icon", [tool("i1", "读取文件 · i1.js", "running", "eye")], true);
+      advanceBy(500);
+      renderGroup("turn-icon", [tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 1", status: "running" }], true);
+      assert.equal(iconGroup.commandGroupState.visual.children.some(c => c.classList.contains("is-exiting")), true);
+      reducedMotion = true;
+      renderGroup("turn-icon", [tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 2", status: "completed" }], false);
+      assert.equal(iconGroup.commandGroupState.visual.children.some(c => c.classList.contains("is-exiting")), false, "降级直出时同图标也须清理未完成的图标退场层");
+
+      // 2f) 第 2 轮回归：退场字体继承一致性、groupWidth - 40 精确宽度锁定、无 id 思考项直通流式、以及外层收起且 working=true 时冲刷挂起定时器
+      assert.equal(
+        sheet.hasDeclaration(".command-group-title.markdown-inline code", "font-family", /^var\(--code-font-family\b/),
+        true,
+        "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
+      );
+      assert.equal(
+        sheet.hasDeclaration(".command-group-title.is-exiting code", "font-family", /^var\(--code-font-family\b/),
+        true,
+        "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
+      );
+      reducedMotion = false;
+      const widthGroup = renderGroup("turn-width", [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "running", "eye")], true);
+      widthGroup.getBoundingClientRect = () => ({ width: 200, height: 26 });
+      advanceBy(500);
+      renderGroup(
+        "turn-width",
+        [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "completed"), tool("w2", "短文案", "running", "eye")],
+        true,
+      );
+      const exitingTitle = widthGroup.commandGroupState.titleStage.children.find(c => c.classList.contains("is-exiting"));
+      assert.equal(exitingTitle?.style.width, "160px", "退场层最大锁定宽度须扣除 16+6+6+12=40px 固定列宽，避免压过右侧箭头");
+
+      advanceBy(300);
+      const idlessItems = [{ type: "reasoning", summary: ["无 ID 思考首段"], status: "running" }];
+      const idlessGroup = renderGroup("turn-idless", idlessItems, true);
+      const idlessTitleNode = idlessGroup.commandGroupState.title;
+      advanceBy(100);
+      idlessItems[0].summary = ["无 ID 思考首段继续追加"];
+      renderGroup("turn-idless", idlessItems, true);
+      assert.equal(idlessGroup.commandGroupState.title, idlessTitleNode, "无 id 的同项思考流式追加也须原地直通复用节点");
+      assert.equal(idlessGroup.commandGroupState.title.textContent, "无 ID 思考首段继续追加");
+      assert.equal(idlessGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false);
+
+      const foldTurn = { id: "turn-fold", items: [tool("f1", "读取文件 · f1.js", "running"), tool("f2", "读取文件 · f2.js", "running")] };
+      const foldAct = activityMod.renderActivity(foldTurn, foldTurn.items, true, false, renderDetail, true, null, null);
+      const foldGroup = foldAct.querySelector(".activity-body").firstChild;
+      advanceBy(50);
+      foldTurn.items[0].status = "completed";
+      foldTurn.items[1].desc = "读取文件 · f2-next.js";
+      activityMod.renderActivity(foldTurn, foldTurn.items, true, false, renderDetail, true, null, null);
+      assert.ok(foldGroup.commandGroupState.pendingTimer != null);
+      // 模拟恢复态或手动将外层折叠（collapsible=true, manualOpen=false）且 working=true
+      foldAct.open = false;
+      activityMod.renderActivity(foldTurn, foldTurn.items, true, true, renderDetail, true, null, null);
+      assert.equal(foldGroup.commandGroupState.pendingTimer, null, "外层收起时须立即冲刷挂起定时器，不得在隐藏容器内滞留");
+      assert.equal(foldGroup.commandGroupState.title.textContent, "读取文件 · f2-next.js");
     },
-    skillReadInfo: () => null,
-    renderToolOutput() {},
-    textContent: item => item?.text || "",
-    claudeToolPresentation: item => ({ icon: item.icon || "eye", description: item.desc || item.tool, explore: !!item.explore }),
-    genericToolPresentation: item => ({ icon: item.icon || "eye", description: item.desc || item.tool, explore: !!item.explore }),
-    reasoningPreviewText: item => item?.summary?.[0] || "",
-  });
-  wiredVm.runInContext(
-    source.moduleText("features/messages/activity-state.js") + "\n"
-    + source.moduleText("features/messages/activity.js"),
-    ctx,
+    {
+      globals: {
+        Date: FakeDate,
+        performance: { now: () => now },
+        setTimeout: scheduleTimer,
+        clearTimeout: cancelTimer,
+        setInterval: () => 1,
+        clearInterval: noop,
+        matchMedia: query => ({ matches: query.includes("prefers-reduced-motion") ? reducedMotion : false }),
+        document: fakeDoc,
+        HTMLDetailsElement: function HTMLDetailsElement() {},
+      },
+    }
   );
-
-  const renderDetail = item => makeNode("details", "tool-item", item.desc || item.command || item.id);
-  const tool = (id, desc, status = "running", icon = "eye") => ({
-    id, type: "dynamicToolCall", source: "antigravity", tool: "read_file", desc, icon, explore: true, status,
-  });
-
-  // 2a) idle-gap-thinking 挂起期间高频重复渲染不得推迟 320ms 定时器（防饿死）
-  const gapItems = [tool("g1", "读取文件 · gap.js", "running", "eye")];
-  const gapGroup = ctx.renderCommandGroup(gapItems, null, renderDetail, true, null);
-  advanceBy(500);
-  gapItems[0].status = "completed";
-  ctx.renderCommandGroup(gapItems, gapGroup, renderDetail, true, null);
-  assert.equal(gapGroup.commandGroupState.title.textContent, "读取文件 · gap.js");
-  for (const stepMs of [100, 100, 80]) {
-    advanceBy(stepMs);
-    ctx.renderCommandGroup(gapItems, gapGroup, renderDetail, true, null);
-    assert.equal(gapGroup.commandGroupState.title.textContent, "读取文件 · gap.js", "320ms 宽限期满前不得提前切到正在思考");
-  }
-  advanceBy(40);
-  assert.equal(gapGroup.commandGroupState.title.textContent, "正在思考", "重复重渲染下仍须在首次进入空窗满 320ms 时准时触发正在思考");
-
-  // 2b) step -> idle-gap -> 同视觉 step 回退时清除空窗定时器
-  advanceBy(500);
-  const cmdItems = [{ id: "c1", type: "commandExecution", command: "ls", status: "running" }];
-  const sameGroup = ctx.renderCommandGroup(cmdItems, null, renderDetail, true, null);
-  advanceBy(500);
-  cmdItems[0].status = "completed";
-  ctx.renderCommandGroup(cmdItems, sameGroup, renderDetail, true, null);
-  assert.ok(sameGroup.commandGroupState.pendingTimer != null);
-  advanceBy(100);
-  cmdItems.push({ id: "c2", type: "commandExecution", command: "pwd", status: "running" });
-  ctx.renderCommandGroup(cmdItems, sameGroup, renderDetail, true, null);
-  assert.equal(sameGroup.commandGroupState.pendingTimer, null, "同视觉步骤恢复后须清除挂起的空窗思考定时器");
-  assert.equal(sameGroup.commandGroupState.title.textContent, "正在运行命令");
-
-  // 2c) 压缩锁/审批锁时即使外层 node.open 为 false 也须收敛 .running 分组并清理 pendingTimer
-  const tLock = { id: "turn-lock", items: [tool("l1", "读取文件 · a.js", "running"), tool("l2", "读取文件 · b.js", "running")] };
-  tLock.items[1].status = "running";
-  const actLock = ctx.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
-  const lockGroup = actLock.querySelector(".activity-body").firstChild;
-  assert.equal(lockGroup.classList.contains("running"), true);
-  advanceBy(50);
-  tLock.items[0].status = "completed";
-  tLock.items[1].desc = "读取文件 · b2.js";
-  ctx.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
-  assert.ok(lockGroup.commandGroupState.pendingTimer != null);
-  actLock.open = false;
-  locked = true;
-  ctx.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
-  assert.equal(lockGroup.classList.contains("running"), false, "压缩锁生效时即使外层折叠也须收敛运行态");
-  assert.equal(lockGroup.commandGroupState.pendingTimer, null, "收敛后须清理挂起定时器");
-  locked = false;
-
-  // 2d) activity key 迁移复用 commandGroups 后，history-view.js 淘汰旧 key 不得误取消新 activity 仍在使用的分组过渡
-  const renderedActivitiesMap = rawVm.runInContext("renderedActivities", ctx);
-  renderedActivitiesMap.clear();
-  const migTurn = { id: "turn-mig", items: [tool("m-old", "读取文件 · old.js", "running")] };
-  ctx.renderActivity(migTurn, migTurn.items, true, false, renderDetail, true, null, null);
-  const migGroup = renderedActivitiesMap.get("turn-mig:m-old").commandGroups.get("m-old");
-  advanceBy(50);
-  // 首项变化导致 activity key 从 turn-mig:m-old 迁移为 turn-mig:m-new，且分组仍处于 420ms 停留期
-  const newHead = tool("m-head", "读取文件 · head.js", "completed");
-  const nextTool = tool("m-next", "读取文件 · next.js", "running");
-  migTurn.items = [newHead, migTurn.items[0], nextTool];
-  migTurn.items[1].status = "completed";
-  const migratedAct = ctx.renderActivity(migTurn, [newHead, migTurn.items[1], nextTool], true, false, renderDetail, true, null, null);
-  const migratedGroup = migratedAct.querySelector(".activity-body").firstChild;
-  assert.equal(migratedGroup, migGroup, "同组应被迁移复用");
-  assert.ok(migratedGroup.commandGroupState.pendingTimer != null, "迁移后应保留待收敛定时器");
-  const retiredStart = historyViewJs.indexOf("const retiredActivities = [];");
-  const retiredEnd = historyViewJs.indexOf("  syncActivityTimer();", retiredStart);
-  assert.ok(retiredStart > 0 && retiredEnd > retiredStart);
-  const cleanupCtx = rawVm.createContext({
-    Set, renderedActivities: renderedActivitiesMap,
-    activityKeys: new Set(["turn-mig:m-head"]),
-  });
-  rawVm.runInContext(historyViewJs.slice(retiredStart, retiredEnd), cleanupCtx);
-  assert.ok(migratedGroup.commandGroupState.pendingTimer != null, "旧 activity key 淘汰时不得误取消已迁移到新 activity 的分组过渡");
-
-  // 2e) thinking(含行内 <code> 子节点) -> 同文本非 thinking 在 reducedMotion 下须清空子元素；离线节点不产生退场层；同图标退场在 reducedMotion 下被清理
-  const rtGroup = ctx.renderCommandGroup([{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "running" }], null, renderDetail, true, null);
-  assert.equal(rtGroup.commandGroupState.title.childElementCount, 1);
-  reducedMotion = true;
-  ctx.renderCommandGroup(
-    [{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "completed" }, tool("plain", "cargo test", "running")],
-    rtGroup, renderDetail, true, null,
-  );
-  assert.equal(rtGroup.commandGroupState.title.childElementCount, 0, "同文本从 markdown 思考切到纯文本步骤时须清理残留 <code> 子节点");
-  assert.equal(rtGroup.commandGroupState.title.textContent, "cargo test");
-
-  reducedMotion = false;
-  const detachedGroup = ctx.renderCommandGroup([tool("d1", "读取文件 · d1.js", "running")], null, renderDetail, true, null);
-  advanceBy(500);
-  detachedGroup.isConnected = false;
-  ctx.renderCommandGroup([tool("d1", "读取文件 · d1.js", "completed"), tool("d2", "读取文件 · d2.js", "running")], detachedGroup, renderDetail, true, null);
-  assert.equal(detachedGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false, "未挂载节点的切换不得生成退场层");
-
-  const iconGroup = ctx.renderCommandGroup([tool("i1", "读取文件 · i1.js", "running", "eye")], null, renderDetail, true, null);
-  advanceBy(500);
-  ctx.renderCommandGroup([tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 1", status: "running" }], iconGroup, renderDetail, true, null);
-  assert.equal(iconGroup.commandGroupState.visual.children.some(c => c.classList.contains("is-exiting")), true);
-  reducedMotion = true;
-  ctx.renderCommandGroup([tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 2", status: "completed" }], iconGroup, renderDetail, false, null);
-  assert.equal(iconGroup.commandGroupState.visual.children.some(c => c.classList.contains("is-exiting")), false, "降级直出时同图标也须清理未完成的图标退场层");
-
-  // 2f) 第 2 轮回归：退场字体继承一致性、groupWidth - 40 精确宽度锁定、无 id 思考项直通流式、以及外层收起且 working=true 时冲刷挂起定时器
-  assert.equal(
-    sheet.hasDeclaration(".command-group-title.markdown-inline code", "font-family", /^var\(--code-font-family\b/),
-    true,
-    "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
-  );
-  assert.equal(
-    sheet.hasDeclaration(".command-group-title.is-exiting code", "font-family", /^var\(--code-font-family\b/),
-    true,
-    "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
-  );
-  reducedMotion = false;
-  const widthGroup = ctx.renderCommandGroup([tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "running", "eye")], null, renderDetail, true, null);
-  widthGroup.getBoundingClientRect = () => ({ width: 200, height: 26 });
-  advanceBy(500);
-  ctx.renderCommandGroup(
-    [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "completed"), tool("w2", "短文案", "running", "eye")],
-    widthGroup, renderDetail, true, null,
-  );
-  const exitingTitle = widthGroup.commandGroupState.titleStage.children.find(c => c.classList.contains("is-exiting"));
-  assert.equal(exitingTitle?.style.width, "160px", "退场层最大锁定宽度须扣除 16+6+6+12=40px 固定列宽，避免压过右侧箭头");
-
-  advanceBy(300);
-  const idlessItems = [{ type: "reasoning", summary: ["无 ID 思考首段"], status: "running" }];
-  const idlessGroup = ctx.renderCommandGroup(idlessItems, null, renderDetail, true, null);
-  const idlessTitleNode = idlessGroup.commandGroupState.title;
-  advanceBy(100);
-  idlessItems[0].summary = ["无 ID 思考首段继续追加"];
-  ctx.renderCommandGroup(idlessItems, idlessGroup, renderDetail, true, null);
-  assert.equal(idlessGroup.commandGroupState.title, idlessTitleNode, "无 id 的同项思考流式追加也须原地直通复用节点");
-  assert.equal(idlessGroup.commandGroupState.title.textContent, "无 ID 思考首段继续追加");
-  assert.equal(idlessGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false);
-
-  const foldTurn = { id: "turn-fold", items: [tool("f1", "读取文件 · f1.js", "running"), tool("f2", "读取文件 · f2.js", "running")] };
-  const foldAct = ctx.renderActivity(foldTurn, foldTurn.items, true, false, renderDetail, true, null, null);
-  const foldGroup = foldAct.querySelector(".activity-body").firstChild;
-  advanceBy(50);
-  foldTurn.items[0].status = "completed";
-  foldTurn.items[1].desc = "读取文件 · f2-next.js";
-  ctx.renderActivity(foldTurn, foldTurn.items, true, false, renderDetail, true, null, null);
-  assert.ok(foldGroup.commandGroupState.pendingTimer != null);
-  // 模拟恢复态或手动将外层折叠（collapsible=true, manualOpen=false）且 working=true
-  foldAct.open = false;
-  ctx.renderActivity(foldTurn, foldTurn.items, true, true, renderDetail, true, null, null);
-  assert.equal(foldGroup.commandGroupState.pendingTimer, null, "外层收起时须立即冲刷挂起定时器，不得在隐藏容器内滞留");
-  assert.equal(foldGroup.commandGroupState.title.textContent, "读取文件 · f2-next.js");
 });
 
 
 test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文位置（前置/后置）、header 标签、说明拆层与多选逗号防误拆", async () => {
-  const source = await loadHarnessAppSource();
   const sheet = loadHarnessCss();
 
   // 1) CSS 静态门禁：前置推荐徽标、题干自然折行、header/补充标签、说明拆层与多题轻分隔线
@@ -2245,50 +2575,6 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
   assert.ok(sheet.findRules(".user-reply-note-tag").length > 0);
   assert.ok(sheet.findRules(".user-reply-desc").length > 0);
 
-  // 2) 提问卡片：AGY 表单前置 `(Recommended) ` 显示在文案前，后缀 `(Recommended)` / `（推荐）` 显示在文案后
-  const formH = elicitationFormHarness([
-    {
-      id: "q1", question: "技术栈基线？", kind: "singleSelect", options: [
-        { value: "1", label: "(Recommended) 原生 ES Module — 零构建成本" },
-        { value: "2", label: "React 方案 (Recommended)" },
-        { value: "3", label: "（推荐）渐进迁移" },
-        { value: "4", label: "（推荐）" },
-      ],
-    },
-  ]);
-  const { card } = formH.render();
-  const choices = card.children[0].children[1].children;
-  // 第 1 项：前置推荐徽标在正文之前
-  const opt0Title = choices[0].children[1].children[0];
-  assert.equal(opt0Title.children.length, 2);
-  assert.equal(opt0Title.children[0].className, "question-rec-badge question-rec-badge--prefix");
-  assert.equal(opt0Title.children[0].textContent, "推荐");
-  assert.equal(opt0Title.children[1].textContent, "原生 ES Module");
-  assert.equal(choices[0].children[1].children[1].textContent, "零构建成本");
-  assert.equal(choices[0].attributes["aria-label"], "原生 ES Module（推荐），零构建成本");
-  // 第 2 项：后缀推荐徽标在正文之后
-  const opt1Title = choices[1].children[1].children[0];
-  assert.equal(opt1Title.children[0].textContent, "React 方案");
-  assert.equal(opt1Title.children[1].className, "question-rec-badge");
-  // 第 3 项：中文前置“（推荐）”同样前置
-  const opt2Title = choices[2].children[1].children[0];
-  assert.equal(opt2Title.children[0].className, "question-rec-badge question-rec-badge--prefix");
-  assert.equal(opt2Title.children[1].textContent, "渐进迁移");
-  // 第 4 项：仅含“（推荐）”字样时回退原文不生成徽标
-  const opt3Title = choices[3].children[1].children[0];
-  assert.equal(opt3Title.children.length, 1);
-  assert.equal(opt3Title.children[0].textContent, "（推荐）");
-
-  // 3) 校验 splitQuestionOptionDisplay 覆盖“ — ”左侧主体后缀推荐
-  const splitMid = JSON.parse(JSON.stringify(formH.context.splitQuestionOptionDisplay("仅提交源码 (Recommended) — 不推送不打包")));
-  assert.deepEqual(splitMid, {
-    label: "仅提交源码",
-    description: "不推送不打包",
-    recommended: true,
-    recommendedPosition: "suffix",
-  });
-
-  // 4) 三实例已回答用户气泡（Antigravity、Claude、Codex）与 Codex 异步问答卡片统一按方案 A 渲染且保留原位推荐
   const makeNode = (tag, className = "", text = null) => {
     const attrs = new Map();
     const node = {
@@ -2297,6 +2583,8 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
       dataset: {},
       children: [],
       parentElement: null,
+      disabled: false,
+      style: {},
       _text: text == null ? "" : String(text),
       get textContent() {
         return this.children.length ? this.children.map(c => c.textContent).join("") : this._text;
@@ -2314,10 +2602,18 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
           node.className = [...set].join(" ");
         },
         contains(n) { return node.className.split(/\s+/).filter(Boolean).includes(n); },
+        toggle(n, force) {
+          const has = this.contains(n);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) this.add(n); else this.remove(n);
+          return next;
+        },
       },
       setAttribute(k, v) { attrs.set(k, String(v)); },
       getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
       hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener: noop,
       append(...items) {
         for (const item of items) {
           if (!item) continue;
@@ -2326,16 +2622,7 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
         }
       },
       replaceChildren(...items) { this.children = []; this.append(...items); },
-      querySelector(sel) {
-        const clean = sel.replace(/^:scope\s*>\s*/, "");
-        const match = n => clean.startsWith(".") ? n.classList?.contains(clean.slice(1)) : n.tagName === clean.toUpperCase();
-        for (const c of this.children) {
-          if (match(c)) return c;
-          const nested = c.querySelector?.(clean);
-          if (nested) return nested;
-        }
-        return null;
-      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
       querySelectorAll(sel) {
         const clean = sel.replace(/^:scope\s*>\s*/, "");
         const match = n => clean.startsWith(".") ? n.classList?.contains(clean.slice(1)) : n.tagName === clean.toUpperCase();
@@ -2349,252 +2636,355 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
     };
     return node;
   };
-  const ctx = rawVm.createContext({
-    Set, Map, JSON, String, Number, Object, Array, Boolean,
-    element: (tag, className = "", text = null) => makeNode(tag, className, text),
-    $: (sel, root) => root?.querySelector?.(sel) || null,
-    icon: name => makeNode("span", `ui-icon icon-${name}`),
-    selectedId: "t-qr", editingMessage: null,
-    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
-    messageImage: (asset, alt, src) => makeNode("a", "message-image-link", `${alt}:${src}`),
-    setMarkdown(node, text) { node.textContent = text; },
-    syncStreamText() {}, appendLinkedText() {},
-    bindMessageVideos() {}, renderMessageFileAttachment: () => null, videoPreviewMarkup: () => "",
-    prepareRemoteTunnelAccess() {}, messageEditor: () => null,
-    transcriptEventTypes: new Set(), renderTranscriptEvent: () => makeNode("div"),
-    renderActivityErrorItem: () => makeNode("div"), renderImageViewItem: () => makeNode("div"),
-    renderSkillReadItem: () => makeNode("div"), skillReadInfo: () => null,
-    isSubagentItem: () => false, renderSubagentItem: () => makeNode("div"),
-    genericToolPresentation: () => ({ icon: "tools", description: "工具" }),
-    commandText: () => "", renderToolOutput() {}, textContent: item => item?.text || "",
-    userMessageSkillOptions: () => ({}),
-    userDisplayContent: item => ({ text: "", questionReplies: item._replies }),
-  });
-  wiredVm.runInContext(
-    source.moduleText("features/elicitation-form.js") + "\n"
-    + source.moduleText("features/messages/question-reply.js") + "\n"
-    + source.moduleText("features/messages/items.js"),
-    ctx,
-  );
+  const element = (tag, className = "", text = null) => makeNode(tag, className, text);
+  const button = (text, label, action, className = "") => Object.assign(element("button", className, text), { action, title: label });
+  const icon = name => makeNode("span", `ui-icon icon-${name}`);
 
-  // 4a) Antigravity：前置推荐、含内部逗号多选精准拆分不误拆 + 自由补充标签 + 未回答
-  const agyItem = {
-    type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
-    arguments: {
-      questions: JSON.stringify([
-        {
-          question: "1. 技术栈基线？",
-          options: ["(Recommended) 原生 ES Module", "React"],
-        },
-        {
-          question: "2. 校验范围？",
-          is_multi_select: true,
-          options: ["(Recommended) 保留原 DOM 复用, 避免打断 hover", "启用 320ms 空窗宽限"],
-        },
-        { question: "3. 额外说明？", options: [] },
-      ]),
+  // 2-5) 原生 ESM 真实加载 elicitation-form.js + question-reply.js + items.js + approvals.js，验证全部问答卡片与气泡规则
+  await withHarnessMocks(
+    {
+      "attachments.js": { bindMessageVideos: noop, renderMessageFileAttachment: () => null, videoPreviewMarkup: () => "" },
+      "channels.js": { prepareRemoteTunnelAccess: noop },
+      "display-labels.js": { formatReasoningEffortLabel: v => String(v || "") },
+      "markdown.js": { stripGoalSentinelForDisplay: v => v },
+      "ui/dialog.js": { confirmAction: async () => true },
+      "ui/dom.js": { $: (sel, root) => root?.querySelector?.(sel) || null, button, element },
+      "ui/icons.js": { icon },
+      "ui/notice.js": { notice: noop },
+      "core/actions.js": {
+        messageEditor: () => null, reloadThread: asyncNoop,
+        renderQueueArea: noop, renderSidebar: noop, updateComposer: noop,
+      },
+      "core/pane-registry.js": {
+        getMainPaneRef: () => null,
+        notifySidePanesApprovalChanged: noop,
+        readMainSessionState: () => ({ selectedId: "t-qr", thread: null }),
+      },
+      "core/state.js": { connected: true, session: { device: { id: "dev-1" } } },
+      "features/approval-deck.js": {
+        applyCompactApprovalDeck: (root, cards) => { root.replaceChildren(...cards); },
+        collectExistingApprovalCards: () => new Map(),
+      },
+      "features/approval-requests.js": {
+        recoverQuestionReceipts: asyncNoop, submitAsyncQuestion: asyncNoop, submitBlockingRequest: asyncNoop,
+      },
+      "features/approval-state.js": {
+        approvalDrafts: new Map(), approvalReplies: new Map(), approvalReplyKey: () => "",
+        blockingApprovalDraft: () => new Map(), blockingApprovalDraftKey: () => "",
+        blockingApprovalIdentity: (_tid, req) => req.id,
+        blockingRequestState: () => ({ epoch: 1, sourceVersion: 1 }),
+        disconnectApprovalResizeObserver: noop, mcpToolApprovalPresentation: () => null,
+        observeApprovalCommands: noop, questionDrafts: new Map(), questionReplyReceipts: new Map(),
+        renderCommandApproval: noop, renderMcpToolApproval: noop,
+        setApprovalSignature: noop, setQuestionReceipt: noop, updateBlockingApprovalControls: noop,
+      },
+      "features/claude-notices.js": { claudePlanOptionLabel: v => v, claudeRewindDialogText: () => "" },
+      "features/composer/composer-menus.js": { fitApprovalArea: noop },
+      "features/composer/file-mentions.js": { isMentionOwnedByInlineFileMentions: () => false },
+      "features/composer/send-state.js": { pendingFeedbackReady: () => false },
+      "features/conversation/stream-pacer.js": { syncStreamText: noop },
+      "features/conversation/transcript-events.js": { transcriptEventTypes: new Set() },
+      "features/conversation/turn-error.js": { appendLinkedText: noop, renderActivityErrorItem: () => makeNode("div") },
+      "features/messages/item-presentation.js": {
+        genericToolPresentation: () => ({ icon: "tools", description: "工具" }),
+        reconcileChildren(parent, children) { parent.replaceChildren(...children); },
+        renderTranscriptEvent: () => makeNode("div"),
+      },
+      "features/messages/media.js": {
+        messageImage: (_asset, alt, src) => makeNode("a", "message-image-link", `${alt}:${src}`),
+        renderImageViewItem: () => makeNode("div"),
+        resolvePendingFileReferencesInRoot: noop,
+        setMarkdown(node, text) { node.textContent = text; },
+      },
+      "features/messages/message-edit.js": { editingMessage: null },
+      "features/messages/subagents.js": { isSubagentItem: () => false, renderSubagentItem: () => makeNode("div") },
+      "features/messages/tool-info.js": { commandText: () => "", renderSkillReadItem: () => makeNode("div"), skillReadInfo: () => null },
+      "features/messages/tool-output.js": { renderToolOutput: noop },
+      "features/messages/user-content.js": {
+        textContent: item => item?.text || "",
+        userDisplayContent: item => ({ text: "", questionReplies: item._replies }),
+        userMessageSkillOptions: () => ({}),
+      },
+      "features/quotes/render.js": { renderMessageQuotesBar: () => null },
+      "features/session/capabilities.js": {
+        approvalsAllowed: () => true, backendConnected: () => true,
+        isAntigravity: () => false, isClaude: () => false, threadReadOnly: () => false,
+      },
     },
-    questionAnswers: [
-      { question: "1. 技术栈基线？", answer: "(Recommended) 原生 ES Module" },
-      { question: "2. 校验范围？", answer: "(Recommended) 保留原 DOM 复用, 避免打断 hover, 启用 320ms 空窗宽限, 补测窄屏" },
-      { question: "3. 额外说明？", answer: null },
-    ],
-  };
-  const agyReplies = ctx.claudeQuestionReplies(agyItem);
-  assert.equal(agyReplies[1].multi, true);
-  assert.equal(agyReplies[1].options.length, 2);
-  const agyNode = ctx.renderClaudeQuestionReply(agyReplies, null, "antigravity");
-  const agyPairs = agyNode.querySelectorAll(".user-question-reply");
-  assert.equal(agyPairs.length, 3);
-  // 第 1 题：前置徽标在文案前
-  const agyEntry0 = agyPairs[0].querySelector(".user-reply-entry");
-  assert.equal(agyEntry0.children[0].className, "question-rec-badge question-rec-badge--prefix");
-  assert.equal(agyEntry0.children[1].textContent, "原生 ES Module");
-  // 第 2 题：2 个选项（第 1 个含逗号未被误拆且前置推荐）+ 1 条自由“补充”
-  const agyEntries1 = agyPairs[1].querySelectorAll(".user-reply-entry");
-  assert.equal(agyEntries1.length, 3);
-  assert.equal(agyEntries1[0].children[0].className, "user-reply-multi-dot");
-  assert.equal(agyEntries1[0].children[1].className, "question-rec-badge question-rec-badge--prefix");
-  assert.equal(agyEntries1[0].children[2].textContent, "保留原 DOM 复用, 避免打断 hover");
-  assert.equal(agyEntries1[1].children[1].textContent, "启用 320ms 空窗宽限");
-  assert.equal(agyEntries1[2].querySelector(".user-reply-note-tag").textContent, "补充");
-  assert.match(agyEntries1[2].textContent, /补测窄屏/);
-  // 第 3 题：未回答
-  assert.equal(agyPairs[2].querySelector(".user-reply-answer").classList.contains("unanswered"), true);
-  assert.equal(agyPairs[2].querySelector(".user-reply-answer").textContent, "未回答");
+    async loader => {
+      const [formMod, questionReplyMod, itemsMod, approvalsMod] = await Promise.all([
+        loader.importModule("features/elicitation-form.js"),
+        loader.importModule("features/messages/question-reply.js"),
+        loader.importModule("features/messages/items.js"),
+        loader.importModule("features/approvals.js"),
+      ]);
 
-  // 4b) Claude：header 轻标签 + 后缀推荐 + 图片附件
-  const claudeItem = {
-    type: "dynamicToolCall", source: "claude", tool: "AskUserQuestion", status: "completed",
-    arguments: { questions: [{ header: "交互策略", question: "空窗如何处理？", options: [{ label: "延迟 320ms (Recommended)" }] }] },
-    questionAnswers: [{ question: "空窗如何处理？", answer: "延迟 320ms (Recommended)", images: [{ url: "inline:pic1" }] }],
-    remoteImages: [{ source: "inline:pic1", url: "/api/images/pic1" }],
-  };
-  const claudeNode = ctx.renderClaudeQuestionReply(ctx.claudeQuestionReplies(claudeItem), null, "claude");
-  assert.equal(claudeNode.querySelector(".user-reply-header-tag").textContent, "交互策略");
-  assert.equal(claudeNode.querySelector(".user-reply-question-text").textContent, "空窗如何处理？");
-  assert.equal(claudeNode.querySelector(".user-reply-question").hasAttribute("title"), false);
-  const claudeEntry = claudeNode.querySelector(".user-reply-entry");
-  assert.equal(claudeEntry.children[0].textContent, "延迟 320ms");
-  assert.equal(claudeEntry.children[1].className, "question-rec-badge", "Claude 后缀推荐须保持后置");
-  assert.ok(claudeNode.querySelector(".message-image-link"), "Claude 回答附图须保留");
+      // 2) 提问卡片：AGY 表单前置 `(Recommended) ` 显示在文案前，后缀 `(Recommended)` / `（推荐）` 显示在文案后
+      const card = element("section");
+      const actions = element("div");
+      formMod.renderElicitationForm(
+        card,
+        actions,
+        {
+          params: {
+            nativeForm: true,
+            questions: [
+              {
+                id: "q1", question: "技术栈基线？", kind: "singleSelect", options: [
+                  { value: "1", label: "(Recommended) 原生 ES Module — 零构建成本" },
+                  { value: "2", label: "React 方案 (Recommended)" },
+                  { value: "3", label: "（推荐）渐进迁移" },
+                  { value: "4", label: "（推荐）" },
+                ],
+              },
+            ],
+          },
+        },
+        new Map(),
+        noop,
+      );
+      const choices = card.children[0].children[1].children;
+      // 第 1 项：前置推荐徽标在正文之前
+      const opt0Title = choices[0].children[1].children[0];
+      assert.equal(opt0Title.children.length, 2);
+      assert.equal(opt0Title.children[0].className, "question-rec-badge question-rec-badge--prefix");
+      assert.equal(opt0Title.children[0].textContent, "推荐");
+      assert.equal(opt0Title.children[1].textContent, "原生 ES Module");
+      assert.equal(choices[0].children[1].children[1].textContent, "零构建成本");
+      assert.equal(choices[0].getAttribute("aria-label"), "原生 ES Module（推荐），零构建成本");
+      // 第 2 项：后缀推荐徽标在正文之后
+      const opt1Title = choices[1].children[1].children[0];
+      assert.equal(opt1Title.children[0].textContent, "React 方案");
+      assert.equal(opt1Title.children[1].className, "question-rec-badge");
+      // 第 3 项：中文前置“（推荐）”同样前置
+      const opt2Title = choices[2].children[1].children[0];
+      assert.equal(opt2Title.children[0].className, "question-rec-badge question-rec-badge--prefix");
+      assert.equal(opt2Title.children[1].textContent, "渐进迁移");
+      // 第 4 项：仅含“（推荐）”字样时回退原文不生成徽标
+      const opt3Title = choices[3].children[1].children[0];
+      assert.equal(opt3Title.children.length, 1);
+      assert.equal(opt3Title.children[0].textContent, "（推荐）");
 
-  // 4c) Codex：通过 items.js renderItem 复用同一方案 A 渲染（后缀推荐 + “ — ” 说明拆层）
-  const codexNode = ctx.renderItem({
-    id: "u-codex-q", type: "userMessage",
-    _replies: [{ question: "构建产物范围？", answer: "仅提交源码 — 不执行推送与安装包构建 (Recommended)" }],
-  }, null, false, false);
-  const codexEntry = codexNode.querySelector(".user-reply-entry");
-  assert.equal(codexEntry.children[0].textContent, "仅提交源码");
-  assert.equal(codexEntry.children[1].className, "question-rec-badge");
-  assert.equal(codexNode.querySelector(".user-reply-desc").textContent, "不执行推送与安装包构建");
-  assert.equal(codexNode.querySelector(".user-reply-question").hasAttribute("title"), false);
+      // 3) 校验 splitQuestionOptionDisplay 覆盖“ — ”左侧主体后缀推荐
+      assert.deepEqual(formMod.splitQuestionOptionDisplay("仅提交源码 (Recommended) — 不推送不打包"), {
+        label: "仅提交源码",
+        description: "不推送不打包",
+        recommended: true,
+        recommendedPosition: "suffix",
+      });
 
-  // 4d) Codex 异步问答提问卡片（approvals.js renderAsyncQuestion）同样按原文位置渲染前置/后置推荐徽标
-  const asyncSection = sourceSection("function renderAsyncQuestion(", "function renderApprovals(");
-  const asyncCtx = rawVm.createContext({
-    Map, JSON, String, Number, Object, Array, Boolean,
-    session: { device: { id: "dev-1" } },
-    questionReplyReceipts: new Map(), questionDrafts: new Map(),
-    threadReadOnly: () => false, approvalsAllowed: () => true, connected: true,
-    element: (tag, className = "", text = null) => makeNode(tag, className, text),
-    createTextarea: ({ value = "", className = "" } = {}) => Object.assign(makeNode("textarea", className, value), { value }),
-    createButton: ({ label = "" } = {}) => makeNode("button", "ui-button", label),
-    submitAsyncQuestion: async () => {},
-    appendQuestionHeader: (card, title) => card.append(makeNode("div", "question-card-header", title)),
-    splitQuestionOptionDisplay: formH.context.splitQuestionOptionDisplay,
-    appendQuestionOptionLabel: formH.context.appendQuestionOptionLabel,
-    toggleQuestionClass() {},
-  });
-  wiredVm.runInContext(asyncSection, asyncCtx);
-  const codexCard = makeNode("section", "approval-card question-card");
-  asyncCtx.renderAsyncQuestion(codexCard, {
-    id: "req-codex",
-    params: {
-      questions: [{
-        id: "q-async", question: "构建策略？",
-        options: [
-          { label: "(Recommended) 仅编客户端" },
-          { label: "完整安装包 (Recommended)" },
+      // 4a) Antigravity：前置推荐、含内部逗号多选精准拆分不误拆 + 自由补充标签 + 未回答
+      const agyItem = {
+        type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+        arguments: {
+          questions: JSON.stringify([
+            {
+              question: "1. 技术栈基线？",
+              options: ["(Recommended) 原生 ES Module", "React"],
+            },
+            {
+              question: "2. 校验范围？",
+              is_multi_select: true,
+              options: ["(Recommended) 保留原 DOM 复用, 避免打断 hover", "启用 320ms 空窗宽限"],
+            },
+            { question: "3. 额外说明？", options: [] },
+          ]),
+        },
+        questionAnswers: [
+          { question: "1. 技术栈基线？", answer: "(Recommended) 原生 ES Module" },
+          { question: "2. 校验范围？", answer: "(Recommended) 保留原 DOM 复用, 避免打断 hover, 启用 320ms 空窗宽限, 补测窄屏" },
+          { question: "3. 额外说明？", answer: null },
         ],
-      }],
-    },
-  }, "t-codex");
-  const codexOptLabels = codexCard.querySelectorAll(".question-option-label");
-  assert.equal(codexOptLabels.length, 2);
-  assert.equal(codexOptLabels[0].children[0].className, "question-rec-badge question-rec-badge--prefix", "Codex 异步问答前置推荐须在左侧");
-  assert.equal(codexOptLabels[0].children[1].textContent, "仅编客户端");
-  assert.equal(codexOptLabels[1].children[0].textContent, "完整安装包");
-  assert.equal(codexOptLabels[1].children[1].className, "question-rec-badge", "Codex 异步问答后缀推荐须在右侧");
+      };
+      const agyReplies = questionReplyMod.claudeQuestionReplies(agyItem);
+      assert.equal(agyReplies[1].multi, true);
+      assert.equal(agyReplies[1].options.length, 2);
+      const agyNode = questionReplyMod.renderClaudeQuestionReply(agyReplies, null, "antigravity");
+      const agyPairs = agyNode.querySelectorAll(".user-question-reply");
+      assert.equal(agyPairs.length, 3);
+      // 第 1 题：前置徽标在文案前
+      const agyEntry0 = agyPairs[0].querySelector(".user-reply-entry");
+      assert.equal(agyEntry0.children[0].className, "question-rec-badge question-rec-badge--prefix");
+      assert.equal(agyEntry0.children[1].textContent, "原生 ES Module");
+      // 第 2 题：2 个选项（第 1 个含逗号未被误拆且前置推荐）+ 1 条自由“补充”
+      const agyEntries1 = agyPairs[1].querySelectorAll(".user-reply-entry");
+      assert.equal(agyEntries1.length, 3);
+      assert.equal(agyEntries1[0].children[0].className, "user-reply-multi-dot");
+      assert.equal(agyEntries1[0].children[1].className, "question-rec-badge question-rec-badge--prefix");
+      assert.equal(agyEntries1[0].children[2].textContent, "保留原 DOM 复用, 避免打断 hover");
+      assert.equal(agyEntries1[1].children[1].textContent, "启用 320ms 空窗宽限");
+      assert.equal(agyEntries1[2].querySelector(".user-reply-note-tag").textContent, "补充");
+      assert.match(agyEntries1[2].textContent, /补测窄屏/);
+      // 第 3 题：未回答
+      assert.equal(agyPairs[2].querySelector(".user-reply-answer").classList.contains("unanswered"), true);
+      assert.equal(agyPairs[2].querySelector(".user-reply-answer").textContent, "未回答");
 
-  // 5) 边界回归：说明内含“（推荐）”不误伤、纯自由/多行文本不误拆“ — ”、重复题干按同位优先、多余逗号与单选不误判多选
-  const nonRecMid = JSON.parse(JSON.stringify(formH.context.splitQuestionOptionDisplay("普通方案 — 仅在无法使用（推荐）方案时选择")));
-  assert.deepEqual(nonRecMid, {
-    label: "普通方案",
-    description: "仅在无法使用（推荐）方案时选择",
-    recommended: false,
-    recommendedPosition: null,
-  }, "说明正文自然包含“（推荐）”时不得误判为推荐项或删字");
-  const cnSuffixLeft = JSON.parse(JSON.stringify(formH.context.splitQuestionOptionDisplay("原生脚本（推荐） — 零依赖")));
-  assert.deepEqual(cnSuffixLeft, {
-    label: "原生脚本",
-    description: "零依赖",
-    recommended: true,
-    recommendedPosition: "suffix",
-  });
-  const paddedPrefix = JSON.parse(JSON.stringify(formH.context.splitQuestionOptionDisplay("  (Recommended) 快速编译  ")));
-  assert.deepEqual(paddedPrefix, {
-    label: "快速编译",
-    description: "",
-    recommended: true,
-    recommendedPosition: "prefix",
-  });
+      // 4b) Claude：header 轻标签 + 后缀推荐 + 图片附件
+      const claudeItem = {
+        type: "dynamicToolCall", source: "claude", tool: "AskUserQuestion", status: "completed",
+        arguments: { questions: [{ header: "交互策略", question: "空窗如何处理？", options: [{ label: "延迟 320ms (Recommended)" }] }] },
+        questionAnswers: [{ question: "空窗如何处理？", answer: "延迟 320ms (Recommended)", images: [{ url: "inline:pic1" }] }],
+        remoteImages: [{ source: "inline:pic1", url: "/api/images/pic1" }],
+      };
+      const claudeNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(claudeItem), null, "claude");
+      assert.equal(claudeNode.querySelector(".user-reply-header-tag").textContent, "交互策略");
+      assert.equal(claudeNode.querySelector(".user-reply-question-text").textContent, "空窗如何处理？");
+      assert.equal(claudeNode.querySelector(".user-reply-question").hasAttribute("title"), false);
+      const claudeEntry = claudeNode.querySelector(".user-reply-entry");
+      assert.equal(claudeEntry.children[0].textContent, "延迟 320ms");
+      assert.equal(claudeEntry.children[1].className, "question-rec-badge", "Claude 后缀推荐须保持后置");
+      assert.ok(claudeNode.querySelector(".message-image-link"), "Claude 回答附图须保留");
 
-  // 同题干两题按同位优先匹配各自 header/options/multi；header 与题干相同时不重复渲染 tag
-  const dupQItem = {
-    type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
-    arguments: {
-      questions: [
-        { header: "前端", question: "确认范围？", options: [{ title: "React" }, { text: "Vue" }] },
-        { header: "确认范围？", question: "确认范围？", is_multi_select: true, options: ["单测", "集成"] },
-      ],
-    },
-    questionAnswers: [
-      { question: "确认范围？", answer: "React, 仅改样式" },
-      { question: "确认范围？", answer: "单测, 集成, " },
-    ],
-  };
-  const dupReplies = ctx.claudeQuestionReplies(dupQItem);
-  assert.equal(dupReplies[0].header, "前端");
-  assert.equal(dupReplies[0].multi, false);
-  assert.deepEqual([...dupReplies[0].options], ["React", "Vue"]);
-  assert.equal(dupReplies[1].multi, true);
-  const dupNode = ctx.renderClaudeQuestionReply(dupReplies, null, "antigravity");
-  const dupPairs = dupNode.querySelectorAll(".user-question-reply");
-  assert.equal(dupPairs[0].querySelector(".user-reply-header-tag").textContent, "前端");
-  // 第 1 题为单选 + 补充：只能命中 1 项且无多选圆点
-  const dupEntries0 = dupPairs[0].querySelectorAll(".user-reply-entry");
-  assert.equal(dupEntries0.length, 2);
-  assert.equal(dupEntries0[0].querySelector(".user-reply-multi-dot"), null);
-  assert.equal(dupEntries0[0].textContent, "React");
-  assert.equal(dupEntries0[1].querySelector(".user-reply-note-tag").textContent, "补充");
-  assert.match(dupEntries0[1].textContent, /仅改样式/);
-  // 第 2 题 header 与题干同文时不重复显示标签，且末尾多余 ", " 不残留逗号
-  assert.equal(dupPairs[1].querySelector(".user-reply-header-tag"), null);
-  const dupEntries1 = dupPairs[1].querySelectorAll(".user-reply-entry");
-  assert.equal(dupEntries1.length, 2);
-  assert.equal(dupEntries1[1].children[1].textContent, "集成");
+      // 4c) Codex：通过 items.js renderItem 复用同一方案 A 渲染（后缀推荐 + “ — ” 说明拆层）
+      const codexNode = itemsMod.renderItem({
+        id: "u-codex-q", type: "userMessage",
+        _replies: [{ question: "构建产物范围？", answer: "仅提交源码 — 不执行推送与安装包构建 (Recommended)" }],
+      }, null, false, false);
+      const codexEntry = codexNode.querySelector(".user-reply-entry");
+      assert.equal(codexEntry.children[0].textContent, "仅提交源码");
+      assert.equal(codexEntry.children[1].className, "question-rec-badge");
+      assert.equal(codexNode.querySelector(".user-reply-desc").textContent, "不执行推送与安装包构建");
+      assert.equal(codexNode.querySelector(".user-reply-question").hasAttribute("title"), false);
 
-  // 有明确 options（或为空数组）但用户自由输入含 “ — ” 或“（推荐）”，以及无 options 时的多行自由文本，均不得误拆成次级说明
-  const freeProseItem = {
-    type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
-    arguments: {
-      questions: [
-        { question: "方案选择？", options: ["方案 A", "方案 B"] },
-        { question: "自由说明？", options: [] },
-      ],
-    },
-    questionAnswers: [
-      { question: "方案选择？", answer: "自定义路线 — 优先兼容旧版（推荐）" },
-      { question: "自由说明？", answer: "先做检查 — 再跑回归" },
-    ],
-  };
-  const freeProseNode = ctx.renderClaudeQuestionReply(ctx.claudeQuestionReplies(freeProseItem), null, "antigravity");
-  assert.equal(freeProseNode.querySelectorAll(".user-reply-desc").length, 0, "未命中已知选项的自由输入不得误拆为 .user-reply-desc");
-  assert.equal(freeProseNode.querySelectorAll(".question-rec-badge").length, 0, "未命中已知选项的自由输入不得误提取推荐徽标");
-  assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[0].textContent, "自定义路线 — 优先兼容旧版（推荐）");
-  assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[1].textContent, "先做检查 — 再跑回归");
+      // 4d) Codex 异步问答提问卡片（经真实 approvals.js renderApprovals -> renderAsyncQuestion）同样按原文位置渲染前置/后置推荐徽标
+      const approvalRoot = makeNode("div", "approval-area");
+      approvalsMod.renderApprovals({
+        root: approvalRoot,
+        thread: {
+          id: "t-codex",
+          requests: [{
+            id: "req-codex",
+            method: "remote/requestUserInputAsync",
+            params: {
+              questions: [{
+                id: "q-async", question: "构建策略？",
+                options: [
+                  { label: "(Recommended) 仅编客户端" },
+                  { label: "完整安装包 (Recommended)" },
+                ],
+              }],
+            },
+          }],
+        },
+      });
+      const codexOptLabels = approvalRoot.querySelectorAll(".question-option-label");
+      assert.equal(codexOptLabels.length, 2);
+      assert.equal(codexOptLabels[0].children[0].className, "question-rec-badge question-rec-badge--prefix", "Codex 异步问答前置推荐须在左侧");
+      assert.equal(codexOptLabels[0].children[1].textContent, "仅编客户端");
+      assert.equal(codexOptLabels[1].children[0].textContent, "完整安装包");
+      assert.equal(codexOptLabels[1].children[1].className, "question-rec-badge", "Codex 异步问答后缀推荐须在右侧");
 
-  const codexMultiLineNode = ctx.renderItem({
-    id: "u-codex-multiline", type: "userMessage",
-    _replies: [{ question: "补充要求？", answer: "第一行：保持默认\n第二行：不要改动 — 保留原有配置" }],
-  }, null, false, false);
-  assert.equal(codexMultiLineNode.querySelector(".user-reply-desc"), null, "多行自由输入不得按“ — ”误拆为说明");
-  assert.equal(codexMultiLineNode.querySelector(".user-reply-entry").textContent, "第一行：保持默认\n第二行：不要改动 — 保留原有配置");
+      // 5) 边界回归：说明内含“（推荐）”不误伤、纯自由/多行文本不误拆“ — ”、重复题干按同位优先、多余逗号与单选不误判多选
+      assert.deepEqual(formMod.splitQuestionOptionDisplay("普通方案 — 仅在无法使用（推荐）方案时选择"), {
+        label: "普通方案",
+        description: "仅在无法使用（推荐）方案时选择",
+        recommended: false,
+        recommendedPosition: null,
+      }, "说明正文自然包含“（推荐）”时不得误判为推荐项或删字");
+      assert.deepEqual(formMod.splitQuestionOptionDisplay("原生脚本（推荐） — 零依赖"), {
+        label: "原生脚本",
+        description: "零依赖",
+        recommended: true,
+        recommendedPosition: "suffix",
+      });
+      assert.deepEqual(formMod.splitQuestionOptionDisplay("  (Recommended) 快速编译  "), {
+        label: "快速编译",
+        description: "",
+        recommended: true,
+        recommendedPosition: "prefix",
+      });
 
-  // 重复选项 + 冗余逗号 + 超过 32 项多选仍完整解析
-  const manyOptions = Array.from({ length: 35 }, (_, idx) => `选项${idx + 1}`);
-  const manyItem = {
-    type: "dynamicToolCall", source: "claude", tool: "AskUserQuestion", status: "completed",
-    arguments: { questions: [{ question: "全选？", multiSelect: true, options: ["选项1", ...manyOptions] }] },
-    questionAnswers: [{ question: "全选？", answer: `${manyOptions.slice(0, 34).join(", ")}, , ${manyOptions[34]}, ` }],
-  };
-  const manyNode = ctx.renderClaudeQuestionReply(ctx.claudeQuestionReplies(manyItem), null, "claude");
-  assert.equal(manyNode.querySelectorAll(".user-reply-entry").length, 35, "超过 32 项多选与冗余逗号应完整解析且不漏入补充");
+      // 同题干两题按同位优先匹配各自 header/options/multi；header 与题干相同时不重复渲染 tag
+      const dupQItem = {
+        type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+        arguments: {
+          questions: [
+            { header: "前端", question: "确认范围？", options: [{ title: "React" }, { text: "Vue" }] },
+            { header: "确认范围？", question: "确认范围？", is_multi_select: true, options: ["单测", "集成"] },
+          ],
+        },
+        questionAnswers: [
+          { question: "确认范围？", answer: "React, 仅改样式" },
+          { question: "确认范围？", answer: "单测, 集成, " },
+        ],
+      };
+      const dupReplies = questionReplyMod.claudeQuestionReplies(dupQItem);
+      assert.equal(dupReplies[0].header, "前端");
+      assert.equal(dupReplies[0].multi, false);
+      assert.deepEqual([...dupReplies[0].options], ["React", "Vue"]);
+      assert.equal(dupReplies[1].multi, true);
+      const dupNode = questionReplyMod.renderClaudeQuestionReply(dupReplies, null, "antigravity");
+      const dupPairs = dupNode.querySelectorAll(".user-question-reply");
+      assert.equal(dupPairs[0].querySelector(".user-reply-header-tag").textContent, "前端");
+      // 第 1 题为单选 + 补充：只能命中 1 项且无多选圆点
+      const dupEntries0 = dupPairs[0].querySelectorAll(".user-reply-entry");
+      assert.equal(dupEntries0.length, 2);
+      assert.equal(dupEntries0[0].querySelector(".user-reply-multi-dot"), null);
+      assert.equal(dupEntries0[0].textContent, "React");
+      assert.equal(dupEntries0[1].querySelector(".user-reply-note-tag").textContent, "补充");
+      assert.match(dupEntries0[1].textContent, /仅改样式/);
+      // 第 2 题 header 与题干同文时不重复显示标签，且末尾多余 ", " 不残留逗号
+      assert.equal(dupPairs[1].querySelector(".user-reply-header-tag"), null);
+      const dupEntries1 = dupPairs[1].querySelectorAll(".user-reply-entry");
+      assert.equal(dupEntries1.length, 2);
+      assert.equal(dupEntries1[1].children[1].textContent, "集成");
+
+      // 有明确 options（或为空数组）但用户自由输入含 “ — ” 或“（推荐）”，以及无 options 时的多行自由文本，均不得误拆成次级说明
+      const freeProseItem = {
+        type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+        arguments: {
+          questions: [
+            { question: "方案选择？", options: ["方案 A", "方案 B"] },
+            { question: "自由说明？", options: [] },
+          ],
+        },
+        questionAnswers: [
+          { question: "方案选择？", answer: "自定义路线 — 优先兼容旧版（推荐）" },
+          { question: "自由说明？", answer: "先做检查 — 再跑回归" },
+        ],
+      };
+      const freeProseNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(freeProseItem), null, "antigravity");
+      assert.equal(freeProseNode.querySelectorAll(".user-reply-desc").length, 0, "未命中已知选项的自由输入不得误拆为 .user-reply-desc");
+      assert.equal(freeProseNode.querySelectorAll(".question-rec-badge").length, 0, "未命中已知选项的自由输入不得误提取推荐徽标");
+      assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[0].textContent, "自定义路线 — 优先兼容旧版（推荐）");
+      assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[1].textContent, "先做检查 — 再跑回归");
+
+      const codexMultiLineNode = itemsMod.renderItem({
+        id: "u-codex-multiline", type: "userMessage",
+        _replies: [{ question: "补充要求？", answer: "第一行：保持默认\n第二行：不要改动 — 保留原有配置" }],
+      }, null, false, false);
+      assert.equal(codexMultiLineNode.querySelector(".user-reply-desc"), null, "多行自由输入不得按“ — ”误拆为说明");
+      assert.equal(codexMultiLineNode.querySelector(".user-reply-entry").textContent, "第一行：保持默认\n第二行：不要改动 — 保留原有配置");
+
+      // 重复选项 + 冗余逗号 + 超过 32 项多选仍完整解析
+      const manyOptions = Array.from({ length: 35 }, (_, idx) => `选项${idx + 1}`);
+      const manyItem = {
+        type: "dynamicToolCall", source: "claude", tool: "AskUserQuestion", status: "completed",
+        arguments: { questions: [{ question: "全选？", multiSelect: true, options: ["选项1", ...manyOptions] }] },
+        questionAnswers: [{ question: "全选？", answer: `${manyOptions.slice(0, 34).join(", ")}, , ${manyOptions[34]}, ` }],
+      };
+      const manyNode = questionReplyMod.renderClaudeQuestionReply(questionReplyMod.claudeQuestionReplies(manyItem), null, "claude");
+      assert.equal(manyNode.querySelectorAll(".user-reply-entry").length, 35, "超过 32 项多选与冗余逗号应完整解析且不漏入补充");
+    }
+  );
 });
 
 
 test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支持标准协议校验、序列化与动态扩展", async () => {
-  const loaded = await loadHarnessAppSource();
   const themeModuleSource = await readFile(new URL("../../assets/harness/features/appearance/theme.js", import.meta.url), "utf8");
   assert.doesNotMatch(themeModuleSource, /"VS Code Plus"|#16a34a|#1a1c1f/, "theme.js 不得继续硬编码各套正式主题配色");
 
   // 1) 真实磁盘上的 index.json 与 3 套主题 JSON 文件须通过标准协议校验且数值与产品约定一致
+  const themesDir = new URL("../../assets/harness/themes/", import.meta.url);
+  const rawManifest = JSON.parse(await readFile(new URL("index.json", themesDir), "utf8"));
   const themeFiles = await import("../../assets/harness/features/appearance/theme-files.js");
-  const manifest = themeFiles.parseThemeManifest(loaded.builtinThemeAssets.manifest);
+  const manifest = themeFiles.parseThemeManifest(rawManifest);
   assert.equal(manifest.defaultTheme, "elver");
   assert.deepEqual(manifest.themes.map(item => item.id), ["elver", "chatgpt", "vscode-plus"]);
-  const docs = Object.fromEntries(loaded.builtinThemeAssets.themes.map(raw => {
+  const rawThemeDocs = await Promise.all(
+    manifest.themes.map(async entry => JSON.parse(await readFile(new URL(entry.file, themesDir), "utf8")))
+  );
+  const docs = Object.fromEntries(rawThemeDocs.map(raw => {
     const parsed = themeFiles.parseThemeDocument(raw, { expectedId: raw.id });
     const roundTrip = themeFiles.parseThemeDocument(themeFiles.serializeThemeDocument(parsed), { expectedId: raw.id });
     assert.deepEqual(roundTrip, parsed, `${raw.id}.json 序列化后须可无损重新解析`);
@@ -2643,43 +3033,6 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
       dark: { background: "#2e3440", foreground: "#eceff4", accent: "#88c0d0", button: "#a3be8c", contrast: 60 },
     },
   };
-  const disk = storage();
-  const coldCtx = rawVm.createContext({
-    localStorage: disk,
-    matchMedia: () => ({ matches: false }),
-    recordDiagnostic() {},
-    isAndroidContainer: () => false,
-    setTimeout, clearTimeout, AbortController,
-  });
-  const api = rawVm.runInContext(
-    `(() => {\n${loaded.moduleText("features/appearance/theme-files.js")}\n${loaded.moduleText("features/appearance/theme.js")}\nreturn {
-      appearanceThemes, listAppearanceThemes, loadBuiltinThemes, reconcileAppearanceWithThemes,
-      readAppearance, localAppearance, recordAppearanceColorOverride, selectAppearanceThemePreset,
-      upsertAppearanceTheme, removeAppearanceTheme, resetAppearanceThemeRegistry,
-      getAppearance: () => appearance, setAppearance, isLoaded: () => builtinThemesLoaded
-    };})()`,
-    coldCtx,
-  );
-
-  // 3a) 启动时先从 localStorage 恢复老用户自定义配色（此时内置主题 JSON 尚未加载完成）
-  disk.setItem("elves-web-appearance", JSON.stringify({
-    theme: "dark",
-    themePreset: "vscode-plus",
-    palettes: {
-      elver: { light: { button: "#123456", contrast: 0 } },
-      "vscode-plus": { dark: { button: "#abcdef", contrast: 100 } },
-    },
-  }));
-  api.setAppearance(api.readAppearance());
-  assert.equal(api.isLoaded(), false);
-  assert.equal(api.getAppearance().themePreset, "vscode-plus");
-  assert.equal(api.getAppearance().colors.dark.button, "#abcdef");
-  // 未加载完前若保存其他设置，不得将临时兜底色固化写入其他未加载主题
-  const preLoadSaved = api.localAppearance();
-  assert.equal(preLoadSaved.palettes.elver?.dark, undefined);
-  assert.equal(preLoadSaved.palettes.elver?.light?.button, "#123456");
-
-  // 3b) 异步加载包含新增第 4 套主题与 1 个损坏条目的清单，单文件损坏不影响其余主题，且扩展主题立即可用
   const filesByUrl = new Map([
     ["/themes/index.json", {
       schemaVersion: 1,
@@ -2700,123 +3053,152 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
     if (!filesByUrl.has(url)) return { ok: false, status: 404, async json() { return {}; } };
     return { ok: true, status: 200, async json() { return structuredClone(filesByUrl.get(url)); } };
   };
-  const loadedResult = await api.loadBuiltinThemes({ fetchImpl: mockFetch });
-  assert.equal(loadedResult.ok, true);
-  assert.equal(loadedResult.failed.length, 1);
-  assert.equal(loadedResult.failed[0].id, "broken-theme");
-  assert.deepEqual(Array.from(api.listAppearanceThemes(), item => item.id), ["elver", "chatgpt", "vscode-plus", "nord-frost"]);
 
-  // 3c) 合并后保留用户原有自定义值，同时用 JSON 真实默认值补齐未改动的字段及新增主题
-  api.reconcileAppearanceWithThemes();
-  const merged = api.getAppearance();
-  assert.equal(merged.themePreset, "vscode-plus");
-  assert.equal(merged.colors.dark.button, "#abcdef");
-  assert.equal(merged.colors.dark.contrast, 100);
-  assert.equal(merged.colors.dark.background, "#1f1f1f", "未自定义的背景须来自 vscode-plus.json");
-  assert.equal(merged.palettes.elver.light.button, "#123456", "保留其他主题已自定义的按钮色");
-  assert.equal(merged.palettes.elver.dark.button, "#16a34a", "未自定义的 Elver 深色按钮须还原自 elver.json，不被兜底色污染");
-  assert.equal(merged.palettes.elver.dark.background, "#222222");
-  assert.equal(merged.palettes["nord-frost"].dark.accent, "#88c0d0", "扩展主题 JSON 须自动进入可用色板");
-
-  // 3d) 后续导入自定义主题可通过 upsertAppearanceTheme 注册，且 removeAppearanceTheme 不允许删除内置主题
-  api.upsertAppearanceTheme({
-    schemaVersion: 1, id: "custom-sunset", label: "Custom Sunset",
-    colors: {
-      light: { background: "#fff7ed", foreground: "#431407", accent: "#ea580c", contrast: 45 },
-      dark: { background: "#1c1917", foreground: "#fafaf9", accent: "#fb923c", contrast: 60 },
+  const disk = createMemoryStorage();
+  await withHarnessMocks(
+    {
+      "diagnostics.js": { recordDiagnostic: noop },
+      "platform.js": { isAndroidContainer: () => false },
     },
-  });
-  assert.equal(api.selectAppearanceThemePreset("custom-sunset"), true);
-  assert.equal(api.getAppearance().colors.dark.accent, "#fb923c");
-  assert.equal(api.removeAppearanceTheme("elver"), false, "内置主题不可删除");
-  assert.equal(api.removeAppearanceTheme("custom-sunset"), true, "自定义主题允许移除");
+    async loader => {
+      const [tfMod, themeMod] = await Promise.all([
+        loader.importModule("features/appearance/theme-files.js"),
+        loader.importModule("features/appearance/theme.js"),
+      ]);
 
-  // 3e) 清单全部加载失败时安全降级不抛异常
-  api.resetAppearanceThemeRegistry();
-  const failedResult = await api.loadBuiltinThemes({
-    fetchImpl: async () => ({ ok: false, status: 503, async json() { return {}; } }),
-    force: true,
-  });
-  assert.equal(failedResult.ok, false);
-  assert.equal(api.isLoaded(), false);
+      // 3a) 启动时先从 localStorage 恢复老用户自定义配色（此时内置主题 JSON 尚未加载完成）
+      disk.setItem("elves-web-appearance", JSON.stringify({
+        theme: "dark",
+        themePreset: "vscode-plus",
+        palettes: {
+          elver: { light: { button: "#123456", contrast: 0 } },
+          "vscode-plus": { dark: { button: "#abcdef", contrast: 100 } },
+        },
+      }));
+      themeMod.setAppearance(themeMod.readAppearance());
+      assert.equal(tfMod.builtinThemesLoaded, false);
+      assert.equal(themeMod.appearance.themePreset, "vscode-plus");
+      assert.equal(themeMod.appearance.colors.dark.button, "#abcdef");
+      // 未加载完前若保存其他设置，不得将临时兜底色固化写入其他未加载主题
+      const preLoadSaved = themeMod.localAppearance();
+      assert.equal(preLoadSaved.palettes.elver?.dark, undefined);
+      assert.equal(preLoadSaved.palettes.elver?.light?.button, "#123456");
 
-  // 3f) 首次冷启动（localStorage 为空）：reconcileAppearanceWithThemes 必须完整还原 elver.json 配色，
-  // 绝不能把启动初期的 fallbackThemePalette（#171717/#1f1f1f）误当用户覆盖合并进 Elver
-  const freshDisk = new Map();
-  const freshCtx = rawVm.createContext({
-    localStorage: {
-      getItem: key => freshDisk.has(key) ? freshDisk.get(key) : null,
-      setItem: (key, value) => freshDisk.set(key, String(value)),
-      removeItem: key => freshDisk.delete(key),
+      // 3b) 异步加载包含新增第 4 套主题与 1 个损坏条目的清单，单文件损坏不影响其余主题，且扩展主题立即可用
+      const loadedResult = await tfMod.loadBuiltinThemes({ fetchImpl: mockFetch });
+      assert.equal(loadedResult.ok, true);
+      assert.equal(loadedResult.failed.length, 1);
+      assert.equal(loadedResult.failed[0].id, "broken-theme");
+      assert.deepEqual(Array.from(tfMod.listAppearanceThemes(), item => item.id), ["elver", "chatgpt", "vscode-plus", "nord-frost"]);
+
+      // 3c) 合并后保留用户原有自定义值，同时用 JSON 真实默认值补齐未改动的字段及新增主题
+      themeMod.reconcileAppearanceWithThemes();
+      const merged = themeMod.appearance;
+      assert.equal(merged.themePreset, "vscode-plus");
+      assert.equal(merged.colors.dark.button, "#abcdef");
+      assert.equal(merged.colors.dark.contrast, 100);
+      assert.equal(merged.colors.dark.background, "#1f1f1f", "未自定义的背景须来自 vscode-plus.json");
+      assert.equal(merged.palettes.elver.light.button, "#123456", "保留其他主题已自定义的按钮色");
+      assert.equal(merged.palettes.elver.dark.button, "#16a34a", "未自定义的 Elver 深色按钮须还原自 elver.json，不被兜底色污染");
+      assert.equal(merged.palettes.elver.dark.background, "#222222");
+      assert.equal(merged.palettes["nord-frost"].dark.accent, "#88c0d0", "扩展主题 JSON 须自动进入可用色板");
+
+      // 3d) 后续导入自定义主题可通过 upsertAppearanceTheme 注册，且 removeAppearanceTheme 不允许删除内置主题
+      tfMod.upsertAppearanceTheme({
+        schemaVersion: 1, id: "custom-sunset", label: "Custom Sunset",
+        colors: {
+          light: { background: "#fff7ed", foreground: "#431407", accent: "#ea580c", contrast: 45 },
+          dark: { background: "#1c1917", foreground: "#fafaf9", accent: "#fb923c", contrast: 60 },
+        },
+      });
+      assert.equal(themeMod.selectAppearanceThemePreset("custom-sunset"), true);
+      assert.equal(themeMod.appearance.colors.dark.accent, "#fb923c");
+      assert.equal(tfMod.removeAppearanceTheme("elver"), false, "内置主题不可删除");
+      assert.equal(tfMod.removeAppearanceTheme("custom-sunset"), true, "自定义主题允许移除");
+
+      // 3e) 清单全部加载失败时安全降级不抛异常
+      tfMod.resetAppearanceThemeRegistry();
+      const failedResult = await tfMod.loadBuiltinThemes({
+        fetchImpl: async () => ({ ok: false, status: 503, async json() { return {}; } }),
+        force: true,
+      });
+      assert.equal(failedResult.ok, false);
+      assert.equal(tfMod.builtinThemesLoaded, false);
     },
-    matchMedia: () => ({ matches: false }),
-    recordDiagnostic() {},
-    isAndroidContainer: () => false,
-    setTimeout, clearTimeout, AbortController,
-  });
-  const freshApi = rawVm.runInContext(
-    `(() => {\n${loaded.moduleText("features/appearance/theme-files.js")}\n${loaded.moduleText("features/appearance/theme.js")}\nreturn {
-      loadBuiltinThemes, reconcileAppearanceWithThemes, readAppearance, clearPendingThemeOverrides,
-      consumeRepairedThemeFallback, resetAppearanceThemeRegistry, defaultAppearance,
-      getAppearance: () => appearance, setAppearance
-    };})()`,
-    freshCtx,
+    { globals: { localStorage: disk, matchMedia: () => ({ matches: false }) } }
   );
-  const freshLoaded = await freshApi.loadBuiltinThemes({ fetchImpl: mockFetch });
-  assert.equal(freshLoaded.ok, true);
-  freshApi.reconcileAppearanceWithThemes();
-  assert.deepEqual(structuredClone(freshApi.getAppearance().palettes.elver), docs.elver.colors,
-    "首次冷启动加载 elver.json 后明暗配色必须与 elver.json 完全一致，不得残留 #171717/#1f1f1f 兜底色");
-  assert.deepEqual(structuredClone(freshApi.getAppearance().colors), docs.elver.colors);
-  assert.equal(freshApi.consumeRepairedThemeFallback(), false, "干净首次启动不触发污染自愈标记");
 
-  // 3g) 主题未加载前触发“恢复默认外观”（clearPendingThemeOverrides）后再完成加载，也不得被兜底色污染
-  freshApi.resetAppearanceThemeRegistry();
-  freshApi.clearPendingThemeOverrides();
-  freshApi.setAppearance(freshApi.defaultAppearance("light"));
-  await freshApi.loadBuiltinThemes({ fetchImpl: mockFetch, force: true });
-  freshApi.reconcileAppearanceWithThemes();
-  assert.deepEqual(structuredClone(freshApi.getAppearance().palettes.elver), docs.elver.colors,
-    "加载前恢复默认外观后再合并内置主题，仍须保留 elver.json 真实配色");
-
-  // 3h) 已遭旧版冷启动污染并落盘的 localStorage（明暗均匹配 fallbackThemePalette + elver 默认按钮色）启动后自动自愈，
-  // 同时保留用户的 themeMode 及其他主题自定义配色
-  freshApi.resetAppearanceThemeRegistry();
-  freshDisk.set("elves-web-appearance", JSON.stringify({
-    theme: "light",
-    themeMode: "auto",
-    themePreset: "elver",
-    palettes: {
-      elver: {
-        light: { background: "#ffffff", foreground: "#1f1f1f", accent: "#171717", button: "#16a34a", contrast: 45 },
-        dark: { background: "#171717", foreground: "#ededed", accent: "#ededed", button: "#16a34a", contrast: 60 },
-      },
-      "vscode-plus": { light: { accent: "#225588" } },
+  // 3f-3i) 首次冷启动（localStorage 为空）：reconcileAppearanceWithThemes 必须完整还原 elver.json 配色，
+  // 绝不能把启动初期的 fallbackThemePalette（#171717/#1f1f1f）误当用户覆盖合并进 Elver
+  const freshDisk = createMemoryStorage();
+  await withHarnessMocks(
+    {
+      "diagnostics.js": { recordDiagnostic: noop },
+      "platform.js": { isAndroidContainer: () => false },
     },
-  }));
-  freshApi.setAppearance(freshApi.readAppearance());
-  await freshApi.loadBuiltinThemes({ fetchImpl: mockFetch, force: true });
-  freshApi.reconcileAppearanceWithThemes();
-  assert.equal(freshApi.consumeRepairedThemeFallback(), true, "命中兜底色污染指纹时须触发自愈写回标记");
-  assert.equal(freshApi.getAppearance().themeMode, "auto", "自愈不得丢弃用户已保存的自动明暗模式");
-  assert.deepEqual(structuredClone(freshApi.getAppearance().palettes.elver), docs.elver.colors, "被污染的 Elver 配色须自动还原为 elver.json");
-  assert.equal(freshApi.getAppearance().palettes["vscode-plus"].light.accent, "#225588", "自愈不得影响其他主题的自定义颜色");
+    async loader => {
+      const [tfMod, themeMod] = await Promise.all([
+        loader.importModule("features/appearance/theme-files.js"),
+        loader.importModule("features/appearance/theme.js"),
+      ]);
+      const freshLoaded = await tfMod.loadBuiltinThemes({ fetchImpl: mockFetch });
+      assert.equal(freshLoaded.ok, true);
+      themeMod.reconcileAppearanceWithThemes();
+      assert.deepEqual(structuredClone(themeMod.appearance.palettes.elver), docs.elver.colors,
+        "首次冷启动加载 elver.json 后明暗配色必须与 elver.json 完全一致，不得残留 #171717/#1f1f1f 兜底色");
+      assert.deepEqual(structuredClone(themeMod.appearance.colors), docs.elver.colors);
+      assert.equal(themeMod.consumeRepairedThemeFallback(), false, "干净首次启动不触发污染自愈标记");
 
-  // 3i) 用户真实手动把 Elver 浅色强调色改为 #171717（仅改单项，非全套兜底污染）时必须完整保留
-  freshApi.resetAppearanceThemeRegistry();
-  freshDisk.set("elves-web-appearance", JSON.stringify({
-    theme: "light",
-    themePreset: "elver",
-    palettes: {
-      elver: {
-        light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#171717", button: "#16a34a", contrast: 45 },
-        dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 },
-      },
+      // 3g) 主题未加载前触发“恢复默认外观”（clearPendingThemeOverrides）后再完成加载，也不得被兜底色污染
+      tfMod.resetAppearanceThemeRegistry();
+      themeMod.clearPendingThemeOverrides();
+      themeMod.setAppearance(themeMod.defaultAppearance("light"));
+      await tfMod.loadBuiltinThemes({ fetchImpl: mockFetch, force: true });
+      themeMod.reconcileAppearanceWithThemes();
+      assert.deepEqual(structuredClone(themeMod.appearance.palettes.elver), docs.elver.colors,
+        "加载前恢复默认外观后再合并内置主题，仍须保留 elver.json 真实配色");
+
+      // 3h) 已遭旧版冷启动污染并落盘的 localStorage（明暗均匹配 fallbackThemePalette + elver 默认按钮色）启动后自动自愈，
+      // 同时保留用户的 themeMode 及其他主题自定义配色
+      tfMod.resetAppearanceThemeRegistry();
+      freshDisk.setItem("elves-web-appearance", JSON.stringify({
+        theme: "light",
+        themeMode: "auto",
+        themePreset: "elver",
+        palettes: {
+          elver: {
+            light: { background: "#ffffff", foreground: "#1f1f1f", accent: "#171717", button: "#16a34a", contrast: 45 },
+            dark: { background: "#171717", foreground: "#ededed", accent: "#ededed", button: "#16a34a", contrast: 60 },
+          },
+          "vscode-plus": { light: { accent: "#225588" } },
+        },
+      }));
+      themeMod.setAppearance(themeMod.readAppearance());
+      await tfMod.loadBuiltinThemes({ fetchImpl: mockFetch, force: true });
+      themeMod.reconcileAppearanceWithThemes();
+      assert.equal(themeMod.consumeRepairedThemeFallback(), true, "命中兜底色污染指纹时须触发自愈写回标记");
+      assert.equal(themeMod.appearance.themeMode, "auto", "自愈不得丢弃用户已保存的自动明暗模式");
+      assert.deepEqual(structuredClone(themeMod.appearance.palettes.elver), docs.elver.colors, "被污染的 Elver 配色须自动还原为 elver.json");
+      assert.equal(themeMod.appearance.palettes["vscode-plus"].light.accent, "#225588", "自愈不得影响其他主题的自定义颜色");
+
+      // 3i) 用户真实手动把 Elver 浅色强调色改为 #171717（仅改单项，非全套兜底污染）时必须完整保留
+      tfMod.resetAppearanceThemeRegistry();
+      freshDisk.setItem("elves-web-appearance", JSON.stringify({
+        theme: "light",
+        themePreset: "elver",
+        palettes: {
+          elver: {
+            light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#171717", button: "#16a34a", contrast: 45 },
+            dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 },
+          },
+        },
+      }));
+      themeMod.setAppearance(themeMod.readAppearance());
+      await tfMod.loadBuiltinThemes({ fetchImpl: mockFetch, force: true });
+      themeMod.reconcileAppearanceWithThemes();
+      assert.equal(themeMod.consumeRepairedThemeFallback(), false, "用户真实手动改色不得误判为兜底污染");
+      assert.equal(themeMod.appearance.palettes.elver.light.accent, "#171717", "保留用户手动设置的浅色强调色");
     },
-  }));
-  freshApi.setAppearance(freshApi.readAppearance());
-  await freshApi.loadBuiltinThemes({ fetchImpl: mockFetch, force: true });
-  freshApi.reconcileAppearanceWithThemes();
-  assert.equal(freshApi.consumeRepairedThemeFallback(), false, "用户真实手动改色不得误判为兜底污染");
-  assert.equal(freshApi.getAppearance().palettes.elver.light.accent, "#171717", "保留用户手动设置的浅色强调色");
+    { globals: { localStorage: freshDisk, matchMedia: () => ({ matches: false }) } }
+  );
 });
