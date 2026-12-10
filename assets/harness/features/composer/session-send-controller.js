@@ -1863,21 +1863,18 @@ export function createSessionSendController({
         recordDiagnostic("remote.send.reload", { phase: "failure", errorType: error?.name || "Error" });
       } else if (!error?.deliveryPending) {
         const failure = classifyInlineSendFailure(action, wasCreating ? "" : id, error);
-        if (failure.inline && !wasCreating && id) {
+        if (failure.inline && !wasCreating && id && !failure.backendAuthRequired) {
           setThreadInlineError(id, {
             source: backend,
-            message: failure.message
-              || (failure.backendAuthRequired
-                ? "当前实例尚未登录，请先完成登录后重试"
-                : failure.code ? `HTTP ${failure.code}` : "发送失败"),
+            message: failure.message || (failure.code ? `HTTP ${failure.code}` : "发送失败"),
             ...(failure.code ? { statusCode: failure.code } : {}),
-            ...(failure.backendAuthRequired ? { backendAuthRequired: true } : {}),
             statusCodeSource: "localFallback",
             inlineSendFailure: true
           });
           if (isOnOriginTarget()) pane.scheduleMessages();
         } else {
-          receiptNotice(owner, error?.message || "发送失败", true);
+          // 用户要求（2026-12-09）：账号已退出/未登录时，无论新建会话还是已有会话，发送失败均仅通过顶部 Toast 提醒“账号未登录”，不在会话正文内渲染错误条。
+          receiptNotice(owner, failure.backendAuthRequired ? "账号未登录" : (error?.message || "发送失败"), true);
         }
       }
     } finally {

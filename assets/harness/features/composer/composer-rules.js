@@ -1282,9 +1282,10 @@ export function classifyInlineSendFailure(action, threadId, error) {
   const msg = typeof error?.message === "string" ? error.message : "";
   const backendAuthRequired = error?.backendAuthRequired === true || code === 424;
   const isLocalPolicyReject = code === 403 && /只读|暂存|远程|未开启|已关闭|不支持|无权/u.test(msg);
-  const inline = action === "send" && !!threadId && !isLocalPolicyReject && (
-    backendAuthRequired
-    || [401, 402, 403, 424, 500, 502, 503, 504].includes(code)
+  // 用户要求（2026-12-09）：账号未登录（backendAuthRequired / 424）发送失败时仅通过顶部 Toast 提醒“账号未登录”，
+  // 不在会话正文内渲染内联错误条（新建会话与已有会话保持一致）；其他阻断错误继续按正文内联错误展示。
+  const inline = action === "send" && !!threadId && !isLocalPolicyReject && !backendAuthRequired && (
+    [401, 402, 403, 500, 502, 503, 504].includes(code)
     || /authentication|unauthorized|please\s+sign\s+in|forbidden|not\s+logged\s+in|subscription_required|billing|credit\s+balance|unsupported_country_region_territory|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu.test(msg)
   );
   return { inline, code, message: msg, backendAuthRequired };

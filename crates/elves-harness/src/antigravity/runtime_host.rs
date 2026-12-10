@@ -87,6 +87,15 @@ impl Antigravity {
                 let _stage = crate::send_timing::stage("agyAcpInitializeMs");
                 client.initialize().await?
             };
+            // 用户要求（2026-12-09）：账号未登录时新建/启动会话必须直接失败并提示“账号未登录”，
+            // 绝不能直接调用 `authenticate("oauth-personal")` 触发 `agy acp` 自动拉起浏览器弹出 OAuth 登录链接。
+            // 与 discovery_read.rs / usage.rs 保持一致：先调用只读 `session/list` 预检登录态，
+            // 未登录时立即返回 -32000（backendAuthRequired），仅非未登录的兼容错误（如未实现 session/list 的单测桩）才继续握手。
+            if let Err(err) = client.session_list().await
+                && acp::needs_login(&err)
+            {
+                return Err(ApiError::backend_auth_required("账号未登录").into());
+            }
             let auth = {
                 let _stage = crate::send_timing::stage("agyAcpAuthenticateMs");
                 client.authenticate("oauth-personal").await?
@@ -114,13 +123,17 @@ impl Antigravity {
                 })
             }
             Err(err) => {
+                let is_login_required = acp::needs_login(&err);
                 if let Some(account) = &account
-                    && acp::needs_login(&err)
+                    && is_login_required
                 {
                     self.update_quota_identity(&c.config, Some((&account.scope, None, None, true)))
                         .await;
                 }
                 client.close().await;
+                if is_login_required {
+                    return Err(ApiError::backend_auth_required("账号未登录").into());
+                }
                 Err(err)
             }
         }

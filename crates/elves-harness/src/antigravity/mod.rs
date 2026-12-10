@@ -2086,6 +2086,12 @@ impl Antigravity {
         let mut updates = Vec::new();
         let outcome = async {
             let _init = client.initialize().await?;
+            // 先调用只读 session/list 确认已登录，避免账号退出时后台历史同步触发 authenticate 拉起浏览器 OAuth 弹窗。
+            if let Err(err) = client.session_list().await
+                && acp::needs_login(&err)
+            {
+                return Err(ApiError::backend_auth_required("账号未登录").into());
+            }
             let _auth = client.authenticate("oauth-personal").await?;
             let loaded = client.session_load(&c.native_id, &effective_cwd, None).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
