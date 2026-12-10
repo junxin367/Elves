@@ -342,7 +342,8 @@ export function mountInstanceApiSettings({
   }).root;
   emptyModels.hidden = true;
 
-  const modelError = element("p", "instance-api-field-error");
+  // 遵循 DESIGN.md 第 31.1 条：模型表级错误与上方字段错误统一使用 .is-reserved 固定 18px 预留槽，报错或清除时底栏 0px 跳动。
+  const modelError = element("p", "instance-api-field-error is-reserved");
   modelError.setAttribute("role", "alert");
   modelError.hidden = true;
 
@@ -418,7 +419,9 @@ export function mountInstanceApiSettings({
     r.append(makeSkelCtrl(), makeSkelCtrl(), makeSkelCtrl());
     skelTable.append(r);
   }
-  skelModelSection.append(skelModelHead, skelTable);
+  const skelModelErr = element("p", "instance-api-field-error is-reserved");
+  skelModelErr.hidden = true;
+  skelModelSection.append(skelModelHead, skelTable, skelModelErr);
   skeletonForm.append(skelName, skelConn, skelModelSection);
 
   form.append(skeletonForm, fieldsWrap, footer);

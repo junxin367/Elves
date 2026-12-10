@@ -526,9 +526,11 @@ test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨�
   const coldShow = vm1.mounted.show();
   await new Promise(resolve => setTimeout(resolve, 10));
   const identityRow1 = vm1.page.querySelector(".instance-identity-row");
+  const identityCopy1 = vm1.page.querySelector(".instance-identity-copy");
   const identityLabel1 = vm1.page.querySelector(".instance-identity-label");
   const status1 = vm1.page.querySelector(".instance-settings-status");
   assert.equal(identityRow1.hidden, false, "冷启动首读时接入方式行应保留占位高度");
+  assert.ok(identityCopy1?.classList?.contains("appearance-field-copy--compact"), "接入方式行必须挂载 appearance-field-copy--compact 36px 紧凑槽位防止提示显隐引起行高跳动");
   assert.ok(identityLabel1.querySelector(".ui-skel-line"), "接入方式行左侧在骨架态必须为骨架条而非实字“接入方式”");
   assert.ok(vm1.page.querySelector(".instance-settings-content").querySelectorAll(".ui-skel").length >= 4, "正文应渲染纯骨架");
   assert.equal(status1.textContent, "", "已有骨架屏时底栏不得重复显示“正在读取实例设置…”");
@@ -651,6 +653,8 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
   assert.match(styleCss, /\.session-files-meta-bar\{display:flex;align-items:center;/);
   assert.match(styleCss, /\.instruction-skeleton-overlay\{position:absolute;/);
   assert.match(apiSettingsSrc, /instance-api-skeleton-form/);
+  assert.match(apiSettingsSrc, /const modelError = element\("p", "instance-api-field-error is-reserved"\);/);
+  assert.match(apiSettingsSrc, /const skelModelErr = element\("p", "instance-api-field-error is-reserved"\);/);
   assert.doesNotMatch(apiSettingsSrc, /status\.textContent\s*=\s*"正在读取当前实例 API 设置…"/);
   assert.match(scheduledSrc, /scheduled-row-skeleton/);
   assert.match(scheduledSrc, /ui-icon-spinning/);
@@ -1925,6 +1929,8 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
   // 4) 核对本次修复的全部关键样式与源码防回退契约
   assert.match(styleCss, /\.appearance-background-status\.is-reserved\[hidden\]\{display:block!important;visibility:hidden\}/);
   assert.match(styleCss, /\.instance-api-field-error\.is-reserved\[hidden\]\{display:block!important;visibility:hidden\}/);
+  assert.match(styleCss, /\.instance-identity-copy\{gap:2px\}/);
+  assert.match(styleCss, /\.instance-identity-hint\{line-height:16px;max-width:100%\}/);
   assert.match(styleCss, /\.instance-api-skeleton-row\{display:grid;grid-template-columns:minmax\(0,36fr\) minmax\(0,40fr\) minmax\(0,24fr\);/);
   assert.match(styleCss, /@keyframes ui-scanbar\{0%\{transform:translateX\(-100%\)\}100%\{transform:translateX\(300%\)\}\}/);
   assert.match(styleCss, /\.ui-revalidating-bar::after\{width:100%!important;transform:none!important;opacity:\.45\}/);

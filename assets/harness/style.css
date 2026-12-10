@@ -3743,10 +3743,13 @@ body{font-weight:var(--ui-font-weight,400)}
 .ui-state-block.instance-settings-inventory-empty{margin:12px}
 /* 用户要求在「显示此实例」下方增加「接入方式」行：账号模式显示脱敏邮箱+显隐眼睛+20px紫色计划标签；
  * API 模式优先显示设置的名称，留空回退等宽 URL，且仅本机桌面端右侧显示「设置」按钮；
- * 未登录且未接入 API 时采用方案 B（左侧状态说明 + 右侧 28px 纯操作按钮组，与下方「当前版本」28px 按钮齐平，Antigravity 仅显示「登录」）。 */
+ * 未登录且未接入 API 时采用方案 B（左侧状态说明 + 右侧 28px 纯操作按钮组，与下方「当前版本」28px 按钮齐平，Antigravity 仅显示「登录」）；
+ * 遵循 DESIGN.md 第 31 / 31.1 条：.instance-identity-copy 复用 .appearance-field-copy--compact（18px 标题 + 2px 间距 + 16px 提示 = 36px），
+ * 使 Antigravity 补齐邮箱（「正在读取账号邮箱…」）及登录状态提示显隐时，末行严格保持 60px（24px 内边距 + 36px 内容）零跳动。 */
 .instance-identity-row{gap:16px}
-.instance-identity-copy{gap:3px}
+.instance-identity-copy{gap:2px}
 .instance-identity-label{flex:0 0 auto;white-space:nowrap}
+.instance-identity-hint{line-height:16px;max-width:100%}
 .instance-identity-hint[hidden]{display:none}
 .instance-identity-value{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0;flex:0 1 auto}
 .instance-identity-email,.instance-identity-api-name,.instance-identity-url{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;user-select:text}
@@ -3905,7 +3908,9 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-remove-btn .ui-icon{width:16px;height:16px}
 /* API 设置空模型与初始读取失败已统一迁入 ui/state-block.js（D+E 融合紧凑形态），此处仅保留 [hidden] 显隐约束。 */
 .instance-api-empty[hidden],.instance-api-load-error[hidden]{display:none}
-.instance-api-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:24px;padding-top:16px;border-top:1px solid var(--line)}
+/* 复用上方模型表底部 .instance-api-field-error.is-reserved（4px 上边距 + 18px 预留高 = 22px），
+ * 收紧底栏 margin-top 至 6px（合计 28px），保证模型校验报错前后底栏 0px 跳动；同步核对 instance-api-settings.js 的 modelError 与 skelModelErr。 */
+.instance-api-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:6px;padding-top:16px;border-top:1px solid var(--line)}
 .instance-api-status{margin:0;flex:1 1 auto;min-width:0}
 .instance-api-footer-actions{display:flex;align-items:center;gap:12px;margin-left:auto}
 /* 实际请求模型内联下拉菜单挂在 body 顶层，遵循统一菜单层级 var(--layer-menu) 与弹层圆角/阴影/字号变量。 */

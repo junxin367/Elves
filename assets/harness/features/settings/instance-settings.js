@@ -375,7 +375,10 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   const displayCopy = fieldCopy("显示此实例", "所有客户端共用，不影响运行中的任务。");
   const displayCopyHint = displayCopy.children?.[1] || null;
   const identityRow = element("div", "appearance-field instance-identity-row");
-  const identityCopy = element("div", "appearance-field-copy instance-identity-copy");
+  // 遵循 DESIGN.md 第 31 / 31.1 条与用户要求：接入方式行接入 .appearance-field-copy--compact 36px 紧凑槽位
+  // （18px 标题 + 2px 间距 + 16px 提示 = 36px），避免登录过渡态/「正在读取账号邮箱…」提示显隐导致该行在 60px 与 66px 间跳动；
+  // 同步核对 style.css 中 .appearance-field-copy--compact 与 .instance-identity-copy / .instance-identity-hint。
+  const identityCopy = element("div", "appearance-field-copy appearance-field-copy--compact instance-identity-copy");
   const identityLabel = element("span", "appearance-field-title instance-identity-label", "接入方式");
   const identityHint = element("small", "instance-identity-hint");
   identityHint.hidden = true;
