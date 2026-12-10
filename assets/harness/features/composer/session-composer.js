@@ -762,7 +762,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     getScheduleDialog: () => auxController.getScheduleDialog(),
     fitApprovalArea: () => auxController.fitApprovalArea(),
     getOpenFilePaths: target => sessionTools?.getOpenFilePaths?.(target) || [],
-    getCachedChanges: target => sessionTools?.getCachedChanges?.(target) || []
+    getCachedChanges: target => sessionTools?.getCachedChanges?.(target) || [],
+    // ARCH-003 / UI-010 单源门禁：将 sendController.evaluateActionGuards 注入 + 菜单，确保菜单与发送/定时弹窗共享同一份门禁真源。
+    evaluateActionGuards: overrides => sendController.evaluateActionGuards(overrides)
   });
 
   configurePromptEditor(prompt, {

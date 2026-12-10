@@ -1826,7 +1826,8 @@ export function createSessionMenuController({
     const editing = Boolean(editingMsg || activeQueuedEdit);
     const readOnly = Boolean(isReadOnly());
     const instanceId = activePaneInstanceId();
-    const enabled = !instanceId || sessionInstanceEnabled(instanceId);
+    // 与 core/action-guards.js:408 统一三态口径：仅 sessionInstanceEnabled 显式返回 false 时判定停用。
+    const enabled = !instanceId || typeof sessionInstanceEnabled !== "function" || sessionInstanceEnabled(instanceId) !== false;
     const backend = activePaneBackend();
     const usage = contextUsage(t?.tokenUsage);
     const goalReason = state.selectedGoal ? "" : goalComposerReason();
@@ -1860,7 +1861,7 @@ export function createSessionMenuController({
       thread: t,
       threadId: id || null,
       connected: Boolean(paneOnline),
-      instanceEnabled: Boolean(enabled),
+      instanceEnabled: enabled !== false,
       readOnly,
       ownedElsewhere,
       deleting,
@@ -1892,9 +1893,9 @@ export function createSessionMenuController({
     // 仅在旧 VM 源码切片剥离 import（无 action-guards.js 运行时）时退回等价离散判定，确保历史 harness-ui-state 用例零回归。
     const fallbackScheduledDisabled = resolvedGuards
       ? null
-      : (creating || deleting || !!state.selectedGoal || editing || readOnly || !id || !paneOnline || !enabled || busySending || busyStopping);
+      : (creating || deleting || !!state.selectedGoal || editing || readOnly || !id || !paneOnline || enabled === false || busySending || busyStopping);
     addBtn.menuOptions = buildComposerAddMenuOptions({
-      readOnly: readOnly || !enabled,
+      readOnly: readOnly || enabled === false,
       inlineDescriptions: capabilities.allowCreating === true,
       guards: resolvedGuards,
       scheduledSupported,
@@ -1932,7 +1933,7 @@ export function createSessionMenuController({
       imagesDisabled: deleting || !attachments.canAddImages(),
       onChooseImages: () => attachments.chooseImages()
     });
-    addBtn.disabled = readOnly || !enabled || addBtn.menuOptions.every(option => option.disabled);
+    addBtn.disabled = readOnly || enabled === false || addBtn.menuOptions.every(option => option.disabled);
     if (activePopup?.trigger === addBtn) renderPopup({ skipUnchanged: true });
   }
 

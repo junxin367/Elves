@@ -51,7 +51,7 @@ function keyframeStepMap(sheet, name, key) {
 const source = await readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8");
 
 async function harness({ desktop = true, android = false, createSideThread, openImagePreview, openVideoPreview,
-  onSideThreadRead, onSideThreadState, requestRemote: customRequestRemote } = {}) {
+  onSideThreadRead, onSideThreadState, onMobileOverlayChange, requestRemote: customRequestRemote } = {}) {
   const renderers = [], panes = [], disk = new Map(), observers = [], messageListeners = new Set();
   const documentListeners = new Map();
   const windowListeners = new Map();
@@ -347,7 +347,12 @@ async function harness({ desktop = true, android = false, createSideThread, open
         cancelMobileScreenExit: () => {},
         clearMobileScreenRoutes: s => ({ ...(s || {}) }),
         enterMobileScreen: el => { if (el) { el.hidden = false; el.inert = false; } },
-        exitMobileScreen: (_el, _opts, onDone) => { onDone?.(); return { cancel() {} }; },
+        exitMobileScreen: (_el, opts, onDone) => {
+          if (_el) { _el.hidden = true; _el.inert = true; }
+          opts?.onFinish?.();
+          onDone?.();
+          return { active: false, flush() {}, cancel() {} };
+        },
         hasTopModalOrPopup: () => false,
         releaseWorkspaceInertLock: () => {},
         restoreMobileScreenFocus: () => {},
@@ -431,6 +436,7 @@ async function harness({ desktop = true, android = false, createSideThread, open
   const rawApi = mountSessionTools({
     workspace, trigger, getContext: () => state,
     createSideThread, openImagePreview, openVideoPreview, onSideThreadRead, onSideThreadState,
+    onMobileOverlayChange,
     mountConversationPane
   });
   let disposedAll = false;
@@ -450,7 +456,8 @@ async function harness({ desktop = true, android = false, createSideThread, open
   const visibleViews = () => views.children.filter(view => !view.hidden);
   const selected = () => visibleTabs().find(tab => tab.children[0].getAttribute("aria-selected") === "true");
   return { api, state, workspace, sidebar, conversation, trigger, dock, separator, views,
-    tablist, header, toolbar, toggle, empty, renderers, panes, document, media, disk, observers, selected, visibleTabs, visibleViews, messageListeners,
+    tablist, header, toolbar, toggle, empty, renderers, panes, document, window: win, history: historyObj,
+    windowListeners, documentListeners, media, disk, observers, selected, visibleTabs, visibleViews, messageListeners,
     popup: () => currentPopup, popupHistory, openPopup, closePopup, dispose: releaseLoader,
     message: event => { for (const callback of [...messageListeners]) callback(event); } };
 }
@@ -6753,6 +6760,250 @@ test("[Fix-2 / P1-6 & P2-3 回归] 桌面端并发双击同一变更文件不销
     filesRenderer.calls.filter(c => c[0] === "close").length,
     closeCallsBeforeSubagentStale,
     "openSubagents 已推进 mobileOpenChangeEpoch，迟到 openChange 不得再触发 mobile.hide"
+  );
+
+  m.api.dispose();
+});
+
+test("[Fix2-2 / P1-3] 桌面端并发双击「已无差异」新变更文件自动关闭临时标签不残留空标签，已确认命中的标签后续无差异不误关", async () => {
+  const revA = "c".repeat(64);
+  const revB = "d".repeat(64);
+  const deferredLists = [];
+  let currentFiles = [];
+  let currentRev = revA;
+
+  const waitForCalls = async (bucket, count) => {
+    for (let i = 0; i < 30 && bucket.length < count; i++) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    assert.equal(bucket.length, count, `应捕获到 ${count} 次挂起的 /api/workspace/changes 请求`);
+  };
+
+  const h = await harness({
+    desktop: true,
+    requestRemote: async (reqPath, init) => {
+      const reqBody = init?.body ? JSON.parse(init.body) : {};
+      if (String(reqPath).includes("/api/workspace/changes")) {
+        return await new Promise((resolve, reject) => {
+          deferredLists.push({
+            signal: init?.signal || null,
+            resolve: (files = currentFiles, revision = currentRev) =>
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  ok: true,
+                  root: "/repo",
+                  revision,
+                  truncated: false,
+                  files,
+                }),
+              }),
+          });
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          }, { once: true });
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          root: "/repo",
+          revision: currentRev,
+          path: reqBody.path,
+          section: reqBody.section,
+          kind: "text",
+          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const diff = "${reqBody.path}";\n`,
+          truncated: false,
+        }),
+      };
+    },
+  });
+
+  // 1) 并发双击尚无标签且已无差异的新变更文件：
+  //    请求 1 建临时标签（provisionalChange=true），请求 2 复用该标签时不能因 hadExisting=true 跳过关标签。
+  const click1 = h.api.openChange("src/gone.js", { section: "unstaged" });
+  await waitForCalls(deferredLists, 1);
+  assert.equal(h.tablist.children.length, 1, "首次 openChange 应先建临时变更标签");
+
+  const click2 = h.api.openChange("src/gone.js", { section: "unstaged" });
+  await waitForCalls(deferredLists, 2);
+  assert.equal(deferredLists[0].signal?.aborted, true);
+  assert.equal(await click1, false, "被新点击中止的请求 1 返回 false");
+  assert.equal(h.tablist.children.length, 1, "请求 1 过期中止时不得提前销毁请求 2 正在加载的标签");
+
+  // 请求 2 确认该文件确实无差异返回空列表 -> 必须自动关闭临时空标签
+  deferredLists[1].resolve([], revA);
+  assert.equal(await click2, false, "请求 2 确认无差异时须返回 false");
+  assert.equal(h.tablist.children.length, 0, "并发双击已无差异新变更文件后必须自动关闭临时标签，绝不残留空标签");
+
+  // 2) 已确认命中真实差异的标签清除 provisionalChange，后续即便文件无差异也不误关既有标签
+  currentFiles = [{ path: "src/confirmed.js", section: "unstaged", status: "M" }];
+  const confirmedOpen = h.api.openChange("src/confirmed.js", { section: "unstaged" });
+  await waitForCalls(deferredLists, 3);
+  deferredLists[2].resolve(currentFiles, revA);
+  assert.equal(await confirmedOpen, true, "命中真实差异时须返回 true 并清除 provisionalChange");
+  assert.equal(h.tablist.children.length, 1);
+
+  currentFiles = [];
+  currentRev = revB;
+  const reopenAfterClean = h.api.openChange("src/confirmed.js", { section: "unstaged" });
+  await waitForCalls(deferredLists, 4);
+  deferredLists[3].resolve([], revB);
+  assert.equal(await reopenAfterClean, false);
+  assert.equal(h.tablist.children.length, 1, "已确认存在过的既有变更标签在后续无差异时不得被误关");
+
+  h.api.dispose();
+});
+
+test("[Fix2-2 / P1-4 & P2-7] 移动端异步 openChange 期间返回不泄漏 mobileOverride，且返回后经 popstate 重进变更页不被迟到旧请求反杀", async () => {
+  const revA = "e".repeat(64);
+  const deferredLists = [];
+  const listRequestBodies = [];
+  const overlayEvents = [];
+  let ignoreAbort = true;
+
+  const waitForCalls = async (bucket, count) => {
+    for (let i = 0; i < 30 && bucket.length < count; i++) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    assert.equal(bucket.length, count, `应捕获到 ${count} 次 /api/workspace/changes 请求`);
+  };
+
+  const m = await harness({
+    desktop: false,
+    onMobileOverlayChange: active => overlayEvents.push(active),
+    requestRemote: async (reqPath, init) => {
+      const reqBody = init?.body ? JSON.parse(init.body) : {};
+      if (String(reqPath).includes("/api/workspace/changes")) {
+        listRequestBodies.push(reqBody);
+        return await new Promise((resolve, reject) => {
+          deferredLists.push({
+            body: reqBody,
+            signal: init?.signal || null,
+            resolve: (files = []) =>
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  ok: true,
+                  root: "/repo",
+                  revision: revA,
+                  truncated: false,
+                  files,
+                }),
+              }),
+          });
+          if (!ignoreAbort) {
+            init?.signal?.addEventListener("abort", () => {
+              reject(new DOMException("aborted", "AbortError"));
+            }, { once: true });
+          }
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          root: "/repo",
+          revision: revA,
+          path: reqBody.path,
+          section: reqBody.section,
+          kind: "text",
+          diff: `@@ -1,1 +1,2 @@\n const keep = 1;\n+const mobile = "${reqBody.path}";\n`,
+          truncated: false,
+        }),
+      };
+    },
+  });
+
+  m.state.threadId = "thread-main-1";
+  m.api.updateContext();
+
+  // 1) [P1-4] 移动端发起跨项目 openChange（挂起列表请求），在异步等待期间通过页面内返回退出覆盖层：
+  //    因 mobileSwitchDepth 不再跨越 await，onOverlayChange(false) 必须立即清空 mobileOverride 并推进 mobileOpenChangeEpoch。
+  const crossOpen = m.api.openChange("src/cross-leak.js", { section: "unstaged", projectId: "proj-cross-99" });
+  await waitForCalls(deferredLists, 1);
+  assert.equal(listRequestBodies[0].projectId, "proj-cross-99", "首次跨项目 openChange 须携带跨项目上下文");
+  assert.equal(overlayEvents.at(-1), true, "同步切页阶段应激活移动端覆盖层");
+
+  // 模拟用户在异步加载期间触发 Android 返回（直达 requestBack -> hidePage -> finishPageExit -> onOverlayChange(false)）
+  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+    fn({ defaultPrevented: false, preventDefault() {} });
+  }
+  assert.equal(overlayEvents.at(-1), false, "页面内返回后移动端覆盖层应退出");
+
+  // 随即打开主会话自身的文件页与变更页：上下文必须已恢复为 thread-main-1，绝不能泄漏 proj-cross-99！
+  const filesRenderer = m.renderers.find(r => r.kind === "files");
+  assert.ok(filesRenderer, "移动端应已挂载共享文件页实例");
+  assert.equal(filesRenderer.options.getContext().threadId, "thread-main-1", "退出跨项目变更页后 mobileOverride 必须立即清零恢复主会话 threadId");
+  assert.equal(filesRenderer.options.getContext().projectId || "", "", "退出跨项目变更页后不得残留 projectId 覆写");
+
+  m.api.open("changes");
+  await waitForCalls(deferredLists, 2);
+  assert.equal(listRequestBodies[1].threadId, "thread-main-1", "重开主会话变更页须请求主会话 threadId 而非泄漏的跨项目");
+  assert.equal(listRequestBodies[1].projectId, undefined);
+  const closeCallsBeforeLateCross = filesRenderer.calls.filter(c => c[0] === "close").length;
+
+  // 释放前一次跨项目迟到回包 -> 须返回 false 且不得误关当前已打开的主会话变更页
+  deferredLists[0].resolve([]);
+  assert.equal(await crossOpen, false);
+  assert.equal(overlayEvents.at(-1), true, "旧跨项目 openChange 迟到返回 false 不得关闭新打开的主会话变更页");
+  assert.equal(
+    filesRenderer.calls.filter(c => c[0] === "close").length,
+    closeCallsBeforeLateCross,
+    "旧跨项目 openChange 迟到返回 false 不得再次触发 mobile.hide()"
+  );
+  deferredLists[1].resolve([{ path: "src/main-file.js", section: "unstaged", status: "M" }]);
+
+  // 先退回主会话清理历史状态，准备测试 [P2-7]
+  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+    fn({ defaultPrevented: false, preventDefault() {} });
+  }
+  assert.equal(overlayEvents.at(-1), false);
+
+  // 2) [P2-7] 页面内返回退出变更页后，用户随即经浏览器 popstate 重进变更页（未经过 api.open / api.openChange），
+  //    前一次迟到的 openChange 返回 false 绝不得调用 mobile.hide() 反杀经 popstate 重进的变更页！
+  // 先正常打开一次变更页以获取当前 navigationOwner + contextKey 的合法 elvesTools 路由对象
+  m.api.open("changes");
+  await waitForCalls(deferredLists, 3);
+  const savedChangesRouteState = { ...(m.history.state || {}) };
+  assert.ok(savedChangesRouteState.elvesTools?.owner, "应已写入带 navigationOwner 的 elvesTools 历史路由");
+  deferredLists[2].resolve([{ path: "src/popstate-target.js", section: "unstaged", status: "M" }]);
+  for (const fn of [...(m.windowListeners.get("elves-native-back") || [])]) {
+    fn({ defaultPrevented: false, preventDefault() {} });
+  }
+  assert.equal(overlayEvents.at(-1), false);
+
+  // 发起新的 openChange（挂起列表请求，忽略 abort 模拟迟到回包）
+  const popRaceOpen = m.api.openChange("src/popstate-target.js", { section: "unstaged" });
+  await waitForCalls(deferredLists, 4);
+  assert.equal(overlayEvents.at(-1), true);
+
+  // 用户在页面内点返回退出（触发 onOverlayChange(false) -> 递增 mobileOpenChangeEpoch）
+  const detailBackBtn = m.workspace.querySelector(".session-tools-file-screen")?.querySelector(".session-tools-back");
+  assert.ok(detailBackBtn, "应存在变更详情页返回按钮");
+  detailBackBtn.emit("click");
+  assert.equal(overlayEvents.at(-1), false, "点击详情页返回按钮应退出移动端变更覆盖层");
+
+  // 用户随即通过浏览器前进 / popstate 重进变更页
+  for (const fn of [...(m.windowListeners.get("popstate") || [])]) {
+    fn({ state: savedChangesRouteState });
+  }
+  assert.equal(overlayEvents.at(-1), true, "popstate 重进变更页后覆盖层应重新激活");
+  const closeCallsBeforePopStale = filesRenderer.calls.filter(c => c[0] === "close").length;
+
+  // 此时前一次挂起的 openChange 迟到回包返回无差异（触发 openChange 返回 false）
+  deferredLists[3].resolve([]);
+  assert.equal(await popRaceOpen, false, "被页面内返回中断的旧 openChange 须返回 false");
+  assert.equal(overlayEvents.at(-1), true, "onOverlayChange(false) 推进代次后，迟到旧 openChange 绝不能反杀经 popstate 重进的变更页");
+  assert.equal(
+    filesRenderer.calls.filter(c => c[0] === "close").length,
+    closeCallsBeforePopStale,
+    "迟到旧 openChange 绝不能调用 mobile.hide() 关闭 popstate 重进后的变更页"
   );
 
   m.api.dispose();

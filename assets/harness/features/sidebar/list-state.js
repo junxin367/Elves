@@ -114,14 +114,16 @@ export function normalizeTurnOutcome(turn) {
   const status = interrupted ? "interrupted" : hasError ? "failed" : rawStatus;
   const errorText = JSON.stringify(turn?.error ?? "").toLowerCase();
   const httpCode = parseOutcomeHttpCode(turn?.error);
-  const blockedBillingOrAuth = [400, 401, 402, 403].includes(httpCode)
-    || /insufficient_quota|credit balance|billing_not_active|disk quota/u.test(errorText);
-  // 与后端 service_history::latest_turn_outcome 对齐：
-  // 中断轮保持 interrupted，避免重启提示误挂红三角；限流识别排除计费/鉴权错与本地兜底码，避免实时与刷新文案跳变。
+  const blockedBillingOrAuth = turn?.error?.backendAuthRequired === true
+    || Number(turn?.error?.statusCode) === 424 || Number(turn?.error?.code) === 424
+    || [400, 401, 402, 403].includes(httpCode)
+    || /insufficient[\s_-]*(?:quota|balance|credits)|credit balance(?: is too low)?|billing_not_active|billing_error|disk quota|account.*(?:balance|credit)/u.test(errorText);
+  // 与后端 service_history::latest_turn_outcome / is_rate_limit_error 对齐：
+  // 中断轮保持 interrupted，避免重启提示误挂红三角；限流识别排除计费/余额/鉴权错与本地兜底码，避免实时与刷新文案跳变。
   const kind = interrupted ? "interrupted"
     : status === "failed"
       ? (!blockedBillingOrAuth && (httpCode === 429
-        || /rate\s*limit|ratelimit|rate_limit|rate-limit|too many requests|usage[\s_]limit|quota[\s_](?:exceeded|exhausted)|resource_exhausted/u.test(errorText))
+        || /rate\s*limit|ratelimit|rate_limit|rate-limit|too many requests|usage[\s_-]limit|usagelimitexceeded|quota[\s_-](?:exceeded|exhausted)|resource_exhausted/u.test(errorText))
         ? "rateLimit" : "failed")
       : "completed";
   return {

@@ -32,7 +32,9 @@ import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { renderSelectedSkills } from "./selected-skills.js";
 import { scheduledTimeLabel, setSelectedScheduledAt } from "./scheduled-state.js";
-import { privateInputScope, threadReadOnly } from "../session/capabilities.js";
+import {
+  activeBackend, antigravityThreadId, claudeThreadId, conversationBackend, privateInputScope, threadReadOnly
+} from "../session/capabilities.js";
 import { activeInstanceId, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 
@@ -83,17 +85,25 @@ function buildMainScheduleGuardSnapshot(overrides = {}) {
     ? sessionState.thread
     : null;
   const targetId = thread?.id || selectedId;
+  // 回归防护（P1-2）：与 composer.js 保持同一解析优先级，避免 creating=true 时 conversationInstanceId(null) 短路 activeInstanceId()。
+  const backend = creating
+    ? ((typeof activeBackend === "function" ? activeBackend() : "")
+      || (typeof conversationBackend === "function" ? conversationBackend(null) : "codex"))
+    : (thread?.backend
+      || (selectedId && typeof claudeThreadId === "function" && claudeThreadId(selectedId) ? "claude"
+        : selectedId && typeof antigravityThreadId === "function" && antigravityThreadId(selectedId) ? "antigravity"
+        : (typeof conversationBackend === "function" ? conversationBackend(thread || (selectedId ? { id: selectedId } : null)) : "codex")));
   const deleting = !creating && Boolean(targetId && (
     (typeof threadDeletionLocked === "function" && threadDeletionLocked(targetId))
     || (typeof threadDeleted === "function" && threadDeleted(targetId))
   ));
-  const instanceId = (typeof conversationInstanceId === "function"
-    ? conversationInstanceId(thread || (selectedId ? { id: selectedId } : null))
-    : "")
-    || (typeof activeInstanceId === "function" ? activeInstanceId() : "");
+  const instanceId = (typeof activeInstanceId === "function" ? activeInstanceId() : "")
+    || (typeof conversationInstanceId === "function"
+      ? conversationInstanceId(thread || (selectedId ? { id: selectedId } : (creating && backend ? { backend } : null)))
+      : "");
   const instanceEnabled = !instanceId
     || typeof sessionInstanceEnabled !== "function"
-    || sessionInstanceEnabled(instanceId);
+    || sessionInstanceEnabled(instanceId) !== false;
   const activity = !creating && targetId && typeof receiptActivityForThread === "function"
     ? receiptActivityForThread(targetId)
     : null;
@@ -109,13 +119,15 @@ function buildMainScheduleGuardSnapshot(overrides = {}) {
     readOnly: Boolean(threadReadOnly(selectedId)),
     creating,
     hasThread: Boolean(selectedId && thread),
+    backend,
     quotaLimited: Boolean(thread?.quotaLimited),
-    goalMode: Boolean(composerState.selectedGoal),
+    goalMode: Boolean(composerState?.selectedGoal),
     editingMessage: Boolean(editingMsg),
     editingQueued: Boolean(editingQueued),
     editingQueuedLoading: Boolean(editingQueued?.state === "starting" || editingQueued?.hydrating),
-    busySending: Boolean(busy || activity?.busy),
-    busyStopping: Boolean(stopping || activity?.stopping),
+    // 回归防护（P2-5）：兜底分支与 composer.js 对齐，补齐 composerState.sending / composerState.stopping。
+    busySending: Boolean(composerState?.sending || busy || activity?.busy),
+    busyStopping: Boolean(composerState?.stopping || stopping || activity?.stopping),
     pendingReceipt: Boolean(pending),
     attachmentsLoading: getMainPaneAttachments()?.isLoading?.() === true,
     ...overrides

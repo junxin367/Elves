@@ -144,7 +144,7 @@ export function createStore(initialState, options = {}) {
   /** @type {number} */
   let revision = 0;
 
-  /** @type {Set<{ listener: StoreListener<S>, active: boolean }>} */
+  /** @type {Set<{ listener: StoreListener<S>, active: boolean, minRevision: number }>} */
   const subscribers = new Set();
 
   /** @type {number} */
@@ -188,6 +188,9 @@ export function createStore(initialState, options = {}) {
         for (let i = 0; i < entries.length; i += 1) {
           const entry = entries[i];
           if (!entry.active) continue;
+          // 回归防护（P1-1）：订阅代次门禁，确保在回调重入 setState 后动态注册的新订阅者
+          // 绝不会收到注册前或注册当下已提交的旧版本事件，消除跨版本倒退抖动。
+          if (item.context.revision <= entry.minRevision) continue;
           entry.listener(item.nextState, item.prevState, item.context);
         }
       }
@@ -290,7 +293,8 @@ export function createStore(initialState, options = {}) {
     if (typeof listener !== "function") {
       throw new TypeError("subscribe 需要传入监听函数");
     }
-    const entry = { listener, active: true };
+    // 记录注册瞬间的 revision 作为订阅代次下界，仅接收严格晚于该版本的后续变更。
+    const entry = { listener, active: true, minRevision: revision };
     subscribers.add(entry);
     return function unsubscribe() {
       if (!entry.active) return;

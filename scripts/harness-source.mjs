@@ -1085,6 +1085,24 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       scheduledMessagesSupported: () => false, renderScheduledMessages: () => {},
       reloadScheduledMessages: async () => {}, retireScheduledMessageRead: () => {},
     })) if (!Object.hasOwn(context, name)) context[name] = value;
+    const coreStateSyncedSetters = new Set([
+      "setSession", "setSidebar", "setConnected", "setBusy",
+      "setNativeConnectionVersion", "setPageLeaving", "setStopping"
+    ]);
+    // 回归防护（P2-6）：VM 切片注入的 7 个 core/state.js 遗留 setter 均同步调用 syncCoreStateStore，
+    // 确保 VM 内既有切片测试调用旧 setter 后，coreStateStore 也能收到最新状态快照与 revision。
+    const coreStateSetterCode = (setter, field) => {
+      if (setter === "setSession") {
+        return `function setSession(value) { session = value; if (typeof syncCoreStateStore === "function") { const patch = { readOnly: Boolean(value?.readOnly === true || value?.device?.readOnly === true), deviceId: typeof value?.device?.id === "string" ? value.device.id : "" }; if (typeof value?.serverVersion === "string") patch.serverVersion = value.serverVersion; else if (typeof value?.version === "string") patch.serverVersion = value.version; if (typeof value?.appVersion === "string") patch.appVersion = value.appVersion; syncCoreStateStore(patch, "setSession"); } return session; }`;
+      }
+      if (setter === "setSidebar") {
+        return `function setSidebar(value) { sidebar = value; if (typeof syncCoreStateStore === "function") syncCoreStateStore({ sidebar: value }, "setSidebar"); return sidebar; }`;
+      }
+      if (setter === "setNativeConnectionVersion") {
+        return `function setNativeConnectionVersion(value) { nativeConnectionVersion = value; if (typeof syncCoreStateStore === "function") syncCoreStateStore({ nativeConnectionVersion: Number.isFinite(value) ? value : 0 }, "setNativeConnectionVersion"); return nativeConnectionVersion; }`;
+      }
+      return `function ${setter}(value) { ${field} = value; if (typeof syncCoreStateStore === "function") syncCoreStateStore({ ${field}: Boolean(value) }, ${JSON.stringify(setter)}); return ${field}; }`;
+    };
     const declaredInCode = name => new RegExp(`\\b(?:function|const|let|var|class)\\s+${name}\\b`).test(code);
     const missing = name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\(`).test(code);
     // 回执测试使用真实的按请求登记、输入锁和页面归属；同一 VM 只装配一次，两个 iframe 分属两个 VM。
@@ -1099,7 +1117,14 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         syncNoticeOwner() {}, privateInputScope: v => v?.device?.id ? JSON.stringify([v.device.id, v.device.createdAtMs ?? null]) : null
       })) if (!Object.hasOwn(context, k) && !declaredInCode(k)) context[k] = v;
       for (const [name, field] of [["setPending","pending"],["setBusy","busy"],["setSending","sending"],["setStopping","stopping"]]) {
-        if (!Object.hasOwn(context, name)) runInContext(`function ${name}(value) { return ${field} = value; }`, context);
+        if (!Object.hasOwn(context, name) && !declaredInCode(name)) {
+          runInContext(
+            coreStateSyncedSetters.has(name)
+              ? coreStateSetterCode(name, field)
+              : `function ${name}(value) { return ${field} = value; }`,
+            context
+          );
+        }
       }
       for (const [path, names] of [["receipt-context", scopeNames], ["receipt-registry", recordNames]]) {
         if (names.every(k => Object.hasOwn(context, k))) continue;
@@ -1678,8 +1703,10 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       "setSelectedModel", "setSelectedEffort", "setModelChoiceVersion",
       "setSelectedSkills", "setSelectedFileMentions", "setSelectedInlineQuotes", "setSelectedScheduledAt", "setSelectedGoal"
     ]);
-    for (const [setter, name] of setters) if (missing(setter) && !definitions.some(line => line.startsWith(`function ${setter}(`))) {
-      if (composerSyncedSetters.has(setter)) {
+    for (const [setter, name] of setters) if (missing(setter) && !declaredInCode(setter) && !definitions.some(line => line.startsWith(`function ${setter}(`))) {
+      if (coreStateSyncedSetters.has(setter)) {
+        definitions.push(coreStateSetterCode(setter, name));
+      } else if (composerSyncedSetters.has(setter)) {
         definitions.push(`function ${setter}(value) { ${name} = value; const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null; if (st) st.${name} = value; return ${name}; }`);
       } else if (setter === "setRelatedSessionView") {
         definitions.push(`function setRelatedSessionView(value) { relatedSessionView = value; const mp = typeof getMainConversationPane === "function" ? getMainConversationPane() : null; if (mp && !mp._isSandboxDefault && mp.state) mp.state.relatedView = value ?? null; return relatedSessionView; }`);

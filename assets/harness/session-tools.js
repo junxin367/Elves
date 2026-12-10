@@ -245,9 +245,14 @@ export function mountSessionTools(options) {
       },
       onOverlayChange: active => {
         mobileToolsOverlayActive = active === true;
-        if (!active && !mobileSwitchDepth && mobileOverride) {
-          mobileOverride = null;
-          mobile?.updateContext?.();
+        if (!active && !mobileSwitchDepth) {
+          // 回归防护（P2-7）：移动端页面内返回（requestBack / Esc / Android 返回）退出覆盖层时递增代次，
+          // 防止随即经 popstate 重进变更页后，前一次迟到的 openChange 返回 false 反杀新页面或残留 mobileOverride。
+          ++mobileOpenChangeEpoch;
+          if (mobileOverride) {
+            mobileOverride = null;
+            mobile?.updateContext?.();
+          }
         }
         options.onMobileOverlayChange?.(hasActiveMobileOverlay());
       }
@@ -759,6 +764,7 @@ export function mountSessionTools(options) {
       if (item.kind === "file") void existing.renderer.openFile(item.path, item.line);
       else if (item.kind === "change") {
         if (!item.deferOpen) {
+          existing.provisionalChange = false;
           existing.openChangeEpoch = (existing.openChangeEpoch || 0) + 1;
           void existing.renderer.openChange(item.file, item.list);
         }
@@ -1222,31 +1228,44 @@ export function mountSessionTools(options) {
       const hadExisting = Boolean(ctx?.tabs?.has(key));
       const record = openTab({ ...itemSpec, deferOpen: true });
       if (!record?.renderer?.openChange) return false;
+      // 回归防护（P1-3）：新建临时变更标签在 record 上标记 provisionalChange，
+      // 避免并发双击“已无差异”新变更文件时后发请求因 hadExisting=true 跳过关标签而残留空标签；
+      // 任一次 openChange 确认命中真实差异后立即清除该标记。
+      if (!hadExisting) record.provisionalChange = true;
       // 回归防护（Fix-2 / P1-6）：为桌面端每个变更标签维护 per-record openChangeEpoch，
       // 双击同一变更文件触发并发 openChange 时，旧请求中止返回 false 不得反杀新请求正在加载的标签。
       const openEpoch = (record.openChangeEpoch || 0) + 1;
       record.openChangeEpoch = openEpoch;
       const loaded = await record.renderer.openChange(target);
       if (!loaded) {
-        if (openEpoch === record.openChangeEpoch && !hadExisting && ctx?.tabs?.get(record.key) === record) {
+        if (openEpoch === record.openChangeEpoch && record.provisionalChange && ctx?.tabs?.get(record.key) === record) {
           closeTab(record.key, false, ctx);
         }
         return false;
       }
+      record.provisionalChange = false;
       return true;
     }
     const openEpoch = ++mobileOpenChangeEpoch;
     disposeActiveMobileSubagents();
     mobileTasks?.dispose();
     mobileTasks = null;
-    let loaded = false;
+    // 回归防护（P1-4）：mobileSwitchDepth 仅包裹同步写入 mobileOverride 与同步切页前缀，绝不跨越 await，
+    // 确保异步加载期间用户按返回/Esc/Android 返回退出覆盖层时 onOverlayChange(false) 正常清零 mobileOverride；
+    // 并在 finally 兜底：若同步切页未激活覆盖层，立即清理 mobileOverride 防止跨项目上下文泄漏。
+    let openPromise;
     mobileSwitchDepth++;
     try {
       applyMobileOverride(crossProjectId ? { projectId: crossProjectId } : null);
-      loaded = await mobilePages().openChange(target);
+      openPromise = mobilePages().openChange(target);
     } finally {
       mobileSwitchDepth--;
+      if (!mobileToolsOverlayActive && !mobileSwitchDepth && mobileOverride) {
+        mobileOverride = null;
+        mobile?.updateContext?.();
+      }
     }
+    const loaded = await openPromise;
     if (!loaded) {
       // 回归防护（W5-4）：仅当本次仍为移动端最新打开意图时才隐藏变更页并清理覆盖上下文，
       // 防止异步刷新期间用户已切换到另一变更/文件后被旧请求的 false 返回反杀关闭新页面。

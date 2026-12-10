@@ -23,7 +23,7 @@ import { taskPlanScrollHandled } from "../conversation/task-plan-scroll.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import {
-  antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadReadOnly
+  activeBackend, antigravityThreadId, claudeThreadId, conversationBackend, isActiveThread, privateInputScope, threadReadOnly
 } from "../session/capabilities.js";
 import { activeInstanceId, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
@@ -78,17 +78,23 @@ export function buildMainComposerGuardSnapshot(overrides = {}) {
   const thread = !creating && sessionState.thread && (!selectedId || sessionState.thread.id === selectedId)
     ? sessionState.thread
     : null;
-  const backend = thread?.backend
-    || (selectedId && claudeThreadId(selectedId) ? "claude"
-      : selectedId && antigravityThreadId(selectedId) ? "antigravity"
-      : "codex");
-  const instanceId = (typeof conversationInstanceId === "function"
-    ? conversationInstanceId(thread || (selectedId ? { id: selectedId } : null))
-    : "")
-    || (typeof activeInstanceId === "function" ? activeInstanceId() : "");
+  // 回归防护（P1-2）：新建会话时 thread 与 selectedId 均为空，先调 conversationInstanceId(null) 会按默认 codex 返回 "codex:local"
+  // 并短路 activeInstanceId()，导致停用 codex:local 后新建 Claude/Antigravity 会话被误判为实例停用；
+  // 须优先解析 activeBackend() 与 activeInstanceId()，仅在不可用或返回空字符串时回退。
+  const backend = creating
+    ? ((typeof activeBackend === "function" ? activeBackend() : "")
+      || (typeof conversationBackend === "function" ? conversationBackend(null) : "codex"))
+    : (thread?.backend
+      || (selectedId && claudeThreadId(selectedId) ? "claude"
+        : selectedId && antigravityThreadId(selectedId) ? "antigravity"
+        : "codex"));
+  const instanceId = (typeof activeInstanceId === "function" ? activeInstanceId() : "")
+    || (typeof conversationInstanceId === "function"
+      ? conversationInstanceId(thread || (selectedId ? { id: selectedId } : (creating && backend ? { backend } : null)))
+      : "");
   const instanceEnabled = !instanceId
     || typeof sessionInstanceEnabled !== "function"
-    || sessionInstanceEnabled(instanceId);
+    || sessionInstanceEnabled(instanceId) !== false;
   const deleting = !creating && Boolean(selectedId && (
     (typeof threadDeletionLocked === "function" && threadDeletionLocked(selectedId))
     || (typeof threadDeleted === "function" && threadDeleted(selectedId))
@@ -168,7 +174,8 @@ export function canScheduleMainComposerMessage(overrides = {}) {
     return canScheduleMessage(snapshot);
   }
   return {
-    allowed: Boolean(snapshot.supportsScheduled && snapshot.instanceEnabled && snapshot.connected
+    // 与 core/action-guards.js:408 保持三态口径一致：仅明确为 false 时视为实例停用。
+    allowed: Boolean(snapshot.supportsScheduled && snapshot.instanceEnabled !== false && snapshot.connected
       && !snapshot.deleting && !snapshot.readOnly
       && !snapshot.creating && snapshot.hasThread && !snapshot.goalMode
       && !snapshot.editingMessage && !snapshot.editingQueued && !snapshot.editingQueuedLoading

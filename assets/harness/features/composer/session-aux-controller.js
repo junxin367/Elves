@@ -144,7 +144,7 @@ export function createSessionAuxController({
       threadId: id || null,
       supportsScheduled: session?.capabilities?.scheduledMessages === true,
       connected: Boolean(isPaneOnlineNow()),
-      instanceEnabled: !instanceId || sessionInstanceEnabled(instanceId),
+      instanceEnabled: !instanceId || typeof sessionInstanceEnabled !== "function" || sessionInstanceEnabled(instanceId) !== false,
       deleting,
       readOnly: Boolean(isReadOnly()),
       creating,
@@ -174,7 +174,8 @@ export function createSessionAuxController({
     if (!snapshot.supportsScheduled) {
       return { allowed: false, code: "scheduled_unsupported", reason: "当前服务暂不支持定时发送" };
     }
-    if (!snapshot.instanceEnabled) {
+    // 与 core/action-guards.js:408 统一三态口径：仅显式 false 时视为实例停用。
+    if (snapshot.instanceEnabled === false) {
       return { allowed: false, code: "instance_disabled", reason: "当前会话实例已在设置中停用" };
     }
     if (!snapshot.connected) {
