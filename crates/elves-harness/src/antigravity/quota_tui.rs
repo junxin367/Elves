@@ -1496,6 +1496,13 @@ impl Terminal {
         let job = match ProcessJob::attach(child.as_raw_handle()) {
             Ok(job) => job,
             Err(error) => {
+                // WSL 实例启动回滚同样须先清理 Linux 侧再结束 Windows wsl.exe，避免 Interop 孤儿滞留（AGY-012）。
+                if !config.is_local()
+                    && let Some(path) = wsl_temp_directory(directory.path())
+                {
+                    cleanup_wsl_dir_path(config, &path);
+                    wsl_cleanup.disarm();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 // 读线程尚未启动时先关闭 reader/writer 管道句柄，避免 Windows ConPTY ClosePseudoConsole 挂死。
@@ -1538,6 +1545,13 @@ impl Terminal {
         let reader = match pump {
             Ok(reader) => reader,
             Err(error) => {
+                // WSL 实例先收敛 Linux 进程树再由 Windows ProcessJob 兜底，避免先杀 wslhost.exe 导致 VMBus 泄漏（AGY-012）。
+                if !config.is_local()
+                    && let Some(path) = wsl_temp_directory(directory.path())
+                {
+                    cleanup_wsl_dir_path(config, &path);
+                    wsl_cleanup.disarm();
+                }
                 #[cfg(windows)]
                 job.terminate();
                 let _ = child.kill();
@@ -1864,17 +1878,42 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         let teardown_start = Instant::now();
         let _ = self.send(b"\x1b\x03\x03");
-        #[cfg(unix)]
-        if let Some(pid) = self.child.process_id() {
-            // portable-pty 为子进程创建独立会话，只终止本监控拥有的进程组。
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGTERM);
+        if !self.config.is_local() {
+            // AGY-012：WSL 实例严禁先强杀 Windows 侧 ProcessJob 再清理 Linux，否则阻塞中的 Windows Interop MCP
+            // 会在 Linux 侧遗留 `/init` + `Relay` 孤儿并耗尽 WSL 2 VMBus 通道；必须先完成 Linux 侧优雅收敛，
+            // 等待 wsl.exe 短暂自然退出后，仅在仍未退出时再由 Windows ProcessJob 兜底。
+            cleanup_wsl_dir_path(&self.config, &self.wsl_directory());
+            let wait_deadline = Instant::now() + Duration::from_millis(600);
+            let mut exited = false;
+            loop {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                if Instant::now() >= wait_deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
+            if !exited {
+                #[cfg(windows)]
+                self.job.terminate();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        } else {
+            #[cfg(unix)]
+            if let Some(pid) = self.child.process_id() {
+                // portable-pty 为子进程创建独立会话，只终止本监控拥有的进程组。
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGTERM);
+                }
+            }
+            #[cfg(windows)]
+            self.job.terminate();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        #[cfg(windows)]
-        self.job.terminate();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
         // reader 保持排空，直到关闭 ConPTY/PTY；反过来等待 reader 会造成 ClosePseudoConsole 死锁。
         drop(self.master.take());
         if let Some(reader) = self.reader.take() {
@@ -1884,9 +1923,6 @@ impl Drop for Terminal {
                 outcome,
                 teardown_start.elapsed(),
             );
-        }
-        if !self.config.is_local() {
-            cleanup_wsl_dir_path(&self.config, &self.wsl_directory());
         }
     }
 }

@@ -2204,27 +2204,77 @@ async fn probe_quota_tier_acp(
 
 /// 当 ACP `setup` 意外未返回模型列表时，通过官方 `agy models` 命令兜底解析可用模型。
 pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
+    if !config.is_local() && super::wsl_lifecycle::check_wsl_backoff(&config.distribution).is_some()
+    {
+        return None;
+    }
     // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
     let _lease = super::agy_update::lease_helper(config);
-    let mut cmd = build_isolated_cli_command(config).ok()?;
-    cmd.arg("models");
+    let (mut cmd, wsl_token) = build_graceful_isolated_cli_command(config, &["models"]).ok()?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .ok()?;
-    let text = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut out = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            stdout.take(64 * 1024).read_to_end(&mut out).await.ok()?;
-        }
-        child.wait().await.ok()?.success().then_some(out)
+    let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        let stdout = child.stdout.take().context("stdout 不可用")?;
+        let stderr = child.stderr.take().context("stderr 不可用")?;
+        let (out_res, err_res) = tokio::join!(
+            read_pipe_bounded(stdout, 64 * 1024),
+            read_pipe_bounded(stderr, 16 * 1024),
+        );
+        let (stdout_bytes, _) = out_res?;
+        let (stderr_bytes, _) = err_res.unwrap_or_default();
+        let status = child.wait().await?;
+        Ok::<_, anyhow::Error>((status, stdout_bytes, stderr_bytes))
     })
-    .await
-    .ok()??;
-    parse_agy_models_stdout(&String::from_utf8_lossy(&text))
+    .await;
+    let (status, stdout_bytes, stderr_bytes) = match outcome {
+        Ok(Ok(res)) => {
+            drop(job);
+            res
+        }
+        _ => {
+            super::wsl_lifecycle::finalize_child_and_job(
+                config,
+                wsl_token.as_deref(),
+                &mut child,
+                job,
+                true,
+            )
+            .await;
+            return None;
+        }
+    };
+    let stdout_text = super::wsl_lifecycle::decode_wsl_output(&stdout_bytes);
+    let stderr_text = super::wsl_lifecycle::decode_wsl_output(&stderr_bytes);
+    if !config.is_local() {
+        let wsl_err = super::wsl_lifecycle::extract_wsl_system_error(&stdout_bytes, &stderr_bytes);
+        if wsl_err.is_some()
+            || (!status.success()
+                && (super::wsl_lifecycle::is_wsl_service_resource_error(
+                    &stdout_text,
+                    status.code(),
+                ) || super::wsl_lifecycle::is_wsl_service_resource_error(
+                    &stderr_text,
+                    status.code(),
+                )))
+        {
+            let detail = wsl_err
+                .or_else(|| cli_usage_stderr_summary(&stderr_text))
+                .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
+            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, detail);
+            return None;
+        }
+        super::wsl_lifecycle::record_wsl_success(&config.distribution);
+    }
+    if !status.success() {
+        return None;
+    }
+    parse_agy_models_stdout(&stdout_text)
 }
 
 pub(crate) fn parse_agy_models_stdout(stdout: &str) -> Option<Value> {
@@ -2273,6 +2323,9 @@ pub(crate) fn parse_agy_models_stdout(stdout: &str) -> Option<Value> {
     })
 }
 
+// 向后兼容保留：本机路径直接复用本构造器；WSL 短命令生产路径已切换至 `wsl_lifecycle::build_wsl_graceful_command`
+// （含独立进程组优雅收敛与 `ELVES_AGY_CMD_TOKEN`），保留本函数 WSL 分支以维持现有 `usage::tests` 契约兼容，
+// 计划待 `usage/tests.rs` 契约测试同步迁移至 `wsl_lifecycle` 后于 v0.2.x 移除 WSL 兼容分支。
 fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
     config.validate()?;
     // 用户要求模型与 usage 额度兜底等非交互查询全程无闪窗，同时显式禁用 CLI 自动更新防止衍生弹窗；
@@ -2308,6 +2361,23 @@ fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
             &config.executable,
         ]);
         Ok(cmd)
+    }
+}
+
+/// 构造隔离的官方短命令：本机直起 `agy`，WSL 经 `wsl_lifecycle` 单行进程组优雅退出包装，
+/// 防止慢退出/阻塞 Windows Interop MCP 子进程因 Windows 侧 `ProcessJob` 强杀导致 Linux 孤儿与 VMBus 泄漏（AGY-012）。
+fn build_graceful_isolated_cli_command(
+    config: &EnvConfig,
+    program_args: &[&str],
+) -> anyhow::Result<(Command, Option<String>)> {
+    if config.is_local() {
+        let mut cmd = build_isolated_cli_command(config)?;
+        cmd.args(program_args);
+        Ok((cmd, None))
+    } else {
+        let token = super::wsl_lifecycle::next_wsl_cmd_token();
+        let cmd = super::wsl_lifecycle::build_wsl_graceful_command(config, &token, program_args)?;
+        Ok((cmd, Some(token)))
     }
 }
 
@@ -2900,10 +2970,22 @@ fn cli_usage_json_error_detail(doc: &Value) -> Option<String> {
 /// 经目标实例官方无窗口 `agy usage --json` 获取账户额度（1.5.22+ 稳态主通道及 TUI 失败兜底共用）。
 /// 用户要求（2026-12-05）：不再回退到 `agy -p "/usage"`，低版本不认识该子命令时以 `CliUsageUnsupportedError` 明确标识。
 async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<String>)> {
+    if !config.is_local()
+        && let Some((remaining, last_err)) =
+            super::wsl_lifecycle::check_wsl_backoff(&config.distribution)
+    {
+        anyhow::bail!(
+            "{}",
+            super::wsl_lifecycle::format_wsl_backoff_error(
+                &config.distribution,
+                remaining,
+                &last_err
+            )
+        );
+    }
     // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
     let _lease = super::agy_update::lease_helper(config);
-    let mut cmd = build_isolated_cli_command(config)?;
-    cmd.args(["usage", "--json"]);
+    let (mut cmd, wsl_token) = build_graceful_isolated_cli_command(config, &["usage", "--json"])?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2911,9 +2993,9 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
         .kill_on_drop(true)
         .spawn()
         .context("无法启动 Antigravity usage 兜底进程")?;
-    // 绑定 Windows Job Object（KILL_ON_JOB_CLOSE），确保超时或取消时连带清理包装器/孙进程，防止管道句柄泄漏挂死。
-    #[cfg(windows)]
-    let job = super::quota_tui::ProcessJob::attach(child.raw_handle()).ok();
+    // 绑定 Windows Job Object 仅作为最后兜底：正常路径由 Linux 包装器先收敛全部子进程并待 wsl.exe 退出后再释放；
+    // 超时/异常路径先向 Linux 侧精准发 SIGTERM -> SIGKILL，绝不先硬杀 Windows 端制造 VMBus 通道泄漏（AGY-012）。
+    let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
     let outcome = tokio::time::timeout(CLI_USAGE_FALLBACK_TIMEOUT, async {
         let stdout = child
             .stdout
@@ -2929,61 +3011,101 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
         );
         let (stdout_bytes, stdout_overflow) = out_res?;
         let (stderr_bytes, _) = err_res.unwrap_or_default();
-        anyhow::ensure!(!stdout_overflow, "Antigravity usage 输出超过大小限制");
         let status = child.wait().await?;
-        let success = status.success();
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-        let stderr_email = stderr_text
-            .lines()
-            .find_map(super::quota_identity::authenticated_email);
-        let text = String::from_utf8_lossy(&stdout_bytes);
-        let json_slice = text
-            .find('{')
-            .map(|idx| &text[idx..])
-            .unwrap_or(text.as_ref());
-        let doc = serde_json::from_str::<Value>(json_slice.trim());
-        // 先判定旧版不支持 `agy usage` 子命令，避免旧版 stderr 夹带登录前告警时被误判为 401 登出。
-        if (!success || doc.is_err()) && cli_usage_subcommand_unsupported(&stderr_text) {
-            return Err(anyhow::Error::new(CliUsageUnsupportedError));
-        }
-        if is_cli_usage_unauthenticated(doc.as_ref().ok(), &stderr_text, success) {
-            return Err(
-                super::ApiError::backend_auth_required("Antigravity 当前实例未登录").into(),
-            );
-        }
-        if !success {
-            if let Some(summary) = cli_usage_stderr_summary(&stderr_text) {
-                anyhow::bail!("Antigravity usage 进程未成功结束（{status}）：{summary}");
-            }
-            anyhow::bail!("Antigravity usage 进程未成功结束（{status}）");
-        }
-        let doc = match doc {
-            Ok(doc) => doc,
-            Err(parse_err) => {
-                if let Some(summary) = cli_usage_stderr_summary(&stderr_text) {
-                    return Err(anyhow::Error::new(parse_err)
-                        .context(format!("Antigravity usage 输出 JSON 无效（{summary}）")));
-                }
-                return Err(
-                    anyhow::Error::new(parse_err).context("Antigravity usage 输出 JSON 无效")
-                );
-            }
-        };
-        if let Some(err_detail) = cli_usage_json_error_detail(&doc) {
-            anyhow::bail!("{err_detail}");
-        }
-        Ok::<_, anyhow::Error>((doc, stderr_email))
+        Ok::<_, anyhow::Error>((status, stdout_bytes, stderr_bytes, stdout_overflow))
     })
     .await;
-    if outcome.is_err() {
-        #[cfg(windows)]
-        if let Some(ref job) = job {
-            job.terminate();
+    let (status, stdout_bytes, stderr_bytes, stdout_overflow) = match outcome {
+        Ok(Ok(tuple)) => {
+            drop(job);
+            tuple
         }
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        Ok(Err(err)) => {
+            super::wsl_lifecycle::finalize_child_and_job(
+                config,
+                wsl_token.as_deref(),
+                &mut child,
+                job,
+                true,
+            )
+            .await;
+            return Err(err);
+        }
+        Err(_) => {
+            super::wsl_lifecycle::finalize_child_and_job(
+                config,
+                wsl_token.as_deref(),
+                &mut child,
+                job,
+                true,
+            )
+            .await;
+            anyhow::bail!("Antigravity usage 兜底读取超时");
+        }
+    };
+    anyhow::ensure!(!stdout_overflow, "Antigravity usage 输出超过大小限制");
+    let success = status.success();
+    let stderr_text = super::wsl_lifecycle::decode_wsl_output(&stderr_bytes);
+    let text = super::wsl_lifecycle::decode_wsl_output(&stdout_bytes);
+    if !config.is_local() {
+        let wsl_system_err =
+            super::wsl_lifecycle::extract_wsl_system_error(&stdout_bytes, &stderr_bytes);
+        let is_wsl_sys = wsl_system_err.is_some()
+            || (!success
+                && (super::wsl_lifecycle::is_wsl_service_resource_error(&text, status.code())
+                    || super::wsl_lifecycle::is_wsl_service_resource_error(
+                        &stderr_text,
+                        status.code(),
+                    )));
+        if is_wsl_sys {
+            let detail = wsl_system_err
+                .or_else(|| cli_usage_stderr_summary(&stderr_text))
+                .or_else(|| cli_usage_stderr_summary(&text))
+                .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
+            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, &detail);
+            anyhow::bail!("Antigravity usage WSL 系统异常（{status}）：{detail}");
+        }
+        super::wsl_lifecycle::record_wsl_success(&config.distribution);
     }
-    outcome.context("Antigravity usage 兜底读取超时")?
+    let stderr_email = stderr_text
+        .lines()
+        .find_map(super::quota_identity::authenticated_email);
+    let json_slice = text
+        .find('{')
+        .map(|idx| &text[idx..])
+        .unwrap_or(text.as_str());
+    let doc = serde_json::from_str::<Value>(json_slice.trim());
+    // 先判定旧版不支持 `agy usage` 子命令，避免旧版 stderr 夹带登录前告警时被误判为 401 登出。
+    if (!success || doc.is_err()) && cli_usage_subcommand_unsupported(&stderr_text) {
+        return Err(anyhow::Error::new(CliUsageUnsupportedError));
+    }
+    if is_cli_usage_unauthenticated(doc.as_ref().ok(), &stderr_text, success) {
+        return Err(super::ApiError::backend_auth_required("Antigravity 当前实例未登录").into());
+    }
+    if !success {
+        if let Some(summary) = cli_usage_stderr_summary(&stderr_text).or_else(|| {
+            doc.is_err()
+                .then(|| cli_usage_stderr_summary(&text))
+                .flatten()
+        }) {
+            anyhow::bail!("Antigravity usage 进程未成功结束（{status}）：{summary}");
+        }
+        anyhow::bail!("Antigravity usage 进程未成功结束（{status}）");
+    }
+    let doc = match doc {
+        Ok(doc) => doc,
+        Err(parse_err) => {
+            if let Some(summary) = cli_usage_stderr_summary(&stderr_text) {
+                return Err(anyhow::Error::new(parse_err)
+                    .context(format!("Antigravity usage 输出 JSON 无效（{summary}）")));
+            }
+            return Err(anyhow::Error::new(parse_err).context("Antigravity usage 输出 JSON 无效"));
+        }
+    };
+    if let Some(err_detail) = cli_usage_json_error_detail(&doc) {
+        anyhow::bail!("{err_detail}");
+    }
+    Ok((doc, stderr_email))
 }
 
 const CLI_LOGIN_STATUS_TIMEOUT: Duration = Duration::from_secs(12);
@@ -3068,14 +3190,26 @@ pub(super) fn parse_cli_login_status(
 /// 通过官方无窗口 `agy login --status`（1.5.28+）查询登录态与官方邮箱，耗时约 1.2s，
 /// 不受未完成首次引导（`onboardingComplete: false`）阻挡且无需启动后台 TUI。
 async fn native_cli_login_status(config: &EnvConfig) -> CliLoginStatus {
+    if !config.is_local()
+        && let Some((remaining, last_err)) =
+            super::wsl_lifecycle::check_wsl_backoff(&config.distribution)
+    {
+        return CliLoginStatus::Failed(super::wsl_lifecycle::format_wsl_backoff_error(
+            &config.distribution,
+            remaining,
+            &last_err,
+        ));
+    }
     let _lease = super::agy_update::lease_helper(config);
-    let mut cmd = match build_isolated_cli_command(config) {
-        Ok(cmd) => cmd,
-        Err(err) => {
-            return CliLoginStatus::Failed(format!("无法构造 agy login --status 命令：{err:#}"));
-        }
-    };
-    cmd.args(["login", "--status"]);
+    let (mut cmd, wsl_token) =
+        match build_graceful_isolated_cli_command(config, &["login", "--status"]) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return CliLoginStatus::Failed(format!(
+                    "无法构造 agy login --status 命令：{err:#}"
+                ));
+            }
+        };
     let mut child = match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3086,8 +3220,7 @@ async fn native_cli_login_status(config: &EnvConfig) -> CliLoginStatus {
         Ok(child) => child,
         Err(err) => return CliLoginStatus::Failed(format!("无法启动 agy login --status：{err}")),
     };
-    #[cfg(windows)]
-    let job = super::quota_tui::ProcessJob::attach(child.raw_handle()).ok();
+    let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
     let outcome = tokio::time::timeout(CLI_LOGIN_STATUS_TIMEOUT, async {
         let stdout = child.stdout.take().context("stdout 不可用")?;
         let stderr = child.stderr.take().context("stderr 不可用")?;
@@ -3098,39 +3231,71 @@ async fn native_cli_login_status(config: &EnvConfig) -> CliLoginStatus {
         let (stdout_bytes, _) = out_res.unwrap_or_default();
         let (stderr_bytes, _) = err_res.unwrap_or_default();
         let status = child.wait().await?;
-        let stdout_text = String::from_utf8_lossy(&stdout_bytes);
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-        Ok::<_, anyhow::Error>(parse_cli_login_status(
-            status.success(),
-            status.code(),
-            &stdout_text,
-            &stderr_text,
-        ))
+        Ok::<_, anyhow::Error>((status, stdout_bytes, stderr_bytes))
     })
     .await;
-    match outcome {
-        Ok(Ok(parsed)) => parsed,
+    let (status, stdout_bytes, stderr_bytes) = match outcome {
+        Ok(Ok(tuple)) => {
+            drop(job);
+            tuple
+        }
         Ok(Err(err)) => {
-            CliLoginStatus::Failed(format!("读取 agy login --status 输出失败：{err:#}"))
+            super::wsl_lifecycle::finalize_child_and_job(
+                config,
+                wsl_token.as_deref(),
+                &mut child,
+                job,
+                true,
+            )
+            .await;
+            return CliLoginStatus::Failed(format!("读取 agy login --status 输出失败：{err:#}"));
         }
         Err(_) => {
-            #[cfg(windows)]
-            if let Some(ref job) = job {
-                job.terminate();
-            }
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            CliLoginStatus::Failed("Antigravity login --status 读取超时".to_owned())
+            super::wsl_lifecycle::finalize_child_and_job(
+                config,
+                wsl_token.as_deref(),
+                &mut child,
+                job,
+                true,
+            )
+            .await;
+            return CliLoginStatus::Failed("Antigravity login --status 读取超时".to_owned());
         }
+    };
+    let stdout_text = super::wsl_lifecycle::decode_wsl_output(&stdout_bytes);
+    let stderr_text = super::wsl_lifecycle::decode_wsl_output(&stderr_bytes);
+    if !config.is_local() {
+        let wsl_system_err =
+            super::wsl_lifecycle::extract_wsl_system_error(&stdout_bytes, &stderr_bytes);
+        if wsl_system_err.is_some()
+            || (!status.success()
+                && (super::wsl_lifecycle::is_wsl_service_resource_error(
+                    &stdout_text,
+                    status.code(),
+                ) || super::wsl_lifecycle::is_wsl_service_resource_error(
+                    &stderr_text,
+                    status.code(),
+                )))
+        {
+            let detail = wsl_system_err
+                .or_else(|| cli_usage_stderr_summary(&stderr_text))
+                .or_else(|| cli_usage_stderr_summary(&stdout_text))
+                .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
+            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, &detail);
+            return CliLoginStatus::Failed(format!(
+                "Antigravity login --status WSL 系统异常（{status}）：{detail}"
+            ));
+        }
+        super::wsl_lifecycle::record_wsl_success(&config.distribution);
     }
+    parse_cli_login_status(status.success(), status.code(), &stdout_text, &stderr_text)
 }
 
 /// 通过官方无窗口 `agy logout`（1.5.28+）清除当前实例保存的 OAuth 凭据。
 async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
     let _lease = super::agy_update::lease_helper(config);
-    let mut cmd = build_isolated_cli_command(config)
+    let (mut cmd, wsl_token) = build_graceful_isolated_cli_command(config, &["logout"])
         .map_err(|err| crate::ApiError::new(500, format!("无法构造 agy logout 命令：{err:#}")))?;
-    cmd.arg("logout");
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3138,8 +3303,7 @@ async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| crate::ApiError::new(500, format!("无法启动 agy logout：{err}")))?;
-    #[cfg(windows)]
-    let job = super::quota_tui::ProcessJob::attach(child.raw_handle()).ok();
+    let job = super::wsl_lifecycle::OptionalProcessJob::attach(&child);
     let outcome = tokio::time::timeout(CLI_LOGIN_STATUS_TIMEOUT, async {
         let stdout = child.stdout.take().context("stdout 不可用")?;
         let stderr = child.stderr.take().context("stderr 不可用")?;
@@ -3150,29 +3314,67 @@ async fn native_cli_logout(config: &EnvConfig) -> Result<(), crate::ApiError> {
         let (stdout_bytes, _) = out_res.unwrap_or_default();
         let (stderr_bytes, _) = err_res.unwrap_or_default();
         let status = child.wait().await?;
-        let stdout_text = String::from_utf8_lossy(&stdout_bytes).into_owned();
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes).into_owned();
-        Ok::<_, anyhow::Error>((status, stdout_text, stderr_text))
+        Ok::<_, anyhow::Error>((status, stdout_bytes, stderr_bytes))
     })
     .await;
-    let (status, stdout_text, stderr_text) = match outcome {
-        Ok(Ok(tuple)) => tuple,
+    let (status, stdout_bytes, stderr_bytes) = match outcome {
+        Ok(Ok(tuple)) => {
+            drop(job);
+            tuple
+        }
         Ok(Err(err)) => {
+            super::wsl_lifecycle::finalize_child_and_job(
+                config,
+                wsl_token.as_deref(),
+                &mut child,
+                job,
+                true,
+            )
+            .await;
             return Err(crate::ApiError::new(
                 500,
                 format!("执行 agy logout 失败：{err:#}"),
             ));
         }
         Err(_) => {
-            #[cfg(windows)]
-            if let Some(ref job) = job {
-                job.terminate();
-            }
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            super::wsl_lifecycle::finalize_child_and_job(
+                config,
+                wsl_token.as_deref(),
+                &mut child,
+                job,
+                true,
+            )
+            .await;
             return Err(crate::ApiError::new(504, "执行 agy logout 超时"));
         }
     };
+    let stdout_text = super::wsl_lifecycle::decode_wsl_output(&stdout_bytes);
+    let stderr_text = super::wsl_lifecycle::decode_wsl_output(&stderr_bytes);
+    if !config.is_local() {
+        let wsl_system_err =
+            super::wsl_lifecycle::extract_wsl_system_error(&stdout_bytes, &stderr_bytes);
+        if wsl_system_err.is_some()
+            || (!status.success()
+                && (super::wsl_lifecycle::is_wsl_service_resource_error(
+                    &stdout_text,
+                    status.code(),
+                ) || super::wsl_lifecycle::is_wsl_service_resource_error(
+                    &stderr_text,
+                    status.code(),
+                )))
+        {
+            let detail = wsl_system_err
+                .or_else(|| cli_usage_stderr_summary(&stderr_text))
+                .or_else(|| cli_usage_stderr_summary(&stdout_text))
+                .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
+            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, &detail);
+            return Err(crate::ApiError::new(
+                503,
+                format!("退出登录失败（WSL 系统异常）：{detail}"),
+            ));
+        }
+        super::wsl_lifecycle::record_wsl_success(&config.distribution);
+    }
     let clean_stdout = super::quota_identity::strip_ansi_sequences(&stdout_text);
     let clean_stderr = super::quota_identity::strip_ansi_sequences(&stderr_text);
     let lower = format!("{clean_stdout}\n{clean_stderr}").to_ascii_lowercase();
@@ -4194,6 +4396,9 @@ async fn native_wsl_time_zone(config: &EnvConfig) -> Option<String> {
     if config.is_local() || !cfg!(windows) {
         return None;
     }
+    if super::wsl_lifecycle::check_wsl_backoff(&config.distribution).is_some() {
+        return None;
+    }
     // 时区补读同样是后台命令，不能因仅调用 sh/date 就遗漏 WSL 宿主的隐藏设置。
     let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args([
@@ -4216,10 +4421,28 @@ async fn native_wsl_time_zone(config: &EnvConfig) -> Option<String> {
         .await
         .ok()?
         .ok()?;
+    let stdout_text = super::wsl_lifecycle::decode_wsl_output(&output.stdout);
+    let stderr_text = super::wsl_lifecycle::decode_wsl_output(&output.stderr);
+    let wsl_err = super::wsl_lifecycle::extract_wsl_system_error(&output.stdout, &output.stderr);
+    if wsl_err.is_some()
+        || (!output.status.success()
+            && (super::wsl_lifecycle::is_wsl_service_resource_error(
+                &stdout_text,
+                output.status.code(),
+            ) || super::wsl_lifecycle::is_wsl_service_resource_error(
+                &stderr_text,
+                output.status.code(),
+            )))
+    {
+        let detail = wsl_err.unwrap_or_else(|| format!("wsl.exe 异常退出（{}）", output.status));
+        super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, detail);
+        return None;
+    }
+    super::wsl_lifecycle::record_wsl_success(&config.distribution);
     if !output.status.success() || output.stdout.len() > MAX_TIMEZONE_PROBE_BYTES {
         return None;
     }
-    time_zone_from_probe(&String::from_utf8_lossy(&output.stdout))
+    time_zone_from_probe(&stdout_text)
 }
 
 #[cfg(test)]

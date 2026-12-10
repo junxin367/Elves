@@ -307,22 +307,58 @@ async fn output_with_options(
         }
     };
     if !output.status.success() || output.stdout.len() > 64 * 1024 {
+        let stdout_too_large = output.stdout.len() > 64 * 1024;
+        let stderr_decoded = crate::antigravity::wsl_lifecycle::decode_wsl_output(&output.stderr);
+        let stdout_decoded = if stdout_too_large {
+            String::new()
+        } else {
+            crate::antigravity::wsl_lifecycle::decode_wsl_output(&output.stdout)
+        };
+        let wsl_err = if stdout_too_large {
+            None
+        } else {
+            crate::antigravity::wsl_lifecycle::extract_wsl_system_error(
+                &output.stdout,
+                &output.stderr,
+            )
+        };
         if let Some(target) = diagnostic_target {
-            let stderr_preview: String = String::from_utf8_lossy(&output.stderr)
-                .trim()
-                .chars()
-                .take(240)
-                .collect();
+            let stderr_preview: String = stderr_decoded.chars().take(240).collect();
+            let stdout_preview: String = stdout_decoded.chars().take(240).collect();
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "harness.environment_probe_failed",
                 json!({
                     "target": target,
-                    "reason": if output.stdout.len() > 64 * 1024 { "stdout_too_large" } else { "non_zero_exit" },
+                    "reason": if stdout_too_large { "stdout_too_large" } else { "non_zero_exit" },
                     "statusCode": output.status.code(),
                     "elapsedMs": started.elapsed().as_millis() as u64,
                     "stderr": stderr_preview,
+                    "stdout": if stderr_preview.is_empty() { stdout_preview } else { String::new() },
+                    "wslError": wsl_err,
                 }),
             );
+        }
+        if let Some(detail) = wsl_err {
+            return Err(ApiError::new(503, format!("环境检测未成功：{detail}")));
+        }
+        if !stdout_too_large
+            && diagnostic_target.is_some_and(|t| t.starts_with("wsl:"))
+            && (crate::antigravity::wsl_lifecycle::is_wsl_service_resource_error(
+                &stdout_decoded,
+                output.status.code(),
+            ) || crate::antigravity::wsl_lifecycle::is_wsl_service_resource_error(
+                &stderr_decoded,
+                output.status.code(),
+            ))
+        {
+            let detail = if !stderr_decoded.is_empty() {
+                stderr_decoded.chars().take(240).collect::<String>()
+            } else if !stdout_decoded.is_empty() {
+                stdout_decoded.chars().take(240).collect::<String>()
+            } else {
+                format!("wsl.exe 异常退出（{:?}）", output.status.code())
+            };
+            return Err(ApiError::new(503, format!("环境检测未成功：{detail}")));
         }
         return Err(ApiError::new(503, "环境检测未成功"));
     }
@@ -339,10 +375,21 @@ async fn query_running_wsl_distributions_raw() -> Vec<String> {
     }
     let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args(["--list", "--running", "--quiet"]);
-    output_with_options(command, RUNNING_WSL_TIMEOUT, None)
-        .await
-        .map(|bytes| wsl_names(&bytes))
-        .unwrap_or_default()
+    match output_with_options(command, RUNNING_WSL_TIMEOUT, None).await {
+        Ok(bytes) => wsl_names(&bytes),
+        Err(error) => {
+            if crate::antigravity::wsl_lifecycle::is_wsl_service_resource_error(
+                &error.message,
+                None,
+            ) {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.running_wsl_system_error",
+                    json!({ "error": error.message }),
+                );
+            }
+            Vec::new()
+        }
+    }
 }
 
 fn update_running_wsl_cache(distributions: Vec<String>) -> Arc<Vec<String>> {
@@ -426,15 +473,7 @@ pub(super) async fn is_wsl_distribution_running(distribution: &str) -> bool {
 }
 
 fn wsl_names(bytes: &[u8]) -> Vec<String> {
-    let text = if bytes.contains(&0) {
-        let units: Vec<_> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    };
+    let text = crate::antigravity::wsl_lifecycle::decode_wsl_output(bytes);
     text.lines()
         .map(|line| line.trim().trim_start_matches('\u{feff}').to_owned())
         .filter(|name| valid_distribution_name(name) && !name.starts_with("docker-desktop"))
@@ -508,9 +547,10 @@ async fn probe_wsl(distribution: String, configured: &Value) -> Environment {
     let target_label = format!("wsl:{}", environment.distribution);
     match output_with_options(command, DETECTION_TIMEOUT, Some(&target_label)).await {
         Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
+            let text = crate::antigravity::wsl_lifecycle::decode_wsl_output(&bytes);
             let fields: Vec<_> = text.lines().collect();
             if fields.len() >= 5 + super::instances::TYPES.len() && fields[0].starts_with('/') {
+                crate::antigravity::wsl_lifecycle::record_wsl_success(&environment.distribution);
                 environment.home = fields[0].into();
                 environment.user = fields[1].into();
                 environment.codex_home = fields[2].into();
@@ -531,11 +571,30 @@ async fn probe_wsl(distribution: String, configured: &Value) -> Environment {
                     .get("claude")
                     .cloned()
                     .unwrap_or_default();
+            } else if let Some(wsl_err) =
+                crate::antigravity::wsl_lifecycle::extract_wsl_system_error(&bytes, &[])
+            {
+                crate::antigravity::wsl_lifecycle::record_wsl_system_failure(
+                    &environment.distribution,
+                    &wsl_err,
+                );
+                environment.error = Some(wsl_err);
             } else {
                 environment.error = Some("无法识别该环境的用户目录".into());
             }
         }
-        Err(error) => environment.error = Some(error.message),
+        Err(error) => {
+            if crate::antigravity::wsl_lifecycle::is_wsl_service_resource_error(
+                &error.message,
+                None,
+            ) {
+                crate::antigravity::wsl_lifecycle::record_wsl_system_failure(
+                    &environment.distribution,
+                    &error.message,
+                );
+            }
+            environment.error = Some(error.message);
+        }
     }
     environment
 }

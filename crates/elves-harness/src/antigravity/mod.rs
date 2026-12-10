@@ -36,6 +36,7 @@ pub(crate) mod subagents;
 mod task_notices;
 mod transcript_metrics;
 pub(crate) mod usage;
+pub(crate) mod wsl_lifecycle;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};

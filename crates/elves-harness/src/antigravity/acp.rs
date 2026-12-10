@@ -33,6 +33,7 @@ pub(super) const HANDSHAKE_RPC_TIMEOUT: Duration = Duration::from_secs(18);
 /// 放宽单帧读取上限至 48 MiB，兼容 `session/load` 回放包含最大 30 MiB 原始媒体的单条 Base64 JSON 帧。
 const MAX_FRAME_BYTES: usize = 48 * 1024 * 1024;
 const STDERR_TAIL_LIMIT: usize = 8192;
+const NON_JSON_STDOUT_LIMIT: usize = 4096;
 const ANTIGRAVITY_AUTH_STDOUT_PREFIX: &str =
     "Open the following link to authenticate the ACP server: ";
 /// 注入 WSL `agy acp` 子进程的纯标识环境变量：用于 `/proc/<pid>/environ` 精准区分自家共享宿主与外部进程，不干扰协议与凭据。
@@ -447,10 +448,18 @@ impl ProcessTree {
     }
 }
 
+#[derive(Clone)]
+struct WslHostIdentity {
+    distribution: String,
+    user: String,
+    conn_id: String,
+}
+
 /// 单条活跃的 `agy acp` JSON-RPC 2.0 进程连接（同时支持单会话旧模式与按 `sessionId` 多路复用共享模式）。
 pub(crate) struct AcpClient {
     host_id: String,
     os_pid: Option<u32>,
+    wsl_identity: Option<WslHostIdentity>,
     /// 多路复用共享连接写入串行门锁：与 `codex/runtime.rs` 对齐，防止最多 8 路并发会话同时 `try_send` 撞满容量-1 `spawn_writer` 通道。
     write_gate: Mutex<()>,
     writer: mpsc::Sender<WriteFrame>,
@@ -482,7 +491,57 @@ pub(crate) struct AcpClient {
 impl Drop for AcpClient {
     fn drop(&mut self) {
         self.live.store(false, Ordering::Release);
-        // 最后一份 Arc<AcpClient> 丢弃时立即终止整棵进程树与根进程，
+        if let Ok(mut guard) = self.writer_task.lock()
+            && let Some(task) = guard.take()
+        {
+            task.abort();
+        }
+        // AGY-012：WSL 实例最后一份 Arc<AcpClient> 丢弃时，若仍有存活子进程且处于 Tokio 运行时内，
+        // 避免在同步 Drop 中直接硬杀 Windows ProcessJob（导致 Linux Interop 孤儿滞留占满 VMBus 通道），
+        // 改为交由轻量后台任务先按 ELVES_ACP_CONN_ID 在 Linux 侧优雅收敛、等待自然退出后再释放 ProcessTree 兜底。
+        if let Some(wsl) = self.wsl_identity.clone()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let pending_child = self.child.try_lock().ok().and_then(|mut slot| slot.take());
+            if let Some(mut c) = pending_child {
+                let tree = self.tree.clone();
+                let exited_tx = self.exited_tx.clone();
+                handle.spawn(async move {
+                    if tokio::time::timeout(Duration::from_millis(800), c.wait())
+                        .await
+                        .is_err()
+                    {
+                        super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                            &wsl.distribution,
+                            &wsl.user,
+                            ELVES_ACP_CONN_ID_ENV,
+                            &wsl.conn_id,
+                        )
+                        .await;
+                        if tokio::time::timeout(Duration::from_millis(1500), c.wait())
+                            .await
+                            .is_err()
+                        {
+                            tree.terminate();
+                            let _ = c.start_kill();
+                            let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+                        }
+                    } else {
+                        super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                            &wsl.distribution,
+                            &wsl.user,
+                            ELVES_ACP_CONN_ID_ENV,
+                            &wsl.conn_id,
+                        )
+                        .await;
+                    }
+                    drop(tree);
+                    let _ = exited_tx.send(true);
+                });
+                return;
+            }
+        }
+        // 本机实例（或无 Tokio 运行时兜底）：最后一份 Arc<AcpClient> 丢弃时立即终止整棵进程树与根进程，
         // 确保取消/中止路径（如 prewarm_task abort）绝不遗留孤儿进程占用会话锁或阻塞升级。
         self.tree.terminate();
         if let Ok(mut slot) = self.child.try_lock()
@@ -537,7 +596,13 @@ impl AcpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let (client, _) = Self::spawn_command_inner(command, Some(lease), host_id, false).await?;
+        let wsl_identity = (!config.is_local()).then(|| WslHostIdentity {
+            distribution: config.distribution.clone(),
+            user: config.user.clone(),
+            conn_id: host_id.clone(),
+        });
+        let (client, _) =
+            Self::spawn_command_inner(command, Some(lease), host_id, wsl_identity, false).await?;
         Ok(client)
     }
 
@@ -603,23 +668,36 @@ impl AcpClient {
             super::agy_update::LeaseKind::Session => super::agy_update::lease(config),
             super::agy_update::LeaseKind::Helper => super::agy_update::lease_helper(config),
         };
-        let mut command = Self::acp_command(
+        let host_id = uuid::Uuid::new_v4().to_string();
+        let mut command = Self::acp_command_with_conn_id(
             config,
             cwd,
             linux_cwd,
             app_data_dir,
             dangerously_skip_permissions,
             auto_compact_override,
+            (!config.is_local()).then_some(host_id.as_str()),
         )?;
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        Self::spawn_command_leased(command, Some(lease)).await
+        let wsl_identity = (!config.is_local()).then(|| WslHostIdentity {
+            distribution: config.distribution.clone(),
+            user: config.user.clone(),
+            conn_id: host_id.clone(),
+        });
+        let (client, channels) =
+            Self::spawn_command_inner(command, Some(lease), host_id, wsl_identity, true).await?;
+        Ok((
+            client,
+            channels.expect("legacy spawn always returns channels"),
+        ))
     }
 
-    /// 构造 `agy acp` 启动命令（不含管道与 kill_on_drop）；独立成函数以便核对参数与环境变量。
+    /// 构造 `agy acp` 启动命令（不含管道与 kill_on_drop）；独立成函数以便单元测试核对基础参数与环境变量。
+    #[cfg(test)]
     fn acp_command(
         config: &EnvConfig,
         cwd: &str,
@@ -719,31 +797,34 @@ impl AcpClient {
         Self::spawn_command_leased(command, None).await
     }
 
-    /// 仅测试用：用夹具命令启动多路复用模式 `AcpClient`，不登记更新租约。
+    /// 仅测试用：用夹具命令并附带指定更新租约启动旧单会话通道模式。
     #[cfg(test)]
-    pub(crate) async fn spawn_command_multiplexed(command: Command) -> anyhow::Result<Arc<Self>> {
-        let host_id = uuid::Uuid::new_v4().to_string();
-        let (client, _) = Self::spawn_command_inner(command, None, host_id, false).await?;
-        Ok(client)
-    }
-
-    /// `lease` 由读帧任务持有，进程退出（stdout 关闭）后随任务结束释放，期间 `agy update` 不会执行。
     async fn spawn_command_leased(
         command: Command,
         lease: Option<super::agy_update::AgyProcessLease>,
     ) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
         let host_id = uuid::Uuid::new_v4().to_string();
-        let (client, channels) = Self::spawn_command_inner(command, lease, host_id, true).await?;
+        let (client, channels) =
+            Self::spawn_command_inner(command, lease, host_id, None, true).await?;
         Ok((
             client,
             channels.expect("legacy spawn always returns channels"),
         ))
     }
 
+    /// 仅测试用：用夹具命令启动多路复用模式 `AcpClient`，不登记更新租约。
+    #[cfg(test)]
+    pub(crate) async fn spawn_command_multiplexed(command: Command) -> anyhow::Result<Arc<Self>> {
+        let host_id = uuid::Uuid::new_v4().to_string();
+        let (client, _) = Self::spawn_command_inner(command, None, host_id, None, false).await?;
+        Ok(client)
+    }
+
     async fn spawn_command_inner(
         mut command: Command,
         lease: Option<super::agy_update::AgyProcessLease>,
         host_id: String,
+        wsl_identity: Option<WslHostIdentity>,
         legacy_mode: bool,
     ) -> anyhow::Result<(Arc<Self>, Option<AcpChannels>)> {
         // 更新进行中替换 agy 的瞬间，可执行文件路径可能短暂不存在或被占用，启动会失败：只在更新进行中、
@@ -780,6 +861,7 @@ impl AcpClient {
         let (exited_tx_raw, exited_rx) = watch::channel(false);
         let exited_tx = Arc::new(exited_tx_raw);
         let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_raw = Arc::new(Mutex::new(Vec::<u8>::new()));
         let activity_ms = Arc::new(AtomicU64::new(crate::now_ms()));
         let order = Arc::new(OrderBarriers::default());
 
@@ -804,11 +886,36 @@ impl AcpClient {
         let router = Arc::new(std::sync::Mutex::new(router_state));
 
         let stderr_sink = stderr_tail.clone();
+        let stderr_raw_sink = stderr_raw.clone();
         let login_email = Arc::new(Mutex::new(None));
         let login = login_email.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            // 按原始字节读取 stderr（替代 UTF-8 `.lines()`），防止 `wsl.exe` 输出 UTF-16LE 系统报错时中断读取并丢失字节对齐。
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                let Ok(size) = (&mut reader)
+                    .take((STDERR_TAIL_LIMIT + 1) as u64)
+                    .read_until(b'\n', &mut buf)
+                    .await
+                else {
+                    break;
+                };
+                if size == 0 {
+                    break;
+                }
+                {
+                    let mut raw = stderr_raw_sink.lock().await;
+                    let room = STDERR_TAIL_LIMIT.saturating_sub(raw.len());
+                    if room > 0 {
+                        raw.extend_from_slice(&buf[..buf.len().min(room)]);
+                    }
+                }
+                let line = super::wsl_lifecycle::decode_wsl_output(&buf);
+                if line.is_empty() {
+                    continue;
+                }
                 // 只取本连接官方 CLI 的成功登录展示行；不解析 Token、认证链接或完整日志。
                 if let Some(email) = super::quota_identity::authenticated_email(&line) {
                     *login.lock().await = Some(email);
@@ -826,16 +933,23 @@ impl AcpClient {
         let read_live = live.clone();
         let read_closing_managed = closing_managed.clone();
         let read_stderr = stderr_tail.clone();
+        let read_stderr_raw = stderr_raw.clone();
+        let read_wsl_identity = wsl_identity.clone();
         let read_router = router.clone();
         let read_exited_tx = exited_tx.clone();
         // 使用 Weak 引用传入读帧任务，绝不延长 ProcessTree（Windows KILL_ON_JOB_CLOSE）与 Child（kill_on_drop）的生命周期，
-        // 确保外层 AcpClient 在中止/取消路径被直接丢弃时仍立即终止整棵进程树。
+        // 确保外层 AcpClient 在中止/取消路径被直接丢弃时仍能触发收尾。
         let read_tree = Arc::downgrade(&tree);
         let read_child = Arc::downgrade(&child);
         tokio::spawn(async move {
             let lease_guard = lease;
             let mut reader = BufReader::new(stdout);
             let mut line = Vec::new();
+            // 有界累积非 JSON 的原始 stdout 字节：完整保留 UTF-16LE 的 2 字节对齐（避免 read_until(b'\n') 切开 `\n\0`），
+            // 供进程异常退出时精准提取 `wsl.exe` 写往 stdout 的 `Wsl/Service/WSAENOBUFS` 等系统级报错（AGY-012）。
+            let mut non_json_stdout_raw = Vec::<u8>::new();
+            let mut received_json_frame = false;
+            let mut wsl_success_recorded = false;
             let (reason, terminate_orphan) = loop {
                 line.clear();
                 let read = (&mut reader)
@@ -853,6 +967,10 @@ impl AcpClient {
                 let text = String::from_utf8_lossy(&line);
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
+                    if !received_json_frame && non_json_stdout_raw.len() < NON_JSON_STDOUT_LIMIT {
+                        let room = NON_JSON_STDOUT_LIMIT - non_json_stdout_raw.len();
+                        non_json_stdout_raw.extend_from_slice(&line[..line.len().min(room)]);
+                    }
                     continue;
                 }
                 let now_ms = crate::now_ms();
@@ -882,8 +1000,17 @@ impl AcpClient {
                     );
                 }
                 let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
+                    if non_json_stdout_raw.len() < NON_JSON_STDOUT_LIMIT {
+                        let room = NON_JSON_STDOUT_LIMIT - non_json_stdout_raw.len();
+                        non_json_stdout_raw.extend_from_slice(&line[..line.len().min(room)]);
+                    }
                     continue;
                 };
+                received_json_frame = true;
+                if !wsl_success_recorded && let Some(ref wsl) = read_wsl_identity {
+                    super::wsl_lifecycle::record_wsl_success(&wsl.distribution);
+                    wsl_success_recorded = true;
+                }
                 let has_method = frame.get("method").and_then(Value::as_str).is_some();
                 let has_id = frame.get("id").is_some_and(|id| !id.is_null());
                 if frame["method"] == "$/cancel_request" {
@@ -1020,45 +1147,140 @@ impl AcpClient {
                 }
             };
             let managed_close = read_closing_managed.load(Ordering::Acquire);
+            let mut exit_code: Option<i32> = None;
             if terminate_orphan {
                 // 超大帧、读错或未登录主动中断收帧时先持锁终止并等待原生子进程彻底退出，再将 live 置 false：
                 // 既避免 is_live()==false 后活进程滞留自锁，也防止并发 close/close_gracefully 看到 None 提前释放关闭租约。
-                if let Some(tree) = read_tree.upgrade() {
-                    tree.terminate();
-                }
-                if let Some(child_lock) = read_child.upgrade() {
-                    let mut slot = child_lock.lock().await;
-                    if let Some(c) = slot.as_mut() {
-                        let _ = c.start_kill();
-                        let _ = tokio::time::timeout(Duration::from_secs(3), c.wait()).await;
+                // WSL 实例坚持先 Linux 优雅收敛、后 Windows ProcessTree 兜底（AGY-012）。
+                if let Some(ref wsl) = read_wsl_identity {
+                    super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                        &wsl.distribution,
+                        &wsl.user,
+                        ELVES_ACP_CONN_ID_ENV,
+                        &wsl.conn_id,
+                    )
+                    .await;
+                    if let Some(child_lock) = read_child.upgrade() {
+                        let mut slot = child_lock.lock().await;
+                        if let Some(c) = slot.as_mut() {
+                            match tokio::time::timeout(Duration::from_millis(1500), c.wait()).await
+                            {
+                                Ok(Ok(status)) => exit_code = status.code(),
+                                _ => {
+                                    if let Some(tree) = read_tree.upgrade() {
+                                        tree.terminate();
+                                    }
+                                    let _ = c.start_kill();
+                                    if let Ok(Ok(status)) =
+                                        tokio::time::timeout(Duration::from_secs(2), c.wait()).await
+                                    {
+                                        exit_code = status.code();
+                                    }
+                                }
+                            }
+                        }
+                        slot.take();
                     }
-                    slot.take();
+                } else {
+                    if let Some(tree) = read_tree.upgrade() {
+                        tree.terminate();
+                    }
+                    if let Some(child_lock) = read_child.upgrade() {
+                        let mut slot = child_lock.lock().await;
+                        if let Some(c) = slot.as_mut() {
+                            let _ = c.start_kill();
+                            if let Ok(Ok(status)) =
+                                tokio::time::timeout(Duration::from_secs(3), c.wait()).await
+                            {
+                                exit_code = status.code();
+                            }
+                        }
+                        slot.take();
+                    }
                 }
             } else if !managed_close {
                 // 共享或独立进程意外崩溃（stdout EOF）且并非由外部 close_gracefully 接管：
-                // 确认根进程退出并清理整棵 ProcessTree，避免 Windows 下孤儿 MCP 子进程持续滞留内存。
+                // 确认根进程退出并清理整棵 ProcessTree，WSL 实例先在 Linux 侧收敛再兜底终止 Windows 作业对象。
                 if let Some(child_lock) = read_child.upgrade() {
                     let mut slot = child_lock.lock().await;
-                    if let Some(c) = slot.as_mut()
-                        && tokio::time::timeout(Duration::from_secs(2), c.wait())
-                            .await
-                            .is_err()
-                    {
-                        let _ = c.start_kill();
-                        let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+                    if let Some(c) = slot.as_mut() {
+                        match tokio::time::timeout(Duration::from_secs(2), c.wait()).await {
+                            Ok(Ok(status)) => exit_code = status.code(),
+                            _ => {
+                                if let Some(ref wsl) = read_wsl_identity {
+                                    super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                                        &wsl.distribution,
+                                        &wsl.user,
+                                        ELVES_ACP_CONN_ID_ENV,
+                                        &wsl.conn_id,
+                                    )
+                                    .await;
+                                }
+                                if tokio::time::timeout(Duration::from_millis(1500), c.wait())
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = c.start_kill();
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), c.wait())
+                                        .await;
+                                }
+                            }
+                        }
                     }
                     slot.take();
                 }
-                if let Some(tree) = read_tree.upgrade() {
+                if let Some(ref wsl) = read_wsl_identity {
+                    super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                        &wsl.distribution,
+                        &wsl.user,
+                        ELVES_ACP_CONN_ID_ENV,
+                        &wsl.conn_id,
+                    )
+                    .await;
+                } else if let Some(tree) = read_tree.upgrade() {
                     tree.terminate();
                 }
             }
             read_live.store(false, Ordering::Release);
             let tail = read_stderr.lock().await.trim().to_owned();
-            let detail = if tail.is_empty() {
-                reason
-            } else {
+            let stderr_bytes = read_stderr_raw.lock().await.clone();
+            let wsl_sys_err =
+                super::wsl_lifecycle::extract_wsl_system_error(&non_json_stdout_raw, &stderr_bytes);
+            if let Some(ref wsl) = read_wsl_identity
+                && (wsl_sys_err.is_some()
+                    || (!received_json_frame
+                        && super::wsl_lifecycle::is_wsl_service_resource_error(&tail, exit_code)))
+            {
+                let summary = wsl_sys_err
+                    .clone()
+                    .or_else(|| (!tail.is_empty()).then(|| tail.chars().take(240).collect()))
+                    .unwrap_or_else(|| format!("wsl.exe 异常退出（{exit_code:?}）"));
+                super::wsl_lifecycle::record_wsl_system_failure(&wsl.distribution, &summary);
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.acp_wsl_system_error",
+                    json!({
+                        "distribution": wsl.distribution,
+                        "exitCode": exit_code,
+                        "error": summary,
+                    }),
+                );
+            }
+            let detail = if let Some(wsl_err) = wsl_sys_err {
+                format!("{reason}（{wsl_err}）")
+            } else if !tail.is_empty() {
                 format!("{reason}（{}）", tail.chars().take(240).collect::<String>())
+            } else if !received_json_frame && !non_json_stdout_raw.is_empty() {
+                let decoded = super::wsl_lifecycle::decode_wsl_output(&non_json_stdout_raw);
+                if decoded.is_empty() {
+                    reason
+                } else {
+                    format!(
+                        "{reason}（{}）",
+                        decoded.chars().take(240).collect::<String>()
+                    )
+                }
+            } else {
+                reason
             };
             {
                 let mut waiters = read_pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -1093,6 +1315,7 @@ impl AcpClient {
             Arc::new(Self {
                 host_id,
                 os_pid,
+                wsl_identity,
                 write_gate: Mutex::new(()),
                 writer,
                 writer_task: std::sync::Mutex::new(Some(writer_task)),
@@ -1298,6 +1521,7 @@ impl AcpClient {
         Arc::new(Self {
             host_id: uuid::Uuid::new_v4().to_string(),
             os_pid: None,
+            wsl_identity: None,
             write_gate: Mutex::new(()),
             writer,
             writer_task: std::sync::Mutex::new(None),
@@ -1326,10 +1550,63 @@ impl AcpClient {
         &self.order
     }
 
+    async fn abort_writer_task(&self) {
+        let task = self
+            .writer_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    async fn cleanup_wsl_host_processes(&self) {
+        if let Some(ref wsl) = self.wsl_identity {
+            super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                &wsl.distribution,
+                &wsl.user,
+                ELVES_ACP_CONN_ID_ENV,
+                &wsl.conn_id,
+            )
+            .await;
+        }
+    }
+
     pub(crate) async fn close(&self) {
         self.closing_managed.store(true, Ordering::Release);
         self.live.store(false, Ordering::Release);
-        // 先结束整棵进程树，再持 child 锁收尾根进程，防止并发收尾提前返回。
+        if self.wsl_identity.is_some() {
+            // AGY-012：WSL 实例禁止先硬杀 Windows ProcessJob，先关 stdin 让 agy acp 优雅退出，
+            // 再按 ELVES_ACP_CONN_ID 在 Linux 侧收敛全部子进程，仅在仍未退出时才由 ProcessTree 兜底。
+            self.abort_writer_task().await;
+            let mut slot = self.child.lock().await;
+            let mut exited = false;
+            if let Some(child) = slot.as_mut() {
+                if tokio::time::timeout(Duration::from_millis(1500), child.wait())
+                    .await
+                    .is_ok()
+                {
+                    exited = true;
+                }
+            }
+            self.cleanup_wsl_host_processes().await;
+            if !exited && let Some(child) = slot.as_mut() {
+                if tokio::time::timeout(Duration::from_millis(1500), child.wait())
+                    .await
+                    .is_err()
+                {
+                    self.tree.terminate();
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                }
+            }
+            slot.take();
+            let _ = self.exited_tx.send(true);
+            return;
+        }
+        // 本机实例：先结束整棵进程树，再持 child 锁收尾根进程，防止并发收尾提前返回。
         self.tree.terminate();
         let mut slot = self.child.lock().await;
         if let Some(child) = slot.as_mut() {
@@ -1341,20 +1618,34 @@ impl AcpClient {
     }
 
     /// 空闲回收用的优雅关闭：关闭 stdin 让原生 CLI 自己落盘并退出（直接强杀会留下过期的 RUNNING 摘要），
-    /// 等待至多 `wait`；超时则退回强制结束整棵进程树。根进程退出后仍会清理它遗留的子进程。
+    /// 等待至多 `wait`；超时则退回清理整棵进程树。WSL 实例始终坚持先 Linux 优雅收敛、再 Windows ProcessTree 兜底。
     pub(crate) async fn close_gracefully(&self, wait: Duration) {
         self.closing_managed.store(true, Ordering::Release);
         self.live.store(false, Ordering::Release);
-        let task = self
-            .writer_task
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(task) = task {
-            task.abort();
-            let _ = task.await;
-        }
+        self.abort_writer_task().await;
         let mut slot = self.child.lock().await;
+        if self.wsl_identity.is_some() {
+            let mut exited = false;
+            if let Some(child) = slot.as_mut() {
+                if tokio::time::timeout(wait, child.wait()).await.is_ok() {
+                    exited = true;
+                }
+            }
+            self.cleanup_wsl_host_processes().await;
+            if !exited && let Some(child) = slot.as_mut() {
+                if tokio::time::timeout(Duration::from_millis(1500), child.wait())
+                    .await
+                    .is_err()
+                {
+                    self.tree.terminate();
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                }
+            }
+            slot.take();
+            let _ = self.exited_tx.send(true);
+            return;
+        }
         if let Some(child) = slot.as_mut() {
             if tokio::time::timeout(wait, child.wait()).await.is_err() {
                 self.tree.terminate();
@@ -1373,15 +1664,7 @@ impl AcpClient {
     pub(crate) async fn close_idle_for_deletion(&self) -> anyhow::Result<()> {
         self.closing_managed.store(true, Ordering::Release);
         self.live.store(false, Ordering::Release);
-        let task = self
-            .writer_task
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(task) = task {
-            task.abort();
-            let _ = task.await;
-        }
+        self.abort_writer_task().await;
         let mut slot = self.child.lock().await;
         if let Some(child) = slot.as_mut() {
             // 退出码不是原生历史的完成证据；退出后仍必须严格核对落盘状态和全部文件占用。
@@ -1390,8 +1673,13 @@ impl AcpClient {
                 .context("原生空闲连接未确认退出，本次未删除")??;
         }
         slot.take();
-        // 根进程已按原生流程退出并落盘：再清理它遗留的子进程。
-        self.tree.terminate();
+        if self.wsl_identity.is_some() {
+            // WSL 实例先在 Linux 侧优雅收敛遗留子进程，避免 Windows ProcessJob 强杀制造 Interop 孤儿。
+            self.cleanup_wsl_host_processes().await;
+        } else {
+            // 根进程已按原生流程退出并落盘：再清理它遗留的子进程。
+            self.tree.terminate();
+        }
         let _ = self.exited_tx.send(true);
         Ok(())
     }

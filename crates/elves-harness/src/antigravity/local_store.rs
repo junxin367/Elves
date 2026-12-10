@@ -845,6 +845,9 @@ pub(super) async fn wsl_find_summary_children(
     {
         return None;
     }
+    if super::wsl_lifecycle::check_wsl_backoff(distribution).is_some() {
+        return None;
+    }
     const SCRIPT: &str = r#"import collections, json, os, pathlib, re, sqlite3, stat, sys
 root_parent = sys.argv[1] if len(sys.argv) > 1 else ""
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -1021,32 +1024,41 @@ finally:
         ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
     let read_io = async {
         let mut out = Vec::new();
+        let mut err_buf = Vec::new();
         let mut overflow = false;
-        let mut chunk = [0u8; 4096];
         const MAX_BYTES: usize = 512 * 1024;
-        loop {
-            let n = stdout.read(&mut chunk).await?;
-            if n == 0 {
-                break;
+        const MAX_ERR_BYTES: usize = 16 * 1024;
+        let read_out = async {
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stdout.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                let room = MAX_BYTES.saturating_sub(out.len());
+                if room > 0 {
+                    out.extend_from_slice(&chunk[..n.min(room)]);
+                }
+                if n > room {
+                    overflow = true;
+                }
             }
-            let room = MAX_BYTES.saturating_sub(out.len());
-            if room > 0 {
-                out.extend_from_slice(&chunk[..n.min(room)]);
-            }
-            if n > room {
-                overflow = true;
-            }
-        }
+            Ok::<_, std::io::Error>(())
+        };
+        let mut err_reader = (&mut stderr).take(MAX_ERR_BYTES as u64);
+        let (out_res, _err_res) = tokio::join!(read_out, err_reader.read_to_end(&mut err_buf));
+        out_res?;
         let status = child.wait().await?;
-        Ok::<_, std::io::Error>((status, out, overflow))
+        Ok::<_, std::io::Error>((status, out, err_buf, overflow))
     };
-    let (status, out_buf, overflow) =
+    let (status, out_buf, err_buf, overflow) =
         match tokio::time::timeout(std::time::Duration::from_secs(4), read_io).await {
             Ok(Ok(res)) => res,
             _ => {
@@ -1055,7 +1067,33 @@ finally:
                 return None;
             }
         };
-    if overflow || !status.success() {
+    if !status.success() {
+        let wsl_err = super::wsl_lifecycle::extract_wsl_system_error(&out_buf, &err_buf);
+        let stdout_decoded = super::wsl_lifecycle::decode_wsl_output(&out_buf);
+        let stderr_decoded = super::wsl_lifecycle::decode_wsl_output(&err_buf);
+        if wsl_err.is_some()
+            || super::wsl_lifecycle::is_wsl_service_resource_error(&stdout_decoded, status.code())
+            || super::wsl_lifecycle::is_wsl_service_resource_error(&stderr_decoded, status.code())
+        {
+            let detail = wsl_err
+                .or_else(|| (!stderr_decoded.is_empty()).then_some(stderr_decoded))
+                .or_else(|| (!stdout_decoded.is_empty()).then_some(stdout_decoded))
+                .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
+            super::wsl_lifecycle::record_wsl_system_failure(distribution, &detail);
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "antigravity.local_store_wsl_error",
+                json!({
+                    "op": "subagent_tree",
+                    "distribution": distribution,
+                    "statusCode": status.code(),
+                    "error": detail,
+                }),
+            );
+        }
+        return None;
+    }
+    super::wsl_lifecycle::record_wsl_success(distribution);
+    if overflow {
         return None;
     }
     let parsed: Value = serde_json::from_slice(&out_buf).ok()?;
@@ -1118,6 +1156,12 @@ pub(crate) async fn discover_wsl_sessions(
             && valid_wsl_username(user),
         "Antigravity WSL 配置无效"
     );
+    if let Some((remaining, last_err)) = super::wsl_lifecycle::check_wsl_backoff(distribution) {
+        anyhow::bail!(
+            "{}",
+            super::wsl_lifecycle::format_wsl_backoff_error(distribution, remaining, &last_err)
+        );
+    }
     const SCRIPT: &str = include_str!("wsl_discover.py");
     let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command
@@ -1175,15 +1219,27 @@ pub(crate) async fn discover_wsl_sessions(
                 anyhow::bail!("WSL Antigravity 只读会话发现超时");
             }
         };
+    if !status.success() {
+        let wsl_err = super::wsl_lifecycle::extract_wsl_system_error(&out_buf, &err_buf);
+        let stderr_text = super::wsl_lifecycle::decode_wsl_output(&err_buf);
+        let stdout_text = super::wsl_lifecycle::decode_wsl_output(&out_buf);
+        let is_wsl_sys = wsl_err.is_some()
+            || super::wsl_lifecycle::is_wsl_service_resource_error(&stdout_text, status.code())
+            || super::wsl_lifecycle::is_wsl_service_resource_error(&stderr_text, status.code());
+        let detail = wsl_err
+            .or_else(|| (!stderr_text.is_empty()).then(|| stderr_text.chars().take(240).collect()))
+            .or_else(|| (!stdout_text.is_empty()).then(|| stdout_text.chars().take(240).collect()))
+            .unwrap_or_else(|| format!("退出状态 {status}"));
+        if is_wsl_sys {
+            super::wsl_lifecycle::record_wsl_system_failure(distribution, &detail);
+            anyhow::bail!("WSL Antigravity 只读会话发现失败（WSL 系统异常）：{detail}");
+        }
+        super::wsl_lifecycle::record_wsl_success(distribution);
+        anyhow::bail!("WSL Antigravity 只读会话发现失败：{detail}");
+    }
+    super::wsl_lifecycle::record_wsl_success(distribution);
     if out_buf.len() > MAX_DISCOVERY_STDOUT_BYTES {
         anyhow::bail!("WSL Antigravity 只读会话发现输出超过 4 MiB 上限");
-    }
-    if !status.success() {
-        let stderr_text = String::from_utf8_lossy(&err_buf);
-        anyhow::bail!(
-            "WSL Antigravity 只读会话发现失败：{}",
-            stderr_text.trim().chars().take(240).collect::<String>()
-        );
     }
     let parsed: Value = serde_json::from_slice(&out_buf)?;
     let raw_rows: Vec<Value> = parsed["sessions"].as_array().cloned().unwrap_or_default();
