@@ -16,7 +16,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | 功能 | `features/` | 会话、侧栏、输入区、正文、队列、目标、外观、设置等业务功能 | `features/`、`core/`、`ui/`、根目录独立模块 |
 | 基础 | `core/` | 跨功能共享连接/授权状态 `state.js`、存储实例 `stores.js`、工具 `util.js`、上层动作入口 `actions.js`、请求优先级调度与去重 `request-scheduler.js`、同文档多实例面板注册表与主会话单源只读视图 `pane-registry.js`、全局浮层与 Esc 仲裁 `overlay-coordinator.js` | `core/`、`ui/`、根目录独立模块 |
 | 通用组件 | `ui/` | 不含会话业务的界面组件 | `ui/`、根目录独立模块 |
-| 独立模块 | 根目录其余文件 | `channels.js`（双通道选路、Read-Over-WS 与 6 字节二进制 gzip 解码）、`events-client.js` / `events-worker.js`（`SharedWorker elves-events-v4` 事件与只读 RPC 多路复用）、`display-labels.js`（跨页共享业务展示字典与纯格式化，首期承载思考深度统一映射）、`format.js`、`platform.js`、`pwa.js`、`markdown.js`、`session-menu.js`、`session-files.js`、`session-tools.js` 等既有模块 | 只能依赖根目录独立模块和 `ui/` |
+| 独立模块 | 根目录其余文件 | `channels.js`（双通道选路、Read-Over-WS 与 6 字节二进制 gzip 解码）、`events-client.js` / `events-worker.js`（`SharedWorker elves-events-v4` 事件与只读 RPC 多路复用）、`display-labels.js`（跨页共享业务展示字典与纯格式化，首期承载思考深度统一映射）、`session-id-copy.js`（统一封装会话 ID 复制格式与剪贴板写入）、`format.js`、`platform.js`、`pwa.js`、`markdown.js`、`session-menu.js`、`session-files.js`、`session-tools.js` 等既有模块 | 只能依赖根目录独立模块和 `ui/` |
 
 ```mermaid
 flowchart TB

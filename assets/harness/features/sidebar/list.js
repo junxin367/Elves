@@ -44,6 +44,7 @@ import {
 } from "./list-state.js";
 import { createSelectedThreadReconciler } from "./selected-thread-reconcile.js";
 import { checkThreadDeletion, deleteSidebarThread, threadDeletionConflict } from "./thread-deletion.js";
+import { copySessionId, formatSessionIdForCopy } from "../../session-id-copy.js";
 import { sessionStatusPresentation } from "../../session-status.js";
 
 let priorityClearRequest = null;
@@ -77,7 +78,8 @@ function clientUnreadBadgeAvailable() {
 // 本机菜单固定为重命名、置顶、独立窗口、复制、打开方式、删除；远程各端移除独立窗口和打开方式，不留禁用占位。
 // 最近会话的“优先事项”分组额外在“删除会话”上方提供“移出分组”并加分割线（与顶部清除已读同口径，仅空闲且已读可点）。
 // 复制和本机打开方式使用二级菜单。
-// WSL 会话 ID 必须带真实发行版名称，优先复制后端明确提供的 nativeId，不把 CLI 命令当作 ID。
+// 用户要求统一封装会话 ID 复制逻辑（见 session-id-copy.js）：
+// WSL 会话为 `WSL 名称 实例名称 会话 ID`，本机会话为 `实例名称 会话 ID`，优先使用 nativeId 且不复制不完整 ID。
 export function threadMenuOptions(item, {
   pinned = false, deletion = null, deleting = false, independentWindow = false,
   deletionCheckPending = false, deletionConflict = false, openIn = null,
@@ -85,17 +87,12 @@ export function threadMenuOptions(item, {
   openWindow, togglePinned, rename, deleteThread
 } = {}) {
   const projectPath = typeof item?.cwd === "string" && item.cwd.trim() ? item.cwd : "";
-  const nativeId = typeof item?.nativeId === "string" ? item.nativeId.trim() : "";
-  const sessionId = nativeId || (typeof item?.id === "string" ? item.id.trim() : "");
-  const distribution = typeof item?.wslDistribution === "string" ? item.wslDistribution.trim() : "";
-  const wsl = typeof item?.instanceId === "string"
-    ? item.instanceId.includes(":wsl:") : !!distribution;
-  const copiedId = sessionId && (!wsl || distribution) ? `${wsl ? `${distribution} ` : ""}${sessionId}` : "";
+  const copiedId = formatSessionIdForCopy(item);
   const copies = [
     { value: "copyWorkingPath", label: "复制工作路径", icon: "folderClosed",
       disabled: !projectPath, action: () => void copyText(projectPath) },
     { value: "copySessionId", label: "复制会话 ID", icon: "copy",
-      disabled: !copiedId, action: () => void copyText(copiedId) }
+      disabled: !copiedId, action: () => void copySessionId(item) }
   ];
   return [
     { value: "rename", label: "重命名", icon: "edit", disabled: !!deletion, action: rename },

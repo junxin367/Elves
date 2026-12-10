@@ -393,7 +393,146 @@ test("会话菜单分离子智能体读取和侧边写入，并按连接代次�
 });
 
 
-test("本机会话列表右键菜单固定六项顺序，复制子菜单使用工作路径和带 WSL 名称的原生会话 ID", () => {
+test("本机会话列表右键菜单固定六项顺序，复制子菜单使用工作路径与统一封装的会话 ID 格式", async () => {
+  const { formatSessionIdForCopy, copySessionId } = await import("../../assets/harness/session-id-copy.js");
+  assert.equal(formatSessionIdForCopy({
+    id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
+    nativeId: "xxxxxxxx",
+    backend: "claude",
+    instanceId: "claude:wsl:fixture",
+    wslDistribution: "wsl-cc-us",
+  }), "wsl-cc-us claude xxxxxxxx");
+  assert.equal(formatSessionIdForCopy({
+    id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
+    nativeId: "xxxxxxxx",
+    backend: "claude",
+    instanceId: "claude:local",
+    wslDistribution: null,
+  }), "claude xxxxxxxx");
+  assert.equal(formatSessionIdForCopy({
+    id: "antigravity-abc123",
+    nativeId: "abc123",
+    backend: "antigravity",
+    instanceId: "antigravity:wsl:fixture",
+    wslDistribution: "wsl-cc-us",
+  }), "wsl-cc-us antigravity abc123");
+  assert.equal(formatSessionIdForCopy({
+    id: "antigravity-abc123",
+    nativeId: "abc123",
+    instanceId: "antigravity:local",
+  }), "antigravity abc123");
+  assert.equal(formatSessionIdForCopy({
+    id: "codex-thread-1",
+    instanceId: "codex:local",
+    cwd: "\\\\wsl.localhost\\wsl-cc-us\\home\\junes",
+  }), "codex codex-thread-1");
+  // 大小写混合、首尾空白、nativeId 空白回退、缺省 instanceId 及冲突判定
+  assert.equal(formatSessionIdForCopy({
+    id: " x ",
+    nativeId: "   ",
+    instanceId: " CLAUDE:WSL:FIXTURE ",
+    wslDistribution: " wsl-cc-us ",
+  }), "wsl-cc-us claude x", "instanceId 大小写混合与 nativeId 空白回退应稳定规范化");
+  assert.equal(formatSessionIdForCopy({
+    id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
+    nativeId: "xxxxxxxx",
+    instanceId: "claude:local",
+    wslDistribution: "wsl-cc-us",
+  }), "claude xxxxxxxx", "明确本机 instanceId 不应被残留 wslDistribution 改判为 WSL");
+  assert.equal(formatSessionIdForCopy({
+    id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
+    nativeId: "xxxxxxxx",
+    wslDistribution: "wsl-cc-us",
+  }), "wsl-cc-us claude xxxxxxxx", "缺省 instanceId 时可按 wslDistribution 与标准 id 前缀解析");
+  assert.equal(formatSessionIdForCopy({
+    id: "claude-agent-01234567-89ab-4cde-8fab-0123456789ab-sub1",
+    nativeId: "sub1",
+  }), "claude sub1", "无 backend/instanceId 时可识别标准 Claude 子智能体 id");
+  assert.equal(formatSessionIdForCopy({
+    id: "antigravity-agent-parent__child",
+    nativeId: "child",
+  }), "antigravity child", "无 backend/instanceId 时可识别标准 Antigravity 子智能体 id");
+  assert.equal(formatSessionIdForCopy({ id: "legacy-codex-id" }), "codex legacy-codex-id");
+  // 畸形、矛盾、含空白/控制字符及缺失信息一律拒绝返回空串
+  assert.equal(formatSessionIdForCopy({
+    id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
+    nativeId: "xxxxxxxx",
+    instanceId: "claude:wsl:fixture",
+  }), "", "已确认 WSL 却缺少发行版名称时不得生成不完整 ID");
+  assert.equal(formatSessionIdForCopy({ nativeId: "only-native-id" }), "", "无法确认实例名称时不得生成不完整 ID");
+  assert.equal(formatSessionIdForCopy({ id: "   ", nativeId: "  " }), "", "空白会话 ID 应返回空串");
+  assert.equal(formatSessionIdForCopy({ id: "x", instanceId: ":wsl:fixture", wslDistribution: "wsl-cc-us" }), "",
+    "冒号首位的畸形 instanceId 不得回退为 codex");
+  assert.equal(formatSessionIdForCopy({ id: "x", instanceId: "claude" }), "",
+    "缺少冒号的畸形 instanceId 应拒绝");
+  assert.equal(formatSessionIdForCopy({ id: "x", instanceId: "claude:" }), "",
+    "缺少作用域段的畸形 instanceId 应拒绝");
+  assert.equal(formatSessionIdForCopy({ id: "x", instanceId: "claude:wsl", wslDistribution: "wsl-cc-us" }), "",
+    "缺少标识段的残缺 WSL instanceId 不得误判为本机会话");
+  assert.equal(formatSessionIdForCopy({ id: "x", instanceId: "claude:wsl:", wslDistribution: "wsl-cc-us" }), "",
+    "尾随空段的残缺 WSL instanceId 应拒绝");
+  assert.equal(formatSessionIdForCopy({
+    id: "antigravity-abc123",
+    nativeId: "abc123",
+    instanceId: "antigravity:wsl:wsl-cc-us:junes",
+    wslDistribution: "wsl-cc-us",
+  }), "wsl-cc-us antigravity abc123", "多段 WSL instanceId 应正常识别为 WSL 会话");
+  assert.equal(formatSessionIdForCopy({ id: "x", backend: "codex", instanceId: "claude:local" }), "",
+    "backend 与 instanceId 前缀矛盾时应拒绝");
+  assert.equal(formatSessionIdForCopy({ id: "claude-123" }), "",
+    "非标 claude- 前缀且缺少 backend/instanceId 时不得误归为 codex");
+  assert.equal(formatSessionIdForCopy({
+    id: "x", backend: "claude", instanceId: "claude:wsl:fixture", wslDistribution: "wsl\ncc",
+  }), "", "含换行/控制字符的发行版名称应拒绝");
+  assert.equal(formatSessionIdForCopy({ id: "x", backend: "claude wsl" }), "", "含空格的 backend 应拒绝");
+  assert.equal(formatSessionIdForCopy({ id: "x", nativeId: "bad id", backend: "claude" }), "", "含空格的 nativeId 应拒绝");
+
+  const written = [];
+  assert.equal(await copySessionId({
+    id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
+    nativeId: "xxxxxxxx",
+    instanceId: "claude:wsl:fixture",
+    wslDistribution: "wsl-cc-us",
+  }, { writeText: async (text, opts) => { written.push({ text, opts }); return 1; } }), true);
+  assert.deepEqual(written, [{ text: "wsl-cc-us claude xxxxxxxx", opts: undefined }]);
+  assert.equal(await copySessionId({
+    id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
+    nativeId: "xxxxxxxx",
+    instanceId: "claude:local",
+  }, { silent: true, writeText: async (text, opts) => { written.push({ text, opts }); } }), true);
+  assert.deepEqual(written.at(-1), { text: "claude xxxxxxxx", opts: { silent: true } });
+  assert.equal(await copySessionId({
+    id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
+    nativeId: "xxxxxxxx",
+    instanceId: "claude:local",
+  }, { writeText: async () => false }), false);
+  assert.equal(await copySessionId({
+    id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
+    nativeId: "xxxxxxxx",
+    instanceId: "claude:local",
+  }, { writeText: async () => { throw new Error("clipboard denied"); } }), false);
+  assert.equal(await copySessionId({
+    id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
+    nativeId: "xxxxxxxx",
+    instanceId: "claude:local",
+  }, { writeText: null }), false);
+  assert.equal(await copySessionId({
+    id: "wsl-id",
+    instanceId: "claude:wsl:fixture",
+  }, { writeText: async text => { written.push({ text }); return true; } }), false);
+  assert.equal(written.length, 2, "无效或不完整会话 ID 不应触发剪贴板写入");
+
+  // VM 装配边界：未提供 copyText 不抛 ReferenceError、后置挂载 copyText 生效、源码内声明同名绑定不冲突、options=null 安全
+  const lateCopied = [], vmNoCopyCtx = nodeVm.createContext({});
+  nodeVm.runInContext("globalThis.runCopy = (item, opts) => copySessionId(item, opts);", vmNoCopyCtx);
+  assert.equal(await vmNoCopyCtx.runCopy({ id: "t-1", instanceId: "codex:local" }, null), false);
+  vmNoCopyCtx.copyText = value => { lateCopied.push(value); return true; };
+  assert.equal(await vmNoCopyCtx.runCopy({ id: "t-1", instanceId: "codex:local" }, null), true);
+  assert.deepEqual(lateCopied, ["codex t-1"]);
+  const localDeclCtx = nodeVm.createContext({});
+  nodeVm.runInContext("const formatSessionIdForCopy = () => 'custom'; globalThis.out = formatSessionIdForCopy();", localDeclCtx);
+  assert.equal(localDeclCtx.out, "custom", "片段内已声明同名函数时 wireVm 不得提前注入导致重声明报错");
+
   const copied = [], context = nodeVm.createContext({
     copyText: value => copied.push(value),
   });
@@ -416,7 +555,7 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
   options[3].submenu[0].action(); options[3].submenu[1].action();
   assert.deepEqual(copied, [
     "E:\\workspace\\Elves",
-    "claude-us native-session-id",
+    "claude-us claude native-session-id",
   ]);
   const local = context.threadMenuOptions({ id: "local-id", instanceId: "codex:local",
     cwd: "\\\\wsl.localhost\\claude-us\\home\\junes" }, {
@@ -425,7 +564,15 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
   assert.equal(local[2].disabled, false);
   assert.equal(local[4].disabled, true);
   local[3].submenu[1].action();
-  assert.equal(copied.at(-1), "local-id", "WSL 目录不能将本机会话改成 WSL 实例");
+  assert.equal(copied.at(-1), "codex local-id", "WSL 目录不能将本机会话改成 WSL 实例");
+  const localClaude = context.threadMenuOptions({
+    id: "claude-01234567-89ab-4cde-8fab-0123456789ab",
+    nativeId: "local-claude-id",
+    backend: "claude",
+    instanceId: "claude:local",
+  }, callbacks);
+  localClaude[2].submenu[1].action();
+  assert.equal(copied.at(-1), "claude local-claude-id", "本机 Claude 会话应按 实例名称 会话 ID 格式复制");
   const missing = context.threadMenuOptions({ id: "wsl-id", instanceId: "claude:wsl:fixture" }, callbacks);
   assert.ok(missing.find(option => option.value === "copy").submenu.every(option => option.disabled),
     "缺少路径或 WSL 名称时保留禁用项");

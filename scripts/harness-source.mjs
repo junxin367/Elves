@@ -15,7 +15,7 @@ const defaultRoot = resolve(import.meta.dirname, "../assets/harness");
 const moduleDirectories = ["ui", "core", "features"];
 
 async function listModules(root) {
-  const files = ["app.js", "display-labels.js", "format.js", "session-status.js", "background-tasks.js", "skill-path.js"];
+  const files = ["app.js", "display-labels.js", "format.js", "session-id-copy.js", "session-status.js", "background-tasks.js", "skill-path.js"];
   async function walk(directory) {
     const entries = await readdir(directory, { withFileTypes: true });
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -1542,6 +1542,13 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         return { normalizeBackgroundTasks, backgroundTaskCount };})()`, context);
       for (const name of ["normalizeBackgroundTasks", "backgroundTaskCount"])
         if (!Object.hasOwn(context, name)) context[name] = background[name];
+    }
+    const sessionIdCopyParts = ["formatSessionIdForCopy", "copySessionId"];
+    if (sessionIdCopyParts.some(name => !Object.hasOwn(context, name) && !declaredInCode(name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const sessionIdCopy = runInContext(`(() => {\n${moduleText("session-id-copy.js")}\nreturn { ${sessionIdCopyParts.join(", ")} };\n})()`, context);
+      for (const name of sessionIdCopyParts) {
+        if (!Object.hasOwn(context, name) && !declaredInCode(name)) context[name] = sessionIdCopy[name];
+      }
     }
     // 接入 Antigravity 后，被截取片段会引用下列跨区间辅助函数；默认装入真实实现，用例显式提供的同名桩优先。
     const define = (name, start, end) => {
