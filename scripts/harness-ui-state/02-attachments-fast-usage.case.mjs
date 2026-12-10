@@ -3234,6 +3234,10 @@ test("额度弹层重置时间常驻右对齐，预测严格只有空态和完�
 
 
 test("额度预测数值更新时原地复用编辑器底部滚动动效，关闭与减少动态效果正确处理", async () => {
+  const inSubtree = (node, root) => {
+    for (let cur = node; cur; cur = cur.parentNode) if (cur === root) return true;
+    return false;
+  };
   const h = claudeUsageHarness({ animate: true }), c = h.context;
   const flush = () => new Promise(resolve => setImmediate(resolve));
   c.mountClaudeUsage(); c.syncClaudeUsage();
@@ -3242,28 +3246,29 @@ test("额度预测数值更新时原地复用编辑器底部滚动动效，关�
   await flush();
   h.trigger.onclick();
   assert.equal(h.animations.length, 0, "首次打开展示缓存数字不触发滚动动画");
-  const section5h = h.nodes[0].children[1];
+  const tipNode = h.nodes[0];
+  const section5h = tipNode.children[1];
   const consumedCostNode = section5h.children[2].children[0].children[0].children[1];
   const forecastCostNode = section5h.children[2].children[0].children[1].children[1];
   const forecastTokenNode = section5h.children[2].children[0].children[1].children[3];
   assert.equal(forecastCostNode.textContent, "$53.50");
   assert.equal(forecastTokenNode.textContent, "2.9M");
 
-  // 同周期数值增加：原地更新节点并向上逐位滚动。
+  // 同周期数值增加：弹层原地更新节点并向上逐位滚动；底栏 5h 剩余由 76% 降至 70% 同步向下滚动。
   h.advance(61000); c.syncClaudeUsage();
   const grew = claudeUsageWithMetrics(h, { ...initial, observedAtMs: c.Date.now(),
     fiveHour: { ...initial.fiveHour, usedPercentage: 30 } }, 930000);
   grew.fiveHour.metrics.usedCostUsd = 17.4;
   h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-roll", usage: grew });
   await flush();
-  assert.equal(h.nodes[0].children[1], section5h, "常规数值刷新必须原地复用 section 节点，不卸载重建");
+  assert.equal(tipNode.children[1], section5h, "常规数值刷新必须原地复用 section 节点，不卸载重建");
   assert.equal(section5h.children[2].children[0].children[0].children[1], consumedCostNode);
   assert.equal(section5h.children[2].children[0].children[1].children[1], forecastCostNode);
   assert.equal(section5h.children[2].children[0].children[1].children[3], forecastTokenNode);
   assert.equal(consumedCostNode.textContent, "$17.40");
   assert.equal(forecastCostNode.textContent, "$58.00");
   assert.equal(forecastTokenNode.textContent, "3.1M");
-  const upTracks = h.animations.filter(a => a.target.className === "composer-metric-track");
+  const upTracks = h.animations.filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, tipNode));
   assert.ok(upTracks.length > 0, "金额和 Token 同单位增长应触发逐位滚动轨道动画");
   assert.ok(upTracks.every(a => a.frames[0].transform === "translateY(0em)"), "增大时向上滚动");
 
@@ -3277,13 +3282,17 @@ test("额度预测数值更新时原地复用编辑器底部滚动动效，关�
   await flush();
   assert.equal(forecastCostNode.textContent, "$52.00");
   assert.equal(forecastTokenNode.textContent, "2.8M");
-  const downTracks = h.animations.slice(beforeDown).filter(a => a.target.className === "composer-metric-track");
+  const downTracks = h.animations.slice(beforeDown).filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, tipNode));
   assert.ok(downTracks.some(a => a.frames[1].transform === "translateY(0em)" && a.frames[0].transform !== "translateY(0em)"),
     "预测下降时应向下反向滚动");
 
-  // 关闭弹层时取消并释放全部进行中的滚动动画。
+  // 关闭弹层时仅取消并释放弹层内进行中的滚动动画，不误中断底栏额度动画。
+  const tipAnims = h.animations.filter(a => inSubtree(a.target, tipNode));
+  const barAnims = h.animations.slice(beforeDown).filter(a => inSubtree(a.target, h.trigger));
+  assert.ok(barAnims.length > 0, "底栏剩余百分比下降也应启动滚动动画");
   h.trigger.onclick();
-  assert.ok(h.animations.every(a => a.cancelled), "关闭弹层应释放所有未完成的数字动画");
+  assert.ok(tipAnims.every(a => a.cancelled), "关闭弹层应释放弹层内所有未完成的数字动画");
+  assert.ok(barAnims.every(a => !a.cancelled), "关闭弹层不应取消仍在显示的底栏额度滚动动画");
 
   // 减少动态效果时直接更新文本，不启动动画。
   const reduced = claudeUsageHarness({ animate: true, reducedMotion: true });
@@ -3300,6 +3309,121 @@ test("额度预测数值更新时原地复用编辑器底部滚动动效，关�
   await flush();
   assert.equal(reduced.animations.length, 0);
   assert.equal(reduced.nodes[0].children[1].children[2].children[0].children[1].children[1].textContent, "$60.00");
+});
+
+
+test("编辑底部额度变化时原地复用逐位数字滚动动效，切换实例/账号/模型分组不误滚且尊重减少动效", async () => {
+  const inSubtree = (node, root) => {
+    for (let cur = node; cur; cur = cur.parentNode) if (cur === root) return true;
+    return false;
+  };
+  const h = claudeUsageHarness({ animate: true }), c = h.context;
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  c.mountClaudeUsage(); c.syncClaudeUsage();
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-1", usage: h.usage(24) });
+  await flush();
+  assert.equal(usageBarPercent(h.trigger, "5h"), "76%");
+  assert.equal(usageBarPercent(h.trigger, "7d"), "48%");
+  assert.equal(h.animations.length, 0, "首次显示底栏额度不触发滚动动画");
+  const row5h = h.trigger.children[0], row7d = h.trigger.children[1];
+  const percent5h = row5h.children[1], number5h = percent5h.children[0];
+
+  // 同实例剩余额度下降（76% -> 70%）：原地复用节点并向下滚动，未变化的 7d 不动画。
+  h.advance(61000); c.syncClaudeUsage();
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-1", usage: h.usage(30) });
+  await flush();
+  assert.equal(usageBarPercent(h.trigger, "5h"), "70%");
+  assert.equal(usageBarPercent(h.trigger, "7d"), "48%");
+  assert.equal(h.trigger.children[0], row5h, "常规数值更新必须原地复用窗口节点避免动画轨道闪断");
+  assert.equal(h.trigger.children[1], row7d);
+  assert.equal(row5h.children[1], percent5h);
+  assert.equal(percent5h.children[0], number5h);
+  const downTracks = h.animations.filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, percent5h));
+  assert.ok(downTracks.length > 0, "剩余比例下降应触发逐位滚动");
+  assert.ok(downTracks.every(a => a.frames[1].transform === "translateY(0em)" && a.frames[0].transform !== "translateY(0em)"),
+    "剩余比例下降时向下滚动");
+  assert.equal(h.animations.filter(a => inSubtree(a.target, row7d)).length, 0, "未变化的 7d 不应触发滚动");
+
+  // 窗口重置剩余比例增大（70% -> 100%，2 位升 3 位）：原地向上滚动并取消旧动画。
+  const beforeUp = h.animations.length;
+  h.advance(61000); c.syncClaudeUsage();
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-1", usage: h.usage(0) });
+  await flush();
+  assert.equal(usageBarPercent(h.trigger, "5h"), "100%");
+  assert.equal(h.trigger.children[0], row5h);
+  const upTracks = h.animations.slice(beforeUp).filter(a => a.target.className === "composer-metric-track" && inSubtree(a.target, percent5h));
+  assert.ok(upTracks.length > 0, "剩余比例上升应触发逐位滚动");
+  assert.ok(upTracks.every(a => a.frames[0].transform === "translateY(0em)"), "剩余比例增大时向上滚动");
+
+  // 切换账号时释放旧动画，不从旧账号数值滚到新账号数值。
+  const activeBeforeSwitch = h.animations.slice(beforeUp);
+  const beforeAccountSwitch = h.animations.length;
+  h.advance(61000); c.syncClaudeUsage();
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-2", usage: h.usage(65) });
+  await flush();
+  assert.equal(usageBarPercent(h.trigger, "5h"), "35%");
+  assert.ok(activeBeforeSwitch.every(a => a.cancelled), "切换账号应立即取消旧动画");
+  assert.equal(h.animations.length, beforeAccountSwitch, "切换账号首帧直接展示，不跨账号误滚动");
+
+  // 切换实例时即使目标实例缓存与当前签名相同，也须释放旧动画并在切入后继续支持后续滚动。
+  const beforeInstanceSwitch = h.animations.length;
+  c.instance = "claude:wsl:b";
+  c.syncClaudeUsage();
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-b", usage: h.usage(65) });
+  await flush();
+  assert.equal(usageBarPercent(h.trigger, "5h"), "35%");
+  assert.equal(h.animations.length, beforeInstanceSwitch, "切换实例首帧不误滚动");
+  h.advance(61000); c.syncClaudeUsage();
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-b", usage: h.usage(70) });
+  await flush();
+  assert.equal(usageBarPercent(h.trigger, "5h"), "30%");
+  assert.ok(h.animations.slice(beforeInstanceSwitch).some(a => a.target.className === "composer-metric-track" && inSubtree(a.target, h.trigger)),
+    "切换实例后同实例再次刷新必须正常滚动");
+
+  // Antigravity 切换模型分组时不跨分组误滚动，同分组刷新正常滚动。
+  const agy = claudeUsageHarness({ animate: true }), ac = agy.context;
+  ac.backend = "antigravity"; ac.instance = "antigravity:local"; ac.isAntigravity = () => true;
+  ac.session.capabilities.antigravityUsage = true;
+  ac.selectedModel = "gemini-2.5-pro";
+  const agyUsage = (geminiUsed, thirdPartyUsed) => ({
+    source: "antigravity-native-usage", observedAtMs: ac.Date.now(), subscriptionType: "Google AI Pro",
+    groups: [
+      { id: "gemini", label: "Gemini", observedAtMs: ac.Date.now(),
+        fiveHour: { usedPercentage: geminiUsed, resetsAt: ac.Date.now() + 3600000 },
+        sevenDay: { usedPercentage: 20, resetsAt: ac.Date.now() + 86400000 } },
+      { id: "thirdParty", label: "Claude · GPT", observedAtMs: ac.Date.now(),
+        fiveHour: { usedPercentage: thirdPartyUsed, resetsAt: ac.Date.now() + 3600000 },
+        sevenDay: { usedPercentage: 40, resetsAt: ac.Date.now() + 86400000 } }
+    ]
+  });
+  ac.mountClaudeUsage(); ac.syncClaudeUsage();
+  agy.requests.at(-1).resolve({ ok: true, backend: "antigravity", instanceId: ac.instance, accountScope: "agy-1", usage: agyUsage(10, 60) });
+  await flush();
+  assert.equal(usageBarPercent(agy.trigger, "5h"), "90%");
+  assert.equal(agy.animations.length, 0);
+  // 切换模型到 Claude，底栏切到 thirdParty 分组（40%），不得从 Gemini 的 90% 滚到 40%。
+  ac.selectedModel = "claude-sonnet-4-6";
+  ac.syncClaudeUsage();
+  assert.equal(usageBarPercent(agy.trigger, "5h"), "40%");
+  assert.equal(agy.animations.length, 0, "AGY 切换模型分组不得跨分组误滚动");
+  // 同分组刷新（40% -> 35%）正常滚动。
+  agy.advance(61000); ac.syncClaudeUsage();
+  agy.requests.at(-1).resolve({ ok: true, backend: "antigravity", instanceId: ac.instance, accountScope: "agy-1", usage: agyUsage(10, 65) });
+  await flush();
+  assert.equal(usageBarPercent(agy.trigger, "5h"), "35%");
+  assert.ok(agy.animations.some(a => a.target.className === "composer-metric-track" && inSubtree(a.target, agy.trigger)),
+    "AGY 同模型分组内刷新应触发逐位滚动");
+
+  // 减少动态效果时底栏直接更新不触发动画。
+  const reduced = claudeUsageHarness({ animate: true, reducedMotion: true });
+  reduced.context.mountClaudeUsage(); reduced.context.syncClaudeUsage();
+  reduced.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: reduced.context.instance, usage: reduced.usage(24) });
+  await flush();
+  reduced.advance(61000); reduced.context.syncClaudeUsage();
+  reduced.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: reduced.context.instance, usage: reduced.usage(30) });
+  await flush();
+  assert.equal(usageBarPercent(reduced.trigger, "5h"), "70%");
+  assert.equal(reduced.animations.length, 0, "减少动态效果时底栏额度不启动动画");
 });
 
 

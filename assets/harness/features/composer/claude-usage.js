@@ -436,17 +436,26 @@ function claudeUsageWindowStats(window, now = Date.now(), state = claudeUsageSta
       };
   return { consumed, forecast };
 }
-function disposeClaudeUsageNumbers(tip, keep = null) {
-  if (!tip?.metricNumbers) return;
-  for (const [key, record] of tip.metricNumbers) {
+function disposeClaudeUsageNumbers(container, keep = null) {
+  if (!container?.metricNumbers) return;
+  for (const [key, record] of container.metricNumbers) {
     if (keep?.has(key)) continue;
     record.dispose?.();
-    tip.metricNumbers.delete(key);
+    container.metricNumbers.delete(key);
   }
 }
-function claudeUsageRollingNumber(tip, key, value, format) {
-  // 用户要求额度预测变化时复用编辑器底部数字滚动效果；测试未装配滚动组件时退回普通文本节点。
-  if (typeof composerMetricNumber === "function") return composerMetricNumber(tip, key, value, format);
+function resetClaudeUsageBarNumbers(state) {
+  if (state) {
+    disposeClaudeUsageNumbers(state);
+    state.barViews = null;
+  }
+  const trigger = getMainPaneRef("claudeUsageBtn");
+  // 切换实例、换号、隐藏或重开后旧数字状态已释放，即使缓存签名相同也须重新绑定，确保后续实测更新能原地滚动。
+  if (trigger) delete trigger.dataset.usage;
+}
+function claudeUsageRollingNumber(container, key, value, format) {
+  // 用户要求编辑底部额度与弹层额度预测变化时复用编辑器底部数字滚动效果；测试未装配滚动组件时退回普通文本节点。
+  if (typeof composerMetricNumber === "function") return composerMetricNumber(container, key, value, format);
   return element("span", "", format(value));
 }
 function syncClaudeUsageMetricItem(tip, view, slot, data, estimated, localLabel, usedKeys) {
@@ -564,6 +573,7 @@ export function resetClaudeUsage({ clearCache = false, hideTrigger = true } = {}
   else rememberClaudeUsage();
   closeClaudeUsageTip();
   if (claudeUsageState) pauseClaudeUsage(claudeUsageState);
+  resetClaudeUsageBarNumbers(claudeUsageState);
   claudeUsageState = null;
   const trigger = getMainPaneRef("claudeUsageBtn");
   if (trigger && hideTrigger) trigger.hidden = true;
@@ -767,7 +777,8 @@ function renderClaudeUsage() {
   trigger.hidden = !windows.length;
   fitComposerMetrics();
   if (!windows.length) {
-    trigger.replaceChildren(); delete trigger.dataset.usage; trigger.removeAttribute("aria-label");
+    resetClaudeUsageBarNumbers(claudeUsageState);
+    trigger.replaceChildren(); trigger.removeAttribute("aria-label");
     closeClaudeUsageTip(); return;
   }
   const historical = windows[0].historical;
@@ -778,13 +789,41 @@ function renderClaudeUsage() {
     trigger.dataset.usage = signature;
     // 用户要求底部额度只按“5h xx%  7d xx%”紧凑展示：去掉窗口之间的圆点分隔符，且 5h 前不得出现“剩余”“上次记录”或任何描述词；
     // 详情弹窗同样不显示“上次记录”内容行，历史状态仅保留在内部状态与按钮读屏标签中。
-    const nodes = [];
+    // 用户要求（2026-12-10）：编辑底部额度百分比变化时复用 Token 统计的逐位数字滚动效果，原地复用窗口与百分比节点避免动画轨道卸载闪断；
+    // 按 detailKey（含 AGY 模型分组前缀）隔离状态，切换实例、账号、隐藏或模型分组时释放旧状态防止跨来源误滚动。
+    const state = claudeUsageState;
+    const barViews = state.barViews ||= new Map();
+    const rows = [], usedKeys = new Set();
     for (const window of windows) {
-      const row = element("span", "claude-usage-window");
-      row.append(element("span", "", window.short), element("span", "claude-usage-percent", `${window.remaining}%`));
-      nodes.push(row);
+      const detailKey = window.detailKey || window.key;
+      usedKeys.add(detailKey);
+      const numberNode = claudeUsageRollingNumber(state, detailKey, window.remaining, String);
+      let view = barViews.get(detailKey);
+      if (!view) {
+        const row = element("span", "claude-usage-window");
+        const shortNode = element("span", "", window.short);
+        const percentNode = element("span", "claude-usage-percent");
+        const suffixNode = element("span", "", "%");
+        row.append(shortNode, percentNode);
+        view = { row, shortNode, percentNode, suffixNode };
+        barViews.set(detailKey, view);
+      }
+      if (view.shortNode.textContent !== window.short) view.shortNode.textContent = window.short;
+      const desiredPercent = [numberNode, view.suffixNode];
+      if (view.percentNode.children.length !== desiredPercent.length
+          || desiredPercent.some((child, index) => view.percentNode.children[index] !== child)) {
+        view.percentNode.replaceChildren(...desiredPercent);
+      }
+      rows.push(view.row);
     }
-    trigger.replaceChildren(...nodes);
+    disposeClaudeUsageNumbers(state, usedKeys);
+    for (const key of barViews.keys()) {
+      if (!usedKeys.has(key)) barViews.delete(key);
+    }
+    if (trigger.children.length !== rows.length
+        || rows.some((row, index) => trigger.children[index] !== row)) {
+      trigger.replaceChildren(...rows);
+    }
     const account = claudeUsageAccount(claudeUsageState.value);
     const brandName = context?.backend === "antigravity" ? "Antigravity" : "Claude";
     const groupText = activeGroup ? `${activeGroup.label} 分组，` : "";
@@ -829,7 +868,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
       checkedAt: cached?.checkedAt || 0, refreshing: cached?.refreshing === true,
       pending: false, pendingIncludedLocal: false, pendingLocalRefresh: false, controller: null, timer: null, tip: null,
       details: cached?.details || null, detailsRead: cached?.detailsRead || null, lastForecasts: cached?.lastForecasts || null,
-      detailsPending: false, detailsController: null };
+      detailsPending: false, detailsController: null, barViews: null, metricNumbers: null };
   }
   const state = claudeUsageState;
   if (!context.canRead) pauseClaudeUsage(state);
@@ -878,6 +917,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
         if (result.invalidate === true
             || (incomingScope !== null && state.accountScope !== incomingScope)
             || (previousEmail && nextEmail && nextEmail !== previousEmail)) {
+          resetClaudeUsageBarNumbers(state);
           state.value = null; state.details = null; state.detailsRead = null; state.lastForecasts = null; state.profile = null;
           state.detailsController?.abort(); state.detailsController = null; state.detailsPending = false;
           if (state.tip) { state.tip.selectedGroup = ""; state.tip.accountVisible = false; }
@@ -955,6 +995,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
           cacheStatus: { error: { kind: "request_failed", message: error.message || "额度请求失败" } }
         });
         if ([401, 403, 424].includes(error.code) || error.backendAuthRequired === true) {
+          resetClaudeUsageBarNumbers(state);
           state.value = null; state.details = null; state.lastForecasts = null; state.profile = null; state.accountScope = null; claudeUsageCache.delete(state.key);
         } else if (state.value) {
           state.value = { ...state.value, historical: true,

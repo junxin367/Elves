@@ -138,7 +138,7 @@ export function composerMetricsCacheCountdown(value, now = Date.now()) {
     // 分钟展示只在下一次分钟变化时重绘，秒展示按秒更新；不能通过增加统计请求来驱动倒计时。
     nextUpdateMs: Math.max(1, minutes ? remaining - amount * 60_000 + 1 : remaining - (seconds - 1) * 1000) };
 }
-// 复用逐位滚动数字组件：供输入区底栏统计与额度预测弹层共用；支持纯数字、$ 金额前缀、k/M/B/T 单位及 " Token" 后缀。
+// 复用逐位滚动数字组件：供输入区底栏统计、底栏额度百分比与额度预测弹层共用；支持纯数字、$ 金额前缀、k/M/B/T 单位及 " Token" 后缀。
 export function composerMetricNumber(state, key, value, format = String) {
   state.metricNumbers ||= new Map();
   let record = state.metricNumbers.get(key);

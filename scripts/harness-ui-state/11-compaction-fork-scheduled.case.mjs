@@ -1847,17 +1847,22 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
     readFile(new URL("../../assets/harness/features/composer/claude-usage.js", import.meta.url), "utf8"),
   ]);
   const requests = [], nodes = [];
-  const makeNode = (tag, className = "", text = "") => ({
-    tag, className, textContent: String(text), hidden: false, dataset: {}, attributes: {}, style: {}, children: [], isConnected: true,
-    append(...items) { this.children.push(...items.filter(Boolean)); },
-    replaceChildren(...items) { this.children = items.filter(Boolean); },
-    setAttribute(k, v) { this.attributes[k] = String(v); },
-    removeAttribute(k) { delete this.attributes[k]; },
-    hasAttribute(k) { return Object.hasOwn(this.attributes, k); },
-    matches() { return false; },
-    showPopover() {}, hidePopover() {}, remove() { this.isConnected = false; },
-    getBoundingClientRect() { return { left: 900, right: 1000, top: 700, bottom: 724, width: 100, height: 24 }; }
-  });
+  const makeNode = (tag, className = "", text = "") => {
+    let ownText = String(text);
+    return {
+      tag, className, hidden: false, dataset: {}, attributes: {}, style: {}, children: [], isConnected: true,
+      get textContent() { return ownText + this.children.map(child => child.textContent).join(""); },
+      set textContent(value) { ownText = String(value); this.children = []; },
+      append(...items) { this.children.push(...items.filter(Boolean)); },
+      replaceChildren(...items) { this.children = items.filter(Boolean); },
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      removeAttribute(k) { delete this.attributes[k]; },
+      hasAttribute(k) { return Object.hasOwn(this.attributes, k); },
+      matches() { return false; },
+      showPopover() {}, hidePopover() {}, remove() { this.isConnected = false; },
+      getBoundingClientRect() { return { left: 900, right: 1000, top: 700, bottom: 724, width: 100, height: 24 }; }
+    };
+  };
   const trigger = makeNode("button", "claude-usage");
   let tick = Date.parse("2026-11-26T15:00:00Z");
   const context = rawVm.createContext({
@@ -3052,6 +3057,6 @@ test("模型耗时、平均速度与平均首字遵循 8 项定稿口径：模�
   h.advance(2001); c.syncComposerMetrics();
   h.complete(4, { turnId:"next", steps:1, turnTokens:100, tokensPerSecond:null, requestDurationMs:null, timedRequests:null, timedOutputTokens:null, avgTokensPerSecond:64, avgSpeedTurns:2, avgFirstTokenMs:null, firstTokenMs:null });
   await h.flush();
+  assert.match(shown(), /平均速度64tk\/s/, "新轮尚无本轮速度时仍可展示历史有效轮次的平均速度");
   assert.doesNotMatch(shown(), /输出速度|模型耗时|平均首字|生成耗时/, "新一轮数据到达后即切为新轮结果，不沿用上一轮模型耗时");
 });
-  assert.match(shown(), /平均速度64tk\/s/, "新轮尚无本轮速度时仍可展示历史有效轮次的平均速度");
