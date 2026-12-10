@@ -10,6 +10,7 @@ elves-assets = { path = "../elves-assets" }
 elves-core = { path = "../elves-core" }
 elves-data = { path = "../elves-data" }
 elves-protocol-types = { path = "../elves-protocol-types" }
+elves-session-store = { path = "../elves-session-store" }
 aes-gcm.workspace = true
 anyhow.workspace = true
 async-trait = "0.1"

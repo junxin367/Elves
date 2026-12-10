@@ -1879,6 +1879,9 @@ pub(super) async fn execute_read_value(
             | "scheduledTaskPreview"
             | "scheduledMessages"
             | "scheduledMessage"
+            | "turnIndex"
+            | "turnsAround"
+            | "hydrateOutput"
     ) {
         return Err(ApiError::new(404, "不支持的读取操作"));
     }
@@ -1949,6 +1952,17 @@ pub(super) async fn execute_read_value(
                 .engines
                 .scheduled_messages
                 .snapshot(thread_id)
+                .await?
+        }
+        "turnIndex" => controller.read_turn_index(&payload, &authorization).await?,
+        "turnsAround" => {
+            controller
+                .read_turns_around(&payload, &authorization)
+                .await?
+        }
+        "hydrateOutput" => {
+            controller
+                .read_hydrate_output(&payload, &authorization)
                 .await?
         }
         _ => {

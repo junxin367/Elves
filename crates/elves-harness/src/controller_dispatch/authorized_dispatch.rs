@@ -678,4 +678,223 @@ impl HarnessController {
         }
         Ok(value)
     }
+
+    /// 受鉴权只读分发：`POST /api/read/turnIndex`（及 Read-Over-WS `turnIndex`）。
+    /// 仅查 `session_turn_index` 轻目录，无记录返回空数组，绝不触碰正文与大输出 Blob 表。
+    pub(crate) async fn read_turn_index(
+        &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> Result<Value, ApiError> {
+        let thread_id = parse_session_store_thread_id(payload)?.to_owned();
+        authorization.check().await.map_err(authorization_error)?;
+        let entries = self
+            .engines
+            .session_store
+            .list_user_index(thread_id.clone())
+            .await
+            .map_err(|error| session_store_read_error("turnIndex", &thread_id, error))?;
+        Ok(json!({
+            "ok": true,
+            "threadId": thread_id,
+            "entries": entries,
+        }))
+    }
+
+    /// 受鉴权只读分发：`POST /api/read/turnsAround`（及 Read-Over-WS `turnsAround`）。
+    /// 按 `turnSeq` 或 `turnId` 双向窗口定位轻量轮次，并强制经 `elves_protocol_types::public_sanitize`
+    /// 执行公开边界清洗后再返回前端（对 `before`/`after` 施加上限钳位）。
+    pub(crate) async fn read_turns_around(
+        &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> Result<Value, ApiError> {
+        let thread_id = parse_session_store_thread_id(payload)?.to_owned();
+        let (turn_seq, turn_id) = parse_turns_around_anchor(payload)?;
+        let before = parse_turns_around_half_window(payload, "before")?;
+        let after = parse_turns_around_half_window(payload, "after")?;
+        authorization.check().await.map_err(authorization_error)?;
+
+        let mut window = if let Some(tid) = turn_id {
+            match self
+                .engines
+                .session_store
+                .query_turns_around_id(thread_id.clone(), tid, before, after)
+                .await
+                .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?
+            {
+                Some(window) => window,
+                None => {
+                    if let Some(seq) = turn_seq {
+                        self.engines
+                            .session_store
+                            .query_turns_around(thread_id.clone(), seq, before, after)
+                            .await
+                            .map_err(|error| {
+                                session_store_read_error("turnsAround", &thread_id, error)
+                            })?
+                    } else {
+                        let total_turns = self
+                            .engines
+                            .session_store
+                            .count_turns(thread_id.clone())
+                            .await
+                            .map_err(|error| {
+                                session_store_read_error("turnsAround", &thread_id, error)
+                            })?;
+                        session_store_bridge::TurnWindow {
+                            session_id: thread_id.clone(),
+                            anchor_turn_seq: None,
+                            turns: Vec::new(),
+                            has_older: false,
+                            has_newer: false,
+                            total_turns,
+                        }
+                    }
+                }
+            }
+        } else {
+            let seq = turn_seq.expect("parse_turns_around_anchor guarantees turnSeq or turnId");
+            self.engines
+                .session_store
+                .query_turns_around(thread_id.clone(), seq, before, after)
+                .await
+                .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?
+        };
+
+        let profile = if claude::Claude::owns_id(&thread_id) {
+            elves_protocol_types::public_sanitize::SanitizeProfile::ClaudeCompat
+        } else {
+            let meta = self
+                .engines
+                .session_store
+                .get_session_meta(thread_id.clone())
+                .await
+                .map_err(|error| session_store_read_error("turnsAround", &thread_id, error))?;
+            if meta
+                .as_ref()
+                .is_some_and(|item| item.backend.eq_ignore_ascii_case("claude"))
+            {
+                elves_protocol_types::public_sanitize::SanitizeProfile::ClaudeCompat
+            } else {
+                elves_protocol_types::public_sanitize::SanitizeProfile::Strict
+            }
+        };
+        for turn in &mut window.turns {
+            elves_protocol_types::public_sanitize::sanitize_public_turn(&mut turn.payload, profile);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "threadId": thread_id,
+            "anchorTurnSeq": window.anchor_turn_seq,
+            "turns": window.turns,
+            "hasOlder": window.has_older,
+            "hasNewer": window.has_newer,
+            "totalTurns": window.total_turns,
+        }))
+    }
+
+    /// 受鉴权只读分发：`POST /api/read/hydrateOutput`（及 Read-Over-WS `hydrateOutput`）。
+    /// 按 `(threadId, blobId)` 按需解压返回被拆离的大输出原文；空参数返回 400，未命中返回 404。
+    pub(crate) async fn read_hydrate_output(
+        &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> Result<Value, ApiError> {
+        let thread_id = parse_session_store_thread_id(payload)?.to_owned();
+        let blob_id = parse_session_store_non_empty_id(&payload["blobId"], "blobId")?.to_owned();
+        authorization.check().await.map_err(authorization_error)?;
+        let content = self
+            .engines
+            .session_store
+            .hydrate_output(thread_id.clone(), blob_id.clone())
+            .await
+            .map_err(|error| session_store_read_error("hydrateOutput", &thread_id, error))?
+            .ok_or_else(|| ApiError::new(404, "未找到对应的延迟输出内容"))?;
+        Ok(json!({
+            "ok": true,
+            "threadId": thread_id,
+            "blobId": blob_id,
+            "content": content,
+        }))
+    }
+}
+
+/// `turnsAround` 单侧窗口缺省大小（未传 `before`/`after` 时生效）。
+const DEFAULT_TURNS_AROUND_HALF_WINDOW: usize = 20;
+/// `turnsAround` 单侧窗口硬上限（防止过大窗口触发高内存序列化抖动）。
+const MAX_TURNS_AROUND_HALF_WINDOW: usize = 100;
+/// `turnId` / `blobId` 标识参数最大字节长度。
+const MAX_SESSION_STORE_TOKEN_LEN: usize = 256;
+
+fn parse_session_store_thread_id(payload: &Value) -> Result<&str, ApiError> {
+    if !payload.is_object() {
+        return Err(ApiError::new(400, "请求参数必须为 JSON 对象"));
+    }
+    notification_thread_id(&payload["threadId"]).ok_or_else(|| ApiError::new(400, "会话 ID 无效"))
+}
+
+fn parse_session_store_non_empty_id<'a>(
+    value: &'a Value,
+    field_name: &str,
+) -> Result<&'a str, ApiError> {
+    value
+        .as_str()
+        .filter(|text| {
+            !text.trim().is_empty()
+                && text.len() <= MAX_SESSION_STORE_TOKEN_LEN
+                && !text.chars().any(char::is_control)
+        })
+        .ok_or_else(|| ApiError::new(400, format!("{field_name} 参数无效")))
+}
+
+fn parse_turns_around_half_window(payload: &Value, field_name: &str) -> Result<usize, ApiError> {
+    match payload.get(field_name) {
+        None | Some(Value::Null) => Ok(DEFAULT_TURNS_AROUND_HALF_WINDOW),
+        Some(value) => {
+            let count = value
+                .as_u64()
+                .ok_or_else(|| ApiError::new(400, format!("{field_name} 必须为非负整数")))?;
+            Ok(usize::try_from(count)
+                .unwrap_or(MAX_TURNS_AROUND_HALF_WINDOW)
+                .min(MAX_TURNS_AROUND_HALF_WINDOW))
+        }
+    }
+}
+
+fn parse_turns_around_anchor(payload: &Value) -> Result<(Option<i64>, Option<String>), ApiError> {
+    let turn_seq = match payload.get("turnSeq") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let seq = value
+                .as_i64()
+                .filter(|&v| v >= 0)
+                .ok_or_else(|| ApiError::new(400, "turnSeq 必须为非负整数"))?;
+            Some(seq)
+        }
+    };
+    let turn_id = match payload.get("turnId") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_session_store_non_empty_id(value, "turnId")?.to_owned()),
+    };
+    if turn_seq.is_none() && turn_id.is_none() {
+        return Err(ApiError::new(400, "turnsAround 必须提供 turnSeq 或 turnId"));
+    }
+    Ok((turn_seq, turn_id))
+}
+
+fn session_store_read_error(action: &str, thread_id: &str, error: anyhow::Error) -> ApiError {
+    #[cfg(not(test))]
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "remote_access.session_store_read_failed",
+        json!({
+            "action": action,
+            "threadId": thread_id,
+            "error": format!("{error:#}"),
+        }),
+    );
+    #[cfg(test)]
+    let _ = (action, thread_id, error);
+    ApiError::new(503, HARNESS_READ_GUIDANCE)
 }

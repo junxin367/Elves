@@ -136,6 +136,7 @@ mod session_deletion;
 mod session_metrics;
 pub use codex_request_timing::{CODEX_TIMING_HOOK_ARG, run_codex_timing_hook};
 mod session_metrics_cost;
+mod session_store_bridge;
 mod shared_settings;
 mod skills;
 mod storage;
@@ -666,6 +667,11 @@ impl HarnessController {
         // 用户要求 Codex 实例仅保留服务模式；旧设备模式文件不再读取，也不能恢复桌面注入路由。
         harness.enabled.store(true, Ordering::Release);
         let quote_refs = Arc::new(quote_refs::QuoteStore::new(storage.clone()));
+        // 独立同级 WAL 会话库 `<state_dir>/session-store.db`：绝不触碰 `harness.db` 的
+        // `user_version` 与表清单校验，同时隔离高频轮次/Blob 写入与设置/鉴权表的锁竞争。
+        let session_store = Arc::new(session_store_bridge::SessionStoreBridge::open_in_dir(
+            &state_dir,
+        )?);
         let controller = Arc::new(Self {
             _storage: storage,
             engines: runtime_contexts::EngineRegistry {
@@ -681,6 +687,7 @@ impl HarnessController {
                     &state_dir,
                 )?),
                 quote_refs,
+                session_store,
                 conversation_naming: conversation_naming::ConversationNaming::new(&state_dir)?,
                 prompt_optimization: Arc::new(
                     prompt_optimization::RemotePromptOptimization::default(),

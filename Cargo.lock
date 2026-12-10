@@ -1361,6 +1361,7 @@ dependencies = [
  "elves-core",
  "elves-data",
  "elves-protocol-types",
+ "elves-session-store",
  "flate2",
  "fs2",
  "futures-util",

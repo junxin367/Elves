@@ -21,7 +21,7 @@ use crate::{
     AccessKeyStamp, AccessPolicy, AuthState, Device, ImageRegistry, LiveService, antigravity,
     browser, channels, claude, codex, conversation_naming, desktop, diagnostics, image_preview,
     permissions, primary_route, prompt_optimization, quote_refs, receipts, scheduled_messages,
-    scheduled_tasks, send_timing, shared_settings, video, workspace,
+    scheduled_tasks, send_timing, session_store_bridge, shared_settings, video, workspace,
 };
 
 /// 后端执行引擎与会话域协作服务子上下文。
@@ -39,6 +39,7 @@ pub(crate) struct EngineRegistry {
     pub(crate) scheduled_tasks: Arc<scheduled_tasks::ScheduledTasks>,
     pub(crate) scheduled_messages: Arc<scheduled_messages::ScheduledMessages>,
     pub(crate) quote_refs: Arc<quote_refs::QuoteStore>,
+    pub(crate) session_store: Arc<session_store_bridge::SessionStoreBridge>,
     pub(crate) conversation_naming: Arc<conversation_naming::ConversationNaming>,
     pub(crate) prompt_optimization: Arc<prompt_optimization::RemotePromptOptimization>,
     pub(crate) harness_connected: AtomicBool,
