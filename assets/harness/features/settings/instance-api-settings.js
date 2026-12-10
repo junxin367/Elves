@@ -560,7 +560,7 @@ export function mountInstanceApiSettings({
     activeMenu = null;
     comboMenu.inert = true;
     comboMenu.hidden = true;
-    // 用户要求（OPT-002）：保留菜单内容 120ms 供 CSS allow-discrete 淡出呈现，动画结束后再清空条目；重开时立即取消清理。
+    // 用户要求（OPT-002 & DESIGN.md 99.5）：保留菜单内容 120ms 供 CSS allow-discrete 微缩放淡出呈现，动画结束后再清空条目；重开时立即取消清理。
     cancelComboClear();
     if (typeof window !== "undefined" && typeof getComputedStyle === "function" && typeof comboMenu.getAnimations === "function") {
       comboClearTimer = setTimeout(() => {
@@ -580,10 +580,12 @@ export function mountInstanceApiSettings({
     comboMenu.style.width = `${Math.max(160, rect.width)}px`;
     comboMenu.style.left = `${Math.max(8, Math.min(rect.left, (window.innerWidth || 1024) - rect.width - 8))}px`;
     if (spaceBelow < 140 && rect.top > 180) {
+      if (comboMenu.dataset) comboMenu.dataset.direction = "up";
       comboMenu.style.top = "";
       comboMenu.style.bottom = `${viewportHeight - rect.top + 4}px`;
       comboMenu.style.maxHeight = `${Math.min(220, rect.top - 16)}px`;
     } else {
+      if (comboMenu.dataset) comboMenu.dataset.direction = "down";
       comboMenu.style.bottom = "";
       comboMenu.style.top = `${rect.bottom + 4}px`;
       comboMenu.style.maxHeight = `${menuHeight}px`;

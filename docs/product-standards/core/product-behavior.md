@@ -300,13 +300,13 @@ Harness 工作区与独立代理管理器（通过 `@harness-ui/*` 与 `@harness
 - 鼠标在 `300ms` 等待期内离开触发器，或触发页面/会话切换、关闭浮层操作时，必须立即取消挂起计时，不得延迟闪现；点击、轻触与键盘聚焦仍及时显示，不等待 hover 延迟。
 - 独立代理管理器全局 `[data-tooltip]` 提示保留 `1000ms` 延迟，满足 `>= 300ms` 下限。已点击打开的上下文菜单内二级子菜单切换属于菜单导航，不作为普通悬停提示处理。
 
-### 菜单与日期时间浮层关闭淡出（120ms）
+### 菜单与日期时间浮层零延迟打开与关闭退场（120ms）
 
-工作区及独立代理管理器中的所有菜单组件与日期时间浮层**打开时立即直接显示**（无入场渐显动画，也不在关闭中途重开时触发反向淡入），仅在**关闭/隐藏**时统一呈现 **120ms** 淡出效果（CSS 变量 `--duration-menu-exit: 120ms`，位于 `assets/harness/style.css` 的 `@harness-shared-ui` 单一真源，与 `ui/menu-parts.js` 的 `MENU_EXIT_DURATION_MS = 120` 同步）：
+工作区及独立代理管理器中的所有菜单组件与日期时间浮层统一遵循根 [DESIGN.md](../../../DESIGN.md#81-统一进出动效规范) 第 `99.5` 条：**打开时必须 `0ms` 零延迟立即显示**（无入场渐显/缩放动画，也不在关闭中途重开时触发反向淡入），仅在**关闭/隐藏**时统一呈现 **120ms** 快速退场效果（CSS 变量 `--duration-menu-exit: 120ms`，复用 `--motion-ease-exit` 先慢后快缓动 `cubic-bezier(0.4, 0, 1, 1)` 与 `--motion-scale-from` 微缩放 `.96`，位于 `assets/harness/style.css` 的 `@harness-shared-ui` 单一真源，与 `ui/menu-parts.js` 的 `MENU_EXIT_DURATION_MS = 120` 同步）：
 
-- **动态卸载类浮层**（`.ui-popup`、二级子菜单 `.popup-submenu`、日期时间浮层 `.ui-datetime-popover`、审批拆分下拉 `.approval-split-menu`，含代理管理器 `HarnessSelect`）：打开无入场动画直接以 `opacity: 1` 显示；关闭时通过共享 `dismissMenuNode` 在瞬间立即移除 `id`、置 `aria-hidden="true"` / `inert` / `pointer-events: none` 并完成逻辑收口与焦点恢复，保留视觉节点（含 top-layer `popover`）播放 `menu-fade-out`（`120ms ease-out forwards`）后再执行 `hidePopover()` 与 `remove()`；同一触发器快速重开时经 `flushClosingMenus(trigger)` 立即清理旧节点，不产生双层残影；外部浮层查询统一排除 `.ui-menu-closing`。
-- **常驻复用 `[hidden]` 切换类菜单**（输入区模型菜单 `.model-settings`、斜杠/Skill 菜单 `.skill-menu`、会话菜单 `.session-related-menu-layer` 及其内部右键菜单 `.session-related-menu-context`、实例 API 模型搜索下拉 `.instance-api-model-menu`）：打开态明确 `transition: none` 立即以 `opacity: 1` 显示（含关闭中途快速重开）；仅在 `[hidden]` 关闭态声明 `transition: opacity 120ms ease-out, display 120ms allow-discrete, overlay 120ms allow-discrete`，实现 `hidden = true` 瞬间逻辑关闭且禁交互、视觉上平滑淡出 `120ms`；挂起态 `.session-related-menu-suspended` 禁用过渡立即隐藏；不支持 `allow-discrete` 的旧版浏览器无损回退为立即隐藏。
-- **减少动态效果**：系统开启 `prefers-reduced-motion: reduce` 时，所有菜单与日期时间浮层均跳过淡出动画立即关闭。
+- **动态卸载类浮层**（`.ui-popup`、二级子菜单 `.popup-submenu`、日期时间浮层 `.ui-datetime-popover`、审批拆分下拉 `.approval-split-menu`，含代理管理器 `HarnessSelect`）：打开无入场动画直接以 `opacity: 1` 显示；关闭时通过共享 `dismissMenuNode` 在瞬间立即移除 `id`、置 `aria-hidden="true"` / `inert` / `pointer-events: none` 并完成逻辑收口与焦点恢复，保留视觉节点（含 top-layer `popover`）播放 `menu-fade-out`（`120ms var(--motion-ease-exit) forwards`，使用独立 CSS `scale: 1 → 0.96`、`translate: 0 0 → 0 var(--menu-exit-shift)` 与 `opacity: 1 → 0`，按 `data-direction` 匹配收起方向与 `transform-origin`）后再执行 `hidePopover()` 与 `remove()`；同一触发器快速重开时经 `flushClosingMenus(trigger)` 立即清理旧节点，不产生双层残影；外部浮层查询统一排除 `.ui-menu-closing`。
+- **常驻复用 `[hidden]` 切换类菜单**（输入区模型菜单 `.model-settings`、斜杠/Skill 与 `@` 文件菜单 `.composer-popover.ui-menu`、会话菜单 `.session-related-menu-layer` 及其内部右键菜单 `.session-related-menu-context`、实例 API 模型搜索下拉 `.instance-api-model-menu`）：打开态明确 `transition: none` 立即以 `opacity: 1; scale: 1; translate: 0 0` 显示（含关闭中途快速重开）；仅在 `[hidden]` 关闭态声明 `120ms var(--motion-ease-exit)` 过渡与 `allow-discrete`（全屏透明承接层 `.session-related-menu-layer` 仅过渡 `opacity` + `allow-discrete`，微缩放与轻位移落在内部 `.session-related-menu` 卡片自身），实现 `hidden = true` 瞬间逻辑关闭且禁交互、视觉上平滑微缩放淡出 `120ms`；挂起态 `.session-related-menu-suspended` 与 `.ui-menu-no-exit` 禁用过渡立即隐藏；不支持 `allow-discrete` 的旧版浏览器无损回退为立即隐藏。
+- **减少动态效果**：系统开启 `prefers-reduced-motion: reduce` 时，所有菜单与日期时间浮层均跳过退场动画立即关闭。
 
 ### 全局滚动条配色与会话栏滚动条占位
 

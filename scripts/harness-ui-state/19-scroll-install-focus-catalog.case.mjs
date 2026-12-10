@@ -2266,7 +2266,7 @@ test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式
 
 
 test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms 关闭淡出且逻辑立即关闭", async () => {
-  const [styleCss, menuPartsJs, popupJs, datetimeJs, approvalDeckJs, instanceApiJs, sessionMenuJs, sessionComposerJs, sessionMenuControllerJs, modalDialogTsx, dialogJs, attachmentsJs, scheduledJs, subagentJs] = await Promise.all([
+  const [styleCss, menuPartsJs, popupJs, datetimeJs, approvalDeckJs, instanceApiJs, sessionMenuJs, sessionComposerJs, sessionMenuControllerJs, modalDialogTsx, dialogJs, attachmentsJs, scheduledJs, mobileScreenJs] = await Promise.all([
     readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/popup.js", import.meta.url), "utf8"),
@@ -2280,7 +2280,7 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
     readFile(new URL("../../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/attachments.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
-    readFile(new URL("../../assets/harness/subagent-views.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8"),
   ]);
 
   const popupBlock = styleCss.match(
@@ -2293,13 +2293,16 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
   assert.ok(keyframesBlock, "style.css 必须包含 @harness-shared-ui keyframes 区块");
 
   assert.match(popupBlock[1], /--duration-menu-exit:120ms/, "共享弹窗变量必须定义 --duration-menu-exit:120ms");
-  assert.match(popupBlock[1], /\.ui-menu-closing\.ui-menu-closing\[data-menu-closing=true\]\{animation:menu-fade-out var\(--duration-menu-exit,120ms\) ease-out forwards;pointer-events:none\}/);
+  assert.match(popupBlock[1], /\.ui-menu-closing\.ui-menu-closing\[data-menu-closing=true\]\{animation:menu-fade-out var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\) forwards;pointer-events:none\}/);
   assert.doesNotMatch(styleCss, /popup-appear/, "所有菜单与日期时间浮层打开须立即显示，不得保留 popup-appear 渐显动画");
-  assert.match(keyframesBlock[1], /@keyframes menu-fade-out\{from\{opacity:1\}to\{opacity:0\}\}/);
-  assert.match(styleCss, /\.composer-popover\.ui-menu,\.session-related-menu-layer,\.session-related-menu-context,\.instance-api-model-menu\{opacity:1;transition:none\}/,
+  assert.match(keyframesBlock[1], /@keyframes menu-fade-out\{from\{opacity:1;scale:1;translate:0 0\}to\{opacity:0;scale:var\(--motion-scale-from,\.96\);translate:0 var\(--menu-exit-shift,-4px\)\}\}/);
+  assert.match(styleCss, /\.composer-popover\.ui-menu,\.session-related-menu-context,\.instance-api-model-menu\{opacity:1;scale:1;translate:0 0;transition:none\}/,
     "复用类菜单打开态必须禁用 transition，避免关闭中途快速重开反向淡入");
-  assert.match(styleCss, /\.composer-popover\.ui-menu\[hidden\],\.session-related-menu-layer\[hidden\],\.session-related-menu-context\[hidden\],\.instance-api-model-menu\[hidden\]\{opacity:0;pointer-events:none;transition:opacity var\(--duration-menu-exit,120ms\) ease-out,display var\(--duration-menu-exit,120ms\) allow-discrete,overlay var\(--duration-menu-exit,120ms\) allow-discrete\}/);
-  assert.match(styleCss, /\.session-related-menu-suspended,\.ui-menu-no-exit\{transition:none!important\}/);
+  assert.match(styleCss, /\.session-related-menu-layer\{opacity:1;transition:none\}/);
+  assert.match(styleCss, /\.composer-popover\.ui-menu\[hidden\],\.session-related-menu-context\[hidden\],\.instance-api-model-menu\[hidden\]\{opacity:0;scale:var\(--motion-scale-from,\.96\);translate:0 var\(--menu-exit-shift,-4px\);pointer-events:none;transition:opacity var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),scale var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),translate var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),display var\(--duration-menu-exit,120ms\) allow-discrete,overlay var\(--duration-menu-exit,120ms\) allow-discrete\}/);
+  assert.match(styleCss, /\.session-related-menu-layer\[hidden\]\{opacity:0;pointer-events:none;transition:opacity var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),display var\(--duration-menu-exit,120ms\) allow-discrete,overlay var\(--duration-menu-exit,120ms\) allow-discrete\}/);
+  assert.match(styleCss, /\.session-related-menu-layer\[hidden\]>\.session-related-menu:not\(\.session-related-menu-context\)\{scale:var\(--motion-scale-from,\.96\);translate:0 var\(--menu-exit-shift,-4px\);transition:scale var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),translate var\(--duration-menu-exit,120ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\)\}/);
+  assert.match(styleCss, /\.session-related-menu-suspended,\.ui-menu-no-exit,\.session-related-menu-suspended>\.session-related-menu,\.ui-menu-no-exit>\.session-related-menu\{transition:none!important\}/);
   assert.match(styleCss, /\.session-related-menu-layer\.session-menu-pinned:not\(\[hidden\]\)>\.session-related-menu:not\(\[hidden\]\)\{pointer-events:auto\}/,
     "固定会话菜单的 pointer-events:auto 必须限定在 :not([hidden])，防止关闭 120ms 淡出期间拦截点击");
 
@@ -2330,8 +2333,8 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
   assert.match(attachmentsJs, /\.ui-popup:not\(\.ui-menu-closing\)/);
   assert.match(scheduledJs, /\.ui-popup:not\(\[hidden\]\):not\(\.ui-menu-closing\)/);
   assert.match(scheduledJs, /\.ui-datetime-popover:not\(\[hidden\]\):not\(\.ui-menu-closing\)/);
-  assert.match(subagentJs, /\.ui-popup\[popover\]:popover-open:not\(\.ui-menu-closing\)/);
-  assert.match(subagentJs, /\.ui-datetime-popover\[popover\]:popover-open:not\(\.ui-menu-closing\)/);
+  assert.match(mobileScreenJs, /\.ui-popup\[popover\]:popover-open:not\(\.ui-menu-closing\)/);
+  assert.match(mobileScreenJs, /\.ui-datetime-popover\[popover\]:popover-open:not\(\.ui-menu-closing\)/);
 });
 
 

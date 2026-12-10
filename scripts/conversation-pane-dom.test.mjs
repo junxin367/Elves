@@ -5581,15 +5581,17 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
         closingNodes: document.querySelectorAll(".ui-popup.ui-menu-closing").length,
         animName: getComputedStyle(document.querySelector(".ui-popup.ui-menu-closing")).animationName,
         animDur: getComputedStyle(document.querySelector(".ui-popup.ui-menu-closing")).animationDuration,
+        animEase: getComputedStyle(document.querySelector(".ui-popup.ui-menu-closing")).animationTimingFunction,
         pe: getComputedStyle(document.querySelector(".ui-popup.ui-menu-closing")).pointerEvents,
         ariaHidden: document.querySelector(".ui-popup.ui-menu-closing").getAttribute("aria-hidden"),
       };
       await new Promise(r => setTimeout(r, 50));
       const midEl = document.querySelector(".ui-popup.ui-menu-closing");
       const midOpacity = midEl ? Number(getComputedStyle(midEl).opacity) : -1;
+      const midScale = midEl ? parseFloat(getComputedStyle(midEl).scale) : -1;
       await new Promise(r => setTimeout(r, 150));
       const afterNodes = document.querySelectorAll(".ui-popup").length;
-      return { openImmediate, beforeId, immediate, midOpacity, afterNodes };
+      return { openImmediate, beforeId, immediate, midOpacity, midScale, afterNodes };
     })()`);
     assert.equal(popupCheck.openImmediate.exists, true);
     assert.equal(popupCheck.openImmediate.opacity, 1, ".ui-popup 打开瞬间必须立即 opacity=1，不得渐显");
@@ -5601,10 +5603,13 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
     assert.equal(popupCheck.immediate.closingNodes, 1);
     assert.equal(popupCheck.immediate.animName, "menu-fade-out");
     assert.equal(popupCheck.immediate.animDur, "0.12s");
+    assert.equal(popupCheck.immediate.animEase, "cubic-bezier(0.4, 0, 1, 1)", "菜单关闭必须采用 Ease-In 曲线");
     assert.equal(popupCheck.immediate.pe, "none");
     assert.equal(popupCheck.immediate.ariaHidden, "true");
     assert.ok(popupCheck.midOpacity > 0 && popupCheck.midOpacity < 1,
       `.ui-popup 淡出中段应处于半透明状态，实际 opacity=${popupCheck.midOpacity}`);
+    assert.ok(popupCheck.midScale > 0.95 && popupCheck.midScale < 1,
+      `.ui-popup 退场中段应同步微缩放（1→0.96），实际 scale=${popupCheck.midScale}`);
     assert.equal(popupCheck.afterNodes, 0, "120ms 淡出结束后 .ui-popup 必须彻底卸载");
 
     // 2. 淡出中途快速重开同一触发器：旧节点立即清理，仅存在 1 个可用新弹窗
@@ -5789,8 +5794,8 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
       const mid = {
         mHidden: m.hidden, mOp: Number(getComputedStyle(m).opacity), mPe: getComputedStyle(m).pointerEvents,
         sHidden: s.hidden, sOp: Number(getComputedStyle(s).opacity), sPe: getComputedStyle(s).pointerEvents,
-        lHidden: l.hidden, lOp: Number(getComputedStyle(l).opacity), lPe: getComputedStyle(l).pointerEvents,
-        cardPe: getComputedStyle(card).pointerEvents,
+        lHidden: l.hidden, lOp: Number(getComputedStyle(l).opacity), lPe: getComputedStyle(l).pointerEvents, lScale: getComputedStyle(l).scale,
+        cardPe: getComputedStyle(card).pointerEvents, cardScale: parseFloat(getComputedStyle(card).scale),
         cHidden: c.hidden, cOp: Number(getComputedStyle(c).opacity), cPe: getComputedStyle(c).pointerEvents,
         aHidden: a.hidden, aOp: Number(getComputedStyle(a).opacity), aPe: getComputedStyle(a).pointerEvents,
       };
@@ -5818,6 +5823,9 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
     assert.equal(hiddenMenus.ctxOnlyHiddenPe.cardPe, "auto");
     assert.equal(hiddenMenus.ctxOnlyHiddenPe.ctxPe, "none", "pinned 状态下单独关闭内部右键菜单时，淡出期其 pointer-events 必须立即为 none");
     assert.equal(hiddenMenus.mid.cardPe, "none", "pinned 会话菜单关闭淡出期间，内部 .session-related-menu 卡片的 pointer-events 必须立即为 none");
+    assert.equal(hiddenMenus.mid.lScale, "none", "全屏承接层 .session-related-menu-layer 禁止叠加缩放");
+    assert.ok(hiddenMenus.mid.cardScale > 0.95 && hiddenMenus.mid.cardScale < 1,
+      `会话菜单关闭中段微缩放应落在内部卡片 .session-related-menu 上，实际 scale=${hiddenMenus.mid.cardScale}`);
     for (const [key, label] of [
       ["m", "模型菜单"], ["s", "斜杠菜单"], ["l", "会话菜单"], ["c", "会话右键菜单"], ["a", "实例 API 模型下拉"],
     ]) {

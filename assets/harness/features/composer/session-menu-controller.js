@@ -288,7 +288,7 @@ export function createSessionMenuController({
   function closeSessionModelMenu() {
     if (modelMenu.hidden) return;
     if (modelMenu.hasAttribute("popover") && modelMenu.matches?.(":popover-open")) modelMenu.hidePopover();
-    // 关闭进入 120ms allow-discrete 淡出期间立即置 inert，防止键盘 Tab 或读屏焦点落入隐藏菜单。
+    // 关闭进入 120ms allow-discrete 微缩放淡出期间立即置 inert，防止键盘 Tab 或读屏焦点落入隐藏菜单。
     modelMenu.inert = true;
     modelMenu.hidden = true;
     modelMenu.menuSearchVisible = false;

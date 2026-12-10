@@ -11,7 +11,8 @@ export const MODEL_MENU_MAX_WIDTH = 350;
 // 用户选定右键/复制菜单方案 B：紧凑上下文菜单统一按内容自适应（width: max-content），
 // 最小下限收口至 112px（替代原先零散的 172px / 200px / 240px / 180px 硬编码宽度），避免短文案右侧留白过宽。
 export const COMPACT_CONTEXT_MENU_MIN_WIDTH = 112;
-// 用户要求（OPT-002）：菜单及日期时间浮层关闭时统一淡出 120ms，与 style.css --duration-menu-exit 保持同步。
+// 用户要求（OPT-002 & DESIGN.md 99.5）：菜单属于高频效率功能，打开必须 0ms 零延迟即时显示，
+// 关闭保持 120ms（Ease-In 微缩放 + 透明度淡出），与 style.css --duration-menu-exit 保持同步。
 export const MENU_EXIT_DURATION_MS = 120;
 
 const closingMenuEntries = new Set();
@@ -32,9 +33,9 @@ export function flushClosingMenus(trigger = null) {
   }
 }
 
-// 用户要求（OPT-002）：动态卸载类菜单与日期时间浮层关闭时统一播放 120ms 淡出（MENU_EXIT_DURATION_MS）；
+// 用户要求（OPT-002 & DESIGN.md 99.5）：动态卸载类菜单与日期时间浮层打开 0ms 即时显示，关闭统一播放 120ms Ease-In 微缩放淡出（MENU_EXIT_DURATION_MS）；
 // 关闭瞬间立即移除 id、设置 aria-hidden/inert 与 .ui-menu-closing（pointer-events:none），确保逻辑态立刻关闭且不挡点击；
-// 仅保留视觉节点（含 top-layer popover）淡出 120ms 后执行 hidePopover() 与 remove()，Node 虚拟 DOM 或减少动态模式下立即卸载。
+// 仅保留视觉节点（含 top-layer popover）退场 120ms 后执行 hidePopover() 与 remove()，Node 虚拟 DOM 或减少动态模式下立即卸载。
 export function dismissMenuNode(node, { immediate = false, trigger = null, onFinish = null } = {}) {
   if (!node) {
     onFinish?.();
