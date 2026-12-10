@@ -20,7 +20,7 @@ mod media;
 pub(crate) mod order_barrier;
 pub(crate) mod projection;
 pub(crate) mod queue;
-mod quota_identity;
+pub(crate) mod quota_identity;
 mod quota_tui;
 mod rewind_tui;
 mod runtime_reclaim;

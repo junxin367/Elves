@@ -21,6 +21,22 @@ fn quota_identity_reads_only_agy_display_and_accepts_only_native_login_lines() {
         login("a message] OAuth: authenticated successfully as wrong@example.test").is_none()
     );
     assert!(login("I1128 11:48:23.781867 52 other.go:226] OAuth: authenticated successfully as wrong@example.test").is_none());
+
+    let extract = super::super::quota_identity::extract_terminal_login_email;
+    assert_eq!(
+        extract("Open this link\n4/0Abco6...\nLogged in as junxin6376@gmail.com.\n").as_deref(),
+        Some("junxin6376@gmail.com")
+    );
+    assert_eq!(
+        extract("\x1b[32mLogged in as <Upper.User@Example.COM>.\x1b[0m\r\n").as_deref(),
+        Some("upper.user@example.com")
+    );
+    assert_eq!(
+        extract("I1210 02:05:19.123456 52 server_oauth.go:226] OAuth: authenticated successfully as oauth@example.test").as_deref(),
+        Some("oauth@example.test")
+    );
+    assert!(extract("Logged in as not-an-email.").is_none());
+    assert!(extract("https://accounts.google.com/o/oauth2/auth?code=4/0Abco6").is_none());
 }
 
 #[tokio::test]

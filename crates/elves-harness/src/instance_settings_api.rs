@@ -1707,6 +1707,45 @@ fn login_cli_spec(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoginSignalOutcome {
+    succeeded: bool,
+    email: Option<String>,
+}
+
+/// 解析终端登录结束信号文件（向后兼容纯 `ok` / `fail`，以及成功时附带的 `email=<addr>` 行）。
+/// 仅在状态为 `ok` 时采纳经 `quota_identity::email` 严格校验的邮箱，失败退出码一律丢弃邮箱。
+fn parse_login_signal(content: &str) -> LoginSignalOutcome {
+    let mut lines = content.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(status) = lines.next() else {
+        return LoginSignalOutcome {
+            succeeded: false,
+            email: None,
+        };
+    };
+    if !status.eq_ignore_ascii_case("ok") {
+        return LoginSignalOutcome {
+            succeeded: false,
+            email: None,
+        };
+    }
+    let mut email = None;
+    for line in lines {
+        if let Some(raw) = line
+            .strip_prefix("email=")
+            .or_else(|| line.strip_prefix("EMAIL="))
+            && let Some(parsed) = crate::antigravity::quota_identity::email(raw)
+                .or_else(|| crate::antigravity::quota_identity::extract_terminal_login_email(raw))
+        {
+            email = Some(parsed);
+        }
+    }
+    LoginSignalOutcome {
+        succeeded: true,
+        email,
+    }
+}
+
 #[cfg(windows)]
 fn safe_windows_signal_path(path: &Path) -> Option<String> {
     // 先剥离 Windows Verbatim `\\?\` 前缀并强制要求盘符绝对路径（`X:\` 或 `X:/`），
@@ -1765,9 +1804,164 @@ fn cleanup_stale_login_signals(dir: &Path) {
 }
 
 #[cfg(windows)]
+fn ps_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// 用户要求（2026-12-10）：本机 Windows 终端运行 `agy acp --login` 时直接从输出提取 `Logged in as <email>.` 邮箱。
+/// 约束：
+/// - `RedirectStandardInput = $false` 保持原生控制台 TTY 交互，绝不触碰或落盘用户粘贴的 OAuth 授权码；
+/// - 并发异步按块实时透传 stdout/stderr 到控制台（零行缓冲阻塞、不死锁），并在主进程退出后最多排空 500ms 防止浏览器孙进程继承管道句柄卡死；
+/// - 仅在退出码为 0 且内存匹配到合法邮箱时，将单行 `email=<addr>` 写入临时 `.email` 文件，由外层 `.cmd` 合并入信号文件后立即删除；
+/// - 脚本带 UTF-8 BOM 以兼容 Windows PowerShell 5.1 编码解析。
+#[cfg(windows)]
+fn render_windows_login_capture_ps1(
+    spec: &LoginCliSpec,
+    email_file: &Path,
+) -> Result<String, ApiError> {
+    if spec
+        .executable
+        .chars()
+        .any(|ch| matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\r' | '\n'))
+    {
+        return Err(ApiError::new(400, "实例可执行文件路径包含不支持的字符"));
+    }
+    let email_path = safe_windows_signal_path(email_file)
+        .ok_or_else(|| ApiError::new(500, "无法构造有效的登录邮箱临时文件路径"))?;
+    let ps_exe = ps_single_quote(&spec.executable);
+    let ps_args = spec
+        .args
+        .iter()
+        .map(|arg| ps_single_quote(arg))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ps_email = ps_single_quote(&email_path);
+    let lines = [
+        "$ErrorActionPreference = 'Stop'",
+        "$utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
+        "[Console]::OutputEncoding = $utf8NoBom",
+        "$OutputEncoding = $utf8NoBom",
+        &format!("$exePath = {ps_exe}"),
+        &format!("$argList = @({ps_args})"),
+        &format!("$emailPath = {ps_email}"),
+        "$psi = New-Object System.Diagnostics.ProcessStartInfo",
+        "$ext = [System.IO.Path]::GetExtension($exePath)",
+        "if ($ext -ieq '.cmd' -or $ext -ieq '.bat') {",
+        "  $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }",
+        "  $joinedArgs = ($argList -join ' ')",
+        "  $psi.Arguments = '/c \"\"' + $exePath + '\" ' + $joinedArgs + '\"'",
+        "} else {",
+        "  $psi.FileName = $exePath",
+        "  $psi.Arguments = ($argList -join ' ')",
+        "}",
+        "$psi.UseShellExecute = $false",
+        "$psi.CreateNoWindow = $false",
+        "$psi.RedirectStandardInput = $false",
+        "$psi.RedirectStandardOutput = $true",
+        "$psi.RedirectStandardError = $true",
+        "$psi.StandardOutputEncoding = $utf8NoBom",
+        "$psi.StandardErrorEncoding = $utf8NoBom",
+        "$ansiRe = [regex]'\\x1b(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\))'",
+        "$loggedInRe = [regex]'(?i)(?:logged in as|oauth:\\s*authenticated successfully as)\\s+([^\\s]+)'",
+        "$emailRe = [regex]'^[^\\s@]+@[^\\s@]+$'",
+        "$stripChars = [char[]]('.,;!:\"''`()<>[]'.ToCharArray())",
+        "$script:foundEmail = $null",
+        "function Scan-Line([string]$line) {",
+        "  $clean = $ansiRe.Replace($line, '').Trim()",
+        "  $m = $loggedInRe.Match($clean)",
+        "  if (-not $m.Success) { return }",
+        "  $cand = $m.Groups[1].Value.Trim($stripChars).ToLowerInvariant()",
+        "  if ($cand.Length -gt 0 -and $cand.Length -le 320 -and $emailRe.IsMatch($cand)) {",
+        "    $hasCtrl = $false",
+        "    foreach ($ch in $cand.ToCharArray()) {",
+        "      if ([char]::IsControl($ch)) { $hasCtrl = $true; break }",
+        "    }",
+        "    if (-not $hasCtrl) { $script:foundEmail = $cand }",
+        "  }",
+        "}",
+        "function Consume-Chunk([ref]$bufRef, [char[]]$chars, [int]$count) {",
+        "  $text = $bufRef.Value + (New-Object string($chars, 0, $count))",
+        "  $parts = $text -split '[\\r\\n]+'",
+        "  for ($i = 0; $i -lt ($parts.Length - 1); $i++) {",
+        "    Scan-Line $parts[$i]",
+        "  }",
+        "  $tail = $parts[$parts.Length - 1]",
+        "  if ($tail.Length -gt 4096) { $tail = $tail.Substring($tail.Length - 4096) }",
+        "  $bufRef.Value = $tail",
+        "}",
+        "$proc = [System.Diagnostics.Process]::Start($psi)",
+        "if ($null -eq $proc) { exit 1 }",
+        "$outBuf = New-Object char[] 4096",
+        "$errBuf = New-Object char[] 4096",
+        "$outLine = ''",
+        "$errLine = ''",
+        "$outTask = $proc.StandardOutput.ReadAsync($outBuf, 0, $outBuf.Length)",
+        "$errTask = $proc.StandardError.ReadAsync($errBuf, 0, $errBuf.Length)",
+        "$drainUntil = $null",
+        "try {",
+        "  while ($null -ne $outTask -or $null -ne $errTask) {",
+        "    $pending = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]",
+        "    if ($null -ne $outTask) { [void]$pending.Add($outTask) }",
+        "    if ($null -ne $errTask) { [void]$pending.Add($errTask) }",
+        "    if ($pending.Count -gt 0) {",
+        "      [void][System.Threading.Tasks.Task]::WaitAny($pending.ToArray(), 50)",
+        "    }",
+        "    $progressed = $false",
+        "    if ($null -ne $outTask -and $outTask.IsCompleted) {",
+        "      $progressed = $true",
+        "      $n = if ($outTask.IsFaulted -or $outTask.IsCanceled) { 0 } else { $outTask.Result }",
+        "      if ($n -gt 0) {",
+        "        [Console]::Out.Write([char[]]$outBuf, [int]0, [int]$n)",
+        "        [Console]::Out.Flush()",
+        "        Consume-Chunk ([ref]$outLine) $outBuf $n",
+        "        $outTask = $proc.StandardOutput.ReadAsync($outBuf, 0, $outBuf.Length)",
+        "      } else {",
+        "        if ($outLine.Length -gt 0) { Scan-Line $outLine; $outLine = '' }",
+        "        $outTask = $null",
+        "      }",
+        "    }",
+        "    if ($null -ne $errTask -and $errTask.IsCompleted) {",
+        "      $progressed = $true",
+        "      $n = if ($errTask.IsFaulted -or $errTask.IsCanceled) { 0 } else { $errTask.Result }",
+        "      if ($n -gt 0) {",
+        "        [Console]::Error.Write([char[]]$errBuf, [int]0, [int]$n)",
+        "        [Console]::Error.Flush()",
+        "        Consume-Chunk ([ref]$errLine) $errBuf $n",
+        "        $errTask = $proc.StandardError.ReadAsync($errBuf, 0, $errBuf.Length)",
+        "      } else {",
+        "        if ($errLine.Length -gt 0) { Scan-Line $errLine; $errLine = '' }",
+        "        $errTask = $null",
+        "      }",
+        "    }",
+        "    if ($proc.HasExited) {",
+        "      if ($null -eq $drainUntil) {",
+        "        $drainUntil = [DateTime]::UtcNow.AddMilliseconds(500)",
+        "      } elseif (-not $progressed -and [DateTime]::UtcNow -ge $drainUntil) {",
+        "        if ($outLine.Length -gt 0) { Scan-Line $outLine; $outLine = '' }",
+        "        if ($errLine.Length -gt 0) { Scan-Line $errLine; $errLine = '' }",
+        "        break",
+        "      }",
+        "    }",
+        "  }",
+        "} finally {",
+        "  if (-not $proc.HasExited) { $proc.WaitForExit() }",
+        "}",
+        "$code = $proc.ExitCode",
+        "if ($code -eq 0 -and -not [string]::IsNullOrEmpty($script:foundEmail)) {",
+        "  try {",
+        "    [System.IO.File]::WriteAllText($emailPath, ('email=' + $script:foundEmail + \"`r`n\"), $utf8NoBom)",
+        "  } catch {}",
+        "}",
+        "exit $code",
+    ];
+    Ok(format!("\u{FEFF}{}\r\n", lines.join("\r\n")))
+}
+
+#[cfg(windows)]
 fn render_windows_login_batch_script(
     spec: &LoginCliSpec,
     signal_file: Option<&Path>,
+    capture_ps1: Option<&Path>,
 ) -> Result<String, ApiError> {
     if spec
         .executable
@@ -1795,11 +1989,35 @@ fn render_windows_login_batch_script(
             crate::antigravity::agy_update::AGY_DISABLE_AUTO_UPDATE_VALUE
         ));
     }
-    lines.push(cmd_line);
-    lines.push("set \"ELVES_EXIT=%ERRORLEVEL%\"".to_owned());
-    if let Some(sig) = signal_file.and_then(safe_windows_signal_path) {
+    let sig_safe = signal_file.and_then(safe_windows_signal_path);
+    let ps1_safe = (spec.disable_agy_auto_update && sig_safe.is_some())
+        .then(|| capture_ps1.and_then(safe_windows_signal_path))
+        .flatten();
+    if let Some(ref ps1) = ps1_safe {
+        // 优先经临时 PowerShell 捕获器实时透传终端输出并在内存中提取 `Logged in as <email>.`；
+        // 若系统缺失 powershell.exe 则平滑降级回直接调用原命令，并由后台 TUI 兜底补齐邮箱。
+        lines.push("where powershell.exe >nul 2>nul".to_owned());
+        lines.push("if errorlevel 1 goto :elves_direct".to_owned());
+        lines.push(format!(
+            "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"{ps1}\""
+        ));
+        lines.push("set \"ELVES_EXIT=%ERRORLEVEL%\"".to_owned());
+        lines.push(format!("del /f /q \"{ps1}\" >nul 2>nul"));
+        lines.push("goto :elves_after_run".to_owned());
+        lines.push(":elves_direct".to_owned());
+        lines.push(format!("del /f /q \"{ps1}\" >nul 2>nul"));
+        lines.push(cmd_line);
+        lines.push("set \"ELVES_EXIT=%ERRORLEVEL%\"".to_owned());
+        lines.push(":elves_after_run".to_owned());
+    } else {
+        lines.push(cmd_line);
+        lines.push("set \"ELVES_EXIT=%ERRORLEVEL%\"".to_owned());
+    }
+    if let Some(sig) = sig_safe {
         let tmp = format!("{sig}.tmp");
+        let email_tmp = format!("{sig}.email");
         lines.push("if %ELVES_EXIT% EQU 0 goto :elves_ok".to_owned());
+        lines.push(format!("del /f /q \"{email_tmp}\" >nul 2>nul"));
         lines.push(format!(">\"{tmp}\" echo fail"));
         lines.push(format!("move /y \"{tmp}\" \"{sig}\" >nul 2>nul"));
         lines.push("echo.".to_owned());
@@ -1808,6 +2026,12 @@ fn render_windows_login_batch_script(
         lines.push("exit /b %ELVES_EXIT%".to_owned());
         lines.push(":elves_ok".to_owned());
         lines.push(format!(">\"{tmp}\" echo ok"));
+        if ps1_safe.is_some() {
+            lines.push(format!("if not exist \"{email_tmp}\" goto :elves_ok_move"));
+            lines.push(format!("type \"{email_tmp}\" >>\"{tmp}\""));
+            lines.push(format!("del /f /q \"{email_tmp}\" >nul 2>nul"));
+            lines.push(":elves_ok_move".to_owned());
+        }
         lines.push(format!("move /y \"{tmp}\" \"{sig}\" >nul 2>nul"));
         lines.push("echo.".to_owned());
         lines.push("echo 登录流程已结束，可按回车键关闭窗口。".to_owned());
@@ -1828,9 +2052,12 @@ fn render_wsl_login_shell_script(
     // 使用临时 LF 换行 `.sh` 脚本承载 WSL 登录复合命令，由 `/bin/bash -l -- <script>` 执行：
     // - 与本机临时 `.cmd` 同构，彻底避免 `wt.exe` 二次重拼命令行时未转义内嵌双引号 `"` 导致 `wsl.exe` 拆词截断（如在 `echo ""; if` 处截断报 `if: -c: line 1: unexpected EOF`）；
     // - 严格保留 `-l` 登录环境以继承目标 WSL 用户有效时区与 PATH；Antigravity 同步注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`；
+    // - 用户要求（2026-12-10）：Antigravity 登录优先经 `python3 -c` 实时透传 stdout/stderr（不触碰 stdin TTY）并在内存中匹配
+    //   `Logged in as <email>.`，仅将单个合法邮箱写入信号文件（无 `python3` 时平滑降级为直接执行 `"$@"`）；
     // - 有状态信号文件时挂接 `EXIT` trap，确保 `Ctrl+C` 或提前关窗也能原子写入 `fail`，避免登录等待轮询空转至超时；
     // - 必须使用纯 LF（`\n`），禁止写入 `\r\n`，否则 Linux Bash 解析报错。
     let signal_mnt = signal_file.and_then(windows_path_to_wsl_mnt);
+    let capture_agy_email = spec.disable_agy_auto_update && signal_mnt.is_some();
     let mut lines = Vec::new();
     if spec.disable_agy_auto_update {
         lines.push(format!(
@@ -1842,6 +2069,9 @@ fn render_wsl_login_shell_script(
     if let Some(ref mnt) = signal_mnt {
         lines.push("signaled=0".to_owned());
         lines.push("on_exit() {".to_owned());
+        if capture_agy_email {
+            lines.push(format!("  rm -f '{mnt}.email' 2>/dev/null || true"));
+        }
         lines.push("  if [ \"$signaled\" -eq 0 ]; then".to_owned());
         lines.push(format!(
             "    (printf 'fail\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
@@ -1850,15 +2080,130 @@ fn render_wsl_login_shell_script(
         lines.push("}".to_owned());
         lines.push("trap on_exit EXIT".to_owned());
     }
-    lines.push("\"$@\"".to_owned());
-    lines.push("code=$?".to_owned());
+    if capture_agy_email {
+        let mnt = signal_mnt.as_deref().unwrap();
+        // 注意：必须使用 `python3 -c '...'` 而非 heredoc `<<EOF`，避免重定向 stdin 破坏用户粘贴授权码的 TTY；
+        // 且 Python 代码内严禁出现单引号 `'`（统一用双引号和 `\x27`），确保在 Bash 单引号字面量内零转义风险。
+        let py_capture = [
+            "import codecs, os, re, select, signal, subprocess, sys, time",
+            "email_path, cmd = sys.argv[1], sys.argv[2:]",
+            "ansi_re = re.compile(r\"\\x1b(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\))\")",
+            "logged_in_re = re.compile(r\"(?:logged in as|oauth:\\s*authenticated successfully as)\\s+([^\\s]+)\", re.IGNORECASE)",
+            "email_re = re.compile(r\"^[^\\s@]+@[^\\s@]+$\")",
+            "strip_chars = \".,;:\\x27\\\"`()<>[]!\"",
+            "found_email = None",
+            "def scan_line(line):",
+            "    global found_email",
+            "    clean = ansi_re.sub(\"\", line).strip()",
+            "    m = logged_in_re.search(clean)",
+            "    if not m:",
+            "        return",
+            "    cand = m.group(1).strip(strip_chars).lower()",
+            "    if 0 < len(cand) <= 320 and email_re.match(cand) and not any(ord(c) < 32 for c in cand):",
+            "        found_email = cand",
+            "def write_all(fd, data):",
+            "    view = memoryview(data)",
+            "    while view:",
+            "        try:",
+            "            n = os.write(fd, view)",
+            "            if n <= 0:",
+            "                break",
+            "            view = view[n:]",
+            "        except OSError:",
+            "            break",
+            "def consume(buf, text):",
+            "    parts = re.split(r\"[\\r\\n]+\", buf + text)",
+            "    for line in parts[:-1]:",
+            "        scan_line(line)",
+            "    return parts[-1][-4096:]",
+            "proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)",
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)",
+            "fds = {",
+            "    proc.stdout.fileno(): [1, \"\", codecs.getincrementaldecoder(\"utf-8\")(\"replace\")],",
+            "    proc.stderr.fileno(): [2, \"\", codecs.getincrementaldecoder(\"utf-8\")(\"replace\")],",
+            "}",
+            "drain_until = None",
+            "while fds:",
+            "    timeout = 0.05 if drain_until is not None else 0.1",
+            "    try:",
+            "        ready, _, _ = select.select(list(fds.keys()), [], [], timeout)",
+            "    except OSError:",
+            "        break",
+            "    for fd in ready:",
+            "        entry = fds[fd]",
+            "        try:",
+            "            chunk = os.read(fd, 4096)",
+            "        except OSError:",
+            "            chunk = b\"\"",
+            "        if not chunk:",
+            "            tail = entry[1] + entry[2].decode(b\"\", final=True)",
+            "            if tail:",
+            "                scan_line(tail)",
+            "            fds.pop(fd, None)",
+            "            continue",
+            "        write_all(entry[0], chunk)",
+            "        entry[1] = consume(entry[1], entry[2].decode(chunk, final=False))",
+            "    if proc.poll() is not None:",
+            "        if drain_until is None:",
+            "            drain_until = time.monotonic() + 0.5",
+            "        elif not ready and time.monotonic() >= drain_until:",
+            "            for entry in list(fds.values()):",
+            "                tail = entry[1] + entry[2].decode(b\"\", final=True)",
+            "                if tail:",
+            "                    scan_line(tail)",
+            "            break",
+            "for stream in (proc.stdout, proc.stderr):",
+            "    try:",
+            "        stream.close()",
+            "    except OSError:",
+            "        pass",
+            "code = proc.wait()",
+            "if code == 0 and found_email:",
+            "    try:",
+            "        with open(email_path, \"w\", encoding=\"utf-8\") as f:",
+            "            f.write(found_email + \"\\n\")",
+            "    except OSError:",
+            "        pass",
+            "sys.exit(code if code >= 0 else 128 + (-code))",
+        ]
+        .join("\n");
+        lines.push("login_email=\"\"".to_owned());
+        lines.push("if command -v python3 >/dev/null 2>&1; then".to_owned());
+        lines.push(format!("  email_file='{mnt}.email'"));
+        lines.push("  rm -f \"$email_file\" 2>/dev/null || true".to_owned());
+        lines.push(format!("  python3 -c '{py_capture}' \"$email_file\" \"$@\""));
+        lines.push("  code=$?".to_owned());
+        lines.push("  if [ \"$code\" -eq 0 ] && [ -f \"$email_file\" ]; then".to_owned());
+        lines.push("    IFS= read -r login_email < \"$email_file\" || true".to_owned());
+        lines.push("  fi".to_owned());
+        lines.push("  rm -f \"$email_file\" 2>/dev/null || true".to_owned());
+        lines.push("else".to_owned());
+        lines.push("  \"$@\"".to_owned());
+        lines.push("  code=$?".to_owned());
+        lines.push("fi".to_owned());
+    } else {
+        lines.push("\"$@\"".to_owned());
+        lines.push("code=$?".to_owned());
+    }
     lines.push("echo \"\"".to_owned());
     lines.push("if [ \"$code\" -eq 0 ]; then".to_owned());
     if let Some(ref mnt) = signal_mnt {
         lines.push("  signaled=1".to_owned());
-        lines.push(format!(
-            "  (printf 'ok\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
-        ));
+        if capture_agy_email {
+            lines.push("  if [ -n \"$login_email\" ]; then".to_owned());
+            lines.push(format!(
+                "    (printf 'ok\\nemail=%s\\n' \"$login_email\" > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
+            ));
+            lines.push("  else".to_owned());
+            lines.push(format!(
+                "    (printf 'ok\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
+            ));
+            lines.push("  fi".to_owned());
+        } else {
+            lines.push(format!(
+                "  (printf 'ok\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
+            ));
+        }
     }
     lines.push("  echo \"登录流程已结束，可按回车键关闭窗口。\"".to_owned());
     lines.push("else".to_owned());
@@ -2114,13 +2459,32 @@ pub(super) async fn launch_instance_login(
                 .as_ref()
                 .map(|dir| dir.join(format!("agy-{}.done", uuid::Uuid::new_v4())))
         });
+        let mut agy_capture_ps1: Option<std::path::PathBuf> = None;
         let login_script = if let Some(ref dir) = signal_dir {
             if environment.distribution.trim().is_empty() {
+                if spec.disable_agy_auto_update
+                    && let Some(ref sig_path) = agy_signal_path
+                {
+                    let email_path = std::path::PathBuf::from(format!("{}.email", sig_path.display()));
+                    let ps1_path = dir.join(format!("login-capture-{}.ps1", uuid::Uuid::new_v4()));
+                    if let Ok(ps1_text) = render_windows_login_capture_ps1(&spec, &email_path)
+                        && std::fs::write(&ps1_path, ps1_text).is_ok()
+                    {
+                        agy_capture_ps1 = Some(ps1_path);
+                    }
+                }
                 let batch_path = dir.join(format!("login-{}.cmd", uuid::Uuid::new_v4()));
-                let script_text =
-                    render_windows_login_batch_script(&spec, agy_signal_path.as_deref())?;
-                std::fs::write(&batch_path, script_text)
-                    .map_err(|error| ApiError::new(500, format!("无法准备登录终端脚本：{error}")))?;
+                let script_text = render_windows_login_batch_script(
+                    &spec,
+                    agy_signal_path.as_deref(),
+                    agy_capture_ps1.as_deref(),
+                )?;
+                if let Err(error) = std::fs::write(&batch_path, script_text) {
+                    if let Some(ref ps1_path) = agy_capture_ps1 {
+                        let _ = std::fs::remove_file(ps1_path);
+                    }
+                    return Err(ApiError::new(500, format!("无法准备登录终端脚本：{error}")));
+                }
                 Some(batch_path)
             } else {
                 let shell_path = dir.join(format!("login-{}.sh", uuid::Uuid::new_v4()));
@@ -2146,6 +2510,9 @@ pub(super) async fn launch_instance_login(
             Err(error) => {
                 if let Some(ref script_path) = login_script {
                     let _ = std::fs::remove_file(script_path);
+                }
+                if let Some(ref ps1_path) = agy_capture_ps1 {
+                    let _ = std::fs::remove_file(ps1_path);
                 }
                 return Err(error);
             }
@@ -2200,6 +2567,9 @@ pub(super) async fn launch_instance_login(
                 if let Some(ref script_path) = login_script {
                     let _ = std::fs::remove_file(script_path);
                 }
+                if let Some(ref ps1_path) = agy_capture_ps1 {
+                    let _ = std::fs::remove_file(ps1_path);
+                }
                 return Err(error);
             }
         };
@@ -2226,9 +2596,10 @@ pub(super) async fn launch_instance_login(
                             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         }
                         drop(_login_lease);
-                        if content.trim().eq_ignore_ascii_case("ok") {
+                        let outcome = parse_login_signal(&content);
+                        if outcome.succeeded {
                             antigravity
-                                .on_terminal_login_completed(&agy_cfg, watch_token)
+                                .on_terminal_login_completed(&agy_cfg, watch_token, outcome.email)
                                 .await;
                         } else {
                             antigravity.clear_login_watch_if_token(&instance_id, watch_token);
@@ -2241,6 +2612,7 @@ pub(super) async fn launch_instance_login(
                 }
                 if let Some(ref signal_path) = agy_signal_path {
                     let _ = std::fs::remove_file(signal_path);
+                    let _ = std::fs::remove_file(format!("{}.email", signal_path.display()));
                 }
             });
         }
@@ -2286,6 +2658,52 @@ mod login_launch_tests {
         assert!(agy.disable_agy_auto_update);
     }
 
+    #[test]
+    fn parse_login_signal_extracts_verified_email_only_on_ok() {
+        assert_eq!(
+            parse_login_signal("ok\n"),
+            LoginSignalOutcome {
+                succeeded: true,
+                email: None,
+            }
+        );
+        assert_eq!(
+            parse_login_signal("ok\r\nemail=JunXin6376@Gmail.com\r\n"),
+            LoginSignalOutcome {
+                succeeded: true,
+                email: Some("junxin6376@gmail.com".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse_login_signal("ok\nemail=Logged in as junxin6376@gmail.com.\n"),
+            LoginSignalOutcome {
+                succeeded: true,
+                email: Some("junxin6376@gmail.com".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse_login_signal("ok\nemail=not-an-email\n"),
+            LoginSignalOutcome {
+                succeeded: true,
+                email: None,
+            }
+        );
+        assert_eq!(
+            parse_login_signal("fail\nemail=junxin6376@gmail.com\n"),
+            LoginSignalOutcome {
+                succeeded: false,
+                email: None,
+            }
+        );
+        assert_eq!(
+            parse_login_signal(""),
+            LoginSignalOutcome {
+                succeeded: false,
+                email: None,
+            }
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_login_launch_injects_agy_disable_auto_update_and_wsl_login_shell() {
@@ -2298,6 +2716,8 @@ mod login_launch_tests {
         assert!(wsl_shell.contains("export AGY_CLI_DISABLE_AUTO_UPDATE=true"));
         assert!(wsl_shell.contains("trap on_exit EXIT"));
         assert!(wsl_shell.contains("\"$@\""));
+        assert!(wsl_shell.contains("python3 -c '"));
+        assert!(wsl_shell.contains("email=%s"));
         assert!(wsl_shell.contains("/mnt/c/Users/dev/.elves/login-signals/agy-1.done"));
         assert!(wsl_shell.contains("fail"));
 
@@ -2408,17 +2828,30 @@ mod login_launch_tests {
         ).is_err());
 
         let codex_local = login_cli_spec("codex", r"C:\Users\dev\codex.cmd", "").unwrap();
-        let batch_script = render_windows_login_batch_script(&codex_local, None).unwrap();
+        let batch_script = render_windows_login_batch_script(&codex_local, None, None).unwrap();
         assert!(batch_script.contains(r#"call "C:\Users\dev\codex.cmd" login"#));
         assert!(!batch_script.contains("AGY_CLI_DISABLE_AUTO_UPDATE"));
         let agy_local = login_cli_spec("antigravity", r"C:\Users\dev\agy.exe", "").unwrap();
+        let ps1_path = Path::new(r"C:\Users\dev\.elves\login-signals\login-capture-2.ps1");
+        let agy_ps1 = render_windows_login_capture_ps1(
+            &agy_local,
+            Path::new(r"C:\Users\dev\.elves\login-signals\agy-2.done.email"),
+        )
+        .unwrap();
+        assert!(agy_ps1.starts_with('\u{FEFF}'), "Windows PowerShell 5.1 临时脚本须带 UTF-8 BOM");
+        assert!(agy_ps1.contains("$psi.RedirectStandardInput = $false"));
+        assert!(agy_ps1.contains("logged in as"));
         let agy_batch = render_windows_login_batch_script(
             &agy_local,
             Some(Path::new(r"C:\Users\dev\.elves\login-signals\agy-2.done")),
+            Some(ps1_path),
         )
         .unwrap();
         assert!(agy_batch.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true"));
+        assert!(agy_batch.contains("where powershell.exe"));
+        assert!(agy_batch.contains("goto :elves_direct"));
         assert!(agy_batch.contains("if %ELVES_EXIT% EQU 0 goto :elves_ok"));
+        assert!(agy_batch.contains("if not exist \"C:\\Users\\dev\\.elves\\login-signals\\agy-2.done.email\" goto :elves_ok_move"));
         assert!(agy_batch.contains("echo fail"));
         // 本机 Antigravity 缺少批处理脚本时必须拒绝裸启，防止遗漏 AGY_CLI_DISABLE_AUTO_UPDATE=true
         assert!(build_windows_login_launch_request(

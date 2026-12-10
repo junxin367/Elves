@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 const PROFILE_REVALIDATE_MS: u64 = crate::cache::ACCOUNT_PROFILE_REVALIDATE_MS;
 
-pub(super) fn email(raw: &str) -> Option<String> {
+pub(crate) fn email(raw: &str) -> Option<String> {
     let s = raw.trim();
     let (local, domain) = s.split_once('@')?;
     (!local.is_empty()
@@ -16,6 +16,78 @@ pub(super) fn email(raw: &str) -> Option<String> {
         && s.len() <= 320
         && !s.chars().any(|c| c.is_control() || c.is_whitespace()))
     .then(|| s.to_lowercase())
+}
+
+fn strip_ansi_sequences(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 用户要求（2026-12-10）：从 `agy acp --login` 终端登录输出中直接提取 `Logged in as <email>.` 邮箱
+/// （同时兼容官方 `OAuth: authenticated successfully as <email>` 日志行），避免登录成功后仍要额外拉起后台 TUI 补邮箱。
+/// 约束：只解析匹配到的邮箱地址并复用 `email()` 严格校验，绝不接受或保存 URL / 授权码等敏感内容。
+pub(crate) fn extract_terminal_login_email(text: &str) -> Option<String> {
+    const STRIP_PUNCT: &[char] = &[
+        '.', ',', ';', '!', ':', '\'', '"', '`', '(', ')', '<', '>', '[', ']',
+    ];
+    let mut found = None;
+    for raw_line in text.split(['\r', '\n']) {
+        let clean = strip_ansi_sequences(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(hit) = authenticated_email(trimmed) {
+            found = Some(hit);
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let needle = "logged in as ";
+        if let Some(pos) = lower.rfind(needle) {
+            let rest = trimmed[pos + needle.len()..].trim_start();
+            if let Some(token) = rest.split_whitespace().next() {
+                let candidate = token.trim_matches(STRIP_PUNCT);
+                if let Some(hit) = email(candidate) {
+                    found = Some(hit);
+                }
+            }
+        }
+    }
+    found
 }
 
 pub(super) fn authenticated_email(line: &str) -> Option<String> {

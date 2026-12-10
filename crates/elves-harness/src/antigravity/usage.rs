@@ -639,12 +639,17 @@ impl Antigravity {
         last
     }
 
-    /// 终端 `agy acp --login` 以退出码 0 结束后调用：先执行轻量 ACP 目录/订阅探测（约 2 秒，确定登录态与 tier），
-    /// 随后确保在稳定 scope 上经合并编排器触发一次 TUI 邮箱补齐，彻底消除并行改 scope 竞态与 `try_lock` 丢弃。
+    /// 终端 `agy acp --login` 以退出码 0 结束后调用：
+    /// - 用户要求（2026-12-10）：优先直接采用终端登录输出中提取的 `Logged in as <email>.` 邮箱立即更新账号身份，
+    ///   使前端立刻显示登录邮箱并避免登录后再额外拉起后台 TUI 补邮箱；
+    /// - 随后执行轻量 ACP 目录/订阅探测（约 2 秒，确定登录态与订阅等级 tier）；
+    /// - 若终端未能提取到邮箱（例如降级直启或 CLI 输出格式变化）且 ACP 未明确报未登录，
+    ///   则在稳定 scope 上经合并编排器兜底触发一次 TUI 邮箱补齐，彻底消除并行改 scope 竞态与 `try_lock` 丢弃。
     pub async fn on_terminal_login_completed(
         self: &Arc<Self>,
         config: &EnvConfig,
         watch_token: u64,
+        terminal_email: Option<String>,
     ) {
         if !self.is_accepting() || config.validate().is_err() {
             return;
@@ -652,7 +657,27 @@ impl Antigravity {
         let instance = config.instance_id();
         self.clear_login_watch_if_token(&instance, watch_token);
         self.clear_login_probe_cooldown(&instance).await;
-        let _ = self.probe_catalog_with_options(config, "", true, false).await;
+        if let Some(email) = terminal_email
+            .as_deref()
+            .and_then(super::quota_identity::email)
+        {
+            for _ in 0..2 {
+                let current = self.quota_identity(config).await;
+                let (_, matched) = self
+                    .observe_quota_identity(
+                        config,
+                        Some((&current.scope, Some(email.clone()), None, false)),
+                    )
+                    .await;
+                if matched {
+                    break;
+                }
+            }
+        }
+        let probe_result = self.probe_catalog_with_options(config, "", true, false).await;
+        if matches!(&probe_result, Err(err) if super::acp::needs_login(err)) {
+            return;
+        }
         let latest = self.quota_identity(config).await;
         if latest.email.is_none() {
             self.clear_login_probe_cooldown(&instance).await;
