@@ -189,6 +189,7 @@ impl Antigravity {
         let binding = crate::quota_snapshot::binding("antigravity", &config);
         let instance = config.instance_id();
         let mut refreshing = false;
+        let mut allow_immediate_local = true;
         // 用户要求 AGY 额度查询与 Claude 对齐采用“缓存优先 + 后台异步刷新”，避免 TUI 30 秒超时阻塞弹窗或轮询；
         // 单次失败按短退避（15 秒，手动展开 5 秒后允许重试）快速恢复，并回传 retryAfterMs 防止前端点击顺延退避。
         let owner = if allow_probe && self.is_accepting() {
@@ -237,6 +238,16 @@ impl Antigravity {
                         // 已有完整快照，或首次无快照但已有失败记录时，统一转入后台异步刷新并立即返回 refreshing: true，
                         // 避免首次失败后每 15 秒轮询同步阻塞 HTTP 连接长达 30 秒。
                         refreshing = true;
+                        // 用户要求（2026-12-10）：当 60 秒官方百分比缓存本身新鲜（raw_fresh=true 且无未恢复失败），
+                        // 仅因方案 C（超过 5 分钟）后台拉起 TUI 核对邮箱时，允许本次展开立即用新鲜百分比扫盘展示消耗与预测，
+                        // 不再因后台邮箱核对连带阻塞首次本地统计；快照本身已过期（!raw_fresh）时仍遵守 AGY-006 跳过。
+                        allow_immediate_local = raw_fresh
+                            && force_tui_email
+                            && !has_prior_failure
+                            && cached_usage.is_object();
+                        if include_local {
+                            self.mark_pending_local_quota_scan(&instance);
+                        }
                         let (service, cfg, request_owner) =
                             (self.clone(), config.clone(), latest_owner.clone());
                         tokio::spawn(async move {
@@ -286,6 +297,10 @@ impl Antigravity {
                 Err(_) => {
                     // 已有其他请求或后台刷新持锁在途时统一立即返回 refreshing: true，不阻塞 HTTP 连接。
                     refreshing = true;
+                    allow_immediate_local = false;
+                    if include_local {
+                        self.mark_pending_local_quota_scan(&instance);
+                    }
                     initial
                 }
             }
@@ -295,10 +310,13 @@ impl Antigravity {
         let scope = &owner.scope;
         let mut usage = self.quota_snapshots.get(&binding, scope);
         if usage.is_object() {
-            // 用户确认（AGY-006）：后台正在刷新官方额度（refreshing=true）时，当前 usage 仍为陈旧百分比快照；
-            // 此时仅复用已有缓存明细，避免拿最新转录除以旧百分比污染 lastForecast 并锁死 60 秒本地缓存；
-            // 待后台发布新官方快照后自动失效旧本地缓存，由 5 秒复查以新百分比精确重算。
-            let metrics = if include_local && !refreshing {
+            // 用户确认（AGY-006 + 2026-12-10 优化）：
+            // - 后台官方刷新在途（refreshing=true）且当前百分比本身陈旧/未知（!allow_immediate_local）时，
+            //   仅复用已有缓存明细，避免拿最新转录除以旧百分比污染 lastForecast 并锁死 60 秒本地缓存；
+            //   同时已登记 pending_local_quota_scans，待新官方快照发布后在后台立即补扫并落盘。
+            // - 若 60 秒官方百分比本身新鲜（allow_immediate_local=true，仅顺带走 5 分钟 TUI 邮箱核对），
+            //   立即执行本地扫盘并展示当期消耗与预测，待 TUI 完成后再由后台补扫更新为最新百分比。
+            let metrics = if include_local && (!refreshing || allow_immediate_local) {
                 self.local_quota_usage(&config, &owner, &usage, allow_probe)
                     .await
             } else {
@@ -458,6 +476,19 @@ impl Antigravity {
         }
     }
 
+    fn mark_pending_local_quota_scan(&self, instance_id: &str) {
+        if let Ok(mut pending) = self.pending_local_quota_scans.lock() {
+            pending.insert(instance_id.to_owned());
+        }
+    }
+
+    fn take_pending_local_quota_scan(&self, instance_id: &str) -> bool {
+        self.pending_local_quota_scans
+            .lock()
+            .ok()
+            .is_some_and(|mut pending| pending.remove(instance_id))
+    }
+
     /// 供设置页查询当前实例是否正在后台执行邮箱/额度探测（`quota-usage` 并发锁被占用或有合并排队意图）。
     pub async fn is_email_probing(&self, instance_id: &str) -> bool {
         let lock = self.lock(&format!("quota-usage:{instance_id}")).await;
@@ -549,6 +580,45 @@ impl Antigravity {
                 .await;
         }
         drop(guard);
+        // 用户要求（2026-12-10）：若后台刷新在途期间有弹层请求过本地消耗明细（pending_local_quota_scans），
+        // 且本次官方刷新已成功落盘新鲜快照，释放 quota-usage 锁后立即顺手补扫一次本地转录并持久化，
+        // 避免用户关闭或打开弹层后还需干等下一轮复查才产出消耗与预测。
+        if self.take_pending_local_quota_scan(&instance) && self.is_accepting() {
+            let latest = self.quota_identity(config).await;
+            if !latest.signed_out {
+                let official_succeeded = self
+                    .quota_usage_cache
+                    .lock()
+                    .await
+                    .get(&instance)
+                    .is_some_and(|entry| {
+                        entry.config == *config
+                            && entry.scope == latest.scope
+                            && entry.failure.is_null()
+                            && entry.checked.is_some_and(|at| at.elapsed() < USAGE_REFRESH)
+                    });
+                if official_succeeded {
+                    let binding = crate::quota_snapshot::binding("antigravity", config);
+                    let mut latest_usage = self.quota_snapshots.get(&binding, &latest.scope);
+                    if latest_usage.is_object() {
+                        let metrics = self
+                            .local_quota_usage(config, &latest, &latest_usage, true)
+                            .await;
+                        if metrics.is_object()
+                            && self.quota_identity(config).await.scope == latest.scope
+                        {
+                            attach_group_metrics(&mut latest_usage, &metrics);
+                            let _ = self.quota_snapshots.publish(
+                                &binding,
+                                &latest.scope,
+                                &latest_usage,
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if started_missing_email {
             let still_missing = self
                 .quota_identities

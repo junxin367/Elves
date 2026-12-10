@@ -1211,18 +1211,25 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
         "跨越切回时刻的窗口不得使用本地转录推算"
     );
 
-    // 4. 账号 A 显式登出：必须清除原 scope_a 的 SQLite 持久化额度快照，同时保留账号 B 的快照。
+    // 4. 账号 A 显式登出：登出态对外必须立刻隐藏旧额度（新临时 scope 返回 Null），
+    //    同时在 SQLite 中保留账号 A（供同邮箱掉线重登恢复预测）与账号 B 的历史快照，
+    //    且重登同一邮箱 A 恢复原 scope 与 changed_at。
+    let prev_changed_at_a = back_to_a.changed_at;
     let logged_out = service
         .update_quota_identity(&cfg, Some((&back_to_a.scope, None, None, true)))
         .await;
     assert!(logged_out.signed_out);
     assert_ne!(logged_out.scope, scope_a);
     assert!(
+        service.quota_snapshots.get(&binding, &logged_out.scope).is_null(),
+        "显式登出态对外必须立刻隐藏原账号额度快照"
+    );
+    assert!(
         service
             .quota_snapshots
             .persisted_record_for_scope(&binding, &scope_a)
-            .is_none(),
-        "显式登出必须清除退出前原账号的 SQLite 持久化额度快照"
+            .is_some(),
+        "显式登出应保留已确认邮箱账号的 SQLite 历史快照以供同邮箱掉线重登无缝恢复"
     );
     assert!(
         service
@@ -1230,6 +1237,27 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
             .persisted_record_for_scope(&binding, &scope_b)
             .is_some(),
         "显式登出账号 A 不得误删同实例账号 B 的持久化快照"
+    );
+    let relogin_same = service
+        .update_quota_identity(
+            &cfg,
+            Some((
+                &logged_out.scope,
+                Some("alice@example.test".to_owned()),
+                Some("Google AI Pro"),
+                false,
+            )),
+        )
+        .await;
+    assert!(!relogin_same.signed_out);
+    assert_eq!(relogin_same.scope, scope_a, "同邮箱掉线重登应恢复原 scope 以衔接历史预测");
+    assert_eq!(
+        relogin_same.changed_at, prev_changed_at_a,
+        "同邮箱掉线重登不得重复推进 changed_at 屏蔽未重置窗口"
+    );
+    assert!(
+        service.quota_snapshots.get(&binding, &relogin_same.scope).is_object(),
+        "同邮箱重登后应立即恢复 SQLite 中的原账号额度快照"
     );
 
     service.release().await;
@@ -1858,13 +1886,14 @@ async fn token_001_first_email_discovery_keeps_changed_at_zero_while_real_switch
     assert!(switched.changed_at > 0);
     assert!(local_windows(&usage, switched.changed_at).is_empty());
 
-    // 3. 显式登出并重新登录同一账号时，changed_at 仍必须刷新。
+    // 3. 显式登出并重新登录同一邮箱时，恢复登出前的 scope 与 changed_at 保留未重置窗口统计；
+    //    登出后换登不同邮箱时，changed_at 必须推进以隔离跨账号本地转录。
     let logged_out = ag
         .update_quota_identity(&cfg, Some((switched.scope.as_str(), None, None, true)))
         .await;
     assert!(logged_out.signed_out);
     assert!(logged_out.changed_at > 0);
-    let relogin = ag
+    let relogin_same = ag
         .update_quota_identity(
             &cfg,
             Some((
@@ -1875,8 +1904,28 @@ async fn token_001_first_email_discovery_keeps_changed_at_zero_while_real_switch
             )),
         )
         .await;
-    assert!(!relogin.signed_out);
-    assert!(relogin.changed_at >= logged_out.changed_at);
+    assert!(!relogin_same.signed_out);
+    assert_eq!(relogin_same.scope, switched.scope);
+    assert_eq!(relogin_same.changed_at, switched.changed_at);
+
+    let logged_out_2 = ag
+        .update_quota_identity(&cfg, Some((relogin_same.scope.as_str(), None, None, true)))
+        .await;
+    assert!(logged_out_2.signed_out);
+    let relogin_other = ag
+        .update_quota_identity(
+            &cfg,
+            Some((
+                logged_out_2.scope.as_str(),
+                Some("third@example.test".into()),
+                Some("Google AI Ultra"),
+                false,
+            )),
+        )
+        .await;
+    assert!(!relogin_other.signed_out);
+    assert_ne!(relogin_other.scope, switched.scope);
+    assert!(relogin_other.changed_at >= logged_out_2.changed_at);
 }
 
 #[test]
@@ -2155,7 +2204,7 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
         logged_out.changed_reason,
         Some(super::super::quota_identity::ChangedReason::Logout)
     );
-    let relogin = legacy_service
+    let relogin_same = legacy_service
         .update_quota_identity(
             &wsl_cfg,
             Some((
@@ -2166,10 +2215,32 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
             )),
         )
         .await;
-    assert!(!relogin.signed_out);
-    assert!(relogin.changed_at >= logged_out.changed_at);
+    assert!(!relogin_same.signed_out);
+    assert_eq!(relogin_same.scope, switched.scope);
+    assert_eq!(relogin_same.changed_at, switched.changed_at);
     assert_eq!(
-        relogin.changed_reason,
+        relogin_same.changed_reason,
+        Some(super::super::quota_identity::ChangedReason::Switch)
+    );
+    let logged_out_2 = legacy_service
+        .update_quota_identity(&wsl_cfg, Some((relogin_same.scope.as_str(), None, None, true)))
+        .await;
+    assert!(logged_out_2.signed_out);
+    let relogin_diff = legacy_service
+        .update_quota_identity(
+            &wsl_cfg,
+            Some((
+                logged_out_2.scope.as_str(),
+                Some("third@example.test".into()),
+                Some("Google AI Ultra"),
+                false,
+            )),
+        )
+        .await;
+    assert!(!relogin_diff.signed_out);
+    assert!(relogin_diff.changed_at >= logged_out_2.changed_at);
+    assert_eq!(
+        relogin_diff.changed_reason,
         Some(super::super::quota_identity::ChangedReason::Logout)
     );
     legacy_service.release().await;
@@ -3132,4 +3203,212 @@ async fn email_stale_for_checks_five_minute_window_for_manual_quota_open() {
         .await;
     assert!(!confirmed.email_stale_for(MANUAL_EMAIL_REVALIDATE_MS));
     assert!(confirmed.email_stale_for(0));
+}
+
+#[tokio::test]
+async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope_forecast_and_changed_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EnvConfig {
+        distribution: "Ubuntu".into(),
+        user: "tester".into(),
+        executable: "/usr/local/bin/agy".into(),
+    };
+    let binding = crate::quota_snapshot::binding("antigravity", &cfg);
+    let now = now_ms();
+    let five_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        (now + 4 * 3600 * 1000) as i64,
+    )
+    .unwrap()
+    .to_rfc3339();
+    let seven_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        (now + 6 * 24 * 3600 * 1000) as i64,
+    )
+    .unwrap()
+    .to_rfc3339();
+
+    let service = Antigravity::new(dir.path()).unwrap();
+    let init = service.quota_identity(&cfg).await;
+    let alice = service
+        .update_quota_identity(
+            &cfg,
+            Some((
+                &init.scope,
+                Some("alice@example.test".into()),
+                Some("Google AI Ultra"),
+                false,
+            )),
+        )
+        .await;
+    assert_eq!(alice.changed_at, 0);
+    let snap = json!({
+        "source": "antigravity-native-usage",
+        "observedAtMs": now,
+        "hostLocal": false,
+        "groups": [{
+            "id": "gemini",
+            "fiveHour": {
+                "usedPercentage": 10.0,
+                "resetsAt": five_reset,
+                "lastForecast": {
+                    "source": "antigravity-local-journal",
+                    "tokens": 50_000_000.0,
+                    "costUsd": 120.0,
+                    "observedAtMs": now
+                }
+            },
+            "sevenDay": {"usedPercentage": 2.0, "resetsAt": seven_reset}
+        }]
+    });
+    service
+        .quota_snapshots
+        .publish(&binding, &alice.scope, &snap, false);
+
+    // 显式登出后对外清空快照，但保留 SQLite 原 scope 快照与 signedOutOrigin 锚点（跨重启持久）。
+    let logged_out = service
+        .update_quota_identity(&cfg, Some((&alice.scope, None, None, true)))
+        .await;
+    assert!(logged_out.signed_out);
+    assert!(service.quota_snapshots.get(&binding, &logged_out.scope).is_null());
+    service.release().await;
+
+    let restarted = Antigravity::new(dir.path()).unwrap();
+    let loaded = restarted.quota_identity(&cfg).await;
+    assert!(loaded.signed_out);
+
+    // 经无邮箱 ACP 恢复登录：先轮转临时 scope 并保守推进 changed_at，防止未知身份期混算。
+    let pending = restarted
+        .update_quota_identity(&cfg, Some((&loaded.scope, None, Some("Google AI Ultra"), false)))
+        .await;
+    assert!(!pending.signed_out);
+    assert!(pending.email.is_none());
+    assert_ne!(pending.scope, loaded.scope);
+    assert_ne!(pending.scope, alice.scope);
+    assert!(pending.changed_at > 0);
+
+    // 随后 TUI 确认仍是同一邮箱 alice@example.test：恢复原 scope、changed_at、lastForecast 与已获取的 tier。
+    let restored = restarted
+        .update_quota_identity(
+            &cfg,
+            Some((&pending.scope, Some("alice@example.test".into()), None, false)),
+        )
+        .await;
+    assert_eq!(restored.scope, alice.scope);
+    assert_eq!(restored.changed_at, 0);
+    assert_eq!(restored.changed_reason, None);
+    assert_eq!(restored.tier(), Some("Google AI Ultra"));
+    let restored_snap = restarted.quota_snapshots.get(&binding, &restored.scope);
+    assert_eq!(
+        restored_snap["groups"][0]["fiveHour"]["lastForecast"]["tokens"],
+        50_000_000.0
+    );
+    restarted.release().await;
+}
+
+#[tokio::test]
+async fn fresh_official_snapshot_with_force_tui_email_allows_immediate_local_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let gemini = root.join("gemini-root");
+    let conv_id = "1ca20056-4ad5-4157-b61e-f47ca84d9cd4";
+    let logs = gemini
+        .join("antigravity-cli/brain")
+        .join(conv_id)
+        .join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let now = now_ms();
+    let step_ts = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        (now.saturating_sub(60_000)) as i64,
+    )
+    .unwrap()
+    .to_rfc3339();
+    let five_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        (now + 4 * 3600 * 1000) as i64,
+    )
+    .unwrap()
+    .to_rfc3339();
+    let seven_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        (now + 6 * 24 * 3600 * 1000) as i64,
+    )
+    .unwrap()
+    .to_rfc3339();
+    std::fs::write(
+        logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "status": "DONE",
+                "created_at": step_ts,
+                "model": "gemini-4-neon-high",
+                "input_tokens": 90000,
+                "cache_read_tokens": 0,
+                "output_tokens": 10000
+            })
+        ),
+    )
+    .unwrap();
+
+    let cfg = EnvConfig {
+        distribution: "claude-us".into(),
+        user: "junes".into(),
+        executable: "/home/junes/.local/bin/agy".into(),
+    };
+    let service = Antigravity::new(root).unwrap();
+    *service.test_gemini_root.lock().unwrap() = Some(gemini);
+    let instance = cfg.instance_id();
+    let binding = crate::quota_snapshot::binding("antigravity", &cfg);
+
+    let init = service.quota_identity(&cfg).await;
+    let owner = service
+        .update_quota_identity(
+            &cfg,
+            Some((&init.scope, Some("fresh@example.test".into()), Some("Google AI Ultra"), false)),
+        )
+        .await;
+    // 人为把 nativeAt 设为 10 分钟前，使主动点击弹层满足方案 C（force_tui_email = true）。
+    if let Some(id) = service.quota_identities.lock().await.get_mut(&instance) {
+        id.set_native_at_for_test(now.saturating_sub(10 * 60 * 1000));
+    }
+    let fresh_usage = json!({
+        "source": "antigravity-native-usage",
+        "observedAtMs": now.saturating_sub(5_000),
+        "hostLocal": false,
+        "groups": [{
+            "id": "gemini",
+            "fiveHour": {"usedPercentage": 2.0, "resetsAt": five_reset},
+            "sevenDay": {"usedPercentage": 1.0, "resetsAt": seven_reset}
+        }]
+    });
+    service
+        .quota_snapshots
+        .publish(&binding, &owner.scope, &fresh_usage, false);
+    service.quota_usage_cache.lock().await.insert(
+        instance.clone(),
+        CachedQuotaUsage {
+            config: cfg.clone(),
+            scope: owner.scope.clone(),
+            checked: Some(Instant::now()),
+            retained: Some(fresh_usage),
+            failure: Value::Null,
+            tier_probe: None,
+            cli_usage_unsupported: false,
+        },
+    );
+
+    let result = service
+        .subscription_usage_for_request(cfg.clone(), true, true, false, None, true)
+        .await
+        .unwrap();
+    assert_eq!(result["refreshing"], true, "方案 C 超过 5 分钟仍应触发后台 TUI 邮箱核对");
+    assert_eq!(
+        result["usage"]["groups"][0]["fiveHour"]["metrics"]["usedTokens"],
+        100_000,
+        "官方 60s 快照本身新鲜时，点击展开必须立即算出本地消耗而不空等后台 TUI"
+    );
+    let forecast = result["usage"]["groups"][0]["fiveHour"]["lastForecast"]["tokens"]
+        .as_f64()
+        .unwrap();
+    assert!((forecast - 5_000_000.0).abs() < 1.0);
+    service.release().await;
 }

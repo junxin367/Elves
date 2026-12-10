@@ -875,6 +875,9 @@ pub(crate) struct Antigravity {
     /// 按实例合并的高优先级账号/额度探测意图槽：当 `quota-usage:{id}` 锁正被常规 60s 刷新占用时，
     /// 新到的「重新读取」/等级冲突/登录后补邮箱意图合并登记于此，由当前持锁者在释放锁前接续执行，绝不静默丢弃。
     pending_quota_probes: std::sync::Mutex<HashMap<String, usage::PendingQuotaProbe>>,
+    /// 展开弹层请求遇到后台官方刷新在途（`refreshing=true`）时登记的本地转录补扫标记：
+    /// 后台新官方快照发布成功并释放 `quota-usage` 锁后立即顺手补扫并落盘，避免弹层继续空等下一轮轮询。
+    pending_local_quota_scans: std::sync::Mutex<HashSet<String>>,
     skills_refresh_inflight: std::sync::Mutex<HashSet<(String, String)>>,
     /// 按实例记录 `agy acp` `initialize` 实测是否宣告 `sessionCapabilities.fork`，用于会话视图快速回填。
     fork_support: Mutex<HashMap<String, bool>>,
@@ -1088,6 +1091,7 @@ impl Antigravity {
             login_watch_seq: AtomicU64::new(0),
             tier_change_reprobe_at: std::sync::Mutex::new(HashMap::new()),
             pending_quota_probes: std::sync::Mutex::new(HashMap::new()),
+            pending_local_quota_scans: std::sync::Mutex::new(HashSet::new()),
             skills_refresh_inflight: std::sync::Mutex::new(HashSet::new()),
             fork_support: Mutex::new(HashMap::new()),
             side_support: Mutex::new(HashMap::new()),

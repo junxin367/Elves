@@ -73,11 +73,26 @@ function claudeUsageResolveGroup(value, preferred = "") {
 }
 // 用户要求打开 Claude 会话时底部额度先显示缓存、数据又要及时刷新：每 60 秒读取一次，电脑端距上次读取超过 60 秒即经 CLI 重新读取；
 // 完整额度记录长期保留，不推迟原生查询；72 小时用于资料有效期及陈旧标记，不清空最后一对窗口。
-const claudeUsageRefreshMs = 60000, claudeUsageFollowUpMs = 5000, claudeUsageMaxAgeMs = 72 * 60 * 60 * 1000;
+const claudeUsageRefreshMs = 60000, claudeUsageFollowUpMs = 5000, claudeUsageFastFollowUpMs = 1500, claudeUsageMaxAgeMs = 72 * 60 * 60 * 1000;
 // 用户要求取消 AGY 手动查询限制：当前可见实例每 60 秒自动刷新，服务端缓存优先并在后台刷新复用同一 TUI；
 // 点击仍可核对账号并按需读取本地明细；当服务端回传剩余退避时间 retryAfterMs 时严格按该时长调度，避免手动点击顺延退避。
+function claudeUsageHasVisibleForecast(state, now = Date.now()) {
+  if (!state?.tip || !state.value) return false;
+  const value = state.backend === "antigravity" && state.profile
+    ? { ...state.value, ...state.profile, source: "antigravity-native-usage" } : state.value;
+  const groups = claudeUsageGroups(value);
+  const activeGroup = groups.length ? claudeUsageResolveGroup(value, state.tip.selectedGroup) : null;
+  const windows = activeGroup ? claudeUsageWindows(value, now, activeGroup.id) : claudeUsageWindows(value, now);
+  return windows.some(window => !!claudeUsageWindowStats(window, now, state));
+}
 function claudeUsageRefreshDelay(state) {
-  if (state?.refreshing) return claudeUsageFollowUpMs;
+  // 用户要求（2026-12-10）：弹层处于打开态、后台刷新在途且当前窗口尚无任何消耗预测时，
+  // 将复查间隔由 5 秒临时缩窄为 1.5 秒以减少首扫等待空白；关闭弹层或已有预测展示后恢复 5 秒。
+  if (state?.refreshing) {
+    return state.tip && !claudeUsageHasVisibleForecast(state)
+      ? claudeUsageFastFollowUpMs
+      : claudeUsageFollowUpMs;
+  }
   if (typeof state?.retryAfterMs === "number" && Number.isFinite(state.retryAfterMs) && state.retryAfterMs > 0) {
     return Math.max(1000, Math.min(claudeUsageRefreshMs, state.retryAfterMs));
   }
@@ -268,9 +283,9 @@ function claudeUsageMetricsMatch(metrics, window, now = Date.now()) {
     && window.resetAt != null && metrics.windowEndMs === window.resetAt
     && metrics.windowStartMs === window.resetAt - duration;
 }
-function claudeUsageMetrics(window, now = Date.now()) {
+function claudeUsageMetrics(window, now = Date.now(), state = claudeUsageState) {
   const detailKey = window.detailKey || window.key;
-  const metrics = claudeUsageState?.details?.value?.[detailKey] ?? claudeUsageState?.details?.value?.[window.key];
+  const metrics = state?.details?.value?.[detailKey] ?? state?.details?.value?.[window.key];
   return claudeUsageMetricsMatch(metrics, window, now) ? { ...metrics,
     usedCostUsd: claudeUsageMetricValue(metrics, "usedCostUsd", "costObservedAtMs", now),
     usedTokens: claudeUsageMetricValue(metrics, "usedTokens", "tokensObservedAtMs", now) } : null;
@@ -381,10 +396,10 @@ function rememberClaudeUsageForecasts(state, usage, windows) {
 }
 // 用户要求额度预测只有“空”和“有数据”两种 UI 效果，不存在仅显示已消耗或仅显示预测的中间态；
 // 窗口重置时间刷新后先沿用上一周期预估总额度，并与当前周期实耗（未拉取明细前按 0 消耗显示）成对呈现。
-function claudeUsageWindowStats(window, now = Date.now()) {
-  const metrics = claudeUsageMetrics(window, now);
+function claudeUsageWindowStats(window, now = Date.now(), state = claudeUsageState) {
+  const metrics = claudeUsageMetrics(window, now, state);
   const detailKey = window.detailKey || window.key;
-  const fallback = claudeUsageState?.lastForecasts?.[detailKey] ?? null;
+  const fallback = state?.lastForecasts?.[detailKey] ?? null;
   const costPct = window.usedPercentage > 0 ? metrics?.costUsedPercentage ?? window.usedPercentage : 0;
   const tokensPct = window.usedPercentage > 0 ? metrics?.tokensUsedPercentage ?? window.usedPercentage : 0;
   const currentForecastCost = claudeUsagePositiveNumber(metrics?.usedCostUsd)

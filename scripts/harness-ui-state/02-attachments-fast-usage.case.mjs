@@ -2370,7 +2370,8 @@ test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺�
   assert.equal(h.notices.length, 0);
   assert.equal([...h.timers.values()].at(-1).delay, 12005, "退避期内手动点击必须按服务端剩余 12 秒调度，不能顺延回 60 秒");
 
-  // 4) 12 秒后自动重试：服务端立即返回 refreshing=true -> 前端按 5 秒复查并拿到最新数据。
+  // 4) 12 秒后自动重试：弹层打开且尚无任何预测时，服务端返回 refreshing=true -> 前端按 1.5 秒快速复查并拿到最新数据；
+  //    已有预测或关闭弹层后，refreshing=true 仍按 5 秒常规复查。
   h.advance(12005);
   c.syncClaudeUsage();
   assert.equal(h.requests.length, 5);
@@ -2380,12 +2381,29 @@ test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺�
     usage: initialUsage, refreshing: true, cacheStatus: { state: "fresh", refreshing: true, error: null },
   });
   await flush();
-  assert.equal([...h.timers.values()].at(-1).delay, 5005, "AGY 后台刷新中应按 5 秒短复查");
-  h.advance(5005);
+  assert.equal([...h.timers.values()].at(-1).delay, 1505, "弹层打开且无预测时，后台刷新中应按 1.5 秒快速复查");
+  h.advance(1505);
   c.syncClaudeUsage();
   assert.equal(h.requests.length, 6);
   const freshUsage = makeAgyUsage(100, false);
+  const forecastNow = c.Date.now();
+  freshUsage.groups[0].fiveHour.lastForecast = {
+    source: "antigravity-local-journal",
+    tokens: 50_000_000,
+    costUsd: 120,
+    observedAtMs: forecastNow,
+  };
   h.requests[5].resolve({
+    ok: true, backend: "antigravity", instanceId: "antigravity:local", accountScope: "agy-s1",
+    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
+    usage: freshUsage, refreshing: true, cacheStatus: { state: "fresh", refreshing: true, error: null },
+  });
+  await flush();
+  assert.equal([...h.timers.values()].at(-1).delay, 5005, "弹层已有预测展示后，后台刷新中恢复 5 秒常规复查");
+  h.advance(5005);
+  c.syncClaudeUsage();
+  assert.equal(h.requests.length, 7);
+  h.requests[6].resolve({
     ok: true, backend: "antigravity", instanceId: "antigravity:local", accountScope: "agy-s1",
     profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
     usage: freshUsage, refreshing: false, cacheStatus: { state: "fresh", refreshing: false, error: null, retryAfterMs: 58000 },
@@ -2393,6 +2411,12 @@ test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺�
   await flush();
   assert.equal(usageBarPercent(h.trigger, "5h"), "0%", "后台刷新完成后应及时更新到最新百分比");
   assert.equal(c.claudeUsageState.failure, null);
+  // 关闭弹层且无预测时，refreshing=true 仍保持 5 秒常规复查。
+  c.closeClaudeUsageTip();
+  c.claudeUsageState.lastForecasts = null;
+  c.claudeUsageState.details = null;
+  c.claudeUsageState.refreshing = true;
+  assert.equal(c.claudeUsageRefreshDelay(c.claudeUsageState), 5000, "弹层关闭时 refreshing 保持 5 秒常规复查");
 });
 
 

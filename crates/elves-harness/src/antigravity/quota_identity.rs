@@ -101,6 +101,21 @@ impl ChangedReason {
     }
 }
 
+/// 记录显式登出前原账号的最小回溯锚点（不含任何凭据）：
+/// - 登出态对外仍清空邮箱/等级/额度展示，防止暴露旧登录态；
+/// - 同一邮箱授权过期或掉线后重新登录（含经无邮箱通道恢复再由 TUI 补齐同一邮箱）时，
+///   凭此锚点无缝恢复原 `scope`（衔接 SQLite 中保留的 `lastForecast`）及原 `changed_at` / `changed_reason`；
+/// - 重登换到不同邮箱或配置变更时丢弃该锚点并推进 `changed_at`，保持跨账号统计隔离。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SignedOutOrigin {
+    pub email: String,
+    pub scope: String,
+    pub changed_at: u64,
+    #[serde(default)]
+    pub changed_reason: Option<String>,
+}
+
 #[derive(Clone)]
 pub(super) struct Identity {
     config: EnvConfig,
@@ -113,6 +128,7 @@ pub(super) struct Identity {
     pub signed_out: bool,
     pub changed_at: u64,
     pub changed_reason: Option<ChangedReason>,
+    pub signed_out_origin: Option<SignedOutOrigin>,
     // 只在当前进程复用未改动的 AGY 显示配置，重启或换路径后重新读取，不延长 CLI 证据有效期。
     desktop_stamp: Option<(PathBuf, u64, SystemTime)>,
 }
@@ -130,6 +146,7 @@ impl Identity {
             signed_out: false,
             changed_at: 0,
             changed_reason: None,
+            signed_out_origin: None,
             desktop_stamp: None,
         }
     }
@@ -163,26 +180,54 @@ impl Identity {
         self.desktop.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_native_at_for_test(&mut self, at: u64) {
+        self.native_at = at;
+    }
+
     fn reconcile(&mut self, config: &EnvConfig, desktop: Option<String>) -> bool {
         // 账号与版本仅在实例配置变更或桌面登录账号切换时重置，不因超过 72 小时自动清空已有邮箱与等级。
         if self.config != *config || self.desktop != desktop || self.scope.is_empty() {
-            // 仅在真正发生已知账号切换、显式登出后重登或配置变更时推进 changed_at 并记录原因，
-            // 首次从未确认邮箱(None)补齐到登录邮箱不视为换号，避免屏蔽长达 7 天的本地额度窗口统计。
+            // 仅在真正发生已知账号切换、登出后换到不同账号或配置变更时推进 changed_at 并记录原因；
+            // 首次从未确认邮箱(None)补齐到登录邮箱，或登出后经桌面重新登录回同一邮箱均不视为换号，
+            // 避免屏蔽长达 7 天的本地额度窗口统计与历史预估。
             let same_config = self.config == *config;
             let keep_signed_out = same_config && self.signed_out && desktop.is_none();
-            let (changed_at, changed_reason) = if !same_config {
-                (now_ms(), Some(ChangedReason::Config))
-            } else if self.signed_out && desktop.is_some() {
-                (now_ms(), Some(ChangedReason::Logout))
-            } else if self.email.is_some() && self.email != desktop {
-                (now_ms(), Some(ChangedReason::Switch))
+            let same_email_relogin = if same_config
+                && self.signed_out
+                && let Some(mail) = desktop.as_deref()
+            {
+                self.signed_out_origin
+                    .as_ref()
+                    .filter(|origin| origin.email.eq_ignore_ascii_case(mail))
+                    .cloned()
             } else {
-                (self.changed_at, self.changed_reason)
+                None
+            };
+            let keep_origin = keep_signed_out.then(|| self.signed_out_origin.clone()).flatten();
+            let (restored_scope, changed_at, changed_reason) = if !same_config {
+                (None, now_ms(), Some(ChangedReason::Config))
+            } else if let Some(origin) = same_email_relogin {
+                (
+                    Some(origin.scope),
+                    origin.changed_at,
+                    origin.changed_reason.as_deref().and_then(ChangedReason::from_str),
+                )
+            } else if self.signed_out && desktop.is_some() {
+                (None, now_ms(), Some(ChangedReason::Logout))
+            } else if self.email.is_some() && self.email != desktop {
+                (None, now_ms(), Some(ChangedReason::Switch))
+            } else {
+                (None, self.changed_at, self.changed_reason)
             };
             *self = Self::new(config, desktop);
+            if let Some(scope) = restored_scope {
+                self.scope = scope;
+            }
             self.changed_at = changed_at;
             self.changed_reason = changed_reason;
             self.signed_out = keep_signed_out;
+            self.signed_out_origin = keep_origin;
             true
         } else {
             false
@@ -193,6 +238,18 @@ impl Identity {
         if logout {
             if self.signed_out {
                 return false;
+            }
+            // 用户要求（2026-12-10）：同一邮箱授权过期或掉线重登时保留原账号历史预测与已开启窗口统计；
+            // 登出前若有已确认邮箱，记录原 scope 与 changed_at 锚点，同时对外立即切换为未登录空态。
+            if let Some(prev_email) = self.email.clone()
+                && !self.scope.is_empty()
+            {
+                self.signed_out_origin = Some(SignedOutOrigin {
+                    email: prev_email,
+                    scope: self.scope.clone(),
+                    changed_at: self.changed_at,
+                    changed_reason: self.changed_reason.map(|r| r.as_str().to_owned()),
+                });
             }
             self.scope = uuid::Uuid::new_v4().to_string();
             self.changed_at = now_ms();
@@ -206,19 +263,43 @@ impl Identity {
         }
         // 用户明确要求通过两个官方通道分别补齐账号和版本（TUI statusLine 确认邮箱与额度，ACP 补齐版本等级）：
         // 显式退出后仍不复活历史桌面邮箱，等待本实例新的认证邮箱；但不再因邮箱尚未就绪而丢弃 ACP 已返回的官方等级，
-        // 并在首次从空邮箱补齐到确认邮箱时保留同一认证周期内已获取的等级；仅已知邮箱换号、显式退出或配置变化时清除旧等级。
+        // 并在首次从空邮箱补齐到确认邮箱时保留同一认证周期内已获取的等级；仅已知邮箱换号、登出换号或配置变化时清除旧等级。
         let email = native.clone().or_else(|| self.email.clone());
         let switched_known_email = self.email.is_some() && self.email != email;
         let email_changed = self.email != email;
+        let same_email_origin = if !switched_known_email
+            && let Some(mail) = email.as_deref()
+        {
+            self.signed_out_origin
+                .as_ref()
+                .filter(|origin| origin.email.eq_ignore_ascii_case(mail))
+                .cloned()
+        } else {
+            None
+        };
         let preserve_unattributed_tier = !switched_known_email
             && !self.signed_out
             && self.email.is_none()
             && email.is_some()
             && self.tier_at > 0
             && self.tier_at >= self.changed_at;
-        if email_changed {
+        if let Some(origin) = same_email_origin {
+            // 同一邮箱掉线重登（含经无邮箱通道恢复后再由 TUI 补齐同一邮箱）：
+            // 无缝恢复登出前的 scope 与 changed_at 边界，保留 SQLite 历史预估与重登前已开启窗口的本地统计。
+            self.scope = origin.scope;
+            self.changed_at = origin.changed_at;
+            self.changed_reason = origin
+                .changed_reason
+                .as_deref()
+                .and_then(ChangedReason::from_str);
+            self.signed_out_origin = None;
+            if !preserve_unattributed_tier {
+                self.tier = None;
+                self.tier_at = 0;
+            }
+        } else if email_changed {
             self.scope = uuid::Uuid::new_v4().to_string();
-            // 仅在已知邮箱换号或显式登出后重新登录时推进 changed_at 并记录结构化原因；
+            // 仅在已知邮箱换号或登出后重登为不同/未知来源邮箱时推进 changed_at 并记录结构化原因；
             // WSL / 纯 CLI 实例无 app_storage.json，首次由 TUI/CLI 确认邮箱（None -> Some）不是换号，
             // 若误设 changed_at = now_ms() 会导致长达 5h~7d 的活跃窗口全部被 local_windows 过滤。
             if switched_known_email {
@@ -228,13 +309,17 @@ impl Identity {
                 self.changed_at = now_ms();
                 self.changed_reason = Some(ChangedReason::Logout);
             }
+            if email.is_some() {
+                self.signed_out_origin = None;
+            }
             if !preserve_unattributed_tier {
                 self.tier = None;
                 self.tier_at = 0;
             }
         } else if self.signed_out {
             // 从显式登出态经无邮箱通道（如 ACP 等级或无 stderr 邮箱的 usage 兜底）恢复登录时，
-            // 同步轮转 scope 并推进 changed_at，防止登录前在途旧探测携带旧 scope 返回 401 反向抹掉新登录态。
+            // 同步轮转 scope 并先保守推进 changed_at（防止登录前在途 401 反向覆盖新登录态及未知身份期串数），
+            // 同时保留 signed_out_origin，待随后 TUI 确认若是同一邮箱则恢复原 scope 与边界。
             self.scope = uuid::Uuid::new_v4().to_string();
             self.changed_at = now_ms();
             self.changed_reason = Some(ChangedReason::Logout);
@@ -322,6 +407,7 @@ fn identity_to_account_record(
             "tierAt": account.tier_at,
             "changedAt": account.changed_at,
             "changedReason": account.changed_reason.map(ChangedReason::as_str),
+            "signedOutOrigin": account.signed_out_origin,
         }),
     }
 }
@@ -348,6 +434,11 @@ fn identity_from_account_record(
         .as_str()
         .or(record.subscription_type.as_deref())
         .map(str::to_owned);
+    let signed_out_origin = record
+        .metadata
+        .get("signedOutOrigin")
+        .and_then(|v| serde_json::from_value::<SignedOutOrigin>(v.clone()).ok())
+        .filter(|o| !o.email.trim().is_empty() && !o.scope.trim().is_empty());
     Some(Identity {
         config: stored_cfg,
         desktop,
@@ -361,6 +452,7 @@ fn identity_from_account_record(
         changed_reason: record.metadata["changedReason"]
             .as_str()
             .and_then(ChangedReason::from_str),
+        signed_out_origin,
         desktop_stamp: None,
     })
 }
@@ -590,6 +682,7 @@ impl Antigravity {
                             .and_then(|record| identity_from_account_record(&record, &cfg))
                             .map(|mut restored| {
                                 restored.desktop = desktop.clone();
+                                restored.signed_out_origin = None;
                                 if let Some(prev) = previous.as_ref() {
                                     if prev.email.is_some() && prev.email != restored.email {
                                         // 多账号切回历史账号时刷新 changed_at 并持久化，防止切换前其他账号的本地转录混入当前窗口消耗预测。
@@ -741,11 +834,15 @@ impl Antigravity {
             }
         }
         let binding = crate::quota_snapshot::binding("antigravity", config);
-        if account.signed_out && !was_signed_out && !prev_scope_before_observe.is_empty() {
-            // 显式退出时 account.scope 已切换为新 UUID，须按退出前原 scope 清除 SQLite 持久化额度快照，
-            // 且不影响同实例其他历史账号的快照。
-            self.quota_snapshots
-                .clear_scope(&binding, &prev_scope_before_observe);
+        if account.signed_out && !was_signed_out {
+            // 用户要求（2026-12-10）：显式登出态仅解除当前内存绑定并切至临时 signed_out 空槽隐藏旧额度，
+            // 已确认邮箱账号的 SQLite 持久化快照与 lastForecast 保留在原 scope 下，供同一邮箱掉线重登无缝恢复；
+            // 无确认邮箱的匿名临时 scope 仍按原逻辑清理。
+            self.quota_snapshots.unbind_memory(&binding);
+            if account.signed_out_origin.is_none() && !prev_scope_before_observe.is_empty() {
+                self.quota_snapshots
+                    .clear_scope(&binding, &prev_scope_before_observe);
+            }
         }
         self.quota_snapshots.bind(
             &binding,
