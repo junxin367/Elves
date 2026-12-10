@@ -1,6 +1,6 @@
 use elves_core::models::{DeleteResult, DeleteStatus, SessionRef};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, ToSql, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -9,10 +9,28 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const ROLLOUT_SUMMARY_TAIL_SCAN_MIN_FILE_BYTES: u64 = 24 * 1024 * 1024;
 const ROLLOUT_SUMMARY_TAIL_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 统一只读 SQLite 连接原语：不创建空库，启用 `NO_MUTEX`、5 秒忙等待与 `PRAGMA query_only = ON`。
+fn open_readonly_sqlite(path: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "query_only", true)?;
+    Ok(conn)
+}
+
+/// 统一读写已有 SQLite 连接原语：不隐式创建空库，启用 `NO_MUTEX` 与 5 秒忙等待。
+fn open_readwrite_sqlite(path: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    Ok(conn)
+}
 
 pub fn delete_local_from_paths(
     db_paths: impl IntoIterator<Item = PathBuf>,
@@ -355,7 +373,7 @@ impl SQLiteStorageAdapter {
             );
         }
         let result = (|| -> anyhow::Result<DeleteResult> {
-            let mut db = Connection::open(&self.db_path)?;
+            let mut db = open_readwrite_sqlite(&self.db_path)?;
             match schema_kind(&db)? {
                 Some(SchemaKind::GenericSessions) => self.delete_generic_session(&mut db, session),
                 Some(SchemaKind::CodexThreads) => self.delete_codex_thread(&mut db, session),
@@ -376,7 +394,7 @@ impl SQLiteStorageAdapter {
         if !self.db_path.exists() {
             return Ok(HashSet::new());
         }
-        let db = Connection::open(&self.db_path)?;
+        let db = open_readonly_sqlite(&self.db_path)?;
         if schema_kind(&db)? != Some(SchemaKind::CodexThreads)
             || !has_table(&db, "thread_spawn_edges")?
         {
@@ -399,7 +417,7 @@ impl SQLiteStorageAdapter {
         if !self.db_path.exists() {
             return Ok(Vec::new());
         }
-        let db = Connection::open(&self.db_path)?;
+        let db = open_readonly_sqlite(&self.db_path)?;
         match schema_kind(&db)? {
             Some(SchemaKind::CodexThreads) => self.list_codex_threads(&db),
             Some(SchemaKind::CodexAutomationRuns) => self.list_codex_automation_runs(&db),
@@ -496,7 +514,7 @@ impl SQLiteStorageAdapter {
     }
 
     pub fn find_archived_thread_by_title(&self, title: &str) -> Option<SessionRef> {
-        let db = Connection::open(&self.db_path).ok()?;
+        let db = open_readonly_sqlite(&self.db_path).ok()?;
         if schema_kind(&db).ok().flatten() != Some(SchemaKind::CodexThreads)
             || !has_columns(&db, "threads", &["archived"]).ok()?
         {
@@ -529,7 +547,7 @@ impl SQLiteStorageAdapter {
             return json!({"status": "failed", "session_id": session.session_id, "message": format!("Database not found: {}", self.db_path.to_string_lossy())});
         }
         let result = (|| -> anyhow::Result<Value> {
-            let db = Connection::open(&self.db_path)?;
+            let db = open_readwrite_sqlite(&self.db_path)?;
             if schema_kind(&db)? != Some(SchemaKind::CodexThreads)
                 || !has_columns(&db, "threads", &["cwd", "rollout_path"])?
             {
@@ -605,7 +623,7 @@ impl SQLiteStorageAdapter {
             return json!({"status": "failed", "session_id": session.session_id, "message": format!("Database not found: {}", self.db_path.to_string_lossy())});
         }
         let result = (|| -> anyhow::Result<Value> {
-            let db = Connection::open(&self.db_path)?;
+            let db = open_readonly_sqlite(&self.db_path)?;
             if schema_kind(&db)? != Some(SchemaKind::CodexThreads) {
                 return Ok(
                     json!({"status": "failed", "session_id": session.session_id, "message": "Unsupported local storage schema"}),
@@ -644,7 +662,7 @@ impl SQLiteStorageAdapter {
             return json!({"status": "ok", "sort_keys": []});
         }
         let result = (|| -> anyhow::Result<Value> {
-            let db = Connection::open(&self.db_path)?;
+            let db = open_readonly_sqlite(&self.db_path)?;
             if schema_kind(&db)? != Some(SchemaKind::CodexThreads) {
                 return Ok(
                     json!({"status": "failed", "message": "Unsupported local storage schema", "sort_keys": []}),
@@ -683,7 +701,7 @@ impl SQLiteStorageAdapter {
                     "history": []
                 }));
             }
-            let db = Connection::open(&self.db_path)?;
+            let db = open_readonly_sqlite(&self.db_path)?;
             if schema_kind(&db)? != Some(SchemaKind::CodexThreads)
                 || !has_columns(&db, "threads", &["rollout_path"])?
             {
@@ -2736,5 +2754,97 @@ mod tests {
         }
 
         assert_eq!(retained, GRAPH_SIZE);
+    }
+
+    #[test]
+    fn open_readonly_sqlite_sets_query_only_and_busy_timeout_and_rejects_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("readonly-check.sqlite");
+        {
+            let seed = Connection::open(&db_path).unwrap();
+            seed.execute(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+                [],
+            )
+            .unwrap();
+            seed.execute("INSERT INTO items (id, label) VALUES (1, 'ok')", [])
+                .unwrap();
+        }
+
+        let conn = open_readonly_sqlite(&db_path).unwrap();
+        let query_only: i64 = conn
+            .pragma_query_value(None, "query_only", |row| row.get(0))
+            .unwrap();
+        let busy_timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        let label: String = conn
+            .query_row("SELECT label FROM items WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(query_only, 1);
+        assert_eq!(busy_timeout, 5000);
+        assert_eq!(label, "ok");
+
+        let write_err = conn.execute("INSERT INTO items (id, label) VALUES (2, 'no')", []);
+        assert!(write_err.is_err(), "只读连接必须拒绝写操作");
+    }
+
+    #[test]
+    fn open_readonly_sqlite_rejects_missing_path_without_creating_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.sqlite");
+
+        let err = open_readonly_sqlite(&missing);
+        assert!(err.is_err());
+        assert!(
+            !missing.exists(),
+            "只读打开不存在的数据库路径不得创建空文件"
+        );
+
+        let adapter = SQLiteStorageAdapter::new(&missing);
+        assert!(adapter.find_archived_thread_by_title("anything").is_none());
+        assert!(
+            !missing.exists(),
+            "find_archived_thread_by_title 在库缺失时不得创建空文件"
+        );
+    }
+
+    #[test]
+    fn open_readwrite_sqlite_sets_busy_timeout_allows_writes_and_rejects_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-rw.sqlite");
+        assert!(open_readwrite_sqlite(&missing).is_err());
+        assert!(
+            !missing.exists(),
+            "open_readwrite_sqlite 仅打开已有库，不得隐式创建空文件"
+        );
+
+        let db_path = dir.path().join("readwrite-check.sqlite");
+        {
+            let seed = Connection::open(&db_path).unwrap();
+            seed.execute(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = open_readwrite_sqlite(&db_path).unwrap();
+        let query_only: i64 = conn
+            .pragma_query_value(None, "query_only", |row| row.get(0))
+            .unwrap();
+        let busy_timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(query_only, 0);
+        assert_eq!(busy_timeout, 5000);
+
+        conn.execute("INSERT INTO items (id, label) VALUES (1, 'written')", [])
+            .unwrap();
+        let label: String = conn
+            .query_row("SELECT label FROM items WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(label, "written");
     }
 }

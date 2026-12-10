@@ -3,6 +3,7 @@ use axum::http::Method;
 
 const TICKET_LIFETIME_MS: u64 = 10 * 60 * 1000;
 const JOURNAL_SIZE: usize = 1024;
+const JOURNAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 struct Ticket {
     device_id: String,
@@ -10,9 +11,118 @@ struct Ticket {
     media_only: bool,
 }
 
+struct JournalEntry {
+    sequence: u64,
+    payload: Arc<Value>,
+    approx_bytes: usize,
+}
+
 struct Journal {
     sequence: u64,
-    entries: VecDeque<Value>,
+    total_bytes: usize,
+    entries: VecDeque<JournalEntry>,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+/// 以显式栈遍历估算 `serde_json::Value` 的近似内存字节占用，
+/// 不通过 `serde_json::to_vec` / `to_string` 分配临时序列化缓冲，避免大事件估算放大内存峰值。
+fn estimate_json_bytes(value: &Value) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        total = total.saturating_add(std::mem::size_of::<Value>());
+        match current {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(text) => {
+                total = total.saturating_add(text.len());
+            }
+            Value::Array(items) => {
+                stack.extend(items.iter());
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    // 计入键字符串头、键字节长度及映射表节点近似开销。
+                    total = total
+                        .saturating_add(std::mem::size_of::<String>())
+                        .saturating_add(key.len())
+                        .saturating_add(16);
+                    stack.push(item);
+                }
+            }
+        }
+    }
+    total
+}
+
+impl Journal {
+    fn new() -> Self {
+        Self::with_limits(JOURNAL_SIZE, JOURNAL_MAX_BYTES)
+    }
+
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            sequence: 0,
+            total_bytes: 0,
+            entries: VecDeque::new(),
+            max_entries: max_entries.max(1),
+            max_bytes,
+        }
+    }
+
+    fn push(&mut self, epoch: &str, mut event: Value) -> Arc<Value> {
+        self.sequence += 1;
+        event["channelEpoch"] = json!(epoch);
+        event["channelSequence"] = json!(self.sequence);
+        let approx_bytes = estimate_json_bytes(&event);
+        let payload = Arc::new(event);
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.push_back(JournalEntry {
+            sequence: self.sequence,
+            payload: Arc::clone(&payload),
+            approx_bytes,
+        });
+        // 同时按条数上限与字节预算淘汰最旧条目，同时保护至少保留最新 1 条，
+        // 避免单条超预算大事件被写入后立即清空。
+        while self.entries.len() > 1
+            && (self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes)
+        {
+            self.pop_oldest();
+        }
+        payload
+    }
+
+    fn pop_oldest(&mut self) -> Option<JournalEntry> {
+        let evicted = self.entries.pop_front()?;
+        self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+        Some(evicted)
+    }
+
+    fn replay_snapshot(
+        &self,
+        epoch_matches: bool,
+        after: Option<u64>,
+    ) -> (u64, bool, Vec<Arc<Value>>) {
+        let reset = !epoch_matches
+            || after.is_none_or(|after| {
+                after > self.sequence
+                    || self
+                        .entries
+                        .front()
+                        .is_some_and(|entry| after.saturating_add(1) < entry.sequence)
+            });
+        let entries = if reset {
+            Vec::new()
+        } else {
+            let after = after.unwrap();
+            self.entries
+                .iter()
+                .filter(|entry| entry.sequence > after)
+                .map(|entry| Arc::clone(&entry.payload))
+                .collect()
+        };
+        (self.sequence, reset, entries)
+    }
 }
 
 #[derive(Default)]
@@ -36,10 +146,7 @@ impl Channels {
             secondary: Arc::new(RwLock::new(None)),
             primary: RwLock::new(None),
             epoch: uuid::Uuid::new_v4().to_string(),
-            journal: std::sync::Mutex::new(Journal {
-                sequence: 0,
-                entries: VecDeque::new(),
-            }),
+            journal: std::sync::Mutex::new(Journal::new()),
             tickets: std::sync::Mutex::new(HashMap::new()),
             configuration: RwLock::new(Configuration::default()),
         }
@@ -272,7 +379,7 @@ impl HarnessController {
         }));
     }
 
-    pub(super) fn publish_event(&self, mut event: Value) {
+    pub(super) fn publish_event(&self, event: Value) {
         self.engines.conversation_naming.observe(&event);
         self.tunnel.send_timing_tracker.observe(&event);
         let mut journal = self
@@ -281,15 +388,12 @@ impl HarnessController {
             .journal
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        journal.sequence += 1;
-        event["channelEpoch"] = json!(self.tunnel.channels.epoch);
-        event["channelSequence"] = json!(journal.sequence);
-        journal.entries.push_back(event.clone());
-        if journal.entries.len() > JOURNAL_SIZE {
-            journal.entries.pop_front();
-        }
+        let payload = journal.push(&self.tunnel.channels.epoch, event);
         // Send under the same lock so all subscribers see one canonical order.
-        let _ = self.tunnel.events.send(event);
+        // 无活跃订阅者时跳过向 broadcast::Sender 深拷贝事件负载。
+        if self.tunnel.events.receiver_count() > 0 {
+            let _ = self.tunnel.events.send((*payload).clone());
+        }
     }
 }
 
@@ -337,34 +441,24 @@ pub(super) fn replay(controller: &HarnessController, uri: &Uri) -> Value {
     let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
     let epoch = query.get("epoch").map(String::as_str).unwrap_or("");
     let after = query.get("after").and_then(|v| v.parse::<u64>().ok());
-    let journal = controller
-        .tunnel
-        .channels
-        .journal
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let reset = epoch != controller.tunnel.channels.epoch
-        || after.is_none_or(|after| {
-            after > journal.sequence
-                || journal
-                    .entries
-                    .front()
-                    .is_some_and(|entry| after + 1 < entry["channelSequence"].as_u64().unwrap_or(0))
-        });
-    let entries: Vec<_> = if reset {
-        Vec::new()
-    } else {
-        journal
-            .entries
-            .iter()
-            .filter(|entry| entry["channelSequence"].as_u64().unwrap_or(0) > after.unwrap())
-            .cloned()
-            .collect()
+    let (latest, reset, shared_entries) = {
+        let journal = controller
+            .tunnel
+            .channels
+            .journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        journal.replay_snapshot(epoch == controller.tunnel.channels.epoch, after)
     };
+    // 锁外再解包 `Arc<Value>` 构造返回 JSON，避免回放大事件时长时间持有 journal 互斥锁。
+    let entries: Vec<Value> = shared_entries
+        .into_iter()
+        .map(Arc::unwrap_or_clone)
+        .collect();
     // 声明支持客户端轻量应用层 ping/pong 探活（pingSupported），便于手机端切网或半开静默时快速验活且不误杀旧服务端。
     json!({"method":"remote/streamReady","channelEpoch":controller.tunnel.channels.epoch,
-        "cursor":if reset { journal.sequence } else { after.unwrap() },"reset":reset,
-        "events":entries,"latest":journal.sequence,"pingSupported":true})
+        "cursor":if reset { latest } else { after.unwrap() },"reset":reset,
+        "events":entries,"latest":latest,"pingSupported":true})
 }
 
 pub(super) async fn catch_up(
@@ -384,4 +478,181 @@ pub(super) async fn catch_up(
         .await
         .map_err(authorization_error)?;
     Ok(Json(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_json_bytes_covers_primitives_containers_and_deep_nesting() {
+        let value_size = std::mem::size_of::<Value>();
+        assert_eq!(estimate_json_bytes(&Value::Null), value_size);
+        assert_eq!(estimate_json_bytes(&json!(true)), value_size);
+        assert_eq!(estimate_json_bytes(&json!(42)), value_size);
+        assert_eq!(estimate_json_bytes(&json!("")), value_size);
+
+        let ascii = "hello-elves";
+        let utf8 = "你好世界";
+        assert_eq!(estimate_json_bytes(&json!(ascii)), value_size + ascii.len());
+        assert_eq!(estimate_json_bytes(&json!(utf8)), value_size + utf8.len());
+
+        let small_obj = json!({"k": "a"});
+        let larger_obj = json!({"k": "a".repeat(1025)});
+        assert_eq!(
+            estimate_json_bytes(&larger_obj) - estimate_json_bytes(&small_obj),
+            1024
+        );
+
+        assert_eq!(estimate_json_bytes(&json!([])), value_size);
+        assert_eq!(estimate_json_bytes(&json!({})), value_size);
+
+        // 验证深度嵌套不会触发栈溢出，且体积按层数累加。
+        let mut nested = json!("leaf");
+        for _ in 0..1024 {
+            nested = json!([nested]);
+        }
+        assert_eq!(
+            estimate_json_bytes(&nested),
+            value_size * 1025 + "leaf".len()
+        );
+    }
+
+    #[test]
+    fn journal_evicts_oldest_entries_when_byte_budget_exceeded() {
+        let epoch = "epoch-budget";
+        let sample_payload = json!({
+            "method": "test/chunk",
+            "params": { "text": "x".repeat(512) }
+        });
+        let mut probe = Journal::with_limits(JOURNAL_SIZE, usize::MAX);
+        probe.push(epoch, sample_payload.clone());
+        let single_bytes = probe.total_bytes;
+
+        // 预算刚好容纳 3 条，不足 4 条。
+        let budget = single_bytes * 3 + 16;
+        let mut journal = Journal::with_limits(JOURNAL_SIZE, budget);
+        let mut pushed = Vec::new();
+        for index in 0..6 {
+            let arc = journal.push(
+                epoch,
+                json!({
+                    "method": "test/chunk",
+                    "params": { "index": index, "text": "x".repeat(512) }
+                }),
+            );
+            pushed.push(arc);
+        }
+
+        assert_eq!(journal.sequence, 6);
+        assert!(journal.entries.len() <= 3);
+        assert!(journal.total_bytes <= budget);
+
+        let expected_total: usize = journal.entries.iter().map(|entry| entry.approx_bytes).sum();
+        assert_eq!(journal.total_bytes, expected_total);
+
+        // 剩余条目序列号严格连续单调并抵达最新序列号。
+        let sequences: Vec<u64> = journal.entries.iter().map(|entry| entry.sequence).collect();
+        let first_seq = *sequences.first().unwrap();
+        let expected_sequences: Vec<u64> = (first_seq..=6).collect();
+        assert_eq!(sequences, expected_sequences);
+
+        // 已淘汰游标返回 reset = true；有效游标零深拷贝返回共享 Arc。
+        let (latest, reset_expired, expired_entries) = journal.replay_snapshot(true, Some(1));
+        assert_eq!(latest, 6);
+        assert!(reset_expired);
+        assert!(expired_entries.is_empty());
+
+        let (latest, reset_ok, replayed) = journal.replay_snapshot(true, Some(first_seq - 1));
+        assert_eq!(latest, 6);
+        assert!(!reset_ok);
+        assert_eq!(replayed.len(), journal.entries.len());
+        for (replayed_arc, stored) in replayed.iter().zip(journal.entries.iter()) {
+            assert!(Arc::ptr_eq(replayed_arc, &stored.payload));
+        }
+    }
+
+    #[test]
+    fn journal_retains_latest_oversized_entry_and_evicts_once_superseded() {
+        let epoch = "epoch-oversized";
+        let mut probe = Journal::with_limits(JOURNAL_SIZE, usize::MAX);
+        probe.push(epoch, json!({"method": "test/small", "params": {"n": 1}}));
+        let budget = probe.total_bytes * 3;
+        let mut journal = Journal::with_limits(JOURNAL_SIZE, budget);
+
+        journal.push(epoch, json!({"method": "test/small", "params": {"n": 1}}));
+        journal.push(epoch, json!({"method": "test/small", "params": {"n": 2}}));
+        assert_eq!(journal.entries.len(), 2);
+
+        let oversized = journal.push(
+            epoch,
+            json!({"method": "test/huge", "params": {"diff": "d".repeat(budget + 4096)}}),
+        );
+        // 超预算单条事件淘汰全部旧条目，但保护性保留最新 1 条。
+        assert_eq!(journal.sequence, 3);
+        assert_eq!(journal.entries.len(), 1);
+        assert_eq!(journal.entries[0].sequence, 3);
+        assert!(Arc::ptr_eq(&journal.entries[0].payload, &oversized));
+        assert!(journal.total_bytes > budget);
+        assert_eq!(journal.total_bytes, journal.entries[0].approx_bytes);
+
+        // 紧邻前一游标仍可无重置回放该条超大事件，更早游标则触发 reset。
+        let (latest, reset_prev, replayed) = journal.replay_snapshot(true, Some(2));
+        assert_eq!(latest, 3);
+        assert!(!reset_prev);
+        assert_eq!(replayed.len(), 1);
+        assert!(Arc::ptr_eq(&replayed[0], &oversized));
+
+        let (_, reset_old, old_entries) = journal.replay_snapshot(true, Some(1));
+        assert!(reset_old);
+        assert!(old_entries.is_empty());
+
+        // 后续来一条预算内小事件时，先前超大条目应立即被淘汰并释放字节占用。
+        let small_next = journal.push(epoch, json!({"method": "test/small", "params": {"n": 4}}));
+        assert_eq!(journal.sequence, 4);
+        assert_eq!(journal.entries.len(), 1);
+        assert_eq!(journal.entries[0].sequence, 4);
+        assert!(Arc::ptr_eq(&journal.entries[0].payload, &small_next));
+        assert_eq!(journal.total_bytes, journal.entries[0].approx_bytes);
+        assert!(journal.total_bytes <= budget);
+    }
+
+    #[test]
+    fn journal_enforces_count_limit_and_exact_zero_accounting() {
+        let epoch = "epoch-count";
+        let mut journal = Journal::with_limits(3, JOURNAL_MAX_BYTES);
+
+        for number in 1..=6u64 {
+            let pushed = journal.push(
+                epoch,
+                json!({"method": "test/item", "params": {"n": number, "pad": "p".repeat(number as usize * 10)}}),
+            );
+            assert_eq!(pushed["channelSequence"], number);
+            assert_eq!(pushed["channelEpoch"], epoch);
+        }
+
+        assert_eq!(journal.sequence, 6);
+        assert_eq!(journal.entries.len(), 3);
+        let sequences: Vec<u64> = journal.entries.iter().map(|entry| entry.sequence).collect();
+        assert_eq!(sequences, vec![4, 5, 6]);
+        let expected_total: usize = journal.entries.iter().map(|entry| entry.approx_bytes).sum();
+        assert_eq!(journal.total_bytes, expected_total);
+
+        // 逐条弹出后 total_bytes 精准归零，且 sequence 不回退。
+        while let Some(evicted) = journal.pop_oldest() {
+            let remaining: usize = journal.entries.iter().map(|entry| entry.approx_bytes).sum();
+            assert_eq!(journal.total_bytes, remaining);
+            assert!(evicted.approx_bytes > 0);
+        }
+        assert!(journal.entries.is_empty());
+        assert_eq!(journal.total_bytes, 0);
+        assert_eq!(journal.sequence, 6);
+
+        // 清空后再写入新事件，序列号继续严格单调递增且记账精准。
+        journal.push(epoch, json!({"method": "test/after-empty"}));
+        assert_eq!(journal.sequence, 7);
+        assert_eq!(journal.entries.len(), 1);
+        assert_eq!(journal.entries[0].sequence, 7);
+        assert_eq!(journal.total_bytes, journal.entries[0].approx_bytes);
+    }
 }
