@@ -173,11 +173,14 @@ pub(crate) fn is_rate_limit_error(error: &Value) -> bool {
         return false;
     }
     let text = error.to_string().to_ascii_lowercase();
-    // 计费余额不足/鉴权受限即使带 429 或 quota 字样，也不得误标为“触发流量限制”。
+    // 计费余额不足/鉴权受限即使带 429 或 quota 字样，也不得误标为“触发流量限制”；
+    // 下划线与空格三对余额排除词须与 `codex/projection.rs` 及 `turn-error.js` 保持一致。
     if text.contains("insufficient_quota")
         || text.contains("insufficient quota")
         || text.contains("insufficient_balance")
+        || text.contains("insufficient balance")
         || text.contains("insufficient_credits")
+        || text.contains("insufficient credits")
         || text.contains("credit balance")
         || text.contains("billing_not_active")
         || text.contains("billing_error")
@@ -1266,12 +1269,14 @@ mod tests {
             );
         }
 
-        // 4) 计费/余额不足排除词即使携带 429 或 quota exceeded 字样也不得误判为限流。
+        // 4) 计费/余额不足排除词（含下划线与空格三对写法）即使携带 429 或 quota exceeded 字样也不得误判为限流。
         for payload in [
             json!({ "statusCode": 429, "code": "billing_error", "message": "quota exceeded" }),
             json!({ "statusCode": 429, "message": "Insufficient quota for current plan" }),
             json!({ "statusCode": 429, "error": { "code": "insufficient_balance", "message": "rate limit" } }),
+            json!({ "statusCode": 429, "message": "Insufficient balance, please recharge" }),
             json!({ "statusCode": 429, "message": "request rejected: insufficient_credits" }),
+            json!({ "statusCode": 429, "message": "Insufficient credits" }),
         ] {
             assert!(
                 !is_rate_limit_error(&payload),

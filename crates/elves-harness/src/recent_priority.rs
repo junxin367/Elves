@@ -1074,14 +1074,23 @@ mod tests {
                 proceed: mpsc::Receiver<()>,
                 written: mpsc::Sender<()>,
             },
-            Fail(String),
+            /// C2 刚获取 `persist_gate` 进入阶段 3 瞬间触发：
+            /// 使用独立只读 `rusqlite::Connection`（不走 `db.read()` 的 FIFO 栅栏）直接查 SQLite，
+            /// 验证 C1 释放 `persist_gate` 前 409 补偿写已经落盘收敛，绝不残留被放弃的 `["db-keep"]`。
+            InspectDiskAndFail {
+                expected_write_ids: Vec<String>,
+                observed_disk: mpsc::Sender<Vec<String>>,
+                error_msg: String,
+            },
         }
 
         let dir = tempfile::tempdir().unwrap();
         let db = crate::storage::Database::open(dir.path()).unwrap();
+        let db_path = dir.path().join(crate::storage::FILE);
         let actions = Arc::new(Mutex::new(std::collections::VecDeque::<SyncAction>::new()));
         let actions_hook = Arc::clone(&actions);
         let db_hook = db.clone();
+        let db_path_hook = db_path.clone();
         let writer: TestWriter = Arc::new(move |ids: &[String]| {
             let next = actions_hook.lock().unwrap().pop_front();
             match next {
@@ -1096,7 +1105,63 @@ mod tests {
                     let _ = written.send(());
                     res
                 }
-                Some(SyncAction::Fail(msg)) => Err(anyhow::anyhow!(msg)),
+                Some(SyncAction::InspectDiskAndFail {
+                    expected_write_ids,
+                    observed_disk,
+                    error_msg,
+                }) => {
+                    assert_eq!(
+                        ids,
+                        expected_write_ids.as_slice(),
+                        "应为并发重试 C2 刚接手 persist_gate 进入阶段 3 的写盘请求"
+                    );
+                    // 直接打开独立只读 rusqlite 连接查询 SQLite `priority_records` 表（storage.rs 中
+                    // Domain::Priority 文档的物理落盘表，按 ordinal 存储 JSON 字符串），绕过 `db.read()`
+                    // 的同域写队列 FIFO 栅栏，严格校验 C1 释放 persist_gate 前磁盘已收敛。
+                    let ro_conn = rusqlite::Connection::open_with_flags(
+                        &db_path_hook,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .expect("独立只读连接应能打开 SQLite 数据库");
+                    ro_conn
+                        .busy_timeout(Duration::from_secs(5))
+                        .expect("设置独立只读连接 busy_timeout 失败");
+                    let disk_ids: Vec<String> = {
+                        let mut stmt = ro_conn
+                            .prepare(
+                                "SELECT payload FROM priority_records \
+                                 WHERE domain = ?1 AND section = '' \
+                                 ORDER BY ordinal, record_key",
+                            )
+                            .expect("准备 priority_records 只读查询失败");
+                        stmt.query_map([crate::storage::Domain::Priority.name()], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .expect("查询 priority_records 失败")
+                        .map(|raw| {
+                            serde_json::from_str::<String>(
+                                &raw.expect("读取 priority_records 行失败"),
+                            )
+                            .expect("解析 priority_records payload JSON 失败")
+                        })
+                        .collect()
+                    };
+                    let doc_ids: Vec<String> =
+                        crate::storage::read_document(&ro_conn, crate::storage::Domain::Priority)
+                            .expect("独立只读连接解码 Priority 文档失败")
+                            .map(serde_json::from_value)
+                            .transpose()
+                            .expect("Priority 文档反序列化失败")
+                            .unwrap_or_default();
+                    assert_eq!(
+                        disk_ids, doc_ids,
+                        "priority_records 表直查与 read_document 解码结果必须一致"
+                    );
+                    drop(ro_conn);
+                    observed_disk.send(disk_ids).unwrap();
+                    Err(anyhow::anyhow!(error_msg))
+                }
                 None => db_hook.write(crate::storage::Domain::Priority, &ids),
             }
         });
@@ -1119,9 +1184,16 @@ mod tests {
             ]
         });
 
+        let expected = vec![
+            "db-concurrent".to_owned(),
+            "db-clear".to_owned(),
+            "db-keep".to_owned(),
+        ];
+
         let (entered_tx, entered_rx) = mpsc::channel();
         let (proceed_tx, proceed_rx) = mpsc::channel();
         let (written_tx, written_rx) = mpsc::channel();
+        let (c2_disk_tx, c2_disk_rx) = mpsc::channel();
         {
             let mut q = actions.lock().unwrap();
             q.push_back(SyncAction::GateAndWrite {
@@ -1129,7 +1201,11 @@ mod tests {
                 proceed: proceed_rx,
                 written: written_tx,
             });
-            q.push_back(SyncAction::Fail("retry 503".into()));
+            q.push_back(SyncAction::InspectDiskAndFail {
+                expected_write_ids: vec!["db-clear".to_owned(), "db-keep".to_owned()],
+                observed_disk: c2_disk_tx,
+                error_msg: "retry 503".into(),
+            });
         }
 
         let priority_c1 = Arc::clone(&priority);
@@ -1148,21 +1224,38 @@ mod tests {
         assert_eq!(
             db.load::<Vec<String>>(crate::storage::Domain::Priority)
                 .unwrap(),
-            vec!["db-concurrent", "db-clear", "db-keep"]
+            expected
         );
 
-        // 放行 C1 写入 ["db-keep"]；紧接着拉起并发重试 C2 争抢 persist_gate（且 C2 阶段 3 失败返回 503）。
-        proceed_tx.send(()).unwrap();
-        written_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // 提前在放行 C1 前拉起并发重试 C2，并通过启动信号与短等待确保 C2 在 C1 持 persist_gate 期间
+        // 确定性阻塞争抢 persist_lock（P2-1）。
+        let (c2_ready_tx, c2_ready_rx) = mpsc::channel();
         let priority_c2 = Arc::clone(&priority);
         let sidebar_c2 = sidebar.clone();
         let c2 = std::thread::spawn(move || {
+            c2_ready_tx.send(()).unwrap();
             priority_c2.clear_with_snapshot(
                 &sidebar_c2,
                 &HashSet::from(["db-concurrent"]),
                 next_observed,
             )
         });
+        c2_ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            c2_disk_rx.try_recv().is_err(),
+            "C1 仍持 persist_gate 时，C2 必须阻塞等待而不得提前进入阶段 3"
+        );
+
+        // 放行 C1 写入 ["db-keep"]；C1 阶段 4 冲突后在 persist_gate 内完成补偿落盘收敛再释放锁，
+        // 紧接着 C2 接手 persist_gate 进入阶段 3 时用独立只读连接直查 SQLite 并返回 503。
+        proceed_tx.send(()).unwrap();
+        written_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let disk_on_c2_enter = c2_disk_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            disk_on_c2_enter, expected,
+            "C2 刚获取 persist_gate 进入阶段 3 瞬间，独立只读 SQLite 连接必须已读到收敛结果，绝不残留被放弃的 [\"db-keep\"]"
+        );
 
         let err_c1 = c1.join().unwrap().unwrap_err();
         assert_eq!(
@@ -1175,11 +1268,6 @@ mod tests {
             503
         );
 
-        let expected = vec![
-            "db-concurrent".to_owned(),
-            "db-clear".to_owned(),
-            "db-keep".to_owned(),
-        ];
         assert_eq!(
             db.load::<Vec<String>>(crate::storage::Domain::Priority)
                 .unwrap(),

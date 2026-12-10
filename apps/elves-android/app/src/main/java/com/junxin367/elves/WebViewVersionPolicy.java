@@ -26,8 +26,10 @@ final class WebViewVersionPolicy {
 
     private static final Pattern VERSION_MAJOR_PATTERN =
         Pattern.compile("^\\s*([0-9]{1,5})(?:\\.[0-9]+|\\s*$)");
+    // 左侧收紧为行首或空白/左括号/分号边界，拒绝 My-Chrome/、Vendor/Chrome/ 等连字符或斜杠伪 token，
+    // 保留右侧边界与 [50, 500] 合法主版本区间回退扫描。
     private static final Pattern UA_CHROME_MAJOR_PATTERN =
-        Pattern.compile("\\bChrome/([0-9]{1,5})(?:\\.[0-9]+)*(?=$|[\\s;)/])");
+        Pattern.compile("(?<=^|[\\s(;])Chrome/([0-9]{1,5})(?:\\.[0-9]+)*(?=$|[\\s;)/])");
 
     private WebViewVersionPolicy() {}
 

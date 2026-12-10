@@ -136,6 +136,26 @@ public final class WebViewVersionPolicyTest {
         checkEquals(WebViewVersionPolicy.UNKNOWN_MAJOR,
             WebViewVersionPolicy.parseChromeMajorFromUserAgent("Mozilla/5.0 Chrome/30.0.1599.101 Mobile Safari/537.36"),
             "UA 中低于下限版本号 30 必须拒绝");
+        // 左侧边界收紧（跳过连字符/斜杠伪 token）与非法主版本回退扫描
+        checkEquals(120,
+            WebViewVersionPolicy.parseChromeMajorFromUserAgent("My-Chrome/80.0 Chrome/120.0.0.0"),
+            "应跳过连字符伪 token My-Chrome/80.0 并命中后续合法 Chrome/120.0.0.0");
+        checkEquals(120,
+            WebViewVersionPolicy.parseChromeMajorFromUserAgent("Vendor/Chrome/80.0 Chrome/120.0.0.0"),
+            "应跳过斜杠伪 token Vendor/Chrome/80.0 并命中后续合法 Chrome/120.0.0.0");
+        int fallback98 = WebViewVersionPolicy.parseChromeMajorFromUserAgent(
+            "Chrome/2024.05.1 Chrome/98.0.4758.101");
+        checkEquals(98, fallback98,
+            "应跳过非法年份号 Chrome/2024.05.1 并回退匹配后续合法 Chrome/98.0.4758.101");
+        check(WebViewVersionPolicy.isBelowBaseline(fallback98),
+            "回退匹配到的 Chromium 98 低于 99 基线必须判定为旧版需要告警");
+        checkEquals(WebViewVersionPolicy.UNKNOWN_MAJOR,
+            WebViewVersionPolicy.parseChromeMajorFromUserAgent("Mozilla/5.0 My-Chrome/80.0 Mobile Safari/537.36"),
+            "孤立连字符伪 token My-Chrome/80.0 必须拒绝");
+        checkEquals(WebViewVersionPolicy.UNKNOWN_MAJOR,
+            WebViewVersionPolicy.parseChromeMajorFromUserAgent("Mozilla/5.0 Vendor/Chrome/80.0 Mobile Safari/537.36"),
+            "孤立斜杠伪 token Vendor/Chrome/80.0 必须拒绝");
+
         checkEquals(WebViewVersionPolicy.UNKNOWN_MAJOR,
             WebViewVersionPolicy.parseChromeMajorFromUserAgent(""),
             "空 UA 必须返回 -1");
