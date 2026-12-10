@@ -12,7 +12,7 @@ import { $ } from "../ui/dom.js";
 import { icon, productLogoSrc } from "../ui/icons.js";
 import { applySearchInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
-import { closePopup, fitPopup, openPopup, togglePopup } from "../ui/popup.js";
+import { activePopup, closePopup, fitPopup, openPopup, togglePopup } from "../ui/popup.js";
 import { setSelectOptions } from "../ui/select.js";
 import {
   closeComposerMenus, loadModels, mutate, renderSidebar, requireAuthentication, updateComposer
@@ -90,7 +90,8 @@ import {
 } from "./shell-state.js";
 import { changeSidebar, openWorkspaceFileContextMenu, renameSidebarThread, sidebarBusy, sidebarFilters } from "./sidebar/actions.js";
 import { renderSessionFilter } from "./sidebar/filters.js";
-import { applySidebarThreadBackgroundTasks, markSidebarThreadReadLocally, setSearch } from "./sidebar/list-state.js";
+import { applySidebarThreadBackgroundTasks, markSidebarThreadReadLocally, search, setSearch } from "./sidebar/list-state.js";
+import { createSidebarSearchAutoClose } from "./sidebar/search-auto-close.js";
 
 export function shell() {
   disposeMainNavigation();
@@ -253,6 +254,7 @@ export function shell() {
   // 仍只接受保护期后在遮罩开始并结束的独立手势，避免展开时的同一次触摸误关。
   const sidebarBackdropGuardMs = 100;
   let sidebarBackdropReadyAt = 0, sidebarBackdropPress = null;
+  let onSidebarHidden = null, onSidebarLayoutDispose = null;
   const sidebarIsOpen = () => compactSidebarMedia.matches
     ? workspace.classList.contains("sidebar-open") : desktopSidebarOpen;
   const sidebarContent = $("#sidebar-content");
@@ -280,6 +282,7 @@ export function shell() {
     // 移动端全屏子智能体列表页覆盖期间保持底层侧栏与主会话 inert，防止后台事件刷新或打开回调覆写隔离。
     sidebarPanel.inert = mobileOverlay || !open;
     sidebarPanel.setAttribute("aria-hidden", String(mobileOverlay || !open));
+    if (mobileOverlay || !open) onSidebarHidden?.();
     const conversationInert = mobileOverlay || (compact && open);
     $(".conversation").inert = conversationInert;
     if (conversationInert && typeof cancelAllQuestionAutoAdvance === "function") {
@@ -330,6 +333,7 @@ export function shell() {
   globalThis.addEventListener?.("resize", syncSidebarScrollbarWidth);
   setSyncRelatedSidebarLayout(syncSidebarLayout);
   setSidebarLayoutCleanup(() => {
+    onSidebarLayoutDispose?.();
     compactSidebarMedia.removeEventListener("change", onSidebarMediaChange);
     sidebarScrollbarObserver?.disconnect();
     globalThis.removeEventListener?.("resize", syncSidebarScrollbarWidth);
@@ -375,20 +379,53 @@ export function shell() {
     event.preventDefault(); renderSessionFilter();
     openPopup(typeFilter, { edge: event.key === "ArrowUp" ? "last" : "first" });
   };
-  const setSidebarSearchOpen = open => {
-    closePopup();
+  const setSidebarSearchOpen = (open, { restoreFocus = true, closePopups = true } = {}) => {
+    sidebarSearchAutoClose.onOpenStateChange(open);
+    if (closePopups) closePopup();
     searchControl.hidden = !open;
     $("#new-chat").hidden = open;
     searchToggle.setAttribute("aria-expanded", String(open));
     searchToggle.setAttribute("aria-pressed", String(open));
     if (open) { sidebarSearch.sync(); searchInput.focus({ preventScroll: true }); }
     else {
-      searchInput.value = ""; sidebarSearch.sync(); setSearch(""); renderSidebar();
-      searchToggle.focus({ preventScroll: true });
+      const hadSearch = Boolean(searchInput.value || search);
+      searchInput.value = ""; sidebarSearch.sync(); setSearch("");
+      if (hadSearch) renderSidebar();
+      if (restoreFocus) searchToggle.focus({ preventScroll: true });
     }
   };
+  // 用户要求：侧栏搜索有关键词时一律保留；仅搜索框为空且用户离开搜索相关区域时自动收起并还原“＋ 新建会话”。
+  // 应用内点击/移焦延迟 4 秒收起（拖选暂停、复制续期），避免去正文等位置复制关键词准备粘贴时误关；
+  // 侧栏隐藏或切离会话页时立即静默收起，自动收起不抢焦点、不关闭用户刚打开的菜单，退出流程不做额外处理。
+  const isSearchRelatedPopup = () => Boolean(
+    activePopup
+    && (activePopup.trigger === typeFilter
+      || activePopup.trigger === searchInput
+      || activePopup.trigger?.closest?.("#sidebar-search-control") === searchControl)
+  );
+  const sidebarSearchAutoClose = createSidebarSearchAutoClose({
+    searchControl,
+    searchInput,
+    searchToggle,
+    relatedContainers: [typeFilter, $("#sidebar-view-toggle")],
+    isRelatedPopupTarget: target => {
+      const el = target?.nodeType === 1 ? target : target?.parentElement;
+      return Boolean(
+        el?.closest?.(".sidebar-type-popup")
+        || (isSearchRelatedPopup()
+          && (activePopup.node?.contains?.(target) || activePopup.submenu?.node?.contains?.(target)))
+      );
+    },
+    hasRelatedPopupOpen: isSearchRelatedPopup,
+    isOpen: () => !searchControl.hidden,
+    isEmpty: () => !searchInput.value,
+    onAutoClose: () => setSidebarSearchOpen(false, { restoreFocus: false, closePopups: false }),
+  });
+  onSidebarHidden = () => sidebarSearchAutoClose.closeNowIfEmpty();
+  onSidebarLayoutDispose = () => sidebarSearchAutoClose.dispose();
   searchToggle.onclick = () => setSidebarSearchOpen(searchControl.hidden);
-  searchInput.onkeydown = event => {
+  // Esc 监听挂在 searchControl 容器上，同时覆盖输入框与右侧清除按钮焦点。
+  searchControl.onkeydown = event => {
     if (event.key !== "Escape" || event.isComposing) return;
     event.preventDefault(); event.stopPropagation(); setSidebarSearchOpen(false);
   };
@@ -417,6 +454,7 @@ export function shell() {
     workspace,
     onConversationVisibility: visible => {
       if (visible === false) {
+        sidebarSearchAutoClose.closeNowIfEmpty();
         if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
         if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
       }

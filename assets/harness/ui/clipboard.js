@@ -4,6 +4,14 @@ import { remoteMediaCandidates } from "../channels.js";
 import { isCommandSkillPath } from "../skill-path.js";
 import { notice } from "./notice.js";
 
+function notifyClipboardCopied() {
+  if (typeof document === "undefined" || typeof document.dispatchEvent !== "function") return;
+  try {
+    const EventCtor = typeof CustomEvent === "function" ? CustomEvent : typeof Event === "function" ? Event : null;
+    if (EventCtor) document.dispatchEvent(new EventCtor("elves-copy"));
+  } catch {}
+}
+
 export async function copyText(text, { silent = false } = {}) {
   try {
     if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
@@ -18,6 +26,7 @@ export async function copyText(text, { silent = false } = {}) {
       try { field.select(); if (!document.execCommand("copy")) throw new Error("copy failed"); }
       finally { field.remove(); previous?.focus?.({ preventScroll: true }); }
     }
+    notifyClipboardCopied();
     if (!silent) notice("已复制");
     return true;
   }
@@ -37,6 +46,7 @@ export async function copyRichContent({ plain = "", html = "" } = {}, { silent =
         "text/html": new Blob([markup], { type: "text/html" })
       });
       await navigator.clipboard.write([item]);
+      notifyClipboardCopied();
       if (!silent) notice("已复制");
       return true;
     } catch {
