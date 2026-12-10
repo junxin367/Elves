@@ -1009,7 +1009,12 @@ impl Claude {
             Ok(())
         })
         .await?;
-        self.publish(json!({"method":"turn/started","params":{"threadId":id,"turn":turn}}));
+        let mut emitted_turn = turn;
+        crate::public_sanitize::sanitize_public_turn(
+            &mut emitted_turn,
+            crate::public_sanitize::SanitizeProfile::ClaudeCompat,
+        );
+        self.publish(json!({"method":"turn/started","params":{"threadId":id,"turn":emitted_turn}}));
         let conv = self.conversation(id).await?;
         let native_id = conv.native_id;
         let is_local = conv.config.is_local();
@@ -1234,7 +1239,11 @@ impl Claude {
             self.persist_locked(&mut saved).await?;
         }
         drop(saved);
-        for item in changed {
+        for mut item in changed {
+            crate::public_sanitize::sanitize_public_item(
+                &mut item,
+                crate::public_sanitize::SanitizeProfile::ClaudeCompat,
+            );
             self.publish(json!({"method":"item/updated","params":{"threadId":id,"turnId":turn_id,"item":item}}));
         }
         if let Some(plan) = plan {
@@ -1720,63 +1729,73 @@ impl Claude {
         }) {
             return Ok(());
         }
-        let turn = self
+        let settled = self
             .change(|saved| {
                 let Some(c) = saved.conversations.get_mut(id).filter(|c| !c.deleted) else {
                     return Ok(None);
                 };
-                let Some(turn) = c.turns.last_mut().filter(|t| {
-                    t["status"] == "inProgress"
-                        && generation.is_none_or(|generation| t["_process"] == generation)
-                }) else {
-                    return Ok(None);
-                };
-                let interrupted = interrupted || turn["_stopRequested"] == true;
-                turn["status"] = json!(if interrupted {
-                    "interrupted"
-                } else if failure.is_some() {
-                    "failed"
-                } else {
-                    "completed"
-                });
-                turn["turnCompletedAtMs"] = json!(now_ms());
-                if let Some(message) = failure {
-                    turn["error"] = json!({"message":message});
-                }
-                for item in turn["items"].as_array_mut().into_iter().flatten() {
-                    if item["status"] == "inProgress" {
-                        item["status"] = json!(if interrupted {
-                            "interrupted"
-                        } else {
-                            "completed"
-                        });
+                let raw_turn = {
+                    let Some(turn) = c.turns.last_mut().filter(|t| {
+                        t["status"] == "inProgress"
+                            && generation.is_none_or(|generation| t["_process"] == generation)
+                    }) else {
+                        return Ok(None);
+                    };
+                    let interrupted = interrupted || turn["_stopRequested"] == true;
+                    turn["status"] = json!(if interrupted {
+                        "interrupted"
+                    } else if failure.is_some() {
+                        "failed"
+                    } else {
+                        "completed"
+                    });
+                    turn["turnCompletedAtMs"] = json!(now_ms());
+                    if let Some(message) = failure {
+                        turn["error"] = json!({"message":message});
                     }
-                }
+                    for item in turn["items"].as_array_mut().into_iter().flatten() {
+                        if item["status"] == "inProgress" {
+                            item["status"] = json!(if interrupted {
+                                "interrupted"
+                            } else {
+                                "completed"
+                            });
+                        }
+                    }
+                    turn.clone()
+                };
                 c.updated_at = now_ms();
                 c.unread = true;
-                Ok(Some(turn.clone()))
+                // 广播 turn/completed 必须与 history/claude_history_updated 同样走 displayed_turn 清洗，
+                // 防止 12 个轮次/条目级内部字段进入 WS/SSE 与 Journal 回放缓存。
+                let displayed_turn = c.displayed_turn(&raw_turn);
+                Ok(Some((raw_turn, displayed_turn)))
             })
             .await?;
         self.requests.lock().await.remove(id);
         self.requests_changed(id).await;
-        if let Some(turn) = turn {
+        if let Some((raw_turn, displayed_turn)) = settled {
             if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
                 controller.conversation_naming.on_turn_settled(
                     id,
-                    crate::conversation_naming::SettledTurn::from_turn(&turn, None),
+                    crate::conversation_naming::SettledTurn::from_turn(&raw_turn, None),
                 );
             }
-            self.publish(json!({"method":"turn/completed","params":{"threadId":id,"turn":turn}}));
+            self.publish(
+                json!({"method":"turn/completed","params":{"threadId":id,"turn":displayed_turn}}),
+            );
         }
         Ok(())
     }
 
     pub(super) async fn requests_changed(&self, id: &str) {
         let guard = self.requests.lock().await;
-        let requests: Vec<_> = guard
-            .get(id)
-            .map(|r| r.values().cloned().collect())
-            .unwrap_or_default();
+        let requests = public_requests(
+            guard
+                .get(id)
+                .map(|r| r.values().cloned().collect())
+                .unwrap_or_default(),
+        );
         let revision = self.request_revision.fetch_add(1, Ordering::AcqRel) + 1;
         drop(guard);
         self.publish(json!({"method":"remote/requestsChanged","params":{

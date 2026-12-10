@@ -1,11 +1,10 @@
 //! 独立 app-server 历史的状态与时间转换；不读取桌面快照。
 use serde_json::{Value, json};
 
+use crate::item_ref::{ItemRef, TurnRef, value_status_str};
+
 fn lifecycle_status(value: &Value) -> Option<&str> {
-    value
-        .as_str()
-        .or_else(|| value["type"].as_str())
-        .or_else(|| value["status"].as_str())
+    value_status_str(value)
 }
 
 const UNIX_SECONDS_LIMIT: u64 = 100_000_000_000;
@@ -127,6 +126,14 @@ fn extract_error_http_status_inner(error: &Value, depth: u8) -> Option<u16> {
             "/error/status_code",
             "/error/status",
             "/error/code",
+            "/codexErrorInfo/httpConnectionFailed/httpStatusCode",
+            "/codexErrorInfo/responseStreamConnectionFailed/httpStatusCode",
+            "/codexErrorInfo/responseStreamDisconnected/httpStatusCode",
+            "/codexErrorInfo/responseTooManyFailedAttempts/httpStatusCode",
+            "/codex_error_info/http_connection_failed/http_status_code",
+            "/codex_error_info/response_stream_connection_failed/http_status_code",
+            "/codex_error_info/response_stream_disconnected/http_status_code",
+            "/codex_error_info/response_too_many_failed_attempts/http_status_code",
             "/code",
         ]
     };
@@ -153,7 +160,7 @@ fn extract_error_http_status(error: &Value) -> Option<u16> {
     extract_error_http_status_inner(error, 0)
 }
 
-fn is_rate_limit_error(error: &Value) -> bool {
+pub(crate) fn is_rate_limit_error(error: &Value) -> bool {
     if error["backendAuthRequired"] == true
         || error["statusCode"].as_u64() == Some(crate::BACKEND_AUTH_REQUIRED_STATUS as u64)
         || error["code"].as_u64() == Some(crate::BACKEND_AUTH_REQUIRED_STATUS as u64)
@@ -219,10 +226,11 @@ fn compact_outcome_error(error: &Value) -> Value {
 /// 识别 Antigravity 官方 `agy acp` 拆出的尾部 `error` 项（仅看末项，中途出现 error 但正常收尾的轮次不算失败）。
 /// 与 `antigravity::editable_last_message` / `turn_ended_with_acp_error_key` 保持同一判定口径。
 fn trailing_antigravity_error(turn: &Value) -> Option<Value> {
-    let last_item = turn.get("items")?.as_array()?.last()?;
-    if last_item["type"] != "error" || last_item["source"] != "antigravity" {
+    let last_item = TurnRef::new(turn).items().last()?;
+    if !last_item.is_type("error") || last_item.source() != Some("antigravity") {
         return None;
     }
+    let last_raw = last_item.as_value();
     let mut summary = json!({ "source": "antigravity" });
     for field in [
         "message",
@@ -233,7 +241,7 @@ fn trailing_antigravity_error(turn: &Value) -> Option<Value> {
         "code",
         "errorCode",
     ] {
-        if let Some(val) = last_item.get(field).filter(|v| !v.is_null()) {
+        if let Some(val) = last_raw.get(field).filter(|v| !v.is_null()) {
             summary[field] = val.clone();
         }
     }
@@ -251,7 +259,8 @@ pub(crate) fn latest_turn_outcome(turns: &[Value], active: bool) -> Value {
     let Some(turn) = turns.last() else {
         return Value::Null;
     };
-    let raw_status = lifecycle_status(&turn["status"]).unwrap_or("completed");
+    let turn_ref = TurnRef::new(turn);
+    let raw_status = turn_ref.status_str().unwrap_or("completed");
     if matches!(
         raw_status,
         "inProgress" | "pending" | "active" | "running" | "unknown"
@@ -284,7 +293,7 @@ pub(crate) fn latest_turn_outcome(turns: &[Value], active: bool) -> Value {
         "failed"
     };
     let mut outcome = json!({
-        "turnId": turn["id"].as_str().or_else(|| turn["turnId"].as_str()),
+        "turnId": turn_ref.turn_id(),
         "status": effective_status,
         "kind": kind,
         "error": if let Some(error) = effective_error {
@@ -330,9 +339,9 @@ pub(crate) fn waiting_active_flags_from_requests(requests: &[Value]) -> Vec<&'st
     flags
 }
 
-fn is_streaming_item(item: &Value) -> bool {
+fn is_streaming_item(item: ItemRef<'_>) -> bool {
     matches!(
-        lifecycle_status(&item["status"]),
+        item.status_str(),
         Some("inProgress" | "pending" | "active" | "running")
     )
 }
@@ -346,19 +355,17 @@ pub(crate) fn project_message_timestamps(turn: &mut Value) {
     let Some(items) = turn["items"].as_array_mut() else {
         return;
     };
-    let first_user_id = items.iter().find_map(|item| {
-        matches!(
-            item["type"].as_str(),
-            Some("userMessage" | "steeringUserMessage")
-        )
-        .then(|| item["id"].as_str())
-        .flatten()
-        .map(str::to_owned)
+    let first_user_id = items.iter().map(ItemRef::new).find_map(|item| {
+        matches!(item.kind(), Some("userMessage" | "steeringUserMessage"))
+            .then(|| item.id())
+            .flatten()
+            .map(str::to_owned)
     });
     let assistant_ids: Vec<String> = items
         .iter()
-        .filter(|item| item["type"] == "agentMessage")
-        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .map(ItemRef::new)
+        .filter(|item| item.is_type("agentMessage"))
+        .filter_map(|item| item.id().map(str::to_owned))
         .collect();
     let last_assistant_id = assistant_ids.last().cloned();
 
@@ -367,8 +374,9 @@ pub(crate) fn project_message_timestamps(turn: &mut Value) {
     // 同时须避免对仍在流式输出（inProgress/pending/active/running）的 agentMessage 提前投影 sentAtMs，
     // 否则前端 message-actions.js 在未可复制前会提前渲染出仅含时间的残缺操作栏。
     for item in items {
-        let item_type = item["type"].as_str();
-        let id = item["id"].as_str().unwrap_or_default();
+        let item_ref = ItemRef::new(item);
+        let item_type = item_ref.kind();
+        let id = item_ref.id().unwrap_or_default();
         let existing = milliseconds_value(&item["sentAtMs"])
             .or_else(|| milliseconds_value(&item["messageMetadata"]["sentAtMs"]));
         let sent_at_ms = match item_type {
@@ -379,7 +387,7 @@ pub(crate) fn project_message_timestamps(turn: &mut Value) {
                         .then_some(turn_started_at_ms)
                         .flatten()
                 }),
-            Some("agentMessage") if item["delivery"] != "async" && !is_streaming_item(item) => {
+            Some("agentMessage") if item["delivery"] != "async" && !is_streaming_item(item_ref) => {
                 existing
                     .or_else(|| milliseconds_value(&item["startedAtMs"]))
                     .or_else(|| timestamp_by_id(&aeon_assistant_started_at_ms_by_id, id))
@@ -499,22 +507,23 @@ fn is_active_lifecycle_status(status: Option<&str>) -> bool {
 /// 1. 显式进行中状态优先判未完成（避免 AGY 子代理卡片含工具完成时间戳 completedAtMs 但状态仍为 inProgress 时误判）；
 /// 2. 兼容终态枚举、remoteItemCompleted、completedAtMs 及 contextCompaction.completed；
 /// 3. 终态轮次中缺失原生 status 的纯展示类消息按终态口径计，消除 Codex latest_turn 与 SSE/history 的状态分裂。
-fn fingerprint_item_completed(item: &Value, turn_terminal: bool) -> bool {
-    let status = lifecycle_status(&item["status"]);
+fn fingerprint_item_completed(item: ItemRef<'_>, turn_terminal: bool) -> bool {
+    let raw = item.as_value();
+    let status = item.status_str();
     if is_active_lifecycle_status(status) {
         return false;
     }
-    if item["remoteItemCompleted"] == true
+    if raw["remoteItemCompleted"] == true
         || is_terminal_lifecycle_status(status)
-        || item["completedAtMs"].is_number()
-        || item["type"] == "goalCompleted"
-        || (item["type"] == "contextCompaction" && item["completed"] == true)
+        || raw["completedAtMs"].is_number()
+        || item.is_type("goalCompleted")
+        || (item.is_type("contextCompaction") && raw["completed"] == true)
     {
         return true;
     }
     turn_terminal
         && matches!(
-            item["type"].as_str(),
+            item.kind(),
             Some(
                 "userMessage"
                     | "agentMessage"
@@ -529,18 +538,15 @@ fn fingerprint_item_completed(item: &Value, turn_terminal: bool) -> bool {
         )
 }
 
-fn is_subagent_fingerprint_item(item: &Value) -> bool {
+fn is_subagent_fingerprint_item(item: ItemRef<'_>) -> bool {
     matches!(
-        item["type"].as_str(),
+        item.kind(),
         Some("collabAgentToolCall" | "subAgentActivity" | "multiAgentAction")
     )
 }
 
-fn is_inline_meta_event_item(item: &Value) -> bool {
-    matches!(
-        item["type"].as_str(),
-        Some("modelChanged" | "modelRerouted")
-    )
+fn is_inline_meta_event_item(item: ItemRef<'_>) -> bool {
+    matches!(item.kind(), Some("modelChanged" | "modelRerouted"))
 }
 
 fn utf16_len(text: Option<&str>) -> usize {
@@ -584,36 +590,38 @@ pub fn build_history_fingerprint(
     latest_turn: Option<&Value>,
     truncatable: bool,
 ) -> Value {
-    let latest_turn_status = latest_turn.and_then(|turn| lifecycle_status(&turn["status"]));
+    let latest_turn_ref = latest_turn.map(TurnRef::new);
+    let latest_turn_status = latest_turn_ref.and_then(TurnRef::status_str);
     let turn_terminal = is_terminal_lifecycle_status(latest_turn_status);
-    let core_items: Vec<&Value> = latest_turn
-        .and_then(|turn| turn["items"].as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter(|item| !is_inline_meta_event_item(item))
+    let core_items: Vec<ItemRef<'_>> = latest_turn_ref
+        .map(|turn| {
+            turn.items()
+                .filter(|item| !is_inline_meta_event_item(*item))
                 .collect()
         })
         .unwrap_or_default();
     let last_item = core_items.last().copied();
     let incomplete_item_count = core_items
         .iter()
-        .filter(|item| !fingerprint_item_completed(item, turn_terminal))
+        .copied()
+        .filter(|item| !fingerprint_item_completed(*item, turn_terminal))
         .count();
     let checkpoint_count = core_items
         .iter()
-        .filter(|item| item["type"] == "contextCompaction")
+        .filter(|item| item.is_type("contextCompaction"))
         .count();
-    let latest_item_content_len = last_item.map_or(0, item_visible_content_len);
+    let latest_item_content_len =
+        last_item.map_or(0, |item| item_visible_content_len(item.as_value()));
     let subagent_states: Vec<Value> = core_items
         .iter()
         .copied()
-        .filter(|item| is_subagent_fingerprint_item(item))
+        .filter(|item| is_subagent_fingerprint_item(*item))
         .map(|item| {
-            let states_obj = item
+            let raw = item.as_value();
+            let states_obj = raw
                 .get("agentsStates")
                 .and_then(Value::as_object)
-                .or_else(|| item.get("agents_states").and_then(Value::as_object));
+                .or_else(|| raw.get("agents_states").and_then(Value::as_object));
             let mut agents: Vec<(&str, &str)> = states_obj
                 .into_iter()
                 .flatten()
@@ -627,10 +635,10 @@ pub fn build_history_fingerprint(
                 .collect();
             agents.sort_unstable();
             json!({
-                "id": item.get("id").cloned().unwrap_or(Value::Null),
-                "status": lifecycle_status(&item["status"]).map(Value::from).unwrap_or(Value::Null),
-                "displayStatus": lifecycle_status(&item["displayStatus"]).map(Value::from).unwrap_or(Value::Null),
-                "agentThreadId": item["agentThreadId"].as_str().map(Value::from).unwrap_or(Value::Null),
+                "id": raw.get("id").cloned().unwrap_or(Value::Null),
+                "status": item.status_str().map(Value::from).unwrap_or(Value::Null),
+                "displayStatus": item.display_status_str().map(Value::from).unwrap_or(Value::Null),
+                "agentThreadId": item.agent_thread_id().map(Value::from).unwrap_or(Value::Null),
                 "agents": agents.into_iter().map(|(k, st)| json!([k, st])).collect::<Vec<_>>(),
             })
         })
@@ -643,9 +651,9 @@ pub fn build_history_fingerprint(
             .unwrap_or(Value::Null),
         "latestTurnStatus": latest_turn_status.map(Value::from).unwrap_or(Value::Null),
         "latestItemCount": core_items.len(),
-        "latestItemId": last_item.and_then(|item| item.get("id")).cloned().unwrap_or(Value::Null),
+        "latestItemId": last_item.and_then(|item| item.as_value().get("id")).cloned().unwrap_or(Value::Null),
         "latestItemStatus": last_item
-            .and_then(|item| lifecycle_status(&item["status"]))
+            .and_then(ItemRef::status_str)
             .map(Value::from)
             .unwrap_or(Value::Null),
         "incompleteItemCount": incomplete_item_count,

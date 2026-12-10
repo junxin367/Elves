@@ -148,10 +148,9 @@ pub(super) fn parse(text: &str, thread: &str, detail: Option<&str>) -> anyhow::R
                 let mut end = payload.clone();
                 // 普通命令的完成事件可能先于调用回执；只保留有界输出到身份确认时。
                 if detail != Some(id) {
-                    end["item"]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("aggregated_output");
+                    if let Some(item) = end["item"].as_object_mut() {
+                        item.remove("aggregated_output");
+                    }
                 } else if let Some(output) = end["item"]["aggregated_output"].as_str() {
                     let (tail, truncated) =
                         crate::background_tasks::bounded_tail(output, OUTPUT_BYTES);
@@ -273,9 +272,11 @@ pub(super) fn parse(text: &str, thread: &str, detail: Option<&str>) -> anyhow::R
     Ok(tasks
         .into_values()
         .map(|mut task| {
-            if detail != task["id"].as_str() {
+            if detail != task["id"].as_str()
+                && let Some(object) = task.as_object_mut()
+            {
                 for key in ["output", "outputKind", "outputTruncated"] {
-                    task.as_object_mut().unwrap().remove(key);
+                    object.remove(key);
                 }
             }
             task
@@ -284,10 +285,7 @@ pub(super) fn parse(text: &str, thread: &str, detail: Option<&str>) -> anyhow::R
 }
 
 pub(super) fn public(mut task: Value) -> Value {
-    if let Some(object) = task.as_object_mut() {
-        object.remove("_processId");
-        object.remove("_turnId");
-    }
+    crate::public_sanitize::strip_object_internal_keys(&mut task, &[]);
     task
 }
 
@@ -482,5 +480,24 @@ mod tests {
         assert_eq!(tasks[0]["status"], "completed");
         assert_eq!(tasks[1]["status"], "unknown");
         assert_eq!(tasks[1]["output"], "second");
+    }
+
+    #[test]
+    fn public_strips_all_internal_receipt_keys() {
+        let cleaned = public(json!({
+            "id": "cmd-1",
+            "status": "running",
+            "_processId": "p-1",
+            "_turnId": "turn-1",
+            "_futureInternal": true
+        }));
+        crate::public_sanitize::assert_no_leaked_internal_keys(
+            &cleaned,
+            crate::public_sanitize::SanitizeProfile::Strict,
+        );
+        assert_eq!(cleaned["id"], "cmd-1");
+        assert!(cleaned.get("_processId").is_none());
+        assert!(cleaned.get("_turnId").is_none());
+        assert!(cleaned.get("_futureInternal").is_none());
     }
 }

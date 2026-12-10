@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::super::{ApiError, now_ms};
 use super::{Antigravity, Conversation, error, local_store};
+use crate::item_ref::{ItemRef, TurnRef};
 
 // ID 最长 18（前缀）+48（父原生 ID）+2（双下划线分隔符）+48（子原生 ID）=116 字符；
 // 实际 AGY 原生 UUID 为 36 字符（总长 92 字符，去前缀后 80 字符），严格满足前端
@@ -830,8 +831,9 @@ fn set_turn_item_status(turns: &mut [Value], item_id: &str, display_status: &str
     }
 }
 
-/// 将内部 `_agySubagentNativeId` 装饰为前端可点击的 `agentThreadId` 并移除内部字段；
+/// 将内部 `_agySubagentNativeId` 装饰为前端可点击的 `agentThreadId` 并移除已消费的 `_agySubagentNativeId`；
 /// 额外核对 `root_parent_native_id`（若重绑后父会话 `id` 与当前 `native_id` 不同，仍禁止自引用）。
+/// 其余内部字段（如 `_agySpawnAccepted`、`_agySpawnCompletedAtMs`）统一由出口 `public_sanitize` 剥离。
 pub(crate) fn decorate_turn_with_native(
     root_parent_thread_id: &str,
     root_parent_native_id: &str,
@@ -847,8 +849,6 @@ pub(crate) fn decorate_turn_with_native(
             .map(str::to_owned);
         if let Some(obj) = item.as_object_mut() {
             obj.remove("_agySubagentNativeId");
-            obj.remove("_agySpawnAccepted");
-            obj.remove("_agySpawnCompletedAtMs");
         }
         if let Some(child) = child_native
             && child != root_parent_native_id
@@ -870,11 +870,9 @@ pub(crate) fn decorate_turn(root_parent_thread_id: &str, turn: &mut Value) {
 /// 判断轮次列表中是否包含需要同步状态的 `collabAgentToolCall` 卡片（普通无子代理会话可零成本跳过）。
 pub(crate) fn turns_have_subagent_cards(turns: &[Value]) -> bool {
     turns.iter().any(|turn| {
-        turn["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|item| item["type"] == "collabAgentToolCall")
+        TurnRef::new(turn)
+            .items()
+            .any(|item| item.is_type("collabAgentToolCall"))
     })
 }
 
@@ -1067,34 +1065,31 @@ fn turn_started_ms(turn: &Value) -> u64 {
 }
 
 fn is_accepted_spawn_card(item: &Value) -> bool {
+    let item_ref = ItemRef::new(item);
     item["_agySpawnAccepted"] == true
         || item["_agySpawnCompletedAtMs"].is_u64()
-        || item["completedAtMs"].is_u64()
+        || item_ref.completed_at_ms().is_some()
 }
 
 fn is_unbound_managed_subagent_card(item: &Value) -> bool {
-    item["type"] == "collabAgentToolCall"
-        && item["source"] == "antigravity"
-        && !matches!(item["status"].as_str(), Some("failed" | "interrupted"))
-        && !matches!(
-            item["displayStatus"].as_str(),
-            Some("failed" | "interrupted")
-        )
+    let item_ref = ItemRef::new(item);
+    item_ref.is_type("collabAgentToolCall")
+        && item_ref.source() == Some("antigravity")
+        && !item_ref.is_failed_or_interrupted()
+        && !matches!(item_ref.display_status(), Some("failed" | "interrupted"))
         && item["_agySubagentNativeId"]
             .as_str()
             .is_none_or(|s| !valid_segment(s))
-        && item["agentThreadId"].as_str().and_then(parse_id).is_none()
+        && item_ref.agent_thread_id().and_then(parse_id).is_none()
 }
 
 /// 判断非继承轮次中是否存在尚未绑定子代理原生 ID 的 `collabAgentToolCall` 卡片。
 pub(crate) fn turns_have_unbound_subagent_cards(turns: &[Value]) -> bool {
     turns.iter().any(|turn| {
         turn["_agyInheritedHistory"] != true
-            && turn["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(is_unbound_managed_subagent_card)
+            && TurnRef::new(turn)
+                .items()
+                .any(|item| is_unbound_managed_subagent_card(item.as_value()))
     })
 }
 
@@ -1108,10 +1103,12 @@ pub(crate) fn turns_have_completed_unbound_subagent_cards(
         if turn["_agyInheritedHistory"] == true {
             return false;
         }
-        let is_active_turn = active_turn_id.is_some_and(|aid| turn["id"].as_str() == Some(aid));
-        turn["items"].as_array().into_iter().flatten().any(|item| {
-            is_unbound_managed_subagent_card(item)
-                && (!is_active_turn || is_accepted_spawn_card(item))
+        let turn_ref = TurnRef::new(turn);
+        let is_active_turn = active_turn_id.is_some_and(|aid| turn_ref.id() == Some(aid));
+        turn_ref.items().any(|item| {
+            let raw = item.as_value();
+            is_unbound_managed_subagent_card(raw)
+                && (!is_active_turn || is_accepted_spawn_card(raw))
         })
     })
 }
@@ -1129,22 +1126,21 @@ pub(crate) fn unbound_subagent_cards_signature(
         if turn["_agyInheritedHistory"] == true {
             continue;
         }
-        let is_active_turn = active_turn_id.is_some_and(|aid| turn["id"].as_str() == Some(aid));
-        for item in turn["items"].as_array().into_iter().flatten() {
-            if !is_unbound_managed_subagent_card(item) {
+        let turn_ref = TurnRef::new(turn);
+        let is_active_turn = active_turn_id.is_some_and(|aid| turn_ref.id() == Some(aid));
+        for item in turn_ref.items() {
+            let raw = item.as_value();
+            if !is_unbound_managed_subagent_card(raw) {
                 continue;
             }
-            if is_active_turn && !is_accepted_spawn_card(item) {
+            if is_active_turn && !is_accepted_spawn_card(raw) {
                 continue;
             }
-            turn["id"].as_str().unwrap_or("").hash(&mut hasher);
-            item["id"].as_str().unwrap_or("").hash(&mut hasher);
-            item["status"].as_str().unwrap_or("").hash(&mut hasher);
-            item["displayStatus"]
-                .as_str()
-                .unwrap_or("")
-                .hash(&mut hasher);
-            is_accepted_spawn_card(item).hash(&mut hasher);
+            turn_ref.id().unwrap_or("").hash(&mut hasher);
+            item.id().unwrap_or("").hash(&mut hasher);
+            item.status().unwrap_or("").hash(&mut hasher);
+            item.display_status().unwrap_or("").hash(&mut hasher);
+            is_accepted_spawn_card(raw).hash(&mut hasher);
         }
     }
     hasher.finish()
@@ -2057,17 +2053,16 @@ pub(super) fn turns_subagent_signature(turns: &[Value]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     turns.len().hash(&mut hasher);
     for turn in turns {
-        let Some(items) = turn["items"].as_array() else {
-            continue;
-        };
+        let turn_ref = TurnRef::new(turn);
         let turn_ts = turn["turnStartedAtMs"]
             .as_u64()
             .or_else(|| turn["createdAt"].as_u64())
             .unwrap_or(0);
-        for item in items {
-            let item_type = item["type"].as_str().unwrap_or("");
-            let tool = item["tool"].as_str().unwrap_or("");
-            let is_subagent_related = item_type == "collabAgentToolCall"
+        for item_ref in turn_ref.items() {
+            let item = item_ref.as_value();
+            let item_type = item_ref.kind().unwrap_or("");
+            let tool = item_ref.tool().unwrap_or("");
+            let is_subagent_related = item_ref.is_type("collabAgentToolCall")
                 || matches!(
                     tool,
                     "invoke_subagent" | "send_message" | "manage_subagents" | "run_workflow"
@@ -2076,32 +2071,19 @@ pub(super) fn turns_subagent_signature(turns: &[Value]) -> u64 {
                 continue;
             }
             turn_ts.hash(&mut hasher);
-            item["id"].as_str().unwrap_or("").hash(&mut hasher);
+            item_ref.id().unwrap_or("").hash(&mut hasher);
             item_type.hash(&mut hasher);
             tool.hash(&mut hasher);
-            item["status"]
-                .as_str()
-                .or_else(|| item["status"]["type"].as_str())
-                .unwrap_or("")
-                .hash(&mut hasher);
-            item["displayStatus"]
-                .as_str()
-                .unwrap_or("")
-                .hash(&mut hasher);
+            item_ref.status_str().unwrap_or("").hash(&mut hasher);
+            item_ref.display_status().unwrap_or("").hash(&mut hasher);
             item["displayName"].as_str().unwrap_or("").hash(&mut hasher);
             item["_agySubagentNativeId"]
                 .as_str()
                 .unwrap_or("")
                 .hash(&mut hasher);
-            item["agentThreadId"]
-                .as_str()
-                .unwrap_or("")
-                .hash(&mut hasher);
-            item["startedAtMs"].as_u64().unwrap_or(0).hash(&mut hasher);
-            item["completedAtMs"]
-                .as_u64()
-                .unwrap_or(0)
-                .hash(&mut hasher);
+            item_ref.agent_thread_id().unwrap_or("").hash(&mut hasher);
+            item_ref.started_at_ms().unwrap_or(0).hash(&mut hasher);
+            item_ref.completed_at_ms().unwrap_or(0).hash(&mut hasher);
             item["result"]["text"]
                 .as_str()
                 .unwrap_or("")

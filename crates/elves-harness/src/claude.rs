@@ -360,17 +360,6 @@ impl Conversation {
     fn displayed_turn(&self, turn: &Value) -> Value {
         let mut value = turn.clone();
         project_claude_message_timestamps(&mut value);
-        if let Some(fields) = value.as_object_mut() {
-            fields.remove("_metricsRequests");
-            fields.remove("_metricsFirstTokenObservedAtMs");
-            fields.remove("_metricsLlmDurationMs");
-            fields.remove("_metricsGenerationRequests");
-            fields.remove("_metricsVersion");
-            // 任务清单的原始调用与跨轮次状态只用于合成 plan，不发给网页。
-            fields.remove("_claudePlanCalls");
-            fields.remove("_claudeTasks");
-            fields.remove("_claudeTaskSeed");
-        }
         if let Some(items) = value["items"].as_array_mut() {
             // 原始控制记录用于轮次归属，不是可见续跑证据；历史读取、共享推送和指纹计算走同一过滤谓词。
             items.retain(is_displayed_claude_item);
@@ -393,6 +382,13 @@ impl Conversation {
                 "type":"agentMessage","text":preview.text,
                 "status":if turn["status"]=="inProgress" {"inProgress"} else {"unknown"},"_nativePreview":true}));
         }
+        // 在完成时间戳、编辑态与流式预览投影后，统一经白名单剥离全部非契约内部 `_` 字段
+        // （含 _metrics*、_claudePlan*、_claudeTasks*、_stopRequested、_nativeEditable、_claudeMessage、
+        // _sdkTaskResult、_claudeAgentId 及 content[*]._nativePath），同时保留前端已依赖的 8 个契约键。
+        crate::public_sanitize::sanitize_public_turn(
+            &mut value,
+            crate::public_sanitize::SanitizeProfile::ClaudeCompat,
+        );
         value
     }
 
@@ -599,7 +595,17 @@ fn background_task_items(status: &Value, now: u64) -> Value {
     )
 }
 
+/// 统一清洗对外暴露的 Claude 审批/提问请求列表，确保原始控制请求体 `_claude` 不通过
+/// `list`、`detail_authorized`、`claude/history/updated` 或 `remote/requestsChanged` 外发。
+fn public_requests(mut requests: Vec<Value>) -> Vec<Value> {
+    for request in &mut requests {
+        crate::public_sanitize::sanitize_public_request(request);
+    }
+    requests
+}
+
 fn apply_claude_waiting_requests(view: &mut Value, requests: Vec<Value>) {
+    let requests = public_requests(requests);
     if !requests.is_empty() {
         let flags = crate::service_history::waiting_active_flags_from_requests(&requests);
         let waiting_status = json!({"type":"waiting","activeFlags":flags});

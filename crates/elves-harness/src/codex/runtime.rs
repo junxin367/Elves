@@ -1206,4 +1206,46 @@ input.on('line', line => {
         assert!(private.handoff_status().await.preserves_execution());
         private.shutdown().await;
     }
+
+    #[test]
+    fn empty_rollout_metadata_failure_classifier_matches_exact_503_shape() {
+        let positive = anyhow::Error::new(crate::ApiError::new(
+            503,
+            "Failed to read session metadata: rollout at /tmp/codex/rollout-1.jsonl is empty  \n",
+        ));
+        assert!(is_empty_rollout_metadata_failure(&positive));
+
+        // outcome_unknown=true 不得视为可安全重试的空 rollout 503。
+        let mut unknown_503 = crate::ApiError::new(
+            503,
+            "Failed to read session metadata: rollout at /tmp/r.jsonl is empty",
+        );
+        unknown_503.outcome_unknown = true;
+        assert!(!is_empty_rollout_metadata_failure(&anyhow::Error::new(
+            unknown_503
+        )));
+
+        // 非 503、缺少关键词或非 ApiError 均返回 false。
+        let wrong_status = anyhow::Error::new(crate::ApiError::new(
+            500,
+            "Failed to read session metadata: rollout at /tmp/r.jsonl is empty",
+        ));
+        assert!(!is_empty_rollout_metadata_failure(&wrong_status));
+
+        let wrong_suffix = anyhow::Error::new(crate::ApiError::new(
+            503,
+            "Failed to read session metadata: rollout at /tmp/r.jsonl is corrupted",
+        ));
+        assert!(!is_empty_rollout_metadata_failure(&wrong_suffix));
+
+        let missing_rollout = anyhow::Error::new(crate::ApiError::new(
+            503,
+            "Failed to read session metadata: file is empty",
+        ));
+        assert!(!is_empty_rollout_metadata_failure(&missing_rollout));
+
+        let plain_err =
+            anyhow::anyhow!("Failed to read session metadata: rollout at /tmp/r.jsonl is empty");
+        assert!(!is_empty_rollout_metadata_failure(&plain_err));
+    }
 }

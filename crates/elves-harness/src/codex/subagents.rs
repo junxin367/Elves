@@ -93,16 +93,8 @@ pub(super) fn missing_thread_read(failure: &anyhow::Error) -> bool {
     failure
         .downcast_ref::<super::super::ApiError>()
         .is_some_and(|error| {
-            let message = error.message.to_lowercase();
             error.status_code() == 409
-                && [
-                    "thread not loaded",
-                    "no rollout found",
-                    "unknown thread",
-                    "thread not found",
-                ]
-                .iter()
-                .any(|pattern| message.contains(pattern))
+                && super::is_missing_or_unloaded_thread_message(&error.message)
         })
 }
 

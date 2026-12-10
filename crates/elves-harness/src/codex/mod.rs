@@ -35,6 +35,20 @@ pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
     let _: store::Data = serde_json::from_value(value.clone())?;
     Ok(())
 }
+
+/// 判断 Codex app-server 返回的错误文案是否表示目标会话未加载、不存在或缺少 rollout 记录。
+/// 统一供 `http_api::execute_read_value`（410 侧边过期诊断）与 `codex/subagents.rs::missing_thread_read`（409 只读缺失）复用。
+pub(crate) fn is_missing_or_unloaded_thread_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "thread not loaded",
+        "no rollout found",
+        "unknown thread",
+        "thread not found",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -3220,5 +3234,40 @@ input.on('line', line => {
         assert_eq!(saved["records"][&side_id]["side"], true);
         controller.harness.enabled.store(false, Ordering::Release);
         controller.harness.release().await;
+    }
+
+    #[test]
+    fn missing_or_unloaded_thread_classifier_covers_all_codex_phrases() {
+        for positive in [
+            "thread not loaded: side-1",
+            "No rollout found for thread id 0195c0c0",
+            "Unknown thread: t-missing",
+            "THREAD NOT FOUND",
+        ] {
+            assert!(
+                is_missing_or_unloaded_thread_message(positive),
+                "应识别为未加载或缺失线程文案: {positive}"
+            );
+            let api_409 = anyhow::Error::new(ApiError::new(409, positive));
+            assert!(subagents::missing_thread_read(&api_409));
+        }
+        for negative in [
+            "permission denied",
+            "connection reset by peer",
+            "rollout is empty",
+            "",
+        ] {
+            assert!(
+                !is_missing_or_unloaded_thread_message(negative),
+                "不应误判为未加载或缺失线程文案: {negative}"
+            );
+            let api_409 = anyhow::Error::new(ApiError::new(409, negative));
+            assert!(!subagents::missing_thread_read(&api_409));
+        }
+        let api_503 = anyhow::Error::new(ApiError::new(503, "thread not loaded: side-1"));
+        assert!(
+            !subagents::missing_thread_read(&api_503),
+            "missing_thread_read 仅对 409 状态码生效"
+        );
     }
 }

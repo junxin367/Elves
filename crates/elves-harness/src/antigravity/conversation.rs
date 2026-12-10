@@ -1089,12 +1089,8 @@ impl Conversation {
             None
         };
         checkpoints::display(&mut value);
-        // 统一剥离全部内部 `_` 前缀运行期/元信息键，避免新增控制字段（如 `_sessionMissing`）遗漏同步导致向前端外泄。
-        if let Some(obj) = value.as_object_mut() {
-            obj.retain(|key, _| !key.starts_with('_'));
-        }
         // 先由子代理装饰消费 `_agySubagentNativeId` 生成可点击的 `agentThreadId`，
-        // 再统一剥离 items 中全部 `_` 前缀内部控制与元数据键（与 `sanitize_emitted_item` / turn 层清理同源）。
+        // 末尾再统一经 `public_sanitize::sanitize_public_turn(..., Strict)` 剥离全部内部 `_` 键。
         subagents::decorate_turn_with_native(&self.id, &self.native_id, &mut value);
         if let Some(items) = value["items"].as_array_mut() {
             let turn_in_progress = turn["status"] == "inProgress";
@@ -1108,12 +1104,9 @@ impl Conversation {
                 }
             }
             for item in items.iter_mut() {
-                if let Some(obj) = item.as_object_mut() {
-                    obj.retain(|key, _| !key.starts_with('_'));
+                if !turn_in_progress && let Some(obj) = item.as_object_mut() {
                     // 非活跃历史轮次防御性剥离待生效引导标记，确保仅运行中轮次的待生效引导固定在底部承接区。
-                    if !turn_in_progress {
-                        obj.remove("pendingSteering");
-                    }
+                    obj.remove("pendingSteering");
                 }
                 if item["type"] == "userMessage" {
                     // 用户要求（2026-12-02 / 2026-12-09）：Antigravity 仅开放最后一条原始用户消息经官方 `/rewind` 编辑，
@@ -1145,6 +1138,12 @@ impl Conversation {
             };
             turn_sync::project_turn_goal_completion(&mut value, None, None, duration_source);
         }
+        // 统一在展示投影出口剥离 turn / items[*] / content[*] 中除 `_meta` 外的全部内部 `_` 字段，
+        // 避免 `_namingPrompt`、`_agyExternalMedia`、`_sessionMissing` 等控制字段外泄。
+        crate::public_sanitize::sanitize_public_turn(
+            &mut value,
+            crate::public_sanitize::SanitizeProfile::Strict,
+        );
         value
     }
 
@@ -1550,7 +1549,10 @@ impl Conversation {
     }
 }
 
-pub(super) fn apply_waiting_requests(view: &mut Value, requests: Vec<Value>) {
+pub(super) fn apply_waiting_requests(view: &mut Value, mut requests: Vec<Value>) {
+    for request in &mut requests {
+        crate::public_sanitize::sanitize_public_request(request);
+    }
     if !requests.is_empty() {
         let flags = crate::service_history::waiting_active_flags_from_requests(&requests);
         let status = json!({ "type": "waiting", "activeFlags": flags });

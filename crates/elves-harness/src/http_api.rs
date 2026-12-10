@@ -1950,11 +1950,8 @@ pub(super) async fn execute_read_value(
                     ApiError::new(503, guidance)
                 })?;
             let result = native_result(raw).map_err(|error| {
-                let error_message = error.message.to_ascii_lowercase();
                 if error.status_code() == 410
-                    || error_message.contains("thread not loaded:")
-                    || error_message.contains("unknown thread:")
-                    || error_message.contains("no rollout found for thread id ")
+                    || crate::codex::is_missing_or_unloaded_thread_message(&error.message)
                 {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "remote_access.side_thread_expiration_detected",

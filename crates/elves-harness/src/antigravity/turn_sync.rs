@@ -1237,12 +1237,13 @@ pub(super) fn reconciled_session_usage(
     transcript_metrics::combine(&usages)
 }
 
-/// 剥离推送给前端的 item 中的全部内部 `_` 前缀控制与元数据键（与 `displayed_turn` 保持一致），
-/// 防止 `_agyExternalMedia`（含 `sourceNativeId`）、`_namingPrompt`、`_quoteTitleSource` 等外泄到前端与 SSE。
+/// 统一经 `public_sanitize::sanitize_public_item(..., Strict)` 剥离推送给前端的 item 中的内部 `_` 前缀键
+/// （覆盖顶层及 `content[*]`，保留协议 `_meta`），防止 `_agyExternalMedia`、`_namingPrompt`、`_quoteTitleSource` 等外泄。
 pub(super) fn sanitize_emitted_item(mut item: Value) -> Value {
-    if let Some(obj) = item.as_object_mut() {
-        obj.retain(|key, _| !key.starts_with('_'));
-    }
+    crate::public_sanitize::sanitize_public_item(
+        &mut item,
+        crate::public_sanitize::SanitizeProfile::Strict,
+    );
     item
 }
 
@@ -1345,5 +1346,59 @@ pub(super) fn sync_turn_question_answers_from_transcript(
                 item["questionAnswers"] = native_answers[match_idx].1.clone();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_and_decorate_emitted_item_strip_agy_internal_keys_and_keep_meta() {
+        let user_item = json!({
+            "id": "u-1",
+            "type": "userMessage",
+            "_namingPrompt": "secret naming prompt",
+            "_agyExternalMedia": [{ "sourceNativeId": "native-1" }],
+            "_quoteTitleSource": "quote source",
+            "_meta": { "source": "acp" },
+            "content": [
+                { "type": "image", "url": "/api/images/1", "_nativePath": "/tmp/a.png" }
+            ]
+        });
+        let cleaned_user = sanitize_emitted_item(user_item);
+        crate::public_sanitize::assert_no_leaked_internal_keys(
+            &cleaned_user,
+            crate::public_sanitize::SanitizeProfile::Strict,
+        );
+        assert!(cleaned_user.get("_namingPrompt").is_none());
+        assert!(cleaned_user.get("_agyExternalMedia").is_none());
+        assert!(cleaned_user.get("_quoteTitleSource").is_none());
+        assert!(cleaned_user["content"][0].get("_nativePath").is_none());
+        assert_eq!(cleaned_user["_meta"]["source"], "acp");
+
+        let subagent_item = json!({
+            "id": "call-1",
+            "type": "collabAgentToolCall",
+            "_agySubagentNativeId": "child-1",
+            "_agySpawnAccepted": true,
+            "_agySpawnCompletedAtMs": 1000,
+            "_acpRawInput": "raw",
+            "_acpRawOutput": "out",
+            "result": { "text": "ok", "_meta": { "version": 1 } }
+        });
+        let decorated = decorate_emitted_item("antigravity-parent-1", "parent-1", subagent_item);
+        crate::public_sanitize::assert_no_leaked_internal_keys(
+            &decorated,
+            crate::public_sanitize::SanitizeProfile::Strict,
+        );
+        assert_eq!(
+            decorated["agentThreadId"],
+            "antigravity-agent-parent-1__child-1"
+        );
+        assert!(decorated.get("_agySubagentNativeId").is_none());
+        assert!(decorated.get("_agySpawnAccepted").is_none());
+        assert!(decorated.get("_agySpawnCompletedAtMs").is_none());
+        assert_eq!(decorated["result"]["_meta"]["version"], 1);
     }
 }

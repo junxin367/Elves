@@ -5182,3 +5182,148 @@ async fn stopped_wsl_skips_claude_discovery_and_sidebar_holders_and_idle_reclaim
     assert!(disc_slot.lock().await.process.is_none());
     assert!(fast_slot.lock().await.process.is_none());
 }
+
+#[tokio::test]
+async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys() {
+    let (_dir, service, mut c) = fixture();
+    let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
+    let _ = service.controller.set(Arc::downgrade(&auth.controller));
+    let mut rx = auth.controller.events.subscribe();
+
+    c.shared = true;
+    let raw_turn = json!({
+        "id": "turn-leak-check",
+        "status": "inProgress",
+        "_nativeUserId": "u-native-1",
+        "_nativeDone": false,
+        "_process": "gen-1",
+        "_nativeEndedWithoutReply": false,
+        "_claudeAutoTurn": false,
+        "_nativeWithdrawn": false,
+        "_nativePreviewBasis": "basis-1",
+        "_meta": { "trace": "ok" },
+        "_metricsRequests": [{ "id": "req-m1" }],
+        "_metricsFirstTokenObservedAtMs": 1000,
+        "_metricsLlmDurationMs": 200,
+        "_metricsGenerationRequests": 1,
+        "_metricsVersion": 2,
+        "_claudePlanCalls": [],
+        "_claudeTasks": [],
+        "_claudeTaskSeed": [],
+        "_stopRequested": false,
+        "_nativeEditable": true,
+        "_claudeMessage": "msg-internal",
+        "items": [
+            {
+                "id": "u-1",
+                "type": "userMessage",
+                "content": [
+                    {
+                        "type": "image",
+                        "url": "/api/images/demo",
+                        "_nativePath": "/home/elves-test/secret.png"
+                    }
+                ]
+            },
+            {
+                "id": "a-1",
+                "type": "agentMessage",
+                "status": "inProgress",
+                "text": "hello",
+                "_nativePreview": true,
+                "_sdkTaskResult": { "raw": true },
+                "_claudeAgentId": "agent-secret"
+            }
+        ]
+    });
+
+    // 1) displayed_turn 必须剥离 6 类内部泄漏字段并保留 8 个前端契约键与 editable 投影。
+    let shown = c.displayed_turn(&raw_turn);
+    crate::public_sanitize::assert_no_leaked_internal_keys(
+        &shown,
+        crate::public_sanitize::SanitizeProfile::ClaudeCompat,
+    );
+    assert_eq!(shown["items"][0]["messageMetadata"]["editable"], true);
+    assert!(shown["items"][0]["content"][0].get("_nativePath").is_none());
+    assert_eq!(shown["items"][1]["_nativePreview"], true);
+    assert!(shown["items"][1].get("_sdkTaskResult").is_none());
+    assert!(shown["items"][1].get("_claudeAgentId").is_none());
+    assert!(shown.get("_nativeEditable").is_none());
+    assert!(shown.get("_stopRequested").is_none());
+    assert!(shown.get("_claudeMessage").is_none());
+
+    // 2) apply_claude_waiting_requests 与 requests_changed 必须剥离 _claude 原始请求体。
+    let raw_req = permission_request(
+        &c.id,
+        "req-1",
+        &json!({
+            "subtype": "can_use_tool",
+            "tool_name": "Write",
+            "input": { "file_path": "/tmp/a.txt", "content": "secret" }
+        }),
+    )
+    .unwrap();
+    assert!(
+        raw_req.get("_claude").is_some(),
+        "内存原始请求仍保留 _claude 供 respond 使用"
+    );
+    let mut view = c.view();
+    apply_claude_waiting_requests(&mut view, vec![raw_req.clone()]);
+    crate::public_sanitize::assert_no_leaked_internal_keys(
+        &view,
+        crate::public_sanitize::SanitizeProfile::ClaudeCompat,
+    );
+    assert!(view["requests"][0].get("_claude").is_none());
+
+    // 3) finish 推送 turn/completed 与 requests_changed 推送 remote/requestsChanged 均无内部键泄漏。
+    c.shared = false;
+    c.turns = vec![raw_turn].into();
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+        .requests
+        .lock()
+        .await
+        .insert(c.id.clone(), BTreeMap::from([("req-1".into(), raw_req)]));
+    service.requests_changed(&c.id).await;
+    service
+        .finish(&c.id, None, false, Some("gen-1"))
+        .await
+        .unwrap();
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let req_ev = events
+        .iter()
+        .find(|ev| {
+            ev["method"] == "remote/requestsChanged"
+                && !ev["params"]["requests"].as_array().unwrap().is_empty()
+        })
+        .expect("应广播含挂起请求的 remote/requestsChanged");
+    crate::public_sanitize::assert_no_leaked_internal_keys(
+        req_ev,
+        crate::public_sanitize::SanitizeProfile::ClaudeCompat,
+    );
+    assert!(req_ev["params"]["requests"][0].get("_claude").is_none());
+
+    let done_ev = events
+        .iter()
+        .find(|ev| ev["method"] == "turn/completed")
+        .expect("finish 应广播 turn/completed");
+    crate::public_sanitize::assert_no_leaked_internal_keys(
+        done_ev,
+        crate::public_sanitize::SanitizeProfile::ClaudeCompat,
+    );
+    assert!(done_ev["params"]["turn"].get("_metricsRequests").is_none());
+    assert!(done_ev["params"]["turn"].get("_stopRequested").is_none());
+    assert!(done_ev["params"]["turn"].get("_claudeMessage").is_none());
+    assert!(
+        done_ev["params"]["turn"]["items"][0]["content"][0]
+            .get("_nativePath")
+            .is_none()
+    );
+}

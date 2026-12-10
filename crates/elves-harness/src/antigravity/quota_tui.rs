@@ -1618,7 +1618,7 @@ impl Terminal {
         let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
         let text = String::from_utf8_lossy(&output);
         ensure!(
-            !text.contains("Statusline Error") && !text.contains("Statusline error:"),
+            !super::rewind_tui::is_statusline_error_output(&text),
             "AGY 官方 statusLine 回调执行失败，无法读取额度"
         );
         if self.ready {

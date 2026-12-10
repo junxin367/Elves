@@ -2981,7 +2981,7 @@ impl HarnessController {
             });
         }
         self.attach_event_images(&mut event);
-        event["_runtimeSource"] = json!(source);
+        // OPT-007 WP-A：核实 `_runtimeSource` 在生产区无任何读点，停止写入广播事件与 Journal 回放缓存。
         self.publish_event(event);
     }
 
@@ -2994,10 +2994,7 @@ impl HarnessController {
             return json!({"method":"remote/heartbeat","channelEpoch":event["channelEpoch"],
                 "channelSequence":event["channelSequence"]});
         }
-        if let Some(object) = event.as_object_mut() {
-            object.remove("_runtimeSource");
-            object.remove("_targetDevice");
-        }
+        crate::public_sanitize::sanitize_public_frame(&mut event);
         event
     }
 

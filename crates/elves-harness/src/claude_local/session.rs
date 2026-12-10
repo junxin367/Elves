@@ -31,6 +31,36 @@ use super::{
     is_reparse_or_symlink, is_valid_local_cwd, normalized_path_key, open_shared_read, strip_ansi,
 };
 
+/// Claude CLI 系统提示中的 Goal 纯文本状态通知（上游无结构化枚举，收敛到单一纯函数分类）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaudeGoalNotice {
+    Paused,
+    StillActive,
+    ClearedAfterError,
+}
+
+impl ClaudeGoalNotice {
+    fn next_goal_status(self) -> Option<&'static str> {
+        match self {
+            Self::Paused => Some("blocked"),
+            Self::StillActive => Some("active"),
+            Self::ClearedAfterError => None,
+        }
+    }
+}
+
+fn parse_claude_goal_notice(text: &str) -> Option<ClaudeGoalNotice> {
+    if text.starts_with("Goal paused") {
+        Some(ClaudeGoalNotice::Paused)
+    } else if text.starts_with("Goal still active") {
+        Some(ClaudeGoalNotice::StillActive)
+    } else if text.starts_with("Goal cleared after an unrecoverable error") {
+        Some(ClaudeGoalNotice::ClearedAfterError)
+    } else {
+        None
+    }
+}
+
 fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -991,17 +1021,11 @@ impl NativeSession {
             && row.get("subtype").and_then(Value::as_str) == Some("informational")
         {
             if let Some(text) = row.get("content").and_then(Value::as_str)
-                && (text.starts_with("Goal paused")
-                    || text.starts_with("Goal still active")
-                    || text.starts_with("Goal cleared after an unrecoverable error"))
+                && let Some(notice) = parse_claude_goal_notice(text)
             {
                 self.goal_notice = truncate_chars(text, 2000);
-                if let Some(g) = self.goal.as_mut() {
-                    if text.starts_with("Goal paused") {
-                        g.insert("status".to_owned(), json!("blocked"));
-                    } else if text.starts_with("Goal still active") {
-                        g.insert("status".to_owned(), json!("active"));
-                    }
+                if let (Some(g), Some(status)) = (self.goal.as_mut(), notice.next_goal_status()) {
+                    g.insert("status".to_owned(), json!(status));
                 }
             }
         } else if kind == Some("system")
@@ -1921,7 +1945,7 @@ impl NativeSession {
                         break;
                     }
                     self.log_offset = position + read as u64;
-                    let Ok(mut row) = serde_json::from_slice::<Value>(&line_buf) else {
+                    let Ok(row) = serde_json::from_slice::<Value>(&line_buf) else {
                         self.compact_history_model = None;
                         continue;
                     };
@@ -2009,29 +2033,21 @@ impl NativeSession {
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                     };
-                    if let Some(ref c_str) = text_content
+                    let (local_command, local_output) = if let Some(ref c_str) = text_content
                         && (c_str.contains("<command-name>") || c_str.contains("<local-command-"))
                     {
                         let recent_start = self.all_messages.len().saturating_sub(8);
                         let parent = self.all_messages[recent_start..].iter().rev().find(|m| {
                             m.get("uuid").and_then(Value::as_str) == parent_uuid.as_deref()
                         });
-                        if let Some(lc) = native_local_command(&row, parent) {
-                            row.as_object_mut()
-                                .unwrap()
-                                .insert("nativeLocalCommand".to_owned(), lc);
-                        }
-                        if let Some(lo) = native_local_output(&row, parent) {
-                            row.as_object_mut()
-                                .unwrap()
-                                .insert("nativeLocalOutput".to_owned(), lo);
-                        }
-                    }
-                    if let Some(notice) = native_system_notice(&row) {
-                        row.as_object_mut()
-                            .unwrap()
-                            .insert("nativeSystemNotice".to_owned(), notice);
-                    }
+                        (
+                            native_local_command(&row, parent),
+                            native_local_output(&row, parent),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    let system_notice = native_system_notice(&row);
                     if row.get("type").and_then(Value::as_str) == Some("system")
                         && row.get("subtype").and_then(Value::as_str) == Some("scheduled_task_fire")
                     {
@@ -2044,32 +2060,38 @@ impl NativeSession {
                             .insert(uuid.clone(), truncate_chars(content_s, 200));
                     }
                     let notification = native_agent_notification(&row);
-                    if let Some(ref notif) = notification {
-                        row.as_object_mut()
-                            .unwrap()
-                            .insert("nativeAgentNotification".to_owned(), notif.clone());
-                    }
                     let task_notification =
                         native_task_notification(&row).or_else(|| self.scheduled_prompt(&row));
+                    let tool_interruption =
+                        native_tool_interruption(&row, &self.all_messages, Some(&self.row_links));
+                    let sdk_interruption =
+                        native_sdk_interruption(&row, &self.all_messages, Some(&self.row_links));
+                    // 批量操作 `serde_json::Map<String, Value>` 再重新包装为 `Value::Object`，消除重复 `as_object_mut().unwrap()`。
+                    let Value::Object(mut row_map) = row else {
+                        continue;
+                    };
+                    if let Some(lc) = local_command {
+                        row_map.insert("nativeLocalCommand".to_owned(), lc);
+                    }
+                    if let Some(lo) = local_output {
+                        row_map.insert("nativeLocalOutput".to_owned(), lo);
+                    }
+                    if let Some(notice) = system_notice {
+                        row_map.insert("nativeSystemNotice".to_owned(), notice);
+                    }
+                    if let Some(ref notif) = notification {
+                        row_map.insert("nativeAgentNotification".to_owned(), notif.clone());
+                    }
                     if let Some(ref tn) = task_notification {
-                        row.as_object_mut()
-                            .unwrap()
-                            .insert("nativeTaskNotification".to_owned(), tn.clone());
+                        row_map.insert("nativeTaskNotification".to_owned(), tn.clone());
                     }
-                    if let Some(inter) =
-                        native_tool_interruption(&row, &self.all_messages, Some(&self.row_links))
-                    {
-                        row.as_object_mut()
-                            .unwrap()
-                            .insert("nativeToolInterruption".to_owned(), inter);
+                    if let Some(inter) = tool_interruption {
+                        row_map.insert("nativeToolInterruption".to_owned(), inter);
                     }
-                    if let Some(sdk_inter) =
-                        native_sdk_interruption(&row, &self.all_messages, Some(&self.row_links))
-                    {
-                        row.as_object_mut()
-                            .unwrap()
-                            .insert("nativeSdkInterruption".to_owned(), sdk_inter);
+                    if let Some(sdk_inter) = sdk_interruption {
+                        row_map.insert("nativeSdkInterruption".to_owned(), sdk_inter);
                     }
+                    let mut row = Value::Object(row_map);
                     let native_editable =
                         row.get("type").and_then(Value::as_str) == Some("user") && real_user(&row);
                     if row.get("type").and_then(Value::as_str) == Some("attachment") {
@@ -2091,9 +2113,11 @@ impl NativeSession {
                                     slim.insert(k.to_owned(), v.clone());
                                 }
                             }
-                            row.as_object_mut()
-                                .unwrap()
-                                .insert("attachment".to_owned(), Value::Object(slim));
+                            let Value::Object(mut row_map) = row else {
+                                continue;
+                            };
+                            row_map.insert("attachment".to_owned(), Value::Object(slim));
+                            row = Value::Object(row_map);
                         } else if let Some(prompt_val) = absorbed {
                             let mut slim = Map::new();
                             for k in ["type", "source_uuid", "delivery_id"] {
@@ -2101,13 +2125,16 @@ impl NativeSession {
                                     slim.insert(k.to_owned(), v.clone());
                                 }
                             }
-                            let obj = row.as_object_mut().unwrap();
-                            obj.insert("type".to_owned(), json!("user"));
-                            obj.insert(
+                            let Value::Object(mut row_map) = row else {
+                                continue;
+                            };
+                            row_map.insert("type".to_owned(), json!("user"));
+                            row_map.insert(
                                 "message".to_owned(),
                                 json!({"role": "user", "content": prompt_val}),
                             );
-                            obj.insert("attachment".to_owned(), Value::Object(slim));
+                            row_map.insert("attachment".to_owned(), Value::Object(slim));
+                            row = Value::Object(row_map);
                         } else {
                             let image = att.get("content").and_then(Value::as_object);
                             if att.get("type").and_then(Value::as_str) != Some("file")
@@ -2167,43 +2194,35 @@ impl NativeSession {
                         continue;
                     }
 
-                    if let Some(ctrl) = native_control_command(&row) {
-                        row.as_object_mut()
-                            .unwrap()
-                            .insert("nativeControlCommand".to_owned(), ctrl);
-                    } else if kind.as_deref() == Some("user")
+                    let ctrl_cmd = native_control_command(&row);
+                    let ctrl_output = if ctrl_cmd.is_none()
+                        && kind.as_deref() == Some("user")
                         && let Some(c_str) = row
                             .get("message")
                             .and_then(|m| m.get("content"))
                             .and_then(Value::as_str)
                         && match_local_output_xml(c_str).is_some_and(|(s, _)| s == "stdout")
                     {
-                        let parent_ctrl = self.all_messages.iter().rev().find_map(|m| {
+                        self.all_messages.iter().rev().find_map(|m| {
                             if m.get("uuid").and_then(Value::as_str) == parent_uuid.as_deref() {
                                 m.get("nativeControlCommand").cloned()
                             } else {
                                 None
                             }
-                        });
-                        if let Some(pc) = parent_ctrl {
-                            row.as_object_mut()
-                                .unwrap()
-                                .insert("nativeControlOutput".to_owned(), pc);
-                        }
-                    }
-
-                    if let Some(setting) = native_setting_command(&row) {
-                        row.as_object_mut()
-                            .unwrap()
-                            .insert("nativeSettingCommand".to_owned(), setting);
-                    } else if native_setting_source(&row)
+                        })
+                    } else {
+                        None
+                    };
+                    let setting_cmd = native_setting_command(&row);
+                    let setting_output = if setting_cmd.is_none()
+                        && native_setting_source(&row)
                         && let Some(c_str) = row
                             .get("message")
                             .and_then(|m| m.get("content"))
                             .and_then(Value::as_str)
                         && match_local_output_xml(c_str).is_some_and(|(s, _)| s == "stdout")
                     {
-                        let parent_setting = self.all_messages.iter().rev().find_map(|m| {
+                        self.all_messages.iter().rev().find_map(|m| {
                             if m.get("uuid").and_then(Value::as_str) == parent_uuid.as_deref()
                                 && let Some(sc) =
                                     m.get("nativeSettingCommand").and_then(Value::as_object)
@@ -2215,34 +2234,48 @@ impl NativeSession {
                             } else {
                                 None
                             }
-                        });
-                        if let Some(ps) = parent_setting {
-                            row.as_object_mut()
-                                .unwrap()
-                                .insert("nativeSettingOutput".to_owned(), ps);
-                        }
+                        })
+                    } else {
+                        None
+                    };
+                    let Value::Object(mut row_map) = row else {
+                        continue;
+                    };
+                    if let Some(ctrl) = ctrl_cmd {
+                        row_map.insert("nativeControlCommand".to_owned(), ctrl);
                     }
+                    if let Some(pc) = ctrl_output {
+                        row_map.insert("nativeControlOutput".to_owned(), pc);
+                    }
+                    if let Some(setting) = setting_cmd {
+                        row_map.insert("nativeSettingCommand".to_owned(), setting);
+                    }
+                    if let Some(ps) = setting_output {
+                        row_map.insert("nativeSettingOutput".to_owned(), ps);
+                    }
+                    let row = Value::Object(row_map);
 
                     self.observe_setting_record(&row);
-                    if let Some(skill) = native_skill_command(&row) {
-                        row.as_object_mut()
-                            .unwrap()
-                            .insert("nativeSkillCommand".to_owned(), skill);
-                    }
+                    let skill_cmd = native_skill_command(&row);
                     if kind.as_deref() == Some("user")
                         && (native_turn_start(&row) || notification.is_some())
                     {
                         self.reply_owners.insert(uuid.clone(), uuid.clone());
                     }
                     self.seen.insert(uuid.clone());
-                    let is_ctrl_cmd = row.get("nativeControlCommand").is_some();
-                    row.as_object_mut().unwrap().insert(
+                    let Value::Object(mut row_map) = row else {
+                        continue;
+                    };
+                    if let Some(skill) = skill_cmd {
+                        row_map.insert("nativeSkillCommand".to_owned(), skill);
+                    }
+                    let is_ctrl_cmd = row_map.contains_key("nativeControlCommand");
+                    row_map.insert(
                         "nativeEditable".to_owned(),
                         Value::Bool(native_editable && !is_ctrl_cmd),
                     );
-                    row.as_object_mut()
-                        .unwrap()
-                        .insert("nativeOffset".to_owned(), json!(position));
+                    row_map.insert("nativeOffset".to_owned(), json!(position));
+                    let row = Value::Object(row_map);
                     // 在 slim 裁剪丢弃顶层 content/entrypoint 前预计算完整命令输入键（覆盖新格式 system/local_command 与超长参数）。
                     if let Some(cmd_key) = native_command_input_key(&row)
                         && !cmd_key.is_empty()
@@ -2584,4 +2617,33 @@ impl NativeSession {
 pub(super) enum RewindError {
     Native(NativeError),
     Unknown(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_claude_goal_notice_maps_all_three_native_states_and_rejects_unrelated_text() {
+        let paused = parse_claude_goal_notice("Goal paused: waiting for user confirmation")
+            .expect("应识别 Goal paused");
+        assert_eq!(paused, ClaudeGoalNotice::Paused);
+        assert_eq!(paused.next_goal_status(), Some("blocked"));
+
+        let active = parse_claude_goal_notice("Goal still active (iteration 3)")
+            .expect("应识别 Goal still active");
+        assert_eq!(active, ClaudeGoalNotice::StillActive);
+        assert_eq!(active.next_goal_status(), Some("active"));
+
+        let cleared = parse_claude_goal_notice(
+            "Goal cleared after an unrecoverable error: permission denied",
+        )
+        .expect("应识别 Goal cleared after an unrecoverable error");
+        assert_eq!(cleared, ClaudeGoalNotice::ClearedAfterError);
+        assert_eq!(cleared.next_goal_status(), None);
+
+        assert_eq!(parse_claude_goal_notice("Goal completed"), None);
+        assert_eq!(parse_claude_goal_notice("Normal system notice"), None);
+        assert_eq!(parse_claude_goal_notice(""), None);
+    }
 }

@@ -567,22 +567,10 @@ impl Antigravity {
                 (confirmation, crate::send_timing::current()),
             );
             let mut emitted_turn = turn.clone();
-            emitted_turn
-                .as_object_mut()
-                .unwrap()
-                .remove("_pendingUserItem");
-            emitted_turn
-                .as_object_mut()
-                .unwrap()
-                .remove("_pendingPrompts");
-            emitted_turn
-                .as_object_mut()
-                .unwrap()
-                .remove("_generationTiming");
-            emitted_turn
-                .as_object_mut()
-                .unwrap()
-                .remove("_sideBoundaryInjected");
+            crate::public_sanitize::sanitize_public_turn(
+                &mut emitted_turn,
+                crate::public_sanitize::SanitizeProfile::Strict,
+            );
             // 在释放 saved 写锁前同步发布快照与 turn/started，杜绝与前序 settle_passive_active 或后续通知乱序。
             saved.publish_now();
             self.publish(json!({
@@ -992,7 +980,9 @@ impl Antigravity {
                 obj.remove("_sideBoundarySteeringId");
             }
             // 回执观察期结束后才返回原生拒绝，也要让同一条消息的只读查询结案。已经有接受证据或仅断线均不能据此判拒绝。
-            if let Some(pending) = turn.as_object_mut().unwrap().remove("_pendingUserItem")
+            if let Some(pending) = turn
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_pendingUserItem"))
                 && turn["_promptError"]["source"] == "antigravity"
                 && pending["clientId"].is_string()
             {
@@ -1190,7 +1180,7 @@ impl Antigravity {
                     "params": {
                         "threadId": thread_id,
                         "turnId": turn_id,
-                        "item": removed,
+                        "item": sanitize_emitted_item(removed),
                     }
                 }));
             }

@@ -247,6 +247,16 @@ impl Claude {
             }
         }
         decorate_turns(&parent, &mut turns);
+        for turn in &mut turns {
+            // 与主会话 displayed_turn 保持一致的可见条目过滤与白名单剥离，防止子代理历史外泄内部字段。
+            if let Some(items) = turn["items"].as_array_mut() {
+                items.retain(crate::claude::is_displayed_claude_item);
+            }
+            crate::public_sanitize::sanitize_public_turn(
+                turn,
+                crate::public_sanitize::SanitizeProfile::ClaudeCompat,
+            );
+        }
         // 与主会话一致支持按 turnId 返回 scope="items"，使子代理正文内失效图片可单轮重试恢复。
         if !payload["turnId"].is_null() {
             let turn_id = payload["turnId"]
@@ -398,5 +408,44 @@ mod tests {
         assert_eq!(turns[1]["turnCompletedAtMs"], 2300);
         assert_eq!(turns[0]["status"], "completed");
         assert_eq!(turns[1]["status"], "completed");
+    }
+
+    #[test]
+    fn subagent_history_sanitization_strips_internal_fields_and_keeps_agent_thread_id() {
+        let parent = "claude-00000000-0000-4000-8000-000000000001";
+        let frame = json!({"subagentReadOnly":true,"native_status":{"tempo":"idle"},"clients":{},"messages":[
+            {"type":"user","uuid":"u1","timestampMs":1000,"nativeEditable":true,"message":{"content":[
+                {"type":"text","text":"查看图片"},
+                {"type":"image","url":"/api/images/demo","_nativePath":"/home/user/secret.png"}
+            ]}},
+            {"type":"assistant","uuid":"a1","timestampMs":1200,"message":{"id":"m1","content":[
+                {"type":"tool_use","id":"tool-agent","name":"Agent","input":{"description":"子任务"}}
+            ]}},
+            {"type":"user","uuid":"r1","nativeAgentResult":{"agentId":"sub_1","status":"completed"},
+             "message":{"content":[{"type":"tool_result","tool_use_id":"tool-agent","content":"done"}]}}
+        ]});
+        let mut turns = project_shared_history(&frame, "subagent");
+        decorate_turns(parent, &mut turns);
+        for turn in &mut turns {
+            if let Some(items) = turn["items"].as_array_mut() {
+                items.retain(crate::claude::is_displayed_claude_item);
+            }
+            crate::public_sanitize::sanitize_public_turn(
+                turn,
+                crate::public_sanitize::SanitizeProfile::ClaudeCompat,
+            );
+        }
+        crate::public_sanitize::assert_no_leaked_internal_keys(
+            &json!({"data": turns}),
+            crate::public_sanitize::SanitizeProfile::ClaudeCompat,
+        );
+        let agent_item = turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "tool-agent")
+            .unwrap();
+        assert_eq!(agent_item["agentThreadId"], id(parent, "sub_1"));
+        assert!(agent_item.get("_claudeAgentId").is_none());
     }
 }

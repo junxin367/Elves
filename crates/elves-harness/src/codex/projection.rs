@@ -365,8 +365,7 @@ impl Projection {
             .filter(|r| r["params"]["threadId"] == thread_id)
             .cloned()
             .map(|mut request| {
-                request.as_object_mut().unwrap().remove("_generation");
-                request.as_object_mut().unwrap().remove("_generationIndex");
+                crate::public_sanitize::sanitize_public_request(&mut request);
                 request
             })
             .collect()
@@ -1254,13 +1253,7 @@ impl Projection {
                                 self.pending_goal_completions
                                     .insert(id.clone(), (turn_id.clone(), item.clone()));
                                 // 先发原 `thread/goal/updated` 收起顶部目标条，再发 `item/completed(goalCompleted)` 渲染正文完成事件行。
-                                frame.as_object_mut().unwrap().remove("_generation");
-                                frame.as_object_mut().unwrap().remove("_generationIndex");
-                                frame
-                                    .as_object_mut()
-                                    .unwrap()
-                                    .remove("_generationObservedAtMs");
-                                frame.as_object_mut().unwrap().remove("_queueRecoveryCheck");
+                                crate::public_sanitize::sanitize_public_frame(&mut frame);
                                 self.push(frame);
                                 self.push(json!({
                                     "method": "item/completed",
@@ -1294,13 +1287,7 @@ impl Projection {
             }
             _ => {}
         }
-        frame.as_object_mut().unwrap().remove("_generation");
-        frame.as_object_mut().unwrap().remove("_generationIndex");
-        frame
-            .as_object_mut()
-            .unwrap()
-            .remove("_generationObservedAtMs");
-        frame.as_object_mut().unwrap().remove("_queueRecoveryCheck");
+        crate::public_sanitize::sanitize_public_frame(&mut frame);
         self.push(frame);
     }
 
@@ -2049,13 +2036,8 @@ fn turn_outcome_kind(turn: &Value) -> &'static str {
     if turn["error"].is_null() && status != "failed" {
         return "completed";
     }
-    let error = turn["error"].to_string().to_ascii_lowercase();
-    if error_status_code(&turn["error"]) == Some(429)
-        || error.contains("rate limit")
-        || error.contains("ratelimit")
-        || error.contains("too many requests")
-        || error.contains("quota")
-    {
+    // 统一复用 service_history 限流分类器，避免把 insufficient_quota / disk quota 误判为 rateLimit。
+    if crate::service_history::is_rate_limit_error(&turn["error"]) {
         "rateLimit"
     } else {
         "failed"
@@ -3321,5 +3303,80 @@ mod tests {
                 .as_u64()
                 .is_some()
         );
+        crate::public_sanitize::assert_no_leaked_internal_keys(
+            tool_ev,
+            crate::public_sanitize::SanitizeProfile::Strict,
+        );
+    }
+
+    #[test]
+    fn turn_outcome_kind_reuses_rate_limit_classifier_without_misclassifying_quota_errors() {
+        assert_eq!(
+            turn_outcome_kind(&json!({ "status": "completed", "error": null })),
+            "completed"
+        );
+        // 计费余额不足与磁盘配额错误不得误标为限流 rateLimit。
+        for non_rate_limit in [
+            json!({ "status": "failed", "error": { "statusCode": 429, "message": "You exceeded your current quota (insufficient_quota)" } }),
+            json!({ "status": "failed", "error": { "message": "write failed: disk quota exceeded" } }),
+            json!({ "status": "failed", "error": { "message": "Your credit balance is too low" } }),
+            json!({ "status": "failed", "error": { "code": "billing_not_active", "message": "quota disabled" } }),
+            json!({ "status": "failed", "error": { "statusCode": 401, "message": "rate limit header invalid" } }),
+        ] {
+            assert_eq!(
+                turn_outcome_kind(&non_rate_limit),
+                "failed",
+                "不应误判为 rateLimit: {non_rate_limit}"
+            );
+        }
+        // 真实 429 与上游限流文案应判为 rateLimit。
+        for rate_limited in [
+            json!({ "status": "failed", "error": { "statusCode": 429, "message": "Too many requests" } }),
+            json!({
+                "status": "failed",
+                "error": {
+                    "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": 429 } },
+                    "message": "connection failed"
+                }
+            }),
+            json!({ "status": "failed", "error": { "message": "RESOURCE_EXHAUSTED: please retry later" } }),
+            json!({ "status": "failed", "error": { "message": "Rate limit exceeded" } }),
+        ] {
+            assert_eq!(
+                turn_outcome_kind(&rate_limited),
+                "rateLimit",
+                "真实限流应判为 rateLimit: {rate_limited}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_requests_and_emitted_frames_do_not_leak_internal_keys() {
+        let mut projection = Projection::default();
+        projection.ingest(json!({
+            "method": "harness/connected",
+            "_generation": "g1",
+            "_generationIndex": 1
+        }));
+        projection.ingest(json!({
+            "id": "req-sanitize-1",
+            "method": "item/commandExecution/requestApproval",
+            "_generation": "g1",
+            "_generationIndex": 1,
+            "_queueRecoveryCheck": true,
+            "params": { "threadId": "t-1", "command": "cargo check" }
+        }));
+        let requests = projection.requests_for("t-1");
+        assert_eq!(requests.len(), 1);
+        crate::public_sanitize::assert_no_leaked_internal_keys(
+            &json!({ "requests": requests }),
+            crate::public_sanitize::SanitizeProfile::Strict,
+        );
+        for (_, ev) in &projection.events {
+            crate::public_sanitize::assert_no_leaked_internal_keys(
+                ev,
+                crate::public_sanitize::SanitizeProfile::Strict,
+            );
+        }
     }
 }

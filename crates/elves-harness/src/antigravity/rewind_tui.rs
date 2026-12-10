@@ -585,6 +585,12 @@ fn native_windows_sink_command_for_with_short(
     })
 }
 
+/// 判断 AGY 后台 TUI 输出中是否包含官方 `statusLine` 回调执行失败提示。
+/// 由 `rewind_tui` 与 `quota_tui` 统一复用，防止两处状态栏错误判定口径分叉。
+pub(super) fn is_statusline_error_output(text: &str) -> bool {
+    text.contains("Statusline Error") || text.contains("Statusline error:")
+}
+
 /// 原生无窗口 Antigravity `statusLine` 回调入口（`elves.exe --agy-statusline-sink rewind|quota`）：
 /// 替代每次冷启 `powershell.exe -EncodedCommand`（单次 ~300–800ms），纯同步读写 stdin/文件系统后立即退出（~5–15ms）。
 pub fn run_agy_statusline_sink(mode: &str) -> anyhow::Result<()> {
@@ -1147,7 +1153,7 @@ impl RewindTerminal {
         if check_statusline_error {
             let plain = self.plain_output();
             ensure!(
-                !plain.contains("Statusline Error") && !plain.contains("Statusline error:"),
+                !is_statusline_error_output(&plain),
                 "AGY 官方 statusLine 回调执行失败，无法确认 /rewind 状态"
             );
         }
@@ -1741,8 +1747,7 @@ impl RewindTerminal {
                     "plainFlags".into(),
                     json!({
                         "recentPlainBytes": plain_before_esc.len(),
-                        "hasStatuslineError": plain_before_esc.contains("Statusline Error")
-                            || plain_before_esc.contains("Statusline error:"),
+                        "hasStatuslineError": is_statusline_error_output(&plain_before_esc),
                         "hasTrustPrompt": is_workspace_trust_prompt(&plain_before_esc),
                         "hasNoRewindable": is_no_rewindable_messages(&plain_before_esc),
                     }),
@@ -3326,5 +3331,18 @@ Keyboard: ↑/↓ Navigate  enter Select  esc Cancel";
         // 7. 正常打开的 /rewind 面板不得误判为已关闭
         let opened_insp = Candidate::inspect(older_panel);
         assert!(!picker::is_picker_closed_to_prompt(&opened_insp.diag));
+    }
+
+    #[test]
+    fn statusline_error_output_classifier_matches_positive_and_rejects_normal_text() {
+        assert!(is_statusline_error_output("Statusline Error: exit code 1"));
+        assert!(is_statusline_error_output(
+            "prefix\nStatusline error: command timed out\n"
+        ));
+        assert!(!is_statusline_error_output("elves-rewind ready"));
+        assert!(!is_statusline_error_output(
+            "statusline error lowercase only"
+        ));
+        assert!(!is_statusline_error_output(""));
     }
 }

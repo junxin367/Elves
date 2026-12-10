@@ -757,19 +757,25 @@ async fn claude_wsl_api_end_to_end() {
             "prompt":"请只使用 Write 工具在当前项目目录创建 approval.txt，内容严格为 ELVES_APPROVAL_OK，不运行其他工具，完成后简短回复。"}))
         .await.unwrap();
     let request = pending(&controller, &id, "item/commandExecution/requestApproval").await;
-    assert_eq!(request["_claude"]["tool_name"], "Write");
+    // OPT-007 WP-A：对外公开请求必须剥离原始控制请求体 `_claude`，断言改为校验公开命令字段。
     assert!(
-        request["_claude"]["input"]["file_path"]
-            .as_str()
-            .unwrap()
-            .ends_with("/approval.txt")
+        request.get("_claude").is_none(),
+        "公开审批请求不得泄露内部 _claude 字段: {request}"
     );
-    assert_eq!(
-        request["_claude"]["input"]["content"]
-            .as_str()
-            .unwrap()
-            .trim(),
-        "ELVES_APPROVAL_OK"
+    let command = request["params"]["command"]
+        .as_str()
+        .expect("公开审批请求应包含 params.command");
+    assert!(
+        command.contains("Write"),
+        "命令应含 Write 工具名: {command}"
+    );
+    assert!(
+        command.contains("/approval.txt"),
+        "命令应含目标文件路径: {command}"
+    );
+    assert!(
+        command.contains("ELVES_APPROVAL_OK"),
+        "命令应含写入内容: {command}"
     );
     let approved = controller
         .execute(
