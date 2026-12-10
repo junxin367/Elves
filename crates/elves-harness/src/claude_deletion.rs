@@ -19,7 +19,7 @@ impl Claude {
             let sid = c.native_id.clone();
             tokio::task::spawn_blocking(move || permanent::claude::prepare(&sid))
                 .await
-                .map_err(|e| error(503, &format!("无法准备原生会话删除，本次未删除：{e}")))?
+                .map_err(|e| error(503, &format!("无法准备原生会话删除，本次未删除：{e:#}")))?
         } else {
             permanent::wsl(
                 &c.config.distribution,
@@ -27,7 +27,7 @@ impl Claude {
                 json!({"backend":"claude","action":"prepare","nativeId":c.native_id}),
             )
             .await
-            .map_err(|e| error(503, &format!("无法准备原生会话删除，本次未删除：{e}")))?
+            .map_err(|e| error(503, &format!("无法准备原生会话删除，本次未删除：{e:#}")))?
         };
         permanent::checked(reply)
     }
@@ -82,7 +82,7 @@ impl Claude {
             let result = self
                 .shutdown_process(&process)
                 .await
-                .map_err(|e| error(503, &format!("无法确认 Claude 已释放，本次未删除：{e}")))?;
+                .map_err(|e| error(503, &format!("无法确认 Claude 已释放，本次未删除：{e:#}")))?;
             if result["stopped"] != true {
                 return Err(error(409, "Claude 仍有执行或后台任务，本次未删除"));
             }
@@ -164,7 +164,7 @@ impl permanent::Backend for Claude {
             let plan = record.plan.clone();
             tokio::task::spawn_blocking(move || permanent::claude::verify(&plan))
                 .await
-                .map_err(|e| permanent::unknown(format!("无法核对原生删除状态：{e}")))
+                .map_err(|e| permanent::unknown(format!("无法核对原生删除状态：{e:#}")))
         } else {
             permanent::wsl(
                 &config.distribution,

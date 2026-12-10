@@ -14,7 +14,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1682,25 +1681,12 @@ fn clear_local_stale_override(
 WSL 单一 Python 传输层（覆盖 WSL Claude 与 WSL Antigravity）
 ============================================================================ */
 
-/// Windows `CreateProcess` 命令行存在 32,767 字符上限，而 `wsl_skill_store.py` 体积已超过该阈值：
-/// 通过极短 `-c` 引导代码从 `stdin` 首行读取 Base64 脚本并执行，后续字节仍由脚本 `main()` 原样作为 JSON 请求体读取，
-/// 既彻底规避 WinError 206，又保证写操作的整包 `guarded_write` 授权原子性。
-const WSL_SKILL_STORE_BOOTSTRAP: &str = "import base64,sys;exec(compile(base64.b64decode(sys.stdin.buffer.readline()).decode('utf-8'),'wsl_skill_store.py','exec'),{'__name__':'__main__'})";
-
-fn build_wsl_skill_stdin_payload(req_json: &[u8]) -> Vec<u8> {
-    static ENCODED_SCRIPT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    let header = ENCODED_SCRIPT.get_or_init(|| {
-        let mut encoded = base64::engine::general_purpose::STANDARD
-            .encode(include_str!("wsl_skill_store.py").as_bytes())
-            .into_bytes();
-        encoded.push(b'\n');
-        encoded
-    });
-    let mut out = Vec::with_capacity(header.len() + req_json.len());
-    out.extend_from_slice(header);
-    out.extend_from_slice(req_json);
-    out
-}
+/// Windows `CreateProcessW` 命令行存在 32,767 字符上限，而 `wsl_skill_store.py` 体积已超过该阈值：
+/// 复用 `crate::wsl_python::CachedScript` 经极短 `-c` 引导与 `stdin` 首行 Base64 执行，
+/// 后续字节仍由脚本 `main()` 原样作为 JSON 请求体读取，既彻底规避 WinError 206，
+/// 又保证写操作的整包 `guarded_write` 授权原子性。
+static WSL_SKILL_STORE_SCRIPT: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new("wsl_skill_store.py", include_str!("wsl_skill_store.py"));
 
 fn spawn_wsl_skill_helper(target: &SkillTarget) -> Result<tokio::process::Child, SkillError> {
     if !preferences::valid_distribution_name(&target.distribution)
@@ -1709,23 +1695,16 @@ fn spawn_wsl_skill_helper(target: &SkillTarget) -> Result<tokio::process::Child,
     {
         return Err(SkillError::new(400, "WSL 实例环境信息无效"));
     }
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command
-        .args([
-            "--distribution",
-            &target.distribution,
-            "--user",
-            &target.user,
-            "--exec",
-            "python3",
-            "-u",
-            "-c",
-            WSL_SKILL_STORE_BOOTSTRAP,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    let mut command =
+        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
+            distribution: &target.distribution,
+            user: &target.user,
+            cd: None,
+            login_shell: false,
+            python_args: &["-u"],
+            script_label: WSL_SKILL_STORE_SCRIPT.label(),
+            capture_stderr: false,
+        });
     command.spawn().map_err(|_| {
         SkillError::new(
             503,
@@ -1809,30 +1788,6 @@ fn parse_wsl_scan_entries(response: &Value) -> (String, BTreeMap<String, NativeS
     (revision, entries, reads_agents_skills)
 }
 
-/// 将 `stdin` 写入与子进程等待一并纳入超时保护：
-/// `wsl_skill_store.py` 经 Base64 编码后超过 Windows 64 KiB 管道缓冲上限，若 WSL 冷启卡死且先同步 `write_all`
-/// 会绕过外部超时永久挂起并锁死调用方持有的写锁。
-async fn run_wsl_helper_with_timeout(
-    mut child: tokio::process::Child,
-    payload: Vec<u8>,
-    timeout: Duration,
-) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
-    let stdin = child.stdin.take();
-    tokio::time::timeout(timeout, async move {
-        let write_fut = async move {
-            if let Some(mut stream) = stdin {
-                use tokio::io::AsyncWriteExt;
-                let _ = stream.write_all(&payload).await;
-                let _ = stream.shutdown().await;
-                drop(stream);
-            }
-        };
-        let (_, output) = tokio::join!(write_fut, child.wait_with_output());
-        output
-    })
-    .await
-}
-
 async fn read_wsl_batch(
     group: Vec<(usize, SkillTarget)>,
     canonical_meta_by_path: Option<&serde_json::Map<String, Value>>,
@@ -1888,23 +1843,38 @@ async fn read_wsl_batch(
     {
         req["canonicalMetaByPath"] = Value::Object(meta.clone());
     }
-    let payload = build_wsl_skill_stdin_payload(&serde_json::to_vec(&req).unwrap_or_default());
-    let output = match run_wsl_helper_with_timeout(child, payload, WSL_READ_TIMEOUT).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(_)) => {
-            return fail_all(SkillError::new(
-                503,
-                format!("无法读取 WSL 发行版 {distribution} Skills 目录"),
-            ));
-        }
-        Err(_) => {
+    let payload =
+        WSL_SKILL_STORE_SCRIPT.encode_payload(&serde_json::to_vec(&req).unwrap_or_default());
+    let output = match crate::wsl_python::run_child_with_stdin(
+        child,
+        payload,
+        WSL_READ_TIMEOUT,
+        WSL_MAX_SCAN_STDOUT_BYTES,
+        0,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(crate::wsl_python::RunError::Timeout(_)) => {
             return fail_all(SkillError::new(
                 504,
                 format!("读取 WSL 发行版 {distribution} Skills 目录超时"),
             ));
         }
+        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+            return fail_all(SkillError::new(
+                503,
+                format!("WSL 发行版 {distribution} 未运行或无法访问 Skills 目录"),
+            ));
+        }
+        Err(crate::wsl_python::RunError::Io(_)) => {
+            return fail_all(SkillError::new(
+                503,
+                format!("无法读取 WSL 发行版 {distribution} Skills 目录"),
+            ));
+        }
     };
-    if !output.status.success() || output.stdout.len() > WSL_MAX_SCAN_STDOUT_BYTES {
+    if !output.status.success() {
         return fail_all(SkillError::new(
             503,
             format!("WSL 发行版 {distribution} 未运行或无法访问 Skills 目录"),
@@ -1968,22 +1938,38 @@ async fn export_wsl_skill(target: &SkillTarget, id: &str) -> Result<SkillBundle,
     if target.backend == "claude" {
         req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
     }
-    let payload = build_wsl_skill_stdin_payload(&serde_json::to_vec(&req).unwrap_or_default());
-    let output = run_wsl_helper_with_timeout(child, payload, WSL_WRITE_TIMEOUT)
-        .await
-        .map_err(|_| {
-            SkillError::new(
+    let payload =
+        WSL_SKILL_STORE_SCRIPT.encode_payload(&serde_json::to_vec(&req).unwrap_or_default());
+    let output = match crate::wsl_python::run_child_with_stdin(
+        child,
+        payload,
+        WSL_WRITE_TIMEOUT,
+        WSL_MAX_EXPORT_STDOUT_BYTES,
+        0,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(crate::wsl_python::RunError::Timeout(_)) => {
+            return Err(SkillError::new(
                 504,
                 format!("从 WSL {} 导出 Skill 超时", target.distribution),
-            )
-        })?
-        .map_err(|_| {
-            SkillError::new(
+            ));
+        }
+        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+            return Err(SkillError::new(
+                503,
+                format!("WSL {} 导出 Skill 失败或超出大小上限", target.distribution),
+            ));
+        }
+        Err(crate::wsl_python::RunError::Io(_)) => {
+            return Err(SkillError::new(
                 503,
                 format!("无法从 WSL {} 导出 Skill", target.distribution),
-            )
-        })?;
-    if !output.status.success() || output.stdout.len() > WSL_MAX_EXPORT_STDOUT_BYTES {
+            ));
+        }
+    };
+    if !output.status.success() {
         return Err(SkillError::new(
             503,
             format!("WSL {} 导出 Skill 失败或超出大小上限", target.distribution),
@@ -2077,7 +2063,8 @@ async fn write_wsl_skill(
         .ok_or_else(|| SkillError::new(503, "WSL Skills 写入通道不可用"))?;
     let (writer, _) = crate::service_transport::spawn_writer(input, WSL_WRITE_TIMEOUT);
 
-    let bytes = build_wsl_skill_stdin_payload(&serde_json::to_vec(&req).unwrap_or_default());
+    let bytes =
+        WSL_SKILL_STORE_SCRIPT.encode_payload(&serde_json::to_vec(&req).unwrap_or_default());
     let unknown = || {
         SkillError::outcome_unknown(format!(
             "无法确认 {} 的 Skill 软链接操作结果，请重新读取核对",

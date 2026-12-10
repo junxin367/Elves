@@ -283,12 +283,12 @@ pub(crate) async fn run<B: Backend>(
         .store()
         .save_async(record.clone())
         .await
-        .map_err(|e| super::ApiError::new(503, format!("无法保存删除意图，本次未删除：{e}")))?;
+        .map_err(|e| super::ApiError::new(503, format!("无法保存删除意图，本次未删除：{e:#}")))?;
     let native_started = std::time::Instant::now();
     let reply = backend
         .native_delete(&record)
         .await
-        .map_err(|e| unknown(format!("原生删除结果未知：{e}")))?;
+        .map_err(|e| unknown(format!("原生删除结果未知：{e:#}")))?;
     let native_ms = native_started.elapsed().as_millis() as u64;
     if reply["ok"] != true || reply["deleted"] != true {
         if reply["changed"] == false {
@@ -297,7 +297,7 @@ pub(crate) async fn run<B: Backend>(
                 .store()
                 .remove_unsent_async(&record.thread_id)
                 .await
-                .map_err(|e| unknown(e.to_string()))?;
+                .map_err(|e| unknown(format!("{e:#}")))?;
             return Err(super::ApiError::new(
                 409,
                 reply["message"].as_str().unwrap_or("原生会话未删除"),
@@ -314,7 +314,7 @@ pub(crate) async fn run<B: Backend>(
         .store()
         .save_async(record.clone())
         .await
-        .map_err(|e| unknown(e.to_string()))?;
+        .map_err(|e| unknown(format!("{e:#}")))?;
     let finish_started = std::time::Instant::now();
     let result = finish(backend, record).await;
     Ok(Completed {
@@ -429,54 +429,72 @@ pub(crate) fn ids(plan: &Value) -> anyhow::Result<Vec<String>> {
     Ok(ids)
 }
 
+/// Windows `CreateProcessW` 命令行上限为 32,767 字符，而 `native_delete.py` 体积已超 45 KiB；
+/// 通过 `crate::wsl_python` 短 `-c` 引导与 `stdin` 首行 Base64 传输彻底根治 WinError 206（`AGY-013`）。
+static NATIVE_DELETE_SCRIPT: crate::wsl_python::CachedScript = crate::wsl_python::CachedScript::new(
+    "native_delete.py",
+    include_str!("session_deletion/native_delete.py"),
+);
+
+const WSL_DELETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+const WSL_DELETE_MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const WSL_DELETE_MAX_STDERR_BYTES: usize = 16 * 1024;
+
 /// WSL 始终使用目标发行版、用户的登录环境；脚本只读写该用户的本地会话数据，不访问官方上游或凭据。
 pub(crate) async fn wsl(distribution: &str, user: &str, payload: Value) -> anyhow::Result<Value> {
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
     anyhow::ensure!(
         super::preferences::valid_distribution_name(distribution)
             && !user.is_empty()
             && !user.contains('\0'),
         "删除目标 WSL 身份无效"
     );
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command.args([
-        "--distribution",
-        distribution,
-        "--user",
-        user,
-        "--cd",
-        "~",
-        "--exec",
-        "/bin/bash",
-        "-lc",
-        "exec \"$@\"",
-        "--",
-        "python3",
-        "-B",
-        "-c",
-        include_str!("session_deletion/native_delete.py"),
-    ]);
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().context("无法启动目标 WSL 会话清理")?;
-    let mut input = child.stdin.take().context("会话清理输入不可用")?;
-    input.write_all(&serde_json::to_vec(&payload)?).await?;
-    input.shutdown().await?;
-    drop(input);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(45), child.wait_with_output())
-        .await
-        .context("WSL 会话清理等待超时，请核对原删除回执")??;
-    anyhow::ensure!(
-        output.stdout.len() <= 16 * 1024 * 1024,
-        "会话清理结果超出大小限制"
-    );
-    let value: Value =
-        serde_json::from_slice(&output.stdout).context("WSL 会话清理未返回有效回执")?;
-    anyhow::ensure!(output.status.success(), "WSL 会话清理进程异常退出");
+    let mut command =
+        crate::wsl_python::build_wsl_python_command(&crate::wsl_python::WslPythonCommandOptions {
+            distribution,
+            user,
+            cd: Some("~"),
+            login_shell: true,
+            python_args: &["-B"],
+            script_label: NATIVE_DELETE_SCRIPT.label(),
+            capture_stderr: true,
+        });
+    let child = command.spawn().context("无法启动目标 WSL 会话清理")?;
+    let stdin_payload = NATIVE_DELETE_SCRIPT.encode_payload(&serde_json::to_vec(&payload)?);
+    let output = match crate::wsl_python::run_child_with_stdin(
+        child,
+        stdin_payload,
+        WSL_DELETE_TIMEOUT,
+        WSL_DELETE_MAX_STDOUT_BYTES,
+        WSL_DELETE_MAX_STDERR_BYTES,
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(crate::wsl_python::RunError::Timeout(_)) => {
+            anyhow::bail!("WSL 会话清理等待超时，请核对原删除回执");
+        }
+        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+            anyhow::bail!("会话清理结果超出大小限制");
+        }
+        Err(crate::wsl_python::RunError::Io(err)) => {
+            return Err(err).context("WSL 会话清理通道通信失败");
+        }
+    };
+    if !output.status.success() {
+        let detail = crate::wsl_python::summarize_wsl_diagnostic(&output.stderr, &output.stdout);
+        if detail.is_empty() {
+            anyhow::bail!("WSL 会话清理进程异常退出（{}）", output.status);
+        }
+        anyhow::bail!("WSL 会话清理进程异常退出（{}）：{detail}", output.status);
+    }
+    let value: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        let detail = crate::wsl_python::summarize_wsl_diagnostic(&output.stderr, &output.stdout);
+        if detail.is_empty() {
+            "WSL 会话清理未返回有效回执".to_owned()
+        } else {
+            format!("WSL 会话清理未返回有效回执（{detail}）")
+        }
+    })?;
     Ok(value)
 }
 
@@ -618,5 +636,26 @@ mod tests {
         assert_eq!(after.plan, Value::Null);
         assert!(after.root_native_ids.is_empty());
         assert!(after.deferred_step_counts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wsl_native_delete_uses_short_stdin_bootstrap_and_rejects_invalid_identity() {
+        let bootstrap = NATIVE_DELETE_SCRIPT.bootstrap();
+        assert!(
+            bootstrap.encode_utf16().count() < 300,
+            "native_delete 引导命令行必须远低于 CreateProcessW 上限，实际={}",
+            bootstrap.len()
+        );
+        let req = serde_json::to_vec(&json!({"backend": "antigravity", "action": "discover"}))
+            .expect("serialize");
+        let payload = NATIVE_DELETE_SCRIPT.encode_payload(&req);
+        let nl = payload
+            .iter()
+            .position(|&b| b == b'\n')
+            .expect("payload 必须以首行 Base64 + LF 开头");
+        assert_eq!(&payload[nl + 1..], req.as_slice());
+
+        let err = wsl("", "user", json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("删除目标 WSL 身份无效"));
     }
 }

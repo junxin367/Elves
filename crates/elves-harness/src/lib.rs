@@ -146,6 +146,7 @@ mod terminal_launch;
 mod service;
 mod video;
 mod workspace;
+mod wsl_python;
 mod zrok_tunnel;
 pub use antigravity::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
 pub use claude::{CLAUDE_HOST_ARG, run_claude_host_process};

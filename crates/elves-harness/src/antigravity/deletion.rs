@@ -158,7 +158,7 @@ impl Antigravity {
         let reply = self
             .native_delete_call(&c.config, request)
             .await
-            .map_err(|e| error(503, format!("无法准备原生会话删除，本次未删除：{e}")))?;
+            .map_err(|e| error(503, format!("无法准备原生会话删除，本次未删除：{e:#}")))?;
         permanent::checked(reply)
     }
 
@@ -481,7 +481,7 @@ impl Antigravity {
                 .map_err(|e| {
                     error(
                         503,
-                        format!("关闭空闲原生连接任务异常中断，本次未删除：{e}"),
+                        format!("关闭空闲原生连接任务异常中断，本次未删除：{e:#}"),
                     )
                 })??;
             }
@@ -498,7 +498,7 @@ impl Antigravity {
             .map_err(|e| {
                 error(
                     503,
-                    format!("无法关闭空闲共享宿主以释放句柄，本次未删除：{e}"),
+                    format!("无法关闭空闲共享宿主以释放句柄，本次未删除：{e:#}"),
                 )
             })?;
         let close_idle_ms = close_started.elapsed().as_millis() as u64;
@@ -639,7 +639,7 @@ impl Antigravity {
                         super::local_store::probe_windows_session_db_holders(&root, &target)
                     })
                     .await
-                    .map_err(|e| error(503, format!("核验本地会话句柄任务异常：{e}")))?
+                    .map_err(|e| error(503, format!("核验本地会话句柄任务异常：{e:#}")))?
                     .map_err(|reason| {
                         error(
                             409,
@@ -667,7 +667,7 @@ impl Antigravity {
                         super::local_store::probe_local_presence_unoccupied_strict(&root, &target)
                     })
                     .await
-                    .map_err(|e| error(503, format!("核验本地会话锁任务异常：{e}")))?
+                    .map_err(|e| error(503, format!("核验本地会话锁任务异常：{e:#}")))?
                     .map_err(|reason| {
                         error(
                             409,
@@ -812,7 +812,7 @@ impl Antigravity {
         self.deletions
             .save_async(record.clone())
             .await
-            .map_err(|e| error(503, format!("无法保存延迟删除记录，本次未删除：{e}")))?;
+            .map_err(|e| error(503, format!("无法保存延迟删除记录，本次未删除：{e:#}")))?;
 
         let finish_started = Instant::now();
         let partial = !<Self as permanent::Backend>::clean_local(self, &record).await;

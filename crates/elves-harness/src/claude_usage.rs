@@ -1349,6 +1349,14 @@ fn metrics_scope(usage: &Value, windows: &Value) -> Value {
         .unwrap_or_else(|| windows.clone())
 }
 
+/// `claude_usage_stats.py` 体积已逼近 Windows `CreateProcessW` 32,767 字符上限：
+/// 经 `crate::wsl_python::CachedScript` 短 `-c` 引导与 `stdin` 首行 Base64 传输，防止后续演进越线触发 WinError 206。
+static CLAUDE_USAGE_STATS_SCRIPT: crate::wsl_python::CachedScript =
+    crate::wsl_python::CachedScript::new(
+        "claude_usage_stats.py",
+        include_str!("claude_usage_stats.py"),
+    );
+
 async fn local_metrics(
     config: &WslConfig,
     windows: Value,
@@ -1370,69 +1378,44 @@ async fn local_metrics(
     // 扫描预算 12 秒，外层 16 秒覆盖 WSL 启动；连同原生查询与价格下载不超过网页 60 秒读取上限。
     command.args(["--cd", "~"]);
     Claude::wsl_login_exec(&mut command, "python3");
-    command.args(["-I", "-c", include_str!("claude_usage_stats.py")]);
-    let mut child = command
+    let bootstrap = CLAUDE_USAGE_STATS_SCRIPT.bootstrap();
+    command.args(["-I", "-c", &bootstrap]);
+    let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let mut writer = child.stdin.take().context("本地额度采集输入不可用")?;
-    let mut reader = child.stdout.take().context("本地额度采集输出不可用")?;
-    let mut stderr = child.stderr.take().context("本地额度采集错误流不可用")?;
-    let value = tokio::time::timeout(Duration::from_secs(16), async {
-        let request_bytes = serde_json::to_vec(&json!({
-            "nowMs": now_ms(),
-            "windows": windows,
-            "prices": prices,
-        }))?;
-        // 并发驱动 stdin 写入、stdout 读取与 stderr 排空：
-        // - 避免 WSL 登录脚本打印 >4 KiB 横幅时与数 MB prices 写入互相阻塞引发 16s 管道死锁；
-        // - write_in 容忍 BrokenPipe 以继续收集子进程 stderr 诊断与退出码；
-        // - read_out 一旦超过 64 KiB 立即返回 Err 触发 try_join! 取消其他分支并通过 kill_on_drop 结束子进程。
-        let write_in = async move {
-            match writer.write_all(&request_bytes).await {
-                Ok(()) => {
-                    let _ = writer.shutdown().await;
-                    Ok::<(), anyhow::Error>(())
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                Err(err) => Err(err.into()),
-            }
-        };
-        let read_out = async move {
-            let mut bytes = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(
-                &mut tokio::io::AsyncReadExt::take(&mut reader, 64 * 1024 + 1),
-                &mut bytes,
-            )
-            .await?;
-            anyhow::ensure!(bytes.len() <= 64 * 1024, "本地额度采集响应过大");
-            Ok::<Vec<u8>, anyhow::Error>(bytes)
-        };
-        let read_err = async move {
-            let mut bytes = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(
-                &mut tokio::io::AsyncReadExt::take(&mut stderr, 4 * 1024),
-                &mut bytes,
-            )
-            .await;
-            // 读完前 4 KiB 诊断文本后继续排空剩余 stderr 至 EOF，避免子进程写满 OS 管道缓冲区阻塞 wait。
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-            Ok::<Vec<u8>, anyhow::Error>(bytes)
-        };
-        let (_, bytes, err_bytes) = tokio::try_join!(write_in, read_out, read_err)?;
-        let status = child.wait().await?;
-        anyhow::ensure!(
-            status.success(),
-            "本地额度采集未完成（{status}）：{}",
-            String::from_utf8_lossy(&err_bytes).trim()
-        );
-        let value = parse_local_metrics_stdout(&bytes)?;
-        anyhow::ensure!(value.is_object(), "本地额度采集响应无效");
-        Ok::<Value, anyhow::Error>(value)
-    })
-    .await??;
+    let request_bytes = serde_json::to_vec(&json!({
+        "nowMs": now_ms(),
+        "windows": windows,
+        "prices": prices,
+    }))?;
+    let stdin_payload = CLAUDE_USAGE_STATS_SCRIPT.encode_payload(&request_bytes);
+    // 并发驱动 stdin 写入、64 KiB 有界 stdout 读取与 4 KiB 采样 + 排空 stderr，防止登录横幅与数 MB prices 管道死锁。
+    let output = match crate::wsl_python::run_child_with_stdin(
+        child,
+        stdin_payload,
+        Duration::from_secs(16),
+        64 * 1024,
+        4 * 1024,
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(crate::wsl_python::RunError::StdoutLimitExceeded { .. }) => {
+            anyhow::bail!("本地额度采集响应过大");
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let status = output.status;
+    anyhow::ensure!(
+        status.success(),
+        "本地额度采集未完成（{status}）：{}",
+        crate::wsl_python::summarize_wsl_diagnostic(&output.stderr, &output.stdout)
+    );
+    let value = parse_local_metrics_stdout(&output.stdout)?;
+    anyhow::ensure!(value.is_object(), "本地额度采集响应无效");
     Ok(value)
 }
 
