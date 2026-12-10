@@ -7,6 +7,7 @@ import {
   renderQueueArea as renderFullQueueArea, renderQueuedEditRecoveryControls,
   resolvePending, selectThread
 } from "../../core/actions.js";
+import { ACTION_GUARD_CODES, canScheduleMessage } from "../../core/action-guards.js";
 import { connected, nativeConnectionVersion, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
@@ -109,6 +110,95 @@ export function createSessionAuxController({
   const creatingNow = () => capabilities.allowCreating === true && isCreating();
   const currentScope = () => getOwnerScope();
   const currentKey = () => getDraftKey();
+  const isPaneOnlineNow = () => (pane.primaryMain
+    ? connected
+    : (typeof backendConnected === "function" ? backendConnected(activePaneBackend()) : connected));
+
+  // ARCH-003 / UI-010 单源门禁：侧边与主会话定时弹窗均统一经 core/action-guards.js 的 canScheduleMessage 判定，
+  // 额度受限、排队/暂停或运行中均不误拦截定时发送，仅在能力关闭、离线、只读、删除锁定、目标模式冲突或活跃编辑态时统一禁用。
+  function buildScheduleGuardSnapshot(overrides = {}) {
+    const creating = creatingNow();
+    const id = creating ? "" : currentThreadId();
+    const t = creating ? null : activeThread();
+    const backend = activePaneBackend();
+    const instanceId = activePaneInstanceId();
+    const activity = id
+      ? receiptActivityForThread(id)
+      : (creating && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
+        : null);
+    const activeQueuedEdit = capabilities.queuedEdit === true
+      ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)
+      : null;
+    const editingMsg = capabilities.allowEdit === true && Boolean(editingMessage);
+    const pendingReceiptRecord = typeof getPendingReceipt === "function"
+      ? getPendingReceipt()
+      : (id ? receiptForPayload({ threadId: id }) : null);
+    return {
+      thread: t,
+      threadId: id || null,
+      supportsScheduled: session?.capabilities?.scheduledMessages === true,
+      connected: Boolean(isPaneOnlineNow()),
+      instanceEnabled: !instanceId || sessionInstanceEnabled(instanceId),
+      readOnly: Boolean(isReadOnly()),
+      creating,
+      hasThread: Boolean(id && t),
+      backend,
+      running: Boolean(!creating && pane?.isActiveThread?.()),
+      compacting: Boolean(id && compactionLocked(id)),
+      goalMode: Boolean(state.selectedGoal),
+      editingMessage: editingMsg,
+      editingQueued: Boolean(activeQueuedEdit),
+      editingQueuedLoading: Boolean(activeQueuedEdit?.state === "starting" || activeQueuedEdit?.hydrating),
+      busySending: Boolean(state.sending || activity?.busy),
+      busyStopping: Boolean(state.stopping || activity?.stopping),
+      pendingReceipt: Boolean(pendingReceiptRecord),
+      attachmentsLoading: Boolean(attachments?.isLoading?.()),
+      ...overrides
+    };
+  }
+
+  function evaluateScheduleGuard(overrides = {}) {
+    const snapshot = buildScheduleGuardSnapshot(overrides);
+    if (typeof canScheduleMessage === "function") {
+      return canScheduleMessage(snapshot);
+    }
+    // 兼容旧 vm 源码切片剥离 import 后的等价兜底，确保不与核心规则分叉。
+    if (!snapshot.supportsScheduled) {
+      return { allowed: false, code: "scheduled_unsupported", reason: "当前服务暂不支持定时发送" };
+    }
+    if (!snapshot.instanceEnabled) {
+      return { allowed: false, code: "instance_disabled", reason: "当前会话实例已在设置中停用" };
+    }
+    if (!snapshot.connected) {
+      return { allowed: false, code: "offline", reason: "连接中断，恢复连接后可设置定时发送" };
+    }
+    if (snapshot.readOnly) {
+      return { allowed: false, code: "read_only", reason: "当前会话仅支持只读查看" };
+    }
+    if (snapshot.creating || !snapshot.hasThread) {
+      return { allowed: false, code: "thread_required", reason: "定时发送仅支持已有会话" };
+    }
+    if (snapshot.goalMode) {
+      return { allowed: false, code: "goal_mode_conflict", reason: "目标模式不支持定时发送，请先取消目标模式" };
+    }
+    if (snapshot.editingMessage || snapshot.editingQueued || snapshot.editingQueuedLoading) {
+      return { allowed: false, code: "editing", reason: "请先完成消息或队列编辑" };
+    }
+    if (snapshot.busySending) {
+      return { allowed: false, code: "busy", reason: "正在发送中，请稍候" };
+    }
+    if (snapshot.busyStopping) {
+      return { allowed: false, code: "stopping", reason: "正在停止当前任务，请稍候" };
+    }
+    if (typeof snapshot.scheduledAtMs === "number") {
+      const now = typeof snapshot.nowMs === "number" ? snapshot.nowMs : Date.now();
+      if (!snapshot.scheduledAtMs || snapshot.scheduledAtMs <= now || snapshot.scheduledAtMs > maxScheduledAtMs(now)) {
+        return { allowed: false, code: "invalid_schedule_time", reason: "请选择未来 24 小时内的时间" };
+      }
+    }
+    return { allowed: true, code: "allowed", reason: "" };
+  }
 
   // ---- 定时发送时间选择弹窗 ----
   function closeSessionScheduleDialog() {
@@ -183,13 +273,17 @@ export function createSessionAuxController({
       accessibleLabel: "确认定时发送时间",
       variant: "primary",
       onClick: () => {
-        if (!isScopeValid() || isReadOnly()) {
+        if (!isScopeValid() || !evaluateScheduleGuard({ scheduledAtMs: null }).allowed) {
           closeSessionScheduleDialog();
           return;
         }
         const value = scheduleInputValueMs(pickerInput.value);
-        if (!value || value <= Date.now() || value > maxScheduledAtMs()) {
-          errorEl.textContent = "请选择未来 24 小时内的时间";
+        const timeGuard = evaluateScheduleGuard({
+          scheduledAtMs: Number.isFinite(value) && value > 0 ? value : 0,
+          nowMs: Date.now()
+        });
+        if (!timeGuard.allowed) {
+          errorEl.textContent = timeGuard.reason || "请选择未来 24 小时内的时间";
           setDateTimeInvalid(pickerInput, true);
           return;
         }
@@ -225,9 +319,14 @@ export function createSessionAuxController({
       await openFullSchedulePicker();
       return;
     }
-    if (isReadOnly() || session?.capabilities?.scheduledMessages !== true) return;
-    if (state.selectedGoal) {
-      notice("目标模式不支持定时发送，请先取消目标模式。", true);
+    const guard = evaluateScheduleGuard({ scheduledAtMs: null });
+    if (!guard.allowed) {
+      const unsupportedCode = typeof ACTION_GUARD_CODES !== "undefined"
+        ? ACTION_GUARD_CODES.SCHEDULED_UNSUPPORTED
+        : "scheduled_unsupported";
+      if (guard.code !== unsupportedCode && guard.reason) {
+        notice(guard.reason, true);
+      }
       return;
     }
     const selection = prompt ? promptSelection(prompt) : null;
@@ -235,7 +334,7 @@ export function createSessionAuxController({
     closePopup();
     closeDateTimePicker({ restoreFocus: false, revert: false });
     const dt = await loadSessionDateTimeModule();
-    if (!isScopeValid() || isReadOnly()) return;
+    if (!isScopeValid() || !evaluateScheduleGuard({ scheduledAtMs: null }).allowed) return;
     const { setDateTimeBounds, setDateTimeInvalid, setDateTimeValue } = dt;
     const dialog = ensureSessionScheduleDialog(dt);
     scheduleDialogPromptSelection = selection;
@@ -1032,6 +1131,7 @@ export function createSessionAuxController({
   return {
     getScheduleDialog: () => capabilities.fullScheduledControls === true ? getScheduledMessageDialog() : scheduleDialog,
     openSchedulePicker,
+    evaluateScheduleGuard,
     isScheduledLoaded: () => scheduledLoaded,
     loadScheduledMessages: fetchScheduledMessages,
     renderQueueArea: renderSessionQueueArea,

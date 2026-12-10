@@ -1,10 +1,14 @@
-// ARCH-003 阶段 2 核心状态原语与集中式操作门禁行为单测：
-// 覆盖 assets/harness/core/store.js、assets/harness/core/action-guards.js
-// 以及 assets/harness/features/composer/composer-rules.js 的真实接入与向后兼容契约。
+// ARCH-003 核心状态原语与集中式操作门禁行为单测：
+// 覆盖 assets/harness/core/store.js、assets/harness/core/state.js、assets/harness/core/action-guards.js
+// 以及 features/composer/（composer-rules.js、scheduled-message.js、composer.js、session-aux-controller.js、session-send-controller.js）
+// 的真实接入、UI-010 三入口门禁一致性与向后兼容契约。
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 
+import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { createStore, shallowEqual } from "../assets/harness/core/store.js";
 import {
   ACTION_GUARD_CODES,
@@ -681,4 +685,889 @@ test("composer-rules.js：resolveEffectiveSessionSendMode 与 core/action-guards
   const bridged = evaluateComposerActionGuards({ hasThread: true, hasDraft: true });
   assert.ok(bridged);
   assert.deepEqual(bridged, evaluateComposerGuards({ hasThread: true, hasDraft: true }));
+});
+
+// ---------------------------------------------------------------------------
+// 4. core/state.js 响应式 coreStateStore 接入与旧 VM 单行 setter 契约
+// ---------------------------------------------------------------------------
+
+test("core/state.js：保留全部 7 个单行 setter 与历史单行提取正则兼容，同时真实接入 core/store.js 响应式通道", async () => {
+  // 1) 静态核验：7 个既有单行 setter 必须维持原始单行签名，确保历史 VM 辅助的 setter 正则持续 100% 匹配
+  const stateSource = await readFile(resolve(import.meta.dirname, "../assets/harness/core/state.js"), "utf8");
+  const matchedSetters = new Map();
+  for (const match of stateSource.matchAll(/^export function (\w+)\(value\) \{\s*return (\w+) = value;\s*\}$/gm)) {
+    matchedSetters.set(match[1], match[2]);
+  }
+  assert.deepEqual(
+    [...matchedSetters.entries()],
+    [
+      ["setSession", "session"],
+      ["setSidebar", "sidebar"],
+      ["setConnected", "connected"],
+      ["setBusy", "busy"],
+      ["setNativeConnectionVersion", "nativeConnectionVersion"],
+      ["setPageLeaving", "pageLeaving"],
+      ["setStopping", "stopping"]
+    ],
+    "core/state.js 的 7 个单行 setter 必须原样保留单行签名，防止旧 VM 测试断裂"
+  );
+
+  // 2) 通过 harness-esm-loader.mjs 加载真实 core/state.js + core/store.js，验证单调 revision、选择订阅与双向镜像
+  await withHarnessMocks(
+    {
+      "ui/dom.js": { $: () => null }
+    },
+    async loader => {
+      const stateMod = await loader.importModule("core/state.js");
+      assert.equal(stateMod.getCoreStateRevision(), 0);
+      assert.equal(Object.isFrozen(stateMod.getCoreState()), true);
+      assert.equal(stateMod.getCoreState().connected, false);
+      assert.equal(stateMod.getCoreState().transportConnected, null);
+      assert.equal(stateMod.getCoreState().activeRoute, "sessions");
+
+      const allEvents = [];
+      const routeHits = [];
+      const unsubAll = stateMod.subscribeCoreState((next, prev, ctx) => {
+        allEvents.push({ next, prev, ctx });
+      });
+      const unsubRoute = stateMod.subscribeCoreStateSelector(
+        s => s.activeRoute,
+        (next, prev, ctx) => routeHits.push({ next, prev, rev: ctx.revision })
+      );
+
+      // setTransportConnected 直接实时同步至 coreStateStore
+      assert.equal(stateMod.setTransportConnected(true), true);
+      assert.equal(stateMod.transportConnected, true);
+      assert.equal(stateMod.getCoreState().transportConnected, true);
+      assert.equal(stateMod.getCoreStateRevision(), 1);
+      assert.equal(routeHits.length, 0, "更新传输层在线态不应误触发 activeRoute 选择器");
+
+      // updateConnectionState 在单事务内合并更新连接态、版本与模块级导出变量
+      assert.equal(
+        stateMod.updateConnectionState({
+          connected: true,
+          connecting: false,
+          nativeConnectionVersion: 3,
+          serverVersion: "0.26.4",
+          appVersion: "0.26.4-web"
+        }, "ws-open"),
+        true
+      );
+      assert.equal(stateMod.connected, true, "updateConnectionState 必须反向同步既有模块级 connected 导出");
+      assert.equal(stateMod.nativeConnectionVersion, 3);
+      assert.equal(stateMod.getCoreState().connected, true);
+      assert.equal(stateMod.getCoreState().serverVersion, "0.26.4");
+      assert.equal(stateMod.getCoreState().appVersion, "0.26.4-web");
+      assert.equal(allEvents.at(-1)?.ctx.meta, "ws-open");
+
+      // 既有单行 setter 写入后，通过 syncCoreStateStore 无损收敛镜像
+      stateMod.setSession({ device: { id: "dev-store-1" }, readOnly: true });
+      stateMod.setBusy(true);
+      assert.equal(stateMod.syncCoreStateStore({ activeRoute: "remote", pageVisible: false }, "route-switch"), true);
+      assert.equal(stateMod.getCoreState().deviceId, "dev-store-1");
+      assert.equal(stateMod.getCoreState().readOnly, true);
+      assert.equal(stateMod.getCoreState().busy, true);
+      assert.equal(stateMod.getCoreState().activeRoute, "remote");
+      assert.equal(stateMod.getCoreState().pageVisible, false);
+      assert.deepEqual(routeHits, [{ next: "remote", prev: "sessions", rev: stateMod.getCoreStateRevision() }]);
+
+      // 重复等价同步必须去重，不递增 revision
+      const revBeforeNoop = stateMod.getCoreStateRevision();
+      assert.equal(stateMod.syncCoreStateStore({ activeRoute: "remote", pageVisible: false }), false);
+      assert.equal(stateMod.getCoreStateRevision(), revBeforeNoop);
+
+      // batchCoreState 合并多次写入为单次订阅通知
+      const countBeforeBatch = allEvents.length;
+      stateMod.batchCoreState(() => {
+        stateMod.syncCoreStateStore({ pageVisible: true }, "b1");
+        stateMod.syncCoreStateStore({ activeRoute: "scheduled-tasks" }, "b2");
+      });
+      assert.equal(allEvents.length, countBeforeBatch + 1);
+      assert.equal(stateMod.getCoreState().activeRoute, "scheduled-tasks");
+      assert.equal(stateMod.getCoreState().pageVisible, true);
+
+      // resetCoreStateStore 恢复初始化基线快照并归零基础标志
+      assert.equal(stateMod.resetCoreStateStore("logout"), true);
+      assert.equal(stateMod.connected, false);
+      assert.equal(stateMod.transportConnected, null);
+      assert.equal(stateMod.busy, false);
+      assert.equal(stateMod.getCoreState().activeRoute, "sessions");
+
+      unsubAll();
+      unsubRoute();
+      assert.equal(stateMod.coreStateStore.getSubscriberCount(), 0);
+    },
+    { globals: { document: { hidden: false } } }
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 5. 真实模块集成测试：UI-010 定时发送、主/侧弹窗与发送控制器门禁三入口一致性
+// ---------------------------------------------------------------------------
+
+function makeMiniEl(tag = "div", className = "", text = "") {
+  const attrs = new Map();
+  const listeners = new Map();
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    className,
+    textContent: text,
+    value: "",
+    disabled: false,
+    hidden: false,
+    open: false,
+    isConnected: true,
+    dataset: {},
+    style: { setProperty() {}, removeProperty() {} },
+    children: [],
+    classList: {
+      add(...names) {
+        const cur = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+        for (const n of names) if (n) cur.add(n);
+        el.className = [...cur].join(" ");
+      },
+      toggle() {},
+      contains(name) { return String(el.className || "").split(/\s+/).includes(name); }
+    },
+    append(...nodes) { el.children.push(...nodes.filter(Boolean)); },
+    replaceChildren(...nodes) { el.children = nodes.filter(Boolean); },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.get(k) ?? null; },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+    focus() {},
+    closest() { return null; },
+    showModal() { el.open = true; },
+    close() { el.open = false; listeners.get("close")?.(); },
+    remove() { el.isConnected = false; }
+  };
+  return el;
+}
+
+test("UI-010 真实模块集成：额度受限 + 排队消息 / 队列暂停 / 运行中时，+ 菜单、scheduled-message.js 弹窗与 composer.js 口径 100% 一致", async () => {
+  const nowMs = Date.now();
+  const futureMs = nowMs + 30 * 60_000;
+
+  const agyThread = {
+    id: "agy-ui-010",
+    backend: "antigravity",
+    status: { type: "running" },
+    queuedMessages: [
+      { id: "q-1", text: "启动flash subagent进行代码审核和修复", paused: true }
+    ],
+    capabilities: { queue: true, supportsSteering: false, goalComposer: true }
+  };
+
+  async function runMainUi010Scenario({
+    editingQueued = null,
+    editingMsg = null,
+    initialGoal = null,
+    initialScheduledAt = null
+  } = {}, fn) {
+    const notices = [];
+    let selectedScheduledAt = initialScheduledAt;
+    let selectedGoal = initialGoal;
+    let dateTimeInvalid = false;
+
+    const mainPrompt = makeMiniEl("div", "prompt-editor");
+    mainPrompt.value = "继续";
+    const mockDoc = {
+      hidden: false,
+      activeElement: mainPrompt,
+      body: makeMiniEl("body"),
+      querySelector: () => null
+    };
+
+    const mocks = {
+      "ui/dom.js": {
+        $: () => null,
+        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
+        button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick })
+      },
+      "ui/button.js": {
+        createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick })
+      },
+      "ui/dialog.js": {
+        createModalDialog: ({ id, className, onClose }) => {
+          const dialog = makeMiniEl("dialog", className);
+          if (id) dialog.id = id;
+          const bodyEl = makeMiniEl("div");
+          const footEl = makeMiniEl("div");
+          const titleEl = makeMiniEl("h2");
+          const closeBtn = makeMiniEl("button");
+          dialog.close = () => { dialog.open = false; onClose?.(); };
+          return {
+            dialog,
+            title: titleEl,
+            closeButton: closeBtn,
+            body: bodyEl,
+            foot: footEl,
+            open: () => { dialog.open = true; }
+          };
+        }
+      },
+      "ui/datetime.js": {
+        closeDateTimePicker: () => {},
+        createDateTimePicker: ({ id, className }) => Object.assign(makeMiniEl("input", className), { id }),
+        setDateTimeBounds: (el, { min, max }) => { el.min = min; el.max = max; },
+        setDateTimeInvalid: (_el, invalid) => { dateTimeInvalid = Boolean(invalid); },
+        setDateTimeValue: (el, ms) => { el.value = new Date(ms).toISOString(); }
+      },
+      "ui/icons.js": { icon: name => makeMiniEl("span", `icon-${name}`) },
+      "ui/popup.js": { activePopup: null, closePopup() {}, openPopup() {}, renderPopup() {}, togglePopup() {} },
+      "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err: Boolean(err) }) },
+      "ui/scroll-follow.js": { nestedVerticalScrollCanConsume: () => false },
+      "core/actions.js": { closeComposerMenus() {}, mutate: async () => ({}), renderSidebar() {}, updateComposer() {} },
+      "core/pane-registry.js": {
+        canMainPaneTakeFocus: () => true,
+        getConversationPanesForThread: () => [],
+        getMainConversationPane: () => ({ id: "main" }),
+        getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
+        getMainPaneComposer: () => ({
+          state: {
+            selectedGoal,
+            selectedScheduledAt,
+            sending: false,
+            stopping: false,
+            quotedReferences: [],
+            selectedInlineQuotes: []
+          },
+          attachments: { isLoading: () => false, hasAttachments: () => false },
+          updateComposer() {}
+        }),
+        getMainPaneRef: key => (key === "prompt" ? mainPrompt : null),
+        readMainComposerState: () => ({ selectedGoal, selectedScheduledAt }),
+        readMainSessionState: () => ({
+          selectedId: agyThread.id,
+          selectionVersion: 1,
+          selectionToken: "tok-1",
+          creating: false,
+          thread: agyThread,
+          tokenUsageVersion: 0
+        })
+      },
+      "core/state.js": {
+        busy: false,
+        connected: true,
+        nativeConnectionVersion: 1,
+        pageLeaving: false,
+        session: { device: { id: "dev-ui-010" }, readOnly: false, capabilities: { scheduledMessages: true, sessionSendMode: true } },
+        stopping: false
+      },
+      "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
+      "core/util.js": { randomId: () => "id-1" },
+      "features/api.js": { api: async () => ({}), receiptResultState: () => "completed" },
+      "features/composer/drafts.js": {
+        failedInputRecoveries: new Map(),
+        inputDraftEmpty: () => false,
+        persistInputDraft: async () => {},
+        recoveryGeneration: 1,
+        rememberDraft() {},
+        snapshotDraft: () => ({ text: mainPrompt.value }),
+        storeDraft() {},
+        storedDraft: () => ({ text: "" })
+      },
+      "features/composer/draft-restore.js": { restoreDraft() {} },
+      "features/composer/input-content.js": { queuedMessageInputDraft: () => ({ text: "", skills: [] }) },
+      "features/composer/prompt-editor.js": {
+        ensureScheduledPromptSpacing: () => 0,
+        focusPromptEditor() {},
+        promptSelection: () => ({ start: 0, end: 0 }),
+        resizeComposerInput() {}
+      },
+      "features/composer/selected-skills.js": { renderSelectedSkills() {} },
+      "features/composer/scheduled-state.js": {
+        scheduledTimeLabel: () => "今天 17:06",
+        setSelectedScheduledAt: value => { selectedScheduledAt = value; }
+      },
+      "features/composer/metrics.js": {
+        composerMetricsContext: () => null,
+        composerMetricsHasTurn: () => false,
+        composerMetricsLatestTurn: () => null,
+        composerMetricsState: null,
+        normalizeComposerMetrics: v => v,
+        renderComposerMetrics() {},
+        resetComposerMetrics() {},
+        setComposerMetricsState() {}
+      },
+      "features/composer/send-state.js": {
+        claudeGiveUpDelayMs: 180_000,
+        clearPendingFeedbackTimer() {},
+        pendingFeedbackReady: () => false,
+        setPendingFeedbackTimer() {}
+      },
+      "features/conversation/pending-state.js": { pending: null, reportMutationError() {} },
+      "features/conversation/receipt-context.js": {
+        beginReceiptActivity: () => () => {},
+        captureReceiptOwner: () => ({}),
+        receiptInView: () => false
+      },
+      "features/conversation/task-plan-scroll.js": { taskPlanScrollHandled: () => false },
+      "features/messages/message-edit.js": { editingMessage: editingMsg },
+      "features/queue/state.js": { editingQueuedMessage: editingQueued },
+      "features/session/capabilities.js": {
+        antigravityThreadId: id => String(id || "").startsWith("agy-"),
+        claudeThreadId: () => false,
+        isActiveThread: () => true,
+        privateInputScope: () => "scope-ui-010",
+        threadReadOnly: () => false
+      },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
+      "features/session/thread-display.js": { rememberThreadDisplay() {} }
+    };
+
+    await withHarnessMocks(
+      mocks,
+      async loader => {
+        const schedMod = await loader.importModule("features/composer/scheduled-message.js");
+        const composerMod = await loader.importModule("features/composer/composer.js");
+        const rulesMod = await loader.importModule("features/composer/composer-rules.js");
+        await fn({
+          schedMod,
+          composerMod,
+          rulesMod,
+          notices,
+          getSelectedScheduledAt: () => selectedScheduledAt,
+          getDateTimeInvalid: () => dateTimeInvalid
+        });
+      },
+      { globals: { document: mockDoc, queueMicrotask: cb => cb() } }
+    );
+  }
+
+  // A. 额度受限 + 存在暂停排队消息 + 运行中（UI-010 图 2）：三处入口全部允许定时发送
+  await runMainUi010Scenario({}, async ({ schedMod, composerMod, rulesMod, getSelectedScheduledAt, getDateTimeInvalid }) => {
+    const mainGuards = composerMod.evaluateMainComposerGuards({ quotaLimited: true, nowMs });
+    const schedGuard = schedMod.evaluateMainScheduleGuard({ quotaLimited: true, nowMs });
+    const addMenu = rulesMod.buildComposerAddMenuOptions({
+      inlineDescriptions: true,
+      scheduledSupported: true,
+      goalSupported: true,
+      guards: mainGuards
+    });
+
+    assert.equal(mainGuards.send.code, ACTION_GUARD_CODES.QUOTA_LIMITED, "额度受限时普通即时发送明确受限");
+    assert.equal(mainGuards.schedule.allowed, true, "composer.js 聚合门禁必须允许定时发送");
+    assert.equal(schedGuard.allowed, true, "scheduled-message.js 弹窗门禁必须允许定时发送");
+    assert.equal(addMenu.find(i => i.value === "scheduled")?.disabled, false, "+ 菜单定时发送必须启用");
+
+    // 打开真实定时弹窗并确认合法未来时间
+    schedMod.openScheduledMessagePicker();
+    const dialog = schedMod.getScheduledMessageDialog();
+    assert.equal(dialog?.open, true, "UI-010 额度受限+排队场景下必须正常打开定时发送弹窗");
+    dialog.scheduleFields.input.value = new Date(futureMs).toISOString();
+    dialog.scheduleFields.confirm.onClick();
+    assert.equal(dialog.open, false);
+    assert.equal(getSelectedScheduledAt(), futureMs, "确认合法时间后应写入定时时间");
+
+    // 已选定时芯片后，主发送按钮门禁自动放行（不受 quotaLimited 阻断）
+    const scheduledSendGuard = composerMod.canSendMainComposerMessage({ quotaLimited: true, nowMs });
+    assert.equal(scheduledSendGuard.allowed, true, "已选合法定时芯片后发送按钮必须放行");
+
+    // 弹窗内选择过去时间必须由 core/action-guards.js 统一拦截并标红
+    schedMod.openScheduledMessagePicker();
+    assert.equal(dialog.open, true);
+    dialog.scheduleFields.input.value = new Date(nowMs - 60_000).toISOString();
+    dialog.scheduleFields.confirm.onClick();
+    assert.equal(dialog.open, true, "非法过去时间不得关闭弹窗");
+    assert.equal(getDateTimeInvalid(), true);
+    assert.equal(dialog.scheduleFields.error.textContent, "请选择未来 24 小时内的时间");
+    dialog.close();
+  });
+
+  // B. 叠加活跃队列编辑态（UI-010 图 1 阻断线索）：+ 菜单、弹窗与 composer.js 三处口径完全一致
+  await runMainUi010Scenario(
+    { editingQueued: { state: "editing", threadId: agyThread.id, editId: "qe-1" } },
+    async ({ schedMod, composerMod, rulesMod, notices }) => {
+      const editingGuards = composerMod.evaluateMainComposerGuards({ quotaLimited: true, nowMs });
+      const editingSchedGuard = schedMod.evaluateMainScheduleGuard({ quotaLimited: true, nowMs });
+      const editingAddMenu = rulesMod.buildComposerAddMenuOptions({
+        inlineDescriptions: true,
+        scheduledSupported: true,
+        goalSupported: true,
+        guards: editingGuards
+      });
+
+      assert.equal(editingGuards.schedule.allowed, false);
+      assert.equal(editingGuards.schedule.code, ACTION_GUARD_CODES.EDITING);
+      assert.deepEqual(editingSchedGuard, editingGuards.schedule, "弹窗门禁与主面板门禁必须 100% 一致");
+      assert.equal(editingAddMenu.find(i => i.value === "scheduled")?.disabled, true);
+      assert.equal(editingAddMenu.find(i => i.value === "scheduled")?.description, "请先完成消息或队列编辑");
+      assert.equal(editingAddMenu.find(i => i.value === "goal")?.disabled, true);
+      assert.equal(editingAddMenu.find(i => i.value === "goal")?.description, "请先完成消息或队列编辑");
+
+      schedMod.openScheduledMessagePicker();
+      assert.equal(schedMod.getScheduledMessageDialog(), null, "队列编辑态下定时弹窗不得打开");
+      assert.equal(notices.at(-1)?.msg, "请先完成消息或队列编辑");
+    }
+  );
+
+  // C. 目标模式互斥：与 + 菜单、composer.js 保持同一门禁原因
+  await runMainUi010Scenario({ initialGoal: "goal-1" }, async ({ schedMod, composerMod, notices }) => {
+    const goalGuards = composerMod.evaluateMainComposerGuards({ nowMs });
+    assert.equal(goalGuards.schedule.code, ACTION_GUARD_CODES.GOAL_MODE_CONFLICT);
+    schedMod.openScheduledMessagePicker();
+    assert.equal(schedMod.getScheduledMessageDialog(), null);
+    assert.equal(notices.at(-1)?.msg, "目标模式不支持定时发送，请先取消目标模式");
+  });
+});
+
+test("UI-010 真实模块集成：session-send-controller.js 与 session-aux-controller.js 定时发送提交及侧边弹窗全链路门禁一致", async () => {
+  const notices = [];
+  const submittedScheduledPayloads = [];
+  let editingQueued = null;
+  let selectedGoal = null;
+  let selectedScheduledAt = Date.now() + 20 * 60_000;
+  let isActive = true;
+
+  const sideThread = {
+    id: "agy-side-ui010",
+    backend: "antigravity",
+    serviceSide: true,
+    ephemeral: false,
+    status: { type: "running" },
+    queuedMessages: [{ id: "q-side-1", text: "排队中", paused: true }],
+    capabilities: { queue: true, supportsSteering: false, goalComposer: true }
+  };
+
+  const mockDoc = {
+    hidden: false,
+    body: makeMiniEl("body"),
+    querySelector: () => null
+  };
+  const mockWin = {
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
+  };
+
+  await withHarnessMocks(
+    {
+      "channels.js": { validateRemoteReceipt: r => r },
+      "diagnostics.js": { recordDiagnostic() {} },
+      "permissions.js": { permissionModeKnown: () => false },
+      "platform.js": { isAndroidContainer: () => false },
+      "recovery-store.js": { recoveryStorageMessage: () => "" },
+      "core/actions.js": {
+        applyQueuedSendResult: () => false,
+        closeComposerMenus() {},
+        loadModels: async () => [],
+        loadSidebar: async () => {},
+        mutate: async () => ({ ok: true }),
+        renderQueueArea() {},
+        renderQueuedEditRecoveryControls() {},
+        resolvePending: async () => {},
+        selectThread: async () => {}
+      },
+      "core/lazy-page.js": { loadDeferredModule: async () => ({}) },
+      "core/pane-registry.js": { readMainSessionState: () => ({ selectionToken: "tok-side" }) },
+      "core/state.js": {
+        connected: true,
+        nativeConnectionVersion: 1,
+        pageLeaving: false,
+        session: {
+          device: { id: "dev-side-ui010" },
+          readOnly: false,
+          capabilities: { scheduledMessages: true, sessionSendMode: true, goalComposer: true }
+        }
+      },
+      "core/stores.js": { recoveryStore: { put: async () => {}, remove: async () => {} } },
+      "core/util.js": { randomId: () => "rand-ui010" },
+      "ui/button.js": {
+        createButton: ({ label, accessibleLabel, onClick }) => Object.assign(makeMiniEl("button", "", label), { ariaLabel: accessibleLabel, onClick })
+      },
+      "ui/datetime.js": {
+        closeDateTimePicker() {},
+        createDateTimePicker: ({ className }) => makeMiniEl("input", className),
+        setDateTimeBounds(el, { min, max }) { el.min = min; el.max = max; },
+        setDateTimeInvalid() {},
+        setDateTimeValue(el, ms) { el.value = new Date(ms).toISOString(); }
+      },
+      "ui/dialog.js": {
+        confirmAction: async () => true,
+        createModalDialog: ({ className, onClose }) => {
+          const dialog = makeMiniEl("dialog", className);
+          dialog.close = () => { dialog.open = false; onClose?.(); };
+          return { dialog, body: makeMiniEl("div"), foot: makeMiniEl("div"), open: () => { dialog.open = true; } };
+        }
+      },
+      "ui/dom.js": {
+        $: () => null,
+        element: (tag, cls, text) => makeMiniEl(tag, cls, text),
+        button: (label, ariaLabel, onClick, cls) => Object.assign(makeMiniEl("button", cls, label), { ariaLabel, onClick })
+      },
+      "ui/notice.js": { notice: (msg, err) => notices.push({ msg, err: Boolean(err) }) },
+      "ui/popup.js": { closePopup() {} },
+      "ui/tooltip.js": { composerTooltips: { update() {}, clearContent() {}, setHooks() {}, isOpen: () => false } },
+      "features/api.js": { api: async () => ({}) },
+      "features/approvals.js": { renderApprovals() {} },
+      "features/claude-notices.js": { renderClaudeControlNotices() {} },
+      "features/conversation/compaction.js": {
+        compactContextForThread: async () => {},
+        compactionInProgress: () => false,
+        compactionLocked: () => false,
+        compactionModelChoice: () => null,
+        compactionQueueSendReason: () => "",
+        currentCompaction: () => null,
+        renderCompactionBanner() {}
+      },
+      "features/conversation/history-state.js": { clearThreadInlineError() {}, setThreadInlineError() {} },
+      "features/conversation/pending-state.js": { pending: null },
+      "features/conversation/pending-store.js": { savePending() {} },
+      "features/conversation/receipt-context.js": {
+        beginReceiptActivity: () => () => {},
+        captureReceiptOwner: p => ({ payload: p }),
+        receiptActivityForPayload: () => null,
+        receiptActivityForThread: () => null,
+        receiptInView: () => false,
+        receiptNotice: (_owner, msg, err) => notices.push({ msg, err: Boolean(err) }),
+        receiptOwnerKey: p => p?.threadId || ""
+      },
+      "features/conversation/receipt-registry.js": {
+        receiptById: () => null,
+        receiptForPayload: () => null,
+        retryReceipt() {}
+      },
+      "features/conversation/session-model.js": { isVersionedQueueSnapshot: () => false },
+      "features/conversation/stream-pacer.js": { flushStreamPacer() {} },
+      "features/conversation/turn-error.js": { isRetryableTurnError: () => false },
+      "features/goal/composer.js": {
+        antigravityUnsupportedGoalControl: () => "",
+        goalComposerReason: () => ""
+      },
+      "features/goal/composer-submission.js": {
+        applyGoalComposerReceipt: async () => {},
+        manuallyResolveGoalComposer: async () => {},
+        renderGoalComposerRecovery() {}
+      },
+      "features/goal/state.js": {
+        goalComposerAction: () => false,
+        goalComposerRecoveries: new Map(),
+        goalRecordThreadId: () => ""
+      },
+      "features/goal/status.js": {
+        createGoalStatusController: () => ({ render() {}, stopTimer() {}, onRebind() {}, dispose() {} })
+      },
+      "features/messages/message-edit.js": { editingMessage: null, setEditingMessage() {} },
+      "features/messages/user-content.js": { messageCopyText: () => "" },
+      "features/queue/queue.js": {
+        finishQueueDrag() {},
+        isQueuedSendResult: () => false,
+        reconcileQueuedEditRecovery() {}
+      },
+      "features/queue/queued-edit.js": { submitQueuedMessageEdit: async () => true },
+      "features/queue/sent-display.js": { confirmSendDisplay() {}, finishSendDisplay() {}, rememberSendDisplay() {} },
+      "features/queue/state.js": {
+        get editingQueuedMessage() { return editingQueued; },
+        getPaneEditingQueuedMessage: () => editingQueued,
+        queueDrag: null,
+        queuedEditActions: new Set(),
+        queuedEdits: new Map()
+      },
+      "features/session/action-capabilities.js": {
+        antigravityCommandSupported: () => true,
+        claudeCommandSupported: () => true
+      },
+      "features/session/capabilities.js": {
+        antigravityThreadId: () => true,
+        backendCapability: () => true,
+        backendConnected: () => true,
+        claudeNativeQueue: () => true,
+        claudeThreadId: () => false,
+        conversationBackend: () => "antigravity",
+        privateInputScope: () => "scope-side-ui010",
+        threadReadOnly: () => false
+      },
+      "features/session/instances.js": {
+        conversationInstanceId: () => "antigravity:local",
+        sessionInstanceEnabled: () => true
+      },
+      "features/session/related.js": { renderRelatedOperationStatus() {} },
+      "features/session/thread-cache.js": { currentThreadDisplay: () => null },
+      "features/session/thread-display.js": { rememberThreadDisplay() {} },
+      "features/settings/shared-state.js": { sharedSettingsState: { settings: {} } },
+      "features/sidebar/deletion-state.js": { threadDeleted: () => false, threadDeletionLocked: () => false },
+      "features/composer/creation-state.js": { codexCreationDefaultsState: null, creationProject: "" },
+      "features/composer/draft-restore.js": { recoverFailedInput: async () => {} },
+      "features/composer/drafts.js": {
+        deleteDraft() {},
+        failedInputRecoveries: new Map(),
+        inputDraftEmpty: () => false,
+        isNewDraftKey: () => false,
+        matchingDraft: () => false,
+        newDraftKey: () => "$new",
+        persistInputDraft: async () => {},
+        persistQueuedEditDraft: async () => {},
+        persistQueuedEdits() {},
+        persistSmallInputRecoveries() {},
+        queueAnchorDrafts: new Map(),
+        recoveryGeneration: 1,
+        rememberQueuedMessageEdit() {},
+        sameQueueInsertBeforeIds: () => true,
+        scheduledMessageDrafts: new Map(),
+        storeDraft() {},
+        storedDraft: () => ({ text: "" }),
+        submittedDrafts: new WeakMap()
+      },
+      "features/composer/input-content.js": {
+        composerInputContent: draft => ({
+          prompt: draft.text,
+          images: [],
+          files: [],
+          quotes: [],
+          composerDraft: draft
+        })
+      },
+      "features/composer/metrics.js": {
+        composerMetricNumber: () => 0,
+        composerMetricsCacheCountdown: () => null,
+        composerMetricsCompact: () => "",
+        composerMetricsDetail: () => null,
+        composerMetricsHasTurn: () => false,
+        composerMetricsNumber: () => false,
+        composerMetricsTimingSummary: () => ({ timingData: null, details: [], modelDurationDetail: "" }),
+        composerMetricsTurnDuration: () => null,
+        composerMetricsTurnTimings: () => null,
+        normalizeComposerMetrics: () => null,
+        tokenCount: () => "0"
+      },
+      "features/composer/model-catalog.js": {
+        modelContext: () => ({}),
+        modelForId: () => null,
+        readModelCatalogForInstance: () => ({ models: [], defaults: {}, loadedAt: Date.now(), error: "" }),
+        rememberRemoteFastPreference() {}
+      },
+      "features/composer/new-chat-settings.js": {
+        codexCreationDefaultsKey: () => "",
+        loadCodexCreationDefaults: async () => ({}),
+        newAntigravityPermissionMode: () => "default",
+        newChatPreferenceScope: () => "",
+        newClaudePermissionMode: () => "configured",
+        newCodexPermissionMode: () => "configured",
+        rememberedNewChatModel: () => null,
+        rememberedNewChatSettings: () => null,
+        selectCreatedThread: async () => {}
+      },
+      "features/composer/options-state.js": {
+        draftPermissionBackends: new Map(),
+        draftPermissionChoices: new Map(),
+        getModelSettingsVersion: () => 0,
+        instancePermissionCatalogs: new Map(),
+        modelDefaults: {},
+        modelLoadError: "",
+        modelSettingsVersion: 0,
+        models: [],
+        modelsLoadedAt: Date.now(),
+        remoteFastWrites: new Map(),
+        remoteFastWriting: null,
+        selectedDraftFast: false,
+        setRemoteFastState() {},
+        setRemoteFastWriting() {},
+        setSelectedDraftFast() {}
+      },
+      "features/composer/permissions.js": { loadInstancePermissionCatalog: async () => {} },
+      "features/composer/prompt-editor.js": {
+        composerPrompt: text => text,
+        ensureScheduledPromptSpacing: () => 0,
+        focusPromptEditor() {},
+        promptPlainText: el => el.value || "",
+        promptSelection: () => ({ start: 0, end: 0 }),
+        resizeEditorInput() {},
+        sameSkills: () => true,
+        syncSelectedSkillsFromPrompt() {},
+        writePromptContent(el, text) { el.value = text; }
+      },
+      "features/composer/prompt-optimization-state.js": {
+        cancelPromptOptimizationForScope() {},
+        clampPromptOptimizationFileMentions: x => x,
+        clampPromptOptimizationInlineQuotes: x => x,
+        clampPromptOptimizationSkills: x => x,
+        normalizePromptOptimizationText: x => x,
+        promptOptimizationHosts: new Set(),
+        promptOptimizationScopeKey: () => "",
+        promptOptimizationSignature: () => "",
+        promptOptimizations: new Map(),
+        prunePromptOptimizations() {},
+        registerPromptOptimizationHost: () => () => {}
+      },
+      "features/composer/scheduled-message.js": {
+        getScheduledMessageDialog: () => null,
+        openScheduledMessagePicker() {},
+        reloadScheduledMessages: async () => {},
+        renderScheduledMessages() {},
+        submitScheduledMessage: async payload => {
+          submittedScheduledPayloads.push(payload);
+          return { ok: true };
+        }
+      },
+      "features/composer/scheduled-state.js": { scheduledTimeLabel: () => "今天 17:06" },
+      "features/composer/send-state.js": {
+        claudeGiveUpDelayMs: 180_000,
+        pendingFeedbackReady: () => false,
+        prepareClaudeProjectCreation: async () => true,
+        sendSyncSatisfied: () => true
+      },
+      "features/composer/send-timing.js": { beginSendTiming: () => null },
+      "features/composer/skill-catalog.js": { catalogUsable: () => true }
+    },
+    async loader => {
+      const { createSessionSendController } = await loader.importModule("features/composer/session-send-controller.js");
+      const { createSessionAuxController } = await loader.importModule("features/composer/session-aux-controller.js");
+
+      const prompt = makeMiniEl("textarea");
+      prompt.value = "继续";
+      const pane = {
+        primaryMain: false,
+        visible: true,
+        bindingEpoch: 1,
+        bindingToken: "tok-side-1",
+        threadId: sideThread.id,
+        root: makeMiniEl("div"),
+        state: { thread: sideThread, turns: new Map(), queueVersion: 1, goalVersion: 0 },
+        isActiveThread: () => isActive,
+        scheduleMessages() {},
+        reloadThread: async () => {},
+        reloadQueue: async () => {}
+      };
+      const sharedState = {
+        sending: false,
+        stopping: false,
+        selectedSkills: [],
+        selectedFileMentions: [],
+        selectedInlineQuotes: [],
+        quotedReferences: [],
+        get selectedGoal() { return selectedGoal; },
+        set selectedGoal(v) { selectedGoal = v; },
+        get selectedScheduledAt() { return selectedScheduledAt; },
+        set selectedScheduledAt(v) { selectedScheduledAt = v; },
+        selectedModel: "",
+        selectedEffort: "",
+        modelChoiceVersion: 0
+      };
+      const attachments = {
+        isLoading: () => false,
+        snapshot: () => [],
+        imagesPayload: () => [],
+        localInputsPayload: () => [],
+        stagedImageConversionNote: () => "",
+        clear() {},
+        setAttachments() {}
+      };
+      const caps = {
+        fixedThread: true,
+        allowCreating: false,
+        queuedEdit: true,
+        allowEdit: false,
+        fullScheduledControls: false,
+        fullGoalControls: false
+      };
+
+      const auxCtrl = createSessionAuxController({
+        pane,
+        capabilities: caps,
+        getThreadId: () => sideThread.id,
+        isCreating: () => false,
+        getOwnerScope: () => "scope-side-ui010",
+        getDraftKey: () => sideThread.id,
+        dom: {
+          prompt,
+          queuedArea: makeMiniEl("div"),
+          scheduledArea: makeMiniEl("div"),
+          goalArea: makeMiniEl("div"),
+          pendingArea: makeMiniEl("div"),
+          approvalArea: makeMiniEl("div"),
+          metricsNode: makeMiniEl("div")
+        },
+        state: sharedState,
+        attachments,
+        isDisposed: () => false,
+        isScopeValid: () => true,
+        isMissing: () => false,
+        isReadOnly: () => false,
+        activeThread: () => sideThread,
+        activePaneBackend: () => "antigravity",
+        activePaneInstanceId: () => "antigravity:local",
+        canTakeFocus: () => false,
+        draftSnapshot: () => ({ text: prompt.value }),
+        rememberDraft() {},
+        restoreDraft() {},
+        updateComposer() {}
+      });
+
+      const sendCtrl = createSessionSendController({
+        pane,
+        capabilities: caps,
+        getThreadId: () => sideThread.id,
+        isCreating: () => false,
+        getOwnerScope: () => "scope-side-ui010",
+        getDraftKey: () => sideThread.id,
+        dom: {
+          prompt,
+          optimizeBtn: makeMiniEl("button"),
+          fastBtn: makeMiniEl("button"),
+          ownershipRetryBtn: makeMiniEl("button"),
+          ownershipReleaseBtn: makeMiniEl("button"),
+          permissionsBtn: makeMiniEl("button"),
+          projectSelect: null
+        },
+        state: sharedState,
+        attachments,
+        isDisposed: () => false,
+        isScopeValid: () => true,
+        isReadOnly: () => false,
+        activeThread: () => sideThread,
+        activePaneBackend: () => "antigravity",
+        activePaneInstanceId: () => "antigravity:local",
+        effectiveModelId: () => "gemini-2.5",
+        effectiveEffort: () => "",
+        canTakeFocus: () => false,
+        updateComposer() {},
+        renderPendingArea() {},
+        loadScheduledMessages: async () => {}
+      });
+
+      // 1) 额度受限 + 暂停排队 + 运行中：侧边弹窗门禁与发送控制器评估完全一致且均放行定时发送
+      const auxGuard = auxCtrl.evaluateScheduleGuard({ quotaLimited: true });
+      const sendGuards = sendCtrl.evaluateActionGuards({ quotaLimited: true, hasDraft: true });
+      assert.equal(auxGuard.allowed, true);
+      assert.equal(sendGuards.schedule.allowed, true);
+      assert.equal(sendGuards.send.allowed, true, "已选合法未来定时芯片时主发送委托定时门禁并放行");
+
+      // 侧边目标模式在已选定时发送时优先命中定时互斥，清空定时芯片后命中 Antigravity 执行中，均由 canStartGoal 单源驱动
+      assert.equal(sendCtrl.goalComposerReason(), "目标模式与定时发送不能同时使用，请先取消定时发送");
+      const savedSchedule = selectedScheduledAt;
+      selectedScheduledAt = null;
+      assert.match(sendCtrl.goalComposerReason(), /Antigravity/);
+      selectedScheduledAt = savedSchedule;
+
+      // 已选合法未来定时芯片 -> sendMessage 成功直达 submitScheduledMessage
+      await sendCtrl.sendMessage();
+      assert.equal(submittedScheduledPayloads.length, 1);
+      assert.equal(submittedScheduledPayloads[0].threadId, sideThread.id);
+      assert.equal(submittedScheduledPayloads[0].prompt, "继续");
+
+      // 2) 已选定时芯片时间过期 -> sendMessage 经 canScheduleMessage 统一拦截且不发请求
+      notices.length = 0;
+      selectedScheduledAt = Date.now() - 5000;
+      await sendCtrl.sendMessage();
+      assert.equal(submittedScheduledPayloads.length, 1, "过期定时时间不得穿透提交");
+      assert.equal(notices.at(-1)?.msg, "请选择未来 24 小时内的时间");
+
+      // 3) 侧边面板队列编辑态 -> openSchedulePicker 经 canScheduleMessage 拦截并展示统一文案
+      notices.length = 0;
+      editingQueued = { state: "editing", threadId: sideThread.id, editId: "qe-side" };
+      await auxCtrl.openSchedulePicker();
+      assert.equal(auxCtrl.getScheduleDialog(), null, "侧边队列编辑态不得打开定时发送弹窗");
+      assert.equal(notices.at(-1)?.msg, "请先完成消息或队列编辑");
+
+      // 4) 解除编辑态后，即使仍处于运行中与暂停排队，侧边 openSchedulePicker 正常打开弹窗
+      editingQueued = null;
+      selectedScheduledAt = Date.now() + 25 * 60_000;
+      await auxCtrl.openSchedulePicker();
+      assert.equal(auxCtrl.getScheduleDialog()?.open, true, "侧边非编辑态在运行中与排队场景下必须可打开定时弹窗");
+
+      auxCtrl.dispose();
+      sendCtrl.dispose();
+    },
+    { globals: { document: mockDoc, window: mockWin, matchMedia: mockWin.matchMedia, queueMicrotask: fn => fn() } }
+  );
 });

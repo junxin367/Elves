@@ -3,6 +3,7 @@
 // 唯一归主面板实例（ConversationPane）持有，其余模块通过 core/pane-registry.js 的 readMainSessionState() 只读访问。
 
 import { $ } from "../ui/dom.js";
+import { createStore } from "./store.js";
 
 /**
  * @typedef {Object} SessionDevice
@@ -152,7 +153,11 @@ export let transportConnected = null;
  * @param {boolean | null | undefined} value
  * @returns {boolean | null}
  */
-export function setTransportConnected(value) { return transportConnected = value == null ? null : !!value; }
+export function setTransportConnected(value) {
+  transportConnected = value == null ? null : !!value;
+  coreStateStore.patchState({ transportConnected }, "setTransportConnected");
+  return transportConnected;
+}
 
 /**
  * @param {boolean} value
@@ -186,3 +191,230 @@ export let stopping = false;
  * @returns {boolean}
  */
 export function setStopping(value) { return stopping = value; }
+
+/**
+ * 应用级核心运行时状态快照（由 core/store.js 响应式单向写通道承载）。
+ *
+ * @typedef {Object} CoreRuntimeState
+ * @property {boolean} connected - 主会话当前所选后端服务是否在线
+ * @property {boolean | null} transportConnected - 浏览器与 Harness 传输层是否在线（null 表示尚未由连接层接管）
+ * @property {boolean} connecting - 是否正处于建连/重连过渡期
+ * @property {boolean} busy - 当前是否存在全局在途提交活动
+ * @property {boolean} stopping - 当前是否正在停止任务
+ * @property {boolean} pageLeaving - 页面是否正在离开/卸载
+ * @property {boolean} pageVisible - 当前页面是否处于前台可见态
+ * @property {string} activeRoute - 当前激活的主导航视图路由（如 "sessions" / "scheduled-tasks" / "remote"）
+ * @property {number} nativeConnectionVersion - 原生连接代次版本号
+ * @property {string} serverVersion - 服务端版本号（未上报时为空字符串）
+ * @property {string} appVersion - 客户端/网页应用版本号（未上报时为空字符串）
+ * @property {boolean} readOnly - 当前会话授权是否只读
+ * @property {string} deviceId - 当前已授权设备 ID（未授权时为空字符串）
+ */
+
+/**
+ * @typedef {{ [K in keyof CoreRuntimeState]?: CoreRuntimeState[K] }} CoreRuntimeStatePatch
+ */
+
+/**
+ * @returns {CoreRuntimeState}
+ */
+function createInitialCoreRuntimeState() {
+  return {
+    connected: false,
+    transportConnected: null,
+    connecting: false,
+    busy: false,
+    stopping: false,
+    pageLeaving: false,
+    pageVisible: typeof document !== "undefined" ? !document.hidden : true,
+    activeRoute: "sessions",
+    nativeConnectionVersion: 0,
+    serverVersion: "",
+    appVersion: "",
+    readOnly: false,
+    deviceId: ""
+  };
+}
+
+// ARCH-003 响应式核心运行时状态 Store：
+// 追踪连接态、传输层在线态、页面可见性、主导航路由与版本信息，支持单调 revision 与细粒度切片订阅；
+// 既有 7 个单行 `setXxx(value)` 必须保持原始单行格式以兼容旧 VM 辅助 scripts/harness-source.mjs，
+// 响应式写入与双向镜像统一经由 syncCoreStateStore / updateConnectionState / setTransportConnected 收口。
+/** @type {import("./store.js").Store<CoreRuntimeState>} */
+export const coreStateStore = createStore(createInitialCoreRuntimeState());
+
+/**
+ * 从当前模块级共享变量与 session 元信息采集核心状态镜像，确保通过旧单行 setter 写入后也能无损收敛到 Store。
+ *
+ * @returns {CoreRuntimeStatePatch}
+ */
+function readLegacyCoreStateMirror() {
+  const current = coreStateStore.getState();
+  const sessionRecord = /** @type {(SessionState & { serverVersion?: string, appVersion?: string, version?: string }) | null} */ (session);
+  const serverVersion = typeof sessionRecord?.serverVersion === "string"
+    ? sessionRecord.serverVersion
+    : (typeof sessionRecord?.version === "string" ? sessionRecord.version : current.serverVersion);
+  const appVersion = typeof sessionRecord?.appVersion === "string"
+    ? sessionRecord.appVersion
+    : current.appVersion;
+  return {
+    connected: Boolean(connected),
+    transportConnected: transportConnected == null ? null : Boolean(transportConnected),
+    busy: Boolean(busy),
+    stopping: Boolean(stopping),
+    pageLeaving: Boolean(pageLeaving),
+    pageVisible: typeof document !== "undefined" ? !document.hidden : current.pageVisible,
+    nativeConnectionVersion: Number.isFinite(nativeConnectionVersion) ? nativeConnectionVersion : 0,
+    serverVersion,
+    appVersion,
+    readOnly: session?.readOnly === true,
+    deviceId: typeof session?.device?.id === "string" ? session.device.id : ""
+  };
+}
+
+/**
+ * 将既有模块级状态与可选增量 patch 原子同步至 coreStateStore；
+ * 当 patch 显式传入连接/任务/离开字段时反向同步模块级导出变量，保障新旧消费者口径一致。
+ *
+ * @param {CoreRuntimeStatePatch | null | undefined} [patch]
+ * @param {unknown} [meta]
+ * @returns {boolean}
+ */
+export function syncCoreStateStore(patch = null, meta) {
+  /** @type {CoreRuntimeStatePatch} */
+  const nextPatch = readLegacyCoreStateMirror();
+  if (patch && typeof patch === "object") {
+    if (typeof patch.connected === "boolean") {
+      connected = patch.connected;
+      nextPatch.connected = patch.connected;
+    }
+    if (patch.transportConnected !== undefined) {
+      transportConnected = patch.transportConnected == null ? null : Boolean(patch.transportConnected);
+      nextPatch.transportConnected = transportConnected;
+    }
+    if (typeof patch.connecting === "boolean") {
+      nextPatch.connecting = patch.connecting;
+    }
+    if (typeof patch.busy === "boolean") {
+      busy = patch.busy;
+      nextPatch.busy = patch.busy;
+    }
+    if (typeof patch.stopping === "boolean") {
+      stopping = patch.stopping;
+      nextPatch.stopping = patch.stopping;
+    }
+    if (typeof patch.pageLeaving === "boolean") {
+      pageLeaving = patch.pageLeaving;
+      nextPatch.pageLeaving = patch.pageLeaving;
+    }
+    if (typeof patch.pageVisible === "boolean") {
+      nextPatch.pageVisible = patch.pageVisible;
+    }
+    if (typeof patch.activeRoute === "string") {
+      nextPatch.activeRoute = patch.activeRoute;
+    }
+    if (typeof patch.nativeConnectionVersion === "number" && Number.isFinite(patch.nativeConnectionVersion)) {
+      nativeConnectionVersion = patch.nativeConnectionVersion;
+      nextPatch.nativeConnectionVersion = patch.nativeConnectionVersion;
+    }
+    if (typeof patch.serverVersion === "string") {
+      nextPatch.serverVersion = patch.serverVersion;
+    }
+    if (typeof patch.appVersion === "string") {
+      nextPatch.appVersion = patch.appVersion;
+    }
+    if (typeof patch.readOnly === "boolean") {
+      nextPatch.readOnly = patch.readOnly;
+    }
+    if (typeof patch.deviceId === "string") {
+      nextPatch.deviceId = patch.deviceId;
+    }
+  }
+  return coreStateStore.patchState(nextPatch, meta);
+}
+
+/**
+ * 响应式连接态写入桥接：在事务批处理内同步连接状态、传输层在线态、重连过渡态与服务端/应用版本。
+ *
+ * @param {{
+ *   connected?: boolean,
+ *   transportConnected?: boolean | null,
+ *   connecting?: boolean,
+ *   nativeConnectionVersion?: number,
+ *   serverVersion?: string,
+ *   appVersion?: string
+ * }} patch
+ * @param {unknown} [meta]
+ * @returns {boolean}
+ */
+export function updateConnectionState(patch, meta = "connection") {
+  return coreStateStore.batch(() => syncCoreStateStore(patch, meta));
+}
+
+/**
+ * 获取当前不可变核心运行时状态快照。
+ *
+ * @returns {CoreRuntimeState}
+ */
+export function getCoreState() {
+  return coreStateStore.getState();
+}
+
+/**
+ * 获取核心运行时状态 Store 的单调递增版本号。
+ *
+ * @returns {number}
+ */
+export function getCoreStateRevision() {
+  return coreStateStore.getRevision();
+}
+
+/**
+ * 订阅核心运行时状态全量变更，返回幂等退订函数。
+ *
+ * @param {import("./store.js").StoreListener<CoreRuntimeState>} listener
+ * @returns {() => void}
+ */
+export function subscribeCoreState(listener) {
+  return coreStateStore.subscribe(listener);
+}
+
+/**
+ * 选择性订阅核心运行时状态的派生切片，仅在切片值变化时触发通知。
+ *
+ * @template T
+ * @param {import("./store.js").StoreSelector<CoreRuntimeState, T>} selector
+ * @param {import("./store.js").SelectorListener<T>} listener
+ * @param {((a: T, b: T) => boolean) | import("./store.js").SelectorSubscribeOptions<T>} [equalsOrOptions]
+ * @returns {() => void}
+ */
+export function subscribeCoreStateSelector(selector, listener, equalsOrOptions) {
+  return coreStateStore.subscribeSelector(selector, listener, equalsOrOptions);
+}
+
+/**
+ * 事务批处理：合并多次核心状态更新为单次订阅派发。
+ *
+ * @template R
+ * @param {() => R} fn
+ * @returns {R}
+ */
+export function batchCoreState(fn) {
+  return coreStateStore.batch(fn);
+}
+
+/**
+ * 重置核心运行时状态 Store 至初始化基线快照，并同步归零基础状态标志。
+ *
+ * @param {unknown} [meta]
+ * @returns {boolean}
+ */
+export function resetCoreStateStore(meta = "reset") {
+  connected = false;
+  transportConnected = null;
+  busy = false;
+  stopping = false;
+  pageLeaving = false;
+  nativeConnectionVersion = 0;
+  return coreStateStore.reset(meta);
+}

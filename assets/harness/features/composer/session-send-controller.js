@@ -7,6 +7,14 @@ import { isCommandSkillPath } from "../../skill-path.js";
 import { recordDiagnostic } from "../../diagnostics.js";
 import { permissionModeKnown } from "../../permissions.js";
 import { applyQueuedSendResult, loadModels, loadSidebar, mutate, resolvePending, selectThread } from "../../core/actions.js";
+import {
+  ACTION_GUARD_CODES,
+  canScheduleMessage,
+  canSendMessage,
+  canStartGoal,
+  canStopTurn,
+  evaluateComposerGuards
+} from "../../core/action-guards.js";
 import { loadDeferredModule } from "../../core/lazy-page.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { connected, nativeConnectionVersion, pageLeaving, session } from "../../core/state.js";
@@ -153,6 +161,88 @@ export function createSessionSendController({
   const creatingNow = () => capabilities.allowCreating === true && isCreating();
   const currentKey = () => getDraftKey();
   const currentScope = () => getOwnerScope();
+  const isPaneOnlineNow = () => (typeof pane !== "undefined" && !pane.primaryMain
+    && typeof backendConnected === "function" && typeof activePaneBackend === "function"
+    ? backendConnected(activePaneBackend())
+    : connected);
+
+  // ARCH-003 / UI-010 集中式门禁快照：发送、定时发送、目标模式与停止任务统一向 core/action-guards.js 输送同源状态，
+  // 消除发送控制器、+ 菜单与定时时间弹窗之间各自拼装条件导致的可用性漂移。
+  function buildComposerGuardSnapshot(overrides = {}) {
+    const wasCreating = typeof overrides.creating === "boolean" ? overrides.creating : creatingNow();
+    const id = wasCreating ? "" : currentThreadId();
+    const t = wasCreating ? null : activeThread();
+    const backend = activePaneBackend();
+    const instanceId = activePaneInstanceId();
+    const activity = id
+      ? receiptActivityForThread(id)
+      : (wasCreating && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
+        : null);
+    const activeQueuedEdit = capabilities.queuedEdit === true
+      ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)
+      : null;
+    const editingMsg = capabilities.allowEdit === true && Boolean(editingMessage);
+    const isTemporarySideThread = Boolean(
+      t && (capabilities.fixedThread === true || t.serviceSide === true || typeof t.ephemeral === "boolean") && t.ephemeral !== false
+    );
+    const cmdCtx = { creating: wasCreating, threadId: id, thread: t, instanceId, projectId: projectSelect?.value || "" };
+    const backendGoalReady = backend === "claude" ? claudeCommandSupported("goal", cmdCtx)
+      : backend === "antigravity" ? antigravityCommandSupported("goal", cmdCtx)
+      : true;
+    const supportsGoal = backendGoalReady
+      && supportsSessionGoalComposer(t, { creating: wasCreating, fixedThread: capabilities.fixedThread === true })
+      && (backend === "claude" || backend === "antigravity" || capabilities.fixedThread === true || session?.capabilities?.goalComposer !== false);
+    const supportsQueue = backend === "claude"
+      ? Boolean(typeof claudeNativeQueue === "function" ? claudeNativeQueue(t, backend) : true)
+      : (typeof t?.capabilities?.queue === "boolean" ? t.capabilities.queue : true);
+    const goalObjective = typeof t?.goal?.objective === "string" ? t.goal.objective.trim() : "";
+    const goalStatus = typeof t?.goal?.status === "string" ? t.goal.status : "";
+    const hasUnfinishedGoal = !wasCreating && !isTemporarySideThread
+      && Boolean(goalObjective && goalStatus && goalStatus !== "complete" && goalStatus !== "completed");
+    const selectedScheduledAt = !state.selectedGoal && Number.isSafeInteger(state.selectedScheduledAt) && state.selectedScheduledAt > 0
+      ? state.selectedScheduledAt
+      : null;
+    return {
+      thread: t,
+      threadId: id || null,
+      connected: Boolean(isPaneOnlineNow()),
+      instanceEnabled: !instanceId || sessionInstanceEnabled(instanceId),
+      readOnly: Boolean(isReadOnly()),
+      ownedElsewhere: Boolean(t && isThreadOwnedElsewhere(t)),
+      deleting: !wasCreating && Boolean(id && (threadDeletionLocked(id) || threadDeleted(id))),
+      creating: wasCreating,
+      hasThread: Boolean(id && t && pane.state?.thread?.id === id),
+      backend,
+      running: !wasCreating && Boolean(pane?.isActiveThread?.()),
+      compacting: !wasCreating && Boolean(id && compactionLocked(id)),
+      busySending: Boolean(state.sending || activity?.busy),
+      busyStopping: Boolean(state.stopping || activity?.stopping),
+      pendingReceipt: Boolean(hasPendingReceipt()),
+      hasUnfinishedGoal,
+      goalMode: Boolean(state.selectedGoal),
+      scheduling: selectedScheduledAt !== null,
+      scheduledAtMs: selectedScheduledAt,
+      editingMessage: editingMsg,
+      editingQueued: Boolean(activeQueuedEdit),
+      editingQueuedLoading: Boolean(activeQueuedEdit?.state === "starting" || activeQueuedEdit?.hydrating),
+      isTemporarySideThread,
+      supportsSendMode: session?.capabilities?.sessionSendMode === true,
+      supportsQueue,
+      supportsScheduled: session?.capabilities?.scheduledMessages === true,
+      supportsGoal,
+      attachmentsLoading: Boolean(attachments?.isLoading?.()),
+      permissionsSaving: permissionsBtn?.dataset?.saving === "true",
+      fastSaving: Boolean(isFastWritingNow()),
+      goalRecoveryUnknown: Boolean(id && goalComposerRecoveries.get(id)?.recoveryState === "unknown"),
+      ...overrides
+    };
+  }
+
+  function evaluateActionGuards(overrides = {}) {
+    if (typeof evaluateComposerGuards !== "function") return null;
+    return evaluateComposerGuards(buildComposerGuardSnapshot(overrides));
+  }
 
   function focusPromptEndIfAllowed(selectEnd = true) {
     if (!canTakeFocus()) return false;
@@ -438,17 +528,33 @@ export function createSessionSendController({
     return rec.selectionToken === pane.state.bindingToken;
   }
 
-  function resolveGoalComposerBlockReason({ submitting = false } = {}) {
-    if (capabilities.fullGoalControls === true) {
-      return mainGoalComposerReason({ submitting });
-    }
+  function resolveGoalComposerBlockReason({ submitting = false, ignoreScheduleConflict = false } = {}) {
     const id = currentThreadId();
+    const paneBackend = activePaneBackend();
+    if (capabilities.fullGoalControls === true) {
+      const mainReason = mainGoalComposerReason({ submitting });
+      if (mainReason) return mainReason;
+      if (typeof canStartGoal === "function" && typeof buildComposerGuardSnapshot === "function") {
+        const guard = canStartGoal(buildComposerGuardSnapshot({
+          scheduling: ignoreScheduleConflict ? false : Boolean(state.selectedScheduledAt),
+          compacting: Boolean((submitting || paneBackend === "antigravity") && id && compactionLocked(id))
+        }));
+        return guard.allowed ? "" : guard.reason;
+      }
+      return "";
+    }
+    if (typeof canStartGoal === "function" && typeof buildComposerGuardSnapshot === "function") {
+      const guard = canStartGoal(buildComposerGuardSnapshot({
+        scheduling: ignoreScheduleConflict ? false : Boolean(state.selectedScheduledAt)
+      }));
+      return guard.allowed ? "" : guard.reason;
+    }
+    // 兼容旧 vm 源码切片剥离 import 后的侧边目标兜底规则。
     const t = activeThread();
     if (!supportsSessionGoalComposer(t, { creating: creatingNow(), fixedThread: capabilities.fixedThread === true })) {
       return "当前会话不支持目标模式";
     }
     if (compactionLocked(id)) return "请等待上下文压缩完成后再设置目标";
-    const paneBackend = activePaneBackend();
     if (paneBackend === "antigravity" && pane.isActiveThread()) {
       return "请等待 Antigravity 结束当前执行后再创建目标";
     }
@@ -1372,13 +1478,41 @@ export function createSessionSendController({
         : null);
     const isOnlineNow = () => (typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
       ? backendConnected(activePaneBackend()) : connected);
-    if ((!wasCreating && !t) || isReadOnly() || state.sending || state.stopping
-        || activity?.busy || activity?.stopping || !isOnlineNow()) return;
-    if (hasPendingReceipt()) {
-      notice("上次操作结果尚未确认，请先核对回执后再发送。", true);
-      return;
+    const preSendGuard = typeof canSendMessage === "function" && typeof buildComposerGuardSnapshot === "function"
+      ? canSendMessage(buildComposerGuardSnapshot({
+          creating: wasCreating,
+          hasDraft: true,
+          goalMode: false,
+          scheduling: false,
+          scheduledAtMs: null,
+          quotaLimited: false,
+          running: false,
+          compacting: false
+        }))
+      : null;
+    if (preSendGuard) {
+      if (!preSendGuard.allowed) {
+        const codes = typeof ACTION_GUARD_CODES !== "undefined" ? ACTION_GUARD_CODES : null;
+        if (preSendGuard.code === (codes?.PENDING_RECEIPT || "pending_receipt")) {
+          notice("上次操作结果尚未确认，请先核对回执后再发送。", true);
+        } else if (preSendGuard.code === (codes?.ATTACHMENTS_LOADING || "attachments_loading")) {
+          notice("附件正在读取，请稍候再发送");
+        } else if (preSendGuard.code === (codes?.FAST_SAVING || "fast_saving")) {
+          notice("正在保存 Fast 设置，请稍后再发送");
+        } else if (preSendGuard.code === (codes?.PERMISSIONS_SAVING || "permissions_saving")) {
+          notice("正在保存权限，请稍后发送");
+        }
+        return;
+      }
+    } else {
+      if ((!wasCreating && !t) || isReadOnly() || state.sending || state.stopping
+          || activity?.busy || activity?.stopping || !isOnlineNow()) return;
+      if (hasPendingReceipt()) {
+        notice("上次操作结果尚未确认，请先核对回执后再发送。", true);
+        return;
+      }
+      if (attachments.isLoading()) { notice("附件正在读取，请稍候再发送"); return; }
     }
-    if (attachments.isLoading()) { notice("附件正在读取，请稍候再发送"); return; }
 
     const timingNow = () => globalThis.performance?.now?.() ?? Date.now();
     // 用户要求按阶段统计不同实例发送耗时：从点击发送入口开始计时，仅采集结构化耗时与元数据，不记录正文。
@@ -1482,7 +1616,7 @@ export function createSessionSendController({
         notice("目标模式暂不支持附带引用，请先清空引用或取消目标模式。", true);
         return;
       }
-      const preBlockReason = resolveGoalComposerBlockReason({ submitting: true });
+      const preBlockReason = resolveGoalComposerBlockReason({ submitting: true, ignoreScheduleConflict: true });
       if (preBlockReason) { notice(preBlockReason, true); return; }
       prompt.setRangeText("", 0, typedGoal.end, "end");
       syncSelectedSkillsFromPrompt(prompt);
@@ -1500,13 +1634,27 @@ export function createSessionSendController({
       if (goalReason) { notice(goalReason, true); return; }
     }
     const scheduledAt = !goalMode && Number.isSafeInteger(draft.scheduledAtMs) ? draft.scheduledAtMs : null;
-    if (scheduledAt && (wasCreating || state.selectedGoal)) {
-      notice("定时发送只支持已有会话，且不能与目标模式同时使用。", true);
-      return;
-    }
-    if (scheduledAt && (scheduledAt <= Date.now() || scheduledAt > maxScheduledAtMs())) {
-      notice("定时发送时间已失效，请重新选择未来 24 小时内的时间。", true);
-      return;
+    if (scheduledAt) {
+      // UI-010 单源收口：已选定时芯片提交前统一经 core/action-guards.js 的 canScheduleMessage 校验，
+      // 额度受限、排队/暂停或运行中均允许提交定时消息，仅对非法时间窗口、非已有会话、目标互斥与编辑态拦截。
+      const scheduleGuard = typeof canScheduleMessage === "function" && typeof buildComposerGuardSnapshot === "function"
+        ? canScheduleMessage(buildComposerGuardSnapshot({
+            creating: wasCreating,
+            goalMode,
+            scheduling: true,
+            scheduledAtMs: scheduledAt,
+            nowMs: Date.now(),
+            requireDraftForSchedule: false
+          }))
+        : (wasCreating || state.selectedGoal
+          ? { allowed: false, code: "thread_required", reason: "定时发送仅支持已有会话" }
+          : (scheduledAt <= Date.now() || scheduledAt > maxScheduledAtMs()
+            ? { allowed: false, code: "invalid_schedule_time", reason: "请选择未来 24 小时内的时间" }
+            : { allowed: true, code: "allowed", reason: "" }));
+      if (!scheduleGuard.allowed) {
+        notice(scheduleGuard.reason || "定时发送暂不可用", true);
+        return;
+      }
     }
     const { prompt: finalPrompt, images, files, quotes, composerDraft } = composerInputContent(draft, { goalMode, attachments });
     // 用户要求（2026-12-08）：去除斜杠命令附带引用的提示与拦截，统一目标模式与引用互斥单源口径：
@@ -1550,17 +1698,49 @@ export function createSessionSendController({
       return;
     }
     // 用户拍板 OPT-011（第 4 项方案 B）：允许空正文仅引用直接发送。
-    if (!finalPrompt && !images.length && !files.length && !quotes.length) {
-      notice(goalMode ? "请描述目标或添加附件" : "请输入消息、引用或添加附件");
-      return;
-    }
-    if (!wasCreating && (!id || pane.state.thread?.id !== id)) return;
-    if (!scheduledAt && !wasCreating && backend === "claude" && !claudeNativeQueue(t, backend) && pane.isActiveThread()) {
-      notice("当前 Claude 会话仍在执行，请等待完成或停止后再发送。", true);
-      return;
-    }
+    // ARCH-003 / UI-010：最终提交门禁统一收口至 core/action-guards.js 的 canSendMessage（定时发送自动委托 checkScheduleMessage）。
+    const hasDraftContent = Boolean(finalPrompt || images.length || files.length || quotes.length);
     const compacting = !wasCreating && compactionLocked(id);
     const compactionSendReason = compacting && !scheduledAt && !goalMode ? compactionQueueSendReason(id) : "";
+    const supportsSteerNow = !(backend === "antigravity" && t?.capabilities?.supportsSteering === false)
+      && (backend !== "claude" || claudeNativeQueue(t, backend));
+    const finalSendGuard = typeof canSendMessage === "function" && typeof buildComposerGuardSnapshot === "function"
+      ? canSendMessage(buildComposerGuardSnapshot({
+          creating: wasCreating,
+          goalMode,
+          scheduling: Boolean(scheduledAt),
+          scheduledAtMs: scheduledAt,
+          nowMs: Date.now(),
+          hasDraft: hasDraftContent,
+          hasQuoteGoalConflict: false,
+          supportsSteer: supportsSteerNow,
+          requireDraftForSchedule: Boolean(scheduledAt),
+          // 压缩期间的专属提示由下方 compactionSendReason 处理；目标模式压缩限制已在 resolveGoalComposerBlockReason 校验。
+          compacting: goalMode ? compacting : false,
+          quotaLimited: false
+        }))
+      : null;
+    if (finalSendGuard) {
+      if (!finalSendGuard.allowed) {
+        const codes = typeof ACTION_GUARD_CODES !== "undefined" ? ACTION_GUARD_CODES : null;
+        const isEmptyDraft = finalSendGuard.code === (codes?.EMPTY_DRAFT || "empty_draft");
+        const isThreadNotLoaded = finalSendGuard.code === (codes?.THREAD_NOT_LOADED || "thread_not_loaded");
+        if (!isThreadNotLoaded && finalSendGuard.reason) {
+          notice(finalSendGuard.reason, !isEmptyDraft);
+        }
+        return;
+      }
+    } else {
+      if (!hasDraftContent) {
+        notice(goalMode ? "请描述目标或添加附件" : "请输入消息、引用或添加附件");
+        return;
+      }
+      if (!wasCreating && (!id || pane.state.thread?.id !== id)) return;
+      if (!scheduledAt && !wasCreating && backend === "claude" && !claudeNativeQueue(t, backend) && pane.isActiveThread()) {
+        notice("当前 Claude 会话仍在执行，请等待完成或停止后再发送。", true);
+        return;
+      }
+    }
     if (compactionSendReason) {
       notice(compactionSendReason, true);
       return;
@@ -1926,9 +2106,19 @@ export function createSessionSendController({
     const activity = id ? receiptActivityForThread(id) : null;
     const paneOnline = typeof pane !== "undefined" && !pane.primaryMain && typeof backendConnected === "function" && typeof activePaneBackend === "function"
       ? backendConnected(activePaneBackend()) : connected;
-    if (!id || !activeThread() || state.sending || state.stopping
-        || activity?.busy || activity?.stopping || !paneOnline || isReadOnly() || threadDeletionLocked(id)) return;
-    if (!pane.isActiveThread() && !compactionInProgress(currentCompaction(id), id)) return;
+    const stopGuard = typeof canStopTurn === "function" && typeof buildComposerGuardSnapshot === "function"
+      ? canStopTurn(buildComposerGuardSnapshot({
+          creating: false,
+          compacting: Boolean(id && compactionInProgress(currentCompaction(id), id))
+        }))
+      : null;
+    if (stopGuard) {
+      if (!stopGuard.allowed) return;
+    } else {
+      if (!id || !activeThread() || state.sending || state.stopping
+          || activity?.busy || activity?.stopping || !paneOnline || isReadOnly() || threadDeletionLocked(id)) return;
+      if (!pane.isActiveThread() && !compactionInProgress(currentCompaction(id), id)) return;
+    }
     const startEpoch = pane.bindingEpoch;
     const backend = activePaneBackend();
     const owner = captureReceiptOwner({ threadId: id });
@@ -2079,6 +2269,7 @@ export function createSessionSendController({
     hasPendingReceipt,
     isReceiptSending,
     goalComposerReason: resolveGoalComposerBlockReason,
+    evaluateActionGuards,
     updateOptimizationButton,
     activateOptimization,
     cancelPendingOptimization,

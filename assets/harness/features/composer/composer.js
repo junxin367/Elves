@@ -6,6 +6,12 @@ import { $ } from "../../ui/dom.js";
 import { activePopup } from "../../ui/popup.js";
 import { nestedVerticalScrollCanConsume } from "../../ui/scroll-follow.js";
 import {
+  canScheduleMessage,
+  canSendMessage,
+  canStartGoal,
+  evaluateComposerGuards
+} from "../../core/action-guards.js";
+import {
   getMainConversationPane, getMainPaneComposer, getMainPaneRef, readMainSessionState
 } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session } from "../../core/state.js";
@@ -52,6 +58,111 @@ export function syncPendingFeedbackTimer() {
 
 export function updateComposer(options = {}) {
   getMainPaneComposer()?.updateComposer?.(options);
+}
+
+// ARCH-003 / UI-010 主会话输入区集中式操作门禁桥接：
+// 统一从主面板状态、连接态、编辑态与排队状态构造 ActionGuardSnapshot 并委托给 core/action-guards.js，
+// 使加号菜单、定时发送弹窗与主发送按钮在「额度受限 + 存在排队消息 / 队列暂停 / 正在运行」等复合场景下完全同源。
+export function buildMainComposerGuardSnapshot(overrides = {}) {
+  const sessionState = readMainSessionState();
+  const mainComposer = getMainPaneComposer();
+  const composerState = mainComposer?.state || {};
+  const creating = sessionState.creating === true;
+  const selectedId = creating ? "" : (sessionState.selectedId || "");
+  const thread = !creating && sessionState.thread && (!selectedId || sessionState.thread.id === selectedId)
+    ? sessionState.thread
+    : null;
+  const backend = thread?.backend
+    || (selectedId && claudeThreadId(selectedId) ? "claude"
+      : selectedId && antigravityThreadId(selectedId) ? "antigravity"
+      : "codex");
+  const selectedScheduledAt = !composerState.selectedGoal
+    && Number.isSafeInteger(composerState.selectedScheduledAt)
+    && composerState.selectedScheduledAt > 0
+    ? composerState.selectedScheduledAt
+    : null;
+  const promptEl = getMainPaneRef("prompt");
+  const draftText = typeof promptEl?.value === "string"
+    ? promptEl.value
+    : (typeof promptEl?.textContent === "string" ? promptEl.textContent : "");
+  const hasAttachments = mainComposer?.attachments?.hasAttachments?.() === true;
+  const hasQuotes = Boolean(
+    (Array.isArray(composerState.quotedReferences) && composerState.quotedReferences.length > 0)
+    || (Array.isArray(composerState.selectedInlineQuotes) && composerState.selectedInlineQuotes.length > 0)
+  );
+  const editingQueued = typeof editingQueuedMessage !== "undefined" ? editingQueuedMessage : null;
+  const editingMsg = typeof editingMessage !== "undefined" ? editingMessage : null;
+  const pendingReceipt = Boolean(typeof pending !== "undefined" && pending && receiptInView(pending));
+  return {
+    thread,
+    threadId: selectedId || null,
+    connected: Boolean(connected),
+    readOnly: Boolean(session?.readOnly === true || thread?.readOnly === true),
+    creating,
+    hasThread: Boolean(selectedId && thread),
+    backend,
+    running: !creating && Boolean(isActiveThread()),
+    busySending: Boolean(composerState.sending),
+    busyStopping: Boolean(composerState.stopping),
+    pendingReceipt,
+    goalMode: Boolean(composerState.selectedGoal),
+    scheduling: selectedScheduledAt !== null,
+    scheduledAtMs: selectedScheduledAt,
+    editingMessage: Boolean(editingMsg),
+    editingQueued: Boolean(editingQueued),
+    editingQueuedLoading: Boolean(editingQueued?.state === "starting" || editingQueued?.hydrating),
+    draftText,
+    hasAttachments,
+    hasQuotes,
+    attachmentsLoading: mainComposer?.attachments?.isLoading?.() === true,
+    supportsScheduled: session?.capabilities?.scheduledMessages === true,
+    supportsSendMode: session?.capabilities?.sessionSendMode === true,
+    ...overrides
+  };
+}
+
+export function evaluateMainComposerGuards(overrides = {}) {
+  if (typeof evaluateComposerGuards !== "function") return null;
+  return evaluateComposerGuards(buildMainComposerGuardSnapshot(overrides));
+}
+
+export function canScheduleMainComposerMessage(overrides = {}) {
+  const snapshot = buildMainComposerGuardSnapshot(overrides);
+  if (typeof canScheduleMessage === "function") {
+    return canScheduleMessage(snapshot);
+  }
+  return {
+    allowed: Boolean(snapshot.supportsScheduled && snapshot.connected && !snapshot.readOnly
+      && !snapshot.creating && snapshot.hasThread && !snapshot.goalMode
+      && !snapshot.editingMessage && !snapshot.editingQueued && !snapshot.editingQueuedLoading),
+    code: "allowed",
+    reason: ""
+  };
+}
+
+export function canSendMainComposerMessage(overrides = {}) {
+  const snapshot = buildMainComposerGuardSnapshot(overrides);
+  if (typeof canSendMessage === "function") {
+    return canSendMessage(snapshot);
+  }
+  return {
+    allowed: Boolean(snapshot.connected && !snapshot.readOnly && (snapshot.creating || snapshot.hasThread)),
+    code: "allowed",
+    reason: ""
+  };
+}
+
+export function canStartMainComposerGoal(overrides = {}) {
+  const snapshot = buildMainComposerGuardSnapshot(overrides);
+  if (typeof canStartGoal === "function") {
+    return canStartGoal(snapshot);
+  }
+  return {
+    allowed: Boolean(snapshot.connected && !snapshot.readOnly && !snapshot.scheduling
+      && !snapshot.editingMessage && !snapshot.editingQueued && !snapshot.editingQueuedLoading),
+    code: "allowed",
+    reason: ""
+  };
 }
 
 export function mountComposerScroll(refs = null) {
