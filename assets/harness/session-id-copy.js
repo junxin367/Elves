@@ -16,16 +16,45 @@
 
 import { copyText } from "./ui/clipboard.js";
 
+/**
+ * @typedef {Object} SessionIdCopyItem
+ * @property {string | null} [id]
+ * @property {string | null} [nativeId]
+ * @property {string | null} [backend]
+ * @property {string | null} [instanceId]
+ * @property {string | null} [wslDistribution]
+ */
+
+/**
+ * @typedef {(text: string, options?: { silent?: boolean }) => (boolean | void | Promise<boolean | void>)} SessionIdCopyWriter
+ */
+
+/**
+ * @typedef {Object} CopySessionIdOptions
+ * @property {boolean} [silent]
+ * @property {SessionIdCopyWriter | null} [writeText]
+ */
+
+/** @typedef {{ valid: false } | { valid: true, backend: string, wsl: boolean }} ParsedInstanceId */
+
 const CLAUDE_THREAD_ID_PATTERN = /^claude-(?:[0-9a-f-]{36}|agent-[0-9a-f-]{36}-[A-Za-z0-9_-]{1,64})$/i;
 const ANTIGRAVITY_THREAD_ID_PATTERN = /^antigravity-[A-Za-z0-9_-]{1,100}$/i;
 const RESERVED_BACKEND_PREFIX_PATTERN = /^(?:claude|antigravity)-/i;
 const INVALID_COPY_TOKEN_PATTERN = /[\s\x00-\x1f\x7f]/;
 
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
 function cleanCopyToken(value) {
   const text = typeof value === "string" ? value.trim() : "";
   return text && !INVALID_COPY_TOKEN_PATTERN.test(text) ? text : "";
 }
 
+/**
+ * @param {string} normalizedInstanceId
+ * @returns {ParsedInstanceId | null}
+ */
 function parseInstanceId(normalizedInstanceId) {
   if (!normalizedInstanceId) return null;
   if (INVALID_COPY_TOKEN_PATTERN.test(normalizedInstanceId)) return { valid: false };
@@ -39,6 +68,11 @@ function parseInstanceId(normalizedInstanceId) {
   return { valid: true, backend, wsl: false };
 }
 
+/**
+ * @param {SessionIdCopyItem} item
+ * @param {ParsedInstanceId | null} parsedInstanceId
+ * @returns {string}
+ */
 function resolveSessionInstanceName(item, parsedInstanceId) {
   const rawBackend = typeof item?.backend === "string" ? item.backend.trim() : "";
   const backend = rawBackend ? cleanCopyToken(rawBackend).toLowerCase() : "";
@@ -59,6 +93,10 @@ function resolveSessionInstanceName(item, parsedInstanceId) {
   return "codex";
 }
 
+/**
+ * @param {SessionIdCopyItem | null | undefined} item
+ * @returns {string}
+ */
 export function formatSessionIdForCopy(item) {
   if (!item || typeof item !== "object") return "";
   const rawNativeId = typeof item.nativeId === "string" ? item.nativeId.trim() : "";
@@ -72,7 +110,7 @@ export function formatSessionIdForCopy(item) {
   if (!instanceName) return "";
 
   const rawDistribution = typeof item.wslDistribution === "string" ? item.wslDistribution.trim() : "";
-  const wsl = parsedInstanceId ? parsedInstanceId.wsl : Boolean(rawDistribution);
+  const wsl = parsedInstanceId ? (parsedInstanceId.valid && parsedInstanceId.wsl) : Boolean(rawDistribution);
   if (wsl) {
     const distribution = cleanCopyToken(rawDistribution);
     if (!distribution) return "";
@@ -81,9 +119,15 @@ export function formatSessionIdForCopy(item) {
   return `${instanceName} ${sessionId}`;
 }
 
+/**
+ * @param {SessionIdCopyItem | null | undefined} item
+ * @param {CopySessionIdOptions} [options]
+ * @returns {Promise<boolean>}
+ */
 export async function copySessionId(item, options = {}) {
   const text = formatSessionIdForCopy(item);
   if (!text) return false;
+  /** @type {CopySessionIdOptions} */
   const opts = options && typeof options === "object" ? options : {};
   const silent = opts.silent === true;
   const writer = opts.writeText !== undefined

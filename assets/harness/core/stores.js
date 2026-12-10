@@ -2,6 +2,84 @@
 
 import { createReadCache, createRecoveryStore, createTranscriptCache } from "../recovery-store.js";
 
-export const recoveryStore = createRecoveryStore();
-export const transcriptCache = createTranscriptCache();
-export const readCache = createReadCache();
+/**
+ * @typedef {Object} RecoveryOwnerSnapshot
+ * @property {string | null} owner
+ * @property {string | null} generation
+ */
+
+/**
+ * @typedef {Object} RecoveryRecordWrite
+ * @property {string} kind
+ * @property {string} id
+ * @property {unknown} value
+ */
+
+/**
+ * @typedef {Object} RecoveryRecordEntry
+ * @property {string} id
+ * @property {unknown} value
+ */
+
+/**
+ * @typedef {Object} RecoveryActivateOptions
+ * @property {boolean} [replace]
+ * @property {RecoveryOwnerSnapshot | null} [expected]
+ */
+
+/**
+ * @typedef {Object} RecoveryStore
+ * @property {() => Promise<RecoveryOwnerSnapshot>} observe
+ * @property {(scope: string, options?: RecoveryActivateOptions) => Promise<RecoveryOwnerSnapshot>} activate
+ * @property {(scope: string, values: RecoveryRecordWrite[], removals?: Array<[string, string]>) => Promise<void>} put
+ * @property {(scope: string, kind: string, id: string) => Promise<void>} remove
+ * @property {(scope: string, kind: string) => Promise<RecoveryRecordEntry[]>} list
+ * @property {(scope: string, kinds: string[]) => Promise<RecoveryRecordEntry[][]>} listMany
+ * @property {(expectedScope?: string | null) => Promise<void>} clear
+ */
+
+/**
+ * @typedef {Object} TranscriptCache
+ * @property {(deviceId: string, threadId: string, value: { [key: string]: unknown }, view?: unknown) => ({ [key: string]: unknown } | undefined)} put
+ * @property {(deviceId: string, threadId: string) => ({ [key: string]: unknown } | null)} get
+ * @property {(deviceId: string, threadId: string) => unknown} takeView
+ * @property {(deviceId: string, threadId: string) => void} remove
+ * @property {() => void} clear
+ */
+
+/**
+ * @typedef {"sidebar" | "view" | "thread" | "transcript" | "models" | "skills" | "workspace-list" | "workspace-detail" | "session-menu" | "instance-settings"} ReadCacheKind
+ */
+
+/**
+ * @typedef {Object} ReadCacheEntry
+ * @property {string} id
+ * @property {unknown} value
+ */
+
+/**
+ * @typedef {Object} ReadCachePutOptions
+ * @property {number} [maxAge]
+ */
+
+/**
+ * @typedef {Object} ReadCache
+ * @property {(scope: string) => Promise<void>} activate
+ * @property {(scope: string, kind: ReadCacheKind, id: string) => Promise<unknown>} get
+ * @property {(scope: string, kind: ReadCacheKind) => Promise<ReadCacheEntry[]>} list
+ * @property {(scope: string, kind: ReadCacheKind, id: string, value: unknown, options?: ReadCachePutOptions) => Promise<boolean>} put
+ * @property {(scope: string, kind: ReadCacheKind, id: string) => Promise<void>} remove
+ * @property {(scope: string, kind: ReadCacheKind) => Promise<void>} invalidate
+ * @property {(scope?: string | null) => Promise<void>} clear
+ */
+
+// 阶段 1 中 recovery-store.js 尚未纳入 checkJs（其内部 transaction 泛型未标注而被推断为 Promise<void>），
+// 在此于 core/stores.js 契约边界显式收口单例类型；待后续将 recovery-store.js 纳入防线后可移除该桥接断言。
+/** @type {RecoveryStore} */
+export const recoveryStore = /** @type {RecoveryStore} */ (/** @type {unknown} */ (createRecoveryStore()));
+
+/** @type {TranscriptCache} */
+export const transcriptCache = /** @type {TranscriptCache} */ (/** @type {unknown} */ (createTranscriptCache()));
+
+/** @type {ReadCache} */
+export const readCache = /** @type {ReadCache} */ (/** @type {unknown} */ (createReadCache()));

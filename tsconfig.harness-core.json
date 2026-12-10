@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "allowJs": true,
+    "checkJs": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "DOM"],
+    "strict": false,
+    "strictNullChecks": true,
+    "strictBindCallApply": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "types": []
+  },
+  "files": [
+    "assets/harness/display-labels.js",
+    "assets/harness/format.js",
+    "assets/harness/session-status.js",
+    "assets/harness/session-id-copy.js",
+    "assets/harness/skill-path.js",
+    "assets/harness/features/conversation/session-model.js",
+    "assets/harness/core/util.js",
+    "assets/harness/core/state.js",
+    "assets/harness/core/stores.js",
+    "assets/harness/core/actions.js"
+  ]
+}

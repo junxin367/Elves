@@ -6,27 +6,57 @@
 // - 绝对日期时间统一为 24 小时制补零的 YYYY-MM-DD HH:mm:ss（无秒场景为 YYYY-MM-DD HH:mm）。
 // 与独立代理管理器 apps/elves-management/src/lib/format.ts 保持同口径。
 
+/** @typedef {"en" | "zh"} DurationLocale */
+/** @typedef {{ day: string, hour: string, minute: string, second: string, millisecond: string }} DurationUnits */
+/** @typedef {{ fallback?: string }} FormatTokenOptions */
+/** @typedef {{ minSeconds?: number, locale?: DurationLocale, fallback?: string | null }} FormatDurationOptions */
+/** @typedef {{ precision?: "auto" | "seconds", minSeconds?: number, locale?: DurationLocale, fallback?: string | null }} FormatDurationMsOptions */
+/** @typedef {{ fullWindow?: string }} FormatQuotaResetOptions */
+/** @typedef {{ includeSeconds?: boolean, includeYear?: boolean, timeZone?: string, includeTimeZoneName?: boolean, fallback?: string }} FormatDateTimeOptions */
+/** @typedef {{ includeYear?: boolean, timeZone?: string, fallback?: string }} FormatDateOptions */
+/** @typedef {{ includeSeconds?: boolean, timeZone?: string, fallback?: string }} FormatTimeOnlyOptions */
+/** @typedef {{ year: string, month: string, day: string, hour: string, minute: string, second: string, timeZoneName: string }} DateTimeParts */
+/** @typedef {{ fullDate: string, shortDate: string, time: string, full: string, iso: string }} ResponsiveDateTimeParts */
+/** @typedef {{ text: string, title: string, iso: string }} MessageTimestamp */
+
 const MAX_TIMESTAMP_MS = 8640000000000000;
 const MS_PER_DAY = 86_400_000;
 const ZH_WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
 // 用户要求统一耗时工具支持显式指定英文（默认）或中文单位；两端与代理管理器保持一致。
+/** @type {{ en: DurationUnits, zh: DurationUnits }} */
 const DURATION_UNITS = {
   en: { day: "d", hour: "h", minute: "m", second: "s", millisecond: "ms" },
   zh: { day: "天", hour: "小时", minute: "分", second: "秒", millisecond: "毫秒" },
 };
 
+/**
+ * @param {DurationLocale | string | undefined} locale
+ * @returns {DurationUnits}
+ */
 function resolveDurationUnits(locale) {
   return locale === "zh" ? DURATION_UNITS.zh : DURATION_UNITS.en;
 }
 
+/**
+ * @param {number | string} value
+ * @returns {string}
+ */
 function pad2(value) {
   return String(value).padStart(2, "0");
 }
 
+/**
+ * @param {unknown} value
+ * @returns {value is number}
+ */
 function isValidNonNegativeNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
 }
 
+/**
+ * @param {unknown} value
+ * @returns {Date | null}
+ */
 function toValidDate(value) {
   if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : null;
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > MAX_TIMESTAMP_MS) return null;
@@ -34,6 +64,11 @@ function toValidDate(value) {
   return Number.isFinite(date.getTime()) ? date : null;
 }
 
+/**
+ * @param {Date} left
+ * @param {Date} right
+ * @returns {boolean}
+ */
 function sameLocalDay(left, right) {
   return left.getFullYear() === right.getFullYear()
     && left.getMonth() === right.getMonth()
@@ -41,6 +76,11 @@ function sameLocalDay(left, right) {
 }
 
 // 按本地日历日计算 left 相对 right 的整天差值（使用 Date.UTC 消除夏令时 23/25 小时偏差）。
+/**
+ * @param {Date} left
+ * @param {Date} right
+ * @returns {number}
+ */
 function localCalendarDayDiff(left, right) {
   return (
     Date.UTC(left.getFullYear(), left.getMonth(), left.getDate())
@@ -50,6 +90,11 @@ function localCalendarDayDiff(left, right) {
 
 // 用户要求 Token 简写统一支持到 B 单位，使用 k / M / B 且至多保留 1 位小数去尾零；
 // 在 999.5 / 999,950 / 999,950,000 进位边界自动升档，避免出现 1000k 或 1000M。
+/**
+ * @param {unknown} value
+ * @param {FormatTokenOptions} [options]
+ * @returns {string}
+ */
 export function formatTokenCount(value, { fallback = "—" } = {}) {
   if (!isValidNonNegativeNumber(value)) return fallback;
   if (value >= 999_950_000) return `${Number((value / 1e9).toFixed(1))}B`;
@@ -59,6 +104,11 @@ export function formatTokenCount(value, { fallback = "—" } = {}) {
 }
 
 // 精确千分位 Token 整数：供无障碍读屏（aria-label）与悬停 tooltip 按需保留完整精确值。
+/**
+ * @param {unknown} value
+ * @param {FormatTokenOptions} [options]
+ * @returns {string}
+ */
 export function formatExactTokenCount(value, { fallback = "—" } = {}) {
   if (!isValidNonNegativeNumber(value)) return fallback;
   return Math.round(value).toLocaleString("zh-CN");
@@ -67,6 +117,11 @@ export function formatExactTokenCount(value, { fallback = "—" } = {}) {
 // 用户要求整秒耗时默认使用紧凑英文 d/h/m/s（如 0s、1s、1m32s、1h37m56s、1d1h1m1s），
 // 并支持通过 locale="zh" 输出中文格式（如 0秒、1秒、3分35秒、1小时37分56秒、1天1小时1分1秒）。
 // minSeconds 用于需要展示下限的场景（如会话活动耗时按规范至少显示 1秒）。
+/**
+ * @param {unknown} seconds
+ * @param {FormatDurationOptions} [options]
+ * @returns {string | null}
+ */
 export function formatDuration(seconds, { minSeconds = 0, locale = "en", fallback = null } = {}) {
   if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return fallback;
   const units = resolveDurationUnits(locale);
@@ -85,6 +140,11 @@ export function formatDuration(seconds, { minSeconds = 0, locale = "en", fallbac
 // 用户要求毫秒耗时默认走紧凑英文 d/h/m/s/ms，同时支持通过 locale="zh" 显式指定中文单位：
 // - precision="auto"（默认）：<1s 显示毫秒（含 0ms / 0毫秒），<60s 显示至多 2 位小数去尾零秒，>=60s 进位为日/时/分/秒；
 // - precision="seconds"：直接按整秒输出日/时/分/秒（支持 minSeconds 下限）。
+/**
+ * @param {unknown} milliseconds
+ * @param {FormatDurationMsOptions} [options]
+ * @returns {string | null}
+ */
 export function formatDurationMs(milliseconds, { precision = "auto", minSeconds = 0, locale = "en", fallback = "" } = {}) {
   if (typeof milliseconds !== "number" || !Number.isFinite(milliseconds) || milliseconds < 0) return fallback;
   if (precision === "seconds") return formatDuration(milliseconds / 1000, { minSeconds, locale, fallback });
@@ -102,6 +162,12 @@ export function formatDurationMs(milliseconds, { precision = "auto", minSeconds 
 
 // 额度窗口重置倒计时：保留产品规范对 5h/7d 弹层行内（xd xh / xh xm / xm）及 hover 详情（中文精确到分钟）的专用约定。
 // 用户要求去掉“未开始”和“已到重置时间”文案：窗口已到重置时间后保持完整窗口时长不变（由调用方传入 fullWindow，如 5h / 7d、5小时 / 7天）。
+/**
+ * @param {number | null | undefined} resetAtMs
+ * @param {number} [now]
+ * @param {FormatQuotaResetOptions} [options]
+ * @returns {string}
+ */
 export function formatQuotaResetCompact(resetAtMs, now = Date.now(), { fullWindow = "" } = {}) {
   if (resetAtMs == null) return "时间未知";
   if (resetAtMs <= now) return fullWindow || "";
@@ -119,6 +185,12 @@ export function formatQuotaResetCompact(resetAtMs, now = Date.now(), { fullWindo
   return `${totalMinutes}m`;
 }
 
+/**
+ * @param {number | null | undefined} resetAtMs
+ * @param {number} [now]
+ * @param {FormatQuotaResetOptions} [options]
+ * @returns {string}
+ */
 export function formatQuotaResetDetailed(resetAtMs, now = Date.now(), { fullWindow = "" } = {}) {
   if (resetAtMs == null) return "时间未知";
   if (resetAtMs <= now) return fullWindow || "";
@@ -133,6 +205,11 @@ export function formatQuotaResetDetailed(resetAtMs, now = Date.now(), { fullWind
   return parts.join("");
 }
 
+/**
+ * @param {Date} date
+ * @param {string} [timeZone]
+ * @returns {DateTimeParts}
+ */
 function extractDateTimeParts(date, timeZone = "") {
   if (!timeZone) {
     return {
@@ -172,6 +249,11 @@ function extractDateTimeParts(date, timeZone = "") {
 }
 
 // 用户要求绝对日期时间统一为 24 小时制补零的 YYYY-MM-DD HH:mm:ss（无秒场景为 YYYY-MM-DD HH:mm）。
+/**
+ * @param {number | Date | null | undefined} value
+ * @param {FormatDateTimeOptions} [options]
+ * @returns {string}
+ */
 export function formatDateTime(value, {
   includeSeconds = true,
   includeYear = true,
@@ -190,6 +272,11 @@ export function formatDateTime(value, {
   return `${datePart} ${timePart}${tzPart}`;
 }
 
+/**
+ * @param {number | Date | null | undefined} value
+ * @param {FormatDateOptions} [options]
+ * @returns {string}
+ */
 export function formatDate(value, { includeYear = true, timeZone = "", fallback = "" } = {}) {
   const date = toValidDate(value);
   if (!date) return fallback;
@@ -197,6 +284,11 @@ export function formatDate(value, { includeYear = true, timeZone = "", fallback 
   return includeYear ? `${parts.year}-${parts.month}-${parts.day}` : `${parts.month}-${parts.day}`;
 }
 
+/**
+ * @param {number | Date | null | undefined} value
+ * @param {FormatTimeOnlyOptions} [options]
+ * @returns {string}
+ */
 export function formatTimeOnly(value, { includeSeconds = true, timeZone = "", fallback = "" } = {}) {
   const date = toValidDate(value);
   if (!date) return fallback;
@@ -205,6 +297,10 @@ export function formatTimeOnly(value, { includeSeconds = true, timeZone = "", fa
 }
 
 // 供原生 <input type="datetime-local"> 使用的本地时间值（固定 HTML 标准 YYYY-MM-DDTHH:mm）。
+/**
+ * @param {number | Date | null | undefined} value
+ * @returns {string}
+ */
 export function formatDateTimeLocalInput(value) {
   const date = toValidDate(value);
   if (!date) return "";
@@ -213,6 +309,10 @@ export function formatDateTimeLocalInput(value) {
 }
 
 // 后台任务详情响应式三档时间分段（>=500px 完整 YYYY-MM-DD HH:mm:ss，384~499px MM-DD HH:mm:ss，更窄 HH:mm:ss）。
+/**
+ * @param {number | Date | null | undefined} value
+ * @returns {ResponsiveDateTimeParts | null}
+ */
 export function formatResponsiveDateTimeParts(value) {
   const date = toValidDate(value);
   if (!date) return null;
@@ -229,6 +329,11 @@ export function formatResponsiveDateTimeParts(value) {
 }
 
 // 定时发送时间标签：当天显示“今天 HH:mm”，非当天显示“M月D日 HH:mm”，严格 24 小时制。
+/**
+ * @param {number | Date | null | undefined} value
+ * @param {number | Date} [now]
+ * @returns {string}
+ */
 export function formatScheduledTime(value, now = Date.now()) {
   const date = toValidDate(value);
   if (!date) return "未设置时间";
@@ -244,6 +349,11 @@ export function formatScheduledTime(value, now = Date.now()) {
 // - 过去 1～6 天（-6 <= dayDiff <= -1）：星期XHH:mm；
 // - 7 天前及更早（dayDiff <= -7，含跨年）或异常未来时间（dayDiff > 0）：M月D日 HH:mm；
 // 跨年不追加年份，hover title 统一保留完整 YYYY-MM-DD HH:mm:ss（与产品规范 product-behavior.md 保持同步）。
+/**
+ * @param {number | Date | null | undefined} value
+ * @param {number | Date} [now]
+ * @returns {MessageTimestamp | null}
+ */
 export function formatMessageTimestamp(value, now = Date.now()) {
   const date = toValidDate(value);
   if (!date) return null;

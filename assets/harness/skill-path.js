@@ -2,6 +2,10 @@
 // 统一 Windows 扩展路径前缀（\\?\ / //?/）、WSL UNC（仅放行 wsl.localhost / wsl$）、file:// URI 解码、
 // POSIX 绝对路径（拒绝 /\ 混用分隔符）、.. 穿越防护与 SKILL.md 后缀白名单，与 Rust 后端 preferences.rs 保持一致。
 
+/** @typedef {"" | "claude" | "antigravity"} CommandSkillBackend */
+/** @typedef {"codex" | "claude" | "antigravity" | (string & {})} SkillBackend */
+/** @typedef {{ decodeUri?: boolean }} ResolveMessageSkillPathOptions */
+
 export const SKILL_MD_PATH_RE = /(?:^|[/\\])SKILL\.md$/i;
 export const COMMAND_SKILL_NAME_RE = /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u;
 export const WINDOWS_DRIVE_PATH_RE = /^[a-z]:[\\/]/i;
@@ -12,6 +16,10 @@ const LOCAL_SKILL_REF_SLASH_UNC_RE = /^\/\/(?:(?:wsl\.localhost|wsl\$)\/[^/\s]+\
 // 用户要求将 Codex App 风格的无底框行内 Skill 标签统一到全部会话实例（Codex / Claude / Antigravity）：
 // Claude 与 Antigravity 的目录项采用虚拟命令路径 `claude-skill:<command>` / `antigravity-skill:<command>`，
 // 此处作为单一真源识别命令型 Skill 并按后端隔离，发送给后端时序列化为原生 `/command` 且不附带 Codex `skills` 字段。
+/**
+ * @param {unknown} value
+ * @returns {CommandSkillBackend}
+ */
 export function commandSkillBackendFromPath(value) {
   const path = String(value ?? "").trim();
   if (path.startsWith("claude-skill:")) {
@@ -25,10 +33,19 @@ export function commandSkillBackendFromPath(value) {
   return "";
 }
 
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
 export function isCommandSkillPath(value) {
   return Boolean(commandSkillBackendFromPath(value));
 }
 
+/**
+ * @param {unknown} pathValue
+ * @param {SkillBackend} [backend]
+ * @returns {boolean}
+ */
 export function skillPathAllowedForBackend(pathValue, backend = "codex") {
   const commandBackend = commandSkillBackendFromPath(pathValue);
   if (backend === "claude" || backend === "antigravity") {
@@ -37,6 +54,10 @@ export function skillPathAllowedForBackend(pathValue, backend = "codex") {
   return !commandBackend;
 }
 
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
 export function normalizeSkillFilePath(value) {
   const path = String(value ?? "").trim();
   if (/^(?:\\\\\?\\|\/\/\?\/)UNC[\\/]/i.test(path)) return `\\\\${path.slice(8)}`;
@@ -44,6 +65,10 @@ export function normalizeSkillFilePath(value) {
   return path;
 }
 
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
 export function canonicalSkillPathKey(value) {
   const normalized = normalizeSkillFilePath(value).replace(/\\/g, "/");
   return /^[a-z]:\//i.test(normalized) || normalized.startsWith("//")
@@ -51,6 +76,10 @@ export function canonicalSkillPathKey(value) {
     : normalized;
 }
 
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
 export function isOpenableSkillPath(value) {
   const path = normalizeSkillFilePath(value);
   if (!path || path.length > 4096 || /[\u0000-\u001f\u007f]/.test(path)) return false;
@@ -67,6 +96,10 @@ export function isOpenableSkillPath(value) {
   return true;
 }
 
+/**
+ * @param {string} rawPath
+ * @returns {string}
+ */
 export function decodeLocalSkillUri(rawPath) {
   if (!/^file:/i.test(rawPath)) return rawPath;
   // 先对原始 URI 预解码并拒绝 .. / %2e%2e 穿越片段与控制字符，防止 new URL() 自动折叠 .. 绕过白名单。
@@ -93,6 +126,11 @@ export function decodeLocalSkillUri(rawPath) {
   }
 }
 
+/**
+ * @param {unknown} value
+ * @param {ResolveMessageSkillPathOptions} [options]
+ * @returns {string | null}
+ */
 export function resolveMessageSkillPath(value, { decodeUri = false } = {}) {
   if (typeof value !== "string") return null;
   let path = value.trim();
@@ -124,6 +162,10 @@ export function resolveMessageSkillPath(value, { decodeUri = false } = {}) {
   return path;
 }
 
+/**
+ * @param {unknown} href
+ * @returns {boolean}
+ */
 export function isLocalSkillReferenceHref(href) {
   return LOCAL_SKILL_REF_SLASH_UNC_RE.test(String(href ?? "").trim());
 }

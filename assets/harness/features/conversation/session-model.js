@@ -7,18 +7,262 @@
 
 import { recordDiagnostic } from "../../diagnostics.js";
 
+/** @typedef {"unknown" | "active" | "missing" | "expired" | "idle_released" | "closed"} SessionAvailability */
+/** @typedef {"idle" | "loading" | "failed"} SessionFetchStatus */
+/** @typedef {"unknown" | "fresh" | "stale"} SessionFreshness */
+/** @typedef {"main" | "side" | "subagent"} SessionPaneMode */
+/** @typedef {"none" | "skeleton" | "missing_error" | "history_error" | "empty"} SessionBodyPlaceholder */
+/** @typedef {"closed" | "idle_released_banner" | "expired_banner" | "ownership_banner" | "form"} SessionComposerMode */
+
+/**
+ * @typedef {Object} SessionLifecycleTraceEntry
+ * @property {string} type
+ * @property {SessionAvailability} from
+ * @property {SessionAvailability} to
+ * @property {SessionFetchStatus} fetch
+ * @property {string} detail
+ */
+
+/**
+ * @typedef {Object} SessionLifecycleState
+ * @property {SessionAvailability} availability
+ * @property {boolean | null} ephemeral
+ * @property {string} missingReason
+ * @property {{ status: SessionFetchStatus, requestId: number, error: string }} threadFetch
+ * @property {{ status: SessionFetchStatus, initialized: boolean, error: string }} historyFetch
+ * @property {SessionFreshness} freshness
+ * @property {SessionLifecycleTraceEntry[]} trace
+ */
+
+/**
+ * @typedef {Object} SessionLifecycleAction
+ * @property {string} [type]
+ * @property {boolean | null} [ephemeral]
+ * @property {string | null} [threadId]
+ * @property {ThreadRecord | null} [thread]
+ * @property {boolean} [hasTurns]
+ * @property {string} [syncState]
+ * @property {number} [requestId]
+ * @property {boolean} [historySettled]
+ * @property {string} [message]
+ * @property {boolean} [latestPage]
+ * @property {SessionPaneMode | string} [mode]
+ * @property {boolean | null} [threadEphemeral]
+ * @property {boolean | null} [paramEphemeral]
+ * @property {string} [reason]
+ */
+
+/**
+ * @typedef {Object} SessionLifecycleResult
+ * @property {SessionLifecycleState} state
+ * @property {string[]} effects
+ */
+
+/**
+ * @typedef {string | { type?: string, activeFlags?: string[], status?: string | { type?: string, activeFlags?: string[] } }} ThreadStatusLike
+ */
+
+/**
+ * @typedef {Object} ThreadNativeCapabilities
+ * @property {boolean} [goal]
+ * @property {boolean} [compact]
+ * @property {boolean} [fork]
+ * @property {boolean} [forkHistory]
+ * @property {boolean} [side]
+ */
+
+/**
+ * @typedef {Object} ThreadCapabilities
+ * @property {boolean} [goalComposer]
+ * @property {boolean} [compact]
+ * @property {boolean} [forkThread]
+ * @property {boolean} [forkHistory]
+ * @property {boolean} [sideThreads]
+ * @property {boolean} [messageEditHistory]
+ */
+
+/**
+ * @typedef {Object} QueueRemoteImage
+ * @property {string} [source]
+ * @property {string} [url]
+ */
+
+/**
+ * @typedef {Object} QueueMessageRecord
+ * @property {string} [id]
+ * @property {string | null} [clientUserMessageId]
+ * @property {string | null} [serverQueuedMessageId]
+ * @property {boolean} [paused]
+ * @property {boolean} [manualPaused]
+ * @property {string | null} [remoteDeliveryState]
+ * @property {{ status?: string | null } | null} [submission]
+ * @property {{ clientUserMessageId?: string | null } | null} [submissionOptions]
+ * @property {QueueRemoteImage[]} [remoteImages]
+ * @property {{ fileAttachments?: unknown[] } | null} [context]
+ */
+
+/**
+ * @typedef {Object} QueueEditRecord
+ * @property {string} [editId]
+ * @property {string | null} [state]
+ * @property {string | null} [editState]
+ * @property {QueueMessageRecord | null} [message]
+ */
+
+/**
+ * 核心会话记录契约（主会话、侧边会话与子智能体面板共用）。
+ *
+ * @typedef {Object} ThreadRecord
+ * @property {string} [id]
+ * @property {string | null} [nativeId]
+ * @property {string} [title]
+ * @property {string} [viewKind]
+ * @property {boolean} [serviceSide]
+ * @property {boolean | null} [ephemeral]
+ * @property {ThreadStatusLike | null} [status]
+ * @property {boolean} [sideThreadClosed]
+ * @property {boolean} [sideIdleReleased]
+ * @property {boolean} [sideThreadExpired]
+ * @property {boolean | null} [externalWriter]
+ * @property {unknown[]} [externalHolders]
+ * @property {boolean | null} [hasUnreadTurn]
+ * @property {{ firstUnread?: unknown } | null} [readState]
+ * @property {unknown[]} [requests]
+ * @property {unknown} [priority]
+ * @property {unknown} [lastTurnOutcome]
+ * @property {unknown[]} [backgroundTaskItems]
+ * @property {string | unknown[]} [backgroundTasks]
+ * @property {QueueMessageRecord[]} [queuedMessages]
+ * @property {QueueEditRecord[]} [queuedEdits]
+ * @property {number | null} [queueRevision]
+ * @property {unknown} [goal]
+ * @property {unknown} [tokenUsage]
+ * @property {boolean} [fastMode]
+ * @property {string} [permissionMode]
+ * @property {number | null} [permissionRevision]
+ * @property {string} [model]
+ * @property {string} [reasoningEffort]
+ * @property {ThreadNativeCapabilities & { [key: string]: boolean | undefined }} [nativeCapabilities]
+ * @property {ThreadCapabilities & { [key: string]: boolean | undefined }} [capabilities]
+ * @property {unknown} [scheduledMessageSummary]
+ * @property {number | null} [scheduledMessageRevision]
+ * @property {string | null} [passiveActiveTurnId]
+ * @property {number | null} [passiveStartedAtMs]
+ * @property {boolean} [messageEditReady]
+ * @property {unknown} [editableMessage]
+ * @property {unknown} [sessionMetrics]
+ */
+
+/**
+ * @typedef {Object} MissingThreadErrorLike
+ * @property {number | string} [code]
+ * @property {string} [message]
+ * @property {string} [reason]
+ * @property {string} [readThreadId]
+ * @property {string} [readThreadScope]
+ */
+
+/**
+ * @typedef {Object} ThreadMetaEventParams
+ * @property {string} [title]
+ * @property {string} [threadName]
+ * @property {string} [name]
+ * @property {ThreadStatusLike} [status]
+ * @property {string | null} [passiveActiveTurnId]
+ * @property {number | null} [passiveStartedAtMs]
+ * @property {{ firstUnread?: unknown } | null} [readState]
+ * @property {boolean} [fastMode]
+ * @property {string} [permissionMode]
+ * @property {string} [model]
+ * @property {string} [reasoningEffort]
+ * @property {ThreadNativeCapabilities} [nativeCapabilities]
+ * @property {unknown} [goal]
+ * @property {unknown} [tokenUsage]
+ * @property {number} [revision]
+ * @property {unknown} [summary]
+ */
+
+/** @typedef {{ queueEpoch: string, queueRevision: number }} VersionedQueueSnapshot */
+/** @typedef {"ignore" | "needsReload" | "apply"} QueueSnapshotDecision */
+/**
+ * @typedef {Object} QueueSnapshotEvaluationOptions
+ * @property {VersionedQueueSnapshot | null} [currentVersion]
+ * @property {{ has?: (epoch: string) => boolean } | null} [retiredEpochs]
+ * @property {{ queueEpoch?: unknown, queueRevision?: unknown } | null} [snapshot]
+ * @property {boolean} [authoritative]
+ * @property {number | null} [readVersion]
+ * @property {number | null} [currentQueueVersion]
+ */
+/**
+ * @typedef {Object} QueueSnapshotEvaluationResult
+ * @property {QueueSnapshotDecision} decision
+ * @property {VersionedQueueSnapshot | null} nextVersion
+ * @property {string | null} retireEpoch
+ */
+
+/**
+ * @typedef {Object} ReconcileThreadReadOptions
+ * @property {boolean} [usageChanged]
+ * @property {unknown} [notifiedTokenUsage]
+ * @property {boolean} [runtimeChanged]
+ * @property {ThreadStatusLike | null} [notifiedStatus]
+ * @property {string | null | undefined} [notifiedPassiveTurnId]
+ * @property {number | null} [notifiedPassiveStartedAtMs]
+ * @property {boolean} [goalChanged]
+ * @property {unknown} [notifiedGoal]
+ * @property {boolean} [queueChanged]
+ * @property {QueueMessageRecord[] | null} [notifiedQueue]
+ * @property {QueueEditRecord[] | null} [notifiedQueueEdits]
+ * @property {number | null} [notifiedQueueRevision]
+ * @property {boolean} [fastChanged]
+ * @property {boolean | undefined} [notifiedFastMode]
+ * @property {boolean} [readMarkChanged]
+ */
+
+/**
+ * @typedef {Object} SessionSubscriberError
+ * @property {number} atMs
+ * @property {string} threadId
+ * @property {string} ownerId
+ * @property {string} sourceOwnerId
+ * @property {string} reason
+ * @property {string} errorType
+ * @property {string} message
+ */
+
+/**
+ * @typedef {Object} SessionStoreUpdateEvent
+ * @property {string} scope
+ * @property {string} threadId
+ * @property {string | null} sourceOwnerId
+ * @property {string} reason
+ */
+
+/** @typedef {(event: SessionStoreUpdateEvent) => void} SessionStoreListener */
+
 const MAX_TRACE_ENTRIES = 20;
 const MAX_SUBSCRIBER_ERRORS = 50;
+/** @type {SessionSubscriberError[]} */
 const subscriberErrors = [];
 
+/**
+ * @returns {SessionSubscriberError[]}
+ */
 export function getSessionSubscriberErrors() {
   return [...subscriberErrors];
 }
 
+/**
+ * @returns {void}
+ */
 export function clearSessionSubscriberErrors() {
   subscriberErrors.length = 0;
 }
 
+/**
+ * @param {{ ephemeral?: boolean | null }} [options]
+ * @returns {SessionLifecycleState}
+ */
 export function createSessionLifecycleState({ ephemeral = null } = {}) {
   return {
     availability: "unknown", // "unknown" | "active" | "missing" | "expired" | "idle_released" | "closed"
@@ -31,11 +275,21 @@ export function createSessionLifecycleState({ ephemeral = null } = {}) {
   };
 }
 
+/**
+ * @param {boolean | null | undefined} currentEphemeral
+ * @param {boolean | null | undefined} threadEphemeral
+ * @param {boolean | null | undefined} paramEphemeral
+ * @returns {boolean}
+ */
 export function isEphemeralSideSession(currentEphemeral, threadEphemeral, paramEphemeral) {
   if (paramEphemeral === false || threadEphemeral === false || currentEphemeral === false) return false;
   return true;
 }
 
+/**
+ * @param {ThreadRecord | null | undefined} thread
+ * @returns {SessionAvailability}
+ */
 export function resolveAvailabilityFromThread(thread) {
   if (!thread || typeof thread !== "object") return "unknown";
   if (thread.sideThreadClosed === true) return "closed";
@@ -44,7 +298,15 @@ export function resolveAvailabilityFromThread(thread) {
   return "active";
 }
 
+/**
+ * @param {SessionLifecycleState} current
+ * @param {string} type
+ * @param {SessionAvailability} nextAvailability
+ * @param {string} [detail]
+ * @returns {SessionLifecycleTraceEntry[]}
+ */
 function appendTrace(current, type, nextAvailability, detail = "") {
+  /** @type {SessionLifecycleTraceEntry} */
   const entry = {
     type,
     from: current.availability,
@@ -56,34 +318,66 @@ function appendTrace(current, type, nextAvailability, detail = "") {
   return prev.length >= MAX_TRACE_ENTRIES ? [...prev.slice(-(MAX_TRACE_ENTRIES - 1)), entry] : [...prev, entry];
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} lc
+ * @returns {boolean}
+ */
 export function isSessionMissing(lc) {
   return lc?.availability === "missing";
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} lc
+ * @returns {boolean}
+ */
 export function isSessionMissingChecking(lc) {
   return lc?.availability === "missing" && lc?.threadFetch?.status === "loading";
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} lc
+ * @returns {boolean}
+ */
 export function isSessionExpired(lc) {
   return lc?.availability === "expired" || lc?.availability === "idle_released";
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} lc
+ * @returns {boolean}
+ */
 export function isSessionClosed(lc) {
   return lc?.availability === "closed";
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} lc
+ * @returns {boolean}
+ */
 export function isSessionHardEnded(lc) {
   return lc?.availability === "expired" || lc?.availability === "idle_released" || lc?.availability === "closed";
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} lc
+ * @returns {boolean}
+ */
 export function isSessionEnded(lc) {
   return isSessionHardEnded(lc) || lc?.availability === "missing";
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} lc
+ * @returns {boolean}
+ */
 export function canSessionAcceptEvents(lc) {
   return lc?.availability === "unknown" || lc?.availability === "active";
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} lc
+ * @returns {boolean}
+ */
 export function canSessionReadHistory(lc) {
   // 执行过期/闲置退订仅禁止继续发送和事件写入，仍保留只读历史与翻页读取能力；仅 missing 与 closed 禁止历史读取。
   return lc?.availability === "unknown"
@@ -92,11 +386,21 @@ export function canSessionReadHistory(lc) {
     || lc?.availability === "idle_released";
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} lc
+ * @param {SessionPaneMode} [mode]
+ * @returns {boolean}
+ */
 export function isSessionReadOnlyByLifecycle(lc, mode = "side") {
   if (mode === "subagent") return true;
   return isSessionEnded(lc);
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} lc
+ * @param {boolean} [hasTurns]
+ * @returns {SessionBodyPlaceholder}
+ */
 export function resolveSessionBodyPlaceholder(lc, hasTurns = false) {
   if (hasTurns) return "none";
   if (isSessionMissing(lc)) {
@@ -107,6 +411,11 @@ export function resolveSessionBodyPlaceholder(lc, hasTurns = false) {
   return "empty";
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} lc
+ * @param {ThreadRecord | null | undefined} thread
+ * @returns {SessionComposerMode}
+ */
 export function resolveSessionComposerMode(lc, thread) {
   if (lc?.availability === "closed" || thread?.sideThreadClosed === true || thread?.viewKind === "subagent") return "closed";
   if (lc?.availability === "idle_released") return "idle_released_banner";
@@ -120,6 +429,12 @@ export function resolveSessionComposerMode(lc, thread) {
 
 // 单源 remote/sideIdleReleased 归并规则：live-ingest.js 与 conversation-pane.js 必须共同调用此函数，
 // 防止持久侧边（ephemeral === false）被误标为临时侧边过期而永久锁死输入框（根治 R19 P1）。
+/**
+ * @param {ThreadRecord | null | undefined} thread
+ * @param {{ ephemeral?: boolean | null }} [params]
+ * @param {boolean | null} [currentEphemeral]
+ * @returns {{ ephemeral: boolean, expired: boolean, nextThread: ThreadRecord | null | undefined }}
+ */
 export function applySideIdleReleasedToThread(thread, params = {}, currentEphemeral = null) {
   const ephemeral = isEphemeralSideSession(currentEphemeral, thread?.ephemeral, params?.ephemeral);
   if (!ephemeral) {
@@ -149,18 +464,23 @@ export function applySideIdleReleasedToThread(thread, params = {}, currentEpheme
   };
 }
 
+/**
+ * @param {SessionLifecycleState | null | undefined} current
+ * @param {SessionLifecycleAction | null | undefined} action
+ * @returns {SessionLifecycleResult}
+ */
 export function reduceSessionLifecycle(current, action) {
   const prev = current || createSessionLifecycleState();
   const type = action?.type || "";
 
   if (type === "REBIND") {
-    const next = createSessionLifecycleState({ ephemeral: action.ephemeral });
-    next.trace = appendTrace(prev, type, next.availability, action.threadId ? `bind:${action.threadId}` : "unbind");
+    const next = createSessionLifecycleState({ ephemeral: action?.ephemeral ?? null });
+    next.trace = appendTrace(prev, type, next.availability, action?.threadId ? `bind:${action.threadId}` : "unbind");
     return { state: next, effects: [] };
   }
 
   if (type === "HYDRATE_LIVE") {
-    const thread = action.thread || null;
+    const thread = action?.thread || null;
     const nextAvailability = thread ? resolveAvailabilityFromThread(thread) : "active";
     const ephemeral = typeof thread?.ephemeral === "boolean" ? thread.ephemeral : prev.ephemeral;
     return {
@@ -172,9 +492,9 @@ export function reduceSessionLifecycle(current, action) {
         historyFetch: {
           status: "idle",
           initialized: true,
-          error: action.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
+          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
         },
-        freshness: action.syncState === "live" ? "fresh" : "stale",
+        freshness: action?.syncState === "live" ? "fresh" : "stale",
         trace: appendTrace(prev, type, nextAvailability)
       },
       effects: []
@@ -182,7 +502,9 @@ export function reduceSessionLifecycle(current, action) {
   }
 
   if (type === "THREAD_FETCH_START") {
-    const requestId = Number.isInteger(action.requestId) ? action.requestId : (prev.threadFetch.requestId + 1);
+    const requestId = typeof action?.requestId === "number" && Number.isInteger(action.requestId)
+      ? action.requestId
+      : (prev.threadFetch.requestId + 1);
     return {
       state: {
         ...prev,
@@ -197,10 +519,11 @@ export function reduceSessionLifecycle(current, action) {
   }
 
   if (type === "THREAD_LOADED") {
-    const thread = action.thread;
+    const thread = action?.thread;
     const nextAvailability = resolveAvailabilityFromThread(thread);
     const ephemeral = typeof thread?.ephemeral === "boolean" ? thread.ephemeral : prev.ephemeral;
     const wasMissing = prev.availability === "missing";
+    /** @type {string[]} */
     const effects = [];
     if (nextAvailability === "closed" || nextAvailability === "expired" || nextAvailability === "idle_released") {
       effects.push("stopPolling", "releasePresence", "syncTabState");
@@ -213,8 +536,8 @@ export function reduceSessionLifecycle(current, action) {
         availability: nextAvailability,
         ephemeral,
         missingReason: "",
-        threadFetch: { status: "idle", requestId: action.requestId ?? prev.threadFetch.requestId, error: "" },
-        historyFetch: nextAvailability === "closed" && action.historySettled === true
+        threadFetch: { status: "idle", requestId: action?.requestId ?? prev.threadFetch.requestId, error: "" },
+        historyFetch: nextAvailability === "closed" && action?.historySettled === true
           ? { ...prev.historyFetch, status: "idle", initialized: true }
           : prev.historyFetch,
         trace: appendTrace(prev, type, nextAvailability)
@@ -224,12 +547,12 @@ export function reduceSessionLifecycle(current, action) {
   }
 
   if (type === "THREAD_FETCH_FAILED") {
-    const message = typeof action.message === "string" ? action.message : "";
+    const message = typeof action?.message === "string" ? action.message : "";
     return {
       state: {
         ...prev,
         missingReason: prev.availability === "missing" && message ? message : prev.missingReason,
-        threadFetch: { status: "failed", requestId: action.requestId ?? prev.threadFetch.requestId, error: message },
+        threadFetch: { status: "failed", requestId: action?.requestId ?? prev.threadFetch.requestId, error: message },
         historyFetch: prev.availability === "missing"
           ? { ...prev.historyFetch, error: "" }
           : prev.historyFetch,
@@ -253,7 +576,7 @@ export function reduceSessionLifecycle(current, action) {
 
   if (type === "HISTORY_LOADED") {
     if (!canSessionReadHistory(prev)) return { state: prev, effects: [] };
-    const ephemeral = typeof action.ephemeral === "boolean" ? action.ephemeral : prev.ephemeral;
+    const ephemeral = typeof action?.ephemeral === "boolean" ? action.ephemeral : prev.ephemeral;
     const nextAvailability = prev.availability === "unknown" ? "active" : prev.availability;
     return {
       state: {
@@ -263,9 +586,9 @@ export function reduceSessionLifecycle(current, action) {
         historyFetch: {
           status: "idle",
           initialized: true,
-          error: action.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
+          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
         },
-        freshness: action.latestPage ? "fresh" : prev.freshness,
+        freshness: action?.latestPage ? "fresh" : prev.freshness,
         trace: appendTrace(prev, type, nextAvailability)
       },
       effects: []
@@ -274,7 +597,7 @@ export function reduceSessionLifecycle(current, action) {
 
   if (type === "HISTORY_FAILED") {
     if (!canSessionReadHistory(prev)) return { state: prev, effects: [] };
-    const message = typeof action.message === "string" ? action.message : "读取会话历史失败";
+    const message = typeof action?.message === "string" ? action.message : "读取会话历史失败";
     return {
       state: {
         ...prev,
@@ -293,7 +616,7 @@ export function reduceSessionLifecycle(current, action) {
         historyFetch: {
           status: "loading",
           initialized: prev.historyFetch.initialized,
-          error: action.latestPage ? "" : prev.historyFetch.error
+          error: action?.latestPage ? "" : prev.historyFetch.error
         }
       },
       effects: []
@@ -302,7 +625,7 @@ export function reduceSessionLifecycle(current, action) {
 
   if (type === "THREAD_MISSING") {
     if (prev.availability === "closed") return { state: prev, effects: [] };
-    const message = typeof action.message === "string" ? action.message : "";
+    const message = typeof action?.message === "string" ? action.message : "";
     return {
       state: {
         ...prev,
@@ -322,9 +645,9 @@ export function reduceSessionLifecycle(current, action) {
 
   if (type === "SIDE_EXPIRED") {
     if (prev.availability === "closed") return { state: prev, effects: [] };
-    const ephemeral = isEphemeralSideSession(prev.ephemeral, action.threadEphemeral, action.paramEphemeral);
-    if (action.mode !== "side" || !ephemeral) {
-      return reduceSessionLifecycle(prev, { type: "THREAD_MISSING", message: action.message || "" });
+    const ephemeral = isEphemeralSideSession(prev.ephemeral, action?.threadEphemeral, action?.paramEphemeral);
+    if (action?.mode !== "side" || !ephemeral) {
+      return reduceSessionLifecycle(prev, { type: "THREAD_MISSING", message: action?.message || "" });
     }
     return {
       state: {
@@ -336,7 +659,7 @@ export function reduceSessionLifecycle(current, action) {
         historyFetch: {
           status: "idle",
           initialized: true,
-          error: action.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
+          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
         },
         freshness: "fresh",
         trace: appendTrace(prev, type, "expired")
@@ -350,7 +673,7 @@ export function reduceSessionLifecycle(current, action) {
 
   if (type === "SIDE_IDLE_RELEASED") {
     if (prev.availability === "closed") return { state: prev, effects: [] };
-    const ephemeral = isEphemeralSideSession(prev.ephemeral, action.threadEphemeral, action.paramEphemeral);
+    const ephemeral = isEphemeralSideSession(prev.ephemeral, action?.threadEphemeral, action?.paramEphemeral);
     if (!ephemeral) {
       const nextAvailability = prev.availability === "unknown" ? "active" : prev.availability;
       return {
@@ -374,7 +697,7 @@ export function reduceSessionLifecycle(current, action) {
         historyFetch: {
           status: "idle",
           initialized: prev.historyFetch.initialized || true,
-          error: action.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
+          error: action?.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
         },
         freshness: "fresh",
         trace: appendTrace(prev, type, "idle_released")
@@ -411,12 +734,24 @@ export function reduceSessionLifecycle(current, action) {
 }
 
 // ---- 按 (scope, threadId) 维度的共享资源租约（多面板同时打开同一会话时互不误伤） ----
+/** @type {Map<string, Set<string>>} */
 const sessionLeases = new Map();
 
+/**
+ * @param {string | null | undefined} scope
+ * @param {string | null | undefined} threadId
+ * @returns {string}
+ */
 function leaseKey(scope, threadId) {
   return scope && threadId ? JSON.stringify([scope, threadId]) : "";
 }
 
+/**
+ * @param {string | null | undefined} scope
+ * @param {string | null | undefined} threadId
+ * @param {string | null | undefined} ownerId
+ * @returns {number}
+ */
 export function acquireSessionLease(scope, threadId, ownerId) {
   const key = leaseKey(scope, threadId);
   if (!key || !ownerId) return 0;
@@ -429,6 +764,12 @@ export function acquireSessionLease(scope, threadId, ownerId) {
   return owners.size;
 }
 
+/**
+ * @param {string | null | undefined} scope
+ * @param {string | null | undefined} threadId
+ * @param {string | null | undefined} ownerId
+ * @returns {number}
+ */
 export function releaseSessionLease(scope, threadId, ownerId) {
   const key = leaseKey(scope, threadId);
   if (!key || !ownerId) return 0;
@@ -442,11 +783,21 @@ export function releaseSessionLease(scope, threadId, ownerId) {
   return owners.size;
 }
 
+/**
+ * @param {string | null | undefined} scope
+ * @param {string | null | undefined} threadId
+ * @returns {number}
+ */
 export function getSessionLeaseCount(scope, threadId) {
   const key = leaseKey(scope, threadId);
   return key ? (sessionLeases.get(key)?.size || 0) : 0;
 }
 
+/**
+ * @param {string | null | undefined} scope
+ * @param {string | null | undefined} threadId
+ * @returns {string[]}
+ */
 export function getSessionLeaseOwners(scope, threadId) {
   const key = leaseKey(scope, threadId);
   return key ? [...(sessionLeases.get(key) || [])] : [];
@@ -454,6 +805,14 @@ export function getSessionLeaseOwners(scope, threadId) {
 
 // ---- 单一权威会话元数据归并与快照合并纯函数（主会话 / live-ingest / 侧边面板共用） ----
 
+/**
+ * @param {MissingThreadErrorLike | null | undefined} error
+ * @param {string | null | undefined} id
+ * @param {SessionPaneMode} [mode]
+ * @param {ThreadRecord | null} [thread]
+ * @param {string | null} [expectedScope]
+ * @returns {boolean}
+ */
 export function isMissingThreadErrorForSession(error, id, mode = "side", thread = null, expectedScope = null) {
   const code = Number(error?.code);
   if (!id || [401, 403].includes(code) || (code >= 500 && code !== 503)) return false;
@@ -503,6 +862,13 @@ export function isMissingThreadErrorForSession(error, id, mode = "side", thread 
   return false;
 }
 
+/**
+ * @param {ThreadRecord | null | undefined} thread
+ * @param {string} method
+ * @param {ThreadMetaEventParams} [params]
+ * @param {{ nativeError?: { terminal?: boolean } | null }} [options]
+ * @returns {ThreadRecord | null | undefined}
+ */
 export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError = null } = {}) {
   if (!thread || typeof thread !== "object") return thread;
   if (method === "remote/sidebarChanged" && typeof params.title === "string") {
@@ -516,11 +882,13 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
     return thread;
   }
   if (method === "thread/status/changed" && params.status) {
+    /** @type {ThreadRecord} */
     const next = { ...thread, status: params.status };
     if (Object.hasOwn(params, "passiveActiveTurnId")) {
       next.passiveActiveTurnId = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId
         ? params.passiveActiveTurnId : null;
-      next.passiveStartedAtMs = Number.isFinite(params.passiveStartedAtMs) ? params.passiveStartedAtMs : null;
+      next.passiveStartedAtMs = typeof params.passiveStartedAtMs === "number" && Number.isFinite(params.passiveStartedAtMs)
+        ? params.passiveStartedAtMs : null;
     }
     return next;
   }
@@ -539,6 +907,7 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
     return { ...thread, readState: params.readState, hasUnreadTurn: params.readState?.firstUnread != null };
   }
   if (method === "thread/settings/updated") {
+    /** @type {ThreadRecord} */
     const next = { ...thread };
     if (typeof params.fastMode === "boolean") next.fastMode = params.fastMode;
     if (typeof params.permissionMode === "string") next.permissionMode = params.permissionMode;
@@ -584,7 +953,7 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
   if (method === "thread/tokenUsage/updated") {
     return { ...thread, tokenUsage: params.tokenUsage };
   }
-  if (method === "remote/scheduledMessagesChanged" && Number.isSafeInteger(params?.revision)) {
+  if (method === "remote/scheduledMessagesChanged" && typeof params?.revision === "number" && Number.isSafeInteger(params.revision)) {
     return {
       ...thread,
       scheduledMessageRevision: params.revision,
@@ -594,9 +963,17 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
   return thread;
 }
 
+/**
+ * @param {{ queueEpoch?: unknown, queueRevision?: unknown } | null | undefined} snapshot
+ * @returns {snapshot is VersionedQueueSnapshot}
+ */
 export function isVersionedQueueSnapshot(snapshot) {
-  return typeof snapshot?.queueEpoch === "string" && snapshot.queueEpoch.length > 0
-    && Number.isSafeInteger(snapshot.queueRevision) && snapshot.queueRevision >= 0;
+  return Boolean(
+    snapshot
+    && typeof snapshot.queueEpoch === "string" && snapshot.queueEpoch.length > 0
+    && typeof snapshot.queueRevision === "number"
+    && Number.isSafeInteger(snapshot.queueRevision) && snapshot.queueRevision >= 0
+  );
 }
 
 // 唯一排队快照版本/过期判断纯函数（供 live-ingest、session-reader、队列动作与面板回执共用）：
@@ -606,6 +983,10 @@ export function isVersionedQueueSnapshot(snapshot) {
 // 3. 已有版本后跨 epoch：非权威来源（事件/回执）或权威读取期间队列版本已变化 -> 拒收并要求权威重读（needsReload）；
 //    权威读取且读取期间未变化 -> 接受新 epoch，并返回待作废的旧 epoch（retireEpoch）；
 // 4. 已有版本后收到无版本快照 -> 拒收并要求权威重读（needsReload）。
+/**
+ * @param {QueueSnapshotEvaluationOptions} [options]
+ * @returns {QueueSnapshotEvaluationResult}
+ */
 export function evaluateQueueSnapshot({
   currentVersion = null,
   retiredEpochs = null,
@@ -621,7 +1002,7 @@ export function evaluateQueueSnapshot({
     if (retiredEpochs && typeof retiredEpochs.has === "function" && retiredEpochs.has(snapshot.queueEpoch)) {
       return { decision: "ignore", nextVersion: normalizedCurrent, retireEpoch: null };
     }
-    if (normalizedCurrent?.queueEpoch === snapshot.queueEpoch
+    if (normalizedCurrent && normalizedCurrent.queueEpoch === snapshot.queueEpoch
         && snapshot.queueRevision <= normalizedCurrent.queueRevision) {
       return { decision: "ignore", nextVersion: normalizedCurrent, retireEpoch: null };
     }
@@ -648,16 +1029,29 @@ export function evaluateQueueSnapshot({
   return { decision: "apply", nextVersion: null, retireEpoch: null };
 }
 
+/**
+ * @param {QueueMessageRecord | null | undefined} message
+ * @returns {number}
+ */
 function validRemoteImageCount(message) {
   return Array.isArray(message?.remoteImages)
     ? message.remoteImages.filter(image => image && typeof image.source === "string" && typeof image.url === "string" && image.url).length
     : 0;
 }
 
+/**
+ * @param {QueueMessageRecord | null | undefined} message
+ * @returns {number}
+ */
 function validFileAttachmentCount(message) {
   return Array.isArray(message?.context?.fileAttachments) ? message.context.fileAttachments.length : 0;
 }
 
+/**
+ * @param {QueueMessageRecord | null | undefined} previous
+ * @param {QueueMessageRecord | null | undefined} next
+ * @returns {boolean}
+ */
 function messageHasRicherAttachments(previous, next) {
   if (!previous || !next) return false;
   const prevImages = validRemoteImageCount(previous);
@@ -671,6 +1065,11 @@ function messageHasRicherAttachments(previous, next) {
 
 // 防御纵深：同 epoch、同 revision 下若先到达的事件快照缺失 remoteImages/fileAttachments，
 // 随后同版本 HTTP 回执或权威读取补齐了附件元信息，允许在不改变单调版本号的前提下原位补全展示数据。
+/**
+ * @param {QueueMessageRecord[] | null | undefined} previousMessages
+ * @param {QueueMessageRecord[] | null | undefined} nextMessages
+ * @returns {boolean}
+ */
 export function hasRicherQueueAttachments(previousMessages, nextMessages) {
   if (!Array.isArray(previousMessages) || !Array.isArray(nextMessages)
       || !previousMessages.length || previousMessages.length !== nextMessages.length) return false;
@@ -685,13 +1084,18 @@ export function hasRicherQueueAttachments(previousMessages, nextMessages) {
   return improved;
 }
 
+/**
+ * @param {QueueEditRecord[] | null | undefined} previousEdits
+ * @param {QueueEditRecord[] | null | undefined} nextEdits
+ * @returns {boolean}
+ */
 export function hasRicherQueueEditAttachments(previousEdits, nextEdits) {
   if (!Array.isArray(previousEdits) || !Array.isArray(nextEdits)
       || !previousEdits.length || previousEdits.length !== nextEdits.length) return false;
   let improved = false;
   for (let index = 0; index < previousEdits.length; index++) {
     const prev = previousEdits[index], next = nextEdits[index];
-    if (!prev?.editId || prev.editId !== next?.editId) return false;
+    if (!prev?.editId || !next || prev.editId !== next.editId) return false;
     if (validRemoteImageCount(next.message) < validRemoteImageCount(prev.message)
         || validFileAttachmentCount(next.message) < validFileAttachmentCount(prev.message)) return false;
     if (messageHasRicherAttachments(prev.message, next.message)) improved = true;
@@ -699,6 +1103,10 @@ export function hasRicherQueueEditAttachments(previousEdits, nextEdits) {
   return improved;
 }
 
+/**
+ * @param {QueueMessageRecord | null | undefined} message
+ * @returns {boolean}
+ */
 export function isQueueMessageUnconfirmed(message) {
   return Boolean(
     message && (
@@ -709,11 +1117,20 @@ export function isQueueMessageUnconfirmed(message) {
   );
 }
 
+/**
+ * @param {QueueMessageRecord | null | undefined} message
+ * @returns {string | null}
+ */
 function visibleQueueMessageKey(message) {
   return message?.clientUserMessageId ?? message?.submissionOptions?.clientUserMessageId
-    ?? (!message?.serverQueuedMessageId ? message?.id : null);
+    ?? (!message?.serverQueuedMessageId ? (message?.id ?? null) : null);
 }
 
+/**
+ * @param {QueueMessageRecord[] | null | undefined} previousMessages
+ * @param {QueueMessageRecord[] | null | undefined} nextMessages
+ * @returns {boolean}
+ */
 export function sameVisibleQueueMessages(previousMessages, nextMessages) {
   if (!Array.isArray(previousMessages) || !Array.isArray(nextMessages)
       || previousMessages.length !== nextMessages.length) return false;
@@ -730,6 +1147,11 @@ export function sameVisibleQueueMessages(previousMessages, nextMessages) {
   return true;
 }
 
+/**
+ * @param {QueueEditRecord[] | null | undefined} previousEdits
+ * @param {QueueEditRecord[] | null | undefined} nextEdits
+ * @returns {boolean}
+ */
 export function sameVisibleQueueEdits(previousEdits, nextEdits) {
   if (!Array.isArray(nextEdits)) return true;
   const prevList = Array.isArray(previousEdits) ? previousEdits : [];
@@ -745,6 +1167,12 @@ export function sameVisibleQueueEdits(previousEdits, nextEdits) {
   return true;
 }
 
+/**
+ * @param {ThreadRecord | null | undefined} latest
+ * @param {ThreadRecord | null | undefined} prevThread
+ * @param {ReconcileThreadReadOptions} [options]
+ * @returns {ThreadRecord | null | undefined}
+ */
 export function reconcileThreadReadSnapshot(latest, prevThread, {
   usageChanged = false,
   notifiedTokenUsage = undefined,
@@ -768,14 +1196,14 @@ export function reconcileThreadReadSnapshot(latest, prevThread, {
   }
   if (runtimeChanged && notifiedStatus) {
     latest.status = notifiedStatus;
-    const rawNotified = notifiedStatus?.status || notifiedStatus;
+    const rawNotified = typeof notifiedStatus === "object" && notifiedStatus.status ? notifiedStatus.status : notifiedStatus;
     const notifiedType = typeof rawNotified === "string" ? rawNotified : rawNotified?.type;
     if (notifiedPassiveTurnId !== undefined) {
       latest.passiveActiveTurnId = notifiedPassiveTurnId;
       latest.passiveStartedAtMs = notifiedPassiveStartedAtMs;
     }
     if ((typeof notifiedPassiveTurnId === "string" && notifiedPassiveTurnId)
-        || ["active", "inProgress", "running"].includes(notifiedType)) {
+        || (typeof notifiedType === "string" && ["active", "inProgress", "running"].includes(notifiedType))) {
       // 在途 /api/read/thread 返回的空闲旧快照不得复活被动唤醒或新轮次已撤下的编辑入口。
       latest.messageEditReady = false;
       latest.editableMessage = null;
@@ -785,14 +1213,16 @@ export function reconcileThreadReadSnapshot(latest, prevThread, {
   // 防止 2 秒轮询把后台终端状态周期性抹除（与主会话 history.js 保持一致）。
   if (!runtimeChanged && prevThread?.id === latest.id
       && !Object.hasOwn(latest, "backgroundTaskItems")
-      && Array.isArray(prevThread.backgroundTaskItems)) {
+      && Array.isArray(prevThread?.backgroundTaskItems)) {
     latest.backgroundTaskItems = prevThread.backgroundTaskItems;
   }
   if (goalChanged && notifiedGoal !== undefined) {
     latest.goal = notifiedGoal;
   }
   if (queueChanged && notifiedQueue) {
-    const serverNewerRev = Number.isSafeInteger(latest.queueRevision)
+    const serverNewerRev = typeof latest.queueRevision === "number"
+      && Number.isSafeInteger(latest.queueRevision)
+      && typeof notifiedQueueRevision === "number"
       && Number.isSafeInteger(notifiedQueueRevision)
       && latest.queueRevision > notifiedQueueRevision;
     if (!serverNewerRev) {
@@ -808,16 +1238,20 @@ export function reconcileThreadReadSnapshot(latest, prevThread, {
   if (fastChanged && typeof notifiedFastMode === "boolean") {
     latest.fastMode = notifiedFastMode;
   }
-  if (prevThread?.id === latest.id) {
+  if (prevThread && prevThread.id === latest.id) {
     // 单调保护：在途 /api/read/thread 返回旧 revision 时不得回退刚更新的权限模式与定时消息摘要。
-    if (Number.isSafeInteger(prevThread.permissionRevision)
-        && prevThread.permissionRevision > (Number.isSafeInteger(latest.permissionRevision) ? latest.permissionRevision : -1)
+    const latestPermRev = typeof latest.permissionRevision === "number" && Number.isSafeInteger(latest.permissionRevision)
+      ? latest.permissionRevision : -1;
+    if (typeof prevThread.permissionRevision === "number" && Number.isSafeInteger(prevThread.permissionRevision)
+        && prevThread.permissionRevision > latestPermRev
         && typeof prevThread.permissionMode === "string") {
       latest.permissionMode = prevThread.permissionMode;
       latest.permissionRevision = prevThread.permissionRevision;
     }
-    if (Number.isSafeInteger(prevThread.scheduledMessageRevision)
-        && prevThread.scheduledMessageRevision > (Number.isSafeInteger(latest.scheduledMessageRevision) ? latest.scheduledMessageRevision : -1)) {
+    const latestSchedRev = typeof latest.scheduledMessageRevision === "number" && Number.isSafeInteger(latest.scheduledMessageRevision)
+      ? latest.scheduledMessageRevision : -1;
+    if (typeof prevThread.scheduledMessageRevision === "number" && Number.isSafeInteger(prevThread.scheduledMessageRevision)
+        && prevThread.scheduledMessageRevision > latestSchedRev) {
       latest.scheduledMessageSummary = prevThread.scheduledMessageSummary;
       latest.scheduledMessageRevision = prevThread.scheduledMessageRevision;
     }
@@ -832,6 +1266,10 @@ export function reconcileThreadReadSnapshot(latest, prevThread, {
   return latest;
 }
 
+/**
+ * @param {ThreadRecord | null | undefined} thread
+ * @returns {ThreadRecord | null | undefined}
+ */
 export function stripLiveThreadFields(thread) {
   if (!thread || typeof thread !== "object") return thread;
   return {
@@ -855,8 +1293,16 @@ export function stripLiveThreadFields(thread) {
 }
 
 // ---- 单源多视图广播通道（同一 (scope, threadId) 多个面板共享权威写入更新） ----
+/** @type {Map<string, Map<string, SessionStoreListener>>} */
 const sessionSubscribers = new Map();
 
+/**
+ * @param {string | null | undefined} scope
+ * @param {string | null | undefined} threadId
+ * @param {string | null | undefined} ownerId
+ * @param {SessionStoreListener} listener
+ * @returns {() => void}
+ */
 export function subscribeSessionStore(scope, threadId, ownerId, listener) {
   const key = leaseKey(scope, threadId);
   if (!key || !ownerId || typeof listener !== "function") return () => {};
@@ -874,23 +1320,32 @@ export function subscribeSessionStore(scope, threadId, ownerId, listener) {
   };
 }
 
+/**
+ * @param {string | null | undefined} scope
+ * @param {string | null | undefined} threadId
+ * @param {string | null} [sourceOwnerId]
+ * @param {string} [reason]
+ * @returns {void}
+ */
 export function publishSessionStoreUpdate(scope, threadId, sourceOwnerId = null, reason = "sync") {
   const key = leaseKey(scope, threadId);
   const bucket = key ? sessionSubscribers.get(key) : null;
-  if (!bucket?.size) return;
+  if (!bucket?.size || !scope || !threadId) return;
   for (const [ownerId, listener] of [...bucket.entries()]) {
     if (sourceOwnerId && ownerId === sourceOwnerId) continue;
     try {
       listener({ scope, threadId, sourceOwnerId, reason });
     } catch (error) {
+      const errObj = /** @type {{ name?: unknown, message?: unknown } | null | undefined} */ (error);
+      /** @type {SessionSubscriberError} */
       const entry = {
         atMs: Date.now(),
         threadId: typeof threadId === "string" ? threadId : "",
         ownerId: String(ownerId || ""),
         sourceOwnerId: String(sourceOwnerId || ""),
         reason: String(reason || "sync"),
-        errorType: error?.name || "Error",
-        message: String(error?.message || error || "unknown").slice(0, 200)
+        errorType: typeof errObj?.name === "string" && errObj.name ? errObj.name : "Error",
+        message: String(errObj?.message || error || "unknown").slice(0, 200)
       };
       subscriberErrors.push(entry);
       if (subscriberErrors.length > MAX_SUBSCRIBER_ERRORS) {

@@ -8,8 +8,22 @@
 //   各入口原有可选能力差异（如会话输入区过滤 minimal、提示词优化与定时任务沿用目录、实例 Ultra 开关防御）
 //   由调用方通过参数显式控制，不在本模块私自扩大或收窄模型能力。
 
+/** @typedef {"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"} ReasoningEffort */
+/** @typedef {{ [key: string]: string | undefined }} ReasoningEffortLabelMap */
+/** @typedef {{ reasoningEffort?: string, effort?: string, value?: string }} ReasoningEffortCandidate */
+/** @typedef {{ value: string, label: string }} ReasoningEffortOption */
+/** @typedef {{ emptyLabel?: string, labels?: ReasoningEffortLabelMap }} FormatReasoningEffortOptions */
+/**
+ * @typedef {Object} BuildReasoningEffortOptions
+ * @property {readonly unknown[] | Set<unknown> | null} [exclude]
+ * @property {boolean} [allowUltra]
+ * @property {ReasoningEffortOption | null} [emptyOption]
+ * @property {ReasoningEffortLabelMap} [labels]
+ */
+
 export const REASONING_EFFORT_FIELD_LABEL = "思考深度";
 
+/** @type {readonly ReasoningEffort[]} */
 export const REASONING_EFFORT_ORDER = Object.freeze([
   "none",
   "minimal",
@@ -21,6 +35,7 @@ export const REASONING_EFFORT_ORDER = Object.freeze([
   "ultra"
 ]);
 
+/** @type {{ readonly [K in ReasoningEffort]: string }} */
 export const effortLabels = Object.freeze({
   none: "无",
   minimal: "最低",
@@ -32,30 +47,57 @@ export const effortLabels = Object.freeze({
   ultra: "Ultra"
 });
 
+/**
+ * @param {string} key
+ * @returns {key is ReasoningEffort}
+ */
+function isKnownReasoningEffort(key) {
+  return Object.hasOwn(effortLabels, key);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
 export function normalizeReasoningEffortValue(value) {
   if (typeof value !== "string") return "";
   return value.trim().toLowerCase();
 }
 
 // 规范化思考深度协议值：已知 8 档统一转为小写，未知非空扩展值去首尾空白后原样保留。
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
 export function canonicalizeReasoningEffortValue(value) {
   const raw = typeof value === "string" ? value.trim() : "";
   if (!raw) return "";
   const lower = raw.toLowerCase();
-  return Object.hasOwn(effortLabels, lower) ? lower : raw;
+  return isKnownReasoningEffort(lower) ? lower : raw;
 }
 
+/**
+ * @param {unknown} value
+ * @param {FormatReasoningEffortOptions} [options]
+ * @returns {string}
+ */
 export function formatReasoningEffortLabel(value, options) {
   const { emptyLabel = "", labels = effortLabels } = options && typeof options === "object" ? options : {};
   const raw = typeof value === "string" ? value.trim() : "";
   if (!raw) return emptyLabel;
   const key = raw.toLowerCase();
-  if (labels && Object.hasOwn(labels, key) && typeof labels[key] === "string" && labels[key]) {
-    return labels[key];
+  const mapped = labels && Object.hasOwn(labels, key) ? labels[key] : undefined;
+  if (typeof mapped === "string" && mapped) {
+    return mapped;
   }
   return raw;
 }
 
+/**
+ * @param {readonly (string | ReasoningEffortCandidate)[] | null | undefined} supported
+ * @param {BuildReasoningEffortOptions} [options]
+ * @returns {ReasoningEffortOption[]}
+ */
 export function buildReasoningEffortOptions(supported, options) {
   const {
     exclude = [],
@@ -64,6 +106,7 @@ export function buildReasoningEffortOptions(supported, options) {
     labels = effortLabels
   } = options && typeof options === "object" ? options : {};
 
+  /** @type {Set<string>} */
   const excluded = new Set();
   if (exclude && typeof exclude !== "string" && typeof exclude[Symbol.iterator] === "function") {
     for (const item of exclude) {
@@ -74,8 +117,11 @@ export function buildReasoningEffortOptions(supported, options) {
   if (allowUltra === false) excluded.add("ultra");
 
   const rawItems = Array.isArray(supported) ? supported : [];
+  /** @type {Set<string>} */
   const seen = new Set();
+  /** @type {Array<{ rank: number, option: ReasoningEffortOption }>} */
   const known = [];
+  /** @type {ReasoningEffortOption[]} */
   const unknown = [];
   for (const item of rawItems) {
     let rawValue = "";
@@ -94,12 +140,14 @@ export function buildReasoningEffortOptions(supported, options) {
     const key = value.toLowerCase();
     if (excluded.has(key) || seen.has(key)) continue;
     seen.add(key);
-    const normalizedValue = Object.hasOwn(effortLabels, key) ? key : value;
+    const isKnown = isKnownReasoningEffort(key);
+    const normalizedValue = isKnown ? key : value;
+    /** @type {ReasoningEffortOption} */
     const option = {
       value: normalizedValue,
       label: formatReasoningEffortLabel(normalizedValue, { labels })
     };
-    const rank = REASONING_EFFORT_ORDER.indexOf(key);
+    const rank = isKnown ? REASONING_EFFORT_ORDER.indexOf(key) : -1;
     if (rank >= 0) known.push({ rank, option });
     else unknown.push(option);
   }
