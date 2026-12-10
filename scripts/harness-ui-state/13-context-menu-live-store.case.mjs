@@ -1850,6 +1850,8 @@ test("6 项新增公共组件（Switch/Checkbox/Textarea/Modal/Badge/Segmented/S
     closeAppMenus() {},
   });
   rawVm.runInContext([
+    source.moduleText("ui/motion.js"),
+    source.moduleText("ui/mobile-screen.js"),
     source.moduleText("ui/button.js"),
     source.moduleText("ui/input.js"),
     source.moduleText("ui/switch.js"),

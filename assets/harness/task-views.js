@@ -442,7 +442,7 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
 
 export function mountMobileTaskView(workspace,options) {
   // 手机沿用整页与系统返回；返回记录列表或关闭页面不发送任何任务控制。
-  // 用户要求（2026-12-09）：手机端后台任务与文件/变更等整页统一 220ms 右滑进入/退出动效，
+  // 用户要求（2026-12-09）：手机端后台任务与文件/变更等整页统一 220ms 右滑进入 / 165ms（75%，不低于 150ms）右滑退出动效，
   // 列表进入任务详情采用双层独立 .session-tools-screen 滑入/滑出并保留底层列表滚动位置；仅针对手机端，不影响 PC 多标签页。
   const owner=crypto.randomUUID?.() || `task-${Math.random()}`, route="elvesTaskView";
   const lockOwner=Symbol("mobile-task-view");

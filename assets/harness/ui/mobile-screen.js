@@ -1,12 +1,25 @@
 // 手机端独立整页统一过渡与宿主管理底座（仅服务手机端全屏页，不影响 PC 右侧多标签页）。
-// 用户要求（2026-12-09）：统一手机端全部独立整页（后台任务、子智能体列表、变更、文件、新建侧边等待页）的
-// 220ms 右滑进入/退出动效、底层工作区 inert 持有者锁、互斥路由键清理与键盘 Tab 焦点环；
-// 需同步核对 style.css 中 .session-tools-screen（.22s）、.workspace.related-session-view>.conversation（.22s）
-// 与 .appearance-screen[data-settings-mobile=true]（.22s）。
+// 通用动效参数、公式与等待原语已收口至 ui/motion.js；此处保留手机整页兼容导出、底层工作区 inert 持有者锁、
+// 互斥路由键清理与键盘 Tab 焦点环。
 
-export const MOBILE_SCREEN_DURATION_MS = 220;
-export const MOBILE_SCREEN_FALLBACK_MS = 250;
-export const MOBILE_SCREEN_ENTER_FALLBACK_MS = 280;
+import {
+  MOTION_ENTER_FALLBACK_MS,
+  MOTION_ENTER_MS,
+  MOTION_EXIT_FALLBACK_MS,
+  MOTION_EXIT_MIN_MS,
+  MOTION_EXIT_MS,
+  MOTION_EXIT_RATIO,
+  prefersReducedMotion,
+  waitForMotionEnd,
+} from "./motion.js";
+
+export const PANEL_EXIT_RATIO = MOTION_EXIT_RATIO;
+export const PANEL_EXIT_MIN_DURATION_MS = MOTION_EXIT_MIN_MS;
+export const MOBILE_SCREEN_ENTER_DURATION_MS = MOTION_ENTER_MS;
+export const MOBILE_SCREEN_EXIT_DURATION_MS = MOTION_EXIT_MS;
+export const MOBILE_SCREEN_DURATION_MS = MOTION_ENTER_MS;
+export const MOBILE_SCREEN_FALLBACK_MS = MOTION_EXIT_FALLBACK_MS;
+export const MOBILE_SCREEN_ENTER_FALLBACK_MS = MOTION_ENTER_FALLBACK_MS;
 export const MOBILE_SCREEN_VISIBLE_CLASS = "session-tools-visible";
 
 // 覆盖在主工作区之上的手机端互斥全屏工具路由键，集中维护防止多处硬编码漏清。
@@ -21,19 +34,13 @@ export const MOBILE_SCREEN_ROUTE_KEYS = Object.freeze([
 const DEFAULT_FOCUSABLE_SELECTOR =
   "button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex='0'], a[href]";
 
-// 底层工作区节点 inert 引用计数锁：避免 A 页 220ms 退场结束时把 B 页刚锁定的节点还原解锁，
+// 底层工作区节点 inert 引用计数锁：避免 A 页 165ms 退场结束时把 B 页刚锁定的节点还原解锁，
 // 同时始终排除 .workspace-reader（PC 右侧标签栏由 syncLayout 独立管理）与 .session-tools-screen。
 const lockedNodeEntries = new WeakMap();
 const ownerLockedNodes = new Map();
 
 // 每个手机整页节点当前在途的退场控制器，供重入打开取消退场或被动切页同步冲刷。
 const activeScreenExits = new WeakMap();
-
-export function prefersReducedMotion() {
-  const matcher = typeof matchMedia === "function" ? matchMedia : globalThis.matchMedia;
-  return typeof matcher === "function"
-    && matcher("(prefers-reduced-motion: reduce)")?.matches === true;
-}
 
 export function clearMobileScreenRoutes(state, { except = null } = {}) {
   const next = { ...(state && typeof state === "object" ? state : {}) };
@@ -150,19 +157,12 @@ export function exitMobileScreen(screen, {
   screen.classList?.remove?.(MOBILE_SCREEN_VISIBLE_CLASS);
 
   let done = false;
-  let timer = null;
-  let onTransitionEnd = null;
+  let motionWait = null;
   const finishCallbacks = [];
   if (typeof onFinish === "function") finishCallbacks.push(onFinish);
   const cleanupListeners = () => {
-    if (timer != null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    if (onTransitionEnd) {
-      screen.removeEventListener?.("transitionend", onTransitionEnd);
-      onTransitionEnd = null;
-    }
+    motionWait?.cancel();
+    motionWait = null;
     if (activeScreenExits.get(screen) === handle) activeScreenExits.delete(screen);
   };
   const finish = () => {
@@ -204,15 +204,13 @@ export function exitMobileScreen(screen, {
   }
 
   activeScreenExits.set(screen, handle);
-  onTransitionEnd = event => {
-    if (event?.target && event.target !== screen) return;
-    if (event?.propertyName && event.propertyName !== "transform") return;
-    finish();
-  };
-  // 仅监听 transitionend + fallbackMs 兜底：不监听 transitioncancel，避免整页 220ms 滑入途中快速点击返回时，
-  // 浏览器因反向打断旧入场过渡派发的 transitioncancel 提前掐断刚启动的退场动画。
-  screen.addEventListener("transitionend", onTransitionEnd);
-  timer = setTimeout(finish, fallbackMs);
+  // 统一委托 waitForMotionEnd 监听 transitionend(transform) + fallbackMs 兜底，不监听 transitioncancel 防反向打断提前掐断退场。
+  motionWait = waitForMotionEnd(screen, {
+    type: "transition",
+    name: "transform",
+    fallbackMs,
+    onFinish: finish,
+  });
   return handle;
 }
 

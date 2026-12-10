@@ -14,7 +14,7 @@
   --layer-menu: 20050;
   --layer-toast: var(--z-toast, 2147483647);
   --popup-max-height: 80dvh;
-  --duration-popup: 140ms;
+  --duration-popup: var(--motion-enter-ms, 220ms);
 
   --bg: hsl(var(--background));
   --side: hsl(var(--popover));

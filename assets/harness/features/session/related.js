@@ -4,6 +4,7 @@ import { isAndroidContainer } from "../../platform.js";
 import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $, element } from "../../ui/dom.js";
+import { MOTION_EXIT_FALLBACK_MS } from "../../ui/motion.js";
 import {
   acquireWorkspaceInertLock,
   clearMobileScreenRoutes,
@@ -196,9 +197,12 @@ export function prepareRelatedSessionExit() {
   Object.assign(frame.dataset, document.documentElement.dataset);
   const snapshot = conversation.cloneNode(true);
   snapshot.style.background = "var(--bg)";
-  const transform = getComputedStyle(conversation).transform;
-  snapshot.style.transform = transform === "none" ? "translate3d(0,0,0)" : transform;
+  const computed = getComputedStyle(conversation);
+  const transform = computed.transform;
+  const opacity = computed.opacity;
+  snapshot.style.transform = transform === "none" ? "translate3d(0,0,0) scale(1)" : transform;
   snapshot.style.setProperty("--related-session-exit-from", snapshot.style.transform);
+  snapshot.style.setProperty("--related-session-exit-opacity-from", opacity || "1");
   const originals = [conversation, ...conversation.querySelectorAll("*")];
   const copies = [snapshot, ...snapshot.querySelectorAll("*")];
   const scrollPositions = [];
@@ -225,14 +229,14 @@ export function prepareRelatedSessionExit() {
   workspace.inert = true;
   snapshot.addEventListener("animationend", transition.onAnimation);
   snapshot.addEventListener("animationcancel", transition.onAnimation);
-  transition.timer = setTimeout(finishRelatedSessionExit, 250);
+  transition.timer = setTimeout(finishRelatedSessionExit, MOTION_EXIT_FALLBACK_MS);
   return transition;
 }
 export function animateRelatedSessionExit(transition) {
   if (!transition || relatedExitTransition !== transition) return Promise.resolve();
   clearTimeout(transition.timer);
   transition.frame.classList.add("related-session-exiting");
-  transition.timer = setTimeout(finishRelatedSessionExit, 250);
+  transition.timer = setTimeout(finishRelatedSessionExit, MOTION_EXIT_FALLBACK_MS);
   return transition.promise;
 }
 export function applyRelatedThreadMetadata(value) {
@@ -722,7 +726,7 @@ export function dismissSideCreation({ canceled = false, animate = false } = {}) 
   if (view.dock) { view.dock.close(); updateComposer(); return; }
   view.detachKeyHandler?.();
   // 按工作区当前真实状态计算 inert，避免与退出动画或主导航切页交叉时回写过期快照把可见工作区永久锁死；
-  // 底层节点（含 .main-navigation 与 .conversation/.sidebar）在 220ms 退场结束前由引用计数锁继续保护。
+  // 底层节点（含 .main-navigation 与 .conversation/.sidebar）在 165ms 退场结束前由引用计数锁继续保护。
   view.workspace.inert = view.workspace.hidden === true || Boolean(relatedExitTransition);
   finishSideCreationExit({ sync: false });
   if (!animate) {

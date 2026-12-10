@@ -872,6 +872,7 @@ export function createWidthScrollAnchor({
 } = {}) {
   let lastWidth = 0, lastScrollTop = null, pinnedAnchor = null, pinnedFollow = null, cachedAnchor = null;
   let preserveDepth = 0, refreshFrame = null, suppressScroll = null;
+  const activeDrags = new Set();
   const readScrollTop = root => (root && Number.isFinite(root.scrollTop) ? root.scrollTop : null);
   const cancelRefresh = () => {
     if (refreshFrame == null) return;
@@ -942,16 +943,31 @@ export function createWidthScrollAnchor({
         }
       }
     },
-    beginDrag() {
+    beginDrag(owner = null) {
+      // 桌面左侧会话栏、右侧多标签推栏与分隔条拖拽可能并发重叠，按令牌集合追踪持有者：
+      // 仅首个进入时捕获基准锚点，且 onUserScroll 作废旧令牌后不会因旧方 endDrag 错杀新方锚点。
+      const token = owner ?? Symbol("width-drag");
+      const wasIdle = activeDrags.size === 0;
+      activeDrags.add(token);
+      if (!wasIdle) return token;
       const root = getRoot?.();
       cancelRefresh();
-      if (!root?.isConnected || !(root.clientHeight > 0)) { pinnedAnchor = null; pinnedFollow = null; return; }
+      if (!root?.isConnected || !(root.clientHeight > 0)) { pinnedAnchor = null; pinnedFollow = null; return token; }
       if (root.clientWidth > 0) lastWidth = root.clientWidth;
       lastScrollTop = readScrollTop(root);
       pinnedFollow = !!isFollowing?.();
       pinnedAnchor = pinnedFollow ? null : (capture(root, { includeContext: false }) || cachedAnchor);
+      return token;
     },
-    endDrag() {
+    endDrag(token = null) {
+      if (token != null) {
+        if (!activeDrags.has(token)) return;
+        activeDrags.delete(token);
+      } else if (activeDrags.size > 0) {
+        const last = [...activeDrags].at(-1);
+        activeDrags.delete(last);
+      }
+      if (activeDrags.size > 0) return;
       const retained = pinnedAnchor;
       pinnedAnchor = null; pinnedFollow = null;
       if (retained) cachedAnchor = retained;
@@ -1001,6 +1017,7 @@ export function createWidthScrollAnchor({
       return matched;
     },
     onUserScroll() {
+      activeDrags.clear();
       pinnedAnchor = null; pinnedFollow = null;
       clearSuppression();
       const root = getRoot?.();
@@ -1010,6 +1027,7 @@ export function createWidthScrollAnchor({
     },
     scheduleRefresh,
     invalidate() {
+      activeDrags.clear();
       pinnedAnchor = null; pinnedFollow = null; cachedAnchor = null;
       cancelRefresh(); clearSuppression();
       const root = getRoot?.();

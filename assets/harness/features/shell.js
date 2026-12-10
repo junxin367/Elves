@@ -11,6 +11,12 @@ import { confirmAction } from "../ui/dialog.js";
 import { $ } from "../ui/dom.js";
 import { icon, productLogoSrc } from "../ui/icons.js";
 import { applySearchInput } from "../ui/input.js";
+import {
+  MOTION_ENTER_FALLBACK_MS,
+  MOTION_EXIT_FALLBACK_MS,
+  canAnimateMotion,
+  waitForMotionEnd,
+} from "../ui/motion.js";
 import { notice } from "../ui/notice.js";
 import { activePopup, closePopup, fitPopup, openPopup, togglePopup } from "../ui/popup.js";
 import { setSelectOptions } from "../ui/select.js";
@@ -255,6 +261,25 @@ export function shell() {
   const sidebarBackdropGuardMs = 100;
   let sidebarBackdropReadyAt = 0, sidebarBackdropPress = null;
   let onSidebarHidden = null, onSidebarLayoutDispose = null;
+  // 桌面端左侧会话列表 220ms 展开 / 165ms 收起（75%+150ms 下限）推栏动效状态机（统一复用 ui/motion.js）。
+  const sidebarEnterFallbackMs = typeof MOTION_ENTER_FALLBACK_MS === "number" ? MOTION_ENTER_FALLBACK_MS : 280;
+  const sidebarExitFallbackMs = typeof MOTION_EXIT_FALLBACK_MS === "number" ? MOTION_EXIT_FALLBACK_MS : 205;
+  let desktopSidebarMotion = null;
+  const finishDesktopSidebarMotion = ({ releaseAnchor = true, clearMotionClasses = true } = {}) => {
+    const active = desktopSidebarMotion;
+    desktopSidebarMotion = null;
+    if (active) active.wait?.cancel();
+    if (clearMotionClasses) workspace.classList?.remove?.("sidebar-entering", "sidebar-closing");
+    if (active && releaseAnchor) widthAnchor?.endDrag?.(active.anchorToken);
+    if (active && clearMotionClasses) syncSidebarScrollbarWidth();
+  };
+  const canAnimateDesktopSidebar = () => Boolean(
+    !compactSidebarMedia.matches
+    && !relatedSessionView
+    && typeof canAnimateMotion === "function"
+    && typeof waitForMotionEnd === "function"
+    && canAnimateMotion(workspace)
+  );
   const sidebarIsOpen = () => compactSidebarMedia.matches
     ? workspace.classList.contains("sidebar-open") : desktopSidebarOpen;
   const sidebarContent = $("#sidebar-content");
@@ -273,6 +298,7 @@ export function shell() {
     const compact = compactSidebarMedia.matches;
     const mobileOverlay = typeof sessionTools !== "undefined" && sessionTools?.hasMobileOverlay?.() === true;
     const open = !relatedSessionView && sidebarIsOpen();
+    if ((compact || relatedSessionView) && desktopSidebarMotion) finishDesktopSidebarMotion();
     if (!compact || !open) {
       sidebarBackdropReadyAt = 0; sidebarBackdropPress = null;
     }
@@ -304,9 +330,28 @@ export function shell() {
       renderSidebar();
     }
     if (compactSidebarMedia.matches) {
+      finishDesktopSidebarMotion();
       workspace.classList.toggle("sidebar-open", open);
       syncSidebarLayout();
+    } else if (open !== desktopSidebarOpen && canAnimateDesktopSidebar()) {
+      // 桌面端展开/收起侧边栏同步改变主会话宽度，在 220ms / 165ms 推栏期间持续锁定阅读锚点并随动画结束释放。
+      const hadMotion = Boolean(desktopSidebarMotion);
+      const anchorToken = hadMotion ? desktopSidebarMotion.anchorToken : widthAnchor?.beginDrag?.();
+      if (hadMotion) finishDesktopSidebarMotion({ releaseAnchor: false, clearMotionClasses: false });
+      workspace.classList.remove(open ? "sidebar-closing" : "sidebar-entering");
+      workspace.classList.add(open ? "sidebar-entering" : "sidebar-closing");
+      if (!hadMotion) workspace.getBoundingClientRect?.();
+      setDesktopSidebarOpen(open);
+      syncSidebarLayout();
+      const wait = waitForMotionEnd(workspace, {
+        type: "transition",
+        name: "--sidebar-layout-width",
+        fallbackMs: open ? sidebarEnterFallbackMs : sidebarExitFallbackMs,
+        onFinish: () => finishDesktopSidebarMotion(),
+      });
+      desktopSidebarMotion = { kind: open ? "enter" : "exit", wait, anchorToken };
     } else {
+      finishDesktopSidebarMotion();
       // 桌面端展开/收起侧边栏同样会改变主会话宽度，与右侧标签面板共用阅读位置锚定。
       widthAnchor.preserve(() => {
         setDesktopSidebarOpen(open);
@@ -323,6 +368,7 @@ export function shell() {
     setSidebarOpen(false, { focus });
   });
   const onSidebarMediaChange = () => {
+    finishDesktopSidebarMotion();
     workspace.classList.remove("sidebar-open");
     syncSidebarLayout();
   };
@@ -333,6 +379,7 @@ export function shell() {
   globalThis.addEventListener?.("resize", syncSidebarScrollbarWidth);
   setSyncRelatedSidebarLayout(syncSidebarLayout);
   setSidebarLayoutCleanup(() => {
+    finishDesktopSidebarMotion();
     onSidebarLayoutDispose?.();
     compactSidebarMedia.removeEventListener("change", onSidebarMediaChange);
     sidebarScrollbarObserver?.disconnect();
@@ -379,18 +426,79 @@ export function shell() {
     event.preventDefault(); renderSessionFilter();
     openPopup(typeFilter, { edge: event.key === "ArrowUp" ? "last" : "first" });
   };
-  const setSidebarSearchOpen = (open, { restoreFocus = true, closePopups = true } = {}) => {
-    sidebarSearchAutoClose.onOpenStateChange(open);
+  const newChatBtn = $("#new-chat");
+  let sidebarSearchOpen = !searchControl.hidden;
+  let sidebarSearchMotion = null;
+  let sidebarNewChatMotion = null;
+  const clearSidebarSearchMotions = () => {
+    sidebarSearchMotion?.cancel();
+    sidebarSearchMotion = null;
+    sidebarNewChatMotion?.cancel();
+    sidebarNewChatMotion = null;
+    searchControl.classList?.remove?.("sidebar-search-entering", "sidebar-search-closing");
+    searchControl.inert = false;
+    newChatBtn.classList?.remove?.("sidebar-new-chat-entering");
+  };
+  const setSidebarSearchOpen = (open, { restoreFocus = true, closePopups = true, immediate = false } = {}) => {
+    const wasOpen = sidebarSearchOpen;
+    sidebarSearchOpen = Boolean(open);
+    sidebarSearchAutoClose.onOpenStateChange(sidebarSearchOpen);
     if (closePopups) closePopup();
-    searchControl.hidden = !open;
-    $("#new-chat").hidden = open;
-    searchToggle.setAttribute("aria-expanded", String(open));
-    searchToggle.setAttribute("aria-pressed", String(open));
-    if (open) { sidebarSearch.sync(); searchInput.focus({ preventScroll: true }); }
-    else {
+    clearSidebarSearchMotions();
+    searchToggle.setAttribute("aria-expanded", String(sidebarSearchOpen));
+    searchToggle.setAttribute("aria-pressed", String(sidebarSearchOpen));
+    const animate = !immediate && typeof canAnimateMotion === "function" && canAnimateMotion(searchControl);
+    if (sidebarSearchOpen) {
+      searchControl.hidden = false;
+      newChatBtn.hidden = true;
+      if (animate && !wasOpen) {
+        searchControl.getBoundingClientRect?.();
+        searchControl.classList?.add?.("sidebar-search-entering");
+        sidebarSearchMotion = waitForMotionEnd(searchControl, {
+          type: "animation",
+          name: "sidebar-search-in",
+          fallbackMs: sidebarEnterFallbackMs,
+          onFinish: () => {
+            sidebarSearchMotion = null;
+            searchControl.classList?.remove?.("sidebar-search-entering");
+          },
+        });
+      }
+      sidebarSearch.sync();
+      searchInput.focus({ preventScroll: true });
+    } else {
       const hadSearch = Boolean(searchInput.value || search);
       searchInput.value = ""; sidebarSearch.sync(); setSearch("");
       if (hadSearch) renderSidebar();
+      newChatBtn.hidden = false;
+      if (animate && wasOpen) {
+        searchControl.hidden = false;
+        searchControl.inert = true;
+        searchControl.classList?.add?.("sidebar-search-closing");
+        newChatBtn.classList?.add?.("sidebar-new-chat-entering");
+        sidebarNewChatMotion = waitForMotionEnd(newChatBtn, {
+          type: "animation",
+          name: "sidebar-new-chat-in",
+          fallbackMs: sidebarEnterFallbackMs,
+          onFinish: () => {
+            sidebarNewChatMotion = null;
+            newChatBtn.classList?.remove?.("sidebar-new-chat-entering");
+          },
+        });
+        sidebarSearchMotion = waitForMotionEnd(searchControl, {
+          type: "animation",
+          name: "sidebar-search-out",
+          fallbackMs: sidebarExitFallbackMs,
+          onFinish: () => {
+            sidebarSearchMotion = null;
+            searchControl.classList?.remove?.("sidebar-search-closing");
+            searchControl.inert = false;
+            if (!sidebarSearchOpen) searchControl.hidden = true;
+          },
+        });
+      } else {
+        searchControl.hidden = true;
+      }
       if (restoreFocus) searchToggle.focus({ preventScroll: true });
     }
   };
@@ -417,13 +525,23 @@ export function shell() {
       );
     },
     hasRelatedPopupOpen: isSearchRelatedPopup,
-    isOpen: () => !searchControl.hidden,
+    isOpen: () => sidebarSearchOpen,
     isEmpty: () => !searchInput.value,
     onAutoClose: () => setSidebarSearchOpen(false, { restoreFocus: false, closePopups: false }),
   });
-  onSidebarHidden = () => sidebarSearchAutoClose.closeNowIfEmpty();
-  onSidebarLayoutDispose = () => sidebarSearchAutoClose.dispose();
-  searchToggle.onclick = () => setSidebarSearchOpen(searchControl.hidden);
+  onSidebarHidden = () => {
+    sidebarSearchAutoClose.closeNowIfEmpty();
+    if (!sidebarSearchOpen) {
+      clearSidebarSearchMotions();
+      searchControl.hidden = true;
+      newChatBtn.hidden = false;
+    }
+  };
+  onSidebarLayoutDispose = () => {
+    clearSidebarSearchMotions();
+    sidebarSearchAutoClose.dispose();
+  };
+  searchToggle.onclick = () => setSidebarSearchOpen(!sidebarSearchOpen);
   // Esc 监听挂在 searchControl 容器上，同时覆盖输入框与右侧清除按钮焦点。
   searchControl.onkeydown = event => {
     if (event.key !== "Escape" || event.isComposing) return;
@@ -498,7 +616,7 @@ export function shell() {
     workspace: $(".workspace"), trigger: $("#open-session-tools"),
     preserveHostWidth: change => widthAnchor.preserve(change),
     beginHostWidthDrag: () => widthAnchor.beginDrag(),
-    endHostWidthDrag: () => widthAnchor.endDrag(),
+    endHostWidthDrag: token => widthAnchor.endDrag(token),
     onFileContextMenu: openWorkspaceFileContextMenu,
     createSideThread: createDesktopSideThread,
     readTasks:(action,payload,signal)=>api(`/api/read/${action}`,payload,null,signal),

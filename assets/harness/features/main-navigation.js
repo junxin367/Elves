@@ -3,6 +3,7 @@
 // 切页保留当前会话、草稿、侧边标签及阅读位置。
 import { button, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
+import { MOTION_ENTER_FALLBACK_MS, waitForMotionEnd } from "../ui/motion.js";
 import { closePopup, openPopup, togglePopup } from "../ui/popup.js";
 import { session } from "../core/state.js";
 import { isAndroidContainer } from "../platform.js";
@@ -70,21 +71,11 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   const canChoose = id => id === "conversation" || id === "settings" || items.some(item => item.id === id);
   let leaveGuardEpoch = 0;
   let pendingLeave = null;
-  let workspaceHideTimer = null;
-  let workspaceHideNode = null;
-  let workspaceHideListener = null;
+  let workspaceHideWait = null;
   let conversationVisibilityNotified = !wasWorkspaceHidden;
   const cancelPendingWorkspaceHide = () => {
-    if (workspaceHideTimer !== null) {
-      clearTimeout(workspaceHideTimer);
-      workspaceHideTimer = null;
-    }
-    if (workspaceHideNode && workspaceHideListener) {
-      workspaceHideNode.removeEventListener?.("animationend", workspaceHideListener);
-      workspaceHideNode.removeEventListener?.("animationcancel", workspaceHideListener);
-    }
-    workspaceHideNode = null;
-    workspaceHideListener = null;
+    workspaceHideWait?.cancel();
+    workspaceHideWait = null;
   };
   const scheduleMobileSettingsWorkspaceHide = () => {
     cancelPendingWorkspaceHide();
@@ -94,17 +85,14 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
         workspace.hidden = true;
       }
     };
-    const onAnimationDone = event => {
-      if (event?.target && event.target !== settingsPage) return;
-      if (event?.animationName && event.animationName !== "related-session-enter") return;
-      finish();
-    };
-    workspaceHideNode = settingsPage;
-    workspaceHideListener = onAnimationDone;
-    settingsPage.addEventListener("animationend", onAnimationDone);
-    settingsPage.addEventListener("animationcancel", onAnimationDone);
-    // 与 style.css 中 .appearance-screen[data-settings-mobile=true] 220ms 入场滑入对齐，280ms 兜底覆盖首帧调度抖动。
-    workspaceHideTimer = setTimeout(finish, 280);
+    // 与 style.css 中 .appearance-screen[data-settings-mobile=true] 220ms 入场滑入对齐，统一经 ui/motion.js 等待动画结束。
+    workspaceHideWait = waitForMotionEnd(settingsPage, {
+      type: "animation",
+      name: "related-session-enter",
+      fallbackMs: typeof MOTION_ENTER_FALLBACK_MS === "number" ? MOTION_ENTER_FALLBACK_MS : 280,
+      listenAnimationCancel: true,
+      onFinish: finish,
+    });
   };
   const performChoose = id => {
     if (current === id || !canChoose(id)) return;
@@ -181,7 +169,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     } else if (current === "settings") {
       disposeSettings = openSettings(settingsPage, {
         onBeforeBack: () => {
-          // 手机端退出设置页 220ms 滑出开始时立刻恢复底层原工作区可见（保持 inert 防误触）并复原阅读位置，避免底层空白。
+          // 手机端退出设置页 165ms 滑出开始时立刻恢复底层原工作区可见（保持 inert 防误触）并复原阅读位置，避免底层空白。
           cancelPendingWorkspaceHide();
           const destination = canChoose(settingsFrom) ? settingsFrom : "conversation";
           if (destination === "conversation" && workspace.hidden) {

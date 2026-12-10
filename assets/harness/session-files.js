@@ -1722,7 +1722,7 @@ export function mountSessionFiles({
     };
     const activeHandles = [];
     for (const screen of screens) {
-      // 若子屏（如刚从文件详情返回列表的 content.screen）已在 220ms 滑出退场中，不中断其动画以免闪烁消失，
+      // 若子屏（如刚从文件详情返回列表的 content.screen）已在 165ms 滑出退场中，不中断其动画以免闪烁消失，
       // 直接挂载完成回调等待全部在途退场收尾后再释放底层 inert。
       const existing = screenExitHandles.get(screen);
       if (existing?.active) {

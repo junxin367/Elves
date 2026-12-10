@@ -1365,14 +1365,16 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       context.activePaneBackend = () => (typeof context.activeBackend === "function" ? context.activeBackend() : "codex");
     }
     if (
-      !declaredInCode("MOBILE_SCREEN_DURATION_MS")
-      && /\b(?:MOBILE_SCREEN_DURATION_MS|MOBILE_SCREEN_FALLBACK_MS|MOBILE_SCREEN_ENTER_FALLBACK_MS|MOBILE_SCREEN_VISIBLE_CLASS|MOBILE_SCREEN_ROUTE_KEYS|prefersReducedMotion|clearMobileScreenRoutes|stripRelatedReturnToParent|acquireWorkspaceInertLock|releaseWorkspaceInertLock|enterMobileScreen|exitMobileScreen|cancelMobileScreenExit|hasTopModalOrPopup|restoreMobileScreenFocus|trapMobileScreenTabFocus)\b/.test(code)
+      !declaredInCode("MOTION_ENTER_MS")
+      && /\b(?:MOTION_EXIT_RATIO|MOTION_EXIT_MIN_MS|MOTION_ENTER_MS|MOTION_EXIT_MS|MOTION_ENTER_FALLBACK_MS|MOTION_EXIT_FALLBACK_MS|PANEL_EXIT_RATIO|PANEL_EXIT_MIN_DURATION_MS|computePanelExitDurationMs|MOBILE_SCREEN_ENTER_DURATION_MS|MOBILE_SCREEN_EXIT_DURATION_MS|MOBILE_SCREEN_DURATION_MS|MOBILE_SCREEN_FALLBACK_MS|MOBILE_SCREEN_ENTER_FALLBACK_MS|MOBILE_SCREEN_VISIBLE_CLASS|MOBILE_SCREEN_ROUTE_KEYS|prefersReducedMotion|canAnimateMotion|waitForMotionEnd|clearMobileScreenRoutes|stripRelatedReturnToParent|acquireWorkspaceInertLock|releaseWorkspaceInertLock|enterMobileScreen|exitMobileScreen|cancelMobileScreenExit|hasTopModalOrPopup|restoreMobileScreenFocus|trapMobileScreenTabFocus|bindDialogBackdropClose|createModalDialog|confirmAction|openSettingsPrompt|notice|syncNoticeOwner)\b/.test(code)
     ) {
-      const mobileScreenBody = moduleText("ui/mobile-screen.js")
+      const stripEs = src => src
         .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
         .replace(/^export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, "");
+      const motionBody = stripEs(moduleText("ui/motion.js"));
+      const mobileScreenBody = stripEs(moduleText("ui/mobile-screen.js"));
       const exported = runInContext(
-        `(() => {\n${mobileScreenBody}\nreturn { MOBILE_SCREEN_DURATION_MS, MOBILE_SCREEN_FALLBACK_MS, MOBILE_SCREEN_ENTER_FALLBACK_MS, MOBILE_SCREEN_VISIBLE_CLASS, MOBILE_SCREEN_ROUTE_KEYS, prefersReducedMotion, clearMobileScreenRoutes, stripRelatedReturnToParent, acquireWorkspaceInertLock, releaseWorkspaceInertLock, enterMobileScreen, exitMobileScreen, cancelMobileScreenExit, hasTopModalOrPopup, restoreMobileScreenFocus, trapMobileScreenTabFocus };\n})()`,
+        `(() => {\n${motionBody}\n${mobileScreenBody}\nreturn { MOTION_EXIT_RATIO, MOTION_EXIT_MIN_MS, MOTION_ENTER_MS, MOTION_EXIT_MS, MOTION_ENTER_FALLBACK_MS, MOTION_EXIT_FALLBACK_MS, PANEL_EXIT_RATIO, PANEL_EXIT_MIN_DURATION_MS, computePanelExitDurationMs, MOBILE_SCREEN_ENTER_DURATION_MS, MOBILE_SCREEN_EXIT_DURATION_MS, MOBILE_SCREEN_DURATION_MS, MOBILE_SCREEN_FALLBACK_MS, MOBILE_SCREEN_ENTER_FALLBACK_MS, MOBILE_SCREEN_VISIBLE_CLASS, MOBILE_SCREEN_ROUTE_KEYS, prefersReducedMotion, canAnimateMotion, waitForMotionEnd, clearMobileScreenRoutes, stripRelatedReturnToParent, acquireWorkspaceInertLock, releaseWorkspaceInertLock, enterMobileScreen, exitMobileScreen, cancelMobileScreenExit, hasTopModalOrPopup, restoreMobileScreenFocus, trapMobileScreenTabFocus };\n})()`,
         context
       );
       for (const [key, value] of Object.entries(exported)) {

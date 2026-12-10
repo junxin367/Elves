@@ -1692,12 +1692,13 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
 
 
 test("session-files directory preview renders entries, supports drilldown, and matches style contract", async () => {
-  const [sessionFilesSrc, styleCss, buttonSrc, inputSrc, stateBlockSrc, mobileScreenSrc] = await Promise.all([
+  const [sessionFilesSrc, styleCss, buttonSrc, inputSrc, stateBlockSrc, motionSrc, mobileScreenSrc] = await Promise.all([
     readFile(new URL("../../assets/harness/session-files.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/input.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../../assets/harness/ui/motion.js", import.meta.url), "utf8"),
     readFile(new URL("../../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8"),
   ]);
   assert.match(styleCss, /\.session-files-directory-preview\{display:flex;flex-direction:column;/);
@@ -1837,7 +1838,7 @@ test("session-files directory preview renders entries, supports drilldown, and m
     renderArchive() {}, renderUnavailableFile() {},
     icon: n => makeEl("span", "ui-icon", n),
   });
-  vmMod.runInContext([buttonSrc, inputSrc, stateBlockSrc, mobileScreenSrc, sessionFilesSrc].map(strip).join("\n"), ctx);
+  vmMod.runInContext([buttonSrc, inputSrc, stateBlockSrc, motionSrc, mobileScreenSrc, sessionFilesSrc].map(strip).join("\n"), ctx);
   const host = makeEl("div");
   doc.body.append(host);
   const openedExternal = [];

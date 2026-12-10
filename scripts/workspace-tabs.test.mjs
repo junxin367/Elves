@@ -4,6 +4,18 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { desktopImagePattern } from "../assets/harness/local-inputs.js";
 import { applyWorkspaceFileIcon } from "../assets/harness/ui/file-icons.js";
+import {
+  MOTION_ENTER_FALLBACK_MS,
+  MOTION_EXIT_FALLBACK_MS,
+  computePanelExitDurationMs,
+} from "../assets/harness/ui/motion.js";
+import {
+  MOBILE_SCREEN_ENTER_DURATION_MS,
+  MOBILE_SCREEN_EXIT_DURATION_MS,
+  MOBILE_SCREEN_FALLBACK_MS,
+  PANEL_EXIT_MIN_DURATION_MS,
+  PANEL_EXIT_RATIO,
+} from "../assets/harness/ui/mobile-screen.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "../assets/harness/session-status.js";
 import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "../assets/harness/format.js";
 
@@ -125,6 +137,8 @@ function harness({ desktop = true, android = false, createSideThread, openImageP
     node, control, document, URL, URLSearchParams,
     icon: name => Object.assign(node("span", "ui-icon"), { innerHTML: `<svg data-icon="${name || ""}"></svg>` }),
     applyWorkspaceFileIcon,
+    MOTION_ENTER_FALLBACK_MS,
+    MOTION_EXIT_FALLBACK_MS,
     openPopup, closePopup,
     get activePopup() { return currentPopup; },
     normalizeSessionStatus, sessionStatusPresentation,
@@ -748,7 +762,10 @@ async function imagePreviewHarness({ onPaneNote } = {}) {
       addEventListener() {}, removeEventListener() {},
       remove() { this.removed = true; },
       focus() { this.focused = true; },
-      showModal() { this.open = true; },
+      showModal() {
+        if (this.open) throw new Error("InvalidStateError: dialog already open");
+        this.open = true;
+      },
       close() {
         if (!this.open) return;
         this.open = false;
@@ -1185,7 +1202,9 @@ test("PC 标签开关位于会话菜单右侧，展开空面板默认打开新�
 
 const taskViewSource = await readFile(new URL("../assets/harness/task-views.js", import.meta.url), "utf8");
 const buttonSource = await readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8");
-const mobileScreenSource = await readFile(new URL("../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8");
+const motionSource = await readFile(new URL("../assets/harness/ui/motion.js", import.meta.url), "utf8");
+const mobileScreenRawSource = await readFile(new URL("../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8");
+const mobileScreenSource = `${motionSource}\n${mobileScreenRawSource}`;
 const stripModuleSyntax = src => src
   .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
   .replace(/^export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, "");
@@ -1462,21 +1481,21 @@ test("任务详情读取身份错配时禁用停止，未通知刷新前更换�
 test("手机任务详情页头固定显示任务详情与返回，不带原生长名称，返回仅释放视图", async () => {
   const flushExitTimers = h => {
     for (const [id, entry] of [...h.timers.entries()]) {
-      if (entry.delay === 250) { h.timers.delete(id); entry.action(); }
+      if (entry.delay === MOBILE_SCREEN_FALLBACK_MS) { h.timers.delete(id); entry.action(); }
     }
   };
   const h = taskHarness({ mobile: true }); h.row.name = "很长的原生命令".repeat(40); await h.start();
   const head = h.find("session-tools-heading"); assert.equal(head.children[0].textContent, "任务详情");
   assert.equal(head.children[1].textContent, "返回"); assert.equal(h.find("task-detail-name").textContent, h.row.name);
   h.page.back();
-  assert.equal(h.host.children[0]?.classList.contains("session-tools-visible"), false, "返回时应先移除 session-tools-visible 播放 220ms 退场动画");
+  assert.equal(h.host.children[0]?.classList.contains("session-tools-visible"), false, "返回时应先移除 session-tools-visible 播放 165ms 退场动画");
   flushExitTimers(h);
   assert.equal(h.host.children.length, 0); assert.equal(h.stops.length, 0);
   assert.equal(h.listeners.size, 0); assert.equal(h.windowListeners.size, 0);
   const listH = taskHarness({ mobile: true, detail: false }); await listH.start();
   assert.equal(listH.find("session-tools-heading").children[0].textContent, "后台任务");
   listH.page.back();
-  assert.equal(listH.host.children[0]?.classList.contains("session-tools-visible"), false, "列表返回时应先移除 session-tools-visible 播放 220ms 退场动画");
+  assert.equal(listH.host.children[0]?.classList.contains("session-tools-visible"), false, "列表返回时应先移除 session-tools-visible 播放 165ms 退场动画");
   flushExitTimers(listH);
   assert.equal(listH.host.children.length, 0);
 });
@@ -2722,7 +2741,10 @@ test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮�
       videoWidth: 1080,
       videoHeight: 1920,
       error: null,
-      showModal() { this.open = true; },
+      showModal() {
+        if (this.open) throw new Error("InvalidStateError: dialog already open");
+        this.open = true;
+      },
       close() { if (!this.open) return; this.open = false; this.onclose?.(); },
       click() { this.onclick?.({ preventDefault() {}, stopPropagation() {} }); },
       focus() { document.activeElement = this; },
@@ -4325,21 +4347,46 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     "returnToParentSession 检测到 H3 工具覆盖路由时必须直返父会话，防止 relatedBackPending 永久死锁");
 });
 
-test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出动画、子代理列表退出动画、220ms 统一与工作区 inert 持有者锁防互踩", async () => {
+test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出动画、子代理列表退出动画、弹入 220ms / 弹出 165ms（75%+150ms 下限）与工作区 inert 持有者锁防互踩", async () => {
   const [subagentViewsSrc, styleSrc] = await Promise.all([
     readFile(new URL("../assets/harness/subagent-views.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
 
-  // 1) 样式契约：关联会话、工具整页与手机设置页统一 220ms 滑入/滑出，PC 标签页容器继续关闭位移动画
-  assert.match(styleSrc, /\.workspace\.related-session-view>\.conversation\{[^}]*animation:related-session-enter \.22s ease-out/,
-    "手机端关联会话入场动效须统一为 220ms");
-  assert.match(styleSrc, /\.workspace\.related-session-view\.related-session-exiting>\.conversation\{[^}]*animation:related-session-exit \.22s ease-out forwards/,
-    "手机端关联会话退场动效须为 220ms");
-  assert.match(styleSrc, /\.session-tools-screen\{[^}]*transition:transform \.22s ease-out/,
-    "手机端工具整页过渡须为 220ms");
-  assert.match(styleSrc, /\.workspace-reader-view>\.session-tools-screen\{[^}]*transform:none;transition:none/,
-    "PC 右侧标签页容器不得受手机整页滑入滑出动效影响");
+  // 0) 统一弹出时长公式：round(弹入 * 75%) 且不低于 150ms 兜底最小值
+  assert.equal(PANEL_EXIT_RATIO, 0.75);
+  assert.equal(PANEL_EXIT_MIN_DURATION_MS, 150);
+  assert.equal(MOBILE_SCREEN_ENTER_DURATION_MS, 220);
+  assert.equal(MOBILE_SCREEN_EXIT_DURATION_MS, 165);
+  assert.equal(computePanelExitDurationMs(220), 165, "手机端 220ms * 75% = 165ms");
+  assert.equal(computePanelExitDurationMs(240), 180, "PC 端 240ms * 75% = 180ms");
+  assert.equal(computePanelExitDurationMs(201), 151, "201 * 0.75 = 150.75 须四舍五入取整为 151ms");
+  assert.equal(computePanelExitDurationMs(180), 150, "180 * 0.75 = 135 低于 150ms 时须触发 150ms 兜底最小值");
+  assert.equal(computePanelExitDurationMs(0), 150, "极小值须受 150ms 兜底最小值保护");
+
+  // 1) 样式契约：全站统一引用 @harness-shared-ui:start motion-tokens 中的 --motion-* 单一真源，reduced-motion 覆盖高特异性规则，PC 嵌入容器保持不透明且关闭位移动画
+  assert.match(styleSrc, /\/\* @harness-shared-ui:start motion-tokens \*\/[\s\S]*?:root\{--motion-enter-ms:220ms;--motion-exit-ms:165ms;--motion-ease-enter:cubic-bezier\(0\.22,1,0\.36,1\);--motion-ease-exit:cubic-bezier\(0\.4,0,1,1\);--motion-scale-from:\.96;--motion-shift-panel:14px\}[\s\S]*?\/\* @harness-shared-ui:end motion-tokens \*\//,
+    "须在 @harness-shared-ui:start motion-tokens 中声明全站动效 Token 单一真源");
+  assert.match(styleSrc, /\.workspace\.related-session-view>\.conversation\{[^}]*transform-origin:right center;animation:related-session-enter var\(--motion-enter-ms\) var\(--motion-ease-enter\)/,
+    "手机端关联会话入场动效须引用 --motion-enter-ms / --motion-ease-enter 并设置右侧缩放锚点");
+  assert.match(styleSrc, /\.workspace\.related-session-view\.related-session-exiting>\.conversation\{[^}]*transform-origin:right center;animation:related-session-exit var\(--motion-exit-ms\) var\(--motion-ease-exit\) forwards/,
+    "手机端关联会话退场动效须引用 --motion-exit-ms / --motion-ease-exit");
+  assert.match(styleSrc, /@keyframes related-session-enter\{from\{transform:translate3d\(100%,0,0\) scale\(var\(--motion-scale-from\)\);opacity:0\}to\{transform:translate3d\(0,0,0\) scale\(1\);opacity:1\}\}/,
+    "关联会话/设置页入场关键帧须同步微缩放 0.96->1 与透明度 0->1");
+  assert.match(styleSrc, /@keyframes related-session-exit\{from\{transform:var\(--related-session-exit-from,translate3d\(0,0,0\) scale\(1\)\);opacity:var\(--related-session-exit-opacity-from,1\)\}to\{transform:translate3d\(100%,0,0\) scale\(var\(--motion-scale-from\)\);opacity:0\}\}/,
+    "关联会话/设置页退场关键帧须同步微缩放 1->0.96 与透明度 1->0");
+  assert.match(styleSrc, /\.appearance-screen\[data-settings-mobile=true\]\{transform-origin:right center;animation:related-session-enter var\(--motion-enter-ms\) var\(--motion-ease-enter\)/,
+    "手机端设置页入场动效须引用 --motion-enter-ms / --motion-ease-enter");
+  assert.match(styleSrc, /\.appearance-screen\[data-settings-mobile=true\]\[data-settings-leaving=true\]\{transform-origin:right center;animation:related-session-exit var\(--motion-exit-ms\) var\(--motion-ease-exit\) forwards/,
+    "手机端设置页退场动效须引用 --motion-exit-ms / --motion-ease-exit");
+  assert.match(styleSrc, /\.session-tools-screen\{[^}]*transform:translate3d\(100%,0,0\) scale\(var\(--motion-scale-from\)\);transform-origin:right center;opacity:0;transition:transform var\(--motion-exit-ms\) var\(--motion-ease-exit\),opacity var\(--motion-exit-ms\) var\(--motion-ease-exit\)/,
+    "手机端工具整页退场过渡须引用 --motion-exit-ms / --motion-ease-exit 并同步微缩放与透明度");
+  assert.match(styleSrc, /\.session-tools-screen\.session-tools-visible\{transform:translate3d\(0,0,0\) scale\(1\);opacity:1;transition:transform var\(--motion-enter-ms\) var\(--motion-ease-enter\),opacity var\(--motion-enter-ms\) var\(--motion-ease-enter\)\}/,
+    "手机端工具整页入场过渡须引用 --motion-enter-ms / --motion-ease-enter 并同步微缩放与透明度");
+  assert.match(styleSrc, /@media\(prefers-reduced-motion:reduce\)\{\.session-tools-screen,\.session-tools-screen\.session-tools-visible\{transition-duration:1ms\}\}/,
+    "reduced-motion 须同时覆盖 .session-tools-screen 与 .session-tools-visible");
+  assert.match(styleSrc, /\.workspace-reader-view>\.session-tools-screen\{[^}]*transform:none;transform-origin:initial;opacity:1;transition:none/,
+    "PC 右侧标签页嵌入容器必须重置 opacity:1 并关闭手机整页滑入滑出动效");
 
   // 2) 构建共享 DOM 沙箱，验证工作区 inert 引用计数锁、后台任务双层滑入/滑出、子代理列表退出动画与中途被动冲刷
   const makeNode = (tag, className = "", text = "") => {
@@ -4434,6 +4481,10 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   const docListeners = new Map();
   const historyStack = [{ state: {} }];
   let historyIdx = 0;
+  const pendingCloseEvents = [];
+  const flushAsyncCloseEvents = () => {
+    for (const run of pendingCloseEvents.splice(0)) run();
+  };
   let reducedMotion = false;
   const doc = {
     hidden: false,
@@ -4670,14 +4721,18 @@ test("手机端统一整页底座 ui/mobile-screen.js：后台任务双层进出
   mobileTasks2.dispose();
 });
 
-test("PC 端右侧多标签面板方案 A（平滑推栏）：240ms 展开 / 190ms 关闭、开关固定不跳、退场刷新不打断、反向打断衔接、切会话瞬收与 reduced-motion", async () => {
+test("PC 端右侧多标签面板方案 A（平滑推栏）：220ms 展开 / 165ms 关闭（75%+150ms 下限）+ 微缩放与透明度同步、开关固定不跳、退场刷新不打断、反向打断衔接、切会话瞬收与 reduced-motion", async () => {
   const styleSrc = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
   assert.match(styleSrc, /@property --workspace-reader-track\{syntax:"<length>";inherits:true;initial-value:0px\}/,
     "须声明 @property --workspace-reader-track 支持第三列平滑过渡");
-  assert.match(styleSrc, /\.workspace\.workspace-reader-entering\{\s*transition:--workspace-reader-track 240ms cubic-bezier\(0\.22,1,0\.36,1\)\s*\}/,
-    "方案 A 展开推栏过渡须仅挂载于 .workspace.workspace-reader-entering，常态缩放/调宽零滞后");
-  assert.match(styleSrc, /\.workspace\.workspace-reader-closing\{[\s\S]*?transition:--workspace-reader-track 190ms cubic-bezier\(0\.4,0,1,1\)/,
-    "方案 A 关闭推栏须使用 190ms cubic-bezier(0.4,0,1,1)");
+  assert.match(styleSrc, /\.workspace\.workspace-reader-entering\{\s*transition:--workspace-reader-track var\(--motion-enter-ms\) var\(--motion-ease-enter\)\s*\}/,
+    "方案 A 展开推栏过渡须仅挂载于 .workspace.workspace-reader-entering 且引用统一 --motion-* Token");
+  assert.match(styleSrc, /\.workspace\.workspace-reader-closing\{[\s\S]*?transition:--workspace-reader-track var\(--motion-exit-ms\) var\(--motion-ease-exit\)/,
+    "方案 A 关闭推栏须引用 --motion-exit-ms / --motion-ease-exit");
+  assert.match(styleSrc, /\.workspace\.workspace-reader-closing>\.conversation>:is\(\.messages,\.composer-area,\.approval-area\)\{\s*transition:padding-left var\(--motion-exit-ms\) var\(--motion-ease-exit\),padding-right var\(--motion-exit-ms\) var\(--motion-ease-exit\)\s*\}/,
+    "方案 A 关闭推栏主会话 padding 过渡须同步引用 --motion-exit-ms");
+  assert.match(styleSrc, /opacity:0;transform:scale\(var\(--motion-scale-from\)\) translate3d\(var\(--motion-shift-panel\),0,0\);transform-origin:right center/,
+    "方案 A 推栏面板内层须通过 --motion-* Token 同步叠加微缩放与透明度过渡");
   assert.match(styleSrc, /\.workspace\.workspace-reader-entering>\.workspace-reader>:is\(\.workspace-reader-toolbar,\.workspace-reader-views,\.workspace-reader-empty\)/,
     "推栏动画期间 toolbar 与 views/empty 须共同定宽防止标签压窄与 + 按钮折返");
   assert.match(styleSrc, /\.workspace\.related-session-view,\s*html\[data-session-window=true\] \.workspace\.related-session-view\{--workspace-reader-track:0px;grid-template-columns:minmax\(0,1fr\)\}/,
@@ -4689,6 +4744,10 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：240ms 展开 / 190
   assert.match(styleSrc, /@keyframes workspace-reader-tab-in/, "单标签新增应包含轻量入场关键帧");
 
   // 构建带动画能力（requestAnimationFrame / setTimeout / 区分 reduced-motion 的 matchMedia）的 PC 端沙箱
+  const pendingCloseEvents = [];
+  const flushAsyncCloseEvents = () => {
+    for (const run of pendingCloseEvents.splice(0)) run();
+  };
   let reducedMotion = false;
   let desktopMatches = true;
   const timers = [];
@@ -4799,6 +4858,8 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：240ms 展开 / 190
     localStorage: { getItem: () => null, setItem() {} },
     icon: () => node("span", "ui-icon"),
     applyWorkspaceFileIcon,
+    MOTION_ENTER_FALLBACK_MS,
+    MOTION_EXIT_FALLBACK_MS,
     openPopup() {}, closePopup() {},
     activePopup: null,
     normalizeSessionStatus, sessionStatusPresentation,
@@ -4892,4 +4953,455 @@ test("PC 端右侧多标签面板方案 A（平滑推栏）：240ms 展开 / 190
   assert.equal(workspace.classList.contains("workspace-reader-closing"), false);
 
   api.dispose();
+});
+
+test("弹窗、遮罩层与顶部 Toast 统一 220ms 弹入 / 165ms 弹出（75%+150ms 下限）、微缩放与透明度过渡及退场编排", async () => {
+  const styleSrc = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  // 1) 样式契约：弹窗、遮罩层、移动端侧栏遮罩与顶部 Toast 统一引用 --motion-* 单一真源 Token
+  assert.match(styleSrc, /@keyframes ui-modal-in\{from\{opacity:0;translate:0 8px;scale:var\(--motion-scale-from,\.96\)\}to\{opacity:1;translate:0 0;scale:1\}\}/,
+    "弹窗入场须同步微缩放 0.96->1 与透明度 0->1 且不覆写 transform");
+  assert.match(styleSrc, /@keyframes ui-modal-out\{from\{opacity:1;translate:0 0;scale:1\}to\{opacity:0;translate:0 6px;scale:var\(--motion-scale-from,\.96\)\}\}/,
+    "弹窗退场须同步微缩放 1->0.96 与透明度 1->0");
+  assert.match(styleSrc, /@keyframes ui-backdrop-in\{from\{opacity:0\}to\{opacity:1\}\}/,
+    "遮罩入场须使用纯透明度 0->1");
+  assert.match(styleSrc, /@keyframes ui-backdrop-out\{from\{opacity:1\}to\{opacity:0\}\}/,
+    "遮罩退场须使用纯透明度 1->0");
+  assert.match(styleSrc, /\.confirmation-dialog\[open\]\{animation:ui-modal-in var\(--motion-enter-ms,220ms\) var\(--motion-ease-enter,cubic-bezier\(0\.22,1,0\.36,1\)\)\}/);
+  assert.match(styleSrc, /\.confirmation-dialog\[open\]\.ui-modal-closing\{animation:ui-modal-out var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\) forwards;pointer-events:none\}/);
+  assert.match(styleSrc, /\.confirmation-dialog\[open\]::backdrop\{animation:ui-backdrop-in var\(--motion-enter-ms,220ms\) var\(--motion-ease-enter,cubic-bezier\(0\.22,1,0\.36,1\)\)\}/);
+  assert.match(styleSrc, /\.confirmation-dialog\[open\]\.ui-modal-closing::backdrop\{animation:ui-backdrop-out var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\) forwards\}/);
+  assert.match(styleSrc, /:where\(dialog\.ui-modal\[open\]\.ui-modal-closing\)\{animation:ui-modal-out var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\) forwards;pointer-events:none\}/);
+  assert.match(styleSrc, /\.ui-modal-backdrop\.ui-modal-closing\{animation:ui-backdrop-out var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\) forwards;pointer-events:none\}/);
+  assert.match(styleSrc, /#notice\{[\s\S]*?opacity:0;translate:0 -6px;scale:var\(--motion-scale-from,\.96\);transform-origin:center top;pointer-events:none;\s*transition:opacity var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),translate var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\),scale var\(--motion-exit-ms,165ms\) var\(--motion-ease-exit,cubic-bezier\(0\.4,0,1,1\)\)/,
+    "Toast 退场须通过 --motion-* Token 播放 165ms 微缩放 + 透明度，且保留水平居中 transform");
+  assert.match(styleSrc, /\/\* @harness-shared-ui:start notice \*\/[\s\S]*?#notice\{[\s\S]*?padding:12px 16px;[\s\S]*?@media\(max-width:760px\)\{#notice\{top:max\(16px,calc\(10px \+ var\(--safe-area-top\)\)\);padding:8px 10px\}\}\s*\/\* @harness-shared-ui:end notice \*\//,
+    "Toast 内间距须按左右:上下约 1.3:1 设置：桌面端 12px 16px，手机端（<=760px）紧凑 8px 10px");
+  assert.match(styleSrc, /#notice\.visible\{\s*opacity:1;translate:0 0;scale:1;\s*transition:opacity var\(--motion-enter-ms,220ms\) var\(--motion-ease-enter,cubic-bezier\(0\.22,1,0\.36,1\)\),translate var\(--motion-enter-ms,220ms\) var\(--motion-ease-enter,cubic-bezier\(0\.22,1,0\.36,1\)\),scale var\(--motion-enter-ms,220ms\) var\(--motion-ease-enter,cubic-bezier\(0\.22,1,0\.36,1\)\)/,
+    "Toast 入场须通过 --motion-* Token 播放 220ms 微缩放 + 透明度");
+  assert.match(styleSrc, /\.sidebar-backdrop\{display:block;position:fixed;inset:0;background:#0007;z-index:19;opacity:0;visibility:hidden;pointer-events:none;transition:opacity var\(--motion-exit-ms\) var\(--motion-ease-exit\),visibility 0s linear var\(--motion-exit-ms\)\}/,
+    "移动端侧栏遮罩须引用 --motion-exit-ms 淡出且隐藏态不拦截指针");
+
+  // 2) 运行时动画环境验证：ui/dialog.js 退场播放 165ms 动画后才 close()，连续 confirmAction 冲刷前一个退场框，reduced-motion 同步直关
+  const { createModalDialog, confirmAction } = await import("../assets/harness/ui/dialog.js");
+  const { notice, syncNoticeOwner } = await import("../assets/harness/ui/notice.js");
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevMatchMedia = globalThis.matchMedia;
+  const pendingCloseEvents = [];
+  const flushAsyncCloseEvents = () => {
+    for (const run of pendingCloseEvents.splice(0)) run();
+  };
+  let reducedMotion = false;
+  const makeNode = tag => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    let popoverOpen = false;
+    let reflows = 0;
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: "",
+      textContent: "",
+      innerHTML: "",
+      open: false,
+      inert: false,
+      disabled: false,
+      returnValue: "",
+      isConnected: true,
+      children: [],
+      style: { setProperty() {} },
+      classList: {
+        add: (...xs) => xs.forEach(x => x && classes.add(x)),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        toggle: (x, f) => { const on = f ?? !classes.has(x); if (on) classes.add(x); else classes.delete(x); return on; },
+        contains: x => classes.has(x),
+      },
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach(x => classes.add(x)); },
+      get reflowCount() { return reflows; },
+      get popoverOpen() { return popoverOpen; },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.get(k) ?? null,
+      hasAttribute: k => attrs.has(k),
+      matches: sel => sel === ":popover-open" ? popoverOpen : false,
+      showPopover() { popoverOpen = true; },
+      hidePopover() { popoverOpen = false; },
+      getBoundingClientRect() { reflows += 1; return { left: 100, right: 400, top: 100, bottom: 300 }; },
+      append(...xs) {
+        for (const x of xs) {
+          if (x && typeof x === "object") x.isConnected = true;
+          this.children.push(x);
+        }
+      },
+      remove() { this.isConnected = false; body.children = body.children.filter(c => c !== this); },
+      addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev).add(fn); },
+      removeEventListener(ev, fn) { listeners.get(ev)?.delete(fn); },
+      emit(ev, detail = {}) {
+        const event = { target: this, preventDefault() {}, ...detail };
+        for (const fn of [...(listeners.get(ev) || [])]) fn(event);
+      },
+      click() { this.emit("click"); },
+      focus() { globalThis.document.activeElement = this; },
+      showModal() {
+        if (this.open) throw new Error("InvalidStateError: dialog already open");
+        this.open = true;
+      },
+      close(val = "") {
+        this.open = false;
+        this.returnValue = val;
+        // 严格模拟 WHATWG HTMLDialogElement 规范：close() 同步置 open=false，但 close 事件异步派发。
+        pendingCloseEvents.push(() => {
+          this.onclose?.();
+          this.emit("close");
+        });
+      },
+      querySelector(sel) {
+        const q = [...this.children];
+        while (q.length) {
+          const cur = q.shift();
+          if (!cur || typeof cur !== "object") continue;
+          if ((sel === "button" && cur.tagName === "BUTTON")
+              || (sel.startsWith("#") && cur.id === sel.slice(1))
+              || (sel.startsWith(".") && cur.classList?.contains(sel.slice(1)))
+              || (sel === "dialog[open]" && cur.tagName === "DIALOG" && cur.open)) return cur;
+          if (cur.children) q.push(...cur.children);
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const q = [...this.children];
+        while (q.length) {
+          const cur = q.shift();
+          if (!cur || typeof cur !== "object") continue;
+          if (sel === "dialog[open]" && cur.tagName === "DIALOG" && cur.open) out.push(cur);
+          if (cur.children) q.push(...cur.children);
+        }
+        return out;
+      },
+    };
+    return node;
+  };
+  const body = makeNode("body");
+  const noticeEl = makeNode("div");
+  noticeEl.id = "notice";
+  body.append(noticeEl);
+  globalThis.document = {
+    body,
+    activeElement: body,
+    createElement: makeNode,
+    querySelector: sel => body.querySelector(sel),
+    querySelectorAll: sel => body.querySelectorAll(sel),
+  };
+  globalThis.matchMedia = q => ({ matches: q.includes("prefers-reduced-motion") ? reducedMotion : false });
+  globalThis.window = {
+    getComputedStyle: () => ({}),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    // 2a) createModalDialog 退场挂 .ui-modal-closing + inert，animationend(ui-modal-out) 后真正关闭
+    let closedCount = 0;
+    const modal = createModalDialog({ id: "motion-modal", title: "测试弹窗", onClose: () => { closedCount += 1; } });
+    modal.open();
+    modal.close("cancel");
+    assert.equal(modal.dialog.open, true, "动画环境下关闭弹窗应先播放 165ms 退场，不立即瞬关");
+    assert.equal(modal.dialog.classList.contains("ui-modal-closing"), true);
+    assert.equal(modal.dialog.inert, true, "退场期间须置 inert 防重复点击");
+    modal.dialog.emit("animationend", { animationName: "ui-modal-out" });
+    flushAsyncCloseEvents();
+    assert.equal(modal.dialog.open, false, "ui-modal-out 结束后应正式关闭弹窗");
+    assert.equal(modal.dialog.classList.contains("ui-modal-closing"), false);
+    assert.equal(closedCount, 1);
+
+    // 2a-2) 真实浏览器异步 close 场景：复用弹窗在 165ms 退场期间再次 open()，同步结算前一次关闭且迟到的旧 close 事件不得误删新开弹窗
+    modal.open();
+    modal.close("cancel");
+    assert.equal(modal.dialog.classList.contains("ui-modal-closing"), true);
+    modal.open();
+    assert.equal(modal.dialog.open, true, "退场期间重开须正常打开且不抛 InvalidStateError");
+    assert.equal(modal.dialog.isConnected, true);
+    assert.equal(modal.dialog.classList.contains("ui-modal-closing"), false);
+    assert.equal(closedCount, 2, "退场期间重开须先同步结算前一次 onClose");
+    flushAsyncCloseEvents();
+    assert.equal(modal.dialog.open, true, "迟到的旧异步 close 事件不得关闭或移除已重开的新弹窗");
+    assert.equal(modal.dialog.isConnected, true, "迟到的旧异步 close 事件不得误删新弹窗 DOM");
+    assert.equal(closedCount, 2, "迟到的旧异步 close 事件不得重复触发 onClose");
+    modal.close("cancel");
+    modal.dialog.emit("animationend", { animationName: "ui-modal-out" });
+    flushAsyncCloseEvents();
+    assert.equal(closedCount, 3);
+
+    // 2b) confirmAction 连续触发（真实异步 close 尚未派发）：前一个确认框尚在 165ms 退场中，新 confirmAction 须同步冲刷并移除旧 DOM 而不吞单
+    const p1 = confirmAction("第一步确认", "继续吗？", "确定", true);
+    const dlg1 = body.querySelector("#confirmation-dialog");
+    dlg1.querySelector(".confirmation-actions").children[1].click();
+    assert.equal(dlg1.classList.contains("ui-modal-closing"), true, "点击确认后应先播 165ms 退场动画");
+    const p2 = confirmAction("第二步确认", "再次确认？", "执行", false);
+    assert.equal(await p1, true, "连续发起第二个确认框时，前一个退场中的确认框须同步收尾并 resolve 原结果");
+    const dlg2 = body.querySelector("#confirmation-dialog");
+    assert.ok(dlg2 && dlg2 !== dlg1, "第二个确认框不得被尚未派发异步 close 的旧 DOM 阻塞");
+    flushAsyncCloseEvents();
+    assert.equal(dlg2.open, true, "旧确认框迟到的异步 close 事件不得干扰新确认框");
+    reducedMotion = true;
+    dlg2.querySelector(".confirmation-actions").children[0].click();
+    flushAsyncCloseEvents();
+    assert.equal(dlg2.open, false, "prefers-reduced-motion 下关闭确认框应同步直关");
+    assert.equal(await p2, false);
+
+    // 2c) ui/notice.js：错误 Toast 入场先回流再挂 visible，退场期保留 .error 不闪灰且延迟到 transitionend 再 hidePopover()
+    reducedMotion = false;
+    let ownerAlive = true;
+    notice("只读模式禁止修改", true, () => ownerAlive);
+    assert.equal(noticeEl.reflowCount >= 1, true, "Toast 入场前须强制回流以稳定触发 220ms 缩放淡入");
+    assert.equal(noticeEl.classList.contains("visible"), true);
+    assert.equal(noticeEl.classList.contains("error"), true);
+    assert.equal(noticeEl.popoverOpen, true);
+    ownerAlive = false;
+    syncNoticeOwner();
+    assert.equal(noticeEl.classList.contains("visible"), false, "隐藏 Toast 应先移除 visible 触发 165ms 退场");
+    assert.equal(noticeEl.classList.contains("error"), true, "退场期间须保留 error 类，防止错误提示淡出瞬间变灰");
+    assert.equal(noticeEl.popoverOpen, true, "退场动画完成前不得提前 hidePopover() 切断动画");
+    noticeEl.emit("transitionend", { propertyName: "opacity" });
+    assert.equal(noticeEl.className, "", "transitionend 后须清空类名");
+    assert.equal(noticeEl.popoverOpen, false, "transitionend 后须正式关闭 popover");
+
+    // 2d) 退场中途重新弹出新 Toast：须取消旧退场监听，不把新 Toast 误关闭
+    notice("第一条", false, () => ownerAlive);
+    ownerAlive = false;
+    syncNoticeOwner();
+    assert.equal(noticeEl.popoverOpen, true);
+    ownerAlive = true;
+    notice("第二条", false, () => ownerAlive);
+    noticeEl.emit("transitionend", { propertyName: "opacity" });
+    assert.equal(noticeEl.classList.contains("visible"), true, "重弹新 Toast 后旧退场监听须已取消");
+    assert.equal(noticeEl.popoverOpen, true);
+    reducedMotion = true;
+    ownerAlive = false;
+    syncNoticeOwner();
+    assert.equal(noticeEl.popoverOpen, false, "prefers-reduced-motion 下隐藏 Toast 应同步关闭 popover");
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.matchMedia = prevMatchMedia;
+  }
+});
+
+test("PC 端左侧会话列表接入 220ms 展开 / 165ms 收起平滑推栏、左侧微缩放与透明度、阅读锚点联动及反向打断衔接", async () => {
+  const [styleSrc, shellSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+  ]);
+
+  // 1) CSS 契约：@property --sidebar-layout-width、统一引用 --motion-*、并发组合、内层定宽与左侧锚点微缩放 + 透明度、侧栏搜索框同格 36px 叠放动效
+  assert.match(styleSrc, /@property --sidebar-layout-width\{syntax:"<length>";inherits:true;initial-value:280px\}/,
+    "须注册 @property --sidebar-layout-width 支持桌面侧栏网格平滑伸缩");
+  assert.match(styleSrc, /\.workspace\.sidebar-entering\{transition:--sidebar-layout-width var\(--motion-enter-ms\) var\(--motion-ease-enter\)\}/,
+    "桌面侧栏展开推栏过渡须引用 --motion-enter-ms / --motion-ease-enter");
+  assert.match(styleSrc, /\.workspace\.sidebar-closing\{transition:--sidebar-layout-width var\(--motion-exit-ms\) var\(--motion-ease-exit\)\}/,
+    "桌面侧栏收起推栏过渡须引用 --motion-exit-ms / --motion-ease-exit");
+  assert.match(styleSrc, /\.workspace\.sidebar-entering\.sidebar-collapsed>\.sidebar>:is\(\.sidebar-header,\.sidebar-action,\.sidebar-content\)\{\s*opacity:0;transform:scale\(var\(--motion-scale-from\)\) translate3d\(calc\(var\(--motion-shift-panel\) \* -1\),0,0\)\s*\}/,
+    "桌面侧栏展开起始态须通过 --motion-* 绑定左侧微缩放与透明度");
+  assert.match(styleSrc, /\.workspace\.sidebar-closing>\.sidebar>:is\(\.sidebar-header,\.sidebar-action,\.sidebar-content\)\{\s*opacity:0;transform:scale\(var\(--motion-scale-from\)\) translate3d\(calc\(var\(--motion-shift-panel\) \* -1\),0,0\);\s*transition:transform var\(--motion-exit-ms\) var\(--motion-ease-exit\),opacity var\(--motion-exit-ms\) var\(--motion-ease-exit\)\s*\}/,
+    "桌面侧栏收起态须引用 --motion-exit-ms / --motion-ease-exit 同步微缩放与淡出");
+  assert.match(styleSrc, /\.sidebar-action\{display:grid;grid-template-columns:minmax\(0,1fr\);align-items:center;flex-shrink:0;margin-bottom:0\}/,
+    "侧栏新建/搜索槽须使用单格 Grid 保证交叉过渡期间 36px 恒高不跳动");
+  assert.match(styleSrc, /\.sidebar-search-control\.sidebar-search-entering\{transform-origin:right center;animation:sidebar-search-in var\(--motion-enter-ms\) var\(--motion-ease-enter\) both/,
+    "侧栏搜索框弹入须引用 --motion-enter-ms / --motion-ease-enter");
+  assert.match(styleSrc, /\.sidebar-search-control\.sidebar-search-closing\{transform-origin:right center;animation:sidebar-search-out var\(--motion-exit-ms\) var\(--motion-ease-exit\) forwards;pointer-events:none/,
+    "侧栏搜索框弹出须引用 --motion-exit-ms / --motion-ease-exit");
+
+  // 2) 运行时状态机验证（截取 shell.js 桌面侧栏 + 搜索框动效管理区块）
+  const startMarker = '  const workspace = $(".workspace"), sidebarPanel = $("#session-sidebar");';
+  const endMarker = '  $("#new-chat").onclick = () => startNewChat();';
+  const snippet = shellSrc.slice(shellSrc.indexOf(startMarker), shellSrc.indexOf(endMarker));
+  const dragCalls = [];
+  let desktopOpen = true;
+  const pendingCloseEvents = [];
+  const flushAsyncCloseEvents = () => {
+    for (const run of pendingCloseEvents.splice(0)) run();
+  };
+  let reducedMotion = false;
+  let compactMatches = false;
+  let mediaListener = null;
+  let autoCloseState = [];
+  let searchValue = "";
+  const timers = [];
+  const makeNode = (extra = {}) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    let reflows = 0;
+    return {
+      hidden: false,
+      inert: false,
+      value: "",
+      offsetWidth: 280,
+      clientWidth: 280,
+      focused: 0,
+      style: { getPropertyValue: () => "", setProperty() {} },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      focus() { this.focused += 1; },
+      querySelector() { return this; },
+      getBoundingClientRect() { reflows += 1; return { width: 280 }; },
+      get reflowCount() { return reflows; },
+      classList: {
+        add: (...xs) => xs.forEach(x => classes.add(x)),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        toggle: (x, f) => { const on = f ?? !classes.has(x); if (on) classes.add(x); else classes.delete(x); return on; },
+        contains: x => classes.has(x),
+      },
+      addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev).add(fn); },
+      removeEventListener(ev, fn) { listeners.get(ev)?.delete(fn); },
+      emit(ev, detail = {}) {
+        const event = { target: this, ...detail };
+        for (const fn of [...(listeners.get(ev) || [])]) fn(event);
+      },
+      ...extra,
+    };
+  };
+  const nodes = new Map([
+    [".workspace", makeNode()],
+    ["#session-sidebar", makeNode()],
+    [".sidebar-backdrop", makeNode()],
+    [".conversation", makeNode()],
+    ["#open-sidebar", makeNode()],
+    ["#sidebar-content", makeNode()],
+    ["#sidebar-search", makeNode()],
+    ["#sidebar-search-control", makeNode({ hidden: true })],
+    ["#sidebar-search-toggle", makeNode()],
+    ["#sidebar-type-filter", makeNode()],
+    ["#sidebar-view-toggle", makeNode()],
+    ["#new-chat", makeNode()],
+  ]);
+  const ctx = vm.createContext({
+    $: sel => nodes.get(sel),
+    performance: { now: () => 1000 },
+    window: { getComputedStyle: () => ({}) },
+    matchMedia: q => ({
+      get matches() { return q.includes("prefers-reduced-motion") ? reducedMotion : compactMatches; },
+      addEventListener(_t, fn) { if (!q.includes("prefers-reduced-motion")) mediaListener = fn; },
+      removeEventListener() {},
+    }),
+    get desktopSidebarOpen() { return desktopOpen; },
+    setDesktopSidebarOpen: v => { desktopOpen = v; },
+    relatedSessionView: null,
+    syncRelatedSidebarLayout: null,
+    setSyncRelatedSidebarLayout() {},
+    setSidebarLayoutCleanup() {},
+    setCloseMobileSidebar() {},
+    MOTION_ENTER_FALLBACK_MS,
+    MOTION_EXIT_FALLBACK_MS,
+    widthAnchor: {
+      preserve: fn => { dragCalls.push("preserve"); fn(); },
+      beginDrag: () => dragCalls.push("begin"),
+      endDrag: () => dragCalls.push("end"),
+    },
+    setTimeout: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
+    clearTimeout: t => { if (t) t.cleared = true; },
+    applySearchInput: () => ({ sync() {} }),
+    createSidebarSearchAutoClose: () => ({
+      onOpenStateChange: v => autoCloseState.push(v),
+      closeNowIfEmpty() {},
+      dispose() {},
+    }),
+    renderSessionFilter() {},
+    togglePopup() {},
+    openPopup() {},
+    activePopup: null,
+    get search() { return searchValue; },
+    setSearch: v => { searchValue = v; },
+    closePopup() {},
+    closeComposerMenus() {},
+    renderSidebar() {},
+  });
+  vm.runInContext(`${stripModuleSyntax(motionSource)}\n${snippet}`, ctx);
+  const ws = nodes.get(".workspace");
+  const toggleBtn = nodes.get("#open-sidebar");
+  const searchToggle = nodes.get("#sidebar-search-toggle");
+  const searchControl = nodes.get("#sidebar-search-control");
+  const searchInput = nodes.get("#sidebar-search");
+  const newChatBtn = nodes.get("#new-chat");
+
+  // 2a) 点击收起：挂 sidebar-closing + sidebar-collapsed，锁定阅读锚点，transitionend 后清类释放锚点
+  toggleBtn.onclick();
+  assert.equal(desktopOpen, false);
+  assert.equal(ws.classList.contains("sidebar-closing"), true, "桌面收起应挂载 sidebar-closing 播放 165ms 退场");
+  assert.equal(ws.classList.contains("sidebar-collapsed"), true);
+  assert.deepEqual(dragCalls, ["begin"], "桌面侧栏动画开始须锁定主会话阅读锚点");
+  assert.equal(timers.at(-1).ms, MOTION_EXIT_FALLBACK_MS, "收起兜底定时器须统一对齐 MOTION_EXIT_FALLBACK_MS (205ms)");
+  ws.emit("transitionend", { propertyName: "--sidebar-layout-width" });
+  assert.equal(ws.classList.contains("sidebar-closing"), false);
+  assert.deepEqual(dragCalls, ["begin", "end"], "动画结束后须释放主会话阅读锚点");
+
+  // 2b) 点击展开：挂 sidebar-entering 并移除 sidebar-collapsed，统一对齐 MOTION_ENTER_FALLBACK_MS (280ms)
+  toggleBtn.onclick();
+  assert.equal(desktopOpen, true);
+  assert.equal(ws.classList.contains("sidebar-entering"), true, "桌面展开应挂载 sidebar-entering 播放 220ms 入场");
+  assert.equal(ws.classList.contains("sidebar-collapsed"), false);
+  assert.equal(timers.at(-1).ms, MOTION_ENTER_FALLBACK_MS, "展开兜底定时器须统一对齐 MOTION_ENTER_FALLBACK_MS (280ms)");
+
+  // 2c) 展开中途反向打断立刻点收起：复用现有阅读锚点不重复 beginDrag，且无缝切到 sidebar-closing
+  const reflowsBeforeReverse = ws.reflowCount;
+  toggleBtn.onclick();
+  assert.equal(desktopOpen, false);
+  assert.equal(ws.classList.contains("sidebar-entering"), false);
+  assert.equal(ws.classList.contains("sidebar-closing"), true);
+  assert.equal(ws.reflowCount, reflowsBeforeReverse, "反向打断不得插入中间态强制回流防止位置闪跳");
+  assert.deepEqual(dragCalls, ["begin", "end", "begin"], "反向打断须复用在途阅读锚点锁");
+
+  // 2d) 跨 760px 断点切入手机模式：瞬时收敛桌面过渡类并释放锚点
+  compactMatches = true;
+  mediaListener();
+  assert.equal(ws.classList.contains("sidebar-closing"), false);
+  assert.deepEqual(dragCalls, ["begin", "end", "begin", "end"]);
+
+  // 2e) 侧栏搜索输入框：单击搜索图标 220ms 弹入并聚焦，再次点击播放 165ms 退场同时 #new-chat 淡入回归，中途重开无缝打断
+  compactMatches = false;
+  mediaListener();
+  reducedMotion = false;
+  searchToggle.onclick();
+  assert.equal(searchControl.hidden, false);
+  assert.equal(newChatBtn.hidden, true);
+  assert.equal(searchControl.classList.contains("sidebar-search-entering"), true, "点击搜索须挂载 sidebar-search-entering 播放 220ms 微缩放淡入");
+  assert.equal(searchInput.focused, 1, "展开搜索框须立即聚焦输入框");
+  searchControl.emit("animationend", { animationName: "sidebar-search-in" });
+  assert.equal(searchControl.classList.contains("sidebar-search-entering"), false);
+
+  // 点击关闭搜索：先挂 sidebar-search-closing + inert 并显示 #new-chat 轻柔淡入，animationend 后才真正隐藏搜索框
+  searchToggle.onclick();
+  assert.equal(searchControl.hidden, false, "165ms 退场动画完成前搜索框不得立即 display:none");
+  assert.equal(searchControl.inert, true);
+  assert.equal(searchControl.classList.contains("sidebar-search-closing"), true);
+  assert.equal(newChatBtn.hidden, false);
+  assert.equal(newChatBtn.classList.contains("sidebar-new-chat-entering"), true);
+  // 退场中途立刻再次点开搜索：取消收起动画并无缝重新进入
+  searchToggle.onclick();
+  assert.equal(searchControl.classList.contains("sidebar-search-closing"), false);
+  assert.equal(searchControl.classList.contains("sidebar-search-entering"), true);
+  assert.equal(searchControl.inert, false);
+  assert.equal(newChatBtn.hidden, true);
+  // 再次正常关闭并触发 animationend 收尾
+  searchToggle.onclick();
+  searchControl.emit("animationend", { animationName: "sidebar-search-out" });
+  newChatBtn.emit("animationend", { animationName: "sidebar-new-chat-in" });
+  assert.equal(searchControl.hidden, true, "sidebar-search-out 结束后应正式隐藏搜索框");
+  assert.equal(searchControl.classList.contains("sidebar-search-closing"), false);
+  assert.equal(newChatBtn.classList.contains("sidebar-new-chat-entering"), false);
+
+  // 2f) prefers-reduced-motion 下桌面侧栏与搜索框均跳过过渡直接同步完成
+  reducedMotion = true;
+  toggleBtn.onclick();
+  assert.equal(desktopOpen, true);
+  assert.equal(ws.classList.contains("sidebar-entering"), false, "减少动效时桌面侧栏展开须跳过过渡动画");
+  assert.equal(dragCalls.at(-1), "preserve");
+  searchToggle.onclick();
+  assert.equal(searchControl.hidden, false);
+  assert.equal(searchControl.classList.contains("sidebar-search-entering"), false, "减少动效时搜索框展开须跳过过渡");
+  searchToggle.onclick();
+  assert.equal(searchControl.hidden, true, "减少动效时搜索框关闭须同步隐藏");
+  assert.equal(searchControl.classList.contains("sidebar-search-closing"), false);
+  assert.deepEqual(autoCloseState.slice(0, 2), [true, false]);
 });

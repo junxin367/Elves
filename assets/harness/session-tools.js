@@ -8,6 +8,7 @@ import { createSearchInput } from "./ui/input.js";
 import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { activeDateTimePicker } from "./ui/datetime.js";
 import { activePopup, cancelPendingPopup, closePopup, openPopup, pendingPopup } from "./ui/popup.js";
+import { MOTION_ENTER_FALLBACK_MS, MOTION_EXIT_FALLBACK_MS } from "./ui/motion.js";
 import {
   acquireWorkspaceInertLock,
   cancelMobileScreenExit,
@@ -149,8 +150,9 @@ export function mountSessionTools(options) {
   const contexts = new Map();
   const owner = `workspace-reader-${Math.random().toString(36).slice(2)}`;
   const widthKey = "elvesWorkspacePanelWidth";
-  const READER_ENTER_FALLBACK_MS = 280;
-  const READER_EXIT_FALLBACK_MS = 230;
+  // 用户要求（2026-12-09）：PC 右侧标签面板展开 220ms / 收起 165ms（75%+150ms 下限），统一复用 ui/motion.js 兜底常量。
+  const READER_ENTER_FALLBACK_MS = MOTION_ENTER_FALLBACK_MS;
+  const READER_EXIT_FALLBACK_MS = MOTION_EXIT_FALLBACK_MS;
   let disposed = false, mobile = null, sequence = 0, activeSequence = 0, contextKey = "", authorizationKey = "", drag = null;
   let readerMotion = null;
   const transientClassCleanups = typeof WeakMap === "function" ? new WeakMap() : null;
@@ -341,7 +343,7 @@ export function mountSessionTools(options) {
       workspace.classList.remove("workspace-reader-entering", "workspace-reader-closing");
     }
     unpinToggleForMotion();
-    if (releaseHostAnchor && active?.anchored && !drag) endHostWidthDrag();
+    if (releaseHostAnchor && active?.anchored && !drag) endHostWidthDrag(active.anchorToken);
     const shouldBeExpanded = desktop() && currentContext?.expanded === true;
     if (completeExit && !shouldBeExpanded) {
       dock.hidden = true;
@@ -415,6 +417,7 @@ export function mountSessionTools(options) {
 
       if (shouldAnimateEnter) {
         const hadAnchor = Boolean(readerMotion?.anchored);
+        const existingAnchorToken = readerMotion?.anchorToken;
         const alreadyClosing = readerMotion?.kind === "exit";
         const pinRect = captureTogglePinRect();
         // 反向打断关闭动画时暂留旧过渡类（clearMotionClasses: false），确保 resize() 读布局期间不断裂在途插值。
@@ -442,7 +445,7 @@ export function mountSessionTools(options) {
         workspace.classList.remove("workspace-reader-closing", "workspace-reader-open");
         workspace.classList.add("workspace-reader-entering");
         if (!alreadyClosing) workspace.getBoundingClientRect?.();
-        if (!hadAnchor && !drag) beginHostWidthDrag();
+        const anchorToken = (!hadAnchor && !drag) ? beginHostWidthDrag() : existingAnchorToken;
         workspace.classList.add("workspace-reader-open");
         const onTransitionEnd = event => {
           if (event?.target && event.target !== workspace) return;
@@ -453,6 +456,7 @@ export function mountSessionTools(options) {
         readerMotion = {
           kind: "enter",
           anchored: true,
+          anchorToken,
           onTransitionEnd,
           timer: setTimeout(() => finishReaderMotion({ completeExit: false }), READER_ENTER_FALLBACK_MS),
         };
@@ -461,6 +465,7 @@ export function mountSessionTools(options) {
 
       if (shouldAnimateExit) {
         const hadAnchor = Boolean(readerMotion?.anchored);
+        const existingAnchorToken = readerMotion?.anchorToken;
         const pinRect = captureTogglePinRect();
         // 反向打断展开动画时同样暂留旧过渡类（clearMotionClasses: false），防止 applyTogglePinRect/focus 提前提交终值跳帧。
         finishReaderMotion({ completeExit: false, releaseHostAnchor: false, restoreToggleHost: false, clearMotionClasses: false });
@@ -478,7 +483,7 @@ export function mountSessionTools(options) {
         toggle.setAttribute("aria-label", toggle.title);
         toggle.setAttribute("aria-expanded", "false");
         displayedContext = currentContext;
-        if (!hadAnchor && !drag) beginHostWidthDrag();
+        const anchorToken = (!hadAnchor && !drag) ? beginHostWidthDrag() : existingAnchorToken;
         workspace.classList.remove("workspace-reader-open", "workspace-reader-entering");
         workspace.classList.add("workspace-reader-closing");
         const onTransitionEnd = event => {
@@ -490,13 +495,14 @@ export function mountSessionTools(options) {
         readerMotion = {
           kind: "exit",
           anchored: true,
+          anchorToken,
           onTransitionEnd,
           timer: setTimeout(() => finishReaderMotion({ completeExit: true }), READER_EXIT_FALLBACK_MS),
         };
         return;
       }
 
-      // 同会话处于 190ms 关闭动画期间收到普通上下文刷新（如后台消息到达）：继续让退场动画自然完成，不提前掐断。
+      // 同会话处于 165ms 关闭动画期间收到普通上下文刷新（如后台消息到达）：继续让退场动画自然完成，不提前掐断。
       if (readerMotion?.kind === "exit" && !visible && sameContext && animate && desktop()) {
         displayedContext = currentContext;
         return;
@@ -518,7 +524,7 @@ export function mountSessionTools(options) {
       toggle.setAttribute("aria-expanded", String(visible));
       // 用户要求开关固定在窗口右上角：展开时移到标签栏最右侧，收起时回到会话菜单右侧。
       // 两处右内边距均为 24px，按钮均为 32px；需与 style.css 的标签栏和会话页头同步保持坐标。
-      // 若当前仍在 240ms 入场推栏中（如 <240ms 快返的新建侧边触发二次 syncLayout），保持 toggle 由 readerMotion 托管，避免提前搬移踢焦。
+      // 若当前仍在 220ms 入场推栏中（如 <220ms 快返的新建侧边触发二次 syncLayout），保持 toggle 由 readerMotion 托管，避免提前搬移踢焦。
       if (!readerMotion) placeToggleAtRest(visible);
       for (const context of contexts.values()) for (const record of context.tabs.values()) {
         const selected = context === currentContext && record.key === context.active;
@@ -1131,7 +1137,7 @@ export function mountSessionTools(options) {
       openSubagent: (agent, parentThreadId) => options.openSubagent?.(agent, parentThreadId),
       canResume: () => !desktop(),
       beforeResume: () => {
-        // 从只读详情恢复列表整页前同步冲刷残留的后台任务/文件/变更退出定时器，防止 250ms 后误还原 inert 或抢焦点。
+        // 从只读详情恢复列表整页前同步冲刷残留的后台任务/文件/变更退出定时器，防止退场兜底回调误还原 inert 或抢焦点。
         mobileTasks?.dispose();
         mobileTasks = null;
         mobile?.hide?.();
@@ -1296,7 +1302,7 @@ export function mountSessionTools(options) {
     try {
       resize(persist ? previous.current : currentContext?.width ?? preferredWidth, persist);
     } finally {
-      endHostWidthDrag();
+      endHostWidthDrag(previous.anchorToken);
     }
   }
   separator.addEventListener("pointerdown", event => {
@@ -1304,9 +1310,9 @@ export function mountSessionTools(options) {
     event.preventDefault();
     if (readerMotion) finishReaderMotion({ completeExit: readerMotion.kind === "exit", settleLayout: true });
     // 拖拽开始时锁定单个基准锚点，连续 pointermove 期间始终对齐该锚点，避免逐帧重采造成累积漂移。
-    beginHostWidthDrag();
+    const anchorToken = beginHostWidthDrag();
     const width = resize();
-    drag = { pointer: event.pointerId, x: event.clientX, width, current: width };
+    drag = { pointer: event.pointerId, x: event.clientX, width, current: width, anchorToken };
     separator.setPointerCapture(event.pointerId);
     workspace.classList.add("workspace-reader-resizing");
   });
@@ -1555,7 +1561,7 @@ export function mountSessionTools(options) {
     dispose(options = undefined) {
       if (disposed) return;
       finishReaderMotion({ completeExit: false });
-      finishDrag(false); endHostWidthDrag();
+      finishDrag(false);
       mobileTasks?.dispose();mobileTasks=null;
       mobileSubagents?.dispose();mobileSubagents=null;
       mobileSubagentsOverlayActive=false;mobileTasksOverlayActive=false;mobileToolsOverlayActive=false;
@@ -3103,7 +3109,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     saveCurrentView();
     detailVisible = false; ++detailEpoch; detailController?.abort(); detailController = null;
     closeImagePreview();
-    // 变更详情 220ms 退场期间同步解除下层列表 panel.inert 并迁回焦点，防止期间按 Tab 逃逸出全屏页。
+    // 变更详情 165ms 退场期间同步解除下层列表 panel.inert 并迁回焦点，防止期间按 Tab 逃逸出全屏页。
     if (opened) {
       panel.inert = false;
       if (embedded) panel.hidden = false;
@@ -3258,7 +3264,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     },
     open: name => {
       if (name === "files") {
-        // 打开移动端文件页前先静默冲刷变更页及其 250ms 退出定时器，防止备份脏 inert=true 或延迟回调解锁主会话与抢焦。
+        // 打开移动端文件页前先静默冲刷变更页及其退场定时器，防止备份脏 inert=true 或延迟回调解锁主会话与抢焦。
         if (!embedded) hideChangesImmediate({ restoreFocus: false });
         return projectFiles?.open();
       }

@@ -3300,7 +3300,9 @@ test("手机端进入设置页与返回过渡期间底层原页面保持可见�
     logout: () => {},
   });
   rawVm.runInContext(
-    source.moduleText("features/main-navigation.js")
+    source.moduleText("ui/motion.js")
+      + "\n"
+      + source.moduleText("features/main-navigation.js")
       + "\nglobalThis.nav = mountMainNavigation({ workspace, openSettings, openScheduledTasks, openRemoteAccess, logout, onConversationVisibility });",
     ctx
   );

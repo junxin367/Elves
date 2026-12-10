@@ -33,6 +33,7 @@
 @property --selection-bg{syntax:"<color>";inherits:true;initial-value:#e0e0e0}
 @property --working-shimmer-progress{syntax:"<number>";inherits:false;initial-value:0}
 @property --workspace-reader-track{syntax:"<length>";inherits:true;initial-value:0px}
+@property --sidebar-layout-width{syntax:"<length>";inherits:true;initial-value:280px}
 @property --selection-text{syntax:"<color>";inherits:true;initial-value:#1f1f1f}
 @property --primary-bg{syntax:"<color>";inherits:true;initial-value:#1f1f1f}
 @property --primary-text{syntax:"<color>";inherits:true;initial-value:#ffffff}
@@ -92,6 +93,12 @@ html.theme-transition{
  * 原生 MainActivity 注入 --android-safe-*（软键盘弹出时底安全区自动归零），非 Android 端回退 env(safe-area-inset-*)。 */
 :root{--safe-area-top:var(--android-safe-top,env(safe-area-inset-top,0px));--safe-area-right:var(--android-safe-right,env(safe-area-inset-right,0px));--safe-area-bottom:var(--android-safe-bottom,env(safe-area-inset-bottom,0px));--safe-area-left:var(--android-safe-left,env(safe-area-inset-left,0px))}
 :root{--control-icon-size:32px;--control-inline-size:28px;--control-toolbar-size:32px;--control-menu-height:36px;--prompt-editor-max-height:180px;--popup-max-height:80dvh}
+/* @harness-shared-ui:start motion-tokens */
+/* 全站统一动效 Token 单一真源（与 ui/motion.js 同步）：
+ * 弹入 220ms 先快后慢（cubic-bezier(0.22,1,0.36,1)），弹出按 max(150ms, round(弹入 × 75%)) = 165ms 先慢后快（cubic-bezier(0.4,0,1,1)），
+ * 并同步绑定微缩放（0.96↔1）与透明度（0%↔100%）。 */
+:root{--motion-enter-ms:220ms;--motion-exit-ms:165ms;--motion-ease-enter:cubic-bezier(0.22,1,0.36,1);--motion-ease-exit:cubic-bezier(0.4,0,1,1);--motion-scale-from:.96;--motion-shift-panel:14px}
+/* @harness-shared-ui:end motion-tokens */
 :root{--button-bg:var(--primary-bg);--button-text:var(--primary-text);--button-hover:var(--primary-hover);--button-active:var(--primary-active);
   --appearance-card-bg:color-mix(in srgb,var(--composer-bg) 68%,var(--bg));--appearance-card-translucent:rgba(255,255,255,.52);--side-tint:rgba(31,31,31,.04);--appearance-nav-selection:color-mix(in srgb,var(--text) 8%,var(--side))}
 /* 用户要求输入框发送/停止共用按钮固定为 28px；桌面、手机共用此值，独立于工具栏的 32px/36px 尺寸。 */
@@ -431,11 +438,12 @@ html.theme-transition{
 .remote-shell[data-mobile-navigation=true]>.workspace>.sidebar,.remote-shell[data-mobile-navigation=true]>.workspace>.sidebar-backdrop{left:0}
 .workspace.related-session-view{--sidebar-layout-width:0px;grid-template-columns:minmax(0,1fr)}
 .workspace.related-session-view>.sidebar,.workspace.related-session-view>.sidebar-backdrop{display:none!important}
-/* 用户要求（2026-12-09）：手机端全部独立整页（含关联会话、设置页、文件、变更、后台任务、子智能体列表、侧边创建页）统一使用 220ms 滑入/滑出动效；
-   需同步核对 ui/mobile-screen.js、subagent-views.js（挂起垫底 280ms 兜底）与下方 .session-tools-screen（.22s）及 .appearance-screen（.22s）。 */
-.workspace.related-session-view>.conversation{grid-column:1;min-width:0;width:100%;background:var(--bg);position:relative;z-index:calc(var(--layer-menu,200) + 1);animation:related-session-enter .22s ease-out}
+/* 用户要求（2026-12-09）：手机端全部独立整页（含关联会话、设置页、文件、变更、后台任务、子智能体列表、侧边创建页）统一引用 --motion-* 动效 Token：
+   弹入 220ms 先快后慢，弹出按 max(150, round(220 * 0.75)) = 165ms 先慢后快，并同步绑定微缩放（0.96↔1，右侧锚点）与透明度（0%↔100%）；
+   需同步核对 ui/motion.js、ui/mobile-screen.js、subagent-views.js（挂起垫底 280ms 兜底）与下方 .session-tools-screen 及 .appearance-screen。 */
+.workspace.related-session-view>.conversation{grid-column:1;min-width:0;width:100%;background:var(--bg);position:relative;z-index:calc(var(--layer-menu,200) + 1);transform-origin:right center;animation:related-session-enter var(--motion-enter-ms) var(--motion-ease-enter)}
 .workspace.related-session-view.related-session-prepared>.conversation{animation:none}
-.workspace.related-session-view.related-session-exiting>.conversation{animation:related-session-exit .22s ease-out forwards;will-change:transform;pointer-events:none}
+.workspace.related-session-view.related-session-exiting>.conversation{transform-origin:right center;animation:related-session-exit var(--motion-exit-ms) var(--motion-ease-exit) forwards;will-change:transform,opacity;pointer-events:none}
 .related-session-exit-layer{position:fixed;inset:0;z-index:299;overflow:hidden;pointer-events:none}
 /* 用户要求手机子页与主会话菜单按层级叠放：菜单保留在 18 层，关联正文 201 层、退出快照 299 层覆盖它；
    子页不提供主会话菜单入口。需同步 related.js 的覆盖状态，不能用关闭/隐藏菜单或抬高到子页上方代替。 */
@@ -448,8 +456,8 @@ html.theme-transition{
 .related-session-model-effort{flex-shrink:0}
 .related-session-model-effort::before{content:"·";margin-right:5px}
 @media(max-width:760px){.related-session-model{max-width:42vw;font-size:.71429rem}}
-@keyframes related-session-enter{from{transform:translateX(100%)}to{transform:translateX(0)}}
-@keyframes related-session-exit{from{transform:var(--related-session-exit-from,translate3d(0,0,0))}to{transform:translate3d(100%,0,0)}}
+@keyframes related-session-enter{from{transform:translate3d(100%,0,0) scale(var(--motion-scale-from));opacity:0}to{transform:translate3d(0,0,0) scale(1);opacity:1}}
+@keyframes related-session-exit{from{transform:var(--related-session-exit-from,translate3d(0,0,0) scale(1));opacity:var(--related-session-exit-opacity-from,1)}to{transform:translate3d(100%,0,0) scale(var(--motion-scale-from));opacity:0}}
 @media(prefers-reduced-motion:reduce){.workspace.related-session-view>.conversation{animation:none}}
 @media(hover:none),(pointer:coarse),(max-width:760px){:root{--control-inline-size:32px;--control-toolbar-size:36px;--control-menu-height:44px}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -976,10 +984,66 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .workspace{--sidebar-layout-width:280px;--content-half-width:min(calc(var(--conversation-max-width,950px)/2),max(0px,calc((100% - 48px)/2)));--content-padding-start:max(24px,calc(100% - 50vw - var(--content-half-width)));--content-padding-end:max(24px,calc(100% - 2 * var(--content-half-width) - var(--content-padding-start)));display:grid;grid-template-columns:var(--sidebar-layout-width) minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:100dvh;min-height:0;overflow:hidden;overflow:clip}.sidebar{background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0;padding:calc(16px + var(--safe-area-top)) 10px 10px calc(10px + var(--safe-area-left))}.sidebar-header{display:flex;align-items:center;justify-content:space-between;padding:3px 9px 18px;font-size:1.14286rem}.sidebar-header strong{font-weight:600}.new-chat{text-align:left;border:0;font-weight:500;margin-bottom:12px}.search{width:100%;background:transparent;border-color:var(--line);font-size:var(--control-font-size-sm)}.sidebar-controls{display:flex;gap:6px;margin:12px 0 4px}.sidebar-controls select{padding:4px 6px;border:0;background:transparent;color:var(--muted);font-size:0.78571rem;flex:1}.sidebar-content{overflow:auto;min-height:0;flex:1;scrollbar-width:thin}.section-label{font-size:0.78571rem;color:var(--muted);padding:18px 10px 7px;display:flex;justify-content:space-between;align-items:center}.pin-sort{font-size:0.71429rem;padding:2px;border:0;background:transparent}.thread-row{display:flex;align-items:center;border-radius:7px;min-width:0;margin:1px 0}.thread-link{display:flex;gap:8px;align-items:center;flex:1;min-width:0;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border:0;padding:9px;font-size:0.85714rem}.thread-dot{color:var(--muted);flex-shrink:0}.thread-dot.active{color:var(--green);animation:pulse 1.5s infinite}.thread-dot.unread{color:var(--accent-indicator)}.pin-button{border:0;padding:6px;font-size:0.85714rem;color:var(--muted);flex-shrink:0;opacity:.3}.thread-row:hover .pin-button,.project-header:hover .pin-button,.pin-button:focus{opacity:1}.project-header{display:flex;align-items:center;margin-top:6px}.project-title{flex:1;min-width:0;border:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500;text-align:left;padding:9px 7px;font-size:0.85714rem}.project-group>.thread-row{margin-left:12px}.empty-project{display:block;color:var(--muted);padding:7px 24px;font-size:0.78571rem}.sidebar-footer{display:flex;align-items:center;justify-content:space-between;padding:12px 6px 3px;font-size:0.78571rem;border-top:1px solid var(--line)}#device-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.load-more{display:block;border:0;margin:14px auto;font-size:0.85714rem;color:var(--muted)}.sidebar-content .load-more:not(.project-load-more){margin:10px auto}
 .conversation{display:flex;flex-direction:column;min-width:0;min-height:0}.conversation-header{height:auto;min-height:calc(52px + var(--safe-area-top));flex-shrink:0;padding:calc(6px + var(--safe-area-top)) calc(24px + var(--safe-area-right)) 6px 24px;display:flex;gap:12px;align-items:center;border-bottom:1px solid var(--line)}.thread-heading{min-width:0;flex:1;display:flex;flex-direction:column;gap:5px}.thread-heading strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:1rem;font-weight:600}.thread-heading>span{font-size:0.71429rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.connection-state{font-size:0.71429rem;color:var(--danger);white-space:nowrap}.connection-state.online{color:var(--green)}.messages{overflow:auto;flex:1;min-height:0;padding:26px var(--content-padding-end,24px) calc(26px + var(--messages-shrink-buffer,0px)) var(--content-padding-start,24px);scroll-behavior:auto;scrollbar-width:thin}.welcome{margin:22vh auto;text-align:center;color:var(--muted)}.welcome h1{color:var(--text);font-size:2rem;font-weight:500}.welcome small{font-size:0.85714rem}.empty-conversation{text-align:center;color:var(--muted);padding:12vh 16px}.turn{padding-bottom:24px}.message{padding:6px 0 20px}.user-message{display:flex;justify-content:flex-end}.user-bubble{max-width:85%;background:var(--user-message-bg);color:var(--user-message-text);border-radius:18px;padding:12px 18px;white-space:pre-wrap;line-height:1.8;overflow-wrap:anywhere}.agent-message{font-size:1rem;line-height:1.9;overflow-wrap:anywhere}.agent-message.commentary{color:var(--text-secondary);font-size:0.92857rem;padding-bottom:8px}.markdown p{margin:0 0 14px}.markdown h1,.markdown h2,.markdown h3{line-height:1.5;margin:22px 0 12px;font-size:1.35714rem}.markdown h1{font-size:1.71429rem}.markdown h3{font-size:1.14286rem}.markdown ul,.markdown ol{padding-left:24px;margin:8px 0 16px}.markdown li{padding:2px 0}.markdown blockquote{margin:14px 0;padding:4px 14px;border-left:3px solid var(--line);color:var(--muted)}.markdown a{color:var(--accent-text);text-decoration:underline;text-underline-offset:3px}.markdown code{font-family:"JetBrains Mono",Consolas,monospace;font-size:.88em;background:var(--code);padding:2px 5px;border-radius:4px}.markdown hr{border:0;border-top:1px solid var(--line);margin:20px 0}.code-block{border:1px solid var(--line);border-radius:10px;background:var(--code);overflow:hidden;margin:16px 0}.code-header{display:flex;justify-content:space-between;align-items:center;padding:7px 14px;border-bottom:1px solid var(--line);font-size:0.78571rem;color:var(--muted)}.copy-code{border:0;padding:2px 5px;font-size:0.78571rem}.code-block pre{margin:0;padding:16px;overflow:auto;line-height:1.65}.code-block pre code{background:none;padding:0}.table-scroll{overflow:auto;margin:16px 0}.markdown table{border-collapse:collapse;min-width:60%;font-size:0.85714rem}.markdown th,.markdown td{border:1px solid var(--line);padding:7px 12px;text-align:left}.markdown th{background:var(--side)}
 .tool-item{color:var(--muted);font-size:0.85714rem;margin:4px 0 12px;border:1px solid transparent;border-radius:8px}.tool-item[open]{border-color:var(--line);background:var(--side)}.tool-item summary{display:flex;gap:8px;align-items:center;cursor:pointer;list-style:none;padding:9px 10px}.tool-item summary strong{font-weight:500;white-space:nowrap}.tool-description{font-family:Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;font-size:0.78571rem}.tool-state{font-size:0.78571rem}.tool-item.failed{color:var(--danger)}.tool-output{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;max-height:360px;padding:10px 14px;margin:0;font:.78571rem/1.75 Consolas,monospace}.turn-end{display:block;text-align:right}
-.composer-area{padding:14px var(--content-padding-end) calc(12px + var(--safe-area-bottom)) var(--content-padding-start);flex-shrink:0}.composer{border:1px solid var(--line);border-radius:24px;background:var(--side);padding:12px 15px;box-shadow:0 2px 8px #00000004}.composer .prompt-editor{font-size:var(--font-size);width:100%;height:100px;min-height:100px;max-height:var(--prompt-editor-max-height);overflow-y:hidden;background:transparent;border:0;padding:0;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;caret-color:var(--text)}.composer .prompt-editor:focus{outline:0}.prompt-editor:empty::before,.prompt-editor.goal-only::after{content:attr(data-placeholder);color:var(--muted);pointer-events:none}.prompt-editor[aria-disabled=true]{opacity:.45;cursor:not-allowed}.inline-skill,.inline-goal,.inline-scheduled{display:inline-flex;align-items:baseline;gap:3px;max-width:100%;margin-right:.3em;color:var(--skill-mention-text,var(--skill-text,var(--skill)));font-weight:500;line-height:inherit;vertical-align:baseline;white-space:nowrap}.inline-skill-icon{display:inline-flex;align-self:center;width:14px;height:14px;align-items:center;justify-content:center;flex-shrink:0}.inline-skill-icon svg{width:100%;height:100%}.inline-skill-name{min-width:0;overflow:hidden;text-overflow:ellipsis}.composer-toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:6px}.composer-toolbar>.muted{font-size:0.71429rem}.composer-toolbar>div{display:flex;align-items:center;gap:7px}.send-button{width:34px;height:34px;padding:0;border-radius:50%;font-size:22px}.stop-button{font-size:0.78571rem}.composer-toolbar .text-button{font-size:0.71429rem}.composer-note{display:block;text-align:center;font-size:0.71429rem;color:var(--muted);margin-top:9px}#model-settings[hidden],.model-settings[hidden]{display:none}#project-select{width:100%;margin-bottom:12px;font-size:0.85714rem}.approval-area{max-height:35vh;overflow:auto;padding:0 var(--content-padding-end) 0 var(--content-padding-start)}.approval-card{border:1px solid #d4b773;border-radius:12px;background:var(--side);padding:16px;margin-bottom:8px;font-size:0.85714rem}.approval-description{white-space:pre-wrap;overflow-wrap:anywhere;max-height:130px;overflow:auto;font:.78571rem/1.6 Consolas,monospace}.approval-actions{display:flex;flex-wrap:wrap;gap:8px}.approval-actions button{font-size:var(--control-font-size-md)}.question-label{display:flex;flex-direction:column;gap:8px;margin:12px 0;line-height:1.7}.question-options{display:flex;flex-wrap:wrap;gap:5px}.question-options button{font-size:0.78571rem}.pending-banner{font-size:0.78571rem;color:#926300;margin-bottom:9px;line-height:1.8}#notice{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:100;background:var(--notice-bg);color:var(--notice-text);padding:12px 20px;border-radius:12px;max-width:calc(100% - 30px);font-size:0.85714rem;opacity:0;pointer-events:none;transition:opacity .2s}#notice.visible{opacity:1}#notice.error{background:#912018}#open-sidebar,#close-sidebar,.sidebar-backdrop{display:none}[hidden]{display:none!important}@keyframes pulse{50%{opacity:.4}}
+.composer-area{padding:14px var(--content-padding-end) calc(12px + var(--safe-area-bottom)) var(--content-padding-start);flex-shrink:0}.composer{border:1px solid var(--line);border-radius:24px;background:var(--side);padding:12px 15px;box-shadow:0 2px 8px #00000004}.composer .prompt-editor{font-size:var(--font-size);width:100%;height:100px;min-height:100px;max-height:var(--prompt-editor-max-height);overflow-y:hidden;background:transparent;border:0;padding:0;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;caret-color:var(--text)}.composer .prompt-editor:focus{outline:0}.prompt-editor:empty::before,.prompt-editor.goal-only::after{content:attr(data-placeholder);color:var(--muted);pointer-events:none}.prompt-editor[aria-disabled=true]{opacity:.45;cursor:not-allowed}.inline-skill,.inline-goal,.inline-scheduled{display:inline-flex;align-items:baseline;gap:3px;max-width:100%;margin-right:.3em;color:var(--skill-mention-text,var(--skill-text,var(--skill)));font-weight:500;line-height:inherit;vertical-align:baseline;white-space:nowrap}.inline-skill-icon{display:inline-flex;align-self:center;width:14px;height:14px;align-items:center;justify-content:center;flex-shrink:0}.inline-skill-icon svg{width:100%;height:100%}.inline-skill-name{min-width:0;overflow:hidden;text-overflow:ellipsis}.composer-toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:6px}.composer-toolbar>.muted{font-size:0.71429rem}.composer-toolbar>div{display:flex;align-items:center;gap:7px}.send-button{width:34px;height:34px;padding:0;border-radius:50%;font-size:22px}.stop-button{font-size:0.78571rem}.composer-toolbar .text-button{font-size:0.71429rem}.composer-note{display:block;text-align:center;font-size:0.71429rem;color:var(--muted);margin-top:9px}#model-settings[hidden],.model-settings[hidden]{display:none}#project-select{width:100%;margin-bottom:12px;font-size:0.85714rem}.approval-area{max-height:35vh;overflow:auto;padding:0 var(--content-padding-end) 0 var(--content-padding-start)}.approval-card{border:1px solid #d4b773;border-radius:12px;background:var(--side);padding:16px;margin-bottom:8px;font-size:0.85714rem}.approval-description{white-space:pre-wrap;overflow-wrap:anywhere;max-height:130px;overflow:auto;font:.78571rem/1.6 Consolas,monospace}.approval-actions{display:flex;flex-wrap:wrap;gap:8px}.approval-actions button{font-size:var(--control-font-size-md)}.question-label{display:flex;flex-direction:column;gap:8px;margin:12px 0;line-height:1.7}.question-options{display:flex;flex-wrap:wrap;gap:5px}.question-options button{font-size:0.78571rem}.pending-banner{font-size:0.78571rem;color:#926300;margin-bottom:9px;line-height:1.8}#notice{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:100;background:var(--notice-bg);color:var(--notice-text);padding:12px 16px;border-radius:12px;max-width:calc(100% - 30px);font-size:0.85714rem;opacity:0;pointer-events:none;transition:opacity .2s}#notice.visible{opacity:1}#notice.error{background:#912018}#open-sidebar,#close-sidebar,.sidebar-backdrop{display:none}[hidden]{display:none!important}@keyframes pulse{50%{opacity:.4}}
 @media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#171717;--side:#202020;--side-tint:rgba(0,0,0,.16);--appearance-card-translucent:rgba(45,45,45,.52);--text:#ededed;--muted:#a0a0a0;--line:#343434;--hover:#303030;--code:#222;--accent:#eee;--on-accent:#171717;--danger:#ff9c97;--green:#77c7a0;--skill:#75b7ef;--skill-text:#75b7ef;--file-mention-text:#5eead4}.approval-card{border-color:#615031}}
-@media(min-width:761px){.workspace.sidebar-collapsed{--sidebar-layout-width:0px}.workspace.sidebar-collapsed .sidebar{visibility:hidden;overflow:hidden;border-right:0;padding-right:0;padding-left:0;pointer-events:none}#close-sidebar,.workspace.sidebar-collapsed #open-sidebar{display:grid;min-width:32px;min-height:32px;place-items:center;padding:0}}
-@media(max-width:760px){.workspace{grid-template-columns:minmax(0,1fr)}.sidebar{position:fixed;left:0;top:0;bottom:0;width:80vw;z-index:20;transform:translateX(-100%);transition:transform .15s}.sidebar-open .sidebar{transform:translateX(0)}.sidebar-open .sidebar-backdrop{display:block;position:fixed;inset:0;background:#0007;z-index:19}.messages{padding:22px 18px calc(22px + var(--messages-shrink-buffer,0px))}.conversation-header{padding:calc(3px + var(--safe-area-top)) calc(12px + var(--safe-area-right)) 3px calc(12px + var(--safe-area-left));min-height:calc(48px + var(--safe-area-top));gap:8px}.thread-heading strong{font-size:0.85714rem}.thread-heading>span{font-size:0.64286rem}.connection-state{font-size:0.64286rem;max-width:80px;white-space:normal;text-align:right}.composer-area{padding:10px 12px calc(10px + var(--safe-area-bottom))}.approval-area{padding:0 12px}.user-bubble{max-width:95%;font-size:0.92857rem}.agent-message{font-size:0.92857rem}.composer-note{font-size:0.64286rem}.pin-button{opacity:.7}#open-sidebar,#close-sidebar{display:block}.welcome{margin:16vh auto}.welcome h1{font-size:1.71429rem}.sidebar-footer{padding-bottom:max(6px,var(--safe-area-bottom))}}
+@media(min-width:761px){
+  .workspace.sidebar-collapsed{--sidebar-layout-width:0px}
+  .workspace.sidebar-collapsed .sidebar{visibility:hidden;overflow:hidden;border-right:0;padding-right:0;padding-left:0;pointer-events:none}
+  /* 用户要求（2026-12-09）：PC 端左侧会话列表展开/收起统一引用 --motion-* 动效 Token（220ms 先快后慢弹入 / 165ms 先慢后快弹出），
+     通过 @property --sidebar-layout-width 平滑推栏，并同步叠加左侧锚点微缩放与透明度、主会话留白过渡及内层定宽防重排；仅瞬态类启用过渡，常态零滞后。 */
+  .workspace.sidebar-entering{transition:--sidebar-layout-width var(--motion-enter-ms) var(--motion-ease-enter)}
+  .workspace.sidebar-closing{transition:--sidebar-layout-width var(--motion-exit-ms) var(--motion-ease-exit)}
+  .workspace.sidebar-entering.workspace-reader-entering{transition:--sidebar-layout-width var(--motion-enter-ms) var(--motion-ease-enter),--workspace-reader-track var(--motion-enter-ms) var(--motion-ease-enter)}
+  .workspace.sidebar-closing.workspace-reader-closing{transition:--sidebar-layout-width var(--motion-exit-ms) var(--motion-ease-exit),--workspace-reader-track var(--motion-exit-ms) var(--motion-ease-exit)}
+  .workspace.sidebar-entering.workspace-reader-closing{transition:--sidebar-layout-width var(--motion-enter-ms) var(--motion-ease-enter),--workspace-reader-track var(--motion-exit-ms) var(--motion-ease-exit)}
+  .workspace.sidebar-closing.workspace-reader-entering{transition:--sidebar-layout-width var(--motion-exit-ms) var(--motion-ease-exit),--workspace-reader-track var(--motion-enter-ms) var(--motion-ease-enter)}
+  .workspace.sidebar-entering>.conversation>:is(.messages,.composer-area,.approval-area){
+    transition:padding-left var(--motion-enter-ms) var(--motion-ease-enter),padding-right var(--motion-enter-ms) var(--motion-ease-enter)
+  }
+  .workspace.sidebar-closing>.conversation>:is(.messages,.composer-area,.approval-area){
+    transition:padding-left var(--motion-exit-ms) var(--motion-ease-exit),padding-right var(--motion-exit-ms) var(--motion-ease-exit)
+  }
+  .workspace.sidebar-entering>.sidebar,
+  .workspace.sidebar-closing>.sidebar{
+    visibility:visible;overflow:hidden;min-width:0;border-right:1px solid var(--line);
+    padding-right:var(--sidebar-padding-inline,12px);padding-left:calc(var(--sidebar-padding-inline,12px) + var(--safe-area-left))
+  }
+  .workspace.sidebar-closing>.sidebar{pointer-events:none}
+  .workspace.sidebar-entering>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content),
+  .workspace.sidebar-closing>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content){
+    width:calc(280px - 2 * var(--sidebar-padding-inline,12px) - var(--safe-area-left));
+    min-width:calc(280px - 2 * var(--sidebar-padding-inline,12px) - var(--safe-area-left));
+    transform-origin:left center
+  }
+  .workspace.sidebar-entering.sidebar-collapsed>.sidebar{opacity:0}
+  .workspace.sidebar-entering:not(.sidebar-collapsed)>.sidebar{
+    opacity:1;transition:opacity var(--motion-enter-ms) var(--motion-ease-enter)
+  }
+  .workspace.sidebar-closing>.sidebar{
+    opacity:0;transition:opacity var(--motion-exit-ms) var(--motion-ease-exit)
+  }
+  .workspace.sidebar-entering.sidebar-collapsed>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content){
+    opacity:0;transform:scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0)
+  }
+  .workspace.sidebar-entering:not(.sidebar-collapsed)>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content){
+    opacity:1;transform:scale(1) translate3d(0,0,0);
+    transition:transform var(--motion-enter-ms) var(--motion-ease-enter),opacity var(--motion-enter-ms) var(--motion-ease-enter)
+  }
+  .workspace.sidebar-closing>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content){
+    opacity:0;transform:scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0);
+    transition:transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)
+  }
+  #close-sidebar,.workspace.sidebar-collapsed #open-sidebar{display:grid;min-width:32px;min-height:32px;place-items:center;padding:0}
+}
+@media(prefers-reduced-motion:reduce){
+  .workspace.sidebar-entering,.workspace.sidebar-closing,
+  .workspace.sidebar-entering>.conversation>:is(.messages,.composer-area,.approval-area),
+  .workspace.sidebar-closing>.conversation>:is(.messages,.composer-area,.approval-area),
+  .workspace.sidebar-entering>.sidebar,.workspace.sidebar-closing>.sidebar,
+  .workspace.sidebar-entering>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content),
+  .workspace.sidebar-closing>.sidebar>:is(.sidebar-header,.sidebar-action,.sidebar-content){transition:none}
+}
+@media(max-width:760px){.workspace{grid-template-columns:minmax(0,1fr)}.sidebar{position:fixed;left:0;top:0;bottom:0;width:80vw;z-index:20;transform:translateX(-100%);transition:transform var(--motion-exit-ms) var(--motion-ease-exit)}.sidebar-open .sidebar{transform:translateX(0);transition:transform var(--motion-enter-ms) var(--motion-ease-enter)}.sidebar-backdrop{display:block;position:fixed;inset:0;background:#0007;z-index:19;opacity:0;visibility:hidden;pointer-events:none;transition:opacity var(--motion-exit-ms) var(--motion-ease-exit),visibility 0s linear var(--motion-exit-ms)}.sidebar-open .sidebar-backdrop{opacity:1;visibility:visible;pointer-events:auto;transition:opacity var(--motion-enter-ms) var(--motion-ease-enter),visibility 0s}.messages{padding:22px 18px calc(22px + var(--messages-shrink-buffer,0px))}.conversation-header{padding:calc(3px + var(--safe-area-top)) calc(12px + var(--safe-area-right)) 3px calc(12px + var(--safe-area-left));min-height:calc(48px + var(--safe-area-top));gap:8px}.thread-heading strong{font-size:0.85714rem}.thread-heading>span{font-size:0.64286rem}.connection-state{font-size:0.64286rem;max-width:80px;white-space:normal;text-align:right}.composer-area{padding:10px 12px calc(10px + var(--safe-area-bottom))}.approval-area{padding:0 12px}.user-bubble{max-width:95%;font-size:0.92857rem}.agent-message{font-size:0.92857rem}.composer-note{font-size:0.64286rem}.pin-button{opacity:.7}#open-sidebar,#close-sidebar{display:block}.welcome{margin:16vh auto}.welcome h1{font-size:1.71429rem}.sidebar-footer{padding-bottom:max(6px,var(--safe-area-bottom))}}
 /* AGY 原生最终提示沿用普通回复字号与颜色；保留原文换行，长错误与时区在窄屏正常折行。 */
 .native-turn-error-text{white-space:pre-wrap;overflow-wrap:anywhere}
 /* 用户要求输入区上内边距为 4px，下内边距至少 20px 并叠加底部安全区（使底栏 20px 额度/统计行完全高于透明导航栏）；桌面和手机共用，两侧留白沿用各自规则。 */
@@ -1122,8 +1186,9 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .workspace.related-session-view .composer-anchor>.composer-metrics{
   position:static;display:flex;flex-wrap:wrap;gap:0 7px;max-width:none;height:auto;min-height:20px;padding-inline:14px;overflow:visible
 }
-.claude-usage-window{display:inline-flex;gap:5px}
-.claude-usage-percent{font-weight:400}
+/* 与左侧 .composer-metric-group 对齐：接入 .composer-metric-number 逐位滚动后保持 20px 底行内垂直居中。 */
+.claude-usage-window{display:inline-flex;align-items:center;gap:5px}
+.claude-usage-percent{display:inline-flex;align-items:center;font-weight:400}
 .claude-usage-tooltip.ui-popup{display:block;gap:0;padding:14px;border-color:var(--menu-divider,var(--line));border-radius:10px;background:var(--control-bg,var(--side));color:var(--text);font-size:12px;line-height:1.5;overflow:auto}
 /* 用户要求账号邮箱默认脱敏、眼睛紧跟账号；订阅等级固定在行右侧，过长邮箱省略，title 只包含当前显示版本。 */
 .claude-usage-title{display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:13px;font-weight:600;white-space:nowrap}
@@ -1410,10 +1475,19 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* 用户要求实例多选连续操作；勾选区由公共 menu-check 保留 1em 占位，不因选中与否跳动。 */
 .sidebar-view-toggle:hover,.sidebar-search-toggle:hover{color:var(--text)}
 .sidebar-search-toggle[aria-pressed=true]{color:#3076df}
-.sidebar-action{display:flex;flex-shrink:0;margin-bottom:0}
+.sidebar-action{display:grid;grid-template-columns:minmax(0,1fr);align-items:center;flex-shrink:0;margin-bottom:0}
+.sidebar-action>*{grid-column:1;grid-row:1}
 .sidebar-action>.new-chat{width:100%;margin-bottom:0}
-/* 侧栏搜索框统一复用 ui/input.js applySearchInput（.ui-input-action-wrap.ui-input-search），36px 高度与 .new-chat 等高防跳动，仅保留紧凑字号。 */
+/* 侧栏搜索框统一复用 ui/input.js applySearchInput（.ui-input-action-wrap.ui-input-search），36px 高度与 .new-chat 等高防跳动，仅保留紧凑字号。
+   用户要求（2026-12-09）：单击搜索展开/收起搜索输入框统一接入 --motion-* 微缩放（0.96↔1）与透明度（0%↔100%）动效，同格叠放保持 36px 恒高零跳动。 */
 .sidebar-search-control{font-size:var(--control-font-size-sm)}
+.sidebar-search-control.sidebar-search-entering{transform-origin:right center;animation:sidebar-search-in var(--motion-enter-ms) var(--motion-ease-enter) both;will-change:opacity,translate,scale}
+.sidebar-search-control.sidebar-search-closing{transform-origin:right center;animation:sidebar-search-out var(--motion-exit-ms) var(--motion-ease-exit) forwards;pointer-events:none;will-change:opacity,translate,scale}
+.sidebar-action>.new-chat.sidebar-new-chat-entering{transform-origin:left center;animation:sidebar-new-chat-in var(--motion-enter-ms) var(--motion-ease-enter) both}
+@keyframes sidebar-search-in{from{opacity:0;translate:0 -4px;scale:var(--motion-scale-from)}to{opacity:1;translate:0 0;scale:1}}
+@keyframes sidebar-search-out{from{opacity:1;translate:0 0;scale:1}to{opacity:0;translate:0 -4px;scale:var(--motion-scale-from)}}
+@keyframes sidebar-new-chat-in{from{opacity:0;scale:var(--motion-scale-from)}to{opacity:1;scale:1}}
+@media(prefers-reduced-motion:reduce){.sidebar-search-control.sidebar-search-entering,.sidebar-search-control.sidebar-search-closing,.sidebar-action>.new-chat.sidebar-new-chat-entering{animation:none}}
 .new-chat{display:flex;align-items:center;height:36px;min-height:36px;padding:0 8px;font-size:var(--control-font-size-md)}
 /* @harness-shared-ui:start select */
 /* 表单型 Select 外框默认样式（width:100%、固定高度档位、边框、内边距与展开内描边）仅作用于显式声明尺寸档位（--sm/--md/--lg，供代理管理器等标准表单复用）的触发器，
@@ -1718,9 +1792,14 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* 用户确认（2026-12-08）消息弹窗采用方案 A（柔底徽章 · 沉静现代）：
  * 420px 宽、14px 圆角、20px/20px/18px 内边距与双层浮影；左侧 36×36px 圆角方底（r10）独立语义槽包裹 18px 线性图标，
  * 右侧纵向排布 15px 标题与 13px 正文，右上角提供 28×28px 克制关闭按钮；危险弹窗走纯正语义红柔底与实心白字按钮。 */
+/* 用户要求（2026-12-09）：弹窗、遮罩层与顶部 Toast 统一引用 --motion-* 动效 Token（220ms 先快后慢弹入 / 165ms 先慢后快弹出）；
+ * 弹窗同步微缩放（0.96↔1）与透明度（0%↔100%），遮罩层仅纯透明度过渡防露底。 */
 .confirmation-dialog{position:relative;width:min(420px,calc(100vw - 32px));max-height:var(--popup-max-height);margin:auto;padding:20px 20px 18px;border:1px solid var(--line);border-radius:14px;background:var(--bg);color:var(--text);box-shadow:var(--confirmation-shadow,0 24px 56px -12px rgba(0,0,0,.52))}
-.confirmation-dialog[open]{animation:ui-modal-in var(--duration-popup,180ms) ease-out}
+.confirmation-dialog[open]{animation:ui-modal-in var(--motion-enter-ms,220ms) var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1))}
+.confirmation-dialog[open].ui-modal-closing{animation:ui-modal-out var(--motion-exit-ms,165ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)) forwards;pointer-events:none}
 .confirmation-dialog::backdrop{background:var(--overlay,rgba(0,0,0,.48))}
+.confirmation-dialog[open]::backdrop{animation:ui-backdrop-in var(--motion-enter-ms,220ms) var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1))}
+.confirmation-dialog[open].ui-modal-closing::backdrop{animation:ui-backdrop-out var(--motion-exit-ms,165ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)) forwards}
 .confirmation-close{position:absolute;top:14px;right:14px;display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--muted);cursor:pointer;transition:background-color 150ms ease,color 150ms ease}
 @media(hover:hover) and (pointer:fine){.confirmation-close:hover:not(:disabled){background:var(--hover);color:var(--text)}}
 .confirmation-close:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
@@ -1738,14 +1817,19 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .confirmation-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
 .confirmation-content+.confirmation-actions{margin-top:20px}
 .confirmation-actions button{min-height:36px}
-@media(prefers-reduced-motion:reduce){.confirmation-dialog[open]{animation:none}}
+@media(prefers-reduced-motion:reduce){.confirmation-dialog[open],.confirmation-dialog[open].ui-modal-closing,.confirmation-dialog[open]::backdrop,.confirmation-dialog[open].ui-modal-closing::backdrop{animation:none}}
 /* 标准容器弹窗壳（ui/dialog.js createModalDialog 与代理管理器 HarnessModalDialog 共用）：
  * 遵循 DESIGN.md 第 86/87/88/91/92.1 条；默认尺寸与边距用 :where() 降权，保留各业务弹窗定制宽度与断点高度。 */
 :where(dialog.ui-modal){width:min(520px,calc(100vw - 32px));max-height:min(82dvh,680px);margin:auto;padding:0;border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--bg);color:var(--text);box-shadow:0 20px 60px rgba(0,0,0,.32);overflow:hidden}
-:where(dialog.ui-modal[open]){display:flex;flex-direction:column;animation:ui-modal-in var(--duration-popup,180ms) ease-out}
+:where(dialog.ui-modal[open]){display:flex;flex-direction:column;animation:ui-modal-in var(--motion-enter-ms,220ms) var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1))}
+:where(dialog.ui-modal[open].ui-modal-closing){animation:ui-modal-out var(--motion-exit-ms,165ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)) forwards;pointer-events:none}
 :where(dialog.ui-modal)::backdrop{background:var(--overlay,rgba(0,0,0,.52))}
-.ui-modal-backdrop{position:fixed;inset:0;z-index:var(--layer-modal,500);display:flex;align-items:center;justify-content:center;padding:16px;background:var(--overlay,rgba(0,0,0,.52))}
-:where(.ui-modal-panel){display:flex;flex-direction:column;width:min(560px,100%);max-height:min(84dvh,720px);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--bg);color:var(--text);box-shadow:0 20px 60px rgba(0,0,0,.32);overflow:hidden;animation:ui-modal-in var(--duration-popup,180ms) ease-out}
+:where(dialog.ui-modal[open])::backdrop{animation:ui-backdrop-in var(--motion-enter-ms,220ms) var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1))}
+:where(dialog.ui-modal[open].ui-modal-closing)::backdrop{animation:ui-backdrop-out var(--motion-exit-ms,165ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)) forwards}
+.ui-modal-backdrop{position:fixed;inset:0;z-index:var(--layer-modal,500);display:flex;align-items:center;justify-content:center;padding:16px;background:var(--overlay,rgba(0,0,0,.52));animation:ui-backdrop-in var(--motion-enter-ms,220ms) var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1))}
+.ui-modal-backdrop.ui-modal-closing{animation:ui-backdrop-out var(--motion-exit-ms,165ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)) forwards;pointer-events:none}
+:where(.ui-modal-panel){display:flex;flex-direction:column;width:min(560px,100%);max-height:min(84dvh,720px);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--bg);color:var(--text);box-shadow:0 20px 60px rgba(0,0,0,.32);overflow:hidden;animation:ui-modal-in var(--motion-enter-ms,220ms) var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1))}
+.ui-modal-backdrop.ui-modal-closing :where(.ui-modal-panel){animation:ui-modal-out var(--motion-exit-ms,165ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)) forwards}
 :where(.ui-modal-head){display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);flex:0 0 auto}
 .ui-modal-title-group{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}
 :where(.ui-modal-head h2,.ui-modal-head h3){margin:0;font-size:1.08rem;font-weight:600;line-height:1.35;color:var(--text)}
@@ -1755,7 +1839,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .ui-modal-close>.ui-icon{width:16px;height:16px}
 :where(.ui-modal-body){display:flex;flex-direction:column;gap:12px;flex:1 1 auto;min-height:0;padding:16px 18px;overflow-y:auto;overscroll-behavior:contain}
 :where(.ui-modal-foot){display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding:12px 18px;border-top:1px solid var(--line);background:var(--side);flex:0 0 auto}
-@media(prefers-reduced-motion:reduce){:where(dialog.ui-modal[open]),:where(.ui-modal-panel){animation:none}}
+@media(prefers-reduced-motion:reduce){:where(dialog.ui-modal[open]),:where(dialog.ui-modal[open].ui-modal-closing),:where(dialog.ui-modal[open])::backdrop,:where(dialog.ui-modal[open].ui-modal-closing)::backdrop,.ui-modal-backdrop,.ui-modal-backdrop.ui-modal-closing,:where(.ui-modal-panel),.ui-modal-backdrop.ui-modal-closing :where(.ui-modal-panel){animation:none}}
 /* @harness-shared-ui:end confirmation-dialog */
 /* 两处提示词共享弹窗：留出桌面阅读宽度，手机或软键盘缩小视口时只滚动正文，操作按钮仍可见。 */
 .confirmation-dialog.settings-prompt-dialog{
@@ -1810,10 +1894,13 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 @keyframes ui-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 @keyframes ui-scanbar{0%{transform:translateX(-100%)}100%{transform:translateX(300%)}}
 /* 使用独立 translate/scale 属性，避免覆写业务弹窗（如 .settings-prompt-dialog 的 transform:translateY(-50%)）导致打开半屏闪跳。 */
-@keyframes ui-modal-in{from{opacity:0;translate:0 6px;scale:.985}to{opacity:1;translate:0 0;scale:1}}
+@keyframes ui-modal-in{from{opacity:0;translate:0 8px;scale:var(--motion-scale-from,.96)}to{opacity:1;translate:0 0;scale:1}}
+@keyframes ui-modal-out{from{opacity:1;translate:0 0;scale:1}to{opacity:0;translate:0 6px;scale:var(--motion-scale-from,.96)}}
+@keyframes ui-backdrop-in{from{opacity:0}to{opacity:1}}
+@keyframes ui-backdrop-out{from{opacity:1}to{opacity:0}}
 /* @harness-shared-ui:end keyframes */
 @media(hover:none){.row-menu-button{opacity:1}}
-@media(max-width:760px){.sidebar{width:80vw;padding-bottom:12px;transition:transform var(--duration-popup) ease-out}.row-menu-button{opacity:1}.footer-button{min-height:40px}.appearance-font input{width:100%;max-width:120px;min-width:48px}.appearance-font{flex:1;justify-content:flex-end}.appearance-field{gap:12px}.appearance-field>span:first-child{flex-shrink:0}.appearance-thread-limit-field>span:first-child{min-width:0;flex-shrink:1;line-height:1.4}#notice{top:max(16px,calc(10px + var(--safe-area-top)))}}
+@media(max-width:760px){.sidebar{width:80vw;padding-bottom:12px;transition:transform var(--motion-exit-ms) var(--motion-ease-exit)}.sidebar-open .sidebar{transition:transform var(--motion-enter-ms) var(--motion-ease-enter)}.row-menu-button{opacity:1}.footer-button{min-height:40px}.appearance-font input{width:100%;max-width:120px;min-width:48px}.appearance-font{flex:1;justify-content:flex-end}.appearance-field{gap:12px}.appearance-field>span:first-child{flex-shrink:0}.appearance-thread-limit-field>span:first-child{min-width:0;flex-shrink:1;line-height:1.4}#notice{top:max(16px,calc(10px + var(--safe-area-top)))}}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
   /* 用户要求 PC 与 App 的执行中图标持续旋转；方案 B 星轨彗星在减少动态效果下保留柔和匀速公转并暂停光晕脉动，其他动效仍遵循系统减少动态效果设置。 */
@@ -2254,7 +2341,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
  * fitMediaPreview 自动读取 panel 上下内边距并跳过绝对定位的关闭按钮，手机断点同步收紧安全内边距。 */
 .image-preview-dialog{--preview-margin:16px;--preview-min-width:120px;width:90vw;max-width:90vw;max-height:var(--popup-max-height);height:fit-content;margin:auto;padding:0;border:0;border-radius:12px;background:transparent;color:#ededed;overflow:hidden}
 .image-preview-dialog::backdrop{background:#000b}
-#image-preview-dialog::backdrop,.image-preview-dialog.image-preview-presented{animation:image-preview-appear 160ms ease-out both}
+#image-preview-dialog::backdrop,.image-preview-dialog.image-preview-presented{animation:image-preview-appear var(--motion-enter-ms) var(--motion-ease-enter) both}
 @keyframes image-preview-appear{from{opacity:0}to{opacity:1}}
 @media(prefers-reduced-motion:reduce){#image-preview-dialog::backdrop{animation:none}}
 .image-preview-dialog.media-preview-loading{visibility:hidden;background:transparent;border-color:transparent}
@@ -2762,8 +2849,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .appearance-screen[data-settings-mobile=true]{position:relative;z-index:calc(var(--layer-sidebar,20) + 10);isolation:isolate}
 .appearance-login-screen[data-settings-mobile=true]{position:fixed;inset:0;width:100%;height:100dvh}
 @media(prefers-reduced-motion:no-preference){
-  .appearance-screen[data-settings-mobile=true]{animation:related-session-enter .22s ease-out;will-change:transform}
-  .appearance-screen[data-settings-mobile=true][data-settings-leaving=true]{animation:related-session-exit .22s ease-out forwards;will-change:transform}
+  .appearance-screen[data-settings-mobile=true]{transform-origin:right center;animation:related-session-enter var(--motion-enter-ms) var(--motion-ease-enter);will-change:transform,opacity}
+  .appearance-screen[data-settings-mobile=true][data-settings-leaving=true]{transform-origin:right center;animation:related-session-exit var(--motion-exit-ms) var(--motion-ease-exit) forwards;will-change:transform,opacity}
 }
 .appearance-screen .appearance-heading{gap:4px;padding:20px 12px 8px 20px}
 .appearance-screen .appearance-heading h2{font-size:1.07143rem;font-weight:600}
@@ -2855,15 +2942,15 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 }
 @media(prefers-reduced-motion:reduce){.session-tools-trigger.has-background-tasks .session-tools-background-task{animation:none}}
 .session-tools-menu-dismiss{position:fixed;inset:0;z-index:calc(var(--layer-menu) - 1);background:transparent}
-.session-tools-screen{position:fixed;inset:0;z-index:300;display:flex;flex-direction:column;width:100%;height:100dvh;min-width:0;min-height:0;padding:var(--safe-area-top) var(--safe-area-right) var(--safe-area-bottom) var(--safe-area-left);background:var(--bg);overflow:hidden;transform:translate3d(100%,0,0);transition:transform .22s ease-out;will-change:transform}
-.session-tools-screen.session-tools-visible{transform:translate3d(0,0,0)}
+.session-tools-screen{position:fixed;inset:0;z-index:300;display:flex;flex-direction:column;width:100%;height:100dvh;min-width:0;min-height:0;padding:var(--safe-area-top) var(--safe-area-right) var(--safe-area-bottom) var(--safe-area-left);background:var(--bg);overflow:hidden;transform:translate3d(100%,0,0) scale(var(--motion-scale-from));transform-origin:right center;opacity:0;transition:transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit);will-change:transform,opacity}
+.session-tools-screen.session-tools-visible{transform:translate3d(0,0,0) scale(1);opacity:1;transition:transform var(--motion-enter-ms) var(--motion-ease-enter),opacity var(--motion-enter-ms) var(--motion-ease-enter)}
 /* 用户要求 PC 网页与独立 EXE 的文件/变更在右侧多标签阅读，聊天仍可操作；761px 与工具页的手机断点一致。
    用户确认（方案 B）：未打开右侧标签页时主会话保持下方 3011 行整窗 50vw 居中逻辑；
    打开右侧标签页后，主会话在自身可用列（.conversation）内左右对称居中（50% - 半宽），避免按 (100vw - R)/2 计算时在主流桌面宽度下因左侧主导航+侧栏占位而贴靠左侧 24px；
    拖动加宽右侧标签页导致主会话可用空间不足时，--content-half-width 按 (100% - 48px)/2 自动收窄并保留两侧 24px 最小边距（联动 session-tools.js widthBounds 与 product-behavior.md）。
-   用户确认（2026-12-09 PC 标签动效方案 A · 平滑推栏）：桌面端展开/收起右侧标签面板通过 @property --workspace-reader-track 驱动第三列网格平滑伸缩
-   （开 240ms cubic-bezier(0.22,1,0.36,1)，关 190ms cubic-bezier(0.4,0,1,1)），主会话同步让位居中、内层定宽防文字重排、右上角开关固定不跳动；
-   切会话/跨断点/拖动调宽及 prefers-reduced-motion 下关闭过渡保持零延迟。 */
+   用户确认（2026-12-09 PC 标签动效方案 A · 平滑推栏）：桌面端展开/收起右侧标签面板通过 @property --workspace-reader-track 驱动第三列网格平滑伸缩，
+   统一引用 --motion-* 动效 Token（220ms 先快后慢展开 / 165ms 先慢后快收起 + 右侧锚点微缩放 0.96↔1 + 透明度 0%↔100%）；
+   主会话同步让位居中、内层定宽防文字重排、右上角开关固定不跳动；切会话/跨断点/拖动调宽及 prefers-reduced-motion 下关闭过渡保持零延迟。 */
 @media(min-width:761px){
   .workspace{
     --workspace-reader-track:0px;
@@ -2874,11 +2961,11 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
     grid-template-columns:var(--sidebar-layout-width) minmax(0,1fr) var(--workspace-reader-track)
   }
   .workspace.workspace-reader-entering{
-    transition:--workspace-reader-track 240ms cubic-bezier(0.22,1,0.36,1)
+    transition:--workspace-reader-track var(--motion-enter-ms) var(--motion-ease-enter)
   }
   .workspace.workspace-reader-closing{
     --workspace-reader-track:0px;
-    transition:--workspace-reader-track 190ms cubic-bezier(0.4,0,1,1)
+    transition:--workspace-reader-track var(--motion-exit-ms) var(--motion-ease-exit)
   }
   .workspace.workspace-reader-instant,
   .workspace.workspace-reader-resizing{transition:none}
@@ -2887,10 +2974,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
     --content-padding-end:max(var(--layout-content-gutter,24px),calc(50% - var(--content-half-width)))
   }
   .workspace.workspace-reader-entering>.conversation>:is(.messages,.composer-area,.approval-area){
-    transition:padding-left 240ms cubic-bezier(0.22,1,0.36,1),padding-right 240ms cubic-bezier(0.22,1,0.36,1)
+    transition:padding-left var(--motion-enter-ms) var(--motion-ease-enter),padding-right var(--motion-enter-ms) var(--motion-ease-enter)
   }
   .workspace.workspace-reader-closing>.conversation>:is(.messages,.composer-area,.approval-area){
-    transition:padding-left 190ms cubic-bezier(0.4,0,1,1),padding-right 190ms cubic-bezier(0.4,0,1,1)
+    transition:padding-left var(--motion-exit-ms) var(--motion-ease-exit),padding-right var(--motion-exit-ms) var(--motion-ease-exit)
   }
   .workspace.workspace-reader-entering>.workspace-reader,
   .workspace.workspace-reader-closing>.workspace-reader{overflow:hidden}
@@ -2899,19 +2986,30 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
   .workspace.workspace-reader-closing>.workspace-reader>:is(.workspace-reader-toolbar,.workspace-reader-views,.workspace-reader-empty){
     width:var(--workspace-reader-width,480px);min-width:var(--workspace-reader-width,480px)
   }
+  .workspace.workspace-reader-entering:not(.workspace-reader-open)>.workspace-reader>.workspace-reader-toolbar{
+    opacity:0
+  }
+  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>.workspace-reader-toolbar{
+    opacity:1;
+    transition:opacity var(--motion-enter-ms) var(--motion-ease-enter)
+  }
+  .workspace.workspace-reader-closing>.workspace-reader>.workspace-reader-toolbar{
+    opacity:0;
+    transition:opacity var(--motion-exit-ms) var(--motion-ease-exit)
+  }
   .workspace.workspace-reader-entering:not(.workspace-reader-open)>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
   .workspace.workspace-reader-entering:not(.workspace-reader-open)>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new){
-    opacity:0;transform:translate3d(18px,0,0)
+    opacity:0;transform:scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0);transform-origin:right center
   }
   .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
   .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new){
-    opacity:1;transform:translate3d(0,0,0);
-    transition:transform 240ms cubic-bezier(0.22,1,0.36,1),opacity 180ms ease-out
+    opacity:1;transform:scale(1) translate3d(0,0,0);transform-origin:right center;
+    transition:transform var(--motion-enter-ms) var(--motion-ease-enter),opacity var(--motion-enter-ms) var(--motion-ease-enter)
   }
   .workspace.workspace-reader-closing>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
   .workspace.workspace-reader-closing>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new){
-    opacity:0;transform:translate3d(16px,0,0);
-    transition:transform 180ms cubic-bezier(0.4,0,1,1),opacity 140ms ease-in
+    opacity:0;transform:scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0);transform-origin:right center;
+    transition:transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)
   }
   .workspace-reader-toggle.workspace-reader-toggle-pinned{position:fixed;z-index:30;margin:0}
   /* 推栏动画期间 toggle 临时移出 toolbar 固定于视口右上角，为 toolbar 补足 32px 开关 + 3px 间距（24px + 35px = 59px）右内边距占位，
@@ -2919,13 +3017,15 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
   .workspace-reader-toolbar.workspace-reader-toolbar-toggle-detached{padding-right:59px}
   @keyframes workspace-reader-tab-in{from{opacity:0;transform:translate3d(-6px,0,0) scale(.96)}to{opacity:1;transform:translate3d(0,0,0) scale(1)}}
   @keyframes workspace-reader-view-in{from{opacity:0;transform:translate3d(4px,0,0)}to{opacity:1;transform:translate3d(0,0,0)}}
-  .workspace-reader-tab.workspace-reader-tab-entering{animation:workspace-reader-tab-in 160ms cubic-bezier(0.22,1,0.36,1) both}
+  .workspace-reader-tab.workspace-reader-tab-entering{animation:workspace-reader-tab-in 160ms var(--motion-ease-enter) both}
   .workspace-reader-view.workspace-reader-view-entering{animation:workspace-reader-view-in 140ms ease-out}
 }
 @media(prefers-reduced-motion:reduce){
   .workspace.workspace-reader-entering,.workspace.workspace-reader-closing,
   .workspace.workspace-reader-entering>.conversation>:is(.messages,.composer-area,.approval-area),
   .workspace.workspace-reader-closing>.conversation>:is(.messages,.composer-area,.approval-area),
+  .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>.workspace-reader-toolbar,
+  .workspace.workspace-reader-closing>.workspace-reader>.workspace-reader-toolbar,
   .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
   .workspace.workspace-reader-entering.workspace-reader-open>.workspace-reader>.workspace-reader-toolbar>:is(.workspace-reader-tabs,.workspace-reader-new),
   .workspace.workspace-reader-closing>.workspace-reader>:is(.workspace-reader-views,.workspace-reader-empty),
@@ -3154,7 +3254,7 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .standalone-file-preview{background:var(--bg);font-family:var(--ui-font-family,inherit)}
 .standalone-file-preview>.session-tools-status{padding:20px}
 #notice.file-preview-notice{z-index:400}
-.workspace-reader-view>.session-tools-screen{position:absolute;inset:0;z-index:1;width:100%;height:100%;padding:0;background:transparent;transform:none;transition:none;will-change:auto}
+.workspace-reader-view>.session-tools-screen{position:absolute;inset:0;z-index:1;width:100%;height:100%;padding:0;background:transparent;transform:none;transform-origin:initial;opacity:1;transition:none;will-change:auto}
 .workspace-reader-view .session-tools-back{display:none}
 .workspace-reader-view .session-tools-heading{gap:8px;padding-inline:12px}
 .workspace-reader-resize{position:absolute;z-index:3;inset:0 auto 0 -4px;width:8px;cursor:col-resize;touch-action:none;outline:none}
@@ -3275,7 +3375,7 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
   .thread-title-line,.thread-heading strong,.session-tools-heading h1{font-size:.85714rem}
   .thread-heading>span,.session-tools-heading-path,.session-tools-heading-location{font-size:.64286rem}
 }
-@media(prefers-reduced-motion:reduce){.session-tools-screen{transition-duration:1ms}}
+@media(prefers-reduced-motion:reduce){.session-tools-screen,.session-tools-screen.session-tools-visible{transition-duration:1ms}}
 @media(max-width:760px){
   /* 用户要求手机导航从效果稿首版 124px 收窄到默认 104px，并保留 44px 触摸行高；
      7.42857rem = 104 / 默认 14px，放大程序字号时同步放宽，避免“自定义指令”等五字标题被截断。 */
@@ -4192,20 +4292,30 @@ body{font-weight:var(--ui-font-weight,400)}
 }
 .pending-banner .text-button{color:var(--notice-accent)}
 /* @harness-shared-ui:start notice */
-/* 用户要求顶部 Toast（#notice）四边边框粗细统一为 1px，不再加粗左侧边框。 */
+/* 用户要求顶部 Toast（#notice）四边边框粗细统一为 1px，不再加粗左侧边框；
+   内间距按左右:上下 1.3:1 比例计算并保持四舍五入整数像素：桌面端保持上下 12px、左右 16px（round(12×1.3)=16），
+   手机端（max-width:760px）使用紧凑间距上下 8px、左右 10px（round(8×1.3)=10），代理管理器通过共享区块自动复用，
+   同步核对 docs/product-standards/core/product-behavior.md；
+   统一引用 --motion-* 动效 Token（220ms 先快后慢微缩放轻落弹入 / 165ms 先慢后快微缩上收弹出）；
+   使用独立 translate/scale 属性，保留 transform:translateX(-50%) 水平居中。 */
 #notice{
   position:fixed;inset:auto;top:max(24px,calc(12px + var(--safe-area-top)));bottom:auto;left:50%;transform:translateX(-50%);
-  margin:0;padding:12px 20px;border:1px solid var(--notice-border);border-radius:12px;
+  margin:0;padding:12px 16px;border:1px solid var(--notice-border);border-radius:12px;
   max-width:calc(100% - 30px);max-height:var(--popup-max-height);overflow:auto;
   background:var(--notice-bg);color:var(--notice-text);font-size:0.85714rem;line-height:1.5;
-  box-shadow:0 8px 28px #0004;z-index:var(--layer-toast);opacity:0;pointer-events:none;transition:opacity .2s
+  box-shadow:0 8px 28px #0004;z-index:var(--layer-toast);opacity:0;translate:0 -6px;scale:var(--motion-scale-from,.96);transform-origin:center top;pointer-events:none;
+  transition:opacity var(--motion-exit-ms,165ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),translate var(--motion-exit-ms,165ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),scale var(--motion-exit-ms,165ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1));
+  will-change:opacity,translate,scale
 }
-#notice.visible{opacity:1}
+#notice.visible{
+  opacity:1;translate:0 0;scale:1;
+  transition:opacity var(--motion-enter-ms,220ms) var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1)),translate var(--motion-enter-ms,220ms) var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1)),scale var(--motion-enter-ms,220ms) var(--motion-ease-enter,cubic-bezier(0.22,1,0.36,1))
+}
 #notice.error{
   background:var(--notice-error-bg);color:var(--notice-error-text);
   border-color:var(--notice-error-border)
 }
-@media(max-width:760px){#notice{top:max(16px,calc(10px + var(--safe-area-top)))}}
+@media(max-width:760px){#notice{top:max(16px,calc(10px + var(--safe-area-top)));padding:8px 10px}}
 /* @harness-shared-ui:end notice */
 .file-preview-paging:not([hidden]),.session-files-range:not([hidden]){display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .file-page-picture{display:block;max-width:100%;max-height:75dvh;object-fit:contain;margin:0 auto}

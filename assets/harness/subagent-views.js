@@ -3,6 +3,7 @@
 import { createButton } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
 import { element } from "./ui/dom.js";
+import { prefersReducedMotion } from "./ui/motion.js";
 import {
   MOBILE_SCREEN_ENTER_FALLBACK_MS,
   acquireWorkspaceInertLock,
@@ -10,7 +11,6 @@ import {
   enterMobileScreen,
   exitMobileScreen,
   hasTopModalOrPopup,
-  prefersReducedMotion,
   releaseWorkspaceInertLock,
   trapMobileScreenTabFocus,
 } from "./ui/mobile-screen.js";
@@ -784,7 +784,7 @@ export function mountMobileSubagentsView(workspace, options) {
 
   function lockWorkspace() {
     // 统一通过 ui/mobile-screen.js 的引用计数锁排除 .workspace-reader 并锁定同级 .main-navigation，
-    // 避免窄屏打开列表后再拉宽窗口或与其他手机整页 220ms 退场交叉时回写脏 inert。
+    // 避免窄屏打开列表后再拉宽窗口或与其他手机整页 165ms 退场交叉时回写脏 inert。
     acquireWorkspaceInertLock(workspace, lockOwner, { exclude: [panel] });
   }
 
@@ -864,7 +864,7 @@ export function mountMobileSubagentsView(workspace, options) {
     if (gone || closing || !suspended) return;
     cancelPendingSuspendHide();
     suspended = false;
-    // 在锁定工作区前先冲刷可能仍在 220ms 退出动画中的文件/变更/后台任务整页，避免残留层遮挡与焦点被抢。
+    // 在锁定工作区前先冲刷可能仍在 165ms 退出动画中的文件/变更/后台任务整页，避免残留层遮挡与焦点被抢。
     options.beforeResume?.();
     lockWorkspace();
     panel.classList.remove("subagents-mobile-suspended");
@@ -874,7 +874,7 @@ export function mountMobileSubagentsView(workspace, options) {
     panel.classList.add("session-tools-visible");
     options.onOverlayChange?.(true, { notify: true });
     view.setVisible(true);
-    // 捕获期恢复时，随后紧接的详情退出动画（220ms）可能把 workspace.inert 置 true 踢掉焦点；
+    // 捕获期恢复时，随后紧接的详情退出动画（165ms）可能把 workspace.inert 置 true 踢掉焦点；
     // 先用 focusBackSilently 聚焦（避免同步派发的 focusin 误清 pendingFocusRestore），再置待补焦标记，
     // 由退出动画结束或无动画的 syncRelatedSessionLayout 回调统一消费一次。
     if (!isInertBlocked()) focusBackSilently();
@@ -973,7 +973,7 @@ export function mountMobileSubagentsView(workspace, options) {
       });
       return;
     }
-    // 用户要求（2026-12-09）：从子代理列表退回主会话时统一播放 220ms 右滑退出动画；
+    // 用户要求（2026-12-09）：从子代理列表退回主会话时统一播放 165ms（220ms 弹入的 75%，不低于 150ms）右滑退出动画；
     // 若当前处于挂起不可见态则直接同步销毁，不播多余退场动画。
     close({ restoreFocus: !suspended, animate: !suspended });
   }

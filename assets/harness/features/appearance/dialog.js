@@ -13,6 +13,7 @@ import { confirmAction } from "../../ui/dialog.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { applyUnitInput, createTextInput } from "../../ui/input.js";
+import { MOTION_EXIT_FALLBACK_MS, prefersReducedMotion, waitForMotionEnd } from "../../ui/motion.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, fitPopup, setActivePopup } from "../../ui/popup.js";
 import { selectControl, setSelectOptions, setSelectValue } from "../../ui/select.js";
@@ -874,54 +875,43 @@ export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = fa
     updateNotificationOperationState();
   };
   let leaving = null;
-  let leaveAnimListener = null;
+  let leaveWait = null;
   const clearLeaveWait = () => {
-    if (leaving !== null) {
-      clearTimeout(leaving);
-      leaving = null;
-    }
-    if (leaveAnimListener) {
-      screen.removeEventListener?.("animationend", leaveAnimListener);
-      screen.removeEventListener?.("animationcancel", leaveAnimListener);
-      leaveAnimListener = null;
-    }
+    leaveWait?.cancel();
+    leaveWait = null;
+    leaving = null;
   };
   const returnFromSettings = () => {
     if (!isOpen() || leaving !== null) return;
-    if (screen.dataset.settingsMobile !== "true" || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    if (screen.dataset.settingsMobile !== "true" || prefersReducedMotion()) {
       onBack(); return;
     }
     if (screen.contains(document.activeElement)) document.activeElement.blur();
     // 用户要求（2026-12-09）：手机端返回过渡开始前先通知宿主恢复底层原页面可见，避免右滑期间底部露出空白区域。
     onBeforeBack?.();
-    // 手机保留 220ms 整页退出过渡，与 CSS 的入场/退出时长一致；等待期间不重复返回。
+    // 手机保留 165ms 整页退出过渡（220ms 弹入的 75%，不低于 150ms 兜底最小值），统一经 ui/motion.js 等待动画结束。
     screen.dataset.settingsLeaving = "true";
     screen.inert = true;
-    const finishLeave = () => {
-      if (leaving === null) return;
-      clearLeaveWait();
-      onBack();
-    };
-    if (typeof screen.addEventListener === "function") {
-      leaveAnimListener = event => {
-        if (event?.target && event.target !== screen) return;
-        if (event?.animationName && event.animationName !== "related-session-exit") return;
-        finishLeave();
-      };
-      screen.addEventListener("animationend", leaveAnimListener);
-      screen.addEventListener("animationcancel", leaveAnimListener);
-    }
-    leaving = setTimeout(finishLeave, 260);
+    leaving = true;
+    leaveWait = waitForMotionEnd(screen, {
+      type: "animation",
+      name: "related-session-exit",
+      fallbackMs: MOTION_EXIT_FALLBACK_MS,
+      listenAnimationCancel: true,
+      onFinish: () => {
+        if (leaving === null) return;
+        clearLeaveWait();
+        onBack();
+      },
+    });
   };
   closeButton.onclick = () => guardSubpageLeave(returnFromSettings);
   if (loginReturn) loginReturn.onclick = () => guardSubpageLeave(returnFromSettings);
   const onNativeBack = event => {
     if (event.defaultPrevented || !isOpen()) return;
     const dialog = [...document.querySelectorAll("dialog[open]")].at(-1);
-    if (dialog) {
-      if (dialog.id === "confirmation-dialog") { event.preventDefault(); dialog.close("cancel"); }
-      return;
-    }
+    // 顶层打开着原生 <dialog>（含 confirmAction 与 createModalDialog）时，直接放行由弹窗自身的 elves-native-back 处理器播放 165ms 退场动效。
+    if (dialog) return;
     event.preventDefault();
     if (activePopup) closePopup(true);
     else if (dismissPinnedRichTooltip()) return;

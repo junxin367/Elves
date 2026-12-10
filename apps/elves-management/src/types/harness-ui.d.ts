@@ -606,3 +606,36 @@ declare module "@harness-ui/notice.js" {
 declare module "@harness-ui/icons.js" {
   export function icon(name: string): HTMLSpanElement;
 }
+
+declare module "@harness-ui/motion.js" {
+  export const MOTION_EXIT_RATIO: number;
+  export const MOTION_EXIT_MIN_MS: number;
+  export const MOTION_ENTER_MS: number;
+  export const MOTION_EXIT_MS: number;
+  export const MOTION_ENTER_FALLBACK_MS: number;
+  export const MOTION_EXIT_FALLBACK_MS: number;
+  export function computePanelExitDurationMs(enterDurationMs: number): number;
+  export function prefersReducedMotion(): boolean;
+  export function canAnimateMotion(node: EventTarget | null, options?: { requireComputedStyle?: boolean }): boolean;
+  export function waitForMotionEnd(
+    node: EventTarget | null,
+    options?: {
+      type?: "transition" | "animation";
+      name?: string;
+      fallbackMs?: number;
+      listenAnimationCancel?: boolean;
+      onFinish?: (() => void) | null;
+    },
+  ): { active: boolean; finish: () => void; cancel: () => void };
+}
+
+declare module "@harness-ui/mobile-screen.js" {
+  export const PANEL_EXIT_RATIO: number;
+  export const PANEL_EXIT_MIN_DURATION_MS: number;
+  export const MOBILE_SCREEN_ENTER_DURATION_MS: number;
+  export const MOBILE_SCREEN_EXIT_DURATION_MS: number;
+  export const MOBILE_SCREEN_FALLBACK_MS: number;
+  export const MOBILE_SCREEN_ENTER_FALLBACK_MS: number;
+  export function computePanelExitDurationMs(enterDurationMs: number): number;
+  export function prefersReducedMotion(): boolean;
+}

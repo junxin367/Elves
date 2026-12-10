@@ -5,7 +5,58 @@ import { createButton } from "./button.js";
 import { $, button, element } from "./dom.js";
 import { icon } from "./icons.js";
 import { createTextarea } from "./input.js";
+import { MOTION_EXIT_FALLBACK_MS, canAnimateMotion, waitForMotionEnd } from "./motion.js";
 import { activePopup, closeAppMenus, closePopup } from "./popup.js";
+
+// 记录正在播放 165ms 退场动画的 <dialog> 控制器，供重开取消、连续 confirmAction 同步冲刷及防重复关闭。
+const closingDialogs = new WeakMap();
+
+function cancelDialogCloseMotion(dialog) {
+  const entry = dialog && closingDialogs.get(dialog);
+  if (entry) entry.cancel();
+}
+
+function closeDialogWithMotion(dialog, returnValue = "", { onFlushClose = null } = {}) {
+  if (!dialog?.open) return;
+  if (closingDialogs.has(dialog)) return;
+  if (!canAnimateMotion(dialog)) {
+    dialog.close(returnValue);
+    return;
+  }
+  let done = false;
+  let motionWait = null;
+  const cleanup = () => {
+    motionWait?.cancel();
+    motionWait = null;
+    if (closingDialogs.get(dialog) === controller) closingDialogs.delete(dialog);
+    dialog.classList?.remove?.("ui-modal-closing");
+    dialog.inert = false;
+  };
+  const finish = ({ flushSync = false } = {}) => {
+    if (done) return;
+    done = true;
+    cleanup();
+    if (dialog.open) dialog.close(returnValue);
+    // 真实浏览器中 dialog.close() 异步派发 close 事件；主动重开/连续确认冲刷时同步结算关闭状态与 DOM 移除，
+    // 由调用方通过幂等守卫屏蔽后续迟到的原生异步 close 事件。
+    if (flushSync) onFlushClose?.();
+  };
+  const cancel = () => {
+    if (done) return;
+    done = true;
+    cleanup();
+  };
+  const controller = { finish, cancel };
+  closingDialogs.set(dialog, controller);
+  dialog.inert = true;
+  dialog.classList?.add?.("ui-modal-closing");
+  motionWait = waitForMotionEnd(dialog, {
+    type: "animation",
+    name: "ui-modal-out",
+    fallbackMs: MOTION_EXIT_FALLBACK_MS,
+    onFinish: () => finish(),
+  });
+}
 
 function joinDialogClasses(existing = "", tokens = []) {
   const seen = new Set();
@@ -22,12 +73,13 @@ function hasVisibleModalBackdrop() {
   if (typeof document.querySelectorAll === "function") {
     for (const node of document.querySelectorAll(".ui-modal-backdrop")) {
       if (!node || node.hidden || node.getAttribute?.("aria-hidden") === "true") continue;
+      if (node.classList?.contains?.("ui-modal-closing")) continue;
       if (node.style?.display === "none" || node.style?.visibility === "hidden") continue;
       return true;
     }
     return false;
   }
-  return Boolean(document.querySelector?.('.ui-modal-backdrop:not([hidden]):not([aria-hidden="true"])'));
+  return Boolean(document.querySelector?.('.ui-modal-backdrop:not([hidden]):not([aria-hidden="true"]):not(.ui-modal-closing)'));
 }
 
 function syncDialogModalOpenState() {
@@ -169,13 +221,41 @@ export function createModalDialog({
 
   let trigger = null;
   let unbindBackdrop = null;
+  let openEpoch = 0;
+  let closedEpoch = 0;
+  const settleClose = (expectedEpoch = openEpoch) => {
+    cancelDialogCloseMotion(dialog);
+    if (expectedEpoch === 0 || closedEpoch >= expectedEpoch) return;
+    closedEpoch = expectedEpoch;
+    if (typeof activePopup !== "undefined" && activePopup?.trigger?.closest?.("dialog") === dialog) {
+      if (typeof closePopup === "function") closePopup();
+    }
+    if (nativeBack && typeof window !== "undefined") {
+      window.removeEventListener?.("elves-native-back", onNativeBack);
+    }
+    if (removeOnClose) {
+      unbindBackdrop?.();
+      unbindBackdrop = null;
+      dialog.remove?.();
+    }
+    syncDialogModalOpenState();
+    const handledFocus = onClose?.({ trigger, returnValue: dialog.returnValue });
+    if (handledFocus !== true && typeof document !== "undefined" && document.activeElement === document.body) {
+      const target = typeof returnFocus === "function" ? returnFocus(trigger) : trigger;
+      restoreDialogReturnFocus(target);
+    }
+  };
   const requestClose = (reason = "cancel") => {
+    if (closingDialogs.has(dialog)) return false;
     if (canClose(reason) === false) return false;
     if (typeof onRequestClose === "function") {
       onRequestClose(reason);
       return true;
     }
-    if (dialog.open) dialog.close(reason);
+    if (dialog.open) {
+      const epoch = openEpoch;
+      closeDialogWithMotion(dialog, reason, { onFlushClose: () => settleClose(epoch) });
+    }
     return true;
   };
 
@@ -233,33 +313,25 @@ export function createModalDialog({
   ensureBackdropClose();
 
   const handleClose = () => {
-    if (typeof activePopup !== "undefined" && activePopup?.trigger?.closest?.("dialog") === dialog) {
-      if (typeof closePopup === "function") closePopup();
-    }
-    if (nativeBack && typeof window !== "undefined") {
-      window.removeEventListener?.("elves-native-back", onNativeBack);
-    }
-    if (removeOnClose) {
-      unbindBackdrop?.();
-      unbindBackdrop = null;
-      dialog.remove?.();
-    }
-    syncDialogModalOpenState();
-    const handledFocus = onClose?.({ trigger, returnValue: dialog.returnValue });
-    if (handledFocus !== true && typeof document !== "undefined" && document.activeElement === document.body) {
-      const target = typeof returnFocus === "function" ? returnFocus(trigger) : trigger;
-      restoreDialogReturnFocus(target);
-    }
+    // 若该代次已在退场重开时被同步结算，或弹窗已进入新一轮打开态，直接忽略迟到的旧原生异步 close 事件。
+    if (dialog.open || closedEpoch >= openEpoch) return;
+    settleClose(openEpoch);
   };
   if (typeof dialog.addEventListener === "function") dialog.addEventListener("close", handleClose);
   else dialog.onclose = handleClose;
 
   const open = ({ initialFocus = null } = {}) => {
+    const prevTrigger = trigger;
+    // 若同一复用弹窗尚在 165ms 退场动画中，先同步结算上一次关闭与 DOM/状态复位，防止 showModal 抛 InvalidStateError 或迟到 close 误删新窗。
+    if (closingDialogs.has(dialog)) closingDialogs.get(dialog).finish({ flushSync: true });
+    else cancelDialogCloseMotion(dialog);
     if (closeMenusOnOpen) {
       if (typeof closePopup === "function") closePopup();
       if (typeof closeAppMenus === "function") closeAppMenus();
     }
-    trigger = typeof document !== "undefined" ? document.activeElement : null;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    trigger = (active && active !== document.body) ? active : (prevTrigger?.isConnected ? prevTrigger : active);
+    openEpoch += 1;
     if (!dialog.isConnected && typeof document !== "undefined") document.body?.append(dialog);
     // 复用同一模态弹窗重新打开时，若此前因 removeOnClose 解绑了遮罩监听，自动补齐绑定。
     ensureBackdropClose();
@@ -268,13 +340,16 @@ export function createModalDialog({
       window.addEventListener?.("elves-native-back", onNativeBack);
     }
     if (typeof document !== "undefined") document.body?.classList?.add("modal-open");
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
     if (initialFocus && !initialFocus.disabled) initialFocus.focus?.({ preventScroll: true });
     return dialog;
   };
 
   const close = (returnValue = "") => {
-    if (dialog.open) dialog.close(returnValue);
+    if (dialog.open) {
+      const epoch = openEpoch;
+      closeDialogWithMotion(dialog, returnValue, { onFlushClose: () => settleClose(epoch) });
+    }
   };
 
   return {
@@ -293,6 +368,12 @@ export function createModalDialog({
 
 export function confirmAction(title, message, action, danger = false, className = "") {
   closePopup(); closeAppMenus();
+  const existing = $("#confirmation-dialog");
+  if (existing) {
+    // 若前一个确认弹窗正处于 165ms 退场动画中，同步收尾并立刻从 DOM 移除，避免异步 close 尚未派发导致阻塞二次确认。
+    if (closingDialogs.has(existing)) closingDialogs.get(existing).finish({ flushSync: true });
+    else return Promise.resolve(false);
+  }
   if ($("#confirmation-dialog")) return Promise.resolve(false);
   const trigger = document.activeElement;
   // 用户确认采用方案 A（柔底徽章 · 沉静现代）消息弹窗：
@@ -302,14 +383,17 @@ export function confirmAction(title, message, action, danger = false, className 
   const dialog = element("dialog", joinDialogClasses("confirmation-dialog", [semanticClass, className]));
   dialog.id = "confirmation-dialog";
   dialog.setAttribute("aria-labelledby", "confirmation-title"); dialog.setAttribute("aria-describedby", "confirmation-message");
-  const closeButton = button("", "关闭", () => dialog.close("cancel"), "icon-button confirmation-close");
+  let settled = false;
+  let settleConfirm = () => {};
+  const closeConfirm = reason => closeDialogWithMotion(dialog, reason, { onFlushClose: () => settleConfirm() });
+  const closeButton = button("", "关闭", () => closeConfirm("cancel"), "icon-button confirmation-close");
   closeButton.append(icon("close"));
   const heading = element("h2", "", title); heading.id = "confirmation-title";
   const description = element("p", "muted", message); description.id = "confirmation-message";
   const actions = element("div", "confirmation-actions");
   actions.append(
-    createButton({ label: "取消", accessibleLabel: "取消操作", variant: "secondary", onClick: () => dialog.close("cancel") }),
-    createButton({ label: action, accessibleLabel: action, variant: danger ? "danger" : "primary", onClick: () => dialog.close("confirm") })
+    createButton({ label: "取消", accessibleLabel: "取消操作", variant: "secondary", onClick: () => closeConfirm("cancel") }),
+    createButton({ label: action, accessibleLabel: action, variant: danger ? "danger" : "primary", onClick: () => closeConfirm("confirm") })
   );
   const content = element("div", "confirmation-content"), text = element("div", "confirmation-body");
   // 遵循 DESIGN.md 第 12.1 / 56.1 条：语义图标底框与居中由独立 36×36px 槽位容器承载，不在 .ui-icon 上叠加外边距。
@@ -318,20 +402,28 @@ export function confirmAction(title, message, action, danger = false, className 
   warningSlot.append(icon("warning"));
   text.append(heading, description); content.append(warningSlot, text);
   dialog.append(closeButton, content, actions); document.body.append(dialog);
+  dialog.oncancel = event => {
+    event.preventDefault();
+    closeConfirm("cancel");
+  };
   const onNativeBack = event => {
     if (event.defaultPrevented || !dialog.open) return;
     if ([...(document.querySelectorAll?.("dialog[open]") || [])].at(-1) !== dialog) return;
     event.preventDefault();
-    dialog.close("cancel");
+    closeConfirm("cancel");
   };
   return new Promise(resolve => {
-    dialog.onclose = () => {
+    settleConfirm = () => {
+      if (settled) return;
+      settled = true;
+      cancelDialogCloseMotion(dialog);
       if (typeof window !== "undefined") window.removeEventListener?.("elves-native-back", onNativeBack);
       const confirmed = dialog.returnValue === "confirm";
       dialog.remove(); syncDialogModalOpenState();
       if (document.activeElement === document.body) restoreDialogReturnFocus(trigger);
       resolve(confirmed);
     };
+    dialog.onclose = settleConfirm;
     if (typeof window !== "undefined") {
       window.removeEventListener?.("elves-native-back", onNativeBack);
       window.addEventListener?.("elves-native-back", onNativeBack);
@@ -344,6 +436,12 @@ export function confirmAction(title, message, action, danger = false, className 
 export function openSettingsPrompt({
   title, value, defaultValue, max, getBlock, onSave, onClose, returnFocus
 }) {
+  const existing = $("#settings-prompt-dialog");
+  if (existing) {
+    // 若上一次设置提示词弹窗仍在 165ms 退场动画中，同步收尾并立即移除 DOM，避免异步 close 尚未派发导致短时间重开被吞掉。
+    if (closingDialogs.has(existing)) closingDialogs.get(existing).finish({ flushSync: true });
+    else return null;
+  }
   if ($("#settings-prompt-dialog")) return null;
   let saving = false, errorMessage = "";
   const viewport = typeof window !== "undefined" ? window.visualViewport : null;

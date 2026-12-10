@@ -1999,8 +1999,9 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     relatedSource.indexOf("export function dismissSideCreation("),
     relatedSource.indexOf("export function requestSideCreationBack(")
   ).replace(/^export /, "");
+  const motionSource = await readFile(new URL("../../assets/harness/ui/motion.js", import.meta.url), "utf8");
   const mobileScreenSource = await readFile(new URL("../../assets/harness/ui/mobile-screen.js", import.meta.url), "utf8");
-  const mobileScreenStrip = mobileScreenSource
+  const mobileScreenStrip = `${motionSource}\n${mobileScreenSource}`
     .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
     .replace(/^export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, "");
   for (const animate of [false, true]) {

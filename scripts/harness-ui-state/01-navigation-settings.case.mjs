@@ -212,7 +212,10 @@ async function navigationFixture(native = false, transport = native ? "desktop" 
     ...(native ? { __ELVES_CLIENT__: { open() {} } } : {}),
   };
   rawVm.createContext(context);
-  rawVm.runInContext(source.moduleText("features/main-navigation.js")
+  rawVm.runInContext(
+    source.moduleText("ui/motion.js")
+    + "\n"
+    + source.moduleText("features/main-navigation.js")
     + "\nglobalThis.navigation = mountMainNavigation({ workspace, openPage, openSettings, openScheduledTasks, openRemoteAccess, logout });", context);
   const [navigation] = context.navigation.shell.children;
   const footer = sidebar.children.find(child => child.className.includes("mobile-sidebar-footer"));
