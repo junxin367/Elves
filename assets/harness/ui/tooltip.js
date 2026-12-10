@@ -12,6 +12,22 @@ export function installComposerTooltips() {
   const isTranscriptEventTrigger = trigger => Boolean(trigger?.closest?.(".transcript-event"));
   const available = trigger => trigger.isConnected && !trigger.closest("[hidden],[inert]");
   const pinnedEventTooltip = () => pending?.pinned && isTranscriptEventTrigger(pending.trigger);
+  const pinnedMetricsTooltip = () => Boolean(pending?.pinned && isMetrics(pending.trigger));
+  function repositionMetricsTooltip() {
+    if (!node || !pinnedMetricsTooltip()) return false;
+    const { trigger } = pending;
+    if (!available(trigger)) { close(); return true; }
+    const anchor = trigger.getBoundingClientRect(), view = window.visualViewport;
+    const left = view?.offsetLeft || 0, top = view?.offsetTop || 0;
+    const right = left + (view?.width || window.innerWidth), bottom = top + (view?.height || window.innerHeight);
+    // 用户要求（2026-12-10）：Token 统计弹窗已去除悬停气泡逻辑，不因会话生成自动滚动、页面其他区域滚动、
+    // 视口变化或切窗失焦自行关闭；仅入口自身隐藏/不可见或移出可见区域时收起，否则跟随入口原位重定位。
+    if (anchor.width <= 0 || anchor.height <= 0
+        || anchor.top >= bottom || anchor.bottom <= top
+        || anchor.left >= right || anchor.left + anchor.width <= left) close();
+    else position();
+    return true;
+  }
   function repositionEventTooltip() {
     if (!node || !pinnedEventTooltip()) return false;
     const { trigger } = pending;
@@ -270,14 +286,35 @@ export function installComposerTooltips() {
   document.addEventListener("keydown", () => { if (!pending?.pinned) close(); });
   document.addEventListener("scroll", event => {
     if ((pending?.content || isMetrics(pending?.trigger) || pinnedEventTooltip()) && node?.contains(event.target)) return;
+    if (pinnedMetricsTooltip()) {
+      // 仅当滚动容器可能带动底部 Token 入口位移（document/视口或入口祖先）时重定位；
+      // 会话正文自动滚动、工具输出、侧栏、右侧面板等其他区域滚动不关闭弹窗也不触发多余布局重算。
+      const scroller = event.target;
+      if (scroller && (scroller === document || scroller === document.documentElement || scroller === document.body
+          || scroller.contains?.(pending.trigger))) {
+        repositionMetricsTooltip();
+      }
+      return;
+    }
     if (!repositionEventTooltip()) close();
   }, true);
-  const viewportChanged = () => { if (!repositionEventTooltip()) close(); };
+  const viewportChanged = () => {
+    if (repositionMetricsTooltip() || repositionEventTooltip()) return;
+    close();
+  };
   window.addEventListener("resize", viewportChanged);
-  window.addEventListener("blur", close);
+  window.addEventListener("blur", () => {
+    // 用户要求（2026-12-10）：Token 统计弹窗已去除悬停气泡逻辑，不因切出窗口失焦而自动关闭。
+    if (!pinnedMetricsTooltip()) close();
+  });
   window.visualViewport?.addEventListener("resize", viewportChanged);
   window.visualViewport?.addEventListener("scroll", viewportChanged);
   return { close, update, toggleEventTooltip, toggleCompaction, togglePinned,
+    reposition(trigger = null) {
+      if (!node || !pending) return false;
+      if (trigger && pending.trigger !== trigger) return false;
+      return repositionMetricsTooltip() || repositionEventTooltip();
+    },
     isOpen(trigger) { return Boolean(node && pending?.trigger === trigger); },
     setHooks(trigger, entry) {
       if (!trigger) return;

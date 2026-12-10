@@ -2527,6 +2527,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     onResize: () => {
       resizeEditorInput(prompt);
       menuController.refitMenus();
+      composerTooltips?.reposition?.(metricsNode);
     },
     onHidden: () => {
       cancelPendingFocus();

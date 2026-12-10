@@ -276,6 +276,7 @@ export function fitComposerMetrics() {
     && clientWidth > 0 && scrollWidth > clientWidth + 0.5;
   if (overflow) node.dataset.overflow = "true";
   else delete node.dataset.overflow;
+  composerTooltips?.reposition?.(node);
 }
 export function composerMetricsLatestTurn(state) {
   if (state.turnsReference !== readMainSessionState().turns || state.turnsSize !== readMainSessionState().turns.size || state.messageVersion !== readMainSessionState().messageVersion) {

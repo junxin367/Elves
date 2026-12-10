@@ -396,11 +396,12 @@ test("外观切换会重新写入全部表面变量，保存时不修改用户�
 
 
 test("编辑区主题提示接管并恢复 title，保留无障碍说明，触屏不弹出，隐藏目标后清理", () => {
-  const listeners = new Map(), timers = new Map(), nodes = [], observers = [];
+  const listeners = new Map(), winListeners = new Map(), vvListeners = new Map(), timers = new Map(), nodes = [], observers = [];
   let timerId = 0;
   function element(_tag, className = "", textContent = "") {
     const attrs = new Map();
-    return { id: "", className, textContent, style: {}, isConnected: true, inScope: true, hidden: false,
+    const el = { id: "", className, textContent, style: {}, dataset: {}, isConnected: true, inScope: true, hidden: false,
+      classList: { contains: name => String(el.className || "").split(/\s+/).includes(name) },
       setAttribute: (name, value) => attrs.set(name, value),
       getAttribute: name => attrs.get(name) ?? null,
       hasAttribute: name => attrs.has(name), removeAttribute: name => attrs.delete(name),
@@ -409,18 +410,24 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       closest(selector) { return selector === "[title]" ? attrs.has("title") ? this : null
         : selector === "[hidden],[inert]" ? this.hidden ? this : null
           : selector === ".context-compaction" ? this.isCompaction ? this : null
-            : selector.includes("#session-metrics") || selector.includes(".composer-metrics")
-              ? (this.id === "session-metrics" || this.className.includes("composer-metrics") ? this : null)
-              : this.inScope ? this : null; },
+            : selector === ".transcript-event" ? (this.isCompaction || this.isTranscriptEvent ? this : null)
+              : selector === "#messages,.messages" ? null
+                : selector.includes("#session-metrics") || selector.includes(".composer-metrics")
+                  ? (this.id === "session-metrics" || this.className.includes("composer-metrics") ? this : null)
+                  : this.inScope ? this : null; },
       getBoundingClientRect: () => ({ left: 100, top: 200, bottom: 228, width: 120, height: 28 }),
       showPopover() {}, remove() { const index = nodes.indexOf(this); if (index >= 0) nodes.splice(index, 1); },
     };
+    return el;
   }
   const document = { documentElement: { dataset: { inputModality: "pointer" } },
     body: { append: node => nodes.push(node) },
     addEventListener: (name, handler, capture) => listeners.set(capture ? `${name}:capture` : name, handler) };
+  const visualViewport = { offsetLeft: 0, offsetTop: 0, width: 800, height: 600,
+    addEventListener: (name, handler) => vvListeners.set(name, handler) };
   const context = nodeVm.createContext({ nativeConnectionVersion: 1, document, element,
-    window: { innerWidth: 800, innerHeight: 600, addEventListener() {} },
+    window: { innerWidth: 800, innerHeight: 600, visualViewport,
+      addEventListener: (name, handler) => winListeners.set(name, handler) },
     setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; }, clearTimeout: id => timers.delete(id),
     MutationObserver: class {
       constructor(callback) { this.callback = callback; observers.push(this); }
@@ -504,6 +511,41 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   assert.equal(nodes.length, 1, "点击展开的 Token 统计弹窗移开鼠标不自动关闭");
   listeners.get("focusout")({ target: metrics, relatedTarget: null });
   assert.equal(nodes.length, 1, "点击弹窗内选中文字导致入口失焦时不关闭弹窗");
+  const messagesScroller = element("div", "messages");
+  const toolBodyScroller = element("div", "tool-body");
+  const sidebarScroller = element("div", "sidebar-content");
+  listeners.get("scroll:capture")({ target: messagesScroller });
+  assert.equal(nodes.length, 1, "会话生成导致消息区自动滚动时不得自动关闭 Token 统计弹窗");
+  listeners.get("scroll:capture")({ target: toolBodyScroller });
+  assert.equal(nodes.length, 1, "工具输出区滚动时不得自动关闭 Token 统计弹窗");
+  listeners.get("scroll:capture")({ target: sidebarScroller });
+  assert.equal(nodes.length, 1, "侧栏等页面其他滚动区域滚动时不得自动关闭 Token 统计弹窗");
+  winListeners.get("blur")();
+  assert.equal(nodes.length, 1, "切到其他窗口触发 window blur 时不得自动关闭 Token 统计弹窗");
+  const metricsCardBeforeResize = nodes[0];
+  const savedMetricsRect = metrics.getBoundingClientRect;
+  metrics.getBoundingClientRect = () => ({ left: 100, top: 260, bottom: 288, width: 120, height: 28 });
+  winListeners.get("resize")();
+  assert.deepEqual(nodes, [metricsCardBeforeResize], "窗口缩放时保留同一 Token 统计弹窗");
+  assert.equal(nodes[0].style.top, "226px", "窗口缩放时跟随底部入口原位重定位");
+  metrics.getBoundingClientRect = () => ({ left: 100, top: 280, bottom: 308, width: 120, height: 28 });
+  vvListeners.get("resize")();
+  assert.equal(nodes[0].style.top, "246px", "visualViewport 缩放时保留并重定位 Token 统计弹窗");
+  metrics.getBoundingClientRect = () => ({ left: 100, top: 290, bottom: 318, width: 120, height: 28 });
+  vvListeners.get("scroll")();
+  assert.equal(nodes[0].style.top, "256px", "visualViewport 滚动时保留并重定位 Token 统计弹窗");
+  metrics.getBoundingClientRect = () => ({ left: 100, top: 300, bottom: 328, width: 120, height: 28 });
+  listeners.get("scroll:capture")({ target: document });
+  assert.equal(nodes[0].style.top, "266px", "文档级滚动时保留并重定位 Token 统计弹窗");
+  metrics.getBoundingClientRect = () => ({ left: 100, top: 310, bottom: 338, width: 120, height: 28 });
+  assert.equal(tooltip.reposition(metrics), true, "面板缩放触发 reposition 时应原位重定位 Token 统计弹窗");
+  assert.equal(nodes[0].style.top, "276px");
+  metrics.getBoundingClientRect = () => ({ left: 100, top: 700, bottom: 728, width: 120, height: 28 });
+  winListeners.get("resize")();
+  assert.equal(nodes.length, 0, "仅当底部入口自身移出可见区域时才收起 Token 统计弹窗");
+  metrics.getBoundingClientRect = savedMetricsRect;
+  listeners.get("click")({ target: metrics });
+  assert.equal(nodes.length, 1);
   listeners.get("click")({ target: metrics });
   assert.equal(nodes.length, 0, "再次点击收起弹窗");
   assert.equal(metrics.getAttribute("aria-expanded"), "false");
@@ -532,7 +574,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   sideHidden = true; observers.at(-1).callback();
   assert.equal(nodes.length, 0, "隐藏同文档侧边标签时收起原气泡");
   sideHidden = false;
-  context.window.visualViewport = { offsetLeft: 50, offsetTop: 30, width: 320, height: 260 };
+  Object.assign(visualViewport, { offsetLeft: 50, offsetTop: 30, width: 320, height: 260 });
   listeners.get("click")({ target: metrics });
   assert.equal(nodes[0].style.left, "114px", "窄视口仍左对齐，不按卡片宽度向左挪动");
   assert.equal(nodes[0].style.maxWidth, "248px", "右边界使用 visualViewport 偏移及 8px 留白");
@@ -552,13 +594,14 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   listeners.get("click")({ target: metrics });
   assert.equal(nodes.length, 0, "清理后点击不弹出空弹窗");
   metrics.getBoundingClientRect = originalMetricsRect;
-  context.window.visualViewport = null;
+  Object.assign(visualViewport, { offsetLeft: 0, offsetTop: 0, width: 800, height: 600 });
   listeners.get("pointerover")({ target: trigger, pointerType: "mouse", clientX: 114, clientY: 203 });
   listeners.get("pointermove")({ target: trigger, pointerType: "mouse", clientX: 204, clientY: 226 });
   flush();
   assert.equal(nodes[0].style.left, "144px", "非统计类侧边 hover 保留按鼠标点居中");
   assert.equal(nodes[0].style.top, "192px", "非统计类侧边 hover 保留鼠标上方 6px");
-  listeners.get("pointerout")({ target: trigger, relatedTarget: null });
+  winListeners.get("blur")();
+  assert.equal(nodes.length, 0, "普通悬停气泡在窗口失焦时仍自动关闭");
   const compaction = element("button");
   const details = "压缩模型：actual-model\n压缩前：1,000 Token";
   compaction.isCompaction = true; compaction.setAttribute("title", details);
