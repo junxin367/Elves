@@ -215,31 +215,63 @@ pub(super) fn parse_transcript_rows(
     native_id: &str,
     subagent_parent_native_id: Option<&str>,
 ) -> LocalTranscript {
-    let mut turns: Vec<Value> = Vec::new();
-    let mut last_model = String::new();
-    let mut last_effort = String::new();
+    let mut parser = TranscriptRowParser::new(native_id, subagent_parent_native_id);
+    for row in rows {
+        parser.observe_row(row);
+    }
+    parser.finish()
+}
+
+struct TranscriptRowParser<'a> {
+    native_id: &'a str,
+    subagent_parent_native_id: Option<&'a str>,
+    turns: Vec<Value>,
+    last_model: String,
+    last_effort: String,
     // UI-002：全文与热读共用调用规范化；按真实 step 去重，迟到补正保留第一次确认的轮次归属。
-    let mut usage_calls: BTreeMap<u64, (usize, Value)> = BTreeMap::new();
-    let mut usage_inputs = BTreeMap::new();
-    let mut usage_complete = true;
-    let mut notices = crate::antigravity::task_notices::TaskNotices::default();
-    let mut subagent_observer = crate::antigravity::subagents::SubagentObserver::default();
-    let mut origin = crate::antigravity::checkpoints::Origin::default();
-    let mut checkpoints: Vec<crate::antigravity::checkpoints::Checkpoint> = Vec::new();
-    let mut latest_checkpoint_step: Option<u64> = None;
+    usage_calls: BTreeMap<u64, (usize, Value)>,
+    usage_inputs: BTreeMap<u64, u64>,
+    usage_complete: bool,
+    notices: crate::antigravity::task_notices::TaskNotices,
+    subagent_observer: crate::antigravity::subagents::SubagentObserver,
+    origin: crate::antigravity::checkpoints::Origin,
+    checkpoints: Vec<crate::antigravity::checkpoints::Checkpoint>,
+    latest_checkpoint_step: Option<u64>,
     // 记录每个工具槽位对应的 `(turn_idx, item_idx, is_untruncated_ask)`，
     // 复用共享 TranscriptToolBatch 游标推进器，既回填未截断 ask_question 答案，
     // 也精准处理 agy 1.5.22+ GENERIC(CANCELED) 中断与后台 run_command 的 GENERIC(RUNNING) 占位。
-    let mut pending_tool_batch: Option<TranscriptToolBatch<Option<(usize, usize, bool)>>> = None;
+    pending_tool_batch: Option<TranscriptToolBatch<Option<(usize, usize, bool)>>>,
+}
 
-    for row in rows {
+impl<'a> TranscriptRowParser<'a> {
+    fn new(native_id: &'a str, subagent_parent_native_id: Option<&'a str>) -> Self {
+        Self {
+            native_id,
+            subagent_parent_native_id,
+            turns: Vec::new(),
+            last_model: String::new(),
+            last_effort: String::new(),
+            usage_calls: BTreeMap::new(),
+            usage_inputs: BTreeMap::new(),
+            usage_complete: true,
+            notices: crate::antigravity::task_notices::TaskNotices::default(),
+            subagent_observer: crate::antigravity::subagents::SubagentObserver::default(),
+            origin: crate::antigravity::checkpoints::Origin::default(),
+            checkpoints: Vec::new(),
+            latest_checkpoint_step: None,
+            pending_tool_batch: None,
+        }
+    }
+
+    /// 解析单行转录记录并按类型分派，最后更新子智能体观察器。
+    fn observe_row(&mut self, row: Option<(usize, Value)>) {
         let Some((line_idx, entry)) = row else {
-            usage_complete = false;
-            notices.interrupt();
-            subagent_observer.interrupt();
-            origin.invalidate_input();
-            pending_tool_batch = None;
-            continue;
+            self.usage_complete = false;
+            self.notices.interrupt();
+            self.subagent_observer.interrupt();
+            self.origin.invalidate_input();
+            self.pending_tool_batch = None;
+            return;
         };
         let step_index = entry["step_index"].as_u64().unwrap_or(line_idx as u64);
         let ts_ms = entry["created_at"]
@@ -253,30 +285,36 @@ pub(super) fn parse_transcript_rows(
         if (entry_type == "USER_INPUT" || entry_type == "PLANNER_RESPONSE" || source == "USER")
             && !entry["step_index"].is_u64()
         {
-            usage_complete = false;
+            self.usage_complete = false;
         }
         if (entry_type == "USER_INPUT" || source == "USER") && entry["step_index"].is_u64() {
-            usage_inputs.insert(step_index, ts_ms);
+            self.usage_inputs.insert(step_index, ts_ms);
         }
         if entry_type == "PLANNER_RESPONSE"
             && ts_ms > 0
-            && (usage_inputs
+            && (self
+                .usage_inputs
                 .range(..step_index)
                 .next_back()
                 .is_some_and(|(_, at)| ts_ms < *at)
-                || usage_calls
+                || self
+                    .usage_calls
                     .get(&step_index)
                     .and_then(|(_, u)| u["lastObservedAtMs"].as_u64())
                     .is_some_and(|at| ts_ms < at))
         {
-            continue;
+            return;
         }
-        let boundary = origin.observe(&entry);
+        let boundary = self.origin.observe(&entry);
         if let Some(crate::antigravity::checkpoints::Boundary::Update(update)) = &boundary
-            && let Some(cp) = checkpoints.last_mut().filter(|cp| cp.step == update.step)
+            && let Some(cp) = self
+                .checkpoints
+                .last_mut()
+                .filter(|cp| cp.step == update.step)
         {
             cp.apply_update(update);
-            if let Some(i) = turns
+            if let Some(i) = self
+                .turns
                 .iter_mut()
                 .rev()
                 .filter_map(|t| t["items"].as_array_mut())
@@ -287,553 +325,643 @@ pub(super) fn parse_transcript_rows(
             }
         }
 
-        notices.observe(native_id, &entry, &mut turns, &subagent_observer);
-        match entry_type {
-            "SYSTEM_MESSAGE" if source == "SYSTEM" && subagent_parent_native_id.is_some() => {
-                pending_tool_batch = None;
-                // 子智能体详情视图：将所属父会话通过原生 SYSTEM_MESSAGE 派发的任务与续发指令投影为用户轮次。
-                let allow_truncated =
-                    crate::antigravity::subagents::entry_content_truncated(&entry);
-                if let Some((env_ts, sender, body)) =
-                    crate::antigravity::subagents::parse_system_message_envelope(
-                        entry["content"].as_str().unwrap_or(""),
-                        allow_truncated,
-                    )
-                    && Some(sender.as_str()) == subagent_parent_native_id
-                    && !body.trim().is_empty()
-                {
-                    let effective_ts = if ts_ms > 0 { ts_ms } else { env_ts };
-                    let mut user_item = json!({
-                        "type": "userMessage",
-                        "id": format!("agy-local-user-{step_index}"),
-                        "content": [{ "type": "text", "text": body }],
-                    });
-                    if effective_ts > 0 {
-                        user_item["sentAtMs"] = json!(effective_ts);
-                    }
-                    turns.push(json!({
-                        "id": format!("agy-local-turn-{step_index}"),
-                        "status": "completed",
-                        "createdAt": effective_ts,
-                        "completedAt": effective_ts,
-                        "turnStartedAtMs": effective_ts,
-                        "turnCompletedAtMs": effective_ts,
-                        "_nativeRequestTimestamps": true,
-                        "items": [user_item],
-                    }));
-                }
+        self.notices.observe(
+            self.native_id,
+            &entry,
+            &mut self.turns,
+            &self.subagent_observer,
+        );
+        let observe_subagent = match entry_type {
+            "SYSTEM_MESSAGE" if source == "SYSTEM" && self.subagent_parent_native_id.is_some() => {
+                self.handle_subagent_system_message(&entry, step_index, ts_ms);
+                true
             }
-            "USER_INPUT" => {
-                pending_tool_batch = None;
-                let raw_content = entry["content"].as_str().unwrap_or("");
-                let user_text = extract_user_request_text(raw_content);
-                // 提取外部本地转录用户消息自带的 media 元数据（`.user_uploaded/<file>`），供编辑重发时安全保留或 Fail-Closed 拦截静默丢图。
-                let external_media: Vec<Value> = entry["media"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|item| {
-                        let mime = item["mime_type"].as_str().unwrap_or("").trim();
-                        let uri = item["uri"].as_str().unwrap_or("").replace('\\', "/");
-                        let marker = format!("/brain/{native_id}/.user_uploaded/");
-                        let file_name = uri
-                            .split_once(&marker)
-                            .map(|(_, rest)| rest.trim())
-                            .filter(|rest| {
-                                !rest.is_empty()
-                                    && !rest.contains('/')
-                                    && !rest.contains('\\')
-                                    && !matches!(*rest, "." | "..")
-                            })
-                            .unwrap_or("");
-                        json!({
-                            "mimeType": mime,
-                            "fileName": file_name,
-                        })
-                    })
-                    .collect();
-                // 原生 /compact 会记录一条仅含 `/compact` 的 USER_INPUT 与紧随的 CHECKPOINT；
-                // 重读本地轨迹时不将控制命令伪装成普通用户消息泡。
-                if (user_text.is_empty() && external_media.is_empty())
-                    || user_text.trim() == "/compact"
-                {
-                    continue;
-                }
-                let mut content = Vec::new();
-                if !user_text.is_empty() {
-                    content.push(json!({ "type": "text", "text": user_text }));
-                }
-                let mut user_item = json!({
-                    "type": "userMessage",
-                    "id": format!("agy-local-user-{step_index}"),
-                    "content": content,
-                });
-                if crate::antigravity::subagents::entry_content_truncated(&entry) {
-                    user_item["_agyContentTruncated"] = json!(true);
-                }
-                if !external_media.is_empty() {
-                    user_item["_agyExternalMedia"] = json!(external_media);
-                }
-                if ts_ms > 0 {
-                    user_item["sentAtMs"] = json!(ts_ms);
-                }
-                let initial_turn_status = if is_canceled_step_status(entry_status) {
-                    "interrupted"
-                } else {
-                    "completed"
-                };
-                let mut turn = json!({
-                    "id": format!("agy-local-turn-{step_index}"),
-                    "status": initial_turn_status,
-                    "createdAt": ts_ms,
-                    "completedAt": ts_ms,
-                    "turnStartedAtMs": ts_ms,
-                    "turnCompletedAtMs": ts_ms,
-                    "_nativeRequestTimestamps": true,
-                    "items": [user_item],
-                });
-                if let Some(real_step) = entry["step_index"].as_u64() {
-                    turn["_agyForkMessageId"] = json!(format!("step-{real_step}"));
-                }
-                turns.push(turn);
-            }
-            "CHECKPOINT" => {
-                pending_tool_batch = None;
-                // 无论自动压缩还是手动 /compact，仅当原生 CHECKPOINT 确认为 DONE 且具备明确 step_index 时
-                // 推进 latest_checkpoint_step（与 checkpoints.rs / transcript_metrics.rs 严格对齐），
-                // 避免失败/取消的压缩或缺失 step_index 的行（回退物理行号）误清空有效上下文环。
-                if entry["status"].as_str() == Some("DONE")
-                    && let Some(cp_step) = entry["step_index"].as_u64()
-                {
-                    latest_checkpoint_step = Some(latest_checkpoint_step.unwrap_or(0).max(cp_step));
-                }
-                let Some(boundary) = boundary else {
-                    continue;
-                };
-                if let crate::antigravity::checkpoints::Boundary::Automatic(cp) = boundary {
-                    // 用户要求在发生处看见自动压缩：已有轮次时插在前后内容之间，不另起一轮或挪到最终回复后。
-                    if turns.is_empty() {
-                        // 无用户气泡的原生系统会话，首个可见事件也按实际步骤显示。
-                        turns.push(json!({"id":format!("agy-local-turn-{step_index}"),"status":"completed",
-                            "createdAt":ts_ms,"turnStartedAtMs":ts_ms,"_nativeRequestTimestamps":true,"items":[]}));
-                    }
-                    turns.last_mut().unwrap()["items"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(cp.item());
-                    checkpoints.push(cp);
-                    continue;
-                }
-                let summary_input = entry["input_tokens"]
-                    .as_u64()
-                    .zip(entry["cache_read_tokens"].as_u64())
-                    .and_then(|(a, b)| a.checked_add(b));
-                let item_id = format!("agy-local-compact-{step_index}");
-                let mut item = json!({
-                    "id": item_id,
-                    "type": "contextCompaction",
-                    "backend": "antigravity",
-                    "status": "completed",
-                    "completed": true,
-                    "source": "manual",
-                    "recordedAtMs": (ts_ms > 0).then_some(ts_ms),
-                    "remoteInlineEvent": true,
-                    "remoteCompactionLifecycle": true,
-                });
-                // 手动和自动同一口径：检查点是摘要调用用量，一个落盘时间也不是两个计时端点。
-                if let Some(input) = summary_input {
-                    item["summaryInputTokens"] = json!(input);
-                }
-                if let Some(output) = entry["output_tokens"].as_u64() {
-                    item["summaryOutputTokens"] = json!(output);
-                }
-                if let Some(model_raw) = entry["model"]
-                    .as_str()
-                    .and_then(crate::compaction_facts::model)
-                {
-                    crate::compaction_facts::set_model(
-                        &mut item,
-                        Some(&split_model_effort(model_raw).0),
-                        "native",
-                    );
-                }
-                if let Some(ms) = entry["duration_ms"].as_u64() {
-                    item["durationMs"] = json!(ms);
-                    item["compactionDurationSource"] = json!("native");
-                }
-                turns.push(json!({
-                    "id": format!("agy-local-compact-turn-{step_index}"),
-                    "status": "completed",
-                    "createdAt": ts_ms,
-                    "completedAt": ts_ms,
-                    "turnStartedAtMs": ts_ms,
-                    "turnCompletedAtMs": ts_ms,
-                    "_nativeRequestTimestamps": true,
-                    "items": [item],
-                }));
-            }
+            "USER_INPUT" => self.handle_user_input(&entry, step_index, ts_ms, entry_status),
+            "CHECKPOINT" => self.handle_checkpoint(&entry, step_index, ts_ms, boundary),
             "PLANNER_RESPONSE" => {
-                pending_tool_batch = None;
-                let planner_canceled = is_canceled_step_status(entry_status);
-                if let Some(model_raw) = entry["model"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let (base, effort) = split_model_effort(model_raw);
-                    last_model = base;
-                    if !effort.is_empty() {
-                        last_effort = effort;
-                    }
-                }
-                let call_usage = crate::antigravity::transcript_metrics::planner_usage(&entry);
-
-                let thinking = entry["thinking"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let content = entry["content"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let tool_calls = entry["tool_calls"]
-                    .as_array()
-                    .filter(|calls| !calls.is_empty());
-
-                if turns.is_empty() {
-                    turns.push(json!({
-                        "id": format!("agy-local-turn-{step_index}"),
-                        "status": if planner_canceled { "interrupted" } else { "completed" },
-                        "createdAt": ts_ms,
-                        "completedAt": ts_ms,
-                        "turnStartedAtMs": ts_ms,
-                        "turnCompletedAtMs": ts_ms,
-                        "_nativeRequestTimestamps": true,
-                        "items": [],
-                    }));
-                }
-                let turn_idx = turns.len() - 1;
-                if let Some(step) = entry["step_index"].as_u64() {
-                    let owner = usage_calls.get(&step).map_or(turn_idx, |(owner, _)| *owner);
-                    usage_calls.insert(step, (owner, call_usage));
-                } else {
-                    // 物理行号可以作为展示 ID，但不能冒充原生调用身份参与累计。
-                    usage_complete = false;
-                }
-                let turn = turns.last_mut().unwrap();
-                // agy 1.5.28+ 按轮次 `session/fork` 使用 `step-<step_index>` 定位轮次终点，
-                // 仅写入真实原生 `step_index`（绝不拿物理行号伪造）。
-                if let Some(real_step) = entry["step_index"].as_u64() {
-                    turn["_agyForkMessageId"] = json!(format!("step-{real_step}"));
-                }
-                // agy 1.5.22 起被取消/中断的 PLANNER_RESPONSE 会直接写入转录；
-                // 还原为 `interrupted`，若后续同轮出现正常 `DONE` 的 PLANNER_RESPONSE 再恢复为 `completed`。
-                if planner_canceled {
-                    turn["status"] = json!("interrupted");
-                } else if entry_status.is_empty() || entry_status == "DONE" {
-                    turn["status"] = json!("completed");
-                }
-                if ts_ms > 0 {
-                    // PLANNER_RESPONSE.created_at 是请求开始时间，不能倒推首 Token 或实际完成时间。
-                    turn["completedAt"] = json!(ts_ms);
-                    turn["turnCompletedAtMs"] = json!(ts_ms);
-                }
-                let items = turn["items"].as_array_mut().unwrap();
-                let item_status = if planner_canceled {
-                    "interrupted"
-                } else {
-                    "completed"
-                };
-                if let Some(thought) = thinking {
-                    items.push(json!({
-                        "id": format!("agy-local-thought-{step_index}"),
-                        "type": "reasoning",
-                        "summary": [],
-                        "content": [thought],
-                        "status": item_status,
-                    }));
-                }
-                let mut latest_plan: Option<Vec<Value>> = None;
-                if let Some(calls) = tool_calls {
-                    let tool_calls_truncated = entry["truncated_fields"]
-                        .as_array()
-                        .is_some_and(|arr| arr.iter().any(|field| field == "tool_calls"));
-                    let initial_tool_status = item_status;
-                    // 单个 PLANNER_RESPONSE 可能同批发起多个工具调用（如 [update_steps, ask_question]），
-                    // 按原始顺序记录全部槽位，供后续 GENERIC 回填问答或标记被取消的工具。
-                    let mut batch_slots: Vec<Option<(usize, usize, bool)>> =
-                        Vec::with_capacity(calls.len());
-                    for (idx, call) in calls.iter().enumerate() {
-                        if !tool_calls_truncated
-                            && call["name"].as_str().map(str::trim) == Some("update_steps")
-                            && let Some(steps) = call["args"]["steps"].as_array()
-                        {
-                            latest_plan = Some(
-                                crate::antigravity::projection::normalize_plan_entries(steps),
-                            );
-                        }
-                        let mut slot = None;
-                        if let Some(item) = project_local_tool_call(
-                            step_index,
-                            idx,
-                            call,
-                            tool_calls_truncated,
-                            initial_tool_status,
-                        ) {
-                            let is_untruncated_ask = !tool_calls_truncated
-                                && item["type"] == "dynamicToolCall"
-                                && item["tool"] == "ask_question";
-                            items.push(item);
-                            slot = Some((turn_idx, items.len() - 1, is_untruncated_ask));
-                        }
-                        batch_slots.push(slot);
-                    }
-                    if batch_slots.iter().any(Option::is_some) {
-                        pending_tool_batch = TranscriptToolBatch::new(step_index, batch_slots);
-                    }
-                }
-                if let Some(reply) = content {
-                    // 用户要求 Antigravity 助手回复与 Codex/Claude 一致展示真实时间：
-                    // 仅将原生 PLANNER_RESPONSE.created_at 写入 sentAtMs，绝不写入 startedAtMs/completedAtMs，
-                    // 以免 compute_session_metrics 把历史请求开始时间误算作首 Token 延迟或生成耗时。
-                    // 同时剥离原生 `/goal` 的 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 哨兵并生成 `goalCompleted` 事件项。
-                    let (cleaned_reply, goal_outcome) =
-                        crate::antigravity::turn_sync::strip_goal_sentinel_markers(reply);
-                    if !cleaned_reply.trim().is_empty() {
-                        let mut msg = json!({
-                            "id": format!("agy-local-msg-{step_index}"),
-                            "type": "agentMessage",
-                            "text": cleaned_reply,
-                            "status": item_status,
-                        });
-                        if ts_ms > 0 {
-                            msg["sentAtMs"] = json!(ts_ms);
-                        }
-                        items.push(msg);
-                    }
-                    if let Some(outcome) = goal_outcome
-                        && !turn["items"].as_array().is_some_and(|list| {
-                            list.iter().any(|item| item["type"] == "goalCompleted")
-                        })
-                    {
-                        let started_at_ms = turn["turnStartedAtMs"].as_u64().filter(|&v| v > 0);
-                        let duration_ms = started_at_ms
-                            .filter(|_| ts_ms > 0)
-                            .map(|start| ts_ms.saturating_sub(start))
-                            .filter(|&ms| ms > 0);
-                        let objective =
-                            crate::antigravity::turn_sync::extract_goal_objective_from_turn(turn);
-                        let event = crate::antigravity::turn_sync::build_goal_completed_item(
-                            format!("agy-local-goal-{step_index}"),
-                            outcome,
-                            objective.as_deref(),
-                            (ts_ms > 0).then_some(ts_ms),
-                            duration_ms,
-                            "calculated",
-                        );
-                        turn["items"].as_array_mut().unwrap().push(event);
-                    }
-                }
-                if let Some(plan) = latest_plan {
-                    turn["plan"] = json!(plan);
-                }
+                self.handle_planner_response(&entry, step_index, ts_ms, entry_status);
+                true
             }
-            "ERROR_MESSAGE" => {
-                pending_tool_batch = None;
-                // 用户要求历史错误也逐字保留；原生实际将错误写在 error 字段，部分记录使用 content。
-                // ERROR_MESSAGE.status=DONE 只说明该记录完成，后面仍可能重试成功，不能据此设置 turn.error / failed。
-                let mut texts = Vec::new();
-                for text in [
-                    entry["error"].as_str(),
-                    entry["error"]["message"].as_str(),
-                    entry["content"].as_str(),
-                    entry["error"]["details"].as_str(),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if !text.is_empty() && !texts.contains(&text) {
-                        texts.push(text);
-                    }
-                }
-                if texts.is_empty() {
-                    continue;
-                }
-                if turns.is_empty() {
-                    turns.push(json!({
-                        "id": format!("agy-local-turn-{step_index}"),
-                        "status": "completed",
-                        "_nativeRequestTimestamps": true,
-                        "items": [],
-                    }));
-                }
-                let mut item = json!({
-                    "id": format!("agy-local-error-{step_index}"),
-                    "type": "error",
-                    "source": "antigravity",
-                    "message": texts[0],
-                    "nativeMessage": texts[0],
-                });
-                if texts.len() > 1 {
-                    item["nativeDetails"] = json!(&texts[1..]);
-                }
-                if ts_ms > 0 {
-                    item["recordedAtMs"] = json!(ts_ms);
-                }
-                let items = turns.last_mut().unwrap()["items"].as_array_mut().unwrap();
-                if let Some(existing) = items.iter_mut().find(|known| known["id"] == item["id"]) {
-                    *existing = item;
-                } else {
-                    items.push(item);
-                }
-            }
+            "ERROR_MESSAGE" => self.handle_error_message(&entry, step_index, ts_ms),
             "GENERIC" => {
-                // 紧随 PLANNER_RESPONSE 工具批次后的 GENERIC 记录通过共享 TranscriptToolBatch 按槽位游标一一对应：
-                // - 未截断 DONE 命中 ask_question 时回写 questionAnswers；
-                // - agy 1.5.22+ 被取消/中断的 GENERIC 记录将对应工具与当前轮次标为 `interrupted`（同轮后续若再产出正常回复会恢复为 `completed`）；
-                // - 后台 run_command 的 RUNNING 记录推进游标但不改写条目状态，并行交错 RUNNING->终态互不覆盖。
-                let status = entry["status"].as_str().unwrap_or("");
-                if let Some(batch) = pending_tool_batch.as_mut()
-                    && let Some((outcome, batch_status)) =
-                        batch.consume_generic(step_index, source, status)
-                {
-                    match outcome {
-                        BatchStepConsume::Matched {
-                            slot: &slot,
-                            exhausted,
-                        } => {
-                            if let Some((turn_idx, item_idx, is_untruncated_ask)) = slot {
-                                if batch_status == GenericBatchStatus::Done
-                                    && is_untruncated_ask
-                                    && !crate::antigravity::subagents::entry_content_truncated(
-                                        &entry,
-                                    )
-                                    && let Some(content) = entry["content"].as_str()
-                                    && let Some(item) = turns
-                                        .get_mut(turn_idx)
-                                        .and_then(|t| t["items"].as_array_mut())
-                                        .and_then(|items| items.get_mut(item_idx))
-                                    && let Some(answers) =
-                                        crate::antigravity::elicitation::parse_ask_question_answers(
-                                            &item["arguments"],
-                                            content,
-                                        )
-                                {
-                                    item["questionAnswers"] = json!(answers);
-                                } else if batch_status == GenericBatchStatus::Canceled
-                                    && let Some(turn) = turns.get_mut(turn_idx)
-                                {
-                                    if let Some(item) = turn["items"]
-                                        .as_array_mut()
-                                        .and_then(|items| items.get_mut(item_idx))
-                                        && item["type"] != "collabAgentToolCall"
-                                    {
-                                        item["status"] = json!("interrupted");
-                                    }
-                                    turn["status"] = json!("interrupted");
-                                }
-                            }
-                            if exhausted {
-                                pending_tool_batch = None;
-                            }
-                        }
-                        BatchStepConsume::Overflow => {
-                            pending_tool_batch = None;
-                        }
-                        BatchStepConsume::DuplicateOrStale => {}
-                    }
-                }
+                self.handle_generic_step(&entry, step_index, source);
+                true
             }
             _ if source == "USER" => {
-                pending_tool_batch = None;
-                let user_text = extract_user_request_text(entry["content"].as_str().unwrap_or(""));
-                if !user_text.is_empty() {
-                    let mut user_item = json!({
-                        "type": "userMessage",
-                        "id": format!("agy-local-user-{step_index}"),
-                        "content": [{ "type": "text", "text": user_text }],
-                    });
-                    if ts_ms > 0 {
-                        user_item["sentAtMs"] = json!(ts_ms);
-                    }
-                    turns.push(json!({
-                        "id": format!("agy-local-turn-{step_index}"),
-                        "status": if is_canceled_step_status(entry_status) { "interrupted" } else { "completed" },
-                        "createdAt": ts_ms,
-                        "completedAt": ts_ms,
-                        "turnStartedAtMs": ts_ms,
-                        "turnCompletedAtMs": ts_ms,
-                        "_nativeRequestTimestamps": true,
-                        "items": [user_item],
-                    }));
-                }
+                self.handle_fallback_user_source(&entry, step_index, ts_ms, entry_status);
+                true
             }
-            _ => {}
+            _ => true,
+        };
+        if observe_subagent {
+            // 在当前步骤的轮次项落位后再观察子智能体生命周期，使 invoke_subagent 能在 GENERIC 回执或回信到达时就地升级。
+            self.subagent_observer
+                .observe(self.native_id, &entry, ts_ms, &mut self.turns);
         }
-        // 在当前步骤的轮次项落位后再观察子智能体生命周期，使 invoke_subagent 能在 GENERIC 回执或回信到达时就地升级。
-        subagent_observer.observe(native_id, &entry, ts_ms, &mut turns);
     }
 
-    let mut groups: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
-    for (owner, usage) in usage_calls.values() {
-        groups.entry(*owner).or_default().push(usage.clone());
-    }
-    for (index, turn) in turns.iter_mut().enumerate() {
-        if let Some(usages) = groups.get(&index) {
-            turn["_acpUsage"] = crate::antigravity::transcript_metrics::combine(usages);
-        } else if usage_complete {
-            turn["_agyNoModelUsage"] = json!(true);
+    fn handle_subagent_system_message(&mut self, entry: &Value, step_index: u64, ts_ms: u64) {
+        self.pending_tool_batch = None;
+        // 子智能体详情视图：将所属父会话通过原生 SYSTEM_MESSAGE 派发的任务与续发指令投影为用户轮次。
+        let allow_truncated = crate::antigravity::subagents::entry_content_truncated(entry);
+        if let Some((env_ts, sender, body)) =
+            crate::antigravity::subagents::parse_system_message_envelope(
+                entry["content"].as_str().unwrap_or(""),
+                allow_truncated,
+            )
+            && Some(sender.as_str()) == self.subagent_parent_native_id
+            && !body.trim().is_empty()
+        {
+            let effective_ts = if ts_ms > 0 { ts_ms } else { env_ts };
+            let mut user_item = json!({
+                "type": "userMessage",
+                "id": format!("agy-local-user-{step_index}"),
+                "content": [{ "type": "text", "text": body }],
+            });
+            if effective_ts > 0 {
+                user_item["sentAtMs"] = json!(effective_ts);
+            }
+            self.turns.push(json!({
+                "id": format!("agy-local-turn-{step_index}"),
+                "status": "completed",
+                "createdAt": effective_ts,
+                "completedAt": effective_ts,
+                "turnStartedAtMs": effective_ts,
+                "turnCompletedAtMs": effective_ts,
+                "_nativeRequestTimestamps": true,
+                "items": [user_item],
+            }));
         }
-        if !usage_complete {
-            turn["_agyUsageIncomplete"] = json!(true);
-        }
     }
-    let all = crate::antigravity::transcript_metrics::combine(
-        &usage_calls
-            .values()
-            .map(|(_, u)| u.clone())
-            .collect::<Vec<_>>(),
-    );
-    let latest_checkpoint_step = checkpoints
-        .iter()
-        .map(|cp| cp.step)
-        .chain(latest_checkpoint_step)
-        .max();
-    let mut last_token_usage = Value::Null;
-    // 对齐 transcript_metrics.rs：若检查点晚于末次 PLANNER_RESPONSE，则不把压缩前的上下文占用写回上下文环。
-    if let Some((last_step, (_, last))) = usage_calls.iter().next_back()
-        && latest_checkpoint_step.is_none_or(|cp_step| *last_step >= cp_step)
-        && let Some(total) = crate::antigravity::transcript_metrics::total(last).filter(|n| *n > 0)
-    {
-        last_token_usage = json!({
-            "last":{"totalTokens":total,"inputTokens":last["inputTokens"],
-                "uncachedInputTokens":last["uncachedInputTokens"],"cachedInputTokens":last["cachedReadTokens"],
-                "outputTokens":last["outputTokens"],"reasoningOutputTokens":last["thoughtTokens"]},
-            "total":{"totalTokens":if usage_complete { all["totalTokens"].clone() } else { Value::Null },
-                "inputTokens":all["inputTokens"],"cachedInputTokens":all["cachedReadTokens"],
-                "outputTokens":all["outputTokens"],"reasoningOutputTokens":all["thoughtTokens"]},
+
+    fn handle_user_input(
+        &mut self,
+        entry: &Value,
+        step_index: u64,
+        ts_ms: u64,
+        entry_status: &str,
+    ) -> bool {
+        self.pending_tool_batch = None;
+        let raw_content = entry["content"].as_str().unwrap_or("");
+        let user_text = extract_user_request_text(raw_content);
+        // 提取外部本地转录用户消息自带的 media 元数据（`.user_uploaded/<file>`），供编辑重发时安全保留或 Fail-Closed 拦截静默丢图。
+        let marker = format!("/brain/{}/.user_uploaded/", self.native_id);
+        let external_media: Vec<Value> = entry["media"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                let mime = item["mime_type"].as_str().unwrap_or("").trim();
+                let uri = item["uri"].as_str().unwrap_or("").replace('\\', "/");
+                let file_name = uri
+                    .split_once(&marker)
+                    .map(|(_, rest)| rest.trim())
+                    .filter(|rest| {
+                        !rest.is_empty()
+                            && !rest.contains('/')
+                            && !rest.contains('\\')
+                            && !matches!(*rest, "." | "..")
+                    })
+                    .unwrap_or("");
+                json!({
+                    "mimeType": mime,
+                    "fileName": file_name,
+                })
+            })
+            .collect();
+        // 原生 /compact 会记录一条仅含 `/compact` 的 USER_INPUT 与紧随的 CHECKPOINT；
+        // 重读本地轨迹时不将控制命令伪装成普通用户消息泡。
+        if (user_text.is_empty() && external_media.is_empty()) || user_text.trim() == "/compact" {
+            return false;
+        }
+        let mut content = Vec::new();
+        if !user_text.is_empty() {
+            content.push(json!({ "type": "text", "text": user_text }));
+        }
+        let mut user_item = json!({
+            "type": "userMessage",
+            "id": format!("agy-local-user-{step_index}"),
+            "content": content,
         });
-    }
-    if let Some(window) = known_antigravity_context_window(&last_model) {
-        if !last_token_usage.is_object() {
-            last_token_usage = json!({});
+        if crate::antigravity::subagents::entry_content_truncated(entry) {
+            user_item["_agyContentTruncated"] = json!(true);
         }
-        last_token_usage["modelContextWindow"] = json!(window);
-        last_token_usage["modelContextWindowSource"] =
-            json!({"kind":"model-default","key":last_model});
+        if !external_media.is_empty() {
+            user_item["_agyExternalMedia"] = json!(external_media);
+        }
+        if ts_ms > 0 {
+            user_item["sentAtMs"] = json!(ts_ms);
+        }
+        let initial_turn_status = if is_canceled_step_status(entry_status) {
+            "interrupted"
+        } else {
+            "completed"
+        };
+        let mut turn = json!({
+            "id": format!("agy-local-turn-{step_index}"),
+            "status": initial_turn_status,
+            "createdAt": ts_ms,
+            "completedAt": ts_ms,
+            "turnStartedAtMs": ts_ms,
+            "turnCompletedAtMs": ts_ms,
+            "_nativeRequestTimestamps": true,
+            "items": [user_item],
+        });
+        if let Some(real_step) = entry["step_index"].as_u64() {
+            turn["_agyForkMessageId"] = json!(format!("step-{real_step}"));
+        }
+        self.turns.push(turn);
+        true
     }
-    notices.project_waits(&mut turns);
-    LocalTranscript {
-        turns,
-        background_tasks: notices.tasks,
-        checkpoints,
-        subagent_spawns: subagent_observer.into_spawn_candidates(),
-        model: last_model,
-        effort: last_effort,
-        token_usage: last_token_usage,
-        mtime_ms: 0,
-        file_len: 0,
-        rewound_turns: Vec::new(),
+
+    fn handle_checkpoint(
+        &mut self,
+        entry: &Value,
+        step_index: u64,
+        ts_ms: u64,
+        boundary: Option<crate::antigravity::checkpoints::Boundary>,
+    ) -> bool {
+        self.pending_tool_batch = None;
+        // 无论自动压缩还是手动 /compact，仅当原生 CHECKPOINT 确认为 DONE 且具备明确 step_index 时
+        // 推进 latest_checkpoint_step（与 checkpoints.rs / transcript_metrics.rs 严格对齐），
+        // 避免失败/取消的压缩或缺失 step_index 的行（回退物理行号）误清空有效上下文环。
+        if entry["status"].as_str() == Some("DONE")
+            && let Some(cp_step) = entry["step_index"].as_u64()
+        {
+            self.latest_checkpoint_step =
+                Some(self.latest_checkpoint_step.unwrap_or(0).max(cp_step));
+        }
+        let Some(boundary) = boundary else {
+            return false;
+        };
+        if let crate::antigravity::checkpoints::Boundary::Automatic(cp) = boundary {
+            // 用户要求在发生处看见自动压缩：已有轮次时插在前后内容之间，不另起一轮或挪到最终回复后。
+            if self.turns.is_empty() {
+                // 无用户气泡的原生系统会话，首个可见事件也按实际步骤显示。
+                self.turns.push(json!({"id":format!("agy-local-turn-{step_index}"),"status":"completed",
+                    "createdAt":ts_ms,"turnStartedAtMs":ts_ms,"_nativeRequestTimestamps":true,"items":[]}));
+            }
+            if let Some(items) = self
+                .turns
+                .last_mut()
+                .and_then(|t| t["items"].as_array_mut())
+            {
+                items.push(cp.item());
+            }
+            self.checkpoints.push(cp);
+            return false;
+        }
+        let summary_input = entry["input_tokens"]
+            .as_u64()
+            .zip(entry["cache_read_tokens"].as_u64())
+            .and_then(|(a, b)| a.checked_add(b));
+        let item_id = format!("agy-local-compact-{step_index}");
+        let mut item = json!({
+            "id": item_id,
+            "type": "contextCompaction",
+            "backend": "antigravity",
+            "status": "completed",
+            "completed": true,
+            "source": "manual",
+            "recordedAtMs": (ts_ms > 0).then_some(ts_ms),
+            "remoteInlineEvent": true,
+            "remoteCompactionLifecycle": true,
+        });
+        // 手动和自动同一口径：检查点是摘要调用用量，一个落盘时间也不是两个计时端点。
+        if let Some(input) = summary_input {
+            item["summaryInputTokens"] = json!(input);
+        }
+        if let Some(output) = entry["output_tokens"].as_u64() {
+            item["summaryOutputTokens"] = json!(output);
+        }
+        if let Some(model_raw) = entry["model"]
+            .as_str()
+            .and_then(crate::compaction_facts::model)
+        {
+            crate::compaction_facts::set_model(
+                &mut item,
+                Some(&split_model_effort(model_raw).0),
+                "native",
+            );
+        }
+        if let Some(ms) = entry["duration_ms"].as_u64() {
+            item["durationMs"] = json!(ms);
+            item["compactionDurationSource"] = json!("native");
+        }
+        self.turns.push(json!({
+            "id": format!("agy-local-compact-turn-{step_index}"),
+            "status": "completed",
+            "createdAt": ts_ms,
+            "completedAt": ts_ms,
+            "turnStartedAtMs": ts_ms,
+            "turnCompletedAtMs": ts_ms,
+            "_nativeRequestTimestamps": true,
+            "items": [item],
+        }));
+        true
+    }
+
+    fn handle_planner_response(
+        &mut self,
+        entry: &Value,
+        step_index: u64,
+        ts_ms: u64,
+        entry_status: &str,
+    ) {
+        self.pending_tool_batch = None;
+        let planner_canceled = is_canceled_step_status(entry_status);
+        if let Some(model_raw) = entry["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (base, effort) = split_model_effort(model_raw);
+            self.last_model = base;
+            if !effort.is_empty() {
+                self.last_effort = effort;
+            }
+        }
+        let call_usage = crate::antigravity::transcript_metrics::planner_usage(entry);
+
+        let thinking = entry["thinking"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let content = entry["content"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tool_calls = entry["tool_calls"]
+            .as_array()
+            .filter(|calls| !calls.is_empty());
+
+        if self.turns.is_empty() {
+            self.turns.push(json!({
+                "id": format!("agy-local-turn-{step_index}"),
+                "status": if planner_canceled { "interrupted" } else { "completed" },
+                "createdAt": ts_ms,
+                "completedAt": ts_ms,
+                "turnStartedAtMs": ts_ms,
+                "turnCompletedAtMs": ts_ms,
+                "_nativeRequestTimestamps": true,
+                "items": [],
+            }));
+        }
+        let turn_idx = self.turns.len() - 1;
+        if let Some(step) = entry["step_index"].as_u64() {
+            let owner = self
+                .usage_calls
+                .get(&step)
+                .map_or(turn_idx, |(owner, _)| *owner);
+            self.usage_calls.insert(step, (owner, call_usage));
+        } else {
+            // 物理行号可以作为展示 ID，但不能冒充原生调用身份参与累计。
+            self.usage_complete = false;
+        }
+        let Some(turn) = self.turns.last_mut() else {
+            return;
+        };
+        // agy 1.5.28+ 按轮次 `session/fork` 使用 `step-<step_index>` 定位轮次终点，
+        // 仅写入真实原生 `step_index`（绝不拿物理行号伪造）。
+        if let Some(real_step) = entry["step_index"].as_u64() {
+            turn["_agyForkMessageId"] = json!(format!("step-{real_step}"));
+        }
+        // agy 1.5.22 起被取消/中断的 PLANNER_RESPONSE 会直接写入转录；
+        // 还原为 `interrupted`，若后续同轮出现正常 `DONE` 的 PLANNER_RESPONSE 再恢复为 `completed`。
+        if planner_canceled {
+            turn["status"] = json!("interrupted");
+        } else if entry_status.is_empty() || entry_status == "DONE" {
+            turn["status"] = json!("completed");
+        }
+        if ts_ms > 0 {
+            // PLANNER_RESPONSE.created_at 是请求开始时间，不能倒推首 Token 或实际完成时间。
+            turn["completedAt"] = json!(ts_ms);
+            turn["turnCompletedAtMs"] = json!(ts_ms);
+        }
+        let item_status = if planner_canceled {
+            "interrupted"
+        } else {
+            "completed"
+        };
+        let mut latest_plan: Option<Vec<Value>> = None;
+        if let Some(items) = turn["items"].as_array_mut() {
+            if let Some(thought) = thinking {
+                items.push(json!({
+                    "id": format!("agy-local-thought-{step_index}"),
+                    "type": "reasoning",
+                    "summary": [],
+                    "content": [thought],
+                    "status": item_status,
+                }));
+            }
+            if let Some(calls) = tool_calls {
+                let tool_calls_truncated = entry["truncated_fields"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|field| field == "tool_calls"));
+                // 单个 PLANNER_RESPONSE 可能同批发起多个工具调用（如 [update_steps, ask_question]），
+                // 按原始顺序记录全部槽位，供后续 GENERIC 回填问答或标记被取消的工具。
+                let mut batch_slots: Vec<Option<(usize, usize, bool)>> =
+                    Vec::with_capacity(calls.len());
+                for (idx, call) in calls.iter().enumerate() {
+                    if !tool_calls_truncated
+                        && call["name"].as_str().map(str::trim) == Some("update_steps")
+                        && let Some(steps) = call["args"]["steps"].as_array()
+                    {
+                        latest_plan = Some(crate::antigravity::projection::normalize_plan_entries(
+                            steps,
+                        ));
+                    }
+                    let mut slot = None;
+                    if let Some(item) = project_local_tool_call(
+                        step_index,
+                        idx,
+                        call,
+                        tool_calls_truncated,
+                        item_status,
+                    ) {
+                        let is_untruncated_ask = !tool_calls_truncated
+                            && item["type"] == "dynamicToolCall"
+                            && item["tool"] == "ask_question";
+                        items.push(item);
+                        slot = Some((turn_idx, items.len() - 1, is_untruncated_ask));
+                    }
+                    batch_slots.push(slot);
+                }
+                if batch_slots.iter().any(Option::is_some) {
+                    self.pending_tool_batch = TranscriptToolBatch::new(step_index, batch_slots);
+                }
+            }
+        }
+        if let Some(reply) = content {
+            append_planner_reply(turn, step_index, ts_ms, item_status, reply);
+        }
+        if let Some(plan) = latest_plan {
+            turn["plan"] = json!(plan);
+        }
+    }
+
+    fn handle_error_message(&mut self, entry: &Value, step_index: u64, ts_ms: u64) -> bool {
+        self.pending_tool_batch = None;
+        // 用户要求历史错误也逐字保留；原生实际将错误写在 error 字段，部分记录使用 content。
+        // ERROR_MESSAGE.status=DONE 只说明该记录完成，后面仍可能重试成功，不能据此设置 turn.error / failed。
+        let mut texts = Vec::new();
+        for text in [
+            entry["error"].as_str(),
+            entry["error"]["message"].as_str(),
+            entry["content"].as_str(),
+            entry["error"]["details"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !text.is_empty() && !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+        if texts.is_empty() {
+            return false;
+        }
+        if self.turns.is_empty() {
+            self.turns.push(json!({
+                "id": format!("agy-local-turn-{step_index}"),
+                "status": "completed",
+                "_nativeRequestTimestamps": true,
+                "items": [],
+            }));
+        }
+        let mut item = json!({
+            "id": format!("agy-local-error-{step_index}"),
+            "type": "error",
+            "source": "antigravity",
+            "message": texts[0],
+            "nativeMessage": texts[0],
+        });
+        if texts.len() > 1 {
+            item["nativeDetails"] = json!(&texts[1..]);
+        }
+        if ts_ms > 0 {
+            item["recordedAtMs"] = json!(ts_ms);
+        }
+        if let Some(items) = self
+            .turns
+            .last_mut()
+            .and_then(|t| t["items"].as_array_mut())
+        {
+            if let Some(existing) = items.iter_mut().find(|known| known["id"] == item["id"]) {
+                *existing = item;
+            } else {
+                items.push(item);
+            }
+        }
+        true
+    }
+
+    fn handle_generic_step(&mut self, entry: &Value, step_index: u64, source: &str) {
+        // 紧随 PLANNER_RESPONSE 工具批次后的 GENERIC 记录通过共享 TranscriptToolBatch 按槽位游标一一对应：
+        // - 未截断 DONE 命中 ask_question 时回写 questionAnswers；
+        // - agy 1.5.22+ 被取消/中断的 GENERIC 记录将对应工具与当前轮次标为 `interrupted`（同轮后续若再产出正常回复会恢复为 `completed`）；
+        // - 后台 run_command 的 RUNNING 记录推进游标但不改写条目状态，并行交错 RUNNING->终态互不覆盖。
+        let status = entry["status"].as_str().unwrap_or("");
+        if let Some(batch) = self.pending_tool_batch.as_mut()
+            && let Some((outcome, batch_status)) = batch.consume_generic(step_index, source, status)
+        {
+            match outcome {
+                BatchStepConsume::Matched {
+                    slot: &slot,
+                    exhausted,
+                } => {
+                    if let Some((turn_idx, item_idx, is_untruncated_ask)) = slot {
+                        if batch_status == GenericBatchStatus::Done
+                            && is_untruncated_ask
+                            && !crate::antigravity::subagents::entry_content_truncated(entry)
+                            && let Some(content) = entry["content"].as_str()
+                            && let Some(item) = self
+                                .turns
+                                .get_mut(turn_idx)
+                                .and_then(|t| t["items"].as_array_mut())
+                                .and_then(|items| items.get_mut(item_idx))
+                            && let Some(answers) =
+                                crate::antigravity::elicitation::parse_ask_question_answers(
+                                    &item["arguments"],
+                                    content,
+                                )
+                        {
+                            item["questionAnswers"] = json!(answers);
+                        } else if batch_status == GenericBatchStatus::Canceled
+                            && let Some(turn) = self.turns.get_mut(turn_idx)
+                        {
+                            if let Some(item) = turn["items"]
+                                .as_array_mut()
+                                .and_then(|items| items.get_mut(item_idx))
+                                && item["type"] != "collabAgentToolCall"
+                            {
+                                item["status"] = json!("interrupted");
+                            }
+                            turn["status"] = json!("interrupted");
+                        }
+                    }
+                    if exhausted {
+                        self.pending_tool_batch = None;
+                    }
+                }
+                BatchStepConsume::Overflow => {
+                    self.pending_tool_batch = None;
+                }
+                BatchStepConsume::DuplicateOrStale => {}
+            }
+        }
+    }
+
+    fn handle_fallback_user_source(
+        &mut self,
+        entry: &Value,
+        step_index: u64,
+        ts_ms: u64,
+        entry_status: &str,
+    ) {
+        self.pending_tool_batch = None;
+        let user_text = extract_user_request_text(entry["content"].as_str().unwrap_or(""));
+        if !user_text.is_empty() {
+            let mut user_item = json!({
+                "type": "userMessage",
+                "id": format!("agy-local-user-{step_index}"),
+                "content": [{ "type": "text", "text": user_text }],
+            });
+            if ts_ms > 0 {
+                user_item["sentAtMs"] = json!(ts_ms);
+            }
+            self.turns.push(json!({
+                "id": format!("agy-local-turn-{step_index}"),
+                "status": if is_canceled_step_status(entry_status) { "interrupted" } else { "completed" },
+                "createdAt": ts_ms,
+                "completedAt": ts_ms,
+                "turnStartedAtMs": ts_ms,
+                "turnCompletedAtMs": ts_ms,
+                "_nativeRequestTimestamps": true,
+                "items": [user_item],
+            }));
+        }
+    }
+
+    /// 汇总各轮次与全局 Token 用量、上下文窗口兜底与后台任务等待状态，输出 `LocalTranscript`。
+    fn finish(mut self) -> LocalTranscript {
+        let mut groups: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
+        for (owner, usage) in self.usage_calls.values() {
+            groups.entry(*owner).or_default().push(usage.clone());
+        }
+        for (index, turn) in self.turns.iter_mut().enumerate() {
+            if let Some(usages) = groups.get(&index) {
+                turn["_acpUsage"] = crate::antigravity::transcript_metrics::combine(usages);
+            } else if self.usage_complete {
+                turn["_agyNoModelUsage"] = json!(true);
+            }
+            if !self.usage_complete {
+                turn["_agyUsageIncomplete"] = json!(true);
+            }
+        }
+        let all = crate::antigravity::transcript_metrics::combine(
+            &self
+                .usage_calls
+                .values()
+                .map(|(_, u)| u.clone())
+                .collect::<Vec<_>>(),
+        );
+        let latest_checkpoint_step = self
+            .checkpoints
+            .iter()
+            .map(|cp| cp.step)
+            .chain(self.latest_checkpoint_step)
+            .max();
+        let mut last_token_usage = Value::Null;
+        // 对齐 transcript_metrics.rs：若检查点晚于末次 PLANNER_RESPONSE，则不把压缩前的上下文占用写回上下文环。
+        if let Some((last_step, (_, last))) = self.usage_calls.iter().next_back()
+            && latest_checkpoint_step.is_none_or(|cp_step| *last_step >= cp_step)
+            && let Some(total) =
+                crate::antigravity::transcript_metrics::total(last).filter(|n| *n > 0)
+        {
+            last_token_usage = json!({
+                "last":{"totalTokens":total,"inputTokens":last["inputTokens"],
+                    "uncachedInputTokens":last["uncachedInputTokens"],"cachedInputTokens":last["cachedReadTokens"],
+                    "outputTokens":last["outputTokens"],"reasoningOutputTokens":last["thoughtTokens"]},
+                "total":{"totalTokens":if self.usage_complete { all["totalTokens"].clone() } else { Value::Null },
+                    "inputTokens":all["inputTokens"],"cachedInputTokens":all["cachedReadTokens"],
+                    "outputTokens":all["outputTokens"],"reasoningOutputTokens":all["thoughtTokens"]},
+            });
+        }
+        if let Some(window) = known_antigravity_context_window(&self.last_model) {
+            if !last_token_usage.is_object() {
+                last_token_usage = json!({});
+            }
+            last_token_usage["modelContextWindow"] = json!(window);
+            last_token_usage["modelContextWindowSource"] =
+                json!({"kind":"model-default","key":self.last_model});
+        }
+        self.notices.project_waits(&mut self.turns);
+        LocalTranscript {
+            turns: self.turns,
+            background_tasks: self.notices.tasks,
+            checkpoints: self.checkpoints,
+            subagent_spawns: self.subagent_observer.into_spawn_candidates(),
+            model: self.last_model,
+            effort: self.last_effort,
+            token_usage: last_token_usage,
+            mtime_ms: 0,
+            file_len: 0,
+            rewound_turns: Vec::new(),
+        }
+    }
+}
+
+/// 追加 PLANNER_RESPONSE 文本回复，并剥离原生 `/goal` 哨兵生成 `goalCompleted` 事件项。
+fn append_planner_reply(
+    turn: &mut Value,
+    step_index: u64,
+    ts_ms: u64,
+    item_status: &str,
+    reply: &str,
+) {
+    // 用户要求 Antigravity 助手回复与 Codex/Claude 一致展示真实时间：
+    // 仅将原生 PLANNER_RESPONSE.created_at 写入 sentAtMs，绝不写入 startedAtMs/completedAtMs，
+    // 以免 compute_session_metrics 把历史请求开始时间误算作首 Token 延迟或生成耗时。
+    // 同时剥离原生 `/goal` 的 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 哨兵并生成 `goalCompleted` 事件项。
+    let (cleaned_reply, goal_outcome) =
+        crate::antigravity::turn_sync::strip_goal_sentinel_markers(reply);
+    if !cleaned_reply.trim().is_empty()
+        && let Some(items) = turn["items"].as_array_mut()
+    {
+        let mut msg = json!({
+            "id": format!("agy-local-msg-{step_index}"),
+            "type": "agentMessage",
+            "text": cleaned_reply,
+            "status": item_status,
+        });
+        if ts_ms > 0 {
+            msg["sentAtMs"] = json!(ts_ms);
+        }
+        items.push(msg);
+    }
+    if let Some(outcome) = goal_outcome
+        && !turn["items"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|item| item["type"] == "goalCompleted"))
+    {
+        let started_at_ms = turn["turnStartedAtMs"].as_u64().filter(|&v| v > 0);
+        let duration_ms = started_at_ms
+            .filter(|_| ts_ms > 0)
+            .map(|start| ts_ms.saturating_sub(start))
+            .filter(|&ms| ms > 0);
+        let objective = crate::antigravity::turn_sync::extract_goal_objective_from_turn(turn);
+        let event = crate::antigravity::turn_sync::build_goal_completed_item(
+            format!("agy-local-goal-{step_index}"),
+            outcome,
+            objective.as_deref(),
+            (ts_ms > 0).then_some(ts_ms),
+            duration_ms,
+            "calculated",
+        );
+        if let Some(items) = turn["items"].as_array_mut() {
+            items.push(event);
+        }
     }
 }
 

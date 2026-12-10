@@ -938,84 +938,8 @@ impl NativeSession {
                 .and_then(Value::as_str)
                 == Some("goal_status")
         {
-            let Some(att) = attachment else { return };
-            let Some(condition) = att
-                .get("condition")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            else {
-                return;
-            };
-            let Some(met) = att.get("met").and_then(Value::as_bool) else {
-                return;
-            };
-            self.goal_revision = row_uuid.to_owned();
-            let sentinel = att.get("sentinel") == Some(&Value::Bool(true));
-            if sentinel {
-                if !met {
-                    self.goal_notice.clear();
-                    let mut g = Map::new();
-                    g.insert("objective".to_owned(), json!(condition));
-                    g.insert("status".to_owned(), json!("active"));
-                    g.insert("createdAt".to_owned(), json!(at / 1000));
-                    g.insert("updatedAt".to_owned(), json!(at / 1000));
-                    g.insert("nativeId".to_owned(), json!(row_uuid));
-                    g.insert("source".to_owned(), json!("claude"));
-                    self.goal = Some(g);
-                } else if self
-                    .goal
-                    .as_ref()
-                    .is_none_or(|g| g.get("status").and_then(Value::as_str) != Some("completed"))
-                {
-                    self.goal = None;
-                    self.goal_notice.clear();
-                }
-            } else if let Some(g) = self.goal.as_mut()
-                && g.get("objective").and_then(Value::as_str) == Some(condition)
-            {
-                g.insert(
-                    "status".to_owned(),
-                    json!(if met { "completed" } else { "active" }),
-                );
-                if met {
-                    self.goal_notice.clear();
-                }
-                g.insert("updatedAt".to_owned(), json!(at / 1000));
-                if let Some(reason) = att.get("reason").and_then(Value::as_str) {
-                    g.insert("reason".to_owned(), json!(truncate_chars(reason, 4000)));
-                }
-                for (source, target) in [
-                    ("tokens", "tokensUsed"),
-                    ("iterations", "iterations"),
-                    ("durationMs", "timeUsedSeconds"),
-                ] {
-                    if let Some(val) = valid_safe_int(att.get(source)) {
-                        if source == "durationMs" {
-                            g.insert(target.to_owned(), json!(val as f64 / 1000.0));
-                        } else {
-                            g.insert(target.to_owned(), json!(val));
-                        }
-                    }
-                }
-            }
-            for cmd in &mut self.native_commands {
-                let Some(obj) = cmd.as_object_mut() else {
-                    continue;
-                };
-                if obj.get("name").and_then(Value::as_str) == Some("goal")
-                    && matches!(
-                        obj.get("state").and_then(Value::as_str),
-                        Some("pending" | "unknown")
-                    )
-                    && at >= obj.get("issuedAt").and_then(Value::as_i64).unwrap_or(0)
-                    && obj.get("baseline").and_then(Value::as_str) != Some(row_uuid)
-                {
-                    let arg = obj.get("argument").and_then(Value::as_str).unwrap_or("");
-                    if (arg == condition && !met) || (arg == "clear" && met && sentinel) {
-                        obj.insert("state".to_owned(), json!("completed"));
-                        obj.insert("nativeId".to_owned(), json!(row_uuid));
-                    }
-                }
+            if let Some(att) = attachment {
+                self.observe_goal_status_attachment(att, row_uuid, at);
             }
         } else if kind == Some("system")
             && row.get("subtype").and_then(Value::as_str) == Some("informational")
@@ -1031,135 +955,224 @@ impl NativeSession {
         } else if kind == Some("system")
             && row.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
         {
-            let metadata = row
-                .get("compactMetadata")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let automatic = matches!(
-                metadata.get("trigger").and_then(Value::as_str),
-                Some("auto" | "automatic")
+            self.observe_compact_boundary(row, row_uuid, at);
+        }
+    }
+
+    fn observe_goal_status_attachment(
+        &mut self,
+        att: &Map<String, Value>,
+        row_uuid: &str,
+        at: i64,
+    ) {
+        let Some(condition) = att
+            .get("condition")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let Some(met) = att.get("met").and_then(Value::as_bool) else {
+            return;
+        };
+        self.goal_revision = row_uuid.to_owned();
+        let sentinel = att.get("sentinel") == Some(&Value::Bool(true));
+        if sentinel {
+            if !met {
+                self.goal_notice.clear();
+                let mut g = Map::new();
+                g.insert("objective".to_owned(), json!(condition));
+                g.insert("status".to_owned(), json!("active"));
+                g.insert("createdAt".to_owned(), json!(at / 1000));
+                g.insert("updatedAt".to_owned(), json!(at / 1000));
+                g.insert("nativeId".to_owned(), json!(row_uuid));
+                g.insert("source".to_owned(), json!("claude"));
+                self.goal = Some(g);
+            } else if self
+                .goal
+                .as_ref()
+                .is_none_or(|g| g.get("status").and_then(Value::as_str) != Some("completed"))
+            {
+                self.goal = None;
+                self.goal_notice.clear();
+            }
+        } else if let Some(g) = self.goal.as_mut()
+            && g.get("objective").and_then(Value::as_str) == Some(condition)
+        {
+            g.insert(
+                "status".to_owned(),
+                json!(if met { "completed" } else { "active" }),
             );
-            let active_cmd = self
-                .native_commands
-                .iter()
-                .find(|c| {
-                    c.get("name").and_then(Value::as_str) == Some("compact")
-                        && matches!(
-                            c.get("state").and_then(Value::as_str),
-                            Some("pending" | "running" | "stopping" | "unknown")
-                        )
-                })
-                .cloned();
-            let current_ev = self
-                .compaction_events
-                .get(&self.compaction_event_id)
-                .cloned();
-            let stale = if let Some(ref active) = active_cmd {
-                automatic
-                    || at < active.get("issuedAt").and_then(Value::as_i64).unwrap_or(0)
-                    || active.get("baseline").and_then(Value::as_str) == Some(row_uuid)
-            } else if let Some(ref cur) = current_ev
-                && matches!(
-                    cur.get("status").and_then(Value::as_str),
-                    Some("inProgress" | "unknown")
-                )
-            {
-                at < cur.get("startedAtMs").and_then(Value::as_i64).unwrap_or(0)
-            } else {
-                false
-            };
-
-            let known_id = self
-                .compaction_events
-                .values()
-                .find(|ev| ev.get("nativeId").and_then(Value::as_str) == Some(row_uuid))
-                .and_then(|ev| ev.get("id").and_then(Value::as_str))
-                .map(str::to_owned);
-            let identity = if let Some(id) = known_id {
-                id
-            } else if let Some(ref active) = active_cmd
-                && !stale
-                && let Some(id) = active.get("id").and_then(Value::as_str)
-            {
-                id.to_owned()
-            } else if let Some(ref cur) = current_ev
-                && !stale
-                && matches!(
-                    cur.get("status").and_then(Value::as_str),
-                    Some("inProgress" | "unknown")
-                )
-                && let Some(id) = cur.get("id").and_then(Value::as_str)
-            {
-                id.to_owned()
-            } else {
-                row_uuid.to_owned()
-            };
-
-            let mut fields = Map::new();
-            for key in ["preTokens", "postTokens", "durationMs"] {
-                if let Some(val) = valid_safe_int(metadata.get(key)) {
-                    fields.insert(key.to_owned(), json!(val));
+            if met {
+                self.goal_notice.clear();
+            }
+            g.insert("updatedAt".to_owned(), json!(at / 1000));
+            if let Some(reason) = att.get("reason").and_then(Value::as_str) {
+                g.insert("reason".to_owned(), json!(truncate_chars(reason, 4000)));
+            }
+            for (source, target) in [
+                ("tokens", "tokensUsed"),
+                ("iterations", "iterations"),
+                ("durationMs", "timeUsedSeconds"),
+            ] {
+                if let Some(val) = valid_safe_int(att.get(source)) {
+                    if source == "durationMs" {
+                        g.insert(target.to_owned(), json!(val as f64 / 1000.0));
+                    } else {
+                        g.insert(target.to_owned(), json!(val));
+                    }
                 }
             }
-            let explicit_model = ["compactionModel", "model"].iter().find_map(|k| {
-                metadata
-                    .get(*k)
-                    .and_then(Value::as_str)
-                    .and_then(valid_compaction_model_name)
-            });
-            if let Some(m) = explicit_model {
-                fields.insert("compactionModel".to_owned(), Value::String(m));
-                fields.insert("compactionModelSource".to_owned(), json!("native"));
-            } else if let Some((ev_at, Some(ref ev_model), Some(ref ev_uuid))) =
-                self.compact_history_model
-                && ev_at > 0
-                && ev_at <= at
-                && (row.get("parentUuid").and_then(Value::as_str) == Some(ev_uuid.as_str())
-                    || row.get("logicalParentUuid").and_then(Value::as_str)
-                        == Some(ev_uuid.as_str()))
+        }
+        for cmd in &mut self.native_commands {
+            let Some(obj) = cmd.as_object_mut() else {
+                continue;
+            };
+            if obj.get("name").and_then(Value::as_str) == Some("goal")
+                && matches!(
+                    obj.get("state").and_then(Value::as_str),
+                    Some("pending" | "unknown")
+                )
+                && at >= obj.get("issuedAt").and_then(Value::as_i64).unwrap_or(0)
+                && obj.get("baseline").and_then(Value::as_str) != Some(row_uuid)
             {
-                fields.insert(
-                    "compactionModel".to_owned(),
-                    Value::String(ev_model.clone()),
-                );
-                fields.insert("compactionModelSource".to_owned(), json!("inferred"));
-            }
-            self.compact_history_model = None;
-            if let Some(dur) = fields.get("durationMs").and_then(Value::as_i64) {
-                fields.insert("compactionDurationSource".to_owned(), json!("native"));
-                if at >= dur {
-                    fields.insert("startedAtMs".to_owned(), json!(at - dur));
-                }
-            }
-            fields.insert("nativeId".to_owned(), json!(row_uuid));
-            fields.insert(
-                "source".to_owned(),
-                json!(if automatic { "automatic" } else { "manual" }),
-            );
-            self.record_compaction_event(&identity, "completed", Some(at), true, fields);
-            if stale {
-                return;
-            }
-            self.compaction_event_id = identity;
-            self.compaction.clear();
-            self.compaction.insert("state".to_owned(), json!("idle"));
-            self.compaction.insert("itemId".to_owned(), json!(row_uuid));
-            for cmd in &mut self.native_commands {
-                let Some(obj) = cmd.as_object_mut() else {
-                    continue;
-                };
-                if obj.get("name").and_then(Value::as_str) == Some("compact")
-                    && matches!(
-                        obj.get("state").and_then(Value::as_str),
-                        Some("pending" | "running" | "stopping" | "unknown")
-                    )
-                    && at >= obj.get("issuedAt").and_then(Value::as_i64).unwrap_or(0)
-                    && obj.get("baseline").and_then(Value::as_str) != Some(row_uuid)
-                {
+                let arg = obj.get("argument").and_then(Value::as_str).unwrap_or("");
+                if (arg == condition && !met) || (arg == "clear" && met && sentinel) {
                     obj.insert("state".to_owned(), json!("completed"));
                     obj.insert("nativeId".to_owned(), json!(row_uuid));
                 }
+            }
+        }
+    }
+
+    fn observe_compact_boundary(&mut self, row: &Value, row_uuid: &str, at: i64) {
+        let metadata = row
+            .get("compactMetadata")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let automatic = matches!(
+            metadata.get("trigger").and_then(Value::as_str),
+            Some("auto" | "automatic")
+        );
+        let active_cmd = self
+            .native_commands
+            .iter()
+            .find(|c| {
+                c.get("name").and_then(Value::as_str) == Some("compact")
+                    && matches!(
+                        c.get("state").and_then(Value::as_str),
+                        Some("pending" | "running" | "stopping" | "unknown")
+                    )
+            })
+            .cloned();
+        let current_ev = self
+            .compaction_events
+            .get(&self.compaction_event_id)
+            .cloned();
+        let stale = if let Some(ref active) = active_cmd {
+            automatic
+                || at < active.get("issuedAt").and_then(Value::as_i64).unwrap_or(0)
+                || active.get("baseline").and_then(Value::as_str) == Some(row_uuid)
+        } else if let Some(ref cur) = current_ev
+            && matches!(
+                cur.get("status").and_then(Value::as_str),
+                Some("inProgress" | "unknown")
+            )
+        {
+            at < cur.get("startedAtMs").and_then(Value::as_i64).unwrap_or(0)
+        } else {
+            false
+        };
+
+        let known_id = self
+            .compaction_events
+            .values()
+            .find(|ev| ev.get("nativeId").and_then(Value::as_str) == Some(row_uuid))
+            .and_then(|ev| ev.get("id").and_then(Value::as_str))
+            .map(str::to_owned);
+        let identity = if let Some(id) = known_id {
+            id
+        } else if let Some(ref active) = active_cmd
+            && !stale
+            && let Some(id) = active.get("id").and_then(Value::as_str)
+        {
+            id.to_owned()
+        } else if let Some(ref cur) = current_ev
+            && !stale
+            && matches!(
+                cur.get("status").and_then(Value::as_str),
+                Some("inProgress" | "unknown")
+            )
+            && let Some(id) = cur.get("id").and_then(Value::as_str)
+        {
+            id.to_owned()
+        } else {
+            row_uuid.to_owned()
+        };
+
+        let mut fields = Map::new();
+        for key in ["preTokens", "postTokens", "durationMs"] {
+            if let Some(val) = valid_safe_int(metadata.get(key)) {
+                fields.insert(key.to_owned(), json!(val));
+            }
+        }
+        let explicit_model = ["compactionModel", "model"].iter().find_map(|k| {
+            metadata
+                .get(*k)
+                .and_then(Value::as_str)
+                .and_then(valid_compaction_model_name)
+        });
+        if let Some(m) = explicit_model {
+            fields.insert("compactionModel".to_owned(), Value::String(m));
+            fields.insert("compactionModelSource".to_owned(), json!("native"));
+        } else if let Some((ev_at, Some(ref ev_model), Some(ref ev_uuid))) =
+            self.compact_history_model
+            && ev_at > 0
+            && ev_at <= at
+            && (row.get("parentUuid").and_then(Value::as_str) == Some(ev_uuid.as_str())
+                || row.get("logicalParentUuid").and_then(Value::as_str) == Some(ev_uuid.as_str()))
+        {
+            fields.insert(
+                "compactionModel".to_owned(),
+                Value::String(ev_model.clone()),
+            );
+            fields.insert("compactionModelSource".to_owned(), json!("inferred"));
+        }
+        self.compact_history_model = None;
+        if let Some(dur) = fields.get("durationMs").and_then(Value::as_i64) {
+            fields.insert("compactionDurationSource".to_owned(), json!("native"));
+            if at >= dur {
+                fields.insert("startedAtMs".to_owned(), json!(at - dur));
+            }
+        }
+        fields.insert("nativeId".to_owned(), json!(row_uuid));
+        fields.insert(
+            "source".to_owned(),
+            json!(if automatic { "automatic" } else { "manual" }),
+        );
+        self.record_compaction_event(&identity, "completed", Some(at), true, fields);
+        if stale {
+            return;
+        }
+        self.compaction_event_id = identity;
+        self.compaction.clear();
+        self.compaction.insert("state".to_owned(), json!("idle"));
+        self.compaction.insert("itemId".to_owned(), json!(row_uuid));
+        for cmd in &mut self.native_commands {
+            let Some(obj) = cmd.as_object_mut() else {
+                continue;
+            };
+            if obj.get("name").and_then(Value::as_str) == Some("compact")
+                && matches!(
+                    obj.get("state").and_then(Value::as_str),
+                    Some("pending" | "running" | "stopping" | "unknown")
+                )
+                && at >= obj.get("issuedAt").and_then(Value::as_i64).unwrap_or(0)
+                && obj.get("baseline").and_then(Value::as_str) != Some(row_uuid)
+            {
+                obj.insert("state".to_owned(), json!("completed"));
+                obj.insert("nativeId".to_owned(), json!(row_uuid));
             }
         }
     }
@@ -1876,48 +1889,8 @@ impl NativeSession {
             || (self.log_mtime.is_some_and(|mt| mt != stat.mtime_ns)
                 && stat.size == self.log_offset);
         if replaced {
-            self.messages.clear();
-            self.all_messages.clear();
-            self.command_input_keys.clear();
-            self.log_offset = 0;
-            self.seen.clear();
-            self.row_links.clear();
-            self.row_links_order.clear();
-            self.reply_owners.clear();
-            self.compact_history_model = None;
-            self.history = NativeHistory::default();
-            self.scheduled_fires.clear();
-            self.retired_usage.clear();
+            self.reset_for_replaced_log();
             previous_offset = -1;
-            self.native_context.clear();
-            self.goal = None;
-            self.goal_revision.clear();
-            self.goal_notice.clear();
-            let active_compact = self.native_commands.iter().find(|c| {
-                c.get("name").and_then(Value::as_str) == Some("compact")
-                    && matches!(
-                        c.get("state").and_then(Value::as_str),
-                        Some("pending" | "running" | "stopping" | "unknown")
-                    )
-            });
-            self.compaction.clear();
-            if let Some(cmd) = active_compact {
-                let st = cmd.get("state").and_then(Value::as_str).unwrap_or("");
-                let mapped = if matches!(st, "pending" | "unknown") {
-                    st
-                } else if self.compaction_screen_active {
-                    "running"
-                } else {
-                    "unknown"
-                };
-                self.compaction.insert("state".to_owned(), json!(mapped));
-                if let Some(id) = cmd.get("id") {
-                    self.compaction.insert("itemId".to_owned(), id.clone());
-                }
-            } else {
-                self.compaction.insert("state".to_owned(), json!("idle"));
-            }
-            self.signature = None;
         }
         self.log_identity = Some(stat.identity);
         self.log_mtime = Some(stat.mtime_ns);
@@ -1926,488 +1899,7 @@ impl NativeSession {
             "{}/",
             normalized_path_key(&self.root.join("remote-attachments"))
         );
-
-        if let Ok(file) = open_shared_read(&log_path) {
-            let mut reader = BufReader::new(file);
-            if reader.seek(SeekFrom::Start(self.log_offset)).is_ok() {
-                let mut line_buf = Vec::new();
-                loop {
-                    line_buf.clear();
-                    let position = reader.stream_position().unwrap_or(self.log_offset);
-                    let Ok(read) = reader.read_until(b'\n', &mut line_buf) else {
-                        break;
-                    };
-                    if read == 0 {
-                        break;
-                    }
-                    if !line_buf.ends_with(b"\n") {
-                        self.log_offset = position;
-                        break;
-                    }
-                    self.log_offset = position + read as u64;
-                    let Ok(row) = serde_json::from_slice::<Value>(&line_buf) else {
-                        self.compact_history_model = None;
-                        continue;
-                    };
-                    if !row.is_object() {
-                        self.compact_history_model = None;
-                        continue;
-                    }
-                    self.history.observe(&row);
-                    if self.session_cwd.is_empty()
-                        && row.get("isSidechain") != Some(&Value::Bool(true))
-                        && let Some(cwd) = row.get("cwd").and_then(Value::as_str)
-                        && is_valid_local_cwd(cwd)
-                    {
-                        self.session_cwd = cwd.to_owned();
-                    }
-                    if row.get("isSidechain") != Some(&Value::Bool(true)) {
-                        self.observe_native_context(&row);
-                    }
-                    let Some(uuid) = row
-                        .get("uuid")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                    else {
-                        continue;
-                    };
-                    if row.get("isSidechain") == Some(&Value::Bool(true)) {
-                        continue;
-                    }
-                    if matches!(
-                        row.get("type").and_then(Value::as_str),
-                        Some("user" | "assistant")
-                    ) && !row.get("message").is_some_and(Value::is_object)
-                    {
-                        continue;
-                    }
-                    if self.seen.contains(&uuid) {
-                        continue;
-                    }
-                    let parent_uuid = row
-                        .get("parentUuid")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    if !self.row_links.contains_key(&uuid) {
-                        self.row_links_order.push_back(uuid.clone());
-                    }
-                    self.row_links.insert(uuid.clone(), parent_uuid.clone());
-                    let mut owner = parent_uuid
-                        .as_deref()
-                        .and_then(|p| self.reply_owners.get(p))
-                        .cloned();
-                    if row.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
-                        || row.get("isCompactSummary") == Some(&Value::Bool(true))
-                    {
-                        owner = None;
-                    }
-                    if let Some(ref own) = owner {
-                        self.reply_owners.insert(uuid.clone(), own.clone());
-                    }
-                    while self.row_links.len() > ROW_LINK_LIMIT {
-                        if let Some(oldest) = self.row_links_order.pop_front() {
-                            self.row_links.remove(&oldest);
-                            self.reply_owners.remove(&oldest);
-                        } else {
-                            break;
-                        }
-                    }
-
-                    self.observe_control_record(&row);
-                    if row.get("type").and_then(Value::as_str) == Some("user")
-                        && let Some(pm) = row.get("permissionMode").and_then(Value::as_str)
-                        && PERMISSION_MODES.contains(&pm)
-                    {
-                        self.actual_settings
-                            .insert("permissionMode".to_owned(), Value::String(pm.to_owned()));
-                    }
-                    let text_content = if row.get("type").and_then(Value::as_str) == Some("system")
-                    {
-                        row.get("content")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    } else {
-                        row.get("message")
-                            .and_then(|m| m.get("content"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    };
-                    let (local_command, local_output) = if let Some(ref c_str) = text_content
-                        && (c_str.contains("<command-name>") || c_str.contains("<local-command-"))
-                    {
-                        let recent_start = self.all_messages.len().saturating_sub(8);
-                        let parent = self.all_messages[recent_start..].iter().rev().find(|m| {
-                            m.get("uuid").and_then(Value::as_str) == parent_uuid.as_deref()
-                        });
-                        (
-                            native_local_command(&row, parent),
-                            native_local_output(&row, parent),
-                        )
-                    } else {
-                        (None, None)
-                    };
-                    let system_notice = native_system_notice(&row);
-                    if row.get("type").and_then(Value::as_str) == Some("system")
-                        && row.get("subtype").and_then(Value::as_str) == Some("scheduled_task_fire")
-                    {
-                        let content_s = row
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        self.scheduled_fires
-                            .insert(uuid.clone(), truncate_chars(content_s, 200));
-                    }
-                    let notification = native_agent_notification(&row);
-                    let task_notification =
-                        native_task_notification(&row).or_else(|| self.scheduled_prompt(&row));
-                    let tool_interruption =
-                        native_tool_interruption(&row, &self.all_messages, Some(&self.row_links));
-                    let sdk_interruption =
-                        native_sdk_interruption(&row, &self.all_messages, Some(&self.row_links));
-                    // 批量操作 `serde_json::Map<String, Value>` 再重新包装为 `Value::Object`，消除重复 `as_object_mut().unwrap()`。
-                    let Value::Object(mut row_map) = row else {
-                        continue;
-                    };
-                    if let Some(lc) = local_command {
-                        row_map.insert("nativeLocalCommand".to_owned(), lc);
-                    }
-                    if let Some(lo) = local_output {
-                        row_map.insert("nativeLocalOutput".to_owned(), lo);
-                    }
-                    if let Some(notice) = system_notice {
-                        row_map.insert("nativeSystemNotice".to_owned(), notice);
-                    }
-                    if let Some(ref notif) = notification {
-                        row_map.insert("nativeAgentNotification".to_owned(), notif.clone());
-                    }
-                    if let Some(ref tn) = task_notification {
-                        row_map.insert("nativeTaskNotification".to_owned(), tn.clone());
-                    }
-                    if let Some(inter) = tool_interruption {
-                        row_map.insert("nativeToolInterruption".to_owned(), inter);
-                    }
-                    if let Some(sdk_inter) = sdk_interruption {
-                        row_map.insert("nativeSdkInterruption".to_owned(), sdk_inter);
-                    }
-                    let mut row = Value::Object(row_map);
-                    let native_editable =
-                        row.get("type").and_then(Value::as_str) == Some("user") && real_user(&row);
-                    if row.get("type").and_then(Value::as_str) == Some("attachment") {
-                        let att = row.get("attachment").cloned().unwrap_or_else(|| json!({}));
-                        let absorbed = queued_human_prompt(Some(&att));
-                        if att.get("type").and_then(Value::as_str) == Some("goal_status") {
-                            let mut slim = Map::new();
-                            for k in [
-                                "type",
-                                "condition",
-                                "met",
-                                "sentinel",
-                                "reason",
-                                "tokens",
-                                "iterations",
-                                "durationMs",
-                            ] {
-                                if let Some(v) = att.get(k) {
-                                    slim.insert(k.to_owned(), v.clone());
-                                }
-                            }
-                            let Value::Object(mut row_map) = row else {
-                                continue;
-                            };
-                            row_map.insert("attachment".to_owned(), Value::Object(slim));
-                            row = Value::Object(row_map);
-                        } else if let Some(prompt_val) = absorbed {
-                            let mut slim = Map::new();
-                            for k in ["type", "source_uuid", "delivery_id"] {
-                                if let Some(v) = att.get(k) {
-                                    slim.insert(k.to_owned(), v.clone());
-                                }
-                            }
-                            let Value::Object(mut row_map) = row else {
-                                continue;
-                            };
-                            row_map.insert("type".to_owned(), json!("user"));
-                            row_map.insert(
-                                "message".to_owned(),
-                                json!({"role": "user", "content": prompt_val}),
-                            );
-                            row_map.insert("attachment".to_owned(), Value::Object(slim));
-                            row = Value::Object(row_map);
-                        } else {
-                            let image = att.get("content").and_then(Value::as_object);
-                            if att.get("type").and_then(Value::as_str) != Some("file")
-                                || image.and_then(|i| i.get("type")).and_then(Value::as_str)
-                                    != Some("image")
-                            {
-                                continue;
-                            }
-                            let Some(source) =
-                                image.and_then(|i| i.get("file")).and_then(Value::as_object)
-                            else {
-                                continue;
-                            };
-                            let Some(mime) = source.get("type").and_then(Value::as_str) else {
-                                continue;
-                            };
-                            let Some(b64) = source.get("base64").and_then(Value::as_str) else {
-                                continue;
-                            };
-                            let filename =
-                                att.get("filename").and_then(Value::as_str).unwrap_or("");
-                            let remote_upload = !filename.is_empty()
-                                && normalized_path_key(Path::new(filename))
-                                    .starts_with(&uploads_prefix);
-                            row = json!({
-                                "type": "attachment",
-                                "uuid": uuid,
-                                "timestamp": row.get("timestamp").cloned().unwrap_or(Value::Null),
-                                "filename": filename,
-                                "remote_upload": remote_upload,
-                                "message": {
-                                    "content": [{
-                                        "type": "image",
-                                        "url": format!("data:{mime};base64,{b64}"),
-                                    }]
-                                }
-                            });
-                        }
-                    }
-
-                    let kind = row.get("type").and_then(Value::as_str).map(str::to_owned);
-                    if !matches!(
-                        kind.as_deref(),
-                        Some("user" | "assistant" | "system" | "attachment")
-                    ) {
-                        continue;
-                    }
-                    if kind.as_deref() == Some("system")
-                        && !matches!(
-                            row.get("subtype").and_then(Value::as_str),
-                            Some("turn_duration" | "compact_boundary" | "api_retry")
-                        )
-                        && row.get("nativeLocalCommand").is_none()
-                        && row.get("nativeLocalOutput").is_none()
-                        && row.get("nativeSystemNotice").is_none()
-                    {
-                        continue;
-                    }
-
-                    let ctrl_cmd = native_control_command(&row);
-                    let ctrl_output = if ctrl_cmd.is_none()
-                        && kind.as_deref() == Some("user")
-                        && let Some(c_str) = row
-                            .get("message")
-                            .and_then(|m| m.get("content"))
-                            .and_then(Value::as_str)
-                        && match_local_output_xml(c_str).is_some_and(|(s, _)| s == "stdout")
-                    {
-                        self.all_messages.iter().rev().find_map(|m| {
-                            if m.get("uuid").and_then(Value::as_str) == parent_uuid.as_deref() {
-                                m.get("nativeControlCommand").cloned()
-                            } else {
-                                None
-                            }
-                        })
-                    } else {
-                        None
-                    };
-                    let setting_cmd = native_setting_command(&row);
-                    let setting_output = if setting_cmd.is_none()
-                        && native_setting_source(&row)
-                        && let Some(c_str) = row
-                            .get("message")
-                            .and_then(|m| m.get("content"))
-                            .and_then(Value::as_str)
-                        && match_local_output_xml(c_str).is_some_and(|(s, _)| s == "stdout")
-                    {
-                        self.all_messages.iter().rev().find_map(|m| {
-                            if m.get("uuid").and_then(Value::as_str) == parent_uuid.as_deref()
-                                && let Some(sc) =
-                                    m.get("nativeSettingCommand").and_then(Value::as_object)
-                                && let Some(cuuid) = m.get("uuid").and_then(Value::as_str)
-                            {
-                                let mut out = sc.clone();
-                                out.insert("commandId".to_owned(), json!(cuuid));
-                                Some(Value::Object(out))
-                            } else {
-                                None
-                            }
-                        })
-                    } else {
-                        None
-                    };
-                    let Value::Object(mut row_map) = row else {
-                        continue;
-                    };
-                    if let Some(ctrl) = ctrl_cmd {
-                        row_map.insert("nativeControlCommand".to_owned(), ctrl);
-                    }
-                    if let Some(pc) = ctrl_output {
-                        row_map.insert("nativeControlOutput".to_owned(), pc);
-                    }
-                    if let Some(setting) = setting_cmd {
-                        row_map.insert("nativeSettingCommand".to_owned(), setting);
-                    }
-                    if let Some(ps) = setting_output {
-                        row_map.insert("nativeSettingOutput".to_owned(), ps);
-                    }
-                    let row = Value::Object(row_map);
-
-                    self.observe_setting_record(&row);
-                    let skill_cmd = native_skill_command(&row);
-                    if kind.as_deref() == Some("user")
-                        && (native_turn_start(&row) || notification.is_some())
-                    {
-                        self.reply_owners.insert(uuid.clone(), uuid.clone());
-                    }
-                    self.seen.insert(uuid.clone());
-                    let Value::Object(mut row_map) = row else {
-                        continue;
-                    };
-                    if let Some(skill) = skill_cmd {
-                        row_map.insert("nativeSkillCommand".to_owned(), skill);
-                    }
-                    let is_ctrl_cmd = row_map.contains_key("nativeControlCommand");
-                    row_map.insert(
-                        "nativeEditable".to_owned(),
-                        Value::Bool(native_editable && !is_ctrl_cmd),
-                    );
-                    row_map.insert("nativeOffset".to_owned(), json!(position));
-                    let row = Value::Object(row_map);
-                    // 在 slim 裁剪丢弃顶层 content/entrypoint 前预计算完整命令输入键（覆盖新格式 system/local_command 与超长参数）。
-                    if let Some(cmd_key) = native_command_input_key(&row)
-                        && !cmd_key.is_empty()
-                    {
-                        self.command_input_keys.insert(uuid.clone(), cmd_key);
-                    }
-
-                    let mut slim = Map::new();
-                    for k in [
-                        "type",
-                        "uuid",
-                        "parentUuid",
-                        "interruptedMessageId",
-                        "nativeToolInterruption",
-                        "nativeSdkInterruption",
-                        "toolDenialKind",
-                        "sourceToolAssistantUUID",
-                        "timestamp",
-                        "message",
-                        "subtype",
-                        "isMeta",
-                        "isCompactSummary",
-                        "isVisibleInTranscriptOnly",
-                        "isApiErrorMessage",
-                        "error",
-                        "error_status",
-                        "errorStatus",
-                        "statusCode",
-                        "attempt",
-                        "max_retries",
-                        "maxRetries",
-                        "retry_delay_ms",
-                        "retryDelayMs",
-                        "isUnmetered",
-                        "apiBlockIndex",
-                        "durationMs",
-                        "requestedModel",
-                        "effort",
-                        "filename",
-                        "remote_upload",
-                        "nativeSettingCommand",
-                        "nativeSettingOutput",
-                        "nativeControlCommand",
-                        "nativeControlOutput",
-                        "attachment",
-                        "compactMetadata",
-                        "nativeEditable",
-                        "nativeOffset",
-                        "nativeSkillCommand",
-                        "promptId",
-                        "turnCompanion",
-                        "nativeLocalCommand",
-                        "nativeLocalOutput",
-                        "nativeSystemNotice",
-                    ] {
-                        if let Some(v) = row.get(k) {
-                            slim.insert(k.to_owned(), v.clone());
-                        }
-                    }
-                    if let Some(notif) = notification {
-                        slim.insert("nativeAgentNotification".to_owned(), notif);
-                    }
-                    if let Some(tn) = task_notification {
-                        slim.insert("nativeTaskNotification".to_owned(), tn);
-                    }
-                    if let Some(res) = row.get("toolUseResult").and_then(Value::as_object)
-                        && res
-                            .get("agentId")
-                            .or_else(|| res.get("resumedAgentId"))
-                            .and_then(Value::as_str)
-                            .is_some_and(is_valid_agent_id)
-                    {
-                        let mut agent_res = Map::new();
-                        for k in [
-                            "agentId",
-                            "status",
-                            "resolvedModel",
-                            "totalDurationMs",
-                            "totalTokens",
-                            "totalToolUseCount",
-                        ] {
-                            if let Some(v) = res.get(k) {
-                                agent_res.insert(k.to_owned(), v.clone());
-                            }
-                        }
-                        if let Some(resumed_id) = res
-                            .get("resumedAgentId")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            agent_res.insert("agentId".to_owned(), json!(resumed_id));
-                            agent_res.insert("status".to_owned(), json!("async_launched"));
-                            agent_res.insert("resumed".to_owned(), Value::Bool(true));
-                        }
-                        slim.insert("nativeAgentResult".to_owned(), Value::Object(agent_res));
-                    }
-                    if let Some(tr) = native_tool_result(&row, Some(&self.root)) {
-                        slim.insert("nativeToolResult".to_owned(), tr);
-                    }
-                    if let Some(msg) = row.get("message").and_then(Value::as_object) {
-                        let mut m = Map::new();
-                        for k in ["role", "id", "model", "content", "usage", "stop_reason"] {
-                            if let Some(v) = msg.get(k) {
-                                if k == "content" {
-                                    m.insert(k.to_owned(), sanitize_message_content(v));
-                                } else {
-                                    m.insert(k.to_owned(), v.clone());
-                                }
-                            }
-                        }
-                        if kind.as_deref() == Some("assistant")
-                            && row.get("isApiErrorMessage") != Some(&Value::Bool(true))
-                            && let Some(ref own) = owner
-                            && matches!(
-                                m.get("stop_reason").and_then(Value::as_str),
-                                Some("end_turn" | "stop_sequence")
-                            )
-                        {
-                            slim.insert("nativeReplyTo".to_owned(), Value::String(own.clone()));
-                        }
-                        slim.insert("message".to_owned(), Value::Object(m));
-                    }
-                    if row.get("timestamp").is_some_and(|v| !v.is_null()) {
-                        slim.insert(
-                            "timestampMs".to_owned(),
-                            json!(native_time(row.get("timestamp"))),
-                        );
-                    }
-                    self.all_messages.push(Value::Object(slim));
-                }
-            }
-        }
+        self.read_new_log_lines(&log_path, &uploads_prefix);
 
         self.messages = self.history.select(&self.all_messages);
         self.last_select_cut_before = self.history.cut_before.clone();
@@ -2418,45 +1910,631 @@ impl NativeSession {
             self.preview_context_cache = None;
         }
         if offset_changed {
-            let active: HashSet<&str> = self
-                .messages
-                .iter()
-                .filter_map(|r| r.get("uuid").and_then(Value::as_str))
-                .collect();
-            self.retired_usage = self
-                .all_messages
-                .iter()
-                .filter(|row| {
-                    row.get("uuid")
-                        .and_then(Value::as_str)
-                        .is_some_and(|u| !active.contains(u))
-                        && row.get("type").and_then(Value::as_str) == Some("assistant")
-                        && row
-                            .get("message")
-                            .and_then(|m| m.get("usage"))
-                            .is_some_and(|u| !u.is_null())
-                })
-                .map(|row| {
-                    let mut m = Map::new();
-                    if let Some(msg) = row.get("message").and_then(Value::as_object) {
-                        for k in ["id", "model", "usage"] {
-                            if let Some(v) = msg.get(k) {
-                                m.insert(k.to_owned(), v.clone());
-                            }
-                        }
+            self.rebuild_retired_usage();
+        }
+        self.reconcile_pending_intents_and_web_images();
+        // 必须在 pending 核销并写入 self.clients 之后记录计数，避免首次核销后 250ms 轮询误触发多余的 history.select()。
+        self.last_clients_count = self.clients.len();
+    }
+
+    /// 日志文件被替换、截断或同长覆写时清空增量状态，保留活跃压缩命令对应的前端状态映射。
+    fn reset_for_replaced_log(&mut self) {
+        self.messages.clear();
+        self.all_messages.clear();
+        self.command_input_keys.clear();
+        self.log_offset = 0;
+        self.seen.clear();
+        self.row_links.clear();
+        self.row_links_order.clear();
+        self.reply_owners.clear();
+        self.compact_history_model = None;
+        self.history = NativeHistory::default();
+        self.scheduled_fires.clear();
+        self.retired_usage.clear();
+        self.native_context.clear();
+        self.goal = None;
+        self.goal_revision.clear();
+        self.goal_notice.clear();
+        let active_compact = self.native_commands.iter().find(|c| {
+            c.get("name").and_then(Value::as_str) == Some("compact")
+                && matches!(
+                    c.get("state").and_then(Value::as_str),
+                    Some("pending" | "running" | "stopping" | "unknown")
+                )
+        });
+        self.compaction.clear();
+        if let Some(cmd) = active_compact {
+            let st = cmd.get("state").and_then(Value::as_str).unwrap_or("");
+            let mapped = if matches!(st, "pending" | "unknown") {
+                st
+            } else if self.compaction_screen_active {
+                "running"
+            } else {
+                "unknown"
+            };
+            self.compaction.insert("state".to_owned(), json!(mapped));
+            if let Some(id) = cmd.get("id") {
+                self.compaction.insert("itemId".to_owned(), id.clone());
+            }
+        } else {
+            self.compaction.insert("state".to_owned(), json!("idle"));
+        }
+        self.signature = None;
+    }
+
+    /// 从当前 `log_offset` 增量读取完整 JSONL 行并逐条摄入。
+    fn read_new_log_lines(&mut self, log_path: &Path, uploads_prefix: &str) {
+        let Ok(file) = open_shared_read(log_path) else {
+            return;
+        };
+        let mut reader = BufReader::new(file);
+        if reader.seek(SeekFrom::Start(self.log_offset)).is_err() {
+            return;
+        }
+        let mut line_buf = Vec::new();
+        loop {
+            line_buf.clear();
+            let position = reader.stream_position().unwrap_or(self.log_offset);
+            let Ok(read) = reader.read_until(b'\n', &mut line_buf) else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            if !line_buf.ends_with(b"\n") {
+                self.log_offset = position;
+                break;
+            }
+            self.log_offset = position + read as u64;
+            let Ok(row) = serde_json::from_slice::<Value>(&line_buf) else {
+                self.compact_history_model = None;
+                continue;
+            };
+            if !row.is_object() {
+                self.compact_history_model = None;
+                continue;
+            }
+            self.ingest_jsonl_row(row, position, uploads_prefix);
+        }
+    }
+
+    /// 维护消息父子链与回复归属映射，并按 `ROW_LINK_LIMIT` 淘汰最旧条目。
+    fn track_row_link_and_owner(
+        &mut self,
+        uuid: &str,
+        parent_uuid: Option<&str>,
+        row: &Value,
+    ) -> Option<String> {
+        if !self.row_links.contains_key(uuid) {
+            self.row_links_order.push_back(uuid.to_owned());
+        }
+        self.row_links
+            .insert(uuid.to_owned(), parent_uuid.map(str::to_owned));
+        let mut owner = parent_uuid.and_then(|p| self.reply_owners.get(p)).cloned();
+        if row.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+            || row.get("isCompactSummary") == Some(&Value::Bool(true))
+        {
+            owner = None;
+        }
+        if let Some(ref own) = owner {
+            self.reply_owners.insert(uuid.to_owned(), own.clone());
+        }
+        while self.row_links.len() > ROW_LINK_LIMIT {
+            if let Some(oldest) = self.row_links_order.pop_front() {
+                self.row_links.remove(&oldest);
+                self.reply_owners.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        owner
+    }
+
+    /// 归一化单条 `attachment` 行（目标状态、排队吸收输入或内联图片）；不支持的附件返回 `None`。
+    fn normalize_attachment_row(row: Value, uuid: &str, uploads_prefix: &str) -> Option<Value> {
+        let att = row.get("attachment").cloned().unwrap_or_else(|| json!({}));
+        let absorbed = queued_human_prompt(Some(&att));
+        if att.get("type").and_then(Value::as_str) == Some("goal_status") {
+            let mut slim = Map::new();
+            for k in [
+                "type",
+                "condition",
+                "met",
+                "sentinel",
+                "reason",
+                "tokens",
+                "iterations",
+                "durationMs",
+            ] {
+                if let Some(v) = att.get(k) {
+                    slim.insert(k.to_owned(), v.clone());
+                }
+            }
+            let Value::Object(mut row_map) = row else {
+                return None;
+            };
+            row_map.insert("attachment".to_owned(), Value::Object(slim));
+            return Some(Value::Object(row_map));
+        }
+        if let Some(prompt_val) = absorbed {
+            let mut slim = Map::new();
+            for k in ["type", "source_uuid", "delivery_id"] {
+                if let Some(v) = att.get(k) {
+                    slim.insert(k.to_owned(), v.clone());
+                }
+            }
+            let Value::Object(mut row_map) = row else {
+                return None;
+            };
+            row_map.insert("type".to_owned(), json!("user"));
+            row_map.insert(
+                "message".to_owned(),
+                json!({"role": "user", "content": prompt_val}),
+            );
+            row_map.insert("attachment".to_owned(), Value::Object(slim));
+            return Some(Value::Object(row_map));
+        }
+        let image = att.get("content").and_then(Value::as_object);
+        if att.get("type").and_then(Value::as_str) != Some("file")
+            || image.and_then(|i| i.get("type")).and_then(Value::as_str) != Some("image")
+        {
+            return None;
+        }
+        let source = image
+            .and_then(|i| i.get("file"))
+            .and_then(Value::as_object)?;
+        let mime = source.get("type").and_then(Value::as_str)?;
+        let b64 = source.get("base64").and_then(Value::as_str)?;
+        let filename = att.get("filename").and_then(Value::as_str).unwrap_or("");
+        let remote_upload = !filename.is_empty()
+            && normalized_path_key(Path::new(filename)).starts_with(uploads_prefix);
+        Some(json!({
+            "type": "attachment",
+            "uuid": uuid,
+            "timestamp": row.get("timestamp").cloned().unwrap_or(Value::Null),
+            "filename": filename,
+            "remote_upload": remote_upload,
+            "message": {
+                "content": [{
+                    "type": "image",
+                    "url": format!("data:{mime};base64,{b64}"),
+                }]
+            }
+        }))
+    }
+
+    /// 补充控制命令/设置命令及其成对 stdout 输出关联标记。
+    fn attach_control_and_setting_tags(
+        &self,
+        row: Value,
+        kind: Option<&str>,
+        parent_uuid: Option<&str>,
+    ) -> Option<Value> {
+        let ctrl_cmd = native_control_command(&row);
+        let ctrl_output = if ctrl_cmd.is_none()
+            && kind == Some("user")
+            && let Some(c_str) = row
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+            && match_local_output_xml(c_str).is_some_and(|(s, _)| s == "stdout")
+        {
+            self.all_messages.iter().rev().find_map(|m| {
+                if m.get("uuid").and_then(Value::as_str) == parent_uuid {
+                    m.get("nativeControlCommand").cloned()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let setting_cmd = native_setting_command(&row);
+        let setting_output = if setting_cmd.is_none()
+            && native_setting_source(&row)
+            && let Some(c_str) = row
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+            && match_local_output_xml(c_str).is_some_and(|(s, _)| s == "stdout")
+        {
+            self.all_messages.iter().rev().find_map(|m| {
+                if m.get("uuid").and_then(Value::as_str) == parent_uuid
+                    && let Some(sc) = m.get("nativeSettingCommand").and_then(Value::as_object)
+                    && let Some(cuuid) = m.get("uuid").and_then(Value::as_str)
+                {
+                    let mut out = sc.clone();
+                    out.insert("commandId".to_owned(), json!(cuuid));
+                    Some(Value::Object(out))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let Value::Object(mut row_map) = row else {
+            return None;
+        };
+        if let Some(ctrl) = ctrl_cmd {
+            row_map.insert("nativeControlCommand".to_owned(), ctrl);
+        }
+        if let Some(pc) = ctrl_output {
+            row_map.insert("nativeControlOutput".to_owned(), pc);
+        }
+        if let Some(setting) = setting_cmd {
+            row_map.insert("nativeSettingCommand".to_owned(), setting);
+        }
+        if let Some(ps) = setting_output {
+            row_map.insert("nativeSettingOutput".to_owned(), ps);
+        }
+        Some(Value::Object(row_map))
+    }
+
+    /// 裁剪单条 JSONL 行为下发/缓存所需的精简结构，并关联工具结果、子代理结果及回复归属。
+    fn build_slim_row(
+        &self,
+        row: &Value,
+        kind: Option<&str>,
+        owner: Option<&str>,
+        notification: Option<Value>,
+        task_notification: Option<Value>,
+    ) -> Value {
+        let mut slim = Map::new();
+        for k in [
+            "type",
+            "uuid",
+            "parentUuid",
+            "interruptedMessageId",
+            "nativeToolInterruption",
+            "nativeSdkInterruption",
+            "toolDenialKind",
+            "sourceToolAssistantUUID",
+            "timestamp",
+            "message",
+            "subtype",
+            "isMeta",
+            "isCompactSummary",
+            "isVisibleInTranscriptOnly",
+            "isApiErrorMessage",
+            "error",
+            "error_status",
+            "errorStatus",
+            "statusCode",
+            "attempt",
+            "max_retries",
+            "maxRetries",
+            "retry_delay_ms",
+            "retryDelayMs",
+            "isUnmetered",
+            "apiBlockIndex",
+            "durationMs",
+            "requestedModel",
+            "effort",
+            "filename",
+            "remote_upload",
+            "nativeSettingCommand",
+            "nativeSettingOutput",
+            "nativeControlCommand",
+            "nativeControlOutput",
+            "attachment",
+            "compactMetadata",
+            "nativeEditable",
+            "nativeOffset",
+            "nativeSkillCommand",
+            "promptId",
+            "turnCompanion",
+            "nativeLocalCommand",
+            "nativeLocalOutput",
+            "nativeSystemNotice",
+        ] {
+            if let Some(v) = row.get(k) {
+                slim.insert(k.to_owned(), v.clone());
+            }
+        }
+        if let Some(notif) = notification {
+            slim.insert("nativeAgentNotification".to_owned(), notif);
+        }
+        if let Some(tn) = task_notification {
+            slim.insert("nativeTaskNotification".to_owned(), tn);
+        }
+        if let Some(res) = row.get("toolUseResult").and_then(Value::as_object)
+            && res
+                .get("agentId")
+                .or_else(|| res.get("resumedAgentId"))
+                .and_then(Value::as_str)
+                .is_some_and(is_valid_agent_id)
+        {
+            let mut agent_res = Map::new();
+            for k in [
+                "agentId",
+                "status",
+                "resolvedModel",
+                "totalDurationMs",
+                "totalTokens",
+                "totalToolUseCount",
+            ] {
+                if let Some(v) = res.get(k) {
+                    agent_res.insert(k.to_owned(), v.clone());
+                }
+            }
+            if let Some(resumed_id) = res
+                .get("resumedAgentId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                agent_res.insert("agentId".to_owned(), json!(resumed_id));
+                agent_res.insert("status".to_owned(), json!("async_launched"));
+                agent_res.insert("resumed".to_owned(), Value::Bool(true));
+            }
+            slim.insert("nativeAgentResult".to_owned(), Value::Object(agent_res));
+        }
+        if let Some(tr) = native_tool_result(row, Some(&self.root)) {
+            slim.insert("nativeToolResult".to_owned(), tr);
+        }
+        if let Some(msg) = row.get("message").and_then(Value::as_object) {
+            let mut m = Map::new();
+            for k in ["role", "id", "model", "content", "usage", "stop_reason"] {
+                if let Some(v) = msg.get(k) {
+                    if k == "content" {
+                        m.insert(k.to_owned(), sanitize_message_content(v));
+                    } else {
+                        m.insert(k.to_owned(), v.clone());
                     }
-                    json!({
-                        "type": "assistant",
-                        "uuid": row.get("uuid").cloned().unwrap_or(Value::Null),
-                        "timestampMs": row.get("timestampMs").cloned().unwrap_or(Value::Null),
-                        "isApiErrorMessage": row.get("isApiErrorMessage").cloned().unwrap_or(Value::Null),
-                        "message": Value::Object(m),
-                    })
-                })
-                .collect();
+                }
+            }
+            if kind == Some("assistant")
+                && row.get("isApiErrorMessage") != Some(&Value::Bool(true))
+                && let Some(own) = owner
+                && matches!(
+                    m.get("stop_reason").and_then(Value::as_str),
+                    Some("end_turn" | "stop_sequence")
+                )
+            {
+                slim.insert("nativeReplyTo".to_owned(), Value::String(own.to_owned()));
+            }
+            slim.insert("message".to_owned(), Value::Object(m));
+        }
+        if row.get("timestamp").is_some_and(|v| !v.is_null()) {
+            slim.insert(
+                "timestampMs".to_owned(),
+                json!(native_time(row.get("timestamp"))),
+            );
+        }
+        Value::Object(slim)
+    }
+
+    /// 消费单条已解析的 JSONL 对象行：观测上下文与控制记录、归一化附件并追加入 `all_messages`。
+    fn ingest_jsonl_row(&mut self, row: Value, position: u64, uploads_prefix: &str) {
+        self.history.observe(&row);
+        if self.session_cwd.is_empty()
+            && row.get("isSidechain") != Some(&Value::Bool(true))
+            && let Some(cwd) = row.get("cwd").and_then(Value::as_str)
+            && is_valid_local_cwd(cwd)
+        {
+            self.session_cwd = cwd.to_owned();
+        }
+        if row.get("isSidechain") != Some(&Value::Bool(true)) {
+            self.observe_native_context(&row);
+        }
+        let Some(uuid) = row
+            .get("uuid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if row.get("isSidechain") == Some(&Value::Bool(true)) {
+            return;
+        }
+        if matches!(
+            row.get("type").and_then(Value::as_str),
+            Some("user" | "assistant")
+        ) && !row.get("message").is_some_and(Value::is_object)
+        {
+            return;
+        }
+        if self.seen.contains(&uuid) {
+            return;
+        }
+        let parent_uuid = row
+            .get("parentUuid")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let owner = self.track_row_link_and_owner(&uuid, parent_uuid.as_deref(), &row);
+
+        self.observe_control_record(&row);
+        if row.get("type").and_then(Value::as_str) == Some("user")
+            && let Some(pm) = row.get("permissionMode").and_then(Value::as_str)
+            && PERMISSION_MODES.contains(&pm)
+        {
+            self.actual_settings
+                .insert("permissionMode".to_owned(), Value::String(pm.to_owned()));
+        }
+        let text_content = if row.get("type").and_then(Value::as_str) == Some("system") {
+            row.get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            row.get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let (local_command, local_output) = if let Some(ref c_str) = text_content
+            && (c_str.contains("<command-name>") || c_str.contains("<local-command-"))
+        {
+            let recent_start = self.all_messages.len().saturating_sub(8);
+            let parent = self.all_messages[recent_start..]
+                .iter()
+                .rev()
+                .find(|m| m.get("uuid").and_then(Value::as_str) == parent_uuid.as_deref());
+            (
+                native_local_command(&row, parent),
+                native_local_output(&row, parent),
+            )
+        } else {
+            (None, None)
+        };
+        let system_notice = native_system_notice(&row);
+        if row.get("type").and_then(Value::as_str) == Some("system")
+            && row.get("subtype").and_then(Value::as_str) == Some("scheduled_task_fire")
+        {
+            let content_s = row
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            self.scheduled_fires
+                .insert(uuid.clone(), truncate_chars(content_s, 200));
+        }
+        let notification = native_agent_notification(&row);
+        let task_notification =
+            native_task_notification(&row).or_else(|| self.scheduled_prompt(&row));
+        let tool_interruption =
+            native_tool_interruption(&row, &self.all_messages, Some(&self.row_links));
+        let sdk_interruption =
+            native_sdk_interruption(&row, &self.all_messages, Some(&self.row_links));
+        // 批量操作 `serde_json::Map<String, Value>` 再重新包装为 `Value::Object`，消除重复 `as_object_mut().unwrap()`。
+        let Value::Object(mut row_map) = row else {
+            return;
+        };
+        if let Some(lc) = local_command {
+            row_map.insert("nativeLocalCommand".to_owned(), lc);
+        }
+        if let Some(lo) = local_output {
+            row_map.insert("nativeLocalOutput".to_owned(), lo);
+        }
+        if let Some(notice) = system_notice {
+            row_map.insert("nativeSystemNotice".to_owned(), notice);
+        }
+        if let Some(ref notif) = notification {
+            row_map.insert("nativeAgentNotification".to_owned(), notif.clone());
+        }
+        if let Some(ref tn) = task_notification {
+            row_map.insert("nativeTaskNotification".to_owned(), tn.clone());
+        }
+        if let Some(inter) = tool_interruption {
+            row_map.insert("nativeToolInterruption".to_owned(), inter);
+        }
+        if let Some(sdk_inter) = sdk_interruption {
+            row_map.insert("nativeSdkInterruption".to_owned(), sdk_inter);
+        }
+        let mut row = Value::Object(row_map);
+        let native_editable =
+            row.get("type").and_then(Value::as_str) == Some("user") && real_user(&row);
+        if row.get("type").and_then(Value::as_str) == Some("attachment") {
+            let Some(normalized) = Self::normalize_attachment_row(row, &uuid, uploads_prefix)
+            else {
+                return;
+            };
+            row = normalized;
         }
 
-        // 同步按正文匹配待确认意图与网页图片恢复。
+        let kind = row.get("type").and_then(Value::as_str).map(str::to_owned);
+        if !matches!(
+            kind.as_deref(),
+            Some("user" | "assistant" | "system" | "attachment")
+        ) {
+            return;
+        }
+        if kind.as_deref() == Some("system")
+            && !matches!(
+                row.get("subtype").and_then(Value::as_str),
+                Some("turn_duration" | "compact_boundary" | "api_retry")
+            )
+            && row.get("nativeLocalCommand").is_none()
+            && row.get("nativeLocalOutput").is_none()
+            && row.get("nativeSystemNotice").is_none()
+        {
+            return;
+        }
+
+        let Some(row) =
+            self.attach_control_and_setting_tags(row, kind.as_deref(), parent_uuid.as_deref())
+        else {
+            return;
+        };
+
+        self.observe_setting_record(&row);
+        let skill_cmd = native_skill_command(&row);
+        if kind.as_deref() == Some("user") && (native_turn_start(&row) || notification.is_some()) {
+            self.reply_owners.insert(uuid.clone(), uuid.clone());
+        }
+        self.seen.insert(uuid.clone());
+        let Value::Object(mut row_map) = row else {
+            return;
+        };
+        if let Some(skill) = skill_cmd {
+            row_map.insert("nativeSkillCommand".to_owned(), skill);
+        }
+        let is_ctrl_cmd = row_map.contains_key("nativeControlCommand");
+        row_map.insert(
+            "nativeEditable".to_owned(),
+            Value::Bool(native_editable && !is_ctrl_cmd),
+        );
+        row_map.insert("nativeOffset".to_owned(), json!(position));
+        let row = Value::Object(row_map);
+        // 在 slim 裁剪丢弃顶层 content/entrypoint 前预计算完整命令输入键（覆盖新格式 system/local_command 与超长参数）。
+        if let Some(cmd_key) = native_command_input_key(&row)
+            && !cmd_key.is_empty()
+        {
+            self.command_input_keys.insert(uuid.clone(), cmd_key);
+        }
+
+        let slim = self.build_slim_row(
+            &row,
+            kind.as_deref(),
+            owner.as_deref(),
+            notification,
+            task_notification,
+        );
+        self.all_messages.push(slim);
+    }
+
+    /// 从全量历史中收集已被回退/裁剪分支的助手用量记录，供累计统计使用。
+    fn rebuild_retired_usage(&mut self) {
+        let active: HashSet<&str> = self
+            .messages
+            .iter()
+            .filter_map(|r| r.get("uuid").and_then(Value::as_str))
+            .collect();
+        self.retired_usage = self
+            .all_messages
+            .iter()
+            .filter(|row| {
+                row.get("uuid")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| !active.contains(u))
+                    && row.get("type").and_then(Value::as_str) == Some("assistant")
+                    && row
+                        .get("message")
+                        .and_then(|m| m.get("usage"))
+                        .is_some_and(|u| !u.is_null())
+            })
+            .map(|row| {
+                let mut m = Map::new();
+                if let Some(msg) = row.get("message").and_then(Value::as_object) {
+                    for k in ["id", "model", "usage"] {
+                        if let Some(v) = msg.get(k) {
+                            m.insert(k.to_owned(), v.clone());
+                        }
+                    }
+                }
+                json!({
+                    "type": "assistant",
+                    "uuid": row.get("uuid").cloned().unwrap_or(Value::Null),
+                    "timestampMs": row.get("timestampMs").cloned().unwrap_or(Value::Null),
+                    "isApiErrorMessage": row.get("isApiErrorMessage").cloned().unwrap_or(Value::Null),
+                    "message": Value::Object(m),
+                })
+            })
+            .collect();
+    }
+
+    /// 同步按正文与原生命令键核销待确认意图，并恢复网页上传图片元数据。
+    fn reconcile_pending_intents_and_web_images(&mut self) {
         let mut messages = std::mem::take(&mut self.messages);
         for (index, row) in messages.iter_mut().enumerate() {
             if !real_user(row) {
@@ -2530,8 +2608,6 @@ impl NativeSession {
             }
         }
         self.messages = messages;
-        // 必须在 pending 核销并写入 self.clients 之后记录计数，避免首次核销后 250ms 轮询误触发多余的 history.select()。
-        self.last_clients_count = self.clients.len();
     }
 
     pub(super) fn preview_context(&mut self) -> Option<PreviewContext> {

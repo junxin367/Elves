@@ -667,243 +667,126 @@ pub(super) fn project_anchored_history<'a>(
     Option<native_controls::CompactionAnchor>,
     std::collections::HashSet<&'a str>,
 ) {
-    let mut turns: Vec<Value> = vec![];
-    let mut native_owners: HashMap<&str, usize> = HashMap::new();
-    let verify_replies = remote_queue::ReplyEvidence::can_confirm(frame, generation);
-    let mut reply_evidence = remote_queue::ReplyEvidence::default();
-    let mut native_positions = HashMap::new();
-    let ended_anchors = frame["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|row| row["subtype"] == "turn_duration")
-        .filter_map(|row| row["uuid"].as_str().map(str::to_owned))
-        .collect::<std::collections::HashSet<_>>();
-    let mut previous_native_anchor: Option<String> = None;
-    let compactions = frame["native_control"]["compactionEvents"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let mut web_image_paths = std::collections::HashSet::new();
+    let mut projector = AnchoredHistoryProjector::new(frame, generation);
     for row in frame["messages"].as_array().into_iter().flatten() {
-        let agent_notification = subagents::observe_notification(&mut turns, row);
+        projector.observe_row(row);
+    }
+    projector.settle_latest_turn_status();
+    projector.finalize_turns();
+    projector.finish()
+}
+
+struct AnchoredHistoryProjector<'a, 'g> {
+    frame: &'a Value,
+    generation: &'g str,
+    compactions: &'a [Value],
+    ended_anchors: std::collections::HashSet<String>,
+    verify_replies: bool,
+    turns: Vec<Value>,
+    native_owners: HashMap<&'a str, usize>,
+    native_positions: HashMap<String, (usize, String)>,
+    previous_native_anchor: Option<String>,
+    reply_evidence: remote_queue::ReplyEvidence<'a>,
+    web_image_paths: std::collections::HashSet<String>,
+}
+
+impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
+    fn new(frame: &'a Value, generation: &'g str) -> Self {
+        let ended_anchors = frame["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["subtype"] == "turn_duration")
+            .filter_map(|row| row["uuid"].as_str().map(str::to_owned))
+            .collect::<std::collections::HashSet<_>>();
+        let compactions = frame["native_control"]["compactionEvents"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        Self {
+            frame,
+            generation,
+            compactions,
+            ended_anchors,
+            verify_replies: remote_queue::ReplyEvidence::can_confirm(frame, generation),
+            turns: Vec::new(),
+            native_owners: HashMap::new(),
+            native_positions: HashMap::new(),
+            previous_native_anchor: None,
+            reply_evidence: remote_queue::ReplyEvidence::default(),
+            web_image_paths: std::collections::HashSet::new(),
+        }
+    }
+
+    /// 消费单条原生历史行：按事件类型分派至专用投影分支，并更新轮次归属与锚点索引。
+    fn observe_row(&mut self, row: &'a Value) {
+        let agent_notification = subagents::observe_notification(&mut self.turns, row);
         // 先按通知保留后续原生回复的归属；仅通知本身不能作为正文“自动继续”的证据。
         if row["nativeTaskNotification"].is_object() {
-            if let Some((index, item_id)) = tools::push_notification(&mut turns, row, generation)
+            if let Some((index, item_id)) =
+                tools::push_notification(&mut self.turns, row, self.generation)
                 && let Some(id) = row["uuid"].as_str()
             {
-                native_owners.insert(id, index);
-                native_positions.insert(id.to_owned(), (index, item_id));
+                self.native_owners.insert(id, index);
+                self.native_positions
+                    .insert(id.to_owned(), (index, item_id));
             }
-            continue;
+            return;
         }
         if agent_notification {
-            continue;
+            return;
         }
         // 终端本地斜杠命令与原生系统提示以事件行附在当前轮次末尾，不制造用户气泡、不可编辑。
         if let Some(item) = tools::event_item(row) {
             let item_id = item["id"].as_str().unwrap_or_default().to_owned();
-            match turns.last_mut() {
-                Some(turn) => turn["items"].as_array_mut().unwrap().push(item),
-                None => turns.push(
+            match self.turns.last_mut() {
+                Some(turn) => {
+                    if let Some(items) = turn["items"].as_array_mut() {
+                        items.push(item);
+                    }
+                }
+                None => self.turns.push(
                     json!({"id":format!("event-{item_id}"),"_nativeUserId":row["uuid"],
                     "_nativeDone":true,"status":"completed","itemsComplete":true,"items":[item]}),
                 ),
             }
             if let Some(id) = row["uuid"].as_str() {
-                native_owners.insert(id, turns.len() - 1);
-                native_positions.insert(id.to_owned(), (turns.len() - 1, item_id));
+                let idx = self.turns.len() - 1;
+                self.native_owners.insert(id, idx);
+                self.native_positions.insert(id.to_owned(), (idx, item_id));
             }
-            continue;
+            return;
         }
-        if tools::attach_local_output(&mut turns, row) {
-            continue;
+        if tools::attach_local_output(&mut self.turns, row) {
+            return;
         }
         if row["nativeControlOutput"].is_object() {
-            continue;
+            return;
         }
         if row["attachment"]["type"] == "goal_status" {
-            // 用户要求（2026-12-09）：Claude 原生目标自动达成（非 sentinel 且 met=true）在会话流中投影为
-            // 统一 `goalCompleted` 事件行（方案 A）；手动 `/goal clear` 产生的 sentinel=true 记录仍跳过，绝不误报目标达成。
-            let att = &row["attachment"];
-            if att["sentinel"] == true || att["met"] != true {
-                continue;
-            }
-            let cond = att["condition"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            // 避免同一轮内连续重复写入的同目标 `met=true` 评估附件投影出多条重复的 `goalCompleted` 事件行。
-            let duplicate_in_last_turn = turns.last().is_some_and(|turn| {
-                turn["items"].as_array().is_some_and(|items| {
-                    items.iter().rev().any(|existing| {
-                        existing["type"] == "goalCompleted"
-                            && existing["backend"] == "claude"
-                            && existing["objective"].as_str() == cond
-                    })
-                })
-            });
-            if duplicate_in_last_turn {
-                continue;
-            }
-            let native_uuid = row["uuid"].as_str().unwrap_or_default();
-            let fallback_seq = turns.len();
-            let item_id = if native_uuid.is_empty() {
-                format!("claude-goal-{fallback_seq}")
-            } else {
-                format!("claude-goal-{native_uuid}")
-            };
-            let duration_ms = att["durationMs"]
-                .as_u64()
-                .or_else(|| {
-                    att["durationMs"]
-                        .as_f64()
-                        .filter(|v| v.is_finite() && *v > 0.0)
-                        .map(|v| v.round() as u64)
-                })
-                .filter(|&ms| ms > 0);
-            let item = crate::service_history::build_goal_completed_item(
-                crate::service_history::GoalCompletedSpec {
-                    id: item_id,
-                    backend: "claude",
-                    outcome: "completed",
-                    objective: cond,
-                    reason: att["reason"].as_str(),
-                    completed_at_ms: row["timestampMs"].as_u64(),
-                    duration_ms,
-                    duration_source: duration_ms.map(|_| "native"),
-                    tokens_used: att["tokens"].as_u64(),
-                    iterations: att["iterations"].as_u64(),
-                    goal_created_at: None,
-                },
-            );
-            let event_id = item["id"].as_str().unwrap_or_default().to_owned();
-            if let Some(turn) = turns.last_mut() {
-                turn["items"].as_array_mut().unwrap().push(item);
-            } else {
-                let turn_id = if native_uuid.is_empty() {
-                    format!("goal-{fallback_seq}")
-                } else {
-                    format!("goal-{native_uuid}")
-                };
-                turns.push(json!({
-                    "id": turn_id,
-                    "_nativeUserId": row["uuid"],
-                    "_nativeDone": true,
-                    "status": "completed",
-                    "itemsComplete": true,
-                    "items": [item],
-                }));
-            }
-            if !native_uuid.is_empty() {
-                native_positions.insert(native_uuid.to_owned(), (turns.len() - 1, event_id));
-            }
-            continue;
+            self.project_goal_status_row(row);
+            return;
         }
         if row["subtype"] == "compact_boundary" {
-            let mut event = compactions
-                .iter()
-                .find(|event| event["nativeId"] == row["uuid"])
-                .cloned()
-                .unwrap_or_else(|| json!({"id":row["uuid"]}));
-            event["status"] = json!("completed");
-            event["nativeId"] = row["uuid"].clone();
-            if let Some(at) = row["timestampMs"].as_u64().filter(|n| *n > 0) {
-                event["completedAtMs"] = json!(at);
-            }
-            if let Some(trigger) = row["compactMetadata"]["trigger"].as_str() {
-                event["source"] = json!(trigger);
-            }
-            for key in ["preTokens", "postTokens", "durationMs"] {
-                if let Some(value) = row["compactMetadata"][key].as_u64() {
-                    event[key] = json!(value);
-                    if key == "durationMs" {
-                        event["compactionDurationSource"] = json!("native");
-                    }
-                }
-            }
-            // 刷新历史时同样只读取这条压缩边界的显式型号；不能把后续消息或当前会话模型当作压缩模型。
-            let model = ["compactionModel", "model"].iter().find_map(|key| {
-                row["compactMetadata"][*key]
-                    .as_str()
-                    .and_then(crate::compaction_facts::model)
-            });
-            crate::compaction_facts::set_model(&mut event, model, "native");
-            let Some(mut item) = native_controls::compaction_item(&event) else {
-                continue;
-            };
-            let item_id = item["id"].as_str().unwrap().to_owned();
-            if let Some(turn) = turns.last_mut() {
-                // 未观察到开始的历史按边界前的原生记录定位；仅真实轮次结束锚点允许放在文件卡片、清单之后。
-                if let Some(after) = turn["items"]
-                    .as_array()
-                    .and_then(|items| items.last())
-                    .and_then(|item| item["id"].as_str())
-                {
-                    native_controls::set_compaction_anchor(
-                        &mut item,
-                        after,
-                        previous_native_anchor
-                            .as_ref()
-                            .is_some_and(|id| ended_anchors.contains(id)),
-                    );
-                }
-                turn["items"].as_array_mut().unwrap().push(item);
-            } else {
-                turns.push(
-                    json!({"id":format!("compact-{}",row["uuid"].as_str().unwrap_or("")),
-                    "_nativeUserId":row["uuid"],"_nativeDone":true,"status":"completed",
-                    "itemsComplete":true,"items":[item]}),
-                );
-            }
-            if let Some(id) = row["uuid"].as_str() {
-                native_positions.insert(id.to_owned(), (turns.len() - 1, item_id));
-            }
-            continue;
+            self.project_compact_boundary_row(row);
+            return;
         }
         // 连接端按原生控制记录标记模型/等级命令和成对回显；用户手写相同标签仍是普通消息。
         if native_setting_control(row) {
-            continue;
+            return;
         }
         // 用户要求仅按原生元数据隐藏自动压缩内部摘要，不修改 JSONL，也不按英文前缀误删真实用户引用。
         if row["type"] == "user"
             && (row["isCompactSummary"] == true || row["isVisibleInTranscriptOnly"] == true)
         {
-            continue;
+            return;
         }
         if let Some((response, text)) = native_interruption(row) {
-            let owner = native_owners
-                .get(response)
-                .copied()
-                .or_else(|| {
-                    row["parentUuid"]
-                        .as_str()
-                        .and_then(|id| native_owners.get(id).copied())
-                })
-                .or_else(|| {
-                    turns
-                        .len()
-                        .checked_sub(1)
-                        .filter(|index| turns[*index]["_nativeDone"] != true)
-                });
-            if let Some(index) = owner {
-                let turn = &mut turns[index];
-                if turn["status"] != "failed" {
-                    turn["status"] = json!("interrupted");
-                }
-                turn["_nativeDone"] = json!(true);
-                turn["turnCompletedAtMs"] = row["timestampMs"].clone();
-                turn["nativeInterruption"] = json!({"source":"claude","id":row["uuid"],
-                    "responseId":response,"text":text});
-                if let Some(id) = row["uuid"].as_str() {
-                    native_owners.insert(id, index);
-                }
-            }
-            // 原生控制记录只结束关联轮次，后面的工具结果仍归原问题，不能制造新的用户气泡。
-            continue;
+            self.project_native_interruption_row(row, response, text);
+            return;
         }
         if native_response_placeholder(row) {
-            continue;
+            return;
         }
         let mut content = row["message"]["content"].clone();
         if row["nativeControlCommand"].is_object() {
@@ -914,7 +797,7 @@ pub(super) fn project_anchored_history<'a>(
                 || ["clear", "stop", "off", "reset", "none", "cancel"]
                     .contains(&value.to_ascii_lowercase().as_str())
             {
-                continue;
+                return;
             }
             // 原生接受后只展示一条目标正文，控制 XML 与回显不制造重复用户消息。
             content = json!(value);
@@ -928,188 +811,390 @@ pub(super) fn project_anchored_history<'a>(
                 !parts.is_empty() && parts.iter().any(|p| p["type"] != "tool_result")
             });
         if is_user {
-            web_image_paths.clear();
-            // 用户要求历史回显保留全部已受理网页图片：按原始路径关联去重，正文移除全部内部 @路径，不依赖 CLI 只转录的部分附件。
-            for part in content.as_array_mut().into_iter().flatten() {
-                if let Some(text) = part["text"].as_str() {
-                    let mut text = text.to_owned();
-                    for path in row["remote_upload_paths"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                    {
-                        text = text
-                            .lines()
-                            .filter(|line| *line != format!("@{path}"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                    }
-                    part["text"] = json!(text);
-                }
+            self.project_user_turn(row, content);
+        } else {
+            self.project_turn_body_row(row, content);
+        }
+        self.record_row_anchor(row, is_user);
+    }
+
+    fn project_goal_status_row(&mut self, row: &'a Value) {
+        // 用户要求（2026-12-09）：Claude 原生目标自动达成（非 sentinel 且 met=true）在会话流中投影为
+        // 统一 `goalCompleted` 事件行（方案 A）；手动 `/goal clear` 产生的 sentinel=true 记录仍跳过，绝不误报目标达成。
+        let att = &row["attachment"];
+        if att["sentinel"] == true || att["met"] != true {
+            return;
+        }
+        let cond = att["condition"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // 避免同一轮内连续重复写入的同目标 `met=true` 评估附件投影出多条重复的 `goalCompleted` 事件行。
+        let duplicate_in_last_turn = self.turns.last().is_some_and(|turn| {
+            turn["items"].as_array().is_some_and(|items| {
+                items.iter().rev().any(|existing| {
+                    existing["type"] == "goalCompleted"
+                        && existing["backend"] == "claude"
+                        && existing["objective"].as_str() == cond
+                })
+            })
+        });
+        if duplicate_in_last_turn {
+            return;
+        }
+        let native_uuid = row["uuid"].as_str().unwrap_or_default();
+        let fallback_seq = self.turns.len();
+        let item_id = if native_uuid.is_empty() {
+            format!("claude-goal-{fallback_seq}")
+        } else {
+            format!("claude-goal-{native_uuid}")
+        };
+        let duration_ms = att["durationMs"]
+            .as_u64()
+            .or_else(|| {
+                att["durationMs"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.round() as u64)
+            })
+            .filter(|&ms| ms > 0);
+        let item = crate::service_history::build_goal_completed_item(
+            crate::service_history::GoalCompletedSpec {
+                id: item_id,
+                backend: "claude",
+                outcome: "completed",
+                objective: cond,
+                reason: att["reason"].as_str(),
+                completed_at_ms: row["timestampMs"].as_u64(),
+                duration_ms,
+                duration_source: duration_ms.map(|_| "native"),
+                tokens_used: att["tokens"].as_u64(),
+                iterations: att["iterations"].as_u64(),
+                goal_created_at: None,
+            },
+        );
+        let event_id = item["id"].as_str().unwrap_or_default().to_owned();
+        if let Some(turn) = self.turns.last_mut() {
+            if let Some(items) = turn["items"].as_array_mut() {
+                items.push(item);
             }
-            for image in row["web_images"].as_array().into_iter().flatten() {
-                if let Some(path) = image["filename"].as_str()
-                    && web_image_paths.insert(path.to_owned())
-                    && let Some(parts) = content.as_array_mut()
-                {
-                    parts.push(json!({"type":"image","url":image["url"],"_nativePath":path}));
-                }
-            }
-            for part in content.as_array_mut().into_iter().flatten() {
-                if part["type"] == "image" && part["source"]["type"] == "base64" {
-                    *part = json!({"type":"image","url":format!("data:{};base64,{}",
-                        part["source"]["media_type"].as_str().unwrap_or(""),
-                        part["source"]["data"].as_str().unwrap_or(""))});
-                }
-            }
-            let native_user = row["uuid"].as_str().unwrap_or("");
-            let client_id = frame["clients"][native_user]
-                .as_str()
-                .unwrap_or(native_user);
-            let mut turn = json!({"id":client_id,"_nativeUserId":native_user,
-                "_nativeEditable":row["nativeEditable"] == true,
-                "_process":generation,"status":"completed","itemsView":"full","itemsComplete":true,
-                "turnStartedAtMs":row["timestampMs"],
-                "items":[{"id":client_id,"clientId":client_id,"type":"userMessage",
-                    "content":content,"sentAtMs":row["timestampMs"]}]});
-            // 原生任务清单跨轮次延续：新轮次从上一轮的最终清单开始。
-            if let Some(tasks) = turns.last().and_then(tools::carried_tasks) {
-                turn["_claudeTaskSeed"] = tasks;
-            }
-            turns.push(turn);
-        } else if let Some(turn) = turns.last_mut() {
-            if row["type"] == "attachment" {
-                if let Some(user) = turn["items"]
-                    .as_array_mut()
-                    .and_then(|items| items.iter_mut().find(|item| item["type"] == "userMessage"))
-                    && let Some(parts) = user["content"].as_array_mut()
-                {
-                    // 用户要求继续使用现有图片展示；原版 @图片附件并回同条用户消息，不显示连接端临时路径。
-                    if let Some(filename) = row["filename"]
-                        .as_str()
-                        .filter(|_| row["remote_upload"] == true)
-                    {
-                        for part in parts.iter_mut() {
-                            if let Some(text) = part["text"].as_str() {
-                                part["text"] = json!(text.replace(&format!("\n@{filename}"), ""));
-                            }
-                        }
-                        parts.retain(|part| part["text"] != "");
-                    }
-                    if !row["filename"]
-                        .as_str()
-                        .is_some_and(|path| web_image_paths.contains(path))
-                    {
-                        parts.extend(content.as_array().into_iter().flatten().cloned());
-                    }
-                }
-            } else if row["subtype"] == "turn_duration" {
-                turn["_nativeDone"] = json!(true);
-                turn["turnCompletedAtMs"] = row["timestampMs"].clone();
-                if row["durationMs"]
-                    .as_u64()
-                    .is_some_and(|ms| ms <= 9_007_199_254_740_991)
-                {
-                    turn["durationMs"] = row["durationMs"].clone();
-                }
-            } else if row["type"] == "system" && row["subtype"] == "api_retry" {
-                // 记录当前轮次最新一次 API 重试信息；仅在轮次仍运行中时投影为原位重连条，不伪造终态错误。
-                turn["_claudeApiRetry"] = row.clone();
-            } else if matches!(row["type"].as_str(), Some("assistant" | "user")) {
-                if row["type"] == "assistant" && row["isApiErrorMessage"] == true {
-                    // 用户要求统一错误展示且会话报错不能当作正常回复：API 错误行不再投影为普通 agentMessage，
-                    // 改为写入结构化 turn.error 与 failed 终态，保留原文、错误码及结束时间。
-                    let error_obj = claude_api_error_value(row, &content);
-                    turn["status"] = json!("failed");
-                    turn["error"] = error_obj;
-                    turn["_nativeDone"] = json!(true);
-                    if !row["timestampMs"].is_null() {
-                        turn["turnCompletedAtMs"] = row["timestampMs"].clone();
-                    }
-                    if let Some(obj) = turn.as_object_mut() {
-                        obj.remove("_claudeApiRetry");
-                    }
-                    if verify_replies
-                        && let Some(native_user) = turn["_nativeUserId"].as_str()
-                        && let Some(client) = frame["clients"][native_user].as_str()
-                    {
-                        reply_evidence.observe(client, native_user, row);
-                    }
-                } else {
-                    if verify_replies
-                        && let Some(native_user) = turn["_nativeUserId"].as_str()
-                        && let Some(client) = frame["clients"][native_user].as_str()
-                    {
-                        reply_evidence.observe(client, native_user, row);
-                    }
-                    tools::confirm_task_continuation(turn, row);
-                    let mut native_frame = row.clone();
-                    native_frame["message"]["content"] = content;
-                    project_frame(turn, &native_frame);
-                    subagents::observe_result(turn, &native_frame);
-                    if row["type"] == "assistant"
-                        && let Some(obj) = turn.as_object_mut()
-                    {
-                        obj.remove("_claudeApiRetry");
-                    }
-                    if frame["subagentReadOnly"] == true
-                        && row["type"] == "assistant"
-                        && matches!(
-                            row["message"]["stop_reason"].as_str(),
-                            Some("end_turn" | "stop_sequence")
-                        )
-                    {
-                        // 子代理原生 end_turn 结束的是本次输入轮次；不得把多次续聊合并，或将等待下一次输入计入执行耗时。
-                        turn["_nativeDone"] = json!(true);
-                        turn["turnCompletedAtMs"] = row["timestampMs"].clone();
-                    }
+        } else {
+            let turn_id = if native_uuid.is_empty() {
+                format!("goal-{fallback_seq}")
+            } else {
+                format!("goal-{native_uuid}")
+            };
+            self.turns.push(json!({
+                "id": turn_id,
+                "_nativeUserId": row["uuid"],
+                "_nativeDone": true,
+                "status": "completed",
+                "itemsComplete": true,
+                "items": [item],
+            }));
+        }
+        if !native_uuid.is_empty() {
+            self.native_positions
+                .insert(native_uuid.to_owned(), (self.turns.len() - 1, event_id));
+        }
+    }
+
+    fn project_compact_boundary_row(&mut self, row: &'a Value) {
+        let mut event = self
+            .compactions
+            .iter()
+            .find(|event| event["nativeId"] == row["uuid"])
+            .cloned()
+            .unwrap_or_else(|| json!({"id":row["uuid"]}));
+        event["status"] = json!("completed");
+        event["nativeId"] = row["uuid"].clone();
+        if let Some(at) = row["timestampMs"].as_u64().filter(|n| *n > 0) {
+            event["completedAtMs"] = json!(at);
+        }
+        if let Some(trigger) = row["compactMetadata"]["trigger"].as_str() {
+            event["source"] = json!(trigger);
+        }
+        for key in ["preTokens", "postTokens", "durationMs"] {
+            if let Some(value) = row["compactMetadata"][key].as_u64() {
+                event[key] = json!(value);
+                if key == "durationMs" {
+                    event["compactionDurationSource"] = json!("native");
                 }
             }
         }
-        if let Some(index) = turns.len().checked_sub(1) {
+        // 刷新历史时同样只读取这条压缩边界的显式型号；不能把后续消息或当前会话模型当作压缩模型。
+        let model = ["compactionModel", "model"].iter().find_map(|key| {
+            row["compactMetadata"][*key]
+                .as_str()
+                .and_then(crate::compaction_facts::model)
+        });
+        crate::compaction_facts::set_model(&mut event, model, "native");
+        let Some(mut item) = native_controls::compaction_item(&event) else {
+            return;
+        };
+        let item_id = item["id"].as_str().unwrap_or_default().to_owned();
+        if let Some(turn) = self.turns.last_mut() {
+            // 未观察到开始的历史按边界前的原生记录定位；仅真实轮次结束锚点允许放在文件卡片、清单之后。
+            if let Some(after) = turn["items"]
+                .as_array()
+                .and_then(|items| items.last())
+                .and_then(|item| item["id"].as_str())
+            {
+                native_controls::set_compaction_anchor(
+                    &mut item,
+                    after,
+                    self.previous_native_anchor
+                        .as_ref()
+                        .is_some_and(|id| self.ended_anchors.contains(id)),
+                );
+            }
+            if let Some(items) = turn["items"].as_array_mut() {
+                items.push(item);
+            }
+        } else {
+            self.turns.push(
+                json!({"id":format!("compact-{}",row["uuid"].as_str().unwrap_or("")),
+                "_nativeUserId":row["uuid"],"_nativeDone":true,"status":"completed",
+                "itemsComplete":true,"items":[item]}),
+            );
+        }
+        if let Some(id) = row["uuid"].as_str() {
+            self.native_positions
+                .insert(id.to_owned(), (self.turns.len() - 1, item_id));
+        }
+    }
+
+    fn project_native_interruption_row(&mut self, row: &'a Value, response: &str, text: &str) {
+        let owner = self
+            .native_owners
+            .get(response)
+            .copied()
+            .or_else(|| {
+                row["parentUuid"]
+                    .as_str()
+                    .and_then(|id| self.native_owners.get(id).copied())
+            })
+            .or_else(|| {
+                self.turns
+                    .len()
+                    .checked_sub(1)
+                    .filter(|index| self.turns[*index]["_nativeDone"] != true)
+            });
+        if let Some(index) = owner {
+            let turn = &mut self.turns[index];
+            if turn["status"] != "failed" {
+                turn["status"] = json!("interrupted");
+            }
+            turn["_nativeDone"] = json!(true);
+            turn["turnCompletedAtMs"] = row["timestampMs"].clone();
+            turn["nativeInterruption"] = json!({"source":"claude","id":row["uuid"],
+                "responseId":response,"text":text});
             if let Some(id) = row["uuid"].as_str() {
-                native_owners.insert(id, index);
-                if let Some(item_id) = turns[index]["items"]
+                self.native_owners.insert(id, index);
+            }
+        }
+        // 原生控制记录只结束关联轮次，后面的工具结果仍归原问题，不能制造新的用户气泡。
+    }
+
+    /// 投影真实用户消息为新轮次：清洗内部上传路径、恢复网页图片并继承任务清单种子。
+    fn project_user_turn(&mut self, row: &'a Value, mut content: Value) {
+        self.web_image_paths.clear();
+        // 用户要求历史回显保留全部已受理网页图片：按原始路径关联去重，正文移除全部内部 @路径，不依赖 CLI 只转录的部分附件。
+        for part in content.as_array_mut().into_iter().flatten() {
+            if let Some(text) = part["text"].as_str() {
+                let mut text = text.to_owned();
+                for path in row["remote_upload_paths"]
                     .as_array()
-                    .and_then(|items| items.last())
-                    .and_then(|item| item["id"].as_str())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
                 {
-                    native_positions.insert(id.to_owned(), (index, item_id.to_owned()));
-                    if is_user || row["type"] == "assistant" || row["subtype"] == "turn_duration" {
-                        previous_native_anchor = Some(id.to_owned());
+                    text = text
+                        .lines()
+                        .filter(|line| *line != format!("@{path}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
+                part["text"] = json!(text);
+            }
+        }
+        for image in row["web_images"].as_array().into_iter().flatten() {
+            if let Some(path) = image["filename"].as_str()
+                && self.web_image_paths.insert(path.to_owned())
+                && let Some(parts) = content.as_array_mut()
+            {
+                parts.push(json!({"type":"image","url":image["url"],"_nativePath":path}));
+            }
+        }
+        for part in content.as_array_mut().into_iter().flatten() {
+            if part["type"] == "image" && part["source"]["type"] == "base64" {
+                *part = json!({"type":"image","url":format!("data:{};base64,{}",
+                    part["source"]["media_type"].as_str().unwrap_or(""),
+                    part["source"]["data"].as_str().unwrap_or(""))});
+            }
+        }
+        let native_user = row["uuid"].as_str().unwrap_or("");
+        let client_id = self.frame["clients"][native_user]
+            .as_str()
+            .unwrap_or(native_user);
+        let mut turn = json!({"id":client_id,"_nativeUserId":native_user,
+            "_nativeEditable":row["nativeEditable"] == true,
+            "_process":self.generation,"status":"completed","itemsView":"full","itemsComplete":true,
+            "turnStartedAtMs":row["timestampMs"],
+            "items":[{"id":client_id,"clientId":client_id,"type":"userMessage",
+                "content":content,"sentAtMs":row["timestampMs"]}]});
+        // 原生任务清单跨轮次延续：新轮次从上一轮的最终清单开始。
+        if let Some(tasks) = self.turns.last().and_then(tools::carried_tasks) {
+            turn["_claudeTaskSeed"] = tasks;
+        }
+        self.turns.push(turn);
+    }
+
+    /// 投影归属到当前末尾轮次的附件图片、耗时结束、API 重试以及助手/工具帧。
+    fn project_turn_body_row(&mut self, row: &'a Value, content: Value) {
+        let Some(turn) = self.turns.last_mut() else {
+            return;
+        };
+        if row["type"] == "attachment" {
+            if let Some(user) = turn["items"]
+                .as_array_mut()
+                .and_then(|items| items.iter_mut().find(|item| item["type"] == "userMessage"))
+                && let Some(parts) = user["content"].as_array_mut()
+            {
+                // 用户要求继续使用现有图片展示；原版 @图片附件并回同条用户消息，不显示连接端临时路径。
+                if let Some(filename) = row["filename"]
+                    .as_str()
+                    .filter(|_| row["remote_upload"] == true)
+                {
+                    for part in parts.iter_mut() {
+                        if let Some(text) = part["text"].as_str() {
+                            part["text"] = json!(text.replace(&format!("\n@{filename}"), ""));
+                        }
                     }
+                    parts.retain(|part| part["text"] != "");
+                }
+                if !row["filename"]
+                    .as_str()
+                    .is_some_and(|path| self.web_image_paths.contains(path))
+                {
+                    parts.extend(content.as_array().into_iter().flatten().cloned());
                 }
             }
-            if row["type"] == "assistant"
-                && let Some(id) = row["message"]["id"].as_str()
+        } else if row["subtype"] == "turn_duration" {
+            turn["_nativeDone"] = json!(true);
+            turn["turnCompletedAtMs"] = row["timestampMs"].clone();
+            if row["durationMs"]
+                .as_u64()
+                .is_some_and(|ms| ms <= 9_007_199_254_740_991)
             {
-                native_owners.insert(id, index);
+                turn["durationMs"] = row["durationMs"].clone();
+            }
+        } else if row["type"] == "system" && row["subtype"] == "api_retry" {
+            // 记录当前轮次最新一次 API 重试信息；仅在轮次仍运行中时投影为原位重连条，不伪造终态错误。
+            turn["_claudeApiRetry"] = row.clone();
+        } else if matches!(row["type"].as_str(), Some("assistant" | "user")) {
+            if row["type"] == "assistant" && row["isApiErrorMessage"] == true {
+                // 用户要求统一错误展示且会话报错不能当作正常回复：API 错误行不再投影为普通 agentMessage，
+                // 改为写入结构化 turn.error 与 failed 终态，保留原文、错误码及结束时间。
+                let error_obj = claude_api_error_value(row, &content);
+                turn["status"] = json!("failed");
+                turn["error"] = error_obj;
+                turn["_nativeDone"] = json!(true);
+                if !row["timestampMs"].is_null() {
+                    turn["turnCompletedAtMs"] = row["timestampMs"].clone();
+                }
+                if let Some(obj) = turn.as_object_mut() {
+                    obj.remove("_claudeApiRetry");
+                }
+                if self.verify_replies
+                    && let Some(native_user) = turn["_nativeUserId"].as_str()
+                    && let Some(client) = self.frame["clients"][native_user].as_str()
+                {
+                    self.reply_evidence.observe(client, native_user, row);
+                }
+            } else {
+                if self.verify_replies
+                    && let Some(native_user) = turn["_nativeUserId"].as_str()
+                    && let Some(client) = self.frame["clients"][native_user].as_str()
+                {
+                    self.reply_evidence.observe(client, native_user, row);
+                }
+                tools::confirm_task_continuation(turn, row);
+                let mut native_frame = row.clone();
+                native_frame["message"]["content"] = content;
+                project_frame(turn, &native_frame);
+                subagents::observe_result(turn, &native_frame);
+                if row["type"] == "assistant"
+                    && let Some(obj) = turn.as_object_mut()
+                {
+                    obj.remove("_claudeApiRetry");
+                }
+                if self.frame["subagentReadOnly"] == true
+                    && row["type"] == "assistant"
+                    && matches!(
+                        row["message"]["stop_reason"].as_str(),
+                        Some("end_turn" | "stop_sequence")
+                    )
+                {
+                    // 子代理原生 end_turn 结束的是本次输入轮次；不得把多次续聊合并，或将等待下一次输入计入执行耗时。
+                    turn["_nativeDone"] = json!(true);
+                    turn["turnCompletedAtMs"] = row["timestampMs"].clone();
+                }
             }
         }
     }
-    if let Some(turn) = turns.last_mut()
-        && turn["_nativeDone"] != true
-        && turn["status"] != "failed"
-    {
+
+    fn record_row_anchor(&mut self, row: &'a Value, is_user: bool) {
+        let Some(index) = self.turns.len().checked_sub(1) else {
+            return;
+        };
+        if let Some(id) = row["uuid"].as_str() {
+            self.native_owners.insert(id, index);
+            if let Some(item_id) = self.turns[index]["items"]
+                .as_array()
+                .and_then(|items| items.last())
+                .and_then(|item| item["id"].as_str())
+            {
+                self.native_positions
+                    .insert(id.to_owned(), (index, item_id.to_owned()));
+                if is_user || row["type"] == "assistant" || row["subtype"] == "turn_duration" {
+                    self.previous_native_anchor = Some(id.to_owned());
+                }
+            }
+        }
+        if row["type"] == "assistant"
+            && let Some(id) = row["message"]["id"].as_str()
+        {
+            self.native_owners.insert(id, index);
+        }
+    }
+
+    /// 按实时 `native_status` 收敛末尾未标记 `_nativeDone` 轮次的运行/撤回/结束状态。
+    fn settle_latest_turn_status(&mut self) {
+        let Some(turn) = self.turns.last_mut() else {
+            return;
+        };
+        if turn["_nativeDone"] == true || turn["status"] == "failed" {
+            return;
+        }
         let accepted_without_reply = turn["_nativeUserId"]
             .as_str()
-            .is_some_and(|native| frame["clients"][native].is_string())
+            .is_some_and(|native| self.frame["clients"][native].is_string())
             && turn["items"]
                 .as_array()
                 .is_some_and(|items| items.iter().all(|item| item["type"] == "userMessage"));
         // 出字前停止：连接端依据终端输入框确认原生已撤回本条输入（见 claude_shared.py withdrawn_prompt）。
         let withdrawn = turn["_nativeUserId"]
             .as_str()
-            .is_some_and(|native| frame["native_status"]["withdrawnPrompt"] == native)
+            .is_some_and(|native| self.frame["native_status"]["withdrawnPrompt"] == native)
             && turn["items"]
                 .as_array()
                 .is_some_and(|items| items.iter().all(|item| item["type"] == "userMessage"));
-        let ended_at = frame["native_status"]["endedAtMs"].as_u64();
+        let ended_at = self.frame["native_status"]["endedAtMs"].as_u64();
         let ended_without_reply = accepted_without_reply
-            && frame["native_status"]["tempo"] == "idle"
+            && self.frame["native_status"]["tempo"] == "idle"
             && matches!(
-                frame["native_status"]["state"].as_str(),
+                self.frame["native_status"]["state"].as_str(),
                 Some("done" | "ended")
             )
             && ended_at
@@ -1129,13 +1214,13 @@ pub(super) fn project_anchored_history<'a>(
             turn["_nativeEndedWithoutReply"] = json!(true);
             turn["turnCompletedAtMs"] = json!(ended_at);
         } else if matches!(
-            frame["native_status"]["tempo"].as_str(),
+            self.frame["native_status"]["tempo"].as_str(),
             Some("active" | "blocked")
         ) {
             turn["status"] = json!("inProgress");
-        } else if frame["native_status"]["state"] == "stopped" {
+        } else if self.frame["native_status"]["state"] == "stopped" {
             turn["status"] = json!("interrupted");
-        } else if frame["native_status"]["state"] == "failed" {
+        } else if self.frame["native_status"]["state"] == "failed" {
             turn["status"] = json!("failed");
         } else {
             // 用户要求发送期间不闪现“已停止”：原生用户消息可先于工作状态落盘，idle/未知不是中断证据。
@@ -1147,146 +1232,163 @@ pub(super) fn project_anchored_history<'a>(
             });
         }
     }
-    tools::apply_command_receipts(&mut turns, &frame["background_task_results"]);
-    tools::settle_background(&mut turns, &frame["native_status"]);
-    let latest = turns.len().checked_sub(1);
-    for (index, turn) in turns.iter_mut().enumerate() {
-        turn["_metricsVersion"] = json!(2);
-        let is_latest = Some(index) == latest;
-        // 兜底投影 SDK `result.is_error == true`（JSONL 尚未写入 isApiErrorMessage 时）。
-        // 严格核对用户轮次归属：禁止在 userUuids 为空时把旧的已完成正常回复误写成失败。
-        if is_latest
-            && turn["error"].is_null()
-            && frame["sdk_turn_error"].is_object()
-            && turn["status"] != "inProgress"
+
+    /// 回填后台任务状态、SDK 轮次错误兜底、活跃 API 重试条以及未完成项终态。
+    fn finalize_turns(&mut self) {
+        tools::apply_command_receipts(&mut self.turns, &self.frame["background_task_results"]);
+        tools::settle_background(&mut self.turns, &self.frame["native_status"]);
+        let latest = self.turns.len().checked_sub(1);
+        for (index, turn) in self.turns.iter_mut().enumerate() {
+            turn["_metricsVersion"] = json!(2);
+            let is_latest = Some(index) == latest;
+            if is_latest {
+                apply_sdk_turn_error_fallback(turn, self.frame);
+            }
+            let recorded_retry = turn
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_claudeApiRetry"));
+            if is_latest && turn["status"] == "inProgress" && turn["error"].is_null() {
+                apply_live_claude_api_retry(turn, self.frame, recorded_retry.as_ref());
+            }
+            if turn["nativeInterruption"]["source"] == "claude"
+                || is_latest && turn["status"] != "inProgress"
+            {
+                let unfinished = match turn["status"].as_str() {
+                    Some("interrupted") => "interrupted",
+                    Some("failed") => "failed",
+                    _ => "unknown",
+                };
+                for item in turn["items"].as_array_mut().into_iter().flatten() {
+                    if item["status"] == "inProgress" {
+                        item["status"] = json!(unfinished);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(
+        mut self,
+    ) -> (
+        Vec<Value>,
+        Option<native_controls::CompactionAnchor>,
+        std::collections::HashSet<&'a str>,
+    ) {
+        project_shared_setting_changes(self.frame, &mut self.turns, &self.native_owners);
+        if let (Some(turn), Some(basis)) = (self.turns.last_mut(), shared_preview_basis(self.frame))
         {
-            let sdk_err = &frame["sdk_turn_error"];
+            turn["_nativePreviewBasis"] = json!(basis);
+        }
+        // 保留最近可定位的原生 UUID 即可；无需为手机的单条开始通知常驻整份消息索引。
+        let anchor = self.frame["compaction_anchor"].as_str().and_then(|uuid| {
+            let (i, item) = self.native_positions.get(uuid)?;
+            Some(native_controls::CompactionAnchor {
+                uuid: uuid.to_owned(),
+                turn: self.turns[*i]["id"].as_str()?.to_owned(),
+                item: item.clone(),
+                after_turn: self.ended_anchors.contains(uuid),
+            })
+        });
+        native_controls::project_compactions(
+            self.compactions,
+            &mut self.turns,
+            &self.native_positions,
+            &self.ended_anchors,
+        );
+        (self.turns, anchor, self.reply_evidence.completed)
+    }
+}
+
+/// 兜底投影 SDK `result.is_error == true`（JSONL 尚未写入 isApiErrorMessage 时）。
+/// 严格核对用户轮次归属：禁止在 userUuids 为空时把旧的已完成正常回复误写成失败。
+fn apply_sdk_turn_error_fallback(turn: &mut Value, frame: &Value) {
+    if !turn["error"].is_null()
+        || !frame["sdk_turn_error"].is_object()
+        || turn["status"] == "inProgress"
+    {
+        return;
+    }
+    let sdk_err = &frame["sdk_turn_error"];
+    let native_user = turn["_nativeUserId"].as_str().unwrap_or("");
+    let mapped_client = (!native_user.is_empty())
+        .then(|| frame["clients"][native_user].as_str())
+        .flatten();
+    let turn_id = turn["id"].as_str().unwrap_or("");
+    let users = sdk_err["userUuids"].as_array();
+    let matches_user = match users {
+        Some(users) if !users.is_empty() => users.iter().filter_map(Value::as_str).any(|u| {
+            (!native_user.is_empty() && u == native_user)
+                || mapped_client.is_some_and(|client| u == client)
+                || (!turn_id.is_empty() && u == turn_id)
+        }),
+        _ => {
+            let has_reply = turn["items"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| !matches!(item["type"].as_str(), Some("userMessage" | "error")))
+            });
+            let unfinished_or_empty = !has_reply
+                && (matches!(
+                    turn["status"].as_str(),
+                    Some("pending" | "unknown" | "failed")
+                ) || turn["_nativeEndedWithoutReply"] == true);
+            let time_ok = match (sdk_err["atMs"].as_u64(), turn["turnStartedAtMs"].as_u64()) {
+                (Some(err_at), Some(started_at)) if started_at > 0 => err_at >= started_at,
+                _ => true,
+            };
+            unfinished_or_empty && time_ok
+        }
+    };
+    if matches_user {
+        let message = sdk_err["message"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Claude 请求执行失败");
+        let mut err_obj = json!({"source": "claude", "message": message});
+        if let Some(code) = extract_claude_http_status_code(None, message) {
+            err_obj["statusCode"] = json!(code);
+        }
+        if let Some(subtype) = sdk_err["subtype"].as_str().filter(|s| !s.is_empty()) {
+            err_obj["errorCode"] = json!(subtype);
+        }
+        turn["status"] = json!("failed");
+        turn["error"] = err_obj;
+        turn["_nativeDone"] = json!(true);
+        if turn["turnCompletedAtMs"].is_null() && !sdk_err["atMs"].is_null() {
+            turn["turnCompletedAtMs"] = sdk_err["atMs"].clone();
+        }
+    }
+}
+
+/// 在运行中最新轮次末尾原位挂载当前有效的 API 重试状态行。
+fn apply_live_claude_api_retry(turn: &mut Value, frame: &Value, recorded_retry: Option<&Value>) {
+    let streaming_recovered = frame["sdk_api_retry_cleared"] == true;
+    let live_retry = frame
+        .get("sdk_api_retry")
+        .filter(|retry| {
+            if !retry.is_object() {
+                return false;
+            }
             let native_user = turn["_nativeUserId"].as_str().unwrap_or("");
             let mapped_client = (!native_user.is_empty())
                 .then(|| frame["clients"][native_user].as_str())
                 .flatten();
-            let turn_id = turn["id"].as_str().unwrap_or("");
-            let users = sdk_err["userUuids"].as_array();
-            let matches_user = match users {
-                Some(users) if !users.is_empty() => {
-                    users.iter().filter_map(Value::as_str).any(|u| {
+            retry["userUuids"].as_array().is_none_or(|users| {
+                users.is_empty()
+                    || users.iter().filter_map(Value::as_str).any(|u| {
                         (!native_user.is_empty() && u == native_user)
                             || mapped_client.is_some_and(|client| u == client)
-                            || (!turn_id.is_empty() && u == turn_id)
                     })
-                }
-                _ => {
-                    let has_reply = turn["items"].as_array().is_some_and(|items| {
-                        items.iter().any(|item| {
-                            !matches!(item["type"].as_str(), Some("userMessage" | "error"))
-                        })
-                    });
-                    let unfinished_or_empty = !has_reply
-                        && (matches!(
-                            turn["status"].as_str(),
-                            Some("pending" | "unknown" | "failed")
-                        ) || turn["_nativeEndedWithoutReply"] == true);
-                    let time_ok = match (sdk_err["atMs"].as_u64(), turn["turnStartedAtMs"].as_u64())
-                    {
-                        (Some(err_at), Some(started_at)) if started_at > 0 => err_at >= started_at,
-                        _ => true,
-                    };
-                    unfinished_or_empty && time_ok
-                }
-            };
-            if matches_user {
-                let message = sdk_err["message"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("Claude 请求执行失败");
-                let mut err_obj = json!({"source": "claude", "message": message});
-                if let Some(code) = extract_claude_http_status_code(None, message) {
-                    err_obj["statusCode"] = json!(code);
-                }
-                if let Some(subtype) = sdk_err["subtype"].as_str().filter(|s| !s.is_empty()) {
-                    err_obj["errorCode"] = json!(subtype);
-                }
-                turn["status"] = json!("failed");
-                turn["error"] = err_obj;
-                turn["_nativeDone"] = json!(true);
-                if turn["turnCompletedAtMs"].is_null() && !sdk_err["atMs"].is_null() {
-                    turn["turnCompletedAtMs"] = sdk_err["atMs"].clone();
-                }
-            }
-        }
-        let recorded_retry = turn
-            .as_object_mut()
-            .and_then(|obj| obj.remove("_claudeApiRetry"));
-        if is_latest && turn["status"] == "inProgress" && turn["error"].is_null() {
-            let streaming_recovered = frame["sdk_api_retry_cleared"] == true;
-            let live_retry = frame
-                .get("sdk_api_retry")
-                .filter(|retry| {
-                    if !retry.is_object() {
-                        return false;
-                    }
-                    let native_user = turn["_nativeUserId"].as_str().unwrap_or("");
-                    let mapped_client = (!native_user.is_empty())
-                        .then(|| frame["clients"][native_user].as_str())
-                        .flatten();
-                    retry["userUuids"].as_array().is_none_or(|users| {
-                        users.is_empty()
-                            || users.iter().filter_map(Value::as_str).any(|u| {
-                                (!native_user.is_empty() && u == native_user)
-                                    || mapped_client.is_some_and(|client| u == client)
-                            })
-                    })
-                })
-                .or_else(|| {
-                    (!streaming_recovered)
-                        .then_some(recorded_retry.as_ref())
-                        .flatten()
-                });
-            if let Some(turn_id) = turn["id"].as_str().map(str::to_owned)
-                && let Some(retry_item) =
-                    live_retry.and_then(|retry| claude_retry_item(&turn_id, retry))
-                && let Some(items) = turn["items"].as_array_mut()
-            {
-                items.retain(|item| item["id"] != retry_item["id"]);
-                items.push(retry_item);
-            }
-        }
-        if turn["nativeInterruption"]["source"] == "claude"
-            || is_latest && turn["status"] != "inProgress"
-        {
-            let unfinished = match turn["status"].as_str() {
-                Some("interrupted") => "interrupted",
-                Some("failed") => "failed",
-                _ => "unknown",
-            };
-            for item in turn["items"].as_array_mut().into_iter().flatten() {
-                if item["status"] == "inProgress" {
-                    item["status"] = json!(unfinished);
-                }
-            }
-        }
-    }
-    project_shared_setting_changes(frame, &mut turns, &native_owners);
-    if let (Some(turn), Some(basis)) = (turns.last_mut(), shared_preview_basis(frame)) {
-        turn["_nativePreviewBasis"] = json!(basis);
-    }
-    // 保留最近可定位的原生 UUID 即可；无需为手机的单条开始通知常驻整份消息索引。
-    let anchor = frame["compaction_anchor"].as_str().and_then(|uuid| {
-        let (i, item) = native_positions.get(uuid)?;
-        Some(native_controls::CompactionAnchor {
-            uuid: uuid.to_owned(),
-            turn: turns[*i]["id"].as_str()?.to_owned(),
-            item: item.clone(),
-            after_turn: ended_anchors.contains(uuid),
+            })
         })
-    });
-    native_controls::project_compactions(
-        compactions,
-        &mut turns,
-        &native_positions,
-        &ended_anchors,
-    );
-    (turns, anchor, reply_evidence.completed)
+        .or_else(|| (!streaming_recovered).then_some(recorded_retry).flatten());
+    if let Some(turn_id) = turn["id"].as_str().map(str::to_owned)
+        && let Some(retry_item) = live_retry.and_then(|retry| claude_retry_item(&turn_id, retry))
+        && let Some(items) = turn["items"].as_array_mut()
+    {
+        items.retain(|item| item["id"] != retry_item["id"]);
+        items.push(retry_item);
+    }
 }
 
 /// 提取 Claude API 错误中的真实上游 HTTP 状态码（仅限 400–599；不伪造或猜测状态码）。
