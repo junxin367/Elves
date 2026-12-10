@@ -290,7 +290,9 @@ function createPrioritySidebarHarness({
   const savedPatches = [];
   const selectedCalls = [];
   const notices = [];
+  const loadSidebarCalls = [];
   const unsentDraftIds = new Set();
+  const sidebarDeferredReadRefreshIds = new Set();
   const scopeFor = sess => (sess?.device ? JSON.stringify([sess.device.id, sess.device.createdAtMs]) : null);
   const initialSession = { device: { id: "device-a", createdAtMs: 1 }, readOnly };
   const sharedSettingsState = {
@@ -382,12 +384,14 @@ function createPrioritySidebarHarness({
     threadDeletionConflict: () => false,
     independentThreadWindowAvailable: () => false,
     threadOpenInMenu: () => [],
-    threadMenuOptions: () => [],
+    threadMenuOptions: (_item, opts) => (opts?.removeFromPriority ? [{ value: "removeFromPriority", ...opts.removeFromPriority }] : []),
     bindSidebarRowMenu() {},
     rowMenu: (id, label, options) => Object.assign(element("button", "row-menu-button"), { id, menuOptions: options }),
     priorityClearRequest: null,
     enabledInstanceIds: () => ["codex:local", "claude:local", "antigravity:local"],
-    loadSidebar: async () => {},
+    pageLeaving: false,
+    sidebarDeferredReadRefreshIds,
+    loadSidebar: async (cursor, opts) => { loadSidebarCalls.push({ cursor, opts }); },
     activePopup: null,
     fitPopup() {},
     renderPopup() {},
@@ -424,6 +428,12 @@ function createPrioritySidebarHarness({
     const body = document.getElementById("sidebar-section-list%3Apriority");
     return body ? body.querySelectorAll(".thread-row").map(n => n.dataset.threadId) : [];
   };
+  const priorityRemoveOption = id => {
+    const body = document.getElementById("sidebar-section-list%3Apriority");
+    const row = body ? body.querySelectorAll(".thread-row").find(n => n.dataset.threadId === id) : null;
+    const btn = row?.querySelector(".row-menu-button");
+    return btn?.menuOptions?.find(opt => opt.value === "removeFromPriority") || null;
+  };
   const threadById = id => context.sidebar.recent.find(t => t.id === id);
   const emitWindowEvent = (type, event) => {
     for (const fn of windowListeners.get(type) || []) fn(event);
@@ -435,7 +445,8 @@ function createPrioritySidebarHarness({
   context.renderSidebar();
   return {
     context, workspace, root, document, localStorage, savedPatches, selectedCalls, notices,
-    unsentDraftIds, priorityIdsRendered, threadById, emitWindowEvent, advanceTime
+    loadSidebarCalls, unsentDraftIds, sidebarDeferredReadRefreshIds, priorityIdsRendered,
+    priorityRemoveOption, threadById, emitWindowEvent, advanceTime
   };
 }
 
@@ -1244,9 +1255,13 @@ test("焦点会话保位与切离缓冲：点进未读原地不掉位，续聊�
   assert.deepEqual(h.priorityIdsRendered(), ["t2", "t3", "t4", "t6", "t1", "t5"],
     "停留当前会话期间持续原地保位，不因已读立即下沉");
 
-  // 保护期内顶部“清除已读会话”仍按真实空闲已读资格实时可用（不被焦点保位拦截）
+  // 保护期内 t2 的“移出分组”应保持锁定（避免未下沉前与“移出分组”状态割裂），已下沉的 t1 仍可移出且顶部清除按钮仍覆盖已下沉项
   const clearBtn = h.document.getElementById("clear-recent-priority");
-  assert.ok(clearBtn, "保位中的已读空闲会话仍应保持真实可清除资格");
+  assert.ok(clearBtn, "存在已下沉空闲已读会话 t1/t5 时顶部清除按钮仍应显示");
+  const t2RemoveProtected = h.priorityRemoveOption("t2");
+  assert.equal(t2RemoveProtected?.disabled, true, "焦点保位期间 t2 的移出分组必须保持禁用");
+  assert.equal(t2RemoveProtected?.disabledReason, "保护期内暂不可移出分组，下沉后可移出");
+  assert.equal(h.priorityRemoveOption("t1")?.disabled, false, "已下沉的空闲已读会话 t1 不受保位锁定影响");
 
   // 2) 用户在 t2 看完后直接发新消息继续沟通 -> 转为 active，取消保位，全程零跳位且稳居第 1 位
   h.threadById("t2").status = { type: "active" };
@@ -1430,4 +1445,509 @@ test("交互防误触：鼠标悬停优先事项区或侧栏弹层展开期间�
   h.advanceTime(250);
   assert.deepEqual(h.priorityIdsRendered(), ["t6", "t4", "t3", "t2", "t1", "t5"],
     "侧栏菜单关闭后须自动结算已到期沉降项");
+});
+
+test("保护期同步锁定移出分组，正式下沉时若缺服务端清除资格则自动后台补拉解锁并去重 5 秒定时器", () => {
+  const h = createPrioritySidebarHarness({
+    prioritySort: "status",
+    recentPriorityClearableIds: [],
+  });
+  // t2(未读)、t6(执行/等待中) 都在待处理层
+  assert.deepEqual(h.priorityIdsRendered(), ["t2", "t3", "t4", "t6", "t1", "t5"]);
+
+  // 1) 点进 t2 标已读（此时服务端 recentPriorityClearableIds 尚未刷新，且 t2 已登记进待补拉集合）
+  h.context.selectedId = "t2";
+  h.context.thread = { id: "t2", requests: [] };
+  h.threadById("t2").hasUnreadTurn = false;
+  h.threadById("t2").priority = { attentionState: "idle", active: false };
+  h.sidebarDeferredReadRefreshIds.add("t2");
+  h.context.renderSidebar();
+
+  assert.equal(h.priorityRemoveOption("t2")?.disabled, true, "焦点保位期间移出分组禁用");
+  assert.equal(h.priorityRemoveOption("t2")?.disabledReason, "保护期内暂不可移出分组，下沉后可移出");
+  assert.equal(h.document.getElementById("clear-recent-priority"), null, "仅存在保护期会话时不显示顶部清除按钮");
+  assert.equal(h.loadSidebarCalls.length, 0, "保护期内不得提前触发侧栏补拉");
+
+  // 2) 切离 t2 到 t3 -> 进入 4000ms 切离宽限期，3999ms 时仍在等待中会话前面且按钮保持禁用
+  h.context.selectedId = "t3";
+  h.context.thread = { id: "t3", requests: [] };
+  h.context.renderSidebar();
+  h.advanceTime(3_999);
+  assert.deepEqual(h.priorityIdsRendered(), ["t2", "t3", "t4", "t6", "t1", "t5"]);
+  assert.equal(h.priorityRemoveOption("t2")?.disabled, true, "切离宽限期内移出分组仍须禁用");
+  assert.equal(h.loadSidebarCalls.length, 0);
+
+  // 3) 4000ms 到期正式下沉到 t6 后面 -> 立即触发一次后台 fresh loadSidebar 并清除待补拉去重标记
+  h.advanceTime(1);
+  assert.deepEqual(h.priorityIdsRendered(), ["t3", "t4", "t6", "t2", "t1", "t5"]);
+  assert.equal(h.loadSidebarCalls.length, 1, "正式下沉且缺 recentPriorityClearableIds 时必须立即后台补拉侧栏");
+  assert.deepEqual(JSON.parse(JSON.stringify(h.loadSidebarCalls[0])), { cursor: null, opts: { fresh: true, resourcePriority: "background" } });
+  assert.equal(h.sidebarDeferredReadRefreshIds.has("t2"), false, "下沉已接管补拉后应清掉待补拉标记，避免 5 秒定时器重复拉取");
+
+  // 4) 补拉返回含 t2 的 recentPriorityClearableIds -> 立刻解锁移出分组与清除已读会话
+  h.context.sidebar.recentPriorityClearableIds = ["t2"];
+  h.context.renderSidebar();
+  assert.equal(h.priorityRemoveOption("t2")?.disabled, false, "补拉完成后已下沉会话应立即可移出分组");
+  assert.ok(h.document.getElementById("clear-recent-priority"), "补拉完成后顶部清除按钮应立即可用");
+
+  // 5) 若保护期结束前已提前拿到服务端清除资格（如 5 秒预热已完成），则保护期内仍禁用，下沉瞬间 0 次多余请求直接解锁
+  h.context.selectedId = "t4";
+  h.context.thread = { id: "t4", requests: [] };
+  h.threadById("t4").hasUnreadTurn = false;
+  h.threadById("t4").priority = { attentionState: "idle", active: false };
+  h.context.sidebar.recentPriorityClearableIds = ["t2", "t4"];
+  h.context.renderSidebar();
+  assert.equal(h.priorityRemoveOption("t4")?.disabled, true, "即使已预热清除资格，保护期内仍须锁定移出分组");
+
+  h.context.selectedId = "t6";
+  h.context.thread = { id: "t6", requests: [] };
+  h.context.renderSidebar();
+  h.advanceTime(4_000);
+  assert.deepEqual(h.priorityIdsRendered(), ["t3", "t6", "t4", "t2", "t1", "t5"]);
+  assert.equal(h.loadSidebarCalls.length, 1, "已持有清除资格时下沉瞬间直接解锁，不得重复调用 loadSidebar");
+  assert.equal(h.priorityRemoveOption("t4")?.disabled, false, "预热命中时正式下沉瞬间零延迟解锁移出分组");
+
+  // 6) 离线状态正式下沉时不提前清除 sidebarDeferredReadRefreshIds，也不发起无效补拉
+  h.context.selectedId = "t3";
+  h.context.thread = { id: "t3", requests: [] };
+  h.threadById("t3").hasUnreadTurn = false;
+  h.threadById("t3").priority = { attentionState: "idle", active: false };
+  h.sidebarDeferredReadRefreshIds.add("t3");
+  h.context.renderSidebar();
+  h.context.selectedId = "t6";
+  h.context.thread = { id: "t6", requests: [] };
+  h.context.connected = false;
+  h.context.renderSidebar();
+  h.advanceTime(4_000);
+  assert.deepEqual(h.priorityIdsRendered(), ["t6", "t3", "t4", "t2", "t1", "t5"]);
+  assert.equal(h.loadSidebarCalls.length, 1, "离线时下沉不得发起无效 loadSidebar");
+  assert.equal(h.sidebarDeferredReadRefreshIds.has("t3"), true, "离线未补拉时须保留待补拉标记，避免丢状态");
+});
+
+test("三端统一 5 秒防重复刷新抑制与到期补拉（含 Codex readState、侧边不误抑与非优先事项零请求）", async () => {
+  const clock = createFakeClock();
+  const loadSidebarCalls = [];
+  const sidebarRefreshes = [];
+  const sidebarReadRefreshSuppressions = new Set();
+  const sidebarDeferredReadRefreshIds = new Set();
+  const mutateCalls = [];
+  const makeThread = id => ({
+    id, title: id, hasUnreadTurn: true, status: { type: "idle" },
+    priority: { attentionState: "unread", active: false },
+  });
+  const sidebar = {
+    recent: [makeThread("codex-1"), makeThread("claude-1"), makeThread("agy-1"), makeThread("non-priority-1")],
+    pinnedThreads: [],
+    projects: [],
+    unreadSideThreads: [],
+    recentPriorityIds: ["codex-1", "claude-1", "agy-1"],
+    recentPriorityClearableIds: [],
+  };
+  const context = vm.createContext({
+    Set, Map, Array, Object, Number, String, JSON, Promise, Math,
+    Date: clock.Date,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    document: { hidden: false },
+    session: { device: { id: "device-a", createdAtMs: 1 }, readOnly: false },
+    connected: true,
+    busy: false,
+    sending: false,
+    selectedId: "codex-1",
+    thread: { id: "codex-1", hasUnreadTurn: true, requests: [] },
+    historyInitialized: true,
+    historyError: "",
+    transcriptChecking: false,
+    followMessages: true,
+    messageVersion: 1,
+    sidebar,
+    readMarkRequests: new Map(),
+    sidebarReadRefreshSuppressions,
+    sidebarDeferredReadRefreshIds,
+    sidebarPriorityRefreshSuppressions: new Map(),
+    threadActionReadOnly: () => false,
+    threadDeletionLocked: () => false,
+    threadDeleted: () => false,
+    sessionMenu: { markSideThreadRead() {}, invalidate: () => false },
+    syncSideThreadUnread() {},
+    renderSidebar() {},
+    mutate: async (action, payload) => { mutateCalls.push({ action, payload }); return { ok: true }; },
+    loadSidebar: async (cursor, opts) => { loadSidebarCalls.push({ cursor, opts }); },
+    scheduleSidebarRefresh: () => { sidebarRefreshes.push(clock.now()); },
+    scheduleRelatedMenuRefresh() {},
+    handleRemoteChannelEvent: () => false,
+    dispatchBusEvent() {},
+    ingestForThread: () => null,
+    receiveConversationNaming() {},
+    receiveCompactionLifecycle() {},
+    applySidebarThreadReadState: () => false,
+    applySidebarThreadStatus: () => false,
+    applySidebarThreadTitle: () => false,
+    applySidebarThreadStarted: () => false,
+    applySidebarThreadOutcome: () => false,
+    applySidebarThreadQueue: () => false,
+    normalizeDisplayedUserMessage: item => item,
+    normalizeDisplayedTurnItems: items => items,
+    privateInputScope: () => "scope-a",
+    nativeConnectionVersion: 1,
+    setNativeConnectionVersion() {},
+    receiveDiagnosticRequest() {},
+    retireScheduledMessageRead() {},
+    applyBlockingRequestsSnapshot() {},
+    invalidateBlockingRequests() {},
+    syncAsyncQuestionsInBlockingState() {},
+    blockingRequestState: { requests: [] },
+    rememberRemoteFastPreference() {},
+    rememberPermissionSelection() {},
+    refreshSkillCatalog: async () => {},
+    clearThreadInlineError() {},
+    applyAnchoredCompactionsToLiveStore() {},
+    ingestBackgroundThreadEvent() {},
+    pruneLiveStoreBranch() {},
+    markLiveThreadStale() {},
+    removeLiveThreadStore() {},
+    flushStreamPacer() {},
+    acceptedSendItem: () => null,
+    receiptActivityForThread: () => null,
+    receiptForPayload: () => null,
+    cancelPendingTranscriptPersist() {},
+    abortIdleMessageEdit() {},
+    applyMessageEditProgress() {},
+    clearCompletedLocalEditReverts() {},
+    consumeLocalEditRevertEcho: () => false,
+    editingMessage: null,
+    isLocalMessageEditInFlight: () => false,
+    markMessageEditApplied() {},
+    noteLocalEditReverted() {},
+    setEditingMessage() {},
+    settleLocalEditRevertAfterApply() {},
+    isSubagentItem: () => false,
+    clearSentMessageDisplays() {},
+    retiredSendPayloads: new Set(),
+    backendAvailable: () => true,
+    stream: { readyState: 1 },
+    EventSource: { OPEN: 1 },
+    withRecoveryErrorSilence: fn => fn(),
+    refreshConnectedSession: async () => {},
+    setConnection() {},
+    relatedMenuTimer: null,
+    relatedSessionView: null,
+    setRelatedMenuTimer() {},
+    retireNativeSideThreads: async () => {},
+    readScope: () => "scope-a",
+    threadDisplayKey: () => "k",
+    threadDisplays: new Map(),
+    rememberBackgroundThreadDisplay() {},
+    applyThreadDeletion() {},
+    requireAuthentication() {},
+    receiveSharedSettings() {},
+    resolvePending() {},
+    notice() {},
+    readCache: { invalidate() {} },
+    transcriptCache: { invalidate() {} },
+    sessionTools: null,
+  });
+  const eventsSource = moduleText("features/conversation/events.js");
+  const receiveStart = eventsSource.indexOf("function receive(event) {");
+  const receiveEnd = eventsSource.indexOf("function scheduleRelatedMenuRefresh(");
+  assert.ok(receiveStart >= 0 && receiveEnd > receiveStart, "无法定位 events.js 中的 receive 函数");
+  const receiveSource = eventsSource.slice(receiveStart, receiveEnd);
+  vm.runInContext([
+    sourceSection("function markSidebarThreadReadLocally(", "function sidebarAttentionState("),
+    sourceSection("async function markVisibleThreadRead("),
+    receiveSource,
+  ].join("\n"), context);
+
+  // 1) Codex / Claude / Antigravity 三端均在 5 秒窗口内抑制主会话已读刷新
+  for (const id of ["codex-1", "claude-1", "agy-1"]) {
+    context.selectedId = id;
+    context.thread = { id, hasUnreadTurn: true, requests: [] };
+    await context.markVisibleThreadRead(id, { opened: true });
+  }
+  assert.equal(mutateCalls.length, 3);
+
+  // 模拟三端后端广播：全部被 5 秒抑制，不触发 scheduleSidebarRefresh
+  context.receive({ method: "thread/readState/changed", params: { threadId: "codex-1", readState: { firstUnread: null } } });
+  context.receive({ method: "remote/sidebarChanged", params: { threadId: "codex-1", reason: "read" } });
+  context.receive({ method: "remote/sidebarChanged", params: { threadId: "claude-1", reason: "read" } });
+  context.receive({ method: "remote/sidebarChanged", params: { threadId: "agy-1", reason: "read" } });
+  assert.equal(sidebarRefreshes.length, 0, "三端主会话已读在 5 秒窗口内必须统一抑制 scheduleSidebarRefresh");
+  assert.deepEqual([...sidebarDeferredReadRefreshIds].sort(), ["agy-1", "claude-1", "codex-1"]);
+
+  // 侧边已读（reason: "sideRead"）及非纯已读的 readState 不被抑制
+  context.receive({ method: "remote/sidebarChanged", params: { threadId: "agy-1", reason: "sideRead" } });
+  assert.equal(sidebarRefreshes.length, 1, "侧边已读 reason=sideRead 必须照常触发侧栏刷新");
+  context.receive({ method: "thread/readState/changed", params: { threadId: "codex-1", readState: { firstUnread: "turn-2" } } });
+  assert.equal(sidebarRefreshes.length, 2, "新增未读的 readState 事件不得被误抑制");
+
+  // 2) 非优先事项会话满 5 秒后不触发冗余 loadSidebar
+  context.selectedId = "non-priority-1";
+  context.thread = { id: "non-priority-1", hasUnreadTurn: true, requests: [] };
+  await context.markVisibleThreadRead("non-priority-1", { opened: true });
+  context.receive({ method: "remote/sidebarChanged", params: { threadId: "non-priority-1", reason: "read" } });
+  assert.equal(sidebarRefreshes.length, 2);
+
+  // 3) 4999ms 仍未到期；满 5000ms 时优先事项会话自动后台补拉（模拟第一次补拉后服务端已返回三者清除资格，后续到期不再重复拉）
+  clock.advance(4_999);
+  assert.equal(loadSidebarCalls.length, 0);
+  context.loadSidebar = async (cursor, opts) => {
+    loadSidebarCalls.push({ cursor, opts });
+    sidebar.recentPriorityClearableIds = ["codex-1", "claude-1", "agy-1"];
+  };
+  clock.advance(1);
+  assert.equal(loadSidebarCalls.length, 1, "5 秒防重复刷新到期后应自动后台补拉一次侧栏同步清除资格");
+  assert.deepEqual(JSON.parse(JSON.stringify(loadSidebarCalls[0])), { cursor: null, opts: { fresh: true, resourcePriority: "background" } });
+  assert.equal(sidebarReadRefreshSuppressions.size, 0);
+  assert.equal(sidebarDeferredReadRefreshIds.size, 0);
+
+  // 4) 在途 markRead 期间到达 turn/started：立即清除抑制与 _tokens，后续回执返回不得把已执行会话写回待补拉或触发 5 秒补拉
+  let resolveSlowRead;
+  context.mutate = () => new Promise(resolve => { resolveSlowRead = resolve; });
+  sidebar.recent[0].hasUnreadTurn = true;
+  sidebar.recent[0].priority = { attentionState: "unread", active: false };
+  sidebar.recentPriorityClearableIds = [];
+  context.selectedId = "codex-1";
+  context.thread = { id: "codex-1", hasUnreadTurn: true, requests: [] };
+  const slowReadPromise = context.markVisibleThreadRead("codex-1", { opened: true });
+  context.receive({ method: "turn/started", params: { threadId: "codex-1", turn: { id: "turn-new" } } });
+  assert.equal(sidebarReadRefreshSuppressions.has("codex-1"), false);
+  assert.equal(sidebarReadRefreshSuppressions._tokens?.has("codex-1"), false,
+    "turn/started 必须同时清除 _tokens，防止在途 markRead 回执误写回待补拉集合");
+  resolveSlowRead({ ok: true });
+  await slowReadPromise;
+  assert.equal(sidebarDeferredReadRefreshIds.has("codex-1"), false,
+    "已被 turn/started 取消抑制的在途 markRead 回执不得再写入 sidebarDeferredReadRefreshIds");
+  clock.advance(5_000);
+  assert.equal(loadSidebarCalls.length, 1, "已被取消的 5 秒定时器不得触发多余 loadSidebar");
+
+  // 5) 侧边会话 markVisibleThreadRead 保留 sidebarReadRefreshSuppressions（护 related.js 防蓝点闪回），但不登记主会话待补拉
+  context.mutate = async () => ({ ok: true });
+  sidebar.unreadSideThreads = [{ id: "side-1", parentThreadId: "codex-1" }];
+  context.selectedId = "side-1";
+  context.thread = { id: "side-1", viewKind: "side", hasUnreadTurn: true, requests: [] };
+  await context.markVisibleThreadRead("side-1", { opened: true });
+  assert.equal(sidebarReadRefreshSuppressions.has("side-1"), true);
+  assert.equal(sidebarDeferredReadRefreshIds.has("side-1"), false, "侧边会话不得登记进主会话待补拉集合");
+  clock.advance(5_000);
+  assert.equal(loadSidebarCalls.length, 1);
+});
+
+test("loadSidebar 在并发 recentPriorityClearableComplete=false 时保留同代次已确认资格并执行有界延迟重试", async () => {
+  const clock = createFakeClock();
+  const apiResponses = [
+    // 第 1 次：并发不完整（t1 仍空闲应保留旧资格，t2 重入执行中应剔除）
+    {
+      recent: [
+        { id: "t1", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+        { id: "t2", hasUnreadTurn: false, status: { type: "active" }, priority: { attentionState: "active", active: true } },
+      ],
+      pinnedThreads: [], projects: [], unreadSideThreads: [],
+      recentPriorityIds: ["t1", "t2"], recentPriorityClearableIds: [],
+      recentPriorityClearableComplete: false, priorityEpoch: "ep-1", priorityRevision: 10,
+    },
+    // 第 2 次（立即单次重试）：仍并发撞车 -> 触发 600ms 延迟重试
+    {
+      recent: [
+        { id: "t1", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+        { id: "t2", hasUnreadTurn: false, status: { type: "active" }, priority: { attentionState: "active", active: true } },
+      ],
+      pinnedThreads: [], projects: [], unreadSideThreads: [],
+      recentPriorityIds: ["t1", "t2"], recentPriorityClearableIds: [],
+      recentPriorityClearableComplete: false, priorityEpoch: "ep-1", priorityRevision: 11,
+    },
+    // 第 3 次（600ms 延迟重试）：返回完整权威表
+    {
+      recent: [
+        { id: "t1", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+        { id: "t2", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+      ],
+      pinnedThreads: [], projects: [], unreadSideThreads: [],
+      recentPriorityIds: ["t1", "t2"], recentPriorityClearableIds: ["t1", "t2"],
+      recentPriorityClearableComplete: true, priorityEpoch: "ep-1", priorityRevision: 12,
+    },
+  ];
+  let apiCalls = 0;
+  let sidebarState = {
+    recent: [
+      { id: "t1", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+      { id: "t2", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+    ],
+    pinnedThreads: [], projects: [], unreadSideThreads: [],
+    recentPriorityIds: ["t1", "t2"], recentPriorityClearableIds: ["t1", "t2"],
+    recentPriorityClearableComplete: true, priorityEpoch: "ep-1", priorityRevision: 9,
+  };
+  const sidebarClearableRetryState = { timer: null, attempts: 0 };
+  const sidebarDeferredReadRefreshIds = new Set(["t1", "t2"]);
+  const context = vm.createContext({
+    Set, Map, Array, Object, Number, String, JSON, Promise, Math, AbortController,
+    Date: clock.Date,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    pageLeaving: false,
+    document: { hidden: false },
+    foregroundReadGeneration: 1,
+    session: { device: { id: "dev-1" } },
+    sidebar: sidebarState,
+    setSidebar: next => { sidebarState = next; context.sidebar = next; },
+    sidebarRequest: null,
+    setSidebarRequest: req => { context.sidebarRequest = req; },
+    sidebarVersion: 1,
+    setSidebarVersion: v => (context.sidebarVersion = v),
+    sidebarFilterDeviceId: "dev-1",
+    setSidebarFilterDeviceId: v => (context.sidebarFilterDeviceId = v),
+    sidebarReadRefreshSuppressions: new Set(),
+    sidebarDeferredReadRefreshIds,
+    sidebarClearableRetryState,
+    cancelSidebarClearableRetry: () => {
+      if (sidebarClearableRetryState.timer != null) {
+        clock.clearTimeout(sidebarClearableRetryState.timer);
+        sidebarClearableRetryState.timer = null;
+      }
+      sidebarClearableRetryState.attempts = 0;
+    },
+    sidebarPriorityRefreshSuppressions: new Map(),
+    sidebarSideActiveQueues: new Map(),
+    projectVisibleThreadCounts: new Map(),
+    collapsedSidebarSections: new Set(),
+    restoreSidebarPreferences() {},
+    promoteReadPriority() {},
+    enabledInstanceIds: () => ["codex:local", "claude:local", "antigravity:local"],
+    api: async () => apiResponses[Math.min(apiCalls++, apiResponses.length - 1)],
+    markSidebarThreadReadLocally: () => false,
+    filterDeletedSidebar() {},
+    filterSideThreadSidebar() {},
+    mergeIncompleteSidebar: (_prev, cur) => cur,
+    cacheDisplayData() {},
+    sidebarSnapshot: v => v,
+    renderSidebar() {},
+    readMainSessionState: () => ({ selectedId: null, thread: null }),
+    reconcileSelectedThread() {},
+    isActiveThread: () => false,
+    markVisibleThreadRead: async () => {},
+    notice() {},
+    refreshClientUnreadBadge: async () => {},
+  });
+  const listSource = moduleText("features/sidebar/list.js");
+  const loadStart = listSource.includes("function sameSidebarValue(")
+    ? "function sameSidebarValue("
+    : "async function loadSidebar(";
+  vm.runInContext([
+    sourceSection("function sidebarAttentionState("),
+    sourceSection("function isRecentPriorityPendingState(", "function reconcileRecentPriorityStatusState("),
+    sourceSection(loadStart, "function captureSidebarPopup("),
+  ].join("\n"), context);
+
+  await context.loadSidebar(null, { fresh: true });
+  assert.equal(apiCalls, 2, "首次撞车后应立即执行 1 次重试");
+  assert.deepEqual(Array.from(sidebarState.recentPriorityClearableIds), ["t1"],
+    "不完整响应期间应保留同代次仍空闲的 t1 旧资格，并剔除已重入执行中的 t2");
+  assert.equal(sidebarState.recentPriorityClearableComplete, false);
+  assert.equal(sidebarClearableRetryState.attempts, 1, "立即重试仍不完整后应排程第 1 档 600ms 延迟重试");
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+  clock.advance(599);
+  assert.equal(apiCalls, 2);
+  clock.advance(1);
+  await flushMicrotasks();
+  assert.equal(apiCalls, 3, "满 600ms 后延迟退避重试应触发并拉回完整可清除名单");
+  assert.equal(sidebarState.recentPriorityClearableComplete, true);
+  assert.deepEqual(Array.from(sidebarState.recentPriorityClearableIds), ["t1", "t2"]);
+  assert.equal(sidebarClearableRetryState.attempts, 0, "拿到完整名单后应归零重试计数");
+  assert.equal(sidebarDeferredReadRefreshIds.size, 0, "拿到完整清除资格后应同步清理待补拉集合");
+
+  // 2) 未核验状态（statusUnverified / requestsKnown=false / Codex sideThreadsComplete=false）不得误保留旧清除资格，
+  //    且 3 档退避 [600, 1500, 3000]ms 耗尽后停止重试；后续外部新调用 loadSidebar 须重置计数重新获得自愈能力。
+  sidebarState = {
+    recent: [
+      { id: "codex-ok", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+      { id: "codex-unverified", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+      { id: "codex-req-unknown", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+      { id: "claude-ok", backend: "claude", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+    ],
+    pinnedThreads: [], projects: [], unreadSideThreads: [],
+    recentPriorityIds: ["codex-ok", "codex-unverified", "codex-req-unknown", "claude-ok"],
+    recentPriorityClearableIds: ["codex-ok", "codex-unverified", "codex-req-unknown", "claude-ok"],
+    recentPriorityClearableComplete: true, priorityEpoch: "ep-2", priorityRevision: 1,
+  };
+  context.sidebar = sidebarState;
+  let alwaysIncomplete = true;
+  let rev = 2;
+  context.api = async () => {
+    apiCalls++;
+    return {
+      recent: [
+        { id: "codex-ok", backend: "codex", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+        { id: "codex-unverified", backend: "codex", statusUnverified: true, hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+        { id: "codex-req-unknown", backend: "codex", requestsKnown: false, hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+        { id: "claude-ok", backend: "claude", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } },
+      ],
+      pinnedThreads: [], projects: [], unreadSideThreads: [],
+      sideThreadsComplete: false,
+      recentPriorityIds: ["codex-ok", "codex-unverified", "codex-req-unknown", "claude-ok"],
+      recentPriorityClearableIds: alwaysIncomplete ? [] : ["codex-ok", "claude-ok"],
+      recentPriorityClearableComplete: !alwaysIncomplete,
+      priorityEpoch: "ep-2", priorityRevision: rev++,
+    };
+  };
+  const baseCalls = apiCalls;
+  await context.loadSidebar(null, { fresh: true });
+  assert.equal(apiCalls, baseCalls + 2, "首次 + 立即单次重试共 2 次");
+  assert.deepEqual(Array.from(sidebarState.recentPriorityClearableIds), ["claude-ok"],
+    "sideThreadsComplete=false 时仅保留不受 Codex 侧边影响的 claude-ok，排除 codex-ok、statusUnverified 与 requestsKnown=false");
+  assert.equal(sidebarClearableRetryState.attempts, 1);
+
+  // 走完 600ms / 1500ms / 3000ms 三档退避并耗尽停止（每档含首读 + 立即单次重试 = 2 次请求）
+  clock.advance(600); await flushMicrotasks();
+  assert.equal(sidebarClearableRetryState.attempts, 2);
+  clock.advance(1_500); await flushMicrotasks();
+  assert.equal(sidebarClearableRetryState.attempts, 3);
+  clock.advance(3_000); await flushMicrotasks();
+  const exhaustedCalls = apiCalls;
+  clock.advance(10_000); await flushMicrotasks();
+  assert.equal(apiCalls, exhaustedCalls, "3 档退避耗尽后必须停止，不得无限循环请求");
+
+  // 随后外部发起一次新 loadSidebar（先仍不完整 2 次，再在第 1 档 600ms 退避时恢复完整）
+  let externalRound = 0;
+  context.api = async () => {
+    apiCalls++;
+    externalRound++;
+    const complete = externalRound >= 3;
+    return {
+      recent: [{ id: "claude-ok", backend: "claude", hasUnreadTurn: false, status: { type: "idle" }, priority: { attentionState: "idle", active: false } }],
+      pinnedThreads: [], projects: [], unreadSideThreads: [],
+      recentPriorityIds: ["claude-ok"],
+      recentPriorityClearableIds: complete ? ["claude-ok"] : [],
+      recentPriorityClearableComplete: complete,
+      priorityEpoch: "ep-2", priorityRevision: rev++,
+    };
+  };
+  await context.loadSidebar(null, { fresh: true });
+  assert.equal(sidebarClearableRetryState.attempts, 1, "外部新发起 loadSidebar 须重置已耗尽的退避计数并重新排程 600ms 自愈");
+  clock.advance(600); await flushMicrotasks();
+  assert.equal(sidebarState.recentPriorityClearableComplete, true);
+  assert.equal(sidebarClearableRetryState.attempts, 0);
+});
+
+test("三端 Rust 后端 markRead 事件口径一致：主会话统一 reason=read，侧边会话统一 reason=sideRead 且推进修订号", async () => {
+  const [codexCommands, codexSides, claudeCommands, agyDispatch] = await Promise.all([
+    readFile(new URL("../crates/elves-harness/src/codex/commands.rs", import.meta.url), "utf8"),
+    readFile(new URL("../crates/elves-harness/src/codex/sides.rs", import.meta.url), "utf8"),
+    readFile(new URL("../crates/elves-harness/src/claude/commands.rs", import.meta.url), "utf8"),
+    readFile(new URL("../crates/elves-harness/src/antigravity/turn_dispatch.rs", import.meta.url), "utf8"),
+  ]);
+  assert.equal(codexCommands.includes('"priorityRead"'), false,
+    "Codex 主会话 markRead 不得继续发 priorityRead 绕过前端 5 秒防重复刷新");
+  assert.match(codexCommands, /"method":"remote\/sidebarChanged","params":\{"threadId":id,"reason":"read"\}/);
+  assert.match(codexCommands, /"method":"remote\/sidebarChanged","params":\{"threadId":parent,"reason":"sideRead"\}/,
+    "Codex 持久侧边 markRead 必须与临时侧边、Antigravity 侧边一致向父会话广播 reason=sideRead");
+  assert.match(codexSides, /projection\.priority_runtime_changed\(\);/,
+    "Codex 临时侧边 markRead 清除未读后须推进 priority_runtime_changed 防止并发读取漏算清除资格");
+  assert.match(claudeCommands, /change_if_changed[\s\S]*if !c\.unread \{[\s\S]*return Ok\(\(\(\), false\)\);/,
+    "Claude markRead 须在写锁内二次复核未读态实现并发幂等短路");
+  assert.match(claudeCommands, /"reason":\s*if action == "markRead" \{ "read" \} else \{ "metadata" \}/);
+  assert.match(agyDispatch, /"params":\s*\{\s*"threadId":\s*parent_id,\s*"reason":\s*"sideRead"\s*\}/);
+  assert.match(agyDispatch, /"reason":\s*if action == "markRead" \{ "read" \} else \{ "metadata" \}/);
 });

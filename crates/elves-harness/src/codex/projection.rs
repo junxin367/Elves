@@ -151,7 +151,7 @@ impl Projection {
         }
     }
 
-    fn priority_runtime_changed(&self) {
+    pub(super) fn priority_runtime_changed(&self) {
         if let Some(priority) = &self.recent_priority {
             priority.runtime_changed();
         }

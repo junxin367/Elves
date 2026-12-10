@@ -53,7 +53,8 @@ import { retireNativeSideThreads } from "../session/related.js";
 import { readScope, threadDisplayKey, threadDisplays } from "../session/thread-cache.js";
 import {
   applySidebarThreadOutcome, applySidebarThreadQueue, applySidebarThreadReadState, applySidebarThreadStarted,
-  applySidebarThreadStatus, applySidebarThreadTitle, sidebarPriorityRefreshSuppressions, sidebarReadRefreshSuppressions
+  applySidebarThreadStatus, applySidebarThreadTitle, sidebarDeferredReadRefreshIds,
+  sidebarPriorityRefreshSuppressions, sidebarReadRefreshSuppressions
 } from "../sidebar/list-state.js";
 import { rememberBackgroundThreadDisplay } from "../session/thread-display.js";
 import { sessionMenu, sessionTools } from "../shell-state.js";
@@ -326,10 +327,18 @@ export function receive(event) {
       }
       return false;
     })();
-  const suppressSidebarRefresh = (event.method === "remote/sidebarChanged"
-    && rawParams.reason === "read"
-    && typeof eventThreadId === "string" && sidebarReadRefreshSuppressions.has(eventThreadId))
-    || isOwnAppliedPriorityEcho;
+  // 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端主会话已读统一保留 5 秒防重复刷新：
+  // 同步抑制三端统一的 remote/sidebarChanged(reason: "read") 及 Codex 伴随的纯已读 thread/readState/*(firstUnread === null)，
+  // 并登记到 sidebarDeferredReadRefreshIds，待保护期下沉或 5 秒到期后按需后台补拉侧栏解锁“移出分组”。
+  const isSuppressedReadEvent = typeof eventThreadId === "string"
+    && sidebarReadRefreshSuppressions.has(eventThreadId)
+    && ((event.method === "remote/sidebarChanged" && rawParams.reason === "read")
+      || (["thread/readState/updated", "thread/readState/changed"].includes(event.method)
+        && rawParams.readState?.firstUnread === null));
+  if (isSuppressedReadEvent && typeof sidebarDeferredReadRefreshIds !== "undefined") {
+    sidebarDeferredReadRefreshIds.add(eventThreadId);
+  }
+  const suppressSidebarRefresh = isSuppressedReadEvent || isOwnAppliedPriorityEcho;
   scheduleRelatedMenuRefresh(event, { suppressReadRefresh: suppressSidebarRefresh });
   if (event.method === "remote/notification") return;
   if (event.method === "remote/unauthorized") { requireAuthentication(); return; }
@@ -474,8 +483,11 @@ export function receive(event) {
     ["thread/started", "turn/started", "turn/completed"].includes(event.method)
     || event.method === "thread/status/changed"
       && (["active", "inProgress", "running"].includes(eventStatusType) || params.passiveSettled === true)
-  ))
+  )) {
     sidebarReadRefreshSuppressions.delete(eventThreadId);
+    sidebarReadRefreshSuppressions._tokens?.delete(eventThreadId);
+    if (typeof sidebarDeferredReadRefreshIds !== "undefined") sidebarDeferredReadRefreshIds.delete(eventThreadId);
+  }
   if (event.method === "remote/relatedThreadsChanged") {
     const closedIds = Array.isArray(params.closedThreadIds) ? params.closedThreadIds : [];
     void retireNativeSideThreads(closedIds)

@@ -1697,6 +1697,7 @@ impl CodexHarness {
                     if side.unread {
                         side.unread = false;
                         projection.side_changed(id);
+                        projection.priority_runtime_changed();
                         // 与主会话 markRead 一样通知父会话刷新未读聚合，避免只在下一次菜单操作时清除。
                         projection.push(json!({"method":"remote/sidebarChanged",
                             "params":{"threadId":parent,"reason":"sideRead"}}));

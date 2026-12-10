@@ -54,7 +54,8 @@ import {
 } from "../shell-state.js";
 import { setSidebarBusy, setSidebarPreferenceScope } from "../sidebar/actions.js";
 import {
-  collapsedSidebarSections, projectVisibleThreadCounts, sidebarPriorityRefreshSuppressions, sidebarReadRefreshSuppressions
+  cancelSidebarClearableRetry, collapsedSidebarSections, projectVisibleThreadCounts,
+  sidebarDeferredReadRefreshIds, sidebarPriorityRefreshSuppressions, sidebarReadRefreshSuppressions
 } from "../sidebar/list-state.js";
 
 function createPairHeading(description) {
@@ -97,6 +98,9 @@ export function showLogin() {
   setSuppressAutomaticNewChat(false);
   setSidebar(null);
   sidebarReadRefreshSuppressions.clear();
+  sidebarReadRefreshSuppressions._tokens?.clear();
+  if (typeof sidebarDeferredReadRefreshIds !== "undefined") sidebarDeferredReadRefreshIds.clear();
+  if (typeof cancelSidebarClearableRetry === "function") cancelSidebarClearableRetry();
   if (typeof sidebarPriorityRefreshSuppressions !== "undefined") sidebarPriorityRefreshSuppressions.clear();
   if (typeof clearAllThreadInlineErrors === "function") clearAllThreadInlineErrors();
   projectVisibleThreadCounts.clear(); collapsedSidebarSections.clear();

@@ -2539,6 +2539,7 @@ impl Antigravity {
             }
         }
         let mut renamed_title: Option<String> = None;
+        let mut side_parent_id: Option<String> = None;
         {
             let mut saved = self.saved.lock().await;
             let c = saved
@@ -2559,6 +2560,7 @@ impl Antigravity {
                         }));
                     }
                     c.unread = false;
+                    side_parent_id = c.side.as_ref().map(|side| side.parent_id.clone());
                 }
                 "pinThread" => {
                     if c.is_side() {
@@ -2600,10 +2602,21 @@ impl Antigravity {
                     "params": { "threadId": id, "name": title, "title": title }
                 }));
             }
-            self.publish(json!({
-                "method": "remote/sidebarChanged",
-                "params": { "threadId": id, "reason": if action == "markRead" { "read" } else { "metadata" } }
-            }));
+            // 用户要求（2026-12-10）：三端主会话 markRead 统一广播 reason: "read" 以对齐 5 秒防重复刷新；
+            // 侧边会话 markRead 与 Codex sides.rs 保持一致，向所属父会话广播 reason: "sideRead" 以实时更新父聚合未读与清除资格。
+            if action == "markRead"
+                && let Some(parent_id) = side_parent_id
+            {
+                self.publish(json!({
+                    "method": "remote/sidebarChanged",
+                    "params": { "threadId": parent_id, "reason": "sideRead" }
+                }));
+            } else {
+                self.publish(json!({
+                    "method": "remote/sidebarChanged",
+                    "params": { "threadId": id, "reason": if action == "markRead" { "read" } else { "metadata" } }
+                }));
+            }
         }
         Ok(json!({
             "ok": true,

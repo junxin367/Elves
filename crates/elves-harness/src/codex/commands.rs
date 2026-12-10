@@ -313,7 +313,8 @@ impl CodexHarness {
                 .await?
         };
         normalize_session_response(&identity)?;
-        if let Some(parent) = attached_parent_id(&identity["thread"]) {
+        let attached_parent = attached_parent_id(&identity["thread"]).map(str::to_owned);
+        if let Some(parent) = attached_parent.as_deref() {
             if action_kind == Some(CommandAction::CloseSideThread) {
                 if payload["parentThreadId"] != parent {
                     return Err(error(409, "持久侧边的父会话关系已变化"));
@@ -448,10 +449,18 @@ impl CodexHarness {
                         had_unread
                     };
                     if cleared_stale_unread {
+                        // 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端主会话 markRead 统一广播 reason: "read"，
+                        // 配合前端 5 秒防重复刷新及下沉/到期补拉侧栏机制；持久侧边与临时侧边统一向父会话广播 reason: "sideRead"。
                         self.recent_priority.runtime_changed();
-                        self.projection.write().await.push(json!({
-                            "method":"remote/sidebarChanged","params":{"threadId":id,"reason":"priorityRead"}
-                        }));
+                        if let Some(parent) = attached_parent.as_deref() {
+                            self.projection.write().await.push(json!({
+                                "method":"remote/sidebarChanged","params":{"threadId":parent,"reason":"sideRead"}
+                            }));
+                        } else {
+                            self.projection.write().await.push(json!({
+                                "method":"remote/sidebarChanged","params":{"threadId":id,"reason":"read"}
+                            }));
+                        }
                     }
                     return Ok(json!({"ok":true,"threadId":id}));
                 }
@@ -476,10 +485,17 @@ impl CodexHarness {
                         && read["readState"].get("firstUnread").is_some_and(Value::is_null)
                     {
                         // 已读只刷新各端的清除资格；即使原生只返回回执，也不能直接移出共享名单。
+                        // 用户要求（2026-12-10）：三端主会话 markRead 统一广播 reason: "read"，持久侧边统一向父会话广播 reason: "sideRead"。
                         self.recent_priority.runtime_changed();
-                        self.projection.write().await.push(json!({
-                            "method":"remote/sidebarChanged","params":{"threadId":id,"reason":"priorityRead"}
-                        }));
+                        if let Some(parent) = attached_parent.as_deref() {
+                            self.projection.write().await.push(json!({
+                                "method":"remote/sidebarChanged","params":{"threadId":parent,"reason":"sideRead"}
+                            }));
+                        } else {
+                            self.projection.write().await.push(json!({
+                                "method":"remote/sidebarChanged","params":{"threadId":id,"reason":"read"}
+                            }));
+                        }
                     }
                 }
                 Ok(json!({"ok":true,"threadId":id}))

@@ -2,9 +2,9 @@
 
 import { stripGoalSentinelForDisplay } from "../../markdown.js";
 import { COMMAND_SKILL_NAME_RE, canonicalSkillPathKey, resolveMessageSkillPath } from "../../skill-path.js";
-import { loadPaneSkillChoices, loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
+import { loadPaneSkillChoices, loadSidebar, loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
-import { connected, session } from "../../core/state.js";
+import { connected, session, sidebar } from "../../core/state.js";
 import { resolveSessionSkillList } from "../composer/composer-rules.js";
 import { skillVisibleName } from "../composer/prompt-editor.js";
 import {
@@ -18,7 +18,7 @@ import { syncSideThreadUnread } from "../session/related-state.js";
 import { sessionMenu } from "../shell-state.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 import {
-  markSidebarThreadReadLocally, sidebarReadRefreshSuppressions
+  markSidebarThreadReadLocally, sidebarDeferredReadRefreshIds, sidebarReadRefreshSuppressions
 } from "../sidebar/list-state.js";
 
 export const readMarkRequests = new Map();
@@ -315,21 +315,62 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
       || !explicitOpen && !st.followMessages) return;
   if (readMarkRequests.has(id)) return readMarkRequests.get(id);
   const deviceId = session?.device?.id, readVersion = st.messageVersion;
+  const readScope = typeof privateInputScope === "function" ? privateInputScope(session) : deviceId;
+  const currentReadScope = () => (typeof privateInputScope === "function" ? privateInputScope(session) : session?.device?.id);
+  const isSideThread = isSidePane || activeThread?.viewKind === "side";
+  const suppressionTokens = sidebarReadRefreshSuppressions._tokens
+    || (sidebarReadRefreshSuppressions._tokens = new Map());
+  const suppressionToken = (suppressionTokens.get(id) || 0) + 1;
+  suppressionTokens.set(id, suppressionToken);
   sidebarReadRefreshSuppressions.add(id);
-  setTimeout(() => sidebarReadRefreshSuppressions.delete(id), 5_000);
+  // 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端统一保留 5 秒防重复刷新；
+  // 5 秒到期时若该优先事项会话的已读刷新曾被抑制且仍未拿到服务端 recentPriorityClearableIds，
+  // 自动后台补拉一次侧栏（加入顺序到期即解锁；状态优先下在保护期超过 5 秒时提前预热、保护期短于 5 秒时由下沉路径接管并去重）。
+  setTimeout(() => {
+    if (suppressionTokens.get(id) !== suppressionToken) return;
+    suppressionTokens.delete(id);
+    sidebarReadRefreshSuppressions.delete(id);
+    const hadDeferred = typeof sidebarDeferredReadRefreshIds !== "undefined"
+      && sidebarDeferredReadRefreshIds.delete(id);
+    if (!hadDeferred || currentReadScope() !== readScope || document.hidden) return;
+    const currentSidebar = typeof sidebar !== "undefined" ? sidebar : null;
+    const inPriority = Array.isArray(currentSidebar?.recentPriorityIds)
+      && currentSidebar.recentPriorityIds.includes(id);
+    const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds)
+      && currentSidebar.recentPriorityClearableIds.includes(id);
+    if (inPriority && !alreadyClearable && typeof loadSidebar === "function") {
+      void loadSidebar(null, { fresh: true, resourcePriority: "background" }).catch(() => {});
+    }
+  }, 5_000);
   const request = (async () => {
     try {
       await mutate("markRead", { threadId: id });
     } catch (error) {
-      sidebarReadRefreshSuppressions.delete(id);
+      if (suppressionTokens.get(id) === suppressionToken) {
+        suppressionTokens.delete(id);
+        sidebarReadRefreshSuppressions.delete(id);
+        if (typeof sidebarDeferredReadRefreshIds !== "undefined") sidebarDeferredReadRefreshIds.delete(id);
+      }
       throw error;
     }
-    if (session?.device?.id !== deviceId) return;
+    if (currentReadScope() !== readScope) return;
     const hadThreadUnread = targetPane?.markThreadReadLocally
       ? targetPane.markThreadReadLocally({ threadId: id, expectedMessageVersion: readVersion })
       : false;
     sessionMenu?.markSideThreadRead(id);
     const sidebarUnreadChanged = markSidebarThreadReadLocally(id);
+    // 若服务端幂等短路未广播 remote/sidebarChanged，但本端刚清掉优先事项主会话未读且尚缺清除资格，
+    // 且本次抑制令牌未被 turn/started 或断连作废，仍登记待补拉以同步最新 recentPriorityClearableIds。
+    if (!isSideThread && sidebarUnreadChanged === true
+        && suppressionTokens.get(id) === suppressionToken
+        && typeof sidebarDeferredReadRefreshIds !== "undefined") {
+      const currentSidebar = typeof sidebar !== "undefined" ? sidebar : null;
+      const inPriority = Array.isArray(currentSidebar?.recentPriorityIds)
+        && currentSidebar.recentPriorityIds.includes(id);
+      const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds)
+        && currentSidebar.recentPriorityClearableIds.includes(id);
+      if (inPriority && !alreadyClearable) sidebarDeferredReadRefreshIds.add(id);
+    }
     syncSideThreadUnread();
     // 已读会话再次点击进入也会上报 markRead；仅当本地侧栏/当前会话实际消除未读时重绘侧栏。
     if (sidebarUnreadChanged !== false || hadThreadUnread) renderSidebar();

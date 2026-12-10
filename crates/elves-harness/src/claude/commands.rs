@@ -637,34 +637,51 @@ impl Claude {
                 return Ok(json!({"ok":true,"threadId":id,"status":"ok"}));
             }
         }
-        self.change(|saved| {
-            let c = saved
-                .conversations
-                .get_mut(id)
-                .context("Claude 会话不存在")?;
-            // 元数据快路径不取会话锁，仍须在真正写入时复核删除保护。
-            self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
-            match action {
-                "markRead" => c.unread = false,
-                "pinThread" => c.pinned = payload["pinned"] == true,
-                "rename" => {
-                    if let Some(expected) = payload["expectedName"].as_str()
-                        && c.title != expected
-                    {
-                        return Err(error(409, "会话名称已变化，已丢弃自动命名结果"));
+        let (_, changed) = self
+            .change_if_changed(|saved| {
+                let c = saved
+                    .conversations
+                    .get_mut(id)
+                    .context("Claude 会话不存在")?;
+                // 元数据快路径不取会话锁，仍须在真正写入时复核删除保护。
+                self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+                match action {
+                    "markRead" => {
+                        // 写锁内二次复核未读态，防止并发 markRead 穿透无锁短路造成重复写盘与广播。
+                        if !c.unread {
+                            return Ok(((), false));
+                        }
+                        c.unread = false;
                     }
-                    let title = payload["title"].as_str().unwrap_or("").trim();
-                    if title.is_empty() || title.chars().count() > 200 {
-                        return Err(error(400, "标题需为 1–200 个字符"));
+                    "pinThread" => c.pinned = payload["pinned"] == true,
+                    "rename" => {
+                        if let Some(expected) = payload["expectedName"].as_str()
+                            && c.title != expected
+                        {
+                            return Err(error(409, "会话名称已变化，已丢弃自动命名结果"));
+                        }
+                        let title = payload["title"].as_str().unwrap_or("").trim();
+                        if title.is_empty() || title.chars().count() > 200 {
+                            return Err(error(400, "标题需为 1–200 个字符"));
+                        }
+                        c.title = title.into();
                     }
-                    c.title = title.into();
+                    _ => unreachable!(),
                 }
-                _ => unreachable!(),
-            }
-            Ok(())
-        })
-        .await?;
-        self.publish(json!({"method":"remote/sidebarChanged","params":{"threadId":id}}));
+                Ok(((), true))
+            })
+            .await?;
+        if changed {
+            // 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端主会话 markRead 统一广播 reason: "read"，
+            // 使三端一致纳入前端 5 秒防重复刷新与保护期后自动补拉侧栏机制。
+            self.publish(json!({
+                "method": "remote/sidebarChanged",
+                "params": {
+                    "threadId": id,
+                    "reason": if action == "markRead" { "read" } else { "metadata" }
+                }
+            }));
+        }
         Ok(json!({"ok":true,"threadId":id,"status":"ok"}))
     }
 

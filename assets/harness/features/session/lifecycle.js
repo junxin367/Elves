@@ -78,8 +78,8 @@ import { sessionMenu, sessionTools, setSessionTools } from "../shell-state.js";
 import { cancelPendingFileContextMenu, invalidateFileMenuCapabilities } from "../local-files.js";
 import { setSidebarPreferenceScope } from "../sidebar/actions.js";
 import {
-  setSidebarRequest, setSidebarVersion,
-  sidebarReadRefreshSuppressions, sidebarRequest, sidebarVersion
+  cancelSidebarClearableRetry, setSidebarRequest, setSidebarVersion,
+  sidebarDeferredReadRefreshIds, sidebarReadRefreshSuppressions, sidebarRequest, sidebarVersion
 } from "../sidebar/list-state.js";
 import { stopClientUnreadBadgePolling } from "../sidebar/list.js";
 
@@ -116,6 +116,9 @@ export function disconnect() {
   clearTimeout(streamRetry); setStreamRetry(null);
   getMainConversationPane()?.bumpBinding?.({ resetToken: false }); setSidebarVersion(sidebarVersion + 1); setConnected(false); if (typeof setTransportConnected === "function") setTransportConnected(false);
   sidebarReadRefreshSuppressions.clear();
+  sidebarReadRefreshSuppressions._tokens?.clear();
+  if (typeof sidebarDeferredReadRefreshIds !== "undefined") sidebarDeferredReadRefreshIds.clear();
+  if (typeof cancelSidebarClearableRetry === "function") cancelSidebarClearableRetry();
   if (typeof clearAllThreadInlineErrors === "function") clearAllThreadInlineErrors();
   resetMessages();
 }

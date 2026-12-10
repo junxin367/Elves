@@ -15,6 +15,18 @@ export let recentLimit = 40;
 export function setRecentLimit(value) { return recentLimit = value; }
 // Marking a thread read must not turn a selection-only refresh into a list reorder.
 export const sidebarReadRefreshSuppressions = new Set();
+// 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端主会话已读统一保留 5 秒防重复刷新；
+// 记录 5 秒窗口内被抑制刷新的优先事项会话 ID，待保护期下沉或 5 秒到期时再按需后台补拉一次侧栏解锁“移出分组”。
+export const sidebarDeferredReadRefreshIds = new Set();
+// 服务端并发更新 priorityRevision 导致 recentPriorityClearableComplete=false 时的有界延迟重试状态。
+export const sidebarClearableRetryState = { timer: null, attempts: 0 };
+export function cancelSidebarClearableRetry() {
+  if (sidebarClearableRetryState.timer != null) {
+    clearTimeout(sidebarClearableRetryState.timer);
+    sidebarClearableRetryState.timer = null;
+  }
+  sidebarClearableRetryState.attempts = 0;
+}
 // 本端发起 clearRecentPriority 前预先按请求 ID（兼容旧服务按 priorityRevision）短时抑制自身广播回声，
 // 避免 WS 推送早于 HTTP 回执到达或在回执后 1.2 秒再次触发无意义的第三次全量 /api/read/sidebar；
 // 其他标签页、其他设备或更新代次仍照常刷新。
