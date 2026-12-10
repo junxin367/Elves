@@ -14,7 +14,8 @@ use serde_json::Value;
 use std::collections::HashSet;
 
 use crate::blob_codec::{
-    DEFAULT_DEFER_OUTPUT_BYTES, build_text_preview, decompress_utf8, extract_and_defer_turn_outputs,
+    DEFAULT_DEFER_OUTPUT_BYTES, MAX_HYDRATED_BLOB_BYTES, build_text_preview,
+    decompress_utf8_with_limit, extract_and_defer_turn_outputs,
 };
 use crate::schema::{SCHEMA_VERSION, with_savepoint};
 
@@ -394,26 +395,54 @@ pub fn upsert_turn(
 }
 
 /// 按主键 `(session_id, blob_id)` 单条按需解压补水大输出原文。
+///
+/// 解压前先校验 `session_item_outputs.raw_bytes` 不得为负且不得超过 [`MAX_HYDRATED_BLOB_BYTES`]，
+/// 解压时以 `min(raw_bytes, MAX_HYDRATED_BLOB_BYTES)` 作为流式读取硬上限，并在解压后校验实际字节数
+/// 严格等于 `raw_bytes`，防止压缩炸弹或损坏行引发 OOM / 静默截断。
 pub fn hydrate_output(
     conn: &Connection,
     session_id: &str,
     blob_id: &str,
 ) -> anyhow::Result<Option<String>> {
-    let row: Option<(String, Vec<u8>)> = conn
+    let row: Option<(String, i64, Vec<u8>)> = conn
         .query_row(
-            "SELECT codec, compressed_blob
+            "SELECT codec, raw_bytes, compressed_blob
              FROM session_item_outputs
              WHERE session_id = ?1 AND blob_id = ?2",
             params![session_id, blob_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .with_context(|| format!("读取大输出 Blob 失败：session={session_id}, blob={blob_id}"))?;
 
-    match row {
-        Some((codec, compressed)) => decompress_utf8(&codec, &compressed).map(Some),
-        None => Ok(None),
-    }
+    let Some((codec, raw_bytes_sql, compressed)) = row else {
+        return Ok(None);
+    };
+
+    ensure!(
+        raw_bytes_sql >= 0,
+        "大输出 Blob 元数据异常（raw_bytes={raw_bytes_sql} < 0）：session={session_id}, blob={blob_id}"
+    );
+    let expected_raw_bytes = usize::try_from(raw_bytes_sql).with_context(|| {
+        format!(
+            "大输出 Blob raw_bytes 超出平台范围（raw_bytes={raw_bytes_sql}）：session={session_id}, blob={blob_id}"
+        )
+    })?;
+    ensure!(
+        expected_raw_bytes <= MAX_HYDRATED_BLOB_BYTES,
+        "大输出 Blob 声明大小超过安全上限（{expected_raw_bytes} > {MAX_HYDRATED_BLOB_BYTES} 字节）：session={session_id}, blob={blob_id}"
+    );
+
+    let max_allowed = expected_raw_bytes.min(MAX_HYDRATED_BLOB_BYTES);
+    let text = decompress_utf8_with_limit(&codec, &compressed, max_allowed)
+        .with_context(|| format!("解压大输出 Blob 失败：session={session_id}, blob={blob_id}"))?;
+    ensure!(
+        text.len() == expected_raw_bytes,
+        "大输出 Blob 解压实际字节数与 raw_bytes 不一致（actual={} != expected={}）：session={session_id}, blob={blob_id}",
+        text.len(),
+        expected_raw_bytes
+    );
+    Ok(Some(text))
 }
 
 /// 毫秒级查询会话全量轻用户消息目录（严格只读 `session_turn_index`，不触碰正文与 Blob 表）。

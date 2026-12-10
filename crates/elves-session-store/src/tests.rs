@@ -1,11 +1,13 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+use crate::blob_codec::{MAX_HYDRATED_BLOB_BYTES, decompress_utf8_with_limit};
+use crate::schema::with_savepoint;
 use crate::{
-    CoverageStatus, DEFAULT_DEFER_OUTPUT_BYTES, SCHEMA_VERSION, SessionMeta, SessionStore,
-    TokenLedgerEntry, TokenUsageBreakdown, UpsertTurnOptions, deferred_stub_blob_id,
-    import_legacy_session_json, init_schema, verify_schema,
+    CODEC_GZIP, CoverageStatus, DEFAULT_DEFER_OUTPUT_BYTES, SCHEMA_VERSION, SessionMeta,
+    SessionStore, TokenLedgerEntry, TokenUsageBreakdown, UpsertTurnOptions, compress_utf8,
+    deferred_stub_blob_id, import_legacy_session_json, init_schema, verify_schema,
 };
 
 fn make_meta(session_id: &str, mtime: Option<i64>) -> SessionMeta {
@@ -810,6 +812,48 @@ fn legacy_import_migrates_all_tables_and_is_idempotent_by_mtime() {
         CoverageStatus::Partial,
         "含 totalIncomplete=true 的旧 usage 导入后绝不得标为 Complete"
     );
+    // 重导缩容后，被裁掉的第 1 轮（800）与旧第 0 轮（1250）必须已失活，
+    // latest_turn 必须精准指向当前存活第 0 轮（500 tokens），绝不误指向已裁第 1 轮（800）或叠加旧轮（1750）。
+    let shrunk_latest = partial_proj
+        .latest_turn
+        .expect("缩容后存活第 0 轮应存在 latest_turn");
+    assert_eq!(shrunk_latest.input_tokens, 500);
+    assert_eq!(shrunk_latest.total_tokens, 500);
+    // 历史总消费完整保留（原 2950 + 新第 0 轮 500 = 3450），不丢历史、不双算。
+    assert_eq!(partial_proj.total.total_tokens, 3450);
+
+    let ledger_after_shrink = store.list_token_entries(sid).expect("读取缩容后账本失败");
+    let pruned_turn1 = ledger_after_shrink
+        .iter()
+        .find(|e| e.entry_id == "legacy-turn-1-usage")
+        .expect("被裁第 1 轮账本必须保留以守住历史真实总消费");
+    assert!(!pruned_turn1.active_branch, "被裁第 1 轮必须已置非活跃");
+    let replaced_turn0 = ledger_after_shrink
+        .iter()
+        .find(|e| e.entry_id == "legacy-req-active-req-0")
+        .expect("被替换的旧第 0 轮细粒度账本必须保留在历史总消费中");
+    assert!(!replaced_turn0.active_branch, "旧第 0 轮必须已置非活跃");
+    let active_entries: Vec<&TokenLedgerEntry> = ledger_after_shrink
+        .iter()
+        .filter(|e| e.active_branch)
+        .collect();
+    assert_eq!(active_entries.len(), 1);
+    assert_eq!(active_entries[0].entry_id, "legacy-turn-0-usage");
+    assert_eq!(active_entries[0].total_tokens, 500);
+
+    // 再次变动 mtime 重导同一份缩容 JSON（同 turn_id）：严格幂等，总消费不双算。
+    let meta_v3 = make_meta(sid, Some(1_700_000_030_000));
+    import_legacy_session_json(store.connection(), &meta_v3, &shrunk_legacy)
+        .expect("同内容新 mtime 重导失败");
+    let idempotent_proj = store.project_token_usage(sid).expect("幂等投影失败");
+    assert_eq!(idempotent_proj.total.total_tokens, 3450);
+    assert_eq!(
+        idempotent_proj
+            .latest_turn
+            .expect("幂等重导后应仍有 latest_turn")
+            .total_tokens,
+        500
+    );
 
     // 自定义阈值选项接口烟测。
     let opts = UpsertTurnOptions::new(4000).with_defer_threshold(16);
@@ -822,4 +866,414 @@ fn legacy_import_migrates_all_tables_and_is_idempotent_by_mtime() {
         )
         .expect("自定义阈值写入失败");
     assert!(custom_receipt.has_deferred_output);
+}
+
+#[test]
+fn legacy_import_avoids_double_counting_same_turn_fine_and_coarse_usage() {
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+
+    // 场景 A：同一轮同时携带 `_metricsRequests` 与粗粒度 `usage` -> 仅采纳细粒度明细，绝不 2x 双算。
+    let sid_a = "legacy-no-double-fine-usage";
+    let json_a = json!({
+        "model": "claude-sonnet-4-5",
+        "turns": [
+            {
+                "id": "turn-a0",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "同轮双口径" }],
+                "_metricsRequests": {
+                    "req-1": { "inputTokens": 450, "outputTokens": 150, "totalTokens": 600 },
+                    "req-2": { "inputTokens": 300, "outputTokens": 100, "totalTokens": 400 }
+                },
+                "usage": {
+                    "inputTokens": 750,
+                    "outputTokens": 250,
+                    "totalTokens": 1000
+                }
+            }
+        ]
+    });
+    import_legacy_session_json(store.connection(), &make_meta(sid_a, Some(1000)), &json_a)
+        .expect("导入场景 A 失败");
+    let proj_a = store.project_token_usage(sid_a).expect("投影场景 A 失败");
+    assert_eq!(proj_a.total.total_tokens, 1000, "同轮绝不可 2x 双算为 2000");
+    assert_eq!(proj_a.latest_turn.expect("应有本轮").total_tokens, 1000);
+    assert!(
+        store
+            .list_token_entries(sid_a)
+            .expect("读取账本失败")
+            .iter()
+            .all(|e| e.entry_id != "legacy-turn-0-usage"),
+        "命中细粒度明细时不写入粗粒度 legacy-turn-0-usage"
+    );
+
+    // 场景 B：同一轮同时携带单轮 `spentRequests` 与 `tokenUsage` -> 仅采纳细粒度，绝不 2x 双算。
+    let sid_b = "legacy-no-double-spent-token-usage";
+    let json_b = json!({
+        "turns": [
+            {
+                "id": "turn-b0",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "单轮 spentRequests" }],
+                "spentRequests": [
+                    { "id": "sr-1", "inputTokens": 500, "outputTokens": 200, "totalTokens": 700 }
+                ],
+                "tokenUsage": {
+                    "inputTokens": 500,
+                    "outputTokens": 200,
+                    "totalTokens": 700
+                }
+            }
+        ]
+    });
+    import_legacy_session_json(store.connection(), &make_meta(sid_b, Some(1000)), &json_b)
+        .expect("导入场景 B 失败");
+    let proj_b = store.project_token_usage(sid_b).expect("投影场景 B 失败");
+    assert_eq!(proj_b.total.total_tokens, 700);
+    assert_eq!(proj_b.latest_turn.expect("应有本轮").total_tokens, 700);
+
+    // 场景 C：同一轮重导口径切换（粗粒度 -> 细粒度 -> 退回粗粒度）全程绝不 2x 双算。
+    let sid_c = "legacy-turn-granularity-switch";
+    let coarse_v1 = json!({
+        "turns": [
+            {
+                "id": "turn-c0",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "同轮升级" }],
+                "usage": { "inputTokens": 800, "outputTokens": 200, "totalTokens": 1000 }
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid_c, Some(1000)),
+        &coarse_v1,
+    )
+    .expect("首次粗粒度导入失败");
+    assert_eq!(
+        store
+            .project_token_usage(sid_c)
+            .expect("粗粒度投影失败")
+            .total
+            .total_tokens,
+        1000
+    );
+
+    let fine_v2 = json!({
+        "turns": [
+            {
+                "id": "turn-c0",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "同轮升级" }],
+                "_metricsRequests": {
+                    "c-req-1": { "inputTokens": 500, "outputTokens": 100, "totalTokens": 600 },
+                    "c-req-2": { "inputTokens": 300, "outputTokens": 100, "totalTokens": 400 }
+                }
+            }
+        ]
+    });
+    import_legacy_session_json(store.connection(), &make_meta(sid_c, Some(2000)), &fine_v2)
+        .expect("同轮升级为细粒度失败");
+    let proj_c_v2 = store.project_token_usage(sid_c).expect("升级后投影失败");
+    assert_eq!(
+        proj_c_v2.total.total_tokens, 1000,
+        "同轮粗粒度升级为细粒度时必须清理旧粗粒度行，绝不 2x 双算"
+    );
+    assert_eq!(proj_c_v2.latest_turn.expect("应有本轮").total_tokens, 1000);
+    assert!(
+        store
+            .list_token_entries(sid_c)
+            .expect("读取升级后账本失败")
+            .iter()
+            .all(|e| e.entry_id != "legacy-turn-0-usage")
+    );
+
+    // 反向重导：同 turn_id 退回仅有粗粒度 `usage` 时，保留既有细粒度明细，不叠写 `legacy-turn-0-usage`。
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid_c, Some(3000)),
+        &coarse_v1,
+    )
+    .expect("同轮退回粗粒度重导失败");
+    let proj_c_v3 = store.project_token_usage(sid_c).expect("反向重导投影失败");
+    assert_eq!(
+        proj_c_v3.total.total_tokens, 1000,
+        "同轮反向退回粗粒度绝不可叠加双算"
+    );
+    assert_eq!(proj_c_v3.latest_turn.expect("应有本轮").total_tokens, 1000);
+}
+
+#[test]
+fn legacy_import_clears_top_level_session_usage_when_upgraded_to_turn_level() {
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+    let sid = "legacy-top-level-upgrade";
+
+    // v1：仅包含顶层会话级 usage（各轮次均无 usage）-> 写入 legacy-session-usage 兜底行。
+    let top_only_v1 = json!({
+        "model": "gpt-5.4",
+        "usage": {
+            "inputTokens": 800,
+            "outputTokens": 200,
+            "totalTokens": 1000
+        },
+        "turns": [
+            {
+                "id": "t0",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "第一轮" }]
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid, Some(1000)),
+        &top_only_v1,
+    )
+    .expect("v1 仅顶层 usage 导入失败");
+    let proj_v1 = store.project_token_usage(sid).expect("v1 投影失败");
+    assert_eq!(proj_v1.total.total_tokens, 1000);
+    assert_eq!(proj_v1.latest_turn, None);
+    assert!(
+        store
+            .list_token_entries(sid)
+            .expect("读取 v1 账本失败")
+            .iter()
+            .any(|e| e.entry_id == "legacy-session-usage")
+    );
+
+    // v2：mtime 更新并升级为轮次级 usage（即使顶层仍残留旧 usage 字段），
+    // 必须清理 legacy-session-usage，杜绝跨版本重导整会话 2x 双算。
+    let turn_level_v2 = json!({
+        "model": "gpt-5.4",
+        "usage": {
+            "inputTokens": 800,
+            "outputTokens": 200,
+            "totalTokens": 1000
+        },
+        "turns": [
+            {
+                "id": "t0",
+                "status": "completed",
+                "items": [{ "id": "u0", "type": "userMessage", "content": "第一轮" }],
+                "usage": { "inputTokens": 500, "outputTokens": 100, "totalTokens": 600 }
+            },
+            {
+                "id": "t1",
+                "status": "completed",
+                "items": [{ "id": "u1", "type": "userMessage", "content": "第二轮" }],
+                "usage": { "inputTokens": 300, "outputTokens": 100, "totalTokens": 400 }
+            }
+        ]
+    });
+    import_legacy_session_json(
+        store.connection(),
+        &make_meta(sid, Some(2000)),
+        &turn_level_v2,
+    )
+    .expect("v2 轮次级 usage 重导失败");
+
+    let entries_v2 = store.list_token_entries(sid).expect("读取 v2 账本失败");
+    assert!(
+        entries_v2
+            .iter()
+            .all(|e| e.entry_id != "legacy-session-usage"),
+        "升级到轮次级 usage 后必须清除 legacy-session-usage 兜底行"
+    );
+    let proj_v2 = store.project_token_usage(sid).expect("v2 投影失败");
+    assert_eq!(proj_v2.coverage, CoverageStatus::Complete);
+    assert_eq!(
+        proj_v2.total.total_tokens, 1000,
+        "升级后整会话总消费应精准等于 600 + 400 = 1000，绝不 2x 双算为 2000"
+    );
+    assert_eq!(proj_v2.latest_turn.expect("应有第 1 轮").total_tokens, 400);
+}
+
+#[test]
+fn hydrate_output_and_decompress_reject_gzip_bomb_and_mismatched_raw_bytes() {
+    // 1. 直接验证 decompress_utf8_with_limit：高压缩比 gzip 炸弹在超过上限时立即拒绝。
+    let bomb_raw = "A".repeat(4096);
+    let bomb_compressed = compress_utf8(&bomb_raw).expect("压缩测试炸弹失败");
+    assert!(
+        bomb_compressed.len() < 128,
+        "高重复文本 gzip 压缩体积应远小于原体积"
+    );
+    let bomb_err = decompress_utf8_with_limit(CODEC_GZIP, &bomb_compressed, 128)
+        .expect_err("超过安全上限的 gzip 炸弹必须被拒绝");
+    assert!(
+        bomb_err.to_string().contains("超过安全上限"),
+        "错误信息应明确指出超出安全上限，实际：{bomb_err}"
+    );
+    // 精确等于上限时合法通过。
+    let exact_ok = decompress_utf8_with_limit(CODEC_GZIP, &bomb_compressed, bomb_raw.len())
+        .expect("刚好等于上限的合法数据应允许解压");
+    assert_eq!(exact_ok, bomb_raw);
+
+    // 多字节 UTF-8 文本在上限处恰好截断半个字符时，也应优先报“超过安全上限”而非误报非法 UTF-8。
+    let utf8_raw = "中文炸弹测试".repeat(30);
+    let utf8_compressed = compress_utf8(&utf8_raw).expect("压缩中文测试数据失败");
+    let utf8_err = decompress_utf8_with_limit(CODEC_GZIP, &utf8_compressed, 10)
+        .expect_err("超限多字节 UTF-8 数据必须被拒绝");
+    assert!(utf8_err.to_string().contains("超过安全上限"));
+
+    // 2. 验证 hydrate_output 对损坏 raw_bytes 元数据的全部防御边界。
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+    let sid = "sess-corrupt-blob";
+    let big_output = "B".repeat(5000);
+    let receipt = store
+        .upsert_turn(sid, 0, &make_turn("t-0", "输出检查", &big_output), 1000)
+        .expect("写入带大输出轮次失败");
+    let blob_id = receipt.deferred_blob_ids[0].clone();
+
+    // 2a. 篡改 raw_bytes 小于实际解压长度（模拟小 raw_bytes 伪装大压缩炸弹）。
+    store
+        .connection()
+        .execute(
+            "UPDATE session_item_outputs SET raw_bytes = ?1 WHERE session_id = ?2 AND blob_id = ?3",
+            params![64_i64, sid, blob_id],
+        )
+        .expect("篡改 raw_bytes=64 失败");
+    assert!(
+        store.hydrate_output(sid, &blob_id).is_err(),
+        "实际解压字节数超出记录 raw_bytes 时必须拒绝"
+    );
+
+    // 2b. 篡改 raw_bytes 大于实际解压长度（数据截断/元数据不一致）。
+    store
+        .connection()
+        .execute(
+            "UPDATE session_item_outputs SET raw_bytes = ?1 WHERE session_id = ?2 AND blob_id = ?3",
+            params![9999_i64, sid, blob_id],
+        )
+        .expect("篡改 raw_bytes=9999 失败");
+    assert!(
+        store.hydrate_output(sid, &blob_id).is_err(),
+        "实际解压字节数小于记录 raw_bytes 时必须拒绝"
+    );
+
+    // 2c. 篡改 raw_bytes 超过 MAX_HYDRATED_BLOB_BYTES。
+    let over_limit = i64::try_from(MAX_HYDRATED_BLOB_BYTES).expect("转换上限失败") + 1;
+    store
+        .connection()
+        .execute(
+            "UPDATE session_item_outputs SET raw_bytes = ?1 WHERE session_id = ?2 AND blob_id = ?3",
+            params![over_limit, sid, blob_id],
+        )
+        .expect("篡改 raw_bytes 超上限失败");
+    assert!(
+        store.hydrate_output(sid, &blob_id).is_err(),
+        "raw_bytes 超出 MAX_HYDRATED_BLOB_BYTES 时必须拒绝"
+    );
+
+    // 2d. 篡改 raw_bytes 为负值。
+    store
+        .connection()
+        .execute(
+            "UPDATE session_item_outputs SET raw_bytes = -1 WHERE session_id = ?1 AND blob_id = ?2",
+            params![sid, blob_id],
+        )
+        .expect("篡改 raw_bytes=-1 失败");
+    assert!(
+        store.hydrate_output(sid, &blob_id).is_err(),
+        "负值 raw_bytes 必须拒绝"
+    );
+
+    // 恢复正确 raw_bytes 后应正常补水还原。
+    store
+        .connection()
+        .execute(
+            "UPDATE session_item_outputs SET raw_bytes = ?1 WHERE session_id = ?2 AND blob_id = ?3",
+            params![
+                i64::try_from(big_output.len()).expect("长度转换失败"),
+                sid,
+                blob_id
+            ],
+        )
+        .expect("恢复 raw_bytes 失败");
+    assert_eq!(
+        store
+            .hydrate_output(sid, &blob_id)
+            .expect("恢复后补水失败")
+            .as_deref(),
+        Some(big_output.as_str())
+    );
+}
+
+#[test]
+fn with_savepoint_recovers_connection_after_body_error_and_release_failure() {
+    let store = SessionStore::open_in_memory().expect("打开内存库失败");
+    let conn = store.connection();
+    assert!(conn.is_autocommit(), "初始连接应处于 autocommit 状态");
+
+    // 1. 回调体失败：事务自动回滚并释放保存点，连接保持干净可用。
+    let body_err: anyhow::Result<()> = with_savepoint(conn, "sp_body_fail", |tx| {
+        tx.execute(
+            "INSERT INTO session_meta (
+                session_id, backend, instance_id, native_id, title,
+                created_at_ms, updated_at_ms, turn_count, legacy_source_mtime_ms, schema_version
+            ) VALUES ('sp-rollback-sess', 'codex', 'i', 'n', 't', 1, 1, 0, NULL, 1)",
+            [],
+        )?;
+        anyhow::bail!("模拟保存点内部错误");
+    });
+    assert!(body_err.is_err());
+    assert!(
+        conn.is_autocommit(),
+        "回调体报错回滚后连接必须恢复 autocommit，不得残留未关闭保存点"
+    );
+    assert_eq!(
+        store
+            .get_session_meta("sp-rollback-sess")
+            .expect("查询回滚结果失败"),
+        None
+    );
+
+    // 2. 利用 DEFERRABLE INITIALLY DEFERRED 外键违例精准触发 `RELEASE SAVEPOINT` 失败：
+    //    回调体返回 Ok(())，仅在 `RELEASE SAVEPOINT` 提交时触发外键错误。
+    conn.execute_batch(
+        "CREATE TABLE sp_fk_parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE sp_fk_child (
+             parent_id INTEGER NOT NULL REFERENCES sp_fk_parent(id) DEFERRABLE INITIALLY DEFERRED
+         );",
+    )
+    .expect("创建延迟外键测试表失败");
+
+    let release_err = with_savepoint(conn, "sp_release_fail", |tx| {
+        tx.execute("INSERT INTO sp_fk_child (parent_id) VALUES (999)", [])?;
+        Ok(())
+    });
+    assert!(
+        release_err.is_err(),
+        "延迟外键违例应在 RELEASE SAVEPOINT 阶段触发错误"
+    );
+    assert!(
+        conn.is_autocommit(),
+        "RELEASE SAVEPOINT 失败后必须经 ROLLBACK TO + RELEASE 彻底清理悬挂保存点"
+    );
+    let leaked_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sp_fk_child", [], |row| row.get(0))
+        .expect("统计脏行失败");
+    assert_eq!(leaked_rows, 0, "RELEASE 失败触发的回滚必须清除脏行");
+
+    // 3. 验证同一连接在经历上述两次异常后，后续保存点事务与常规读写完全不受污染。
+    with_savepoint(conn, "sp_followup_ok", |tx| {
+        tx.execute("INSERT INTO sp_fk_parent (id) VALUES (1)", [])?;
+        tx.execute("INSERT INTO sp_fk_child (parent_id) VALUES (1)", [])?;
+        Ok(())
+    })
+    .expect("恢复后的后续保存点事务必须正常提交");
+    assert!(conn.is_autocommit());
+    let committed_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sp_fk_child", [], |row| row.get(0))
+        .expect("统计提交行失败");
+    assert_eq!(committed_rows, 1);
+
+    let receipt = store
+        .upsert_turn(
+            "sess-after-sp",
+            0,
+            &make_turn("t-ok", "恢复后写入", "ok"),
+            5000,
+        )
+        .expect("恢复后的 upsert_turn 必须正常执行");
+    assert_eq!(receipt.turn_id, "t-ok");
 }

@@ -155,7 +155,7 @@ pub fn verify_schema(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 在给定连接上以嵌套 `SAVEPOINT` 执行事务性操作，出错自动回滚并释放保存点。
+/// 在给定连接上以嵌套 `SAVEPOINT` 执行事务性操作，出错（含 `RELEASE` 失败）自动回滚并释放保存点。
 pub(crate) fn with_savepoint<T, F>(conn: &Connection, name: &str, f: F) -> anyhow::Result<T>
 where
     F: FnOnce(&Connection) -> anyhow::Result<T>,
@@ -164,7 +164,14 @@ where
         .with_context(|| format!("创建 SQLite 保存点 {name} 失败"))?;
     match f(conn) {
         Ok(value) => {
+            // `RELEASE SAVEPOINT` 失败时（如延迟约束违例或写冲突），SQLite 不会自动丢弃保存点，
+            // 必须显式回滚并释放，避免共享写连接残留未关闭事务污染后续请求。
             conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                .inspect_err(|_| {
+                    let _ = conn.execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+                    ));
+                })
                 .with_context(|| format!("提交 SQLite 保存点 {name} 失败"))?;
             Ok(value)
         }

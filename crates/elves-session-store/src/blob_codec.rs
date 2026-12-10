@@ -27,6 +27,9 @@ pub const DEFAULT_DEFER_PREVIEW_CHARS: usize = 240;
 /// 当前默认压缩编解码器标识。
 pub const CODEC_GZIP: &str = "gzip";
 
+/// 单条大输出按需解压的安全字节上限（64 MiB），防止恶意/损坏压缩炸弹引发 OOM。
+pub const MAX_HYDRATED_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
 /// 扫描 item 顶层的大输出字段名集合。
 const TOP_LEVEL_OUTPUT_FIELDS: &[&str] = &[
     "output",
@@ -84,17 +87,36 @@ pub fn compress_utf8(raw: &str) -> anyhow::Result<Vec<u8>> {
     encoder.finish().context("gzip 结束压缩流失败")
 }
 
-/// 按给定编解码器标识解压为 UTF-8 文本。
+/// 按给定编解码器标识解压为 UTF-8 文本（内置 [`MAX_HYDRATED_BLOB_BYTES`] 安全解压上限）。
 pub fn decompress_utf8(codec: &str, compressed: &[u8]) -> anyhow::Result<String> {
+    decompress_utf8_with_limit(codec, compressed, MAX_HYDRATED_BLOB_BYTES)
+}
+
+/// 按给定编解码器与字节上限安全解压 UTF-8 文本。
+///
+/// 使用 `Read::take(max_bytes + 1)` 流式截停读取：一旦解压输出超过 `max_bytes` 立即返回 `Err`，
+/// 防止恶意构造或损坏的高压缩比 gzip 炸弹耗尽内存。
+pub(crate) fn decompress_utf8_with_limit(
+    codec: &str,
+    compressed: &[u8],
+    max_bytes: usize,
+) -> anyhow::Result<String> {
     if codec != CODEC_GZIP {
         bail!("不支持的大输出压缩编解码器：{codec}");
     }
-    let mut decoder = GzDecoder::new(compressed);
-    let mut out = String::new();
-    decoder
-        .read_to_string(&mut out)
+    let read_limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let decoder = GzDecoder::new(compressed);
+    let mut limited = decoder.take(read_limit);
+    let mut raw_buf = Vec::new();
+    limited
+        .read_to_end(&mut raw_buf)
         .context("gzip 解压大输出内容失败")?;
-    Ok(out)
+    if raw_buf.len() > max_bytes {
+        bail!("大输出解压字节数超过安全上限（>{max_bytes} 字节），已拒绝解压");
+    }
+    String::from_utf8(raw_buf).context("gzip 解压大输出内容不是合法 UTF-8 文本")
 }
 
 /// 生成确定性 `blob_id`：绑定 `(turn_seq, item_id, field_name, raw)` 的 SHA-256。
